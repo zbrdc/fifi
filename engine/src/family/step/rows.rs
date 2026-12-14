@@ -2572,6 +2572,14 @@ impl Device for Cuda {
                             io.family
                         )));
                     }
+                    if let Some(cow) = q8_cfg.cow {
+                        return cow
+                            .rotary_row(
+                                io, dims, cache.slot, cache_rows, q8_cfg, ld, n, proj, norms,
+                                inv_freq, query, part, attended, pos, status,
+                            )
+                            .map(|()| false);
+                    }
                     if let Some((exec, p0)) = q8_cfg.dormant {
                         if !has_gate || sinks.is_some() || cache.ring > 0 || cache.window.is_some()
                         {
@@ -2604,14 +2612,6 @@ impl Device for Cuda {
                                 pos,
                                 kv_len,
                                 status,
-                            )
-                            .map(|()| false);
-                    }
-                    if let Some(cow) = q8_cfg.cow {
-                        return cow
-                            .rotary_row(
-                                io, dims, cache.slot, cache_rows, q8_cfg, ld, n, proj, norms,
-                                inv_freq, query, part, attended, pos, status,
                             )
                             .map(|()| false);
                     }
@@ -3098,7 +3098,7 @@ impl Device for Cuda {
                             if let Some(cow) = q8_cfg.cow {
                                 return cow.rotary_chunk(
                                     io, dims, cache.slot, cache_rows, q8_cfg, ld, n, p0, proj,
-                                    norms, inv_freq, query, attended,
+                                    norms, inv_freq, query, part, attended,
                                 );
                             }
                             if let Some((exec, _)) = q8_cfg.dormant {

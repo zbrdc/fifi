@@ -4874,7 +4874,10 @@ fn gpu_kv_pool_tiered_eviction_recall_cow_shared_safety_and_stage_copy() {
 
         // Publish full blocks 0 and 1 into prefix cache and attach seq_b to share block 0.
         let tokens_a: Vec<u32> = (1000..1270).collect();
-        assert_eq!(pool.publish_full_blocks(&seq_a, &tokens_a[..256]).unwrap(), 2);
+        assert_eq!(
+            pool.publish_full_blocks(&seq_a, &tokens_a[..256]).unwrap(),
+            2
+        );
         let probe_b: Vec<u32> = (1000..1129).collect();
         let matched_b = pool
             .attach_prefix_in_place(&rig.stream, &mut seq_b, &probe_b, 128)
@@ -4953,7 +4956,10 @@ fn gpu_kv_pool_tiered_eviction_recall_cow_shared_safety_and_stage_copy() {
         let freed_priv = pool
             .evict_logical_block_from_handle(&rig.ctx, &rig.stream, &mut child, 2, true)
             .unwrap();
-        assert!(freed_priv, "{mode_name}: sole owner eviction must reclaim physical block");
+        assert!(
+            freed_priv,
+            "{mode_name}: sole owner eviction must reclaim physical block"
+        );
         assert_eq!(pool.refcount(priv_phys), Some(0));
         for layer_idx in 0..num_layers {
             let mut zero_check = vec![0xffu8; block_bytes_per_layer];

@@ -246,6 +246,9 @@ impl LoopStep<'_> {
         }
         if let Some(d) = &self.dormant {
             d.seal_prefill(&self.ctx, &self.stream, &mut self.state, p0, rows)?;
+            if d.is_cow_backed() {
+                self.evict_cow_watermark_if_needed(p0 + rows)?;
+            }
         }
         self.head(m - 1, false)?;
         self.finish_moe_heat_step(true)

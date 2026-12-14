@@ -59,7 +59,9 @@ use crate::kernels::cuda::resident::attn_decode_q8::{
 use crate::kernels::cuda::resident::attn_prep::{
     AttnPrepRowsCall, AttnPrepShape, RopeParams, SlotMode,
 };
+use crate::kernels::cuda::resident::gpu_kv_pool::{GpuKvBlockPool, GpuKvSequenceHandle};
 use crate::kernels::cuda::resident::kv8_append::{Kv8CodeScale, Kv8Data, Kv8Shape};
+use crate::kernels::cuda::resident::kv8_block_table::KV8_BT_BLOCK_TOKENS;
 use crate::kernels::cuda::resident::sparse_decode::{SparseDecodeData, SparseDecodeShape};
 use crate::kernels::cuda::resident::sparse_score::{SparseScoreData, SparseScoreShape};
 use crate::kernels::cuda::resident::sparse_sketch::{SparseSketchData, SparseSketchShape};
@@ -69,6 +71,7 @@ use crate::kernels::cuda::{
 };
 use crate::kernels::kv8_cpu_attn::{Kv8ColdBlockRef, Kv8CpuAttnEngine};
 use crate::sched::dormant_recall::{BlockResidency, DormantBlockConfig, DormantBlockTracker};
+use crate::sched::paged_pool::NULL_BLOCK;
 use crate::weights::GgufHeader;
 
 const BLOCK_TOKENS_DEFAULT: usize = 128;
@@ -594,6 +597,7 @@ pub(crate) struct StepDormantExecutor {
     config: DormantExecConfig,
     sparse: Option<SparseExec>,
     bounded: Option<BoundedHotExec>,
+    cow_backed: bool,
     stages: RefCell<Vec<DormantRecallStage>>,
     compact: RefCell<Option<Vec<CompactSlot>>>,
     slot_scratch: Vec<SlotScratch>,
@@ -950,10 +954,12 @@ impl StepDormantExecutor {
 
         let current_top_k = config.top_k;
         let prefix_chain = RollingPrefixChain::new(namespace, config.block_tokens)?;
+        let full_cache_rows = capacity;
         Ok(Self {
             config,
             sparse,
             bounded,
+            cow_backed: false,
             stages: RefCell::new(stages),
             compact: RefCell::new(initial_compact),
             slot_scratch,
@@ -997,8 +1003,109 @@ impl StepDormantExecutor {
             select_every,
             heads_kv,
             head_dim,
-            full_cache_rows: capacity,
+            full_cache_rows,
         })
+    }
+
+    /// Computes exact GPU working-set bytes (linear wave staging + paged online-softmax scratch)
+    /// needed to combine `StepCowPool` with `StepDormantExecutor` for `logical_rows` and
+    /// `hot_pool_blocks`.
+    pub(crate) fn cow_dormant_working_set_bytes(
+        logical_rows: usize,
+        hot_pool_blocks: usize,
+        heads_kv: usize,
+        head_dim: usize,
+        block_tokens: usize,
+    ) -> Result<u64, EngError> {
+        let page_cells = bounded_page_cells_for(logical_rows, hot_pool_blocks, block_tokens)?;
+        let paged_one = attn_q8_part_bytes(1, heads_kv, head_dim, PAGED_SPLITS)? as u64;
+        let paged_total = (BOUNDED_WAVE_Q_BATCH as u64)
+            .checked_mul(paged_one)
+            .ok_or_else(|| EngError::MemoryPlan("cow dormant paged scratch overflow".into()))?;
+        let wave_stage = 2_u64
+            .checked_mul(plane_bytes(page_cells, heads_kv, head_dim, true) as u64)
+            .ok_or_else(|| EngError::MemoryPlan("cow dormant wave stage overflow".into()))?;
+        paged_total
+            .checked_add(wave_stage)
+            .ok_or_else(|| EngError::MemoryPlan("cow dormant working set overflow".into()))
+    }
+
+    /// Constructs a `StepDormantExecutor` backed by a shared [`GpuKvBlockPool`] as its physical
+    /// hot tier (no duplicate linear KV buffers or `CompactSlot` tables), sharing the exact
+    /// `DormantRecallStage` RAM/NVMe cold tiers and linear wave staging buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_cow_backed(
+        ctx: &CudaContext,
+        layers: usize,
+        heads_q: usize,
+        heads_kv: usize,
+        head_dim: usize,
+        capacity: usize,
+        hot_pool_blocks: usize,
+        delta_slots: usize,
+        config: DormantExecConfig,
+        namespace: CausalChunkNamespace,
+    ) -> Result<Self, EngError> {
+        if config.mode != DormantMode::Exact {
+            return Err(bad_request(
+                "FIFI_HONEYCOMB_GPU_COW=1 with FIFI_KV_DORMANT_RECALL=1 currently requires FIFI_KV_DORMANT_MODE=exact",
+            ));
+        }
+        if config.block_tokens != KV8_BT_BLOCK_TOKENS {
+            return Err(bad_request(format!(
+                "FIFI_HONEYCOMB_GPU_COW=1 with FIFI_KV_DORMANT_RECALL=1 requires block_tokens={} (got {})",
+                KV8_BT_BLOCK_TOKENS, config.block_tokens
+            )));
+        }
+        if config.peer.is_some() {
+            return Err(bad_request(
+                "FIFI_HONEYCOMB_GPU_COW=1 with FIFI_KV_DORMANT_RECALL=1 does not support PeerKvTier",
+            ));
+        }
+        let page_cells =
+            bounded_page_cells_for(capacity, hot_pool_blocks.max(1), config.block_tokens)?;
+        let stage_plane_bytes = plane_bytes(page_cells, heads_kv, head_dim, true);
+        let stage_k = ctx.allocate(stage_plane_bytes)?;
+        let stage_v = ctx.allocate(stage_plane_bytes)?;
+        let stage_scales_offset = plane_scales_offset(page_cells, heads_kv, head_dim);
+        let paged_shape = AttnQ8Shape {
+            m: 1,
+            n_head: heads_q,
+            n_kv_head: heads_kv,
+            head_dim,
+            cells: capacity,
+            ld: 0,
+        };
+        let mut paged_scratches = Vec::with_capacity(BOUNDED_WAVE_Q_BATCH);
+        for _ in 0..BOUNDED_WAVE_Q_BATCH {
+            paged_scratches.push(ctx.paged_q8_scratch(paged_shape, page_cells)?);
+        }
+        let phys_pos_buf = ctx.allocate(4)?;
+        let mut exec = Self::new_with_peer_pool_and_plan(
+            ctx,
+            layers,
+            heads_q,
+            heads_kv,
+            head_dim,
+            capacity,
+            delta_slots,
+            config,
+            namespace,
+            None,
+            None,
+        )?;
+        exec.bounded = Some(BoundedHotExec {
+            hot_pool_blocks: hot_pool_blocks.max(1),
+            hot_pool_rows: hot_pool_blocks.max(1).saturating_mul(KV8_BT_BLOCK_TOKENS),
+            page_cells,
+            stage_k,
+            stage_v,
+            stage_scales_offset,
+            paged_scratches: RefCell::new(paged_scratches),
+            phys_pos_buf,
+        });
+        exec.cow_backed = true;
+        Ok(exec)
     }
 
     fn invalidate_all_reuse(&self) {
@@ -1053,6 +1160,17 @@ impl StepDormantExecutor {
         pos < self.config.sink + self.config.recent && !self.has_capped_blocks()
     }
 
+    pub(crate) fn can_capture_graph_with_cow(
+        &self,
+        pos: usize,
+        cow_has_cold_blocks: Option<bool>,
+    ) -> bool {
+        if self.cow_backed {
+            return cow_has_cold_blocks == Some(false);
+        }
+        self.can_capture_graph(pos)
+    }
+
     pub(crate) fn has_capped_blocks(&self) -> bool {
         self.compact.borrow().is_some() || self.has_any_cold_blocks()
     }
@@ -1062,7 +1180,11 @@ impl StepDormantExecutor {
     }
 
     pub(crate) fn is_bounded_hot_pool(&self) -> bool {
-        self.bounded.is_some()
+        self.bounded.is_some() && !self.cow_backed
+    }
+
+    pub(crate) fn is_cow_backed(&self) -> bool {
+        self.cow_backed
     }
 
     fn reset_bounded_hot_pool(
@@ -1517,6 +1639,9 @@ impl StepDormantExecutor {
         state: &State,
         visible_keys: usize,
     ) -> Result<(), EngError> {
+        if self.cow_backed {
+            return Ok(());
+        }
         if self.is_compacted() {
             return Err(bad_request(
                 "cannot recall logical state blocks while dormant KV pool is compacted",
@@ -2209,6 +2334,42 @@ impl StepDormantExecutor {
         part: &DeviceBuffer,
         attended: DeviceRange<'_>,
     ) -> Result<(), EngError> {
+        self.run_waves_prefill(
+            io,
+            dims,
+            bounded,
+            ld,
+            n,
+            p0,
+            has_gate,
+            proj,
+            query,
+            part,
+            attended,
+            |wave_start, wave_end| {
+                self.stage_wave_into_scratch(
+                    io.ctx, io.stream, cache, bounded, wave_start, wave_end,
+                )
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_waves_prefill(
+        &self,
+        io: &StepIo<'_, Cuda>,
+        dims: Dims,
+        bounded: &BoundedHotExec,
+        ld: usize,
+        n: usize,
+        p0: usize,
+        has_gate: bool,
+        proj: DeviceRange<'_>,
+        query: DeviceRange<'_>,
+        part: &DeviceBuffer,
+        attended: DeviceRange<'_>,
+        mut stage_wave: impl FnMut(usize, usize) -> Result<(), EngError>,
+    ) -> Result<(), EngError> {
         let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
         let page_cells = bounded.page_cells;
         let max_groups = (p0 + n).div_ceil(page_cells).max(1);
@@ -2227,8 +2388,8 @@ impl StepDormantExecutor {
             },
         )?;
         if n <= 1 || max_groups > CPF_ATTN_MAX_SPLITS || part_cap < tile_part_bytes {
-            return self.run_bounded_paged_attention(
-                io, dims, cache, bounded, ld, n, p0, has_gate, proj, query, attended,
+            return self.run_waves_paged(
+                io, dims, bounded, ld, n, p0, has_gate, proj, query, attended, stage_wave,
             );
         }
         let max_tiles = (part_cap / tile_part_bytes).max(1);
@@ -2301,9 +2462,7 @@ impl StepDormantExecutor {
             for group in 0..batch_groups {
                 let wave_start = group * page_cells;
                 let wave_end = ((group + 1) * page_cells).min(batch_end);
-                self.stage_wave_into_scratch(
-                    io.ctx, io.stream, cache, bounded, wave_start, wave_end,
-                )?;
+                stage_wave(wave_start, wave_end)?;
                 io.ctx.attn_prefill_part(
                     io.stream,
                     AttnPrefillCall {
@@ -2874,6 +3033,40 @@ impl StepDormantExecutor {
         {
             return Ok(());
         }
+        self.run_waves_paged(
+            io,
+            dims,
+            bounded,
+            ld,
+            n,
+            p0,
+            has_gate,
+            proj,
+            query,
+            attended,
+            |wave_start, wave_end| {
+                self.stage_wave_into_scratch(
+                    io.ctx, io.stream, cache, bounded, wave_start, wave_end,
+                )
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_waves_paged(
+        &self,
+        io: &StepIo<'_, Cuda>,
+        dims: Dims,
+        bounded: &BoundedHotExec,
+        ld: usize,
+        n: usize,
+        p0: usize,
+        has_gate: bool,
+        proj: DeviceRange<'_>,
+        query: DeviceRange<'_>,
+        attended: DeviceRange<'_>,
+        mut stage_wave: impl FnMut(usize, usize) -> Result<(), EngError>,
+    ) -> Result<(), EngError> {
         let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
         let page_cells = bounded.page_cells;
         let q_row_bytes = hq * hd * 4;
@@ -2907,9 +3100,7 @@ impl StepDormantExecutor {
             for group in 0..max_groups {
                 let wave_start = group * page_cells;
                 let wave_end = ((group + 1) * page_cells).min(max_visible);
-                self.stage_wave_into_scratch(
-                    io.ctx, io.stream, cache, bounded, wave_start, wave_end,
-                )?;
+                stage_wave(wave_start, wave_end)?;
                 let k_codes = bounded.stage_k[0].range(0, stage_code_bytes)?;
                 let k_scales =
                     bounded.stage_k[0].range(bounded.stage_scales_offset, stage_scale_bytes)?;
@@ -2943,6 +3134,336 @@ impl StepDormantExecutor {
             }
             r0 = r1;
         }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_cow_wave_into_scratch(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        cache_slot: usize,
+        pool: &GpuKvBlockPool,
+        handle: &GpuKvSequenceHandle,
+        bounded: &BoundedHotExec,
+        wave_start: usize,
+        wave_end: usize,
+    ) -> Result<(), EngError> {
+        let bt = self.config.block_tokens;
+        let blk_start = wave_start / bt;
+        let blk_end = wave_end.div_ceil(bt);
+        let stage_planes = kv_planes_with_bases(
+            &bounded.stage_k,
+            &bounded.stage_v,
+            bounded.stage_scales_offset,
+        );
+        let host_blocks = handle.host_blocks();
+        let mut cold_blocks = Vec::new();
+        {
+            let chain = self.prefix_chain.borrow();
+            for b in blk_start..blk_end {
+                let dst_blk = b - blk_start;
+                let phys = host_blocks.get(b).copied().unwrap_or(NULL_BLOCK);
+                if phys != NULL_BLOCK {
+                    pool.copy_phys_block_to_linear_stage(
+                        ctx,
+                        stream,
+                        cache_slot,
+                        phys,
+                        &bounded.stage_k,
+                        &bounded.stage_v,
+                        bounded.stage_scales_offset,
+                        bounded.stage_scales_offset,
+                        bounded.page_cells,
+                        dst_blk,
+                    )?;
+                } else {
+                    let (chunk_id, _version) =
+                        chain.id_and_version(b, cache_slot).ok_or_else(|| {
+                            bad_request(format!(
+                                "cow tiered wave missing causal chain identity for cold block {b}"
+                            ))
+                        })?;
+                    cold_blocks.push((b, chunk_id, dst_blk));
+                }
+            }
+        }
+        if !cold_blocks.is_empty() {
+            let t0 = Instant::now();
+            let (staged, _bytes) = {
+                let mut stages = self.stages.borrow_mut();
+                stages[cache_slot].stage_parked_blocks_readonly(
+                    ctx,
+                    stream,
+                    &stage_planes,
+                    bounded.page_cells,
+                    &cold_blocks,
+                )?
+            };
+            let us = t0.elapsed().as_secs_f64() * 1e6;
+            self.telemetry.borrow_mut().record_visit(staged, 0, 0, us);
+        } else {
+            self.telemetry.borrow_mut().zero_fault_visits += 1;
+        }
+        Ok(())
+    }
+
+    /// Runs tiered GPU-CoW + RAM/NVMe attention for a `GpuKvSequenceHandle` that has at least one
+    /// cold (`NULL_BLOCK`) entry, reusing the shared Tensor-Core `attn_prefill_part`/`combine`
+    /// wave engine for `n > 1` and `PagedQ8Pass` for `n == 1`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_cow_tiered_attention(
+        &self,
+        io: &StepIo<'_, Cuda>,
+        dims: Dims,
+        cache_slot: usize,
+        pool: &GpuKvBlockPool,
+        handle: &GpuKvSequenceHandle,
+        ld: usize,
+        n: usize,
+        p0: usize,
+        has_gate: bool,
+        proj: DeviceRange<'_>,
+        query: DeviceRange<'_>,
+        part: &DeviceBuffer,
+        attended: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let bounded = self.bounded.as_ref().ok_or_else(|| {
+            bad_request("run_cow_tiered_attention requires cow-backed bounded wave scratch")
+        })?;
+        self.run_waves_prefill(
+            io,
+            dims,
+            bounded,
+            ld,
+            n,
+            p0,
+            has_gate,
+            proj,
+            query,
+            part,
+            attended,
+            |wave_start, wave_end| {
+                self.stage_cow_wave_into_scratch(
+                    io.ctx, io.stream, cache_slot, pool, handle, bounded, wave_start, wave_end,
+                )
+            },
+        )
+    }
+
+    /// Evicts oldest eligible full blocks from `handle` into `DormantRecallStage` (RAM -> NVMe)
+    /// and unpins them from `pool` when physical free blocks fall below `min_free_blocks` or when
+    /// `handle.hot_block_count()` exceeds `high_watermark_blocks`. Returns the number of evicted
+    /// logical blocks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn evict_cow_blocks_if_needed(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        pool: &mut GpuKvBlockPool,
+        handle: &mut GpuKvSequenceHandle,
+        visible_end: usize,
+        protected_range: Option<(usize, usize)>,
+        min_free_blocks: usize,
+    ) -> Result<usize, EngError> {
+        if !self.cow_backed || visible_end < self.config.block_tokens {
+            return Ok(0);
+        }
+        let bt = self.config.block_tokens;
+        let full_blocks = visible_end / bt;
+        if full_blocks == 0 {
+            return Ok(0);
+        }
+        let avail_before = pool.try_ensure_available_blocks(min_free_blocks)?;
+        let need_pressure = min_free_blocks.saturating_sub(avail_before);
+        let hot_now = handle.hot_block_count();
+        let need_watermark = if hot_now > self.config.high_watermark_blocks {
+            hot_now.saturating_sub(self.config.low_watermark_blocks)
+        } else {
+            0
+        };
+        if need_pressure == 0 && need_watermark == 0 {
+            return Ok(0);
+        }
+
+        let in_protected =
+            |b: usize| -> bool { protected_range.is_some_and(|(lo, hi)| b >= lo && b <= hi) };
+        let mut normal_candidates = Vec::new();
+        let mut emergency_candidates = Vec::new();
+        for b in 0..full_blocks {
+            if in_protected(b) {
+                continue;
+            }
+            if !handle.is_block_hot(b) {
+                continue;
+            }
+            if !is_block_protected(b, visible_end, &self.config) {
+                normal_candidates.push(b);
+            } else if b >= self.config.sink_blocks {
+                emergency_candidates.push(b);
+            }
+        }
+        let layer_block_bytes = {
+            let stages = self.stages.borrow();
+            stages
+                .first()
+                .ok_or_else(|| bad_request("cow dormant eviction has zero attention layers"))?
+                .layout()
+                .block_payload_bytes(bt)?
+        };
+        let n_layers = self.stages.borrow().len();
+        let mut evicted_count = 0usize;
+        let mut freed_phys = 0usize;
+
+        let mut try_evict_list = |candidates: &[usize],
+                                  allow_watermark_only: bool,
+                                  evicted_count: &mut usize,
+                                  freed_phys: &mut usize|
+         -> Result<(), EngError> {
+            for &b in candidates {
+                let cur_avail = pool.available_blocks();
+                let still_pressure = cur_avail < min_free_blocks;
+                let still_watermark = allow_watermark_only
+                    && *evicted_count < need_watermark
+                    && handle.hot_block_count() > self.config.low_watermark_blocks;
+                if !still_pressure && !still_watermark {
+                    break;
+                }
+                let phys = handle.host_blocks().get(b).copied().unwrap_or(NULL_BLOCK);
+                if phys == NULL_BLOCK {
+                    continue;
+                }
+                let mut layer_chunks = Vec::with_capacity(n_layers);
+                {
+                    let chain = self.prefix_chain.borrow();
+                    for slot in 0..n_layers {
+                        let (chunk_id, version) =
+                            chain.id_and_version(b, slot).ok_or_else(|| {
+                                bad_request(format!(
+                                    "cow dormant eviction missing causal chain for block {b} layer {slot}"
+                                ))
+                            })?;
+                        layer_chunks.push((chunk_id, version));
+                    }
+                }
+                // Park all attention layers into RAM/NVMe BEFORE unpinning from GPU CoW pool.
+                for (slot, &(chunk_id, version)) in layer_chunks.iter().enumerate() {
+                    let already = self.stages.borrow()[slot].has_parked_chunk(b, chunk_id, bt);
+                    if !already {
+                        let mut buf = vec![0u8; layer_block_bytes];
+                        let nread = pool.read_phys_block_packed(stream, slot, phys, &mut buf)?;
+                        if nread != layer_block_bytes {
+                            return Err(EngError::Checkpoint(format!(
+                                "cow dormant packed read {nread} B != expected {layer_block_bytes} B"
+                            )));
+                        }
+                        self.stages.borrow_mut()[slot]
+                            .park_packed_block_bytes(b, bt, chunk_id, version, buf)?;
+                    }
+                }
+                let freed_now = pool.evict_logical_block_from_handle(
+                    ctx,
+                    stream,
+                    handle,
+                    b,
+                    self.config.zero_evicted,
+                )?;
+                {
+                    let mut stages = self.stages.borrow_mut();
+                    for (slot, &(chunk_id, _)) in layer_chunks.iter().enumerate() {
+                        stages[slot].tracker_mut().ensure_hot_block(b, visible_end);
+                        stages[slot].tracker_mut().mark_capped(b, chunk_id);
+                    }
+                }
+                *evicted_count += 1;
+                self.telemetry.borrow_mut().blocks_demoted = self
+                    .telemetry
+                    .borrow()
+                    .blocks_demoted
+                    .saturating_add(n_layers as u64);
+                if freed_now {
+                    *freed_phys += 1;
+                } else if still_pressure {
+                    // Block may now be unreferenced in PrefixBlockCache (refcount dropped 2 -> 1);
+                    // reclaim idle prefix-cache entries immediately to satisfy pressure.
+                    let after = pool.try_ensure_available_blocks(min_free_blocks)?;
+                    if after > cur_avail {
+                        *freed_phys += after - cur_avail;
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        try_evict_list(
+            &normal_candidates,
+            true,
+            &mut evicted_count,
+            &mut freed_phys,
+        )?;
+        if pool.available_blocks() < min_free_blocks {
+            try_evict_list(
+                &emergency_candidates,
+                false,
+                &mut evicted_count,
+                &mut freed_phys,
+            )?;
+        }
+        let _ = freed_phys;
+        Ok(evicted_count)
+    }
+
+    /// Reads SHA-256-verified packed `BlockPlaneLayout` bytes for a cold block (`NULL_BLOCK`) in
+    /// `slot` (used by Honeycomb `save_loop_step_cow_anchor` and snapshot export).
+    pub(crate) fn read_cow_cold_block(
+        &self,
+        slot: usize,
+        logical_block: usize,
+    ) -> Result<Vec<u8>, EngError> {
+        let (chunk_id, _version) = self
+            .prefix_chain
+            .borrow()
+            .id_and_version(logical_block, slot)
+            .ok_or_else(|| {
+                bad_request(format!(
+                    "read_cow_cold_block missing causal chain for block {logical_block} slot {slot}"
+                ))
+            })?;
+        let mut stages = self.stages.borrow_mut();
+        let stage = stages
+            .get_mut(slot)
+            .ok_or_else(|| bad_request(format!("attention slot {slot} out of range")))?;
+        stage.read_parked_block_bytes_readonly(logical_block, chunk_id)
+    }
+
+    /// Parks packed `BlockPlaneLayout` bytes for a cold block into `slot`'s `DormantRecallStage`
+    /// (used when restoring a Honeycomb anchor whose length exceeds the GPU CoW hot pool).
+    pub(crate) fn park_cow_cold_block(
+        &self,
+        slot: usize,
+        logical_block: usize,
+        valid_tokens: usize,
+        raw_bytes: Vec<u8>,
+    ) -> Result<(), EngError> {
+        let (chunk_id, version) = self
+            .prefix_chain
+            .borrow()
+            .id_and_version(logical_block, slot)
+            .ok_or_else(|| {
+                bad_request(format!(
+                    "park_cow_cold_block missing causal chain for block {logical_block} slot {slot}"
+                ))
+            })?;
+        let mut stages = self.stages.borrow_mut();
+        let stage = stages
+            .get_mut(slot)
+            .ok_or_else(|| bad_request(format!("attention slot {slot} out of range")))?;
+        stage.park_packed_block_bytes(logical_block, valid_tokens, chunk_id, version, raw_bytes)?;
+        stage.tracker_mut().ensure_hot_block(
+            logical_block,
+            (logical_block + 1).saturating_mul(self.config.block_tokens),
+        );
+        stage.tracker_mut().mark_capped(logical_block, chunk_id);
         Ok(())
     }
 
@@ -4109,7 +4630,7 @@ impl StepDormantExecutor {
         }
         self.force_adaptive_next.set(true);
         self.invalidate_all_reuse();
-        if self.is_bounded_hot_pool() {
+        if self.is_bounded_hot_pool() || self.cow_backed {
             return Ok(());
         }
         let committed = p0 + total_rows;
@@ -4155,6 +4676,9 @@ impl StepDormantExecutor {
                     }
                 }
             }
+            return Ok(());
+        }
+        if self.cow_backed {
             return Ok(());
         }
         let visible_keys = pos + 1;
@@ -4468,9 +4992,11 @@ impl StepDormantExecutor {
         stream: &DeviceStream,
         state: &mut State,
     ) -> Result<(), EngError> {
-        if let Some(bounded) = &self.bounded {
+        if !self.cow_backed
+            && let Some(bounded) = &self.bounded
+        {
             self.reset_bounded_hot_pool(stream, state, bounded)?;
-        } else if self.compact.borrow().is_some() {
+        } else if !self.cow_backed && self.compact.borrow().is_some() {
             let full_plane_bytes =
                 plane_bytes(self.full_cache_rows, self.heads_kv, self.head_dim, true);
             let n_slots = self.stages.borrow().len();
@@ -4504,6 +5030,42 @@ impl StepDormantExecutor {
         Ok(())
     }
 
+    /// Synchronizes the active cow-backed session's causal prefix chain and tracker after a
+    /// Honeycomb anchor or snapshot restore of `fed` tokens (without touching `State` planes).
+    pub(crate) fn note_cow_restored_tokens(
+        &self,
+        tokens: &[u32],
+        fed: usize,
+    ) -> Result<(), EngError> {
+        self.explicit_token_range.set((0, 0));
+        self.pending_running_reset.set(false);
+        self.force_adaptive_next.set(true);
+        self.invalidate_all_reuse();
+        *self.initial_recurrent_basis.borrow_mut() = gdn_zero_basis();
+        self.prefix_chain.borrow_mut().reset();
+        for stage in self.stages.borrow_mut().iter_mut() {
+            stage.reset()?;
+        }
+        if fed == 0 {
+            return Ok(());
+        }
+        if tokens.len() < fed {
+            return Err(bad_request(format!(
+                "cow restore of {fed} tokens requires at least {fed} prefix tokens"
+            )));
+        }
+        let atoms: Vec<SequenceAtom> = tokens[..fed]
+            .iter()
+            .copied()
+            .map(SequenceAtom::TokenId)
+            .collect();
+        self.write_chain_atoms(0, &atoms)?;
+        for stage in self.stages.borrow_mut().iter_mut() {
+            stage.tracker_mut().seed_hot(fed);
+        }
+        Ok(())
+    }
+
     /// Synchronizes the active session's dormant tracker and causal prefix chain after a host
     /// `StateSnapshot` is imported directly onto device KV buffers (all `[0..fed)` are resident).
     pub(crate) fn note_imported_snapshot(
@@ -4526,7 +5088,9 @@ impl StepDormantExecutor {
         for stage in self.stages.borrow_mut().iter_mut() {
             stage.reset()?;
         }
-        if let Some(bounded) = &self.bounded {
+        if !self.cow_backed
+            && let Some(bounded) = &self.bounded
+        {
             let bt = self.config.block_tokens;
             let full_blocks = self.full_cache_rows.div_ceil(bt);
             let n_slots = self.stages.borrow().len();
@@ -4561,6 +5125,9 @@ impl StepDormantExecutor {
         let num_blocks = fed.div_ceil(bt);
         for stage in self.stages.borrow_mut().iter_mut() {
             stage.tracker_mut().seed_hot(fed);
+        }
+        if self.cow_backed {
+            return Ok(());
         }
         if let Some(bounded) = &self.bounded {
             if fed > bounded.hot_pool_rows {
@@ -6001,10 +6568,12 @@ pub(crate) fn plan_dormant_physical_backing(
         .ok_or_else(|| EngError::MemoryPlan("dormant logical KV bytes overflow".into()))?;
 
     let hot_pool_blocks = bounded_hot_pool_blocks(cfg, inputs.prefill_chunk_rows);
+    let gpu_cow_on =
+        crate::family::session_park::gpu_cow_wanted_with_default(false).unwrap_or(false);
     let use_bounded = cfg.mode == DormantMode::Exact
         && cfg.compact_vram
         && cfg.peer.is_none()
-        && sessions <= 1
+        && (sessions <= 1 || gpu_cow_on)
         && bounded_hot_geometry_ok(spec, q8_kv, bt)
         && hot_pool_blocks < logical_blocks;
 

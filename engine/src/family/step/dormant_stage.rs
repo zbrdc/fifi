@@ -4246,6 +4246,105 @@ impl DormantRecallStage {
         Ok(cur_pinned - pinned_offset)
     }
 
+    /// Returns `true` iff `block_idx` is already parked under `(chunk_id, valid_tokens)` with
+    /// live backing in host RAM or local NVMe.
+    pub(crate) fn has_parked_chunk(
+        &self,
+        block_idx: usize,
+        chunk_id: ChunkId,
+        valid_tokens: usize,
+    ) -> bool {
+        let Some(meta) = self.parked.get(&block_idx) else {
+            return false;
+        };
+        if meta.chunk_id != chunk_id || meta.valid_tokens != valid_tokens {
+            return false;
+        }
+        let Ok(key) = block_park_key(
+            self.entry_id,
+            block_idx,
+            chunk_id,
+            &self.layout,
+            valid_tokens,
+        ) else {
+            return false;
+        };
+        if self.store.peek_exact(&key).is_some() {
+            return true;
+        }
+        #[cfg(unix)]
+        if self
+            .nvme_spill
+            .as_ref()
+            .is_some_and(|s| s.contains(block_idx, chunk_id))
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Parks an already-packed canonical [`BlockPlaneLayout`] host payload for `logical_block_idx`
+    /// into RAM `ParkStore` (spilling oldest RAM blocks to local `NvmeSpillFile` when needed),
+    /// reusing the exact SHA-256 verification and `SharedDiskBudget` accounting of
+    /// [`Self::demote_block_at_inner`].
+    pub(crate) fn park_packed_block_bytes(
+        &mut self,
+        logical_block_idx: usize,
+        valid_tokens: usize,
+        chunk_id: ChunkId,
+        version: u64,
+        raw_bytes: Vec<u8>,
+    ) -> Result<(), EngError> {
+        if self.peer.is_some() {
+            return Err(bad_request(
+                "park_packed_block_bytes is not supported with PeerKvTier",
+            ));
+        }
+        let expected_bytes = self.layout.block_payload_bytes(valid_tokens)?;
+        if raw_bytes.len() != expected_bytes {
+            return Err(bad_request(format!(
+                "packed block {logical_block_idx} payload {} B != expected {expected_bytes} B",
+                raw_bytes.len()
+            )));
+        }
+        let old_meta = self.parked.get(&logical_block_idx).copied();
+        let payload = build_verified_payload(raw_bytes)?;
+        self.park_host_payload(
+            logical_block_idx,
+            chunk_id,
+            valid_tokens,
+            payload,
+            expected_bytes,
+        )?;
+        if let Some(prev) = old_meta
+            && prev.chunk_id != chunk_id
+        {
+            self.cleanup_replaced_chunk(logical_block_idx, prev);
+        }
+        self.chunk_to_block.insert(chunk_id, logical_block_idx);
+        self.parked.insert(
+            logical_block_idx,
+            ParkedBlockMeta {
+                chunk_id,
+                valid_tokens,
+                version,
+            },
+        );
+        Ok(())
+    }
+
+    /// Returns the SHA-256-verified packed [`BlockPlaneLayout`] bytes of a parked cold block
+    /// without mutating residency (used by Honeycomb `save_loop_step_cow_anchor` and snapshot
+    /// export when blocks reside in RAM or NVMe).
+    pub(crate) fn read_parked_block_bytes_readonly(
+        &mut self,
+        block_idx: usize,
+        chunk_id: ChunkId,
+    ) -> Result<Vec<u8>, EngError> {
+        let (_valid_tokens, payload) = self.read_parked_payload_readonly(block_idx, chunk_id)?;
+        Ok(payload.kv_rows.clone())
+    }
+
     /// Stages a batch of cold parked blocks `(logical_block_idx, chunk_id, dst_phys_block)` into
     /// `planes` (a wave-staging device buffer of capacity `device_capacity`) using `self.pinned`
     /// and `self.copy_stream`, coalescing contiguous `dst_phys_block` runs into slab-major bulk

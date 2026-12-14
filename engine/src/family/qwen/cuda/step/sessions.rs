@@ -894,13 +894,14 @@ impl LoopStep<'_> {
         kind: crate::family::session_park::AnchorKind,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<bool, EngError> {
-        let (a, c, s, st) = (
+        let (a, c, s, st, d) = (
             self.active_cow.as_ref(),
             &self.ctx,
             &self.stream,
             &self.state,
+            self.dormant.as_deref(),
         );
-        save_cow_park_anchor_opt(a, park, c, s, st, key, kind, cancel)
+        save_cow_park_anchor_opt(a, park, c, s, st, d, key, kind, cancel)
     }
 
     pub(crate) fn restore_cow_park_anchor(
@@ -909,8 +910,12 @@ impl LoopStep<'_> {
         prompt: &[u32],
         limit: usize,
     ) -> Result<usize, EngError> {
-        let (p, a) = (self.cow_pool.as_ref(), self.active_cow.as_mut());
-        restore_cow_park_anchor_opt(p, a, park, &self.stream, &self.state, prompt, limit)
+        let (p, a, d) = (
+            self.cow_pool.as_ref(),
+            self.active_cow.as_mut(),
+            self.dormant.as_deref(),
+        );
+        restore_cow_park_anchor_opt(p, a, park, &self.stream, &self.state, d, prompt, limit)
     }
 
     /// Resets the step residual cursor after a snapshot or anchor state restore.
@@ -973,6 +978,10 @@ impl LoopStep<'_> {
         });
         self.batched_window
             && self.check_sessions().is_ok()
+            && !self
+                .dormant
+                .as_ref()
+                .is_some_and(StepDormantExecutor::is_cow_backed)
             && norms_ok
             && self.spec.sliding_per_slot.is_none()
             && self.spec.visit_kv_pairs.is_none()

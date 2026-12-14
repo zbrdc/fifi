@@ -2795,6 +2795,123 @@ impl GpuKvBlockPool {
         Ok(at)
     }
 
+    /// Reads positions `0..fed` of `layer` into canonical `StateSnapshot` layout, supporting
+    /// sequences with evicted (`NULL_BLOCK`) blocks by fetching their packed `BlockPlaneLayout`
+    /// bytes through `read_cold(logical_block)` without round-tripping through GPU VRAM.
+    pub(crate) fn read_layer_snapshot_tiered(
+        &self,
+        stream: &DeviceStream,
+        layer: usize,
+        seq: &GpuKvSequenceHandle,
+        fed: usize,
+        out: &mut [u8],
+        mut read_cold: impl FnMut(usize) -> Result<Vec<u8>, EngError>,
+    ) -> Result<usize, EngError> {
+        if fed == 0 {
+            return Ok(0);
+        }
+        let need_blocks = fed.div_ceil(KV8_BT_BLOCK_TOKENS);
+        if seq.host_blocks.len() < need_blocks {
+            return Err(EngError::BadRequest(format!(
+                "gpu_kv_pool: snapshot fed {fed} exceeds mapped blocks {}",
+                seq.host_blocks.len()
+            )));
+        }
+        if seq
+            .host_blocks
+            .iter()
+            .take(need_blocks)
+            .all(|&p| p != NULL_BLOCK)
+        {
+            return self.read_layer_snapshot(stream, layer, seq, fed, out);
+        }
+        let slab = self.layers.get(layer).ok_or_else(|| {
+            EngError::BadRequest(format!("gpu_kv_pool: layer {layer} out of range"))
+        })?;
+        let expected_cold_bytes = self.bytes_per_block() / self.layers.len();
+        let mut cold_map = HashMap::new();
+        for (b, &phys) in seq.host_blocks.iter().take(need_blocks).enumerate() {
+            if phys == NULL_BLOCK {
+                let bytes = read_cold(b)?;
+                if bytes.len() != expected_cold_bytes {
+                    return Err(EngError::Checkpoint(format!(
+                        "gpu_kv_pool: tiered snapshot cold block {b} bytes {} != expected {expected_cold_bytes}",
+                        bytes.len()
+                    )));
+                }
+                cold_map.insert(b, bytes);
+            }
+        }
+        let mut at = 0usize;
+        let mut plane_base_off = 0usize;
+        for (buf, is_scale, unit) in slab.plane_buffers_with_kind() {
+            let head_block_bytes = KV8_BT_BLOCK_TOKENS * unit;
+            for kv_head in 0..self.shape.n_kv_head {
+                let head_off = plane_base_off + kv_head * head_block_bytes;
+                for (b, &phys) in seq.host_blocks.iter().take(need_blocks).enumerate() {
+                    let len = (fed - b * KV8_BT_BLOCK_TOKENS).min(KV8_BT_BLOCK_TOKENS);
+                    let bytes = len * unit;
+                    if phys != NULL_BLOCK {
+                        let src_off =
+                            self.shape
+                                .plane_block_byte_offset(is_scale, kv_head, phys as usize);
+                        buf.read_at(stream, src_off, &mut out[at..at + bytes])?;
+                    } else {
+                        let cold = &cold_map[&b];
+                        out[at..at + bytes].copy_from_slice(&cold[head_off..head_off + bytes]);
+                    }
+                    at += bytes;
+                }
+            }
+            plane_base_off += self.shape.n_kv_head * head_block_bytes;
+        }
+        Ok(at)
+    }
+
+    /// Prepares `seq` in-place for a tiered restore of `fed` tokens where `cold_range` full
+    /// blocks remain unmapped (`NULL_BLOCK`, parked in host RAM/NVMe) while all other blocks in
+    /// `0..need_blocks` receive freshly allocated hot physical blocks in `GpuKvBlockPool`.
+    pub(crate) fn prepare_tiered_restore_handle(
+        &mut self,
+        stream: &DeviceStream,
+        seq: &mut GpuKvSequenceHandle,
+        fed: usize,
+        cold_range: std::ops::Range<usize>,
+    ) -> Result<(), EngError> {
+        let need_blocks = fed.div_ceil(KV8_BT_BLOCK_TOKENS);
+        if need_blocks > seq.max_blocks {
+            return Err(EngError::ContextLimit(format!(
+                "gpu_kv_pool: tiered restore needs {need_blocks} blocks > max_blocks {}",
+                seq.max_blocks
+            )));
+        }
+        self.reset_handle_in_place(stream, seq)?;
+        let hot_count = (0..need_blocks).filter(|b| !cold_range.contains(b)).count();
+        self.ensure_available_blocks(hot_count)?;
+        let allocated = self.allocate_blocks(hot_count)?;
+        let mut alloc_iter = allocated.into_iter();
+        let mut table = Vec::with_capacity(need_blocks);
+        for b in 0..need_blocks {
+            if cold_range.contains(&b) {
+                table.push(NULL_BLOCK);
+            } else {
+                table.push(alloc_iter.next().expect("exact hot_count allocated"));
+            }
+        }
+        if let Err(err) = upload_block_table_prefix(stream, &seq.device_table, 0, &table) {
+            for phys in table {
+                if phys != NULL_BLOCK {
+                    let _ = self.pool.release(phys);
+                }
+            }
+            return Err(err);
+        }
+        seq.host_blocks = table;
+        seq.token_len = fed;
+        seq.shared_prefix_blocks = 0;
+        Ok(())
+    }
+
     /// Writes positions `skip_tokens..fed` of `layer` from a contiguous `BoltSnapshot` layer slice
     /// (`0..fed`) into `seq`'s block-table slab, skipping the `0..skip_tokens` prefix already
     /// pinned on the GPU (`skip_tokens` must be a multiple of 128).
@@ -2932,6 +3049,13 @@ impl GpuKvBlockPool {
             let _ = self.evict_lru(n)?;
         }
         Ok(())
+    }
+
+    /// Attempts to make at least `n` physical blocks available via free list, VMM growth, and
+    /// idle `PrefixBlockCache` LRU eviction, returning the resulting `available_blocks()`.
+    pub(crate) fn try_ensure_available_blocks(&mut self, n: usize) -> Result<usize, EngError> {
+        self.ensure_available_blocks(n)?;
+        Ok(self.pool.available_blocks())
     }
 
     fn allocate_blocks(&mut self, n: usize) -> Result<Vec<u32>, EngError> {
@@ -3218,9 +3342,9 @@ impl GpuKvBlockPool {
             for (buf, is_scale, unit) in layer.plane_buffers_with_kind() {
                 let block_bytes = KV8_BT_BLOCK_TOKENS * unit;
                 for kv_head in 0..self.shape.n_kv_head {
-                    let off =
-                        self.shape
-                            .plane_block_byte_offset(is_scale, kv_head, phys as usize);
+                    let off = self
+                        .shape
+                        .plane_block_byte_offset(is_scale, kv_head, phys as usize);
                     let end = off.checked_add(block_bytes).ok_or_else(|| {
                         EngError::BadRequest("gpu_kv_pool: zero_phys_block offset overflow".into())
                     })?;
@@ -3271,9 +3395,9 @@ impl GpuKvBlockPool {
             let bytes = KV8_BT_BLOCK_TOKENS * unit;
             for kv_head in 0..self.shape.n_kv_head {
                 let end = at + bytes;
-                let src_off =
-                    self.shape
-                        .plane_block_byte_offset(is_scale, kv_head, phys as usize);
+                let src_off = self
+                    .shape
+                    .plane_block_byte_offset(is_scale, kv_head, phys as usize);
                 buf.read_at(stream, src_off, &mut out[at..end])?;
                 at = end;
             }
@@ -3311,9 +3435,9 @@ impl GpuKvBlockPool {
             let bytes = KV8_BT_BLOCK_TOKENS * unit;
             for kv_head in 0..self.shape.n_kv_head {
                 let end = at + bytes;
-                let dst_off =
-                    self.shape
-                        .plane_block_byte_offset(is_scale, kv_head, phys as usize);
+                let dst_off = self
+                    .shape
+                    .plane_block_byte_offset(is_scale, kv_head, phys as usize);
                 buf.write_at(stream, dst_off, &data[at..end])?;
                 at = end;
             }

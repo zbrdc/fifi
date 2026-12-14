@@ -9845,6 +9845,36 @@ impl SessionParkStore {
         kind: AnchorKind,
         cancel: &AtomicBool,
     ) -> Result<bool, EngError> {
+        self.save_loop_step_cow_anchor_with_cold(
+            ctx,
+            stream,
+            state,
+            cow_pool,
+            cow_handle,
+            key,
+            kind,
+            cancel,
+            |_slot, block_idx| {
+                Err(bad_request(format!(
+                    "loop step cow anchor encountered cold block {block_idx} without cold reader"
+                )))
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_loop_step_cow_anchor_with_cold(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: &State,
+        cow_pool: &mut crate::kernels::cuda::resident::gpu_kv_pool::GpuKvBlockPool,
+        cow_handle: &crate::kernels::cuda::resident::gpu_kv_pool::GpuKvSequenceHandle,
+        key: &[u32],
+        kind: AnchorKind,
+        cancel: &AtomicBool,
+        mut read_cold_block: impl FnMut(usize, usize) -> Result<Vec<u8>, EngError>,
+    ) -> Result<bool, EngError> {
         if !self.config.accepts_anchor_kind(kind) || key.len() < 2 || cancel.load(Ordering::SeqCst)
         {
             let _ = self.telemetry.take_save_hint();
@@ -9921,20 +9951,54 @@ impl SessionParkStore {
                 let phys_slice = host_blocks
                     .get(b_start..b_start + run_len)
                     .ok_or_else(|| bad_request("loop step cow anchor block out of range"))?;
-                let phys_blocks: Vec<usize> = phys_slice.iter().map(|&p| p as usize).collect();
-                let planes = cow_pool.layer_plane_buffers(slot)?;
-                let mut stg = staging.borrow_mut();
-                read_q8_cow_block_run_coalesced(
-                    ctx,
-                    d2h_stream,
-                    &mut stg,
-                    &slab_layout,
-                    slab_shape,
-                    planes,
-                    &phys_blocks,
-                    block_tokens,
-                    cancel,
-                )
+                if phys_slice
+                    .iter()
+                    .all(|&p| p != crate::sched::paged_pool::NULL_BLOCK)
+                {
+                    let phys_blocks: Vec<usize> = phys_slice.iter().map(|&p| p as usize).collect();
+                    let planes = cow_pool.layer_plane_buffers(slot)?;
+                    let mut stg = staging.borrow_mut();
+                    read_q8_cow_block_run_coalesced(
+                        ctx,
+                        d2h_stream,
+                        &mut stg,
+                        &slab_layout,
+                        slab_shape,
+                        planes,
+                        &phys_blocks,
+                        block_tokens,
+                        cancel,
+                    )
+                } else {
+                    let mut out = Vec::with_capacity(run_len);
+                    for (offset, &phys) in phys_slice.iter().enumerate() {
+                        if cancel.load(Ordering::SeqCst) {
+                            return Ok(None);
+                        }
+                        if phys == crate::sched::paged_pool::NULL_BLOCK {
+                            out.push(read_cold_block(slot, b_start + offset)?);
+                        } else {
+                            let planes = cow_pool.layer_plane_buffers(slot)?;
+                            let mut stg = staging.borrow_mut();
+                            let Some(bytes) = read_q8_cow_slices_chunked(
+                                ctx,
+                                d2h_stream,
+                                &mut stg,
+                                &slab_layout,
+                                slab_shape,
+                                planes,
+                                phys as usize,
+                                block_tokens,
+                                cancel,
+                            )?
+                            else {
+                                return Ok(None);
+                            };
+                            out.push(bytes);
+                        }
+                    }
+                    Ok(Some(out))
+                }
             },
             || {
                 let mut stg = staging.borrow_mut();
@@ -10024,6 +10088,38 @@ impl SessionParkStore {
         prompt: &[u32],
         limit: usize,
     ) -> Result<usize, EngError> {
+        self.restore_loop_step_cow_anchor_with_cold(
+            stream,
+            state,
+            cow_pool,
+            cow_handle,
+            active_ns,
+            prompt,
+            limit,
+            false,
+            |_tokens, _fed| Ok(()),
+            |_slot, block_idx, _valid_tokens, _bytes| {
+                Err(bad_request(format!(
+                    "loop step cow restore cold park block {block_idx} without cold sink"
+                )))
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn restore_loop_step_cow_anchor_with_cold(
+        &mut self,
+        stream: &DeviceStream,
+        state: &State,
+        cow_pool: &mut crate::kernels::cuda::resident::gpu_kv_pool::GpuKvBlockPool,
+        cow_handle: &mut crate::kernels::cuda::resident::gpu_kv_pool::GpuKvSequenceHandle,
+        active_ns: [u8; 32],
+        prompt: &[u32],
+        limit: usize,
+        allow_cold_split: bool,
+        mut on_restored: impl FnMut(&[u32], usize) -> Result<(), EngError>,
+        mut park_cold_block: impl FnMut(usize, usize, usize, Vec<u8>) -> Result<(), EngError>,
+    ) -> Result<usize, EngError> {
         let total_t0 = Instant::now();
         let _ = self.telemetry.take_restore_skip_blocks();
         if !self.config.any_armed() || prompt.len() < 2 {
@@ -10067,10 +10163,29 @@ impl SessionParkStore {
         if cow_handle.host_blocks().is_empty() {
             cow_handle.set_namespace(active_ns)?;
         }
-        let gpu_matched = cow_pool.attach_prefix_in_place(stream, cow_handle, prompt, fed)?;
+        let need_blocks = fed.div_ceil(block_tokens);
+        let hot_cap = cow_pool.max_blocks().saturating_sub(1);
+        let split_cold = allow_cold_split && need_blocks > hot_cap && hot_cap >= 2;
+        let gpu_matched = if split_cold {
+            let sink_keep = 2.min(anchor.full_blocks).min(hot_cap.saturating_sub(1));
+            let tail_keep = hot_cap.saturating_sub(sink_keep).max(1);
+            let hot_tail_start = need_blocks
+                .saturating_sub(tail_keep)
+                .clamp(sink_keep, anchor.full_blocks);
+            cow_pool.prepare_tiered_restore_handle(
+                stream,
+                cow_handle,
+                fed,
+                sink_keep..hot_tail_start,
+            )?;
+            0
+        } else {
+            cow_pool.attach_prefix_in_place(stream, cow_handle, prompt, fed)?
+        };
         let gpu_matched_blocks = gpu_matched / block_tokens;
 
         state.reset(stream)?;
+        on_restored(&anchor.key[..fed], fed)?;
         let gdn_t0 = Instant::now();
         if let Some((ring, record)) = state.delta_buffers_opt() {
             ring.write_at(stream, 0, &anchor.gdn.buffers[0])?;
@@ -10096,21 +10211,24 @@ impl SessionParkStore {
                 continue;
             }
             if !bytes.is_empty() {
-                let phys = *cow_handle
+                let phys_u32 = *cow_handle
                     .host_blocks()
                     .get(b)
-                    .ok_or_else(|| bad_request("loop step cow restore block out of range"))?
-                    as usize;
-                let planes = cow_pool.layer_plane_buffers(slot)?;
-                write_q8_cow_slices_sync(
-                    stream,
-                    &slab_layout,
-                    slab_shape,
-                    planes,
-                    phys,
-                    block_tokens,
-                    bytes,
-                )?;
+                    .ok_or_else(|| bad_request("loop step cow restore block out of range"))?;
+                if phys_u32 == crate::sched::paged_pool::NULL_BLOCK {
+                    park_cold_block(slot, b, block_tokens, bytes.clone())?;
+                } else {
+                    let planes = cow_pool.layer_plane_buffers(slot)?;
+                    write_q8_cow_slices_sync(
+                        stream,
+                        &slab_layout,
+                        slab_shape,
+                        planes,
+                        phys_u32 as usize,
+                        block_tokens,
+                        bytes,
+                    )?;
+                }
                 blocks_restored = blocks_restored.saturating_add(1);
                 timings.push((*tier, bytes.len() as u64, *ns));
             }

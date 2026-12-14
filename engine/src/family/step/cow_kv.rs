@@ -214,8 +214,9 @@ mod cuda {
         GpuCowLayoutTerms, ScopedCausalNamespace, gpu_cow_scoped_namespace,
     };
     use crate::family::step::dormant_exec::{
-        DormantExecConfig, DormantPhysicalPlan, DormantSessionGuard, StepDormantExecutor,
-        StepPlanSpec, open_step_state_and_dormant_with_plan,
+        DormantExecConfig, DormantGpuBackingMode, DormantMode, DormantPhysicalPlan,
+        DormantSessionGuard, StepDormantExecutor, StepPlanSpec,
+        open_step_state_and_dormant_with_plan,
     };
     use crate::family::step::layout::StepStateLayout;
     use crate::family::step::progressive_kv::DEFAULT_INITIAL_PHYSICAL_TOKENS;
@@ -263,6 +264,7 @@ mod cuda {
         geom: CowKvGeometry,
         family: &'static str,
         max_blocks_per_seq: usize,
+        dormant_backed: bool,
         window_rows_buf: RefCell<Option<DeviceBuffer>>,
         cascade_enabled: bool,
         cascade_dispatches: Cell<u64>,
@@ -285,7 +287,7 @@ mod cuda {
 
     impl StepCowPool {
         /// Opens a shared GPU CoW KV8 block pool when `FIFI_HONEYCOMB_GPU_COW=1` is opted in.
-        /// Fails closed if explicitly requested on an unsupported geometry or alongside dormant KV.
+        /// Fails closed if explicitly requested on an unsupported geometry or unsupported dormant mode.
         #[allow(clippy::too_many_arguments)]
         pub(crate) fn open(
             ctx: &CudaContext,
@@ -296,7 +298,8 @@ mod cuda {
             sessions: usize,
             keep_free: u64,
             delta_per_session: u64,
-            dormant_on: bool,
+            dormant_cfg: Option<&DormantExecConfig>,
+            dormant_hot_blocks: Option<usize>,
             vmm_ledger: Option<&Arc<ResourceLedger>>,
             vmm_switch_cfg: VmmSwitchConfig,
         ) -> Result<Option<Self>, EngError> {
@@ -304,11 +307,6 @@ mod cuda {
             let wanted = gpu_cow_wanted_with_default(false)?;
             if !wanted {
                 return Ok(None);
-            }
-            if dormant_on {
-                return Err(EngError::BadRequest(format!(
-                    "{family}: {GPU_COW_VAR}=1 cannot be combined with FIFI_KV_DORMANT_RECALL=1"
-                )));
             }
             if !geom.is_supported() {
                 return Err(EngError::BadRequest(format!(
@@ -322,23 +320,56 @@ mod cuda {
                     geom.kv_transform.tag()
                 )));
             }
+            let logical_cells = trained_ceiling_cells.max(ceiling_cells);
+            let dormant_backed = dormant_cfg.is_some();
+            let working_set_reserve = if let Some(cfg) = dormant_cfg {
+                if cfg.mode != DormantMode::Exact {
+                    return Err(EngError::BadRequest(format!(
+                        "{family}: {GPU_COW_VAR}=1 with FIFI_KV_DORMANT_RECALL=1 requires FIFI_KV_DORMANT_MODE=exact"
+                    )));
+                }
+                if cfg.block_tokens != KV8_BT_BLOCK_TOKENS {
+                    return Err(EngError::BadRequest(format!(
+                        "{family}: {GPU_COW_VAR}=1 with FIFI_KV_DORMANT_RECALL=1 requires block_tokens={KV8_BT_BLOCK_TOKENS} (got {})",
+                        cfg.block_tokens
+                    )));
+                }
+                if cfg.peer.is_some() {
+                    return Err(EngError::BadRequest(format!(
+                        "{family}: {GPU_COW_VAR}=1 with FIFI_KV_DORMANT_RECALL=1 does not support PeerKvTier"
+                    )));
+                }
+                StepDormantExecutor::cow_dormant_working_set_bytes(
+                    logical_cells,
+                    dormant_hot_blocks.unwrap_or_else(|| cfg.high_watermark_blocks.max(2)),
+                    geom.heads_kv,
+                    geom.head_dim,
+                    cfg.block_tokens,
+                )?
+            } else {
+                0
+            };
             let free = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
             let bytes_per_block = geom.bytes_per_block();
-            let total_blocks = plan_cow_pool_blocks(
+            let effective_keep_free = keep_free.saturating_add(working_set_reserve);
+            let mut total_blocks = plan_cow_pool_blocks(
                 free,
-                keep_free,
+                effective_keep_free,
                 delta_per_session,
                 sessions,
-                trained_ceiling_cells.max(ceiling_cells),
+                logical_cells,
                 bytes_per_block,
             );
+            if let Some(hot_b) = dormant_hot_blocks {
+                total_blocks = total_blocks.min(hot_b.saturating_add(1));
+            }
             if total_blocks < 2 {
                 return Err(EngError::MemoryPlan(format!(
                     "{family}: {GPU_COW_VAR}=1 insufficient post-weight VRAM ({:.1} MiB free, \
                      need >= {:.1} MiB for 2 blocks beside {:.1} MiB keep_free + {:.1} MiB recurrent)",
                     free as f64 / (1024.0 * 1024.0),
                     (bytes_per_block * 2) as f64 / (1024.0 * 1024.0),
-                    keep_free as f64 / (1024.0 * 1024.0),
+                    effective_keep_free as f64 / (1024.0 * 1024.0),
                     (delta_per_session.saturating_mul(sessions.max(1) as u64)) as f64
                         / (1024.0 * 1024.0),
                 )));
@@ -349,11 +380,14 @@ mod cuda {
                 let owner_label = format!("{family}.step_cow_pool");
                 let owner = ledger.register_owner(ResourceOwnerKind::PagedKv, &owner_label);
                 let hooks = ledger.device_vmm_hooks(owner, ResourceCategory::GlobalKv);
-                let max_va_blocks = trained_ceiling_cells
-                    .max(ceiling_cells)
-                    .div_ceil(KV8_BT_BLOCK_TOKENS)
-                    .saturating_add(1)
-                    .max(total_blocks);
+                let max_va_blocks = if dormant_backed {
+                    total_blocks
+                } else {
+                    logical_cells
+                        .div_ceil(KV8_BT_BLOCK_TOKENS)
+                        .saturating_add(1)
+                        .max(total_blocks)
+                };
                 let initial_blocks = ceiling_cells
                     .min(DEFAULT_INITIAL_PHYSICAL_TOKENS)
                     .div_ceil(KV8_BT_BLOCK_TOKENS)
@@ -409,11 +443,14 @@ mod cuda {
                 vram_bytes as f64 / (1024.0 * 1024.0),
                 geom.kv_transform.tag(),
             );
-            let max_blocks_per_seq = trained_ceiling_cells
-                .max(ceiling_cells)
-                .div_ceil(KV8_BT_BLOCK_TOKENS)
-                .min(gpu_pool.max_blocks().saturating_sub(1))
-                .max(1);
+            let max_blocks_per_seq = if dormant_backed {
+                logical_cells.div_ceil(KV8_BT_BLOCK_TOKENS).max(1)
+            } else {
+                logical_cells
+                    .div_ceil(KV8_BT_BLOCK_TOKENS)
+                    .min(gpu_pool.max_blocks().saturating_sub(1))
+                    .max(1)
+            };
             let domain = format!("{family}.loop_step:{}", geom.kv_transform.tag());
             let ns = gpu_cow_scoped_namespace(
                 &domain,
@@ -453,6 +490,7 @@ mod cuda {
                 geom,
                 family,
                 max_blocks_per_seq,
+                dormant_backed,
                 window_rows_buf: RefCell::new(None),
                 cascade_enabled,
                 cascade_dispatches: Cell::new(0),
@@ -495,8 +533,11 @@ mod cuda {
         }
 
         /// Maximum logical cells reachable through elastic VMM growth (or current usable cells
-        /// for conventional fixed slabs).
+        /// for conventional fixed slabs; full logical ceiling when tiered with dormant recall).
         pub(crate) fn max_usable_cells(&self) -> usize {
+            if self.dormant_backed {
+                return self.max_blocks_per_seq.saturating_mul(KV8_BT_BLOCK_TOKENS);
+            }
             let p = self.pool.borrow();
             p.max_blocks()
                 .saturating_sub(1)
@@ -773,6 +814,7 @@ mod cuda {
                 geom,
                 family: "qwen36-test",
                 max_blocks_per_seq,
+                dormant_backed: false,
                 window_rows_buf: RefCell::new(None),
                 cascade_enabled: false,
                 cascade_dispatches: Cell::new(0),
@@ -819,11 +861,88 @@ mod cuda {
             end_pos: usize,
             active_ns: [u8; 32],
         ) -> Result<(), EngError> {
+            let _ = self
+                .ensure_writable_with_dormant(ctx, stream, start_pos, end_pos, active_ns, None)?;
+            Ok(())
+        }
+
+        /// Ensures `[start_pos..end_pos)` is writable in `GpuKvBlockPool`, first evicting
+        /// eligible older full blocks to `dormant` (RAM/NVMe) if free physical blocks or the
+        /// high watermark require it. Returns `Ok(true)` iff any block was evicted to cold tiers.
+        pub(crate) fn ensure_writable_with_dormant(
+            &mut self,
+            ctx: &CudaContext,
+            stream: &DeviceStream,
+            start_pos: usize,
+            end_pos: usize,
+            active_ns: [u8; 32],
+            dormant: Option<&StepDormantExecutor>,
+        ) -> Result<bool, EngError> {
             let mut pool = self.pool.borrow_mut();
             if self.handle.host_blocks().is_empty() && *self.handle.namespace() != active_ns {
                 self.handle.set_namespace(active_ns)?;
             }
-            pool.ensure_writable_range(ctx, stream, &mut self.handle, start_pos, end_pos)
+            let mut evicted_any = false;
+            if let Some(d) = dormant
+                && d.is_cow_backed()
+                && end_pos > start_pos
+            {
+                let first_blk = start_pos / KV8_BT_BLOCK_TOKENS;
+                let last_blk = (end_pos - 1) / KV8_BT_BLOCK_TOKENS;
+                let mut need_blocks = 0usize;
+                let hb = self.handle.host_blocks();
+                for b in first_blk..=last_blk {
+                    match hb.get(b).copied() {
+                        None | Some(crate::sched::paged_pool::NULL_BLOCK) => {
+                            need_blocks += 1;
+                        }
+                        Some(phys) => {
+                            if pool.refcount(phys).unwrap_or(1) > 1 {
+                                need_blocks += 1;
+                            }
+                        }
+                    }
+                }
+                if need_blocks > 0 || self.handle.hot_block_count() > 0 {
+                    let evicted = d.evict_cow_blocks_if_needed(
+                        ctx,
+                        stream,
+                        &mut pool,
+                        &mut self.handle,
+                        start_pos,
+                        Some((first_blk, last_blk)),
+                        need_blocks,
+                    )?;
+                    evicted_any = evicted > 0;
+                }
+            }
+            pool.ensure_writable_range(ctx, stream, &mut self.handle, start_pos, end_pos)?;
+            Ok(evicted_any)
+        }
+
+        /// Enforces the dormant high-to-low watermark on this CoW handle after prefill or decode
+        /// block completion. Returns `Ok(true)` iff any block was evicted to cold tiers.
+        pub(crate) fn evict_watermark_if_needed(
+            &mut self,
+            ctx: &CudaContext,
+            stream: &DeviceStream,
+            visible_end: usize,
+            dormant: Option<&StepDormantExecutor>,
+        ) -> Result<bool, EngError> {
+            let Some(d) = dormant.filter(|d| d.is_cow_backed()) else {
+                return Ok(false);
+            };
+            let mut pool = self.pool.borrow_mut();
+            let evicted = d.evict_cow_blocks_if_needed(
+                ctx,
+                stream,
+                &mut pool,
+                &mut self.handle,
+                visible_end,
+                None,
+                0,
+            )?;
+            Ok(evicted > 0)
         }
 
         pub(crate) fn reset_in_place(
@@ -850,8 +969,8 @@ mod cuda {
         }
 
         /// Exports DeltaNet recurrent+conv state from `state` plus `0..fed` KV8 planes directly
-        /// from `GpuKvBlockPool` into the canonical [`StateSnapshot`] format (bit-identical to
-        /// contiguous `LoopStep` snapshots).
+        /// from `GpuKvBlockPool` (and any cold `StepDormantExecutor` blocks) into the canonical
+        /// [`SessionParkStore`] anchor format.
         #[allow(clippy::too_many_arguments)]
         pub(crate) fn save_park_anchor(
             &self,
@@ -859,12 +978,13 @@ mod cuda {
             ctx: &CudaContext,
             stream: &DeviceStream,
             state: &State,
+            dormant: Option<&StepDormantExecutor>,
             key: &[u32],
             kind: crate::family::session_park::AnchorKind,
             cancel: &std::sync::atomic::AtomicBool,
         ) -> Result<bool, EngError> {
             let mut pool = self.pool.borrow_mut();
-            park.save_loop_step_cow_anchor(
+            park.save_loop_step_cow_anchor_with_cold(
                 ctx,
                 stream,
                 state,
@@ -873,20 +993,31 @@ mod cuda {
                 key,
                 kind,
                 cancel,
+                |slot, block_idx| {
+                    let d = dormant.ok_or_else(|| {
+                        EngError::BadRequest(format!(
+                            "save_park_anchor encountered cold block {block_idx} without dormant executor"
+                        ))
+                    })?;
+                    d.read_cow_cold_block(slot, block_idx)
+                },
             )
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub(crate) fn restore_park_anchor(
             &mut self,
             park: &mut crate::family::session_park::SessionParkStore,
             stream: &DeviceStream,
             state: &State,
+            dormant: Option<&StepDormantExecutor>,
             active_ns: [u8; 32],
             prompt: &[u32],
             limit: usize,
         ) -> Result<usize, EngError> {
             let mut pool = self.pool.borrow_mut();
-            park.restore_loop_step_cow_anchor(
+            let cow_dormant = dormant.filter(|d| d.is_cow_backed());
+            park.restore_loop_step_cow_anchor_with_cold(
                 stream,
                 state,
                 &mut pool,
@@ -894,6 +1025,21 @@ mod cuda {
                 active_ns,
                 prompt,
                 limit,
+                cow_dormant.is_some(),
+                |restored_tokens, fed| {
+                    if let Some(d) = cow_dormant {
+                        d.note_cow_restored_tokens(restored_tokens, fed)?;
+                    }
+                    Ok(())
+                },
+                |slot, block_idx, valid_tokens, raw_bytes| {
+                    let d = cow_dormant.ok_or_else(|| {
+                        EngError::BadRequest(format!(
+                            "restore_park_anchor cold park block {block_idx} without dormant executor"
+                        ))
+                    })?;
+                    d.park_cow_cold_block(slot, block_idx, valid_tokens, raw_bytes)
+                },
             )
         }
 
@@ -901,6 +1047,7 @@ mod cuda {
             &self,
             stream: &DeviceStream,
             state: &State,
+            dormant: Option<&StepDormantExecutor>,
             fed: usize,
         ) -> Result<StateSnapshot, EngError> {
             let shape = state.snapshot_shape();
@@ -909,8 +1056,21 @@ mod cuda {
             let mut at = state.export_cuda_fixed_into(stream, &mut data)?;
             let pool = self.pool.borrow();
             for slot in 0..state.attention_slots() {
-                let consumed =
-                    pool.read_layer_snapshot(stream, slot, &self.handle, fed, &mut data[at..])?;
+                let consumed = pool.read_layer_snapshot_tiered(
+                    stream,
+                    slot,
+                    &self.handle,
+                    fed,
+                    &mut data[at..],
+                    |block_idx| {
+                        let d = dormant.ok_or_else(|| {
+                            EngError::BadRequest(format!(
+                                "step cow export_snapshot encountered cold block {block_idx} without dormant executor"
+                            ))
+                        })?;
+                        d.read_cow_cold_block(slot, block_idx)
+                    },
+                )?;
                 at += consumed;
             }
             if at != total_bytes {
@@ -1060,6 +1220,7 @@ mod cuda {
             )?;
             let pool = self.pool.borrow();
             let gated_proj = (!tx.uses_hadamard()).then_some(proj);
+            let has_cold = self.handle.has_cold_blocks();
             pool.with_leased_layer_slab(io.ctx, io.stream, cache_slot, |slab| {
                 if n == 1 {
                     let bt_rows = io.ctx.kv8_bt_rows_prepopulated(
@@ -1080,27 +1241,32 @@ mod cuda {
                             code_scale: Kv8CodeScale::StoredHalf,
                         },
                     )?;
-                    let split = AttnSplit {
-                        max_splits: dims.row_splits,
-                        min_keys: AttnSplit::Q8.min_keys,
-                    };
-                    io.ctx.kv8_bt_decode_multi(
-                        io.stream,
-                        Kv8BtDecodeMultiCall {
-                            slab,
-                            n_head: hq,
-                            ld: if gated_proj.is_some() { ld } else { 0 },
-                            split,
-                            window: 0,
-                            scale: dims.scale,
-                            q: query,
-                            proj: gated_proj,
-                            rows: &bt_rows,
-                            part: part
-                                .range(0, attn_q8_part_bytes_for(1, hq, hd, dims.row_splits)?)?,
-                            out: attended,
-                        },
-                    )
+                    if !has_cold {
+                        let split = AttnSplit {
+                            max_splits: dims.row_splits,
+                            min_keys: AttnSplit::Q8.min_keys,
+                        };
+                        io.ctx.kv8_bt_decode_multi(
+                            io.stream,
+                            Kv8BtDecodeMultiCall {
+                                slab,
+                                n_head: hq,
+                                ld: if gated_proj.is_some() { ld } else { 0 },
+                                split,
+                                window: 0,
+                                scale: dims.scale,
+                                q: query,
+                                proj: gated_proj,
+                                rows: &bt_rows,
+                                part: part.range(
+                                    0,
+                                    attn_q8_part_bytes_for(1, hq, hd, dims.row_splits)?,
+                                )?,
+                                out: attended,
+                            },
+                        )?;
+                    }
+                    Ok(())
                 } else {
                     let bt = self.handle.device_table_range()?;
                     io.ctx.kv8_bt_chunk(
@@ -1117,25 +1283,51 @@ mod cuda {
                             code_scale: Kv8CodeScale::StoredHalf,
                         },
                     )?;
-                    io.ctx.kv8_bt_prefill(
-                        io.stream,
-                        Kv8BtPrefillCall {
-                            slab,
-                            n_head: hq,
-                            ld: if gated_proj.is_some() { ld } else { 0 },
-                            pos0: self.p0,
-                            rows: n,
-                            max_blocks: self.handle.max_blocks(),
-                            window: 0,
-                            scale: dims.scale,
-                            q: query,
-                            proj: gated_proj,
-                            block_table: bt,
-                            out: attended,
-                        },
-                    )
+                    if !has_cold {
+                        io.ctx.kv8_bt_prefill(
+                            io.stream,
+                            Kv8BtPrefillCall {
+                                slab,
+                                n_head: hq,
+                                ld: if gated_proj.is_some() { ld } else { 0 },
+                                pos0: self.p0,
+                                rows: n,
+                                max_blocks: self.handle.max_blocks(),
+                                window: 0,
+                                scale: dims.scale,
+                                q: query,
+                                proj: gated_proj,
+                                block_table: bt,
+                                out: attended,
+                            },
+                        )?;
+                    }
+                    Ok(())
                 }
             })?;
+            if has_cold {
+                let (exec, _) = q8_cfg.dormant.ok_or_else(|| {
+                    EngError::BadRequest(
+                        "step cow rotary_row encountered cold blocks without dormant executor"
+                            .into(),
+                    )
+                })?;
+                exec.run_cow_tiered_attention(
+                    io,
+                    dims,
+                    cache_slot,
+                    &pool,
+                    self.handle,
+                    ld,
+                    n,
+                    self.p0,
+                    gated_proj.is_some(),
+                    proj,
+                    query,
+                    part,
+                    attended,
+                )?;
+            }
             hadamard::finish_attn_out(
                 io.ctx, io.stream, tx, cache_slot, n, hq, hd, ld, attended, proj,
             )
@@ -1157,6 +1349,7 @@ mod cuda {
             norms: Option<(DeviceRange<'_>, DeviceRange<'_>)>,
             inv_freq: Option<DeviceRange<'_>>,
             query: DeviceRange<'_>,
+            part: &DeviceBuffer,
             attended: DeviceRange<'_>,
         ) -> Result<(), EngError> {
             let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
@@ -1197,6 +1390,7 @@ mod cuda {
             let bt = self.handle.device_table_range()?;
             let status = self.params.range(OFFSET_STATUS, 4)?;
             let gated_proj = (!tx.uses_hadamard()).then_some(proj);
+            let has_cold = self.handle.has_cold_blocks();
             pool.with_leased_layer_slab(io.ctx, io.stream, cache_slot, |slab| {
                 io.ctx.kv8_bt_chunk(
                     io.stream,
@@ -1212,24 +1406,50 @@ mod cuda {
                         code_scale: Kv8CodeScale::StoredHalf,
                     },
                 )?;
-                io.ctx.kv8_bt_prefill(
-                    io.stream,
-                    Kv8BtPrefillCall {
-                        slab,
-                        n_head: hq,
-                        ld: if gated_proj.is_some() { ld } else { 0 },
-                        pos0: p0,
-                        rows: n,
-                        max_blocks: self.handle.max_blocks(),
-                        window: 0,
-                        scale: dims.scale,
-                        q: query,
-                        proj: gated_proj,
-                        block_table: bt,
-                        out: attended,
-                    },
-                )
+                if !has_cold {
+                    io.ctx.kv8_bt_prefill(
+                        io.stream,
+                        Kv8BtPrefillCall {
+                            slab,
+                            n_head: hq,
+                            ld: if gated_proj.is_some() { ld } else { 0 },
+                            pos0: p0,
+                            rows: n,
+                            max_blocks: self.handle.max_blocks(),
+                            window: 0,
+                            scale: dims.scale,
+                            q: query,
+                            proj: gated_proj,
+                            block_table: bt,
+                            out: attended,
+                        },
+                    )?;
+                }
+                Ok(())
             })?;
+            if has_cold {
+                let (exec, _) = q8_cfg.dormant.ok_or_else(|| {
+                    EngError::BadRequest(
+                        "step cow rotary_chunk encountered cold blocks without dormant executor"
+                            .into(),
+                    )
+                })?;
+                exec.run_cow_tiered_attention(
+                    io,
+                    dims,
+                    cache_slot,
+                    &pool,
+                    self.handle,
+                    ld,
+                    n,
+                    p0,
+                    gated_proj.is_some(),
+                    proj,
+                    query,
+                    part,
+                    attended,
+                )?;
+            }
             hadamard::finish_attn_out(
                 io.ctx, io.stream, tx, cache_slot, n, hq, hd, ld, attended, proj,
             )
@@ -1480,7 +1700,7 @@ mod cuda {
         fed: usize,
     ) -> Result<StateSnapshot, EngError> {
         if let Some(cow) = active_cow {
-            return cow.export_snapshot(stream, state, fed);
+            return cow.export_snapshot(stream, state, dormant, fed);
         }
         if let Some(d) = dormant {
             if d.is_compacted() {
@@ -1518,6 +1738,11 @@ mod cuda {
         if let (Some(pool), Some(cow)) = (cow_pool, active_cow) {
             let gpu_matched =
                 cow.import_snapshot(stream, state, snap, tokens, pool.active_namespace())?;
+            if let Some(d) = dormant
+                && d.is_cow_backed()
+            {
+                d.note_imported_snapshot(ctx, stream, state, tokens, snap.fed())?;
+            }
             if gpu_matched > 0 {
                 let st = pool.pool_rc().borrow().stats();
                 let acct = pool.accounting(
@@ -1558,6 +1783,39 @@ mod cuda {
         Ok(false)
     }
 
+    /// Ensures `[start..end)` is writable on an optional `StepCowPart` with dormant eviction,
+    /// returning `Ok(true)` iff any block was evicted to cold tiers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ensure_cow_writable_opt(
+        pool: Option<&StepCowPool>,
+        cow: Option<&mut StepCowPart>,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        start: usize,
+        end: usize,
+        dormant: Option<&StepDormantExecutor>,
+    ) -> Result<bool, EngError> {
+        let (Some(pool), Some(cow)) = (pool, cow) else {
+            return Ok(false);
+        };
+        cow.ensure_writable_with_dormant(ctx, stream, start, end, pool.active_namespace(), dormant)
+    }
+
+    /// Enforces the dormant high-to-low watermark on an optional `StepCowPart`, returning
+    /// `Ok(true)` iff any block was evicted to cold tiers.
+    pub(crate) fn evict_cow_watermark_opt(
+        cow: Option<&mut StepCowPart>,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        visible_end: usize,
+        dormant: Option<&StepDormantExecutor>,
+    ) -> Result<bool, EngError> {
+        let Some(cow) = cow else {
+            return Ok(false);
+        };
+        cow.evict_watermark_if_needed(ctx, stream, visible_end, dormant)
+    }
+
     /// Saves a `SessionParkStore` anchor when `active_cow` is armed; returns `Ok(false)` otherwise.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn save_cow_park_anchor_opt(
@@ -1566,6 +1824,7 @@ mod cuda {
         ctx: &CudaContext,
         stream: &DeviceStream,
         state: &State,
+        dormant: Option<&StepDormantExecutor>,
         key: &[u32],
         kind: AnchorKind,
         cancel: &std::sync::atomic::AtomicBool,
@@ -1573,17 +1832,19 @@ mod cuda {
         let Some(cow) = active_cow else {
             return Ok(false);
         };
-        cow.save_park_anchor(park, ctx, stream, state, key, kind, cancel)
+        cow.save_park_anchor(park, ctx, stream, state, dormant, key, kind, cancel)
     }
 
     /// Restores a `SessionParkStore` anchor when `cow_pool` + `active_cow` are armed; returns
     /// `Ok(0)` otherwise.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn restore_cow_park_anchor_opt(
         cow_pool: Option<&StepCowPool>,
         active_cow: Option<&mut StepCowPart>,
         park: &mut SessionParkStore,
         stream: &DeviceStream,
         state: &State,
+        dormant: Option<&StepDormantExecutor>,
         prompt: &[u32],
         limit: usize,
     ) -> Result<usize, EngError> {
@@ -1591,8 +1852,15 @@ mod cuda {
             return Ok(0);
         };
         let pinned_before = pool.pool_rc().borrow().stats().shared_blocks_pinned_total;
-        let restored =
-            cow.restore_park_anchor(park, stream, state, pool.active_namespace(), prompt, limit)?;
+        let restored = cow.restore_park_anchor(
+            park,
+            stream,
+            state,
+            dormant,
+            pool.active_namespace(),
+            prompt,
+            limit,
+        )?;
         let st = pool.pool_rc().borrow().stats();
         let newly_pinned_blocks = st.shared_blocks_pinned_total.saturating_sub(pinned_before);
         if newly_pinned_blocks > 0 {
@@ -2224,6 +2492,12 @@ mod cuda {
         let delta_per_session = (spec.delta_slots as u64)
             .saturating_mul((spec.ring_floats + spec.record_floats) as u64)
             .saturating_mul(4);
+        let dormant_hot_blocks = dormant_plan.and_then(|plan| match plan.backing {
+            DormantGpuBackingMode::BoundedHotPool {
+                hot_pool_blocks, ..
+            } => Some(hot_pool_blocks),
+            DormantGpuBackingMode::Dense => None,
+        });
         let cow_pool = if cow_eligible {
             StepCowPool::open(
                 ctx,
@@ -2234,7 +2508,8 @@ mod cuda {
                 sessions,
                 keep_free,
                 delta_per_session,
-                dormant_cfg.is_some(),
+                dormant_cfg.as_ref(),
+                dormant_hot_blocks,
                 vmm_ledger,
                 vmm_switch_cfg,
             )?
@@ -2246,7 +2521,25 @@ mod cuda {
             let layout = spec.state_layout(eff_rows, q8_kv)?;
             let state = State::from_layout_external_kv(&Zeroed(OnDevice(ctx)), &layout)?;
             let part = pool.new_part(ctx, stream, params)?;
-            return Ok((state, None, Some(pool), Some(part)));
+            let dormant = if let Some(cfg) = dormant_cfg {
+                let hot_blocks = pool.pool_rc().borrow().max_blocks().saturating_sub(1);
+                let ns = spec.causal_namespace(cfg.block_tokens);
+                Some(StepDormantExecutor::new_cow_backed(
+                    ctx,
+                    spec.attend_slots,
+                    spec.heads_q,
+                    spec.heads_kv,
+                    spec.head_dim,
+                    eff_rows,
+                    hot_blocks,
+                    spec.delta_slots,
+                    cfg,
+                    ns,
+                )?)
+            } else {
+                None
+            };
+            return Ok((state, dormant, Some(pool), Some(part)));
         }
         if !q8_kv
             && dormant_cfg.is_none()
@@ -2292,10 +2585,11 @@ mod cuda {
 pub(crate) use cuda::{
     StepCowAttend, StepCowPart, StepCowPool, StepWindowTables, StepWindowVmmLeases,
     adopt_step_initial_ledger, alloc_step_part_state, build_step_window_tables, cow_cap_ceiling,
-    dormant_window_after_step, dormant_window_before_step, export_step_snapshot,
-    finish_window_draw_and_status, import_step_snapshot, multi_row_attend_dispatch,
-    open_step_state_cow_or_dormant, prepare_window_cow, prepare_window_step_params,
-    restore_cow_park_anchor_opt, save_cow_park_anchor_opt, step_kv_backing_summary,
+    dormant_window_after_step, dormant_window_before_step, ensure_cow_writable_opt,
+    evict_cow_watermark_opt, export_step_snapshot, finish_window_draw_and_status,
+    import_step_snapshot, multi_row_attend_dispatch, open_step_state_cow_or_dormant,
+    prepare_window_cow, prepare_window_step_params, restore_cow_park_anchor_opt,
+    save_cow_park_anchor_opt, step_kv_backing_summary,
 };
 
 #[cfg(test)]
@@ -2537,7 +2831,7 @@ mod tests {
             .expect("import a");
         assert_eq!(matched_a, 0);
         let roundtrip_a = cow_a
-            .export_snapshot(&stream, &state_a, fed)
+            .export_snapshot(&stream, &state_a, None, fed)
             .expect("export a");
         assert_eq!(roundtrip_a.buffer(), payload.as_slice());
 
@@ -2560,7 +2854,7 @@ mod tests {
         assert_eq!(acct.physical_vram_saved_bytes(), 2 * 1_392_640);
         assert!(acct.can_admit_cow_mutation(1));
         let roundtrip_b = cow_b
-            .export_snapshot(&stream, &state_b, fed)
+            .export_snapshot(&stream, &state_b, None, fed)
             .expect("export b");
         assert_eq!(roundtrip_b.buffer(), payload.as_slice());
 
@@ -2571,7 +2865,7 @@ mod tests {
             .expect("cow fork b");
         assert_eq!(pool.pool_rc().borrow().stats().in_use_blocks, 4);
         let roundtrip_a_after_fork = cow_a
-            .export_snapshot(&stream, &state_a, fed)
+            .export_snapshot(&stream, &state_a, None, fed)
             .expect("export a after fork");
         assert_eq!(roundtrip_a_after_fork.buffer(), payload.as_slice());
 
@@ -2706,7 +3000,7 @@ mod tests {
         assert_eq!(pool.pool_rc().borrow().stats().in_use_blocks, 2);
         assert_eq!(pool.pool_rc().borrow().stats().alloc_failures_total, 1);
         let check_a = cow_a
-            .export_snapshot(&stream, &state_a, fed)
+            .export_snapshot(&stream, &state_a, None, fed)
             .expect("export a after refused cow");
         assert_eq!(check_a.buffer(), payload.as_slice());
 
@@ -2856,6 +3150,196 @@ mod tests {
         let kv_forked = ledger.snapshot().category(dom, ResourceCategory::GlobalKv);
         assert_eq!(kv_forked.occupied_bytes, 4 * bpb);
         drop(cow_b);
+        drop(cow_a);
+        stream.synchronize().expect("sync");
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn cuda_step_cow_dormant_tiered_eviction_shared_prefix_and_snapshot_roundtrip() {
+        use crate::family::kv_format::KvRowShape;
+        use crate::family::step::chunk_identity::{
+            CausalChunkNamespace, CausalNamespaceSpec, RopeAndLayoutSpec,
+        };
+        use crate::family::step::dormant_exec::{
+            DormantExecConfig, DormantMode, StepDormantExecutor,
+        };
+        use crate::family::step::layout::{KV_INT8_G32, StepStateLayout};
+        use crate::family::step::scratch::{OnDevice, Zeroed};
+        use crate::family::step::snapshot::StateSnapshot;
+        use crate::family::step::state::State;
+        use crate::kernels::cuda::resident::step_params::STEP_PARAMS_BYTES;
+        use crate::kernels::cuda::{CudaContext, device_present};
+
+        if !device_present(
+            "cuda_step_cow_dormant_tiered_eviction_shared_prefix_and_snapshot_roundtrip",
+        ) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("cuda stream");
+
+        let geom = CowKvGeometry {
+            attend_slots: 2,
+            heads_q: 16,
+            heads_kv: 2,
+            head_dim: 256,
+            q8_kv: true,
+            kv_transform: KvTransformMeta::NONE,
+        };
+        // 5 total blocks => 4 usable physical GPU blocks (512 tok), logical ceiling 8 blocks (1024 tok).
+        let pool = StepCowPool::open_for_test(&ctx, geom, 5, 8).expect("tiered cow pool");
+        let layout = StepStateLayout::builder(1024)
+            .recurrent(2, 32, 64)
+            .attention_uniform(
+                2,
+                KV_INT8_G32,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 256,
+                },
+                None,
+            )
+            .finalize()
+            .expect("layout");
+        let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+            model_digest: [0x11; 32],
+            tokenizer_digest: [0x22; 32],
+            adapter_digest: [0x33; 32],
+            tenant_scope: [0x44; 32],
+            rope_and_layout: RopeAndLayoutSpec {
+                kv_format_id: 1,
+                n_kv_head: 2,
+                head_dim: 256,
+                block_tokens: 128,
+                rope_base_bits: 1_000_000.0f32.to_bits(),
+                rope_scale_bits: 1.0f32.to_bits(),
+                rot_dims: 64,
+                yarn_ext_factor_bits: 0,
+                yarn_attn_factor_bits: 1.0f32.to_bits(),
+                yarn_beta_fast_bits: 0,
+                yarn_beta_slow_bits: 0,
+                yarn_orig_ctx: 0,
+            },
+        });
+        let nvme_tmp = tempfile::tempdir().expect("nvme tempdir");
+        let mut cfg = DormantExecConfig::default();
+        cfg.mode = DormantMode::Exact;
+        cfg.sink_blocks = 1;
+        cfg.recent_blocks = 1;
+        cfg.low_watermark_blocks = 2;
+        cfg.high_watermark_blocks = 3;
+        cfg.zero_evicted = true;
+        // Small RAM budget forces spill into local NVMe as well.
+        cfg.park_budget_bytes = 512 * 1024;
+        cfg.nvme_dir = Some(nvme_tmp.path().to_path_buf());
+        cfg.nvme_max_bytes = Some(64 * 1024 * 1024);
+
+        // Negative control: Sparse mode must fail closed with GPU CoW.
+        let mut sparse_cfg = cfg.clone();
+        sparse_cfg.mode = DormantMode::Sparse;
+        assert!(
+            StepDormantExecutor::new_cow_backed(&ctx, 2, 16, 2, 256, 1024, 4, 2, sparse_cfg, ns,)
+                .is_err(),
+            "Sparse + GPU CoW must fail closed"
+        );
+
+        let dormant = StepDormantExecutor::new_cow_backed(&ctx, 2, 16, 2, 256, 1024, 4, 2, cfg, ns)
+            .expect("cow-backed dormant executor");
+        assert!(dormant.is_cow_backed());
+        assert!(!dormant.is_bounded_hot_pool());
+
+        let params_a = ctx.upload(&[0u8; STEP_PARAMS_BYTES]).expect("params a");
+        let params_b = ctx.upload(&[0u8; STEP_PARAMS_BYTES]).expect("params b");
+        let state_a =
+            State::from_layout_external_kv(&Zeroed(OnDevice(&ctx)), &layout).expect("state a");
+        let state_b =
+            State::from_layout_external_kv(&Zeroed(OnDevice(&ctx)), &layout).expect("state b");
+        let mut cow_a = pool.new_part(&ctx, &stream, &params_a).expect("cow a");
+        let mut cow_b = pool.new_part(&ctx, &stream, &params_b).expect("cow b");
+
+        let fed = 512usize; // 4 full blocks == entire physical GPU slab!
+        let shape = state_a.snapshot_shape();
+        let payload: Vec<u8> = (0..shape.bytes(fed).expect("bytes"))
+            .map(|i| ((i.wrapping_mul(73) ^ (i >> 4)) & 0xff) as u8)
+            .collect();
+        let snap = StateSnapshot::from_parts(shape, fed, payload.clone()).expect("snap");
+        let tokens: Vec<u32> = (0..=fed as u32).map(|t| 7000 + t).collect();
+
+        assert_eq!(
+            cow_a
+                .import_snapshot(
+                    &stream,
+                    &state_a,
+                    &snap,
+                    Some(&tokens),
+                    pool.active_namespace(),
+                )
+                .expect("import a"),
+            0
+        );
+        dormant
+            .note_cow_restored_tokens(&tokens, fed)
+            .expect("sync chain a");
+        assert_eq!(
+            cow_b
+                .import_snapshot(
+                    &stream,
+                    &state_b,
+                    &snap,
+                    Some(&tokens),
+                    pool.active_namespace(),
+                )
+                .expect("import b"),
+            512
+        );
+        assert!(dormant.can_capture_graph_with_cow(512, Some(cow_a.handle().has_cold_blocks())));
+
+        // Watermark eviction on Session A parks middle blocks into RAM/NVMe and unmaps them from
+        // Session A without zeroing Session B's shared physical blocks.
+        let evicted = cow_a
+            .evict_watermark_if_needed(&ctx, &stream, fed, Some(&dormant))
+            .expect("evict watermark a");
+        assert!(
+            evicted,
+            "expected watermark eviction on 4 hot blocks > high=3"
+        );
+        assert!(cow_a.handle().has_cold_blocks());
+        assert!(!dormant.can_capture_graph_with_cow(512, Some(cow_a.handle().has_cold_blocks())));
+
+        // Bit-identical tiered snapshot export on Session A (mixed hot GPU + cold RAM/NVMe)
+        // AND unmodified hot export on Session B (shared blocks stayed intact!).
+        let rt_a = cow_a
+            .export_snapshot(&stream, &state_a, Some(&dormant), fed)
+            .expect("tiered export a");
+        assert_eq!(rt_a.buffer(), payload.as_slice());
+        let rt_b = cow_b
+            .export_snapshot(&stream, &state_b, None, fed)
+            .expect("hot export b");
+        assert_eq!(rt_b.buffer(), payload.as_slice());
+
+        // Drop Session B (releasing its pins), then extend Session A beyond physical GPU slab
+        // capacity (logical 640 > physical 512): dormant eviction frees physical slots so growth
+        // succeeds cleanly!
+        drop(cow_b);
+        let evicted_for_grow = cow_a
+            .ensure_writable_with_dormant(
+                &ctx,
+                &stream,
+                512,
+                640,
+                pool.active_namespace(),
+                Some(&dormant),
+            )
+            .expect("grow past physical slab");
+        let _ = evicted_for_grow;
+        assert_eq!(cow_a.handle().host_blocks().len(), 5);
+        assert!(cow_a.handle().is_block_hot(4));
+        let rt_a_prefix = cow_a
+            .export_snapshot(&stream, &state_a, Some(&dormant), fed)
+            .expect("tiered export a after grow");
+        assert_eq!(rt_a_prefix.buffer(), payload.as_slice());
+
         drop(cow_a);
         stream.synchronize().expect("sync");
     }
