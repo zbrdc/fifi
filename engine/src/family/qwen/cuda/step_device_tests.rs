@@ -8105,11 +8105,12 @@ fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
 
 // ---- D1 on the shared step: the production window model over the production backend ----
 
-use crate::family::sampler::Sampler;
+use crate::family::sampler::{Sampler, SamplingParams};
 use crate::family::session::Kept;
 use crate::family::speculate::cuda_output::TargetEmbedding;
 use crate::family::speculate::d1_oracle::{D1Subject, Fault};
 use crate::family::speculate::driver::{TargetConditioning, WindowModel};
+use crate::family::speculate::exact_sample::ChainVerdict;
 use crate::family::speculate::planner::VerifyStepKind;
 use crate::family::speculate::rollback::ReplayPlan;
 use crate::family::speculate::taps::TapSnapshot;
@@ -8234,6 +8235,20 @@ impl<E: TargetEmbedding> WindowModel for D1OnStep<E> {
     }
     fn row_logits(&mut self, row: usize, sampler_vocab: usize) -> D1Result<Option<Vec<f32>>> {
         self.model.row_logits(row, sampler_vocab)
+    }
+    fn verify_rows_exact(
+        &mut self,
+        inputs: &[u32],
+        pos: usize,
+        sampler_vocab: usize,
+        seed: u64,
+        params: SamplingParams,
+        eos: &[u32],
+        limit: usize,
+    ) -> D1Result<Option<ChainVerdict>> {
+        self.armed()?;
+        self.model
+            .verify_rows_exact(inputs, pos, sampler_vocab, seed, params, eos, limit)
     }
     fn apply_replay_plan(&mut self, plan: &ReplayPlan) -> D1Result<()> {
         self.model.apply_replay_plan(plan)
@@ -8422,6 +8437,85 @@ fn d1_real_device_maps_every_window_length_against_one_row_steps() {
         differing.is_empty(),
         "window rows that differ from the one-row step as (window length, row): {differing:?}"
     );
+}
+
+/// The opt-in device OneHot verifier on the production window model: the same window's device
+/// verdict equals the host FP64 chain over the downloaded rows. The switch is forced on through
+/// the test-only backend override, so the default-off production switch stays untouched.
+#[test]
+fn d1_real_device_onehot_verifier_matches_the_host_chain_on_a_window() {
+    use crate::family::speculate::exact_sample::{
+        DraftProb, probs_from_logits, verify_speculative_chain,
+    };
+    use crate::family::speculate::taps::{
+        FINAL_NORM_TAP_SENTINEL, FeatureTapBuffer, TargetTapSpec,
+    };
+
+    if !device_present("d1_real_device_onehot_verifier") {
+        eprintln!("skipped: no CUDA device");
+        return;
+    }
+    let f: &'static SynthG4Fixture = Box::leak(Box::new(SynthG4Fixture::open()));
+    let mut step = LoopStep::open_model_with_kv(
+        f.ctx.clone(),
+        &f.loaded,
+        &f.model,
+        f.routing,
+        SYNTH_CEILING_ROWS,
+        false,
+    )
+    .expect("open LoopStep");
+    let taps = FeatureTapBuffer::new(
+        TargetTapSpec::new(
+            vec![FINAL_NORM_TAP_SENTINEL],
+            SYNTH_HIDDEN,
+            step.visit_count(),
+        )
+        .expect("tap spec"),
+    );
+    step.enable_verify_spec(7)
+        .expect("verify spec for the device verifier");
+    let mut backend = TappedSpecBackend::over(step, taps, FixtureEmbedding(f));
+    backend.set_device_exact_verify_for_tests(true);
+    let mut subject = D1OnStep::new(StepWindowModel::over(backend), SYNTH_VOCAB);
+    let prompt: Vec<u32> = (0..36u32)
+        .map(|i| (i * 13 + 7) % SYNTH_VOCAB as u32)
+        .collect();
+    subject
+        .feed_rows(&prompt)
+        .expect("prefill through the window model");
+    let inputs = [3u32, 1, 4, 1, 5, 2, 6, 0];
+    let pos = subject.fed();
+    let base = subject.snapshot().expect("snapshot");
+    subject.run_window(&inputs).expect("window");
+    let rows = subject.window_rows().expect("window rows");
+    let params = SamplingParams::new(0.8, 1.0, 0).expect("plain temperature");
+    let target = rows
+        .iter()
+        .map(|row| probs_from_logits(row, params).expect("finite logits"))
+        .collect::<Vec<_>>();
+    let target_refs: Vec<&[f64]> = target.iter().map(Vec::as_slice).collect();
+    let draft_probs = vec![DraftProb::OneHot; inputs.len() - 1];
+    let expected = verify_speculative_chain(
+        &inputs[1..],
+        &target_refs,
+        &draft_probs,
+        0xfeed_face,
+        pos as u64,
+        8,
+        |_| false,
+    )
+    .expect("host chain");
+    let got = subject
+        .verify_rows_exact(&inputs, pos, SYNTH_VOCAB, 0xfeed_face, params, &[], 8)
+        .expect("device exact verify")
+        .expect("the forced-on verifier must answer");
+    // `row_overlaps` is a calibration metric only; the device verifier reports zeros for it.
+    // Acceptance, committed tokens and the stop state are the behavioral contract.
+    assert_eq!(got.accepted_drafts, expected.accepted_drafts);
+    assert_eq!(got.tokens, expected.tokens);
+    assert_eq!(got.stopped, expected.stopped);
+    subject.restore(&base).expect("restore");
 }
 
 /// The map above feeds token 0 as the last input of its full window, so a difference in that row

@@ -25,9 +25,10 @@
 use std::time::Instant;
 
 use crate::EngError;
-use crate::family::sampler::Sampler;
+use crate::family::sampler::{Sampler, SamplingParams};
 use crate::family::session::{Kept, TokenStepper, sample_logits};
 use crate::family::speculate::driver::{TargetConditioning, WindowModel};
+use crate::family::speculate::exact_sample::ChainVerdict;
 #[cfg(test)]
 use crate::family::speculate::planner::{DepthChoice, LaneOffer};
 use crate::family::speculate::planner::{VerifyCostModel, VerifyStepKind};
@@ -73,6 +74,22 @@ pub(crate) trait StepVerifyBackend {
         _pos: usize,
         _sampler_vocab: usize,
     ) -> Result<Option<Vec<u32>>, EngError> {
+        Ok(None)
+    }
+
+    /// Optional device-side exact OneHot speculative verification. `tokens` holds the pending
+    /// token followed by the drafts. Returning `Ok(None)` keeps the host FP64 reference path.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_rows_exact(
+        &mut self,
+        _tokens: &[u32],
+        _pos: usize,
+        _sampler_vocab: usize,
+        _seed: u64,
+        _params: SamplingParams,
+        _eos: &[u32],
+        _limit: usize,
+    ) -> Result<Option<ChainVerdict>, EngError> {
         Ok(None)
     }
 
@@ -662,6 +679,20 @@ impl<B: StepVerifyBackend> WindowModel for StepWindowModel<B> {
         snapshot: &crate::family::speculate::taps::TapSnapshot,
     ) -> Result<(), EngError> {
         self.backend.restore_taps(snapshot)
+    }
+
+    fn verify_rows_exact(
+        &mut self,
+        tokens: &[u32],
+        pos: usize,
+        sampler_vocab: usize,
+        seed: u64,
+        params: SamplingParams,
+        eos: &[u32],
+        limit: usize,
+    ) -> Result<Option<ChainVerdict>, EngError> {
+        self.backend
+            .verify_rows_exact(tokens, pos, sampler_vocab, seed, params, eos, limit)
     }
 
     fn commit_window(&mut self, commit: &Commit) -> Result<(), EngError> {

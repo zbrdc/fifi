@@ -265,6 +265,53 @@ pub(crate) fn verify_speculative_row(
     }
 }
 
+/// Builds the exact chain verdict from the device OneHot verifier's `(token, accepted)` rows.
+/// Row `i < drafts.len()` is a draft row; the last row is the bonus row. The rule stops at the
+/// first rejection, EOS, or output limit, exactly as [`verify_speculative_chain`] does.
+pub(crate) fn assemble_onehot_chain(
+    rows: &[(u32, i32)],
+    drafts: &[u32],
+    eos: &[u32],
+    limit: usize,
+) -> ChainVerdict {
+    let mut tokens = Vec::with_capacity(drafts.len() + 1);
+    let mut accepted_drafts = 0usize;
+    let mut stopped = false;
+    let mut rejected = false;
+    for (token, accepted) in rows.iter().take(drafts.len()) {
+        if tokens.len() >= limit {
+            break;
+        }
+        tokens.push(*token);
+        if *accepted != 0 {
+            accepted_drafts += 1;
+            if eos.contains(token) {
+                stopped = true;
+                break;
+            }
+        } else {
+            rejected = true;
+            if eos.contains(token) {
+                stopped = true;
+            }
+            break;
+        }
+    }
+    if !rejected && !stopped && tokens.len() < limit {
+        let bonus = rows[drafts.len()].0;
+        tokens.push(bonus);
+        if eos.contains(&bonus) {
+            stopped = true;
+        }
+    }
+    ChainVerdict {
+        accepted_drafts,
+        tokens,
+        stopped,
+        row_overlaps: vec![0.0; drafts.len()],
+    }
+}
+
 /// Verifies a speculative chain of `k` drafts against `k + 1` target rows (`0..=k`).
 ///
 /// Stops at the first rejection, EOS token, or `limit`. Remaining draft positions after EOS
@@ -667,5 +714,55 @@ mod tests {
         assert_eq!(filtered[3], 0.0);
         assert!((filtered[1] + filtered[2] - 1.0).abs() < 1e-12);
         assert!(filtered[1] > filtered[2]);
+    }
+}
+
+#[cfg(test)]
+mod onehot_chain_tests {
+    use super::assemble_onehot_chain;
+
+    #[test]
+    fn all_drafts_accepted_adds_the_bonus_row() {
+        let rows = vec![(10, 1), (11, 1), (12, 0)];
+        let verdict = assemble_onehot_chain(&rows, &[10, 11], &[], 8);
+        assert_eq!(verdict.accepted_drafts, 2);
+        assert_eq!(verdict.tokens, vec![10, 11, 12]);
+        assert!(!verdict.stopped);
+    }
+
+    #[test]
+    fn first_rejection_commits_the_corrected_token_and_stops() {
+        let rows = vec![(10, 1), (99, 0), (12, 0)];
+        let verdict = assemble_onehot_chain(&rows, &[10, 11], &[], 8);
+        assert_eq!(verdict.accepted_drafts, 1);
+        assert_eq!(verdict.tokens, vec![10, 99]);
+        assert!(!verdict.stopped);
+    }
+
+    #[test]
+    fn eos_on_an_accepted_draft_stops_before_the_bonus() {
+        let rows = vec![(10, 1), (7, 1), (12, 0)];
+        let verdict = assemble_onehot_chain(&rows, &[10, 7], &[7], 8);
+        assert_eq!(verdict.accepted_drafts, 2);
+        assert_eq!(verdict.tokens, vec![10, 7]);
+        assert!(verdict.stopped);
+    }
+
+    #[test]
+    fn eos_on_a_rejected_row_stops_with_the_corrected_token() {
+        let rows = vec![(10, 1), (7, 0), (12, 0)];
+        let verdict = assemble_onehot_chain(&rows, &[10, 11], &[7], 8);
+        assert_eq!(verdict.accepted_drafts, 1);
+        assert_eq!(verdict.tokens, vec![10, 7]);
+        assert!(verdict.stopped);
+    }
+
+    #[test]
+    fn output_limit_truncates_before_the_bonus_row() {
+        let rows = vec![(10, 1), (11, 1), (12, 0)];
+        let verdict = assemble_onehot_chain(&rows, &[10, 11], &[], 2);
+        assert_eq!(verdict.accepted_drafts, 2);
+        assert_eq!(verdict.tokens, vec![10, 11]);
+        assert!(!verdict.stopped);
     }
 }

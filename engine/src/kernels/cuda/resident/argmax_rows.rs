@@ -36,7 +36,7 @@
 use crate::EngError;
 use crate::kernels::cuda::context::{Claim, require_apart, require_fit};
 use crate::kernels::cuda::native::resident::argmax_rows::{
-    self as raw, ArgmaxRowsRaw, VerifyGreedyRaw, WindowFoldRaw,
+    self as raw, ArgmaxRowsRaw, VerifyGreedyRaw, VerifyOneHotRaw, WindowFoldRaw,
 };
 use crate::kernels::cuda::resident::shortlist::RESULT_BYTES as SHORTLIST_RECORD_BYTES;
 use crate::kernels::cuda::resident::step_params::{
@@ -339,8 +339,112 @@ impl CudaContext {
     }
 }
 
+/// The arguments of one device-side OneHot speculative verification launch.
+#[derive(Clone)]
+pub(crate) struct VerifyOneHotCall<'b> {
+    /// Rows of the window (`m = drafts + 1`).
+    pub(crate) m: usize,
+    /// Values per logits row.
+    pub(crate) n: usize,
+    /// Floats between the starts of two logits rows (`>= n`).
+    pub(crate) ld: usize,
+    /// `(m - 1) * ld + n` floats, 4-byte aligned. Read only.
+    pub(crate) logits: DeviceRange<'b>,
+    /// `m - 1` int32 draft ids, 4-byte aligned. Read only; `None` when `m == 1`.
+    pub(crate) drafts: Option<DeviceRange<'b>>,
+    /// `m` pairs (`8 * m` bytes), 8-byte aligned. Row `r` is `(token, accepted)`.
+    pub(crate) result: DeviceRange<'b>,
+    /// Finite positive inverse temperature.
+    pub(crate) inv_temp: f64,
+    /// Seed of the host exact sampler.
+    pub(crate) seed: u64,
+    /// Absolute position of window row 0.
+    pub(crate) base_pos: u64,
+}
+
+impl CudaContext {
+    /// Enqueues the device-side OneHot speculative verification on `stream`. Row `r` of
+    /// `call.logits` is verified against draft `r` (or sampled as the bonus row when
+    /// `r == m - 1`) and writes `(token, accepted)` to pair `r` of `call.result`.
+    pub(crate) fn verify_onehot_rows(
+        &self,
+        stream: &DeviceStream,
+        call: VerifyOneHotCall<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let m = check_m(call.m)?;
+        let n = match std::ffi::c_int::try_from(call.n) {
+            Ok(value) if (1..=MAX_LOGITS).contains(&call.n) => value,
+            _ => {
+                return Err(EngError::BadRequest(format!(
+                    "the CUDA verify_onehot takes 1 to {MAX_LOGITS} values per row, got {}",
+                    call.n
+                )));
+            }
+        };
+        if call.ld < call.n {
+            return Err(EngError::BadRequest(format!(
+                "the CUDA verify_onehot row stride {} is below the row length {}",
+                call.ld, call.n
+            )));
+        }
+        if !call.inv_temp.is_finite() || call.inv_temp <= 0.0 {
+            return Err(EngError::BadRequest(
+                "the CUDA verify_onehot needs a finite positive inverse temperature".to_owned(),
+            ));
+        }
+        let overflow = || EngError::BadRequest("the CUDA verify_onehot sizes overflow".to_owned());
+        let logits_bytes = (call.m - 1)
+            .checked_mul(call.ld)
+            .and_then(|floats| floats.checked_add(call.n))
+            .and_then(|floats| floats.checked_mul(4))
+            .ok_or_else(overflow)?;
+        let drafts_bytes = (call.m - 1) * 4;
+        let result_bytes = call.m * 8;
+        let logits = self.raw_range(&call.logits)?;
+        let drafts = match call.drafts.as_ref() {
+            Some(range) if call.m > 1 => Some(self.raw_range(range)?),
+            _ => None,
+        };
+        let result = self.raw_range(&call.result)?;
+        require_fit("logits", &call.logits, logits_bytes, 4)?;
+        require_fit("result", &call.result, result_bytes, 8)?;
+        if let Some(range) = call.drafts.as_ref().filter(|_| call.m > 1) {
+            require_fit("drafts", range, drafts_bytes, 4)?;
+        }
+        let mut claims = vec![
+            Claim::of("logits", &call.logits, logits_bytes),
+            Claim::of("result", &call.result, result_bytes),
+        ];
+        if let Some(range) = call.drafts.as_ref().filter(|_| call.m > 1) {
+            claims.push(Claim::of("drafts", range, drafts_bytes));
+        }
+        for (i, a) in claims.iter().enumerate() {
+            for b in &claims[i + 1..] {
+                require_apart(a, b)?;
+            }
+        }
+        let raw_call = VerifyOneHotRaw {
+            logits,
+            drafts,
+            result,
+            n,
+            m,
+            ld: call.ld,
+            inv_temp: call.inv_temp,
+            seed: call.seed,
+            base_pos: call.base_pos,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            raw::verify_onehot_launch(raw_stream, &raw_call)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod verify_onehot_tests;
 #[cfg(test)]
 mod verify_tests;

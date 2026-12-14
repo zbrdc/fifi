@@ -19,7 +19,8 @@ use crate::family::step::rows::{FEW_ROWS, Out as StepOut, Rows as StepRows, Step
 use crate::family::step::scratch::{Alloc, Core, OnDevice};
 use crate::family::step::spec_host::{
     StepModelHost, TappedStep, VerifySpecState, decode_greedy_tapped_model, decode_tapped_model,
-    feed_tapped_model, verify_rows_greedy_tapped_model, verify_rows_tapped_model,
+    feed_tapped_model, verify_onehot_chain_from_spec, verify_rows_greedy_tapped_model,
+    verify_rows_tapped_model,
 };
 use crate::family::step::state::{DeltaCheckpoints, State};
 use crate::family::step::walk::{self, Half};
@@ -858,6 +859,40 @@ impl TappedStep for LoopStep<'static> {
         let out = self.with_decode_heat(|s| verify_rows_tapped_model(s, embed_rows, pos, taps))?;
         self.finish_moe_heat_step(false)?;
         Ok(out)
+    }
+    fn verify_rows_exact_tapped(
+        &mut self,
+        pos: usize,
+        taps: &mut FeatureTapBuffer,
+        drafts: &[u32],
+        sampler_vocab: usize,
+        seed: u64,
+        params: crate::family::sampler::SamplingParams,
+        eos: &[u32],
+        limit: usize,
+    ) -> Result<Option<crate::family::speculate::exact_sample::ChainVerdict>, EngError> {
+        let m = drafts.len() + 1;
+        let Some(spec) = self.host_verify_spec() else {
+            return Ok(None);
+        };
+        if m > spec.max_rows() || sampler_vocab == 0 || sampler_vocab > spec.vocab() {
+            return Ok(None);
+        }
+        let verdict = verify_onehot_chain_from_spec(
+            spec,
+            &self.host_ctx(),
+            self.host_stream(),
+            drafts,
+            m,
+            sampler_vocab,
+            1.0 / params.temperature(),
+            seed,
+            pos as u64,
+            eos,
+            limit,
+        )?;
+        spec.read_taps_into(self.host_stream(), m, taps)?;
+        Ok(Some(verdict))
     }
     fn has_verify_checkpoints(&self) -> bool {
         self.verify_spec

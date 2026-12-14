@@ -190,6 +190,39 @@ _Static_assert(sizeof(inference_cuda_verify_greedy_args) == 24 && offsetof(infer
                "inference_cuda_verify_greedy_args layout");
 #endif
 
+/* Device-side OneHot speculative verification of a K-row window.
+ *   For each row r < m, reads logits row r (n f32 values at ld floats apart) and, for r < m - 1,
+ *   draft token drafts[r]. It applies the exact OneHot rejection rule of
+ *   family/speculate/exact_sample.rs: q = softmax(logits / temperature), accept the draft with
+ *   probability min(1, q[draft]), and on rejection sample the normalized residual q with draft
+ *   removed (falling back to q when the residual mass is negligible). Row m - 1 is the bonus row
+ *   and is sampled directly from q. Randomness is the same SplitMix64 counter stream
+ *   (seed, base_pos + row, case). The result holds one (token, accepted) pair per row: accepted
+ *   is 1 for an accepted draft, 0 for a rejected draft or the bonus row, and -1 with token -1
+ *   for a non-finite row. Only rows 0..m-1 are written (2 m ints). drafts holds m - 1 int32
+ *   tokens and may be NULL when m == 1. n in [1, 2^30], ld >= n, m in [1, 16], inv_temp finite
+ *   and positive. One launch of m blocks. */
+typedef struct inference_cuda_verify_onehot_args {
+    const void *logits;
+    const void *drafts;
+    void *result;
+    long long ld;
+    int n;
+    int m;
+    double inv_temp;
+    unsigned long long seed;
+    unsigned long long base_pos;
+} inference_cuda_verify_onehot_args;
+int inference_cuda_verify_onehot_launch(const inference_cuda_verify_onehot_args *args, void *stream,
+                                        int *out_stage);
+#ifdef __cplusplus
+static_assert(sizeof(inference_cuda_verify_onehot_args) == 64 && offsetof(inference_cuda_verify_onehot_args, logits) == 0 && offsetof(inference_cuda_verify_onehot_args, drafts) == 8 && offsetof(inference_cuda_verify_onehot_args, result) == 16 && offsetof(inference_cuda_verify_onehot_args, ld) == 24 && offsetof(inference_cuda_verify_onehot_args, n) == 32 && offsetof(inference_cuda_verify_onehot_args, m) == 36 && offsetof(inference_cuda_verify_onehot_args, inv_temp) == 40 && offsetof(inference_cuda_verify_onehot_args, seed) == 48 && offsetof(inference_cuda_verify_onehot_args, base_pos) == 56,
+              "inference_cuda_verify_onehot_args layout");
+#else
+_Static_assert(sizeof(inference_cuda_verify_onehot_args) == 64 && offsetof(inference_cuda_verify_onehot_args, logits) == 0 && offsetof(inference_cuda_verify_onehot_args, drafts) == 8 && offsetof(inference_cuda_verify_onehot_args, result) == 16 && offsetof(inference_cuda_verify_onehot_args, ld) == 24 && offsetof(inference_cuda_verify_onehot_args, n) == 32 && offsetof(inference_cuda_verify_onehot_args, m) == 36 && offsetof(inference_cuda_verify_onehot_args, inv_temp) == 40 && offsetof(inference_cuda_verify_onehot_args, seed) == 48 && offsetof(inference_cuda_verify_onehot_args, base_pos) == 56,
+               "inference_cuda_verify_onehot_args layout");
+#endif
+
 #ifdef __cplusplus
 }
 #endif

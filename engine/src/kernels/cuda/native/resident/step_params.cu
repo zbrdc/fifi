@@ -299,6 +299,19 @@ bool valid_verify(const inference_cuda_verify_greedy_args *a) {
            aligned_to(a->ids, 4) && aligned_to(a->result, 8);
 }
 
+bool valid_verify_onehot(const inference_cuda_verify_onehot_args *a) {
+    if (a == NULL || a->logits == NULL || a->result == NULL || a->m < 1 || a->m > kMaxRows ||
+        a->n < 1 || a->n > kMaxN || a->ld < a->n || a->ld > (long long)1 << 40 ||
+        !isfinite(a->inv_temp) || a->inv_temp <= 0.0) {
+        return false;
+    }
+    if (a->m > 1 && a->drafts == NULL) {
+        return false;
+    }
+    return aligned_to(a->logits, 4) && aligned_to(a->result, 8) &&
+           (a->m == 1 || aligned_to(a->drafts, 4));
+}
+
 int launch_status(int *out_stage) {
     Failure failure;
     failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
@@ -428,6 +441,182 @@ extern "C" int inference_cuda_window_status_fold_launch(const inference_cuda_win
     }
 }
 
+
+/* ---- Device-side OneHot speculative verification ------------------------------------ */
+
+constexpr int kVerifyThreads = 256;
+
+__device__ double block_max_d(double v) {
+    __shared__ double s[kVerifyThreads];
+    s[threadIdx.x] = v;
+    __syncthreads();
+    for (int stride = kVerifyThreads / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            s[threadIdx.x] = fmax(s[threadIdx.x], s[threadIdx.x + stride]);
+        }
+        __syncthreads();
+    }
+    return s[0];
+}
+
+__device__ double block_sum_d(double v) {
+    __shared__ double s[kVerifyThreads];
+    s[threadIdx.x] = v;
+    __syncthreads();
+    for (int stride = kVerifyThreads / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            s[threadIdx.x] += s[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    return s[0];
+}
+
+__device__ unsigned long long splitmix64_mix(unsigned long long z) {
+    z += 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+__device__ double counter_uniform(unsigned long long seed, unsigned long long abs_pos, int case_id) {
+    const unsigned long long counter = abs_pos * 3ULL + (unsigned long long)case_id;
+    const unsigned long long mixed = splitmix64_mix(splitmix64_mix(seed) ^ (counter * 0x9E3779B97F4A7C15ULL));
+    return (double)(mixed >> 11) / 9007199254740992.0;
+}
+
+__device__ __forceinline__ double q_weight(float logit, double max_logit, double inv_temp, double sum_exp) {
+    return exp(((double)logit - max_logit) * inv_temp) / sum_exp;
+}
+
+__global__ void verify_onehot_k(const float *logits, const int *drafts, int *result, long long ld,
+                                int n, int m, double inv_temp, unsigned long long seed,
+                                unsigned long long base_pos) {
+    const int row = blockIdx.x;
+    if (row >= m) {
+        return;
+    }
+    const float *x = logits + (long long)row * ld;
+
+    double max_logit = -INFINITY;
+    int bad = 0;
+    for (int i = threadIdx.x; i < n; i += kVerifyThreads) {
+        const double v = (double)x[i];
+        bad |= !isfinite(v);
+        max_logit = fmax(max_logit, v);
+    }
+    const int any_bad = __syncthreads_or(bad);
+    if (any_bad) {
+        if (threadIdx.x == 0) {
+            result[2 * row] = -1;
+            result[2 * row + 1] = -1;
+        }
+        return;
+    }
+    max_logit = block_max_d(max_logit);
+
+    double sum_exp = 0.0;
+    for (int i = threadIdx.x; i < n; i += kVerifyThreads) {
+        sum_exp += exp(((double)x[i] - max_logit) * inv_temp);
+    }
+    sum_exp = block_sum_d(sum_exp);
+
+    double q_sum = 0.0;
+    for (int i = threadIdx.x; i < n; i += kVerifyThreads) {
+        q_sum += q_weight(x[i], max_logit, inv_temp, sum_exp);
+    }
+    q_sum = block_sum_d(q_sum);
+    if (!isfinite(sum_exp) || !isfinite(q_sum) || sum_exp <= 0.0 || q_sum <= 0.0) {
+        if (threadIdx.x == 0) {
+            result[2 * row] = -1;
+            result[2 * row + 1] = -1;
+        }
+        return;
+    }
+
+    if (threadIdx.x != 0) {
+        return;
+    }
+
+    int token = 0;
+    int accepted = 0;
+    if (row < m - 1) {
+        const int draft = drafts[row];
+        if (draft < 0 || draft >= n) {
+            result[2 * row] = -1;
+            result[2 * row + 1] = -1;
+            return;
+        }
+        const double q_d = q_weight(x[draft], max_logit, inv_temp, sum_exp) / q_sum;
+        const double accept_prob = q_d > 0.0 ? exp(fmin(log(q_d), 0.0)) : 0.0;
+        const double u_accept = counter_uniform(seed, base_pos + (unsigned long long)row, 2);
+        if (accept_prob > u_accept) {
+            token = draft;
+            accepted = 1;
+        } else {
+            const double u_res = counter_uniform(seed, base_pos + (unsigned long long)row, 1);
+            // q_i = q_weight(i) / q_sum is the normalized target probability, so the
+            // residual mass excluding the draft is exactly 1 - q_d.
+            const double res_sum = fmax(1.0 - q_d, 0.0);
+            int picked = -1;
+            int last_nonzero = 0;
+            double acc = 0.0;
+            if (res_sum > 1e-12) {
+                const double target = u_res * res_sum;
+                for (int i = 0; i < n; ++i) {
+                    if (i == draft) {
+                        continue;
+                    }
+                    const double qi = q_weight(x[i], max_logit, inv_temp, sum_exp) / q_sum;
+                    if (qi > 0.0) {
+                        last_nonzero = i;
+                        acc += qi;
+                        if (acc > target) {
+                            picked = i;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                const double target = u_res;
+                for (int i = 0; i < n; ++i) {
+                    const double qi = q_weight(x[i], max_logit, inv_temp, sum_exp) / q_sum;
+                    if (qi > 0.0) {
+                        last_nonzero = i;
+                        acc += qi;
+                        if (acc > target) {
+                            picked = i;
+                            break;
+                        }
+                    }
+                }
+            }
+            token = picked >= 0 ? picked : last_nonzero;
+        }
+    } else {
+        const double u = counter_uniform(seed, base_pos + (unsigned long long)row, 0);
+        const double target = u;
+        int picked = -1;
+        int last_nonzero = 0;
+        double acc = 0.0;
+        for (int i = 0; i < n; ++i) {
+            const double qi = q_weight(x[i], max_logit, inv_temp, sum_exp) / q_sum;
+            if (qi > 0.0) {
+                last_nonzero = i;
+                acc += qi;
+                if (acc > target) {
+                    picked = i;
+                    break;
+                }
+            }
+        }
+        token = picked >= 0 ? picked : last_nonzero;
+    }
+
+    result[2 * row] = token;
+    result[2 * row + 1] = accepted;
+}
+
 extern "C" int inference_cuda_verify_greedy_launch(const inference_cuda_verify_greedy_args *a,
                                                    void *stream, int *out_stage) {
     try {
@@ -436,6 +625,22 @@ extern "C" int inference_cuda_verify_greedy_launch(const inference_cuda_verify_g
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         verify_greedy_k<<<1, 1, 0, (cudaStream_t)stream>>>((const int *)a->ids, (int *)a->result, a->m);
+        return launch_status(out_stage);
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_verify_onehot_launch(const inference_cuda_verify_onehot_args *a,
+                                                    void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (!valid_verify_onehot(a)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        verify_onehot_k<<<a->m, kVerifyThreads, 0, (cudaStream_t)stream>>>(
+            (const float *)a->logits, (const int *)a->drafts, (int *)a->result, a->ld, a->n,
+            a->m, a->inv_temp, a->seed, a->base_pos);
         return launch_status(out_stage);
     } catch (...) {
         return INFERENCE_CUDA_NATIVE_EXCEPTION;

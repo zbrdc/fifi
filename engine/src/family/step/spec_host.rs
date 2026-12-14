@@ -11,10 +11,12 @@ use std::sync::Arc;
 
 use crate::EngError;
 use crate::family::executor::SpeculativeDecode;
+use crate::family::sampler::SamplingParams;
 use crate::family::session::Kept;
 use crate::family::speculate::cuda_output::{CudaHeadOutput, TargetEmbedding};
 use crate::family::speculate::dflash2::Dflash2Drafter;
 use crate::family::speculate::driver::{Speculator, TargetConditioning};
+use crate::family::speculate::exact_sample::{ChainVerdict, assemble_onehot_chain};
 use crate::family::speculate::planner::{VerifyCostModel, VerifyStepKind};
 use crate::family::speculate::taps::{FINAL_NORM_TAP_SENTINEL, FeatureTapBuffer, TargetTapSpec};
 use crate::family::step::dormant_exec::{DormantParts, StepDormantExecutor};
@@ -23,12 +25,21 @@ use crate::family::step::rows::{Norm, StepIo, q8};
 use crate::family::step::state::{DeltaCheckpoints, State};
 use crate::family::step::verify::{StepVerifyBackend, StepWindowModel};
 use crate::kernels::cuda::resident::argmax_rows::{
-    ArgmaxRowsCall, MAX_ARGMAX_ROWS, argmax_rows_part_bytes, window_result_bytes,
+    ArgmaxRowsCall, MAX_ARGMAX_ROWS, VerifyOneHotCall, argmax_rows_part_bytes, window_result_bytes,
 };
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream, NativeWeight};
 use crate::weights::{GgufHeader, GgufWeights};
 
 const F32: usize = size_of::<f32>();
+
+/// Whether the opt-in device-side exact OneHot verifier is enabled
+/// (`FIFI_DEVICE_EXACT_VERIFY=1|true|on`; default off until independently qualified).
+fn device_exact_verification_enabled() -> bool {
+    std::env::var("FIFI_DEVICE_EXACT_VERIFY")
+        .ok()
+        .and_then(|value| crate::env_switch::parse_bool_word(&value, false))
+        .unwrap_or(false)
+}
 /// Default VRAM node budget for multi-layout verify CUDA graphs (10 KiB/node × ~25k nodes).
 const VERIFY_GRAPH_BUDGET_BYTES: usize = 256 << 20;
 
@@ -104,6 +115,10 @@ impl VerifySpecState {
 
     pub(crate) fn max_rows(&self) -> usize {
         self.max_rows
+    }
+
+    pub(crate) fn vocab(&self) -> usize {
+        self.vocab
     }
 
     pub(crate) fn graphs_enabled(&self) -> bool {
@@ -259,6 +274,86 @@ impl VerifySpecState {
             tokens.push(tok as u32);
         }
         Ok(tokens)
+    }
+
+    /// Runs the opt-in device-side OneHot verification over the `m` logits rows already in
+    /// `self.logits` and returns `(token, accepted)` per row. Drafts are staged through the
+    /// existing `argmax_part` scratch and results through `argmax_res`; no new buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_onehot_rows(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        drafts: &[u32],
+        m: usize,
+        sampler_vocab: usize,
+        inv_temp: f64,
+        seed: u64,
+        base_pos: u64,
+    ) -> Result<Vec<(u32, i32)>, EngError> {
+        if m == 0 || m > self.max_rows {
+            return Err(EngError::BadRequest(format!(
+                "verify_onehot rows {m} outside 1..={}",
+                self.max_rows
+            )));
+        }
+        if drafts.len() != m - 1 {
+            return Err(EngError::BadRequest(format!(
+                "verify_onehot expected {} drafts for {m} rows, got {}",
+                m - 1,
+                drafts.len()
+            )));
+        }
+        if sampler_vocab == 0 || sampler_vocab > self.vocab {
+            return Err(EngError::BadRequest(format!(
+                "verify_onehot sampler vocabulary {sampler_vocab} outside 1..={}",
+                self.vocab
+            )));
+        }
+        let logits_floats = (m - 1)
+            .checked_mul(self.vocab)
+            .and_then(|v| v.checked_add(sampler_vocab))
+            .ok_or_else(|| EngError::BadRequest("verify_onehot logits size overflow".to_owned()))?;
+        let logits_range = self.logits.range(0, logits_floats * F32)?;
+        let drafts_bytes: Vec<u8> = drafts.iter().flat_map(|t| t.to_le_bytes()).collect();
+        let drafts_range = if drafts_bytes.is_empty() {
+            None
+        } else {
+            ctx.upload_at(&self.argmax_part, 0, &drafts_bytes)?;
+            Some(self.argmax_part.range(0, drafts_bytes.len())?)
+        };
+        let result_range = self.argmax_res.range(0, m * 8)?;
+        ctx.verify_onehot_rows(
+            stream,
+            VerifyOneHotCall {
+                m,
+                n: sampler_vocab,
+                ld: self.vocab,
+                logits: logits_range,
+                drafts: drafts_range,
+                result: result_range,
+                inv_temp,
+                seed,
+                base_pos,
+            },
+        )?;
+        let mut raw = vec![0u8; m * 8];
+        self.argmax_res.read_at(stream, 0, &mut raw)?;
+        let mut rows = Vec::with_capacity(m);
+        for (row, pair) in raw.as_chunks::<8>().0.iter().enumerate() {
+            let token = i32::from_le_bytes(pair[0..4].try_into().expect("4 bytes"));
+            let accepted = i32::from_le_bytes(pair[4..8].try_into().expect("4 bytes"));
+            if !(0..=1).contains(&accepted) || token < 0 || (token as usize) >= sampler_vocab {
+                return Err(EngError::Backend {
+                    operation: "verify_onehot",
+                    message: format!(
+                        "row {row} invalid OneHot verdict (token={token}, accepted={accepted}, vocab={sampler_vocab})"
+                    ),
+                });
+            }
+            rows.push((token as u32, accepted));
+        }
+        Ok(rows)
     }
 
     /// Downloads full `[m][vocab]` logits rows for non-greedy verification.
@@ -820,6 +915,40 @@ pub(crate) fn verify_rows_greedy_tapped_model<M: StepModelHost>(
     )?))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_onehot_chain_from_spec(
+    spec: &VerifySpecState,
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    drafts: &[u32],
+    m: usize,
+    sampler_vocab: usize,
+    inv_temp: f64,
+    seed: u64,
+    base_pos: u64,
+    eos: &[u32],
+    limit: usize,
+) -> Result<ChainVerdict, EngError> {
+    if m == 0 || m - 1 != drafts.len() {
+        return Err(EngError::BadRequest(format!(
+            "device OneHot verify expected {} drafts for {m} rows, got {}",
+            m.saturating_sub(1),
+            drafts.len()
+        )));
+    }
+    let rows = spec.verify_onehot_rows(
+        ctx,
+        stream,
+        drafts,
+        m,
+        sampler_vocab,
+        inv_temp,
+        seed,
+        base_pos,
+    )?;
+    Ok(assemble_onehot_chain(&rows, drafts, eos, limit))
+}
+
 pub(crate) fn verify_rows_tapped_model<M: StepModelHost>(
     model: &mut M,
     embed_rows: &[f32],
@@ -1092,6 +1221,23 @@ pub(crate) trait TappedStep {
         Ok(None)
     }
 
+    /// Evaluates a multi-row verify window with the opt-in device-side OneHot verifier and
+    /// returns the exact chain verdict. Returning `Ok(None)` keeps the host FP64 reference path.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_rows_exact_tapped(
+        &mut self,
+        _pos: usize,
+        _taps: &mut FeatureTapBuffer,
+        _drafts: &[u32],
+        _sampler_vocab: usize,
+        _seed: u64,
+        _params: SamplingParams,
+        _eos: &[u32],
+        _limit: usize,
+    ) -> Result<Option<ChainVerdict>, EngError> {
+        Ok(None)
+    }
+
     /// Whether on-device per-row recurrent checkpoints are active for verify rollback.
     fn has_verify_checkpoints(&self) -> bool;
 
@@ -1135,6 +1281,8 @@ pub(crate) struct TappedSpecBackend<S, E = CudaHeadOutput> {
     taps: FeatureTapBuffer,
     output: E,
     pending_window: Option<(usize, usize)>,
+    /// Test-only override of the default-off `FIFI_DEVICE_EXACT_VERIFY` switch.
+    device_exact_verify_override: Option<bool>,
 }
 
 impl<S: TappedStep, E: TargetEmbedding> TappedSpecBackend<S, E> {
@@ -1177,7 +1325,15 @@ impl<S: TappedStep, E: TargetEmbedding> TappedSpecBackend<S, E> {
             taps,
             output,
             pending_window: None,
+            device_exact_verify_override: None,
         }
+    }
+
+    /// Test-only: forces the device-side exact verifier on or off without touching the process
+    /// environment. Production always leaves this `None` and reads the default-off switch.
+    #[cfg(test)]
+    pub(crate) fn set_device_exact_verify_for_tests(&mut self, enabled: bool) {
+        self.device_exact_verify_override = Some(enabled);
     }
 }
 
@@ -1320,6 +1476,51 @@ impl<S: TappedStep, E: TargetEmbedding> StepVerifyBackend for TappedSpecBackend<
         };
         self.pending_window = Some((pos, tokens.len()));
         Ok(Some(picked))
+    }
+
+    fn verify_rows_exact(
+        &mut self,
+        tokens: &[u32],
+        pos: usize,
+        sampler_vocab: usize,
+        seed: u64,
+        params: SamplingParams,
+        eos: &[u32],
+        limit: usize,
+    ) -> Result<Option<ChainVerdict>, EngError> {
+        let enabled = self
+            .device_exact_verify_override
+            .unwrap_or_else(device_exact_verification_enabled);
+        if tokens.len() < 2 || !enabled {
+            return Ok(None);
+        }
+        if params.is_greedy()
+            || params.top_k() != 0
+            || params.top_p() < 1.0
+            || params.has_distribution_truncation()
+        {
+            return Ok(None);
+        }
+        // The verifier consumes the device logits left by the immediately preceding
+        // `verify_rows_logits` window; without that exact window it keeps the host FP64 path.
+        if self.pending_window != Some((pos, tokens.len())) {
+            return Ok(None);
+        }
+        let verdict = self.step.verify_rows_exact_tapped(
+            pos,
+            &mut self.taps,
+            &tokens[1..],
+            sampler_vocab,
+            seed,
+            params,
+            eos,
+            limit,
+        );
+        if verdict.is_err() {
+            // Do not leave a stale window eligible for a later device-only retry.
+            self.pending_window = None;
+        }
+        verdict
     }
 
     fn commit_rows(&mut self, committed_rows: usize) -> Result<(), EngError> {

@@ -78,6 +78,33 @@ const _: () = assert!(
         && offset_of!(VerifyGreedyArgsRaw, result) == 8
         && offset_of!(VerifyGreedyArgsRaw, m) == 16
 );
+
+/// Mirror of `inference_cuda_verify_onehot_args`.
+#[repr(C)]
+struct VerifyOneHotArgsRaw {
+    logits: *const c_void,
+    drafts: *const c_void,
+    result: *mut c_void,
+    ld: i64,
+    n: c_int,
+    m: c_int,
+    inv_temp: f64,
+    seed: u64,
+    base_pos: u64,
+}
+
+const _: () = assert!(
+    size_of::<VerifyOneHotArgsRaw>() == 64
+        && offset_of!(VerifyOneHotArgsRaw, logits) == 0
+        && offset_of!(VerifyOneHotArgsRaw, drafts) == 8
+        && offset_of!(VerifyOneHotArgsRaw, result) == 16
+        && offset_of!(VerifyOneHotArgsRaw, ld) == 24
+        && offset_of!(VerifyOneHotArgsRaw, n) == 32
+        && offset_of!(VerifyOneHotArgsRaw, m) == 36
+        && offset_of!(VerifyOneHotArgsRaw, inv_temp) == 40
+        && offset_of!(VerifyOneHotArgsRaw, seed) == 48
+        && offset_of!(VerifyOneHotArgsRaw, base_pos) == 56
+);
 unsafe extern "C" {
     #[link_name = "inference_cuda_verify_greedy_launch"]
     fn verify_greedy_raw(
@@ -94,6 +121,12 @@ unsafe extern "C" {
     #[link_name = "inference_cuda_window_status_fold_launch"]
     fn window_status_fold_raw(
         args: *const WindowFoldArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    #[link_name = "inference_cuda_verify_onehot_launch"]
+    fn verify_onehot_raw(
+        args: *const VerifyOneHotArgsRaw,
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
@@ -175,6 +208,80 @@ pub(in crate::kernels::cuda) fn argmax_rows_launch(
 
 /// What one `window_status_fold` reads and writes: the status word of `params`, the EXL3 flag word,
 /// and the result table (`m` pairs, then the window word and its pad).
+/// What one `verify_onehot` launch reads and writes: `m` logits rows of `n` values at `ld`
+/// floats apart, `m - 1` draft ids, and `m` result pairs.
+pub(in crate::kernels::cuda) struct VerifyOneHotRaw<'a> {
+    pub(in crate::kernels::cuda) logits: RawRange<'a>,
+    pub(in crate::kernels::cuda) drafts: Option<RawRange<'a>>,
+    pub(in crate::kernels::cuda) result: RawRange<'a>,
+    pub(in crate::kernels::cuda) n: c_int,
+    pub(in crate::kernels::cuda) m: c_int,
+    pub(in crate::kernels::cuda) ld: usize,
+    pub(in crate::kernels::cuda) inv_temp: f64,
+    pub(in crate::kernels::cuda) seed: u64,
+    pub(in crate::kernels::cuda) base_pos: u64,
+}
+
+fn check_verify_onehot(call: &VerifyOneHotRaw<'_>) -> Result<(), DeviceFailure> {
+    let m = rows_in_range(call.m).ok_or_else(invalid_argument)?;
+    let n = usize::try_from(call.n)
+        .ok()
+        .filter(|n| (1..=MAX_LOGITS).contains(n) && *n <= call.ld)
+        .ok_or_else(invalid_argument)?;
+    let logits_bytes = (m - 1)
+        .checked_mul(call.ld)
+        .and_then(|floats| floats.checked_add(n))
+        .and_then(|floats| floats.checked_mul(4))
+        .ok_or_else(invalid_argument)?;
+    let drafts_bytes = (m - 1) * 4;
+    let result_bytes = m * 8;
+    let sized = fits(&call.logits, logits_bytes, WORD_ALIGN)
+        && fits(&call.result, result_bytes, PAIR_ALIGN)
+        && call
+            .drafts
+            .as_ref()
+            .is_none_or(|drafts| fits(drafts, drafts_bytes, WORD_ALIGN));
+    let logits = Span::of(&call.logits, logits_bytes);
+    let result = Span::of(&call.result, result_bytes);
+    let mut apart = logits.apart(&result);
+    if let Some(drafts) = &call.drafts {
+        let drafts = Span::of(drafts, drafts_bytes);
+        apart = apart && drafts.apart(&logits) && drafts.apart(&result);
+    }
+    if !(sized && apart && call.inv_temp.is_finite() && call.inv_temp > 0.0) {
+        return Err(invalid_argument());
+    }
+    Ok(())
+}
+
+/// Queues the device-side OneHot speculative verification.
+pub(in crate::kernels::cuda) fn verify_onehot_launch(
+    stream: &RawStream,
+    call: &VerifyOneHotRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    check_verify_onehot(call)?;
+    let args = VerifyOneHotArgsRaw {
+        logits: call.logits.address().cast_const(),
+        drafts: call
+            .drafts
+            .as_ref()
+            .map_or(std::ptr::null(), |drafts| drafts.address().cast_const()),
+        result: call.result.address(),
+        ld: i64::try_from(call.ld).map_err(|_| invalid_argument())?,
+        n: call.n,
+        m: call.m,
+        inv_temp: call.inv_temp,
+        seed: call.seed,
+        base_pos: call.base_pos,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: `check_verify_onehot` proved the three ranges inside their live allocations,
+    // large enough and aligned for the kernel, and disjoint. The allocations outlive the queued
+    // work. `args` is a live local read only during the call.
+    let status = unsafe { verify_onehot_raw(&args, stream.0.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
 pub(in crate::kernels::cuda) struct WindowFoldRaw<'a> {
     pub(in crate::kernels::cuda) params: RawRange<'a>,
     pub(in crate::kernels::cuda) flag: RawRange<'a>,

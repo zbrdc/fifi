@@ -10,7 +10,7 @@ use std::time::Instant;
 use super::{
     accept::{Accepted, accept_run},
     config::{DraftMode, SpecConfig, draft_mode_name},
-    exact_sample::{DraftProb, probs_from_logits, verify_speculative_chain},
+    exact_sample::{ChainVerdict, DraftProb, probs_from_logits, verify_speculative_chain},
     planner::{LaneOffer, RowPlan, VerifyCostModel, VerifyStepKind},
     repeat::RepeatIndex,
     rollback::{RecurrentRollbackRing, ReplayPlan, SwaRingSpec},
@@ -21,7 +21,7 @@ use crate::{
     EngError,
     family::{
         executor::GenerationState,
-        sampler::Sampler,
+        sampler::{Sampler, SamplingParams},
         session::{DecodePreparation, DecodeSession, Limits, TokenStepper},
     },
     tokenizer::DecodeBatch,
@@ -134,6 +134,22 @@ pub(crate) trait WindowModel: TokenStepper {
 
     /// Optional target logits row for exact speculative rejection sampling.
     fn row_logits(&mut self, _row: usize, _sampler_vocab: usize) -> Result<Option<Vec<f32>>> {
+        Ok(None)
+    }
+
+    /// Optional device-side exact OneHot speculative verification. `tokens` holds the pending
+    /// token followed by the drafts. Returning `Ok(None)` keeps the host FP64 reference path.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_rows_exact(
+        &mut self,
+        _tokens: &[u32],
+        _pos: usize,
+        _sampler_vocab: usize,
+        _seed: u64,
+        _params: SamplingParams,
+        _eos: &[u32],
+        _limit: usize,
+    ) -> Result<Option<ChainVerdict>> {
         Ok(None)
     }
 
@@ -585,6 +601,7 @@ impl<D: Drafter> Speculator<D> {
             let step_kind = model.last_verify_step_kind();
             let accepted = self.verify_window(
                 &window,
+                &inputs,
                 base_pos,
                 remaining_tokens,
                 model,
@@ -692,15 +709,31 @@ impl<D: Drafter> Speculator<D> {
         session.finish_decode_tokens(model, generation, limits, &accepted.tokens)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn verify_window<M: WindowModel>(
         &self,
         window: &Window,
+        inputs: &[u32],
         base_pos: usize,
         limit: usize,
         model: &mut M,
         generation: &mut GenerationState,
         limits: &Limits<'_>,
     ) -> Result<Accepted> {
+        if self.exact_rejection
+            && !generation.sampler.blocks_device_draw()
+            && let Some(verdict) = model.verify_rows_exact(
+                inputs,
+                base_pos,
+                limits.sampler_vocab,
+                generation.sampler.seed(),
+                generation.sampler.params(),
+                limits.eos,
+                limit,
+            )?
+        {
+            return Ok(verdict.to_accepted());
+        }
         if self.exact_rejection
             && !generation.sampler.blocks_device_draw()
             && let Some(first_logits) = model.row_logits(0, limits.sampler_vocab)?
