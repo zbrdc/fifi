@@ -1815,6 +1815,61 @@ fn a_sliced_native_load_uploads_exactly_the_slice_bytes() {
 /// layout a multi-device card's dense weights see, FOR THIS GEOMETRY; the
 /// integrated loader and the other packed types keep their own coverage
 /// (expert stacks: the Q8_0 sliced test above).
+pub(in crate::family) fn grant_load(ctx: &CudaContext) -> Result<CudaWeights, EngError> {
+    let mut rng = Rng(SEED);
+    let entries = [
+        Entry {
+            name: "dense",
+            ty: GgufType::Q4K,
+            dims: vec![512, 24],
+            payload: q4k_blocks(&mut rng, 48),
+        },
+        Entry {
+            name: "blk.0.ffn_up_exps.weight",
+            ty: GgufType::Q80,
+            dims: vec![128, 6, 3],
+            payload: marked_q80_payload(72),
+        },
+    ];
+    let (_dir, weights) = open_fixture(&entries);
+    let specs = [
+        (
+            "dense",
+            SliceSpec {
+                cols: 256..512,
+                rows: std::iter::once(8..16).collect(),
+            },
+        ),
+        (
+            entries[1].name,
+            SliceSpec {
+                cols: 32..96,
+                rows: std::iter::once(1..5).collect(),
+            },
+        ),
+    ];
+    let loaded = BorrowedLoader::new(ctx)?.load_sliced(
+        &weights,
+        &[entries[0].name, entries[1].name],
+        LoadOptions {
+            layout: WeightLayout::Native,
+            ..LoadOptions::default()
+        },
+        &specs,
+        0,
+    )?;
+    for (entry, (name, spec)) in entries.iter().zip(specs) {
+        let plan = plan::plan_slice(name, entry.ty, &entry.dims, spec.cols, spec.rows[0].clone())?;
+        let CudaWeight::Native { weight, .. } = weight_of(&loaded, name) else {
+            panic!("not native")
+        };
+        let mut bytes = vec![0; weight.buffer().bytes()];
+        ctx.download(weight.buffer(), &mut bytes)?;
+        assert_eq!(bytes, plan::assemble_slice(&entry.payload, &plan)?);
+    }
+    Ok(loaded)
+}
+
 #[test]
 fn a_sliced_q4k_native_load_uploads_the_reassembled_blocks() {
     const NAME: &str = "a_sliced_q4k_native_load_uploads_the_reassembled_blocks";

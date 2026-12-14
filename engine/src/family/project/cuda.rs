@@ -2398,4 +2398,6 @@ fn upload_quant_sliced(
 }
 
 #[cfg(test)]
+pub(in crate::family) use tests::grant_load;
+#[cfg(test)]
 mod tests;

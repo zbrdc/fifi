@@ -390,6 +390,30 @@ fn transport_under_grant(input: &mut impl Iterator<Item = std::io::Result<String
         2 * (workspace + ring_device_bytes())
     );
     group.reset_ring().unwrap();
+    for (ctx, ledger) in group.contexts.iter().zip(&group.ledgers) {
+        let owner = ledger.register_owner(ResourceOwnerKind::Engine, "load pressure");
+        let pressure = ledger
+            .try_reserve(
+                owner,
+                DiscreteDevice,
+                ExecutionWorkspace,
+                ledger.domain_headroom(DiscreteDevice),
+            )
+            .unwrap();
+        let arena = ctx
+            .arena(&[crate::kernels::cuda::ArenaTensor {
+                bytes: 4096,
+                first: 0,
+                last: 0,
+            }])
+            .is_ok();
+        let weights = crate::family::project::cuda::grant_load(ctx).is_ok();
+        drop(pressure);
+        assert!(
+            !arena && !weights,
+            "unfunded allocation: arena={arena} weights={weights}"
+        );
+    }
     println!("TRANSPORT_LIVE {workspace}");
     std::io::stdout().flush().unwrap();
     assert_eq!(input.next().unwrap().unwrap(), "close");
