@@ -178,6 +178,11 @@ impl CardStack {
             sync_broadcasts,
             combine_moe_sum,
         )?;
+        if transport.ledgers.len() != 1 {
+            return Err(EngError::MemoryPlan(
+                "worker sets do not yet fund card shards and weights".into(),
+            ));
+        }
         let mut plans = Vec::with_capacity(devices.len());
         let mut shards = Vec::with_capacity(devices.len());
         let mut states = Vec::with_capacity(devices.len());
@@ -279,7 +284,7 @@ impl CardStack {
     }
 
     pub(crate) fn resource_ledger(&self) -> &Arc<ResourceLedger> {
-        &self.transport.ledger
+        &self.transport.ledgers[0]
     }
 
     pub(crate) fn combine_moe_sum(&self) -> bool {

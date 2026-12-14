@@ -36,7 +36,12 @@
 //! every other context. Nothing between the borrow and its
 //! release calls back into the context; a nested borrow is still a typed error.
 
+use crate::family::mem::resource_ledger::{CommittedAllocation, LedgerReservation};
+use crate::family::mem::{
+    HostFacts, ResourceCategory, ResourceLedger, ResourceOwnerId, ResourceOwnerKind,
+};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use super::device_arena::{ArenaHold, HoldCount};
 use super::graph::ensure_closed;
@@ -64,6 +69,19 @@ pub(super) struct Workspace {
     placement: Placement,
     /// Holds on this allocation; a grown workspace starts with none.
     holds: HoldCount,
+    // Must retire after the buffer, including deferred CUDA frees.
+    charge: WorkspaceCharge,
+}
+
+#[derive(Default)]
+struct WorkspaceCharge(Option<CommittedAllocation>);
+
+impl Drop for WorkspaceCharge {
+    fn drop(&mut self) {
+        if let Some(charge) = self.0.take() {
+            CudaContext::retire_after_device_frees(charge);
+        }
+    }
 }
 
 /// How a workspace may change size after it is allocated.
@@ -111,6 +129,11 @@ impl WorkspaceShape {
 }
 
 impl Admission {
+    #[cfg(test)]
+    pub(crate) fn workspace_bytes(&self) -> Result<u64, EngError> {
+        Ok(place(self.caps()?)?.total as u64)
+    }
+
     /// The workspace sizes that hold every shape: the largest of each region.
     ///
     /// Returns `BadRequest` for no shapes or a shape the adapter would reject.
@@ -164,7 +187,50 @@ impl Workspace {
             caps,
             placement,
             holds: HoldCount::default(),
+            charge: WorkspaceCharge::default(),
         })
+    }
+
+    fn reserve(
+        ledger: &Arc<ResourceLedger>,
+        owner: ResourceOwnerId,
+        bytes: usize,
+    ) -> Result<LedgerReservation, EngError> {
+        ledger
+            .try_reserve(
+                owner,
+                ledger.canonical_device_domain(),
+                ResourceCategory::ExecutionWorkspace,
+                bytes as u64,
+            )
+            .map_err(|e| EngError::MemoryPlan(format!("CUDA worker workspace: {e}")))
+    }
+
+    fn funded(
+        lease: &Rc<Lease>,
+        caps: Activations,
+        credit: LedgerReservation,
+    ) -> Result<Self, EngError> {
+        let mut workspace = Self::allocate(lease, caps)?;
+        let bytes = workspace.buffer.physical_device_bytes() as u64;
+        if bytes != credit.reserved_bytes() {
+            drop(workspace);
+            CudaContext::retire_after_device_frees(credit);
+            return Err(EngError::MemoryPlan(
+                "CUDA workspace backing mismatch".into(),
+            ));
+        }
+        match credit.commit_bytes(bytes, bytes, bytes) {
+            Ok(charge) => workspace.charge.0 = Some(charge),
+            Err((credit, err)) => {
+                drop(workspace);
+                CudaContext::retire_after_device_frees(credit);
+                return Err(EngError::MemoryPlan(format!(
+                    "CUDA workspace commit: {err}"
+                )));
+            }
+        }
+        Ok(workspace)
     }
 
     pub(super) fn hold(&self) -> ArenaHold {
@@ -183,6 +249,44 @@ impl Workspace {
 }
 
 impl CudaContext {
+    // Probe with leases only. Reserve all workspaces before provisioning peer
+    // buffers, then finish the contexts only after the whole group fits.
+    pub(in crate::kernels::cuda) fn open_worker_group<T>(
+        devices: &[usize],
+        admission: &Admission,
+        provision: impl FnOnce(&[Self], Vec<Arc<ResourceLedger>>) -> Result<T, EngError>,
+    ) -> Result<(Vec<Self>, T), EngError> {
+        ensure_closed("worker transport construction")?;
+        let caps = admission.caps()?;
+        let placement = place(caps)?;
+        let mut contexts = Vec::with_capacity(devices.len());
+        for &device in devices {
+            let lease = Self::acquire_on(device)?;
+            let pending = Workspace {
+                buffer: DeviceBuffer::empty(&lease),
+                caps,
+                placement,
+                holds: HoldCount::default(),
+                charge: WorkspaceCharge::default(),
+            };
+            contexts.push(Self::from_workspace(lease, pending, admission.growth));
+        }
+        let host = HostFacts::read("CUDA worker transport", "PeerTransportGroup")?;
+        let (ledgers, _) = ResourceLedger::claim_cuda_worker_set(&contexts, host.budget())?;
+        let credits = ledgers
+            .iter()
+            .map(|ledger| {
+                let owner = ledger.register_owner(ResourceOwnerKind::Engine, "CUDA workspace");
+                Workspace::reserve(ledger, owner, placement.total)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let group = provision(&contexts, ledgers)?;
+        for (ctx, credit) in contexts.iter_mut().zip(credits) {
+            *ctx.workspace.get_mut() = Workspace::funded(&ctx.lease, caps, credit)?;
+        }
+        Ok((contexts, group))
+    }
+
     /// Grows `workspace` until it holds `need`; a no-op when it already does.
     ///
     /// Refusals come before any allocation and leave the workspace, the live
@@ -213,7 +317,15 @@ impl CudaContext {
                     .to_owned(),
             ));
         }
-        let next = Workspace::allocate(&self.lease, workspace.caps.union(need))?;
+        let caps = workspace.caps.union(need);
+        let next = if let Some(charge) = &workspace.charge.0 {
+            let ledger = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(self))?
+                .ok_or_else(|| EngError::MemoryPlan("missing CUDA workspace grant".into()))?;
+            let credit = Workspace::reserve(&ledger, charge.owner(), place(caps)?.total)?;
+            Workspace::funded(&self.lease, caps, credit)?
+        } else {
+            Workspace::allocate(&self.lease, caps)?
+        };
         #[cfg(test)]
         self.workspace_allocations
             .set(self.workspace_allocations.get() + 1);

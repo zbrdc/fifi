@@ -343,10 +343,6 @@ impl ResourceLedger {
     /// Resolve physical identities from the actual contexts, not logical ordinals.
     /// Install all keys together so later CUDA loads and steppers reuse the same books.
     #[cfg(feature = "native-cuda")]
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "multi-device serving is not enabled")
-    )]
     pub(crate) fn claim_cuda_worker_set(
         contexts: &[crate::kernels::cuda::CudaContext],
         host_capacity: u64,

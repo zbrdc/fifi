@@ -1425,7 +1425,8 @@ pub(crate) struct PeerTransportGroup {
     pub(crate) sync_broadcasts: bool,
     pub(crate) async_broadcasts: Cell<bool>,
     pub(crate) combine_moe_sum: bool,
-    pub(crate) ledger: Arc<ResourceLedger>,
+    // One legacy book, or the complete ordered set of physical worker books.
+    pub(crate) ledgers: Vec<Arc<ResourceLedger>>,
     pub(crate) link_profiles: Vec<(HardwareClass, Option<PcieLinkState>)>,
 }
 
@@ -1470,22 +1471,54 @@ impl PeerTransportGroup {
                 "the card stack needs at least one device".to_owned(),
             ));
         }
-        let mut contexts = Vec::with_capacity(devices.len());
+        let payload = crate::family::mem::HostLedger::worker_grant_raw()?;
+        let (contexts, (ring, ledgers)) = if payload
+            .as_deref()
+            .is_some_and(|raw| raw.trim_start().starts_with('['))
+        {
+            if shared_ledger.is_some() {
+                return Err(EngError::MemoryPlan(
+                    "worker transport cannot accept a scalar ledger".into(),
+                ));
+            }
+            CudaContext::open_worker_group(devices, admission, |contexts, ledgers| {
+                let ring = PeerRing::new_with_routes_and_ledger(
+                    contexts,
+                    ring_payload,
+                    routes,
+                    ledgers.first(),
+                )?;
+                Ok((ring, ledgers))
+            })?
+        } else {
+            if payload.is_some() && devices.len() > 1 {
+                return Err(EngError::MemoryPlan(
+                    "scalar worker cannot fund multiple transport devices".into(),
+                ));
+            }
+            let contexts = devices
+                .iter()
+                .map(|&device| CudaContext::with_admission_on(device, admission))
+                .collect::<Result<Vec<_>, _>>()?;
+            let ledger = match shared_ledger {
+                Some(existing) => Arc::clone(existing),
+                None => ResourceLedger::cuda_contexts_arc(&contexts)?,
+            };
+            let ring = PeerRing::new_with_routes_and_ledger(
+                &contexts,
+                ring_payload,
+                routes,
+                Some(&ledger),
+            )?;
+            (contexts, (ring, vec![ledger]))
+        };
         let mut streams = Vec::with_capacity(devices.len());
         let mut link_profiles = Vec::with_capacity(devices.len());
-        for &device in devices {
-            let context = CudaContext::with_admission_on(device, admission)?;
-            let (hw_class, _bus_id, pcie_link) = resolve_cuda_context_link(&context);
+        for context in &contexts {
+            let (hw_class, _bus_id, pcie_link) = resolve_cuda_context_link(context);
             link_profiles.push((hw_class, pcie_link));
             streams.push(context.stream()?);
-            contexts.push(context);
         }
-        let ledger = match shared_ledger {
-            Some(existing) => Arc::clone(existing),
-            None => ResourceLedger::cuda_contexts_arc(&contexts)?,
-        };
-        let ring =
-            PeerRing::new_with_routes_and_ledger(&contexts, ring_payload, routes, Some(&ledger))?;
         let broadcast_events = if async_broadcasts {
             contexts
                 .iter()
@@ -1502,7 +1535,7 @@ impl PeerTransportGroup {
             sync_broadcasts,
             async_broadcasts: Cell::new(async_broadcasts),
             combine_moe_sum,
-            ledger,
+            ledgers,
             link_profiles,
         })
     }
@@ -1647,11 +1680,11 @@ impl PeerTransportGroup {
             } else {
                 fallback_reason
             };
-        let ledger_pinned = self
-            .ledger
+        let host_ledger = &self.ledgers[0];
+        let ledger_pinned = host_ledger
             .snapshot()
             .category(
-                self.ledger.canonical_host_domain(),
+                host_ledger.canonical_host_domain(),
                 ResourceCategory::StagingBuffers,
             )
             .pinned_bytes;

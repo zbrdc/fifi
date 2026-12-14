@@ -466,7 +466,7 @@ impl CudaContext {
         Self::build_on(0, caps, growth)
     }
 
-    fn build_on(device: usize, caps: Activations, growth: Growth) -> Result<Self, EngError> {
+    fn acquire_on(device: usize) -> Result<Rc<Lease>, EngError> {
         let count = super::device_count()?;
         require_device(count)?;
         if device >= count {
@@ -480,8 +480,12 @@ impl CudaContext {
             message: format!("CUDA device {device} does not fit a device ordinal"),
         })?;
         super::ensure_blocking_sync_for_device(ordinal)?;
-        let lease = Lease::acquire_on(&SLOTS, &TERMINAL, ordinal)?;
-        let _dispatch = enter_on(ordinal)?;
+        Lease::acquire_on(&SLOTS, &TERMINAL, ordinal)
+    }
+
+    fn build_on(device: usize, caps: Activations, growth: Growth) -> Result<Self, EngError> {
+        let lease = Self::acquire_on(device)?;
+        let _dispatch = enter_on(lease.device())?;
         let workspace = Workspace::allocate(&lease, caps)?;
         Ok(Self::from_workspace(lease, workspace, growth))
     }

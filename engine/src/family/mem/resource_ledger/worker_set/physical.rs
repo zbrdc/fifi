@@ -11,7 +11,7 @@ use crate::family::mem::canonical_gpu_device_key;
 use crate::family::mem::host_ledger::FAIL_PUBLICATION;
 use crate::family::step_dims::KvMode;
 use crate::kernels::cuda::peer_ring::{MailboxLayout, PeerRing, RingTransport, uniform_routes};
-use crate::kernels::cuda::{CapturePlan, live_device_bytes};
+use crate::kernels::cuda::{Admission, CapturePlan, Growth, WorkspaceShape, live_device_bytes};
 use crate::kernels::cuda::{
     CudaContext, device_present, record_device_test_passed, resident::row_scale::RowScaleCall,
 };
@@ -288,19 +288,55 @@ fn broadcast_and_retire(
     }
 }
 
-fn transport_under_grant(input: &mut impl Iterator<Item = std::io::Result<String>>) {
-    use crate::kernels::cuda::{
-        Admission, Growth, WorkspaceShape, allocation_probe::AllocationProbe,
-        peer_ring::PeerTransportGroup,
-    };
-    let admission = Admission {
+fn transport_admission(n_rows: usize) -> Admission {
+    Admission {
         shapes: vec![WorkspaceShape {
-            n_rows: 8,
+            n_rows,
             k: 256,
             tokens: 1,
         }],
         growth: Growth::Unbounded,
+    }
+}
+
+fn check_workspace_growth(ctx: &CudaContext, ledger: &Arc<ResourceLedger>) {
+    const ROWS: usize = 4096;
+    let weight = 1f32.to_ne_bytes().repeat(ROWS);
+    let owner = ledger.register_owner(ResourceOwnerKind::Engine, "workspace growth control");
+    let reserve = |bytes| {
+        ledger
+            .try_reserve(owner, DiscreteDevice, ExecutionWorkspace, bytes)
+            .unwrap()
     };
+    let credit = reserve(weight.len() as u64);
+    let weight = ctx.upload(&weight).unwrap();
+    let charged = credit.commit();
+    let grow = || ctx.linear_f32(&weight, [ROWS, 1], &[2.]);
+    let old = ctx.workspace_bytes() as u64;
+    let next = transport_admission(ROWS).workspace_bytes().unwrap();
+    assert!(next > old);
+    let budget = ledger.domain_headroom(DiscreteDevice);
+    let live = live_device_bytes();
+    let pressure = reserve(budget - next + 1);
+    assert!(matches!(grow(), Err(EngError::MemoryPlan(_))));
+    drop(pressure);
+    FAIL_PUBLICATION.set(2);
+    assert!(matches!(grow(), Err(EngError::MemoryPlan(_))));
+    assert_eq!(FAIL_PUBLICATION.get(), 0);
+    assert_eq!(ctx.workspace_bytes() as u64, old);
+    assert_eq!(live_device_bytes(), live);
+    assert_eq!(ledger.domain_headroom(DiscreteDevice), budget);
+    let pressure = reserve(budget - next);
+    assert_eq!(grow().unwrap(), vec![2.; ROWS]);
+    assert_eq!(ctx.workspace_bytes() as u64, next);
+    assert_eq!(ledger.domain_headroom(DiscreteDevice), old);
+    assert_eq!(live_device_bytes() as u64, live as u64 - old + next);
+    drop((pressure, weight, charged));
+}
+
+fn transport_under_grant(input: &mut impl Iterator<Item = std::io::Result<String>>, short: bool) {
+    use crate::kernels::cuda::{allocation_probe::AllocationProbe, peer_ring::PeerTransportGroup};
+    let admission = transport_admission(8);
     let open = |devices: &[usize]| {
         PeerTransportGroup::open(
             devices,
@@ -314,14 +350,40 @@ fn transport_under_grant(input: &mut impl Iterator<Item = std::io::Result<String
     };
     let probe = AllocationProbe::start();
     assert!(open(&[1, 0]).is_err());
+    assert!(open(&[0, 0]).is_err());
+    assert!(open(&[0]).is_err());
+    if short {
+        let Err(EngError::MemoryPlan(msg)) = open(&[0, 1]) else {
+            panic!("short transport grant not refused")
+        };
+        assert!(
+            msg.contains("peer ring staging") || msg.contains("pin"),
+            "{msg}"
+        );
+        assert_eq!(live_device_bytes(), 0);
+        probe.assert_no_allocation_since_checkpoint();
+        println!("TRANSPORT_REFUSED {msg}");
+        return;
+    }
     assert_eq!(live_device_bytes(), 0);
     probe.assert_no_allocation_since_checkpoint();
-    let group = open(&[0, 1]).expect("transport should claim the complete worker set");
+    // Two claims, two workspace credits, seven ring publications, two workspace commits.
+    for publication in 1..=13 {
+        FAIL_PUBLICATION.set(publication);
+        assert!(
+            open(&[0, 1]).is_err(),
+            "transport publication {publication}"
+        );
+        assert_eq!(FAIL_PUBLICATION.get(), 0);
+        assert_eq!(live_device_bytes(), 0);
+    }
+    let mut group = open(&[0, 1]).expect("transport should claim the complete worker set");
     let workspace = group.contexts[0].workspace_bytes() as u64;
-    assert!(workspace > 0);
-    for ctx in &group.contexts {
+    assert_eq!(workspace, admission.workspace_bytes().unwrap());
+    assert_eq!(group.ledgers.len(), 2);
+    for (ctx, ledger) in group.contexts.iter().zip(&group.ledgers) {
         assert_eq!(ctx.workspace_bytes() as u64, workspace);
-        assert!(ResourceLedger::cuda_arc(ctx).is_ok());
+        assert!(Arc::ptr_eq(&ResourceLedger::cuda_arc(ctx).unwrap(), ledger));
     }
     assert_eq!(
         live_device_bytes() as u64,
@@ -331,8 +393,43 @@ fn transport_under_grant(input: &mut impl Iterator<Item = std::io::Result<String
     println!("TRANSPORT_LIVE {workspace}");
     std::io::stdout().flush().unwrap();
     assert_eq!(input.next().unwrap().unwrap(), "close");
+    for (ctx, ledger) in group.contexts.iter().zip(&group.ledgers) {
+        check_workspace_growth(ctx, ledger);
+    }
+    let ledgers = group.ledgers.clone();
+    let other = group.contexts.pop().unwrap();
+    let bytes = other.workspace_bytes();
+    let before = live_device_bytes();
+    let held = ledgers[1].domain_headroom(DiscreteDevice);
+    let result = group.contexts[0].capture(
+        &group.streams[0],
+        CapturePlan {
+            pins: &[],
+            holds: Vec::new(),
+        },
+        || {
+            drop(other);
+            assert_eq!(live_device_bytes(), before);
+            assert_eq!(ledgers[1].domain_headroom(DiscreteDevice), held);
+            Err::<(), _>(EngError::BadRequest("cancel workspace capture".into()))
+        },
+    );
+    assert!(matches!(result, Err(EngError::BadRequest(msg)) if msg == "cancel workspace capture"));
+    assert_eq!(live_device_bytes(), before - bytes);
+    assert_eq!(
+        ledgers[1].domain_headroom(DiscreteDevice),
+        held + bytes as u64
+    );
     drop(group);
     assert_eq!(live_device_bytes(), 0);
+    for ledger in &ledgers {
+        assert!(matches!(
+            ledger.domain_headroom(DiscreteDevice),
+            6_291_456 | 8_388_608
+        ));
+    }
+    assert_eq!(ledgers[0].domain_headroom(HostRam), PAGE + PIN);
+    drop(ledgers[0].try_pin_staging(PIN).unwrap());
 }
 
 fn child() {
@@ -341,7 +438,11 @@ fn child() {
         HostLedger::worker_grant_from_env().is_err(),
         "a scalar reader must refuse the array"
     );
-    transport_under_grant(&mut input);
+    let short = input.next().unwrap().unwrap() == "short";
+    transport_under_grant(&mut input, short);
+    if short {
+        return;
+    }
     let mut contexts = [0, 1].map(|i| CudaContext::peer_storage_on(i).unwrap());
     let keys = contexts.each_ref().map(CudaContext::physical_device_key);
     assert!(ResourceLedger::cuda_arc(&contexts[0]).is_err());
@@ -474,7 +575,7 @@ fn child() {
         assert!(bounce[i].is_pending());
     }
     println!(
-        "SET_READY keys={keys:?} physical={actual:?} pageable={PAGE} pinned={pin} cuda_load_and_stepper_reuse=true state_capture_retired=true capture_admission_unchanged=true ring_broadcast_retired=true"
+        "SET_READY keys={keys:?} physical={actual:?} pageable={PAGE} pinned={pin} cuda_load_and_stepper_reuse=true state_capture_retired=true capture_admission_unchanged=true ring_broadcast_retired=true transport_publication_rollbacks=13 workspace_growth=true workspace_capture_retired=true"
     );
     std::io::stdout().flush().unwrap();
     assert_eq!(input.next().unwrap().unwrap(), "drain");
@@ -539,6 +640,43 @@ fn physical_worker_set_lifecycle() {
         }
     }
     assert!(device_present(TEST));
+    let demand = transport_admission(8).workspace_bytes().unwrap() + ring_device_bytes();
+    for (arm, a, b, page, pin) in [
+        ("lead", demand - 1, 6 * MIB, PAGE, PIN),
+        ("second", 8 * MIB, demand - 1, PAGE, PIN),
+        ("pin", 8 * MIB, 6 * MIB, PAGE, RING_HOST - 1),
+        ("host", 8 * MIB, 6 * MIB, 0, RING_HOST - 1),
+    ] {
+        stages[0].bytes = a;
+        stages[1].bytes = b;
+        let grants = ResourceLedger::try_reserve_worker_set(&stages, page, pin, PIN).unwrap();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([TEST, "--ignored", "--test-threads=1", "--nocapture"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut process = WorkerProcess::spawn(&mut cmd, grants).unwrap();
+        let worker = &mut process.child;
+        writeln!(worker.stdin.take().unwrap(), "short").unwrap();
+        let output = BufReader::new(worker.stdout.take().unwrap())
+            .lines()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(worker.wait().unwrap().success());
+        let reason = output
+            .iter()
+            .find(|l| l.contains("TRANSPORT_REFUSED"))
+            .expect("missing transport refusal");
+        let expected = match arm {
+            "host" => "domain=host_ram",
+            "pin" => "worker set pin headroom",
+            _ => "domain=discrete_device",
+        };
+        assert!(reason.contains(expected), "{reason}");
+        drop(process);
+        println!("TRANSPORT_SHORT arm={arm} zero_allocations=true {reason}");
+    }
+    stages[0].bytes = 8 * MIB;
+    stages[1].bytes = 6 * MIB;
     for mode in ["orphan", "terminate", "retry"] {
         if mode == "terminate" {
             stages.reverse();
@@ -561,6 +699,7 @@ fn physical_worker_set_lifecycle() {
         let mut process = WorkerProcess::spawn(&mut cmd, grants).unwrap();
         let worker = &mut process.child;
         let mut stdin = worker.stdin.take().unwrap();
+        writeln!(stdin, "full").unwrap();
         let mut lines = BufReader::new(worker.stdout.take().unwrap())
             .lines()
             .map(Result::unwrap);
