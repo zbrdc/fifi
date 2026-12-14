@@ -33,6 +33,38 @@ fn q4k(n_rows: usize, k: usize) -> QuantTensor<'static> {
 }
 
 #[test]
+fn worker_upload_checks_destruction_and_preserves_the_transfer_error() {
+    use crate::kernels::cuda::terminal_refusal;
+    use std::sync::atomic::AtomicBool;
+    struct FailedDestroy<'a>(&'a AtomicBool);
+    impl Drop for FailedDestroy<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let terminal = AtomicBool::new(false);
+    assert_eq!(
+        finish_worker_upload(Ok(42), Ok(()), FailedDestroy(&terminal), &terminal),
+        Err(terminal_refusal())
+    );
+    let cause = EngError::Backend {
+        operation: "upload",
+        message: "original transfer error".into(),
+    };
+    let destroyed = AtomicBool::new(false);
+    assert_eq!(
+        finish_worker_upload(
+            Err::<(), _>(cause.clone()),
+            Err(terminal_refusal()),
+            FailedDestroy(&destroyed),
+            &terminal
+        ),
+        Err(cause)
+    );
+    assert!(!destroyed.load(Ordering::Acquire));
+}
+
+#[test]
 fn checked_native_takes_the_matvec_types_and_refuses_the_rest() {
     for (ty, quant) in [
         (GgufType::Q4K, QuantType::Q4K),

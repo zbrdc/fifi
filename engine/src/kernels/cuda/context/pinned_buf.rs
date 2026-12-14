@@ -420,10 +420,10 @@ impl PinnedBuf {
     }
 }
 
-fn after_enqueue(
-    queued: Result<(), EngError>,
+pub(super) fn after_enqueue<T>(
+    queued: Result<T, EngError>,
     fence: Result<(), EngError>,
-) -> Result<(), EngError> {
+) -> Result<T, EngError> {
     match (queued, fence) {
         (Err(queued), Err(fence)) if fence == terminal_refusal() => Err(queued),
         (queued, fence) => fence.and(queued),
@@ -675,7 +675,7 @@ mod tests {
             message: "illegal memory access (status 700)".to_owned(),
         };
         let terminal = || ensure_usable(&AtomicBool::new(true));
-        let failed_enqueue = || Err(enqueue_error.clone());
+        let failed_enqueue = || Err::<(), _>(enqueue_error.clone());
         assert_eq!(
             after_enqueue(failed_enqueue(), terminal()),
             failed_enqueue()

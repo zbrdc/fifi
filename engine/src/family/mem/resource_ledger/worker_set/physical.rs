@@ -355,7 +355,7 @@ fn check_loads(
             .try_reserve(owner[i], domain, ExecutionWorkspace, bytes)
             .unwrap()
     };
-    let requests = || [0, 1].map(|i| ctx[i].buffer_requests().allocations);
+    let allocations = || [0, 1].map(|i| ctx[i].successful_allocations());
     let headroom = || [0, 1].map(|i| ledgers[i].domain_headroom(DiscreteDevice));
     let budget = headroom();
     let host = ledgers[0].domain_headroom(HostRam);
@@ -383,8 +383,22 @@ fn check_loads(
         assert_eq!(ledgers[0].domain_headroom(HostRam), host);
         drop(ledgers[0].try_pin_staging(PIN - RING_HOST).unwrap());
     };
+    let before = allocations();
+    FAIL_PUBLICATION.set(1);
+    let empty = CardShard::group(ctx, &group.streams, vec![tensors(0), vec![]]);
+    assert_eq!(
+        FAIL_PUBLICATION.replace(0),
+        1,
+        "empty shard attempted a reservation"
+    );
+    assert!(matches!(empty, Err(EngError::BadRequest(_))));
+    assert_eq!(allocations(), before);
+    for context in ctx {
+        context.ensure_usable().unwrap();
+    }
+    settled();
     for i in [1, 0] {
-        let before = requests();
+        let before = allocations();
         let pressure = reserve(i, DiscreteDevice, budget[i] - ARENAS[i] + 1);
         assert!(matches!(
             ctx[i].arena(&tensors(i)),
@@ -415,7 +429,7 @@ fn check_loads(
             matches!(grant_load(&ctx[i], 816), Err(EngError::MemoryPlan(msg)) if msg.contains("device-native"))
         );
         assert!(ResourceLedger::adopt_cuda_tier_receipt(&ctx[i], None, None, 0, 0).is_err());
-        assert_eq!(requests(), before);
+        assert_eq!(allocations(), before);
         settled();
         for n in 1..=7 {
             FAIL_PUBLICATION.set(n);
@@ -484,7 +498,7 @@ fn check_loads(
     assert!(matches!(result, Err(EngError::BadRequest(msg)) if msg == "cancel load capture"));
     settled();
     eprintln!(
-        "LOAD_SETTLED shard_rollbacks=4 upload_rollbacks=14 exact_peak=true bytes_match=true capture_retired=true"
+        "LOAD_SETTLED shard_rollbacks=4 upload_rollbacks=14 exact_peak=true bytes_match=true capture_retired=true empty_shard_refused=true transient_allocations=0"
     );
 }
 

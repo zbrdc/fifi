@@ -38,6 +38,24 @@ pub(super) struct UploadRing {
     funding: Option<WorkerBacking>,
 }
 
+fn finish_worker_upload<R>(
+    result: Result<R, EngError>,
+    fence: Result<(), EngError>,
+    ring: impl Sized,
+    terminal: &std::sync::atomic::AtomicBool,
+) -> Result<R, EngError> {
+    if fence.is_err() {
+        std::mem::forget(ring);
+    } else {
+        drop(ring);
+    }
+    // Native destruction can latch the backend even after a successful fence.
+    super::pinned_buf::after_enqueue(
+        result,
+        fence.and_then(|_| crate::kernels::cuda::ensure_usable(terminal)),
+    )
+}
+
 struct RingSlot {
     buffer: PinnedBuf,
     copied: DeviceEvent,
@@ -232,10 +250,6 @@ impl CudaContext {
         })
     }
 
-    /// Runs `run` on the page-locked ring (made, or widened, to hold `capacity` bytes) and
-    /// drains it afterwards, so that no copy still reads a staging buffer or writes the device
-    /// allocation when this returns. `Ok(None)` when page-locked memory is not available, with
-    /// `run` not called.
     pub(crate) fn native_slot_bytes(rows: usize, row_bytes: usize, limit: usize) -> usize {
         RowChunkPlan::new(rows, row_bytes, limit).per_chunk * row_bytes
     }
@@ -268,14 +282,13 @@ impl CudaContext {
             .take()
             .expect("scoped upload ring");
         // Event recording can fail after a copy was enqueued but before in_flight is set.
-        if let Err(err) = ring.stream.synchronize() {
-            std::mem::forget(ring);
-            return Err(err);
-        }
-        drop(ring);
-        result
+        finish_worker_upload(result, ring.stream.synchronize(), ring, &super::TERMINAL)
     }
 
+    /// Runs `run` on the page-locked ring (made, or widened, to hold `capacity` bytes) and
+    /// drains it afterwards, so that no copy still reads a staging buffer or writes the device
+    /// allocation when this returns. `Ok(None)` when page-locked memory is not available, with
+    /// `run` not called.
     pub(super) fn with_upload_ring<R>(
         &self,
         capacity: usize,

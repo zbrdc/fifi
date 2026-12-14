@@ -85,7 +85,10 @@ impl CardShard {
         streams: &[DeviceStream],
         tensors: Vec<Vec<ArenaTensor>>,
     ) -> Result<Vec<Self>, EngError> {
-        if contexts.is_empty() || streams.len() != contexts.len() || tensors.len() != contexts.len()
+        if contexts.is_empty()
+            || streams.len() != contexts.len()
+            || tensors.len() != contexts.len()
+            || tensors.iter().any(Vec::is_empty)
         {
             return Err(EngError::BadRequest("incomplete shard plans".into()));
         }
