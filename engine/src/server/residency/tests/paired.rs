@@ -194,8 +194,11 @@ fn decode(
     let reply = replies
         .recv_timeout(Duration::from_secs(120))
         .map_err(|e| format!("no executor completion: {e}"))?;
-    if reply != format!("PAIRED_JOB {} {model} {identity} 3 1", child.id()) {
-        return Err(format!("wrong model completion: {reply}"));
+    if reply != format!("PAIRED_JOB {} {} {identity} 3 1", child.id(), model::MODEL) {
+        return Err(format!("invalid executor completion: {reply}"));
+    }
+    if model != model::MODEL {
+        return Err("wrong model completion".into());
     }
     Ok(())
 }
@@ -451,7 +454,7 @@ fn physical_paired_residency_handoff() {
         let refusal = prepare(&anchor, &wrong, &ledger, limit)
             .err()
             .expect("wrong model accepted");
-        assert!(refusal.contains("wrong model completion"), "{refusal}");
+        assert_eq!(refusal, "wrong model completion");
         unchanged();
         let candidate = prepare(&anchor, &spec, &ledger, limit).unwrap();
         let concurrent = manager.try_lease_resident("resident").unwrap();
