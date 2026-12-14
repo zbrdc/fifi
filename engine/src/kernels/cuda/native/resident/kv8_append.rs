@@ -227,15 +227,9 @@ fn check_words(io: &Kv8DataRaw<'_>, words: &Kv8WordsRaw<'_>) -> Result<(), Devic
     Ok(())
 }
 
-pub(in crate::kernels::cuda) fn kv8_append_launch(
-    stream: &RawStream,
-    io: Kv8DataRaw<'_>,
-    words: Kv8WordsRaw<'_>,
-) -> Result<(), DeviceFailure> {
-    check_data(&io)?;
-    check_words(&io, &words)?;
+fn append_args(io: &Kv8DataRaw<'_>, words: &Kv8WordsRaw<'_>) -> Kv8AppendArgsRaw {
     let ints = io.ints;
-    let args = Kv8AppendArgsRaw {
+    Kv8AppendArgsRaw {
         k: io.k.address().cast_const(),
         v: io.v.address().cast_const(),
         k_codes: io.k_codes.address(),
@@ -250,7 +244,37 @@ pub(in crate::kernels::cuda) fn kv8_append_launch(
         cells: ints.cells,
         code_scale: ints.code_scale,
         ring: ints.ring,
-    };
+    }
+}
+
+fn chunk_args(io: &Kv8DataRaw<'_>, pos0: c_int) -> Kv8ChunkArgsRaw {
+    let ints = io.ints;
+    Kv8ChunkArgsRaw {
+        k: io.k.address().cast_const(),
+        v: io.v.address().cast_const(),
+        k_codes: io.k_codes.address(),
+        k_scales: io.k_scales.address(),
+        v_codes: io.v_codes.address(),
+        v_scales: io.v_scales.address(),
+        pos0,
+        t: ints.rows,
+        n_kv_head: ints.n_kv_head,
+        head_dim: ints.head_dim,
+        cells: ints.cells,
+        code_scale: ints.code_scale,
+        ring: ints.ring,
+        reserved: 0,
+    }
+}
+
+pub(in crate::kernels::cuda) fn kv8_append_launch(
+    stream: &RawStream,
+    io: Kv8DataRaw<'_>,
+    words: Kv8WordsRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    check_data(&io)?;
+    check_words(&io, &words)?;
+    let args = append_args(&io, &words);
     let mut stage = STAGE_NONE;
     // SAFETY: (a) `check_data` and `check_words` proved every range inside its live allocation,
     // large enough, 4-aligned, and the four written planes and `status` disjoint from every
@@ -269,23 +293,7 @@ pub(in crate::kernels::cuda) fn kv8_chunk_launch(
     pos0: c_int,
 ) -> Result<(), DeviceFailure> {
     check_data(&io)?;
-    let ints = io.ints;
-    let args = Kv8ChunkArgsRaw {
-        k: io.k.address().cast_const(),
-        v: io.v.address().cast_const(),
-        k_codes: io.k_codes.address(),
-        k_scales: io.k_scales.address(),
-        v_codes: io.v_codes.address(),
-        v_scales: io.v_scales.address(),
-        pos0,
-        t: ints.rows,
-        n_kv_head: ints.n_kv_head,
-        head_dim: ints.head_dim,
-        cells: ints.cells,
-        code_scale: ints.code_scale,
-        ring: ints.ring,
-        reserved: 0,
-    };
+    let args = chunk_args(&io, pos0);
     let mut stage = STAGE_NONE;
     // SAFETY: as `kv8_append_launch`; `check_data` proved the six data ranges, and the C entry
     // re-checks the addresses plus `pos0 + t <= cells` before any launch.
@@ -301,26 +309,10 @@ pub(in crate::kernels::cuda) fn kv8_append_hadamard_launch(
 ) -> Result<(), DeviceFailure> {
     check_data(&io)?;
     check_words(&io, &words)?;
-    let ints = io.ints;
-    if sign_seed != u64::MAX && ints.head_dim != 128 && ints.head_dim != 256 {
+    if sign_seed != u64::MAX && io.ints.head_dim != 128 && io.ints.head_dim != 256 {
         return Err(invalid_argument());
     }
-    let args = Kv8AppendArgsRaw {
-        k: io.k.address().cast_const(),
-        v: io.v.address().cast_const(),
-        k_codes: io.k_codes.address(),
-        k_scales: io.k_scales.address(),
-        v_codes: io.v_codes.address(),
-        v_scales: io.v_scales.address(),
-        pos: words.pos.address().cast_const(),
-        status: words.status.address(),
-        m: ints.rows,
-        n_kv_head: ints.n_kv_head,
-        head_dim: ints.head_dim,
-        cells: ints.cells,
-        code_scale: ints.code_scale,
-        ring: ints.ring,
-    };
+    let args = append_args(&io, &words);
     let mut stage = STAGE_NONE;
     // SAFETY: as `kv8_append_launch`; `head_dim` is additionally checked in `{128, 256}` when
     // `sign_seed != u64::MAX`, matching the fused FWHT entry contract.
@@ -337,26 +329,10 @@ pub(in crate::kernels::cuda) fn kv8_chunk_hadamard_launch(
     sign_seed: u64,
 ) -> Result<(), DeviceFailure> {
     check_data(&io)?;
-    let ints = io.ints;
-    if sign_seed != u64::MAX && ints.head_dim != 128 && ints.head_dim != 256 {
+    if sign_seed != u64::MAX && io.ints.head_dim != 128 && io.ints.head_dim != 256 {
         return Err(invalid_argument());
     }
-    let args = Kv8ChunkArgsRaw {
-        k: io.k.address().cast_const(),
-        v: io.v.address().cast_const(),
-        k_codes: io.k_codes.address(),
-        k_scales: io.k_scales.address(),
-        v_codes: io.v_codes.address(),
-        v_scales: io.v_scales.address(),
-        pos0,
-        t: ints.rows,
-        n_kv_head: ints.n_kv_head,
-        head_dim: ints.head_dim,
-        cells: ints.cells,
-        code_scale: ints.code_scale,
-        ring: ints.ring,
-        reserved: 0,
-    };
+    let args = chunk_args(&io, pos0);
     let mut stage = STAGE_NONE;
     // SAFETY: as `kv8_chunk_launch`; `head_dim` is additionally checked in `{128, 256}` when
     // `sign_seed != u64::MAX`, matching the fused FWHT chunk entry contract.
