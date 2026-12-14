@@ -4425,7 +4425,18 @@ try {
       const id = ++window.__ioSeq;
       if (window.__failDeletes) {
         window.__failDeletes = false;
-        throw new DOMException("simulated delete failure", "UnknownError");
+        const real = originalDelete.apply(this, args);
+        // Abort the transaction in a microtask, so the page learns of the failed delete only
+        // after other work from this turn (such as an aborted stream ending) can run, while the
+        // delete is rolled back rather than committed.
+        queueMicrotask(() => {
+          try {
+            real.transaction.abort();
+          } catch {
+            // The transaction already ended; the failure below is not cleared by this.
+          }
+        });
+        return real;
       }
       const real = originalDelete.apply(this, args);
       const mode = window.__holdIo.delete ? "release" : window.__ioDelay.delete > 0 ? "timed" : null;
@@ -4731,6 +4742,32 @@ try {
   const keptOk = keptClicked !== null && !keptClicked.rowAfterClick && deleteFailed && backWhileHeld && keptListed && keptReply;
   check("a delete that fails puts the chat back in the list at once, while the list read that follows is held", keptOk,
     keptOk ? "" : JSON.stringify({ keptClicked, deleteFailed, backWhileHeld, keptListed, keptReply }));
+
+  // A delete that fails after its chat's streaming reply was aborted keeps the reply: the
+  // aborted stream finishes while the chat is marked for deletion, then the delete fails and
+  // the page must restore and save the interrupted record rather than the older stored one.
+  const streamDeleteBefore = await evaluate("window.__chatStreams.length");
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await sendMessage("Streaming delete chat.");
+  await waitFor(() => evaluate(`window.__chatStreams.length === ${streamDeleteBefore + 1}`), "the streaming-delete chat's stream is open", 10000);
+  await startReply(streamDeleteBefore, "Twenty. ");
+  await waitFor(() => evaluate(`${shownText}.includes("Twenty. ")`), "the streaming-delete chat's reply to start", 5000);
+  await evaluate("window.__ioLog = []; window.__failDeletes = true; true");
+  const streamDeleteClicked = await evaluate(`(() => {
+    const item = [...document.querySelectorAll('.chat-item')].find((li) => li.querySelector('.chat-open')?.textContent.startsWith("Streaming delete chat."));
+    if (item === undefined) return false;
+    item.querySelector('.chat-delete').click();
+    return true;
+  })()`);
+  const streamDeleteFailed = await waitFor(() => evaluate(`[...document.querySelectorAll('.notice-banner')].some((b) => b.textContent.includes("Could not delete this chat"))`), "the streaming delete to fail", 5000).then(() => true, () => false);
+  const streamRestored = await waitFor(() => evaluate(`[...document.querySelectorAll('.chat-open')].some((b) => b.textContent.startsWith("Streaming delete chat."))`), "the streaming-delete chat's row to return", 5000).then(() => true, () => false);
+  const streamReplySaved = await waitFor(() => evaluate(`(() => { const log = window.__ioLog ?? []; const put = log.filter((e) => e.name === "put" && e.event === "call").at(-1); return put !== undefined && log.some((e) => e.id === put.id && e.event === "committed"); })()`), "the interrupted reply's save to commit after the failed delete", 8000).then(() => true, () => false);
+  await evaluate("window.__ioLog = null; true");
+  await openChat("Streaming delete chat.");
+  const streamReplyKept = await waitFor(() => evaluate(`${shownText}.includes("Twenty. ")`), "the interrupted reply after the failed delete", 5000).then(() => true, () => false);
+  const streamDeleteOk = streamDeleteClicked && streamDeleteFailed && streamRestored && streamReplySaved && streamReplyKept;
+  check("a delete that fails after aborting a streaming reply keeps and saves the interrupted reply", streamDeleteOk,
+    streamDeleteOk ? "" : JSON.stringify({ streamDeleteClicked, streamDeleteFailed, streamRestored, streamReplySaved, streamReplyKept }));
 
   // A chat that is opened while its read is held, and deleted from its row meanwhile, is not
   // shown when the read is answered: the delete waits for that read, and its own end is held

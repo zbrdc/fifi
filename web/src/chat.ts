@@ -122,6 +122,8 @@ export class ChatView {
   private chat: ChatRecord | null = null;
   private offline = false;
   private readonly deadChats = new DeadChats();
+  /** Chats whose deletion succeeded: nothing of them is kept or saved after that. */
+  private readonly droppedChats = new Set<string>();
   /** One generation per chat, by chat id: a chat that is not on screen keeps
    * generating, and the chat on screen streams into its own elements. */
   private readonly runs = new Map<string, Run>();
@@ -513,6 +515,7 @@ export class ChatView {
 
   /** The chat is gone from storage: nothing of it is kept in memory. */
   dropChat(id: string): void {
+    this.droppedChats.add(id);
     this.unsaved.delete(id);
     this.titles.delete(id);
     this.saveVersions.delete(id);
@@ -543,21 +546,26 @@ export class ChatView {
    *  so if the save fails; a chat that was deleted is not written back. */
   private persist(chat: ChatRecord): Promise<void> {
     const id = chat.id;
+    if (this.droppedChats.has(id)) return Promise.resolve();
     const title = this.titles.get(id);
     if (title !== undefined) chat.title = title;
     const version = (this.saveVersions.get(id) ?? 0) + 1;
     this.saveVersions.set(id, version);
     this.unsaved.set(id, { record: chat, version });
+    // A delete under way has not succeeded yet: keep the current record, without writing it
+    // back while it is marked dead. A successful delete drops it; a failed delete unmarks the
+    // chat and saves this record, so an interrupted reply is not lost.
+    if (this.deadChats.has(id)) return Promise.resolve();
     const previous = this.saves.get(id) ?? Promise.resolve();
     const save = previous
       .catch(() => undefined)
       .then(() => {
-        if (this.deadChats.has(id)) return undefined;
-        return putChat(chat);
+        if (this.deadChats.has(id)) return false;
+        return putChat(chat).then(() => true);
       })
       .then(
-        () => {
-          if (this.unsaved.get(id)?.version === version) this.unsaved.delete(id);
+        (wrote) => {
+          if (wrote && this.unsaved.get(id)?.version === version) this.unsaved.delete(id);
         },
         (err: unknown) => {
           this.hooks.onNotice("Could not save this chat: " + reasonOf(err));
@@ -610,9 +618,12 @@ export class ChatView {
     return { chats: [...merged.values()].sort((a, b) => b.updatedAt - a.updatedAt), stored: readable };
   }
 
-  /** Undo the dead mark: the delete failed, so the chat keeps saving. */
+  /** Undo the dead mark: the delete failed, so the chat keeps saving, including the record
+   *  it held while the delete was under way. */
   unforgetChat(id: string): void {
     this.deadChats.unmark(id);
+    const held = this.unsaved.get(id);
+    if (held !== undefined) void this.persist(held.record);
   }
 
   async openChat(id: string): Promise<void> {
@@ -1163,12 +1174,12 @@ export class ChatView {
         this.hooks.onReplySpeed?.((assistant.usage.completion_tokens / assistant.durationMs) * 1000, run.credentialEpoch);
       }
       if (dom !== null) dom.meta.textContent = this.buildMeta(assistant).textContent;
-      if (!this.deadChats.has(chat.id)) {
-        chat.updatedAt = Date.now();
-        // The record stays the chat's current one until this save has landed, and if it fails:
-        // a reply that is not in storage is not lost when the view comes back to the chat.
-        void this.persist(chat);
-      }
+      chat.updatedAt = Date.now();
+      // The record stays the chat's current one until this save has landed, and if it fails:
+      // a reply that is not in storage is not lost when the view comes back to the chat. A
+      // record finished while its deletion is under way is kept by persist for a failed delete;
+      // a completed delete drops it instead of writing it back.
+      void this.persist(chat);
       if (run.flushHandle !== 0) {
         cancelAnimationFrame(run.flushHandle);
         run.flushHandle = 0;
