@@ -1145,10 +1145,6 @@ impl<'a, 'w> ChunkModel<'a, 'w> {
         self
     }
 
-    pub(super) fn set_inv_freq(&mut self, inv_freq: Option<&'a DeviceBuffer>) {
-        self.inv_freq = inv_freq;
-    }
-
     /// The card twin: the same model with the CARD's inter dimensions (the
     /// shard table's deal for this card) and the card's per-layer MoE views.
     /// Every stack check then validates the card's slices, and `dims_at`

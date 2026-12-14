@@ -9,6 +9,7 @@ use crate::family::decode_step::{
 };
 use crate::family::mem::canonical_gpu_device_key;
 use crate::family::mem::host_ledger::FAIL_PUBLICATION;
+use crate::family::project::cuda::startup::RotaryTables;
 use crate::family::step_dims::KvMode;
 use crate::kernels::cuda::peer_ring::{MailboxLayout, PeerRing, RingTransport, uniform_routes};
 use crate::kernels::cuda::{Admission, CapturePlan, Growth, WorkspaceShape, live_device_bytes};
@@ -356,8 +357,8 @@ fn shard_tensors(i: usize) -> Vec<crate::kernels::cuda::ArenaTensor> {
     ]
 }
 
-fn session_yarn() -> crate::family::yarn_policy::YarnPolicy {
-    crate::family::yarn_policy::YarnPolicy::yarn("fixture", 64, 10_000., 2., 4096, 32., 1., 1.)
+fn session_yarn(dim: usize) -> crate::family::yarn_policy::YarnPolicy {
+    crate::family::yarn_policy::YarnPolicy::yarn("fixture", dim, 10_000., 2., 4096, 32., 1., 1.)
         .unwrap()
 }
 
@@ -387,6 +388,19 @@ fn startup_child(input: &mut impl Iterator<Item = std::io::Result<String>>) {
         let (d, first, _) = grant_fixture(MODES[i]);
         ResidentState::allocate(&group.contexts[i], &group.streams[i], &d, &first).unwrap()
     });
+    let rotary = RotaryTables::upload(&group.contexts, Some(session_yarn(1024))).unwrap();
+    let expected = session_yarn(1024)
+        .inv_freqs_f32()
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect::<Vec<_>>();
+    for (i, context) in group.contexts.iter().enumerate() {
+        let mut actual = [0; 2048];
+        context
+            .download(rotary.buffer(i).unwrap(), &mut actual)
+            .unwrap();
+        assert_eq!(actual.as_slice(), expected);
+    }
     let weights = crate::family::project::cuda::startup_load(&group.contexts);
     let old = transport_admission(8).workspace_bytes().unwrap();
     let replacement = transport_admission(128).workspace_bytes().unwrap();
@@ -394,7 +408,7 @@ fn startup_child(input: &mut impl Iterator<Item = std::io::Result<String>>) {
         let next = state_peak(MODES[i]) - states[i].layout().bytes().unwrap() as u64;
         assert_eq!(book.domain_headroom(DiscreteDevice), next + replacement);
     }
-    assert_eq!(group.ledgers[0].domain_headroom(HostRam), PAIR_SLOTS);
+    assert_eq!(group.ledgers[0].domain_headroom(HostRam), 2 * 2048);
     let startup = [0, 1].map(|i| probe.phase_peak(i) as u64);
     probe.assert_no_allocation_since_checkpoint();
     probe.checkpoint("startup");
@@ -441,7 +455,7 @@ fn startup_child(input: &mut impl Iterator<Item = std::io::Result<String>>) {
     println!("REPLACEMENT_READY {}", live_device_bytes());
     std::io::stdout().flush().unwrap();
     assert_eq!(input.next().unwrap().unwrap(), "release");
-    drop((grown, weights, states, shards, group));
+    drop((grown, weights, states, shards, rotary, group));
     assert_eq!(live_device_bytes(), 0);
 }
 
@@ -472,6 +486,7 @@ fn check_startup(keys: &[String; 2], visible: &str) {
             &uniform_routes(2, transport),
             &weights,
             cards,
+            Some(&session_yarn(1024)),
         )
     };
     assert!(plan(RingTransport::DirectP2P, &cards).is_err());
@@ -492,9 +507,10 @@ fn check_startup(keys: &[String; 2], visible: &str) {
             + 4
             + cards[i].state.bytes().unwrap() as u64
             + PAIR_BYTES[i]
+            + 2048
             + 840
     });
-    let pin = RING_HOST + PAIR_SLOTS;
+    let pin = RING_HOST + 2 * 2048;
     assert_eq!(demand.pinned_bytes(), pin);
     let old = transport_admission(8).workspace_bytes().unwrap();
     let replacement = transport_admission(128).workspace_bytes().unwrap();
@@ -606,7 +622,7 @@ fn check_startup(keys: &[String; 2], visible: &str) {
     drop(process);
     drop(demand.reserve(&books, pin).unwrap());
     println!(
-        "STARTUP_SETTLED keys={keys:?} device={device:?} peak={peak:?} workspace={replacement} old={old} floor=true pin={pin} short=4 q6k=true readmitted=true"
+        "STARTUP_SETTLED keys={keys:?} device={device:?} peak={peak:?} workspace={replacement} old={old} floor=true pin={pin} short=4 q6k=true readmitted=true rotary_parity=true"
     );
 }
 
@@ -656,7 +672,7 @@ fn check_loads(
         context.ensure_usable().unwrap();
     }
     settled();
-    let yarn = session_yarn();
+    let yarn = session_yarn(64);
     assert!(
         matches!(
             crate::family::yarn_policy::upload_opt_inv_freq(&ctx[1], Some(&yarn)),
@@ -665,6 +681,27 @@ fn check_loads(
         "standalone YaRN upload bypassed the worker set"
     );
     assert_eq!(allocations(), before);
+    let rotary = || RotaryTables::upload(ctx, Some(session_yarn(64)));
+    assert!(RotaryTables::upload(&ctx[..1], Some(session_yarn(64))).is_err());
+    assert!(RotaryTables::upload(ctx, None).unwrap().buffer(0).is_none());
+    for i in [1, 0] {
+        let pressure = reserve(i, DiscreteDevice, budget[i] - 128 + 1);
+        assert!(
+            matches!(rotary(), Err(EngError::MemoryPlan(msg)) if msg.contains("dense_weights"))
+        );
+        drop(pressure);
+        settled();
+    }
+    let pressure = reserve(0, HostRam, host - 256 + 1);
+    assert!(matches!(rotary(), Err(EngError::MemoryPlan(msg)) if msg.contains("upload staging")));
+    drop(pressure);
+    let pressure = ledgers[0]
+        .try_pin_staging(PIN - RING_HOST - 256 + 1)
+        .unwrap();
+    assert!(matches!(rotary(), Err(EngError::MemoryPlan(msg)) if msg.contains("pin headroom")));
+    drop(pressure);
+    assert_eq!(allocations(), before);
+    settled();
     let pair = || grant_group(ctx, 0);
     for i in [1, 0] {
         let pressure = reserve(i, DiscreteDevice, budget[i] - PAIR_BYTES[i] + 1);
@@ -691,6 +728,17 @@ fn check_loads(
     assert!(grant_group(&ctx[..1], 0).is_err());
     assert_eq!(allocations(), before);
     settled();
+    for n in 1..=9 {
+        FAIL_PUBLICATION.set(n);
+        assert!(rotary().is_err(), "rotary publication {n}");
+        assert_eq!(FAIL_PUBLICATION.get(), 0);
+        settled();
+    }
+    let tables = rotary().unwrap();
+    assert_eq!(headroom(), budget.map(|v| v - 128));
+    drop(tables);
+    settled();
+    eprintln!("ROTARY_SETTLED publication_rollbacks=9 shortages=4 standalone_refused=true");
     for n in 1..=13 {
         FAIL_PUBLICATION.set(n);
         assert!(pair().is_err(), "group publication {n}");
@@ -785,6 +833,7 @@ fn check_loads(
     println!("LOAD_LIVE");
     std::io::stdout().flush().unwrap();
     assert_eq!(input.next().unwrap().unwrap(), "retire");
+    let held_tables = rotary().unwrap();
     let held = headroom();
     let live = live_device_bytes();
     let result = ctx[0].capture(
@@ -800,7 +849,10 @@ fn check_loads(
                 Err(EngError::BadRequest(_))
             ));
             assert!(matches!(pair(), Err(EngError::BadRequest(_))));
-            drop((cards, loads));
+            FAIL_PUBLICATION.set(1);
+            assert!(matches!(rotary(), Err(EngError::BadRequest(_))));
+            assert_eq!(FAIL_PUBLICATION.replace(0), 1);
+            drop((cards, loads, held_tables));
             assert_eq!(headroom(), held);
             assert_eq!(live_device_bytes(), live);
             Err::<(), _>(EngError::BadRequest("cancel load capture".into()))

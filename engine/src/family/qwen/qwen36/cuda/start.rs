@@ -1247,6 +1247,17 @@ pub(in crate::family) fn check_worker_stack_refusal(admission: &crate::kernels::
     ), Err(EngError::MemoryPlan(msg)) if msg.contains("worker sets")));
 }
 
+pub(super) fn card_session_options(hidden: usize) -> Result<(Option<usize>, bool), EngError> {
+    let chunk_rows = super::card_prefill::configured_chunk_rows(
+        std::env::var_os("Q36_P2P_CHUNK").as_deref(),
+        hidden,
+    )?;
+    Ok((
+        chunk_rows,
+        std::env::var_os("Q36_P2P_PREFIX").is_some_and(|v| v == "1"),
+    ))
+}
+
 /// The engine-thread half: everything CUDA is built here, in the gate's own order — projector,
 /// memory figure, GGUF identity, open, load with admission, free-after-load floor, the step
 /// options from the loaded layout, step resources, then the leaks, the step and the capture
@@ -1404,10 +1415,7 @@ fn make_multi(
     // The chunked session's layer sums carry m*hidden values, so the
     // mailbox payload grows past the eager cap when Q36_P2P_CHUNK is set
     // (capped at the transport's MAX_VALUES by max_chunk_rows).
-    let chunk_rows = super::card_prefill::configured_chunk_rows(
-        std::env::var_os("Q36_P2P_CHUNK").as_deref(),
-        dims.shape.hidden,
-    )?;
+    let (chunk_rows, prefix_enabled) = card_session_options(dims.shape.hidden)?;
     let chunk_payload = chunk_rows
         .map(|rows| {
             super::card_prefill::chunk_mailbox_values(rows, dims.shape.hidden, dims.shape.moe.top_k)
@@ -1527,7 +1535,7 @@ fn make_multi(
         // is wired but NOT yet qualified (the restore passed filler-agnostic
         // bench answers and failed a deeper turn-chain check; see the branch
         // doc). Q36_P2P_PREFIX=1 opts in.
-        if std::env::var_os("Q36_P2P_PREFIX").is_some_and(|v| v == "1") {
+        if prefix_enabled {
             crate::family::qwen::qwen36::settings::prefix_store_limits_of(
                 settings.prefix_reuse,
                 settings.prefix_store_entries,

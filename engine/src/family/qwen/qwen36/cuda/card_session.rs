@@ -195,18 +195,10 @@ impl CardSession {
         for _ in 0..table.len() {
             moe.push(Vec::with_capacity(cards));
         }
-        let a = &dims.shape.attn;
-        let yarn = crate::family::yarn_policy::env_policy_for(
-            "qwen35moe",
-            a.rotary_dim,
-            a.head_dim,
-            f64::from(a.theta),
-            super::super::settings::MODEL_MAX_CONTEXT as usize,
-        )?;
         for (card, &weights_card_of) in weights.iter().enumerate() {
             // The mixer views of every layer at this card's geometry.
             let mut geometry = MixerGeometry::for_card(dims, shard, card)?;
-            geometry.apply_yarn(yarn.as_ref());
+            geometry.apply_yarn(stack.rotary.policy());
             let weights_card =
                 MixerWeights::new(&geometry, table, weights_card_of, &layers, native)?;
             let ops = CardKindOps::new(shard, card, &geometry, options.kv_mode)?;
@@ -226,7 +218,10 @@ impl CardSession {
                 // path, so the sparse chain can never launch here.
                 sparse: None,
             };
-            mixers.push(Mixers::new(&stack.contexts()[card], parts)?);
+            mixers.push(
+                Mixers::new(&stack.contexts()[card], parts)?
+                    .with_inv_freq(stack.rotary.buffer(card)),
+            );
             card_ops.push(ops);
             // The MoE weights of every layer on this card, at its narrowed
             // expert widths.
@@ -297,27 +292,9 @@ impl CardSession {
             .ok_or_else(|| {
                 EngError::Checkpoint("card session: the head shards overflow usize".into())
             })?;
-        let mut chunk = Self::build_chunk_if_asked(
+        let chunk = Self::build_chunk_if_asked(
             stack, weights, inventory, dims, table, options, chunk_rows,
         )?;
-        let inv_freqs_owned: Vec<Option<DeviceBuffer>> = (0..cards)
-            .map(|card| {
-                crate::family::yarn_policy::upload_opt_inv_freq(
-                    &stack.contexts()[card],
-                    yarn.as_ref(),
-                )
-            })
-            .collect::<Result<_, _>>()?;
-        let inv_freqs: Vec<Option<&'static DeviceBuffer>> = inv_freqs_owned
-            .into_iter()
-            .map(|opt| opt.map(|b| &*Box::leak(Box::new(b))))
-            .collect();
-        for (mixer, &inv_freq) in mixers.iter_mut().zip(&inv_freqs) {
-            mixer.set_inv_freq(inv_freq);
-        }
-        if let Some(chunk) = chunk.as_mut() {
-            chunk.set_inv_freqs(&inv_freqs);
-        }
         let effective_limits = chunk_safe_prefix_limits(prefix_limits, chunk.is_some());
         if chunk.is_some() && effective_limits != prefix_limits {
             eprintln!("q36 cuda: prefix reuse disabled for experimental P2P chunked prefill");

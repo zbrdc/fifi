@@ -581,17 +581,9 @@ impl CardUploadPlan {
     }
 }
 
-/// Set workers reserve all destinations before the first upload. No partially
-/// uploaded group escapes if a later transfer or publication fails.
-pub(crate) fn load_card_group(
+fn card_upload_ledgers(
     contexts: &[CudaContext],
-    weights: &GgufWeights,
-    options: LoadOptions<'_>,
-    cards: &[CardUploadPlan],
-) -> Result<Vec<CudaWeights>, EngError> {
-    if contexts.is_empty() || contexts.len() != cards.len() {
-        return Err(EngError::BadRequest("incomplete CUDA weight plans".into()));
-    }
+) -> Result<Vec<std::sync::Arc<ResourceLedger>>, EngError> {
     let mut ledgers = Vec::new();
     for (i, ctx) in contexts.iter().enumerate() {
         if let Some((ledger, _)) = ResourceLedger::cuda_staging_member(ctx, i, contexts.len())? {
@@ -604,16 +596,32 @@ pub(crate) fn load_card_group(
                 "scalar worker cannot fund multiple weight destinations".into(),
             ));
         }
+    } else if ledgers.len() != contexts.len() {
+        return Err(EngError::MemoryPlan(
+            "incomplete CUDA worker weight set".into(),
+        ));
+    }
+    Ok(ledgers)
+}
+
+/// Set workers reserve all destinations before the first upload. No partially
+/// uploaded group escapes if a later transfer or publication fails.
+pub(crate) fn load_card_group(
+    contexts: &[CudaContext],
+    weights: &GgufWeights,
+    options: LoadOptions<'_>,
+    cards: &[CardUploadPlan],
+) -> Result<Vec<CudaWeights>, EngError> {
+    if contexts.is_empty() || contexts.len() != cards.len() {
+        return Err(EngError::BadRequest("incomplete CUDA weight plans".into()));
+    }
+    let ledgers = card_upload_ledgers(contexts)?;
+    if ledgers.is_empty() {
         return contexts
             .iter()
             .zip(cards)
             .map(|(ctx, card)| card.load_on(&BorrowedLoader::new(ctx)?, weights, options))
             .collect();
-    }
-    if ledgers.len() != contexts.len() {
-        return Err(EngError::MemoryPlan(
-            "incomplete CUDA worker weight set".into(),
-        ));
     }
     let loaders = contexts
         .iter()

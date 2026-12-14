@@ -36,6 +36,7 @@ use crate::EngError;
 use crate::family::decode_step::shard::ShardTable;
 use crate::family::decode_step::state::ResidentState;
 use crate::family::mem::resource_ledger::ResourceLedger;
+use crate::family::project::cuda::startup::RotaryTables;
 use crate::family::qwen::qwen36::cuda::dims::{StepDims, StepOptions};
 use crate::family::qwen::qwen36::cuda::step_plan::{KernelScratch, StepPlan};
 use crate::kernels::cuda::peer_ring::{
@@ -52,6 +53,7 @@ use crate::kernels::cuda::{Admission, CardShard, CudaContext, DeviceRange, Devic
 /// allocation above carries its own lease, the order keeps destruction
 /// easy to reason about.
 pub(crate) struct CardStack {
+    pub(super) rotary: RotaryTables,
     transport: PeerTransportGroup,
     shards: Vec<CardShard>,
     table: ShardTable,
@@ -68,9 +70,20 @@ fn eager_ring_payload(dims: &StepDims, combine_moe_sum: bool) -> usize {
     }
 }
 
+fn card_yarn(dims: &StepDims) -> Result<Option<crate::family::yarn_policy::YarnPolicy>, EngError> {
+    let a = &dims.shape.attn;
+    crate::family::yarn_policy::env_policy_for(
+        "qwen35moe",
+        a.rotary_dim,
+        a.head_dim,
+        f64::from(a.theta),
+        super::super::settings::MODEL_MAX_CONTEXT as usize,
+    )
+}
+
 impl CardStack {
     /// Eager unchunked placement only. Preserve both loader and post-load floors;
-    /// no optional session resources or runtime replacements requested here.
+    /// include rotary tables but no runtime replacements.
     pub(crate) fn startup_demand(
         dims: &StepDims,
         options: &StepOptions,
@@ -87,11 +100,18 @@ impl CardStack {
         };
         if keys.len() != table.cards()
             || uploads.len() != keys.len()
+            || options.layout != crate::family::project::cuda::WeightLayout::Native
             || options.tiered.is_some()
             || options.forked_experts
         {
             return Err(EngError::BadRequest(
                 "expected a complete eager card manifest".into(),
+            ));
+        }
+        let (chunk, prefix) = super::start::card_session_options(dims.shape.hidden)?;
+        if chunk.is_some() || prefix {
+            return Err(EngError::MemoryPlan(
+                "CUDA worker startup cannot fund chunked prefill or prefix retention".into(),
             ));
         }
         let free_floor =
@@ -119,6 +139,7 @@ impl CardStack {
             routes,
             weights,
             &cards,
+            card_yarn(dims)?.as_ref(),
         )
     }
 
@@ -180,6 +201,7 @@ impl CardStack {
                 "worker sets require complete card session accounting".into(),
             ));
         }
+        let yarn = card_yarn(dims)?;
         let combine_moe_sum = combine_moe_sum_from_env();
         let ring_payload = payload
             .unwrap_or(0)
@@ -222,6 +244,7 @@ impl CardStack {
         }
         Ok((
             Self {
+                rotary: RotaryTables::upload(&transport.contexts, yarn)?,
                 transport,
                 shards,
                 table: table.clone(),

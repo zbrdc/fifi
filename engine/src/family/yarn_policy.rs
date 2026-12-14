@@ -217,6 +217,12 @@ pub(crate) fn upload_opt_inv_freq(
     let Some(policy) = policy else {
         return Ok(None);
     };
+    if crate::family::mem::ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(ctx))?.is_some()
+    {
+        return Err(EngError::MemoryPlan(
+            "worker rotary tables require a complete CUDA group".into(),
+        ));
+    }
     let table = policy.inv_freqs_f32();
     let mut bytes = Vec::with_capacity(table.len() * 4);
     for v in table {
@@ -798,6 +804,10 @@ impl YarnPolicy {
     /// - `inter = extra / factor`
     /// - `inv_freq[i] = extra * (1.0 - gamma(i)) + inter * gamma(i)`
     pub(crate) fn inv_freqs(&self) -> Vec<f64> {
+        self.inv_freq_iter().collect()
+    }
+
+    pub(crate) fn inv_freq_iter(&self) -> impl Iterator<Item = f64> + '_ {
         let pairs = self.pair_count();
         let dim_f = self.rotary_dim as f64;
         let scaled = self.is_scaled();
@@ -808,19 +818,16 @@ impl YarnPolicy {
         };
         let span = (high - low).max(MIN_RAMP_SPAN);
 
-        let mut table = Vec::with_capacity(pairs);
-        for i in 0..pairs {
+        (0..pairs).map(move |i| {
             let extra = self.freq_base.powf(-2.0 * (i as f64) / dim_f);
-            let freq = if scaled {
+            if scaled {
                 let gamma = ((i as f64 - low) / span).clamp(0.0, 1.0);
                 let inter = extra / self.factor;
                 extra * (1.0 - gamma) + inter * gamma
             } else {
                 extra
-            };
-            table.push(freq);
-        }
-        table
+            }
+        })
     }
 
     /// Computes the per-pair inverse frequency table narrowed to `f32` for device upload.

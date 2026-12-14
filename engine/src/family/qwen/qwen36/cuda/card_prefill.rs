@@ -215,15 +215,6 @@ impl CardChunk {
         self.m_sess
     }
 
-    pub(super) fn set_inv_freqs(
-        &mut self,
-        inv_freqs: &[Option<&'static crate::kernels::cuda::DeviceBuffer>],
-    ) {
-        for (card, &inv_freq) in self.cards.iter_mut().zip(inv_freqs) {
-            card.model.set_inv_freq(inv_freq);
-        }
-    }
-
     #[cfg(test)]
     pub(super) fn staging_for_test(&self) -> Result<Vec<Option<(usize, bool)>>, EngError> {
         self.cards
@@ -312,19 +303,11 @@ pub(super) fn build_card_chunk_with_stage_rows(
             max_chunk_rows(hidden)
         )));
     }
-    let a = &dims.shape.attn;
-    let yarn = crate::family::yarn_policy::env_policy_for(
-        "qwen35moe",
-        a.rotary_dim,
-        a.head_dim,
-        f64::from(a.theta),
-        super::super::settings::MODEL_MAX_CONTEXT as usize,
-    )?;
     let mut out = Vec::with_capacity(cards);
     for card in 0..cards {
         let context = &stack.contexts()[card];
         let mut geometry = MixerGeometry::for_card(dims, stack.table(), card)?;
-        geometry.apply_yarn(yarn.as_ref());
+        geometry.apply_yarn(stack.rotary.policy());
         let host_moe = HostMoeDims {
             inter: stack.table().expert_inter(card)?.len(),
             shared_inter: stack.table().shared_inter(card)?.len(),
@@ -397,7 +380,8 @@ pub(super) fn build_card_chunk_with_stage_rows(
             weights,
             host_moe.inter,
             host_moe.shared_inter,
-        )?;
+        )?
+        .with_inv_freq(stack.rotary.buffer(card));
         out.push(CardChunkCard {
             arena,
             model,

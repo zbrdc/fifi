@@ -718,7 +718,15 @@ fn checkpoint_placement_matches_the_two_card_manifest_at_256k() {
     let words = StateLayout::new(&dims, &options).unwrap().words.total as u64;
     let scratch = KernelScratch::for_dims(&dims, 1, options.kv_mode).unwrap();
     assert_eq!(demand.devices().len(), 2);
-    println!("CHECKPOINT_STARTUP model_only=true {demand:?}");
+    let rotary = if crate::family::yarn_policy::env_scale_override()
+        .unwrap()
+        .is_some()
+    {
+        (shape.attn.rotary_dim / 2 * size_of::<f32>()) as u64
+    } else {
+        0
+    };
+    println!("CHECKPOINT_STARTUP model_only=true rotary={rotary} {demand:?}");
     for (i, (card, manifest)) in plan.receipt.cards.iter().zip(manifests).enumerate() {
         let device = &demand.devices()[i];
         assert_eq!(device.key, keys[i]);
@@ -736,6 +744,7 @@ fn checkpoint_placement_matches_the_two_card_manifest_at_256k() {
             + words
             + workspace
             + step.arena_bytes() as u64
+            + rotary
             + 4
             + mailbox.total_bytes() as u64
             + 2 * stage;

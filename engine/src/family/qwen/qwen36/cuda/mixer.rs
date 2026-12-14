@@ -369,13 +369,6 @@ impl<'a> Mixers<'a> {
         self
     }
 
-    pub(super) fn set_inv_freq(
-        &mut self,
-        inv_freq: Option<&'a crate::kernels::cuda::DeviceBuffer>,
-    ) {
-        self.inv_freq = inv_freq;
-    }
-
     /// Queues layer `layer` on `stream` up to the MoE input. One row only (see
     /// `mixer_geometry.rs`).
     pub(super) fn run_block(

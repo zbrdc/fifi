@@ -5,11 +5,95 @@ use crate::family::decode_step::state_layout::StateLayout;
 use crate::family::mem::resource_ledger::{
     IssuedWorkerGrantGuard, ResourceOwnerId, worker_set::StageDemand,
 };
+use crate::family::yarn_policy::YarnPolicy;
 use crate::kernels::cuda::{
     ArenaPlan, CardShard,
     peer_ring::{LinkTransport, MailboxLayout},
 };
 use std::sync::Arc;
+
+fn rotary_bytes(policy: &YarnPolicy) -> Result<usize, EngError> {
+    policy
+        .pair_count()
+        .checked_mul(size_of::<f32>())
+        .ok_or_else(|| EngError::MemoryPlan("CUDA rotary table overflow".into()))
+}
+
+/// One immutable table per card. Drop buffers before retiring their charges.
+pub(crate) struct RotaryTables {
+    policy: Option<YarnPolicy>,
+    buffers: Vec<DeviceBuffer>,
+    funding: Vec<WorkerBacking>,
+}
+
+impl RotaryTables {
+    pub(crate) fn policy(&self) -> Option<&YarnPolicy> {
+        self.policy.as_ref()
+    }
+
+    pub(crate) fn buffer(&self, card: usize) -> Option<&DeviceBuffer> {
+        self.policy.as_ref().map(|_| &self.buffers[card])
+    }
+
+    pub(crate) fn upload(
+        contexts: &[CudaContext],
+        policy: Option<YarnPolicy>,
+    ) -> Result<Self, EngError> {
+        if contexts.is_empty() {
+            return Err(EngError::BadRequest("empty CUDA rotary group".into()));
+        }
+        let mut tables = Self {
+            policy,
+            buffers: Vec::new(),
+            funding: Vec::new(),
+        };
+        let Some(yarn) = &tables.policy else {
+            return Ok(tables);
+        };
+        let bytes = rotary_bytes(yarn)?;
+        let ledgers = card_upload_ledgers(contexts)?;
+        let Some(lead) = ledgers.first() else {
+            for ctx in contexts {
+                let table = crate::family::yarn_policy::upload_opt_inv_freq(ctx, Some(yarn))?;
+                tables.buffers.push(table.expect("requested rotary table"));
+            }
+            return Ok(tables);
+        };
+        for ctx in contexts {
+            ctx.check_worker_upload()?;
+        }
+        for ledger in &ledgers {
+            tables.funding.push(WorkerBacking::device(
+                ledger,
+                ResourceCategory::DenseWeights,
+                bytes as u64,
+            )?);
+        }
+        let mut slots = WorkerBacking::upload_slots(lead, upload_slot_bytes(bytes)?)?;
+        for (ctx, charge) in contexts.iter().zip(&mut tables.funding) {
+            if !tables.buffers.is_empty() {
+                slots.recycle_upload_slots()?;
+            }
+            let (buffer, retired) = ctx.with_worker_upload(slots, bytes, || {
+                ctx.upload_worker_raw(bytes, bytes, &mut |at, dst| {
+                    if at != 0 || dst.len() != bytes {
+                        return Err(EngError::MemoryPlan(
+                            "expected one whole rotary table".into(),
+                        ));
+                    }
+                    for (part, freq) in dst.chunks_exact_mut(4).zip(yarn.inv_freq_iter()) {
+                        part.copy_from_slice(&(freq as f32).to_le_bytes());
+                    }
+                    Ok(())
+                })
+            })?;
+            slots = retired;
+            charge.commit(buffer.physical_device_bytes() as u64)?;
+            tables.buffers.push(buffer);
+        }
+        Ok(tables)
+    }
+}
 
 pub(crate) struct StartupCard<'a> {
     pub(crate) key: &'a str,
@@ -43,6 +127,7 @@ impl StartupDemand {
         routes: &[Vec<LinkTransport>],
         weights: &GgufWeights,
         cards: &[StartupCard<'_>],
+        yarn: Option<&YarnPolicy>,
     ) -> Result<Self, EngError> {
         let layout = MailboxLayout::new(cards.len(), ring_payload)?;
         let ring = layout.staging_budget(routes)?;
@@ -50,7 +135,9 @@ impl StartupDemand {
         let workspace = admission.workspace_bytes()?;
         let overflow = || EngError::MemoryPlan("CUDA startup backing overflow".into());
         let mut devices: Vec<DeviceDemand> = Vec::with_capacity(cards.len());
-        let mut slot = 0;
+        let rotary = yarn.map_or(Ok(0), rotary_bytes)?;
+        // Rotary tables and weights use the same lead pin budget in disjoint phases.
+        let mut slot = rotary;
         for card in cards {
             if card.key.is_empty() || devices.iter().any(|d| d.key == card.key) {
                 return Err(EngError::MemoryPlan(
@@ -78,6 +165,7 @@ impl StartupDemand {
                 transport,
                 CardShard::backing_bytes(card.arena)?,
                 card.state.bytes()? as u64,
+                rotary as u64,
                 dense,
                 expert,
             ]
