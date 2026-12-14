@@ -56,9 +56,9 @@ export const redactWith = (secret) => {
  *  end of what it has been given is kept, as far back as a key could reach into it, and so is
  *  its start; and so is the end of what was printed whichever stream it went to. A line that
  *  would complete a key with any of those is set apart by the stand-in, which shares no
- *  character with the key: at its start, where it meets what was printed before, or at its end,
- *  where its stream is followed by the other one. A unit that would still hold the key is not
- *  printed at all. */
+ *  character with the key: at its start, where it meets what was printed before, or at the very
+ *  end of the stream, after the line's ending, where its stream is followed by the other one. A
+ *  unit that would still hold the key is not printed at all. */
 export const redactLineWith = (secret) => {
   const { forms, standIn, clean } = removal(secret);
   const reach = Math.max(0, ...forms.map((form) => form.length)) - 1;
@@ -88,7 +88,10 @@ export const redactLineWith = (secret) => {
         // What the line is followed by: this stream whole, and then the start of the other one.
         const before = here.end + unit;
         if (runsPast(before + there.start, before.length)) {
-          unit = standIn === "" ? "" : unit.endsWith("\n") ? unit.slice(0, -1) + standIn + "\n" : unit + standIn + "\n";
+          // The stand-in goes at the very end of what this stream has been given, after the
+          // line's ending: a key can begin with that ending, and a stand-in set before it would
+          // leave the key whole.
+          unit = standIn === "" ? "" : unit + standIn;
         }
       }
     }

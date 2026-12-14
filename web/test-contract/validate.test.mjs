@@ -313,33 +313,65 @@ test("the end of one stream does not join with the start of the other into the k
   }
 });
 
+test("the end of one stream does not join with the start of the other into a key that begins with a line ending, in either order of printing", () => {
+  // Every stream ends with the line ending of its last line, and a key can begin with that
+  // ending: what sets the two streams apart must then come after the ending, at the very end of
+  // what the stream was given. The key's part in either stream may also be longer than one line
+  // of it.
+  const cases = [
+    ["\nthe contract run stopped:", ["record of the stopped run written to /tmp/record.json"], ["the contract run stopped: the engine went away"]],
+    ["\nthe contract run\nstopped:", ["record of the stopped run written to /tmp/record.json"], ["the contract run", "stopped: not every probe was run"]],
+    ["stopped run\nwritten to /tmp/record.json\nthe contract run stopped:", ["record of the stopped run", "written to /tmp/record.json"], ["the contract run stopped: the engine went away"]],
+    ["\nwritten to /tmp/record.json\nthe contract run stopped:", ["record of the stopped run", "written to /tmp/record.json"], ["the contract run stopped: the engine went away"]],
+  ];
+  for (const [key, outLines, errLines] of cases) {
+    for (const stderrFirst of [false, true]) {
+      const { stdout, stderr } = redactLineWith(key);
+      let out;
+      let err;
+      if (stderrFirst) {
+        err = errLines.map((text) => stderr(text)).join("");
+        out = outLines.map((text) => stdout(text)).join("");
+      } else {
+        out = outLines.map((text) => stdout(text)).join("");
+        err = errLines.map((text) => stderr(text)).join("");
+      }
+      assert.ok(outLines.every((text) => out.includes(text)) && errLines.every((text) => err.includes(text)), "the lines the key was to be found between were not printed: " + JSON.stringify(key));
+      assert.equal(out.includes(key), false, "the key reached standard output: " + JSON.stringify(key));
+      assert.equal(err.includes(key), false, "the key reached standard error: " + JSON.stringify(key));
+      assert.equal((out + err).includes(key), false, "the key was put together from standard output followed by standard error: " + JSON.stringify(key));
+      assert.equal((err + out).includes(key), false, "the key was put together from standard error followed by standard output: " + JSON.stringify(key));
+    }
+  }
+});
+
 test("a run that stops does not put the key together from the end of one stream and the start of the other", { timeout: 180_000 }, async () => {
   // The line that tells of the stopped run's record ends with "record.json", and the line that
   // tells of the stopped run starts with what the key goes on with. The run prints the second
   // line to standard error before the first to standard output: a caller that captures the two
-  // streams separately and joins them, standard output first, puts the key together.
-  const key = "record.json\nthe contract run stopped:";
-  const dir = mkdtempSync(join(tmpdir(), "fifi-contract-test-"));
-  const recordPath = join(dir, "record.json");
-  const engine = await startFakeEngine({ contract, key, breakRule: "stop-at-ready" });
-  let run;
-  try {
-    run = await runScript(process.execPath, [script, "--base", `http://127.0.0.1:${engine.port}`, "--key", key, "--binary", process.execPath, "--revision", "fixture", "--record", recordPath], { encoding: "utf8" }).catch((err) => err);
-  } finally {
-    await engine.close();
+  // streams separately and joins them, standard output first, puts the key together. The key may
+  // also begin with the line ending that standard output's last line ends with.
+  for (const key of ["record.json\nthe contract run stopped:", "\nthe contract run stopped:"]) {
+    const dir = mkdtempSync(join(tmpdir(), "fifi-contract-test-"));
+    const recordPath = join(dir, "record.json");
+    const engine = await startFakeEngine({ contract, key, breakRule: "stop-at-ready" });
+    let run;
+    try {
+      run = await runScript(process.execPath, [script, "--base", `http://127.0.0.1:${engine.port}`, "--key", key, "--binary", process.execPath, "--revision", "fixture", "--record", recordPath], { encoding: "utf8" }).catch((err) => err);
+    } finally {
+      await engine.close();
+    }
+    const out = run.stdout ?? "";
+    const err = run.stderr ?? "";
+    assert.ok(out.includes("record of the stopped run written to") && out.includes("record.json"), "the run did not print the line the key starts in");
+    assert.ok(err.includes("the contract run stopped"), "the run did not print the line the key ends in");
+    assert.equal(out.includes(key), false, "the key must not reach standard output: " + JSON.stringify(key));
+    assert.equal(err.includes(key), false, "the key must not reach standard error: " + JSON.stringify(key));
+    assert.equal((out + err).includes(key), false, "the key must not be put together from standard output followed by standard error: " + JSON.stringify(key));
+    assert.equal((err + out).includes(key), false, "the key must not be put together from standard error followed by standard output: " + JSON.stringify(key));
+    rmSync(dir, { recursive: true, force: true });
   }
-  const out = run.stdout ?? "";
-  const err = run.stderr ?? "";
-  assert.ok(out.includes("record of the stopped run written to") && out.includes("record.json"), "the run did not print the line the key starts in");
-  assert.ok(err.includes("the contract run stopped"), "the run did not print the line the key ends in");
-  assert.equal(out.includes(key), false, "the key must not reach standard output");
-  assert.equal(err.includes(key), false, "the key must not reach standard error");
-  assert.equal((out + err).includes(key), false, "the key must not be put together from standard output followed by standard error");
-  assert.equal((err + out).includes(key), false, "the key must not be put together from standard error followed by standard output");
-  rmSync(dir, { recursive: true, force: true });
-});
-
-test("a run that stops does not put the key together in one stream from two lines the other stream came between", { timeout: 180_000 }, async () => {
+});test("a run that stops does not put the key together in one stream from two lines the other stream came between", { timeout: 180_000 }, async () => {
   // The health line ends with "key", and the line that tells of the stopped run's record starts
   // with what the key goes on with: the two lines of standard output make the key when nothing
   // else is printed between them. The stopped run prints to standard error in between.
