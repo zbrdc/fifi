@@ -194,8 +194,10 @@ export class ChatState {
       this.notify("Could not delete this chat: " + reasonOf(err));
       return false;
     }
-    // The chat is gone from storage: nothing of it is kept in memory.
+    // The chat is gone from storage: nothing of it is kept in memory, the record of a
+    // generation that has not ended yet included. That generation's end is then a no-op.
     this.removed.add(id);
+    this.running.delete(id);
     this.unsaved.delete(id);
     this.titles.delete(id);
     this.saveVersions.delete(id);

@@ -351,6 +351,34 @@ test("a delete that succeeds leaves nothing, whatever ends afterwards", async ()
   deepStrictEqual(w.storage.problems, []);
 });
 
+test("a delete that succeeds while the chat is still generating holds nothing of it, before or after the generation ends", async () => {
+  const w = world();
+  const a = chat("a", "one");
+  await stored(w, a);
+  w.state.runStarted(a);
+  a.messages.push(newUiMessage("assistant", "the reply so far"));
+  const deleting = w.state.deleteChat("a");
+  await drain();
+  await run(w.storage);
+  strictEqual(await deleting, true);
+  ok(!w.storage.rows.has("a"));
+  // The generation has not ended yet: the chat is gone, and nothing of it is held.
+  strictEqual(w.state.heldRecord("a"), undefined);
+  const listing = w.state.list();
+  await drain();
+  await run(w.storage);
+  deepStrictEqual((await listing).chats, []);
+  // The generation ends afterwards, and its record is saved: nothing is written or held.
+  w.state.save(a);
+  w.state.runEnded(a);
+  await drain();
+  deepStrictEqual(w.storage.open, []);
+  strictEqual(w.state.heldRecord("a"), undefined);
+  ok(!w.storage.rows.has("a"));
+  deepStrictEqual(await w.state.open("a"), { kind: "ignored" });
+  deepStrictEqual(w.storage.problems, []);
+});
+
 test("a list read that took its copy before a delete was asked for does not bring the chat back", async () => {
   const w = world();
   await stored(w, chat("a", "one"));
