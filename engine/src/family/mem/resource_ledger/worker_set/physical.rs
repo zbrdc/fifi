@@ -288,12 +288,60 @@ fn broadcast_and_retire(
     }
 }
 
+fn transport_under_grant(input: &mut impl Iterator<Item = std::io::Result<String>>) {
+    use crate::kernels::cuda::{
+        Admission, Growth, WorkspaceShape, allocation_probe::AllocationProbe,
+        peer_ring::PeerTransportGroup,
+    };
+    let admission = Admission {
+        shapes: vec![WorkspaceShape {
+            n_rows: 8,
+            k: 256,
+            tokens: 1,
+        }],
+        growth: Growth::Unbounded,
+    };
+    let open = |devices: &[usize]| {
+        PeerTransportGroup::open(
+            devices,
+            &admission,
+            RING_VALUES,
+            uniform_routes(devices.len(), RingTransport::HostStaged),
+            true,
+            false,
+            false,
+        )
+    };
+    let probe = AllocationProbe::start();
+    assert!(open(&[1, 0]).is_err());
+    assert_eq!(live_device_bytes(), 0);
+    probe.assert_no_allocation_since_checkpoint();
+    let group = open(&[0, 1]).expect("transport should claim the complete worker set");
+    let workspace = group.contexts[0].workspace_bytes() as u64;
+    assert!(workspace > 0);
+    for ctx in &group.contexts {
+        assert_eq!(ctx.workspace_bytes() as u64, workspace);
+        assert!(ResourceLedger::cuda_arc(ctx).is_ok());
+    }
+    assert_eq!(
+        live_device_bytes() as u64,
+        2 * (workspace + ring_device_bytes())
+    );
+    group.reset_ring().unwrap();
+    println!("TRANSPORT_LIVE {workspace}");
+    std::io::stdout().flush().unwrap();
+    assert_eq!(input.next().unwrap().unwrap(), "close");
+    drop(group);
+    assert_eq!(live_device_bytes(), 0);
+}
+
 fn child() {
     let mut input = std::io::stdin().lock().lines();
     assert!(
         HostLedger::worker_grant_from_env().is_err(),
         "a scalar reader must refuse the array"
     );
+    transport_under_grant(&mut input);
     let mut contexts = [0, 1].map(|i| CudaContext::peer_storage_on(i).unwrap());
     let keys = contexts.each_ref().map(CudaContext::physical_device_key);
     assert!(ResourceLedger::cuda_arc(&contexts[0]).is_err());
@@ -527,6 +575,29 @@ fn physical_worker_set_lifecycle() {
                 .snapshot_peers_locked(&reader.lock_exclusive().unwrap())
                 .unwrap()
         };
+        let ready = lines
+            .find(|l| l.contains("TRANSPORT_LIVE "))
+            .expect("child did not open transport");
+        let workspace: u64 = ready.split_whitespace().last().unwrap().parse().unwrap();
+        let live = snapshot();
+        for (i, s) in stages.iter().enumerate() {
+            let record = live
+                .peers
+                .iter()
+                .find(|p| p.pid == worker.id() && p.state.claim_grant == Some(ids[i]))
+                .unwrap();
+            let host = if i == 0 { RING_HOST } else { 0 };
+            let device = workspace + ring_device_bytes();
+            assert_eq!(record.device_key.as_ref(), Some(&s.key));
+            assert_eq!(record.state.healthy_backed_bytes, [device, host, 0, 0]);
+            assert_eq!(record.state.pinned_host_bytes, host);
+            assert_eq!(record.state.outstanding_credits, [0; 4]);
+            println!(
+                "TRANSPORT_LIVE mode={mode} key={} workspace={workspace} device={device} host={host}",
+                s.key
+            );
+        }
+        writeln!(stdin, "close").unwrap();
         assert!(
             lines.any(|l| l.contains("STATE_LIVE")),
             "child did not publish state"
