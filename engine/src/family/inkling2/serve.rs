@@ -546,23 +546,19 @@ impl TokenStepper for CpuForward {
         selected: u32,
         sampler_vocab: usize,
     ) -> Result<Option<crate::family::scoring::CompactRow>, EngError> {
+        use crate::family::step::stepper::{check_compact_vocab, compact_row_from_logits};
         let vocab = self.spec.unpadded_vocab_size as usize;
-        crate::family::step::stepper::check_compact_vocab(vocab, sampler_vocab)?;
+        check_compact_vocab(vocab, sampler_vocab)?;
         let logits = TokenStepper::logits(self, token)?;
-        crate::family::step::stepper::compact_row_from_logits(
-            &logits,
-            vocab,
-            sampler_vocab,
-            selected,
-        )
-        .map(Some)
+        compact_row_from_logits(&logits, vocab, sampler_vocab, selected).map(Some)
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     fn compact_batch_size(&self) -> usize {
-        self.supports_compact_scoring()
-            .then(|| self.serve.as_ref().map_or(64, |s| s.prefill_rows).min(256))
-            .unwrap_or(0)
+        if !self.supports_compact_scoring() {
+            return 0;
+        }
+        self.serve.as_ref().map_or(64, |s| s.prefill_rows).min(256)
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]

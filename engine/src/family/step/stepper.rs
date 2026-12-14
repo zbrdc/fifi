@@ -766,16 +766,14 @@ impl DenseHeadScratch {
         } else {
             0
         };
-        let max_b = if native_quant.is_some() {
-            m.max(1)
-                .min(Self::MAX_TRANSIENT_TILE)
-                .min(CudaContext::ROW_SCORE_BATCH_MAX)
+        let max_tile = if native_quant.is_some() {
+            Self::MAX_TRANSIENT_TILE.min(CudaContext::ROW_SCORE_BATCH_MAX)
         } else {
-            m.max(1)
-                .min(Self::MAX_TRANSIENT_TILE)
+            Self::MAX_TRANSIENT_TILE
                 .min(CudaContext::ROW_SCORE_BATCH_MAX)
                 .min(DenseGemvShape::MAX_ACTIVATION_ROWS)
         };
+        let max_b = m.clamp(1, max_tile);
         let mut b = max_b;
         let mut scratch_bytes = 0usize;
         while b >= 1 {
