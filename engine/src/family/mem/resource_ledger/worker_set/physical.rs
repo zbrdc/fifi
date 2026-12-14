@@ -386,7 +386,14 @@ fn startup_child(input: &mut impl Iterator<Item = std::io::Result<String>>) {
     println!("STARTUP_READY {}", live_device_bytes());
     std::io::stdout().flush().unwrap();
     assert_eq!(input.next().unwrap().unwrap(), "release");
-    drop((weights, states, shards, group));
+    let (d, _, next) = grant_fixture(MODES[1]);
+    let grown = states[1].grown(&group.contexts[1], &group.streams[1], &d, &next);
+    assert!(
+        grown.is_ok(),
+        "startup grant missed the resident replacement peak: {:?}",
+        grown.err()
+    );
+    drop((grown, weights, states, shards, group));
     assert_eq!(live_device_bytes(), 0);
 }
 
