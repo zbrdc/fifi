@@ -85,6 +85,7 @@ fn paired_drain_needs_exact_receipt_and_clean_exit() {
 fn child() {
     let mut lines = std::io::stdin().lock().lines().map(Result::unwrap);
     let path = PathBuf::from(lines.next().unwrap());
+    let hash = lines.next().unwrap();
     let expected = lines.next().unwrap();
     let receipt = PathBuf::from(lines.next().unwrap());
     let grants: Vec<WorkerGrantSpec> =
@@ -94,7 +95,7 @@ fn child() {
     let engine = spawn_engine_noted(
         8,
         Some(Box::new(move |note| tx.send(note).unwrap())),
-        move |_| model::load(&path, &expected, &grants, verified),
+        move |_| model::load(&path, (&hash, &expected), &grants, verified),
     )
     .unwrap();
     if let EngineNote::Failed(reason) = rx.recv().unwrap() {
@@ -262,7 +263,7 @@ fn prepare(
     let receipt = directory.join(format!("drain-{identity}"));
     writeln!(
         child.stdin.as_mut().unwrap(),
-        "{}\n{identity}\n{}",
+        "{}\n{anchor}\n{identity}\n{}",
         spec.model_dir.display(),
         receipt.display()
     )
@@ -272,8 +273,8 @@ fn prepare(
     if let Err(error) = completion {
         drop(pending);
         assert_pair_records(&grants, pid, false);
-        if error.contains("paired admission identity mismatch") {
-            println!("SLOT_IDENTITY_REFUSED pid={pid} released=true");
+        if error.contains("paired payload mismatch") {
+            println!("SLOT_IDENTITY_REFUSED pid={pid} released=true reason={error}");
             return Err(error);
         }
         println!("SLOT_REJECTED pid={pid} both_grants_released=true");
@@ -443,10 +444,7 @@ fn physical_paired_residency_handoff() {
                 .err()
                 .expect("changed payload accepted");
             file.write_all_at(&byte, at).unwrap();
-            assert!(
-                refusal.contains("paired admission identity mismatch"),
-                "{refusal}"
-            );
+            assert!(refusal.contains("paired payload mismatch"), "{refusal}");
             unchanged();
         }
         let mut wrong = spec.clone();

@@ -2,7 +2,7 @@
 //! GGUF the worker opens. No special-case weights or synthetic CUDA allocations.
 use super::{
     card_load::card_loads,
-    card_session::{CardSession, Q36CudaStep},
+    card_session::CardSession,
     card_session_device_tests::{rig_options, rig_spec, rig_weights},
     card_step::CardStack,
     card_weights::card_upload_plan,
@@ -33,7 +33,7 @@ use std::{
 };
 
 pub(crate) const MODEL: &str = "two-layer-session";
-const CONTEXT: usize = 64;
+const PAIRED_CONTEXT_ROWS: usize = 64;
 struct Rig {
     inv: Inventory,
     dims: StepDims,
@@ -113,7 +113,7 @@ pub(crate) fn identity(hash: &str, plan: &StartupDemand, grants: &[WorkerGrantSp
     let bytes = serde_json::to_vec(&(
         "paired/native/q4k/host-staged/v1",
         MODEL,
-        CONTEXT,
+        PAIRED_CONTEXT_ROWS,
         hash,
         cards,
         plan.pinned_bytes(),
@@ -121,7 +121,13 @@ pub(crate) fn identity(hash: &str, plan: &StartupDemand, grants: &[WorkerGrantSp
         grants,
     ))
     .unwrap();
-    sha256_hex(&Sha256::digest(bytes).into())
+    let digest = sha256_hex(&Sha256::digest(&bytes).into());
+    eprintln!(
+        "PAIRED_PLAN pid={} digest={digest} inputs={}",
+        std::process::id(),
+        std::str::from_utf8(&bytes).unwrap()
+    );
+    digest
 }
 
 pub(crate) fn plan(dir: &Path, keys: &[String]) -> Result<StartupDemand, EngError> {
@@ -130,7 +136,7 @@ pub(crate) fn plan(dir: &Path, keys: &[String]) -> Result<StartupDemand, EngErro
 fn demand(rig: &Rig, weights: &GgufWeights, keys: &[String]) -> Result<StartupDemand, EngError> {
     CardStack::startup_demand(
         &rig.dims,
-        &rig_options(CONTEXT),
+        &rig_options(PAIRED_CONTEXT_ROWS),
         &rig.shard,
         keys,
         &uniform_routes(2, RingTransport::HostStaged),
@@ -143,7 +149,7 @@ fn demand(rig: &Rig, weights: &GgufWeights, keys: &[String]) -> Result<StartupDe
 /// the immutable model objects have process lifetime.
 pub(crate) fn load(
     dir: &Path,
-    expected: &str,
+    expected: (&str, &str),
     grants: &[WorkerGrantSpec],
     verified: std::sync::mpsc::Sender<String>,
 ) -> Result<
@@ -164,13 +170,19 @@ pub(crate) fn load(
                 .ok_or_else(|| EngError::Checkpoint("missing device identity".into()))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let measured = identity(&content(&source)?, &demand(&rig, &source, &keys)?, grants);
-    if measured != expected {
+    let hash = content(&source)?;
+    if hash != expected.0 {
+        return Err(EngError::Checkpoint(format!(
+            "paired payload mismatch: {hash}"
+        )));
+    }
+    let measured = identity(&hash, &demand(&rig, &source, &keys)?, grants);
+    if measured != expected.1 {
         return Err(EngError::Checkpoint(
             "paired admission identity mismatch".into(),
         ));
     }
-    let options = rig_options(CONTEXT);
+    let options = rig_options(PAIRED_CONTEXT_ROWS);
     let (mut stack, states) = CardStack::paired_fixture(&rig.dims, &options, &rig.shard)?;
     stack.enable_broadcast_sync_for_test();
     let loaded = load_card_group(
@@ -218,10 +230,7 @@ pub(crate) fn load(
     verified
         .send(measured)
         .map_err(|_| EngError::Checkpoint("paired receiver gone".into()))?;
-    Ok((
-        Q36CudaStep::Cards(Box::new(session)),
-        DecodeSession::default(),
-    ))
+    Ok((session, DecodeSession::default()))
 }
 pub(crate) fn vocab() -> u32 {
     rig_spec().vocab
