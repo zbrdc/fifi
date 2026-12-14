@@ -92,7 +92,7 @@ pub(crate) fn load(
     dir: &Path,
 ) -> Result<
     (
-        impl crate::family::executor::ExecutorOps<Session = DecodeSession>,
+        impl crate::family::executor::ExecutorOps<Session = DecodeSession> + use<>,
         DecodeSession,
     ),
     EngError,
