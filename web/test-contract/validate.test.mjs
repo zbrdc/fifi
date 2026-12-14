@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { startFakeEngine } from "./fake-engine.mjs";
-import { redactWith } from "./redact.mjs";
+import { redactLineWith, redactWith } from "./redact.mjs";
 
 const script = fileURLToPath(new URL("./validate.mjs", import.meta.url));
 const contract = JSON.parse(readFileSync(new URL("../../engine/src/server/testdata/openapi.json", import.meta.url), "utf8"));
@@ -252,6 +252,44 @@ test("a key that holds every printable character does not come back through the 
   assert.equal(output.includes(key), false, "the key must not reach the output");
   assert.match(output, /record written to/);
   rmSync(dir, { recursive: true, force: true });
+});
+
+test("lines printed one after the other do not join into a key that holds a line ending", () => {
+  const lines = [
+    "PASS  every reference in the contract resolves",
+    "FAIL  GET /health answers without a key",
+    "",
+    "resolves",
+    "PASS  GET /ready answers without a key",
+    "record written to /tmp/a resolves",
+  ];
+  for (const key of ["\n", "\n\n", "resolves\nPASS", "resolves\nFAIL", "resolves\n", "\nPASS", "a\nb\nc", "resolves\n\nPASS", "a\nb", "b\nc"]) {
+    const line = redactLineWith(key);
+    const printed = lines.map((text) => line(text)).join("");
+    assert.equal(printed.includes(key), false, JSON.stringify(key) + " in " + JSON.stringify(printed));
+  }
+});
+
+test("a key that holds a line ending does not reach the output through the line endings that are printed", { timeout: 180_000 }, async () => {
+  // The ending each printed line gets is part of the output: a key made of one reaches every
+  // line, and a key that starts with the ending of one line and goes on with the start of the
+  // next is put together by the two. The first probe printed is followed by the second, which
+  // passes against this fixture whatever the first one's verdict.
+  for (const key of ["\n", "\nPASS  GET /health"]) {
+    const dir = mkdtempSync(join(tmpdir(), "fifi-contract-test-"));
+    const recordPath = join(dir, "record.json");
+    const engine = await startFakeEngine({ contract, key, breakRule: null });
+    let run;
+    try {
+      run = await runScript(process.execPath, [script, "--base", `http://127.0.0.1:${engine.port}`, "--key", key, "--binary", process.execPath, "--revision", "fixture", "--record", recordPath], { encoding: "utf8" }).catch((err) => err);
+    } finally {
+      await engine.close();
+    }
+    const output = (run.stdout ?? "") + (run.stderr ?? "");
+    assert.equal(output.includes(key), false, "the key must not reach the output");
+    assert.ok(output.includes("every reference in the contract resolves") && output.includes("PASS  GET /health answers without a key"), "the run did not print the lines the key was to be found between");
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("an engine whose cut-off stream carries a chunk that breaks the contract is reported", { timeout: 180_000 }, async () => {

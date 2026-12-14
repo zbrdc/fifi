@@ -8,7 +8,7 @@
 const STAND_INS = ["[redacted]", "[removed]", "[hidden]", "[masked]", "[secret]", "[omitted]", "[withheld]", "[blank]", "[gone]", "[...]", "***", "###", "~~~", "---", "___"];
 const PRINTABLE = Array.from({ length: 95 }, (_, at) => String.fromCharCode(32 + at));
 
-export const redactWith = (secret) => {
+const removal = (secret) => {
   // The key as it stands, and as JSON writes it: a key with a quote, a backslash or a control
   // character in it is escaped wherever it is held as JSON. The longer form goes first.
   const forms = secret === "" ? [] : [...new Set([secret, JSON.stringify(secret).slice(1, -1)])].sort((a, b) => b.length - a.length);
@@ -28,9 +28,14 @@ export const redactWith = (secret) => {
   const clean = (text) => {
     const out = forms.reduce((joined, form) => joined.split(form).join(standIn), text);
     // Nothing is left to stand in for a key that holds every character there is. Removing a
-    // match could then join the text on either side into the key again: such a line is dropped.
+    // match could then join the text on either side into the key again: such a text is dropped.
     return forms.some((form) => out.includes(form)) ? "" : out;
   };
+  return { forms, standIn, clean };
+};
+
+export const redactWith = (secret) => {
+  const { clean } = removal(secret);
   const walk = (value) => {
     if (typeof value === "string") return clean(value);
     if (Array.isArray(value)) return value.map(walk);
@@ -40,4 +45,25 @@ export const redactWith = (secret) => {
     return value;
   };
   return walk;
+};
+
+/** Removes the key from a line that is about to be printed and returns it with its ending:
+ *  the ending is part of what is printed, and a key can hold one. What was printed before
+ *  must not join with what is printed now into the key either: the end of what has been
+ *  printed is kept as far back as a key could reach into it, and a line that would complete a
+ *  key with it is set apart by the stand-in, which shares no character with the key. A unit
+ *  that would still hold the key is not printed at all. Lines printed through one function
+ *  are one stream, whichever stream they are written to. */
+export const redactLineWith = (secret) => {
+  const { forms, standIn, clean } = removal(secret);
+  const reach = Math.max(0, ...forms.map((form) => form.length)) - 1;
+  let printed = "";
+  return (text) => {
+    let unit = clean(text + "\n");
+    if (reach > 0 && forms.some((form) => (printed + unit).includes(form))) {
+      unit = standIn === "" ? "" : standIn + unit;
+    }
+    printed = (printed + unit).slice(-reach);
+    return unit;
+  };
 };
