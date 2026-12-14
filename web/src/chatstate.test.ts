@@ -2415,6 +2415,9 @@ test("the seeded oracle tells a model that is given a second operation for a del
   await drive.quiesce();
   drive.remove("a");
   await drive.quiesce();
+  // The faulty model gives its second operation when its first deletion has taken its turn:
+  // that is waited for, whatever the pace of the model.
+  await kinds(scenario.storage, ["delete", "delete"]);
   throws(() => drive.check(), /storage was given a second delete for a chat whose deletion was under way: a/);
 });
 
@@ -2427,6 +2430,8 @@ test("the seeded oracle does not tell a model that takes a second request for a 
   await drive.quiesce();
   drive.remove("a");
   await drive.quiesce();
+  // The deletion is under way: its operation is open in storage, whatever the pace of the model.
+  await kinds(scenario.storage, ["delete"]);
   drive.remove("a");
   await drive.quiesce();
   deepStrictEqual(scenario.storage.open.map((op) => op.kind), ["delete"]);
