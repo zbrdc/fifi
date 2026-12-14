@@ -1165,8 +1165,10 @@ impl<S: TokenStepper> SerialDecode<S> {
     }
 }
 
-/// Validates `request` against `exec`'s context limit, resets `st`, runs `run`, and invokes
-/// `exec.boundary(st)` on both `Ok` and `Err` so transient caches are always released.
+/// Validates `request` against `exec`'s context limit, resets `st`, optionally restores/saves
+/// the shared prompt prefix through `exec`'s existing prefix store when `!include_prompt_logprobs`,
+/// runs `run`, and invokes `exec.boundary(st)` on both `Ok` and `Err` so transient caches are
+/// always released.
 pub(crate) fn score_serial_session<E: ExecutorOps>(
     exec: &mut E,
     st: &mut E::Session,
@@ -1186,7 +1188,70 @@ pub(crate) fn score_serial_session<E: ExecutorOps>(
         .ok_or_else(|| EngError::BadRequest("score: the context length overflows".into()))?;
     exec.check_prompt(total)?;
     exec.reset(st)?;
-    let result = run(exec, st, request, cancel);
+    let mut restored = 0usize;
+    let prefix_len = request.prompt.len() - 1;
+    let reuse_enabled = !request.include_prompt_logprobs
+        && prefix_len > 0
+        && (exec.prefix_limits().entries > 0
+            || exec.session_parking_armed()
+            || exec.has_disk_tier());
+    let prep: Result<()> = (|| {
+        if reuse_enabled {
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(EngError::BadRequest("score: cancelled".into()));
+            }
+            // Pass `request.prompt.len()` as the tip bound so saved prefix keys up to `prefix_len`
+            // (`key.len() < request.prompt.len()`) match without consuming the final prompt token.
+            restored = exec.restore_prefix_under(st, &request.prompt, request.prompt.len())?;
+            if restored > prefix_len {
+                return Err(EngError::BadRequest(format!(
+                    "score: restored prefix ({restored}) exceeds prompt prefix ({prefix_len})"
+                )));
+            }
+            let align = exec.aligned_tip_checkpoint_piece().unwrap_or(1).max(1);
+            let raw_piece = exec.prefill_piece().unwrap_or(256).max(1);
+            let piece = if raw_piece.is_multiple_of(align) {
+                raw_piece
+            } else {
+                align
+            };
+            let save_at = prefix_len - (prefix_len % align);
+            if save_at > restored {
+                for chunk in request.prompt[restored..save_at].chunks(piece) {
+                    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err(EngError::BadRequest("score: cancelled".into()));
+                    }
+                    exec.prefill(st, chunk)?;
+                }
+                if !cancel.load(std::sync::atomic::Ordering::SeqCst)
+                    && let Err(err) =
+                        exec.save_prefix(st, &request.prompt[..save_at], SaveKind::Tip)
+                {
+                    tracing::debug!(error = ?err, "score: prefix save skipped");
+                }
+            }
+            let cursor = save_at.max(restored);
+            if cursor > 0 {
+                // Flush the held pending token from `restore_prefix_under`/`save_prefix` plus any
+                // unaligned prompt tail so `step.fed() == prefix_len` while the final prompt token
+                // stays pending for `score_serial_rows`.
+                for chunk in request.prompt[cursor..].chunks(piece) {
+                    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err(EngError::BadRequest("score: cancelled".into()));
+                    }
+                    exec.prefill(st, chunk)?;
+                }
+            }
+        }
+        Ok(())
+    })();
+    let result = match prep {
+        Ok(()) => run(exec, st, request, cancel).map(|mut out| {
+            out.reused_tokens = restored;
+            out
+        }),
+        Err(err) => Err(err),
+    };
     exec.boundary(st);
     result
 }
@@ -1275,8 +1340,15 @@ pub(crate) fn score_serial_rows(
     if !request.include_prompt_logprobs && request.top_n <= 5 && step.supports_compact_scoring() {
         let request_started = std::time::Instant::now();
         let prompt_started = std::time::Instant::now();
-        if request.prompt.len() > 1 {
-            step.feed_rows(&request.prompt[..request.prompt.len() - 1])?;
+        let prefix_len = request.prompt.len() - 1;
+        let fed = step.fed();
+        if fed > prefix_len {
+            return Err(EngError::BadRequest(format!(
+                "score: session cursor ({fed}) exceeds prompt prefix ({prefix_len})"
+            )));
+        }
+        if fed < prefix_len {
+            step.feed_rows(&request.prompt[fed..prefix_len])?;
         }
         let prompt_elapsed = prompt_started.elapsed();
         let prefill_ns = prompt_elapsed.as_nanos() as u64;
@@ -1441,8 +1513,15 @@ pub(crate) fn score_serial_rows(
         }
         row
     } else {
-        if request.prompt.len() > 1 {
-            step.feed_rows(&request.prompt[..request.prompt.len() - 1])?;
+        let prefix_len = request.prompt.len() - 1;
+        let fed = step.fed();
+        if fed > prefix_len {
+            return Err(EngError::BadRequest(format!(
+                "score: session cursor ({fed}) exceeds prompt prefix ({prefix_len})"
+            )));
+        }
+        if fed < prefix_len {
+            step.feed_rows(&request.prompt[fed..prefix_len])?;
         }
         step.logits(request.prompt[request.prompt.len() - 1])?
     };
@@ -6435,5 +6514,219 @@ mod tests {
             );
             assert_eq!(spec.enforces_output_constraints(), expected);
         }
+    }
+
+    #[test]
+    fn score_serial_session_reuses_and_saves_prefix_with_exact_parity() {
+        use crate::family::session::Kept;
+        use std::sync::atomic::AtomicBool;
+
+        struct HistoryStepper {
+            history: Vec<u32>,
+            fed_calls: Vec<u32>,
+            cancel_after: Option<(usize, std::sync::Arc<AtomicBool>)>,
+        }
+
+        impl HistoryStepper {
+            fn new() -> Self {
+                Self {
+                    history: Vec::new(),
+                    fed_calls: Vec::new(),
+                    cancel_after: None,
+                }
+            }
+
+            fn row_for(&self) -> Vec<f32> {
+                let mut h = 0.25f32;
+                for (i, &t) in self.history.iter().enumerate() {
+                    h = (h * 1.37 + (t as f32 + 1.0) * ((i + 1) as f32) * 0.19) % 3.5;
+                }
+                vec![h, -0.5 * h + 0.7, 0.3 * h - 0.4, 0.1 * h + 0.2]
+            }
+        }
+
+        impl TokenStepper for HistoryStepper {
+            const OPERATION: &'static str = "history_score_prefix";
+
+            fn feed(&mut self, token: u32) -> super::Result<()> {
+                self.history.push(token);
+                self.fed_calls.push(token);
+                if let Some((limit, flag)) = &self.cancel_after
+                    && self.fed_calls.len() >= *limit
+                {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(())
+            }
+
+            fn logits(&mut self, token: u32) -> super::Result<Vec<f32>> {
+                self.feed(token)?;
+                Ok(self.row_for())
+            }
+
+            fn fed(&self) -> usize {
+                self.history.len()
+            }
+
+            fn reset(&mut self) -> super::Result<()> {
+                self.history.clear();
+                Ok(())
+            }
+
+            fn kept_bytes(&self) -> Option<u64> {
+                Some((self.history.len() * 4).max(4) as u64)
+            }
+
+            fn keep(&mut self) -> super::Result<Kept> {
+                let bytes: Vec<u8> = self.history.iter().flat_map(|t| t.to_le_bytes()).collect();
+                Ok(Kept {
+                    rows: self.history.len(),
+                    parts: vec![bytes],
+                })
+            }
+
+            fn put_back(&mut self, kept: &Kept) -> super::Result<()> {
+                let toks: Vec<u32> = kept
+                    .parts
+                    .first()
+                    .map(|p| {
+                        p.chunks_exact(4)
+                            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                assert_eq!(toks.len(), kept.rows);
+                self.history = toks;
+                Ok(())
+            }
+        }
+
+        let prompt = vec![0u32, 1, 2, 3, 0];
+        let cont_a = vec![1u32, 2, 3];
+        let cont_b = vec![3u32, 0, 1];
+        let cancel = AtomicBool::new(false);
+
+        // Uninterrupted reference (prefix reuse off).
+        let mut ref_exec = SerialDecode::new(HistoryStepper::new(), vec![3], 4, 32);
+        let mut ref_st = DecodeSession::default();
+        let ref_a = ref_exec
+            .score(
+                &mut ref_st,
+                &score_request(prompt.clone(), cont_a.clone(), false),
+                &cancel,
+            )
+            .unwrap();
+        let ref_b = ref_exec
+            .score(
+                &mut ref_st,
+                &score_request(prompt.clone(), cont_b.clone(), false),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(ref_a.reused_tokens, 0);
+        assert_eq!(ref_b.reused_tokens, 0);
+
+        // Prefix-reuse-enabled executor: first call misses and caches prompt[..4]; second call
+        // restores all 4 prefix tokens with zero prefix feed calls and bit-exact scores.
+        let mut exec = SerialDecode::new(HistoryStepper::new(), vec![3], 4, 32).with_reuse(
+            2,
+            None,
+            |_| Ok(()),
+        );
+        let mut st = DecodeSession::default();
+        let out_a = exec
+            .score(
+                &mut st,
+                &score_request(prompt.clone(), cont_a.clone(), false),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(out_a.reused_tokens, 0);
+        assert_eq!(out_a.continuation, ref_a.continuation);
+        assert_eq!(out_a.nll, ref_a.nll);
+
+        exec.step.fed_calls.clear();
+        let out_b = exec
+            .score(
+                &mut st,
+                &score_request(prompt.clone(), cont_b.clone(), false),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(out_b.reused_tokens, prompt.len() - 1);
+        assert_eq!(out_b.continuation, ref_b.continuation);
+        assert_eq!(out_b.nll, ref_b.nll);
+        // Saved prefix holds prompt[..3] in KV state + prompt[3] pending; restore skips prompt[..3]
+        // and feeds only the pending boundary token prompt[3], final prompt[4], and continuation[:-1].
+        assert_eq!(
+            exec.step.fed_calls,
+            vec![prompt[3], prompt[4], cont_b[0], cont_b[1]]
+        );
+
+        // Unaligned prompt length (prefix_len=5 with piece=2 -> lattice save_at=4) also restores
+        // all 4 lattice tokens and yields bit-exact scores.
+        let unaligned_prompt = vec![0u32, 1, 2, 3, 2, 1];
+        let ref_u = ref_exec
+            .score(
+                &mut ref_st,
+                &score_request(unaligned_prompt.clone(), cont_b.clone(), false),
+                &cancel,
+            )
+            .unwrap();
+        exec.step.fed_calls.clear();
+        let out_u = exec
+            .score(
+                &mut st,
+                &score_request(unaligned_prompt.clone(), cont_b.clone(), false),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(out_u.reused_tokens, 4);
+        assert_eq!(out_u.continuation, ref_u.continuation);
+        assert_eq!(out_u.nll, ref_u.nll);
+        assert_eq!(
+            exec.step.fed_calls,
+            vec![
+                unaligned_prompt[3],
+                unaligned_prompt[4],
+                unaligned_prompt[5],
+                cont_b[0],
+                cont_b[1]
+            ]
+        );
+
+        // include_prompt_logprobs must bypass prefix restore so every prompt position is scored.
+        let out_prompt = exec
+            .score(
+                &mut st,
+                &score_request(prompt.clone(), cont_a.clone(), true),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(out_prompt.reused_tokens, 0);
+        assert!(out_prompt.prompt[0].is_none());
+        assert!(out_prompt.prompt[1..].iter().all(Option::is_some));
+
+        // Mid-prefill cancellation must abort without caching an incomplete prefix.
+        let mut cancel_exec =
+            SerialDecode::new(HistoryStepper::new(), vec![3], 4, 512)
+                .with_reuse(64, None, |_| Ok(()));
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        cancel_exec.step.cancel_after = Some((1, std::sync::Arc::clone(&flag)));
+        let mut cancel_st = DecodeSession::default();
+        let long_prompt: Vec<u32> = (0..350).map(|i| (i % 4) as u32).collect();
+        let err = cancel_exec
+            .score(
+                &mut cancel_st,
+                &score_request(long_prompt, vec![1], false),
+                &flag,
+            )
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("cancelled"), "{err:?}");
+        assert_eq!(
+            cancel_exec.prefix_report().map(|r| r.entries).unwrap_or(0),
+            0,
+            "cancelled prefix prefill must not save partial state"
+        );
     }
 }

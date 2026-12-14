@@ -90,6 +90,9 @@ pub(crate) struct ScoreOutput {
     /// tokenizer-independent quality measure: the same text has the same byte count under every
     /// tokenizer.
     pub(crate) bpb: Option<f64>,
+    /// Prompt tokens restored from the executor's prefix store before scoring (zero when
+    /// `prefix_reuse` is off, `include_prompt_logprobs` is set, or no cached prefix matched).
+    pub(crate) reused_tokens: usize,
 }
 
 impl ScoreOutput {
@@ -148,6 +151,7 @@ impl ScoreOutput {
             continuation_bytes,
             bits,
             bpb,
+            reused_tokens: 0,
         })
     }
 

@@ -2109,20 +2109,23 @@ fn run_score_job<E: ExecutorOps>(
         return EngineState::Ready;
     }
     let result = executor.score(session, &score.request, &generation.cancel);
+    let prefix = executor.prefix_report();
+    sync_prefix_catalog(shared, executor);
     let _ = state.send(JobState::at_job_end(&generation.sampler, None, None));
     // A score is one shot: reset the session before returning so its prompt and continuation
     // state do not sit resident until the next request.
     let next = reset_state(executor, session, shared);
     match result {
         Ok(output) => {
+            let reused_tokens = u32::try_from(output.reused_tokens).unwrap_or(u32::MAX);
             let _ = score.reply.send(Ok(output));
             send_terminal(
                 events,
                 JobEvent::Finished(JobUsage {
                     prompt_tokens,
                     completion_tokens: scored_tokens,
-                    reused_tokens: 0,
-                    prefix: None,
+                    reused_tokens,
+                    prefix,
                     prefill_bank: None,
                     dormant: None,
                     prefill_pieces: PrefillPieces::default(),
