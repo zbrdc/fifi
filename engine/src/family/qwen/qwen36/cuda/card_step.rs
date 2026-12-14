@@ -47,15 +47,12 @@ use std::sync::Arc;
 
 use crate::kernels::cuda::{Admission, CardShard, CudaContext, DeviceRange, DeviceStream};
 
-/// The whole distributed step's owners. Field order is drop order: the
-/// ring's mailboxes first, then the shards' allocations, then the plain
-/// plans and table, and the context handles last - though every device
-/// allocation above carries its own lease, the order keeps destruction
-/// easy to reason about.
+/// Drop the transport before the shard and rotary buffers. Each allocation
+/// holds its own adapter lease.
 pub(crate) struct CardStack {
-    pub(super) rotary: RotaryTables,
     transport: PeerTransportGroup,
     shards: Vec<CardShard>,
+    pub(super) rotary: RotaryTables,
     table: ShardTable,
     plans: Vec<StepPlan>,
 }
