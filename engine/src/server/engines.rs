@@ -64,6 +64,12 @@ pub(crate) async fn list(State(state): State<Arc<AppState>>) -> Json<serde_json:
             {
                 cells.insert("error".into(), error);
             }
+            // The worker's own accounting snapshot, exactly as its execution owner published it.
+            // Absent while nothing was published or an allocation transition is underway, which
+            // is what keeps the parent's reconciliation withheld.
+            if let Some(report) = entry.handle.accounting() {
+                cells.insert("accounting".into(), serde_json::json!(report));
+            }
             row
         })
         .collect();

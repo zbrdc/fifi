@@ -5016,7 +5016,7 @@ httpd.serve_forever()
         }
     }
 
-    fn write_test_flint_gguf(path: &Path, full_layers: usize, dense_cols: usize) {
+    pub(super) fn write_test_flint_gguf(path: &Path, full_layers: usize, dense_cols: usize) {
         let mut out = b"GGUF".to_vec();
         let n_tensors = 1u64 + full_layers as u64;
         out.extend_from_slice(&3u32.to_le_bytes());
@@ -7709,6 +7709,437 @@ mod production_reclamation_tests {
     /// The production load finalizes what the parent actually requires per category once the plan
     /// is materialized: the provisional admission headroom is neither a finalized requirement nor
     /// an outstanding commitment, and nothing is released at load.
+    /// The observation a running worker publishes about itself.
+    #[derive(Clone, Copy, Debug)]
+    enum ObservationCase {
+        /// A snapshot that does not advance the parent's settled sequence.
+        OutOfOrder,
+        /// A snapshot produced against a superseded commitment version.
+        StaleCommitmentVersion,
+        /// A snapshot bound to another reservation.
+        ForeignReservation,
+        /// A row that cannot account for its own occupancy.
+        IncompleteRow,
+        /// A row that contradicts the lifecycle invariant.
+        ContradictoryRow,
+        /// A snapshot the parent can act on.
+        Matching,
+        /// A matching snapshot, then the same one again.
+        RepeatedObservation,
+        /// A matching snapshot, then a fresh one carrying the same figures.
+        FreshObservation,
+    }
+
+    struct ObservationOutcome {
+        resident: bool,
+        before: Vec<(ResourceCategory, u64)>,
+        after: Vec<(ResourceCategory, u64)>,
+        commitments: Vec<CategoryCommitment>,
+        obligations_unchanged: bool,
+        outstanding_before: u64,
+        outstanding_after: u64,
+    }
+
+    /// Loads a real-plan engine whose worker publishes an accounting row from a file, then
+    /// reconciles it through the production `ensure_resident` peer refresh of a co-resident load.
+    async fn run_observation_case(case: ObservationCase) -> ObservationOutcome {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let accounting_path = dir.path().join("accounting-a.json");
+        let script = dir.path().join("mock-accounting-worker.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import http.server, json, pathlib, signal, socketserver, sys, threading
+
+cfg = json.load(open(sys.argv[3]))
+eid = cfg["engines"][0]["id"]
+accounting_path = pathlib.Path({acct:?})
+marker = pathlib.Path({root:?}).joinpath("resident-" + eid)
+marker.write_text(eid)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_GET(self):
+        row = {{"id": eid, "model": eid, "state": "ready", "context_limit": 32768}}
+        try:
+            row["accounting"] = json.loads(accounting_path.read_text())
+        except Exception:
+            pass
+        body = json.dumps({{"engines": [row]}}).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+httpd = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+port = httpd.server_address[1]
+
+def on_term(signum, frame):
+    if marker.exists():
+        marker.unlink()
+    threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+signal.signal(signal.SIGTERM, on_term)
+sys.stdout.write(f"fifisrv listening on 127.0.0.1:{{port}}\n")
+sys.stdout.flush()
+httpd.serve_forever()
+"#,
+                acct = accounting_path.to_string_lossy(),
+                root = dir.path().to_string_lossy()
+            ),
+        )
+        .expect("write script");
+        assert!(
+            Command::new("chmod")
+                .arg("+x")
+                .arg(&script)
+                .status()
+                .expect("chmod")
+                .success()
+        );
+
+        let model_dir = dir.path().join("a-flint");
+        std::fs::create_dir_all(&model_dir).expect("model dir");
+        super::tests::write_test_flint_gguf(&model_dir.join("model.gguf"), 1, 256);
+
+        let mut engines = vec![json!({
+            "id": "a",
+            "family": "flint",
+            "model": "a",
+            "model_dir": model_dir.to_string_lossy(),
+            "tokenizer_dir": "/tmp/t",
+            "context_limit": 32768,
+            "kv_cache": {"enabled": false}
+        })];
+        for id in ["z", "b", "c"] {
+            engines.push(json!({
+                "id": id,
+                "family": "fake",
+                "model": id,
+                "model_dir": format!("/tmp/{id}"),
+                "tokenizer_dir": "/tmp/t",
+                "context_limit": 32768
+            }));
+        }
+        let cfg_path = dir.path().join("coord.json");
+        std::fs::write(
+            &cfg_path,
+            json!({
+                "listen": "127.0.0.1:0",
+                "api_key_env": "ENGINESRV_KEY",
+                "residency": {
+                    "max_resident": 4,
+                    "co_resident_admission": true,
+                    "drain_timeout_secs": 10,
+                    "load_timeout_secs": 15,
+                    "vram_tolerance_mib": 128
+                },
+                "engines": engines
+            })
+            .to_string(),
+        )
+        .expect("write cfg");
+
+        let config = Config::from_file(&cfg_path).expect("parse cfg");
+        let policy = config.residency.clone().expect("policy");
+        let probe_root = dir.path().to_path_buf();
+        let probe: VramProbeFn = Arc::new(move || {
+            let mut delta = 0u64;
+            if let Ok(entries) = std::fs::read_dir(&probe_root) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.strip_prefix("resident-").is_some() {
+                        delta += 2000;
+                    }
+                }
+            }
+            Some(VramReading {
+                used_mib: 1000 + delta,
+                total_mib: 24576,
+            })
+        });
+        let manager = Arc::new(
+            ResidencyManager::from_config_with(&config, policy, Some(script), probe)
+                .expect("manager"),
+        );
+        let ledger = manager.resource_ledger_arc();
+        ledger
+            .attach_host_ledger(dir.path().join("host-ledger"), None, None)
+            .expect("attach the host ledger");
+        let dev = ledger.canonical_device_domain();
+
+        fn state_of(
+            manager: &ResidencyManager,
+        ) -> (
+            bool,
+            Vec<(ResourceCategory, u64)>,
+            Vec<CategoryCommitment>,
+            (String, u64),
+            u64,
+        ) {
+            let inner = manager.inner.lock().unwrap_or_else(poison);
+            let slot = inner
+                .slots
+                .iter()
+                .find(|slot| slot.spec.id == "a")
+                .expect("slot a");
+            let resident = matches!(slot.phase, SlotPhase::Resident(_));
+            let allocs = slot
+                .resident_allocs
+                .iter()
+                .map(|alloc| (alloc.category(), alloc.backed_bytes()))
+                .collect::<Vec<_>>();
+            let grant = slot.worker_grant.as_ref().expect("parent grant");
+            (
+                resident,
+                allocs,
+                grant.category_commitments(),
+                grant.commitment(),
+                grant.settled_sequence(),
+            )
+        }
+
+        // A resident peer makes this a co-resident load, which is the path that reserves and
+        // finalizes per category.
+        let _lease_z = manager.ensure_resident("z").await.expect("load z");
+        let _lease_a = manager.ensure_resident("a").await.expect("load a");
+        let (_, before, commitments, (identity, version), settled) = state_of(&manager);
+        assert!(
+            !before.is_empty() && !commitments.is_empty(),
+            "a real plan reserves and finalizes per category (allocs={before:?})"
+        );
+
+        // The worker states per-category backing; a whole-card figure is never the attribution.
+        let honest =
+            |_: ResourceCategory, backed: u64| (backed / 2, Some(backed / 4), Some(backed / 8));
+        let rows_of = |row: &dyn Fn(ResourceCategory, u64) -> (u64, Option<u64>, Option<u64>)| {
+            before
+                .iter()
+                .map(|(category, backed)| {
+                    let (reported_backed, occupied, live) = row(*category, *backed);
+                    CategoryAccounting {
+                        category: *category,
+                        finalized_requirement_bytes: commitments
+                            .iter()
+                            .find(|commitment| commitment.category == *category)
+                            .map(|commitment| commitment.requirement_bytes),
+                        backed_bytes: reported_backed,
+                        occupied_bytes: occupied,
+                        live_bytes: live,
+                        retained_bytes: None,
+                        sidecar_bytes: None,
+                        outstanding_credit_bytes: Some(0),
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let publish = |sequence: u64,
+                       reservation_id: Option<String>,
+                       commitment_version: u64,
+                       categories: Vec<CategoryAccounting>| {
+            let report = AccountingReport {
+                worker_instance_id: "mock-worker".to_owned(),
+                reservation_id,
+                commitment_version,
+                allocation_generation: 0,
+                snapshot_sequence: sequence,
+                categories,
+            };
+            std::fs::write(
+                &accounting_path,
+                serde_json::to_string(&report).expect("serialize report"),
+            )
+            .expect("publish report");
+        };
+
+        let outstanding_before = ledger.snapshot().domain(dev).outstanding_credits;
+        let mut triggers = ["b", "c"].into_iter();
+        macro_rules! trigger {
+            () => {{
+                let id = triggers
+                    .next()
+                    .expect("a co-resident load to refresh the peer");
+                let _lease = manager
+                    .ensure_resident(id)
+                    .await
+                    .expect("the co-resident load succeeds");
+            }};
+        }
+
+        match case {
+            ObservationCase::OutOfOrder => {
+                publish(settled, Some(identity), version, rows_of(&honest));
+                trigger!();
+            }
+            ObservationCase::StaleCommitmentVersion => {
+                publish(
+                    settled + 1,
+                    Some(identity),
+                    version.saturating_sub(1),
+                    rows_of(&honest),
+                );
+                trigger!();
+            }
+            ObservationCase::ForeignReservation => {
+                publish(
+                    settled + 1,
+                    Some("another-reservation".to_owned()),
+                    version,
+                    rows_of(&honest),
+                );
+                trigger!();
+            }
+            ObservationCase::IncompleteRow => {
+                publish(
+                    settled + 1,
+                    Some(identity),
+                    version,
+                    rows_of(&|_, backed| (backed / 2, None, None)),
+                );
+                trigger!();
+            }
+            ObservationCase::ContradictoryRow => {
+                publish(
+                    settled + 1,
+                    Some(identity),
+                    version,
+                    rows_of(&|_, backed| (backed / 2, Some(backed / 8), Some(backed / 2))),
+                );
+                trigger!();
+            }
+            ObservationCase::Matching => {
+                publish(settled + 1, Some(identity), version, rows_of(&honest));
+                trigger!();
+            }
+            ObservationCase::RepeatedObservation => {
+                publish(
+                    settled + 1,
+                    Some(identity.clone()),
+                    version,
+                    rows_of(&honest),
+                );
+                trigger!();
+                publish(settled + 1, Some(identity), version, rows_of(&honest));
+                trigger!();
+            }
+            ObservationCase::FreshObservation => {
+                publish(
+                    settled + 1,
+                    Some(identity.clone()),
+                    version,
+                    rows_of(&honest),
+                );
+                trigger!();
+                publish(settled + 2, Some(identity), version, rows_of(&honest));
+                trigger!();
+            }
+        }
+
+        let (resident, after, obligations_after, _, _) = state_of(&manager);
+        ObservationOutcome {
+            resident,
+            before,
+            after,
+            obligations_unchanged: obligations_after == commitments,
+            commitments,
+            outstanding_before,
+            outstanding_after: ledger.snapshot().domain(dev).outstanding_credits,
+        }
+    }
+
+    /// A running worker that publishes its own accounting row reconciles through the production
+    /// `ensure_resident` peer refresh: every observation the parent cannot trust withholds, a
+    /// matching one releases only what the parent no longer owes and the worker no longer backs,
+    /// and repeating an observation cannot release twice.
+    #[tokio::test]
+    async fn a_running_worker_releases_only_bounded_excess_through_ensure_resident() {
+        if Command::new("python3").arg("--version").output().is_err() {
+            eprintln!(
+                "SKIPPED a_running_worker_releases_only_bounded_excess_through_ensure_resident: no python3"
+            );
+            return;
+        }
+
+        for case in [
+            ObservationCase::OutOfOrder,
+            ObservationCase::StaleCommitmentVersion,
+            ObservationCase::ForeignReservation,
+            ObservationCase::IncompleteRow,
+            ObservationCase::ContradictoryRow,
+        ] {
+            let outcome = run_observation_case(case).await;
+            assert!(outcome.resident, "{case:?}: the worker stays resident");
+            assert_eq!(
+                outcome.after, outcome.before,
+                "{case:?}: an observation the parent cannot trust releases nothing"
+            );
+            assert!(
+                outcome.obligations_unchanged,
+                "{case:?}: the parent's obligations are untouched"
+            );
+        }
+
+        let outcome = run_observation_case(ObservationCase::Matching).await;
+        assert!(
+            outcome.resident,
+            "the worker is still running after the release"
+        );
+        let requirement_of = |category: ResourceCategory| {
+            outcome
+                .commitments
+                .iter()
+                .find(|commitment| commitment.category == category)
+                .map(|commitment| commitment.requirement_bytes)
+                .unwrap_or(0)
+        };
+        let mut released_total = 0u64;
+        for (category, backed) in &outcome.before {
+            let keep = requirement_of(*category).max(backed / 2);
+            let excess = backed.saturating_sub(keep);
+            released_total = released_total.saturating_add(excess);
+            let kept = outcome
+                .after
+                .iter()
+                .find(|(after_category, _)| after_category == category)
+                .map(|(_, after_backed)| *after_backed)
+                .expect("the category is still accounted for");
+            assert_eq!(
+                kept, keep,
+                "category {category:?} keeps its obligation and the worker's reported backing"
+            );
+        }
+        assert!(
+            released_total > 0,
+            "the fixture leaves reclaimable excess (before={:?})",
+            outcome.before
+        );
+        assert!(
+            outcome.obligations_unchanged,
+            "releasing backing never rewrites the parent's own obligations"
+        );
+        assert_eq!(
+            outcome.outstanding_after, outcome.outstanding_before,
+            "reclaiming physical backing does not reclaim admission credit"
+        );
+
+        let repeated = run_observation_case(ObservationCase::RepeatedObservation).await;
+        assert!(repeated.resident, "the worker is still running");
+        assert_eq!(
+            repeated.after, outcome.after,
+            "repeating the same observation cannot release twice"
+        );
+
+        let fresh = run_observation_case(ObservationCase::FreshObservation).await;
+        assert!(fresh.resident, "the worker is still running");
+        assert_eq!(
+            fresh.after, outcome.after,
+            "a fresh observation of the same figures has nothing left to reclaim"
+        );
+    }
+
     #[tokio::test]
     async fn the_production_load_binds_its_commitments_and_releases_nothing() {
         if Command::new("python3").arg("--version").output().is_err() {
