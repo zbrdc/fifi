@@ -227,6 +227,9 @@ const takeParkedSweep = async (label) => {
 // While holdSession is set, the key form's exchange is parked until the test answers it.
 let holdSession = false;
 let heldSession = null;
+// While sessionUnsupported is set, the key form's exchange is answered with 404: the server
+// does not exchange keys for a session.
+let sessionUnsupported = false;
 // Requests the page cancelled, by network id (Fetch's networkId and Network's requestId).
 const cancelled = new Set();
 let requestsRefuse = false;
