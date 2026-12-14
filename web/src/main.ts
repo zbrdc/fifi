@@ -172,7 +172,12 @@ function main(): void {
    *  tab's storage, the key it was asked for, what is said of it first, and whether the bar
    *  stays open once the storage is known to hold what was asked. The key is kept in memory
    *  to tell whether the storage still holds that very key; it is never shown. */
-  let authOutcome: { kind: "set" | "removed"; key: string; lead: string; keepOpen: boolean } | null = null;
+  /** What is said first of the key the bar handled, before what a fresh read of the tab's
+   *  storage says of it: nothing; that the server did not exchange the key for a session; or
+   *  that the server exchanged it for one. What is said of the session is said again from
+   *  what is the case when it is shown. */
+  type AuthLead = "none" | "not-exchanged" | "session";
+  let authOutcome: { kind: "set" | "removed"; key: string; lead: AuthLead; keepOpen: boolean } | null = null;
   /** Whether the key is being changed by the bar's own controls. */
   let authOwnChange = false;
   /** The timer that reads the tab's storage again while a notice about the key is on screen. */
@@ -199,13 +204,40 @@ function main(): void {
   const SESSION_ACTIVE = "Authenticated via loopback HttpOnly session cookie.";
   const KEY_ASKED = "Enter your bearer API key to start a loopback web session.";
   const authBarReason = (): string => (webSessionActive ? SESSION_ACTIVE : KEY_ASKED);
+  /** What is said first of the key the bar handled. A session the server has since ended is
+   *  not said to be set any more. */
+  const authLeadText = (lead: AuthLead): string =>
+    lead === "session"
+      ? webSessionActive
+        ? "The session is set. "
+        : "The session is no longer set: the server asks for a key. "
+      : lead === "not-exchanged"
+        ? "The server did not exchange this key for a session, so the page cannot say yet whether the key works. "
+        : "";
+
+  /** What the bar says changes only through here, so that whether it is taken to be saying
+   *  that the session is active is never left behind by what it now says. What is on screen
+   *  is not rewritten while it does not change: a read that finds the same state leaves the
+   *  notice, and the text the reader may have selected in it, as it is. */
+  function sayAuthReason(text: string): void {
+    authSaysSession = text === SESSION_ACTIVE;
+    if (authReason.textContent !== text) authReason.textContent = text;
+  }
+
+  /** The page's knowledge of the session changes: what the bar says of a session it set, or
+   *  of a key, is said again from what is now the case. */
+  function setWebSessionActive(active: boolean): void {
+    if (webSessionActive === active) return;
+    webSessionActive = active;
+    syncAuthControls();
+    refreshAuthReason();
+  }
 
   function openAuthBar(reason: string, focus = true): void {
     authManualOpen = true;
     // The bar is opened to say something else: what it said of a key it handled is over.
     authOutcome = null;
-    authSaysSession = reason === SESSION_ACTIVE;
-    authReason.textContent = reason;
+    sayAuthReason(reason);
     authInput.value = loadApiKey();
     syncAuthControls();
     authBar.hidden = false;
@@ -231,10 +263,7 @@ function main(): void {
       closeAuthBar();
       return;
     }
-    const text = authOutcome.lead + keyOutcomeFor(authOutcome.kind, held);
-    // What is on screen is not rewritten while it does not change: a read that finds the same
-    // state leaves the notice, and the text the reader may have selected in it, as it is.
-    if (authReason.textContent !== text) authReason.textContent = text;
+    sayAuthReason(authLeadText(authOutcome.lead) + keyOutcomeFor(authOutcome.kind, held));
   }
 
   /** The About panel's note and notice, and the bar's notice, are read again. */
@@ -260,6 +289,9 @@ function main(): void {
   // its field takes the new key, and what it was saying of the key it handled is over.
   onApiKeyChange(() => {
     syncAuthControls();
+    // What the page asks the server with has changed: a refresh that is under way found a
+    // state that is over, and is not taken for the state of the new key or the new session.
+    liveStore.invalidate();
     if (authOwnChange) return;
     authInput.value = loadApiKey();
     if (authOutcome !== null) closeAuthBar();
@@ -489,23 +521,19 @@ function main(): void {
     }
 
     if (snap.healthOk && snap.unauthorized) {
-      webSessionActive = false;
-      syncAuthControls();
+      setWebSessionActive(false);
       if (authBar.hidden) {
-        authReason.textContent = "API key required";
+        sayAuthReason("API key required");
         authBar.hidden = false;
-        authSaysSession = false;
         watchKeyNotices();
       } else if (authSaysSession) {
         // The bar was opened by hand while the session was active: the server now answers
         // that a key is required, so what the bar says of the session is over.
-        authSaysSession = false;
-        authReason.textContent = "API key required";
+        sayAuthReason("API key required");
       }
     } else {
       if (snap.healthOk && !snap.unauthorized && loadApiKey() === "" && snap.models !== null) {
-        webSessionActive = true;
-        syncAuthControls();
+        setWebSessionActive(true);
       }
       if (!authManualOpen) {
         authBar.hidden = true;
@@ -598,10 +626,10 @@ function main(): void {
           // The server holds the HttpOnly session cookie; drop the raw key from JS memory. A
           // key the browser would not remove would be sent again on the next reload.
           kept = saveApiKey("");
-          webSessionActive = true;
+          setWebSessionActive(true);
         } else {
           kept = saveApiKey(key);
-          webSessionActive = false;
+          setWebSessionActive(false);
         }
       } finally {
         authOwnChange = false;
@@ -609,10 +637,11 @@ function main(): void {
     } catch (err) {
       // Only a refusal is a rejection: a server that could not be asked says nothing about
       // the key.
-      authReason.textContent =
+      sayAuthReason(
         err instanceof ApiError && err.status === 401
           ? "The server rejected the API key. Check the key and try again."
-          : "The server could not be asked about this key, so the page cannot say whether it works. Try again.";
+          : "The server could not be asked about this key, so the page cannot say whether it works. Try again."
+      );
       authInput.focus();
       return;
     }
@@ -625,17 +654,12 @@ function main(): void {
       // false when the browser refused the write and when the slot could not be read back;
       // what the slot holds is read again for as long as the bar says it.
       openAuthBar("", false);
-      authOutcome = { kind: "removed", key: "", lead: "The session is set. ", keepOpen: false };
+      authOutcome = { kind: "removed", key: "", lead: "session", keepOpen: false };
       refreshAuthReason();
     } else {
       // A server that does not exchange keys for a session has not tried the key.
       openAuthBar("", false);
-      authOutcome = {
-        kind: "set",
-        key,
-        lead: "The server did not exchange this key for a session, so the page cannot say yet whether the key works. ",
-        keepOpen: true,
-      };
+      authOutcome = { kind: "set", key, lead: "not-exchanged", keepOpen: true };
       refreshAuthReason();
     }
     // A key the server has just accepted is the one thing that can fix a
@@ -655,7 +679,7 @@ function main(): void {
     } finally {
       authOwnChange = false;
     }
-    webSessionActive = false;
+    setWebSessionActive(false);
     authInput.value = "";
     syncAuthControls();
     if (removed) {
@@ -667,7 +691,7 @@ function main(): void {
       else if (!authBar.hidden && authSaysSession) openAuthBar(authBarReason(), false);
     } else {
       openAuthBar("", false);
-      authOutcome = { kind: "removed", key: "", lead: "", keepOpen: false };
+      authOutcome = { kind: "removed", key: "", lead: "none", keepOpen: false };
       refreshAuthReason();
     }
     void triggerRefresh(true);

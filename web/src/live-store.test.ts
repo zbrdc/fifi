@@ -6,6 +6,7 @@ import {
   LiveStore,
   formatModelOption,
   telemetryStripFacts,
+  type LiveSnapshot,
 } from "./live-store.js";
 
 const sampleSystem: SystemInfo = {
@@ -94,6 +95,54 @@ test("LiveStore flags unauthorized without hiding health/readiness", async () =>
   strictEqual(snap.readyOk, true);
   strictEqual(snap.unauthorized, true);
   strictEqual(snap.modelsError, "unauthorized");
+});
+
+test("LiveStore does not publish a probe that was under way when the page's credentials changed, and makes one new probe", async () => {
+  let probes = 0;
+  let release: (() => void) | undefined;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const store = new LiveStore({
+    getHealth: async () => {
+      probes += 1;
+      if (probes === 1) await held;
+      return { status: "ok" };
+    },
+    getReady: async () => ({ status: "ready" }),
+    listModels: async () => ({ data: sampleModels }),
+    getSystem: async () => sampleSystem,
+    getTelemetry: async () => sampleTelemetry,
+    now: () => 3000,
+  });
+  const seen: LiveSnapshot[] = [];
+  store.subscribe((snap) => seen.push(snap));
+
+  // The first probe is under way, and held there.
+  const first = store.refresh();
+  strictEqual(probes, 1);
+  // The page's credentials change while it is under way.
+  store.invalidate();
+  release?.();
+  await first;
+  strictEqual(seen.length, 0);
+  strictEqual(store.snapshot().models, null);
+
+  // One new probe is made in its place, and what it finds is published.
+  const deadline = Date.now() + 5000;
+  while (seen.length === 0 && Date.now() < deadline) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+  strictEqual(probes, 2);
+  strictEqual(seen.length, 1);
+  deepStrictEqual(seen.at(0)?.models, sampleModels);
+
+  // With no probe under way, a change is followed by the next probe as it always was.
+  store.invalidate();
+  const again = await store.refresh();
+  strictEqual(probes, 3);
+  strictEqual(seen.length, 2);
+  strictEqual(again.models?.length, 1);
 });
 
 test("formatModelOption appends context limit only when positive", () => {

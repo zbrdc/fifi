@@ -69,6 +69,9 @@ export class LiveStore {
   private readonly listeners = new Set<LiveListener>();
   private inFlight = false;
   private queued = false;
+  /** How many times the page's credentials have changed: a probe that was under way then
+   *  found a state that is over. */
+  private epoch = 0;
   private readonly deps: Required<LiveDeps>;
 
   constructor(deps: LiveDeps = {}) {
@@ -94,16 +97,21 @@ export class LiveStore {
 
   /** Run one full probe. Concurrent callers coalesce; if `force` is true
    * while a probe is already running, one follow-up sweep runs right after
-   * (e.g., right after saving an API key). */
+   * (e.g., right after saving an API key). A probe that was under way when
+   * `invalidate` was called is not published: it is of a state that is over. */
   async refresh(force = false): Promise<LiveSnapshot> {
     if (this.inFlight) {
       if (force) this.queued = true;
       return this.state;
     }
+    const epoch = this.epoch;
     this.inFlight = true;
     try {
-      this.state = await this.probe();
-      for (const listener of this.listeners) listener(this.state);
+      const probed = await this.probe();
+      if (epoch === this.epoch) {
+        this.state = probed;
+        for (const listener of this.listeners) listener(this.state);
+      }
       return this.state;
     } finally {
       this.inFlight = false;
@@ -112,6 +120,14 @@ export class LiveStore {
         void this.refresh(false);
       }
     }
+  }
+
+  /** The page's credentials — the API key or the session — have changed. What a probe that is
+   *  under way found is of a state that is over: it is not published, and one new probe is
+   *  made in its place. */
+  invalidate(): void {
+    this.epoch += 1;
+    if (this.inFlight) this.queued = true;
   }
 
   private async probe(): Promise<LiveSnapshot> {
