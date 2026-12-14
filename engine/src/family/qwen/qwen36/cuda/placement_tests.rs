@@ -822,3 +822,145 @@ fn physical_checkpoint_preflight() {
     }
     record_device_test_passed(name);
 }
+
+/// Distinguish an infeasible split from a capacity shortfall. Account the
+/// actual even manifest even on refusal; this is not an admission decision.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires three physical CUDA devices and the local 35B GGUF"]
+fn physical_checkpoint_capacity_matrix() {
+    use super::{
+        card_load::checkpoint_card_loads,
+        card_step::CardStack,
+        card_weights::card_upload_plan,
+        pinned::ROTARY_DIM,
+        placement::{TpPlacementBackend, profiles_from_facts},
+        start::{open_gguf, step_options},
+        step_plan::{KernelScratch, StepPlan},
+    };
+    use crate::family::{
+        decode_step::state_layout::StateLayout,
+        project::cuda::{WeightLayout, served_admission},
+    };
+    use crate::kernels::cuda::{
+        device_present,
+        peer::probe_device_set,
+        peer_ring::{RingTransport, uniform_routes},
+        record_device_test_passed,
+    };
+    let name = "physical_checkpoint_capacity_matrix";
+    assert!(device_present(name));
+    let dir = std::env::var_os("FIFI_QWEN36_MODEL_DIR").unwrap();
+    let (model, _) = open_gguf(std::path::Path::new(&dir), false, false, None).unwrap();
+    let spec = &QWEN3_6_35B_A3B;
+    let inventory = Inventory::for_spec(spec).unwrap();
+    let shape = HostShape::from_spec(spec, ROTARY_DIM).unwrap();
+    let dims = StepDims::new(&shape, &inventory).unwrap();
+    let weights = ModelWeights::from_checkpoint(&inventory, model.weights.header()).unwrap();
+    let policy = PlacementPolicy::default();
+    let snapshot = probe_device_set(&[0, 1, 2]).unwrap();
+    println!("CAPACITY_PROBE facts={snapshot:?} policy={policy:?}");
+    // Geometry is independent of device order and free memory. Do not
+    // classify an unsupported whole-group split as a lack of VRAM.
+    let err = ShardTable::new(&shape, 3, weights.column_block)
+        .unwrap_err()
+        .describe();
+    assert!(
+        err.contains("attention query heads has 2 blocks for 3 cards"),
+        "{err}"
+    );
+    println!("CAPACITY_GEOMETRY cards=3 refused={err}");
+    let even = ShardTable::new(&shape, 2, weights.column_block).unwrap();
+    let loads = checkpoint_card_loads(&even, &weights).unwrap();
+    let uploads = loads
+        .iter()
+        .enumerate()
+        .map(|(i, l)| card_upload_plan(l, i))
+        .collect::<Vec<_>>();
+    for rows in [1, 2048, 262144] {
+        let options = step_options(rows, WeightLayout::Native, KvMode::Int8G32).unwrap();
+        let scratch = KernelScratch::for_dims(&dims, 1, options.kv_mode).unwrap();
+        let demand = CardStack::startup_demand(
+            &dims,
+            &options,
+            &even,
+            &["even:lead".into(), "even:peer".into()],
+            &uniform_routes(2, RingTransport::HostStaged),
+            &model.weights,
+            &uploads,
+        )
+        .unwrap();
+        println!(
+            "CAPACITY_SHARED rows={rows} peak_pin={} retained_pin={}",
+            demand.pinned_bytes(),
+            demand.settled_pin
+        );
+        for (card, (load, dev)) in loads.iter().zip(demand.devices()).enumerate() {
+            let heads = even.kv_rows(card).unwrap().len() / shape.attn.head_dim;
+            let state = StateLayout::new_with_kv_heads(&dims, &options, heads).unwrap();
+            let arena = StepPlan::for_card(&dims, &even, card, &options, &scratch)
+                .unwrap()
+                .arena_bytes();
+            let workspace = served_admission().workspace_bytes().unwrap();
+            assert_eq!(dev.startup, dev.peak);
+            println!(
+                "CAPACITY_EVEN rows={rows} card={card} sliced={} replicated={} embedding={} kv={} delta={} words={} arena={arena} workspace={workspace} peak={} floor={}",
+                load.sliced_bytes,
+                load.whole_bytes,
+                load.solo_bytes,
+                state.kv.total,
+                state.delta.total,
+                state.words.total,
+                dev.peak,
+                dev.free_floor
+            );
+        }
+        for order in [[0, 1], [1, 0], [0, 2], [2, 0], [1, 2], [2, 1]] {
+            let facts = order.map(|i: usize| {
+                let mut row = snapshot[i].clone();
+                row.can_access = order.map(|j| snapshot[i].can_access[j]).to_vec();
+                row
+            });
+            let profiles = profiles_from_facts(&facts);
+            let req = PlacementRequest {
+                dims: &dims,
+                kv_mode: options.kv_mode,
+                weights: &weights,
+                kv_capacity_rows: options.context_tokens,
+                delta_slots: options.delta_slots,
+                profiles: &profiles,
+                policy: &policy,
+            };
+            for (card, load) in loads.iter().enumerate() {
+                assert_eq!(
+                    req.card_weight_bytes(&even, card).unwrap(),
+                    (load.sliced_bytes, load.whole_bytes, load.solo_bytes)
+                );
+                assert_eq!(
+                    req.minimum_kv_bytes().unwrap(),
+                    req.kv_bytes(&even, card).unwrap()
+                );
+            }
+            let result = match plan_placement(&req) {
+                Ok(plan) => {
+                    assert_no_overcommit(&plan);
+                    format!("startup_pending {}", plan.receipt.reason)
+                }
+                Err(e) => {
+                    let why = e.describe();
+                    assert!(
+                        why.contains("no feasible placement")
+                            || why.contains("no room for sliced weights"),
+                        "{why}"
+                    );
+                    format!("refused {why}")
+                }
+            };
+            println!(
+                "CAPACITY_PAIR rows={rows} lead={} peer={} free0={} free1={} result={result}",
+                order[0], order[1], profiles[0].free_bytes, profiles[1].free_bytes
+            );
+        }
+    }
+    record_device_test_passed(name);
+}
