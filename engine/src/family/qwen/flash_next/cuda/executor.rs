@@ -224,7 +224,7 @@ impl<S: ResumesState> TokenStepper for FlashStepper<S> {
 
     fn on_turn_end(&mut self, aborted: bool) {
         // The turn boundary is the owner's committed transition: publish what changed.
-        ResumesState::publish_accounting(&self.driver);
+        crate::family::mem::accounting_report::AccountingOwner::publish_accounting(&self.driver);
         if aborted {
             self.driver.discard_decode_step();
         }

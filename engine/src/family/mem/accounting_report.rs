@@ -140,6 +140,87 @@ impl AccountingReport {
     }
 }
 
+/// An owner that states accounting at its lifecycle boundary. Most owners own no publication
+/// point and keep the defaults.
+pub(crate) trait AccountingOwner {
+    /// This owner's accounting publication point, when it owns one.
+    fn accounting_slot(&self) -> Option<AccountingSlot> {
+        None
+    }
+
+    /// Publish at an owner-thread lifecycle boundary. The default publishes nothing.
+    fn publish_accounting(&self) -> bool {
+        false
+    }
+}
+
+/// Forward [`AccountingOwner`] to a single field, a generic wrapper's field, or the active
+/// variant of a two-variant driver enum. Keeping the forwarding rule here leaves the model tree
+/// with one line per wrapper rather than a copy of the two methods each.
+macro_rules! forward_accounting_owner {
+    (impl<$($generics:tt)*> $ty:ty, $($field:ident).+) => {
+        impl<$($generics)*> $crate::family::mem::accounting_report::AccountingOwner for $ty {
+            fn accounting_slot(
+                &self,
+            ) -> Option<$crate::family::mem::accounting_report::AccountingSlot> {
+                $crate::family::mem::accounting_report::AccountingOwner::accounting_slot(
+                    &self.$($field).+,
+                )
+            }
+
+            fn publish_accounting(&self) -> bool {
+                $crate::family::mem::accounting_report::AccountingOwner::publish_accounting(
+                    &self.$($field).+,
+                )
+            }
+        }
+    };
+    ($ty:ty, $($field:ident).+) => {
+        impl $crate::family::mem::accounting_report::AccountingOwner for $ty {
+            fn accounting_slot(
+                &self,
+            ) -> Option<$crate::family::mem::accounting_report::AccountingSlot> {
+                $crate::family::mem::accounting_report::AccountingOwner::accounting_slot(
+                    &self.$($field).+,
+                )
+            }
+
+            fn publish_accounting(&self) -> bool {
+                $crate::family::mem::accounting_report::AccountingOwner::publish_accounting(
+                    &self.$($field).+,
+                )
+            }
+        }
+    };
+    (enum $ty:ty, $($variant:ident),+ $(,)?) => {
+        impl $crate::family::mem::accounting_report::AccountingOwner for $ty {
+            fn accounting_slot(
+                &self,
+            ) -> Option<$crate::family::mem::accounting_report::AccountingSlot> {
+                match self {
+                    $(
+                        Self::$variant(owner) => {
+                            $crate::family::mem::accounting_report::AccountingOwner::accounting_slot(owner)
+                        }
+                    )+
+                }
+            }
+
+            fn publish_accounting(&self) -> bool {
+                match self {
+                    $(
+                        Self::$variant(owner) => {
+                            $crate::family::mem::accounting_report::AccountingOwner::publish_accounting(owner)
+                        }
+                    )+
+                }
+            }
+        }
+    };
+}
+
+pub(crate) use forward_accounting_owner;
+
 /// The execution owner's publication point. The owner assembles a snapshot on its own thread at
 /// a lifecycle boundary and publishes it here; the router reads the latest published snapshot and
 /// never traverses mutable execution state.
@@ -156,6 +237,12 @@ pub(crate) struct AccountingSlot {
     /// lock: an ordinary decode must not take the publication lock to decide it has nothing to
     /// publish.
     published_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The last state and scratch arena bytes published through [`Self::publish_arena_backing`].
+    /// Kept here so every card owner shares one publication rule and an unchanged device pays
+    /// only two atomic loads at a lifecycle boundary.
+    arena_state: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    arena_scratch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    arena_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Default)]
@@ -271,6 +358,73 @@ impl AccountingSlot {
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// Publish the backed rows an owner states at `generation`, unless the owner marked no
+    /// committed transition and the generation was already published. Rows carry only physical
+    /// backing; occupancy, liveness, retention and credit stay absent so nothing reads them as
+    /// zero.
+    pub(crate) fn publish_backing_rows(
+        &self,
+        generation: u64,
+        rows: &[(ResourceCategory, u64)],
+    ) -> bool {
+        if !self.take_dirty() && self.published_generation() == Some(generation) {
+            return false;
+        }
+        let categories = rows
+            .iter()
+            .map(|&(category, backed_bytes)| CategoryAccounting {
+                domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
+                category,
+                finalized_requirement_bytes: None,
+                backed_bytes,
+                occupied_bytes: None,
+                live_bytes: None,
+                retained_bytes: None,
+                sidecar_bytes: None,
+                outstanding_credit_bytes: None,
+            })
+            .collect();
+        self.publish_at(
+            generation,
+            AccountingReport {
+                worker_instance_id: String::new(),
+                reservation_id: None,
+                commitment_version: 0,
+                allocation_generation: generation,
+                snapshot_sequence: 0,
+                categories,
+            },
+        )
+    }
+
+    /// Publish the two arena rows a card step owns: its KV/recurrent state arena and its
+    /// per-step scratch arena. The backing generation advances only when the bytes change, so an
+    /// unchanged device publishes once and an ordinary decode takes no publication lock.
+    pub(crate) fn publish_arena_backing(&self, state_bytes: u64, scratch_bytes: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let previous = (
+            self.arena_state.load(Relaxed),
+            self.arena_scratch.load(Relaxed),
+        );
+        let generation = if previous != (state_bytes, scratch_bytes) {
+            self.arena_state.store(state_bytes, Relaxed);
+            self.arena_scratch.store(scratch_bytes, Relaxed);
+            self.mark_dirty();
+            self.arena_generation
+                .fetch_add(1, Relaxed)
+                .saturating_add(1)
+        } else {
+            self.arena_generation.load(Relaxed)
+        };
+        self.publish_backing_rows(
+            generation,
+            &[
+                (ResourceCategory::GlobalKv, state_bytes),
+                (ResourceCategory::ExecutionWorkspace, scratch_bytes),
+            ],
+        )
+    }
+
     /// The latest published snapshot, or nothing while a transition is underway.
     pub(crate) fn latest(&self) -> Option<AccountingReport> {
         lock(&self.inner).report.clone()
@@ -381,6 +535,42 @@ impl BackingTally {
     /// Bytes this owner shares with another owner and does not claim.
     pub fn shared_bytes(&self) -> u64 {
         self.inner.borrow().shared_bytes
+    }
+}
+
+/// The publication point of a card step whose two arenas are fixed for the owner's lifetime.
+/// The owner stores this by value; dropping it withdraws the published report.
+pub(crate) struct ArenaAccounting {
+    slot: AccountingSlot,
+    state_bytes: u64,
+    scratch_bytes: u64,
+}
+
+impl ArenaAccounting {
+    pub(crate) fn new(state_bytes: usize, scratch_bytes: usize) -> Self {
+        Self {
+            slot: AccountingSlot::new(),
+            state_bytes: u64::try_from(state_bytes).unwrap_or(u64::MAX),
+            scratch_bytes: u64::try_from(scratch_bytes).unwrap_or(u64::MAX),
+        }
+    }
+}
+
+impl Drop for ArenaAccounting {
+    fn drop(&mut self) {
+        // A cancelled or terminated device must not leave an actionable report behind.
+        self.slot.invalidate();
+    }
+}
+
+impl AccountingOwner for ArenaAccounting {
+    fn accounting_slot(&self) -> Option<AccountingSlot> {
+        Some(self.slot.clone())
+    }
+
+    fn publish_accounting(&self) -> bool {
+        self.slot
+            .publish_arena_backing(self.state_bytes, self.scratch_bytes)
     }
 }
 
@@ -513,23 +703,38 @@ mod tests {
             categories: vec![row(100, Some(60), Some(40)), recurrent.clone()],
         };
         assert!(
-            !report.authorizes(crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice, ResourceCategory::GlobalKv),
+            !report.authorizes(
+                crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv
+            ),
             "no reservation to bind"
         );
         report.reservation_id = Some("r1".to_owned());
-        assert!(report.authorizes(crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice, ResourceCategory::GlobalKv));
+        assert!(report.authorizes(
+            crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv
+        ));
         assert!(
-            !report.authorizes(crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice, ResourceCategory::RecurrentState),
+            !report.authorizes(
+                crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::RecurrentState
+            ),
             "a category this report cannot account for stays reserved"
         );
         report.categories = vec![row(100, None, None), recurrent];
         assert!(
-            !report.authorizes(crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice, ResourceCategory::GlobalKv),
+            !report.authorizes(
+                crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv
+            ),
             "an unreported figure withholds"
         );
         report.categories = vec![row(100, Some(200), Some(40))];
         assert!(
-            !report.authorizes(crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice, ResourceCategory::GlobalKv),
+            !report.authorizes(
+                crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv
+            ),
             "a broken invariant refuses"
         );
     }
@@ -613,8 +818,22 @@ mod tests {
             snapshot_sequence: 1,
             categories: vec![row(100, Some(60), Some(40))],
         };
-        assert!(report.row(crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice, ResourceCategory::GlobalKv).is_some());
-        assert!(report.row(crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice, ResourceCategory::ExpertWeights).is_none());
+        assert!(
+            report
+                .row(
+                    crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::GlobalKv
+                )
+                .is_some()
+        );
+        assert!(
+            report
+                .row(
+                    crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::ExpertWeights
+                )
+                .is_none()
+        );
     }
 }
 
@@ -627,7 +846,12 @@ mod backing_tally_tests {
     fn an_owner_states_physical_backing_apart_from_logical_capacity() {
         let tally = BackingTally::new();
         // A progressively mapped allocation: the virtual capacity is far above what is mapped.
-        tally.record_owned(Domain::DiscreteDevice, ResourceCategory::GlobalKv, 4096, 32768);
+        tally.record_owned(
+            Domain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+            4096,
+            32768,
+        );
         let rows = tally.owned_rows();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].physical_bytes, 4096);
@@ -638,7 +862,12 @@ mod backing_tally_tests {
     #[test]
     fn shared_bytes_are_never_claimed_as_owned() {
         let tally = BackingTally::new();
-        tally.record_owned(Domain::DiscreteDevice, ResourceCategory::DenseWeights, 64, 64);
+        tally.record_owned(
+            Domain::DiscreteDevice,
+            ResourceCategory::DenseWeights,
+            64,
+            64,
+        );
         tally.record_shared(8192);
         assert_eq!(tally.owned_rows().len(), 1);
         assert_eq!(tally.owned_rows()[0].physical_bytes, 64);
@@ -648,7 +877,12 @@ mod backing_tally_tests {
     #[test]
     fn a_statement_reflects_the_allocations_that_are_live_when_it_is_taken() {
         let first = BackingTally::new();
-        first.record_owned(Domain::DiscreteDevice, ResourceCategory::ExecutionWorkspace, 512, 512);
+        first.record_owned(
+            Domain::DiscreteDevice,
+            ResourceCategory::ExecutionWorkspace,
+            512,
+            512,
+        );
         // The owner destroys the allocation and states again: the second statement is taken from
         // what is live, so the destroyed bytes are not still claimed.
         let second = BackingTally::new();
@@ -670,7 +904,12 @@ mod backing_tally_tests {
     fn every_owner_that_holds_the_tally_records_into_one_statement() {
         let owner = BackingTally::new();
         let sub_owner = owner.clone();
-        sub_owner.record_owned(Domain::DiscreteDevice, ResourceCategory::DenseWeights, 64, 64);
+        sub_owner.record_owned(
+            Domain::DiscreteDevice,
+            ResourceCategory::DenseWeights,
+            64,
+            64,
+        );
         assert_eq!(owner.owned_rows().len(), 1);
         assert_eq!(owner.owned_rows()[0].physical_bytes, 64);
     }

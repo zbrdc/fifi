@@ -103,9 +103,7 @@ mod device {
     pub(crate) type RaonStep = DeviceStepper<Raon1Device>;
 
     impl DeviceStep for Raon1Device {
-        fn accounting_slot(
-            &self,
-        ) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
             Some(Raon1Device::accounting_slot(self))
         }
 

@@ -582,11 +582,13 @@ pub(crate) struct ResidencyManager {
     inflight_zero: Notify,
 }
 
-
 /// A test-only seam between the reconciliation's category decisions and its releases, so a
 /// regression can invalidate the commitment at exactly the point the original defect could.
 #[cfg(test)]
-pub(crate) static BEFORE_RELEASE_HOOK: std::sync::Mutex<Option<Box<dyn Fn(&str) + Send + Sync>>> =
+type BeforeReleaseHook = Box<dyn Fn(&str) + Send + Sync>;
+
+#[cfg(test)]
+pub(crate) static BEFORE_RELEASE_HOOK: std::sync::Mutex<Option<BeforeReleaseHook>> =
     std::sync::Mutex::new(None);
 
 impl ResidencyManager {
@@ -6983,7 +6985,10 @@ fn reconcile_reservation_from_report(
             reason: "invariant",
         };
     }
-    let Some(row) = report.row(crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice, category) else {
+    let Some(row) = report.row(
+        crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
+        category,
+    ) else {
         return Reconciliation::Retained {
             reason: "category absent",
         };
@@ -7461,11 +7466,7 @@ impl ResidencyManager {
                 }
             }
             #[cfg(test)]
-            if let Some(hook) = BEFORE_RELEASE_HOOK
-                .lock()
-                .unwrap_or_else(poison)
-                .as_ref()
-            {
+            if let Some(hook) = BEFORE_RELEASE_HOOK.lock().unwrap_or_else(poison).as_ref() {
                 hook(id);
             }
             // An eligibility decision taken against an earlier commitment releases nothing at
@@ -7909,16 +7910,15 @@ httpd.serve_forever()
             .expect("attach the host ledger");
         let dev = ledger.canonical_device_domain();
 
-        fn state_of(
-            manager: &ResidencyManager,
-            id: &str,
-        ) -> (
+        type ObservedState = (
             bool,
             Vec<(ResourceCategory, u64)>,
             Vec<CategoryCommitment>,
             (String, u64),
             u64,
-        ) {
+        );
+
+        fn state_of(manager: &ResidencyManager, id: &str) -> ObservedState {
             let inner = manager.inner.lock().unwrap_or_else(poison);
             let slot = inner
                 .slots
@@ -7944,7 +7944,10 @@ httpd.serve_forever()
         // A resident peer makes this a co-resident load, which is the path that reserves and
         // finalizes per category.
         let _lease_z = manager.ensure_resident("z").await.expect("load z");
-        let _lease_a = manager.ensure_resident(engine_id).await.expect("load the engine under test");
+        let _lease_a = manager
+            .ensure_resident(engine_id)
+            .await
+            .expect("load the engine under test");
         let (_, before, commitments, (identity, version), settled) = state_of(&manager, engine_id);
         assert!(
             !before.is_empty() && !commitments.is_empty(),
@@ -8056,7 +8059,12 @@ httpd.serve_forever()
                 trigger!();
             }
             ObservationCase::InvalidatedBeforeRelease => {
-                publish(settled + 1, Some(identity.clone()), version, rows_of(&honest));
+                publish(
+                    settled + 1,
+                    Some(identity.clone()),
+                    version,
+                    rows_of(&honest),
+                );
                 let grant = {
                     let inner = manager.inner.lock().unwrap_or_else(poison);
                     inner
@@ -8079,7 +8087,12 @@ httpd.serve_forever()
                 // The snapshot was never settled, so against the commitment the parent now holds
                 // the same observation releases what the invalidated attempt could not.
                 let (_, _, _, (_, current_version), _) = state_of(&manager, engine_id);
-                publish(settled + 1, Some(identity), current_version, rows_of(&honest));
+                publish(
+                    settled + 1,
+                    Some(identity),
+                    current_version,
+                    rows_of(&honest),
+                );
                 trigger!();
             }
             ObservationCase::RepeatedObservation => {

@@ -357,14 +357,20 @@ impl SequenceModel for World {
                 if !stamped && report.commitment_version != 0 {
                     return Err("an unbound report carried a commitment version".to_owned());
                 }
-                let rows_ok = live_within(report.row(crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice, CATEGORY));
+                let rows_ok = live_within(report.row(
+                    crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
+                    CATEGORY,
+                ));
                 if report.invariant_holds() != rows_ok {
                     return Err(format!(
                         "invariant: report states {} but the figures say {rows_ok}",
                         report.invariant_holds()
                     ));
                 }
-                let eligible = report.authorizes(crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice, CATEGORY);
+                let eligible = report.authorizes(
+                    crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
+                    CATEGORY,
+                );
                 // A weakened rule that lets an unbound report authorize must diverge from the
                 // production authority, which refuses it.
                 if self.defect == Defect::UnboundAuthorizes && !stamped && !eligible {

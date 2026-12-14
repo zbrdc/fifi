@@ -18,6 +18,7 @@
 //! ONE CUDA engine is built per process (the same rule as the Qwen3.6 CUDA engine): a guard pins
 //! the flag before the first leak, and a retry in the same process is refused.
 
+use crate::family::mem::accounting_report::forward_accounting_owner as forward_owner;
 use std::{
     cell::Cell,
     path::Path,
@@ -1455,19 +1456,6 @@ impl StepperPositions for StepDriver {
 }
 
 impl ResumesState for StepDriver {
-    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
-        match self {
-            Self::Token(driver) => ResumesState::accounting_slot(driver),
-            Self::Chunk(driver) => ResumesState::accounting_slot(driver),
-        }
-    }
-    fn publish_accounting(&self) -> bool {
-        match self {
-            Self::Token(driver) => ResumesState::publish_accounting(driver),
-            Self::Chunk(driver) => ResumesState::publish_accounting(driver),
-        }
-    }
-
     fn resume_generation(&self) -> u64 {
         match self {
             Self::Token(driver) => driver.resume_generation(),
@@ -1542,6 +1530,7 @@ impl ResumesState for StepDriver {
         }
     }
 }
+forward_owner!(enum StepDriver, Token, Chunk);
 
 impl StepDriver {
     /// The bank's miss count for the per-job report.

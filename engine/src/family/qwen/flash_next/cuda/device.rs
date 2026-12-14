@@ -37,12 +37,6 @@ pub(super) struct CardDevice {
     stream_width: usize,
     /// The width of the head's output (the padded vocabulary).
     logits_width: usize,
-    accounting: crate::family::mem::accounting_report::AccountingSlot,
-    /// The arena bytes this device last published, and the backing generation it published
-    /// them under. The generation advances only when the bytes an owner would report change.
-    published_state: std::sync::atomic::AtomicU64,
-    published_scratch: std::sync::atomic::AtomicU64,
-    backing_generation: std::sync::atomic::AtomicU64,
 }
 
 impl CardDevice {
@@ -54,10 +48,6 @@ impl CardDevice {
             moe,
             stream_width,
             logits_width,
-            accounting: crate::family::mem::accounting_report::AccountingSlot::new(),
-            published_state: std::sync::atomic::AtomicU64::new(0),
-            published_scratch: std::sync::atomic::AtomicU64::new(0),
-            backing_generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -137,13 +127,6 @@ impl StartSink for CardDevice {
 }
 
 impl TokenDevice for CardDevice {
-    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
-        Some(CardDevice::accounting_slot(self))
-    }
-    fn publish_accounting(&self) -> bool {
-        CardDevice::publish_accounting(self)
-    }
-
     fn begin_token(&mut self) -> Result<(), EngError> {
         self.step.begin_token()
     }
@@ -270,13 +253,6 @@ impl super::driver::StateIo for CardDevice {
 pub(super) struct CardChunkDevice {
     step: FlashStep<'static>,
     moe: SplitMoeAt<'static>,
-    accounting: crate::family::mem::accounting_report::AccountingSlot,
-    /// The arena bytes this device last published, and the backing generation it published
-    /// them under. The generation advances only when the bytes an owner would report change.
-    published_state: std::sync::atomic::AtomicU64,
-    published_scratch: std::sync::atomic::AtomicU64,
-    backing_generation: std::sync::atomic::AtomicU64,
-
     /// The PLE projections on the card, when the device route is on: `write_chunk_ple` stages the
     /// chunk's embeddings here and `ple_project_chunk` runs them.
     ple: Option<DevicePle<'static>>,
@@ -305,10 +281,6 @@ impl CardChunkDevice {
             stream_width,
             logits_width,
             m: 1,
-            accounting: crate::family::mem::accounting_report::AccountingSlot::new(),
-            published_state: std::sync::atomic::AtomicU64::new(0),
-            published_scratch: std::sync::atomic::AtomicU64::new(0),
-            backing_generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -343,13 +315,6 @@ impl CardChunkDevice {
 }
 
 impl super::driver::chunk::ChunkDevice for CardChunkDevice {
-    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
-        Some(CardChunkDevice::accounting_slot(self))
-    }
-    fn publish_accounting(&self) -> bool {
-        CardChunkDevice::publish_accounting(self)
-    }
-
     fn drain(&mut self) -> Result<(), EngError> {
         self.step.stream.synchronize()
     }
@@ -531,128 +496,8 @@ impl super::driver::StateIo for CardChunkDevice {
     }
 }
 
-impl CardDevice {
-    /// This device's accounting publication point, for the owner thread to publish into.
-    pub(super) fn accounting_slot(
-        &self,
-    ) -> crate::family::mem::accounting_report::AccountingSlot {
-        self.accounting.clone()
-    }
-
-    /// Publish what this device can prove at an owner-thread lifecycle boundary: the bytes its
-    /// own arenas back. Occupancy, liveness, retention and credit stay absent, so the parent
-    /// keeps its conservative commitment for them rather than reading an absent figure as zero.
-    pub(super) fn publish_accounting(&self) -> bool {
-        let (state_bytes, scratch_bytes) = self.step.accounting_backed_bytes();
-        let generation = observe_backing_generation(
-            &self.accounting,
-            &self.published_state,
-            &self.published_scratch,
-            &self.backing_generation,
-            state_bytes,
-            scratch_bytes,
-        );
-        publish_arena_rows(&self.accounting, generation, state_bytes, scratch_bytes)
-    }
-}
-
-impl Drop for CardDevice {
-    fn drop(&mut self) {
-        // A cancelled or terminated device must not leave an actionable report behind.
-        self.accounting.invalidate();
-    }
-}
-
-impl CardChunkDevice {
-    /// This device's accounting publication point, for the owner thread to publish into.
-    pub(super) fn accounting_slot(
-        &self,
-    ) -> crate::family::mem::accounting_report::AccountingSlot {
-        self.accounting.clone()
-    }
-
-    /// Publish what this device can prove at an owner-thread lifecycle boundary.
-    pub(super) fn publish_accounting(&self) -> bool {
-        let (state_bytes, scratch_bytes) = self.step.accounting_backed_bytes();
-        let generation = observe_backing_generation(
-            &self.accounting,
-            &self.published_state,
-            &self.published_scratch,
-            &self.backing_generation,
-            state_bytes,
-            scratch_bytes,
-        );
-        publish_arena_rows(&self.accounting, generation, state_bytes, scratch_bytes)
-    }
-}
-
-impl Drop for CardChunkDevice {
-    fn drop(&mut self) {
-        // A cancelled or terminated device must not leave an actionable report behind.
-        self.accounting.invalidate();
-    }
-}
-
-/// The backing generation for the arena bytes an owner would report. It advances only when the
-/// bytes change, so an unchanged device publishes once and an ordinary decode pays for nothing.
-fn observe_backing_generation(
-    accounting: &crate::family::mem::accounting_report::AccountingSlot,
-    published_state: &std::sync::atomic::AtomicU64,
-    published_scratch: &std::sync::atomic::AtomicU64,
-    backing_generation: &std::sync::atomic::AtomicU64,
-    state_bytes: u64,
-    scratch_bytes: u64,
-) -> u64 {
-    use std::sync::atomic::Ordering::Relaxed;
-    let previous = (published_state.load(Relaxed), published_scratch.load(Relaxed));
-    if previous != (state_bytes, scratch_bytes) {
-        published_state.store(state_bytes, Relaxed);
-        published_scratch.store(scratch_bytes, Relaxed);
-        accounting.mark_dirty();
-        return backing_generation.fetch_add(1, Relaxed).saturating_add(1);
-    }
-    backing_generation.load(Relaxed)
-}
-
-/// Publish the rows a card device states: its state arena and its scratch arena, with every
-/// figure the device does not track left absent.
-fn publish_arena_rows(
-    accounting: &crate::family::mem::accounting_report::AccountingSlot,
-    generation: u64,
-    state_bytes: u64,
-    scratch_bytes: u64,
-) -> bool {
-    use crate::family::mem::accounting_report::{AccountingReport, CategoryAccounting};
-    use crate::family::mem::resource_ledger::ResourceCategory;
-    if !accounting.take_dirty() && accounting.published_generation() == Some(generation) {
-        return false;
-    }
-    let row = |category, backed_bytes| CategoryAccounting {
-            domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
-        category,
-        finalized_requirement_bytes: None,
-        backed_bytes,
-        occupied_bytes: None,
-        live_bytes: None,
-        retained_bytes: None,
-        sidecar_bytes: None,
-        outstanding_credit_bytes: None,
-    };
-    accounting.publish_at(
-        generation,
-        AccountingReport {
-            worker_instance_id: String::new(),
-            reservation_id: None,
-            commitment_version: 0,
-            allocation_generation: generation,
-            snapshot_sequence: 0,
-            categories: vec![
-                row(ResourceCategory::GlobalKv, state_bytes),
-                row(ResourceCategory::ExecutionWorkspace, scratch_bytes),
-            ],
-        },
-    )
-}
+crate::family::mem::accounting_report::forward_accounting_owner!(CardDevice, step.accounting);
+crate::family::mem::accounting_report::forward_accounting_owner!(CardChunkDevice, step.accounting);
 
 #[cfg(test)]
 mod accounting_tests {
@@ -667,24 +512,33 @@ mod accounting_tests {
 
         let slot = AccountingSlot::new();
         slot.set_worker_instance("w1");
-        assert!(publish_arena_rows(&slot, 1, 4096, 2048));
+        assert!(slot.publish_arena_backing(4096, 2048));
         let report = slot.latest().expect("a published snapshot");
         assert_eq!(report.worker_instance_id, "w1");
         assert_eq!(report.allocation_generation, 1);
         let kv = report
-            .row(crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice, ResourceCategory::GlobalKv)
+            .row(
+                crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv,
+            )
             .expect("the state arena row");
         assert_eq!(kv.backed_bytes, 4096);
         assert!(kv.occupied_bytes.is_none() && kv.live_bytes.is_none());
         let workspace = report
-            .row(crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice, ResourceCategory::ExecutionWorkspace)
+            .row(
+                crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::ExecutionWorkspace,
+            )
             .expect("the scratch arena row");
         assert_eq!(workspace.backed_bytes, 2048);
         assert!(
-            !report.authorizes(crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice, ResourceCategory::GlobalKv),
+            !report.authorizes(
+                crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv
+            ),
             "a row that cannot account for its occupancy authorizes nothing"
         );
         // An unchanged device publishes once.
-        assert!(!publish_arena_rows(&slot, 1, 4096, 2048));
+        assert!(!slot.publish_arena_backing(4096, 2048));
     }
 }

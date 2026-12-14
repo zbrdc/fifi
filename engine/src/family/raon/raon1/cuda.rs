@@ -433,9 +433,7 @@ pub(crate) use crate::family::step::walk::HeadRows;
 
 impl Raon1Device {
     /// This device's accounting publication point, for the owner thread to publish into.
-    pub(crate) fn accounting_slot(
-        &self,
-    ) -> crate::family::mem::accounting_report::AccountingSlot {
+    pub(crate) fn accounting_slot(&self) -> crate::family::mem::accounting_report::AccountingSlot {
         self.accounting.clone()
     }
 
@@ -445,40 +443,15 @@ impl Raon1Device {
     /// execution — so the parent keeps its conservative commitment for them rather than reading
     /// an absent figure as zero.
     pub(crate) fn publish_accounting(&self) -> bool {
-        use crate::family::mem::accounting_report::{AccountingReport, CategoryAccounting};
         use crate::family::mem::resource_ledger::ResourceCategory;
         let (global_kv, sliding_window_kv, recurrent_state) = self.state.category_backed_bytes();
-        let generation = self.state.backing_generation();
-        if !self.accounting.take_dirty()
-            && self.accounting.published_generation() == Some(generation)
-        {
-            return false;
-        }
-        let row = |category, backed_bytes| CategoryAccounting {
-            domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
-            category,
-            finalized_requirement_bytes: None,
-            backed_bytes,
-            occupied_bytes: None,
-            live_bytes: None,
-            retained_bytes: None,
-            sidecar_bytes: None,
-            outstanding_credit_bytes: None,
-        };
-        self.accounting.publish_at(
-            generation,
-            AccountingReport {
-                worker_instance_id: String::new(),
-                reservation_id: None,
-                commitment_version: 0,
-                allocation_generation: generation,
-                snapshot_sequence: 0,
-                categories: vec![
-                    row(ResourceCategory::GlobalKv, global_kv),
-                    row(ResourceCategory::SlidingWindowKv, sliding_window_kv),
-                    row(ResourceCategory::RecurrentState, recurrent_state),
-                ],
-            },
+        self.accounting.publish_backing_rows(
+            self.state.backing_generation(),
+            &[
+                (ResourceCategory::GlobalKv, global_kv),
+                (ResourceCategory::SlidingWindowKv, sliding_window_kv),
+                (ResourceCategory::RecurrentState, recurrent_state),
+            ],
         )
     }
 
