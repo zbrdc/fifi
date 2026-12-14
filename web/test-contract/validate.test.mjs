@@ -313,34 +313,48 @@ test("the end of one stream does not join with the start of the other into the k
   }
 });
 
-test("the end of one stream does not join with the start of the other into a key that begins with a line ending, in either order of printing", () => {
+test("the end of one stream does not join with the start of the other into the key, whichever stream holds which part of it", () => {
   // Every stream ends with the line ending of its last line, and a key can begin with that
-  // ending: what sets the two streams apart must then come after the ending, at the very end of
+  // ending, hold it in its middle, or be made of the end of one stream and the start of the
+  // other in either order: what sets the two streams apart must then come at the very end of
   // what the stream was given. The key's part in either stream may also be longer than one line
-  // of it.
+  // of it, and the two streams may be printed in either order.
   const cases = [
+    // The key, the lines of the stream whose whole output comes first when the two are joined,
+    // and the lines of the stream that comes second.
     ["\nthe contract run stopped:", ["record of the stopped run written to /tmp/record.json"], ["the contract run stopped: the engine went away"]],
     ["\nthe contract run\nstopped:", ["record of the stopped run written to /tmp/record.json"], ["the contract run", "stopped: not every probe was run"]],
     ["stopped run\nwritten to /tmp/record.json\nthe contract run stopped:", ["record of the stopped run", "written to /tmp/record.json"], ["the contract run stopped: the engine went away"]],
     ["\nwritten to /tmp/record.json\nthe contract run stopped:", ["record of the stopped run", "written to /tmp/record.json"], ["the contract run stopped: the engine went away"]],
+    ["went away\nrecord of the stopped run", ["the contract run stopped: the engine went away"], ["record of the stopped run written to /tmp/record.json"]],
+    ["went away\nrecord of the\nstopped run", ["the contract run stopped: the engine went away"], ["record of the", "stopped run written to /tmp/record.json"]],
   ];
-  for (const [key, outLines, errLines] of cases) {
-    for (const stderrFirst of [false, true]) {
-      const { stdout, stderr } = redactLineWith(key);
-      let out;
-      let err;
-      if (stderrFirst) {
-        err = errLines.map((text) => stderr(text)).join("");
-        out = outLines.map((text) => stdout(text)).join("");
-      } else {
-        out = outLines.map((text) => stdout(text)).join("");
-        err = errLines.map((text) => stderr(text)).join("");
+  for (const [key, firstLines, secondLines] of cases) {
+    // The case is of a key that the two streams' raw output, one whole stream after the other,
+    // does put together: nothing else would be tested by it.
+    const raw = firstLines.concat(secondLines).map((text) => text + "\n").join("");
+    assert.ok(raw.includes(key), "the case does not put the key together: " + JSON.stringify(key));
+    for (const firstIsStdout of [true, false]) {
+      for (const stderrFirst of [false, true]) {
+        const { stdout, stderr } = redactLineWith(key);
+        const outLines = firstIsStdout ? firstLines : secondLines;
+        const errLines = firstIsStdout ? secondLines : firstLines;
+        let out;
+        let err;
+        if (stderrFirst) {
+          err = errLines.map((text) => stderr(text)).join("");
+          out = outLines.map((text) => stdout(text)).join("");
+        } else {
+          out = outLines.map((text) => stdout(text)).join("");
+          err = errLines.map((text) => stderr(text)).join("");
+        }
+        const where = JSON.stringify({ key, firstIsStdout, stderrFirst });
+        assert.ok(outLines.every((text) => out.includes(text)) && errLines.every((text) => err.includes(text)), "the lines the key was to be found between were not printed: " + where);
+        assert.equal(out.includes(key), false, "the key reached standard output: " + where);
+        assert.equal(err.includes(key), false, "the key reached standard error: " + where);
+        assert.equal((out + err).includes(key), false, "the key was put together from standard output followed by standard error: " + where);
+        assert.equal((err + out).includes(key), false, "the key was put together from standard error followed by standard output: " + where);
       }
-      assert.ok(outLines.every((text) => out.includes(text)) && errLines.every((text) => err.includes(text)), "the lines the key was to be found between were not printed: " + JSON.stringify(key));
-      assert.equal(out.includes(key), false, "the key reached standard output: " + JSON.stringify(key));
-      assert.equal(err.includes(key), false, "the key reached standard error: " + JSON.stringify(key));
-      assert.equal((out + err).includes(key), false, "the key was put together from standard output followed by standard error: " + JSON.stringify(key));
-      assert.equal((err + out).includes(key), false, "the key was put together from standard error followed by standard output: " + JSON.stringify(key));
     }
   }
 });
