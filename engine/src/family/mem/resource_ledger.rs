@@ -5125,7 +5125,7 @@ impl ResourceLedger {
                     expert.logical_expert_bytes,
                     input.arbitrator.total_expert_logical_bytes(),
                 );
-                self.write_expert_residency_locked(book, expert);
+                self.write_expert_residency_locked(book, input.expert_owner, expert);
             }
             self.publish_cross_process_best_effort(cp, book);
         });
@@ -6418,9 +6418,22 @@ impl ResourceLedger {
     /// bytes are conserved. Explicitly pinned CUDA host buffers (`host_pinned_*`) are recorded in
     /// `pinned_bytes` independently of OS page-cache mapped weights.
     pub(crate) fn record_expert_residency(&self, input: ExpertResidencyLedgerInput) {
+        self.record_expert_residency_for_owner(None, input);
+    }
+
+    /// Owner-scoped variant of [`Self::record_expert_residency`] that publishes block-granular
+    /// expert weights and staging (device VRAM, pinned host RAM, and pageable host transfer
+    /// staging) under a dedicated [`ResourceOwnerId`] overlay (`ResourceOwnerKind::ExpertPool`)
+    /// so concurrent KV/Honeycomb `StagingBuffers` or `SessionState` overlays on the same
+    /// [`ResourceLedger`] are summed additively and never overwritten.
+    pub(crate) fn record_expert_residency_for_owner(
+        &self,
+        owner: Option<ResourceOwnerId>,
+        input: ExpertResidencyLedgerInput,
+    ) {
         self.with_cross_process_book_lock(|cp, book| {
             let _pub = self.publish_guard(book);
-            self.write_expert_residency_locked(book, input);
+            self.write_expert_residency_locked(book, owner, input);
             self.publish_cross_process_best_effort(cp, book);
         });
     }
@@ -6428,6 +6441,7 @@ impl ResourceLedger {
     fn write_expert_residency_locked(
         &self,
         book: &mut ReservationBook,
+        owner: Option<ResourceOwnerId>,
         input: ExpertResidencyLedgerInput,
     ) {
         let dev = self.canonical_device_domain();
@@ -6443,6 +6457,9 @@ impl ResourceLedger {
             occ.resident_bytes
         };
         let dev_staging = occ.staging_bytes.saturating_add(input.device_staging_bytes);
+        let host_staging = input
+            .host_pinned_staging_bytes
+            .saturating_add(input.host_pageable_staging_bytes);
         let dev_transient = occ
             .temporary_peak_bytes
             .saturating_add(input.transient_migration_bytes);
@@ -6450,12 +6467,18 @@ impl ResourceLedger {
                          domain: PhysicalMemoryDomain,
                          cat: ResourceCategory,
                          mut m: ResourceMetrics| {
-            let prev_peak = book.snapshot_overlays[domain.index()][cat.index()].peak_live_bytes;
+            let prev_peak = match owner {
+                None => book.snapshot_overlays[domain.index()][cat.index()].peak_live_bytes,
+                Some(ow) => book
+                    .owner_overlays
+                    .get(&ow)
+                    .map_or(0, |mat| mat[domain.index()][cat.index()].peak_live_bytes),
+            };
             m.peak_live_bytes = prev_peak.max(m.peak_live_bytes).max(m.live_bytes);
             if input.adopt_preallocated {
-                self.set_adopted_category_locked(book, domain, cat, m);
+                self.set_adopted_category_for_owner_locked(book, owner, domain, cat, m, true);
             } else {
-                self.set_category_locked(book, domain, cat, m);
+                self.set_category_for_owner_locked(book, owner, domain, cat, m);
             }
         };
         if host == dev {
@@ -6483,7 +6506,7 @@ impl ResourceLedger {
                     ..ResourceMetrics::default()
                 },
             );
-            let total_staging = dev_staging.saturating_add(input.host_pinned_staging_bytes);
+            let total_staging = dev_staging.saturating_add(host_staging);
             write_cat(
                 book,
                 dev,
@@ -6547,11 +6570,11 @@ impl ResourceLedger {
                 host,
                 ResourceCategory::StagingBuffers,
                 ResourceMetrics {
-                    logical_bytes: input.host_pinned_staging_bytes,
-                    backed_bytes: input.host_pinned_staging_bytes,
-                    occupied_bytes: input.host_pinned_staging_bytes,
-                    live_bytes: input.host_pinned_staging_bytes,
-                    peak_live_bytes: input.host_pinned_staging_bytes,
+                    logical_bytes: host_staging,
+                    backed_bytes: host_staging,
+                    occupied_bytes: host_staging,
+                    live_bytes: host_staging,
+                    peak_live_bytes: host_staging,
                     pinned_bytes: input.host_pinned_staging_bytes,
                     ..ResourceMetrics::default()
                 },
@@ -6644,6 +6667,7 @@ pub(crate) struct ExpertResidencyLedgerInput {
     pub(crate) device_staging_bytes: u64,
     pub(crate) host_pinned_expert_bytes: u64,
     pub(crate) host_pinned_staging_bytes: u64,
+    pub(crate) host_pageable_staging_bytes: u64,
     pub(crate) transient_migration_bytes: u64,
     pub(crate) adopt_preallocated: bool,
 }
@@ -6685,6 +6709,7 @@ impl ResourceLedger {
                 device_staging_bytes,
                 host_pinned_expert_bytes,
                 host_pinned_staging_bytes,
+                host_pageable_staging_bytes: 0,
                 transient_migration_bytes: 0,
                 adopt_preallocated,
             });
@@ -6757,6 +6782,7 @@ impl ResourceLedger {
             device_staging_bytes: 0,
             host_pinned_expert_bytes,
             host_pinned_staging_bytes,
+            host_pageable_staging_bytes: 0,
             transient_migration_bytes: 0,
             adopt_preallocated: true,
         });
@@ -6781,9 +6807,22 @@ pub(crate) struct PressureHeadroomSnapshot {
 #[derive(Default)]
 pub(crate) struct ExpertLedgerBinding {
     ledger: Option<Arc<ResourceLedger>>,
+    owner: Option<ResourceOwnerId>,
     logical_expert_bytes: u64,
     host_pinned_expert_bytes: u64,
     host_pinned_staging_bytes: u64,
+    /// Authoritative pageable host staging commitment for this binding. `sync_input` updates it
+    /// monotonically (`fetch_max`) so stale caller snapshots passing `0` (such as
+    /// `input_for_bank_tier`) never erase a previously committed pageable staging allocation.
+    host_pageable_staging_bytes: AtomicU64,
+}
+
+impl Drop for ExpertLedgerBinding {
+    fn drop(&mut self) {
+        if let (Some(ledger), Some(owner)) = (self.ledger.as_ref(), self.owner.take()) {
+            ledger.remove_owner_overlay(owner);
+        }
+    }
 }
 
 impl ExpertLedgerBinding {
@@ -6822,10 +6861,21 @@ impl ExpertLedgerBinding {
             .ledger
             .as_ref()
             .is_some_and(|cur| Arc::ptr_eq(cur, ledger));
+        if !same_ledger {
+            if let (Some(prev), Some(prev_owner)) = (self.ledger.as_ref(), self.owner.take()) {
+                prev.remove_owner_overlay(prev_owner);
+            }
+            self.owner =
+                Some(ledger.register_owner(ResourceOwnerKind::ExpertPool, "expert_ledger_binding"));
+        } else if self.owner.is_none() {
+            self.owner =
+                Some(ledger.register_owner(ResourceOwnerKind::ExpertPool, "expert_ledger_binding"));
+        }
         self.ledger = Some(Arc::clone(ledger));
         self.logical_expert_bytes = logical_expert_bytes.max(occupancy.resident_bytes);
         self.host_pinned_expert_bytes = host_pinned_expert_bytes;
         self.host_pinned_staging_bytes = host_pinned_staging_bytes;
+        self.host_pageable_staging_bytes.store(0, Ordering::Release);
         self.sync_with_host_pinned(
             occupancy,
             device_staging_bytes,
@@ -6840,25 +6890,52 @@ impl ExpertLedgerBinding {
         ledger: &Arc<ResourceLedger>,
         input: ExpertResidencyLedgerInput,
     ) {
-        self.bind_with_host_pinned(
-            ledger,
-            input.logical_expert_bytes,
-            input.device_staging_bytes,
-            input.host_pinned_expert_bytes,
-            input.host_pinned_staging_bytes,
-            input.occupancy,
-            input.adopt_preallocated,
-        );
+        let same_ledger = self
+            .ledger
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, ledger));
+        if !same_ledger {
+            if let (Some(prev), Some(prev_owner)) = (self.ledger.as_ref(), self.owner.take()) {
+                prev.remove_owner_overlay(prev_owner);
+            }
+            self.owner =
+                Some(ledger.register_owner(ResourceOwnerKind::ExpertPool, "expert_ledger_binding"));
+        } else if self.owner.is_none() {
+            self.owner =
+                Some(ledger.register_owner(ResourceOwnerKind::ExpertPool, "expert_ledger_binding"));
+        }
+        self.ledger = Some(Arc::clone(ledger));
+        self.logical_expert_bytes = input
+            .logical_expert_bytes
+            .max(input.occupancy.resident_bytes);
+        self.host_pinned_expert_bytes = input.host_pinned_expert_bytes;
+        self.host_pinned_staging_bytes = input.host_pinned_staging_bytes;
+        self.host_pageable_staging_bytes
+            .store(input.host_pageable_staging_bytes, Ordering::Release);
+        self.sync_input(ExpertResidencyLedgerInput {
+            adopt_preallocated: input.adopt_preallocated && !same_ledger,
+            ..input
+        });
     }
 
     pub(crate) fn sync_input(&self, input: ExpertResidencyLedgerInput) {
-        self.sync_with_host_pinned(
-            input.occupancy,
-            input.device_staging_bytes,
-            input.host_pinned_expert_bytes,
-            input.host_pinned_staging_bytes,
-            input.adopt_preallocated,
-        );
+        let authoritative_pageable = self
+            .host_pageable_staging_bytes
+            .fetch_max(input.host_pageable_staging_bytes, Ordering::AcqRel)
+            .max(input.host_pageable_staging_bytes);
+        if let Some(ledger) = self.ledger.as_ref() {
+            ledger.record_expert_residency_for_owner(
+                self.owner,
+                ExpertResidencyLedgerInput {
+                    logical_expert_bytes: self
+                        .logical_expert_bytes
+                        .max(input.logical_expert_bytes)
+                        .max(input.occupancy.resident_bytes),
+                    host_pageable_staging_bytes: authoritative_pageable,
+                    ..input
+                },
+            );
+        }
     }
 
     pub(crate) fn input_for_bank_tier(
@@ -6879,6 +6956,7 @@ impl ExpertLedgerBinding {
             device_staging_bytes: device_staging,
             host_pinned_expert_bytes: host_pinned_expert,
             host_pinned_staging_bytes: host_pinned_staging,
+            host_pageable_staging_bytes: 0,
             transient_migration_bytes: 0,
             adopt_preallocated: false,
         }
@@ -6922,15 +7000,23 @@ impl ExpertLedgerBinding {
         host_pinned_staging_bytes: u64,
         adopt_preallocated: bool,
     ) {
-        ResourceLedger::sync_expert_residency_opt(
-            self.ledger.as_ref(),
-            occupancy,
-            self.logical_expert_bytes.max(occupancy.resident_bytes),
-            device_staging_bytes,
-            host_pinned_expert_bytes,
-            host_pinned_staging_bytes,
-            adopt_preallocated,
-        );
+        if let Some(ledger) = self.ledger.as_ref() {
+            ledger.record_expert_residency_for_owner(
+                self.owner,
+                ExpertResidencyLedgerInput {
+                    logical_expert_bytes: self.logical_expert_bytes.max(occupancy.resident_bytes),
+                    occupancy,
+                    device_staging_bytes,
+                    host_pinned_expert_bytes,
+                    host_pinned_staging_bytes,
+                    host_pageable_staging_bytes: self
+                        .host_pageable_staging_bytes
+                        .load(Ordering::Acquire),
+                    transient_migration_bytes: 0,
+                    adopt_preallocated,
+                },
+            );
+        }
     }
 
     pub(crate) fn bind_tables<'a>(
@@ -7106,6 +7192,10 @@ pub(crate) struct CoordinatedExpertKvLedgerInput<'a> {
     /// Actual routed-expert residency owned by the shared expert store, when present. `None`
     /// leaves expert metrics absent rather than publishing a synthetic zero or budget figure.
     pub(crate) expert: Option<ExpertResidencyLedgerInput>,
+    /// Owner overlay under which [`CompactedExpertStore`] tracks its `ExpertWeights` /
+    /// `StagingBuffers`, preventing double-counting between `sync_resource_ledger` and coordinated
+    /// pooled-KV publication.
+    pub(crate) expert_owner: Option<ResourceOwnerId>,
 }
 
 /// Authoritative backing geometry and block/cell occupancy summary for [`ResourceLedger::record_pooled_kv`].
@@ -8026,9 +8116,11 @@ mod tests {
                 device_staging_bytes: 0,
                 host_pinned_expert_bytes: 256 * MIB,
                 host_pinned_staging_bytes: 16 * MIB,
+                host_pageable_staging_bytes: 0,
                 transient_migration_bytes: 0,
                 adopt_preallocated: false,
             }),
+            expert_owner: None,
         });
         let snap = ledger.snapshot();
         let kv = snap.category(
@@ -8161,9 +8253,11 @@ mod tests {
                 device_staging_bytes: 0,
                 host_pinned_expert_bytes: 256 * MIB,
                 host_pinned_staging_bytes: 16 * MIB,
+                host_pageable_staging_bytes: 0,
                 transient_migration_bytes: 0,
                 adopt_preallocated: false,
             }),
+            expert_owner: None,
         });
         let snap = ledger.snapshot();
         assert_eq!(
@@ -9932,6 +10026,7 @@ mod tests {
             device_staging_bytes: 64 << 20,
             host_pinned_expert_bytes: 4 * GIB,
             host_pinned_staging_bytes: 128 << 20,
+            host_pageable_staging_bytes: 0,
             transient_migration_bytes: 0,
             adopt_preallocated: true,
         });
@@ -9995,6 +10090,7 @@ mod tests {
             device_staging_bytes: 0,
             host_pinned_expert_bytes: 2 * GIB,
             host_pinned_staging_bytes: 64 << 20,
+            host_pageable_staging_bytes: 0,
             transient_migration_bytes: 0,
             adopt_preallocated: false,
         });
@@ -10019,6 +10115,238 @@ mod tests {
         assert_eq!(
             snap.effective_physical.committed_physical_bytes(),
             unified.committed_physical_bytes()
+        );
+    }
+
+    #[test]
+    fn owner_scoped_expert_and_kv_staging_sum_additively_and_prevent_overcommit_discrete() {
+        // 24 GiB VRAM + 32 GiB Host RAM + 16 GiB Local NVMe (representative RTX 3090 workstation).
+        let ledger = Arc::new(ResourceLedger::discrete(24 * GIB, 32 * GIB));
+        let kv_owner = ledger.register_owner(ResourceOwnerKind::SessionPark, "honeycomb-kv");
+        let exp_owner = ledger.register_owner(ResourceOwnerKind::ExpertPool, "expert-store");
+
+        // 1. Active KV commits 8 GiB VRAM + 256 MiB VRAM staging + 1 GiB Host RAM staging.
+        let kv_vram = ledger
+            .try_reserve(
+                kv_owner,
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv,
+                8 * GIB,
+            )
+            .expect("admit 8 GiB active KV VRAM")
+            .commit();
+        let kv_vram_stage = ledger
+            .try_reserve(
+                kv_owner,
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::StagingBuffers,
+                256 * MIB,
+            )
+            .expect("admit 256 MiB KV VRAM staging")
+            .commit();
+        let kv_host_stage = ledger
+            .try_reserve(
+                kv_owner,
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::StagingBuffers,
+                GIB,
+            )
+            .expect("admit 1 GiB KV host staging")
+            .commit();
+        // Record 12 GiB Local NVMe KV + Honeycomb usage inside the 16 GiB NVMe quota.
+        ledger.record_local_nvme_budget(LocalNvmeBudgetInput {
+            total_quota_bytes: 16 * GIB,
+            kv_disk_quota_bytes: 8 * GIB,
+            kv_disk_used_bytes: 6 * GIB,
+            kv_disk_committed_bytes: 6 * GIB,
+            honeycomb_quota_bytes: 8 * GIB,
+            honeycomb_used_bytes: 6 * GIB,
+            honeycomb_committed_bytes: 6 * GIB,
+            honeycomb_physical_bytes: Some(6 * GIB),
+            ..Default::default()
+        });
+
+        // 2. Concurrent ExpertPool publishes 14 GiB VRAM experts + 128 MiB VRAM staging
+        //    + 2 GiB pinned host experts + 64 MiB pinned staging + 192 MiB pageable transfer_host_buf.
+        let occ = crate::expert_tier::LayerOccupancySnapshot {
+            resident_bytes: 14 * GIB,
+            staging_bytes: 128 * MIB,
+            reclaimable_bytes: 10 * GIB,
+            resident_blocks: 256,
+            staging_blocks: 2,
+            ..crate::expert_tier::LayerOccupancySnapshot::default()
+        };
+        ledger.record_expert_residency_for_owner(
+            Some(exp_owner),
+            ExpertResidencyLedgerInput {
+                logical_expert_bytes: 20 * GIB,
+                occupancy: occ,
+                device_staging_bytes: 0,
+                host_pinned_expert_bytes: 2 * GIB,
+                host_pinned_staging_bytes: 64 * MIB,
+                host_pageable_staging_bytes: 192 * MIB,
+                transient_migration_bytes: 0,
+                adopt_preallocated: false,
+            },
+        );
+
+        // Both StagingBuffers overlays must add without clobbering across VRAM and Host RAM.
+        let snap = ledger.snapshot();
+        assert_eq!(
+            snap.category(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::StagingBuffers
+            )
+            .backed_bytes,
+            (256 + 128) * MIB,
+            "KV and ExpertPool VRAM staging must sum additively"
+        );
+        let host_stage = snap.category(
+            PhysicalMemoryDomain::HostRam,
+            ResourceCategory::StagingBuffers,
+        );
+        assert_eq!(
+            host_stage.backed_bytes,
+            GIB + (64 + 192) * MIB,
+            "KV staging + ExpertPool pinned + pageable transfer_host_buf must sum additively"
+        );
+        assert_eq!(
+            host_stage.pinned_bytes,
+            64 * MIB,
+            "pageable transfer_host_buf must not inflate pinned_bytes"
+        );
+
+        // 3. Overcommit refusal: VRAM has 24 GiB - (8 + 14) GiB - 384 MiB = 1664 MiB left.
+        //    A 2 GiB KV expansion must be refused while ExpertPool holds its residency.
+        let vram_over = ledger.try_reserve(
+            kv_owner,
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+            2 * GIB,
+        );
+        assert!(
+            vram_over.is_err(),
+            "combined expert + KV + staging must refuse VRAM overcommit"
+        );
+        // Host RAM has 32 GiB - (1 GiB + 2 GiB + 256 MiB) = 28.75 GiB left -> 30 GiB refused.
+        let host_over = ledger.try_reserve(
+            kv_owner,
+            PhysicalMemoryDomain::HostRam,
+            ResourceCategory::SessionState,
+            30 * GIB,
+        );
+        assert!(
+            host_over.is_err(),
+            "combined expert + KV host staging must refuse Host RAM overcommit"
+        );
+        // Local NVMe has 16 GiB - 12 GiB = 4 GiB left -> 5 GiB refused.
+        let nvme_over = ledger.try_reserve(
+            kv_owner,
+            PhysicalMemoryDomain::LocalNvme,
+            ResourceCategory::SessionState,
+            5 * GIB,
+        );
+        assert!(
+            nvme_over.is_err(),
+            "shared Local NVMe budget must refuse overcommit"
+        );
+
+        // 4. Releasing ExpertPool overlay restores exact VRAM/RAM headroom while preserving KV.
+        ledger.remove_owner_overlay(exp_owner);
+        let after = ledger.snapshot();
+        assert_eq!(
+            after
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::StagingBuffers
+                )
+                .backed_bytes,
+            256 * MIB,
+            "removing ExpertPool overlay must preserve KV VRAM staging intact"
+        );
+        assert_eq!(
+            after
+                .category(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::StagingBuffers
+                )
+                .backed_bytes,
+            GIB,
+            "removing ExpertPool overlay must preserve KV Host RAM staging intact"
+        );
+        // Now the 2 GiB KV expansion succeeds cleanly.
+        let admitted = ledger
+            .try_reserve(
+                kv_owner,
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv,
+                2 * GIB,
+            )
+            .expect("2 GiB KV expansion succeeds after ExpertPool release");
+        drop(admitted);
+        drop(kv_host_stage);
+        drop(kv_vram_stage);
+        drop(kv_vram);
+    }
+
+    #[test]
+    fn expert_ledger_binding_and_kv_staging_coexist_on_unified_topology_without_double_count() {
+        let ledger = Arc::new(ResourceLedger::unified(32 * GIB, Some(24 * GIB)));
+        let kv_owner = ledger.register_owner(ResourceOwnerKind::SessionPark, "unified-kv");
+        let kv_stage = ledger
+            .try_reserve(
+                kv_owner,
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::StagingBuffers,
+                512 * MIB,
+            )
+            .expect("admit unified KV staging")
+            .commit();
+
+        {
+            let mut binding = ExpertLedgerBinding::default();
+            let occ = crate::expert_tier::LayerOccupancySnapshot {
+                resident_bytes: 8 * GIB,
+                staging_bytes: 64 * MIB,
+                reclaimable_bytes: 4 * GIB,
+                resident_blocks: 128,
+                ..crate::expert_tier::LayerOccupancySnapshot::default()
+            };
+            binding.bind_with_host_pinned(&ledger, 12 * GIB, 0, 2 * GIB, 64 * MIB, occ, false);
+
+            let snap = ledger.snapshot();
+            let unified = snap.domain(PhysicalMemoryDomain::UnifiedMemory);
+            // 512 MiB KV staging + 8 GiB resident experts + 2 GiB pinned experts + 128 MiB expert staging.
+            assert_eq!(
+                unified.committed_physical_bytes(),
+                (10 * GIB) + (640 * MIB),
+                "unified KV + ExpertLedgerBinding must sum additively once without double-counting"
+            );
+            assert_eq!(
+                snap.category(
+                    PhysicalMemoryDomain::UnifiedMemory,
+                    ResourceCategory::StagingBuffers
+                )
+                .backed_bytes,
+                640 * MIB
+            );
+        }
+
+        // Dropping ExpertLedgerBinding removes only its ExpertPool owner overlay, leaving KV intact.
+        let after = ledger.snapshot();
+        assert_eq!(
+            after
+                .domain(PhysicalMemoryDomain::UnifiedMemory)
+                .committed_physical_bytes(),
+            512 * MIB
+        );
+        drop(kv_stage);
+        assert_eq!(
+            ledger
+                .snapshot()
+                .domain(PhysicalMemoryDomain::UnifiedMemory)
+                .committed_physical_bytes(),
+            0
         );
     }
 
@@ -11502,5 +11830,136 @@ mod tests {
         let clamped = ledger.snapshot().category(dev, ResourceCategory::GlobalKv);
         assert_eq!(clamped.live_bytes, 512 * MIB, "live is clamped to occupied");
         hooks.release_physical(physical);
+    }
+
+    #[test]
+    fn expert_ledger_binding_input_preserves_pageable_staging_and_exact_buf_growth() {
+        use crate::family::mem::host::HostFacts;
+
+        let ledger = Arc::new(ResourceLedger::discrete(24 * GIB, 32 * GIB));
+        let kv_owner = ledger.register_owner(ResourceOwnerKind::ProgressiveKv, "kv_peer_staging");
+        let kv_stage_res = ledger
+            .try_reserve(
+                kv_owner,
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::StagingBuffers,
+                32 * MIB,
+            )
+            .expect("concurrent KV staging reserve");
+        let mut binding = ExpertLedgerBinding::default();
+        let mut staging_buf: Vec<u8> = vec![0u8; 1_000_000];
+
+        let meminfo = "MemTotal: 67108864 kB\nMemAvailable: 33554432 kB\n";
+        // Covers net increase (100_000 B) but NOT transient reallocation peak (1_100_000 B).
+        let net_only = HostFacts::from_meminfo(
+            "test",
+            meminfo,
+            Some(crate::family::mem::HOST_MARGIN_BYTES + 512 * 1024),
+        )
+        .expect("net-only facts");
+        // Covers full transient reallocation peak (1_100_000 B).
+        let peak_ample = HostFacts::from_meminfo(
+            "test",
+            meminfo,
+            Some(crate::family::mem::HOST_MARGIN_BYTES + 1_200_000),
+        )
+        .expect("peak-ample facts");
+
+        let make_input = |pageable: u64, adopt: bool| ExpertResidencyLedgerInput {
+            logical_expert_bytes: 2 * GIB,
+            occupancy: crate::expert_tier::LayerOccupancySnapshot {
+                resident_bytes: GIB,
+                resident_blocks: 8,
+                ..Default::default()
+            },
+            device_staging_bytes: 0,
+            host_pinned_expert_bytes: 0,
+            host_pinned_staging_bytes: 64 * MIB,
+            host_pageable_staging_bytes: pageable,
+            transient_migration_bytes: 0,
+            adopt_preallocated: adopt,
+        };
+
+        binding.bind_input(&ledger, make_input(staging_buf.capacity() as u64, true));
+        let initial_stage = ledger.snapshot().category(
+            PhysicalMemoryDomain::HostRam,
+            ResourceCategory::StagingBuffers,
+        );
+        assert_eq!(initial_stage.backed_bytes, 64 * MIB + 1_000_000);
+        assert_eq!(initial_stage.pinned_bytes, 64 * MIB);
+        assert_eq!(initial_stage.outstanding_credits, 32 * MIB);
+
+        // Stale caller snapshot reporting 0 (e.g. `input_for_bank_tier`) must NOT overwrite the
+        // binding's authoritative 1_000_000 B pageable staging commitment.
+        binding.sync_input(make_input(0, false));
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::StagingBuffers
+                )
+                .backed_bytes,
+            64 * MIB + 1_000_000
+        );
+
+        // Refused transient-peak growth leaves buffer capacity and ledger commitment unchanged.
+        assert!(
+            net_only
+                .admit_and_resize_exact_buf(&mut staging_buf, 1_100_000, "test binding growth")
+                .is_err()
+        );
+        assert_eq!(staging_buf.capacity(), 1_000_000);
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::StagingBuffers
+                )
+                .backed_bytes,
+            64 * MIB + 1_000_000
+        );
+
+        // Admitted transient-peak growth succeeds, updates the binding monotonically, and stays
+        // retained across subsequent stale-0 syncs.
+        assert!(
+            peak_ample
+                .admit_and_resize_exact_buf(&mut staging_buf, 1_100_000, "test binding growth")
+                .expect("admitted transient-peak growth")
+        );
+        let new_cap = staging_buf.capacity() as u64;
+        assert!(new_cap >= 1_100_000 && new_cap <= peak_ample.payload_spare());
+        binding.sync_input(make_input(new_cap, false));
+        binding.sync_input(make_input(0, false));
+        let grown_stage = ledger.snapshot().category(
+            PhysicalMemoryDomain::HostRam,
+            ResourceCategory::StagingBuffers,
+        );
+        assert_eq!(grown_stage.backed_bytes, 64 * MIB + new_cap);
+        assert_eq!(grown_stage.pinned_bytes, 64 * MIB);
+        assert_eq!(grown_stage.outstanding_credits, 32 * MIB);
+
+        // Dropping the binding removes only its expert overlay while preserving concurrent KV
+        // staging reservations intact.
+        drop(binding);
+        let after_drop = ledger.snapshot().category(
+            PhysicalMemoryDomain::HostRam,
+            ResourceCategory::StagingBuffers,
+        );
+        assert_eq!(after_drop.backed_bytes, 0);
+        assert_eq!(after_drop.pinned_bytes, 0);
+        assert_eq!(after_drop.outstanding_credits, 32 * MIB);
+        drop(kv_stage_res);
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::StagingBuffers
+                )
+                .outstanding_credits,
+            0
+        );
     }
 }

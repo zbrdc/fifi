@@ -381,6 +381,150 @@ impl HostFacts {
         self.admit_within(required, what, self.payload_spare_unreserved())
     }
 
+    /// Checks whether `required` bytes fit within the current payload headroom under the
+    /// `HostLedger` admission lock without permanently recording an unwithdrawable load promise.
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        allow(
+            dead_code,
+            reason = "used by transactional host staging buffer transitions and tests"
+        )
+    )]
+    pub(crate) fn check_payload_headroom(&self, required: u64, what: &str) -> Result<(), EngError> {
+        self.check_within(required, what, self.payload_spare_unreserved())
+    }
+
+    /// Transactional, fail-closed host staging buffer growth:
+    ///
+    /// 1. Admits the **transient reallocation peak** (`needed` bytes for the new backing while the
+    ///    previous backing remains live) against [`Self::check_payload_headroom`] and publishes a
+    ///    reversible `HostLedger` stage entry for the transition window.
+    /// 2. Allocates the replacement backing via [`Vec::try_reserve_exact`] without mutating `buf`
+    ///    in place so any allocation failure leaves `buf` intact and rolls back the staged
+    ///    commitment unconditionally.
+    /// 3. Verifies the allocator's actual returned capacity (`replacement.capacity()`): any
+    ///    allocator rounding above `needed` must also pass [`Self::check_payload_headroom`] before
+    ///    the new backing is retained, failing closed otherwise.
+    /// 4. Copies the live prefix, swaps `*buf = replacement` (freeing the previous backing), and
+    ///    settles/withdraws the transient `HostLedger` stage commitment.
+    ///
+    /// Returns `Ok(true)` when backing capacity grew, or `Ok(false)` when existing capacity
+    /// already sufficed.
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        allow(
+            dead_code,
+            reason = "used by CUDA compacted expert staging and host tests"
+        )
+    )]
+    pub(crate) fn admit_and_resize_exact_buf(
+        &self,
+        buf: &mut Vec<u8>,
+        needed: usize,
+        what: &str,
+    ) -> Result<bool, EngError> {
+        self.admit_and_resize_exact_buf_with_alloc(buf, needed, what, |cap| {
+            let mut replacement = Vec::new();
+            replacement.try_reserve_exact(cap).map_err(|err| {
+                EngError::MemoryPlan(format!(
+                    "{what}: cannot reserve {cap} B exact host staging buffer: {err}"
+                ))
+            })?;
+            Ok(replacement)
+        })
+    }
+
+    /// Testable core of [`Self::admit_and_resize_exact_buf`] parameterized by the backing
+    /// allocator so allocation failures and allocator over-allocation can be verified
+    /// deterministically.
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        allow(
+            dead_code,
+            reason = "used by admit_and_resize_exact_buf and deterministic rollback tests"
+        )
+    )]
+    pub(crate) fn admit_and_resize_exact_buf_with_alloc<F>(
+        &self,
+        buf: &mut Vec<u8>,
+        needed: usize,
+        what: &str,
+        alloc: F,
+    ) -> Result<bool, EngError>
+    where
+        F: FnOnce(usize) -> Result<Vec<u8>, EngError>,
+    {
+        self.admit_and_resize_exact_buf_with_hooks(buf, needed, what, alloc, |_| Ok(()))
+    }
+
+    /// Transactional core with both a backing allocator hook and a pre-swap capacity admission
+    /// hook (`on_actual_cap`, called AFTER allocation and BEFORE `*buf = replacement`). If
+    /// `on_actual_cap` refuses (for example when `ResourceLedger` rejects allocator rounding above
+    /// `needed`), `replacement` is dropped and `buf` remains untouched.
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        allow(
+            dead_code,
+            reason = "used by CompactedExpertStore ResourceLedger-coordinated staging and tests"
+        )
+    )]
+    pub(crate) fn admit_and_resize_exact_buf_with_hooks<F, G>(
+        &self,
+        buf: &mut Vec<u8>,
+        needed: usize,
+        what: &str,
+        alloc: F,
+        mut on_actual_cap: G,
+    ) -> Result<bool, EngError>
+    where
+        F: FnOnce(usize) -> Result<Vec<u8>, EngError>,
+        G: FnMut(u64) -> Result<(), EngError>,
+    {
+        if needed <= buf.capacity() {
+            if buf.len() < needed {
+                buf.resize(needed, 0);
+            }
+            return Ok(false);
+        }
+        let peak_bytes = needed as u64;
+        self.check_payload_headroom(peak_bytes, what)?;
+        let stage = StagedHostTransition::enter(what, peak_bytes);
+        // Re-check after publishing the stage entry so a concurrent process cannot race past.
+        self.check_payload_headroom(peak_bytes, what)?;
+
+        let mut replacement = alloc(needed)?;
+        let actual_cap = replacement.capacity() as u64;
+        if actual_cap < peak_bytes {
+            return Err(EngError::MemoryPlan(format!(
+                "{what}: allocated host staging capacity {actual_cap} B is below requested {peak_bytes} B"
+            )));
+        }
+        if actual_cap > peak_bytes {
+            // Allocator rounded up beyond the admitted peak: admit the true capacity before
+            // retaining it, or fail closed and drop `replacement` + roll back `stage`.
+            self.check_payload_headroom(actual_cap, what)?;
+            stage.update(actual_cap);
+            self.check_payload_headroom(actual_cap, what)?;
+        }
+        on_actual_cap(actual_cap)?;
+
+        let live_len = buf.len();
+        replacement.clear();
+        replacement.extend_from_slice(&buf[..live_len]);
+        replacement.resize(needed, 0);
+        // Verify `resize` did not trigger an unexpected reallocation beyond admitted capacity.
+        let post_cap = replacement.capacity() as u64;
+        if post_cap > actual_cap {
+            self.check_payload_headroom(post_cap, what)?;
+            on_actual_cap(post_cap)?;
+        }
+        // Swap installs the admitted replacement and immediately drops the old backing; `stage`
+        // settles/unstages the transient peak on drop right afterward.
+        *buf = replacement;
+        drop(stage);
+        Ok(true)
+    }
+
     /// The admission check for bytes that already include the process's own terms (a plan that
     /// charges its heap, margin and staging itself, as the Flash-Next host plan does): they must
     /// fit [`HostFacts::spare`]. A caller that charges only a payload uses
@@ -391,6 +535,49 @@ impl HostFacts {
     )]
     pub(crate) fn admit_process_bytes(&self, required: u64, what: &str) -> Result<(), EngError> {
         self.admit_within(required, what, self.spare_unreserved())
+    }
+
+    fn check_within(
+        &self,
+        required: u64,
+        what: &str,
+        spare_unreserved: u64,
+    ) -> Result<(), EngError> {
+        super::host_ledger::HostLedger::try_admission(|| {
+            self.verify_headroom_locked(required, what, spare_unreserved)
+        })
+    }
+
+    fn verify_headroom_locked(
+        &self,
+        required: u64,
+        what: &str,
+        spare_unreserved: u64,
+    ) -> Result<(), EngError> {
+        let promised_others = self
+            .others_promised
+            .max(super::host_ledger::HostLedger::try_others_promised_bytes()?);
+        #[cfg(test)]
+        let materialized = super::host_ledger::HostLedger::own_materialized_bytes();
+        #[cfg(not(test))]
+        let materialized = 0;
+        let spare = spare_unreserved
+            .saturating_add(materialized)
+            .saturating_sub(promised_others);
+        let available = self.budget();
+        if spare == 0 || required > spare {
+            let promised = promised_others.min(available.saturating_sub(spare));
+            let and_promised = if promised == 0 {
+                String::new()
+            } else {
+                format!(" and {promised} bytes promised to other loading engines")
+            };
+            return Err(EngError::MemoryPlan(format!(
+                "{what} needs {required} bytes plus {} bytes for the OS floor{and_promised}. Available host/cgroup budget: {available} bytes.",
+                available.saturating_sub(spare) - promised
+            )));
+        }
+        Ok(())
     }
 
     /// The one admission check, under the ledger lock: the other processes' promises are read
@@ -406,32 +593,50 @@ impl HostFacts {
         spare_unreserved: u64,
     ) -> Result<(), EngError> {
         super::host_ledger::HostLedger::try_admission(|| {
-            let promised_others = self
-                .others_promised
-                .max(super::host_ledger::HostLedger::try_others_promised_bytes()?);
-            #[cfg(test)]
-            let materialized = super::host_ledger::HostLedger::own_materialized_bytes();
-            #[cfg(not(test))]
-            let materialized = 0;
-            let spare = spare_unreserved
-                .saturating_add(materialized)
-                .saturating_sub(promised_others);
-            let available = self.budget();
-            if spare == 0 || required > spare {
-                let promised = promised_others.min(available.saturating_sub(spare));
-                let and_promised = if promised == 0 {
-                    String::new()
-                } else {
-                    format!(" and {promised} bytes promised to other loading engines")
-                };
-                return Err(EngError::MemoryPlan(format!(
-                    "{what} needs {required} bytes plus {} bytes for the OS floor{and_promised}. Available host/cgroup budget: {available} bytes.",
-                    available.saturating_sub(spare) - promised
-                )));
-            }
+            self.verify_headroom_locked(required, what, spare_unreserved)?;
             super::host_ledger::HostLedger::try_record(required, what)?;
             Ok(())
         })
+    }
+}
+
+/// RAII reversible `HostLedger` stage reservation for transient host buffer reallocations.
+/// Unstages unconditionally on error, unwind, or successful swap settlement.
+#[cfg_attr(
+    not(any(test, feature = "native-cuda")),
+    allow(dead_code, reason = "used by transactional host buffer growth")
+)]
+struct StagedHostTransition {
+    key: String,
+    active: bool,
+}
+
+#[cfg_attr(
+    not(any(test, feature = "native-cuda")),
+    allow(dead_code, reason = "used by transactional host buffer growth")
+)]
+impl StagedHostTransition {
+    fn enter(what: &str, bytes: u64) -> Self {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let key = format!("host-staging-transition-{what}-{seq}");
+        let active = super::host_ledger::HostLedger::try_stage(&key, bytes);
+        Self { key, active }
+    }
+
+    fn update(&self, bytes: u64) {
+        if self.active {
+            let _ = super::host_ledger::HostLedger::try_stage(&self.key, bytes);
+        }
+    }
+}
+
+impl Drop for StagedHostTransition {
+    fn drop(&mut self) {
+        if self.active {
+            super::host_ledger::HostLedger::unstage(&self.key);
+            self.active = false;
+        }
     }
 }
 
@@ -2139,5 +2344,84 @@ mod tests {
         next.finish();
         assert!(!stale.exists(), "the next reader removed the stale promise");
         assert!(promise_files(runtime.path()).is_empty());
+    }
+
+    #[test]
+    fn admit_and_resize_exact_buf_enforces_transient_peak_actual_capacity_and_rollback() {
+        let mut buf: Vec<u8> = vec![0xA5u8; 1_000_000];
+        let orig_cap = buf.capacity();
+        assert_eq!(orig_cap, 1_000_000);
+
+        let meminfo = "MemTotal: 67108864 kB\nMemAvailable: 33554432 kB\n";
+
+        // 1. Transient-peak refusal: headroom covers `N - C` (100_000 B) and even 512 KiB, but is
+        // below the transient reallocation peak `N` (1_100_000 B). Must fail closed without
+        // mutating `buf`.
+        let net_only = HostFacts::from_meminfo(
+            "test",
+            meminfo,
+            Some(crate::family::mem::HOST_MARGIN_BYTES + 512 * 1024),
+        )
+        .expect("net-only facts");
+        assert!(net_only.payload_spare() >= 100_000 && net_only.payload_spare() < 1_100_000);
+        let err = net_only
+            .admit_and_resize_exact_buf(&mut buf, 1_100_000, "test exact staging")
+            .expect_err("headroom below transient peak N must fail closed");
+        assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+        assert_eq!(buf.len(), 1_000_000);
+        assert_eq!(buf.capacity(), orig_cap);
+        assert_eq!(buf[0], 0xA5);
+
+        // 2. Allocator over-allocation refusal: headroom covers `N` (1_100_000 B), but an
+        // allocator returning `N + 512 KiB` exceeds headroom and must fail closed without
+        // replacing `buf`.
+        let peak_only = HostFacts::from_meminfo(
+            "test",
+            meminfo,
+            Some(crate::family::mem::HOST_MARGIN_BYTES + 1_200_000),
+        )
+        .expect("peak-only facts");
+        assert!(peak_only.payload_spare() >= 1_100_000 && peak_only.payload_spare() < 1_500_000);
+        let over_err = peak_only
+            .admit_and_resize_exact_buf_with_alloc(&mut buf, 1_100_000, "test over-alloc", |req| {
+                Ok(Vec::with_capacity(req + 512 * 1024))
+            })
+            .expect_err("unadmitted allocator over-allocation must fail closed");
+        assert!(matches!(over_err, EngError::MemoryPlan(_)));
+        assert_eq!(buf.len(), 1_000_000);
+        assert_eq!(buf.capacity(), orig_cap);
+
+        // 3. Forced allocation failure + rollback: failed reservation leaves `buf` intact and
+        // withdraws transient commitments so a subsequent permitted growth succeeds.
+        let alloc_err = peak_only
+            .admit_and_resize_exact_buf_with_alloc(
+                &mut buf,
+                1_100_000,
+                "test alloc failure",
+                |_req| Err(EngError::MemoryPlan("injected OOM".into())),
+            )
+            .expect_err("injected allocation failure must propagate");
+        assert!(matches!(alloc_err, EngError::MemoryPlan(_)));
+        assert_eq!(buf.len(), 1_000_000);
+        assert_eq!(buf.capacity(), orig_cap);
+
+        // 4. Permitted transient-peak growth succeeds, preserves prefix bytes, verifies actual
+        // capacity <= admitted headroom, and avoids amortized doubling.
+        let grew = peak_only
+            .admit_and_resize_exact_buf(&mut buf, 1_100_000, "test exact staging")
+            .expect("growth within transient-peak headroom must succeed");
+        assert!(grew);
+        assert_eq!(buf.len(), 1_100_000);
+        assert!(buf.capacity() >= 1_100_000);
+        assert!((buf.capacity() as u64) <= peak_only.payload_spare());
+        assert_eq!(buf[0], 0xA5);
+        assert_eq!(buf[999_999], 0xA5);
+        assert_eq!(buf[1_000_000], 0);
+
+        // 5. Subsequent non-growing request within capacity returns Ok(false).
+        let grew_again = net_only
+            .admit_and_resize_exact_buf(&mut buf, 1_100_000, "test exact staging")
+            .expect("already-sized buffer needs zero growth admission");
+        assert!(!grew_again);
     }
 }

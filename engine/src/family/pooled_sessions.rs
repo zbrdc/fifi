@@ -554,6 +554,13 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     ) -> Option<crate::family::mem::resource_ledger::ExpertResidencyLedgerInput> {
         None
     }
+    /// Owner overlay under which [`CompactedExpertStore`] tracks its `ExpertWeights` /
+    /// `StagingBuffers`, when present.
+    fn expert_residency_ledger_owner(
+        &self,
+    ) -> Option<crate::family::mem::resource_ledger::ResourceOwnerId> {
+        None
+    }
     /// Consumed positions of the part currently active inside the step (`None` if unknown).
     fn resident_fed(&self) -> Option<usize> {
         None
@@ -3005,7 +3012,9 @@ impl<E: PartHost> PooledSessions<E> {
                         &self.ledger,
                         owner,
                         pooled_input,
-                        self.step.expert_residency_ledger_input(),
+                        self.step
+                            .expert_residency_ledger_input()
+                            .map(|input| (self.step.expert_residency_ledger_owner(), input)),
                     );
                 } else {
                     self.ledger.record_pooled_kv_for_owner(owner, pooled_input);
@@ -7288,6 +7297,7 @@ mod tests {
             device_staging_bytes: 0,
             host_pinned_expert_bytes: 50,
             host_pinned_staging_bytes: 4,
+            host_pageable_staging_bytes: 0,
             transient_migration_bytes: 0,
             adopt_preallocated: false,
         });

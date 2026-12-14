@@ -43,6 +43,8 @@ use crate::family::mem::moe_evict::{
 };
 use crate::family::mem::moe_heat::{MoeHeatEpochTracker, MoeHeatGeometry};
 use crate::family::mem::residency_transition::WholeLayerPromotionOutcome;
+#[cfg(test)]
+use crate::family::mem::resource_ledger::PhysicalMemoryDomain;
 use crate::family::mem::resource_ledger::{
     ExpertResidencyLedgerInput, ResourceCategory, ResourceLedger, ResourceLedgerVmmHooks,
     ResourceOwnerId, ResourceOwnerKind,
@@ -969,9 +971,15 @@ pub(crate) struct CompactedExpertStore {
     /// Temporary pinned and host scratch for synchronous fallback / pre-staged transfers.
     transfer_pinned: RefCell<Option<PinnedBuf>>,
     transfer_host_buf: RefCell<Vec<u8>>,
+    /// High-water allocated capacity of `transfer_host_buf` maintained in a `Cell` so
+    /// `sync_resource_ledger` never relies on `try_borrow()` and never drops pageable staging to 0.
+    transfer_host_buf_capacity_bytes: Cell<u64>,
     /// Authoritative shared [`ResourceLedger`] receiving block-granular expert & pinned staging
     /// occupancy updates without introducing a parallel allocator or accounting authority.
     ledger: RefCell<Option<Arc<ResourceLedger>>>,
+    /// Registered `ResourceOwnerKind::ExpertPool` owner ID for non-VMM residency + staging
+    /// overlays so expert staging never overwrites concurrent KV/Honeycomb staging overlays.
+    ledger_owner_id: Cell<Option<ResourceOwnerId>>,
     /// True when routed expert stacks were allocated through stock-driver CUDA VMM
     /// (`FIFI_CUDA_VMM=1` on a capable discrete GPU) with authoritative [`ResourceLedgerVmmHooks`].
     vmm_backed: bool,
@@ -985,6 +993,8 @@ pub(crate) struct CompactedExpertStore {
     vmm_physical_bytes_remapped: Cell<u64>,
     vmm_peak_temporary_vram_bytes: Cell<u64>,
     vmm_va_bases_stable_preserved: Cell<u64>,
+    #[cfg(test)]
+    test_host_facts: RefCell<Option<HostFacts>>,
 }
 
 impl Drop for CompactedExpertStore {
@@ -994,6 +1004,11 @@ impl Drop for CompactedExpertStore {
             && let Some(uploader) = slot.as_mut()
         {
             let _ = uploader.finish();
+        }
+        if let Ok(slot) = self.ledger.try_borrow()
+            && let (Some(ledger), Some(owner)) = (slot.as_ref(), self.ledger_owner_id.take())
+        {
+            ledger.remove_owner_overlay(owner);
         }
     }
 }
@@ -1998,6 +2013,13 @@ impl CompactedExpertStore {
             transfer_uploader: RefCell::new(None),
             transfer_pinned: RefCell::new(None),
             transfer_host_buf: RefCell::new(Vec::new()),
+            transfer_host_buf_capacity_bytes: Cell::new(0),
+            ledger_owner_id: Cell::new(vmm_ledger_init.as_ref().map(|l| {
+                l.register_owner(
+                    ResourceOwnerKind::ExpertPool,
+                    "compacted_expert_store_overlay",
+                )
+            })),
             ledger: RefCell::new(vmm_ledger_init),
             vmm_backed,
             vmm_owner_id,
@@ -2008,6 +2030,8 @@ impl CompactedExpertStore {
             vmm_physical_bytes_remapped: Cell::new(0),
             vmm_peak_temporary_vram_bytes: Cell::new(0),
             vmm_va_bases_stable_preserved: Cell::new(0),
+            #[cfg(test)]
+            test_host_facts: RefCell::new(None),
         })
     }
 
@@ -2460,6 +2484,23 @@ impl CompactedExpertStore {
                     .as_ref()
                     .is_some_and(|existing| !Arc::ptr_eq(existing, ledger));
             if !preserve_vmm_ledger {
+                let same_ledger = slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, ledger));
+                if !same_ledger {
+                    if let (Some(prev), Some(prev_owner)) =
+                        (slot.as_ref(), self.ledger_owner_id.take())
+                    {
+                        prev.remove_owner_overlay(prev_owner);
+                    }
+                    self.ledger_owner_id.set(Some(ledger.register_owner(
+                        ResourceOwnerKind::ExpertPool,
+                        "compacted_expert_store_overlay",
+                    )));
+                } else if self.ledger_owner_id.get().is_none() {
+                    self.ledger_owner_id.set(Some(ledger.register_owner(
+                        ResourceOwnerKind::ExpertPool,
+                        "compacted_expert_store_overlay",
+                    )));
+                }
                 *slot = Some(Arc::clone(ledger));
             }
         }
@@ -2504,22 +2545,143 @@ impl CompactedExpertStore {
         let stage_vram = self.staging_vram_bytes();
         snap.staging_bytes = snap.staging_bytes.saturating_add(stage_vram);
         snap.temporary_peak_bytes = snap.staging_bytes.saturating_add(snap.draining_bytes);
+        let host_pageable_staging_bytes = self.transfer_host_buf_capacity_bytes.get();
         ExpertResidencyLedgerInput {
             logical_expert_bytes,
             occupancy: snap,
             device_staging_bytes: 0,
             host_pinned_expert_bytes: 0,
             host_pinned_staging_bytes: self.pinned_host_bytes(),
+            host_pageable_staging_bytes,
             transient_migration_bytes: 0,
             adopt_preallocated,
         }
+    }
+
+    pub(crate) fn residency_ledger_owner(&self) -> Option<ResourceOwnerId> {
+        self.ledger_owner_id.get()
     }
 
     pub(crate) fn sync_resource_ledger(&self, adopt_preallocated: bool) {
         let Some(ledger) = self.ledger.borrow().clone() else {
             return;
         };
-        ledger.record_expert_residency(self.residency_ledger_input(adopt_preallocated));
+        ledger.record_expert_residency_for_owner(
+            self.ledger_owner_id.get(),
+            self.residency_ledger_input(adopt_preallocated),
+        );
+    }
+
+    /// Single shared transactional growth helper for `transfer_host_buf` across both async
+    /// pre-staging (`pre_stage` in `maybe_rebalance_in_place`) and synchronous fallback
+    /// (`fill_bank_slot_from_file` under `FIFI_MOE_EVICT_ASYNC_STAGE=0`).
+    ///
+    /// Reserves the full transient reallocation peak (`needed` bytes while the previous backing is
+    /// still live) against both `ResourceLedger` (when bound) and `HostFacts`/`HostLedger`,
+    /// allocates a fresh exact-capacity backing without mutating `host_tmp` on failure, verifies
+    /// actual allocator capacity against headroom/ledger before swapping, records retained
+    /// capacity in `cap_cell`, and settles transient reservations on drop.
+    fn admit_and_resize_host_staging_buf(
+        host_tmp: &mut Vec<u8>,
+        cap_cell: &Cell<u64>,
+        needed: usize,
+        facts: &HostFacts,
+        ledger_ctx: Option<(&Arc<ResourceLedger>, ResourceOwnerId)>,
+        what: &'static str,
+    ) -> Result<bool, EngError> {
+        if needed <= host_tmp.capacity() {
+            if host_tmp.len() < needed {
+                host_tmp.resize(needed, 0);
+            }
+            return Ok(false);
+        }
+        let peak_bytes = needed as u64;
+        let _ledger_peak_res = if let Some((ledger, owner)) = ledger_ctx {
+            let domain = ledger.canonical_host_domain();
+            Some(
+                ledger
+                    .try_reserve(owner, domain, ResourceCategory::StagingBuffers, peak_bytes)
+                    .map_err(|err| {
+                        EngError::MemoryPlan(format!(
+                            "{what}: ResourceLedger refused {peak_bytes} B transient host staging peak: {err:?}"
+                        ))
+                    })?,
+            )
+        } else {
+            None
+        };
+        let mut reserved_bytes = peak_bytes;
+        let mut _extra_ledger_res = Vec::new();
+        let grew = facts.admit_and_resize_exact_buf_with_hooks(
+            host_tmp,
+            needed,
+            what,
+            |cap| {
+                let mut replacement = Vec::new();
+                replacement.try_reserve_exact(cap).map_err(|err| {
+                    EngError::MemoryPlan(format!(
+                        "{what}: cannot reserve {cap} B exact host staging buffer: {err}"
+                    ))
+                })?;
+                Ok(replacement)
+            },
+            |actual_cap| {
+                if actual_cap > reserved_bytes
+                    && let Some((ledger, owner)) = ledger_ctx
+                {
+                    let excess = actual_cap.saturating_sub(reserved_bytes);
+                    let domain = ledger.canonical_host_domain();
+                    let extra = ledger
+                        .try_reserve(owner, domain, ResourceCategory::StagingBuffers, excess)
+                        .map_err(|err| {
+                            EngError::MemoryPlan(format!(
+                                "{what}: ResourceLedger refused {excess} B allocator rounding above {reserved_bytes} B: {err:?}"
+                            ))
+                        })?;
+                    _extra_ledger_res.push(extra);
+                    reserved_bytes = actual_cap;
+                }
+                Ok(())
+            },
+        )?;
+        cap_cell.set(host_tmp.capacity() as u64);
+        Ok(grew)
+    }
+
+    fn admit_and_resize_transfer_host_buf_in_place(
+        &self,
+        host_tmp: &mut Vec<u8>,
+        needed: usize,
+        what: &'static str,
+    ) -> Result<bool, EngError> {
+        if needed <= host_tmp.capacity() {
+            if host_tmp.len() < needed {
+                host_tmp.resize(needed, 0);
+            }
+            return Ok(false);
+        }
+        let ledger_opt = self.ledger.borrow().clone();
+        let ledger_ctx = ledger_opt.as_ref().zip(self.ledger_owner_id.get());
+        #[cfg(test)]
+        if let Some(facts) = self.test_host_facts.borrow().as_ref() {
+            return Self::admit_and_resize_host_staging_buf(
+                host_tmp,
+                &self.transfer_host_buf_capacity_bytes,
+                needed,
+                facts,
+                ledger_ctx,
+                what,
+            );
+        }
+        let facts = HostFacts::read(what, "CompactedExpertStore")?;
+        Self::admit_and_resize_host_staging_buf(
+            host_tmp,
+            &self.transfer_host_buf_capacity_bytes,
+            needed,
+            &facts,
+            ledger_ctx,
+            what,
+        )
     }
 
     /// Evicts lowest-benefit routed experts until at least `deficit_bytes` of headroom is reclaimed,
@@ -2945,6 +3107,7 @@ impl CompactedExpertStore {
         let mut by_layer: BTreeMap<usize, Vec<StagedSwap>> = BTreeMap::new();
         let mut pre_read_err: Option<EngError> = None;
         let mut host_tmp = self.transfer_host_buf.borrow_mut();
+        let mut host_buf_grew = false;
         let mut host_cursor = 0usize;
         let mut pre_read_bytes = 0u64;
         let mut pre_read_dur = Duration::ZERO;
@@ -2996,8 +3159,18 @@ impl CompactedExpertStore {
                             break 'prestage;
                         }
                     };
-                    if host_tmp.len() < needed {
-                        host_tmp.resize(needed, 0);
+                    match self.admit_and_resize_transfer_host_buf_in_place(
+                        &mut host_tmp,
+                        needed,
+                        "expert_store pre-stage host buffer",
+                    ) {
+                        Ok(grew) => {
+                            host_buf_grew |= grew;
+                        }
+                        Err(err) => {
+                            pre_read_err = Some(err);
+                            break 'prestage;
+                        }
                     }
                     let off0 = host_cursor;
                     let off1 = off0 + s0;
@@ -3039,6 +3212,9 @@ impl CompactedExpertStore {
             let mut ctrl = self.controller.borrow_mut();
             let contention = self.rebalance_context(is_prefill, &ctrl).contention;
             ctrl.record_host_backing_read(pre_read_bytes, pre_read_us, contention);
+        }
+        if host_buf_grew {
+            self.sync_resource_ledger(false);
         }
 
         if by_layer.is_empty() {
@@ -4101,15 +4277,26 @@ impl CompactedExpertStore {
             .ok_or_else(|| {
                 EngError::BadRequest("expert_store: expert slice bytes overflow".into())
             })?;
+        // Admit and grow `transfer_host_buf` before borrowing `transfer_pinned` so an immediate
+        // `sync_resource_ledger` after growth never encounters an active RefCell borrow and
+        // publishes the grown capacity even if a subsequent file read fails.
+        let grew_host_buf = {
+            let mut host_tmp = self.transfer_host_buf.borrow_mut();
+            self.admit_and_resize_transfer_host_buf_in_place(
+                &mut host_tmp,
+                total_slice_bytes,
+                "expert_store sync-fill host buffer",
+            )?
+        };
+        if grew_host_buf {
+            self.sync_resource_ledger(false);
+        }
         let mut pinned_slot = self.transfer_pinned.borrow_mut();
         if pinned_slot.as_ref().is_none_or(|b| b.len() < max_slice) {
             *pinned_slot = Some(ctx.pinned_buf(max_slice)?);
         }
         let pinned = pinned_slot.as_mut().expect("allocated above");
         let mut host_tmp = self.transfer_host_buf.borrow_mut();
-        if host_tmp.len() < total_slice_bytes {
-            host_tmp.resize(total_slice_bytes, 0);
-        }
         // Pre-read all 3 slices (gate, up, down) into host memory BEFORE issuing any H2D copy
         // into `bank` so any file/mmap read failure never leaves a torn mixed-expert slot.
         let offsets = [0usize, s0, s0 + s1];
@@ -12873,6 +13060,473 @@ mod tests {
         );
         assert_eq!(after_drop.backed_bytes, 0);
         assert_eq!(after_drop.quarantined_bytes, 0);
+        let _ = std::fs::remove_file(&tmp);
+        crate::kernels::cuda::record_device_test_passed(test_name);
+    }
+
+    #[test]
+    fn admit_and_resize_host_staging_buf_enforces_transient_peak_ledger_reserve_and_rollback() {
+        let buf = RefCell::new(vec![0u8; 1_000_000]);
+        let cap_cell = Cell::new(buf.borrow().capacity() as u64);
+        // Tight host RAM capacity (16 MiB) so we can also exercise ResourceLedger concurrent-KV
+        // contention refusal + zero-leak rollback.
+        let ledger = Arc::new(ResourceLedger::discrete(24 << 30, 16 << 20));
+        let owner = ledger.register_owner(
+            ResourceOwnerKind::ExpertPool,
+            "compacted_expert_store_overlay",
+        );
+        let kv_owner = ledger.register_owner(ResourceOwnerKind::ProgressiveKv, "kv_peer_staging");
+
+        let meminfo = "MemTotal: 67108864 kB\nMemAvailable: 33554432 kB\n";
+        // Covers net growth (100_000 B) only, NOT transient reallocation peak (1_100_000 B).
+        let net_only = HostFacts::from_meminfo(
+            "test",
+            meminfo,
+            Some(crate::family::mem::HOST_MARGIN_BYTES + 512 * 1024),
+        )
+        .expect("net-only facts");
+        let peak_ample = HostFacts::from_meminfo(
+            "test",
+            meminfo,
+            Some(crate::family::mem::HOST_MARGIN_BYTES + 1_200_000),
+        )
+        .expect("peak-ample facts");
+
+        // 1. Transient-peak refusal against HostFacts leaves buffer, cell, and ledger unchanged
+        // with zero leaked reservations.
+        for label in [
+            "expert_store pre-stage host buffer",
+            "expert_store sync-fill host buffer",
+        ] {
+            let mut b = buf.borrow_mut();
+            let err = CompactedExpertStore::admit_and_resize_host_staging_buf(
+                &mut b,
+                &cap_cell,
+                1_100_000,
+                &net_only,
+                Some((&ledger, owner)),
+                label,
+            )
+            .expect_err("headroom below transient peak N must fail closed");
+            assert!(matches!(err, EngError::MemoryPlan(_)));
+            assert_eq!(b.capacity(), 1_000_000);
+            assert_eq!(cap_cell.get(), 1_000_000);
+            assert_eq!(
+                ledger
+                    .snapshot()
+                    .category(
+                        PhysicalMemoryDomain::HostRam,
+                        ResourceCategory::StagingBuffers,
+                    )
+                    .outstanding_credits,
+                0
+            );
+        }
+
+        // 2. Concurrent KV staging consuming host RAM causes ResourceLedger peak refusal cleanly.
+        let kv_res = ledger
+            .try_reserve(
+                kv_owner,
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::StagingBuffers,
+                (16 << 20) - 512 * 1024,
+            )
+            .expect("kv reserve");
+        {
+            let mut b = buf.borrow_mut();
+            let err = CompactedExpertStore::admit_and_resize_host_staging_buf(
+                &mut b,
+                &cap_cell,
+                1_100_000,
+                &peak_ample,
+                Some((&ledger, owner)),
+                "expert_store pre-stage host buffer",
+            )
+            .expect_err("ResourceLedger host overcommit must fail closed");
+            assert!(matches!(err, EngError::MemoryPlan(_)));
+            assert_eq!(b.capacity(), 1_000_000);
+            assert_eq!(cap_cell.get(), 1_000_000);
+        }
+        drop(kv_res);
+
+        // 3. Admitted transient-peak growth succeeds, settles its transient reservation back to 0,
+        // and keeps actual capacity visible in `cap_cell` even while `buf` is mutably borrowed.
+        {
+            let mut b = buf.borrow_mut();
+            let grew = CompactedExpertStore::admit_and_resize_host_staging_buf(
+                &mut b,
+                &cap_cell,
+                1_100_000,
+                &peak_ample,
+                Some((&ledger, owner)),
+                "expert_store sync-fill host buffer",
+            )
+            .expect("ample HostFacts + ResourceLedger must admit transient peak");
+            assert!(grew);
+            let new_cap = b.capacity() as u64;
+            assert!(new_cap >= 1_100_000 && new_cap <= peak_ample.payload_spare());
+            assert_eq!(cap_cell.get(), new_cap);
+            assert!(
+                buf.try_borrow().is_err(),
+                "buffer intentionally held borrowed"
+            );
+            assert_eq!(
+                ledger
+                    .snapshot()
+                    .category(
+                        PhysicalMemoryDomain::HostRam,
+                        ResourceCategory::StagingBuffers,
+                    )
+                    .outstanding_credits,
+                0,
+                "transient peak reservation must be settled after swap"
+            );
+            ledger.record_expert_residency_for_owner(
+                Some(owner),
+                ExpertResidencyLedgerInput {
+                    logical_expert_bytes: 0,
+                    occupancy: LayerOccupancySnapshot::default(),
+                    device_staging_bytes: 0,
+                    host_pinned_expert_bytes: 0,
+                    host_pinned_staging_bytes: 0,
+                    host_pageable_staging_bytes: cap_cell.get(),
+                    transient_migration_bytes: 0,
+                    adopt_preallocated: false,
+                },
+            );
+        }
+        let final_stage = ledger.snapshot().category(
+            PhysicalMemoryDomain::HostRam,
+            ResourceCategory::StagingBuffers,
+        );
+        assert_eq!(final_stage.backed_bytes, cap_cell.get());
+        assert_eq!(final_stage.outstanding_credits, 0);
+        ledger.remove_owner_overlay(owner);
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::StagingBuffers,
+                )
+                .backed_bytes,
+            0
+        );
+    }
+
+    #[test]
+    fn transfer_host_buf_admission_guards_actual_pre_stage_and_sync_fill_paths_on_cuda() {
+        let test_name =
+            "transfer_host_buf_admission_guards_actual_pre_stage_and_sync_fill_paths_on_cuda";
+        if !device_present(test_name) {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "fifi_r3_1_prod_staging_guards_{}.gguf",
+            std::process::id()
+        ));
+        let (layers, n_experts, hidden, inter, top_k) =
+            (1usize, 16usize, 512usize, 512usize, 4usize);
+        write_synthetic_moe_gguf(&tmp, layers, n_experts, hidden, inter);
+        let limits = GgufLimits {
+            max_header_bytes: 16 << 20,
+            max_tensor_bytes: 1 << 30,
+        };
+        let gguf = Arc::new(GgufWeights::open_any_type(&tmp, limits, None).expect("open gguf"));
+        let ctx = CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("stream");
+        let model_layers = vec![Layer {
+            norms: [None, None],
+            site: crate::family::step::recipe::Site::Plain,
+            mixer: crate::family::step::recipe::Mixer::Attend {
+                scoring: crate::family::step::attend::Scoring::Rotary {
+                    norms: true,
+                    stem: "blk.0".into(),
+                    gate: None,
+                    sinks: None,
+                },
+                slot: 0,
+            },
+            forward: Forward::Routed(Names {
+                router: "blk.0.ffn_gate_inp.weight".into(),
+                rule: moe::Router::SoftmaxOnly,
+                stacks: [
+                    "blk.0.ffn_gate_exps.weight".into(),
+                    "blk.0.ffn_up_exps.weight".into(),
+                    "blk.0.ffn_down_exps.weight".into(),
+                ],
+                shared: [String::new(), String::new(), String::new()],
+            }),
+        }];
+        let dims = moe::Dims {
+            hidden,
+            inner: inter,
+            experts: n_experts,
+            used: top_k,
+            gated_shared: false,
+        };
+        let meminfo = "MemTotal: 67108864 kB\nMemAvailable: 33554432 kB\n";
+
+        // Part A: Exercise the ACTUAL synchronous `fill_bank_slot_from_file` path reached via
+        // `upload_bank_slots(..., staged_bytes = None)` under `async_cold_staging = false`
+        // (same semantics as `FIFI_MOE_EVICT_ASYNC_STAGE=0`).
+        {
+            let cfg_sync = MoeEvictConfig {
+                enabled: true,
+                policy: MoeEvictPolicy::CostAware,
+                async_cold_staging: false,
+                min_epochs_before_evict: 1,
+                min_evict_dwell_epochs: 0,
+                min_resident_dwell_epochs: 0,
+                max_evict_pct: 50,
+                ..MoeEvictConfig::default()
+            };
+            let store = CompactedExpertStore::from_gguf(
+                &ctx,
+                Arc::clone(&gguf),
+                Some(&tmp),
+                &model_layers,
+                dims,
+                4,
+                4096,
+                cfg_sync,
+            )
+            .expect("sync store");
+            let ledger = Arc::new(ResourceLedger::discrete(24 << 30, 32 << 30));
+            let kv_owner = ledger.register_owner(ResourceOwnerKind::ProgressiveKv, "kv_concurrent");
+            let kv_res = ledger
+                .try_reserve(
+                    kv_owner,
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::StagingBuffers,
+                    8 << 20,
+                )
+                .expect("kv reserve");
+            store.bind_resource_ledger(&ledger, true);
+            let expert_bytes = store.layers[0].expert_bytes();
+            let bank = ExpertBank::new(&ctx, store.layers[0].geometry, 4).expect("bank");
+
+            // Pre-seed half an expert so `N - C` fits, but transient peak `N` does NOT fit.
+            let half = (expert_bytes as usize) / 2;
+            {
+                let mut b = store.transfer_host_buf.borrow_mut();
+                *b = vec![0u8; half];
+                store
+                    .transfer_host_buf_capacity_bytes
+                    .set(b.capacity() as u64);
+            }
+            store.sync_resource_ledger(false);
+            let cap_before = store.transfer_host_buf.borrow().capacity();
+            let stage_before = ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::StagingBuffers,
+                )
+                .backed_bytes;
+
+            let net_only = HostFacts::from_meminfo(
+                "test",
+                meminfo,
+                Some(crate::family::mem::HOST_MARGIN_BYTES + expert_bytes - 4096),
+            )
+            .expect("net-only facts");
+            *store.test_host_facts.borrow_mut() = Some(net_only);
+            let err = store
+                .upload_bank_slots(&ctx, &stream, &store.layers[0], &bank, &[(0, 0)], None)
+                .expect_err(
+                    "sync fill_bank_slot_from_file must fail closed below transient peak N",
+                );
+            assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+            assert_eq!(store.transfer_host_buf.borrow().capacity(), cap_before);
+            assert_eq!(
+                ledger
+                    .snapshot()
+                    .category(
+                        PhysicalMemoryDomain::HostRam,
+                        ResourceCategory::StagingBuffers,
+                    )
+                    .backed_bytes,
+                stage_before
+            );
+
+            // Ample transient-peak headroom admits actual sync fill and publishes to ResourceLedger.
+            let peak_ample = HostFacts::from_meminfo(
+                "test",
+                meminfo,
+                Some(crate::family::mem::HOST_MARGIN_BYTES + expert_bytes + (2 << 20)),
+            )
+            .expect("peak-ample facts");
+            *store.test_host_facts.borrow_mut() = Some(peak_ample);
+            let (bytes_copied, _us) = store
+                .upload_bank_slots(&ctx, &stream, &store.layers[0], &bank, &[(0, 0)], None)
+                .expect("sync fill_bank_slot_from_file must succeed under transient-peak headroom");
+            assert_eq!(bytes_copied, expert_bytes);
+            let cap_after = store.transfer_host_buf.borrow().capacity() as u64;
+            assert!(cap_after >= expert_bytes);
+            assert_eq!(store.transfer_host_buf_capacity_bytes.get(), cap_after);
+            assert!(
+                ledger
+                    .snapshot()
+                    .category(
+                        PhysicalMemoryDomain::HostRam,
+                        ResourceCategory::StagingBuffers,
+                    )
+                    .backed_bytes
+                    >= cap_after
+            );
+
+            // Destruction removes only the store's ExpertPool overlay, preserving concurrent KV.
+            drop(store);
+            let post_drop = ledger.snapshot().category(
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::StagingBuffers,
+            );
+            assert_eq!(post_drop.backed_bytes, 0);
+            assert_eq!(post_drop.outstanding_credits, 8 << 20);
+            drop(kv_res);
+        }
+
+        // Part B: Exercise the ACTUAL `maybe_rebalance_in_place` (`pre_stage`) path.
+        {
+            let cfg_async = MoeEvictConfig {
+                enabled: true,
+                policy: MoeEvictPolicy::CostAware,
+                async_cold_staging: true,
+                decode_reload_budget_us_per_token: 50_000.0,
+                prefill_pcie_budget_bytes_per_k_tokens: 1 << 30,
+                max_evict_pct: 50,
+                min_epochs_before_evict: 1,
+                min_evict_dwell_epochs: 0,
+                min_resident_dwell_epochs: 0,
+                min_swap_dwell_epochs: 0,
+                swap_min_epoch_interval: 1,
+                swap_hysteresis_ratio: 1.01,
+                swap_payback_epochs: 1.0,
+                max_swaps_per_layer_per_epoch: 4,
+                staging_reserve_bytes: 64 << 10,
+                ..MoeEvictConfig::default()
+            };
+            let mut store = CompactedExpertStore::from_gguf(
+                &ctx,
+                Arc::clone(&gguf),
+                Some(&tmp),
+                &model_layers,
+                dims,
+                4,
+                4096,
+                cfg_async,
+            )
+            .expect("async store");
+            let ledger = Arc::new(ResourceLedger::discrete(24 << 30, 32 << 30));
+            store.bind_resource_ledger(&ledger, true);
+            let expert_bytes = store.layers[0].expert_bytes();
+            let geom = MoeHeatGeometry {
+                layers,
+                routed_visits_per_token: layers,
+                experts_per_layer: n_experts,
+                top_k,
+                expert_bytes,
+                kv_bytes_per_cell: 4096,
+                cell_granule: 1024,
+            };
+            let mut heat = MoeHeatEpochTracker::new(geom, Default::default()).expect("heat");
+            // Epoch 1: experts 0..12 hot, 12..16 cold -> compact layer 0 to evict 12..16.
+            let zeros = vec![0u32; n_experts];
+            let mut counts = vec![0u32; n_experts];
+            for c in counts.iter_mut().take(12) {
+                *c = 200;
+            }
+            heat.ingest_epoch_deltas(&counts, &zeros);
+            let plan = store.controller.borrow_mut().plan(
+                &heat,
+                MemoryPressureDemand {
+                    deficit_bytes: 32 << 20,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                !plan.to_evict.is_empty(),
+                "must compact at least one expert"
+            );
+            let (_mig, perr) = store
+                .apply_plan(&ctx, &stream, &heat, &plan)
+                .expect("compact layer");
+            assert!(perr.is_none());
+            assert!(store.any_compacted());
+
+            // Pre-seed half an expert so net increase fits while transient peak `>= expert_bytes`
+            // does NOT fit.
+            {
+                let mut b = store.transfer_host_buf.borrow_mut();
+                *b = vec![0u8; (expert_bytes as usize) / 2];
+                store
+                    .transfer_host_buf_capacity_bytes
+                    .set(b.capacity() as u64);
+            }
+            store.sync_resource_ledger(false);
+            let cap_before = store.transfer_host_buf.borrow().capacity();
+
+            // Epoch 2-3: invert heat so evicted experts [12..16) become hot and trigger in-place swap.
+            let mut hot_evicted = vec![0u32; n_experts];
+            hot_evicted[12..n_experts].fill(5_000);
+            for _ in 0..3 {
+                heat.ingest_epoch_deltas(&hot_evicted, &zeros);
+            }
+
+            let net_only = HostFacts::from_meminfo(
+                "test",
+                meminfo,
+                Some(crate::family::mem::HOST_MARGIN_BYTES + expert_bytes - 4096),
+            )
+            .expect("net-only facts");
+            *store.test_host_facts.borrow_mut() = Some(net_only);
+            let err = store
+                .maybe_rebalance_in_place(&ctx, &stream, &heat, false, 0)
+                .expect_err("pre_stage must fail closed when headroom is below transient peak N");
+            assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+            assert_eq!(store.transfer_host_buf.borrow().capacity(), cap_before);
+
+            // Epoch 3 with ample transient-peak headroom: actual pre_stage succeeds and publishes
+            // retained capacity to ResourceLedger.
+            heat.ingest_epoch_deltas(&hot_evicted, &zeros);
+            let peak_ample = HostFacts::from_meminfo(
+                "test",
+                meminfo,
+                Some(crate::family::mem::HOST_MARGIN_BYTES + expert_bytes * 8 + (4 << 20)),
+            )
+            .expect("peak-ample facts");
+            *store.test_host_facts.borrow_mut() = Some(peak_ample);
+            let swapped = store
+                .maybe_rebalance_in_place(&ctx, &stream, &heat, false, 0)
+                .expect("pre_stage must succeed under transient-peak headroom");
+            assert!(swapped > 0, "expected at least one in-place rebalance swap");
+            let cap_after = store.transfer_host_buf.borrow().capacity() as u64;
+            assert!(cap_after >= expert_bytes);
+            assert_eq!(store.transfer_host_buf_capacity_bytes.get(), cap_after);
+            assert!(
+                ledger
+                    .snapshot()
+                    .category(
+                        PhysicalMemoryDomain::HostRam,
+                        ResourceCategory::StagingBuffers,
+                    )
+                    .backed_bytes
+                    >= cap_after
+            );
+            drop(store);
+            assert_eq!(
+                ledger
+                    .snapshot()
+                    .category(
+                        PhysicalMemoryDomain::HostRam,
+                        ResourceCategory::StagingBuffers,
+                    )
+                    .backed_bytes,
+                0
+            );
+        }
+
         let _ = std::fs::remove_file(&tmp);
         crate::kernels::cuda::record_device_test_passed(test_name);
     }

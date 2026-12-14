@@ -523,8 +523,15 @@ impl StepProgressiveKvCoordinator {
         ledger: &crate::family::mem::resource_ledger::ResourceLedger,
         owner: Option<crate::family::mem::resource_ledger::ResourceOwnerId>,
         pooled_kv: crate::family::mem::resource_ledger::PooledKvLedgerInput<'_>,
-        expert: Option<crate::family::mem::resource_ledger::ExpertResidencyLedgerInput>,
+        expert: Option<(
+            Option<crate::family::mem::resource_ledger::ResourceOwnerId>,
+            crate::family::mem::resource_ledger::ExpertResidencyLedgerInput,
+        )>,
     ) {
+        let (expert_owner, expert) = match expert {
+            Some((expert_owner, input)) => (expert_owner, Some(input)),
+            None => (None, None),
+        };
         ledger.record_coordinated_expert_kv(
             crate::family::mem::resource_ledger::CoordinatedExpertKvLedgerInput {
                 owner,
@@ -533,6 +540,7 @@ impl StepProgressiveKvCoordinator {
                 config: &self.cfg,
                 populated_tokens: self.populated_tokens,
                 expert,
+                expert_owner,
             },
         );
     }
