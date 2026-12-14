@@ -6,12 +6,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { startFakeEngine } from "./fake-engine.mjs";
+import { redactWith } from "./redact.mjs";
 
 const script = fileURLToPath(new URL("./validate.mjs", import.meta.url));
 const contract = JSON.parse(readFileSync(new URL("../../engine/src/server/testdata/openapi.json", import.meta.url), "utf8"));
@@ -194,6 +195,46 @@ test("an engine that sends think text and answer text in one chunk is not report
   assert.equal(entry.think_events, 1);
 });
 
+test("an engine that answers the cut-off request with a completion that breaks the contract is reported", { timeout: 180_000 }, async () => {
+  const { status, result } = await check("cut-json-malformed");
+  const entry = result(CUT);
+  assert.equal(entry?.status, 200);
+  assert.equal(entry?.aborted, false);
+  assert.equal(entry?.ok, false);
+  assert.ok(entry.errors.some((error) => error.includes("choices") && error.includes("array")), JSON.stringify(entry.errors));
+  assert.equal(status, 1);
+});
+
+test("an engine that answers the cut-off request with a completion that follows the contract leaves the cut unexercised", { timeout: 180_000 }, async () => {
+  const { result } = await check("cut-json");
+  const entry = result(CUT);
+  assert.equal(entry?.status, 200);
+  assert.equal(entry?.aborted, false);
+  assert.equal(entry?.ok, null);
+  assert.deepEqual(entry.errors, ["the engine did not answer the stream, so the cut was not exercised"]);
+});
+
+test("a key as short as a letter does not reach the output through what stands in for it", { timeout: 180_000 }, async () => {
+  // What stands in for the key must not hold the key: the usual "[redacted]" holds an "a".
+  // The record's own field names hold the letter too, so the run refuses to write it.
+  const key = "a";
+  const dir = mkdtempSync(join(tmpdir(), "fifi-contract-test-"));
+  const recordPath = join(dir, "record.json");
+  const engine = await startFakeEngine({ contract, key, breakRule: null });
+  let run;
+  try {
+    run = await runScript(process.execPath, [script, "--base", `http://127.0.0.1:${engine.port}`, "--key", key, "--binary", process.execPath, "--revision", key, "--record", recordPath], { encoding: "utf8" }).catch((err) => err);
+  } finally {
+    await engine.close();
+  }
+  const output = (run.stdout ?? "") + (run.stderr ?? "");
+  assert.equal(output.includes(key), false, "the key must not reach the output");
+  assert.equal(run.code, 2);
+  assert.match(output, /not written/);
+  assert.equal(existsSync(recordPath), false);
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test("an engine whose cut-off stream carries a chunk that breaks the contract is reported", { timeout: 180_000 }, async () => {
   const { status, result } = await check("cut-chunk-malformed");
   const entry = result(CUT);
@@ -231,7 +272,7 @@ test("the record of a run that stops does not give the key back", { timeout: 180
   assert.deepEqual(strings.filter((string) => string.includes(key)), []);
   assert.equal(record.summary.stopped, true);
   assert.ok(record.results.length > 0, "the probes made before the run stopped are kept");
-  assert.equal(record.revision.value, "[redacted]");
+  assert.equal(record.revision.value, redactWith(key)(key));
   rmSync(dir, { recursive: true, force: true });
 });
 

@@ -119,6 +119,17 @@ export async function startFakeEngine({ contract, key = "fake-key", breakRule = 
       if (body.model !== MODEL) return json(res, 404, sample(contract, schemaFor(path, "post", 404)));
       if (!(body.max_tokens >= 1)) return json(res, 400, sample(contract, schemaFor(path, "post", 400)));
       const id = `cmpl-${Math.random().toString(36).slice(2, 10)}`;
+      // The stream that is cut off is told from the others by what it was asked to count.
+      const counting = typeof body.messages?.[0]?.content === "string" && body.messages[0].content.startsWith("Count from one");
+      // An engine that answers that request with a plain completion instead of a stream: one
+      // whose body follows the contract, and one whose body breaks it.
+      if (counting && (breakRule === "cut-json" || breakRule === "cut-json-malformed")) {
+        const out = sample(contract, schemaFor(path, "post", 200));
+        out.id = id; out.model = MODEL; out.engine = "e1";
+        if (breakRule === "cut-json-malformed") out.choices = "not a list";
+        rows.set(id, { request_id: id, outcome: "done" });
+        return json(res, 200, out);
+      }
       if (body.stream !== true) {
         const out = sample(contract, schemaFor(path, "post", 200));
         out.id = id; out.model = MODEL; out.engine = "e1";
@@ -129,8 +140,6 @@ export async function startFakeEngine({ contract, key = "fake-key", breakRule = 
       const send = (data) => res.write(`data: ${data}\n\n`);
       send(JSON.stringify(chunk(id, { role: "assistant", content: "" })));
       const thinking = body["x-thinking"] === "on";
-      // The stream that is cut off is told from the others by what it was asked to count.
-      const counting = typeof body.messages?.[0]?.content === "string" && body.messages[0].content.startsWith("Count from one");
       if (counting && breakRule === "cut-chunk-malformed") send(JSON.stringify({ ...chunk(id, { content: "one" }), object: "not-a-chunk" }));
       if (thinking) {
         if (breakRule === "think-tags") send(JSON.stringify(chunk(id, { content: "<think>Let me think.</think>" })));
