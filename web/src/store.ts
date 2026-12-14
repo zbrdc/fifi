@@ -201,6 +201,19 @@ export function loadApiKey(): string {
   return apiKey;
 }
 
+/** What the tab's session storage is known to hold of the key: a key, nothing, or — when
+ *  the browser refuses the read — nothing that can be said. */
+export function sessionKeyState(): "key" | "none" | "unknown" {
+  try {
+    const held = globalThis.sessionStorage?.getItem(API_KEY_SLOT);
+    // A slot that is not there reads as null, and one that was emptied as "".
+    if (held === undefined) return "unknown";
+    return held === null || held === "" ? "none" : "key";
+  } catch {
+    return "unknown";
+  }
+}
+
 /** Sets the key for this page and, where the browser allows it, for the tab's
  *  session. Returns whether the session storage is confirmed to hold what was
  *  asked: a write that did not take would leave the wrong key for the next

@@ -556,7 +556,7 @@ function main(): void {
     syncAuthControls();
     if (!removed) {
       openAuthBar(
-        "The key is removed from this page, but this browser would not remove the copy it keeps for the tab. Close the tab to be sure it is gone.",
+        "The key is removed from this page. Whether this browser has removed the copy it keeps for the tab could not be confirmed. Close the tab to be sure it is gone.",
         false,
       );
     }

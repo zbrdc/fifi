@@ -5,13 +5,24 @@ import {
   onApiKeyChange,
   saveApiKey,
   saveSettings,
+  sessionKeyState,
   type ThemeChoice,
 } from "./store";
+
+// The note under the key field says what is known of the key's keeping, and no more: what the
+// tab's session storage is known to hold, as a fresh read of it shows.
+const keyNoteFor = (known: "key" | "none" | "unknown"): string =>
+  known === "key"
+    ? "The tab's session storage holds a key: a reload has it again, and the browser clears it when the tab's session ends. Select Forget to remove it now."
+    : known === "none"
+      ? "No key is kept for this tab's session."
+      : "This page cannot say whether the browser keeps a key for this tab: a reload has one again only if the browser's session storage holds it. Select Forget to remove it now.";
 
 export class AboutView {
   private readonly section: HTMLElement;
   private keyInput: HTMLInputElement | null = null;
   private keyReason: HTMLElement | null = null;
+  private keyNote: HTMLElement | null = null;
   private serverFacts: HTMLElement | null = null;
 
   constructor(section: HTMLElement) {
@@ -22,7 +33,15 @@ export class AboutView {
     onApiKeyChange((key) => {
       if (this.keyInput !== null && this.keyInput.value !== key) this.keyInput.value = key;
       if (this.keyReason !== null) this.keyReason.hidden = true;
+      // The note is read again once the change has reached the tab's storage, which is after
+      // this listener has returned.
+      queueMicrotask(() => this.followKeyNote());
     });
+  }
+
+  /** The note under the key field follows what a fresh read of the tab's storage shows. */
+  private followKeyNote(): void {
+    if (this.keyNote !== null) this.keyNote.textContent = keyNoteFor(sessionKeyState());
   }
 
   focusApiKey(reason: string): void {
@@ -149,7 +168,7 @@ export class AboutView {
     const removedText = (removed: boolean): string =>
       removed
         ? "Key removed."
-        : "Key removed from this page. Whether this browser has removed the copy it keeps for the tab could not be confirmed: close the tab to be sure it is gone.";
+        : "Key removed from this page. Whether this browser has removed the copy it keeps for the tab could not be confirmed. Close the tab to be sure it is gone.";
     save.addEventListener("click", () => {
       const key = input.value.trim();
       const kept = saveApiKey(key);
@@ -161,6 +180,7 @@ export class AboutView {
         : kept
           ? "Key set for this tab. Reloading the tab keeps it."
           : "Key set for this page. Whether this browser keeps it for the tab could not be confirmed: it may not keep it, and a key it already keeps may come back on reload.";
+      keyNote.textContent = keyNoteFor(kept ? (key === "" ? "none" : "key") : "unknown");
     });
     const forget = document.createElement("button");
     forget.className = "btn";
@@ -171,12 +191,13 @@ export class AboutView {
       input.value = "";
       reason.hidden = false;
       reason.textContent = removedText(removed);
+      keyNote.textContent = keyNoteFor(removed ? "none" : "unknown");
     });
     keyRow.append(input, show, save, forget);
     const keyNote = document.createElement("p");
     keyNote.className = "sub";
-    keyNote.textContent =
-      "Kept for this tab's session: a reload keeps it, and the browser clears it when the tab's session ends. Select Forget to remove it now.";
+    this.keyNote = keyNote;
+    keyNote.textContent = keyNoteFor(sessionKeyState());
 
     const themeLabel = document.createElement("label");
     themeLabel.className = "field-label";

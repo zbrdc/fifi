@@ -9,6 +9,7 @@ import {
   newUiMessage,
   saveApiKey,
   saveSettings,
+  sessionKeyState,
 } from "./store.js";
 
 test("chat and message IDs work when randomUUID is unavailable on LAN HTTP", () => {
@@ -334,6 +335,33 @@ test("a slot that cannot be read back after the write leaves the save unconfirme
     strictEqual(saveApiKey("sk-3"), false);
     strictEqual(loadApiKey(), "sk-3");
     strictEqual(session.get("fifi.api-key"), "sk-3");
+  } finally {
+    if (original) Object.defineProperty(globalThis, "sessionStorage", original);
+    else Reflect.deleteProperty(globalThis, "sessionStorage");
+  }
+});
+
+test("what the tab's storage is known to hold of the key is a key, nothing, or unknown", () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  const install = (getItem: (() => string | null) | null) =>
+    Object.defineProperty(globalThis, "sessionStorage", {
+      configurable: true,
+      value: getItem === null ? undefined : { getItem },
+    });
+  try {
+    install(() => null);
+    strictEqual(sessionKeyState(), "none");
+    install(() => "");
+    strictEqual(sessionKeyState(), "none");
+    install(() => "sk-4");
+    strictEqual(sessionKeyState(), "key");
+    install(() => {
+      throw new Error("read refused");
+    });
+    strictEqual(sessionKeyState(), "unknown");
+    // A browser without session storage says nothing either.
+    install(null);
+    strictEqual(sessionKeyState(), "unknown");
   } finally {
     if (original) Object.defineProperty(globalThis, "sessionStorage", original);
     else Reflect.deleteProperty(globalThis, "sessionStorage");

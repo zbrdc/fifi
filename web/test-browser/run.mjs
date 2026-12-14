@@ -3427,8 +3427,16 @@ try {
   })()`), "the auth bar's notice for a session", 10000).then((text) => text, () => "");
   check("a session set with a key removal that could not be confirmed is said to be set, and that the key may come back",
     sessionNotice.includes("could not be confirmed to have removed") && !sessionNotice.includes("would not remove") && sessionNotice.includes("may come back"), sessionNotice);
-  // The About panel says the same of its own field: a save that could not be confirmed, and
-  // a removal that could not be confirmed.
+  // The auth bar's own Forget control says the same of a removal it could not confirm.
+  await evaluate("document.querySelector('#auth-bar-forget').click(); true");
+  const forgetNotice = await waitFor(() => evaluate(`(() => {
+    const text = document.querySelector('#auth-bar-reason').textContent;
+    return text.includes('The key is removed from this page.') ? text : '';
+  })()`), "the auth bar's notice for a forgotten key", 10000).then((text) => text, () => "");
+  check("a key forgotten in the auth bar with a removal that could not be confirmed is said to be removed from the page, and no more",
+    forgetNotice.includes("could not be confirmed") && !forgetNotice.includes("would not remove") && forgetNotice.includes("Close the tab to be sure it is gone"), forgetNotice);
+  // The About panel says the same of its own field, and its standing note follows what is
+  // known: a save that could not be confirmed, and a removal that could not be confirmed.
   await evaluate("window.location.hash = '#about'; true");
   await waitFor(() => evaluate("document.querySelector('#view-about').hidden === false && document.querySelector('#about-api-key') !== null"), "the About panel", 10000);
   const aboutReasons = JSON.parse(await evaluate(`(() => {
@@ -3438,24 +3446,39 @@ try {
     input.value = 'harness-key';
     row.querySelector('.btn-primary').click();
     const set = reason.textContent;
+    const noteAfterSet = row.nextElementSibling.textContent;
     const buttons = row.querySelectorAll('button');
     buttons[buttons.length - 1].click();
     const removed = reason.textContent;
-    return JSON.stringify({ set, removed });
+    const noteAfterRemoved = row.nextElementSibling.textContent;
+    return JSON.stringify({ set, removed, noteAfterSet, noteAfterRemoved });
   })()`));
-  check("the About panel says that a key it could not confirm in storage is set for this page, and that its removal could not be confirmed",
+  check("the About panel says that a key it could not confirm in storage is set for this page, and that its removal could not be confirmed, and its note claims no more",
     aboutReasons.set.includes("Key set for this page.") && aboutReasons.set.includes("could not be confirmed") && !aboutReasons.set.includes("this page only")
-      && aboutReasons.removed.includes("Key removed from this page.") && aboutReasons.removed.includes("could not be confirmed") && !aboutReasons.removed.includes("would not remove"),
+      && aboutReasons.removed.includes("Key removed from this page.") && aboutReasons.removed.includes("could not be confirmed") && !aboutReasons.removed.includes("would not remove")
+      && !aboutReasons.noteAfterSet.includes("a reload keeps it") && aboutReasons.noteAfterSet.includes("cannot say whether the browser keeps a key")
+      && !aboutReasons.noteAfterRemoved.includes("a reload keeps it") && aboutReasons.noteAfterRemoved.includes("cannot say whether the browser keeps a key"),
     JSON.stringify(aboutReasons));
   // Back to what the page had: the slot is read back again, the bar is closed, and the chat
-  // is shown.
-  await evaluate(`(() => {
+  // is shown. With the slot readable again, the About note says what the tab's storage holds.
+  const confirmed = JSON.parse(await evaluate(`(() => {
     window.__keyReadBackFails = false;
     Storage.prototype.getItem = window.__keyGetItem;
+    const row = document.querySelector('#about-api-key').closest('.key-row');
+    const input = document.querySelector('#about-api-key');
+    const note = () => row.nextElementSibling.textContent;
+    input.value = 'harness-key';
+    row.querySelector('.btn-primary').click();
+    const kept = note();
+    const buttons = row.querySelectorAll('button');
+    buttons[buttons.length - 1].click();
+    const none = note();
     window.location.hash = '';
     document.querySelector('#auth-bar-close').click();
-    return true;
-  })()`);
+    return JSON.stringify({ kept, none });
+  })()`));
+  check("with the tab's storage readable, the About note says that it holds a key and then that it holds none",
+    confirmed.kept.includes("a reload has it again") && confirmed.none === "No key is kept for this tab's session.", JSON.stringify(confirmed));
   await waitFor(() => evaluate("document.querySelector('#view-chat').hidden === false && document.querySelector('#auth-bar').hidden === true"), "the chat view with the auth bar closed", 10000);
 
   // A long reply is rendered block by block while it streams, and no frame adds more than a
