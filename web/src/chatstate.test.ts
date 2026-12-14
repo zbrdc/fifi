@@ -520,6 +520,22 @@ interface Ticket {
   landed: boolean;
 }
 
+/** One put storage was asked for: the save it writes, what it must write, and when it ended. */
+interface Write {
+  ticket: Ticket;
+  expected: ChatRecord;
+  endedAt: number;
+}
+
+/** One rename the scenario asked for, and when storage wrote it. */
+interface Rename {
+  title: string;
+  skipped: boolean;
+  made: boolean;
+  landed: boolean;
+  endedAt: number;
+}
+
 /**
  * One seeded run: a few chats, each with one record that is changed in place as the page
  * changes it, driven through saves, generations, opens, list reads, deletes and renames while
@@ -548,11 +564,17 @@ class Scenario {
   private failure: Error | null = null;
   /** Every save asked for a chat, in the order they were asked. */
   private readonly tickets = new Map<string, Ticket[]>();
-  /** The save each put that storage was asked for writes. */
-  private readonly written = new WeakMap<Op, Ticket>();
-  /** How many reads storage has been asked for, by chat: the reads of a chat are made one
-   *  after the other, in the order they were asked for. */
-  private readonly readsMade = new Map<string, number>();
+  /** Every put storage was asked for, by chat, in the order they were asked for. */
+  private readonly writes = new Map<string, Write[]>();
+  private readonly written = new WeakMap<Op, Write>();
+  /** Every rename asked for, by chat, in the order they were asked for. */
+  private readonly renames = new Map<string, Rename[]>();
+  private readonly writtenRename = new WeakMap<Op, Rename>();
+  /** How many opens of a chat have been asked for: each of them reads once, and the reads
+   *  of a chat are made one after the other, in the order the opens were asked for. */
+  private readonly opensAsked = new Map<string, number>();
+  /** How many operations have ended, to tell what ended after what. */
+  private ended = 0;
   private readonly deleteOutcome = new Map<string, boolean>();
   private choices = 0;
   private turn = 0;
@@ -567,26 +589,52 @@ class Scenario {
     });
     this.storage.isDead = (id) => this.dead(id);
     this.storage.onMade = (op) => {
-      if (op.kind === "get" && op.id !== null) {
-        this.readsMade.set(op.id, (this.readsMade.get(op.id) ?? 0) + 1);
+      if (op.id === null) return;
+      if (op.kind === "put") {
+        // The saves of a chat are written one after the other, in the order they were asked:
+        // this put writes the oldest one that can still be written and has not been given to
+        // storage yet. What it must write is the page's record as it is now — the page changes
+        // its record in place, so a put that is asked for late carries the later changes —
+        // under the newest title asked for by now.
+        const ticket = (this.tickets.get(op.id) ?? []).find((candidate) => !candidate.skipped && !candidate.made);
+        if (ticket === undefined) {
+          this.storage.problems.push("a put was made for a chat with no save waiting to be written: " + op.id);
+          return;
+        }
+        ticket.made = true;
+        const record = this.records.get(op.id)!;
+        const title = this.titles.get(op.id);
+        const write: Write = { ticket, expected: { ...clone(record), title: title ?? record.title }, endedAt: 0 };
+        this.written.set(op, write);
+        const writes = this.writes.get(op.id);
+        if (writes === undefined) this.writes.set(op.id, [write]);
+        else writes.push(write);
         return;
       }
-      if (op.kind !== "put" || op.id === null) return;
-      // The saves of a chat are written one after the other, in the order they were asked:
-      // this put writes the oldest one that can still be written and has not been given to
-      // storage yet.
-      const ticket = (this.tickets.get(op.id) ?? []).find((candidate) => !candidate.skipped && !candidate.made);
-      if (ticket === undefined) {
-        this.storage.problems.push("a put was made for a chat with no save waiting to be written: " + op.id);
+      if (op.kind !== "update") return;
+      const rename = (this.renames.get(op.id) ?? []).find((candidate) => !candidate.skipped && !candidate.made);
+      if (rename === undefined) {
+        this.storage.problems.push("a rename was written for a chat with no rename waiting: " + op.id);
         return;
       }
-      ticket.made = true;
-      this.written.set(op, ticket);
+      rename.made = true;
+      this.writtenRename.set(op, rename);
     };
     this.storage.onEnded = (op, entry) => {
       if (entry.kind === "put") {
-        const ticket = this.written.get(op);
-        if (entry.result !== "failed" && ticket !== undefined) ticket.landed = true;
+        const write = this.written.get(op);
+        if (write === undefined || entry.result === "failed") return;
+        // What storage was asked to write, and has written, is what the run expected of it.
+        deepStrictEqual(entry.result, write.expected, "a put wrote something else than the chat's record as it was when storage was asked to write it: " + entry.id);
+        write.ticket.landed = true;
+        write.endedAt = ++this.ended;
+        return;
+      }
+      if (entry.kind === "update") {
+        const rename = this.writtenRename.get(op);
+        if (rename === undefined || entry.result === "failed") return;
+        rename.landed = true;
+        rename.endedAt = ++this.ended;
         return;
       }
       if (entry.kind !== "delete" || entry.id === null) return;
@@ -719,10 +767,11 @@ class Scenario {
       return;
     }
     const choices = this.choices;
-    // This open reads once, and its read is the next one storage is asked for on this chat:
-    // the reads of a chat are made one after the other, and each open that is not stale
-    // reads once, so the reads end in the order they were made.
-    const reads = this.readsMade.get(id) ?? 0;
+    // This open reads once. The reads of a chat are made one after the other, in the order
+    // the opens were asked for, and end in that order: its read is the next one to end after
+    // those of the opens asked for before it, stale or not.
+    const reads = this.opensAsked.get(id) ?? 0;
+    this.opensAsked.set(id, reads + 1);
     this.choices += 1;
     this.trace.push("open " + id + " (choice " + choices + ")");
     this.started(
@@ -768,6 +817,7 @@ class Scenario {
     // the delete is waited for, and the delete itself waits for every operation on the chat
     // that was asked for before it.
     for (const ticket of this.tickets.get(id) ?? []) if (!ticket.made) ticket.skipped = true;
+    for (const rename of this.renames.get(id) ?? []) if (!rename.made) rename.skipped = true;
     this.trace.push("delete " + id);
     this.started(
       this.state.deleteChat(id).then((ok) => {
@@ -783,6 +833,10 @@ class Scenario {
     this.turn += 1;
     const title = "title " + this.turn;
     this.titles.set(id, title);
+    const rename: Rename = { title, skipped: this.deleting.has(id), made: false, landed: false, endedAt: 0 };
+    const renames = this.renames.get(id);
+    if (renames === undefined) this.renames.set(id, [rename]);
+    else renames.push(rename);
     this.trace.push("rename " + id);
     this.started(this.state.rename(id, title));
   }
@@ -816,33 +870,18 @@ class Scenario {
       }
       strictEqual(held, undefined, "the page holds a record of " + id + " that storage has taken");
       if (!this.tickets.has(id)) continue;
-      // What storage holds is the record as it was when the last save was made, with the
-      // title of any rename that has landed since.
+      // What storage holds is what the last write it took was asked to write — the page's
+      // record as it was then, under the newest title asked for by then — and the title of
+      // any rename that has been written since.
       const row = storage.rows.get(id);
       ok(row !== undefined, "a chat with nothing held is not in storage: " + id);
-      const lastPut = [...storage.log].reverse().find((entry) => entry.kind === "put" && entry.id === id);
-      if (lastPut === undefined) throw new Error("a chat with nothing held was never saved: " + id);
-      const put = lastPut.result as ChatRecord;
-      let title = put.title;
-      for (const entry of storage.log) {
-        if (entry.kind !== "update" || entry.id !== id) continue;
-        if (storage.log.indexOf(entry) <= storage.log.indexOf(lastPut)) continue;
-        if (entry.result !== "failed") title = (entry.result as ChatRecord).title;
-      }
+      const newest = [...(this.writes.get(id) ?? [])].reverse().find((write) => write.endedAt > 0);
+      if (newest === undefined) throw new Error("a chat with nothing held was never written: " + id);
+      const later = (this.renames.get(id) ?? []).filter((rename) => rename.landed && rename.endedAt > newest.endedAt).at(-1);
       deepStrictEqual(
         row,
-        { ...put, title },
-        "storage holds something else than the last save of " +
-          id +
-          "; ended: " +
-          storage.log
-            .filter((entry) => entry.id === id)
-            .map((entry) => {
-              if (entry.result === "failed") return entry.kind + " failed";
-              if ((entry.kind !== "put" && entry.kind !== "update") || entry.result === undefined) return entry.kind;
-              return entry.kind + " " + (entry.result as ChatRecord).title;
-            })
-            .join(", ")
+        later === undefined ? newest.expected : { ...newest.expected, title: later.title },
+        "storage holds something else than the last save of " + id
       );
     }
   }
