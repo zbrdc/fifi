@@ -352,14 +352,13 @@ impl VmmSlabPlan {
         }
     }
 
-    fn delta_code_chunk_indices(
+    fn delta_chunk_indices(
         &self,
         shape: Kv8BtSlabShape,
-        lo_blocks: usize,
-        hi_blocks: usize,
+        lo: usize,
+        hi: usize,
+        chunks_per_head: usize,
     ) -> Vec<usize> {
-        let lo = self.code_chunks_for_blocks(shape, lo_blocks);
-        let hi = self.code_chunks_for_blocks(shape, hi_blocks);
         if hi <= lo {
             return Vec::new();
         }
@@ -368,7 +367,7 @@ impl VmmSlabPlan {
             GpuKvSlabBackingMode::VmmHeadMajorFixedVaStride { .. } => {
                 let mut out = Vec::with_capacity(shape.n_kv_head * (hi - lo));
                 for h in 0..shape.n_kv_head {
-                    let base = h * self.code_chunks_per_head;
+                    let base = h * chunks_per_head;
                     for c in lo..hi {
                         out.push(base + c);
                     }
@@ -377,6 +376,17 @@ impl VmmSlabPlan {
             }
             GpuKvSlabBackingMode::Conventional => Vec::new(),
         }
+    }
+
+    fn delta_code_chunk_indices(
+        &self,
+        shape: Kv8BtSlabShape,
+        lo_blocks: usize,
+        hi_blocks: usize,
+    ) -> Vec<usize> {
+        let lo = self.code_chunks_for_blocks(shape, lo_blocks);
+        let hi = self.code_chunks_for_blocks(shape, hi_blocks);
+        self.delta_chunk_indices(shape, lo, hi, self.code_chunks_per_head)
     }
 
     fn delta_scale_chunk_indices(
@@ -390,23 +400,7 @@ impl VmmSlabPlan {
         }
         let lo = self.scale_chunks_for_blocks(shape, lo_blocks);
         let hi = self.scale_chunks_for_blocks(shape, hi_blocks);
-        if hi <= lo {
-            return Vec::new();
-        }
-        match self.mode {
-            GpuKvSlabBackingMode::VmmBlockMajorSlab { .. } => (lo..hi).collect(),
-            GpuKvSlabBackingMode::VmmHeadMajorFixedVaStride { .. } => {
-                let mut out = Vec::with_capacity(shape.n_kv_head * (hi - lo));
-                for h in 0..shape.n_kv_head {
-                    let base = h * self.scale_chunks_per_head;
-                    for c in lo..hi {
-                        out.push(base + c);
-                    }
-                }
-                out
-            }
-            GpuKvSlabBackingMode::Conventional => Vec::new(),
-        }
+        self.delta_chunk_indices(shape, lo, hi, self.scale_chunks_per_head)
     }
 
     /// Rounds `target_blocks` upward to the largest block boundary that still fits inside the
