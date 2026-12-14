@@ -40,6 +40,9 @@ use std::{
 };
 
 use super::Projector;
+use crate::family::mem::resource_ledger::{
+    ResourceCategory, ResourceLedger, worker_set::WorkerBacking,
+};
 use crate::kernels::cuda::{LoadPolicy, evict_model, recover_files, retry_on_oom};
 use crate::{
     EngError,
@@ -249,6 +252,7 @@ pub(crate) struct CudaWeights {
     weights: Vec<CudaWeight>,
     index: HashMap<String, usize>,
     times: LoadTimes,
+    funding: Vec<WorkerBacking>,
 }
 
 impl CudaWeights {
@@ -262,6 +266,7 @@ impl CudaWeights {
             weights,
             index,
             times: LoadTimes::default(),
+            funding: Vec::new(),
         })
     }
 
@@ -272,6 +277,7 @@ impl CudaWeights {
             weights,
             index: HashMap::new(),
             times: LoadTimes::default(),
+            funding: Vec::new(),
         };
         let names: Vec<_> = loaded.weights.iter().map(CudaWeight::name).collect();
         loaded.index = load_index(&names)?;
@@ -1694,6 +1700,24 @@ fn load_inner(
             (eligible, t.bytes)
         })
         .collect();
+    let worker = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(knobs.context))?;
+    if worker.is_some() {
+        knobs.context.ensure_uncaptured("worker weight load")?;
+        knobs.context.require_uncached_backing()?;
+        if layout != WeightLayout::Native
+            || host_expert_bytes != 0
+            || weights.host_backing_logical_id().is_some()
+            || !fused.is_empty()
+            || !gated.is_empty()
+            || !tiled_overrides.is_empty()
+            || tensors.is_empty()
+            || tensors
+                .iter()
+                .any(|t| t.encode || !t.tensor.ggml_type().has_native_kernel())
+        {
+            return Err(EngError::MemoryPlan("worker requires unfused device-native quantized weights without shared host backing".into()));
+        }
+    }
     let (mapped, host_bytes) = select_host_experts(&candidates, host_expert_bytes)?;
     for (tensor, mapped) in tensors.iter_mut().zip(mapped) {
         tensor.mapped = mapped;
@@ -1749,22 +1773,23 @@ fn load_inner(
             }
         }
     }
-    let (host_backing_class, host_backing_fallback, attached_here) =
-        if !crate::weights::host_backing::host_weight_backing_enabled() {
-            if drop_file.is_some() {
-                weights.detach_host_backing(true);
-            }
-            ("cold_storage_fallback", Some("switch_disabled"), false)
-        } else if drop_file.is_some() {
+    let (host_backing_class, host_backing_fallback, attached_here) = if worker.is_some() {
+        ("cold_storage_fallback", Some("worker_device_only"), false)
+    } else if !crate::weights::host_backing::host_weight_backing_enabled() {
+        if drop_file.is_some() {
             weights.detach_host_backing(true);
-            (
-                "cold_storage_fallback",
-                Some("drop_page_cache_active"),
-                false,
-            )
-        } else {
-            weights.maybe_attach_host_backing(knobs.integrated)
-        };
+        }
+        ("cold_storage_fallback", Some("switch_disabled"), false)
+    } else if drop_file.is_some() {
+        weights.detach_host_backing(true);
+        (
+            "cold_storage_fallback",
+            Some("drop_page_cache_active"),
+            false,
+        )
+    } else {
+        weights.maybe_attach_host_backing(knobs.integrated)
+    };
     let reaper = if attached_here {
         weights.begin_streaming_pte_release()
     } else {
@@ -1775,22 +1800,85 @@ fn load_inner(
         weights,
         attached_here,
     };
-    transfer(
-        knobs,
-        weights,
-        LoadPlan {
-            tensors,
-            index,
-            policy,
-            drop_file,
-            layout,
-            tiled_overrides,
-            fused,
-            gated,
-            host_backing_class,
-            host_backing_fallback,
-        },
-    )
+    let plan = LoadPlan {
+        tensors,
+        index,
+        policy,
+        drop_file,
+        layout,
+        tiled_overrides,
+        fused,
+        gated,
+        host_backing_class,
+        host_backing_fallback,
+    };
+    match worker {
+        Some(ledger) => transfer_worker(knobs, weights, plan, &ledger),
+        None => transfer(knobs, weights, plan),
+    }
+}
+
+fn transfer_worker(
+    knobs: &LoadKnobs<'_>,
+    weights: &GgufWeights,
+    plan: LoadPlan<'_>,
+    ledger: &std::sync::Arc<ResourceLedger>,
+) -> Result<CudaWeights, EngError> {
+    use crate::family::step::expert_placement::is_routed_expert_stack_name as expert;
+    let invalid = || EngError::MemoryPlan("invalid native worker upload size".into());
+    let mut slot = 0;
+    let mut totals = [0u64; 2];
+    for t in &plan.tensors {
+        let dims = t
+            .slice
+            .as_ref()
+            .map_or(t.tensor.dims(), |s| s.dims.as_slice());
+        let rows = dims[1..]
+            .iter()
+            .try_fold(1u64, |n, d| n.checked_mul(*d))
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(invalid)?;
+        let bytes = usize::try_from(t.bytes).map_err(|_| invalid())?;
+        if rows == 0 || bytes == 0 || !bytes.is_multiple_of(rows) {
+            return Err(invalid());
+        }
+        slot = slot.max(CudaContext::native_slot_bytes(
+            rows,
+            bytes / rows,
+            knobs.chunk_limit,
+        ));
+        let n = &mut totals[expert(t.tensor.name()) as usize];
+        *n = n.checked_add(t.bytes).ok_or_else(invalid)?;
+    }
+    let mut funding = Vec::new();
+    for (cat, bytes) in [
+        ResourceCategory::DenseWeights,
+        ResourceCategory::ExpertWeights,
+    ]
+    .into_iter()
+    .zip(totals)
+    {
+        if bytes != 0 {
+            funding.push(WorkerBacking::device(ledger, cat, bytes)?);
+        }
+    }
+    let mut loaded = knobs
+        .context
+        .with_worker_upload(ledger, slot, || transfer(knobs, weights, plan))?;
+    let mut charges = funding.iter_mut();
+    for (i, total) in totals.into_iter().enumerate() {
+        if total != 0 {
+            let bytes = loaded
+                .weights
+                .iter()
+                .filter(|w| expert(w.name()) as usize == i)
+                .map(|w| w.physical_device_bytes() as u64)
+                .sum();
+            charges.next().unwrap().commit(bytes)?;
+        }
+    }
+    loaded.funding = funding;
+    Ok(loaded)
 }
 
 /// The per-head query/gate merges of a load, as `(query position, gate position, head_dim)`.
@@ -1878,6 +1966,7 @@ fn transfer(
         }
     }
     let mut loaded = CudaWeights {
+        funding: Vec::new(),
         weights: Vec::with_capacity(tensors.len()),
         index,
         times: LoadTimes::default(),

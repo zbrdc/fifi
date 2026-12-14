@@ -27,8 +27,11 @@
 
 use std::{cell::Cell, rc::Rc};
 
-use super::{CudaContext, DeviceBuffer, DeviceRange};
+use super::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
 use crate::EngError;
+use crate::family::mem::resource_ledger::{
+    ResourceCategory, ResourceLedger, worker_set::WorkerBacking,
+};
 use crate::kernels::cuda::arena::{ARENA_ALIGN, ArenaPlan, ArenaTensor, plan_arena};
 
 /// Counts the live holds of one arena or workspace.
@@ -67,6 +70,100 @@ pub(crate) struct DeviceArena {
     plan: ArenaPlan,
     tensors: Vec<ArenaTensor>,
     holds: HoldCount,
+    _funding: Option<WorkerBacking>,
+}
+
+/// Keep the status word and arena under one reservation until both retire.
+pub(crate) struct CardShard {
+    ring_word: DeviceBuffer,
+    arena: DeviceArena,
+}
+
+impl CardShard {
+    pub(crate) fn group(
+        contexts: &[CudaContext],
+        streams: &[DeviceStream],
+        tensors: Vec<Vec<ArenaTensor>>,
+    ) -> Result<Vec<Self>, EngError> {
+        if contexts.is_empty() || streams.len() != contexts.len() || tensors.len() != contexts.len()
+        {
+            return Err(EngError::BadRequest("incomplete shard plans".into()));
+        }
+        let pending = contexts
+            .iter()
+            .zip(streams)
+            .zip(tensors)
+            .enumerate()
+            .map(|(i, ((ctx, stream), tensors))| {
+                ctx.check_launch_stream(stream)?;
+                let plan = plan_arena(&tensors)?;
+                let total = plan
+                    .total
+                    .checked_add(4)
+                    .ok_or_else(|| EngError::MemoryPlan("shard bytes overflow".into()))?;
+                let funding = if let Some((ledger, _)) =
+                    ResourceLedger::cuda_staging_member(ctx, i, contexts.len())?
+                {
+                    ctx.ensure_uncaptured("shard construction")?;
+                    ctx.require_uncached_backing()?;
+                    Some(WorkerBacking::device(
+                        &ledger,
+                        ResourceCategory::ExecutionWorkspace,
+                        total as u64,
+                    )?)
+                } else {
+                    None
+                };
+                Ok((ctx, stream, tensors, plan, funding))
+            })
+            .collect::<Result<Vec<_>, EngError>>()?;
+        pending
+            .into_iter()
+            .map(|(ctx, stream, tensors, plan, mut funding)| {
+                let buffer = ctx.alloc(plan.total)?;
+                let ring_word = ctx.allocate(4)?;
+                ring_word.write_at(stream, 0, &0u32.to_le_bytes())?;
+                if let Some(charge) = &mut funding {
+                    stream.synchronize()?;
+                    charge.commit(
+                        (buffer.physical_device_bytes() + ring_word.physical_device_bytes()) as u64,
+                    )?;
+                }
+                Ok(Self {
+                    ring_word,
+                    arena: DeviceArena {
+                        buffer,
+                        plan,
+                        tensors,
+                        holds: HoldCount::default(),
+                        _funding: funding,
+                    },
+                })
+            })
+            .collect()
+    }
+
+    /// The card's arena (the card block driver resolves its op slots
+    /// against it through `MixerViews::for_card`).
+    pub(crate) fn arena(&self) -> &DeviceArena {
+        &self.arena
+    }
+
+    /// Arena tensor `index` of this card's plan: the same slot, at the
+    /// plan's own offset and byte count.
+    pub(crate) fn tensor(&self, index: usize) -> Result<DeviceRange<'_>, EngError> {
+        self.arena.tensor(index)
+    }
+
+    /// The card's ring status word as the range the ring operations take.
+    pub(crate) fn ring_status(&self) -> Result<DeviceRange<'_>, EngError> {
+        self.ring_word.range(0, 4)
+    }
+
+    /// The status word's buffer, for the read-back that folds it.
+    pub(crate) fn ring_word(&self) -> &DeviceBuffer {
+        &self.ring_word
+    }
 }
 
 impl CudaContext {
@@ -81,12 +178,29 @@ impl CudaContext {
             return Err(EngError::BadRequest("cuda arena of no tensors".to_owned()));
         }
         let plan = plan_arena(tensors)?;
+        let mut funding = if let Some(ledger) =
+            ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(self))?
+        {
+            self.ensure_uncaptured("arena construction")?;
+            self.require_uncached_backing()?;
+            Some(WorkerBacking::device(
+                &ledger,
+                ResourceCategory::ExecutionWorkspace,
+                plan.total as u64,
+            )?)
+        } else {
+            None
+        };
         let buffer = self.alloc(plan.total)?;
+        if let Some(charge) = &mut funding {
+            charge.commit(buffer.physical_device_bytes() as u64)?;
+        }
         Ok(DeviceArena {
             buffer,
             plan,
             tensors: tensors.to_vec(),
             holds: HoldCount::default(),
+            _funding: funding,
         })
     }
 }

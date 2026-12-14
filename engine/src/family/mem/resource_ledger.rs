@@ -6346,6 +6346,11 @@ impl ResourceLedger {
         (host_expert_bytes, host_staging_bytes): (u64, u64),
     ) -> Result<Arc<Self>, EngError> {
         let ledger = Self::cuda_arc(context)?;
+        if ledger.lock_book().worker_set.is_some() {
+            return Err(EngError::MemoryPlan(
+                "worker sets cannot adopt a scalar CUDA load".into(),
+            ));
+        }
         ledger.adopt_tier_plan(TierPlanAdoption {
             plan: &load.context.plan,
             dense_bytes: load.trunk_bytes,
@@ -7034,6 +7039,11 @@ impl ResourceLedger {
         host_pinned_staging_bytes: u64,
     ) -> Result<Arc<Self>, EngError> {
         let ledger = Self::cuda_arc(context)?;
+        if ledger.lock_book().worker_set.is_some() {
+            return Err(EngError::MemoryPlan(
+                "worker sets cannot adopt a scalar tier receipt".into(),
+            ));
+        }
         let dev = ledger.canonical_device_domain();
         if let Some(r) = receipt {
             let mut book = ledger.lock_book();

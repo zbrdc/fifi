@@ -2501,7 +2501,7 @@ mod tile_q5_0;
 mod vmm;
 mod workspace;
 
-pub(crate) use device_arena::{ArenaHold, DeviceArena};
+pub(crate) use device_arena::{ArenaHold, CardShard, DeviceArena};
 pub(crate) use expert_bank::{ExpertBank, ExpertBankGeometry};
 #[cfg(test)]
 pub(crate) use graph::resolve_graph_device_gate;

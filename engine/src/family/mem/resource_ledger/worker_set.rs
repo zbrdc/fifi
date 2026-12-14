@@ -2,10 +2,14 @@
 //! Each member is an ordinary strict worker grant. Host bytes belong to the lead only.
 use super::*;
 
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+mod backing;
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod physical;
 use PhysicalMemoryDomain::{DiscreteDevice, HostRam};
 use ResourceCategory::{ExecutionWorkspace, StagingBuffers};
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) use backing::WorkerBacking;
 
 pub(crate) struct StageDemand {
     pub(crate) ledger: Arc<ResourceLedger>,
@@ -24,6 +28,10 @@ pub(super) struct ClaimedMember {
     staging_owner: ResourceOwnerId,
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     position: (usize, usize),
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    load_owner: ResourceOwnerId,
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    host_lead: Option<Arc<ResourceLedger>>,
 }
 
 struct WorkerDevice {
@@ -494,6 +502,10 @@ impl ResourceLedger {
                 staging_owner: ledger.register_owner(ResourceOwnerKind::Staging, "peer ring"),
                 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
                 position: (i, devices.len()),
+                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                load_owner: ledger.register_owner(ResourceOwnerKind::Engine, "CUDA load"),
+                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                host_lead: ledgers.first().cloned(),
             };
             {
                 let mut book = ledger.lock_book();

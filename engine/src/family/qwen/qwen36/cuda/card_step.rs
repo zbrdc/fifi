@@ -44,58 +44,7 @@ use crate::kernels::cuda::peer_ring::{
 };
 use std::sync::Arc;
 
-use crate::kernels::cuda::{
-    Admission, CudaContext, DeviceArena, DeviceBuffer, DeviceRange, DeviceStream,
-};
-
-/// One card's device allocations. Field order is drop order; every buffer
-/// holds its own device lease, so nothing here depends on the context
-/// handle outliving the shard.
-pub(crate) struct CardShard {
-    arena: DeviceArena,
-    ring_word: DeviceBuffer,
-}
-
-impl CardShard {
-    /// The shard's allocations on `context` with `stream`: the arena over
-    /// `plan`'s tensor list and a zeroed ring status word. The card's
-    /// [`ResidentState`] is allocated beside it but returned separately:
-    /// the shared stack keeps only what the step's views borrow, the way
-    /// the single-device split leaks `StepResources` and keeps the state
-    /// mutable in the step.
-    pub(crate) fn new(
-        context: &CudaContext,
-        stream: &DeviceStream,
-        plan: &StepPlan,
-    ) -> Result<Self, EngError> {
-        let arena = context.arena(&plan.arena_tensors())?;
-        let ring_word = context.allocate(4)?;
-        ring_word.write_at(stream, 0, &0u32.to_le_bytes())?;
-        Ok(Self { arena, ring_word })
-    }
-
-    /// The card's arena (the card block driver resolves its op slots
-    /// against it through `MixerViews::for_card`).
-    pub(crate) fn arena(&self) -> &DeviceArena {
-        &self.arena
-    }
-
-    /// Arena tensor `index` of this card's plan: the same slot, at the
-    /// plan's own offset and byte count.
-    pub(crate) fn tensor(&self, index: usize) -> Result<DeviceRange<'_>, EngError> {
-        self.arena.tensor(index)
-    }
-
-    /// The card's ring status word as the range the ring operations take.
-    pub(crate) fn ring_status(&self) -> Result<DeviceRange<'_>, EngError> {
-        self.ring_word.range(0, 4)
-    }
-
-    /// The status word's buffer, for the read-back that folds it.
-    pub(crate) fn ring_word(&self) -> &DeviceBuffer {
-        &self.ring_word
-    }
-}
+use crate::kernels::cuda::{Admission, CardShard, CudaContext, DeviceRange, DeviceStream};
 
 /// The whole distributed step's owners. Field order is drop order: the
 /// ring's mailboxes first, then the shards' allocations, then the plain
@@ -183,12 +132,16 @@ impl CardStack {
                 "worker sets do not yet fund card shards and weights".into(),
             ));
         }
-        let mut plans = Vec::with_capacity(devices.len());
-        let mut shards = Vec::with_capacity(devices.len());
+        let plans = (0..devices.len())
+            .map(|card| StepPlan::for_card(dims, table, card, options, &scratch))
+            .collect::<Result<Vec<_>, _>>()?;
+        let shards = CardShard::group(
+            &transport.contexts,
+            &transport.streams,
+            plans.iter().map(StepPlan::arena_tensors).collect(),
+        )?;
         let mut states = Vec::with_capacity(devices.len());
         for (card, context) in transport.contexts.iter().enumerate() {
-            let plan = StepPlan::for_card(dims, table, card, options, &scratch)?;
-            shards.push(CardShard::new(context, &transport.streams[card], &plan)?);
             let kv_heads = table.kv_rows(card)?.len() / dims.shape.attn.head_dim;
             states.push(ResidentState::allocate_with_kv_heads(
                 context,
@@ -198,7 +151,6 @@ impl CardStack {
                 kv_heads,
             )?);
             crate::family::mem::alloc_sampler::sample("q36_resident_state");
-            plans.push(plan);
         }
         Ok((
             Self {
@@ -241,7 +193,7 @@ impl CardStack {
             self.transport.streams[card].synchronize()?;
             state.reset(&self.transport.streams[card])?;
             shard
-                .ring_word
+                .ring_word()
                 .write_at(&self.transport.streams[card], 0, &0u32.to_le_bytes())?;
         }
         self.transport.reset_ring()

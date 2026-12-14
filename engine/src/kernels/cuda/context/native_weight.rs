@@ -14,7 +14,9 @@
 //! Cleanup is skipped after terminal failure. Admission behaviour is the tiled path's.
 
 use crate::EngError;
-use crate::family::mem::resource_ledger::ResourceLedgerVmmHooks;
+use crate::family::mem::resource_ledger::{
+    ResourceLedger, ResourceLedgerVmmHooks, worker_set::WorkerBacking,
+};
 use crate::kernels::cuda::native;
 use crate::kernels::cuda::resident::matvec_q::QuantType;
 use crate::kernels::vmm_core::{VmmBackingLease, VmmChunkState};
@@ -33,6 +35,7 @@ pub(super) struct UploadRing {
     slots: [RingSlot; 2],
     next: usize,
     capacity: usize,
+    funding: Option<WorkerBacking>,
 }
 
 struct RingSlot {
@@ -55,6 +58,7 @@ impl UploadRing {
             slots: [slot()?, slot()?],
             next: 0,
             capacity,
+            funding: None,
         })
     }
 
@@ -232,6 +236,46 @@ impl CudaContext {
     /// drains it afterwards, so that no copy still reads a staging buffer or writes the device
     /// allocation when this returns. `Ok(None)` when page-locked memory is not available, with
     /// `run` not called.
+    pub(crate) fn native_slot_bytes(rows: usize, row_bytes: usize, limit: usize) -> usize {
+        RowChunkPlan::new(rows, row_bytes, limit).per_chunk * row_bytes
+    }
+
+    /// A set load owns a bounded ring for this transfer only. A failed pin must
+    /// not fall through to uncharged pageable scratch.
+    pub(crate) fn with_worker_upload<R>(
+        &self,
+        ledger: &std::sync::Arc<ResourceLedger>,
+        capacity: usize,
+        run: impl FnOnce() -> Result<R, EngError>,
+    ) -> Result<R, EngError> {
+        if self.upload_ring_batched.get() || self.upload_ring.borrow().is_some() {
+            return Err(EngError::MemoryPlan(
+                "worker requires an idle upload context".into(),
+            ));
+        }
+        let bytes = (capacity as u64)
+            .checked_mul(2)
+            .ok_or_else(|| EngError::MemoryPlan("upload slots overflow".into()))?;
+        let mut funding = WorkerBacking::upload_slots(ledger, bytes)?;
+        let mut ring = UploadRing::new(self, capacity)?;
+        funding.commit(ring.slots.iter().map(|s| s.buffer.len() as u64).sum())?;
+        ring.funding = Some(funding);
+        *self.upload_ring.borrow_mut() = Some(ring);
+        let result = run();
+        let ring = self
+            .upload_ring
+            .borrow_mut()
+            .take()
+            .expect("scoped upload ring");
+        // Event recording can fail after a copy was enqueued but before in_flight is set.
+        if let Err(err) = ring.stream.synchronize() {
+            std::mem::forget(ring);
+            return Err(err);
+        }
+        drop(ring);
+        result
+    }
+
     pub(super) fn with_upload_ring<R>(
         &self,
         capacity: usize,
@@ -240,6 +284,11 @@ impl CudaContext {
         let profile = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
         let mut held = self.upload_ring.borrow_mut();
         if held.as_ref().is_some_and(|ring| ring.capacity < capacity) {
+            if held.as_ref().is_some_and(|ring| ring.funding.is_some()) {
+                return Err(EngError::MemoryPlan(
+                    "worker upload exceeds reserved slot".into(),
+                ));
+            }
             // A wider chunk than the ring was made for: the old ring goes first.
             if let Some(mut old) = held.take() {
                 old.drain()?;
