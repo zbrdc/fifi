@@ -300,8 +300,8 @@ impl CardSession {
             eprintln!("q36 cuda: prefix reuse disabled for experimental P2P chunked prefill");
         }
         let ledger = std::sync::Arc::clone(stack.resource_ledger());
-        for state in &states {
-            state.bind_resource_ledger(&ledger);
+        for (card, state) in states.iter().enumerate() {
+            state.bind_resource_ledger(stack.state_ledger(card));
         }
         Ok(Self {
             stack,

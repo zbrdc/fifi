@@ -136,6 +136,14 @@ pub(crate) struct WorkerProcess {
 }
 
 impl WorkerProcess {
+    /// The scalar residency path still keeps its single grant on the slot.
+    pub(super) fn resident(child: Child) -> Self {
+        Self {
+            child,
+            grants: Vec::new(),
+        }
+    }
+
     pub(crate) fn spawn(
         cmd: &mut Command,
         grants: Vec<IssuedWorkerGrantGuard>,

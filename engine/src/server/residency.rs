@@ -11,7 +11,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -30,7 +30,7 @@ use super::residency_staging::{
     local_model_weight_files, predictive_stage_selection, probe_model_page_cache,
     probe_worker_io_and_rss, round2,
 };
-use super::supervisor::WorkerView;
+use super::supervisor::{WorkerProcess, WorkerView};
 use crate::family::mem::resource_cost::MemoryHeadroomInput;
 use crate::family::mem::resource_ledger::{
     CommittedAllocation, IssueWorkerGrantInput, IssuedWorkerGrantGuard, LedgerReservation,
@@ -332,7 +332,7 @@ struct LiveWorker {
     degradation: Option<String>,
     /// The accounting snapshot the worker's execution owner published, when it carried one.
     accounting: Option<crate::family::mem::accounting_report::AccountingReport>,
-    child: Mutex<Option<Child>>,
+    process: Mutex<Option<WorkerProcess>>,
     config_path: PathBuf,
     drain_outcome: Arc<Mutex<Option<DrainOutcomeRecord>>>,
 }
@@ -348,9 +348,9 @@ impl LiveWorker {
     }
 
     fn is_alive(&self) -> bool {
-        let mut guard = self.child.lock().unwrap_or_else(poison);
+        let mut guard = self.process.lock().unwrap_or_else(poison);
         match guard.as_mut() {
-            Some(child) => matches!(child.try_wait(), Ok(None)),
+            Some(process) => matches!(process.child.try_wait(), Ok(None)),
             None => false,
         }
     }
@@ -359,10 +359,10 @@ impl LiveWorker {
     /// and exit, returning the observed `DrainOutcomeRecord`. Only uses SIGKILL if `timeout`
     /// expires.
     fn graceful_stop(&self, timeout: Duration) -> DrainOutcomeRecord {
-        let mut child_opt = self.child.lock().unwrap_or_else(poison).take();
+        let mut process = self.process.lock().unwrap_or_else(poison).take();
         let mut forced_kill = false;
         let mut exit_code = None;
-        if let Some(child) = child_opt.as_mut() {
+        if let Some(child) = process.as_mut().map(|p| &mut p.child) {
             let pid = child.id();
             let _ = Command::new("kill")
                 .arg("-TERM")
@@ -418,10 +418,7 @@ impl LiveWorker {
 
 impl Drop for LiveWorker {
     fn drop(&mut self) {
-        if let Some(child) = self.child.lock().unwrap_or_else(poison).as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        drop(self.process.get_mut().unwrap_or_else(poison).take());
         let _ = std::fs::remove_file(&self.config_path);
     }
 }
@@ -3183,7 +3180,7 @@ fn spawn_and_wait_ready(
                             accounting: engine
                                 .get("accounting")
                                 .and_then(|value| serde_json::from_value(value.clone()).ok()),
-                            child: Mutex::new(Some(child)),
+                            process: Mutex::new(Some(WorkerProcess::resident(child))),
                             config_path,
                             drain_outcome,
                         },
@@ -3648,6 +3645,8 @@ fn reconcile_device_reservations(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    mod paired;
     use super::*;
     use crate::server::router::router;
     use crate::server::state::AppState;
@@ -3855,7 +3854,7 @@ mod tests {
             instance_id: None,
             degradation: None,
             accounting: None,
-            child: Mutex::new(Some(child)),
+            process: Mutex::new(Some(WorkerProcess::resident(child))),
             config_path: PathBuf::new(),
             drain_outcome: Arc::new(Mutex::new(None)),
         };
@@ -6092,10 +6091,10 @@ httpd.serve_forever()
             for dead_id in ["slow", "crasher"] {
                 let slot = inner.slots.iter().find(|s| s.spec.id == dead_id).unwrap();
                 if let SlotPhase::Resident(ref w) = slot.phase
-                    && let Some(mut child) = w.child.lock().unwrap_or_else(poison).take()
+                    && let Some(mut process) = w.process.lock().unwrap_or_else(poison).take()
                 {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    let _ = process.child.kill();
+                    let _ = process.child.wait();
                 }
             }
         }
@@ -7844,7 +7843,7 @@ mod production_reclamation_tests {
                 instance_id: Some("w1".to_owned()),
                 degradation: None,
                 accounting: None,
-                child: Mutex::new(None),
+                process: Mutex::new(None),
                 config_path: dir.path().join("worker.json"),
                 drain_outcome: Arc::new(Mutex::new(None)),
             }));
@@ -8849,7 +8848,7 @@ httpd.serve_forever()
                 instance_id: Some(named.instance_id.clone()),
                 degradation: None,
                 accounting: None,
-                child: Mutex::new(None),
+                process: Mutex::new(None),
                 config_path: dir.path().join("worker.json"),
                 drain_outcome: Arc::new(Mutex::new(None)),
             }));
@@ -9119,7 +9118,7 @@ httpd.serve_forever()
                 instance_id: Some(named.instance_id.clone()),
                 degradation: None,
                 accounting: None,
-                child: Mutex::new(None),
+                process: Mutex::new(None),
                 config_path: dir.path().join("worker.json"),
                 drain_outcome: Arc::new(Mutex::new(None)),
             }));

@@ -198,6 +198,40 @@ impl CardStack {
                 "worker sets require complete card session accounting".into(),
             ));
         }
+        Self::build(dims, options, devices, admission, table, payload, routes, 1)
+    }
+
+    // No normal caller can opt into set grants. The paired fixture feeds the
+    // same eager plan to both the supervisor and this constructor.
+    #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+    pub(super) fn paired_fixture(
+        dims: &StepDims,
+        options: &StepOptions,
+        table: &ShardTable,
+    ) -> Result<(Self, Vec<ResidentState>), EngError> {
+        Self::build(
+            dims,
+            options,
+            &[0, 1],
+            &crate::family::project::cuda::served_admission(),
+            table,
+            None,
+            uniform_routes(2, RingTransport::HostStaged),
+            2,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        dims: &StepDims,
+        options: &StepOptions,
+        devices: &[usize],
+        admission: &Admission,
+        table: &ShardTable,
+        payload: Option<usize>,
+        routes: Vec<Vec<LinkTransport>>,
+        expected_books: usize,
+    ) -> Result<(Self, Vec<ResidentState>), EngError> {
         let yarn = card_yarn(dims)?;
         let combine_moe_sum = combine_moe_sum_from_env();
         let ring_payload = payload
@@ -217,7 +251,7 @@ impl CardStack {
             sync_broadcasts,
             combine_moe_sum,
         )?;
-        if transport.ledgers.len() != 1 {
+        if transport.ledgers.len() != expected_books {
             return Err(EngError::MemoryPlan(
                 "worker sets require complete card session accounting".into(),
             ));
@@ -325,6 +359,13 @@ impl CardStack {
 
     pub(crate) fn resource_ledger(&self) -> &Arc<ResourceLedger> {
         &self.transport.ledgers[0]
+    }
+
+    pub(super) fn state_ledger(&self, card: usize) -> &Arc<ResourceLedger> {
+        match self.transport.ledgers.as_slice() {
+            [shared] => shared,
+            per_card => &per_card[card],
+        }
     }
 
     pub(crate) fn combine_moe_sum(&self) -> bool {
