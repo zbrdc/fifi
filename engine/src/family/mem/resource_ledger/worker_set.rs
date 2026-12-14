@@ -6,10 +6,69 @@ use super::*;
 mod backing;
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod physical;
+
 use PhysicalMemoryDomain::{DiscreteDevice, HostRam};
 use ResourceCategory::{ExecutionWorkspace, StagingBuffers};
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) use backing::WorkerBacking;
+
+/// Use only grant metadata, never guards or ledger Arcs: the observation must
+/// not keep either parent publication alive beyond its worker.
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn assert_pair_records(pair: &[WorkerGrantSpec], pid: u32, live: bool) {
+    let [lead, other] = pair else {
+        panic!("expected two grants")
+    };
+    assert_eq!(lead.directory, other.directory);
+    assert_ne!(lead.device_key, other.device_key);
+    assert_ne!(lead.parent_instance_id, other.parent_instance_id);
+    let reader = HostPhysicalBridge::new(
+        lead.directory.clone(),
+        std::process::id(),
+        None,
+        CrossProcessTopologyKind::Discrete,
+    );
+    let lock = reader.lock_exclusive().unwrap();
+    let snapshot = reader.snapshot_peers_locked(&lock).unwrap();
+    for (index, spec) in pair.iter().enumerate() {
+        let id = (spec.parent_instance_id, spec.grant_id);
+        let mut issued = snapshot
+            .peers
+            .iter()
+            .filter(|p| p.instance_id == id.0)
+            .flat_map(|p| p.state.issued_grants.iter().map(move |g| (p, g)))
+            .filter(|(_, g)| g.grant_id == id.1);
+        let mut claims = snapshot
+            .peers
+            .iter()
+            .filter(|p| p.state.claim_grant == Some(id));
+        if live {
+            let (parent, grant) = issued.next().expect("missing resident grant");
+            let worker = claims.next().expect("missing resident claim");
+            let member = grant.device_set.expect("missing device set");
+            assert_eq!(parent.pid, spec.parent_pid);
+            assert_eq!(worker.pid, pid);
+            assert_eq!(parent.device_key, spec.device_key);
+            assert_eq!(grant.device_key, spec.device_key);
+            assert_eq!(worker.device_key, spec.device_key);
+            assert_eq!(grant.authorized_bytes, spec.authorized_bytes);
+            assert_eq!(
+                (member.lead_instance, member.lead_grant),
+                (lead.parent_instance_id, lead.grant_id)
+            );
+            assert_eq!((member.index, member.count), (index, pair.len()));
+            assert_eq!(member.worker_pid, (index == 0).then_some(pid));
+        }
+        assert!(
+            issued.next().is_none(),
+            "duplicate or unreleased grant {id:?}"
+        );
+        assert!(
+            claims.next().is_none(),
+            "duplicate or unreleased claim {id:?}"
+        );
+    }
+}
 
 /// Fresh observation supplied by the supervisor under the publication lock.
 /// `free` includes the cgroup clamp, before deducting floor and promises.

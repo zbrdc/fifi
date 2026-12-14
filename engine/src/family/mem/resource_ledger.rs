@@ -1648,6 +1648,14 @@ pub(crate) struct CommittedAllocation {
 }
 
 impl CommittedAllocation {
+    #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn assert_funded_by(&self, ledger: &Arc<ResourceLedger>) {
+        assert!(
+            self.active && Arc::ptr_eq(&self.ledger, ledger),
+            "state bound to a different ledger than its backing"
+        );
+    }
+
     #[inline]
     pub(crate) const fn owner(&self) -> ResourceOwnerId {
         self.owner

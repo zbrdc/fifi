@@ -1,6 +1,7 @@
 //! Development-only single-slot handoff. No HTTP route: an inherited pipe
 //! drives the real scheduler before *and* after publication.
 use super::*;
+use crate::family::mem::{WorkerGrantSpec, resource_ledger::worker_set::assert_pair_records};
 use crate::family::{executor::GenerationState, qwen::qwen36::cuda::paired_fixture as model};
 use crate::kernels::cuda::{device_present, record_device_test_passed};
 use crate::sched::{
@@ -60,6 +61,7 @@ fn child() {
 }
 
 struct Candidate {
+    grants: Vec<WorkerGrantSpec>,
     worker: Arc<LiveWorker>,
     replies: mpsc::Receiver<String>,
 }
@@ -106,6 +108,11 @@ fn prepare(spec: &ManagedSpec, directory: &Path, pin_limit: u64) -> Result<Candi
     let admitted = set
         .reserve(&plan, directory, pin_limit)
         .map_err(|e| e.describe())?;
+    let grants = admitted
+        .grants()
+        .iter()
+        .map(|grant| grant.worker_grant_spec())
+        .collect::<Vec<_>>();
     let mut pending = admitted.spawn(
         Command::new(std::env::current_exe().unwrap())
             .args([TEST, "--ignored", "--test-threads=1", "--nocapture"])
@@ -130,7 +137,15 @@ fn prepare(spec: &ManagedSpec, directory: &Path, pin_limit: u64) -> Result<Candi
         spec.model_dir.display()
     )
     .map_err(|e| e.to_string())?;
-    decode(child, &replies, &spec.model)?;
+    let pid = child.id();
+    let completion = decode(child, &replies, &spec.model);
+    assert_pair_records(&grants, pid, true);
+    if let Err(error) = completion {
+        drop(pending);
+        assert_pair_records(&grants, pid, false);
+        println!("SLOT_REJECTED pid={pid} both_grants_released=true");
+        return Err(error);
+    }
     let process = pending.publish().map_err(|e| e.describe())?;
     let worker = Arc::new(LiveWorker {
         id: spec.id.clone(),
@@ -145,7 +160,11 @@ fn prepare(spec: &ManagedSpec, directory: &Path, pin_limit: u64) -> Result<Candi
         config_path: PathBuf::new(),
         drain_outcome: Default::default(),
     });
-    Ok(Candidate { worker, replies })
+    Ok(Candidate {
+        worker,
+        replies,
+        grants,
+    })
 }
 
 // No speculative victim credit. Admission and model warmup happen while
@@ -285,15 +304,26 @@ fn physical_paired_residency_handoff() {
         assert!(manager.try_lease_resident("resident").is_none());
         let fresh = runtime.block_on(manager.ensure_resident("paired")).unwrap();
         assert!(Arc::ptr_eq(&lease.worker, &fresh.worker));
+        let Candidate {
+            worker,
+            replies,
+            grants,
+        } = candidate;
+        drop(worker);
         let pid = {
             let mut guard = fresh.worker.process.lock().unwrap();
             let child = &mut guard.as_mut().unwrap().child;
-            decode(child, &candidate.replies, &fresh.worker.model).unwrap();
+            assert_pair_records(&grants, child.id(), true);
+            decode(child, &replies, &fresh.worker.model).unwrap();
+            assert_pair_records(&grants, child.id(), true);
             child.id()
         };
-        drop((fresh, lease, candidate));
+        drop((fresh, lease));
+        assert_pair_records(&grants, pid, true);
         manager.stop_all();
         assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        assert_pair_records(&grants, pid, false);
+        println!("SLOT_GRANTS pid={pid} lease=true idle=true released=true");
         println!(
             "SLOT_SETTLED order={order:?} pin_refused=true wrong_model_refused=true leased_refused=true decoded_after_lease=true reaped=true"
         );

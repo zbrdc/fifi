@@ -454,6 +454,12 @@ impl ResidentState {
         &self,
         ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,
     ) {
+        // Eager worker states skip the late-binding path. Check the actual
+        // argument against the committed charge before that early return.
+        #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+        if let StateFunding::Funded(Some(charge)) = &self.funding {
+            charge.assert_funded_by(ledger);
+        }
         self.bind_resource_ledger_with(ledger, true);
     }
 
