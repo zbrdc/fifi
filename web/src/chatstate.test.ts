@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import { deepStrictEqual, ok, strictEqual } from "node:assert";
+import { isDeepStrictEqual } from "node:util";
 import { ChatState, type ChatStorage, type Opened } from "./chatstate.js";
 import { newChatRecord, newUiMessage, type ChatRecord } from "./store.js";
 
@@ -9,6 +10,9 @@ interface Op {
   kind: "get" | "put" | "list" | "update" | "delete";
   id: string | null;
   seq: number;
+  /** For a put: the record the model handed storage, and what it held when it did. */
+  record?: ChatRecord;
+  value?: ChatRecord;
   settle(outcome: Outcome): void;
 }
 
@@ -18,15 +22,35 @@ const clone = <T>(value: T): T => structuredClone(value);
  *  that has answered. A wait that sees nothing of it in a whole round of the event loop knows
  *  that the model has done what it can for now. */
 let seen = 0;
+/** How many calls of the model have been made and have not answered yet. */
+let outstanding = 0;
+/** How many storage operations have been made and have not ended yet. */
+let inFlight = 0;
+/** How many calls a storage that makes them as timer tasks has been given and has not made
+ *  yet. */
+let scheduled = 0;
 
-/** Counts every call of the model that answers, so that a wait can tell what the model has
- *  done. */
+/** Starts the counts afresh: a run that failed part of the way through must not leave what it
+ *  had not answered behind for the next one. */
+function reset(): void {
+  seen = 0;
+  outstanding = 0;
+  inFlight = 0;
+  scheduled = 0;
+}
+
+/** Counts every call of the model that answers, and the calls that have not answered yet, so
+ *  that a wait can tell what the model has done and what it still owes. */
 function watch(state: ChatState): ChatState {
   for (const name of ["save", "open", "list", "rename", "deleteChat"] as const) {
     const call = state[name].bind(state) as (...args: unknown[]) => Promise<unknown>;
-    (state as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => call(...args).finally(() => {
-      seen += 1;
-    });
+    (state as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
+      outstanding += 1;
+      return call(...args).finally(() => {
+        outstanding -= 1;
+        seen += 1;
+      });
+    };
   }
   return state;
 }
@@ -66,7 +90,7 @@ class FakeStorage implements ChatStorage {
       this.rows.set(chat.id, value);
       // What the model is handed is a copy: the row storage keeps is storage's own.
       return clone(value);
-    });
+    }, { record: chat, value });
   }
 
   listChats(): Promise<ChatRecord[]> {
@@ -92,12 +116,13 @@ class FakeStorage implements ChatStorage {
     });
   }
 
-  private park<T>(kind: Op["kind"], id: string | null, apply: () => T): Promise<T> {
+  private park<T>(kind: Op["kind"], id: string | null, apply: () => T, given: Partial<Op> = {}): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const op: Op = {
         kind,
         id,
         seq: ++this.seq,
+        ...given,
         settle: (outcome: Outcome) => {
           const at = this.open.indexOf(op);
           if (at < 0) throw new Error("an operation ended twice: " + kind);
@@ -105,6 +130,7 @@ class FakeStorage implements ChatStorage {
             throw new Error("an operation on " + id + " ran before an earlier one: " + kind);
           }
           this.open.splice(at, 1);
+          inFlight -= 1;
           seen += 1;
           if (outcome === "fail") {
             const entry = { op, kind, id, result: "failed" as const };
@@ -123,6 +149,7 @@ class FakeStorage implements ChatStorage {
         },
       };
       this.open.push(op);
+      inFlight += 1;
       seen += 1;
       this.onMade(op);
     });
@@ -145,15 +172,47 @@ class FakeStorage implements ChatStorage {
   }
 }
 
-function world() {
+/** Storage that makes every call as a timer task: what an implementation that schedules its
+ *  storage calls that way gives the model. The waits of the harness must drive it as they drive
+ *  storage that is called at once. */
+function delayed(storage: FakeStorage): ChatStorage {
+  const calls = ["getChat", "putChat", "listChats", "updateChat", "deleteChat"];
+  return new Proxy(storage, {
+    get: (target, name) => {
+      const member = Reflect.get(target, name) as unknown;
+      if (typeof name !== "string" || typeof member !== "function" || !calls.includes(name)) return member;
+      return (...args: unknown[]) => {
+        scheduled += 1;
+        return new Promise<void>((resolve) => setTimeout(resolve, 0)).then(() => {
+          scheduled -= 1;
+          return (member as (...given: unknown[]) => Promise<unknown>).apply(target, args);
+        });
+      };
+    },
+  });
+}
+
+function world(delay = false) {
+  reset();
   const storage = new FakeStorage();
   const notices: string[] = [];
-  const state = watch(new ChatState(storage, (text) => {
+  const state = watch(new ChatState(delay ? delayed(storage) : storage, (text) => {
     notices.push(text);
   }));
   storage.isDead = (id) => state.isDead(id);
   return { storage, notices, state };
 }
+
+/** Every deterministic test is run twice: against storage that is called at once, and against
+ *  storage whose every call is made as a timer task, so that the waits of the harness drive an
+ *  implementation that schedules its storage calls that way as well. */
+const tests = (name: string, body: (w: ReturnType<typeof world>) => Promise<void>): void => {
+  for (const delay of [false, true]) {
+    test(delay ? name + " (storage calls made as timer tasks)" : name, { timeout: 30_000 }, async () => {
+      await body(world(delay));
+    });
+  }
+};
 
 /** Lets everything that is waiting on a promise run, and a turn of the event loop's own tasks
  *  after it: the model does its work in microtasks, and an implementation that schedules a turn
@@ -169,12 +228,23 @@ const flush = async (): Promise<void> => {
  *  in microtasks, and an implementation that schedules a turn of its own as a task, or on a
  *  timer, is given the time to do it. */
 const drain = async (): Promise<void> => {
-  for (let round = 0; round < 1000; round += 1) {
+  let stalled = 0;
+  for (let round = 0; round < 100000; round += 1) {
     const before = seen;
     await flush();
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
     for (let tick = 0; tick < 8; tick += 1) await Promise.resolve();
-    if (seen === before) return;
+    if (seen !== before || scheduled > 0) {
+      stalled = 0;
+      continue;
+    }
+    // Nothing moved in a whole round of the event loop. A call that has not answered and has no
+    // operation in flight is still to be given one: it is waited for, however long the model
+    // takes to schedule it, and one that is never given one is told from one that is slow by
+    // the number of rounds it is given.
+    if (outstanding === 0 || inFlight > 0) return;
+    stalled += 1;
+    if (stalled >= 200) throw new Error("the model left a call unanswered");
   }
   throw new Error("the model did not come to rest");
 };
@@ -192,12 +262,20 @@ async function run(
   storage: FakeStorage,
   keep: (op: Op) => boolean = () => false,
   outcome: Outcome = "ok",
-  wait: () => Promise<void> = drain
+  wait: () => Promise<void> = drain,
+  patient = true
 ): Promise<void> {
-  for (let ended = 0; ended < 1000; ended += 1) {
+  for (let ended = 0; ended < 100000; ended += 1) {
     const next = storage.releasable().find((op) => !keep(op));
-    if (next === undefined) return;
-    next.settle(outcome);
+    if (next !== undefined) {
+      next.settle(outcome);
+      await wait();
+      continue;
+    }
+    // Nothing can end now. What the model still owes is waited for: a call that has not
+    // answered and has no operation in flight, or a call a storage that makes them as timer
+    // tasks has not made yet. A wait that is not patient leaves that to the one that calls it.
+    if (!patient || (scheduled === 0 && (outstanding === 0 || storage.open.length > 0))) return;
     await wait();
   }
   throw new Error("storage operations did not come to an end");
@@ -221,8 +299,7 @@ async function stored(w: ReturnType<typeof world>, record: ChatRecord): Promise<
 const texts = (record: ChatRecord | null | undefined): string[] =>
   (record?.messages ?? []).map((m) => m.content);
 
-test("a save has landed only when its transaction has committed, and a failed one keeps the record", async () => {
-  const w = world();
+tests("a save has landed only when its transaction has committed, and a failed one keeps the record", async (w) => {
   const a = chat("a", "one");
   const saving = w.state.save(a);
   await drain();
@@ -252,8 +329,7 @@ test("a save has landed only when its transaction has committed, and a failed on
   deepStrictEqual(w.storage.problems, []);
 });
 
-test("the saves of one chat run one after the other, and a read takes its turn among them", async () => {
-  const w = world();
+tests("the saves of one chat run one after the other, and a read takes its turn among them", async (w) => {
   const one = chat("a", "one");
   const two = chat("a", "two");
   const three = chat("a", "three");
@@ -281,8 +357,7 @@ test("the saves of one chat run one after the other, and a read takes its turn a
   strictEqual(w.state.heldRecord("a"), undefined);
 });
 
-test("a later save is not released when an earlier one lands", async () => {
-  const w = world();
+tests("a later save is not released when an earlier one lands", async (w) => {
   const first = chat("a", "one");
   const second = chat("a", "two");
   w.state.save(first);
@@ -296,8 +371,36 @@ test("a later save is not released when an earlier one lands", async () => {
   deepStrictEqual(w.storage.rows.get("a"), second);
 });
 
-test("a later choice is not replaced by an older read", async () => {
-  const w = world();
+tests("a write of a record does not release it while a later save of the same record is still to come", async (w) => {
+  const a = chat("a", "one");
+  // A read is in flight: two saves of the record wait for it, one after the other, with
+  // another read between them.
+  const first = w.state.open("a");
+  w.state.save(a);
+  const second = w.state.open("a");
+  w.state.save(a);
+  await drain();
+  deepStrictEqual(w.storage.open.map((op) => op.kind), ["get"]);
+  // The first save takes its turn, and storage is given the record as it is now.
+  at(w.storage, 0).settle("ok");
+  await drain();
+  deepStrictEqual(w.storage.open.map((op) => op.kind), ["put"]);
+  // The record changes after storage was given the first save.
+  a.messages.push(newUiMessage("user", "two"));
+  // The first write lands: it carried the record as it was when storage was given it, and the
+  // second save, which writes what the record holds now, is still to come.
+  at(w.storage, 0).settle("ok");
+  await drain();
+  deepStrictEqual(texts(w.storage.rows.get("a")!), ["one"]);
+  strictEqual(w.state.heldRecord("a"), a);
+  await run(w.storage);
+  deepStrictEqual(texts(w.storage.rows.get("a")!), ["one", "two"]);
+  strictEqual(w.state.heldRecord("a"), undefined);
+  await first;
+  await second;
+});
+
+tests("a later choice is not replaced by an older read", async (w) => {
   await stored(w, chat("a", "one"));
   await stored(w, chat("b", "one"));
   const first = w.state.open("a");
@@ -317,8 +420,7 @@ test("a later choice is not replaced by an older read", async () => {
   deepStrictEqual(await third, { kind: "ignored" });
 });
 
-test("a chat whose deletion is waiting is not opened, before or after its read", async () => {
-  const w = world();
+tests("a chat whose deletion is waiting is not opened, before or after its read", async (w) => {
   await stored(w, chat("a", "one"));
   const opening = w.state.open("a");
   await drain();
@@ -335,8 +437,7 @@ test("a chat whose deletion is waiting is not opened, before or after its read",
   ok(!w.storage.rows.has("a"));
 });
 
-test("a failed delete keeps what the save it skipped was carrying", async () => {
-  const w = world();
+tests("a failed delete keeps what the save it skipped was carrying", async (w) => {
   const first = chat("a", "one");
   const second = chat("a", "two");
   w.state.save(first);
@@ -368,8 +469,7 @@ test("a failed delete keeps what the save it skipped was carrying", async () => 
   deepStrictEqual(w.storage.problems, []);
 });
 
-test("a delete that succeeds leaves nothing, whatever ends afterwards", async () => {
-  const w = world();
+tests("a delete that succeeds leaves nothing, whatever ends afterwards", async (w) => {
   const a = chat("a", "one");
   w.state.save(a);
   await drain();
@@ -396,8 +496,7 @@ test("a delete that succeeds leaves nothing, whatever ends afterwards", async ()
   deepStrictEqual(w.storage.problems, []);
 });
 
-test("a delete that succeeds while the chat is still generating holds nothing of it, before or after the generation ends", async () => {
-  const w = world();
+tests("a delete that succeeds while the chat is still generating holds nothing of it, before or after the generation ends", async (w) => {
   const a = chat("a", "one");
   await stored(w, a);
   w.state.runStarted(a);
@@ -424,8 +523,7 @@ test("a delete that succeeds while the chat is still generating holds nothing of
   deepStrictEqual(w.storage.problems, []);
 });
 
-test("a list read that took its copy before a delete was asked for does not bring the chat back", async () => {
-  const w = world();
+tests("a list read that took its copy before a delete was asked for does not bring the chat back", async (w) => {
   await stored(w, chat("a", "one"));
   const listing = w.state.list();
   await drain();
@@ -438,8 +536,7 @@ test("a list read that took its copy before a delete was asked for does not brin
   deepStrictEqual(listed.chats, []);
 });
 
-test("a list read keeps a record released while it was in flight; a failed read offers only what the page holds", async () => {
-  const w = world();
+tests("a list read keeps a record released while it was in flight; a failed read offers only what the page holds", async (w) => {
   const a = chat("a", "one");
   w.state.save(a);
   const listing = w.state.list();
@@ -468,8 +565,7 @@ test("a list read keeps a record released while it was in flight; a failed read 
   await run(w.storage);
 });
 
-test("a generation's own record is what the list and a reopened chat show, and it is kept when the generation ends without a save", async () => {
-  const w = world();
+tests("a generation's own record is what the list and a reopened chat show, and it is kept when the generation ends without a save", async (w) => {
   const a = chat("a", "one");
   w.state.runStarted(a);
   const listing = w.state.list();
@@ -495,8 +591,7 @@ test("a generation's own record is what the list and a reopened chat show, and i
   deepStrictEqual(w.storage.rows.get("a"), a);
 });
 
-test("a delete that fails while a chat is generating keeps the reply the generation had produced", async () => {
-  const w = world();
+tests("a delete that fails while a chat is generating keeps the reply the generation had produced", async (w) => {
   const a = chat("a", "one");
   await stored(w, a);
   w.state.runStarted(a);
@@ -521,8 +616,7 @@ test("a delete that fails while a chat is generating keeps the reply the generat
   deepStrictEqual(w.storage.problems, []);
 });
 
-test("a delete that fails keeps what a generation produced when it ended during the deletion without a save", async () => {
-  const w = world();
+tests("a delete that fails keeps what a generation produced when it ended during the deletion without a save", async (w) => {
   const a = chat("a", "one");
   await stored(w, a);
   w.state.runStarted(a);
@@ -554,8 +648,7 @@ test("a delete that fails keeps what a generation produced when it ended during 
   deepStrictEqual(w.storage.problems, []);
 });
 
-test("a generation that ends without a save keeps what it produced when an older save lands", async () => {
-  const w = world();
+tests("a generation that ends without a save keeps what it produced when an older save lands", async (w) => {
   const a = chat("a", "one");
   await stored(w, a);
   w.state.runStarted(a);
@@ -590,8 +683,7 @@ test("a generation that ends without a save keeps what it produced when an older
   deepStrictEqual(w.storage.problems, []);
 });
 
-test("a save asked for before a generation ends, that storage has not been given yet, writes the record as the generation leaves it", async () => {
-  const w = world();
+tests("a save asked for before a generation ends, that storage has not been given yet, writes the record as the generation leaves it", async (w) => {
   const a = chat("a", "one");
   await stored(w, a);
   // A read is in flight: the save asked for while it is takes its turn after it.
@@ -621,8 +713,7 @@ test("a save asked for before a generation ends, that storage has not been given
   deepStrictEqual(w.storage.problems, []);
 });
 
-test("a save of another record of the chat, that storage has not been given yet, does not stand for the record a generation leaves", async () => {
-  const w = world();
+tests("a save of another record of the chat, that storage has not been given yet, does not stand for the record a generation leaves", async (w) => {
   const a = chat("a", "one");
   await stored(w, a);
   // A read is in flight, and a save of the record the page has is waiting for its turn behind
@@ -657,8 +748,7 @@ test("a save of another record of the chat, that storage has not been given yet,
   deepStrictEqual(w.storage.problems, []);
 });
 
-test("a delete that fails keeps the record a generation of another record of the chat left, though a save of the first is waiting", async () => {
-  const w = world();
+tests("a delete that fails keeps the record a generation of another record of the chat left, though a save of the first is waiting", async (w) => {
   const a = chat("a", "one");
   await stored(w, a);
   const opening = w.state.open("a");
@@ -692,8 +782,7 @@ test("a delete that fails keeps the record a generation of another record of the
   deepStrictEqual(w.storage.problems, []);
 });
 
-test("a chat whose deletion is waiting, or done, takes no new generation", async () => {
-  const w = world();
+tests("a chat whose deletion is waiting, or done, takes no new generation", async (w) => {
   const a = chat("a", "one");
   await stored(w, a);
   const deleting = w.state.deleteChat("a");
@@ -732,8 +821,7 @@ test("a chat whose deletion is waiting, or done, takes no new generation", async
   deepStrictEqual(w.storage.problems, []);
 });
 
-test("a rename takes its turn among the chat's saves, and a chat that is being deleted is not renamed", async () => {
-  const w = world();
+tests("a rename takes its turn among the chat's saves, and a chat that is being deleted is not renamed", async (w) => {
   const a = chat("a", "one");
   w.state.save(a);
   const renaming = w.state.rename("a", "New title");
@@ -782,6 +870,87 @@ test("a rename takes its turn among the chat's saves, and a chat that is being d
   deepStrictEqual(w.storage.problems, []);
 });
 
+tests("a generation of the record a waiting save was started for takes the place of the record an earlier generation left", async (w) => {
+  const b = chat("a", "one");
+  await stored(w, b);
+  // A read is in flight, and a save of the record the page has is waiting for its turn behind
+  // it: storage has not been given that save yet.
+  const opening = w.state.open("a");
+  await drain();
+  w.state.save(b);
+  await drain();
+  deepStrictEqual(w.storage.open.map((op) => op.kind), ["get"]);
+  // A generation of another record of the same chat ends without a save of its own: the page
+  // holds what it left.
+  const c = clone(b);
+  w.state.runStarted(c);
+  c.messages.push(newUiMessage("assistant", "from the first generation"));
+  w.state.runEnded(c);
+  strictEqual(w.state.heldRecord("a"), c);
+  // A generation of the record the waiting save was started for ends before that save has
+  // reached storage: what it leaves is the newest record the page has, and it is what is held.
+  w.state.runStarted(b);
+  b.messages.push(newUiMessage("assistant", "from the second generation"));
+  w.state.runEnded(b);
+  strictEqual(w.state.heldRecord("a"), b);
+  at(w.storage, 0).settle("ok");
+  await drain();
+  deepStrictEqual(w.storage.open.map((op) => op.kind), ["put"]);
+  at(w.storage, 0).settle("ok");
+  await drain();
+  // The waiting save wrote the record as the second generation left it, and nothing is held.
+  ok(texts(w.storage.rows.get("a")).includes("from the second generation"));
+  strictEqual(w.state.heldRecord("a"), undefined);
+  await opening;
+  deepStrictEqual(w.storage.problems, []);
+});
+
+tests("a rename that a delete cancelled leaves its title with the page: the list and an opened chat show it, and a later save puts it", async (w) => {
+  const a = chat("a", "one");
+  await stored(w, a);
+  // A read is in flight: the rename asked for while it is waits for its turn behind it.
+  const opening = w.state.open("a");
+  await drain();
+  const renaming = w.state.rename("a", "New title");
+  await drain();
+  deepStrictEqual(w.storage.open.map((op) => op.kind), ["get"]);
+  // The delete is asked for before storage has been given the rename: the rename is not
+  // written, and the delete waits for the read.
+  const deleting = w.state.deleteChat("a");
+  await drain();
+  deepStrictEqual(w.storage.open.map((op) => op.kind), ["get"]);
+  at(w.storage, 0).settle("ok");
+  await drain();
+  deepStrictEqual(w.storage.open.map((op) => op.kind), ["delete"]);
+  at(w.storage, 0).settle("fail");
+  await renaming;
+  strictEqual(await deleting, false);
+  ok(!w.state.isDead("a"));
+  strictEqual(w.storage.rows.get("a")!.title, "chat a");
+  // The chat is whole again, and its title is not in storage: the page is shown the title it
+  // gave, in the list and when the chat is opened.
+  const listing = w.state.list();
+  await drain();
+  await run(w.storage);
+  const listed = await listing;
+  strictEqual(listed.stored, true);
+  strictEqual(listed.chats[0]!.title, "New title");
+  const reopening = w.state.open("a");
+  await drain();
+  await run(w.storage);
+  const opened = await reopening;
+  if (opened.kind !== "show") throw new Error("the chat was not shown: " + opened.kind);
+  strictEqual(opened.record?.title, "New title");
+  deepStrictEqual(texts(opened.record), ["one"]);
+  // A save of the chat puts the title.
+  w.state.save(a);
+  await drain();
+  await run(w.storage);
+  strictEqual(w.storage.rows.get("a")!.title, "New title");
+  await opening;
+  deepStrictEqual(w.storage.problems, []);
+});
+
 /** A small generator with a seed, so that a sequence that fails can be run again. */
 function generator(seed: number): () => number {
   let a = seed >>> 0;
@@ -827,12 +996,16 @@ interface Ticket extends TurnFields {
   done: boolean;
   /** When it was asked for. */
   turn: number;
+  /** The record the page handed the model for this save. */
+  obj: ChatRecord;
 }
 
 /** One put storage was asked for: the save it writes, what it must write, and when it ended. */
 interface Write {
   ticket: Ticket;
   expected: ChatRecord;
+  /** Which write of the chat this is, counted from the first. */
+  number: number;
   endedAt: number;
 }
 
@@ -856,8 +1029,10 @@ interface Rename extends TurnFields {
 type Turn = Read | Ticket | Rename;
 
 /**
- * One seeded run: a few chats, each with one record that is changed in place as the page
- * changes it, driven through saves, generations, opens, list reads, deletes and renames while
+ * One seeded run: a few chats, each with one record that the page changes in place — and
+ * snapshots of it that it hands the model when a save of the chat is still waiting, so that
+ * every write can be told from the others — driven through saves, generations, opens, list
+ * reads, deletes and renames while
  * storage operations are held, answered late and made to fail. What is checked after every
  * step, and when everything has ended, is what the page may show and what storage may hold.
  *
@@ -890,9 +1065,15 @@ class Scenario {
   private failure: Error | null = null;
   /** Every save asked for a chat, in the order they were asked. */
   private readonly tickets = new Map<string, Ticket[]>();
-  /** The chats whose generation ended without a save of its record, and when: the page holds
-   *  that record until a save asked for after the end has landed. */
-  private readonly endedUnsaved = new Map<string, number>();
+  /** The newest record the page handed the model for a chat — a save's, or the record a
+   *  generation left — and how many writes of the chat storage had been given by then: the page
+   *  holds that record until a write of that very record, given to storage after it was handed
+   *  over, has landed. */
+  private readonly handed = new Map<string, { obj: ChatRecord; after: number }>();
+  /** How many writes of a chat storage has been given. */
+  private readonly puts = new Map<string, number>();
+  /** The run's own copy of every snapshot of a record the page handed the model. */
+  private readonly snapshots = new WeakMap<ChatRecord, ChatRecord>();
   /** Every put storage was asked for, by chat, in the order they were asked for. */
   private readonly writes = new Map<string, Write[]>();
   private readonly written = new WeakMap<Op, Write>();
@@ -913,6 +1094,7 @@ class Scenario {
   readonly tally = { shown: 0, ignored: 0, unreadable: 0, lists: 0, unreadableLists: 0, endedUnsaved: 0 };
 
   constructor(private readonly random: () => number) {
+    reset();
     this.state = watch(new ChatState(this.storage, (text) => {
       this.notices.push(text);
     }));
@@ -949,33 +1131,33 @@ class Scenario {
         this.storage.problems.push("storage was given an operation that no turn was waiting for: " + op.kind + " " + op.id);
         return;
       }
-      turn.op = op;
+      // An operation is given for the turn of its own kind, and for the save, of the turn that
+      // has come, the record the page handed the model: no other save's record may be written
+      // in its place.
+      const wants = op.kind === "put" ? "save" : op.kind === "update" ? "rename" : "read";
+      if (turn.kind !== wants) {
+        this.storage.problems.push("a " + (op.kind === "get" ? "read" : op.kind) + " was made for the turn of a " + turn.kind + ": " + op.id);
+        return;
+      }
       if (op.kind === "put") {
-        if (turn.kind !== "save") {
-          this.storage.problems.push("a put was made for the turn of a " + turn.kind + ": " + op.id);
+        const ticket = turn as Ticket;
+        const expected = this.contentOf(ticket.obj, op.id);
+        if (op.record !== ticket.obj && !isDeepStrictEqual(op.value, expected)) {
+          this.storage.problems.push("a put was given a record that is not the one of the save whose turn had come: " + op.id);
           return;
         }
-        // What the put must write is the page's record as it is now — the page changes its
-        // record in place, so a put that is asked for late carries the later changes — under
-        // the newest title asked for by now.
-        const shadow = this.shadow.get(op.id)!;
-        const title = this.titles.get(op.id);
-        const write: Write = { ticket: turn, expected: { ...clone(shadow), title: title ?? shadow.title }, endedAt: 0 };
+        const number = (this.puts.get(op.id) ?? 0) + 1;
+        this.puts.set(op.id, number);
+        const write: Write = { ticket, expected: clone(expected), number, endedAt: 0 };
         this.written.set(op, write);
         const writes = this.writes.get(op.id);
         if (writes === undefined) this.writes.set(op.id, [write]);
         else writes.push(write);
+        turn.op = op;
         return;
       }
-      if (op.kind === "update") {
-        if (turn.kind !== "rename") {
-          this.storage.problems.push("an update was made for the turn of a " + turn.kind + ": " + op.id);
-          return;
-        }
-        this.writtenRename.set(op, turn);
-        return;
-      }
-      if (turn.kind !== "read") this.storage.problems.push("a read was made for the turn of a " + turn.kind + ": " + op.id);
+      turn.op = op;
+      if (op.kind === "update") this.writtenRename.set(op, turn as Rename);
     };
     this.storage.onEnded = (op, entry) => {
       // The turn this operation was given for has ended, and the turn that was waiting for it
@@ -1001,18 +1183,23 @@ class Scenario {
         const write = this.written.get(op);
         if (write === undefined) return;
         // What storage was asked to write, and has written, is what the run expected of it.
-        deepStrictEqual(entry.result, write.expected, "a put wrote something else than the chat's record as it was when storage was asked to write it: " + entry.id);
+        deepStrictEqual(entry.result, write.expected, "a put wrote something else than the record of the save it was given for, as it was when storage was asked to write it: " + entry.id);
         write.ticket.landed = true;
         write.endedAt = ++this.ended;
-        // A save asked for after a generation ended without one has landed: the page holds
+        // A write of the record the page handed over last, given to storage after it was handed
+        // over, has landed, and no other save of that record is still to come: the page holds
         // that record no longer.
-        const unsavedSince = this.endedUnsaved.get(entry.id as string);
-        if (unsavedSince !== undefined && write.ticket.turn > unsavedSince) this.endedUnsaved.delete(entry.id as string);
+        const handed = this.handed.get(entry.id as string);
+        const toCome = (this.tickets.get(entry.id as string) ?? []).some((ticket) => ticket !== write.ticket && ticket.obj === write.ticket.obj && !ticket.ended && !ticket.skipped);
+        if (handed !== undefined && handed.obj === write.ticket.obj && write.number > handed.after && !toCome) this.handed.delete(entry.id as string);
         return;
       }
       if (entry.kind === "update") {
         const rename = this.writtenRename.get(op);
         if (rename === undefined) return;
+        // The update wrote the title of the rename whose turn had come.
+        const row = entry.result as ChatRecord | undefined;
+        if (row !== undefined && row.title !== rename.title) this.storage.problems.push("an update wrote another title than the one of the rename whose turn had come: " + entry.id);
         rename.landed = true;
         rename.endedAt = ++this.ended;
         return;
@@ -1071,8 +1258,9 @@ class Scenario {
       if (opened.kind !== "show") throw new Error("a chat that was not deleted cannot be opened: " + id);
       const read = this.storage.log.find((entry) => entry.op === turn.op);
       if (read === undefined || read.result === "failed") throw new Error("the last open of " + id + " read nothing");
-      if (this.holds(id)) strictEqual(opened.record, this.records.get(id));
-      else deepStrictEqual(opened.record, (read.result as ChatRecord | undefined) ?? null);
+      const held = this.heldObj(id);
+      if (held !== undefined) strictEqual(opened.record, held);
+      else deepStrictEqual(opened.record, this.titled((read.result as ChatRecord | undefined) ?? null, id));
     }
   }
 
@@ -1136,7 +1324,7 @@ class Scenario {
         throw new Error("the model left something unanswered" + (owed === undefined ? "" : ": the operation of a " + owed.turn.kind + " whose turn had come, for " + owed.id));
       }
       const before = seen;
-      await run(this.storage, undefined, "ok", flush);
+      await run(this.storage, undefined, "ok", flush, false);
       await flush();
       if (before === seen) {
         stalled += 1;
@@ -1153,16 +1341,35 @@ class Scenario {
     return this.deleting.has(id) || this.deleted.has(id);
   }
 
-  /** Whether the page must hold the chat's newest record ahead of storage: a generation's own
-   *  record, a record whose generation ended without a save of it, or a record whose newest
-   *  save has not been written with success. A save that was asked for while the chat was
-   *  being deleted is never written, so its record stays held. */
+  /** Whether the page must hold a record of the chat ahead of storage: the record of a
+   *  generation that is running, or the newest record it handed over, which storage has not
+   *  been given since. A save that was asked for while the chat was being deleted is never
+   *  written, so its record stays held. */
   private holds(id: string): boolean {
     if (this.deleted.has(id)) return false;
-    if (this.running.has(id)) return true;
-    if (this.endedUnsaved.has(id)) return true;
-    const newest = this.tickets.get(id)?.at(-1);
-    return newest !== undefined && !(newest.op !== null && newest.landed);
+    return this.running.has(id) || this.handed.has(id);
+  }
+
+  /** The record the page holds ahead of storage for a chat. */
+  private heldObj(id: string): ChatRecord | undefined {
+    if (this.deleted.has(id)) return undefined;
+    if (this.running.has(id)) return this.records.get(id);
+    return this.handed.get(id)?.obj;
+  }
+
+  /** What the run's own copy says a record the page handed the model holds: the page's record
+   *  as the page has changed it, or a snapshot as it was taken — under the title the model
+   *  gives the record it holds when a rename is asked for. */
+  private contentOf(obj: ChatRecord, id: string): ChatRecord {
+    return obj === this.records.get(id) ? this.shadow.get(id)! : this.snapshots.get(obj)!;
+  }
+
+  /** The stored record as the page is shown it: under the latest title a rename gave the chat,
+   *  whether or not that rename was written. */
+  private titled(record: ChatRecord | null, id: string): ChatRecord | null {
+    if (record === null) return null;
+    const title = this.titles.get(id);
+    return title === undefined ? record : { ...record, title };
   }
 
   /** A turn is asked of a chat: it comes after the turns asked of it before. */
@@ -1193,8 +1400,8 @@ class Scenario {
     return this.turns.get(id)?.at(-1) ?? null;
   }
 
-  /** A save is asked for a chat. */
-  private asked(id: string): Ticket {
+  /** A save is asked for a chat, for the record the page hands the model. */
+  private asked(id: string, obj: ChatRecord): Ticket {
     const ticket: Ticket = {
       kind: "save",
       after: this.last(id),
@@ -1207,6 +1414,7 @@ class Scenario {
       landed: false,
       done: false,
       turn: this.turn,
+      obj,
     };
     this.enqueue(id, ticket);
     const tickets = this.tickets.get(id);
@@ -1237,13 +1445,32 @@ class Scenario {
     shadow.updatedAt = this.turn;
     // A save carries the newest title asked for by the time it is asked.
     shadow.title = this.titles.get(id) ?? shadow.title;
-    const ticket = this.asked(id);
+    const ticket = this.asked(id, this.hand(id, record));
     this.trace.push("save " + id);
-    this.started(this.state.save(record).then(() => {
+    this.started(this.state.save(ticket.obj).then(() => {
       ticket.done = true;
       // The save has ended: storage has answered a write of its own, or it was not written.
       if (!ticket.skipped) ok(ticket.op !== null && ticket.ended, "a save ended without storage having answered a write of its own: " + id);
     }));
+  }
+
+  /** The record the page hands the model for a save: its own, as it does — or, when a save of
+   *  the chat is still waiting, sometimes a snapshot of the record as it is now, so that every
+   *  write can be told from the others. The newest record handed over is what the page holds
+   *  ahead of storage. */
+  private hand(id: string, record: ChatRecord): ChatRecord {
+    const waiting = (this.tickets.get(id) ?? []).some((ticket) => !ticket.ended);
+    // As the web UI does, the page hands the model the same record again while a save of the
+    // chat is still to come; half of the time it hands a snapshot instead, so that each write
+    // can be told from the others.
+    const again = this.random() < 0.5;
+    let given = record;
+    if (waiting && !again) {
+      given = clone(record);
+      this.snapshots.set(given, clone(this.shadow.get(id)!));
+    }
+    this.handed.set(id, { obj: given, after: this.puts.get(id) ?? 0 });
+    return given;
   }
 
   private startRun(id: string): void {
@@ -1262,24 +1489,25 @@ class Scenario {
     shadow.updatedAt = this.turn;
     shadow.title = this.titles.get(id) ?? shadow.title;
     this.trace.push("generation ends for " + id);
-    // A generation that ends without a save of its record — as one that is stopped, or fails,
-    // does — leaves that record with the page until a save asked for after the end has landed;
-    // unless the newest save asked for before the end has not been given to storage yet, for
-    // that one writes the record as it is when the generation ends, and releases it when it
-    // lands.
+    // What the generation leaves is the newest record the page has, and storage has not been
+    // given it: the page holds it until a write of it, given to storage after this, has landed.
+    // Three times in ten the generation ends without a save of its record, as one that is
+    // stopped or fails does.
+    const endsWith = (): void => {
+      this.state.runEnded(record);
+      if (!this.deleted.has(id)) this.handed.set(id, { obj: record, after: this.puts.get(id) ?? 0 });
+    };
     if (this.random() < 0.3) {
       this.tally.endedUnsaved += 1;
-      const newest = this.tickets.get(id)?.at(-1);
-      if (newest === undefined || newest.op !== null) this.endedUnsaved.set(id, this.turn);
-      this.state.runEnded(record);
+      endsWith();
       return;
     }
-    const ticket = this.asked(id);
-    this.started(this.state.save(record).then(() => {
+    const ticket = this.asked(id, this.hand(id, record));
+    this.started(this.state.save(ticket.obj).then(() => {
       ticket.done = true;
       if (!ticket.skipped) ok(ticket.op !== null && ticket.ended, "a save ended without storage having answered a write of its own: " + id);
     }));
-    this.state.runEnded(record);
+    endsWith();
   }
 
   private open(id: string): void {
@@ -1324,7 +1552,7 @@ class Scenario {
   }
 
   private list(): void {
-    const heldAtStart = new Map(IDS.filter((id) => this.holds(id)).map((id) => [id, this.records.get(id)!] as const));
+    const heldAtStart = new Map(IDS.filter((id) => this.holds(id)).map((id) => [id, this.heldObj(id)!] as const));
     this.trace.push("list");
     this.started(
       this.state.list().then((answer) => {
@@ -1362,6 +1590,9 @@ class Scenario {
     const record = this.records.get(id);
     if (record !== undefined) record.title = title;
     this.shadow.get(id)!.title = title;
+    // The model gives the title to the record it holds ahead of storage, when that is a snapshot.
+    const handed = this.handed.get(id);
+    if (handed !== undefined && handed.obj !== record) this.snapshots.get(handed.obj)!.title = title;
     const rename: Rename = { kind: "rename", title, after: this.last(id), earlier: !this.dead(id), started: false, skipped: this.dead(id), op: null, ended: false, landed: false, done: false, endedAt: 0 };
     this.enqueue(id, rename);
     const renames = this.renames.get(id);
@@ -1411,11 +1642,12 @@ class Scenario {
         strictEqual(held, undefined, "a deleted chat is held: " + id);
         continue;
       }
-      if (this.holds(id)) {
-        strictEqual(held, this.records.get(id), "the page does not hold the newest record of " + id);
+      const mine = this.heldObj(id);
+      if (mine !== undefined) {
+        strictEqual(held, mine, "the page does not hold the newest record of " + id);
         if (held === undefined) throw new Error("the page does not hold the newest record of " + id);
         // The record the page holds is what the page made of it, all of it.
-        deepStrictEqual(held, this.shadow.get(id), "the record the page holds is not what the page made of it: " + id);
+        deepStrictEqual(held, this.contentOf(mine, id), "the record the page holds is not what the page made of it: " + id);
         continue;
       }
       strictEqual(held, undefined, "the page holds a record of " + id + " that storage has taken");
@@ -1449,30 +1681,32 @@ class Scenario {
     // log's own copy of that answer.
     const read = storage.log.find((entry) => entry.op === turn.op);
     if (read === undefined) throw new Error("an open that was not stale read nothing: " + id);
+    const held = this.heldObj(id);
     if (read.result === "failed") {
       // The stored copy could not be read: what the page holds is shown, and a chat it holds
       // nothing of cannot be shown. Either way the page is told why.
-      if (!this.holds(id)) {
+      if (held === undefined) {
         strictEqual(opened.kind, "unreadable", "a chat the page holds nothing of was not called unreadable: " + id);
         if (opened.kind !== "unreadable") throw new Error("a chat the page holds nothing of was shown: " + id);
         strictEqual(opened.notice, "Could not open this chat: storage failed", "an unreadable chat was opened without the reason: " + id);
         return;
       }
       if (opened.kind !== "show") throw new Error("a chat the page holds was not shown when its read failed: " + id);
-      strictEqual(opened.record, this.records.get(id), "an older record was opened for " + id);
-      deepStrictEqual(opened.record, this.shadow.get(id), "the record shown for " + id + " is not what the page made of it");
+      strictEqual(opened.record, held, "an older record was opened for " + id);
+      deepStrictEqual(opened.record, this.contentOf(held, id), "the record shown for " + id + " is not what the page made of it");
       strictEqual(opened.notice, "The saved copy of this chat could not be read; showing what this page still holds.", "a chat shown from memory was opened without saying so: " + id);
       return;
     }
     if (opened.kind !== "show") throw new Error("an open that was not stale was ignored: " + id);
     strictEqual(opened.notice, null, "a chat that was read was opened with a notice: " + id);
-    if (this.holds(id)) {
-      strictEqual(opened.record, this.records.get(id), "an older record was opened for " + id);
-      deepStrictEqual(opened.record, this.shadow.get(id), "the record shown for " + id + " is not what the page made of it");
+    if (held !== undefined) {
+      strictEqual(opened.record, held, "an older record was opened for " + id);
+      deepStrictEqual(opened.record, this.contentOf(held, id), "the record shown for " + id + " is not what the page made of it");
     } else {
-      // What is shown is the stored copy this open read: the log's own copy of what that read
-      // answered, which the model was handed and may since have changed.
-      deepStrictEqual(opened.record, (read.result as ChatRecord | undefined) ?? null, "the record shown for " + id + " is not the one its own read answered with");
+      // What is shown is the stored copy this open read — the log's own copy of what that read
+      // answered, which the model was handed and may since have changed — under the latest
+      // title a rename gave the chat.
+      deepStrictEqual(opened.record, this.titled((read.result as ChatRecord | undefined) ?? null, id), "the record shown for " + id + " is not the one its own read answered with");
     }
   }
 
@@ -1489,18 +1723,20 @@ class Scenario {
     const readable = read.result !== "failed";
     if (!readable) this.tally.unreadableLists += 1;
     strictEqual(answer.stored, readable, "the answer does not say whether storage was read");
-    // What each chat of the answer must be. A record the page held when the read started, or
-    // holds now, is the page's own record as the run's copy of it stands at this moment; any
-    // other is the stored record the read itself saw, as the log's own copy of that answer
-    // stands. A record held when the read started and released since is still in the answer
-    // of a read that succeeded.
+    // What each chat of the answer must be. A record the page holds now, or held when the read
+    // started, is that record as the run's own copy of it stands at this moment; any other is
+    // the stored record the read itself saw, as the log's own copy of that answer stands, under
+    // the latest title a rename gave the chat. A record held when the read started and released
+    // since is still in the answer of a read that succeeded.
     const stored = new Map<string, ChatRecord>();
     if (readable) for (const record of read.result as ChatRecord[]) stored.set(record.id, record);
     const expected = new Map<string, ChatRecord>();
     for (const id of IDS) {
       if (this.dead(id)) continue;
-      if (this.holds(id) || (readable && heldAtStart.has(id))) expected.set(id, this.shadow.get(id)!);
-      else if (readable && stored.has(id)) expected.set(id, stored.get(id)!);
+      const now = this.heldObj(id);
+      if (now !== undefined) expected.set(id, this.contentOf(now, id));
+      else if (readable && heldAtStart.has(id)) expected.set(id, this.contentOf(heldAtStart.get(id)!, id));
+      else if (readable && stored.has(id)) expected.set(id, this.titled(stored.get(id)!, id)!);
     }
     deepStrictEqual(
       answer.chats.map((record) => record.id).sort(),
@@ -1514,9 +1750,9 @@ class Scenario {
       );
     }
     for (const record of answer.chats) {
-      if (this.holds(record.id) || heldAtStart.has(record.id)) {
-        strictEqual(record, this.records.get(record.id), "the list shows another record of " + record.id);
-      }
+      const now = this.heldObj(record.id);
+      if (now !== undefined) strictEqual(record, now, "the list shows another record of " + record.id);
+      else if (heldAtStart.has(record.id)) strictEqual(record, heldAtStart.get(record.id), "the list shows another record of " + record.id);
       deepStrictEqual(record, expected.get(record.id), "the list shows a record that is not what it should be: " + record.id);
     }
   }

@@ -9,6 +9,7 @@ declare function setImmediate(run: () => void): void;
 
 declare module "node:test" {
   export function test(name: string, fn: () => void | Promise<void>): void;
+  export function test(name: string, options: { timeout?: number }, fn: () => void | Promise<void>): void;
 }
 
 declare module "node:assert" {
@@ -21,4 +22,8 @@ declare module "node:assert" {
     error?: RegExp | ((err: unknown) => boolean) | (new (...args: never[]) => Error),
     message?: string
   ): Promise<void>;
+}
+
+declare module "node:util" {
+  export function isDeepStrictEqual(actual: unknown, expected: unknown): boolean;
 }
