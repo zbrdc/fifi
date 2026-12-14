@@ -24,13 +24,15 @@ extern "C" {
 #endif
 
 typedef struct inference_cuda_matvec_gguf_args {
-    int type;         /* GGUF tensor type id: 16, 17, 18, 20, 21, 22, 23 or 42 */
-    int k;            /* a positive multiple of the type's block size */
-    int rows;         /* any positive count (the kernel owns whole rows) */
-    int ncols;        /* 1..8 */
-    const void *w;    /* native blocks [rows][k / block_size] */
-    const void *x_q8; /* block_q8_1 [ncols][pad(k, 512) / 32], 36 bytes each */
-    float *y;         /* f32 out [ncols][rows], column j at y + j * rows */
+    int type;             /* GGUF tensor type id: 16, 17, 18, 20, 21, 22, 23 or 42 */
+    int k;                /* a positive multiple of the type's block size */
+    int rows;             /* any positive count (the kernel owns whole rows) */
+    int ncols;            /* 1..8 (1 when glu_gate != NULL) */
+    const void *w;        /* native blocks [rows][k / block_size] */
+    const void *x_q8;     /* block_q8_1 [ncols][pad(k, 512) / 32], 36 bytes each */
+    float *y;             /* f32 out [ncols][rows], column j at y + j * rows */
+    const void *glu_gate; /* NULL, or gate weights [rows][k / block_size] (ncols == 1):
+                             y = up * silu(gate) per element, w being the UP weights */
 } inference_cuda_matvec_gguf_args;
 
 /* One dense launch on stream (must not be NULL): y[j * rows + r] = sum_i x_q8[j][i] * w[r][i].
@@ -70,13 +72,15 @@ int inference_cuda_matvec_gguf_expert_launch(const inference_cuda_matvec_gguf_ex
  * f32 (no quantization) and every product the decoded weight of gguf_decode.cuh's
  * window_value times the activation in one fused multiply-add. */
 typedef struct inference_cuda_matvec_gguf_f32_args {
-    int type;        /* any GGUF tensor type id the window decoders serve (as for the embed entry) */
-    int k;           /* a positive multiple of the type's block size */
-    int rows;        /* any positive count (the kernel owns whole rows) */
-    int ncols;       /* 1..8 */
-    const void *w;   /* native blocks [rows][k / block_size], 4-byte aligned */
-    const float *x;  /* f32 activations [ncols][k], packed, 16-byte aligned */
-    float *y;        /* f32 out [ncols][rows], column j at y + j * rows */
+    int type;             /* any GGUF tensor type id the window decoders serve (as for the embed entry) */
+    int k;                /* a positive multiple of the type's block size */
+    int rows;             /* any positive count (the kernel owns whole rows) */
+    int ncols;            /* 1..8 (1 when glu_gate != NULL) */
+    const void *w;        /* native blocks [rows][k / block_size], 4-byte aligned */
+    const float *x;       /* f32 activations [ncols][k], packed, 16-byte aligned */
+    float *y;             /* f32 out [ncols][rows], column j at y + j * rows */
+    const void *glu_gate; /* NULL, or gate weights [rows][k / block_size] (ncols == 1):
+                             y = up * silu(gate) per element, w being the UP weights */
 } inference_cuda_matvec_gguf_f32_args;
 
 /* One dense launch on stream (must not be NULL): y[j * rows + r] = sum_i x[j][i] * w[r][i].
@@ -138,14 +142,15 @@ int inference_cuda_embed_gguf_launch(const inference_cuda_embed_gguf_args *args,
 
 #ifdef __cplusplus
 }
-static_assert(sizeof(inference_cuda_matvec_gguf_args) == 40 &&
+static_assert(sizeof(inference_cuda_matvec_gguf_args) == 48 &&
                   offsetof(inference_cuda_matvec_gguf_args, type) == 0 &&
                   offsetof(inference_cuda_matvec_gguf_args, k) == 4 &&
                   offsetof(inference_cuda_matvec_gguf_args, rows) == 8 &&
                   offsetof(inference_cuda_matvec_gguf_args, ncols) == 12 &&
                   offsetof(inference_cuda_matvec_gguf_args, w) == 16 &&
                   offsetof(inference_cuda_matvec_gguf_args, x_q8) == 24 &&
-                  offsetof(inference_cuda_matvec_gguf_args, y) == 32,
+                  offsetof(inference_cuda_matvec_gguf_args, y) == 32 &&
+                  offsetof(inference_cuda_matvec_gguf_args, glu_gate) == 40,
               "inference_cuda_matvec_gguf_args layout");
 static_assert(sizeof(inference_cuda_embed_gguf_args) == 48 &&
                   offsetof(inference_cuda_embed_gguf_args, ids) == 8 &&
@@ -169,14 +174,15 @@ static_assert(sizeof(inference_cuda_matvec_gguf_expert_args) == 72 &&
                   offsetof(inference_cuda_matvec_gguf_expert_args, y) == 56 &&
                   offsetof(inference_cuda_matvec_gguf_expert_args, glu_gate) == 64,
               "inference_cuda_matvec_gguf_expert_args layout");
-static_assert(sizeof(inference_cuda_matvec_gguf_f32_args) == 40 &&
+static_assert(sizeof(inference_cuda_matvec_gguf_f32_args) == 48 &&
                   offsetof(inference_cuda_matvec_gguf_f32_args, type) == 0 &&
                   offsetof(inference_cuda_matvec_gguf_f32_args, k) == 4 &&
                   offsetof(inference_cuda_matvec_gguf_f32_args, rows) == 8 &&
                   offsetof(inference_cuda_matvec_gguf_f32_args, ncols) == 12 &&
                   offsetof(inference_cuda_matvec_gguf_f32_args, w) == 16 &&
                   offsetof(inference_cuda_matvec_gguf_f32_args, x) == 24 &&
-                  offsetof(inference_cuda_matvec_gguf_f32_args, y) == 32,
+                  offsetof(inference_cuda_matvec_gguf_f32_args, y) == 32 &&
+                  offsetof(inference_cuda_matvec_gguf_f32_args, glu_gate) == 40,
               "inference_cuda_matvec_gguf_f32_args layout");
 static_assert(sizeof(inference_cuda_matvec_gguf_f32_expert_args) == 72 &&
                   offsetof(inference_cuda_matvec_gguf_f32_expert_args, type) == 0 &&

@@ -636,3 +636,109 @@ fn refusals_happen_before_the_native_call_and_leave_the_context_usable() {
     assert!(written[..2 * stack_bytes].iter().all(|&b| b == 0));
     assert_eq!(written[2 * stack_bytes..], vec![0; apart_bytes + 8]);
 }
+
+#[test]
+#[ignore = "requires an admitted CUDA device"]
+fn dense_glu_matches_separate_up_gate_and_swiglu() {
+    let ctx = CudaContext::new().unwrap();
+    let stream = ctx.stream().unwrap();
+    for ty in [
+        QuantType::Q40,
+        QuantType::Q4K,
+        QuantType::Q50,
+        QuantType::Q5K,
+        QuantType::Q6K,
+        QuantType::Q80,
+        QuantType::Q3K,
+        QuantType::Iq2S,
+        QuantType::Iq3Xxs,
+        QuantType::Iq4Nl,
+    ] {
+        let k = 4 * ty.block_size();
+        for rows in [17, 700] {
+            let (up_b, x) = fixture(ty, rows, k, 1, 0x91a0_0001);
+            let (gate_b, _) = fixture(ty, rows, k, 1, 0x91a0_0002);
+            let sep_up = run_dense(&ctx, &stream, ty, &up_b, &x, rows, k, 1);
+            let sep_gate = run_dense(&ctx, &stream, ty, &gate_b, &x, rows, k, 1);
+            let w_up = ctx.upload(&up_b).unwrap();
+            let w_gate = ctx.upload(&gate_b).unwrap();
+            let xb = f32_bytes(&x);
+            let input = ctx.upload(&xb).unwrap();
+            let y_bytes = rows * 4;
+            let output = ctx.upload(&vec![0xa5; y_bytes + 8]).unwrap();
+            ctx.matvec_gguf_f32_glu(
+                &stream,
+                DenseF32GluCall {
+                    ty,
+                    up: w_up.range(0, up_b.len()).unwrap(),
+                    gate: w_gate.range(0, gate_b.len()).unwrap(),
+                    x: input.range(0, xb.len()).unwrap(),
+                    y: output.range(4, y_bytes).unwrap(),
+                    k,
+                    rows,
+                },
+            )
+            .unwrap();
+            let raw = read(&output, &stream);
+            assert_eq!(&raw[..4], &[0xa5; 4]);
+            assert_eq!(&raw[y_bytes + 4..], &[0xa5; 4]);
+            let got: Vec<f32> = raw[4..y_bytes + 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect();
+            for r in 0..rows {
+                let g = sep_gate[r];
+                let want = sep_up[r] * (g / (1.0f32 + (-g).exp()));
+                let diff = (got[r] - want).abs();
+                let limit = 1e-6 * want.abs().max(1.0);
+                assert!(
+                    got[r].is_finite() && diff <= limit,
+                    "type={ty:?} rows={rows} r={r} got={} want={want} diff={diff}",
+                    got[r]
+                );
+            }
+        }
+    }
+    // Negative refusals: output overlapping gate or undersized/unaligned gate fail before launch.
+    let (ty, k, rows) = (QuantType::Q6K, 256usize, 64usize);
+    let w_bytes = rows * 210;
+    let x_bytes = k * 4;
+    let y_bytes = rows * 4;
+    let up = ctx.upload(&vec![0; w_bytes + 4]).unwrap();
+    let gate = ctx.upload(&vec![0; w_bytes + 4]).unwrap();
+    let x = ctx.upload(&vec![0; x_bytes]).unwrap();
+    let y = ctx.upload(&vec![0xa5; y_bytes]).unwrap();
+    for (bad_gate, bad_y) in [
+        (
+            gate.range(0, w_bytes - 1).unwrap(),
+            y.range(0, y_bytes).unwrap(),
+        ),
+        (
+            gate.range(2, w_bytes).unwrap(),
+            y.range(0, y_bytes).unwrap(),
+        ),
+        (
+            gate.range(0, w_bytes).unwrap(),
+            gate.range(0, y_bytes).unwrap(),
+        ),
+    ] {
+        assert!(matches!(
+            ctx.matvec_gguf_f32_glu(
+                &stream,
+                DenseF32GluCall {
+                    ty,
+                    up: up.range(0, w_bytes).unwrap(),
+                    gate: bad_gate,
+                    x: x.range(0, x_bytes).unwrap(),
+                    y: bad_y,
+                    k,
+                    rows,
+                },
+            ),
+            Err(EngError::BadRequest(_))
+        ));
+    }
+    assert_eq!(read(&y, &stream), vec![0xa5; y_bytes]);
+}

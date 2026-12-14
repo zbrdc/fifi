@@ -53,10 +53,11 @@ struct DenseArgsRepr {
     w: *const c_void,
     x_q8: *const c_void,
     y: *mut f32,
+    glu_gate: *const c_void,
 }
 
 const _: () = assert!(
-    size_of::<DenseArgsRepr>() == 40
+    size_of::<DenseArgsRepr>() == 48
         && offset_of!(DenseArgsRepr, ty) == 0
         && offset_of!(DenseArgsRepr, k) == 4
         && offset_of!(DenseArgsRepr, rows) == 8
@@ -64,6 +65,7 @@ const _: () = assert!(
         && offset_of!(DenseArgsRepr, w) == 16
         && offset_of!(DenseArgsRepr, x_q8) == 24
         && offset_of!(DenseArgsRepr, y) == 32
+        && offset_of!(DenseArgsRepr, glu_gate) == 40
 );
 
 /// Mirror of `inference_cuda_matvec_gguf_expert_args` and of the layout-identical
@@ -277,6 +279,7 @@ struct DenseView<'r, 'a> {
     k: usize,
     rows: usize,
     ncols: usize,
+    glu_gate: Option<&'r RawRange<'a>>,
 }
 
 /// The guard of both dense entries: the ranges hold the call's blocks, activation rows and
@@ -293,12 +296,19 @@ fn check_dense(call: &DenseView<'_, '_>, act: Activation) -> Result<(), DeviceFa
     ];
     let y_bytes = rows.saturating_mul(ncols).saturating_mul(4);
     let y = Span::of(call.y, y_bytes);
+    let gate_ok = match call.glu_gate {
+        Some(gate) => {
+            ncols == 1 && gate.bytes >= need_w && aligned4(gate) && y.apart(&Span::of(gate, need_w))
+        }
+        None => true,
+    };
     let apart = y.apart(&Span::of(call.w, need_w)) && y.apart(&Span::of(call.x, need_x));
     if ints.iter().any(|int| int.is_none())
         || !aligned4(call.w)
         || !call.x.offset.is_multiple_of(act.alignment())
         || !aligned4(call.y)
         || !apart
+        || !gate_ok
         || call.x.bytes < need_x
         || call.y.bytes < y_bytes
         || call.w.bytes < need_w
@@ -322,6 +332,7 @@ pub(in crate::kernels::cuda) struct MatvecGgufRaw<'a> {
     pub(in crate::kernels::cuda) k: usize,
     pub(in crate::kernels::cuda) rows: usize,
     pub(in crate::kernels::cuda) ncols: usize,
+    pub(in crate::kernels::cuda) glu_gate: Option<RawRange<'a>>,
 }
 
 fn aligned4(range: &RawRange<'_>) -> bool {
@@ -338,6 +349,7 @@ impl<'a> MatvecGgufRaw<'a> {
             k: self.k,
             rows: self.rows,
             ncols: self.ncols,
+            glu_gate: self.glu_gate.as_ref(),
         }
     }
 }
@@ -366,6 +378,10 @@ pub(in crate::kernels::cuda) fn matvec_gguf_launch(
         w: call.w.address().cast_const(),
         x_q8: call.x_q8.address().cast_const(),
         y: call.y.address().cast::<f32>(),
+        glu_gate: match &call.glu_gate {
+            Some(gate) => gate.address().cast_const(),
+            None => std::ptr::null(),
+        },
     };
     // SAFETY: `check_matvec_gguf` proved the `w`, `x_q8` and `y` ranges inside their live
     // allocations, large enough for the call, aligned, and `y` disjoint from the ranges the
@@ -575,6 +591,7 @@ pub(in crate::kernels::cuda) struct MatvecGgufF32Raw<'a> {
     pub(in crate::kernels::cuda) k: usize,
     pub(in crate::kernels::cuda) rows: usize,
     pub(in crate::kernels::cuda) ncols: usize,
+    pub(in crate::kernels::cuda) glu_gate: Option<RawRange<'a>>,
 }
 
 impl<'a> MatvecGgufF32Raw<'a> {
@@ -587,6 +604,7 @@ impl<'a> MatvecGgufF32Raw<'a> {
             k: self.k,
             rows: self.rows,
             ncols: self.ncols,
+            glu_gate: self.glu_gate.as_ref(),
         }
     }
 }
@@ -606,6 +624,10 @@ pub(in crate::kernels::cuda) fn matvec_gguf_f32_launch(
         w: call.w.address().cast_const(),
         x_q8: call.x.address().cast_const(),
         y: call.y.address().cast::<f32>(),
+        glu_gate: match &call.glu_gate {
+            Some(gate) => gate.address().cast_const(),
+            None => std::ptr::null(),
+        },
     };
     let mut stage = STAGE_NONE;
     // SAFETY: `check_dense` proved the `w`, `x` and `y` ranges inside their live allocations,

@@ -430,23 +430,59 @@ __device__ __forceinline__ void row_dot(const unsigned char *wrow, const XR &xr,
     }
 }
 
-/* Single-pass fused up+gate row dot: issues both up and gate global weight loads per window and
- * shares one activation load across both dot products, bit-identical to two sequential row_dots. */
-template <class T, class XR>
+/* Single-pass fused up+gate row dot (q8_1 activations): shares the activation load and dp4a
+ * sums across up and gate; heavy super-block types (Q3K, Q5K, Q6K) run two un-unrolled row_dot
+ * passes so only one decoder body and Raw struct stay live in registers. */
+template <class T, bool Staged>
 __device__ __forceinline__ void row_dot_glu(const unsigned char *wrow_up,
-                                            const unsigned char *wrow_gate, const XR &xr,
-                                            int nwin, const uint32_t *tab, int lane,
-                                            float &acc_up, float &acc_gate) {
-    for (int base = 0; base < nwin; base += 32) {
-        const int wa = base + lane;
-        if (wa < nwin) {
-            const size_t blk_off = (size_t)(wa / T::kWinPerBlock) * T::kBlockBytes;
-            const int wi = wa % T::kWinPerBlock;
-            const typename T::Raw ru = T::load(wrow_up + blk_off, wi);
-            const typename T::Raw rg = T::load(wrow_gate + blk_off, wi);
-            accumulate_pair<T>(ru, rg, wa, xr, tab, acc_up, acc_gate);
+                                            const unsigned char *wrow_gate,
+                                            const XRef<Staged> &xr, int nwin, const uint32_t *tab,
+                                            int lane, float &acc_up, float &acc_gate) {
+    if constexpr (sizeof(typename T::Raw) >= 40 && T::kWinPerBlock == 8 && T::kBlockBytes >= 110 &&
+                  !T::kHasAdd) {
+        float out[2] = {acc_up, acc_gate};
+#pragma unroll 1
+        for (int p = 0; p < 2; ++p) {
+            const unsigned char *wrow = (p == 0) ? wrow_up : wrow_gate;
+            float acc[1] = {out[p]};
+            row_dot<T>(wrow, xr, nwin, 1, tab, lane, acc);
+            out[p] = acc[0];
+        }
+        acc_up = out[0];
+        acc_gate = out[1];
+    } else {
+        for (int base = 0; base < nwin; base += 32) {
+            const int wa = base + lane;
+            if (wa < nwin) {
+                const size_t blk_off = (size_t)(wa / T::kWinPerBlock) * T::kBlockBytes;
+                const int wi = wa % T::kWinPerBlock;
+                const typename T::Raw ru = T::load(wrow_up + blk_off, wi);
+                const typename T::Raw rg = T::load(wrow_gate + blk_off, wi);
+                accumulate_pair<T>(ru, rg, wa, xr, tab, acc_up, acc_gate);
+            }
         }
     }
+}
+
+/* Single-pass fused up+gate row dot (exact f32 activations): runs two un-unrolled row_dot passes
+ * against the shared-memory staged activations so nvcc emits one decoder body (zero stack spills
+ * across Q4_K/Q5_K/Q6_K/Q8_0/IQ2_S/IQ3_XXS/IQ4_NL with identical floating-point summation order). */
+template <class T, bool Staged>
+__device__ __forceinline__ void row_dot_glu(const unsigned char *wrow_up,
+                                            const unsigned char *wrow_gate,
+                                            const XRefF32<Staged> &xr, int nwin,
+                                            const uint32_t *tab, int lane, float &acc_up,
+                                            float &acc_gate) {
+    float out[2] = {acc_up, acc_gate};
+#pragma unroll 1
+    for (int p = 0; p < 2; ++p) {
+        const unsigned char *wrow = (p == 0) ? wrow_up : wrow_gate;
+        float acc[1] = {out[p]};
+        row_dot<T>(wrow, xr, nwin, 1, tab, lane, acc);
+        out[p] = acc[0];
+    }
+    acc_up = out[0];
+    acc_gate = out[1];
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -496,6 +532,37 @@ __global__ void __launch_bounds__(kThreads)
                     y[(size_t)c * rows + row] = sum;
                 }
             }
+        }
+    }
+}
+
+/* Single-pass fused dense SwiGLU: y[row] = (w_up[row] . x) * silu(w_gate[row] . x).
+ * Reuses shared row_dot_glu so activations stage once and every GGUF quantization inherits
+ * identical arithmetic to separate dense projections + swiglu_rows_k. */
+template <class T, class Act>
+__global__ void __launch_bounds__(kThreads)
+    matvec_dense_glu(const unsigned char *w_up, const unsigned char *w_gate, float *y, int rows,
+                     Act act, Tab<T::kTabWords> tab) {
+    extern __shared__ __align__(16) unsigned char smem[];
+    uint32_t *stab = reinterpret_cast<uint32_t *>(smem);
+    unsigned char *sx = smem + 4 * T::kTabWords;
+    const int warp = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31);
+    stage_table<T::kTabWords, kThreads>(tab, stab);
+    act.stage(sx, 0, act.row(0));
+    __syncthreads();
+    const auto xr = act.ref(sx, act.row(0));
+    const size_t row_bytes = (size_t)(act.nwin / T::kWinPerBlock) * T::kBlockBytes;
+    for (int row = (int)blockIdx.x * kWarps + warp; row < rows; row += (int)gridDim.x * kWarps) {
+        float acc_up = 0.0f;
+        float acc_gate = 0.0f;
+        const size_t roff = (size_t)row * row_bytes;
+        row_dot_glu<T>(w_up + roff, w_gate + roff, xr, act.nwin, stab, lane, acc_up, acc_gate);
+        float out = warp_sum(acc_up);
+        const float g = warp_sum(acc_gate);
+        out *= g / (1.0f + expf(-g));
+        if (lane == 0) {
+            y[row] = out;
         }
     }
 }
@@ -744,6 +811,9 @@ extern "C" int inference_cuda_matvec_gguf_launch(const inference_cuda_matvec_ggu
             x_row_bytes % 4 != 0 || x_row_bytes < (size_t)(k / 32) * kXBlock) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
+        if (args->glu_gate != NULL && (ncols != 1 || !aligned(args->glu_gate, 4))) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
         return with_type(args->type, [&](auto tag) -> int {
             using T = typename decltype(tag)::Type;
             if (k % (32 * T::kWinPerBlock) != 0) {
@@ -758,7 +828,8 @@ extern "C" int inference_cuda_matvec_gguf_launch(const inference_cuda_matvec_ggu
             const size_t x_bytes = x_row_bytes * (size_t)ncols;
             const size_t y_bytes = (size_t)rows * (size_t)ncols * sizeof(float);
             if (!apart(args->w, w_bytes, args->y, y_bytes) ||
-                !apart(args->x_q8, x_bytes, args->y, y_bytes)) {
+                !apart(args->x_q8, x_bytes, args->y, y_bytes) ||
+                (args->glu_gate != NULL && !apart(args->glu_gate, w_bytes, args->y, y_bytes))) {
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
             }
             const int nwin = k / 32;
@@ -769,7 +840,18 @@ extern "C" int inference_cuda_matvec_gguf_launch(const inference_cuda_matvec_ggu
             const int blocks = groups < sm_count() * kCtasPerSm ? groups : sm_count() * kCtasPerSm;
             const unsigned char *w = (const unsigned char *)args->w;
             const unsigned char *x = (const unsigned char *)args->x_q8;
-            if (use_smem) {
+            const unsigned char *gate = (const unsigned char *)args->glu_gate;
+            if (gate != NULL) {
+                if (use_smem) {
+                    const auto act = Q8Act<true>::of(x, x_row_bytes, k);
+                    matvec_dense_glu<T, Q8Act<true>><<<blocks, kThreads, smem, (cudaStream_t)stream>>>(
+                        w, gate, args->y, rows, act, tab);
+                } else {
+                    const auto act = Q8Act<false>::of(x, x_row_bytes, k);
+                    matvec_dense_glu<T, Q8Act<false>><<<blocks, kThreads, smem, (cudaStream_t)stream>>>(
+                        w, gate, args->y, rows, act, tab);
+                }
+            } else if (use_smem) {
                 const auto act = Q8Act<true>::of(x, x_row_bytes, k);
                 if (ncols == 1) {
                     matvec_dense<T, Q8Act<true>, 1><<<blocks, kThreads, smem, (cudaStream_t)stream>>>(
@@ -961,6 +1043,9 @@ extern "C" int inference_cuda_matvec_gguf_f32_launch(
             !aligned(args->x, 16) || !aligned(args->y, 4)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
+        if (args->glu_gate != NULL && (ncols != 1 || !aligned(args->glu_gate, 4))) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
         return with_type(args->type, [&](auto tag) -> int {
             using T = typename decltype(tag)::Type;
             if (k % (32 * T::kWinPerBlock) != 0) {
@@ -975,7 +1060,8 @@ extern "C" int inference_cuda_matvec_gguf_f32_launch(
             const size_t x_bytes = (size_t)k * (size_t)ncols * sizeof(float);
             const size_t y_bytes = (size_t)rows * (size_t)ncols * sizeof(float);
             if (!apart(args->w, w_bytes, args->y, y_bytes) ||
-                !apart(args->x, x_bytes, args->y, y_bytes)) {
+                !apart(args->x, x_bytes, args->y, y_bytes) ||
+                (args->glu_gate != NULL && !apart(args->glu_gate, w_bytes, args->y, y_bytes))) {
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
             }
             const int nwin = k / 32;
@@ -984,7 +1070,21 @@ extern "C" int inference_cuda_matvec_gguf_f32_launch(
             const size_t smem = 4 * (size_t)T::kTabWords + (use_smem ? staged : 0);
             const int groups = (rows + kWarps - 1) / kWarps;
             const int blocks = groups < sm_count() * kCtasPerSm ? groups : sm_count() * kCtasPerSm;
-            if (use_smem) {
+            const unsigned char *w = (const unsigned char *)args->w;
+            const unsigned char *gate = (const unsigned char *)args->glu_gate;
+            if (gate != NULL) {
+                if (use_smem) {
+                    const auto act = F32Act<true>::of(args->x, k);
+                    matvec_dense_glu<T, F32Act<true>>
+                        <<<blocks, kThreads, smem, (cudaStream_t)stream>>>(w, gate, args->y, rows,
+                                                                           act, tab);
+                } else {
+                    const auto act = F32Act<false>::of(args->x, k);
+                    matvec_dense_glu<T, F32Act<false>>
+                        <<<blocks, kThreads, smem, (cudaStream_t)stream>>>(w, gate, args->y, rows,
+                                                                           act, tab);
+                }
+            } else if (use_smem) {
                 const auto act = F32Act<true>::of(args->x, k);
                 if (ncols == 1) {
                     matvec_dense<T, F32Act<true>, 1>

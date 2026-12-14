@@ -44,6 +44,28 @@ pub(crate) struct DenseF32Call<'a> {
     pub(crate) ncols: usize,
 }
 
+/// One exact single-pass fused dense SwiGLU projection: `y[r] = (up[r] . x) * silu(gate[r] . x)`.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "shared dense SwiGLU kernel contract; wired into shared step::ffn and Flash-Next shared expert in follow-up"
+    )
+)]
+pub(crate) struct DenseF32GluCall<'a> {
+    pub(crate) ty: QuantType,
+    /// Native up blocks `[rows][k / block_size]`.
+    pub(crate) up: DeviceRange<'a>,
+    /// Native gate blocks `[rows][k / block_size]`, matching `up` geometry and type.
+    pub(crate) gate: DeviceRange<'a>,
+    /// The f32 activation `[k]`, packed, 16-byte aligned.
+    pub(crate) x: DeviceRange<'a>,
+    /// The f32 output `[rows]`.
+    pub(crate) y: DeviceRange<'a>,
+    pub(crate) k: usize,
+    pub(crate) rows: usize,
+}
+
 /// One exact expert projection. Slot `s` computes `y[s * y_slot_stride .. + rows)` from the
 /// weights of expert `ids[s]` (read on the device when the kernel runs) and activation row `s`
 /// (`x_per_slot`) or row 0; with `glu_gate`, each element is `up * silu(gate)` of the gate stack.
@@ -231,6 +253,45 @@ impl CudaContext {
             k: call.k,
             rows: call.rows,
             ncols: call.ncols,
+            glu_gate: None,
+        };
+        self.launch_on(stream, |stream_raw| {
+            matvec_gguf_f32_launch(stream_raw, &raw)
+        })
+    }
+
+    /// One exact single-pass fused dense SwiGLU projection: `y = (up . x) * silu(gate . x)`.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "shared dense SwiGLU kernel contract; wired into shared step::ffn and Flash-Next shared expert in follow-up"
+        )
+    )]
+    pub(crate) fn matvec_gguf_f32_glu(
+        &self,
+        stream: &DeviceStream,
+        call: DenseF32GluCall<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let need = dense_needs(call.ty, call.k, call.rows, 1)?;
+        require_fit("up", &call.up, need.w, 4)?;
+        require_fit("gate", &call.gate, need.w, 4)?;
+        require_fit("x", &call.x, need.x, 16)?;
+        require_fit("y", &call.y, need.y, 4)?;
+        let written = Claim::of("y", &call.y, need.y);
+        require_apart(&written, &Claim::of("up", &call.up, need.w))?;
+        require_apart(&written, &Claim::of("gate", &call.gate, need.w))?;
+        require_apart(&written, &Claim::of("x", &call.x, need.x))?;
+        let raw = MatvecGgufF32Raw {
+            ty: call.ty,
+            w: self.raw_range(&call.up)?,
+            x: self.raw_range(&call.x)?,
+            y: self.raw_range(&call.y)?,
+            k: call.k,
+            rows: call.rows,
+            ncols: 1,
+            glu_gate: Some(self.raw_range(&call.gate)?),
         };
         self.launch_on(stream, |stream_raw| {
             matvec_gguf_f32_launch(stream_raw, &raw)

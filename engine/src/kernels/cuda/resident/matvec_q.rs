@@ -310,6 +310,7 @@ impl CudaContext {
                     k: raw.k,
                     rows: raw.rows,
                     ncols: raw.ncols,
+                    glu_gate: None,
                 },
                 row_bytes,
             )
