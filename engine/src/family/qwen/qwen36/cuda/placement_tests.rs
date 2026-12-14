@@ -768,6 +768,7 @@ fn checkpoint_placement_matches_the_two_card_manifest_at_256k() {
 #[test]
 #[ignore = "requires the physical CUDA pair and local 35B GGUF"]
 fn physical_checkpoint_preflight() {
+    use crate::family::qwen::qwen36::cuda::pinned::ROTARY_DIM;
     use crate::kernels::cuda::{device_present, peer::probe_device_set, record_device_test_passed};
     let name = "physical_checkpoint_preflight";
     assert!(device_present(name));
@@ -786,7 +787,7 @@ fn physical_checkpoint_preflight() {
         for rows in [2048, 262144] {
             let req = PlacementRequest {
                 dims: &dims,
-                kv_mode: KvMode::Int8,
+                kv_mode: KvMode::Int8G32,
                 weights: &weights,
                 kv_capacity_rows: rows,
                 delta_slots: 1,
@@ -795,7 +796,7 @@ fn physical_checkpoint_preflight() {
             };
             match plan_placement(&req) {
                 Ok(plan) => println!(
-                    "PHYSICAL_PLACEMENT order={order:?} kv=Int8 rows={rows} startup_pending=true reason={}",
+                    "PHYSICAL_PLACEMENT order={order:?} kv=Int8G32 rows={rows} startup_pending=true reason={}",
                     plan.receipt.reason
                 ),
                 Err(err) => {
@@ -805,7 +806,9 @@ fn physical_checkpoint_preflight() {
                             || why.contains("no room for sliced weights"),
                         "{why}"
                     );
-                    println!("PHYSICAL_REFUSAL order={order:?} kv=Int8 rows={rows} reason={why}");
+                    println!(
+                        "PHYSICAL_REFUSAL order={order:?} kv=Int8G32 rows={rows} reason={why}"
+                    );
                 }
             }
         }
