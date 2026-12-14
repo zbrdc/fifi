@@ -5128,7 +5128,10 @@ impl PingPongStaging {
                     idx += 1;
                     continue;
                 }
-                if pin_off + slen > self.slot_bytes {
+                if pin_off
+                    .checked_add(slen)
+                    .is_none_or(|end| end > self.slot_bytes)
+                {
                     break;
                 }
                 let (buf, off, _) = &slices[idx];
@@ -5223,26 +5226,25 @@ impl PingPongStaging {
         }
         if block_bytes > self.slot_bytes {
             for (i, blk) in blocks.iter_mut().enumerate() {
-                if !self.read_into_chunked(
-                    ctx,
-                    stream,
-                    buf,
-                    start_offset + i * block_bytes,
-                    blk,
-                    cancel,
-                )? {
+                let off = i
+                    .checked_mul(block_bytes)
+                    .and_then(|delta| start_offset.checked_add(delta))
+                    .ok_or_else(|| {
+                        bad_request("ping-pong contiguous D2H block offset overflows usize")
+                    })?;
+                if !self.read_into_chunked(ctx, stream, buf, off, blk, cancel)? {
                     return Ok(false);
                 }
             }
             return Ok(true);
         }
+        let total = blocks.len().checked_mul(block_bytes).ok_or_else(|| {
+            bad_request("ping-pong VMM contiguous D2H byte length overflows usize")
+        })?;
+        let end = start_offset.checked_add(total).ok_or_else(|| {
+            bad_request("ping-pong VMM contiguous D2H offset + length overflows usize")
+        })?;
         let vmm_lease = if let Some(vmm) = buf.vmm() {
-            let total = blocks.len().checked_mul(block_bytes).ok_or_else(|| {
-                bad_request("ping-pong VMM contiguous D2H byte length overflows usize")
-            })?;
-            let end = start_offset.checked_add(total).ok_or_else(|| {
-                bad_request("ping-pong VMM contiguous D2H offset + length overflows usize")
-            })?;
             Some(vmm.acquire_lease(start_offset..end, vmm.backing_generation())?)
         } else {
             None
@@ -6453,14 +6455,14 @@ impl SessionParkStore {
         Ok(true)
     }
 
-    /// Saves a [`SemanticGdnAnchor`] with strict 128-token block deduplication across Global
-    /// visits (existing uniform-Global helper).
     /// Maximum consecutive missing blocks coalesced into one D2H run per attention slot during
     /// anchor parking. Bounds transient host allocation while turning 32 per-block transfers per
     /// plane/head into one contiguous DMA.
     #[cfg(feature = "native-cuda")]
     const PARK_RUN_MAX_BLOCKS: usize = 32;
 
+    /// Saves a [`SemanticGdnAnchor`] with strict 128-token block deduplication across Global
+    /// visits (existing uniform-Global helper).
     pub(crate) fn save_anchor_with_blocks(
         &mut self,
         key: &[u32],
@@ -7440,6 +7442,15 @@ fn read_q8_cow_block_run_coalesced(
         };
         return Ok(Some(vec![blk]));
     }
+    for &phys in phys_blocks {
+        if phys >= shape.total_blocks {
+            return Err(bad_request(format!(
+                "loop step cow physical block {phys} out of bounds for slab total_blocks {}",
+                shape.total_blocks
+            )));
+        }
+        let _ = layout.slice_ranges(phys, block_tokens)?;
+    }
     let total = layout.block_payload_bytes(block_tokens)?;
     let mut out_blocks = Vec::with_capacity(phys_blocks.len());
     for _ in 0..phys_blocks.len() {
@@ -7449,11 +7460,17 @@ fn read_q8_cow_block_run_coalesced(
     // Verify whether consecutive physical block indices map to contiguous byte spans in this slab
     // layout (true for HeadMajor; false for BlockMajor, which batches cleanly via read_slices_batched).
     let head_major_contiguous = |s_idx: usize, p0: usize| -> bool {
+        let Some(p1) = p0.checked_add(1) else {
+            return false;
+        };
+        if p1 >= shape.total_blocks {
+            return false;
+        }
         let s = &first_slices[s_idx];
         let is_scale = s.plane_idx == 1 || s.plane_idx == 3;
         let off0 = shape.plane_block_byte_offset(is_scale, s.head_idx, p0);
-        let off1 = shape.plane_block_byte_offset(is_scale, s.head_idx, p0 + 1);
-        off1 == off0.saturating_add(s.byte_len)
+        let off1 = shape.plane_block_byte_offset(is_scale, s.head_idx, p1);
+        off0.checked_add(s.byte_len) == Some(off1)
     };
 
     let mut run_pos = 0usize;
@@ -7461,7 +7478,9 @@ fn read_q8_cow_block_run_coalesced(
         // Group consecutive physical blocks p, p+1, ... into one contiguous DMA run when layout allows.
         let p0 = phys_blocks[run_pos];
         let mut run_end = run_pos + 1;
-        while run_end < phys_blocks.len() && phys_blocks[run_end] == phys_blocks[run_end - 1] + 1 {
+        while run_end < phys_blocks.len()
+            && phys_blocks[run_end - 1].checked_add(1) == Some(phys_blocks[run_end])
+        {
             run_end += 1;
         }
         let sub_len = run_end - run_pos;
@@ -7495,7 +7514,7 @@ fn read_q8_cow_block_run_coalesced(
             let mut frag_end = run_pos + 1;
             while frag_end < phys_blocks.len() {
                 if frag_end + 1 < phys_blocks.len()
-                    && phys_blocks[frag_end + 1] == phys_blocks[frag_end] + 1
+                    && phys_blocks[frag_end].checked_add(1) == Some(phys_blocks[frag_end + 1])
                     && (0..first_slices.len())
                         .all(|si| head_major_contiguous(si, phys_blocks[frag_end]))
                 {
@@ -10265,6 +10284,9 @@ impl SessionParkStore {
             stream.synchronize()?;
             Ok(timings)
         })();
+        if apply_res.is_err() {
+            let _ = staging.drain_all(stream);
+        }
         self.staging = Some(staging);
         apply_res
     }
@@ -10942,13 +10964,8 @@ fn read_ring_kv_block_run_coalesced(
     if !read_plane_run(stg, visit.k_base, 0, &mut out_blocks)? {
         return Ok(None);
     }
-    if !single_plane {
-        let Some(v_base) = visit.v_base else {
-            return Err(bad_request("device ring dual-plane visit missing v_base"));
-        };
-        if !read_plane_run(stg, v_base, plane_len, &mut out_blocks)? {
-            return Ok(None);
-        }
+    if !single_plane && !read_plane_run(stg, visit.v_base, plane_len, &mut out_blocks)? {
+        return Ok(None);
     }
     Ok(Some(out_blocks))
 }
@@ -11113,6 +11130,112 @@ fn write_ring_plane_spans_chunked(
                 )?;
             }
         }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn write_ring_kv_block_run_coalesced_async(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    staging: &mut PingPongStaging,
+    visit: &DeviceRingVisit<'_>,
+    start_block: usize,
+    block_tokens: usize,
+    payloads: &[&[u8]],
+) -> Result<(), EngError> {
+    if payloads.is_empty() {
+        return Ok(());
+    }
+    let start_row = start_block
+        .checked_mul(block_tokens)
+        .ok_or_else(|| bad_request("device ring coalesced write start row overflows"))?;
+    let total_rows = payloads
+        .len()
+        .checked_mul(block_tokens)
+        .ok_or_else(|| bad_request("device ring coalesced write row count overflows"))?;
+    let end_row = start_row
+        .checked_add(total_rows)
+        .ok_or_else(|| bad_request("device ring coalesced write end row overflows"))?;
+    if end_row > visit.capacity {
+        return Err(EngError::Checkpoint(
+            "device ring coalesced write exceeds capacity".into(),
+        ));
+    }
+    let single_plane = matches!(visit.kind, AttentionVisitKind::MlaLatent);
+    let plane_len = block_tokens
+        .checked_mul(visit.layout.row_bytes())
+        .ok_or_else(|| bad_request("device ring block plane write byte size overflows"))?;
+    let total_len = plane_len
+        .checked_mul(if single_plane { 1 } else { 2 })
+        .ok_or_else(|| bad_request("device ring block total write byte size overflows"))?;
+    for p in payloads {
+        if p.len() != total_len {
+            return Err(EngError::Checkpoint(format!(
+                "device ring coalesced payload len {} != expected {total_len}",
+                p.len()
+            )));
+        }
+    }
+    if total_rows == 0 {
+        return Ok(());
+    }
+    let write_plane_run = |stg: &mut PingPongStaging,
+                           base: usize,
+                           plane_off: usize|
+     -> Result<(), EngError> {
+        match visit.layout {
+            DeviceRingPlaneLayout::Contiguous { row_bytes } => {
+                let slices: Vec<&[u8]> = payloads
+                    .iter()
+                    .map(|p| &p[plane_off..plane_off + plane_len])
+                    .collect();
+                let off = start_row
+                    .checked_mul(row_bytes)
+                    .and_then(|d| base.checked_add(d))
+                    .ok_or_else(|| bad_request("device ring coalesced write offset overflows"))?;
+                stg.write_contiguous_blocks_async(ctx, stream, visit.buf, off, plane_len, &slices)
+            }
+            DeviceRingPlaneLayout::SplitInt8 {
+                codes_row_bytes,
+                scales_row_bytes,
+            } => {
+                let clen = block_tokens
+                    .checked_mul(codes_row_bytes)
+                    .ok_or_else(|| bad_request("device ring SplitInt8 codes len overflows"))?;
+                let slen = block_tokens
+                    .checked_mul(scales_row_bytes)
+                    .ok_or_else(|| bad_request("device ring SplitInt8 scales len overflows"))?;
+                let scales_base = visit
+                    .capacity
+                    .checked_mul(codes_row_bytes)
+                    .and_then(|d| base.checked_add(d))
+                    .ok_or_else(|| bad_request("device ring SplitInt8 scales base overflows"))?;
+                let c_off = start_row
+                    .checked_mul(codes_row_bytes)
+                    .and_then(|d| base.checked_add(d))
+                    .ok_or_else(|| bad_request("device ring SplitInt8 codes offset overflows"))?;
+                let s_off = start_row
+                    .checked_mul(scales_row_bytes)
+                    .and_then(|d| scales_base.checked_add(d))
+                    .ok_or_else(|| bad_request("device ring SplitInt8 scales offset overflows"))?;
+                let c_slices: Vec<&[u8]> = payloads
+                    .iter()
+                    .map(|p| &p[plane_off..plane_off + clen])
+                    .collect();
+                stg.write_contiguous_blocks_async(ctx, stream, visit.buf, c_off, clen, &c_slices)?;
+                let s_slices: Vec<&[u8]> = payloads
+                    .iter()
+                    .map(|p| &p[plane_off + clen..plane_off + clen + slen])
+                    .collect();
+                stg.write_contiguous_blocks_async(ctx, stream, visit.buf, s_off, slen, &s_slices)
+            }
+        }
+    };
+    write_plane_run(staging, visit.k_base, 0)?;
+    if !single_plane {
+        write_plane_run(staging, visit.v_base, plane_len)?;
     }
     Ok(())
 }
@@ -11799,24 +11922,68 @@ impl SessionParkStore {
         let mut staging = self.staging.take();
         let mut timings: Vec<(BlockTier, u64, u64)> = Vec::with_capacity(loaded.len());
         let upload_res: Result<(), EngError> = (|| {
-            for b in skip_blocks..anchor.full_blocks {
+            if let Some(stg) = staging.as_mut() {
+                let mut payloads: Vec<&[u8]> = Vec::new();
                 for (global_ord, &visit_slot) in self.global_slot_indices.iter().enumerate() {
-                    let (tier, ref bytes, io_ns) = loaded[b * global_slots + global_ord];
-                    if bytes.is_empty() {
-                        continue;
+                    let mut b = skip_blocks;
+                    while b < anchor.full_blocks {
+                        if loaded[b * global_slots + global_ord].1.is_empty() {
+                            b += 1;
+                            continue;
+                        }
+                        let run_start = b;
+                        payloads.clear();
+                        while b < anchor.full_blocks {
+                            let bytes = &loaded[b * global_slots + global_ord].1;
+                            if bytes.is_empty() {
+                                break;
+                            }
+                            payloads.push(bytes.as_slice());
+                            b += 1;
+                        }
+                        let t0 = Instant::now();
+                        write_ring_kv_block_run_coalesced_async(
+                            ctx,
+                            stream,
+                            stg,
+                            &visits[visit_slot],
+                            run_start,
+                            block_tokens,
+                            &payloads,
+                        )?;
+                        let h2d_ns = t0.elapsed().as_nanos() as u64;
+                        let run_len = (b - run_start) as u64;
+                        let per_blk_h2d = h2d_ns / run_len.max(1);
+                        for blk in run_start..b {
+                            let (tier, ref bytes, io_ns) = loaded[blk * global_slots + global_ord];
+                            timings.push((
+                                tier,
+                                bytes.len() as u64,
+                                io_ns.saturating_add(per_blk_h2d),
+                            ));
+                        }
                     }
-                    let t0 = Instant::now();
-                    write_ring_kv_spans_chunked(
-                        ctx,
-                        stream,
-                        staging.as_mut(),
-                        &visits[visit_slot],
-                        &[(0, b * block_tokens, block_tokens)],
-                        block_tokens,
-                        bytes,
-                    )?;
-                    let h2d_ns = t0.elapsed().as_nanos() as u64;
-                    timings.push((tier, bytes.len() as u64, io_ns.saturating_add(h2d_ns)));
+                }
+            } else {
+                for b in skip_blocks..anchor.full_blocks {
+                    for (global_ord, &visit_slot) in self.global_slot_indices.iter().enumerate() {
+                        let (tier, ref bytes, io_ns) = loaded[b * global_slots + global_ord];
+                        if bytes.is_empty() {
+                            continue;
+                        }
+                        let t0 = Instant::now();
+                        write_ring_kv_spans_chunked(
+                            ctx,
+                            stream,
+                            None,
+                            &visits[visit_slot],
+                            &[(0, b * block_tokens, block_tokens)],
+                            block_tokens,
+                            bytes,
+                        )?;
+                        let h2d_ns = t0.elapsed().as_nanos() as u64;
+                        timings.push((tier, bytes.len() as u64, io_ns.saturating_add(h2d_ns)));
+                    }
                 }
             }
             if anchor.tail_rows > 0 {
@@ -19052,15 +19219,18 @@ mod tests {
 
     #[test]
     fn save_mixed_anchor_with_runs_coalesces_across_dedup_gaps_and_cancel() {
-        let mut cfg = test_cfg();
-        cfg.ram_budget_bytes = 32 << 20;
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            park_budget_bytes: 32 << 20,
+            ..SessionParkConfig::default()
+        };
         let (ns, ident) = test_ns_and_ident();
         let block_tokens = 128usize;
         let attend_slots = 2usize;
-        let block_bytes = 64usize;
-        let mut store =
-            SessionParkStore::new_host(cfg, ns, ident, attend_slots, 0, 1, block_bytes, false)
-                .expect("store");
+        let mut store = SessionParkStore::new_host(cfg, ns, ident, attend_slots, 0, 1, 64, false)
+            .expect("store");
+        let block_bytes = store.full_block_bytes;
         let cancel = AtomicBool::new(false);
 
         // Seed 2 leading blocks via single-block save so blocks 0..2 are deduplicated.
@@ -19077,7 +19247,12 @@ mod tests {
                     AnchorKind::Root,
                     &cancel,
                     |b, slot| Ok(Some(make_payload(b, slot))),
-                    || Ok(Some((Vec::new(), GdnSnapshot::default()))),
+                    || Ok(Some((
+                        Vec::new(),
+                        GdnSnapshot {
+                            buffers: Vec::new()
+                        }
+                    ))),
                 )
                 .expect("seed save")
         );
@@ -19102,7 +19277,13 @@ mod tests {
                                 .collect(),
                         ))
                     },
-                    || Ok(Some((Vec::new(), Vec::new(), GdnSnapshot::default()))),
+                    || Ok(Some((
+                        Vec::new(),
+                        Vec::new(),
+                        GdnSnapshot {
+                            buffers: Vec::new()
+                        }
+                    ))),
                 )
                 .expect("run save")
         );
@@ -19120,18 +19301,20 @@ mod tests {
         let anchor = store
             .anchors
             .iter()
-            .find(|a| a.tokens.len() == key_long.len())
-            .expect("long anchor stored");
+            .find(|a| a.key.len() == key_long.len())
+            .expect("long anchor stored")
+            .clone();
         for b in 0..7 {
             for slot in 0..attend_slots {
                 let cid = anchor.block_chunks[b * attend_slots + slot];
-                let got = store.ram_blocks.get(&cid).expect("chunk in ram");
-                assert_eq!(got.as_slice(), make_payload(b, slot).as_slice());
+                let pkey = store.park_key_for(&cid);
+                let got = store.ram.restore_exact(&pkey).expect("chunk in ram");
+                assert_eq!(got.kv_rows.as_slice(), make_payload(b, slot).as_slice());
             }
         }
 
         // Mid-run cancellation must roll back cleanly without leaking uncommitted blocks.
-        let before_blocks = store.ram_blocks.len();
+        let before_blocks = store.block_tier.len();
         let key_cancel: Vec<u32> = (10_000..(10_000 + 5 * block_tokens + 1) as u32).collect();
         let mut calls = 0usize;
         let saved = store
@@ -19152,18 +19335,26 @@ mod tests {
                             .collect(),
                     ))
                 },
-                || Ok(Some((Vec::new(), Vec::new(), GdnSnapshot::default()))),
+                || {
+                    Ok(Some((
+                        Vec::new(),
+                        Vec::new(),
+                        GdnSnapshot {
+                            buffers: Vec::new(),
+                        },
+                    )))
+                },
             )
             .expect("cancel save");
         assert!(!saved);
-        assert_eq!(store.ram_blocks.len(), before_blocks);
+        assert_eq!(store.block_tier.len(), before_blocks);
     }
 
     #[cfg(feature = "native-cuda")]
     #[test]
     fn cuda_coalesced_kv_dma_bit_exact_and_transfer_benchmark() {
         use crate::kernels::cuda::device_present;
-        use crate::kernels::cuda::resident::kv8_block_table::{Kv8BtLayoutMode, Kv8BtSlabShape};
+        use crate::kernels::cuda::resident::kv8_block_table::Kv8BtSlabShape;
 
         const NAME: &str = "cuda_coalesced_kv_dma_bit_exact_and_transfer_benchmark";
         if !device_present(NAME) {
@@ -19180,24 +19371,30 @@ mod tests {
                 .collect()
         };
 
-        // 1) Q8 dual-plane & single-plane coalesced D2H + H2D (including sparse empty gaps).
+        // 1) Q8 dual-plane coalesced D2H + H2D (including sparse empty peer-restored gap).
         let block_tokens = 128usize;
         let capacity = 128 * block_tokens;
+        let heads_kv = 2usize;
+        let head_dim = 256usize;
         let shape = KvRowShape {
-            n_kv_head: 2,
-            head_dim: 256,
+            heads_kv: heads_kv as u64,
+            head_dim: head_dim as u64,
         };
-        let q8_dual = BlockPlaneLayout::symmetric(KvFormat::Int8G32, shape, capacity, block_tokens)
+        let q8_fmt = KvFormat::Int8 {
+            group: 32,
+            scale_bytes: 2,
+        };
+        let q8_dual = BlockPlaneLayout::symmetric(q8_fmt, shape, capacity, block_tokens)
             .expect("q8 dual layout");
-        let k_codes_bytes = capacity * shape.n_kv_head * shape.head_dim;
-        let k_scales_bytes = capacity * shape.n_kv_head * (shape.head_dim / 32) * 2;
+        let k_codes_bytes = capacity * heads_kv * head_dim;
+        let k_scales_bytes = capacity * heads_kv * (head_dim / 32) * 2;
         let plane_total = k_codes_bytes + k_scales_bytes;
-        let d_k = ctx.alloc_zeroed(plane_total).expect("d_k");
-        let d_v = ctx.alloc_zeroed(plane_total).expect("d_v");
+        let d_k = ctx.allocate(plane_total).expect("d_k");
+        let d_v = ctx.allocate(plane_total).expect("d_v");
         let host_k = fill_pattern(plane_total, 0x11);
         let host_v = fill_pattern(plane_total, 0x57);
-        d_k.write(&stream, &host_k).expect("upload k");
-        d_v.write(&stream, &host_v).expect("upload v");
+        d_k.write_at(&stream, 0, &host_k).expect("upload k");
+        d_v.write_at(&stream, 0, &host_v).expect("upload v");
         stream.synchronize().expect("sync upload");
 
         let planes_dual = [
@@ -19239,8 +19436,15 @@ mod tests {
         }
 
         // H2D coalesced restore with a sparse peer-restored empty gap at index 3.
-        let d_k_dst = ctx.alloc_zeroed(plane_total).expect("d_k_dst");
-        let d_v_dst = ctx.alloc_zeroed(plane_total).expect("d_v_dst");
+        let d_k_dst = ctx.allocate(plane_total).expect("d_k_dst");
+        let d_v_dst = ctx.allocate(plane_total).expect("d_v_dst");
+        d_k_dst
+            .zero_at(&stream, 0, plane_total)
+            .expect("zero k dst");
+        d_v_dst
+            .zero_at(&stream, 0, plane_total)
+            .expect("zero v dst");
+        stream.synchronize().expect("sync zero dst");
         let dst_planes = [
             (&d_k_dst, 0),
             (&d_k_dst, k_codes_bytes),
@@ -19288,13 +19492,13 @@ mod tests {
             }
         }
 
-        // 2) F16 single-plane (Raon MLA) and dual-plane coalesced D2H + H2D parity.
+        // 2) F16 single-plane (Raon MLA) coalesced D2H parity.
         let mla_row_bytes = 576 * 2;
         let mla_blocks = 32usize;
         let mla_bytes = mla_blocks * block_tokens * mla_row_bytes;
-        let d_mla = ctx.alloc_zeroed(mla_bytes).expect("d_mla");
+        let d_mla = ctx.allocate(mla_bytes).expect("d_mla");
         let host_mla = fill_pattern(mla_bytes, 0x3a);
-        d_mla.write(&stream, &host_mla).expect("upload mla");
+        d_mla.write_at(&stream, 0, &host_mla).expect("upload mla");
         stream.synchronize().expect("sync mla");
         let mla_run = read_f16_single_block_run_coalesced(
             &ctx,
@@ -19325,30 +19529,31 @@ mod tests {
             assert_eq!(got, &expected, "MLA F16 D2H mismatch at block {i}");
         }
 
-        // 3) Fragmented physical CoW slab D2H parity across BOTH HeadMajor and BlockMajor layouts.
+        // 3) Fragmented physical CoW slab D2H parity across BOTH HeadMajor and BlockMajor layouts,
+        // plus OOB physical block refusal check.
         let total_blocks = 16usize;
-        for layout_mode in [Kv8BtLayoutMode::HeadMajor, Kv8BtLayoutMode::BlockMajor] {
-            let slab_shape =
-                Kv8BtSlabShape::new(shape.n_kv_head, shape.head_dim, total_blocks, layout_mode)
-                    .expect("slab shape");
-            let code_plane_bytes = slab_shape.code_plane_bytes();
-            let scale_plane_bytes = slab_shape.scale_plane_bytes();
-            let d_kc = ctx.alloc_zeroed(code_plane_bytes).expect("cow kc");
-            let d_ks = ctx.alloc_zeroed(scale_plane_bytes).expect("cow ks");
-            let d_vc = ctx.alloc_zeroed(code_plane_bytes).expect("cow vc");
-            let d_vs = ctx.alloc_zeroed(scale_plane_bytes).expect("cow vs");
-            d_kc.write(&stream, &fill_pattern(code_plane_bytes, 0x21))
+        for slab_shape in [
+            Kv8BtSlabShape::conventional(heads_kv, head_dim, total_blocks),
+            Kv8BtSlabShape::block_major(heads_kv, head_dim, total_blocks),
+        ] {
+            let code_plane_bytes = slab_shape.code_bytes();
+            let scale_plane_bytes = slab_shape.scale_bytes();
+            let d_kc = ctx.allocate(code_plane_bytes).expect("cow kc");
+            let d_ks = ctx.allocate(scale_plane_bytes).expect("cow ks");
+            let d_vc = ctx.allocate(code_plane_bytes).expect("cow vc");
+            let d_vs = ctx.allocate(scale_plane_bytes).expect("cow vs");
+            d_kc.write_at(&stream, 0, &fill_pattern(code_plane_bytes, 0x21))
                 .expect("w kc");
-            d_ks.write(&stream, &fill_pattern(scale_plane_bytes, 0x42))
+            d_ks.write_at(&stream, 0, &fill_pattern(scale_plane_bytes, 0x42))
                 .expect("w ks");
-            d_vc.write(&stream, &fill_pattern(code_plane_bytes, 0x63))
+            d_vc.write_at(&stream, 0, &fill_pattern(code_plane_bytes, 0x63))
                 .expect("w vc");
-            d_vs.write(&stream, &fill_pattern(scale_plane_bytes, 0x84))
+            d_vs.write_at(&stream, 0, &fill_pattern(scale_plane_bytes, 0x84))
                 .expect("w vs");
             stream.synchronize().expect("sync cow");
             let cow_planes = [&d_kc, &d_ks, &d_vc, &d_vs];
             let cow_layout = BlockPlaneLayout::symmetric(
-                KvFormat::Int8G32,
+                q8_fmt,
                 shape,
                 total_blocks * block_tokens,
                 block_tokens,
@@ -19384,26 +19589,43 @@ mod tests {
                 .expect("not canceled");
                 assert_eq!(
                     got_cow[i], exp,
-                    "CoW fragmented D2H mismatch ({layout_mode:?}) at idx {i} phys {phys}"
+                    "CoW fragmented D2H mismatch ({:?}) at idx {i} phys {phys}",
+                    slab_shape.layout
                 );
             }
+            // Out-of-range phys block after index 0 must fail closed instead of aliasing heads.
+            assert!(
+                read_q8_cow_block_run_coalesced(
+                    &ctx,
+                    &stream,
+                    &mut staging,
+                    &cow_layout,
+                    slab_shape,
+                    cow_planes,
+                    &[1, total_blocks],
+                    block_tokens,
+                    &cancel,
+                )
+                .is_err(),
+                "OOB physical block must be rejected"
+            );
         }
 
-        // 4) Inkling2 / MlaLatent ring visit coalesced D2H parity (Contiguous & SplitInt8).
+        // 4) Inkling2 / MlaLatent ring visit coalesced D2H parity (SplitInt8).
         let ring_cap = 16 * block_tokens;
         let ring_codes_row = 2 * 256;
         let ring_scales_row = 2 * (256 / 32) * 2;
         let ring_plane_bytes = ring_cap * (ring_codes_row + ring_scales_row);
-        let d_ring = ctx.alloc_zeroed(ring_plane_bytes * 2).expect("d_ring");
+        let d_ring = ctx.allocate(ring_plane_bytes * 2).expect("d_ring");
         d_ring
-            .write(&stream, &fill_pattern(ring_plane_bytes * 2, 0x99))
+            .write_at(&stream, 0, &fill_pattern(ring_plane_bytes * 2, 0x99))
             .expect("w ring");
         stream.synchronize().expect("sync ring");
         let visit = DeviceRingVisit {
             kind: AttentionVisitKind::Global,
             buf: &d_ring,
             k_base: 0,
-            v_base: Some(ring_plane_bytes),
+            v_base: ring_plane_bytes,
             capacity: ring_cap,
             layout: DeviceRingPlaneLayout::SplitInt8 {
                 codes_row_bytes: ring_codes_row,
