@@ -49,7 +49,10 @@ use crate::family::mem::{
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[cfg_attr(
     not(test),
-    allow(dead_code, reason = "managed device sets await residency and executor integration")
+    allow(
+        dead_code,
+        reason = "managed device sets await residency and executor integration"
+    )
 )]
 pub(crate) mod device_set;
 
