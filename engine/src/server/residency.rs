@@ -7710,10 +7710,10 @@ mod production_reclamation_tests {
     /// is materialized: the provisional admission headroom is neither a finalized requirement nor
     /// an outstanding commitment, and nothing is released at load.
     #[tokio::test]
-    async fn the_production_load_finalizes_its_category_requirements() {
+    async fn the_production_load_binds_its_commitments_and_releases_nothing() {
         if Command::new("python3").arg("--version").output().is_err() {
             eprintln!(
-                "SKIPPED the_production_load_finalizes_its_category_requirements: no python3"
+                "SKIPPED the_production_load_binds_its_commitments_and_releases_nothing: no python3"
             );
             return;
         }
@@ -7848,8 +7848,8 @@ httpd.serve_forever()
                 .find(|(category, _)| *category == commitment.category)
             {
                 assert!(
-                    commitment.requirement_bytes < *backed,
-                    "the finalized requirement drops the provisional admission headroom"
+                    commitment.requirement_bytes <= *backed,
+                    "the parent's requirement never exceeds what it still backs"
                 );
             }
         }
