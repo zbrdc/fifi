@@ -16,6 +16,42 @@ const PORT = 4319;
 const BASE = `http://127.0.0.1:${PORT}`;
 const failures = [];
 const requests = new Set();
+// Every request the page and its other targets make, as the browser reports it, with the code
+// that started it and the kind of target it came from: the run audits them at the end to prove
+// that nothing leaves the page's own origin.
+const egress = [];
+const targetTypes = new Map();
+const targetIds = new Map();
+const monitored = new Set();
+const monitorErrors = [];
+// Every target the browser attached during the run, by id, with whether its watch was completed.
+const seenTargets = new Map();
+// The targets whose watch is still being set up.
+const attaching = new Set();
+const OWN_ORIGIN = new URL(BASE).origin;
+// The origin a request went to when it is not the page's own; null when it is the page's own
+// or the page's own data (data:, blob:, about:).
+const foreignOrigin = (url) => {
+  if (url.startsWith("data:") || url.startsWith("blob:") || url.startsWith("about:")) return null;
+  try {
+    const origin = new URL(url).origin;
+    return origin === OWN_ORIGIN ? null : origin;
+  } catch {
+    return url.split(":")[0] + ":";
+  }
+};
+// The code that started a request, as far as the browser names it: the named functions on
+// the initiator's stack, innermost first, or the kind of initiator when there is no stack.
+// The list is long enough to reach the caller past this run's own fetch wrappers.
+const triedBy = (entry) => {
+  const frames = (entry.initiator?.stack?.callFrames ?? []).filter((frame) => frame.functionName !== "");
+  if (frames.length === 0) return entry.initiator?.type ?? "unknown";
+  return frames
+    .slice(0, 8)
+    .map((frame) => `${frame.functionName} (${frame.url === "" ? "evaluated script" : frame.url}:${frame.lineNumber + 1})`)
+    .join(" <- ");
+};
+const describeEntry = (entry) => ({ origin: foreignOrigin(entry.url), by: triedBy(entry), target: entry.target });
 const check = (name, ok, detail = "") => {
   console.log((ok ? "PASS " : "FAIL ") + name + (detail ? " :: " + detail : ""));
   if (!ok) failures.push(name);
@@ -400,6 +436,17 @@ for (const port of [PORT, 9339]) {
 }
 // Everything that can fail before the children start is done first, and the handlers that
 // stop them are installed before they are started: a setup failure leaves nothing running.
+// The endpoint the egress audit's own probes go to: a second origin that answers, so a probe is
+// a completed request rather than one left pending. Port 0 lets the system pick a free port.
+const probeServer = net.createServer((socket) => {
+  socket.on("error", () => { /* the probe may be abandoned */ });
+  socket.on("data", () => socket.end("HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+});
+await new Promise((resolve, reject) => {
+  probeServer.once("error", reject);
+  probeServer.listen(0, "127.0.0.1", resolve);
+});
+const PROBE_ORIGIN = `http://127.0.0.1:${probeServer.address().port}`;
 const profile = mkdtempSync(join(tmpdir(), "fifi-browser-test-"));
 let vite = null;
 let chrome = null;
@@ -413,6 +460,7 @@ let cleanup = null;
 const teardown = () => {
   cleanup ??= (async () => {
     try { ws?.close(); } catch { /* already closed */ }
+    try { probeServer?.close(); } catch { /* already closed */ }
     const stopped = await Promise.allSettled([
       chrome === null ? null : stopChild(chrome, { processGroup: true }),
       vite === null ? null : stopChild(vite),
@@ -439,7 +487,7 @@ vite = spawn(process.execPath, [join(process.cwd(), "node_modules", "vite", "bin
 chrome = spawn("chromium", ["--headless=new", "--disable-gpu", "--no-sandbox", "--remote-debugging-port=9339", `--user-data-dir=${profile}`, "about:blank"],
   { stdio: "ignore", detached: process.platform !== "win32" });
 
-let nextId = 0; const pending = new Map(); let sessionId = null;
+let nextId = 0; const pending = new Map(); let sessionId = null; let mainTargetId = null;
 const send = (method, params = {}) => new Promise((resolve, reject) => {
   const id = ++nextId;
   // A command that is never answered must not hold the run for ever: the browser may have gone.
@@ -451,6 +499,18 @@ const send = (method, params = {}) => new Promise((resolve, reject) => {
     reject: (err) => { clearTimeout(timer); reject(err); },
   });
   ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+});
+// A command for another target's session (`send` is for the page's own session).
+const sendTo = (to, method, params = {}) => new Promise((resolve, reject) => {
+  const id = ++nextId;
+  const timer = setTimeout(() => {
+    if (pending.delete(id)) reject(new Error("no answer to " + method));
+  }, 120000);
+  pending.set(id, {
+    resolve: (value) => { clearTimeout(timer); resolve(value); },
+    reject: (err) => { clearTimeout(timer); reject(err); },
+  });
+  ws.send(JSON.stringify({ id, method, params, ...(to === null ? {} : { sessionId: to }) }));
 });
 const evaluate = async (expression) => {
   const r = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
@@ -487,6 +547,32 @@ try {
       else resolve(msg.result);
     }
     if (msg.method === "Network.loadingFailed") cancelled.add(msg.params.requestId);
+    if (msg.method === "Network.requestWillBeSent") egress.push({ url: msg.params.request.url, initiator: msg.params.initiator, target: targetTypes.get(msg.sessionId) ?? "unknown" });
+    if (msg.method === "Network.webSocketCreated") egress.push({ url: msg.params.url, initiator: null, target: targetTypes.get(msg.sessionId) ?? "unknown" });
+    if (msg.method === "Target.attachedToTarget") {
+      const { sessionId: other, targetInfo } = msg.params;
+      targetTypes.set(other, targetInfo.type);
+      targetIds.set(other, targetInfo.targetId);
+      // The page's own target is already watched. Every other target is held until its network
+      // events are on and it has the same attachment for targets of its own, so nothing it
+      // does can happen unobserved.
+      if (targetInfo.targetId !== mainTargetId) {
+        const seen = { type: targetInfo.type, watched: false };
+        seenTargets.set(targetInfo.targetId, seen);
+        const chain = sendTo(other, "Network.enable")
+          .then(() => sendTo(other, "Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }))
+          .then(() => sendTo(other, "Runtime.runIfWaitingForDebugger"))
+          .then(() => { monitored.add(other); seen.watched = true; })
+          .catch((err) => { monitorErrors.push(`${targetInfo.type} ${targetInfo.targetId}: ${String(err)}`); });
+        attaching.add(chain);
+        void chain.finally(() => { attaching.delete(chain); });
+      }
+    }
+    if (msg.method === "Target.detachedFromTarget") {
+      targetTypes.delete(msg.params.sessionId);
+      targetIds.delete(msg.params.sessionId);
+      monitored.delete(msg.params.sessionId);
+    }
     if (msg.method === "Fetch.requestPaused" && (msg.sessionId === sessionId || msg.params)) {
       const { requestId, request } = msg.params;
       requests.add(request.url);
@@ -583,6 +669,13 @@ try {
   const target = await send("Target.createTarget", { url: "about:blank" });
   const attached = await send("Target.attachToTarget", { targetId: target.targetId, flatten: true });
   sessionId = attached.sessionId;
+  mainTargetId = target.targetId;
+  targetTypes.set(sessionId, "page");
+  targetIds.set(sessionId, target.targetId);
+  monitored.add(sessionId);
+  // Every other target the browser opens (a worker, a service worker, a popup, an
+  // out-of-process frame) is attached as well, and a new one is held until it is watched.
+  await sendTo(null, "Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
   await send("Page.enable");
   await send("Runtime.enable");
   await send("Network.enable");
@@ -606,6 +699,7 @@ try {
       const real = window.fetch;
       window.__fakeChat = false;
       window.__chatStream = null;
+      window.__chatStreams = [];
       window.__chatGen = 0;
       window.__boardReads = 0;
       window.__marks = [];
@@ -620,7 +714,18 @@ try {
         const startedAt = Date.now();
         const url = typeof input === "string" ? input : (input && input.url) || "";
         if (window.__fakeChat && url.includes("/v1/chat/completions")) {
-          const stream = new ReadableStream({ start(controller) { window.__chatStream = controller; window.__chatGen += 1; } });
+          let own = null;
+          const stream = new ReadableStream({ start(controller) { own = controller; window.__chatStream = controller; window.__chatStreams.push(controller); window.__chatGen += 1; } });
+          // A real fetch ends its body with an AbortError when the request is aborted. So does
+          // this one, and the controller says so, so that a check can tell an abort from a
+          // stream it closed itself.
+          const signal = init && init.signal;
+          if (signal) {
+            signal.addEventListener("abort", () => {
+              own.aborted = true;
+              try { own.error(new DOMException("The operation was aborted.", "AbortError")); } catch { /* already ended */ }
+            });
+          }
           return Promise.resolve(new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } }));
         }
         if (url.includes("/v1/recent-requests")) {
@@ -1058,6 +1163,11 @@ try {
   const chunk = (obj) => "data: " + JSON.stringify(obj) + "\n\n";
   const feed = (text) => evaluate(`(() => { window.__chatStream.enqueue(new TextEncoder().encode(${JSON.stringify(text)})); return true; })()`);
   const closeStream = () => evaluate("(() => { window.__chatStream.close(); window.__chatStream = null; return true; })()");
+  // One stream of the run by its order of creation, for the checks that keep two open at once.
+  const feedStream = (index, text) => evaluate(`(() => { window.__chatStreams[${index}].enqueue(new TextEncoder().encode(${JSON.stringify(text)})); return true; })()`);
+  const closeStreamAt = (index) => evaluate(`(() => { window.__chatStreams[${index}].close(); return true; })()`);
+  const shownText = "[...document.querySelectorAll('.msg-assistant .msg-text')].map((host) => host.textContent).join('')";
+  const openChat = (title) => evaluate(`(() => { const b = [...document.querySelectorAll('.chat-open')].find((x) => x.textContent.startsWith(${JSON.stringify(title)})); if (b === undefined) return false; b.click(); return true; })()`);
   const streamReply = async (text, id) => {
     // The controller of the previous reply is gone before this one is asked for, and the wait
     // is on a new stream, so the reply is never fed into a closed stream.
@@ -3272,6 +3382,244 @@ try {
   check("?statusbar=0 hides the status bar although the setting is on", await evaluate(
     "document.querySelector('#status-bar').hidden === true && JSON.parse(localStorage.getItem('fifi-settings')).statusBar === true && document.querySelector('#status-bar-toggle').getAttribute('aria-pressed') === 'false'"
   ));
+  // A long reply is rendered block by block while it streams: a frame adds the newest block and
+  // re-renders the last one, and nothing else. The budget is counted in elements per animation
+  // frame, every element of every node added in the frame, so a reply whose elements were
+  // rebuilt in a frame would count every block already written; text rewritten in place is not
+  // counted. What each frame shows is read inside that frame, just before its paint. The full
+  // render the page does once the reply has ended is not part of this.
+  await evaluate("window.__fakeChat = true; window.__chatStream = null; true");
+  const longStreamsBefore = await evaluate("window.__chatGen");
+  await sendMessage("A long reply.");
+  await waitFor(() => evaluate(`window.__chatGen > ${longStreamsBefore} && window.__chatStream !== null`), "the long reply's stream is open", 10000);
+  const liveHost = "[...document.querySelectorAll('.msg-assistant')].at(-1)?.querySelector('.msg-text') ?? null";
+  const BLOCKS = 240;
+  const sentence = "The quick brown fox jumps over the lazy dog and keeps running through the field.";
+  const watched = await evaluate(`(() => {
+    const root = [...document.querySelectorAll('.msg-assistant')].at(-1);
+    const column = document.querySelector('#chat-column');
+    if (root === undefined || column === null) return false;
+    // The whole column is observed, so that a reply whose root or text host were replaced
+    // counts every element of the replacement.
+    const stats = { frames: 0, worst: 0, added: 0, pending: 0, running: true, replaced: false, samples: [], atPaint: 0, opened: 0, twice: 0 };
+    // The elements a node brings into the column, as its subtree stands when the record is
+    // delivered: what the task that added it left for the frame to paint.
+    const count = (node) => (node.nodeType === 1 ? 1 + node.querySelectorAll("*").length : 0);
+    const observe = (records) => {
+      for (const record of records) {
+        for (const node of record.addedNodes) stats.pending += count(node);
+        for (const node of record.removedNodes) if (node === root || node.contains(root)) stats.replaced = true;
+      }
+    };
+    const observer = new MutationObserver(observe);
+    observer.observe(column, { childList: true, subtree: true });
+    let last = null;
+    let frame = null;
+    // A frame's account is taken inside that frame, as late as the page can be read before the
+    // paint: in a resize observer of this watch, which is called after the frame's animation
+    // callbacks and after layout, and which has been given a size to react to in every frame.
+    // (It is called after the page's own observers, which were created first.) An account is
+    // also taken after each animation callback of the page, so that a frame whose observer was
+    // not called is still accounted for; the run is unsettled if there is such a frame.
+    // Additions are summed per frame, however many deliveries they took, and the
+    // frame's text is recorded when it differs from the frame before: how many whole blocks it
+    // is, and whether it is exactly those blocks' text.
+    const closeFrame = () => {
+      if (frame === null) return;
+      if (stats.pending > 0) {
+        stats.frames += 1;
+        stats.added += stats.pending;
+        stats.worst = Math.max(stats.worst, stats.pending);
+        stats.pending = 0;
+      }
+      if (frame.text !== last) {
+        const blocks = frame.text.length / ${JSON.stringify(sentence)}.length;
+        stats.samples.push({ blocks, exact: Number.isInteger(blocks) && frame.text === ${JSON.stringify(sentence)}.repeat(blocks) });
+        last = frame.text;
+      }
+      frame = null;
+    };
+    const capture = (ts) => {
+      if (frame !== null && frame.ts !== ts) closeFrame();
+      observe(observer.takeRecords());
+      if (frame === null) frame = { ts, text: "" };
+      const host = ${liveHost};
+      frame.text = host === null ? "" : host.textContent;
+    };
+    const original = window.requestAnimationFrame;
+    window.requestAnimationFrame = (callback) => original((ts) => {
+      callback(ts);
+      queueMicrotask(() => { if (stats.running) capture(ts); });
+    });
+    // An element of this watch, out of the way and outside the column, whose width is changed
+    // in every frame so that the observer below is called in that frame.
+    const probe = document.createElement("div");
+    probe.style.cssText = "position:fixed;left:-20px;top:-20px;width:1px;height:1px;pointer-events:none";
+    document.body.appendChild(probe);
+    // Every frame this watch opens is recorded by its own timestamp, with the number of times
+    // the observer below was called while that frame was the one being rendered. A frame is
+    // covered only when its own count is not zero: deliveries made more than once in one frame
+    // do not stand for a frame in which the observer was not called.
+    const openedFrames = new Map();
+    let frameTs = 0;
+    const open = (ts) => {
+      frameTs = ts;
+      openedFrames.set(ts, 0);
+      probe.style.width = openedFrames.size % 2 === 0 ? "1px" : "2px";
+    };
+    const atPaint = typeof ResizeObserver === "function"
+      ? new ResizeObserver(() => {
+          if (!stats.running) return;
+          const seen = openedFrames.get(frameTs);
+          if (seen !== undefined) openedFrames.set(frameTs, seen + 1);
+          capture(frameTs);
+        })
+      : null;
+    if (atPaint !== null) atPaint.observe(probe);
+    const tick = (ts) => {
+      if (!stats.running) return;
+      original(tick);
+      open(ts);
+      capture(ts);
+    };
+    original(tick);
+    window.__frameNodes = stats;
+    // The frame in progress, and the records not yet delivered, are accounted for before the
+    // observer stops, so nothing added after the last account is left out of the budget.
+    window.__frameWatch = () => {
+      stats.running = false;
+      stats.opened = openedFrames.size;
+      stats.atPaint = [...openedFrames.values()].filter((seen) => seen > 0).length;
+      stats.twice = [...openedFrames.values()].filter((seen) => seen > 1).length;
+      window.requestAnimationFrame = original;
+      observe(observer.takeRecords());
+      closeFrame();
+      observer.disconnect();
+      if (atPaint !== null) atPaint.disconnect();
+      probe.remove();
+    };
+    return true;
+  })()`);
+  check("the long reply is on the page before it is measured", watched);
+  const showsBlock = (n) => evaluate(`(() => { const host = ${liveHost}; return host !== null && host.childElementCount === ${n} && host.textContent === ${JSON.stringify(sentence)}.repeat(${n}); })()`);
+  let shownEverywhere = watched;
+  for (let i = 1; i <= BLOCKS && shownEverywhere; i++) {
+    await feed(chunk({ choices: [{ delta: { content: sentence + "\n\n" } }] }));
+    // The frame the block is rendered in comes first; a slower machine is waited for.
+    await evaluate("new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))");
+    shownEverywhere = (await showsBlock(i)) || await waitFor(() => showsBlock(i), `block ${i} of the long reply`, 5000).then(() => true, () => false);
+  }
+  const streamed = JSON.parse(await evaluate(`(() => {
+    window.__frameWatch();
+    const host = ${liveHost};
+    const root = [...document.querySelectorAll('.msg-assistant')].at(-1);
+    const stats = window.__frameNodes;
+    return JSON.stringify({ frames: stats.frames, worst: stats.worst, added: stats.added, replaced: stats.replaced, atPaint: stats.atPaint, opened: stats.opened, twice: stats.twice, connected: root !== undefined && root.isConnected, samples: stats.samples, blocks: host === null ? 0 : host.childElementCount, text: host === null ? "" : host.textContent });
+  })()`));
+  await feed(chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: BLOCKS, total_tokens: 10 + BLOCKS } }) + "data: [DONE]\n\n");
+  await closeStream();
+  await waitFor(() => evaluate("document.querySelector('#send-button').getAttribute('aria-label') === 'Send'"), "the long reply has ended", 10000);
+  await evaluate("window.__fakeChat = false; true");
+  const settled = JSON.parse(await evaluate(`(() => { const host = ${liveHost}; return JSON.stringify({ blocks: host === null ? 0 : host.childElementCount, text: host === null ? "" : host.textContent, elements: host === null ? 0 : host.querySelectorAll('*').length }); })()`));
+  const whole = sentence.repeat(BLOCKS);
+  const exact = streamed.samples.every((sample) => sample.exact);
+  const neverFewer = streamed.samples.every((sample, index) => index === 0 || sample.blocks >= streamed.samples[index - 1].blocks);
+  const budgetOk = shownEverywhere && !streamed.replaced && streamed.connected && streamed.worst <= 12 && streamed.worst < streamed.blocks / 4 && streamed.frames >= BLOCKS / 2;
+  const textOk = shownEverywhere && exact && neverFewer && streamed.samples.at(-1)?.blocks === BLOCKS && streamed.blocks === BLOCKS && streamed.text === whole && settled.blocks === BLOCKS && settled.text === whole;
+  if (streamed.atPaint !== streamed.opened) {
+    // The claim is about frames read after layout, in the check's own resize observer. A frame
+    // that was read only after its animation callbacks is not the same evidence, so the run
+    // does not make the claim. Each opened frame is counted once, however many deliveries it
+    // had.
+    const coverage = `${streamed.atPaint} of ${streamed.opened} frames were read in the resize observer, so what the other frames showed after layout is not established`;
+    unsettle("a streamed reply is rendered block by block: no sampled frame adds more than a few elements", coverage);
+    unsettle("every frame sampled while a reply streams shows exactly the text of whole blocks streamed, and never fewer than the frame before", coverage);
+  } else {
+    check("a streamed reply is rendered block by block: no sampled frame adds more than a few elements", budgetOk,
+      `largest frame added ${streamed.worst} elements over ${streamed.frames} frames; the reply has ${streamed.blocks} blocks${streamed.replaced ? "; its root was replaced while it streamed" : ""}`);
+    check("every frame sampled while a reply streams shows exactly the text of whole blocks streamed, and never fewer than the frame before", textOk,
+      shownEverywhere ? `${streamed.samples.length} frames compared; each of the ${streamed.opened} frames was read in the resize observer${streamed.twice > 0 ? `, ${streamed.twice} of them more than once` : ""}` : "a block did not show the text streamed so far");
+  }
+
+  // The page's egress, audited from the first request of the run until the page is navigated
+  // away and the browser has gone quiet: every request the page and its other targets made went
+  // to the origin it was loaded from. Observation ends before the audit's own probes are made.
+  // The browser's own list of targets, which does not depend on any debugging session.
+  const openOthers = async () => {
+    const { targetInfos } = await sendTo(null, "Target.getTargets");
+    return targetInfos.filter((info) => info.targetId !== mainTargetId);
+  };
+  await send("Page.navigate", { url: "about:blank" });
+  await waitFor(() => evaluate("location.href === 'about:blank' && document.readyState === 'complete'"), "the page navigated away", 20000);
+  // A target that outlives the page could still make a request, so the others are closed and
+  // the audit waits until the browser's own list holds none of them.
+  for (const info of await openOthers()) {
+    await sendTo(null, "Target.closeTarget", { targetId: info.targetId }).catch((err) => { monitorErrors.push(`closing ${info.type} ${info.targetId}: ${String(err)}`); });
+  }
+  let othersLeft = await openOthers();
+  for (let waited = 0; waited <= 10000 && othersLeft.length > 0; waited += 100) {
+    await sleep(100);
+    othersLeft = await openOthers();
+  }
+  check("every other target ended before the audit", othersLeft.length === 0, othersLeft.length === 0 ? "" : `${othersLeft.length} still open`);
+  // A target is held until its watch is complete, so a chain still being set up belongs to a
+  // target that has not run yet. All of them are waited for before the audit's boundary is taken.
+  for (let waited = 0; waited <= 10000 && attaching.size > 0; waited += 100) await sleep(100);
+  const quietBy = Date.now() + 5000;
+  let seen = egress.length;
+  let quietSince = Date.now();
+  while (Date.now() - quietSince < 300 && Date.now() < quietBy) {
+    await sleep(50);
+    if (egress.length !== seen) { seen = egress.length; quietSince = Date.now(); }
+  }
+  check("the browser went quiet once the page was navigated away and the other targets had ended", Date.now() - quietSince >= 300,
+    Date.now() - quietSince >= 300 ? "" : "requests kept arriving for five seconds");
+  const mark = egress.length;
+  // Every target attached before the mark was watched from its start: its network events were
+  // on, it had the same attachment for targets of its own and it was resumed, all three
+  // completed before it ran, and none of that is still pending.
+  const unwatched = [...seenTargets.values()].filter((seen) => !seen.watched);
+  const othersAtMark = await openOthers();
+  check("every target the browser opened was watched from its start",
+    monitorErrors.length === 0 && attaching.size === 0 && unwatched.length === 0 && othersAtMark.length === 0,
+    monitorErrors.length > 0 ? monitorErrors.join("; ") : unwatched.length > 0 ? `${unwatched.length} of ${seenTargets.size} targets were not watched` : "");
+  const foreign = egress.slice(0, mark).filter((entry) => foreignOrigin(entry.url) !== null);
+  check("the page and its workers made no request to another origin during the whole run", foreign.length === 0,
+    foreign.length === 0
+      ? `${mark} requests audited`
+      : JSON.stringify(foreign.slice(0, 5).map(describeEntry)));
+
+  // The audit is proved by requests that do leave: one from the page and one from a worker, to
+  // an endpoint this run owns. Both have to be reported with that origin, the code that made
+  // them and the kind of target they came from.
+  const probePage = `${PROBE_ORIGIN}/egress-probe`;
+  const probeWorker = `${PROBE_ORIGIN}/worker-probe`;
+  const workerSource = "self.workerProbe = function workerProbe() { return fetch(" + JSON.stringify(probeWorker) + ", { mode: 'no-cors' }); }; self.onmessage = () => { self.workerProbe().catch(() => {}); };";
+  await evaluate(`(() => {
+    window.__egressProbe = function egressProbe() { return fetch(${JSON.stringify(probePage)}, { mode: "no-cors" }); };
+    const source = ${JSON.stringify(workerSource)};
+    window.__probeWorker = new Worker(URL.createObjectURL(new Blob([source], { type: "text/javascript" })));
+    return true;
+  })()`);
+  const workerAttached = await waitFor(() => [...targetTypes.values()].includes("worker"), "the probe's worker target", 10000).then(() => true, () => false);
+  await evaluate(`(async () => {
+    try { await window.__egressProbe(); } catch { /* the endpoint answered */ }
+    window.__probeWorker.postMessage("go");
+    return true;
+  })()`);
+  const isProbe = (entry) => entry.url === probePage || entry.url === probeWorker;
+  const probes = await waitFor(
+    () => { const found = egress.slice(mark).filter(isProbe); return found.length >= 2 ? found : null; },
+    "both probes recorded",
+    10000
+  ).then((found) => found, () => egress.slice(mark).filter(isProbe));
+  const fromPage = probes.find((entry) => entry.url === probePage);
+  const fromWorker = probes.find((entry) => entry.url === probeWorker);
+  check("a request to another origin is recorded with that origin, the code that made it and the target it came from",
+    monitorErrors.length === 0 && workerAttached && fromPage !== undefined && fromWorker !== undefined
+      && foreignOrigin(fromPage.url) === PROBE_ORIGIN && triedBy(fromPage).includes("egressProbe") && fromPage.target === "page"
+      && foreignOrigin(fromWorker.url) === PROBE_ORIGIN && triedBy(fromWorker).includes("workerProbe") && fromWorker.target === "worker",
+    JSON.stringify(probes.map(describeEntry)));
 } catch (err) {
   check("browser run completed", false, String(err).slice(0, 300));
   if (sessionId !== null) {
