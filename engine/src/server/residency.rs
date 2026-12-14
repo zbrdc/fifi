@@ -6983,7 +6983,7 @@ fn reconcile_reservation_from_report(
             reason: "invariant",
         };
     }
-    let Some(row) = report.category(category) else {
+    let Some(row) = report.row(crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice, category) else {
         return Reconciliation::Retained {
             reason: "category absent",
         };
@@ -7059,6 +7059,7 @@ mod report_reconciliation_tests {
         outstanding: Option<u64>,
     ) -> CategoryAccounting {
         CategoryAccounting {
+            domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
             category: ResourceCategory::GlobalKv,
             finalized_requirement_bytes: finalized,
             backed_bytes: backed,
@@ -7432,7 +7433,7 @@ impl ResidencyManager {
             let mut plan: Vec<(ResourceCategory, u64)> = Vec::new();
             for alloc in allocs.iter() {
                 let category = alloc.category();
-                if !report.authorizes_category(category) {
+                if !report.authorizes(alloc.domain(), category) {
                     continue;
                 }
                 // A commitment is matched by domain as well as category: the same category can
@@ -7450,7 +7451,7 @@ impl ResidencyManager {
                 // The parent keeps what it still owes and what the worker still physically
                 // holds; only capacity above both is reclaimable.
                 let reported_backed = report
-                    .category(category)
+                    .row(alloc.domain(), category)
                     .map(|row| row.backed_bytes)
                     .unwrap_or(0);
                 let keep = obligation.max(reported_backed);
@@ -7546,6 +7547,7 @@ mod production_reclamation_tests {
 
     fn row(backed: u64, occupied: u64, live: u64) -> CategoryAccounting {
         CategoryAccounting {
+            domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
             category: ResourceCategory::GlobalKv,
             finalized_requirement_bytes: None,
             backed_bytes: backed,
@@ -7958,6 +7960,7 @@ httpd.serve_forever()
                 .map(|(category, backed)| {
                     let (reported_backed, occupied, live) = row(*category, *backed);
                     CategoryAccounting {
+            domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
                         category: *category,
                         finalized_requirement_bytes: commitments
                             .iter()

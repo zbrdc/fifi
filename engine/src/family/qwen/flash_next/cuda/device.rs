@@ -628,6 +628,7 @@ fn publish_arena_rows(
         return false;
     }
     let row = |category, backed_bytes| CategoryAccounting {
+            domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
         category,
         finalized_requirement_bytes: None,
         backed_bytes,
@@ -671,16 +672,16 @@ mod accounting_tests {
         assert_eq!(report.worker_instance_id, "w1");
         assert_eq!(report.allocation_generation, 1);
         let kv = report
-            .category(ResourceCategory::GlobalKv)
+            .row(crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice, ResourceCategory::GlobalKv)
             .expect("the state arena row");
         assert_eq!(kv.backed_bytes, 4096);
         assert!(kv.occupied_bytes.is_none() && kv.live_bytes.is_none());
         let workspace = report
-            .category(ResourceCategory::ExecutionWorkspace)
+            .row(crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice, ResourceCategory::ExecutionWorkspace)
             .expect("the scratch arena row");
         assert_eq!(workspace.backed_bytes, 2048);
         assert!(
-            !report.authorizes_category(ResourceCategory::GlobalKv),
+            !report.authorizes(crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice, ResourceCategory::GlobalKv),
             "a row that cannot account for its occupancy authorizes nothing"
         );
         // An unchanged device publishes once.

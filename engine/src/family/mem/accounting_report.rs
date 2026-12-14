@@ -20,6 +20,9 @@ use crate::family::mem::resource_ledger::ResourceCategory;
 /// One resource category inside a report.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CategoryAccounting {
+    /// The physical domain this row describes, so a row is never applied to another domain's
+    /// allocation once residency is hierarchical.
+    pub(crate) domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain,
     /// The category this row describes, so a report is never applied to another reservation.
     pub(crate) category: ResourceCategory,
     /// The resolved requirement for the admitted configuration, when the planning contract
@@ -113,17 +116,27 @@ impl AccountingReport {
     ///
     /// Authorization is per category on purpose. A category this report cannot account for keeps
     /// its commitment, and one it can account for does not wait on the others.
-    pub(crate) fn authorizes_category(&self, category: ResourceCategory) -> bool {
+    pub(crate) fn authorizes(
+        &self,
+        domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain,
+        category: ResourceCategory,
+    ) -> bool {
         self.reservation_id.is_some()
             && self.invariant_holds()
             && self
-                .category(category)
+                .row(domain, category)
                 .is_some_and(CategoryAccounting::is_complete)
     }
 
-    /// The row for one category, when the report carries it.
-    pub(crate) fn category(&self, category: ResourceCategory) -> Option<&CategoryAccounting> {
-        self.categories.iter().find(|row| row.category == category)
+    /// The row for one domain and category, when the report carries it.
+    pub(crate) fn row(
+        &self,
+        domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain,
+        category: ResourceCategory,
+    ) -> Option<&CategoryAccounting> {
+        self.categories
+            .iter()
+            .find(|row| row.domain == domain && row.category == category)
     }
 }
 
@@ -274,6 +287,7 @@ mod tests {
 
     fn row(backed: u64, occupied: Option<u64>, live: Option<u64>) -> CategoryAccounting {
         CategoryAccounting {
+            domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
             category: ResourceCategory::GlobalKv,
             finalized_requirement_bytes: None,
             backed_bytes: backed,
@@ -396,23 +410,23 @@ mod tests {
             categories: vec![row(100, Some(60), Some(40)), recurrent.clone()],
         };
         assert!(
-            !report.authorizes_category(ResourceCategory::GlobalKv),
+            !report.authorizes(crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice, ResourceCategory::GlobalKv),
             "no reservation to bind"
         );
         report.reservation_id = Some("r1".to_owned());
-        assert!(report.authorizes_category(ResourceCategory::GlobalKv));
+        assert!(report.authorizes(crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice, ResourceCategory::GlobalKv));
         assert!(
-            !report.authorizes_category(ResourceCategory::RecurrentState),
+            !report.authorizes(crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice, ResourceCategory::RecurrentState),
             "a category this report cannot account for stays reserved"
         );
         report.categories = vec![row(100, None, None), recurrent];
         assert!(
-            !report.authorizes_category(ResourceCategory::GlobalKv),
+            !report.authorizes(crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice, ResourceCategory::GlobalKv),
             "an unreported figure withholds"
         );
         report.categories = vec![row(100, Some(200), Some(40))];
         assert!(
-            !report.authorizes_category(ResourceCategory::GlobalKv),
+            !report.authorizes(crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice, ResourceCategory::GlobalKv),
             "a broken invariant refuses"
         );
     }
@@ -496,7 +510,7 @@ mod tests {
             snapshot_sequence: 1,
             categories: vec![row(100, Some(60), Some(40))],
         };
-        assert!(report.category(ResourceCategory::GlobalKv).is_some());
-        assert!(report.category(ResourceCategory::ExpertWeights).is_none());
+        assert!(report.row(crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice, ResourceCategory::GlobalKv).is_some());
+        assert!(report.row(crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice, ResourceCategory::ExpertWeights).is_none());
     }
 }

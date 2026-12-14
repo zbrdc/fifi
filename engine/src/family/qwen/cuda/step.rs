@@ -585,6 +585,7 @@ impl<'a> LoopStep<'a> {
         // running execution: no parked session, no copy-on-write part, no funded sessions and no
         // shared block pool. Otherwise it stays unknown and the parent keeps its commitment.
         let row = |category, backed_bytes, occupied_bytes| CategoryAccounting {
+            domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
             category,
             finalized_requirement_bytes: None,
             backed_bytes,

@@ -455,6 +455,7 @@ impl Raon1Device {
             return false;
         }
         let row = |category, backed_bytes| CategoryAccounting {
+            domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
             category,
             finalized_requirement_bytes: None,
             backed_bytes,
