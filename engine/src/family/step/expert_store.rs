@@ -3712,7 +3712,7 @@ impl CompactedExpertStore {
         // swaps. Live PCIe H2D flight guards stay owned inside each `RingSlot` until hardware
         // completion (`wait_and_retire`, `retire_if_complete`, `drain`, or `Drop`) while
         // preserving the zero-host-sync contract on the happy path.
-        self.harvest_completed_timings();
+        self.harvest_stage_timings();
         let shared_cost = self.shared_cost_arc();
 
         let mut swap_calib_guard = self.swap_calib.borrow_mut();
@@ -14673,7 +14673,7 @@ mod tests {
         if let Some(cs) = store.copy_stream.borrow().as_ref() {
             cs.synchronize().expect("sync copy_stream");
         }
-        store.harvest_completed_timings();
+        store.harvest_stage_timings();
         assert_eq!(
             shared.snapshot_telemetry().in_flight_pcie_h2d,
             0,
@@ -14717,8 +14717,8 @@ mod tests {
         //    (default async cold-stage refill) including drain and drop/unwind cleanup.
         let copy_stream = ctx.stream().expect("copy_stream");
         {
-            let mut cold = ColdStageBank::new(&ctx, store.layers[0].geometry, 4, &store.layers[0])
-                .expect("cold stage bank");
+            let mut cold =
+                ColdStageBank::new(&ctx, store.layers[0].geometry, 4).expect("cold stage bank");
             let staged = cold
                 .stage_into(
                     &ctx,
