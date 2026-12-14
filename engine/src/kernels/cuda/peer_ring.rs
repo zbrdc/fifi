@@ -99,6 +99,18 @@ impl MailboxLayout {
         Ok(Self { cards, max_values })
     }
 
+    pub(crate) fn staging_budget(
+        &self,
+        routes: &[Vec<LinkTransport>],
+    ) -> Result<HostStagingBudget, EngError> {
+        validate_routes(self.cards, routes)?;
+        let stage_bytes = self
+            .max_values
+            .checked_mul(VALUE_BYTES)
+            .ok_or_else(|| bad("host staging buffer overflows".into()))?;
+        compute_host_staging_budget(routes, stage_bytes)
+    }
+
     /// Header plus the f32-stride payload, padded for the native 16-byte
     /// alignment requirement on every slot, including odd capacities.
     pub(crate) fn slot_bytes(&self) -> usize {
@@ -234,6 +246,23 @@ pub(crate) fn compute_host_staging_budget(
     })
 }
 
+impl HostStagingBudget {
+    /// A worker has two incoming buffers per other device, plus the mailbox.
+    pub(crate) fn worker_device_bytes(&self, layout: MailboxLayout) -> Result<u64, EngError> {
+        let incoming = layout.cards - 1;
+        if incoming == 0 || self.active_edges != layout.cards * incoming {
+            return Err(EngError::MemoryPlan(
+                "worker ring requires a complete host-staged device set".into(),
+            ));
+        }
+        self.stage_bytes
+            .checked_mul(2 * incoming)
+            .and_then(|stages| layout.total_bytes().checked_add(stages))
+            .map(|n| n as u64)
+            .ok_or_else(|| bad("worker staging bytes overflow".into()))
+    }
+}
+
 fn validate_routes(cards: usize, routes: &[Vec<LinkTransport>]) -> Result<(), EngError> {
     if routes.len() != cards || routes.iter().any(|row| row.len() != cards) {
         return Err(bad(format!(
@@ -359,13 +388,9 @@ impl HostStaging {
                 budget.device_staging_bytes,
             )?;
         } else {
-            for (i, (book, id)) in members.iter().enumerate() {
-                let incoming = routes
-                    .iter()
-                    .filter(|row| row[i] == LinkTransport::HostStaged)
-                    .count();
-                let bytes = layout.total_bytes() + 2 * incoming * stage_bytes;
-                reserve(book, *id, book.canonical_device_domain(), bytes as u64)?;
+            let bytes = budget.worker_device_bytes(layout)?;
+            for (book, id) in members {
+                reserve(book, *id, book.canonical_device_domain(), bytes)?;
             }
         }
         let pin = ledger.try_pin_staging(budget.pinned_bytes)?;
@@ -634,12 +659,7 @@ impl PeerRing {
         ledger: Option<&Arc<ResourceLedger>>,
     ) -> Result<Self, EngError> {
         let layout = MailboxLayout::new(contexts.len(), max_values)?;
-        validate_routes(contexts.len(), &routes)?;
-        let stage_bytes = layout
-            .max_values
-            .checked_mul(VALUE_BYTES)
-            .ok_or_else(|| bad("host staging buffer overflows".into()))?;
-        let budget = compute_host_staging_budget(&routes, stage_bytes)?;
+        let budget = layout.staging_budget(&routes)?;
         let mut members = Vec::new();
         for (i, ctx) in contexts.iter().enumerate() {
             ctx.ensure_uncaptured("peer ring construction")?;

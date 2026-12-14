@@ -1629,6 +1629,7 @@ pub(crate) mod matrix;
 #[cfg(test)]
 mod model_tests;
 mod plain_float;
+pub(crate) mod startup;
 
 fn admit_mapped_experts(host_bytes: u64, available: u64) -> Result<(), EngError> {
     crate::family::step::expert_placement::HostPlacementBudget::with_headroom(
@@ -1745,6 +1746,54 @@ fn prepare_load<'w>(
     worker: bool,
 ) -> Result<LoadPlan<'w>, EngError> {
     knobs.context.ensure_usable()?;
+    if worker {
+        knobs.context.check_worker_upload()?;
+    }
+    let plan = plan_load(
+        knobs.integrated,
+        weights,
+        names,
+        dense,
+        fuses,
+        options,
+        slices,
+        host_expert_bytes,
+        worker,
+    )?;
+    let total = plan
+        .tensors
+        .iter()
+        .try_fold(0u64, |sum, planned_tensor| {
+            sum.checked_add(if planned_tensor.mapped {
+                0
+            } else {
+                planned_tensor.bytes
+            })
+        })
+        .ok_or_else(|| EngError::MemoryPlan("cuda admission: tensors overflow u64".into()))?;
+    // Before admission: the free figure of an integrated GPU counts cache as
+    // free, so evicting first lets the allocator find that memory.
+    if plan.policy.evict_file {
+        for file in weights.files() {
+            evict_model(file)?;
+        }
+    }
+    admit(knobs, total, options.reserve)?;
+    Ok(plan)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_load<'w>(
+    integrated: bool,
+    weights: &'w GgufWeights,
+    names: &[&str],
+    dense: &[&str],
+    fuses: &[GateFuse],
+    options: LoadOptions<'w>,
+    slices: &[(&str, SliceSpec)],
+    host_expert_bytes: u64,
+    worker: bool,
+) -> Result<LoadPlan<'w>, EngError> {
     load_index(names)?; // the duplicate-name refusal still covers the whole request
     let layout = options.layout;
     let dense_set = validate_dense_names(names, dense, layout)?;
@@ -1873,9 +1922,8 @@ fn prepare_load<'w>(
             (eligible, t.bytes)
         })
         .collect();
-    if worker {
-        knobs.context.check_worker_upload()?;
-        if layout != WeightLayout::Native
+    if worker
+        && (layout != WeightLayout::Native
             || host_expert_bytes != 0
             || weights.host_backing_logical_id().is_some()
             || !fused.is_empty()
@@ -1887,17 +1935,16 @@ fn prepare_load<'w>(
                 t.encode
                     || t.tensor.is_small_half_vector()
                     || !(ty.has_native_kernel() || matches!(ty, GgufType::F32 | GgufType::F16))
-            })
-        {
-            return Err(EngError::MemoryPlan("worker requires unfused device-native weights without conversion or shared host backing".into()));
-        }
+            }))
+    {
+        return Err(EngError::MemoryPlan("worker requires unfused device-native weights without conversion or shared host backing".into()));
     }
     let (mapped, host_bytes) = select_host_experts(&candidates, host_expert_bytes)?;
     for (tensor, mapped) in tensors.iter_mut().zip(mapped) {
         tensor.mapped = mapped;
     }
     if host_bytes != 0 {
-        if knobs.integrated {
+        if integrated {
             return Err(EngError::MemoryPlan(format!(
                 "cuda mapped experts: integrated unified-memory device shares host DRAM and cannot place {host_bytes} bytes in host memory"
             )));
@@ -1910,25 +1957,7 @@ fn prepare_load<'w>(
             "cuda mapped experts: placing {host_bytes} bytes in host memory (unreserved host/cgroup bytes {available})"
         );
     }
-    let total = tensors
-        .iter()
-        .try_fold(0u64, |sum, planned_tensor| {
-            sum.checked_add(if planned_tensor.mapped {
-                0
-            } else {
-                planned_tensor.bytes
-            })
-        })
-        .ok_or_else(|| EngError::MemoryPlan("cuda admission: tensors overflow u64".into()))?;
-    let policy = LoadPolicy::for_device(knobs.integrated);
-    // Before admission: the free figure of an integrated GPU counts cache as
-    // free, so evicting first lets the allocator find that memory.
-    if policy.evict_file {
-        for file in weights.files() {
-            evict_model(file)?;
-        }
-    }
-    admit(knobs, total, options.reserve)?;
+    let policy = LoadPolicy::for_device(integrated);
     let drop_file = policy.drop_file(weights.file(), options.drop_page_cache);
     Ok(LoadPlan {
         tensors,
@@ -1952,11 +1981,7 @@ struct WorkerLoad<'a, 'w> {
     funding: Vec<WorkerBacking>,
 }
 
-fn reserve_worker_load<'a, 'w>(
-    knobs: &'a LoadKnobs<'a>,
-    plan: LoadPlan<'w>,
-    ledger: &std::sync::Arc<ResourceLedger>,
-) -> Result<WorkerLoad<'a, 'w>, EngError> {
+fn worker_geometry(plan: &LoadPlan<'_>, chunk_limit: usize) -> Result<([u64; 2], usize), EngError> {
     use crate::family::step::expert_placement::is_routed_expert_stack_name as expert;
     let invalid = || EngError::MemoryPlan("invalid native worker upload size".into());
     let mut slot = 0;
@@ -1976,13 +2001,22 @@ fn reserve_worker_load<'a, 'w>(
             return Err(invalid());
         }
         slot = slot.max(if t.tensor.ggml_type().has_native_kernel() {
-            CudaContext::native_slot_bytes(rows, bytes / rows, knobs.chunk_limit)
+            CudaContext::native_slot_bytes(rows, bytes / rows, chunk_limit)
         } else {
-            CudaContext::native_slot_bytes(bytes, 1, knobs.chunk_limit)
+            CudaContext::native_slot_bytes(bytes, 1, chunk_limit)
         });
         let n = &mut totals[expert(t.tensor.name()) as usize];
         *n = n.checked_add(t.bytes).ok_or_else(invalid)?;
     }
+    Ok((totals, slot))
+}
+
+fn reserve_worker_load<'a, 'w>(
+    knobs: &'a LoadKnobs<'a>,
+    plan: LoadPlan<'w>,
+    ledger: &std::sync::Arc<ResourceLedger>,
+) -> Result<WorkerLoad<'a, 'w>, EngError> {
+    let (totals, slot) = worker_geometry(&plan, knobs.chunk_limit)?;
     let mut funding = Vec::new();
     for (cat, bytes) in [
         ResourceCategory::DenseWeights,
@@ -2004,6 +2038,12 @@ fn reserve_worker_load<'a, 'w>(
     })
 }
 
+fn upload_slot_bytes(slot: usize) -> Result<u64, EngError> {
+    (slot as u64)
+        .checked_mul(2)
+        .ok_or_else(|| EngError::MemoryPlan("upload slots overflow".into()))
+}
+
 fn transfer_workers(
     weights: &GgufWeights,
     pending: Vec<WorkerLoad<'_, '_>>,
@@ -2015,9 +2055,7 @@ fn transfer_workers(
         .map(|p| p.slot)
         .max()
         .expect("nonempty worker group");
-    let bytes = (slot as u64)
-        .checked_mul(2)
-        .ok_or_else(|| EngError::MemoryPlan("upload slots overflow".into()))?;
+    let bytes = upload_slot_bytes(slot)?;
     let mut slots = WorkerBacking::upload_slots(lead, bytes)?;
     let mut completed = Vec::with_capacity(pending.len());
     for WorkerLoad {
@@ -2688,6 +2726,6 @@ fn upload_quant_sliced(
 }
 
 #[cfg(test)]
-pub(in crate::family) use tests::{grant_group, grant_load};
+pub(in crate::family) use tests::{grant_group, grant_load, grant_manifest, startup_load};
 #[cfg(test)]
 mod tests;

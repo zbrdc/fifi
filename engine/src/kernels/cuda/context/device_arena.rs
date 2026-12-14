@@ -80,6 +80,17 @@ pub(crate) struct CardShard {
 }
 
 impl CardShard {
+    pub(crate) fn backing_bytes(arena: &ArenaPlan) -> Result<u64, EngError> {
+        if arena.total == 0 {
+            return Err(EngError::BadRequest("empty shard arena".into()));
+        }
+        arena
+            .total
+            .checked_add(std::mem::size_of::<u32>())
+            .map(|bytes| bytes as u64)
+            .ok_or_else(|| EngError::MemoryPlan("shard bytes overflow".into()))
+    }
+
     pub(crate) fn group(
         contexts: &[CudaContext],
         streams: &[DeviceStream],
@@ -100,10 +111,7 @@ impl CardShard {
             .map(|(i, ((ctx, stream), tensors))| {
                 ctx.check_launch_stream(stream)?;
                 let plan = plan_arena(&tensors)?;
-                let total = plan
-                    .total
-                    .checked_add(4)
-                    .ok_or_else(|| EngError::MemoryPlan("shard bytes overflow".into()))?;
+                let total = Self::backing_bytes(&plan)?;
                 let funding = if let Some((ledger, _)) =
                     ResourceLedger::cuda_staging_member(ctx, i, contexts.len())?
                 {
@@ -112,7 +120,7 @@ impl CardShard {
                     Some(WorkerBacking::device(
                         &ledger,
                         ResourceCategory::ExecutionWorkspace,
-                        total as u64,
+                        total,
                     )?)
                 } else {
                     None

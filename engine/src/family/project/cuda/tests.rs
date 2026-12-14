@@ -1849,10 +1849,7 @@ fn grant_entries() -> (Vec<Entry>, Vec<(&'static str, SliceSpec)>) {
     (entries, specs)
 }
 
-pub(in crate::family) fn grant_group(
-    contexts: &[CudaContext],
-    mapped: u64,
-) -> Result<Vec<CudaWeights>, EngError> {
+fn group_entries(mapped: u64) -> (Vec<Entry>, [CardUploadPlan; 2]) {
     let (mut entries, specs) = grant_entries();
     entries.push(Entry {
         name: "aux",
@@ -1866,7 +1863,6 @@ pub(in crate::family) fn grant_group(
         dims: vec![16, 4],
         payload: (0..64u16).flat_map(u16::to_le_bytes).collect(),
     });
-    let (_dir, weights) = open_fixture(&entries);
     let plans = [0, 1].map(|i| {
         let mut card = CardUploadPlan {
             names: entries[..5 - i].iter().map(|e| e.name.to_owned()).collect(),
@@ -1885,6 +1881,65 @@ pub(in crate::family) fn grant_group(
         ));
         card
     });
+    (entries, plans)
+}
+
+pub(in crate::family) fn grant_manifest() -> (tempfile::TempDir, GgufWeights, [CardUploadPlan; 2]) {
+    let (mut entries, mut plans) = group_entries(0);
+    entries.push(Entry {
+        name: "head",
+        ty: GgufType::Q6K,
+        dims: vec![256, 8],
+        payload: (0..8 * 210).map(|v| v as u8).collect(),
+    });
+    for (i, card) in plans.iter_mut().enumerate() {
+        card.names.push("head".into());
+        card.slices.push((
+            "head".into(),
+            SliceSpec {
+                cols: 0..256,
+                rows: std::iter::once(4 * i as u64..4 * i as u64 + 4).collect(),
+            },
+        ));
+    }
+    let (dir, weights) = open_fixture(&entries);
+    (dir, weights, plans)
+}
+
+pub(in crate::family) fn startup_load(contexts: &[CudaContext]) -> Vec<CudaWeights> {
+    let (_dir, weights, plans) = grant_manifest();
+    let loaded = load_card_group(
+        contexts,
+        &weights,
+        LoadOptions {
+            layout: WeightLayout::Native,
+            ..LoadOptions::default()
+        },
+        &plans,
+    )
+    .unwrap();
+    for (i, (ctx, set)) in contexts.iter().zip(&loaded).enumerate() {
+        let CudaWeight::Native { weight, .. } = weight_of(set, "head") else {
+            panic!("Q6_K head was converted")
+        };
+        let mut actual = vec![0; weight.buffer().bytes()];
+        ctx.download(weight.buffer(), &mut actual).unwrap();
+        assert_eq!(
+            actual,
+            (840 * i..840 * (i + 1))
+                .map(|v| v as u8)
+                .collect::<Vec<_>>()
+        );
+    }
+    loaded
+}
+
+pub(in crate::family) fn grant_group(
+    contexts: &[CudaContext],
+    mapped: u64,
+) -> Result<Vec<CudaWeights>, EngError> {
+    let (entries, plans) = group_entries(mapped);
+    let (_dir, weights) = open_fixture(&entries);
     let loaded = load_card_group(
         contexts,
         &weights,

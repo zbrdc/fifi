@@ -69,6 +69,65 @@ fn eager_ring_payload(dims: &StepDims, combine_moe_sum: bool) -> usize {
 }
 
 impl CardStack {
+    /// Backing through serial upload only, for an already selected eager native
+    /// placement. Excludes runtime growth, optional session resources and free floors.
+    pub(crate) fn startup_demand(
+        dims: &StepDims,
+        options: &StepOptions,
+        table: &ShardTable,
+        keys: &[String],
+        routes: &[Vec<LinkTransport>],
+        weights: &crate::weights::GgufWeights,
+        uploads: &[crate::family::project::cuda::CardUploadPlan],
+    ) -> Result<crate::family::project::cuda::startup::StartupDemand, EngError> {
+        use crate::family::decode_step::state_layout::StateLayout;
+        use crate::family::project::cuda::{
+            served_admission,
+            startup::{StartupCard, StartupDemand},
+        };
+        if keys.len() != table.cards()
+            || uploads.len() != keys.len()
+            || options.tiered.is_some()
+            || options.forked_experts
+        {
+            return Err(EngError::BadRequest(
+                "expected a complete eager card manifest".into(),
+            ));
+        }
+        let plans = Self::shard_plans(dims, options, table)?;
+        let cards = plans
+            .iter()
+            .enumerate()
+            .map(|(i, plan)| {
+                let heads = table.kv_rows(i)?.len() / dims.shape.attn.head_dim;
+                Ok(StartupCard {
+                    key: &keys[i],
+                    arena: plan.plan(),
+                    state: StateLayout::new_with_kv_heads(dims, options, heads)?,
+                    upload: &uploads[i],
+                })
+            })
+            .collect::<Result<Vec<_>, EngError>>()?;
+        StartupDemand::plan(
+            &served_admission(),
+            eager_ring_payload(dims, combine_moe_sum_from_env()),
+            routes,
+            weights,
+            &cards,
+        )
+    }
+
+    fn shard_plans(
+        dims: &StepDims,
+        options: &StepOptions,
+        table: &ShardTable,
+    ) -> Result<Vec<StepPlan>, EngError> {
+        let scratch = KernelScratch::for_dims(dims, 1, options.kv_mode)?;
+        (0..table.cards())
+            .map(|card| StepPlan::for_card(dims, table, card, options, &scratch))
+            .collect()
+    }
+
     /// The least free VRAM over the cards now, `None` when any card cannot be read.
     pub(crate) fn least_free_vram(&self) -> Option<u64> {
         self.transport.least_free_vram()
@@ -109,11 +168,18 @@ impl CardStack {
         payload: Option<usize>,
         routes: Vec<Vec<LinkTransport>>,
     ) -> Result<(Self, Vec<ResidentState>), EngError> {
+        if crate::family::mem::HostLedger::worker_grant_raw()?
+            .is_some_and(|raw| raw.trim_start().starts_with('['))
+        {
+            return Err(EngError::MemoryPlan(
+                "worker sets require complete card session accounting".into(),
+            ));
+        }
         let combine_moe_sum = combine_moe_sum_from_env();
         let ring_payload = payload
             .unwrap_or(0)
             .max(eager_ring_payload(dims, combine_moe_sum));
-        let scratch = KernelScratch::for_dims(dims, 1, options.kv_mode)?;
+        let plans = Self::shard_plans(dims, options, table)?;
         let async_broadcasts =
             std::env::var_os("Q36_P2P_ASYNC_BROADCAST").is_some_and(|value| value == "1");
         let sync_broadcasts =
@@ -129,12 +195,9 @@ impl CardStack {
         )?;
         if transport.ledgers.len() != 1 {
             return Err(EngError::MemoryPlan(
-                "worker sets do not yet fund card shards and weights".into(),
+                "worker sets require complete card session accounting".into(),
             ));
         }
-        let plans = (0..devices.len())
-            .map(|card| StepPlan::for_card(dims, table, card, options, &scratch))
-            .collect::<Result<Vec<_>, _>>()?;
         let shards = CardShard::group(
             &transport.contexts,
             &transport.streams,

@@ -678,7 +678,38 @@ fn checkpoint_placement_matches_the_two_card_manifest_at_256k() {
     })
     .unwrap();
     let manifests = super::card_load::checkpoint_card_loads(&plan.table, &weights).unwrap();
+    use crate::kernels::cuda::peer_ring::{RingTransport, uniform_routes};
+    let options = super::start::step_options(
+        262_144,
+        crate::family::project::cuda::WeightLayout::Native,
+        KvMode::Int8G32,
+    )
+    .unwrap();
+    let uploads = manifests
+        .iter()
+        .enumerate()
+        .map(|(i, load)| super::card_weights::card_upload_plan(load, i))
+        .collect::<Vec<_>>();
+    let keys = [
+        "cuda:pci:0000:0b:00.0".to_owned(),
+        "cuda:pci:0000:0c:00.0".to_owned(),
+    ];
+    let demand = super::card_step::CardStack::startup_demand(
+        &dims,
+        &options,
+        &plan.table,
+        &keys,
+        &uniform_routes(2, RingTransport::HostStaged),
+        &model.weights,
+        &uploads,
+    )
+    .unwrap();
+    assert!(demand.pinned_bytes() > 0);
+    assert_eq!(demand.devices().len(), 2);
+    println!("CHECKPOINT_STARTUP model_only=true {demand:?}");
     for (i, (card, manifest)) in plan.receipt.cards.iter().zip(manifests).enumerate() {
+        assert_eq!(demand.devices()[i].0, keys[i]);
+        assert!(demand.devices()[i].1 > manifest.upload_bytes() + card.kv_cache_bytes);
         assert_eq!(card.kv_cache_bytes, 1_426_063_360);
         assert_eq!(card.sliced_weights_bytes, manifest.sliced_bytes);
         assert_eq!(card.replicated_weights_bytes, manifest.whole_bytes);

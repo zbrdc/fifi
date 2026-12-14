@@ -129,7 +129,6 @@ impl WorkspaceShape {
 }
 
 impl Admission {
-    #[cfg(test)]
     pub(crate) fn workspace_bytes(&self) -> Result<u64, EngError> {
         Ok(place(self.caps()?)?.total as u64)
     }
