@@ -456,7 +456,10 @@ __device__ double block_max_d(double v) {
         }
         __syncthreads();
     }
-    return s[0];
+    const double result = s[0];
+    // Keep every thread's result load ordered before any later call reuses this shared array.
+    __syncthreads();
+    return result;
 }
 
 __device__ double block_sum_d(double v) {
@@ -469,7 +472,10 @@ __device__ double block_sum_d(double v) {
         }
         __syncthreads();
     }
-    return s[0];
+    const double result = s[0];
+    // Keep every thread's result load ordered before any later call reuses this shared array.
+    __syncthreads();
+    return result;
 }
 
 __device__ unsigned long long splitmix64_mix(unsigned long long z) {
