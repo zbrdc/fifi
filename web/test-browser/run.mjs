@@ -243,6 +243,104 @@ let sessionCookie = null;
 let sessionSerial = 0;
 const SESSION_COOKIE = "fifi_session";
 const acceptedKeys = new Set(["harness-key"]);
+// What the engine asks of a request (engine/src/server/router.rs: require_auth,
+// create_web_session and delete_web_session; engine/src/server/web_session.rs:
+// is_loopback_peer, extract_session_cookie and validate_same_origin;
+// engine/src/server/auth.rs: authenticate_bearer). A request is given as the pairs of its
+// headers, its method and the address of the peer it comes from. The browser reports the
+// headers of a request as one value for each name, and Fetch cannot send a header twice: it
+// joins the values with ", ", so an Authorization value is told apart again before it is
+// given here.
+const headerValues = (headers, name) => headers.filter(([given]) => given.toLowerCase() === name).map(([, value]) => value);
+
+const isLoopbackAuthority = (authority) => {
+  let host = authority;
+  if (authority.startsWith("[")) {
+    const end = authority.indexOf("]");
+    if (end < 0) return false;
+    const suffix = authority.slice(end + 1);
+    if (suffix !== "" && !suffix.startsWith(":")) return false;
+    host = authority.slice(1, end);
+  } else {
+    const colon = authority.indexOf(":");
+    if (colon >= 0) host = authority.slice(0, colon);
+  }
+  return host.toLowerCase() === "localhost" || host === "127.0.0.1" || host === "::1";
+};
+
+const isLoopbackPeer = (peer) => peer === "::1" || /^127\.\d+\.\d+\.\d+$/.test(peer);
+
+const sessionCookieOf = (headers) => {
+  for (const raw of headerValues(headers, "cookie")) {
+    for (const part of raw.split(";")) {
+      const trimmed = part.trim();
+      const equals = trimmed.indexOf("=");
+      if (equals < 0) continue;
+      if (trimmed.slice(0, equals).trim() === SESSION_COOKIE) return trimmed.slice(equals + 1).trim();
+    }
+  }
+  return null;
+};
+
+/** 403 when the browser's metadata does not say that the request comes from the page of this
+ *  server, null when it does. A request that changes something must carry the Origin. */
+const crossOriginRefusal = (method, headers) => {
+  const site = headerValues(headers, "sec-fetch-site")[0];
+  if (site !== undefined && !["same-origin", "none"].includes(site.toLowerCase())) return 403;
+  const hostHeader = headerValues(headers, "host")[0];
+  const host = hostHeader !== undefined && hostHeader.trim() !== "" && isLoopbackAuthority(hostHeader.trim()) ? hostHeader.trim() : null;
+  const originHeader = headerValues(headers, "origin")[0];
+  const origin = originHeader === undefined ? null : originHeader.trim();
+  const mutating = !["GET", "HEAD", "OPTIONS"].includes(method.toUpperCase());
+  if (mutating && origin === null) return 403;
+  if (origin !== null) {
+    if (host === null) return 403;
+    const authority = origin.startsWith("http://") ? origin.slice("http://".length) : origin.startsWith("https://") ? origin.slice("https://".length) : null;
+    if (authority === null || authority.includes("/") || !isLoopbackAuthority(authority) || authority.toLowerCase() !== host.toLowerCase()) return 403;
+  }
+  return null;
+};
+
+/** The token of a bearer Authorization value; null when the value is not one. */
+const bearerToken = (value) => {
+  const space = value.indexOf(" ");
+  if (space < 0 || value.slice(0, space).toLowerCase() !== "bearer") return null;
+  return value.slice(space + 1);
+};
+
+/** What the engine answers to a request of a route that needs authentication: null when it
+ *  is served, or the status of the refusal. An Authorization header is answered as the bearer
+ *  key it carries, whatever cookie comes with it, and however many of them there are; without
+ *  one, a session cookie the server knows is served for a loopback peer whose request comes
+ *  from the page of this server. */
+const authRefusal = (method, headers, peer, server) => {
+  const authorization = headerValues(headers, "authorization");
+  if (authorization.length > 1) return 401;
+  if (authorization.length === 1) return server.keys.has(bearerToken(authorization[0])) ? null : 401;
+  if (server.sessionsEnabled && isLoopbackPeer(peer)) {
+    const token = sessionCookieOf(headers);
+    if (token !== null) {
+      const refusal = crossOriginRefusal(method, headers);
+      if (refusal !== null) return refusal;
+      if (token === server.sessionCookie) return null;
+    }
+  }
+  return 401;
+};
+
+/** What the engine answers to a request of the session's own route: null when it is served.
+ *  Both of its methods are for a loopback peer whose request comes from the page of this
+ *  server; the one that creates a session needs the bearer key of the tenant. */
+const sessionRefusal = (method, headers, peer, server) => {
+  if (!server.sessionsEnabled) return 404;
+  if (!isLoopbackPeer(peer)) return 403;
+  const refusal = crossOriginRefusal(method, headers);
+  if (refusal !== null) return refusal;
+  if (method.toUpperCase() !== "POST") return null;
+  const authorization = headerValues(headers, "authorization");
+  if (authorization.length > 1) return 401;
+  return authorization.length === 1 && server.keys.has(bearerToken(authorization[0])) ? null : 401;
+};
 let refusedPolls = 0;
 let pollsAtFirstRefusal = 0;
 let recentPoll = 0;
@@ -595,20 +693,28 @@ try {
       const { requestId, request } = msg.params;
       requests.add(request.url);
       const path = new URL(request.url).pathname;
-      const header = (name) => Object.entries(request.headers ?? {}).find(([n]) => n.toLowerCase() === name)?.[1] ?? "";
-      const bearer = /^Bearer (.+)$/i.exec(header("authorization"))?.[1] ?? "";
-      const sentSession = header("cookie").split(";").map((part) => part.trim()).find((part) => part.startsWith(SESSION_COOKIE + "="))?.slice(SESSION_COOKIE.length + 1) ?? "";
-      // What the engine does with a request that needs authentication (router.rs,
-      // require_auth): more than one Authorization header is refused; one is tried as the
-      // bearer key, and a session cookie does not help it; none is answered only for a session
-      // cookie the server knows. Everything under /v1/ but the session's own route needs it,
-      // and /metrics; /health and /ready are public.
-      const authorization = header("authorization");
-      const authHeaders = authorization === "" ? 0 : authorization.split(",").length;
-      const needsAuth = path === "/metrics" || (path.startsWith("/v1/") && path !== "/v1/web-session");
+      // The request as the engine's server is given it: the pairs of its headers, with the
+      // Authorization values the browser joined told apart again, the Host it is asked for
+      // when the browser does not report it, and the loopback address the browser is
+      // connected from.
+      const pairs = [];
+      for (const [name, value] of Object.entries(request.headers ?? {})) {
+        const text = String(value);
+        if (name.toLowerCase() === "authorization" && text.includes(",")) for (const part of text.split(",")) pairs.push([name, part.trim()]);
+        else pairs.push([name, text]);
+      }
+      if (headerValues(pairs, "host").length === 0) pairs.push(["Host", new URL(request.url).host]);
+      const server = { sessionsEnabled: sessionModel, keys: acceptedKeys, sessionCookie };
+      const sessionRoute = path === "/v1/web-session";
+      const needsAuth = path === "/metrics" || (path.startsWith("/v1/") && !sessionRoute);
       // What the server answers a request with, as it stands when the request is asked for.
-      const allowed = !sessionModel || !needsAuth ||
-        (authHeaders === 1 ? acceptedKeys.has(bearer) : authHeaders === 0 && sessionCookie !== null && sentSession === sessionCookie);
+      // Everything under /v1/ but the session's own route needs authentication, and /metrics;
+      // /health and /ready are public.
+      const refusal = !sessionModel ? null
+        : sessionRoute ? sessionRefusal(request.method, pairs, "127.0.0.1", server)
+        : needsAuth ? authRefusal(request.method, pairs, "127.0.0.1", server)
+        : null;
+      const allowed = refusal === null;
       const shellProbe = (path === "/health" || path === "/ready" || path.startsWith("/v1/")) && path !== "/v1/recent-requests" && path !== "/v1/chat/completions" && path !== "/v1/web-session" && path !== "/metrics";
       if (shellProbe) shellStarted += 1;
       const respond = (status, type, body, extraHeaders = []) => {
@@ -619,18 +725,36 @@ try {
         }));
       };
       if (new URL(request.url).pathname === "/v1/logs") logsSeen += 1;
-      if (shellProbe && (parkShell || (parkProtected && path.startsWith("/v1/")))) {
+      const refuse = () => (refusal === 403
+        ? respond(403, "application/json", JSON.stringify({ error: { message: "forbidden", code: "forbidden" } }))
+        : respond(401, "application/json", JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } })));
+      if (sessionRoute) {
+        if (request.method === "POST" && sessionUnsupported) respond(404, "application/json", JSON.stringify({ error: { message: "not found", code: "not_found" } }));
+        else if (request.method === "POST" && holdSession && heldSession === null) heldSession = respond;
+        else if (!sessionModel) respond(204, "application/json", "");
+        else if (refusal !== null) refuse();
+        else if (request.method === "POST") {
+          sessionCookie = `s${++sessionSerial}`;
+          respond(204, "application/json", "", [{ name: "Set-Cookie", value: `${SESSION_COOKIE}=${sessionCookie}; Path=/; HttpOnly; SameSite=Strict` }]);
+        } else if (request.method === "DELETE") {
+          // The engine revokes the session whose cookie the request carries; a delete without
+          // that cookie leaves the stored session alone, though the browser is still told to
+          // clear its cookie.
+          if (sessionCookieOf(pairs) === sessionCookie) sessionCookie = null;
+          respond(204, "application/json", "", [{ name: "Set-Cookie", value: `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` }]);
+        } else respond(405, "application/json", JSON.stringify({ error: { message: "method not allowed", code: "method_not_allowed" } }));
+      } else if (shellProbe && (parkShell || (parkProtected && path.startsWith("/v1/")))) {
         // What the server would answer now is what is held: a probe asked for while the session
         // was open is answered as open when it is let go, one asked for after it ended as ended.
         parkedShell.push(() => (allowed
           ? respond(200, "application/json", JSON.stringify(stub(request.url).body))
-          : respond(401, "application/json", JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }))));
+          : refuse()));
       } else if (shellProbe && !allowed) {
-        respond(401, "application/json", JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }));
+        refuse();
       } else if (!allowed) {
         // What needs authentication and is not one of the shell's probes -- the chat, the
         // request board, the metrics -- is refused as well.
-        respond(401, "application/json", JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }));
+        refuse();
       } else if (request.url.includes("/v1/chat/completions")) {
         respond(200, "text/event-stream", SSE);
       } else if (new URL(request.url).pathname === "/metrics") {
@@ -683,18 +807,6 @@ try {
           const marks = tagBoard ? [{ name: "X-Fifi-Test-Mark", value: "board-" + (boardTags += 1) }] : mark;
           respond(200, "application/json", JSON.stringify({ requests: [...rows, ...(newerRows ? NEWER_ROWS : []), ...(newerRows2 ? NEWER_ROWS_2 : [])], active }), marks);
         }
-      } else if (new URL(request.url).pathname === "/v1/web-session") {
-        if (request.method === "POST" && sessionUnsupported) respond(404, "application/json", JSON.stringify({ error: { message: "not found", code: "not_found" } }));
-        else if (request.method === "POST" && holdSession && heldSession === null) heldSession = respond;
-        else if (!sessionModel) respond(204, "application/json", "");
-        else if (request.method === "POST" && (authHeaders !== 1 || !acceptedKeys.has(bearer))) respond(401, "application/json", JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }));
-        else if (request.method === "POST") {
-          sessionCookie = `s${++sessionSerial}`;
-          respond(204, "application/json", "", [{ name: "Set-Cookie", value: `${SESSION_COOKIE}=${sessionCookie}; Path=/; HttpOnly; SameSite=Strict` }]);
-        } else if (request.method === "DELETE") {
-          sessionCookie = null;
-          respond(204, "application/json", "", [{ name: "Set-Cookie", value: `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` }]);
-        } else respond(405, "application/json", JSON.stringify({ error: { message: "method not allowed", code: "method_not_allowed" } }));
       } else if (new URL(request.url).pathname === "/v1/logs" && holdLogs) {
         // Only Monitor asks for the log, and it asks for it in the same refresh as the rows:
         // holding this request holds that refresh, with its rows already fetched.
@@ -3966,14 +4078,28 @@ try {
   const betweenSixth = JSON.parse(await evaluate(`(() => {
     const trigger = document.querySelector('#auth-trigger');
     const forget = document.querySelector('#auth-bar-forget');
-    return JSON.stringify({ trigger: trigger.textContent, forgetHidden: forget.hidden, text: document.querySelector('#auth-bar-reason').textContent });
+    // What the rest of the page shows while the refresh that follows is held: nothing of what
+    // was answered for the session that is over.
+    const picker = document.querySelector('#model-picker');
+    const strip = document.querySelector('#telemetry-strip');
+    const serverCard = [...document.querySelectorAll('#view-about .card')].find((card) => card.querySelector('h3')?.textContent === 'Server');
+    return JSON.stringify({
+      trigger: trigger.textContent, forgetHidden: forget.hidden, text: document.querySelector('#auth-bar-reason').textContent,
+      pill: document.querySelector('#status-label').textContent,
+      picker: [...picker.options].map((option) => option.textContent), pickerDisabled: picker.disabled,
+      strip: strip.hidden ? "" : strip.textContent,
+      version: document.querySelector('#server-version-link').textContent,
+      about: serverCard ? serverCard.querySelector('h3 + div').textContent : null,
+    });
   })()`));
   parkProtected = false;
   await evaluate("document.querySelector('#auth-bar-close').click(); true");
   for (const held of parkedShell.splice(0)) held();
   const refusedSixth = await barSays("text === 'API key required'", "the auth bar to say that a key is required after the refresh that follows", 10000);
-  check("a reply that ends between the bar's own Forget and the answer of the refresh that follows is not taken for the state of the page now: the page does not say again that the session is active, and the server's refusal is what it shows",
-    sessionSixth === "set" && saysActiveSixth !== "" && afterForgetSixth !== "" && betweenSixth.trigger === "API key" && betweenSixth.forgetHidden === true && betweenSixth.text === afterForgetSixth && refusedSixth === "API key required",
+  check("a reply that ends between the bar's own Forget and the answer of the refresh that follows is not taken for the state of the page now: the page does not say again that the session is active, and shows nothing that was answered for it -- not the models, the telemetry or the pill -- and the server's refusal is what it shows",
+    sessionSixth === "set" && saysActiveSixth !== "" && afterForgetSixth !== "" && betweenSixth.trigger === "API key" && betweenSixth.forgetHidden === true && betweenSixth.text === afterForgetSixth && refusedSixth === "API key required" &&
+    betweenSixth.pill === "API key needed" && betweenSixth.picker.length === 1 && betweenSixth.picker[0] === "API key needed" && betweenSixth.pickerDisabled === true &&
+    !betweenSixth.strip.includes("GPU") && !betweenSixth.strip.includes("Prefix") && betweenSixth.version === "About" && (betweenSixth.about === null || betweenSixth.about === "No model list yet."),
     JSON.stringify({ sessionSixth, saysActiveSixth, afterForgetSixth, betweenSixth, refusedSixth }));
   // What the server asks of a request, as the engine asks it: a bearer key it does not accept
   // is not helped by a session cookie, more than one Authorization header is refused, and
@@ -3986,6 +4112,7 @@ try {
     bearer: await ask("/v1/models", "{ headers: { Authorization: 'Bearer harness-key' } }"),
     wrongBearer: await ask("/v1/models", "{ headers: { Authorization: 'Bearer wrong-key' } }"),
     twoHeaders: await ask("/v1/models", "{ headers: [['Authorization', 'Bearer harness-key'], ['Authorization', 'Bearer harness-key']] }"),
+    emptyHeader: await ask("/v1/models", "{ headers: { Authorization: '' } }"),
   };
   sessionCookie = null;
   const withoutSession = {
@@ -3996,10 +4123,71 @@ try {
     health: await ask("/health"),
     ready: await ask("/ready"),
   };
-  check("the server asks of every request what the engine asks: a bearer key it does not accept is not helped by a session cookie, and the chat, the request board and the metrics are not answered without a session or a key",
-    sessionSeventh === "set" && withSession.cookie === 200 && withSession.bearer === 200 && withSession.wrongBearer === 401 && withSession.twoHeaders === 401 &&
+  check("the server asks of every request what the engine asks: a bearer key it does not accept is not helped by a session cookie, an Authorization header that is there but empty is not taken for none, and the chat, the request board and the metrics are not answered without a session or a key",
+    sessionSeventh === "set" && withSession.cookie === 200 && withSession.bearer === 200 && withSession.wrongBearer === 401 && withSession.twoHeaders === 401 && withSession.emptyHeader === 401 &&
     withoutSession.models === 401 && withoutSession.chat === 401 && withoutSession.rows === 401 && withoutSession.metrics === 401 && withoutSession.health === 200 && withoutSession.ready === 200,
     JSON.stringify({ sessionSeventh, withSession, withoutSession }));
+  // The same decisions for what the browser cannot send: two Authorization headers on the
+  // wire, a cross-site Sec-Fetch-Site, an Origin of another site, none on a request that
+  // changes something, a Host that is not loopback, and a peer that is not loopback. Each is
+  // given to the server's own decisions as the pairs of its headers.
+  const known = { sessionsEnabled: true, keys: new Set(["harness-key"]), sessionCookie: "s-known" };
+  const HOST = ["Host", new URL(BASE).host];
+  const COOKIE = ["Cookie", `${SESSION_COOKIE}=s-known`];
+  const ORIGIN = ["Origin", OWN_ORIGIN];
+  const SITE = (value) => ["Sec-Fetch-Site", value];
+  const AUTH = (value) => ["Authorization", value];
+  const protectedCases = [
+    ["no credentials", "GET", [HOST], "127.0.0.1", 401],
+    ["the session cookie", "GET", [HOST, COOKIE, SITE("same-origin")], "127.0.0.1", 200],
+    ["the session cookie, no fetch metadata", "GET", [HOST, COOKIE], "127.0.0.1", 200],
+    ["the session cookie, Sec-Fetch-Site none", "GET", [HOST, COOKIE, SITE("none")], "127.0.0.1", 200],
+    ["the session cookie, Sec-Fetch-Site cross-site", "GET", [HOST, COOKIE, SITE("cross-site")], "127.0.0.1", 403],
+    ["the session cookie, Sec-Fetch-Site same-site", "GET", [HOST, COOKIE, SITE("same-site")], "127.0.0.1", 403],
+    ["the session cookie from another address", "GET", [HOST, COOKIE, SITE("same-origin")], "10.0.0.5", 401],
+    ["a cookie the server does not know", "GET", [HOST, ["Cookie", `${SESSION_COOKIE}=s-other`], SITE("same-origin")], "127.0.0.1", 401],
+    ["the session cookie and the page's Origin", "GET", [HOST, COOKIE, ORIGIN, SITE("same-origin")], "127.0.0.1", 200],
+    ["the session cookie and an Origin of another port", "GET", [HOST, COOKIE, ["Origin", "http://127.0.0.1:1"], SITE("same-origin")], "127.0.0.1", 403],
+    ["the session cookie and an Origin of another site", "GET", [HOST, COOKIE, ["Origin", "http://example.com"], SITE("same-origin")], "127.0.0.1", 403],
+    ["the session cookie and an Origin that is not a site", "GET", [HOST, COOKIE, ["Origin", "null"], SITE("same-origin")], "127.0.0.1", 403],
+    ["the session cookie and an Origin with a path", "GET", [HOST, COOKIE, ["Origin", `${OWN_ORIGIN}/page`], SITE("same-origin")], "127.0.0.1", 403],
+    ["the session cookie and an Origin the Host does not answer for", "GET", [["Host", "example.com"], COOKIE, ["Origin", "http://example.com"], SITE("same-origin")], "127.0.0.1", 403],
+    ["the session cookie and no Host", "GET", [COOKIE, ORIGIN, SITE("same-origin")], "127.0.0.1", 403],
+    ["the session cookie, a change and no Origin", "POST", [HOST, COOKIE, SITE("same-origin")], "127.0.0.1", 403],
+    ["the session cookie, a change and the page's Origin", "POST", [HOST, COOKIE, ORIGIN, SITE("same-origin")], "127.0.0.1", 200],
+    ["the accepted key", "GET", [HOST, AUTH("Bearer harness-key")], "127.0.0.1", 200],
+    ["the accepted key, lower case", "GET", [HOST, AUTH("bearer harness-key")], "127.0.0.1", 200],
+    ["the accepted key and a cross-site fetch", "GET", [HOST, AUTH("Bearer harness-key"), SITE("cross-site")], "127.0.0.1", 200],
+    ["a key the server does not accept and the session cookie", "GET", [HOST, COOKIE, AUTH("Bearer wrong-key")], "127.0.0.1", 401],
+    ["an empty Authorization and the session cookie", "GET", [HOST, COOKIE, AUTH("")], "127.0.0.1", 401],
+    ["another scheme and the session cookie", "GET", [HOST, COOKIE, AUTH("Basic aGFybmVzcw==")], "127.0.0.1", 401],
+    ["two Authorization headers, both accepted", "GET", [HOST, AUTH("Bearer harness-key"), AUTH("Bearer harness-key")], "127.0.0.1", 401],
+    ["two Authorization headers, one accepted", "GET", [HOST, AUTH("Bearer harness-key"), AUTH("Bearer wrong-key")], "127.0.0.1", 401],
+    ["two Authorization headers and the session cookie", "GET", [HOST, COOKIE, AUTH("Bearer harness-key"), AUTH("Bearer harness-key")], "127.0.0.1", 401],
+  ];
+  const sessionCases = [
+    ["a session asked for as the page does", "POST", [HOST, ORIGIN, SITE("same-origin"), AUTH("Bearer harness-key")], "127.0.0.1", 204],
+    ["a session asked for without an Origin", "POST", [HOST, SITE("same-origin"), AUTH("Bearer harness-key")], "127.0.0.1", 403],
+    ["a session asked for from another site", "POST", [HOST, ORIGIN, SITE("cross-site"), AUTH("Bearer harness-key")], "127.0.0.1", 403],
+    ["a session asked for with an Origin of another port", "POST", [HOST, ["Origin", "http://127.0.0.1:1"], SITE("same-origin"), AUTH("Bearer harness-key")], "127.0.0.1", 403],
+    ["a session asked for from another address", "POST", [HOST, ORIGIN, SITE("same-origin"), AUTH("Bearer harness-key")], "10.0.0.5", 403],
+    ["a session asked for without a key", "POST", [HOST, ORIGIN, SITE("same-origin")], "127.0.0.1", 401],
+    ["a session asked for with a key the server does not accept", "POST", [HOST, ORIGIN, SITE("same-origin"), AUTH("Bearer wrong-key")], "127.0.0.1", 401],
+    ["a session asked for with an empty Authorization", "POST", [HOST, ORIGIN, SITE("same-origin"), AUTH("")], "127.0.0.1", 401],
+    ["a session asked for with two Authorization headers", "POST", [HOST, ORIGIN, SITE("same-origin"), AUTH("Bearer harness-key"), AUTH("Bearer harness-key")], "127.0.0.1", 401],
+    ["a session ended as the page does", "DELETE", [HOST, ORIGIN, SITE("same-origin"), COOKIE], "127.0.0.1", 204],
+    ["a session ended without an Origin", "DELETE", [HOST, SITE("same-origin"), COOKIE], "127.0.0.1", 403],
+    ["a session ended from another site", "DELETE", [HOST, ORIGIN, SITE("cross-site"), COOKIE], "127.0.0.1", 403],
+    ["a session ended from another address", "DELETE", [HOST, ORIGIN, SITE("same-origin"), COOKIE], "10.0.0.5", 403],
+  ];
+  const wrong = [
+    ...protectedCases.map(([label, method, headers, peer, expected]) => [label, authRefusal(method, headers, peer, known) ?? 200, expected]),
+    ...sessionCases.map(([label, method, headers, peer, expected]) => [label, sessionRefusal(method, headers, peer, known) ?? 204, expected]),
+    ["a session asked for by a server that has none", sessionRefusal("POST", [HOST, ORIGIN, SITE("same-origin"), AUTH("Bearer harness-key")], "127.0.0.1", { ...known, sessionsEnabled: false }) ?? 204, 404],
+    ["a session ended by a server that has none", sessionRefusal("DELETE", [HOST, ORIGIN, SITE("same-origin"), COOKIE], "127.0.0.1", { ...known, sessionsEnabled: false }) ?? 204, 404],
+  ].filter(([, got, expected]) => got !== expected);
+  check("the server decides a request as the engine does by its headers and its peer, for what the browser cannot send: two Authorization headers on the wire, an empty one, a cross-site Sec-Fetch-Site, an Origin of another site, none on a request that changes something, a Host that is not loopback, and a peer that is not loopback",
+    wrong.length === 0, JSON.stringify(wrong));
   sessionModel = false;
   await evaluate("document.querySelector('#auth-bar-close').click(); true");
   // Back to what the page had: the slot is read back again, emptied, and the chat is shown.

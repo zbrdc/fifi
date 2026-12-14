@@ -14,6 +14,7 @@ import { MetricsPoller } from "./metrics/poller";
 import { RequestBoard, parseBoardText, type BoardSnapshot } from "./requests/board";
 import { SelectionStore } from "./selection";
 import {
+  EMPTY_SNAPSHOT,
   LiveStore,
   formatModelOption,
   telemetryStripFacts,
@@ -88,6 +89,7 @@ function main(): void {
   const authClose = el<HTMLButtonElement>("auth-bar-close");
   const authTrigger = el<HTMLButtonElement>("auth-trigger");
   const versionLink = el<HTMLAnchorElement>("server-version-link");
+  const versionLabel = versionLink.textContent ?? "";
   const statusBarHost = el<HTMLElement>("status-bar");
   const statusBarToggle = el<HTMLButtonElement>("status-bar-toggle");
   // Explicit rollback: ?statusbar=0 hides the bar whatever the saved setting says.
@@ -186,6 +188,10 @@ function main(): void {
   let lastReplyTokPerSec: number | null = null;
   let streaming = false;
   let latestSnapshot: LiveSnapshot | null = null;
+  // What the page last knew of the engine's public answers. Health and readiness are asked for
+  // without any key or session, so they are kept when what the page asks the server with
+  // changes, as the last thing known.
+  let lastPublic = { healthOk: false, readyOk: false };
   let currentPill: PillState = "offline";
   let currentView: ViewName = "chat";
 
@@ -292,6 +298,7 @@ function main(): void {
     // What the page asks the server with has changed: a refresh that is under way found a
     // state that is over, and is not taken for the state of the new key or the new session.
     liveStore.invalidate();
+    forgetCredentials();
     if (authOwnChange) return;
     authInput.value = loadApiKey();
     if (authOutcome !== null) closeAuthBar();
@@ -308,6 +315,44 @@ function main(): void {
         ? "Enter API key to unlock the server"
         : "Open Monitor";
     announce(pillLabels[state]);
+  }
+
+  /** What the pill says while no snapshot is current: the engine's health and readiness as
+   *  last answered — they are public, and are kept — and that a key is needed when the page has
+   *  neither a key nor a session to ask with, for the server refuses every protected route for
+   *  such a request. Nothing else is claimed: whether the server accepts what the page asks
+   *  with now is for the probe made in the place of the one that was under way to tell. */
+  function pillWithoutSnapshot(): PillState {
+    if (!lastPublic.healthOk) return "offline";
+    if (!webSessionActive && loadApiKey() === "") return "auth";
+    return lastPublic.readyOk ? "ready" : "starting";
+  }
+
+  /** What the page asks the server with has changed. What was answered for the key or the
+   *  session before is not what the page may show now, so it is dropped at once: the models,
+   *  the server's facts, the telemetry and the session's own state. What is left is what the
+   *  page still knows — the engine's public health and readiness as last answered — until the
+   *  probe made in the place of the one that was under way answers for what the page asks with
+   *  now. */
+  function forgetCredentials(): void {
+    latestSnapshot = null;
+    const keyNeeded = !webSessionActive && loadApiKey() === "";
+    const known: LiveSnapshot = { ...EMPTY_SNAPSHOT, healthOk: lastPublic.healthOk, readyOk: lastPublic.readyOk };
+    if (keyNeeded) {
+      // A key is needed: that is what the picker says, as the pill does.
+      renderPicker(null, true, known);
+    } else {
+      // With a key in the tab nothing is known of the models until the server has answered,
+      // and the picker says nothing of them.
+      modelPicker.textContent = "";
+      modelPicker.disabled = true;
+    }
+    syncEngineContext(known);
+    renderTelemetryStrip(known);
+    about.updateModels(null);
+    versionLink.textContent = versionLabel;
+    chat.setOffline(!lastPublic.healthOk);
+    if (!streaming) setPill(pillWithoutSnapshot());
   }
 
   const liveStore = new LiveStore();
@@ -491,7 +536,14 @@ function main(): void {
   });
 
   function applySnapshot(snap: LiveSnapshot): void {
+    // What the page asks the server with has changed since this snapshot was taken: nothing of
+    // what it carries was asked for with what the page asks with now, so none of it is applied
+    // — not the models, the server's facts or the telemetry, not the pill, and not the session.
+    // (A reply that ends reapplies the last snapshot; the probe made in the place of the one
+    // that was under way is what tells the page what the server answers now.)
+    if (!liveStore.isCurrent()) return;
     latestSnapshot = snap;
+    lastPublic = { healthOk: snap.healthOk, readyOk: snap.readyOk };
     const authOk = snap.healthOk && !snap.unauthorized;
     if (authOk && lastAuthOk === false) {
       metrics.retry("credentials");
@@ -520,11 +572,6 @@ function main(): void {
       else setPill(snap.readyOk ? "ready" : "starting");
     }
 
-    // What the page asks the server with has changed since this snapshot was taken: it says
-    // nothing of the session now, and is not taken for it. (A reply that ends reapplies the
-    // last snapshot; the probe made in the place of the one that was under way is what tells
-    // the page what the server answers now.)
-    if (!liveStore.isCurrent()) return;
     if (snap.healthOk && snap.unauthorized) {
       setWebSessionActive(false);
       if (authBar.hidden) {
@@ -565,7 +612,10 @@ function main(): void {
           applySnapshot(latestSnapshot);
           void triggerRefresh(true);
         } else {
-          setPill("offline");
+          // Nothing current is known of what the server answers the page: the pill says what
+          // the page still knows (see pillWithoutSnapshot). The probe made in the place of the
+          // one that was under way when the key or the session changed is what tells the rest.
+          setPill(pillWithoutSnapshot());
         }
       },
       onUnauthorized: () => {
@@ -629,9 +679,12 @@ function main(): void {
       try {
         if (mode === "cookie") {
           // The server holds the HttpOnly session cookie; drop the raw key from JS memory. A
-          // key the browser would not remove would be sent again on the next reload.
-          kept = saveApiKey("");
+          // key the browser would not remove would be sent again on the next reload. The
+          // session is set before the key is removed, so the credential display is cleared
+          // against the state the page now has: with a session and no key, it does not claim
+          // that a key is needed.
           setWebSessionActive(true);
+          kept = saveApiKey("");
         } else {
           kept = saveApiKey(key);
           setWebSessionActive(false);
@@ -677,6 +730,11 @@ function main(): void {
 
   authForget.addEventListener("click", async () => {
     await deleteWebSession();
+    // The session has ended at the server. Its state changes before the key is removed, so
+    // the credential display is cleared against the state the page now has: with no key and
+    // no session, both the picker and the pill say that a key is needed while the refresh
+    // that follows is held.
+    setWebSessionActive(false);
     authOwnChange = true;
     let removed: boolean;
     try {
@@ -684,7 +742,6 @@ function main(): void {
     } finally {
       authOwnChange = false;
     }
-    setWebSessionActive(false);
     authInput.value = "";
     syncAuthControls();
     if (removed) {
