@@ -17,6 +17,7 @@ use crate::{
         session::{DecodeSession, Kept, StoreLimits, TokenStepper, sample_logits},
         speculate::{driver::Speculator, dspark::DsparkDrafter},
         step::{
+            inkling_pooled::emit_prefix_io_log,
             layout::PositionEncoding,
             snapshot::StateSnapshot,
             state_disk::{admit_host_entry_for, open_serial_disk_tier},
@@ -533,6 +534,47 @@ impl TokenStepper for CpuForward {
         res
     }
 
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn supports_compact_scoring(&self) -> bool {
+        self.supports_grouped_prefill() && !self.draft_window_enabled()
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn compact_row(
+        &mut self,
+        token: u32,
+        selected: u32,
+        sampler_vocab: usize,
+    ) -> Result<Option<crate::family::scoring::CompactRow>, EngError> {
+        let vocab = self.spec.unpadded_vocab_size as usize;
+        crate::family::step::stepper::check_compact_vocab(vocab, sampler_vocab)?;
+        let logits = TokenStepper::logits(self, token)?;
+        crate::family::step::stepper::compact_row_from_logits(
+            &logits,
+            vocab,
+            sampler_vocab,
+            selected,
+        )
+        .map(Some)
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn compact_batch_size(&self) -> usize {
+        self.supports_compact_scoring()
+            .then(|| self.serve.as_ref().map_or(64, |s| s.prefill_rows).min(256))
+            .unwrap_or(0)
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn compact_rows_batch(
+        &mut self,
+        inputs: &[u32],
+        selected: &[u32],
+        sampler_vocab: usize,
+    ) -> Result<Option<Vec<crate::family::scoring::CompactRow>>, EngError> {
+        self.score_grouped_batch(inputs, selected, sampler_vocab)
+    }
+
     fn next_token(
         &mut self,
         token: u32,
@@ -611,41 +653,33 @@ impl TokenStepper for CpuForward {
         ))]
         if self.has_native_relative_rings() {
             let t_read = timing_on.then(std::time::Instant::now);
-            let snap = self.pack_device_native(&shape)?;
-            let gpu_read_us = t_read.map_or(0, |t| t.elapsed().as_micros() as u64);
-            let kept = snap.into_single_kept();
-            emit_device_prefix_io_log(
+            let kept = self.pack_device_native(&shape)?.into_single_kept();
+            emit_prefix_io_log(
+                true,
                 "save_native",
-                kept.rows,
-                kept.bytes(),
-                "gpu_read_us",
-                gpu_read_us,
+                (kept.rows, kept.bytes()),
+                ("gpu_read_us", t_read),
+                None,
                 t_all,
             );
             return Ok(kept);
         }
         let t_read = timing_on.then(std::time::Instant::now);
         let state = self.snapshot()?;
-        let gpu_read_us = t_read.map_or(0, |t| t.elapsed().as_micros() as u64);
+        let gpu_us = t_read.map_or(0, |t| t.elapsed().as_micros() as u64);
         let t_pack = timing_on.then(std::time::Instant::now);
-        let snap = self
+        let kept = self
             .snapshot_spec()
-            .pack_with_shape(&shape, &state, false)?;
-        let pack_us = t_pack.map_or(0, |t| t.elapsed().as_micros() as u64);
-        let kept = snap.into_single_kept();
-        if let Some(t0) = t_all {
-            eprintln!(
-                "inkling_metal_prefix_io {}",
-                serde_json::json!({
-                    "op": "save",
-                    "rows": kept.rows,
-                    "packed_bytes": kept.bytes(),
-                    "gpu_read_us": gpu_read_us,
-                    "pack_us": pack_us,
-                    "total_us": t0.elapsed().as_micros() as u64,
-                })
-            );
-        }
+            .pack_with_shape(&shape, &state, false)?
+            .into_single_kept();
+        emit_prefix_io_log(
+            false,
+            "save",
+            (kept.rows, kept.bytes()),
+            ("pack_us", t_pack),
+            Some(("gpu_read_us", gpu_us)),
+            t_all,
+        );
         Ok(kept)
     }
 
@@ -671,12 +705,12 @@ impl TokenStepper for CpuForward {
         if self.has_native_relative_rings() {
             let t_write = timing_on.then(std::time::Instant::now);
             self.restore_device_native(&shape, kept.rows, bytes)?;
-            emit_device_prefix_io_log(
+            emit_prefix_io_log(
+                true,
                 "restore_native",
-                kept.rows,
-                bytes.len() as u64,
-                "gpu_write_us",
-                t_write.map_or(0, |t| t.elapsed().as_micros() as u64),
+                (kept.rows, bytes.len() as u64),
+                ("gpu_write_us", t_write),
+                None,
                 t_all,
             );
             return Ok(());
@@ -690,37 +724,19 @@ impl TokenStepper for CpuForward {
         #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
         if self.has_metal() {
             self.restore_metal(&state)?;
-            if let Some(t0) = t_all {
-                let gpu_write_us = t_write.map_or(0, |t| t.elapsed().as_micros() as u64);
-                eprintln!(
-                    "inkling_metal_prefix_io {}",
-                    serde_json::json!({
-                        "op": "restore",
-                        "rows": kept.rows,
-                        "packed_bytes": bytes.len(),
-                        "unpack_us": unpack_us,
-                        "gpu_write_us": gpu_write_us,
-                        "total_us": t0.elapsed().as_micros() as u64,
-                    })
-                );
-            }
-            return Ok(());
+        } else {
+            self.restore(&state);
         }
+        #[cfg(not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")))]
         self.restore(&state);
-        if let Some(t0) = t_all {
-            let gpu_write_us = t_write.map_or(0, |t| t.elapsed().as_micros() as u64);
-            eprintln!(
-                "inkling_metal_prefix_io {}",
-                serde_json::json!({
-                    "op": "restore",
-                    "rows": kept.rows,
-                    "packed_bytes": bytes.len(),
-                    "unpack_us": unpack_us,
-                    "gpu_write_us": gpu_write_us,
-                    "total_us": t0.elapsed().as_micros() as u64,
-                })
-            );
-        }
+        emit_prefix_io_log(
+            false,
+            "restore",
+            (kept.rows, bytes.len() as u64),
+            ("gpu_write_us", t_write),
+            Some(("unpack_us", unpack_us)),
+            t_all,
+        );
         Ok(())
     }
 
@@ -899,10 +915,10 @@ impl TokenStepper for CpuForward {
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     fn residency_degradation(&self) -> Option<String> {
-        let super::cpu_weights::Weights::Gguf(weights) = &self.weights else {
-            return None;
-        };
-        weights.cuda()?.degradation()
+        match &self.weights {
+            super::cpu_weights::Weights::Gguf(w) => w.cuda()?.degradation(),
+            _ => None,
+        }
     }
 }
 
@@ -1099,42 +1115,6 @@ impl TextSettings {
         #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
         let _ = (&mut plan, capacity, grouped_verify_requested, state_bytes);
         Ok((plan, effective_demand))
-    }
-}
-
-#[cfg(any(
-    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
-    all(feature = "native-cuda", target_os = "linux")
-))]
-fn emit_device_prefix_io_log(
-    op: &str,
-    rows: usize,
-    packed_bytes: u64,
-    io_field: &str,
-    io_us: u64,
-    t_all: Option<std::time::Instant>,
-) {
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    crate::family::step::inkling_metal::emit_native_prefix_io_log(
-        op,
-        rows,
-        packed_bytes,
-        io_field,
-        io_us,
-        t_all,
-    );
-    #[cfg(not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")))]
-    if let Some(t0) = t_all {
-        eprintln!(
-            "inkling_native_prefix_io {}",
-            serde_json::json!({
-                "op": op,
-                "rows": rows,
-                "packed_bytes": packed_bytes,
-                io_field: io_us,
-                "total_us": t0.elapsed().as_micros() as u64,
-            })
-        );
     }
 }
 

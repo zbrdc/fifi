@@ -161,7 +161,7 @@ impl UnifiedConstants {
         let experts = forward.spec.n_routed_experts as usize;
         let visit_words = layers * CONSTANTS * width;
         let embed_norm_off = visit_words;
-        let moe_off = embed_norm_off + width;
+        let moe_off = embed_norm_off + 3 * width;
         let base_words = moe_off + layers * 3 * experts;
         let mut words = vec![0.0f32; base_words];
         let mut host_bias = Vec::with_capacity(layers);
@@ -193,8 +193,17 @@ impl UnifiedConstants {
             dst[2 * experts..].copy_from_slice(&down_scales);
             host_bias.push(bias.into_owned());
         }
-        let embed_norm = forward.weights.vec("model.llm.embed_norm.weight", width)?;
-        words[embed_norm_off..][..width].copy_from_slice(&embed_norm);
+        for (i, name) in [
+            "model.llm.embed_norm.weight",
+            "model.llm.attn_res.output_query",
+            "model.llm.norm.weight",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let v = forward.weights.vec(name, width)?;
+            words[embed_norm_off + i * width..][..width].copy_from_slice(&v);
+        }
         let attn = if include_attn {
             let taps = PrepShape::TAPS;
             let mut entries = Vec::with_capacity(layers);
@@ -280,13 +289,13 @@ impl UnifiedConstants {
         self.buf.range(off, self.width * WORD)
     }
 
-    fn embed_norm(&self) -> Result<DeviceRange<'_>, EngError> {
-        let off = self.layers * CONSTANTS * self.width * WORD;
+    fn tail_vec(&self, idx: usize) -> Result<DeviceRange<'_>, EngError> {
+        let off = (self.layers * CONSTANTS + idx) * self.width * WORD;
         self.buf.range(off, self.width * WORD)
     }
 
     fn moe_params(&self, physical: usize) -> Result<DeviceRange<'_>, EngError> {
-        let off = ((self.layers * CONSTANTS + 1) * self.width + physical * 3 * self.experts) * WORD;
+        let off = ((self.layers * CONSTANTS + 3) * self.width + physical * 3 * self.experts) * WORD;
         self.buf.range(off, 3 * self.experts * WORD)
     }
 
@@ -1080,7 +1089,7 @@ impl Model for PrefillStep<'_> {
         self.ws
             .tail
             .gather_chunk_rows(self.ctx, stream, self.tokens, width, raw_rows)?;
-        let embed_norm = self.ws.constants.embed_norm()?;
+        let embed_norm = self.ws.constants.tail_vec(0)?;
         self.ws.depth_site_view().seed_rows(
             self.ctx,
             stream,
@@ -1789,6 +1798,12 @@ fn can_admit_all_visits(
 /// `pooled` when it fits. Returns `Ok(true)` when the chunk completed on the unified walk,
 /// `Ok(false)` before modifying any state when the chunk declines and should fall back to the
 /// host prefill path, or `Err(...)` if a runtime fault occurred after state began advancing.
+pub(super) struct UnifiedScoreReq<'a> {
+    pub(super) selected: &'a [u32],
+    pub(super) sampler_vocab: usize,
+    pub(super) out: Option<Vec<crate::family::scoring::CompactRow>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_unified_chunk(
     pooled: &mut Option<UnifiedPrefill>,
@@ -1797,6 +1812,7 @@ pub(super) fn run_unified_chunk(
     states: &mut [VisitState],
     tokens: &[u32],
     resident_mlp: &mut resident_mlp::Workspace,
+    score: Option<&mut UnifiedScoreReq<'_>>,
     #[cfg(test)] observer: Option<&mut WalkObserver>,
 ) -> Result<bool, EngError> {
     if !Switch::PrefillUnifiedWalk.on() {
@@ -1809,6 +1825,7 @@ pub(super) fn run_unified_chunk(
         states,
         tokens,
         resident_mlp,
+        score,
         #[cfg(test)]
         None,
         #[cfg(test)]
@@ -1824,6 +1841,7 @@ fn run_unified_chunk_inner(
     states: &mut [VisitState],
     tokens: &[u32],
     resident_mlp: &mut resident_mlp::Workspace,
+    score: Option<&mut UnifiedScoreReq<'_>>,
     #[cfg(test)] device_conv_override: Option<bool>,
     #[cfg(test)] observer: Option<&mut WalkObserver>,
 ) -> Result<bool, EngError> {
@@ -1852,13 +1870,25 @@ fn run_unified_chunk_inner(
     let Some((context, attention)) = weights.resident_attention() else {
         return Ok(false);
     };
+    let width = forward.hidden();
+    let visits = forward.visits.len();
+    if visits == 0 {
+        return Ok(false);
+    }
+    let score_head = if score.is_some() {
+        let vocab = forward.spec.unpadded_vocab_size as usize;
+        match weights.cuda().and_then(|c| c.resident_head_raw()) {
+            Some((codes, dtype, shape)) if shape == [vocab, width] => Some((codes, dtype, vocab)),
+            _ => return Ok(false),
+        }
+    } else {
+        None
+    };
     let peak = super::peak_blocks(forward, 0, 0);
     if peak > MAX_BLOCKS {
         return Ok(false);
     }
     let capacity = peak.min(MAX_BLOCKS);
-    let width = forward.hidden();
-    let visits = forward.visits.len();
     let gate_rank = forward.spec.core.gate_rank as usize;
     #[cfg(test)]
     let device_conv_switch = device_conv_override.unwrap_or_else(|| Switch::PrefillDeviceConv.on());
@@ -1920,6 +1950,22 @@ fn run_unified_chunk_inner(
         drop(ws);
         return Ok(false);
     }
+    let score_plan = if let Some((codes, dtype, vocab)) = score_head {
+        let Some(scratch) = crate::family::step::stepper::DenseHeadScratch::admit(
+            context,
+            DEVICE_HEADROOM,
+            rows,
+            width,
+            vocab,
+            dtype,
+        )?
+        else {
+            return Ok(false);
+        };
+        Some((codes, dtype, vocab, scratch))
+    } else {
+        None
+    };
     // From here on the walk advances causal K/V and convolution state; any error fails the chunk
     // transactionally and drains the stream before dropping local buffers.
     let result = {
@@ -1966,6 +2012,45 @@ fn run_unified_chunk_inner(
         ran
     };
     result?;
+    if let (Some(req), Some((codes, dtype, vocab, scratch))) = (score, score_plan) {
+        let mut score_guard = StreamDrain::new(attention.stream());
+        let last = ws.visits - 1;
+        let seal = forward.visits[last]
+            .weight_layer
+            .is_multiple_of(forward.spec.n_layers_per_attn_res_block);
+        let hidden = ws.mlp.range(0, rows * width * WORD)?;
+        ws.depth_site_view().mix(
+            context,
+            attention.stream(),
+            Mix {
+                query: Some(ws.constants.tail_vec(1)?),
+                norm: None,
+                first_block: 0,
+                out: hidden,
+                stride: width,
+            },
+            (ws.planes[last], ws.blocks[last] + usize::from(seal)),
+            rows,
+        )?;
+        let cap = forward.math.final_logit_softcapping;
+        req.out = Some(
+            scratch.score(crate::family::step::stepper::BatchedDenseHead {
+                ctx: context,
+                stream: attention.stream(),
+                hidden,
+                d: width,
+                eps: forward.math.rms_norm_eps,
+                output_norm: ws.constants.tail_vec(2)?,
+                head_codes: codes.range(0, codes.bytes())?,
+                head_dtype: dtype,
+                vocab,
+                softcap: (cap.is_finite() && cap > 0.0).then_some(cap),
+                selected: req.selected,
+                sampler_vocab: req.sampler_vocab,
+            })?,
+        );
+        score_guard.disarm();
+    }
     weights.on_moe_heat_step_end(attention.stream(), true)?;
     *pooled = Some(ws);
     static USED: std::sync::Once = std::sync::Once::new();
@@ -2248,6 +2333,7 @@ mod tests {
             &mut state,
             tokens,
             mlp_ws,
+            None,
             device_conv_override,
             Some(&mut observer),
         )?;

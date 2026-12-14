@@ -350,20 +350,39 @@ pub(crate) fn effective_score_head_setting(
 }
 
 #[cfg(feature = "native-cuda")]
-pub(crate) struct BatchedNativeHead<'a> {
+pub(crate) struct BatchedNativeHead<
+    'a,
+    W: crate::kernels::cuda::NativeBlocks + ?Sized = crate::kernels::cuda::NativeWeight,
+> {
     pub(crate) ctx: &'a CudaContext,
     pub(crate) stream: &'a DeviceStream,
     pub(crate) hidden: DeviceRange<'a>,
     pub(crate) d: usize,
     pub(crate) eps: f32,
     pub(crate) output_norm: DeviceRange<'a>,
-    pub(crate) head: &'a crate::kernels::cuda::NativeWeight,
+    pub(crate) head: &'a W,
     pub(crate) scratch: DeviceRange<'a>,
     /// Optional caller-owned stream-K fixup buffer (e.g. `LoopStep`'s idle `core.fixup`). When
     /// `None`, `score_native_head_rows_batched` slices fixup space out of `scratch` if it fits
     /// without starving batched tile width.
     pub(crate) fixup: Option<DeviceRange<'a>>,
     /// Optional final logit softcap (`tanh(x / cap) * cap`) applied in place before reduction.
+    pub(crate) softcap: Option<f32>,
+    pub(crate) selected: &'a [u32],
+    pub(crate) sampler_vocab: usize,
+}
+
+#[cfg(feature = "native-cuda")]
+pub(crate) struct BatchedDenseHead<'a> {
+    pub(crate) ctx: &'a CudaContext,
+    pub(crate) stream: &'a DeviceStream,
+    pub(crate) hidden: DeviceRange<'a>,
+    pub(crate) d: usize,
+    pub(crate) eps: f32,
+    pub(crate) output_norm: DeviceRange<'a>,
+    pub(crate) head_codes: DeviceRange<'a>,
+    pub(crate) head_dtype: crate::kernels::cuda::resident::dense_gemv::DenseDtype,
+    pub(crate) vocab: usize,
     pub(crate) softcap: Option<f32>,
     pub(crate) selected: &'a [u32],
     pub(crate) sampler_vocab: usize,
@@ -455,8 +474,8 @@ fn apply_softcap_batched(
 /// caller-owned `scratch` (zero per-chunk `cudaMalloc`). Returns `Ok(None)` without touching
 /// device state if `scratch` cannot fit at least one batched tile.
 #[cfg(feature = "native-cuda")]
-pub(crate) fn score_native_head_rows_batched(
-    args: BatchedNativeHead<'_>,
+pub(crate) fn score_native_head_rows_batched<W: crate::kernels::cuda::NativeBlocks + ?Sized>(
+    args: BatchedNativeHead<'_, W>,
 ) -> Result<Option<Vec<CompactRow>>, EngError> {
     let env = read_score_head_env()?;
     let cc = args
@@ -469,8 +488,10 @@ pub(crate) fn score_native_head_rows_batched(
 }
 
 #[cfg(feature = "native-cuda")]
-pub(crate) fn score_native_head_rows_batched_mode(
-    args: BatchedNativeHead<'_>,
+pub(crate) fn score_native_head_rows_batched_mode<
+    W: crate::kernels::cuda::NativeBlocks + ?Sized,
+>(
+    args: BatchedNativeHead<'_, W>,
     mode: ScoreHeadPrecision,
 ) -> Result<Option<Vec<CompactRow>>, EngError> {
     use crate::family::step::rows::MATVEC_ROWS;
@@ -508,7 +529,12 @@ pub(crate) fn score_native_head_rows_batched_mode(
             ty.prefill_k_valid(args.ctx, args.head.k())
                 && ty
                     .weight_bytes(args.head.n_rows(), args.head.k())
-                    .is_some_and(|need| args.head.buffer().bytes() >= need)
+                    .is_some_and(|need| {
+                        args.head
+                            .offset()
+                            .checked_add(need)
+                            .is_some_and(|end| args.head.buffer().bytes() >= end)
+                    })
         });
     let gemm_dq_serves = gemm_q::dense_serves(args.ctx, args.head);
     let (use_gemm_q, use_gemm_dq) = match mode {
@@ -640,7 +666,10 @@ pub(crate) fn score_native_head_rows_batched_mode(
                 args.stream,
                 args.head.quant(),
                 GemmDqTypedCall {
-                    w: args.head.buffer().range(0, vocab * w_row_bytes)?,
+                    w: args
+                        .head
+                        .buffer()
+                        .range(args.head.offset(), vocab * w_row_bytes)?,
                     x: norm_slice,
                     y: logits_slice,
                     k: args.d,
@@ -652,13 +681,8 @@ pub(crate) fn score_native_head_rows_batched_mode(
                 },
             )?;
         } else {
-            args.ctx.matvec_native_invariant(
-                args.stream,
-                args.head,
-                q8_slice,
-                logits_slice,
-                take,
-            )?;
+            args.head
+                .matvec_invariant(args.ctx, args.stream, q8_slice, logits_slice, take)?;
         }
         if let Some(cap) = args.softcap {
             apply_softcap_batched(args.ctx, args.stream, logits_slice, take * vocab, cap)?;
@@ -679,6 +703,252 @@ pub(crate) fn score_native_head_rows_batched_mode(
             .map(compact_row_from_score)
             .collect(),
     ))
+}
+
+/// Pre-admitted transient scratch for scoring `m` contiguous hidden rows through a resident
+/// [`DenseDtype`] LM head. Admitted before a trunk walk mutates sequence state and dropped on
+/// completion so persistent VRAM never grows.
+#[cfg(feature = "native-cuda")]
+pub(crate) struct DenseHeadScratch {
+    buf: crate::kernels::cuda::DeviceBuffer,
+    tile_rows: usize,
+    compact_span: usize,
+    native_quant: Option<crate::kernels::cuda::resident::matvec_q::QuantType>,
+}
+
+#[cfg(feature = "native-cuda")]
+impl DenseHeadScratch {
+    const ALIGN: usize = 256;
+    const MAX_TRANSIENT_TILE: usize = 64;
+
+    pub(crate) fn admit(
+        ctx: &CudaContext,
+        headroom_bytes: u64,
+        m: usize,
+        d: usize,
+        vocab: usize,
+        head_dtype: crate::kernels::cuda::resident::dense_gemv::DenseDtype,
+    ) -> Result<Option<Self>, EngError> {
+        use crate::family::step::rows::MATVEC_ROWS;
+        use crate::kernels::cuda::prefill::gemm_q::gemm_q_act_bytes;
+        use crate::kernels::cuda::resident::{
+            dense_gemv::{DenseDtype, DenseGemvShape},
+            matvec_q::QuantType,
+            quantize_q8_1::q8_1_bytes,
+        };
+        if !d.is_multiple_of(32) || !(32..=32_768).contains(&d) {
+            return Ok(None);
+        }
+        let align_up = |n: usize| n.checked_next_multiple_of(Self::ALIGN);
+        let row_bytes = d
+            .checked_mul(4)
+            .ok_or_else(|| EngError::BadRequest("score: hidden row overflows bytes".into()))?;
+        let logits_row_bytes = vocab
+            .checked_mul(4)
+            .ok_or_else(|| EngError::BadRequest("score: vocabulary overflows bytes".into()))?;
+        let Some(compact_span) = m.max(1).checked_mul(60).and_then(align_up) else {
+            return Ok(None);
+        };
+        let free = ctx.memory_info()?.free as u64;
+        let budget = usize::try_from(free.saturating_sub(headroom_bytes) / 2).unwrap_or(0);
+        if budget <= compact_span {
+            return Ok(None);
+        }
+        let native_quant = match head_dtype {
+            DenseDtype::PackedGguf(gguf_ty) => QuantType::from_gguf(gguf_ty),
+            _ => None,
+        };
+        let fixup_span = if native_quant.is_some() {
+            ctx.gemm_q_fixup_bytes()
+                .ok()
+                .and_then(align_up)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let max_b = if native_quant.is_some() {
+            m.max(1)
+                .min(Self::MAX_TRANSIENT_TILE)
+                .min(CudaContext::ROW_SCORE_BATCH_MAX)
+        } else {
+            m.max(1)
+                .min(Self::MAX_TRANSIENT_TILE)
+                .min(CudaContext::ROW_SCORE_BATCH_MAX)
+                .min(DenseGemvShape::MAX_ACTIVATION_ROWS)
+        };
+        let mut b = max_b;
+        let mut scratch_bytes = 0usize;
+        while b >= 1 {
+            let need = (|| -> Option<usize> {
+                let norm_span = align_up(b.checked_mul(row_bytes)?)?;
+                let q8_base = q8_1_bytes(d, b)?;
+                let q8_mmq = if native_quant.is_some() {
+                    gemm_q_act_bytes(d, b).unwrap_or(0)
+                } else {
+                    0
+                };
+                let q8_span = align_up(q8_base.max(q8_mmq))?;
+                let logits_span = b.checked_mul(logits_row_bytes)?;
+                compact_span
+                    .checked_add(if b > MATVEC_ROWS { fixup_span } else { 0 })?
+                    .checked_add(norm_span)?
+                    .checked_add(q8_span)?
+                    .checked_add(logits_span)
+            })();
+            if let Some(need) = need
+                && need <= budget
+            {
+                scratch_bytes = need;
+                break;
+            }
+            b /= 2;
+        }
+        if scratch_bytes == 0 {
+            return Ok(None);
+        }
+        let buf = match ctx.allocate(scratch_bytes) {
+            Ok(buf) => buf,
+            Err(EngError::MemoryPlan(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        Ok(Some(Self {
+            buf,
+            tile_rows: b,
+            compact_span,
+            native_quant,
+        }))
+    }
+
+    pub(crate) fn score(self, args: BatchedDenseHead<'_>) -> Result<Vec<CompactRow>, EngError> {
+        use crate::kernels::cuda::BorrowedNativeWeight;
+        use crate::kernels::cuda::resident::{
+            add_rmsnorm_q8::AddNormQ8Call,
+            dense_gemv::{DenseGemvCall, DenseGemvShape},
+            quantize_q8_1::q8_1_bytes,
+        };
+        let m = args.selected.len();
+        if m == 0 {
+            return Ok(Vec::new());
+        }
+        check_compact_vocab(args.vocab, args.sampler_vocab)?;
+        if let Some(quant) = self.native_quant {
+            let weight = BorrowedNativeWeight::new(args.head_codes, quant, args.d, args.vocab)?;
+            let out = score_native_head_rows_batched(BatchedNativeHead {
+                ctx: args.ctx,
+                stream: args.stream,
+                hidden: args.hidden,
+                d: args.d,
+                eps: args.eps,
+                output_norm: args.output_norm,
+                head: &weight,
+                scratch: self.buf.range(0, self.buf.bytes())?,
+                fixup: None,
+                softcap: args.softcap,
+                selected: args.selected,
+                sampler_vocab: args.sampler_vocab,
+            });
+            if !matches!(out, Ok(Some(_))) {
+                let _ = args.stream.synchronize();
+            }
+            return out?.ok_or_else(|| {
+                EngError::MemoryPlan("pre-admitted dense head scratch rejected by scorer".into())
+            });
+        }
+        let align_up = |n: usize| n.checked_next_multiple_of(Self::ALIGN);
+        let row_bytes = args.d * 4;
+        let logits_row_bytes = args.vocab * 4;
+        let b = self.tile_rows;
+        let run = (|| -> Result<Vec<CompactRow>, EngError> {
+            let compact_out = self.buf.range(0, m * 60)?;
+            let norm_off = self.compact_span;
+            let norm_span = align_up(b * row_bytes).expect("checked");
+            let q8_off = norm_off + norm_span;
+            let q8_span = align_up(q8_1_bytes(args.d, b).expect("checked")).expect("checked");
+            let logits_off = q8_off + q8_span;
+            for off in (0..m).step_by(b) {
+                let take = b.min(m - off);
+                let h_slice = args.hidden.slice(off * row_bytes, take * row_bytes)?;
+                let norm_slice = self.buf.range(norm_off, take * row_bytes)?;
+                let q8_bytes = q8_1_bytes(args.d, take).ok_or_else(|| {
+                    EngError::BadRequest("score: q8 batch overflows bytes".into())
+                })?;
+                let q8_slice = self.buf.range(q8_off, q8_bytes)?;
+                let logits_slice = self.buf.range(logits_off, take * logits_row_bytes)?;
+                args.ctx.add_rmsnorm_f32(
+                    args.stream,
+                    AddNormQ8Call {
+                        n: args.d,
+                        eps: args.eps,
+                        h: h_slice,
+                        delta: None,
+                        weight: args.output_norm,
+                        norm_out: norm_slice,
+                        q8: q8_slice,
+                        rows: take,
+                    },
+                )?;
+                args.ctx.dense_gemv(
+                    args.stream,
+                    DenseGemvCall {
+                        shape: DenseGemvShape::packed(take, args.vocab, args.d),
+                        dtype: args.head_dtype,
+                        w: args.head_codes,
+                        x: norm_slice,
+                        y: logits_slice,
+                    },
+                )?;
+                if let Some(cap) = args.softcap {
+                    apply_softcap_batched(
+                        args.ctx,
+                        args.stream,
+                        logits_slice,
+                        take * args.vocab,
+                        cap,
+                    )?;
+                }
+                args.ctx.row_score_batch_launch(
+                    args.stream,
+                    logits_slice,
+                    args.vocab,
+                    args.sampler_vocab,
+                    &args.selected[off..off + take],
+                    compact_out.slice(off * 60, take * 60)?,
+                )?;
+            }
+            Ok(args
+                .ctx
+                .row_score_batch_readback_range(args.stream, compact_out, m, args.sampler_vocab)?
+                .into_iter()
+                .map(compact_row_from_score)
+                .collect())
+        })();
+        if run.is_err() {
+            let _ = args.stream.synchronize();
+        }
+        run
+    }
+}
+
+/// Reduces a host logits slice into a [`CompactRow`] using the shared f64 reference reducer so
+/// steppers that support batched compact scoring always satisfy the single-row `compact_row`
+/// contract (for 1-token continuations, 1-token batch tails, or VRAM-constrained fallbacks).
+#[cfg(feature = "native-cuda")]
+pub(crate) fn compact_row_from_logits(
+    logits: &[f32],
+    vocab: usize,
+    sampler_vocab: usize,
+    selected: u32,
+) -> Result<CompactRow, EngError> {
+    check_compact_vocab(vocab, sampler_vocab)?;
+    let scored = crate::family::scoring::score_row(0, logits, sampler_vocab, selected, 5)?;
+    Ok(CompactRow {
+        selected_logprob: scored.logprob,
+        entropy: scored.entropy,
+        argmax: scored.argmax,
+        runner_up: scored.runner_up,
+        margin: scored.margin,
+        top: scored.top_logprobs,
+    })
 }
 
 #[cfg(feature = "native-cuda")]
@@ -857,7 +1127,21 @@ pub(crate) trait DeviceStep {
         ))
     }
 
+    /// Single-row compact scoring override for devices without `shortlist_io()` that support
+    /// batched compact scoring. Returning `Ok(None)` leaves state unchanged.
+    #[cfg(feature = "native-cuda")]
+    fn compact_row(
+        &mut self,
+        _token: u32,
+        _selected: u32,
+        _pos: usize,
+        _sampler_vocab: usize,
+    ) -> Result<Option<CompactRow>, EngError> {
+        Ok(None)
+    }
+
     /// Maximum batch size supported by [`Self::compact_rows_batch`].
+    #[cfg(feature = "native-cuda")]
     fn compact_batch_size(&self) -> usize {
         1
     }
@@ -1331,6 +1615,10 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
         Ok(row)
     }
     fn supports_compact_scoring(&self) -> bool {
+        #[cfg(feature = "native-cuda")]
+        if self.device.compact_batch_size() > 1 {
+            return true;
+        }
         self.device.shortlist_io().is_some()
     }
 
@@ -1343,7 +1631,19 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
     ) -> Result<Option<CompactRow>, EngError> {
         self.begin();
         let Some(vocab) = self.device.shortlist_io().map(|io| io.vocab) else {
-            return Ok(None);
+            let row = self
+                .device
+                .compact_row(token, selected, self.pos, sampler_vocab);
+            if row.is_err() {
+                let _ = self.device.after_decode_sync();
+            }
+            let Some(score) = self.checked(row)? else {
+                return Ok(None);
+            };
+            self.pos += 1;
+            let post = self.device.after_decode_sync();
+            self.checked(post)?;
+            return Ok(Some(score));
         };
         if !(2..=vocab).contains(&sampler_vocab) {
             return Err(EngError::BadRequest(format!(
@@ -1397,14 +1697,15 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
             return Ok(Some(Vec::new()));
         }
         self.begin();
-        let Some(vocab) = self.device.shortlist_io().map(|io| io.vocab) else {
+        if let Some(vocab) = self.device.shortlist_io().map(|io| io.vocab) {
+            check_compact_vocab(vocab, sampler_vocab)?;
+            if inputs.len() == 1 {
+                return self
+                    .compact_row(inputs[0], selected[0], sampler_vocab)
+                    .map(|row| row.map(|entry| vec![entry]));
+            }
+        } else if inputs.len() == 1 || self.device.compact_batch_size() <= 1 {
             return Ok(None);
-        };
-        check_compact_vocab(vocab, sampler_vocab)?;
-        if inputs.len() == 1 {
-            return self
-                .compact_row(inputs[0], selected[0], sampler_vocab)
-                .map(|row| row.map(|entry| vec![entry]));
         }
         let batch = self
             .device

@@ -290,5 +290,213 @@ impl PlaneGemm {
     }
 }
 
+/// Caller-supplied toggles for [`project_prompt`] routing between Tensor Core [`PlaneGemm`] and
+/// exact multirow GEMV kernels.
+#[derive(Clone, Copy)]
+pub(crate) struct PromptProjectPolicy {
+    pub(crate) tensor_core: bool,
+    pub(crate) q8_row_reuse: bool,
+    pub(crate) q6_row_reuse: bool,
+    pub(crate) q8_output_exact4: bool,
+    pub(crate) report: bool,
+    pub(crate) label: &'static str,
+}
+
+/// Where [`project_prompt`] sends calls not taken by [`PlaneGemm`].
+#[derive(Clone, Copy)]
+pub(crate) enum PromptExact<'s> {
+    Reuse(&'s str),
+    Plain,
+    Output,
+}
+
+/// Queues multirow prompt projections, grouping calls that read the same input plane into shared
+/// [`PlaneGemm`] launches when `policy.tensor_core` is set and routing remaining calls through
+/// `exact`.
+pub(crate) fn project_prompt(
+    context: &CudaContext,
+    stream: &DeviceStream,
+    gemm: &std::cell::RefCell<PlaneGemm>,
+    calls: &[crate::kernels::cuda::resident::dense_gemv::DenseGemvCall<'_>],
+    exact: PromptExact<'_>,
+    policy: PromptProjectPolicy,
+) -> Result<(), EngError> {
+    use crate::kernels::cuda::resident::dense_gemv::DenseDtype;
+    let mut rest = Vec::with_capacity(calls.len());
+    let mut planes: Vec<DeviceRange<'_>> = Vec::new();
+    let mut gemms: Vec<(usize, Vec<PlaneProjection<'_>>)> = Vec::new();
+    for call in calls {
+        let shape = call.shape;
+        let weight = match call.dtype {
+            DenseDtype::PackedGguf(ty) if policy.tensor_core && shape.m > 8 => PlaneGemm::weight(
+                call.w,
+                ty,
+                [shape.rows, shape.cols],
+                (shape.m, &call.x, shape.ld_x),
+                shape.ld_y,
+            ),
+            _ => None,
+        };
+        let Some(weight) = weight else {
+            rest.push(*call);
+            continue;
+        };
+        let same = |held: &DeviceRange<'_>| {
+            std::ptr::eq(held.buffer(), call.x.buffer()) && held.offset() == call.x.offset()
+        };
+        let plane = planes.iter().position(same).unwrap_or_else(|| {
+            planes.push(call.x);
+            planes.len() - 1
+        });
+        let projection = PlaneProjection {
+            weight,
+            plane,
+            x: call.x,
+            y: call.y,
+            ld_x: shape.ld_x,
+            ld_y: shape.ld_y,
+        };
+        match gemms.iter_mut().find(|(m, _)| *m == shape.m) {
+            Some((_, group)) => group.push(projection),
+            None => gemms.push((shape.m, vec![projection])),
+        }
+    }
+    for (m, group) in &gemms {
+        gemm.borrow_mut().project(context, stream, group, *m)?;
+    }
+    if !gemms.is_empty() {
+        static USED: std::sync::Once = std::sync::Once::new();
+        USED.call_once(|| eprintln!("{} CUDA used tensor-core prompt projections", policy.label));
+    }
+    if rest.is_empty() {
+        return Ok(());
+    }
+    match exact {
+        PromptExact::Reuse(stage) => project_group(context, stream, &rest, stage, policy),
+        PromptExact::Plain => context.dense_gemv_group(stream, &rest),
+        PromptExact::Output => rest
+            .into_iter()
+            .try_for_each(|call| project_output(context, stream, call, policy)),
+    }
+}
+
+fn project_group(
+    context: &CudaContext,
+    stream: &DeviceStream,
+    calls: &[crate::kernels::cuda::resident::dense_gemv::DenseGemvCall<'_>],
+    stage: &str,
+    policy: PromptProjectPolicy,
+) -> Result<(), EngError> {
+    use crate::kernels::cuda::resident::dense_gemv::AttentionRowReuse;
+    let counts = if policy.q8_row_reuse || policy.q6_row_reuse {
+        context.dense_gemv_group_with_attention_reuse(
+            stream,
+            calls,
+            AttentionRowReuse {
+                q8: policy.q8_row_reuse,
+                q6: policy.q6_row_reuse,
+            },
+        )?
+    } else {
+        context.dense_gemv_group(stream, calls)?;
+        Default::default()
+    };
+    if counts.q6_row_pairs != 0 {
+        static USED: std::sync::Once = std::sync::Once::new();
+        USED.call_once(|| eprintln!("{} CUDA used exact Q6_K attention row pairs", policy.label));
+        if policy.report {
+            eprintln!(
+                "{} CUDA Q6 prefill {stage} rows {} pairs {}",
+                policy.label, calls[0].shape.m, counts.q6_row_pairs
+            );
+        }
+    }
+    if policy.report {
+        report_q8_counts(
+            calls,
+            stage,
+            counts.q8_row_pairs,
+            counts.q8_grouped_visits,
+            policy.label,
+        );
+    }
+    Ok(())
+}
+
+fn project_output(
+    context: &CudaContext,
+    stream: &DeviceStream,
+    call: crate::kernels::cuda::resident::dense_gemv::DenseGemvCall<'_>,
+    policy: PromptProjectPolicy,
+) -> Result<(), EngError> {
+    use crate::kernels::cuda::resident::dense_gemv::DenseDtype;
+    let shape = call.shape;
+    let q8 = call.dtype == DenseDtype::PackedGguf(GgufType::Q80);
+    let width = if policy.q8_row_reuse {
+        context.dense_gemv_with_q8_row_reuse(stream, call, policy.q8_output_exact4)?
+    } else {
+        context.dense_gemv(stream, call)?;
+        0
+    };
+    if width == 4 {
+        static USED: std::sync::Once = std::sync::Once::new();
+        USED.call_once(|| {
+            eprintln!(
+                "{} CUDA used exact four-row Q8 attention output",
+                policy.label
+            )
+        });
+        if policy.report {
+            eprintln!("{} CUDA Q8 output exact4 rows {}", policy.label, shape.m);
+        }
+    } else if policy.report && q8 {
+        emit_q8_report(
+            policy.label,
+            "attention_output",
+            shape.m,
+            1,
+            usize::from(width == 2),
+            0,
+        );
+    }
+    Ok(())
+}
+
+fn report_q8_counts(
+    calls: &[crate::kernels::cuda::resident::dense_gemv::DenseGemvCall<'_>],
+    stage: &str,
+    paired: usize,
+    grouped: usize,
+    label: &str,
+) {
+    use crate::kernels::cuda::resident::dense_gemv::DenseDtype;
+    let mut q8 = calls
+        .iter()
+        .filter(|call| call.dtype == DenseDtype::PackedGguf(GgufType::Q80));
+    if let Some(first) = q8.next() {
+        emit_q8_report(label, stage, first.shape.m, 1 + q8.count(), paired, grouped);
+    }
+}
+
+fn emit_q8_report(
+    label: &str,
+    stage: &str,
+    rows: usize,
+    total: usize,
+    paired: usize,
+    grouped: usize,
+) {
+    let mut record = serde_json::json!({
+        "stage": stage,
+        "rows": rows,
+        "q8_pair_calls": paired,
+        "q8_gemv_calls": total - paired - grouped * 2,
+    });
+    if grouped != 0 {
+        record["q8_grouped_visit_launches"] = grouped.into();
+    }
+    eprintln!("{label} CUDA Q8 prefill {record}");
+}
+
 #[cfg(test)]
 mod tests;

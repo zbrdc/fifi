@@ -92,6 +92,100 @@ impl CudaContext {
         self.matvec_native_inner(stream, weight, x_q8, y, ncols, true)
     }
 
+    /// Column-invariant quantized matvec over any [`NativeBlocks`] owner (for example a borrowed
+    /// resident dense projection weight).
+    pub(crate) fn matvec_blocks_invariant<W: crate::kernels::cuda::NativeBlocks + ?Sized>(
+        &self,
+        stream: &DeviceStream,
+        weight: &W,
+        x_q8: DeviceRange<'_>,
+        y: DeviceRange<'_>,
+        ncols: usize,
+    ) -> Result<(), EngError> {
+        let (quant, k, rows) = (weight.quant(), weight.k(), weight.n_rows());
+        let w_bytes = quant
+            .weight_bytes(rows, k)
+            .ok_or_else(|| overflow("native block weight"))?;
+        let w = weight.buffer().range(weight.offset(), w_bytes)?;
+        let mut launched = false;
+        self.matvec_range_inner(
+            stream,
+            quant,
+            (k, rows),
+            w,
+            x_q8,
+            y,
+            ncols,
+            true,
+            &mut launched,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matvec_range_inner(
+        &self,
+        stream: &DeviceStream,
+        quant: crate::kernels::cuda::resident::matvec_q::QuantType,
+        (k, rows): (usize, usize),
+        w: DeviceRange<'_>,
+        x_q8: DeviceRange<'_>,
+        y: DeviceRange<'_>,
+        ncols: usize,
+        invariant: bool,
+        launched_any: &mut bool,
+    ) -> Result<(), EngError> {
+        use crate::kernels::cuda::resident::matvec_q::QuantType;
+        let row_bytes = q8_1_bytes(k, 1).ok_or_else(|| overflow("a q8_1 row"))?;
+        if ncols == 0 {
+            return Ok(());
+        }
+        // Validate the caller's complete ranges before splitting; rebuilding a chunk from
+        // its backing buffer must not enlarge the caller's authorized subrange.
+        let x_bytes = row_bytes
+            .checked_mul(ncols)
+            .ok_or_else(|| overflow("q8_1 activations"))?;
+        let y_bytes = rows
+            .checked_mul(F32)
+            .and_then(|n| n.checked_mul(ncols))
+            .ok_or_else(|| overflow("output"))?;
+        require_fit("x_q8", &x_q8, x_bytes, 4)?;
+        require_fit("y", &y, y_bytes, 4)?;
+        let output = Claim::of("y", &y, y_bytes);
+        require_apart(&output, &Claim::of("x_q8", &x_q8, x_bytes))?;
+        require_apart(&output, &Claim::of("w", &w, w.bytes()))?;
+        let chunk = if invariant
+            && matches!(
+                quant,
+                QuantType::Q4K | QuantType::Q50 | QuantType::Q6K | QuantType::Q80
+            ) {
+            16
+        } else {
+            MATVEC_COLUMNS
+        };
+        for first in (0..ncols).step_by(chunk) {
+            let n = chunk.min(ncols - first);
+            let call = MatvecCall {
+                ty: quant,
+                w,
+                x_q8: x_q8
+                    .buffer()
+                    .range(x_q8.offset() + first * row_bytes, n * row_bytes)?,
+                y: y.buffer()
+                    .range(y.offset() + first * rows * F32, n * rows * F32)?,
+                k,
+                rows,
+                ncols: n,
+            };
+            if invariant {
+                self.matvec_q_invariant(stream, call)?;
+            } else {
+                self.matvec_q(stream, call)?;
+            }
+            *launched_any = true;
+        }
+        Ok(())
+    }
+
     fn matvec_native_inner(
         &self,
         stream: &DeviceStream,
@@ -101,9 +195,7 @@ impl CudaContext {
         ncols: usize,
         invariant: bool,
     ) -> Result<(), EngError> {
-        use crate::kernels::cuda::resident::matvec_q::QuantType;
         let (k, rows) = (weight.k(), weight.n_rows());
-        let row_bytes = q8_1_bytes(k, 1).ok_or_else(|| overflow("a q8_1 row"))?;
         if ncols == 0 {
             return Ok(());
         }
@@ -111,51 +203,17 @@ impl CudaContext {
         let mut launched_any = false;
         let run_res = (|| -> Result<(), EngError> {
             let w = weight.active_range(w_lease.as_ref())?;
-            // Validate the caller's complete ranges before splitting; rebuilding a chunk from
-            // its backing buffer must not enlarge the caller's authorized subrange.
-            let x_bytes = row_bytes
-                .checked_mul(ncols)
-                .ok_or_else(|| overflow("q8_1 activations"))?;
-            let y_bytes = rows
-                .checked_mul(F32)
-                .and_then(|n| n.checked_mul(ncols))
-                .ok_or_else(|| overflow("output"))?;
-            require_fit("x_q8", &x_q8, x_bytes, 4)?;
-            require_fit("y", &y, y_bytes, 4)?;
-            let output = Claim::of("y", &y, y_bytes);
-            require_apart(&output, &Claim::of("x_q8", &x_q8, x_bytes))?;
-            require_apart(&output, &Claim::of("w", &w, w.bytes()))?;
-            let chunk = if invariant
-                && matches!(
-                    weight.quant(),
-                    QuantType::Q4K | QuantType::Q50 | QuantType::Q6K | QuantType::Q80
-                ) {
-                16
-            } else {
-                MATVEC_COLUMNS
-            };
-            for first in (0..ncols).step_by(chunk) {
-                let n = chunk.min(ncols - first);
-                let call = MatvecCall {
-                    ty: weight.quant(),
-                    w,
-                    x_q8: x_q8
-                        .buffer()
-                        .range(x_q8.offset() + first * row_bytes, n * row_bytes)?,
-                    y: y.buffer()
-                        .range(y.offset() + first * rows * F32, n * rows * F32)?,
-                    k,
-                    rows,
-                    ncols: n,
-                };
-                if invariant {
-                    self.matvec_q_invariant(stream, call)?;
-                } else {
-                    self.matvec_q(stream, call)?;
-                }
-                launched_any = true;
-            }
-            Ok(())
+            self.matvec_range_inner(
+                stream,
+                weight.quant(),
+                (k, rows),
+                w,
+                x_q8,
+                y,
+                ncols,
+                invariant,
+                &mut launched_any,
+            )
         })();
         let fence_res = if launched_any {
             weight.finish_vmm_lease(self, stream, w_lease)

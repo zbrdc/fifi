@@ -3240,6 +3240,14 @@ impl GgufCuda {
             })
     }
 
+    pub(in crate::family::inkling2) fn resident_head_raw(
+        &self,
+    ) -> Option<(&DeviceBuffer, DenseDtype, [usize; 2])> {
+        self.dense
+            .get(crate::family::inkling2::OUTPUT_HEAD)
+            .map(|(w, d)| (&w.codes, *d, w.shape))
+    }
+
     pub(in crate::family::inkling2) fn enqueue_resident_head(
         &self,
         stream: &crate::kernels::cuda::DeviceStream,

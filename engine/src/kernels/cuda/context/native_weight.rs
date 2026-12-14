@@ -748,6 +748,45 @@ pub(crate) trait NativeBlocks {
     fn offset(&self) -> usize {
         0
     }
+    /// Column-invariant quantized matvec over this weight's native blocks.
+    fn matvec_invariant(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        x_q8: DeviceRange<'_>,
+        y: DeviceRange<'_>,
+        ncols: usize,
+    ) -> Result<(), EngError> {
+        ctx.matvec_blocks_invariant(stream, self, x_q8, y, ncols)
+    }
+}
+
+impl<W: NativeBlocks + ?Sized> NativeBlocks for &W {
+    fn quant(&self) -> QuantType {
+        (**self).quant()
+    }
+    fn k(&self) -> usize {
+        (**self).k()
+    }
+    fn n_rows(&self) -> usize {
+        (**self).n_rows()
+    }
+    fn buffer(&self) -> &DeviceBuffer {
+        (**self).buffer()
+    }
+    fn offset(&self) -> usize {
+        (**self).offset()
+    }
+    fn matvec_invariant(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        x_q8: DeviceRange<'_>,
+        y: DeviceRange<'_>,
+        ncols: usize,
+    ) -> Result<(), EngError> {
+        (**self).matvec_invariant(ctx, stream, x_q8, y, ncols)
+    }
 }
 
 impl NativeBlocks for NativeWeight {
@@ -762,6 +801,16 @@ impl NativeBlocks for NativeWeight {
     }
     fn buffer(&self) -> &DeviceBuffer {
         &self.buffer
+    }
+    fn matvec_invariant(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        x_q8: DeviceRange<'_>,
+        y: DeviceRange<'_>,
+        ncols: usize,
+    ) -> Result<(), EngError> {
+        ctx.matvec_native_invariant(stream, self, x_q8, y, ncols)
     }
 }
 

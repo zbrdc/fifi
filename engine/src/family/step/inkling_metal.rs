@@ -3008,29 +3008,6 @@ pub(crate) fn map_relative_kv_format(
     }
 }
 
-/// Emits one structured `inkling_metal_prefix_io` timing event when prefix restore timing is active.
-pub(crate) fn emit_native_prefix_io_log(
-    op: &str,
-    rows: usize,
-    packed_bytes: u64,
-    io_field: &str,
-    io_us: u64,
-    t_all: Option<std::time::Instant>,
-) {
-    if let Some(t0) = t_all {
-        eprintln!(
-            "inkling_metal_prefix_io {}",
-            serde_json::json!({
-                "op": op,
-                "rows": rows,
-                "packed_bytes": packed_bytes,
-                io_field: io_us,
-                "total_us": t0.elapsed().as_micros() as u64,
-            })
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

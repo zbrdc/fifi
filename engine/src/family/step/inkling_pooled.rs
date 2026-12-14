@@ -237,6 +237,40 @@ mod cuda {
             <CpuForward as TokenStepper>::logits(&mut self.forward, token)
         }
 
+        fn compact_row(
+            &mut self,
+            token: u32,
+            selected: u32,
+            _pos: usize,
+            sampler_vocab: usize,
+        ) -> Result<Option<crate::family::scoring::CompactRow>, EngError> {
+            <CpuForward as TokenStepper>::compact_row(
+                &mut self.forward,
+                token,
+                selected,
+                sampler_vocab,
+            )
+        }
+
+        fn compact_batch_size(&self) -> usize {
+            <CpuForward as TokenStepper>::compact_batch_size(&self.forward)
+        }
+
+        fn compact_rows_batch(
+            &mut self,
+            inputs: &[u32],
+            selected: &[u32],
+            _pos: usize,
+            sampler_vocab: usize,
+        ) -> Result<Option<Vec<crate::family::scoring::CompactRow>>, EngError> {
+            <CpuForward as TokenStepper>::compact_rows_batch(
+                &mut self.forward,
+                inputs,
+                selected,
+                sampler_vocab,
+            )
+        }
+
         fn takes_tokens(&self) -> bool {
             true
         }
@@ -751,6 +785,43 @@ pub(crate) use cuda::{
     InklingPooledStep, arm_honeycomb_park, open_inkling_pooled_executor,
     open_inkling_pooled_executor_with_ledger, restore_mixed_anchor, save_mixed_anchor,
 };
+
+/// Formats Inkling prefix save/restore I/O timing records with identical JSON telemetry across
+/// host, CUDA, and Metal paths.
+pub(crate) fn emit_prefix_io_log(
+    native: bool,
+    op: &str,
+    (rows, packed_bytes): (usize, u64),
+    io: (&str, Option<std::time::Instant>),
+    extra: Option<(&str, u64)>,
+    t_all: Option<std::time::Instant>,
+) {
+    let Some(t0) = t_all else {
+        return;
+    };
+    let io_us = io.1.map_or(0, |t| t.elapsed().as_micros() as u64);
+    let tag = if native
+        && !cfg!(all(
+            feature = "native-metal",
+            target_os = "macos",
+            target_arch = "aarch64"
+        )) {
+        "inkling_native_prefix_io"
+    } else {
+        "inkling_metal_prefix_io"
+    };
+    let mut rec = serde_json::json!({
+        "op": op,
+        "rows": rows,
+        "packed_bytes": packed_bytes,
+        io.0: io_us,
+        "total_us": t0.elapsed().as_micros() as u64,
+    });
+    if let (Some((k, v)), Some(obj)) = (extra, rec.as_object_mut()) {
+        obj.insert(k.to_owned(), serde_json::json!(v));
+    }
+    eprintln!("{tag} {rec}");
+}
 
 #[cfg(test)]
 mod tests {

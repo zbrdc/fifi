@@ -546,7 +546,7 @@ pub(crate) fn dense_takes(ty: QuantType) -> bool {
 }
 
 /// Whether the Ampere INT8 Tensor Core dense GEMM serves `weight` on `ctx`.
-pub(crate) fn dense_gemm_q_serves(ctx: &CudaContext, weight: &NativeWeight) -> bool {
+pub(crate) fn dense_gemm_q_serves<W: NativeBlocks + ?Sized>(ctx: &CudaContext, weight: &W) -> bool {
     if !ctx.is_ampere().unwrap_or(false) {
         return false;
     }
@@ -560,13 +560,17 @@ pub(crate) fn dense_gemm_q_serves(ctx: &CudaContext, weight: &NativeWeight) -> b
     if !ty.prefill_k_valid(ctx, k) {
         return false;
     }
-    ty.weight_bytes(weight.n_rows(), k)
-        .is_some_and(|need| weight.buffer().bytes() >= need)
+    ty.weight_bytes(weight.n_rows(), k).is_some_and(|need| {
+        weight
+            .offset()
+            .checked_add(need)
+            .is_some_and(|end| weight.buffer().bytes() >= end)
+    })
 }
 
 /// Whether `weight` is served by batched dense prefill (`gemm_q` on Ampere+ with `k % 256 == 0`,
 /// or `gemm_dq` otherwise for supported GGUF types).
-pub(crate) fn dense_serves(ctx: &CudaContext, weight: &NativeWeight) -> bool {
+pub(crate) fn dense_serves<W: NativeBlocks + ?Sized>(ctx: &CudaContext, weight: &W) -> bool {
     if dense_gemm_q_serves(ctx, weight) {
         return true;
     }
@@ -574,9 +578,12 @@ pub(crate) fn dense_serves(ctx: &CudaContext, weight: &NativeWeight) -> bool {
     let unit = quant.block_size().max(64);
     k > 0
         && k.is_multiple_of(unit)
-        && quant
-            .weight_bytes(weight.n_rows(), k)
-            .is_some_and(|need| weight.buffer().bytes() >= need)
+        && quant.weight_bytes(weight.n_rows(), k).is_some_and(|need| {
+            weight
+                .offset()
+                .checked_add(need)
+                .is_some_and(|end| weight.buffer().bytes() >= end)
+        })
 }
 
 /// Arguments for [`CudaContext::gemm_q_dense_native`], over a [`NativeBlocks`] weight with an

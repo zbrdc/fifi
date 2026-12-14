@@ -240,6 +240,32 @@ impl CpuForward {
         .map_err(|_| EngError::MemoryPlan("Inkling prefill workspace size overflows".into()))
     }
 
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(in crate::family::inkling2) fn score_grouped_batch(
+        &mut self,
+        tokens: &[u32],
+        selected: &[u32],
+        sampler_vocab: usize,
+    ) -> Result<Option<Vec<crate::family::scoring::CompactRow>>, EngError> {
+        if tokens.len() != selected.len() {
+            return Err(bad("Inkling score batch inputs and selected length differ"));
+        }
+        crate::family::step::stepper::check_compact_vocab(
+            self.spec.unpadded_vocab_size as usize,
+            sampler_vocab,
+        )?;
+        if tokens.len() < 2 || self.draft_window_enabled() || !self.taps.is_empty() {
+            return Ok(None);
+        }
+        let mut req = walk::UnifiedScoreReq {
+            selected,
+            sampler_vocab,
+            out: None,
+        };
+        let ran = self.run_grouped_commit(tokens, Some(&mut req))?;
+        Ok(ran.then_some(req.out).flatten())
+    }
+
     pub(in crate::family::inkling2) fn prefill_grouped(
         &mut self,
         tokens: &[u32],
@@ -247,6 +273,20 @@ impl CpuForward {
         if self.draft_window_enabled() && !self.grouped_draft_prefill {
             return Err(bad("Inkling speculation requires token-major prefill"));
         }
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        let _ = self.run_grouped_commit(tokens, None)?;
+        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+        let _ = self.run_grouped_commit(tokens)?;
+        Ok(())
+    }
+
+    fn run_grouped_commit(
+        &mut self,
+        tokens: &[u32],
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))] score: Option<
+            &mut walk::UnifiedScoreReq<'_>,
+        >,
+    ) -> Result<bool, EngError> {
         if self.failed {
             return Err(bad(
                 "a previous Inkling forward invalidated the sequence state",
@@ -277,13 +317,27 @@ impl CpuForward {
             ));
         }
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        let scoring = score.is_some();
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if scoring && !matches!(self.weights, Weights::Gguf(_)) {
+            return Ok(false);
+        }
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         self.prepare_prefill_residency(tokens.len())?;
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         let prefill_t0 = std::time::Instant::now();
         self.window = None;
         self.failed = true;
         let mut state = std::mem::take(&mut self.state);
-        let rows = self.run_grouped_rows(&mut state, tokens, false)?;
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        let (rows, ran) = self.run_grouped_rows(&mut state, tokens, false, score)?;
+        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+        let (rows, ran) = self.run_grouped_rows(&mut state, tokens, false)?;
+        if !ran {
+            self.state = state;
+            self.failed = false;
+            return Ok(false);
+        }
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         if let super::Weights::Gguf(w) = &self.weights {
             w.observe_phase_throughput(
@@ -306,7 +360,7 @@ impl CpuForward {
         self.state = state;
         self.position += tokens.len();
         self.failed = false;
-        Ok(())
+        Ok(ran)
     }
 
     pub(super) fn grouped_verify_rows(
@@ -314,8 +368,11 @@ impl CpuForward {
         state: &mut [VisitState],
         tokens: &[u32],
     ) -> Result<Vec<PendingRow>, EngError> {
-        self.run_grouped_rows(state, tokens, true)?
-            .into_iter()
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        let rows = self.run_grouped_rows(state, tokens, true, None)?.0;
+        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+        let rows = self.run_grouped_rows(state, tokens, true)?.0;
+        rows.into_iter()
             .map(|row| {
                 let journal = row.journal.expect("grouped verify row has a journal");
                 let forward = self.finish_row(&row.stream, row.taps, true)?;
@@ -351,7 +408,10 @@ impl CpuForward {
         state: &mut [VisitState],
         tokens: &[u32],
         verify: bool,
-    ) -> Result<Vec<PromptRow<'_>>, EngError> {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))] score: Option<
+            &mut walk::UnifiedScoreReq<'_>,
+        >,
+    ) -> Result<(Vec<PromptRow<'_>>, bool), EngError> {
         let Weights::Gguf(weights) = &self.weights else {
             return Err(bad("grouped execution needs CUDA GGUF weights"));
         };
@@ -379,34 +439,42 @@ impl CpuForward {
         let mut resident_mlp = (!verify && !self.draft_window_enabled() && resident_mlp::enabled())
             .then(resident_mlp::Workspace::default);
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        if !verify && Switch::PrefillUnifiedWalk.on() {
-            if let Some(mlp) = resident_mlp.as_mut()
-                && walk::run_unified_chunk(
-                    &mut pooled.unified,
-                    self,
-                    weights,
-                    state,
-                    tokens,
-                    mlp,
-                    #[cfg(test)]
-                    None,
-                )?
-            {
-                let retain_ok = pool_enabled
-                    && weights
-                        .resident_attention()
-                        .and_then(|(context, _)| context.memory_info().ok())
-                        .is_some_and(|info| info.free as u64 >= PREFILL_POOL_CHUNK_FREE_FLOOR);
-                if retain_ok {
-                    let mut pool = self.prefill_pool.borrow_mut();
-                    pool.unified = pooled.unified;
-                    pool.resident_mlp = resident_mlp.and_then(resident_mlp::Workspace::into_pooled);
-                    pool.idle_checked = false;
+        {
+            let scoring = score.is_some();
+            if !verify && Switch::PrefillUnifiedWalk.on() {
+                if let Some(mlp) = resident_mlp.as_mut()
+                    && walk::run_unified_chunk(
+                        &mut pooled.unified,
+                        self,
+                        weights,
+                        state,
+                        tokens,
+                        mlp,
+                        score,
+                        #[cfg(test)]
+                        None,
+                    )?
+                {
+                    let retain_ok = pool_enabled
+                        && weights
+                            .resident_attention()
+                            .and_then(|(context, _)| context.memory_info().ok())
+                            .is_some_and(|info| info.free as u64 >= PREFILL_POOL_CHUNK_FREE_FLOOR);
+                    if retain_ok {
+                        let mut pool = self.prefill_pool.borrow_mut();
+                        pool.unified = pooled.unified;
+                        pool.resident_mlp =
+                            resident_mlp.and_then(resident_mlp::Workspace::into_pooled);
+                        pool.idle_checked = false;
+                    }
+                    return Ok((Vec::new(), true));
                 }
-                return Ok(Vec::new());
+                // Drop any unused UnifiedPrefill before falling back to host prompt_visit.
+                pooled.unified = None;
             }
-            // Drop any unused UnifiedPrefill before falling back to host prompt_visit.
-            pooled.unified = None;
+            if scoring {
+                return Ok((Vec::new(), false));
+            }
         }
         let mut rows = self.embed_prompt_rows(tokens, verify)?;
         for visit in &self.visits {
@@ -454,7 +522,7 @@ impl CpuForward {
         if !verify && self.taps.is_empty() {
             rows.clear();
         }
-        Ok(rows)
+        Ok((rows, true))
     }
 
     /// Releases any retained CUDA prefill workspaces unconditionally.
