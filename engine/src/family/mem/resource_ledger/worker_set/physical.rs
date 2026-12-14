@@ -356,6 +356,11 @@ fn shard_tensors(i: usize) -> Vec<crate::kernels::cuda::ArenaTensor> {
     ]
 }
 
+fn session_yarn() -> crate::family::yarn_policy::YarnPolicy {
+    crate::family::yarn_policy::YarnPolicy::yarn("fixture", 64, 10_000., 2., 4096, 32., 1., 1.)
+        .unwrap()
+}
+
 fn startup_child(input: &mut impl Iterator<Item = std::io::Result<String>>) {
     use crate::family::project::cuda::CudaWeight;
     use crate::kernels::cuda::{
@@ -651,6 +656,15 @@ fn check_loads(
         context.ensure_usable().unwrap();
     }
     settled();
+    let yarn = session_yarn();
+    assert!(
+        matches!(
+            crate::family::yarn_policy::upload_opt_inv_freq(&ctx[1], Some(&yarn)),
+            Err(EngError::MemoryPlan(_))
+        ),
+        "standalone YaRN upload bypassed the worker set"
+    );
+    assert_eq!(allocations(), before);
     let pair = || grant_group(ctx, 0);
     for i in [1, 0] {
         let pressure = reserve(i, DiscreteDevice, budget[i] - PAIR_BYTES[i] + 1);
