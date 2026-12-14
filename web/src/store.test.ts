@@ -310,6 +310,36 @@ test("a browser that refuses session storage keeps the key in memory for the pag
   }
 });
 
+test("a slot that cannot be read back after the write leaves the save unconfirmed", () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  const session = new Map<string, string>();
+  Object.defineProperty(globalThis, "sessionStorage", {
+    configurable: true,
+    value: {
+      getItem: (name: string) => {
+        if (name === "fifi.api-key") throw new Error("read-back refused");
+        return session.get(name) ?? null;
+      },
+      setItem: (name: string, value: string) => {
+        session.set(name, value);
+      },
+      removeItem: (name: string) => {
+        session.delete(name);
+      },
+    },
+  });
+  try {
+    // The write took, and the page cannot know that: it is told that the save is not
+    // confirmed, which is all a caller may say of it.
+    strictEqual(saveApiKey("sk-3"), false);
+    strictEqual(loadApiKey(), "sk-3");
+    strictEqual(session.get("fifi.api-key"), "sk-3");
+  } finally {
+    if (original) Object.defineProperty(globalThis, "sessionStorage", original);
+    else Reflect.deleteProperty(globalThis, "sessionStorage");
+  }
+});
+
 test("recordTrace coerces strictly: only true is true", () => {
   strictEqual(coerceSettings({ drawer: { ...baseDrawer, recordTrace: true } }).drawer.recordTrace, true);
   strictEqual(coerceSettings({ drawer: { ...baseDrawer, recordTrace: undefined } }).drawer.recordTrace, false);

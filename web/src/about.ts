@@ -149,17 +149,18 @@ export class AboutView {
     const removedText = (removed: boolean): string =>
       removed
         ? "Key removed."
-        : "Key removed from this page, but this browser would not remove the copy it keeps for the tab. Close the tab to be sure it is gone.";
+        : "Key removed from this page. Whether this browser has removed the copy it keeps for the tab could not be confirmed: close the tab to be sure it is gone.";
     save.addEventListener("click", () => {
       const key = input.value.trim();
       const kept = saveApiKey(key);
       reason.hidden = false;
-      // An empty field is a removal, not a key.
+      // An empty field is a removal, not a key. `kept` is false when the write did not take
+      // and when the slot could not be read back: say what is known, and what is not.
       reason.textContent = key === ""
         ? removedText(kept)
         : kept
           ? "Key set for this tab. Reloading the tab keeps it."
-          : "Key set for this page only: this browser would not keep it for the tab, and a key it already keeps may come back on reload.";
+          : "Key set for this page. Whether this browser keeps it for the tab could not be confirmed: it may not keep it, and a key it already keeps may come back on reload.";
     });
     const forget = document.createElement("button");
     forget.className = "btn";

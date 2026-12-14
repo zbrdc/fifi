@@ -3,7 +3,7 @@
  * live telemetry, inline authentication, the model picker, and the chat list.
  */
 
-import { createWebSession, deleteWebSession, listRecentRequests, type Model, type RecentRequest } from "./api";
+import { ApiError, createWebSession, deleteWebSession, listRecentRequests, type Model, type RecentRequest } from "./api";
 import { AboutView, applyTheme } from "./about";
 import { ChatView } from "./chat";
 import { Inspector } from "./inspector";
@@ -519,19 +519,26 @@ function main(): void {
         kept = saveApiKey(key);
         webSessionActive = false;
       }
-    } catch {
-      authReason.textContent = "The server rejected the API key. Check the key and try again.";
+    } catch (err) {
+      // Only a refusal is a rejection: a server that could not be asked says nothing about
+      // the key.
+      authReason.textContent =
+        err instanceof ApiError && err.status === 401
+          ? "The server rejected the API key. Check the key and try again."
+          : "The server could not be asked about this key, so the page cannot say whether it works. Try again.";
       authInput.focus();
       return;
     }
     authInput.value = "";
     syncAuthControls();
     if (kept) closeAuthBar();
-    // The bar stays open to say what the browser did with the key.
+    // The bar stays open to say what is known about the key, and what is not. `kept` is false
+    // when the browser refused the write and when the slot could not be read back; and a
+    // server that does not exchange keys for a session has not tried the key.
     else if (webSessionActive) {
-      openAuthBar("The session is set, but this browser would not remove the API key it keeps for this tab. That key may come back on reload and be sent with requests. Close the tab to be sure it is gone.", false);
+      openAuthBar("The session is set, but this browser could not be confirmed to have removed the API key it keeps for this tab. That key may come back on reload and be sent with requests. Close the tab to be sure it is gone.", false);
     } else {
-      openAuthBar("The key works, but this browser would not replace the key it keeps for this tab, so a reload would use the earlier key. Close the tab and set the key again to be sure.", false);
+      openAuthBar("The server did not exchange this key for a session, so the page cannot say yet whether the key works. The key is set for this page; whether this browser keeps it for the tab could not be confirmed, and a key the browser already keeps may come back on reload. Close the tab and set the key again to be sure.", false);
     }
     // A key the server has just accepted is the one thing that can fix a
     // metrics poll, or the request board, stopped by a refused key.

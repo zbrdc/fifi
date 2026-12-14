@@ -202,10 +202,13 @@ export function loadApiKey(): string {
 }
 
 /** Sets the key for this page and, where the browser allows it, for the tab's
- *  session. Returns whether the session storage now holds what was asked: a
- *  write that did not take would leave the wrong key for the next reload, so
- *  the slot is read back before the save is called done. A caller that hears
- *  `false` has to say so; the key is in memory for this page either way. */
+ *  session. Returns whether the session storage is confirmed to hold what was
+ *  asked: a write that did not take would leave the wrong key for the next
+ *  reload, so the slot is read back before the save is called done. `false`
+ *  is a storage that is refused, a write that did not take, and a slot that
+ *  could not be read back after the write — in which last case the slot may
+ *  hold the key. A caller that hears `false` has to say that much and no
+ *  more; the key is in memory for this page either way. */
 const keyListeners = new Set<(key: string) => void>();
 
 /** Called whenever the key changes, from wherever it was changed, so that a

@@ -222,6 +222,9 @@ const takeParkedSweep = async (label) => {
 // While holdSession is set, the key form's exchange is parked until the test answers it.
 let holdSession = false;
 let heldSession = null;
+// While sessionUnsupported is set, the key form's exchange is answered with 404: the server
+// does not exchange keys for a session.
+let sessionUnsupported = false;
 // Requests the page cancelled, by network id (Fetch's networkId and Network's requestId).
 const cancelled = new Set();
 let requestsRefuse = false;
@@ -642,7 +645,8 @@ try {
           respond(200, "application/json", JSON.stringify({ requests: [...rows, ...(newerRows ? NEWER_ROWS : []), ...(newerRows2 ? NEWER_ROWS_2 : [])], active }), marks);
         }
       } else if (new URL(request.url).pathname === "/v1/web-session") {
-        if (request.method === "POST" && holdSession && heldSession === null) heldSession = respond;
+        if (request.method === "POST" && sessionUnsupported) respond(404, "application/json", JSON.stringify({ error: { message: "not found", code: "not_found" } }));
+        else if (request.method === "POST" && holdSession && heldSession === null) heldSession = respond;
         else respond(204, "application/json", "");
       } else if (new URL(request.url).pathname === "/v1/logs" && holdLogs) {
         // Only Monitor asks for the log, and it asks for it in the same refresh as the rows:
@@ -3382,6 +3386,78 @@ try {
   check("?statusbar=0 hides the status bar although the setting is on", await evaluate(
     "document.querySelector('#status-bar').hidden === true && JSON.parse(localStorage.getItem('fifi-settings')).statusBar === true && document.querySelector('#status-bar-toggle').getAttribute('aria-pressed') === 'false'"
   ));
+  // A key whose keeping the page could not confirm: the page says what it knows, and no
+  // more. The slot is written and cannot be read back, so whether the tab's storage holds
+  // the key is not known to the page; and the server does not exchange keys for a session
+  // (404), so nothing has tried the key.
+  sessionUnsupported = true;
+  await evaluate(`(() => {
+    const original = Storage.prototype.getItem;
+    window.__keyGetItem = original;
+    Storage.prototype.getItem = function (name) {
+      if (window.__keyReadBackFails === true && name === "fifi.api-key") throw new Error("read-back refused");
+      return original.call(this, name);
+    };
+    window.__keyReadBackFails = true;
+    const bar = document.querySelector('#auth-bar');
+    if (bar.hidden) document.querySelector('#auth-trigger').click();
+    const input = document.querySelector('#auth-bar-input');
+    input.value = 'harness-key';
+    bar.requestSubmit();
+    return true;
+  })()`);
+  const unconfirmed = await waitFor(() => evaluate(`(() => {
+    const text = document.querySelector('#auth-bar-reason').textContent;
+    return text.includes('cannot say yet whether the key works') ? text : '';
+  })()`), "the auth bar's notice for a key that was not exchanged", 10000).then((text) => text, () => "");
+  check("a key the page could not confirm in storage, on a server that does not exchange keys, is not said to work or to be replaced",
+    unconfirmed !== "" && !unconfirmed.includes("The key works") && !unconfirmed.includes("would use the earlier key") && !unconfirmed.includes("would not replace"), unconfirmed);
+  // The server does exchange it for a session (204): the session is set, and that the
+  // browser removed the key the tab keeps could not be confirmed.
+  sessionUnsupported = false;
+  await evaluate(`(() => {
+    const input = document.querySelector('#auth-bar-input');
+    input.value = 'harness-key';
+    document.querySelector('#auth-bar').requestSubmit();
+    return true;
+  })()`);
+  const sessionNotice = await waitFor(() => evaluate(`(() => {
+    const text = document.querySelector('#auth-bar-reason').textContent;
+    return text.includes('The session is set') ? text : '';
+  })()`), "the auth bar's notice for a session", 10000).then((text) => text, () => "");
+  check("a session set with a key removal that could not be confirmed is said to be set, and that the key may come back",
+    sessionNotice.includes("could not be confirmed to have removed") && !sessionNotice.includes("would not remove") && sessionNotice.includes("may come back"), sessionNotice);
+  // The About panel says the same of its own field: a save that could not be confirmed, and
+  // a removal that could not be confirmed.
+  await evaluate("window.location.hash = '#about'; true");
+  await waitFor(() => evaluate("document.querySelector('#view-about').hidden === false && document.querySelector('#about-api-key') !== null"), "the About panel", 10000);
+  const aboutReasons = JSON.parse(await evaluate(`(() => {
+    const row = document.querySelector('#about-api-key').closest('.key-row');
+    const reason = row.parentElement.querySelector('.notice');
+    const input = document.querySelector('#about-api-key');
+    input.value = 'harness-key';
+    row.querySelector('.btn-primary').click();
+    const set = reason.textContent;
+    const buttons = row.querySelectorAll('button');
+    buttons[buttons.length - 1].click();
+    const removed = reason.textContent;
+    return JSON.stringify({ set, removed });
+  })()`));
+  check("the About panel says that a key it could not confirm in storage is set for this page, and that its removal could not be confirmed",
+    aboutReasons.set.includes("Key set for this page.") && aboutReasons.set.includes("could not be confirmed") && !aboutReasons.set.includes("this page only")
+      && aboutReasons.removed.includes("Key removed from this page.") && aboutReasons.removed.includes("could not be confirmed") && !aboutReasons.removed.includes("would not remove"),
+    JSON.stringify(aboutReasons));
+  // Back to what the page had: the slot is read back again, the bar is closed, and the chat
+  // is shown.
+  await evaluate(`(() => {
+    window.__keyReadBackFails = false;
+    Storage.prototype.getItem = window.__keyGetItem;
+    window.location.hash = '';
+    document.querySelector('#auth-bar-close').click();
+    return true;
+  })()`);
+  await waitFor(() => evaluate("document.querySelector('#view-chat').hidden === false && document.querySelector('#auth-bar').hidden === true"), "the chat view with the auth bar closed", 10000);
+
   // A long reply is rendered block by block while it streams, and no frame adds more than a
   // few elements: every element of every node added to the chat column since the account of
   // the frame before is counted against the frame in which it is read, after that frame's
