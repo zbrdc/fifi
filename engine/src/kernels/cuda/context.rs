@@ -1661,6 +1661,12 @@ impl CudaContext {
         DeviceBuffer::from_raw(&self.lease, raw)
     }
 
+    /// Hold dispatch before taking the ledger lock. Per-device memory queries
+    /// nest this guard rather than waiting for dispatch while the book is locked.
+    pub(crate) fn worker_claim_dispatch() -> Result<impl Drop, EngError> {
+        enter_dispatch()
+    }
+
     pub(super) fn enter(&self) -> Result<DispatchGuard<'static>, EngError> {
         enter_on(self.lease.device())
     }

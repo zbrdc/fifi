@@ -121,14 +121,16 @@ impl WorkspaceShape {
     /// adapter's, so a caller mistake is refused here and never reaches a native
     /// call whose rejection would latch the backend.
     fn validate(&self) -> Result<(), EngError> {
-        let tile_ok = self.n_rows > 0 && self.n_rows.is_multiple_of(TILE_ROWS);
+        let tile_ok = self.n_rows > 0
+            && std::ffi::c_int::try_from(self.n_rows).is_ok()
+            && self.n_rows.is_multiple_of(TILE_ROWS);
         let k_ok = (1..=MAX_DIM).contains(&self.k) && self.k.is_multiple_of(TILE_COLS);
         let tokens_ok = (1..=MAX_DIM).contains(&self.tokens);
         if tile_ok && k_ok && tokens_ok {
             return Ok(());
         }
         Err(EngError::BadRequest(format!(
-            "cuda workspace shape of {} rows, k {} and {} tokens: rows must be a positive multiple of {TILE_ROWS}, k a multiple of {TILE_COLS} up to {MAX_DIM}, tokens 1 to {MAX_DIM}",
+            "cuda workspace shape of {} rows, k {} and {} tokens: rows must be a positive multiple of {TILE_ROWS} fitting a C int, k a multiple of {TILE_COLS} up to {MAX_DIM}, tokens 1 to {MAX_DIM}",
             self.n_rows, self.k, self.tokens
         )))
     }

@@ -383,6 +383,7 @@ impl ResourceLedger {
             }
             keys.push(ctx.physical_device_key());
         }
+        let dispatch = crate::kernels::cuda::CudaContext::worker_claim_dispatch()?;
         let (ledgers, pin) = Self::claim_worker_set(&raw, &keys, host_capacity, |i| {
             let info = contexts[i].memory_info()?;
             Ok(WorkerDevice {
@@ -390,6 +391,7 @@ impl ResourceLedger {
                 free: info.free as u64,
             })
         })?;
+        drop(dispatch);
         let mut cache = SHARED_DEVICE_LEDGERS
             .get_or_init(|| Mutex::new(BTreeMap::new()))
             .lock()
@@ -421,7 +423,6 @@ impl ResourceLedger {
         host_capacity: u64,
         sample: impl FnMut(usize) -> Result<WorkerDevice, EngError>,
     ) -> Result<(Vec<Arc<Self>>, u64), EngError> {
-        let devices = (0..keys.len()).map(sample).collect::<Result<Vec<_>, _>>()?;
         let specs: Vec<WorkerGrantSpec> =
             serde_json::from_str(raw).map_err(|_| refuse("invalid grant array"))?;
         if specs.len() < 2 || specs.len() != keys.len() {
@@ -443,6 +444,8 @@ impl ResourceLedger {
             })
             .collect();
         let lock = bridges[0].lock_exclusive()?;
+        // A credit must not become published backing between sampling and reconciliation.
+        let devices = (0..keys.len()).map(sample).collect::<Result<Vec<_>, _>>()?;
         let snapshot = bridges[0].snapshot_peers_locked(&lock)?;
         let mut floors = Vec::with_capacity(devices.len());
         let mut pinned = 0;
@@ -671,6 +674,7 @@ fn worker_free_floors_are_shared_per_device_and_survive_orphaning() {
     assert!(backed.is_none());
     let backed = credit.take().unwrap().commit();
     assert!(claim(14).is_err());
+    drop(claim(15).unwrap());
     drop(backed);
     assert!(claim(14).is_err());
     let (children, _) = claim(15).unwrap();
