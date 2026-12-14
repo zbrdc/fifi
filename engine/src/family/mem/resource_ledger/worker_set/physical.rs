@@ -334,6 +334,160 @@ fn check_workspace_growth(ctx: &CudaContext, ledger: &Arc<ResourceLedger>) {
     drop((pressure, weight, charged));
 }
 
+const WEIGHTS: u64 = 8 * 144 + (3 * 4 * 2 + 16) * 34;
+const SLOTS: u64 = 2 * 8 * 144;
+const ARENAS: [u64; 2] = [4096, 8192];
+
+fn check_loads(
+    group: &crate::kernels::cuda::peer_ring::PeerTransportGroup,
+    input: &mut impl Iterator<Item = std::io::Result<String>>,
+) {
+    use crate::family::project::cuda::grant_load;
+    use crate::kernels::cuda::{ArenaTensor, CardShard};
+    let ctx = &group.contexts;
+    let ledgers = &group.ledgers;
+    let owner = ledgers
+        .iter()
+        .map(|l| l.register_owner(ResourceOwnerKind::Engine, "load pressure"))
+        .collect::<Vec<_>>();
+    let reserve = |i: usize, domain, bytes| {
+        ledgers[i]
+            .try_reserve(owner[i], domain, ExecutionWorkspace, bytes)
+            .unwrap()
+    };
+    let requests = || [0, 1].map(|i| ctx[i].buffer_requests().allocations);
+    let headroom = || [0, 1].map(|i| ledgers[i].domain_headroom(DiscreteDevice));
+    let budget = headroom();
+    let host = ledgers[0].domain_headroom(HostRam);
+    let pinned = ctx[0].live_owners().pinned;
+    let base = live_device_bytes();
+    let tensors = |i: usize| {
+        vec![
+            ArenaTensor {
+                bytes: ARENAS[i] as usize,
+                first: 0,
+                last: 1,
+            },
+            ArenaTensor {
+                bytes: 128,
+                first: 2,
+                last: 2,
+            },
+        ]
+    };
+    let shards = || CardShard::group(ctx, &group.streams, vec![tensors(0), tensors(1)]);
+    let settled = || {
+        assert_eq!(headroom(), budget);
+        assert_eq!(live_device_bytes(), base);
+        assert_eq!(ctx[0].live_owners().pinned, pinned);
+        assert_eq!(ledgers[0].domain_headroom(HostRam), host);
+        drop(ledgers[0].try_pin_staging(PIN - RING_HOST).unwrap());
+    };
+    for i in [1, 0] {
+        let before = requests();
+        let pressure = reserve(i, DiscreteDevice, budget[i] - ARENAS[i] + 1);
+        assert!(matches!(
+            ctx[i].arena(&tensors(i)),
+            Err(EngError::MemoryPlan(_))
+        ));
+        drop(pressure);
+        let pressure = reserve(i, DiscreteDevice, budget[i] - ARENAS[i] - 3);
+        assert!(matches!(shards(), Err(EngError::MemoryPlan(_))));
+        drop(pressure);
+        let pressure = reserve(i, DiscreteDevice, budget[i] - WEIGHTS + 1);
+        assert!(
+            matches!(grant_load(&ctx[i], 0), Err(EngError::MemoryPlan(msg)) if msg.contains("expert_weights"))
+        );
+        drop(pressure);
+        let pressure = reserve(0, HostRam, host - SLOTS + 1);
+        assert!(
+            matches!(grant_load(&ctx[i], 0), Err(EngError::MemoryPlan(msg)) if msg.contains("upload staging"))
+        );
+        drop(pressure);
+        let pressure = ledgers[0]
+            .try_pin_staging(PIN - RING_HOST - SLOTS + 1)
+            .unwrap();
+        assert!(
+            matches!(grant_load(&ctx[i], 0), Err(EngError::MemoryPlan(msg)) if msg.contains("pin headroom"))
+        );
+        drop(pressure);
+        assert!(
+            matches!(grant_load(&ctx[i], 816), Err(EngError::MemoryPlan(msg)) if msg.contains("device-native"))
+        );
+        assert!(ResourceLedger::adopt_cuda_tier_receipt(&ctx[i], None, None, 0, 0).is_err());
+        assert_eq!(requests(), before);
+        settled();
+        for n in 1..=7 {
+            FAIL_PUBLICATION.set(n);
+            assert!(grant_load(&ctx[i], 0).is_err(), "load publication {n}");
+            assert_eq!(FAIL_PUBLICATION.get(), 0);
+            settled();
+        }
+        let arena = ctx[i].arena(&tensors(i)).unwrap();
+        assert_eq!(headroom()[i], budget[i] - ARENAS[i]);
+        drop(arena);
+        settled();
+    }
+    for n in 1..=4 {
+        FAIL_PUBLICATION.set(n);
+        assert!(shards().is_err(), "shard publication {n}");
+        assert_eq!(FAIL_PUBLICATION.get(), 0);
+        settled();
+    }
+    let cards = shards().unwrap();
+    let mut loads = Vec::new();
+    for (i, shard) in cards.iter().enumerate() {
+        assert_eq!(shard.arena().bytes() as u64, ARENAS[i]);
+        assert_eq!(
+            shard.tensor(0).unwrap().offset(),
+            shard.tensor(1).unwrap().offset()
+        );
+        let mut word = [255; 4];
+        shard
+            .ring_word()
+            .read_at(&group.streams[i], 0, &mut word)
+            .unwrap();
+        assert_eq!(word, [0; 4]);
+        let pressure = reserve(i, DiscreteDevice, headroom()[i] - WEIGHTS);
+        let pin = ledgers[0].try_pin_staging(PIN - RING_HOST - SLOTS).unwrap();
+        let host_pressure = reserve(0, HostRam, host - SLOTS);
+        let loaded = grant_load(&ctx[i], 0).expect("exact device and upload peak");
+        assert_eq!(loaded.physical_device_bytes() as u64, WEIGHTS);
+        assert_eq!(headroom()[i], 0);
+        assert_eq!(ctx[i].live_owners().pinned, pinned);
+        drop((pressure, pin, host_pressure));
+        loads.push(loaded);
+    }
+    println!("LOAD_LIVE");
+    std::io::stdout().flush().unwrap();
+    assert_eq!(input.next().unwrap().unwrap(), "retire");
+    let held = headroom();
+    let live = live_device_bytes();
+    let result = ctx[0].capture(
+        &group.streams[0],
+        CapturePlan {
+            pins: &[],
+            holds: Vec::new(),
+        },
+        || {
+            assert!(matches!(shards(), Err(EngError::BadRequest(_))));
+            assert!(matches!(
+                grant_load(&ctx[1], 0),
+                Err(EngError::BadRequest(_))
+            ));
+            drop((cards, loads));
+            assert_eq!(headroom(), held);
+            assert_eq!(live_device_bytes(), live);
+            Err::<(), _>(EngError::BadRequest("cancel load capture".into()))
+        },
+    );
+    assert!(matches!(result, Err(EngError::BadRequest(msg)) if msg == "cancel load capture"));
+    settled();
+    eprintln!(
+        "LOAD_SETTLED shard_rollbacks=4 upload_rollbacks=14 exact_peak=true bytes_match=true capture_retired=true"
+    );
+}
+
 fn transport_under_grant(input: &mut impl Iterator<Item = std::io::Result<String>>, short: bool) {
     use crate::kernels::cuda::{allocation_probe::AllocationProbe, peer_ring::PeerTransportGroup};
     let admission = transport_admission(8);
@@ -390,33 +544,10 @@ fn transport_under_grant(input: &mut impl Iterator<Item = std::io::Result<String
         2 * (workspace + ring_device_bytes())
     );
     group.reset_ring().unwrap();
-    for (ctx, ledger) in group.contexts.iter().zip(&group.ledgers) {
-        let owner = ledger.register_owner(ResourceOwnerKind::Engine, "load pressure");
-        let pressure = ledger
-            .try_reserve(
-                owner,
-                DiscreteDevice,
-                ExecutionWorkspace,
-                ledger.domain_headroom(DiscreteDevice),
-            )
-            .unwrap();
-        let arena = ctx
-            .arena(&[crate::kernels::cuda::ArenaTensor {
-                bytes: 4096,
-                first: 0,
-                last: 0,
-            }])
-            .is_ok();
-        let weights = crate::family::project::cuda::grant_load(ctx).is_ok();
-        drop(pressure);
-        assert!(
-            !arena && !weights,
-            "unfunded allocation: arena={arena} weights={weights}"
-        );
-    }
     println!("TRANSPORT_LIVE {workspace}");
     std::io::stdout().flush().unwrap();
     assert_eq!(input.next().unwrap().unwrap(), "close");
+    check_loads(&group, input);
     for (ctx, ledger) in group.contexts.iter().zip(&group.ledgers) {
         check_workspace_growth(ctx, ledger);
     }
@@ -761,6 +892,29 @@ fn physical_worker_set_lifecycle() {
             );
         }
         writeln!(stdin, "close").unwrap();
+        assert!(
+            lines.any(|l| l.contains("LOAD_LIVE")),
+            "missing funded loads"
+        );
+        let loaded = snapshot();
+        for (i, s) in stages.iter().enumerate() {
+            let record = loaded
+                .peers
+                .iter()
+                .find(|p| p.pid == worker.id() && p.state.claim_grant == Some(ids[i]))
+                .unwrap();
+            let device = workspace + ring_device_bytes() + ARENAS[i] + 4 + WEIGHTS;
+            let host = if i == 0 { RING_HOST } else { 0 };
+            assert_eq!(record.device_key.as_ref(), Some(&s.key));
+            assert_eq!(record.state.healthy_backed_bytes, [device, host, 0, 0]);
+            assert_eq!(record.state.pinned_host_bytes, host);
+            assert_eq!(record.state.outstanding_credits, [0; 4]);
+            println!(
+                "LOAD_LIVE mode={mode} key={} arena={} status=4 weights={WEIGHTS} device={device} host={host}",
+                s.key, ARENAS[i]
+            );
+        }
+        writeln!(stdin, "retire").unwrap();
         assert!(
             lines.any(|l| l.contains("STATE_LIVE")),
             "child did not publish state"

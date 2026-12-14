@@ -1808,14 +1808,10 @@ fn a_sliced_native_load_uploads_exactly_the_slice_bytes() {
     );
 }
 
-/// The mixer's dense type at its true block boundaries: a Q4_K slice's
-/// device bytes are the plan's bytes, and the bytes it uploads equal the
-/// independently reassembled reference (`assemble_slice` over the same
-/// source), for a block-aligned column half and a row band - the load
-/// layout a multi-device card's dense weights see, FOR THIS GEOMETRY; the
-/// integrated loader and the other packed types keep their own coverage
-/// (expert stacks: the Q8_0 sliced test above).
-pub(in crate::family) fn grant_load(ctx: &CudaContext) -> Result<CudaWeights, EngError> {
+pub(in crate::family) fn grant_load(
+    ctx: &CudaContext,
+    mapped: u64,
+) -> Result<CudaWeights, EngError> {
     let mut rng = Rng(SEED);
     let entries = [
         Entry {
@@ -1829,6 +1825,12 @@ pub(in crate::family) fn grant_load(ctx: &CudaContext) -> Result<CudaWeights, En
             ty: GgufType::Q80,
             dims: vec![128, 6, 3],
             payload: marked_q80_payload(72),
+        },
+        Entry {
+            name: "whole",
+            ty: GgufType::Q80,
+            dims: vec![128, 4],
+            payload: marked_q80_payload(16),
         },
     ];
     let (_dir, weights) = open_fixture(&entries);
@@ -1850,14 +1852,20 @@ pub(in crate::family) fn grant_load(ctx: &CudaContext) -> Result<CudaWeights, En
     ];
     let loaded = BorrowedLoader::new(ctx)?.load_sliced(
         &weights,
-        &[entries[0].name, entries[1].name],
+        &[entries[0].name, entries[1].name, entries[2].name],
         LoadOptions {
             layout: WeightLayout::Native,
             ..LoadOptions::default()
         },
         &specs,
-        0,
+        mapped,
     )?;
+    let CudaWeight::Native { weight, .. } = weight_of(&loaded, "whole") else {
+        panic!("not native")
+    };
+    let mut bytes = vec![0; weight.buffer().bytes()];
+    ctx.download(weight.buffer(), &mut bytes)?;
+    assert_eq!(bytes, entries[2].payload);
     for (entry, (name, spec)) in entries.iter().zip(specs) {
         let plan = plan::plan_slice(name, entry.ty, &entry.dims, spec.cols, spec.rows[0].clone())?;
         let CudaWeight::Native { weight, .. } = weight_of(&loaded, name) else {
@@ -1870,6 +1878,13 @@ pub(in crate::family) fn grant_load(ctx: &CudaContext) -> Result<CudaWeights, En
     Ok(loaded)
 }
 
+/// The mixer's dense type at its true block boundaries: a Q4_K slice's
+/// device bytes are the plan's bytes, and the bytes it uploads equal the
+/// independently reassembled reference (`assemble_slice` over the same
+/// source), for a block-aligned column half and a row band - the load
+/// layout a multi-device card's dense weights see, FOR THIS GEOMETRY; the
+/// integrated loader and the other packed types keep their own coverage
+/// (expert stacks: the Q8_0 sliced test above).
 #[test]
 fn a_sliced_q4k_native_load_uploads_the_reassembled_blocks() {
     const NAME: &str = "a_sliced_q4k_native_load_uploads_the_reassembled_blocks";

@@ -1862,23 +1862,23 @@ fn transfer_worker(
             funding.push(WorkerBacking::device(ledger, cat, bytes)?);
         }
     }
-    let mut loaded = knobs
-        .context
-        .with_worker_upload(ledger, slot, || transfer(knobs, weights, plan))?;
-    let mut charges = funding.iter_mut();
-    for (i, total) in totals.into_iter().enumerate() {
-        if total != 0 {
-            let bytes = loaded
-                .weights
-                .iter()
-                .filter(|w| expert(w.name()) as usize == i)
-                .map(|w| w.physical_device_bytes() as u64)
-                .sum();
-            charges.next().unwrap().commit(bytes)?;
+    knobs.context.with_worker_upload(ledger, slot, || {
+        let mut loaded = transfer(knobs, weights, plan)?;
+        let mut charges = funding.iter_mut();
+        for (i, total) in totals.into_iter().enumerate() {
+            if total != 0 {
+                let bytes = loaded
+                    .weights
+                    .iter()
+                    .filter(|w| expert(w.name()) as usize == i)
+                    .map(|w| w.physical_device_bytes() as u64)
+                    .sum();
+                charges.next().unwrap().commit(bytes)?;
+            }
         }
-    }
-    loaded.funding = funding;
-    Ok(loaded)
+        loaded.funding = funding;
+        Ok(loaded)
+    })
 }
 
 /// The per-head query/gate merges of a load, as `(query position, gate position, head_dim)`.
