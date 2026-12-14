@@ -1,0 +1,563 @@
+//! Host-RAM-resident KV8 (`Int8G32`) cold-block decode attention partial engine.
+//!
+//! Relocates cold-KV attention computation directly to the host DDR5 memory where parked
+//! `Int8G32` KV blocks reside instead of streaming hundreds of megabytes of cold KV across PCIe
+//! on every decode token.
+//!
+//! Output partial `(m, l, acc)` matches the exact binary layout of one partial slot in
+//! `attn_decode_q8_paged` (`PAGED_SPLITS = 128`), allowing the GPU combine kernel
+//! (`attn_q8_paged_combine_groups_k`) to merge GPU hot-pool partials and host-RAM cold partials
+//! in one exact FP32 online-softmax pass while reducing cold-KV PCIe H2D traffic by `>1,000×`.
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use half::f16;
+
+use crate::EngError;
+use crate::kernels::exl3_cpu_pool::Exl3Pool;
+use crate::kernels::kv8_cpu_attn_avx512 as avx512;
+use crate::kernels::nvfp4_cpu::WaitPolicy;
+
+const QUANT_GROUP: usize = 32;
+const MAX_BLOCK_TOKENS: usize = 128;
+
+/// Zero-copy view of one parked `Int8G32` KV block already resident in host DDR5 (`ParkStore`).
+///
+/// `payload` follows `BlockPlaneLayout::slice_ranges` order for `Int8G32`:
+/// `[k_codes (n_kv_head × vt × D), k_scales (n_kv_head × vt × D/32 × 2),
+///   v_codes (n_kv_head × vt × D), v_scales (n_kv_head × vt × D/32 × 2)]`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Kv8ColdBlockRef<'a> {
+    pub(crate) valid_tokens: usize,
+    pub(crate) payload: &'a [u8],
+}
+
+/// Exact FP32 online-softmax partial across all query heads (`n_head = n_kv_head * gqa_group`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Kv8CpuPartial {
+    pub(crate) n_head: usize,
+    pub(crate) n_kv_head: usize,
+    pub(crate) head_dim: usize,
+    /// Per-head running max `m[h]` (`-INFINITY` if empty).
+    pub(crate) m: Vec<f32>,
+    /// Per-head unnormalized exp sum `l[h]` (`0.0` if empty).
+    pub(crate) l: Vec<f32>,
+    /// Per-head unnormalized weighted V accumulator `acc[h * head_dim .. (h + 1) * head_dim]`.
+    pub(crate) acc: Vec<f32>,
+}
+
+impl Kv8CpuPartial {
+    pub(crate) fn empty(n_head: usize, n_kv_head: usize, head_dim: usize) -> Self {
+        Self {
+            n_head,
+            n_kv_head,
+            head_dim,
+            m: vec![f32::NEG_INFINITY; n_head],
+            l: vec![0.0; n_head],
+            acc: vec![0.0; n_head * head_dim],
+        }
+    }
+
+    /// Merges `other` into `self` via exact FP32 online softmax rescaling.
+    pub(crate) fn merge_from(&mut self, other: &Self) {
+        debug_assert_eq!(self.n_head, other.n_head);
+        debug_assert_eq!(self.head_dim, other.head_dim);
+        let d = self.head_dim;
+        for h in 0..self.n_head {
+            let m_other = other.m[h];
+            if other.l[h] == 0.0 && m_other == f32::NEG_INFINITY {
+                continue;
+            }
+            let m_self = self.m[h];
+            if self.l[h] == 0.0 && m_self == f32::NEG_INFINITY {
+                self.m[h] = m_other;
+                self.l[h] = other.l[h];
+                self.acc[h * d..(h + 1) * d].copy_from_slice(&other.acc[h * d..(h + 1) * d]);
+                continue;
+            }
+            let m_new = m_self.max(m_other);
+            let w_self = (m_self - m_new).exp();
+            let w_other = (m_other - m_new).exp();
+            self.m[h] = m_new;
+            self.l[h] = self.l[h].mul_add(w_self, other.l[h] * w_other);
+            let dst = &mut self.acc[h * d..(h + 1) * d];
+            let src = &other.acc[h * d..(h + 1) * d];
+            for i in 0..d {
+                dst[i] = dst[i].mul_add(w_self, src[i] * w_other);
+            }
+        }
+    }
+
+    /// Finalizes `out[h][d] = acc[h][d] / l[h]` for testing and reference comparisons.
+    #[cfg(test)]
+    pub(crate) fn finalize_output(&self) -> Vec<f32> {
+        let d = self.head_dim;
+        let mut out = vec![0.0f32; self.n_head * d];
+        for h in 0..self.n_head {
+            let inv_l = 1.0 / self.l[h];
+            for i in 0..d {
+                out[h * d + i] = self.acc[h * d + i] * inv_l;
+            }
+        }
+        out
+    }
+
+    /// Packs `self` into the exact byte layout expected by `attn_decode_q8_paged` at
+    /// `slot_idx` (`0 <= slot_idx < max_splits`) for each KV head `kvh`:
+    /// - `ml_bytes`: `n_kv_head` slices of `(gqa_group * 2 * 4)` bytes for `ml[kvh * max_splits + slot_idx]`
+    /// - `ac_bytes`: `n_kv_head` slices of `(gqa_group * head_dim * 4)` bytes for `ac[kvh * max_splits + slot_idx]`
+    pub(crate) fn pack_paged_slot_payloads(&self) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let gqa = self.n_head / self.n_kv_head;
+        let d = self.head_dim;
+        let mut ml_per_kvh = Vec::with_capacity(self.n_kv_head);
+        let mut ac_per_kvh = Vec::with_capacity(self.n_kv_head);
+        for kvh in 0..self.n_kv_head {
+            let mut ml = Vec::with_capacity(gqa * 2 * 4);
+            let mut ac = Vec::with_capacity(gqa * d * 4);
+            for g in 0..gqa {
+                let h = kvh * gqa + g;
+                ml.extend_from_slice(&self.m[h].to_le_bytes());
+                ml.extend_from_slice(&self.l[h].to_le_bytes());
+                for &v in &self.acc[h * d..(h + 1) * d] {
+                    ac.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            ml_per_kvh.push(ml);
+            ac_per_kvh.push(ac);
+        }
+        (ml_per_kvh, ac_per_kvh)
+    }
+}
+
+/// Persistent multi-core host-RAM KV8 cold-attention executor reusing [`Exl3Pool`].
+pub(crate) struct Kv8CpuAttnEngine {
+    pool: Exl3Pool,
+    force_scalar: bool,
+}
+
+impl Kv8CpuAttnEngine {
+    /// Creates a persistent host-RAM attention pool with `threads` workers (including caller).
+    pub(crate) fn new(threads: usize) -> Result<Self, EngError> {
+        let pool = Exl3Pool::new(
+            threads.max(1),
+            WaitPolicy::SpinThenPark(Duration::from_micros(200)),
+        )?;
+        Ok(Self {
+            pool,
+            force_scalar: false,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_scalar_override(
+        threads: usize,
+        force_scalar: bool,
+    ) -> Result<Self, EngError> {
+        let mut eng = Self::new(threads)?;
+        eng.force_scalar = force_scalar;
+        Ok(eng)
+    }
+
+    pub(crate) fn threads(&self) -> usize {
+        self.pool.threads()
+    }
+
+    /// Computes one exact FP32 online-softmax partial over all host-resident `blocks` for
+    /// query `q` (`[n_head][head_dim]`, unscaled) and attention `scale`.
+    ///
+    /// Deterministic: chunks are reduced in strict block-index order (`0..chunks`) regardless of
+    /// worker completion timing.
+    pub(crate) fn attend_cold_blocks(
+        &self,
+        n_head: usize,
+        n_kv_head: usize,
+        head_dim: usize,
+        scale: f32,
+        q: &[f32],
+        blocks: &[Kv8ColdBlockRef<'_>],
+    ) -> Result<Kv8CpuPartial, EngError> {
+        if n_kv_head == 0
+            || n_head == 0
+            || !n_head.is_multiple_of(n_kv_head)
+            || head_dim == 0
+            || !head_dim.is_multiple_of(QUANT_GROUP)
+            || !(scale.is_finite() && scale > 0.0)
+        {
+            return Err(EngError::BadRequest(format!(
+                "kv8_cpu_attn: invalid geometry n_head={n_head} n_kv_head={n_kv_head} head_dim={head_dim} scale={scale}"
+            )));
+        }
+        if q.len() < n_head * head_dim {
+            return Err(EngError::BadRequest(format!(
+                "kv8_cpu_attn: query len {} < {}",
+                q.len(),
+                n_head * head_dim
+            )));
+        }
+        if blocks.is_empty() {
+            return Ok(Kv8CpuPartial::empty(n_head, n_kv_head, head_dim));
+        }
+
+        let scales_per_row = head_dim / QUANT_GROUP;
+        let bytes_per_token = n_kv_head * 2 * (head_dim + scales_per_row * 2);
+        for (idx, blk) in blocks.iter().enumerate() {
+            if blk.valid_tokens == 0 || blk.valid_tokens > MAX_BLOCK_TOKENS {
+                return Err(EngError::BadRequest(format!(
+                    "kv8_cpu_attn: block {idx} valid_tokens={} outside 1..={MAX_BLOCK_TOKENS}",
+                    blk.valid_tokens
+                )));
+            }
+            let expected = blk.valid_tokens * bytes_per_token;
+            if blk.payload.len() != expected {
+                return Err(EngError::Checkpoint(format!(
+                    "kv8_cpu_attn: block {idx} payload {} B != expected {expected} B",
+                    blk.payload.len()
+                )));
+            }
+        }
+
+        let q_scaled: Vec<f32> = q[..n_head * head_dim].iter().map(|&v| v * scale).collect();
+        let gqa = n_head / n_kv_head;
+        let use_avx512 = !self.force_scalar && avx512::supported() && gqa == 8 && head_dim == 256;
+
+        let n_chunks = self.pool.threads().min(blocks.len()).max(1);
+        let chunk_partials: Vec<Mutex<Option<Kv8CpuPartial>>> =
+            (0..n_chunks).map(|_| Mutex::new(None)).collect();
+
+        self.pool.run(n_chunks, |chunk_idx| {
+            let start = (chunk_idx * blocks.len()) / n_chunks;
+            let end = ((chunk_idx + 1) * blocks.len()) / n_chunks;
+            let mut local = Kv8CpuPartial::empty(n_head, n_kv_head, head_dim);
+            for blk in &blocks[start..end] {
+                accumulate_block(
+                    blk.valid_tokens,
+                    blk.payload,
+                    n_kv_head,
+                    gqa,
+                    head_dim,
+                    &q_scaled,
+                    use_avx512,
+                    &mut local,
+                );
+            }
+            *chunk_partials[chunk_idx].lock().expect("chunk mutex") = Some(local);
+        });
+
+        let mut merged = Kv8CpuPartial::empty(n_head, n_kv_head, head_dim);
+        for slot in chunk_partials {
+            if let Some(p) = slot.into_inner().expect("chunk mutex") {
+                merged.merge_from(&p);
+            }
+        }
+        Ok(merged)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_block(
+    valid_tokens: usize,
+    payload: &[u8],
+    n_kv_head: usize,
+    gqa: usize,
+    head_dim: usize,
+    q_scaled: &[f32],
+    use_avx512: bool,
+    out: &mut Kv8CpuPartial,
+) {
+    let scales_per_row = head_dim / QUANT_GROUP;
+    let k_codes_head = valid_tokens * head_dim;
+    let k_scales_head = valid_tokens * scales_per_row * 2;
+    let k_codes_total = n_kv_head * k_codes_head;
+    let k_scales_total = n_kv_head * k_scales_head;
+    let v_codes_base = k_codes_total + k_scales_total;
+    let v_scales_base = v_codes_base + k_codes_total;
+
+    for kvh in 0..n_kv_head {
+        let kc = &payload[kvh * k_codes_head..(kvh + 1) * k_codes_head];
+        let ks = &payload
+            [k_codes_total + kvh * k_scales_head..k_codes_total + (kvh + 1) * k_scales_head];
+        let vc =
+            &payload[v_codes_base + kvh * k_codes_head..v_codes_base + (kvh + 1) * k_codes_head];
+        let vs = &payload
+            [v_scales_base + kvh * k_scales_head..v_scales_base + (kvh + 1) * k_scales_head];
+
+        #[cfg(target_arch = "x86_64")]
+        if use_avx512 && gqa == 8 && head_dim == 256 {
+            let mut m_arr = [0.0f32; 8];
+            let mut l_arr = [0.0f32; 8];
+            let mut acc_arr = [[0.0f32; 256]; 8];
+            let h0 = kvh * 8;
+            for g in 0..8 {
+                m_arr[g] = out.m[h0 + g];
+                l_arr[g] = out.l[h0 + g];
+                acc_arr[g].copy_from_slice(&out.acc[(h0 + g) * 256..(h0 + g + 1) * 256]);
+            }
+            avx512::attend_kv_head_block_g8_d256(
+                valid_tokens,
+                &q_scaled[h0 * 256..(h0 + 8) * 256],
+                kc,
+                ks,
+                vc,
+                vs,
+                &mut m_arr,
+                &mut l_arr,
+                &mut acc_arr,
+            );
+            for g in 0..8 {
+                out.m[h0 + g] = m_arr[g];
+                out.l[h0 + g] = l_arr[g];
+                out.acc[(h0 + g) * 256..(h0 + g + 1) * 256].copy_from_slice(&acc_arr[g]);
+            }
+            continue;
+        }
+        let _ = use_avx512;
+        accumulate_kv_head_scalar(
+            valid_tokens,
+            kvh,
+            gqa,
+            head_dim,
+            q_scaled,
+            kc,
+            ks,
+            vc,
+            vs,
+            out,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_kv_head_scalar(
+    valid_tokens: usize,
+    kvh: usize,
+    gqa: usize,
+    head_dim: usize,
+    q_scaled: &[f32],
+    k_codes: &[u8],
+    k_scales: &[u8],
+    v_codes: &[u8],
+    v_scales: &[u8],
+    out: &mut Kv8CpuPartial,
+) {
+    let scales_per_row = head_dim / QUANT_GROUP;
+    let h0 = kvh * gqa;
+    let mut scores = vec![0.0f32; gqa * valid_tokens];
+    let mut m_blk = vec![f32::NEG_INFINITY; gqa];
+    for g in 0..gqa {
+        m_blk[g] = out.m[h0 + g];
+    }
+
+    for t in 0..valid_tokens {
+        let kc_row = &k_codes[t * head_dim..(t + 1) * head_dim];
+        let ks_row = &k_scales[t * scales_per_row * 2..(t + 1) * scales_per_row * 2];
+        for g in 0..gqa {
+            let qh = &q_scaled[(h0 + g) * head_dim..(h0 + g + 1) * head_dim];
+            let mut dot = 0.0f32;
+            for grp in 0..scales_per_row {
+                let s = f16::from_le_bytes([ks_row[grp * 2], ks_row[grp * 2 + 1]]).to_f32();
+                let base = grp * QUANT_GROUP;
+                let mut gdot = 0.0f32;
+                for i in 0..QUANT_GROUP {
+                    let kv = (kc_row[base + i] as i8) as f32 * s;
+                    gdot = qh[base + i].mul_add(kv, gdot);
+                }
+                dot += gdot;
+            }
+            scores[g * valid_tokens + t] = dot;
+            if dot > m_blk[g] {
+                m_blk[g] = dot;
+            }
+        }
+    }
+
+    let mut probs = vec![0.0f32; gqa * valid_tokens];
+    for g in 0..gqa {
+        let h = h0 + g;
+        let m_new = m_blk[g];
+        let corr = (out.m[h] - m_new).exp();
+        for v in &mut out.acc[h * head_dim..(h + 1) * head_dim] {
+            *v *= corr;
+        }
+        let mut psum = 0.0f32;
+        for t in 0..valid_tokens {
+            let p = (scores[g * valid_tokens + t] - m_new).exp();
+            probs[g * valid_tokens + t] = p;
+            psum += p;
+        }
+        out.l[h] = out.l[h].mul_add(corr, psum);
+        out.m[h] = m_new;
+    }
+
+    for t in 0..valid_tokens {
+        let vc_row = &v_codes[t * head_dim..(t + 1) * head_dim];
+        let vs_row = &v_scales[t * scales_per_row * 2..(t + 1) * scales_per_row * 2];
+        for grp in 0..scales_per_row {
+            let s = f16::from_le_bytes([vs_row[grp * 2], vs_row[grp * 2 + 1]]).to_f32();
+            let base = grp * QUANT_GROUP;
+            let mut v_deq = [0.0f32; QUANT_GROUP];
+            for i in 0..QUANT_GROUP {
+                v_deq[i] = (vc_row[base + i] as i8) as f32 * s;
+            }
+            for g in 0..gqa {
+                let p = probs[g * valid_tokens + t];
+                let dst = &mut out.acc
+                    [(h0 + g) * head_dim + base..(h0 + g) * head_dim + base + QUANT_GROUP];
+                for i in 0..QUANT_GROUP {
+                    dst[i] = p.mul_add(v_deq[i], dst[i]);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synth_q8_block(
+        n_kv_head: usize,
+        head_dim: usize,
+        valid_tokens: usize,
+        seed: u64,
+    ) -> Vec<u8> {
+        let scales_per_row = head_dim / QUANT_GROUP;
+        let k_codes_len = n_kv_head * valid_tokens * head_dim;
+        let k_scales_len = n_kv_head * valid_tokens * scales_per_row * 2;
+        let mut out = Vec::with_capacity(2 * (k_codes_len + k_scales_len));
+        let mut st = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut next_u32 = || -> u32 {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            (st >> 32) as u32
+        };
+        // k_codes
+        for _ in 0..k_codes_len {
+            let v = ((next_u32() % 251) as i32 - 125) as i8;
+            out.push(v as u8);
+        }
+        // k_scales
+        for _ in 0..(n_kv_head * valid_tokens * scales_per_row) {
+            let s = 0.002 + ((next_u32() % 100) as f32) * 0.0002;
+            out.extend_from_slice(&f16::from_f32(s).to_le_bytes());
+        }
+        // v_codes
+        for _ in 0..k_codes_len {
+            let v = ((next_u32() % 251) as i32 - 125) as i8;
+            out.push(v as u8);
+        }
+        // v_scales
+        for _ in 0..(n_kv_head * valid_tokens * scales_per_row) {
+            let s = 0.002 + ((next_u32() % 100) as f32) * 0.0002;
+            out.extend_from_slice(&f16::from_f32(s).to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn avx512_matches_scalar_and_multithreaded_merge_is_exact() {
+        let n_head = 16;
+        let n_kv_head = 2;
+        let head_dim = 256;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let q: Vec<f32> = (0..n_head * head_dim)
+            .map(|i| (((i * 37 + 11) % 200) as f32 - 100.0) * 0.015)
+            .collect();
+        let payloads: Vec<(usize, Vec<u8>)> = vec![
+            (128, synth_q8_block(n_kv_head, head_dim, 128, 1)),
+            (128, synth_q8_block(n_kv_head, head_dim, 128, 2)),
+            (128, synth_q8_block(n_kv_head, head_dim, 128, 3)),
+            (73, synth_q8_block(n_kv_head, head_dim, 73, 4)),
+        ];
+        let refs: Vec<Kv8ColdBlockRef<'_>> = payloads
+            .iter()
+            .map(|(vt, p)| Kv8ColdBlockRef {
+                valid_tokens: *vt,
+                payload: p.as_slice(),
+            })
+            .collect();
+
+        let scalar_1t = Kv8CpuAttnEngine::new_with_scalar_override(1, true).expect("scalar 1t");
+        let fast_1t = Kv8CpuAttnEngine::new(1).expect("fast 1t");
+        let fast_4t = Kv8CpuAttnEngine::new(4).expect("fast 4t");
+
+        let p_scalar = scalar_1t
+            .attend_cold_blocks(n_head, n_kv_head, head_dim, scale, &q, &refs)
+            .expect("scalar");
+        let p_fast_1t = fast_1t
+            .attend_cold_blocks(n_head, n_kv_head, head_dim, scale, &q, &refs)
+            .expect("fast 1t");
+        let p_fast_4t = fast_4t
+            .attend_cold_blocks(n_head, n_kv_head, head_dim, scale, &q, &refs)
+            .expect("fast 4t");
+
+        let out_scalar = p_scalar.finalize_output();
+        let out_fast_1t = p_fast_1t.finalize_output();
+        let out_fast_4t = p_fast_4t.finalize_output();
+        let max_diff_simd = out_scalar
+            .iter()
+            .zip(&out_fast_1t)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_diff_mt = out_fast_1t
+            .iter()
+            .zip(&out_fast_4t)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff_simd < 1e-5,
+            "AVX-512 vs scalar drift {max_diff_simd} >= 1e-5"
+        );
+        assert!(
+            max_diff_mt < 1e-5,
+            "multi-thread merge vs 1-thread drift {max_diff_mt} >= 1e-5"
+        );
+
+        // Verify partial composition: splitting [0..2] (cold) + [2..4] (hot) and merging reproduces
+        // full-sequence softmax exactly.
+        let p_cold = fast_4t
+            .attend_cold_blocks(n_head, n_kv_head, head_dim, scale, &q, &refs[..2])
+            .expect("cold");
+        let p_hot = fast_4t
+            .attend_cold_blocks(n_head, n_kv_head, head_dim, scale, &q, &refs[2..])
+            .expect("hot");
+        let mut combined = p_hot;
+        combined.merge_from(&p_cold);
+        let out_comb = combined.finalize_output();
+        let max_diff_split = out_scalar
+            .iter()
+            .zip(&out_comb)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff_split < 1e-5,
+            "hot+cold partial merge drift {max_diff_split} >= 1e-5"
+        );
+
+        // Verify exact paged slot payload byte sizing (16,512 B for Qwen3.6: 2 * (64 + 8192)).
+        let (ml, ac) = combined.pack_paged_slot_payloads();
+        assert_eq!(ml.len(), 2);
+        assert_eq!(ac.len(), 2);
+        assert_eq!(ml[0].len(), 8 * 2 * 4);
+        assert_eq!(ac[0].len(), 8 * 256 * 4);
+    }
+
+    #[test]
+    fn refuses_corrupt_payload_length_and_invalid_geometry() {
+        let eng = Kv8CpuAttnEngine::new(1).expect("eng");
+        let q = vec![0.1f32; 16 * 256];
+        let bad = [Kv8ColdBlockRef {
+            valid_tokens: 128,
+            payload: &[0u8; 128],
+        }];
+        assert!(
+            eng.attend_cold_blocks(16, 2, 256, 0.0625, &q, &bad)
+                .is_err()
+        );
+        assert!(
+            eng.attend_cold_blocks(16, 2, 256, f32::NAN, &q, &[])
+                .is_err()
+        );
+    }
+}

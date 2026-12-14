@@ -31,6 +31,8 @@ pub mod expert_cpu_q8k;
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
 ))]
 mod gated_delta;
+pub(crate) mod kv8_cpu_attn;
+mod kv8_cpu_attn_avx512;
 mod packed;
 pub(crate) mod portable_exp;
 mod rope;

@@ -1030,6 +1030,12 @@ mod tests {
             ),
             ("exl3_cpu_pool.rs", include_str!("exl3_cpu_pool.rs"), 2usize),
             ("exl3_cpu.rs", include_str!("exl3_cpu.rs"), 0),
+            ("kv8_cpu_attn.rs", include_str!("kv8_cpu_attn.rs"), 0),
+            (
+                "kv8_cpu_attn_avx512.rs",
+                include_str!("kv8_cpu_attn_avx512.rs"),
+                5usize,
+            ),
             (
                 "page_cache.rs",
                 include_str!("../weights/page_cache.rs"),
