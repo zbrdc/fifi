@@ -539,6 +539,34 @@ fn run_session_rig(
     let optimized_next = session.logits(4)?;
     assert_eq!(next_row, optimized_next, "{name}: later decoded logits");
 
+    // Matched warm microprobe only: two logical cards in both arms. Time
+    // through host-visible logits (including synchronization), not dispatch,
+    // queueing, sampling, model loading, or HTTP time to first token.
+    for pass in 0..8 {
+        TokenStepper::reset(&mut session)?;
+        let start = std::time::Instant::now();
+        session.feed(0)?;
+        session.feed(1)?;
+        let first = session.logits(2)?;
+        let first_ns = start.elapsed().as_nanos();
+        session.feed(3)?;
+        let start = std::time::Instant::now();
+        let later = session.logits(4)?;
+        let later_ns = start.elapsed().as_nanos();
+        for (reference, observed) in [(&row, first), (&next_row, later)] {
+            assert_eq!(reference.len(), observed.len());
+            assert!(
+                reference
+                    .iter()
+                    .zip(observed)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+        println!(
+            "SESSION_WARM devices={devices:?} pass={pass} prompt=3 first_logits_ns={first_ns} later_logits_ns={later_ns} bitwise=true"
+        );
+    }
+
     if compare_async {
         stack.set_async_broadcasts_for_test(true);
         TokenStepper::reset(&mut session)?;
