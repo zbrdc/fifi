@@ -702,15 +702,43 @@ fn physical_35b_greedy_reference() {
         "FULL_READY devices={cards} options={json} elapsed_us={}",
         load.elapsed().as_micros()
     );
-    let mut reference = None;
-    for case in ["first", "cancel", "resume"] {
-        let prompt = vec![1, 2, 3, 4, 5, 6];
-        let generation = GenerationState::new(IncrementalDecoder::new(bundle.tokenizer()))
-            .with_max_tokens(if case == "cancel" { 128 } else { 8 });
+    // Bracket only submission through Finished. Retain a monotonic duration
+    // so external counter sampling can reject discontinuous wall clocks.
+    let timestamp = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    };
+    let mut short = Vec::new();
+    let mut long = Vec::new();
+    for case in [
+        "first",
+        "cancel",
+        "resume",
+        "long",
+        "short_again",
+        "long_again",
+        "score_short",
+        "score_long",
+    ] {
+        let extended = case.contains("long");
+        let reference = if extended { &mut long } else { &mut short };
+        let prompt = [1, 2, 3, 4, 5, 6].repeat(if extended { 4 } else { 1 });
+        let prompt_len = prompt.len();
+        // Do not charge logprob capture to the normal greedy replay.
+        let scored = case.starts_with("score_");
+        let sampler = crate::family::sampler::Sampler::greedy()
+            .with_logprobs(scored.then_some(2))
+            .unwrap();
+        let generation =
+            GenerationState::with_sampler(IncrementalDecoder::new(bundle.tokenizer()), sampler)
+                .with_max_tokens(if case == "cancel" { 128 } else { 8 });
         let (job, mut stream) = Job::new(prompt, generation).unwrap();
         let mut tokens = Vec::new();
         let mut finish = None;
         let mut times = Vec::new();
+        let start_ns = timestamp();
         let begin = Instant::now();
         engine.handle().try_submit(job).unwrap();
         loop {
@@ -729,21 +757,40 @@ fn physical_35b_greedy_reference() {
                     }
                 }
                 JobEvent::Finished(usage) => {
-                    assert_eq!(usage.prompt_tokens, 6);
+                    let elapsed_us = begin.elapsed().as_micros();
+                    let end_ns = timestamp();
+                    assert_eq!(usage.prompt_tokens as usize, prompt_len);
                     eprintln!(
-                        "FULL_OUTPUT case={case} ids={tokens:?} batches_us={times:?} finish={finish:?} elapsed_us={}",
-                        begin.elapsed().as_micros()
+                        "FULL_OUTPUT case={case} ids={tokens:?} batches_us={times:?} finish={finish:?} elapsed_us={elapsed_us} prompt={prompt_len} start_ns={start_ns} end_ns={end_ns}"
                     );
                     if case == "cancel" {
-                        assert!(!tokens.is_empty());
                         assert_eq!(finish, Some(DecodeFinish::Cancelled));
+                        assert!(!tokens.is_empty() && tokens.len() < reference.len());
+                        assert!(reference.starts_with(&tokens));
                     } else {
                         assert_eq!(finish, Some(DecodeFinish::Length));
                         assert_eq!((tokens.len(), usage.completion_tokens), (8, 8));
-                        if let Some(first) = &reference {
-                            assert_eq!(first, &tokens);
+                        if reference.is_empty() {
+                            reference.clone_from(&tokens);
+                        } else {
+                            assert_eq!(reference, &tokens);
                         }
-                        reference = Some(tokens);
+                    }
+                    if scored {
+                        let rows = stream.drain_logprobs();
+                        assert_eq!(rows.len(), tokens.len());
+                        for (pos, (row, id)) in rows.iter().zip(&tokens).enumerate() {
+                            assert_eq!(row.token_id, *id);
+                            let [best, next] = row.top_logprobs.as_slice() else {
+                                panic!("expected exactly two log probabilities");
+                            };
+                            assert_eq!(*best, (*id, row.logprob));
+                            assert_ne!(best.0, next.0);
+                            assert!(best.1.is_finite() && next.1.is_finite() && best.1 >= next.1);
+                            eprintln!(
+                                "FULL_TOP2 case={case} pos={pos} best={best:?} next={next:?}"
+                            );
+                        }
                     }
                     break;
                 }
