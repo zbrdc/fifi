@@ -285,6 +285,60 @@ test("two lines of one stream do not join into a key across a line printed to th
   assert.equal((first + between + second).includes(key), false, "the key was put together in both streams as one");
 });
 
+test("the end of one stream does not join with the start of the other into the key, in either order of printing", () => {
+  // A caller that captures the two streams separately may join them, one whole stream after the
+  // other: the end of what one stream was given and the start of what the other was given then
+  // meet, whichever of the two was printed first. The key's part in the other stream may also
+  // be longer than that stream's first line.
+  for (const key of ["record.json\nthe contract run stopped:", "record.json\nthe contract run\nstopped:"]) {
+    for (const stderrFirst of [false, true]) {
+      const { stdout, stderr } = redactLineWith(key);
+      const outLine = () => stdout("record of the stopped run written to /tmp/record.json");
+      const errLines = () => [stderr("the contract run"), stderr("stopped: not every probe was run")];
+      let out;
+      let err;
+      if (stderrFirst) {
+        err = errLines().join("");
+        out = outLine();
+      } else {
+        out = outLine();
+        err = errLines().join("");
+      }
+      assert.ok(out.includes("record of the stopped run written to") && err.includes("the contract run") && err.includes("not every probe was run"), "the lines the key was to be found between were not printed");
+      assert.equal(out.includes(key), false, "the key reached standard output");
+      assert.equal(err.includes(key), false, "the key reached standard error");
+      assert.equal((out + err).includes(key), false, "the key was put together from standard output followed by standard error");
+      assert.equal((err + out).includes(key), false, "the key was put together from standard error followed by standard output");
+    }
+  }
+});
+
+test("a run that stops does not put the key together from the end of one stream and the start of the other", { timeout: 180_000 }, async () => {
+  // The line that tells of the stopped run's record ends with "record.json", and the line that
+  // tells of the stopped run starts with what the key goes on with. The run prints the second
+  // line to standard error before the first to standard output: a caller that captures the two
+  // streams separately and joins them, standard output first, puts the key together.
+  const key = "record.json\nthe contract run stopped:";
+  const dir = mkdtempSync(join(tmpdir(), "fifi-contract-test-"));
+  const recordPath = join(dir, "record.json");
+  const engine = await startFakeEngine({ contract, key, breakRule: "stop-at-ready" });
+  let run;
+  try {
+    run = await runScript(process.execPath, [script, "--base", `http://127.0.0.1:${engine.port}`, "--key", key, "--binary", process.execPath, "--revision", "fixture", "--record", recordPath], { encoding: "utf8" }).catch((err) => err);
+  } finally {
+    await engine.close();
+  }
+  const out = run.stdout ?? "";
+  const err = run.stderr ?? "";
+  assert.ok(out.includes("record of the stopped run written to") && out.includes("record.json"), "the run did not print the line the key starts in");
+  assert.ok(err.includes("the contract run stopped"), "the run did not print the line the key ends in");
+  assert.equal(out.includes(key), false, "the key must not reach standard output");
+  assert.equal(err.includes(key), false, "the key must not reach standard error");
+  assert.equal((out + err).includes(key), false, "the key must not be put together from standard output followed by standard error");
+  assert.equal((err + out).includes(key), false, "the key must not be put together from standard error followed by standard output");
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test("a run that stops does not put the key together in one stream from two lines the other stream came between", { timeout: 180_000 }, async () => {
   // The health line ends with "key", and the line that tells of the stopped run's record starts
   // with what the key goes on with: the two lines of standard output make the key when nothing

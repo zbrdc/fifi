@@ -48,31 +48,55 @@ export const redactWith = (secret) => {
 };
 
 /** Removes the key from a line that is about to be printed to a stream and returns it with its
- *  ending: the ending is part of what is printed, and a key can hold one. What was printed to
- *  that stream before must not join with what is printed to it now into the key either — a
- *  reader is given one stream at a time, and what the other stream was given in between is not
- *  in what it reads. The end of what each stream has been given is kept as far back as a key
- *  could reach into it, and so is the end of what was printed whichever stream it went to, for
- *  a reader that is given both as one; a line that would complete a key with either is set
- *  apart by the stand-in, which shares no character with the key. A unit that would still hold
- *  the key is not printed at all. */
+ *  ending: the ending is part of what is printed, and a key can hold one. What was printed
+ *  before must not join with what is printed now into the key either. A reader may be given one
+ *  stream at a time; both streams as one, in the order they were printed; or one whole stream
+ *  followed by the other, in either order — which is what a caller that captures the two streams
+ *  separately and joins them gets, whichever of the two was printed first. So of each stream the
+ *  end of what it has been given is kept, as far back as a key could reach into it, and so is
+ *  its start; and so is the end of what was printed whichever stream it went to. A line that
+ *  would complete a key with any of those is set apart by the stand-in, which shares no
+ *  character with the key: at its start, where it meets what was printed before, or at its end,
+ *  where its stream is followed by the other one. A unit that would still hold the key is not
+ *  printed at all. */
 export const redactLineWith = (secret) => {
   const { forms, standIn, clean } = removal(secret);
   const reach = Math.max(0, ...forms.map((form) => form.length)) - 1;
   // A key of one character cannot be put together from two lines, so nothing is kept then.
-  const keep = (history, unit) => (reach > 0 ? (history + unit).slice(-reach) : "");
+  const end = (kept, unit) => (reach > 0 ? (kept + unit).slice(-reach) : "");
+  const start = (kept, unit) => (reach > 0 ? (kept + unit).slice(0, reach) : "");
+  const holds = (text) => forms.some((form) => text.includes(form));
+  // Whether the last place the key is found in a text runs past a boundary in it.
+  const runsPast = (text, boundary) => forms.some((form) => { const at = text.lastIndexOf(form); return at !== -1 && at + form.length > boundary; });
   let printed = "";
-  const printer = () => {
-    let given = "";
-    return (text) => {
-      let unit = clean(text + "\n");
-      if (reach > 0 && forms.some((form) => (printed + unit).includes(form) || (given + unit).includes(form))) {
-        unit = standIn === "" ? "" : standIn + unit;
+  const streams = { stdout: { end: "", start: "", length: 0 }, stderr: { end: "", start: "", length: 0 } };
+  const printer = (name) => (text) => {
+    const here = streams[name];
+    const there = streams[name === "stdout" ? "stderr" : "stdout"];
+    let unit = clean(text + "\n");
+    if (reach > 0) {
+      // What the line follows: both streams as one, in the order they were printed; this stream
+      // alone; the other stream whole and then this one — where the key may also have begun in
+      // an earlier line of this stream, when that is all of it so far.
+      const follows = [printed + unit, here.end + unit, there.end + unit];
+      if (here.length <= reach) {
+        const before = there.end + here.end;
+        if (runsPast(before + unit, before.length)) follows.push(before + unit);
       }
-      printed = keep(printed, unit);
-      given = keep(given, unit);
-      return unit;
-    };
+      if (follows.some(holds)) unit = standIn === "" ? "" : standIn + unit;
+      if (unit !== "") {
+        // What the line is followed by: this stream whole, and then the start of the other one.
+        const before = here.end + unit;
+        if (runsPast(before + there.start, before.length)) {
+          unit = standIn === "" ? "" : unit.endsWith("\n") ? unit.slice(0, -1) + standIn + "\n" : unit + standIn + "\n";
+        }
+      }
+    }
+    printed = end(printed, unit);
+    here.end = end(here.end, unit);
+    here.start = start(here.start, unit);
+    here.length += unit.length;
+    return unit;
   };
-  return { stdout: printer(), stderr: printer() };
+  return { stdout: printer("stdout"), stderr: printer("stderr") };
 };
