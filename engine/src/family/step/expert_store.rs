@@ -302,6 +302,7 @@ thread_local! {
 /// bytes when they fit inside the `RING_BATCH * max_slice` pinned slot) at disjoint offsets into
 /// ONE `RingSlot`, issues the async H2D copies on `copy_stream`, and records a single completion
 /// event. Returns `Ok(slot_row_included)` on success, or `Err((slices_started, err))` on failure.
+#[allow(clippy::too_many_arguments)]
 fn ring_enqueue_packed_expert(
     ring: &mut [RingSlot],
     ring_cursor: &mut usize,

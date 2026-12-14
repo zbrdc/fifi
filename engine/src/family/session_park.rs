@@ -24118,6 +24118,7 @@ mod tests {
         crate::kernels::cuda::record_device_test_passed(test_name);
     }
 
+    #[cfg(feature = "native-cuda")]
     #[test]
     fn promote_fork_matches_multi_branch_and_tier_counts_stay_exact() {
         let (ns, ident) = test_ns_and_ident();
