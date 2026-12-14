@@ -464,7 +464,7 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
                 entry.handle.loaded_effective().unwrap_or(&entry.effective)
             };
             let settings = if status == crate::sched::worker::EngineState::Loading {
-                std::borrow::Cow::Borrowed(&base_settings[..])
+                std::borrow::Cow::Borrowed(base_settings)
             } else {
                 effective_settings_with_kv(
                     base_settings,
