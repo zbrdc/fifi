@@ -5,10 +5,11 @@
 //! and how a verified read becomes a snapshot again. The policy (when to write, how long a stop
 //! may wait, how a damaged entry falls back) is the tier's.
 
-use super::{PrefillPath, Q36Executor, Result};
+use super::{Q36Executor, Result};
 use crate::{
     EngError,
     family::{
+        decode_step::PrefillPath,
         kv_disk::{
             DiskOwner, DiskParts, FamilyContract, HostStoreDisk, LoadIdentity, SlabLayout,
             SlotBytes, SnapshotView, VecFamily, bounded_by_cap, default_host_budget, plan_tier,

@@ -78,6 +78,7 @@ use super::{
 use crate::{
     EngError,
     family::{
+        decode_step::{FeedPiece, PrefillPath, feed_prompt_rows},
         executor::{ExecutorOps, GenerationState, impl_serial_score},
         mlx_budget::{DeviceBudget, PRESSURE_MARGIN},
         mlx_report::{MlxExecutionPlan, MlxPrefillMemory, PrefillReason},
@@ -105,25 +106,6 @@ pub(crate) struct FlashRules {
     pub(crate) sampler_vocab: usize,
     /// Record-only next-layer expert hints in one-token steps, default false.
     pub(crate) expert_prefetch: bool,
-}
-
-/// The numeric path of a prefill. A saved prefix restores only under the path that built it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PrefillPath {
-    /// One-token steps (the default).
-    Steps,
-    /// Chunks of this many rows (`plan_prefill`).
-    Chunked(u32),
-}
-
-impl PrefillPath {
-    /// The path of a planned chunk size. A size of one is a one-token step, so it gives `Steps`.
-    /// This is the one place that decides the path: `feed_rows` and `prefill_path` both use it.
-    fn of(chunk: Option<u32>) -> Self {
-        chunk
-            .filter(|&size| size > 1)
-            .map_or(Self::Steps, Self::Chunked)
-    }
 }
 
 /// The executor of one Flash-Next model. It lives on the engine thread.
@@ -199,24 +181,18 @@ impl TokenStepper for FlashStep<'_> {
     }
 
     fn feed_rows(&mut self, tokens: &[u32]) -> Result<()> {
-        let PrefillPath::Chunked(size) = PrefillPath::of(self.chunk) else {
-            return tokens.iter().try_for_each(|&token| self.feed(token));
-        };
-        let width = usize::try_from(size)
-            .map_err(|_| EngError::MemoryPlan("the chunk size exceeds the platform size".into()))?;
-        for rows in tokens.chunks(width) {
-            if let &[token] = rows {
-                self.feed(token)?;
-            } else {
-                self.open_prefill(size)?;
+        feed_prompt_rows(tokens, self.chunk, |piece| match piece {
+            FeedPiece::Single(token) => self.feed(token),
+            FeedPiece::Chunk { rows, width } => {
+                self.open_prefill(width)?;
                 self.decoder.prefill(self.state, rows, StepMode::Prompt)?;
                 #[cfg(test)]
                 {
                     self.log.lock().unwrap().chunks.push(rows.len());
                 }
+                Ok(())
             }
-        }
-        Ok(())
+        })
     }
 
     fn logits(&mut self, token: u32) -> Result<Vec<f32>> {

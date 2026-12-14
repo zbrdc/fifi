@@ -80,6 +80,7 @@ use crate::family::prefill::mlx::PREFILL_CANDIDATES;
 use crate::{
     EngError,
     family::{
+        decode_step::{FeedPiece, PrefillPath, feed_prompt_rows},
         executor::{ExecutorOps, GenerationState, impl_serial_score},
         mlx_budget::DeviceBudget,
         mlx_report::{MlxExecutionPlan, MlxPrefillMemory, PrefillReason},
@@ -144,27 +145,6 @@ pub(crate) struct Q36Rules {
     /// keep their meaning. `from_parts` builds the store with these limits and `prefix_limits`
     /// reports them.
     pub(crate) prefix_store: StoreLimits,
-}
-
-/// The numeric path of a prefill. A saved prefix restores only under the path that built it: a
-/// restore under `Chunked(n)` matches a full recompute only within the chunk-parity tolerance, and
-/// only the `Steps` path is bitwise.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PrefillPath {
-    /// One-token steps (the default).
-    Steps,
-    /// Chunks of this many rows (`plan_prefill`).
-    Chunked(u32),
-}
-
-impl PrefillPath {
-    /// The path of a planned chunk size. A size of one is a one-token step, so it gives `Steps`.
-    /// This is the one place that decides the path: `feed_rows` and `prefill_path` both use it.
-    fn of(chunk: Option<u32>) -> Self {
-        chunk
-            .filter(|&size| size > 1)
-            .map_or(Self::Steps, Self::Chunked)
-    }
 }
 
 /// The executor of one Q36 model. It lives on the engine thread.
@@ -257,23 +237,17 @@ impl TokenStepper for Q36Step<'_> {
     /// Feeds `tokens` as `Prompt` rows. With a planned chunk size, each run of that many rows is
     /// one chunk, and a single row is a one-token step. Without one, every row is a step.
     fn feed_rows(&mut self, tokens: &[u32]) -> Result<()> {
-        let PrefillPath::Chunked(size) = PrefillPath::of(self.chunk) else {
-            return tokens.iter().try_for_each(|&token| self.feed(token));
-        };
-        let width = usize::try_from(size)
-            .map_err(|_| EngError::MemoryPlan("the chunk size exceeds the platform size".into()))?;
-        for rows in tokens.chunks(width) {
-            if let &[token] = rows {
-                self.feed(token)?;
-            } else {
+        feed_prompt_rows(tokens, self.chunk, |piece| match piece {
+            FeedPiece::Single(token) => self.feed(token),
+            FeedPiece::Chunk { rows, .. } => {
                 self.decoder.prefill(self.state, rows, StepMode::Prompt)?;
                 #[cfg(test)]
                 {
                     self.log.lock().unwrap().push(rows.len());
                 }
+                Ok(())
             }
-        }
-        Ok(())
+        })
     }
 
     fn logits(&mut self, token: u32) -> Result<Vec<f32>> {

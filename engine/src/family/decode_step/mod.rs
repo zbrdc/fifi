@@ -3,6 +3,7 @@
 //! cache form, the chunk-gate verdict). A child supplies its kernels and its state; what the host
 //! does around a graph launch is here, once.
 
+use crate::EngError;
 pub(crate) use crate::family::step_dims::KvMode;
 
 /// The typed verdict of the chunk gate: whether `feed_rows` may run the chunk path for this
@@ -26,6 +27,151 @@ pub(crate) enum ChunkVerdict {
     /// The session admitted no prefill arena (no `M` of the ladder fits the budget, or
     /// `admit_prefill` was not called); the session keeps the per-token path.
     NoArena,
+}
+
+/// The numeric path of a chunked prefill. A saved prefix restores only under the path that built
+/// it: a restore under `Chunked(n)` matches a full recompute only within the chunk-parity
+/// tolerance, and only the `Steps` path is bitwise.
+#[allow(
+    dead_code,
+    reason = "shared resident prefill path used by MLX resident executors and host tests"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrefillPath {
+    /// One-token steps (the default).
+    Steps,
+    /// Chunks of this many rows (`plan_prefill`).
+    Chunked(u32),
+}
+
+#[allow(
+    dead_code,
+    reason = "shared resident prefill path used by MLX resident executors and host tests"
+)]
+impl PrefillPath {
+    /// The path of a planned chunk size. A size of one is a one-token step, so it gives `Steps`.
+    /// This is the one place that decides the path: `feed_rows` and `prefill_path` both use it.
+    pub(crate) fn of(chunk: Option<u32>) -> Self {
+        chunk
+            .filter(|&size| size > 1)
+            .map_or(Self::Steps, Self::Chunked)
+    }
+}
+
+/// One prompt-feed unit produced by [`feed_prompt_rows`].
+#[allow(
+    dead_code,
+    reason = "shared resident prompt-feed unit consumed by MLX resident executors and host tests"
+)]
+pub(crate) enum FeedPiece<'a> {
+    /// One row on the per-token prompt path.
+    Single(u32),
+    /// A multi-row chunk with the planned chunk width.
+    Chunk { rows: &'a [u32], width: u32 },
+}
+
+/// Feeds `tokens` under the planned chunk path. A single-row piece takes the per-token prompt
+/// path; a multi-row piece goes to the family's chunk path with the planned width. The family
+/// owns its decoder call, recurrent/attention state, position handling, page-set lifecycle and
+/// test observation through `visit`.
+#[allow(
+    dead_code,
+    reason = "shared resident prompt feeder used by MLX resident executors and host tests"
+)]
+pub(crate) fn feed_prompt_rows(
+    tokens: &[u32],
+    chunk: Option<u32>,
+    mut visit: impl FnMut(FeedPiece<'_>) -> Result<(), EngError>,
+) -> Result<(), EngError> {
+    let PrefillPath::Chunked(size) = PrefillPath::of(chunk) else {
+        for &token in tokens {
+            visit(FeedPiece::Single(token))?;
+        }
+        return Ok(());
+    };
+    let width = usize::try_from(size)
+        .map_err(|_| EngError::MemoryPlan("the chunk size exceeds the platform size".into()))?;
+    for rows in tokens.chunks(width) {
+        match rows {
+            &[token] => visit(FeedPiece::Single(token))?,
+            _ => visit(FeedPiece::Chunk { rows, width: size })?,
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefill_path_treats_one_and_none_as_single_steps() {
+        assert_eq!(PrefillPath::of(None), PrefillPath::Steps);
+        assert_eq!(PrefillPath::of(Some(0)), PrefillPath::Steps);
+        assert_eq!(PrefillPath::of(Some(1)), PrefillPath::Steps);
+        assert_eq!(PrefillPath::of(Some(2)), PrefillPath::Chunked(2));
+    }
+
+    #[test]
+    fn feed_prompt_rows_preserves_order_single_rows_and_tail_chunks() {
+        let tokens = [10, 11, 12, 13, 14];
+        let mut seen: Vec<(bool, Vec<u32>)> = Vec::new();
+        feed_prompt_rows(&tokens, Some(2), |piece| {
+            match piece {
+                FeedPiece::Single(token) => seen.push((false, vec![token])),
+                FeedPiece::Chunk { rows, width } => {
+                    assert_eq!(width, 2);
+                    seen.push((true, rows.to_vec()));
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                (true, vec![10, 11]),
+                (true, vec![12, 13]),
+                (false, vec![14]),
+            ]
+        );
+
+        let mut one_by_one = Vec::new();
+        feed_prompt_rows(&tokens, Some(1), |piece| {
+            if let FeedPiece::Single(token) = piece {
+                one_by_one.push(token);
+            } else {
+                panic!("a chunk size of one must stay on the per-token path");
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(one_by_one, tokens.to_vec());
+
+        let mut no_chunk = Vec::new();
+        feed_prompt_rows(&tokens, None, |piece| {
+            if let FeedPiece::Single(token) = piece {
+                no_chunk.push(token);
+            } else {
+                panic!("no planned chunk must stay on the per-token path");
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(no_chunk, tokens.to_vec());
+
+        let mut singleton_chunk = Vec::new();
+        feed_prompt_rows(&[7], Some(4), |piece| {
+            if let FeedPiece::Single(token) = piece {
+                singleton_chunk.push(token);
+            } else {
+                panic!("a one-row prompt must remain a one-token step");
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(singleton_chunk, vec![7]);
+    }
 }
 
 #[allow(
