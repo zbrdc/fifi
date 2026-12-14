@@ -1,9 +1,7 @@
 //! SenseNova's host step plugs into the shared serial decode session.
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub(crate) use crate::family::qwen::flash_next::factory::StartedEngine;
 use crate::{
@@ -84,7 +82,7 @@ pub(crate) fn start_engine(
     model: &Path,
     requested_context: Option<u32>,
     ready_note: ReadyNote,
-) -> Result<StartedEngine, EngError> {
+) -> Result<(StartedEngine, bool), EngError> {
     let file = select_gguf(model)?;
     let bundle = bundle_from_lone_gguf_for(&file, crate::family::QWEN_PROTOCOL)?;
     let (sampler_vocab, eos, trained) = (
@@ -92,7 +90,8 @@ pub(crate) fn start_engine(
         bundle.eos_token_ids().to_vec(),
         trained_context(&file)?,
     );
-    let (engine, context_limit) = if std::env::var("FIFI_SENSENOVA_CUDA").is_ok_and(|v| v == "1") {
+    let cuda = std::env::var("FIFI_SENSENOVA_CUDA").is_ok_and(|v| v == "1");
+    let (engine, context_limit) = if cuda {
         #[cfg(feature = "native-cuda")]
         {
             crate::family::qwen::cuda::serve::start(
@@ -129,11 +128,12 @@ pub(crate) fn start_engine(
         })?;
         (engine, limit)
     };
-    Ok(StartedEngine {
+    let started = StartedEngine {
         engine,
         bundle,
         context_limit,
-    })
+    };
+    Ok((started, cuda))
 }
 
 pub(super) struct LoopStep {

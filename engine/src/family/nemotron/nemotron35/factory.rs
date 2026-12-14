@@ -30,7 +30,7 @@ pub(crate) const FAMILY: &str = "nemotron35";
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NemotronOptions {
-    backend: String,
+    pub(crate) backend: String,
     context_limit: u32,
     /// Omitted means the host cache is fitted to the measured budget at load.
     #[serde(default)]

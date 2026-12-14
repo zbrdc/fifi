@@ -642,6 +642,8 @@ fn is_numerical_policy_key(key: &str) -> bool {
             | "hadamard"
             | "fifi_step_kv_format"
             | "fifi_kv_hadamard"
+            | "loop_passes"
+            | "recurrent_depth"
     ) {
         return true;
     }
@@ -2023,5 +2025,53 @@ mod tests {
             .remove("placement_policy");
         let decoded: RunRecord = serde_json::from_value(legacy_json).expect("legacy deserialize");
         assert!(decoded.placement_policy.is_null());
+    }
+
+    #[test]
+    fn numerical_policy_from_served_effective_captures_loop_passes_and_refuses_same_model_mismatch()
+    {
+        use crate::capability::effective::{Origin, ServedEffectiveInput, served_effective};
+        let make_engine = |passes: usize, origin: Origin| {
+            let rows = served_effective(&ServedEffectiveInput {
+                backend: "cuda",
+                backend_origin: Origin::Derived,
+                weight_format: "gguf",
+                weight_format_origin: Origin::Derived,
+                checkpoint: Some("raon-1-mini-preview-Q4_K_M.gguf".to_string()),
+                context_limit: 8192,
+                context_limit_origin: Origin::ConfigFile,
+                kv_dtype: None,
+                kv_transform: None,
+                activation_dtype: None,
+                accumulation_dtype: None,
+                loop_passes: Some((passes, origin)),
+                prefix_reuse: true,
+                prefix_reuse_origin: Origin::Default,
+                kv_disk: false,
+                kv_disk_origin: Origin::Default,
+            });
+            serde_json::json!({
+                "context_limit": 8192,
+                "settings": serde_json::to_value(rows).expect("serialize served_effective"),
+                "capabilities": { "kv_dtypes": [] },
+            })
+        };
+        let p1_policy = numerical_policy_from_system_engine(&make_engine(1, Origin::Default));
+        let p2_policy = numerical_policy_from_system_engine(&make_engine(2, Origin::Environment));
+        assert_eq!(p1_policy["loop_passes"], serde_json::json!("1"));
+        assert_eq!(p2_policy["loop_passes"], serde_json::json!("2"));
+        let make_run = |id: &str, policy: serde_json::Value| {
+            let mut r = record();
+            r.run_id = id.to_string();
+            r.numerical_policy = policy;
+            results(r)
+        };
+        let p1 = make_run("raon1-p1", p1_policy);
+        let p2 = make_run("raon1-p2", p2_policy);
+        let err = check_comparison_compatibility(&p1, &p2, "bpb", ComparisonMode::SameModel)
+            .expect_err("same-model comparison must refuse differing loop_passes");
+        assert!(err.contains("loop_passes"), "unexpected error: {err}");
+        check_comparison_compatibility(&p1, &p2, "bpb", ComparisonMode::CrossPrecision)
+            .expect("cross-precision comparison permits differing loop_passes");
     }
 }

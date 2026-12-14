@@ -110,19 +110,22 @@ pub(crate) enum TextBackend {
 }
 
 impl TextBackend {
-    pub(crate) fn from_env() -> Result<Option<Self>, EngError> {
+    pub(crate) fn from_env() -> Result<Option<(Self, bool)>, EngError> {
         let enabled = |flag| std::env::var_os(flag).as_deref() == Some(std::ffi::OsStr::new("1"));
-        Self::select(enabled(CPU_REFERENCE_ENV), enabled(CUDA_REFERENCE_ENV))
+        let (cpu, cuda) = (enabled(CPU_REFERENCE_ENV), enabled(CUDA_REFERENCE_ENV));
+        Ok(Self::select(cpu, cuda)?.map(|backend| (backend, cpu || cuda)))
     }
+
+    const NATIVE_CUDA_64: bool = cfg!(all(
+        feature = "native-cuda",
+        target_os = "linux",
+        target_pointer_width = "64"
+    ));
 
     /// The backend of an unset choice: CUDA in a native-cuda Linux build, else the CPU on a
     /// 64-bit build; `None` where neither serves.
     fn default_backend() -> Option<Self> {
-        if cfg!(all(
-            feature = "native-cuda",
-            target_os = "linux",
-            target_pointer_width = "64"
-        )) {
+        if Self::NATIVE_CUDA_64 {
             Some(Self::Cuda)
         } else if cfg!(target_pointer_width = "64") {
             Some(Self::Cpu)
@@ -138,15 +141,7 @@ impl TextBackend {
                 "select one Inkling backend with {CPU_REFERENCE_ENV}=1 or {CUDA_REFERENCE_ENV}=1"
             ))),
             (true, false) if cfg!(target_pointer_width = "64") => Ok(Some(Self::Cpu)),
-            (false, true)
-                if cfg!(all(
-                    feature = "native-cuda",
-                    target_os = "linux",
-                    target_pointer_width = "64"
-                )) =>
-            {
-                Ok(Some(Self::Cuda))
-            }
+            (false, true) if Self::NATIVE_CUDA_64 => Ok(Some(Self::Cuda)),
             (true, false) => Err(EngError::BadRequest(
                 "Inkling CPU serving requires a 64-bit build".into(),
             )),

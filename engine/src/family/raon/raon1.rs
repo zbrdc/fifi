@@ -554,15 +554,22 @@ pub(crate) fn parse_loop_passes(text: &str) -> Result<usize, EngError> {
     }
 }
 
-/// Resolves `FIFI_RAON_LOOP_PASSES` (default `1`).
-pub(crate) fn planned_loop_passes() -> Result<usize, EngError> {
+/// Resolves `FIFI_RAON_LOOP_PASSES` (default `1`) together with whether it came from the
+/// environment, keeping a single authoritative production reader for the switch.
+pub(crate) fn resolved_loop_passes() -> Result<(usize, bool), EngError> {
     let Some(raw) = std::env::var_os("FIFI_RAON_LOOP_PASSES") else {
-        return Ok(1);
+        return Ok((1, false));
     };
-    parse_loop_passes(
+    let passes = parse_loop_passes(
         raw.to_str()
             .ok_or_else(|| EngError::BadRequest("FIFI_RAON_LOOP_PASSES must be UTF-8".into()))?,
-    )
+    )?;
+    Ok((passes, true))
+}
+
+/// Resolves `FIFI_RAON_LOOP_PASSES` (default `1`).
+pub(crate) fn planned_loop_passes() -> Result<usize, EngError> {
+    resolved_loop_passes().map(|(passes, _)| passes)
 }
 
 #[cfg(feature = "native-cuda")]

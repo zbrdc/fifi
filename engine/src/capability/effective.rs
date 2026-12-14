@@ -646,6 +646,87 @@ pub(crate) fn flint_effective_for_build() -> Result<Vec<EffectiveSetting>, crate
     }
 }
 
+/// Resolved configuration inputs for any serving family whose starter builds an engine without
+/// a family-specific `EffectiveSetting` view (`q36_effective`, `flash_mlx_effective`,
+/// `flint_effective_for_build`).
+///
+/// Every populated field reflects a genuinely resolved value and its origin; optional fields stay
+/// `None` rather than guessing when a backend determines a property dynamically after load.
+#[derive(Clone, Debug)]
+pub(crate) struct ServedEffectiveInput {
+    pub(crate) backend: &'static str,
+    pub(crate) backend_origin: Origin,
+    pub(crate) weight_format: &'static str,
+    pub(crate) weight_format_origin: Origin,
+    pub(crate) checkpoint: Option<String>,
+    pub(crate) context_limit: u32,
+    pub(crate) context_limit_origin: Origin,
+    pub(crate) kv_dtype: Option<(String, Origin)>,
+    pub(crate) kv_transform: Option<(String, Origin)>,
+    pub(crate) activation_dtype: Option<(String, Origin)>,
+    pub(crate) accumulation_dtype: Option<(String, Origin)>,
+    pub(crate) loop_passes: Option<(usize, Origin)>,
+    pub(crate) prefix_reuse: bool,
+    pub(crate) prefix_reuse_origin: Origin,
+    pub(crate) kv_disk: bool,
+    pub(crate) kv_disk_origin: Origin,
+}
+
+/// Extracts only the final file or directory name of a checkpoint path so `/v1/system` reports
+/// checkpoint identity without disclosing host filesystem directory layouts.
+pub(crate) fn checkpoint_label(path: &std::path::Path) -> Option<String> {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+}
+
+/// Renders resolved configuration rows for a serving engine through the shared [`EffectiveSetting`]
+/// contract consumed by `GET /v1/system`, WebGUI diagnostics, and `fifieval` provenance.
+pub(crate) fn served_effective(input: &ServedEffectiveInput) -> Vec<EffectiveSetting> {
+    let mut rows = vec![
+        row("backend", input.backend.to_string(), input.backend_origin),
+        row(
+            "weight_format",
+            input.weight_format.to_string(),
+            input.weight_format_origin,
+        ),
+    ];
+    if let Some(checkpoint) = &input.checkpoint {
+        rows.push(row("checkpoint", checkpoint.clone(), Origin::ConfigFile));
+    }
+    rows.push(row(
+        "context_limit",
+        input.context_limit.to_string(),
+        input.context_limit_origin,
+    ));
+    if let Some((value, origin)) = &input.kv_dtype {
+        rows.push(row("kv_dtype", value.clone(), *origin));
+    }
+    if let Some((value, origin)) = &input.kv_transform {
+        rows.push(row("kv_transform", value.clone(), *origin));
+    }
+    if let Some((value, origin)) = &input.activation_dtype {
+        rows.push(row("activation_dtype", value.clone(), *origin));
+    }
+    if let Some((value, origin)) = &input.accumulation_dtype {
+        rows.push(row("accumulation_dtype", value.clone(), *origin));
+    }
+    if let Some((passes, origin)) = input.loop_passes {
+        rows.push(row("loop_passes", passes.to_string(), origin));
+    }
+    rows.push(row(
+        "prefix_reuse",
+        if input.prefix_reuse { "on" } else { "off" }.to_string(),
+        input.prefix_reuse_origin,
+    ));
+    rows.push(row(
+        "kv_disk",
+        if input.kv_disk { "on" } else { "off" }.to_string(),
+        input.kv_disk_origin,
+    ));
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Origin, q36_effective};
@@ -668,6 +749,50 @@ mod tests {
             .find(|r| r.key == key)
             .unwrap_or_else(|| panic!("no row {key}"))
             .origin
+    }
+
+    #[test]
+    fn served_effective_reports_shared_provenance_and_sanitizes_checkpoint_path() {
+        let input = super::ServedEffectiveInput {
+            backend: "cuda",
+            backend_origin: Origin::Derived,
+            weight_format: "gguf",
+            weight_format_origin: Origin::Derived,
+            checkpoint: super::checkpoint_label(Path::new(
+                "/media/local/models/raon-1-mini-preview-Q4_K_M.gguf",
+            )),
+            context_limit: 8192,
+            context_limit_origin: Origin::ConfigFile,
+            kv_dtype: None,
+            kv_transform: None,
+            activation_dtype: None,
+            accumulation_dtype: None,
+            loop_passes: Some((2, Origin::Environment)),
+            prefix_reuse: true,
+            prefix_reuse_origin: Origin::Default,
+            kv_disk: false,
+            kv_disk_origin: Origin::Default,
+        };
+        let rows = super::served_effective(&input);
+        let value_of = |key: &str| {
+            rows.iter()
+                .find(|r| r.key == key)
+                .map(|r| (r.value.as_str(), r.origin))
+        };
+        assert_eq!(value_of("backend"), Some(("cuda", Origin::Derived)));
+        assert_eq!(value_of("weight_format"), Some(("gguf", Origin::Derived)));
+        assert_eq!(
+            value_of("checkpoint"),
+            Some(("raon-1-mini-preview-Q4_K_M.gguf", Origin::ConfigFile))
+        );
+        assert_eq!(
+            value_of("context_limit"),
+            Some(("8192", Origin::ConfigFile))
+        );
+        assert_eq!(value_of("loop_passes"), Some(("2", Origin::Environment)));
+        assert_eq!(value_of("prefix_reuse"), Some(("on", Origin::Default)));
+        assert_eq!(value_of("kv_disk"), Some(("off", Origin::Default)));
+        assert_eq!(value_of("kv_dtype"), None);
     }
 
     #[test]

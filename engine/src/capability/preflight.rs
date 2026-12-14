@@ -998,7 +998,7 @@ fn inkling2_preflight(
 ) -> PreflightReport {
     use crate::family::inkling2::{self, DEFAULT_TEXT_CONTEXT, FAMILY, TextBackend, TextSpec};
 
-    let selection = TextBackend::from_env();
+    let selection = TextBackend::from_env().map(|opt| opt.map(|(backend, _)| backend));
     let backend = selection.as_ref().ok().copied().flatten();
     let context = candidate.context_limit.unwrap_or_else(|| {
         if backend.is_none() {

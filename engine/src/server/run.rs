@@ -956,6 +956,69 @@ fn load_flint_gguf_bundle(
     }
 }
 
+/// Builds shared `EffectiveSetting` rows for any serving family without a family-specific
+/// effective-settings view, using the exact resolved values and origins known at startup.
+#[allow(clippy::too_many_arguments)]
+fn shared_served_effective(
+    backend: &'static str,
+    backend_origin: crate::capability::effective::Origin,
+    weight_format: &'static str,
+    checkpoint_path: &Path,
+    context_limit: u32,
+    context_limit_origin: crate::capability::effective::Origin,
+    prefix_reuse: bool,
+    prefix_reuse_origin: crate::capability::effective::Origin,
+    kv_disk: bool,
+    loop_passes: Option<(usize, crate::capability::effective::Origin)>,
+) -> Vec<crate::capability::effective::EffectiveSetting> {
+    use crate::capability::effective::{
+        Origin, ServedEffectiveInput, checkpoint_label, served_effective,
+    };
+    let kv_disk_origin = if kv_disk {
+        Origin::ConfigFile
+    } else {
+        Origin::Default
+    };
+    served_effective(&ServedEffectiveInput {
+        backend,
+        backend_origin,
+        weight_format,
+        weight_format_origin: Origin::Derived,
+        checkpoint: checkpoint_label(checkpoint_path),
+        context_limit,
+        context_limit_origin,
+        kv_dtype: None,
+        kv_transform: None,
+        activation_dtype: None,
+        accumulation_dtype: None,
+        loop_passes,
+        prefix_reuse,
+        prefix_reuse_origin,
+        kv_disk,
+        kv_disk_origin,
+    })
+}
+
+fn prefix_reuse_origin_of(
+    config: &EngineConfig,
+    ignored: bool,
+) -> crate::capability::effective::Origin {
+    use crate::capability::effective::Origin;
+    match (config.prefix_reuse.is_some(), ignored) {
+        (true, true) => Origin::IgnoredOnThisBackend,
+        (true, false) => Origin::ConfigFile,
+        (false, _) => Origin::Default,
+    }
+}
+
+fn context_origin_of(config: &EngineConfig) -> crate::capability::effective::Origin {
+    if config.context_limit.is_some() {
+        crate::capability::effective::Origin::ConfigFile
+    } else {
+        crate::capability::effective::Origin::Derived
+    }
+}
+
 fn start_flint(
     config: &EngineConfig,
     prefix_reuse: bool,
@@ -969,6 +1032,7 @@ fn start_flint(
                 .as_ref()
                 .map(|options| options.checked().map_err(EngError::BadRequest))
                 .transpose()?;
+            let kv_disk = kv_cache.is_some();
             let (engine, bundle, context_limit) =
                 crate::family::step::metal_serve::start_flint_entry(
                     &config.model_dir,
@@ -978,11 +1042,23 @@ fn start_flint(
                     kv_cache,
                     ready_note,
                 )?;
+            let effective = shared_served_effective(
+                "metal",
+                crate::capability::effective::Origin::Derived,
+                "gguf",
+                &config.model_dir,
+                context_limit,
+                context_origin_of(config),
+                prefix_reuse,
+                prefix_reuse_origin_of(config, false),
+                kv_disk,
+                None,
+            );
             return Ok(StartedEngine {
                 engine,
                 bundle: Arc::new(bundle),
                 context_limit,
-                effective: Vec::new(),
+                effective,
             });
         }
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -1002,10 +1078,12 @@ fn start_flint(
                 .as_ref()
                 .map(|opts| opts.checked().map_err(EngError::BadRequest))
                 .transpose()?;
+            let kv_disk = kv_cache.is_some();
             let limits = crate::weights::GgufLimits {
                 max_header_bytes: 128 << 20,
                 max_tensor_bytes: 8 << 30,
             };
+            let checkpoint_path = file.clone();
             let (engine, context_limit) = crate::family::qwen::cuda::serve::start_flint(
                 file,
                 limits,
@@ -1018,11 +1096,23 @@ fn start_flint(
                 prefix_reuse,
                 crate::family::step::prefill_geometry::PrefillGeometry::default(),
             )?;
+            let effective = shared_served_effective(
+                "cuda",
+                crate::capability::effective::Origin::Derived,
+                "gguf",
+                &checkpoint_path,
+                context_limit,
+                context_origin_of(config),
+                prefix_reuse,
+                prefix_reuse_origin_of(config, false),
+                kv_disk,
+                None,
+            );
             return Ok(StartedEngine {
                 engine,
                 bundle: Arc::new(bundle),
                 context_limit,
-                effective: Vec::new(),
+                effective,
             });
         }
         #[cfg(not(any(
@@ -1068,6 +1158,7 @@ fn start_inkling(
         .map(crate::family::kv_disk::KvCacheOptions::checked)
         .transpose()
         .map_err(EngError::BadRequest)?;
+    let kv_disk = kv_cache.is_some();
     let (engine, bundle, context_limit) = inkling2_mini::factory::start_engine(
         &config.model_dir,
         &config.tokenizer_dir,
@@ -1076,11 +1167,40 @@ fn start_inkling(
         kv_cache,
         ready_note,
     )?;
+    #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+    let backend =
+        if inkling2_mini::factory::uses_mlx_backend(&config.model_dir, config.context_limit) {
+            "mlx"
+        } else {
+            "metal"
+        };
+    #[cfg(not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")))]
+    let backend = "metal";
+    #[cfg(target_pointer_width = "64")]
+    let weight_format = if crate::family::inkling2::gguf_path(&config.model_dir)?.is_some() {
+        "gguf"
+    } else {
+        "safetensors"
+    };
+    #[cfg(not(target_pointer_width = "64"))]
+    let weight_format = "safetensors";
+    let effective = shared_served_effective(
+        backend,
+        crate::capability::effective::Origin::Derived,
+        weight_format,
+        &config.model_dir,
+        context_limit,
+        context_origin_of(config),
+        prefix_reuse,
+        prefix_reuse_origin_of(config, false),
+        kv_disk && backend != "mlx",
+        None,
+    );
     Ok(StartedEngine {
         engine,
         bundle: Arc::new(bundle),
         context_limit,
-        effective: Vec::new(),
+        effective,
     })
 }
 
@@ -1098,6 +1218,7 @@ fn start_flash(
         .map(crate::family::kv_disk::KvCacheOptions::checked)
         .transpose()
         .map_err(EngError::BadRequest)?;
+    let kv_disk = kv_cache.is_some();
     let (started, settings) = factory::start_engine_resolved_with_kv(
         &config.model_dir,
         &config.tokenizer_dir,
@@ -1107,7 +1228,6 @@ fn start_flash(
         prefix_reuse,
         ready_note,
     )?;
-    // A GGUF start reports no settings (it serves on CUDA from its own metadata): no MLX rows.
     let effective = match settings.as_ref().filter(|settings| settings.cuda.is_none()) {
         Some(settings) => crate::capability::effective::flash_mlx_effective(
             config
@@ -1117,7 +1237,32 @@ fn start_flash(
             &env,
             settings,
         ),
-        None => Vec::new(),
+        None => {
+            let weight_format = if settings.is_some() { "exl3" } else { "gguf" };
+            let context_origin = if config
+                .flash_next
+                .as_ref()
+                .and_then(|opts| opts.context)
+                .is_some()
+            {
+                crate::capability::effective::Origin::ConfigFile
+            } else {
+                crate::capability::effective::Origin::Derived
+            };
+            let staged_gguf = settings.is_none() && env.gguf_serve().unwrap_or(false);
+            shared_served_effective(
+                "cuda",
+                crate::capability::effective::Origin::Derived,
+                weight_format,
+                &config.model_dir,
+                started.context_limit,
+                context_origin,
+                prefix_reuse,
+                prefix_reuse_origin_of(config, false),
+                kv_disk && !staged_gguf,
+                None,
+            )
+        }
     };
     Ok(StartedEngine {
         engine: started.engine,
@@ -1170,11 +1315,27 @@ fn start_nemotron(
         config.nemotron.as_ref(),
         ready_note,
     )?;
+    let backend = match config.nemotron.as_ref().map(|opts| opts.backend.as_str()) {
+        Some("cpu_reference") => "cpu_reference",
+        _ => "cuda",
+    };
+    let effective = shared_served_effective(
+        backend,
+        crate::capability::effective::Origin::ConfigFile,
+        "safetensors",
+        &config.model_dir,
+        started.context_limit,
+        crate::capability::effective::Origin::ConfigFile,
+        false,
+        prefix_reuse_origin_of(config, true),
+        false,
+        None,
+    );
     Ok(StartedEngine {
         engine: started.engine,
         bundle: Arc::new(started.bundle),
         context_limit: started.context_limit,
-        effective: Vec::new(),
+        effective,
     })
 }
 
@@ -1201,6 +1362,14 @@ fn start_gemma4(
     #[cfg(feature = "native-cuda")]
     {
         gemma4::serve::check_checkpoint(&config.model_dir)?;
+        let gemma_kv_cache = config
+            .gemma4
+            .as_ref()
+            .and_then(|options| options.kv_cache.as_ref())
+            .map(crate::family::kv_disk::KvCacheOptions::checked)
+            .transpose()
+            .map_err(|message| EngError::BadRequest(format!("engine config: {message}")))?;
+        let kv_disk = gemma_kv_cache.is_some();
         let started = gemma4::serve::start_bolt_engine(
             &config.model_dir,
             &config.tokenizer_dir,
@@ -1210,20 +1379,26 @@ fn start_gemma4(
                 .gemma4
                 .as_ref()
                 .and_then(gemma4::Gemma4Options::prompt_rows),
-            config
-                .gemma4
-                .as_ref()
-                .and_then(|options| options.kv_cache.as_ref())
-                .map(crate::family::kv_disk::KvCacheOptions::checked)
-                .transpose()
-                .map_err(|message| EngError::BadRequest(format!("engine config: {message}")))?,
+            gemma_kv_cache,
             _prefix_reuse,
         )?;
+        let effective = shared_served_effective(
+            "cuda",
+            crate::capability::effective::Origin::Derived,
+            "gguf",
+            &config.model_dir,
+            started.context_limit,
+            context_origin_of(config),
+            _prefix_reuse,
+            prefix_reuse_origin_of(config, false),
+            kv_disk,
+            None,
+        );
         Ok(StartedEngine {
             engine: started.engine,
             bundle: Arc::new(started.bundle),
             context_limit: started.context_limit,
-            effective: Vec::new(),
+            effective,
         })
     }
     #[cfg(not(feature = "native-cuda"))]
@@ -1235,13 +1410,30 @@ fn start_sensenova(
     _prefix_reuse: bool,
     ready_note: ReadyNote,
 ) -> Result<StartedEngine, EngError> {
-    let started =
+    let (started, cuda) =
         sensenova::serve::start_engine(&config.model_dir, config.context_limit, ready_note)?;
+    let (backend, backend_origin) = if cuda {
+        ("cuda", crate::capability::effective::Origin::Environment)
+    } else {
+        ("cpu", crate::capability::effective::Origin::Default)
+    };
+    let effective = shared_served_effective(
+        backend,
+        backend_origin,
+        "gguf",
+        &config.model_dir,
+        started.context_limit,
+        context_origin_of(config),
+        false,
+        prefix_reuse_origin_of(config, true),
+        false,
+        None,
+    );
     Ok(StartedEngine {
         engine: started.engine,
         bundle: Arc::new(started.bundle),
         context_limit: started.context_limit,
-        effective: Vec::new(),
+        effective,
     })
 }
 
@@ -1273,6 +1465,13 @@ fn start_raon1(
         .as_ref()
         .map(|opts| opts.checked().map_err(EngError::BadRequest))
         .transpose()?;
+    let kv_disk = kv_cache.is_some();
+    let (loop_passes, loop_from_env) = raon1::resolved_loop_passes()?;
+    let loop_origin = if loop_from_env {
+        crate::capability::effective::Origin::Environment
+    } else {
+        crate::capability::effective::Origin::Default
+    };
     let started = raon1::serve::start_raon1_engine(
         file,
         config.context_limit,
@@ -1281,11 +1480,23 @@ fn start_raon1(
         prefix_reuse,
         ready_note,
     )?;
+    let effective = shared_served_effective(
+        "cuda",
+        crate::capability::effective::Origin::Derived,
+        "gguf",
+        file,
+        started.context_limit,
+        context_origin_of(config),
+        prefix_reuse,
+        prefix_reuse_origin_of(config, false),
+        kv_disk,
+        Some((loop_passes, loop_origin)),
+    );
     Ok(StartedEngine {
         engine: started.engine,
         bundle: Arc::new(started.bundle),
         context_limit: started.context_limit,
-        effective: Vec::new(),
+        effective,
     })
 }
 
@@ -1320,6 +1531,7 @@ fn start_minicpm5(
         .as_ref()
         .map(|opts| opts.checked().map_err(EngError::BadRequest))
         .transpose()?;
+    let kv_disk = kv_cache.is_some();
     let started = minicpm5::serve::start_minicpm5_engine(
         file,
         config.context_limit,
@@ -1328,11 +1540,23 @@ fn start_minicpm5(
         prefix_reuse,
         ready_note,
     )?;
+    let effective = shared_served_effective(
+        "cuda",
+        crate::capability::effective::Origin::Derived,
+        "gguf",
+        file,
+        started.context_limit,
+        context_origin_of(config),
+        prefix_reuse,
+        prefix_reuse_origin_of(config, false),
+        kv_disk,
+        None,
+    );
     Ok(StartedEngine {
         engine: started.engine,
         bundle: Arc::new(started.bundle),
         context_limit: started.context_limit,
-        effective: Vec::new(),
+        effective,
     })
 }
 
@@ -1342,17 +1566,26 @@ fn start_inkling2(
     ready_note: ReadyNote,
 ) -> Result<StartedEngine, EngError> {
     use crate::family::inkling2;
-    let backend = inkling2::TextBackend::from_env()?
+    let (backend, backend_from_env) = inkling2::TextBackend::from_env()?
         .ok_or_else(|| EngError::BadRequest(inkling2::enable_text_backend()))?;
     #[cfg(target_pointer_width = "64")]
     {
-        let context = config.context_limit.or(inkling2::env_text_context()?);
+        let env_context = inkling2::env_text_context()?;
+        let context = config.context_limit.or(env_context);
+        let context_origin = if config.context_limit.is_some() {
+            crate::capability::effective::Origin::ConfigFile
+        } else if env_context.is_some() {
+            crate::capability::effective::Origin::Environment
+        } else {
+            crate::capability::effective::Origin::Derived
+        };
         let kv_cache = config
             .kv_cache
             .as_ref()
             .map(crate::family::kv_disk::KvCacheOptions::checked)
             .transpose()
             .map_err(EngError::BadRequest)?;
+        let kv_disk = kv_cache.is_some();
         let (engine, bundle, context_limit) = inkling2::start_engine(
             backend,
             &config.model_dir,
@@ -1364,16 +1597,42 @@ fn start_inkling2(
             },
             ready_note,
         )?;
+        let backend_name = match backend {
+            inkling2::TextBackend::Cpu => "cpu",
+            inkling2::TextBackend::Cuda => "cuda",
+        };
+        let backend_origin = if backend_from_env {
+            crate::capability::effective::Origin::Environment
+        } else {
+            crate::capability::effective::Origin::Default
+        };
+        let weight_format = if inkling2::gguf_path(&config.model_dir)?.is_some() {
+            "gguf"
+        } else {
+            "safetensors"
+        };
+        let effective = shared_served_effective(
+            backend_name,
+            backend_origin,
+            weight_format,
+            &config.model_dir,
+            context_limit,
+            context_origin,
+            prefix_reuse,
+            prefix_reuse_origin_of(config, false),
+            kv_disk,
+            None,
+        );
         Ok(StartedEngine {
             engine,
             bundle: Arc::new(bundle),
             context_limit,
-            effective: Vec::new(),
+            effective,
         })
     }
     #[cfg(not(target_pointer_width = "64"))]
     {
-        let _ = (backend, config, ready_note, prefix_reuse);
+        let _ = (backend, backend_from_env, config, ready_note, prefix_reuse);
         Err(EngError::BadRequest(
             "Inkling text serving requires a 64-bit build".into(),
         ))
@@ -1390,6 +1649,7 @@ fn start_mellum(
         .as_ref()
         .map(|options| options.checked().map_err(EngError::BadRequest))
         .transpose()?;
+    let kv_disk = kv_cache.is_some();
     let (engine, bundle, context_limit) = crate::family::step::metal_serve::start_mellum_entry(
         &config.model_dir,
         &config.tokenizer_dir,
@@ -1398,11 +1658,23 @@ fn start_mellum(
         kv_cache,
         ready_note,
     )?;
+    let effective = shared_served_effective(
+        "metal",
+        crate::capability::effective::Origin::Derived,
+        "gguf",
+        &config.model_dir,
+        context_limit,
+        context_origin_of(config),
+        prefix_reuse,
+        prefix_reuse_origin_of(config, false),
+        kv_disk,
+        None,
+    );
     Ok(StartedEngine {
         engine,
         bundle: Arc::new(bundle),
         context_limit,
-        effective: Vec::new(),
+        effective,
     })
 }
 
