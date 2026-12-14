@@ -5,8 +5,10 @@ use super::{
 };
 use crate::EngError;
 use crate::kernels::cuda::context::{
-    Claim, CudaContext, DeviceBuffer, DeviceRange, DeviceStream, require_apart, require_fit,
+    Claim, CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, PinnedBuf,
+    require_apart, require_fit,
 };
+use crate::kernels::kv8_cpu_attn::Kv8CpuPartial;
 
 /// Only this owner exposes scratch to kernels; a pass borrows it exclusively.
 /// Paged resource planning must replace the old arena part term, not retain both.
@@ -231,6 +233,88 @@ impl PagedQ8Pass<'_> {
         )?;
         self.next += active;
         Ok(active)
+    }
+
+    /// Uploads one host-computed [`Kv8CpuPartial`] into partial slot `self.next` of the paged
+    /// scratch buffer via `copy_stream` + `part_pinned` (`16.125 KiB` for Qwen3.6 instead of
+    /// streaming hundreds of MiB of cold KV over PCIe), joins `self.stream` to `part_done_ev`,
+    /// and advances `self.next += 1`.
+    ///
+    /// Caller guarantees `copy_stream` is already ordered after any prior pass's combine on
+    /// `self.scratch` (e.g. via the current layer's `q_ready` event) and `part_pinned` is idle.
+    pub(crate) fn push_host_partial(
+        &mut self,
+        partial: &Kv8CpuPartial,
+        copy_stream: &DeviceStream,
+        part_pinned: &mut PinnedBuf,
+        part_done_ev: &DeviceEvent,
+    ) -> Result<(), EngError> {
+        let shape = self.scratch.shape;
+        if self.next >= PAGED_SPLITS {
+            return Err(rule("paged pass", "host partial exceeds PAGED_SPLITS"));
+        }
+        if partial.n_head != shape.n_head
+            || partial.n_kv_head != shape.n_kv_head
+            || partial.head_dim != shape.head_dim
+        {
+            return Err(rule(
+                "paged pass",
+                "host partial geometry differs from paged scratch",
+            ));
+        }
+        let gqa = shape.n_head / shape.n_kv_head;
+        let ml_stride = gqa * 2 * 4;
+        let ac_stride = gqa * shape.head_dim * 4;
+        let ac_base = shape.n_kv_head * PAGED_SPLITS * ml_stride;
+        let (ml_per_kvh, ac_per_kvh) = partial.pack_paged_slot_payloads();
+        let total_bytes = shape.n_kv_head * (ml_stride + ac_stride);
+        if part_pinned.len() < total_bytes {
+            return Err(rule("paged pass", "host partial pinned buffer too small"));
+        }
+        part_pinned.fill(total_bytes, |dst| {
+            let mut off = 0usize;
+            for kvh in 0..shape.n_kv_head {
+                dst[off..off + ml_stride].copy_from_slice(&ml_per_kvh[kvh]);
+                off += ml_stride;
+                dst[off..off + ac_stride].copy_from_slice(&ac_per_kvh[kvh]);
+                off += ac_stride;
+            }
+            Ok(())
+        })?;
+        let slot = self.next;
+        let mut pin_off = 0usize;
+        for kvh in 0..shape.n_kv_head {
+            let cell = kvh * PAGED_SPLITS + slot;
+            let ml_dst = self.scratch.buffer.range(cell * ml_stride, ml_stride)?;
+            if let Err(err) = self
+                .ctx
+                .copy_from_pinned(copy_stream, part_pinned, pin_off, ml_dst)
+            {
+                if part_pinned.pending_stream().is_some() {
+                    let _ = copy_stream.record(part_done_ev);
+                }
+                return Err(err);
+            }
+            pin_off += ml_stride;
+            let ac_dst = self
+                .scratch
+                .buffer
+                .range(ac_base + cell * ac_stride, ac_stride)?;
+            if let Err(err) = self
+                .ctx
+                .copy_from_pinned(copy_stream, part_pinned, pin_off, ac_dst)
+            {
+                if part_pinned.pending_stream().is_some() {
+                    let _ = copy_stream.record(part_done_ev);
+                }
+                return Err(err);
+            }
+            pin_off += ac_stride;
+        }
+        copy_stream.record(part_done_ev)?;
+        self.stream.wait(part_done_ev)?;
+        self.next += 1;
+        Ok(())
     }
 
     /// Consumes a complete generation; output is valid after the stream drains.

@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 #![cfg_attr(
-    not(test),
+    not(any(test, feature = "native-cuda")),
     allow(dead_code, reason = "staged for host-RAM cold-KV decode integration")
 )]
 //! AVX-512 (F, BW, VL, F16C, FMA) host-RAM KV8 cold-block attention.

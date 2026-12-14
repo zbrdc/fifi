@@ -64,7 +64,10 @@ use crate::kernels::cuda::resident::sparse_decode::{SparseDecodeData, SparseDeco
 use crate::kernels::cuda::resident::sparse_score::{SparseScoreData, SparseScoreShape};
 use crate::kernels::cuda::resident::sparse_sketch::{SparseSketchData, SparseSketchShape};
 use crate::kernels::cuda::resident::sparse_topk::{SparseTopkData, SparseTopkShape};
-use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream};
+use crate::kernels::cuda::{
+    CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, PinnedBuf,
+};
+use crate::kernels::kv8_cpu_attn::{Kv8ColdBlockRef, Kv8CpuAttnEngine};
 use crate::sched::dormant_recall::{BlockResidency, DormantBlockConfig, DormantBlockTracker};
 use crate::weights::GgufHeader;
 
@@ -158,6 +161,7 @@ pub(crate) struct DormantExecConfig {
     pub(crate) stall_threshold: f32,
     pub(crate) zero_evicted: bool,
     pub(crate) compact_vram: bool,
+    pub(crate) host_attn: bool,
     pub(crate) park_budget_bytes: u64,
     pub(crate) nvme_dir: Option<PathBuf>,
     pub(crate) nvme_max_bytes: Option<u64>,
@@ -217,6 +221,7 @@ impl DormantExecConfig {
         let target_mass = parse_f32_env("FIFI_KV_DORMANT_TARGET_MASS", 0.97)?;
         let zero_evicted = parse_bool_env("FIFI_KV_DORMANT_ZERO_EVICTED", true)?;
         let compact_vram = parse_bool_env("FIFI_KV_DORMANT_COMPACT_VRAM", true)?;
+        let host_attn = parse_bool_env("FIFI_KV_DORMANT_HOST_ATTN", false)?;
         let storage = HoneycombStorageConfig::from_env(bt)?;
 
         let cfg = Self {
@@ -238,6 +243,7 @@ impl DormantExecConfig {
             stall_threshold: STALL_THRESHOLD_DEFAULT,
             zero_evicted,
             compact_vram,
+            host_attn,
             park_budget_bytes: storage.park_budget_bytes,
             nvme_dir: storage.nvme_dir,
             nvme_max_bytes: storage.nvme_max_bytes,
@@ -464,6 +470,66 @@ struct SlotScratch {
     phys_counts: DeviceBuffer,
 }
 
+/// Host-RAM cold-KV attention partial state (`FIFI_KV_DORMANT_HOST_ATTN=1`): computes exact FP32
+/// online-softmax partials over RAM-resident cold KV blocks directly in host DDR5, transferring
+/// only `q` D2H (`16 KiB`) and one partial slot H2D (`16.125 KiB`) instead of streaming cold KV
+/// across PCIe.
+struct HostColdAttnState {
+    engine: Kv8CpuAttnEngine,
+    q_pinned: PinnedBuf,
+    q_host: Vec<f32>,
+    q_ready_ev: DeviceEvent,
+    q_done_ev: DeviceEvent,
+    part_pinned: PinnedBuf,
+    part_done_ev: DeviceEvent,
+}
+
+impl HostColdAttnState {
+    fn new(
+        ctx: &CudaContext,
+        heads_q: usize,
+        heads_kv: usize,
+        head_dim: usize,
+    ) -> Result<Self, EngError> {
+        let physical_cores = std::thread::available_parallelism()
+            .map(|n| (n.get() / 2).max(1))
+            .unwrap_or(4)
+            .clamp(1, 16);
+        let engine = Kv8CpuAttnEngine::new(physical_cores)?;
+        let q_floats = heads_q
+            .checked_mul(head_dim)
+            .ok_or_else(|| bad_request("host cold attn q size overflow"))?;
+        let q_bytes = q_floats
+            .checked_mul(4)
+            .ok_or_else(|| bad_request("host cold attn q byte overflow"))?;
+        let gqa = heads_q / heads_kv.max(1);
+        let part_bytes = heads_kv
+            .checked_mul(gqa)
+            .and_then(|v| v.checked_mul(head_dim + 2))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| bad_request("host cold attn partial byte overflow"))?;
+        Ok(Self {
+            engine,
+            q_pinned: ctx.pinned_buf(q_bytes.max(16))?,
+            q_host: vec![0.0; q_floats],
+            q_ready_ev: ctx.event()?,
+            q_done_ev: ctx.host_sync_event()?,
+            part_pinned: ctx.pinned_buf(part_bytes.max(16))?,
+            part_done_ev: ctx.host_sync_event()?,
+        })
+    }
+
+    fn drain_pending(&mut self) -> Result<(), EngError> {
+        if self.q_pinned.pending_stream().is_some() {
+            self.q_pinned.wait(&self.q_done_ev)?;
+        }
+        if self.part_pinned.pending_stream().is_some() {
+            self.part_pinned.wait(&self.part_done_ev)?;
+        }
+        Ok(())
+    }
+}
+
 struct BoundedHotExec {
     hot_pool_blocks: usize,
     hot_pool_rows: usize,
@@ -475,6 +541,7 @@ struct BoundedHotExec {
     stage_compute_done: [DeviceEvent; 2],
     stage_in_use: Cell<[bool; 2]>,
     cold_ping_pong: RefCell<PinnedPingPong>,
+    host_attn: Option<RefCell<HostColdAttnState>>,
     paged_scratches: RefCell<Vec<PagedQ8Scratch>>,
     phys_pos_buf: DeviceBuffer,
 }
@@ -824,6 +891,16 @@ impl StepDormantExecutor {
                     .ok_or_else(|| bad_request("cold ping-pong byte size overflow"))?
                     .max(1);
                 let cold_ping_pong = PinnedPingPong::new(ctx, cold_slot_bytes)?;
+                let host_attn = if config.host_attn {
+                    let state = HostColdAttnState::new(ctx, heads_q, heads_kv, head_dim)?;
+                    eprintln!(
+                        "dormant_exec: FIFI_KV_DORMANT_HOST_ATTN=1 active (threads={}, heads_q={heads_q}, heads_kv={heads_kv}, head_dim={head_dim})",
+                        state.engine.threads(),
+                    );
+                    Some(RefCell::new(state))
+                } else {
+                    None
+                };
                 let paged_shape = AttnQ8Shape {
                     m: 1,
                     n_head: heads_q,
@@ -861,6 +938,7 @@ impl StepDormantExecutor {
                         stage_compute_done,
                         stage_in_use: Cell::new([false, false]),
                         cold_ping_pong: RefCell::new(cold_ping_pong),
+                        host_attn,
                         paged_scratches: RefCell::new(paged_scratches),
                         phys_pos_buf,
                     }),
@@ -994,6 +1072,9 @@ impl StepDormantExecutor {
         bounded: &BoundedHotExec,
     ) -> Result<(), EngError> {
         bounded.cold_ping_pong.borrow_mut().drain_pending()?;
+        if let Some(ha) = &bounded.host_attn {
+            ha.borrow_mut().drain_pending()?;
+        }
         let bt = self.config.block_tokens;
         let full_blocks = self.full_cache_rows.div_ceil(bt);
         let hot_plane_bytes =
@@ -2529,26 +2610,49 @@ impl StepDormantExecutor {
             )));
         }
 
-        // Group cold blocks into contiguous waves (putting any partial cold block last).
-        let cold_waves: Vec<Vec<(usize, ChunkId)>> = cold_blocks
+        // When `FIFI_KV_DORMANT_HOST_ATTN=1` is armed, partition RAM-resident cold blocks for
+        // direct host-DDR5 AVX-512 partial evaluation (zero cold-KV PCIe transfer) and stream only
+        // remaining NVMe-resident blocks over PCIe.
+        let (ram_cold_entries, gpu_cold_blocks): (
+            Vec<(usize, std::sync::Arc<crate::family::parking::ParkedPayload>)>,
+            Vec<(usize, ChunkId)>,
+        ) = if bounded.host_attn.is_some() && !cold_blocks.is_empty() {
+            let pairs: Vec<(usize, ChunkId)> =
+                cold_blocks.iter().map(|&(b, cid, _)| (b, cid)).collect();
+            self.stages.borrow()[cache.slot].partition_ram_cold_payloads_readonly(&pairs)?
+        } else {
+            (
+                Vec::new(),
+                cold_blocks.iter().map(|&(b, cid, _)| (b, cid)).collect(),
+            )
+        };
+        let has_ram_partial = !ram_cold_entries.is_empty();
+        let host_slots = usize::from(has_ram_partial);
+
+        // Group remaining PCIe-staged cold blocks into contiguous waves.
+        let cold_waves: Vec<Vec<(usize, ChunkId)>> = gpu_cold_blocks
             .chunks(page_blocks)
-            .map(|chunk| chunk.iter().map(|&(b, cid, _)| (b, cid)).collect())
+            .map(|chunk| chunk.to_vec())
             .collect();
 
         let num_hot_ranges = hot_ranges.len();
         let num_cold_waves = cold_waves.len();
-        if num_hot_ranges + num_cold_waves == 0 || num_hot_ranges + num_cold_waves > PAGED_SPLITS {
+        if num_hot_ranges + num_cold_waves + host_slots == 0
+            || num_hot_ranges + num_cold_waves + host_slots > PAGED_SPLITS
+        {
             // Fall back to the legacy wave-by-wave loop if excessively fragmented.
             return Ok(false);
         }
 
-        // Budget `PAGED_SPLITS` (128) across hot ranges + cold waves to saturate all SMs.
+        // Budget `PAGED_SPLITS` (128) across hot ranges + cold waves + optional host partial slot.
         const MIN_SPLIT_KEYS: usize = 128;
-        let max_cold_budget = PAGED_SPLITS.saturating_sub(num_hot_ranges).min(48);
+        let max_cold_budget = PAGED_SPLITS
+            .saturating_sub(num_hot_ranges + host_slots)
+            .min(48);
         let cold_splits_per_wave = max_cold_budget
             .checked_div(num_cold_waves)
             .map_or(0, |splits| splits.clamp(1, 16));
-        let reserved_cold_slots = num_cold_waves * cold_splits_per_wave;
+        let reserved_cold_slots = num_cold_waves * cold_splits_per_wave + host_slots;
         let hot_slot_budget = PAGED_SPLITS.saturating_sub(reserved_cold_slots);
         let mut hot_splits: Vec<usize> = vec![1; num_hot_ranges];
         let extra_hot = hot_slot_budget.saturating_sub(num_hot_ranges);
@@ -2620,17 +2724,31 @@ impl StepDormantExecutor {
 
         let mut scratches = bounded.paged_scratches.borrow_mut();
         let mut ping_pong = bounded.cold_ping_pong.borrow_mut();
+        let q_row = query.slice(0, q_row_bytes)?;
 
-        // Overlap Step 1: kick off Cold Wave 0 H2D on `stage_copy_stream` BEFORE launching hot
-        // GPU attention so Wave 0's PCIe transfer runs in parallel with hot-pool attention.
+        // Overlap Step 1a: if computing RAM-cold attention on the host, enqueue the tiny 16 KiB
+        // query D2H on `stage_copy_stream` right after `attn_prep` (before GPU hot attention).
+        if has_ram_partial && let Some(ha_cell) = &bounded.host_attn {
+            let mut ha = ha_cell.borrow_mut();
+            if ha.q_pinned.pending_stream().is_some() {
+                ha.q_pinned.wait(&ha.q_done_ev)?;
+            }
+            io.stream.record(&ha.q_ready_ev)?;
+            bounded.stage_copy_stream.wait(&ha.q_ready_ev)?;
+            io.ctx
+                .copy_to_pinned(&bounded.stage_copy_stream, q_row, &mut ha.q_pinned, 0)?;
+            bounded.stage_copy_stream.record(&ha.q_done_ev)?;
+        }
+
+        // Overlap Step 1b: kick off PCIe Cold Wave 0 H2D on `stage_copy_stream` (for NVMe blocks
+        // or when host attention is disabled) BEFORE launching hot GPU attention.
         let mut wave_tokens_buf = [0usize; 2];
         if !cold_waves.is_empty() {
             wave_tokens_buf[0] = enqueue_cold_wave(0, 0, &mut ping_pong)?;
-        } else {
+        } else if !has_ram_partial {
             self.telemetry.borrow_mut().zero_fault_visits += 1;
         }
 
-        let q_row = query.slice(0, q_row_bytes)?;
         let mut pass = scratches[0].begin(
             io.ctx,
             io.stream,
@@ -2659,6 +2777,49 @@ impl StepDormantExecutor {
                 v_codes: hot_v_codes,
                 v_scales: hot_v_scales,
             })?;
+        }
+
+        // Overlap Step 2b: IN PARALLEL WITH GPU hot-pool attention, compute the exact FP32
+        // online-softmax partial over all RAM-resident cold blocks directly in host DDR5, then
+        // upload only the 16.125 KiB partial slot to `part`.
+        if has_ram_partial && let Some(ha_cell) = &bounded.host_attn {
+            let t0 = Instant::now();
+            let mut ha = ha_cell.borrow_mut();
+            ha.q_pinned.wait(&ha.q_done_ev)?;
+            {
+                let HostColdAttnState {
+                    q_pinned, q_host, ..
+                } = &mut *ha;
+                q_pinned.read_f32(0, q_host)?;
+            }
+            let ram_refs: Vec<Kv8ColdBlockRef<'_>> = ram_cold_entries
+                .iter()
+                .map(|(vt, payload)| Kv8ColdBlockRef {
+                    valid_tokens: *vt,
+                    payload: payload.kv_rows.as_slice(),
+                })
+                .collect();
+            let cpu_partial = ha
+                .engine
+                .attend_cold_blocks(hq, hkv, hd, dims.scale, &ha.q_host, &ram_refs)?;
+            if ha.part_pinned.pending_stream().is_some() {
+                ha.part_pinned.wait(&ha.part_done_ev)?;
+            }
+            let HostColdAttnState {
+                part_pinned,
+                part_done_ev,
+                ..
+            } = &mut *ha;
+            pass.push_host_partial(
+                &cpu_partial,
+                &bounded.stage_copy_stream,
+                part_pinned,
+                part_done_ev,
+            )?;
+            let us = t0.elapsed().as_secs_f64() * 1e6;
+            self.telemetry
+                .borrow_mut()
+                .record_visit(ram_cold_entries.len(), 0, 0, us);
         }
 
         // Overlap Step 3: double-buffered cold-wave attention. Enqueue Wave `w + 1` on
@@ -6847,6 +7008,7 @@ mod tests {
             stall_threshold: 0.1,
             zero_evicted: false,
             compact_vram: false,
+            host_attn: false,
             park_budget_bytes: 16 * 1024 * 1024,
             nvme_dir: None,
             nvme_max_bytes: None,

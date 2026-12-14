@@ -1,5 +1,5 @@
 #![cfg_attr(
-    not(test),
+    not(any(test, feature = "native-cuda")),
     allow(dead_code, reason = "staged for host-RAM cold-KV decode integration")
 )]
 //! Host-RAM-resident KV8 (`Int8G32`) cold-block decode attention partial engine.

@@ -4261,6 +4261,40 @@ impl DormantRecallStage {
         Ok((entries.len(), total_bytes, total_tokens))
     }
 
+    /// Partitions cold blocks into host-RAM-resident zero-copy payloads (`ram_entries`, served
+    /// directly in host DDR5 without PCIe KV transfer) and non-RAM blocks (`nvme_blocks`, which
+    /// still stream via NVMe + PCIe staging). Validates `chunk_id` and byte lengths fail-closed.
+    pub(crate) fn partition_ram_cold_payloads_readonly(
+        &self,
+        blocks: &[(usize, ChunkId)],
+    ) -> Result<(Vec<(usize, Arc<ParkedPayload>)>, Vec<(usize, ChunkId)>), EngError> {
+        let mut ram_entries = Vec::with_capacity(blocks.len());
+        let mut nvme_blocks = Vec::new();
+        for &(block_idx, chunk_id) in blocks {
+            let valid_tokens = self.verify_parked_entry(block_idx, chunk_id)?;
+            let key = block_park_key(
+                self.entry_id,
+                block_idx,
+                chunk_id,
+                &self.layout,
+                valid_tokens,
+            )?;
+            if let Some(payload) = self.store.peek_exact(&key) {
+                let expected_len = self.layout.block_payload_bytes(valid_tokens)?;
+                if payload.kv_rows.len() != expected_len {
+                    return Err(EngError::Checkpoint(format!(
+                        "dormant_stage: RAM cold block {block_idx} byte length {} != expected {expected_len}",
+                        payload.kv_rows.len()
+                    )));
+                }
+                ram_entries.push((valid_tokens, payload));
+            } else {
+                nvme_blocks.push((block_idx, chunk_id));
+            }
+        }
+        Ok((ram_entries, nvme_blocks))
+    }
+
     /// Reads a cold parked block payload from RAM `ParkStore` (O(1) zero-copy borrow of the
     /// immutable SHA-256-verified entry) or local `NvmeSpillFile` (full SHA-256 verification on
     /// every disk read) without evicting it or mutating residency state.
