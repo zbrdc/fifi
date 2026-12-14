@@ -249,6 +249,11 @@ pub(crate) fn compute_host_staging_budget(
 impl HostStagingBudget {
     /// A worker has two incoming buffers per other device, plus the mailbox.
     pub(crate) fn worker_device_bytes(&self, layout: MailboxLayout) -> Result<u64, EngError> {
+        if layout.cards > super::guard::MAX_LEASES {
+            return Err(EngError::MemoryPlan(
+                "worker ring exceeds the CUDA adapter lease limit".into(),
+            ));
+        }
         let incoming = layout.cards - 1;
         if incoming == 0 || self.active_edges != layout.cards * incoming {
             return Err(EngError::MemoryPlan(
@@ -1894,6 +1899,10 @@ mod tests {
         let full_staged = uniform_routes(3, RingTransport::HostStaged);
         let full_budget = compute_host_staging_budget(&full_staged, 4096).expect("full staged");
         assert_eq!(full_budget.active_edges, 6);
+        // Valid transport geometry need not fit one worker process.
+        let layout = MailboxLayout::new(3, 1024).unwrap();
+        assert!(matches!(full_budget.worker_device_bytes(layout),
+            Err(EngError::MemoryPlan(msg)) if msg.contains("lease limit")));
         assert!(mixed_budget.total_host_bytes < full_budget.total_host_bytes);
     }
 

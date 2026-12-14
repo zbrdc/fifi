@@ -704,12 +704,34 @@ fn checkpoint_placement_matches_the_two_card_manifest_at_256k() {
         &uploads,
     )
     .unwrap();
-    assert!(demand.pinned_bytes() > 0);
+    use super::step_plan::{KernelScratch, StepPlan};
+    use crate::family::decode_step::state_layout::StateLayout;
+    use crate::kernels::cuda::peer_ring::{MailboxLayout, combine_moe_sum_from_env};
+    let values = shape.hidden * (shape.moe.top_k + usize::from(combine_moe_sum_from_env()));
+    let mailbox = MailboxLayout::new(2, values).unwrap();
+    let stage = (values * size_of::<f32>()) as u64;
+    // Two sources and two edges, each double-buffered, plus the pinned GGUF's largest whole-row upload.
+    assert_eq!(demand.pinned_bytes(), 8 * stage + 2 * 67_108_752);
+    let workspace = crate::family::project::cuda::served_admission()
+        .workspace_bytes()
+        .unwrap();
+    let words = StateLayout::new(&dims, &options).unwrap().words.total as u64;
+    let scratch = KernelScratch::for_dims(&dims, 1, options.kv_mode).unwrap();
     assert_eq!(demand.devices().len(), 2);
     println!("CHECKPOINT_STARTUP model_only=true {demand:?}");
     for (i, (card, manifest)) in plan.receipt.cards.iter().zip(manifests).enumerate() {
         assert_eq!(demand.devices()[i].0, keys[i]);
-        assert!(demand.devices()[i].1 > manifest.upload_bytes() + card.kv_cache_bytes);
+        let step = StepPlan::for_card(&dims, &plan.table, i, &options, &scratch).unwrap();
+        let expected = manifest.upload_bytes()
+            + card.kv_cache_bytes
+            + card.delta_state_bytes
+            + words
+            + workspace
+            + step.arena_bytes() as u64
+            + 4
+            + mailbox.total_bytes() as u64
+            + 2 * stage;
+        assert_eq!(demand.devices()[i].1, expected);
         assert_eq!(card.kv_cache_bytes, 1_426_063_360);
         assert_eq!(card.sliced_weights_bytes, manifest.sliced_bytes);
         assert_eq!(card.replicated_weights_bytes, manifest.whole_bytes);
