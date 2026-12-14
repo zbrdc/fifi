@@ -10,6 +10,7 @@ use crate::family::decode_step::{
 use crate::family::mem::canonical_gpu_device_key;
 use crate::family::mem::host_ledger::FAIL_PUBLICATION;
 use crate::family::step_dims::KvMode;
+use crate::kernels::cuda::peer_ring::{MailboxLayout, PeerRing, RingTransport, uniform_routes};
 use crate::kernels::cuda::{CapturePlan, live_device_bytes};
 use crate::kernels::cuda::{
     CudaContext, device_present, record_device_test_passed, resident::row_scale::RowScaleCall,
@@ -128,6 +129,165 @@ fn grow_under_grant(ctx: &CudaContext, mode: KvMode) -> (ResidentState, Resident
     (old, grown)
 }
 
+const RING_VALUES: usize = 4096;
+const RING_STAGE: usize = RING_VALUES * 4;
+const RING_HOST: u64 = 8 * RING_STAGE as u64;
+
+fn ring_device_bytes() -> u64 {
+    (MailboxLayout::new(2, RING_VALUES).unwrap().total_bytes() + 2 * RING_STAGE) as u64
+}
+
+fn ring_under_grant(contexts: &mut [CudaContext; 2], ledgers: &[Arc<ResourceLedger>]) -> PeerRing {
+    let device = ring_device_bytes();
+    let before = contexts.each_ref().map(|c| c.buffer_requests().allocations);
+    let baseline = live_device_bytes();
+    let pinned = contexts[0].live_owners().pinned;
+    let headroom = || [0, 1].map(|i| ledgers[i].domain_headroom(DiscreteDevice));
+    let budget = headroom();
+    let build = |ctx: &[CudaContext], lead| {
+        PeerRing::new_with_routes_and_ledger(
+            ctx,
+            RING_VALUES,
+            uniform_routes(ctx.len(), RingTransport::HostStaged),
+            Some(&ledgers[lead]),
+        )
+    };
+    for i in [1, 0] {
+        let owner = ledgers[i].register_owner(ResourceOwnerKind::Engine, "ring pressure");
+        let pressure = ledgers[i]
+            .try_reserve(
+                owner,
+                DiscreteDevice,
+                ExecutionWorkspace,
+                budget[i] - device + 1,
+            )
+            .unwrap();
+        assert!(
+            matches!(build(contexts, 0), Err(EngError::MemoryPlan(_))),
+            "ring bypassed destination grant {i}"
+        );
+        drop(pressure);
+        assert_eq!(headroom(), budget);
+    }
+    let lead = &ledgers[0];
+    let owner = lead.register_owner(ResourceOwnerKind::Engine, "host pressure");
+    let pressure = lead
+        .try_reserve(
+            owner,
+            HostRam,
+            ExecutionWorkspace,
+            PAGE + PIN - RING_HOST + 1,
+        )
+        .unwrap();
+    assert!(matches!(build(contexts, 0), Err(EngError::MemoryPlan(_))));
+    drop(pressure);
+    let pressure = lead.try_pin_staging(PIN - RING_HOST + 1).unwrap();
+    assert!(matches!(build(contexts, 0), Err(EngError::MemoryPlan(_))));
+    drop(pressure);
+    assert!(build(contexts, 1).is_err());
+    assert!(build(&contexts[..1], 0).is_err());
+    contexts.reverse();
+    assert!(build(contexts, 1).is_err());
+    contexts.reverse();
+    assert!(PeerRing::new(contexts, RING_VALUES).is_err());
+    assert_eq!(
+        contexts.each_ref().map(|c| c.buffer_requests().allocations),
+        before
+    );
+    // Host, two device reservations and pin, then the three commits.
+    for publication in 1..=7 {
+        FAIL_PUBLICATION.set(publication);
+        assert!(build(contexts, 0).is_err(), "publication {publication}");
+        assert_eq!(FAIL_PUBLICATION.get(), 0);
+        assert_eq!(headroom(), budget);
+        assert_eq!(lead.domain_headroom(HostRam), PAGE + PIN);
+        assert_eq!(live_device_bytes(), baseline);
+        assert_eq!(contexts[0].live_owners().pinned, pinned);
+        drop(lead.try_pin_staging(PIN).unwrap());
+    }
+    let ring =
+        PeerRing::new_with_transport(contexts, RING_VALUES, RingTransport::HostStaged).unwrap();
+    assert_eq!(headroom(), budget.map(|n| n - device));
+    assert_eq!(lead.domain_headroom(HostRam), PAGE + PIN - RING_HOST);
+    assert_eq!(ring.host_reserved_bytes(), RING_HOST);
+    assert_eq!((live_device_bytes() - baseline) as u64, 2 * device);
+    assert_eq!(
+        (contexts[0].live_owners().pinned - pinned) as u64,
+        RING_HOST
+    );
+    ring
+}
+
+fn broadcast_and_retire(
+    ring: PeerRing,
+    contexts: &[CudaContext; 2],
+    ledgers: &[Arc<ResourceLedger>],
+) {
+    let streams = contexts.each_ref().map(|c| c.stream().unwrap());
+    let io = [0, 1].map(|i| {
+        let owner = ledgers[i].register_owner(ResourceOwnerKind::Engine, "ring payload");
+        let credit = ledgers[i]
+            .try_reserve(owner, DiscreteDevice, ExecutionWorkspace, 48)
+            .unwrap();
+        let buf = contexts[i].allocate(48).unwrap();
+        buf.zero_at(&streams[i], 0, 48).unwrap();
+        (buf, credit.commit())
+    });
+    let payload = [42u8; 16];
+    io[0].0.write_at(&streams[0], 0, &payload).unwrap();
+    let outs = io.each_ref().map(|(buf, _)| buf.range(16, 16).unwrap());
+    let statuses = io.each_ref().map(|(buf, _)| buf.range(32, 4).unwrap());
+    ring.broadcast(
+        contexts,
+        &streams,
+        0,
+        io[0].0.range(0, 16).unwrap(),
+        &outs,
+        &statuses,
+        4,
+    )
+    .unwrap();
+    let held = [0, 1].map(|i| ledgers[i].domain_headroom(DiscreteDevice));
+    let live = live_device_bytes();
+    let pinned = contexts[0].live_owners().pinned;
+    let plan = CapturePlan {
+        pins: &[],
+        holds: Vec::new(),
+    };
+    let stream = contexts[0].stream().unwrap();
+    let result = contexts[0].capture(&stream, plan, || {
+        drop(ring);
+        assert_eq!(live_device_bytes(), live);
+        assert_eq!(contexts[0].live_owners().pinned, pinned);
+        assert_eq!(
+            [0, 1].map(|i| ledgers[i].domain_headroom(DiscreteDevice)),
+            held
+        );
+        assert_eq!(ledgers[0].domain_headroom(HostRam), PAGE + PIN - RING_HOST);
+        Err::<(), _>(EngError::BadRequest("cancel ring capture".into()))
+    });
+    assert!(matches!(result, Err(EngError::BadRequest(msg)) if msg == "cancel ring capture"));
+    assert_eq!(
+        live_device_bytes() as u64,
+        live as u64 - 2 * ring_device_bytes()
+    );
+    assert_eq!(
+        contexts[0].live_owners().pinned as u64,
+        pinned as u64 - RING_HOST
+    );
+    assert_eq!(ledgers[0].domain_headroom(HostRam), PAGE + PIN);
+    for i in 0..2 {
+        assert_eq!(
+            ledgers[i].domain_headroom(DiscreteDevice),
+            held[i] + ring_device_bytes()
+        );
+        let mut got = [0; 20];
+        io[i].0.read_at(&streams[i], 16, &mut got).unwrap();
+        assert_eq!(&got[..16], &payload);
+        assert_eq!(&got[16..], &[0; 4]);
+    }
+}
+
 fn child() {
     let mut input = std::io::stdin().lock().lines();
     assert!(
@@ -192,6 +352,12 @@ fn child() {
         );
         drop(grown);
     }
+    assert_eq!(live_device_bytes(), baseline);
+    let ring = ring_under_grant(&mut contexts, &ledgers);
+    println!("RING_LIVE");
+    std::io::stdout().flush().unwrap();
+    assert_eq!(input.next().unwrap().unwrap(), "broadcast");
+    broadcast_and_retire(ring, &contexts, &ledgers);
     assert_eq!(live_device_bytes(), baseline);
     let owners = [0, 1].map(|i| ledgers[i].register_owner(ResourceOwnerKind::Engine, "set worker"));
     let credits = [0, 1].map(|i| {
@@ -260,7 +426,7 @@ fn child() {
         assert!(bounce[i].is_pending());
     }
     println!(
-        "SET_READY keys={keys:?} physical={actual:?} pageable={PAGE} pinned={pin} cuda_load_and_stepper_reuse=true state_capture_retired=true capture_admission_unchanged=true"
+        "SET_READY keys={keys:?} physical={actual:?} pageable={PAGE} pinned={pin} cuda_load_and_stepper_reuse=true state_capture_retired=true capture_admission_unchanged=true ring_broadcast_retired=true"
     );
     std::io::stdout().flush().unwrap();
     assert_eq!(input.next().unwrap().unwrap(), "drain");
@@ -382,6 +548,29 @@ fn physical_worker_set_lifecycle() {
             );
         }
         writeln!(stdin, "retire").unwrap();
+        assert!(
+            lines.any(|l| l.contains("RING_LIVE")),
+            "child did not publish ring"
+        );
+        let live = snapshot();
+        for (i, s) in stages.iter().enumerate() {
+            let record = live
+                .peers
+                .iter()
+                .find(|p| p.pid == worker.id() && p.state.claim_grant == Some(ids[i]))
+                .unwrap();
+            let host = if i == 0 { RING_HOST } else { 0 };
+            let device = ring_device_bytes();
+            assert_eq!(record.device_key.as_ref(), Some(&s.key));
+            assert_eq!(record.state.healthy_backed_bytes, [device, host, 0, 0]);
+            assert_eq!(record.state.pinned_host_bytes, host);
+            assert_eq!(record.state.outstanding_credits, [0; 4]);
+            println!(
+                "RING_LIVE mode={mode} key={} device={device} host={host} pin={host} publication_rollbacks=7",
+                s.key
+            );
+        }
+        writeln!(stdin, "broadcast").unwrap();
         let ready = lines
             .find(|l| l.contains("SET_READY"))
             .expect("child did not publish");
