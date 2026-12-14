@@ -62,9 +62,36 @@ pub(crate) fn device_table_with_reserve(
     let Ok(len) = usize::try_from(len_u64) else {
         return Ok(None);
     };
+    // Compare with the ordinary full-table read under the same admission decision.
+    // Keep dense tables and non-matrix views on their original path. Once a native
+    // upload starts, propagate read or device errors rather than retrying the load.
+    #[cfg(all(test, feature = "cuda-arms-qualification"))]
+    if streamable_embedding(kind, tensor.dims(), rows, k) {
+        match std::env::var("FIFI_TEST_STREAM_EMBED").as_deref() {
+            Ok("1") => {
+                let weight =
+                    crate::family::project::cuda::matrix::upload_matrix(file, ctx, name, k, rows)?;
+                eprintln!("streamed native embedding: {name} {rows}x{k} {len} bytes");
+                return Ok(Some(EmbedTable::Native(weight)));
+            }
+            Err(std::env::VarError::NotPresent) | Ok("0") => {}
+            _ => panic!("FIFI_TEST_STREAM_EMBED must be 0 or 1"),
+        }
+    }
     let mut bytes = vec![0u8; len];
     file.read_range(name, 0, &mut bytes)?;
     EmbedTable::upload(ctx, name, (kind, rows, k), &bytes).map(Some)
+}
+
+#[cfg(all(test, feature = "cuda-arms-qualification"))]
+fn streamable_embedding(
+    kind: crate::weights::GgufType,
+    dims: &[u64],
+    rows: usize,
+    k: usize,
+) -> bool {
+    dims == [k as u64, rows as u64]
+        && crate::kernels::cuda::resident::matvec_q::QuantType::from_gguf(kind).is_some()
 }
 
 /// The table and the scratch of the pick (and optional chunk-gather scratch).
@@ -521,6 +548,22 @@ pub(crate) fn apply_logit_bitmask(
 mod tests {
     use super::*;
     use crate::family::sampler::SamplingParams;
+
+    #[cfg(feature = "cuda-arms-qualification")]
+    #[test]
+    fn streaming_requires_native_embedding_matrix_in_file_order() {
+        use crate::weights::GgufType;
+        let dims = [512, 13];
+        for kind in [GgufType::Q4K, GgufType::Q6K, GgufType::Q80] {
+            assert!(streamable_embedding(kind, &dims, 13, 512));
+            assert!(!streamable_embedding(kind, &dims, 512, 13));
+            assert!(!streamable_embedding(kind, &[512, 13, 1], 13, 512));
+            assert!(!streamable_embedding(kind, &[512], 13, 512));
+        }
+        for kind in [GgufType::F16, GgufType::Bf16, GgufType::F32] {
+            assert!(!streamable_embedding(kind, &dims, 13, 512));
+        }
+    }
 
     #[test]
     fn can_shortlist_sample_gates_bounded_open_and_special_samplers() {
