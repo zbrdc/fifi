@@ -69,8 +69,8 @@ fn eager_ring_payload(dims: &StepDims, combine_moe_sum: bool) -> usize {
 }
 
 impl CardStack {
-    /// Backing through serial upload only, for an already selected eager native
-    /// placement. Excludes runtime growth, optional session resources and free floors.
+    /// Eager unchunked placement only. Preserve both loader and post-load floors;
+    /// no optional session resources or runtime replacements requested here.
     pub(crate) fn startup_demand(
         dims: &StepDims,
         options: &StepOptions,
@@ -94,6 +94,8 @@ impl CardStack {
                 "expected a complete eager card manifest".into(),
             ));
         }
+        let free_floor =
+            super::pinned::min_free_after_load()?.max(super::start::prefill_headroom(false)) as u64;
         let plans = Self::shard_plans(dims, options, table)?;
         let cards = plans
             .iter()
@@ -104,6 +106,9 @@ impl CardStack {
                     key: &keys[i],
                     arena: plan.plan(),
                     state: StateLayout::new_with_kv_heads(dims, options, heads)?,
+                    next_state: None,
+                    workspace_call: None,
+                    free_floor,
                     upload: &uploads[i],
                 })
             })

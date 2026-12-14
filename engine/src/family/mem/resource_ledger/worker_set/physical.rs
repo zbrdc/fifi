@@ -357,7 +357,11 @@ fn shard_tensors(i: usize) -> Vec<crate::kernels::cuda::ArenaTensor> {
 }
 
 fn startup_child(input: &mut impl Iterator<Item = std::io::Result<String>>) {
-    use crate::kernels::cuda::{CardShard, peer_ring::PeerTransportGroup};
+    use crate::family::project::cuda::CudaWeight;
+    use crate::kernels::cuda::{
+        CardShard, allocation_probe::AllocationProbe, peer_ring::PeerTransportGroup,
+    };
+    let probe = AllocationProbe::start();
     let group = PeerTransportGroup::open(
         &[0, 1],
         &transport_admission(8),
@@ -374,25 +378,58 @@ fn startup_child(input: &mut impl Iterator<Item = std::io::Result<String>>) {
         vec![shard_tensors(0), shard_tensors(1)],
     )
     .unwrap();
-    let states = [0, 1].map(|i| {
+    let mut states = [0, 1].map(|i| {
         let (d, first, _) = grant_fixture(MODES[i]);
         ResidentState::allocate(&group.contexts[i], &group.streams[i], &d, &first).unwrap()
     });
     let weights = crate::family::project::cuda::startup_load(&group.contexts);
-    for book in &group.ledgers {
-        assert_eq!(book.domain_headroom(DiscreteDevice), 0);
+    let old = transport_admission(8).workspace_bytes().unwrap();
+    let replacement = transport_admission(128).workspace_bytes().unwrap();
+    for (i, book) in group.ledgers.iter().enumerate() {
+        let next = state_peak(MODES[i]) - states[i].layout().bytes().unwrap() as u64;
+        assert_eq!(book.domain_headroom(DiscreteDevice), next + replacement);
     }
     assert_eq!(group.ledgers[0].domain_headroom(HostRam), PAIR_SLOTS);
+    probe.checkpoint("startup");
     println!("STARTUP_READY {}", live_device_bytes());
     std::io::stdout().flush().unwrap();
+    assert_eq!(input.next().unwrap().unwrap(), "grow");
+    let grown = [0, 1].map(|i| {
+        let ctx = &group.contexts[i];
+        let stream = &group.streams[i];
+        let book = &group.ledgers[i];
+        let (d, _, next) = grant_fixture(MODES[i]);
+        let prefix = grant_prefix(&states[i]);
+        states[i].import_state(stream, &prefix).unwrap();
+        let grown = states[i].grown(ctx, stream, &d, &next).unwrap();
+        assert_eq!(grown.export_state(stream).unwrap(), prefix);
+        assert_eq!(book.domain_headroom(DiscreteDevice), replacement);
+        let Some(CudaWeight::Raw { buffer, .. }) = weights[i].get("aux") else {
+            panic!("missing native F32 slice")
+        };
+        let grow = || ctx.linear_f32(buffer, [128, 1], &[2.]);
+        let owner = book.register_owner(ResourceOwnerKind::Engine, "replacement pressure");
+        let hold = book
+            .try_reserve(owner, DiscreteDevice, ExecutionWorkspace, 1)
+            .unwrap();
+        let before = ctx.successful_allocations();
+        assert!(matches!(grow(), Err(EngError::MemoryPlan(_))));
+        assert_eq!(ctx.successful_allocations(), before);
+        assert_eq!(ctx.workspace_bytes() as u64, old);
+        drop(hold);
+        assert_eq!(
+            grow().unwrap(),
+            (320..448).map(|x| 2. * x as f32).collect::<Vec<_>>()
+        );
+        assert_eq!(ctx.workspace_bytes() as u64, replacement);
+        assert_eq!(book.domain_headroom(DiscreteDevice), old);
+        assert_eq!(states[i].export_state(stream).unwrap(), prefix);
+        grown
+    });
+    probe.checkpoint("replacement");
+    println!("REPLACEMENT_READY {}", live_device_bytes());
+    std::io::stdout().flush().unwrap();
     assert_eq!(input.next().unwrap().unwrap(), "release");
-    let (d, _, next) = grant_fixture(MODES[1]);
-    let grown = states[1].grown(&group.contexts[1], &group.streams[1], &d, &next);
-    assert!(
-        grown.is_ok(),
-        "startup grant missed the resident replacement peak: {:?}",
-        grown.err()
-    );
     drop((grown, weights, states, shards, group));
     assert_eq!(live_device_bytes(), 0);
 }
@@ -406,25 +443,37 @@ fn check_startup(keys: &[String; 2], visible: &str) {
     let (_dir, weights, uploads) = grant_manifest();
     let arenas = [0, 1].map(|i| plan_arena(&shard_tensors(i)).unwrap());
     let cards = [0, 1].map(|i| {
-        let (dims, first, _) = grant_fixture(MODES[i]);
+        let (dims, first, next) = grant_fixture(MODES[i]);
         StartupCard {
+            next_state: Some(StateLayout::new(&dims, &next).unwrap()),
+            workspace_call: Some(transport_admission(128).shapes[0]),
+            free_floor: (i as u64 + 1) * MIB,
             key: &keys[i],
             arena: &arenas[i],
             state: StateLayout::new(&dims, &first).unwrap(),
             upload: &uploads[i],
         }
     });
-    let plan = |transport| {
+    let plan = |transport, cards: &[StartupCard<'_>]| {
         StartupDemand::plan(
             &transport_admission(8),
             RING_VALUES,
             &uniform_routes(2, transport),
             &weights,
-            &cards,
+            cards,
         )
     };
-    assert!(plan(RingTransport::DirectP2P).is_err());
-    let demand = plan(RingTransport::HostStaged).unwrap();
+    assert!(plan(RingTransport::DirectP2P, &cards).is_err());
+    let mut cards = cards;
+    let next = cards[1].next_state;
+    cards[1].next_state = cards[0].next_state;
+    assert!(plan(RingTransport::HostStaged, &cards).is_err());
+    cards[1].next_state = next;
+    let floor = cards[1].free_floor;
+    cards[1].free_floor = u64::MAX;
+    assert!(plan(RingTransport::HostStaged, &cards).is_err());
+    cards[1].free_floor = floor;
+    let demand = plan(RingTransport::HostStaged, &cards).unwrap();
     let device = [0, 1].map(|i| {
         transport_admission(8).workspace_bytes().unwrap()
             + ring_device_bytes()
@@ -436,12 +485,21 @@ fn check_startup(keys: &[String; 2], visible: &str) {
     });
     let pin = RING_HOST + PAIR_SLOTS;
     assert_eq!(demand.pinned_bytes(), pin);
-    for i in 0..2 {
-        assert_eq!(demand.devices()[i], (keys[i].clone(), device[i]));
-    }
+    let old = transport_admission(8).workspace_bytes().unwrap();
+    let replacement = transport_admission(128).workspace_bytes().unwrap();
+    let peak = [0, 1].map(|i| {
+        let next = state_peak(MODES[i]) - cards[i].state.bytes().unwrap() as u64;
+        let expected = device[i] + next + replacement;
+        let planned = &demand.devices()[i];
+        assert_eq!(planned.key, keys[i]);
+        assert_eq!(planned.startup, device[i]);
+        assert_eq!(planned.peak, expected);
+        assert_eq!(planned.free_floor, cards[i].free_floor);
+        expected
+    });
     let dir = tempfile::tempdir().unwrap();
     let books = [0, 1].map(|i| {
-        let s = stage(dir.path(), &keys[i], device[i] + MIB, 0, pin + MIB);
+        let s = stage(dir.path(), &keys[i], peak[i] + cards[i].free_floor, 0, pin);
         (s.ledger, s.owner)
     });
     assert!(demand.reserve(&books[..1], pin).is_err());
@@ -453,7 +511,7 @@ fn check_startup(keys: &[String; 2], visible: &str) {
     for (i, domain) in [(0, DiscreteDevice), (1, DiscreteDevice), (0, HostRam)] {
         let (book, owner) = &books[i];
         let hold = book
-            .try_reserve(*owner, domain, ExecutionWorkspace, MIB + 1)
+            .try_reserve(*owner, domain, ExecutionWorkspace, 1)
             .unwrap();
         let err = demand.reserve(&books, pin).unwrap_err();
         assert!(err.describe().contains(domain.as_str()), "{err:?}");
@@ -470,6 +528,10 @@ fn check_startup(keys: &[String; 2], visible: &str) {
         assert_eq!(book.lock_book().next_grant_id, 1);
     }
     let grants = demand.reserve(&books, pin).unwrap();
+    for (i, grant) in grants.iter().enumerate() {
+        assert_eq!(grant.worker_grant_spec().authorized_bytes[0], peak[i]);
+        assert_eq!(books[i].0.domain_headroom(DiscreteDevice), 0);
+    }
     let ids = grants
         .iter()
         .map(|g| (g.parent_instance_id(), g.grant_id()))
@@ -486,45 +548,54 @@ fn check_startup(keys: &[String; 2], visible: &str) {
     let mut output = BufReader::new(worker.stdout.take().unwrap())
         .lines()
         .map(Result::unwrap);
-    let ready = output
-        .find(|line| line.contains("STARTUP_READY "))
-        .expect("startup failed");
-    assert_eq!(
-        ready
-            .split_whitespace()
-            .last()
-            .unwrap()
-            .parse::<u64>()
-            .unwrap(),
-        device.iter().sum::<u64>()
-    );
-    let reader = HostPhysicalBridge::new(
-        dir.path().into(),
-        std::process::id(),
-        None,
-        CrossProcessTopologyKind::Discrete,
-    );
-    let snapshot = reader
-        .snapshot_peers_locked(&reader.lock_exclusive().unwrap())
-        .unwrap();
-    for i in 0..2 {
-        let record = snapshot
-            .peers
-            .iter()
-            .find(|p| p.pid == worker.id() && p.state.claim_grant == Some(ids[i]))
+    for (marker, device) in [
+        ("STARTUP_READY ", device),
+        ("REPLACEMENT_READY ", peak.map(|v| v - old)),
+    ] {
+        if marker == "REPLACEMENT_READY " {
+            writeln!(stdin, "grow").unwrap();
+        }
+        let ready = output
+            .find(|line| line.contains(marker))
+            .expect("worker phase failed");
+        assert_eq!(
+            ready
+                .split_whitespace()
+                .last()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap(),
+            device.iter().sum::<u64>()
+        );
+        let reader = HostPhysicalBridge::new(
+            dir.path().into(),
+            std::process::id(),
+            None,
+            CrossProcessTopologyKind::Discrete,
+        );
+        let snapshot = reader
+            .snapshot_peers_locked(&reader.lock_exclusive().unwrap())
             .unwrap();
-        let host = if i == 0 { RING_HOST } else { 0 };
-        assert_eq!(record.device_key.as_ref(), Some(&keys[i]));
-        assert_eq!(record.state.healthy_backed_bytes, [device[i], host, 0, 0]);
-        assert_eq!(record.state.pinned_host_bytes, host);
-        assert_eq!(record.state.outstanding_credits, [0; 4]);
+        for i in 0..2 {
+            let record = snapshot
+                .peers
+                .iter()
+                .find(|p| p.pid == worker.id() && p.state.claim_grant == Some(ids[i]))
+                .unwrap();
+            let host = if i == 0 { RING_HOST } else { 0 };
+            assert_eq!(record.device_key.as_ref(), Some(&keys[i]));
+            assert_eq!(record.state.healthy_backed_bytes, [device[i], host, 0, 0]);
+            assert_eq!(record.state.claim_free_floor, cards[i].free_floor);
+            assert_eq!(record.state.pinned_host_bytes, host);
+            assert_eq!(record.state.outstanding_credits, [0; 4]);
+        }
     }
     writeln!(stdin, "release").unwrap();
     assert!(worker.wait().unwrap().success());
     drop(process);
     drop(demand.reserve(&books, pin).unwrap());
     println!(
-        "STARTUP_SETTLED keys={keys:?} device={device:?} pin={pin} short=4 q6k=true readmitted=true"
+        "STARTUP_SETTLED keys={keys:?} device={device:?} peak={peak:?} workspace={replacement} old={old} floor=true pin={pin} short=4 q6k=true readmitted=true"
     );
 }
 
@@ -1254,6 +1325,7 @@ fn physical_worker_set_lifecycle() {
                 owner: s.owner,
                 key: s.key.clone(),
                 bytes: 1,
+                free_floor: 0,
             });
             let denied = ResourceLedger::try_reserve_worker_set(&probe, 0, 1, PIN).unwrap_err();
             assert!(denied.describe().contains("pin headroom"));

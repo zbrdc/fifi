@@ -2092,6 +2092,10 @@ impl ResourceLedger {
             .saturating_sub(unified_accel_quar);
         let unified_accel_credits = self.unified_accel_reserved.load(Ordering::Relaxed);
         LocalPhysicalState {
+            claim_free_floor: book
+                .worker_set
+                .as_ref()
+                .map_or(0, |member| member.free_floor),
             pinned_host_bytes: self.slots[self.canonical_host_domain().index()]
                 .iter()
                 .map(|s| s.pinned_bytes.load(Ordering::Relaxed))
@@ -2488,18 +2492,34 @@ impl ResourceLedger {
             }
             return Ok(pool_avail);
         }
+        Ok(self.separate_pool_headroom(bridge, book, &peer_snap, &self_state, domain, 0))
+    }
+
+    fn separate_pool_headroom(
+        &self,
+        bridge: &HostPhysicalBridge,
+        book: &ReservationBook,
+        peer_snap: &CrossProcessSnapshot,
+        self_state: &LocalPhysicalState,
+        domain: PhysicalMemoryDomain,
+        free_floor: u64,
+    ) -> u64 {
         let cp_pool = match domain {
             PhysicalMemoryDomain::DiscreteDevice => CrossProcessPool::DiscreteDevice,
             PhysicalMemoryDomain::HostRam => CrossProcessPool::HostRam,
             PhysicalMemoryDomain::UnifiedMemory => CrossProcessPool::UnifiedMemory,
             PhysicalMemoryDomain::LocalNvme => CrossProcessPool::LocalNvme,
         };
-        let cap = self.domain_capacity_for_reserve(book, domain);
+        let mut cap = self.domain_capacity_for_reserve(book, domain);
+        if domain == PhysicalMemoryDomain::DiscreteDevice {
+            let floor = peer_snap.device_free_floor(bridge.device_key(), self_state);
+            cap = cap.saturating_sub(floor.max(free_floor));
+        }
         let overhead = self.domain_overhead[domain.index()].load();
-        Ok(peer_snap.headroom_for_self(
+        peer_snap.headroom_for_self(
             bridge.instance_id(),
             bridge.device_key(),
-            &self_state,
+            self_state,
             book.claim_grant.as_ref(),
             cp_pool,
             cap,
@@ -2507,7 +2527,7 @@ impl ResourceLedger {
                 .static_reserve_bytes
                 .saturating_add(overhead.outstanding_credits),
             overhead.external_usage_bytes,
-        ))
+        )
     }
 
     fn check_headroom_with_cp_locked(

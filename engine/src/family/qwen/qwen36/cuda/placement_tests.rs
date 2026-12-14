@@ -720,7 +720,15 @@ fn checkpoint_placement_matches_the_two_card_manifest_at_256k() {
     assert_eq!(demand.devices().len(), 2);
     println!("CHECKPOINT_STARTUP model_only=true {demand:?}");
     for (i, (card, manifest)) in plan.receipt.cards.iter().zip(manifests).enumerate() {
-        assert_eq!(demand.devices()[i].0, keys[i]);
+        let device = &demand.devices()[i];
+        assert_eq!(device.key, keys[i]);
+        assert_eq!(
+            device.free_floor,
+            super::start::load_options(0, false)
+                .reserve
+                .headroom
+                .max(super::pinned::min_free_after_load().unwrap() as u64)
+        );
         let step = StepPlan::for_card(&dims, &plan.table, i, &options, &scratch).unwrap();
         let expected = manifest.upload_bytes()
             + card.kv_cache_bytes
@@ -731,7 +739,8 @@ fn checkpoint_placement_matches_the_two_card_manifest_at_256k() {
             + 4
             + mailbox.total_bytes() as u64
             + 2 * stage;
-        assert_eq!(demand.devices()[i].1, expected);
+        assert_eq!(device.startup, expected);
+        assert_eq!(device.peak, expected);
         assert_eq!(card.kv_cache_bytes, 1_426_063_360);
         assert_eq!(card.sliced_weights_bytes, manifest.sliced_bytes);
         assert_eq!(card.replicated_weights_bytes, manifest.whole_bytes);

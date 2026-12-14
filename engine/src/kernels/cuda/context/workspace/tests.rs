@@ -433,6 +433,16 @@ fn admission_caps_are_the_union_of_the_shapes_and_bad_shapes_are_refused() {
     assert_eq!(caps.x, wide.x.max(long.x));
     assert_eq!(caps.xf, wide.xf.max(long.xf));
     assert_eq!(caps.y, wide.y.max(long.y));
+    assert_eq!(admission.replacement_bytes(shape(16, K, 1)).unwrap(), 0);
+    assert!(admission.replacement_bytes(shape(2048, K, 1)).is_err());
+    let growing = Admission {
+        shapes: vec![shape(1024, K, 1)],
+        growth: Growth::Unbounded,
+    };
+    assert_eq!(
+        growing.replacement_bytes(shape(16, K, 40)).unwrap(),
+        admission.workspace_bytes().unwrap()
+    );
 
     let served = crate::family::project::cuda::served_admission();
     assert_eq!(

@@ -16,10 +16,12 @@ pub(crate) struct StageDemand {
     pub(crate) owner: ResourceOwnerId,
     pub(crate) key: String,
     pub(crate) bytes: u64,
+    pub(crate) free_floor: u64,
 }
 
 #[derive(Debug)]
 pub(super) struct ClaimedMember {
+    pub(super) free_floor: u64,
     #[cfg(feature = "native-cuda")]
     pub(super) payload: Arc<str>,
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -227,11 +229,25 @@ impl ResourceLedger {
                     .check_headroom_with_cp_locked(cp, book, stage.owner, domain, category, bytes)
                     .map_err(|e| refuse(&format!("{}: {e}", stage.key)))
             };
-            check(DiscreteDevice, ExecutionWorkspace, stage.bytes)?;
             let mut state = ledger.local_physical_state_locked(book);
+            let peers = bridge.snapshot_peers_locked(&lock)?;
+            let available = ledger.separate_pool_headroom(
+                bridge,
+                book,
+                &peers,
+                &state,
+                DiscreteDevice,
+                stage.free_floor,
+            );
+            if stage.bytes > available {
+                return Err(refuse(&format!(
+                    "{}: discrete_device needs {}B, available {available}B after free floor",
+                    stage.key, stage.bytes
+                )));
+            }
             if i == 0 {
                 check(HostRam, StagingBuffers, host)?;
-                let available = bridge.snapshot_peers_locked(&lock)?.headroom_for_self(
+                let available = peers.headroom_for_self(
                     bridge.instance_id(),
                     bridge.device_key(),
                     &state,
@@ -264,6 +280,7 @@ impl ResourceLedger {
                     worker_pid: None,
                     index: i,
                     count: stages.len(),
+                    free_floor: stage.free_floor,
                     pinned: if i == 0 { pinned } else { 0 },
                 }),
                 ..Default::default()
@@ -425,6 +442,7 @@ impl ResourceLedger {
             .collect();
         let lock = bridges[0].lock_exclusive()?;
         let snapshot = bridges[0].snapshot_peers_locked(&lock)?;
+        let mut floors = Vec::with_capacity(devices.len());
         let mut pinned = 0;
         for (i, spec) in specs.iter().enumerate() {
             if spec.directory != lead.directory
@@ -479,6 +497,10 @@ impl ResourceLedger {
             {
                 return Err(refuse("grant set or amount mismatch"));
             }
+            if devices[i].free - spec.authorized_bytes[0] < member.free_floor {
+                return Err(refuse("insufficient free memory above the device floor"));
+            }
+            floors.push(member.free_floor);
             pinned += member.pinned;
         }
 
@@ -493,7 +515,9 @@ impl ResourceLedger {
                 host_capacity,
             ));
             let bridge = &bridges[i];
+            let required = claim.authorized_bytes[0];
             let member = ClaimedMember {
+                free_floor: floors[i],
                 #[cfg(feature = "native-cuda")]
                 payload: Arc::clone(&payload),
                 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -516,23 +540,35 @@ impl ResourceLedger {
                     &snapshot,
                     bridge.device_key(),
                 );
-                if let Err(err) =
-                    bridge.publish_state_locked(&lock, &ledger.local_physical_state_locked(&book))
-                {
-                    for previous in &bridges[..i] {
-                        previous
-                            .remove_claim_locked(&lock)
-                            .map_err(|e| refuse(&format!("{err:?}; claim rollback: {e}")))?;
-                    }
-                    return Err(err);
+                let available = ledger.separate_pool_headroom(
+                    bridge,
+                    &book,
+                    &snapshot,
+                    &ledger.local_physical_state_locked(&book),
+                    DiscreteDevice,
+                    0,
+                );
+                if available < required {
+                    return Err(refuse("insufficient device headroom at claim"));
                 }
+            }
+            ledgers.push(ledger);
+        }
+        for (i, (ledger, bridge)) in ledgers.iter().zip(&bridges).enumerate() {
+            let state = ledger.local_physical_state_locked(&ledger.lock_book());
+            if let Err(err) = bridge.publish_state_locked(&lock, &state) {
+                for previous in &bridges[..i] {
+                    previous
+                        .remove_claim_locked(&lock)
+                        .map_err(|e| refuse(&format!("{err:?}; claim rollback: {e}")))?;
+                }
+                return Err(err);
             }
             *ledger
                 .cross_process
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(bridge));
             ledger.cross_process_active.store(true, Ordering::Release);
-            ledgers.push(ledger);
         }
         Ok((ledgers, pinned))
     }
@@ -550,7 +586,83 @@ fn stage(dir: &std::path::Path, key: &str, capacity: u64, bytes: u64, host: u64)
         owner,
         key: key.into(),
         bytes,
+        free_floor: 0,
     }
+}
+
+#[test]
+fn worker_free_floors_are_shared_per_device_and_survive_orphaning() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = "cuda:pci:0000:01:00.0";
+    let b = "cuda:pci:0000:02:00.0";
+    let mut stages = [
+        stage(dir.path(), a, 100, 40, 32),
+        stage(dir.path(), b, 30, 10, 32),
+    ];
+    stages[0].free_floor = 20;
+    stages[1].free_floor = 5;
+    let issue = |set: &[StageDemand]| ResourceLedger::try_reserve_worker_set(set, 0, 0, 0);
+    let grants = issue(&stages).unwrap();
+    let mut other = [
+        stage(dir.path(), b, 30, 15, 32),
+        stage(dir.path(), a, 100, 40, 32),
+    ];
+    let remaining = || {
+        other
+            .each_ref()
+            .map(|s| s.ledger.domain_headroom(DiscreteDevice))
+    };
+    assert_eq!(remaining(), [15, 40]);
+    other[0].free_floor = 6;
+    assert!(issue(&other).is_err());
+    other[0].free_floor = 5;
+    other[1].free_floor = 20;
+    let exact = issue(&other).unwrap();
+    assert_eq!(stages[0].ledger.domain_headroom(DiscreteDevice), 0);
+    assert_eq!(stages[1].ledger.domain_headroom(DiscreteDevice), 0);
+    grants[0]
+        .bind_worker_set(2, || Ok(std::process::id()))
+        .unwrap();
+    let specs = grants
+        .iter()
+        .map(IssuedWorkerGrantGuard::worker_grant_spec)
+        .collect::<Vec<_>>();
+    let raw = serde_json::to_string(&specs).unwrap();
+    let claim = |free| {
+        ResourceLedger::claim_worker_set(
+            &raw,
+            &[
+                WorkerDevice {
+                    key: a.into(),
+                    total: 100,
+                    free: 100,
+                },
+                WorkerDevice {
+                    key: b.into(),
+                    total: 30,
+                    free,
+                },
+            ],
+            32,
+        )
+    };
+    // Even when this grant alone fits, the other manager's outstanding promise matters.
+    assert!(claim(29).is_err());
+    drop(exact);
+    assert!(claim(14).is_err());
+    let (children, _) = claim(15).unwrap();
+    for i in 0..2 {
+        assert_eq!(children[i].domain_headroom(DiscreteDevice), stages[i].bytes);
+    }
+    drop(grants);
+    let remaining = || {
+        other
+            .each_ref()
+            .map(|s| s.ledger.domain_headroom(DiscreteDevice))
+    };
+    assert_eq!(remaining(), [25, 80]);
+    drop(children);
+    assert_eq!(remaining(), [30, 100]);
 }
 
 #[test]

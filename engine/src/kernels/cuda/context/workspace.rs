@@ -111,6 +111,12 @@ pub(crate) struct Admission {
 }
 
 impl WorkspaceShape {
+    fn need(&self) -> Result<Activations, EngError> {
+        self.validate()?;
+        native::activation_bytes(self.n_rows, self.k, self.tokens)
+            .map_err(|status| native_error(&TERMINAL, ADAPTER_OPERATION, status))
+    }
+
     /// `BadRequest` unless the adapter accepts the shape. The checks repeat the
     /// adapter's, so a caller mistake is refused here and never reaches a native
     /// call whose rejection would latch the backend.
@@ -133,15 +139,28 @@ impl Admission {
         Ok(place(self.caps()?)?.total as u64)
     }
 
+    /// One grow keeps the old allocation live until the complete union is installed.
+    pub(crate) fn replacement_bytes(&self, call: WorkspaceShape) -> Result<u64, EngError> {
+        let caps = self.caps()?;
+        let need = call.need()?;
+        if caps.covers(need) {
+            return Ok(0);
+        }
+        if self.growth == Growth::Fixed {
+            return Err(EngError::MemoryPlan(
+                "cannot plan growth of a fixed CUDA workspace".into(),
+            ));
+        }
+        Ok(place(caps.union(need))?.total as u64)
+    }
+
     /// The workspace sizes that hold every shape: the largest of each region.
     ///
     /// Returns `BadRequest` for no shapes or a shape the adapter would reject.
     pub(in crate::kernels::cuda) fn caps(&self) -> Result<Activations, EngError> {
         let mut caps: Option<Activations> = None;
         for shape in &self.shapes {
-            shape.validate()?;
-            let need = native::activation_bytes(shape.n_rows, shape.k, shape.tokens)
-                .map_err(|status| native_error(&TERMINAL, ADAPTER_OPERATION, status))?;
+            let need = shape.need()?;
             caps = Some(caps.map_or(need, |sofar| sofar.union(need)));
         }
         caps.ok_or_else(|| EngError::BadRequest("cuda admission lists no shapes".to_owned()))

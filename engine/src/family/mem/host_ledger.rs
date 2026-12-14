@@ -120,6 +120,8 @@ pub(crate) struct DeviceSetMember {
     pub(crate) index: usize,
     pub(crate) count: usize,
     pub(crate) pinned: u64,
+    #[serde(default)]
+    pub(crate) free_floor: u64,
 }
 
 /// Serialized worker grant payload passed from `ResidencyManager` or `WorkerSupervisor` to a
@@ -143,6 +145,8 @@ pub(crate) struct WorkerGrantSpec {
 /// Per-instance physical commitments published by one `ResourceLedger` instance.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LocalPhysicalState {
+    #[serde(default)]
+    pub(crate) claim_free_floor: u64,
     #[serde(default)]
     pub(crate) pinned_host_bytes: u64,
     pub(crate) healthy_backed_bytes: [u64; PHYSICAL_DOMAIN_COUNT],
@@ -438,6 +442,20 @@ impl CrossProcessSnapshot {
             );
             same_dev || host > 0
         })
+    }
+
+    /// A free floor is a shared minimum, never backing or spending authority.
+    /// A surviving claim keeps it visible even after the parent disappears.
+    pub(crate) fn device_free_floor(&self, key: Option<&str>, local: &LocalPhysicalState) -> u64 {
+        self.peers.iter()
+            .filter(|p| device_keys_share_pool(key, p.device_key.as_deref()))
+            .map(|p| &p.state)
+            .chain(std::iter::once(local))
+            .map(|state| state.issued_grants.iter()
+                .filter_map(|g| g.device_set.map(|set| set.free_floor))
+                .fold(state.claim_free_floor, u64::max))
+            .max()
+            .unwrap_or(0)
     }
 
     /// Returns total quarantine bytes across all owners (including crashed processes) for `pool`.
