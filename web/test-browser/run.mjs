@@ -228,6 +228,10 @@ let sessionUnsupported = false;
 // Requests the page cancelled, by network id (Fetch's networkId and Network's requestId).
 const cancelled = new Set();
 let requestsRefuse = false;
+// While shellRefuse is set, the server answers that a key is required for what the page asks
+// with its session: /v1/models, /v1/system, /v1/telemetry and the like. Health and readiness
+// are still answered.
+let shellRefuse = false;
 let refusedPolls = 0;
 let pollsAtFirstRefusal = 0;
 let recentPoll = 0;
@@ -592,6 +596,8 @@ try {
       if (new URL(request.url).pathname === "/v1/logs") logsSeen += 1;
       if (shellProbe && parkShell) {
         parkedShell.push(() => respond(200, "application/json", JSON.stringify(stub(request.url).body)));
+      } else if (shellProbe && shellRefuse && path.startsWith("/v1/")) {
+        respond(401, "application/json", JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }));
       } else if (request.url.includes("/v1/chat/completions")) {
         respond(200, "text/event-stream", SSE);
       } else if (new URL(request.url).pathname === "/metrics") {
@@ -3697,7 +3703,7 @@ try {
     return JSON.stringify({ hidden: bar.hidden, text: document.querySelector('#auth-bar-reason').textContent });
   })()`));
   check("a key forgotten in the auth bar while it was saying that a key was set ends what it was saying",
-    setOpen !== "" && setConfirmed !== "" && afterForget === "closed" && stillClosed.hidden === true && !stillClosed.text.includes("Key set for this page."),
+    setOpen !== "" && setConfirmed !== "" && afterForget === "closed" && stillClosed.hidden === true && stillClosed.text === setConfirmed,
     JSON.stringify({ setOpen, setConfirmed, afterForget, stillClosed }));
   // The storage is read again once a second while a notice about the key is on screen and the
   // tab is in front: not while the tab is hidden, and at once when it comes back.
@@ -3722,6 +3728,12 @@ try {
   const whileInFront = (await reads()) - inFront;
   await setHidden(true);
   const atHidden = await reads();
+  // A change another document of the tab makes while the tab is hidden is not read for either.
+  await evaluate(`(() => {
+    sessionStorage.setItem('fifi.api-key', 'another-key');
+    window.dispatchEvent(new StorageEvent('storage', { key: 'fifi.api-key', newValue: 'another-key', storageArea: sessionStorage }));
+    return true;
+  })()`);
   await sleep(3200);
   const whileHidden = (await reads()) - atHidden;
   await setHidden(false);
@@ -3729,9 +3741,55 @@ try {
   await sleep(3200);
   const resumed = (await reads()) - atHidden - onReturn;
   await evaluate("delete document.hidden; delete document.visibilityState; true");
-  check("the storage is read again once a second while a notice about the key is on screen and the tab is in front, not while the tab is hidden, and at once when it comes back",
+  check("the storage is read again once a second while a notice about the key is on screen and the tab is in front, not while the tab is hidden, not even when the browser tells of a change, and at once when it comes back",
     whileInFront >= 2 && whileHidden === 0 && onReturn >= 1 && resumed >= 2, JSON.stringify({ whileInFront, whileHidden, onReturn, resumed }));
   sessionUnsupported = false;
+  // A session is set, and the bar is opened by hand: it says that the session is active. The
+  // bar's own Forget ends the session and removes the key: the bar then says what is the case
+  // now, and does not keep saying that the session is active.
+  const setSession = async () => {
+    await evaluate(`(() => {
+      const bar = document.querySelector('#auth-bar');
+      if (bar.hidden) document.querySelector('#auth-trigger').click();
+      const input = document.querySelector('#auth-bar-input');
+      input.value = 'harness-key';
+      bar.requestSubmit();
+      return true;
+    })()`);
+    return waitFor(() => evaluate("document.querySelector('#auth-bar').hidden === true && document.querySelector('#auth-trigger').textContent.includes('Session') ? 'set' : ''"), "a session to be set", 10000).then((text) => text, () => "");
+  };
+  const openByHand = () => waitFor(() => evaluate(`(() => {
+    const bar = document.querySelector('#auth-bar');
+    if (bar.hidden) document.querySelector('#auth-trigger').click();
+    const text = document.querySelector('#auth-bar-reason').textContent;
+    return !bar.hidden && text === 'Authenticated via loopback HttpOnly session cookie.' ? text : '';
+  })()`), "the auth bar opened by hand to say that the session is active", 3000).then((text) => text, () => "");
+  const sessionSet = await setSession();
+  const saysActive = await openByHand();
+  await evaluate("document.querySelector('#auth-bar-forget').click(); true");
+  const afterForgetByHand = await waitFor(() => evaluate(`(() => {
+    const bar = document.querySelector('#auth-bar');
+    const text = document.querySelector('#auth-bar-reason').textContent;
+    return !bar.hidden && text === 'Enter your bearer API key to start a loopback web session.' ? text : '';
+  })()`), "the auth bar to say that a key is asked for", 5000).then((text) => text, () => "");
+  check("a bar opened by hand while a session was active does not keep saying so after the bar's own Forget",
+    sessionSet === "set" && saysActive !== "" && afterForgetByHand !== "", JSON.stringify({ sessionSet, saysActive, afterForgetByHand }));
+  // The session is set again, and the bar is opened by hand: it says that the session is
+  // active. The server then answers that a key is required for what the page asks with the
+  // session, and the page refreshes: the bar does not keep saying that the session is active.
+  const sessionAgain = await setSession();
+  const saysActiveAgain = await openByHand();
+  shellRefuse = true;
+  await evaluate("document.dispatchEvent(new Event('visibilitychange')); true");
+  const afterRefusal = await waitFor(() => evaluate(`(() => {
+    const bar = document.querySelector('#auth-bar');
+    const text = document.querySelector('#auth-bar-reason').textContent;
+    return !bar.hidden && text === 'API key required' ? text : '';
+  })()`), "the auth bar to say that a key is required", 10000).then((text) => text, () => "");
+  shellRefuse = false;
+  check("a bar opened by hand while a session was active does not keep saying so once the server answers that a key is required",
+    sessionAgain === "set" && saysActiveAgain !== "" && afterRefusal !== "", JSON.stringify({ sessionAgain, saysActiveAgain, afterRefusal }));
+  await evaluate("document.querySelector('#auth-bar-close').click(); true");
   // Back to what the page had: the slot is read back again, emptied, and the chat is shown.
   await evaluate(`(() => {
     window.__keyReadBackFails = false;

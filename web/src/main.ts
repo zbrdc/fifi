@@ -166,6 +166,8 @@ function main(): void {
   onStorageError((message) => showNotice(message));
 
   let authManualOpen = false;
+  /** Whether the bar, opened by hand, is saying that the session is active. */
+  let authSaysSession = false;
   /** What the bar is saying of a key it handled, while it is saying it: what was asked of the
    *  tab's storage, the key it was asked for, what is said of it first, and whether the bar
    *  stays open once the storage is known to hold what was asked. The key is kept in memory
@@ -192,10 +194,17 @@ function main(): void {
         : "API key";
   }
 
+  /** What the bar says when it is opened by hand: that the session is active, or that a key is
+   *  asked for. */
+  const SESSION_ACTIVE = "Authenticated via loopback HttpOnly session cookie.";
+  const KEY_ASKED = "Enter your bearer API key to start a loopback web session.";
+  const authBarReason = (): string => (webSessionActive ? SESSION_ACTIVE : KEY_ASKED);
+
   function openAuthBar(reason: string, focus = true): void {
     authManualOpen = true;
     // The bar is opened to say something else: what it said of a key it handled is over.
     authOutcome = null;
+    authSaysSession = reason === SESSION_ACTIVE;
     authReason.textContent = reason;
     authInput.value = loadApiKey();
     syncAuthControls();
@@ -207,6 +216,7 @@ function main(): void {
   function closeAuthBar(): void {
     authManualOpen = false;
     authOutcome = null;
+    authSaysSession = false;
     authBar.hidden = true;
     watchKeyNotices();
   }
@@ -484,7 +494,13 @@ function main(): void {
       if (authBar.hidden) {
         authReason.textContent = "API key required";
         authBar.hidden = false;
+        authSaysSession = false;
         watchKeyNotices();
+      } else if (authSaysSession) {
+        // The bar was opened by hand while the session was active: the server now answers
+        // that a key is required, so what the bar says of the session is over.
+        authSaysSession = false;
+        authReason.textContent = "API key required";
       }
     } else {
       if (snap.healthOk && !snap.unauthorized && loadApiKey() === "" && snap.models !== null) {
@@ -643,9 +659,12 @@ function main(): void {
     authInput.value = "";
     syncAuthControls();
     if (removed) {
-      // The key is gone from the tab's storage, as far as the page can tell: whatever the bar
-      // was saying of a key it handled is over, and the bar closes.
+      // The key is gone from the tab's storage, as far as the page can tell, and the session
+      // is ended: what the bar was saying, of a key it handled or of the session that was
+      // active, is over. The bar closes if it was open for a key it handled; a bar that was
+      // opened by hand says what is now the case.
       if (authOutcome !== null) closeAuthBar();
+      else if (!authBar.hidden && authSaysSession) openAuthBar(authBarReason(), false);
     } else {
       openAuthBar("", false);
       authOutcome = { kind: "removed", key: "", lead: "", keepOpen: false };
@@ -658,14 +677,7 @@ function main(): void {
 
   authTrigger.addEventListener("click", () => {
     if (!authBar.hidden) closeAuthBar();
-    else {
-      openAuthBar(
-        webSessionActive
-          ? "Authenticated via loopback HttpOnly session cookie."
-          : "Enter your bearer API key to start a loopback web session.",
-        true
-      );
-    }
+    else openAuthBar(authBarReason(), true);
     closeSidebar();
   });
 
@@ -975,14 +987,20 @@ function main(): void {
   // The tab's storage can be changed outside the page's own controls — by the browser's tools,
   // an extension, or another document of this tab — so what is known of it is read again when
   // the page comes back to the front, when the browser tells of a change, and once a second
-  // while a notice about the key is on screen and the tab is in front.
-  window.addEventListener("focus", rereadKeyNotices);
+  // while a notice about the key is on screen and the tab is in front. Nothing is read while
+  // the tab is hidden.
+  window.addEventListener("focus", () => {
+    if (!document.hidden) rereadKeyNotices();
+  });
   document.addEventListener("visibilitychange", () => {
     // The reading stops while the tab is hidden, and is done at once when it comes back.
     watchKeyNotices();
     if (document.visibilityState === "visible") rereadKeyNotices();
   });
   window.addEventListener("storage", (e) => {
+    // As the timer: a change the browser tells of while the tab is hidden is not read for
+    // either, and the storage is read at once when the tab comes back.
+    if (document.hidden) return;
     if (e.key === null || e.key === API_KEY_SLOT) rereadKeyNotices();
   });
 
