@@ -81,8 +81,13 @@ impl RotaryTables {
                             "expected one whole rotary table".into(),
                         ));
                     }
-                    for (part, freq) in dst.chunks_exact_mut(4).zip(yarn.inv_freq_iter()) {
-                        part.copy_from_slice(&(freq as f32).to_le_bytes());
+                    for (part, freq) in dst
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(yarn.inv_freq_iter())
+                    {
+                        *part = (freq as f32).to_le_bytes();
                     }
                     Ok(())
                 })
