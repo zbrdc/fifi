@@ -210,6 +210,11 @@ pub(crate) fn load(
         // a score capability it has not qualified.
         false,
     )?;
+    if crate::family::executor::ExecutorOps::has_disk_tier(&session) {
+        return Err(EngError::Checkpoint(
+            "paired fixture requires a nonpersistent executor".into(),
+        ));
+    }
     verified
         .send(measured)
         .map_err(|_| EngError::Checkpoint("paired receiver gone".into()))?;
@@ -220,4 +225,31 @@ pub(crate) fn load(
 }
 pub(crate) fn vocab() -> u32 {
     rig_spec().vocab
+}
+
+// Only armed in the isolated worker subprocess, after warmup. Stop at the
+// real executor boundary, not merely at queue submission.
+use std::sync::{Mutex, mpsc};
+type Gate = (mpsc::Sender<()>, mpsc::Receiver<()>);
+static DECODE_GATE: Mutex<Option<Gate>> = Mutex::new(None);
+pub(crate) fn gate_next_decode() -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (reached, rx) = mpsc::channel();
+    let (tx, resume) = mpsc::channel();
+    assert!(
+        DECODE_GATE
+            .lock()
+            .unwrap()
+            .replace((reached, resume))
+            .is_none()
+    );
+    (rx, tx)
+}
+pub(super) fn before_decode() {
+    let gate = DECODE_GATE.lock().unwrap().take();
+    if let Some((reached, resume)) = gate {
+        reached.send(()).unwrap();
+        resume
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+    }
 }

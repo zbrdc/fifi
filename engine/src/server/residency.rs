@@ -334,6 +334,8 @@ struct LiveWorker {
     accounting: Option<crate::family::mem::accounting_report::AccountingReport>,
     process: Mutex<Option<WorkerProcess>>,
     config_path: PathBuf,
+    #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+    paired_receipt: Option<PathBuf>,
     drain_outcome: Arc<Mutex<Option<DrainOutcomeRecord>>>,
 }
 
@@ -364,12 +366,22 @@ impl LiveWorker {
         let mut exit_code = None;
         if let Some(child) = process.as_mut().map(|p| &mut p.child) {
             let pid = child.id();
-            let _ = Command::new("kill")
-                .arg("-TERM")
-                .arg(pid.to_string())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+            let requested = self.paired_receipt.is_some()
+                && child.stdin.take().is_some_and(|mut input| {
+                    use std::io::Write;
+                    writeln!(input, "drain").is_ok()
+                });
+            #[cfg(not(all(test, feature = "native-cuda", target_os = "linux")))]
+            let requested = false;
+            if !requested {
+                let _ = Command::new("kill")
+                    .arg("-TERM")
+                    .arg(pid.to_string())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
             let deadline = Instant::now() + timeout;
             loop {
                 match child.try_wait() {
@@ -390,6 +402,29 @@ impl LiveWorker {
                     }
                 }
             }
+        }
+        // The paired fixture uses a process-specific, sync-before-exit
+        // receipt. Neither a clean exit alone nor a stale receipt suffices.
+        #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+        if let Some(path) = &self.paired_receipt {
+            let mut outcome = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|line| parse_drain_outcome_line(&line))
+                .filter(|r| Some(&r.label) == self.instance_id.as_ref())
+                .unwrap_or_default();
+            outcome.exit_code = exit_code;
+            outcome.forced_kill = forced_kill;
+            outcome.timed_out |= forced_kill;
+            outcome.complete &= exit_code == Some(0)
+                && !forced_kill
+                && !outcome.timed_out
+                && !outcome.paused
+                && !outcome.hurried
+                && outcome.dropped == 0
+                && outcome.unwritten == 0
+                && outcome.failed == 0;
+            *self.drain_outcome.lock().unwrap_or_else(poison) = Some(outcome.clone());
+            return outcome;
         }
         // Give the stderr reader thread a brief moment to flush the final JSON line after exit.
         let flush_deadline = Instant::now() + Duration::from_millis(250);
@@ -3182,6 +3217,8 @@ fn spawn_and_wait_ready(
                                 .and_then(|value| serde_json::from_value(value.clone()).ok()),
                             process: Mutex::new(Some(WorkerProcess::resident(child))),
                             config_path,
+                            #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+                            paired_receipt: None,
                             drain_outcome,
                         },
                         worker_io,
@@ -3856,6 +3893,8 @@ mod tests {
             accounting: None,
             process: Mutex::new(Some(WorkerProcess::resident(child))),
             config_path: PathBuf::new(),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            paired_receipt: None,
             drain_outcome: Arc::new(Mutex::new(None)),
         };
         manager.inner.lock().unwrap_or_else(poison).slots[0].phase =
@@ -7844,6 +7883,8 @@ mod production_reclamation_tests {
                 degradation: None,
                 accounting: None,
                 process: Mutex::new(None),
+                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                paired_receipt: None,
                 config_path: dir.path().join("worker.json"),
                 drain_outcome: Arc::new(Mutex::new(None)),
             }));
@@ -8849,6 +8890,8 @@ httpd.serve_forever()
                 degradation: None,
                 accounting: None,
                 process: Mutex::new(None),
+                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                paired_receipt: None,
                 config_path: dir.path().join("worker.json"),
                 drain_outcome: Arc::new(Mutex::new(None)),
             }));
@@ -9119,6 +9162,8 @@ httpd.serve_forever()
                 degradation: None,
                 accounting: None,
                 process: Mutex::new(None),
+                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                paired_receipt: None,
                 config_path: dir.path().join("worker.json"),
                 drain_outcome: Arc::new(Mutex::new(None)),
             }));

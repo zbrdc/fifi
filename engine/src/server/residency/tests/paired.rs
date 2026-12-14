@@ -19,6 +19,7 @@ fn child() {
     let mut lines = std::io::stdin().lock().lines().map(Result::unwrap);
     let path = PathBuf::from(lines.next().unwrap());
     let expected = lines.next().unwrap();
+    let receipt = PathBuf::from(lines.next().unwrap());
     let grants: Vec<WorkerGrantSpec> =
         serde_json::from_str(&HostLedger::worker_grant_raw().unwrap().unwrap()).unwrap();
     let (verified, loaded) = mpsc::channel();
@@ -46,16 +47,62 @@ fn child() {
         "decoder":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
         "model":{"type":"BPE","vocab":vocab,"merges":[]}})).unwrap();
     let tokenizer = Tokenizer::from_bytes(&bytes).unwrap();
-    for line in lines {
-        assert_eq!(line, "decode");
+    while let Some(line) = lines.next() {
+        if line == "drain" {
+            let status = engine.shutdown();
+            assert_eq!(status.state, crate::sched::worker::EngineState::Stopped);
+            assert_eq!(status.failure, None);
+            let record = DrainOutcomeRecord {
+                label: format!("{}:{identity}", std::process::id()),
+                complete: true,
+                ..Default::default()
+            };
+            let dir = receipt.parent().unwrap();
+            let mut temp = tempfile::NamedTempFile::new_in(dir).unwrap();
+            write!(
+                temp,
+                "{}{}",
+                crate::family::kv_disk::DRAIN_OUTCOME_PREFIX,
+                serde_json::to_string(&record).unwrap()
+            )
+            .unwrap();
+            temp.as_file().sync_all().unwrap();
+            temp.persist_noclobber(&receipt).unwrap();
+            std::fs::File::open(dir).unwrap().sync_all().unwrap();
+            return;
+        }
+        assert!(matches!(line.as_str(), "decode" | "cancel"));
+        let gate = (line == "cancel").then(model::gate_next_decode);
         let generation =
             GenerationState::new(IncrementalDecoder::new(&tokenizer)).with_max_tokens(1);
         let (job, mut events) = Job::new(vec![1, 2, 3], generation).unwrap();
         engine.handle().try_submit(job).unwrap();
+        if let Some((reached, resume)) = gate {
+            reached.recv_timeout(Duration::from_secs(30)).unwrap();
+            println!("PAIRED_JOB active {identity}");
+            std::io::stdout().flush().unwrap();
+            assert_eq!(lines.next().as_deref(), Some("release"));
+            events.cancel();
+            resume.send(()).unwrap();
+        }
+        let mut cancelled = false;
         loop {
             match events.events.blocking_recv().expect("executor closed") {
-                JobEvent::Started | JobEvent::Batch(_) => (),
+                JobEvent::Started => (),
+                JobEvent::Batch(batch) => {
+                    cancelled |= matches!(
+                        batch.finish,
+                        Some(crate::tokenizer::DecodeFinish::Cancelled)
+                    )
+                }
                 JobEvent::Finished(usage) => {
+                    assert_eq!(cancelled, line == "cancel");
+                    if cancelled {
+                        assert_eq!(usage.completion_tokens, 0);
+                        println!("PAIRED_JOB cancelled {identity}");
+                        std::io::stdout().flush().unwrap();
+                        break;
+                    }
                     assert_eq!((usage.prompt_tokens, usage.completion_tokens), (3, 1));
                     println!(
                         "PAIRED_JOB {} {} {identity} 3 1",
@@ -74,7 +121,7 @@ fn child() {
 
 struct Candidate {
     identity: String,
-    target: PathBuf,
+    target: String,
     grants: Vec<WorkerGrantSpec>,
     worker: Arc<LiveWorker>,
     replies: mpsc::Receiver<String>,
@@ -152,10 +199,12 @@ fn prepare(
             }
         }
     });
+    let receipt = directory.join(format!("drain-{identity}"));
     writeln!(
         child.stdin.as_mut().unwrap(),
-        "{}\n{identity}",
-        spec.model_dir.display()
+        "{}\n{identity}\n{}",
+        spec.model_dir.display(),
+        receipt.display()
     )
     .map_err(|e| e.to_string())?;
     let pid = child.id();
@@ -183,11 +232,12 @@ fn prepare(
         accounting: None,
         process: Mutex::new(Some(process)),
         config_path: PathBuf::new(),
+        paired_receipt: Some(receipt),
         drain_outcome: Default::default(),
     });
     Ok(Candidate {
         identity,
-        target: spec.model_dir.clone(),
+        target: spec.worker_config_json.clone(),
         worker,
         replies,
         grants,
@@ -210,7 +260,7 @@ fn commit(
         .position(|s| {
             s.spec.id == worker.id
                 && s.spec.model == worker.model
-                && s.spec.model_dir == candidate.target
+                && s.spec.worker_config_json == candidate.target
                 && matches!(s.phase, SlotPhase::Dormant)
                 && s.inflight == 0
         })
@@ -369,10 +419,24 @@ fn physical_paired_residency_handoff() {
             identity,
             ..
         } = candidate;
+        let receipt = worker.paired_receipt.clone().unwrap();
+        let result = worker.drain_outcome.clone();
         drop(worker);
         let pid = {
             let mut guard = fresh.worker.process.lock().unwrap();
             let child = &mut guard.as_mut().unwrap().child;
+            assert_pair_records(&grants, child.id(), true);
+            writeln!(child.stdin.as_mut().unwrap(), "cancel").unwrap();
+            assert_eq!(
+                replies.recv_timeout(Duration::from_secs(45)).unwrap(),
+                format!("PAIRED_JOB active {identity}")
+            );
+            assert_pair_records(&grants, child.id(), true);
+            writeln!(child.stdin.as_mut().unwrap(), "release").unwrap();
+            assert_eq!(
+                replies.recv_timeout(Duration::from_secs(45)).unwrap(),
+                format!("PAIRED_JOB cancelled {identity}")
+            );
             assert_pair_records(&grants, child.id(), true);
             decode(child, &replies, &fresh.worker.model, &identity).unwrap();
             assert_pair_records(&grants, child.id(), true);
@@ -380,7 +444,18 @@ fn physical_paired_residency_handoff() {
         };
         drop((fresh, lease));
         assert_pair_records(&grants, pid, true);
+        assert!(!receipt.exists());
         manager.stop_all();
+        let record = result.lock().unwrap().clone().unwrap();
+        assert!(
+            record.observed && record.complete && !record.forced_kill,
+            "{record:?}"
+        );
+        assert_eq!(record.exit_code, Some(0));
+        assert_eq!(record.label, format!("{pid}:{identity}"));
+        let raw = std::fs::read_to_string(receipt).unwrap();
+        assert_eq!(parse_drain_outcome_line(&raw).unwrap().label, record.label);
+        println!("SLOT_DRAIN active=true cancelled=true resumed=true {raw}");
         assert!(!Path::new(&format!("/proc/{pid}")).exists());
         assert_pair_records(&grants, pid, false);
         println!("SLOT_GRANTS pid={pid} lease=true idle=true released=true");

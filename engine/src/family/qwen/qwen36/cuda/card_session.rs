@@ -933,6 +933,8 @@ impl ExecutorOps for CardSession {
             sampler_vocab: self.sampler_vocab,
             context_limit: self.context_limit,
         };
+        #[cfg(all(test, target_os = "linux"))]
+        super::paired_fixture::before_decode();
         let batch = st.decode(self, generation, &limits);
         let stack = self.stack;
         if let Some(line) = self
