@@ -585,13 +585,16 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
     constexpr int NCH = D / 128;
     constexpr int VDIMS = (D + 255) / 256;
     constexpr int kGroups = D / kQuant;
-    constexpr int kWordsPerKey = D / 4;
+    constexpr int kVecPerKey = D / 16;
+    constexpr int kScaleVecsPerKey = kGroups / 4;
     static_assert((G == 8 && (D == 128 || D == 256)) ||
                       (G == 4 && (D == 128 || D == 256 || D == 512)),
                   "unsupported (D, G) specialization");
+    static_assert(kTile == 64 && (D % 16) == 0 && (kGroups % 4) == 0,
+                  "cascade tile/vector alignment invariant");
     __shared__ __align__(16) signed char s_kv_codes[kTile][D];
-    __shared__ unsigned short s_kv_scales[kTile][kGroups];
-    __shared__ float s_sc[G][kTile + 1];
+    __shared__ __align__(16) unsigned short s_kv_scales[kTile][kGroups];
+    __shared__ float s_sc[kCascadeM][G][kTile + 1];
     __shared__ __align__(16) float s_p[kCascadeM][kTile][G];
     __shared__ float s_corr[kCascadeM][G];
     __shared__ float s_m_run[kCascadeM][G];
@@ -647,136 +650,128 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
         const size_t phys1 = (size_t)pb1 * a.base.block_stride_cells;
         const int split_j = kBlockTokens - off0;
 
-        // Cooperative HBM load of K tile ONCE for all m_seq sequences in this CTA group.
+        // Cooperative 128-bit HBM load of K tile ONCE for all m_seq sequences in this CTA group.
         {
             const signed char *kc_base = a.base.k_codes + (size_t)kvh * code_stride;
             const unsigned short *ks_base = a.base.k_scales + (size_t)kvh * scale_stride;
-            for (int idx = tid; idx < nvalid * kWordsPerKey; idx += 256) {
-                const int j = idx / kWordsPerKey;
-                const int w_off = (idx % kWordsPerKey) * 4;
+            for (int idx = tid; idx < nvalid * kVecPerKey; idx += 256) {
+                const int j = idx / kVecPerKey;
+                const int v_off = (idx % kVecPerKey) * 16;
                 const size_t phys_cell =
                     (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
-                *reinterpret_cast<int *>(&s_kv_codes[j][w_off]) =
-                    *reinterpret_cast<const int *>(kc_base + phys_cell * D + w_off);
+                *reinterpret_cast<int4 *>(&s_kv_codes[j][v_off]) =
+                    *reinterpret_cast<const int4 *>(kc_base + phys_cell * D + v_off);
             }
-            for (int idx = tid; idx < nvalid * kGroups; idx += 256) {
-                const int j = idx / kGroups;
-                const int gr = idx % kGroups;
+            for (int idx = tid; idx < nvalid * kScaleVecsPerKey; idx += 256) {
+                const int j = idx / kScaleVecsPerKey;
+                const int g_off = (idx % kScaleVecsPerKey) * 4;
                 const size_t phys_cell =
                     (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
-                s_kv_scales[j][gr] = ks_base[phys_cell * kGroups + gr];
+                *reinterpret_cast<uint2 *>(&s_kv_scales[j][g_off]) =
+                    *reinterpret_cast<const uint2 *>(ks_base + phys_cell * kGroups + g_off);
             }
         }
         __syncthreads();
 
-        // Phase 1 & 2: score all m_seq sequences from SMEM K tile and update online softmax.
+        // Phase 1: dequantize each SMEM K key ONCE and score all m_seq sequences via L1-cached q,
+        // avoiding a 64-register live qv[G][NCH] array and eliminating all per-sequence barriers.
 #pragma unroll 1
-        for (int mi = 0; mi < kCascadeM; ++mi) {
-            if (mi < m_seq) {
-                const int t = g0 + mi;
-                float4 qv[G][NCH];
+        for (int i = 0; i < kTile / 8; ++i) {
+            const int j = warp + 8 * i;
+            if (j < nvalid) {
+                const signed char *kc = &s_kv_codes[j][0];
+                const unsigned short *ks = &s_kv_scales[j][0];
+                float dots[kCascadeM][G];
 #pragma unroll
-                for (int g = 0; g < G; ++g) {
-                    const float *qh =
-                        a.base.q + ((size_t)t * a.base.n_head + (size_t)kvh * G + g) * D;
+                for (int c = 0; c < NCH; ++c) {
+                    const float sv = h2f(ks[4 * c + (lane >> 3)]) * a.base.scale;
+                    const int word = *reinterpret_cast<const int *>(kc + 128 * c + 4 * lane);
+                    const float k0 = sv * (float)(signed char)(word & 0xff);
+                    const float k1 = sv * (float)(signed char)((word >> 8) & 0xff);
+                    const float k2 = sv * (float)(signed char)((word >> 16) & 0xff);
+                    const float k3 = sv * (float)(signed char)((word >> 24) & 0xff);
 #pragma unroll
-                    for (int c = 0; c < NCH; ++c) {
-                        qv[g][c] = *reinterpret_cast<const float4 *>(qh + 128 * c + 4 * lane);
-                        qv[g][c].x *= a.base.scale;
-                        qv[g][c].y *= a.base.scale;
-                        qv[g][c].z *= a.base.scale;
-                        qv[g][c].w *= a.base.scale;
-                    }
-                }
-#pragma unroll
-                for (int i = 0; i < kTile / 8; ++i) {
-                    const int j = warp + 8 * i;
-                    if (j < nvalid) {
-                        const signed char *kc = &s_kv_codes[j][0];
-                        const unsigned short *ks = &s_kv_scales[j][0];
-                        float dots[G];
-#pragma unroll
-                        for (int c = 0; c < NCH; ++c) {
-                            const float sv = h2f(ks[4 * c + (lane >> 3)]);
-                            const int word =
-                                *reinterpret_cast<const int *>(kc + 128 * c + 4 * lane);
-                            const float k0 = sv * (float)(signed char)(word & 0xff);
-                            const float k1 = sv * (float)(signed char)((word >> 8) & 0xff);
-                            const float k2 = sv * (float)(signed char)((word >> 16) & 0xff);
-                            const float k3 = sv * (float)(signed char)((word >> 24) & 0xff);
+                    for (int mi = 0; mi < kCascadeM; ++mi) {
+                        if (mi < m_seq) {
+                            const int t = g0 + mi;
 #pragma unroll
                             for (int g = 0; g < G; ++g) {
-                                float p =
-                                    (c == 0) ? (qv[g][0].x * k0) : fmaf(qv[g][c].x, k0, dots[g]);
-                                p = fmaf(qv[g][c].y, k1, p);
-                                p = fmaf(qv[g][c].z, k2, p);
-                                p = fmaf(qv[g][c].w, k3, p);
-                                dots[g] = p;
+                                const float *qh =
+                                    a.base.q + ((size_t)t * a.base.n_head + (size_t)kvh * G + g) * D;
+                                const float4 qv = __ldg(
+                                    reinterpret_cast<const float4 *>(qh + 128 * c + 4 * lane));
+                                float p = (c == 0) ? (qv.x * k0) : fmaf(qv.x, k0, dots[mi][g]);
+                                p = fmaf(qv.y, k1, p);
+                                p = fmaf(qv.z, k2, p);
+                                p = fmaf(qv.w, k3, p);
+                                dots[mi][g] = p;
                             }
                         }
+                    }
+                }
+#pragma unroll
+                for (int mi = 0; mi < kCascadeM; ++mi) {
+                    if (mi < m_seq) {
                         int head;
                         if constexpr (G == 8) {
-                            const float sum = reduce8(dots, lane, head);
+                            const float sum = reduce8(dots[mi], lane, head);
                             if ((lane & 3) == 0) {
-                                s_sc[head][j] = sum;
+                                s_sc[mi][head][j] = sum;
                             }
                         } else {
-                            const float sum = reduce4(dots, lane, head);
+                            const float sum = reduce4(dots[mi], lane, head);
                             if ((lane & 7) == 0) {
-                                s_sc[head][j] = sum;
+                                s_sc[mi][head][j] = sum;
                             }
                         }
                     }
                 }
-                __syncthreads();
+            }
+        }
+        __syncthreads();
 
-                if (warp < G) {
-                    const float m_old =
-                        __shfl_sync(0xffffffffu, lane == 0 ? s_m_run[mi][warp] : 0.f, 0);
-                    float m_new = m_old;
-                    for (int half = 0; half < kTile / 32; ++half) {
-                        const int j = half * 32 + lane;
-                        const float sc = j < nvalid ? s_sc[warp][j] : -INFINITY;
-                        m_new = fmaxf(m_new, warp_max_a(sc));
-                    }
-                    const float corr = expf(m_old - m_new);
-                    float psum = 0.f;
-                    for (int half = 0; half < kTile / 32; ++half) {
-                        const int j = half * 32 + lane;
-                        const float sc = j < nvalid ? s_sc[warp][j] : -INFINITY;
-                        const float p = j < nvalid ? expf(sc - m_new) : 0.f;
-                        psum += p;
-                        s_p[mi][j][warp] = p;
-                    }
-                    const float psum_warp = warp_sum_a(psum);
-                    if (lane == 0) {
-                        s_l_run[mi][warp] = s_l_run[mi][warp] * corr + psum_warp;
-                        s_m_run[mi][warp] = m_new;
-                        s_corr[mi][warp] = corr;
-                    }
-                }
-                __syncthreads();
+        // Phase 2 (disjoint SMEM: s_sc -> s_p/s_corr/s_m_run/s_l_run) + V HBM load (s_kv_codes /
+        // s_kv_scales) share a single barrier window with all 8 warps active on online softmax.
+        const int total_pairs = m_seq * G;
+        for (int pair = warp; pair < total_pairs; pair += 8) {
+            const int mi = pair / G;
+            const int g = pair % G;
+            const float m_old = s_m_run[mi][g];
+            const float sc0 = (lane < nvalid) ? s_sc[mi][g][lane] : -INFINITY;
+            const float sc1 = (lane + 32 < nvalid) ? s_sc[mi][g][lane + 32] : -INFINITY;
+            const float m_new = fmaxf(m_old, warp_max_a(fmaxf(sc0, sc1)));
+            const float corr = (m_old == -INFINITY) ? 0.f : expf(m_old - m_new);
+            const float p0 = (lane < nvalid) ? expf(sc0 - m_new) : 0.f;
+            const float p1 = (lane + 32 < nvalid) ? expf(sc1 - m_new) : 0.f;
+            s_p[mi][lane][g] = p0;
+            s_p[mi][lane + 32][g] = p1;
+            const float psum_warp = warp_sum_a(p0 + p1);
+            if (lane == 0) {
+                s_l_run[mi][g] = s_l_run[mi][g] * corr + psum_warp;
+                s_m_run[mi][g] = m_new;
+                s_corr[mi][g] = corr;
             }
         }
 
-        // Cooperative HBM load of V tile ONCE into reused s_kv_codes / s_kv_scales.
+        // Cooperative 128-bit HBM load of V tile ONCE into reused s_kv_codes / s_kv_scales.
         {
             const signed char *vc_base = a.base.v_codes + (size_t)kvh * code_stride;
             const unsigned short *vs_base = a.base.v_scales + (size_t)kvh * scale_stride;
-            for (int idx = tid; idx < nvalid * kWordsPerKey; idx += 256) {
-                const int j = idx / kWordsPerKey;
-                const int w_off = (idx % kWordsPerKey) * 4;
+            for (int idx = tid; idx < nvalid * kVecPerKey; idx += 256) {
+                const int j = idx / kVecPerKey;
+                const int v_off = (idx % kVecPerKey) * 16;
                 const size_t phys_cell =
                     (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
-                *reinterpret_cast<int *>(&s_kv_codes[j][w_off]) =
-                    *reinterpret_cast<const int *>(vc_base + phys_cell * D + w_off);
+                *reinterpret_cast<int4 *>(&s_kv_codes[j][v_off]) =
+                    *reinterpret_cast<const int4 *>(vc_base + phys_cell * D + v_off);
             }
-            for (int idx = tid; idx < nvalid * kGroups; idx += 256) {
-                const int j = idx / kGroups;
-                const int gr = idx % kGroups;
+            for (int idx = tid; idx < nvalid * kScaleVecsPerKey; idx += 256) {
+                const int j = idx / kScaleVecsPerKey;
+                const int g_off = (idx % kScaleVecsPerKey) * 4;
                 const size_t phys_cell =
                     (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
-                s_kv_scales[j][gr] = vs_base[phys_cell * kGroups + gr];
+                *reinterpret_cast<uint2 *>(&s_kv_scales[j][g_off]) =
+                    *reinterpret_cast<const uint2 *>(vs_base + phys_cell * kGroups + g_off);
             }
         }
         __syncthreads();
@@ -796,7 +791,7 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
             }
             if (d < D) {
                 const int gr = d / kQuant;
-#pragma unroll 4
+#pragma unroll 2
                 for (int j = 0; j < nvalid; ++j) {
                     const float v = h2f(s_kv_scales[j][gr]) * (float)s_kv_codes[j][d];
 #pragma unroll
