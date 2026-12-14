@@ -3107,7 +3107,6 @@ fn run_spill_writer(
 type DiskReadErr = (Vec<ChunkId>, EngError);
 type PreparedDiskReads = (Vec<(usize, Vec<u8>)>, Vec<DiskReadItem>);
 type VerifiedBatch = (Vec<(usize, Vec<u8>)>, usize);
-type RunResult = Result<VerifiedDiskRun, DiskReadErr>;
 
 /// Immutable descriptor for one verified on-disk NVMe spill read.
 #[derive(Clone, Copy, Debug)]
@@ -3123,6 +3122,318 @@ pub(crate) struct DiskReadItem {
 pub(crate) struct VerifiedDiskRun {
     pub(crate) items: Vec<(usize, usize, usize)>,
     pub(crate) buf: Vec<u8>,
+}
+
+/// Summary of one coalesced slab batch read executed by [`execute_coalesced_slab_reads`].
+#[cfg(unix)]
+pub(crate) struct CoalescedSlabReadSummary {
+    pub(crate) runs: Vec<VerifiedDiskRun>,
+    pub(crate) coalesced_requests: usize,
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) logical_read_bytes: u64,
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) read_amplification_bytes: u64,
+}
+
+#[cfg(unix)]
+fn verify_run_digests(
+    buf: &[u8],
+    head: usize,
+    first_slot: usize,
+    stride: usize,
+    slice: &[DiskReadItem],
+    parallel_intra_run: bool,
+) -> (Vec<(usize, usize, usize)>, Vec<ChunkId>) {
+    let avail = std::thread::available_parallelism().map_or(8, |n| n.get());
+    if !parallel_intra_run || slice.len() < 4 || avail < 2 {
+        let mut bad_cids = Vec::new();
+        let mut locs = Vec::with_capacity(slice.len());
+        for item in slice {
+            let off = head + (item.slot_idx - first_slot).saturating_mul(stride);
+            let payload = &buf[off..off + item.len];
+            let actual: [u8; 32] = Sha256::digest(payload).into();
+            if actual != item.expected_digest {
+                bad_cids.push(item.chunk_id);
+            } else {
+                locs.push((item.out_idx, off, item.len));
+            }
+        }
+        return (locs, bad_cids);
+    }
+    let workers = (slice.len() / 2).min(avail).clamp(2, 8);
+    let chunk_size = slice.len().div_ceil(workers);
+    let mut all_locs = Vec::with_capacity(slice.len());
+    let mut all_bad = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in slice.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let mut locs = Vec::with_capacity(chunk.len());
+                let mut bad = Vec::new();
+                for item in chunk {
+                    let off = head + (item.slot_idx - first_slot).saturating_mul(stride);
+                    let payload = &buf[off..off + item.len];
+                    let actual: [u8; 32] = Sha256::digest(payload).into();
+                    if actual != item.expected_digest {
+                        bad.push(item.chunk_id);
+                    } else {
+                        locs.push((item.out_idx, off, item.len));
+                    }
+                }
+                (locs, bad)
+            }));
+        }
+        for h in handles {
+            let (locs, bad) = h.join().expect("digest worker thread panicked");
+            all_locs.extend(locs);
+            all_bad.extend(bad);
+        }
+    });
+    (all_locs, all_bad)
+}
+
+/// Shared bounded-coalesced NVMe slab reader with aligned `O_DIRECT`/buffered I/O, reusable
+/// pre-faulted buffers, and parallel SHA-256 verification.
+///
+/// Consumed by both [`FreelistSpillStore`] (`session_park`) and `dormant_stage::NvmeSpillFile`
+/// so all 128-token block slab retrieval shares one authoritative coalescing & verification path.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_coalesced_slab_reads(
+    file: &File,
+    direct_file: Option<&File>,
+    direct_io_report: &DirectIoProbeReport,
+    aligned_slot_stride_bytes: usize,
+    disk_items: &[DiskReadItem],
+    recycle_pool: Option<&Mutex<Vec<Vec<u8>>>>,
+    label: &'static str,
+) -> Result<CoalescedSlabReadSummary, DiskReadErr> {
+    if disk_items.is_empty() {
+        return Ok(CoalescedSlabReadSummary {
+            runs: Vec::new(),
+            coalesced_requests: 0,
+            logical_read_bytes: 0,
+            read_amplification_bytes: 0,
+        });
+    }
+    const MAX_COALESCED_RUN_BYTES: usize = 4 * 1024 * 1024;
+    let stride = aligned_slot_stride_bytes.max(1);
+    let max_run_slots = (MAX_COALESCED_RUN_BYTES / stride).max(1);
+
+    let mut sorted: Vec<DiskReadItem> = disk_items.to_vec();
+    sorted.sort_unstable_by_key(|item| item.slot_idx);
+
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut run_start = 0usize;
+    for i in 1..sorted.len() {
+        let prev = sorted[i - 1].slot_idx;
+        let cur = sorted[i].slot_idx;
+        let contiguous = cur == prev || cur == prev.saturating_add(1);
+        let span_slots = cur.saturating_sub(sorted[run_start].slot_idx) + 1;
+        if !contiguous || span_slots > max_run_slots {
+            runs.push((run_start, i));
+            run_start = i;
+        }
+    }
+    runs.push((run_start, sorted.len()));
+    let coalesced_requests = runs.len();
+    let parallel_intra_run = runs.len() <= 1;
+
+    type DetailedRunResult = Result<(VerifiedDiskRun, u64, u64), DiskReadErr>;
+    let run_one = |start: usize, end: usize| -> DetailedRunResult {
+        let slice = &sorted[start..end];
+        let first_slot = slice[0].slot_idx;
+        let last_slot = slice[slice.len() - 1].slot_idx;
+        let last_len = slice
+            .iter()
+            .rev()
+            .take_while(|it| it.slot_idx == last_slot)
+            .map(|it| it.len)
+            .max()
+            .unwrap_or(0);
+        let run_bytes = last_slot
+            .saturating_sub(first_slot)
+            .saturating_mul(stride)
+            .saturating_add(last_len);
+        let logical_bytes: u64 = slice.iter().map(|it| it.len as u64).sum();
+        // Sum `max(it.len)` once per distinct physical `slot_idx` so duplicate requests for the
+        // same slot cannot mask real physical read amplification (padding or O_DIRECT alignment).
+        let mut unique_logical_bytes = 0u64;
+        let mut prev_slot: Option<(usize, usize)> = None;
+        for it in slice {
+            match prev_slot {
+                Some((s, max_len)) if s == it.slot_idx => {
+                    prev_slot = Some((s, max_len.max(it.len)));
+                }
+                Some((_, max_len)) => {
+                    unique_logical_bytes = unique_logical_bytes.saturating_add(max_len as u64);
+                    prev_slot = Some((it.slot_idx, it.len));
+                }
+                None => {
+                    prev_slot = Some((it.slot_idx, it.len));
+                }
+            }
+        }
+        if let Some((_, max_len)) = prev_slot {
+            unique_logical_bytes = unique_logical_bytes.saturating_add(max_len as u64);
+        }
+        let use_direct = direct_file.is_some() && direct_io_report.active;
+        let (read_bytes, mem_align) = if use_direct {
+            let ralign = direct_io_report.alignment.read_offset_align_bytes.max(1);
+            let aligned = align_up_checked_usize(run_bytes, ralign).ok_or_else(|| {
+                let bad: Vec<ChunkId> = slice.iter().map(|it| it.chunk_id).collect();
+                (
+                    bad,
+                    EngError::Checkpoint(format!("{label}: NVMe direct run length overflow")),
+                )
+            })?;
+            (aligned, direct_io_report.alignment.mem_align_bytes.max(1))
+        } else {
+            (run_bytes, 1usize)
+        };
+        let need_buf_len = if use_direct && mem_align > 1 {
+            read_bytes
+                .checked_add(mem_align.saturating_sub(1))
+                .ok_or_else(|| {
+                    let bad: Vec<ChunkId> = slice.iter().map(|it| it.chunk_id).collect();
+                    (
+                        bad,
+                        EngError::Checkpoint(format!("{label}: NVMe direct buffer length overflow")),
+                    )
+                })?
+        } else {
+            read_bytes
+        };
+        let mut buf = recycle_pool
+            .and_then(|pool| pool.lock().unwrap_or_else(|e| e.into_inner()).pop())
+            .unwrap_or_default();
+        if buf.len() < need_buf_len {
+            buf.reserve_exact(need_buf_len - buf.len());
+            buf.resize(need_buf_len, 0);
+        } else if !use_direct && buf.len() != need_buf_len {
+            buf.truncate(need_buf_len);
+        }
+        let head = if use_direct && mem_align > 1 {
+            let addr = buf.as_ptr() as usize;
+            (mem_align - (addr % mem_align)) % mem_align
+        } else {
+            0usize
+        };
+        let target_file = if use_direct {
+            direct_file.unwrap_or(file)
+        } else {
+            file
+        };
+        let file_off = (first_slot as u64).saturating_mul(stride as u64);
+        let actual_read_bytes = if use_direct {
+            crate::family::expert_bank::host_tier::read_at_least_retry(
+                target_file,
+                file_off,
+                &mut buf[head..head + read_bytes],
+                run_bytes,
+            )
+            .map_err(|e| {
+                let bad: Vec<ChunkId> = slice.iter().map(|it| it.chunk_id).collect();
+                (
+                    bad,
+                    EngError::Checkpoint(format!("{label}: NVMe spill read failed: {e}")),
+                )
+            })? as u64
+        } else {
+            read_exact_at(target_file, file_off, &mut buf[head..head + read_bytes]).map_err(
+                |e| {
+                    let bad: Vec<ChunkId> = slice.iter().map(|it| it.chunk_id).collect();
+                    (
+                        bad,
+                        EngError::Checkpoint(format!("{label}: NVMe spill read failed: {e}")),
+                    )
+                },
+            )?;
+            read_bytes as u64
+        };
+        let amp_bytes = actual_read_bytes.saturating_sub(unique_logical_bytes);
+        let (locs, bad_cids) =
+            verify_run_digests(&buf, head, first_slot, stride, slice, parallel_intra_run);
+        if !bad_cids.is_empty() {
+            return Err((
+                bad_cids,
+                EngError::Checkpoint(format!(
+                    "{label}: NVMe spill block failed digest verification"
+                )),
+            ));
+        }
+        Ok((VerifiedDiskRun { items: locs, buf }, logical_bytes, amp_bytes))
+    };
+
+    let results: Vec<DetailedRunResult> = if runs.len() <= 1 {
+        runs.iter().map(|&(s, e)| run_one(s, e)).collect()
+    } else {
+        let workers = runs
+            .len()
+            .min(std::thread::available_parallelism().map_or(8, |n| n.get()))
+            .min(12);
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let collected: Mutex<Vec<DetailedRunResult>> = Mutex::new(Vec::with_capacity(runs.len()));
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let runs_ref = &runs;
+                let run_one_ref = &run_one;
+                let next_ref = &next_idx;
+                let out_ref = &collected;
+                scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if i >= runs_ref.len() {
+                            break;
+                        }
+                        let (s, e) = runs_ref[i];
+                        local.push(run_one_ref(s, e));
+                    }
+                    out_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(local);
+                });
+            }
+        });
+        collected.into_inner().unwrap_or_else(|e| e.into_inner())
+    };
+
+    let mut verified = Vec::with_capacity(results.len());
+    let mut logical_read_bytes = 0u64;
+    let mut read_amplification_bytes = 0u64;
+    let mut all_bad = Vec::new();
+    let mut first_err: Option<EngError> = None;
+    for r in results {
+        match r {
+            Ok((run, logical, amp)) => {
+                verified.push(run);
+                logical_read_bytes = logical_read_bytes.saturating_add(logical);
+                read_amplification_bytes = read_amplification_bytes.saturating_add(amp);
+            }
+            Err((bad, err)) => {
+                all_bad.extend(bad);
+                first_err.get_or_insert(err);
+            }
+        }
+    }
+    if !all_bad.is_empty() || first_err.is_some() {
+        return Err((
+            all_bad,
+            first_err.unwrap_or_else(|| {
+                EngError::Checkpoint(format!(
+                    "{label}: NVMe spill block failed digest verification"
+                ))
+            }),
+        ));
+    }
+    Ok(CoalescedSlabReadSummary {
+        runs: verified,
+        coalesced_requests,
+        logical_read_bytes,
+        read_amplification_bytes,
+    })
 }
 
 /// Bounded reusable freelist NVMe spill file for cold 128-token KV blocks with digest verification
@@ -4229,213 +4540,97 @@ impl FreelistSpillStore {
         }
         let disk_cids: Vec<ChunkId> = disk_items.iter().map(|it| it.chunk_id).collect();
         let _reader_fences = self.acquire_reader_fences(&disk_cids);
-        const MAX_COALESCED_RUN_BYTES: usize = 4 * 1024 * 1024;
-        let stride = self.aligned_slot_stride_bytes;
-        let max_run_slots = (MAX_COALESCED_RUN_BYTES / stride).max(1);
-
-        let mut sorted: Vec<DiskReadItem> = disk_items.to_vec();
-        sorted.sort_unstable_by_key(|item| item.slot_idx);
-
-        let mut runs: Vec<(usize, usize)> = Vec::new();
-        let mut run_start = 0usize;
-        for i in 1..sorted.len() {
-            let prev = sorted[i - 1].slot_idx;
-            let cur = sorted[i].slot_idx;
-            let contiguous = cur == prev || cur == prev.saturating_add(1);
-            let span_slots = cur.saturating_sub(sorted[run_start].slot_idx) + 1;
-            if !contiguous || span_slots > max_run_slots {
-                runs.push((run_start, i));
-                run_start = i;
-            }
-        }
-        runs.push((run_start, sorted.len()));
-        let coalesced_count = runs.len();
-
-        let run_one = |start: usize, end: usize| -> RunResult {
-            let slice = &sorted[start..end];
-            let first_slot = slice[0].slot_idx;
-            let last_slot = slice[slice.len() - 1].slot_idx;
-            let last_len = slice
-                .iter()
-                .rev()
-                .take_while(|it| it.slot_idx == last_slot)
-                .map(|it| it.len)
-                .max()
-                .unwrap_or(0);
-            let run_bytes = last_slot
-                .saturating_sub(first_slot)
-                .saturating_mul(stride)
-                .saturating_add(last_len);
-            #[cfg(unix)]
-            let use_direct = self.direct_file.is_some() && self.direct_io_report.active;
-            #[cfg(not(unix))]
-            let use_direct = false;
-            #[cfg(unix)]
-            let (read_bytes, mem_align) = if use_direct {
-                let ralign = self
-                    .direct_io_report
-                    .alignment
-                    .read_offset_align_bytes
-                    .max(1);
-                let aligned = align_up_checked_usize(run_bytes, ralign).ok_or_else(|| {
-                    let bad: Vec<ChunkId> = slice.iter().map(|it| it.chunk_id).collect();
-                    (
-                        bad,
-                        EngError::Checkpoint(
-                            "session_park: NVMe direct run length overflow".to_owned(),
-                        ),
-                    )
-                })?;
+        #[cfg(unix)]
+        {
+            let file = self.file.as_ref().ok_or_else(|| {
                 (
-                    aligned,
-                    self.direct_io_report.alignment.mem_align_bytes.max(1),
+                    disk_cids.clone(),
+                    EngError::Checkpoint("session_park: NVMe spill file closed".to_owned()),
                 )
-            } else {
-                (run_bytes, 1usize)
-            };
-            #[cfg(not(unix))]
-            let (read_bytes, mem_align) = (run_bytes, 1usize);
-            let need_buf_len = if use_direct && mem_align > 1 {
-                read_bytes.saturating_add(mem_align.saturating_sub(1))
-            } else {
-                read_bytes
-            };
-            let mut buf = recycle_pool
-                .and_then(|pool| pool.lock().unwrap_or_else(|e| e.into_inner()).pop())
-                .unwrap_or_default();
-            if buf.len() < need_buf_len || (!use_direct && buf.len() != need_buf_len) {
-                buf.resize(need_buf_len, 0);
-            }
-            let head = if use_direct && mem_align > 1 {
-                let addr = buf.as_ptr() as usize;
-                (mem_align - (addr % mem_align)) % mem_align
-            } else {
-                0usize
-            };
-            #[cfg(unix)]
-            {
-                let bad: Vec<ChunkId> = slice.iter().map(|it| it.chunk_id).collect();
-                let file = if use_direct {
-                    self.direct_file.as_ref()
-                } else {
-                    self.file.as_ref()
-                }
-                .ok_or_else(|| {
-                    (
-                        bad.clone(),
-                        EngError::Checkpoint("session_park: NVMe spill file closed".to_owned()),
-                    )
-                })?;
-                let file_off = (first_slot as u64).saturating_mul(stride as u64);
-                let read_res = if use_direct {
-                    crate::family::expert_bank::host_tier::read_at_least_retry(
-                        file,
-                        file_off,
-                        &mut buf[head..head + read_bytes],
-                        run_bytes,
-                    )
-                    .map(|_| ())
-                } else {
-                    read_exact_at(file, file_off, &mut buf[head..head + read_bytes])
-                };
-                if let Err(e) = read_res {
-                    return Err((
-                        bad,
-                        EngError::Checkpoint(format!("session_park: NVMe spill read failed: {e}")),
-                    ));
+            })?;
+            let summary = execute_coalesced_slab_reads(
+                file,
+                self.direct_file.as_ref(),
+                &self.direct_io_report,
+                self.aligned_slot_stride_bytes,
+                disk_items,
+                recycle_pool,
+                "session_park",
+            )?;
+            Ok((summary.runs, summary.coalesced_requests))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = recycle_pool;
+            const MAX_COALESCED_RUN_BYTES: usize = 4 * 1024 * 1024;
+            let stride = self.aligned_slot_stride_bytes;
+            let max_run_slots = (MAX_COALESCED_RUN_BYTES / stride).max(1);
+
+            let mut sorted: Vec<DiskReadItem> = disk_items.to_vec();
+            sorted.sort_unstable_by_key(|item| item.slot_idx);
+
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            let mut run_start = 0usize;
+            for i in 1..sorted.len() {
+                let prev = sorted[i - 1].slot_idx;
+                let cur = sorted[i].slot_idx;
+                let contiguous = cur == prev || cur == prev.saturating_add(1);
+                let span_slots = cur.saturating_sub(sorted[run_start].slot_idx) + 1;
+                if !contiguous || span_slots > max_run_slots {
+                    runs.push((run_start, i));
+                    run_start = i;
                 }
             }
-            #[cfg(not(unix))]
-            {
+            runs.push((run_start, sorted.len()));
+            let coalesced_count = runs.len();
+            let mut verified = Vec::with_capacity(runs.len());
+            let mut all_bad = Vec::new();
+            for &(start, end) in &runs {
+                let slice = &sorted[start..end];
+                let first_slot = slice[0].slot_idx;
+                let last_slot = slice[slice.len() - 1].slot_idx;
+                let last_len = slice
+                    .iter()
+                    .rev()
+                    .take_while(|it| it.slot_idx == last_slot)
+                    .map(|it| it.len)
+                    .max()
+                    .unwrap_or(0);
+                let run_bytes = last_slot
+                    .saturating_sub(first_slot)
+                    .saturating_mul(stride)
+                    .saturating_add(last_len);
+                let mut buf = vec![0u8; run_bytes];
                 let span_slots = last_slot.saturating_sub(first_slot) + 1;
                 for s in 0..span_slots {
-                    let dst_off = head + s * stride;
+                    let dst_off = s * stride;
                     let src = &self.mem_slots[first_slot + s];
                     let copy_len = src.len().min(run_bytes.saturating_sub(s * stride));
                     buf[dst_off..dst_off + copy_len].copy_from_slice(&src[..copy_len]);
                 }
-            }
-            let mut bad_cids = Vec::new();
-            let mut locs = Vec::with_capacity(slice.len());
-            for item in slice {
-                let off = head + (item.slot_idx - first_slot).saturating_mul(stride);
-                let payload = &buf[off..off + item.len];
-                let actual: [u8; 32] = Sha256::digest(payload).into();
-                if actual != item.expected_digest {
-                    bad_cids.push(item.chunk_id);
-                } else {
-                    locs.push((item.out_idx, off, item.len));
+                let mut locs = Vec::with_capacity(slice.len());
+                for item in slice {
+                    let off = (item.slot_idx - first_slot).saturating_mul(stride);
+                    let payload = &buf[off..off + item.len];
+                    let actual: [u8; 32] = Sha256::digest(payload).into();
+                    if actual != item.expected_digest {
+                        all_bad.push(item.chunk_id);
+                    } else {
+                        locs.push((item.out_idx, off, item.len));
+                    }
                 }
+                verified.push(VerifiedDiskRun { items: locs, buf });
             }
-            if !bad_cids.is_empty() {
+            if !all_bad.is_empty() {
                 return Err((
-                    bad_cids,
+                    all_bad,
                     EngError::Checkpoint(
                         "session_park: NVMe spill block failed digest verification".to_owned(),
                     ),
                 ));
             }
-            Ok(VerifiedDiskRun { items: locs, buf })
-        };
-
-        let results: Vec<RunResult> = if runs.len() <= 1 {
-            runs.iter().map(|&(s, e)| run_one(s, e)).collect()
-        } else {
-            let workers = runs
-                .len()
-                .min(std::thread::available_parallelism().map_or(8, |n| n.get()))
-                .min(12);
-            let next_idx = std::sync::atomic::AtomicUsize::new(0);
-            let collected: Mutex<Vec<RunResult>> = Mutex::new(Vec::with_capacity(runs.len()));
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    let runs_ref = &runs;
-                    let run_one_ref = &run_one;
-                    let next_ref = &next_idx;
-                    let out_ref = &collected;
-                    scope.spawn(move || {
-                        let mut local = Vec::new();
-                        loop {
-                            let i = next_ref.fetch_add(1, Ordering::Relaxed);
-                            if i >= runs_ref.len() {
-                                break;
-                            }
-                            let (s, e) = runs_ref[i];
-                            local.push(run_one_ref(s, e));
-                        }
-                        out_ref
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .extend(local);
-                    });
-                }
-            });
-            collected.into_inner().unwrap_or_else(|e| e.into_inner())
-        };
-
-        let mut verified = Vec::with_capacity(results.len());
-        let mut all_bad = Vec::new();
-        let mut first_err: Option<EngError> = None;
-        for r in results {
-            match r {
-                Ok(run) => verified.push(run),
-                Err((bad, err)) => {
-                    all_bad.extend(bad);
-                    first_err.get_or_insert(err);
-                }
-            }
+            Ok((verified, coalesced_count))
         }
-        if !all_bad.is_empty() {
-            return Err((
-                all_bad,
-                first_err.unwrap_or_else(|| {
-                    EngError::Checkpoint(
-                        "session_park: NVMe spill block failed digest verification".to_owned(),
-                    )
-                }),
-            ));
-        }
-        Ok((verified, coalesced_count))
     }
 
     pub(crate) fn read_verified_batch(

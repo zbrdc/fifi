@@ -811,8 +811,10 @@ pub(crate) struct NvmeSpillFile {
     identity: (u64, u64),
     write_bytes: u64,
     read_bytes: u64,
+    read_requests: u64,
     write_amplification_bytes: u64,
     read_amplification_bytes: u64,
+    read_recycle_pool: std::sync::Mutex<Vec<Vec<u8>>>,
     #[cfg(test)]
     inject_write_failure: bool,
     #[cfg(test)]
@@ -1760,8 +1762,10 @@ impl NvmeSpillFile {
             identity,
             write_bytes: 0,
             read_bytes: 0,
+            read_requests: 0,
             write_amplification_bytes: 0,
             read_amplification_bytes: 0,
+            read_recycle_pool: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             inject_write_failure: false,
             #[cfg(test)]
@@ -1794,6 +1798,11 @@ impl NvmeSpillFile {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn read_amplification_bytes(&self) -> u64 {
         self.read_amplification_bytes
+    }
+
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn read_requests(&self) -> u64 {
+        self.read_requests
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -2214,6 +2223,7 @@ impl NvmeSpillFile {
             })?
         };
         self.read_bytes = self.read_bytes.saturating_add(slot.len as u64);
+        self.read_requests = self.read_requests.saturating_add(1);
         self.read_amplification_bytes = self.read_amplification_bytes.saturating_add(read_amp);
         let actual = Sha256::digest(&buf);
         drop(reader_fence);
@@ -2234,6 +2244,123 @@ impl NvmeSpillFile {
                 kv_rows: buf,
             },
         )))
+    }
+
+    /// Reads and verifies a batch of cold 128-token KV blocks via the shared
+    /// [`crate::family::session_park::execute_coalesced_slab_reads`] engine (bounded coalesced
+    /// contiguous-slot runs up to 4 MiB, aligned `O_DIRECT`/buffered I/O, reusable staging
+    /// buffers, and parallel SHA-256 verification).
+    ///
+    /// Returns `(req_idx, valid_tokens, payload)` entries for every present block in `requests`,
+    /// omitting absent blocks so callers can distinguish missing blocks from corruption.
+    /// Any digest mismatch or read I/O failure purges affected queried slots, reconciles
+    /// [`SharedDiskBudget`], and fails closed with `EngError::Checkpoint`.
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn read_blocks_batch(
+        &mut self,
+        requests: &[(usize, ChunkId)],
+    ) -> Result<Vec<(usize, usize, ParkedPayload)>, EngError> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut disk_items = Vec::with_capacity(requests.len());
+        let mut meta_by_req: Vec<(usize, usize, ChunkId, usize, [u8; 32])> =
+            Vec::with_capacity(requests.len());
+        for (req_idx, &(block_idx, chunk_id)) in requests.iter().enumerate() {
+            let Some(slot) = self.slots.get(&(block_idx, chunk_id)) else {
+                continue;
+            };
+            disk_items.push(crate::family::session_park::DiskReadItem {
+                out_idx: meta_by_req.len(),
+                chunk_id,
+                slot_idx: slot.slot_idx,
+                len: slot.len,
+                expected_digest: slot.digest,
+            });
+            meta_by_req.push((req_idx, block_idx, chunk_id, slot.valid_tokens, slot.digest));
+        }
+        if disk_items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let reader_fences: Vec<_> = self
+            .budget
+            .as_ref()
+            .map(|b| {
+                disk_items
+                    .iter()
+                    .map(|it| b.acquire_reader_fence(SharedDiskResource::HoneycombChunk(it.chunk_id)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let file = self.file.as_ref().ok_or_else(|| {
+            EngError::Checkpoint("dormant_stage: NVMe spill file closed".to_owned())
+        })?;
+        let summary = match crate::family::session_park::execute_coalesced_slab_reads(
+            file,
+            self.direct_file.as_ref(),
+            &self.direct_io_report,
+            self.aligned_slot_stride_bytes,
+            &disk_items,
+            Some(&self.read_recycle_pool),
+            "dormant_stage",
+        ) {
+            Ok(s) => s,
+            Err((bad_cids, err)) => {
+                drop(reader_fences);
+                let bad_set: std::collections::HashSet<ChunkId> = bad_cids.into_iter().collect();
+                let mut doomed: Vec<(usize, ChunkId)> = meta_by_req
+                    .iter()
+                    .filter(|(_, _, cid, _, _)| bad_set.contains(cid))
+                    .map(|&(_, b, cid, _, _)| (b, cid))
+                    .collect();
+                doomed.sort_unstable();
+                doomed.dedup();
+                let mut purged = false;
+                for key in doomed {
+                    if let Some(removed) = self.slots.remove(&key) {
+                        self.free_slots.push(removed.slot_idx);
+                        purged = true;
+                    }
+                }
+                if purged {
+                    self.reconcile_shrink(0);
+                }
+                return Err(err);
+            }
+        };
+        drop(reader_fences);
+        self.read_bytes = self.read_bytes.saturating_add(summary.logical_read_bytes);
+        self.read_requests = self
+            .read_requests
+            .saturating_add(summary.coalesced_requests as u64);
+        self.read_amplification_bytes = self
+            .read_amplification_bytes
+            .saturating_add(summary.read_amplification_bytes);
+
+        let mut out = Vec::with_capacity(meta_by_req.len());
+        const MAX_RECYCLED_RUN_BUFS: usize = 8;
+        for run in summary.runs {
+            for (local_idx, off, len) in run.items {
+                let (req_idx, _block_idx, _cid, valid_tokens, digest) = meta_by_req[local_idx];
+                out.push((
+                    req_idx,
+                    valid_tokens,
+                    ParkedPayload {
+                        state: digest.to_vec(),
+                        kv_rows: run.buf[off..off + len].to_vec(),
+                    },
+                ));
+            }
+            let mut pool = self
+                .read_recycle_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if pool.len() < MAX_RECYCLED_RUN_BUFS {
+                pool.push(run.buf);
+            }
+        }
+        out.sort_unstable_by_key(|(req_idx, _, _)| *req_idx);
+        Ok(out)
     }
 
     pub(crate) fn contains(&self, block_idx: usize, chunk_id: ChunkId) -> bool {
@@ -2313,8 +2440,13 @@ impl NvmeSpillFile {
         self.high_water_slots = 0;
         self.write_bytes = 0;
         self.read_bytes = 0;
+        self.read_requests = 0;
         self.write_amplification_bytes = 0;
         self.read_amplification_bytes = 0;
+        self.read_recycle_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         if let Some(ref budget) = self.budget
             && self.tracked_committed_bytes > 0
         {
@@ -2801,6 +2933,20 @@ impl DormantRecallStage {
             self.nvme_spill
                 .as_ref()
                 .map_or(0, NvmeSpillFile::read_bytes)
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn nvme_read_requests(&self) -> u64 {
+        #[cfg(unix)]
+        {
+            self.nvme_spill
+                .as_ref()
+                .map_or(0, NvmeSpillFile::read_requests)
         }
         #[cfg(not(unix))]
         {
@@ -4348,9 +4494,11 @@ impl DormantRecallStage {
         &mut self,
         promotions: &[(usize, ChunkId)],
     ) -> Result<FetchedPromotions, EngError> {
-        let mut out = Vec::with_capacity(promotions.len());
+        let mut out: Vec<Option<(usize, usize, ParkedPayload)>> =
+            (0..promotions.len()).map(|_| None).collect();
         let mut ram_keys = Vec::new();
-        for &(block_idx, chunk_id) in promotions {
+        let mut nvme_pending: Vec<(usize, usize, ChunkId, usize)> = Vec::new();
+        for (idx, &(block_idx, chunk_id)) in promotions.iter().enumerate() {
             let valid_tokens = self.verify_parked_entry(block_idx, chunk_id)?;
             let key = block_park_key(
                 self.entry_id,
@@ -4359,34 +4507,62 @@ impl DormantRecallStage {
                 &self.layout,
                 valid_tokens,
             )?;
-            let payload = if let Some((_, payload)) = self.store.restore(&key.tokens, &key.identity)
-            {
+            if let Some((_, payload)) = self.store.restore(&key.tokens, &key.identity) {
                 verify_payload_digest(&payload)?;
                 ram_keys.push(key);
-                payload
+                out[idx] = Some((block_idx, valid_tokens, payload));
             } else {
-                #[cfg(unix)]
-                let nvme_hit = match &mut self.nvme_spill {
-                    Some(spill) => spill.read_block(block_idx, chunk_id)?,
-                    None => None,
-                };
-                #[cfg(not(unix))]
-                let nvme_hit: Option<(usize, ParkedPayload)> = None;
-                let Some((nvme_tokens, payload)) = nvme_hit else {
-                    return Err(EngError::Checkpoint(format!(
-                        "dormant_stage: parked payload missing for promoted block {block_idx}"
-                    )));
-                };
-                if nvme_tokens != valid_tokens {
-                    return Err(EngError::Checkpoint(format!(
-                        "dormant_stage: NVMe spill valid_tokens mismatch on block {block_idx}"
-                    )));
-                }
-                payload
-            };
-            out.push((block_idx, valid_tokens, payload));
+                nvme_pending.push((idx, block_idx, chunk_id, valid_tokens));
+            }
         }
-        Ok((out, ram_keys))
+        if !nvme_pending.is_empty() {
+            #[cfg(unix)]
+            {
+                let spill = self.nvme_spill.as_mut().ok_or_else(|| {
+                    let (_, block_idx, _, _) = nvme_pending[0];
+                    EngError::Checkpoint(format!(
+                        "dormant_stage: parked payload missing for promoted block {block_idx}"
+                    ))
+                })?;
+                let reqs: Vec<(usize, ChunkId)> = nvme_pending
+                    .iter()
+                    .map(|&(_, block_idx, chunk_id, _)| (block_idx, chunk_id))
+                    .collect();
+                let batch = spill.read_blocks_batch(&reqs)?;
+                let mut by_req: Vec<Option<(usize, ParkedPayload)>> =
+                    (0..nvme_pending.len()).map(|_| None).collect();
+                for (req_idx, nvme_tokens, payload) in batch {
+                    by_req[req_idx] = Some((nvme_tokens, payload));
+                }
+                for (req_idx, &(out_idx, block_idx, _chunk_id, valid_tokens)) in
+                    nvme_pending.iter().enumerate()
+                {
+                    let Some((nvme_tokens, payload)) = by_req[req_idx].take() else {
+                        return Err(EngError::Checkpoint(format!(
+                            "dormant_stage: parked payload missing for promoted block {block_idx}"
+                        )));
+                    };
+                    if nvme_tokens != valid_tokens {
+                        return Err(EngError::Checkpoint(format!(
+                            "dormant_stage: NVMe spill valid_tokens mismatch on block {block_idx}"
+                        )));
+                    }
+                    out[out_idx] = Some((block_idx, valid_tokens, payload));
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let (_, block_idx, _, _) = nvme_pending[0];
+                return Err(EngError::Checkpoint(format!(
+                    "dormant_stage: parked payload missing for promoted block {block_idx}"
+                )));
+            }
+        }
+        let fetched = out
+            .into_iter()
+            .map(|entry| entry.expect("every promoted entry populated"))
+            .collect();
+        Ok((fetched, ram_keys))
     }
 
     fn build_restored_blocks_at(
@@ -5516,6 +5692,160 @@ mod tests {
                 .exists(),
             "the stale obligation stays as a veto until the path is absent"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nvme_spill_coalesced_batch_read_bounds_requests_recycles_buffers_and_rejects_corruption() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spill_root = dir.path().join("spill-coalesced");
+        // Exact Qwen3.6 128-token Q8 KV block payload size (34 * 4 KiB = 139,264 B).
+        let stride = 139_264usize;
+        for req in [DirectIoRequest::DefaultOff, DirectIoRequest::OptIn] {
+            let budget = SharedDiskBudget::partition(32 << 20, None, false);
+            let mut spill = NvmeSpillFile::open_with_budget(
+                &spill_root,
+                77,
+                stride,
+                None,
+                Some(Arc::clone(&budget)),
+                req,
+            )
+            .expect("open spill");
+            assert_eq!(spill.aligned_slot_stride_bytes(), stride);
+
+            // Write 36 contiguous blocks (4.78 MiB > 4 MiB single-run cap -> 30 + 6 = 2 runs).
+            let mut expected = Vec::with_capacity(36);
+            let mut requests = Vec::with_capacity(36);
+            for b in 0..36usize {
+                let mut cid = [0u8; 32];
+                cid[0] = b as u8;
+                cid[1] = 0xA5;
+                let mut payload = vec![0u8; stride];
+                for (i, byte) in payload.iter_mut().enumerate() {
+                    *byte = ((b * 37 + i * 13) & 0xff) as u8;
+                }
+                let digest: [u8; 32] = Sha256::digest(&payload).into();
+                spill
+                    .write_block(b, cid, 128, &payload, &digest)
+                    .expect("write block");
+                expected.push((b, cid, payload, digest));
+                requests.push((b, cid));
+            }
+            let got = spill
+                .read_blocks_batch(&requests)
+                .expect("coalesced batch read");
+            assert_eq!(got.len(), 36);
+            assert_eq!(
+                spill.read_requests(),
+                2,
+                "36 contiguous 136 KiB blocks must coalesce into 2 bounded <=4 MiB requests (30 + 6)"
+            );
+            assert_eq!(spill.read_bytes(), (36 * stride) as u64);
+            assert_eq!(spill.read_amplification_bytes(), 0);
+            for (req_idx, valid_tokens, payload) in &got {
+                assert_eq!(*valid_tokens, 128);
+                assert_eq!(payload.kv_rows, expected[*req_idx].2);
+                assert_eq!(payload.state.as_slice(), expected[*req_idx].3.as_slice());
+            }
+            // Second batch reuses recycled pre-faulted run buffers and stays bounded.
+            let got2 = spill
+                .read_blocks_batch(&requests)
+                .expect("second coalesced batch read");
+            assert_eq!(got2.len(), 36);
+            assert_eq!(spill.read_requests(), 4);
+            assert!(
+                spill
+                    .read_recycle_pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len()
+                    <= 8
+            );
+
+            // Fragmented + duplicate + missing request handling preserves request-index mapping.
+            let mut missing_cid = [0xeeu8; 32];
+            missing_cid[0] = 99;
+            let frag_reqs = vec![
+                (10, expected[10].1),
+                (99, missing_cid),
+                (2, expected[2].1),
+                (10, expected[10].1),
+                (3, expected[3].1),
+            ];
+            let reqs_before = spill.read_requests();
+            let frag = spill
+                .read_blocks_batch(&frag_reqs)
+                .expect("fragmented batch read");
+            assert_eq!(frag.len(), 4);
+            assert_eq!(frag[0].0, 0);
+            assert_eq!(frag[1].0, 2);
+            assert_eq!(frag[2].0, 3);
+            assert_eq!(frag[3].0, 4);
+            assert_eq!(frag[0].2.kv_rows, expected[10].2);
+            assert_eq!(frag[1].2.kv_rows, expected[2].2);
+            assert_eq!(frag[2].2.kv_rows, expected[10].2);
+            assert_eq!(frag[3].2.kv_rows, expected[3].2);
+            // Slots {2, 3} coalesce into 1 run, slot {10, 10} into 1 run -> 2 requests total.
+            assert_eq!(spill.read_requests() - reqs_before, 2);
+
+            // Single-run batch of >= 4 contiguous blocks exercises parallel intra-run SHA-256.
+            let single_run_reqs: Vec<(usize, ChunkId)> =
+                (30..36).map(|b| (b, expected[b].1)).collect();
+            let reqs_before_single = spill.read_requests();
+            let single_run = spill
+                .read_blocks_batch(&single_run_reqs)
+                .expect("single-run parallel intra-run digest verification");
+            assert_eq!(single_run.len(), 6);
+            assert_eq!(spill.read_requests() - reqs_before_single, 1);
+            for (req_idx, _, payload) in &single_run {
+                assert_eq!(payload.kv_rows, expected[30 + *req_idx].2);
+            }
+
+            // 1-byte corruption of trailing slot 35 via direct-safe helper inside a single-run
+            // >= 4-block parallel batch must fail closed, purge slot 35, release reader fences,
+            // and immediately shrink live SharedDiskBudget usage.
+            let used_before_corrupt = budget.snapshot().honeycomb_used_bytes;
+            assert!(spill.corrupt_slot_for_test(35, expected[35].1));
+            let err = spill
+                .read_blocks_batch(&single_run_reqs)
+                .expect_err("corrupt trailing block in single-run parallel batch must be rejected");
+            assert!(matches!(err, EngError::Checkpoint(_)), "got {err:?}");
+            assert!(
+                !spill.contains(35, expected[35].1),
+                "corrupt block 35 must be purged after sha256 failure"
+            );
+            assert!(
+                spill.contains(30, expected[30].1) && spill.contains(34, expected[34].1),
+                "clean sibling blocks in same coalesced run must remain intact"
+            );
+            assert!(
+                budget.snapshot().honeycomb_used_bytes < used_before_corrupt,
+                "purging trailing corrupt slot 35 must immediately reclaim SharedDiskBudget bytes"
+            );
+            assert_eq!(
+                budget.active_readers_for_resource(&SharedDiskResource::HoneycombChunk(
+                    expected[35].1
+                )),
+                0,
+                "reader fence must be released after batch failure"
+            );
+
+            // reset() must zero read_requests alongside read_bytes and clear recycled staging buffers.
+            spill.reset().expect("reset spill");
+            assert_eq!(spill.read_requests(), 0);
+            assert_eq!(spill.read_bytes(), 0);
+            assert!(
+                spill
+                    .read_recycle_pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty()
+            );
+
+            drop(spill);
+            assert_eq!(budget.snapshot().honeycomb_used_bytes, 0);
+        }
     }
 
     #[cfg(unix)]
