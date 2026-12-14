@@ -186,7 +186,8 @@ mod imp {
             let corr_vec = _mm512_set1_ps(corr);
             let (acc_chunks, _) = acc[g].as_chunks_mut::<16>();
             for chunk in acc_chunks.iter_mut() {
-                store_f32x16(chunk, _mm512_mul_ps(load_f32x16(chunk), corr_vec));
+                let scaled = _mm512_mul_ps(load_f32x16(chunk), corr_vec);
+                store_f32x16(chunk, scaled);
             }
             let mut psum = 0.0f32;
             let m_new = m_blk[g];
@@ -231,38 +232,22 @@ mod imp {
                     let v16_i8 = load_i8x16(&v_chunks[c]);
                     let v16_f32 =
                         _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(v16_i8)), s_vec);
-                    store_f32x16(
-                        &mut a0c[c],
-                        _mm512_fmadd_ps(p0, v16_f32, load_f32x16(&a0c[c])),
-                    );
-                    store_f32x16(
-                        &mut a1c[c],
-                        _mm512_fmadd_ps(p1, v16_f32, load_f32x16(&a1c[c])),
-                    );
-                    store_f32x16(
-                        &mut a2c[c],
-                        _mm512_fmadd_ps(p2, v16_f32, load_f32x16(&a2c[c])),
-                    );
-                    store_f32x16(
-                        &mut a3c[c],
-                        _mm512_fmadd_ps(p3, v16_f32, load_f32x16(&a3c[c])),
-                    );
-                    store_f32x16(
-                        &mut a4c[c],
-                        _mm512_fmadd_ps(p4, v16_f32, load_f32x16(&a4c[c])),
-                    );
-                    store_f32x16(
-                        &mut a5c[c],
-                        _mm512_fmadd_ps(p5, v16_f32, load_f32x16(&a5c[c])),
-                    );
-                    store_f32x16(
-                        &mut a6c[c],
-                        _mm512_fmadd_ps(p6, v16_f32, load_f32x16(&a6c[c])),
-                    );
-                    store_f32x16(
-                        &mut a7c[c],
-                        _mm512_fmadd_ps(p7, v16_f32, load_f32x16(&a7c[c])),
-                    );
+                    let n0 = _mm512_fmadd_ps(p0, v16_f32, load_f32x16(&a0c[c]));
+                    store_f32x16(&mut a0c[c], n0);
+                    let n1 = _mm512_fmadd_ps(p1, v16_f32, load_f32x16(&a1c[c]));
+                    store_f32x16(&mut a1c[c], n1);
+                    let n2 = _mm512_fmadd_ps(p2, v16_f32, load_f32x16(&a2c[c]));
+                    store_f32x16(&mut a2c[c], n2);
+                    let n3 = _mm512_fmadd_ps(p3, v16_f32, load_f32x16(&a3c[c]));
+                    store_f32x16(&mut a3c[c], n3);
+                    let n4 = _mm512_fmadd_ps(p4, v16_f32, load_f32x16(&a4c[c]));
+                    store_f32x16(&mut a4c[c], n4);
+                    let n5 = _mm512_fmadd_ps(p5, v16_f32, load_f32x16(&a5c[c]));
+                    store_f32x16(&mut a5c[c], n5);
+                    let n6 = _mm512_fmadd_ps(p6, v16_f32, load_f32x16(&a6c[c]));
+                    store_f32x16(&mut a6c[c], n6);
+                    let n7 = _mm512_fmadd_ps(p7, v16_f32, load_f32x16(&a7c[c]));
+                    store_f32x16(&mut a7c[c], n7);
                 }
             }
         }
