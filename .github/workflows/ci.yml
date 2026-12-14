@@ -34,6 +34,14 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      # The hosted runner has a small free-disk budget; the debug test build
+      # otherwise exhausts it. Drop the preinstalled SDKs and keep debuginfo out
+      # of the test artifacts.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get clean
+          df -h /
       # With no arguments, rustup reads the toolchain and components from
       # rust-toolchain.toml.
       - name: Install pinned toolchain
