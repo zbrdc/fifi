@@ -11,6 +11,7 @@ use super::card_session::CardSession;
 use super::card_session_device_tests::rig_spec;
 use super::dims::{KvMode, StepDims, StepOptions};
 use crate::EngError;
+use crate::family::decode_step::mixer_geometry::MixerGeometry;
 use crate::family::executor::ExecutorOps;
 use crate::family::exl3::layer_table::LayerTable;
 use crate::family::gguf_model::Inventory;
@@ -27,7 +28,12 @@ fn card_chunk_matches_the_per_token_path() {
     if !device_present("card_chunk_matches_the_per_token_path") {
         return;
     }
-    check_card_chunk([0, 0], 8, None, false);
+    let staging = check_card_chunk([0, 0], 8, None, false);
+    assert!(
+        staging.iter().all(Option::is_none),
+        "card_chunk_matches_the_per_token_path: the default path on this rig must be the \
+         direct KV8 path (no staging); this regression covers nothing else"
+    );
 }
 
 #[test]
@@ -221,12 +227,41 @@ fn staged_card_chunk_matches_the_unstaged_chunk() {
     );
 }
 
+/// The staging views the builder's attention-path decision produces: none on a
+/// card that takes the direct KV8 path, the requested staging otherwise. The
+/// predicate is the builder's own (`prefill::kv8_direct_prefill_active`); it
+/// reads only the head width and head counts, which yarn does not change.
+fn expected_staging(
+    stack: &super::card_step::CardStack,
+    dims: &StepDims,
+    stage_rows: Option<usize>,
+    capacity: usize,
+    name: &str,
+) -> Vec<Option<(usize, bool)>> {
+    (0..2)
+        .map(|card| {
+            let geometry =
+                MixerGeometry::for_card(dims, stack.table(), card).expect("the card geometry");
+            let direct =
+                super::prefill::kv8_direct_prefill_active(&stack.contexts()[card], &geometry)
+                    .unwrap_or_else(|error| {
+                        panic!("{name}: the direct-path predicate refused: {error:?}")
+                    });
+            if direct {
+                None
+            } else {
+                Some((stage_rows.unwrap_or(capacity), true))
+            }
+        })
+        .collect()
+}
+
 fn check_card_chunk(
     devices: [usize; 2],
     rows: usize,
     stage_rows: Option<usize>,
     compare_async: bool,
-) {
+) -> Vec<Option<(usize, bool)>> {
     const NAME: &str = "card_chunk_matches_the_per_token_path";
     // The serving-hook parity check below consumes two complete chunks and a
     // final token. Keep the original small fixtures unchanged, but give the
@@ -240,13 +275,16 @@ fn check_card_chunk(
     } else {
         256
     };
+    // The centered fixture gives the earlier chunk rows context weight; the
+    // default all-positive fixture can ignore them, which would let a state or
+    // boundary fault pass unseen.
     let (mut session, stack, loaded, names, vocab) =
         crate::family::qwen::qwen36::cuda::card_session_device_tests::build_rig_session_for_chunk(
             devices,
             capacity,
             crate::family::session::StoreLimits::default(),
             rows,
-            false,
+            true,
             compare_async,
         )
         .expect("the rig session");
@@ -288,10 +326,16 @@ fn check_card_chunk(
         None => build_card_chunk(stack, &d, &table, inputs(), &options, rows),
     }
     .unwrap_or_else(|error| panic!("{NAME}: the chunk build refused: {error:?}"));
+    // Which attention path a card takes is the builder's decision, not the
+    // fixture's. Since the direct KV8 D256 G8 prefill path the default chunk
+    // builds no FP16 staging buffer, and the staging path is taken only when
+    // the builder's own predicate says so. Assert the path that is taken.
+    let expected = expected_staging(stack, &d, stage_rows, capacity, NAME);
     assert_eq!(
         chunk.staging_for_test().expect("staging views"),
-        vec![Some((stage_rows.unwrap_or(capacity), true)); 2],
-        "{NAME}: both cards must exercise the requested staging path"
+        expected,
+        "{NAME}: the chunk must take the attention path the builder selects: \
+         direct KV8 (no staging) or the requested staging"
     );
 
     // Deterministic, in-range token ids.
@@ -343,23 +387,79 @@ fn check_card_chunk(
         }
         (best.0, best.1, runner)
     };
-    let (want_tok, want_best, want_runner) = winner(&control_last);
-    let (got_tok, got_best, got_runner) = winner(&chunk_last);
-    let peak = control_last.iter().fold(0f32, |a, &v| a.max(v.abs()));
-    let slack = 2.0 * (peak * 1e-3 + 1e-6);
-    assert!(
-        (got_best - want_best).abs() <= slack && (got_runner - want_runner).abs() <= slack,
-        "{NAME}: the last-token margins diverge: chunk ({got_best:.4} vs {got_runner:.4}) \
-         control ({want_best:.4} vs {want_runner:.4}), slack {slack:.5}"
-    );
-    // A hard disagreement on the winner is a real failure even when both
-    // margins hold: report it distinctly.
-    if got_tok != want_tok {
-        panic!(
-            "{NAME}: the greedy winner differs: chunk {got_tok} vs control {want_tok} \
-             (peak {peak:.3}, slack {slack:.5})"
-        );
+    // The gate as a function of the two logit rows, so the negative control
+    // below can show it still rejects a divergent chunk pass.
+    let gate = |control: &[f32], chunk: &[f32]| -> Result<(), String> {
+        let (want_tok, want_best, want_runner) = winner(control);
+        let (got_tok, got_best, got_runner) = winner(chunk);
+        let peak = control.iter().fold(0f32, |a, &v| a.max(v.abs()));
+        let slack = 2.0 * (peak * 1e-3 + 1e-6);
+        if (got_best - want_best).abs() > slack || (got_runner - want_runner).abs() > slack {
+            return Err(format!(
+                "the last-token margins diverge: chunk ({got_best:.4} vs {got_runner:.4}) \
+                 control ({want_best:.4} vs {want_runner:.4}), slack {slack:.5}"
+            ));
+        }
+        // A hard disagreement on the winner is a real failure even when both
+        // margins hold: report it distinctly.
+        if got_tok != want_tok {
+            return Err(format!(
+                "the greedy winner differs: chunk {got_tok} vs control {want_tok} \
+                 (peak {peak:.3}, slack {slack:.5})"
+            ));
+        }
+        Ok(())
+    };
+    let normal_max_abs = control_last
+        .iter()
+        .zip(&chunk_last)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    if let Err(why) = gate(&control_last, &chunk_last) {
+        panic!("{NAME}: {why}");
     }
+    // The comparison itself rejects a divergent logits row, not only inputs
+    // that happen to differ: raise another vocabulary token above the winner.
+    let (top_tok, top_logit, _) = winner(&control_last);
+    let mut altered = control_last.clone();
+    let challenger = (top_tok + 1) % altered.len();
+    altered[challenger] = top_logit + 10.0;
+    assert!(
+        gate(&control_last, &altered).is_err(),
+        "{NAME}: the gate accepted a logits row whose greedy winner changed"
+    );
+    // Negative control on the direct path: the centered fixture makes earlier
+    // chunk rows carry context, so a chunk pass that drops its first row must
+    // move every logit by more than the normal chunk-versus-token numeric
+    // noise. The established top-2 margin gate is looser than this one-row
+    // shift; the full-row delta is what detects the boundary defect.
+    TokenStepper::reset(&mut session).expect("reset perturbed chunk");
+    let fed = TokenStepper::fed(&session);
+    run_card_chunk(stack, session.states_mut(), &chunk, &chunk_rows[1..], fed)
+        .unwrap_or_else(|error| panic!("{NAME}: the perturbed chunk run refused: {error:?}"));
+    session.note_chunk_rows(chunk_rows.len() - 1);
+    let perturbed_last = TokenStepper::logits(&mut session, *last).expect("perturbed chunk last");
+    let perturbed_bits = control_last
+        .iter()
+        .zip(&perturbed_last)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let perturbed_max_abs = control_last
+        .iter()
+        .zip(&perturbed_last)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(
+        perturbed_bits,
+        control_last.len(),
+        "{NAME}: the centered fixture did not move every logit when the first chunk row was \
+         dropped; changed_bits={perturbed_bits} max_abs={perturbed_max_abs:.9}"
+    );
+    assert!(
+        perturbed_max_abs > normal_max_abs * 1.25,
+        "{NAME}: the dropped-row logits differ no more than normal chunk-versus-token noise; \
+         max_abs={perturbed_max_abs:.9} normal_max_abs={normal_max_abs:.9}          (required > 1.25x normal)"
+    );
     // The driver does not expose intermediate logits. Check that the control
     // consumed the expected rows; only the final logits are compared here.
     assert_eq!(
@@ -428,6 +528,7 @@ fn check_card_chunk(
     let executor = session;
     assert_eq!(ExecutorOps::prefill_piece(&executor), Some(rows));
     println!("{NAME}: {rows} rows, winner {want_tok}, chunk margin {got_best:.4}/{got_runner:.4}");
+    expected
 }
 
 /// Diagnostic only: the rig creates its prefix store before attaching a chunk,
@@ -481,7 +582,15 @@ fn chunk_prefix_turn_chain_diagnostic_on_physical_peers() {
     .expect("chunk build");
     assert_eq!(
         chunk.staging_for_test().expect("staging views"),
-        vec![Some((256, true)); 2]
+        expected_staging(
+            stack,
+            &dims,
+            None,
+            256,
+            "chunk_prefix_turn_chain_diagnostic_on_physical_peers"
+        ),
+        "the chunk must take the attention path the builder selects: \
+         direct KV8 (no staging) or the requested staging"
     );
     // This test-only sequence bypasses the production construction gate:
     // the prefix store already exists when the chunk is attached.
