@@ -4650,24 +4650,24 @@ try {
   await closeStreamAt(renameSecondBefore);
   const renameReplyEnded = await waitFor(() => evaluate(`document.querySelectorAll('.chat-item.is-generating').length === 0 && (() => { const log = window.__ioLog ?? []; const put = log.find((e) => e.name === "put" && e.event === "call" && e.recordTitle === "Rename list chat." && (e.replyText ?? "").includes("Twenty-two. ")); return put !== undefined && log.some((e) => e.id === put.id && e.event === "committed"); })()`), "the rename-list reply to end and save", 8000).then(() => true, () => false);
   await evaluate("document.querySelector('#new-chat').click(); true");
-  const renameIoBase = await evaluate("Math.max(0, ...window.__held.filter((h) => h.name === 'getAll').map((h) => h.id))");
   const renameStarted = await evaluate(`(() => {
     const item = [...document.querySelectorAll('.chat-item')].find((li) => li.querySelector('.chat-open')?.textContent.startsWith("Rename list chat."));
     const button = item?.querySelector('.chat-action');
     if (button === undefined) return false;
+    window.__renameOldItem = item;
+    window.__renameRefreshBase = Math.max(0, ...window.__held.filter((h) => h.name === 'getAll').map((h) => h.id));
     button.click();
     const editor = document.querySelector('.chat-rename');
     if (editor === null) return false;
     editor.value = "Renamed late list";
     editor.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-    return true;
+    return window.__renameOldItem !== null;
   })()`);
   const renameCommitted = await waitFor(() => evaluate(`(() => { const log = window.__ioLog ?? []; const put = log.find((e) => e.name === "put" && e.event === "call" && e.recordTitle === "Renamed late list"); return put !== undefined && log.some((e) => e.id === put.id && e.event === "committed"); })()`), "the rename's write to commit", 5000).then(() => true, () => false);
-  const renameRefreshHeld = await waitFor(() => evaluate(`window.__held.some((h) => h.name === "getAll" && h.id > ${renameIoBase} && h.state === "held")`), "the rename's own list refresh to be held", 5000).then(() => true, () => false);
+  const renameRefreshHeld = await waitFor(() => evaluate(`window.__held.some((h) => h.name === "getAll" && h.id > window.__renameRefreshBase && h.state === "held")`), "the rename's own list refresh to be held", 5000).then(() => true, () => false);
   const renameOlderStillHeld = await evaluate(`window.__held.find((h) => h.id === ${renameReadId})?.state === "held"`);
-  await evaluate(`window.__renameOldRow = [...document.querySelectorAll('.chat-item')].find((li) => li.querySelector('.chat-open')?.textContent.startsWith("Rename list chat."))?.querySelector('.chat-open') ?? null; true`);
   await evaluate(`window.__releaseIo("getAll", ${renameReadId}); true`);
-  const renameOlderDrawn = await waitFor(() => evaluate(`window.__renameOldRow !== null && !window.__renameOldRow.isConnected && document.querySelectorAll('.chat-open').length > 0`), "the older list read to be drawn while the rename refresh waits", 5000).then(() => true, () => false);
+  const renameOlderDrawn = await waitFor(() => evaluate(`window.__renameOldItem !== null && !window.__renameOldItem.isConnected && document.querySelectorAll('.chat-open').length > 0`), "the older list read to be drawn while the rename refresh waits", 5000).then(() => true, () => false);
   const renameTitleCurrent = await evaluate(`[...document.querySelectorAll('.chat-item')].some((li) => {
     const open = li.querySelector('.chat-open');
     const exp = li.querySelector('.chat-action[aria-label^="Export chat: "]');
@@ -4711,7 +4711,7 @@ try {
   const lateBefore = await evaluate("window.__chatStreams.length");
   await evaluate("document.querySelector('#new-chat').click(); true");
   await sendMessage("Late list chat.");
-  const lateReadId = await waitFor(() => evaluate(`(() => { const log = window.__ioLog ?? []; const firstPut = log.find((e) => e.name === "put"); if (firstPut === undefined) return null; const reads = log.filter((e) => e.name === "getAll" && e.id < firstPut.id); const read = reads.at(-1); return read !== undefined && window.__held.find((h) => h.id === read.id)?.state === "held" ? read.id : null; })()`), "the list read that was made before the first save to be held", 5000).then((v) => v, () => -1);
+  const lateReadId = await waitFor(() => evaluate(`(() => { const log = window.__ioLog ?? []; const firstPut = log.find((e) => e.name === "put" && e.event === "call"); if (firstPut === undefined) return null; const reads = log.filter((e) => e.name === "getAll" && e.id < firstPut.id); const read = reads.at(-1); return read !== undefined && window.__held.find((h) => h.id === read.id)?.state === "held" ? read.id : null; })()`), "the list read that was made before the first save to be held", 5000).then((v) => v, () => -1);
   // The read has taken its copy while the chat's first save is still held: the copy cannot
   // have the chat. The save is then released, and the generation starts.
   const lateCopyTaken = await waitFor(() => evaluate(`window.__held.find((h) => h.id === ${lateReadId})?.ready === true && window.__held.some((h) => h.name === "put" && h.state === "held")`), "the list read to take its copy while the first save is held", 5000).then(() => true, () => false);
