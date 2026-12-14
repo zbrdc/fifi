@@ -5,6 +5,7 @@
 
 import { ApiError, createWebSession, deleteWebSession, listRecentRequests, type Model, type RecentRequest } from "./api";
 import { AboutView, applyTheme } from "./about";
+import { keyOutcomeFor } from "./keynote";
 import { ChatView } from "./chat";
 import { Inspector } from "./inspector";
 import type { MonitorInspectTarget } from "./monitor";
@@ -26,15 +27,18 @@ import { downloadText } from "./copy";
 import { pollPlan } from "./panel";
 import { TraceView } from "./trace";
 import {
+  API_KEY_SLOT,
   deleteChat,
   listChats,
   loadApiKey,
   putChat,
   loadSettings,
+  onApiKeyChange,
   onSettingsChange,
   onStorageError,
   saveApiKey,
   saveSettings,
+  sessionKeyHolds,
   type ChatRecord,
   type ThemeChoice,
 } from "./store";
@@ -162,6 +166,15 @@ function main(): void {
   onStorageError((message) => showNotice(message));
 
   let authManualOpen = false;
+  /** What the bar is saying of a key it handled, while it is saying it: what was asked of the
+   *  tab's storage, the key it was asked for, what is said of it first, and whether the bar
+   *  stays open once the storage is known to hold what was asked. The key is kept in memory
+   *  to tell whether the storage still holds that very key; it is never shown. */
+  let authOutcome: { kind: "set" | "removed"; key: string; lead: string; keepOpen: boolean } | null = null;
+  /** Whether the key is being changed by the bar's own controls. */
+  let authOwnChange = false;
+  /** The timer that reads the tab's storage again while a notice about the key is on screen. */
+  let keyPoll: number | undefined;
   let webSessionActive = false;
   let lastReplyTokPerSec: number | null = null;
   let streaming = false;
@@ -181,17 +194,62 @@ function main(): void {
 
   function openAuthBar(reason: string, focus = true): void {
     authManualOpen = true;
+    // The bar is opened to say something else: what it said of a key it handled is over.
+    authOutcome = null;
     authReason.textContent = reason;
     authInput.value = loadApiKey();
     syncAuthControls();
     authBar.hidden = false;
     if (focus) authInput.focus();
+    watchKeyNotices();
   }
 
   function closeAuthBar(): void {
     authManualOpen = false;
+    authOutcome = null;
     authBar.hidden = true;
+    watchKeyNotices();
   }
+
+  /** What the bar says of the key it handled follows a fresh read of the tab's storage, as
+   *  the About panel's notices do: the same text for the same storage state. Once the storage
+   *  is known to hold what was asked of it, and nothing else is to be said, the bar closes. */
+  function refreshAuthReason(): void {
+    if (authOutcome === null || authBar.hidden) return;
+    const held = sessionKeyHolds(authOutcome.key);
+    if (held === (authOutcome.kind === "set" ? "same" : "none") && !authOutcome.keepOpen) {
+      closeAuthBar();
+      return;
+    }
+    authReason.textContent = authOutcome.lead + keyOutcomeFor(authOutcome.kind, held);
+  }
+
+  /** The About panel's note and notice, and the bar's notice, are read again. */
+  function rereadKeyNotices(): void {
+    if (currentView === "about") about.followKeyNote();
+    refreshAuthReason();
+  }
+
+  /** A change made in this very document — by the browser's tools or an extension — raises no
+   *  event, so while the About panel or the bar is on screen the storage is read again every
+   *  second. */
+  function watchKeyNotices(): void {
+    const wanted = currentView === "about" || !authBar.hidden;
+    if (wanted && keyPoll === undefined) keyPoll = window.setInterval(rereadKeyNotices, 1000);
+    else if (!wanted && keyPoll !== undefined) {
+      window.clearInterval(keyPoll);
+      keyPoll = undefined;
+    }
+  }
+
+  // The key can be set or forgotten from the About panel's field as well. The bar follows it:
+  // its field takes the new key, and what it was saying of the key it handled is over.
+  onApiKeyChange(() => {
+    syncAuthControls();
+    if (authOwnChange) return;
+    authInput.value = loadApiKey();
+    if (authOutcome !== null) closeAuthBar();
+  });
 
   function setPill(state: PillState): void {
     if (state === currentPill) return;
@@ -422,6 +480,7 @@ function main(): void {
       if (authBar.hidden) {
         authReason.textContent = "API key required";
         authBar.hidden = false;
+        watchKeyNotices();
       }
     } else {
       if (snap.healthOk && !snap.unauthorized && loadApiKey() === "" && snap.models !== null) {
@@ -430,6 +489,7 @@ function main(): void {
       }
       if (!authManualOpen) {
         authBar.hidden = true;
+        watchKeyNotices();
       }
     }
   }
@@ -507,17 +567,24 @@ function main(): void {
     e.preventDefault();
     const key = authInput.value.trim();
     if (key === "") return;
+    // A new key is being tried: what the bar said of the key it handled before is over.
+    authOutcome = null;
     let kept = true;
     try {
       const mode = await createWebSession(key);
-      if (mode === "cookie") {
-        // The server holds the HttpOnly session cookie; drop the raw key from JS memory. A
-        // key the browser would not remove would be sent again on the next reload.
-        kept = saveApiKey("");
-        webSessionActive = true;
-      } else {
-        kept = saveApiKey(key);
-        webSessionActive = false;
+      authOwnChange = true;
+      try {
+        if (mode === "cookie") {
+          // The server holds the HttpOnly session cookie; drop the raw key from JS memory. A
+          // key the browser would not remove would be sent again on the next reload.
+          kept = saveApiKey("");
+          webSessionActive = true;
+        } else {
+          kept = saveApiKey(key);
+          webSessionActive = false;
+        }
+      } finally {
+        authOwnChange = false;
       }
     } catch (err) {
       // Only a refusal is a rejection: a server that could not be asked says nothing about
@@ -531,14 +598,25 @@ function main(): void {
     }
     authInput.value = "";
     syncAuthControls();
-    if (kept) closeAuthBar();
-    // The bar stays open to say what is known about the key, and what is not. `kept` is false
-    // when the browser refused the write and when the slot could not be read back; and a
-    // server that does not exchange keys for a session has not tried the key.
-    else if (webSessionActive) {
-      openAuthBar("The session is set, but this browser could not be confirmed to have removed the API key it keeps for this tab. That key may come back on reload and be sent with requests. Close the tab to be sure it is gone.", false);
+    if (kept) {
+      closeAuthBar();
+    } else if (webSessionActive) {
+      // The bar stays open to say what is known about the key, and what is not. `kept` is
+      // false when the browser refused the write and when the slot could not be read back;
+      // what the slot holds is read again for as long as the bar says it.
+      openAuthBar("", false);
+      authOutcome = { kind: "removed", key: "", lead: "The session is set. ", keepOpen: false };
+      refreshAuthReason();
     } else {
-      openAuthBar("The server did not exchange this key for a session, so the page cannot say yet whether the key works. The key is set for this page; whether this browser keeps it for the tab could not be confirmed, and a key the browser already keeps may come back on reload. Close the tab and set the key again to be sure.", false);
+      // A server that does not exchange keys for a session has not tried the key.
+      openAuthBar("", false);
+      authOutcome = {
+        kind: "set",
+        key,
+        lead: "The server did not exchange this key for a session, so the page cannot say yet whether the key works. ",
+        keepOpen: true,
+      };
+      refreshAuthReason();
     }
     // A key the server has just accepted is the one thing that can fix a
     // metrics poll, or the request board, stopped by a refused key.
@@ -550,15 +628,20 @@ function main(): void {
 
   authForget.addEventListener("click", async () => {
     await deleteWebSession();
-    const removed = saveApiKey("");
+    authOwnChange = true;
+    let removed: boolean;
+    try {
+      removed = saveApiKey("");
+    } finally {
+      authOwnChange = false;
+    }
     webSessionActive = false;
     authInput.value = "";
     syncAuthControls();
     if (!removed) {
-      openAuthBar(
-        "The key is removed from this page. Whether this browser has removed the copy it keeps for the tab could not be confirmed. Close the tab to be sure it is gone.",
-        false,
-      );
+      openAuthBar("", false);
+      authOutcome = { kind: "removed", key: "", lead: "", keepOpen: false };
+      refreshAuthReason();
     }
     void triggerRefresh(true);
   });
@@ -850,6 +933,7 @@ function main(): void {
       about.updateModels(latestSnapshot?.models ?? null);
       about.followKeyNote();
     }
+    watchKeyNotices();
     if (name === "chat") el<HTMLTextAreaElement>("composer-input").focus();
   }
 
@@ -881,14 +965,15 @@ function main(): void {
 
   window.addEventListener("hashchange", applyHashRoute);
   // The tab's storage can be changed outside the page's own controls — by the browser's tools,
-  // or an extension — so what is known of it is read again when the page comes back to the
-  // front with the About panel shown.
-  const rereadKeyNote = (): void => {
-    if (currentView === "about") about.followKeyNote();
-  };
-  window.addEventListener("focus", rereadKeyNote);
+  // an extension, or another document of this tab — so what is known of it is read again when
+  // the page comes back to the front, when the browser tells of a change, and once a second
+  // while a notice about the key is on screen.
+  window.addEventListener("focus", rereadKeyNotices);
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") rereadKeyNote();
+    if (document.visibilityState === "visible") rereadKeyNotices();
+  });
+  window.addEventListener("storage", (e) => {
+    if (e.key === null || e.key === API_KEY_SLOT) rereadKeyNotices();
   });
 
   drawerButton.addEventListener("click", () => inspector.toggle());

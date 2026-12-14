@@ -17,6 +17,8 @@
     "noEmit": false
   },
   "include": [
+    "src/keynote.ts",
+    "src/keynote.test.ts",
     "src/api.metrics.test.ts",
     "src/api.trace.test.ts",
     "src/deadchats.ts",

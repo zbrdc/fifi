@@ -184,7 +184,7 @@ export function saveSettings(next: Settings): void {
  *  script in the page can read it while the tab is open, as it can read
  *  anything else the page holds. An engine that offers a web session keeps
  *  the key out of the page altogether (an HttpOnly cookie). */
-const API_KEY_SLOT = "fifi.api-key";
+export const API_KEY_SLOT = "fifi.api-key";
 
 function readSessionKey(): string {
   try {
@@ -201,17 +201,28 @@ export function loadApiKey(): string {
   return apiKey;
 }
 
-/** What the tab's session storage is known to hold of the key: a key, nothing, or — when
- *  the browser refuses the read — nothing that can be said. */
-export function sessionKeyState(): "key" | "none" | "unknown" {
+/** What the tab's session storage is known to hold of a key that is asked about: that very
+ *  key, another key, no key, or — when the browser refuses the read — nothing that can be
+ *  said. The key is compared in memory, and does not leave this module. */
+export function sessionKeyHolds(key: string): "same" | "other" | "none" | "unknown" {
   try {
     const held = globalThis.sessionStorage?.getItem(API_KEY_SLOT);
     // A slot that is not there reads as null, and one that was emptied as "".
     if (held === undefined) return "unknown";
-    return held === null || held === "" ? "none" : "key";
+    if (held === null || held === "") return "none";
+    return held === key ? "same" : "other";
   } catch {
     return "unknown";
   }
+}
+
+/** What the tab's session storage is known to hold of the key: a key, nothing, or — when
+ *  the browser refuses the read — nothing that can be said. */
+export function sessionKeyState(): "key" | "none" | "unknown" {
+  const held = sessionKeyHolds("");
+  // A slot that holds something holds a key, and an emptied one holds none. The empty string
+  // is not a key, so the slot can never be said to hold the same as it.
+  return held === "other" ? "key" : held === "same" ? "none" : held;
 }
 
 /** Sets the key for this page and, where the browser allows it, for the tab's

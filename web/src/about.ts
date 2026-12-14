@@ -5,36 +5,16 @@ import {
   onApiKeyChange,
   saveApiKey,
   saveSettings,
+  sessionKeyHolds,
   sessionKeyState,
   type ThemeChoice,
 } from "./store";
+import { keyNoteFor, keyOutcomeFor } from "./keynote";
 
-// The note under the key field says what is known of the key's keeping, and no more: what the
-// tab's session storage is known to hold, as a fresh read of it shows.
-const keyNoteFor = (known: "key" | "none" | "unknown"): string =>
-  known === "key"
-    ? "The tab's session storage holds a key. A reload asks for it again and has it, unless the browser's storage cannot be read then. The browser clears it when the tab's session ends. Select Forget to remove it now."
-    : known === "none"
-      ? "No key is kept for this tab's session."
-      : "This page cannot say whether the browser keeps a key for this tab: a reload has one again only if the browser's session storage holds it and can be read then. Select Forget to remove it now.";
-
-// What a Save or a Forget of the field did, as the same fresh read shows it: `kept` is what
-// the write itself was confirmed to have done, `known` what the tab's storage holds now.
-const keyOutcomeFor = (kind: "set" | "removed", kept: boolean, known: "key" | "none" | "unknown"): string => {
-  if (kind === "removed") {
-    return known === "none"
-      ? "Key removed."
-      : known === "key"
-        ? "Key removed from this page. The browser still keeps a key for this tab: it may come back on reload and be sent with requests. Close the tab to be sure it is gone."
-        : "Key removed from this page. Whether this browser has removed the copy it keeps for the tab could not be confirmed. Close the tab to be sure it is gone.";
-  }
-  return known === "key"
-    ? kept
-      ? "Key set for this tab. A reload has it again, unless the browser's storage cannot be read then."
-      : "Key set for this page. The browser keeps a key for this tab, but this one was not confirmed to be it: a key it already keeps may come back on reload and be sent with requests."
-    : known === "none"
-      ? "Key set for this page. The browser keeps no key for this tab: a reload asks for one again."
-      : "Key set for this page. Whether this browser keeps it for the tab could not be confirmed: it may not keep it, and a key it already keeps may come back on reload.";
+/** Sets an element's text only when it is not that text already, so that reading the storage
+ *  again and again does not rewrite what is on screen. */
+const setText = (el: HTMLElement, text: string): void => {
+  if (el.textContent !== text) el.textContent = text;
 };
 
 export class AboutView {
@@ -42,8 +22,10 @@ export class AboutView {
   private keyInput: HTMLInputElement | null = null;
   private keyReason: HTMLElement | null = null;
   private keyNote: HTMLElement | null = null;
-  /** The last Save or Forget of the key field, while its notice is shown. */
-  private keyOutcome: { kind: "set" | "removed"; kept: boolean } | null = null;
+  /** The last Save or Forget of the key field, while its notice is shown: what was asked of
+   *  the tab's storage, and the key it was asked for. The key is kept in memory to tell
+   *  whether the storage still holds that very key; it is never shown. */
+  private keyOutcome: { kind: "set" | "removed"; key: string } | null = null;
   private serverFacts: HTMLElement | null = null;
 
   constructor(section: HTMLElement) {
@@ -62,13 +44,15 @@ export class AboutView {
   }
 
   /** The note under the key field, and the notice of the field's last Save or Forget, follow
-   *  one fresh read of the tab's storage: they are never told by two different reads. */
+   *  one fresh read of the tab's storage: they are never told by two different reads. The
+   *  notice of a Save says that the key is set for the tab only while the storage is known
+   *  to hold that very key. */
   followKeyNote(): void {
     if (this.keyNote === null) return;
-    const known = sessionKeyState();
-    this.keyNote.textContent = keyNoteFor(known);
+    const held = sessionKeyHolds(this.keyOutcome === null ? "" : this.keyOutcome.key);
+    setText(this.keyNote, keyNoteFor(held === "same" || held === "other" ? "key" : held));
     if (this.keyReason !== null && this.keyOutcome !== null) {
-      this.keyReason.textContent = keyOutcomeFor(this.keyOutcome.kind, this.keyOutcome.kept, known);
+      setText(this.keyReason, keyOutcomeFor(this.keyOutcome.kind, held));
     }
   }
 
@@ -196,11 +180,10 @@ export class AboutView {
     save.textContent = "Save";
     save.addEventListener("click", () => {
       const key = input.value.trim();
-      const kept = saveApiKey(key);
-      // An empty field is a removal, not a key. `kept` is false when the write did not take
-      // and when the slot could not be read back: what is said of it is told by a fresh read,
-      // which says what is known, and what is not.
-      this.keyOutcome = { kind: key === "" ? "removed" : "set", kept };
+      // An empty field is a removal, not a key. Whether the write took, and what the slot
+      // holds now, is told by a fresh read, which says what is known and what is not.
+      saveApiKey(key);
+      this.keyOutcome = { kind: key === "" ? "removed" : "set", key };
       reason.hidden = false;
       this.followKeyNote();
     });
@@ -209,9 +192,9 @@ export class AboutView {
     forget.type = "button";
     forget.textContent = "Forget";
     forget.addEventListener("click", () => {
-      const removed = saveApiKey("");
+      saveApiKey("");
       input.value = "";
-      this.keyOutcome = { kind: "removed", kept: removed };
+      this.keyOutcome = { kind: "removed", key: "" };
       reason.hidden = false;
       this.followKeyNote();
     });

@@ -9,6 +9,7 @@ import {
   newUiMessage,
   saveApiKey,
   saveSettings,
+  sessionKeyHolds,
   sessionKeyState,
 } from "./store.js";
 
@@ -335,6 +336,38 @@ test("a slot that cannot be read back after the write leaves the save unconfirme
     strictEqual(saveApiKey("sk-3"), false);
     strictEqual(loadApiKey(), "sk-3");
     strictEqual(session.get("fifi.api-key"), "sk-3");
+  } finally {
+    if (original) Object.defineProperty(globalThis, "sessionStorage", original);
+    else Reflect.deleteProperty(globalThis, "sessionStorage");
+  }
+});
+
+test("what the tab's storage is known to hold of a key asked about is that key, another key, nothing, or unknown", () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  const install = (getItem: (() => string | null) | null) =>
+    Object.defineProperty(globalThis, "sessionStorage", {
+      configurable: true,
+      value: getItem === null ? undefined : { getItem },
+    });
+  try {
+    install(() => "sk-4");
+    strictEqual(sessionKeyHolds("sk-4"), "same");
+    strictEqual(sessionKeyHolds("sk-5"), "other");
+    // After a removal, any key that is still there is another key.
+    strictEqual(sessionKeyHolds(""), "other");
+    install(() => null);
+    strictEqual(sessionKeyHolds("sk-4"), "none");
+    strictEqual(sessionKeyHolds(""), "none");
+    install(() => "");
+    strictEqual(sessionKeyHolds("sk-4"), "none");
+    strictEqual(sessionKeyHolds(""), "none");
+    install(() => {
+      throw new Error("read refused");
+    });
+    strictEqual(sessionKeyHolds("sk-4"), "unknown");
+    // A browser without session storage says nothing either.
+    install(null);
+    strictEqual(sessionKeyHolds("sk-4"), "unknown");
   } finally {
     if (original) Object.defineProperty(globalThis, "sessionStorage", original);
     else Reflect.deleteProperty(globalThis, "sessionStorage");
