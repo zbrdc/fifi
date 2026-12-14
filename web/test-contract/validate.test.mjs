@@ -5,7 +5,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,6 +16,13 @@ import { startFakeEngine } from "./fake-engine.mjs";
 const script = fileURLToPath(new URL("./validate.mjs", import.meta.url));
 const contract = JSON.parse(readFileSync(new URL("../../engine/src/server/testdata/openapi.json", import.meta.url), "utf8"));
 const REFERENCES = "every reference in the contract resolves";
+const THINK = "think text arrives in reasoning_content and never in content";
+const CUT = "a stream the client cut off after its first text is recorded as cancelled";
+const COOKIE = "POST /v1/web-session sets an HttpOnly, SameSite=Strict session cookie";
+const ALONE = "the session cookie authenticates a request on its own";
+const REVOKED = "DELETE /v1/web-session with the cookie revokes it";
+const AFTER = "the revoked session no longer authenticates";
+const MODEL = "the model of the engine that served the completion is identified";
 const ATTRIBUTION = "the process that listens on the base's address and port is the binary named on the command line";
 // Every probe a run against the fixture makes, by name. A run that made fewer, or other, probes
 // is not this run, whatever its counts say.
@@ -52,16 +60,16 @@ const PROBES = [
 
 const runScript = promisify(execFile);
 
-async function check(breakRule) {
+async function check(breakRule, { key = "fake-key", revision = "fixture", modelDir = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "fifi-contract-test-"));
   const recordPath = join(dir, "record.json");
-  const engine = await startFakeEngine({ contract, breakRule });
+  const engine = await startFakeEngine({ contract, key, breakRule, modelDir });
   let status;
   try {
     // The fixture shares this process, so the script must run without holding the loop.
-    const run = await runScript(process.execPath, [script, "--base", `http://127.0.0.1:${engine.port}`, "--key", "fake-key", "--binary", process.execPath, "--revision", "fixture", "--record", recordPath], { encoding: "utf8" }).catch((err) => err);
+    const run = await runScript(process.execPath, [script, "--base", `http://127.0.0.1:${engine.port}`, "--key", key, "--binary", process.execPath, "--revision", revision, "--record", recordPath], { encoding: "utf8" }).catch((err) => err);
     status = run.code;
-    assert.doesNotMatch((run.stdout ?? "") + (run.stderr ?? ""), /fake-key/, "the key must not reach the output");
+    assert.equal(((run.stdout ?? "") + (run.stderr ?? "")).includes(key), false, "the key must not reach the output");
   } finally {
     await engine.close();
   }
@@ -88,7 +96,7 @@ test("an engine that follows the contract passes every probe the contract itself
   // The engine's own contract names a response it does not define; the script reports that, and
   // it is not this fixture's to fix.
   assert.equal(result(REFERENCES)?.ok, false);
-  for (const probe of ["POST /v1/web-session sets an HttpOnly, SameSite=Strict session cookie", "the session cookie authenticates a request on its own", "DELETE /v1/web-session with the cookie revokes it", "the revoked session no longer authenticates"]) {
+  for (const probe of [COOKIE, ALONE, REVOKED, AFTER]) {
     assert.equal(result(probe)?.ok, true, probe);
   }
   assert.equal(record.served.model, "fake-model");
@@ -108,4 +116,122 @@ test("an engine whose session cookie is not HttpOnly is reported", { timeout: 18
   const entry = result("POST /v1/web-session sets an HttpOnly, SameSite=Strict session cookie");
   assert.equal(entry?.ok, false);
   assert.equal(status, 1);
+});
+
+test("an engine whose cookie-authenticated models answer breaks the contract is reported", { timeout: 180_000 }, async () => {
+  const { status, result } = await check("cookie-models-malformed");
+  assert.equal(result(ALONE)?.ok, false);
+  assert.equal(result(ALONE)?.status, 200);
+  assert.equal(result(REVOKED)?.ok, true);
+  assert.equal(status, 1);
+});
+
+test("an engine whose recent-requests answer breaks the contract is reported wherever it is read", { timeout: 180_000 }, async () => {
+  const { status, result } = await check("recent-requests-malformed");
+  assert.equal(result("GET /v1/recent-requests")?.ok, false);
+  assert.equal(result(CUT)?.ok, false);
+  assert.equal(status, 1);
+});
+
+test("an engine that gives no session has its session rules reported as unexercised", { timeout: 180_000 }, async () => {
+  const { status, record, result } = await check("no-session");
+  assert.equal(result("POST /v1/web-session answers that it is refused, as the contract lists")?.ok, true);
+  for (const probe of [COOKIE, ALONE, REVOKED, AFTER]) assert.equal(result(probe)?.ok, null, probe);
+  // The rules that were not asked for are counted as unexercised, not left out.
+  assert.ok(record.summary.unexercised >= 4);
+  assert.equal(status, 1);
+});
+
+test("an engine that leaves think tags in the answer text is reported", { timeout: 180_000 }, async () => {
+  const { status, result } = await check("think-tags");
+  const entry = result(THINK);
+  assert.equal(entry?.ok, false);
+  assert.ok(entry.errors.some((error) => error.includes("think tags")));
+  assert.equal(status, 1);
+});
+
+test("an engine that sends think text and answer text in one chunk is not reported for it", { timeout: 180_000 }, async () => {
+  const { result } = await check("mixed-delta");
+  const entry = result(THINK);
+  assert.equal(entry?.ok, true);
+  assert.equal(entry.think_events, 1);
+});
+
+test("an engine whose cut-off stream carries a chunk that breaks the contract is reported", { timeout: 180_000 }, async () => {
+  const { status, result } = await check("cut-chunk-malformed");
+  const entry = result(CUT);
+  assert.equal(entry?.ok, false);
+  assert.ok(entry.errors.some((error) => error.includes("chat.completion.chunk")));
+  assert.equal(status, 1);
+});
+
+test("the record of a run that stops does not give the key back", { timeout: 180_000 }, async () => {
+  // A key as JSON writes it is not the key as it stands: a search of the text for the key does
+  // not find it, and whoever parses the record gets it back.
+  const key = 'fa"ke\\key';
+  const dir = mkdtempSync(join(tmpdir(), "fifi-contract-test-"));
+  const recordPath = join(dir, "record.json");
+  const engine = await startFakeEngine({ contract, key, breakRule: "stop-midway" });
+  let run;
+  try {
+    run = await runScript(process.execPath, [script, "--base", `http://127.0.0.1:${engine.port}`, "--key", key, "--binary", process.execPath, "--revision", key, "--record", recordPath], { encoding: "utf8" }).catch((err) => err);
+  } finally {
+    await engine.close();
+  }
+  assert.equal(run.code, 1);
+  assert.equal(((run.stdout ?? "") + (run.stderr ?? "")).includes(key), false, "the key must not reach the output");
+  const text = readFileSync(recordPath, "utf8");
+  assert.equal(text.includes(key), false);
+  assert.equal(text.includes(JSON.stringify(key).slice(1, -1)), false);
+  const record = JSON.parse(text);
+  const strings = [];
+  const walk = (value) => {
+    if (typeof value === "string") strings.push(value);
+    else if (Array.isArray(value)) value.forEach(walk);
+    else if (value !== null && typeof value === "object") for (const [name, item] of Object.entries(value)) { strings.push(name); walk(item); }
+  };
+  walk(record);
+  assert.deepEqual(strings.filter((string) => string.includes(key)), []);
+  assert.equal(record.summary.stopped, true);
+  assert.ok(record.results.length > 0, "the probes made before the run stopped are kept");
+  assert.equal(record.revision.value, "[redacted]");
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("a model directory whose weights are a link to a file is identified by what that file holds", { timeout: 180_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fifi-contract-model-"));
+  const elsewhere = join(dir, "elsewhere");
+  mkdirSync(elsewhere);
+  writeFileSync(join(elsewhere, "weights.gguf"), "not real weights");
+  const modelDir = join(dir, "model");
+  mkdirSync(modelDir);
+  symlinkSync(join(elsewhere, "weights.gguf"), join(modelDir, "weights.gguf"));
+  try {
+    const { record, result } = await check(null, { modelDir });
+    assert.equal(result(MODEL)?.ok, true);
+    assert.deepEqual(
+      record.model.file_sha256.map((file) => ({ name: file.name, link: file.link, sha256: file.sha256 })),
+      [{ name: "weights.gguf", link: true, sha256: createHash("sha256").update("not real weights").digest("hex") }]
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a model directory with a link to a directory inside it is not identified", { timeout: 180_000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fifi-contract-model-"));
+  const elsewhere = join(dir, "elsewhere");
+  mkdirSync(elsewhere);
+  writeFileSync(join(elsewhere, "weights.gguf"), "not real weights");
+  const modelDir = join(dir, "model");
+  mkdirSync(modelDir);
+  writeFileSync(join(modelDir, "config.json"), "{}");
+  symlinkSync(elsewhere, join(modelDir, "linked"));
+  try {
+    const { record, result } = await check(null, { modelDir });
+    assert.equal(result(MODEL)?.ok, false);
+    assert.equal(record.model.sha256, "not identified");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

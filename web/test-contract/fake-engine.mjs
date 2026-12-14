@@ -3,7 +3,7 @@
 // session, which the engine used for qualification does not offer — without a model or a GPU.
 // A breakRule makes it answer one rule wrongly, so that the script can be seen to fail.
 import { createServer } from "node:http";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -37,7 +37,7 @@ function sample(contract, schema, depth = 0) {
   }
 }
 
-export async function startFakeEngine({ contract, key = "fake-key", breakRule = null } = {}) {
+export async function startFakeEngine({ contract, key = "fake-key", breakRule = null, modelDir: givenModelDir = null } = {}) {
   const MODEL = "fake-model";
   const resolve = (ref) => ref.slice(2).split("/").reduce((node, part) => node[part], contract);
   const schemaFor = (path, method, status, type = "application/json") => {
@@ -51,8 +51,9 @@ export async function startFakeEngine({ contract, key = "fake-key", breakRule = 
   };
   const refused = (res) => json(res, 401, sample(contract, schemaFor("/v1/models", "get", 401)));
 
-  const modelDir = mkdtempSync(join(tmpdir(), "fifi-fake-model-"));
-  writeFileSync(join(modelDir, "weights.gguf"), "not real weights");
+  // A directory of its own, unless the test gives one to stand for a model directory.
+  const modelDir = givenModelDir ?? mkdtempSync(join(tmpdir(), "fifi-fake-model-"));
+  if (givenModelDir === null) writeFileSync(join(modelDir, "weights.gguf"), "not real weights");
   const sessions = new Set();
   const rows = new Map();
   const chunk = (id, delta, final = false) => ({
@@ -80,6 +81,9 @@ export async function startFakeEngine({ contract, key = "fake-key", breakRule = 
       return origin === undefined || origin === `http://${req.headers.host}`;
     };
 
+    // An engine that goes away in the middle of a run.
+    if (breakRule === "stop-midway" && path === "/v1/system") { req.socket.destroy(); return; }
+
     if (path === "/health" || path === "/ready") return json(res, 200, sample(contract, schemaFor(path, "get", 200)));
     if (path === "/metrics") {
       res.writeHead(200, { "content-type": "text/plain" });
@@ -89,6 +93,7 @@ export async function startFakeEngine({ contract, key = "fake-key", breakRule = 
       // The server refuses a session change that does not come from the page's own origin.
       if (!sameOrigin(true)) return json(res, 403, { error: "refused" });
       if (method === "post") {
+        if (breakRule === "no-session") return json(res, 404, sample(contract, schemaFor("/v1/web-session", "post", 404)));
         if (req.headers.authorization !== `Bearer ${key}`) return refused(res);
         const fresh = `tok${Math.random().toString(36).slice(2)}`;
         sessions.add(fresh);
@@ -120,7 +125,14 @@ export async function startFakeEngine({ contract, key = "fake-key", breakRule = 
       const send = (data) => res.write(`data: ${data}\n\n`);
       send(JSON.stringify(chunk(id, { role: "assistant", content: "" })));
       const thinking = body["x-thinking"] === "on";
-      if (thinking) send(JSON.stringify(chunk(id, { reasoning_content: "Let me think. " })));
+      // The stream that is cut off is told from the others by what it was asked to count.
+      const counting = typeof body.messages?.[0]?.content === "string" && body.messages[0].content.startsWith("Count from one");
+      if (counting && breakRule === "cut-chunk-malformed") send(JSON.stringify({ ...chunk(id, { content: "one" }), object: "not-a-chunk" }));
+      if (thinking) {
+        if (breakRule === "think-tags") send(JSON.stringify(chunk(id, { content: "<think>Let me think.</think>" })));
+        else if (breakRule === "mixed-delta") send(JSON.stringify(chunk(id, { reasoning_content: "Let me think. ", content: "The ball " })));
+        else send(JSON.stringify(chunk(id, { reasoning_content: "Let me think. " })));
+      }
       // The row of a cut-off stream is written once the client has gone.
       let cut = false;
       res.on("close", () => {
@@ -141,6 +153,7 @@ export async function startFakeEngine({ contract, key = "fake-key", breakRule = 
       return res.end();
     }
     if (path === "/v1/recent-requests") {
+      if (breakRule === "recent-requests-malformed") return json(res, 200, { requests: "not a list" });
       const out = sample(contract, schemaFor(path, "get", 200));
       out.requests = [...rows.values()];
       return json(res, 200, out);
@@ -157,6 +170,8 @@ export async function startFakeEngine({ contract, key = "fake-key", breakRule = 
       return json(res, 200, out);
     }
     if (path === "/v1/models") {
+      // The answer a session cookie gets, with a body the contract does not allow.
+      if (breakRule === "cookie-models-malformed" && req.headers.authorization === undefined && token !== undefined) return json(res, 200, { data: "not a list" });
       const out = sample(contract, schemaFor(path, "get", 200));
       out.data = [{ ...sample(contract, schemaFor(path, "get", 200).properties.data.items), id: MODEL }];
       return json(res, 200, out);
@@ -172,7 +187,7 @@ export async function startFakeEngine({ contract, key = "fake-key", breakRule = 
     port: server.address().port,
     close: () => new Promise((resolve) => {
       server.closeAllConnections();
-      server.close(() => { rmSync(modelDir, { recursive: true, force: true }); resolve(); });
+      server.close(() => { if (givenModelDir === null) rmSync(modelDir, { recursive: true, force: true }); resolve(); });
     }),
   };
 }

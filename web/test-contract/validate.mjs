@@ -60,6 +60,20 @@ const plainOnly = (value) => {
 // Kept outside main so that a run which stops still leaves what it had established.
 const results = [];
 
+// Whether a record would give the key back to whoever parses it. The key as JSON writes it is
+// not the key as it stands — one with a quote or a backslash in it is escaped in the text — so
+// the written record is parsed and every string in it is searched.
+const holdsKey = (text) => {
+  if (text.includes(key)) return true;
+  let parsed;
+  try { parsed = JSON.parse(text); } catch { return true; }
+  const walk = (value) => typeof value === "string" ? value.includes(key)
+    : Array.isArray(value) ? value.some(walk)
+      : value !== null && typeof value === "object" ? Object.entries(value).some(([name, item]) => name.includes(key) || walk(item))
+        : false;
+  return walk(parsed);
+};
+
 async function main() {
   const fixturePath = join(repo, "engine/src/server/testdata/openapi.json");
   const fixture = readFileSync(fixturePath);
@@ -275,7 +289,11 @@ async function main() {
     if (body === null || typeof body !== "object" || Array.isArray(body)) return [];
     return documentedProperties(contract, schema).filter((name) => !(name in body)).slice(0, 12);
   };
-  const judge = (probe, response, path, method, { expect } = {}) => {
+  // What the contract says of one answer: the status it was expected with, and the schema for
+  // that route, status and content type. Nothing is recorded here: an answer that is only read
+  // on the way to another rule — the polls for a cut-off stream's row, the body of a request
+  // that was not answered with a stream — is held to the contract as well.
+  const judgeResponse = (response, path, method, { expect } = {}) => {
     const errors = [];
     const allowed = expect === undefined ? null : Array.isArray(expect) ? expect : [expect];
     if (allowed !== null && !allowed.includes(response.status)) errors.push(`expected ${allowed.join(" or ")}, got ${response.status}`);
@@ -292,8 +310,21 @@ async function main() {
     } catch (err) {
       errors.push(String(err));
     }
+    return { errors, schema };
+  };
+  const judge = (probe, response, path, method, options) => {
+    const { errors, schema } = judgeResponse(response, path, method, options);
     record(probe, errors.length === 0, { status: response.status, errors, absent_optional: schema === null ? [] : absent(schema, response.body) });
     return errors.length === 0;
+  };
+  // An answer that is not the stream a probe asked for is still an answer: its body is held to
+  // whatever the contract says of the status and content type it came with.
+  const notAStream = async (response) => {
+    const type = (response.headers.get("content-type") ?? "").split(";")[0].trim().slice(0, 80);
+    const text = await response.text();
+    let body = text;
+    if (type === "application/json") { try { body = JSON.parse(text); } catch { body = null; } }
+    return judgeResponse({ status: response.status, type, body }, "/v1/chat/completions", "post", { expect: 200 }).errors;
   };
 
   // The answers the checks below need to know something about.
@@ -338,7 +369,8 @@ async function main() {
     signal: AbortSignal.timeout(DEADLINE),
   });
   if (stream.status !== 200 || !isEventStream(stream)) {
-    record("POST /v1/chat/completions with stream answers with chunks that follow the contract", false, { status: stream.status, errors: ["expected 200 text/event-stream"] });
+    record("POST /v1/chat/completions with stream answers with chunks that follow the contract", false,
+      { status: stream.status, errors: ["expected 200 text/event-stream", ...(await notAStream(stream))] });
   } else {
     const { chunks, errors } = await readStream(stream, chunkSchema);
     record("POST /v1/chat/completions with stream answers with chunks that follow the contract", errors.length === 0,
@@ -365,31 +397,29 @@ async function main() {
   if (think === null) {
     record("think text arrives in reasoning_content and never in content", null, { errors: ["the contract lists no setting that turns thinking on, so the rule was not exercised"] });
   } else if (think.status !== 200 || !isEventStream(think)) {
-    record("think text arrives in reasoning_content and never in content", false, { status: think.status, errors: ["the engine did not answer a streamed reply with thinking turned on as the contract lists it"] });
+    record("think text arrives in reasoning_content and never in content", false,
+      { status: think.status, errors: ["the engine did not answer a streamed reply with thinking turned on as the contract lists it", ...(await notAStream(think))] });
   } else {
     const { chunks, errors } = await readStream(think, chunkSchema);
     let thinkEvents = 0;
-    let mixed = 0;
     let answer = "";
     for (const chunk of chunks) {
       const delta = chunk.choices?.[0]?.delta ?? {};
-      const reasoning = typeof delta.reasoning_content === "string" ? delta.reasoning_content : "";
-      const content = typeof delta.content === "string" ? delta.content : "";
-      if (reasoning !== "") {
-        thinkEvents += 1;
-        if (content !== "") mixed += 1;
-      }
-      answer += content;
+      if (typeof delta.reasoning_content === "string" && delta.reasoning_content !== "") thinkEvents += 1;
+      if (typeof delta.content === "string") answer += delta.content;
     }
-    // The answer text is searched as one string, so a tag split across two events is found.
-    const tagged = /<\/?think>/.test(answer);
-    if (errors.length === 0 && thinkEvents === 0) {
+    // The answer text is searched as one string, so a tag split across two events is found. A
+    // chunk may carry a think fragment and answer text together: the contract requires think
+    // text to stay out of content, and says nothing against the two standing in one delta.
+    if (/<\/?think>/.test(answer)) errors.push("the answer text carries think tags");
+    if (errors.length > 0) {
+      // A stream that broke the contract, or an answer with think tags in it, is reported as
+      // it is: neither is the rule going unexercised.
+      record("think text arrives in reasoning_content and never in content", false, { think_events: thinkEvents, errors });
+    } else if (thinkEvents === 0) {
       record("think text arrives in reasoning_content and never in content", null, { think_events: 0, errors: ["no think text arrived, so the rule was not exercised"] });
     } else {
-      if (mixed > 0) errors.push(`${mixed} events carry think text and answer text at once`);
-      if (tagged) errors.push("the answer text carries think tags");
-      record("think text arrives in reasoning_content and never in content", errors.length === 0,
-        { think_events: thinkEvents, errors });
+      record("think text arrives in reasoning_content and never in content", true, { think_events: thinkEvents, errors: [] });
     }
   }
 
@@ -411,11 +441,17 @@ async function main() {
   let cancelledId = null;
   let cutAfter = 0;
   let aborted = false;
+  // What the cut-off stream and the polls for its row broke, each kind of error once.
+  const cutErrors = [];
+  const note = (errors) => { for (const error of errors) if (!cutErrors.includes(error)) cutErrors.push(error); };
   if (cut.status === 200) {
     try {
       for await (const data of events(cut)) {
         if (data === "[DONE]") break;
-        const chunk = JSON.parse(data);
+        let chunk;
+        try { chunk = JSON.parse(data); } catch { note(["an event before the cut is not JSON"]); continue; }
+        // Every chunk that arrived before the cut is an answer the contract gives a schema for.
+        note(validate(chunkSchema, chunk, `event ${cutAfter + 1}`));
         cancelledId ??= chunk.id;
         cutAfter += 1;
         const delta = chunk.choices?.[0]?.delta ?? {};
@@ -427,26 +463,40 @@ async function main() {
       }
     } catch { /* cutting the stream is what was asked for */ }
   } else {
-    await cut.text();
+    note(await notAStream(cut));
   }
   let row = null;
+  let polls = 0;
   for (let attempt = 0; attempt < 60 && aborted && row === null; attempt++) {
     const recent = await request("/v1/recent-requests");
-    row = (recent.body?.requests ?? []).find((candidate) => candidate.request_id === cancelledId) ?? null;
+    polls += 1;
+    note(judgeResponse(recent, "/v1/recent-requests", "get", { expect: 200 }).errors);
+    const listed = Array.isArray(recent.body?.requests) ? recent.body.requests : [];
+    row = listed.find((candidate) => candidate?.request_id === cancelledId) ?? null;
     if (row === null) await sleep(250);
   }
   const outcomeIsCancelled = row !== null && row.outcome === "cancelled";
-  const cancelled = cut.status === 200 && aborted ? outcomeIsCancelled : null;
+  // The rule is the engine's record of the cut-off stream. An answer on the way to it that
+  // broke the contract fails the probe as well; nothing broken and no cut leaves it unexercised.
+  const cancelled = cutErrors.length > 0 ? false
+    : cut.status === 200 && aborted ? outcomeIsCancelled
+      : null;
   record("a stream the client cut off after its first text is recorded as cancelled", cancelled, {
     status: cut.status,
     cut_after_events: cutAfter,
     aborted,
+    polls,
     // The id is the one value compared with another (its own row); it is recorded only when it
     // looks like an id.
     request: /^[A-Za-z0-9._:-]{1,80}$/.test(String(cancelledId)) ? String(cancelledId) : "not recorded",
     outcome_is_cancelled: outcomeIsCancelled,
     row_fields: row === null ? [] : Object.keys(row).filter((name) => /^[a-z][a-z0-9_]{0,39}$/.test(name)).sort(),
-    errors: cancelled === true ? [] : [aborted ? (row === null ? "the recent-request row is missing" : "the row's outcome is not cancelled") : "no text arrived before the stream ended, so the cut was not exercised"],
+    errors: cancelled === true ? []
+      : [...cutErrors.slice(0, 8),
+        ...(cut.status !== 200 ? ["the engine did not answer the stream, so the cut was not exercised"]
+          : !aborted ? ["no text arrived before the stream ended, so the cut was not exercised"]
+            : row === null ? ["the recent-request row is missing"]
+              : outcomeIsCancelled ? [] : ["the row's outcome is not cancelled"])],
   });
 
   // 9. The sampler trace of the completion made above, when the server has one.
@@ -462,27 +512,38 @@ async function main() {
   const session = await request("/v1/web-session", { method: "POST", headers: sameOrigin });
   const cookie = session.headers.get("set-cookie");
   const cookiePair = cookie === null ? null : cookie.split(";")[0];
+  const COOKIE = "POST /v1/web-session sets an HttpOnly, SameSite=Strict session cookie";
+  const ALONE = "the session cookie authenticates a request on its own";
+  const REVOKED = "DELETE /v1/web-session with the cookie revokes it";
+  const AFTER = "the revoked session no longer authenticates";
+  // Every rule of the session is recorded, whatever the server answered: one it could not be
+  // asked for is unexercised, not passed over.
+  const notExercised = (names, why) => { for (const name of names) record(name, null, { status: session.status, errors: [why] }); };
   if (session.status === 204) {
     const flags = /;\s*httponly/i.test(cookie ?? "") && /;\s*samesite=strict/i.test(cookie ?? "");
-    record("POST /v1/web-session sets an HttpOnly, SameSite=Strict session cookie",
+    record(COOKIE,
       cookiePair !== null && cookiePair.includes("=") && flags,
       { status: session.status, errors: cookiePair === null || !cookiePair.includes("=") ? ["no Set-Cookie on the 204"] : flags ? [] : ["the cookie is not HttpOnly and SameSite=Strict"] });
     if (cookiePair !== null && cookiePair.includes("=")) {
       const withCookie = { auth: false, headers: { "sec-fetch-site": "same-origin", cookie: cookiePair } };
+      // The answers the cookie gets are answers like any other: each is held to the schema for
+      // the status it comes with.
       const alone = await request("/v1/models", withCookie);
-      record("the session cookie authenticates a request on its own", alone.status === 200,
-        { status: alone.status, errors: alone.status === 200 ? [] : ["expected 200 from /v1/models with the cookie and no key"] });
+      judge(ALONE, alone, "/v1/models", "get", { expect: 200 });
       const revoked = await request("/v1/web-session", { method: "DELETE", ...withCookie, headers: { ...sameOrigin, cookie: cookiePair } });
-      record("DELETE /v1/web-session with the cookie revokes it", revoked.status === 204,
-        { status: revoked.status, errors: revoked.status === 204 ? [] : ["expected 204"] });
+      judge(REVOKED, revoked, "/v1/web-session", "delete", { expect: 204 });
       const after = await request("/v1/models", withCookie);
-      record("the revoked session no longer authenticates", after.status === 401,
-        { status: after.status, errors: after.status === 401 ? [] : ["expected 401 from /v1/models with the revoked cookie"] });
+      judge(AFTER, after, "/v1/models", "get", { expect: 401 });
+    } else {
+      notExercised([ALONE, REVOKED, AFTER], "no session cookie was set, so this rule was not exercised");
     }
   } else if (session.status === 403 || session.status === 404) {
     judge("POST /v1/web-session answers that it is refused, as the contract lists", session, "/v1/web-session", "post", { expect: [403, 404] });
+    notExercised([COOKIE, ALONE, REVOKED, AFTER], "the server does not give a session, so this rule was not exercised");
   } else {
-    record("POST /v1/web-session sets a session cookie or answers that it is refused", false, { status: session.status, errors: ["expected 204, 403 or 404"] });
+    const { errors } = judgeResponse(session, "/v1/web-session", "post", { expect: [204, 403, 404] });
+    record(COOKIE, false, { status: session.status, errors: ["expected 204, 403 or 404", ...errors] });
+    notExercised([ALONE, REVOKED, AFTER], "no session was given, so this rule was not exercised");
   }
 
   // What was checked, and what it was checked against. The engine that served the completion is
@@ -584,13 +645,19 @@ async function main() {
   if (recordPath !== undefined) {
     const full = resolve(recordPath);
     const text = JSON.stringify({ ...identity, summary, results }, null, 2) + "\n";
-    if (text.includes(key)) {
+    if (holdsKey(text)) {
       console.error("the record would have held the API key; it was not written");
       process.exit(2);
     }
-    mkdirSync(dirname(full), { recursive: true });
-    writeFileSync(full, text);
-    console.log(redact(`record written to ${full}`));
+    try {
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, text);
+      console.log(redact(`record written to ${full}`));
+    } catch (writeError) {
+      // What is said of a record that could not be written goes through the same removal.
+      console.error(redact("the record could not be written: " + String(writeError?.message ?? writeError)).slice(0, 400));
+      process.exit(2);
+    }
   }
   console.log(redact(`${summary.passed} of ${summary.probes} probes passed, ${summary.failed} failed, ${summary.unexercised} unexercised; engine ${nameLike(system?.version) ? system.version : "not reported"}; listener ${same === true ? "established" : "not established"}`));
   process.exit(failed.length === 0 && unexercised.length === 0 ? 0 : 1);
@@ -598,27 +665,35 @@ async function main() {
 
 main().catch((err) => {
   // A run that stops — an engine that goes away in the middle of it, say — still leaves the
-  // probes it had already made, and says that the engine was not identified.
-  const stopped = redact(String(err?.stack ?? err));
+  // probes it had already made, and says that the engine was not identified. The record goes
+  // through the same removal as everything else, what it is searched for is the same, and a
+  // record that cannot be written is reported as that and nothing more.
+  const stopped = redact(String(err?.stack ?? err)).slice(0, 2000);
   console.error("the contract run stopped: " + stopped);
   if (recordPath !== undefined && results.length > 0) {
-    const failed = results.filter((result) => result.ok === false);
-    const unexercised = results.filter((result) => result.ok === null);
-    const summary = { probes: results.length, passed: results.length - failed.length - unexercised.length, failed: failed.length, unexercised: unexercised.length, stopped: true };
-    const text = JSON.stringify({
-      ran_at: new Date().toISOString(),
-      base,
-      revision: { value: plain(revision) ? revision : "not recorded", source: "given on the command line; the run stopped before the engine was identified" },
-      identity: "not recorded: the run stopped before the engine was identified",
-      stopped,
-      summary,
-      results,
-    }, null, 2) + "\n";
-    if (!text.includes(key)) {
-      const full = resolve(recordPath);
-      mkdirSync(dirname(full), { recursive: true });
-      writeFileSync(full, text);
-      console.log(redact(`record of the stopped run written to ${full}`));
+    try {
+      const failed = results.filter((result) => result.ok === false);
+      const unexercised = results.filter((result) => result.ok === null);
+      const summary = { probes: results.length, passed: results.length - failed.length - unexercised.length, failed: failed.length, unexercised: unexercised.length, stopped: true };
+      const text = JSON.stringify(redact(plainOnly({
+        ran_at: new Date().toISOString(),
+        base,
+        revision: { value: plain(revision) ? revision : "not recorded", source: "given on the command line; the run stopped before the engine was identified" },
+        identity: "not recorded: the run stopped before the engine was identified",
+        stopped,
+        summary,
+        results,
+      })), null, 2) + "\n";
+      if (holdsKey(text)) {
+        console.error("the record of the stopped run would have held the API key; it was not written");
+      } else {
+        const full = resolve(recordPath);
+        mkdirSync(dirname(full), { recursive: true });
+        writeFileSync(full, text);
+        console.log(redact(`record of the stopped run written to ${full}`));
+      }
+    } catch (writeError) {
+      console.error("the record of the stopped run could not be written: " + redact(String(writeError?.message ?? writeError)).slice(0, 400));
     }
   }
   process.exit(1);
