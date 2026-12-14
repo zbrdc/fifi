@@ -8,7 +8,8 @@
 //!   fifieval corpus verify DIR [--json]
 //!   fifieval corpus decontaminate TARGET_DIR --against DIR [--width N] [--threshold T]
 //!   fifieval run --base-url URL --model NAME --corpus DIR --out DIR [options]
-//!   fifieval compare REF_DIR CAND_DIR --out FILE --mode same-model|cross-precision|cross-model
+//!   fifieval compare REF_DIR CAND_DIR --out FILE --mode same-model|same-representation|cross-precision|cross-model
+//!                    [--margin X] [--alpha A] [--exact-parity] [--max-abs-delta TOL]
 //!                          [--draws N] [--seed N] [--metric bpb] [--margin X] [--alpha A]
 //!   fifieval scorecard RUN_DIR... --out FILE [--markdown FILE]
 //!   fifieval pareto POINTS_JSON --out FILE
@@ -90,18 +91,19 @@ fn usage_text() -> &'static str {
   fifieval corpus decontaminate TARGET_DIR --against DIR [--width N] [--threshold T]
   fifieval run --base-url URL --model NAME --corpus DIR --out DIR
              [--split qualification] [--domains a,b] [--limit N]
-             [--window-tokens N] [--carry-tokens N] [--top-n N]
+             [--window-tokens N|32k|64k|128k|256k|512k|1m] [--carry-tokens N] [--top-n N]
              [--representation raw|path_prefixed|repo_pack] [--pack-documents N]
              [--denominator full_document|scored_tokens]
              [--engine ID] [--api-key-env NAME] [--api-key KEY]
              [--model-file PATH] [--tokenizer-file PATH]
              [--model-sha256 HASH] [--tokenizer-sha256 HASH] [--engine-commit HASH]
+             [--placement-scenario NAME]
              [--run-id ID] [--concurrency N] [--note TEXT] [--verbose]
              [--shard INDEX/COUNT] [--resume]
   fifieval merge SHARD_DIR... --out DIR [--run-id ID]
-  fifieval compare REF_DIR CAND_DIR --out FILE --mode same-model|cross-precision|cross-model
+  fifieval compare REF_DIR CAND_DIR --out FILE --mode same-model|same-representation|cross-precision|cross-model
              [--draws N] [--seed N] [--metric bpb|bpb_scored|mean_nll_nats|perplexity]
-             [--margin X] [--alpha A]
+             [--margin X] [--alpha A] [--exact-parity] [--max-abs-delta TOL]
   fifieval scorecard RUN_DIR... --out FILE [--markdown FILE]
   fifieval pareto POINTS_JSON --out FILE
   fifieval hash FILE...
@@ -440,6 +442,7 @@ struct RunOptions {
     domains: Option<Vec<String>>,
     limit: Option<usize>,
     window_tokens: usize,
+    window_tokens_explicit: bool,
     carry_tokens: usize,
     top_n: usize,
     representation: String,
@@ -452,12 +455,50 @@ struct RunOptions {
     model_sha256: Option<String>,
     tokenizer_sha256: Option<String>,
     engine_commit: Option<String>,
+    placement_scenario: Option<String>,
     run_id: Option<String>,
     concurrency: usize,
     note: String,
     verbose: bool,
     shard: Option<(usize, usize)>,
     resume: bool,
+}
+
+fn parse_window_tokens(raw: &str) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "32k" => Ok(32_768),
+        "64k" => Ok(65_536),
+        "128k" => Ok(131_072),
+        "256k" => Ok(262_144),
+        "512k" => Ok(524_288),
+        "1m" => Ok(1_048_576),
+        _ => trimmed.parse::<usize>().map_err(|_| {
+            format!(
+                "--window-tokens must be an integer or one of 32k, 64k, 128k, 256k, 512k, 1m; got '{raw}'"
+            )
+        }),
+    }
+}
+
+fn resolve_scoring_window(
+    requested: usize,
+    explicit: bool,
+    context_limit: u64,
+) -> Result<usize, String> {
+    let max_usable = usize::try_from(context_limit.saturating_sub(1)).unwrap_or(usize::MAX);
+    if explicit && requested > max_usable {
+        return Err(format!(
+            "the requested --window-tokens {requested} exceeds the engine's admitted context limit {context_limit} (max usable scoring window {max_usable}); refusing silent context reduction"
+        ));
+    }
+    let window = requested.min(max_usable);
+    if window < 64 {
+        return Err(format!(
+            "the engine context limit {context_limit} leaves no usable scoring window"
+        ));
+    }
+    Ok(window)
 }
 
 fn run_command(args: &[String]) -> Result<(), String> {
@@ -485,6 +526,7 @@ fn run_command(args: &[String]) -> Result<(), String> {
             "model-sha256",
             "tokenizer-sha256",
             "engine-commit",
+            "placement-scenario",
             "run-id",
             "concurrency",
             "note",
@@ -527,7 +569,11 @@ fn run_command(args: &[String]) -> Result<(), String> {
             .map(|value| value.parse::<usize>())
             .transpose()
             .map_err(|_| "--limit must be a number".to_string())?,
-        window_tokens: optional_number(&parsed, "window-tokens", 8_192usize)?,
+        window_tokens: match parsed.flags.get("window-tokens") {
+            Some(raw) => parse_window_tokens(raw)?,
+            None => 8_192usize,
+        },
+        window_tokens_explicit: parsed.flags.contains_key("window-tokens"),
         carry_tokens: optional_number(&parsed, "carry-tokens", 1_024usize)?,
         top_n: optional_number(&parsed, "top-n", 0usize)?,
         representation: parsed
@@ -548,6 +594,7 @@ fn run_command(args: &[String]) -> Result<(), String> {
         model_sha256: parsed.flags.get("model-sha256").cloned(),
         tokenizer_sha256: parsed.flags.get("tokenizer-sha256").cloned(),
         engine_commit: parsed.flags.get("engine-commit").cloned(),
+        placement_scenario: parsed.flags.get("placement-scenario").cloned(),
         run_id: parsed.flags.get("run-id").cloned(),
         concurrency: optional_number(&parsed, "concurrency", 1usize)?,
         note: parsed.flags.get("note").cloned().unwrap_or_default(),
@@ -635,14 +682,11 @@ fn run_evaluation(options: &RunOptions) -> Result<(), String> {
     let context_limit = engine["context_limit"]
         .as_u64()
         .ok_or_else(|| "the engine reports no context limit".to_string())?;
-    let window = options
-        .window_tokens
-        .min(usize::try_from(context_limit.saturating_sub(1)).unwrap_or(usize::MAX));
-    if window < 64 {
-        return Err(format!(
-            "the engine context limit {context_limit} leaves no usable scoring window"
-        ));
-    }
+    let window = resolve_scoring_window(
+        options.window_tokens,
+        options.window_tokens_explicit,
+        context_limit,
+    )?;
     let mut selected: Vec<&DocumentRecord> = records
         .iter()
         .filter(|record| record.split == options.split)
@@ -771,6 +815,10 @@ fn run_evaluation(options: &RunOptions) -> Result<(), String> {
         hardware: hardware_of(&system),
         config: engine.clone(),
         numerical_policy: fifi::eval::provenance::numerical_policy_from_system_engine(engine),
+        placement_policy: fifi::eval::provenance::placement_policy_from_system_engine(
+            engine,
+            options.placement_scenario.as_deref(),
+        )?,
         scoring_policy,
         shard: shard.clone(),
         environment,
@@ -1392,8 +1440,17 @@ fn merge_command(args: &[String]) -> Result<(), String> {
 fn compare_command(args: &[String]) -> Result<(), String> {
     let parsed = parse(
         args,
-        &["out", "draws", "seed", "metric", "margin", "alpha", "mode"],
-        &[],
+        &[
+            "out",
+            "draws",
+            "seed",
+            "metric",
+            "margin",
+            "alpha",
+            "mode",
+            "max-abs-delta",
+        ],
+        &["exact-parity"],
     )?;
     let reference_dir = positional_dir(&parsed, 0)?;
     let candidate_dir = positional_dir(&parsed, 1)?;
@@ -1412,6 +1469,15 @@ fn compare_command(args: &[String]) -> Result<(), String> {
         None => f64::NAN,
     };
     let alpha = optional_number(&parsed, "alpha", 0.05f64)?;
+    let exact_parity = parsed.switches.contains("exact-parity");
+    let max_abs_delta = match parsed.flags.get("max-abs-delta") {
+        Some(value) => Some(
+            value
+                .parse::<f64>()
+                .map_err(|_| format!("--max-abs-delta must be a number, got {value}"))?,
+        ),
+        None => None,
+    };
     let reference = load_run(&reference_dir)?;
     let candidate = load_run(&candidate_dir)?;
     reference.run.verify().map_err(|error| error.to_string())?;
@@ -1420,6 +1486,15 @@ fn compare_command(args: &[String]) -> Result<(), String> {
     check_comparison_compatibility(&reference, &candidate, &metric, mode)?;
     let deltas = stats::paired_deltas(&reference.documents, &candidate.documents, &metric)
         .map_err(|error| error.to_string())?;
+    let parity_gate = if exact_parity || max_abs_delta.is_some() {
+        Some(fifi::eval::provenance::evaluate_parity_gate(
+            &deltas,
+            exact_parity,
+            max_abs_delta,
+        )?)
+    } else {
+        None
+    };
     let comparison = stats::compare(
         &reference.documents,
         &candidate.documents,
@@ -1446,6 +1521,10 @@ fn compare_command(args: &[String]) -> Result<(), String> {
             "superior": upper < 0.0,
         }))
     };
+    let ref_repr =
+        fifi::eval::provenance::representation_policy_of(&reference.run.numerical_policy);
+    let cand_repr =
+        fifi::eval::provenance::representation_policy_of(&candidate.run.numerical_policy);
     let value = json!({
         "reference": {
             "run_id": reference.run.run_id,
@@ -1466,6 +1545,10 @@ fn compare_command(args: &[String]) -> Result<(), String> {
         "reference_numerical_policy": reference.run.numerical_policy,
         "candidate_numerical_policy": candidate.run.numerical_policy,
         "numerical_policy_match": reference.run.numerical_policy == candidate.run.numerical_policy,
+        "numerical_representation_match": !ref_repr.is_empty() && ref_repr == cand_repr,
+        "reference_placement_policy": reference.run.placement_policy,
+        "candidate_placement_policy": candidate.run.placement_policy,
+        "placement_policy_match": reference.run.placement_policy == candidate.run.placement_policy,
         "documents": comparison.documents,
         "reference_mean": comparison.reference_mean,
         "candidate_mean": comparison.candidate_mean,
@@ -1478,6 +1561,7 @@ fn compare_command(args: &[String]) -> Result<(), String> {
         "sign_test": comparison.sign_test,
         "permutation_p_two_sided": comparison.permutation_p_two_sided,
         "gate": gate,
+        "parity_gate": parity_gate,
         "deltas": deltas,
     });
     write_json(&out, &value)?;
@@ -1485,6 +1569,22 @@ fn compare_command(args: &[String]) -> Result<(), String> {
         "{}",
         serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?
     );
+    if let Some(parity) = &parity_gate
+        && !parity.pass
+    {
+        return Err(format!(
+            "the parity gate failed: max_abs_delta {:.12} (worst={:?}, exact_docs={}/{}) violates {}",
+            parity.max_abs_delta,
+            parity.worst_document_id,
+            parity.exact_docs,
+            parity.total_docs,
+            if parity.exact_parity_required {
+                "exact parity (0.0)".to_string()
+            } else {
+                format!("max_abs_delta <= {}", parity.max_abs_limit.unwrap_or(0.0))
+            }
+        ));
+    }
     if let Some(gate) = &gate
         && gate["pass"].as_bool() == Some(false)
     {
@@ -2145,6 +2245,212 @@ mod resume_tests {
             serde_json::from_str(&std::fs::read_to_string(out.join(SUMMARY_FILE)).unwrap())
                 .expect("a summary");
         assert_eq!(summary["documents"], json!(3));
+
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn window_tokens_support_long_context_tiers_and_refuse_silent_reduction() {
+        assert_eq!(parse_window_tokens("32k").unwrap(), 32_768);
+        assert_eq!(parse_window_tokens("64K").unwrap(), 65_536);
+        assert_eq!(parse_window_tokens("128k").unwrap(), 131_072);
+        assert_eq!(parse_window_tokens("256k").unwrap(), 262_144);
+        assert_eq!(parse_window_tokens("512k").unwrap(), 524_288);
+        assert_eq!(parse_window_tokens("1M").unwrap(), 1_048_576);
+        assert_eq!(parse_window_tokens("4096").unwrap(), 4_096);
+        assert!(parse_window_tokens("12g").is_err());
+
+        // Explicit --window-tokens exceeding context_limit refuses silent context reduction.
+        assert!(resolve_scoring_window(131_072, true, 32_768).is_err());
+        assert_eq!(
+            resolve_scoring_window(131_072, true, 131_073).unwrap(),
+            131_072
+        );
+        // Unspecified default clamps safely to small test engines.
+        assert_eq!(resolve_scoring_window(8_192, false, 4_096).unwrap(), 4_095);
+    }
+
+    #[test]
+    fn compare_command_enforces_same_representation_and_exact_parity_gate() {
+        let root = scratch("compare-same-repr");
+        let write_run = |dir: &Path,
+                         run_id: &str,
+                         kv_format: &str,
+                         ctx_limit: u64,
+                         scenario: &str,
+                         bpb2: f64| {
+            std::fs::create_dir_all(dir).expect("mkdir");
+            let run = json!({
+                "schema_version": fifi::eval::SCHEMA_VERSION,
+                "run_id": run_id,
+                "created_at": "2026-12-14T00:00:00Z",
+                "corpus": {
+                    "corpus_id": "fifi-beam2-style",
+                    "version": "1.0.0",
+                    "documents_digest": "a".repeat(64),
+                    "split": "qualification",
+                    "documents": 2
+                },
+                "model": {
+                    "name": "raon-1-mini",
+                    "family": "raon1",
+                    "sha256": "b".repeat(64)
+                },
+                "tokenizer": {
+                    "sha256": "c".repeat(64)
+                },
+                "engine": {
+                    "commit": "8bf7a3fccd",
+                    "dirty": false,
+                    "version": "0.1.0"
+                },
+                "hardware": {"gpu": "rtx3090"},
+                "config": {"context_limit": ctx_limit},
+                "numerical_policy": {
+                    "kv_format": kv_format,
+                    "kv_transform": "none",
+                    "score_head_precision": "gemm_q",
+                    "context_limit": ctx_limit
+                },
+                "placement_policy": {
+                    "scenario": scenario,
+                    "context_limit": ctx_limit
+                },
+                "scoring_policy": {
+                    "representation": "raw",
+                    "denominator": "full_document",
+                    "window_tokens": 32768,
+                    "carry_tokens": 1024,
+                    "top_n": 0,
+                    "include_prompt_logprobs": false,
+                    "split": "qualification",
+                    "concurrency": 1,
+                    "note": ""
+                }
+            });
+            write_json(&dir.join(RUN_FILE), &run).expect("write run");
+            let docs = [
+                json!({
+                    "document_id": "doc-1",
+                    "domain": "private_code",
+                    "split": "qualification",
+                    "tokens": 100,
+                    "scored_tokens": 99,
+                    "document_bytes": 400,
+                    "scored_bytes": 396,
+                    "bits": 400.0,
+                    "bpb": 1.0,
+                    "bpb_scored": 1.01,
+                    "mean_nll_nats": 2.8,
+                    "perplexity": 16.4,
+                    "chunks": 1
+                }),
+                json!({
+                    "document_id": "doc-2",
+                    "domain": "mathematics",
+                    "split": "qualification",
+                    "tokens": 100,
+                    "scored_tokens": 99,
+                    "document_bytes": 400,
+                    "scored_bytes": 396,
+                    "bits": bpb2 * 400.0,
+                    "bpb": bpb2,
+                    "bpb_scored": bpb2,
+                    "mean_nll_nats": 2.5,
+                    "perplexity": 12.1,
+                    "chunks": 1
+                }),
+            ];
+            let mut body = String::new();
+            for d in docs {
+                body.push_str(&serde_json::to_string(&d).unwrap());
+                body.push('\n');
+            }
+            std::fs::write(dir.join(DOCUMENTS_FILE), body).expect("write docs");
+        };
+
+        let ref_dir = root.join("gpu");
+        let restored_exact = root.join("nvme-exact");
+        let restored_drift = root.join("nvme-drift");
+        let compressed_dir = root.join("int8");
+        write_run(&ref_dir, "r-gpu", "fp16", 32_768, "gpu_resident", 0.9);
+        write_run(
+            &restored_exact,
+            "r-nvme",
+            "fp16",
+            131_072,
+            "nvme_restored",
+            0.9,
+        );
+        write_run(
+            &restored_drift,
+            "r-nvme-drift",
+            "fp16",
+            131_072,
+            "nvme_restored",
+            0.9 + 1e-7,
+        );
+        write_run(
+            &compressed_dir,
+            "r-int8",
+            "int8_g32",
+            131_072,
+            "gpu_resident",
+            0.9,
+        );
+
+        let out_ok = root.join("exact.json");
+        compare_command(&[
+            ref_dir.display().to_string(),
+            restored_exact.display().to_string(),
+            "--out".to_string(),
+            out_ok.display().to_string(),
+            "--mode".to_string(),
+            "same-representation".to_string(),
+            "--draws".to_string(),
+            "64".to_string(),
+            "--exact-parity".to_string(),
+        ])
+        .expect("identical representation + 0.0 restoration delta passes exact-parity");
+        let report: Value =
+            serde_json::from_str(&std::fs::read_to_string(&out_ok).unwrap()).unwrap();
+        assert_eq!(report["numerical_representation_match"], json!(true));
+        assert_eq!(report["placement_policy_match"], json!(false));
+        assert_eq!(report["parity_gate"]["pass"], json!(true));
+        assert_eq!(report["parity_gate"]["exact_match"], json!(true));
+
+        let out_fail = root.join("drift.json");
+        let err = compare_command(&[
+            ref_dir.display().to_string(),
+            restored_drift.display().to_string(),
+            "--out".to_string(),
+            out_fail.display().to_string(),
+            "--mode".to_string(),
+            "same-representation".to_string(),
+            "--draws".to_string(),
+            "64".to_string(),
+            "--exact-parity".to_string(),
+        ])
+        .expect_err("1e-7 restoration drift must fail closed under --exact-parity");
+        assert!(err.contains("parity gate failed"), "{err}");
+        let fail_report: Value =
+            serde_json::from_str(&std::fs::read_to_string(&out_fail).unwrap()).unwrap();
+        assert_eq!(fail_report["parity_gate"]["pass"], json!(false));
+        assert_eq!(
+            fail_report["parity_gate"]["worst_document_id"],
+            json!("doc-2")
+        );
+
+        let err_kv = compare_command(&[
+            ref_dir.display().to_string(),
+            compressed_dir.display().to_string(),
+            "--out".to_string(),
+            root.join("kv-mismatch.json").display().to_string(),
+            "--mode".to_string(),
+            "same-representation".to_string(),
+        ])
+        .expect_err("KV format drift must be refused under same-representation");
+        assert!(err_kv.contains("kv_format"), "{err_kv}");
 
         std::fs::remove_dir_all(&root).expect("cleanup");
     }

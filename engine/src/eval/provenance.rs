@@ -117,6 +117,12 @@ pub struct RunRecord {
     pub config: serde_json::Value,
     /// The numerical policy: precision, KV dtype, quantization and any execution switches.
     pub numerical_policy: serde_json::Value,
+    /// The physical placement, storage, restoration and execution policy (GPU vs host-backed KV,
+    /// RAM/NVMe restore, prefix reuse, progressive KV, CoW, graph capture, context capacity),
+    /// kept separate from `numerical_policy` so storage/placement effects can be qualified
+    /// independently from quantization effects.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub placement_policy: serde_json::Value,
     pub scoring_policy: ScoringPolicy,
     /// The shard this run scored, when the selection was partitioned across jobs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -235,6 +241,12 @@ pub struct RunResults {
 /// - `SameModel` (`same-model`): strict engine/kernel comparison on the same checkpoint,
 ///   same tokenizer, and identical `numerical_policy`; any undeclared precision or KV-cache
 ///   difference is refused.
+/// - `SameRepresentation` (`same-representation`): declared placement/storage/restoration
+///   comparison on the same checkpoint, same tokenizer, and identical precision/KV representation
+///   (e.g., GPU-resident vs host-backed KV, uninterrupted vs RAM/NVMe-restored, shared vs
+///   independent prefix, progressive KV growth/contraction, CoW concurrent, graph vs eager,
+///   or different context-capacity placement tiers); refuses any quantization/precision drift
+///   while allowing `placement_policy` and `context_limit` to differ.
 /// - `CrossPrecision` (`cross-precision`): declared precision comparison on the same
 ///   checkpoint and tokenizer (e.g., Hadamard INT8 vs FP16 KV cache, or FP32 vs FP16
 ///   activations), requiring explicit non-empty `numerical_policy` on both runs and exact
@@ -247,6 +259,7 @@ pub struct RunResults {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComparisonMode {
     SameModel,
+    SameRepresentation,
     CrossPrecision,
     CrossModel,
 }
@@ -256,10 +269,11 @@ impl ComparisonMode {
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
             "same-model" => Ok(Self::SameModel),
+            "same-representation" => Ok(Self::SameRepresentation),
             "cross-precision" => Ok(Self::CrossPrecision),
             "cross-model" => Ok(Self::CrossModel),
             other => Err(format!(
-                "--mode must be same-model, cross-precision, or cross-model, got '{other}'; an undeclared comparison is not a valid default"
+                "--mode must be same-model, same-representation, cross-precision, or cross-model, got '{other}'; an undeclared comparison is not a valid default"
             )),
         }
     }
@@ -268,10 +282,29 @@ impl ComparisonMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::SameModel => "same-model",
+            Self::SameRepresentation => "same-representation",
             Self::CrossPrecision => "cross-precision",
             Self::CrossModel => "cross-model",
         }
     }
+}
+
+/// Projects a `numerical_policy` object onto its numerical-representation keys (precision,
+/// weight/activation/accumulation/KV/recurrent representation and transforms), excluding
+/// capacity/placement fields (`context_limit`) so storage/placement comparisons can enforce
+/// exact representation equality across different context limits or residency tiers.
+pub fn representation_policy_of(
+    numerical_policy: &serde_json::Value,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut repr = serde_json::Map::new();
+    if let Some(obj) = numerical_policy.as_object() {
+        for (key, value) in obj {
+            if key != "context_limit" {
+                repr.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    repr
 }
 
 /// Validates and enforces `numerical_policy` compatibility for the declared comparison mode.
@@ -313,7 +346,108 @@ fn check_numerical_policy_compatibility(
             differing.join(", ")
         ));
     }
+    if matches!(mode, ComparisonMode::SameRepresentation) {
+        let ref_repr = representation_policy_of(&reference.run.numerical_policy);
+        let cand_repr = representation_policy_of(&candidate.run.numerical_policy);
+        if ref_repr.is_empty() || cand_repr.is_empty() {
+            return Err(
+                "a same-representation placement comparison requires both runs to record at least one non-empty precision or KV-representation key in numerical_policy (beyond context_limit)"
+                    .to_string(),
+            );
+        }
+        if ref_repr != cand_repr {
+            let mut keys: Vec<&str> = ref_repr
+                .keys()
+                .chain(cand_repr.keys())
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            keys.dedup();
+            let differing: Vec<&str> = keys
+                .into_iter()
+                .filter(|key| ref_repr.get(*key) != cand_repr.get(*key))
+                .collect();
+            return Err(format!(
+                "a same-representation placement comparison requires matching precision and KV representation (differs on: {}); declare --mode cross-precision to compare different quantization or KV formats",
+                differing.join(", ")
+            ));
+        }
+    }
     Ok(())
+}
+
+/// Exact-parity and absolute-tolerance summary over paired per-document deltas.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ParityReport {
+    pub exact_parity_required: bool,
+    pub max_abs_limit: Option<f64>,
+    pub max_abs_delta: f64,
+    pub worst_document_id: Option<String>,
+    pub exact_docs: usize,
+    pub total_docs: usize,
+    pub exact_match: bool,
+    pub pass: bool,
+}
+
+/// Evaluates exact restoration/placement parity (`delta == 0.0`) or a bounded absolute per-document
+/// tolerance (`|delta| <= max_abs_limit`) over matched paired document deltas.
+pub fn evaluate_parity_gate(
+    deltas: &[super::stats::DocumentDelta],
+    exact_parity: bool,
+    max_abs_limit: Option<f64>,
+) -> Result<ParityReport, String> {
+    if deltas.is_empty() {
+        return Err("cannot evaluate a parity gate over zero documents".to_string());
+    }
+    if let Some(limit) = max_abs_limit
+        && (!limit.is_finite() || limit < 0.0)
+    {
+        return Err(format!(
+            "--max-abs-delta must be a finite non-negative number, got {limit}"
+        ));
+    }
+    let mut max_abs_delta = 0.0f64;
+    let mut worst_document_id: Option<String> = None;
+    let mut exact_docs = 0usize;
+    let mut non_finite = false;
+    for item in deltas {
+        if !item.delta.is_finite() {
+            non_finite = true;
+            max_abs_delta = f64::INFINITY;
+            worst_document_id = Some(item.document_id.clone());
+            continue;
+        }
+        let abs = item.delta.abs();
+        if abs == 0.0 {
+            exact_docs += 1;
+        }
+        if abs > max_abs_delta || (worst_document_id.is_none() && abs == 0.0) {
+            max_abs_delta = abs;
+            worst_document_id = Some(item.document_id.clone());
+        }
+    }
+    let total_docs = deltas.len();
+    let exact_match = !non_finite && exact_docs == total_docs;
+    let effective_limit = match (exact_parity, max_abs_limit) {
+        (true, Some(limit)) => Some(limit.min(0.0)),
+        (true, None) => Some(0.0),
+        (false, limit) => limit,
+    };
+    let pass = !non_finite
+        && match effective_limit {
+            Some(limit) => max_abs_delta <= limit,
+            None => true,
+        };
+    Ok(ParityReport {
+        exact_parity_required: exact_parity,
+        max_abs_limit,
+        max_abs_delta,
+        worst_document_id,
+        exact_docs,
+        total_docs,
+        exact_match,
+        pass,
+    })
 }
 
 fn require_same_model_and_tokenizer(
@@ -442,7 +576,9 @@ pub fn check_comparison_compatibility(
     }
     check_numerical_policy_compatibility(reference, candidate, mode)?;
     let coverage_mode = match mode {
-        ComparisonMode::SameModel | ComparisonMode::CrossPrecision => {
+        ComparisonMode::SameModel
+        | ComparisonMode::SameRepresentation
+        | ComparisonMode::CrossPrecision => {
             require_same_model_and_tokenizer(reference, candidate, mode)?;
             super::stats::CoverageMode::SameTokenizer
         }
@@ -592,6 +728,100 @@ pub fn numerical_policy_from_system_engine(engine: &serde_json::Value) -> serde_
     serde_json::Value::Object(policy)
 }
 
+fn is_placement_policy_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    if is_numerical_policy_key(&lower) {
+        return false;
+    }
+    if matches!(
+        lower.as_str(),
+        "capture"
+            | "prefix_reuse"
+            | "prefix_store_entries"
+            | "kv_disk_tier"
+            | "kv_cache"
+            | "session_park"
+            | "progressive_kv"
+            | "host_kv"
+            | "cow"
+            | "graph_capture"
+            | "cuda_graph"
+            | "context_limit"
+    ) {
+        return true;
+    }
+    lower.starts_with("honeycomb")
+        || lower.starts_with("residency")
+        || lower.starts_with("sero")
+        || lower.starts_with("kv_tier")
+        || lower.starts_with("kv_park")
+        || lower.starts_with("kv_restore")
+        || lower.starts_with("kv_offload")
+        || lower.starts_with("prefix_")
+        || lower.starts_with("placement")
+        || lower.ends_with("_residency")
+        || lower.ends_with("_placement")
+        || lower.ends_with("_graph")
+        || lower.ends_with("_tier")
+}
+
+/// Extracts a run's physical placement, storage, restoration and execution-mode policy from an
+/// engine row returned by `GET /v1/system`, separate from [`numerical_policy_from_system_engine`].
+pub fn placement_policy_from_system_engine(
+    engine: &serde_json::Value,
+    declared_scenario: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let mut policy = serde_json::Map::new();
+    match engine.get("settings") {
+        Some(serde_json::Value::Array(rows)) => {
+            for row in rows {
+                if row.get("origin").and_then(serde_json::Value::as_str)
+                    == Some("ignored_on_this_backend")
+                {
+                    continue;
+                }
+                if let (Some(key), Some(value)) = (
+                    row.get("key").and_then(serde_json::Value::as_str),
+                    row.get("value"),
+                ) && !value.is_null()
+                    && is_placement_policy_key(key)
+                {
+                    policy.insert(key.to_string(), value.clone());
+                }
+            }
+        }
+        Some(serde_json::Value::Object(settings)) => {
+            for (key, value) in settings {
+                if !value.is_null() && is_placement_policy_key(key) {
+                    policy.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+    if let Some(context_limit) = engine.get("context_limit")
+        && !context_limit.is_null()
+    {
+        policy.insert("context_limit".to_string(), context_limit.clone());
+    }
+    if let Some(prefix_reuse) = engine.pointer("/capabilities/prefix_reuse")
+        && !prefix_reuse.is_null()
+    {
+        policy.insert("prefix_reuse".to_string(), prefix_reuse.clone());
+    }
+    if let Some(scenario) = declared_scenario {
+        let trimmed = scenario.trim();
+        if trimmed.is_empty() {
+            return Err("--placement-scenario must not be empty".to_string());
+        }
+        policy.insert(
+            "scenario".to_string(),
+            serde_json::Value::String(trimmed.to_string()),
+        );
+    }
+    Ok(serde_json::Value::Object(policy))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -628,6 +858,7 @@ mod tests {
             hardware: serde_json::json!({"cpu_threads": 16}),
             config: serde_json::json!({"context_limit": 32768}),
             numerical_policy: serde_json::json!({"activation_dtype": "f32", "kv_dtype": "q8"}),
+            placement_policy: serde_json::json!({"prefix_reuse": false, "context_limit": 32768}),
             scoring_policy: ScoringPolicy {
                 representation: "raw".to_string(),
                 denominator: "full_document".to_string(),
@@ -1601,5 +1832,196 @@ mod tests {
                 "legacy {excluded} must be excluded from numerical_policy"
             );
         }
+    }
+
+    #[test]
+    fn placement_policy_separates_storage_residency_and_execution_from_quantization() {
+        let engine = serde_json::json!({
+            "context_limit": 131_072,
+            "capabilities": {
+                "prefix_reuse": true,
+                "kv_dtypes": ["q8"]
+            },
+            "settings": [
+                {"key": "kv_format", "value": "int8_g32", "origin": "default"},
+                {"key": "kv_transform", "value": "hadamard", "origin": "environment"},
+                {"key": "score_head_precision", "value": "gemm_q", "origin": "default"},
+                {"key": "progressive_kv", "value": true, "origin": "default"},
+                {"key": "host_kv", "value": "active", "origin": "environment"},
+                {"key": "honeycomb.session_park", "value": "auto", "origin": "default"},
+                {"key": "kv_disk_tier", "value": "nvme", "origin": "environment"},
+                {"key": "cow", "value": true, "origin": "default"},
+                {"key": "capture", "value": "on", "origin": "default"},
+                {"key": "prefix_store_entries", "value": 8, "origin": "config_file"},
+                {"key": "kv_offload_host_bytes", "value": 4_294_967_296u64, "origin": "config_file"},
+                {"key": "cuda_graph", "value": "captured", "origin": "default"},
+                {"key": "sero_replay", "value": "ignored", "origin": "ignored_on_this_backend"}
+            ]
+        });
+        let num = numerical_policy_from_system_engine(&engine);
+        let place = placement_policy_from_system_engine(&engine, Some("nvme_restored"))
+            .expect("placement policy");
+        assert_eq!(num["kv_format"], serde_json::json!("int8_g32"));
+        assert_eq!(num["kv_transform"], serde_json::json!("hadamard"));
+        assert_eq!(num["score_head_precision"], serde_json::json!("gemm_q"));
+        assert!(num.get("host_kv").is_none());
+        assert!(num.get("kv_disk_tier").is_none());
+        assert!(num.get("cuda_graph").is_none());
+        assert!(num.get("capture").is_none());
+
+        assert_eq!(place["context_limit"], serde_json::json!(131_072));
+        assert_eq!(place["prefix_reuse"], serde_json::json!(true));
+        assert_eq!(place["progressive_kv"], serde_json::json!(true));
+        assert_eq!(place["host_kv"], serde_json::json!("active"));
+        assert_eq!(place["honeycomb.session_park"], serde_json::json!("auto"));
+        assert_eq!(place["kv_disk_tier"], serde_json::json!("nvme"));
+        assert_eq!(place["cow"], serde_json::json!(true));
+        assert_eq!(place["capture"], serde_json::json!("on"));
+        assert_eq!(place["prefix_store_entries"], serde_json::json!(8));
+        assert_eq!(
+            place["kv_offload_host_bytes"],
+            serde_json::json!(4_294_967_296u64)
+        );
+        assert_eq!(place["cuda_graph"], serde_json::json!("captured"));
+        assert_eq!(place["scenario"], serde_json::json!("nvme_restored"));
+        assert!(place.get("sero_replay").is_none());
+        assert!(place.get("kv_format").is_none());
+        assert!(place.get("kv_transform").is_none());
+        assert!(place.get("score_head_precision").is_none());
+
+        assert!(placement_policy_from_system_engine(&engine, Some("   ")).is_err());
+    }
+
+    #[test]
+    fn same_representation_allows_placement_changes_and_refuses_precision_drift() {
+        let doc = |id: &str, bpb: f64| super::super::metrics::DocumentMetrics {
+            document_id: id.to_string(),
+            domain: "private_code".to_string(),
+            split: "qualification".to_string(),
+            language: Some("en".to_string()),
+            tokens: 100,
+            scored_tokens: 99,
+            document_bytes: 400,
+            scored_bytes: 396,
+            source_span: None,
+            bits: bpb * 400.0,
+            bpb,
+            bpb_scored: Some(bpb),
+            mean_nll_nats: bpb * 400.0 * std::f64::consts::LN_2 / 99.0,
+            perplexity: 2.0,
+            entropy_nats: None,
+            chunks: 1,
+        };
+        let mut gpu_rec = record();
+        gpu_rec.numerical_policy = serde_json::json!({
+            "kv_format": "fp16",
+            "kv_transform": "none",
+            "score_head_precision": "gemm_q",
+            "context_limit": 32_768
+        });
+        gpu_rec.placement_policy = serde_json::json!({
+            "scenario": "gpu_resident",
+            "prefix_reuse": false,
+            "context_limit": 32_768
+        });
+
+        let mut nvme_rec = gpu_rec.clone();
+        nvme_rec.run_id = "run-nvme".to_string();
+        nvme_rec.numerical_policy["context_limit"] = serde_json::json!(131_072);
+        nvme_rec.placement_policy = serde_json::json!({
+            "scenario": "nvme_restored",
+            "prefix_reuse": true,
+            "kv_disk_tier": "nvme",
+            "context_limit": 131_072
+        });
+
+        let gpu_run = RunResults {
+            run: gpu_rec,
+            documents: vec![doc("d1", 1.25), doc("d2", 0.90)],
+        };
+        let nvme_run = RunResults {
+            run: nvme_rec,
+            documents: vec![doc("d1", 1.25), doc("d2", 0.90)],
+        };
+        // Strict same-model refuses differing context_limit inside numerical_policy, whereas
+        // same-representation allows differing placement_policy / context_limit when all
+        // precision and KV-representation fields match.
+        assert!(
+            check_comparison_compatibility(&gpu_run, &nvme_run, "bpb", ComparisonMode::SameModel)
+                .is_err()
+        );
+        check_comparison_compatibility(
+            &gpu_run,
+            &nvme_run,
+            "bpb",
+            ComparisonMode::SameRepresentation,
+        )
+        .expect("identical KV representation with differing placement must pass");
+
+        // Any KV-representation or transform drift MUST be refused under same-representation.
+        let mut compressed_run = nvme_run.clone();
+        compressed_run.run.numerical_policy["kv_format"] = serde_json::json!("int8_g32");
+        compressed_run.run.numerical_policy["kv_transform"] = serde_json::json!("hadamard");
+        let err = check_comparison_compatibility(
+            &gpu_run,
+            &compressed_run,
+            "bpb",
+            ComparisonMode::SameRepresentation,
+        )
+        .expect_err("KV format drift must be refused under same-representation");
+        assert!(
+            err.contains("kv_format") && err.contains("kv_transform"),
+            "{err}"
+        );
+
+        // Exact restoration parity gate passes on 0.0 delta and fails closed on 1e-9 drift.
+        let exact_deltas =
+            super::super::stats::paired_deltas(&gpu_run.documents, &nvme_run.documents, "bpb")
+                .expect("paired deltas");
+        let exact_report = evaluate_parity_gate(&exact_deltas, true, None).expect("exact parity");
+        assert!(exact_report.pass && exact_report.exact_match && exact_report.max_abs_delta == 0.0);
+
+        let mut drifted = nvme_run.clone();
+        drifted.documents[1].bpb += 1e-9;
+        let drifted_deltas =
+            super::super::stats::paired_deltas(&gpu_run.documents, &drifted.documents, "bpb")
+                .expect("paired deltas");
+        let fail_exact = evaluate_parity_gate(&drifted_deltas, true, None).expect("report");
+        assert!(!fail_exact.pass && !fail_exact.exact_match);
+        assert_eq!(fail_exact.worst_document_id.as_deref(), Some("d2"));
+        let pass_tol = evaluate_parity_gate(&drifted_deltas, false, Some(1e-6)).expect("tol");
+        assert!(pass_tol.pass);
+        assert!(evaluate_parity_gate(&drifted_deltas, false, Some(-1e-6)).is_err());
+        assert!(evaluate_parity_gate(&[], true, None).is_err());
+        assert!(evaluate_parity_gate(&[], false, Some(1e-6)).is_err());
+
+        // context_limit-only numerical_policy carries zero precision/KV-representation keys and
+        // MUST be refused under same-representation rather than vacuously passing.
+        let mut ctx_only_ref = gpu_run.clone();
+        ctx_only_ref.run.numerical_policy = serde_json::json!({"context_limit": 32_768});
+        let mut ctx_only_cand = nvme_run.clone();
+        ctx_only_cand.run.numerical_policy = serde_json::json!({"context_limit": 131_072});
+        let ctx_only_err = check_comparison_compatibility(
+            &ctx_only_ref,
+            &ctx_only_cand,
+            "bpb",
+            ComparisonMode::SameRepresentation,
+        )
+        .expect_err(
+            "context_limit-only numerical_policy must fail closed under same-representation",
+        );
+        assert!(
+            ctx_only_err.contains("precision or KV-representation"),
+            "{ctx_only_err}"
+        );
+
+        // Legacy RunRecord JSON without placement_policy deserializes cleanly.
+        let mut legacy_json = serde_json::to_value(record()).expect("serialize");
+        legacy_json
+            .as_object_mut()
+            .unwrap()
+            .remove("placement_policy");
+        let decoded: RunRecord = serde_json::from_value(legacy_json).expect("legacy deserialize");
+        assert!(decoded.placement_policy.is_null());
     }
 }
