@@ -507,14 +507,16 @@ function main(): void {
     e.preventDefault();
     const key = authInput.value.trim();
     if (key === "") return;
+    let kept = true;
     try {
       const mode = await createWebSession(key);
       if (mode === "cookie") {
-        // The server holds the HttpOnly session cookie; drop the raw key from JS memory.
-        saveApiKey("");
+        // The server holds the HttpOnly session cookie; drop the raw key from JS memory. A
+        // key the browser would not remove would be sent again on the next reload.
+        kept = saveApiKey("");
         webSessionActive = true;
       } else {
-        saveApiKey(key);
+        kept = saveApiKey(key);
         webSessionActive = false;
       }
     } catch {
@@ -524,7 +526,13 @@ function main(): void {
     }
     authInput.value = "";
     syncAuthControls();
-    closeAuthBar();
+    if (kept) closeAuthBar();
+    // The bar stays open to say what the browser did with the key.
+    else if (webSessionActive) {
+      openAuthBar("The session is set, but this browser would not remove the API key it keeps for this tab. That key would come back on reload and be sent with requests. Close the tab to be sure it is gone.", false);
+    } else {
+      openAuthBar("The key works, but this browser would not replace the key it keeps for this tab, so a reload would use the earlier key. Close the tab and set the key again to be sure.", false);
+    }
     // A key the server has just accepted is the one thing that can fix a
     // metrics poll, or the request board, stopped by a refused key.
     metrics.retry("credentials");
@@ -535,10 +543,16 @@ function main(): void {
 
   authForget.addEventListener("click", async () => {
     await deleteWebSession();
-    saveApiKey("");
+    const removed = saveApiKey("");
     webSessionActive = false;
     authInput.value = "";
     syncAuthControls();
+    if (!removed) {
+      openAuthBar(
+        "The key is removed from this page, but this browser would not remove the copy it keeps for the tab. Close the tab to be sure it is gone.",
+        false,
+      );
+    }
     void triggerRefresh(true);
   });
 

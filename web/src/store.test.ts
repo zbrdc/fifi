@@ -220,15 +220,29 @@ test("the exact contract boundary values are accepted", () => {
   strictEqual(upper.drawer.topP, 1);
 });
 
-test("the API key is kept in memory and never reaches storage", () => {
+test("the API key is kept for the tab's session and never reaches local storage", () => {
   const written: string[] = [];
-  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const session = new Map<string, string>();
+  const originalLocal = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const originalSession = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
   Object.defineProperty(globalThis, "localStorage", {
     configurable: true,
     value: {
       getItem: () =>
         JSON.stringify({ theme: "dark", model: "fifi-8b", apiKey: "sk-old", drawer: baseDrawer }),
       setItem: (_name: string, value: string) => written.push(value),
+    },
+  });
+  Object.defineProperty(globalThis, "sessionStorage", {
+    configurable: true,
+    value: {
+      getItem: (name: string) => session.get(name) ?? null,
+      setItem: (name: string, value: string) => {
+        session.set(name, value);
+      },
+      removeItem: (name: string) => {
+        session.delete(name);
+      },
     },
   });
   try {
@@ -239,13 +253,60 @@ test("the API key is kept in memory and never reaches storage", () => {
     strictEqual(written.length, 1);
     ok(!written[0]?.includes("sk-old"));
     strictEqual(loadApiKey(), "");
-    saveApiKey("sk-1");
+    strictEqual(saveApiKey("sk-1"), true);
     strictEqual(loadApiKey(), "sk-1");
+    strictEqual(session.get("fifi.api-key"), "sk-1");
     saveSettings({ ...loadSettings(), model: "fifi-9b" });
     ok(written.every((text) => !text.includes("sk-1")));
+    // Forgetting the key takes it out of the tab's session as well.
+    strictEqual(saveApiKey(""), true);
+    strictEqual(session.has("fifi.api-key"), false);
+    strictEqual(loadApiKey(), "");
   } finally {
-    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    if (originalLocal) Object.defineProperty(globalThis, "localStorage", originalLocal);
     else Reflect.deleteProperty(globalThis, "localStorage");
+    if (originalSession) Object.defineProperty(globalThis, "sessionStorage", originalSession);
+    else Reflect.deleteProperty(globalThis, "sessionStorage");
+  }
+});
+
+test("a key saved earlier in the tab is there again after a reload", async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  Object.defineProperty(globalThis, "sessionStorage", {
+    configurable: true,
+    value: {
+      getItem: (name: string) => (name === "fifi.api-key" ? "sk-reloaded" : null),
+      setItem: () => {},
+      removeItem: () => {},
+    },
+  });
+  try {
+    // A second copy of the module is what a reload of the page gets.
+    const path = "./store.js?reloaded=1";
+    const reloaded = (await import(path)) as typeof import("./store.js");
+    strictEqual(reloaded.loadApiKey(), "sk-reloaded");
+  } finally {
+    if (original) Object.defineProperty(globalThis, "sessionStorage", original);
+    else Reflect.deleteProperty(globalThis, "sessionStorage");
+  }
+});
+
+test("a browser that refuses session storage keeps the key in memory for the page", () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  Object.defineProperty(globalThis, "sessionStorage", {
+    configurable: true,
+    get() {
+      throw new Error("storage refused");
+    },
+  });
+  try {
+    strictEqual(saveApiKey("sk-2"), false);
+    strictEqual(loadApiKey(), "sk-2");
+    strictEqual(saveApiKey(""), false);
+    strictEqual(loadApiKey(), "");
+  } finally {
+    if (original) Object.defineProperty(globalThis, "sessionStorage", original);
+    else Reflect.deleteProperty(globalThis, "sessionStorage");
   }
 });
 
@@ -256,4 +317,61 @@ test("recordTrace coerces strictly: only true is true", () => {
     coerceSettings({ drawer: { ...baseDrawer, recordTrace: "true" } }).drawer.recordTrace,
     false
   );
+});
+
+
+test("a browser that will not remove the saved key is told so, not that the key is gone", () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  Object.defineProperty(globalThis, "sessionStorage", {
+    configurable: true,
+    value: {
+      getItem: (name: string) => (name === "fifi.api-key" ? "sk-old" : null),
+      setItem: () => {},
+      removeItem: () => {
+        throw new Error("removal refused");
+      },
+    },
+  });
+  try {
+    strictEqual(saveApiKey(""), false);
+    // This page no longer uses the key, and the caller has been told that a
+    // reload would find the old one.
+    strictEqual(loadApiKey(), "");
+  } finally {
+    if (original) Object.defineProperty(globalThis, "sessionStorage", original);
+    else Reflect.deleteProperty(globalThis, "sessionStorage");
+  }
+});
+
+test("a saved key that cannot be replaced is reported, and so is a write that did not take", () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  Object.defineProperty(globalThis, "sessionStorage", {
+    configurable: true,
+    value: {
+      getItem: (name: string) => (name === "fifi.api-key" ? "sk-old" : null),
+      setItem: () => {
+        throw new Error("write refused");
+      },
+      removeItem: () => {},
+    },
+  });
+  try {
+    strictEqual(saveApiKey("sk-new"), false);
+    strictEqual(loadApiKey(), "sk-new");
+  } finally {
+    if (original) Object.defineProperty(globalThis, "sessionStorage", original);
+    else Reflect.deleteProperty(globalThis, "sessionStorage");
+  }
+  // A storage that accepts the call and keeps nothing is a write that did not take.
+  Object.defineProperty(globalThis, "sessionStorage", {
+    configurable: true,
+    value: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  });
+  try {
+    strictEqual(saveApiKey("sk-new"), false);
+    strictEqual(loadApiKey(), "sk-new");
+  } finally {
+    if (original) Object.defineProperty(globalThis, "sessionStorage", original);
+    else Reflect.deleteProperty(globalThis, "sessionStorage");
+  }
 });

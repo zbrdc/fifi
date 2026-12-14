@@ -2,6 +2,7 @@ import type { Model } from "./api";
 import {
   loadApiKey,
   loadSettings,
+  onApiKeyChange,
   saveApiKey,
   saveSettings,
   type ThemeChoice,
@@ -16,6 +17,12 @@ export class AboutView {
   constructor(section: HTMLElement) {
     this.section = section;
     this.render();
+    // The key can be set or forgotten from the bar at the top of the page as well. The field
+    // follows it, so that it never keeps a key the page no longer uses.
+    onApiKeyChange((key) => {
+      if (this.keyInput !== null && this.keyInput.value !== key) this.keyInput.value = key;
+      if (this.keyReason !== null) this.keyReason.hidden = true;
+    });
   }
 
   focusApiKey(reason: string): void {
@@ -139,25 +146,36 @@ export class AboutView {
     save.className = "btn btn-primary";
     save.type = "button";
     save.textContent = "Save";
+    const removedText = (removed: boolean): string =>
+      removed
+        ? "Key removed."
+        : "Key removed from this page, but this browser would not remove the copy it keeps for the tab. Close the tab to be sure it is gone.";
     save.addEventListener("click", () => {
-      saveApiKey(input.value.trim());
+      const key = input.value.trim();
+      const kept = saveApiKey(key);
       reason.hidden = false;
-      reason.textContent = "Key set. It lasts until this page reloads.";
+      // An empty field is a removal, not a key.
+      reason.textContent = key === ""
+        ? removedText(kept)
+        : kept
+          ? "Key set for this tab. Reloading the tab keeps it."
+          : "Key set for this page only: this browser would not keep it for the tab, and a key it already keeps would come back on reload.";
     });
     const forget = document.createElement("button");
     forget.className = "btn";
     forget.type = "button";
     forget.textContent = "Forget";
     forget.addEventListener("click", () => {
-      saveApiKey("");
+      const removed = saveApiKey("");
       input.value = "";
       reason.hidden = false;
-      reason.textContent = "Key removed.";
+      reason.textContent = removedText(removed);
     });
     keyRow.append(input, show, save, forget);
     const keyNote = document.createElement("p");
     keyNote.className = "sub";
-    keyNote.textContent = "Kept in memory for this page only. Cleared on reload or when you select Forget.";
+    keyNote.textContent =
+      "Kept for this tab's session: a reload keeps it, and the browser clears it when the tab's session ends. Select Forget to remove it now.";
 
     const themeLabel = document.createElement("label");
     themeLabel.className = "field-label";

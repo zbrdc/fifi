@@ -177,16 +177,56 @@ export function saveSettings(next: Settings): void {
   }
 }
 
-/** The API key stays in this module for as long as the page lives. It is never
- *  written to storage, where any script in the page could read it back. */
-let apiKey = "";
+/** The bearer API key, for as long as the tab's session lasts: a reload does
+ *  not ask for it again. It is kept in the tab's session storage, never in
+ *  local storage or a cookie, so the browser clears it when the tab's session
+ *  ends; a tab the browser duplicates or restores can carry it over, and a
+ *  script in the page can read it while the tab is open, as it can read
+ *  anything else the page holds. An engine that offers a web session keeps
+ *  the key out of the page altogether (an HttpOnly cookie). */
+const API_KEY_SLOT = "fifi.api-key";
+
+function readSessionKey(): string {
+  try {
+    return globalThis.sessionStorage?.getItem(API_KEY_SLOT) ?? "";
+  } catch {
+    // A browser can refuse storage; the key then lives in memory, for this page.
+    return "";
+  }
+}
+
+let apiKey = readSessionKey();
 
 export function loadApiKey(): string {
   return apiKey;
 }
 
-export function saveApiKey(key: string): void {
+/** Sets the key for this page and, where the browser allows it, for the tab's
+ *  session. Returns whether the session storage now holds what was asked: a
+ *  write that did not take would leave the wrong key for the next reload, so
+ *  the slot is read back before the save is called done. A caller that hears
+ *  `false` has to say so; the key is in memory for this page either way. */
+const keyListeners = new Set<(key: string) => void>();
+
+/** Called whenever the key changes, from wherever it was changed, so that a
+ *  control showing the key follows it instead of keeping an old copy. */
+export function onApiKeyChange(cb: (key: string) => void): void {
+  keyListeners.add(cb);
+}
+
+export function saveApiKey(key: string): boolean {
   apiKey = key;
+  for (const cb of keyListeners) cb(key);
+  try {
+    const storage = globalThis.sessionStorage;
+    if (storage === undefined) return false;
+    if (key === "") storage.removeItem(API_KEY_SLOT);
+    else storage.setItem(API_KEY_SLOT, key);
+    return storage.getItem(API_KEY_SLOT) === (key === "" ? null : key);
+  } catch {
+    // As above: the key stays in memory for this page.
+    return false;
+  }
 }
 
 export function onSettingsChange(cb: SettingsListener): void {
