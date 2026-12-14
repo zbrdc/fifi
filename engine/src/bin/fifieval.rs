@@ -13,21 +13,25 @@
 //!                          [--draws N] [--seed N] [--metric bpb] [--margin X] [--alpha A]
 //!   fifieval scorecard RUN_DIR... --out FILE [--markdown FILE]
 //!   fifieval pareto POINTS_JSON --out FILE
+//!   fifieval pareto --from-runs RUN_DIR... --out FILE
 //!   fifieval hash FILE...
 //!
-//! `run` writes `run.json` (provenance), `documents.jsonl` (per-document measures) and
-//! `summary.json` (equal-weight domain and corpus summary). `compare` requires identical corpus
-//! id, version, document digest, split, representation and denominator, and exits nonzero when
-//! the requested non-inferiority gate fails.
+//! `run` writes `run.json` (provenance), `documents.jsonl` (per-document measures),
+//! `summary.json` (equal-weight domain and corpus summary), `performance.json` (wall time,
+//! throughput, request latencies and optional `--gpu-telemetry` GPU-only energy/VRAM) and
+//! `transport.json`. `compare` requires identical corpus id, version, document digest, split,
+//! representation and denominator, and exits nonzero when the requested non-inferiority gate
+//! fails.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fifi::eval::corpus::{self, DocumentRecord};
-use fifi::eval::metrics::{self, DocumentMetrics, SourceSpan};
+use fifi::eval::metrics::{self, CorpusSummary, DocumentMetrics, SourceSpan};
 use fifi::eval::provenance::{
     ComparisonMode, CorpusRef, EngineRef, ModelRef, RunRecord, RunResults, ScoringPolicy,
     TokenizerRef, check_comparison_compatibility,
@@ -36,7 +40,10 @@ use fifi::eval::resume::{
     DOCUMENTS_DIR, RunState, STATE_FILE, SelectionRef, StoredDocument, load_completed, read_json,
     same_corpus, same_policy, validate_state, write_json_atomic,
 };
-use fifi::eval::scorecard::{self, ParetoPoint, Scorecard};
+use fifi::eval::scorecard::{
+    self, GpuSample, ParetoPoint, RunPerformance, Scorecard, integrate_gpu_samples,
+    parse_nvidia_smi_csv_line, summarize_latencies_ms,
+};
 use fifi::eval::sharding::select_shard;
 use fifi::eval::stats;
 use serde_json::{Value, json};
@@ -47,6 +54,7 @@ const DEFAULT_SEED: u64 = 20_261_211;
 const RUN_FILE: &str = "run.json";
 const DOCUMENTS_FILE: &str = "documents.jsonl";
 const SUMMARY_FILE: &str = "summary.json";
+const PERFORMANCE_FILE: &str = "performance.json";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -100,12 +108,14 @@ fn usage_text() -> &'static str {
              [--placement-scenario NAME]
              [--run-id ID] [--concurrency N] [--note TEXT] [--verbose]
              [--shard INDEX/COUNT] [--resume]
+             [--gpu-telemetry] [--gpu-index N] [--gpu-sample-ms N]
   fifieval merge SHARD_DIR... --out DIR [--run-id ID]
   fifieval compare REF_DIR CAND_DIR --out FILE --mode same-model|same-representation|cross-precision|cross-model
              [--draws N] [--seed N] [--metric bpb|bpb_scored|mean_nll_nats|perplexity]
              [--margin X] [--alpha A] [--exact-parity] [--max-abs-delta TOL]
   fifieval scorecard RUN_DIR... --out FILE [--markdown FILE]
   fifieval pareto POINTS_JSON --out FILE
+  fifieval pareto --from-runs RUN_DIR... --out FILE
   fifieval hash FILE...
 "
 }
@@ -462,6 +472,9 @@ struct RunOptions {
     verbose: bool,
     shard: Option<(usize, usize)>,
     resume: bool,
+    gpu_telemetry: bool,
+    gpu_index: u32,
+    gpu_sample_ms: u64,
 }
 
 fn parse_window_tokens(raw: &str) -> Result<usize, String> {
@@ -531,8 +544,10 @@ fn run_command(args: &[String]) -> Result<(), String> {
             "concurrency",
             "note",
             "shard",
+            "gpu-index",
+            "gpu-sample-ms",
         ],
-        &["verbose", "resume"],
+        &["verbose", "resume", "gpu-telemetry"],
     )?;
     let api_key_env = parsed
         .flags
@@ -618,6 +633,9 @@ fn run_command(args: &[String]) -> Result<(), String> {
             })
             .transpose()?,
         resume: parsed.switches.contains("resume"),
+        gpu_telemetry: parsed.switches.contains("gpu-telemetry"),
+        gpu_index: optional_number(&parsed, "gpu-index", 0u32)?,
+        gpu_sample_ms: optional_number(&parsed, "gpu-sample-ms", 200u64)?,
     };
     validate_run_options(&options)?;
     run_evaluation(&options)
@@ -647,6 +665,12 @@ fn validate_run_options(options: &RunOptions) -> Result<(), String> {
     }
     if options.carry_tokens == 0 || options.carry_tokens >= options.window_tokens {
         return Err("--carry-tokens must be between 1 and window-tokens - 1".to_string());
+    }
+    if !(50..=60_000).contains(&options.gpu_sample_ms) {
+        return Err(
+            "--gpu-sample-ms must be between 50 and 60000 to avoid polling churn and timer wraparound"
+                .to_string(),
+        );
     }
     if options.top_n > 5 {
         return Err(
@@ -772,7 +796,7 @@ fn run_evaluation(options: &RunOptions) -> Result<(), String> {
             options.note.clone()
         },
     };
-    let run_record = RunRecord {
+    let mut run_record = RunRecord {
         schema_version: fifi::eval::SCHEMA_VERSION,
         run_id: run_id.clone(),
         created_at: iso8601_now(),
@@ -851,6 +875,9 @@ fn run_evaluation(options: &RunOptions) -> Result<(), String> {
         }
         let previous: RunState = read_json(&state_path)?;
         validate_state(&previous, &state)?;
+        if options.run_id.is_none() && !previous.run_id.trim().is_empty() {
+            run_record.run_id = previous.run_id.clone();
+        }
         let completed = load_completed(&options.out, &allowed)?;
         if options.verbose {
             eprintln!(
@@ -875,6 +902,8 @@ fn run_evaluation(options: &RunOptions) -> Result<(), String> {
         )?;
         std::collections::BTreeMap::new()
     };
+    let had_prior_completed = !completed.is_empty();
+    let is_resumed = options.resume && had_prior_completed;
     let pending: Vec<&DocumentRecord> = selected
         .iter()
         .copied()
@@ -882,8 +911,19 @@ fn run_evaluation(options: &RunOptions) -> Result<(), String> {
         .collect();
     let stored: std::sync::Mutex<std::collections::BTreeMap<String, StoredDocument>> =
         std::sync::Mutex::new(std::collections::BTreeMap::new());
-    {
+    let latencies_ms: std::sync::Mutex<Vec<f64>> = std::sync::Mutex::new(Vec::new());
+    let mut gpu_sampler = if options.gpu_telemetry && !pending.is_empty() {
+        Some(GpuTelemetrySampler::start(
+            options.gpu_index,
+            options.gpu_sample_ms,
+        )?)
+    } else {
+        None
+    };
+    let scoring_started = Instant::now();
+    if !pending.is_empty() {
         let stored = &stored;
+        let latencies_ms = &latencies_ms;
         let documents_dir = options.out.join(DOCUMENTS_DIR);
         score_documents(
             &client,
@@ -892,6 +932,12 @@ fn run_evaluation(options: &RunOptions) -> Result<(), String> {
             options,
             window,
             &|record, scored| {
+                if !scored.request_latencies_ms.is_empty() {
+                    latencies_ms
+                        .lock()
+                        .expect("latency lock")
+                        .extend_from_slice(&scored.request_latencies_ms);
+                }
                 let document = StoredDocument {
                     metrics: scored.metrics,
                     readback_bytes: scored.readback_bytes,
@@ -909,7 +955,10 @@ fn run_evaluation(options: &RunOptions) -> Result<(), String> {
             },
         )?;
     }
+    let wall_seconds = scoring_started.elapsed().as_secs_f64();
+    let gpu_samples = gpu_sampler.take().map(GpuTelemetrySampler::stop);
     completed.extend(stored.into_inner().expect("stored document lock"));
+    let latencies_ms = latencies_ms.into_inner().expect("latency lock");
     let mut results = Vec::with_capacity(selected.len());
     let mut readback_bytes = 0u64;
     let mut synchronizations = 0u64;
@@ -946,6 +995,51 @@ fn run_evaluation(options: &RunOptions) -> Result<(), String> {
     if summary.scored_tokens == 0 {
         return Err("the run scored no tokens".to_string());
     }
+    let perf_path = options.out.join(PERFORMANCE_FILE);
+    let performance = if pending.is_empty() && perf_path.exists() {
+        // Preserve previously recorded performance telemetry when resuming an already-complete run,
+        // keeping `run_id` aligned with `run.json` if the caller passed a new `--run-id`.
+        let mut prev = read_json::<RunPerformance>(&perf_path)?;
+        if prev.run_id != run_record.run_id {
+            prev.run_id = run_record.run_id.clone();
+            write_json(
+                &perf_path,
+                &serde_json::to_value(&prev).map_err(|error| error.to_string())?,
+            )?;
+        }
+        prev
+    } else {
+        // On a partial resume, pass 0 scored tokens to GPU integration so `energy_joules` and
+        // `peak_memory_bytes` remain truthful for the resumed leg without dividing partial energy
+        // by full-corpus tokens.
+        let energy_token_denom = if is_resumed { 0 } else { summary.scored_tokens };
+        let gpu_telemetry = gpu_samples
+            .as_deref()
+            .and_then(|samples| integrate_gpu_samples(samples, energy_token_denom));
+        if options.gpu_telemetry && !pending.is_empty() && gpu_telemetry.is_none() {
+            eprintln!(
+                "fifieval: warning: --gpu-telemetry collected no valid nvidia-smi samples on gpu {}",
+                options.gpu_index
+            );
+        }
+        let scored_tokens_per_second = (!is_resumed && wall_seconds > 0.0)
+            .then(|| summary.scored_tokens as f64 / wall_seconds);
+        let perf = RunPerformance {
+            schema_version: fifi::eval::SCHEMA_VERSION,
+            run_id: run_record.run_id.clone(),
+            scored_tokens: summary.scored_tokens,
+            wall_seconds,
+            scored_tokens_per_second,
+            request_latency: summarize_latencies_ms(&latencies_ms),
+            gpu_telemetry,
+            resumed: is_resumed,
+        };
+        write_json(
+            &perf_path,
+            &serde_json::to_value(&perf).map_err(|error| error.to_string())?,
+        )?;
+        perf
+    };
     let transport = json!({
         "scored_tokens": summary.scored_tokens,
         "readback_bytes": readback_bytes,
@@ -971,6 +1065,21 @@ fn run_evaluation(options: &RunOptions) -> Result<(), String> {
             "scored_bytes": summary.scored_bytes,
             "readback_bytes": readback_bytes,
             "synchronizations": synchronizations,
+            "resumed": performance.resumed,
+            "wall_seconds": performance.wall_seconds,
+            "scored_tokens_per_second": performance.scored_tokens_per_second,
+            "gpu_energy_joules": performance
+                .gpu_telemetry
+                .as_ref()
+                .and_then(|gpu| gpu.energy_joules),
+            "gpu_joules_per_scored_token": performance
+                .gpu_telemetry
+                .as_ref()
+                .and_then(|gpu| gpu.joules_per_scored_token),
+            "peak_gpu_memory_bytes": performance
+                .gpu_telemetry
+                .as_ref()
+                .map(|gpu| gpu.peak_memory_bytes),
             "run_sha256": run_record.digest(),
         }))
         .map_err(|error| error.to_string())?
@@ -1047,6 +1156,95 @@ struct ScoredDocument {
     metrics: DocumentMetrics,
     readback_bytes: u64,
     synchronizations: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    request_latencies_ms: Vec<f64>,
+}
+
+/// RAII GPU-only power & memory sampler backed by a single `nvidia-smi --loop-ms` child process.
+/// Blocking pipe reads avoid busy-waiting; `Drop` kills and reaps the child on error or cancel.
+struct GpuTelemetrySampler {
+    child: Option<Child>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    samples: Arc<Mutex<Vec<GpuSample>>>,
+}
+
+impl GpuTelemetrySampler {
+    fn start(gpu_index: u32, sample_ms: u64) -> Result<Self, String> {
+        let mut child = Command::new("nvidia-smi")
+            .args([
+                "--query-gpu=power.draw,memory.used",
+                "--format=csv,noheader,nounits",
+                "-i",
+                &gpu_index.to_string(),
+                "--loop-ms",
+                &sample_ms.to_string(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("cannot start nvidia-smi GPU telemetry sampler: {error}"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "nvidia-smi did not expose stdout pipe".to_string())?;
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&samples);
+        let started = Instant::now();
+        let reader = std::thread::spawn(move || {
+            let mut buf = std::io::BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match buf.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if let Some((power_watts, memory_used_bytes)) =
+                            parse_nvidia_smi_csv_line(&line)
+                        {
+                            let elapsed_secs = started.elapsed().as_secs_f64();
+                            if let Ok(mut guard) = sink.lock() {
+                                guard.push(GpuSample {
+                                    elapsed_secs,
+                                    power_watts,
+                                    memory_used_bytes,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            child: Some(child),
+            reader: Some(reader),
+            samples,
+        })
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn stop(mut self) -> Vec<GpuSample> {
+        self.shutdown();
+        self.samples
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for GpuTelemetrySampler {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 fn score_documents(
@@ -1155,11 +1353,14 @@ fn score_document(
     let mut entropy_weighted = 0.0;
     let mut readback_bytes = 0u64;
     let mut synchronizations = 0u64;
+    let mut request_latencies_ms = Vec::with_capacity(chunks.len());
     for (prompt, continuation) in &chunks {
         if continuation.is_empty() {
             continue;
         }
+        let req_started = Instant::now();
         let reply = client.score(model, prompt, continuation, options.top_n)?;
+        request_latencies_ms.push(req_started.elapsed().as_secs_f64() * 1_000.0);
         bits += reply.bits;
         scored_bytes += reply.continuation_bytes;
         scored_tokens += reply.scored_tokens;
@@ -1224,6 +1425,7 @@ fn score_document(
         metrics,
         readback_bytes,
         synchronizations,
+        request_latencies_ms,
     })
 }
 
@@ -1663,18 +1865,71 @@ fn scorecard_command(args: &[String]) -> Result<(), String> {
 }
 
 fn pareto_command(args: &[String]) -> Result<(), String> {
-    let parsed = parse(args, &["out"], &[])?;
-    let input = positional_file(&parsed, 0)?;
+    let parsed = parse(args, &["out"], &["from-runs"])?;
     let out = PathBuf::from(required(&parsed, "out")?);
-    let value: Value = serde_json::from_slice(
-        &std::fs::read(&input)
-            .map_err(|error| format!("cannot read {}: {error}", input.display()))?,
-    )
-    .map_err(|error| format!("{} is not JSON: {error}", input.display()))?;
-    let points: Vec<ParetoPoint> = if let Some(points) = value.get("points") {
-        serde_json::from_value(points.clone()).map_err(|error| error.to_string())?
+    let points: Vec<ParetoPoint> = if parsed.switches.contains("from-runs") {
+        if parsed.positional.is_empty() {
+            return Err("usage: fifieval pareto --from-runs RUN_DIR... --out FILE".to_string());
+        }
+        let mut pts = Vec::with_capacity(parsed.positional.len());
+        for dir in &parsed.positional {
+            let dir_path = Path::new(dir);
+            let run: RunRecord = read_json(&dir_path.join(RUN_FILE))?;
+            run.verify().map_err(|error| error.to_string())?;
+            let summary: CorpusSummary = read_json(&dir_path.join(SUMMARY_FILE))?;
+            let label = format!("{} ({})", run.model.name, run.run_id);
+            let perf_path = dir_path.join(PERFORMANCE_FILE);
+            let point = if perf_path.exists() {
+                let perf: RunPerformance = read_json(&perf_path)?;
+                if perf.schema_version != fifi::eval::SCHEMA_VERSION {
+                    return Err(format!(
+                        "{} has schema_version {}, expected {}",
+                        perf_path.display(),
+                        perf.schema_version,
+                        fifi::eval::SCHEMA_VERSION
+                    ));
+                }
+                if perf.run_id != run.run_id {
+                    return Err(format!(
+                        "{} run_id '{}' does not match run.json run_id '{}'",
+                        perf_path.display(),
+                        perf.run_id,
+                        run.run_id
+                    ));
+                }
+                if perf.scored_tokens != summary.scored_tokens {
+                    return Err(format!(
+                        "{} scored_tokens {} does not match summary.json scored_tokens {}",
+                        perf_path.display(),
+                        perf.scored_tokens,
+                        summary.scored_tokens
+                    ));
+                }
+                perf.to_pareto_point(label, summary.overall_bpb)
+            } else {
+                ParetoPoint {
+                    label,
+                    quality_bpb: summary.overall_bpb,
+                    tokens_per_second: None,
+                    peak_memory_bytes: None,
+                    energy_joules_per_token: None,
+                }
+            };
+            pts.push(point);
+        }
+        pts
     } else {
-        serde_json::from_value(value).map_err(|error| error.to_string())?
+        let input = positional_file(&parsed, 0)?;
+        let value: Value = serde_json::from_slice(
+            &std::fs::read(&input)
+                .map_err(|error| format!("cannot read {}: {error}", input.display()))?,
+        )
+        .map_err(|error| format!("{} is not JSON: {error}", input.display()))?;
+        if let Some(points) = value.get("points") {
+            serde_json::from_value(points.clone()).map_err(|error| error.to_string())?
+        } else {
+            serde_json::from_value(value).map_err(|error| error.to_string())?
+        }
     };
     let result = scorecard::pareto_frontier(&points);
     let output = json!({
@@ -2451,6 +2706,180 @@ mod resume_tests {
         ])
         .expect_err("KV format drift must be refused under same-representation");
         assert!(err_kv.contains("kv_format"), "{err_kv}");
+
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn pareto_from_runs_builds_frontier_and_marks_incomplete_or_resumed_runs_ineligible() {
+        let root =
+            std::env::temp_dir().join(format!("fifieval-pareto-runs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write_run_dir = |dir: &Path, run_id: &str, bpb: f64, perf: Option<&RunPerformance>| {
+            std::fs::create_dir_all(dir).expect("mkdir");
+            let run = json!({
+                "schema_version": 1,
+                "run_id": run_id,
+                "created_at": "2026-12-14T21:00:00Z",
+                "corpus": {
+                    "corpus_id": "qual",
+                    "version": "1.0.0",
+                    "documents_digest": "a".repeat(64),
+                    "split": "qualification",
+                    "documents": 1
+                },
+                "model": { "name": "raon-1-mini" },
+                "tokenizer": { "vocab_size": 32768 },
+                "engine": { "commit": "0bee7cb232" },
+                "hardware": { "host": { "arch": "x86_64" } },
+                "config": { "id": "eng-0", "family": "raon1" },
+                "numerical_policy": { "kv_format": "fp16" },
+                "scoring_policy": {
+                    "representation": "raw",
+                    "denominator": "full_document",
+                    "window_tokens": 8192,
+                    "carry_tokens": 1024,
+                    "top_n": 0,
+                    "include_prompt_logprobs": false,
+                    "split": "qualification",
+                    "concurrency": 1,
+                    "note": ""
+                }
+            });
+            std::fs::write(
+                dir.join(RUN_FILE),
+                serde_json::to_string_pretty(&run).unwrap(),
+            )
+            .unwrap();
+            let doc = DocumentMetrics::new(
+                "doc-1",
+                "code",
+                "qualification",
+                Some("en".to_string()),
+                100,
+                99,
+                400,
+                396,
+                bpb * 400.0,
+                None,
+                1,
+            )
+            .unwrap();
+            let summary = metrics::summarize(&[doc]).unwrap();
+            std::fs::write(
+                dir.join(SUMMARY_FILE),
+                serde_json::to_string_pretty(&summary).unwrap(),
+            )
+            .unwrap();
+            if let Some(p) = perf {
+                std::fs::write(
+                    dir.join(PERFORMANCE_FILE),
+                    serde_json::to_string_pretty(p).unwrap(),
+                )
+                .unwrap();
+            }
+        };
+
+        let gpu_fast = integrate_gpu_samples(
+            &[
+                GpuSample {
+                    elapsed_secs: 0.0,
+                    power_watts: 150.0,
+                    memory_used_bytes: 8 << 30,
+                },
+                GpuSample {
+                    elapsed_secs: 2.0,
+                    power_watts: 150.0,
+                    memory_used_bytes: 10 << 30,
+                },
+            ],
+            2_000,
+        );
+        let gpu_slow = integrate_gpu_samples(
+            &[
+                GpuSample {
+                    elapsed_secs: 0.0,
+                    power_watts: 250.0,
+                    memory_used_bytes: 12 << 30,
+                },
+                GpuSample {
+                    elapsed_secs: 4.0,
+                    power_watts: 250.0,
+                    memory_used_bytes: 14 << 30,
+                },
+            ],
+            2_000,
+        );
+
+        let fast_dir = root.join("fast");
+        let dominated_dir = root.join("dominated");
+        let no_perf_dir = root.join("no-perf");
+        let resumed_dir = root.join("resumed");
+
+        let fast_perf = RunPerformance {
+            schema_version: 1,
+            run_id: "r-fast".to_string(),
+            scored_tokens: 99,
+            wall_seconds: 2.0,
+            scored_tokens_per_second: Some(1_000.0),
+            request_latency: summarize_latencies_ms(&[200.0, 250.0]),
+            gpu_telemetry: gpu_fast,
+            resumed: false,
+        };
+        let dom_perf = RunPerformance {
+            schema_version: 1,
+            run_id: "r-dom".to_string(),
+            scored_tokens: 99,
+            wall_seconds: 4.0,
+            scored_tokens_per_second: Some(500.0),
+            request_latency: summarize_latencies_ms(&[400.0, 450.0]),
+            gpu_telemetry: gpu_slow,
+            resumed: false,
+        };
+        let resumed_perf = RunPerformance {
+            run_id: "r-resumed".to_string(),
+            scored_tokens_per_second: None,
+            resumed: true,
+            ..fast_perf.clone()
+        };
+
+        write_run_dir(&fast_dir, "r-fast", 0.62, Some(&fast_perf));
+        write_run_dir(&dominated_dir, "r-dom", 0.65, Some(&dom_perf));
+        write_run_dir(&no_perf_dir, "r-noperf", 0.50, None);
+        write_run_dir(&resumed_dir, "r-resumed", 0.55, Some(&resumed_perf));
+
+        let out = root.join("pareto.json");
+        pareto_command(&[
+            "--from-runs".to_string(),
+            fast_dir.display().to_string(),
+            dominated_dir.display().to_string(),
+            no_perf_dir.display().to_string(),
+            resumed_dir.display().to_string(),
+            "--out".to_string(),
+            out.display().to_string(),
+        ])
+        .expect("pareto --from-runs");
+        let report: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(report["frontier"], json!([0]));
+        assert_eq!(report["ineligible"], json!([2, 3]));
+        assert_eq!(report["points"][0]["tokens_per_second"], json!(1000.0));
+        assert_eq!(report["points"][0]["energy_joules_per_token"], json!(0.15));
+
+        // Mismatched performance.json run_id must fail closed.
+        let bad_dir = root.join("bad-perf");
+        let bad_perf = RunPerformance {
+            run_id: "r-wrong".to_string(),
+            ..fast_perf
+        };
+        write_run_dir(&bad_dir, "r-bad", 0.60, Some(&bad_perf));
+        let err = pareto_command(&[
+            "--from-runs".to_string(),
+            bad_dir.display().to_string(),
+            "--out".to_string(),
+            root.join("bad-pareto.json").display().to_string(),
+        ])
+        .expect_err("mismatched run_id in performance.json must fail closed");
+        assert!(err.contains("does not match run.json run_id"), "{err}");
 
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
