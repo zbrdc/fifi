@@ -2117,6 +2117,46 @@ impl Drop for TransferFlightGuard<'_> {
     }
 }
 
+/// Owned completion-bound RAII guard for asynchronous transfers tracked by [`SharedResourceCost`].
+///
+/// Stored directly inside asynchronous DMA ring slots so in-flight PCIe/NVMe telemetry spans
+/// actual hardware completion (`DeviceEvent` wait/query, drain, or `Drop`) rather than host
+/// submission/return.
+#[derive(Debug)]
+#[cfg_attr(
+    not(any(test, feature = "native-cuda")),
+    allow(
+        dead_code,
+        reason = "stored in CUDA asynchronous DMA ring slots for completion-bound flight tracking"
+    )
+)]
+pub(crate) struct OwnedTransferFlightGuard {
+    shared: Arc<SharedResourceCost>,
+    channel: TransferChannel,
+    observed_contention: ContentionState,
+}
+
+#[cfg_attr(
+    not(any(test, feature = "native-cuda")),
+    allow(
+        dead_code,
+        reason = "stored in CUDA asynchronous DMA ring slots for completion-bound flight tracking"
+    )
+)]
+impl OwnedTransferFlightGuard {
+    /// Live contention observed at the instant this transfer entered flight.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const fn observed_contention(&self) -> ContentionState {
+        self.observed_contention
+    }
+}
+
+impl Drop for OwnedTransferFlightGuard {
+    fn drop(&mut self) {
+        self.shared.end_transfer(self.channel);
+    }
+}
+
 /// Per-device shared handle unifying [`ResourceCostEstimator`] calibration with lock-free
 /// in-flight PCIe and NVMe contention counters across expert staging, KV disk spill, and
 /// Honeycomb session park/restore.
@@ -2233,11 +2273,7 @@ impl SharedResourceCost {
         target.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    /// Marks the start of a physical transfer on `channel`, returning a drop guard that clears
-    /// the in-flight counter unconditionally. When another transfer is already active on the
-    /// same physical transport domain (PCIe or NVMe), increments the corresponding contention
-    /// event counter and classifies the observed [`ContentionState`].
-    pub(crate) fn begin_transfer(&self, channel: TransferChannel) -> TransferFlightGuard<'_> {
+    fn enter_transfer(&self, channel: TransferChannel) -> ContentionState {
         self.channel_counter(channel).fetch_add(1, Ordering::AcqRel);
         let domain_in_flight = if Self::is_nvme_channel(channel) {
             self.in_flight_nvme_read.load(Ordering::Acquire)
@@ -2254,7 +2290,7 @@ impl SharedResourceCost {
                 self.pcie_contention_events.fetch_add(1, Ordering::Relaxed);
             }
         }
-        let observed_contention = if Self::is_nvme_channel(channel) && self.is_storage_degraded() {
+        if Self::is_nvme_channel(channel) && self.is_storage_degraded() {
             ContentionState::Degraded
         } else if other_in_flight >= 2 {
             ContentionState::Contended
@@ -2262,9 +2298,38 @@ impl SharedResourceCost {
             ContentionState::Moderate
         } else {
             ContentionState::Idle
-        };
+        }
+    }
+
+    /// Marks the start of a physical transfer on `channel`, returning a drop guard that clears
+    /// the in-flight counter unconditionally. When another transfer is already active on the
+    /// same physical transport domain (PCIe or NVMe), increments the corresponding contention
+    /// event counter and classifies the observed [`ContentionState`].
+    pub(crate) fn begin_transfer(&self, channel: TransferChannel) -> TransferFlightGuard<'_> {
+        let observed_contention = self.enter_transfer(channel);
         TransferFlightGuard {
             shared: self,
+            channel,
+            observed_contention,
+        }
+    }
+
+    /// Owned variant of [`Self::begin_transfer`] for asynchronous DMA slots whose hardware
+    /// completion outlives the host enqueue call.
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        allow(
+            dead_code,
+            reason = "used by CUDA asynchronous DMA ring slots for completion-bound flight tracking"
+        )
+    )]
+    pub(crate) fn begin_transfer_owned(
+        self: &Arc<Self>,
+        channel: TransferChannel,
+    ) -> OwnedTransferFlightGuard {
+        let observed_contention = self.enter_transfer(channel);
+        OwnedTransferFlightGuard {
+            shared: Arc::clone(self),
             channel,
             observed_contention,
         }

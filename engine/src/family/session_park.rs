@@ -11654,9 +11654,20 @@ impl SessionParkStore {
                 break Err(e);
             }
 
+            let shared_cost = self.cost_shadow.shared_cost_arc();
+            let mut h2d_guard = None;
+
             let gdn_t0 = Instant::now();
-            if let Some((ring, record)) = state.delta_buffers_opt()
-                && let Err(e) = staging
+            if let Some((ring, record)) = state.delta_buffers_opt() {
+                // GDN state is uploaded asynchronously BEFORE Wave 0 NVMe read so DMA overlaps
+                // with disk I/O; arm the shared H2D guard before the first actual H2D submission
+                // so concurrent transfers observe live PCIe contention during Wave 0.
+                if !anchor.gdn.buffers[0].is_empty() || !anchor.gdn.buffers[1].is_empty() {
+                    h2d_guard = shared_cost
+                        .as_deref()
+                        .map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
+                }
+                if let Err(e) = staging
                     .write_device_chunked_async(ctx, stream, ring, 0, &anchor.gdn.buffers[0])
                     .and_then(|()| {
                         staging.write_device_chunked_async(
@@ -11667,10 +11678,12 @@ impl SessionParkStore {
                             &anchor.gdn.buffers[1],
                         )
                     })
-            {
-                let _ = staging.drain_all(stream);
-                let _ = state.reset(stream);
-                break Err(e);
+                {
+                    let _ = staging.drain_all(stream);
+                    drop(h2d_guard);
+                    let _ = state.reset(stream);
+                    break Err(e);
+                }
             }
             let gdn_h2d_ns = u64::try_from(gdn_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
@@ -11694,9 +11707,6 @@ impl SessionParkStore {
                 .as_ref()
                 .is_some_and(|n| n.direct_io_report().active);
             let mut promo = SharedPromotionStager::new(direct_active, &self.ram);
-
-            let shared_cost = self.cost_shadow.shared_cost_arc();
-            let mut h2d_guard = None;
 
             if !waves.is_empty() {
                 let wave_loop_t0 = Instant::now();
@@ -12197,6 +12207,11 @@ impl SessionParkStore {
             )?;
         }
 
+        let shared_cost = self.cost_shadow.shared_cost_arc();
+        let sync_h2d_guard = shared_cost
+            .as_deref()
+            .map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
+
         let gdn_t0 = Instant::now();
         if let Some((ring, record)) = state.delta_buffers_opt() {
             ring.write_at(stream, 0, &anchor.gdn.buffers[0])?;
@@ -12205,10 +12220,6 @@ impl SessionParkStore {
         let gdn_h2d_ns = u64::try_from(gdn_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
         let kv_t0 = Instant::now();
-        let shared_cost = self.cost_shadow.shared_cost_arc();
-        let sync_h2d_guard = shared_cost
-            .as_deref()
-            .map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
         let mut timings: Vec<(BlockTier, u64, u64)> = Vec::with_capacity(loaded.len());
         let mut blocks_restored = 0u64;
         for (chunk_idx, (tier, bytes, ns)) in loaded.iter().enumerate() {
@@ -23920,6 +23931,8 @@ mod tests {
             dir_m.io_ns as f64 / 1e6,
             dir_m.verify_ns as f64 / 1e6,
         );
+    }
+
     #[cfg(feature = "native-cuda")]
     #[test]
     fn restore_loop_step_anchor_guard_boundary_on_cuda() {
@@ -24652,5 +24665,182 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn restore_loop_step_anchor_gdn_guard_boundary_on_cuda() {
+        use crate::family::step::layout::{KV_INT8_G32, StepStateLayout};
+        use crate::family::step::scratch::OnDevice;
+        use crate::kernels::cuda::device_present;
+        use std::sync::atomic::AtomicUsize;
+
+        let test_name =
+            "family::session_park::tests::restore_loop_step_anchor_gdn_guard_boundary_on_cuda";
+        if !device_present(test_name) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda");
+        let stream = ctx.stream().expect("stream");
+        let rows = 512usize;
+        let hkv = 2usize;
+        let hd = 256usize;
+        let attend_slots = 2usize;
+        // GDN-capable layout with real delta ring + record buffers so restore enqueues async GDN
+        // H2D uploads BEFORE Wave 0 NVMe read.
+        let state_layout = StepStateLayout::builder(rows)
+            .recurrent(2, 128, 256)
+            .attention_uniform(
+                attend_slots,
+                KV_INT8_G32,
+                KvRowShape {
+                    heads_kv: hkv as u64,
+                    head_dim: hd as u64,
+                },
+                None,
+            )
+            .finalize()
+            .expect("layout");
+        let spec = StepPlanSpec::from_parts(
+            "session_park_gdn_guard_boundary",
+            [2, 128, 256, attend_slots],
+            [8, hkv, hd],
+            true,
+            (64, [16, 16, 16, 16], 10_000.0, 1.0, 4096),
+        );
+        let spill_dir = tempfile::tempdir().expect("tempdir");
+        let blk_bytes = hkv * 128 * (hd + 16) * 2;
+        let cfg = SessionParkConfig {
+            session_park: true,
+            park_mode: Some(SessionParkMode::Auto),
+            semantic_anchors: true,
+            max_entries: 8,
+            gdn_budget_bytes: 16 * 1024 * 1024,
+            // Force NVMe spill so restore executes the pipelined NVMe wave thread.
+            park_budget_bytes: blk_bytes as u64 + 512,
+            nvme_dir: Some(spill_dir.path().join("spill")),
+            nvme_max_bytes: Some(16 * 1024 * 1024),
+            ..SessionParkConfig::default()
+        };
+        let mut store =
+            SessionParkStore::from_loop_step_config(&ctx, &spec, true, cfg).expect("store");
+        let shared = SharedResourceCost::shared(
+            crate::family::mem::resource_cost::HardwareClass::DiscreteCuda,
+        );
+        store.attach_shared_cost(Arc::clone(&shared));
+
+        let cancel = AtomicBool::new(false);
+        let mut rw = PingPongStaging::new(&ctx, 64 * 1024).expect("rw");
+        let state = State::from_layout(&OnDevice(&ctx), &state_layout).expect("state");
+        assert!(
+            state.delta_buffers_opt().is_some(),
+            "test must exercise a GDN-capable state with delta ring + record buffers"
+        );
+        let plane = state.key_buffer(0).expect("k").bytes();
+        let fed = 260usize;
+        for slot in 0..attend_slots {
+            let kb = vec![(slot as u8) + 1; plane];
+            let vb = vec![(slot as u8) + 5; plane];
+            rw.write_device_chunked(&ctx, &stream, state.key_buffer(slot).unwrap(), 0, &kb)
+                .unwrap();
+            rw.write_device_chunked(
+                &ctx,
+                &stream,
+                state.value_buffer(slot).unwrap().unwrap(),
+                0,
+                &vb,
+            )
+            .unwrap();
+        }
+        let (ring_buf, rec_buf) = state.delta_buffers_opt().unwrap();
+        let ring_bytes = vec![0x3Cu8; ring_buf.bytes()];
+        let rec_bytes = vec![0x5Au8; rec_buf.bytes()];
+        rw.write_device_chunked(&ctx, &stream, ring_buf, 0, &ring_bytes)
+            .unwrap();
+        rw.write_device_chunked(&ctx, &stream, rec_buf, 0, &rec_bytes)
+            .unwrap();
+        stream.synchronize().unwrap();
+
+        let key: Vec<u32> = (1..=(fed as u32 + 1)).collect();
+        assert!(
+            store
+                .save_loop_step_anchor(&ctx, &stream, &state, &key, AnchorKind::PostDecode, &cancel)
+                .unwrap()
+        );
+        let other_key: Vec<u32> = (9000..=(9000 + fed as u32)).collect();
+        assert!(
+            store
+                .save_loop_step_anchor(
+                    &ctx,
+                    &stream,
+                    &state,
+                    &other_key,
+                    AnchorKind::PostDecode,
+                    &cancel
+                )
+                .unwrap()
+        );
+        assert!(
+            store.telemetry_arc().snapshot().parked_blocks_nvme > 0,
+            "GDN anchor blocks must spill to NVMe for wave-thread verification"
+        );
+
+        let wave0_gdn_obs = Arc::new(AtomicUsize::new(0));
+        let wave0_gdn_obs_cl = Arc::clone(&wave0_gdn_obs);
+        let shared_nvme = Arc::clone(&shared);
+        store.on_wave_nvme_read_for_test = Some(Arc::new(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let snap = shared_nvme.snapshot_telemetry();
+            assert!(
+                snap.in_flight_nvme_read >= 1,
+                "NVMe guard must be active inside Wave 0 read"
+            );
+            // Because GDN H2D was enqueued BEFORE Wave 0, `in_flight_pcie_h2d` MUST be 1 during
+            // Wave 0 NVMe read and a peer PCIe transfer MUST observe contention.
+            assert_eq!(
+                snap.in_flight_pcie_h2d, 1,
+                "GDN H2D guard must be active during overlapped Wave 0 NVMe read"
+            );
+            let before_pcie_c = snap.pcie_contention_events;
+            let _peer_h2d = shared_nvme.begin_transfer(TransferChannel::HostToDevicePcie);
+            assert_eq!(
+                shared_nvme.snapshot_telemetry().pcie_contention_events,
+                before_pcie_c + 1,
+                "peer H2D during overlapped GDN DMA + Wave 0 NVMe phase must report PCIe contention"
+            );
+            wave0_gdn_obs_cl.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let mut probe = key.clone();
+        probe.push(7777);
+        let cold_state = State::from_layout(&OnDevice(&ctx), &state_layout).expect("cold_state");
+        let n = store
+            .restore_loop_step_anchor(&ctx, &stream, &cold_state, &probe, probe.len() - 1)
+            .expect("GDN restore");
+        assert_eq!(n, key.len());
+        assert!(
+            wave0_gdn_obs.load(Ordering::SeqCst) >= 1,
+            "Wave 0 hook must observe overlapped GDN H2D guard"
+        );
+        let after_ok = shared.snapshot_telemetry();
+        assert_eq!(after_ok.in_flight_pcie_h2d, 0);
+        assert_eq!(after_ok.in_flight_nvme_read, 0);
+        assert!(after_ok.pcie_contention_events >= 1);
+
+        // Verify unwind during Wave 0 NVMe read (while GDN H2D guard is ALREADY held!) releases
+        // both the GDN H2D guard and the NVMe guard cleanly back to 0.
+        store.on_wave_nvme_read_for_test = Some(Arc::new(|| {
+            panic!("simulated wave-0 panic while GDN H2D guard is held");
+        }));
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ =
+                store.restore_loop_step_anchor(&ctx, &stream, &cold_state, &probe, probe.len() - 1);
+        }));
+        assert!(panic_res.is_err());
+        let after_unwind = shared.snapshot_telemetry();
+        assert_eq!(after_unwind.in_flight_pcie_h2d, 0);
+        assert_eq!(after_unwind.in_flight_nvme_read, 0);
+        crate::kernels::cuda::record_device_test_passed(test_name);
+    }
     }
 }

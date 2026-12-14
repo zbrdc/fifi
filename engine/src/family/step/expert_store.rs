@@ -46,7 +46,9 @@ use crate::family::mem::moe_evict::{
 };
 use crate::family::mem::moe_heat::{MoeHeatEpochTracker, MoeHeatGeometry};
 use crate::family::mem::residency_transition::WholeLayerPromotionOutcome;
-use crate::family::mem::resource_cost::{SharedResourceCost, TransferChannel};
+use crate::family::mem::resource_cost::{
+    OwnedTransferFlightGuard, SharedResourceCost, TransferChannel,
+};
 #[cfg(test)]
 use crate::family::mem::resource_ledger::PhysicalMemoryDomain;
 use crate::family::mem::resource_ledger::{
@@ -183,6 +185,43 @@ struct RingSlot {
     buf: PinnedBuf,
     event: DeviceEvent,
     pending: bool,
+    pcie_flight: Option<OwnedTransferFlightGuard>,
+}
+
+impl RingSlot {
+    fn wait_and_retire(&mut self) -> Result<(), EngError> {
+        if self.pending {
+            self.buf.wait(&self.event)?;
+            self.pending = false;
+        }
+        self.pcie_flight = None;
+        Ok(())
+    }
+
+    fn retire_if_complete(&mut self) -> Result<bool, EngError> {
+        if self.pending && self.event.query()? {
+            self.buf.wait(&self.event)?;
+            self.pending = false;
+            self.pcie_flight = None;
+            return Ok(true);
+        }
+        if !self.pending && self.pcie_flight.is_some() {
+            self.pcie_flight = None;
+        }
+        Ok(false)
+    }
+
+    fn drain_complete(&mut self, copy_stream: &DeviceStream) {
+        if self.pending && self.buf.complete(copy_stream).is_ok() {
+            self.pending = false;
+        }
+        self.pcie_flight = None;
+    }
+
+    fn arm_pcie_flight(&mut self, shared_cost: Option<&Arc<SharedResourceCost>>) {
+        self.pcie_flight =
+            shared_cost.map(|s| s.begin_transfer_owned(TransferChannel::HostToDevicePcie));
+    }
 }
 
 /// Deferred GPU-timed H2D sample polled non-blockingly via `done.query()` so `elapsed_ms_since`
@@ -235,17 +274,18 @@ fn ring_enqueue_from_host_slice(
     copy_stream: &DeviceStream,
     dst: DeviceRange<'_>,
     src_bytes: &[u8],
+    shared_cost: Option<&Arc<SharedResourceCost>>,
 ) -> Result<(), (bool, EngError)> {
     let slot_idx = *ring_cursor % ring.len();
     *ring_cursor = ring_cursor.wrapping_add(1);
     let slot = &mut ring[slot_idx];
-    if slot.pending {
-        slot.buf.wait(&slot.event).map_err(|e| (false, e))?;
-        slot.pending = false;
-    }
+    slot.wait_and_retire().map_err(|e| (false, e))?;
     slot.buf.write(0, src_bytes).map_err(|e| (false, e))?;
-    ctx.copy_from_pinned(copy_stream, &mut slot.buf, 0, dst)
-        .map_err(|e| (false, e))?;
+    slot.arm_pcie_flight(shared_cost);
+    if let Err(err) = ctx.copy_from_pinned(copy_stream, &mut slot.buf, 0, dst) {
+        slot.pcie_flight = None;
+        return Err((false, err));
+    }
     slot.pending = true;
     copy_stream.record(&slot.event).map_err(|e| (true, e))?;
     Ok(())
@@ -270,6 +310,7 @@ fn ring_enqueue_packed_expert(
     dsts: [DeviceRange<'_>; 3],
     slices: [&[u8]; 3],
     trailing_slot_row: Option<(DeviceRange<'_>, &[u8])>,
+    shared_cost: Option<&Arc<SharedResourceCost>>,
 ) -> Result<bool, (usize, EngError)> {
     let expert_total = slices[0].len() + slices[1].len() + slices[2].len();
     let slot_cap = ring.first().map_or(0, |s| s.buf.len());
@@ -277,11 +318,8 @@ fn ring_enqueue_packed_expert(
         let slot_idx = *ring_cursor % ring.len();
         *ring_cursor = ring_cursor.wrapping_add(1);
         let slot = &mut ring[slot_idx];
-        if slot.pending {
-            if let Err(err) = slot.buf.wait(&slot.event) {
-                return Err((0, err));
-            }
-            slot.pending = false;
+        if let Err(err) = slot.wait_and_retire() {
+            return Err((0, err));
         }
         let off0 = 0usize;
         let off1 = slices[0].len();
@@ -315,6 +353,7 @@ fn ring_enqueue_packed_expert(
         });
         let [d0, d1, d2] = dsts;
         let mut started = 0usize;
+        slot.arm_pcie_flight(shared_cost);
         for (dst, off) in [(d0, off0), (d1, off1), (d2, off2)] {
             #[cfg(test)]
             if fail_after == Some(started) {
@@ -323,6 +362,8 @@ fn ring_enqueue_packed_expert(
                     copy_stream
                         .record(&slot.event)
                         .map_err(|err| (started, err))?;
+                } else {
+                    slot.pcie_flight = None;
                 }
                 return Err((
                     started,
@@ -333,6 +374,8 @@ fn ring_enqueue_packed_expert(
                 if started > 0 {
                     slot.pending = true;
                     let _ = copy_stream.record(&slot.event);
+                } else {
+                    slot.pcie_flight = None;
                 }
                 return Err((started, err));
             }
@@ -367,9 +410,15 @@ fn ring_enqueue_packed_expert(
         .into_iter()
         .enumerate()
     {
-        if let Err((enqueued, err)) =
-            ring_enqueue_from_host_slice(ring, ring_cursor, ctx, copy_stream, dst, bytes)
-        {
+        if let Err((enqueued, err)) = ring_enqueue_from_host_slice(
+            ring,
+            ring_cursor,
+            ctx,
+            copy_stream,
+            dst,
+            bytes,
+            shared_cost,
+        ) {
             return Err((started + usize::from(enqueued), err));
         }
     }
@@ -435,6 +484,7 @@ impl ColdStageBank {
                 buf: ctx.pinned_buf(slot_bytes)?,
                 event: ctx.host_sync_event()?,
                 pending: false,
+                pcie_flight: None,
             });
         }
         Ok(Self {
@@ -457,8 +507,12 @@ impl ColdStageBank {
             .sum()
     }
 
-    /// Non-blockingly harvests any completed deferred PCIe timing samples on both banks.
+    /// Non-blockingly harvests any completed deferred PCIe timing samples on both banks and
+    /// retires completed DMA ring-slot flight guards.
     fn harvest_completed_timings(&mut self) -> Result<Vec<(u64, u64)>, EngError> {
+        for slot in &mut self.ring {
+            let _ = slot.retire_if_complete()?;
+        }
         let mut out = Vec::new();
         for c in &mut self.calib {
             if let Some(sample) = c.try_harvest()? {
@@ -473,9 +527,7 @@ impl ColdStageBank {
     fn drain(&mut self, copy_stream: &DeviceStream) -> Vec<(u64, u64)> {
         let sync_ok = copy_stream.synchronize().is_ok();
         for slot in &mut self.ring {
-            if slot.pending && slot.buf.complete(copy_stream).is_ok() {
-                slot.pending = false;
-            }
+            slot.drain_complete(copy_stream);
         }
         let mut harvested = Vec::new();
         for c in &mut self.calib {
@@ -497,6 +549,7 @@ impl ColdStageBank {
         copy_stream: &DeviceStream,
         dst: DeviceRange<'_>,
         src_bytes: &[u8],
+        shared_cost: Option<&Arc<SharedResourceCost>>,
     ) -> Result<(), EngError> {
         ring_enqueue_from_host_slice(
             &mut self.ring,
@@ -505,6 +558,7 @@ impl ColdStageBank {
             copy_stream,
             dst,
             src_bytes,
+            shared_cost,
         )
         .map_err(|(_, err)| err)
     }
@@ -516,6 +570,7 @@ impl ColdStageBank {
         dsts: [DeviceRange<'_>; 3],
         slices: [&[u8]; 3],
         trailing_slot_row: Option<(DeviceRange<'_>, &[u8])>,
+        shared_cost: Option<&Arc<SharedResourceCost>>,
     ) -> Result<bool, (usize, EngError)> {
         ring_enqueue_packed_expert(
             &mut self.ring,
@@ -525,6 +580,7 @@ impl ColdStageBank {
             dsts,
             slices,
             trailing_slot_row,
+            shared_cost,
         )
     }
 
@@ -546,7 +602,7 @@ impl ColdStageBank {
         stacks: &[usize],
         gguf: &GgufWeights,
         region: Option<&Arc<dyn MappedRegion>>,
-        shared_cost: Option<&SharedResourceCost>,
+        shared_cost: Option<&Arc<SharedResourceCost>>,
         sync_drain: bool,
     ) -> Result<StagedBatch, EngError> {
         if experts.is_empty() || stacks.is_empty() {
@@ -593,10 +649,7 @@ impl ColdStageBank {
                     let slot_idx = self.ring_cursor % self.ring.len();
                     self.ring_cursor = self.ring_cursor.wrapping_add(1);
                     let slot = &mut self.ring[slot_idx];
-                    if slot.pending {
-                        slot.buf.wait(&slot.event)?;
-                        slot.pending = false;
-                    }
+                    slot.wait_and_retire()?;
                     let host_read_started = Instant::now();
                     let batch_bytes = batch.len() * slice_bytes;
                     {
@@ -647,10 +700,12 @@ impl ColdStageBank {
                         copy_stream.record_timing(&self.calib[bank_idx].t_start)?;
                         started_timing = true;
                     }
-                    {
-                        let _pcie_guard = shared_cost
-                            .map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
-                        ctx.copy_from_pinned(copy_stream, &mut slot.buf, 0, dst)?;
+                    // Keep the H2D flight guard owned inside the ring slot until hardware DMA
+                    // completion (`wait_and_retire`, `retire_if_complete`, `drain`, or `Drop`).
+                    slot.arm_pcie_flight(shared_cost);
+                    if let Err(err) = ctx.copy_from_pinned(copy_stream, &mut slot.buf, 0, dst) {
+                        slot.pcie_flight = None;
+                        return Err(err);
                     }
                     slot.pending = true;
                     copy_stream.record(&slot.event)?;
@@ -664,13 +719,8 @@ impl ColdStageBank {
                 self.calib[bank_idx].active = true;
             }
             if sync_drain {
-                let _pcie_guard =
-                    shared_cost.map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
                 for slot in &mut self.ring {
-                    if slot.pending {
-                        slot.buf.wait(&slot.event)?;
-                        slot.pending = false;
-                    }
+                    slot.wait_and_retire()?;
                 }
                 if started_timing {
                     self.calib[bank_idx].done.synchronize()?;
@@ -3658,13 +3708,12 @@ impl CompactedExpertStore {
         stream.record(readers_done)?;
         copy_stream.wait(readers_done)?;
 
-        // Publish live PCIe H2D in-flight telemetry across the async enqueue, ring-slot
-        // backpressure waits, and any error-path drain while preserving the zero-host-sync
-        // contract on the happy path.
+        // Non-blockingly retire any completed prior async DMA flights before enqueuing new
+        // swaps. Live PCIe H2D flight guards stay owned inside each `RingSlot` until hardware
+        // completion (`wait_and_retire`, `retire_if_complete`, `drain`, or `Drop`) while
+        // preserving the zero-host-sync contract on the happy path.
+        self.harvest_completed_timings();
         let shared_cost = self.shared_cost_arc();
-        let _pcie_guard = shared_cost
-            .as_deref()
-            .map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
 
         let mut swap_calib_guard = self.swap_calib.borrow_mut();
         let swap_calib = swap_calib_guard.as_mut().expect("created above");
@@ -3877,7 +3926,7 @@ impl CompactedExpertStore {
                     .ok()
                     .map(|r_dst| (r_dst, rb))
             });
-            let enqueue_res = stage.enqueue_packed_expert(ctx, copy_stream, dsts, slices, trailing);
+            let enqueue_res = stage.enqueue_packed_expert(ctx, copy_stream, dsts, slices, trailing, shared_cost.as_ref());
             let enqueue_res = Self::finish_triple_vmm_leases(
                 ctx,
                 copy_stream,
@@ -3998,7 +4047,7 @@ impl CompactedExpertStore {
                 slot_row_dev.write_at(copy_stream, 0, &row_bytes)
             } else if row_bytes.len() <= stage.ring_slot_bytes() {
                 slot_row_dev.range(0, row_bytes.len()).and_then(|dst| {
-                    stage.enqueue_from_host_slice(ctx, copy_stream, dst, &row_bytes)
+                    stage.enqueue_from_host_slice(ctx, copy_stream, dst, &row_bytes, shared_cost.as_ref())
                 })
             } else {
                 slot_row_dev.write_at(copy_stream, 0, &row_bytes)
@@ -6909,7 +6958,7 @@ impl CompactedExpertStore {
                     &[0, 1, 2],
                     &self.gguf,
                     self.region.as_ref(),
-                    shared_cost.as_deref(),
+                    shared_cost.as_ref(),
                     false,
                 )?;
                 record_reload(staged);
@@ -6936,7 +6985,7 @@ impl CompactedExpertStore {
                         &[0, 1, 2],
                         &self.gguf,
                         self.region.as_ref(),
-                        shared_cost.as_deref(),
+                        shared_cost.as_ref(),
                         true,
                     )?;
                     record_reload(staged);
@@ -7098,7 +7147,7 @@ impl CompactedExpertStore {
                             &[0, 1, 2],
                             &self.gguf,
                             self.region.as_ref(),
-                            shared_cost.as_deref(),
+                            shared_cost.as_ref(),
                             false,
                         )?;
                         record_reload(staged);
@@ -7324,7 +7373,7 @@ impl CompactedExpertStore {
                     phase1_stacks,
                     &self.gguf,
                     self.region.as_ref(),
-                    shared_cost.as_deref(),
+                    shared_cost.as_ref(),
                     false,
                 )?;
                 record_reload(staged);
@@ -7351,7 +7400,7 @@ impl CompactedExpertStore {
                         phase1_stacks,
                         &self.gguf,
                         self.region.as_ref(),
-                        shared_cost.as_deref(),
+                        shared_cost.as_ref(),
                         true,
                     )?;
                     record_reload(staged);
@@ -7377,7 +7426,7 @@ impl CompactedExpertStore {
                             phase1_stacks,
                             &self.gguf,
                             self.region.as_ref(),
-                            shared_cost.as_deref(),
+                            shared_cost.as_ref(),
                             false,
                         )?;
                         record_reload(staged);
@@ -7471,7 +7520,7 @@ impl CompactedExpertStore {
                         &[2],
                         &self.gguf,
                         self.region.as_ref(),
-                        shared_cost.as_deref(),
+                        shared_cost.as_ref(),
                         false,
                     )?;
                     record_reload(staged);
@@ -7497,7 +7546,7 @@ impl CompactedExpertStore {
                             &[2],
                             &self.gguf,
                             self.region.as_ref(),
-                            shared_cost.as_deref(),
+                            shared_cost.as_ref(),
                             true,
                         )?;
                         record_reload(staged);
@@ -7524,7 +7573,7 @@ impl CompactedExpertStore {
                                 &[2],
                                 &self.gguf,
                                 self.region.as_ref(),
-                                shared_cost.as_deref(),
+                                shared_cost.as_ref(),
                                 false,
                             )?;
                             record_reload(staged);
@@ -14604,6 +14653,32 @@ mod tests {
                 "async maybe_rebalance_in_place must hold PCIe H2D guard during copy_stream enqueue"
             );
         }
+        // Completion-bound lifetime check for async `maybe_rebalance_in_place`: right after return
+        // (with zero host sync on the happy path), the `RingSlot`-owned H2D flight guard MUST
+        // still be active so concurrent restores observe contention until retirement/drain.
+        {
+            let post_return = shared.snapshot_telemetry();
+            assert!(
+                post_return.in_flight_pcie_h2d >= 1,
+                "async maybe_rebalance_in_place flight guard must persist after return until completion/retire (got {})",
+                post_return.in_flight_pcie_h2d
+            );
+            let before_c = post_return.pcie_contention_events;
+            let _peer_restore = shared.begin_transfer(TransferChannel::HostToDevicePcie);
+            assert!(
+                shared.snapshot_telemetry().pcie_contention_events > before_c,
+                "peer transfer started after async rebalance return must observe live PCIe contention"
+            );
+        }
+        if let Some(cs) = store.copy_stream.borrow().as_ref() {
+            cs.synchronize().expect("sync copy_stream");
+        }
+        store.harvest_completed_timings();
+        assert_eq!(
+            shared.snapshot_telemetry().in_flight_pcie_h2d,
+            0,
+            "non-blocking retirement after copy_stream completion must clear async rebalance flights"
+        );
 
         // 4b. Sync fallback `maybe_rebalance_in_place` (`async_cold_staging=false`).
         store.async_cold_staging = false;
@@ -14635,6 +14710,135 @@ mod tests {
             assert!(
                 after.pcie_contention_events > before.pcie_contention_events,
                 "sync maybe_rebalance_in_place must hold PCIe H2D guard during sync H2D copies"
+            );
+        }
+
+        // 5. Direct completion-bound lifetime verification for `ColdStageBank::stage_into(..., false)`
+        //    (default async cold-stage refill) including drain and drop/unwind cleanup.
+        let copy_stream = ctx.stream().expect("copy_stream");
+        {
+            let mut cold = ColdStageBank::new(&ctx, store.layers[0].geometry, 4, &store.layers[0])
+                .expect("cold stage bank");
+            let staged = cold
+                .stage_into(
+                    &ctx,
+                    &copy_stream,
+                    0,
+                    &store.layers[0],
+                    &[0, 1],
+                    &[0, 1, 2],
+                    &store.gguf,
+                    store.region.as_ref(),
+                    Some(&shared),
+                    false,
+                )
+                .expect("async cold stage_into");
+            assert!(staged.bytes > 0);
+            let after_enqueue = shared.snapshot_telemetry();
+            assert!(
+                after_enqueue.in_flight_pcie_h2d >= 1,
+                "ColdStageBank async stage_into must keep in_flight_pcie_h2d > 0 after return"
+            );
+            let before_c = after_enqueue.pcie_contention_events;
+            let _peer = shared.begin_transfer(TransferChannel::HostToDevicePcie);
+            assert!(
+                shared.snapshot_telemetry().pcie_contention_events > before_c,
+                "peer transfer after ColdStageBank async return must observe PCIe contention"
+            );
+            drop(_peer);
+            let _ = cold.drain(&copy_stream);
+            assert_eq!(
+                shared.snapshot_telemetry().in_flight_pcie_h2d,
+                0,
+                "ColdStageBank::drain must release all completion-bound flights"
+            );
+
+            // Drop/unwind without drain releases pending RingSlot guards with zero leak.
+            let _ = cold
+                .stage_into(
+                    &ctx,
+                    &copy_stream,
+                    1,
+                    &store.layers[0],
+                    &[2, 3],
+                    &[0, 1, 2],
+                    &store.gguf,
+                    store.region.as_ref(),
+                    Some(&shared),
+                    false,
+                )
+                .expect("second async cold stage_into");
+            assert!(shared.snapshot_telemetry().in_flight_pcie_h2d >= 1);
+            copy_stream.synchronize().expect("sync before drop");
+            drop(cold);
+            assert_eq!(
+                shared.snapshot_telemetry().in_flight_pcie_h2d,
+                0,
+                "dropping ColdStageBank must release all pending flight guards"
+            );
+        }
+
+        // 6. Direct completion-bound lifetime verification for `RawStagePool::stage_into(..., false)`
+        //    including drain and drop/unwind cleanup.
+        {
+            let raw_plan = store.build_raw_stage_pool_plan().expect("raw stage plan");
+            let mut raw = RawStagePool::new(&ctx, &copy_stream, raw_plan).expect("raw stage pool");
+            let staged = raw
+                .stage_into(
+                    &ctx,
+                    &copy_stream,
+                    0,
+                    &store.layers[0],
+                    &[0, 1],
+                    &[0, 1, 2],
+                    &store.gguf,
+                    store.region.as_ref(),
+                    Some(&shared),
+                    false,
+                )
+                .expect("async raw stage_into");
+            assert!(staged.bytes > 0);
+            let after_enqueue = shared.snapshot_telemetry();
+            assert!(
+                after_enqueue.in_flight_pcie_h2d >= 1,
+                "RawStagePool async stage_into must keep in_flight_pcie_h2d > 0 after return"
+            );
+            let before_c = after_enqueue.pcie_contention_events;
+            let _peer = shared.begin_transfer(TransferChannel::HostToDevicePcie);
+            assert!(
+                shared.snapshot_telemetry().pcie_contention_events > before_c,
+                "peer transfer after RawStagePool async return must observe PCIe contention"
+            );
+            drop(_peer);
+            let _ = raw.drain(&copy_stream);
+            assert_eq!(
+                shared.snapshot_telemetry().in_flight_pcie_h2d,
+                0,
+                "RawStagePool::drain must release all completion-bound flights"
+            );
+
+            // Drop/unwind without drain releases pending RingSlot guards with zero leak.
+            let _ = raw
+                .stage_into(
+                    &ctx,
+                    &copy_stream,
+                    1,
+                    &store.layers[0],
+                    &[2, 3],
+                    &[0, 1, 2],
+                    &store.gguf,
+                    store.region.as_ref(),
+                    Some(&shared),
+                    false,
+                )
+                .expect("second async raw stage_into");
+            assert!(shared.snapshot_telemetry().in_flight_pcie_h2d >= 1);
+            copy_stream.synchronize().expect("sync before drop");
+            drop(raw);
+            assert_eq!(
+                shared.snapshot_telemetry().in_flight_pcie_h2d,
+                0,
+                "dropping RawStagePool must release all pending flight guards"
             );
         }
 

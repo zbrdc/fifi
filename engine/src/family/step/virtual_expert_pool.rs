@@ -189,6 +189,7 @@ impl RawStagePool {
                 buf: ctx.pinned_buf(plan.pinned_ring_slot_bytes)?,
                 event: ctx.host_sync_event()?,
                 pending: false,
+                pcie_flight: None,
             });
         }
         Ok(Self {
@@ -228,6 +229,9 @@ impl RawStagePool {
     }
 
     pub(super) fn harvest_completed_timings(&mut self) -> Result<Vec<(u64, u64)>, EngError> {
+        for slot in &mut self.ring {
+            let _ = slot.retire_if_complete()?;
+        }
         let mut out = Vec::new();
         for c in &mut self.calib {
             if let Some(sample) = c.try_harvest()? {
@@ -240,9 +244,7 @@ impl RawStagePool {
     pub(super) fn drain(&mut self, copy_stream: &DeviceStream) -> Vec<(u64, u64)> {
         let sync_ok = copy_stream.synchronize().is_ok();
         for slot in &mut self.ring {
-            if slot.pending && slot.buf.complete(copy_stream).is_ok() {
-                slot.pending = false;
-            }
+            slot.drain_complete(copy_stream);
         }
         let mut harvested = Vec::new();
         for c in &mut self.calib {
@@ -266,7 +268,7 @@ impl RawStagePool {
         which: usize,
         gguf: &GgufWeights,
         region: Option<&Arc<dyn MappedRegion>>,
-        shared_cost: Option<&SharedResourceCost>,
+        shared_cost: Option<&Arc<SharedResourceCost>>,
         record_calib: bool,
         started_timing: &mut bool,
         scratch_read: &mut Vec<u8>,
@@ -280,10 +282,7 @@ impl RawStagePool {
             let slot_idx = self.ring_cursor % self.ring.len();
             self.ring_cursor = self.ring_cursor.wrapping_add(1);
             let slot = &mut self.ring[slot_idx];
-            if slot.pending {
-                slot.buf.wait(&slot.event)?;
-                slot.pending = false;
-            }
+            slot.wait_and_retire()?;
             let read_started = Instant::now();
             {
                 let _nvme_guard = shared_cost.map(|s| s.begin_transfer(TransferChannel::NvmeRead));
@@ -306,10 +305,11 @@ impl RawStagePool {
                 copy_stream.record_timing(&self.calib[bank_idx].t_start)?;
                 *started_timing = true;
             }
-            {
-                let _pcie_guard =
-                    shared_cost.map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
-                ctx.copy_from_pinned(copy_stream, &mut slot.buf, 0, dst)?;
+            // Keep the H2D flight guard owned inside the ring slot until hardware DMA completion.
+            slot.arm_pcie_flight(shared_cost);
+            if let Err(err) = ctx.copy_from_pinned(copy_stream, &mut slot.buf, 0, dst) {
+                slot.pcie_flight = None;
+                return Err(err);
             }
             slot.pending = true;
             copy_stream.record(&slot.event)?;
@@ -329,6 +329,7 @@ impl RawStagePool {
         copy_stream: &DeviceStream,
         dst: DeviceRange<'_>,
         src_bytes: &[u8],
+        shared_cost: Option<&Arc<SharedResourceCost>>,
     ) -> Result<(), EngError> {
         super::ring_enqueue_from_host_slice(
             &mut self.ring,
@@ -337,6 +338,7 @@ impl RawStagePool {
             copy_stream,
             dst,
             src_bytes,
+            shared_cost,
         )
         .map_err(|(_, err)| err)
     }
@@ -348,6 +350,7 @@ impl RawStagePool {
         dsts: [DeviceRange<'_>; 3],
         slices: [&[u8]; 3],
         trailing_slot_row: Option<(DeviceRange<'_>, &[u8])>,
+        shared_cost: Option<&Arc<SharedResourceCost>>,
     ) -> Result<bool, (usize, EngError)> {
         super::ring_enqueue_packed_expert(
             &mut self.ring,
@@ -357,6 +360,7 @@ impl RawStagePool {
             dsts,
             slices,
             trailing_slot_row,
+            shared_cost,
         )
     }
 
@@ -372,7 +376,7 @@ impl RawStagePool {
         stacks: &[usize],
         gguf: &GgufWeights,
         region: Option<&Arc<dyn MappedRegion>>,
-        shared_cost: Option<&SharedResourceCost>,
+        shared_cost: Option<&Arc<SharedResourceCost>>,
         sync_drain: bool,
     ) -> Result<(u64, u64), EngError> {
         if self.bank_live[bank_idx] {
@@ -415,13 +419,8 @@ impl RawStagePool {
             self.calib[bank_idx].active = true;
         }
         if sync_drain {
-            let _pcie_guard =
-                shared_cost.map(|s| s.begin_transfer(TransferChannel::HostToDevicePcie));
             for slot in &mut self.ring {
-                if slot.pending {
-                    slot.buf.wait(&slot.event)?;
-                    slot.pending = false;
-                }
+                slot.wait_and_retire()?;
             }
             if started_timing {
                 self.calib[bank_idx].done.synchronize()?;
@@ -443,7 +442,7 @@ impl RawStagePool {
         stacks: &[usize],
         gguf: &GgufWeights,
         region: Option<&Arc<dyn MappedRegion>>,
-        shared_cost: Option<&SharedResourceCost>,
+        shared_cost: Option<&Arc<SharedResourceCost>>,
         sync_drain: bool,
     ) -> Result<StagedBatch, EngError> {
         if experts.is_empty() || stacks.is_empty() || bank_idx >= self.banks.len() {
@@ -584,10 +583,15 @@ impl<'a> StageBackend<'a> {
         copy_stream: &DeviceStream,
         dst: DeviceRange<'_>,
         src_bytes: &[u8],
+        shared_cost: Option<&Arc<SharedResourceCost>>,
     ) -> Result<(), EngError> {
         match self {
-            Self::Split(stage) => stage.enqueue_from_host_slice(ctx, copy_stream, dst, src_bytes),
-            Self::Raw(pool) => pool.enqueue_from_host_slice(ctx, copy_stream, dst, src_bytes),
+            Self::Split(stage) => {
+                stage.enqueue_from_host_slice(ctx, copy_stream, dst, src_bytes, shared_cost)
+            }
+            Self::Raw(pool) => {
+                pool.enqueue_from_host_slice(ctx, copy_stream, dst, src_bytes, shared_cost)
+            }
         }
     }
 
@@ -598,14 +602,25 @@ impl<'a> StageBackend<'a> {
         dsts: [DeviceRange<'_>; 3],
         slices: [&[u8]; 3],
         trailing_slot_row: Option<(DeviceRange<'_>, &[u8])>,
+        shared_cost: Option<&Arc<SharedResourceCost>>,
     ) -> Result<bool, (usize, EngError)> {
         match self {
-            Self::Split(stage) => {
-                stage.enqueue_packed_expert(ctx, copy_stream, dsts, slices, trailing_slot_row)
-            }
-            Self::Raw(pool) => {
-                pool.enqueue_packed_expert(ctx, copy_stream, dsts, slices, trailing_slot_row)
-            }
+            Self::Split(stage) => stage.enqueue_packed_expert(
+                ctx,
+                copy_stream,
+                dsts,
+                slices,
+                trailing_slot_row,
+                shared_cost,
+            ),
+            Self::Raw(pool) => pool.enqueue_packed_expert(
+                ctx,
+                copy_stream,
+                dsts,
+                slices,
+                trailing_slot_row,
+                shared_cost,
+            ),
         }
     }
 
@@ -620,7 +635,7 @@ impl<'a> StageBackend<'a> {
         stacks: &[usize],
         gguf: &GgufWeights,
         region: Option<&Arc<dyn MappedRegion>>,
-        shared_cost: Option<&SharedResourceCost>,
+        shared_cost: Option<&Arc<SharedResourceCost>>,
         sync_drain: bool,
     ) -> Result<StagedBatch, EngError> {
         match self {

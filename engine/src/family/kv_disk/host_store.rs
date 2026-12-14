@@ -3890,6 +3890,23 @@ mod async_promote_tests {
             after_nvme.expected_latency_ms
         );
 
+        // Production HostStoreDisk::compute_adaptive_pump_budget consumes shared NVMe
+        // calibration and live cross-subsystem contention directly.
+        let mut family = FakeFamily::new(64 * 1024 * 1024);
+        family.host_avail = Some(16 << 30);
+        disk.ewma_write_bytes_per_ms = Some(2_000_000.0); // ~2 GB/s healthy baseline
+        let fast_budget = disk.compute_adaptive_pump_budget(&family, PumpPhase::Decode);
+        let _nvme_peer_a = shared.begin_transfer(TransferChannel::NvmeRead);
+        let _nvme_peer_b = shared.begin_transfer(TransferChannel::NvmeRead);
+        disk.ewma_write_bytes_per_ms = Some(80_000.0); // ~80 MB/s slow/contended NVMe
+        let slow_contended_budget = disk.compute_adaptive_pump_budget(&family, PumpPhase::Decode);
+        drop(_nvme_peer_b);
+        drop(_nvme_peer_a);
+        assert!(
+            slow_contended_budget < fast_budget,
+            "HostStoreDisk::compute_adaptive_pump_budget must reduce pump budget under slow/contended shared NVMe calibration: fast={fast_budget}, slow_contended={slow_contended_budget}"
+        );
+
         // Reverse direction: slow PCIe H2D sample from MoeEvictController changes shared H2D estimate.
         let pcie_bytes = 16u64 << 20;
         let (pcie_before_ms, _, _, _) = shared.estimate_transfer_ms(
