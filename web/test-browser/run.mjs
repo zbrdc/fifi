@@ -4757,12 +4757,13 @@ try {
   check("a send pressed in a chat whose deletion is waiting for a save starts no generation, and the chat is gone when the delete ends", deletingOk,
     deletingOk ? "" : JSON.stringify({ deleteClicked, sentDuringDelete, deleteEnded, nothingStarted }));
 
-  // A long reply is rendered block by block while it streams: a frame adds the newest block and
-  // re-renders the last one, and nothing else. The budget is counted in elements per animation
-  // frame, every element of every node added in the frame, so a reply whose elements were
-  // rebuilt in a frame would count every block already written; text rewritten in place is not
-  // counted. What each frame shows is read inside that frame, just before its paint. The full
-  // render the page does once the reply has ended is not part of this.
+  // A long reply is rendered block by block while it streams, and no frame adds more than a
+  // few elements: every element of every node added to the chat column since the account of
+  // the frame before is counted against the frame in which it is read, after that frame's
+  // animation callbacks and after layout, so a reply whose elements were rebuilt in a frame
+  // would count every block already written; text rewritten in place is not counted. What the
+  // frame shows is read at that moment, and compared with what the stream had been given by
+  // then. The full render the page does once the reply has ended is not part of this.
   await evaluate("window.__fakeChat = true; window.__chatStream = null; true");
   const longStreamsBefore = await evaluate("window.__chatGen");
   await sendMessage("A long reply.");
@@ -4776,7 +4777,7 @@ try {
     if (root === undefined || column === null) return false;
     // The whole column is observed, so that a reply whose root or text host were replaced
     // counts every element of the replacement.
-    const stats = { frames: 0, worst: 0, added: 0, pending: 0, running: true, replaced: false, samples: [], atPaint: 0, opened: 0, twice: 0 };
+    const stats = { frames: 0, worst: 0, added: 0, pending: 0, running: true, replaced: false, samples: [], fed: 0, carried: 0, atPaint: 0, opened: 0, twice: 0 };
     // The elements a node brings into the column, as its subtree stands when the record is
     // delivered: what the task that added it left for the frame to paint.
     const count = (node) => (node.nodeType === 1 ? 1 + node.querySelectorAll("*").length : 0);
@@ -4788,41 +4789,51 @@ try {
     };
     const observer = new MutationObserver(observe);
     observer.observe(column, { childList: true, subtree: true });
+    // What the stream has been given, counted as the page's stream receives it, so that a
+    // frame can be compared with what had been streamed when it was read.
+    const stream = window.__chatStream;
+    const enqueue = stream.enqueue.bind(stream);
+    const decoder = new TextDecoder();
+    stream.enqueue = (piece) => {
+      stats.fed += (typeof piece === "string" ? piece : decoder.decode(piece)).split(${JSON.stringify(sentence)}).length - 1;
+      return enqueue(piece);
+    };
     let last = null;
     let frame = null;
-    // A frame's account is taken inside that frame, as late as the page can be read before the
-    // paint: in a resize observer of this watch, which is called after the frame's animation
-    // callbacks and after layout, and which has been given a size to react to in every frame.
-    // (It is called after the page's own observers, which were created first.) An account is
-    // also taken after each animation callback of the page, so that a frame whose observer was
-    // not called is still accounted for; the run is unsettled if there is such a frame.
-    // Additions are summed per frame, however many deliveries they took, and the
-    // frame's text is recorded when it differs from the frame before: how many whole blocks it
-    // is, and whether it is exactly those blocks' text.
-    const closeFrame = () => {
-      if (frame === null) return;
-      if (stats.pending > 0) {
-        stats.frames += 1;
-        stats.added += stats.pending;
-        stats.worst = Math.max(stats.worst, stats.pending);
-        stats.pending = 0;
+    // A frame's account is everything added to the column since the account of the frame
+    // before it was taken: from the first animation callback of the frame, whatever ran before
+    // it, up to the reading of the frame after its animation callbacks and after layout, in a
+    // resize observer of this watch that has been given a size to react to in every frame.
+    // (It is called after the page's own observers, which were created first.) What is added
+    // after that reading and before the next frame's first animation callback is counted
+    // apart: the frame it was painted in is not known, so a run with any of it does not make
+    // the claim.
+    const settle = (f) => {
+      const fresh = f.added - f.settled;
+      if (fresh <= 0) return;
+      if (f.settled === 0) stats.frames += 1;
+      stats.added += fresh;
+      stats.worst = Math.max(stats.worst, f.added);
+      f.settled = f.added;
+    };
+    const begin = (ts) => {
+      if (frame !== null && frame.ts === ts) return;
+      if (frame !== null) {
+        settle(frame);
+        if (frame.read) stats.carried += stats.pending;
       }
-      if (frame.text !== last) {
-        const blocks = frame.text.length / ${JSON.stringify(sentence)}.length;
-        stats.samples.push({ blocks, exact: Number.isInteger(blocks) && frame.text === ${JSON.stringify(sentence)}.repeat(blocks) });
-        last = frame.text;
-      }
-      frame = null;
+      frame = { ts, added: stats.pending, settled: 0, text: "", read: false };
+      stats.pending = 0;
     };
     const capture = (ts) => {
-      if (frame !== null && frame.ts !== ts) closeFrame();
+      if (frame === null || frame.ts !== ts) begin(ts);
       observe(observer.takeRecords());
-      if (frame === null) frame = { ts, text: "" };
-      const host = ${liveHost};
-      frame.text = host === null ? "" : host.textContent;
+      frame.added += stats.pending;
+      stats.pending = 0;
     };
     const original = window.requestAnimationFrame;
     window.requestAnimationFrame = (callback) => original((ts) => {
+      if (stats.running) begin(ts);
       callback(ts);
       queueMicrotask(() => { if (stats.running) capture(ts); });
     });
@@ -4844,31 +4855,50 @@ try {
     };
     const atPaint = typeof ResizeObserver === "function"
       ? new ResizeObserver(() => {
-          if (!stats.running) return;
+          if (!stats.running || frame === null || frame.ts !== frameTs) return;
           const seen = openedFrames.get(frameTs);
           if (seen !== undefined) openedFrames.set(frameTs, seen + 1);
           capture(frameTs);
+          if (frame.read) return;
+          // The reading of the frame: what it shows, and its account, as they stand after
+          // layout and before the paint.
+          frame.read = true;
+          const host = ${liveHost};
+          frame.text = host === null ? "" : host.textContent;
+          settle(frame);
+          if (frame.text !== last) {
+            const blocks = frame.text.length / ${JSON.stringify(sentence)}.length;
+            stats.samples.push({ blocks, exact: Number.isInteger(blocks) && frame.text === ${JSON.stringify(sentence)}.repeat(blocks), fed: stats.fed });
+            last = frame.text;
+          }
         })
       : null;
     if (atPaint !== null) atPaint.observe(probe);
     const tick = (ts) => {
       if (!stats.running) return;
       original(tick);
+      begin(ts);
       open(ts);
       capture(ts);
     };
     original(tick);
     window.__frameNodes = stats;
-    // The frame in progress, and the records not yet delivered, are accounted for before the
-    // observer stops, so nothing added after the last account is left out of the budget.
+    // What was added after the last reading is counted apart, like what is added between a
+    // reading and the next frame's first animation callback; the frame in progress is settled.
     window.__frameWatch = () => {
       stats.running = false;
       stats.opened = openedFrames.size;
       stats.atPaint = [...openedFrames.values()].filter((seen) => seen > 0).length;
       stats.twice = [...openedFrames.values()].filter((seen) => seen > 1).length;
       window.requestAnimationFrame = original;
+      delete stream.enqueue;
       observe(observer.takeRecords());
-      closeFrame();
+      if (frame !== null) {
+        if (frame.read) stats.carried += stats.pending;
+        else frame.added += stats.pending;
+        stats.pending = 0;
+        settle(frame);
+      }
       observer.disconnect();
       if (atPaint !== null) atPaint.disconnect();
       probe.remove();
@@ -4889,7 +4919,7 @@ try {
     const host = ${liveHost};
     const root = [...document.querySelectorAll('.msg-assistant')].at(-1);
     const stats = window.__frameNodes;
-    return JSON.stringify({ frames: stats.frames, worst: stats.worst, added: stats.added, replaced: stats.replaced, atPaint: stats.atPaint, opened: stats.opened, twice: stats.twice, connected: root !== undefined && root.isConnected, samples: stats.samples, blocks: host === null ? 0 : host.childElementCount, text: host === null ? "" : host.textContent });
+    return JSON.stringify({ frames: stats.frames, worst: stats.worst, added: stats.added, replaced: stats.replaced, carried: stats.carried, fed: stats.fed, atPaint: stats.atPaint, opened: stats.opened, twice: stats.twice, connected: root !== undefined && root.isConnected, samples: stats.samples, blocks: host === null ? 0 : host.childElementCount, text: host === null ? "" : host.textContent });
   })()`));
   await feed(chunk({ choices: [], usage: { prompt_tokens: 10, completion_tokens: BLOCKS, total_tokens: 10 + BLOCKS } }) + "data: [DONE]\n\n");
   await closeStream();
@@ -4899,8 +4929,9 @@ try {
   const whole = sentence.repeat(BLOCKS);
   const exact = streamed.samples.every((sample) => sample.exact);
   const neverFewer = streamed.samples.every((sample, index) => index === 0 || sample.blocks >= streamed.samples[index - 1].blocks);
+  const neverEarly = streamed.samples.every((sample) => sample.blocks <= sample.fed);
   const budgetOk = shownEverywhere && !streamed.replaced && streamed.connected && streamed.worst <= 12 && streamed.worst < streamed.blocks / 4 && streamed.frames >= BLOCKS / 2;
-  const textOk = shownEverywhere && exact && neverFewer && streamed.samples.at(-1)?.blocks === BLOCKS && streamed.blocks === BLOCKS && streamed.text === whole && settled.blocks === BLOCKS && settled.text === whole;
+  const textOk = shownEverywhere && exact && neverFewer && neverEarly && streamed.fed === BLOCKS && streamed.samples.at(-1)?.blocks === BLOCKS && streamed.blocks === BLOCKS && streamed.text === whole && settled.blocks === BLOCKS && settled.text === whole;
   if (streamed.atPaint !== streamed.opened) {
     // The claim is about frames read after layout, in the check's own resize observer. A frame
     // that was read only after its animation callbacks is not the same evidence, so the run
@@ -4909,6 +4940,15 @@ try {
     const coverage = `${streamed.atPaint} of ${streamed.opened} frames were read in the resize observer, so what the other frames showed after layout is not established`;
     unsettle("a streamed reply is rendered block by block: no sampled frame adds more than a few elements", coverage);
     unsettle("every frame sampled while a reply streams shows exactly the text of whole blocks streamed, and never fewer than the frame before", coverage);
+  } else if (streamed.carried > 0) {
+    // Elements added after a frame was read and before the next frame's first animation
+    // callback are not known to have been painted in either, so which frame added them is not
+    // established and the budget is not claimed. What the frames showed is read after layout
+    // in each of them, and is claimed.
+    const carried = `${streamed.carried} elements were added between a frame's reading and the next frame's first animation callback, so the frame they were painted in is not established`;
+    unsettle("a streamed reply is rendered block by block: no sampled frame adds more than a few elements", carried);
+    check("every frame sampled while a reply streams shows exactly the text of whole blocks streamed, and never fewer than the frame before", textOk,
+      shownEverywhere ? `${streamed.samples.length} frames compared; each of the ${streamed.opened} frames was read in the resize observer${streamed.twice > 0 ? `, ${streamed.twice} of them more than once` : ""}` : "a block did not show the text streamed so far");
   } else {
     check("a streamed reply is rendered block by block: no sampled frame adds more than a few elements", budgetOk,
       `largest frame added ${streamed.worst} elements over ${streamed.frames} frames; the reply has ${streamed.blocks} blocks${streamed.replaced ? "; its root was replaced while it streamed" : ""}`);
