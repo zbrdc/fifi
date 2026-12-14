@@ -507,6 +507,11 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
             if let Some(instance) = entry.handle.instance() {
                 engine["instance_id"] = json!(instance.instance_id);
             }
+            // The execution owner publishes immutable snapshots; the router reads the latest and
+            // never traverses mutable execution state.
+            if let Some(report) = entry.handle.accounting() {
+                engine["accounting"] = json!(report);
+            }
             if status != crate::sched::worker::EngineState::Loading
                 && let Some(plan) = entry.handle.mlx_execution()
             {

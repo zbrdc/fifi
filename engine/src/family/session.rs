@@ -33,6 +33,11 @@ type Result<T> = std::result::Result<T, EngError>;
 /// The model side of one session. An executor builds one value per call from its decoder and its
 /// native state. The session never holds it, so no native value leaves the executor.
 pub(crate) trait TokenStepper {
+    /// This stepper's accounting publication point, when the device behind it owns one.
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        None
+    }
+
     /// The `operation` of the `Backend` error for logits that are narrower than the sampler vocabulary.
     const OPERATION: &'static str;
     /// Feeds one prompt token. No head runs and nothing is read back.

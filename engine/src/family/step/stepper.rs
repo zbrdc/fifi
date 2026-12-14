@@ -1106,6 +1106,17 @@ pub(crate) fn score_step_multistream_head_rows(
 
 /// Model-specific device operations driven by [`DeviceStepper`].
 pub(crate) trait DeviceStep {
+    /// This device's accounting publication point, when it owns one. The owner thread publishes
+    /// immutable snapshots into it at lifecycle boundaries; a reader never traverses mutable
+    /// execution state.
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        None
+    }
+    /// Publish a snapshot at an owner-thread lifecycle boundary. The default publishes nothing.
+    fn publish_accounting(&self) -> bool {
+        false
+    }
+
     /// Operation label attached to backend and sampling errors.
     const OPERATION: &'static str;
 
@@ -1587,6 +1598,15 @@ impl<D> DeviceStepper<D> {
 }
 
 impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        self.device.accounting_slot()
+    }
+
+    /// The turn boundary is the owner's committed transition: publish what changed.
+    fn on_turn_end(&mut self, _aborted: bool) {
+        self.device.publish_accounting();
+    }
+
     const OPERATION: &'static str = D::OPERATION;
 
     fn stepper_layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {

@@ -968,6 +968,17 @@ struct ReservationBook {
     claim_grant: Option<WorkerGrantSpec>,
 }
 
+/// What the parent admitted for one category, and what it still owes it. Both are the parent's
+/// own facts: the planning contract states the requirement, the admission owner the credit. A
+/// worker's report may describe what it committed, but it cannot change either figure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CategoryCommitment {
+    pub(crate) domain: PhysicalMemoryDomain,
+    pub(crate) category: ResourceCategory,
+    pub(crate) requirement_bytes: u64,
+    pub(crate) outstanding_credit_bytes: u64,
+}
+
 /// Request parameters for registering a parent-to-worker resource budget grant via
 /// [`ResourceLedger::issue_worker_grant`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -978,6 +989,10 @@ pub(crate) struct IssueWorkerGrantInput {
     pub(crate) parent_backed_bytes: [u64; PhysicalMemoryDomain::COUNT],
     pub(crate) unified_accel_authorized: u64,
     pub(crate) unified_accel_parent_backed: u64,
+    /// The version of the commitment this grant carries; see `WorkerGrantSpec::commitment_version`.
+    pub(crate) commitment_version: u64,
+    /// What the parent admitted, per category. Both issuance paths carry the same representation.
+    pub(crate) category_commitments: Vec<CategoryCommitment>,
 }
 
 /// Scoped RAII guard keeping an issued worker budget grant live in [`ResourceLedger`] and the
@@ -990,6 +1005,15 @@ pub(crate) struct IssuedWorkerGrantGuard {
     directory: PathBuf,
     device_key: Option<String>,
     strict_ceiling: bool,
+    /// The parent's commitment version, carried to the worker in the grant.
+    commitment_version: u64,
+    /// The parent's own category commitments, which only the parent may change.
+    category_commitments: Mutex<Vec<CategoryCommitment>>,
+    /// The newest snapshot sequence already reconciled against this grant.
+    settled_sequence: AtomicU64,
+    /// Changes whenever the parent changes what this grant commits, so an eligibility decision
+    /// taken against an earlier state cannot authorize a release against a later one.
+    reservation_version: AtomicU64,
     authorized_bytes: Mutex<[u64; PhysicalMemoryDomain::COUNT]>,
     unified_accel_authorized: AtomicU64,
     backed_reservations: Mutex<Vec<LedgerReservation>>,
@@ -1005,6 +1029,81 @@ impl IssuedWorkerGrantGuard {
             reason = "grant identity accessor used in tests and telemetry"
         )
     )]
+    /// Accepts a snapshot sequence only when it is newer than every sequence already reconciled
+    /// against this grant, so a duplicate, reordered or replayed report settles nothing.
+    pub(crate) fn claim_sequence(&self, sequence: u64) -> bool {
+        let mut current = self.settled_sequence.load(Ordering::Acquire);
+        loop {
+            if sequence <= current {
+                return false;
+            }
+            match self.settled_sequence.compare_exchange_weak(
+                current,
+                sequence,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(next) => current = next,
+            }
+        }
+    }
+
+    /// The newest snapshot sequence already reconciled against this grant.
+    pub(crate) fn settled_sequence(&self) -> u64 {
+        self.settled_sequence.load(Ordering::Acquire)
+    }
+
+    /// The version of what this grant currently commits.
+    pub(crate) fn reservation_version(&self) -> u64 {
+        self.reservation_version.load(Ordering::Acquire)
+    }
+
+    /// Records that the parent changed what this grant commits. Every eligibility decision taken
+    /// before this point is stale from here on.
+    pub(crate) fn bump_reservation_version(&self) -> u64 {
+        self.reservation_version.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// The parent's commitments, as they stand now.
+    pub(crate) fn category_commitments(&self) -> Vec<CategoryCommitment> {
+        self.category_commitments
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replaces what the parent requires and still owes for one category. Only the parent may
+    /// call this; a report never changes a commitment.
+    pub(crate) fn set_category_commitment(
+        &self,
+        category: ResourceCategory,
+        requirement_bytes: u64,
+        outstanding_credit_bytes: u64,
+    ) {
+        let mut guard = self
+            .category_commitments
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(found) = guard.iter_mut().find(|c| c.category == category)
+            && (found.requirement_bytes != requirement_bytes
+                || found.outstanding_credit_bytes != outstanding_credit_bytes)
+        {
+            found.requirement_bytes = requirement_bytes;
+            found.outstanding_credit_bytes = outstanding_credit_bytes;
+            drop(guard);
+            self.bump_reservation_version();
+        }
+    }
+
+    /// The commitment identity a report from this grant's worker must carry, and its version.
+    pub(crate) fn commitment(&self) -> (String, u64) {
+        (
+            format!("{}:{}", self.parent_instance_id, self.grant_id),
+            self.commitment_version,
+        )
+    }
+
     pub(crate) const fn grant_id(&self) -> u64 {
         self.grant_id
     }
@@ -1041,6 +1140,7 @@ impl IssuedWorkerGrantGuard {
             parent_instance_id: self.parent_instance_id,
             grant_id: self.grant_id,
             device_key: self.device_key.clone(),
+            commitment_version: self.commitment_version,
             strict_ceiling: self.strict_ceiling,
             authorized_bytes: *self
                 .authorized_bytes
@@ -1493,6 +1593,46 @@ impl CommittedAllocation {
         }
         self.occupied_bytes = next_occ;
         self.live_bytes = next_live;
+    }
+
+    /// Releases committed backing the parent no longer requires, in one cross-process
+    /// transaction. Occupied and live watermarks shrink with the backing that held them, so
+    /// `live <= occupied <= backed` still holds. Returns the bytes actually released.
+    pub(crate) fn release_backed(&mut self, bytes: u64) -> u64 {
+        if !self.active || bytes == 0 {
+            return 0;
+        }
+        let released = bytes.min(self.backed_bytes);
+        if released == 0 {
+            return 0;
+        }
+        let occupied = self.occupied_bytes.min(released);
+        let live = self.live_bytes.min(released);
+        self.ledger.with_cross_process_book_lock(|cp, book| {
+            let _pub = self.ledger.publish_guard(book);
+            let slot_dom = self.ledger.slot_domain(self.domain);
+            self.ledger
+                .adjust_additive_locked(book, slot_dom, self.category, |slot| {
+                    slot.backed_bytes = slot.backed_bytes.saturating_sub(released);
+                    slot.occupied_bytes = slot.occupied_bytes.saturating_sub(occupied);
+                    slot.live_bytes = slot.live_bytes.saturating_sub(live);
+                });
+            if self.ledger.is_unified_accel(self.domain) {
+                saturating_fetch_sub(&self.ledger.unified_accel_backed, released);
+            }
+            if let Some(st) = book.owners.get_mut(&self.owner) {
+                let d = self.domain.index();
+                st.backed_bytes = st.backed_bytes.saturating_sub(released);
+                st.domain_backed[d] = st.domain_backed[d].saturating_sub(released);
+                st.occupied_bytes = st.occupied_bytes.saturating_sub(occupied);
+                st.live_bytes = st.live_bytes.saturating_sub(live);
+            }
+            self.ledger.publish_cross_process_best_effort(cp, book);
+        });
+        self.backed_bytes = self.backed_bytes.saturating_sub(released);
+        self.occupied_bytes = self.occupied_bytes.saturating_sub(occupied);
+        self.live_bytes = self.live_bytes.saturating_sub(live);
+        released
     }
 
     /// Atomically migrates committed physical backing between owners, categories, or domains.
@@ -2767,6 +2907,18 @@ impl ResourceLedger {
         not(test),
         allow(dead_code, reason = "read by cross-process quarantine recovery tests")
     )]
+    /// The parent commitment this worker's ledger was admitted under: the reservation identity the
+    /// worker reports with, and the parent's commitment version. `None` when no parent issued a
+    /// grant, in which case a report cannot bind and the parent keeps its commitment.
+    pub(crate) fn claim_grant_commitment(&self) -> Option<(String, u64)> {
+        let book = self.lock_book();
+        let grant = book.claim_grant.as_ref()?;
+        Some((
+            format!("{}:{}", grant.parent_instance_id, grant.grant_id),
+            grant.commitment_version,
+        ))
+    }
+
     pub(crate) fn cross_process_instance_id(&self) -> Option<u64> {
         if !self.cross_process_active.load(Ordering::Acquire) {
             return None;
@@ -2841,6 +2993,10 @@ impl ResourceLedger {
                 directory: bridge.directory().to_path_buf(),
                 device_key: input.device_key,
                 strict_ceiling: input.strict_ceiling,
+                commitment_version: input.commitment_version,
+                category_commitments: Mutex::new(input.category_commitments),
+                settled_sequence: AtomicU64::new(0),
+                reservation_version: AtomicU64::new(0),
                 authorized_bytes: Mutex::new(input.authorized_bytes),
                 unified_accel_authorized: AtomicU64::new(input.unified_accel_authorized),
                 backed_reservations: Mutex::new(Vec::new()),
@@ -2857,6 +3013,7 @@ impl ResourceLedger {
         requests: &[(PhysicalMemoryDomain, ResourceCategory, u64)],
         device_key: Option<String>,
         strict_ceiling: bool,
+        commitment_version: u64,
     ) -> Result<IssuedWorkerGrantGuard, EngError> {
         self.with_cross_process_book_lock(|cp, book| {
             let CrossProcessLock::Locked { bridge, guard } = cp else {
@@ -2977,6 +3134,20 @@ impl ResourceLedger {
                 directory: bridge.directory().to_path_buf(),
                 device_key,
                 strict_ceiling,
+                commitment_version,
+                category_commitments: Mutex::new(
+                    requests
+                        .iter()
+                        .map(|(domain, category, bytes)| CategoryCommitment {
+                            domain: *domain,
+                            category: *category,
+                            requirement_bytes: *bytes,
+                            outstanding_credit_bytes: 0,
+                        })
+                        .collect(),
+                ),
+                settled_sequence: AtomicU64::new(0),
+                reservation_version: AtomicU64::new(0),
                 authorized_bytes: Mutex::new(parent_backed),
                 unified_accel_authorized: AtomicU64::new(accel_backed),
                 backed_reservations: Mutex::new(reservations),
@@ -10198,6 +10369,7 @@ mod tests {
                 )],
                 dev_key.clone(),
                 true,
+                1,
             )
             .expect("issue 4G grant");
 

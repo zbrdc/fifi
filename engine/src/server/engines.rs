@@ -100,6 +100,10 @@ pub(crate) async fn list(State(state): State<Arc<AppState>>) -> Json<serde_json:
         if let Some(detail) = &worker.status.degradation {
             cells.insert("degradation".into(), detail.clone().into());
         }
+        // The worker's own accounting snapshot, exactly as its execution owner published it.
+        if let Some(report) = &worker.status.accounting {
+            cells.insert("accounting".into(), serde_json::json!(report));
+        }
         engines.push(row);
     }
     let mut response = serde_json::json!({ "engines": engines });
@@ -133,6 +137,11 @@ pub(crate) async fn list(State(state): State<Arc<AppState>>) -> Json<serde_json:
             }
             if let Some(detail) = &item.degradation {
                 row["degradation"] = serde_json::json!(detail);
+            }
+            // The worker's own accounting snapshot, reported for diagnosis and cross-validation
+            // against the parent's aggregate view. No reservation is released from this row.
+            if let Some(report) = &item.accounting {
+                row["accounting"] = serde_json::json!(report);
             }
             list.push(row);
         }

@@ -95,6 +95,10 @@ pub(crate) struct WorkerStatus {
     /// the worker exits, so a failed row names the instance that failed; a restart makes a new
     /// worker that starts with none.
     pub(crate) instance_id: Option<String>,
+    /// The latest accounting snapshot the worker's execution owner published. Absent while the
+    /// worker publishes none, or when a poll could not read one; the parent then keeps its
+    /// conservative commitment.
+    pub(crate) accounting: Option<crate::family::mem::accounting_report::AccountingReport>,
 }
 
 struct Worker {
@@ -428,7 +432,7 @@ impl WorkerSupervisor {
             let owner = ledger.register_owner(ResourceOwnerKind::Engine, id);
             let dev_key = Some(probe_gpu_device_key(backend));
             let issued = ledger
-                .try_reserve_and_issue_worker_grant(owner, &requests, dev_key, true)
+                .try_reserve_and_issue_worker_grant(owner, &requests, dev_key, true, 1)
                 .map_err(|err| {
                     format!(
                         "memory_plan: supervised admission refused for {id}: {}",
@@ -544,6 +548,7 @@ impl WorkerSupervisor {
                 context_limit: None,
                 degradation: None,
                 instance_id: None,
+                accounting: None,
             }),
             config_path: Some(config_path),
             grant: Mutex::new(grant),
@@ -619,6 +624,7 @@ impl WorkerSupervisor {
                 context_limit: None,
                 degradation: None,
                 instance_id: None,
+                accounting: None,
             }),
             config_path: None,
             grant: Mutex::new(None),
@@ -787,6 +793,11 @@ fn observe(url: &str, key: &str, worker: &Worker, tail: &Mutex<Vec<String>>) -> 
         .map(|value| value as u32);
     status.degradation = text("degradation").map(str::to_string);
     status.instance_id = text("instance_id").map(str::to_string);
+    // A poll that cannot read a report clears the previous one: a stale snapshot must never
+    // authorize a release against a newer commitment.
+    status.accounting = engine
+        .get("accounting")
+        .and_then(|value| serde_json::from_value(value.clone()).ok());
     if status.state == "ready" {
         let mut model = worker.model.lock().unwrap_or_else(poison);
         if model.is_none() {
@@ -1464,6 +1475,7 @@ mod tests {
                 context_limit: None,
                 degradation: None,
                 instance_id: None,
+                accounting: None,
             }),
             config_path: Some(config_path.clone()),
             grant: Mutex::new(None),

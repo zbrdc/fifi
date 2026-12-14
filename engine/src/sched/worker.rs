@@ -156,6 +156,8 @@ struct Shared {
     degradation: Mutex<Option<String>>,
     mlx_execution: OnceLock<LoadedMlxExecution>,
     expert_placement: OnceLock<ExpertPlacement>,
+    /// The execution owner's accounting publication point, shared with the owner thread.
+    accounting: OnceLock<crate::family::mem::accounting_report::AccountingSlot>,
     kv_transform: OnceLock<crate::family::kv_format::KvTransformMeta>,
     /// The identity of this started engine, named once by the server when it builds the entry
     /// (`EngineHandle::name_instance`). `None` for an engine no server named.
@@ -224,6 +226,7 @@ impl Shared {
             degradation: Mutex::new(None),
             mlx_execution: OnceLock::new(),
             expert_placement: OnceLock::new(),
+            accounting: OnceLock::new(),
             kv_transform: OnceLock::new(),
             instance: OnceLock::new(),
             effective: OnceLock::new(),
@@ -512,10 +515,28 @@ impl EngineHandle {
     /// Name this engine's instance: the configured id and a runtime identity unique to this
     /// start. The first call mints it; a later call returns the same record.
     pub(crate) fn name_instance(&self, configured_id: &str) -> EngineInstance {
-        self.shared
+        let instance = self
+            .shared
             .instance
             .get_or_init(|| crate::family::engine_identity::mint(configured_id))
-            .clone()
+            .clone();
+        // Name the accounting slot too: until it knows its worker, it publishes nothing, so an
+        // anonymous report can never reach a reservation.
+        if let Some(slot) = self.shared.accounting.get() {
+            slot.set_worker_instance(&instance.instance_id);
+        }
+        instance
+    }
+
+    /// The latest accounting snapshot the execution owner published, or nothing while an
+    /// allocation transition is underway.
+    pub(crate) fn accounting(
+        &self,
+    ) -> Option<crate::family::mem::accounting_report::AccountingReport> {
+        self.shared
+            .accounting
+            .get()
+            .and_then(crate::family::mem::accounting_report::AccountingSlot::latest)
     }
 
     /// This engine's instance identity, when it was named and `FIFI_ENGINE_IDENTITY` is on.
@@ -1257,6 +1278,16 @@ fn work_loaded<E: ExecutorOps>(
     }
     if let Some(placement) = executor.expert_placement() {
         let _ = shared.expert_placement.set(*placement);
+    }
+    if let Some(slot) = executor.accounting_slot() {
+        // The parent issued this worker's commitment; carry its identity so a report can bind.
+        // A worker with no parent grant reports none, and the parent then keeps its commitment.
+        if let Some(ledger) = executor.resource_ledger_arc()
+            && let Some((id, version)) = ledger.claim_grant_commitment()
+        {
+            slot.set_reservation(&id, version);
+        }
+        let _ = shared.accounting.set(slot);
     }
     let _ = shared.kv_transform.set(executor.kv_transform());
     if let Some(rows) = stages.pending_effective.into_inner() {

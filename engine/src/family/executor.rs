@@ -864,6 +864,10 @@ pub(crate) trait ExecutorOps {
     fn session_park_telemetry_arc(&self) -> Option<Arc<SessionParkTelemetry>> {
         None
     }
+    /// The execution owner's accounting publication point, when it owns one.
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        None
+    }
     /// Shared lock-free physical resource ledger handle for `/metrics` and `FIFI_RESOURCE_AUDIT`.
     fn resource_ledger_arc(
         &self,
@@ -1458,6 +1462,10 @@ pub(crate) fn score_serial_rows(
 }
 
 impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        self.step.accounting_slot()
+    }
+
     type Session = DecodeSession;
 
     fn enforces_output_constraints(&self) -> bool {

@@ -15,6 +15,7 @@
 
 // The sampler reads the CUDA driver. The host and Mac builds compile the names the schedulers
 // call as no-ops, so the schedulers keep one call path on every build.
+pub(crate) mod accounting_report;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod alloc_sampler;
 #[cfg(not(feature = "native-cuda"))]

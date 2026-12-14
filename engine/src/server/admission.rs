@@ -198,6 +198,36 @@ impl RuntimeMemoryDemand {
         .collect()
     }
 
+    /// What the parent requires per category once the plan is materialized, without the
+    /// provisional margin it reserved at admission.
+    ///
+    /// The margin is the parent's own: it is not a commitment to anyone, so it is neither a
+    /// finalized requirement nor an outstanding commitment, and it is what a later reconciliation
+    /// may reclaim once an authoritative report establishes the category's state.
+    pub(crate) fn device_finalized_requirements(
+        &self,
+    ) -> Vec<(crate::family::mem::resource_ledger::ResourceCategory, u64)> {
+        use crate::family::mem::resource_ledger::ResourceCategory;
+        let weights_and_exp = self
+            .weights_device_bytes
+            .saturating_add(self.expansion_and_repack_bytes);
+        [
+            (ResourceCategory::DenseWeights, weights_and_exp),
+            (ResourceCategory::GlobalKv, self.inference_state_bytes),
+            (
+                ResourceCategory::ExecutionWorkspace,
+                self.workspace_and_peak_bytes,
+            ),
+            (
+                ResourceCategory::StagingBuffers,
+                self.persistent_and_staging_bytes,
+            ),
+        ]
+        .into_iter()
+        .filter(|&(_, bytes)| bytes > 0)
+        .collect()
+    }
+
     /// Splits host RAM demand into `(persistent_expert_bytes, transient_staging_bytes)`.
     pub(crate) fn split_host_bytes(&self) -> (u64, u64) {
         let persistent = self.host_persistent_bytes;

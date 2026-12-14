@@ -433,6 +433,14 @@ impl PooledDeviceStep for CardDevice {
 }
 
 impl DeviceStep for CardDevice {
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        Some(self.step.accounting_slot())
+    }
+
+    fn publish_accounting(&self) -> bool {
+        self.step.publish_accounting_if_dirty()
+    }
+
     const OPERATION: &'static str = "lineage_logits";
 
     fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {

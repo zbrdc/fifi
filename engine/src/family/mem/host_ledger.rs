@@ -120,6 +120,10 @@ pub(crate) struct WorkerGrantSpec {
     pub(crate) strict_ceiling: bool,
     pub(crate) authorized_bytes: [u64; PHYSICAL_DOMAIN_COUNT],
     pub(crate) unified_accel_authorized: u64,
+    /// The parent's commitment version. An older parent sends none, so a worker that decodes
+    /// this grant reports version zero and the parent refuses to reconcile against it.
+    #[serde(default)]
+    pub(crate) commitment_version: u64,
 }
 
 /// Per-instance physical commitments published by one `ResourceLedger` instance.
@@ -2558,6 +2562,7 @@ mod tests {
             strict_ceiling: true,
             authorized_bytes: [8 << 30, 2 << 30, 0, 0],
             unified_accel_authorized: 0,
+            commitment_version: 0,
         };
         let encoded = encode_worker_grant_env(&spec).expect("encode worker grant");
         let decoded = decode_worker_grant_env(&encoded).expect("decode worker grant");

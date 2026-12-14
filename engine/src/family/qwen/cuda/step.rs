@@ -169,6 +169,8 @@ pub(crate) struct LoopStep<'a> {
     cow_backing_generation: u64,
     /// Last observed `State::backing_generation()` for strict CUDA Graph invalidation.
     state_backing_generation: u64,
+    /// The execution owner's accounting publication point; see `AccountingSlot`.
+    accounting: crate::family::mem::accounting_report::AccountingSlot,
     /// Shared authoritative [`ResourceLedger`] created at open when `FIFI_CUDA_VMM=1` is opted in,
     /// reused by [`DeviceStepper`] and [`PooledSessions`] so VMM hooks never split accounting.
     vmm_ledger: Option<Arc<ResourceLedger>>,
@@ -458,6 +460,9 @@ impl StepSpec {
     reason = "the worker report seam; consumed once the engine row carries it"
 )]
 pub(crate) struct KvAccounting {
+    /// The ledger category this backing is charged to, so a report is never applied to the wrong
+    /// reservation.
+    pub(crate) category: crate::family::mem::resource_ledger::ResourceCategory,
     /// The plane pair and transform this step opened with.
     pub(crate) representation: String,
     /// Bumped whenever this step's state backing is reallocated, so a report is never applied to
@@ -481,6 +486,7 @@ impl<'a> LoopStep<'a> {
     pub(crate) fn kv_accounting(&self) -> KvAccounting {
         let (global_kv_backed, _, _) = self.state.category_backed_bytes();
         KvAccounting {
+            category: crate::family::mem::resource_ledger::ResourceCategory::GlobalKv,
             representation: format!("{}:{}", self.kv_format_label(), self.kv_transform_label()),
             allocation_generation: self.state.backing_generation(),
             backed_bytes: global_kv_backed,
@@ -523,6 +529,92 @@ impl<'a> LoopStep<'a> {
             request,
             crate::family::step::step_kv_experimental_opt_in(),
         )
+    }
+
+    /// This step's accounting publication point, for the owner thread to publish into.
+    pub(crate) fn accounting_slot(&self) -> crate::family::mem::accounting_report::AccountingSlot {
+        self.accounting.clone()
+    }
+
+    /// Assemble and publish the authoritative snapshot for the categories this step owns, at an
+    /// owner-thread lifecycle boundary.
+    ///
+    /// The boundary publishes when an owner marked a committed transition, or when the state's
+    /// own backing generation moved. It reads two atomics and takes no lock otherwise, so an
+    /// ordinary decode pays for nothing: cache rows grow every token and change no reported
+    /// figure.
+    ///
+    /// Only figures an owner tracks are carried. This step's state does not track occupancy,
+    /// liveness, retention, sidecars or outstanding credit per category today, so those are
+    /// reported absent; the parent keeps its conservative commitment for them rather than reading
+    /// an absent figure as zero. Backed bytes and the backing generation are the state's own
+    /// facts and are never re-derived from a plan.
+    pub(crate) fn publish_accounting_if_dirty(&self) -> bool {
+        use crate::family::mem::accounting_report::{AccountingReport, CategoryAccounting};
+        use crate::family::mem::resource_ledger::ResourceCategory;
+        // Live is stated only when this step can show that every materialized row belongs to the
+        // running execution: no parked session, no copy-on-write part, no funded sessions and no
+        // shared block pool. Otherwise it stays unknown and the parent keeps its commitment.
+        let protected = self.active_dormant_session.is_none()
+            && self.dormant.is_none()
+            && self.cow_pool.is_none()
+            && self.active_cow.is_none()
+            && self.funded_sessions.is_none()
+            && !self.state.shares_blocks();
+        // A change in what this step can prove invalidates the published snapshot: parking moves
+        // rows out of the running execution and restoration moves them back, and neither changes
+        // the backing generation.
+        let published_protected = self
+            .accounting
+            .latest()
+            .is_some_and(|report| report.categories.iter().any(|row| row.live_bytes.is_some()));
+        if published_protected != protected {
+            self.accounting.mark_dirty();
+        }
+        let generation = self.state.backing_generation();
+        if !self.accounting.take_dirty()
+            && self.accounting.published_generation() == Some(generation)
+        {
+            return false;
+        }
+        let (global_kv, sliding_window_kv, recurrent_state) = self.state.category_backed_bytes();
+        let materialized = self.cache_rows();
+        let global_occupied = self.state.global_kv_occupied_bytes(materialized);
+        let sliding_occupied = self.state.sliding_kv_occupied_bytes(materialized);
+        // Live is stated only when this step can show that every materialized row belongs to the
+        // running execution: no parked session, no copy-on-write part, no funded sessions and no
+        // shared block pool. Otherwise it stays unknown and the parent keeps its commitment.
+        let row = |category, backed_bytes, occupied_bytes| CategoryAccounting {
+            category,
+            finalized_requirement_bytes: None,
+            backed_bytes,
+            occupied_bytes,
+            live_bytes: if protected { occupied_bytes } else { None },
+            retained_bytes: None,
+            sidecar_bytes: None,
+            outstanding_credit_bytes: None,
+        };
+        self.accounting.publish_at(
+            generation,
+            AccountingReport {
+                worker_instance_id: String::new(),
+                reservation_id: None,
+                commitment_version: 0,
+                allocation_generation: generation,
+                snapshot_sequence: 0,
+                categories: vec![
+                    row(ResourceCategory::GlobalKv, global_kv, global_occupied),
+                    row(
+                        ResourceCategory::SlidingWindowKv,
+                        sliding_window_kv,
+                        sliding_occupied,
+                    ),
+                    row(ResourceCategory::RecurrentState, recurrent_state, None),
+                ],
+            },
+        )
+    }
+
     }
 
     pub(crate) fn kv_format_label(&self) -> &'static str {
@@ -1273,6 +1365,7 @@ impl<'a> LoopStep<'a> {
         let _ = ctx.device_attributes_cached();
         ctx.ensure_aux_lane()?;
         Ok(Self {
+            accounting: crate::family::mem::accounting_report::AccountingSlot::new(),
             stream,
             layers,
             delta_dims,
@@ -2312,5 +2405,12 @@ impl<'a> LoopStep<'a> {
 
     fn params_word(&self, offset: usize) -> Result<DeviceRange<'_>, EngError> {
         self.params.range(offset, 4)
+    }
+}
+
+impl Drop for LoopStep<'_> {
+    fn drop(&mut self) {
+        // A cancelled or terminated step must not leave an actionable report behind.
+        self.accounting.invalidate();
     }
 }
