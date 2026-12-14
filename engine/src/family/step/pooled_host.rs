@@ -681,6 +681,10 @@ impl<D: PooledDeviceStep> TokenStepper for PooledStepHost<D> {
             .compact_rows_batch(inputs, selected, sampler_vocab)
     }
 
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        TokenStepper::accounting_slot(&self.stepper)
+    }
+
     fn on_turn_end(&mut self, aborted: bool) {
         self.stepper.on_turn_end(aborted);
     }
@@ -1023,6 +1027,10 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
         &self,
     ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
         Some(Arc::clone(&self.ledger))
+    }
+
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        TokenStepper::accounting_slot(&self.stepper)
     }
 }
 

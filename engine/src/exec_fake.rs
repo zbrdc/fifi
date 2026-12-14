@@ -188,6 +188,8 @@ pub(crate) struct FakeExecutor {
     pub(crate) kv_transform: crate::family::kv_format::KvTransformMeta,
     /// What `residency_degradation` answers; `None` is the planned path.
     degradation: Option<String>,
+    /// Optional accounting publication point, for tests of the worker-to-parent seam.
+    accounting: Option<crate::family::mem::accounting_report::AccountingSlot>,
 }
 
 impl FakeExecutor {
@@ -220,7 +222,16 @@ impl FakeExecutor {
             expert_placement: None,
             kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
             degradation: None,
+            accounting: None,
         }
+    }
+
+    /// Attaches an accounting publication point the engine worker owns.
+    pub(crate) fn with_accounting_slot(
+        &mut self,
+        slot: crate::family::mem::accounting_report::AccountingSlot,
+    ) {
+        self.accounting = Some(slot);
     }
 
     pub(crate) fn with_mlx_plan(&mut self, plan: crate::family::mlx_report::MlxExecutionPlan) {
@@ -328,6 +339,10 @@ impl FakeExecutor {
 }
 
 impl ExecutorOps for FakeExecutor {
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        self.accounting.clone()
+    }
+
     fn mlx_execution_plan(&self) -> Option<&crate::family::mlx_report::MlxExecutionPlan> {
         self.mlx_plan.as_ref()
     }

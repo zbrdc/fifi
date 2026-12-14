@@ -820,6 +820,29 @@ mod tests {
         );
     }
 
+    /// The served planned step keeps its materialized rows live even when it funds future
+    /// sessions; parked, dormant, copy-on-write and shared-block states each withhold liveness.
+    #[test]
+    fn the_accounting_live_scope_keeps_planned_sessions_live_and_withholds_shared_states() {
+        assert!(super::super::step::accounting_live_scope(
+            false, false, false, false, false
+        ));
+        for flags in [
+            (true, false, false, false, false),
+            (false, true, false, false, false),
+            (false, false, true, false, false),
+            (false, false, false, true, false),
+            (false, false, false, false, true),
+        ] {
+            assert!(
+                !super::super::step::accounting_live_scope(
+                    flags.0, flags.1, flags.2, flags.3, flags.4
+                ),
+                "a protected state must withhold live bytes: {flags:?}"
+            );
+        }
+    }
+
     #[test]
     fn shared_spill_planner_sizes_routed_qwen_and_flint_recipes_uniformly() {
         use crate::family::step::expert_placement::{

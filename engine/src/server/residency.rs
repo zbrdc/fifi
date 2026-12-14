@@ -8440,4 +8440,458 @@ httpd.serve_forever()
         );
         manager.stop_all();
     }
+
+    /// A slow real-engine load is named before its execution owner installs the accounting slot.
+    /// The installed slot must bind the already-minted worker identity deterministically: the
+    /// published report reaches the production `/v1/engines` row and the parent's production
+    /// reconciliation releases only the bounded excess above its commitment.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delayed_load_binds_the_slot_after_naming_and_reconciles_its_worker_row() {
+        use crate::exec_fake::FakeExecutor;
+        use crate::family::mem::accounting_report::AccountingSlot;
+        use crate::family::mem::resource_ledger::IssueWorkerGrantInput;
+        use crate::sched::worker::{EngineState, spawn_engine};
+        use std::sync::mpsc;
+
+        let slot = AccountingSlot::new();
+        let make_slot = slot.clone();
+        let (loaded, wait_for_load) = mpsc::channel::<()>();
+        let engine = spawn_engine(512, move |_| {
+            let _ = wait_for_load.recv();
+            let mut executor = FakeExecutor::new(Vec::new(), &[9], 100);
+            executor.with_accounting_slot(make_slot);
+            Ok((executor, Default::default()))
+        })
+        .expect("spawn engine");
+        // The server names the engine as soon as the starter returns, while this delayed load has
+        // not installed its execution owner's accounting slot yet.
+        let named = engine.handle().name_instance("a");
+        assert!(slot.latest().is_none(), "the load is still gated");
+        loaded.send(()).expect("release the delayed load");
+        crate::server::testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+
+        // Serve the real engine through the production router, which attaches the engine's own
+        // accounting snapshot to its `/v1/engines` row.
+        let entry = crate::server::testkit::entry("a", "a", &engine, 1024);
+        let state = Arc::new(super::super::state::AppState::new("k", vec![entry]));
+        let app = super::super::router::router(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind worker port");
+        let addr = listener.local_addr().expect("worker address").to_string();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("coord.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{
+              "listen": "127.0.0.1:0",
+              "api_key_env": "ENGINESRV_KEY",
+              "residency": { "max_resident": 1 },
+              "engines": [
+                {"id": "a", "family": "fake", "model": "a", "model_dir": "/tmp/a",
+                 "tokenizer_dir": "/tmp/t", "context_limit": 1024}
+              ]
+            }"#,
+        )
+        .expect("write coordinator config");
+        let config = Config::from_file(&cfg_path).expect("load coordinator config");
+        let policy = config.residency.clone().expect("residency policy");
+        let manager = ResidencyManager::from_config_with(
+            &config,
+            policy,
+            None,
+            Arc::new(|| {
+                Some(VramReading {
+                    used_mib: 0,
+                    total_mib: 24 * 1024,
+                })
+            }),
+        )
+        .expect("create the residency manager");
+        let ledger = Arc::clone(manager.resource_ledger_arc());
+        ledger
+            .attach_host_ledger(dir.path().join("host-ledger"), None, None)
+            .expect("attach the host ledger");
+        let owner = ledger.register_owner(ResourceOwnerKind::Engine, "a");
+        let allocation = ledger
+            .try_reserve(owner, DEV, ResourceCategory::GlobalKv, 8 * GIB)
+            .expect("the parent reserves conservatively")
+            .commit();
+        let grant = ledger
+            .issue_worker_grant(IssueWorkerGrantInput {
+                device_key: None,
+                strict_ceiling: false,
+                authorized_bytes: [0; PhysicalMemoryDomain::COUNT],
+                parent_backed_bytes: [0; PhysicalMemoryDomain::COUNT],
+                unified_accel_authorized: 0,
+                unified_accel_parent_backed: 0,
+                commitment_version: 1,
+                category_commitments: vec![CategoryCommitment {
+                    domain: DEV,
+                    category: ResourceCategory::GlobalKv,
+                    requirement_bytes: 2 * GIB,
+                    outstanding_credit_bytes: 0,
+                }],
+            })
+            .expect("issue the parent grant");
+        let (identity, version) = grant.commitment();
+
+        // Bind the reservation the parent issued, then publish through the slot the worker
+        // installed after naming. The slot stamps both the worker identity and the reservation.
+        slot.set_reservation(&identity, version);
+        let report = AccountingReport {
+            worker_instance_id: String::new(),
+            reservation_id: None,
+            commitment_version: 0,
+            allocation_generation: 1,
+            snapshot_sequence: 0,
+            categories: vec![CategoryAccounting {
+                domain: DEV,
+                category: ResourceCategory::GlobalKv,
+                finalized_requirement_bytes: Some(2 * GIB),
+                backed_bytes: 2 * GIB,
+                occupied_bytes: Some(2 * GIB),
+                live_bytes: Some(2 * GIB),
+                retained_bytes: None,
+                sidecar_bytes: None,
+                outstanding_credit_bytes: Some(0),
+            }],
+        };
+        assert!(
+            slot.publish(report),
+            "the installed slot must be named before it publishes"
+        );
+        let published = engine.handle().accounting().expect("worker accounting");
+        assert_eq!(
+            published.worker_instance_id, named.instance_id,
+            "slot installation binds the identity minted when naming ran first"
+        );
+
+        // The real router's `/v1/engines` row carries the identity-bound snapshot.
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(5)))
+            .build()
+            .into();
+        let response = agent
+            .get(&format!("http://{addr}/v1/engines"))
+            .header("authorization", "Bearer k")
+            .call()
+            .expect("read the worker row");
+        let body: Value =
+            serde_json::from_reader(response.into_body().into_reader()).expect("engines json");
+        let row = &body["engines"][0];
+        assert_eq!(row["id"].as_str(), Some("a"));
+        assert_eq!(
+            row["accounting"]["worker_instance_id"].as_str(),
+            Some(named.instance_id.as_str())
+        );
+        assert_eq!(
+            row["accounting"]["categories"][0]["live_bytes"].as_u64(),
+            Some(2 * GIB)
+        );
+
+        // Make the real worker row resident for the parent. The parent observes the slot's
+        // published report and releases only what exceeds its own requirement.
+        {
+            let mut inner = manager.inner.lock().unwrap_or_else(poison);
+            let worker = inner
+                .slots
+                .iter_mut()
+                .find(|slot| slot.spec.id == "a")
+                .expect("configured slot");
+            worker.phase = SlotPhase::Resident(Arc::new(LiveWorker {
+                id: "a".to_owned(),
+                model: "a".to_owned(),
+                addr,
+                key: "k".to_owned(),
+                context_limit: None,
+                instance_id: None,
+                degradation: None,
+                accounting: None,
+                child: Mutex::new(None),
+                config_path: dir.path().join("worker.json"),
+                drain_outcome: Arc::new(Mutex::new(None)),
+            }));
+            worker.resident_allocs = vec![allocation];
+            worker.worker_grant = Some(Arc::new(grant));
+        }
+        let outcome = manager.refresh_and_reconcile("a");
+        assert_eq!(outcome.withheld, None);
+        assert_eq!(
+            outcome.released_bytes,
+            6 * GIB,
+            "the parent keeps its 2 GiB commitment and releases the remaining 6 GiB"
+        );
+        engine.shutdown();
+    }
+
+    /// The real served Qwen engine, named before its slow load installs the accounting slot,
+    /// publishes complete live rows at the turn boundary; the identity-bound snapshot reaches
+    /// `/v1/engines`, binds the parent grant and releases only the bounded excess above the
+    /// parent's final requirement. The pure gate test beside it checks that each sharing state
+    /// still withholds liveness.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_served_qwen_engine_publishes_complete_rows_and_reconciles_bounded_excess() {
+        use crate::family::executor::KEPT_LIMITS;
+        use crate::family::qwen::cuda::serve::start_with_sessions;
+        use crate::family::session::StoreLimits;
+        use crate::family::step::prefill_geometry::PrefillGeometry;
+        use crate::sched::worker::EngineState;
+        use crate::server::router::router;
+        use crate::server::state::AppState;
+        use crate::server::testkit;
+        use crate::weights::GgufLimits;
+        use axum::http::StatusCode;
+        use serde_json::json;
+
+        if !crate::kernels::cuda::device_present("served Qwen accounting") {
+            return;
+        }
+        let Ok(path) = std::env::var("LINEAGE_STEP_GGUF") else {
+            eprintln!("skipped: set LINEAGE_STEP_GGUF to the receipted Qwen3.6 checkpoint");
+            return;
+        };
+        let bundle = testkit::bundle();
+        let (engine, _advertised) = start_with_sessions(
+            PathBuf::from(&path),
+            GgufLimits {
+                max_header_bytes: 32 << 20,
+                max_tensor_bytes: 8 << 30,
+            },
+            None,
+            bundle.eos_token_ids().to_vec(),
+            bundle.vocab_size() as usize,
+            512,
+            Some(512),
+            Some(8),
+            true,
+            StoreLimits {
+                roots: 0,
+                entries: 0,
+            },
+            Some(KEPT_LIMITS),
+            None,
+            PrefillGeometry::default(),
+        )
+        .expect("the served Qwen engine starts");
+        // The server names immediately after the starter returns; the slow load installs the
+        // slot after naming.
+        let named = engine.handle().name_instance("qwen-e2e");
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            match engine.handle().state() {
+                EngineState::Ready => break,
+                EngineState::Error | EngineState::NativeFailed => {
+                    panic!(
+                        "the served Qwen load failed in {:?}: {:?}",
+                        engine.handle().state(),
+                        engine.handle().failure_info()
+                    )
+                }
+                _ => {}
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the served Qwen load stayed in {:?}",
+                engine.handle().state()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let entry = testkit::entry("qwen-e2e", "qwen-a", &engine, 512);
+        let state = Arc::new(AppState::new(testkit::API_KEY, vec![entry]));
+        let app = router(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind worker port");
+        let addr = listener.local_addr().expect("worker address").to_string();
+        let server_app = router(Arc::clone(&state));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, server_app).await;
+        });
+
+        // The real turn boundary publishes through the served planned step.
+        let completion =
+            json!({"model": "qwen-a", "prompt": "a", "max_tokens": 1, "temperature": 0});
+        let (status, _headers, bytes) =
+            testkit::send(&app, testkit::post_json("/v1/completions", &completion)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let first = engine
+            .handle()
+            .accounting()
+            .expect("the turn boundary publishes the served step");
+        assert_eq!(first.worker_instance_id, named.instance_id);
+        let global = first
+            .row(DEV, ResourceCategory::GlobalKv)
+            .expect("the served GlobalKv row");
+        assert!(
+            global.is_complete(),
+            "the served planned step must publish occupied and live GlobalKv bytes: {global:?}"
+        );
+        let occupied = global.occupied_bytes.expect("occupied bytes");
+        assert_eq!(
+            global.live_bytes,
+            Some(occupied),
+            "materialized active rows are live: {global:?}"
+        );
+        assert!(global.backed_bytes >= occupied, "{global:?}");
+        let sliding = first
+            .row(DEV, ResourceCategory::SlidingWindowKv)
+            .expect("the served SlidingWindowKv row");
+        assert!(sliding.is_complete(), "{sliding:?}");
+
+        // The production `/v1/engines` row carries the same identity-bound snapshot.
+        let (status, _headers, bytes) =
+            testkit::send(&app, testkit::get("/v1/engines", Some(testkit::API_KEY))).await;
+        assert_eq!(status, StatusCode::OK);
+        let body: Value = serde_json::from_slice(&bytes).expect("engines json");
+        let row = body["engines"]
+            .as_array()
+            .expect("engines array")
+            .iter()
+            .find(|row| row["id"] == "qwen-e2e")
+            .expect("the served Qwen row");
+        assert_eq!(
+            row["accounting"]["worker_instance_id"].as_str(),
+            Some(named.instance_id.as_str())
+        );
+        let categories = row["accounting"]["categories"]
+            .as_array()
+            .expect("accounting categories");
+        let json_global = categories
+            .iter()
+            .find(|row| row["domain"] == "discrete_device" && row["category"] == "global_kv")
+            .expect("the served GlobalKv row");
+        assert_eq!(json_global["live_bytes"].as_u64(), Some(occupied));
+        assert_eq!(json_global["occupied_bytes"].as_u64(), Some(occupied));
+
+        // Bind a real parent grant to the installed slot, then republish at the next turn
+        // boundary so the report carries the parent reservation identity and version.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("coord.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{
+              "listen": "127.0.0.1:0",
+              "api_key_env": "ENGINESRV_KEY",
+              "residency": { "max_resident": 1 },
+              "engines": [
+                {"id": "qwen-e2e", "family": "fake", "model": "qwen-a", "model_dir": "/tmp/q",
+                 "tokenizer_dir": "/tmp/t", "context_limit": 512}
+              ]
+            }"#,
+        )
+        .expect("write coordinator config");
+        let config = Config::from_file(&cfg_path).expect("load coordinator config");
+        let policy = config.residency.clone().expect("residency policy");
+        let manager = ResidencyManager::from_config_with(
+            &config,
+            policy,
+            None,
+            Arc::new(|| {
+                Some(VramReading {
+                    used_mib: 0,
+                    total_mib: 24 * 1024,
+                })
+            }),
+        )
+        .expect("create the residency manager");
+        let ledger = Arc::clone(manager.resource_ledger_arc());
+        ledger
+            .attach_host_ledger(dir.path().join("host-ledger"), None, None)
+            .expect("attach the host ledger");
+        let owner = ledger.register_owner(ResourceOwnerKind::Engine, "qwen-e2e");
+        let reserved_bytes = global
+            .backed_bytes
+            .checked_add(6 * GIB)
+            .expect("the conservative parent reservation fits");
+        let allocation = ledger
+            .try_reserve(owner, DEV, ResourceCategory::GlobalKv, reserved_bytes)
+            .expect("the parent reserves conservatively")
+            .commit();
+        let grant = ledger
+            .issue_worker_grant(IssueWorkerGrantInput {
+                device_key: None,
+                strict_ceiling: false,
+                authorized_bytes: [0; PhysicalMemoryDomain::COUNT],
+                parent_backed_bytes: [0; PhysicalMemoryDomain::COUNT],
+                unified_accel_authorized: 0,
+                unified_accel_parent_backed: 0,
+                commitment_version: 1,
+                category_commitments: vec![CategoryCommitment {
+                    domain: DEV,
+                    category: ResourceCategory::GlobalKv,
+                    requirement_bytes: global.backed_bytes,
+                    outstanding_credit_bytes: 0,
+                }],
+            })
+            .expect("issue the parent grant");
+        let (identity, version) = grant.commitment();
+        let slot = engine
+            .handle()
+            .accounting_slot()
+            .expect("the worker installed its accounting slot");
+        slot.set_reservation(&identity, version);
+        let next = json!({"model": "qwen-a", "prompt": "b", "max_tokens": 1, "temperature": 0});
+        let (status, _headers, bytes) =
+            testkit::send(&app, testkit::post_json("/v1/completions", &next)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let bound = engine
+            .handle()
+            .accounting()
+            .expect("the next turn boundary republishes with the grant identity");
+        assert_eq!(bound.reservation_id.as_deref(), Some(identity.as_str()));
+        assert_eq!(bound.commitment_version, version);
+        assert!(
+            bound.authorizes(DEV, ResourceCategory::GlobalKv),
+            "the real served report must authorize its complete GlobalKv row"
+        );
+
+        {
+            let mut inner = manager.inner.lock().unwrap_or_else(poison);
+            let worker = inner
+                .slots
+                .iter_mut()
+                .find(|slot| slot.spec.id == "qwen-e2e")
+                .expect("configured slot");
+            worker.phase = SlotPhase::Resident(Arc::new(LiveWorker {
+                id: "qwen-e2e".to_owned(),
+                model: "qwen-a".to_owned(),
+                addr,
+                key: testkit::API_KEY.to_owned(),
+                context_limit: Some(512),
+                instance_id: Some(named.instance_id.clone()),
+                degradation: None,
+                accounting: None,
+                child: Mutex::new(None),
+                config_path: dir.path().join("worker.json"),
+                drain_outcome: Arc::new(Mutex::new(None)),
+            }));
+            worker.resident_allocs = vec![allocation];
+            worker.worker_grant = Some(Arc::new(grant));
+        }
+        let outcome = manager.refresh_and_reconcile("qwen-e2e");
+        assert_eq!(outcome.withheld, None);
+        assert_eq!(
+            outcome.released_bytes,
+            6 * GIB,
+            "the parent keeps the complete backing the worker reports and releases only its bounded excess"
+        );
+        engine.shutdown();
+    }
 }

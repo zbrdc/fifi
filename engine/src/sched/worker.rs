@@ -162,6 +162,10 @@ struct Shared {
     /// The identity of this started engine, named once by the server when it builds the entry
     /// (`EngineHandle::name_instance`). `None` for an engine no server named.
     instance: OnceLock<EngineInstance>,
+    /// Serializes naming the engine instance with installing the accounting slot. The server
+    /// names the engine as soon as the starter returns while the worker installs the slot after
+    /// a slow load, so both orders must bind the slot deterministically.
+    identity_binding: Mutex<()>,
     effective: OnceLock<Vec<crate::capability::effective::EffectiveSetting>>,
     /// Set by `shutdown`. The worker cancels every job that it has not finished.
     stop: AtomicBool,
@@ -229,6 +233,7 @@ impl Shared {
             accounting: OnceLock::new(),
             kv_transform: OnceLock::new(),
             instance: OnceLock::new(),
+            identity_binding: Mutex::new(()),
             effective: OnceLock::new(),
             stop: AtomicBool::new(false),
             running: Mutex::new(None),
@@ -250,6 +255,29 @@ impl Shared {
             total_kv_cells: AtomicUsize::new(0),
             max_session_cells: AtomicUsize::new(0),
             coalesce: Mutex::new((crate::sched::coalesce::CoalesceConfig::from_env(), false)),
+        }
+    }
+
+    /// Install the execution owner's accounting publication point and bind it to the engine
+    /// identity when naming already ran. The identity-binding lock closes the race with
+    /// [`Self::bind_accounting_identity`] on the naming path, which may run either before or
+    /// after a slow load installs the slot.
+    fn install_accounting_slot(&self, slot: crate::family::mem::accounting_report::AccountingSlot) {
+        let _binding = lock(&self.identity_binding);
+        let _ = self.accounting.set(slot);
+        if let Some(instance) = self.instance.get()
+            && let Some(slot) = self.accounting.get()
+        {
+            slot.set_worker_instance(&instance.instance_id);
+        }
+    }
+
+    /// Apply the engine identity to an accounting slot that was already installed. Holding the
+    /// same lock as [`Self::install_accounting_slot`] makes the binding order deterministic.
+    fn bind_accounting_identity(&self, instance: &EngineInstance) {
+        let _binding = lock(&self.identity_binding);
+        if let Some(slot) = self.accounting.get() {
+            slot.set_worker_instance(&instance.instance_id);
         }
     }
 
@@ -521,10 +549,9 @@ impl EngineHandle {
             .get_or_init(|| crate::family::engine_identity::mint(configured_id))
             .clone();
         // Name the accounting slot too: until it knows its worker, it publishes nothing, so an
-        // anonymous report can never reach a reservation.
-        if let Some(slot) = self.shared.accounting.get() {
-            slot.set_worker_instance(&instance.instance_id);
-        }
+        // anonymous report can never reach a reservation. The worker may install the slot after
+        // this call on a slow load, so the install path applies the identity when it arrives.
+        self.shared.bind_accounting_identity(&instance);
         instance
     }
 
@@ -537,6 +564,13 @@ impl EngineHandle {
             .accounting
             .get()
             .and_then(crate::family::mem::accounting_report::AccountingSlot::latest)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn accounting_slot(
+        &self,
+    ) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        self.shared.accounting.get().cloned()
     }
 
     /// This engine's instance identity, when it was named and `FIFI_ENGINE_IDENTITY` is on.
@@ -1287,7 +1321,7 @@ fn work_loaded<E: ExecutorOps>(
         {
             slot.set_reservation(&id, version);
         }
-        let _ = shared.accounting.set(slot);
+        shared.install_accounting_slot(slot);
     }
     let _ = shared.kv_transform.set(executor.kv_transform());
     if let Some(rows) = stages.pending_effective.into_inner() {

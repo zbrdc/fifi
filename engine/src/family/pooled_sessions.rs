@@ -4614,11 +4614,36 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         };
         let batch = st
             .core
-            .decode(&mut RowStep(&mut self.step), generation, &limits)?;
-        let credit_id = st.slot.inner.borrow().credit_id;
-        self.advance_progressive_populated(credit_id, st.core.history().len())?;
-        self.sync_allocated_cells();
-        Ok(batch)
+            .decode(&mut RowStep(&mut self.step), generation, &limits);
+        let finished = match &batch {
+            Ok(batch) => match batch.finish {
+                Some(crate::tokenizer::DecodeFinish::Cancelled) => Some(true),
+                Some(_) => Some(false),
+                None => None,
+            },
+            Err(_) => Some(true),
+        };
+        let batch = match batch {
+            Ok(batch) => {
+                let credit_id = st.slot.inner.borrow().credit_id;
+                match self.advance_progressive_populated(credit_id, st.core.history().len()) {
+                    Ok(()) => {
+                        self.sync_allocated_cells();
+                        Ok(batch)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        let aborted = match &batch {
+            Err(_) => Some(true),
+            Ok(_) => finished,
+        };
+        if let Some(aborted) = aborted {
+            TokenStepper::on_turn_end(&mut self.step, aborted);
+        }
+        batch
     }
 
     /// A host with a batched body steps the window's rows in one step through the shared window
@@ -4645,6 +4670,19 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         if self.step.batched() {
             let res = crate::family::window::decode_window(self, sessions, generations);
             self.sync_allocated_cells();
+            let turn_end = match &res {
+                Err(_) => Some(true),
+                Ok(rows) => {
+                    let failed = rows.iter().any(|row| row.is_err());
+                    let finished = rows
+                        .iter()
+                        .any(|row| matches!(row, Ok(batch) if batch.finish.is_some()));
+                    (failed || finished).then_some(failed)
+                }
+            };
+            if let Some(aborted) = turn_end {
+                TokenStepper::on_turn_end(&mut self.step, aborted);
+            }
             return res;
         }
         Ok(sessions
@@ -5066,6 +5104,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         &self,
     ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
         Some(Arc::clone(&self.ledger))
+    }
+
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        ExecutorOps::accounting_slot(&self.step)
     }
 
     fn session_capacity_bounds(&self) -> Option<SessionCapacityBounds> {

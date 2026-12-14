@@ -452,6 +452,19 @@ impl StepSpec {
     }
 }
 
+/// Whether the active state's materialized rows belong entirely to the running execution.
+/// Parked, dormant, copy-on-write and shared-block states withhold liveness; planned funded
+/// capacity for future sessions does not change the ownership of rows already materialized here.
+pub(crate) fn accounting_live_scope(
+    active_dormant_session: bool,
+    dormant: bool,
+    cow_pool: bool,
+    active_cow: bool,
+    shares_blocks: bool,
+) -> bool {
+    !active_dormant_session && !dormant && !cow_pool && !active_cow && !shares_blocks
+}
+
 /// What a step reports about the KV it actually opened and backed, so a reservation planned for
 /// another representation can be reconciled against the authoritative decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -552,15 +565,19 @@ impl<'a> LoopStep<'a> {
     pub(crate) fn publish_accounting_if_dirty(&self) -> bool {
         use crate::family::mem::accounting_report::{AccountingReport, CategoryAccounting};
         use crate::family::mem::resource_ledger::ResourceCategory;
-        // Live is stated only when this step can show that every materialized row belongs to the
-        // running execution: no parked session, no copy-on-write part, no funded sessions and no
-        // shared block pool. Otherwise it stays unknown and the parent keeps its commitment.
-        let protected = self.active_dormant_session.is_none()
-            && self.dormant.is_none()
-            && self.cow_pool.is_none()
-            && self.active_cow.is_none()
-            && self.funded_sessions.is_none()
-            && !self.state.shares_blocks();
+        // Live is stated only when this step can show that every materialized row of the active
+        // state belongs to the running execution: no parked session, no copy-on-write part, no
+        // dormant backing and no shared block pool. Planned funded capacity (`funded_sessions`)
+        // only reserves room for future sessions; it does not make this state's materialized
+        // rows unavailable to the running execution. Parked, COW, dormant and shared states still
+        // report live absent so the parent keeps their commitment.
+        let protected = accounting_live_scope(
+            self.active_dormant_session.is_some(),
+            self.dormant.is_some(),
+            self.cow_pool.is_some(),
+            self.active_cow.is_some(),
+            self.state.shares_blocks(),
+        );
         // A change in what this step can prove invalidates the published snapshot: parking moves
         // rows out of the running execution and restoration moves them back, and neither changes
         // the backing generation.
@@ -581,9 +598,8 @@ impl<'a> LoopStep<'a> {
         let materialized = self.cache_rows();
         let global_occupied = self.state.global_kv_occupied_bytes(materialized);
         let sliding_occupied = self.state.sliding_kv_occupied_bytes(materialized);
-        // Live is stated only when this step can show that every materialized row belongs to the
-        // running execution: no parked session, no copy-on-write part, no funded sessions and no
-        // shared block pool. Otherwise it stays unknown and the parent keeps its commitment.
+        // Live follows the same conservative scope check as above; an unavailable occupancy
+        // figure stays absent and withholds authorization for that category.
         let row = |category, backed_bytes, occupied_bytes| CategoryAccounting {
             domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
             category,
@@ -614,8 +630,6 @@ impl<'a> LoopStep<'a> {
                 ],
             },
         )
-    }
-
     }
 
     pub(crate) fn kv_format_label(&self) -> &'static str {

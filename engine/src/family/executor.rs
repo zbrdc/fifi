@@ -2811,6 +2811,13 @@ where
         }
     }
 
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        match self {
+            Self::Plain(a) => a.accounting_slot(),
+            Self::Spec(b) => b.accounting_slot(),
+        }
+    }
+
     fn session_capacity_bounds(&self) -> Option<SessionCapacityBounds> {
         match self {
             Self::Plain(a) => a.session_capacity_bounds(),

@@ -486,6 +486,11 @@ impl ExecutorOps for Probe {
         None
     }
 
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        self.note(|| "accounting_slot".to_string());
+        None
+    }
+
     fn session_capacity_bounds(&self) -> Option<SessionCapacityBounds> {
         self.note(|| "session_capacity_bounds".to_string());
         Some(SessionCapacityBounds {
@@ -704,11 +709,12 @@ enum Query {
     SemanticAnchorsArmed,
     SessionParkTelemetry,
     ResourceLedger,
+    AccountingSlot,
     SessionCapacityBounds,
     CoalesceQualifiedDefault,
 }
 
-const QUERY_COUNT: usize = 23;
+const QUERY_COUNT: usize = 24;
 
 impl Query {
     const ALL: [Query; QUERY_COUNT] = [
@@ -733,6 +739,7 @@ impl Query {
         Query::SemanticAnchorsArmed,
         Query::SessionParkTelemetry,
         Query::ResourceLedger,
+        Query::AccountingSlot,
         Query::SessionCapacityBounds,
         Query::CoalesceQualifiedDefault,
     ];
@@ -764,6 +771,7 @@ impl Query {
             Query::SemanticAnchorsArmed => "semantic_anchors_armed",
             Query::SessionParkTelemetry => "session_park_telemetry_arc",
             Query::ResourceLedger => "resource_ledger_arc",
+            Query::AccountingSlot => "accounting_slot",
             Query::SessionCapacityBounds => "session_capacity_bounds",
             Query::CoalesceQualifiedDefault => "coalesce_qualified_default",
         }
@@ -1102,7 +1110,8 @@ impl RefState {
                     | Query::MoeEvictReport
                     | Query::PrefixReport
                     | Query::SessionParkTelemetry
-                    | Query::ResourceLedger => "None".to_string(),
+                    | Query::ResourceLedger
+                    | Query::AccountingSlot => "None".to_string(),
                     Query::KvTransform => format!("{:?}", KvTransformMeta::default()),
                     Query::SessionParkingArmed => format!("{}", !arm.is_spec()),
                     Query::SemanticAnchorsArmed => format!("{}", arm.is_spec()),
@@ -1344,6 +1353,10 @@ impl<F: ExecutorOps<Session = DecodeSession>> SequenceModel for ForwardWorld<F> 
                     Query::ResourceLedger => (
                         presence(&f.resource_ledger_arc()),
                         presence(&d.resource_ledger_arc()),
+                    ),
+                    Query::AccountingSlot => (
+                        presence(&f.accounting_slot()),
+                        presence(&d.accounting_slot()),
                     ),
                     Query::SessionCapacityBounds => ask!(f, d, session_capacity_bounds),
                     Query::CoalesceQualifiedDefault => ask!(f, d, coalesce_qualified_default),
@@ -1654,7 +1667,7 @@ fn extended_forwarding_campaign_is_opt_in() {
 fn fixed_seed_replay_reproduces_operation_digest() {
     let outcome = run_campaign_with_seed("executor_forwarding.bounded", 256, 1);
     assert_eq!(
-        outcome.digest, "d95e7b915352500878eae5ab07d7b9db34f1a9dd601b3a2fcf67c2945540f675",
+        outcome.digest, "14f2c0e4110ba0eb24b4c454a8639aedbf1bfcbb39a60019f4dd69253682b327",
         "a fixed seed must reproduce the exact generated operation-sequence digest"
     );
 }
@@ -1673,8 +1686,8 @@ fn rotating_seed_exploration_is_opt_in() {
 }
 
 /// The methods of the contract `EitherExecutor` forwards. `history` is compared after every
-/// operation; the other 40 are the 17 mutating operations and the 23 questions above.
-const FORWARDED: usize = 41;
+/// operation; the other 41 are the 17 mutating operations and the 24 questions above.
+const FORWARDED: usize = 42;
 
 /// The methods of the contract `EitherExecutor` does not forward: the wrapper answers the
 /// trait default for them whatever the running arm overrides.
@@ -1820,8 +1833,8 @@ fn every_forwarded_method_reaches_its_arm() {
 fn the_methods_the_forwarder_does_not_forward_are_pinned() {
     assert_eq!(
         FORWARDED + NOT_FORWARDED.len(),
-        66,
-        "the contract's five required and sixty-one default methods"
+        67,
+        "the contract's five required and sixty-two default methods"
     );
     for which in Query::ALL {
         assert!(
