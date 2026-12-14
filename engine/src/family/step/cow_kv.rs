@@ -1748,11 +1748,16 @@ mod cuda {
             if let Some(d) = dormant
                 && d.is_cow_backed()
             {
+                if snap.fed() > 0 && !tokens.is_some_and(|t| t.len() >= snap.fed()) {
+                    return Err(EngError::BadRequest(
+                        "step cow snapshot import with dormant recall requires prompt_tokens covering fed".into(),
+                    ));
+                }
                 let need_blocks = snap.fed().div_ceil(KV8_BT_BLOCK_TOKENS);
-                let usable = pool.pool_rc().borrow().usable_blocks();
-                if need_blocks > usable {
+                let max_usable = pool.pool_rc().borrow().max_blocks().saturating_sub(1);
+                if need_blocks > max_usable {
                     return Err(EngError::ContextLimit(format!(
-                        "step cow snapshot import requires {need_blocks} hot blocks > usable {usable}"
+                        "step cow snapshot import requires {need_blocks} hot blocks > max usable {max_usable}"
                     )));
                 }
             }

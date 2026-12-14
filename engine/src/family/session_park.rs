@@ -10010,12 +10010,19 @@ impl SessionParkStore {
                     for slot in 0..attend_slots {
                         if phys_u32 == crate::sched::paged_pool::NULL_BLOCK {
                             let full_bytes = read_cold_block(slot, full_blocks)?;
+                            let expected_full = slab_layout.block_payload_bytes(block_tokens)?;
+                            if full_bytes.len() != expected_full {
+                                return Err(EngError::Checkpoint(format!(
+                                    "loop step cow cold tail block {full_blocks} slot {slot} byte length {} != expected {expected_full}",
+                                    full_bytes.len()
+                                )));
+                            }
                             let mut sliced =
                                 Vec::with_capacity(slab_layout.block_payload_bytes(tail_rows)?);
                             let mut plane_off = 0usize;
                             for p in slab_layout.planes() {
-                                let head_full = block_tokens * p.unit_bytes;
-                                let head_tail = tail_rows * p.unit_bytes;
+                                let head_full = block_tokens * p.cell_bytes;
+                                let head_tail = tail_rows * p.cell_bytes;
                                 for h in 0..slab_layout.n_kv_head() {
                                     let start = plane_off + h * head_full;
                                     sliced.extend_from_slice(&full_bytes[start..start + head_tail]);
@@ -10180,11 +10187,21 @@ impl SessionParkStore {
             cow_handle.set_namespace(active_ns)?;
         }
         let need_blocks = fed.div_ceil(block_tokens);
-        let other_in_use = cow_pool
+        let max_pool_usable = cow_pool.max_blocks().saturating_sub(1);
+        if allow_cold_split && need_blocks > max_pool_usable {
+            let _ = cow_pool.try_ensure_available_blocks(max_pool_usable)?;
+        }
+        let mut other_in_use = cow_pool
             .in_use_blocks()
             .saturating_sub(cow_handle.hot_block_count());
-        let max_pool_usable = cow_pool.max_blocks().saturating_sub(1);
-        let hot_cap = max_pool_usable.saturating_sub(other_in_use);
+        let mut hot_cap = max_pool_usable.saturating_sub(other_in_use);
+        if allow_cold_split && need_blocks > hot_cap && hot_cap < max_pool_usable {
+            let _ = cow_pool.try_ensure_available_blocks(need_blocks.min(max_pool_usable))?;
+            other_in_use = cow_pool
+                .in_use_blocks()
+                .saturating_sub(cow_handle.hot_block_count());
+            hot_cap = max_pool_usable.saturating_sub(other_in_use);
+        }
         let split_cold = allow_cold_split && need_blocks > hot_cap && hot_cap >= 2;
         let gpu_matched = if split_cold {
             let sink_keep = 2.min(anchor.full_blocks).min(hot_cap.saturating_sub(1));
