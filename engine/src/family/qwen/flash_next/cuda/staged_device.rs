@@ -67,7 +67,7 @@ impl StartSink for GgufCardDevice<'_> {
         let range = step.params()?;
         range
             .buffer()
-            .write_at(&step.stream, range.offset(), &params.to_bytes())
+            .write_at_enqueue(&step.stream, range.offset(), &params.to_bytes())
     }
 
     fn write_stream(&mut self, stream: &[f32]) -> Result<(), EngError> {
@@ -75,7 +75,7 @@ impl StartSink for GgufCardDevice<'_> {
         let range = step.slot(Slot::Stream)?;
         range
             .buffer()
-            .write_at(&step.stream, range.offset(), &f32_le_bytes(stream))
+            .write_at_enqueue(&step.stream, range.offset(), &f32_le_bytes(stream))
     }
 
     /// The GGUF feed stages its own PLE rows on the host (`GgufTokenFeeds`); the start needs no

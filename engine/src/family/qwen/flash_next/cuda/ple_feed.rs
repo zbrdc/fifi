@@ -88,13 +88,11 @@ pub(in crate::family) fn gather_rows(
     rows: &dyn NgramRowSource,
     plan: &RowPlan,
 ) -> Result<Gathered, EngError> {
-    let rows = plan
-        .rows
-        .iter()
-        .map(|&(_, row)| {
-            let row = u64::from(row);
-            Ok((row, rows.row(row)?))
-        })
+    let wanted: Vec<u64> = plan.rows.iter().map(|&(_, row)| u64::from(row)).collect();
+    rows.read_ahead(&wanted);
+    let rows = wanted
+        .into_iter()
+        .map(|row| Ok((row, rows.row(row)?)))
         .collect::<Result<Vec<_>, EngError>>()?;
     Ok(Gathered::Serial(rows))
 }
@@ -918,7 +916,6 @@ impl PleFeed {
         gathered: &Gathered,
         stream: &[f32],
     ) -> Result<Vec<f32>, EngError> {
-        let mut next = self.state.clone();
         let profile = crate::family::qwen::flash_next::cuda::driver::chunk::prof::on();
         let mut t = std::time::Instant::now();
         let out = {
@@ -941,7 +938,7 @@ impl PleFeed {
                 &mut projector,
                 &self.shape,
                 &weights,
-                &mut next,
+                &mut self.state,
                 token,
                 stream,
             )?
@@ -949,7 +946,6 @@ impl PleFeed {
         if profile {
             crate::family::qwen::flash_next::cuda::driver::chunk::prof::add(15, t.elapsed());
         }
-        self.state = next;
         Ok(out)
     }
 

@@ -394,16 +394,13 @@ pub(crate) fn step<P: Projector>(
     }
     tick(20);
 
-    let mut new_ring = vec![0.0f32; shape.ring_len];
     for (c, &n) in normed.iter().enumerate() {
-        let old = &state.ring[c * stride..(c + 1) * stride];
-        let next = &mut new_ring[c * stride..(c + 1) * stride];
-        next[..stride - 1].copy_from_slice(&old[1..]);
-        next[stride - 1] = n;
+        let ring = &mut state.ring[c * stride..(c + 1) * stride];
+        ring.copy_within(1..stride, 0);
+        ring[stride - 1] = n;
     }
 
     state.history = new_history;
-    state.ring = new_ring;
     tick(21);
     Ok(out)
 }

@@ -1730,12 +1730,9 @@ impl<'a> FlashStep<'a> {
         self.ensure_usable()?;
         let result = (|| {
             let flag = self.slot(Slot::Exl3Flag)?;
-            flag.buffer()
-                .write_at(&self.stream, flag.offset(), &[0u8; 4])?;
+            flag.buffer().zero_at(&self.stream, flag.offset(), 4)?;
             let status = self.status_word()?;
-            status
-                .buffer()
-                .write_at(&self.stream, status.offset(), &[0u8; 4])
+            status.buffer().zero_at(&self.stream, status.offset(), 4)
         })();
         self.poison_on(result)
     }

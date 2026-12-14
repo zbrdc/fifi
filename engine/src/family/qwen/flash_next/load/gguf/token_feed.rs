@@ -182,19 +182,17 @@ impl TokenFeeds for GgufTokenFeeds<'_> {
             rows: &pending.rows,
             next: 0,
         };
-        let mut next = self.state.clone();
         let update = ple::step(
             &mut projector,
             &self.shape.ple,
             &w,
-            &mut next,
+            &mut self.state,
             token,
             stream,
         )?;
         if projector.next != pending.rows.len() {
             return Err(EngError::BadRequest("unused GGUF PLE cached rows".into()));
         }
-        self.state = next;
         Ok(update)
     }
     fn reset(&mut self) {
