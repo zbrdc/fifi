@@ -42,6 +42,8 @@ pub(in crate::family::qwen::flash_next) struct GgufCardDevice<'a> {
     reported: Option<BankStats>,
 }
 
+crate::family::mem::accounting_report::forward_accounting_owner!(['a] GgufCardDevice<'a>, step);
+
 impl<'a> GgufCardDevice<'a> {
     /// `moe` must have been built from `step` (`GgufMoeOwner::new`); every bind below checks it.
     pub(super) fn new(step: GgufStep<'a>, moe: GgufMoeOwner<'a>) -> Self {

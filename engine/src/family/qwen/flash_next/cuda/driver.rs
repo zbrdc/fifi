@@ -346,9 +346,7 @@ enum HeadResult {
 }
 
 /// The device side of a token. It is the sink of the token start.
-pub(in crate::family::qwen::flash_next) trait TokenDevice:
-    StartSink + Owner
-{
+pub(in super::super) trait TokenDevice: StartSink + Owner {
     /// Clears the per-token flags (the EXL3 flag and the status word). Called once per token, after
     /// the start is written and before the first layer.
     fn begin_token(&mut self) -> Result<()>;

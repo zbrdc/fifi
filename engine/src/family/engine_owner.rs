@@ -127,6 +127,18 @@ impl<S, R, W, T: Quiesce, C> EngineOwner<S, R, W, T, C> {
     }
 }
 
+impl<S: crate::family::mem::accounting_report::AccountingOwner, R, W, T: Quiesce, C>
+    crate::family::mem::accounting_report::AccountingOwner for EngineOwner<S, R, W, T, C>
+{
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        self.step().accounting_slot()
+    }
+
+    fn publish_accounting(&self) -> bool {
+        self.step().publish_accounting()
+    }
+}
+
 impl<S, R, W, T: Quiesce, C> Drop for EngineOwner<S, R, W, T, C> {
     fn drop(&mut self) {
         // A failed wait leaves nothing to do but free: the context's own teardown drains.

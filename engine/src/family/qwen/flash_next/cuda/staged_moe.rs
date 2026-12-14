@@ -43,6 +43,8 @@ pub(super) struct GgufStep<'a> {
     trunk: &'a GgufTrunk<'a>,
 }
 
+crate::family::mem::accounting_report::forward_accounting_owner!(['a] GgufStep<'a>, step.accounting);
+
 impl<'a> GgufStep<'a> {
     #[cfg(test)]
     pub(super) fn new(

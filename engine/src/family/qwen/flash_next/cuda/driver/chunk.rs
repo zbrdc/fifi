@@ -288,9 +288,7 @@ use crate::family::mem::accounting_report::forward_accounting_owner as forward_o
 
 /// The device side of a chunk. The start writes are the sink of the host feeds at chunk
 /// granularity; every buffer holds `m` rows where the token step holds one.
-pub(in crate::family::qwen::flash_next::cuda) trait ChunkDevice:
-    Owner
-{
+pub(in super::super) trait ChunkDevice: Owner {
     /// Writes the step parameters of the chunk: its first token id, its start position and its
     /// row count.
     fn write_chunk_params(&mut self, token0: i32, pos: i32, m: i32) -> Result<()>;

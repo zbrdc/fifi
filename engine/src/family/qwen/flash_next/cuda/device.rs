@@ -501,8 +501,6 @@ crate::family::mem::accounting_report::forward_accounting_owner!(CardChunkDevice
 
 #[cfg(test)]
 mod accounting_tests {
-    use super::*;
-
     /// The rows a card device states carry the arenas' own bytes and nothing the device cannot
     /// prove: an absent occupancy is not a zero.
     #[test]

@@ -50,6 +50,8 @@ struct GgufRun {
     logits_width: usize,
 }
 
+crate::family::mem::accounting_report::forward_accounting_owner!(GgufRun, step.accounting);
+
 type Owner = EngineOwner<GgufRun, Box<GgufModel>, CudaWeights, DeviceStream, CudaContext>;
 
 /// The token driver of a Flash-Next GGUF over resident experts, for `positions` cached positions:
@@ -215,6 +217,8 @@ pub(in crate::family::qwen::flash_next) struct GgufDevice {
     /// block.
     clock: Marks,
 }
+
+crate::family::mem::accounting_report::forward_accounting_owner!(GgufDevice, owner);
 
 impl StartSink for GgufDevice {
     fn write_step_params(&mut self, token: i32, pos: i32) -> Result<(), EngError> {
