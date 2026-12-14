@@ -269,6 +269,7 @@ impl ExecutorOps for Probe {
             bits: None,
             bpb: None,
             reused_tokens: 0,
+            prefix: None,
         })
     }
 

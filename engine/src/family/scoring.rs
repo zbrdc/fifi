@@ -93,6 +93,9 @@ pub(crate) struct ScoreOutput {
     /// Prompt tokens restored from the executor's prefix store before scoring (zero when
     /// `prefix_reuse` is off, `include_prompt_logprobs` is set, or no cached prefix matched).
     pub(crate) reused_tokens: usize,
+    /// Prefix-store report captured after prefix restore/save and before any post-score cleanup
+    /// reset clears per-request lookup telemetry.
+    pub(crate) prefix: Option<crate::sched::job::PrefixReport>,
 }
 
 impl ScoreOutput {
@@ -152,6 +155,7 @@ impl ScoreOutput {
             bits,
             bpb,
             reused_tokens: 0,
+            prefix: None,
         })
     }
 

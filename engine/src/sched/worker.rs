@@ -2109,7 +2109,11 @@ fn run_score_job<E: ExecutorOps>(
         return EngineState::Ready;
     }
     let result = executor.score(session, &score.request, &generation.cancel);
-    let prefix = executor.prefix_report();
+    let prefix = result
+        .as_ref()
+        .ok()
+        .and_then(|out| out.prefix)
+        .or_else(|| executor.prefix_report());
     sync_prefix_catalog(shared, executor);
     let _ = state.send(JobState::at_job_end(&generation.sampler, None, None));
     // A score is one shot: reset the session before returning so its prompt and continuation

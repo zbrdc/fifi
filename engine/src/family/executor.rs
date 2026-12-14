@@ -664,6 +664,11 @@ pub(crate) trait ExecutorOps {
     fn aligned_tip_checkpoint_piece(&self) -> Option<usize> {
         None
     }
+    /// Lattice granularity enforced by [`Self::save_prefix`] (whether RAM-only or disk-backed),
+    /// or `None` when any token boundary may be saved directly.
+    fn prefix_lattice_piece(&self) -> Option<usize> {
+        self.aligned_tip_checkpoint_piece()
+    }
     /// Saves the session as an entry of the engine's prefix store. `kind` names the save point:
     /// `SaveKind::Root` a pinned root at the end of the first system message, `SaveKind::Periodic`
     /// a periodic checkpoint of a long prompt, and `SaveKind::Tip` the last message boundary. `key`
@@ -1187,14 +1192,20 @@ pub(crate) fn score_serial_session<E: ExecutorOps>(
         .checked_add(request.continuation.len())
         .ok_or_else(|| EngError::BadRequest("score: the context length overflows".into()))?;
     exec.check_prompt(total)?;
-    exec.reset(st)?;
     let mut restored = 0usize;
     let prefix_len = request.prompt.len() - 1;
     let reuse_enabled = !request.include_prompt_logprobs
         && prefix_len > 0
         && (exec.prefix_limits().entries > 0
             || exec.session_parking_armed()
+            || exec.semantic_anchors_armed()
             || exec.has_disk_tier());
+    if reuse_enabled {
+        let completion_hint = u32::try_from(request.continuation.len()).unwrap_or(u32::MAX);
+        exec.reset_for_request(st, request.prompt.len(), Some(completion_hint), true)?;
+    } else {
+        exec.reset(st)?;
+    }
     let prep: Result<()> = (|| {
         if reuse_enabled {
             if cancel.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1208,7 +1219,7 @@ pub(crate) fn score_serial_session<E: ExecutorOps>(
                     "score: restored prefix ({restored}) exceeds prompt prefix ({prefix_len})"
                 )));
             }
-            let align = exec.aligned_tip_checkpoint_piece().unwrap_or(1).max(1);
+            let align = exec.prefix_lattice_piece().unwrap_or(1).max(1);
             let raw_piece = exec.prefill_piece().unwrap_or(256).max(1);
             let piece = if raw_piece.is_multiple_of(align) {
                 raw_piece
@@ -1223,11 +1234,33 @@ pub(crate) fn score_serial_session<E: ExecutorOps>(
                     }
                     exec.prefill(st, chunk)?;
                 }
-                if !cancel.load(std::sync::atomic::Ordering::SeqCst)
-                    && let Err(err) =
-                        exec.save_prefix(st, &request.prompt[..save_at], SaveKind::Tip)
-                {
-                    tracing::debug!(error = ?err, "score: prefix save skipped");
+                if !cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    let save_key = &request.prompt[..save_at];
+                    if !exec.semantic_anchors_armed() || exec.has_disk_tier() {
+                        match exec.save_prefix(st, save_key, SaveKind::Tip) {
+                            Ok(saved) => {
+                                // Finalize any deferred pinned-prefix save (e.g. `Qwen36Cuda`)
+                                // while the saved prefix rows are still live before scoring or
+                                // post-score cleanup resets the session.
+                                if saved && let Err(err) = exec.after_emit() {
+                                    tracing::debug!(error = ?err, "score: deferred prefix finalize skipped");
+                                }
+                            }
+                            Err(err) => {
+                                tracing::debug!(error = ?err, "score: prefix save skipped");
+                            }
+                        }
+                    }
+                    if exec.semantic_anchors_armed()
+                        && let Err(err) = exec.save_semantic_anchor(
+                            st,
+                            save_key,
+                            AnchorKind::TurnPreThink,
+                            cancel,
+                        )
+                    {
+                        tracing::debug!(error = ?err, "score: semantic anchor save skipped");
+                    }
                 }
             }
             let cursor = save_at.max(restored);
@@ -1245,9 +1278,17 @@ pub(crate) fn score_serial_session<E: ExecutorOps>(
         }
         Ok(())
     })();
+    // Capture prefix-store telemetry after restore/save and before `run` (whose pooled cleanup
+    // reset can clear per-request lookup state before the worker reads `prefix_report()`).
+    let prefix = if prep.is_ok() {
+        exec.prefix_report()
+    } else {
+        None
+    };
     let result = match prep {
         Ok(()) => run(exec, st, request, cancel).map(|mut out| {
             out.reused_tokens = restored;
+            out.prefix = prefix;
             out
         }),
         Err(err) => Err(err),
@@ -1672,6 +1713,14 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
             self.step.kept_bytes().is_some(),
             self.has_disk_tier(),
         )
+    }
+
+    fn prefix_lattice_piece(&self) -> Option<usize> {
+        self.reuse
+            .as_ref()
+            .filter(|_| self.step.kept_bytes().is_some())
+            .map(|r| r.piece)
+            .filter(|&p| p > 1)
     }
 
     fn prefill_bank_report(&self) -> Option<PrefillBankReport> {
@@ -2299,6 +2348,14 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
         )
     }
 
+    fn prefix_lattice_piece(&self) -> Option<usize> {
+        self.reuse
+            .as_ref()
+            .filter(|_| self.model.kept_bytes().is_some())
+            .map(|r| r.piece)
+            .filter(|&p| p > 1)
+    }
+
     fn prefill_bank_report(&self) -> Option<PrefillBankReport> {
         self.model.stepper_prefill_bank_report()
     }
@@ -2769,6 +2826,13 @@ where
         match self {
             Self::Plain(a) => a.aligned_tip_checkpoint_piece(),
             Self::Spec(b) => b.aligned_tip_checkpoint_piece(),
+        }
+    }
+
+    fn prefix_lattice_piece(&self) -> Option<usize> {
+        match self {
+            Self::Plain(a) => a.prefix_lattice_piece(),
+            Self::Spec(b) => b.prefix_lattice_piece(),
         }
     }
 
@@ -6663,8 +6727,9 @@ mod tests {
             vec![prompt[3], prompt[4], cont_b[0], cont_b[1]]
         );
 
-        // Unaligned prompt length (prefix_len=5 with piece=2 -> lattice save_at=4) also restores
-        // all 4 lattice tokens and yields bit-exact scores.
+        // Fresh RAM-only executor (no prior aligned call, no disk tier) with unaligned prompt
+        // length (prefix_len=5, piece=2 -> lattice save_at=4) must save on call 1 and restore
+        // all 4 lattice tokens on call 2 with bit-exact parity.
         let unaligned_prompt = vec![0u32, 1, 2, 3, 2, 1];
         let ref_u = ref_exec
             .score(
@@ -6673,19 +6738,41 @@ mod tests {
                 &cancel,
             )
             .unwrap();
-        exec.step.fed_calls.clear();
-        let out_u = exec
+        let mut fresh_unaligned = SerialDecode::new(HistoryStepper::new(), vec![3], 4, 32)
+            .with_reuse(2, None, |_| Ok(()));
+        let mut fresh_st = DecodeSession::default();
+        let out_u1 = fresh_unaligned
             .score(
-                &mut st,
+                &mut fresh_st,
                 &score_request(unaligned_prompt.clone(), cont_b.clone(), false),
                 &cancel,
             )
             .unwrap();
-        assert_eq!(out_u.reused_tokens, 4);
-        assert_eq!(out_u.continuation, ref_u.continuation);
-        assert_eq!(out_u.nll, ref_u.nll);
+        assert_eq!(out_u1.reused_tokens, 0);
+        assert_eq!(out_u1.continuation, ref_u.continuation);
+        assert_eq!(out_u1.nll, ref_u.nll);
         assert_eq!(
-            exec.step.fed_calls,
+            fresh_unaligned
+                .reuse
+                .as_ref()
+                .map(|r| r.store.entries_len() + r.store.roots_len())
+                .unwrap_or(0),
+            1,
+            "fresh RAM-only unaligned prompt must still save its lattice-aligned prefix"
+        );
+        fresh_unaligned.step.fed_calls.clear();
+        let out_u2 = fresh_unaligned
+            .score(
+                &mut fresh_st,
+                &score_request(unaligned_prompt.clone(), cont_b.clone(), false),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(out_u2.reused_tokens, 4);
+        assert_eq!(out_u2.continuation, ref_u.continuation);
+        assert_eq!(out_u2.nll, ref_u.nll);
+        assert_eq!(
+            fresh_unaligned.step.fed_calls,
             vec![
                 unaligned_prompt[3],
                 unaligned_prompt[4],
@@ -6694,6 +6781,78 @@ mod tests {
                 cont_b[1]
             ]
         );
+
+        // Compact scoring path (`top_n == 0` with `supports_compact_scoring() == true`) must also
+        // restore and save prefixes with bit-exact continuation parity.
+        struct CompactHistoryStepper(HistoryStepper);
+        impl TokenStepper for CompactHistoryStepper {
+            const OPERATION: &'static str = "compact_history_score_prefix";
+            fn feed(&mut self, token: u32) -> super::Result<()> {
+                self.0.feed(token)
+            }
+            fn logits(&mut self, token: u32) -> super::Result<Vec<f32>> {
+                self.0.logits(token)
+            }
+            fn supports_compact_scoring(&self) -> bool {
+                true
+            }
+            fn compact_row(
+                &mut self,
+                token: u32,
+                selected: u32,
+                sampler_vocab: usize,
+            ) -> super::Result<Option<crate::family::scoring::CompactRow>> {
+                let logits = self.0.logits(token)?;
+                let scored =
+                    crate::family::scoring::score_row(0, &logits, sampler_vocab, selected, 2)?;
+                Ok(Some(crate::family::scoring::CompactRow {
+                    selected_logprob: scored.logprob,
+                    entropy: scored.entropy,
+                    argmax: scored.argmax,
+                    runner_up: scored.runner_up,
+                    margin: scored.margin,
+                    top: scored.top_logprobs,
+                }))
+            }
+            fn fed(&self) -> usize {
+                self.0.fed()
+            }
+            fn reset(&mut self) -> super::Result<()> {
+                self.0.reset()
+            }
+            fn kept_bytes(&self) -> Option<u64> {
+                self.0.kept_bytes()
+            }
+            fn keep(&mut self) -> super::Result<Kept> {
+                self.0.keep()
+            }
+            fn put_back(&mut self, kept: &Kept) -> super::Result<()> {
+                self.0.put_back(kept)
+            }
+        }
+        let compact_req = crate::family::scoring::ScoreRequest {
+            prompt: prompt.clone(),
+            continuation: cont_b.clone(),
+            top_n: 0,
+            include_prompt_logprobs: false,
+        };
+        let mut ref_compact =
+            SerialDecode::new(CompactHistoryStepper(HistoryStepper::new()), vec![3], 4, 32);
+        let mut ref_cst = DecodeSession::default();
+        let ref_c = ref_compact
+            .score(&mut ref_cst, &compact_req, &cancel)
+            .unwrap();
+        let mut compact_exec =
+            SerialDecode::new(CompactHistoryStepper(HistoryStepper::new()), vec![3], 4, 32)
+                .with_reuse(2, None, |_| Ok(()));
+        let mut cst = DecodeSession::default();
+        let out_c1 = compact_exec.score(&mut cst, &compact_req, &cancel).unwrap();
+        assert_eq!(out_c1.reused_tokens, 0);
+        assert_eq!(out_c1.continuation, ref_c.continuation);
+        let out_c2 = compact_exec.score(&mut cst, &compact_req, &cancel).unwrap();
+        assert_eq!(out_c2.reused_tokens, 4);
+        assert_eq!(out_c2.continuation, ref_c.continuation);
+        assert_eq!(out_c2.nll, ref_c.nll);
 
         // include_prompt_logprobs must bypass prefix restore so every prompt position is scored.
         let out_prompt = exec
@@ -6728,5 +6887,220 @@ mod tests {
             0,
             "cancelled prefix prefill must not save partial state"
         );
+    }
+
+    #[test]
+    fn score_serial_session_honors_reset_for_request_after_emit_prefix_report_and_semantic_anchors()
+    {
+        use crate::family::session_park::AnchorKind;
+        use crate::sched::job::{PrefixHit, PrefixReport};
+        use std::sync::atomic::AtomicBool;
+
+        struct ContractExec {
+            semantic: bool,
+            has_disk: bool,
+            events: Vec<String>,
+            saved_key: Option<Vec<u32>>,
+            report: PrefixReport,
+        }
+
+        impl ContractExec {
+            fn new(semantic: bool, has_disk: bool) -> Self {
+                Self {
+                    semantic,
+                    has_disk,
+                    events: Vec::new(),
+                    saved_key: None,
+                    report: PrefixReport {
+                        entries: 0,
+                        bytes: 0,
+                        hit: PrefixHit::Miss,
+                        uncached_shared: 0,
+                        shadow: None,
+                        restore_drops: 0,
+                        evictions: 0,
+                        save_side: crate::family::session::SaveSideTotals::default(),
+                        tier: crate::sched::job::PrefixTier::default(),
+                    },
+                }
+            }
+        }
+
+        impl ExecutorOps for ContractExec {
+            type Session = DecodeSession;
+            fn check_prompt(&self, _prompt_tokens: usize) -> super::Result<()> {
+                Ok(())
+            }
+            fn history<'s>(&self, st: &'s Self::Session) -> &'s [u32] {
+                st.history()
+            }
+            fn reset(&mut self, _st: &mut Self::Session) -> super::Result<()> {
+                self.events.push("reset".into());
+                self.report.hit = PrefixHit::Miss;
+                Ok(())
+            }
+            fn reset_for_request(
+                &mut self,
+                _st: &mut Self::Session,
+                prompt_tokens: usize,
+                completion_limit: Option<u32>,
+                has_prefix_boundary: bool,
+            ) -> super::Result<()> {
+                self.events.push(format!(
+                    "reset_for_request:{prompt_tokens}:{completion_limit:?}:{has_prefix_boundary}"
+                ));
+                Ok(())
+            }
+            fn prefill(&mut self, _st: &mut Self::Session, toks: &[u32]) -> super::Result<()> {
+                self.events.push(format!("prefill:{}", toks.len()));
+                Ok(())
+            }
+            fn decode(
+                &mut self,
+                _st: &mut Self::Session,
+                _generation: &mut GenerationState,
+            ) -> super::Result<DecodeBatch> {
+                unreachable!()
+            }
+            fn after_emit(&mut self) -> super::Result<()> {
+                self.events.push("after_emit".into());
+                Ok(())
+            }
+            fn boundary(&mut self, _st: &mut Self::Session) {
+                self.events.push("boundary".into());
+            }
+            fn prefix_limits(&self) -> StoreLimits {
+                StoreLimits {
+                    roots: 1,
+                    entries: usize::from(!self.semantic),
+                }
+            }
+            fn semantic_anchors_armed(&self) -> bool {
+                self.semantic
+            }
+            fn has_disk_tier(&self) -> bool {
+                self.has_disk
+            }
+            fn save_prefix(
+                &mut self,
+                _st: &Self::Session,
+                key: &[u32],
+                _kind: SaveKind,
+            ) -> super::Result<bool> {
+                self.events.push(format!("save_prefix:{}", key.len()));
+                self.saved_key = Some(key.to_vec());
+                self.report.entries = 1;
+                Ok(true)
+            }
+            fn save_semantic_anchor(
+                &mut self,
+                _st: &Self::Session,
+                key: &[u32],
+                kind: AnchorKind,
+                _cancel: &AtomicBool,
+            ) -> super::Result<bool> {
+                self.events
+                    .push(format!("save_semantic_anchor:{}:{kind:?}", key.len()));
+                self.saved_key = Some(key.to_vec());
+                self.report.entries = 1;
+                Ok(true)
+            }
+            fn restore_prefix_under(
+                &mut self,
+                _st: &mut Self::Session,
+                prompt: &[u32],
+                tip: usize,
+            ) -> super::Result<usize> {
+                self.events.push(format!("restore:{tip}"));
+                if let Some(saved) = &self.saved_key
+                    && saved.len() < tip
+                    && prompt.starts_with(saved)
+                {
+                    self.report.hit = PrefixHit::Tip;
+                    return Ok(saved.len());
+                }
+                self.report.hit = PrefixHit::Miss;
+                Ok(0)
+            }
+            fn prefix_report(&self) -> Option<PrefixReport> {
+                Some(self.report)
+            }
+        }
+
+        let cancel = AtomicBool::new(false);
+        let req = score_request(vec![1, 2, 3, 4, 5], vec![6, 7], false);
+        let run_with_cleanup_reset = |exec: &mut ContractExec,
+                                      st: &mut DecodeSession,
+                                      r: &crate::family::scoring::ScoreRequest,
+                                      _: &AtomicBool| {
+            exec.events.push("run".into());
+            // Simulate `PooledSessions::score` wiping per-request lookup report on reset.
+            exec.reset(st)?;
+            crate::family::scoring::ScoreOutput::from_records(
+                r.prompt.len(),
+                r.continuation.len(),
+                vec![None; r.prompt.len()],
+                Vec::new(),
+            )
+        };
+
+        // 1. Standard / deferred pinned prefix path: `reset_for_request` runs before restore,
+        // `after_emit` runs after `save_prefix` and before `run`, and `out.prefix` preserves the
+        // `PrefixHit::Full` report even after `run` calls `reset()`.
+        let mut exec = ContractExec::new(false, false);
+        let mut st = DecodeSession::default();
+        let out1 =
+            super::score_serial_session(&mut exec, &mut st, &req, &cancel, run_with_cleanup_reset)
+                .unwrap();
+        assert_eq!(out1.reused_tokens, 0);
+        assert_eq!(
+            exec.events,
+            vec![
+                "reset_for_request:5:Some(2):true",
+                "restore:5",
+                "prefill:4",
+                "save_prefix:4",
+                "after_emit",
+                "prefill:1",
+                "run",
+                "reset",
+                "boundary",
+            ]
+        );
+        exec.events.clear();
+        let out2 =
+            super::score_serial_session(&mut exec, &mut st, &req, &cancel, run_with_cleanup_reset)
+                .unwrap();
+        assert_eq!(out2.reused_tokens, 4);
+        assert_eq!(out2.prefix.map(|p| p.hit), Some(PrefixHit::Tip));
+        // Even though `run` wiped `exec.report.hit` back to `Miss`, `out2.prefix` preserved `Tip`.
+        assert_eq!(exec.prefix_report().map(|p| p.hit), Some(PrefixHit::Miss));
+
+        // 2. Honeycomb semantic anchor mode (`semantic_anchors_armed() == true && !has_disk_tier()`):
+        // must save via `save_semantic_anchor(TurnPreThink)` and NOT legacy `save_prefix`.
+        let mut sem = ContractExec::new(true, false);
+        let out_sem1 =
+            super::score_serial_session(&mut sem, &mut st, &req, &cancel, run_with_cleanup_reset)
+                .unwrap();
+        assert_eq!(out_sem1.reused_tokens, 0);
+        assert_eq!(
+            sem.events,
+            vec![
+                "reset_for_request:5:Some(2):true",
+                "restore:5",
+                "prefill:4",
+                "save_semantic_anchor:4:TurnPreThink",
+                "prefill:1",
+                "run",
+                "reset",
+                "boundary",
+            ]
+        );
+        sem.events.clear();
+        let out_sem2 =
+            super::score_serial_session(&mut sem, &mut st, &req, &cancel, run_with_cleanup_reset)
+                .unwrap();
+        assert_eq!(out_sem2.reused_tokens, 4);
+        assert_eq!(out_sem2.prefix.map(|p| p.hit), Some(PrefixHit::Tip));
     }
 }
