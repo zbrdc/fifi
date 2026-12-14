@@ -447,13 +447,18 @@ impl CrossProcessSnapshot {
     /// A free floor is a shared minimum, never backing or spending authority.
     /// A surviving claim keeps it visible even after the parent disappears.
     pub(crate) fn device_free_floor(&self, key: Option<&str>, local: &LocalPhysicalState) -> u64 {
-        self.peers.iter()
+        self.peers
+            .iter()
             .filter(|p| device_keys_share_pool(key, p.device_key.as_deref()))
             .map(|p| &p.state)
             .chain(std::iter::once(local))
-            .map(|state| state.issued_grants.iter()
-                .filter_map(|g| g.device_set.map(|set| set.free_floor))
-                .fold(state.claim_free_floor, u64::max))
+            .map(|state| {
+                state
+                    .issued_grants
+                    .iter()
+                    .filter_map(|g| g.device_set.map(|set| set.free_floor))
+                    .fold(state.claim_free_floor, u64::max)
+            })
             .max()
             .unwrap_or(0)
     }

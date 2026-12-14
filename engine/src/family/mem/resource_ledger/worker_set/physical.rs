@@ -390,6 +390,8 @@ fn startup_child(input: &mut impl Iterator<Item = std::io::Result<String>>) {
         assert_eq!(book.domain_headroom(DiscreteDevice), next + replacement);
     }
     assert_eq!(group.ledgers[0].domain_headroom(HostRam), PAIR_SLOTS);
+    let startup = [0, 1].map(|i| probe.phase_peak(i) as u64);
+    probe.assert_no_allocation_since_checkpoint();
     probe.checkpoint("startup");
     println!("STARTUP_READY {}", live_device_bytes());
     std::io::stdout().flush().unwrap();
@@ -423,6 +425,10 @@ fn startup_child(input: &mut impl Iterator<Item = std::io::Result<String>>) {
         );
         assert_eq!(ctx.workspace_bytes() as u64, replacement);
         assert_eq!(book.domain_headroom(DiscreteDevice), old);
+        assert_eq!(
+            probe.phase_peak(i as i32) as u64,
+            startup[i] + grown.layout().bytes().unwrap() as u64 + replacement
+        );
         assert_eq!(states[i].export_state(stream).unwrap(), prefix);
         grown
     });

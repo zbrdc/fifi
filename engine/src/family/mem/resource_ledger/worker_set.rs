@@ -220,31 +220,31 @@ impl ResourceLedger {
             let ledger = &stage.ledger;
             let bridge = &bridges[i];
             let book = &books[i];
-            let cp = CrossProcessLock::Locked {
-                bridge,
-                guard: &lock,
-            };
-            let check = |domain, category, bytes| {
-                ledger
-                    .check_headroom_with_cp_locked(cp, book, stage.owner, domain, category, bytes)
-                    .map_err(|e| refuse(&format!("{}: {e}", stage.key)))
-            };
             let mut state = ledger.local_physical_state_locked(book);
             let peers = bridge.snapshot_peers_locked(&lock)?;
-            let available = ledger.separate_pool_headroom(
-                bridge,
-                book,
-                &peers,
-                &state,
-                DiscreteDevice,
-                stage.free_floor,
-            );
-            if stage.bytes > available {
-                return Err(refuse(&format!(
-                    "{}: discrete_device needs {}B, available {available}B after free floor",
-                    stage.key, stage.bytes
-                )));
-            }
+            let check = |domain, category, requested_bytes| {
+                let available_bytes = ledger.separate_pool_headroom(
+                    bridge,
+                    book,
+                    &peers,
+                    &state,
+                    domain,
+                    stage.free_floor,
+                );
+                if requested_bytes > available_bytes {
+                    let err = ResourceReserveError {
+                        owner: stage.owner,
+                        domain,
+                        category,
+                        requested_bytes,
+                        available_bytes,
+                        reason: "insufficient physical domain headroom",
+                    };
+                    return Err(refuse(&format!("{}: {err}", stage.key)));
+                }
+                Ok(())
+            };
+            check(DiscreteDevice, ExecutionWorkspace, stage.bytes)?;
             if i == 0 {
                 check(HostRam, StagingBuffers, host)?;
                 let available = peers.headroom_for_self(
@@ -607,12 +607,11 @@ fn worker_free_floors_are_shared_per_device_and_survive_orphaning() {
         stage(dir.path(), b, 30, 15, 32),
         stage(dir.path(), a, 100, 40, 32),
     ];
-    let remaining = || {
-        other
-            .each_ref()
+    let remaining = |set: &[StageDemand; 2]| {
+        set.each_ref()
             .map(|s| s.ledger.domain_headroom(DiscreteDevice))
     };
-    assert_eq!(remaining(), [15, 40]);
+    assert_eq!(remaining(&other), [15, 40]);
     other[0].free_floor = 6;
     assert!(issue(&other).is_err());
     other[0].free_floor = 5;
@@ -655,14 +654,9 @@ fn worker_free_floors_are_shared_per_device_and_survive_orphaning() {
         assert_eq!(children[i].domain_headroom(DiscreteDevice), stages[i].bytes);
     }
     drop(grants);
-    let remaining = || {
-        other
-            .each_ref()
-            .map(|s| s.ledger.domain_headroom(DiscreteDevice))
-    };
-    assert_eq!(remaining(), [25, 80]);
+    assert_eq!(remaining(&other), [25, 80]);
     drop(children);
-    assert_eq!(remaining(), [30, 100]);
+    assert_eq!(remaining(&other), [30, 100]);
 }
 
 #[test]

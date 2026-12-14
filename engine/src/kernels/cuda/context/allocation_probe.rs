@@ -35,6 +35,10 @@ impl AllocationProbe {
         }
     }
 
+    pub(crate) fn phase_peak(&self, card: c_int) -> usize {
+        ACTIVE.with_borrow(|a| a.as_ref().unwrap()[&card].peak)
+    }
+
     pub(crate) fn assert_no_allocation_since_checkpoint(&self) {
         ACTIVE.with_borrow(|a| {
             for (card, bytes) in a.as_ref().unwrap() {
