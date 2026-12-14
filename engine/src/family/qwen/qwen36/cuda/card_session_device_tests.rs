@@ -506,6 +506,65 @@ pub(super) fn rig_weights(
     Ok((dir, weights, names))
 }
 
+// Bound each window by host-visible outputs; keep raw timestamps for joining
+// with external per-device counters. No model loads or per-token I/O here.
+fn measure_warm_session(
+    session: &mut CardSession,
+    row: &[f32],
+    greedy: &[u32],
+    vocab: usize,
+) -> Result<(), EngError> {
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    let wall = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    };
+    const REPEATS: usize = 512;
+    assert_eq!(greedy.len(), 4);
+    println!("SESSION_GREEDY tokens={greedy:?}");
+    for phase in ["prefill", "generate"] {
+        let mut samples = Vec::with_capacity(REPEATS);
+        let begin = wall();
+        let clock = Instant::now();
+        for _ in 0..REPEATS {
+            TokenStepper::reset(session)?;
+            if phase == "prefill" {
+                session.feed(0)?;
+                session.feed(1)?;
+                let output = session.logits(2)?;
+                assert_eq!(output.len(), row.len());
+                assert!(
+                    row.iter()
+                        .zip(output)
+                        .all(|(x, y)| x.to_bits() == y.to_bits())
+                );
+            } else {
+                let mut sampler = crate::family::sampler::Sampler::greedy();
+                let mut token = 0;
+                let mut times = [0u128; 4];
+                for (elapsed, expected) in times.iter_mut().zip(greedy) {
+                    let start = Instant::now();
+                    token = session.next_token(token, &mut sampler, vocab)?;
+                    *elapsed = start.elapsed().as_nanos();
+                    assert_eq!(token, *expected);
+                }
+                samples.push(times);
+            }
+        }
+        let elapsed = clock.elapsed().as_nanos();
+        let end = wall();
+        println!(
+            "SESSION_WINDOW phase={phase} requests={REPEATS} begin_ns={begin} end_ns={end} elapsed_ns={elapsed}"
+        );
+        for times in samples {
+            println!("SESSION_TOKENS ns={times:?}");
+        }
+    }
+    Ok(())
+}
+
 fn run_session_rig(
     name: &'static str,
     devices: [usize; 2],
@@ -660,6 +719,10 @@ fn run_session_rig(
         host_base.0
     };
     session.set_compact_greedy_for_test(false);
+
+    if !compare_async && (devices == [0, 0] || matches!(route, RingTransport::HostStaged)) {
+        measure_warm_session(&mut session, &row, &base, vocab)?;
+    }
 
     // Compact device-greedy must stand down when grammar masking, logit_bias, min_tokens EOS ban,
     // or logprobs capture is armed, matching full host sampling bit-for-bit on two cards.
