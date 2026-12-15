@@ -46,6 +46,7 @@ pub(crate) fn unknown_device_ref() -> DeviceRef {
         cuda_runtime: None,
         unified_addressing: None,
         managed_memory: None,
+        integrated: None,
         pcie_link: None,
     }
 }
@@ -2632,6 +2633,7 @@ mod tests {
             cuda_runtime: None,
             unified_addressing: Some(true),
             managed_memory: Some(true),
+            integrated: Some(false),
             pcie_link: None,
         };
         VmmDeviceCapabilities::evaluate(

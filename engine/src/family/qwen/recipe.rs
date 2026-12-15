@@ -83,6 +83,8 @@ pub(crate) struct Model {
     /// The experts of a routed feed-forward and how many a row keeps.
     pub(crate) experts: Option<(usize, usize)>,
     pub(crate) rope: RopePlan,
+    /// The checkpoint's own identity: its declared architecture and weight format.
+    pub(crate) identity: crate::family::kv_format::policy::CheckpointIdentity,
 }
 
 /// The architecture name of the routed-expert models of the lineage.
@@ -183,6 +185,8 @@ pub(crate) fn routed_experts_with_override(
             experts: true,
         },
         experts: Some((count("expert_count")?, count("expert_used_count")?)),
+        identity: crate::family::kv_format::policy::checkpoint_identity(header)
+            .map_err(|e| reject(format!("{e:?}")))?,
         rope: RopePlan {
             dims: yarn.rotary_dim(),
             sections: [yarn.pair_count(), 0, 0, 0],

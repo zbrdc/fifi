@@ -6637,6 +6637,7 @@ mod tests {
             cuda_runtime: None,
             unified_addressing: None,
             managed_memory: None,
+            integrated: None,
             pcie_link: None,
         };
         let dev_sm89 = crate::family::execution_identity::DeviceRef {

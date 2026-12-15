@@ -293,9 +293,15 @@ fn attn_row(shape: &LoopShape) -> usize {
 
 /// The looped model of the lineage: the visits of `plan` over dense blocks with fused delta
 /// inputs.
-pub(crate) fn looped(shape: &LoopShape, plan: &LoopPlan, rope: &RopePlan) -> Model {
+pub(crate) fn looped(
+    shape: &LoopShape,
+    plan: &LoopPlan,
+    rope: &RopePlan,
+    identity: crate::family::kv_format::policy::CheckpointIdentity,
+) -> Model {
     Model {
         family: "sensenova",
+        identity,
         shape: *shape,
         visits: plan.visits(),
         blocks: Blocks {
@@ -353,7 +359,7 @@ impl StepSpec {
             conv_kernel: shape.conv_kernel,
             conv_dim: shape.conv_dim(),
         };
-        let plan_spec = LoopStep::plan_spec(model)?;
+        let plan_spec = LoopStep::plan_spec(model, q8_kv)?;
         Ok(Self {
             family,
             shape: *shape,
@@ -444,17 +450,79 @@ impl StepSpec {
     }
 }
 
+/// What a step reports about the KV it actually opened and backed, so a reservation planned for
+/// another representation can be reconciled against the authoritative decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    dead_code,
+    reason = "the worker report seam; consumed once the engine row carries it"
+)]
+pub(crate) struct KvAccounting {
+    /// The plane pair and transform this step opened with.
+    pub(crate) representation: String,
+    /// Bumped whenever this step's state backing is reallocated, so a report is never applied to
+    /// backing it no longer describes.
+    pub(crate) allocation_generation: u64,
+    /// The KV bytes this step has backed, before physical granularity rounding.
+    pub(crate) backed_bytes: u64,
+}
+
 impl<'a> LoopStep<'a> {
-    fn q8_kv_qualified(model: &Model) -> bool {
-        let s = &model.shape;
-        let qwen36 = model.family == "qwen"
-            && model.experts.is_some()
-            && s.heads_q == 16
-            && s.heads_kv == 2
-            && s.head_dim == 256;
-        let sensenova_gqa4 =
-            model.family == "sensenova" && s.heads_q == 16 && s.heads_kv == 4 && s.head_dim == 256;
-        qwen36 || sensenova_gqa4
+    /// The step's `Int8G32` answer: conservative while no device has been selected, and resolved
+    /// through the shared precision policy once one has. An explicit `FIFI_STEP_KV_FORMAT` keeps
+    /// its precedence over the automatic answer in both stages.
+    /// The authoritative KV accounting this step answers reconciliation with: the representation
+    /// it actually opened with, the generation of that backing, and the bytes its state has
+    /// backed. These are facts the step owns; nothing here re-derives them from a plan.
+    #[allow(
+        dead_code,
+        reason = "the worker report seam; consumed once the engine row carries it"
+    )]
+    pub(crate) fn kv_accounting(&self) -> KvAccounting {
+        let (global_kv_backed, _, _) = self.state.category_backed_bytes();
+        KvAccounting {
+            representation: format!("{}:{}", self.kv_format_label(), self.kv_transform_label()),
+            allocation_generation: self.state.backing_generation(),
+            backed_bytes: global_kv_backed,
+        }
+    }
+
+    pub(crate) fn q8_kv(ctx: Option<&CudaContext>, model: &Model) -> Result<bool, EngError> {
+        let (_, slots) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
+        crate::family::kv_format::policy::step_int8_kv(
+            "step.kv_precision",
+            &model.shape,
+            &model.identity,
+            model.experts,
+            ctx.and_then(|ctx| ctx.device_ref().ok()),
+            slots.attend,
+            crate::family::kv_format::policy::KvStepRequest::of_override(
+                crate::family::step::parse_step_kv_format_override(
+                    std::env::var("FIFI_STEP_KV_FORMAT").ok().as_deref(),
+                ),
+            ),
+            crate::family::step::step_kv_experimental_opt_in(),
+        )
+    }
+
+    /// [`Self::q8_kv`] for a caller that already knows which form it asks for.
+    #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn q8_kv_requested(
+        ctx: Option<&CudaContext>,
+        model: &Model,
+        request: crate::family::kv_format::policy::KvStepRequest,
+    ) -> Result<bool, EngError> {
+        let (_, slots) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
+        crate::family::kv_format::policy::step_int8_kv(
+            "step.kv_precision",
+            &model.shape,
+            &model.identity,
+            model.experts,
+            ctx.and_then(|ctx| ctx.device_ref().ok()),
+            slots.attend,
+            request,
+            crate::family::step::step_kv_experimental_opt_in(),
+        )
     }
 
     pub(crate) fn kv_format_label(&self) -> &'static str {
@@ -467,20 +535,6 @@ impl<'a> LoopStep<'a> {
 
     pub(crate) fn kv_transform_label(&self) -> String {
         self.kv_transform.tag()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn default_q8_kv(model: &Model) -> bool {
-        let s = &model.shape;
-        // This step's layers come from `qwen::recipe::layers`, which builds rotary reads only: a
-        // sparse visit is built by the generic recipe (family/recipe.rs), which takes no Int8
-        // default. `mix_sparse` still refuses q8_1 by name if a caller ever asks for it.
-        attend::step_q8_kv_enabled_with_default(
-            s.heads_q,
-            s.heads_kv,
-            s.head_dim,
-            Self::q8_kv_qualified(model),
-        )
     }
 
     pub(crate) fn flint_kv_bytes_per_cell_for(
@@ -501,16 +555,19 @@ impl<'a> LoopStep<'a> {
         )
     }
 
-    pub(crate) fn kv_bytes_per_cell_for(model: &Model) -> Result<u64, EngError> {
-        let spec = Self::plan_spec(model)?;
+    /// Plans the cache bytes per cell for this model on this target. The device record is
+    /// required, not optional: an explicit compact request is refused without authoritative
+    /// device facts, and a planner that passed none refused every served card-step load under
+    /// the explicit form (review finding N1). Callers that hold no context cannot plan here.
+    pub(crate) fn kv_bytes_per_cell_for(ctx: &CudaContext, model: &Model) -> Result<u64, EngError> {
+        let spec = Self::plan_spec(model, Self::q8_kv(Some(ctx), model)?)?;
         let pair = spec.resolved_kv_pair()?;
         attend::kv_pair_bytes_per_cell(spec.attend_slots, spec.heads_kv, spec.head_dim, pair)
     }
 
-    pub(crate) fn plan_spec(model: &Model) -> Result<StepPlanSpec, EngError> {
+    pub(crate) fn plan_spec(model: &Model, q8: bool) -> Result<StepPlanSpec, EngError> {
         let (s, r) = (&model.shape, &model.rope);
         let (layers, sl) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
-        let q8 = Self::q8_kv_qualified(model);
         let oc = r.original_context;
         let rp = (r.dims, r.sections, r.freq_base, r.factor, oc);
         let rec = s.delta_value_heads * s.delta_key_dim * s.delta_value_dim;
@@ -561,7 +618,7 @@ impl<'a> LoopStep<'a> {
     /// attention visits.
     #[cfg(test)]
     pub(crate) fn bytes_per_position(model: &Model) -> Result<u64, EngError> {
-        step_bytes_per_position(&Self::plan_spec(model)?)
+        step_bytes_per_position(&Self::plan_spec(model, Self::q8_kv(None, model)?)?)
     }
 
     /// The executor with the deepest cache the device admits, up to `trained` (or an explicit
@@ -612,7 +669,7 @@ impl<'a> LoopStep<'a> {
         expert_store: &mut Option<CompactedExpertStore>,
         prefill_rows: usize,
     ) -> Result<Self, EngError> {
-        let spec = Self::plan_spec(model)?;
+        let spec = Self::plan_spec(model, Self::q8_kv(Some(&ctx), model)?)?;
         Self::open_spec_planned(
             ctx,
             weights,
@@ -798,13 +855,14 @@ impl<'a> LoopStep<'a> {
         cache_rows: usize,
     ) -> Result<Self, EngError> {
         let mut none_store = None;
+        let q8_kv = Self::q8_kv(Some(&ctx), model)?;
         Self::open_model_with_config(
             ctx,
             weights,
             model,
             routing,
             cache_rows,
-            Self::default_q8_kv(model),
+            q8_kv,
             DormantExecConfig::from_env()?,
             &mut none_store,
             false,

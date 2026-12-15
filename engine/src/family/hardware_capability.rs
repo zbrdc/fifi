@@ -254,6 +254,7 @@ fn device_ref_of(device: &tuning::DeviceFacts) -> DeviceRef {
         cuda_runtime: None,
         unified_addressing: None,
         managed_memory: None,
+        integrated: None,
         pcie_link: (device.pcie_link != (0, 0)).then_some(device.pcie_link),
     }
 }
@@ -710,10 +711,11 @@ mod tests {
     }
 
     /// The keys a device descriptor carries, in the order `object_keys` returns them.
-    const DEVICE_REF_KEYS: [&str; 10] = [
+    const DEVICE_REF_KEYS: [&str; 11] = [
         "compute_capability",
         "cuda_runtime",
         "driver",
+        "integrated",
         "managed_memory",
         "name",
         "pcie_link",
@@ -844,6 +846,7 @@ mod tests {
             cuda_runtime: None,
             unified_addressing: None,
             managed_memory: None,
+            integrated: None,
             pcie_link: None,
         });
         let device_json = serde_json::to_value(&with_device).expect("json");

@@ -105,7 +105,12 @@ fn open_rig(what: &str) -> Option<Rig> {
     }
     let (file, weights) = open_host()?;
     let ctx = Rc::new(CudaContext::new().unwrap());
-    let model = looped(weights.shape(), weights.plan(), weights.rope());
+    let model = looped(
+        weights.shape(),
+        weights.plan(),
+        weights.rope(),
+        crate::family::kv_format::policy::CheckpointIdentity::fixture(),
+    );
     let loaded = super::serve::load_model(&ctx, &file, &model).unwrap();
     let projector = weights.projector();
     Some((ctx, loaded, weights, projector))
@@ -139,7 +144,12 @@ fn open_card<'a>(
     weights: &LoopWeights,
     cache_rows: usize,
 ) -> LoopStep<'a> {
-    let model = super::step::looped(weights.shape(), weights.plan(), weights.rope());
+    let model = super::step::looped(
+        weights.shape(),
+        weights.plan(),
+        weights.rope(),
+        crate::family::kv_format::policy::CheckpointIdentity::fixture(),
+    );
     LoopStep::open_model_with_kv(
         ctx.clone(),
         loaded,
@@ -2671,6 +2681,7 @@ fn the_served_stepper_matches_the_direct_walk_and_resets_to_a_fresh_card() {
         stepper_host.shape(),
         stepper_host.plan(),
         stepper_host.rope(),
+        crate::family::kv_format::policy::CheckpointIdentity::fixture(),
     );
     let mut card = CardStep::new(step, &file, &model).unwrap();
 
@@ -2911,6 +2922,7 @@ fn dormant_loopstep_arm_d_exactness_cancellation_and_graph_replay() {
     let visits: Vec<Visit> = every_nth_attends(4, 4);
     let model = Model {
         family: "sensenova",
+        identity: crate::family::kv_format::policy::CheckpointIdentity::fixture(),
         shape,
         visits,
         blocks: Blocks {
@@ -3985,7 +3997,7 @@ fn sensenova_dflash2_long_context_sweep() {
     let hidden = model.shape.hidden;
 
     // 1. Measure memory competition via `LoopStep::open_planned` (admitted context ceiling).
-    let q8_kv_default = LoopStep::default_q8_kv(&model);
+    let q8_kv_default = LoopStep::q8_kv(None, &model).expect("the pre-placement KV form");
     let bytes_per_pos = LoopStep::bytes_per_position(&model).expect("bytes_per_position");
     let embed_table_bytes = gguf
         .header()
@@ -4518,6 +4530,7 @@ fn loop_step_multi_session_exact_dormant_parity_grow_snapshot_and_drop_cleanup()
     let visits: Vec<Visit> = every_nth_attends(4, 4);
     let model = Model {
         family: "sensenova",
+        identity: crate::family::kv_format::policy::CheckpointIdentity::fixture(),
         shape,
         visits,
         blocks: Blocks {
@@ -5108,7 +5121,7 @@ fn sensenova_dflash2_multiturn_coding_bench() {
         let cache_rows = max_total_tokens;
         let root_pos = (4096usize.min(aligned_ctx / 2) / PIECE) * PIECE;
 
-        let q8_kv_active = LoopStep::default_q8_kv(&model);
+        let q8_kv_active = LoopStep::q8_kv(None, &model).expect("the pre-placement KV form");
         eprintln!(
             "\n=== Multi-turn coding benchmark: ctx={aligned_ctx} turns={num_turns} gen={gen_tokens} cache_rows={cache_rows} q8_kv={q8_kv_active} ==="
         );
@@ -5855,6 +5868,7 @@ impl SynthG4Fixture {
         let visits: Vec<Visit> = every_nth_attends(4, 4);
         let model = Model {
             family: "sensenova",
+            identity: crate::family::kv_format::policy::CheckpointIdentity::fixture(),
             shape,
             visits,
             blocks: Blocks {
@@ -6057,8 +6071,9 @@ fn loopstep_group4_q8_batched_window_parity_and_graph_replay() {
     }
 
     let f: &'static SynthG4Fixture = Box::leak(Box::new(SynthG4Fixture::open()));
-    // Pin default-on allowlist and format-identity separation (Int8G32 vs F16).
-    assert!(LoopStep::default_q8_kv(&f.model));
+    // No receipt names a synthetic fixture, so the automatic answer is F16; the test asks for
+    // Int8G32 explicitly to exercise the format-identity separation.
+    assert!(!LoopStep::q8_kv(None, &f.model).expect("the pre-placement KV form"));
 
     let mut batched = LoopStep::open_model(
         f.ctx.clone(),
@@ -7220,8 +7235,8 @@ fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
     );
     let (model, routing) = super::serve::model_of(&gguf).expect("model_of");
     assert!(
-        LoopStep::default_q8_kv(&model),
-        "SenseNova must select default-on Int8G32 group=4 path"
+        !LoopStep::q8_kv(Some(&ctx), &model).expect("the post-placement KV form"),
+        "no receipt names SenseNova, so automatic Int8G32 falls back to F16"
     );
     let loaded = super::serve::load_model(&ctx, &gguf, &model).expect("load_model");
     let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
@@ -10737,6 +10752,67 @@ fn loopstep_pooled_window_and_stepper_honor_grammar_and_modifiers_on_device() {
     eprintln!(
         "loopstep_pooled_window_and_stepper_honor_grammar_and_modifiers_on_device: 3-slot mixed grammar+modifiers+logprobs window matched solo bit-for-bit on CUDA"
     );
+}
+
+/// The served precision decision on real hardware: what the shared policy resolves once an
+/// authoritative device record exists, for the receipted checkpoint and for one no receipt names.
+///
+/// This is a measurement, not a benchmark. It prints the device record the policy read and the
+/// decision it reached, so a run shows whether the placement facts establish what the receipt
+/// requires rather than assuming they do.
+#[test]
+fn the_served_kv_form_on_real_hardware() {
+    if !device_present("the served KV form") {
+        return;
+    }
+    let ctx = Rc::new(CudaContext::new().expect("cuda context"));
+    let device = ctx.device_ref().expect("the authoritative device record");
+    println!(
+        "device: name={:?} compute_capability={:?} unified_addressing={:?} managed_memory={:?} integrated={:?}",
+        device.name,
+        device.compute_capability,
+        device.unified_addressing,
+        device.managed_memory,
+        device.integrated
+    );
+
+    for (label, path) in [
+        ("lineage", std::env::var("LINEAGE_STEP_GGUF").ok()),
+        ("sensenova", std::env::var("SENSENOVA_GGUF").ok()),
+    ] {
+        let Some(path) = path else {
+            eprintln!("skipped {label}: no checkpoint set for it");
+            continue;
+        };
+        let file = Arc::new(
+            GgufWeights::open_any_type(
+                &std::path::PathBuf::from(path),
+                GgufLimits {
+                    max_header_bytes: 32 << 20,
+                    max_tensor_bytes: 8 << 30,
+                },
+                None,
+            )
+            .expect("open the checkpoint"),
+        );
+        let (model, _routing) = super::serve::model_of(&file).expect("model_of");
+        let q8 = LoopStep::q8_kv(Some(&ctx), &model).expect("the post-placement KV form");
+        println!(
+            "{label}: architecture={} file_type={} geometry={}/{}/{} experts={:?} -> q8_kv={q8}",
+            model.identity.architecture,
+            model.identity.weight_file_type,
+            model.shape.heads_q,
+            model.shape.heads_kv,
+            model.shape.head_dim,
+            model.experts
+        );
+        if label == "sensenova" {
+            assert!(
+                !q8,
+                "no receipt names SenseNova, so automatic Int8G32 falls back to F16"
+            );
+        }
+    }
 }
 
 /// Real Flint v1.1 (`general.architecture == "flint"`, 49 layers: 35 SWA RoPE window=513 +

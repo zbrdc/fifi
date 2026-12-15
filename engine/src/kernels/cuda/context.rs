@@ -75,6 +75,7 @@ pub(crate) fn device_record_of(attributes: &native::device_info::DeviceAttribute
         cuda_runtime: None,
         unified_addressing: None,
         managed_memory: None,
+        integrated: None,
         pcie_link: None,
     }
 }
@@ -693,12 +694,25 @@ impl CudaContext {
     /// This context's device capability record, built at most once from the cached static
     /// attributes. Safe to call on every launch (including inside a CUDA Graph capture window):
     /// after the first call it reads the cache only.
+    /// Whether this device shares memory with the host, from `cudaDevAttrIntegrated`. A driver
+    /// that refuses the query leaves the fact unknown rather than failing the start: an unknown
+    /// fact denies a capability, it never grants one.
+    fn device_integrated(&self) -> Option<bool> {
+        let _dispatch = self.enter().ok()?;
+        native::device_info::device_integrated().ok()
+    }
+
     pub(crate) fn device_ref(&self) -> Result<&DeviceRef, EngError> {
         if let Some(device) = self.device_record.get() {
             return Ok(device);
         }
         let attrs = self.device_attributes_cached()?;
-        Ok(self.device_record.get_or_init(|| device_record_of(attrs)))
+        let integrated = self.device_integrated();
+        Ok(self.device_record.get_or_init(|| {
+            let mut record = device_record_of(attrs);
+            record.integrated = integrated;
+            record
+        }))
     }
 
     /// The device's multiprocessor count, from its capability record: the figure the prefill

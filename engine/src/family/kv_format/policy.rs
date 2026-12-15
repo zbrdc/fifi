@@ -13,6 +13,9 @@
 //!   opt-in.
 //! - Machine-readable fallback reasons for capability reporting and bounded tracing (`FIFI_TRACE`).
 
+use std::borrow::Cow;
+
+use super::structural_key::{KV_STRUCTURAL_KEY_SCHEMA, KvFeedForward, KvStructuralKey};
 use super::{KvFormat, KvPlanePair};
 use crate::EngError;
 
@@ -113,6 +116,10 @@ pub(crate) enum KvFallbackReason {
     ResourceConstraint,
     OperatorOverride,
     MeasuredCostDecision,
+    /// The feed-forward topology differs from every receipt of this architecture and geometry.
+    TopologyMismatch,
+    /// The structural descriptor is missing, malformed, or of another schema.
+    UnknownStructuralDescriptor,
 }
 
 impl KvFallbackReason {
@@ -125,6 +132,8 @@ impl KvFallbackReason {
             Self::ResourceConstraint => "resource_constraint",
             Self::OperatorOverride => "operator_override",
             Self::MeasuredCostDecision => "measured_cost_decision",
+            Self::TopologyMismatch => "topology_mismatch",
+            Self::UnknownStructuralDescriptor => "unknown_structural_descriptor",
         }
     }
 }
@@ -480,4 +489,889 @@ pub(crate) struct KvPrecisionResolution {
 /// Helper verifying whether a single [`KvFormat`] is an uncompressed floating-point reference.
 pub(crate) const fn is_reference_float(fmt: KvFormat) -> bool {
     matches!(fmt, KvFormat::F16 | KvFormat::Bf16 | KvFormat::F32)
+}
+
+/// One numerical qualification receipt: the structural identity it was taken under, the plane
+/// pair it covers, and the scope it grants. A receipt is evidence, not a capability: the backend
+/// still advertises what it can store and consume, and a receipt only says what has been measured.
+/// The backend class a receipt's evidence was taken on. A receipt does not transfer across
+/// backends: the same numbers on another backend are another claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum KvBackendClass {
+    /// Discrete CUDA on Ampere or newer. Measured on `sm_86` / `sm_89`.
+    CudaDiscreteAmperePlus,
+    /// A device outside every class a receipt names. No receipt matches it.
+    Other,
+}
+
+impl KvBackendClass {
+    /// The class of the device `device` describes, from the authoritative compute capability the
+    /// existing device record carries. A device that reports none, or that predates Ampere, is
+    /// `Other`, so it reaches no receipt.
+    pub(crate) fn of_device_ref(device: &crate::family::execution_identity::DeviceRef) -> Self {
+        let major = device
+            .compute_capability
+            .as_deref()
+            .and_then(|cc| cc.split('.').next())
+            .and_then(|major| major.parse::<u32>().ok());
+        match (major, device.integrated) {
+            (Some(major), Some(false)) if major >= 8 => Self::CudaDiscreteAmperePlus,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KvQualificationConstraints {
+    pub(crate) backend: KvBackendClass,
+    /// The checkpoint's GGUF `general.file_type`, which names its weight quantization (`15` is
+    /// `Q4_K_M`). The declared number is the identity; a label would be a second mapping to keep
+    /// true.
+    pub(crate) weight_file_type: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KvQualificationReceipt {
+    pub(crate) key: KvStructuralKey,
+    pub(crate) pair: KvPlanePair,
+    pub(crate) scope: KvQualificationScope,
+    /// What the evidence was taken under, beyond the structural identity. Structural equality is
+    /// not qualification equivalence: a receipt taken on one checkpoint's weight quantization does
+    /// not transfer to another checkpoint of the same architecture, geometry and topology.
+    pub(crate) constraints: KvQualificationConstraints,
+}
+
+/// The KV numerical qualification receipts of this tree. An entry is a receipt taken on the model
+/// and hardware it names; adding one needs its own parity evidence, never a geometry alone.
+pub(crate) const KV_QUALIFICATION_RECEIPTS: &[KvQualificationReceipt] = &[
+    // Qwen3.6-35B-A3B `Q4_K_M` on discrete Ampere+ CUDA. Authorized by the KVQ owner's scope
+    // ruling of 2026-12-10T04:55Z, which binds it strictly to this architecture, geometry,
+    // topology, backend and weight quantization. Kernel evidence:
+    // `prefill_device_tests/kv8_numerical.rs`, `kernels/cuda/resident/krow_attention_tests.rs`
+    // and the hadamard KV tests; served evidence in
+    // `doc/reference/optimization-switch-lifecycle.md` section 5. Do not generalize it.
+    KvQualificationReceipt {
+        key: KvStructuralKey {
+            schema: KV_STRUCTURAL_KEY_SCHEMA,
+            architecture: Cow::Borrowed("qwen35moe"),
+            heads_q: 16,
+            heads_kv: 2,
+            head_dim: 256,
+            feed_forward: KvFeedForward::RoutedLoop {
+                experts: 256,
+                top_k: 8,
+                expert_width: 512,
+            },
+        },
+        pair: KvPlanePair::INT8_G32,
+        scope: KvQualificationScope::QualifiedAutomatic,
+        constraints: KvQualificationConstraints {
+            backend: KvBackendClass::CudaDiscreteAmperePlus,
+            weight_file_type: 15,
+        },
+    },
+];
+
+/// The scope a receipt grants `pair` for a loaded model of structural identity `key`, or the
+/// reason no receipt applies. An equal key is a precondition for reusing a receipt, never a proof:
+/// the scope it returns still bounds what automatic selection may choose.
+pub(crate) fn receipt_scope(
+    key: &KvStructuralKey,
+    pair: KvPlanePair,
+    constraints: KvQualificationConstraints,
+) -> Result<KvQualificationScope, KvFallbackReason> {
+    receipt_scope_in(KV_QUALIFICATION_RECEIPTS, key, pair, constraints)
+}
+
+/// [`receipt_scope`] against an explicit receipt set, so a caller that holds evidence of its own
+/// can bind it without this owner asserting one on the tree.
+pub(crate) fn receipt_scope_in(
+    receipts: &[KvQualificationReceipt],
+    key: &KvStructuralKey,
+    pair: KvPlanePair,
+    constraints: KvQualificationConstraints,
+) -> Result<KvQualificationScope, KvFallbackReason> {
+    if key.schema != KV_STRUCTURAL_KEY_SCHEMA {
+        return Err(KvFallbackReason::UnknownStructuralDescriptor);
+    }
+    let mut pair_seen = false;
+    let mut architecture_seen = false;
+    for receipt in receipts {
+        if receipt.pair != pair {
+            continue;
+        }
+        pair_seen = true;
+        if receipt.key.architecture != key.architecture {
+            continue;
+        }
+        architecture_seen = true;
+        let same_geometry = receipt.key.heads_q == key.heads_q
+            && receipt.key.heads_kv == key.heads_kv
+            && receipt.key.head_dim == key.head_dim;
+
+        if !same_geometry {
+            continue;
+        }
+        if receipt.key.feed_forward != key.feed_forward {
+            return Err(KvFallbackReason::TopologyMismatch);
+        }
+        if receipt.constraints != constraints {
+            return Err(KvFallbackReason::MissingQualification);
+        }
+        return Ok(receipt.scope);
+    }
+    if !pair_seen {
+        Err(KvFallbackReason::MissingQualification)
+    } else if architecture_seen {
+        Err(KvFallbackReason::UnsupportedGeometry)
+    } else {
+        // No receipt was taken under this checkpoint's architecture, so there is no qualification
+        // to name: the reason a caller reports is the absence of one.
+        Err(KvFallbackReason::MissingQualification)
+    }
+}
+
+/// A checkpoint's own identity for qualification: the architecture it declares and the GGUF
+/// `general.file_type` that names its weight quantization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CheckpointIdentity {
+    pub(crate) architecture: String,
+    pub(crate) weight_file_type: u32,
+}
+
+impl CheckpointIdentity {
+    /// An identity no receipt names, for a fixture that stands for no checkpoint.
+    #[cfg(test)]
+    pub(crate) fn fixture() -> Self {
+        Self {
+            architecture: "test_fixture".to_owned(),
+            weight_file_type: 0,
+        }
+    }
+}
+
+/// A device record of the class the authorized receipt was measured on.
+#[cfg(test)]
+pub(crate) fn ampere_device_ref() -> crate::family::execution_identity::DeviceRef {
+    crate::family::execution_identity::DeviceRef {
+        name: None,
+        uuid: None,
+        compute_capability: Some("8.6".to_owned()),
+        sm_count: None,
+        vram_total_bytes: None,
+        driver: None,
+        cuda_runtime: None,
+        unified_addressing: None,
+        managed_memory: None,
+        integrated: Some(false),
+        pcie_link: None,
+    }
+}
+
+/// The identity of the checkpoint `header` describes. A header that declares neither field
+/// refuses, so nothing is qualified against an identity that was never stated.
+pub(crate) fn checkpoint_identity(
+    header: &crate::weights::GgufHeader,
+) -> Result<CheckpointIdentity, EngError> {
+    let architecture = match header.meta("general.architecture") {
+        Some(crate::weights::MetaValue::String(name)) => name.clone(),
+        _ => {
+            return Err(EngError::Checkpoint(
+                "general.architecture is missing or not a string".to_owned(),
+            ));
+        }
+    };
+    let weight_file_type = header.meta_u32("general.file_type").ok_or_else(|| {
+        EngError::Checkpoint("general.file_type is missing or not a u32".to_owned())
+    })?;
+    Ok(CheckpointIdentity {
+        architecture,
+        weight_file_type,
+    })
+}
+
+/// Whether a receipt makes `Int8G32` automatically eligible for the checkpoint `key` describes on
+/// `device`, recording under `gate` why it does not. Without authoritative device facts nothing is
+/// eligible.
+pub(crate) fn automatic_int8_kv(
+    gate: &str,
+    key: &KvStructuralKey,
+    device: Option<&crate::family::execution_identity::DeviceRef>,
+    weight_file_type: u32,
+) -> bool {
+    use crate::family::hardware_capability::record_refusal;
+    // No device yet is the conservative pre-placement path, not a refusal: nothing is recorded
+    // and the caller plans the F16 form.
+    let Some(device) = device else {
+        return false;
+    };
+    let constraints = KvQualificationConstraints {
+        backend: KvBackendClass::of_device_ref(device),
+        weight_file_type,
+    };
+    match receipt_scope(key, KvPlanePair::INT8_G32, constraints) {
+        Ok(scope) if scope.is_auto_eligible() => true,
+        Ok(scope) => {
+            record_refusal(gate, &format!("the receipt's scope is {}", scope.label()));
+            false
+        }
+        Err(reason) => {
+            record_refusal(gate, reason.label());
+            false
+        }
+    }
+}
+
+/// [`automatic_int8_kv`] for a checkpoint its loop shape and expert counts describe.
+pub(crate) fn automatic_int8_kv_for_loop(
+    gate: &str,
+    shape: &crate::family::qwen::sensenova::weights::LoopShape,
+    architecture: &str,
+    experts: Option<(usize, usize)>,
+    device: Option<&crate::family::execution_identity::DeviceRef>,
+    weight_file_type: u32,
+) -> bool {
+    match KvStructuralKey::from_loop_shape(shape, architecture, experts) {
+        Ok(key) => automatic_int8_kv(gate, &key, device, weight_file_type),
+        Err(error) => {
+            crate::family::hardware_capability::record_refusal(gate, &format!("{error:?}"));
+            false
+        }
+    }
+}
+
+/// [`automatic_int8_kv`] for a checkpoint its family spec describes.
+pub(crate) fn automatic_int8_kv_for_spec(
+    gate: &str,
+    spec: &crate::family::spec::FamilySpec,
+    architecture: &str,
+    device: Option<&crate::family::execution_identity::DeviceRef>,
+    weight_file_type: u32,
+) -> bool {
+    match KvStructuralKey::from_family_spec(spec, architecture) {
+        Ok(key) => automatic_int8_kv(gate, &key, device, weight_file_type),
+        Err(error) => {
+            crate::family::hardware_capability::record_refusal(gate, &format!("{error:?}"));
+            false
+        }
+    }
+}
+
+/// The bytes a physical allocation of `bytes` occupies once the device's allocation granularity
+/// is applied: the smallest whole number of granules that holds them. A zero allocation stays
+/// zero, so a caller can tell "nothing was backed" from "a granule was backed for nothing".
+pub(crate) fn round_up_to_granularity(bytes: u64, granularity: u64) -> u64 {
+    if bytes == 0 || granularity <= 1 {
+        return bytes;
+    }
+    let remainder = bytes % granularity;
+    if remainder == 0 {
+        return bytes;
+    }
+    // An allocation that cannot be rounded up saturates rather than wrapping, so a caller never
+    // reads a rounded figure smaller than what it asked for.
+    bytes.saturating_add(granularity - remainder)
+}
+
+/// What the step's caller asks of the precision policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KvStepRequest {
+    /// No explicit form: the automatic answer.
+    Automatic,
+    /// An explicit reference form.
+    ExplicitReference,
+    /// An explicit `Int8G32` form.
+    ExplicitInt8G32,
+}
+
+impl KvStepRequest {
+    /// The request an operator override names.
+    pub(crate) const fn of_override(raw: Option<bool>) -> Self {
+        match raw {
+            None => Self::Automatic,
+            Some(false) => Self::ExplicitReference,
+            Some(true) => Self::ExplicitInt8G32,
+        }
+    }
+}
+
+/// The step's plane pair for a checkpoint its loop shape describes, resolved through the shared
+/// precision policy against the candidates this target advertises.
+///
+/// Technical support and numerical qualification stay separate here, as the policy models them:
+/// the step kernels and an authoritative device record decide what can run, and a receipt decides
+/// what has been measured. An explicit compact form the target cannot run is refused with a
+/// diagnostic rather than downgraded; one that runs but carries no qualification is the
+/// experimental path and needs `research_opt_in`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_kv_resolution(
+    gate: &str,
+    shape: &crate::family::qwen::sensenova::weights::LoopShape,
+    identity: &CheckpointIdentity,
+    experts: Option<(usize, usize)>,
+    device: Option<&crate::family::execution_identity::DeviceRef>,
+    attend_slots: usize,
+    context_tokens: u64,
+    request: KvStepRequest,
+    research_opt_in: bool,
+) -> Result<KvPrecisionResolution, EngError> {
+    use crate::family::hardware_capability::record_refusal;
+
+    let runnable =
+        crate::family::step::q8_kv_geometry_ok(shape.heads_q, shape.heads_kv, shape.head_dim);
+    let f16_pair = KvPlanePair::uniform(
+        KvFormat::F16,
+        crate::family::kv_format::KvTransformMeta::NONE,
+    );
+    let q8_pair = KvPlanePair::INT8_G32;
+    let row = crate::family::kv_format::KvRowShape {
+        heads_kv: shape.heads_kv as u64,
+        head_dim: shape.head_dim as u64,
+    };
+    let bytes_per_position = |pair: KvPlanePair| -> Result<u64, EngError> {
+        Ok((attend_slots as u64)
+            .saturating_mul(pair.layer_position_bytes(row)?)
+            .max(1))
+    };
+    let f16_bytes = bytes_per_position(f16_pair)?;
+    let q8_bytes = bytes_per_position(q8_pair)?;
+
+    let (q8_scope, q8_reason) = if !runnable {
+        (
+            KvQualificationScope::Unsupported,
+            KvFallbackReason::UnsupportedGeometry,
+        )
+    } else {
+        match KvStructuralKey::from_loop_shape(shape, &identity.architecture, experts) {
+            Ok(key) => {
+                let constraints = KvQualificationConstraints {
+                    backend: device.map_or(KvBackendClass::Other, KvBackendClass::of_device_ref),
+                    weight_file_type: identity.weight_file_type,
+                };
+                match receipt_scope(&key, q8_pair, constraints) {
+                    Ok(scope) => (scope, KvFallbackReason::None),
+                    // It runs here, but nothing was measured for this checkpoint on this target:
+                    // the experimental path, which only an explicit research opt-in may take.
+                    Err(reason) => (KvQualificationScope::Experimental, reason),
+                }
+            }
+            Err(_) => (
+                KvQualificationScope::Unsupported,
+                KvFallbackReason::UnknownStructuralDescriptor,
+            ),
+        }
+    };
+
+    let candidates = [
+        KvCandidateCapability {
+            pair: f16_pair,
+            caps: KvCapabilityTriad {
+                can_store: true,
+                can_convert_and_consume: true,
+                has_native_arithmetic: true,
+            },
+            qualification: KvQualificationScope::Reference,
+            bytes_per_position: f16_bytes,
+            perf_rank: 1,
+            quality_rank: 0,
+            unavailable_reason: KvFallbackReason::None,
+        },
+        KvCandidateCapability {
+            pair: q8_pair,
+            caps: KvCapabilityTriad {
+                can_store: true,
+                // Without an authoritative device record nothing can be said to run here.
+                can_convert_and_consume: runnable && device.is_some(),
+                has_native_arithmetic: false,
+            },
+            qualification: q8_scope,
+            bytes_per_position: q8_bytes,
+            perf_rank: 0,
+            quality_rank: 1,
+            unavailable_reason: q8_reason,
+        },
+    ];
+
+    let policy = match request {
+        KvStepRequest::Automatic => KvPrecisionPolicy::from_preset(KvPrecisionPreset::Balanced),
+        KvStepRequest::ExplicitReference => KvPrecisionPolicy::explicit_pinned(f16_pair),
+        KvStepRequest::ExplicitInt8G32 => KvPrecisionPolicy::explicit_pinned(q8_pair),
+    };
+    let resolution = policy.resolve(&candidates, context_tokens, None, research_opt_in)?;
+    if resolution.effective != q8_pair && request == KvStepRequest::Automatic {
+        record_refusal(gate, q8_reason.label());
+    }
+    Ok(resolution)
+}
+
+/// The step's `Int8G32` answer for a checkpoint described by its loop shape: the automatic answer
+/// comes from the receipts, and an explicit `FIFI_STEP_KV_FORMAT` keeps its precedence over it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_int8_kv(
+    gate: &str,
+    shape: &crate::family::qwen::sensenova::weights::LoopShape,
+    identity: &CheckpointIdentity,
+    experts: Option<(usize, usize)>,
+    device: Option<&crate::family::execution_identity::DeviceRef>,
+    attend_slots: usize,
+    request: KvStepRequest,
+    research_opt_in: bool,
+) -> Result<bool, EngError> {
+    // Capacity is the ledger's decision, not this resolver's, so no context length is claimed.
+    let resolution = step_kv_resolution(
+        gate,
+        shape,
+        identity,
+        experts,
+        device,
+        attend_slots,
+        0,
+        request,
+        research_opt_in,
+    )?;
+    Ok(resolution.effective == KvPlanePair::INT8_G32)
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    use crate::family::kv_format::structural_key::KvStructuralKey;
+    use crate::family::spec::{DenseMlp, FamilySpec, QWEN3_6_35B_A3B, QWEN4_35B_A3B};
+
+    fn qwen36() -> KvStructuralKey {
+        KvStructuralKey::from_family_spec(&QWEN3_6_35B_A3B, "qwen35moe").unwrap()
+    }
+
+    fn taken() -> KvQualificationConstraints {
+        KvQualificationConstraints {
+            backend: KvBackendClass::CudaDiscreteAmperePlus,
+            weight_file_type: 15,
+        }
+    }
+
+    /// The key the production step path builds for the receipted checkpoint: a loop shape with
+    /// its expert counts, under the checkpoint's own architecture.
+    fn receipted_qwen36() -> KvStructuralKey {
+        KvStructuralKey {
+            schema: KV_STRUCTURAL_KEY_SCHEMA,
+            architecture: std::borrow::Cow::Borrowed("qwen35moe"),
+            heads_q: 16,
+            heads_kv: 2,
+            head_dim: 256,
+            feed_forward: KvFeedForward::RoutedLoop {
+                experts: 256,
+                top_k: 8,
+                expert_width: 512,
+            },
+        }
+    }
+
+    /// A receipt of the shape an evidence owner would supply. It is a test fixture, never a
+    /// claim about this tree.
+    fn synthetic(scope: KvQualificationScope) -> KvQualificationReceipt {
+        KvQualificationReceipt {
+            key: qwen36(),
+            pair: KvPlanePair::INT8_G32,
+            scope,
+            constraints: taken(),
+        }
+    }
+
+    #[test]
+    fn the_authorized_receipt_covers_the_receipted_checkpoint_only() {
+        assert_eq!(
+            receipt_scope(&receipted_qwen36(), KvPlanePair::INT8_G32, taken()),
+            Ok(KvQualificationScope::QualifiedAutomatic)
+        );
+    }
+
+    #[test]
+    fn an_unqualified_checkpoint_is_refused_for_the_absence_of_a_qualification() {
+        let sensenova = KvStructuralKey {
+            schema: KV_STRUCTURAL_KEY_SCHEMA,
+            architecture: std::borrow::Cow::Borrowed("sensenova_loop"),
+            heads_q: 16,
+            heads_kv: 4,
+            head_dim: 256,
+            feed_forward: KvFeedForward::Dense { intermediate: 8192 },
+        };
+        assert_eq!(
+            receipt_scope(&sensenova, KvPlanePair::INT8_G32, taken()),
+            Err(KvFallbackReason::MissingQualification)
+        );
+    }
+
+    #[test]
+    fn a_device_outside_every_receipted_class_reaches_no_receipt() {
+        let other = KvQualificationConstraints {
+            backend: KvBackendClass::Other,
+            weight_file_type: 15,
+        };
+        assert_eq!(
+            receipt_scope(&receipted_qwen36(), KvPlanePair::INT8_G32, other),
+            Err(KvFallbackReason::MissingQualification)
+        );
+    }
+
+    #[test]
+    fn the_backend_class_needs_both_the_capability_and_a_discrete_device() {
+        use crate::family::execution_identity::DeviceRef;
+        let device = |cc: Option<&str>, integrated: Option<bool>| DeviceRef {
+            name: None,
+            uuid: None,
+            compute_capability: cc.map(str::to_owned),
+            sm_count: None,
+            vram_total_bytes: None,
+            driver: None,
+            cuda_runtime: None,
+            unified_addressing: None,
+            managed_memory: None,
+            integrated,
+            pcie_link: None,
+        };
+        // The authorized class: Ampere-or-newer, and a device that does not share host memory.
+        assert_eq!(
+            KvBackendClass::of_device_ref(&device(Some("8.6"), Some(false))),
+            KvBackendClass::CudaDiscreteAmperePlus
+        );
+        // An integrated Ampere-or-newer part is not the class the receipt was measured on.
+        assert_eq!(
+            KvBackendClass::of_device_ref(&device(Some("8.6"), Some(true))),
+            KvBackendClass::Other
+        );
+        // A record nobody reported the fact for never grants the class.
+        assert_eq!(
+            KvBackendClass::of_device_ref(&device(Some("8.6"), None)),
+            KvBackendClass::Other
+        );
+        assert_eq!(
+            KvBackendClass::of_device_ref(&device(Some("7.5"), Some(false))),
+            KvBackendClass::Other
+        );
+        assert_eq!(
+            KvBackendClass::of_device_ref(&device(None, Some(false))),
+            KvBackendClass::Other
+        );
+    }
+
+    #[test]
+    fn a_family_spec_and_a_loop_shape_of_one_checkpoint_normalize_to_one_statement() {
+        // The two constructors describe the same execution, so they must reach the same receipt.
+        assert_eq!(qwen36(), receipted_qwen36());
+        assert_eq!(
+            receipt_scope(&qwen36(), KvPlanePair::INT8_G32, taken()),
+            Ok(KvQualificationScope::QualifiedAutomatic)
+        );
+    }
+
+    #[test]
+    fn a_supplied_receipt_covers_the_model_it_was_taken_on() {
+        let receipts = [synthetic(KvQualificationScope::QualifiedAutomatic)];
+        assert_eq!(
+            receipt_scope_in(&receipts, &qwen36(), KvPlanePair::INT8_G32, taken()),
+            Ok(KvQualificationScope::QualifiedAutomatic)
+        );
+    }
+
+    #[test]
+    fn a_structurally_identical_configuration_of_an_incompatible_scope_is_not_automatic() {
+        let receipts = [synthetic(KvQualificationScope::QualifiedOptIn)];
+        let scope = receipt_scope_in(&receipts, &qwen36(), KvPlanePair::INT8_G32, taken()).unwrap();
+        assert_eq!(scope, KvQualificationScope::QualifiedOptIn);
+        assert!(!scope.is_auto_eligible());
+    }
+
+    #[test]
+    fn another_architecture_of_one_geometry_and_topology_is_refused() {
+        let receipts = [synthetic(KvQualificationScope::QualifiedAutomatic)];
+        let qwen4 = KvStructuralKey::from_family_spec(&QWEN4_35B_A3B, "qwen4_moe").unwrap();
+        assert_eq!(
+            receipt_scope_in(&receipts, &qwen4, KvPlanePair::INT8_G32, taken()),
+            Err(KvFallbackReason::MissingQualification)
+        );
+    }
+
+    #[test]
+    fn another_topology_of_one_architecture_and_geometry_is_refused() {
+        let receipts = [synthetic(KvQualificationScope::QualifiedAutomatic)];
+        let dense = FamilySpec {
+            feed_forward: Some(DenseMlp {
+                intermediate: 4096,
+                context_limit: 0,
+            }),
+            experts: 0,
+            top_k: 0,
+            moe_inter: 0,
+            shared_inter: 0,
+            leading_dense: 0,
+            leading_dense_inter: 0,
+            ..QWEN3_6_35B_A3B
+        };
+        let key = KvStructuralKey::from_family_spec(&dense, "qwen35moe").unwrap();
+        assert_eq!(
+            receipt_scope_in(&receipts, &key, KvPlanePair::INT8_G32, taken()),
+            Err(KvFallbackReason::TopologyMismatch)
+        );
+    }
+
+    #[test]
+    fn another_geometry_of_one_architecture_is_refused() {
+        let receipts = [synthetic(KvQualificationScope::QualifiedAutomatic)];
+        let narrow = FamilySpec {
+            head_dim: 128,
+            global_head_dim: 128,
+            ..QWEN3_6_35B_A3B
+        };
+        let key = KvStructuralKey::from_family_spec(&narrow, "qwen35moe").unwrap();
+        assert_eq!(
+            receipt_scope_in(&receipts, &key, KvPlanePair::INT8_G32, taken()),
+            Err(KvFallbackReason::UnsupportedGeometry)
+        );
+    }
+
+    #[test]
+    fn an_equal_key_of_another_weight_quantization_is_not_qualified() {
+        let receipts = [synthetic(KvQualificationScope::QualifiedAutomatic)];
+        let other = KvQualificationConstraints {
+            backend: KvBackendClass::CudaDiscreteAmperePlus,
+            weight_file_type: 2,
+        };
+        assert_eq!(
+            receipt_scope_in(&receipts, &qwen36(), KvPlanePair::INT8_G32, other),
+            Err(KvFallbackReason::MissingQualification)
+        );
+    }
+
+    #[test]
+    fn a_key_of_another_schema_is_refused() {
+        let receipts = [synthetic(KvQualificationScope::QualifiedAutomatic)];
+        let mut key = qwen36();
+        key.schema = KV_STRUCTURAL_KEY_SCHEMA + 1;
+        assert_eq!(
+            receipt_scope_in(&receipts, &key, KvPlanePair::INT8_G32, taken()),
+            Err(KvFallbackReason::UnknownStructuralDescriptor)
+        );
+    }
+
+    #[test]
+    fn a_pair_no_receipt_covers_names_a_missing_qualification() {
+        let receipts = [synthetic(KvQualificationScope::QualifiedAutomatic)];
+        assert_eq!(
+            receipt_scope_in(&receipts, &qwen36(), KvPlanePair::INT4_SYM_G32, taken()),
+            Err(KvFallbackReason::MissingQualification)
+        );
+    }
+}
+
+#[cfg(test)]
+mod step_resolution_tests {
+    use super::*;
+    use crate::family::qwen::sensenova::weights::LoopShape;
+
+    fn qwen36_shape() -> LoopShape {
+        LoopShape {
+            hidden: 2048,
+            feed_forward: 512,
+            heads_q: 16,
+            heads_kv: 2,
+            head_dim: 256,
+            delta_key_heads: 0,
+            delta_key_dim: 0,
+            delta_value_heads: 0,
+            delta_value_dim: 0,
+            conv_kernel: 1,
+            vocab: 151_936,
+            context: 32_768,
+            eps: 1e-6,
+        }
+    }
+
+    fn identity(architecture: &str) -> CheckpointIdentity {
+        CheckpointIdentity {
+            architecture: architecture.to_owned(),
+            weight_file_type: 15,
+        }
+    }
+
+    fn resolve(
+        architecture: &str,
+        device: Option<&crate::family::execution_identity::DeviceRef>,
+        request: KvStepRequest,
+        research: bool,
+    ) -> Result<bool, EngError> {
+        step_int8_kv(
+            "step.kv_precision",
+            &qwen36_shape(),
+            &identity(architecture),
+            Some((256, 8)),
+            device,
+            40,
+            request,
+            research,
+        )
+    }
+
+    #[test]
+    fn automatic_needs_both_a_receipt_and_an_authoritative_device() {
+        assert!(
+            !resolve("qwen35moe", None, KvStepRequest::Automatic, false).unwrap(),
+            "no device record yet: the conservative reference form"
+        );
+        let device = ampere_device_ref();
+        assert!(
+            resolve("qwen35moe", Some(&device), KvStepRequest::Automatic, false).unwrap(),
+            "the receipted checkpoint on the receipted class"
+        );
+        assert!(
+            !resolve("qwen4moe", Some(&device), KvStepRequest::Automatic, false).unwrap(),
+            "a checkpoint no receipt names is never automatic"
+        );
+    }
+
+    #[test]
+    fn an_explicit_reference_form_is_always_available() {
+        let device = ampere_device_ref();
+        assert!(
+            !resolve(
+                "qwen35moe",
+                Some(&device),
+                KvStepRequest::ExplicitReference,
+                false
+            )
+            .unwrap()
+        );
+        assert!(!resolve("qwen4moe", None, KvStepRequest::ExplicitReference, false).unwrap());
+    }
+
+    #[test]
+    fn an_explicit_compact_form_the_target_cannot_run_is_refused() {
+        // No authoritative device record: nothing can be said to run here.
+        assert!(resolve("qwen35moe", None, KvStepRequest::ExplicitInt8G32, false).is_err());
+    }
+
+    #[test]
+    fn an_explicit_qualified_compact_form_is_allowed() {
+        let device = ampere_device_ref();
+        assert!(
+            resolve(
+                "qwen35moe",
+                Some(&device),
+                KvStepRequest::ExplicitInt8G32,
+                false
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn an_explicit_unqualified_compact_form_needs_the_research_opt_in() {
+        let device = ampere_device_ref();
+        assert!(
+            resolve(
+                "qwen4moe",
+                Some(&device),
+                KvStepRequest::ExplicitInt8G32,
+                false
+            )
+            .is_err(),
+            "it runs here, but nothing was measured for it"
+        );
+        assert!(
+            resolve(
+                "qwen4moe",
+                Some(&device),
+                KvStepRequest::ExplicitInt8G32,
+                true
+            )
+            .unwrap(),
+            "the research path is the only way through"
+        );
+    }
+}
+
+#[cfg(test)]
+mod granularity_tests {
+    use super::round_up_to_granularity;
+
+    #[test]
+    fn a_whole_number_of_granules_is_left_alone() {
+        assert_eq!(round_up_to_granularity(4 << 20, 2 << 20), 4 << 20);
+        assert_eq!(round_up_to_granularity(1, 1), 1);
+    }
+
+    #[test]
+    fn a_partial_granule_is_paid_for_in_full() {
+        assert_eq!(round_up_to_granularity((4 << 20) + 1, 2 << 20), 6 << 20);
+        assert_eq!(round_up_to_granularity(1, 2 << 20), 2 << 20);
+    }
+
+    #[test]
+    fn nothing_backed_stays_nothing() {
+        assert_eq!(round_up_to_granularity(0, 2 << 20), 0);
+    }
+
+    #[test]
+    fn rounding_never_reduces_and_never_overflows_silently() {
+        for bytes in [1u64, 3, 1024, (2 << 20) - 1, 2 << 20, (2 << 20) + 1] {
+            let rounded = round_up_to_granularity(bytes, 2 << 20);
+            assert!(rounded >= bytes, "{bytes} -> {rounded}");
+            assert_eq!(rounded % (2 << 20), 0, "{bytes} -> {rounded}");
+        }
+        assert_eq!(round_up_to_granularity(u64::MAX, 2 << 20), u64::MAX);
+    }
+}
+
+/// Whether a numerical qualification receipt covers this checkpoint's Int8G32 KV cache. A card
+/// may hold the compact form; only a receipt says the numbers were measured for it, so an
+/// automatic choice waits for one and names why it did not through a recorded refusal. An explicit
+/// operator form is not this function's decision: it keeps its precedence.
+pub(crate) fn int8_cache_qualified(
+    spec: &crate::family::spec::FamilySpec,
+    identity: Option<&crate::family::kv_format::policy::CheckpointIdentity>,
+    device: Option<&crate::family::execution_identity::DeviceRef>,
+) -> bool {
+    const GATE: &str = "kv.int8_g32";
+    let Some(identity) = identity else {
+        crate::family::hardware_capability::record_refusal(
+            GATE,
+            "the checkpoint declares no general.architecture or general.file_type",
+        );
+        return false;
+    };
+    crate::family::kv_format::policy::automatic_int8_kv_for_spec(
+        GATE,
+        spec,
+        &identity.architecture,
+        device,
+        identity.weight_file_type,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::int8_cache_qualified;
+    use crate::family::spec::{QWEN3_6_35B_A3B, QWEN4_35B_A3B};
+
+    /// The loader-to-policy path: the checkpoint's own architecture and the spec the recipe
+    /// selected decide whether an automatic Int8G32 choice may stand. This tree records no
+    /// numerical receipt, so every automatic choice is refused with a recorded reason; an
+    /// explicit operator form keeps its precedence and is not this gate's decision.
+    #[test]
+    fn no_checkpoint_is_automatically_qualified_without_authoritative_device_facts() {
+        let identity = crate::family::kv_format::policy::CheckpointIdentity {
+            architecture: "qwen35moe".to_owned(),
+            weight_file_type: 15,
+        };
+        assert!(!int8_cache_qualified(
+            &QWEN3_6_35B_A3B,
+            Some(&identity),
+            None
+        ));
+        assert!(!int8_cache_qualified(&QWEN4_35B_A3B, Some(&identity), None));
+    }
+
+    #[test]
+    fn a_checkpoint_that_states_no_identity_is_not_qualified() {
+        assert!(!int8_cache_qualified(&QWEN3_6_35B_A3B, None, None));
+    }
 }

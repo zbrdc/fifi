@@ -1110,16 +1110,12 @@ pub(crate) fn start_shared_step(
     )?;
     let mut served = settings.clone();
     served.context_limit = admitted;
-    if crate::family::step::attend::step_q8_kv_enabled_with_default(
-        settings.spec.heads_q as usize,
-        settings.spec.heads_kv as usize,
-        settings.spec.head_dim as usize,
-        true,
-    ) {
-        served.kv = KvDtype::Q8;
-    } else {
-        served.kv = KvDtype::Bf16;
-    }
+    // The compact form is never planned here. The authoritative decision is the post-placement
+    // resolution inside the card step this route starts; planning stays at the reference form so
+    // the reservation is an upper bound, and reconciliation shrinks it to what the step actually
+    // backed. An explicit operator form is resolved there too, where it can be checked against
+    // this checkpoint and device rather than assumed.
+    served.kv = KvDtype::Bf16;
     Ok((engine, bundle, served))
 }
 
@@ -1939,6 +1935,8 @@ fn card_choice(
     settings: &Q36Settings,
     plan: &StartupPlan,
     weights: u64,
+    identity: Option<crate::family::kv_format::policy::CheckpointIdentity>,
+    device: Option<&crate::family::execution_identity::DeviceRef>,
 ) -> Result<Option<CardChoice>, EngError> {
     if !(settings.kv_auto || settings.context_auto)
         || plan.paged.is_some()
@@ -1956,7 +1954,12 @@ fn card_choice(
     let ask = CudaFitAsk {
         free,
         weights,
-        compact_usable: int8_cache_usable(),
+        compact_usable: int8_cache_usable()
+            && crate::family::kv_format::policy::int8_cache_qualified(
+                &settings.spec,
+                identity.as_ref(),
+                device,
+            ),
         kv: (!settings.kv_auto).then_some(settings.kv),
         context: (!settings.context_auto).then_some(settings.context_limit),
     };
@@ -2003,7 +2006,15 @@ fn card_fit(
         free: u64::try_from(projector.memory_info()?.free).unwrap_or(u64::MAX),
         nsm: device_nsm(projector)?,
     };
-    let Some(choice) = card_choice(reading, settings, plan, weights)? else {
+    let Some(choice) = card_choice(
+        reading,
+        settings,
+        plan,
+        weights,
+        crate::family::kv_format::policy::checkpoint_identity(model.weights.header()).ok(),
+        projector.context().device_ref().ok(),
+    )?
+    else {
         return Ok(None);
     };
     let (free, fit) = (choice.free, choice.fit);
@@ -2065,7 +2076,14 @@ pub(crate) fn planned_fit(settings: &Q36Settings) -> Result<Option<(KvDtype, u32
         free: u64::try_from(projector.memory_info()?.free).unwrap_or(u64::MAX),
         nsm: device_nsm(&projector)?,
     };
-    planned_fit_from(reading, settings, &plan, weights)
+    planned_fit_from(
+        reading,
+        settings,
+        &plan,
+        weights,
+        crate::family::kv_format::policy::checkpoint_identity(model.weights.header()).ok(),
+        projector.context().device_ref().ok(),
+    )
 }
 
 /// `planned_fit` from figures already read.
@@ -2074,9 +2092,13 @@ fn planned_fit_from(
     settings: &Q36Settings,
     plan: &StartupPlan,
     weights: u64,
+    identity: Option<crate::family::kv_format::policy::CheckpointIdentity>,
+    device: Option<&crate::family::execution_identity::DeviceRef>,
 ) -> Result<Option<(KvDtype, u32)>, EngError> {
-    Ok(card_choice(reading, settings, plan, weights)?
-        .map(|choice| (choice.variant.kv, choice.variant.context_limit)))
+    Ok(
+        card_choice(reading, settings, plan, weights, identity, device)?
+            .map(|choice| (choice.variant.kv, choice.variant.context_limit)),
+    )
 }
 
 /// Positions the context is lowered by when the load's own admission refuses a context the card
@@ -3152,12 +3174,42 @@ mod check_choice_tests {
             free: FREE,
             nsm: NSM,
         };
-        let served = card_choice(reading, &settings, &plan, WEIGHTS)
+        // A checkpoint no receipt names, with no authoritative device facts, is planned
+        // conservatively: the compact form is not eligible.
+        let conservative = card_choice(reading, &settings, &plan, WEIGHTS, None, None)
             .expect("the card choice")
             .expect("a fit");
-        let checked = planned_fit_from(reading, &settings, &plan, WEIGHTS)
-            .expect("the check's choice")
-            .expect("a fit");
+        assert_eq!(
+            (conservative.variant.kv, conservative.variant.context_limit),
+            (KvDtype::F32, 101_376),
+            "an unqualified checkpoint is planned in F32"
+        );
+        // The receipted checkpoint on a device of the receipted class is eligible.
+        let identity = crate::family::kv_format::policy::CheckpointIdentity {
+            architecture: "qwen35moe".to_owned(),
+            weight_file_type: 15,
+        };
+        let device = crate::family::kv_format::policy::ampere_device_ref();
+        let served = card_choice(
+            reading,
+            &settings,
+            &plan,
+            WEIGHTS,
+            Some(identity.clone()),
+            Some(&device),
+        )
+        .expect("the card choice")
+        .expect("a fit");
+        let checked = planned_fit_from(
+            reading,
+            &settings,
+            &plan,
+            WEIGHTS,
+            Some(identity),
+            Some(&device),
+        )
+        .expect("the check's choice")
+        .expect("a fit");
         assert_eq!(checked, (served.variant.kv, served.variant.context_limit));
         assert_eq!(checked, (KvDtype::Q8, 242_688));
     }
@@ -3180,9 +3232,16 @@ mod check_choice_tests {
         let plan = startup_plan_of(&settings, false, false).expect("startup plan");
         assert!(matches!(plan.modes.prefix, PrefixMemory::DeviceTip));
         let free = 24_085_921_792;
-        let choice = card_choice(DeviceReading { free, nsm: NSM }, &settings, &plan, WEIGHTS)
-            .expect("the card choice")
-            .expect("a context with a chunk arena fits");
+        let choice = card_choice(
+            DeviceReading { free, nsm: NSM },
+            &settings,
+            &plan,
+            WEIGHTS,
+            None,
+            None,
+        )
+        .expect("the card choice")
+        .expect("a context with a chunk arena fits");
         assert_eq!(choice.variant.kv, KvDtype::F32);
         let context = choice.variant.context_limit;
         assert!(context < 119_808, "the old fit left no arena");

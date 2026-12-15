@@ -32,6 +32,7 @@ pub(crate) mod block_repr;
     reason = "Phase C unified KV precision policy, capability triad, and resolver"
 )]
 pub(crate) mod policy;
+pub(crate) mod structural_key;
 
 #[allow(
     unused_imports,

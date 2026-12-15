@@ -1478,6 +1478,7 @@ mod tests {
     fn qwen35moe_base_kvs() -> Vec<Kv> {
         vec![
             kv_str("general.architecture", "qwen35moe"),
+            kv_u32("general.file_type", 15),
             kv_u32("qwen35moe.ssm.time_step_rank", 8),
             kv_u32("qwen35moe.ssm.inner_size", 64),
             kv_u32("qwen35moe.expert_feed_forward_length", 128),

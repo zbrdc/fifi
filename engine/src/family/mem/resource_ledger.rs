@@ -9733,6 +9733,7 @@ mod tests {
             cuda_runtime: None,
             unified_addressing: Some(true),
             managed_memory: Some(true),
+            integrated: None,
             pcie_link: None,
         };
         let caps = VmmDeviceCapabilities::evaluate(

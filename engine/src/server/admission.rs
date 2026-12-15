@@ -1811,7 +1811,9 @@ fn sensenova_cuda_from_loop(
 ) -> Result<RuntimeMemoryDemand, String> {
     let shape = loop_weights.shape();
     let plan = loop_weights.plan();
-    let default_q8 = shape.heads_q == 16 && shape.heads_kv == 4 && shape.head_dim == 256;
+    // No device has been selected, so no receipt's backend class can be established here: the
+    // automatic default is F16 and only an explicit operator form reserves Int8G32.
+    let default_q8 = false;
     let q8_kv =
         step_q8_kv_enabled_with_default(shape.heads_q, shape.heads_kv, shape.head_dim, default_q8);
     let ctx =

@@ -629,10 +629,10 @@ impl<'a, D: Device> Attend<'a, D> {
 }
 
 /// Environment variable controlling Walsh-Hadamard KV rotation (`KvTransformMeta`) on shared
-/// [`LoopStep`]: automatically enables `FWHT_Q8_D256` on qualified discrete Ampere+ rotary
-/// `Int8G32` configurations (`GQA = 8`, `head_dim = 256`, no sparse indexer, dormant KV recall off),
-/// stays opt-in elsewhere (`group = 4`, non-Ampere/integrated GPUs), and supports `0`/`none`/`off`/
-/// `false` for explicit rollback.
+/// [`LoopStep`]. It is opt-in everywhere: no receipt qualifies `FWHT_Q8_D256` for automatic
+/// promotion, so an unset variable or `auto` selects `NONE`, and an explicit value is admitted
+/// only against the geometry, mode and fused-arithmetic guards below. `0`/`none`/`off`/`false`
+/// roll back explicitly.
 pub(crate) const KV_HADAMARD_VAR: &str = "FIFI_KV_HADAMARD";
 
 /// Capability predicate governing automatic `FWHT_Q8_D256` enablement on shared [`LoopStep`]
@@ -640,28 +640,22 @@ pub(crate) const KV_HADAMARD_VAR: &str = "FIFI_KV_HADAMARD";
 /// `Int8G32` KV storage, rotary (non-sparse-indexer) attention, disabled dormant KV recall, and
 /// `GQA = 8`, `head_dim = 256` geometry.
 pub(crate) fn step_kv_transform_qualified_default(
-    discrete_ampere_or_newer: bool,
-    q8_kv: bool,
-    heads: usize,
-    kv_heads: usize,
-    head_dim: usize,
-    has_indexer: bool,
-    dormant_on: bool,
+    _discrete_ampere_or_newer: bool,
+    _q8_kv: bool,
+    _heads: usize,
+    _kv_heads: usize,
+    _head_dim: usize,
+    _has_indexer: bool,
+    _dormant_on: bool,
 ) -> crate::family::kv_format::KvTransformMeta {
     use crate::family::kv_format::KvTransformMeta;
 
-    if discrete_ampere_or_newer
-        && q8_kv
-        && !has_indexer
-        && !dormant_on
-        && kv_heads > 0
-        && heads == 8 * kv_heads
-        && head_dim == 256
-    {
-        KvTransformMeta::FWHT_Q8_D256
-    } else {
-        KvTransformMeta::NONE
-    }
+    // No receipt qualifies Hadamard INT8 (`FWHT_Q8_D256`) for automatic promotion. The SM86
+    // full-holdout evidence of 2026-12-13 qualifies plain `Int8G32` with `tx=none` only and
+    // records an induction-head regression for the Hadamard form, so the automatic answer is
+    // `NONE` until a receipt covers it. An explicit `FIFI_KV_HADAMARD` keeps its precedence and
+    // its own geometry, mode and fused-arithmetic guards.
+    KvTransformMeta::NONE
 }
 
 /// Admits an already-parsed [`KvTransformMeta`] against the resolved step geometry and modes,
@@ -2704,12 +2698,13 @@ mod tests {
     fn shared_step_kv_transform_resolution_promotes_qualified_capabilities_and_fails_closed() {
         use crate::family::kv_format::KvTransformMeta;
 
-        // Capability-driven automatic enablement on qualified discrete Ampere+ rotary Int8G32
-        // (group=8, head_dim=256, non-sparse, dormant off) when unset or `auto`.
+        // Hadamard INT8 is opt-in everywhere: no receipt qualifies FWHT_Q8_D256 for automatic
+        // promotion, so an unset variable or `auto` stays on the plain (none) transform even on
+        // qualified discrete Ampere+ rotary Int8G32 geometry.
         for raw in [None, Some("auto")] {
             assert_eq!(
                 resolve_step_kv_transform(raw, true, true, 16, 2, 256, false, false).unwrap(),
-                KvTransformMeta::FWHT_Q8_D256
+                KvTransformMeta::NONE
             );
             // Unqualified hardware, format, geometry, or incompatible features stay NONE safely.
             assert_eq!(

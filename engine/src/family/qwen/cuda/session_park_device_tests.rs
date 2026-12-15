@@ -115,6 +115,7 @@ fn build_synthetic_model(
     let visits: Vec<Visit> = every_nth_attends(4, 4);
     let model = Model {
         family: "sensenova",
+        identity: crate::family::kv_format::policy::CheckpointIdentity::fixture(),
         shape,
         visits,
         blocks: Blocks {

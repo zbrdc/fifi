@@ -85,6 +85,9 @@ pub(crate) struct DeviceRef {
     pub(crate) cuda_runtime: Option<String>,
     pub(crate) unified_addressing: Option<bool>,
     pub(crate) managed_memory: Option<bool>,
+    /// Whether the device shares memory with the host (`cudaDevAttrIntegrated`). `None` means
+    /// nobody reported it, and an unknown fact never grants a capability.
+    pub(crate) integrated: Option<bool>,
     /// PCIe link (generation, width); `None` when no owner reports one.
     pub(crate) pcie_link: Option<(u32, u32)>,
 }
@@ -896,6 +899,7 @@ mod tests {
             cuda_runtime: None,
             unified_addressing: None,
             managed_memory: None,
+            integrated: None,
             pcie_link: None,
         };
         let other_hardware = StaticCapability {

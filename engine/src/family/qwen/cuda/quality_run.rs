@@ -128,7 +128,10 @@ fn lineage_quality_leg() {
         );
         false
     } else {
-        kv_override.unwrap_or_else(|| LoopStep::default_q8_kv(&model))
+        // An explicit `KVQ_KV` keeps its precedence, resolved through the same shared precision
+        // policy so an unsupported or unqualified form is refused rather than silently taken.
+        let request = crate::family::kv_format::policy::KvStepRequest::of_override(kv_override);
+        LoopStep::q8_kv_requested(Some(&ctx), &model, request).expect("the step's KV form")
     };
     assert!(
         q8_kv || kv_transform.is_none(),

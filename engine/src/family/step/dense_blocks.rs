@@ -1293,7 +1293,12 @@ mod native_cuda_tests {
             .unwrap(),
         );
         let weights = LoopWeights::open(file.clone()).unwrap();
-        let model = looped(weights.shape(), weights.plan(), weights.rope());
+        let model = looped(
+            weights.shape(),
+            weights.plan(),
+            weights.rope(),
+            crate::family::kv_format::policy::CheckpointIdentity::fixture(),
+        );
         let (model_layers, _) = layers(&model.visits, model.blocks);
         let (model_digest, _) = gguf_model_and_tokenizer_digests(file.header());
         let steps: Vec<DenseVisitStep> = model
@@ -1381,7 +1386,12 @@ mod native_cuda_tests {
             .unwrap(),
         );
         let weights = LoopWeights::open(file.clone()).unwrap();
-        let model = looped(weights.shape(), weights.plan(), weights.rope());
+        let model = looped(
+            weights.shape(),
+            weights.plan(),
+            weights.rope(),
+            crate::family::kv_format::policy::CheckpointIdentity::fixture(),
+        );
         let ctx = Rc::new(CudaContext::new().unwrap());
         let (loaded, maybe_registry) = open_dense_card_weights(&ctx, &file, &model).unwrap();
         let registry = maybe_registry.expect("CUDA load must produce DenseWeightRegistry");

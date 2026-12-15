@@ -577,7 +577,33 @@ pub(crate) fn resolve_step_q8_kv(
     env_override: Option<bool>,
     default_on: bool,
 ) -> bool {
-    env_override.unwrap_or(default_on) && q8_kv_geometry_ok(heads, kv_heads, head_dim)
+    let wanted = env_override.unwrap_or(default_on);
+    if wanted && !q8_kv_geometry_ok(heads, kv_heads, head_dim) {
+        // An explicit compact form the step kernels cannot run is refused and said so, rather
+        // than silently becoming F16 where no caller can see why.
+        crate::family::hardware_capability::record_refusal(
+            "step.kv_precision",
+            &format!(
+                "Int8G32 needs (head_dim=256, G in {{4,8}}) or (head_dim=128, G in {{8,16}}); this model is ({heads}/{kv_heads}/{head_dim})"
+            ),
+        );
+        return false;
+    }
+    wanted
+}
+
+/// Whether the operator explicitly authorized the experimental KV path: a compact form that runs
+/// on this target but carries no numerical qualification for it.
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "called by CUDA LoopStep")
+)]
+pub(crate) fn step_kv_experimental_opt_in() -> bool {
+    std::env::var("FIFI_STEP_KV_EXPERIMENTAL")
+        .ok()
+        .as_deref()
+        .and_then(|raw| crate::env_switch::parse_bool_word(raw, false))
+        .unwrap_or(false)
 }
 
 /// Resolves `Int8G32` KV cache activation on compatible attention layers (`(D=256, group in {4, 8})`
