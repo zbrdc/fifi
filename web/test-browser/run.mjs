@@ -864,6 +864,8 @@ try {
       window.__chatStreams = [];
       window.__delayChatAbort = false;
       window.__finishChatAbort = null;
+      window.__chatUnauthorizedHeld = 0;
+      window.__chatUnauthorizedPending = [];
       window.__chatGen = 0;
       window.__boardReads = 0;
       window.__marks = [];
@@ -877,6 +879,15 @@ try {
       window.fetch = function (input, init) {
         const startedAt = Date.now();
         const url = typeof input === "string" ? input : (input && input.url) || "";
+        if (url.includes("/v1/chat/completions") && window.__chatUnauthorizedHeld > 0) {
+          window.__chatUnauthorizedHeld -= 1;
+          return new Promise((resolve) => {
+            window.__chatUnauthorizedPending.push(() => resolve(new Response(
+              JSON.stringify({ error: { message: "unauthorized", code: "unauthorized" } }),
+              { status: 401, headers: { "Content-Type": "application/json" } }
+            )));
+          });
+        }
         if (window.__fakeChat && url.includes("/v1/chat/completions")) {
           let own = null;
           const stream = new ReadableStream({ start(controller) { own = controller; window.__chatStream = controller; window.__chatStreams.push(controller); window.__chatGen += 1; } });
@@ -4271,6 +4282,93 @@ try {
   })()`);
   await waitFor(() => evaluate("document.querySelector('#view-chat').hidden === false && document.querySelector('#auth-bar').hidden === true"), "the chat view after the key checks", 10000);
 
+  // A refusal belongs to the credential generation its reply started under, and a second
+  // reply's refusal closes over a form already being typed in without resetting it. A reply
+  // that began before a key change refuses the old credential: its late refusal neither
+  // reopens the bar nor overwrites what the reader has typed there.
+  const REJECT_MSG = "The server rejected the API key. Enter the correct key, then send again.";
+  await evaluate("window.location.hash = '#about'; true");
+  await waitFor(() => evaluate("document.querySelector('#view-about').hidden === false"), "the About panel for the refusal checks", 10000);
+  await saveInAbout("old-key");
+  await waitFor(() => evaluate(`sessionStorage.getItem('fifi.api-key') === 'old-key'`), "the first key for the refusal checks to be stored", 5000);
+  await evaluate("window.location.hash = ''; true");
+  await waitFor(() => evaluate("document.querySelector('#view-chat').hidden === false && document.querySelector('#auth-bar').hidden === true"), "the chat view after saving the first key", 10000);
+  await evaluate("window.__chatUnauthorizedHeld = 1; window.__chatUnauthorizedPending = []; true");
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await sendMessage("Refused first concurrent chat.");
+  await waitFor(() => evaluate("window.__chatUnauthorizedPending.length === 1"), "the first held refusal", 5000);
+  await evaluate("window.__chatUnauthorizedHeld = 1; true");
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await sendMessage("Refused second concurrent chat.");
+  await waitFor(() => evaluate("window.__chatUnauthorizedPending.length === 2"), "the second held refusal", 5000);
+  await evaluate("window.__chatUnauthorizedPending.shift()(); true");
+  const refusalShown = await waitFor(() => evaluate(`(() => {
+    const bar = document.querySelector('#auth-bar');
+    return !bar.hidden && document.querySelector('#auth-bar-reason').textContent === ${JSON.stringify(REJECT_MSG)};
+  })()`), "the first refusal to open the auth bar", 5000).then(() => true, () => false);
+  const refusalTyped = await evaluate(`(() => {
+    const input = document.querySelector('#auth-bar-input');
+    input.focus();
+    input.value = 'replacement-key-typing';
+    input.setSelectionRange(5, 5);
+    return document.activeElement === input ? input.value : '';
+  })()`);
+  await evaluate("window.__chatUnauthorizedPending.shift()(); true");
+  await waitFor(() => evaluate("document.querySelectorAll('.chat-item.is-generating').length === 0"), "both refused replies to end", 5000);
+  const afterSecondRefusal = JSON.parse(await evaluate(`(() => {
+    const bar = document.querySelector('#auth-bar');
+    const input = document.querySelector('#auth-bar-input');
+    return JSON.stringify({ hidden: bar.hidden, reason: document.querySelector('#auth-bar-reason').textContent, value: input.value, start: input.selectionStart, end: input.selectionEnd, focused: document.activeElement === input });
+  })()`));
+  await evaluate("document.querySelector('#auth-bar-close').click(); true");
+  await waitFor(() => evaluate("document.querySelector('#auth-bar').hidden === true"), "the auth bar to close before the late refusal", 3000);
+  await evaluate("window.__chatUnauthorizedHeld = 1; true");
+  await evaluate("document.querySelector('#new-chat').click(); true");
+  await sendMessage("Held refusal across a key change.");
+  await waitFor(() => evaluate("window.__chatUnauthorizedPending.length === 1"), "the held refusal under the old key", 5000);
+  await evaluate("window.location.hash = '#about'; true");
+  await waitFor(() => evaluate("document.querySelector('#view-about').hidden === false"), "the About panel for the key change", 5000);
+  await saveInAbout("new-key");
+  await waitFor(() => evaluate(`sessionStorage.getItem('fifi.api-key') === 'new-key'`), "the replacement key to be stored", 5000);
+  await evaluate("window.location.hash = ''; true");
+  await waitFor(() => evaluate("document.querySelector('#view-chat').hidden === false"), "the chat view after the key change", 5000);
+  const lateForm = await evaluate(`(() => {
+    const bar = document.querySelector('#auth-bar');
+    if (bar.hidden) document.querySelector('#auth-trigger').click();
+    const input = document.querySelector('#auth-bar-input');
+    input.focus();
+    input.value = 'late-typed-key';
+    input.setSelectionRange(4, 4);
+    return JSON.stringify({ hidden: bar.hidden, reason: document.querySelector('#auth-bar-reason').textContent, value: input.value, focused: document.activeElement === input });
+  })()`).then((text) => JSON.parse(text));
+  await evaluate("window.__chatUnauthorizedPending.shift()(); true");
+  await waitFor(() => evaluate("document.querySelectorAll('.chat-item.is-generating').length === 0"), "the old-credential reply to end", 5000);
+  const afterLateRefusal = JSON.parse(await evaluate(`(() => {
+    const bar = document.querySelector('#auth-bar');
+    const input = document.querySelector('#auth-bar-input');
+    return JSON.stringify({ hidden: bar.hidden, reason: document.querySelector('#auth-bar-reason').textContent, value: input.value, start: input.selectionStart, end: input.selectionEnd, focused: document.activeElement === input });
+  })()`));
+  await evaluate("document.querySelector('#auth-bar-close').click(); true");
+  await evaluate("window.location.hash = '#about'; true");
+  await waitFor(() => evaluate("document.querySelector('#view-about').hidden === false"), "the About panel for the cleanup", 5000);
+  await evaluate(`(() => {
+    const row = document.querySelector('#about-api-key').closest('.key-row');
+    const buttons = row.querySelectorAll('button');
+    buttons[buttons.length - 1].click();
+    window.location.hash = '';
+    return true;
+  })()`);
+  await waitFor(() => evaluate("document.querySelector('#view-chat').hidden === false && document.querySelector('#auth-bar').hidden === true"), "the chat view after restoring the no-key state", 10000);
+  const refusalChecksOk = refusalShown && refusalTyped === "replacement-key-typing"
+    && afterSecondRefusal.hidden === false && afterSecondRefusal.reason === REJECT_MSG
+    && afterSecondRefusal.value === "replacement-key-typing" && afterSecondRefusal.start === 5 && afterSecondRefusal.end === 5 && afterSecondRefusal.focused === true
+    && lateForm.hidden === false && lateForm.reason.length > 0 && lateForm.reason !== REJECT_MSG
+    && lateForm.value === "late-typed-key" && lateForm.focused === true
+    && afterLateRefusal.hidden === false && afterLateRefusal.reason === lateForm.reason
+    && afterLateRefusal.value === "late-typed-key" && afterLateRefusal.start === 4 && afterLateRefusal.end === 4 && afterLateRefusal.focused === true;
+  check("two refusals of one credential open the bar once and preserve the key and focus in the open form, and a late refusal from a reply that began before a key change does not reopen or overwrite the form",
+    refusalChecksOk,
+    refusalChecksOk ? "" : JSON.stringify({ refusalShown, refusalTyped, afterSecondRefusal, lateForm, afterLateRefusal }));
 
   // Two chats answer at once. The second starts while the first is still answering, a chat that
   // is left keeps streaming and shows what it has streamed when the view returns to it, a stop

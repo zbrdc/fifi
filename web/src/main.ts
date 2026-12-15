@@ -211,6 +211,7 @@ function main(): void {
    *  asked for. */
   const SESSION_ACTIVE = "Authenticated via loopback HttpOnly session cookie.";
   const KEY_ASKED = "Enter your bearer API key to start a loopback web session.";
+  const AUTH_REJECTED = "The server rejected the API key. Enter the correct key, then send again.";
   const authBarReason = (): string => (webSessionActive ? SESSION_ACTIVE : KEY_ASKED);
   /** What is said first of the key the bar handled. A session the server has since ended is
    *  not said to be set any more. */
@@ -633,8 +634,15 @@ function main(): void {
           setPill(pillWithoutSnapshot());
         }
       },
-      onUnauthorized: () => {
-        openAuthBar("The server rejected the API key. Enter the correct key, then send again.", true);
+      onUnauthorized: (replyEpoch) => {
+        if (replyEpoch !== credentialEpoch) return;
+        if (authBar.hidden) {
+          openAuthBar(AUTH_REJECTED, true);
+          return;
+        }
+        // Another reply's refusal for the same credential closes over a form already open:
+        // keep the key the reader is typing and its focus; only bring the notice in line.
+        sayAuthReason(AUTH_REJECTED);
       },
       onChatsChanged: () => void renderChatList(),
       onNotice: (text) => showNotice(text),

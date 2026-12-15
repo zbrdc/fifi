@@ -40,7 +40,9 @@ import { composeOutgoing, isLargePaste, isLongMessage, looksTextual, pasteSummar
 
 export interface ChatHooks {
   onBusyChange(busy: boolean): void;
-  onUnauthorized(): void;
+  /** The server rejected the credential a reply started with, in the credential generation
+   *  that reply captured when its stream started. */
+  onUnauthorized(credentialEpoch: number): void;
   onChatsChanged(): void;
   onNotice(text: string): void;
   /** One polite announcement per stream lifecycle event, never per token. */
@@ -1294,7 +1296,7 @@ export class ChatView {
           return;
         }
         if (err instanceof ApiError) {
-          if (err.code === "unauthorized") this.hooks.onUnauthorized();
+          if (err.code === "unauthorized") this.hooks.onUnauthorized(run.credentialEpoch);
           finish("error", describeError(err), run.message?.usage);
           return;
         }
