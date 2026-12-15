@@ -2544,12 +2544,10 @@ impl StepDormantExecutor {
 
         // Budget `PAGED_SPLITS` (128) across hot ranges + cold waves to saturate all SMs.
         const MIN_SPLIT_KEYS: usize = 128;
-        let cold_splits_per_wave = if num_cold_waves == 0 {
-            0
-        } else {
-            let max_cold_budget = PAGED_SPLITS.saturating_sub(num_hot_ranges).min(48);
-            (max_cold_budget / num_cold_waves).clamp(1, 16)
-        };
+        let max_cold_budget = PAGED_SPLITS.saturating_sub(num_hot_ranges).min(48);
+        let cold_splits_per_wave = max_cold_budget
+            .checked_div(num_cold_waves)
+            .map_or(0, |splits| splits.clamp(1, 16));
         let reserved_cold_slots = num_cold_waves * cold_splits_per_wave;
         let hot_slot_budget = PAGED_SPLITS.saturating_sub(reserved_cold_slots);
         let mut hot_splits: Vec<usize> = vec![1; num_hot_ranges];
