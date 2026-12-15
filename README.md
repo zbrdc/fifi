@@ -7,71 +7,91 @@
 
 # fifi
 
-fifi is a Rust-native local inference engine and model server for modern language models. Its architecture centers on shared execution, efficient resource management, long-context inference and reusable inference state across supported model architectures and hardware backends.
+fifi is a Rust-native local inference engine and model server for modern language models. It combines shared execution across supported architectures, memory-aware long-context inference, reusable inference state, and local serving through OpenAI- and Anthropic-compatible APIs.
 
-The engine supports NVIDIA CUDA, Apple Silicon Metal and MLX, with CPU execution available for supported operations and models.
+fifi supports Qwen3.6, Inkling 2 Mini, Raon-1-mini, Nemotron Bolt E4B, Mellum 2.1, Flint, Nemotron 3.5 Super, Qwen3.8 Flash-Next, SenseNova-Loop-9B, Qwen3.8-27B and MiniCPM5, plus Qwen4-35B-A3B recipe, tokenizer and GGUF loading in the source tree. It runs on NVIDIA CUDA, Apple Silicon Metal and MLX, with CPU execution for supported operations and models.
+
+Capability availability and default enablement depend on the model, backend, hardware and configuration. [Current status](doc/explanation/status.md) records what is merged, measured, qualified and enabled by default; the [model reference](doc/reference/models.md) lists family ids, checkpoints, formats and context limits.
 
 ## Core capabilities
 
-- **Shared execution:** Reusable inference operations for dense, mixture-of-experts, attention-based and hybrid recurrent architectures.
-- **Long-context inference:** Memory-aware context admission and efficient attention-state representations.
-- **Honeycomb:** Reuse, preserve and restore compatible inference state across requests and memory tiers.
-- **Memory management:** Coordinate model weights, inference state and execution workspace across available physical resources.
-- **Numerical precision:** Select supported weight and inference-state representations according to hardware capabilities, quality requirements and memory constraints.
-- **Concurrent serving:** Schedule multiple inference requests using supported batching and session-management mechanisms.
-- **Model residency:** Manage supported models within available memory and reduce unnecessary reloads.
-- **Local serving:** OpenAI-compatible and Anthropic-compatible APIs, streaming, tool calling, metrics and a browser interface.
-- **Token scoring and evaluation:** `POST /v1/score` returns raw model probabilities, per-token log-probabilities, entropy and bits per byte for a prompt and optional continuation.
-- **Clear diagnostics:** `GET /v1/system` reports each engine's resolved backend, weights, context and cache settings with the origin of each choice, and `GET /v1/engines` reports physical memory accounting rows where an execution owner publishes them.
-
-Capability availability and default enablement depend on the selected model, backend and configuration. Consult the [model reference](doc/reference/models.md) and [current status](doc/explanation/status.md) for current support.
+| Area | What fifi provides |
+| --- | --- |
+| Shared execution | One scheduler, session manager and sampler serve every family. Layer execution is shared where the mathematics agree, including fused SwiGLU/GLU, dense-GLU matvec and EXL3 output reconstruction; attention layouts, recurrent layers, expert routing and positional encodings stay specialized where they differ. |
+| Long-context admission | Memory is planned before weights load, and the context limit and required memory are checked before work starts. Explicit limits and KV formats are never silently lowered: a plan that does not fit refuses the load. |
+| Tier-aware KV caching | On CUDA, when a spill tier is authorized, one shared planner splits KV into whole positions across device memory, host RAM and local NVMe. Unknown or unauthorized spill capacity counts as zero, and a remainder that exceeds it refuses the load. Dormant recall keeps its own physical plan. |
+| Honeycomb state reuse | Conversation state is saved after turns and at block boundaries, then restored when the new prompt's token IDs match a saved prefix. State lives on the GPU, in pinned host RAM or on local NVMe. Idle sessions can be parked under pressure and restored when needed, and a restore-cost gate recomputes when that is cheaper. |
+| Memory and residency | One ledger accounts for discrete device memory, host RAM, unified memory and local NVMe. Execution owners publish immutable per-category physical accounting rows, exposed by `GET /v1/engines` where available. Multiple models can share one GPU through opt-in admission and eviction. |
+| Numerical choices | Supported weight formats include GGUF quantizations, MLX affine-quantized safetensors, EXL3, NVFP4, and mixed NVFP4/MXFP8 checkpoints. Attention state uses supported `f32`, `bf16`, `f16` and grouped 8-bit formats according to hardware, quality and memory needs. |
+| Concurrent serving | Several sessions share one engine thread and decode window. Concurrency limits, latency targets, prefill chunk sizes and adaptive scheduling are configurable under `slo`. Concurrent greedy requests return the same tokens as sending them alone. |
+| Local APIs | OpenAI-compatible Chat Completions, Completions and stateless Responses, plus Anthropic Messages, with streaming, tool calling, thinking and reasoning controls, metrics, lifecycle logs, a web UI and engine targeting. |
+| Token scoring | `POST /v1/score` returns raw model probabilities, per-token log-probabilities, top-N entries, entropy and bits per byte for a prompt and optional continuation. Scoring is capability-gated: engines that advertise it answer, and engines that cannot refuse rather than fabricate a score. |
+| Diagnostics and settings | `GET /v1/system` reports each engine's capabilities, resolved settings and value origins, including backend, weights, context, cache provenance and the active loaded KV dtype and transform. `GET /v1/engines` reports physical accounting rows. CLI diagnostics inspect hardware, models and configuration without loading weights. |
+| Output constraints | `response_format`, `text.format` and forced `tool_choice` are enforced by the shared sampler where an engine reports `grammar_constrained: true`; engines that cannot enforce them refuse with HTTP `400`. |
+| Safe startup | Configuration keys, loopback binding, local model storage, memory admission and model compatibility fail closed. Experimental or unqualified switches stay off by default until separately qualified. |
 
 ## Getting started
 
-Build fifi, select a supported checkpoint and start the inference server:
+fifi is distributed as source. There is no published binary, install script, container image or service unit yet, so a checkout is the installation. Follow the [getting-started guide](doc/getting-started.md) for prerequisites and complete setup details.
 
 ```sh
-fifisrv serve --model /path/to/model.gguf
+git clone https://github.com/zbrdc/fifi.git
+cd fifi/engine
+
+# Portable build for the fake engine and supported CPU paths
+cargo build --locked --release --bin fifisrv
+
+# NVIDIA CUDA on Linux, with the CUDA toolkit installed
+cargo build --locked --release --bin fifisrv --features native-cuda
+
+# Apple Silicon on macOS, with Xcode command line tools installed
+cargo build --locked --release --bin fifisrv --features native-metal,native-mlx
 ```
 
-fifi is distributed as source: there is no published binary or install script yet. The [getting-started guide](doc/getting-started.md) lists the prerequisites for each backend, the exact build commands, how to put `fifisrv` on your `PATH`, and how to send a first request. See [Serve a model without a config file](doc/how-to/serve-a-model.md) and [Connect a client](doc/how-to/clients.md) for the two shortest paths to a first reply.
+Start with a config file:
 
-## How a request runs
+```sh
+export FIFI_API_KEY=my-secret-key
+target/release/fifisrv --config fifi.json
+```
 
-1. The HTTP layer validates the request, applies the chat template and tokenizes it.
-2. Admission checks the context limit and the memory the request needs before any weight is read.
-3. The scheduler gives the request a session and runs it in a decode window with the other active sessions.
-4. The shared execution path runs the model's layers, and the shared sampler picks each token.
-5. The reply streams back, and the engine keeps compatible state for a later turn.
+Or let `fifisrv serve` detect a local path, model name or Hugging Face repository and synthesize a configuration:
 
-[Architecture](doc/explanation/architecture.md) explains each step, the resource accounting behind it, and what is shared across models.
+```sh
+target/release/fifisrv serve --model /path/to/model.gguf
+```
+
+`fifisrv serve --model <path> --print-config` prints the resulting JSON without starting the server or downloading a model. See [Serve a model without a config file](doc/how-to/serve-a-model.md) for auto-detection rules and [Connect a client](doc/how-to/clients.md) for OpenAI and Anthropic SDK examples. Families that require multi-field configuration use `--config`.
 
 ## Supported hardware
 
 | Backend | Where it runs | Notes |
 | --- | --- | --- |
-| NVIDIA CUDA | Linux, discrete and unified-memory NVIDIA GPUs | The CUDA toolkit is required at build time. |
-| Apple Metal | macOS on Apple Silicon | Selected by default on an M4 Max with at least 28 GiB of working memory. |
-| Apple MLX | macOS on Apple Silicon | Used when Metal is not selected. |
-| CPU | Linux and macOS | Available for supported operations and models. |
+| NVIDIA CUDA | Linux, discrete and unified-memory NVIDIA GPUs | Built with `--features native-cuda`; the CUDA toolkit is required at build time. Supports graph capture, tiered expert execution and CUDA-specific KV paths on qualified models. |
+| Apple Metal | macOS on Apple Silicon | Built with `--features native-metal`; selected by default on large M4 Max working sets and for qualified native GGUF families. |
+| Apple MLX | macOS on Apple Silicon | Built with `--features native-mlx`; selected when Metal is not selected, and used by MLX-only and fallback paths. |
+| CPU | Linux and macOS | Portable build; serves the `fake` fixture and supported CPU model paths such as reference execution for selected families. |
 
-## Supported model architectures
+## Supported model families
 
-| Architecture | Backends | Checkpoint formats |
-| --- | --- | --- |
-| Qwen3.6 | CUDA, Metal, MLX | GGUF; MLX 4-bit |
-| Qwen3.8 (dense) | MLX | safetensors |
-| Qwen3.8 Flash-Next | CUDA (experimental), MLX (experimental) | EXL3; GGUF; safetensors |
-| Flint | CUDA, Metal, MLX | GGUF; MLX `int4` |
-| Gemma 4 E4B (Bolt) | CUDA | GGUF |
-| Mellum 2.1 | Metal | GGUF |
-| Nemotron 3.5 Super | CUDA, CPU | NVFP4 safetensors |
-| Raon-1-mini | CUDA | GGUF |
-| Inkling 2 Mini | Metal, MLX, CUDA, CPU | safetensors; GGUF |
-| SenseNova-Loop-9B | CPU, CUDA (opt-in) | GGUF |
-| MiniCPM5 | CUDA | GGUF |
+The table summarizes current family scope. The [model reference](doc/reference/models.md) lists checkpoints, tokenizer sources and context limits; [current status](doc/explanation/status.md) records per-capability qualification, defaults and controls.
 
-The [model reference](doc/reference/models.md) lists the `family` ids, the checkpoints, the weight formats and the context limits. MiniCPM5 is implemented on CUDA and is not qualified; no performance figures are published. Qwen4-35B-A3B is in the source tree but is not served: its recipe, tokenizer and GGUF weight loading are verified against the reference, and execution is not implemented. [Current status](doc/explanation/status.md) records how far each model and each capability is qualified, and what is enabled by default.
+| Family (`config` id) | Model | Backends and formats | Current scope |
+| --- | --- | --- | --- |
+| `qwen3_6_35b_a3b` | Qwen3.6-35B-A3B | CUDA GGUF; Apple Metal GGUF; Apple MLX 4-bit | CUDA qualified and default-on for single-card GGUF; Apple Metal qualified and default-on on M4 Max; Apple MLX qualified where Metal is not selected. Main long-context model, with Honeycomb reuse, NVMe cache and scoring qualified on single-session CUDA. |
+| `inkling2_mini` | Inkling 2 Mini | Apple Metal safetensors; Apple MLX safetensors/GGUF | Native Metal qualified and default-on on M4 Max; MLX fallback measured. |
+| `inkling2_loop` | Inkling 2 Mini | CUDA GGUF/safetensors; CPU | CUDA qualified on one GPU and default-on when configured; progressive KV and Honeycomb parking on qualified hardware. Requires `--config` JSON. |
+| `raon1` | Raon-1-mini | CUDA GGUF | Qualified on Ampere+ GPUs and default-on on qualified large discrete GPUs. Reads tokenizer and chat template from the GGUF header. |
+| `gemma4` | Nemotron Bolt E4B | CUDA GGUF | Qualified and default-on for Bolt E4B `Q8_0` and K-quant conversions; automatic GPU CoW and decode graph on qualified SM86/SM89. Other Gemma 4 checkpoints are not served. |
+| `mellum2_1` | Mellum 2.1 | Apple Metal GGUF | Qualified on M4 Max and default-on there; requires `--features native-metal` and `--config` JSON. |
+| `flint` | Flint | CUDA GGUF; Apple Metal GGUF; Apple MLX `int4` | Qualified on qualified CUDA and Apple Silicon paths; configured GGUF and Metal paths default-on within their limits. Uses shared `LoopStep` with automatic routed-expert spillover on CUDA. |
+| `nemotron35` | Nemotron 3.5 Super | CUDA and CPU NVFP4 safetensors | Measured on CUDA for greedy execution and configured explicitly. The greedy fast path is live-measured; non-greedy and constrained paths are implemented and fixture-tested but not live-qualified. No prefix reuse; refuses GGUF. |
+| `qwen3_8_flash_next` | Qwen3.8 Flash-Next | CUDA EXL3; Apple MLX; CUDA GGUF opt-in | Experimental. Shared fused SwiGLU routed experts, shared EXL3 reconstruction and physical accounting rows on the CUDA device step. |
+| `sensenova` | SenseNova-Loop-9B | CPU; opt-in CUDA GGUF | Experimental. CPU serves text up to its configured limit; CUDA is opt-in via `FIFI_SENSENOVA_CUDA=1` and requires `--family sensenova`. |
+| `qwen3_8_27b_dense` | Qwen3.8-27B (dense) | Apple MLX safetensors | In source tree, not device-qualified end to end; single-sequence MLX only, refused on CUDA. |
+| `minicpm5` | MiniCPM5 | CUDA GGUF | Implemented on the shared step code but not qualified; one session at a time and no published performance figures. |
+| — | Qwen4-35B-A3B | GGUF loading and tokenizer only | In source tree, not served. Recipe, tokenizer and GGUF weight loading are verified against the reference; execution is not implemented. |
+| `fake` | Deterministic test fixture | Built in on every backend | Echo engine that loads no weights. Useful for checking an installation; not a model family. |
 
 ## Performance
 
@@ -90,6 +110,8 @@ The project measured these figures with `fifisrv` on 2 December 2026 and reporte
 
 Context is labelled with its basis in the table above. Admitted capacity is what startup admission accepted. A configured limit is what the engine's configuration allows, and an independently qualified context is one an independent qualification covers; neither is a measured inference result.
 
+Rows appear only where a measurement record exists. Inkling 2 Mini, Qwen3.8 Flash-Next, SenseNova-Loop-9B, Qwen3.8-27B, MiniCPM5 and Qwen4-35B-A3B have no published performance figures yet.
+
 On the RTX 3090, a second turn in a 32K conversation starts in 0.82 s from NVMe and 0.13 s from RAM (lower bound unverified), against 8.31 s for a cold prompt. With eight 2,000-token prompts at once, fifi delivers 131 tokens per second in total and 18.4 per request, with a 1.64 s median first token; all replies match sending them alone. On an Apple M4 Max (36 GB) with `Q4_K_M` weights, fifi Metal uses 6.43 GiB of process memory; lower figures from other runs are not verified.
 
 <p align="center">
@@ -99,24 +121,40 @@ On the RTX 3090, a second turn in a 32K conversation starts in 0.82 s from NVMe 
   </picture>
 </p>
 
-At 4K, fifi reads a prompt at 6,146 tokens per second on the RTX 3090. At 128K context, it still generates at 137.3 tokens per second. With 8-bit KV and `UD-IQ4_XS` weights, the same card reaches the full 262,144-token configured limit; `Q4_K_M` admits 237,778 tokens. See the [benchmarks](doc/explanation/benchmarks.md) for the context table, the other models, the other charts, and what the 8-bit cache costs in accuracy.
+At 4K, fifi reads a prompt at 6,146 tokens per second on the RTX 3090. At 128K context, it still generates at 137.3 tokens per second. With 8-bit KV and `UD-IQ4_XS` weights, the same card reaches the full 262,144-token configured limit; `Q4_K_M` admits 237,778 tokens. See the [benchmarks](doc/explanation/benchmarks.md) for context capacity, state reuse, concurrency, memory, numerical quality and the full chart set.
+
+## API and clients
+
+`fifisrv` serves OpenAI-compatible Chat Completions (`/v1/chat/completions`), stateless Responses (`/v1/responses`) and Completions (`/v1/completions`), and Anthropic Messages (`/v1/messages`). Standard SDKs connect by pointing their base URL and API key at the server. Streaming, tool calls, thinking and reasoning controls, engine targeting with `x-engine`, session stickiness with `x-session`, and model listing are supported; see [Connect a client](doc/how-to/clients.md) and the [HTTP API reference](doc/reference/http-api.md).
+
+Additional routes cover token scoring (`/v1/score`), tokenization and chat templates, spell-check, sampler traces, metrics, lifecycle logs, engine accounting and system capability and effective-setting rows. The [OpenAPI specification](api/openapi.yaml) lists request and response shapes. `response_format`/`text.format` schemas and forced `tool_choice` values are enforced only where the selected engine reports `grammar_constrained: true`; otherwise they return `400`. Capability-gated routes such as scoring refuse requests an engine cannot support rather than substituting a different behavior.
 
 ## Configuration and diagnostics
 
-fifi plans memory before it loads weights and, when a spill tier is authorized on CUDA, divides long-context KV across device memory, host RAM and local NVMe in whole positions. It keeps conversation state in GPU memory, in host RAM, or on local NVMe storage. `GET /v1/system` reports each engine's resolved backend, weights, context and cache settings with the origin of each choice, and `GET /v1/engines` reports physical memory accounting rows where available. See the [configuration reference](doc/reference/configuration.md), [example configurations](engine/config/README.md), [memory planning](doc/explanation/memory.md), and [how conversation reuse works](doc/explanation/prefix-reuse.md).
+Configure engines in one JSON file or let `fifisrv serve` synthesize one. `prefix_reuse`, `kv_cache`, `kv_dtype`, `context_limit`, `slo`, `residency`, `supervised_engines` and model-specific options are documented in the [configuration reference](doc/reference/configuration.md), with example files in [engine/config](engine/config/README.md).
 
-Use `fifisrv doctor`, `fifisrv check`, `fifisrv --check-config`, and `fifisrv config effective` to inspect hardware and configuration state without loading weights. See [diagnostics](doc/how-to/diagnostics.md).
+Inspect hardware, models and configuration without loading weights:
+
+```text
+fifisrv doctor [--config <path>] [--json | --bundle <file>]
+fifisrv check <model_dir-or-gguf> [--json]
+fifisrv config validate <path>
+fifisrv config effective <path>
+fifisrv --check-config <path>
+fifisrv serve --model <path> --print-config
+```
+
+`GET /v1/system` reports capabilities and effective settings with their origins, including active loaded KV dtype and transform. `GET /v1/engines` reports physical memory accounting rows, while `GET /v1/logs` and `GET /metrics` expose lifecycle events and counters. `fifisrv doctor --bundle <file>` writes a shareable diagnostic bundle without reading model contents, prompts or replies. See [diagnostics](doc/how-to/diagnostics.md).
 
 ## Documentation
 
-- [Architecture](doc/explanation/architecture.md)
-- [Current status](doc/explanation/status.md)
-- [Model reference](doc/reference/models.md)
+- [Getting started](doc/getting-started.md), [serve a model](doc/how-to/serve-a-model.md), and [connect a client](doc/how-to/clients.md)
+- [Architecture](doc/explanation/architecture.md) and [current status](doc/explanation/status.md)
+- [Model reference](doc/reference/models.md), [configuration reference](doc/reference/configuration.md), and [environment variables](doc/reference/environment.md)
 - [HTTP API reference](doc/reference/http-api.md) and [OpenAPI specification](api/openapi.yaml)
-- [Memory planning](doc/explanation/memory.md) and [conversation reuse](doc/explanation/prefix-reuse.md)
+- [Memory planning](doc/explanation/memory.md), [conversation reuse](doc/explanation/prefix-reuse.md), and [single-GPU residency](doc/how-to/single-gpu-residency.md)
 - [Benchmarks](doc/explanation/benchmarks.md)
-- [Environment variables](doc/reference/environment.md)
-- [Web UI guide](doc/how-to/web-ui.md)
+- [Diagnostics](doc/how-to/diagnostics.md) and [web UI guide](doc/how-to/web-ui.md)
 
 ## Development
 
@@ -128,13 +166,9 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-These checks do not replace CUDA or Apple Silicon device qualification. Set
-`FIFI_TEST_REQUIRE_DATA=1` when missing external fixtures must fail tests rather
-than skip.
+These checks do not replace CUDA or Apple Silicon device qualification. Set `FIFI_TEST_REQUIRE_DATA=1` when missing external fixtures must fail tests rather than skip.
 
-For bug reports, include the model, checkpoint, backend, configuration, build
-revision, and reproduction steps, or attach a reviewed
-[diagnostic bundle](doc/how-to/diagnostics.md).
+For bug reports, include the model, checkpoint, backend, configuration, build revision, and reproduction steps, or attach a reviewed [diagnostic bundle](doc/how-to/diagnostics.md).
 
 ## Source code
 
