@@ -9834,35 +9834,6 @@ impl SessionParkStore {
     /// sharing across concurrent sessions, and backs up blocks + DeltaNet state into host/NVMe
     /// `SessionParkStore` using the exact same canonical `BlockPlaneLayout` format.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn save_loop_step_cow_anchor(
-        &mut self,
-        ctx: &CudaContext,
-        stream: &DeviceStream,
-        state: &State,
-        cow_pool: &mut crate::kernels::cuda::resident::gpu_kv_pool::GpuKvBlockPool,
-        cow_handle: &crate::kernels::cuda::resident::gpu_kv_pool::GpuKvSequenceHandle,
-        key: &[u32],
-        kind: AnchorKind,
-        cancel: &AtomicBool,
-    ) -> Result<bool, EngError> {
-        self.save_loop_step_cow_anchor_with_cold(
-            ctx,
-            stream,
-            state,
-            cow_pool,
-            cow_handle,
-            key,
-            kind,
-            cancel,
-            |_slot, block_idx| {
-                Err(bad_request(format!(
-                    "loop step cow anchor encountered cold block {block_idx} without cold reader"
-                )))
-            },
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn save_loop_step_cow_anchor_with_cold(
         &mut self,
         ctx: &CudaContext,
@@ -9977,7 +9948,7 @@ impl SessionParkStore {
                             return Ok(None);
                         }
                         if phys == crate::sched::paged_pool::NULL_BLOCK {
-                            out.push((&mut *read_cold_block.borrow_mut())(slot, b_start + offset)?);
+                            out.push((*read_cold_block.borrow_mut())(slot, b_start + offset)?);
                         } else {
                             let planes = cow_pool.layer_plane_buffers(slot)?;
                             let mut stg = staging.borrow_mut();
@@ -10010,8 +9981,7 @@ impl SessionParkStore {
                         .ok_or_else(|| bad_request("loop step cow tail block out of range"))?;
                     for slot in 0..attend_slots {
                         if phys_u32 == crate::sched::paged_pool::NULL_BLOCK {
-                            let full_bytes =
-                                (&mut *read_cold_block.borrow_mut())(slot, full_blocks)?;
+                            let full_bytes = (*read_cold_block.borrow_mut())(slot, full_blocks)?;
                             let expected_full = slab_layout.block_payload_bytes(block_tokens)?;
                             if full_bytes.len() != expected_full {
                                 return Err(EngError::Checkpoint(format!(
@@ -10102,35 +10072,6 @@ impl SessionParkStore {
     /// pins matching full 128-token prefix blocks directly in `GpuKvBlockPool` (zero H2D transfer
     /// and zero duplicate physical VRAM), uploads ONLY DeltaNet recurrent state plus any uncached
     /// full/tail KV blocks, and publishes newly restored full blocks for subsequent followers.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn restore_loop_step_cow_anchor(
-        &mut self,
-        stream: &DeviceStream,
-        state: &State,
-        cow_pool: &mut crate::kernels::cuda::resident::gpu_kv_pool::GpuKvBlockPool,
-        cow_handle: &mut crate::kernels::cuda::resident::gpu_kv_pool::GpuKvSequenceHandle,
-        active_ns: [u8; 32],
-        prompt: &[u32],
-        limit: usize,
-    ) -> Result<usize, EngError> {
-        self.restore_loop_step_cow_anchor_with_cold(
-            stream,
-            state,
-            cow_pool,
-            cow_handle,
-            active_ns,
-            prompt,
-            limit,
-            false,
-            |_tokens, _fed| Ok(()),
-            |_slot, block_idx, _valid_tokens, _bytes| {
-                Err(bad_request(format!(
-                    "loop step cow restore cold park block {block_idx} without cold sink"
-                )))
-            },
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn restore_loop_step_cow_anchor_with_cold(
         &mut self,
