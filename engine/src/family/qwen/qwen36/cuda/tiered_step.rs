@@ -132,12 +132,20 @@ pub(super) struct FillQueue {
     // Successful records since the last host drain. A Filling slot cannot be reused
     // before publication, so this is bounded by bank geometry, not token count.
     pending: Vec<(usize, usize)>,
+    // One immutable checkpoint per batch. Acquire before the first possible DMA,
+    // including a partial stack write that never gets a completion event.
+    source: Option<Arc<dyn MappedRegion>>,
+    unrecorded: bool,
 }
 
 impl Drop for FillQueue {
     fn drop(&mut self) {
         // A copy still reading the host store must finish before the store is released.
-        let _ = self.wait();
+        if self.wait().is_err() {
+            // An unconfirmed copy may still read page-locked storage. Keep the
+            // reference until process exit rather than unregistering it on error.
+            std::mem::forget(self.source.take());
+        }
     }
 }
 
@@ -147,7 +155,83 @@ impl FillQueue {
             stream: ctx.stream()?,
             event: ctx.host_sync_event()?,
             pending: Vec::new(),
+            source: None,
+            unrecorded: false,
         })
+    }
+
+    fn enqueue(
+        &mut self,
+        layer: usize,
+        slot: usize,
+        region: &Arc<dyn MappedRegion>,
+        write: impl FnOnce(&DeviceStream) -> Result<(), EngError>,
+    ) -> Result<(), EngError> {
+        self.require_recorded()?;
+        if let Some(current) = &self.source {
+            if !Arc::ptr_eq(current, region) {
+                return Err(EngError::BadRequest(
+                    "bank fill: checkpoint changed before drain".into(),
+                ));
+            }
+        } else {
+            self.source = Some(Arc::clone(region));
+        }
+        self.unrecorded = true;
+        write(&self.stream)?;
+        self.stream.record(&self.event)?;
+        self.pending.push((layer, slot));
+        self.unrecorded = false;
+        Ok(())
+    }
+
+    fn require_recorded(&self) -> Result<(), EngError> {
+        if self.unrecorded {
+            return Err(EngError::BadRequest(
+                "bank fill: incomplete copy requires stream drain".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn partial_write_probe(
+        &mut self,
+        ctx: &CudaContext,
+        compute: &DeviceStream,
+    ) -> Result<(), EngError> {
+        let source: Arc<dyn MappedRegion> = Arc::new(vec![37u8; 16]);
+        let weak = Arc::downgrade(&source);
+        let buffer = ctx.upload(&[0; 16])?;
+        // Make a successful older event available. A later enqueue that fails
+        // before record must not allow that event to stand in for its own DMA.
+        self.enqueue(0, 0, &source, |stream| {
+            buffer.write_at_enqueue(stream, 0, &source.bytes()[..8])
+        })?;
+        let failed = self.enqueue(0, 1, &source, |stream| {
+            buffer.write_at_enqueue(stream, 8, &source.bytes()[8..])?;
+            Err(EngError::BadRequest(
+                "injected after partial enqueue".into(),
+            ))
+        });
+        let blocked = self.order_reads(compute, 0, None).is_err()
+            && self.enqueue(0, 2, &source, |_| Ok(())).is_err();
+        drop(source);
+        let held = weak.upgrade().is_some();
+        self.wait()?;
+        let mut bytes = [0; 16];
+        ctx.download(&buffer, &mut bytes)?;
+        if !matches!(failed, Err(EngError::BadRequest(ref msg)) if msg == "injected after partial enqueue")
+            || !blocked
+            || !held
+            || weak.upgrade().is_some()
+            || bytes != [37; 16]
+        {
+            return Err(EngError::BadRequest(
+                "partial bank write escaped retirement guard".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Order the compute stream behind the last record on the single copy stream.
@@ -160,6 +244,7 @@ impl FillQueue {
         layer: usize,
         slots: Option<&[i32]>,
     ) -> Result<(), EngError> {
+        self.require_recorded()?;
         if self.pending.iter().any(|&(target, slot)| {
             target == layer
                 && slots.is_none_or(|ids| ids.iter().any(|&id| usize::try_from(id) == Ok(slot)))
@@ -171,17 +256,24 @@ impl FillQueue {
 
     /// Waits for every fill queued so far. Nothing is waited when none is queued.
     pub(super) fn wait(&mut self) -> Result<(), EngError> {
-        if !self.pending.is_empty() {
+        if self.unrecorded {
+            // The last successful event can predate a partially submitted fill.
+            self.stream.synchronize()?;
+        } else if !self.pending.is_empty() {
+            // On failure keep the source and require a stream drain on retry.
+            self.unrecorded = true;
             self.event.synchronize()?;
-            self.pending.clear();
         }
+        self.pending.clear();
+        self.source = None;
+        self.unrecorded = false;
         Ok(())
     }
 }
 
 /// The device half of a bank change: the three slices of one expert are queued into a slot on
-/// the copy stream. A slot becomes readable only when the host has waited the fill and
-/// published it, which orders the copy before every launch that reads the slot.
+/// the copy stream. Serving a resident requires host drain and publication. Zero-weight
+/// physical reads can precede publication, but only behind the compute-stream fence.
 pub(super) struct BankFill<'d> {
     pub(super) banks: &'d [ExpertBank],
     pub(super) queue: &'d mut FillQueue,
@@ -206,21 +298,14 @@ impl BankDevice for BankFill<'_> {
                 .get(range.clone())
                 .ok_or_else(|| device(format!("expert range {range:?} is outside the region")))
         };
-        let queue = &mut *self.queue;
-        bank.fill(
-            &queue.stream,
-            slot,
-            cut(&ranges.gate)?,
-            cut(&ranges.up)?,
-            cut(&ranges.down)?,
-        )
-        .map_err(|error| device(format!("{error:?}")))?;
-        queue
-            .stream
-            .record(&queue.event)
-            .map_err(|error| device(format!("{error:?}")))?;
-        queue.pending.push((layer, slot));
-        Ok(())
+        let gate = cut(&ranges.gate)?;
+        let up = cut(&ranges.up)?;
+        let down = cut(&ranges.down)?;
+        self.queue
+            .enqueue(layer, slot, region, |stream| {
+                bank.fill(stream, slot, gate, up, down)
+            })
+            .map_err(|error| device(format!("{error:?}")))
     }
 
     fn wait_fills(&mut self) -> Result<(), HostError> {
@@ -332,6 +417,18 @@ pub(super) struct RouteScratch {
     ones: Option<DeviceBuffer>,
     /// The hidden block's f32 staging, grown with m and refilled per layer.
     hidden_f32: Vec<f32>,
+}
+
+impl Drop for TieredRuntime<'_> {
+    fn drop(&mut self) {
+        // The queue protects the source. Retain the destinations and their
+        // accounting too if retirement cannot be established here. A later
+        // best-effort queue drain must not be required for destination safety.
+        if self.fills.wait().is_err() {
+            std::mem::forget(std::mem::take(&mut self.banks));
+            std::mem::forget(std::mem::take(&mut self.ledger));
+        }
+    }
 }
 
 impl<'w> TieredRuntime<'w> {

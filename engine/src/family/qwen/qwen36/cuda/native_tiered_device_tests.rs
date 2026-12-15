@@ -765,6 +765,7 @@ fn bank_fill_writes_the_slices_the_ranges_name_into_the_slot_and_refuses_the_res
         let mut pinned = ctx.pinned_buf(SLICE)?;
         let done = ctx.host_sync_event()?;
         let mut queue = FillQueue::new(&ctx)?;
+        queue.partial_write_probe(&ctx, &compute)?;
         let mut fill = BankFill {
             banks: &banks,
             queue: &mut queue,
