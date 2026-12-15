@@ -412,27 +412,7 @@ fn pinned_matched_layer_zero_moe_diagnostic() {
     let (_, matched) = measure_composed_router(&step, 0, &router, true);
     assert!(matched, "host-input device routes must match in rank order");
     step.gguf_shared_expert(0).unwrap();
-    let width = shared[0].len();
-    let gu = step
-        .read_f32(step.slot(Slot::SharedGu).unwrap(), 2 * width)
-        .unwrap();
-    let act = step
-        .read_f32(step.slot(Slot::SharedAct).unwrap(), width)
-        .unwrap();
-    let out = step
-        .read_f32(step.slot(Slot::SharedOut).unwrap(), input.len())
-        .unwrap();
-    let errors = [
-        relative_l2(&gu[..width], &shared[0]),
-        relative_l2(&gu[width..], &shared[1]),
-        relative_l2(&act, &shared[2]),
-        relative_l2(&out, &shared[3]),
-    ];
-    eprintln!(
-        "matched shared expert: gate={:.9} up={:.9} act={:.9} down={:.9}",
-        errors[0], errors[1], errors[2], errors[3]
-    );
-    assert!(errors.iter().all(|&v| v.is_finite() && v < 0.05));
+    super::assert_pinned_shared_expert(&step, &shared, "matched shared expert");
     let errors = routed_probe::run(
         &ctx,
         &stream,

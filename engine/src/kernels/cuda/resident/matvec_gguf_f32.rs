@@ -45,13 +45,6 @@ pub(crate) struct DenseF32Call<'a> {
 }
 
 /// One exact single-pass fused dense SwiGLU projection: `y[r] = (up[r] . x) * silu(gate[r] . x)`.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "shared dense SwiGLU kernel contract; wired into shared step::ffn and Flash-Next shared expert in follow-up"
-    )
-)]
 pub(crate) struct DenseF32GluCall<'a> {
     pub(crate) ty: QuantType,
     /// Native up blocks `[rows][k / block_size]`.
@@ -261,13 +254,6 @@ impl CudaContext {
     }
 
     /// One exact single-pass fused dense SwiGLU projection: `y = (up . x) * silu(gate . x)`.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "shared dense SwiGLU kernel contract; wired into shared step::ffn and Flash-Next shared expert in follow-up"
-        )
-    )]
     pub(crate) fn matvec_gguf_f32_glu(
         &self,
         stream: &DeviceStream,

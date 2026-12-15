@@ -94,7 +94,7 @@ use crate::kernels::cuda::resident::kv8_append::{Kv8CodeScale, Kv8Data, Kv8Shape
 use crate::kernels::cuda::resident::matvec_expert::ExpertMatvecCall as CudaExpertMatvecCall;
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::matvec_gguf_f32::{
-    DenseF32Call, ExpertF32Call as CudaExpertF32Call,
+    DenseF32Call, DenseF32GluCall, ExpertF32Call as CudaExpertF32Call,
 };
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::matvec_q::QuantType;
@@ -333,6 +333,21 @@ pub(crate) trait Device: Copy + 'static {
         scratch: ffn::Scratch<'_, Self>,
         q8_rows: bool,
     ) -> Result<(), EngError>;
+
+    /// Optional single-pass fused SwiGLU projection: `act = (up . x) * silu(gate . x)`.
+    /// Returns `Ok(true)` when executed in place; `Ok(false)` falls back to `gate` + `up` + `swiglu_join`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_swiglu_project(
+        _io: &StepIo<'_, Self>,
+        _gate: &Self::Weight,
+        _up: &Self::Weight,
+        _x: Rows<'_, Self>,
+        _n: usize,
+        _act: Rows<'_, Self>,
+        _reads_q8: bool,
+    ) -> Result<bool, EngError> {
+        Ok(false)
+    }
 
     /// Joins gate and up rows under `gelu_tanh(gate) * up`, the gate and up rows each in their
     /// own packed buffer; `q8_rows` says whether a reader needs the q8_1 rows.
@@ -957,6 +972,85 @@ impl NativeRow<'_> {
         let fence = self.weight.finish_vmm_lease(ctx, stream, lease);
         res?;
         fence
+    }
+
+    /// Process-wide rollback switch (`FIFI_CUDA_FUSED_DENSE_GLU`) gating fused single-column
+    /// dense `gate` + `up` + SwiGLU (`matvec_gguf_f32_glu`) across `step::ffn::gated` and
+    /// Flash-Next shared-expert decode. Default-on within qualified scope; `0`/`false`/`off`/`no`
+    /// (or any malformed value, fail-closed) rolls back to separate `gate`/`up` + `swiglu_rows`.
+    pub(crate) fn fused_dense_glu_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| crate::env_switch::rollback_default_on("FIFI_CUDA_FUSED_DENSE_GLU"))
+    }
+
+    /// Whether `gate` and `up` satisfy the single-pass fused exact SwiGLU contract.
+    pub(crate) fn can_exact_swiglu(gate: &NativeWeight, up: &NativeWeight) -> bool {
+        gate.experts().is_none()
+            && up.experts().is_none()
+            && gate.quant() == up.quant()
+            && gate.k() == up.k()
+            && gate.n_rows() == up.n_rows()
+    }
+
+    /// Attempts the single-pass fused exact SwiGLU projection when enabled by
+    /// [`Self::fused_dense_glu_enabled`] and eligible under [`Self::can_exact_swiglu`].
+    pub(crate) fn try_exact_swiglu(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        gate: &NativeWeight,
+        up: &NativeWeight,
+        input: DeviceRange<'_>,
+        output: DeviceRange<'_>,
+    ) -> Result<bool, EngError> {
+        if !Self::fused_dense_glu_enabled() || !Self::can_exact_swiglu(gate, up) {
+            return Ok(false);
+        }
+        Self::exact_swiglu(ctx, stream, gate, up, input, output)?;
+        Ok(true)
+    }
+
+    /// Single-pass exact fused SwiGLU projection: `y[r] = (up[r] . x) * silu(gate[r] . x)`.
+    /// Reads `x` once into shared memory and skips the intermediate gate/up buffer round-trip.
+    pub(crate) fn exact_swiglu(
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        gate: &NativeWeight,
+        up: &NativeWeight,
+        input: DeviceRange<'_>,
+        output: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        if !Self::can_exact_swiglu(gate, up) {
+            return Err(EngError::BadRequest(
+                "exact fused SwiGLU requires matching non-expert gate and up matrices".into(),
+            ));
+        }
+        let gate_lease = gate.acquire_active_vmm_lease()?;
+        let up_lease = match up.acquire_active_vmm_lease() {
+            Ok(lease) => lease,
+            Err(err) => {
+                let _ = gate.finish_vmm_lease(ctx, stream, gate_lease);
+                return Err(err);
+            }
+        };
+        let res = (|| -> Result<(), EngError> {
+            ctx.matvec_gguf_f32_glu(
+                stream,
+                DenseF32GluCall {
+                    ty: gate.quant(),
+                    up: up.active_range(up_lease.as_ref())?,
+                    gate: gate.active_range(gate_lease.as_ref())?,
+                    x: input,
+                    y: output,
+                    k: gate.k(),
+                    rows: gate.n_rows(),
+                },
+            )
+        })();
+        let gate_fence = gate.finish_vmm_lease(ctx, stream, gate_lease);
+        let up_fence = up.finish_vmm_lease(ctx, stream, up_lease);
+        res?;
+        gate_fence?;
+        up_fence
     }
 
     /// Opt into q8_1 activation arithmetic. Check both launches before writing scratch.
@@ -1629,6 +1723,51 @@ impl Device for Cuda {
                 fused: false,
             },
         )
+    }
+
+    fn try_swiglu_project(
+        io: &StepIo<'_, Cuda>,
+        gate: &NativeWeight,
+        up: &NativeWeight,
+        x: Rows<'_, Cuda>,
+        n: usize,
+        act: Rows<'_, Cuda>,
+        reads_q8: bool,
+    ) -> Result<bool, EngError> {
+        if !NativeRow::fused_dense_glu_enabled()
+            || n != 1
+            || reads_q8
+            || !NativeRow::can_exact_swiglu(gate, up)
+        {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        let exact = io.exact || (exact_class::holds(gate) && exact_class::holds(up));
+        #[cfg(not(test))]
+        let exact = io.exact;
+        if !exact {
+            return Ok(false);
+        }
+        if crate::kernels::cuda::resident::matvec_dq::serves(gate.quant())
+            && gate.k().is_multiple_of(256)
+        {
+            return Ok(false);
+        }
+        let (Some(f32_x), Some(f32_act)) = (x.f32, act.f32) else {
+            return Ok(false);
+        };
+        let (Some(x_bytes), Some(act_bytes)) =
+            (gate.k().checked_mul(4), gate.n_rows().checked_mul(4))
+        else {
+            return Ok(false);
+        };
+        let x_range = f32_x.range(0, x_bytes)?;
+        let act_range = f32_act.range(0, act_bytes)?;
+        if x_range.overlaps(&act_range) {
+            return Ok(false);
+        }
+        NativeRow::exact_swiglu(io.ctx, io.stream, gate, up, x_range, act_range)?;
+        Ok(true)
     }
 
     fn swiglu_join(
@@ -5306,5 +5445,552 @@ mod swiglu_fusion_tests {
         assert!(norm_f32_uses_vec128(16, 8192));
         assert!(!norm_f32_uses_vec128(17, 8192));
         assert!(!norm_f32_uses_vec128(1, 8704));
+    }
+
+    #[test]
+    fn fused_dense_glu_switch_and_rollback_semantics() {
+        use std::ffi::OsStr;
+        const VAR: &str = "FIFI_CUDA_FUSED_DENSE_GLU";
+        assert_eq!(
+            crate::env_switch::eval_rollback_default_on(VAR, None),
+            (true, None)
+        );
+        for word in ["1", "true", "on", " ON "] {
+            assert_eq!(
+                crate::env_switch::eval_rollback_default_on(VAR, Some(OsStr::new(word))),
+                (true, None),
+                "expected enable for {word:?}"
+            );
+        }
+        for word in ["0", "false", "off", "no", " FALSE "] {
+            assert_eq!(
+                crate::env_switch::eval_rollback_default_on(VAR, Some(OsStr::new(word))),
+                (false, None),
+                "expected clean rollback for {word:?}"
+            );
+        }
+        for bad in ["", "yes", "typo"] {
+            let (enabled, warn) =
+                crate::env_switch::eval_rollback_default_on(VAR, Some(OsStr::new(bad)));
+            assert!(!enabled, "malformed {bad:?} must fail closed");
+            assert!(
+                warn.as_deref().is_some_and(|w| w.contains(VAR)),
+                "expected warning naming {VAR} for {bad:?}, got {warn:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_swiglu_matches_unfused_exact_plus_swiglu_rows_and_refuses_mismatches() {
+        const TEST: &str = "family::step::rows::exact_swiglu_matches_unfused_exact_plus_swiglu_rows_and_refuses_mismatches";
+        if !crate::kernels::cuda::device_present(TEST) {
+            return;
+        }
+        use crate::kernels::cuda::QuantTensor;
+        use crate::weights::GgufType;
+
+        let ctx = CudaContext::new().expect("CUDA context");
+        let stream = ctx.stream().expect("stream");
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u32 = || -> u32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as u32
+        };
+        let upload_q80 =
+            |name: &'static str, rows: usize, k: usize, next_u32: &mut dyn FnMut() -> u32| {
+                let blocks = rows * (k / 32);
+                let mut data = vec![0u8; blocks * 34];
+                for b in 0..blocks {
+                    let off = b * 34;
+                    let scale_bits: u16 = 0x2c00 + ((next_u32() % 0x0800) as u16);
+                    data[off..off + 2].copy_from_slice(&scale_bits.to_le_bytes());
+                    for j in 0..32 {
+                        data[off + 2 + j] = (next_u32() & 0xff) as u8;
+                    }
+                }
+                let source_len = data.len();
+                let mut read = |at: usize, dst: &mut [u8]| -> Result<(), EngError> {
+                    dst.copy_from_slice(&data[at..at + dst.len()]);
+                    Ok(())
+                };
+                ctx.upload_native(
+                    QuantTensor {
+                        name,
+                        ty: GgufType::Q80,
+                        n_rows: rows,
+                        k,
+                        source_len,
+                    },
+                    1 << 20,
+                    &mut read,
+                )
+                .expect("upload q80")
+            };
+        let upload_q40 =
+            |name: &'static str, rows: usize, k: usize, next_u32: &mut dyn FnMut() -> u32| {
+                let blocks = rows * (k / 32);
+                let mut data = vec![0u8; blocks * 18];
+                for b in 0..blocks {
+                    let off = b * 18;
+                    let scale_bits: u16 = 0x2c00 + ((next_u32() % 0x0800) as u16);
+                    data[off..off + 2].copy_from_slice(&scale_bits.to_le_bytes());
+                    for j in 0..16 {
+                        data[off + 2 + j] = (next_u32() & 0xff) as u8;
+                    }
+                }
+                let source_len = data.len();
+                let mut read = |at: usize, dst: &mut [u8]| -> Result<(), EngError> {
+                    dst.copy_from_slice(&data[at..at + dst.len()]);
+                    Ok(())
+                };
+                ctx.upload_native(
+                    QuantTensor {
+                        name,
+                        ty: GgufType::Q40,
+                        n_rows: rows,
+                        k,
+                        source_len,
+                    },
+                    1 << 20,
+                    &mut read,
+                )
+                .expect("upload q40")
+            };
+
+        let (k, rows) = (256usize, 64usize);
+        let gate_q8 = upload_q80("test.gate_q8", rows, k, &mut next_u32);
+        let up_q8 = upload_q80("test.up_q8", rows, k, &mut next_u32);
+        let gate_q4 = upload_q40("test.gate_q4", rows, k, &mut next_u32);
+        let up_q4 = upload_q40("test.up_q4", rows, k, &mut next_u32);
+        let bad_rows = upload_q80("test.bad_rows", rows / 2, k, &mut next_u32);
+        let bad_k = upload_q80("test.bad_k", rows, k / 2, &mut next_u32);
+        let expert_w = upload_q80("test.expert", rows, k, &mut next_u32).with_experts(Some(2));
+
+        assert!(NativeRow::can_exact_swiglu(&gate_q8, &up_q8));
+        assert!(NativeRow::can_exact_swiglu(&gate_q4, &up_q4));
+        assert!(!NativeRow::can_exact_swiglu(&gate_q8, &up_q4));
+        assert!(!NativeRow::can_exact_swiglu(&gate_q8, &bad_rows));
+        assert!(!NativeRow::can_exact_swiglu(&gate_q8, &bad_k));
+        assert!(!NativeRow::can_exact_swiglu(&expert_w, &up_q8));
+
+        let x_host: Vec<f32> = (0..k)
+            .map(|i| (((i * 17 + 3) % 31) as f32 - 15.0) * 0.05)
+            .collect();
+        let x_bytes: Vec<u8> = x_host.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let x_dev = ctx.upload(&x_bytes).expect("upload x");
+        let gu_dev = ctx.upload(&vec![0xA5u8; rows * 2 * 4]).expect("gu");
+        let act_ref = ctx.upload(&vec![0xA5u8; rows * 4]).expect("act_ref");
+        let act_fused = ctx.upload(&vec![0xA5u8; rows * 4]).expect("act_fused");
+
+        // Refusal check on mismatched quant types before device launch.
+        assert!(
+            NativeRow::exact_swiglu(
+                &ctx,
+                &stream,
+                &gate_q8,
+                &up_q4,
+                x_dev.range(0, k * 4).expect("x"),
+                act_fused.range(0, rows * 4).expect("act"),
+            )
+            .is_err()
+        );
+
+        for (label, gate_w, up_w) in [("Q8_0", &gate_q8, &up_q8), ("Q4_0", &gate_q4, &up_q4)] {
+            NativeRow {
+                weight: gate_w,
+                input: x_dev.range(0, k * 4).expect("x"),
+                output: gu_dev.range(0, rows * 4).expect("g"),
+            }
+            .exact(&ctx, &stream)
+            .expect("unfused gate");
+            NativeRow {
+                weight: up_w,
+                input: x_dev.range(0, k * 4).expect("x"),
+                output: gu_dev.range(rows * 4, rows * 4).expect("u"),
+            }
+            .exact(&ctx, &stream)
+            .expect("unfused up");
+            ctx.swiglu_rows(
+                &stream,
+                SwigluRowsCall {
+                    shape: SwigluRowsShape {
+                        rows: 1,
+                        n_ff: rows,
+                        up_off: rows,
+                        ld_in: rows * 2,
+                        ld_out: rows,
+                    },
+                    gu: gu_dev.range(0, rows * 2 * 4).expect("gu"),
+                    act: act_ref.range(0, rows * 4).expect("act_ref"),
+                },
+            )
+            .expect("swiglu_rows");
+
+            NativeRow::exact_swiglu(
+                &ctx,
+                &stream,
+                gate_w,
+                up_w,
+                x_dev.range(0, k * 4).expect("x"),
+                act_fused.range(0, rows * 4).expect("act_fused"),
+            )
+            .expect("exact_swiglu");
+
+            stream.synchronize().expect("sync");
+            let mut ref_b = vec![0u8; rows * 4];
+            let mut got_b = vec![0u8; rows * 4];
+            act_ref.read_at(&stream, 0, &mut ref_b).expect("read ref");
+            act_fused
+                .read_at(&stream, 0, &mut got_b)
+                .expect("read fused");
+            let ref_f: Vec<f32> = ref_b
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            let got_f: Vec<f32> = got_b
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            for (idx, (&r, &g)) in ref_f.iter().zip(got_f.iter()).enumerate() {
+                let diff = (r - g).abs();
+                let tol = 1e-5f32.max(r.abs() * 1e-5);
+                assert!(
+                    diff <= tol,
+                    "{label} row {idx}: fused exact_swiglu={g} vs unfused={r} (diff={diff} > tol={tol})"
+                );
+            }
+        }
+        crate::kernels::cuda::record_device_test_passed(TEST);
+    }
+
+    #[test]
+    fn try_swiglu_project_and_ffn_gated_cover_fused_and_fallback_gates() {
+        const TEST: &str =
+            "family::step::rows::try_swiglu_project_and_ffn_gated_cover_fused_and_fallback_gates";
+        if !crate::kernels::cuda::device_present(TEST) {
+            return;
+        }
+        use crate::family::step::ffn::{Join, Scratch as FfnScratch, Weights as FfnWeights, gated};
+        use crate::kernels::cuda::QuantTensor;
+        use crate::weights::GgufType;
+
+        let ctx = CudaContext::new().expect("CUDA context");
+        let stream = ctx.stream().expect("stream");
+        let mut seed: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_u32 = || -> u32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as u32
+        };
+        let upload_q40 =
+            |name: &'static str, rows: usize, k: usize, next_u32: &mut dyn FnMut() -> u32| {
+                let blocks = rows * (k / 32);
+                let mut data = vec![0u8; blocks * 18];
+                for b in 0..blocks {
+                    let off = b * 18;
+                    let scale_bits: u16 = 0x2c00 + ((next_u32() % 0x0800) as u16);
+                    data[off..off + 2].copy_from_slice(&scale_bits.to_le_bytes());
+                    for j in 0..16 {
+                        data[off + 2 + j] = (next_u32() & 0xff) as u8;
+                    }
+                }
+                let source_len = data.len();
+                let mut read = |at: usize, dst: &mut [u8]| -> Result<(), EngError> {
+                    dst.copy_from_slice(&data[at..at + dst.len()]);
+                    Ok(())
+                };
+                ctx.upload_native(
+                    QuantTensor {
+                        name,
+                        ty: GgufType::Q40,
+                        n_rows: rows,
+                        k,
+                        source_len,
+                    },
+                    1 << 20,
+                    &mut read,
+                )
+                .expect("upload q40")
+            };
+        let upload_q80 =
+            |name: &'static str, rows: usize, k: usize, next_u32: &mut dyn FnMut() -> u32| {
+                let blocks = rows * (k / 32);
+                let mut data = vec![0u8; blocks * 34];
+                for b in 0..blocks {
+                    let off = b * 34;
+                    let scale_bits: u16 = 0x2c00 + ((next_u32() % 0x0800) as u16);
+                    data[off..off + 2].copy_from_slice(&scale_bits.to_le_bytes());
+                    for j in 0..32 {
+                        data[off + 2 + j] = (next_u32() & 0xff) as u8;
+                    }
+                }
+                let source_len = data.len();
+                let mut read = |at: usize, dst: &mut [u8]| -> Result<(), EngError> {
+                    dst.copy_from_slice(&data[at..at + dst.len()]);
+                    Ok(())
+                };
+                ctx.upload_native(
+                    QuantTensor {
+                        name,
+                        ty: GgufType::Q80,
+                        n_rows: rows,
+                        k,
+                        source_len,
+                    },
+                    1 << 20,
+                    &mut read,
+                )
+                .expect("upload q80")
+            };
+
+        let (k, rows) = (256usize, 64usize);
+        let gate_q4 = upload_q40("test.try.gate_q4", rows, k, &mut next_u32);
+        let up_q4 = upload_q40("test.try.up_q4", rows, k, &mut next_u32);
+        let down_q4 = upload_q40("test.try.down_q4", k, rows, &mut next_u32);
+        let gate_q8_dq = upload_q80("test.try.gate_q8_dq", rows, k, &mut next_u32);
+        let up_q8_dq = upload_q80("test.try.up_q8_dq", rows, k, &mut next_u32);
+
+        let empty_weights = CudaWeights::from_weights(Vec::new()).expect("empty weights");
+        let product_q8 = ctx.upload(&vec![0u8; q8(k, 2)]).expect("product_q8");
+        let fixup = ctx.upload(&vec![0u8; 4096]).expect("fixup");
+        let io_exact = StepIo::<Cuda> {
+            family: "test",
+            ctx: &ctx,
+            stream: &stream,
+            weights: &empty_weights,
+            derived: None,
+            product_q8: &product_q8,
+            fixup: &fixup,
+            exact: true,
+        };
+        let io_non_exact = StepIo::<Cuda> {
+            exact: false,
+            ..io_exact
+        };
+
+        let x_host: Vec<f32> = (0..k)
+            .map(|i| (((i * 13 + 7) % 29) as f32 - 14.0) * 0.04)
+            .collect();
+        let x_bytes: Vec<u8> = x_host.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let x_buf = ctx.upload(&x_bytes).expect("x_buf");
+        let act_buf = ctx.upload(&vec![0u8; rows * 4]).expect("act_buf");
+        let dummy_q8 = ctx.upload(&vec![0u8; q8(k, 2)]).expect("dummy_q8");
+        let x_rows = Rows::<Cuda> {
+            q8: &dummy_q8,
+            f32: Some(&x_buf),
+        };
+        let act_rows = Rows::<Cuda> {
+            q8: &dummy_q8,
+            f32: Some(&act_buf),
+        };
+
+        // Fallback gates must all return Ok(false) cleanly without launching or erroring.
+        assert!(
+            !Cuda::try_swiglu_project(&io_exact, &gate_q4, &up_q4, x_rows, 2, act_rows, false)
+                .unwrap()
+        );
+        assert!(
+            !Cuda::try_swiglu_project(&io_exact, &gate_q4, &up_q4, x_rows, 1, act_rows, true)
+                .unwrap()
+        );
+        assert!(
+            !Cuda::try_swiglu_project(&io_non_exact, &gate_q4, &up_q4, x_rows, 1, act_rows, false)
+                .unwrap()
+        );
+        assert!(
+            !Cuda::try_swiglu_project(
+                &io_exact,
+                &gate_q8_dq,
+                &up_q8_dq,
+                x_rows,
+                1,
+                act_rows,
+                false
+            )
+            .unwrap(),
+            "matvec_dq::serves(Q8_0) && k % 256 == 0 must defer to matvec_dq_native"
+        );
+        // Same-buffer and overlapping ArenaSlice x/act ranges must return Ok(false), never
+        // Err(BadRequest).
+        let same_buf_act = Rows::<Cuda> {
+            q8: &dummy_q8,
+            f32: Some(&x_buf),
+        };
+        assert!(
+            !Cuda::try_swiglu_project(&io_exact, &gate_q4, &up_q4, x_rows, 1, same_buf_act, false)
+                .unwrap(),
+            "identical x and act buffer must fall back cleanly instead of raising BadRequest"
+        );
+        let arena_backing = std::rc::Rc::new(ctx.allocate(4096).expect("arena backing"));
+        let slice_x = DeviceBuffer::arena_slice(&arena_backing, 0, k * 4).expect("arena slice x");
+        let slice_act_overlap =
+            DeviceBuffer::arena_slice(&arena_backing, 256, rows * 4).expect("arena slice overlap");
+        let arena_x_rows = Rows::<Cuda> {
+            q8: &dummy_q8,
+            f32: Some(&slice_x),
+        };
+        let arena_overlap_act = Rows::<Cuda> {
+            q8: &dummy_q8,
+            f32: Some(&slice_act_overlap),
+        };
+        assert!(
+            !Cuda::try_swiglu_project(
+                &io_exact,
+                &gate_q4,
+                &up_q4,
+                arena_x_rows,
+                1,
+                arena_overlap_act,
+                false
+            )
+            .unwrap(),
+            "overlapping ArenaSlice x and act ranges must fall back cleanly instead of raising BadRequest"
+        );
+        let expected_fused = NativeRow::fused_dense_glu_enabled();
+        assert_eq!(
+            Cuda::try_swiglu_project(&io_exact, &gate_q4, &up_q4, x_rows, 1, act_rows, false)
+                .unwrap(),
+            expected_fused
+        );
+
+        // End-to-end ffn::gated verification: Join::Swiglu skips intermediate gate/up scratch
+        // writes when fused is enabled and matches unfused output; Join::GeluTanh always runs
+        // the unfused path.
+        let sentinel = 0x5Au8;
+        let gu_buf = ctx.upload(&vec![sentinel; rows * 2 * 4]).expect("gu_buf");
+        let out_swiglu = ctx.upload(&vec![0u8; k * 4]).expect("out_swiglu");
+        let scratch = FfnScratch::<Cuda> {
+            gate: Out {
+                dst: gu_buf.range(0, rows * 2 * 4).expect("gu"),
+                col_off: 0,
+                ld: rows * 2,
+            },
+            up: Out {
+                dst: gu_buf.range(0, rows * 2 * 4).expect("gu"),
+                col_off: rows,
+                ld: rows * 2,
+            },
+            act: act_rows,
+        };
+        let weights = FfnWeights::<Cuda> {
+            gate: &gate_q4,
+            up: &up_q4,
+            down: &down_q4,
+        };
+        gated(
+            &io_exact,
+            weights,
+            Join::Swiglu,
+            x_rows,
+            1,
+            scratch,
+            &out_swiglu,
+        )
+        .expect("ffn::gated Swiglu");
+        stream.synchronize().expect("sync swiglu");
+        let mut gu_after_swiglu = vec![0u8; rows * 2 * 4];
+        gu_buf
+            .read_at(&stream, 0, &mut gu_after_swiglu)
+            .expect("read gu after swiglu");
+        if expected_fused {
+            assert!(
+                gu_after_swiglu.iter().all(|&b| b == sentinel),
+                "fused ffn::gated(Swiglu) must skip writing intermediate gate/up scratch"
+            );
+        }
+
+        let out_ref = ctx.upload(&vec![0u8; k * 4]).expect("out_ref");
+        let act_ref_buf = ctx.upload(&vec![0u8; rows * 4]).expect("act_ref");
+        NativeRow {
+            weight: &gate_q4,
+            input: x_buf.range(0, k * 4).expect("x"),
+            output: gu_buf.range(0, rows * 4).expect("g"),
+        }
+        .exact(&ctx, &stream)
+        .expect("ref gate");
+        NativeRow {
+            weight: &up_q4,
+            input: x_buf.range(0, k * 4).expect("x"),
+            output: gu_buf.range(rows * 4, rows * 4).expect("u"),
+        }
+        .exact(&ctx, &stream)
+        .expect("ref up");
+        ctx.swiglu_rows(
+            &stream,
+            SwigluRowsCall {
+                shape: SwigluRowsShape {
+                    rows: 1,
+                    n_ff: rows,
+                    up_off: rows,
+                    ld_in: rows * 2,
+                    ld_out: rows,
+                },
+                gu: gu_buf.range(0, rows * 2 * 4).expect("gu"),
+                act: act_ref_buf.range(0, rows * 4).expect("act_ref"),
+            },
+        )
+        .expect("ref swiglu");
+        NativeRow {
+            weight: &down_q4,
+            input: act_ref_buf.range(0, rows * 4).expect("act_ref"),
+            output: out_ref.range(0, k * 4).expect("out_ref"),
+        }
+        .exact(&ctx, &stream)
+        .expect("ref down");
+        stream.synchronize().expect("sync ref");
+        let mut got_out = vec![0u8; k * 4];
+        let mut ref_out = vec![0u8; k * 4];
+        out_swiglu
+            .read_at(&stream, 0, &mut got_out)
+            .expect("read got out");
+        out_ref
+            .read_at(&stream, 0, &mut ref_out)
+            .expect("read ref out");
+        for (idx, (gb, rb)) in got_out
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(ref_out.as_chunks::<4>().0.iter())
+            .enumerate()
+        {
+            let g = f32::from_le_bytes(*gb);
+            let r = f32::from_le_bytes(*rb);
+            let diff = (g - r).abs();
+            let tol = 1e-4f32.max(r.abs() * 1e-4);
+            assert!(
+                diff <= tol,
+                "ffn::gated Swiglu row {idx}: got={g} vs ref={r} (diff={diff} > tol={tol})"
+            );
+        }
+
+        let gelu_gate_buf = ctx.upload(&vec![sentinel; rows * 4]).expect("gelu_gate");
+        let gelu_up_buf = ctx.upload(&vec![sentinel; rows * 4]).expect("gelu_up");
+        let out_gelu = ctx.upload(&vec![0u8; k * 4]).expect("out_gelu");
+        let gelu_scratch =
+            FfnScratch::<Cuda>::packed(&gelu_gate_buf, &gelu_up_buf, (1, rows), act_rows)
+                .expect("gelu scratch");
+        gated(
+            &io_exact,
+            weights,
+            Join::GeluTanh,
+            x_rows,
+            1,
+            gelu_scratch,
+            &out_gelu,
+        )
+        .expect("ffn::gated GeluTanh");
+        stream.synchronize().expect("sync gelu");
+        let mut gelu_gate_after = vec![0u8; rows * 4];
+        gelu_gate_buf
+            .read_at(&stream, 0, &mut gelu_gate_after)
+            .expect("read gelu gate");
+        assert!(
+            gelu_gate_after.iter().any(|&b| b != sentinel),
+            "ffn::gated(GeluTanh) must execute unfused gate/up projection"
+        );
+        crate::kernels::cuda::record_device_test_passed(TEST);
     }
 }

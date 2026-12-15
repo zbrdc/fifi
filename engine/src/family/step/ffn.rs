@@ -91,10 +91,15 @@ pub(crate) fn gated<D: Device>(
     scratch: Scratch<'_, D>,
     out: &D::Buffer,
 ) -> Result<(), EngError> {
+    let reads_q8 = io.reads_q8(weights.down, scratch.act, n);
+    if matches!(join, Join::Swiglu)
+        && D::try_swiglu_project(io, weights.gate, weights.up, x, n, scratch.act, reads_q8)?
+    {
+        return io.project(weights.down, scratch.act, out, n);
+    }
     let width = D::weight_rows(weights.gate);
     io.project_into(weights.gate, x, n, scratch.gate)?;
     io.project_into(weights.up, x, n, scratch.up)?;
-    let reads_q8 = io.reads_q8(weights.down, scratch.act, n);
     joined(io, join, (n, width), scratch, reads_q8)?;
     io.project(weights.down, scratch.act, out, n)
 }

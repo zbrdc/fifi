@@ -356,6 +356,43 @@ fn the_qsa_cache_setting_names_f16_or_f32_and_refuses_the_rest() {
     }
 }
 
+fn assert_pinned_shared_expert(step: &FlashStep<'_>, want: &[Vec<f32>], label: &str) {
+    let w = want[0].len();
+    let act = step
+        .read_f32(step.slot(Slot::SharedAct).unwrap(), w)
+        .unwrap();
+    let out = step
+        .read_f32(step.slot(Slot::SharedOut).unwrap(), want[3].len())
+        .unwrap();
+    let (act_err, down_err) = (relative_l2(&act, &want[2]), relative_l2(&out, &want[3]));
+    assert!(act.iter().chain(&out).all(|v| v.is_finite()));
+    if crate::family::step::rows::NativeRow::fused_dense_glu_enabled() {
+        eprintln!("{label} (fused; SharedGu skipped): act={act_err:.6} down={down_err:.6}");
+        assert!(
+            act_err < 0.05 && down_err < 0.05,
+            "{label} L2 act={act_err} down={down_err}"
+        );
+    } else {
+        let gu = step
+            .read_f32(step.slot(Slot::SharedGu).unwrap(), 2 * w)
+            .unwrap();
+        let errs = [
+            relative_l2(&gu[..w], &want[0]),
+            relative_l2(&gu[w..], &want[1]),
+            act_err,
+            down_err,
+        ];
+        eprintln!(
+            "{label}: gate={:.6} up={:.6} act={:.6} down={:.6}",
+            errs[0], errs[1], errs[2], errs[3]
+        );
+        assert!(
+            gu.iter().all(|v| v.is_finite()) && errs.iter().all(|e| *e < 0.05),
+            "{label} L2 {errs:?}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires the verified pinned GGUF, first-token host capture and an admitted CUDA device"]
 fn gguf_shared_expert_matches_pinned_host() {
@@ -383,31 +420,7 @@ fn gguf_shared_expert_matches_pinned_host() {
         )
         .unwrap();
     step.gguf_shared_expert(0).unwrap();
-    let shared = want[0].len();
-    let gu = step
-        .read_f32(step.slot(Slot::SharedGu).unwrap(), 2 * shared)
-        .unwrap();
-    let act = step
-        .read_f32(step.slot(Slot::SharedAct).unwrap(), shared)
-        .unwrap();
-    let out = step
-        .read_f32(step.slot(Slot::SharedOut).unwrap(), want[3].len())
-        .unwrap();
-    let errors = [
-        relative_l2(&gu[..shared], &want[0]),
-        relative_l2(&gu[shared..], &want[1]),
-        relative_l2(&act, &want[2]),
-        relative_l2(&out, &want[3]),
-    ];
-    eprintln!(
-        "pinned GGUF shared expert relative L2 gate={:.6} up={:.6} act={:.6} down={:.6}",
-        errors[0], errors[1], errors[2], errors[3]
-    );
-    assert!(gu.iter().chain(&act).chain(&out).all(|v| v.is_finite()));
-    assert!(
-        errors.iter().all(|e| *e < 0.05),
-        "shared expert relative L2 {errors:?}"
-    );
+    assert_pinned_shared_expert(&step, &want, "pinned GGUF shared expert");
     assert_eq!(step.health().unwrap(), (0, 0));
 }
 

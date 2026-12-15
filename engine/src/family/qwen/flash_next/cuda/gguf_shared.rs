@@ -4,13 +4,14 @@
     allow(dead_code, reason = "staged for GGUF decode integration")
 )]
 
+use super::super::step::GgufDecodePrecision;
 use super::{
     step::{FlashStep, refuse},
     step_plan::{Site, Slot},
 };
 use crate::{
     EngError,
-    family::{exl3_pack::layer_name, project::cuda::CudaWeight},
+    family::{exl3_pack::layer_name, project::cuda::CudaWeight, step::rows::NativeRow},
     kernels::cuda::prefill::swiglu_rows::{SwigluRowsCall, SwigluRowsShape},
 };
 
@@ -25,39 +26,49 @@ impl FlashStep<'_> {
                 "GGUF shared expert layer is outside the owner window".into(),
             ));
         }
-        let hidden = self.geometry.hidden;
-        let shared = self.geometry.shared_inter;
-        let gate = layer_name(layer, "mlp.shared_expert.gate_proj");
-        let up = layer_name(layer, "mlp.shared_expert.up_proj");
-        let down = layer_name(layer, "mlp.shared_expert.down_proj");
-        for (name, k, n) in [
-            (&gate, hidden, shared),
-            (&up, hidden, shared),
-            (&down, shared, hidden),
-        ] {
-            match self.weights.get(name) {
-                Some(CudaWeight::Native { weight, .. })
-                    if weight.k() == k && weight.n_rows() == n && weight.experts().is_none() => {}
-                _ => {
-                    return Err(refuse(format!(
-                        "{name} is not a compatible native GGUF projection"
-                    )));
-                }
+        let (hidden, shared) = (self.geometry.hidden, self.geometry.shared_inter);
+        let [gate, up, down] = ["gate_proj", "up_proj", "down_proj"]
+            .map(|s| layer_name(layer, &format!("mlp.shared_expert.{s}")));
+        let native = |name: &str, k, n| match self.weights.get(name) {
+            Some(CudaWeight::Native { weight, .. })
+                if weight.k() == k && weight.n_rows() == n && weight.experts().is_none() =>
+            {
+                Ok(weight)
             }
-        }
+            _ => Err(refuse(format!(
+                "{name} is not a compatible native GGUF projection"
+            ))),
+        };
+        let gate_w = native(&gate, hidden, shared)?;
+        let up_w = native(&up, hidden, shared)?;
+        let _down_w = native(&down, shared, hidden)?;
         let twice = shared
             .checked_mul(2)
             .ok_or_else(|| refuse("shared expert width overflows".into()))?;
         let x = self.slot(Slot::Mixed(Site::Mlp))?;
-        let gu = self.slot(Slot::SharedGu)?;
         let act = self.slot(Slot::SharedAct)?;
         let out = self.slot(Slot::SharedOut)?;
         #[cfg(test)]
-        if std::env::var_os("FIFI_FLASH_GGUF_TEST_SHARED_PRECISE").is_some() {
-            let gate_out = gu.buffer().range(gu.offset(), shared * 4)?;
-            let up_out = gu.buffer().range(gu.offset() + shared * 4, shared * 4)?;
-            self.gguf_shared_precise(&gate, x, gate_out)?;
-            self.gguf_shared_precise(&up, x, up_out)?;
+        let precise = std::env::var_os("FIFI_FLASH_GGUF_TEST_SHARED_PRECISE").is_some();
+        #[cfg(test)]
+        let exact = !precise && !crate::family::qwen::flash_next::load::gguf::native_f16::enabled();
+        #[cfg(not(test))]
+        let exact = true;
+        if exact
+            && self.gguf_decode_precision() == GgufDecodePrecision::Exact
+            && NativeRow::try_exact_swiglu(&self.ctx, &self.stream, gate_w, up_w, x, act)?
+        {
+            return self.project(&down, act, out, 1);
+        }
+        let gu = self.slot(Slot::SharedGu)?;
+        #[cfg(test)]
+        if precise {
+            self.gguf_shared_precise(&gate, x, gu.buffer().range(gu.offset(), shared * 4)?)?;
+            self.gguf_shared_precise(
+                &up,
+                x,
+                gu.buffer().range(gu.offset() + shared * 4, shared * 4)?,
+            )?;
         } else {
             self.project_group(&[(&gate, 0, shared), (&up, shared, shared)], x, &gu, 1)?;
         }
@@ -78,7 +89,7 @@ impl FlashStep<'_> {
             },
         )?;
         #[cfg(test)]
-        if std::env::var_os("FIFI_FLASH_GGUF_TEST_SHARED_PRECISE").is_some() {
+        if precise {
             return self.gguf_shared_precise(&down, act, out);
         }
         self.project(&down, act, out, 1)
