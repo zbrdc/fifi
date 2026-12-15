@@ -104,13 +104,16 @@ The project measured these figures with `fifisrv` on 2 December 2026 and reporte
 | RTX 3090 (24 GB) | Qwen3.6-35B-A3B | `UD-IQ4_XS` | unverified at 4K | unverified at 4K | 262,144 tokens (admitted with 8-bit KV); 258,390 with 16-bit KV |
 | RTX 3090 (24 GB) | Raon-1-mini | `Q4_K_M` | unverified at 8K | 104.9 tokens/s at 8K | 262,144 tokens (configured limit) |
 | RTX 3090 (24 GB) | Nemotron Bolt E4B | `Q4_K_M` | unverified at 4K | unverified at 4K | 65,536 tokens (auto-sized, typical on 24 GB; not a measured run) |
+| RTX 3090 (24 GB) | Qwen3.8 Flash-Next | EXL3 3.05 bpw | 66–72 tokens/s at 4K | 23–29 tokens/s | 262,144 tokens (configured limit) |
+| RTX 3090 (24 GB) | Inkling 2 Mini | GGUF | unverified at 32K | unverified | not recorded |
 | Apple M4 Max (36 GB) | Qwen3.6-35B-A3B | `Q4_K_M` | 1,308 tokens/s at 4K | 76.7 tokens/s at 4K | 262,144 tokens (configured limit) |
+| Apple M4 Max (36 GB) | Inkling 2 Mini | safetensors | about 255 tokens/s at 2K | 31.1 tokens/s at 2K | 262,144 tokens (independently qualified context) |
 | Apple M4 Max (36 GB) | Mellum 2.1 | `Q8_0` | unverified at 4K | 106.2 tokens/s at 4K (upper bound unverified) | 32,768 tokens (independently qualified context) |
 | Apple M4 Max (36 GB) | Flint | MLX `int4` | unverified at 4K | unverified at 4K | 32,768 tokens (configured limit) |
 
 Context is labelled with its basis in the table above. Admitted capacity is what startup admission accepted. A configured limit is what the engine's configuration allows, and an independently qualified context is one an independent qualification covers; neither is a measured inference result.
 
-Rows appear only where a measurement record exists. Inkling 2 Mini, Qwen3.8 Flash-Next, SenseNova-Loop-9B, Qwen3.8-27B, MiniCPM5 and Qwen4-35B-A3B have no published performance figures yet.
+Rows appear only where a measurement record exists. SenseNova-Loop-9B, Qwen3.8-27B, MiniCPM5 and Qwen4-35B-A3B have no published performance figures yet.
 
 On the RTX 3090, a second turn in a 32K conversation starts in 0.82 s from NVMe and 0.13 s from RAM (lower bound unverified), against 8.31 s for a cold prompt. With eight 2,000-token prompts at once, fifi delivers 131 tokens per second in total and 18.4 per request, with a 1.64 s median first token; all replies match sending them alone. On an Apple M4 Max (36 GB) with `Q4_K_M` weights, fifi Metal uses 6.43 GiB of process memory; lower figures from other runs are not verified.
 
