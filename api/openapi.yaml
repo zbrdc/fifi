@@ -2174,7 +2174,8 @@ components:
           default: false
           description: >-
             Report prompt-token log-probabilities. The first prompt token is
-            always null because no row precedes it.
+            always null because no row precedes it. Setting this to true also
+            bypasses shared prefix restore.
     ScoreResponse:
       type: object
       required:
@@ -3625,6 +3626,12 @@ paths:
         only; entropy is the full-vocabulary entropy, never the entropy of
         the reported top-N set. The request uses the engine queue,
         cancellation, session, and usage accounting of a generation job.
+        When include_prompt_logprobs is false, the route restores a matching
+        saved prompt prefix and saves a newly computed prefix through the
+        engine's shared prefix store like generation; setting
+        include_prompt_logprobs to true bypasses prefix restore so every
+        prompt position is scored from fresh prefill. Reuse appears in the
+        request log, not in the score body.
       requestBody:
         description: >-
           The body may be at most 16 MiB. A larger body gets

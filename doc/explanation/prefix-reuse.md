@@ -18,6 +18,7 @@ Reuse requires the new prompt's token IDs to match a saved prefix.
 - **Warm turns** (`ENGINESRV_WARM_TURNS`, on by default). The engine remembers the previous turn's tokenized prompt. Appending a new message then tokenizes only the delta. Seeded retries (`ENGINESRV_SEED_RESENDS`, on by default) keep the freshly rendered token IDs for identical retries. `ENGINESRV_RESEND_EXTRA_BYTES` above zero keeps one displaced conversation's tokenization.
 - **Block checkpoints** (`ENGINESRV_PREFIX_BLOCK_MATCH`, on by default). The engine saves a rolling checkpoint at a `4,096`-token boundary (`ENGINESRV_PREFIX_BLOCK_TOKENS`) before the end of the prompt. On pooled CUDA and multi-lineage Metal executors, each conversation lineage keeps its own rolling block checkpoint without overwriting concurrent sessions. If a client edits or regenerates the tail of a long conversation, the engine restores from the last block boundary. It does not recompute from token zero.
 - **Reasoning replay** (`ENGINESRV_THINK_REPLAY`, on by default across reasoning families). The engine keeps prior assistant thinking blocks across tool-call loops, so chat templates produce stable token prefixes. `ENGINESRV_NOTICE_TOOLWRAP` wraps mid-loop system notices as tool responses where the template requires it.
+- **Token scoring** (`POST /v1/score`). When `include_prompt_logprobs` is false, scoring uses the same prompt prefix store as generation, restoring a matching prefix and saving a newly computed one. Setting `include_prompt_logprobs: true` bypasses restore so every prompt token is scored from fresh prefill.
 
 ## Where saved prefixes live
 
@@ -49,10 +50,11 @@ Reuse requires the new prompt's token IDs to match a saved prefix.
 
 ## Observing reuse in API responses and logs
 
-Every reply reports the prompt tokens it reused.
+Generation replies report the prompt tokens they reused.
 
 - `/v1/chat/completions` reports `reused_tokens` and `prompt_tokens_details.cached_tokens`.
 - `/v1/responses` reports `usage.input_tokens_details.cached_tokens`.
 - `/v1/messages` reports `cache_read_input_tokens`.
+- `/v1/score` does not report reuse in its response body; its request log line carries `reused_tokens` and the `prefix_*` fields.
 
 Request log lines, `/metrics`, and `/v1/recent-requests` also report `prefix_entries` and `prefix_bytes`. These are the committed payload bytes. On pinned-slot CUDA pools, the physical host allocation equals the full slot capacity.

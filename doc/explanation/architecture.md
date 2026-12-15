@@ -56,7 +56,7 @@ For mixture-of-experts models, expert weights can stay in a slower tier and move
 
 Honeycomb is the part of the engine that keeps inference state and reuses it. After a finished turn, and at block boundaries inside a turn, the engine can save the state of a conversation. When a later request starts with the same tokens, it restores that state and reads only the new tokens.
 
-Saved state is only reused when the new prompt's token IDs match a saved prefix. State lives on the GPU while it is hot, in pinned host RAM for recent turns, and on local NVMe for later turns. Active host KV waves stage through a double-buffered pool that is compatible with CUDA graph replay; eviction and recall use coalesced snapshots and batched block-table updates, and dormant NVMe recall uses bounded coalesced slab reads with parallel SHA-256 verification. Idle sessions can be parked out of device memory under pressure and restored when they are needed again. A copy-on-write block pool can let several sessions share the blocks of one prefix; on Bolt it is automatic on qualified SM86/SM89 GPUs, and on the shared step it remains opt-in pending a prefill throughput gate.
+Saved state is only reused when the new prompt's token IDs match a saved prefix. `POST /v1/score` uses the same saved-prefix path unless prompt log-probabilities are requested, in which case it scores every prompt token from fresh prefill. State lives on the GPU while it is hot, in pinned host RAM for recent turns, and on local NVMe for later turns. Active host KV waves stage through a double-buffered pool that is compatible with CUDA graph replay; eviction and recall use coalesced snapshots and batched block-table updates, and dormant NVMe recall uses bounded coalesced slab reads with parallel SHA-256 verification. Idle sessions can be parked out of device memory under pressure and restored when they are needed again. A copy-on-write block pool can let several sessions share the blocks of one prefix; on Bolt it is automatic on qualified SM86/SM89 GPUs, and on the shared step it remains opt-in pending a prefill throughput gate.
 
 Disk snapshots contain the exact prompt tokens and model activations. Turn the disk cache off when prompts must never touch persistent storage. See [how conversation reuse works](prefix-reuse.md).
 
@@ -83,6 +83,7 @@ On Apple Silicon the engine selects the native Metal backend when the working se
 The following are development objectives, not available features:
 
 - Broadening multi-GPU serving beyond the current experimental path.
+- Wiring the merged heterogeneous expert-residency contract and step=1 capacity solver into production placement.
 - Default enablement of elastic virtual-memory backing for attention state and experts, which is implemented behind the opt-in `FIFI_CUDA_VMM` switch and qualified on RTX 3090 for Qwen3.6 and Raon-1.
 - One shared workspace for prompt reading and token generation across sessions.
 - Hardware qualification of token scoring beyond single-session Qwen3.6 on CUDA, and default enablement of host-RAM cold-KV attention partials and device exact verification after they pass their remaining gates.
