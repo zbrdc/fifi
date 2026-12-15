@@ -6399,6 +6399,10 @@ pub(crate) struct StepSessionPlan {
     pub(crate) tier_plan: Option<StepKvTierPlan>,
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit scalar tier admission inputs shared with the existing context planner"
+)]
 fn plan_step_kv_tiers(
     family: &str,
     rows: usize,
@@ -6420,8 +6424,12 @@ fn plan_step_kv_tiers(
                     "{family}: fixed requirements {fixed} exceed device tier budget {device_budget}"
                 ))
             })?;
-            let host_positions_cap = host_capacity / per_position;
-            let nvme_positions_cap = nvme_capacity / per_position;
+            let host_positions_cap = host_capacity.checked_div(per_position).ok_or_else(|| {
+                EngError::MemoryPlan(format!("{family}: host KV tier capacity overflow"))
+            })?;
+            let nvme_positions_cap = nvme_capacity.checked_div(per_position).ok_or_else(|| {
+                EngError::MemoryPlan(format!("{family}: NVMe KV tier capacity overflow"))
+            })?;
             let spill_positions_cap = host_positions_cap
                 .checked_add(nvme_positions_cap)
                 .ok_or_else(|| EngError::MemoryPlan(format!("{family}: tier capacity overflow")))?;
