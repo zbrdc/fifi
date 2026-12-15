@@ -654,20 +654,34 @@ impl<D: ChunkDevice, F: TokenFeeds> ChunkDriver<D, F> {
         Ok(out)
     }
 
-    fn run_head(&mut self, tokens: &[u32], head: ChunkHead<'_>, close: bool) -> Result<ChunkOut> {
+    fn end_window(&mut self, force: bool) -> Result<()> {
+        if force || self.shared_window {
+            self.device
+                .end_prefill()
+                .inspect_err(|_| self.poisoned = true)?;
+            self.shared_window = false;
+        }
+        Ok(())
+    }
+
+    fn run_head(&mut self, tokens: &[u32], head: ChunkHead<'_>) -> Result<ChunkOut> {
         let out = if self.shared_window {
-            self.run_shared_chunk(tokens, head, false, close)?
+            self.run_shared_chunk(tokens, head, false, true)?
         } else {
             self.run_chunk_head(tokens, head)?
         };
-        if close {
-            if let Err(error) = self.device.end_prefill() {
-                self.poisoned = true;
-                return Err(error);
-            }
-            self.shared_window = false;
-        }
+        self.end_window(true)?;
         Ok(out)
+    }
+
+    fn compact_out(out: ChunkOut, n: usize) -> Result<Vec<CompactRow>> {
+        match out {
+            ChunkOut::Compact(rows) if rows.len() == n => Ok(rows),
+            _ => Err(EngError::Backend {
+                operation: Self::OPERATION,
+                message: "the compact step returned mismatched rows".into(),
+            }),
+        }
     }
 }
 
@@ -681,12 +695,7 @@ impl<D: ChunkDevice, F: TokenFeeds> TokenStepper for ChunkDriver<D, F> {
     const OPERATION: &'static str = "flash_next_cuda_chunk";
 
     fn feed(&mut self, token: u32) -> Result<()> {
-        if self.shared_window {
-            self.device
-                .end_prefill()
-                .inspect_err(|_| self.poisoned = true)?;
-            self.shared_window = false;
-        }
+        self.end_window(false)?;
         self.run_chunk(&[token], false).map(|_| ())
     }
 
@@ -698,7 +707,7 @@ impl<D: ChunkDevice, F: TokenFeeds> TokenStepper for ChunkDriver<D, F> {
     }
 
     fn logits(&mut self, token: u32) -> Result<Vec<f32>> {
-        let ChunkOut::Logits(logits) = self.run_head(&[token], ChunkHead::Logits, true)? else {
+        let ChunkOut::Logits(logits) = self.run_head(&[token], ChunkHead::Logits)? else {
             return Err(EngError::Backend {
                 operation: Self::OPERATION,
                 message: "the logits step returned no logits".into(),
@@ -722,23 +731,13 @@ impl<D: ChunkDevice, F: TokenFeeds> TokenStepper for ChunkDriver<D, F> {
         usize::from(self.supports_compact_scoring()) * self.chunk_cap.max(1).min(cap)
     }
 
-    fn compact_row(
-        &mut self,
-        token: u32,
-        selected: u32,
-        vocab: usize,
-    ) -> Result<Option<CompactRow>> {
+    fn compact_row(&mut self, tok: u32, sel: u32, vocab: usize) -> Result<Option<CompactRow>> {
         let Some(full) = self.device.compact_vocab() else {
             return Ok(None);
         };
-        crate::family::step::stepper::check_compact_row_token(full, vocab, selected)?;
-        match self.run_head(&[token], ChunkHead::Compact(&[selected], vocab), true)? {
-            ChunkOut::Compact(mut rows) if rows.len() == 1 => Ok(rows.pop()),
-            _ => Err(EngError::Backend {
-                operation: Self::OPERATION,
-                message: "the compact step returned no row".into(),
-            }),
-        }
+        crate::family::step::stepper::check_compact_row_token(full, vocab, sel)?;
+        let out = self.run_head(&[tok], ChunkHead::Compact(&[sel], vocab))?;
+        Ok(Self::compact_out(out, 1)?.pop())
     }
 
     fn compact_rows_batch(
@@ -758,13 +757,11 @@ impl<D: ChunkDevice, F: TokenFeeds> TokenStepper for ChunkDriver<D, F> {
         )? {
             return Ok(None);
         }
-        match self.run_head(inputs, ChunkHead::Compact(selected, vocab), false)? {
-            ChunkOut::Compact(rows) if rows.len() == inputs.len() => Ok(Some(rows)),
-            _ => Err(EngError::Backend {
-                operation: Self::OPERATION,
-                message: "the compact batch returned mismatched rows".into(),
-            }),
-        }
+        self.end_window(false)?;
+        let out =
+            self.run_shared_chunk(inputs, ChunkHead::Compact(selected, vocab), true, false)?;
+        self.end_window(true)?;
+        Self::compact_out(out, inputs.len()).map(Some)
     }
 
     fn fed(&self) -> usize {

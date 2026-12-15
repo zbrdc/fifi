@@ -582,3 +582,95 @@ fn a_one_row_chunk_takes_the_per_row_projections_not_the_product() {
     driver.run_chunk(&[3, 4], false).unwrap();
     assert_eq!(super::prof::route_counters(), (1, 1));
 }
+
+#[test]
+fn compact_rows_batch_opens_and_replans_prefill_window_and_validates_bounds() {
+    let make = || {
+        let device = FakeChunkDevice {
+            track_windows: true,
+            compact: true,
+            require_prefill_multi: true,
+            ..Default::default()
+        };
+        let mut driver = ChunkDriver::new(device, FakeFeeds::default(), shape()).unwrap();
+        driver.chunk_cap = 4;
+        driver
+    };
+    // 1. Standalone compact_rows_batch (prompt.len() == 1, shared_window == false):
+    // must open a fresh prefill window before multi-row layers and close it cleanly.
+    let mut d = make();
+    assert!(d.supports_compact_scoring());
+    assert_eq!(d.compact_batch_size(), 4);
+    assert!(
+        d.compact_rows_batch(&[1, 2], &[0, 99], SAMPLER_VOCAB)
+            .is_err()
+    );
+    assert_eq!(
+        d.fed(),
+        0,
+        "upfront bounds error must not advance or poison"
+    );
+    let rows = d
+        .compact_rows_batch(&[1, 2], &[2, 3], SAMPLER_VOCAB)
+        .unwrap()
+        .unwrap();
+    assert_eq!((rows.len(), d.fed(), d.device().in_prefill), (2, 2, false));
+    assert_eq!(
+        d.device().log.first().map(String::as_str),
+        Some("begin_prefill")
+    );
+    assert_eq!(
+        d.device().log.last().map(String::as_str),
+        Some("end_prefill")
+    );
+    assert!(d.device().log.iter().any(|s| s == "read_compact_rows m2"));
+
+    // 2. Short feed_rows followed by larger compact_rows_batch:
+    // must end prior window and call begin_prefill (replanning the ring) before m=3 layers,
+    // and match serial compact_row bit-identically.
+    let mut batched = make();
+    batched.feed_rows(&[1, 2]).unwrap();
+    batched.device_mut().log.clear();
+    let batch_rows = batched
+        .compact_rows_batch(&[3, 4, 5], &[1, 2, 3], SAMPLER_VOCAB)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (batch_rows.len(), batched.fed(), batched.device().in_prefill),
+        (3, 5, false)
+    );
+    assert_eq!(
+        &batched.device().log[..2],
+        ["end_prefill", "begin_prefill"],
+        "must close prior window and replan before multi-row compact batch"
+    );
+    assert_eq!(
+        batched.device().log.last().map(String::as_str),
+        Some("end_prefill")
+    );
+
+    let mut serial = make();
+    serial.feed_rows(&[1, 2]).unwrap();
+    for (idx, (&tok, &sel)) in [3u32, 4, 5].iter().zip(&[1u32, 2, 3]).enumerate() {
+        let single = serial
+            .compact_row(tok, sel, SAMPLER_VOCAB)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            batch_rows[idx].selected_logprob.to_bits(),
+            single.selected_logprob.to_bits()
+        );
+        assert_eq!(batch_rows[idx].entropy.to_bits(), single.entropy.to_bits());
+        assert_eq!(batch_rows[idx].argmax, single.argmax);
+    }
+    assert!(
+        serial
+            .compact_row(1, SAMPLER_VOCAB as u32, SAMPLER_VOCAB)
+            .is_err()
+    );
+    assert_eq!(
+        serial.fed(),
+        5,
+        "compact_row bounds error must not advance or poison"
+    );
+}

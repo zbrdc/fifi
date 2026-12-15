@@ -229,6 +229,8 @@ pub(in super::super) struct FakeChunkDevice {
     /// True inside the prefill window: the production prefill path never
     /// observes (SplitMoe::run_prefill), so the fake does not either.
     pub(in super::super) in_prefill: bool,
+    pub(in super::super) compact: bool,
+    pub(in super::super) require_prefill_multi: bool,
 }
 
 impl FakeChunkDevice {
@@ -314,6 +316,11 @@ impl ChunkDevice for FakeChunkDevice {
     }
 
     fn layers(&mut self, range: Range<usize>, pos: usize, m: usize) -> Result<(), EngError> {
+        if self.require_prefill_multi && m > 1 && !self.in_prefill {
+            return Err(EngError::BadRequest(format!(
+                "multi-row MoE step ({m} rows) outside a prefill window"
+            )));
+        }
         let width = self.stream.len() / m.max(1);
         for layer in range.clone() {
             for (row, value) in self.stream.chunks_mut(width).enumerate() {
@@ -351,6 +358,35 @@ impl ChunkDevice for FakeChunkDevice {
         let width = self.stream.len().max(1);
         let last = self.stream[width - STREAM..].to_vec();
         Ok((0..LOGITS).map(|i| last[0] * i as f32).collect())
+    }
+
+    fn compact_vocab(&self) -> Option<usize> {
+        self.compact.then_some(LOGITS)
+    }
+
+    fn read_compact_rows(
+        &mut self,
+        selected: &[u32],
+        sampler_vocab: usize,
+    ) -> Result<Option<Vec<crate::family::scoring::CompactRow>>, EngError> {
+        if !self.compact {
+            return Ok(None);
+        }
+        self.step("read_compact_rows", format!("m{}", selected.len()))?;
+        let mut out = Vec::with_capacity(selected.len());
+        for (row, &sel) in self.stream.chunks_exact(STREAM).zip(selected) {
+            let logits: Vec<f32> = (0..LOGITS).map(|i| row[0] * i as f32).collect();
+            let s = crate::family::scoring::score_row(0, &logits, sampler_vocab, sel, 5)?;
+            out.push(crate::family::scoring::CompactRow {
+                selected_logprob: s.logprob,
+                entropy: s.entropy,
+                argmax: s.argmax,
+                runner_up: s.runner_up,
+                margin: s.margin,
+                top: s.top_logprobs,
+            });
+        }
+        Ok(Some(out))
     }
 
     fn check_health(&mut self) -> Result<(), EngError> {
