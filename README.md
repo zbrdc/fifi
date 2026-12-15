@@ -101,16 +101,6 @@ On the RTX 3090, a second turn in a 32K conversation starts in 0.82 s from NVMe 
 
 At 4K, fifi reads a prompt at 6,146 tokens per second on the RTX 3090. At 128K context, it still generates at 137.3 tokens per second. With 8-bit KV and `UD-IQ4_XS` weights, the same card reaches the full 262,144-token configured limit; `Q4_K_M` admits 237,778 tokens. See the [benchmarks](doc/explanation/benchmarks.md) for the context table, the other models, the other charts, and what the 8-bit cache costs in accuracy.
 
-## Limits
-
-- **Several requests at once.** fifi batches concurrent requests and returns the same tokens as sending them alone, but it does not merge their matrix multiplications. With eight 2,000-token prompts of `Qwen3.6-35B-A3B` sent at once on the RTX 3090, fifi delivers 131 tokens per second in total and 18.4 per request, with a 1.64 s median first token; one request gets more tokens per second when nothing else is running. See [concurrent requests](doc/explanation/benchmarks.md#concurrent-requests).
-- **Single turns on a Mac.** At 4K on an Apple M4 Max, fifi serves `Qwen3.6-35B-A3B` at 1,308 prompt tokens per second and 76.7 reply tokens per second, using 6.43 GiB of process memory in the recorded run. fifi serves over HTTP and maps its weights from disk; lower memory figures from other runs are not verified.
-- **Apple Silicon.** fifi selects the native Metal backend by default on an M4 Max with at least 28 GiB of working memory. Smaller Macs use the MLX backend unless you set `FIFI_Q36_METAL=1`.
-- **Models.** fifi does not run arbitrary Hugging Face `AutoModel` code. See the [model reference](doc/reference/models.md) for what runs.
-- **Output constraints.** `response_format`, `text.format` and a forced `tool_choice` are enforced by engines that report `grammar_constrained: true` on `GET /v1/system`. Other engines refuse them with `400` rather than answer without the constraint.
-- **Sampling.** Nemotron 3.5 Super on CUDA has a live-measured greedy fast path; non-greedy sampling and constrained decoding are implemented and fixture-tested but not yet live-qualified.
-- **Multiple GPUs.** Multi-GPU execution is experimental.
-
 ## Configuration and diagnostics
 
 fifi plans memory before it loads weights and, when a spill tier is authorized on CUDA, divides long-context KV across device memory, host RAM and local NVMe in whole positions. It keeps conversation state in GPU memory, in host RAM, or on local NVMe storage. `GET /v1/system` reports each engine's resolved backend, weights, context and cache settings with the origin of each choice, and `GET /v1/engines` reports physical memory accounting rows where available. See the [configuration reference](doc/reference/configuration.md), [example configurations](engine/config/README.md), [memory planning](doc/explanation/memory.md), and [how conversation reuse works](doc/explanation/prefix-reuse.md).
