@@ -28,7 +28,7 @@ fn whole_token_logits_agree_after_warm_host_row() {
         .expect("whole token was declined");
     assert!(chain.ready(cuda, &f.state, f.position));
     let test = chain
-        .run_step(&f, cuda, &f.state, 2, true, None, |ws, _| {
+        .run_step(&f, cuda, &f.state, 2, (true, None), |ws, _| {
             ws.read_finite_logits()
         })
         .unwrap();

@@ -266,7 +266,7 @@ impl CpuForward {
             return Ok(None);
         }
         self.commit_resident_with(|ws, f, cuda, states| {
-            ws.run_step(f, cuda, states, id, false, greedy, read_out)
+            ws.run_step(f, cuda, states, id, (false, greedy), read_out)
         })
         .map(Some)
     }
@@ -313,7 +313,7 @@ impl CpuForward {
         id: u32,
     ) -> Result<Vec<f32>, EngError> {
         self.commit_resident_with(|ws, f, cuda, states| {
-            ws.run_step(f, cuda, states, id, true, None, |ws, _| {
+            ws.run_step(f, cuda, states, id, (true, None), |ws, _| {
                 ws.read_finite_logits()
             })
         })

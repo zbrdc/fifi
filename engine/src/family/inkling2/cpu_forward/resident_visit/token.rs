@@ -482,8 +482,7 @@ impl TokenWorkspace {
         cuda: &GgufCuda,
         states: &[VisitState],
         id: u32,
-        read_logits: bool,
-        greedy: Option<usize>,
+        (read_logits, greedy): (bool, Option<usize>),
         read_out: impl FnOnce(&Self, &CudaContext) -> Result<T, EngError>,
     ) -> Result<T, EngError> {
         debug_assert_eq!(self.logits.start, 0);
