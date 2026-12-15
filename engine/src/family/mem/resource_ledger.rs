@@ -6910,6 +6910,12 @@ impl LocalNvmeBudgetInput {
     /// Builds a ledger input combining [`SharedDiskBudgetSnapshot`] with fine-grained
     /// [`SlabPhysicalAccounting`] (separating logical payload, extent padding, filesystem physical
     /// blocks, outstanding admission commitments, in-flight writes, and shrinkable trailing slots).
+    ///
+    /// Note that [`SharedDiskBudgetSnapshot::honeycomb_used_bytes`] tracks the hole-inclusive
+    /// high-water committed slab footprint, whereas [`SlabPhysicalAccounting::aligned_extent_bytes`]
+    /// reports the occupied live-slot extents; keeping `honeycomb_used_bytes` /
+    /// `honeycomb_committed_bytes` at `slab.aligned_extent_bytes` preserves interior holes and
+    /// trailing shrinkable slots separately from occupied live payload.
     #[cfg_attr(
         not(test),
         allow(
@@ -6921,9 +6927,16 @@ impl LocalNvmeBudgetInput {
         snap: &SharedDiskBudgetSnapshot,
         slab: &SlabPhysicalAccounting,
     ) -> Self {
-        let mut input = Self::from_shared_disk_snapshot(snap, slab.physical_allocated_bytes);
-        input.honeycomb_committed_bytes = snap.honeycomb_used_bytes.max(slab.aligned_extent_bytes);
-        input.honeycomb_used_bytes = snap.honeycomb_used_bytes.max(slab.aligned_extent_bytes);
+        let reference_slab_bytes = slab.apparent_file_bytes.max(slab.physical_allocated_bytes);
+        let extra_sibling_bytes = snap
+            .honeycomb_used_bytes
+            .saturating_sub(reference_slab_bytes);
+        let backed = slab
+            .physical_allocated_bytes
+            .saturating_add(extra_sibling_bytes);
+        let mut input = Self::from_shared_disk_snapshot(snap, backed);
+        input.honeycomb_committed_bytes = slab.aligned_extent_bytes;
+        input.honeycomb_used_bytes = slab.aligned_extent_bytes;
         input.honeycomb_in_flight_bytes = snap
             .honeycomb_in_flight_bytes
             .max(slab.in_flight_reservation_bytes);
@@ -7978,9 +7991,16 @@ mod tests {
         assert_eq!(hc_basic.outstanding_credits, 28_672);
 
         // Slab-aware snapshot keeps interior holes separate from trailing reclaimable slots and
-        // preserves payload vs padding vs physical allocation while readers pin live slots.
+        // preserves payload vs padding vs physical allocation while readers pin live slots, even
+        // when SharedDiskBudgetSnapshot::honeycomb_used_bytes reports the full hole-inclusive
+        // high-water slab footprint (`229_376`).
+        let hole_inclusive_shared = SharedDiskBudgetSnapshot {
+            honeycomb_used_bytes: 229_376,
+            ..shared
+        };
         ledger.record_local_nvme_budget(LocalNvmeBudgetInput::from_shared_disk_and_slab(
-            &shared, &slab,
+            &hole_inclusive_shared,
+            &slab,
         ));
         let snap_pinned = ledger.snapshot();
         let kv_pinned =
@@ -8006,7 +8026,7 @@ mod tests {
         // Dropping active Honeycomb readers releases live slots alongside trailing shrinkable ones.
         let unpinned = SharedDiskBudgetSnapshot {
             honeycomb_active_readers: 0,
-            ..shared
+            ..hole_inclusive_shared
         };
         ledger.record_local_nvme_budget(LocalNvmeBudgetInput::from_shared_disk_and_slab(
             &unpinned, &slab,
