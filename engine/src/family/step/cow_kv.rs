@@ -3307,6 +3307,12 @@ mod tests {
             tenant_scope: [0x44; 32],
         });
         let nvme_tmp = tempfile::tempdir().expect("nvme tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(nvme_tmp.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700 nvme tempdir");
+        }
         let cfg = DormantExecConfig {
             mode: DormantMode::Exact,
             block_tokens: 128,
