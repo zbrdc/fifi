@@ -9941,6 +9941,7 @@ impl SessionParkStore {
             stream
         };
         let buf_pool = std::cell::RefCell::new(std::mem::take(&mut self.gdn_buf_pool));
+        let read_cold_block = std::cell::RefCell::new(read_cold_block);
         let attend_slots = self.attend_slots;
         let host_blocks = cow_handle.host_blocks();
         let res = self.save_anchor_with_block_runs(
@@ -9976,7 +9977,7 @@ impl SessionParkStore {
                             return Ok(None);
                         }
                         if phys == crate::sched::paged_pool::NULL_BLOCK {
-                            out.push(read_cold_block(slot, b_start + offset)?);
+                            out.push((read_cold_block.borrow_mut())(slot, b_start + offset)?);
                         } else {
                             let planes = cow_pool.layer_plane_buffers(slot)?;
                             let mut stg = staging.borrow_mut();
@@ -10009,7 +10010,7 @@ impl SessionParkStore {
                         .ok_or_else(|| bad_request("loop step cow tail block out of range"))?;
                     for slot in 0..attend_slots {
                         if phys_u32 == crate::sched::paged_pool::NULL_BLOCK {
-                            let full_bytes = read_cold_block(slot, full_blocks)?;
+                            let full_bytes = (read_cold_block.borrow_mut())(slot, full_blocks)?;
                             let expected_full = slab_layout.block_payload_bytes(block_tokens)?;
                             if full_bytes.len() != expected_full {
                                 return Err(EngError::Checkpoint(format!(

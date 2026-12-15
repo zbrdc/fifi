@@ -2829,7 +2829,7 @@ impl GpuKvBlockPool {
             EngError::BadRequest(format!("gpu_kv_pool: layer {layer} out of range"))
         })?;
         let expected_cold_bytes = self.bytes_per_block() / self.layers.len();
-        let mut cold_map = HashMap::new();
+        let mut cold_map = std::collections::HashMap::new();
         for (b, &phys) in seq.host_blocks.iter().take(need_blocks).enumerate() {
             if phys == NULL_BLOCK {
                 let bytes = read_cold(b)?;

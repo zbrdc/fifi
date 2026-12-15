@@ -983,10 +983,7 @@ impl LoopStep<'_> {
         });
         self.batched_window
             && self.check_sessions().is_ok()
-            && !self
-                .dormant
-                .as_ref()
-                .is_some_and(StepDormantExecutor::is_cow_backed)
+            && !self.dormant.as_ref().is_some_and(|d| d.is_cow_backed())
             && norms_ok
             && self.spec.sliding_per_slot.is_none()
             && self.spec.visit_kv_pairs.is_none()
