@@ -6,7 +6,8 @@
 //! expert weights from the loaded model ([`LayerParts`]); the routed expert stacks are NOT loaded
 //! in this mode (the bank holds the hot experts). [`TieredRuntime::run_layer`] runs one layer's
 //! block, [`TieredRuntime::end_token`] runs the token boundary: policy P decides the swaps and the
-//! bank slots are filled with blocking writes.
+//! copy stream fills bank slots asynchronously. Physical reads must follow those writes even
+//! for zero-weight picks that bypass the published residency map.
 
 use crate::family::decode_step::launch::{Launch, MoeDims};
 pub(super) use crate::family::expert_bank::cold_staging::ColdStaging;
@@ -85,7 +86,8 @@ fn host_error(error: HostError) -> EngError {
 /// and serves a later token, so issuing it here cannot change this token's result).
 struct HostAdapter<'h, 'd> {
     host: &'h mut TieredHost,
-    fills: &'d mut dyn BankDevice,
+    fills: BankFill<'d>,
+    compute: &'d DeviceStream,
 }
 
 impl TieredLayerHost for HostAdapter<'_, '_> {
@@ -102,9 +104,14 @@ impl TieredLayerHost for HostAdapter<'_, '_> {
             .map_err(host_error)?;
         if let Some((target, advice)) = self.host.take_arrived_advice() {
             self.host
-                .prefetch(self.fills, target, &advice)
+                .prefetch(&mut self.fills, target, &advice)
                 .map_err(host_error)?;
         }
+        // A miss still executes the matvec on slot zero. Include predictions just
+        // queued above as well as deferred boundary fills from the preceding token.
+        self.fills
+            .queue
+            .order_reads(self.compute, layer, Some(&plan.slot_ids))?;
         Ok(LayerPlan {
             slot_ids: plan.slot_ids,
             device_weights: plan.device_weights,
@@ -122,7 +129,9 @@ impl TieredLayerHost for HostAdapter<'_, '_> {
 pub(super) struct FillQueue {
     stream: DeviceStream,
     event: DeviceEvent,
-    queued: bool,
+    // Successful records since the last host drain. A Filling slot cannot be reused
+    // before publication, so this is bounded by bank geometry, not token count.
+    pending: Vec<(usize, usize)>,
 }
 
 impl Drop for FillQueue {
@@ -137,15 +146,34 @@ impl FillQueue {
         Ok(Self {
             stream: ctx.stream()?,
             event: ctx.host_sync_event()?,
-            queued: false,
+            pending: Vec::new(),
         })
+    }
+
+    /// Order the compute stream behind the last record on the single copy stream.
+    /// None means grouped prefill, whose zero-weight columns may read any slot.
+    /// This does not retire the copies or publish the expert. An abort or another
+    /// consumer still needs the dependency until a successful host drain.
+    pub(super) fn order_reads(
+        &self,
+        compute: &DeviceStream,
+        layer: usize,
+        slots: Option<&[i32]>,
+    ) -> Result<(), EngError> {
+        if self.pending.iter().any(|&(target, slot)| {
+            target == layer
+                && slots.is_none_or(|ids| ids.iter().any(|&id| usize::try_from(id) == Ok(slot)))
+        }) {
+            compute.wait(&self.event)?;
+        }
+        Ok(())
     }
 
     /// Waits for every fill queued so far. Nothing is waited when none is queued.
     pub(super) fn wait(&mut self) -> Result<(), EngError> {
-        if self.queued {
+        if !self.pending.is_empty() {
             self.event.synchronize()?;
-            self.queued = false;
+            self.pending.clear();
         }
         Ok(())
     }
@@ -191,7 +219,7 @@ impl BankDevice for BankFill<'_> {
             .stream
             .record(&queue.event)
             .map_err(|error| device(format!("{error:?}")))?;
-        queue.queued = true;
+        queue.pending.push((layer, slot));
         Ok(())
     }
 
@@ -385,6 +413,16 @@ impl<'w> TieredRuntime<'w> {
 
     fn sync_ledger(&self) {
         self.ledger.sync_input(self.ledger_input());
+    }
+
+    /// Grouping redistributes dummy columns after classification (including to
+    /// nonzero slots), so the original plan IDs are not a complete reader set.
+    pub(super) fn order_chunk_reads(
+        &self,
+        stream: &DeviceStream,
+        layer: usize,
+    ) -> Result<(), EngError> {
+        self.fills.order_reads(stream, layer, None)
     }
 
     /// The weights of `layer` for any MoE launch — the per-token block today, the chunk
@@ -904,15 +942,15 @@ impl<'w> TieredRuntime<'w> {
             scratch: &mut self.scratch,
             dims,
         };
-        let mut fills = BankFill {
-            banks: &self.banks,
-            queue: &mut self.fills,
-        };
         let made = run_moe_block_tiered(
             launch,
             &mut HostAdapter {
                 host: &mut self.host,
-                fills: &mut fills,
+                fills: BankFill {
+                    banks: &self.banks,
+                    queue: &mut self.fills,
+                },
+                compute: launch.stream,
             },
             layer,
             &mut block,

@@ -757,10 +757,13 @@ fn bank_fill_writes_the_slices_the_ranges_name_into_the_slot_and_refuses_the_res
     };
     let region: Arc<dyn MappedRegion> = Arc::new(region_bytes.clone());
     let slot = 3;
-    let (stacks, refusals) = {
+    let (stacks, refusals, marks, read) = {
         let ctx = CudaContext::new()?;
         let geometry = ExpertBankGeometry::q4k(DIMS.hidden, DIMS.inter, DIMS.top_k);
         let banks = [ExpertBank::new(&ctx, geometry, DIMS.n_expert)?];
+        let compute = ctx.stream()?;
+        let mut pinned = ctx.pinned_buf(SLICE)?;
+        let done = ctx.host_sync_event()?;
         let mut queue = FillQueue::new(&ctx)?;
         let mut fill = BankFill {
             banks: &banks,
@@ -785,8 +788,49 @@ fn bank_fill_writes_the_slices_the_ranges_name_into_the_slot_and_refuses_the_res
             ctx.download(stack.buffer(), &mut bytes)?;
             stacks.push(bytes);
         }
-        (stacks, refusals)
+        // The first drain retired slot 3. Repeat that fill, then fill zero on
+        // the copy stream; neither is published by a compute-stream dependency.
+        let mut marks = vec![compute.enqueued()];
+        fill.queue.order_reads(&compute, 0, None)?;
+        marks.push(compute.enqueued());
+        fill.fill_slot(0, slot, &ranges, &region)
+            .map_err(|error| backend(&format!("{error:?}")))?;
+        fill.queue.order_reads(&compute, 0, Some(&[0, 1]))?;
+        fill.queue.order_reads(&compute, 1, None)?;
+        marks.push(compute.enqueued());
+        // Prefill may physically spread a dummy onto slot 3.
+        fill.queue.order_reads(&compute, 0, None)?;
+        marks.push(compute.enqueued());
+        fill.fill_slot(0, 0, &ranges, &region)
+            .map_err(|error| backend(&format!("{error:?}")))?;
+        fill.queue.order_reads(&compute, 0, Some(&[1, 0, 0]))?;
+        marks.push(compute.enqueued());
+        ctx.copy_to_pinned(
+            &compute,
+            banks[0].gate().buffer().range(0, SLICE)?,
+            &mut pinned,
+            0,
+        )?;
+        compute.record(&done)?;
+        pinned.wait(&done)?;
+        let mut read = vec![0; SLICE];
+        pinned.read(0, &mut read)?;
+        // Retrying after abort must order again; only the host drain clears it.
+        marks.push(compute.enqueued());
+        fill.queue.order_reads(&compute, 0, Some(&[0]))?;
+        marks.push(compute.enqueued());
+        fill.wait_fills()
+            .map_err(|error| backend(&format!("{error:?}")))?;
+        fill.queue.order_reads(&compute, 0, Some(&[0]))?;
+        marks.push(compute.enqueued());
+        (stacks, refusals, marks, read)
     };
+    assert_eq!(&marks[..3], &[marks[0]; 3]);
+    assert_eq!(marks[3], marks[2] + 1);
+    assert_eq!(marks[4], marks[3] + 1);
+    assert_eq!(marks[6], marks[5] + 1);
+    assert_eq!(marks[7], marks[6]);
+    assert_eq!(read, region_bytes[ranges.gate.clone()]);
     assert_eq!(
         refusals, [true; 3],
         "no layer, slot out of range, range outside"

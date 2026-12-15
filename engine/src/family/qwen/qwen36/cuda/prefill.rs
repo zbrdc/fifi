@@ -2718,6 +2718,7 @@ fn run_chunk_tiered(
     // quantize, grouped GEMM (gate, up, down), swiglu. The launch code mirrors
     // run_chunk_routed's stages 12-16 with the two span sets over the bank and
     // staging stacks.
+    runtime.order_chunk_reads(stream, layer)?;
     let weights = runtime.layer_weights(layer)?;
     let cold_w = if ids.cold.is_some() {
         Some(runtime.cold_weights(layer)?)
