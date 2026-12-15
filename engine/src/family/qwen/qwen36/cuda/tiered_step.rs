@@ -9,11 +9,12 @@
 //! bank slots are filled with blocking writes.
 
 use crate::family::decode_step::launch::{Launch, MoeDims};
+pub(super) use crate::family::expert_bank::cold_staging::ColdStaging;
 use std::ops::Range;
 use std::sync::Arc;
 
 use super::super::tiered::cpu_pool::MappedRegion;
-use super::super::tiered::host::{BankDevice, ChunkColdStage, HostError, TieredHost};
+use super::super::tiered::host::{BankDevice, HostError, TieredHost};
 use super::super::tiered::locator::ExpertRanges;
 use super::super::tiered::report::TokenReport;
 use super::mixer_weights::DenseWeight;
@@ -24,159 +25,9 @@ use super::moe::{MoeBuffers, MoeLayerWeights, StackWeights};
 use super::run_report::HostSyncs;
 use crate::EngError;
 use crate::kernels::cuda::{
-    CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, ExpertBank,
-    ExpertBankGeometry, NativeWeight, PinnedBuf,
+    CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, ExpertBank, NativeWeight,
+    PinnedBuf,
 };
-
-/// The cold staging bank of the chunked tiered prefill: ONE zero-initialised
-/// [`ExpertBank`] of `cap` slots reused by every layer — the misses of the layer's
-/// hottest `cap` distinct cold experts are gathered from the checkpoint mapping into a
-/// pinned ring and DMA'd in stack-major, then served by the same grouped MMQ launches
-/// as the banks (numerically identical to a hit; strictly closer than the CPU partial).
-/// Zero-filled at attach, so an unstaged slot a bug could still address yields a finite
-/// zero row (the `0 * Inf` argument of the dummy slot).
-///
-/// The chunk path reassigns the whole staging every layer (the channels travel in the
-/// plan's `cold_ids`); a decode-side reuse would add an expert→slot directory on top.
-pub(super) struct ColdStaging {
-    bank: ExpertBank,
-    cap: usize,
-    ring: Vec<RingSlot>,
-}
-
-/// One slot of the pinned staging ring: a slice-sized page-locked buffer, the event
-/// recorded behind its last DMA and whether a transfer is still outstanding. The host
-/// gather (mmap → pinned) runs ahead of the device inside the ring, so the ~9 ms/layer
-/// of memcpy hides under the ~12 ms/layer of DMA.
-struct RingSlot {
-    buf: PinnedBuf,
-    event: DeviceEvent,
-    pending: bool,
-}
-
-/// Ring depth: eight batch-sized slots (~18.9 MiB at the Qwen slice of 589,824 B and
-/// batches of four) — enough ahead-runs to keep the DMA fed while one slot waits its
-/// event.
-const COLD_RING_DEPTH: usize = 8;
-
-impl ColdStaging {
-    /// Builds the zero-filled staging bank of `cap` slots plus its ring. Refuses before
-    /// any allocation for a cap the bank geometry refuses (below `top_k`).
-    pub(super) fn new(
-        ctx: &CudaContext,
-        geometry: ExpertBankGeometry,
-        cap: usize,
-    ) -> Result<Self, EngError> {
-        let bank = ExpertBank::new(ctx, geometry, cap)?;
-        let slot_bytes = bank.slice_bytes()?.into_iter().max().unwrap_or(0) * Self::BATCH;
-        let mut ring = Vec::with_capacity(COLD_RING_DEPTH);
-        for _ in 0..COLD_RING_DEPTH {
-            ring.push(RingSlot {
-                buf: ctx.pinned_buf(slot_bytes)?,
-                event: ctx.host_sync_event()?,
-                pending: false,
-            });
-        }
-        Ok(Self { bank, cap, ring })
-    }
-
-    pub(super) fn cap(&self) -> usize {
-        self.cap
-    }
-
-    /// The staged gate/up/down stacks for the cold grouped launches.
-    pub(super) fn weights(&self) -> (&NativeWeight, &NativeWeight, &NativeWeight) {
-        (self.bank.gate(), self.bank.up(), self.bank.down())
-    }
-
-    /// Slices per ring batch: consecutive cold channels are contiguous in the staging
-    /// stacks (the list is channel-ordered), so one pinned slot carries a batch as one
-    /// wide DMA — a 590 KiB copy runs the link at a third of a 2.4 MiB one (measured
-    /// 3.4 GB/s per-slice early layers).
-    const BATCH: usize = 4;
-
-    /// Stages one chunk layer's cold experts: for each stack (gate, up, down —
-    /// stack-major), batches of [`Self::BATCH`] consecutive channels' slices are
-    /// gathered mapping → ring slot on the host and queued ring slot → staging as one
-    /// DMA on `stream` (enqueue-only; the waits that recycle a ring slot synchronize
-    /// only that slot's event). The launches queued behind this on the same stream read
-    /// the staged bytes in order.
-    pub(super) fn stage(
-        &mut self,
-        ctx: &CudaContext,
-        stream: &DeviceStream,
-        cold: &[ChunkColdStage],
-        region: &Arc<dyn MappedRegion>,
-    ) -> Result<(), EngError> {
-        if cold.is_empty() {
-            return Ok(());
-        }
-        let bytes = region.bytes();
-        let ColdStaging { bank, cap, ring } = self;
-        let [gate_bytes, up_bytes, down_bytes] = bank.slice_bytes()?;
-        type ColdStack<'a> = (
-            &'a DeviceBuffer,
-            usize,
-            fn(&ChunkColdStage) -> &Range<usize>,
-        );
-        let stacks: [ColdStack<'_>; 3] = [
-            (bank.gate().buffer(), gate_bytes, |c| &c.gate),
-            (bank.up().buffer(), up_bytes, |c| &c.up),
-            (bank.down().buffer(), down_bytes, |c| &c.down),
-        ];
-        let mut at = 0usize;
-        for (stack, slice_bytes, range_of) in stacks {
-            for batch in cold.chunks(Self::BATCH) {
-                let first = usize::from(batch[0].channel);
-                if first + batch.len() > *cap {
-                    return Err(EngError::BadRequest(format!(
-                        "tiered cold staging: channels {first}..{} of {cap}",
-                        first + batch.len()
-                    )));
-                }
-                // Consecutive channels, or the batched DMA would scramble slots.
-                for (step, entry) in batch.iter().enumerate() {
-                    if usize::from(entry.channel) != first + step {
-                        return Err(EngError::BadRequest(format!(
-                            "tiered cold staging: channel {} follows {} — the staging list is \
-                             not channel-ordered",
-                            entry.channel, first
-                        )));
-                    }
-                }
-                let at_slot = at % ring.len();
-                at += 1;
-                let slot = &mut ring[at_slot];
-                if slot.pending {
-                    slot.buf.wait(&slot.event)?;
-                    slot.pending = false;
-                }
-                for (step, entry) in batch.iter().enumerate() {
-                    let range = range_of(entry);
-                    let slice = bytes.get(range.clone()).ok_or_else(|| {
-                        EngError::Checkpoint(format!(
-                            "tiered cold staging: expert {} range {range:?} is outside the mapping",
-                            entry.expert
-                        ))
-                    })?;
-                    if slice.len() != slice_bytes {
-                        return Err(EngError::Checkpoint(format!(
-                            "tiered cold staging: expert {} slice holds {} bytes, a slot holds {slice_bytes}",
-                            entry.expert,
-                            slice.len()
-                        )));
-                    }
-                    slot.buf.write(step * slice_bytes, slice)?;
-                }
-                let dst = stack.range(first * slice_bytes, batch.len() * slice_bytes)?;
-                ctx.copy_from_pinned(stream, &mut slot.buf, 0, dst)?;
-                stream.record(&slot.event)?;
-                slot.pending = true;
-            }
-        }
-        Ok(())
-    }
-}
 
 /// The cold staging banks of the chunked prefill, one per distinct record-type triple of the
 /// layers: a staging bank is typed like the stacks it serves, so a file that mixes types across
@@ -462,8 +313,7 @@ impl<'w> TieredRuntime<'w> {
             .cold
             .stagings
             .iter()
-            .flat_map(|c| &c.ring)
-            .map(|s| s.buf.len())
+            .map(ColdStaging::pinned_bytes)
             .sum();
         let route = self.route.pinned.as_ref().map_or(0, PinnedBuf::len)
             + self.route.partial.as_ref().map_or(0, PinnedBuf::len);
@@ -522,7 +372,7 @@ impl<'w> TieredRuntime<'w> {
             .cold
             .stagings
             .iter()
-            .map(|s| s.bank.total_bytes())
+            .map(ColdStaging::device_bytes)
             .sum();
         let banks: u64 = self.banks.iter().map(|b| b.total_bytes()).sum();
         self.host
@@ -904,10 +754,11 @@ impl<'w> TieredRuntime<'w> {
         cold: &[super::super::tiered::host::ChunkColdStage],
         region: &Arc<dyn MappedRegion>,
     ) -> Result<(), EngError> {
-        if let Some(index) = self.cold.of(layer)
+        if !cold.is_empty()
+            && let Some(index) = self.cold.of(layer)
             && let Some(staging) = self.cold.stagings.get_mut(index)
         {
-            staging.stage(ctx, stream, cold, region)?;
+            staging.stage(ctx, stream, cold, region.bytes())?;
         }
         Ok(())
     }

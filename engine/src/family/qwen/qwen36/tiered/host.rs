@@ -193,17 +193,7 @@ pub struct ChunkMissGroup {
     pub row_weights: Vec<f32>,
 }
 
-/// One expert the cold staging bank serves for a chunk layer: its channel and the byte
-/// ranges of its three stacks in the checkpoint mapping (the fill gathers them
-/// stack-major into the pinned ring and DMAs them into the staging slots).
-#[derive(Clone, Debug, PartialEq)]
-pub struct ChunkColdStage {
-    pub expert: u16,
-    pub channel: u16,
-    pub gate: std::ops::Range<usize>,
-    pub up: std::ops::Range<usize>,
-    pub down: std::ops::Range<usize>,
-}
+pub use crate::family::expert_bank::ChunkColdStage;
 
 /// The picks of every layer of one token as the device logged them: `(id, weight)` in rank order,
 /// exactly `top_k` per layer (`id == -1` is the router-fault value, any other negative id is

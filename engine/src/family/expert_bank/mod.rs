@@ -9,6 +9,8 @@
 //! are stated there.
 
 pub(crate) mod bank_tier;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) mod cold_staging;
 pub(crate) mod cross_pass_pin;
 pub(crate) mod dense_stream;
 pub(crate) mod doorbell;
@@ -34,6 +36,18 @@ pub(crate) mod policy;
 pub(crate) use policy::ReplaceOnMissLru;
 
 use crate::EngError;
+
+/// One expert the cold staging bank serves for a chunk layer: its channel and the byte
+/// ranges of its three stacks in the checkpoint mapping (the fill gathers them
+/// stack-major into the pinned ring and DMAs them into the staging slots).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChunkColdStage {
+    pub expert: u16,
+    pub channel: u16,
+    pub gate: std::ops::Range<usize>,
+    pub up: std::ops::Range<usize>,
+    pub down: std::ops::Range<usize>,
+}
 
 pub(crate) const NO_PLACE: u32 = u32::MAX;
 
