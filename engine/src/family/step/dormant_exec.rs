@@ -2960,6 +2960,8 @@ impl StepDormantExecutor {
                 };
 
             std::thread::scope(|scope| {
+                #[cfg(not(unix))]
+                let _ = scope;
                 #[cfg(unix)]
                 type PrefetchHandle<'scope> = std::thread::ScopedJoinHandle<
                     'scope,

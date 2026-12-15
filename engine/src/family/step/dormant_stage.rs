@@ -6251,108 +6251,117 @@ mod tests {
     #[test]
     fn nvme_spill_file_scoped_readonly_prefetch_parity_recycle_and_corrupt_purge() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let spill_root = dir.path().join("spill-scoped");
         let stride = 8192usize;
-        let budget = SharedDiskBudget::partition(16 << 20, None, false);
-        let mut spill = NvmeSpillFile::open_with_budget(
-            &spill_root,
-            99,
-            stride,
-            Some(8 * 1024 * 1024),
-            Some(Arc::clone(&budget)),
-            DirectIoRequest::DefaultOff,
-        )
-        .expect("open spill");
+        for (idx, req) in [DirectIoRequest::DefaultOff, DirectIoRequest::OptIn]
+            .into_iter()
+            .enumerate()
+        {
+            let spill_root = dir.path().join(format!("spill-scoped-{idx}"));
+            let budget = SharedDiskBudget::partition(16 << 20, None, false);
+            let mut spill = NvmeSpillFile::open_with_budget(
+                &spill_root,
+                99 + idx as u64,
+                stride,
+                Some(8 * 1024 * 1024),
+                Some(Arc::clone(&budget)),
+                req,
+            )
+            .expect("open spill");
 
-        let mut expected: Vec<(usize, ChunkId, Vec<u8>)> = Vec::new();
-        for b in 0..16usize {
-            let cid = [b as u8; 32];
-            let payload: Vec<u8> = (0..stride)
-                .map(|j| ((b * 41 + j * 13) & 0xff) as u8)
-                .collect();
-            let digest: [u8; 32] = Sha256::digest(&payload).into();
-            spill
-                .write_block(b, cid, 128, &payload, &digest)
-                .expect("write block");
-            expected.push((b, cid, payload));
-        }
+            let mut expected: Vec<(usize, ChunkId, Vec<u8>)> = Vec::new();
+            for b in 0..16usize {
+                let cid = [b as u8; 32];
+                let payload: Vec<u8> = (0..stride)
+                    .map(|j| ((b * 41 + j * 13) & 0xff) as u8)
+                    .collect();
+                let digest: [u8; 32] = Sha256::digest(&payload).into();
+                spill
+                    .write_block(b, cid, 128, &payload, &digest)
+                    .expect("write block");
+                expected.push((b, cid, payload));
+            }
 
-        let wave0: Vec<(usize, ChunkId)> = (0..8).map(|b| (b, expected[b].1)).collect();
-        let wave1: Vec<(usize, ChunkId)> = (8..16).map(|b| (b, expected[b].1)).collect();
+            let wave0: Vec<(usize, ChunkId)> = (0..8).map(|b| (b, expected[b].1)).collect();
+            let wave1: Vec<(usize, ChunkId)> = (8..16).map(|b| (b, expected[b].1)).collect();
 
-        // Execute two waves concurrently via immutable `&NvmeSpillFile` inside `std::thread::scope`,
-        // matching the exact overlap pattern of `run_bounded_tiered_decode_attention`.
-        let mut stats = Vec::new();
-        let (plan0, plan1) = (
-            spill.prepare_blocks_batch(&wave0),
-            spill.prepare_blocks_batch(&wave1),
-        );
-        std::thread::scope(|scope| {
-            let spill_ref: &NvmeSpillFile = &spill;
-            let h0 = scope.spawn(|| spill_ref.execute_blocks_batch_readonly(&plan0));
-            let h1 = scope.spawn(|| spill_ref.execute_blocks_batch_readonly(&plan1));
-            for (wave_off, plan, handle) in [(0usize, &plan0, h0), (8usize, &plan1, h1)] {
-                let summary = handle
+            // Execute two waves concurrently via immutable `&NvmeSpillFile` inside
+            // `std::thread::scope`, matching `run_bounded_tiered_decode_attention`.
+            let mut stats = Vec::new();
+            let (plan0, plan1) = (
+                spill.prepare_blocks_batch(&wave0),
+                spill.prepare_blocks_batch(&wave1),
+            );
+            std::thread::scope(|scope| {
+                let spill_ref: &NvmeSpillFile = &spill;
+                let h0 = scope.spawn(|| spill_ref.execute_blocks_batch_readonly(&plan0));
+                let h1 = scope.spawn(|| spill_ref.execute_blocks_batch_readonly(&plan1));
+                for (wave_off, plan, handle) in [(0usize, &plan0, h0), (8usize, &plan1, h1)] {
+                    let summary = handle
+                        .join()
+                        .expect("scoped reader joined")
+                        .expect("readonly wave succeeded");
+                    stats.push(NvmeBatchReadStats::from_summary(&summary));
+                    let meta = plan.meta_by_req();
+                    let mut seen = 0usize;
+                    for run in &summary.runs {
+                        for &(local_idx, off, len) in &run.items {
+                            let (req_idx, _, _, vt, _) = meta[local_idx];
+                            assert_eq!(vt, 128);
+                            assert_eq!(
+                                &run.buf[off..off + len],
+                                expected[wave_off + req_idx].2.as_slice()
+                            );
+                            seen += 1;
+                        }
+                    }
+                    assert_eq!(seen, 8);
+                    spill_ref.recycle_read_buffers(summary.runs);
+                }
+            });
+            for s in stats {
+                spill.record_read_stats(s);
+            }
+            assert_eq!(spill.read_bytes(), (16 * stride) as u64);
+            assert_eq!(spill.read_requests(), 2);
+            assert!(
+                !spill
+                    .read_recycle_pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty(),
+                "recycled buffers must be returned to read_recycle_pool"
+            );
+
+            // Corrupt trailing block 15 and verify scoped readonly prefetch fails closed and purges
+            // cleanly when `purge_failed_batch` runs after the immutable borrow drops.
+            let used_before = budget.snapshot().honeycomb_used_bytes;
+            assert!(spill.corrupt_slot_for_test(15, expected[15].1));
+            let bad_plan = spill.prepare_blocks_batch(&wave1);
+            let err_pair = std::thread::scope(|scope| {
+                let spill_ref: &NvmeSpillFile = &spill;
+                match scope
+                    .spawn(|| spill_ref.execute_blocks_batch_readonly(&bad_plan))
                     .join()
                     .expect("scoped reader joined")
-                    .expect("readonly wave succeeded");
-                stats.push(NvmeBatchReadStats::from_summary(&summary));
-                let meta = plan.meta_by_req();
-                let mut seen = 0usize;
-                for run in &summary.runs {
-                    for &(local_idx, off, len) in &run.items {
-                        let (req_idx, _, _, vt, _) = meta[local_idx];
-                        assert_eq!(vt, 128);
-                        assert_eq!(
-                            &run.buf[off..off + len],
-                            expected[wave_off + req_idx].2.as_slice()
-                        );
-                        seen += 1;
-                    }
+                {
+                    Ok(_) => panic!("corrupt wave must fail closed"),
+                    Err(pair) => pair,
                 }
-                assert_eq!(seen, 8);
-                spill_ref.recycle_read_buffers(summary.runs);
-            }
-        });
-        for s in stats {
-            spill.record_read_stats(s);
+            });
+            assert!(matches!(err_pair.1, EngError::Checkpoint(_)));
+            spill.purge_failed_batch(&bad_plan, err_pair.0);
+            assert!(!spill.contains(15, expected[15].1));
+            assert!(spill.contains(8, expected[8].1) && spill.contains(14, expected[14].1));
+            assert!(budget.snapshot().honeycomb_used_bytes < used_before);
+            assert_eq!(
+                budget.active_readers_for_resource(&SharedDiskResource::HoneycombChunk(
+                    expected[15].1
+                )),
+                0
+            );
+            drop(spill);
+            assert_eq!(budget.snapshot().honeycomb_used_bytes, 0);
         }
-        assert_eq!(spill.read_bytes(), (16 * stride) as u64);
-        assert_eq!(spill.read_requests(), 2);
-        assert!(
-            !spill
-                .read_recycle_pool
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty(),
-            "recycled buffers must be returned to read_recycle_pool"
-        );
-
-        // Corrupt trailing block 15 and verify scoped readonly prefetch fails closed and purges
-        // cleanly when `purge_failed_batch` runs after the immutable borrow drops.
-        let used_before = budget.snapshot().honeycomb_used_bytes;
-        assert!(spill.corrupt_slot_for_test(15, expected[15].1));
-        let bad_plan = spill.prepare_blocks_batch(&wave1);
-        let err_pair = std::thread::scope(|scope| {
-            let spill_ref: &NvmeSpillFile = &spill;
-            match scope
-                .spawn(|| spill_ref.execute_blocks_batch_readonly(&bad_plan))
-                .join()
-                .expect("scoped reader joined")
-            {
-                Ok(_) => panic!("corrupt wave must fail closed"),
-                Err(pair) => pair,
-            }
-        });
-        assert!(matches!(err_pair.1, EngError::Checkpoint(_)));
-        spill.purge_failed_batch(&bad_plan, err_pair.0);
-        assert!(!spill.contains(15, expected[15].1));
-        assert!(spill.contains(8, expected[8].1) && spill.contains(14, expected[14].1));
-        assert!(budget.snapshot().honeycomb_used_bytes < used_before);
-        assert_eq!(
-            budget.active_readers_for_resource(&SharedDiskResource::HoneycombChunk(expected[15].1)),
-            0
-        );
     }
 
     #[cfg(unix)]
