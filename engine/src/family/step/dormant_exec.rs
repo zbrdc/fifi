@@ -1022,7 +1022,7 @@ impl StepDormantExecutor {
         let paged_total = (BOUNDED_WAVE_Q_BATCH as u64)
             .checked_mul(paged_one)
             .ok_or_else(|| EngError::MemoryPlan("cow dormant paged scratch overflow".into()))?;
-        let wave_stage = 2_u64
+        let wave_stage = 4_u64
             .checked_mul(plane_bytes(page_cells, heads_kv, head_dim, true) as u64)
             .ok_or_else(|| EngError::MemoryPlan("cow dormant wave stage overflow".into()))?;
         paged_total
@@ -1065,9 +1065,17 @@ impl StepDormantExecutor {
         let page_cells =
             bounded_page_cells_for(capacity, hot_pool_blocks.max(1), config.block_tokens)?;
         let stage_plane_bytes = plane_bytes(page_cells, heads_kv, head_dim, true);
-        let stage_k = ctx.allocate(stage_plane_bytes)?;
-        let stage_v = ctx.allocate(stage_plane_bytes)?;
+        let stage_k = [
+            ctx.allocate(stage_plane_bytes)?,
+            ctx.allocate(stage_plane_bytes)?,
+        ];
+        let stage_v = [
+            ctx.allocate(stage_plane_bytes)?,
+            ctx.allocate(stage_plane_bytes)?,
+        ];
         let stage_scales_offset = plane_scales_offset(page_cells, heads_kv, head_dim);
+        let stage_copy_stream = ctx.stream()?;
+        let stage_compute_done = [ctx.event()?, ctx.event()?];
         let paged_shape = AttnQ8Shape {
             m: 1,
             n_head: heads_q,
@@ -1094,6 +1102,11 @@ impl StepDormantExecutor {
             None,
             None,
         )?;
+        let cold_slot_bytes = page_cells
+            .checked_mul(exec.stages.borrow()[0].layout().token_bytes())
+            .ok_or_else(|| bad_request("cold ping-pong byte size overflow"))?
+            .max(1);
+        let cold_ping_pong = PinnedPingPong::new(ctx, cold_slot_bytes)?;
         exec.bounded = Some(BoundedHotExec {
             hot_pool_blocks: hot_pool_blocks.max(1),
             hot_pool_rows: hot_pool_blocks.max(1).saturating_mul(KV8_BT_BLOCK_TOKENS),
@@ -1101,6 +1114,11 @@ impl StepDormantExecutor {
             stage_k,
             stage_v,
             stage_scales_offset,
+            stage_copy_stream,
+            stage_compute_done,
+            stage_in_use: Cell::new([false, false]),
+            cold_ping_pong: RefCell::new(cold_ping_pong),
+            host_attn: None,
             paged_scratches: RefCell::new(paged_scratches),
             phys_pos_buf,
         });
@@ -3155,8 +3173,8 @@ impl StepDormantExecutor {
         let blk_start = wave_start / bt;
         let blk_end = wave_end.div_ceil(bt);
         let stage_planes = kv_planes_with_bases(
-            &bounded.stage_k,
-            &bounded.stage_v,
+            &bounded.stage_k[0],
+            &bounded.stage_v[0],
             bounded.stage_scales_offset,
         );
         let host_blocks = handle.host_blocks();
@@ -3172,8 +3190,8 @@ impl StepDormantExecutor {
                         stream,
                         cache_slot,
                         phys,
-                        &bounded.stage_k,
-                        &bounded.stage_v,
+                        &bounded.stage_k[0],
+                        &bounded.stage_v[0],
                         bounded.stage_scales_offset,
                         bounded.stage_scales_offset,
                         bounded.page_cells,
