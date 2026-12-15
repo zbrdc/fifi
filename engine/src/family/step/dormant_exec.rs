@@ -2872,36 +2872,6 @@ impl StepDormantExecutor {
         let stage_code_bytes = page_cells * hkv * hd;
         let stage_scale_bytes = page_cells * hkv * (hd / 32) * 2;
 
-        let enqueue_cold_wave = |wave_idx: usize,
-                                 buf_idx: usize,
-                                 ping_pong: &mut PinnedPingPong|
-         -> Result<usize, EngError> {
-            let t0 = Instant::now();
-            let stage_planes = kv_planes_with_bases(
-                &bounded.stage_k[buf_idx],
-                &bounded.stage_v[buf_idx],
-                bounded.stage_scales_offset,
-            );
-            let in_use = bounded.stage_in_use.get();
-            let prev_done = in_use[buf_idx].then_some(&bounded.stage_compute_done[buf_idx]);
-            let (staged, _bytes, wave_tokens) = {
-                let mut stages = self.stages.borrow_mut();
-                stages[cache.slot].stage_contiguous_blocks_readonly_async(
-                    io.ctx,
-                    &bounded.stage_copy_stream,
-                    ping_pong,
-                    buf_idx,
-                    prev_done,
-                    &stage_planes,
-                    page_cells,
-                    &cold_waves[wave_idx],
-                )?
-            };
-            let us = t0.elapsed().as_secs_f64() * 1e6;
-            self.telemetry.borrow_mut().record_visit(staged, 0, 0, us);
-            Ok(wave_tokens)
-        };
-
         let mut scratches = bounded.paged_scratches.borrow_mut();
         let mut ping_pong = bounded.cold_ping_pong.borrow_mut();
         let q_row = query.slice(0, q_row_bytes)?;
@@ -2921,15 +2891,6 @@ impl StepDormantExecutor {
             bounded.stage_copy_stream.record(&ha.q_done_ev)?;
         }
 
-        // Overlap Step 1b: kick off PCIe Cold Wave 0 H2D on `stage_copy_stream` (for NVMe blocks
-        // or when host attention is disabled) BEFORE launching hot GPU attention.
-        let mut wave_tokens_buf = [0usize; 2];
-        if !cold_waves.is_empty() {
-            wave_tokens_buf[0] = enqueue_cold_wave(0, 0, &mut ping_pong)?;
-        } else if !has_ram_partial {
-            self.telemetry.borrow_mut().zero_fault_visits += 1;
-        }
-
         let mut pass = scratches[0].begin(
             io.ctx,
             io.stream,
@@ -2940,91 +2901,273 @@ impl StepDormantExecutor {
             },
         )?;
 
-        // Overlap Step 2: attend ALL hot physical ranges directly in-place in `cache.k/v`
-        // (ZERO D2D copies, multi-split across all SMs).
         let hot_k_codes = cache.k.range(0, hot_code_bytes)?;
         let hot_k_scales = cache.k.range(hot_scales_offset, hot_scale_bytes)?;
         let hot_v_codes = cache.v.range(0, hot_code_bytes)?;
         let hot_v_scales = cache.v.range(hot_scales_offset, hot_scale_bytes)?;
-        for (&(first_key, key_count), &num_splits) in hot_ranges.iter().zip(&hot_splits) {
-            pass.push_range(PagedQ8Range {
-                cells: hot_cells,
-                first_key,
-                key_count,
-                num_splits,
-                min_keys: MIN_SPLIT_KEYS,
-                k_codes: hot_k_codes,
-                k_scales: hot_k_scales,
-                v_codes: hot_v_codes,
-                v_scales: hot_v_scales,
-            })?;
-        }
 
-        // Overlap Step 2b: IN PARALLEL WITH GPU hot-pool attention, compute the exact FP32
-        // online-softmax partial over all RAM-resident cold blocks directly in host DDR5, then
-        // upload only the 16.125 KiB partial slot to `part`.
-        if has_ram_partial && let Some(ha_cell) = &bounded.host_attn {
-            let t0 = Instant::now();
-            let mut ha_guard = ha_cell.borrow_mut();
-            let ha = &mut *ha_guard;
-            ha.q_pinned.wait(&ha.q_done_ev)?;
-            ha.q_pinned.read_f32(0, &mut ha.q_host)?;
-            let ram_refs: Vec<Kv8ColdBlockRef<'_>> = ram_cold_entries
-                .iter()
-                .map(|(vt, payload)| Kv8ColdBlockRef {
-                    valid_tokens: *vt,
-                    payload: payload.kv_rows.as_slice(),
-                })
-                .collect();
-            let cpu_partial = ha
-                .engine
-                .attend_cold_blocks(hq, hkv, hd, dims.scale, &ha.q_host, &ram_refs)?;
-            if ha.part_pinned.pending_stream().is_some() {
-                ha.part_pinned.wait(&ha.part_done_ev)?;
-            }
-            pass.push_host_partial(
-                &cpu_partial,
-                &bounded.stage_copy_stream,
-                &mut ha.part_pinned,
-                &ha.part_done_ev,
-            )?;
-            let us = t0.elapsed().as_secs_f64() * 1e6;
-            self.telemetry
-                .borrow_mut()
-                .record_visit(ram_cold_entries.len(), 0, 0, us);
-        }
+        #[cfg(unix)]
+        let mut committed_nvme_stats: Vec<super::dormant_stage::NvmeBatchReadStats> = Vec::new();
+        #[cfg(unix)]
+        let mut failed_nvme: Option<(
+            super::dormant_stage::ColdWaveReadPlan,
+            Vec<ChunkId>,
+            EngError,
+        )> = None;
 
-        // Overlap Step 3: double-buffered cold-wave attention. Enqueue Wave `w + 1` on
-        // `stage_copy_stream` before joining & executing Wave `w` on `compute_stream`.
-        for w in 0..num_cold_waves {
-            let cur = w & 1;
-            if w + 1 < num_cold_waves {
-                let nxt = (w + 1) & 1;
-                wave_tokens_buf[nxt] = enqueue_cold_wave(w + 1, nxt, &mut ping_pong)?;
+        let scope_res: Result<(), EngError> = {
+            let stages = self.stages.borrow();
+            let stage = &stages[cache.slot];
+
+            let stage_prepared_wave =
+                |plan: &super::dormant_stage::ColdWaveReadPlan,
+                 #[cfg(unix)] nvme_summary: Option<
+                    crate::family::session_park::CoalescedSlabReadSummary,
+                >,
+                 buf_idx: usize,
+                 ping_pong: &mut PinnedPingPong,
+                 t0: Instant,
+                 #[cfg(unix)] stats_out: &mut Vec<super::dormant_stage::NvmeBatchReadStats>|
+                 -> Result<usize, EngError> {
+                    #[cfg(unix)]
+                    if let Some(summary) = nvme_summary.as_ref() {
+                        stats_out.push(super::dormant_stage::NvmeBatchReadStats::from_summary(
+                            summary,
+                        ));
+                    }
+                    let stage_planes = kv_planes_with_bases(
+                        &bounded.stage_k[buf_idx],
+                        &bounded.stage_v[buf_idx],
+                        bounded.stage_scales_offset,
+                    );
+                    let in_use = bounded.stage_in_use.get();
+                    let prev_done = in_use[buf_idx].then_some(&bounded.stage_compute_done[buf_idx]);
+                    let (staged, _bytes, wave_tokens) = stage.stage_prepared_cold_wave_async(
+                        io.ctx,
+                        &bounded.stage_copy_stream,
+                        ping_pong,
+                        buf_idx,
+                        prev_done,
+                        &stage_planes,
+                        page_cells,
+                        plan,
+                        #[cfg(unix)]
+                        nvme_summary,
+                    )?;
+                    let us = t0.elapsed().as_secs_f64() * 1e6;
+                    self.telemetry.borrow_mut().record_visit(staged, 0, 0, us);
+                    Ok(wave_tokens)
+                };
+
+            std::thread::scope(|scope| {
+                #[cfg(unix)]
+                type PrefetchHandle<'scope> = std::thread::ScopedJoinHandle<
+                    'scope,
+                    (
+                        super::dormant_stage::ColdWaveReadPlan,
+                        Result<
+                            crate::family::session_park::CoalescedSlabReadSummary,
+                            (Vec<ChunkId>, EngError),
+                        >,
+                    ),
+                >;
+
+                let mut wave_tokens_buf = [0usize; 2];
+                #[cfg(unix)]
+                let mut pending_nvme: Option<(Instant, PrefetchHandle<'_>)> = None;
+
+                // Overlap Step 1b: prepare Cold Wave 0. If Wave 0 hits NVMe, spawn its coalesced
+                // O_DIRECT + parallel SHA-256 read on a scoped worker thread so it overlaps GPU
+                // hot-pool attention and optional host-RAM attention; if Wave 0 is pure RAM,
+                // enqueue its H2D immediately before hot-pool attention.
+                if !cold_waves.is_empty() {
+                    let t0 = Instant::now();
+                    let plan0 = stage.prepare_cold_wave_read(&cold_waves[0])?;
+                    #[cfg(unix)]
+                    let nvme_spill = stage.nvme_spill().filter(|_| plan0.nvme_plan().is_some());
+                    #[cfg(unix)]
+                    if let Some(spill) = nvme_spill {
+                        let handle = scope.spawn(move || {
+                            let res = spill.execute_blocks_batch_readonly(
+                                plan0.nvme_plan().expect("checked nvme plan"),
+                            );
+                            (plan0, res)
+                        });
+                        pending_nvme = Some((t0, handle));
+                    } else {
+                        wave_tokens_buf[0] = stage_prepared_wave(
+                            &plan0,
+                            None,
+                            0,
+                            &mut ping_pong,
+                            t0,
+                            &mut committed_nvme_stats,
+                        )?;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        wave_tokens_buf[0] = stage_prepared_wave(&plan0, 0, &mut ping_pong, t0)?;
+                    }
+                } else if !has_ram_partial {
+                    self.telemetry.borrow_mut().zero_fault_visits += 1;
+                }
+
+                // Overlap Step 2: attend ALL hot physical ranges directly in-place in `cache.k/v`
+                // (ZERO D2D copies, multi-split across all SMs).
+                for (&(first_key, key_count), &num_splits) in hot_ranges.iter().zip(&hot_splits) {
+                    pass.push_range(PagedQ8Range {
+                        cells: hot_cells,
+                        first_key,
+                        key_count,
+                        num_splits,
+                        min_keys: MIN_SPLIT_KEYS,
+                        k_codes: hot_k_codes,
+                        k_scales: hot_k_scales,
+                        v_codes: hot_v_codes,
+                        v_scales: hot_v_scales,
+                    })?;
+                }
+
+                // Overlap Step 2b: IN PARALLEL WITH GPU hot-pool attention (and Wave 0 NVMe read),
+                // compute the exact FP32 online-softmax partial over all RAM-resident cold blocks
+                // directly in host DDR5, then upload only the 16.125 KiB partial slot to `part`.
+                if has_ram_partial && let Some(ha_cell) = &bounded.host_attn {
+                    let t0 = Instant::now();
+                    let mut ha_guard = ha_cell.borrow_mut();
+                    let ha = &mut *ha_guard;
+                    ha.q_pinned.wait(&ha.q_done_ev)?;
+                    ha.q_pinned.read_f32(0, &mut ha.q_host)?;
+                    let ram_refs: Vec<Kv8ColdBlockRef<'_>> = ram_cold_entries
+                        .iter()
+                        .map(|(vt, payload)| Kv8ColdBlockRef {
+                            valid_tokens: *vt,
+                            payload: payload.kv_rows.as_slice(),
+                        })
+                        .collect();
+                    let cpu_partial = ha
+                        .engine
+                        .attend_cold_blocks(hq, hkv, hd, dims.scale, &ha.q_host, &ram_refs)?;
+                    if ha.part_pinned.pending_stream().is_some() {
+                        ha.part_pinned.wait(&ha.part_done_ev)?;
+                    }
+                    pass.push_host_partial(
+                        &cpu_partial,
+                        &bounded.stage_copy_stream,
+                        &mut ha.part_pinned,
+                        &ha.part_done_ev,
+                    )?;
+                    let us = t0.elapsed().as_secs_f64() * 1e6;
+                    self.telemetry
+                        .borrow_mut()
+                        .record_visit(ram_cold_entries.len(), 0, 0, us);
+                }
+
+                // Overlap Step 3: double-buffered cold-wave attention with asynchronous NVMe
+                // prefetch. Join Wave `w` (if prefetched), pack zero-copy & enqueue H2D, launch
+                // Wave `w` on `io.stream`, then immediately launch Wave `w + 1` NVMe O_DIRECT +
+                // SHA-256 prefetch (or RAM H2D) in parallel with Wave `w` GPU compute.
+                for w in 0..num_cold_waves {
+                    let cur = w & 1;
+                    #[cfg(unix)]
+                    if let Some((t0, handle)) = pending_nvme.take() {
+                        let (plan_w, nvme_res) = handle.join().map_err(|_| {
+                            EngError::Checkpoint(
+                                "dormant_exec: NVMe cold-wave prefetch worker panicked".to_owned(),
+                            )
+                        })?;
+                        match nvme_res {
+                            Ok(summary) => {
+                                wave_tokens_buf[cur] = stage_prepared_wave(
+                                    &plan_w,
+                                    Some(summary),
+                                    cur,
+                                    &mut ping_pong,
+                                    t0,
+                                    &mut committed_nvme_stats,
+                                )?;
+                            }
+                            Err((bad_cids, err)) => {
+                                failed_nvme = Some((plan_w, bad_cids, err));
+                                return Ok(());
+                            }
+                        }
+                    }
+
+                    io.stream.wait(ping_pong.slot_pair_mut(cur).1)?;
+                    let k_codes = bounded.stage_k[cur].range(0, stage_code_bytes)?;
+                    let k_scales = bounded.stage_k[cur]
+                        .range(bounded.stage_scales_offset, stage_scale_bytes)?;
+                    let v_codes = bounded.stage_v[cur].range(0, stage_code_bytes)?;
+                    let v_scales = bounded.stage_v[cur]
+                        .range(bounded.stage_scales_offset, stage_scale_bytes)?;
+                    pass.push_range(PagedQ8Range {
+                        cells: page_cells,
+                        first_key: 0,
+                        key_count: wave_tokens_buf[cur],
+                        num_splits: cold_splits_per_wave,
+                        min_keys: MIN_SPLIT_KEYS,
+                        k_codes,
+                        k_scales,
+                        v_codes,
+                        v_scales,
+                    })?;
+                    io.stream.record(&bounded.stage_compute_done[cur])?;
+                    let mut in_use = bounded.stage_in_use.get();
+                    in_use[cur] = true;
+                    bounded.stage_in_use.set(in_use);
+
+                    if w + 1 < num_cold_waves {
+                        let nxt = (w + 1) & 1;
+                        let t_nxt = Instant::now();
+                        let plan_nxt = stage.prepare_cold_wave_read(&cold_waves[w + 1])?;
+                        #[cfg(unix)]
+                        let nvme_spill = stage
+                            .nvme_spill()
+                            .filter(|_| plan_nxt.nvme_plan().is_some());
+                        #[cfg(unix)]
+                        if let Some(spill) = nvme_spill {
+                            let handle = scope.spawn(move || {
+                                let res = spill.execute_blocks_batch_readonly(
+                                    plan_nxt.nvme_plan().expect("checked nvme plan"),
+                                );
+                                (plan_nxt, res)
+                            });
+                            pending_nvme = Some((t_nxt, handle));
+                        } else {
+                            wave_tokens_buf[nxt] = stage_prepared_wave(
+                                &plan_nxt,
+                                None,
+                                nxt,
+                                &mut ping_pong,
+                                t_nxt,
+                                &mut committed_nvme_stats,
+                            )?;
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            wave_tokens_buf[nxt] =
+                                stage_prepared_wave(&plan_nxt, nxt, &mut ping_pong, t_nxt)?;
+                        }
+                    }
+                }
+                Ok(())
+            })
+        };
+
+        #[cfg(unix)]
+        {
+            if !committed_nvme_stats.is_empty() || failed_nvme.is_some() {
+                let mut stages = self.stages.borrow_mut();
+                if !committed_nvme_stats.is_empty() {
+                    stages[cache.slot].commit_cold_wave_stats(&committed_nvme_stats);
+                }
+                if let Some((bad_plan, bad_cids, err)) = failed_nvme {
+                    stages[cache.slot].purge_failed_cold_wave(&bad_plan, bad_cids);
+                    return Err(err);
+                }
             }
-            io.stream.wait(ping_pong.slot_pair_mut(cur).1)?;
-            let k_codes = bounded.stage_k[cur].range(0, stage_code_bytes)?;
-            let k_scales =
-                bounded.stage_k[cur].range(bounded.stage_scales_offset, stage_scale_bytes)?;
-            let v_codes = bounded.stage_v[cur].range(0, stage_code_bytes)?;
-            let v_scales =
-                bounded.stage_v[cur].range(bounded.stage_scales_offset, stage_scale_bytes)?;
-            pass.push_range(PagedQ8Range {
-                cells: page_cells,
-                first_key: 0,
-                key_count: wave_tokens_buf[cur],
-                num_splits: cold_splits_per_wave,
-                min_keys: MIN_SPLIT_KEYS,
-                k_codes,
-                k_scales,
-                v_codes,
-                v_scales,
-            })?;
-            io.stream.record(&bounded.stage_compute_done[cur])?;
-            let mut in_use = bounded.stage_in_use.get();
-            in_use[cur] = true;
-            bounded.stage_in_use.set(in_use);
         }
+        scope_res?;
 
         let proj_row = has_gate
             .then(|| proj.slice(0, proj_gate_bytes))

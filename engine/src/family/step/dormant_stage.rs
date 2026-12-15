@@ -58,6 +58,26 @@ pub(crate) type RamColdEntry = (usize, Arc<ParkedPayload>);
 /// Partition of cold blocks into host-RAM payloads (served in DDR5) and non-RAM block descriptors.
 #[cfg(feature = "native-cuda")]
 pub(crate) type RamColdPartition = (Vec<RamColdEntry>, Vec<(usize, ChunkId)>);
+
+/// Prepared cold-wave read separating O(1) RAM hits from optional coalesced NVMe batch I/O.
+#[cfg(feature = "native-cuda")]
+pub(crate) struct ColdWaveReadPlan {
+    blocks: Vec<(usize, ChunkId)>,
+    expected_tokens: Vec<usize>,
+    ram_hits: Vec<Option<Arc<ParkedPayload>>>,
+    #[cfg(unix)]
+    nvme_indices: Vec<usize>,
+    #[cfg(unix)]
+    nvme_plan: Option<NvmeBatchReadPlan>,
+}
+
+#[cfg(feature = "native-cuda")]
+impl ColdWaveReadPlan {
+    #[cfg(unix)]
+    pub(crate) fn nvme_plan(&self) -> Option<&NvmeBatchReadPlan> {
+        self.nvme_plan.as_ref()
+    }
+}
 #[cfg(feature = "native-cuda")]
 use crate::sched::dormant_recall::{
     BlockResidency, DormantBlockTracker, RecallPlan, TrackerSnapshot,
@@ -1622,6 +1642,50 @@ fn read_slot_bytes(
     Ok(0)
 }
 
+/// Immutable batch plan for [`NvmeSpillFile::execute_blocks_batch_readonly`].
+#[cfg(unix)]
+#[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+pub(crate) struct NvmeBatchReadPlan {
+    disk_items: Vec<crate::family::session_park::DiskReadItem>,
+    meta_by_req: Vec<(usize, usize, ChunkId, usize, [u8; 32])>,
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+impl NvmeBatchReadPlan {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.disk_items.is_empty()
+    }
+
+    pub(crate) fn meta_by_req(&self) -> &[(usize, usize, ChunkId, usize, [u8; 32])] {
+        &self.meta_by_req
+    }
+}
+
+/// Logical/physical accounting counters produced by one readonly NVMe batch execution.
+#[cfg(unix)]
+#[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct NvmeBatchReadStats {
+    pub(crate) logical_read_bytes: u64,
+    pub(crate) coalesced_requests: u64,
+    pub(crate) read_amplification_bytes: u64,
+}
+
+#[cfg(unix)]
+#[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+impl NvmeBatchReadStats {
+    pub(crate) fn from_summary(
+        summary: &crate::family::session_park::CoalescedSlabReadSummary,
+    ) -> Self {
+        Self {
+            logical_read_bytes: summary.logical_read_bytes,
+            coalesced_requests: summary.coalesced_requests as u64,
+            read_amplification_bytes: summary.read_amplification_bytes,
+        }
+    }
+}
+
 #[cfg(unix)]
 impl NvmeSpillFile {
     /// Validates `dir` with `storage_guard::require_local`, creates an unbounded `.slab` file
@@ -2256,13 +2320,7 @@ impl NvmeSpillFile {
     /// Any digest mismatch or read I/O failure purges affected queried slots, reconciles
     /// [`SharedDiskBudget`], and fails closed with `EngError::Checkpoint`.
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
-    pub(crate) fn read_blocks_batch(
-        &mut self,
-        requests: &[(usize, ChunkId)],
-    ) -> Result<Vec<(usize, usize, ParkedPayload)>, EngError> {
-        if requests.is_empty() {
-            return Ok(Vec::new());
-        }
+    pub(crate) fn prepare_blocks_batch(&self, requests: &[(usize, ChunkId)]) -> NvmeBatchReadPlan {
         let mut disk_items = Vec::with_capacity(requests.len());
         let mut meta_by_req: Vec<(usize, usize, ChunkId, usize, [u8; 32])> =
             Vec::with_capacity(requests.len());
@@ -2279,14 +2337,36 @@ impl NvmeSpillFile {
             });
             meta_by_req.push((req_idx, block_idx, chunk_id, slot.valid_tokens, slot.digest));
         }
-        if disk_items.is_empty() {
-            return Ok(Vec::new());
+        NvmeBatchReadPlan {
+            disk_items,
+            meta_by_req,
+        }
+    }
+
+    /// Executes a prepared batch read against the immutable spill file handle, acquiring
+    /// [`SharedDiskBudget`] reader fences and verifying SHA-256 digests in parallel.
+    ///
+    /// Takes `&self` (`Sync`) so callers can overlap `O_DIRECT` NVMe I/O + digest verification
+    /// for Wave `w + 1` on a scoped worker thread while Wave `w` executes on the GPU.
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn execute_blocks_batch_readonly(
+        &self,
+        plan: &NvmeBatchReadPlan,
+    ) -> Result<crate::family::session_park::CoalescedSlabReadSummary, (Vec<ChunkId>, EngError)>
+    {
+        if plan.disk_items.is_empty() {
+            return Ok(crate::family::session_park::CoalescedSlabReadSummary {
+                runs: Vec::new(),
+                coalesced_requests: 0,
+                logical_read_bytes: 0,
+                read_amplification_bytes: 0,
+            });
         }
         let reader_fences: Vec<_> = self
             .budget
             .as_ref()
             .map(|b| {
-                disk_items
+                plan.disk_items
                     .iter()
                     .map(|it| {
                         b.acquire_reader_fence(SharedDiskResource::HoneycombChunk(it.chunk_id))
@@ -2294,56 +2374,107 @@ impl NvmeSpillFile {
                     .collect()
             })
             .unwrap_or_default();
-        let file = self.file.as_ref().ok_or_else(|| {
-            EngError::Checkpoint("dormant_stage: NVMe spill file closed".to_owned())
-        })?;
-        let summary = match crate::family::session_park::execute_coalesced_slab_reads(
+        let file = match self.file.as_ref() {
+            Some(f) => f,
+            None => {
+                drop(reader_fences);
+                return Err((
+                    Vec::new(),
+                    EngError::Checkpoint("dormant_stage: NVMe spill file closed".to_owned()),
+                ));
+            }
+        };
+        let res = crate::family::session_park::execute_coalesced_slab_reads(
             file,
             self.direct_file.as_ref(),
             &self.direct_io_report,
             self.aligned_slot_stride_bytes,
-            &disk_items,
+            &plan.disk_items,
             Some(&self.read_recycle_pool),
             "dormant_stage",
-        ) {
+        );
+        drop(reader_fences);
+        res
+    }
+
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn recycle_read_buffers(
+        &self,
+        runs: Vec<crate::family::session_park::VerifiedDiskRun>,
+    ) {
+        const MAX_RECYCLED_RUN_BUFS: usize = 8;
+        let mut pool = self
+            .read_recycle_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for run in runs {
+            if pool.len() < MAX_RECYCLED_RUN_BUFS {
+                pool.push(run.buf);
+            }
+        }
+    }
+
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn record_read_stats(&mut self, stats: NvmeBatchReadStats) {
+        self.read_bytes = self.read_bytes.saturating_add(stats.logical_read_bytes);
+        self.read_requests = self.read_requests.saturating_add(stats.coalesced_requests);
+        self.read_amplification_bytes = self
+            .read_amplification_bytes
+            .saturating_add(stats.read_amplification_bytes);
+    }
+
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn purge_failed_batch(&mut self, plan: &NvmeBatchReadPlan, bad_cids: Vec<ChunkId>) {
+        if bad_cids.is_empty() {
+            return;
+        }
+        let bad_set: std::collections::HashSet<ChunkId> = bad_cids.into_iter().collect();
+        let mut doomed: Vec<(usize, ChunkId)> = plan
+            .meta_by_req
+            .iter()
+            .filter(|(_, _, cid, _, _)| bad_set.contains(cid))
+            .map(|&(_, b, cid, _, _)| (b, cid))
+            .collect();
+        doomed.sort_unstable();
+        doomed.dedup();
+        let mut purged = false;
+        for key in doomed {
+            if let Some(removed) = self.slots.remove(&key) {
+                self.free_slots.push(removed.slot_idx);
+                purged = true;
+            }
+        }
+        if purged {
+            self.reconcile_shrink(0);
+        }
+    }
+
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn read_blocks_batch(
+        &mut self,
+        requests: &[(usize, ChunkId)],
+    ) -> Result<Vec<(usize, usize, ParkedPayload)>, EngError> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let plan = self.prepare_blocks_batch(requests);
+        if plan.is_empty() {
+            return Ok(Vec::new());
+        }
+        let summary = match self.execute_blocks_batch_readonly(&plan) {
             Ok(s) => s,
             Err((bad_cids, err)) => {
-                drop(reader_fences);
-                let bad_set: std::collections::HashSet<ChunkId> = bad_cids.into_iter().collect();
-                let mut doomed: Vec<(usize, ChunkId)> = meta_by_req
-                    .iter()
-                    .filter(|(_, _, cid, _, _)| bad_set.contains(cid))
-                    .map(|&(_, b, cid, _, _)| (b, cid))
-                    .collect();
-                doomed.sort_unstable();
-                doomed.dedup();
-                let mut purged = false;
-                for key in doomed {
-                    if let Some(removed) = self.slots.remove(&key) {
-                        self.free_slots.push(removed.slot_idx);
-                        purged = true;
-                    }
-                }
-                if purged {
-                    self.reconcile_shrink(0);
-                }
+                self.purge_failed_batch(&plan, bad_cids);
                 return Err(err);
             }
         };
-        drop(reader_fences);
-        self.read_bytes = self.read_bytes.saturating_add(summary.logical_read_bytes);
-        self.read_requests = self
-            .read_requests
-            .saturating_add(summary.coalesced_requests as u64);
-        self.read_amplification_bytes = self
-            .read_amplification_bytes
-            .saturating_add(summary.read_amplification_bytes);
+        self.record_read_stats(NvmeBatchReadStats::from_summary(&summary));
 
-        let mut out = Vec::with_capacity(meta_by_req.len());
-        const MAX_RECYCLED_RUN_BUFS: usize = 8;
+        let mut out = Vec::with_capacity(plan.meta_by_req.len());
+        let mut recycled_runs = Vec::with_capacity(summary.runs.len());
         for run in summary.runs {
-            for (local_idx, off, len) in run.items {
-                let (req_idx, _block_idx, _cid, valid_tokens, digest) = meta_by_req[local_idx];
+            for &(local_idx, off, len) in &run.items {
+                let (req_idx, _block_idx, _cid, valid_tokens, digest) = plan.meta_by_req[local_idx];
                 out.push((
                     req_idx,
                     valid_tokens,
@@ -2353,14 +2484,9 @@ impl NvmeSpillFile {
                     },
                 ));
             }
-            let mut pool = self
-                .read_recycle_pool
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if pool.len() < MAX_RECYCLED_RUN_BUFS {
-                pool.push(run.buf);
-            }
+            recycled_runs.push(run);
         }
+        self.recycle_read_buffers(recycled_runs);
         out.sort_unstable_by_key(|(req_idx, _, _)| *req_idx);
         Ok(out)
     }
@@ -4148,6 +4274,18 @@ impl DormantRecallStage {
         run: &[(usize, Arc<ParkedPayload>)],
         dst: &mut [u8],
     ) -> Result<usize, EngError> {
+        let slices: Vec<(usize, &[u8])> = run
+            .iter()
+            .map(|(vt, p)| (*vt, p.kv_rows.as_slice()))
+            .collect();
+        Self::pack_slab_major_run_slices(dev_layout, &slices, dst)
+    }
+
+    fn pack_slab_major_run_slices(
+        dev_layout: &BlockPlaneLayout,
+        run: &[(usize, &[u8])],
+        dst: &mut [u8],
+    ) -> Result<usize, EngError> {
         let n_kv_head = dev_layout.n_kv_head();
         let planes_spec = dev_layout.planes();
         let total_tokens: usize = run.iter().map(|(vt, _)| *vt).sum();
@@ -4174,20 +4312,17 @@ impl DormantRecallStage {
         for (plane_idx, plane) in planes_spec.iter().enumerate() {
             let prefix_cells = plane_prefix_cells[plane_idx];
             for head_idx in 0..n_kv_head {
-                for (valid_tokens, payload) in run {
+                for &(valid_tokens, kv_rows) in run {
                     let slice_len = valid_tokens * plane.cell_bytes;
                     let src_off =
-                        (prefix_cells * n_kv_head + head_idx * plane.cell_bytes) * *valid_tokens;
-                    let src = payload
-                        .kv_rows
-                        .get(src_off..src_off + slice_len)
-                        .ok_or_else(|| {
-                            EngError::Checkpoint(format!(
-                                "dormant_stage: slab pack out-of-bounds src [{src_off}..{}) on {} B payload",
-                                src_off + slice_len,
-                                payload.kv_rows.len()
-                            ))
-                        })?;
+                        (prefix_cells * n_kv_head + head_idx * plane.cell_bytes) * valid_tokens;
+                    let src = kv_rows.get(src_off..src_off + slice_len).ok_or_else(|| {
+                        EngError::Checkpoint(format!(
+                            "dormant_stage: slab pack out-of-bounds src [{src_off}..{}) on {} B payload",
+                            src_off + slice_len,
+                            kv_rows.len()
+                        ))
+                    })?;
                     dst[out_off..out_off + slice_len].copy_from_slice(src);
                     out_off += slice_len;
                 }
@@ -4449,17 +4584,95 @@ impl DormantRecallStage {
         Ok((total_blocks, total_bytes))
     }
 
-    /// Enqueues a contiguous cold wave (`blocks` placed at `dst_phys_block = 0..blocks.len()`)
-    /// into `planes` on `copy_stream` using a caller-owned double-buffered [`PinnedPingPong`].
-    ///
-    /// Performs ZERO CPU synchronization on `compute_stream`: only awaits `ping_pong`'s own slot
-    /// DMA event if that slot is still in flight from 2+ waves ago, GPU-waits `prev_compute_done`
-    /// on `copy_stream`, packs slab-major, issues `planes.len() * n_kv_head` bulk H2D copies, and
-    /// records `ping_pong`'s slot event on `copy_stream` for the caller to join via
-    /// `compute_stream.wait(ev)` right before launching the cold attention kernel.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn stage_contiguous_blocks_readonly_async(
+    /// Immutable cold-wave read plan separating O(1) RAM hits from optional NVMe batch I/O so
+    /// the caller can execute NVMe `O_DIRECT` + parallel SHA-256 reads on a scoped worker thread
+    /// overlapping GPU attention before packing zero-copy into pinned staging.
+    pub(crate) fn prepare_cold_wave_read(
+        &self,
+        blocks: &[(usize, ChunkId)],
+    ) -> Result<ColdWaveReadPlan, EngError> {
+        let mut expected_tokens = Vec::with_capacity(blocks.len());
+        let mut ram_hits: Vec<Option<Arc<ParkedPayload>>> = Vec::with_capacity(blocks.len());
+        #[cfg(unix)]
+        let mut nvme_indices = Vec::new();
+        #[cfg(unix)]
+        let mut nvme_reqs = Vec::new();
+        for (i, &(block_idx, chunk_id)) in blocks.iter().enumerate() {
+            let valid_tokens = self.verify_parked_entry(block_idx, chunk_id)?;
+            expected_tokens.push(valid_tokens);
+            let key = block_park_key(
+                self.entry_id,
+                block_idx,
+                chunk_id,
+                &self.layout,
+                valid_tokens,
+            )?;
+            if let Some(ram_hit) = self.store.peek_exact(&key) {
+                ram_hits.push(Some(ram_hit));
+            } else {
+                ram_hits.push(None);
+                #[cfg(unix)]
+                {
+                    nvme_indices.push(i);
+                    nvme_reqs.push((block_idx, chunk_id));
+                }
+                #[cfg(not(unix))]
+                let _ = i;
+            }
+        }
+        #[cfg(unix)]
+        let nvme_plan = if nvme_reqs.is_empty() {
+            None
+        } else {
+            self.nvme_spill
+                .as_ref()
+                .map(|spill| spill.prepare_blocks_batch(&nvme_reqs))
+                .filter(|plan| !plan.is_empty())
+        };
+        Ok(ColdWaveReadPlan {
+            blocks: blocks.to_vec(),
+            expected_tokens,
+            ram_hits,
+            #[cfg(unix)]
+            nvme_indices,
+            #[cfg(unix)]
+            nvme_plan,
+        })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn nvme_spill(&self) -> Option<&NvmeSpillFile> {
+        self.nvme_spill.as_ref()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn commit_cold_wave_stats(&mut self, stats: &[NvmeBatchReadStats]) {
+        if let Some(spill) = self.nvme_spill.as_mut() {
+            for &s in stats {
+                spill.record_read_stats(s);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn purge_failed_cold_wave(
         &mut self,
+        plan: &ColdWaveReadPlan,
+        bad_cids: Vec<ChunkId>,
+    ) {
+        if let (Some(spill), Some(nvme_plan)) = (self.nvme_spill.as_mut(), plan.nvme_plan.as_ref())
+        {
+            spill.purge_failed_batch(nvme_plan, bad_cids);
+        }
+    }
+
+    /// Packs a prepared cold wave (combining O(1) RAM hits and optional zero-copy NVMe coalesced
+    /// run slices) into `ping_pong[slot_idx]`, recycles the NVMe run buffers immediately, and
+    /// enqueues bulk slab-major H2D copies onto `copy_stream` with zero CPU sync on
+    /// `compute_stream`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage_prepared_cold_wave_async(
+        &self,
         ctx: &CudaContext,
         copy_stream: &DeviceStream,
         ping_pong: &mut PinnedPingPong,
@@ -4467,42 +4680,93 @@ impl DormantRecallStage {
         prev_compute_done: Option<&DeviceEvent>,
         planes: &[(&DeviceBuffer, usize)],
         device_capacity: usize,
-        blocks: &[(usize, ChunkId)],
+        plan: &ColdWaveReadPlan,
+        #[cfg(unix)] nvme_summary: Option<crate::family::session_park::CoalescedSlabReadSummary>,
     ) -> Result<(usize, usize, usize), EngError> {
-        if blocks.is_empty() {
+        if plan.blocks.is_empty() {
             return Ok((0, 0, 0));
         }
         let dev_layout = self.layout.with_capacity(device_capacity)?;
         Self::validate_planes_at(&dev_layout, planes)?;
         let bt = self.layout.block_tokens();
-        let entries = self.read_parked_payloads_readonly_batch(blocks)?;
+
+        #[cfg(unix)]
+        let mut nvme_slices: Vec<Option<(usize, &[u8])>> = vec![None; plan.blocks.len()];
+        #[cfg(unix)]
+        if let (Some(summary), Some(nvme_plan)) = (nvme_summary.as_ref(), plan.nvme_plan.as_ref()) {
+            let meta = nvme_plan.meta_by_req();
+            for run in &summary.runs {
+                for &(local_idx, off, len) in &run.items {
+                    let (req_idx, _block_idx, _cid, nvme_tokens, _digest) = meta[local_idx];
+                    let orig_i = plan.nvme_indices[req_idx];
+                    nvme_slices[orig_i] = Some((nvme_tokens, &run.buf[off..off + len]));
+                }
+            }
+        }
+
+        let mut slice_entries: Vec<(usize, &[u8])> = Vec::with_capacity(plan.blocks.len());
         let mut total_tokens = 0usize;
         let mut total_bytes = 0usize;
-        for (i, (&(block_idx, _), (valid_tokens, payload))) in
-            blocks.iter().zip(&entries).enumerate()
-        {
-            let valid_tokens = *valid_tokens;
-            if i + 1 < blocks.len() && valid_tokens != bt {
+        for (i, &(block_idx, _)) in plan.blocks.iter().enumerate() {
+            let valid_tokens = plan.expected_tokens[i];
+            let slice: &[u8] = if let Some(ram) = plan.ram_hits[i].as_ref() {
+                ram.kv_rows.as_slice()
+            } else {
+                #[cfg(unix)]
+                {
+                    let Some((nvme_tokens, bytes)) = nvme_slices[i] else {
+                        return Err(EngError::Checkpoint(format!(
+                            "dormant_stage: parked payload missing for cold wave block {block_idx}"
+                        )));
+                    };
+                    if nvme_tokens != valid_tokens {
+                        return Err(EngError::Checkpoint(format!(
+                            "dormant_stage: NVMe spill valid_tokens mismatch on cold wave block {block_idx}"
+                        )));
+                    }
+                    bytes
+                }
+                #[cfg(not(unix))]
+                {
+                    return Err(EngError::Checkpoint(format!(
+                        "dormant_stage: parked payload missing for cold wave block {block_idx}"
+                    )));
+                }
+            };
+            if i + 1 < plan.blocks.len() && valid_tokens != bt {
                 return Err(EngError::Checkpoint(format!(
                     "dormant_stage: non-final cold wave block {block_idx} has partial valid_tokens={valid_tokens} != {bt}"
                 )));
             }
             let expected_len = self.layout.block_payload_bytes(valid_tokens)?;
-            if payload.kv_rows.len() != expected_len {
+            if slice.len() != expected_len {
                 return Err(EngError::Checkpoint(format!(
                     "dormant_stage: cold wave block {block_idx} byte length {} != expected {expected_len}",
-                    payload.kv_rows.len()
+                    slice.len()
                 )));
             }
             total_tokens += valid_tokens;
             total_bytes += expected_len;
+            slice_entries.push((valid_tokens, slice));
         }
+
         ping_pong.wait_if_pending(slot_idx)?;
         let (pinned, copy_done_ev) = ping_pong.slot_pair_mut(slot_idx);
-        pinned.fill(total_bytes, |dst| {
-            let _ = Self::pack_slab_major_run(&dev_layout, &entries, dst)?;
+        let pack_res = pinned.fill(total_bytes, |dst| {
+            let _ = Self::pack_slab_major_run_slices(&dev_layout, &slice_entries, dst)?;
             Ok(())
-        })?;
+        });
+        // Recycle aligned NVMe run buffers immediately after packing into pinned memory.
+        drop(slice_entries);
+        #[cfg(unix)]
+        {
+            drop(nvme_slices);
+            if let (Some(summary), Some(spill)) = (nvme_summary, self.nvme_spill.as_ref()) {
+                spill.recycle_read_buffers(summary.runs);
+            }
+        }
+        pack_res?;
+
         if let Some(ev) = prev_compute_done {
             copy_stream.wait(ev)?;
         }
@@ -4522,7 +4786,7 @@ impl DormantRecallStage {
             return Err(err);
         }
         copy_stream.record(copy_done_ev)?;
-        Ok((entries.len(), total_bytes, total_tokens))
+        Ok((plan.blocks.len(), total_bytes, total_tokens))
     }
 
     /// Partitions cold blocks into host-RAM-resident zero-copy payloads (`ram_entries`, served
@@ -5981,6 +6245,114 @@ mod tests {
             drop(spill);
             assert_eq!(budget.snapshot().honeycomb_used_bytes, 0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nvme_spill_file_scoped_readonly_prefetch_parity_recycle_and_corrupt_purge() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spill_root = dir.path().join("spill-scoped");
+        let stride = 8192usize;
+        let budget = SharedDiskBudget::partition(16 << 20, None, false);
+        let mut spill = NvmeSpillFile::open_with_budget(
+            &spill_root,
+            99,
+            stride,
+            Some(8 * 1024 * 1024),
+            Some(Arc::clone(&budget)),
+            DirectIoRequest::DefaultOff,
+        )
+        .expect("open spill");
+
+        let mut expected: Vec<(usize, ChunkId, Vec<u8>)> = Vec::new();
+        for b in 0..16usize {
+            let cid = [b as u8; 32];
+            let payload: Vec<u8> = (0..stride)
+                .map(|j| ((b * 41 + j * 13) & 0xff) as u8)
+                .collect();
+            let digest: [u8; 32] = Sha256::digest(&payload).into();
+            spill
+                .write_block(b, cid, 128, &payload, &digest)
+                .expect("write block");
+            expected.push((b, cid, payload));
+        }
+
+        let wave0: Vec<(usize, ChunkId)> = (0..8).map(|b| (b, expected[b].1)).collect();
+        let wave1: Vec<(usize, ChunkId)> = (8..16).map(|b| (b, expected[b].1)).collect();
+
+        // Execute two waves concurrently via immutable `&NvmeSpillFile` inside `std::thread::scope`,
+        // matching the exact overlap pattern of `run_bounded_tiered_decode_attention`.
+        let mut stats = Vec::new();
+        let (plan0, plan1) = (
+            spill.prepare_blocks_batch(&wave0),
+            spill.prepare_blocks_batch(&wave1),
+        );
+        std::thread::scope(|scope| {
+            let spill_ref: &NvmeSpillFile = &spill;
+            let h0 = scope.spawn(|| spill_ref.execute_blocks_batch_readonly(&plan0));
+            let h1 = scope.spawn(|| spill_ref.execute_blocks_batch_readonly(&plan1));
+            for (wave_off, plan, handle) in [(0usize, &plan0, h0), (8usize, &plan1, h1)] {
+                let summary = handle
+                    .join()
+                    .expect("scoped reader joined")
+                    .expect("readonly wave succeeded");
+                stats.push(NvmeBatchReadStats::from_summary(&summary));
+                let meta = plan.meta_by_req();
+                let mut seen = 0usize;
+                for run in &summary.runs {
+                    for &(local_idx, off, len) in &run.items {
+                        let (req_idx, _, _, vt, _) = meta[local_idx];
+                        assert_eq!(vt, 128);
+                        assert_eq!(
+                            &run.buf[off..off + len],
+                            expected[wave_off + req_idx].2.as_slice()
+                        );
+                        seen += 1;
+                    }
+                }
+                assert_eq!(seen, 8);
+                spill_ref.recycle_read_buffers(summary.runs);
+            }
+        });
+        for s in stats {
+            spill.record_read_stats(s);
+        }
+        assert_eq!(spill.read_bytes(), (16 * stride) as u64);
+        assert_eq!(spill.read_requests(), 2);
+        assert!(
+            !spill
+                .read_recycle_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "recycled buffers must be returned to read_recycle_pool"
+        );
+
+        // Corrupt trailing block 15 and verify scoped readonly prefetch fails closed and purges
+        // cleanly when `purge_failed_batch` runs after the immutable borrow drops.
+        let used_before = budget.snapshot().honeycomb_used_bytes;
+        assert!(spill.corrupt_slot_for_test(15, expected[15].1));
+        let bad_plan = spill.prepare_blocks_batch(&wave1);
+        let err_pair = std::thread::scope(|scope| {
+            let spill_ref: &NvmeSpillFile = &spill;
+            match scope
+                .spawn(|| spill_ref.execute_blocks_batch_readonly(&bad_plan))
+                .join()
+                .expect("scoped reader joined")
+            {
+                Ok(_) => panic!("corrupt wave must fail closed"),
+                Err(pair) => pair,
+            }
+        });
+        assert!(matches!(err_pair.1, EngError::Checkpoint(_)));
+        spill.purge_failed_batch(&bad_plan, err_pair.0);
+        assert!(!spill.contains(15, expected[15].1));
+        assert!(spill.contains(8, expected[8].1) && spill.contains(14, expected[14].1));
+        assert!(budget.snapshot().honeycomb_used_bytes < used_before);
+        assert_eq!(
+            budget.active_readers_for_resource(&SharedDiskResource::HoneycombChunk(expected[15].1)),
+            0
+        );
     }
 
     #[cfg(unix)]
