@@ -1,5 +1,5 @@
 {
- "x-source-sha256": "ce699ea0140783a5fa35c2930ee14aaecff38f6a8e6fc4a0440d2c2af911ce0d",
+ "x-source-sha256": "6089b5b62f5b697dc044efac05b24957d17728925d56ebe3fab6de5512c91e99",
  "components": {
   "securitySchemes": {
    "apiKey": {
@@ -3114,7 +3114,7 @@
      "include_prompt_logprobs": {
       "type": "boolean",
       "default": false,
-      "description": "Report prompt-token log-probabilities. The first prompt token is always null because no row precedes it."
+      "description": "Report prompt-token log-probabilities. The first prompt token is always null because no row precedes it. Setting this to true also bypasses shared prefix restore."
      }
     }
    },
@@ -4941,7 +4941,7 @@
    "post": {
     "operationId": "scoreTokens",
     "summary": "Conditional token and sequence scoring (server extension)",
-    "description": "Server extension, not OpenAI compatibility. Scores a prompt and\ncontinuation with the raw model distribution. No temperature,\ntop_p, top_k, min_p, typical_p, penalty, grammar, or logit bias\nis applied: a request that sets one of those fields gets 400\nrather than a silently different distribution. The first prompt\ntoken has no preceding row and its prompt_logprobs entry is null.\nnll, mean_logprob, perplexity, and entropy cover the continuation\nonly; entropy is the full-vocabulary entropy, never the entropy of\nthe reported top-N set. The request uses the engine queue,\ncancellation, session, and usage accounting of a generation job.",
+    "description": "Server extension, not OpenAI compatibility. Scores a prompt and\ncontinuation with the raw model distribution. No temperature,\ntop_p, top_k, min_p, typical_p, penalty, grammar, or logit bias\nis applied: a request that sets one of those fields gets 400\nrather than a silently different distribution. The first prompt\ntoken has no preceding row and its prompt_logprobs entry is null.\nnll, mean_logprob, perplexity, and entropy cover the continuation\nonly; entropy is the full-vocabulary entropy, never the entropy of\nthe reported top-N set. The request uses the engine queue,\ncancellation, session, and usage accounting of a generation job.\nWhen include_prompt_logprobs is false, the route restores a matching\nsaved prompt prefix and saves a newly computed prefix through the\nengine's shared prefix store like generation; setting\ninclude_prompt_logprobs to true bypasses prefix restore so every\nprompt position is scored from fresh prefill. Reuse appears in the\nrequest log, not in the score body.",
     "requestBody": {
      "description": "The body may be at most 16 MiB. A larger body gets 400 bad_request.",
      "required": true,
