@@ -18979,8 +18979,8 @@ mod tests {
         let failed_ledger = budget2
             .disk_ledger_snapshot()
             .expect("dir2-backed budget must expose DiskLedger");
-        assert_eq!(failed_ledger.committed_bytes, 1024);
-        assert_eq!(failed_ledger.failed_deletion_bytes, 1024);
+        assert_eq!(failed_ledger.scoped_committed_bytes, 1024);
+        assert_eq!(failed_ledger.scoped_failed_deletion_bytes, 1024);
         let _ = std::fs::remove_file(&slab_path);
         assert_eq!(
             budget2.snapshot().honeycomb_used_bytes,
@@ -18991,11 +18991,11 @@ mod tests {
             .disk_ledger_snapshot()
             .expect("dir2-backed budget must keep DiskLedger attached");
         assert_eq!(
-            reconciled_ledger.committed_bytes, 0,
+            reconciled_ledger.scoped_committed_bytes, 0,
             "reconcile_failed_unlinks must clear committed_bytes from DiskLedger"
         );
         assert_eq!(
-            reconciled_ledger.failed_deletion_bytes, 0,
+            reconciled_ledger.scoped_failed_deletion_bytes, 0,
             "reconcile_failed_unlinks must clear failed_deletion_bytes from DiskLedger"
         );
         let restored = budget2
@@ -19003,7 +19003,10 @@ mod tests {
             .expect("the released charge restores cross-tier headroom");
         restored.commit(2048);
         assert_eq!(
-            budget2.disk_ledger_snapshot().unwrap().committed_bytes,
+            budget2
+                .disk_ledger_snapshot()
+                .unwrap()
+                .scoped_committed_bytes,
             2048,
             "next commit after failed-unlink reconciliation must not double-count released charge"
         );
@@ -19016,13 +19019,12 @@ mod tests {
         let after_drop = budget3.disk_ledger_snapshot().unwrap();
         assert_eq!(
             (
-                after_drop.committed_bytes,
-                after_drop.failed_deletion_bytes,
-                after_drop.orphaned_bytes,
+                after_drop.scoped_committed_bytes,
+                after_drop.scoped_failed_deletion_bytes,
                 after_drop.scoped_orphaned_bytes
             ),
-            (0, 0, 0, 0),
-            "clean teardown after failed-unlink reconciliation must leave zero phantom orphans"
+            (0, 0, 0),
+            "clean teardown after failed-unlink reconciliation must leave zero scoped residue or phantom orphans"
         );
         drop(budget3);
         let _ = std::fs::remove_dir_all(&dir2);

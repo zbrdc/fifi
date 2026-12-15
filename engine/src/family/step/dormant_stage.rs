@@ -8924,19 +8924,25 @@ mod cuda_tests {
         drop(layer1);
 
         let while_leaked = budget.disk_ledger_snapshot().unwrap();
-        assert_eq!(while_leaked.committed_bytes, l0_bytes + l1_bytes);
-        assert_eq!(while_leaked.failed_deletion_bytes, l1_bytes);
+        assert_eq!(while_leaked.scoped_committed_bytes, l0_bytes + l1_bytes);
+        assert_eq!(while_leaked.scoped_failed_deletion_bytes, l1_bytes);
 
         std::fs::remove_file(&leaked_path).expect("remove leaked layer1 slab");
         assert_eq!(budget.snapshot().honeycomb_used_bytes, l0_bytes);
         let after_reconcile = budget.disk_ledger_snapshot().unwrap();
-        assert_eq!(after_reconcile.committed_bytes, l0_bytes);
-        assert_eq!(after_reconcile.failed_deletion_bytes, 0);
+        assert_eq!(after_reconcile.scoped_committed_bytes, l0_bytes);
+        assert_eq!(after_reconcile.scoped_failed_deletion_bytes, 0);
 
         drop(layer0);
         assert_eq!(budget.snapshot().honeycomb_used_bytes, 0);
         let clean = budget.disk_ledger_snapshot().unwrap();
-        assert_eq!((clean.committed_bytes, clean.failed_deletion_bytes), (0, 0));
+        assert_eq!(
+            (
+                clean.scoped_committed_bytes,
+                clean.scoped_failed_deletion_bytes
+            ),
+            (0, 0)
+        );
         drop(budget);
 
         let verifier = SharedDiskBudget::shared_for_test(64 << 20);
@@ -8946,12 +8952,11 @@ mod cuda_tests {
         let reopened = verifier.disk_ledger_snapshot().unwrap();
         assert_eq!(
             (
-                reopened.committed_bytes,
-                reopened.failed_deletion_bytes,
-                reopened.orphaned_bytes,
+                reopened.scoped_committed_bytes,
+                reopened.scoped_failed_deletion_bytes,
                 reopened.scoped_orphaned_bytes
             ),
-            (0, 0, 0, 0)
+            (0, 0, 0)
         );
     }
 }

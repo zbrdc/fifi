@@ -93,6 +93,8 @@ pub(crate) struct DiskLedgerSnapshot {
     pub orphaned_reserved_bytes: u64,
     /// Live committed bytes matching this ledger's logical backing scope.
     pub scoped_committed_bytes: u64,
+    /// Live failed-deletion backing matching this ledger's logical backing scope.
+    pub scoped_failed_deletion_bytes: u64,
     /// Orphaned committed/retained/failed backing matching this ledger's logical backing scope.
     pub scoped_orphaned_bytes: u64,
     pub live_peers: u32,
@@ -493,6 +495,9 @@ impl DiskLedger {
                 snap.scoped_committed_bytes = snap
                     .scoped_committed_bytes
                     .saturating_add(record.committed_bytes);
+                snap.scoped_failed_deletion_bytes = snap
+                    .scoped_failed_deletion_bytes
+                    .saturating_add(record.failed_deletion_bytes);
             }
             snap.live_peers = snap.live_peers.saturating_add(1);
         }
@@ -743,6 +748,9 @@ impl DiskLedger {
             scoped_committed_bytes: local
                 .committed_bytes
                 .saturating_add(peers.scoped_committed_bytes),
+            scoped_failed_deletion_bytes: local
+                .failed_deletion_bytes
+                .saturating_add(peers.scoped_failed_deletion_bytes),
             scoped_orphaned_bytes: peers.scoped_orphaned_bytes,
             live_peers: peers.live_peers,
         })
