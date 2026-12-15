@@ -3852,7 +3852,7 @@ mod tests {
             .expect("staged import");
         assert_eq!(matched, 0);
         let roundtrip = cow
-            .export_snapshot(&stream, &state, fed)
+            .export_snapshot(&stream, &state, None, fed)
             .expect("export staged snapshot");
         assert_eq!(roundtrip.buffer(), payload.as_slice());
         // Re-import a shorter snapshot on the same handle and verify that the full-block staged
@@ -3880,12 +3880,12 @@ mod tests {
             .expect("shorter staged import");
         assert_eq!(shorter_matched, 0);
         let shorter_roundtrip = cow
-            .export_snapshot(&stream, &state, shorter_fed)
+            .export_snapshot(&stream, &state, None, shorter_fed)
             .expect("export shorter snapshot");
         assert_eq!(shorter_roundtrip.buffer(), shorter_payload.as_slice());
         let padded_fed = 3 * COW_KV_BLOCK_TOKENS;
         let padded = cow
-            .export_snapshot(&stream, &state, padded_fed)
+            .export_snapshot(&stream, &state, None, padded_fed)
             .expect("export padded snapshot");
         let layer_bytes = staged_layer_snapshot_bytes(padded_fed, 2, 256).expect("layer bytes");
         let layer_total = layer_bytes * 10;
