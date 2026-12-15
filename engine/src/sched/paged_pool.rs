@@ -2462,6 +2462,8 @@ mod tests {
 
         pool.release_all_non_null(&fork.child_blocks)
             .expect("release child");
-        pool.assert_no_leaks().expect("zero leaks");
+        assert_eq!(pool.in_use_blocks(), 0);
+        assert_eq!(pool.available_blocks(), pool.usable_blocks());
+        assert_eq!(pool.pending_unpins(), 0);
     }
 }
