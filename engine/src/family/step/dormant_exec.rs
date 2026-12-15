@@ -2729,7 +2729,8 @@ impl StepDormantExecutor {
         // Overlap Step 1a: if computing RAM-cold attention on the host, enqueue the tiny 16 KiB
         // query D2H on `stage_copy_stream` right after `attn_prep` (before GPU hot attention).
         if has_ram_partial && let Some(ha_cell) = &bounded.host_attn {
-            let mut ha = ha_cell.borrow_mut();
+            let mut ha_guard = ha_cell.borrow_mut();
+            let ha = &mut *ha_guard;
             if ha.q_pinned.pending_stream().is_some() {
                 ha.q_pinned.wait(&ha.q_done_ev)?;
             }
@@ -2784,14 +2785,10 @@ impl StepDormantExecutor {
         // upload only the 16.125 KiB partial slot to `part`.
         if has_ram_partial && let Some(ha_cell) = &bounded.host_attn {
             let t0 = Instant::now();
-            let mut ha = ha_cell.borrow_mut();
+            let mut ha_guard = ha_cell.borrow_mut();
+            let ha = &mut *ha_guard;
             ha.q_pinned.wait(&ha.q_done_ev)?;
-            {
-                let HostColdAttnState {
-                    q_pinned, q_host, ..
-                } = &mut *ha;
-                q_pinned.read_f32(0, q_host)?;
-            }
+            ha.q_pinned.read_f32(0, &mut ha.q_host)?;
             let ram_refs: Vec<Kv8ColdBlockRef<'_>> = ram_cold_entries
                 .iter()
                 .map(|(vt, payload)| Kv8ColdBlockRef {
@@ -2805,16 +2802,11 @@ impl StepDormantExecutor {
             if ha.part_pinned.pending_stream().is_some() {
                 ha.part_pinned.wait(&ha.part_done_ev)?;
             }
-            let HostColdAttnState {
-                part_pinned,
-                part_done_ev,
-                ..
-            } = &mut *ha;
             pass.push_host_partial(
                 &cpu_partial,
                 &bounded.stage_copy_stream,
-                part_pinned,
-                part_done_ev,
+                &mut ha.part_pinned,
+                &ha.part_done_ev,
             )?;
             let us = t0.elapsed().as_secs_f64() * 1e6;
             self.telemetry
