@@ -9,6 +9,7 @@ use crate::family::sampler::SamplingParams;
 use crate::family::speculate::exact_sample::{
     DraftProb, probs_from_logits, sample_target_row, verify_speculative_row,
 };
+use crate::kernels::cuda::device_gate::{device_present, record_device_test_passed};
 use crate::kernels::cuda::testkit::{self, Rng};
 use crate::kernels::cuda::{CudaContext, DeviceStream};
 
@@ -167,6 +168,10 @@ fn reference_rows(
 
 #[test]
 fn device_onehot_matches_host_reference_on_adversarial_logits() {
+    const NAME: &str = "device_onehot_matches_host_reference_on_adversarial_logits";
+    if !device_present(NAME) {
+        return;
+    }
     let mut rng = Rng::new(0x5eed_1234);
     let n = 97;
     let mut rows = Vec::with_capacity(5);
@@ -192,10 +197,15 @@ fn device_onehot_matches_host_reference_on_adversarial_logits() {
     let got = Rig::new().run(&rows, &drafts, n, 1.0 / 0.7, 0xdead_beef, 12_345);
     let want = reference_rows(&rows, &drafts, 1.0 / 0.7, 0xdead_beef, 12_345);
     assert_eq!(got, want);
+    record_device_test_passed(NAME);
 }
 
 #[test]
 fn device_onehot_matches_host_reference_on_random_logits() {
+    const NAME: &str = "device_onehot_matches_host_reference_on_random_logits";
+    if !device_present(NAME) {
+        return;
+    }
     let mut rng = Rng::new(0xfeed_9876);
     let n = 257;
     let rig = Rig::new();
@@ -215,10 +225,15 @@ fn device_onehot_matches_host_reference_on_random_logits() {
         let want = reference_rows(&rows, &drafts, inv_temp, 0x1234_5678, 99);
         assert_eq!(got, want, "m={m}");
     }
+    record_device_test_passed(NAME);
 }
 
 #[test]
 fn device_onehot_ignores_stride_padding() {
+    const NAME: &str = "device_onehot_ignores_stride_padding";
+    if !device_present(NAME) {
+        return;
+    }
     let mut rng = Rng::new(0xabcd_ef01);
     let n = 65;
     let ld = n + 13;
@@ -233,21 +248,32 @@ fn device_onehot_ignores_stride_padding() {
     let got = Rig::new().run(&rows, &drafts, ld, 1.0 / 1.1, 7, 1_000);
     let want = reference_rows(&rows, &drafts, 1.0 / 1.1, 7, 1_000);
     assert_eq!(got, want);
+    record_device_test_passed(NAME);
 }
 
 #[test]
 fn device_onehot_marks_a_non_finite_row_as_invalid() {
+    const NAME: &str = "device_onehot_marks_a_non_finite_row_as_invalid";
+    if !device_present(NAME) {
+        return;
+    }
     let mut row = vec![0.0f32; 33];
     row[5] = f32::NAN;
     let got = Rig::new().run(&[row], &[], 33, 1.0, 3, 4);
     assert_eq!(got, vec![(-1, -1)]);
+    record_device_test_passed(NAME);
 }
 
 #[test]
 fn device_onehot_marks_an_out_of_range_draft_as_invalid() {
+    const NAME: &str = "device_onehot_marks_an_out_of_range_draft_as_invalid";
+    if !device_present(NAME) {
+        return;
+    }
     let row = vec![0.0f32; 17];
     let got = Rig::new().run(&[row.clone(), row], &[17], 17, 1.0, 3, 4);
     assert_eq!(got[0], (-1, -1));
+    record_device_test_passed(NAME);
 }
 
 fn host_bench(
@@ -284,6 +310,10 @@ fn host_bench(
 #[test]
 #[ignore = "microbenchmark; run explicitly with --ignored --nocapture"]
 fn onehot_microbenchmark() {
+    const NAME: &str = "onehot_microbenchmark";
+    if !device_present(NAME) {
+        return;
+    }
     let n = 248_320;
     let m = 8usize;
     let mut rng = Rng::new(0xbec0_0101);
@@ -310,4 +340,5 @@ fn onehot_microbenchmark() {
         m * n * 4
     );
     assert!(device_us.is_finite() && host_us.is_finite());
+    record_device_test_passed(NAME);
 }
