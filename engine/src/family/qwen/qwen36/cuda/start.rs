@@ -657,7 +657,7 @@ pub(super) fn check_tiered_start(settings: &Q36Settings) -> Result<(), EngError>
 /// the Tiled layout is a typed refusal here (the plan refuses it again, `check_layout_rows`).
 pub(super) fn kv_mode_of(kv: KvDtype, layout: WeightLayout) -> Result<KvMode, EngError> {
     match (kv, layout) {
-        (KvDtype::F32, _) => Ok(KvMode::Fp16),
+        (KvDtype::F32, _) | (KvDtype::F16, _) => Ok(KvMode::Fp16),
         (KvDtype::Q8, WeightLayout::Native) => Ok(KvMode::Int8G32),
         (KvDtype::Q8, WeightLayout::Tiled) => Err(EngError::BadRequest(
             "engine config: kv_dtype q8 builds the Int8G32 KV mode, which takes the native \
@@ -1110,12 +1110,18 @@ pub(crate) fn start_shared_step(
     )?;
     let mut served = settings.clone();
     served.context_limit = admitted;
-    // The compact form is never planned here. The authoritative decision is the post-placement
-    // resolution inside the card step this route starts; planning stays at the reference form so
-    // the reservation is an upper bound, and reconciliation shrinks it to what the step actually
-    // backed. An explicit operator form is resolved there too, where it can be checked against
-    // this checkpoint and device rather than assumed.
-    served.kv = KvDtype::Bf16;
+    // Report the cache the started LoopStep actually resolved, in the shared vocabulary
+    // (`KvFormat` pair + attached transform), not a settings-level approximation. The physical
+    // LoopStep planes are `Int8G32` or `F16`; `KvDtype::Bf16` named the MLX form.
+    let Some((pair, transform)) = engine.handle().kv_identity() else {
+        return Err(EngError::Checkpoint(
+            "q36 cuda: the started LoopStep published no KV identity".into(),
+        ));
+    };
+    let (kv, kv_format, _) = crate::family::qwen::qwen36::settings::served_kv_identity(&pair);
+    served.kv = kv;
+    served.kv_format = Some(kv_format);
+    served.kv_transform = Some(transform.tag());
     Ok((engine, bundle, served))
 }
 
@@ -2020,7 +2026,7 @@ fn card_fit(
     let (free, fit) = (choice.free, choice.fit);
     let form = match fit.form {
         KvDtype::Q8 => "int8",
-        KvDtype::F32 | KvDtype::Bf16 => "fp16",
+        KvDtype::F32 | KvDtype::F16 | KvDtype::Bf16 => "fp16",
     };
     if !settings.context_auto && fit.context < settings.context_limit {
         eprintln!(

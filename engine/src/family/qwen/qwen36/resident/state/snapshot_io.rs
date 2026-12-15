@@ -180,6 +180,7 @@ fn kv_parts(weights: &ResidentWeights) -> Result<Vec<(u32, Dtype)>, EngError> {
             ];
             side.into_iter().chain(side).collect()
         }
+        KvDtype::F16 => return Err(crate::family::qwen::qwen36::settings::mlx_f16_refused()),
     })
 }
 
@@ -797,6 +798,11 @@ impl LoadShape {
                                     biases: next()?,
                                 },
                             },
+                            KvDtype::F16 => {
+                                return Err(
+                                    crate::family::qwen::qwen36::settings::mlx_f16_refused(),
+                                );
+                            }
                         };
                         cache.buffers = Some(buffers);
                         cache.len = positions;
@@ -955,6 +961,11 @@ impl LoadShape {
                                     biases: next()?,
                                 },
                             },
+                            KvDtype::F16 => {
+                                return Err(
+                                    crate::family::qwen::qwen36::settings::mlx_f16_refused(),
+                                );
+                            }
                         };
                         cache.buffers = Some(buffers);
                         cache.len = positions;

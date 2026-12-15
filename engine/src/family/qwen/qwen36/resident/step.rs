@@ -366,6 +366,9 @@ pub(super) fn check_state_dtypes(layers: &[LayerState], act: Dtype) -> Result<()
                         check_dtype("key-value scales", tensor, act)?;
                     }
                 }
+                (KvDtype::F16, _) => {
+                    return Err(crate::family::qwen::qwen36::settings::mlx_f16_refused());
+                }
                 (_, None) => {}
                 _ => {
                     return Err(EngError::BadRequest(

@@ -536,6 +536,14 @@ pub(crate) fn resolve_step_kv_plane_pair(
         }
         if pair.k == layout::KV_INT8_G32 && pair.v == layout::KV_INT8_G32 {
             if !q8_kv_geometry_ok(heads, kv_heads, head_dim) {
+                // An explicit compact form the step kernels cannot run is refused and said so,
+                // rather than silently becoming F16 where no caller can see why.
+                crate::family::hardware_capability::record_refusal(
+                    "step.kv_precision",
+                    &format!(
+                        "Int8G32 needs (head_dim=256, G in {{4,8}}) or (head_dim=128, G in {{8,16}}); this model is ({heads}/{kv_heads}/{head_dim})"
+                    ),
+                );
                 return Ok(KvPlanePair::uniform(KvFormat::F16, KvTransformMeta::NONE));
             }
             return Ok(pair);
@@ -564,32 +572,12 @@ pub(crate) fn step_kv_plane_pair_with_default(
     head_dim: usize,
     default_q8_on: bool,
 ) -> Result<crate::family::kv_format::KvPlanePair, crate::EngError> {
-    let raw = std::env::var("FIFI_STEP_KV_FORMAT").ok();
+    let raw = crate::env_switch::read_env_opt(
+        "FIFI_STEP_KV_FORMAT",
+        std::env::var("FIFI_STEP_KV_FORMAT"),
+    )
+    .map_err(crate::EngError::BadRequest)?;
     resolve_step_kv_plane_pair(heads, kv_heads, head_dim, raw.as_deref(), default_q8_on)
-}
-
-/// Resolves whether `Int8G32` KV caches are enabled given an optional env override and a
-/// model-specific `default_on` policy, subject to [`q8_kv_geometry_ok`].
-pub(crate) fn resolve_step_q8_kv(
-    heads: usize,
-    kv_heads: usize,
-    head_dim: usize,
-    env_override: Option<bool>,
-    default_on: bool,
-) -> bool {
-    let wanted = env_override.unwrap_or(default_on);
-    if wanted && !q8_kv_geometry_ok(heads, kv_heads, head_dim) {
-        // An explicit compact form the step kernels cannot run is refused and said so, rather
-        // than silently becoming F16 where no caller can see why.
-        crate::family::hardware_capability::record_refusal(
-            "step.kv_precision",
-            &format!(
-                "Int8G32 needs (head_dim=256, G in {{4,8}}) or (head_dim=128, G in {{8,16}}); this model is ({heads}/{kv_heads}/{head_dim})"
-            ),
-        );
-        return false;
-    }
-    wanted
 }
 
 /// Whether the operator explicitly authorized the experimental KV path: a compact form that runs
@@ -607,19 +595,62 @@ pub(crate) fn step_kv_experimental_opt_in() -> bool {
 }
 
 /// Resolves `Int8G32` KV cache activation on compatible attention layers (`(D=256, group in {4, 8})`
-/// or `(D=128, group in {8, 16})`) using `FIFI_STEP_KV_FORMAT` when explicitly set, otherwise `default_on`.
+/// or `(D=128, group in {8, 16})`) through the one authoritative [`KvPlanePair`] reader.
+///
+/// This reader deliberately does not parse the environment itself. The typed resolver
+/// refuses an unrecognized non-empty `FIFI_STEP_KV_FORMAT` value instead of treating it as
+/// unset, and the predicate is derived from the resolved physical pair. Callers propagate
+/// the refusal.
 pub(crate) fn step_q8_kv_enabled_with_default(
     heads: usize,
     kv_heads: usize,
     head_dim: usize,
     default_on: bool,
-) -> bool {
-    let raw = std::env::var("FIFI_STEP_KV_FORMAT").ok();
-    resolve_step_q8_kv(
-        heads,
-        kv_heads,
-        head_dim,
-        parse_step_kv_format_override(raw.as_deref()),
-        default_on,
-    )
+) -> Result<bool, crate::EngError> {
+    let pair = step_kv_plane_pair_with_default(heads, kv_heads, head_dim, default_on)?;
+    Ok(pair.k == layout::KV_INT8_G32 && pair.v == layout::KV_INT8_G32)
+}
+
+#[cfg(test)]
+mod step_kv_format_tests {
+    use super::parse_step_kv_plane_pair;
+    use crate::family::kv_format::KvFormat;
+
+    fn format(raw: Option<&str>) -> KvFormat {
+        parse_step_kv_plane_pair(raw).unwrap().unwrap().k
+    }
+
+    #[test]
+    fn unset_is_the_qualified_default_not_an_override() {
+        assert!(parse_step_kv_plane_pair(None).unwrap().is_none());
+        assert!(parse_step_kv_plane_pair(Some("")).unwrap().is_none());
+    }
+
+    #[test]
+    fn legacy_int8_words_stay_supported() {
+        for word in ["q8", "INT8", "1", "on", "true", " q8 "] {
+            assert_eq!(format(Some(word)), super::layout::KV_INT8_G32, "{word:?}");
+        }
+    }
+
+    #[test]
+    fn legacy_f16_words_stay_supported() {
+        for word in ["f16", "FP16", "0", "off", "false"] {
+            assert_eq!(format(Some(word)), KvFormat::F16, "{word:?}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_word_is_refused_not_treated_as_unset() {
+        for word in ["bogus", "maybe", "8", "q8!", "yes"] {
+            assert!(parse_step_kv_plane_pair(Some(word)).is_err(), "{word:?}");
+        }
+    }
+
+    #[test]
+    fn bf16_parses_but_is_refused_by_the_loopstep_resolver() {
+        let pair = parse_step_kv_plane_pair(Some("bf16")).unwrap().unwrap();
+        assert_eq!(pair.k, KvFormat::Bf16);
+        assert!(super::resolve_step_kv_plane_pair(16, 2, 256, Some("bf16"), true).is_err());
+    }
 }

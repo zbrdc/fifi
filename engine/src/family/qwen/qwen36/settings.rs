@@ -732,6 +732,8 @@ pub(crate) fn scale_pairing_error(
 pub(crate) enum KvDtype {
     /// The F32 capacity buffers, the control.
     F32,
+    /// The 2-byte F16 LoopStep planes (the CUDA `KvFormat::F16` physical form; no scales).
+    F16,
     /// The BF16 capacity buffers: the F32 path's shapes at half storage (KVH 2 x D 256 over
     /// the 10 full-attention layers = ~20 KiB per position vs 40 for F32), appended with a
     /// cast and read natively behind the adapter's existing `allow_bf16` - the same KV form
@@ -742,9 +744,24 @@ pub(crate) enum KvDtype {
     Q8,
 }
 
+/// The served identity of a resolved LoopStep pair. The CUDA LoopStep never
+/// resolves BF16; the non-int8 arm is the 2-byte F16 plane, while any lossy pair is
+/// reported as `Q8` at the settings level with the exact pair tag and transform alongside.
+pub(crate) fn served_kv_identity(
+    pair: &crate::family::kv_format::KvPlanePair,
+) -> (KvDtype, String, String) {
+    let kv = if pair.is_lossy() {
+        KvDtype::Q8
+    } else {
+        KvDtype::F16
+    };
+    (kv, pair.spec_tag().to_owned(), pair.transform.tag())
+}
+
 pub(crate) fn kv_dtype_name(kv: KvDtype) -> &'static str {
     match kv {
         KvDtype::F32 => "f32",
+        KvDtype::F16 => "f16",
         KvDtype::Bf16 => "bf16",
         KvDtype::Q8 => "q8",
     }
@@ -757,6 +774,7 @@ impl KvDtype {
     pub(crate) fn format(self, act: Activation) -> crate::family::kv_format::KvFormat {
         match self {
             Self::F32 => crate::family::kv_format::KvFormat::F32,
+            Self::F16 => crate::family::kv_format::KvFormat::F16,
             Self::Bf16 => crate::family::kv_format::KvFormat::Bf16,
             Self::Q8 => crate::family::kv_format::KvFormat::Affine8 {
                 group: Q8_GROUP,
@@ -769,7 +787,8 @@ impl KvDtype {
 }
 
 /// Parses the `kv_dtype` member: `f32`, `bf16`, or `q8`. Any other text is refused in the style
-/// of the numeric members.
+/// of the numeric members. `f16`/`fp16` stays out of the operator vocabulary: `KvDtype::F16` only
+/// records the CUDA LoopStep F16 plane in the served identity.
 pub(crate) fn parse_kv_dtype(text: &str) -> Result<KvDtype, EngError> {
     match text {
         "f32" => Ok(KvDtype::F32),
@@ -781,11 +800,18 @@ pub(crate) fn parse_kv_dtype(text: &str) -> Result<KvDtype, EngError> {
     }
 }
 
+/// The MLX arm has no F16 KV cache form. `KvDtype::F16` is only the served identity marker for
+/// the CUDA LoopStep F16 plane, never an operator or MLX cache choice.
+pub(crate) fn mlx_f16_refused() -> EngError {
+    bad("kv_dtype f16 names a CUDA LoopStep plane; the MLX arm has no F16 KV cache form".into())
+}
+
 /// The cache form of `text`, the raw member value. `None` is the default of the arm: the 8-bit
 /// cache on the MLX arm, where it passed its quality gate, and the F32 cache on the CUDA arm until
 /// it passes there. An explicit `q8` is valid on both arms.
 pub(crate) fn kv_dtype_of(text: Option<&str>, backend: Backend) -> Result<KvDtype, EngError> {
     match (text, backend) {
+        (Some("f16" | "fp16"), Backend::Mlx) => Err(mlx_f16_refused()),
         (Some(text), _) => parse_kv_dtype(text),
         (None, Backend::Mlx) => Ok(KvDtype::Q8),
         (None, Backend::Cuda) => Ok(KvDtype::F32),
@@ -832,6 +858,13 @@ pub(crate) struct Q36Settings {
     pub(crate) activation: Activation,
     /// The form of the attention KV cache. The default is `f32`, the control.
     pub(crate) kv: KvDtype,
+    /// The authoritative LoopStep [`KvFormat`] pair tag the engine actually resolved
+    /// (`"int8_g32"`, `"f16"`, ...), recorded for served telemetry. `None` on the MLX arm
+    /// and before a CUDA start resolves it.
+    pub(crate) kv_format: Option<String>,
+    /// The authoritative KV transform tag (`"none"`, `"q8_dh256"`, ...), recorded for served
+    /// telemetry. `None` on the MLX arm and before a CUDA start resolves it.
+    pub(crate) kv_transform: Option<String>,
     /// A CUDA GGUF start whose config names no `kv_dtype`: the start picks the form from the free
     /// card after the weights (see `admission_sketch::choose_cuda_fit`); `kv` is the fallback
     /// when the card cannot be read.
@@ -1610,6 +1643,8 @@ impl Q36Settings {
             prefill_reserve,
             activation,
             kv,
+            kv_format: None,
+            kv_transform: None,
             kv_auto,
             context_auto,
             kv_offload_host_bytes,
@@ -1786,7 +1821,7 @@ pub(crate) fn cuda_kv_per_position(
 ) -> Result<u64, EngError> {
     match kv {
         KvDtype::Q8 => cache_growth_per_position(spec, KvDtype::Q8, Activation::Bf16),
-        KvDtype::F32 | KvDtype::Bf16 => {
+        KvDtype::F32 | KvDtype::F16 | KvDtype::Bf16 => {
             cache_growth_per_position(spec, KvDtype::F32, Activation::Bf16).map(|bytes| bytes / 2)
         }
     }
@@ -2806,6 +2841,8 @@ mod tests {
                 prefill_reserve: 0,
                 activation: super::Activation::Bf16,
                 kv: super::KvDtype::Q8,
+                kv_format: None,
+                kv_transform: None,
                 kv_auto: false,
                 context_auto: false,
                 kv_offload_host_bytes: None,
@@ -3565,7 +3602,8 @@ mod tests {
     /// `kv_dtype` parses `f32` and `q8`, reads from JSON, and refuses any other text in the style
     /// of its neighbors. The default is `q8` on the MLX arm (where the 8-bit cache passed its
     /// quality gate; the F32 control stays one member away) and `f32` on the CUDA arm (the default
-    /// flips to q8 only after the 8-bit cache passes the gate there).
+    /// flips to q8 only after the 8-bit cache passes the gate there). `f16`/`fp16` stays out of
+    /// the operator vocabulary; `KvDtype::F16` is only the served CUDA identity.
     #[test]
     fn kv_dtype_parses_f32_and_q8_and_the_default_is_q8_on_mlx_and_f32_on_cuda() {
         for (text, want) in [("f32", super::KvDtype::F32), ("q8", super::KvDtype::Q8)] {
@@ -3603,6 +3641,7 @@ mod tests {
             "parsing does not decide availability; the CUDA start maps q8 onto Int8G32"
         );
         assert_eq!(kv_dtype_name(super::KvDtype::F32), "f32");
+        assert_eq!(kv_dtype_name(super::KvDtype::F16), "f16");
         assert_eq!(kv_dtype_name(super::KvDtype::Q8), "q8");
         assert_eq!(parse_kv_dtype("f32").unwrap(), super::KvDtype::F32);
         let json = r#"{"kv_dtype": "q8"}"#;
@@ -3611,16 +3650,61 @@ mod tests {
     }
 
     #[test]
+    fn served_kv_identity_reports_the_resolved_pair_not_bf16() {
+        use crate::family::kv_format::{KvFormat, KvPlanePair, KvTransformMeta};
+
+        let f16 = KvPlanePair::uniform(KvFormat::F16, KvTransformMeta::NONE);
+        assert_eq!(
+            super::served_kv_identity(&f16),
+            (super::KvDtype::F16, "f16".to_owned(), "none".to_owned()),
+            "the CUDA non-int8 arm is F16, never the MLX BF16 form"
+        );
+        let q8 = KvPlanePair::uniform(
+            crate::family::step::layout::KV_INT8_G32,
+            KvTransformMeta::NONE,
+        );
+        assert_eq!(
+            super::served_kv_identity(&q8),
+            (super::KvDtype::Q8, "int8_g32".to_owned(), "none".to_owned())
+        );
+        let hadamard = KvPlanePair::uniform(
+            crate::family::step::layout::KV_INT8_G32,
+            KvTransformMeta::FWHT_Q8_D256,
+        );
+        let (_, format, transform) = super::served_kv_identity(&hadamard);
+        assert_eq!(format, "int8_g32");
+        assert!(
+            transform.starts_with("fwht256"),
+            "the transform is reported: {transform}"
+        );
+    }
+
+    #[test]
     fn a_bad_kv_dtype_is_refused_with_the_member_style() {
-        for text in ["f16", "Q8", "int8", ""] {
+        for text in ["f16", "fp16", "Q8", "int8", ""] {
+            let options = Q36Options {
+                kv_dtype: Some(text.to_string()),
+                ..with_limit()
+            };
+            assert_eq!(
+                message(settings_for(
+                    Some(&options),
+                    &Q36Env::default(),
+                    Backend::Cuda
+                )),
+                format!("engine config: kv_dtype must be f32, bf16, or q8, got {text:?}"),
+                "the CUDA text {text:?} stays out of the vocabulary"
+            );
+        }
+        for text in ["f16", "fp16"] {
             let options = Q36Options {
                 kv_dtype: Some(text.to_string()),
                 ..with_limit()
             };
             assert_eq!(
                 message(settings(Some(&options), &Q36Env::default())),
-                format!("engine config: kv_dtype must be f32, bf16, or q8, got {text:?}"),
-                "the text {text:?}"
+                "engine config: kv_dtype f16 names a CUDA LoopStep plane; the MLX arm has no F16 KV cache form",
+                "the MLX arm refuses {text:?} by name"
             );
         }
     }

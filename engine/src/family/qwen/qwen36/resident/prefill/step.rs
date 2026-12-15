@@ -638,6 +638,9 @@ fn run(
                         }
                     }
                 }
+                KvDtype::F16 => {
+                    return Err(crate::family::qwen::qwen36::settings::mlx_f16_refused());
+                }
             },
         }
     }

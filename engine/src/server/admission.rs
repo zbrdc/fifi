@@ -1845,7 +1845,8 @@ fn sensenova_cuda_from_loop(
     // automatic default is F16 and only an explicit operator form reserves Int8G32.
     let default_q8 = false;
     let q8_kv =
-        step_q8_kv_enabled_with_default(shape.heads_q, shape.heads_kv, shape.head_dim, default_q8);
+        step_q8_kv_enabled_with_default(shape.heads_q, shape.heads_kv, shape.head_dim, default_q8)
+            .map_err(|e| map_eng_err(engine, e))?;
     let ctx =
         u64::from(engine.context_limit.unwrap_or(INITIAL_CELLS as u32)).min(shape.context as u64);
     let (kv_bytes, recurrent_bytes) = sensenova_cuda_kv_and_recurrent(shape, plan, ctx, q8_kv)

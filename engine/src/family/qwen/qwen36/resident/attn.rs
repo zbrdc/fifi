@@ -525,6 +525,9 @@ pub(super) fn append(
         }
         // The Q8 form: quantize the activation-dtype rows once, then three `kv_append` calls per
         // side.
+        (KvDtype::F16, _) => {
+            return Err(crate::family::qwen::qwen36::settings::mlx_f16_refused());
+        }
         (KvDtype::Q8, buffers) => {
             let mut quantize = |x: &ExecutionTensor| -> Result<Q8Tensor, EngError> {
                 let (codes, scales, biases) = ctx.kernels.quantize_rows(x, Q8_GROUP, Q8_BITS)?;
@@ -770,6 +773,9 @@ fn step_tail_to_att(
             cast_to(ctx, v_new, Dtype::Bf16)?,
         ),
         KvDtype::Q8 => (k_new.share(), v_new.share()),
+        KvDtype::F16 => {
+            return Err(crate::family::qwen::qwen36::settings::mlx_f16_refused());
+        }
     };
     // 5. Append into the capacity buffers (a growth builds the larger buffers first).
     let cache = append(ctx, kv_heads, width, cache, 1, &k_new, &v_new)?;

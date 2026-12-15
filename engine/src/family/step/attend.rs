@@ -1118,9 +1118,9 @@ impl<D: Device> Clone for Q8Attend<'_, D> {
 
 impl<D: Device> Copy for Q8Attend<'_, D> {}
 
+pub(crate) use super::q8_kv_geometry_ok;
 #[cfg(test)]
-use super::{parse_step_kv_format_override, resolve_step_q8_kv};
-pub(crate) use super::{q8_kv_geometry_ok, step_q8_kv_enabled_with_default};
+use super::{parse_step_kv_format_override, resolve_step_kv_plane_pair};
 
 /// Geometry gate for fused `FWHT_Q8_D256` KV transform on shared `LoopStep`: group 4 or 8 at
 /// `head_dim = 256`.
@@ -1714,16 +1714,36 @@ mod tests {
         assert_eq!(parse_step_kv_format_override(Some("bogus")), None);
 
         // Qualified Qwen3.6 default-on is active when unset, reversible via explicit f16.
-        assert!(resolve_step_q8_kv(16, 2, 256, None, true));
-        assert!(!resolve_step_q8_kv(16, 2, 256, Some(false), true));
-        // Unqualified families (both 8:1 and newly supported 4:1) stay F16 by default unless opted in.
-        assert!(!resolve_step_q8_kv(16, 2, 256, None, false));
-        assert!(resolve_step_q8_kv(16, 2, 256, Some(true), false));
-        assert!(!resolve_step_q8_kv(16, 4, 256, None, false));
-        assert!(resolve_step_q8_kv(16, 4, 256, Some(true), false));
+        let q8 = resolve_step_kv_plane_pair(16, 2, 256, None, true).unwrap();
+        assert_eq!(q8.k, crate::family::step::layout::KV_INT8_G32);
+        let f16 = resolve_step_kv_plane_pair(16, 2, 256, Some("f16"), true).unwrap();
+        assert_eq!(f16.k, crate::family::kv_format::KvFormat::F16);
+        // Unqualified families stay F16 by default unless explicitly opted in.
+        assert_eq!(
+            resolve_step_kv_plane_pair(16, 2, 256, None, false)
+                .unwrap()
+                .k,
+            crate::family::kv_format::KvFormat::F16
+        );
+        assert_eq!(
+            resolve_step_kv_plane_pair(16, 4, 256, Some("q8"), false)
+                .unwrap()
+                .k,
+            crate::family::step::layout::KV_INT8_G32
+        );
         // Incompatible geometry stays F16 regardless of default or override.
-        assert!(!resolve_step_q8_kv(16, 8, 256, Some(true), true));
-        assert!(!resolve_step_q8_kv(16, 2, 64, None, true));
+        assert_eq!(
+            resolve_step_kv_plane_pair(16, 8, 256, Some("q8"), true)
+                .unwrap()
+                .k,
+            crate::family::kv_format::KvFormat::F16
+        );
+        assert_eq!(
+            resolve_step_kv_plane_pair(16, 2, 64, None, true).unwrap().k,
+            crate::family::kv_format::KvFormat::F16
+        );
+        // An unrecognized non-empty value is refused by the one typed reader.
+        assert!(resolve_step_kv_plane_pair(16, 2, 256, Some("bogus"), true).is_err());
     }
 
     #[cfg(feature = "native-cuda")]

@@ -783,6 +783,9 @@ impl<'c> ResidentDecoder<'c> {
                 KvDtype::F32 => Dtype::F32,
                 KvDtype::Bf16 => Dtype::Bf16,
                 KvDtype::Q8 => act,
+                KvDtype::F16 => {
+                    return Err(crate::family::qwen::qwen36::settings::mlx_f16_refused());
+                }
             };
             let att = if got.q.dtype() == att_dtype {
                 got.q.share()

@@ -497,6 +497,13 @@ pub(crate) struct KvAccounting {
     pub(crate) backed_bytes: u64,
 }
 
+/// The KV representation a step resolved: the authoritative plane pair and the transform attached
+/// to it. Reported by the start; it selects nothing.
+pub(crate) type ResolvedKv = (
+    crate::family::kv_format::KvPlanePair,
+    crate::family::kv_format::KvTransformMeta,
+);
+
 impl<'a> LoopStep<'a> {
     /// The step's `Int8G32` answer: conservative while no device has been selected, and resolved
     /// through the shared precision policy once one has. An explicit `FIFI_STEP_KV_FORMAT` keeps
@@ -848,6 +855,18 @@ impl<'a> LoopStep<'a> {
 
     pub(crate) fn kv_transform_label(&self) -> String {
         self.kv_transform.tag()
+    }
+
+    /// The KV representation this step runs, as the ready line reports it: the plane pair its
+    /// plan spec carries (or the pair its `q8_kv` flag names when the spec carries none) and the
+    /// transform attached to it. Reporting only; it selects nothing.
+    pub(crate) fn resolved_kv_identity(&self) -> ResolvedKv {
+        let pair = self.spec.kv_pair.unwrap_or(if self.q8_kv {
+            crate::family::kv_format::KvPlanePair::INT8_G32
+        } else {
+            crate::family::kv_format::KvPlanePair::F16
+        });
+        (pair, self.kv_transform)
     }
 
     pub(crate) fn flint_kv_bytes_per_cell_for(
@@ -2038,16 +2057,20 @@ impl<'a> LoopStep<'a> {
     pub(crate) fn fallback_reasons(&self) -> Vec<(&'static str, &'static str, &'static str)> {
         let mut out = Vec::new();
         if !self.q8_kv {
-            let raw = std::env::var("FIFI_STEP_KV_FORMAT").ok();
-            let reason = if !attend::q8_kv_geometry_ok(
+            let env = crate::env_switch::read_env_opt(
+                "FIFI_STEP_KV_FORMAT",
+                std::env::var("FIFI_STEP_KV_FORMAT"),
+            );
+            let explicit = matches!(env, Ok(Some(_)));
+            let reason = if env.is_err() || self.spec.resolved_kv_pair().is_err() {
+                "invalid_override"
+            } else if !attend::q8_kv_geometry_ok(
                 self.shape.heads_q,
                 self.shape.heads_kv,
                 self.shape.head_dim,
             ) {
                 "unsupported_geometry"
-            } else if crate::family::step::parse_step_kv_format_override(raw.as_deref())
-                == Some(false)
-            {
+            } else if explicit {
                 "operator_override"
             } else {
                 "missing_qualification"

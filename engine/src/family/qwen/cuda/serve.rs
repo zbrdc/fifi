@@ -356,7 +356,7 @@ pub(crate) fn start_with_sessions(
     let pooled_seqs = max_seqs.filter(|_| pools_sessions(max_seqs, dflash2.is_some()));
     let piece = geometry.piece_rows;
     if let Some(seqs) = pooled_seqs {
-        return spawn_planned_engine(piece, ready_note, "the card", move |_, announce| {
+        return spawn_planned_engine(piece, ready_note, "the card", move |stages, announce| {
             let began = Instant::now();
             crate::family::mem::alloc_sampler::phase("load");
             let (ctx, gguf, model, step, dense_blocks) = load_card_step(
@@ -375,6 +375,8 @@ pub(crate) fn start_with_sessions(
             let rows = step.cache_rows();
             let funded = step.funded_sessions().unwrap_or(seqs);
             let (kv_fmt, kv_tx) = (step.kv_format_label(), step.kv_transform_label());
+            let (kv_pair, kv_tx_id) = step.resolved_kv_identity();
+            stages.publish_kv_identity(kv_pair, kv_tx_id);
             let gqa_group = model.shape.heads_q / model.shape.heads_kv.max(1);
             let head_dim = model.shape.head_dim;
             let t_card = Instant::now();
@@ -442,7 +444,7 @@ pub(crate) fn start_with_sessions(
             Ok((pooled, session))
         });
     }
-    spawn_planned_engine(piece, ready_note, "the card", move |_, announce| {
+    spawn_planned_engine(piece, ready_note, "the card", move |stages, announce| {
         let began = Instant::now();
         crate::family::mem::alloc_sampler::phase("load");
         let (ctx, gguf, model, mut step, dense_blocks) = load_card_step(
@@ -458,6 +460,8 @@ pub(crate) fn start_with_sessions(
         )?;
         let rows = step.cache_rows();
         let (kv_fmt, kv_tx) = (step.kv_format_label(), step.kv_transform_label());
+        let (kv_pair, kv_tx_id) = step.resolved_kv_identity();
+        stages.publish_kv_identity(kv_pair, kv_tx_id);
         let gqa_group = model.shape.heads_q / model.shape.heads_kv.max(1);
         let head_dim = model.shape.head_dim;
         if disk.is_some() {
@@ -576,7 +580,7 @@ pub(crate) fn start_flint(
     let vocab = flint.vocab;
     let hidden = flint.hidden;
 
-    spawn_planned_engine(piece, ready_note, "the card", move |_, announce| {
+    spawn_planned_engine(piece, ready_note, "the card", move |stages, announce| {
         let began = Instant::now();
         let ctx = Rc::new(CudaContext::with_admission(&served_admission())?);
         let gguf = Arc::new(GgufWeights::open_any_type(&file, limits, None)?);
@@ -652,6 +656,8 @@ pub(crate) fn start_flint(
         let numeric_path = step.numeric_path();
         let rows = step.cache_rows();
         let kv_fmt = step.kv_format_label();
+        let (kv_pair, kv_tx_id) = step.resolved_kv_identity();
+        stages.publish_kv_identity(kv_pair, kv_tx_id);
         let gqa_group = flint.heads_q / flint.heads_kv.max(1);
         let head_dim = flint.head_dim;
         let device = CardDevice::new_for_shape(step, &gguf, vocab, hidden, 0)?;

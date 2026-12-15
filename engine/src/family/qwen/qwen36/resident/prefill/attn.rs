@@ -195,6 +195,9 @@ pub(super) fn chunk_core(
             cast_to(ctx, &v_new, Dtype::Bf16)?,
         ),
         KvDtype::Q8 => (k_new, v_new),
+        KvDtype::F16 => {
+            return Err(crate::family::qwen::qwen36::settings::mlx_f16_refused());
+        }
     };
     // Append the rows into the capacity buffers (a growth builds the larger buffers first).
     let cache = append(ctx, kv_heads, width, cache, rows, &k_new, &v_new)?;

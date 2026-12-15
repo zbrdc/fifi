@@ -160,6 +160,12 @@ struct Shared {
     accounting: OnceLock<crate::family::mem::accounting_report::AccountingSlot>,
     kv_dtype: OnceLock<String>,
     kv_transform: OnceLock<crate::family::kv_format::KvTransformMeta>,
+    /// The resolved KV plane pair and attached transform, published by the start before it
+    /// announces readiness so the served record and the ready line report the same identity.
+    kv_identity: OnceLock<(
+        crate::family::kv_format::KvPlanePair,
+        crate::family::kv_format::KvTransformMeta,
+    )>,
     /// The identity of this started engine, named once by the server when it builds the entry
     /// (`EngineHandle::name_instance`). `None` for an engine no server named.
     instance: OnceLock<EngineInstance>,
@@ -234,6 +240,7 @@ impl Shared {
             accounting: OnceLock::new(),
             kv_dtype: OnceLock::new(),
             kv_transform: OnceLock::new(),
+            kv_identity: OnceLock::new(),
             instance: OnceLock::new(),
             identity_binding: Mutex::new(()),
             effective: OnceLock::new(),
@@ -544,6 +551,17 @@ impl EngineHandle {
             .get()
             .copied()
             .unwrap_or(crate::family::kv_format::KvTransformMeta::NONE)
+    }
+
+    /// The KV plane pair and attached transform the started executor resolved. `None` only
+    /// before the executor is built or after a failed load.
+    pub(crate) fn kv_identity(
+        &self,
+    ) -> Option<(
+        crate::family::kv_format::KvPlanePair,
+        crate::family::kv_format::KvTransformMeta,
+    )> {
+        self.shared.kv_identity.get().copied()
     }
 
     /// Name this engine's instance: the configured id and a runtime identity unique to this
@@ -908,6 +926,16 @@ pub(crate) struct Stages<'a> {
 }
 
 impl Stages<'_> {
+    /// Publishes the KV representation the started executor resolved, so the start can report
+    /// the same pair and transform the ready line and request log use.
+    pub(crate) fn publish_kv_identity(
+        &self,
+        pair: crate::family::kv_format::KvPlanePair,
+        transform: crate::family::kv_format::KvTransformMeta,
+    ) {
+        let _ = self.shared.kv_identity.set((pair, transform));
+    }
+
     /// Announces the phase the start code is entering now. Cheap by
     /// construction: a mutex write per phase, a handful per engine.
     pub(crate) fn begin(&self, stage: &'static str) {
@@ -3132,6 +3160,29 @@ mod tests {
         });
         assert_eq!(handle.kv_dtype(), Some("int8-g32"));
         assert_eq!(handle.kv_transform(), KvTransformMeta::FWHT_Q8_D256);
+    }
+
+    #[test]
+    fn the_start_publishes_the_resolved_kv_identity_once() {
+        use super::{Shared, Stages};
+        use crate::family::kv_format::{KvPlanePair, KvTransformMeta};
+        use std::sync::OnceLock;
+
+        let shared = Shared::new();
+        let stages = Stages {
+            shared: &shared,
+            pending_effective: OnceLock::new(),
+        };
+        stages.publish_kv_identity(KvPlanePair::INT8_G32, KvTransformMeta::FWHT_Q8_D256);
+        assert_eq!(
+            shared.kv_identity.get(),
+            Some(&(KvPlanePair::INT8_G32, KvTransformMeta::FWHT_Q8_D256))
+        );
+        stages.publish_kv_identity(KvPlanePair::F16, KvTransformMeta::NONE);
+        assert_eq!(
+            shared.kv_identity.get(),
+            Some(&(KvPlanePair::INT8_G32, KvTransformMeta::FWHT_Q8_D256))
+        );
     }
 
     /// An executor that reports a prefix store of no roots and no entries leaves the handle

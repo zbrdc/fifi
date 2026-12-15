@@ -6102,20 +6102,13 @@ impl StepPlanSpec {
 
     /// True when the active representation uses quantized/packed KV storage (allocating f32 k/v
     /// row scratch alongside packed planes rather than F16 direct append).
-    pub(crate) fn q8_kv(&self) -> bool {
+    pub(crate) fn q8_kv(&self) -> Result<bool, EngError> {
         if self.indexer.is_some() {
-            return false;
+            return Ok(false);
         }
-        self.resolved_kv_pair()
-            .map(|p| !p.k.is_float())
-            .unwrap_or_else(|_| {
-                attend::step_q8_kv_enabled_with_default(
-                    self.heads_q,
-                    self.heads_kv,
-                    self.head_dim,
-                    self.q8_default_on,
-                )
-            })
+        // The authoritative pair resolver refuses a malformed override here too, so
+        // admission, allocation and execution agree on the refusal.
+        Ok(!self.resolved_kv_pair()?.k.is_float())
     }
 
     /// Binds this plan spec to an opened GGUF checkpoint/tokenizer, adapter, and tenant scope.
@@ -6299,7 +6292,7 @@ impl StepPlanSpec {
 }
 
 pub(crate) fn step_bytes_per_position(spec: &StepPlanSpec) -> Result<u64, EngError> {
-    let q8 = spec.q8_kv();
+    let q8 = spec.q8_kv()?;
     let dormant = DormantExecConfig::from_env()?;
     if dormant.is_some() && !q8 {
         return Err(EngError::BadRequest(
@@ -7884,7 +7877,7 @@ pub(crate) fn plan_step_rows<P>(
     probe_open: impl FnOnce(bool) -> Result<(P, bool), EngError>,
 ) -> Result<PlannedStepRows, EngError> {
     let per_position = step_bytes_per_position(spec)?;
-    let q8 = spec.q8_kv();
+    let q8 = spec.q8_kv()?;
     let dormant = DormantExecConfig::from_env()?;
     let recurrent_policy =
         crate::family::pooled_sessions::DynamicRecurrentReserveConfig::from_env()?;
@@ -8399,7 +8392,7 @@ mod tests {
         // An indexer-scored plan is f16 KV whatever the dense qualification says, and the layout
         // refuses the 8-bit cache it cannot run.
         assert!(
-            !indexed.q8_kv(),
+            !indexed.q8_kv().expect("indexed q8"),
             "an indexed plan never takes the 8-bit cache"
         );
         assert!(
@@ -8416,7 +8409,7 @@ mod tests {
     fn an_indexed_plan_is_priced_against_the_layout_it_allocates() {
         let indexer = QsaIndexerSpec::new(4, 128).expect("indexer geometry");
         let plan = qwen36_plan_spec().with_indexer(indexer);
-        let q8 = plan.q8_kv();
+        let q8 = plan.q8_kv().expect("indexed q8");
         let rate = step_bytes_per_position(&plan).expect("indexed rate");
         let fixed = step_session_fixed_bytes(&plan, q8).expect("indexed fixed bytes");
 
@@ -8456,7 +8449,7 @@ mod tests {
     fn an_indexed_plan_is_accounted_at_every_context_length_and_block_boundary() {
         let indexer = QsaIndexerSpec::new(4, 128).expect("indexer geometry");
         let plan = qwen36_plan_spec().with_indexer(indexer);
-        let q8 = plan.q8_kv();
+        let q8 = plan.q8_kv().expect("indexed q8");
         let block = u64::from(indexer.idx_dim) * 4;
         let ratio = u64::from(indexer.ratio);
         let visits = plan.attend_slots as u64;
@@ -8517,7 +8510,7 @@ mod tests {
     fn an_indexed_plan_is_admitted_only_when_its_rings_and_pooled_keys_fit() {
         let indexer = QsaIndexerSpec::new(4, 128).expect("indexer geometry");
         let plan = qwen36_plan_spec().with_indexer(indexer);
-        let q8 = plan.q8_kv();
+        let q8 = plan.q8_kv().expect("indexed q8");
         let rate = step_bytes_per_position(&plan).expect("indexed rate");
         let rows = 4_096usize;
         let need = count_state_bytes(&plan, rows, q8).expect("state bytes");

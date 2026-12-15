@@ -747,9 +747,18 @@ fn minicpm5_q8_policy(
         .ok()
         .map(|a| a.compute_capability);
     let integrated = crate::kernels::cuda::device_is_integrated_on(ctx.device()).unwrap_or(true);
-    let explicit_override = crate::family::step::parse_step_kv_format_override(
-        std::env::var("FIFI_STEP_KV_FORMAT").ok().as_deref(),
-    );
+    // One typed reader. An unrecognized non-empty word is refused here instead of
+    // being treated as an unset override; the policy only needs the resolved boolean.
+    let raw = crate::env_switch::read_env_opt(
+        "FIFI_STEP_KV_FORMAT",
+        std::env::var("FIFI_STEP_KV_FORMAT"),
+    )
+    .map_err(EngError::BadRequest)?;
+    let explicit_override =
+        crate::family::step::parse_step_kv_plane_pair(raw.as_deref())?.map(|pair| {
+            pair.k == crate::family::step::layout::KV_INT8_G32
+                && pair.v == crate::family::step::layout::KV_INT8_G32
+        });
     minicpm5_q8_policy_with(spec, cc, integrated, context_tokens, explicit_override)
 }
 
