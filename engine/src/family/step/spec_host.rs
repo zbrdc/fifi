@@ -34,11 +34,53 @@ const F32: usize = size_of::<f32>();
 
 /// Whether the opt-in device-side exact OneHot verifier is enabled
 /// (`FIFI_DEVICE_EXACT_VERIFY=1|true|on`; default off until independently qualified).
+fn device_exact_verification_enabled_from(value: Result<String, std::env::VarError>) -> bool {
+    match value {
+        Ok(value) => crate::env_switch::parse_bool_word(&value, false).unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
 fn device_exact_verification_enabled() -> bool {
-    std::env::var("FIFI_DEVICE_EXACT_VERIFY")
-        .ok()
-        .and_then(|value| crate::env_switch::parse_bool_word(&value, false))
-        .unwrap_or(false)
+    device_exact_verification_enabled_from(std::env::var("FIFI_DEVICE_EXACT_VERIFY"))
+}
+
+#[cfg(test)]
+mod device_exact_switch_tests {
+    use super::device_exact_verification_enabled_from;
+
+    #[test]
+    fn absent_unrecognized_and_non_utf8_values_stay_off() {
+        for value in [
+            Err(std::env::VarError::NotPresent),
+            Err(std::env::VarError::NotUnicode("\u{1}".into())),
+            Ok(String::new()),
+            Ok(" ".to_owned()),
+            Ok("yes".to_owned()),
+            Ok("2".to_owned()),
+            Ok("maybe".to_owned()),
+            Ok("truee".to_owned()),
+        ] {
+            let label = format!("{value:?}");
+            assert!(!device_exact_verification_enabled_from(value), "{label}");
+        }
+    }
+
+    #[test]
+    fn recognized_words_parse_and_disable_words_stay_off() {
+        for raw in ["1", "true", "on", " TRUE ", "\tOn\n"] {
+            assert!(
+                device_exact_verification_enabled_from(Ok(raw.to_owned())),
+                "{raw:?}"
+            );
+        }
+        for raw in ["0", "false", "off", " no ", "NO"] {
+            assert!(
+                !device_exact_verification_enabled_from(Ok(raw.to_owned())),
+                "{raw:?}"
+            );
+        }
+    }
 }
 /// Default VRAM node budget for multi-layout verify CUDA graphs (10 KiB/node × ~25k nodes).
 const VERIFY_GRAPH_BUDGET_BYTES: usize = 256 << 20;

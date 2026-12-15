@@ -341,6 +341,35 @@ pub(crate) fn verify_speculative_chain(
         )));
     }
 
+    // Validate every row and draft up front in row order so malformed inputs are refused
+    // deterministically, even when the output limit or an early EOS/rejection would stop before
+    // reaching them. The device OneHot verifier marks every invalid row before chain assembly,
+    // so this keeps host and device refusal order aligned.
+    for (i, &draft) in drafts.iter().enumerate() {
+        let target_q = target_rows[i];
+        validate_distribution(target_q, "target")
+            .map_err(|e| EngError::BadRequest(format!("row {i}: {}", e.describe())))?;
+        if draft as usize >= target_q.len() {
+            return Err(EngError::BadRequest(format!(
+                "draft token {draft} at row {i} exceeds vocabulary size {}",
+                target_q.len()
+            )));
+        }
+        if let DraftProb::Distribution(p) = draft_rows[i] {
+            if p.len() != target_q.len() {
+                return Err(EngError::BadRequest(format!(
+                    "draft distribution length {} at row {i} does not match target length {}",
+                    p.len(),
+                    target_q.len()
+                )));
+            }
+            validate_distribution(p, "draft")
+                .map_err(|e| EngError::BadRequest(format!("row {i}: {}", e.describe())))?;
+        }
+    }
+    validate_distribution(target_rows[drafts.len()], "target")
+        .map_err(|e| EngError::BadRequest(format!("row {}: {}", drafts.len(), e.describe())))?;
+
     let mut tokens = Vec::with_capacity(drafts.len() + 1);
     let mut row_overlaps = vec![0.0; drafts.len()];
     let mut accepted_drafts = 0usize;
@@ -714,6 +743,48 @@ mod tests {
         assert_eq!(filtered[3], 0.0);
         assert!((filtered[1] + filtered[2] - 1.0).abs() < 1e-12);
         assert!(filtered[1] > filtered[2]);
+    }
+
+    #[test]
+    fn strict_chain_validation_refuses_later_malformed_inputs_before_early_stop() {
+        let q = [1.0, 0.0, 0.0];
+        let target_rows = [&q[..]; 4];
+        let drafts = [0u32, 3, 4];
+        let draft_rows = [DraftProb::OneHot; 3];
+
+        // Row 0 is accepted and hits EOS, so the legacy chain would stop before rows 1 and 2.
+        // Strict row-order validation still refuses the first malformed later draft (row 1).
+        for limit in [8usize, 0usize] {
+            let err = verify_speculative_chain(
+                &drafts,
+                &target_rows,
+                &draft_rows,
+                123,
+                10,
+                limit,
+                |tok| tok == 0,
+            )
+            .unwrap_err();
+            assert!(matches!(err, EngError::BadRequest(_)), "{err:?}");
+            let msg = err.describe();
+            assert!(msg.contains("at row 1"), "limit={limit}: {msg}");
+            assert!(
+                msg.contains("exceeds vocabulary size 3"),
+                "limit={limit}: {msg}"
+            );
+        }
+
+        // A malformed later target row is likewise refused even though row 0 stops the chain.
+        let bad_q = [f64::NAN, 0.0, 0.0];
+        let rows = [&q[..], &bad_q[..], &q[..]];
+        let drafts = [0u32, 1];
+        let draft_rows = [DraftProb::OneHot; 2];
+        let err = verify_speculative_chain(&drafts, &rows, &draft_rows, 123, 10, 8, |tok| tok == 0)
+            .unwrap_err();
+        assert!(matches!(err, EngError::BadRequest(_)), "{err:?}");
+        let msg = err.describe();
+        assert!(msg.contains("row 1"), "{msg}");
+        assert!(msg.contains("target distribution"), "{msg}");
     }
 }
 

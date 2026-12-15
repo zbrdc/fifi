@@ -229,6 +229,37 @@ fn device_onehot_matches_host_reference_on_random_logits() {
 }
 
 #[test]
+fn device_onehot_matches_host_reference_on_production_vocabulary() {
+    const NAME: &str = "device_onehot_matches_host_reference_on_production_vocabulary";
+    if !device_present(NAME) {
+        return;
+    }
+    let n = 248_320usize;
+    let m = 8usize;
+    let mut rng = Rng::new(0x2483_20ab);
+    let rows = (0..m)
+        .map(|_| {
+            (0..n)
+                .map(|_| (rng.normal() * 4.0) as f32)
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let drafts = (0..m - 1)
+        .map(|_| rng.below(n as u64) as u32)
+        .collect::<Vec<_>>();
+    let rig = Rig::new();
+    for (inv_temp, seed, base_pos) in [
+        (1.0 / 0.8, 0xfeed_face, 1_024u64),
+        (1.0 / 1.3, 0x0bad_f00d, 65_536u64),
+    ] {
+        let got = rig.run(&rows, &drafts, n, inv_temp, seed, base_pos);
+        let want = reference_rows(&rows, &drafts, inv_temp, seed, base_pos);
+        assert_eq!(got, want, "n={n} m={m} seed={seed:#x}");
+    }
+    record_device_test_passed(NAME);
+}
+
+#[test]
 fn device_onehot_ignores_stride_padding() {
     const NAME: &str = "device_onehot_ignores_stride_padding";
     if !device_present(NAME) {
@@ -273,6 +304,29 @@ fn device_onehot_marks_an_out_of_range_draft_as_invalid() {
     let row = vec![0.0f32; 17];
     let got = Rig::new().run(&[row.clone(), row], &[17], 17, 1.0, 3, 4);
     assert_eq!(got[0], (-1, -1));
+    record_device_test_passed(NAME);
+}
+
+#[test]
+fn device_onehot_marks_later_malformed_draft_after_accepting_row_invalid() {
+    const NAME: &str = "device_onehot_marks_later_malformed_draft_after_accepting_row_invalid";
+    if !device_present(NAME) {
+        return;
+    }
+    let n = 17usize;
+    let mut accepting = vec![0.0f32; n];
+    accepting[0] = 50.0;
+    let neutral = vec![0.0f32; n];
+    let got = Rig::new().run(
+        &[accepting, neutral.clone(), neutral],
+        &[0, n as u32],
+        n,
+        1.0,
+        3,
+        4,
+    );
+    assert!(got[0].0 >= 0 && got[0].0 < n as i32 && (0..=1).contains(&got[0].1));
+    assert_eq!(got[1], (-1, -1));
     record_device_test_passed(NAME);
 }
 
