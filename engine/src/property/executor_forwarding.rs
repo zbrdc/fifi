@@ -336,6 +336,11 @@ impl ExecutorOps for Probe {
         Some(16 + self.arm.index())
     }
 
+    fn prefix_lattice_piece(&self) -> Option<usize> {
+        self.note(|| "prefix_lattice_piece".to_string());
+        Some(32 + self.arm.index())
+    }
+
     fn prefix_limits(&self) -> StoreLimits {
         self.note(|| "prefix_limits".to_string());
         StoreLimits {
@@ -705,6 +710,7 @@ enum Query {
     NextBackgroundWait,
     HasDiskTier,
     AlignedTipCheckpointPiece,
+    PrefixLatticePiece,
     PrefixLimits,
     PrefixCatalog,
     DormantReport,
@@ -722,7 +728,7 @@ enum Query {
     CoalesceQualifiedDefault,
 }
 
-const QUERY_COUNT: usize = 25;
+const QUERY_COUNT: usize = 26;
 
 impl Query {
     const ALL: [Query; QUERY_COUNT] = [
@@ -736,6 +742,7 @@ impl Query {
         Query::NextBackgroundWait,
         Query::HasDiskTier,
         Query::AlignedTipCheckpointPiece,
+        Query::PrefixLatticePiece,
         Query::PrefixLimits,
         Query::PrefixCatalog,
         Query::DormantReport,
@@ -769,6 +776,7 @@ impl Query {
             Query::NextBackgroundWait => "next_background_wait",
             Query::HasDiskTier => "has_disk_tier",
             Query::AlignedTipCheckpointPiece => "aligned_tip_checkpoint_piece",
+            Query::PrefixLatticePiece => "prefix_lattice_piece",
             Query::PrefixLimits => "prefix_limits",
             Query::PrefixCatalog => "prefix_catalog",
             Query::DormantReport => "dormant_report",
@@ -1107,6 +1115,7 @@ impl RefState {
                     }
                     Query::HasDiskTier => format!("{}", arm.is_spec()),
                     Query::AlignedTipCheckpointPiece => format!("Some({})", 16 + index),
+                    Query::PrefixLatticePiece => format!("Some({})", 32 + index),
                     Query::PrefixLimits => format!(
                         "{:?}",
                         StoreLimits {
@@ -1338,6 +1347,7 @@ impl<F: ExecutorOps<Session = DecodeSession>> SequenceModel for ForwardWorld<F> 
                     Query::NextBackgroundWait => ask!(f, d, next_background_wait),
                     Query::HasDiskTier => ask!(f, d, has_disk_tier),
                     Query::AlignedTipCheckpointPiece => ask!(f, d, aligned_tip_checkpoint_piece),
+                    Query::PrefixLatticePiece => ask!(f, d, prefix_lattice_piece),
                     Query::PrefixLimits => ask!(f, d, prefix_limits),
                     Query::PrefixCatalog => ask!(f, d, prefix_catalog),
                     Query::DormantReport => {
@@ -1679,7 +1689,7 @@ fn extended_forwarding_campaign_is_opt_in() {
 fn fixed_seed_replay_reproduces_operation_digest() {
     let outcome = run_campaign_with_seed("executor_forwarding.bounded", 256, 1);
     assert_eq!(
-        outcome.digest, "52a9d0fa962848c7058e7dc650608c681705efbd7a76dddec64e40835f9ad54b",
+        outcome.digest, "e489f1fc12f675822b2c381bcc99748a1f0b84e1542a0647edad5be8a6d7209a",
         "a fixed seed must reproduce the exact generated operation-sequence digest"
     );
 }
@@ -1699,7 +1709,7 @@ fn rotating_seed_exploration_is_opt_in() {
 
 /// The methods of the contract `EitherExecutor` forwards. `history` is compared after every
 /// operation; the other 41 are the 17 mutating operations and the 24 questions above.
-const FORWARDED: usize = 43;
+const FORWARDED: usize = 44;
 
 /// The methods of the contract `EitherExecutor` does not forward: the wrapper answers the
 /// trait default for them whatever the running arm overrides.
@@ -1845,8 +1855,8 @@ fn every_forwarded_method_reaches_its_arm() {
 fn the_methods_the_forwarder_does_not_forward_are_pinned() {
     assert_eq!(
         FORWARDED + NOT_FORWARDED.len(),
-        68,
-        "the contract's five required and sixty-three default methods"
+        69,
+        "the contract's five required and sixty-four default methods"
     );
     for which in Query::ALL {
         assert!(

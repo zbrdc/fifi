@@ -1129,6 +1129,14 @@ pub(crate) struct StoreLimits {
     pub(crate) entries: usize,
 }
 
+impl StoreLimits {
+    /// Limits for an executor that keeps no prefix store.
+    pub(crate) const NONE: Self = Self {
+        roots: 0,
+        entries: 0,
+    };
+}
+
 impl Default for StoreLimits {
     fn default() -> Self {
         Self {

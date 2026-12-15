@@ -209,6 +209,17 @@ impl<S: WeightSource> NemotronExecutor<S> {
             finish,
         })
     }
+    fn clear_on_error<T>(
+        r: Result<T, EngError>,
+        st: &mut NemotronSession<S>,
+    ) -> Result<T, EngError> {
+        if r.as_ref()
+            .is_err_and(|e| !matches!(e, EngError::Backend { .. }))
+        {
+            st.clear();
+        }
+        r
+    }
 }
 
 impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
@@ -231,14 +242,7 @@ impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
     }
 
     fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<(), EngError> {
-        let result = self.prefill_inner(st, toks);
-        if result
-            .as_ref()
-            .is_err_and(|e| !matches!(e, EngError::Backend { .. }))
-        {
-            self.reset(st)?;
-        }
-        result
+        Self::clear_on_error(self.prefill_inner(st, toks), st)
     }
 
     fn decode(
@@ -246,17 +250,14 @@ impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
         st: &mut Self::Session,
         generation: &mut GenerationState,
     ) -> Result<DecodeBatch, EngError> {
-        let result = self.decode_inner(st, generation);
-        if result
-            .as_ref()
-            .is_err_and(|e| !matches!(e, EngError::Backend { .. }))
-        {
-            self.reset(st)?;
-        }
-        result
+        Self::clear_on_error(self.decode_inner(st, generation), st)
     }
 
     fn boundary(&mut self, _st: &mut Self::Session) {}
+
+    fn prefix_limits(&self) -> crate::family::session::StoreLimits {
+        crate::family::session::StoreLimits::NONE
+    }
 
     fn resource_ledger_arc(
         &self,
@@ -448,29 +449,41 @@ mod tests {
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     #[test]
     fn host_logits_executor_scores_and_advertises_the_capability() {
+        use crate::family::scoring::ScoreRequest;
         let (mut exec, mut st, _) = adapter(8, &[3], false);
         assert!(exec.supports_score());
-        let request = crate::family::scoring::ScoreRequest {
-            prompt: vec![0, 1],
-            continuation: vec![2],
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let req = |p, c, inc| ScoreRequest {
+            prompt: p,
+            continuation: c,
             top_n: 2,
-            include_prompt_logprobs: true,
+            include_prompt_logprobs: inc,
         };
-        let output = exec
-            .score(
-                &mut st,
-                &request,
-                &std::sync::atomic::AtomicBool::new(false),
-            )
+        let out = exec
+            .score(&mut st, &req(vec![0, 1], vec![2], true), &cancel)
             .unwrap();
-        assert_eq!(output.prompt_tokens, 2);
-        assert_eq!(output.continuation_tokens, 1);
-        assert!(output.prompt[0].is_none());
-        assert!(output.prompt[1].is_some());
-        assert_eq!(output.continuation.len(), 1);
-        assert!(output.continuation[0].logprob.is_finite());
-        assert!(output.nll.is_some_and(f64::is_finite));
-        assert!(exec.history(&st).is_empty(), "scoring resets the session");
+        assert_eq!(
+            [
+                out.prompt_tokens,
+                out.continuation_tokens,
+                out.continuation.len()
+            ],
+            [2, 1, 1]
+        );
+        assert!(out.prompt[0].is_none() && out.prompt[1].is_some());
+        assert!(out.continuation[0].logprob.is_finite() && out.nll.is_some_and(f64::is_finite));
+        let cont = exec
+            .score(&mut st, &req(vec![0, 1, 2], vec![3], false), &cancel)
+            .unwrap();
+        assert_eq!(
+            [
+                cont.prompt_tokens,
+                cont.continuation_tokens,
+                cont.reused_tokens
+            ],
+            [3, 1, 0]
+        );
+        assert!(cont.continuation[0].logprob.is_finite() && exec.history(&st).is_empty());
     }
 
     #[test]
