@@ -735,7 +735,7 @@ impl<D: ChunkDevice, F: TokenFeeds> TokenStepper for ChunkDriver<D, F> {
         let Some(full) = self.device.compact_vocab() else {
             return Ok(None);
         };
-        crate::family::step::stepper::check_compact_row_token(full, vocab, sel)?;
+        crate::family::scoring::check_compact_row_token(full, vocab, sel)?;
         let out = self.run_head(&[tok], ChunkHead::Compact(&[sel], vocab))?;
         Ok(Self::compact_out(out, 1)?.pop())
     }
@@ -749,7 +749,7 @@ impl<D: ChunkDevice, F: TokenFeeds> TokenStepper for ChunkDriver<D, F> {
         let Some(full) = self.device.compact_vocab() else {
             return Ok(None);
         };
-        if !crate::family::step::stepper::check_compact_batch_tokens(
+        if !crate::family::scoring::check_compact_batch_tokens(
             "flash_next",
             (inputs, selected),
             (self.pos, self.shape.positions),

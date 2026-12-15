@@ -691,7 +691,7 @@ impl<D: TokenDevice, F: TokenFeeds> TokenStepper for TokenDriver<D, F> {
         let Some(vocab) = self.device.compact_vocab() else {
             return Ok(None);
         };
-        crate::family::step::stepper::check_compact_row_token(vocab, sampler_vocab, selected)?;
+        crate::family::scoring::check_compact_row_token(vocab, sampler_vocab, selected)?;
         match self.run_token(
             token,
             HeadRequest::Compact {

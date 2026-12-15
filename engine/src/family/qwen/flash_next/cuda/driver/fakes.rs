@@ -374,7 +374,7 @@ impl ChunkDevice for FakeChunkDevice {
         }
         self.step("read_compact_rows", format!("m{}", selected.len()))?;
         let mut out = Vec::with_capacity(selected.len());
-        for (row, &sel) in self.stream.chunks_exact(STREAM).zip(selected) {
+        for (row, &sel) in self.stream.as_chunks::<STREAM>().0.iter().zip(selected) {
             let logits: Vec<f32> = (0..LOGITS).map(|i| row[0] * i as f32).collect();
             let s = crate::family::scoring::score_row(0, &logits, sampler_vocab, sel, 5)?;
             out.push(crate::family::scoring::CompactRow {

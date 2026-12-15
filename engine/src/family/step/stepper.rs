@@ -147,14 +147,9 @@ pub(crate) fn compact_row_from_device(
 /// The same reduction over a checked range of a resident row. Flash-Next holds its logits in a
 /// slot of a shared arena, so the row starts at a non-zero offset of the arena buffer.
 #[cfg(feature = "native-cuda")]
-pub(crate) fn check_compact_vocab(vocab: usize, sampler_vocab: usize) -> Result<(), EngError> {
-    if !(2..=vocab).contains(&sampler_vocab) {
-        return Err(EngError::BadRequest(format!(
-            "score: sampler vocabulary {sampler_vocab} is outside 2..={vocab}"
-        )));
-    }
-    Ok(())
-}
+pub(crate) use crate::family::scoring::{
+    check_compact_batch_tokens, check_compact_row_token, check_compact_vocab,
+};
 
 /// Validates a multi-row compact scoring batch (`inputs == selected`, `sampler_vocab` in bounds)
 /// and reports whether `inputs` falls in the batched window `2..=limit`.
@@ -1209,58 +1204,6 @@ pub(crate) fn compact_rows_from_device_range(
         .into_iter()
         .map(compact_row_from_score)
         .collect())
-}
-
-#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
-pub(crate) fn check_compact_row_token(
-    vocab: usize,
-    sampler_vocab: usize,
-    selected: u32,
-) -> Result<(), EngError> {
-    check_compact_vocab(vocab, sampler_vocab)?;
-    if selected as usize >= sampler_vocab {
-        return Err(EngError::BadRequest(format!(
-            "score: selected token {selected} is outside sampler_vocab {sampler_vocab}"
-        )));
-    }
-    Ok(())
-}
-
-/// Validates upfront bounds for a batched compact-scoring chunk before any device KV/recurrent
-/// state is mutated. Returns `Ok(true)` when the chunk is eligible for batched scoring
-/// (`2..=max_batch`), `Ok(false)` when callers should fall back to single-row scoring.
-#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
-pub(crate) fn check_compact_batch_tokens(
-    family: &str,
-    (inputs, selected): (&[u32], &[u32]),
-    (pos, cells): (usize, usize),
-    (vocab, sampler_vocab, max_batch): (usize, usize, usize),
-) -> Result<bool, EngError> {
-    if inputs.len() != selected.len() {
-        return Err(EngError::BadRequest(format!(
-            "{family}: batch inputs ({}) and selected ({}) length mismatch",
-            inputs.len(),
-            selected.len()
-        )));
-    }
-    check_compact_vocab(vocab, sampler_vocab)?;
-    if pos.checked_add(inputs.len()).is_none_or(|end| end > cells) {
-        return Err(EngError::ContextLimit(format!(
-            "{family}: {} tokens at position {pos} exceed the {cells} cached positions",
-            inputs.len()
-        )));
-    }
-    if let Some(&token) = inputs.iter().find(|&&t| t as usize >= vocab) {
-        return Err(EngError::BadRequest(format!(
-            "{family}: token {token} is outside the vocabulary of {vocab}"
-        )));
-    }
-    if let Some(&tok) = selected.iter().find(|&&t| t as usize >= sampler_vocab) {
-        return Err(EngError::BadRequest(format!(
-            "score: selected token {tok} is outside the sampler vocabulary of {sampler_vocab}"
-        )));
-    }
-    Ok(inputs.len() >= 2 && inputs.len() <= max_batch)
 }
 
 /// Scores contiguous `[m, d]` f32 hidden rows for a `StepIo`-backed native-GGUF model using
