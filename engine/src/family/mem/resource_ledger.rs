@@ -5020,11 +5020,16 @@ impl ResourceLedger {
         let slot_dom = self.slot_domain(input.domain);
         self.with_cross_process_book_lock(|cp, book| {
             let _pub = self.publish_guard(book);
-            let prev = input
-                .owner
-                .and_then(|owner| book.owner_overlays.get(&owner))
-                .map(|overlay| overlay[slot_dom.index()][ResourceCategory::GlobalKv.index()])
-                .unwrap_or(ResourceMetrics::ZERO);
+            let prev = match input.owner {
+                Some(owner) => book
+                    .owner_overlays
+                    .get(&owner)
+                    .map(|overlay| overlay[slot_dom.index()][ResourceCategory::GlobalKv.index()]),
+                None => Some(
+                    book.snapshot_overlays[slot_dom.index()][ResourceCategory::GlobalKv.index()],
+                ),
+            }
+            .unwrap_or(ResourceMetrics::ZERO);
             let occupied_kv = input
                 .occupied_kv_bytes
                 .unwrap_or(fallback_occupied)
