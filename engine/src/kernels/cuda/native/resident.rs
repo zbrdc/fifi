@@ -92,6 +92,7 @@ pub(in crate::kernels::cuda) mod hadamard_kv;
 pub(in crate::kernels::cuda) mod head_tile;
 pub(in crate::kernels::cuda) mod hyper;
 pub(in crate::kernels::cuda) mod inkling_controller;
+pub(in crate::kernels::cuda) mod inkling_decode_controller;
 pub(in crate::kernels::cuda) mod kv8_append;
 pub(in crate::kernels::cuda) mod kv8_block_table;
 pub(in crate::kernels::cuda) mod kv_f16_append;
