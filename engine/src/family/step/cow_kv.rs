@@ -20,15 +20,68 @@ use crate::family::kv_format::{
 /// Fixed tokens per physical KV8 block (`128`, matching `SessionParkStore::BLOCK_TOKENS`).
 pub(crate) const COW_KV_BLOCK_TOKENS: usize = 128;
 
-/// Opt-in switch for two-stage shared-prefix cascade decode attention on GPU CoW pools
-/// (`FIFI_HONEYCOMB_CASCADE_ATTN=1`, default-off until qualified).
+/// Capability-scoped switch for two-stage shared-prefix cascade decode attention on GPU CoW pools
+/// (`FIFI_HONEYCOMB_CASCADE_ATTN`: automatic on discrete `sm_86`/`sm_89` for long shared prefixes,
+/// `=1` opts in from 128 shared tokens, `=0` rolls back cleanly).
 pub(crate) const CASCADE_ATTN_VAR: &str = "FIFI_HONEYCOMB_CASCADE_ATTN";
 
-/// Parses `FIFI_HONEYCOMB_CASCADE_ATTN` via shared tri-state `env_switch` (default-off).
-pub(crate) fn cascade_attn_wanted_from_raw(raw: Option<&str>) -> Result<bool, crate::EngError> {
-    Ok(crate::env_switch::parse_auto_or_bool(CASCADE_ATTN_VAR, raw)
+/// Minimum shared prefix tokens for automatic cascade dispatch at `B >= 4` on discrete `sm_86`/`sm_89`
+/// (dual-GPU RTX 3090 + RTX 4050 crossover receipt: 100% wins `1.10x–2.23x`, `0.00e+00` diff).
+pub(crate) const CASCADE_AUTO_MIN_PREFIX_B4: usize = 32_768;
+
+/// Minimum shared prefix tokens for automatic cascade dispatch at `B >= 2` on discrete `sm_86`/`sm_89`
+/// (dual-GPU RTX 3090 + RTX 4050 crossover receipt: 100% wins `1.05x–1.72x`, `0.00e+00` diff).
+pub(crate) const CASCADE_AUTO_MIN_PREFIX_B2: usize = 65_536;
+
+/// Resolved dispatch policy for two-stage shared-prefix cascade decode attention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CascadeAttnPolicy {
+    /// Disabled (explicit `=0`/`false`/`off` rollback, or unset/`auto` on an unqualified GPU).
+    Disabled,
+    /// Explicit operator opt-in (`=1`/`true`/`on`): dispatches from `n >= 2` and `>= 128` shared tokens.
+    ExplicitOptIn,
+    /// Capability-scoped automatic mode on verified discrete `sm_86`/`sm_89`: dispatches only
+    /// above the measured no-regression crossover (`(n >= 4 && P >= 32K) || (n >= 2 && P >= 64K)`).
+    QualifiedAuto,
+}
+
+impl CascadeAttnPolicy {
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn is_active(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    pub(crate) fn should_dispatch(self, n: usize, shared_prefix_tokens: usize) -> bool {
+        match self {
+            Self::Disabled => false,
+            Self::ExplicitOptIn => n >= 2 && shared_prefix_tokens >= COW_KV_BLOCK_TOKENS,
+            Self::QualifiedAuto => {
+                (n >= 4 && shared_prefix_tokens >= CASCADE_AUTO_MIN_PREFIX_B4)
+                    || (n >= 2 && shared_prefix_tokens >= CASCADE_AUTO_MIN_PREFIX_B2)
+            }
+        }
+    }
+}
+
+/// Returns `true` when `(cc, integrated)` is inside the verified discrete `sm_86`/`sm_89` cascade scope.
+pub(crate) fn is_cascade_qualified_device(cc: (u32, u32), integrated: bool) -> bool {
+    !integrated && crate::family::session_park::is_honeycomb_gpu_cow_qualified_cc(cc)
+}
+
+/// Resolves `FIFI_HONEYCOMB_CASCADE_ATTN` via shared tri-state `env_switch`
+/// (`env_override.unwrap_or(qualified_default)`).
+pub(crate) fn cascade_attn_policy_from_raw(
+    raw: Option<&str>,
+    qualified_device: bool,
+) -> Result<CascadeAttnPolicy, crate::EngError> {
+    match crate::env_switch::parse_auto_or_bool(CASCADE_ATTN_VAR, raw)
         .map_err(crate::EngError::BadRequest)?
-        .unwrap_or(false))
+    {
+        Some(true) => Ok(CascadeAttnPolicy::ExplicitOptIn),
+        Some(false) => Ok(CascadeAttnPolicy::Disabled),
+        None if qualified_device => Ok(CascadeAttnPolicy::QualifiedAuto),
+        None => Ok(CascadeAttnPolicy::Disabled),
+    }
 }
 
 /// Computes the exact number of common leading non-null physical blocks shared by all
@@ -192,9 +245,10 @@ mod cuda {
     use std::sync::Arc;
 
     use super::{
-        CASCADE_ATTN_VAR, COW_KV_BLOCK_TOKENS, CowBlockAccounting, CowKvGeometry,
-        cascade_attn_wanted_from_raw, common_shared_prefix_blocks_from_tables,
-        plan_cow_pool_blocks,
+        CASCADE_ATTN_VAR, CASCADE_AUTO_MIN_PREFIX_B2, CASCADE_AUTO_MIN_PREFIX_B4,
+        COW_KV_BLOCK_TOKENS, CascadeAttnPolicy, CowBlockAccounting, CowKvGeometry,
+        cascade_attn_policy_from_raw, common_shared_prefix_blocks_from_tables,
+        is_cascade_qualified_device, plan_cow_pool_blocks,
     };
     use crate::EngError;
     use crate::family::decode_step::draw::route;
@@ -266,7 +320,7 @@ mod cuda {
         max_blocks_per_seq: usize,
         dormant_backed: bool,
         window_rows_buf: RefCell<Option<DeviceBuffer>>,
-        cascade_enabled: bool,
+        cascade_policy: CascadeAttnPolicy,
         cascade_dispatches: Cell<u64>,
         cascade_shared_tokens_total: Cell<u64>,
         cascade_hbm_bytes_saved_total: Cell<u64>,
@@ -482,16 +536,37 @@ mod cuda {
             let cascade_raw =
                 crate::env_switch::read_env_opt(CASCADE_ATTN_VAR, std::env::var(CASCADE_ATTN_VAR))
                     .map_err(EngError::BadRequest)?;
-            let cascade_enabled = cascade_attn_wanted_from_raw(cascade_raw.as_deref())?;
-            if cascade_enabled {
-                eprintln!(
-                    "{family} cuda: step cow cascade_attn = on ({CASCADE_ATTN_VAR}=1, layers={}, hq={}, hkv={}, d={}, tx={})",
-                    geom.attend_slots,
-                    geom.heads_q,
-                    geom.heads_kv,
-                    geom.head_dim,
-                    geom.kv_transform.tag(),
-                );
+            let cascade_qualified = ctx
+                .device_attributes_cached()
+                .ok()
+                .zip(ctx.is_integrated().ok())
+                .is_some_and(|(attrs, integrated)| {
+                    is_cascade_qualified_device(attrs.compute_capability, integrated)
+                });
+            let cascade_policy =
+                cascade_attn_policy_from_raw(cascade_raw.as_deref(), cascade_qualified)?;
+            match cascade_policy {
+                CascadeAttnPolicy::ExplicitOptIn => {
+                    eprintln!(
+                        "{family} cuda: step cow cascade_attn = on ({CASCADE_ATTN_VAR}=1, layers={}, hq={}, hkv={}, d={}, tx={})",
+                        geom.attend_slots,
+                        geom.heads_q,
+                        geom.heads_kv,
+                        geom.head_dim,
+                        geom.kv_transform.tag(),
+                    );
+                }
+                CascadeAttnPolicy::QualifiedAuto => {
+                    eprintln!(
+                        "{family} cuda: step cow cascade_attn = auto (discrete sm_86/sm_89, min_prefix_b4={CASCADE_AUTO_MIN_PREFIX_B4}, min_prefix_b2={CASCADE_AUTO_MIN_PREFIX_B2}, layers={}, hq={}, hkv={}, d={}, tx={})",
+                        geom.attend_slots,
+                        geom.heads_q,
+                        geom.heads_kv,
+                        geom.head_dim,
+                        geom.kv_transform.tag(),
+                    );
+                }
+                CascadeAttnPolicy::Disabled => {}
             }
             Ok(Some(Self {
                 pool: Rc::new(RefCell::new(gpu_pool)),
@@ -501,7 +576,7 @@ mod cuda {
                 max_blocks_per_seq,
                 dormant_backed,
                 window_rows_buf: RefCell::new(None),
-                cascade_enabled,
+                cascade_policy,
                 cascade_dispatches: Cell::new(0),
                 cascade_shared_tokens_total: Cell::new(0),
                 cascade_hbm_bytes_saved_total: Cell::new(0),
@@ -717,12 +792,12 @@ mod cuda {
             &self.window_rows_buf
         }
 
-        pub(crate) fn cascade_enabled(&self) -> bool {
-            self.cascade_enabled
+        pub(crate) fn cascade_policy(&self) -> CascadeAttnPolicy {
+            self.cascade_policy
         }
 
         pub(crate) fn common_shared_prefix_tokens(&self, parts: &[(&StepCowPart, usize)]) -> usize {
-            if !self.cascade_enabled || parts.len() < 2 {
+            if !self.cascade_policy.is_active() || parts.len() < 2 {
                 return 0;
             }
             let tables: Vec<(&[u32], usize)> = parts
@@ -825,7 +900,7 @@ mod cuda {
                 max_blocks_per_seq,
                 dormant_backed: false,
                 window_rows_buf: RefCell::new(None),
-                cascade_enabled: false,
+                cascade_policy: CascadeAttnPolicy::Disabled,
                 cascade_dispatches: Cell::new(0),
                 cascade_shared_tokens_total: Cell::new(0),
                 cascade_hbm_bytes_saved_total: Cell::new(0),
@@ -1467,8 +1542,10 @@ mod cuda {
 
     /// Dispatches batched multi-row decode append + attention over a shared [`GpuKvBlockPool`]
     /// slab for `n` concurrent `LoopPart`s, preserving exact Hadamard KV invariance and routing
-    /// to two-stage shared-prefix cascade attention when `FIFI_HONEYCOMB_CASCADE_ATTN=1` and a
-    /// common physical block prefix is present.
+    /// to two-stage shared-prefix cascade attention when [`StepCowPool::cascade_policy`] activates
+    /// for `(n, cascade_shared_prefix)` (automatic on discrete `sm_86`/`sm_89` above the measured
+    /// crossover, or explicitly opted in via `FIFI_HONEYCOMB_CASCADE_ATTN=1`) and a common physical
+    /// block prefix is present.
     #[allow(clippy::too_many_arguments)]
     fn multi_row_attend_cow(
         ctx: &CudaContext,
@@ -1516,10 +1593,10 @@ mod cuda {
                 part: part.range(0, attn_q8_part_bytes_for(n, hq, hd, row_splits)?)?,
                 out: attended,
             };
-            if cow_pool.cascade_enabled()
-                && n >= 2
-                && row_splits >= 2
-                && cascade_shared_prefix >= KV8_BT_BLOCK_TOKENS
+            if row_splits >= 2
+                && cow_pool
+                    .cascade_policy()
+                    .should_dispatch(n, cascade_shared_prefix)
             {
                 ctx.kv8_bt_cascade_decode_multi(stream, call, cascade_shared_prefix)?;
                 Ok(true)
@@ -2912,12 +2989,70 @@ mod tests {
 
     #[test]
     fn cascade_attn_env_switch_is_default_off_and_common_prefix_detects_divergence() {
-        assert!(!cascade_attn_wanted_from_raw(None).unwrap());
-        assert!(!cascade_attn_wanted_from_raw(Some("")).unwrap());
-        assert!(!cascade_attn_wanted_from_raw(Some("0")).unwrap());
-        assert!(cascade_attn_wanted_from_raw(Some("1")).unwrap());
-        assert!(!cascade_attn_wanted_from_raw(Some("auto")).unwrap());
-        assert!(cascade_attn_wanted_from_raw(Some("invalid-val")).is_err());
+        // Unqualified GPUs stay off when unset/auto while preserving explicit =1 opt-in.
+        assert_eq!(
+            cascade_attn_policy_from_raw(None, false).unwrap(),
+            CascadeAttnPolicy::Disabled
+        );
+        assert_eq!(
+            cascade_attn_policy_from_raw(Some(""), false).unwrap(),
+            CascadeAttnPolicy::Disabled
+        );
+        assert_eq!(
+            cascade_attn_policy_from_raw(Some("auto"), false).unwrap(),
+            CascadeAttnPolicy::Disabled
+        );
+        assert_eq!(
+            cascade_attn_policy_from_raw(Some("0"), false).unwrap(),
+            CascadeAttnPolicy::Disabled
+        );
+        assert_eq!(
+            cascade_attn_policy_from_raw(Some("1"), false).unwrap(),
+            CascadeAttnPolicy::ExplicitOptIn
+        );
+        assert!(cascade_attn_policy_from_raw(Some("invalid-val"), false).is_err());
+
+        // Qualified discrete sm_86/sm_89 GPUs resolve unset/auto to QualifiedAuto and keep =0 rollback.
+        assert_eq!(
+            cascade_attn_policy_from_raw(None, true).unwrap(),
+            CascadeAttnPolicy::QualifiedAuto
+        );
+        assert_eq!(
+            cascade_attn_policy_from_raw(Some("auto"), true).unwrap(),
+            CascadeAttnPolicy::QualifiedAuto
+        );
+        assert_eq!(
+            cascade_attn_policy_from_raw(Some("0"), true).unwrap(),
+            CascadeAttnPolicy::Disabled
+        );
+        assert_eq!(
+            cascade_attn_policy_from_raw(Some("1"), true).unwrap(),
+            CascadeAttnPolicy::ExplicitOptIn
+        );
+        assert!(cascade_attn_policy_from_raw(Some("invalid-val"), true).is_err());
+
+        // Hardware capability gate: discrete sm_86 and sm_89 only.
+        assert!(is_cascade_qualified_device((8, 6), false));
+        assert!(is_cascade_qualified_device((8, 9), false));
+        assert!(!is_cascade_qualified_device((8, 6), true));
+        assert!(!is_cascade_qualified_device((8, 9), true));
+        assert!(!is_cascade_qualified_device((7, 5), false));
+        assert!(!is_cascade_qualified_device((7, 2), true));
+
+        // Crossover threshold boundaries for QualifiedAuto vs ExplicitOptIn vs Disabled.
+        assert!(!CascadeAttnPolicy::Disabled.should_dispatch(8, 65_536));
+        assert!(!CascadeAttnPolicy::ExplicitOptIn.should_dispatch(1, 65_536));
+        assert!(CascadeAttnPolicy::ExplicitOptIn.should_dispatch(2, 128));
+        assert!(!CascadeAttnPolicy::ExplicitOptIn.should_dispatch(2, 64));
+
+        assert!(!CascadeAttnPolicy::QualifiedAuto.should_dispatch(1, 65_536));
+        assert!(!CascadeAttnPolicy::QualifiedAuto.should_dispatch(2, 32_768));
+        assert!(!CascadeAttnPolicy::QualifiedAuto.should_dispatch(3, 32_768));
+        assert!(CascadeAttnPolicy::QualifiedAuto.should_dispatch(2, 65_536));
+        assert!(!CascadeAttnPolicy::QualifiedAuto.should_dispatch(4, 16_384));
+        assert!(CascadeAttnPolicy::QualifiedAuto.should_dispatch(4, 32_768));
+        assert!(CascadeAttnPolicy::QualifiedAuto.should_dispatch(8, 32_768));
+        assert!(CascadeAttnPolicy::QualifiedAuto.should_dispatch(8, 65_536));
 
         // Single sequence: never cascades.
         assert_eq!(
@@ -3567,5 +3702,116 @@ mod tests {
 
         drop(cow_a);
         stream.synchronize().expect("sync");
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn cuda_step_cow_pool_open_cascade_policy_env_and_rollback() {
+        use crate::EngError;
+        use crate::family::session_park::GPU_COW_VAR;
+        use crate::kernels::cuda::{CudaContext, device_present};
+        use crate::kernels::vmm_core::VmmSwitchConfig;
+
+        if !device_present("cuda_step_cow_pool_open_cascade_policy_env_and_rollback") {
+            return;
+        }
+        const SUBPROC_VAR: &str = "FIFI_TEST_COW_CASCADE_OPEN_CASE";
+        let geom = CowKvGeometry {
+            attend_slots: 2,
+            heads_q: 16,
+            heads_kv: 2,
+            head_dim: 256,
+            q8_kv: true,
+            kv_transform: KvTransformMeta::NONE,
+        };
+        if let Ok(case) = std::env::var(SUBPROC_VAR) {
+            let ctx = CudaContext::new().expect("cuda ctx");
+            let qualified = ctx
+                .device_attributes_cached()
+                .ok()
+                .zip(ctx.is_integrated().ok())
+                .is_some_and(|(attrs, integrated)| {
+                    is_cascade_qualified_device(attrs.compute_capability, integrated)
+                });
+            let opened = StepCowPool::open(
+                &ctx,
+                "cow-cascade-test",
+                geom,
+                512,
+                512,
+                2,
+                0,
+                0,
+                None,
+                None,
+                None,
+                VmmSwitchConfig::disabled(),
+            );
+            match case.as_str() {
+                "unset" | "auto" => {
+                    let pool = opened
+                        .expect("open unset/auto")
+                        .expect("FIFI_HONEYCOMB_GPU_COW=1 opens StepCowPool");
+                    let expected = if qualified {
+                        CascadeAttnPolicy::QualifiedAuto
+                    } else {
+                        CascadeAttnPolicy::Disabled
+                    };
+                    assert_eq!(pool.cascade_policy(), expected);
+                }
+                "zero" => {
+                    let pool = opened
+                        .expect("open rollback=0")
+                        .expect("FIFI_HONEYCOMB_GPU_COW=1 opens StepCowPool");
+                    assert_eq!(pool.cascade_policy(), CascadeAttnPolicy::Disabled);
+                }
+                "one" => {
+                    let pool = opened
+                        .expect("open opt-in=1")
+                        .expect("FIFI_HONEYCOMB_GPU_COW=1 opens StepCowPool");
+                    assert_eq!(pool.cascade_policy(), CascadeAttnPolicy::ExplicitOptIn);
+                }
+                "invalid" => {
+                    assert!(
+                        matches!(opened, Err(EngError::BadRequest(_))),
+                        "malformed FIFI_HONEYCOMB_CASCADE_ATTN must return BadRequest"
+                    );
+                }
+                other => panic!("unexpected subproc case: {other}"),
+            }
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("current test binary");
+        let cases: &[(&str, Option<&str>)] = &[
+            ("unset", None),
+            ("auto", Some("auto")),
+            ("zero", Some("0")),
+            ("one", Some("1")),
+            ("invalid", Some("invalid-cascade-val")),
+        ];
+        for &(case, val) in cases {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("--exact")
+                .arg("family::step::cow_kv::tests::cuda_step_cow_pool_open_cascade_policy_env_and_rollback")
+                .arg("--nocapture")
+                .env(SUBPROC_VAR, case)
+                .env(GPU_COW_VAR, "1");
+            match val {
+                Some(v) => {
+                    cmd.env(CASCADE_ATTN_VAR, v);
+                }
+                None => {
+                    cmd.env_remove(CASCADE_ATTN_VAR);
+                }
+            }
+            let out = cmd.output().expect("spawn cascade policy subproc");
+            assert!(
+                out.status.success(),
+                "case={case} failed: stdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
     }
 }
