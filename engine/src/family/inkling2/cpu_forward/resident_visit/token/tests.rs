@@ -27,7 +27,11 @@ fn whole_token_logits_agree_after_warm_host_row() {
         .unwrap()
         .expect("whole token was declined");
     assert!(chain.ready(cuda, &f.state, f.position));
-    let test = chain.run(&f, cuda, &f.state, 2).unwrap();
+    let test = chain
+        .run_step(&f, cuda, &f.state, 2, true, None, |ws, _| {
+            ws.read_finite_logits()
+        })
+        .unwrap();
     assert_eq!(test.len(), oracle.len());
     let (mut exact, mut max, mut diff, mut norm) = (0, 0f64, 0., 0.);
     for (&a, &b) in oracle.iter().zip(&test) {
@@ -155,4 +159,66 @@ fn greedy_device_pick_and_graph_replay_match_host_argmax() {
     // Changing pick vocabulary resets tail_replay cleanly and matches host argmax.
     let next_d = dev.next_token(tok_d, &mut sampler, sub_vocab).unwrap();
     assert_eq!(next_d, host_tokens[6], "sub-vocab greedy pick mismatch");
+}
+
+#[test]
+#[ignore = "requires leased CUDA and fully resident Inkling Mini GGUF"]
+fn compact_row_resident_matches_host_logits_and_replays_graph() {
+    use crate::family::session::TokenStepper;
+    use crate::family::step::stepper::compact_row_from_logits;
+
+    let path = std::env::var_os("FIFI_INKLING_MODEL_DIR").unwrap();
+    let open = || {
+        let mut f = CpuForward::open(std::path::Path::new(&path), 768).unwrap();
+        f.enable_cuda(0).unwrap();
+        f
+    };
+    let steps: [(u32, u32); 4] = [(1, 7), (7, 42), (42, 13), (13, 5)];
+    let (vocab, sub_vocab, expected) = {
+        let mut host = open();
+        let vocab = host.spec.unpadded_vocab_size as usize;
+        let sub_vocab = vocab - 16;
+        let mut out = Vec::with_capacity(steps.len());
+        for (idx, &(inp, sel)) in steps.iter().enumerate() {
+            let sv = if idx + 1 == steps.len() {
+                sub_vocab
+            } else {
+                vocab
+            };
+            let logits = host.token(inp, true).unwrap().expect("logits");
+            out.push(compact_row_from_logits(&logits, vocab, sv, sel).unwrap());
+        }
+        (vocab, sub_vocab, out)
+    };
+    let mut dev = open();
+    for (idx, &(inp, sel)) in steps.iter().enumerate() {
+        let sv = if idx + 1 == steps.len() {
+            sub_vocab
+        } else {
+            vocab
+        };
+        let got = dev.compact_row(inp, sel, sv).unwrap().expect("compact row");
+        let want = &expected[idx];
+        assert_eq!(got.argmax, want.argmax, "argmax mismatch step {idx}");
+        assert_eq!(
+            got.runner_up, want.runner_up,
+            "runner_up mismatch step {idx}"
+        );
+        assert!(
+            (got.selected_logprob - want.selected_logprob).abs() <= 1e-4,
+            "selected_logprob mismatch step {idx}: {} vs {}",
+            got.selected_logprob,
+            want.selected_logprob
+        );
+        assert!(
+            (got.entropy - want.entropy).abs() <= 1e-4,
+            "entropy mismatch step {idx}: {} vs {}",
+            got.entropy,
+            want.entropy
+        );
+    }
+    assert!(
+        dev.resident_token.as_ref().unwrap().replay.recorded(),
+        "compact_row should replay the captured CUDA graph"
+    );
 }

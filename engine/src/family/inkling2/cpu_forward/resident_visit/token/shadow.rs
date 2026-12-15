@@ -315,11 +315,7 @@ impl CpuForward {
     ) -> Result<Vec<f32>, EngError> {
         self.commit_resident_with(|ws, f, cuda, states| {
             ws.run_step(f, cuda, states, id, true, None, |ws, _| {
-                let logits = ws.logits.read(&ws.pinned)?;
-                if logits.iter().any(|v| !v.is_finite()) {
-                    return Err(bad("resident head produced nonfinite logits"));
-                }
-                Ok(logits)
+                ws.read_finite_logits()
             })
         })
     }

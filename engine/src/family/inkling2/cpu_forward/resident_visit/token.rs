@@ -722,6 +722,14 @@ impl TokenWorkspace {
         read_out(self, ctx)
     }
 
+    pub(super) fn read_finite_logits(&self) -> Result<Vec<f32>, EngError> {
+        let logits = self.logits.read(&self.pinned)?;
+        if logits.iter().any(|v| !v.is_finite()) {
+            return Err(bad("resident head produced nonfinite logits"));
+        }
+        Ok(logits)
+    }
+
     /// Makes the device the owner of the committed rows. Call only after `run` returned its
     /// logits, so every status word and the fence passed before a host cursor moves.
     pub(in super::super) fn commit(

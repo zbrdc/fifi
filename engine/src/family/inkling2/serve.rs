@@ -577,6 +577,11 @@ impl TokenStepper for CpuForward {
         use crate::family::step::stepper::{check_compact_vocab, compact_row_from_logits};
         let vocab = self.spec.unpadded_vocab_size as usize;
         check_compact_vocab(vocab, sampler_vocab)?;
+        if (selected as usize) >= sampler_vocab {
+            return Err(EngError::BadRequest(format!(
+                "score: selected token {selected} is outside sampler_vocab {sampler_vocab}"
+            )));
+        }
         if let Some(row) = self.run_resident_profiled(|s| {
             s.compact_row_resident_token(token, selected, sampler_vocab)
         })? {
