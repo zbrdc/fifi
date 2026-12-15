@@ -74,6 +74,12 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[cfg(all(test, feature = "cuda-arms-qualification"))]
+    fn inference_cuda_matvec_dq_cols_pair_launch(
+        args: *const MatvecDqColsArgsRepr,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
     #[link_name = "inference_cuda_matvec_dq_cols_launch"]
     fn matvec_dq_cols_launch_raw(
         args: *const MatvecDqColsArgsRepr,
@@ -140,6 +146,50 @@ fn check_matvec_dq_cols(call: &MatvecDqColsRaw<'_>) -> Result<(), DeviceFailure>
     Ok(())
 }
 
+#[cfg(all(test, feature = "cuda-arms-qualification"))]
+#[derive(Clone, Copy)]
+enum PairMode {
+    Off,
+    Eight,
+    Geometry,
+    Geometry1024,
+}
+
+#[cfg(all(test, feature = "cuda-arms-qualification"))]
+impl PairMode {
+    // Freeze the requested experiment per process, including during graph replay.
+    fn requested() -> Self {
+        static MODE: std::sync::OnceLock<PairMode> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| {
+            let (mode, label) = match std::env::var("FIFI_TEST_DQ8_PAIR").as_deref() {
+                Ok("0") | Err(std::env::VarError::NotPresent) => (Self::Off, "false"),
+                Ok("1") => (Self::Eight, "true"),
+                Ok("geometry") => (Self::Geometry, "geometry"),
+                Ok("geometry1024") => (Self::Geometry1024, "geometry1024"),
+                _ => panic!("FIFI_TEST_DQ8_PAIR must be 0, 1, geometry or geometry1024"),
+            };
+            eprintln!("DQ8 paired rows: {label}");
+            mode
+        })
+    }
+
+    fn pairs(self, ty: QuantType, k: usize, rows: usize, ncols: usize) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Eight => ncols == 8 && matches!(ty, QuantType::Q4K | QuantType::Q6K),
+            Self::Geometry1024 if (ty, k, rows) == (QuantType::Q4K, 4096, 1024) => {
+                (2..=8).contains(&ncols)
+            }
+            // Pairing shrinks the grid. Keep the wider baseline fixed for comparison.
+            Self::Geometry | Self::Geometry1024 => matches!(
+                (ty, k, rows, ncols),
+                (QuantType::Q4K, 2048 | 3072 | 4096, 2048..=12288, 2..=8)
+                    | (QuantType::Q6K, 4096, 4096..=12288, 7..=8)
+            ),
+        }
+    }
+}
+
 pub(in crate::kernels::cuda) fn matvec_dq_cols_launch(
     stream: &RawStream,
     call: &MatvecDqColsRaw<'_>,
@@ -158,7 +208,18 @@ pub(in crate::kernels::cuda) fn matvec_dq_cols_launch(
         y_ld: c_int::try_from(call.y_ld).map_err(|_| invalid_argument())?,
         ty: call.ty.ggml(),
     };
-    let status = unsafe { matvec_dq_cols_launch_raw(&args, stream.0.as_ptr(), &mut stage) };
+    let launch = matvec_dq_cols_launch_raw;
+    #[cfg(all(test, feature = "cuda-arms-qualification"))]
+    let launch = if matches!(call.ty, QuantType::Q4K | QuantType::Q6K)
+        && call.ncols > 1
+        && PairMode::requested().pairs(call.ty, call.k, call.rows, call.ncols)
+    {
+        inference_cuda_matvec_dq_cols_pair_launch
+    } else {
+        launch
+    };
+    // SAFETY: both entries repeat the same validated span, alignment and alias checks.
+    let status = unsafe { launch(&args, stream.0.as_ptr(), &mut stage) };
     checked(status, stage)
 }
 
@@ -237,6 +298,41 @@ pub(in crate::kernels::cuda) fn matvec_dq_launch(
 mod tests {
     use super::*;
     use crate::kernels::cuda::native::STATUS_INVALID_ARGUMENT;
+
+    #[cfg(feature = "cuda-arms-qualification")]
+    #[test]
+    fn paired_geometry_stays_inside_the_measured_envelope() {
+        use QuantType::{Q4K, Q5K, Q6K, Q80};
+        for m in 1..=9 {
+            for ty in [Q4K, Q5K, Q6K, Q80] {
+                for k in [2048, 3072, 3840, 4096, 4352] {
+                    for n in [64, 1023, 1024, 1025, 2047, 2048, 4096, 12288, 12289] {
+                        let extra = ty == Q4K && k == 4096 && n == 1024 && (2..=8).contains(&m);
+                        let baseline = PairMode::Geometry.pairs(ty, k, n, m);
+                        assert!(!extra || !baseline);
+                        assert_eq!(PairMode::Geometry1024.pairs(ty, k, n, m), baseline || extra);
+                    }
+                }
+            }
+            for (ty, k, n, lo) in [(Q4K, 2048, 2048, 2), (Q6K, 4096, 4096, 7)] {
+                for rows in [n, n + 1, 12288] {
+                    assert_eq!(
+                        PairMode::Geometry.pairs(ty, k, rows, m),
+                        (lo..=8).contains(&m)
+                    );
+                }
+                for (width, rows) in [(k, n - 1), (k, 12289), (k - 256, n), (8192, n)] {
+                    assert!(!PairMode::Geometry.pairs(ty, width, rows, m));
+                }
+                assert!(!PairMode::Off.pairs(ty, k, n, m));
+                assert_eq!(PairMode::Eight.pairs(ty, k, 1, m), m == 8);
+            }
+            for ty in [Q5K, Q80] {
+                assert!(!PairMode::Geometry.pairs(ty, 4096, 4096, m));
+                assert!(!PairMode::Eight.pairs(ty, 4096, 4096, m));
+            }
+        }
+    }
 
     const fn pointer<T>(address: usize) -> *mut T {
         std::ptr::without_provenance_mut(address)

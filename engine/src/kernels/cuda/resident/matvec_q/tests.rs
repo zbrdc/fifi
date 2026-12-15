@@ -3411,8 +3411,14 @@ fn matvec_q4k_unaligned_weights_match_aligned_bit_for_bit() {
     }
     let ctx = CudaContext::new().expect("context");
     let stream = ctx.stream().expect("stream");
-    for (k, rows) in [(512usize, 13usize), (2048, 65), (4096, 17)] {
-        for ncols in [1usize, 4] {
+    for (k, rows, cols) in [
+        (512usize, 13usize, &[1usize, 4][..]),
+        (2048, 65, &[1, 4]),
+        (4096, 17, &[1, 4]),
+        (4096, 12288, &[8]),
+        (12288, 4096, &[8]),
+    ] {
+        for &ncols in cols {
             let seed = 0x5eed_4a00u64 + k as u64 + rows as u64 + ncols as u64;
             let (w_aligned, x_q8, row_bytes) =
                 rig(&ctx, &stream, QuantType::Q4K, k, rows, ncols, seed);

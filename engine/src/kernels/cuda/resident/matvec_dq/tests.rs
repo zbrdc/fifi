@@ -346,8 +346,16 @@ fn matvec_dq_cols_matches_single_column_bit_exact() {
     }
     let ctx = CudaContext::new().expect("context");
     let stream = ctx.stream().expect("stream");
-    let (k, rows, y_ld) = (1024, 37, 48);
-    for (ti, ty) in TYPES.into_iter().enumerate() {
+    let small = TYPES.map(|ty| (ty, 1024, 37, 48));
+    #[cfg(feature = "cuda-arms-qualification")]
+    let wide = [
+        (QuantType::Q4K, 3072, 2049, 2064),
+        (QuantType::Q6K, 4096, 4097, 4112),
+        (QuantType::Q4K, 4096, 1024, 1040),
+    ];
+    #[cfg(not(feature = "cuda-arms-qualification"))]
+    let wide = [];
+    for (ti, (ty, k, rows, y_ld)) in small.into_iter().chain(wide).enumerate() {
         let mut rng = testkit::Rng::new(0xD4_0000 + ti as u64);
         let w_bytes = reference::build_weight(ty, rows, k, &mut rng);
         let w = testkit::upload_bytes(&ctx, &w_bytes);

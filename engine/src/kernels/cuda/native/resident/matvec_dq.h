@@ -49,6 +49,10 @@ typedef struct inference_cuda_matvec_dq_cols_args {
  * columns and matching inference_cuda_matvec_dq_launch bit-for-bit per column. */
 int inference_cuda_matvec_dq_cols_launch(const inference_cuda_matvec_dq_cols_args *args,
                                          void *stream, int *out_stage);
+#ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
+int inference_cuda_matvec_dq_cols_pair_launch(const inference_cuda_matvec_dq_cols_args *args,
+                                              void *stream, int *out_stage);
+#endif
 
 #ifdef __cplusplus
 }

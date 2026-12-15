@@ -50,14 +50,21 @@ __device__ __forceinline__ uint32_t word2_u32(const unsigned char *p) {
     return (uint32_t)q[0] | ((uint32_t)q[1] << 16);
 }
 
-template <bool Wide>
+template <bool Wide, bool AlignedTile>
 __device__ __forceinline__ void load_q4k_row(const unsigned char *base, int sb, int tid, int chunk,
                                              int &ql0, int &ql1, int &qh0, int &qh1, float &ds0,
                                              float &dm0, float &ds1, float &dm1) {
     const unsigned char *blk = base + (size_t)sb * kBlockBytes;
     unsigned sc0, mn0, sc1, mn1;
-    scale_min_k4(blk + 4, 2 * chunk, sc0, mn0);
-    scale_min_k4(blk + 4, 2 * chunk + 1, sc1, mn1);
+    uint4 head{};
+    if constexpr (AlignedTile) {
+        head = *(const uint4 *)blk;
+        scale_min_k4(head, 2 * chunk, sc0, mn0);
+        scale_min_k4(head, 2 * chunk + 1, sc1, mn1);
+    } else {
+        scale_min_k4(blk + 4, 2 * chunk, sc0, mn0);
+        scale_min_k4(blk + 4, 2 * chunk + 1, sc1, mn1);
+    }
     const unsigned char *code = blk + 16 + 8 * tid;
     uint32_t u0, u1;
     if constexpr (Wide) {
@@ -74,8 +81,9 @@ __device__ __forceinline__ void load_q4k_row(const unsigned char *base, int sb, 
     ql1 = (int)(u1 & 0x0F0F0F0Fu);
     qh0 = (int)((u0 >> 4) & 0x0F0F0F0Fu);
     qh1 = (int)((u1 >> 4) & 0x0F0F0F0Fu);
-    const float d = half_at(blk);
-    const float dmin = half_at(blk + 2);
+    const float d = AlignedTile ? __half2float(__ushort_as_half((unsigned short)head.x)) : half_at(blk);
+    const float dmin = AlignedTile ? __half2float(__ushort_as_half((unsigned short)(head.x >> 16)))
+                                   : half_at(blk + 2);
     ds0 = __fmul_rn(d, (float)sc0);
     dm0 = -__fmul_rn(dmin, (float)mn0);
     ds1 = __fmul_rn(d, (float)sc1);
@@ -84,11 +92,18 @@ __device__ __forceinline__ void load_q4k_row(const unsigned char *base, int sb, 
 
 /* 128-thread CTA: 8 blocks/SM at NCols <= 3 (64 regs/thread budget), 4 blocks/SM at NCols >= 4
  * (128 regs/thread budget so 2-row x NCols accumulators stay spill-free in registers). */
-template <int NCols, int WarpsPerRow, int RowsPerWarp, bool Wide>
+template <int NCols, int WarpsPerRow, int RowsPerWarp, bool Wide, int TileK = 0>
 __global__ void __launch_bounds__(128, (NCols >= 4) ? 4 : 8)
 matvec_q4k(const unsigned char *__restrict__ w, const unsigned char *__restrict__ x_q8,
            float *__restrict__ y, int rows, int nblocks, size_t x_row_bytes) {
     static_assert(kWarps % WarpsPerRow == 0, "a block's warps divide evenly over its rows");
+    constexpr bool AlignedTile = TileK != 0;
+    if constexpr (AlignedTile) {
+        static_assert((TileK == 4096 || TileK == 12288) && Wide && NCols == 8 &&
+                      WarpsPerRow == 1 && RowsPerWarp == 2);
+        nblocks = TileK / kQK;
+        x_row_bytes = TileK / 32 * kXBlock;
+    }
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31);
     const int row_group = blockIdx.x * (kWarps / WarpsPerRow) + warp / WarpsPerRow;
@@ -115,13 +130,13 @@ matvec_q4k(const unsigned char *__restrict__ w, const unsigned char *__restrict_
          sb += 2 * WarpsPerRow) {
         int ql0_0, ql1_0, qh0_0, qh1_0;
         float ds0_0, dm0_0, ds1_0, dm1_0;
-        load_q4k_row<Wide>(w0, sb, tid, chunk, ql0_0, ql1_0, qh0_0, qh1_0, ds0_0, dm0_0, ds1_0,
+        load_q4k_row<Wide, AlignedTile>(w0, sb, tid, chunk, ql0_0, ql1_0, qh0_0, qh1_0, ds0_0, dm0_0, ds1_0,
                            dm1_0);
         int ql0_1 = 0, ql1_1 = 0, qh0_1 = 0, qh1_1 = 0;
         float ds0_1 = 0.0f, dm0_1 = 0.0f, ds1_1 = 0.0f, dm1_1 = 0.0f;
         if constexpr (RowsPerWarp == 2) {
-            if (live1) {
-                load_q4k_row<Wide>(w1, sb, tid, chunk, ql0_1, ql1_1, qh0_1, qh1_1, ds0_1, dm0_1,
+            if (AlignedTile || live1) {
+                load_q4k_row<Wide, AlignedTile>(w1, sb, tid, chunk, ql0_1, ql1_1, qh0_1, qh1_1, ds0_1, dm0_1,
                                    ds1_1, dm1_1);
             }
         }
@@ -134,8 +149,16 @@ matvec_q4k(const unsigned char *__restrict__ w, const unsigned char *__restrict_
             const int *aq1 = (const int *)(act1 + 4);
             const int a0 = aq0[2 * pair];
             const int a1 = aq0[2 * pair + 1];
-            const int a2 = aq1[2 * pair];
-            const int a3 = aq1[2 * pair + 1];
+            int a2, a3;
+            if constexpr (AlignedTile) {
+                // Each pair starts on 72 bytes; the second group's codes start at +40.
+                const int2 words = ((const int2 *)aq1)[pair];
+                a2 = words.x;
+                a3 = words.y;
+            } else {
+                a2 = aq1[2 * pair];
+                a3 = aq1[2 * pair + 1];
+            }
             const float dx0 = half_at(act0);
             const float dx1 = half_at(act1);
             const float sum0 = (float)__dp4a(a1, 0x01010101, __dp4a(a0, 0x01010101, 0));
@@ -258,10 +281,25 @@ void launch_cols(int warps_per_row, const inference_cuda_matvec_q4k_args &args,
 #undef LAUNCH
 }
 
-}  // namespace
+#ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
+template <int K, int Rows>
+bool try_tile(const inference_cuda_matvec_q4k_args &args, size_t x_row_bytes, void *stream) {
+    // Alignment holds across all rows: weight blocks are 144 B, input block pairs 72 B.
+    static_assert(Rows % (2 * kWarps) == 0 && Rows > kSharedRowLimit);
+    if (args.ncols != 8 || args.k != K || args.rows != Rows ||
+        x_row_bytes != K / 32 * kXBlock || !aligned(args.w, 16) || !aligned(args.x_q8, 8)) {
+        return false;
+    }
+    matvec_q4k<8, 1, 2, true, K><<<Rows / (2 * kWarps), kWarps * 32, 0, (cudaStream_t)stream>>>(
+        (const unsigned char *)args.w, (const unsigned char *)args.x_q8, args.y,
+        Rows, K / kQK, x_row_bytes);
+    return true;
+}
+#endif
 
-extern "C" int inference_cuda_matvec_q4k_launch(const inference_cuda_matvec_q4k_args *args,
-                                                size_t x_row_bytes, void *stream, int *out_stage) {
+template <bool TryTile, bool TryLongK = false>
+int launch(const inference_cuda_matvec_q4k_args *args, size_t x_row_bytes, void *stream,
+           int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         if (args == NULL || args->w == NULL || args->x_q8 == NULL || args->y == NULL ||
@@ -295,6 +333,10 @@ extern "C" int inference_cuda_matvec_q4k_launch(const inference_cuda_matvec_q4k_
     case N: \
         launch_cols<N>(warps_per_row, *args, x_row_bytes, (cudaStream_t)stream); \
         break;
+#ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
+        if (!(TryTile && try_tile<4096, 12288>(*args, x_row_bytes, stream)) &&
+            !(TryLongK && try_tile<12288, 4096>(*args, x_row_bytes, stream)))
+#endif
         switch (ncols) {
             LAUNCH_COLS(1);
             LAUNCH_COLS(2);
@@ -322,3 +364,22 @@ extern "C" int inference_cuda_matvec_q4k_launch(const inference_cuda_matvec_q4k_
         return INFERENCE_CUDA_NATIVE_EXCEPTION;
     }
 }
+
+}  // namespace
+
+extern "C" int inference_cuda_matvec_q4k_launch(const inference_cuda_matvec_q4k_args *args,
+                                                size_t x_row_bytes, void *stream, int *out_stage) {
+    return launch<false>(args, x_row_bytes, stream, out_stage);
+}
+
+#ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
+extern "C" int inference_cuda_matvec_q4k_tile_launch(const inference_cuda_matvec_q4k_args *args,
+                                                     size_t x_row_bytes, void *stream, int *out_stage) {
+    return launch<true>(args, x_row_bytes, stream, out_stage);
+}
+
+extern "C" int inference_cuda_matvec_q4k_tiles_launch(const inference_cuda_matvec_q4k_args *args,
+                                                      size_t x_row_bytes, void *stream, int *out_stage) {
+    return launch<true, true>(args, x_row_bytes, stream, out_stage);
+}
+#endif

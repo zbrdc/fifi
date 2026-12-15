@@ -37,6 +37,15 @@ typedef struct inference_cuda_matvec_q4k_args {
 int inference_cuda_matvec_q4k_launch(const inference_cuda_matvec_q4k_args *args,
                                      size_t x_row_bytes, void *stream, int *out_stage);
 
+#ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
+/* Same contract, with an optional aligned 8-column specialization. */
+int inference_cuda_matvec_q4k_tile_launch(const inference_cuda_matvec_q4k_args *args,
+                                          size_t x_row_bytes, void *stream, int *out_stage);
+/* As above, also admit M=8, K=12288, N=4096 with its own tight stride. */
+int inference_cuda_matvec_q4k_tiles_launch(const inference_cuda_matvec_q4k_args *args,
+                                           size_t x_row_bytes, void *stream, int *out_stage);
+#endif
+
 #ifdef __cplusplus
 }
 static_assert(sizeof(inference_cuda_matvec_q4k_args) == 40 &&

@@ -342,13 +342,40 @@ __device__ __forceinline__ void k4_head_factors(const unsigned char *blk, int ch
     dm1 = -(dmin * code_f(mn1));
 }
 
-template <int N>
-__global__ void __launch_bounds__(kWarps * 32, 4)
+// R rows per warp share the activation loads without changing any column's reduction tree.
+template <int R, int N>
+__device__ __forceinline__ void store_cols(float (&acc)[R][N], float *y, int row, int rows,
+                                          int y_ld, int lane) {
+    #pragma unroll
+    for (int bit = 16; bit > 0; bit >>= 1) {
+        #pragma unroll
+        for (int c = 0; c < N; ++c) {
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                acc[r][c] += __shfl_xor_sync(0xffffffffu, acc[r][c], bit);
+            }
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int c = 0; c < N; ++c) {
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                if (row + r < rows) {
+                    y[(size_t)c * y_ld + row + r] = acc[r][c];
+                }
+            }
+        }
+    }
+}
+
+template <int N, int R = 1>
+__global__ void __launch_bounds__(kWarps * 32, (R == 2 ? 3 : 4))
 matvec_dq_q4k_cols_kernel(const unsigned char *__restrict__ w, const float *__restrict__ x,
                           float *__restrict__ y, int rows, int blocks, int y_ld) {
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31u);
-    const int row = (int)blockIdx.x * kWarps + warp;
+    const int row = ((int)blockIdx.x * kWarps + warp) * R;
     if (row >= rows) {
         return;
     }
@@ -359,55 +386,55 @@ matvec_dq_q4k_cols_kernel(const unsigned char *__restrict__ w, const float *__re
     const int x_off0 = 64 * chunk + 16 * half_c;
     const int x_off1 = x_off0 + 32;
     const size_t k = (size_t)blocks * kQK;
-    const unsigned char *wrow = w + (size_t)row * (size_t)blocks * kQ4kBlockBytes;
-
-    float acc[N];
-    #pragma unroll
-    for (int c = 0; c < N; ++c) {
-        acc[c] = 0.0f;
-    }
+    float acc[R][N] = {};
     for (int b = sb_in_warp; b < blocks; b += 4) {
-        const unsigned char *blk = wrow + (size_t)b * kQ4kBlockBytes;
-        const uint4 qs = *reinterpret_cast<const uint4 *>(blk + 16 + 16 * tid);
-        const uint32_t qv[4] = {qs.x, qs.y, qs.z, qs.w};
-        float ds0, dm0, ds1, dm1;
-        k4_head_factors(blk, chunk, ds0, dm0, ds1, dm1);
+        uint32_t qv[R][4];
+        float ds0[R], dm0[R], ds1[R], dm1[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            // Reuse the last live row for an odd tail; never form an out-of-range block.
+            const int wr = row + r < rows ? row + r : row;
+            const unsigned char *blk = w + ((size_t)wr * blocks + b) * kQ4kBlockBytes;
+            const uint4 qs = load_line(blk + 16 + 16 * tid);
+            qv[r][0] = qs.x;
+            qv[r][1] = qs.y;
+            qv[r][2] = qs.z;
+            qv[r][3] = qs.w;
+            k4_head_factors(blk, chunk, ds0[r], dm0[r], ds1[r], dm1[r]);
+        }
         const size_t bx0 = (size_t)b * kQK + x_off0;
         const size_t bx1 = (size_t)b * kQK + x_off1;
         #pragma unroll
         for (int c = 0; c < N; ++c) {
             const float *xb0 = x + (size_t)c * k + bx0;
             const float *xb1 = x + (size_t)c * k + bx1;
-            float s0 = 0.0f, sx0 = 0.0f;
+            float s0[R] = {}, sx0 = 0.0f;
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const float4 xv = *reinterpret_cast<const float4 *>(xb0 + 4 * i);
                 sx0 += sum4(xv);
-                s0 += dot4_u(qv[i] & 0x0F0F0F0Fu, xv);
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    s0[r] += dot4_u(qv[r][i] & 0x0F0F0F0Fu, xv);
+                }
             }
-            float s1 = 0.0f, sx1 = 0.0f;
+            float s1[R] = {}, sx1 = 0.0f;
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const float4 xv = *reinterpret_cast<const float4 *>(xb1 + 4 * i);
                 sx1 += sum4(xv);
-                s1 += dot4_u((qv[i] >> 4) & 0x0F0F0F0Fu, xv);
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    s1[r] += dot4_u((qv[r][i] >> 4) & 0x0F0F0F0Fu, xv);
+                }
             }
-            acc[c] += fmaf(ds0, s0, dm0 * sx0) + fmaf(ds1, s1, dm1 * sx1);
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                acc[r][c] += fmaf(ds0[r], s0[r], dm0[r] * sx0) + fmaf(ds1[r], s1[r], dm1[r] * sx1);
+            }
         }
     }
-    #pragma unroll
-    for (int bit = 16; bit > 0; bit >>= 1) {
-        #pragma unroll
-        for (int c = 0; c < N; ++c) {
-            acc[c] += __shfl_xor_sync(0xffffffffu, acc[c], bit);
-        }
-    }
-    if (lane == 0) {
-        #pragma unroll
-        for (int c = 0; c < N; ++c) {
-            y[(size_t)c * (size_t)y_ld + (size_t)row] = acc[c];
-        }
-    }
+    store_cols(acc, y, row, rows, y_ld, lane);
 }
 
 template <int N>
@@ -479,13 +506,13 @@ matvec_dq_q5k_cols_kernel(const unsigned char *__restrict__ w, const float *__re
     }
 }
 
-template <int N>
-__global__ void __launch_bounds__(kWarps * 32, 4)
+template <int N, int R = 1>
+__global__ void __launch_bounds__(kWarps * 32, (R == 2 ? 3 : 4))
 matvec_dq_q6k_cols_kernel(const unsigned char *__restrict__ w, const float *__restrict__ x,
                           float *__restrict__ y, int rows, int blocks, int y_ld) {
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31u);
-    const int row = (int)blockIdx.x * kWarps + warp;
+    const int row = ((int)blockIdx.x * kWarps + warp) * R;
     if (row >= rows) {
         return;
     }
@@ -497,44 +524,37 @@ matvec_dq_q6k_cols_kernel(const unsigned char *__restrict__ w, const float *__re
     const int x_off0 = 128 * half + 32 * q_bit + 4 * word;
     const int x_off1 = x_off0 + 64;
     const size_t k = (size_t)blocks * kQK;
-    const unsigned char *wrow = w + (size_t)row * (size_t)blocks * kQ6kBlockBytes;
-
-    float acc[N];
-    #pragma unroll
-    for (int c = 0; c < N; ++c) {
-        acc[c] = 0.0f;
-    }
+    float acc[R][N] = {};
     for (int b = 0; b < blocks; ++b) {
-        const unsigned char *blk = wrow + (size_t)b * kQ6kBlockBytes;
-        const uint32_t vl = word2_u32(blk + 4 * lane);
-        const uint32_t vh = word2_u32(blk + 128 + 32 * half + 4 * word) >> qh_shift;
-        const float d = half_at(blk + 208);
-        const float ds0 = d * (float)(signed char)blk[sc_off];
-        const float ds1 = d * (float)(signed char)blk[sc_off + 4];
-        const uint32_t p0 = (vl & 0x0F0F0F0Fu) | ((vh << 4) & 0x30303030u);
-        const uint32_t p1 = ((vl >> 4) & 0x0F0F0F0Fu) | (vh & 0x30303030u);
+        uint32_t p0[R], p1[R];
+        float ds0[R], ds1[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            // Reuse the last live row for an odd tail; never form an out-of-range block.
+            const int wr = row + r < rows ? row + r : row;
+            const unsigned char *blk = w + ((size_t)wr * blocks + b) * kQ6kBlockBytes;
+            const uint32_t vl = word2_u32(blk + 4 * lane);
+            const uint32_t vh = word2_u32(blk + 128 + 32 * half + 4 * word) >> qh_shift;
+            const float d = half_at(blk + 208);
+            ds0[r] = d * (float)(signed char)blk[sc_off];
+            ds1[r] = d * (float)(signed char)blk[sc_off + 4];
+            p0[r] = (vl & 0x0F0F0F0Fu) | ((vh << 4) & 0x30303030u);
+            p1[r] = ((vl >> 4) & 0x0F0F0F0Fu) | (vh & 0x30303030u);
+        }
         const size_t bx0 = (size_t)b * kQK + x_off0;
         const size_t bx1 = (size_t)b * kQK + x_off1;
         #pragma unroll
         for (int c = 0; c < N; ++c) {
             const float4 x0 = *reinterpret_cast<const float4 *>(x + (size_t)c * k + bx0);
             const float4 x1 = *reinterpret_cast<const float4 *>(x + (size_t)c * k + bx1);
-            acc[c] = fmaf(ds0, dot4_q6k(p0, x0), fmaf(ds1, dot4_q6k(p1, x1), acc[c]));
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                acc[r][c] = fmaf(ds0[r], dot4_q6k(p0[r], x0),
+                                 fmaf(ds1[r], dot4_q6k(p1[r], x1), acc[r][c]));
+            }
         }
     }
-    #pragma unroll
-    for (int bit = 16; bit > 0; bit >>= 1) {
-        #pragma unroll
-        for (int c = 0; c < N; ++c) {
-            acc[c] += __shfl_xor_sync(0xffffffffu, acc[c], bit);
-        }
-    }
-    if (lane == 0) {
-        #pragma unroll
-        for (int c = 0; c < N; ++c) {
-            y[(size_t)c * (size_t)y_ld + (size_t)row] = acc[c];
-        }
-    }
+    store_cols(acc, y, row, rows, y_ld, lane);
 }
 
 template <int N>
@@ -583,17 +603,24 @@ matvec_dq_q80_cols_kernel(const unsigned char *__restrict__ w, const float *__re
     }
 }
 
-template <int N>
+template <int N, bool Pair>
 void launch_cols_n(int type, const unsigned char *w, const float *x, float *y, int k, int rows,
                    int y_ld, cudaStream_t stream) {
+    constexpr int q4_rows = Pair ? 2 : 1;
+    constexpr int q6_rows = Pair && N >= 7 ? 2 : 1;
     const unsigned int grid = (unsigned int)(((size_t)rows + kWarps - 1) / kWarps);
+    const unsigned int paired_grid = (grid + 1) / 2;
     const int blocks = k / kQK;
     if (type == INFERENCE_CUDA_TYPE_Q4_K) {
-        matvec_dq_q4k_cols_kernel<N><<<grid, kWarps * 32, 0, stream>>>(w, x, y, rows, blocks, y_ld);
+        matvec_dq_q4k_cols_kernel<N, q4_rows>
+            <<<q4_rows == 2 ? paired_grid : grid, kWarps * 32, 0, stream>>>(
+                w, x, y, rows, blocks, y_ld);
     } else if (type == INFERENCE_CUDA_TYPE_Q5_K) {
         matvec_dq_q5k_cols_kernel<N><<<grid, kWarps * 32, 0, stream>>>(w, x, y, rows, blocks, y_ld);
     } else if (type == INFERENCE_CUDA_TYPE_Q6_K) {
-        matvec_dq_q6k_cols_kernel<N><<<grid, kWarps * 32, 0, stream>>>(w, x, y, rows, blocks, y_ld);
+        matvec_dq_q6k_cols_kernel<N, q6_rows>
+            <<<q6_rows == 2 ? paired_grid : grid, kWarps * 32, 0, stream>>>(
+                w, x, y, rows, blocks, y_ld);
     } else {
         const int w_blocks = k / 32;
         matvec_dq_q80_cols_kernel<N>
@@ -670,8 +697,8 @@ extern "C" int inference_cuda_matvec_dq_launch(const inference_cuda_matvec_dq_ar
     }
 }
 
-extern "C" int inference_cuda_matvec_dq_cols_launch(
-    const inference_cuda_matvec_dq_cols_args *args, void *stream, int *out_stage) {
+template <bool Pair>
+static int launch_cols(const inference_cuda_matvec_dq_cols_args *args, void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         if (args == NULL || stream == NULL) {
@@ -713,25 +740,25 @@ extern "C" int inference_cuda_matvec_dq_cols_launch(
         cudaStream_t cu_stream = (cudaStream_t)stream;
         switch (ncols) {
             case 2:
-                launch_cols_n<2>(args->type, w, x, args->y, k, rows, y_ld, cu_stream);
+                launch_cols_n<2, Pair>(args->type, w, x, args->y, k, rows, y_ld, cu_stream);
                 break;
             case 3:
-                launch_cols_n<3>(args->type, w, x, args->y, k, rows, y_ld, cu_stream);
+                launch_cols_n<3, Pair>(args->type, w, x, args->y, k, rows, y_ld, cu_stream);
                 break;
             case 4:
-                launch_cols_n<4>(args->type, w, x, args->y, k, rows, y_ld, cu_stream);
+                launch_cols_n<4, Pair>(args->type, w, x, args->y, k, rows, y_ld, cu_stream);
                 break;
             case 5:
-                launch_cols_n<5>(args->type, w, x, args->y, k, rows, y_ld, cu_stream);
+                launch_cols_n<5, Pair>(args->type, w, x, args->y, k, rows, y_ld, cu_stream);
                 break;
             case 6:
-                launch_cols_n<6>(args->type, w, x, args->y, k, rows, y_ld, cu_stream);
+                launch_cols_n<6, Pair>(args->type, w, x, args->y, k, rows, y_ld, cu_stream);
                 break;
             case 7:
-                launch_cols_n<7>(args->type, w, x, args->y, k, rows, y_ld, cu_stream);
+                launch_cols_n<7, Pair>(args->type, w, x, args->y, k, rows, y_ld, cu_stream);
                 break;
             case 8:
-                launch_cols_n<8>(args->type, w, x, args->y, k, rows, y_ld, cu_stream);
+                launch_cols_n<8, Pair>(args->type, w, x, args->y, k, rows, y_ld, cu_stream);
                 break;
             default:
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
@@ -744,3 +771,15 @@ extern "C" int inference_cuda_matvec_dq_cols_launch(
         return INFERENCE_CUDA_NATIVE_EXCEPTION;
     }
 }
+
+extern "C" int inference_cuda_matvec_dq_cols_launch(
+    const inference_cuda_matvec_dq_cols_args *args, void *stream, int *out_stage) {
+    return launch_cols<false>(args, stream, out_stage);
+}
+
+#ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
+extern "C" int inference_cuda_matvec_dq_cols_pair_launch(
+    const inference_cuda_matvec_dq_cols_args *args, void *stream, int *out_stage) {
+    return launch_cols<true>(args, stream, out_stage);
+}
+#endif

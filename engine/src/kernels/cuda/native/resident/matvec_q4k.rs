@@ -59,6 +59,20 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[cfg(all(test, feature = "cuda-arms-qualification"))]
+    fn inference_cuda_matvec_q4k_tile_launch(
+        args: *const MatvecQ4kArgsRepr,
+        x_row_bytes: usize,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    #[cfg(all(test, feature = "cuda-arms-qualification"))]
+    fn inference_cuda_matvec_q4k_tiles_launch(
+        args: *const MatvecQ4kArgsRepr,
+        x_row_bytes: usize,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
 }
 
 /// The in-house Q4_K matvec call: `w` native blocks, `x_q8` the padded `quantize_q8_1` rows,
@@ -113,7 +127,27 @@ pub(in crate::kernels::cuda) fn matvec_q4k_launch(
         rows: c_int::try_from(call.rows).map_err(|_| invalid_argument())?,
         ncols: c_int::try_from(call.ncols).map_err(|_| invalid_argument())?,
     };
-    let status =
-        unsafe { matvec_q4k_launch_raw(&args, x_row_bytes, stream.0.as_ptr(), &mut stage) };
+    let launch = matvec_q4k_launch_raw;
+    #[cfg(all(test, feature = "cuda-arms-qualification"))]
+    let launch = {
+        static TILE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        match *TILE.get_or_init(|| {
+            let mode = match std::env::var("FIFI_TEST_Q4K_TILE").as_deref() {
+                Ok("0") | Err(std::env::VarError::NotPresent) => 0,
+                Ok("1") => 1,
+                Ok("both") => 2,
+                _ => panic!("FIFI_TEST_Q4K_TILE must be 0, 1 or both"),
+            };
+            eprintln!("Q4_K aligned tile requested: {}", mode != 0);
+            eprintln!("Q4_K long-K tile requested: {}", mode == 2);
+            mode
+        }) {
+            0 => launch,
+            1 => inference_cuda_matvec_q4k_tile_launch,
+            _ => inference_cuda_matvec_q4k_tiles_launch,
+        }
+    };
+    // SAFETY: All entries enforce the same range and stream contract described above.
+    let status = unsafe { launch(&args, x_row_bytes, stream.0.as_ptr(), &mut stage) };
     checked(status, stage)
 }
