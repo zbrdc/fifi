@@ -4014,6 +4014,30 @@ impl ActiveHostKvStagePool {
         }))
     }
 
+    /// Returns the physical block backing wave block `block_idx` of `slot_idx` after a successful
+    /// [`Self::stage_wave_async`], for callers that publish the staged wave into an existing
+    /// sequence's private blocks with the shared `kv8_bt_copy_block` kernel.
+    pub(crate) fn staged_phys_block(
+        &self,
+        slot_idx: usize,
+        block_idx: usize,
+    ) -> Result<u32, EngError> {
+        let slot = self.slots.get(slot_idx).ok_or_else(|| {
+            EngError::BadRequest(format!("active_host_kv_stage: invalid slot {slot_idx}"))
+        })?;
+        if block_idx >= slot.valid_blocks {
+            return Err(EngError::BadRequest(format!(
+                "active_host_kv_stage: wave block {block_idx} outside valid_blocks {}",
+                slot.valid_blocks
+            )));
+        }
+        slot.phys_blocks.get(block_idx).copied().ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "active_host_kv_stage: staging slot {slot_idx} missing block {block_idx}"
+            ))
+        })
+    }
+
     /// Orders `compute_stream` behind `wave`'s coalesced H2D staging completion and returns the
     /// wave's fixed-address `device_table` range for attention / CUDA Graph replay.
     pub(crate) fn begin_wave_compute(

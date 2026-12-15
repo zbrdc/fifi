@@ -84,6 +84,132 @@ pub(crate) fn cascade_attn_policy_from_raw(
     }
 }
 
+/// Opt-in switch for active-host snapshot KV waves staged through
+/// [`crate::kernels::cuda::resident::gpu_kv_pool::ActiveHostKvStagePool`]
+/// (`FIFI_ACTIVE_HOST_KV_STAGE=1`, default-off until qualified and measured).
+pub(crate) const ACTIVE_HOST_KV_STAGE_VAR: &str = "FIFI_ACTIVE_HOST_KV_STAGE";
+
+/// Physical blocks reserved per double-buffer slot by the active-host snapshot stager
+/// (`8 * 128 = 1024` tokens per staged wave, reserving `16` blocks total in the shared pool).
+#[cfg(any(feature = "native-cuda", test))]
+pub(crate) const ACTIVE_HOST_KV_STAGE_WAVE_BLOCKS: usize = 8;
+
+/// Parses `FIFI_ACTIVE_HOST_KV_STAGE` via the shared tri-state switch parser (default-off).
+pub(crate) fn active_host_kv_stage_wanted_from_raw(
+    raw: Option<&str>,
+) -> Result<bool, crate::EngError> {
+    Ok(
+        crate::env_switch::parse_auto_or_bool(ACTIVE_HOST_KV_STAGE_VAR, raw)
+            .map_err(crate::EngError::BadRequest)?
+            .unwrap_or(false),
+    )
+}
+
+#[cfg(feature = "native-cuda")]
+fn active_host_kv_stage_wanted_from_env() -> Result<bool, crate::EngError> {
+    let raw = crate::env_switch::read_env_opt(
+        ACTIVE_HOST_KV_STAGE_VAR,
+        std::env::var(ACTIVE_HOST_KV_STAGE_VAR),
+    )
+    .map_err(crate::EngError::BadRequest)?;
+    active_host_kv_stage_wanted_from_raw(raw.as_deref())
+}
+
+/// Byte length of one layer slice in the canonical host [`StateSnapshot`] layout for `fed`
+/// positions (`[k_codes, k_scales, v_codes, v_scales]`, each `[kv_head][0..fed][unit]`).
+pub(crate) fn staged_layer_snapshot_bytes(
+    fed: usize,
+    n_kv_head: usize,
+    head_dim: usize,
+) -> Result<usize, crate::EngError> {
+    if head_dim == 0 || !head_dim.is_multiple_of(32) {
+        return Err(crate::EngError::BadRequest(format!(
+            "active_host_kv_stage: invalid head_dim {head_dim}"
+        )));
+    }
+    let scale_unit = (head_dim / 32) * 2;
+    fed.checked_mul(n_kv_head)
+        .and_then(|v| v.checked_mul(2 * (head_dim + scale_unit)))
+        .ok_or_else(|| {
+            crate::EngError::BadRequest(
+                "active_host_kv_stage: layer snapshot byte length overflows".into(),
+            )
+        })
+}
+
+/// Repacks block `block_idx` of one canonical host layer snapshot into the per-block payload
+/// layout expected by `ActiveHostKvStagePool::stage_wave_async`:
+/// `[plane][kv_head][128 tokens][unit]` with unused tail tokens zero-padded.
+pub(crate) fn pack_staged_layer_block_payload(
+    layer_snapshot: &[u8],
+    fed: usize,
+    block_idx: usize,
+    n_kv_head: usize,
+    head_dim: usize,
+) -> Result<Vec<u8>, crate::EngError> {
+    let layer_bytes = staged_layer_snapshot_bytes(fed, n_kv_head, head_dim)?;
+    if layer_snapshot.len() != layer_bytes {
+        return Err(crate::EngError::BadRequest(format!(
+            "active_host_kv_stage: layer slice {} B != expected {layer_bytes} B",
+            layer_snapshot.len()
+        )));
+    }
+    let block_start = block_idx.checked_mul(COW_KV_BLOCK_TOKENS).ok_or_else(|| {
+        crate::EngError::BadRequest("active_host_kv_stage: block offset overflows".into())
+    })?;
+    if block_start >= fed {
+        return Err(crate::EngError::BadRequest(format!(
+            "active_host_kv_stage: block {block_idx} starts at {block_start} >= fed {fed}"
+        )));
+    }
+    let valid_tokens = (fed - block_start).min(COW_KV_BLOCK_TOKENS);
+    let scale_unit = (head_dim / 32) * 2;
+    let units = [head_dim, scale_unit, head_dim, scale_unit];
+    let block_bytes = units
+        .iter()
+        .try_fold(0usize, |acc, &unit| {
+            n_kv_head
+                .checked_mul(COW_KV_BLOCK_TOKENS)
+                .and_then(|v| v.checked_mul(unit))
+                .and_then(|v| acc.checked_add(v))
+        })
+        .ok_or_else(|| {
+            crate::EngError::BadRequest("active_host_kv_stage: block payload overflows".into())
+        })?;
+    let mut payload = vec![0u8; block_bytes];
+    let mut plane_base = 0usize;
+    let mut out_off = 0usize;
+    for &unit in &units {
+        let full_slice = COW_KV_BLOCK_TOKENS * unit;
+        let valid_slice = valid_tokens * unit;
+        for kv_head in 0..n_kv_head {
+            let head_base = plane_base
+                .checked_add(kv_head * fed * unit)
+                .ok_or_else(|| {
+                    crate::EngError::BadRequest(
+                        "active_host_kv_stage: snapshot offset overflows".into(),
+                    )
+                })?;
+            let src = head_base.checked_add(block_start * unit).ok_or_else(|| {
+                crate::EngError::BadRequest(
+                    "active_host_kv_stage: snapshot block offset overflows".into(),
+                )
+            })?;
+            let src_end = src + valid_slice;
+            if src_end > layer_snapshot.len() {
+                return Err(crate::EngError::BadRequest(format!(
+                    "active_host_kv_stage: snapshot slice {src}..{src_end} outside {} B",
+                    layer_snapshot.len()
+                )));
+            }
+            payload[out_off..out_off + valid_slice].copy_from_slice(&layer_snapshot[src..src_end]);
+            out_off += full_slice;
+        }
+        plane_base += n_kv_head * fed * unit;
+    }
+    Ok(payload)
+}
+
 /// Computes the exact number of common leading non-null physical blocks shared by all
 /// `tables.len() >= 2` sequences strictly below each sequence's current append position `pos`
 /// (so every sequence has `kv_len = pos + 1 > shared_blocks * 128`).
@@ -212,6 +338,7 @@ impl CowBlockAccounting {
 /// post-weight free VRAM while reserving `keep_free` and `sessions * delta_per_session` for
 /// per-session recurrent state and capping at `sessions * max_blocks_per_seq + 1` so we never
 /// over-allocate beyond the logical ceiling.
+#[cfg(test)]
 pub(crate) fn plan_cow_pool_blocks(
     free_bytes: u64,
     keep_free: u64,
@@ -220,6 +347,29 @@ pub(crate) fn plan_cow_pool_blocks(
     ceiling_cells: usize,
     bytes_per_block: usize,
 ) -> usize {
+    plan_cow_pool_blocks_with_reserved(
+        free_bytes,
+        keep_free,
+        delta_per_session,
+        sessions,
+        ceiling_cells,
+        bytes_per_block,
+        0,
+    )
+}
+
+/// Like [`plan_cow_pool_blocks`], but adds `reserved_blocks` beyond the sequence ceiling's
+/// logical cap (e.g. fixed active-host staging slots) so a bounded reservation never steals
+/// capacity from the model's configured context.
+pub(crate) fn plan_cow_pool_blocks_with_reserved(
+    free_bytes: u64,
+    keep_free: u64,
+    delta_per_session: u64,
+    sessions: usize,
+    ceiling_cells: usize,
+    bytes_per_block: usize,
+    reserved_blocks: usize,
+) -> usize {
     if ceiling_cells == 0 {
         return 0;
     }
@@ -227,7 +377,8 @@ pub(crate) fn plan_cow_pool_blocks(
     let max_blocks_per_seq = ceiling_cells.div_ceil(COW_KV_BLOCK_TOKENS).max(1);
     let logical_cap_blocks = sessions
         .saturating_mul(max_blocks_per_seq)
-        .saturating_add(1);
+        .saturating_add(1)
+        .saturating_add(reserved_blocks);
     let delta_reserve = delta_per_session.saturating_mul(sessions as u64);
     let avail = free_bytes.saturating_sub(keep_free.saturating_add(delta_reserve));
     let Some(quot) = avail.checked_div(bytes_per_block as u64) else {
@@ -235,7 +386,8 @@ pub(crate) fn plan_cow_pool_blocks(
     };
     let affordable = usize::try_from(quot).unwrap_or(usize::MAX);
     let total = affordable.min(logical_cap_blocks);
-    if total < 2 { 0 } else { total }
+    let min_blocks = 2usize.saturating_add(reserved_blocks);
+    if total < min_blocks { 0 } else { total }
 }
 
 #[cfg(feature = "native-cuda")]
@@ -245,10 +397,12 @@ mod cuda {
     use std::sync::Arc;
 
     use super::{
-        CASCADE_ATTN_VAR, CASCADE_AUTO_MIN_PREFIX_B2, CASCADE_AUTO_MIN_PREFIX_B4,
-        COW_KV_BLOCK_TOKENS, CascadeAttnPolicy, CowBlockAccounting, CowKvGeometry,
+        ACTIVE_HOST_KV_STAGE_VAR, ACTIVE_HOST_KV_STAGE_WAVE_BLOCKS, CASCADE_ATTN_VAR,
+        CASCADE_AUTO_MIN_PREFIX_B2, CASCADE_AUTO_MIN_PREFIX_B4, COW_KV_BLOCK_TOKENS,
+        CascadeAttnPolicy, CowBlockAccounting, CowKvGeometry, active_host_kv_stage_wanted_from_env,
         cascade_attn_policy_from_raw, common_shared_prefix_blocks_from_tables,
-        is_cascade_qualified_device, plan_cow_pool_blocks,
+        is_cascade_qualified_device, pack_staged_layer_block_payload,
+        plan_cow_pool_blocks_with_reserved, staged_layer_snapshot_bytes,
     };
     use crate::EngError;
     use crate::family::decode_step::draw::route;
@@ -260,7 +414,7 @@ mod cuda {
     };
     use crate::family::sampler::Sampler;
     use crate::family::session_park::{
-        AnchorKind, GPU_COW_VAR, SessionParkStore, gpu_cow_plan_decision,
+        AnchorKind, GPU_COW_VAR, PingPongStaging, SessionParkStore, gpu_cow_plan_decision,
         gpu_cow_wanted_with_default,
     };
     use crate::family::step::attend;
@@ -288,13 +442,13 @@ mod cuda {
         AttnPrepRowsCall, AttnPrepShape, RopeParams, SlotMode,
     };
     use crate::kernels::cuda::resident::gpu_kv_pool::{
-        GpuKvBlockPool, GpuKvSequenceHandle, GpuKvShrinkReport, GpuKvSlabBackingMode,
-        GpuKvVmmConfig,
+        ActiveHostKvStagePool, GpuKvBlockPool, GpuKvSequenceHandle, GpuKvShrinkReport,
+        GpuKvSlabBackingMode, GpuKvVmmConfig,
     };
     use crate::kernels::cuda::resident::kv8_append::Kv8CodeScale;
     use crate::kernels::cuda::resident::kv8_block_table::{
         KV8_BT_BLOCK_TOKENS, KV8_BT_ROW_BYTES, Kv8BtAppendMultiCall, Kv8BtChunkCall,
-        Kv8BtDecodeMultiCall, Kv8BtPrefillCall, Kv8BtRow, Kv8BtRows,
+        Kv8BtCopyBlockCall, Kv8BtDecodeMultiCall, Kv8BtPrefillCall, Kv8BtRow, Kv8BtRows,
     };
     use crate::kernels::cuda::resident::multi_row::{KvRow, KvRows, StateRows};
     use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
@@ -310,6 +464,27 @@ mod cuda {
     use crate::weights::GgufHeader;
 
     const _: () = assert!(COW_KV_BLOCK_TOKENS == KV8_BT_BLOCK_TOKENS);
+    const ACTIVE_HOST_STAGE_PINNED_SLOT_BYTES: usize = 2 * 1024 * 1024;
+
+    /// Pool-owned active-host snapshot stager. Reserves `2 * wave_blocks` physical blocks through
+    /// the shared [`GpuKvBlockPool`], stages coalesced host snapshot waves on its own copy stream
+    /// with hardware compute fences, and returns every staged block to the pool on drop.
+    struct ActiveHostSnapshotStage {
+        pool: Rc<RefCell<GpuKvBlockPool>>,
+        stage: Option<ActiveHostKvStagePool>,
+        staging: PingPongStaging,
+        copy_stream: DeviceStream,
+    }
+
+    impl Drop for ActiveHostSnapshotStage {
+        fn drop(&mut self) {
+            if let Some(stage) = self.stage.take()
+                && let Ok(mut pool) = self.pool.try_borrow_mut()
+            {
+                let _ = stage.release_into(&mut pool, &self.copy_stream, &self.copy_stream);
+            }
+        }
+    }
 
     /// Shared GPU CoW KV8 block pool state owned by a [`crate::family::qwen::cuda::step::LoopStep`].
     pub(crate) struct StepCowPool {
@@ -324,6 +499,7 @@ mod cuda {
         cascade_dispatches: Cell<u64>,
         cascade_shared_tokens_total: Cell<u64>,
         cascade_hbm_bytes_saved_total: Cell<u64>,
+        active_host_stage: Option<Rc<RefCell<ActiveHostSnapshotStage>>>,
     }
 
     impl Drop for StepCowPool {
@@ -361,6 +537,12 @@ mod cuda {
             let wanted = gpu_cow_wanted_with_default(false)?;
             if !wanted {
                 return Ok(None);
+            }
+            let active_host_stage_wanted = active_host_kv_stage_wanted_from_env()?;
+            if active_host_stage_wanted && (dormant_cfg.is_some() || dormant_hot_blocks.is_some()) {
+                return Err(EngError::BadRequest(format!(
+                    "{family}: {ACTIVE_HOST_KV_STAGE_VAR}=1 cannot be combined with FIFI_KV_DORMANT_RECALL=1"
+                )));
             }
             if !geom.is_supported() {
                 return Err(EngError::BadRequest(format!(
@@ -413,25 +595,32 @@ mod cuda {
             };
             let free = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
             let bytes_per_block = geom.bytes_per_block();
+            let staging_reserved_blocks = if active_host_stage_wanted {
+                ACTIVE_HOST_KV_STAGE_WAVE_BLOCKS.saturating_mul(2)
+            } else {
+                0
+            };
             let effective_keep_free = keep_free.saturating_add(working_set_reserve);
-            let mut total_blocks = plan_cow_pool_blocks(
+            let mut total_blocks = plan_cow_pool_blocks_with_reserved(
                 free,
                 effective_keep_free,
                 delta_per_session,
                 sessions,
                 logical_cells,
                 bytes_per_block,
+                staging_reserved_blocks,
             );
             if let Some(hot_b) = dormant_hot_blocks {
                 total_blocks =
                     total_blocks.min(hot_b.saturating_mul(sessions.max(1)).saturating_add(1));
             }
-            if total_blocks < 2 {
+            let min_blocks = 2usize.saturating_add(staging_reserved_blocks);
+            if total_blocks < min_blocks {
                 return Err(EngError::MemoryPlan(format!(
                     "{family}: {GPU_COW_VAR}=1 insufficient post-weight VRAM ({:.1} MiB free, \
-                     need >= {:.1} MiB for 2 blocks beside {:.1} MiB keep_free + {:.1} MiB recurrent)",
+                     need >= {:.1} MiB for {min_blocks} blocks beside {:.1} MiB keep_free + {:.1} MiB recurrent)",
                     free as f64 / (1024.0 * 1024.0),
-                    (bytes_per_block * 2) as f64 / (1024.0 * 1024.0),
+                    (bytes_per_block.saturating_mul(min_blocks)) as f64 / (1024.0 * 1024.0),
                     effective_keep_free as f64 / (1024.0 * 1024.0),
                     (delta_per_session.saturating_mul(sessions.max(1) as u64)) as f64
                         / (1024.0 * 1024.0),
@@ -449,13 +638,16 @@ mod cuda {
                     logical_cells
                         .div_ceil(KV8_BT_BLOCK_TOKENS)
                         .saturating_add(1)
+                        .saturating_add(staging_reserved_blocks)
                         .max(total_blocks)
                 };
+                let min_initial_blocks = 2usize.saturating_add(staging_reserved_blocks);
                 let initial_blocks = ceiling_cells
                     .min(DEFAULT_INITIAL_PHYSICAL_TOKENS)
                     .div_ceil(KV8_BT_BLOCK_TOKENS)
                     .saturating_add(1)
-                    .clamp(2, max_va_blocks);
+                    .saturating_add(staging_reserved_blocks)
+                    .clamp(min_initial_blocks, max_va_blocks);
                 GpuKvBlockPool::new_elastic_vmm(
                     ctx,
                     hooks,
@@ -568,8 +760,33 @@ mod cuda {
                 }
                 CascadeAttnPolicy::Disabled => {}
             }
+            let pool = Rc::new(RefCell::new(gpu_pool));
+            let active_host_stage = if active_host_stage_wanted {
+                let copy_stream = ctx.stream()?;
+                let staging = PingPongStaging::new(ctx, ACTIVE_HOST_STAGE_PINNED_SLOT_BYTES)?;
+                let stage = ActiveHostKvStagePool::open(
+                    ctx,
+                    &copy_stream,
+                    &mut pool.borrow_mut(),
+                    ACTIVE_HOST_KV_STAGE_WAVE_BLOCKS,
+                )?;
+                eprintln!(
+                    "{family} cuda: active_host_kv_stage = on ({ACTIVE_HOST_KV_STAGE_VAR}=1, wave_blocks={ACTIVE_HOST_KV_STAGE_WAVE_BLOCKS}, reserved_blocks={}, pools={}/{})",
+                    ACTIVE_HOST_KV_STAGE_WAVE_BLOCKS * 2,
+                    pool.borrow().in_use_blocks(),
+                    pool.borrow().usable_blocks(),
+                );
+                Some(Rc::new(RefCell::new(ActiveHostSnapshotStage {
+                    pool: Rc::clone(&pool),
+                    stage: Some(stage),
+                    staging,
+                    copy_stream,
+                })))
+            } else {
+                None
+            };
             Ok(Some(Self {
-                pool: Rc::new(RefCell::new(gpu_pool)),
+                pool,
                 ns: RefCell::new(ns),
                 geom,
                 family,
@@ -580,11 +797,17 @@ mod cuda {
                 cascade_dispatches: Cell::new(0),
                 cascade_shared_tokens_total: Cell::new(0),
                 cascade_hbm_bytes_saved_total: Cell::new(0),
+                active_host_stage,
             }))
         }
 
         pub(crate) fn pool_rc(&self) -> Rc<RefCell<GpuKvBlockPool>> {
             Rc::clone(&self.pool)
+        }
+
+        #[cfg(test)]
+        pub(super) fn active_host_stage_enabled(&self) -> bool {
+            self.active_host_stage.is_some()
         }
 
         pub(crate) fn delta_bytes(&self, state: &State) -> u64 {
@@ -770,6 +993,7 @@ mod cuda {
                 pool: Rc::clone(&self.pool),
                 handle,
                 row_buf,
+                host_stage: self.active_host_stage.as_ref().map(Rc::clone),
             })
         }
 
@@ -904,7 +1128,38 @@ mod cuda {
                 cascade_dispatches: Cell::new(0),
                 cascade_shared_tokens_total: Cell::new(0),
                 cascade_hbm_bytes_saved_total: Cell::new(0),
+                active_host_stage: None,
             })
+        }
+
+        /// Test-only constructor that arms the same pool-reserved active-host snapshot stager
+        /// used by the default-off `FIFI_ACTIVE_HOST_KV_STAGE=1` open path.
+        #[cfg(test)]
+        pub(super) fn open_for_test_with_active_host_stage(
+            ctx: &CudaContext,
+            geom: CowKvGeometry,
+            total_blocks: usize,
+            max_blocks_per_seq: usize,
+        ) -> Result<Self, EngError> {
+            let mut pool = Self::open_for_test(ctx, geom, total_blocks, max_blocks_per_seq)?;
+            let copy_stream = ctx.stream()?;
+            let staging = PingPongStaging::new(ctx, ACTIVE_HOST_STAGE_PINNED_SLOT_BYTES)?;
+            let stage = {
+                let mut gpu_pool = pool.pool.borrow_mut();
+                ActiveHostKvStagePool::open(
+                    ctx,
+                    &copy_stream,
+                    &mut gpu_pool,
+                    ACTIVE_HOST_KV_STAGE_WAVE_BLOCKS,
+                )?
+            };
+            pool.active_host_stage = Some(Rc::new(RefCell::new(ActiveHostSnapshotStage {
+                pool: Rc::clone(&pool.pool),
+                stage: Some(stage),
+                staging,
+                copy_stream,
+            })));
+            Ok(pool)
         }
     }
 
@@ -913,6 +1168,7 @@ mod cuda {
         pool: Rc<RefCell<GpuKvBlockPool>>,
         handle: GpuKvSequenceHandle,
         row_buf: DeviceBuffer,
+        host_stage: Option<Rc<RefCell<ActiveHostSnapshotStage>>>,
     }
 
     impl Drop for StepCowPart {
@@ -1231,6 +1487,189 @@ mod cuda {
                     .borrow_mut()
                     .publish_full_blocks(&self.handle, &tokens[..fed]);
             }
+            Ok(gpu_matched)
+        }
+
+        /// Restores a host snapshot through the active-host wave stager
+        /// (`FIFI_ACTIVE_HOST_KV_STAGE=1`, default-off). Preserves the same prefix attach and
+        /// block accounting as [`Self::import_snapshot`], stages each `<= 8`-block wave of the
+        /// host snapshot payload through [`ActiveHostKvStagePool::stage_wave_async`] on the
+        /// copy stream, orders compute behind the wave with
+        /// [`ActiveHostKvStagePool::begin_wave_compute`] / `end_wave_compute`, copies the staged
+        /// physical blocks into the sequence's private blocks with the existing
+        /// `kv8_bt_copy_block` kernel, batch-publishes the fixed-address block table (clearing
+        /// stale tail entries), and fences the copy stream before returning.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn import_snapshot_staged(
+            &mut self,
+            ctx: &CudaContext,
+            stream: &DeviceStream,
+            state: &State,
+            snap: &StateSnapshot,
+            prompt_tokens: Option<&[u32]>,
+            active_ns: [u8; 32],
+        ) -> Result<usize, EngError> {
+            let fed = snap.fed();
+            if fed > state.rows() {
+                return Err(EngError::ContextLimit(format!(
+                    "step cow restore fed {fed} exceeds sequence capacity {}",
+                    state.rows()
+                )));
+            }
+            if snap.shape() != &state.snapshot_shape() {
+                return Err(EngError::Checkpoint(
+                    "step cow restore snapshot shape mismatch".into(),
+                ));
+            }
+            let stage_rc = self.host_stage.as_ref().cloned().ok_or_else(|| {
+                EngError::BadRequest("active_host_kv_stage: stager not armed".into())
+            })?;
+            let gpu_matched = {
+                let mut pool = self.pool.borrow_mut();
+                if !self.handle.host_blocks().is_empty() && *self.handle.namespace() != active_ns {
+                    pool.release_handle_blocks(&mut self.handle)?;
+                }
+                if self.handle.host_blocks().is_empty() {
+                    self.handle.set_namespace(active_ns)?;
+                }
+                let probe = prompt_tokens.unwrap_or(&[]);
+                pool.attach_prefix_in_place(stream, &mut self.handle, probe, fed)?
+            };
+            let at = state.import_cuda_fixed_from(stream, snap.buffer())?;
+            if fed > 0 {
+                let (num_layers, n_kv_head, head_dim) = {
+                    let pool = self.pool.borrow();
+                    let shape = pool.shape();
+                    (pool.num_layers(), shape.n_kv_head, shape.head_dim)
+                };
+                let layer_bytes = staged_layer_snapshot_bytes(fed, n_kv_head, head_dim)?;
+                let layers_bytes = num_layers.checked_mul(layer_bytes).ok_or_else(|| {
+                    EngError::BadRequest(
+                        "active_host_kv_stage: total snapshot bytes overflow".into(),
+                    )
+                })?;
+                if at.checked_add(layers_bytes) != Some(snap.buffer().len()) {
+                    return Err(EngError::Checkpoint(format!(
+                        "step cow staged snapshot byte mismatch: at {at} + {layers_bytes} B, snapshot {} B",
+                        snap.buffer().len()
+                    )));
+                }
+                let skip_blocks = gpu_matched / KV8_BT_BLOCK_TOKENS;
+                let need_blocks = fed.div_ceil(KV8_BT_BLOCK_TOKENS);
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let mut wave_start = skip_blocks;
+                while wave_start < need_blocks {
+                    let wave_end = (wave_start + ACTIVE_HOST_KV_STAGE_WAVE_BLOCKS).min(need_blocks);
+                    let target_blocks: Vec<u32> = {
+                        let blocks = self.handle.host_blocks();
+                        if wave_end > blocks.len() {
+                            return Err(EngError::BadRequest(format!(
+                                "active_host_kv_stage: wave {wave_start}..{wave_end} exceeds mapped blocks {}",
+                                blocks.len()
+                            )));
+                        }
+                        blocks[wave_start..wave_end].to_vec()
+                    };
+                    let wave_valid_tokens = (wave_end * KV8_BT_BLOCK_TOKENS).min(fed)
+                        - wave_start * KV8_BT_BLOCK_TOKENS;
+                    let mut payloads: Vec<Vec<Vec<u8>>> = Vec::with_capacity(num_layers);
+                    for layer_idx in 0..num_layers {
+                        let layer_off = at + layer_idx * layer_bytes;
+                        let layer_slice = &snap.buffer()[layer_off..layer_off + layer_bytes];
+                        let mut blocks = Vec::with_capacity(wave_end - wave_start);
+                        for b in wave_start..wave_end {
+                            blocks.push(pack_staged_layer_block_payload(
+                                layer_slice,
+                                fed,
+                                b,
+                                n_kv_head,
+                                head_dim,
+                            )?);
+                        }
+                        payloads.push(blocks);
+                    }
+                    let layer_views: Vec<Vec<&[u8]>> = payloads
+                        .iter()
+                        .map(|layer| layer.iter().map(Vec::as_slice).collect())
+                        .collect();
+                    let layer_refs: Vec<&[&[u8]]> = layer_views.iter().map(Vec::as_slice).collect();
+                    let pool = self.pool.borrow();
+                    let mut stage_guard = stage_rc.borrow_mut();
+                    let stage_guard = &mut *stage_guard;
+                    let stage = stage_guard.stage.as_mut().ok_or_else(|| {
+                        EngError::BadRequest("active_host_kv_stage: stager released".into())
+                    })?;
+                    let wave = stage
+                        .stage_wave_async(
+                            ctx,
+                            &stage_guard.copy_stream,
+                            &pool,
+                            &mut stage_guard.staging,
+                            &layer_refs,
+                            wave_valid_tokens,
+                            &cancel,
+                        )?
+                        .ok_or_else(|| {
+                            EngError::BadRequest("active_host_kv_stage: staging cancelled".into())
+                        })?;
+                    let copy_res = {
+                        {
+                            let _table = stage.begin_wave_compute(stream, wave)?;
+                        }
+                        let mut res = Ok(());
+                        for (i, &dst_phys) in target_blocks.iter().enumerate() {
+                            let src_phys = match stage.staged_phys_block(wave.slot_idx, i) {
+                                Ok(p) => p,
+                                Err(err) => {
+                                    res = Err(err);
+                                    break;
+                                }
+                            };
+                            // Copy the whole staged block: its unused tail tokens are
+                            // zero-padded by `pack_staged_layer_block_payload`, so a full
+                            // 128-token copy clears stale destination tail data.
+                            for layer_idx in 0..num_layers {
+                                let copied = pool.layer_slab(layer_idx).and_then(|slab| {
+                                    ctx.kv8_bt_copy_block(
+                                        stream,
+                                        Kv8BtCopyBlockCall {
+                                            slab,
+                                            src_block: src_phys,
+                                            dst_block: dst_phys,
+                                            valid_tokens: KV8_BT_BLOCK_TOKENS,
+                                        },
+                                    )
+                                });
+                                if let Err(err) = copied {
+                                    res = Err(err);
+                                    break;
+                                }
+                            }
+                            if res.is_err() {
+                                break;
+                            }
+                        }
+                        res
+                    };
+                    stage.end_wave_compute(stream, wave)?;
+                    copy_res?;
+                    wave_start = wave_end;
+                }
+            }
+            GpuKvBlockPool::upload_dirty_tables_batched(stream, &mut [(&mut self.handle, 0)])?;
+            let full_fed = (fed / KV8_BT_BLOCK_TOKENS) * KV8_BT_BLOCK_TOKENS;
+            if gpu_matched < full_fed
+                && let Some(tokens) = prompt_tokens
+                && tokens.len() >= fed
+            {
+                let _ = self
+                    .pool
+                    .borrow_mut()
+                    .publish_full_blocks(&self.handle, &tokens[..fed]);
+            }
+            // The D2D publication reads the staged slot physical blocks; ensure it completed
+            // before the stager can reuse or release those blocks.
+            stream.synchronize()?;
             Ok(gpu_matched)
         }
     }
@@ -1838,8 +2277,18 @@ mod cuda {
                     )));
                 }
             }
-            let gpu_matched =
-                cow.import_snapshot(stream, state, snap, tokens, pool.active_namespace())?;
+            let gpu_matched = if cow.host_stage.is_some() {
+                cow.import_snapshot_staged(
+                    ctx,
+                    stream,
+                    state,
+                    snap,
+                    tokens,
+                    pool.active_namespace(),
+                )?
+            } else {
+                cow.import_snapshot(stream, state, snap, tokens, pool.active_namespace())?
+            };
             if let Some(d) = dormant
                 && d.is_cow_backed()
             {
@@ -2877,6 +3326,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn active_host_kv_stage_switch_is_default_off_and_strict() {
+        assert!(!active_host_kv_stage_wanted_from_raw(None).unwrap());
+        assert!(!active_host_kv_stage_wanted_from_raw(Some("auto")).unwrap());
+        assert!(!active_host_kv_stage_wanted_from_raw(Some("0")).unwrap());
+        assert!(!active_host_kv_stage_wanted_from_raw(Some("false")).unwrap());
+        assert!(active_host_kv_stage_wanted_from_raw(Some("1")).unwrap());
+        assert!(active_host_kv_stage_wanted_from_raw(Some("true")).unwrap());
+        assert!(active_host_kv_stage_wanted_from_raw(Some("force")).is_err());
+        let wave_blocks = ACTIVE_HOST_KV_STAGE_WAVE_BLOCKS;
+        assert!(wave_blocks >= 1);
+    }
+
+    #[test]
+    fn staged_layer_block_payload_matches_canonical_snapshot_layout() {
+        let n_kv_head = 2usize;
+        let head_dim = 256usize;
+        let scale_unit = (head_dim / 32) * 2;
+        let fed = 2 * COW_KV_BLOCK_TOKENS + 37;
+        let layer_bytes = staged_layer_snapshot_bytes(fed, n_kv_head, head_dim).unwrap();
+        assert_eq!(layer_bytes, fed * n_kv_head * 2 * (head_dim + scale_unit));
+        let layer: Vec<u8> = (0..layer_bytes)
+            .map(|i| ((i * 73 + 19) & 0xff) as u8)
+            .collect();
+        let units = [head_dim, scale_unit, head_dim, scale_unit];
+        let block_bytes: usize = units.iter().map(|u| n_kv_head * 128 * u).sum();
+        for (block_idx, valid_tokens) in [(0usize, 128usize), (1, 128), (2, 37)] {
+            let got = pack_staged_layer_block_payload(&layer, fed, block_idx, n_kv_head, head_dim)
+                .unwrap();
+            assert_eq!(got.len(), block_bytes);
+            let mut expected = vec![0u8; block_bytes];
+            let mut out_off = 0usize;
+            let mut plane_base = 0usize;
+            for &unit in &units {
+                for kv_head in 0..n_kv_head {
+                    let src = plane_base + kv_head * fed * unit + block_idx * 128 * unit;
+                    let valid_slice = valid_tokens * unit;
+                    expected[out_off..out_off + valid_slice]
+                        .copy_from_slice(&layer[src..src + valid_slice]);
+                    out_off += 128 * unit;
+                }
+                plane_base += n_kv_head * fed * unit;
+            }
+            assert_eq!(got, expected, "block {block_idx} payload");
+            if valid_tokens < 128 {
+                // Unused tail tokens stay zero-padded in every plane/head slice.
+                let pad = 128 * head_dim - valid_tokens * head_dim;
+                assert!(
+                    got[valid_tokens * head_dim..128 * head_dim]
+                        .iter()
+                        .all(|&b| b == 0)
+                );
+                assert!(pad > 0);
+            }
+        }
+        assert!(pack_staged_layer_block_payload(&layer, fed, 3, n_kv_head, head_dim).is_err());
+        assert!(
+            pack_staged_layer_block_payload(&layer[..layer_bytes - 1], fed, 0, n_kv_head, head_dim)
+                .is_err()
+        );
+        assert!(staged_layer_snapshot_bytes(fed, n_kv_head, 0).is_err());
+        assert!(staged_layer_snapshot_bytes(fed, n_kv_head, 250).is_err());
+    }
+
+    #[test]
     fn cow_geometry_admits_qwen36_and_sensenova_and_refuses_unsupported_shapes() {
         let qwen36 = CowKvGeometry {
             attend_slots: 10,
@@ -2967,6 +3480,10 @@ mod tests {
             plan_cow_pool_blocks(8 << 30, keep_free, delta, 4, 4096, bpb),
             129
         );
+        assert_eq!(
+            plan_cow_pool_blocks_with_reserved(8 << 30, keep_free, delta, 4, 4096, bpb, 16),
+            145
+        );
         // Tight card: leaves keep_free + 4 * delta untouched and allocates only remaining blocks.
         let tight_free = keep_free + 4 * delta + (bpb as u64) * 20;
         assert_eq!(
@@ -2983,6 +3500,16 @@ mod tests {
                 4096,
                 bpb
             ),
+            0
+        );
+        // Reserved staging blocks count toward the minimum but not the sequence ceiling.
+        let exact_min = keep_free + 4 * delta + (bpb as u64) * 18;
+        assert_eq!(
+            plan_cow_pool_blocks_with_reserved(exact_min, keep_free, delta, 4, 4096, bpb, 16),
+            18
+        );
+        assert_eq!(
+            plan_cow_pool_blocks_with_reserved(exact_min - 1, keep_free, delta, 4, 4096, bpb, 16),
             0
         );
     }
@@ -3153,7 +3680,7 @@ mod tests {
         let payload: Vec<u8> = (0..total_bytes)
             .map(|i| ((i.wrapping_mul(37) ^ (i >> 5)) & 0xff) as u8)
             .collect();
-        let snap = StateSnapshot::from_parts(shape, fed, payload.clone()).expect("snap");
+        let snap = StateSnapshot::from_parts(shape.clone(), fed, payload.clone()).expect("snap");
         // Production snapshot keys always have `fed + 1` tokens (1 pending token after `fed`).
         let tokens: Vec<u32> = (0..=fed as u32).map(|t| 1000 + t).collect();
 
@@ -3243,6 +3770,164 @@ mod tests {
         drop(cow_b);
         drop(cow_c);
         stream.synchronize().expect("sync");
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn cuda_step_cow_pool_active_host_staged_import_parity_and_release() {
+        use crate::family::kv_format::KvRowShape;
+        use crate::family::step::layout::{KV_INT8_G32, StepStateLayout};
+        use crate::family::step::scratch::{OnDevice, Zeroed};
+        use crate::family::step::snapshot::StateSnapshot;
+        use crate::family::step::state::State;
+        use crate::kernels::cuda::resident::step_params::STEP_PARAMS_BYTES;
+        use crate::kernels::cuda::{CudaContext, device_present};
+
+        if !device_present("cuda_step_cow_pool_active_host_staged_import_parity_and_release") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("cuda stream");
+        let geom = CowKvGeometry {
+            attend_slots: 10,
+            heads_q: 16,
+            heads_kv: 2,
+            head_dim: 256,
+            q8_kv: true,
+            kv_transform: KvTransformMeta::NONE,
+        };
+        let plain = StepCowPool::open_for_test(&ctx, geom, 40, 12).expect("open plain cow pool");
+        assert!(!plain.active_host_stage_enabled());
+        assert_eq!(
+            plain.pool_rc().borrow().in_use_blocks(),
+            0,
+            "default-off construction must not reserve staging blocks"
+        );
+        drop(plain);
+        let pool = StepCowPool::open_for_test_with_active_host_stage(&ctx, geom, 40, 12)
+            .expect("open staged cow pool");
+        assert!(pool.active_host_stage_enabled());
+        let pool_rc = pool.pool_rc();
+        let reserved = pool_rc.borrow().in_use_blocks();
+        assert_eq!(
+            reserved,
+            ACTIVE_HOST_KV_STAGE_WAVE_BLOCKS * 2,
+            "active-host stage must reserve exactly 2 * wave_blocks from GpuKvBlockPool"
+        );
+        let layout = StepStateLayout::builder(1536)
+            .recurrent(4, 64, 128)
+            .attention_uniform(
+                10,
+                KV_INT8_G32,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 256,
+                },
+                None,
+            )
+            .finalize()
+            .expect("qwen36 layout");
+        let params = ctx.upload(&[0u8; STEP_PARAMS_BYTES]).expect("params");
+        let state = State::from_layout_external_kv(&Zeroed(OnDevice(&ctx)), &layout)
+            .expect("external kv state");
+        let mut cow = pool.new_part(&ctx, &stream, &params).expect("cow part");
+        let shape = state.snapshot_shape();
+        // 8 full blocks in wave 0, one full block plus a 37-token partial tail in wave 1.
+        let fed = 9 * COW_KV_BLOCK_TOKENS + 37;
+        let total_bytes = shape.bytes(fed).expect("snapshot bytes");
+        let payload: Vec<u8> = (0..total_bytes)
+            .map(|i| ((i.wrapping_mul(41) ^ (i >> 3)) & 0xff) as u8)
+            .collect();
+        let snap = StateSnapshot::from_parts(shape.clone(), fed, payload.clone()).expect("snap");
+        let tokens: Vec<u32> = (0..=fed as u32).map(|t| 2000 + t).collect();
+        let matched = cow
+            .import_snapshot_staged(
+                &ctx,
+                &stream,
+                &state,
+                &snap,
+                Some(&tokens),
+                pool.active_namespace(),
+            )
+            .expect("staged import");
+        assert_eq!(matched, 0);
+        let roundtrip = cow
+            .export_snapshot(&stream, &state, fed)
+            .expect("export staged snapshot");
+        assert_eq!(roundtrip.buffer(), payload.as_slice());
+        // Re-import a shorter snapshot on the same handle and verify that the full-block staged
+        // copy clears stale tail tokens left by the previous longer restore.
+        let shorter_fed = 2 * COW_KV_BLOCK_TOKENS + 7;
+        let shorter_total = shape.bytes(shorter_fed).expect("shorter snapshot bytes");
+        let shorter_payload: Vec<u8> = (0..shorter_total)
+            .map(|i| ((i.wrapping_mul(29) ^ (i >> 2) ^ 0x5a) & 0xff) as u8)
+            .collect();
+        let shorter_snap =
+            StateSnapshot::from_parts(shape.clone(), shorter_fed, shorter_payload.clone())
+                .expect("snap");
+        // Distinct prompt tokens so this import misses the prefix cache published by the first
+        // import and stages every block (including the partial tail block).
+        let shorter_tokens: Vec<u32> = (0..=shorter_fed as u32).map(|t| 9000 + t).collect();
+        let shorter_matched = cow
+            .import_snapshot_staged(
+                &ctx,
+                &stream,
+                &state,
+                &shorter_snap,
+                Some(&shorter_tokens),
+                pool.active_namespace(),
+            )
+            .expect("shorter staged import");
+        assert_eq!(shorter_matched, 0);
+        let shorter_roundtrip = cow
+            .export_snapshot(&stream, &state, shorter_fed)
+            .expect("export shorter snapshot");
+        assert_eq!(shorter_roundtrip.buffer(), shorter_payload.as_slice());
+        let padded_fed = 3 * COW_KV_BLOCK_TOKENS;
+        let padded = cow
+            .export_snapshot(&stream, &state, padded_fed)
+            .expect("export padded snapshot");
+        let layer_bytes = staged_layer_snapshot_bytes(padded_fed, 2, 256).expect("layer bytes");
+        let layer_total = layer_bytes * 10;
+        let at = padded.buffer().len() - layer_total;
+        let scale_unit = (256usize / 32) * 2;
+        let units = [256usize, scale_unit, 256usize, scale_unit];
+        let mut nonzero_stale = 0usize;
+        for layer in 0..10 {
+            let layer_base = at + layer * layer_bytes;
+            let mut plane_base = layer_base;
+            for &unit in &units {
+                for head in 0..2 {
+                    let head_base = plane_base + head * padded_fed * unit;
+                    let tail = &padded.buffer()
+                        [head_base + shorter_fed * unit..head_base + padded_fed * unit];
+                    nonzero_stale += tail.iter().filter(|&&b| b != 0).count();
+                }
+                plane_base += 2 * padded_fed * unit;
+            }
+        }
+        assert_eq!(
+            nonzero_stale, 0,
+            "staged restore must clear stale tail tokens"
+        );
+        drop(cow);
+        drop(pool);
+        // The two full-block publications leave 9 + 2 = 11 prefix-cache pins; all staging and
+        // sequence pins must already be released before evicting those cache entries.
+        let usable = pool_rc.borrow().usable_blocks();
+        let evicted = pool_rc
+            .borrow_mut()
+            .evict_lru(usable)
+            .expect("evict cached prefix blocks");
+        assert_eq!(
+            evicted, 11,
+            "only the published prefix-cache blocks may remain"
+        );
+        assert_eq!(
+            pool_rc.borrow().in_use_blocks(),
+            0,
+            "active-host staging and sequence blocks must all return to GpuKvBlockPool"
+        );
     }
 
     #[cfg(feature = "native-cuda")]
