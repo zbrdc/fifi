@@ -4836,6 +4836,16 @@ impl SharedDiskBudgetInner {
         self.failed_unlinks = kept;
         if release > 0 {
             self.honeycomb.release_committed(release);
+            if let Some(ledger) = &self.ledger {
+                let total_committed = self.combined_committed_bytes();
+                Self::with_ledger_locked(ledger, |lock| {
+                    ledger.sync_committed_and_clear_failed_deletion_locked(
+                        lock,
+                        total_committed,
+                        release,
+                    )
+                });
+            }
         }
     }
 

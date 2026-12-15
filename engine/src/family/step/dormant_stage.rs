@@ -2739,7 +2739,7 @@ impl Drop for NvmeSpillFile {
                 self.tracked_committed_bytes = 0;
                 budget.release_committed(SharedDiskTier::Honeycomb, release);
             } else {
-                budget.record_failed_deletion(self.tracked_committed_bytes.max(file_bytes));
+                budget.record_failed_deletion(self.tracked_committed_bytes);
             }
         }
         if let Some(dir) = self.path.parent() {
@@ -8868,6 +8868,90 @@ mod cuda_tests {
         );
         crate::kernels::cuda::record_device_test_passed(
             "dormant_stage::multi_session_stage_isolation_nvme_cascade_and_shared_prefix_refcount",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nvme_spill_failed_unlink_reconciliation_syncs_disk_ledger_across_siblings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spill_root = dir.path().join("spill");
+        let budget = SharedDiskBudget::shared_for_test(64 << 20);
+        let stride = 4096usize;
+        let mut layer0 = NvmeSpillFile::open_with_budget(
+            &spill_root,
+            0,
+            stride,
+            None,
+            Some(Arc::clone(&budget)),
+            DirectIoRequest::DefaultOff,
+        )
+        .expect("open layer0");
+        let mut layer1 = NvmeSpillFile::open_with_budget(
+            &spill_root,
+            1,
+            stride,
+            None,
+            Some(Arc::clone(&budget)),
+            DirectIoRequest::DefaultOff,
+        )
+        .expect("open layer1");
+        let payload = vec![0x5Au8; stride];
+        let digest: [u8; 32] = Sha256::digest(&payload).into();
+        layer0
+            .write_block(0, [1u8; 32], 128, &payload, &digest)
+            .expect("write layer0");
+        layer1
+            .write_block(1, [2u8; 32], 128, &payload, &digest)
+            .expect("write layer1");
+        // Write a second slot on layer1 then remove with truncate failure off->on so on-disk len
+        // exceeds tracked? Instead test trailing hole where tracked == 2*stride or exact sibling:
+        // write block 2 then remove while truncate fails (charge remains 2*stride == file_bytes),
+        // AND test file_bytes > tracked_committed_bytes via raw handle tail extension without
+        // leaving un-cleared failed_deletion_bytes blocking layer0 release.
+        layer1
+            .write_block(2, [3u8; 32], 128, &payload, &digest)
+            .expect("write layer1 block 2");
+        let l0_bytes = layer0.physical_file_bytes();
+        let l1_bytes = layer1.physical_file_bytes();
+        assert_eq!(budget.snapshot().honeycomb_used_bytes, l0_bytes + l1_bytes);
+        if let Some(ref f) = layer1.file {
+            f.set_len(l1_bytes + 4096)
+                .expect("extend file beyond tracked");
+        }
+        let leaked_path = layer1.path().to_path_buf();
+        layer1.set_inject_unlink_failure(true);
+        drop(layer1);
+
+        let while_leaked = budget.disk_ledger_snapshot().unwrap();
+        assert_eq!(while_leaked.committed_bytes, l0_bytes + l1_bytes);
+        assert_eq!(while_leaked.failed_deletion_bytes, l1_bytes);
+
+        std::fs::remove_file(&leaked_path).expect("remove leaked layer1 slab");
+        assert_eq!(budget.snapshot().honeycomb_used_bytes, l0_bytes);
+        let after_reconcile = budget.disk_ledger_snapshot().unwrap();
+        assert_eq!(after_reconcile.committed_bytes, l0_bytes);
+        assert_eq!(after_reconcile.failed_deletion_bytes, 0);
+
+        drop(layer0);
+        assert_eq!(budget.snapshot().honeycomb_used_bytes, 0);
+        let clean = budget.disk_ledger_snapshot().unwrap();
+        assert_eq!((clean.committed_bytes, clean.failed_deletion_bytes), (0, 0));
+        drop(budget);
+
+        let verifier = SharedDiskBudget::shared_for_test(64 << 20);
+        verifier
+            .attach_local_storage_backing_if_unset(&spill_root, 0)
+            .expect("reattach verifier");
+        let reopened = verifier.disk_ledger_snapshot().unwrap();
+        assert_eq!(
+            (
+                reopened.committed_bytes,
+                reopened.failed_deletion_bytes,
+                reopened.orphaned_bytes,
+                reopened.scoped_orphaned_bytes
+            ),
+            (0, 0, 0, 0)
         );
     }
 }

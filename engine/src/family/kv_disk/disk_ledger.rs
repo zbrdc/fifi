@@ -634,10 +634,24 @@ impl DiskLedger {
         lock: &DiskLedgerLock<'_>,
         total_committed: u64,
     ) -> Result<(), EngError> {
+        self.sync_committed_and_clear_failed_deletion_locked(lock, total_committed, 0)
+    }
+
+    /// Synchronizes durable committed bytes while atomically clearing `cleared_failed_bytes` from
+    /// `failed_deletion_bytes` and clamping `retained_bytes` and `failed_deletion_bytes` to committed.
+    pub(crate) fn sync_committed_and_clear_failed_deletion_locked(
+        &self,
+        lock: &DiskLedgerLock<'_>,
+        total_committed: u64,
+        cleared_failed_bytes: u64,
+    ) -> Result<(), EngError> {
         self.verify_not_degraded()?;
         let mut local = self.local.lock().unwrap_or_else(|e| e.into_inner());
         let clamped_retained = local.retained_bytes.min(total_committed);
-        let clamped_failed = local.failed_deletion_bytes.min(total_committed);
+        let clamped_failed = local
+            .failed_deletion_bytes
+            .saturating_sub(cleared_failed_bytes)
+            .min(total_committed);
         if local.committed_bytes == total_committed
             && local.retained_bytes == clamped_retained
             && local.failed_deletion_bytes == clamped_failed

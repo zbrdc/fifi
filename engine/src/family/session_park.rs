@@ -4936,7 +4936,7 @@ impl Drop for FreelistSpillStore {
             let failed_bytes = if unlinked {
                 0
             } else {
-                guard.tracked_committed_bytes.max(file_bytes)
+                guard.tracked_committed_bytes
             };
             drop(guard);
             if committed_to_release > 0 {
@@ -18976,18 +18976,55 @@ mod tests {
             1024,
             "failed Drop unlink must retain slab charge until file disappears"
         );
+        let failed_ledger = budget2
+            .disk_ledger_snapshot()
+            .expect("dir2-backed budget must expose DiskLedger");
+        assert_eq!(failed_ledger.committed_bytes, 1024);
+        assert_eq!(failed_ledger.failed_deletion_bytes, 1024);
         let _ = std::fs::remove_file(&slab_path);
         assert_eq!(
             budget2.snapshot().honeycomb_used_bytes,
             0,
             "a later snapshot releases the failed-unlink charge after cleanup"
         );
-        assert!(
-            budget2
-                .try_reserve_write(SharedDiskTier::KvDisk, 2048)
-                .is_ok(),
-            "the released charge restores cross-tier headroom"
+        let reconciled_ledger = budget2
+            .disk_ledger_snapshot()
+            .expect("dir2-backed budget must keep DiskLedger attached");
+        assert_eq!(
+            reconciled_ledger.committed_bytes, 0,
+            "reconcile_failed_unlinks must clear committed_bytes from DiskLedger"
         );
+        assert_eq!(
+            reconciled_ledger.failed_deletion_bytes, 0,
+            "reconcile_failed_unlinks must clear failed_deletion_bytes from DiskLedger"
+        );
+        let restored = budget2
+            .try_reserve_write(SharedDiskTier::KvDisk, 2048)
+            .expect("the released charge restores cross-tier headroom");
+        restored.commit(2048);
+        assert_eq!(
+            budget2.disk_ledger_snapshot().unwrap().committed_bytes,
+            2048,
+            "next commit after failed-unlink reconciliation must not double-count released charge"
+        );
+        budget2.release_committed(SharedDiskTier::KvDisk, 2048);
+        drop(budget2);
+        let budget3 = SharedDiskBudget::shared_for_test(2048);
+        budget3
+            .attach_local_storage_backing_if_unset(&dir2, 0)
+            .expect("reattach budget3");
+        let after_drop = budget3.disk_ledger_snapshot().unwrap();
+        assert_eq!(
+            (
+                after_drop.committed_bytes,
+                after_drop.failed_deletion_bytes,
+                after_drop.orphaned_bytes,
+                after_drop.scoped_orphaned_bytes
+            ),
+            (0, 0, 0, 0),
+            "clean teardown after failed-unlink reconciliation must leave zero phantom orphans"
+        );
+        drop(budget3);
         let _ = std::fs::remove_dir_all(&dir2);
     }
 
