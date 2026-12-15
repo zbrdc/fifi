@@ -309,6 +309,10 @@ impl PooledDeviceStep for CardDevice {
         Some(self.step.kv_backing_summary())
     }
 
+    fn cow_pool_block_headroom(&self) -> Option<(usize, usize, usize)> {
+        self.step.cow_pool_block_headroom()
+    }
+
     fn vmm_kv_telemetry_input(
         &self,
         total_parts: usize,

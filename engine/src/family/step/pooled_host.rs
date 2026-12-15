@@ -274,6 +274,11 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     ) -> Option<crate::family::mem::resource_ledger::PooledKvBackingSummary> {
         None
     }
+    /// Physical GPU CoW KV block pool headroom: `(available_blocks, per_session_target_blocks,
+    /// block_tokens)`, or `None` for non-CoW/linear-slab devices.
+    fn cow_pool_block_headroom(&self) -> Option<(usize, usize, usize)> {
+        None
+    }
     /// Non-physical-slab VMM KV telemetry when global KV physical backing is already owned
     /// additively by [`crate::family::mem::resource_ledger::ResourceLedgerVmmHooks`].
     fn vmm_kv_telemetry_input(
@@ -1333,6 +1338,10 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
                     self.stepper.device().part_bytes_at(c)
                 })
             })
+    }
+
+    fn cow_pool_block_headroom(&self) -> Option<(usize, usize, usize)> {
+        self.stepper.device().cow_pool_block_headroom()
     }
 
     fn vmm_kv_telemetry_input(

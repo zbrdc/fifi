@@ -550,6 +550,11 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     fn session_parking_armed(&self) -> bool {
         false
     }
+    /// Physical GPU CoW KV block pool headroom: `(available_blocks, per_session_target_blocks,
+    /// block_tokens)`, or `None` for non-CoW/linear-slab hosts.
+    fn cow_pool_block_headroom(&self) -> Option<(usize, usize, usize)> {
+        None
+    }
     /// Whether budgeted semantic GDN anchors are armed.
     fn semantic_anchors_armed(&self) -> bool {
         false
@@ -3143,6 +3148,25 @@ impl<E: PartHost> PooledSessions<E> {
         self.reclaim_idle_kv_only_with_credit(needed_cells, needed_bytes, 0)
     }
 
+    fn is_cow_blocks_short(&self, needed_cells: usize) -> bool {
+        if needed_cells == 0 {
+            return false;
+        }
+        self.step
+            .cow_pool_block_headroom()
+            .is_some_and(|(avail, target, bt)| {
+                let need = needed_cells.div_ceil(bt.max(1)).min(target);
+                avail < need
+            })
+    }
+
+    fn reclaim_idle_for_cow_blocks(&mut self, needed_tokens: usize) -> Result<()> {
+        if !self.is_cow_blocks_short(needed_tokens) {
+            return Ok(());
+        }
+        self.reclaim_idle_kv_only_with_credit(needed_tokens, 0, 0)
+    }
+
     fn reclaim_idle_kv_only_with_credit(
         &mut self,
         needed_cells: usize,
@@ -3169,7 +3193,8 @@ impl<E: PartHost> PooledSessions<E> {
                 let free_vram_short = self
                     .free_device_bytes()
                     .is_some_and(|free| free < needed_bytes);
-                if !free_cells_short && !free_vram_short {
+                let cow_blocks_short = self.is_cow_blocks_short(needed_cells);
+                if !free_cells_short && !free_vram_short && !cow_blocks_short {
                     break;
                 }
                 self.reclaim_unparked_idle_slot(&slot)?;
@@ -3198,6 +3223,7 @@ impl<E: PartHost> PooledSessions<E> {
                     let free_vram_short = self
                         .free_device_bytes()
                         .is_some_and(|free| free < needed_bytes.saturating_add(effective_floor));
+                    let cow_blocks_short = self.is_cow_blocks_short(needed_cells);
                     let gate_reclaim = under_pressure
                         && self.pressure_gate.should_continue_reclaim(
                             self.pool
@@ -3207,7 +3233,7 @@ impl<E: PartHost> PooledSessions<E> {
                             self.pool.total(),
                             self.is_vram_short(needed_bytes),
                         );
-                    if !free_cells_short && !free_vram_short && !gate_reclaim {
+                    if !free_cells_short && !free_vram_short && !cow_blocks_short && !gate_reclaim {
                         break;
                     }
                     self.record_arbitrage_shadow_for_warm_idle(0);
@@ -4575,6 +4601,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         };
         crate::family::session::check_prompt(total, limit)?;
         self.make_room(st, total + 1)?;
+        let cow_piece = toks
+            .len()
+            .min(ExecutorOps::prefill_piece(&self.step).unwrap_or(toks.len()));
+        self.reclaim_idle_for_cow_blocks(cow_piece)?;
         self.activate(&st.slot)?;
         ExecutorOps::prefill(&mut self.step, &mut st.core, toks)?;
         let credit_id = st.slot.inner.borrow().credit_id;
@@ -4598,6 +4628,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             .pending_answer_transition()
             .map_or(0, |t| t.len());
         self.make_room(st, st.core.history().len().saturating_add(trans_extra))?;
+        self.reclaim_idle_for_cow_blocks(trans_extra.max(1))?;
         self.activate(&st.slot)?;
         self.step.before_decode();
         // The session ends at the cells one session can reach, not at the cells it holds now:
@@ -5557,6 +5588,8 @@ mod tests {
         kv_summary_override: Option<crate::family::mem::resource_ledger::PooledKvBackingSummary>,
         reclaim_disposition_override: Option<crate::family::mem::moe_evict::ReclaimDisposition>,
         last_assessed_protected: std::cell::Cell<Option<u64>>,
+        cow_block_headroom: Option<(usize, usize, usize)>,
+        cow_blocks_freed_per_reclaim: usize,
     }
 
     impl Fake {
@@ -5620,6 +5653,8 @@ mod tests {
                 kv_summary_override: None,
                 reclaim_disposition_override: None,
                 last_assessed_protected: std::cell::Cell::new(None),
+                cow_block_headroom: None,
+                cow_blocks_freed_per_reclaim: 0,
             }
         }
 
@@ -6060,6 +6095,10 @@ mod tests {
             self.parking_armed
         }
 
+        fn cow_pool_block_headroom(&self) -> Option<(usize, usize, usize)> {
+            self.cow_block_headroom
+        }
+
         fn semantic_anchors_armed(&self) -> bool {
             self.anchoring_armed
         }
@@ -6170,6 +6209,13 @@ mod tests {
                     operation: "fake_sync_for_reclaim",
                     message: "simulated reader/transfer fence failure".into(),
                 });
+            }
+            if let Some((avail, target, bt)) = self.cow_block_headroom {
+                self.cow_block_headroom = Some((
+                    avail.saturating_add(self.cow_blocks_freed_per_reclaim),
+                    target,
+                    bt,
+                ));
             }
             Ok(())
         }
@@ -11151,5 +11197,59 @@ mod tests {
             s1.slot.inner.borrow().recurrent_credit.is_none(),
             "failed resize_for_request must release acquired recurrent_credit cleanly"
         );
+    }
+
+    #[test]
+    fn warm_idle_reclaims_for_cow_block_shortage_even_with_plentiful_cells_and_vram() {
+        let tel = Arc::new(SessionParkTelemetry::default());
+        tel.set_policy(crate::family::session_park::SessionParkPolicy {
+            mode: Some(SessionParkMode::Auto),
+            low_watermark_pct: 70,
+            high_watermark_pct: 85,
+            idle_timeout_ms: 60_000,
+        });
+        let mut fake = Fake::new(false);
+        fake.running.cells = 16_384;
+        fake.free_bytes = Some(4 << 30);
+        fake.parking_armed = true;
+        fake.anchoring_armed = true;
+        fake.telemetry = Some(Arc::clone(&tel));
+        let (mut eng, mut s0) =
+            PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
+        let mut s1 = eng.new_session().expect("s1");
+        let s2 = eng.new_session().expect("s2");
+        let cancel = AtomicBool::new(false);
+        eng.park_idle_session(&mut s0, ParkReason::IdleTurnEnd, &cancel)
+            .expect("park s0 into warm_idle");
+        eng.park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("park s1 into warm_idle");
+        assert_eq!(eng.warm_idle.len(), 2);
+
+        // Simulate a 20-block unified CoW+dormant pool (target=10 hot blocks/session, bt=128)
+        // where the two warm_idle sessions hold 13 blocks (leaving only 7 available < 8 needed
+        // for a 1024-token prefill piece), even though logical cells and VRAM are abundant.
+        eng.step.cow_block_headroom = Some((7, 10, 128));
+        eng.step.cow_blocks_freed_per_reclaim = 6;
+
+        // Requesting 1024 tokens (8 blocks) when avail=7 must evict exactly ONE warm_idle
+        // session (freeing 6 blocks -> avail=13 >= 8) and preserve the newer warm_idle session.
+        eng.reclaim_idle_for_cow_blocks(1024)
+            .expect("reclaim for CoW block shortage");
+        assert_eq!(
+            eng.step.cow_block_headroom,
+            Some((13, 10, 128)),
+            "reclaim must free physical CoW blocks until avail >= need"
+        );
+        assert_eq!(
+            eng.warm_idle.len(),
+            1,
+            "must stop evicting warm_idle once CoW block headroom is satisfied"
+        );
+
+        // Calling again when avail=13 >= target=10 must NOT over-evict the remaining warm_idle.
+        eng.reclaim_idle_for_cow_blocks(4096)
+            .expect("sufficient CoW headroom must be a no-op");
+        assert_eq!(eng.warm_idle.len(), 1);
+        drop(s2);
     }
 }

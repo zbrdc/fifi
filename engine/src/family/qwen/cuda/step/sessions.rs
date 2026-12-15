@@ -30,7 +30,7 @@ use crate::family::step::cow_kv::{
     export_step_snapshot, finish_window_draw_and_status, import_step_snapshot,
     multi_row_attend_dispatch, prepare_window_cow, prepare_window_step_params,
     restore_cow_park_anchor_opt, save_cow_park_anchor_opt, step_can_batch_window_caps,
-    step_kv_backing_summary,
+    step_cow_block_headroom, step_kv_backing_summary,
 };
 use crate::family::step::delta::{DeltaNames, Rule as DeltaRule, RuleNames as DeltaRuleNames};
 use crate::family::step::layout::StepStateLayout;
@@ -713,6 +713,10 @@ impl LoopStep<'_> {
     /// Reclassifies startup `LoopStep` state/slab allocations onto `ledger`.
     pub(crate) fn adopt_initial_ledger(&self, ledger: &Arc<ResourceLedger>) {
         adopt_step_initial_ledger(&self.state, self.cow_pool.as_ref(), ledger);
+    }
+
+    pub(crate) fn cow_pool_block_headroom(&self) -> Option<(usize, usize, usize)> {
+        step_cow_block_headroom(self.cow_pool.as_ref(), self.dormant.as_deref())
     }
 
     /// Free device memory now, or `None` when the card cannot be queried.

@@ -1204,6 +1204,10 @@ impl StepDormantExecutor {
         self.cow_backed
     }
 
+    pub(crate) fn hot_pool_blocks(&self) -> Option<usize> {
+        self.bounded.as_ref().map(|b| b.hot_pool_blocks)
+    }
+
     fn reset_bounded_hot_pool(
         &self,
         stream: &DeviceStream,

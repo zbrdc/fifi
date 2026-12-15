@@ -2426,6 +2426,24 @@ mod cuda {
         cow.ensure_writable_with_dormant(ctx, stream, start, end, pool.active_namespace(), dormant)
     }
 
+    /// Returns `(available_blocks, per_session_target_blocks, block_tokens)` for an active
+    /// `StepCowPool` so `PooledSessions` can reclaim `warm_idle` sessions into Honeycomb RAM/NVMe
+    /// before physical CoW pool exhaustion even when logical cells and total VRAM appear plentiful.
+    pub(crate) fn step_cow_block_headroom(
+        cow_pool: Option<&StepCowPool>,
+        dormant: Option<&StepDormantExecutor>,
+    ) -> Option<(usize, usize, usize)> {
+        let pool = cow_pool?;
+        let inner = pool.pool.borrow();
+        let avail = inner.available_blocks();
+        let usable = inner.usable_blocks();
+        let target = dormant
+            .filter(|d| d.is_cow_backed())
+            .and_then(StepDormantExecutor::hot_pool_blocks)
+            .map_or(usable, |hot| hot.min(usable));
+        Some((avail, target, KV8_BT_BLOCK_TOKENS))
+    }
+
     /// Enforces the dormant high-to-low watermark on an optional `StepCowPart`, returning
     /// `Ok(true)` iff any block was evicted to cold tiers.
     pub(crate) fn evict_cow_watermark_opt(
@@ -3391,7 +3409,7 @@ pub(crate) use cuda::{
     open_step_state_cow_or_dormant, prepare_window_cow, prepare_window_step_params,
     put_back_with_cow_dormant, restore_cow_park_anchor_opt, save_cow_park_anchor_opt,
     seal_prefill_cow_dormant_opt, step_can_batch_window_caps, step_can_capture_graph,
-    step_kv_backing_summary,
+    step_cow_block_headroom, step_kv_backing_summary,
 };
 
 #[cfg(test)]
