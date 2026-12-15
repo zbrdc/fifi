@@ -294,11 +294,6 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     fn resident_category_occupied_bytes(&self, _materialized_rows: usize) -> Option<(u64, u64)> {
         None
     }
-    /// Planned per-category requirement `(GlobalKv, SlidingWindowKv, RecurrentState)` fixed at
-    /// admission, when this step carries one from its existing admission plan.
-    fn planned_kv_category_bytes(&self) -> Option<(u64, u64, u64)> {
-        None
-    }
     /// Free device VRAM bytes now, when queryable.
     fn free_device_bytes(&self) -> Option<u64>;
     /// Total physical device VRAM capacity in bytes, when queryable.
@@ -1384,10 +1379,6 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         self.stepper
             .device()
             .resident_category_occupied_bytes(materialized_rows)
-    }
-
-    fn planned_kv_category_bytes(&self) -> Option<(u64, u64, u64)> {
-        self.stepper.device().planned_kv_category_bytes()
     }
 
     fn free_device_bytes(&self) -> Option<u64> {

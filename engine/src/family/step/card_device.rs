@@ -325,10 +325,6 @@ impl PooledDeviceStep for CardDevice {
             .resident_category_occupied_bytes(materialized_rows)
     }
 
-    fn planned_kv_category_bytes(&self) -> Option<(u64, u64, u64)> {
-        self.step.planned_kv_category_bytes()
-    }
-
     fn free_device_bytes(&self) -> Option<u64> {
         self.step.free_device_bytes()
     }

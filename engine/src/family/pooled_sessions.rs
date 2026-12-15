@@ -380,11 +380,6 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     fn resident_category_occupied_bytes(&self, _materialized_rows: usize) -> Option<(u64, u64)> {
         None
     }
-    /// Planned per-category requirement `(GlobalKv, SlidingWindowKv, RecurrentState)` from the
-    /// admission contract, when the host carries one.
-    fn planned_kv_category_bytes(&self) -> Option<(u64, u64, u64)> {
-        None
-    }
     /// The most cells a session may grow to, which become the pool: the context the step was
     /// built for. A step whose own state is smaller than its context (it grows on demand) says
     /// the context here; the default is the running part's cells.

@@ -598,11 +598,6 @@ impl<'a> LoopStep<'a> {
         ))
     }
 
-    /// Planned per-category requirement fixed at admission, if any.
-    pub(crate) fn planned_kv_category_bytes(&self) -> Option<(u64, u64, u64)> {
-        self.planned_categories
-    }
-
     /// Installs the admission plan and its planned per-category requirements before the step is
     /// returned to its owner; the next owner boundary publishes them through the existing slot.
     pub(crate) fn set_planned_admission(
