@@ -30,7 +30,7 @@ use super::progressive_kv::{
 };
 use super::recipe::{Layer, Mixer, Scoring};
 use super::rows::{Cuda, StepIo};
-use super::scratch::{Alloc, Core, Count, OnDevice, Widths, Zeroed};
+use super::scratch::{Core, Count, OnDevice, Zeroed};
 use super::sparse_exec::{SparseConfig, SparseExec, SparseGeometry};
 use super::state::State;
 use crate::EngError;
@@ -47,7 +47,6 @@ use crate::kernels::cuda::prefill::attn_prefill::{
 use crate::kernels::cuda::prefill::attn_prep_chunk::{
     AttnPrepChunkCall, AttnPrepChunkShape, PrepChunkMode,
 };
-use crate::kernels::cuda::prefill::gemm_q::{gemm_q_act_bytes, gemm_q_fixup_bytes_for_sm};
 use crate::kernels::cuda::resident::attn_decode::{AttnSpan, AttnSplit};
 use crate::kernels::cuda::resident::attn_decode_q8::paged::{
     PagedQ8Input, PagedQ8Page, PagedQ8Range, PagedQ8Scratch,
@@ -7854,28 +7853,6 @@ pub(crate) fn step_native_head_row(
     head.logits(io, last)
 }
 
-pub(crate) fn open_step_moe_gated(
-    ctx: &CudaContext,
-    experts: Option<(usize, usize)>,
-    hidden: usize,
-    inner: usize,
-    gated_shared: bool,
-    rows: usize,
-) -> Result<Option<(super::moe::Dims, super::moe::Scratch)>, EngError> {
-    let Some((experts, used)) = experts else {
-        return Ok(None);
-    };
-    let dims = super::moe::Dims {
-        hidden,
-        inner,
-        experts,
-        used,
-        gated_shared,
-    };
-    let scratch = super::moe::Scratch::new(&Zeroed(OnDevice(ctx)), dims, rows)?;
-    Ok(Some((dims, scratch)))
-}
-
 pub(crate) fn floats(
     buffer: &DeviceBuffer,
     at: usize,
@@ -7890,41 +7867,6 @@ pub(crate) fn bytes_range(buffer: &DeviceBuffer, len: usize) -> Result<DeviceRan
 
 pub(crate) fn le_f32(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
-}
-
-pub(crate) fn open_step_core_and_acts(
-    ctx: &CudaContext,
-    widths: [usize; 8],
-    nsm: usize,
-) -> Result<(Core, DeviceBuffer, DeviceBuffer), EngError> {
-    let [
-        rows,
-        hidden,
-        feed_forward,
-        proj,
-        conv,
-        value_width,
-        q_width,
-        vocab,
-    ] = widths;
-    let a = OnDevice(ctx);
-    let core = Core::new(
-        &Zeroed(OnDevice(ctx)),
-        Widths {
-            rows,
-            hidden,
-            streams: 1,
-            proj,
-            conv,
-            read: value_width,
-            product: feed_forward.max(hidden).max(value_width).max(q_width),
-            vocab,
-            fixup: gemm_q_fixup_bytes_for_sm(nsm)?,
-        },
-    )?;
-    let q8a = a.zeroed(gemm_q_act_bytes(q_width, rows)?)?;
-    let q8f = a.zeroed(gemm_q_act_bytes(feed_forward, rows)?)?;
-    Ok((core, q8a, q8f))
 }
 
 #[cfg(test)]

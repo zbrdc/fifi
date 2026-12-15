@@ -45,6 +45,7 @@ use crate::family::step::state::{AsyncStageOwner, State};
 use crate::family::step::tail::Tail;
 use crate::family::step::{attend, delta, keep};
 use crate::kernels::cuda::resident::embed::EmbedTable;
+#[cfg(test)]
 use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
 use crate::kernels::cuda::resident::step_params::{
     OFFSET_KV_LEN, OFFSET_POS, OFFSET_STATUS, STEP_PARAMS_BYTES, StepParams, ensure_rows,
@@ -64,7 +65,7 @@ use crate::family::step::cow_kv::{
 };
 use crate::family::step::dormant_exec::{
     self, DormantExecConfig, DormantMode, DormantPhysicalPlan, DormantSessionGuard,
-    StepDormantExecutor, StepPlanSpec, open_step_moe_gated, plan_step_rows,
+    StepDormantExecutor, StepPlanSpec, plan_step_rows,
 };
 #[cfg(test)]
 use crate::family::step::dormant_exec::{DormantStepReport, step_bytes_per_position};
@@ -1309,8 +1310,13 @@ impl<'a> LoopStep<'a> {
             weights,
             derived: None,
         };
-        let nr = prefill_rows;
-        let moe = open_step_moe_gated(&ctx, experts, h, shape.feed_forward, gated_shared, nr)?;
+        let moe_dims = experts.map(|(experts, used)| moe::Dims {
+            hidden: h,
+            inner: shape.feed_forward,
+            experts,
+            used,
+            gated_shared,
+        });
         for (slot, layer) in layers.iter().enumerate() {
             let slot_attn = attn_slot_dims.get(slot).copied().unwrap_or(attn_dims);
             layer.check_with_external_routed(&map, delta_dims, Some(slot_attn), external_routed)?;
@@ -1384,7 +1390,7 @@ impl<'a> LoopStep<'a> {
         let active_dormant_session = dormant
             .as_ref()
             .map(StepDormantExecutor::root_session_guard);
-        let experts_per_layer = moe.as_ref().map_or(1, |(d, _)| d.experts);
+        let experts_per_layer = moe_dims.map_or(1, |d| d.experts);
         let (visit_to_routed, routed_count, expert_bytes) = if external_routed {
             let (map_v, entries) = crate::family::step::expert_store::routed_visit_entries(&layers);
             let e_bytes = expert_store
@@ -1398,8 +1404,8 @@ impl<'a> LoopStep<'a> {
         };
         // Skip the `cache_rows == 1` VRAM probe inside `open_planned` so telemetry initializes
         // and logs once for the served step.
-        let moe_heat = match &moe {
-            Some((moe_dims, _)) if routed_count > 0 && cache_rows > 1 => {
+        let moe_heat = match moe_dims {
+            Some(moe_dims) if routed_count > 0 && cache_rows > 1 => {
                 let full_attend_slots = if attn_slot_window.is_empty() {
                     spec.attend_slots
                 } else {
@@ -1437,7 +1443,7 @@ impl<'a> LoopStep<'a> {
         let output_norm = side(weights, family, "output_norm.weight")?;
         let ones_router = ctx.upload(&le_f32(&vec![1.0; 2 * h]))?;
         let inv_freq = ctx.upload(&le_f32(&inv_freq_host))?;
-        let rows = prefill::open_rows(
+        let (rows, moe) = prefill::open_rows_and_moe(
             &ctx,
             &shape,
             dense_ff,
@@ -1447,6 +1453,7 @@ impl<'a> LoopStep<'a> {
             q8_kv || state.has_quantized_visit(),
             prefill_rows,
             prefill::indexer_scratch(&layers, cache_rows),
+            moe_dims,
         )?;
         let kv_transform = spec.kv_transform;
         let _ = ctx.is_integrated();

@@ -644,6 +644,199 @@ impl Core<DeviceBuffer> {
     }
 }
 
+/// Optional QSA sparse-attention indexer scratch dimensions for a shared `LoopStep` arena.
+#[cfg(feature = "native-cuda")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LoopStepIndexerDims {
+    pub(crate) heads: usize,
+    pub(crate) dim: usize,
+    pub(crate) cap_blocks: usize,
+    pub(crate) budget_blocks: usize,
+}
+
+/// Shape and feature specification for a shared `LoopStep` CUDA execution scratch arena.
+#[cfg(feature = "native-cuda")]
+#[derive(Clone, Copy)]
+pub(crate) struct LoopStepScratchSpec {
+    pub(crate) rows: usize,
+    pub(crate) hidden: usize,
+    pub(crate) ff: usize,
+    pub(crate) proj_width: usize,
+    pub(crate) conv_width: usize,
+    pub(crate) value_width: usize,
+    pub(crate) q_width: usize,
+    pub(crate) kv_width: usize,
+    pub(crate) vocab: usize,
+    pub(crate) fixup: usize,
+    pub(crate) q8_kv: bool,
+    pub(crate) indexer: Option<LoopStepIndexerDims>,
+    pub(crate) moe: Option<super::moe::Dims>,
+}
+
+/// Optional QSA sparse-attention indexer scratch buffers (`queries`, `scores`, `chosen`).
+#[cfg(feature = "native-cuda")]
+pub(crate) struct LoopStepIndexerRows<B = DeviceBuffer> {
+    pub(crate) queries: B,
+    pub(crate) scores: B,
+    pub(crate) chosen: B,
+}
+
+/// All transient execution scratch buffers of a shared `LoopStep` CUDA runner (rows + optional
+/// QSA indexer + optional MoE scratch), backed by a single lifetime-aliased `LoopArena` slab.
+#[cfg(feature = "native-cuda")]
+pub(crate) struct LoopStepScratch<B = DeviceBuffer> {
+    pub(crate) core: Core<B>,
+    pub(crate) streams: B,
+    pub(crate) routed: B,
+    pub(crate) router_normed: B,
+    pub(crate) router_q8: B,
+    pub(crate) router_logits: B,
+    pub(crate) route_cell: B,
+    pub(crate) attn_out: B,
+    pub(crate) gu: B,
+    pub(crate) act: B,
+    pub(crate) q_out: B,
+    pub(crate) q8a: B,
+    pub(crate) q8f: B,
+    pub(crate) part: B,
+    pub(crate) kv_q8: Option<(B, B)>,
+    pub(crate) indexer: Option<LoopStepIndexerRows<B>>,
+    pub(crate) moe: Option<super::moe::Scratch<B>>,
+}
+
+/// Declares all shared `LoopStep` execution scratch buffers across three lifetime classes:
+/// - Phase `(0, usize::MAX)` persistent: residual ping-pong, norms, branch outputs, `product_q8`,
+///   `fixup`, `logits`, `shortlist`, mHC routing buffers, and load-time-zeroed MoE buffers
+///   (`status`, `gated.1`, `shared` pinned automatically by [`ArenaCount::zeroed`]).
+/// - Phase `(1, 1)` mixer (Attention / Gated DeltaNet / QSA): `core.{proj, conv_out, read,
+///   read_q8}`, `attn_out`, `q_out`, `q8a`, `part`, `kv_q8`, and `indexer`.
+/// - Phase `(2, 2)` FFN / MoE: `gu`, `act`, `q8f`, and non-zeroed `moe::Scratch` buffers.
+///
+/// Mixer and FFN/MoE phases run sequentially within every layer and never overlap (even under
+/// `FIFI_CUDA_AUX_STREAM`, which overlaps only within-phase shared+routed FFN or Q/K/V work),
+/// and `prefill_compact_rows` borrows only one post-walk scratch buffer alongside Phase-0
+/// `resid` and `fixup`.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
+    a: &A,
+    s: &LoopStepScratchSpec,
+) -> Result<LoopStepScratch<A::Buf>, EngError> {
+    use crate::kernels::cuda::prefill::attn_prefill::CPF_ATTN_PART_CAP;
+    use crate::kernels::cuda::prefill::gemm_q::gemm_q_act_bytes;
+    use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
+
+    let rows = s.rows;
+    let h = s.hidden;
+    let router_q8_bytes = q8_1_bytes(2 * h, rows)
+        .ok_or_else(|| EngError::BadRequest("a q8 rows size overflows".to_owned()))?;
+    let core = Core::new_phased(
+        a,
+        Widths {
+            rows,
+            hidden: h,
+            streams: 1,
+            proj: s.proj_width,
+            conv: s.conv_width,
+            read: s.value_width,
+            product: s.ff.max(h).max(s.value_width).max(s.q_width),
+            vocab: s.vocab,
+            fixup: s.fixup,
+        },
+        [(0, usize::MAX), (1, 1), (1, 1)],
+    )?;
+    let (streams, routed, router_normed, router_q8, router_logits, route_cell) =
+        a.in_phase(0, usize::MAX, |a| {
+            Ok((
+                a.floats(rows * 2 * h)?,
+                a.floats(rows * h)?,
+                a.floats(rows * 2 * h)?,
+                a.bytes(router_q8_bytes)?,
+                a.floats(rows * 8)?,
+                a.floats(rows * 6)?,
+            ))
+        })?;
+    let (attn_out, q_out, q8a, part, kv_q8, indexer) = a.in_phase(1, 1, |a| {
+        let kv_q8 = s
+            .q8_kv
+            .then(|| {
+                Ok::<_, EngError>((a.floats(rows * s.kv_width)?, a.floats(rows * s.kv_width)?))
+            })
+            .transpose()?;
+        let indexer = s
+            .indexer
+            .map(|d| {
+                Ok::<_, EngError>(LoopStepIndexerRows {
+                    queries: a.floats(rows * d.heads * d.dim)?,
+                    scores: a.floats(rows * d.cap_blocks)?,
+                    chosen: a.bytes(rows * d.budget_blocks * 4)?,
+                })
+            })
+            .transpose()?;
+        Ok((
+            a.floats(rows * s.q_width)?,
+            a.floats(rows * s.q_width)?,
+            a.bytes(gemm_q_act_bytes(s.q_width, rows)?)?,
+            a.bytes(CPF_ATTN_PART_CAP)?,
+            kv_q8,
+            indexer,
+        ))
+    })?;
+    let (gu, act, q8f, moe) = a.in_phase(2, 2, |a| {
+        let moe = s
+            .moe
+            .map(|dims| super::moe::Scratch::new(a, dims, rows))
+            .transpose()?;
+        Ok((
+            a.floats(rows * 2 * s.ff)?,
+            a.floats(rows * s.ff)?,
+            a.bytes(gemm_q_act_bytes(s.ff, rows)?)?,
+            moe,
+        ))
+    })?;
+    Ok(LoopStepScratch {
+        core,
+        streams,
+        routed,
+        router_normed,
+        router_q8,
+        router_logits,
+        route_cell,
+        attn_out,
+        gu,
+        act,
+        q_out,
+        q8a,
+        q8f,
+        part,
+        kv_q8,
+        indexer,
+        moe,
+    })
+}
+
+/// Computes the exact packed `LoopArena` physical byte budget for a shared `LoopStep` scratch spec.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn plan_loop_step_scratch_bytes(spec: &LoopStepScratchSpec) -> Result<u64, EngError> {
+    plan(|a| declare_loop_step_scratch(a, spec))
+}
+
+/// Allocates a single lifetime-aliased `LoopArena` slab backing all shared `LoopStep` scratch
+/// buffers (rows + optional QSA indexer + optional MoE scratch) and returns `(scratch, plan_bytes)`.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn open_loop_step_scratch(
+    ctx: &CudaContext,
+    spec: &LoopStepScratchSpec,
+) -> Result<(LoopStepScratch<DeviceBuffer>, u64), EngError> {
+    let planned_bytes = plan_loop_step_scratch_bytes(spec)?;
+    crate::family::mem::alloc_sampler::sample("loop_step_scratch_before");
+    let scratch = alloc_phased!(ctx, |a| declare_loop_step_scratch(a, spec))?;
+    crate::family::mem::alloc_sampler::sample_with(
+        "loop_step_scratch_after",
+        &[("scratch_plan_bytes", planned_bytes as i64)],
+    );
+    Ok((scratch, planned_bytes))
+}
+
 #[cfg(all(test, feature = "native-cuda"))]
 mod tests {
     use super::*;
@@ -777,5 +970,177 @@ mod tests {
         assert_eq!(z_arena.bytes(0).unwrap().bytes(), 0);
         assert_eq!(z_arena.zeroed(0).unwrap().bytes(), 0);
         assert_eq!(z_arena.finish().unwrap().physical_device_bytes(), 0);
+    }
+
+    #[test]
+    fn loop_step_scratch_aliases_mixer_and_moe_phases_across_families() {
+        let specs = [
+            // Flint v1.1 GGUF MoE geometry (rows=1024, h=2048, ff=1536, 128E top-8, gated shared).
+            (
+                "flint_moe",
+                LoopStepScratchSpec {
+                    rows: 1024,
+                    hidden: 2048,
+                    ff: 1536,
+                    proj_width: 8192,
+                    conv_width: 1,
+                    value_width: 1,
+                    q_width: 4096,
+                    kv_width: 512,
+                    vocab: 151_936,
+                    fixup: 1_048_576,
+                    q8_kv: true,
+                    indexer: None,
+                    moe: Some(super::super::moe::Dims {
+                        hidden: 2048,
+                        inner: 768,
+                        experts: 128,
+                        used: 8,
+                        gated_shared: true,
+                    }),
+                },
+            ),
+            // Qwen4 / Flash-Next sparse-attention MoE geometry with QSA indexer.
+            (
+                "qwen4_qsa_moe",
+                LoopStepScratchSpec {
+                    rows: 1024,
+                    hidden: 2048,
+                    ff: 1024,
+                    proj_width: 12_288,
+                    conv_width: 8192,
+                    value_width: 4096,
+                    q_width: 4096,
+                    kv_width: 512,
+                    vocab: 248_320,
+                    fixup: 1_048_576,
+                    q8_kv: true,
+                    indexer: Some(LoopStepIndexerDims {
+                        heads: 4,
+                        dim: 128,
+                        cap_blocks: 2048,
+                        budget_blocks: 128,
+                    }),
+                    moe: Some(super::super::moe::Dims {
+                        hidden: 2048,
+                        inner: 512,
+                        experts: 256,
+                        used: 8,
+                        gated_shared: true,
+                    }),
+                },
+            ),
+            // Dense hybrid LoopStep geometry (SenseNova).
+            (
+                "sensenova_dense",
+                LoopStepScratchSpec {
+                    rows: 1024,
+                    hidden: 2048,
+                    ff: 6144,
+                    proj_width: 12_288,
+                    conv_width: 8192,
+                    value_width: 4096,
+                    q_width: 4096,
+                    kv_width: 512,
+                    vocab: 151_936,
+                    fixup: 1_048_576,
+                    q8_kv: true,
+                    indexer: None,
+                    moe: None,
+                },
+            ),
+        ];
+
+        for (label, spec) in specs {
+            let count = ArenaCount::default();
+            let _ = declare_loop_step_scratch(&count, &spec).expect(label);
+            let plan = count.plan().expect("plan");
+            let tensors = count.tensors();
+            let unaliased = count.unaliased_total();
+            let packed = plan.total as u64;
+            assert_eq!(
+                packed,
+                plan_loop_step_scratch_bytes(&spec).expect("plan bytes"),
+                "{label}: plan_loop_step_scratch_bytes mismatch"
+            );
+            assert!(
+                packed + 64 * 1024 * 1024 <= unaliased,
+                "{label}: expected >= 64 MiB aliasing savings (unaliased={unaliased}, packed={packed})"
+            );
+            // Verify strict alignment and non-overlap for every pair of overlapping phases.
+            for (i, ti) in tensors.iter().enumerate() {
+                let oi = plan.offsets[i];
+                assert_eq!(oi % ARENA_ALIGN, 0, "{label}: tensor {i} unaligned");
+                assert!(oi + ti.bytes <= plan.total, "{label}: tensor {i} OOB");
+                for (j, tj) in tensors.iter().enumerate().skip(i + 1) {
+                    if ti.first <= tj.last && tj.first <= ti.last {
+                        let oj = plan.offsets[j];
+                        assert!(
+                            oi + ti.bytes <= oj || oj + tj.bytes <= oi,
+                            "{label}: phase overlap collision between [{},{}] and [{},{}]",
+                            ti.first,
+                            ti.last,
+                            tj.first,
+                            tj.last
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cuda_open_loop_step_scratch_materializes_single_aliased_backing() {
+        if !crate::kernels::cuda::device_present(
+            "cuda_open_loop_step_scratch_materializes_single_aliased_backing",
+        ) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda ctx");
+        let spec = LoopStepScratchSpec {
+            rows: 64,
+            hidden: 2048,
+            ff: 1024,
+            proj_width: 8192,
+            conv_width: 4096,
+            value_width: 2048,
+            q_width: 4096,
+            kv_width: 512,
+            vocab: 32_768,
+            fixup: 262_144,
+            q8_kv: true,
+            indexer: Some(LoopStepIndexerDims {
+                heads: 4,
+                dim: 128,
+                cap_blocks: 256,
+                budget_blocks: 64,
+            }),
+            moe: Some(super::super::moe::Dims {
+                hidden: 2048,
+                inner: 512,
+                experts: 64,
+                used: 8,
+                gated_shared: true,
+            }),
+        };
+        let live_before = ctx.live_bytes();
+        let (sc, planned) = open_loop_step_scratch(&ctx, &spec).expect("open loop step scratch");
+        let live_after = ctx.live_bytes();
+        assert!(planned > 0);
+        // Single LoopArena backing: exact planned allocation with zero physical double-counting.
+        assert_eq!((live_after - live_before) as u64, planned);
+        assert_eq!(sc.core.resid[0].physical_device_bytes(), 0);
+        assert_eq!(sc.core.fixup.physical_device_bytes(), 0);
+        assert_eq!(sc.part.physical_device_bytes(), 0);
+        assert_eq!(sc.gu.physical_device_bytes(), 0);
+        let moe = sc.moe.as_ref().expect("moe scratch");
+        assert_eq!(moe.status.physical_device_bytes(), 0);
+        assert_eq!(moe.gate_up.physical_device_bytes(), 0);
+        // Phase-0 `fixup` and `resid` never overlap Phase-1 `part` or Phase-2 `gu`.
+        let fix_off = sc.core.fixup.range(0, 4).unwrap().offset();
+        let part_off = sc.part.range(0, 4).unwrap().offset();
+        let gu_off = sc.gu.range(0, 4).unwrap().offset();
+        assert_ne!(fix_off, part_off);
+        assert_ne!(fix_off, gu_off);
     }
 }

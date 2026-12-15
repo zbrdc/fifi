@@ -16,7 +16,10 @@ use crate::family::step::layout::QsaIndexerSpec;
 use crate::family::step::prefill_geometry::ROW_ADD_MAX;
 use crate::family::step::recipe::{Layer, Mixer, Model, Walk};
 use crate::family::step::rows::{FEW_ROWS, Out as StepOut, Rows as StepRows, StepIo};
-use crate::family::step::scratch::{Alloc, Core, OnDevice};
+use crate::family::step::scratch::{
+    Core, LoopStepIndexerDims as IndexerScratch, LoopStepScratch, LoopStepScratchSpec,
+    open_loop_step_scratch,
+};
 use crate::family::step::spec_host::{
     StepModelHost, TappedStep, VerifySpecState, decode_greedy_tapped_model, decode_tapped_model,
     feed_tapped_model, verify_onehot_chain_from_spec, verify_rows_greedy_tapped_model,
@@ -25,7 +28,6 @@ use crate::family::step::spec_host::{
 use crate::family::step::state::{DeltaCheckpoints, State};
 use crate::family::step::walk::{self, Half};
 use crate::family::step::{attend, delta, ffn, site};
-use crate::kernels::cuda::prefill::attn_prefill::CPF_ATTN_PART_CAP;
 use crate::weights::GgufHeader;
 
 /// Rows of one chunk unless the admitted geometry selects another size
@@ -44,27 +46,6 @@ pub(crate) const PREFILL_ROWS: usize =
 pub(super) fn exact_gemm() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("FIFI_SENSENOVA_PREFILL_GEMM").is_ok_and(|v| v == "dq"))
-}
-
-/// The indexer scratch a model's sparse visits share: the widest indexer of its layers and the
-/// block counts of the cache the step was opened with. Every visitation reads its own geometry;
-/// these sizes hold the largest.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct IndexerScratch {
-    pub(super) heads: usize,
-    pub(super) dim: usize,
-    /// Blocks the cache completes at its admission, `ceil(rows / ratio)`.
-    pub(super) cap_blocks: usize,
-    /// Blocks one token's selection keeps, at most `cap_blocks`.
-    pub(super) budget_blocks: usize,
-}
-
-/// The indexer's scratch buffers: the queries `f32 [rows][heads][dim]`, the block scores
-/// `f32 [rows][cap_blocks]` and the chosen blocks `i32 [rows][budget_blocks]`.
-pub(super) struct IndexerRows {
-    pub(super) queries: DeviceBuffer,
-    pub(super) scores: DeviceBuffer,
-    pub(super) chosen: DeviceBuffer,
 }
 
 /// The scratch the layers' indexer-scored visits need under a cache of `cache_rows`, or `None`
@@ -104,53 +85,30 @@ pub(super) fn indexer_scratch(layers: &[Layer], cache_rows: usize) -> Option<Ind
     scratch
 }
 
-/// The prefill scratch: every decode row buffer at `piece_rows` rows (the admitted geometry's
-/// piece size), the MMQ q8_1 columns of the four projection widths, and the attention partials
-/// at the part cap.
+/// The prefill scratch backed by a single lifetime-aliased `LoopArena` slab.
 pub(super) struct Rows {
-    /// Rows of one prefill piece this scratch holds.
     pub(super) piece_rows: usize,
-    pub(super) core: Core,
-    /// The two mHC streams of every row, adjacent as `[a || b]`.
-    pub(super) streams: DeviceBuffer,
-    /// The routed input rows of the current mHC visit.
-    pub(super) routed: DeviceBuffer,
-    pub(super) router_normed: DeviceBuffer,
-    pub(super) router_q8: DeviceBuffer,
-    pub(super) router_logits: DeviceBuffer,
-    pub(super) route_cell: DeviceBuffer,
-    /// The attention context rows of the chunk, before the o projection.
-    pub(super) attn_out: DeviceBuffer,
-    pub(super) gu: DeviceBuffer,
-    /// The activation rows; the decode FFN borrows the first row (the column-split SwiGLU
-    /// writes it, the vendored quantize reads it).
-    pub(super) act: DeviceBuffer,
-    pub(super) q_out: DeviceBuffer,
-    pub(super) q8a: DeviceBuffer,
-    pub(super) q8f: DeviceBuffer,
-    pub(super) part: DeviceBuffer,
-    pub(super) kv_q8: Option<(DeviceBuffer, DeviceBuffer)>,
-    /// The indexer's scratch, when the model scores any visit by an indexer.
-    pub(super) indexer: Option<IndexerRows>,
-    /// The SM count the attention launch plan fills.
+    sc: LoopStepScratch,
     nsm: usize,
+}
+
+impl std::ops::Deref for Rows {
+    type Target = LoopStepScratch;
+    fn deref(&self) -> &Self::Target {
+        &self.sc
+    }
 }
 
 impl Rows {
     pub(super) fn attn_out(&self) -> &DeviceBuffer {
-        &self.attn_out
+        &self.sc.attn_out
     }
 }
 
-/// The resident q8_1 bytes of `rows` rows of `k` values.
-fn q8_rows(k: usize, rows: usize) -> Result<usize, EngError> {
-    q8_1_bytes(k, rows).ok_or_else(|| EngError::BadRequest("a q8 rows size overflows".to_owned()))
-}
-
-/// Allocates the scratch for a step of `shape` with prefill pieces of `piece_rows` rows; `nsm`
-/// is the device's SM count, `indexer` the sparse visits' scratch when the model has one.
+/// Allocates the shared lifetime-aliased `LoopArena` scratch for a step of `shape` (prefill rows
+/// plus optional MoE scratch) with prefill pieces of `piece_rows` rows.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn open_rows(
+pub(super) fn open_rows_and_moe(
     ctx: &CudaContext,
     shape: &LoopShape,
     dense_ff: usize,
@@ -160,13 +118,12 @@ pub(super) fn open_rows(
     q8_kv: bool,
     piece_rows: usize,
     indexer: Option<IndexerScratch>,
-) -> Result<Rows, EngError> {
+    moe_dims: Option<moe::Dims>,
+) -> Result<(Rows, Option<(moe::Dims, moe::Scratch)>), EngError> {
     let h = shape.hidden;
     let ff = shape.feed_forward.max(dense_ff).max(shared_ff);
     let value_width = shape.delta_value_heads * shape.delta_value_dim;
     let q_width = shape.heads_q * shape.head_dim;
-    // A sparse visit projects the indexer's query and key rows beside q|gate, k and v, in the
-    // same strided row: the row holds the read's columns when the model scores by an indexer.
     let idx_cols = indexer.map_or(0, |i| i.heads * i.dim + i.dim);
     let proj_width = (qkvz_row(shape) + 2 * shape.delta_value_heads)
         .max(attn_row_for(shape, has_gate) + idx_cols);
@@ -176,44 +133,32 @@ pub(super) fn open_rows(
                 .to_owned(),
         ));
     }
-    let a = OnDevice(ctx);
-    let floats = |width: usize| a.zeroed(piece_rows * width * F32);
-    let (cd, vw, qw) = (shape.conv_dim().max(1), value_width.max(1), q_width);
-    let w = [piece_rows, h, ff, proj_width, cd, vw, qw, shape.vocab];
-    let (core, q8a, q8f) = crate::family::step::dormant_exec::open_step_core_and_acts(ctx, w, nsm)?;
-    Ok(Rows {
-        piece_rows,
-        core,
-        streams: floats(2 * h)?,
-        routed: floats(h)?,
-        router_normed: floats(2 * h)?,
-        router_q8: a.zeroed(q8_rows(2 * h, piece_rows)?)?,
-        router_logits: floats(8)?,
-        route_cell: floats(6)?,
-        attn_out: floats(q_width)?,
-        gu: floats(2 * ff)?,
-        act: floats(ff)?,
-        q_out: floats(q_width)?,
-        q8a,
-        q8f,
-        part: a.zeroed(CPF_ATTN_PART_CAP)?,
-        kv_q8: q8_kv
-            .then(|| {
-                let w = shape.heads_kv * shape.head_dim;
-                Ok::<_, EngError>((floats(w)?, floats(w)?))
-            })
-            .transpose()?,
-        indexer: indexer
-            .map(|dims| {
-                Ok::<_, EngError>(IndexerRows {
-                    queries: a.zeroed(piece_rows * dims.heads * dims.dim * F32)?,
-                    scores: a.zeroed(piece_rows * dims.cap_blocks * F32)?,
-                    chosen: a.zeroed(piece_rows * dims.budget_blocks * 4)?,
-                })
-            })
-            .transpose()?,
-        nsm,
-    })
+    let fixup = crate::kernels::cuda::prefill::gemm_q::gemm_q_fixup_bytes_for_sm(nsm)?;
+    let spec = LoopStepScratchSpec {
+        rows: piece_rows,
+        hidden: h,
+        ff,
+        proj_width,
+        conv_width: shape.conv_dim().max(1),
+        value_width: value_width.max(1),
+        q_width,
+        kv_width: shape.heads_kv * shape.head_dim,
+        vocab: shape.vocab,
+        fixup,
+        q8_kv,
+        indexer,
+        moe: moe_dims,
+    };
+    let (mut sc, _) = open_loop_step_scratch(ctx, &spec)?;
+    let moe = moe_dims.zip(sc.moe.take());
+    Ok((
+        Rows {
+            piece_rows,
+            sc,
+            nsm,
+        },
+        moe,
+    ))
 }
 
 impl LoopStep<'_> {
