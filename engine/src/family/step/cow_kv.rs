@@ -3326,6 +3326,7 @@ mod tests {
             stall_threshold: 0.10,
             zero_evicted: true,
             compact_vram: false,
+            host_attn: false,
             // Small RAM budget forces spill into local NVMe as well.
             park_budget_bytes: 512 * 1024,
             nvme_dir: Some(nvme_tmp.path().to_path_buf()),
