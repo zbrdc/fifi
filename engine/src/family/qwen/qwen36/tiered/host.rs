@@ -2737,6 +2737,39 @@ mod tests {
     }
 
     #[test]
+    fn prefetch_preserves_selected_slot_until_token_boundary() {
+        let mut f = fixture_with_rate(Duration::from_secs(60), 2, 0.0);
+        let mut device = MockDevice::default();
+        f.host.preload_all(&mut device).unwrap();
+        // Expert 2 outscores resident 0 but boundary swaps have no credit.
+        for id in [1, 1, 2] {
+            f.host
+                .begin_layer(0, &[id], &[1.0], &f.hidden, &f.hidden)
+                .unwrap();
+            f.host.finish_layer(0).unwrap();
+            f.host.end_token(&mut device).unwrap();
+        }
+        let plan = f
+            .host
+            .begin_layer(0, &[0], &[1.0], &f.hidden, &f.hidden)
+            .unwrap();
+        assert_eq!(plan.device_weights, [1.0]);
+        let before = filled(&device, &f.reference);
+        // Same ordering as the CUDA adapter: the plan is not yet consumed.
+        f.host.prefetch(&mut device, 0, &[2]).unwrap();
+        assert_eq!(
+            filled(&device, &f.reference),
+            before,
+            "selected slot overwritten"
+        );
+        assert_eq!(f.host.slot_row(0).unwrap()[0], plan.slot_ids[0]);
+        f.host.finish_layer(0).unwrap();
+        let report = f.host.end_token(&mut device).unwrap();
+        assert_eq!((report.guess_fills, report.guess_evicts), (0, 0));
+        f.host.check_consistency().unwrap();
+    }
+
+    #[test]
     fn prefetch_never_evicts_a_victim_whose_fill_is_still_in_flight() {
         // Two slots, both preloaded: experts 0 and 1 sit Published. Scoring: expert 1
         // routed three times, expert 2 twice (the first advice's promotee), expert 3
