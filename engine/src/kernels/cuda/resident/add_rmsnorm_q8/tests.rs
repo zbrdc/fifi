@@ -1282,24 +1282,29 @@ fn add_rmsnorm_f4_generalized_2560_and_256_match_reference() {
     }
     const CHILD_MARK: &str = "CUDA_RMSNORM_VEC128_TEST_CHILD";
     const TEST_NAME: &str = "kernels::cuda::resident::add_rmsnorm_q8::tests::add_rmsnorm_f4_generalized_2560_and_256_match_reference";
-    if std::env::var_os(CHILD_MARK).is_none()
-        && std::env::var("FIFI_CUDA_RMSNORM_VEC128").as_deref() != Ok("1")
-    {
-        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .args(["--exact", TEST_NAME, "--test-threads", "1"])
-            .env(CHILD_MARK, "1")
-            .env("FIFI_CUDA_RMSNORM_VEC128", "1")
-            .output()
-            .expect("spawn vec128 child");
-        assert!(
-            output.status.success(),
-            "vec128 child failed with {}\nstdout:\n{}\nstderr:\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    if std::env::var_os(CHILD_MARK).is_none() {
+        // Verify both automatic unset mode (on sm_86/sm_89) / explicit =1 opt-in AND explicit =0 rollback.
+        for mode in ["unset", "1", "0"] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().expect("test binary"));
+            cmd.args(["--exact", TEST_NAME, "--test-threads", "1"])
+                .env(CHILD_MARK, mode);
+            if mode == "unset" {
+                cmd.env_remove("FIFI_CUDA_RMSNORM_VEC128");
+            } else {
+                cmd.env("FIFI_CUDA_RMSNORM_VEC128", mode);
+            }
+            let output = cmd.output().expect("spawn vec128 child");
+            assert!(
+                output.status.success(),
+                "vec128 child (mode={mode}) failed with {}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         return;
     }
+    let child_mode = std::env::var(CHILD_MARK).unwrap_or_default();
 
     let ctx = CudaContext::new().expect("context");
     let stream = ctx.stream().expect("stream");
@@ -1307,7 +1312,16 @@ fn add_rmsnorm_f4_generalized_2560_and_256_match_reference() {
         let mixed = (i as u32).wrapping_mul(2_654_435_761).wrapping_add(salt) >> 8;
         mixed as f32 / 16_777_216.0
     };
-    for &(n, rows, write_q8) in &[(2560usize, 2usize, true), (2048, 2, false), (256, 8, false)] {
+    for &(n, rows, write_q8) in &[
+        (512usize, 2usize, true),
+        (2560, 2, true),
+        (4096, 2, true),
+        (8192, 2, true),
+        (2048, 2, false),
+        (4096, 2, false),
+        (8192, 2, false),
+        (256, 8, false),
+    ] {
         let eps = 1e-6f32;
         let h: Vec<f32> = (0..n * rows).map(|i| value(i, 31) * 6.0 - 3.0).collect();
         let delta: Vec<f32> = (0..n * rows).map(|i| value(i, 37) * 2.0 - 1.0).collect();
@@ -1452,6 +1466,230 @@ fn add_rmsnorm_f4_generalized_2560_and_256_match_reference() {
         assert!(
             (d_bits & 0x7FFF) > 0x7C00,
             "NaN row block {blk_idx} swallowed NaN into non-NaN d_half=0x{d_bits:04x}"
+        );
+    }
+
+    // Fallback alignment regression: 4-byte-aligned `h` (not 16B-aligned) at `n = 4096` must fall
+    // back to the 1024-thread wide kernel (not 128 threads), matching `add_rmsnorm_q8_wide`
+    // bit-identically under every mode (including `vec128_on == true` and `=0` rollback).
+    {
+        let n = 4096usize;
+        let rows = 1usize;
+        let need = add_rmsnorm_q8_needs(n, rows).expect("needs");
+        let h_pad: Vec<f32> = (0..n + 1).map(|i| value(i, 83) * 4.0 - 2.0).collect();
+        let weight: Vec<f32> = (0..n).map(|i| 0.5 + value(i, 89)).collect();
+        let h_wide_dev = testkit::upload_f32(&ctx, &h_pad);
+        let h_vec_dev = testkit::upload_f32(&ctx, &h_pad);
+        let w_dev = testkit::upload_f32(&ctx, &weight);
+        let norm_wide = testkit::upload_filled(&ctx, 0xAB, need.row);
+        let norm_vec = testkit::upload_filled(&ctx, 0xCD, need.row);
+        let q8_wide = testkit::upload_filled(&ctx, 0xA5, need.q8);
+        let q8_vec = testkit::upload_filled(&ctx, 0x5A, need.q8);
+        // Offset by 4 bytes (1 f32) -> 4B-aligned, NOT 16B-aligned.
+        ctx.add_rmsnorm_q8_wide(
+            &stream,
+            AddNormQ8Call {
+                n,
+                eps: 1e-6,
+                h: h_wide_dev.range(4, need.row).expect("h wide"),
+                delta: None,
+                weight: w_dev.range(0, need.weight).expect("w"),
+                norm_out: norm_wide.range(0, need.row).expect("norm wide"),
+                q8: q8_wide.range(0, need.q8).expect("q8 wide"),
+                rows,
+            },
+        )
+        .expect("wide 4B");
+        ctx.add_rmsnorm_q8_vec128(
+            &stream,
+            AddNormQ8Call {
+                n,
+                eps: 1e-6,
+                h: h_vec_dev.range(4, need.row).expect("h vec"),
+                delta: None,
+                weight: w_dev.range(0, need.weight).expect("w"),
+                norm_out: norm_vec.range(0, need.row).expect("norm vec"),
+                q8: q8_vec.range(0, need.q8).expect("q8 vec"),
+                rows,
+            },
+        )
+        .expect("vec 4B fallback");
+        stream.synchronize().expect("sync 4B");
+        assert_eq!(
+            testkit::read_bytes(&ctx, &norm_vec, need.row),
+            testkit::read_bytes(&ctx, &norm_wide, need.row),
+            "mode={child_mode}: unaligned n=4096 vec128 fallback must match 1024-thread wide bit-exact"
+        );
+        assert_eq!(
+            testkit::read_bytes(&ctx, &q8_vec, need.q8),
+            testkit::read_bytes(&ctx, &q8_wide, need.q8),
+            "mode={child_mode}: unaligned n=4096 vec128 q8 fallback must match 1024-thread wide bit-exact"
+        );
+    }
+
+    // Explicit `=0` rollback check at 16B-aligned `n = 4096` (must match `1024`-thread wide
+    // bit-exact) and `n = 2560` (must match `256`-thread baseline bit-exact).
+    if child_mode == "0" {
+        for &(n, wide_ref) in &[(4096usize, true), (2560usize, false)] {
+            let need = add_rmsnorm_q8_needs(n, 1).expect("needs");
+            let h: Vec<f32> = (0..n).map(|i| value(i, 97) * 4.0 - 2.0).collect();
+            let w: Vec<f32> = (0..n).map(|i| 0.5 + value(i, 101)).collect();
+            let h_ref_dev = testkit::upload_f32(&ctx, &h);
+            let h_vec_dev = testkit::upload_f32(&ctx, &h);
+            let w_dev = testkit::upload_f32(&ctx, &w);
+            let norm_ref = testkit::upload_filled(&ctx, 0xAB, need.row);
+            let norm_vec = testkit::upload_filled(&ctx, 0xCD, need.row);
+            let q8_ref_dev = testkit::upload_filled(&ctx, 0xA5, need.q8);
+            let q8_vec_dev = testkit::upload_filled(&ctx, 0x5A, need.q8);
+            let ref_call = AddNormQ8Call {
+                n,
+                eps: 1e-6,
+                h: h_ref_dev.range(0, need.row).expect("h"),
+                delta: None,
+                weight: w_dev.range(0, need.weight).expect("w"),
+                norm_out: norm_ref.range(0, need.row).expect("norm"),
+                q8: q8_ref_dev.range(0, need.q8).expect("q8"),
+                rows: 1,
+            };
+            let vec_call = AddNormQ8Call {
+                n,
+                eps: 1e-6,
+                h: h_vec_dev.range(0, need.row).expect("h"),
+                delta: None,
+                weight: w_dev.range(0, need.weight).expect("w"),
+                norm_out: norm_vec.range(0, need.row).expect("norm"),
+                q8: q8_vec_dev.range(0, need.q8).expect("q8"),
+                rows: 1,
+            };
+            if wide_ref {
+                ctx.add_rmsnorm_q8_wide(&stream, ref_call)
+                    .expect("wide ref");
+            } else {
+                ctx.add_rmsnorm_q8(&stream, ref_call).expect("256 ref");
+            }
+            ctx.add_rmsnorm_q8_vec128(&stream, vec_call)
+                .expect("vec rollback");
+            stream.synchronize().expect("sync rollback");
+            assert_eq!(
+                testkit::read_bytes(&ctx, &norm_vec, need.row),
+                testkit::read_bytes(&ctx, &norm_ref, need.row),
+                "n={n}: FIFI_CUDA_RMSNORM_VEC128=0 rollback norm_out mismatch"
+            );
+            assert_eq!(
+                testkit::read_bytes(&ctx, &q8_vec_dev, need.q8),
+                testkit::read_bytes(&ctx, &q8_ref_dev, need.q8),
+                "n={n}: FIFI_CUDA_RMSNORM_VEC128=0 rollback q8 mismatch"
+            );
+        }
+    }
+
+    // CUDA Graph capture + replay safety for both `add_rmsnorm_q8_vec128` (n=2560) and
+    // `add_rmsnorm_f32_vec128` (n=256).
+    {
+        let n_q8 = 2560usize;
+        let need_q8 = add_rmsnorm_q8_needs(n_q8, 1).expect("needs q8");
+        let h_q8_host: Vec<f32> = (0..n_q8).map(|i| value(i, 107) * 2.0 - 1.0).collect();
+        let w_q8_host: Vec<f32> = (0..n_q8).map(|i| 0.5 + value(i, 109)).collect();
+        let h_q8 = testkit::upload_f32(&ctx, &h_q8_host);
+        let w_q8 = testkit::upload_f32(&ctx, &w_q8_host);
+        let norm_q8_eager = testkit::upload_filled(&ctx, 0xAB, need_q8.row);
+        let norm_q8_graph = testkit::upload_filled(&ctx, 0xCD, need_q8.row);
+        let q8_eager = testkit::upload_filled(&ctx, 0xA5, need_q8.q8);
+        let q8_graph = testkit::upload_filled(&ctx, 0x5A, need_q8.q8);
+
+        let n_f32 = 256usize;
+        let need_f32 = add_rmsnorm_q8_needs(n_f32, 4).expect("needs f32");
+        let h_f32_host: Vec<f32> = (0..n_f32 * 4).map(|i| value(i, 113) * 2.0 - 1.0).collect();
+        let w_f32_host: Vec<f32> = (0..n_f32).map(|i| 0.5 + value(i, 127)).collect();
+        let h_f32 = testkit::upload_f32(&ctx, &h_f32_host);
+        let w_f32 = testkit::upload_f32(&ctx, &w_f32_host);
+        let norm_f32_eager = testkit::upload_filled(&ctx, 0xAB, need_f32.row);
+        let norm_f32_graph = testkit::upload_filled(&ctx, 0xCD, need_f32.row);
+        let dummy_q8 = testkit::upload_filled(&ctx, 0x00, need_f32.q8);
+
+        ctx.add_rmsnorm_q8_vec128(
+            &stream,
+            AddNormQ8Call {
+                n: n_q8,
+                eps: 1e-6,
+                h: h_q8.range(0, need_q8.row).expect("h"),
+                delta: None,
+                weight: w_q8.range(0, need_q8.weight).expect("w"),
+                norm_out: norm_q8_eager.range(0, need_q8.row).expect("norm"),
+                q8: q8_eager.range(0, need_q8.q8).expect("q8"),
+                rows: 1,
+            },
+        )
+        .expect("eager q8");
+        ctx.add_rmsnorm_f32_vec128(
+            &stream,
+            AddNormQ8Call {
+                n: n_f32,
+                eps: 1e-6,
+                h: h_f32.range(0, need_f32.row).expect("h"),
+                delta: None,
+                weight: w_f32.range(0, need_f32.weight).expect("w"),
+                norm_out: norm_f32_eager.range(0, need_f32.row).expect("norm"),
+                q8: dummy_q8.range(0, need_f32.q8).expect("q8"),
+                rows: 4,
+            },
+        )
+        .expect("eager f32");
+        stream.synchronize().expect("sync eager");
+
+        let (graph, ()) = ctx
+            .capture(
+                &stream,
+                crate::kernels::cuda::CapturePlan {
+                    pins: &[],
+                    holds: Vec::new(),
+                },
+                || {
+                    ctx.add_rmsnorm_q8_vec128(
+                        &stream,
+                        AddNormQ8Call {
+                            n: n_q8,
+                            eps: 1e-6,
+                            h: h_q8.range(0, need_q8.row)?,
+                            delta: None,
+                            weight: w_q8.range(0, need_q8.weight)?,
+                            norm_out: norm_q8_graph.range(0, need_q8.row)?,
+                            q8: q8_graph.range(0, need_q8.q8)?,
+                            rows: 1,
+                        },
+                    )?;
+                    ctx.add_rmsnorm_f32_vec128(
+                        &stream,
+                        AddNormQ8Call {
+                            n: n_f32,
+                            eps: 1e-6,
+                            h: h_f32.range(0, need_f32.row)?,
+                            delta: None,
+                            weight: w_f32.range(0, need_f32.weight)?,
+                            norm_out: norm_f32_graph.range(0, need_f32.row)?,
+                            q8: dummy_q8.range(0, need_f32.q8)?,
+                            rows: 4,
+                        },
+                    )
+                },
+            )
+            .expect("capture vec128 graph");
+        graph.launch(&stream).expect("replay vec128 graph");
+        stream.synchronize().expect("sync graph");
+        assert_eq!(
+            testkit::read_bytes(&ctx, &norm_q8_graph, need_q8.row),
+            testkit::read_bytes(&ctx, &norm_q8_eager, need_q8.row),
+            "mode={child_mode}: captured graph norm_q8 must match eager bit-exact"
+        );
+        assert_eq!(
+            testkit::read_bytes(&ctx, &q8_graph, need_q8.q8),
+            testkit::read_bytes(&ctx, &q8_eager, need_q8.q8),
+            "mode={child_mode}: captured graph q8 must match eager bit-exact"
+        );
+        assert_eq!(
+            testkit::read_bytes(&ctx, &norm_f32_graph, need_f32.row),
+            testkit::read_bytes(&ctx, &norm_f32_eager, need_f32.row),
+            "mode={child_mode}: captured graph norm_f32 must match eager bit-exact"
         );
     }
 }

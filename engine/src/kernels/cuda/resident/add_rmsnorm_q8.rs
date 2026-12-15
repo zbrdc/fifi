@@ -132,9 +132,9 @@ impl CudaContext {
         self.add_rmsnorm_q8_sized(stream, call, 0, 1024, true)
     }
 
-    /// [`Self::add_rmsnorm_q8`] with 128 threads in each row's block: enables 16-byte `float4`
-    /// loads and 2-thread `block_q8_1` packing at `n == 2048`, adding in another float order for
-    /// tolerance-gated lanes.
+    /// [`Self::add_rmsnorm_q8`] with the vectorized `float4` kernel (`n % 512 == 0` in `512..=8192`),
+    /// automatically active on verified discrete `sm_86`/`sm_89` (`FIFI_CUDA_RMSNORM_VEC128`,
+    /// `=0` rolls back cleanly to `1024`-thread wide at `n >= 4096` or `256`-thread baseline).
     pub(crate) fn add_rmsnorm_q8_vec128(
         &self,
         stream: &DeviceStream,
@@ -143,15 +143,9 @@ impl CudaContext {
         self.add_rmsnorm_q8_sized(stream, call, 0, 128, true)
     }
 
-    /// [`Self::add_rmsnorm_f32`] with the opt-in vectorized `float4` kernel (`n % 512 == 0` in
-    /// `512..=8192` or single-warp `n == 256`) for tolerance-gated lanes.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "staged opt-in vec128 f32 RMSNorm wrapper for OPT8 qualification"
-        )
-    )]
+    /// [`Self::add_rmsnorm_f32`] with the vectorized `float4` kernel (`n % 512 == 0` in
+    /// `512..=8192` or single-warp `n == 256`), automatically active on verified discrete
+    /// `sm_86`/`sm_89` (`FIFI_CUDA_RMSNORM_VEC128`, `=0` rolls back to `256`-thread baseline).
     pub(crate) fn add_rmsnorm_f32_vec128(
         &self,
         stream: &DeviceStream,

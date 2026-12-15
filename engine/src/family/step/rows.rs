@@ -865,8 +865,20 @@ pub(crate) const MATVEC_ROWS: usize = 8;
 /// few rows then norm with the bits of a one-row step, and faster than in the narrow block.
 #[cfg(feature = "native-cuda")]
 const WIDE_NORM: usize = 4096;
-#[cfg(feature = "native-cuda")]
+#[cfg(any(test, feature = "native-cuda"))]
 const WIDE_ROWS: usize = 16;
+
+/// Returns `true` when `Cuda::norm` routes `(n, d)` through `add_rmsnorm_q8_vec128`.
+#[cfg(any(test, feature = "native-cuda"))]
+pub(crate) fn norm_uses_vec128(n: usize, d: usize) -> bool {
+    n <= WIDE_ROWS && (512..=8192).contains(&d) && d.is_multiple_of(512)
+}
+
+/// Returns `true` when `Cuda::norm_f32` routes `(n, d)` through `add_rmsnorm_f32_vec128`.
+#[cfg(any(test, feature = "native-cuda"))]
+pub(crate) fn norm_f32_uses_vec128(n: usize, d: usize) -> bool {
+    n <= WIDE_ROWS && (d == 256 || ((512..=8192).contains(&d) && d.is_multiple_of(512)))
+}
 
 /// One RMS norm: rows of `d` values at `x`, plus the rows at `delta` when given, scaled by
 /// `weight`. With `delta`, the sum also lands back in `x`.
@@ -1313,11 +1325,11 @@ impl Device for Cuda {
             q8: q8_out,
             rows: n,
         };
+        if norm_uses_vec128(n, norm.d) {
+            return io.ctx.add_rmsnorm_q8_vec128(io.stream, call);
+        }
         if wide {
             return io.ctx.add_rmsnorm_q8_wide(io.stream, call);
-        }
-        if n <= WIDE_ROWS && norm.d == 2048 {
-            return io.ctx.add_rmsnorm_q8_vec128(io.stream, call);
         }
         io.ctx.add_rmsnorm_q8(io.stream, call)
     }
@@ -1339,6 +1351,9 @@ impl Device for Cuda {
             q8: q8_out,
             rows: n,
         };
+        if norm_f32_uses_vec128(n, norm.d) {
+            return io.ctx.add_rmsnorm_f32_vec128(io.stream, call);
+        }
         io.ctx.add_rmsnorm_f32(io.stream, call)
     }
 
@@ -5266,5 +5281,28 @@ mod swiglu_fusion_tests {
             );
         }
         crate::kernels::cuda::record_device_test_passed(TEST);
+    }
+
+    #[test]
+    fn norm_vec128_dispatch_boundaries() {
+        assert!(!norm_uses_vec128(1, 256));
+        assert!(norm_uses_vec128(1, 512));
+        assert!(!norm_uses_vec128(1, 768));
+        assert!(norm_uses_vec128(1, 2048));
+        assert!(norm_uses_vec128(1, 2560));
+        assert!(norm_uses_vec128(16, 4096));
+        assert!(norm_uses_vec128(16, 8192));
+        assert!(!norm_uses_vec128(17, 4096));
+        assert!(!norm_uses_vec128(1, 8704));
+
+        assert!(norm_f32_uses_vec128(1, 256));
+        assert!(norm_f32_uses_vec128(16, 256));
+        assert!(!norm_f32_uses_vec128(17, 256));
+        assert!(norm_f32_uses_vec128(1, 512));
+        assert!(!norm_f32_uses_vec128(1, 768));
+        assert!(norm_f32_uses_vec128(8, 2560));
+        assert!(norm_f32_uses_vec128(16, 8192));
+        assert!(!norm_f32_uses_vec128(17, 8192));
+        assert!(!norm_f32_uses_vec128(1, 8704));
     }
 }

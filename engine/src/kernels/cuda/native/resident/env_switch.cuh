@@ -74,6 +74,22 @@ inline bool parse_default_off_named(const char *name, const char *raw) {
     return parse_default_on_named(name, raw);
 }
 
+enum class SwitchOverride : int {
+    ForceOff = -1,
+    Unset = 0,
+    ForceOn = 1,
+};
+
+// Tri-state override for capability-scoped automatic CUDA switches (`env_override.unwrap_or(default)`):
+// - nullptr / genuinely unset -> SwitchOverride::Unset (caller applies hardware-qualified default)
+// - trimmed ASCII case-insensitive "1", "true", or "on" -> SwitchOverride::ForceOn
+// - trimmed ASCII case-insensitive "0", "false", or "off" -> SwitchOverride::ForceOff
+// - any other set value -> emits a stderr diagnostic naming `name` and fails closed (ForceOff).
+inline SwitchOverride parse_tri_state_named(const char *name, const char *raw) {
+    if (raw == nullptr) return SwitchOverride::Unset;
+    return parse_default_on_named(name, raw) ? SwitchOverride::ForceOn : SwitchOverride::ForceOff;
+}
+
 
 // Read-once-per-call-site helper enforcing once-only evaluation and diagnostic reporting.
 struct DefaultOnSwitchCache {

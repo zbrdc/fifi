@@ -11,6 +11,7 @@
  */
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <stddef.h>
@@ -338,12 +339,44 @@ __global__ void add_rmsnorm_f32_256_f4_32_k(float * __restrict__ base_h,
   reinterpret_cast<float4 *>(norm_out)[1] = ov1;
 }
 
+bool device_qualified_for_rmsnorm_vec128() {
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    static std::atomic<int8_t> cache[64] = {};
+    if (dev < 64) {
+        const int8_t cached = cache[dev].load(std::memory_order_relaxed);
+        if (cached != 0) {
+            return cached > 0;
+        }
+    }
+    int major = 0, minor = 0, integrated = 1;
+    const bool queried =
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess;
+    if (!queried) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    const bool ok = integrated == 0 && major == 8 && (minor == 6 || minor == 9);
+    if (dev < 64) {
+        cache[dev].store(ok ? int8_t{1} : int8_t{-1}, std::memory_order_relaxed);
+    }
+    return ok;
+}
+
 bool rmsnorm_vec128_enabled() {
-    // Opt-in experimental path (`experimental-with-gates`); set FIFI_CUDA_RMSNORM_VEC128=1
-    // before startup to enable generalized vectorized float4 RMSNorm. Read ONCE per process.
-    static const bool enabled = fifi_cuda_env::parse_default_off_named(
+    // Capability-scoped tri-state resolution (`env_override.unwrap_or(qualified_default)`):
+    // automatically enabled on verified discrete sm_86 / sm_89 when unset; explicit =1 opts in
+    // on other CUDA devices; explicit =0/false/off or malformed value rolls back fail-safe.
+    static const fifi_cuda_env::SwitchOverride env_ov = fifi_cuda_env::parse_tri_state_named(
         "FIFI_CUDA_RMSNORM_VEC128", std::getenv("FIFI_CUDA_RMSNORM_VEC128"));
-    return enabled;
+    if (env_ov == fifi_cuda_env::SwitchOverride::ForceOn) return true;
+    if (env_ov == fifi_cuda_env::SwitchOverride::ForceOff) return false;
+    return device_qualified_for_rmsnorm_vec128();
 }
 
 template <bool RoundedQ8, bool WriteQ8 = true>
@@ -395,25 +428,25 @@ int launch_add_rmsnorm_q8(const inference_cuda_add_rmsnorm_q8_args *args, void *
         const bool f4_aligned = (h_stride & 3) == 0 && aligned(args->h, 16) &&
                                 (args->delta == NULL || aligned(args->delta, 16)) &&
                                 aligned(args->w, 16);
+        const bool vec128_on = rmsnorm_vec128_enabled();
         const bool baseline_2048 = WriteQ8 && args->threads == kVec128Threads && n == 2048;
-        const bool opt_f4 = args->threads == kVec128Threads && rmsnorm_vec128_enabled() &&
+        const bool opt_f4 = args->threads == kVec128Threads && vec128_on &&
                             n >= 512 && n <= 8192 && (n % 512) == 0;
         if (f4_aligned && (baseline_2048 || opt_f4)) {
             add_rmsnorm_q8_f4_k<RoundedQ8, WriteQ8>
                 <<<dim3((unsigned)rows), dim3((unsigned)(n / 16)), 0, (cudaStream_t)stream>>>(
                     (float *)args->h, (const float *)args->delta, (const float *)args->w, n,
                     args->eps, (float *)args->norm_out, (block_q8_1 *)args->q8, h_stride);
-        } else if (!WriteQ8 && args->threads == kVec128Threads && rmsnorm_vec128_enabled() &&
+        } else if (!WriteQ8 && args->threads == kVec128Threads && vec128_on &&
                    f4_aligned && n == 256) {
             add_rmsnorm_f32_256_f4_32_k<<<dim3((unsigned)rows), dim3(32u), 0, (cudaStream_t)stream>>>(
                 (float *)args->h, (const float *)args->delta, (const float *)args->w, args->eps,
                 (float *)args->norm_out, h_stride);
         } else {
-            const unsigned fallback_threads =
-                (args->threads == 0 ||
-                 (args->threads == kVec128Threads && !rmsnorm_vec128_enabled()))
-                    ? kThreads
-                    : (unsigned)args->threads;
+            unsigned fallback_threads = (args->threads == 0) ? (unsigned)kThreads : (unsigned)args->threads;
+            if (args->threads == kVec128Threads) {
+                fallback_threads = (WriteQ8 && n >= 4096) ? (unsigned)kWideThreads : (unsigned)kThreads;
+            }
             add_rmsnorm_q8_k<RoundedQ8, WriteQ8><<<dim3((unsigned)rows), dim3(fallback_threads), 0, (cudaStream_t)stream>>>(
                 (float *)args->h, (const float *)args->delta, (const float *)args->w, n, args->eps,
                 (float *)args->norm_out, (block_q8_1 *)args->q8, h_stride);
