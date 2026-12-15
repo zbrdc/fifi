@@ -864,12 +864,6 @@ impl StepDiskTier {
         self
     }
 
-    /// Returns the configured row-major `PageChunk` frame height, when armed.
-    #[allow(dead_code)]
-    pub(crate) fn row_major_frame_rows(&self) -> Option<usize> {
-        self.row_major_frame_rows
-    }
-
     fn has_prefill_calibration(&self) -> bool {
         self.cost.has_prefill_calibration()
     }

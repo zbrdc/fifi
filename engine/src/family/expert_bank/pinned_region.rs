@@ -265,14 +265,6 @@ impl PinnedMissStager {
         up.saturating_add(bridge)
     }
 
-    /// Total CUDA page-locked host RAM bytes held by `store` plus this miss stager.
-    #[allow(dead_code)]
-    pub(crate) fn pinned_host_bytes_with(&self, store: &[crate::kernels::cuda::PinnedBuf]) -> u64 {
-        store.iter().fold(self.pinned_host_bytes(), |acc, buf| {
-            acc.saturating_add(buf.len() as u64)
-        })
-    }
-
     /// Reads `len` bytes from `file` at `file_offset` into reusable host scratch before any
     /// device copy is queued, leaving device state untouched on read failure.
     pub(crate) fn stage_file_at(

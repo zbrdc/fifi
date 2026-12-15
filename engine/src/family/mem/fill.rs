@@ -306,7 +306,8 @@ impl FreeMarks {
         self.record(&format!("{live} sessions live"), free)
     }
 
-    /// The least free bytes seen so far.
+    /// The least free bytes seen so far. Only the tests read it since the q36 receipt line stopped.
+    #[cfg(test)]
     pub(crate) fn low(&self) -> Option<u64> {
         self.low
     }

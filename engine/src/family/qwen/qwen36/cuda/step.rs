@@ -1281,12 +1281,6 @@ impl<'a> QwenResidentStep<'a> {
         }
     }
 
-    /// The least free VRAM seen while serving.
-    #[allow(dead_code, reason = "the receipt line and the tests read it")]
-    pub(crate) fn free_vram_low(&self) -> Option<u64> {
-        self.free_marks.low()
-    }
-
     /// The host bytes the tiered runtime pins (the staging ring and the route scratch); zero
     /// without a tiered runtime.
     pub(crate) fn tiered_pinned_bytes(&self) -> u64 {

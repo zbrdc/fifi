@@ -1141,12 +1141,6 @@ impl StepDormantExecutor {
         }
     }
 
-    #[cfg(all(test, unix))]
-    #[allow(dead_code)]
-    pub(crate) fn shared_disk_budget(&self) -> Option<&Arc<SharedDiskBudget>> {
-        self.shared_disk_budget.as_ref()
-    }
-
     fn has_any_cold_blocks(&self) -> bool {
         self.stages
             .borrow()
