@@ -715,6 +715,20 @@ impl TierPlan {
         self.vram.vram_left
     }
 
+    /// The settled whole-position VRAM/host KV split, exposed so step admission and ledger
+    /// adoption consume the same `plan_vram` answer instead of re-deriving it.
+    pub(crate) fn vram_plan(&self) -> VramPlan {
+        self.vram
+    }
+
+    pub(crate) fn kv_vram_positions(&self) -> u64 {
+        self.vram.kv_vram_positions
+    }
+
+    pub(crate) fn kv_host_positions(&self) -> u64 {
+        self.vram.kv_host_positions
+    }
+
     pub(crate) fn shape(&self) -> TierShape {
         self.shape
     }

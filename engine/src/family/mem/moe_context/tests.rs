@@ -125,6 +125,14 @@ fn the_plan_accounts_for_every_byte() {
         24 * GIB
     );
     assert!(plan.vram_left() < plan.shape().slot_cost());
+    let vram = plan.vram_plan();
+    assert_eq!(plan.kv_vram_positions(), vram.kv_vram_positions);
+    assert_eq!(plan.kv_host_positions(), vram.kv_host_positions);
+    assert_eq!(
+        plan.kv_vram_positions() + plan.kv_host_positions(),
+        131_072,
+        "TierPlan exposes the same whole-position KV split plan_vram settled"
+    );
     // 62 GiB hold the whole 24,576-record store beside the process terms and the 8 GiB floor,
     // so the one ladder takes the inclusive tier and the spare is what that plan leaves.
     assert_eq!(plan.store_tier(), TierChoice::Inclusive);

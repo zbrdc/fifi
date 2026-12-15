@@ -683,11 +683,11 @@ fn minicpm5_q8_policy_with(
     Ok((q8_default_on, resolution))
 }
 
-fn minicpm5_q8_default_on(
+fn minicpm5_q8_policy(
     ctx: &CudaContext,
     spec: MiniCPM5Spec,
     context_tokens: usize,
-) -> Result<bool, EngError> {
+) -> Result<(bool, KvPrecisionResolution), EngError> {
     let cc = ctx
         .device_attributes_cached()
         .ok()
@@ -696,8 +696,15 @@ fn minicpm5_q8_default_on(
     let explicit_override = crate::family::step::parse_step_kv_format_override(
         std::env::var("FIFI_STEP_KV_FORMAT").ok().as_deref(),
     );
-    let (q8_default_on, _resolution) =
-        minicpm5_q8_policy_with(spec, cc, integrated, context_tokens, explicit_override)?;
+    minicpm5_q8_policy_with(spec, cc, integrated, context_tokens, explicit_override)
+}
+
+fn minicpm5_q8_default_on(
+    ctx: &CudaContext,
+    spec: MiniCPM5Spec,
+    context_tokens: usize,
+) -> Result<bool, EngError> {
+    let (q8_default_on, _resolution) = minicpm5_q8_policy(ctx, spec, context_tokens)?;
     Ok(q8_default_on)
 }
 
@@ -817,12 +824,13 @@ pub(crate) fn open_minicpm5_planned_with_experts<'a>(
     expert_store: &mut Option<CompactedExpertStore>,
     prefill_rows: usize,
 ) -> Result<LoopStep<'a>, EngError> {
-    let q8_default_on = minicpm5_q8_default_on(&ctx, spec, requested.unwrap_or(trained))?;
+    let (q8_default_on, resolution) = minicpm5_q8_policy(&ctx, spec, requested.unwrap_or(trained))?;
     let init = minicpm5_step_spec(spec, false, q8_default_on)?;
+    let plan_spec = init.plan_spec.with_precision_resolution(&resolution);
     LoopStep::open_spec_planned(
         ctx,
         weights,
-        init.plan_spec,
+        plan_spec,
         trained,
         requested,
         keep_free,

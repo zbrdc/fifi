@@ -171,6 +171,12 @@ pub(crate) struct LoopStep<'a> {
     state_backing_generation: u64,
     /// The execution owner's accounting publication point; see `AccountingSlot`.
     accounting: crate::family::mem::accounting_report::AccountingSlot,
+    /// Physical tier placement admitted for this step (`None` for direct opens or dormant recall,
+    /// whose existing [`DormantPhysicalPlan`] remains authoritative).
+    planned_tier_plan: Option<dormant_exec::StepKvTierPlan>,
+    /// Planned per-category requirement at admission for `(GlobalKv, SlidingWindowKv,
+    /// RecurrentState)`, published as `finalized_requirement_bytes` at the owner boundary.
+    planned_categories: Option<(u64, u64, u64)>,
     /// Shared authoritative [`ResourceLedger`] created at open when `FIFI_CUDA_VMM=1` is opted in,
     /// reused by [`DeviceStepper`] and [`PooledSessions`] so VMM hooks never split accounting.
     vmm_ledger: Option<Arc<ResourceLedger>>,
@@ -506,22 +512,44 @@ impl<'a> LoopStep<'a> {
         }
     }
 
-    pub(crate) fn q8_kv(ctx: Option<&CudaContext>, model: &Model) -> Result<bool, EngError> {
+    /// The one precision-policy resolution for this model on this target. Startup and admission
+    /// consume this resolution and its effective pair; neither re-decides precision.
+    pub(crate) fn kv_precision_resolution(
+        ctx: Option<&CudaContext>,
+        model: &Model,
+        request: crate::family::kv_format::policy::KvStepRequest,
+    ) -> Result<crate::family::kv_format::policy::KvPrecisionResolution, EngError> {
         let (_, slots) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
-        crate::family::kv_format::policy::step_int8_kv(
+        crate::family::kv_format::policy::step_kv_resolution(
             "step.kv_precision",
             &model.shape,
             &model.identity,
             model.experts,
             ctx.and_then(|ctx| ctx.device_ref().ok()),
             slots.attend,
+            0,
+            request,
+            crate::family::step::step_kv_experimental_opt_in(),
+        )
+    }
+
+    fn q8_from_resolution(
+        resolution: &crate::family::kv_format::policy::KvPrecisionResolution,
+    ) -> bool {
+        resolution.effective == crate::family::kv_format::KvPlanePair::INT8_G32
+    }
+
+    pub(crate) fn q8_kv(ctx: Option<&CudaContext>, model: &Model) -> Result<bool, EngError> {
+        let resolution = Self::kv_precision_resolution(
+            ctx,
+            model,
             crate::family::kv_format::policy::KvStepRequest::of_override(
                 crate::family::step::parse_step_kv_format_override(
                     std::env::var("FIFI_STEP_KV_FORMAT").ok().as_deref(),
                 ),
             ),
-            crate::family::step::step_kv_experimental_opt_in(),
-        )
+        )?;
+        Ok(Self::q8_from_resolution(&resolution))
     }
 
     /// [`Self::q8_kv`] for a caller that already knows which form it asks for.
@@ -531,17 +559,31 @@ impl<'a> LoopStep<'a> {
         model: &Model,
         request: crate::family::kv_format::policy::KvStepRequest,
     ) -> Result<bool, EngError> {
-        let (_, slots) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
-        crate::family::kv_format::policy::step_int8_kv(
-            "step.kv_precision",
-            &model.shape,
-            &model.identity,
-            model.experts,
-            ctx.and_then(|ctx| ctx.device_ref().ok()),
-            slots.attend,
-            request,
-            crate::family::step::step_kv_experimental_opt_in(),
-        )
+        let resolution = Self::kv_precision_resolution(ctx, model, request)?;
+        Ok(Self::q8_from_resolution(&resolution))
+    }
+
+    /// The tier placement admitted for this step, when it came through the planned entrypoint.
+    #[allow(
+        dead_code,
+        reason = "admission receipt consumed by later physical-backing and qualification steps"
+    )]
+    pub(crate) fn planned_tier_plan(&self) -> Option<dormant_exec::StepKvTierPlan> {
+        self.planned_tier_plan
+    }
+
+    /// Installs the admission plan and its planned per-category requirements before the step is
+    /// returned to its owner; the next owner boundary publishes them through the existing slot.
+    pub(crate) fn set_planned_admission(
+        &mut self,
+        tier_plan: Option<dormant_exec::StepKvTierPlan>,
+        categories: Option<(u64, u64, u64)>,
+    ) {
+        self.planned_tier_plan = tier_plan;
+        self.planned_categories = categories;
+        if tier_plan.is_some() || categories.is_some() {
+            self.accounting.mark_dirty();
+        }
     }
 
     /// This step's accounting publication point, for the owner thread to publish into.
@@ -600,10 +642,20 @@ impl<'a> LoopStep<'a> {
         let sliding_occupied = self.state.sliding_kv_occupied_bytes(materialized);
         // Live follows the same conservative scope check as above; an unavailable occupancy
         // figure stays absent and withholds authorization for that category.
-        let row = |category, backed_bytes, occupied_bytes| CategoryAccounting {
+        let planned = self.planned_categories;
+        let finalized = |index: usize, bytes: u64| -> Option<u64> {
+            let planned = planned?;
+            let planned_bytes = match index {
+                0 => planned.0,
+                1 => planned.1,
+                _ => planned.2,
+            };
+            (planned_bytes > 0 && bytes > 0).then_some(planned_bytes)
+        };
+        let row = |index, category, backed_bytes, occupied_bytes| CategoryAccounting {
             domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
             category,
-            finalized_requirement_bytes: None,
+            finalized_requirement_bytes: finalized(index, backed_bytes),
             backed_bytes,
             occupied_bytes,
             live_bytes: if protected { occupied_bytes } else { None },
@@ -620,13 +672,14 @@ impl<'a> LoopStep<'a> {
                 allocation_generation: generation,
                 snapshot_sequence: 0,
                 categories: vec![
-                    row(ResourceCategory::GlobalKv, global_kv, global_occupied),
+                    row(0, ResourceCategory::GlobalKv, global_kv, global_occupied),
                     row(
+                        1,
                         ResourceCategory::SlidingWindowKv,
                         sliding_window_kv,
                         sliding_occupied,
                     ),
-                    row(ResourceCategory::RecurrentState, recurrent_state, None),
+                    row(2, ResourceCategory::RecurrentState, recurrent_state, None),
                 ],
             },
         )
@@ -776,7 +829,14 @@ impl<'a> LoopStep<'a> {
         expert_store: &mut Option<CompactedExpertStore>,
         prefill_rows: usize,
     ) -> Result<Self, EngError> {
-        let spec = Self::plan_spec(model, Self::q8_kv(Some(&ctx), model)?)?;
+        let request = crate::family::kv_format::policy::KvStepRequest::of_override(
+            crate::family::step::parse_step_kv_format_override(
+                std::env::var("FIFI_STEP_KV_FORMAT").ok().as_deref(),
+            ),
+        );
+        let resolution = Self::kv_precision_resolution(Some(&ctx), model, request)?;
+        let q8 = Self::q8_from_resolution(&resolution);
+        let spec = Self::plan_spec(model, q8)?.with_precision_resolution(&resolution);
         Self::open_spec_planned(
             ctx,
             weights,
@@ -906,6 +966,16 @@ impl<'a> LoopStep<'a> {
             (planned.funded_sessions, keep_free),
         )?;
         step.funded_sessions = Some(planned.funded_sessions);
+        let planned_categories = if planned.tier_plan.is_some() {
+            Some(dormant_exec::step_planned_category_bytes(
+                &step.spec,
+                planned.rows,
+                planned.q8_kv,
+            )?)
+        } else {
+            None
+        };
+        step.set_planned_admission(planned.tier_plan, planned_categories);
         step.emit_fallback_telemetry();
         Ok(step)
     }
@@ -1381,6 +1451,8 @@ impl<'a> LoopStep<'a> {
         ctx.ensure_aux_lane()?;
         Ok(Self {
             accounting: crate::family::mem::accounting_report::AccountingSlot::new(),
+            planned_tier_plan: None,
+            planned_categories: None,
             stream,
             layers,
             delta_dims,

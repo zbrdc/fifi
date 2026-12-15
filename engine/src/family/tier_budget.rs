@@ -83,6 +83,68 @@ pub struct VramPlan {
     pub vram_left: u64,
 }
 
+/// The shared whole-position KV division between the device and their remaining backing tier.
+///
+/// `vram_for_kv` is the device bytes the caller has already reserved for KV after every fixed
+/// commitment and the expert bank minimum. The split takes the largest whole number of positions
+/// that fit in that device budget and assigns the remainder to the spill tier, failing with
+/// [`BudgetError::KvDoesNotFit`] when the remainder exceeds `spill_allowed`. This is the one
+/// arithmetic both [`plan_vram`] and step admission use; no second split planner exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvTierSplit {
+    /// Total KV bytes the configured positions require.
+    pub kv_bytes: u64,
+    /// Whole KV positions backed on the device.
+    pub vram_positions: u64,
+    /// Whole KV positions backed on the spill tier(s).
+    pub spill_positions: u64,
+    /// Device KV bytes (`vram_positions * bytes_per_position`).
+    pub vram_bytes: u64,
+    /// Spill KV bytes (`spill_positions * bytes_per_position`).
+    pub spill_bytes: u64,
+}
+
+/// Splits a whole-position KV requirement across device bytes and spill backing.
+///
+/// `spill_allowed` is the total bytes the caller has authorized on the spill tiers (host RAM,
+/// local NVMe, or their sum when the caller has a whole-position split between them). Unknown or
+/// unavailable spill capacity must be passed as `0`, never assumed.
+pub fn split_kv_tiers(
+    vram_for_kv: u64,
+    kv: &KvPlan,
+    spill_allowed: u64,
+) -> Result<KvTierSplit, BudgetError> {
+    if kv.bytes_per_position == 0 {
+        return Err(bad_input("budget: kv bytes_per_position must be nonzero"));
+    }
+    let kv_bytes = kv
+        .positions
+        .checked_mul(kv.bytes_per_position)
+        .ok_or_else(|| bad_input("budget: kv positions * bytes_per_position overflows u64"))?;
+    let vram_positions = (vram_for_kv / kv.bytes_per_position).min(kv.positions);
+    let vram_bytes = vram_positions
+        .checked_mul(kv.bytes_per_position)
+        .ok_or_else(|| bad_input("budget: vram kv bytes overflow u64"))?;
+    let spill_positions = kv.positions - vram_positions;
+    let spill_bytes = spill_positions
+        .checked_mul(kv.bytes_per_position)
+        .ok_or_else(|| bad_input("budget: spill kv bytes overflow u64"))?;
+    if spill_bytes > spill_allowed {
+        return Err(BudgetError::KvDoesNotFit {
+            kv_bytes,
+            vram_for_kv: vram_bytes,
+            host_allowed: spill_allowed,
+        });
+    }
+    Ok(KvTierSplit {
+        kv_bytes,
+        vram_positions,
+        spill_positions,
+        vram_bytes,
+        spill_bytes,
+    })
+}
+
 /// WHY: REV4 c.4 orders the tiers exactly this way — KV is 8-bit on every
 /// backend and takes VRAM first, the expert bank gets the remainder, and KV
 /// spills to host RAM only when it does not fit; a decode that started without
@@ -136,26 +198,10 @@ pub fn plan_vram(
 
     // KV takes VRAM first but never the bytes the minimum bank owns; that is
     // the only lever that pushes KV positions to the host (REV4 c.4).
-    let kv_bytes = kv
-        .positions
-        .checked_mul(kv.bytes_per_position)
-        .ok_or_else(|| bad_input("budget: kv positions * bytes_per_position overflows u64"))?;
-    let vram_for_kv = kv_bytes.min(free_vram - min_bank_bytes);
-    let kv_vram_positions = vram_for_kv / kv.bytes_per_position;
-    let kv_vram_bytes = kv_vram_positions
-        .checked_mul(kv.bytes_per_position)
-        .ok_or_else(|| bad_input("budget: vram kv bytes overflow u64"))?;
-    let kv_host_positions = kv.positions - kv_vram_positions;
-    let host_kv_bytes = kv_host_positions
-        .checked_mul(kv.bytes_per_position)
-        .ok_or_else(|| bad_input("budget: host kv bytes overflow u64"))?;
-    if host_kv_bytes > host_kv_allowed {
-        return Err(BudgetError::KvDoesNotFit {
-            kv_bytes,
-            vram_for_kv: kv_vram_bytes,
-            host_allowed: host_kv_allowed,
-        });
-    }
+    let split = split_kv_tiers(free_vram - min_bank_bytes, kv, host_kv_allowed)?;
+    let kv_vram_positions = split.vram_positions;
+    let kv_vram_bytes = split.vram_bytes;
+    let kv_host_positions = split.spill_positions;
 
     // The bank gets what is left, floored to whole slots, uniform over the
     // layers; `bank_free >= min_bank_bytes` holds by construction above.

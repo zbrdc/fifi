@@ -5132,6 +5132,17 @@ impl StepPlanSpec {
         self
     }
 
+    /// Binds the plan spec to the one precision resolution the caller already made through
+    /// [`crate::family::kv_format::policy::KvPrecisionPolicy::resolve`]. Admission and layout
+    /// then consume the resolved pair; they never re-decide or silently downgrade precision.
+    pub(crate) const fn with_precision_resolution(
+        mut self,
+        resolution: &crate::family::kv_format::policy::KvPrecisionResolution,
+    ) -> Self {
+        self.kv_pair = Some(resolution.effective);
+        self
+    }
+
     /// Attaches canonical KV transform / stored-representation metadata to this plan spec.
     pub(crate) const fn with_kv_transform(mut self, kv_transform: KvTransformMeta) -> Self {
         self.kv_transform = kv_transform;
@@ -5528,6 +5539,51 @@ fn count_state_bytes(spec: &StepPlanSpec, rows: usize, q8_kv: bool) -> Result<u6
     let layout = spec.state_layout(rows, q8_kv)?;
     State::from_layout(&count, &layout)?;
     Ok(count.total())
+}
+
+/// Planned per-category physical requirement for an admitted step layout, in the order
+/// `(GlobalKv, SlidingWindowKv, RecurrentState)`. These are the exact backing figures the state
+/// layout allocates at `rows` (the dense admitted capacity); progressive/VMM starts may
+/// materialize less initially, and the accounting report keeps planned requirements distinct
+/// from actual backing.
+pub(crate) fn step_planned_category_bytes(
+    spec: &StepPlanSpec,
+    rows: usize,
+    q8_kv: bool,
+) -> Result<(u64, u64, u64), EngError> {
+    let layout = spec.state_layout(rows, q8_kv)?;
+    let mut global_kv = 0u64;
+    let mut sliding_window_kv = 0u64;
+    for visit in layout.attention() {
+        let visit_bytes = (visit.k_plane_bytes as u64)
+            .checked_add(visit.v_plane_bytes as u64)
+            .and_then(|v| v.checked_add(visit.index_key_bytes as u64))
+            .ok_or_else(|| {
+                EngError::MemoryPlan(format!("{}: planned KV category overflow", spec.family))
+            })?;
+        if visit.sliding.is_some() {
+            sliding_window_kv = sliding_window_kv.checked_add(visit_bytes).ok_or_else(|| {
+                EngError::MemoryPlan(format!(
+                    "{}: planned sliding-window KV overflow",
+                    spec.family
+                ))
+            })?;
+        } else {
+            global_kv = global_kv.checked_add(visit_bytes).ok_or_else(|| {
+                EngError::MemoryPlan(format!("{}: planned global KV overflow", spec.family))
+            })?;
+        }
+    }
+    let recurrent_state = (layout.recurrent_slab_bytes() as u64)
+        .checked_add(layout.extra_fixed().aligned_bytes as u64)
+        .and_then(|v| v.checked_add(layout.qsa_raw_rings_bytes() as u64))
+        .ok_or_else(|| {
+            EngError::MemoryPlan(format!(
+                "{}: planned recurrent category overflow",
+                spec.family
+            ))
+        })?;
+    Ok((global_kv, sliding_window_kv, recurrent_state))
 }
 
 /// Fixed device bytes per [`State`] independent of KV cache row count (e.g., DeltaNet recurrent
@@ -6205,6 +6261,128 @@ pub(crate) fn dormant_should_bypass_progressive_kv(
     Ok(two_session_dense > free_vram)
 }
 
+/// Measured physical-tier capacity and existing commitments for one step admission.
+///
+/// The device figure is the caller's live free VRAM. Outstanding device commitments are
+/// subtracted because a reservation made but not yet materialized is still owed; staging and
+/// transient peak bytes are charged because they occupy VRAM before the admitted KV survives.
+/// Host and local-NVMe spill capacities are expressed only when the caller has an existing
+/// physically-backed tier and explicitly authorizes that tier for live KV; an absent or
+/// unauthorized tier contributes exactly zero bytes. This is a pure value: constructing it
+/// performs no I/O and allocates nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StepTierBudget {
+    pub(crate) free_device_bytes: u64,
+    pub(crate) outstanding_device_bytes: u64,
+    pub(crate) staging_device_bytes: u64,
+    pub(crate) transient_device_bytes: u64,
+    pub(crate) host_available_bytes: Option<u64>,
+    pub(crate) host_outstanding_bytes: u64,
+    pub(crate) host_kv_authorized: bool,
+    pub(crate) local_nvme_available_bytes: Option<u64>,
+    pub(crate) local_nvme_outstanding_bytes: u64,
+    pub(crate) local_nvme_kv_authorized: bool,
+}
+
+impl StepTierBudget {
+    /// A device-only snapshot for the legacy scalar planner entrypoints and live starts that do
+    /// not yet have a physically-backed host/NVMe KV spill tier.
+    pub(crate) const fn device_only(free_device_bytes: u64) -> Self {
+        Self {
+            free_device_bytes,
+            outstanding_device_bytes: 0,
+            staging_device_bytes: 0,
+            transient_device_bytes: 0,
+            host_available_bytes: None,
+            host_outstanding_bytes: 0,
+            host_kv_authorized: false,
+            local_nvme_available_bytes: None,
+            local_nvme_outstanding_bytes: 0,
+            local_nvme_kv_authorized: false,
+        }
+    }
+
+    /// Device bytes left for fixed state and admitted KV after existing commitments and the
+    /// staging/transient peaks the admission must cover.
+    pub(crate) fn device_budget_bytes(&self, family: &str) -> Result<u64, EngError> {
+        self.free_device_bytes
+            .checked_sub(self.outstanding_device_bytes)
+            .and_then(|v| v.checked_sub(self.staging_device_bytes))
+            .and_then(|v| v.checked_sub(self.transient_device_bytes))
+            .ok_or_else(|| {
+                EngError::MemoryPlan(format!(
+                    "{family}: tier admission commitments exceed free device bytes \
+                     ({} free - {} outstanding - {} staging - {} transient)",
+                    self.free_device_bytes,
+                    self.outstanding_device_bytes,
+                    self.staging_device_bytes,
+                    self.transient_device_bytes,
+                ))
+            })
+    }
+
+    /// Authorized, physically-backed host spill capacity after host commitments. Unknown or
+    /// unauthorized host capacity is zero, never an assumed OS figure.
+    pub(crate) fn host_kv_capacity_bytes(&self, family: &str) -> Result<u64, EngError> {
+        if !self.host_kv_authorized {
+            return Ok(0);
+        }
+        let Some(available) = self.host_available_bytes else {
+            return Ok(0);
+        };
+        available
+            .checked_sub(self.host_outstanding_bytes)
+            .ok_or_else(|| {
+                EngError::MemoryPlan(format!(
+                    "{family}: host commitments {} exceed available host KV tier {available}",
+                    self.host_outstanding_bytes
+                ))
+            })
+    }
+
+    /// Authorized, physically-backed local-NVMe spill capacity after NVMe commitments. Unknown
+    /// or unauthorized NVMe capacity is zero, never an assumed filesystem figure.
+    pub(crate) fn local_nvme_kv_capacity_bytes(&self, family: &str) -> Result<u64, EngError> {
+        if !self.local_nvme_kv_authorized {
+            return Ok(0);
+        }
+        let Some(available) = self.local_nvme_available_bytes else {
+            return Ok(0);
+        };
+        available
+            .checked_sub(self.local_nvme_outstanding_bytes)
+            .ok_or_else(|| {
+                EngError::MemoryPlan(format!(
+                    "{family}: local NVMe commitments {} exceed available NVMe KV tier {available}",
+                    self.local_nvme_outstanding_bytes
+                ))
+            })
+    }
+}
+
+/// Physical placement of one admitted step KV plan across the device, host and local NVMe.
+///
+/// `device_positions + host_positions + local_nvme_positions == rows` and each tier's byte
+/// figure is exactly its positions times `bytes_per_position`. When a tier is unauthorized or
+/// unknown its position and byte figures are zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StepKvTierPlan {
+    pub(crate) rows: usize,
+    pub(crate) bytes_per_position: u64,
+    pub(crate) device_positions: u64,
+    pub(crate) host_positions: u64,
+    pub(crate) local_nvme_positions: u64,
+    pub(crate) device_kv_bytes: u64,
+    pub(crate) host_kv_bytes: u64,
+    pub(crate) local_nvme_kv_bytes: u64,
+    pub(crate) device_budget_bytes: u64,
+    pub(crate) device_staging_bytes: u64,
+    pub(crate) device_transient_bytes: u64,
+    pub(crate) outstanding_device_bytes: u64,
+    pub(crate) host_capacity_bytes: u64,
+    pub(crate) local_nvme_capacity_bytes: u64,
+}
+
 /// Outcome of pure shared-planner admission for a `StepPlanSpec` step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StepSessionPlan {
@@ -6216,6 +6394,100 @@ pub(crate) struct StepSessionPlan {
     pub(crate) per_session_fixed: u64,
     pub(crate) idle_kv_bytes: u64,
     pub(crate) dormant_plan: Option<DormantPhysicalPlan>,
+    /// Tier placement for non-dormant admission. Dormant recall keeps its own authoritative
+    /// [`DormantPhysicalPlan`] that already prices every tier; it is never double-planned here.
+    pub(crate) tier_plan: Option<StepKvTierPlan>,
+}
+
+fn plan_step_kv_tiers(
+    family: &str,
+    rows: usize,
+    per_position: u64,
+    device_budget: u64,
+    fixed: u64,
+    host_capacity: u64,
+    nvme_capacity: u64,
+    tiers: StepTierBudget,
+) -> Result<StepKvTierPlan, EngError> {
+    let row_count = u64::try_from(rows)
+        .map_err(|_| EngError::MemoryPlan(format!("{family}: admitted row count overflow")))?;
+    let (device_positions, host_positions, nvme_positions, device_bytes, host_bytes, nvme_bytes) =
+        if per_position == 0 {
+            (row_count, 0, 0, 0, 0, 0)
+        } else {
+            let device_for_kv = device_budget.checked_sub(fixed).ok_or_else(|| {
+                EngError::MemoryPlan(format!(
+                    "{family}: fixed requirements {fixed} exceed device tier budget {device_budget}"
+                ))
+            })?;
+            let host_positions_cap = host_capacity / per_position;
+            let nvme_positions_cap = nvme_capacity / per_position;
+            let spill_positions_cap = host_positions_cap
+                .checked_add(nvme_positions_cap)
+                .ok_or_else(|| EngError::MemoryPlan(format!("{family}: tier capacity overflow")))?;
+            let spill_allowed = spill_positions_cap
+                .checked_mul(per_position)
+                .ok_or_else(|| {
+                    EngError::MemoryPlan(format!("{family}: spill capacity overflow"))
+                })?;
+            let kv = crate::family::device_budget::KvPlan {
+                positions: row_count,
+                bytes_per_position: per_position,
+            };
+            let split =
+                crate::family::tier_budget::split_kv_tiers(device_for_kv, &kv, spill_allowed)
+                    .map_err(|err| {
+                        EngError::MemoryPlan(format!(
+                            "{family}: tier KV admission refused: {err:?}"
+                        ))
+                    })?;
+            let host_positions = split.spill_positions.min(host_positions_cap);
+            let nvme_positions = split.spill_positions - host_positions;
+            if nvme_positions > nvme_positions_cap {
+                return Err(EngError::MemoryPlan(format!(
+                    "{family}: local NVMe spill {nvme_positions} positions exceeds its capacity {nvme_positions_cap}"
+                )));
+            }
+            let host_bytes = host_positions
+                .checked_mul(per_position)
+                .ok_or_else(|| EngError::MemoryPlan(format!("{family}: host KV bytes overflow")))?;
+            let nvme_bytes = nvme_positions
+                .checked_mul(per_position)
+                .ok_or_else(|| EngError::MemoryPlan(format!("{family}: NVMe KV bytes overflow")))?;
+            (
+                split.vram_positions,
+                host_positions,
+                nvme_positions,
+                split.vram_bytes,
+                host_bytes,
+                nvme_bytes,
+            )
+        };
+    if device_positions
+        .checked_add(host_positions)
+        .and_then(|v| v.checked_add(nvme_positions))
+        != Some(row_count)
+    {
+        return Err(EngError::MemoryPlan(format!(
+            "{family}: tier positions {device_positions}+{host_positions}+{nvme_positions} do not conserve admitted rows {row_count}"
+        )));
+    }
+    Ok(StepKvTierPlan {
+        rows,
+        bytes_per_position: per_position,
+        device_positions,
+        host_positions,
+        local_nvme_positions: nvme_positions,
+        device_kv_bytes: device_bytes,
+        host_kv_bytes: host_bytes,
+        local_nvme_kv_bytes: nvme_bytes,
+        device_budget_bytes: device_budget,
+        device_staging_bytes: tiers.staging_device_bytes,
+        device_transient_bytes: tiers.transient_device_bytes,
+        outstanding_device_bytes: tiers.outstanding_device_bytes,
+        host_capacity_bytes: host_capacity,
+        local_nvme_capacity_bytes: nvme_capacity,
+    })
 }
 
 #[allow(
@@ -6344,6 +6616,68 @@ pub(crate) fn plan_step_rows_for_free_with_dormant(
     dormant: Option<&DormantExecConfig>,
     dormant_inputs: DormantPhysicalInputs,
 ) -> Result<StepSessionPlan, EngError> {
+    plan_step_rows_for_free_with_tiers(
+        spec,
+        q8_kv,
+        per_position,
+        dormant_fixed,
+        StepTierBudget::device_only(free),
+        keep_free,
+        trained,
+        requested,
+        floor,
+        sessions,
+        exact_sessions,
+        multi_session_supported,
+        recurrent_policy,
+        qualified_default,
+        dormant,
+        dormant_inputs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_step_rows_for_free_with_tiers(
+    spec: &StepPlanSpec,
+    q8_kv: bool,
+    per_position: u64,
+    dormant_fixed: u64,
+    tiers: StepTierBudget,
+    keep_free: u64,
+    trained: usize,
+    requested: Option<usize>,
+    floor: usize,
+    sessions: usize,
+    exact_sessions: bool,
+    multi_session_supported: bool,
+    recurrent_policy: crate::family::pooled_sessions::DynamicRecurrentReserveConfig,
+    qualified_default: bool,
+    dormant: Option<&DormantExecConfig>,
+    dormant_inputs: DormantPhysicalInputs,
+) -> Result<StepSessionPlan, EngError> {
+    let device_budget = tiers.device_budget_bytes(spec.family)?;
+    let host_capacity = tiers.host_kv_capacity_bytes(spec.family)?;
+    let nvme_capacity = tiers.local_nvme_kv_capacity_bytes(spec.family)?;
+    // Only whole positions of an authorized spill tier are admittable; an unusable tail on one
+    // tier cannot combine with another tier's tail to make a position that neither can back.
+    let whole_positions_bytes = |capacity: u64, tier: &str| -> Result<u64, EngError> {
+        if per_position == 0 {
+            return Ok(0);
+        }
+        (capacity / per_position)
+            .checked_mul(per_position)
+            .ok_or_else(|| {
+                EngError::MemoryPlan(format!("{}: {tier} capacity overflow", spec.family))
+            })
+    };
+    let usable_host_capacity = whole_positions_bytes(host_capacity, "host KV")?;
+    let usable_nvme_capacity = whole_positions_bytes(nvme_capacity, "local NVMe KV")?;
+    let total_budget = device_budget
+        .checked_add(usable_host_capacity)
+        .and_then(|v| v.checked_add(usable_nvme_capacity))
+        .ok_or_else(|| {
+            EngError::MemoryPlan(format!("{}: tier admission capacity overflow", spec.family))
+        })?;
     // Validate static bounds (`BadRequest`) once up front so invalid context arguments are never
     // masked by a `MemoryPlan` session step-down.
     plan_context(
@@ -6507,7 +6841,7 @@ pub(crate) fn plan_step_rows_for_free_with_dormant(
                     let gpu_rows = plan_context(
                         spec.family,
                         ContextBudget {
-                            free,
+                            free: device_budget,
                             fixed,
                             per_position,
                             trained,
@@ -6550,7 +6884,7 @@ pub(crate) fn plan_step_rows_for_free_with_dormant(
                     spec.family, dp.gpu_total_bytes
                 ))
             })?;
-            if gpu_needed > free {
+            if gpu_needed > device_budget {
                 return Err(EngError::MemoryPlan(format!(
                     "{}: dormant physical admission refused for {target_rows} logical rows \
                      ({:?}): need {:.1} MiB GPU ({:.1} MiB fixed + {:.1} MiB hot/dense KV + \
@@ -6564,7 +6898,7 @@ pub(crate) fn plan_step_rows_for_free_with_dormant(
                     dp.gpu_recall_working_set_bytes as f64 / (1024.0 * 1024.0),
                     dp.gpu_simultaneous_bytes as f64 / (1024.0 * 1024.0),
                     dp.gpu_sparse_bytes as f64 / (1024.0 * 1024.0),
-                    free as f64 / (1024.0 * 1024.0),
+                    device_budget as f64 / (1024.0 * 1024.0),
                 )));
             }
             return Ok(StepSessionPlan {
@@ -6576,6 +6910,7 @@ pub(crate) fn plan_step_rows_for_free_with_dormant(
                 per_session_fixed,
                 idle_kv_bytes,
                 dormant_plan: Some(dp),
+                tier_plan: None,
             });
         }
         let fixed = base_fixed.checked_add(dormant_fixed).ok_or_else(|| {
@@ -6584,10 +6919,16 @@ pub(crate) fn plan_step_rows_for_free_with_dormant(
                 spec.family
             ))
         })?;
+        if fixed > device_budget {
+            return Err(EngError::MemoryPlan(format!(
+                "{}: fixed requirements {fixed} exceed device tier budget {device_budget}",
+                spec.family
+            )));
+        }
         let rows = plan_context(
             spec.family,
             ContextBudget {
-                free,
+                free: total_budget,
                 fixed,
                 per_position,
                 trained,
@@ -6595,6 +6936,16 @@ pub(crate) fn plan_step_rows_for_free_with_dormant(
                 floor: effective_floor,
                 align: 1,
             },
+        )?;
+        let tier_plan = plan_step_kv_tiers(
+            spec.family,
+            rows,
+            per_position,
+            device_budget,
+            fixed,
+            host_capacity,
+            nvme_capacity,
+            tiers,
         )?;
         Ok(StepSessionPlan {
             rows,
@@ -6605,6 +6956,7 @@ pub(crate) fn plan_step_rows_for_free_with_dormant(
             per_session_fixed,
             idle_kv_bytes,
             dormant_plan: None,
+            tier_plan: Some(tier_plan),
         })
     };
     if exact_sessions || target <= 1 {
@@ -6648,6 +7000,7 @@ pub(crate) struct PlannedStepRows {
     pub(crate) q8_kv: bool,
     pub(crate) dormant: Option<DormantExecConfig>,
     pub(crate) dormant_plan: Option<DormantPhysicalPlan>,
+    pub(crate) tier_plan: Option<StepKvTierPlan>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6787,6 +7140,7 @@ pub(crate) fn plan_step_rows<P>(
         q8_kv: q8,
         dormant,
         dormant_plan: plan.dormant_plan,
+        tier_plan: plan.tier_plan,
     })
 }
 
@@ -8552,6 +8906,253 @@ mod tests {
         assert!(
             matches!(err_boundary, EngError::MemoryPlan(_)),
             "1542 cold blocks/layer must fail closed once 137 B ParkStore metadata is charged, got {err_boundary:?}"
+        );
+    }
+
+    #[test]
+    fn tier_aware_admission_conserves_positions_across_device_host_and_nvme() {
+        let spec = qwen36_plan_spec();
+        let q8 = spec.q8_kv();
+        let per_position = step_layout_kv_bytes_per_token(&spec, q8).expect("layout rate");
+        assert!(per_position > 0);
+        let keep = 8 * 1024 * 1024;
+        let rows = 4_096usize;
+        let device_rows = 1_024usize;
+        let host_rows = 2_048usize;
+        let nvme_rows = rows - device_rows - host_rows;
+
+        let staging = 4 * 1024 * 1024;
+        let transient = 2 * 1024 * 1024;
+        let outstanding = 3 * 1024 * 1024;
+        let device_budget = keep + per_position * device_rows as u64;
+        let host_outstanding = 1024u64;
+        let nvme_outstanding = 2048u64;
+        // Deliberate unusable tails on both spill tiers: only whole positions can be committed.
+        let host_available = per_position * host_rows as u64 + 7 + host_outstanding;
+        let nvme_available = per_position * nvme_rows as u64 + 3 + nvme_outstanding;
+        let tiers = StepTierBudget {
+            free_device_bytes: device_budget + outstanding + staging + transient,
+            outstanding_device_bytes: outstanding,
+            staging_device_bytes: staging,
+            transient_device_bytes: transient,
+            host_available_bytes: Some(host_available),
+            host_outstanding_bytes: host_outstanding,
+            host_kv_authorized: true,
+            local_nvme_available_bytes: Some(nvme_available),
+            local_nvme_outstanding_bytes: nvme_outstanding,
+            local_nvme_kv_authorized: true,
+        };
+        let policy = crate::family::pooled_sessions::DynamicRecurrentReserveConfig::default();
+        let plan = plan_step_rows_for_free_with_tiers(
+            &spec,
+            q8,
+            per_position,
+            0,
+            tiers,
+            keep,
+            65_536,
+            Some(rows),
+            rows,
+            1,
+            true,
+            false,
+            policy,
+            false,
+            None,
+            DormantPhysicalInputs::default(),
+        )
+        .expect("all three tiers together admit the requested rows");
+        assert_eq!(plan.rows, rows);
+        let tier = plan.tier_plan.expect("non-dormant tier plan receipt");
+        assert_eq!(tier.rows, rows);
+        assert_eq!(tier.device_positions, device_rows as u64);
+        assert_eq!(tier.host_positions, host_rows as u64);
+        assert_eq!(tier.local_nvme_positions, nvme_rows as u64);
+        assert_eq!(
+            tier.device_positions + tier.host_positions + tier.local_nvme_positions,
+            rows as u64
+        );
+        assert_eq!(tier.device_kv_bytes, per_position * device_rows as u64);
+        assert_eq!(tier.host_kv_bytes, per_position * host_rows as u64);
+        assert_eq!(tier.local_nvme_kv_bytes, per_position * nvme_rows as u64);
+        assert_eq!(
+            tier.device_kv_bytes + tier.host_kv_bytes + tier.local_nvme_kv_bytes,
+            per_position * rows as u64
+        );
+        assert_eq!(tier.device_budget_bytes, device_budget);
+        assert_eq!(tier.outstanding_device_bytes, outstanding);
+        assert_eq!(tier.device_staging_bytes, staging);
+        assert_eq!(tier.device_transient_bytes, transient);
+        assert_eq!(
+            tier.host_capacity_bytes,
+            per_position * host_rows as u64 + 7
+        );
+        assert_eq!(
+            tier.local_nvme_capacity_bytes,
+            per_position * nvme_rows as u64 + 3
+        );
+
+        // One more requested row exceeds the whole-position capacity of every tier together and
+        // is refused explicitly rather than borrowing an unusable spill tail.
+        let refused = plan_step_rows_for_free_with_tiers(
+            &spec,
+            q8,
+            per_position,
+            0,
+            tiers,
+            keep,
+            65_536,
+            Some(rows + 1),
+            rows + 1,
+            1,
+            true,
+            false,
+            policy,
+            false,
+            None,
+            DormantPhysicalInputs::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(refused, EngError::MemoryPlan(_)),
+            "got {refused:?}"
+        );
+    }
+
+    #[test]
+    fn tier_aware_admission_treats_unknown_or_unauthorized_spill_as_zero_and_refuses_overcommit() {
+        let spec = qwen36_plan_spec();
+        let q8 = spec.q8_kv();
+        let per_position = step_layout_kv_bytes_per_token(&spec, q8).expect("layout rate");
+        let keep = 2 * 1024 * 1024;
+        let device_rows = 512usize;
+        let free = keep + per_position * device_rows as u64;
+        let policy = crate::family::pooled_sessions::DynamicRecurrentReserveConfig::default();
+        let huge = 1u64 << 50;
+
+        // Even a huge host/NVMe figure is not capacity when the caller has not authorized a
+        // physically-backed spill tier.
+        let unauthorized = StepTierBudget {
+            free_device_bytes: free,
+            outstanding_device_bytes: 0,
+            staging_device_bytes: 0,
+            transient_device_bytes: 0,
+            host_available_bytes: Some(huge),
+            host_outstanding_bytes: 0,
+            host_kv_authorized: false,
+            local_nvme_available_bytes: Some(huge),
+            local_nvme_outstanding_bytes: 0,
+            local_nvme_kv_authorized: false,
+        };
+        let refused = plan_step_rows_for_free_with_tiers(
+            &spec,
+            q8,
+            per_position,
+            0,
+            unauthorized,
+            keep,
+            65_536,
+            Some(device_rows + 1),
+            device_rows + 1,
+            1,
+            true,
+            false,
+            policy,
+            false,
+            None,
+            DormantPhysicalInputs::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(refused, EngError::MemoryPlan(_)),
+            "unauthorized spill must contribute zero, got {refused:?}"
+        );
+
+        // Authorized but absent capacity is also zero.
+        let unknown = StepTierBudget {
+            host_available_bytes: None,
+            host_kv_authorized: true,
+            local_nvme_available_bytes: None,
+            local_nvme_kv_authorized: true,
+            ..unauthorized
+        };
+        assert_eq!(unknown.host_kv_capacity_bytes("qwen3.6").unwrap(), 0);
+        assert_eq!(unknown.local_nvme_kv_capacity_bytes("qwen3.6").unwrap(), 0);
+
+        // Existing commitments above the available tier, and device commitments above free
+        // bytes, fail closed with a named MemoryPlan error.
+        let over_host = StepTierBudget {
+            host_available_bytes: Some(100),
+            host_outstanding_bytes: 101,
+            host_kv_authorized: true,
+            ..unauthorized
+        };
+        assert!(matches!(
+            over_host.host_kv_capacity_bytes("qwen3.6"),
+            Err(EngError::MemoryPlan(_))
+        ));
+        let over_device = StepTierBudget {
+            outstanding_device_bytes: free + 1,
+            ..unauthorized
+        };
+        assert!(matches!(
+            over_device.device_budget_bytes("qwen3.6"),
+            Err(EngError::MemoryPlan(_))
+        ));
+
+        // The legacy scalar entrypoint still yields a device-only receipt with every position on
+        // the device and zero spill.
+        let legacy = plan_step_rows_for_free(
+            &spec,
+            q8,
+            per_position,
+            0,
+            free,
+            keep,
+            65_536,
+            None,
+            1,
+            1,
+            true,
+            false,
+        )
+        .expect("legacy device-only plan");
+        let receipt = legacy.tier_plan.expect("device-only receipt");
+        assert_eq!(receipt.rows, legacy.rows);
+        assert_eq!(receipt.device_positions, legacy.rows as u64);
+        assert_eq!(receipt.host_positions, 0);
+        assert_eq!(receipt.local_nvme_positions, 0);
+        assert_eq!(receipt.host_kv_bytes, 0);
+        assert_eq!(receipt.local_nvme_kv_bytes, 0);
+    }
+
+    #[test]
+    fn planned_category_bytes_match_the_admitted_layout_categories() {
+        let spec = qwen36_plan_spec();
+        let rows = 4_096usize;
+        let (global, sliding, recurrent) =
+            step_planned_category_bytes(&spec, rows, true).expect("planned categories");
+        let layout = spec.state_layout(rows, true).expect("layout");
+        assert_eq!(sliding, 0, "qwen3.6 has only full-attention visits");
+        let expected_global: u64 = layout
+            .attention()
+            .iter()
+            .map(|visit| {
+                visit.k_plane_bytes as u64
+                    + visit.v_plane_bytes as u64
+                    + visit.index_key_bytes as u64
+            })
+            .sum();
+        assert_eq!(global, expected_global);
+        let expected_recurrent = layout.recurrent_slab_bytes() as u64
+            + layout.extra_fixed().aligned_bytes as u64
+            + layout.qsa_raw_rings_bytes() as u64;
+        assert_eq!(recurrent, expected_recurrent);
+        assert!(global > 0 && recurrent > 0);
+        assert_eq!(
+            global + sliding + recurrent,
+            layout.kv_slab_bytes() as u64 + expected_recurrent,
+            "the planned requirement accounts the layout's KV slab plus recurrent backing"
         );
     }
 }
