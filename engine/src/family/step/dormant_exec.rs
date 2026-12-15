@@ -2566,7 +2566,7 @@ impl StepDormantExecutor {
             }
             if used < hot_slot_budget
                 && let Some((best_i, _)) =
-                    hot_ranges.iter().enumerate().max_by_key(|(_, &(_, l))| l)
+                    hot_ranges.iter().enumerate().max_by_key(|(_, (_, l))| *l)
             {
                 let max_useful = hot_ranges[best_i].1.div_ceil(MIN_SPLIT_KEYS).max(1);
                 let cap_add = max_useful.saturating_sub(hot_splits[best_i]);
