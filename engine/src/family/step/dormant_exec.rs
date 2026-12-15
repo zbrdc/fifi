@@ -38,7 +38,7 @@ use crate::family::engine_announce::{ContextBudget, plan_context};
 #[cfg(unix)]
 use crate::family::kv_disk::SharedDiskBudget;
 use crate::family::kv_format::{KvFormat, KvRowShape, KvTransformMeta};
-use crate::kernels::cuda::context::PinnedPingPong;
+use crate::kernels::cuda::PinnedPingPong;
 use crate::kernels::cuda::prefill::attn_prefill::{
     AttnKvStorage, AttnPrefillCall, AttnPrefillSegment, AttnPrefillShape, CPF_ATTN_MAX_SPLITS,
     CPF_ATTN_MIN_KEYS, CPF_ATTN_PART_CAP, CPF_ATTN_Q_TILE, CpfAttnGeometry, CpfAttnPlan,

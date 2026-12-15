@@ -47,7 +47,7 @@ use crate::family::parking::{
     StagingChunk,
 };
 #[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::context::PinnedPingPong;
+use crate::kernels::cuda::PinnedPingPong;
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceEvent, DeviceStream, PinnedBuf};
 #[cfg(feature = "native-cuda")]
