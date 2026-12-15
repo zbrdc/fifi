@@ -5579,19 +5579,39 @@ httpd.serve_forever()
         );
         let original = Arc::downgrade(&manager.ensure_resident("resident").await.unwrap().worker);
         let before = manager.resource_ledger_arc().snapshot();
-        // This current-thread test never yields between a first poll and
-        // cancellation. Exercise both sides of the queue/dispatch handoff.
+        // The peer refresh may suspend before the switch lock is even requested.
+        // Only lock_owned takes a second Arc here. On this current-thread runtime
+        // we can cancel in that same poll, before the spawned coordinator runs.
         for queued in [true, false] {
             let hold = if queued {
                 Some(manager.switch_lock.lock().await)
             } else {
                 None
             };
-            tokio::select! {
-                biased;
-                _ = manager.ensure_resident("queued") => panic!("switch completed synchronously"),
-                _ = std::future::ready(()) => {}
+            let owners = Arc::strong_count(&manager.switch_lock);
+            {
+                let mut request = Box::pin(manager.ensure_resident("queued"));
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    std::future::poll_fn(|cx| {
+                        use std::task::Poll;
+                        assert!(request.as_mut().poll(cx).is_pending());
+                        if Arc::strong_count(&manager.switch_lock) == owners {
+                            return Poll::Pending;
+                        }
+                        assert!(manager.switch_lock.try_lock().is_err());
+                        Poll::Ready(())
+                    }),
+                )
+                .await
+                .expect("request did not reach the switch lock after peer refresh");
             }
+            // A queued waiter was dropped with the request. After dispatch the
+            // coordinator still owns the guard until it sees the closed receiver.
+            assert_eq!(
+                Arc::strong_count(&manager.switch_lock),
+                owners + usize::from(!queued)
+            );
             drop(hold);
             // FIFO barrier: if a detached task owns this turn, wait for it.
             tokio::task::yield_now().await;
