@@ -14,6 +14,7 @@ use crate::family::qwen::qwen36::tiered::{
         tests::{Lcg, expert_file, parse},
     },
 };
+use crate::kernels::cuda::ExpertBankGeometry;
 use crate::kernels::expert_cpu::ExpertShape;
 
 pub(crate) fn exercise_readers(ctx: &CudaContext, compute: &DeviceStream) -> Result<(), EngError> {
@@ -139,4 +140,45 @@ pub(crate) fn exercise_readers(ctx: &CudaContext, compute: &DeviceStream) -> Res
         "BANK_READER_CHECK advice=ordered abort=retry grouped=nonzero publication=boundary partial=drained"
     );
     Ok(())
+}
+
+impl FillQueue {
+    pub(in super::super) fn partial_write_probe(
+        &mut self,
+        ctx: &CudaContext,
+        compute: &DeviceStream,
+    ) -> Result<(), EngError> {
+        let source: Arc<dyn MappedRegion> = Arc::new(vec![37u8; 16]);
+        let weak = Arc::downgrade(&source);
+        let buffer = ctx.upload(&[0; 16])?;
+        // Make a successful older event available. A later enqueue that fails
+        // before record must not allow that event to stand in for its own DMA.
+        self.enqueue(0, 0, &source, |stream| {
+            buffer.write_at_enqueue(stream, 0, &source.bytes()[..8])
+        })?;
+        let failed = self.enqueue(0, 1, &source, |stream| {
+            buffer.write_at_enqueue(stream, 8, &source.bytes()[8..])?;
+            Err(EngError::BadRequest(
+                "injected after partial enqueue".into(),
+            ))
+        });
+        let blocked = self.order_reads(compute, 0, None).is_err()
+            && self.enqueue(0, 2, &source, |_| Ok(())).is_err();
+        drop(source);
+        let held = weak.upgrade().is_some();
+        self.wait()?;
+        let mut bytes = [0; 16];
+        ctx.download(&buffer, &mut bytes)?;
+        if !matches!(failed, Err(EngError::BadRequest(ref msg)) if msg == "injected after partial enqueue")
+            || !blocked
+            || !held
+            || weak.upgrade().is_some()
+            || bytes != [37; 16]
+        {
+            return Err(EngError::BadRequest(
+                "partial bank write escaped retirement guard".into(),
+            ));
+        }
+        Ok(())
+    }
 }
