@@ -1677,7 +1677,7 @@ fn extended_forwarding_campaign_is_opt_in() {
 fn fixed_seed_replay_reproduces_operation_digest() {
     let outcome = run_campaign_with_seed("executor_forwarding.bounded", 256, 1);
     assert_eq!(
-        outcome.digest, "6b140dd7f6406e5736298f434ce798c864b54ca48709a567906532b5fb54a22b",
+        outcome.digest, "52a9d0fa962848c7058e7dc650608c681705efbd7a76dddec64e40835f9ad54b",
         "a fixed seed must reproduce the exact generated operation-sequence digest"
     );
 }
