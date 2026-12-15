@@ -26,6 +26,7 @@ use crate::family::step::state::{DeltaCheckpoints, State};
 use crate::family::step::walk::{self, Half};
 use crate::family::step::{attend, delta, ffn, site};
 use crate::kernels::cuda::prefill::attn_prefill::CPF_ATTN_PART_CAP;
+use crate::weights::GgufHeader;
 
 /// Rows of one chunk unless the admitted geometry selects another size
 /// ([`crate::family::step::prefill_geometry::PrefillGeometry`]). The prefill chunk cap is 4096;
@@ -918,20 +919,15 @@ impl TappedStep for LoopStep<'static> {
         self.host_set_verify_graphs_enabled(enabled);
     }
     fn restore_verify_checkpoint(&mut self, kept_rows: usize) -> Result<(), EngError> {
-        let Some(ckpts) = self
-            .verify_spec
+        self.verify_spec
             .as_ref()
             .and_then(VerifySpecState::checkpoints)
-        else {
-            return Ok(());
-        };
-        ckpts.restore(&self.ctx, &self.stream, &self.state, kept_rows)
+            .map_or(Ok(()), |ckpts| {
+                ckpts.restore(&self.ctx, &self.stream, &self.state, kept_rows)
+            })
     }
 
-    fn configure_dormant_identity(
-        &mut self,
-        header: &crate::weights::GgufHeader,
-    ) -> Result<(), EngError> {
+    fn configure_dormant_identity(&mut self, header: &GgufHeader) -> Result<(), EngError> {
         LoopStep::configure_dormant_identity(self, header, false)
     }
 
