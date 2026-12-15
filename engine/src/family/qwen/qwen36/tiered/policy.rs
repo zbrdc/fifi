@@ -348,6 +348,17 @@ impl ExpertPolicy {
     /// other fill, so it can only ever serve a LATER token, and the score gate keeps a
     /// wrong guess from evicting a proven resident.
     pub fn advise(&mut self, layer: usize, expert: u16) -> Option<Swap> {
+        self.advise_preserving(layer, expert, &[])
+    }
+
+    /// Mid-token advice cannot recycle a slot already named by the current route.
+    /// Decline before mutating scores or residency; don't substitute a costlier victim.
+    pub(super) fn advise_preserving(
+        &mut self,
+        layer: usize,
+        expert: u16,
+        protected: &[u16],
+    ) -> Option<Swap> {
         if self.cfg.mode != PolicyMode::Adaptive {
             return None;
         }
@@ -365,6 +376,9 @@ impl ExpertPolicy {
             });
         }
         let victim = self.lowest_of(l);
+        if protected.contains(&u16::try_from(victim).ok()?) {
+            return None;
+        }
         if self.scores[l][e] > self.scores[l][victim] {
             self.resident[l][victim] = false;
             self.resident[l][e] = true;
@@ -795,7 +809,12 @@ mod tests {
             policy.observe(&[vec![2u16], Vec::new()]);
             policy.boundary();
         }
-        let swap = policy.advise(0, 2).unwrap();
+        let scores = policy.scores.clone();
+        assert_eq!(policy.advise_preserving(0, 2, &[3, 1]), None);
+        assert_eq!(policy.scores, scores);
+        assert!(policy.is_resident(0, 1) && !policy.is_resident(0, 2));
+        // An unrelated selection still permits the original promotion.
+        let swap = policy.advise_preserving(0, 2, &[3]).unwrap();
         let victim = usize::from(swap.evict.unwrap());
         assert_eq!(victim, 1, "the lower-id one-token resident loses");
         assert!(policy.is_resident(0, 2) && !policy.is_resident(0, 1));

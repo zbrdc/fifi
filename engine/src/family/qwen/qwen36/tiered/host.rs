@@ -1116,7 +1116,13 @@ impl TieredHost {
         }
         let mut evictions = 0;
         for &expert in advice {
-            let Some(swap) = self.policy.advise(layer, expert) else {
+            // The CUDA adapter has already returned slot IDs from begin_layer, but the
+            // GPU has not consumed them yet. Delayed publication does not delay the
+            // physical overwrite. Keep those slots intact through the token boundary.
+            let Some(swap) = self
+                .policy
+                .advise_preserving(layer, expert, &self.routes[layer])
+            else {
                 continue;
             };
             if let Some(evict) = swap.evict
