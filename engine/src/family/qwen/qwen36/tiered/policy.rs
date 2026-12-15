@@ -809,7 +809,13 @@ mod tests {
             policy.observe(&[vec![2u16], Vec::new()]);
             policy.boundary();
         }
+        // Both residents lose to 2, but only the deterministic victim is protected.
+        // Make even a speculative promotion visible through the score floor.
+        policy.scores[0][2] = policy.scores[0][1] + policy.scale * 0.5;
+        assert!(policy.scores[0][2] > policy.scores[0][3]);
         let scores = policy.scores.clone();
+        assert_eq!(policy.advise_preserving(0, 2, &[1]), None);
+        assert!(policy.is_resident(0, 3));
         assert_eq!(policy.advise_preserving(0, 2, &[3, 1]), None);
         assert_eq!(policy.scores, scores);
         assert!(policy.is_resident(0, 1) && !policy.is_resident(0, 2));

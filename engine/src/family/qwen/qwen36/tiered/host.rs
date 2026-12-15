@@ -2755,6 +2755,15 @@ mod tests {
             f.host.finish_layer(0).unwrap();
             f.host.end_token(&mut device).unwrap();
         }
+        // Abort a mixed hit/miss plan (both entries physically read slot zero).
+        // Reclassification must still protect the real hit before launch.
+        let mixed = f
+            .host
+            .begin_layer(0, &[0, 2], &[0.5, 0.5], &f.hidden, &f.hidden)
+            .unwrap();
+        assert_eq!(mixed.slot_ids, [0, 0]);
+        assert_eq!(mixed.device_weights, [0.5, 0.0]);
+        f.host.abort_token();
         let plan = f
             .host
             .begin_layer(0, &[0], &[1.0], &f.hidden, &f.hidden)
