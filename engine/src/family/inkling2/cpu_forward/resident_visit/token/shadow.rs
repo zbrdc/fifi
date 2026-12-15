@@ -1,8 +1,7 @@
 //! Admission is read-only with respect to the sequence. After commitment there
 //! is no fallback even for an enqueue error: a kernel may have appended K/V.
 use super::*;
-use crate::family::inkling2::gguf_weights::GgufTextWeights;
-use crate::family::inkling2::switches::Switch;
+use crate::family::inkling2::{TextSpec, gguf_weights::GgufTextWeights, switches::Switch};
 use std::time::{Duration, Instant};
 
 /// Extra VRAM headroom requested above the shared [`crate::family::mem::DEVICE`]
@@ -425,16 +424,16 @@ impl CpuForward {
         if !self.state.iter().any(VisitState::is_resident) {
             return Ok(());
         }
-        let w = self
-            .gguf_weights()
-            .ok_or_else(|| bad("resident rows without GGUF weights"))?;
-        let cuda = w
-            .cuda()
-            .ok_or_else(|| bad("resident rows without the CUDA projection"))?;
         let past = self.math.sconv_kernel_size - 1;
         let capacities: Vec<usize> = (0..self.state.len())
             .map(|slot| self.slot_kv_capacity(slot))
             .collect();
+        let Weights::Gguf(w) = &self.weights else {
+            return Err(bad("resident rows without GGUF weights"));
+        };
+        let cuda = w
+            .cuda()
+            .ok_or_else(|| bad("resident rows without the CUDA projection"))?;
         let mut states = std::mem::take(&mut self.state);
         let position = self.position;
         let outcome = self.resident_token.as_mut().map_or(

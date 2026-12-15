@@ -460,6 +460,34 @@ impl CpuForward {
             eprintln!("Inkling GGUF phases {receipt}");
         }
     }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn run_resident_profiled<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<Option<T>, EngError>,
+    ) -> Result<Option<T>, EngError> {
+        self.maybe_probe_decode_vram_pressure()?;
+        let step = self
+            .phase_profile
+            .as_ref()
+            .map(|p| p.begin_decode(self.position()));
+        match run(self) {
+            Ok(Some(out)) => {
+                if let Some(step) = step {
+                    self.finish_profile_step(step, 1);
+                }
+                Ok(Some(out))
+            }
+            Ok(None) => Ok(None),
+            Err(err) => {
+                if let Some(step) = step {
+                    self.finish_profile_step(step, 0);
+                    self.report_profile(false);
+                }
+                Err(err)
+            }
+        }
+    }
 }
 
 impl TokenStepper for CpuForward {
@@ -537,34 +565,6 @@ impl TokenStepper for CpuForward {
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     fn supports_compact_scoring(&self) -> bool {
         self.supports_grouped_prefill() && !self.draft_window_enabled()
-    }
-
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    fn run_resident_profiled<T>(
-        &mut self,
-        run: impl FnOnce(&mut Self) -> Result<Option<T>, EngError>,
-    ) -> Result<Option<T>, EngError> {
-        self.maybe_probe_decode_vram_pressure()?;
-        let step = self
-            .phase_profile
-            .as_ref()
-            .map(|p| p.begin_decode(self.position()));
-        match run(self) {
-            Ok(Some(out)) => {
-                if let Some(step) = step {
-                    self.finish_profile_step(step, 1);
-                }
-                Ok(Some(out))
-            }
-            Ok(None) => Ok(None),
-            Err(err) => {
-                if let Some(step) = step {
-                    self.finish_profile_step(step, 0);
-                    self.report_profile(false);
-                }
-                Err(err)
-            }
-        }
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
