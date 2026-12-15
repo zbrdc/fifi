@@ -9873,7 +9873,7 @@ impl SessionParkStore {
         key: &[u32],
         kind: AnchorKind,
         cancel: &AtomicBool,
-        mut read_cold_block: impl FnMut(usize, usize) -> Result<Vec<u8>, EngError>,
+        read_cold_block: impl FnMut(usize, usize) -> Result<Vec<u8>, EngError>,
     ) -> Result<bool, EngError> {
         if !self.config.accepts_anchor_kind(kind) || key.len() < 2 || cancel.load(Ordering::SeqCst)
         {
@@ -9977,7 +9977,7 @@ impl SessionParkStore {
                             return Ok(None);
                         }
                         if phys == crate::sched::paged_pool::NULL_BLOCK {
-                            out.push((read_cold_block.borrow_mut())(slot, b_start + offset)?);
+                            out.push((&mut *read_cold_block.borrow_mut())(slot, b_start + offset)?);
                         } else {
                             let planes = cow_pool.layer_plane_buffers(slot)?;
                             let mut stg = staging.borrow_mut();
@@ -10010,7 +10010,8 @@ impl SessionParkStore {
                         .ok_or_else(|| bad_request("loop step cow tail block out of range"))?;
                     for slot in 0..attend_slots {
                         if phys_u32 == crate::sched::paged_pool::NULL_BLOCK {
-                            let full_bytes = (read_cold_block.borrow_mut())(slot, full_blocks)?;
+                            let full_bytes =
+                                (&mut *read_cold_block.borrow_mut())(slot, full_blocks)?;
                             let expected_full = slab_layout.block_payload_bytes(block_tokens)?;
                             if full_bytes.len() != expected_full {
                                 return Err(EngError::Checkpoint(format!(
