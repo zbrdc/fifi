@@ -1842,18 +1842,31 @@ mod cuda {
         cow.evict_watermark_if_needed(ctx, stream, visible_end, dormant)
     }
 
-    /// Shared batched-window eligibility predicate for `LoopStep` across geometry, KV format,
-    /// transform, GPU CoW, and dormant KV recall capabilities.
+    /// Shared batched-window eligibility predicate for `LoopStep` across layer mixers, geometry,
+    /// KV format, transform, GPU CoW, and dormant KV recall capabilities.
     /// `dims = [heads, kv_heads, head_dim, delta_k_dim, delta_v_dim]`,
     /// `flags = [q8_kv, batched_window, dq, exact_chunks]`.
     pub(crate) fn step_can_batch_window_caps(
         spec: &StepPlanSpec,
+        layers: &[crate::family::step::recipe::Layer],
         dims: [usize; 5],
         flags: [bool; 4],
         kv_transform: KvTransformMeta,
         cow_pool: Option<&StepCowPool>,
         dormant: Option<&StepDormantExecutor>,
     ) -> bool {
+        use crate::family::step::attend;
+        use crate::family::step::recipe::{Mixer, Site};
+        let layers_ok = layers.iter().all(|l| {
+            matches!(l.site, Site::Plain)
+                && !matches!(
+                    &l.mixer,
+                    Mixer::Attend {
+                        scoring: attend::Scoring::Rotary { norms: false, .. },
+                        ..
+                    }
+                )
+        });
         let [heads, kv_heads, head_dim, delta_k_dim, delta_v_dim] = dims;
         let [q8_kv, batched_window, dq, exact_chunks] = flags;
         let packed = spec
@@ -1865,7 +1878,8 @@ mod cuda {
         } else {
             kv_transform.is_none() || kv_transform.uses_fused_kv8()
         };
-        batched_window
+        layers_ok
+            && batched_window
             && !dormant.is_some_and(StepDormantExecutor::is_cow_backed)
             && spec.sliding_per_slot.is_none()
             && spec.visit_kv_pairs.is_none()

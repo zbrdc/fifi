@@ -961,23 +961,13 @@ impl LoopStep<'_> {
     /// Whether this step can run batched multi-sequence decode windows (up to 16 rows in one trunk
     /// pass). Opt out with `FIFI_STEP_BATCHED_WINDOW=0`.
     pub(crate) fn can_batch_window(&self) -> bool {
-        let norms_ok = self.layers.iter().all(|l| {
-            matches!(l.site, Site::Plain)
-                && !matches!(
-                    &l.mixer,
-                    Mixer::Attend {
-                        scoring: attend::Scoring::Rotary { norms: false, .. },
-                        ..
-                    }
-                )
-        });
         let (ad, dd) = (self.attn_dims, self.delta_dims);
         let dims = [ad.heads, ad.kv_heads, ad.head_dim, dd.key_dim, dd.value_dim];
         let flags = [self.q8_kv, self.batched_window, self.dq, self.exact_chunks];
-        norms_ok
-            && self.check_sessions().is_ok()
+        self.check_sessions().is_ok()
             && step_can_batch_window_caps(
                 &self.spec,
+                &self.layers,
                 dims,
                 flags,
                 self.kv_transform,
