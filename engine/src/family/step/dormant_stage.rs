@@ -967,9 +967,22 @@ pub(crate) fn acquire_dir_sweep_lock(dir: &Path, what: &str) -> Result<File, Eng
 pub(crate) fn open_locked_slab(
     dir: &Path,
     sweep_prefixes: &[&str],
-    mut next_name: impl FnMut() -> String,
+    next_name: impl FnMut() -> String,
     what: &str,
 ) -> Result<(File, PathBuf), EngError> {
+    let (file, path, _) = open_locked_slab_checked(dir, sweep_prefixes, next_name, what)?;
+    Ok((file, path))
+}
+
+/// Same as [`open_locked_slab`], also reporting whether any unresolved unlink obligation or
+/// failed orphan removal remains in `dir` after the sweep.
+#[cfg(unix)]
+pub(crate) fn open_locked_slab_checked(
+    dir: &Path,
+    sweep_prefixes: &[&str],
+    mut next_name: impl FnMut() -> String,
+    what: &str,
+) -> Result<(File, PathBuf, bool), EngError> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     crate::storage_guard::require_local(dir, what)?;
@@ -984,6 +997,7 @@ pub(crate) fn open_locked_slab(
             .into_iter()
             .map(|entry| entry.path)
             .collect();
+    let mut unresolved_orphans = dir.join(SLAB_UNLINK_LEDGER_FILE).exists();
     let uid = rustix::process::geteuid().as_raw();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -1018,12 +1032,17 @@ pub(crate) fn open_locked_slab(
                 rustix::fs::FlockOperation::NonBlockingLockExclusive,
             )
             .is_ok()
-            {
-                let _ = remove_file_if_identity_with_handle(
+                && !remove_file_if_identity_with_handle(
                     &candidate,
                     Some(&cand_file),
                     (cand_meta.dev(), cand_meta.ino()),
-                );
+                )
+                && !matches!(
+                    std::fs::symlink_metadata(&candidate),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                )
+            {
+                unresolved_orphans = true;
             }
         }
     }
@@ -1054,7 +1073,7 @@ pub(crate) fn open_locked_slab(
                 path.display()
             )));
         }
-        return Ok((file, path));
+        return Ok((file, path, unresolved_orphans));
     }
     Err(EngError::Checkpoint(format!(
         "{what}: exhausted slab name retries in {}",
@@ -1744,7 +1763,7 @@ impl NvmeSpillFile {
             dir, max_bytes,
         )?);
         let pid = std::process::id();
-        let (file, path) = open_locked_slab(
+        let (file, path, unresolved_orphans) = open_locked_slab_checked(
             dir,
             &["fifi-dormant-"],
             || {
@@ -1759,6 +1778,15 @@ impl NvmeSpillFile {
                 .map(|meta| (meta.dev(), meta.ino()))
                 .unwrap_or((0, 0))
         };
+        if let Some(ref budget) = budget {
+            budget.attach_local_storage_backing_if_unset(
+                dir,
+                crate::family::kv_disk::MIN_FREE_RESERVE,
+            )?;
+            if !unresolved_orphans {
+                let _ = budget.reconcile_ledger_orphans();
+            }
+        }
         let (mut direct_file, mut direct_io_report) =
             open_slab_direct_rw(&path, &file, direct_io_req);
         let aligned_slot_stride_bytes = if direct_file.is_some() && direct_io_report.active {
@@ -2262,10 +2290,12 @@ impl NvmeSpillFile {
         let Some(slot) = self.slots.get(&(block_idx, chunk_id)).cloned() else {
             return Ok(None);
         };
-        let reader_fence = self
-            .budget
-            .as_ref()
-            .map(|b| b.acquire_reader_fence(SharedDiskResource::HoneycombChunk(chunk_id)));
+        let reader_fence = self.budget.as_ref().map(|b| {
+            b.acquire_reader_fence_bytes(
+                SharedDiskResource::HoneycombChunk(chunk_id),
+                self.aligned_slot_stride_bytes as u64,
+            )
+        });
         let offset = (slot.slot_idx as u64).saturating_mul(self.aligned_slot_stride_bytes as u64);
         let mut buf = vec![0u8; slot.len];
         let read_amp = {
@@ -2701,13 +2731,16 @@ impl Drop for NvmeSpillFile {
         };
         drop(self.direct_file.take());
         drop(self.file.take());
-        if unlinked
-            && let Some(ref budget) = self.budget
+        if let Some(ref budget) = self.budget
             && self.tracked_committed_bytes > 0
         {
-            let release = self.tracked_committed_bytes;
-            self.tracked_committed_bytes = 0;
-            budget.release_committed(SharedDiskTier::Honeycomb, release);
+            if unlinked {
+                let release = self.tracked_committed_bytes;
+                self.tracked_committed_bytes = 0;
+                budget.release_committed(SharedDiskTier::Honeycomb, release);
+            } else {
+                budget.record_failed_deletion(self.tracked_committed_bytes.max(file_bytes));
+            }
         }
         if let Some(dir) = self.path.parent() {
             if unlinked {

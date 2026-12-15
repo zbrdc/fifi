@@ -1,3 +1,6 @@
+use super::disk_ledger::{
+    DiskLedger, DiskLedgerErr, DiskLedgerRecord, allocated_bytes, filesystem_identity,
+};
 use super::*;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::time::{Duration, Instant};
@@ -58,6 +61,623 @@ fn a_filesystem_guard_allows_a_write_within_headroom() {
     assert!(budget.filesystem_headroom_bytes().unwrap() > 0);
     let reservation = budget.try_reserve_write(SharedDiskTier::KvDisk, 1).unwrap();
     drop(reservation);
+}
+
+fn ledger_peer(
+    dir: &std::path::Path,
+    pid: u32,
+    instance: u64,
+    reserved: u64,
+    committed: u64,
+    device: u64,
+    fsid: u64,
+) {
+    let record = DiskLedgerRecord {
+        pid,
+        instance_id: instance,
+        device,
+        fsid,
+        scope_key: 0,
+        tier: 0,
+        reserved_bytes: reserved,
+        committed_bytes: committed,
+        retained_bytes: 0,
+        failed_deletion_bytes: 0,
+        start_time: if pid == u32::MAX {
+            0
+        } else {
+            super::disk_ledger::process_start_time(pid)
+        },
+        generation: 1,
+        dropped: false,
+        degraded: false,
+    };
+    let path = dir.join(format!("{pid}.disk.{instance:016x}.json"));
+    std::fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+}
+
+#[test]
+fn a_ledger_refuses_a_filesystem_identity_that_does_not_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let (device, fsid) = filesystem_identity(dir.path()).unwrap();
+    let error = DiskLedger::attach(
+        dir.path().to_path_buf(),
+        std::process::id(),
+        device,
+        fsid.wrapping_add(1),
+    )
+    .unwrap_err();
+    assert!(error.describe().contains("identity changed"), "{error:?}");
+}
+
+#[test]
+fn a_dead_owner_becomes_orphaned_backing_not_a_live_reservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (device, fsid) = filesystem_identity(dir.path()).unwrap();
+    ledger_peer(dir.path(), u32::MAX, 1, 100, 500, device, fsid);
+    let ledger =
+        DiskLedger::attach(dir.path().to_path_buf(), std::process::id(), device, fsid).unwrap();
+    let lock = ledger.lock_exclusive().unwrap();
+    let snap = ledger.scan_locked(&lock).unwrap();
+    assert_eq!(snap.orphaned_bytes, 500);
+    assert_eq!(snap.orphaned_reserved_bytes, 100);
+    assert_eq!(snap.live_peers, 0);
+    assert_eq!(snap.reserved_bytes, 0);
+}
+
+#[test]
+fn a_peer_reservation_consumes_physical_headroom() {
+    let dir = tempfile::tempdir().unwrap();
+    let (device, fsid) = filesystem_identity(dir.path()).unwrap();
+    let free = free_bytes(dir.path()).unwrap();
+    ledger_peer(
+        dir.path(),
+        std::process::id(),
+        (1u64 << 62) + 7,
+        free,
+        0,
+        device,
+        fsid,
+    );
+    let ledger =
+        DiskLedger::attach(dir.path().to_path_buf(), std::process::id(), device, fsid).unwrap();
+    let lock = ledger.lock_exclusive().unwrap();
+    let error = ledger
+        .admit_locked(&lock, SharedDiskTier::KvDisk, 1, 0)
+        .unwrap_err();
+    assert!(
+        matches!(error, DiskLedgerErr::InsufficientPhysicalHeadroom { .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn two_ledgers_conserve_their_combined_unmaterialized_reservations() {
+    let dir = tempfile::tempdir().unwrap();
+    let (device, fsid) = filesystem_identity(dir.path()).unwrap();
+    let a = DiskLedger::attach(dir.path().to_path_buf(), std::process::id(), device, fsid).unwrap();
+    let b = DiskLedger::attach(dir.path().to_path_buf(), std::process::id(), device, fsid).unwrap();
+    let lock_a = a.lock_exclusive().unwrap();
+    a.admit_locked(&lock_a, SharedDiskTier::KvDisk, 100, 0)
+        .unwrap();
+    drop(lock_a);
+    let lock_b = b.lock_exclusive().unwrap();
+    b.admit_locked(&lock_b, SharedDiskTier::Honeycomb, 150, 0)
+        .unwrap();
+    let snap = b.snapshot_locked(&lock_b).unwrap();
+    assert_eq!(snap.reserved_bytes, 250);
+}
+
+#[test]
+fn a_reservation_settles_exactly_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = SharedDiskBudget::shared_for_test(1 << 30);
+    budget
+        .attach_cross_process_ledger(dir.path().to_path_buf())
+        .unwrap();
+    let reservation = budget
+        .try_reserve_write(SharedDiskTier::KvDisk, 100)
+        .unwrap();
+    let snap = budget.disk_ledger_snapshot().unwrap();
+    assert_eq!(snap.reserved_bytes, 100);
+    reservation.commit(80);
+    let snap = budget.disk_ledger_snapshot().unwrap();
+    assert_eq!(snap.reserved_bytes, 0);
+    assert_eq!(snap.committed_bytes, 80);
+}
+
+#[test]
+fn a_filesystem_guard_and_ledger_cannot_both_be_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = SharedDiskBudget::shared_for_test(1 << 30);
+    budget
+        .attach_cross_process_ledger(dir.path().to_path_buf())
+        .unwrap();
+    // The ledger record occupies a filesystem block, so measure free space after it exists.
+    // Keep a 1 MiB guard slack so ordinary free-space movement cannot mask the ledger limit.
+    let free = free_bytes(dir.path()).unwrap();
+    budget
+        .attach_filesystem_guard(dir.path(), free.saturating_sub(1 << 20))
+        .unwrap();
+    let first = budget
+        .try_reserve_write(SharedDiskTier::KvDisk, 600_000)
+        .unwrap();
+    assert!(matches!(
+        budget.try_reserve_write(SharedDiskTier::KvDisk, 600_000),
+        Err(DiskReservationErr::InsufficientHeadroom { .. })
+    ));
+    drop(first);
+    assert!(budget.try_reserve_write(SharedDiskTier::KvDisk, 1).is_ok());
+}
+
+#[test]
+fn allocated_bytes_charges_blocks_and_divides_hard_links() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let sparse = dir.path().join("sparse");
+    let file = std::fs::File::create(&sparse).unwrap();
+    file.set_len(1 << 20).unwrap();
+    drop(file);
+    assert!(allocated_bytes(&sparse) < (1 << 20));
+    let shared = dir.path().join("shared");
+    std::fs::write(&shared, vec![0u8; 65_536]).unwrap();
+    let link = dir.path().join("link");
+    std::fs::hard_link(&shared, &link).unwrap();
+    let one = allocated_bytes(&shared);
+    let two = allocated_bytes(&link);
+    assert!(one > 0);
+    assert_eq!(one, two);
+    let meta = std::fs::metadata(&shared).unwrap();
+    assert_eq!(one, meta.blocks().saturating_mul(512).div_ceil(2));
+    // Odd link count uses ceiling division so shared small files never round below real blocks.
+    let link2 = dir.path().join("link2");
+    std::fs::hard_link(&shared, &link2).unwrap();
+    let three = allocated_bytes(&shared);
+    let meta3 = std::fs::metadata(&shared).unwrap();
+    assert_eq!(three, meta3.blocks().saturating_mul(512).div_ceil(3));
+    assert!(three > 0);
+}
+
+#[test]
+fn a_peer_record_from_another_filesystem_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (device, fsid) = filesystem_identity(dir.path()).unwrap();
+    ledger_peer(
+        dir.path(),
+        std::process::id(),
+        (1u64 << 62) + 9,
+        1,
+        0,
+        device,
+        fsid.wrapping_add(1),
+    );
+    let ledger =
+        DiskLedger::attach(dir.path().to_path_buf(), std::process::id(), device, fsid).unwrap();
+    let lock = ledger.lock_exclusive().unwrap();
+    let error = ledger.scan_locked(&lock).unwrap_err();
+    assert!(
+        error.describe().contains("different filesystem"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn shared_budget_with_ledger_does_not_double_count_local_committed_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = SharedDiskBudget::shared_for_test(1000);
+    budget
+        .attach_cross_process_ledger(dir.path().to_path_buf())
+        .unwrap();
+
+    let first = budget
+        .try_reserve_write(SharedDiskTier::KvDisk, 600)
+        .unwrap();
+    first.commit(600);
+    let snap_after_first = budget.disk_ledger_snapshot().unwrap();
+    assert_eq!(snap_after_first.committed_bytes, 600);
+    assert_eq!(snap_after_first.reserved_bytes, 0);
+
+    // Remaining quota is 400 B (previously double-counting local committed failed at 1200 > 1000).
+    assert!(matches!(
+        budget.try_reserve_write(SharedDiskTier::KvDisk, 401),
+        Err(DiskReservationErr::InsufficientHeadroom {
+            requested_bytes: 401,
+            available_bytes: 400,
+        })
+    ));
+    let second = budget
+        .try_reserve_write(SharedDiskTier::KvDisk, 400)
+        .unwrap();
+    second.commit(400);
+    assert_eq!(budget.disk_ledger_snapshot().unwrap().committed_bytes, 1000);
+}
+
+#[test]
+fn shared_budget_syncs_bidirectional_releases_fences_and_failed_deletions_to_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = SharedDiskBudget::shared_for_test(2000);
+    budget
+        .attach_cross_process_ledger(dir.path().to_path_buf())
+        .unwrap();
+
+    let res = budget.try_reserve_kv_write([0x11; 32], 800).unwrap();
+    res.commit_reconciled(0, 800, 0, 0);
+    assert_eq!(budget.disk_ledger_snapshot().unwrap().committed_bytes, 800);
+
+    // Reader fences retain once on 0 -> 1 and release on 1 -> 0.
+    let obj = SharedDiskResource::KvObject([0x11; 32]);
+    let fence1 = budget.acquire_reader_fence_bytes(obj, 300);
+    let fence2 = budget.acquire_reader_fence_bytes(obj, 300);
+    assert_eq!(budget.disk_ledger_snapshot().unwrap().retained_bytes, 300);
+    drop(fence1);
+    assert_eq!(budget.disk_ledger_snapshot().unwrap().retained_bytes, 300);
+    drop(fence2);
+    assert_eq!(budget.disk_ledger_snapshot().unwrap().retained_bytes, 0);
+
+    // Failed deletion marks backing until cleared or reclaimed.
+    budget.record_failed_deletion(500);
+    assert_eq!(
+        budget.disk_ledger_snapshot().unwrap().failed_deletion_bytes,
+        500
+    );
+    budget.clear_failed_deletion(200);
+    assert_eq!(
+        budget.disk_ledger_snapshot().unwrap().failed_deletion_bytes,
+        300
+    );
+
+    // Shrink via commit_reconciled and release_committed propagates downward and clamps failed_deletion.
+    let shrink = budget.try_reserve_kv_write([0x11; 32], 100).unwrap();
+    shrink.commit_reconciled(800, 200, 0, 1);
+    let snap_shrunk = budget.disk_ledger_snapshot().unwrap();
+    assert_eq!(snap_shrunk.committed_bytes, 200);
+    assert_eq!(snap_shrunk.failed_deletion_bytes, 200);
+
+    budget.release_committed(SharedDiskTier::KvDisk, 200);
+    let snap_empty = budget.disk_ledger_snapshot().unwrap();
+    assert_eq!(snap_empty.committed_bytes, 0);
+    assert_eq!(snap_empty.failed_deletion_bytes, 0);
+}
+
+#[test]
+fn disk_ledger_rejects_symlink_and_corrupt_records_and_reconciles_orphans_idempotently() {
+    let dir = tempfile::tempdir().unwrap();
+    let (device, fsid) = filesystem_identity(dir.path()).unwrap();
+    let ledger =
+        DiskLedger::attach(dir.path().to_path_buf(), std::process::id(), device, fsid).unwrap();
+
+    // Dead-PID stale tmp and zero-backing dead record are reaped automatically on scan.
+    let dead_tmp = dir.path().join(format!("{}.99.tmp", u32::MAX));
+    std::fs::write(&dead_tmp, b"partial").unwrap();
+    ledger_peer(dir.path(), u32::MAX, 10, 0, 0, device, fsid);
+    ledger_peer(dir.path(), u32::MAX, 11, 50, 400, device, fsid);
+    // Reused PID check: same PID with different start_time counts as orphaned.
+    let stale_instance = (1u64 << 62) + 12;
+    let stale_reused = DiskLedgerRecord {
+        pid: std::process::id(),
+        instance_id: stale_instance,
+        device,
+        fsid,
+        scope_key: 0,
+        tier: 0,
+        reserved_bytes: 25,
+        committed_bytes: 125,
+        retained_bytes: 0,
+        failed_deletion_bytes: 0,
+        start_time: super::disk_ledger::process_start_time(std::process::id()).wrapping_add(1),
+        generation: 1,
+        dropped: false,
+        degraded: false,
+    };
+    std::fs::write(
+        dir.path().join(format!(
+            "{}.disk.{:016x}.json",
+            std::process::id(),
+            stale_instance
+        )),
+        serde_json::to_vec(&stale_reused).unwrap(),
+    )
+    .unwrap();
+
+    let snap = {
+        let lock = ledger.lock_exclusive().unwrap();
+        ledger.scan_locked(&lock).unwrap()
+    };
+    assert!(!dead_tmp.exists(), "dead-PID .tmp must be reaped");
+    assert_eq!(snap.orphaned_bytes, 525);
+    assert_eq!(snap.orphaned_reserved_bytes, 75);
+
+    // Explicit orphan reconciliation returns reclaimed bytes once, then 0 idempotently.
+    assert_eq!(ledger.reconcile_orphans().unwrap(), 525);
+    assert_eq!(ledger.reconcile_orphans().unwrap(), 0);
+
+    // Corrupt peer JSON fails closed.
+    let corrupt_path = dir
+        .path()
+        .join(format!("{}.disk.{:016x}.json", u32::MAX, 77u64));
+    std::fs::write(&corrupt_path, b"{not-json").unwrap();
+    {
+        let lock = ledger.lock_exclusive().unwrap();
+        assert!(ledger.scan_locked(&lock).is_err());
+    }
+    let _ = std::fs::remove_file(&corrupt_path);
+
+    // Symlink peer record fails closed via O_NOFOLLOW.
+    #[cfg(unix)]
+    {
+        let target = dir.path().join("target.json");
+        std::fs::write(&target, b"{}").unwrap();
+        let sym_path = dir
+            .path()
+            .join(format!("{}.disk.{:016x}.json", u32::MAX, 88u64));
+        std::os::unix::fs::symlink(&target, &sym_path).unwrap();
+        let lock = ledger.lock_exclusive().unwrap();
+        let err = ledger.scan_locked(&lock).unwrap_err();
+        assert!(err.describe().contains("symlink"), "{err:?}");
+        let _ = std::fs::remove_file(&sym_path);
+    }
+}
+
+#[test]
+fn concurrent_shared_budget_reserve_commit_cancel_and_fence_keep_lock_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = SharedDiskBudget::shared_for_test(4096);
+    budget
+        .attach_cross_process_ledger(dir.path().to_path_buf())
+        .unwrap();
+
+    std::thread::scope(|scope| {
+        for tid in 0..4u8 {
+            let b = Arc::clone(&budget);
+            scope.spawn(move || {
+                for iter in 0..16u64 {
+                    if let Ok(res) = b.try_reserve_write(SharedDiskTier::Honeycomb, 256) {
+                        if (iter + u64::from(tid)) % 2 == 0 {
+                            res.commit(128);
+                            let fence = b.acquire_reader_fence_bytes(
+                                SharedDiskResource::HoneycombChunk([tid; 32]),
+                                64,
+                            );
+                            let _ = b.disk_ledger_snapshot();
+                            drop(fence);
+                            b.release_committed(SharedDiskTier::Honeycomb, 128);
+                        } else {
+                            drop(res);
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let final_budget = budget.snapshot();
+    assert_eq!(final_budget.honeycomb_in_flight_bytes, 0);
+    assert_eq!(final_budget.honeycomb_used_bytes, 0);
+    assert_eq!(final_budget.honeycomb_active_readers, 0);
+    let final_snap = budget.disk_ledger_snapshot().unwrap();
+    assert_eq!(final_snap.reserved_bytes, 0);
+    assert_eq!(final_snap.committed_bytes, 0);
+    assert_eq!(final_snap.retained_bytes, 0);
+}
+
+#[test]
+fn attach_local_storage_backing_scopes_distinct_dirs_and_shares_same_dir_and_physical_headroom() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let (dev_a, fsid_a) = filesystem_identity(dir_a.path()).unwrap();
+    let (dev_b, fsid_b) = filesystem_identity(dir_b.path()).unwrap();
+    assert_eq!(
+        (dev_a, fsid_a),
+        (dev_b, fsid_b),
+        "test tempdirs must share one filesystem"
+    );
+
+    let budget_b = SharedDiskBudget::shared_for_test(1_000_000);
+    budget_b
+        .attach_local_storage_backing_if_unset(dir_b.path(), 0)
+        .unwrap();
+
+    // Two distinct owners bound via attach_local_storage_backing_if_unset to the SAME backing
+    // dir share logical quota and physical headroom across independent SharedDiskBudgets.
+    let same_dir_1 = SharedDiskBudget::shared_for_test(1_000_000);
+    same_dir_1
+        .attach_local_storage_backing_if_unset(dir_a.path(), 0)
+        .unwrap();
+    let same_dir_2 = SharedDiskBudget::shared_for_test(1_000_000);
+    same_dir_2
+        .attach_local_storage_backing_if_unset(dir_a.path(), 0)
+        .unwrap();
+
+    // Ledger records exist on disk now; apply a 1 MiB physical reserve guard above free space
+    // so ordinary background filesystem jitter cannot flip the admission boundary.
+    let free_a = free_bytes(dir_a.path()).unwrap();
+    let reserve_1mib = free_a.saturating_sub(1 << 20);
+    same_dir_1
+        .attach_filesystem_guard(dir_a.path(), reserve_1mib)
+        .unwrap();
+
+    // Reservation on same_dir_1 consumes both shared physical headroom and same-scope quota.
+    let res1 = same_dir_1
+        .try_reserve_write(SharedDiskTier::KvDisk, 600_000)
+        .unwrap();
+    assert!(matches!(
+        same_dir_1.try_reserve_write(SharedDiskTier::KvDisk, 600_000),
+        Err(DiskReservationErr::InsufficientHeadroom { .. })
+    ));
+    res1.commit(600_000);
+
+    // same_dir_2 sees same_dir_1's 600_000 B committed bytes on the shared backing dir -> 400_000 B left.
+    assert!(matches!(
+        same_dir_2.try_reserve_write(SharedDiskTier::KvDisk, 400_001),
+        Err(DiskReservationErr::InsufficientHeadroom {
+            requested_bytes: 400_001,
+            available_bytes: 400_000,
+        })
+    ));
+    let res2 = same_dir_2
+        .try_reserve_write(SharedDiskTier::KvDisk, 400_000)
+        .unwrap();
+    drop(res2);
+
+    // Distinct backing dir_b keeps its full 1_000_000 B logical quota even while same_dir_1 holds
+    // 600_000 B committed on dir_a!
+    let res_b = budget_b
+        .try_reserve_write(SharedDiskTier::KvDisk, 1_000_000)
+        .unwrap();
+    drop(res_b);
+    same_dir_1.release_committed(SharedDiskTier::KvDisk, 600_000);
+}
+
+#[test]
+fn dead_owner_with_retained_and_failed_deletion_does_not_double_count_orphaned_backing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (device, fsid) = filesystem_identity(dir.path()).unwrap();
+    let record = DiskLedgerRecord {
+        pid: u32::MAX,
+        instance_id: 42,
+        device,
+        fsid,
+        scope_key: 0,
+        tier: 0,
+        reserved_bytes: 0,
+        committed_bytes: 500,
+        retained_bytes: 200,
+        failed_deletion_bytes: 100,
+        start_time: 0,
+        generation: 1,
+        dropped: false,
+        degraded: false,
+    };
+    let path = dir
+        .path()
+        .join(format!("{}.disk.{:016x}.json", u32::MAX, 42u64));
+    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+
+    let ledger =
+        DiskLedger::attach(dir.path().to_path_buf(), std::process::id(), device, fsid).unwrap();
+    let lock = ledger.lock_exclusive().unwrap();
+    let snap = ledger.scan_locked(&lock).unwrap();
+    assert_eq!(snap.orphaned_bytes, 500);
+}
+
+#[test]
+fn durable_publish_failure_poisons_ledger_and_nonzero_drop_preserves_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let (device, fsid) = filesystem_identity(dir.path()).unwrap();
+    let ledger =
+        DiskLedger::attach(dir.path().to_path_buf(), std::process::id(), device, fsid).unwrap();
+
+    {
+        let lock = ledger.lock_exclusive().unwrap();
+        ledger
+            .admit_locked(&lock, SharedDiskTier::KvDisk, 100, 0)
+            .unwrap();
+        ledger.settle_locked(&lock, 100, 100).unwrap();
+    }
+
+    // Dropping a ledger while committed_bytes > 0 must preserve its record file on disk.
+    let pid = std::process::id();
+    drop(ledger);
+    let preserved_files: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(&format!("{pid}.disk.")) && n.ends_with(".json"))
+        })
+        .collect();
+    assert_eq!(
+        preserved_files.len(),
+        1,
+        "dropping non-zero DiskLedger must preserve durable backing evidence"
+    );
+
+    // Failed durable publish in commit() latches degraded mode so later operations fail closed.
+    let dir2 = tempfile::tempdir().unwrap();
+    let (dev2, fsid2) = filesystem_identity(dir2.path()).unwrap();
+    let failing = Arc::new(
+        DiskLedger::attach(dir2.path().to_path_buf(), std::process::id(), dev2, fsid2).unwrap(),
+    );
+    let budget = SharedDiskBudget::shared_for_test(1000);
+    budget
+        .attach_cross_process_ledger(dir2.path().to_path_buf())
+        .unwrap();
+    let res = budget
+        .try_reserve_write(SharedDiskTier::KvDisk, 200)
+        .unwrap();
+    failing.set_inject_publish_failure(true);
+    {
+        let lock = failing.lock_exclusive().unwrap();
+        assert!(failing.settle_locked(&lock, 0, 50).is_err());
+        assert!(failing.is_degraded());
+        assert!(failing.scan_locked(&lock).is_err());
+        assert!(
+            failing
+                .admit_locked(&lock, SharedDiskTier::KvDisk, 1, 0)
+                .is_err()
+        );
+    }
+    drop(res);
+}
+
+#[test]
+fn dropped_nonzero_ledger_preserves_scope_isolated_orphan_until_reconcile() {
+    let dir = tempfile::tempdir().unwrap();
+    let backing_a = dir.path().join("back-a");
+    let backing_b = dir.path().join("back-b");
+    std::fs::create_dir_all(&backing_a).unwrap();
+    std::fs::create_dir_all(&backing_b).unwrap();
+    let (device, fsid) = filesystem_identity(&backing_a).unwrap();
+    let pid = std::process::id();
+
+    let dropped_a = DiskLedger::attach_for_backing(
+        dir.path().to_path_buf(),
+        backing_a.clone(),
+        pid,
+        device,
+        fsid,
+    )
+    .unwrap();
+    {
+        let lock = dropped_a.lock_exclusive().unwrap();
+        dropped_a
+            .admit_locked(&lock, SharedDiskTier::Honeycomb, 4096, 0)
+            .unwrap();
+        dropped_a.settle_locked(&lock, 4096, 4096).unwrap();
+        dropped_a
+            .record_failed_deletion_locked(&lock, 4096)
+            .unwrap();
+    }
+    drop(dropped_a);
+
+    // Same-PID peer on backing_a sees the dropped ledger as scoped orphaned backing (not live).
+    let peer_a =
+        DiskLedger::attach_for_backing(dir.path().to_path_buf(), backing_a, pid, device, fsid)
+            .unwrap();
+    let snap_a = {
+        let lock = peer_a.lock_exclusive().unwrap();
+        peer_a.scan_locked(&lock).unwrap()
+    };
+    assert_eq!(snap_a.live_peers, 0);
+    assert_eq!(snap_a.orphaned_bytes, 4096);
+    assert_eq!(snap_a.scoped_orphaned_bytes, 4096);
+
+    // Peer on distinct backing_b sees 0 scoped_orphaned_bytes and must NOT reap backing_a.
+    let peer_b =
+        DiskLedger::attach_for_backing(dir.path().to_path_buf(), backing_b, pid, device, fsid)
+            .unwrap();
+    let snap_b = {
+        let lock = peer_b.lock_exclusive().unwrap();
+        assert_eq!(peer_b.reconcile_orphans_locked(&lock).unwrap(), 0);
+        peer_b.scan_locked(&lock).unwrap()
+    };
+    assert_eq!(snap_b.scoped_orphaned_bytes, 0);
+    assert_eq!(snap_b.orphaned_bytes, 4096);
+
+    // Explicit reconciliation on backing_a clears backing_a's dropped orphan record idempotently.
+    assert_eq!(peer_a.reconcile_orphans().unwrap(), 4096);
+    assert_eq!(peer_a.reconcile_orphans().unwrap(), 0);
 }
 
 #[test]

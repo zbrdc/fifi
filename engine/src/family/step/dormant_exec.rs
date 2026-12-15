@@ -786,9 +786,24 @@ impl StepDormantExecutor {
             .nvme_max_bytes
             .map(|total| total / (layers.max(1) as u64));
         #[cfg(unix)]
-        let shared_disk_budget = config.nvme_dir.as_ref().map(|_| {
-            SharedDiskBudget::partition(config.nvme_max_bytes.unwrap_or(u64::MAX / 2), None, false)
-        });
+        let shared_disk_budget = config
+            .nvme_dir
+            .as_ref()
+            .map(|dir| {
+                let budget = SharedDiskBudget::partition(
+                    config.nvme_max_bytes.unwrap_or(u64::MAX / 2),
+                    None,
+                    false,
+                );
+                if dir.exists() {
+                    budget.attach_local_storage_backing_if_unset(
+                        dir,
+                        crate::family::kv_disk::MIN_FREE_RESERVE,
+                    )?;
+                }
+                Ok::<_, EngError>(budget)
+            })
+            .transpose()?;
         let stage_storage = HoneycombStorageConfig {
             block_tokens: config.block_tokens,
             park_budget_bytes: per_layer_park,

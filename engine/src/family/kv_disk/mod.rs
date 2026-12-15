@@ -4756,21 +4756,20 @@ struct FilesystemGuard {
     dir: PathBuf,
     reserve_bytes: u64,
     device: u64,
+    fsid: u64,
 }
 
 impl FilesystemGuard {
     /// Physical bytes still available to this budget, or zero when the path is gone, the
-    /// filesystem identity changed, or `statvfs` cannot answer.
+    /// filesystem identity changed, or `statvfs` cannot answer. Both `st_dev` and
+    /// `statvfs.f_fsid` must match: a remount can preserve the device number while
+    /// presenting a different filesystem.
     fn headroom(&self) -> u64 {
-        let Ok(meta) = std::fs::symlink_metadata(&self.dir) else {
+        let Ok((device, fsid)) = disk_ledger::filesystem_identity(&self.dir) else {
             return 0;
         };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if meta.dev() != self.device {
-                return 0;
-            }
+        if device != self.device || fsid != self.fsid {
+            return 0;
         }
         free_bytes(&self.dir)
             .unwrap_or(0)
@@ -4784,12 +4783,14 @@ struct SharedDiskBudgetInner {
     kv_disk: TierDiskAccounting,
     honeycomb: TierDiskAccounting,
     active_reader_refs: HashMap<SharedDiskResource, usize>,
+    active_reader_bytes: HashMap<SharedDiskResource, u64>,
     kv_root_committed: HashMap<[u8; 32], u64>,
     /// Honeycomb charges retained after a failed unlink, keyed by the backing identity captured
     /// when the spill file was opened. They are reconciled on admission and snapshot; the
     /// on-disk ledger never supplies a byte credit.
     failed_unlinks: Vec<FailedUnlinkCharge>,
     filesystem_guard: Option<FilesystemGuard>,
+    ledger: Option<Arc<disk_ledger::DiskLedger>>,
 }
 
 impl SharedDiskBudgetInner {
@@ -4840,6 +4841,34 @@ impl SharedDiskBudgetInner {
 
     #[cfg(not(unix))]
     fn reconcile_failed_unlinks(&mut self) {}
+
+    fn combined_committed_bytes(&self) -> u64 {
+        self.kv_disk
+            .committed_reserved_bytes
+            .saturating_add(self.honeycomb.committed_reserved_bytes)
+    }
+
+    fn with_ledger_locked(
+        ledger: &disk_ledger::DiskLedger,
+        op: impl FnOnce(&disk_ledger::DiskLedgerLock<'_>) -> Result<(), EngError>,
+    ) {
+        match ledger.lock_exclusive() {
+            Ok(lock) => {
+                if op(&lock).is_err() {
+                    ledger.mark_degraded();
+                }
+            }
+            Err(_) => ledger.mark_degraded(),
+        }
+    }
+
+    fn sync_ledger_committed(&self) {
+        if let Some(ledger) = &self.ledger {
+            Self::with_ledger_locked(ledger, |lock| {
+                ledger.sync_committed_locked(lock, self.combined_committed_bytes())
+            });
+        }
+    }
 }
 
 /// RAII reservation guard for an in-flight disk write under [`SharedDiskBudget`].
@@ -4853,6 +4882,7 @@ pub(crate) struct DiskWriteReservation {
     tier: SharedDiskTier,
     reserved_bytes: u64,
     kv_root_key: Option<[u8; 32]>,
+    ledger: Option<Arc<disk_ledger::DiskLedger>>,
     active: bool,
 }
 
@@ -4872,6 +4902,11 @@ impl DiskWriteReservation {
             .reported_used_bytes
             .saturating_add(actual_bytes)
             .max(tier.committed_reserved_bytes);
+        if let Some(ledger) = &self.ledger {
+            SharedDiskBudgetInner::with_ledger_locked(ledger, |lock| {
+                ledger.settle_locked(lock, self.reserved_bytes, actual_bytes)
+            });
+        }
     }
 
     /// Atomically releases `in_flight_bytes` and reconciles a delta-tracked tier (such as content-
@@ -4896,6 +4931,12 @@ impl DiskWriteReservation {
         let tier = inner.tier_mut(self.tier);
         tier.in_flight_bytes = tier.in_flight_bytes.saturating_sub(self.reserved_bytes);
         tier.reconcile_tracked(prev_tracked, new_tracked, prev_evictions, new_evictions);
+        let total_committed = inner.combined_committed_bytes();
+        if let Some(ledger) = &self.ledger {
+            SharedDiskBudgetInner::with_ledger_locked(ledger, |lock| {
+                ledger.settle_to_committed_locked(lock, self.reserved_bytes, total_committed)
+            });
+        }
     }
 
     /// Cancels an uncommitted in-flight reservation immediately, releasing 100% of its credits.
@@ -4912,6 +4953,11 @@ impl Drop for DiskWriteReservation {
             let mut inner = self.budget.lock();
             let tier = inner.tier_mut(self.tier);
             tier.in_flight_bytes = tier.in_flight_bytes.saturating_sub(self.reserved_bytes);
+            if let Some(ledger) = &self.ledger {
+                SharedDiskBudgetInner::with_ledger_locked(ledger, |lock| {
+                    ledger.cancel_locked(lock, self.reserved_bytes)
+                });
+            }
         }
     }
 }
@@ -4999,9 +5045,11 @@ impl SharedDiskBudget {
                     ..TierDiskAccounting::default()
                 },
                 active_reader_refs: HashMap::new(),
+                active_reader_bytes: HashMap::new(),
                 kv_root_committed: HashMap::new(),
                 failed_unlinks: Vec::new(),
                 filesystem_guard: None,
+                ledger: None,
             }),
         })
     }
@@ -5020,9 +5068,11 @@ impl SharedDiskBudget {
                     ..TierDiskAccounting::default()
                 },
                 active_reader_refs: HashMap::new(),
+                active_reader_bytes: HashMap::new(),
                 kv_root_committed: HashMap::new(),
                 failed_unlinks: Vec::new(),
                 filesystem_guard: None,
+                ledger: None,
             }),
         })
     }
@@ -5073,10 +5123,12 @@ impl SharedDiskBudget {
         };
         #[cfg(not(unix))]
         let device = 0;
+        let (_, fsid) = disk_ledger::filesystem_identity(&dir)?;
         self.lock().filesystem_guard = Some(FilesystemGuard {
             dir,
             reserve_bytes,
             device,
+            fsid,
         });
         Ok(())
     }
@@ -5087,6 +5139,104 @@ impl SharedDiskBudget {
             .filesystem_guard
             .as_ref()
             .map(FilesystemGuard::headroom)
+    }
+
+    /// Attaches the cross-process ledger rooted at `dir`. Every later reservation
+    /// is admitted under the ledger's exclusive lock after scanning peer records
+    /// and dead-owner orphans, so separate processes cannot oversubscribe the
+    /// filesystem's unmaterialized headroom.
+    pub(crate) fn attach_cross_process_ledger(
+        &self,
+        dir: impl Into<PathBuf>,
+    ) -> Result<(), EngError> {
+        let dir = dir.into();
+        std::fs::create_dir_all(&dir).map_err(|err| {
+            EngError::MemoryPlan(format!(
+                "disk ledger: failed to create directory {}: {err}",
+                dir.display()
+            ))
+        })?;
+        let (device, fsid) = disk_ledger::filesystem_identity(&dir)?;
+        let ledger = Arc::new(disk_ledger::DiskLedger::attach(
+            dir,
+            std::process::id(),
+            device,
+            fsid,
+        )?);
+        let inner = self.lock();
+        let committed = inner.combined_committed_bytes();
+        if committed > 0 {
+            let lock = ledger.lock_exclusive()?;
+            ledger.sync_committed_locked(&lock, committed)?;
+        }
+        drop(inner);
+        self.lock().ledger = Some(ledger);
+        Ok(())
+    }
+
+    /// Binds both the physical filesystem guard (with `reserve_bytes` host floor)
+    /// and a per-`(st_dev, fsid)` cross-process ledger under `HostLedger::shared_directory()`
+    /// to `backing_dir`, so sibling directories on the same filesystem coordinate
+    /// physical headroom without writing ledger files into `backing_dir`.
+    pub(crate) fn attach_local_storage_backing_if_unset(
+        &self,
+        backing_dir: &Path,
+        reserve_bytes: u64,
+    ) -> Result<(), EngError> {
+        {
+            let inner = self.lock();
+            if inner.filesystem_guard.is_some() && inner.ledger.is_some() {
+                return Ok(());
+            }
+        }
+        let (device, fsid) = disk_ledger::filesystem_identity(backing_dir)?;
+        #[cfg(not(test))]
+        let ledger_dir = crate::family::mem::host_ledger::HostLedger::shared_directory()
+            .join("disk")
+            .join(format!("{device:016x}-{fsid:016x}"));
+        #[cfg(test)]
+        let ledger_dir = std::env::temp_dir().join(format!(
+            "fifi-test-disk-ledger-{}-{device:016x}-{fsid:016x}",
+            std::process::id()
+        ));
+        self.attach_filesystem_guard(backing_dir.to_path_buf(), reserve_bytes)?;
+        let ledger = Arc::new(disk_ledger::DiskLedger::attach_for_backing(
+            ledger_dir,
+            backing_dir.to_path_buf(),
+            std::process::id(),
+            device,
+            fsid,
+        )?);
+        let mut inner = self.lock();
+        if inner.ledger.is_none() {
+            let committed = inner.combined_committed_bytes();
+            if committed > 0 {
+                let lock = ledger.lock_exclusive()?;
+                ledger.sync_committed_locked(&lock, committed)?;
+            }
+            inner.ledger = Some(ledger);
+        }
+        Ok(())
+    }
+
+    /// Explicitly reclaims dead-owner orphan records on any attached ledger
+    /// idempotently after backing reconciliation.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn reconcile_ledger_orphans(&self) -> Result<u64, EngError> {
+        let inner = self.lock();
+        let Some(ledger) = inner.ledger.clone() else {
+            return Ok(0);
+        };
+        let lock = ledger.lock_exclusive()?;
+        ledger.reconcile_orphans_locked(&lock)
+    }
+
+    /// Aggregated cross-process accounting, or `None` without an attached ledger.
+    pub(crate) fn disk_ledger_snapshot(&self) -> Option<disk_ledger::DiskLedgerSnapshot> {
+        let inner = self.lock();
+        let ledger = inner.ledger.clone()?;
+        let lock = ledger.lock_exclusive().ok()?;
+        ledger.snapshot_locked(&lock).ok()
     }
 
     /// Atomically reserves `bytes` of in-flight write credit on `tier` after verifying both the
@@ -5116,7 +5266,6 @@ impl SharedDiskBudget {
         let mut inner = self.lock();
         inner.reconcile_failed_unlinks();
         let total_quota = inner.total_quota_bytes;
-        let combined_used = inner.combined_used_and_inflight();
         let tier_quota = match tier {
             SharedDiskTier::KvDisk => inner.kv_disk.quota_bytes,
             SharedDiskTier::Honeycomb => inner.honeycomb.quota_bytes,
@@ -5133,12 +5282,10 @@ impl SharedDiskBudget {
             SharedDiskTier::Honeycomb => inner.honeycomb.total_reserved_or_used(),
         };
         let tier_headroom = tier_quota.saturating_sub(tier_used);
-        let total_headroom = total_quota.saturating_sub(combined_used);
-        let available = tier_headroom.min(total_headroom);
-        if bytes > available {
+        if bytes > tier_headroom {
             return Err(DiskReservationErr::InsufficientHeadroom {
                 requested_bytes: bytes,
-                available_bytes: available,
+                available_bytes: tier_headroom,
             });
         }
         if let Some(guard) = &inner.filesystem_guard {
@@ -5150,6 +5297,71 @@ impl SharedDiskBudget {
                 });
             }
         }
+        let reserve_bytes = inner
+            .filesystem_guard
+            .as_ref()
+            .map(|guard| guard.reserve_bytes)
+            .unwrap_or(0);
+        let ledger = inner.ledger.clone();
+        if let Some(ledger) = &ledger {
+            // Single exclusive ledger hold under SharedDiskBudget::inner (preserving lock order
+            // and eliminating scan-then-admit TOCTOU and double-counting of local committed bytes).
+            let lock =
+                ledger
+                    .lock_exclusive()
+                    .map_err(|_| DiskReservationErr::InsufficientHeadroom {
+                        requested_bytes: bytes,
+                        available_bytes: 0,
+                    })?;
+            let peers = ledger.scan_locked(&lock).map_err(|_| {
+                DiskReservationErr::InsufficientHeadroom {
+                    requested_bytes: bytes,
+                    available_bytes: 0,
+                }
+            })?;
+            let peer_committed = peers
+                .scoped_committed_bytes
+                .saturating_add(peers.scoped_orphaned_bytes);
+            let combined_used = inner
+                .combined_used_and_inflight()
+                .saturating_add(peer_committed);
+            let total_headroom = total_quota.saturating_sub(combined_used);
+            let available = tier_headroom.min(total_headroom);
+            if bytes > available {
+                return Err(DiskReservationErr::InsufficientHeadroom {
+                    requested_bytes: bytes,
+                    available_bytes: available,
+                });
+            }
+            ledger
+                .admit_with_peers_locked(&lock, &peers, tier, bytes, reserve_bytes)
+                .map_err(|error| match error {
+                    disk_ledger::DiskLedgerErr::InsufficientPhysicalHeadroom {
+                        requested_bytes,
+                        available_bytes,
+                    } => DiskReservationErr::InsufficientHeadroom {
+                        requested_bytes,
+                        available_bytes,
+                    },
+                    disk_ledger::DiskLedgerErr::IdentityChanged
+                    | disk_ledger::DiskLedgerErr::Backend(_) => {
+                        DiskReservationErr::InsufficientHeadroom {
+                            requested_bytes: bytes,
+                            available_bytes: 0,
+                        }
+                    }
+                })?;
+        } else {
+            let combined_used = inner.combined_used_and_inflight();
+            let total_headroom = total_quota.saturating_sub(combined_used);
+            let available = tier_headroom.min(total_headroom);
+            if bytes > available {
+                return Err(DiskReservationErr::InsufficientHeadroom {
+                    requested_bytes: bytes,
+                    available_bytes: available,
+                });
+            }
+        }
         let acc = inner.tier_mut(tier);
         acc.in_flight_bytes = acc.in_flight_bytes.saturating_add(bytes);
         Ok(DiskWriteReservation {
@@ -5157,6 +5369,7 @@ impl SharedDiskBudget {
             tier,
             reserved_bytes: bytes,
             kv_root_key,
+            ledger,
             active: true,
         })
     }
@@ -5177,6 +5390,7 @@ impl SharedDiskBudget {
         inner
             .kv_disk
             .reconcile_tracked(prev, used_bytes, 0, evictions);
+        inner.sync_ledger_committed();
     }
 
     /// Explicitly detaches a persistent `KvDisk` root from `SharedDiskBudget` and releases its
@@ -5186,6 +5400,7 @@ impl SharedDiskBudget {
         let released = inner.kv_root_committed.remove(&root_key).unwrap_or(0);
         if released > 0 {
             inner.kv_disk.release_committed(released);
+            inner.sync_ledger_committed();
         }
         released
     }
@@ -5198,6 +5413,7 @@ impl SharedDiskBudget {
         acc.committed_reserved_bytes = acc.committed_reserved_bytes.saturating_add(used_bytes);
         acc.reported_used_bytes = acc.committed_reserved_bytes;
         acc.evictions = acc.evictions.saturating_add(evictions);
+        inner.sync_ledger_committed();
     }
 
     /// Reconciles delta changes from a keyed persistent `KvDisk` root without altering active
@@ -5215,6 +5431,7 @@ impl SharedDiskBudget {
         inner
             .kv_disk
             .reconcile_tracked(prev_used, new_used, prev_evictions, new_evictions);
+        inner.sync_ledger_committed();
     }
 
     /// Reconciles delta changes from a tier (adding newly committed bytes or releasing evicted ones)
@@ -5232,12 +5449,14 @@ impl SharedDiskBudget {
         inner
             .tier_mut(tier)
             .reconcile_tracked(prev_used, new_used, prev_evictions, new_evictions);
+        inner.sync_ledger_committed();
     }
 
     /// Explicitly releases committed bytes belonging to evicted, purged, or closed entries.
     pub(crate) fn release_committed(&self, tier: SharedDiskTier, bytes: u64) {
         let mut inner = self.lock();
         inner.tier_mut(tier).release_committed(bytes);
+        inner.sync_ledger_committed();
     }
 
     /// Releases committed bytes for an evicted entry and records `evictions` contention events.
@@ -5251,6 +5470,7 @@ impl SharedDiskBudget {
         let acc = inner.tier_mut(tier);
         acc.release_committed(bytes);
         acc.evictions = acc.evictions.saturating_add(evictions);
+        inner.sync_ledger_committed();
     }
 
     pub(crate) fn record_eviction(&self, tier: SharedDiskTier, evictions: u64) {
@@ -5259,13 +5479,61 @@ impl SharedDiskBudget {
         acc.evictions = acc.evictions.saturating_add(evictions);
     }
 
+    /// Records `bytes` whose physical unlink failed so the attached ledger keeps
+    /// that backing flagged for retry reconciliation.
+    pub(crate) fn record_failed_deletion(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let inner = self.lock();
+        if let Some(ledger) = &inner.ledger {
+            SharedDiskBudgetInner::with_ledger_locked(ledger, |lock| {
+                ledger.record_failed_deletion_locked(lock, bytes)
+            });
+        }
+    }
+
+    /// Clears `bytes` of failed-unlink obligation on the attached ledger after retry succeeds.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn clear_failed_deletion(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let inner = self.lock();
+        if let Some(ledger) = &inner.ledger {
+            SharedDiskBudgetInner::with_ledger_locked(ledger, |lock| {
+                ledger.clear_failed_deletion_locked(lock, bytes)
+            });
+        }
+    }
+
     /// Acquires an RAII eviction fence pinning `resource` while an active reader holds it.
     pub(crate) fn acquire_reader_fence(
         self: &Arc<Self>,
         resource: SharedDiskResource,
     ) -> DiskReaderFence {
+        self.acquire_reader_fence_bytes(resource, 0)
+    }
+
+    /// Acquires an RAII eviction fence pinning `resource` (`bytes` retained in any
+    /// attached cross-process ledger on the `0 -> 1` reader refcount transition).
+    pub(crate) fn acquire_reader_fence_bytes(
+        self: &Arc<Self>,
+        resource: SharedDiskResource,
+        bytes: u64,
+    ) -> DiskReaderFence {
         let mut inner = self.lock();
-        *inner.active_reader_refs.entry(resource).or_insert(0) += 1;
+        let count = inner.active_reader_refs.entry(resource).or_insert(0);
+        let first = *count == 0;
+        *count += 1;
+        if first && bytes > 0 {
+            inner.active_reader_bytes.insert(resource, bytes);
+            if let Some(ledger) = &inner.ledger {
+                SharedDiskBudgetInner::with_ledger_locked(ledger, |lock| {
+                    ledger.retain_locked(lock, bytes)
+                });
+            }
+        }
         let tier = match resource {
             SharedDiskResource::KvObject(_) => SharedDiskTier::KvDisk,
             SharedDiskResource::HoneycombChunk(_) => SharedDiskTier::Honeycomb,
@@ -5281,12 +5549,25 @@ impl SharedDiskBudget {
 
     fn release_reader_fence(&self, resource: &SharedDiskResource) {
         let mut inner = self.lock();
-        if let Some(cnt) = inner.active_reader_refs.get_mut(resource) {
+        let removed_last = if let Some(cnt) = inner.active_reader_refs.get_mut(resource) {
             if *cnt <= 1 {
                 inner.active_reader_refs.remove(resource);
+                true
             } else {
                 *cnt -= 1;
+                false
             }
+        } else {
+            false
+        };
+        if removed_last
+            && let Some(bytes) = inner.active_reader_bytes.remove(resource)
+            && bytes > 0
+            && let Some(ledger) = &inner.ledger
+        {
+            SharedDiskBudgetInner::with_ledger_locked(ledger, |lock| {
+                ledger.release_retained_locked(lock, bytes)
+            });
         }
         let tier = match resource {
             SharedDiskResource::KvObject(_) => SharedDiskTier::KvDisk,
@@ -7247,6 +7528,8 @@ mod frame_dedup_tests {
         assert_eq!(snap.kv_disk_in_flight_bytes, 0);
     }
 }
+
+pub(crate) mod disk_ledger;
 
 #[cfg(test)]
 mod tests;

@@ -17,4 +17,5 @@ mod nvfp4_down_coop;
 mod reconciliation;
 mod resource_ledger;
 mod selfcheck;
+mod storage_budget;
 mod tier_plan;

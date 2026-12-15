@@ -1883,6 +1883,34 @@ fn promised_bytes(path: &Path) -> Option<u64> {
 
 /// Whether a process exists: `kill(pid, 0)` succeeds, or is refused for permission, which
 /// also means the process exists. Zero and out-of-range pids name no process.
+/// Shared-ledger seams for other resource authorities (disk, not a second lock).
+pub(crate) fn shared_dir_mutex(directory: &Path) -> Arc<Mutex<()>> {
+    dir_mutex_for(directory)
+}
+
+/// Acquires the same exclusive directory lock used by the host ledger.
+pub(crate) fn lock_shared_dir(
+    directory: &Path,
+    pid: u32,
+) -> Result<std::fs::File, crate::EngError> {
+    HostLedger::new(directory.to_path_buf(), pid).try_lock()
+}
+
+/// Atomically publishes a shared-ledger record with the host ledger's write discipline.
+pub(crate) fn write_shared_record(
+    directory: &Path,
+    dest: &Path,
+    pid: u32,
+    bytes: &[u8],
+) -> Result<(), crate::EngError> {
+    atomic_write_file(directory, dest, pid, bytes)
+}
+
+/// PID liveness used to reap stale shared-ledger records.
+pub(crate) fn shared_process_alive(pid: u32) -> bool {
+    process_alive(pid)
+}
+
 fn process_alive(pid: u32) -> bool {
     if pid == 0 || pid > i32::MAX as u32 {
         return false;

@@ -692,6 +692,12 @@ impl SessionParkConfig {
                         self.nvme_max_bytes,
                         share_with_kv_disk,
                     );
+                    if resolved.dir.exists() {
+                        budget.attach_local_storage_backing_if_unset(
+                            &resolved.dir,
+                            crate::family::kv_disk::MIN_FREE_RESERVE,
+                        )?;
+                    }
                     self.nvme_max_bytes = Some(budget.honeycomb_quota_bytes());
                     let mut adjusted = resolved.clone();
                     adjusted.quota_bytes = budget.kv_disk_quota_bytes();
@@ -710,6 +716,12 @@ impl SessionParkConfig {
                     self.nvme_max_bytes,
                     share_with_kv_disk,
                 );
+                if resolved.dir.exists() {
+                    budget.attach_local_storage_backing_if_unset(
+                        &resolved.dir,
+                        crate::family::kv_disk::MIN_FREE_RESERVE,
+                    )?;
+                }
                 let derived_dir = resolved.dir.join(HONEYCOMB_PARK_SUBDIR);
                 self.nvme_dir = Some(derived_dir);
                 self.nvme_max_bytes = Some(budget.honeycomb_quota_bytes());
@@ -3463,6 +3475,7 @@ pub(crate) struct FreelistSpillStore {
     #[cfg(not(unix))]
     mem_slots: Vec<Vec<u8>>,
     budget: Option<Arc<SharedDiskBudget>>,
+    unresolved_orphans_on_open: bool,
     slot_stride_bytes: usize,
     aligned_slot_stride_bytes: usize,
     max_slots: Option<usize>,
@@ -3510,17 +3523,26 @@ impl FreelistSpillStore {
             dir, max_bytes,
         )?);
         #[cfg(unix)]
-        let (file, direct_file, path, direct_io_report, aligned_slot_stride_bytes, identity) = {
+        let (
+            file,
+            direct_file,
+            path,
+            direct_io_report,
+            aligned_slot_stride_bytes,
+            identity,
+            unresolved_orphans_on_open,
+        ) = {
             let pid = std::process::id();
-            let (file, path) = crate::family::step::dormant_stage::open_locked_slab(
-                dir,
-                &[HONEYCOMB_SLAB_PREFIX],
-                || {
-                    let seq = PARK_SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
-                    format!("{HONEYCOMB_SLAB_PREFIX}{pid}-{seq}.slab")
-                },
-                "session park NVMe spill directory",
-            )?;
+            let (file, path, unresolved_orphans) =
+                crate::family::step::dormant_stage::open_locked_slab_checked(
+                    dir,
+                    &[HONEYCOMB_SLAB_PREFIX],
+                    || {
+                        let seq = PARK_SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
+                        format!("{HONEYCOMB_SLAB_PREFIX}{pid}-{seq}.slab")
+                    },
+                    "session park NVMe spill directory",
+                )?;
             let identity = {
                 use std::os::unix::fs::MetadataExt;
                 file.metadata()
@@ -3550,10 +3572,18 @@ impl FreelistSpillStore {
             } else {
                 slot_stride_bytes
             };
-            (file, direct_file, path, report, aligned_stride, identity)
+            (
+                file,
+                direct_file,
+                path,
+                report,
+                aligned_stride,
+                identity,
+                unresolved_orphans,
+            )
         };
         #[cfg(not(unix))]
-        let (direct_io_report, aligned_slot_stride_bytes) = {
+        let (direct_io_report, aligned_slot_stride_bytes, unresolved_orphans_on_open) = {
             let _ = dir;
             let reason = match direct_io_req {
                 DirectIoRequest::DefaultOff => {
@@ -3569,6 +3599,7 @@ impl FreelistSpillStore {
             (
                 DirectIoProbeReport::buffered(4096, None, reason),
                 slot_stride_bytes,
+                false,
             )
         };
         let max_slots = match max_bytes {
@@ -3662,6 +3693,7 @@ impl FreelistSpillStore {
             #[cfg(not(unix))]
             mem_slots: Vec::new(),
             budget: None,
+            unresolved_orphans_on_open,
             slot_stride_bytes,
             aligned_slot_stride_bytes,
             max_slots,
@@ -3762,6 +3794,17 @@ impl FreelistSpillStore {
             phys,
             u64::from(self.evicted_entries),
         );
+        if let Some(parent) = self.path.parent()
+            && parent.exists()
+        {
+            let _ = budget.attach_local_storage_backing_if_unset(
+                parent,
+                crate::family::kv_disk::MIN_FREE_RESERVE,
+            );
+            if !self.unresolved_orphans_on_open {
+                let _ = budget.reconcile_ledger_orphans();
+            }
+        }
         self.budget = Some(budget);
     }
 
@@ -3779,8 +3822,10 @@ impl FreelistSpillStore {
             }
             held.push((cid, slot_opt));
             if let Some(ref budget) = self.budget {
-                budget_fences
-                    .push(budget.acquire_reader_fence(SharedDiskResource::HoneycombChunk(cid)));
+                budget_fences.push(budget.acquire_reader_fence_bytes(
+                    SharedDiskResource::HoneycombChunk(cid),
+                    self.aligned_slot_stride_bytes as u64,
+                ));
             }
         }
         SpillReaderFences {
@@ -4888,9 +4933,16 @@ impl Drop for FreelistSpillStore {
             } else {
                 0
             };
+            let failed_bytes = if unlinked {
+                0
+            } else {
+                guard.tracked_committed_bytes.max(file_bytes)
+            };
             drop(guard);
             if committed_to_release > 0 {
                 budget.release_committed(SharedDiskTier::Honeycomb, committed_to_release);
+            } else if failed_bytes > 0 {
+                budget.record_failed_deletion(failed_bytes);
             }
         }
         #[cfg(unix)]
