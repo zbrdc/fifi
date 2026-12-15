@@ -24,6 +24,8 @@ A model is described to the engine as its layer structure, its tensor names and 
 
 One shared sampler picks every token, including grammar-constrained output for structured replies. Engines that cannot enforce an output constraint refuse it with `400` instead of answering without it; `GET /v1/system` reports `grammar_constrained` for each engine.
 
+The same executor contracts back `POST /v1/score`: an engine that can expose a logits row returns raw probabilities, per-token log-probabilities, entropy and bits per byte for a prompt and optional continuation, and an engine that cannot refuses with `400` instead of fabricating a score. Shared fused GLU/SwiGLU and dense-GLU matvec paths cover routed experts and dense projections where the mathematics agree, and EXL3 output reconstruction is shared between exact and binary16 outputs. These are implementation choices inside the shared paths, not per-family benchmark claims.
+
 ## Backend operations
 
 Each backend supplies its own kernels: CUDA for NVIDIA GPUs, Metal and MLX for Apple Silicon, and CPU code for supported operations. The engine measures the device at startup and plans with those facts.
@@ -40,9 +42,13 @@ One ledger accounts for every physical resource an engine holds. It separates fo
 
 Memory is reserved before it is used and committed when it is held, so a refused plan leaves nothing behind. Across processes, a host ledger records what each loading engine has promised during its load window. On disk, a shared budget with write reservations and reader fences keeps one engine from reading or deleting another's state.
 
+Execution owners publish immutable per-category accounting snapshots at owner-thread lifecycle boundaries: physical backing, occupied bytes and finalized requirements. The residency manager binds a worker report to the parent grant and releases only what exceeds the parent's own requirement, outstanding credit and the worker's reported backing, per category and once per snapshot sequence. A report alone never authorizes a release; a category the report cannot account for keeps its commitment. `GET /v1/engines` exposes these rows where the execution owner publishes one.
+
 ## Model and expert residency
 
 Weights live in the fastest tier that can hold them: device memory first, then host RAM, then local NVMe. The engine plans that placement before it loads, and refuses a load that does not fit.
+
+On CUDA, the shared admission planner also divides the KV cache in whole positions across device memory, host RAM and local NVMe when a spill tier is authorized. Unknown or unavailable spill capacity counts as zero, and a remainder that exceeds the authorized capacity refuses the load instead of truncating the context. Positions are never split between tiers; dormant recall keeps its own physical plan.
 
 For mixture-of-experts models, expert weights can stay in a slower tier and move to the device when they are routed. On a GPU that cannot hold weights and a full long-context state at once, the engine allocates the attention state progressively as the conversation grows. Several models can share one GPU; see [Share one GPU across multiple models](../how-to/single-gpu-residency.md).
 
@@ -50,7 +56,7 @@ For mixture-of-experts models, expert weights can stay in a slower tier and move
 
 Honeycomb is the part of the engine that keeps inference state and reuses it. After a finished turn, and at block boundaries inside a turn, the engine can save the state of a conversation. When a later request starts with the same tokens, it restores that state and reads only the new tokens.
 
-Saved state is only reused when the new prompt's token IDs match a saved prefix. State lives on the GPU while it is hot, in pinned host RAM for recent turns, and on local NVMe for later turns. Idle sessions can be parked out of device memory under pressure and restored when they are needed again. A copy-on-write block pool can let several sessions share the blocks of one prefix; it is opt-in today.
+Saved state is only reused when the new prompt's token IDs match a saved prefix. State lives on the GPU while it is hot, in pinned host RAM for recent turns, and on local NVMe for later turns. Active host KV waves stage through a double-buffered pool that is compatible with CUDA graph replay; eviction and recall use coalesced snapshots and batched block-table updates, and dormant NVMe recall uses bounded coalesced slab reads with parallel SHA-256 verification. Idle sessions can be parked out of device memory under pressure and restored when they are needed again. A copy-on-write block pool can let several sessions share the blocks of one prefix; on Bolt it is automatic on qualified SM86/SM89 GPUs, and on the shared step it remains opt-in pending a prefill throughput gate.
 
 Disk snapshots contain the exact prompt tokens and model activations. Turn the disk cache off when prompts must never touch persistent storage. See [how conversation reuse works](prefix-reuse.md).
 
@@ -68,7 +74,7 @@ Speculative decoding is off unless it is enabled for the model and hardware. [Cu
 
 ## Backend capability selection
 
-On Apple Silicon the engine selects the native Metal backend when the working set is large enough, and the MLX backend otherwise. On NVIDIA GPUs it uses CUDA. `GET /v1/system` reports the capabilities of each running engine, including context limits, state formats, thinking controls and output constraints.
+On Apple Silicon the engine selects the native Metal backend when the working set is large enough, and the MLX backend otherwise. On NVIDIA GPUs it uses CUDA. `GET /v1/system` reports the capabilities of each running engine, including context limits, state formats, thinking controls and output constraints. It also carries each engine's effective settings rows — backend, weight format, checkpoint basename, context limit, recurrent loop depth, prefix reuse and disk-cache provenance — with the origin of each resolved value.
 
 `fifisrv doctor` and `fifisrv check` report what this build can serve on this machine before any model is loaded. See [diagnostics](../how-to/diagnostics.md).
 
@@ -76,9 +82,9 @@ On Apple Silicon the engine selects the native Metal backend when the working se
 
 The following are development objectives, not available features:
 
-- Serving across multiple GPUs. Multi-GPU execution is experimental today.
-- Backing attention state with virtual memory so it can grow and shrink without fragmentation.
+- Broadening multi-GPU serving beyond the current experimental path.
+- Default enablement of elastic virtual-memory backing for attention state and experts, which is implemented behind the opt-in `FIFI_CUDA_VMM` switch and qualified on RTX 3090 for Qwen3.6 and Raon-1.
 - One shared workspace for prompt reading and token generation across sessions.
-- Finer-grained backing for attention state.
+- Hardware qualification of token scoring beyond single-session Qwen3.6 on CUDA, and default enablement of host-RAM cold-KV attention partials and device exact verification after they pass their remaining gates.
 
 [Current status](status.md) records what is implemented, what is qualified and what is enabled by default.

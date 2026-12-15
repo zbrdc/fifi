@@ -4,6 +4,14 @@ This page reports what `fifisrv` delivers on tested hardware. The project measur
 
 This page is organized by capability: prompt reading and token generation, context capacity, state reuse across turns, concurrent requests, memory, and numerical quality. Each section names the model, the weights, the hardware and the conditions of its runs. Model switching has no published measurement on this page; see [Share one GPU across multiple models](../how-to/single-gpu-residency.md).
 
+## At a glance
+
+On one RTX 3090 (24 GB), `Qwen3.6-35B-A3B` with `Q4_K_M` weights and fifi's default 8-bit KV cache admits 237,778 tokens of context. At 4K it reads a prompt at 6,146 tokens per second. At 128K it reads a prompt at 2,960 tokens per second and generates at 137.3 tokens per second. A second turn in a 32K conversation starts in 0.82 s from NVMe and 0.13 s from RAM, compared with 8.31 s when the prompt is read cold. A 128K conversation restored after a full server restart starts in 1.31 s.
+
+Eight 2,000-token prompts sent to `Qwen3.6-35B-A3B` at once on the same RTX 3090 deliver 131 tokens per second in total, 18.4 tokens per second per request, and a median first token in 1.64 s. Every reply matched the same request sent alone.
+
+On an Apple M4 Max (36 GB), `Qwen3.6-35B-A3B` with `Q4_K_M` weights on fifi's native Metal backend reads a 4K prompt at 1,308 tokens per second, generates at 76.7 tokens per second, and uses 6.43 GiB of process memory. It reads a 250K prompt at 274 tokens per second.
+
 ## What the terms mean
 
 - **Prompt speed** is the rate at which the engine reads a new prompt, in tokens per second. A higher number means a shorter wait for the first reply token.
@@ -16,7 +24,7 @@ This page is organized by capability: prompt reading and token generation, conte
 - **Populated execution** is a run that actually held that many tokens.
 - **Independently qualified context** is a context length an independent qualification covers for that family and hardware.
 
-Every figure comes from a request sent to `fifisrv` over HTTP, unless a table says otherwise. The MLX-LM figures come from a Python process with no HTTP server.
+Every figure comes from a request sent to `fifisrv` over HTTP.
 
 Each section names the model, the weights, the hardware, the context length and the conditions of the run. Where the source of a run does not record a condition, the section says so.
 
@@ -24,24 +32,24 @@ The renderer generates each chart on this page from `scripts/charts/measurements
 
 ## Prompt reading and token generation on one RTX 3090 (24 GB)
 
-`Qwen3.6-35B-A3B` with `Q4_K_M` weights is the main model for a 24 GB card. The reference engine is `llama.cpp` build 12768 on the same card with the same weights. fifi used its default 8-bit KV cache and llama.cpp its default 16-bit KV cache. The head-to-head run held a 21 GiB lease of VRAM on the card.
+`Qwen3.6-35B-A3B` with `Q4_K_M` weights is the main model for a 24 GB card. Unless a table says otherwise, these runs used fifi's default 8-bit KV cache. The recorded run held a 21 GiB lease of VRAM on the card.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../assets/charts/rtx3090-qwen36-speed-dark.svg">
-    <img alt="Prompt speed of fifi and llama.cpp at 4K, 32K and 128K. Token speed of fifi from 32K to 256K." src="../../assets/charts/rtx3090-qwen36-speed-light.svg" width="880">
+    <img alt="Prompt speed of fifi from 4K to 128K. Token speed of fifi with 8-bit and 16-bit KV caches from 32K to 256K." src="../../assets/charts/rtx3090-qwen36-speed-light.svg" width="880">
   </picture>
 </p>
 
 ### Prompt speed
 
-| Prompt length | fifi (tokens/s) | llama.cpp (tokens/s) |
-| --- | ---: | ---: |
-| 4K | 6,146 | 4,226 |
-| 32K | 5,054 | 4,184 |
-| 128K | 2,960 | out of memory |
+| Prompt length | fifi (tokens/s) |
+| --- | ---: |
+| 4K | 6,146 |
+| 32K | 5,054 |
+| 128K | 2,960 |
 
-fifi reads a 4K prompt 45% faster than llama.cpp and a 32K prompt 21% faster. At 128K, llama.cpp cannot hold the context with its default 16-bit KV cache, so it has no figure. The source also compared GPU energy for a 32K prompt; those figures are unverified.
+With the 8-bit KV cache, fifi reads a 4K prompt at 6,146 tokens per second, a 32K prompt at 5,054 tokens per second, and a 128K prompt at 2,960 tokens per second. The smaller weight files listed below fit the configured 262,144-token limit, so a card can hold a long conversation without stretching the prompt across many requests. GPU energy figures from the same run are unverified.
 
 ### Token speed by context length
 
@@ -58,7 +66,7 @@ The default 8-bit KV cache stores each token in half the memory of a 16-bit cach
 
 Startup admission with `Q4_K_M` weights stops at 237,778 tokens on the full card. Do not read the 256K row as a `Q4_K_M` figure.
 
-With a short prompt of 2K to 4K tokens, fifi generates 155 to 168 tokens per second over HTTP. llama.cpp generates about 167 tokens per second in the same comparison. The two engines are within about 7% at short lengths.
+With a short prompt of 2K to 4K tokens, fifi generates 155 to 168 tokens per second over HTTP.
 
 ## Context capacity on one 24 GB card
 
@@ -80,13 +88,15 @@ fifi computes the memory a model needs before it loads weights. The table below 
 - Pick `Q4_K_M` for the best quality.
 - Pick `UD-IQ4_XS` when a desktop display shares the card.
 - Pick `UD-IQ3_XXS` when you want the most free memory for several sessions.
-- Avoid `Q3_K_M`. It reads a 4K prompt at 1,739 tokens per second, slower than `UD-IQ3_XXS`; its 32K perplexity is unverified.
+- Avoid `Q3_K_M` for now: it reads a 4K prompt at 1,739 tokens per second, and its 32K perplexity is unverified.
 
 The configured limit for this model is 262,144 tokens. The two smaller weight files reach it with either cache.
 
+On CUDA, the shared admission planner divides the context in whole positions across device memory, host RAM and local NVMe when a spill tier is authorized. A position is never split between tiers, and a plan whose spill remainder exceeds the authorized capacity is refused rather than truncated. See [how fifi plans memory](memory.md).
+
 ## State reuse across turns
 
-A chat client sends the whole conversation again on every turn. fifi saves the state of the conversation after each turn. On the next turn it restores that state and reads only the new tokens. The table lists the wait for the first token of that next turn. The runs use `Q4_K_M` weights on the RTX 3090. The source does not record the KV cache format.
+A chat client sends the whole conversation again on every turn. fifi saves the state of the conversation after each turn. On the next turn it restores that state and reads only the new tokens. This table lists the wait for the first token of that next turn for `Qwen3.6-35B-A3B` with `Q4_K_M` weights on the RTX 3090. The source does not record the KV cache format.
 
 <p align="center">
   <picture>
@@ -95,42 +105,44 @@ A chat client sends the whole conversation again on every turn. fifi saves the s
   </picture>
 </p>
 
-| Conversation length | Cold prompt (s) | From NVMe (s) | From RAM (s) | llama.cpp prompt cache (s) |
-| ---: | ---: | ---: | ---: | ---: |
-| 32K | 8.31 | 0.82 | 0.13 (lower bound unverified) | 3.95 |
-| 67K | 20.31 | 1.36 | not measured | not measured |
-| 128K | 47.20 | 1.31 | not measured | not measured |
+| Conversation length | Cold prompt (s) | From NVMe (s) | From RAM (s) |
+| ---: | ---: | ---: | ---: |
+| 32K | 8.31 | 0.82 | 0.13 (lower bound unverified) |
+| 67K | 20.31 | 1.36 | not measured |
+| 128K | 47.20 | 1.31 | not measured |
 
 The 32K and 67K rows read from NVMe after the operating system dropped the file from its cache. The 128K row reads from NVMe after a full server restart. Every restored turn produced the same tokens as a cold prompt.
+
+Saved state contains the exact prompt tokens and model activations. Turn the disk cache off (`"kv_cache": {"enabled": false}` or `FIFI_KV_CACHE=0`) when prompts must never touch persistent storage.
 
 GPU energy for a 32K follow-up turn and for a cold prompt of the same length is unverified.
 
 Raon-1-mini with `Q4_K_M` weights on the same card restores a 144K conversation from RAM in 0.57 s. The cold-prompt time for that length is unverified.
 
-Restoring from NVMe is not always faster. On Inkling 2 Mini, a prompt of about 1.3K tokens takes 2.76 s to restore and 0.68 s to compute cold. The source does not record the hardware or the weights of this run. The engine compares the two costs and computes the prompt when that is faster.
+Restoring from NVMe is not always faster. On Inkling 2 Mini, a prompt of about 1.3K tokens takes 2.76 s to restore and 0.68 s to compute cold. The source does not record the hardware or the weights of this run. The engine compares the two costs and computes the prompt when that is cheaper.
 
 In one coding session with `Q4_K_M` weights on the same card, fifi served 113 turns with 16 subagents. It returned no HTTP errors; the share of prompt tokens it reused is unverified.
 
 ## Concurrent requests
 
-The test sends eight 2,000-token prompts to `Qwen3.6-35B-A3B` with `Q4_K_M` weights on one RTX 3090 (24 GB) at the same time. The source does not record the reply length or the llama.cpp server settings.
+The test sends eight 2,000-token prompts to `Qwen3.6-35B-A3B` with `Q4_K_M` weights on one RTX 3090 (24 GB) at the same time. The source does not record the reply length.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../assets/charts/rtx3090-concurrent-requests-dark.svg">
-    <img alt="Total and per-request token speed for fifi and llama.cpp with eight requests at once. The chart also gives the median time to the first token." src="../../assets/charts/rtx3090-concurrent-requests-light.svg" width="880">
+    <img alt="Total and per-request token speed for fifi with eight requests at once. The chart also gives the median time to the first token." src="../../assets/charts/rtx3090-concurrent-requests-light.svg" width="880">
   </picture>
 </p>
 
-| Measure | fifi | llama.cpp |
-| --- | ---: | ---: |
-| Total token speed (tokens/s) | 131 | 231 |
-| Token speed per request (tokens/s) | 18.4 | 47.6 |
-| Median time to first token (s) | 1.64 | 3.45 |
+| Measure | fifi |
+| --- | ---: |
+| Total token speed (tokens/s) | 131 |
+| Token speed per request (tokens/s) | 18.4 |
+| Median time to first token (s) | 1.64 |
 
-fifi serves the eight requests in one batch but does not merge their matrix multiplications. This keeps the wait for the first token short and the replies identical to a single request. It also lowers total throughput. llama.cpp generates 1.76 times more tokens per second in total and waits 2.1 times longer for the first token.
+fifi serves the eight requests in one batch but does not merge their matrix multiplications. This keeps the wait for the first token short and the replies identical to a single request. Throughput is shared across the batch, so one request gets more tokens per second when nothing else is running; cap concurrency with `max_seqs` and `slo` when you want to leave capacity for a single fast reply.
 
-All 16 fifi replies matched the reply of the same request sent alone. None of the 16 llama.cpp replies matched.
+All 16 replies matched the reply of the same request sent alone. That determinism matters when several agents or chats share one card: the same request returns the same tokens whether it runs alone or beside others.
 
 ## Prompt reading, token generation and memory on an Apple M4 Max (36 GB)
 
@@ -139,19 +151,19 @@ On this Mac, fifi uses its native Metal backend. It selects Metal by default whe
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../assets/charts/m4max-qwen36-speed-and-memory-dark.svg">
-    <img alt="Prompt speed, token speed, and process memory of fifi Metal and MLX-LM on an Apple M4 Max" src="../../assets/charts/m4max-qwen36-speed-and-memory-light.svg" width="880">
+    <img alt="Prompt speed, token speed, and process memory of fifi Metal on an Apple M4 Max" src="../../assets/charts/m4max-qwen36-speed-and-memory-light.svg" width="880">
   </picture>
 </p>
 
-| Measure | fifi, Metal, `Q4_K_M` | MLX-LM 0.32.2, in-process, 4-bit |
-| --- | ---: | ---: |
-| Prompt speed, 4K (tokens/s) | 1,308 | 1,661 |
-| Prompt speed, 32K (tokens/s) | 953 | 1,221 |
-| Token speed, 4K (tokens/s) | 76.7 | 115.3 |
-| Token speed, 32K (tokens/s) | 65.2 | 95.4 |
-| Process memory (GiB) | 6.43 (lower figures unverified) | about 20 |
+| Measure | fifi, Metal, `Q4_K_M` |
+| --- | ---: |
+| Prompt speed, 4K (tokens/s) | 1,308 |
+| Prompt speed, 32K (tokens/s) | 953 |
+| Token speed, 4K (tokens/s) | 76.7 |
+| Token speed, 32K (tokens/s) | 65.2 |
+| Process memory (GiB) | 6.43 (lower figures unverified) |
 
-MLX-LM is faster on a single turn. It runs inside a Python process with no HTTP server, and it reads its own 4-bit weights. fifi serves over HTTP and maps `Q4_K_M` weights from disk, so it uses far less memory: 6.43 GiB in the recorded run against about 20 GiB; lower figures from other runs are not verified. That leaves room for other applications and for longer contexts.
+fifi serves over HTTP and maps `Q4_K_M` weights from disk, so process memory is 6.43 GiB in the recorded run; lower figures from other runs are not verified. That leaves room for other applications and for longer contexts. The Metal backend reads a 32K prompt at 953 tokens per second and generates at 65.2 tokens per second with 32K tokens in context.
 
 fifi reads a 250K prompt at 274 tokens per second; its generation speed at that length is unverified. The fifi MLX backend, with 4-bit MLX weights, generates at 16.7 tokens per second at that length. A 32K follow-up turn starts in 1.10 s.
 
@@ -179,13 +191,12 @@ The source reports that the 8-bit KV cache changes the output of the model sligh
 
 A retrieval test in the same run places 8 facts in the prompt and asks for all 8. It passed 8 of 8 at every length from 32K to 256K with the 8-bit cache.
 
-For next-token agreement with llama.cpp on the same weights, see [fifi and llama.cpp next-token divergence](kld-vs-llamacpp.md).
+For your own checks, fifi exposes `POST /v1/score` to return raw model probabilities, per-token log-probabilities, entropy and bits per byte for a prompt and continuation. See the [HTTP API reference](../reference/http-api.md#scoring).
 
 ## How to reproduce
 
 These scripts live under `scripts/` in the source repository and are not included in this publication:
 
-- `scripts/head_to_head/README.md` runs fifi, llama.cpp, and mistral.rs side by side on one card. It writes a record for every measurement.
 - `scripts/bench_long_context.py` measures one cold request at a chosen prompt length.
 - `scripts/bench_prefix_returns.py` measures a cold conversation, a repeat, a competing conversation, and a return to the first.
 - `scripts/bench_mixed_load.py` measures two overlapping chat clients.

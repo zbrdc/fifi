@@ -131,6 +131,8 @@ Startup verifies the digest before loading weights and refuses mismatches (overr
 Requires `"kv_dtype": "q8"`, `"capture": false`, `"prefix_reuse": false`, and `Q36_CUDA_CHUNK_PREFILL=0` (routes to `QwenResidentStep`).
 Set `Q36_CUDA_PAGED_DEVICE_FIRST=1` to keep as much KV cache in VRAM as fits after a `1 GiB` reserve.
 
+Planned step admission uses the shared tier split: positions that fit on the device stay there, the remainder is assigned to authorized host RAM and local NVMe capacity in whole positions, and a plan whose remainder exceeds that capacity is refused rather than truncated. Unknown or unavailable spill capacity counts as zero.
+
 ### Tiered experts (CUDA)
 
 `tiered` keeps a fixed number of expert slots per layer in VRAM and runs other experts on CPU from the memory-mapped model file (`QwenResidentStep`).
