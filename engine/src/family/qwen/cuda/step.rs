@@ -58,9 +58,9 @@ use crate::family::qwen::sensenova::step::yarn_inv_freq;
 use crate::family::qwen::sensenova::weights::LoopShape;
 use crate::family::qwen::sensenova::{LoopPlan, RopePlan};
 use crate::family::step::cow_kv::{
-    StepCowAttend, StepCowPart, StepCowPool, cow_cap_ceiling, ensure_cow_writable_opt,
-    evict_cow_watermark_opt, open_step_state_cow_or_dormant, put_back_with_cow_dormant,
-    step_can_capture_graph,
+    StepCowAttend, StepCowPart, StepCowPool, after_decode_cow_dormant_opt, bind_step_gguf_identity,
+    cow_cap_ceiling, ensure_cow_writable_opt, open_step_state_cow_or_dormant,
+    put_back_with_cow_dormant, seal_prefill_cow_dormant_opt, step_can_capture_graph,
 };
 use crate::family::step::dormant_exec::{
     self, DormantExecConfig, DormantMode, DormantPhysicalPlan, DormantSessionGuard,
@@ -743,18 +743,14 @@ impl<'a> LoopStep<'a> {
         h: &crate::weights::GgufHeader,
         card: bool,
     ) -> Result<(), EngError> {
-        if let Some(cow) = &self.cow_pool {
-            cow.bind_gguf_identity(
-                self.shape.hidden,
-                self.shape.vocab,
-                h,
-                self.attn_dims.row_splits,
-                self.dq,
-                self.exact_chunks,
-            );
-        }
-        self.spec
-            .sync_gguf_identity(self.dormant.as_deref(), h, card)
+        let (p, d, sp, sh) = (
+            self.cow_pool.as_ref(),
+            self.dormant.as_deref(),
+            &mut self.spec,
+            self.shape,
+        );
+        let (rs, dq, ec) = (self.attn_dims.row_splits, self.dq, self.exact_chunks);
+        bind_step_gguf_identity(p, d, sp, sh.hidden, sh.vocab, h, rs, dq, ec, card)
     }
 
     pub(crate) fn set_cow_tenant_scope(&self, scope: Option<&str>) {
@@ -776,17 +772,6 @@ impl<'a> LoopStep<'a> {
             self.dormant.as_deref(),
         );
         if ensure_cow_writable_opt(p, c, &self.ctx, &self.stream, start, end, d)? {
-            self.forget_records();
-        }
-        Ok(())
-    }
-
-    pub(super) fn evict_cow_watermark_if_needed(
-        &mut self,
-        visible_end: usize,
-    ) -> Result<(), EngError> {
-        let (c, d) = (self.active_cow.as_mut(), self.dormant.as_deref());
-        if evict_cow_watermark_opt(c, &self.ctx, &self.stream, visible_end, d)? {
             self.forget_records();
         }
         Ok(())
@@ -1746,11 +1731,9 @@ impl<'a> LoopStep<'a> {
             res?;
         }
         self.finish_moe_heat_step(false)?;
-        if let Some(d) = &self.dormant {
-            d.after_decode_step(&self.ctx, &self.stream, &mut self.state, pos)?;
-            if d.is_cow_backed() && (pos + 1).is_multiple_of(d.block_tokens()) {
-                self.evict_cow_watermark_if_needed(pos + 1)?;
-            }
+        let (c, d) = (self.active_cow.as_mut(), self.dormant.as_deref());
+        if after_decode_cow_dormant_opt(c, d, &self.ctx, &self.stream, &mut self.state, pos)? {
+            self.forget_records();
         }
         Ok(())
     }
@@ -2271,15 +2254,8 @@ impl<'a> LoopStep<'a> {
     /// Returns to a kept state. The copies land in the buffers the recorded steps name, so both
     /// records stay valid: the next decode step replays.
     pub(crate) fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
-        if let Some(d) = &self.dormant {
-            put_back_with_cow_dormant(
-                self.active_cow.as_mut(),
-                d,
-                &self.ctx,
-                &self.stream,
-                &mut self.state,
-                kept.rows,
-            )?;
+        let (c, d) = (self.active_cow.as_mut(), self.dormant.as_deref());
+        if put_back_with_cow_dormant(c, d, &self.ctx, &self.stream, &mut self.state, kept.rows)? {
             self.forget_records();
         }
         keep::put_back(&self.state, &self.stream, kept)?;

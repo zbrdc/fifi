@@ -4341,7 +4341,12 @@ impl DormantRecallStage {
         block_idx: usize,
         chunk_id: ChunkId,
     ) -> Result<Vec<u8>, EngError> {
-        let (_valid_tokens, payload) = self.read_parked_payload_readonly(block_idx, chunk_id)?;
+        let entries = self.read_parked_payloads_readonly_batch(&[(block_idx, chunk_id)])?;
+        let (_valid_tokens, payload) = entries.into_iter().next().ok_or_else(|| {
+            bad_request(format!(
+                "missing parked payload for block {block_idx} during readonly export"
+            ))
+        })?;
         Ok(payload.kv_rows.clone())
     }
 

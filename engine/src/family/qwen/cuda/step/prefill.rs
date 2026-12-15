@@ -244,11 +244,17 @@ impl LoopStep<'_> {
                 d.note_prefill_chunk(chunk_p0, m);
             }
         }
-        if let Some(d) = &self.dormant {
-            d.seal_prefill(&self.ctx, &self.stream, &mut self.state, p0, rows)?;
-            if d.is_cow_backed() {
-                self.evict_cow_watermark_if_needed(p0 + rows)?;
-            }
+        let (c, d) = (self.active_cow.as_mut(), self.dormant.as_deref());
+        if super::seal_prefill_cow_dormant_opt(
+            c,
+            d,
+            &self.ctx,
+            &self.stream,
+            &mut self.state,
+            p0,
+            rows,
+        )? {
+            self.forget_records();
         }
         self.head(m - 1, false)?;
         self.finish_moe_heat_step(true)

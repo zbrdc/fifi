@@ -29,7 +29,8 @@ use crate::family::step::cow_kv::{
     build_step_window_tables, dormant_window_after_step, dormant_window_before_step,
     export_step_snapshot, finish_window_draw_and_status, import_step_snapshot,
     multi_row_attend_dispatch, prepare_window_cow, prepare_window_step_params,
-    restore_cow_park_anchor_opt, save_cow_park_anchor_opt, step_kv_backing_summary,
+    restore_cow_park_anchor_opt, save_cow_park_anchor_opt, step_can_batch_window_caps,
+    step_kv_backing_summary,
 };
 use crate::family::step::delta::{DeltaNames, Rule as DeltaRule, RuleNames as DeltaRuleNames};
 use crate::family::step::layout::StepStateLayout;
@@ -894,14 +895,12 @@ impl LoopStep<'_> {
         kind: crate::family::session_park::AnchorKind,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<bool, EngError> {
-        let (a, c, s, st, d) = (
+        let (a, st, d) = (
             self.active_cow.as_ref(),
-            &self.ctx,
-            &self.stream,
             &self.state,
             self.dormant.as_deref(),
         );
-        save_cow_park_anchor_opt(a, park, c, s, st, d, key, kind, cancel)
+        save_cow_park_anchor_opt(a, park, &self.ctx, &self.stream, st, d, key, kind, cancel)
     }
 
     pub(crate) fn restore_cow_park_anchor(
@@ -963,38 +962,29 @@ impl LoopStep<'_> {
     /// Whether this step can run batched multi-sequence decode windows (up to 16 rows in one trunk
     /// pass). Opt out with `FIFI_STEP_BATCHED_WINDOW=0`.
     pub(crate) fn can_batch_window(&self) -> bool {
-        let packed = self
-            .spec
-            .kv_pair
-            .is_some_and(crate::family::step::is_packed_kv_pair);
-        let gqa_ok = self.attn_dims.heads == self.attn_dims.kv_heads * GROUP
-            || ((self.q8_kv || packed) && self.attn_dims.heads == self.attn_dims.kv_heads * 4);
-        let tx_ok = if packed {
-            self.cow_pool.is_none() && self.dormant.is_none()
-        } else {
-            self.kv_transform.is_none() || self.kv_transform.uses_fused_kv8()
-        };
-        let norms_ok = self.layers.iter().all(|l| match &l.mixer {
-            Mixer::Attend {
-                scoring: attend::Scoring::Rotary { norms, .. },
-                ..
-            } => *norms,
-            _ => true,
+        let norms_ok = self.layers.iter().all(|l| {
+            matches!(l.site, Site::Plain)
+                && !matches!(
+                    &l.mixer,
+                    Mixer::Attend {
+                        scoring: attend::Scoring::Rotary { norms: false, .. },
+                        ..
+                    }
+                )
         });
-        self.batched_window
+        let (ad, dd) = (self.attn_dims, self.delta_dims);
+        let dims = [ad.heads, ad.kv_heads, ad.head_dim, dd.key_dim, dd.value_dim];
+        let flags = [self.q8_kv, self.batched_window, self.dq, self.exact_chunks];
+        norms_ok
             && self.check_sessions().is_ok()
-            && !self.dormant.as_ref().is_some_and(|d| d.is_cow_backed())
-            && norms_ok
-            && self.spec.sliding_per_slot.is_none()
-            && self.spec.visit_kv_pairs.is_none()
-            && self.layers.iter().all(|l| matches!(l.site, Site::Plain))
-            && !self.dq
-            && !self.exact_chunks
-            && tx_ok
-            && self.attn_dims.head_dim == HEAD_DIM
-            && gqa_ok
-            && (self.spec.delta_slots == 0
-                || (self.delta_dims.key_dim == 128 && self.delta_dims.value_dim == 128))
+            && step_can_batch_window_caps(
+                &self.spec,
+                dims,
+                flags,
+                self.kv_transform,
+                self.cow_pool.as_ref(),
+                self.dormant.as_deref(),
+            )
     }
 
     /// Steps two or more inactive sequence parts together in batched windows of up to 16 rows and

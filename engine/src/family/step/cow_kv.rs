@@ -1842,6 +1842,106 @@ mod cuda {
         cow.evict_watermark_if_needed(ctx, stream, visible_end, dormant)
     }
 
+    /// Shared batched-window eligibility predicate for `LoopStep` across geometry, KV format,
+    /// transform, GPU CoW, and dormant KV recall capabilities.
+    /// `dims = [heads, kv_heads, head_dim, delta_k_dim, delta_v_dim]`,
+    /// `flags = [q8_kv, batched_window, dq, exact_chunks]`.
+    pub(crate) fn step_can_batch_window_caps(
+        spec: &StepPlanSpec,
+        dims: [usize; 5],
+        flags: [bool; 4],
+        kv_transform: crate::family::step::attend::KvTransform,
+        cow_pool: Option<&StepCowPool>,
+        dormant: Option<&StepDormantExecutor>,
+    ) -> bool {
+        let [heads, kv_heads, head_dim, delta_k_dim, delta_v_dim] = dims;
+        let [q8_kv, batched_window, dq, exact_chunks] = flags;
+        let packed = spec
+            .kv_pair
+            .is_some_and(crate::family::step::is_packed_kv_pair);
+        let gqa_ok = heads == kv_heads * 8 || ((q8_kv || packed) && heads == kv_heads * 4);
+        let tx_ok = if packed {
+            cow_pool.is_none() && dormant.is_none()
+        } else {
+            kv_transform.is_none() || kv_transform.uses_fused_kv8()
+        };
+        batched_window
+            && !dormant.is_some_and(StepDormantExecutor::is_cow_backed)
+            && spec.sliding_per_slot.is_none()
+            && spec.visit_kv_pairs.is_none()
+            && !dq
+            && !exact_chunks
+            && tx_ok
+            && head_dim == 256
+            && gqa_ok
+            && (spec.delta_slots == 0 || (delta_k_dim == 128 && delta_v_dim == 128))
+    }
+
+    /// Binds GGUF identity into optional GPU CoW pool and dormant recall executor.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bind_step_gguf_identity(
+        cow_pool: Option<&StepCowPool>,
+        dormant: Option<&StepDormantExecutor>,
+        spec: &mut StepPlanSpec,
+        hidden: usize,
+        vocab: usize,
+        h: &crate::weights::GgufHeader,
+        row_splits: usize,
+        dq: bool,
+        exact_chunks: bool,
+        card: bool,
+    ) -> Result<(), EngError> {
+        if let Some(cow) = cow_pool {
+            cow.bind_gguf_identity(hidden, vocab, h, row_splits, dq, exact_chunks);
+        }
+        spec.sync_gguf_identity(dormant, h, card)
+    }
+
+    /// Runs post-decode dormant bookkeeping and, when GPU CoW + dormant are unified and `pos + 1`
+    /// completes a block boundary, evicts excess hot blocks above the watermark. Returns `true` if
+    /// CUDA graph records should be invalidated.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn after_decode_cow_dormant_opt(
+        cow: Option<&mut StepCowPart>,
+        dormant: Option<&StepDormantExecutor>,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: &mut State,
+        pos: usize,
+    ) -> Result<bool, EngError> {
+        let Some(d) = dormant else {
+            return Ok(false);
+        };
+        d.after_decode_step(ctx, stream, state, pos)?;
+        if d.is_cow_backed() && (pos + 1).is_multiple_of(d.block_tokens()) {
+            return evict_cow_watermark_opt(cow, ctx, stream, pos + 1, Some(d));
+        }
+        Ok(false)
+    }
+
+    /// Seals a prefill range in dormant tracking and, when GPU CoW + dormant are unified, evicts
+    /// excess hot blocks above the watermark. Returns `true` if CUDA graph records should be
+    /// invalidated.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn seal_prefill_cow_dormant_opt(
+        cow: Option<&mut StepCowPart>,
+        dormant: Option<&StepDormantExecutor>,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        state: &mut State,
+        p0: usize,
+        rows: usize,
+    ) -> Result<bool, EngError> {
+        let Some(d) = dormant else {
+            return Ok(false);
+        };
+        d.seal_prefill(ctx, stream, state, p0, rows)?;
+        if d.is_cow_backed() {
+            return evict_cow_watermark_opt(cow, ctx, stream, p0 + rows, Some(d));
+        }
+        Ok(false)
+    }
+
     /// Returns `true` iff CUDA Graph capture/replay is eligible for `pos` given optional dormant
     /// and GPU CoW executors (reused by both decode and pooled-step hosts).
     pub(crate) fn step_can_capture_graph(
@@ -1853,16 +1953,20 @@ mod cuda {
         dormant.is_none_or(|d| d.can_capture_graph_with_cow(pos, cow_has_cold))
     }
 
-    /// Rolls back `state` and `dormant` to `kept_rows`, first recalling any evicted partial tail
-    /// block back into `GpuKvBlockPool` when `cow` + `dormant` are unified.
+    /// Rolls back `state` and optional `dormant` to `kept_rows`, first recalling any evicted
+    /// partial tail block back into `GpuKvBlockPool` when `cow` + `dormant` are unified. Returns
+    /// `true` iff `dormant` was armed (caller should invalidate CUDA graph records).
     pub(crate) fn put_back_with_cow_dormant(
         cow: Option<&mut StepCowPart>,
-        dormant: &StepDormantExecutor,
+        dormant: Option<&StepDormantExecutor>,
         ctx: &CudaContext,
         stream: &DeviceStream,
         state: &mut State,
         kept_rows: usize,
-    ) -> Result<(), EngError> {
+    ) -> Result<bool, EngError> {
+        let Some(dormant) = dormant else {
+            return Ok(false);
+        };
         if let Some(cow) = cow
             && dormant.is_cow_backed()
             && kept_rows > 0
@@ -1892,7 +1996,8 @@ mod cuda {
                 stream.synchronize()?;
             }
         }
-        dormant.put_back(ctx, stream, state, kept_rows)
+        dormant.put_back(ctx, stream, state, kept_rows)?;
+        Ok(true)
     }
 
     /// Saves a `SessionParkStore` anchor when `active_cow` is armed; returns `Ok(false)` otherwise.
@@ -2666,12 +2771,13 @@ mod cuda {
 #[cfg(feature = "native-cuda")]
 pub(crate) use cuda::{
     StepCowAttend, StepCowPart, StepCowPool, StepWindowTables, StepWindowVmmLeases,
-    adopt_step_initial_ledger, alloc_step_part_state, build_step_window_tables, cow_cap_ceiling,
-    dormant_window_after_step, dormant_window_before_step, ensure_cow_writable_opt,
-    evict_cow_watermark_opt, export_step_snapshot, finish_window_draw_and_status,
-    import_step_snapshot, multi_row_attend_dispatch, open_step_state_cow_or_dormant,
-    prepare_window_cow, prepare_window_step_params, put_back_with_cow_dormant,
-    restore_cow_park_anchor_opt, save_cow_park_anchor_opt, step_can_capture_graph,
+    adopt_step_initial_ledger, after_decode_cow_dormant_opt, alloc_step_part_state,
+    bind_step_gguf_identity, build_step_window_tables, cow_cap_ceiling, dormant_window_after_step,
+    dormant_window_before_step, ensure_cow_writable_opt, export_step_snapshot,
+    finish_window_draw_and_status, import_step_snapshot, multi_row_attend_dispatch,
+    open_step_state_cow_or_dormant, prepare_window_cow, prepare_window_step_params,
+    put_back_with_cow_dormant, restore_cow_park_anchor_opt, save_cow_park_anchor_opt,
+    seal_prefill_cow_dormant_opt, step_can_batch_window_caps, step_can_capture_graph,
     step_kv_backing_summary,
 };
 

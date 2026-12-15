@@ -467,40 +467,57 @@ impl PrefixBlockCache {
         pool: &mut PagedBlockPool,
         target_block: u32,
     ) -> Result<Vec<u32>, EngError> {
-        if !self.cached_set.contains_key(&target_block) {
-            return Ok(Vec::new());
-        }
-        fn collect_blocks(node: &TrieNode, out: &mut Vec<u32>) {
-            out.push(node.physical_block);
-            for child in node.children.values() {
-                collect_blocks(child, out);
-            }
-        }
-        fn remove_subtree(
-            nodes: &mut BTreeMap<Vec<u32>, TrieNode>,
-            target: u32,
-        ) -> Option<TrieNode> {
-            let key = nodes
-                .iter()
-                .find_map(|(k, n)| (n.physical_block == target).then(|| k.clone()));
-            if let Some(k) = key {
-                return nodes.remove(&k);
-            }
-            for node in nodes.values_mut() {
-                if let Some(found) = remove_subtree(&mut node.children, target) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        let Some(root_node) = remove_subtree(&mut self.root, target_block) else {
+        let Some(&root_idx) = self.block_to_node.get(&target_block) else {
             return Ok(Vec::new());
         };
-        let mut blocks = Vec::new();
-        collect_blocks(&root_node, &mut blocks);
+        let mut stack = vec![root_idx];
+        let mut subtree = Vec::new();
+        while let Some(idx) = stack.pop() {
+            let Some(node) = self.nodes.get(idx).and_then(Option::as_ref) else {
+                return Err(EngError::BadRequest(format!(
+                    "PrefixBlockCache arena inconsistency: slot {idx} empty during subtree prune"
+                )));
+            };
+            subtree.push((idx, node.physical_block));
+            for &child_idx in node.children.values() {
+                stack.push(child_idx);
+            }
+        }
+        // Validate every pool refcount before mutating trie or pool.
+        for &(_idx, phys) in &subtree {
+            if pool.refcount(phys).unwrap_or(0) == 0 {
+                return Err(EngError::BadRequest(format!(
+                    "PrefixBlockCache prune_phys_subtree: block {phys} is not live in pool"
+                )));
+            }
+        }
+        let (parent_opt, root_key) = {
+            let root = self.nodes[root_idx]
+                .as_ref()
+                .expect("validated root node present");
+            (root.parent, root.key_in_parent)
+        };
+        if let Some(parent_idx) = parent_opt {
+            if let Some(parent) = self.nodes.get_mut(parent_idx).and_then(Option::as_mut) {
+                parent.children.remove(&root_key);
+                if parent.children.is_empty() {
+                    self.leaf_lru
+                        .insert((parent.last_access_tick, parent.physical_block));
+                }
+            }
+        } else {
+            self.root.remove(&root_key);
+        }
         let mut freed = Vec::new();
-        for phys in blocks {
-            self.cached_set.remove(&phys);
+        for (idx, phys) in subtree {
+            if let Some(node) = self.nodes.get_mut(idx).and_then(Option::take) {
+                if node.children.is_empty() {
+                    self.leaf_lru
+                        .remove(&(node.last_access_tick, node.physical_block));
+                }
+                self.free_slots.push(idx);
+            }
+            self.block_to_node.remove(&phys);
             if pool.release(phys)? == 0 {
                 freed.push(phys);
             }
@@ -2465,5 +2482,70 @@ mod tests {
         assert_eq!(pool.in_use_blocks(), 0);
         assert_eq!(pool.available_blocks(), pool.usable_blocks());
         assert_eq!(pool.pending_unpins(), 0);
+    }
+
+    #[test]
+    fn prefix_block_cache_prune_phys_subtree_maintains_arena_and_leaf_lru() {
+        let mut pool = PagedBlockPool::new(10).expect("pool");
+        let mut cache = PrefixBlockCache::new(16, [0x99; 32]).expect("cache");
+        let blocks = pool.allocate(4).expect("alloc 4");
+        let tokens: Vec<u32> = (0..64).collect();
+        assert_eq!(
+            cache
+                .insert_prefix(&mut pool, &tokens, &blocks)
+                .expect("insert"),
+            4
+        );
+        // Drop session pins on blocks[0], blocks[1], blocks[3]; keep live pin on blocks[2].
+        pool.release_all(&[blocks[0], blocks[1], blocks[3]])
+            .expect("release");
+        assert_eq!(cache.cached_blocks(), 4);
+        assert_eq!(cache.evictable_blocks(&pool), 1);
+
+        // Pruning subtree rooted at blocks[1] removes blocks[1..=3], frees idle blocks[1] and
+        // blocks[3], leaves live-pinned blocks[2] at refcount 1, and promotes parent blocks[0]
+        // into leaf_lru so blocks[0] is now evictable.
+        let mut freed = cache
+            .prune_phys_subtree(&mut pool, blocks[1])
+            .expect("prune subtree");
+        freed.sort_unstable();
+        let mut expected_freed = vec![blocks[1], blocks[3]];
+        expected_freed.sort_unstable();
+        assert_eq!(freed, expected_freed);
+        assert_eq!(cache.cached_blocks(), 1);
+        assert!(cache.contains_physical_block(blocks[0]));
+        assert!(!cache.contains_physical_block(blocks[1]));
+        assert!(!cache.contains_physical_block(blocks[2]));
+        assert!(!cache.contains_physical_block(blocks[3]));
+        assert_eq!(pool.refcount(blocks[2]), Some(1));
+        assert_eq!(cache.evictable_blocks(&pool), 1);
+        assert_eq!(cache.free_slots.len(), 3);
+
+        // Re-inserting 2 new blocks recycles arena free_slots cleanly without growing `nodes`.
+        let nodes_before = cache.nodes.len();
+        let fresh = pool.allocate(2).expect("alloc 2");
+        let fresh_tokens: Vec<u32> = (1000..1032).collect();
+        assert_eq!(
+            cache
+                .insert_prefix(&mut pool, &fresh_tokens, &fresh)
+                .expect("reinsert"),
+            2
+        );
+        assert_eq!(cache.nodes.len(), nodes_before);
+        assert_eq!(cache.free_slots.len(), 1);
+        assert_eq!(cache.cached_blocks(), 3);
+
+        // Cleanup remaining pins.
+        pool.release_all(&[blocks[2], fresh[0], fresh[1]])
+            .expect("release remaining");
+        let _ = cache
+            .prune_phys_subtree(&mut pool, blocks[0])
+            .expect("prune root 0");
+        let _ = cache
+            .prune_phys_subtree(&mut pool, fresh[0])
+            .expect("prune root fresh");
+        assert_eq!(cache.cached_blocks(), 0);
+        assert_eq!(cache.evictable_blocks(&pool), 0);
+        assert_eq!(pool.in_use_blocks(), 0);
     }
 }
