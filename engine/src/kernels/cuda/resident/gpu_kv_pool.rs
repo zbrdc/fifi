@@ -2338,6 +2338,35 @@ impl GpuKvBlockPool {
         self.pool.available_blocks()
     }
 
+    /// Effective usable block ceiling including lazy elastic VMM capacity when armed.
+    pub(crate) fn effective_usable_blocks(&self) -> usize {
+        if self.vmm_plan.is_some() {
+            self.max_blocks().saturating_sub(1)
+        } else {
+            self.pool.usable_blocks()
+        }
+    }
+
+    /// Physical blocks immediately available without evicting `warm_idle` sessions: free list
+    /// blocks plus idle `PrefixBlockCache` chains (`refcount == 1`) plus unmapped elastic VMM
+    /// growth headroom.
+    pub(crate) fn reclaimable_blocks(&self) -> usize {
+        let cache_reclaimable: usize = self
+            .caches
+            .values()
+            .map(|c| c.reclaimable_blocks(&self.pool))
+            .sum();
+        let vmm_unmapped = if self.vmm_plan.is_some() {
+            self.max_blocks().saturating_sub(self.shape.total_blocks)
+        } else {
+            0
+        };
+        self.pool
+            .available_blocks()
+            .saturating_add(cache_reclaimable)
+            .saturating_add(vmm_unmapped)
+    }
+
     pub(crate) fn refcount(&self, block: u32) -> Option<u32> {
         self.pool.refcount(block)
     }

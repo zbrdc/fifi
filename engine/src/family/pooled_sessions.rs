@@ -3145,26 +3145,46 @@ impl<E: PartHost> PooledSessions<E> {
     }
 
     fn reclaim_idle_kv_only(&mut self, needed_cells: usize, needed_bytes: u64) -> Result<()> {
-        self.reclaim_idle_kv_only_with_credit(needed_cells, needed_bytes, 0)
+        self.reclaim_idle_kv_only_with_credit(needed_cells, needed_bytes, 0, 0)
     }
 
-    fn is_cow_blocks_short(&self, needed_cells: usize) -> bool {
-        if needed_cells == 0 {
+    fn is_cow_blocks_short(&self, needed_blocks: usize) -> bool {
+        if needed_blocks == 0 {
             return false;
         }
         self.step
             .cow_pool_block_headroom()
-            .is_some_and(|(avail, target, bt)| {
-                let need = needed_cells.div_ceil(bt.max(1)).min(target);
-                avail < need
-            })
+            .is_some_and(|(avail, target, _bt)| avail < needed_blocks.min(target))
     }
 
-    fn reclaim_idle_for_cow_blocks(&mut self, needed_tokens: usize) -> Result<()> {
-        if !self.is_cow_blocks_short(needed_tokens) {
+    /// Reclaims idle/`warm_idle` sessions strictly until physical GPU CoW block headroom covers
+    /// `needed_blocks` (capped at the per-session target), without conflating physical CoW block
+    /// demand with logical `needed_cells` or `pressure_gate` utilization.
+    fn reclaim_idle_for_cow_blocks(&mut self, needed_blocks: usize) -> Result<()> {
+        if !self.is_cow_blocks_short(needed_blocks) {
             return Ok(());
         }
-        self.reclaim_idle_kv_only_with_credit(needed_tokens, 0, 0)
+        self.reclaim_idle_kv_only_with_credit(0, 0, 0, needed_blocks)
+    }
+
+    /// Converts an upcoming token write (`needed_tokens` starting at `history_len`) into physical
+    /// CoW blocks, adding `+1` block when `history_len` lands mid-block (shared partial-tail CoW
+    /// fork), then reclaims idle sessions only if CoW block headroom is short.
+    fn reclaim_idle_for_cow_tokens(
+        &mut self,
+        needed_tokens: usize,
+        history_len: usize,
+    ) -> Result<()> {
+        if needed_tokens == 0 {
+            return Ok(());
+        }
+        let Some((_, _, bt)) = self.step.cow_pool_block_headroom() else {
+            return Ok(());
+        };
+        let bt = bt.max(1);
+        let partial_fork = usize::from(history_len > 0 && !history_len.is_multiple_of(bt));
+        let need_blocks = needed_tokens.div_ceil(bt).saturating_add(partial_fork);
+        self.reclaim_idle_for_cow_blocks(need_blocks)
     }
 
     fn reclaim_idle_kv_only_with_credit(
@@ -3172,6 +3192,7 @@ impl<E: PartHost> PooledSessions<E> {
         needed_cells: usize,
         needed_bytes: u64,
         already_recorded_kv_bytes: u64,
+        needed_cow_blocks: usize,
     ) -> Result<()> {
         if self.single {
             return Ok(());
@@ -3189,11 +3210,12 @@ impl<E: PartHost> PooledSessions<E> {
         });
         if !PartHost::session_parking_armed(&self.step) {
             for slot in live_idle {
-                let free_cells_short = self.pool.free() < needed_cells;
-                let free_vram_short = self
-                    .free_device_bytes()
-                    .is_some_and(|free| free < needed_bytes);
-                let cow_blocks_short = self.is_cow_blocks_short(needed_cells);
+                let free_cells_short = needed_cells > 0 && self.pool.free() < needed_cells;
+                let free_vram_short = needed_bytes > 0
+                    && self
+                        .free_device_bytes()
+                        .is_some_and(|free| free < needed_bytes);
+                let cow_blocks_short = self.is_cow_blocks_short(needed_cow_blocks);
                 if !free_cells_short && !free_vram_short && !cow_blocks_short {
                     break;
                 }
@@ -3204,7 +3226,12 @@ impl<E: PartHost> PooledSessions<E> {
                 self.reclaim_slot_resources(&slot, ParkReason::MemoryPressure)?;
             }
             if self.effective_park_mode() == SessionParkMode::Auto && !self.warm_idle.is_empty() {
-                let under_pressure = self.refresh_pressure_gate(needed_cells, needed_bytes);
+                let check_cell_or_vram = needed_cells > 0 || needed_bytes > 0;
+                let under_pressure = if check_cell_or_vram {
+                    self.refresh_pressure_gate(needed_cells, needed_bytes)
+                } else {
+                    false
+                };
                 let effective_floor = if needed_bytes > 0
                     && (self.step.moe_evict_reclaimable().1 > 0
                         || self.step.progressive_kv().is_some())
@@ -3219,12 +3246,14 @@ impl<E: PartHost> PooledSessions<E> {
                     0
                 };
                 while !self.warm_idle.is_empty() {
-                    let free_cells_short = self.pool.free() < needed_cells;
-                    let free_vram_short = self
-                        .free_device_bytes()
-                        .is_some_and(|free| free < needed_bytes.saturating_add(effective_floor));
-                    let cow_blocks_short = self.is_cow_blocks_short(needed_cells);
-                    let gate_reclaim = under_pressure
+                    let free_cells_short = needed_cells > 0 && self.pool.free() < needed_cells;
+                    let free_vram_short = needed_bytes > 0
+                        && self.free_device_bytes().is_some_and(|free| {
+                            free < needed_bytes.saturating_add(effective_floor)
+                        });
+                    let cow_blocks_short = self.is_cow_blocks_short(needed_cow_blocks);
+                    let gate_reclaim = check_cell_or_vram
+                        && under_pressure
                         && self.pressure_gate.should_continue_reclaim(
                             self.pool
                                 .total()
@@ -3239,7 +3268,9 @@ impl<E: PartHost> PooledSessions<E> {
                     self.record_arbitrage_shadow_for_warm_idle(0);
                     self.evict_one_warm_idle(0, ParkReason::MemoryPressure)?;
                 }
-                let _ = self.refresh_pressure_gate(0, 0);
+                if check_cell_or_vram {
+                    let _ = self.refresh_pressure_gate(0, 0);
+                }
             }
         }
         Ok(())
@@ -3262,6 +3293,7 @@ impl<E: PartHost> PooledSessions<E> {
             needed_cells,
             needed_bytes,
             already_recorded_kv_bytes,
+            0,
         )?;
 
         // Demand-driven physical MoE eviction: fires ONLY after cheaper Honeycomb idle KV parking
@@ -3902,6 +3934,7 @@ impl<E: PartHost> PooledSessions<E> {
                 || (legacy_len == 0 && PartHost::session_parking_armed(&self.step)))
         {
             self.ensure_restore_capacity(st, sem_len, limit_ceiling)?;
+            self.reclaim_idle_for_cow_tokens(sem_len, 0)?;
             self.activate(&st.slot)?;
             if let Some(owner_id) = best_anchor.as_ref().and_then(|a| a.vram_owner_slot) {
                 self.materialize_owner_anywhere(owner_id)?;
@@ -3946,6 +3979,7 @@ impl<E: PartHost> PooledSessions<E> {
         }
         if legacy_len > 0 {
             self.ensure_restore_capacity(st, legacy_len, limit_ceiling)?;
+            self.reclaim_idle_for_cow_tokens(legacy_len, 0)?;
             self.activate(&st.slot)?;
         }
         self.last_restore_semantic = false;
@@ -4533,6 +4567,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                         cells.saturating_sub(held),
                         part_bytes,
                         recorded_kv_credit,
+                        0,
                     )?;
                 }
             }
@@ -4601,10 +4636,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         };
         crate::family::session::check_prompt(total, limit)?;
         self.make_room(st, total + 1)?;
-        let cow_piece = toks
-            .len()
-            .min(ExecutorOps::prefill_piece(&self.step).unwrap_or(toks.len()));
-        self.reclaim_idle_for_cow_blocks(cow_piece)?;
+        self.reclaim_idle_for_cow_tokens(toks.len(), st.core.history().len())?;
         self.activate(&st.slot)?;
         ExecutorOps::prefill(&mut self.step, &mut st.core, toks)?;
         let credit_id = st.slot.inner.borrow().credit_id;
@@ -4628,7 +4660,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             .pending_answer_transition()
             .map_or(0, |t| t.len());
         self.make_room(st, st.core.history().len().saturating_add(trans_extra))?;
-        self.reclaim_idle_for_cow_blocks(trans_extra.max(1))?;
+        self.reclaim_idle_for_cow_tokens(trans_extra.max(1), st.core.history().len())?;
         self.activate(&st.slot)?;
         self.step.before_decode();
         // The session ends at the cells one session can reach, not at the cells it holds now:
@@ -5260,6 +5292,7 @@ impl<E: PartHost> WindowRows for PooledSessions<E> {
     /// model side.
     fn activate_row(&mut self, session: &mut PooledSession<E::Part>) -> Result<()> {
         self.make_room(session, session.core.history().len())?;
+        self.reclaim_idle_for_cow_blocks(1)?;
         self.activate(&session.slot)
     }
 
@@ -5334,6 +5367,7 @@ impl<E: PartHost> WindowRows for PooledSessions<E> {
         sessions: &mut [&mut PooledSession<E::Part>],
         tokens: &[u32],
     ) -> Result<Vec<Vec<f32>>> {
+        self.reclaim_idle_for_cow_blocks(sessions.len())?;
         let mut rows = Vec::with_capacity(sessions.len());
         for (session, &token) in sessions.iter_mut().zip(tokens) {
             self.activate(&session.slot)?;
@@ -5359,6 +5393,7 @@ impl<E: PartHost> WindowRows for PooledSessions<E> {
                 "a window needs one token and one sampler per session".to_owned(),
             ));
         }
+        self.reclaim_idle_for_cow_blocks(sessions.len())?;
         // Every part leaves the step, so that the batched body reads them all from their slots.
         self.deactivate()?;
         let mut held: Vec<_> = sessions
@@ -11233,7 +11268,7 @@ mod tests {
 
         // Requesting 1024 tokens (8 blocks) when avail=7 must evict exactly ONE warm_idle
         // session (freeing 6 blocks -> avail=13 >= 8) and preserve the newer warm_idle session.
-        eng.reclaim_idle_for_cow_blocks(1024)
+        eng.reclaim_idle_for_cow_tokens(1024, 0)
             .expect("reclaim for CoW block shortage");
         assert_eq!(
             eng.step.cow_block_headroom,
@@ -11247,9 +11282,61 @@ mod tests {
         );
 
         // Calling again when avail=13 >= target=10 must NOT over-evict the remaining warm_idle.
-        eng.reclaim_idle_for_cow_blocks(4096)
+        eng.reclaim_idle_for_cow_tokens(4096, 0)
             .expect("sufficient CoW headroom must be a no-op");
         assert_eq!(eng.warm_idle.len(), 1);
         drop(s2);
+    }
+
+    #[test]
+    fn cow_block_reclaim_does_not_over_evict_warm_idle_when_logical_pool_free_is_zero() {
+        let tel = Arc::new(SessionParkTelemetry::default());
+        tel.set_policy(crate::family::session_park::SessionParkPolicy {
+            mode: Some(SessionParkMode::Auto),
+            low_watermark_pct: 70,
+            high_watermark_pct: 85,
+            idle_timeout_ms: 60_000,
+        });
+        let total_cells = INITIAL_CELLS * 3;
+        let mut fake = Fake::new(false);
+        fake.running.cells = total_cells;
+        fake.free_bytes = Some(4 << 30);
+        fake.parking_armed = true;
+        fake.anchoring_armed = true;
+        fake.telemetry = Some(Arc::clone(&tel));
+        let (mut eng, s0) =
+            PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
+        drop(s0);
+        // Park s1 and s2 while utilization is 66.7% (< 85% high watermark) so both stay warm_idle.
+        let mut s1 = eng.new_session().expect("s1");
+        let mut s2 = eng.new_session().expect("s2");
+        let cancel = AtomicBool::new(false);
+        eng.park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("park s1 into warm_idle");
+        eng.park_idle_session(&mut s2, ParkReason::IdleTurnEnd, &cancel)
+            .expect("park s2 into warm_idle");
+        // Occupy all remaining free logical cells (`pool.free() == 0`, 100% > high_watermark_pct).
+        let free_now = eng.pool.free();
+        assert!(free_now > 0);
+        let active_lease = eng
+            .pool
+            .lease_for(free_now, total_cells)
+            .expect("lease remaining pool cells");
+        assert_eq!(eng.pool.free(), 0);
+        assert_eq!(eng.warm_idle.len(), 2);
+
+        // CoW block shortage (avail=7 < 8): must evict ONLY 1 warm_idle session (avail -> 13),
+        // NOT drain the second warm_idle session due to `pool.free() == 0` or `pressure_gate`.
+        eng.step.cow_block_headroom = Some((7, 10, 128));
+        eng.step.cow_blocks_freed_per_reclaim = 6;
+        eng.reclaim_idle_for_cow_tokens(1024, 0)
+            .expect("CoW-only reclaim with pool.free() == 0");
+        assert_eq!(eng.step.cow_block_headroom, Some((13, 10, 128)));
+        assert_eq!(
+            eng.warm_idle.len(),
+            1,
+            "CoW-only reclaim must not over-evict warm_idle due to logical pool.free()==0 or pressure_gate"
+        );
+        drop(active_lease);
     }
 }

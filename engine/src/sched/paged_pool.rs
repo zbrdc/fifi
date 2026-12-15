@@ -105,6 +105,47 @@ impl PrefixBlockCache {
             .count()
     }
 
+    /// Exact number of cached nodes that [`Self::evict_lru`] can iteratively reclaim: every node
+    /// whose own physical block and entire descendant subtree have `refcount == 1`.
+    ///
+    /// Uses an iterative bottom-up peel over the arena so deep long-context chains (`128K-1M`)
+    /// never recurse.
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub fn reclaimable_blocks(&self, pool: &PagedBlockPool) -> usize {
+        if self.block_to_node.is_empty() {
+            return 0;
+        }
+        let mut live_children = vec![0usize; self.nodes.len()];
+        let mut worklist = Vec::with_capacity(self.leaf_lru.len());
+        for (idx, slot) in self.nodes.iter().enumerate() {
+            let Some(node) = slot.as_ref() else {
+                continue;
+            };
+            let n_children = node.children.len();
+            live_children[idx] = n_children;
+            if n_children == 0 {
+                worklist.push(idx);
+            }
+        }
+        let mut reclaimable = 0usize;
+        while let Some(idx) = worklist.pop() {
+            let Some(node) = self.nodes[idx].as_ref() else {
+                continue;
+            };
+            if pool.refcount(node.physical_block) != Some(1) {
+                continue;
+            }
+            reclaimable += 1;
+            if let Some(parent_idx) = node.parent {
+                live_children[parent_idx] = live_children[parent_idx].saturating_sub(1);
+                if live_children[parent_idx] == 0 {
+                    worklist.push(parent_idx);
+                }
+            }
+        }
+        reclaimable
+    }
+
     fn verify_namespace(&self, namespace: &[u8; 32]) -> Result<(), EngError> {
         if self.namespace != *namespace {
             return Err(EngError::BadRequest(
@@ -2546,6 +2587,57 @@ mod tests {
             .expect("prune root fresh");
         assert_eq!(cache.cached_blocks(), 0);
         assert_eq!(cache.evictable_blocks(&pool), 0);
+        assert_eq!(pool.in_use_blocks(), 0);
+    }
+
+    #[test]
+    fn prefix_cache_reclaimable_blocks_counts_idle_chains_and_excludes_pinned_ancestors() {
+        let mut pool = PagedBlockPool::new(16).expect("pool");
+        let ns = [0x42u8; 32];
+        let mut cache = PrefixBlockCache::new(16, ns).expect("cache");
+
+        // Chain A: b0 -> b1 -> b2 (all 3 blocks) and branch B off b0: b0 -> b3 -> b4.
+        let chain_a = pool.allocate(3).expect("alloc chain A");
+        let toks_a: Vec<u32> = (0..48).collect();
+        assert_eq!(
+            cache.insert_prefix(&mut pool, &toks_a, &chain_a).unwrap(),
+            3
+        );
+
+        let branch_b = pool.allocate(2).expect("alloc branch B");
+        let mut toks_b: Vec<u32> = (0..16).collect();
+        toks_b.extend(200..232);
+        let b_blocks = vec![chain_a[0], branch_b[0], branch_b[1]];
+        assert_eq!(
+            cache.insert_prefix(&mut pool, &toks_b, &b_blocks).unwrap(),
+            2
+        );
+
+        // Release caller pins on all 5 blocks so cache is sole owner (refcount == 1 for all 5).
+        pool.release_all(&chain_a).unwrap();
+        pool.release_all(&branch_b).unwrap();
+        // Only 2 leaves (b2, b4) are immediately evictable, but all 5 blocks peel cleanly.
+        assert_eq!(cache.evictable_blocks(&pool), 2);
+        assert_eq!(cache.reclaimable_blocks(&pool), 5);
+
+        // Pin descendant b4 (refcount == 2): b4, its parent b3, and root b0 are NOT reclaimable,
+        // while idle sibling branch b1 -> b2 (2 blocks) IS reclaimable.
+        pool.pin(branch_b[1]).unwrap();
+        assert_eq!(cache.evictable_blocks(&pool), 1);
+        assert_eq!(cache.reclaimable_blocks(&pool), 2);
+
+        // Pin b1 directly: only leaf b2 (1 block) remains reclaimable.
+        pool.pin(chain_a[1]).unwrap();
+        assert_eq!(cache.reclaimable_blocks(&pool), 1);
+
+        // Release both extra pins and verify evict_lru reclaims the exact count reported.
+        pool.release(chain_a[1]).unwrap();
+        pool.release(branch_b[1]).unwrap();
+        assert_eq!(cache.reclaimable_blocks(&pool), 5);
+        let usable = pool.usable_blocks();
+        let evicted = cache.evict_lru(&mut pool, usable).unwrap();
+        assert_eq!(evicted, 5);
+        assert_eq!(cache.reclaimable_blocks(&pool), 0);
         assert_eq!(pool.in_use_blocks(), 0);
     }
 }

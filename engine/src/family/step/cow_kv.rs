@@ -2426,17 +2426,18 @@ mod cuda {
         cow.ensure_writable_with_dormant(ctx, stream, start, end, pool.active_namespace(), dormant)
     }
 
-    /// Returns `(available_blocks, per_session_target_blocks, block_tokens)` for an active
+    /// Returns `(reclaimable_blocks, per_session_target_blocks, block_tokens)` for an active
     /// `StepCowPool` so `PooledSessions` can reclaim `warm_idle` sessions into Honeycomb RAM/NVMe
-    /// before physical CoW pool exhaustion even when logical cells and total VRAM appear plentiful.
+    /// before physical CoW pool exhaustion without over-evicting when idle `PrefixBlockCache`
+    /// chains or unmapped elastic VMM capacity can already satisfy the allocation.
     pub(crate) fn step_cow_block_headroom(
         cow_pool: Option<&StepCowPool>,
         dormant: Option<&StepDormantExecutor>,
     ) -> Option<(usize, usize, usize)> {
         let pool = cow_pool?;
         let inner = pool.pool.borrow();
-        let avail = inner.available_blocks();
-        let usable = inner.usable_blocks();
+        let avail = inner.reclaimable_blocks();
+        let usable = inner.effective_usable_blocks();
         let target = dormant
             .filter(|d| d.is_cow_backed())
             .and_then(StepDormantExecutor::hot_pool_blocks)
