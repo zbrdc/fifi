@@ -520,6 +520,7 @@ impl StepProgressiveKvCoordinator {
         &self,
         ledger: &crate::family::mem::resource_ledger::ResourceLedger,
         domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain,
+        owner: Option<crate::family::mem::resource_ledger::ResourceOwnerId>,
         actual: Option<(u64, u64, u64)>,
     ) {
         let (backed_kv_bytes, occupied_kv_bytes, reclaimable_kv_bytes) = match actual {
@@ -530,6 +531,7 @@ impl StepProgressiveKvCoordinator {
         };
         ledger.record_progressive_kv_arbitrator(
             crate::family::mem::resource_ledger::ProgressiveKvLedgerInput {
+                owner,
                 domain,
                 arbitrator: &self.arbitrator,
                 config: &self.cfg,

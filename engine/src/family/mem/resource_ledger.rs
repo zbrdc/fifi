@@ -5006,42 +5006,50 @@ impl ResourceLedger {
 
     /// Derives [`ResourceCategory::GlobalKv`] and [`ResourceCategory::ExpertWeights`] ledger
     /// entries from a [`ProgressiveKvArbitrator`] and its [`ProgressiveKvConfig`].
-    #[allow(
-        dead_code,
-        reason = "shared ProgressiveKvArbitrator ledger adapter wired when pooled progressive resize activates"
-    )]
     pub(crate) fn record_progressive_kv_arbitrator(&self, input: ProgressiveKvLedgerInput<'_>) {
         let physical_tokens = input.arbitrator.physical_tokens();
         let populated = input.populated_tokens.min(physical_tokens);
         let logical_kv = input.config.kv_bytes_for(input.config.logical_max_tokens);
         let rung_kv = input.config.kv_bytes_for(physical_tokens);
         let backed_kv = input.backed_kv_bytes.unwrap_or(rung_kv);
-        let occupied_kv = input
-            .occupied_kv_bytes
-            .unwrap_or_else(|| {
-                if populated == 0 {
-                    input.config.fixed_kv_base_bytes
-                } else {
-                    input.config.kv_bytes_for(populated)
-                }
-            })
-            .min(backed_kv);
-        let reclaimable_kv = input.reclaimable_kv_bytes.unwrap_or(0).min(backed_kv);
-
+        let fallback_occupied = if populated == 0 {
+            input.config.fixed_kv_base_bytes
+        } else {
+            input.config.kv_bytes_for(populated)
+        };
         let slot_dom = self.slot_domain(input.domain);
         self.with_cross_process_book_lock(|cp, book| {
             let _pub = self.publish_guard(book);
-            self.set_category_locked(
+            let prev = input
+                .owner
+                .and_then(|owner| book.owner_overlays.get(&owner))
+                .map(|overlay| overlay[slot_dom.index()][ResourceCategory::GlobalKv.index()])
+                .unwrap_or(ResourceMetrics::ZERO);
+            let occupied_kv = input
+                .occupied_kv_bytes
+                .unwrap_or(fallback_occupied)
+                .min(backed_kv);
+            let reclaimable_kv = input
+                .reclaimable_kv_bytes
+                .unwrap_or(prev.reclaimable_bytes)
+                .min(backed_kv);
+            self.set_category_for_owner_locked(
                 book,
+                input.owner,
                 slot_dom,
                 ResourceCategory::GlobalKv,
                 ResourceMetrics {
                     logical_bytes: max_u64(logical_kv, backed_kv),
                     backed_bytes: backed_kv,
                     occupied_bytes: occupied_kv,
-                    live_bytes: occupied_kv.saturating_sub(reclaimable_kv),
-                    peak_live_bytes: occupied_kv,
+                    // `occupied` is active payload; idle capacity is tracked as reclaimable
+                    // backing rather than subtracted from active occupancy.
+                    live_bytes: occupied_kv,
+                    peak_live_bytes: max_u64(prev.peak_live_bytes, occupied_kv),
+                    outstanding_credits: prev.outstanding_credits,
+                    shared_bytes: prev.shared_bytes,
                     reclaimable_bytes: reclaimable_kv,
+                    transient_peak_bytes: prev.transient_peak_bytes,
                     ..ResourceMetrics::default()
                 },
             );
@@ -5050,8 +5058,9 @@ impl ResourceLedger {
                 let alloc = input.arbitrator.current_allocation();
                 let backed_experts = alloc.total_bytes();
                 let logical_experts = max_u64(input.total_expert_logical_bytes, backed_experts);
-                self.set_category_locked(
+                self.set_category_for_owner_locked(
                     book,
+                    input.owner,
                     slot_dom,
                     ResourceCategory::ExpertWeights,
                     ResourceMetrics {
@@ -6968,6 +6977,8 @@ pub(crate) struct StepLayoutLedgerInput<'a> {
 /// Builder inputs for [`ResourceLedger::record_progressive_kv_arbitrator`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ProgressiveKvLedgerInput<'a> {
+    /// Owner whose overlay receives these metrics; `None` records the shared base overlay.
+    pub(crate) owner: Option<ResourceOwnerId>,
     pub(crate) domain: PhysicalMemoryDomain,
     pub(crate) arbitrator: &'a ProgressiveKvArbitrator,
     pub(crate) config: &'a ProgressiveKvConfig,
@@ -7697,6 +7708,7 @@ mod tests {
         let arb = ProgressiveKvArbitrator::new(p_cfg.clone(), geom, DEFAULT_DECODE_CACHE_FRACTION)
             .expect("arb");
         ledger.record_progressive_kv_arbitrator(ProgressiveKvLedgerInput {
+            owner: None,
             domain: PhysicalMemoryDomain::DiscreteDevice,
             arbitrator: &arb,
             config: &p_cfg,
@@ -7793,6 +7805,7 @@ mod tests {
         let actual_occupied = 3 * MIB;
         let actual_reclaimable = MIB;
         ledger.record_progressive_kv_arbitrator(ProgressiveKvLedgerInput {
+            owner: None,
             domain: PhysicalMemoryDomain::DiscreteDevice,
             arbitrator: &arb,
             config: &cfg,
@@ -7811,7 +7824,7 @@ mod tests {
         assert_eq!(kv.backed_bytes, actual_backed);
         assert_eq!(kv.logical_bytes, cfg.kv_bytes_for(cfg.logical_max_tokens));
         assert_eq!(kv.occupied_bytes, actual_occupied);
-        assert_eq!(kv.live_bytes, actual_occupied - actual_reclaimable);
+        assert_eq!(kv.live_bytes, actual_occupied);
         assert_eq!(kv.reclaimable_bytes, actual_reclaimable);
         let experts = snap.category(
             PhysicalMemoryDomain::DiscreteDevice,

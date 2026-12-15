@@ -2896,6 +2896,25 @@ impl<E: PartHost> PooledSessions<E> {
                 }
                 self.ledger.record_pooled_kv_vmm_telemetry(vmm_input);
             } else {
+                let owner = self.step.ledger_owner_id();
+                self.ledger.record_pooled_kv_for_owner(
+                    owner,
+                    crate::family::mem::resource_ledger::PooledKvLedgerInput {
+                        domain: dom,
+                        pool: &self.pool,
+                        summary,
+                        total_parts,
+                        reclaimable_parts,
+                        logical_parts_ceiling,
+                        backed_linear_kv_bytes,
+                        logical_kv_bytes,
+                        active_occupied_tokens,
+                        warm_idle_kv_bytes,
+                        pending_credit_cells,
+                        logical_ceiling_cells: self.max_pool_ceiling,
+                        transient_resize_bytes: 0,
+                    },
+                );
                 if let Some(coord) = self.step.progressive_kv() {
                     let actual = match summary {
                         crate::family::mem::resource_ledger::PooledKvBackingSummary::LinearPerPart {
@@ -2924,26 +2943,8 @@ impl<E: PartHost> PooledSessions<E> {
                                 .min(slab_backed_bytes),
                         ),
                     };
-                    coord.record_resource_ledger(&self.ledger, dom, Some(actual));
+                    coord.record_resource_ledger(&self.ledger, dom, owner, Some(actual));
                 }
-                self.ledger.record_pooled_kv_for_owner(
-                    self.step.ledger_owner_id(),
-                    crate::family::mem::resource_ledger::PooledKvLedgerInput {
-                        domain: dom,
-                        pool: &self.pool,
-                        summary,
-                        total_parts,
-                        reclaimable_parts,
-                        logical_parts_ceiling,
-                        backed_linear_kv_bytes,
-                        logical_kv_bytes,
-                        active_occupied_tokens,
-                        warm_idle_kv_bytes,
-                        pending_credit_cells,
-                        logical_ceiling_cells: self.max_pool_ceiling,
-                        transient_resize_bytes: 0,
-                    },
-                );
             }
         }
         use std::hash::{Hash, Hasher};
@@ -7091,7 +7092,9 @@ mod tests {
             kv.backed_bytes,
             coord.current_kv_bytes()
         );
-        assert_eq!(kv.logical_bytes, coord.logical_max_tokens() as u64 * 1_024);
+        // The coordinator records the config's full logical reservation (fixed base plus
+        // logical-max positions at the configured stride), distinct from actual backing.
+        assert_eq!(kv.logical_bytes, 64 * 1024 * 1024 + 65_536 * 10_880);
         // The arbitrator's expert plan is a budget, not physical backing; the real expert
         // store owns ExpertWeights, so the coordinator must not bill the plan here.
         assert_eq!(experts.backed_bytes, 0);
