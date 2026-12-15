@@ -552,16 +552,39 @@ impl<'a> LoopStep<'a> {
         resolution.effective == crate::family::kv_format::KvPlanePair::INT8_G32
     }
 
+    fn step_kv_request_from_raw(
+        raw: Option<&str>,
+    ) -> Result<crate::family::kv_format::policy::KvStepRequest, EngError> {
+        use crate::family::kv_format::KvFormat;
+        use crate::family::kv_format::policy::KvStepRequest;
+        let Some(pair) = crate::family::step::parse_step_kv_plane_pair(raw)? else {
+            return Ok(KvStepRequest::Automatic);
+        };
+        if pair.k == crate::family::step::layout::KV_INT8_G32
+            && pair.v == crate::family::step::layout::KV_INT8_G32
+        {
+            return Ok(KvStepRequest::ExplicitInt8G32);
+        }
+        if pair.k == KvFormat::F16 && pair.v == KvFormat::F16 {
+            return Ok(KvStepRequest::ExplicitReference);
+        }
+        Err(EngError::BadRequest(format!(
+            "FIFI_STEP_KV_FORMAT={} is not supported by the Qwen LoopStep precision policy (supported: f16, q8)",
+            pair.canonical_label()
+        )))
+    }
+
+    fn env_step_kv_request() -> Result<crate::family::kv_format::policy::KvStepRequest, EngError> {
+        let raw = crate::env_switch::read_env_opt(
+            "FIFI_STEP_KV_FORMAT",
+            std::env::var("FIFI_STEP_KV_FORMAT"),
+        )
+        .map_err(EngError::BadRequest)?;
+        Self::step_kv_request_from_raw(raw.as_deref())
+    }
+
     pub(crate) fn q8_kv(ctx: Option<&CudaContext>, model: &Model) -> Result<bool, EngError> {
-        let resolution = Self::kv_precision_resolution(
-            ctx,
-            model,
-            crate::family::kv_format::policy::KvStepRequest::of_override(
-                crate::family::step::parse_step_kv_format_override(
-                    std::env::var("FIFI_STEP_KV_FORMAT").ok().as_deref(),
-                ),
-            ),
-        )?;
+        let resolution = Self::kv_precision_resolution(ctx, model, Self::env_step_kv_request()?)?;
         Ok(Self::q8_from_resolution(&resolution))
     }
 
@@ -1002,11 +1025,7 @@ impl<'a> LoopStep<'a> {
         expert_store: &mut Option<CompactedExpertStore>,
         prefill_rows: usize,
     ) -> Result<Self, EngError> {
-        let request = crate::family::kv_format::policy::KvStepRequest::of_override(
-            crate::family::step::parse_step_kv_format_override(
-                std::env::var("FIFI_STEP_KV_FORMAT").ok().as_deref(),
-            ),
-        );
+        let request = Self::env_step_kv_request()?;
         let resolution = Self::kv_precision_resolution(Some(&ctx), model, request)?;
         let q8 = Self::q8_from_resolution(&resolution);
         let spec = Self::plan_spec(model, q8)?.with_precision_resolution(&resolution);

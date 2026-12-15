@@ -7020,7 +7020,7 @@ pub(crate) fn dormant_startup_gpu_reserve_plan(
     if !cfg.compact_vram || cfg.peer.is_some() || (exact_sessions && sessions > 1) {
         return Ok(None);
     }
-    let q8_kv = spec.q8_kv();
+    let q8_kv = spec.q8_kv()?;
     let bt = cfg.block_tokens.max(1);
     if !bounded_hot_geometry_ok(spec, q8_kv, bt)
         || !sparse_bounded_geometry_ok(spec, &cfg, target_kv)
@@ -7058,7 +7058,7 @@ pub(crate) fn dormant_should_bypass_progressive_kv(
     if !cfg.compact_vram || cfg.peer.is_some() || (exact_sessions && sessions > 1) {
         return Ok(false);
     }
-    let q8_kv = spec.q8_kv();
+    let q8_kv = spec.q8_kv()?;
     let bt = cfg.block_tokens.max(1);
     let target = requested.map_or(trained, |r| r.min(trained));
     if !bounded_hot_geometry_ok(spec, q8_kv, bt) || !sparse_bounded_geometry_ok(spec, &cfg, target)
@@ -9785,7 +9785,7 @@ mod tests {
     #[test]
     fn tier_aware_admission_conserves_positions_across_device_host_and_nvme() {
         let spec = qwen36_plan_spec();
-        let q8 = spec.q8_kv();
+        let q8 = spec.q8_kv().expect("q8_kv");
         let per_position = step_layout_kv_bytes_per_token(&spec, q8).expect("layout rate");
         assert!(per_position > 0);
         let keep = 8 * 1024 * 1024;
@@ -9895,7 +9895,7 @@ mod tests {
     #[test]
     fn tier_aware_admission_treats_unknown_or_unauthorized_spill_as_zero_and_refuses_overcommit() {
         let spec = qwen36_plan_spec();
-        let q8 = spec.q8_kv();
+        let q8 = spec.q8_kv().expect("q8_kv");
         let per_position = step_layout_kv_bytes_per_token(&spec, q8).expect("layout rate");
         let keep = 2 * 1024 * 1024;
         let device_rows = 512usize;
