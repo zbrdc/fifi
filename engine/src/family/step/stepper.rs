@@ -144,12 +144,8 @@ pub(crate) fn compact_row_from_device(
     )
 }
 
-/// The same reduction over a checked range of a resident row. Flash-Next holds its logits in a
-/// slot of a shared arena, so the row starts at a non-zero offset of the arena buffer.
 #[cfg(feature = "native-cuda")]
-pub(crate) use crate::family::scoring::{
-    check_compact_batch_tokens, check_compact_row_token, check_compact_vocab,
-};
+pub(crate) use crate::family::scoring::{check_compact_batch_tokens, check_compact_vocab};
 
 /// Validates a multi-row compact scoring batch (`inputs == selected`, `sampler_vocab` in bounds)
 /// and reports whether `inputs` falls in the batched window `2..=limit`.
@@ -3609,6 +3605,7 @@ mod compact_device_tests {
 
     #[test]
     fn check_compact_row_token_validates_bounds() {
+        use crate::family::scoring::check_compact_row_token;
         check_compact_row_token(100, 90, 0).unwrap();
         check_compact_row_token(100, 90, 89).unwrap();
         assert!(check_compact_row_token(100, 90, 90).is_err());
