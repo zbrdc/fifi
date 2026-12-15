@@ -872,8 +872,7 @@ pub(crate) const FEW_ROWS: usize = 4;
 /// The most rows a speculative verify window carries: few enough that a mixer serving few
 /// rows by the one-row rule serves every row of the window that way.
 pub(crate) const VERIFY_WINDOW_ROWS: usize = EXACT_BATCH_ROWS;
-/// The most rows the matvec takes for rows that land back to back. From 5 to 8 rows the rows
-/// that land apart take the batched product: the matvec for those too measured slower.
+/// The most rows the CUDA dense matvec takes, including strided destinations.
 #[cfg(feature = "native-cuda")]
 pub(crate) const MATVEC_ROWS: usize = EXACT_BATCH_ROWS;
 
@@ -1280,6 +1279,13 @@ impl StepIo<'_, DefaultDevice> {
 pub(crate) struct Cuda;
 
 #[cfg(feature = "native-cuda")]
+impl Cuda {
+    fn decode_dq(role: &str, weight: &NativeWeight, n: usize) -> bool {
+        n <= MATVEC_ROWS && crate::kernels::cuda::resident::matvec_dq::serves_role(role, weight)
+    }
+}
+
+#[cfg(feature = "native-cuda")]
 impl Device for Cuda {
     type Context = CudaContext;
     type Stream = DeviceStream;
@@ -1453,14 +1459,7 @@ impl Device for Cuda {
     }
 
     fn role_reads_q8(io: &StepIo<'_, Cuda>, role: &str, weight: &NativeWeight, n: usize) -> bool {
-        if io.exact {
-            return false;
-        }
-        let dq = n <= MATVEC_ROWS
-            && crate::kernels::cuda::resident::matvec_dq::decode_dq_role_enabled(role)
-            && crate::kernels::cuda::resident::matvec_dq::serves(weight.quant())
-            && weight.k().is_multiple_of(256);
-        !dq
+        !io.exact && !Self::decode_dq(role, weight, n)
     }
 
     fn project_role_into(
@@ -1473,10 +1472,7 @@ impl Device for Cuda {
     ) -> Result<(), EngError> {
         let (k, rows) = (weight.k(), weight.n_rows());
         if !io.exact
-            && n <= MATVEC_ROWS
-            && crate::kernels::cuda::resident::matvec_dq::decode_dq_role_enabled(role)
-            && crate::kernels::cuda::resident::matvec_dq::serves(weight.quant())
-            && k.is_multiple_of(256)
+            && Self::decode_dq(role, weight, n)
             && let Some(f32_rows) = x.f32
         {
             let span = ((n - 1) * out.ld + rows) * 4;
@@ -1484,6 +1480,8 @@ impl Device for Cuda {
                 .dst
                 .buffer()
                 .range(out.dst.offset() + out.col_off * 4, span)?;
+            #[cfg(test)]
+            projection_capture::observe(io.stream, weight, x.f32, n)?;
             return io.ctx.matvec_dq_cols_native(
                 io.stream,
                 weight,
@@ -1509,6 +1507,8 @@ impl Device for Cuda {
             .dst
             .buffer()
             .range(out.dst.offset() + out.col_off * 4, span)?;
+        #[cfg(test)]
+        projection_capture::observe(io.stream, weight, x.f32, n)?;
         // A product that would read rounded rows under the exact switch is no reference.
         if io.exact && x.f32.is_none() {
             return Err(EngError::BadRequest(format!(
@@ -1573,10 +1573,10 @@ impl Device for Cuda {
             return Ok(());
         }
         let packed = out.ld == rows && out.col_off == 0;
-        if io.batched(weight, x, n, packed)
-            && let Some(f32_rows) = x.f32
+        if let Some(f32_rows) = x.f32
+            && let Some(product) = io.batched(weight, n)
         {
-            if gemm_q::dense_gemm_q_serves(io.ctx, weight) {
+            if product == gemm_q::DenseProduct::GemmQ {
                 let q8_range = io.product_q8.range(0, gemm_q_act_bytes(k, n)?)?;
                 io.ctx.gemm_q_quantize(
                     io.stream,
@@ -1637,7 +1637,7 @@ impl Device for Cuda {
         let exact = (io.exact || exact_class::holds(weight)) && x.f32.is_some();
         #[cfg(not(test))]
         let exact = io.exact && x.f32.is_some();
-        !exact && !io.batched(weight, x, n, true)
+        !exact && (x.f32.is_none() || io.batched(weight, n).is_none())
     }
 
     fn row_add(
@@ -3921,11 +3921,11 @@ impl StepIo<'_, Cuda> {
         self.ctx.block_op(self.stream, op)
     }
 
-    /// Whether `n` rows through `weight` take the batched product: a chunk of more than 8 rows,
-    /// or one of more than a few rows whose output rows are not back to back, when the weight
-    /// type and the row length allow it and the rows exist as f32.
-    fn batched(&self, weight: &NativeWeight, x: Rows<'_, Cuda>, n: usize, _packed: bool) -> bool {
-        n > MATVEC_ROWS && gemm_q::dense_serves(self.ctx, weight) && x.f32.is_some()
+    fn batched(&self, weight: &NativeWeight, n: usize) -> Option<gemm_q::DenseProduct> {
+        if n <= MATVEC_ROWS {
+            return None;
+        }
+        gemm_q::dense_product(self.ctx, weight)
     }
 
     /// [`Self::project_into`] through the matvec for rows that land apart. The matvec writes its
@@ -5202,6 +5202,9 @@ impl Device for Metal {
         }
     }
 }
+
+#[cfg(all(test, feature = "native-cuda"))]
+pub(crate) mod projection_capture;
 
 /// A test's switch: the weights of one shape and type take the decoding routes while every
 /// other weight stays on its own, so an anatomy test can find which products carry an error.

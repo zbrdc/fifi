@@ -42,6 +42,12 @@ pub(crate) fn serves(ty: QuantType) -> bool {
     )
 }
 
+/// Eligibility shared by activation preparation and projection launch. The caller checks
+/// that f32 rows are available and the row count fits its entry point.
+pub(crate) fn serves_role(role: &str, weight: &NativeWeight) -> bool {
+    decode_dq_role_enabled(role) && serves(weight.quant()) && weight.k().is_multiple_of(256)
+}
+
 /// True when at least one mixer-input role (`attn_q/k/v/qkv/gate`, `ssm_alpha/beta`) is present
 /// and every such role bypasses `q8_1` via `matvec_dq` under the active `FIFI_CUDA_DECODE_DQ_ROLES`.
 pub(crate) fn all_mix_roles_dq<'a>(
@@ -54,7 +60,7 @@ pub(crate) fn all_mix_roles_dq<'a>(
             "attn_q" | "attn_k" | "attn_v" | "attn_qkv" | "attn_gate" | "ssm_alpha" | "ssm_beta"
         ) {
             saw = true;
-            if !(decode_dq_role_enabled(tag) && serves(w.quant()) && w.k().is_multiple_of(256)) {
+            if !serves_role(tag, w) {
                 return false;
             }
         }
@@ -65,11 +71,11 @@ pub(crate) fn all_mix_roles_dq<'a>(
 /// Comma-separated role list (`FIFI_CUDA_DECODE_DQ_ROLES`, default
 /// `attn_q,attn_k,attn_v,attn_qkv,attn_gate,ssm_alpha,ssm_beta`; set `0`, `off`, or `none` to
 /// disable) selecting 1-row decode projections that bypass `q8_1` activation quantization via
-/// [`CudaContext::matvec_dq_native`] (`Q4_K`, `Q6_K`, or `Q8_0`, `k % 256 == 0`). Supported tags
+/// [`CudaContext::matvec_dq_native`] (`Q4_K`, `Q5_K`, `Q6_K`, or `Q8_0`, `k % 256 == 0`). Supported tags
 /// include `all`, `attn_q`, `attn_k`, `attn_v`, `attn_output`, `attn_qkv`, `attn_gate`,
 /// `ssm_alpha`, `ssm_beta`, `ssm_out`, `delta_inputs` (`attn_qkv` + `attn_gate`), and
 /// `delta_logits` (`ssm_alpha` + `ssm_beta`).
-pub(crate) fn decode_dq_role_enabled(role: &str) -> bool {
+fn decode_dq_role_enabled(role: &str) -> bool {
     if role.is_empty() {
         return false;
     }
@@ -240,8 +246,7 @@ impl CudaContext {
                 _ => "",
             })
             .unwrap_or("");
-        if decode_dq_role_enabled(role) && serves(weight.quant()) && weight.k().is_multiple_of(256)
-        {
+        if serves_role(role, weight) {
             return self.matvec_dq_native(stream, weight, x.slice(0, weight.k() * F32)?, y);
         }
         self.validate_native_projection(weight, x, scratch, y)?;
@@ -270,9 +275,7 @@ impl CudaContext {
         y: DeviceRange<'_>,
     ) -> Result<(), EngError> {
         let ty = weight.quant();
-        if decode_dq_role_enabled(role_tag)
-            && serves(ty)
-            && weight.k().is_multiple_of(256)
+        if serves_role(role_tag, weight)
             && let Some(x) = x_f32
         {
             return self.matvec_dq_native(stream, weight, x.slice(0, weight.k() * F32)?, y);

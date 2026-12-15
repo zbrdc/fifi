@@ -1,6 +1,8 @@
 use super::*;
 use crate::kernels::expert_cpu::{ExpertScratch, expert_forward};
 
+mod projection;
+
 /// Tiny deterministic LCG (Knuth MMIX constants); tests never touch the OS.
 struct Lcg(u64);
 

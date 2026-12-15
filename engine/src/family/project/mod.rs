@@ -11,6 +11,8 @@ use crate::EngError;
 pub(crate) mod cuda;
 
 pub(crate) mod gguf;
+#[cfg(test)]
+mod precision;
 
 /// Executes the quantized projections of one forward step.
 ///

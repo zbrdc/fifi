@@ -42,6 +42,8 @@ const PROMPT: [u32; 24] = [
     248045, 846, 198, 3710, 369, 279, 6511, 314, 9338, 30, 21134, 303, 799, 3299, 13, 248046, 198,
     248045, 74455, 198, 248068, 271, 248069, 271,
 ];
+mod projection;
+
 const GREEDY: usize = 8;
 const CACHE_ROWS: usize = 512;
 /// The prompt's chunk cuts for the prefill gate: every cut ends where a walk row ends.
@@ -2469,7 +2471,7 @@ fn attn_prep_chunk_applies_the_frequency_table() {
 /// the serve loop runs them (every step drains for its token), then as many again queued
 /// ahead without a drain. The drained figure comes as a mean, a median and a minimum over the
 /// steps; the queued figure is the mean over one block, which has no per-step times. The
-/// difference is the launch-side cost; the run is also what the host's `nsys` profiles (the
+/// modes have different inputs and drain semantics; the run is also what `nsys` profiles (the
 /// decode census in the lane's NOW card). `SENSENOVA_DECODE_CONTEXT=N` replaces the smoke
 /// prompt by `N` pseudo-random tokens (the long-prompt test's ids): the same steps at a
 /// longer context.
@@ -2506,23 +2508,50 @@ fn card_decode_trace() {
     }
     let mut token = argmax(&drain_row(&ctx, &card));
 
-    // The ceiling: the block and head weights every step reads (the loop layers once per
-    // revisit) over the card's rated bandwidth.
-    const RATED_GB_S: f64 = 936.0;
-    let gib = card.step_weight_bytes() as f64 / 1e9;
+    // Logical sweep bytes include revisits, not cache behavior, state traffic or small tensors.
     eprintln!(
-        "decode step reads {gib:.2} GB of block and head weights (the small F32 tensors are not counted): at the rated {RATED_GB_S} GB/s that alone is {:.1} ms = {:.0} tok/s",
-        gib / RATED_GB_S * 1e3,
-        RATED_GB_S / gib
+        "decode step_weight_bytes={} physical_weights={} cc={:?}",
+        card.step_weight_bytes(),
+        loaded.physical_device_bytes(),
+        ctx.device_attributes().unwrap().compute_capability
     );
+    let mut samples = Vec::with_capacity(STEPS);
 
     let mut drained = Vec::with_capacity(STEPS);
     for pos in ids.len()..ids.len() + STEPS {
         let t0 = std::time::Instant::now();
         let embed = projector.rows(weights.token_embd(), &[token]).unwrap();
+        let embedded = std::time::Instant::now();
         card.decode(&embed, pos).unwrap();
-        token = argmax(&drain_row(&ctx, &card));
-        drained.push(t0.elapsed().as_secs_f64() * 1e3);
+        let submitted = std::time::Instant::now();
+        card.stream().synchronize().unwrap();
+        let ready = std::time::Instant::now();
+        let row = download_f32(&ctx, card.logits_row()).unwrap();
+        let fetched = std::time::Instant::now();
+        token = argmax(&row);
+        let done = std::time::Instant::now();
+        assert!(row.iter().all(|x| x.is_finite()));
+        drained.push((done - t0).as_secs_f64() * 1e3);
+        samples.push((
+            pos,
+            embedded - t0,
+            submitted - embedded,
+            ready - submitted,
+            fetched - ready,
+            done - fetched,
+            done - t0,
+        ));
+    }
+    for (pos, embed, submit, drain, readback, select, total) in samples {
+        eprintln!(
+            "decode_ns pos={pos} embed={} submit={} drain={} readback={} argmax={} total={}",
+            embed.as_nanos(),
+            submit.as_nanos(),
+            drain.as_nanos(),
+            readback.as_nanos(),
+            select.as_nanos(),
+            total.as_nanos()
+        );
     }
     let serialized = drained.iter().sum::<f64>() / STEPS as f64;
     drained.sort_by(f64::total_cmp);

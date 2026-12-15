@@ -28,6 +28,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{EvalError, EvalResult};
 
+#[cfg(test)]
+pub(crate) mod projection;
+
 /// `ln 2`: the conversion between nats and bits.
 pub const LN2: f64 = std::f64::consts::LN_2;
 

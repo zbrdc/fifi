@@ -18,6 +18,8 @@ use crate::kernels::cuda::testkit::Rng;
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream, testkit};
 use crate::weights::{GgufType, dequantize};
 
+pub(super) mod projection;
+
 const POISON: u8 = 0xff;
 const CANARY: usize = 64;
 

@@ -571,19 +571,37 @@ pub(crate) fn dense_gemm_q_serves<W: NativeBlocks + ?Sized>(ctx: &CudaContext, w
 /// Whether `weight` is served by batched dense prefill (`gemm_q` on Ampere+ with `k % 256 == 0`,
 /// or `gemm_dq` otherwise for supported GGUF types).
 pub(crate) fn dense_serves<W: NativeBlocks + ?Sized>(ctx: &CudaContext, weight: &W) -> bool {
+    dense_product(ctx, weight).is_some()
+}
+
+/// Dense product selected before preparing the activation. Both consume the original f32
+/// rows; only GemmQ packs them into its own scratch. Neither reads the matvec's Q8_1 rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DenseProduct {
+    GemmQ,
+    GemmDq,
+}
+
+/// Resolve the existing static prefill policy once. An ineligible weight stays on matvec;
+/// a launch or scratch error after selection is never a reason to retry with other arithmetic.
+pub(crate) fn dense_product<W: NativeBlocks + ?Sized>(
+    ctx: &CudaContext,
+    weight: &W,
+) -> Option<DenseProduct> {
     if dense_gemm_q_serves(ctx, weight) {
-        return true;
+        return Some(DenseProduct::GemmQ);
     }
     let (quant, k) = (weight.quant(), weight.k());
     let unit = quant.block_size().max(64);
-    k > 0
+    (k > 0
         && k.is_multiple_of(unit)
         && quant.weight_bytes(weight.n_rows(), k).is_some_and(|need| {
             weight
                 .offset()
                 .checked_add(need)
                 .is_some_and(|end| weight.buffer().bytes() >= end)
-        })
+        }))
+    .then_some(DenseProduct::GemmDq)
 }
 
 /// Arguments for [`CudaContext::gemm_q_dense_native`], over a [`NativeBlocks`] weight with an
@@ -1717,3 +1735,6 @@ impl CudaContext {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::projection::measure_projection;
