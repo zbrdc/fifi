@@ -144,8 +144,8 @@ mod imp {
             let mut d7 = _mm512_setzero_ps();
 
             let (k_chunks, _) = k_codes[t * HEAD_DIM..(t + 1) * HEAD_DIM].as_chunks::<16>();
-            for grp in 0..SCALES_PER_ROW {
-                let s_vec = _mm512_set1_ps(ks_arr[grp]);
+            for (grp, &k_scale) in ks_arr.iter().enumerate() {
+                let s_vec = _mm512_set1_ps(k_scale);
                 for half in 0..2 {
                     let c = grp * 2 + half;
                     let k16_i8 = load_i8x16(&k_chunks[c]);
@@ -225,8 +225,8 @@ mod imp {
             let (a6c, _) = a6.as_chunks_mut::<16>();
             let (a7c, _) = a7.as_chunks_mut::<16>();
 
-            for grp in 0..SCALES_PER_ROW {
-                let s_vec = _mm512_set1_ps(vs_arr[grp]);
+            for (grp, &v_scale) in vs_arr.iter().enumerate() {
+                let s_vec = _mm512_set1_ps(v_scale);
                 for half in 0..2 {
                     let c = grp * 2 + half;
                     let v16_i8 = load_i8x16(&v_chunks[c]);
