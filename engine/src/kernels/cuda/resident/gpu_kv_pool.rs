@@ -18,6 +18,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::EngError;
 use crate::family::kv_format::{
@@ -27,6 +28,7 @@ use crate::family::kv_format::{
 use crate::family::mem::resource_ledger::{
     CommittedAllocation, PooledKvVmmTelemetryInput, ResourceLedgerVmmHooks,
 };
+use crate::family::session_park::PingPongStaging;
 use crate::kernels::cuda::resident::kv8_block_table::{
     KV8_BT_BLOCK_TOKENS, KV8_BT_MAX_BLOCKS, Kv8BtCopyBlockCall, Kv8BtSlab, Kv8BtSlabLayout,
     Kv8BtSlabShape,
@@ -731,6 +733,12 @@ pub(crate) struct GpuKvSequenceHandle {
     namespace: [u8; 32],
     host_blocks: Vec<u32>,
     device_table: DeviceBuffer,
+    /// Reusable host staging buffer (`max_blocks * 4` bytes) for zero-allocation in-place
+    /// `device_table` updates.
+    host_table_bytes: Vec<u8>,
+    /// High-water number of entries currently populated (non-null) in `device_table`, allowing
+    /// resets and short attaches to patch only `[0..dirty_end]` instead of the full `max_blocks`.
+    uploaded_len: usize,
     max_blocks: usize,
     token_len: usize,
     shared_prefix_blocks: usize,
@@ -787,15 +795,141 @@ impl GpuKvSequenceHandle {
         self.device_table.range(0, self.max_blocks * 4)
     }
 
-    fn upload_table(&self, stream: &DeviceStream) -> Result<(), EngError> {
-        let mut bytes = Vec::with_capacity(self.max_blocks * 4);
-        for &b in &self.host_blocks {
-            bytes.extend_from_slice(&b.to_le_bytes());
+    #[cfg(test)]
+    pub(crate) fn read_device_table_u32(
+        &self,
+        stream: &DeviceStream,
+    ) -> Result<Vec<u32>, EngError> {
+        let mut raw = vec![0u8; self.max_blocks * 4];
+        self.device_table.read_at(stream, 0, &mut raw)?;
+        Ok(raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect())
+    }
+
+    fn upload_table_full(&mut self, stream: &DeviceStream) -> Result<(), EngError> {
+        let active = self.host_blocks.len();
+        for (i, &b) in self.host_blocks.iter().enumerate() {
+            let off = i * 4;
+            self.host_table_bytes[off..off + 4].copy_from_slice(&b.to_le_bytes());
         }
-        for _ in self.host_blocks.len()..self.max_blocks {
-            bytes.extend_from_slice(&NULL_BLOCK.to_le_bytes());
+        for i in active..self.max_blocks {
+            let off = i * 4;
+            self.host_table_bytes[off..off + 4].copy_from_slice(&NULL_BLOCK.to_le_bytes());
         }
-        self.device_table.write_at_enqueue(stream, 0, &bytes)
+        self.device_table
+            .write_at_enqueue(stream, 0, &self.host_table_bytes)?;
+        self.uploaded_len = active;
+        Ok(())
+    }
+
+    /// Uploads only the dirty prefix `[0..max(host_blocks.len(), uploaded_len)]` into the fixed-VA
+    /// `device_table` without allocating a temporary host buffer.
+    fn upload_table(&mut self, stream: &DeviceStream) -> Result<(), EngError> {
+        let active = self.host_blocks.len();
+        let dirty_end = active.max(self.uploaded_len).min(self.max_blocks);
+        if dirty_end == 0 {
+            return Ok(());
+        }
+        for (i, &b) in self.host_blocks.iter().enumerate() {
+            let off = i * 4;
+            self.host_table_bytes[off..off + 4].copy_from_slice(&b.to_le_bytes());
+        }
+        for i in active..dirty_end {
+            let off = i * 4;
+            self.host_table_bytes[off..off + 4].copy_from_slice(&NULL_BLOCK.to_le_bytes());
+        }
+        self.device_table
+            .write_at_enqueue(stream, 0, &self.host_table_bytes[..dirty_end * 4])?;
+        self.uploaded_len = active;
+        Ok(())
+    }
+
+    /// Patches `[start_block..host_blocks.len()]` in-place in `device_table` and clears any stale
+    /// trailing `[host_blocks.len()..uploaded_len]` slots to `NULL_BLOCK` with zero heap
+    /// allocation, preserving the fixed CUDA Graph VA.
+    fn upload_dirty_suffix(
+        &mut self,
+        stream: &DeviceStream,
+        start_block: usize,
+    ) -> Result<usize, EngError> {
+        let active = self.host_blocks.len();
+        let dirty_end = active.max(self.uploaded_len).min(self.max_blocks);
+        let effective_start = if self.uploaded_len > active {
+            start_block.min(active)
+        } else {
+            start_block
+        };
+        if effective_start >= dirty_end {
+            return Ok(0);
+        }
+        for i in effective_start..active {
+            let off = i * 4;
+            self.host_table_bytes[off..off + 4].copy_from_slice(&self.host_blocks[i].to_le_bytes());
+        }
+        for i in active..dirty_end {
+            let off = i * 4;
+            self.host_table_bytes[off..off + 4].copy_from_slice(&NULL_BLOCK.to_le_bytes());
+        }
+        let byte_start = effective_start * 4;
+        let byte_end = dirty_end * 4;
+        self.device_table.write_at_enqueue(
+            stream,
+            byte_start,
+            &self.host_table_bytes[byte_start..byte_end],
+        )?;
+        self.uploaded_len = active;
+        Ok(dirty_end - effective_start)
+    }
+
+    /// Patches `[start_block..start_block + entries.len()]` in-place in `device_table` and clears
+    /// any stale trailing `[active_len..uploaded_len]` slots to `NULL_BLOCK` using the reusable
+    /// `host_table_bytes` buffer (zero heap allocation, fixed CUDA Graph VA).
+    fn upload_dirty_patch(
+        &mut self,
+        stream: &DeviceStream,
+        start_block: usize,
+        entries: &[u32],
+        active_len: usize,
+    ) -> Result<(), EngError> {
+        let end_entry = start_block.checked_add(entries.len()).ok_or_else(|| {
+            EngError::BadRequest("gpu_kv_pool: dirty block-table range overflows".into())
+        })?;
+        if end_entry > active_len || active_len > self.max_blocks {
+            return Err(EngError::BadRequest(format!(
+                "gpu_kv_pool: dirty block-table end {end_entry} / active {active_len} > max_blocks {}",
+                self.max_blocks
+            )));
+        }
+        let dirty_end = active_len.max(self.uploaded_len).min(self.max_blocks);
+        if entries.is_empty() && self.uploaded_len <= active_len {
+            return Ok(());
+        }
+        let upload_start = if entries.is_empty() {
+            active_len
+        } else {
+            start_block
+        };
+        for (i, &b) in entries.iter().enumerate() {
+            let off = (start_block + i) * 4;
+            self.host_table_bytes[off..off + 4].copy_from_slice(&b.to_le_bytes());
+        }
+        for i in active_len..dirty_end {
+            let off = i * 4;
+            self.host_table_bytes[off..off + 4].copy_from_slice(&NULL_BLOCK.to_le_bytes());
+        }
+        let byte_start = upload_start * 4;
+        let byte_end = dirty_end * 4;
+        self.device_table.write_at_enqueue(
+            stream,
+            byte_start,
+            &self.host_table_bytes[byte_start..byte_end],
+        )?;
+        self.uploaded_len = active_len;
+        Ok(())
     }
 }
 
@@ -2202,16 +2336,18 @@ impl GpuKvBlockPool {
             ));
         }
         let device_table = ctx.allocate(max_blocks * 4)?;
-        let handle = GpuKvSequenceHandle {
+        let mut handle = GpuKvSequenceHandle {
             namespace,
             host_blocks: Vec::new(),
             device_table,
+            host_table_bytes: vec![0u8; max_blocks * 4],
+            uploaded_len: 0,
             max_blocks,
             token_len: 0,
             shared_prefix_blocks: 0,
             reserved_private_blocks: 0,
         };
-        handle.upload_table(stream)?;
+        handle.upload_table_full(stream)?;
         Ok(handle)
     }
 
@@ -2393,6 +2529,9 @@ impl GpuKvBlockPool {
         }
         let total_fresh = extend_count + cow_targets.len();
         if total_fresh == 0 {
+            if seq.uploaded_len > old_len {
+                seq.upload_dirty_patch(stream, old_len, &[], old_len)?;
+            }
             if end_pos > seq.token_len {
                 seq.token_len = end_pos;
             }
@@ -2466,28 +2605,21 @@ impl GpuKvBlockPool {
             });
         }
 
-        // Upload table patches; roll back atomically if any H2D copy fails.
+        // Upload table patches using reusable host staging (zero per-step Vec alloc);
+        // roll back atomically if any H2D copy fails.
         let mut new_host = seq.host_blocks.clone();
         new_host.extend_from_slice(fresh_ext);
         for (&(b, _, _), &dst_phys) in cow_targets.iter().zip(fresh_cow.iter()) {
             new_host[b] = dst_phys;
         }
         let upload_res = if cow_targets.is_empty() {
-            // Fast path (normal append): patch only the newly appended suffix entries!
-            let mut patch = Vec::with_capacity(extend_count * 4);
-            for &b in fresh_ext {
-                patch.extend_from_slice(&b.to_le_bytes());
-            }
-            seq.device_table
-                .write_at_enqueue(stream, old_len * 4, &patch)
+            // Fast path (normal append): patch newly appended suffix entries and clear any stale tail.
+            seq.upload_dirty_patch(stream, old_len, fresh_ext, new_host.len())
         } else {
-            // CoW privatization: upload the compact modified span `[min_b..new_host.len()]`.
+            // CoW privatization: upload the compact modified span `[min_b..new_host.len()]` and
+            // clear any stale tail beyond `new_host.len()`.
             let min_b = cow_targets[0].0;
-            let mut patch = Vec::with_capacity((new_host.len() - min_b) * 4);
-            for &b in &new_host[min_b..] {
-                patch.extend_from_slice(&b.to_le_bytes());
-            }
-            seq.device_table.write_at_enqueue(stream, min_b * 4, &patch)
+            seq.upload_dirty_patch(stream, min_b, &new_host[min_b..], new_host.len())
         };
         if let Err(err) = upload_res {
             let _ = self.pool.release_all(&fresh_all);
@@ -2537,17 +2669,58 @@ impl GpuKvBlockPool {
                 seq.host_blocks.len()
             )));
         }
+        let active = &seq.host_blocks[..need_blocks];
+        for &p in active {
+            if (p as usize) >= self.shape.total_blocks {
+                return Err(EngError::BadRequest(format!(
+                    "gpu_kv_pool: snapshot block {p} out of range (total_blocks={})",
+                    self.shape.total_blocks
+                )));
+            }
+        }
+        let planes = slab.plane_buffers_with_kind();
+        let expected_bytes = planes
+            .iter()
+            .try_fold(0usize, |acc, &(_, _, unit)| {
+                fed.checked_mul(unit)
+                    .and_then(|v| v.checked_mul(self.shape.n_kv_head))
+                    .and_then(|v| acc.checked_add(v))
+            })
+            .ok_or_else(|| {
+                EngError::BadRequest("gpu_kv_pool: snapshot byte length overflows".into())
+            })?;
+        if out.len() < expected_bytes {
+            return Err(EngError::BadRequest(format!(
+                "gpu_kv_pool: snapshot output len {} < expected {expected_bytes}",
+                out.len()
+            )));
+        }
         let mut at = 0usize;
-        for (buf, is_scale, unit) in slab.plane_buffers_with_kind() {
+        for (buf, is_scale, unit) in planes {
             for kv_head in 0..self.shape.n_kv_head {
-                for (b, &phys) in seq.host_blocks.iter().take(need_blocks).enumerate() {
-                    let len = (fed - b * KV8_BT_BLOCK_TOKENS).min(KV8_BT_BLOCK_TOKENS);
-                    let bytes = len * unit;
-                    let src_off =
-                        self.shape
-                            .plane_block_byte_offset(is_scale, kv_head, phys as usize);
-                    buf.read_at(stream, src_off, &mut out[at..at + bytes])?;
-                    at += bytes;
+                let mut b = 0usize;
+                while b < need_blocks {
+                    let p0 = active[b] as usize;
+                    let src_off = self.shape.plane_block_byte_offset(is_scale, kv_head, p0);
+                    let mut run_bytes =
+                        (fed - b * KV8_BT_BLOCK_TOKENS).min(KV8_BT_BLOCK_TOKENS) * unit;
+                    let mut run_end = b + 1;
+                    // Coalesce consecutive physical blocks whose plane offsets form a single
+                    // contiguous VRAM span (e.g., HeadMajor sequential runs).
+                    while run_end < need_blocks {
+                        let pn = active[run_end] as usize;
+                        let next_off = self.shape.plane_block_byte_offset(is_scale, kv_head, pn);
+                        if src_off.checked_add(run_bytes) != Some(next_off) {
+                            break;
+                        }
+                        let blk_len =
+                            (fed - run_end * KV8_BT_BLOCK_TOKENS).min(KV8_BT_BLOCK_TOKENS);
+                        run_bytes += blk_len * unit;
+                        run_end += 1;
+                    }
+                    buf.read_at(stream, src_off, &mut out[at..at + run_bytes])?;
+                    at += run_bytes;
+                    b = run_end;
                 }
             }
         }
@@ -2586,25 +2759,58 @@ impl GpuKvBlockPool {
             )));
         }
         let skip_blocks = skip_tokens / KV8_BT_BLOCK_TOKENS;
+        let active = &seq.host_blocks[..need_blocks];
+        for &p in &active[skip_blocks..] {
+            if (p as usize) >= self.shape.total_blocks {
+                return Err(EngError::BadRequest(format!(
+                    "gpu_kv_pool: restore block {p} out of range (total_blocks={})",
+                    self.shape.total_blocks
+                )));
+            }
+        }
+        let planes = slab.plane_buffers_with_kind();
+        let expected_bytes = planes
+            .iter()
+            .try_fold(0usize, |acc, &(_, _, unit)| {
+                fed.checked_mul(unit)
+                    .and_then(|v| v.checked_mul(self.shape.n_kv_head))
+                    .and_then(|v| acc.checked_add(v))
+            })
+            .ok_or_else(|| {
+                EngError::BadRequest("gpu_kv_pool: restore snapshot byte length overflows".into())
+            })?;
+        if data.len() < expected_bytes {
+            return Err(EngError::BadRequest(format!(
+                "gpu_kv_pool: restore input len {} < expected {expected_bytes}",
+                data.len()
+            )));
+        }
         let mut at = 0usize;
-        for (buf, is_scale, unit) in slab.plane_buffers_with_kind() {
+        for (buf, is_scale, unit) in planes {
             let head_slice_bytes = fed * unit;
             for kv_head in 0..self.shape.n_kv_head {
                 let mut pos_at = at + skip_tokens * unit;
-                for (b, &phys) in seq
-                    .host_blocks
-                    .iter()
-                    .enumerate()
-                    .take(need_blocks)
-                    .skip(skip_blocks)
-                {
-                    let len = (fed - b * KV8_BT_BLOCK_TOKENS).min(KV8_BT_BLOCK_TOKENS);
-                    let bytes = len * unit;
-                    let dst_off =
-                        self.shape
-                            .plane_block_byte_offset(is_scale, kv_head, phys as usize);
-                    buf.write_at(stream, dst_off, &data[pos_at..pos_at + bytes])?;
-                    pos_at += bytes;
+                let mut b = skip_blocks;
+                while b < need_blocks {
+                    let p0 = active[b] as usize;
+                    let dst_off = self.shape.plane_block_byte_offset(is_scale, kv_head, p0);
+                    let mut run_bytes =
+                        (fed - b * KV8_BT_BLOCK_TOKENS).min(KV8_BT_BLOCK_TOKENS) * unit;
+                    let mut run_end = b + 1;
+                    while run_end < need_blocks {
+                        let pn = active[run_end] as usize;
+                        let next_off = self.shape.plane_block_byte_offset(is_scale, kv_head, pn);
+                        if dst_off.checked_add(run_bytes) != Some(next_off) {
+                            break;
+                        }
+                        let blk_len =
+                            (fed - run_end * KV8_BT_BLOCK_TOKENS).min(KV8_BT_BLOCK_TOKENS);
+                        run_bytes += blk_len * unit;
+                        run_end += 1;
+                    }
+                    buf.write_at(stream, dst_off, &data[pos_at..pos_at + run_bytes])?;
+                    pos_at += run_bytes;
+                    b = run_end;
                 }
                 at += head_slice_bytes;
             }
@@ -2715,16 +2921,18 @@ impl GpuKvBlockPool {
                 return Err(err);
             }
         };
-        let handle = GpuKvSequenceHandle {
+        let mut handle = GpuKvSequenceHandle {
             namespace,
             host_blocks,
             device_table,
+            host_table_bytes: vec![0u8; max_blocks * 4],
+            uploaded_len: 0,
             max_blocks,
             token_len: prefix_match.matched_tokens,
             shared_prefix_blocks: shared_count,
             reserved_private_blocks: 0,
         };
-        if let Err(err) = handle.upload_table(stream) {
+        if let Err(err) = handle.upload_table_full(stream) {
             let _ = self.pool.release_all(&handle.host_blocks);
             return Err(err);
         }
@@ -2753,19 +2961,12 @@ impl GpuKvBlockPool {
         let add = need_blocks - seq.host_blocks.len();
         let fresh = self.allocate_blocks(add)?;
         let start_idx = seq.host_blocks.len();
-        seq.host_blocks.extend_from_slice(&fresh);
-        let mut patch = Vec::with_capacity(add * 4);
-        for &b in &fresh {
-            patch.extend_from_slice(&b.to_le_bytes());
-        }
-        if let Err(err) = seq
-            .device_table
-            .write_at_enqueue(stream, start_idx * 4, &patch)
-        {
-            seq.host_blocks.truncate(start_idx);
+        let new_len = start_idx + fresh.len();
+        if let Err(err) = seq.upload_dirty_patch(stream, start_idx, &fresh, new_len) {
             let _ = self.pool.release_all(&fresh);
             return Err(err);
         }
+        seq.host_blocks.extend_from_slice(&fresh);
         Ok(())
     }
 
@@ -2854,16 +3055,18 @@ impl GpuKvBlockPool {
                 return Err(err);
             }
         };
-        let child = GpuKvSequenceHandle {
+        let mut child = GpuKvSequenceHandle {
             namespace: parent.namespace,
             host_blocks: fork.child_blocks,
             device_table,
+            host_table_bytes: vec![0u8; max_blocks * 4],
+            uploaded_len: 0,
             max_blocks,
             token_len: parent.token_len,
             shared_prefix_blocks: fork.shared_full_blocks,
             reserved_private_blocks: 0,
         };
-        if let Err(err) = child.upload_table(stream) {
+        if let Err(err) = child.upload_table_full(stream) {
             let _ = self.pool.release_all(&child.host_blocks);
             if let Some(tok) = fork.deferred_unpin {
                 let _ = self.pool.complete_deferred_unpin(tok);
@@ -2911,5 +3114,398 @@ impl GpuKvBlockPool {
             .reserved_private_blocks
             .saturating_sub(seq.reserved_private_blocks);
         self.pool.release_all(&seq.host_blocks)
+    }
+
+    /// Batches dirty block-table range updates across multiple active sequences on `stream` without
+    /// per-sequence heap allocation, preserving every sequence's fixed CUDA Graph `device_table` VA.
+    pub(crate) fn upload_dirty_tables_batched(
+        stream: &DeviceStream,
+        updates: &mut [(&mut GpuKvSequenceHandle, usize)],
+    ) -> Result<usize, EngError> {
+        let mut entries_uploaded = 0usize;
+        for (seq, start_block) in updates.iter_mut() {
+            let count = seq.upload_dirty_suffix(stream, *start_block)?;
+            entries_uploaded = entries_uploaded.saturating_add(count);
+        }
+        Ok(entries_uploaded)
+    }
+}
+
+/// Handle returned by [`ActiveHostKvStagePool::stage_wave_async`] identifying one staged cold-KV
+/// transfer wave pinned in fixed-address VRAM staging blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ActiveKvWaveHandle {
+    pub(crate) slot_idx: usize,
+    pub(crate) valid_blocks: usize,
+    pub(crate) valid_tokens: usize,
+}
+
+struct ActiveKvStageSlot {
+    phys_blocks: Vec<u32>,
+    device_table: DeviceBuffer,
+    host_table_bytes: Vec<u8>,
+    h2d_done: DeviceEvent,
+    compute_done: DeviceEvent,
+    h2d_recorded: bool,
+    in_flight_compute: bool,
+    valid_blocks: usize,
+    valid_tokens: usize,
+}
+
+/// Graph-compatible double-buffered active host-backed KV staging controller built directly atop
+/// [`GpuKvBlockPool`] physical blocks and [`PingPongStaging`].
+///
+/// Reserves a bounded `2 * wave_blocks` window of physical blocks inside the authoritative
+/// [`GpuKvBlockPool`] (zero competing allocators or cache managers) and exposes fixed-address
+/// per-wave `device_table` buffers so CUDA Graphs can replay across cold host-backed KV waves
+/// while overlapping `copy_stream` coalesced H2D staging with `compute_stream` attention via
+/// hardware [`DeviceEvent`] fences.
+pub(crate) struct ActiveHostKvStagePool {
+    wave_blocks: usize,
+    slots: [ActiveKvStageSlot; 2],
+    next_stage: usize,
+    waves_staged: u64,
+    bytes_staged: u64,
+}
+
+impl ActiveHostKvStagePool {
+    /// Reserves `2 * wave_blocks` staging blocks from `pool` and allocates fixed-address wave
+    /// block-table buffers (`u32[wave_blocks]` each) plus stream-handoff [`DeviceEvent`]s.
+    pub(crate) fn open(
+        ctx: &CudaContext,
+        copy_stream: &DeviceStream,
+        pool: &mut GpuKvBlockPool,
+        wave_blocks: usize,
+    ) -> Result<Self, EngError> {
+        if wave_blocks == 0 {
+            return Err(EngError::BadRequest(
+                "active_host_kv_stage: wave_blocks must be >= 1".into(),
+            ));
+        }
+        let total_needed = wave_blocks.checked_mul(2).ok_or_else(|| {
+            EngError::BadRequest("active_host_kv_stage: wave_blocks * 2 overflows".into())
+        })?;
+        let reserved = pool.allocate_blocks(total_needed)?;
+        let (b0, b1) = reserved.split_at(wave_blocks);
+
+        let make_slot = |phys: &[u32]| -> Result<ActiveKvStageSlot, EngError> {
+            let table_bytes = wave_blocks.checked_mul(4).ok_or_else(|| {
+                EngError::BadRequest("active_host_kv_stage: table byte length overflows".into())
+            })?;
+            let device_table = ctx.allocate(table_bytes)?;
+            let mut host_table_bytes = vec![0u8; table_bytes];
+            for i in 0..wave_blocks {
+                let off = i * 4;
+                host_table_bytes[off..off + 4].copy_from_slice(&NULL_BLOCK.to_le_bytes());
+            }
+            device_table.write_at_enqueue(copy_stream, 0, &host_table_bytes)?;
+            Ok(ActiveKvStageSlot {
+                phys_blocks: phys.to_vec(),
+                device_table,
+                host_table_bytes,
+                h2d_done: ctx.event()?,
+                compute_done: ctx.event()?,
+                h2d_recorded: false,
+                in_flight_compute: false,
+                valid_blocks: 0,
+                valid_tokens: 0,
+            })
+        };
+
+        let slot0 = match make_slot(b0) {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = pool.pool.release_all(&reserved);
+                return Err(err);
+            }
+        };
+        let slot1 = match make_slot(b1) {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = pool.pool.release_all(&reserved);
+                return Err(err);
+            }
+        };
+
+        Ok(Self {
+            wave_blocks,
+            slots: [slot0, slot1],
+            next_stage: 0,
+            waves_staged: 0,
+            bytes_staged: 0,
+        })
+    }
+
+    pub(crate) fn waves_staged(&self) -> u64 {
+        self.waves_staged
+    }
+
+    pub(crate) fn bytes_staged(&self) -> u64 {
+        self.bytes_staged
+    }
+
+    /// Returns the fixed device-table range for `slot_idx` (`0` or `1`) for CUDA Graph capture.
+    pub(crate) fn fixed_device_table_range(
+        &self,
+        slot_idx: usize,
+    ) -> Result<DeviceRange<'_>, EngError> {
+        let slot = self.slots.get(slot_idx).ok_or_else(|| {
+            EngError::BadRequest(format!("active_host_kv_stage: invalid slot {slot_idx}"))
+        })?;
+        slot.device_table.range(0, self.wave_blocks * 4)
+    }
+
+    /// Stages one cold-KV wave (`<= wave_blocks` full 128-token blocks per layer, packed in the
+    /// canonical `[k_codes, k_scales, v_codes, v_scales]` head-major per-block payload layout used
+    /// by `SessionParkStore`) onto `copy_stream` using `staging` (`PingPongStaging`).
+    ///
+    /// Waits on the GPU-side `compute_done` fence before overwriting a previously consumed buffer
+    /// (zero host stall) and updates the buffer's fixed-VA `device_table` in place.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage_wave_async(
+        &mut self,
+        ctx: &CudaContext,
+        copy_stream: &DeviceStream,
+        pool: &GpuKvBlockPool,
+        staging: &mut PingPongStaging,
+        layer_payloads: &[&[&[u8]]],
+        valid_tokens: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Option<ActiveKvWaveHandle>, EngError> {
+        if layer_payloads.len() != pool.num_layers() {
+            return Err(EngError::BadRequest(format!(
+                "active_host_kv_stage: layer count {} != pool layers {}",
+                layer_payloads.len(),
+                pool.num_layers()
+            )));
+        }
+        let n_blocks = layer_payloads.first().map_or(0, |l| l.len());
+        if n_blocks == 0 || n_blocks > self.wave_blocks {
+            return Err(EngError::BadRequest(format!(
+                "active_host_kv_stage: n_blocks {n_blocks} out of 1..={}",
+                self.wave_blocks
+            )));
+        }
+        let max_tokens = n_blocks.checked_mul(KV8_BT_BLOCK_TOKENS).ok_or_else(|| {
+            EngError::BadRequest("active_host_kv_stage: valid_tokens capacity overflows".into())
+        })?;
+        if valid_tokens == 0 || valid_tokens > max_tokens {
+            return Err(EngError::BadRequest(format!(
+                "active_host_kv_stage: valid_tokens {valid_tokens} out of 1..={max_tokens}"
+            )));
+        }
+        let shape = pool.shape();
+        let code_slice_bytes =
+            KV8_BT_BLOCK_TOKENS
+                .checked_mul(shape.head_dim)
+                .ok_or_else(|| {
+                    EngError::BadRequest("active_host_kv_stage: code slice overflows".into())
+                })?;
+        let scale_slice_bytes = KV8_BT_BLOCK_TOKENS
+            .checked_mul(shape.head_dim / 32)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| {
+                EngError::BadRequest("active_host_kv_stage: scale slice overflows".into())
+            })?;
+        let expected_block_bytes = (code_slice_bytes + scale_slice_bytes)
+            .checked_mul(2)
+            .and_then(|n| n.checked_mul(shape.n_kv_head))
+            .ok_or_else(|| {
+                EngError::BadRequest("active_host_kv_stage: block bytes overflow".into())
+            })?;
+        for (l_idx, blocks) in layer_payloads.iter().enumerate() {
+            if blocks.len() != n_blocks {
+                return Err(EngError::BadRequest(format!(
+                    "active_host_kv_stage: layer {l_idx} block count {} != {n_blocks}",
+                    blocks.len()
+                )));
+            }
+            for (b_idx, payload) in blocks.iter().enumerate() {
+                if payload.len() != expected_block_bytes {
+                    return Err(EngError::BadRequest(format!(
+                        "active_host_kv_stage: layer {l_idx} block {b_idx} len {} != {expected_block_bytes}",
+                        payload.len()
+                    )));
+                }
+            }
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+
+        let slot_idx = self.next_stage;
+        let slot = &mut self.slots[slot_idx];
+        for &p in &slot.phys_blocks[..n_blocks] {
+            if (p as usize) >= shape.total_blocks {
+                return Err(EngError::BadRequest(format!(
+                    "active_host_kv_stage: staging block {p} out of range (total_blocks={})",
+                    shape.total_blocks
+                )));
+            }
+        }
+        if slot.in_flight_compute {
+            copy_stream.wait(&slot.compute_done)?;
+            slot.in_flight_compute = false;
+        }
+        // Invalidate previous wave state BEFORE writing into `slot.phys_blocks`, so any mid-wave
+        // cancellation or DMA error cannot leave a partially overwritten slot marked ready.
+        slot.h2d_recorded = false;
+        slot.valid_blocks = 0;
+        slot.valid_tokens = 0;
+
+        let active_phys = &slot.phys_blocks[..n_blocks];
+        let plane_spec = [
+            (0usize, false, code_slice_bytes),
+            (1usize, true, scale_slice_bytes),
+            (2usize, false, code_slice_bytes),
+            (3usize, true, scale_slice_bytes),
+        ];
+        let mut slices: Vec<&[u8]> = Vec::with_capacity(n_blocks);
+        let mut staged_bytes = 0u64;
+        for (layer_idx, blocks) in layer_payloads.iter().enumerate() {
+            if cancel.load(Ordering::SeqCst) {
+                let _ = staging.drain_all(copy_stream);
+                return Ok(None);
+            }
+            let planes = pool.layer_plane_buffers(layer_idx)?;
+            let mut slice_off = 0usize;
+            for (plane_idx, is_scale, slen) in plane_spec {
+                let buf = planes[plane_idx];
+                for kv_head in 0..shape.n_kv_head {
+                    let mut pos = 0usize;
+                    while pos < n_blocks {
+                        let p0 = active_phys[pos] as usize;
+                        let off0 = shape.plane_block_byte_offset(is_scale, kv_head, p0);
+                        let mut run_end = pos + 1;
+                        while run_end < n_blocks {
+                            let pn = active_phys[run_end] as usize;
+                            let run_span = (run_end - pos).checked_mul(slen);
+                            let expect = run_span.and_then(|s| off0.checked_add(s));
+                            let actual = shape.plane_block_byte_offset(is_scale, kv_head, pn);
+                            if expect != Some(actual) {
+                                break;
+                            }
+                            run_end += 1;
+                        }
+                        slices.clear();
+                        slices.extend(
+                            blocks[pos..run_end]
+                                .iter()
+                                .map(|blk| &blk[slice_off..slice_off + slen]),
+                        );
+                        if let Err(err) = staging.write_contiguous_blocks_async(
+                            ctx,
+                            copy_stream,
+                            buf,
+                            off0,
+                            slen,
+                            &slices,
+                        ) {
+                            let _ = staging.drain_all(copy_stream);
+                            return Err(err);
+                        }
+                        let run_bytes = (run_end - pos).checked_mul(slen).ok_or_else(|| {
+                            EngError::BadRequest("active_host_kv_stage: run bytes overflow".into())
+                        })?;
+                        staged_bytes = staged_bytes.saturating_add(run_bytes as u64);
+                        pos = run_end;
+                    }
+                    slice_off += slen;
+                }
+            }
+        }
+
+        for (i, &phys) in active_phys.iter().enumerate() {
+            let off = i * 4;
+            slot.host_table_bytes[off..off + 4].copy_from_slice(&phys.to_le_bytes());
+        }
+        for i in n_blocks..self.wave_blocks {
+            let off = i * 4;
+            slot.host_table_bytes[off..off + 4].copy_from_slice(&NULL_BLOCK.to_le_bytes());
+        }
+        if let Err(err) = slot
+            .device_table
+            .write_at_enqueue(copy_stream, 0, &slot.host_table_bytes)
+        {
+            let _ = staging.drain_all(copy_stream);
+            return Err(err);
+        }
+        if let Err(err) = copy_stream.record(&slot.h2d_done) {
+            let _ = staging.drain_all(copy_stream);
+            return Err(err);
+        }
+        slot.h2d_recorded = true;
+        slot.valid_blocks = n_blocks;
+        slot.valid_tokens = valid_tokens;
+        self.next_stage = 1 - slot_idx;
+        self.waves_staged = self.waves_staged.saturating_add(1);
+        self.bytes_staged = self.bytes_staged.saturating_add(staged_bytes);
+        Ok(Some(ActiveKvWaveHandle {
+            slot_idx,
+            valid_blocks: n_blocks,
+            valid_tokens,
+        }))
+    }
+
+    /// Orders `compute_stream` behind `wave`'s coalesced H2D staging completion and returns the
+    /// wave's fixed-address `device_table` range for attention / CUDA Graph replay.
+    pub(crate) fn begin_wave_compute(
+        &self,
+        compute_stream: &DeviceStream,
+        wave: ActiveKvWaveHandle,
+    ) -> Result<DeviceRange<'_>, EngError> {
+        let slot = self.slots.get(wave.slot_idx).ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "active_host_kv_stage: invalid slot {}",
+                wave.slot_idx
+            ))
+        })?;
+        if !slot.h2d_recorded
+            || slot.valid_blocks != wave.valid_blocks
+            || slot.valid_tokens != wave.valid_tokens
+        {
+            return Err(EngError::BadRequest(
+                "active_host_kv_stage: begin_wave_compute on unstaged or invalidated wave".into(),
+            ));
+        }
+        compute_stream.wait(&slot.h2d_done)?;
+        slot.device_table.range(0, self.wave_blocks * 4)
+    }
+
+    /// Records a hardware reader fence on `compute_stream` so the next `stage_wave_async` reusing
+    /// `wave.slot_idx` cannot overwrite staging blocks while attention is still reading them.
+    pub(crate) fn end_wave_compute(
+        &mut self,
+        compute_stream: &DeviceStream,
+        wave: ActiveKvWaveHandle,
+    ) -> Result<(), EngError> {
+        let slot = self.slots.get_mut(wave.slot_idx).ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "active_host_kv_stage: invalid slot {}",
+                wave.slot_idx
+            ))
+        })?;
+        compute_stream.record(&slot.compute_done)?;
+        slot.in_flight_compute = true;
+        Ok(())
+    }
+
+    /// Synchronizes any in-flight copy/compute fences and returns all reserved staging blocks back
+    /// to `pool` with exact physical block conservation.
+    pub(crate) fn release_into(
+        self,
+        pool: &mut GpuKvBlockPool,
+        copy_stream: &DeviceStream,
+        compute_stream: &DeviceStream,
+    ) -> Result<(), EngError> {
+        let copy_res = copy_stream.synchronize();
+        let compute_res = compute_stream.synchronize();
+        copy_res?;
+        compute_res?;
+        let mut all_blocks = Vec::with_capacity(self.wave_blocks * 2);
+        for slot in self.slots {
+            all_blocks.extend_from_slice(&slot.phys_blocks);
+        }
+        pool.pool.release_all(&all_blocks)
     }
 }

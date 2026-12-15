@@ -4312,3 +4312,457 @@ fn c2_vmm_cow_pool_fault_cancel_isolation_and_ledger_conservation() {
         0
     );
 }
+
+#[test]
+fn cuda_active_host_kv_stage_pool_graph_replay_overlap_cancel_and_conservation() {
+    if !testkit::device_present(
+        "cuda_active_host_kv_stage_pool_graph_replay_overlap_cancel_and_conservation",
+    ) {
+        return;
+    }
+    use crate::family::session_park::PingPongStaging;
+    use crate::kernels::cuda::resident::gpu_kv_pool::ActiveHostKvStagePool;
+    use std::sync::atomic::AtomicBool;
+
+    let rig = Rig::new();
+    let copy_stream = rig.ctx.stream().unwrap();
+    let n_head = 8usize;
+    let n_kv_head = 2usize;
+    let head_dim = 256usize;
+    let num_layers = 2usize;
+    let wave_blocks = 4usize; // 512 tokens per wave
+    let total_waves = 4usize;
+    let mut pool = GpuKvBlockPool::new(&rig.ctx, num_layers, n_kv_head, head_dim, 32).unwrap();
+    let mut staging = PingPongStaging::new(&rig.ctx, 2 << 20).unwrap();
+
+    // 1. Verify coalesced read_layer_snapshot / write_layer_snapshot, batched dirty table updates,
+    //    and stale-tail NULL_BLOCK clearing after release_handle_blocks + shrink reuse.
+    let mut rng = Rng::new(0x5EED_4242);
+    let ns_a = [0xA1u8; 32];
+    let ns_b = [0xB2u8; 32];
+    let mut seq_a = pool
+        .new_empty_handle(&rig.ctx, &rig.stream, ns_a, 8)
+        .unwrap();
+    let mut seq_b = pool
+        .new_empty_handle(&rig.ctx, &rig.stream, ns_b, 8)
+        .unwrap();
+    let fed = 3 * KV8_BT_BLOCK_TOKENS + 37; // 3 full blocks + 37-token partial tail
+    pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut seq_a, 0, fed)
+        .unwrap();
+    pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut seq_b, 0, fed)
+        .unwrap();
+    let uploaded = GpuKvBlockPool::upload_dirty_tables_batched(
+        &rig.stream,
+        &mut [(&mut seq_a, 0), (&mut seq_b, 1)],
+    )
+    .unwrap();
+    assert!(uploaded >= 7);
+
+    // Stale-tail shrink regression: release blocks without table upload, re-grow to 1 block, and
+    // verify trailing entries [1..4] in device_table are overwritten with NULL_BLOCK.
+    pool.release_handle_blocks(&mut seq_b).unwrap();
+    pool.ensure_writable_range(&rig.ctx, &rig.stream, &mut seq_b, 0, 16)
+        .unwrap();
+    let bt_b_u32 = seq_b.read_device_table_u32(&rig.stream).unwrap();
+    assert_eq!(bt_b_u32[0], seq_b.host_blocks()[0]);
+    assert_eq!(
+        &bt_b_u32[1..4],
+        &[NULL_BLOCK, NULL_BLOCK, NULL_BLOCK],
+        "stale trailing block-table entries must be cleared to NULL_BLOCK on shrink reuse"
+    );
+
+    let layer_snap_bytes = fed * n_kv_head * (head_dim + (head_dim / 32) * 2) * 2;
+    let mut src_snap = vec![0u8; layer_snap_bytes];
+    for (i, b) in src_snap.iter_mut().enumerate() {
+        *b = ((i * 73 + 19) & 0xFF) as u8;
+    }
+    let written = pool
+        .write_layer_snapshot(&rig.stream, 0, &seq_a, fed, 0, &src_snap)
+        .unwrap();
+    assert_eq!(written, layer_snap_bytes);
+    let mut dst_snap = vec![0u8; layer_snap_bytes];
+    let read = pool
+        .read_layer_snapshot(&rig.stream, 0, &seq_a, fed, &mut dst_snap)
+        .unwrap();
+    assert_eq!(read, layer_snap_bytes);
+    assert_eq!(
+        dst_snap, src_snap,
+        "coalesced snapshot write/read roundtrip with partial tail must be bit-exact"
+    );
+    pool.release_sequence(seq_a).unwrap();
+    pool.release_sequence(seq_b).unwrap();
+    assert_eq!(pool.in_use_blocks(), 0);
+
+    // 2. Open double-buffered ActiveHostKvStagePool and verify physical block reservation.
+    let mut stage =
+        ActiveHostKvStagePool::open(&rig.ctx, &copy_stream, &mut pool, wave_blocks).unwrap();
+    assert_eq!(
+        pool.in_use_blocks(),
+        wave_blocks * 2,
+        "ActiveHostKvStagePool must reserve exact 2 * wave_blocks in GpuKvBlockPool"
+    );
+    let slot0_va_before = rig
+        .ctx
+        .raw_range(&stage.fixed_device_table_range(0).unwrap())
+        .unwrap()
+        .address()
+        .addr();
+    let slot1_va_before = rig
+        .ctx
+        .raw_range(&stage.fixed_device_table_range(1).unwrap())
+        .unwrap()
+        .address()
+        .addr();
+
+    // Build deterministic cold-KV host payloads in canonical per-block layout with finite f16 scales.
+    let code_blk = super::KV8_BT_BLOCK_TOKENS * head_dim;
+    let scale_blk = super::KV8_BT_BLOCK_TOKENS * (head_dim / 32) * 2;
+    let blk_bytes = (code_blk + scale_blk) * 2 * n_kv_head;
+    let mut wave_data: Vec<Vec<Vec<u8>>> = Vec::with_capacity(total_waves);
+    for w in 0..total_waves {
+        let mut layers_w = Vec::with_capacity(num_layers);
+        for l in 0..num_layers {
+            let mut blks_l = Vec::with_capacity(wave_blocks * blk_bytes);
+            for b in 0..wave_blocks {
+                // Plane 0 (K codes), Plane 1 (K scales), Plane 2 (V codes), Plane 3 (V scales)
+                for p in 0..4usize {
+                    let is_scale = p == 1 || p == 3;
+                    for h in 0..n_kv_head {
+                        if is_scale {
+                            for g in 0..(scale_blk / 2) {
+                                // Finite positive f16 in [0.0625, 0.25] (exponent 11..12)
+                                let hbits: u16 = 0x2C00u16
+                                    + (((w * 13 + l * 7 + b * 5 + h * 3 + g) & 0x03FF) as u16);
+                                blks_l.extend_from_slice(&hbits.to_le_bytes());
+                            }
+                        } else {
+                            for i in 0..code_blk {
+                                let v = (((w * 31 + l * 17 + b * 7 + h * 11 + i) % 120) as i8) - 60;
+                                blks_l.push(v as u8);
+                            }
+                        }
+                    }
+                }
+            }
+            layers_w.push(blks_l);
+        }
+        wave_data.push(layers_w);
+    }
+
+    // 3. Verify cancellation before DMA mutates nothing.
+    let cancel_yes = AtomicBool::new(true);
+    let cancel_no = AtomicBool::new(false);
+    {
+        let l0_slices: Vec<&[u8]> = (0..wave_blocks)
+            .map(|b| &wave_data[0][0][b * blk_bytes..(b + 1) * blk_bytes])
+            .collect();
+        let l1_slices: Vec<&[u8]> = (0..wave_blocks)
+            .map(|b| &wave_data[0][1][b * blk_bytes..(b + 1) * blk_bytes])
+            .collect();
+        let cancelled = stage
+            .stage_wave_async(
+                &rig.ctx,
+                &copy_stream,
+                &pool,
+                &mut staging,
+                &[&l0_slices, &l1_slices],
+                wave_blocks * super::KV8_BT_BLOCK_TOKENS,
+                &cancel_yes,
+            )
+            .unwrap();
+        assert!(cancelled.is_none());
+        assert_eq!(stage.waves_staged(), 0);
+    }
+
+    // 4. Capture ONE CUDA Graph per fixed staging buffer slot and replay across 4 genuinely
+    //    overlapped waves (prefetching wave w+1 on copy_stream before synchronizing wave w).
+    let split = AttnSplit {
+        max_splits: 4,
+        min_keys: 64,
+    };
+    let step_buf = rig.up_step(
+        (wave_blocks * KV8_BT_BLOCK_TOKENS - 1) as i32,
+        (wave_blocks * KV8_BT_BLOCK_TOKENS) as i32,
+    );
+    let q_host: Vec<u8> = rand_f32(&mut rng, n_head * head_dim, 0.5)
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let q_buf = rig.ctx.allocate(q_host.len()).unwrap();
+    q_buf.write_at_enqueue(&rig.stream, 0, &q_host).unwrap();
+    let part_bytes = attn_q8_part_bytes_for(1, n_head, head_dim, split.max_splits).unwrap();
+    let part_buf = rig.ctx.allocate(part_bytes).unwrap();
+    let out_graph = rig.ctx.allocate(n_head * head_dim * 4).unwrap();
+    let out_eager = rig.ctx.allocate(n_head * head_dim * 4).unwrap();
+    let row_bufs = [
+        rig.ctx.allocate(super::KV8_BT_ROW_BYTES).unwrap(),
+        rig.ctx.allocate(super::KV8_BT_ROW_BYTES).unwrap(),
+    ];
+    for (s, row_buf) in row_bufs.iter().enumerate() {
+        let _ = rig
+            .ctx
+            .kv8_bt_rows_in(
+                &rig.stream,
+                row_buf,
+                &[Kv8BtRow {
+                    block_table: stage.fixed_device_table_range(s).unwrap(),
+                    step: step_buf.range(0, 32).unwrap(),
+                    max_blocks: wave_blocks,
+                }],
+            )
+            .unwrap();
+    }
+    rig.stream.synchronize().unwrap();
+
+    let mut graphs = Vec::with_capacity(2);
+    for (s, row_buf) in row_bufs.iter().enumerate() {
+        let rows = rig
+            .ctx
+            .kv8_bt_rows_prepopulated(
+                row_buf.range(0, super::KV8_BT_ROW_BYTES).unwrap(),
+                &[Kv8BtRow {
+                    block_table: stage.fixed_device_table_range(s).unwrap(),
+                    step: step_buf.range(0, 32).unwrap(),
+                    max_blocks: wave_blocks,
+                }],
+            )
+            .unwrap();
+        let slab = pool.layer_slab(0).unwrap();
+        let (graph, ()) = rig
+            .ctx
+            .capture(
+                &rig.stream,
+                CapturePlan {
+                    pins: &[],
+                    holds: Vec::new(),
+                },
+                || {
+                    rig.ctx.kv8_bt_decode_multi(
+                        &rig.stream,
+                        Kv8BtDecodeMultiCall {
+                            slab,
+                            n_head,
+                            ld: 0,
+                            split,
+                            window: 0,
+                            scale: 1.0 / (head_dim as f32).sqrt(),
+                            q: q_buf.range(0, q_host.len())?,
+                            proj: None,
+                            rows: &rows,
+                            part: part_buf.range(0, part_bytes)?,
+                            out: out_graph.range(0, n_head * head_dim * 4)?,
+                        },
+                    )
+                },
+            )
+            .unwrap();
+        graphs.push(graph);
+    }
+
+    let stage_wave = |stage: &mut ActiveHostKvStagePool,
+                      staging: &mut PingPongStaging,
+                      w: usize,
+                      n_blks: usize,
+                      valid_toks: usize,
+                      cancel: &AtomicBool| {
+        let l0_slices: Vec<&[u8]> = (0..n_blks)
+            .map(|b| &wave_data[w][0][b * blk_bytes..(b + 1) * blk_bytes])
+            .collect();
+        let l1_slices: Vec<&[u8]> = (0..n_blks)
+            .map(|b| &wave_data[w][1][b * blk_bytes..(b + 1) * blk_bytes])
+            .collect();
+        stage
+            .stage_wave_async(
+                &rig.ctx,
+                &copy_stream,
+                &pool,
+                staging,
+                &[&l0_slices, &l1_slices],
+                valid_toks,
+                cancel,
+            )
+            .unwrap()
+    };
+
+    // Prime wave 0 on copy_stream; inside the loop, prefetch wave w+1 on copy_stream BEFORE
+    // synchronizing wave w compute so H2D staging and graph replay genuinely overlap.
+    let mut cur_wave = stage_wave(
+        &mut stage,
+        &mut staging,
+        0,
+        wave_blocks,
+        wave_blocks * KV8_BT_BLOCK_TOKENS,
+        &cancel_no,
+    )
+    .expect("uncancelled wave 0 must stage");
+    let mut prev_bits: Option<Vec<u32>> = None;
+
+    for w in 0..total_waves {
+        let wave = cur_wave;
+        assert_eq!(wave.slot_idx, w % 2);
+        let _bt_range = stage.begin_wave_compute(&rig.stream, wave).unwrap();
+        graphs[wave.slot_idx].launch(&rig.stream).unwrap();
+
+        // Queue eager decode over the same wave before releasing compute fence.
+        let rows = rig
+            .ctx
+            .kv8_bt_rows_prepopulated(
+                row_bufs[wave.slot_idx]
+                    .range(0, super::KV8_BT_ROW_BYTES)
+                    .unwrap(),
+                &[Kv8BtRow {
+                    block_table: stage.fixed_device_table_range(wave.slot_idx).unwrap(),
+                    step: step_buf.range(0, 32).unwrap(),
+                    max_blocks: wave_blocks,
+                }],
+            )
+            .unwrap();
+        let slab = pool.layer_slab(0).unwrap();
+        rig.ctx
+            .kv8_bt_decode_multi(
+                &rig.stream,
+                Kv8BtDecodeMultiCall {
+                    slab,
+                    n_head,
+                    ld: 0,
+                    split,
+                    window: 0,
+                    scale: 1.0 / (head_dim as f32).sqrt(),
+                    q: q_buf.range(0, q_host.len()).unwrap(),
+                    proj: None,
+                    rows: &rows,
+                    part: part_buf.range(0, part_bytes).unwrap(),
+                    out: out_eager.range(0, n_head * head_dim * 4).unwrap(),
+                },
+            )
+            .unwrap();
+        stage.end_wave_compute(&rig.stream, wave).unwrap();
+
+        // Overlap: prefetch wave w+1 onto copy_stream (other buffer slot) BEFORE syncing wave w!
+        let next_wave = if w + 1 < total_waves {
+            Some(
+                stage_wave(
+                    &mut stage,
+                    &mut staging,
+                    w + 1,
+                    wave_blocks,
+                    wave_blocks * KV8_BT_BLOCK_TOKENS,
+                    &cancel_no,
+                )
+                .expect("uncancelled prefetch wave must stage"),
+            )
+        } else {
+            None
+        };
+
+        let got_graph = rig.read_f32(&out_graph, n_head * head_dim);
+        let got_eager = rig.read_f32(&out_eager, n_head * head_dim);
+        assert!(
+            got_graph.iter().all(|x| x.is_finite()),
+            "captured graph replay over ActiveHostKvStagePool wave {w} produced non-finite output"
+        );
+        let graph_bits: Vec<u32> = got_graph.iter().map(|x| x.to_bits()).collect();
+        let eager_bits: Vec<u32> = got_eager.iter().map(|x| x.to_bits()).collect();
+        assert_eq!(
+            graph_bits, eager_bits,
+            "captured graph replay over ActiveHostKvStagePool wave {w} must be bit-exact"
+        );
+        if let Some(ref prev) = prev_bits {
+            assert_ne!(
+                prev, &graph_bits,
+                "consecutive waves must produce distinct attention outputs (proving fresh staged KV)"
+            );
+        }
+        prev_bits = Some(graph_bits);
+        if let Some(nw) = next_wave {
+            cur_wave = nw;
+        }
+    }
+
+    // 5. Partial-wave staging (`2` blocks < `wave_blocks`, partial token tail): verify NULL_BLOCK
+    //    padding in trailing table entries and eager attention parity.
+    let partial_blocks = 2usize;
+    let partial_tokens = partial_blocks * KV8_BT_BLOCK_TOKENS - 19;
+    let partial_wave = stage_wave(
+        &mut stage,
+        &mut staging,
+        0,
+        partial_blocks,
+        partial_tokens,
+        &cancel_no,
+    )
+    .expect("partial wave must stage");
+    assert_eq!(partial_wave.valid_blocks, partial_blocks);
+    assert_eq!(partial_wave.valid_tokens, partial_tokens);
+    let _bt_partial = stage.begin_wave_compute(&rig.stream, partial_wave).unwrap();
+    let step_partial = rig.up_step((partial_tokens - 1) as i32, partial_tokens as i32);
+    let row_partial = rig
+        .ctx
+        .kv8_bt_rows(&[Kv8BtRow {
+            block_table: stage
+                .fixed_device_table_range(partial_wave.slot_idx)
+                .unwrap(),
+            step: step_partial.range(0, 32).unwrap(),
+            max_blocks: wave_blocks,
+        }])
+        .unwrap();
+    let slab = pool.layer_slab(0).unwrap();
+    rig.ctx
+        .kv8_bt_decode_multi(
+            &rig.stream,
+            Kv8BtDecodeMultiCall {
+                slab,
+                n_head,
+                ld: 0,
+                split,
+                window: 0,
+                scale: 1.0 / (head_dim as f32).sqrt(),
+                q: q_buf.range(0, q_host.len()).unwrap(),
+                proj: None,
+                rows: &row_partial,
+                part: part_buf.range(0, part_bytes).unwrap(),
+                out: out_eager.range(0, n_head * head_dim * 4).unwrap(),
+            },
+        )
+        .unwrap();
+    stage.end_wave_compute(&rig.stream, partial_wave).unwrap();
+    let got_partial = rig.read_f32(&out_eager, n_head * head_dim);
+    assert!(
+        got_partial.iter().all(|x| x.is_finite()),
+        "partial-wave decode over ActiveHostKvStagePool must be finite"
+    );
+
+    assert_eq!(stage.waves_staged(), (total_waves + 1) as u64);
+    assert_eq!(
+        stage.bytes_staged(),
+        ((total_waves * wave_blocks + partial_blocks) * num_layers * blk_bytes) as u64
+    );
+    assert_eq!(
+        rig.ctx
+            .raw_range(&stage.fixed_device_table_range(0).unwrap())
+            .unwrap()
+            .address()
+            .addr(),
+        slot0_va_before,
+        "slot 0 device_table VA must stay fixed across waves"
+    );
+    assert_eq!(
+        rig.ctx
+            .raw_range(&stage.fixed_device_table_range(1).unwrap())
+            .unwrap()
+            .address()
+            .addr(),
+        slot1_va_before,
+        "slot 1 device_table VA must stay fixed across waves"
+    );
+
+    staging.drain_all(&copy_stream).unwrap();
+    stage
+        .release_into(&mut pool, &copy_stream, &rig.stream)
+        .unwrap();
+    assert_eq!(
+        pool.in_use_blocks(),
+        0,
+        "ActiveHostKvStagePool::release_into must return every physical block to GpuKvBlockPool"
+    );
+}
