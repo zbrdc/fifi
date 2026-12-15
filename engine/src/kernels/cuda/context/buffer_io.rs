@@ -146,7 +146,12 @@ impl CudaContext {
                 "device copies need equal byte ranges".into(),
             ));
         }
-        if std::ptr::eq(source.buffer(), destination.buffer()) {
+        let same_buf = std::ptr::eq(source.buffer(), destination.buffer());
+        if same_buf
+            && !(source.is_arena_slice()
+                && destination.is_arena_slice()
+                && !source.overlaps(&destination))
+        {
             return Err(EngError::BadRequest(
                 "device copies need distinct allocations".into(),
             ));
@@ -154,7 +159,11 @@ impl CudaContext {
         let source = self.raw_range(&source)?;
         let destination = self.raw_range(&destination)?;
         self.launch_on(stream, |raw| {
-            resident::copy_d2d_async(source, destination, raw)
+            if same_buf {
+                resident::copy_d2d_nonoverlapping_async(source, destination, raw)
+            } else {
+                resident::copy_d2d_async(source, destination, raw)
+            }
         })
     }
 
@@ -174,21 +183,10 @@ impl CudaContext {
                 "device copies need equal byte ranges".into(),
             ));
         }
-        if std::ptr::eq(source.buffer(), destination.buffer()) {
-            let src_start = source.offset();
-            let dst_start = destination.offset();
-            let len = source.bytes();
-            let src_end = src_start
-                .checked_add(len)
-                .ok_or_else(|| EngError::BadRequest("device copy source offset overflow".into()))?;
-            let dst_end = dst_start.checked_add(len).ok_or_else(|| {
-                EngError::BadRequest("device copy destination offset overflow".into())
-            })?;
-            if src_end > dst_start && dst_end > src_start {
-                return Err(EngError::BadRequest(
-                    "in-place device copies require strictly non-overlapping byte ranges".into(),
-                ));
-            }
+        if source.overlaps(&destination) {
+            return Err(EngError::BadRequest(
+                "in-place device copies require strictly non-overlapping byte ranges".into(),
+            ));
         }
         let source = self.raw_range(&source)?;
         let destination = self.raw_range(&destination)?;
@@ -214,15 +212,15 @@ impl CudaContext {
                 "device copies need equal byte ranges".into(),
             ));
         }
-        if std::ptr::eq(source.buffer(), destination.buffer()) {
+        if source.overlaps(&destination) {
             return Err(EngError::BadRequest(
-                "device copies need distinct allocations".into(),
+                "device copies need non-overlapping ranges".into(),
             ));
         }
         let source = self.raw_range(&source)?;
         let destination = self.raw_range(&destination)?;
         self.launch_on(stream, |raw| {
-            resident::copy_d2d_async(source, destination, raw)
+            resident::copy_d2d_nonoverlapping_async(source, destination, raw)
         })
     }
 
@@ -576,6 +574,22 @@ impl DeviceBuffer {
         len: usize,
         lease: Option<&'b VmmBackingLease>,
     ) -> Result<RawRange<'b>, EngError> {
+        if let Some((backing, base_offset, slice_len)) = self.arena_slice_parts() {
+            ensure_usable(&TERMINAL)?;
+            ensure_closed("a ranged copy")?;
+            same_adapter(&self.lease, stream.lease(), "stream")?;
+            if len == 0 {
+                return Err(EngError::BadRequest(format!(
+                    "the CUDA {what} of an empty slice"
+                )));
+            }
+            if offset.checked_add(len).is_none_or(|end| end > slice_len) {
+                return Err(EngError::BadRequest(format!(
+                    "the CUDA {what} of {len} bytes at offset {offset} lies outside a buffer of {slice_len} bytes"
+                )));
+            }
+            return backing.io_range_with_lease(stream, what, base_offset + offset, len, None);
+        }
         ensure_usable(&TERMINAL)?;
         ensure_closed("a ranged copy")?;
         same_adapter(&self.lease, stream.lease(), "stream")?;

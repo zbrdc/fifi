@@ -825,3 +825,102 @@ fn aux_stream_policy_is_capability_driven_with_rollback_and_opt_in() {
     assert!(CudaContext::aux_stream_enabled_with(false, Some((7, 5)), Some("on")).unwrap());
     assert!(CudaContext::aux_stream_enabled_with(false, Some((8, 6)), Some("maybe")).is_err());
 }
+
+#[test]
+fn cuda_arena_slice_aliasing_bounds_accounting_and_overlap_checks() {
+    use std::rc::Rc;
+
+    // Boxing `ArenaSlice` keeps `BufferStorage` compact (no enum bloat).
+    assert!(
+        std::mem::size_of::<BufferStorage>() <= 32,
+        "BufferStorage grew to {} bytes",
+        std::mem::size_of::<BufferStorage>()
+    );
+    if !crate::kernels::cuda::device_present(
+        "cuda_arena_slice_aliasing_bounds_accounting_and_overlap_checks",
+    ) {
+        return;
+    }
+    let ctx = CudaContext::new().expect("cuda ctx");
+    let stream = ctx.stream().expect("cuda stream");
+    let backing = Rc::new(ctx.allocate(4096).expect("backing allocation"));
+    assert_eq!(backing.physical_device_bytes(), 4096);
+
+    // Alignment, zero-length, and out-of-bounds refusals.
+    assert!(DeviceBuffer::arena_slice(&backing, 128, 256).is_err());
+    assert!(DeviceBuffer::arena_slice(&backing, 0, 0).is_err());
+    assert!(DeviceBuffer::arena_slice(&backing, 3072, 2048).is_err());
+
+    let slice_a = DeviceBuffer::arena_slice(&backing, 0, 1024).expect("slice a");
+    let slice_b = DeviceBuffer::arena_slice(&backing, 1024, 1024).expect("slice b");
+    let slice_overlap = DeviceBuffer::arena_slice(&backing, 512, 1024).expect("slice overlap");
+
+    // Non-Device backing (nested ArenaSlice) must fail closed.
+    assert!(
+        DeviceBuffer::arena_slice(
+            &Rc::new(DeviceBuffer::arena_slice(&backing, 0, 1024).unwrap()),
+            0,
+            256
+        )
+        .is_err()
+    );
+
+    // Zero physical double-counting; logical bytes and backing domain preserved.
+    assert_eq!(slice_a.bytes(), 1024);
+    assert_eq!(slice_a.physical_device_bytes(), 0);
+    assert_eq!(slice_b.physical_device_bytes(), 0);
+    assert_eq!(slice_a.backing(), BufferBacking::Device);
+    assert!(ctx.owned(&slice_a).is_err());
+    assert!(ctx.owned(&backing).is_ok());
+
+    // Upload/download through arena slices targets the exact byte window and isolates siblings.
+    let pat_a = vec![0x5Au8; 1024];
+    let pat_b = vec![0xA5u8; 1024];
+    ctx.upload_at(&slice_a, 0, &pat_a).expect("upload slice a");
+    ctx.upload_at(&slice_b, 0, &pat_b).expect("upload slice b");
+    assert!(ctx.upload_at(&slice_a, 512, &[1u8; 513]).is_err());
+
+    let mut out_a = vec![0u8; 1024];
+    let mut out_b = vec![0u8; 1024];
+    ctx.download(&slice_a, &mut out_a)
+        .expect("download slice a");
+    ctx.download(&slice_b, &mut out_b)
+        .expect("download slice b");
+    assert_eq!(out_a, pat_a);
+    assert_eq!(out_b, pat_b);
+
+    // `DeviceRange` delegates to `&*backing` with adjusted physical offset, so non-overlapping
+    // checks pass for disjoint slices and reject overlapping slices automatically.
+    let r_a = slice_a.range(0, 1024).expect("range a");
+    let r_b = slice_b.range(0, 1024).expect("range b");
+    let r_ov = slice_overlap.range(0, 1024).expect("range overlap");
+    assert!(std::ptr::eq(r_a.buffer(), &*backing));
+    assert_eq!(r_a.offset(), 0);
+    assert_eq!(r_b.offset(), 1024);
+    assert_eq!(r_ov.offset(), 512);
+    assert!(slice_a.range(512, 513).is_err());
+    assert!(!r_a.overlaps(&r_b));
+    assert!(r_a.overlaps(&r_ov));
+    ctx.copy_device_nonoverlapping(&stream, r_a, r_b)
+        .expect("disjoint arena slices must pass nonoverlapping copy");
+    assert!(
+        ctx.copy_device_nonoverlapping(&stream, r_a, r_ov).is_err(),
+        "overlapping arena slices must be rejected"
+    );
+    ctx.copy_device(&stream, r_a, r_b)
+        .expect("disjoint arena slices must pass copy_device");
+    assert!(
+        ctx.copy_device(&stream, r_a, r_ov).is_err(),
+        "overlapping arena slices must be rejected by copy_device"
+    );
+    ctx.copy_device_pinned(&stream, r_a, r_b)
+        .expect("disjoint arena slices must pass pinned device copy");
+    assert!(
+        ctx.copy_device_pinned(&stream, r_a, r_ov).is_err(),
+        "overlapping arena slices must be rejected by copy_device_pinned"
+    );
+    stream.synchronize().expect("sync");
+    ctx.download(&slice_b, &mut out_b)
+        .expect("download copied b");
+    assert_eq!(out_b, pat_a);
+}

@@ -233,6 +233,8 @@ impl CudaContext {
                         "cannot pin a poisoned or closed VMM buffer in a CUDA graph".to_owned(),
                     ));
                 }
+            } else if let Some((backing, _, _)) = pin.arena_slice_parts() {
+                self.owned(backing)?;
             } else {
                 self.owned(pin)?;
             }

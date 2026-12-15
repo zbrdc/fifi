@@ -1574,10 +1574,12 @@ impl Device for Cuda {
     ) -> Result<(), EngError> {
         let act = scratch.act;
         let (gate, up) = (scratch.gate, scratch.up);
-        // Packed rows both start at offset 0: only the buffer tells aliasing apart.
+        // Packed rows both start at offset 0 of their logical buffer; check physical range overlap
+        // so disjoint `ArenaSlice` views over a shared arena backing are accepted while true
+        // aliasing is rejected.
         if (gate.ld, gate.col_off) != (width, 0)
             || (up.ld, up.col_off) != (width, 0)
-            || std::ptr::eq(gate.dst.buffer(), up.dst.buffer())
+            || gate.dst.overlaps(&up.dst)
         {
             return Err(EngError::BadRequest(format!(
                 "{}: the gelu gate and up rows need their own packed buffers",

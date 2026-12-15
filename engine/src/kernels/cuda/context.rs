@@ -294,11 +294,18 @@ impl Drop for RaisedAllocCache<'_> {
     }
 }
 
+struct ArenaSlice {
+    backing: Rc<DeviceBuffer>,
+    offset: usize,
+    len: usize,
+}
+
 enum BufferStorage {
     Empty,
     Device(RawDevice),
     HostMapped(native::resident::mailbox::RawMapped),
     Vmm(Box<vmm::DeviceVmmBuffer>),
+    ArenaSlice(Box<ArenaSlice>),
 }
 
 pub(crate) struct DeviceBuffer {
@@ -814,6 +821,20 @@ impl CudaContext {
     ) -> Result<(), EngError> {
         self.ensure_usable()?;
         graph::ensure_closed("an upload")?;
+        if let BufferStorage::ArenaSlice(slice) = &buffer.storage {
+            let in_range = offset
+                .checked_add(bytes.len())
+                .is_some_and(|end| end <= slice.len);
+            if bytes.is_empty() || !in_range {
+                return Err(EngError::BadRequest(format!(
+                    "cuda upload of {} bytes at {} into a buffer of {} bytes",
+                    bytes.len(),
+                    offset,
+                    slice.len
+                )));
+            }
+            return self.upload_at(&slice.backing, slice.offset + offset, bytes);
+        }
         let raw = self.owned(buffer)?;
         let in_range = offset
             .checked_add(bytes.len())
@@ -837,6 +858,16 @@ impl CudaContext {
     pub(crate) fn download(&self, buffer: &DeviceBuffer, out: &mut [u8]) -> Result<(), EngError> {
         self.ensure_usable()?;
         graph::ensure_closed("a download")?;
+        if let BufferStorage::ArenaSlice(slice) = &buffer.storage {
+            if out.is_empty() || out.len() > slice.len {
+                return Err(EngError::BadRequest(format!(
+                    "cuda download of {} bytes from a buffer of {} bytes",
+                    out.len(),
+                    slice.len
+                )));
+            }
+            return self.download_range(buffer.range(0, out.len())?, out);
+        }
         let raw = self.owned(buffer)?;
         if out.is_empty() || out.len() > raw.bytes() {
             return Err(EngError::BadRequest(format!(
@@ -1696,6 +1727,11 @@ impl CudaContext {
                 "VMM-backed CUDA buffers require an active VmmBackingLease".to_owned(),
             ));
         }
+        if matches!(buffer.storage, BufferStorage::ArenaSlice(_)) {
+            return Err(EngError::BadRequest(
+                "arena-sliced CUDA buffers must be accessed through DeviceRange".to_owned(),
+            ));
+        }
         buffer
             .raw_view()
             .ok_or_else(|| EngError::BadRequest("the CUDA buffer was already freed".to_owned()))
@@ -1796,6 +1832,7 @@ impl DeviceBuffer {
             BufferStorage::Device(_) => BufferBacking::Device,
             BufferStorage::HostMapped(_) => BufferBacking::HostMapped,
             BufferStorage::Vmm(_) => BufferBacking::Vmm,
+            BufferStorage::ArenaSlice(slice) => slice.backing.backing(),
             BufferStorage::Empty => BufferBacking::Unknown,
         }
     }
@@ -1811,6 +1848,7 @@ impl DeviceBuffer {
             BufferStorage::Device(raw) => raw.bytes(),
             BufferStorage::HostMapped(mapped) => mapped.device().bytes(),
             BufferStorage::Vmm(vmm) => vmm.logical_bytes(),
+            BufferStorage::ArenaSlice(slice) => slice.len,
             BufferStorage::Empty => 0,
         }
     }
@@ -1830,15 +1868,16 @@ impl DeviceBuffer {
         }
     }
 
-    /// Physical bytes allocated in device memory (`0` for host-mapped buffers; actual committed
-    /// physical bytes for VMM-backed buffers, distinct from reserved virtual address space).
+    /// Physical bytes allocated in device memory (`0` for host-mapped buffers and arena slices
+    /// whose backing buffer holds the physical allocation; actual committed physical bytes for
+    /// VMM-backed buffers, distinct from reserved virtual address space).
     pub(crate) fn physical_device_bytes(&self) -> usize {
         match &self.storage {
             BufferStorage::Device(raw) => raw.bytes(),
             BufferStorage::Vmm(vmm) => {
                 usize::try_from(vmm.accounting().committed_physical_bytes).unwrap_or(usize::MAX)
             }
-            BufferStorage::HostMapped(_) | BufferStorage::Empty => 0,
+            BufferStorage::HostMapped(_) | BufferStorage::ArenaSlice(_) | BufferStorage::Empty => 0,
         }
     }
 
@@ -1846,17 +1885,71 @@ impl DeviceBuffer {
     pub(crate) fn host_mapped_bytes(&self) -> usize {
         match &self.storage {
             BufferStorage::HostMapped(mapped) => mapped.device().bytes(),
-            BufferStorage::Device(_) | BufferStorage::Vmm(_) | BufferStorage::Empty => 0,
+            BufferStorage::Device(_)
+            | BufferStorage::Vmm(_)
+            | BufferStorage::ArenaSlice(_)
+            | BufferStorage::Empty => 0,
+        }
+    }
+
+    /// Constructs a logical sub-buffer backed by `[offset .. offset + len)` of a shared
+    /// conventional device allocation (`backing`). Preserves `ARENA_ALIGN` alignment, zero
+    /// physical double-counting (`physical_device_bytes() == 0`), and full `require_apart`
+    /// overlap checks via the shared backing identity.
+    pub(crate) fn arena_slice(
+        backing: &Rc<DeviceBuffer>,
+        offset: usize,
+        len: usize,
+    ) -> Result<Self, EngError> {
+        if !matches!(backing.storage, BufferStorage::Device(_)) {
+            return Err(EngError::BadRequest(
+                "CUDA arena slice requires a conventional device backing buffer".to_owned(),
+            ));
+        }
+        if !offset.is_multiple_of(super::arena::ARENA_ALIGN) {
+            return Err(EngError::BadRequest(format!(
+                "CUDA arena slice offset {offset} is not a multiple of {}",
+                super::arena::ARENA_ALIGN
+            )));
+        }
+        if len == 0
+            || offset
+                .checked_add(len)
+                .is_none_or(|end| end > backing.bytes())
+        {
+            return Err(EngError::BadRequest(format!(
+                "CUDA arena slice of {len} bytes at offset {offset} does not fit backing of {} bytes",
+                backing.bytes()
+            )));
+        }
+        Ok(Self {
+            storage: BufferStorage::ArenaSlice(Box::new(ArenaSlice {
+                backing: Rc::clone(backing),
+                offset,
+                len,
+            })),
+            lease: Rc::clone(&backing.lease),
+            _thread_confined: PhantomData,
+            alloc_cache: None,
+        })
+    }
+
+    /// If this buffer is an [`BufferStorage::ArenaSlice`], returns its backing buffer and byte
+    /// `(offset, len)` window.
+    pub(super) fn arena_slice_parts(&self) -> Option<(&DeviceBuffer, usize, usize)> {
+        match &self.storage {
+            BufferStorage::ArenaSlice(slice) => Some((&slice.backing, slice.offset, slice.len)),
+            _ => None,
         }
     }
 
     fn raw_view(&self) -> Option<&RawDevice> {
-        // VMM-backed buffers intentionally return `None` here so callers cannot bypass
-        // authoritative backing lifetime leases (`DeviceVmmBuffer::acquire_lease`).
+        // VMM-backed and arena-sliced buffers intentionally return `None` here so callers cannot
+        // bypass VMM backing leases or arena slice offsets.
         match &self.storage {
             BufferStorage::Device(raw) => Some(raw),
             BufferStorage::HostMapped(mapped) => Some(mapped.device()),
-            BufferStorage::Vmm(_) | BufferStorage::Empty => None,
+            BufferStorage::Vmm(_) | BufferStorage::ArenaSlice(_) | BufferStorage::Empty => None,
         }
     }
 
@@ -1987,6 +2080,10 @@ impl Drop for DeviceBuffer {
             BufferStorage::Vmm(vmm) => {
                 // `DeviceVmmBuffer::drop` handles terminal containment and capture-window deferral.
                 drop(vmm);
+            }
+            BufferStorage::ArenaSlice(slice) => {
+                // Releases only the `Rc` reference; backing frees once the final owner drops.
+                drop(slice);
             }
         }
     }

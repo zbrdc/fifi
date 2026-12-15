@@ -5,6 +5,10 @@
 //! up their bytes, so the memory plan of a load cannot drift from what the load then allocates.
 
 use std::cell::Cell;
+#[cfg(feature = "native-cuda")]
+use std::cell::RefCell;
+#[cfg(feature = "native-cuda")]
+use std::rc::Rc;
 
 use super::delta::DeltaRows;
 use super::rows::{DefaultBuffer, DefaultDevice, Rows, q8};
@@ -12,7 +16,9 @@ use super::rows::{DefaultBuffer, DefaultDevice, Rows, q8};
 use super::stepper::ShortlistIo;
 use crate::EngError;
 #[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream};
+use crate::kernels::cuda::{
+    ArenaPlan, ArenaTensor, CudaContext, DeviceBuffer, DeviceStream, plan_arena,
+};
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 use crate::kernels::metal::{DeviceBuffer as MetalBuffer, MetalContext};
 
@@ -75,6 +81,283 @@ pub(crate) trait Alloc {
     /// The q8_1 rows of `rows` rows of `width` values.
     fn q8(&self, width: usize, rows: usize) -> Result<Self::Buf, EngError> {
         self.bytes(q8(width, rows))
+    }
+}
+
+/// Phase-scoped allocator extension backed by the shared [`plan_arena`]
+/// lifetime packer. Tensors in disjoint `[first..=last]` phases share physical device backing
+/// while tensors with overlapping phases are guaranteed disjoint (`ARENA_ALIGN`-aligned).
+#[cfg(feature = "native-cuda")]
+pub(crate) trait PhasedAlloc: Alloc {
+    fn in_phase<R>(
+        &self,
+        first: usize,
+        last: usize,
+        f: impl FnOnce(&Self) -> Result<R, EngError>,
+    ) -> Result<R, EngError>;
+
+    fn phase_floats(&self, phase: (usize, usize), count: usize) -> Result<Self::Buf, EngError> {
+        self.in_phase(phase.0, phase.1, |a| a.floats(count))
+    }
+
+    fn phase_q8(
+        &self,
+        phase: (usize, usize),
+        width: usize,
+        rows: usize,
+    ) -> Result<Self::Buf, EngError> {
+        self.in_phase(phase.0, phase.1, |a| a.q8(width, rows))
+    }
+
+    fn phase_bytes(&self, phase: (usize, usize), bytes: usize) -> Result<Self::Buf, EngError> {
+        self.in_phase(phase.0, phase.1, |a| a.bytes(bytes))
+    }
+}
+
+/// Counts and packs phased scratch allocations via [`ArenaCount`], returning total packed bytes.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn plan<P>(
+    declare: impl FnOnce(&ArenaCount) -> Result<P, EngError>,
+) -> Result<u64, EngError> {
+    let count = ArenaCount::default();
+    declare(&count)?;
+    count.total()
+}
+
+/// Plans and materializes a phased scratch arena on `$ctx` from a single declaration expression,
+/// guaranteeing by construction that planning and device allocation declare identical tensors.
+#[cfg(feature = "native-cuda")]
+macro_rules! alloc_phased {
+    ($ctx:expr, |$a:ident| $body:expr) => {{
+        (|| -> Result<_, $crate::EngError> {
+            let __count = $crate::family::step::scratch::ArenaCount::default();
+            {
+                let $a = &__count;
+                let _ = ($body)?;
+            }
+            let __arena = $crate::family::step::scratch::ArenaOnDevice::from_count($ctx, &__count)?;
+            let __built = {
+                let $a = &__arena;
+                ($body)?
+            };
+            let _ = __arena.finish()?;
+            Ok(__built)
+        })()
+    }};
+}
+#[cfg(feature = "native-cuda")]
+pub(crate) use alloc_phased;
+
+/// Records declared scratch buffers and their `[first..=last]` lifetime phases, then computes
+/// the exact packed arena layout via [`plan_arena`]. Zero-byte declarations (such as cardless
+/// admission with `fixup = 0`) are preserved as `None` slots that materialize as empty buffers
+/// without entering `plan_arena`.
+#[cfg(feature = "native-cuda")]
+pub(crate) struct ArenaCount {
+    phase: Cell<(usize, usize)>,
+    entries: RefCell<Vec<Option<ArenaTensor>>>,
+}
+
+#[cfg(feature = "native-cuda")]
+impl Default for ArenaCount {
+    fn default() -> Self {
+        Self {
+            phase: Cell::new((0, usize::MAX)),
+            entries: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+impl ArenaCount {
+    fn push(&self, bytes: usize) {
+        if bytes == 0 {
+            self.entries.borrow_mut().push(None);
+            return;
+        }
+        let (first, last) = self.phase.get();
+        self.entries
+            .borrow_mut()
+            .push(Some(ArenaTensor { bytes, first, last }));
+    }
+
+    fn non_zero_tensors(&self) -> Vec<ArenaTensor> {
+        self.entries.borrow().iter().flatten().copied().collect()
+    }
+
+    /// Solves the greedy-by-size lifetime arena layout for all recorded non-zero allocations.
+    pub(crate) fn plan(&self) -> Result<ArenaPlan, EngError> {
+        plan_arena(&self.non_zero_tensors())
+    }
+
+    /// Total packed physical bytes of the arena (`plan()?.total`).
+    pub(crate) fn total(&self) -> Result<u64, EngError> {
+        Ok(self.plan()?.total as u64)
+    }
+
+    /// Sum of individual logical allocation sizes before lifetime aliasing.
+    #[cfg(test)]
+    pub(crate) fn unaliased_total(&self) -> u64 {
+        self.entries
+            .borrow()
+            .iter()
+            .flatten()
+            .fold(0u64, |acc, t| acc.saturating_add(t.bytes as u64))
+    }
+
+    /// Recorded non-zero tensors for invariant tests.
+    #[cfg(test)]
+    pub(crate) fn tensors(&self) -> Vec<ArenaTensor> {
+        self.non_zero_tensors()
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+impl Alloc for ArenaCount {
+    type Buf = ();
+
+    fn bytes(&self, bytes: usize) -> Result<(), EngError> {
+        self.push(bytes);
+        Ok(())
+    }
+
+    fn zeroed(&self, bytes: usize) -> Result<(), EngError> {
+        if bytes == 0 {
+            self.entries.borrow_mut().push(None);
+            return Ok(());
+        }
+        // Load-time-zeroed buffers retain their zeroed invariant across the entire step (e.g.
+        // `moe::Scratch::status`, which routers only `atomicOr` into), so pin them to full
+        // `(0, usize::MAX)` lifetime regardless of the enclosing phase.
+        self.entries.borrow_mut().push(Some(ArenaTensor {
+            bytes,
+            first: 0,
+            last: usize::MAX,
+        }));
+        Ok(())
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+impl PhasedAlloc for ArenaCount {
+    fn in_phase<R>(
+        &self,
+        first: usize,
+        last: usize,
+        f: impl FnOnce(&Self) -> Result<R, EngError>,
+    ) -> Result<R, EngError> {
+        let prev = self.phase.replace((first, last));
+        let res = f(self);
+        self.phase.set(prev);
+        res
+    }
+}
+
+/// Materializes a planned [`ArenaPlan`] as one physical
+/// [`DeviceBuffer`] backing and hands out [`DeviceBuffer::arena_slice`] views in declaration order.
+#[cfg(feature = "native-cuda")]
+pub(crate) struct ArenaOnDevice<'a> {
+    ctx: &'a CudaContext,
+    backing: Rc<DeviceBuffer>,
+    slots: Vec<Option<(usize, usize)>>,
+    cursor: Cell<usize>,
+}
+
+#[cfg(feature = "native-cuda")]
+impl<'a> ArenaOnDevice<'a> {
+    pub(crate) fn from_count(ctx: &'a CudaContext, count: &ArenaCount) -> Result<Self, EngError> {
+        let entries = count.entries.borrow();
+        let non_zero: Vec<ArenaTensor> = entries.iter().flatten().copied().collect();
+        let plan = plan_arena(&non_zero)?;
+        let backing = if plan.total == 0 {
+            Rc::new(ctx.empty_buffer()?)
+        } else {
+            Rc::new(ctx.allocate(plan.total)?)
+        };
+        let mut offset_iter = plan.offsets.into_iter();
+        let slots = entries
+            .iter()
+            .map(|entry| entry.map(|t| (offset_iter.next().expect("plan offset"), t.bytes)))
+            .collect();
+        Ok(Self {
+            ctx,
+            backing,
+            slots,
+            cursor: Cell::new(0),
+        })
+    }
+
+    fn next_slice(&self, bytes: usize) -> Result<DeviceBuffer, EngError> {
+        let idx = self.cursor.get();
+        let Some(&slot) = self.slots.get(idx) else {
+            return Err(EngError::BadRequest(format!(
+                "scratch arena replay exceeded planned tensor count ({})",
+                self.slots.len()
+            )));
+        };
+        match slot {
+            None => {
+                if bytes != 0 {
+                    return Err(EngError::BadRequest(format!(
+                        "scratch arena tensor {idx} size mismatch: planned 0 bytes, requested {bytes} bytes"
+                    )));
+                }
+                self.cursor.set(idx + 1);
+                self.ctx.empty_buffer()
+            }
+            Some((offset, expected)) => {
+                if expected != bytes {
+                    return Err(EngError::BadRequest(format!(
+                        "scratch arena tensor {idx} size mismatch: planned {expected} bytes, requested {bytes} bytes"
+                    )));
+                }
+                self.cursor.set(idx + 1);
+                DeviceBuffer::arena_slice(&self.backing, offset, bytes)
+            }
+        }
+    }
+
+    /// Confirms every planned tensor was materialized and returns the owning backing allocation.
+    pub(crate) fn finish(self) -> Result<Rc<DeviceBuffer>, EngError> {
+        let used = self.cursor.get();
+        if used != self.slots.len() {
+            return Err(EngError::BadRequest(format!(
+                "scratch arena materialized {used} tensors, expected {}",
+                self.slots.len()
+            )));
+        }
+        Ok(self.backing)
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+impl Alloc for ArenaOnDevice<'_> {
+    type Buf = DeviceBuffer;
+
+    fn bytes(&self, bytes: usize) -> Result<DeviceBuffer, EngError> {
+        self.next_slice(bytes)
+    }
+
+    fn zeroed(&self, bytes: usize) -> Result<DeviceBuffer, EngError> {
+        let buf = self.next_slice(bytes)?;
+        if bytes > 0 {
+            let stream = self.ctx.stream()?;
+            buf.zero_at(&stream, 0, bytes)?;
+            stream.synchronize()?;
+        }
+        Ok(buf)
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+impl PhasedAlloc for ArenaOnDevice<'_> {
+    fn in_phase<R>(
+        &self,
+        _first: usize,
+        _last: usize,
+        f: impl FnOnce(&Self) -> Result<R, EngError>,
+    ) -> Result<R, EngError> {
+        f(self)
     }
 }
 
@@ -229,6 +512,59 @@ impl<B> Core<B> {
         })
     }
 
+    /// Like [`Self::new`], tagging persistent core buffers with `phases[0]`, mixer-only buffers
+    /// (`proj`, `conv_out`, `read`) with `phases[1]`, and `read_q8` with `phases[2]` so disjoint
+    /// execution phases can alias inside a shared [`ArenaOnDevice`].
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn new_phased<A: PhasedAlloc<Buf = B>>(
+        a: &A,
+        w: Widths,
+        [persistent, mixer, read_q8_phase]: [(usize, usize); 3],
+    ) -> Result<Self, EngError> {
+        let n = w.rows;
+        let stream_rows = n * w.streams * w.hidden;
+        let read_q8_bytes = q8(w.read, n).max(product_q8_bytes(w.read, n)?);
+        let (resid, normed, normed_q8, mix_out, forward_out, product_q8, fixup, logits, shortlist) =
+            a.in_phase(persistent.0, persistent.1, |a| {
+                Ok((
+                    [a.floats(stream_rows)?, a.floats(stream_rows)?],
+                    a.floats(n * w.hidden)?,
+                    a.q8(w.hidden, n)?,
+                    a.floats(n * w.hidden)?,
+                    a.floats(n * w.hidden)?,
+                    a.bytes(product_q8_bytes(w.product, n)?)?,
+                    a.bytes(w.fixup)?,
+                    a.floats(w.vocab)?,
+                    a.bytes(SHORTLIST_SCRATCH_BYTES)?,
+                ))
+            })?;
+        let (proj, conv_out, read) = a.in_phase(mixer.0, mixer.1, |a| {
+            Ok((
+                a.floats(n * w.proj)?,
+                a.floats(n * w.conv)?,
+                a.floats(n * w.read)?,
+            ))
+        })?;
+        let read_q8 = a.in_phase(read_q8_phase.0, read_q8_phase.1, |a| a.bytes(read_q8_bytes))?;
+        Ok(Self {
+            resid,
+            cur: Cell::new(0),
+            pending_forward_delta: Cell::new(false),
+            normed,
+            normed_q8,
+            mix_out,
+            forward_out,
+            proj,
+            conv_out,
+            read,
+            read_q8,
+            product_q8,
+            fixup,
+            logits,
+            shortlist,
+        })
+    }
+
     /// Minimal [`Core`] for a depth-attention model whose visits mix and norm their own branch
     /// inputs (`Site::DepthAttention` with `norms: [None, None]`): allocates `mix_out` and
     /// `forward_out` for `rows * hidden` floats and minimal placeholders for unused planes.
@@ -305,5 +641,141 @@ impl Core<DeviceBuffer> {
             scratch: &self.shortlist,
             vocab,
         }
+    }
+}
+
+#[cfg(all(test, feature = "native-cuda"))]
+mod tests {
+    use super::*;
+    use crate::kernels::ARENA_ALIGN;
+
+    #[test]
+    fn arena_count_aliases_disjoint_phases_and_preserves_overlapping_disjointness() {
+        let w = Widths {
+            rows: 1024,
+            hidden: 2048,
+            streams: 4,
+            proj: 3 * 2048,
+            conv: 3 * 2048,
+            read: 2048,
+            product: 8192,
+            vocab: 131_072,
+            fixup: 0,
+        };
+        let count = ArenaCount::default();
+        let _core = Core::new_phased(&count, w, [(0, 3), (1, 1), (1, 2)]).expect("core phased");
+        // Phase 1 (Delta-only): 32 MiB; Phase 2 (MLA-only): 48 MiB; Phase 3 (FFN/MoE): 64 MiB.
+        count
+            .in_phase(1, 1, |a| {
+                a.bytes(32 * 1024 * 1024)?;
+                Ok(())
+            })
+            .unwrap();
+        count
+            .in_phase(2, 2, |a| {
+                a.bytes(48 * 1024 * 1024)?;
+                Ok(())
+            })
+            .unwrap();
+        count
+            .in_phase(3, 3, |a| {
+                a.bytes(64 * 1024 * 1024)?;
+                // Load-time-zeroed buffer inside narrowed phase (3, 3) must pin to full lifetime
+                // `(0, usize::MAX)` so earlier phases never overwrite its zeroed invariant.
+                a.zeroed(4)?;
+                Ok(())
+            })
+            .unwrap();
+
+        let plan = count.plan().expect("plan");
+        let tensors = count.tensors();
+        let zeroed_tensor = tensors.last().expect("zeroed tensor");
+        assert_eq!((zeroed_tensor.first, zeroed_tensor.last), (0, usize::MAX));
+        let unaliased = count.unaliased_total();
+        let packed = plan.total as u64;
+        assert!(
+            packed + 64 * 1024 * 1024 <= unaliased,
+            "disjoint phases should alias at least 64 MiB (unaliased={unaliased}, packed={packed})"
+        );
+
+        // Verify alignment and strict byte-range disjointness for every overlapping phase pair.
+        for (i, ti) in tensors.iter().enumerate() {
+            let oi = plan.offsets[i];
+            assert_eq!(oi % ARENA_ALIGN, 0);
+            assert!(oi + ti.bytes <= plan.total);
+            for (j, tj) in tensors.iter().enumerate().skip(i + 1) {
+                if ti.first <= tj.last && tj.first <= ti.last {
+                    let oj = plan.offsets[j];
+                    let disjoint = oi + ti.bytes <= oj || oj + tj.bytes <= oi;
+                    assert!(
+                        disjoint,
+                        "overlapping phases [{},{}] and [{},{}] collided: [{oi}..{}) vs [{oj}..{})",
+                        ti.first,
+                        ti.last,
+                        tj.first,
+                        tj.last,
+                        oi + ti.bytes,
+                        oj + tj.bytes
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cuda_arena_on_device_materializes_and_validates_plan() {
+        if !crate::kernels::cuda::device_present(
+            "cuda_arena_on_device_materializes_and_validates_plan",
+        ) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda ctx");
+        let count = ArenaCount::default();
+        count.in_phase(0, 2, |a| a.bytes(4096)).unwrap();
+        count.in_phase(1, 1, |a| a.bytes(8192)).unwrap();
+        count.in_phase(2, 2, |a| a.bytes(8192)).unwrap();
+        let plan = count.plan().expect("plan");
+        assert_eq!(plan.total, 4096 + 8192);
+
+        let arena = ArenaOnDevice::from_count(&ctx, &count).expect("arena");
+        let p0 = arena.in_phase(0, 2, |a| a.bytes(4096)).expect("p0");
+        let p1 = arena.in_phase(1, 1, |a| a.bytes(8192)).expect("p1");
+        let p2 = arena.in_phase(2, 2, |a| a.bytes(8192)).expect("p2");
+        let backing = arena.finish().expect("finish");
+        assert_eq!(backing.physical_device_bytes(), 4096 + 8192);
+        assert_eq!(p0.physical_device_bytes(), 0);
+        assert_eq!(p1.physical_device_bytes(), 0);
+        assert_eq!(p2.physical_device_bytes(), 0);
+
+        // Phase 1 and Phase 2 share the exact same physical offset (`4096`), distinct from Phase 0.
+        assert_eq!(
+            p1.range(0, 8192).unwrap().offset(),
+            p2.range(0, 8192).unwrap().offset()
+        );
+        assert_ne!(
+            p0.range(0, 4096).unwrap().offset(),
+            p1.range(0, 8192).unwrap().offset()
+        );
+
+        // Size mismatch or under-materialization must fail closed.
+        let bad = ArenaOnDevice::from_count(&ctx, &count).expect("arena bad");
+        assert!(bad.bytes(1024).is_err());
+        assert!(bad.finish().is_err());
+
+        // Empty arena plans and zero-byte slots (e.g. cardless fixup = 0) materialize cleanly.
+        let empty_count = ArenaCount::default();
+        assert_eq!(empty_count.total().unwrap(), 0);
+        let empty_arena = ArenaOnDevice::from_count(&ctx, &empty_count).expect("empty arena");
+        let empty_backing = empty_arena.finish().expect("empty finish");
+        assert_eq!(empty_backing.physical_device_bytes(), 0);
+
+        let zero_slot = ArenaCount::default();
+        zero_slot.bytes(0).unwrap();
+        zero_slot.zeroed(0).unwrap();
+        assert_eq!(zero_slot.total().unwrap(), 0);
+        let z_arena = ArenaOnDevice::from_count(&ctx, &zero_slot).expect("zero slot arena");
+        assert_eq!(z_arena.bytes(0).unwrap().bytes(), 0);
+        assert_eq!(z_arena.zeroed(0).unwrap().bytes(), 0);
+        assert_eq!(z_arena.finish().unwrap().physical_device_bytes(), 0);
     }
 }

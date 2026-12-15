@@ -46,7 +46,7 @@ use crate::family::step::recipe::{
 };
 use crate::family::step::replay::Replay;
 use crate::family::step::rows::{Map, Rows, StepIo};
-use crate::family::step::scratch::{Alloc, Core, Count, OnDevice, Widths, Zeroed};
+use crate::family::step::scratch::{self, Core, Count, OnDevice, PhasedAlloc, Widths, Zeroed};
 use crate::family::step::snapshot::{SnapshotShape, StateSnapshot};
 use crate::family::step::state::{AsyncSnapshotImport, AsyncStageOwner, SnapshotStage, State};
 use crate::family::step::stepper::{
@@ -471,9 +471,7 @@ impl Raon1Device {
         number_slots(&mut layers);
         let kv = kv_bytes_per_position(&layers);
         let mla = (spec.mla_layers.len() * 2 * HEADS * RANK * HEAD_DIM * 4) as u64;
-        let plan = Count::default();
-        scratch(&plan, spec.vocab as usize, fixup_bytes)?;
-        let scratch_bytes = plan.total();
+        let scratch_bytes = scratch::plan(|a| scratch(a, spec.vocab as usize, fixup_bytes))?;
         let work = mla + scratch_bytes + state_bytes(&layers)?;
         Ok((passes, layers, mla_of_slot, [kv, work, scratch_bytes]))
     }
@@ -732,7 +730,7 @@ impl Raon1Device {
         let mla_conv_ms = t_mla.elapsed().as_secs_f64() * 1e3;
         let t_tail = std::time::Instant::now();
         crate::family::mem::alloc_sampler::sample("raon1_scratch_before");
-        let sc = scratch(&OnDevice(&ctx), vocab, fixup)?;
+        let sc = scratch::alloc_phased!(&ctx, |a| scratch(a, vocab, fixup))?;
         crate::family::mem::alloc_sampler::sample_with(
             "raon1_scratch_after",
             &[("scratch_plan_bytes", scratch_bytes as i64)],
@@ -1691,8 +1689,8 @@ impl Raon1Device {
         self.exact.set(on);
     }
 
-    /// Queues the latent attention of `n` rows at `p0..` in every latent layer, over the queries
-    /// the last chunk left, `rounds` times: the seconds one round took.
+    /// Queues the latent attention of `n` rows at `p0..` in every latent layer, over the current
+    /// contents of the latent query scratch, `rounds` times: the seconds one round took.
     #[cfg(test)]
     pub(crate) fn time_scores(&self, n: usize, p0: usize, rounds: usize) -> Result<f64, EngError> {
         self.stream.synchronize()?;
@@ -2183,14 +2181,14 @@ fn carried_bytes(layout: StepStateLayout) -> Result<u64, EngError> {
     Ok(plan.total())
 }
 
-/// The scratch of one chunk, declared once: `fixup` is the bytes of the batched product's
+/// The scratch of one chunk, declared once with explicit lifetime phases for shared `LoopArena`
+/// aliasing (`0..=3` persistent, `1..=1` Delta mixer, `1..=2` Delta+MLA shared, `2..=2` MLA mixer,
+/// `3..=3` FFN/MoE + post-trunk compact head). `fixup` is the bytes of the batched product's
 /// fix-up words on this device.
-fn scratch<A: Alloc>(a: &A, vocab: usize, fixup: usize) -> Result<Scratch<A::Buf>, EngError> {
+fn scratch<A: PhasedAlloc>(a: &A, vocab: usize, fixup: usize) -> Result<Scratch<A::Buf>, EngError> {
     let (c, kv_tile) = (CHUNK, latent::UNABSORBED_TILE_KEYS * HEADS * HEAD_DIM * 2);
-    let f = |count: usize| a.floats(count);
-    let q = |width: usize, rows: usize| a.q8(width, rows);
     let part = (latent::PART_ROWS * MLA_GROUP * (RANK + 4)).max(c * HEADS * 2);
-    let core = Core::new(
+    let core = Core::new_phased(
         a,
         Widths {
             rows: c,
@@ -2203,34 +2201,35 @@ fn scratch<A: Alloc>(a: &A, vocab: usize, fixup: usize) -> Result<Scratch<A::Buf
             vocab,
             fixup,
         },
+        [(0, 3), (1, 1), (1, 2)],
     )?;
     Ok(Scratch {
         core,
-        moe: moe::Scratch::new(a, MOE, c)?,
-        branch: f(c * HIDDEN)?,
-        post: f(c * STREAMS)?,
-        comb: f(c * 16)?,
-        scan_decay: f(c * WIDTH)?,
-        scan_proj: f(c * (WIDTH + HEADS))?,
-        g1: f(c * WIDTH)?,
-        g2: f(c * WIDTH)?,
-        fa: f(c * TIME_RANK)?,
-        beta: f(c * HEADS)?,
-        delta: f(c * HEADS)?,
-        qa: f(c * Q_LORA)?,
-        q8_qa: q(Q_LORA, c)?,
-        qb: f(c * HEADS * Q_ROW)?,
-        kv: f(c * MLA_ROW)?,
-        qeff: a.bytes(kv_tile)?,
-        part: f(part)?,
-        mix: a.bytes(kv_tile)?,
-        mla_out: f(c * WIDTH)?,
-        ffn_gate: f(c * DENSE_INTER)?,
-        ffn_up: f(c * DENSE_INTER)?,
-        q8_ffn: q(DENSE_INTER, c)?,
-        head: f(HIDDEN)?,
-        mla_gated: f(c * WIDTH)?,
-        act_ffn: f(c * DENSE_INTER)?,
+        moe: a.in_phase(3, 3, |a| moe::Scratch::new(a, MOE, c))?,
+        branch: a.phase_floats((0, 3), c * HIDDEN)?,
+        post: a.phase_floats((0, 3), c * STREAMS)?,
+        comb: a.phase_floats((0, 3), c * 16)?,
+        scan_decay: a.phase_floats((1, 1), c * WIDTH)?,
+        scan_proj: a.phase_floats((1, 1), c * (WIDTH + HEADS))?,
+        g1: a.phase_floats((1, 1), c * WIDTH)?,
+        g2: a.phase_floats((1, 2), c * WIDTH)?,
+        fa: a.phase_floats((1, 1), c * TIME_RANK)?,
+        beta: a.phase_floats((1, 1), c * HEADS)?,
+        delta: a.phase_floats((1, 1), c * HEADS)?,
+        qa: a.phase_floats((2, 2), c * Q_LORA)?,
+        q8_qa: a.phase_q8((2, 2), Q_LORA, c)?,
+        qb: a.phase_floats((2, 2), c * HEADS * Q_ROW)?,
+        kv: a.phase_floats((2, 2), c * MLA_ROW)?,
+        qeff: a.phase_bytes((2, 2), kv_tile)?,
+        part: a.phase_floats((2, 2), part)?,
+        mix: a.phase_bytes((2, 2), kv_tile)?,
+        mla_out: a.phase_floats((2, 2), c * WIDTH)?,
+        ffn_gate: a.phase_floats((3, 3), c * DENSE_INTER)?,
+        ffn_up: a.phase_floats((3, 3), c * DENSE_INTER)?,
+        q8_ffn: a.phase_q8((3, 3), DENSE_INTER, c)?,
+        head: a.phase_floats((0, 3), HIDDEN)?,
+        mla_gated: a.phase_floats((2, 2), c * WIDTH)?,
+        act_ffn: a.phase_floats((3, 3), c * DENSE_INTER)?,
     })
 }
 

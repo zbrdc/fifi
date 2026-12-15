@@ -14,6 +14,7 @@ pub(crate) struct DeviceRange<'b> {
     offset: usize,
     bytes: usize,
     vmm_lease: Option<&'b VmmBackingLease>,
+    from_arena_slice: bool,
 }
 
 impl DeviceBuffer {
@@ -23,6 +24,19 @@ impl DeviceBuffer {
     /// allocation, a VMM-backed buffer (which requires [`Self::leased_range`]),
     /// or a buffer that was already freed.
     pub(crate) fn range(&self, offset: usize, bytes: usize) -> Result<DeviceRange<'_>, EngError> {
+        if let Some((backing, base_offset, slice_len)) = self.arena_slice_parts() {
+            let inside = offset
+                .checked_add(bytes)
+                .is_some_and(|end| end <= slice_len);
+            if bytes == 0 || !inside {
+                return Err(EngError::BadRequest(format!(
+                    "the CUDA range of {bytes} bytes at offset {offset} does not fit a buffer of {slice_len} bytes"
+                )));
+            }
+            let mut range = backing.range(base_offset + offset, bytes)?;
+            range.from_arena_slice = true;
+            return Ok(range);
+        }
         if self.backing() == super::BufferBacking::Vmm {
             return Err(EngError::BadRequest(
                 "VMM-backed CUDA buffers require an active VmmBackingLease".to_owned(),
@@ -47,6 +61,7 @@ impl DeviceBuffer {
             offset,
             bytes,
             vmm_lease: None,
+            from_arena_slice: false,
         })
     }
 
@@ -70,6 +85,7 @@ impl DeviceBuffer {
             offset,
             bytes,
             vmm_lease: Some(lease),
+            from_arena_slice: false,
         })
     }
 
@@ -96,10 +112,12 @@ impl<'b> DeviceRange<'b> {
                 "CUDA slice exceeds its parent range".into(),
             ));
         }
-        match self.vmm_lease {
+        let mut out = match self.vmm_lease {
             Some(lease) => self.buffer.leased_range(lease, self.offset + offset, bytes),
             None => self.buffer.range(self.offset + offset, bytes),
-        }
+        }?;
+        out.from_arena_slice = self.from_arena_slice;
+        Ok(out)
     }
 
     pub(crate) fn offset(&self) -> usize {
@@ -112,6 +130,25 @@ impl<'b> DeviceRange<'b> {
 
     pub(crate) fn buffer(&self) -> &'b DeviceBuffer {
         self.buffer
+    }
+
+    /// True when `self` and `other` address overlapping byte intervals within the same backing
+    /// allocation (including disjoint vs overlapping [`super::BufferStorage::ArenaSlice`] views).
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        if !std::ptr::eq(self.buffer, other.buffer) {
+            return false;
+        }
+        let Some(a_end) = self.offset.checked_add(self.bytes) else {
+            return true;
+        };
+        let Some(b_end) = other.offset.checked_add(other.bytes) else {
+            return true;
+        };
+        a_end > other.offset && b_end > self.offset
+    }
+
+    pub(crate) fn is_arena_slice(&self) -> bool {
+        self.from_arena_slice
     }
 
     pub(in crate::kernels::cuda) fn vmm_lease(&self) -> Option<&'b VmmBackingLease> {
