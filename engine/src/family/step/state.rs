@@ -7,12 +7,13 @@ use super::attend::{Cache, IndexerCache};
 use super::delta::{Delta, DeltaState};
 #[cfg(all(test, feature = "native-cuda"))]
 use super::layout::standalone_plane_layout;
+use super::layout::{
+    AttentionVisitLayout, PositionEncoding, QsaIndexerSpec, RecurrentKind, SlidingWindow,
+    StepStateLayout,
+};
 #[cfg(feature = "native-cuda")]
 use super::layout::{
     CheckpointPlan, ring_cell_runs, standalone_plane_subregions, visit_kv_bytes_per_position,
-};
-use super::layout::{
-    PositionEncoding, QsaIndexerSpec, RecurrentKind, SlidingWindow, StepStateLayout,
 };
 use super::rows::{DefaultBuffer, DefaultDevice, Device};
 use super::scratch::Alloc;
@@ -173,23 +174,64 @@ pub(crate) struct VmmF16ResizeReport {
     pub(crate) backing_generation: u64,
 }
 
+/// Recurrent-state allocations shared by every standalone backing mode.
+struct AllocatedRecurrent<B> {
+    raw_rings: Option<B>,
+    ring: Option<B>,
+    record: Option<B>,
+    slots: usize,
+    kind: Option<RecurrentKind>,
+}
+
+/// Where a standalone [`State`] keeps its attention K/V planes.
+enum StandaloneKvBacking {
+    /// Allocate private per-visit K/V planes beside the recurrent and indexer state.
+    Owned,
+    /// Leave K/V planes in an external shared GPU block pool, guarded by a 16-byte sentinel.
+    ExternalPool,
+}
+
 impl<B> State<B> {
     fn missing(what: &str) -> EngError {
         EngError::BadRequest(format!("the step carries no {what} for this visit"))
     }
 
-    /// Allocates the zeroed per-visit state described by a validated [`StepStateLayout`].
-    /// Verifies layout invariants before allocating so planners and state buffers cannot drift.
-    pub(crate) fn from_layout<A: Alloc<Buf = B>>(
-        a: &A,
-        layout: &StepStateLayout,
-    ) -> Result<Self, EngError> {
+    /// Validates that a layout is a standalone, self-contained step state.
+    fn validate_standalone_layout(layout: &StepStateLayout) -> Result<(), EngError> {
         layout.verify_layout()?;
         if layout.extra_fixed().bytes > 0 {
             return Err(EngError::BadRequest(
                 "standalone step::State does not allocate auxiliary fixed rings".to_owned(),
             ));
         }
+        Ok(())
+    }
+
+    /// Projects one validated visit layout into the compact geometry carried by every state.
+    fn visit_state_spec(visit: &AttentionVisitLayout) -> VisitStateSpec {
+        VisitStateSpec {
+            row_shape: visit.row_shape,
+            physical_rows: visit.physical_rows,
+            k_format: visit.k_format,
+            v_format: visit.v_format,
+            k_hi_offset: visit.k_plane_hi_offset,
+            k_scales_offset: visit.k_plane_scales_offset,
+            k_sink_offset: visit.k_plane_sink_offset,
+            v_hi_offset: visit.v_plane_hi_offset,
+            v_scales_offset: visit.v_plane_scales_offset,
+            v_sink_offset: visit.v_plane_sink_offset,
+            sliding: visit.sliding,
+            indexer: visit.indexer,
+            transform: visit.transform,
+        }
+    }
+
+    /// Allocates the raw sparse-attention rings and recurrent rings/records shared by every
+    /// standalone backing mode.
+    fn allocate_recurrent_state<A: Alloc<Buf = B>>(
+        a: &A,
+        layout: &StepStateLayout,
+    ) -> Result<AllocatedRecurrent<B>, EngError> {
         let raw_rings = if layout.qsa_raw_rings_bytes() == 0 {
             None
         } else {
@@ -207,60 +249,12 @@ impl<B> State<B> {
         } else {
             Some(a.zeroed(rec.records.bytes)?)
         };
-
-        let attention = layout.attention();
-        let mut visit_meta = Vec::with_capacity(attention.len());
-        let mut keys = Vec::with_capacity(attention.len());
-        let mut values = Vec::with_capacity(attention.len());
-        let mut index_keys = Vec::with_capacity(attention.len());
-        for visit in attention {
-            visit_meta.push(VisitStateSpec {
-                row_shape: visit.row_shape,
-                physical_rows: visit.physical_rows,
-                k_format: visit.k_format,
-                v_format: visit.v_format,
-                k_hi_offset: visit.k_plane_hi_offset,
-                k_scales_offset: visit.k_plane_scales_offset,
-                k_sink_offset: visit.k_plane_sink_offset,
-                v_hi_offset: visit.v_plane_hi_offset,
-                v_scales_offset: visit.v_plane_scales_offset,
-                v_sink_offset: visit.v_plane_sink_offset,
-                sliding: visit.sliding,
-                indexer: visit.indexer,
-                transform: visit.transform,
-            });
-            keys.push(a.zeroed(visit.k_plane_bytes)?);
-            let value = if visit.v_format.is_some() {
-                Some(a.zeroed(visit.v_plane_bytes)?)
-            } else {
-                None
-            };
-            values.push(value);
-            let index_key = match visit.indexer {
-                Some(indexer) => Some(a.zeroed(indexer.index_key_bytes(visit.physical_rows)?)?),
-                None => None,
-            };
-            index_keys.push(index_key);
-        }
-
-        Ok(Self {
-            rows: layout.rows(),
-            epoch: std::sync::atomic::AtomicU64::new(0),
-            last_transition: std::sync::atomic::AtomicU8::new(0),
-            backing: std::sync::atomic::AtomicU64::new(0),
-            recurrent_slots: rec.slots,
-            recurrent_kind,
-            position_encoding: layout.position_encoding().cloned(),
-            visit_meta,
+        Ok(AllocatedRecurrent {
+            raw_rings,
             ring,
             record,
-            keys,
-            values,
-            index_keys,
-            raw_rings,
-            external_kv: None,
-            #[cfg(feature = "native-cuda")]
-            vmm_f16: None,
+            slots: rec.slots,
+            kind: recurrent_kind,
         })
     }
 
@@ -397,6 +391,15 @@ impl<B> State<B> {
         })
     }
 
+    /// Allocates the zeroed per-visit state described by a validated [`StepStateLayout`].
+    /// Verifies layout invariants before allocating so planners and state buffers cannot drift.
+    pub(crate) fn from_layout<A: Alloc<Buf = B>>(
+        a: &A,
+        layout: &StepStateLayout,
+    ) -> Result<Self, EngError> {
+        Self::from_layout_with_kv_backing(a, layout, StandaloneKvBacking::Owned)
+    }
+
     /// Allocates recurrent and metadata state while leaving per-visit attention KV planes backed
     /// by an external shared physical block pool (0 bytes of per-session private KV allocation).
     #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
@@ -404,70 +407,76 @@ impl<B> State<B> {
         a: &A,
         layout: &StepStateLayout,
     ) -> Result<Self, EngError> {
-        layout.verify_layout()?;
-        if layout.extra_fixed().bytes > 0 {
-            return Err(EngError::BadRequest(
-                "standalone step::State does not allocate auxiliary fixed rings".to_owned(),
-            ));
-        }
-        let raw_rings = if layout.qsa_raw_rings_bytes() == 0 {
-            None
-        } else {
-            Some(a.zeroed(layout.qsa_raw_rings_bytes())?)
-        };
-        let rec = layout.recurrent();
-        let recurrent_kind = (rec.slots > 0).then_some(rec.kind);
-        let ring = if rec.slots == 0 {
-            None
-        } else {
-            Some(a.zeroed(rec.rings.bytes)?)
-        };
-        let record = if rec.slots == 0 {
-            None
-        } else {
-            Some(a.zeroed(rec.records.bytes)?)
-        };
+        Self::from_layout_with_kv_backing(a, layout, StandaloneKvBacking::ExternalPool)
+    }
+
+    /// Shared standalone-state construction for private owned KV planes and externally pooled KV
+    /// planes. Both modes allocate the same validated recurrent state, visit metadata, indexer
+    /// keys and raw rings; only private K/V planes and the external-pool guard differ.
+    fn from_layout_with_kv_backing<A: Alloc<Buf = B>>(
+        a: &A,
+        layout: &StepStateLayout,
+        kv_backing: StandaloneKvBacking,
+    ) -> Result<Self, EngError> {
+        Self::validate_standalone_layout(layout)?;
+        let AllocatedRecurrent {
+            raw_rings,
+            ring,
+            record,
+            slots: recurrent_slots,
+            kind: recurrent_kind,
+        } = Self::allocate_recurrent_state(a, layout)?;
         let attention = layout.attention();
+        let owns_private_planes = matches!(kv_backing, StandaloneKvBacking::Owned);
         let mut visit_meta = Vec::with_capacity(attention.len());
+        let mut keys = Vec::with_capacity(if owns_private_planes {
+            attention.len()
+        } else {
+            0
+        });
+        let mut values = Vec::with_capacity(if owns_private_planes {
+            attention.len()
+        } else {
+            0
+        });
         let mut index_keys = Vec::with_capacity(attention.len());
         for visit in attention {
-            visit_meta.push(VisitStateSpec {
-                row_shape: visit.row_shape,
-                physical_rows: visit.physical_rows,
-                k_format: visit.k_format,
-                v_format: visit.v_format,
-                k_hi_offset: visit.k_plane_hi_offset,
-                k_scales_offset: visit.k_plane_scales_offset,
-                k_sink_offset: visit.k_plane_sink_offset,
-                v_hi_offset: visit.v_plane_hi_offset,
-                v_scales_offset: visit.v_plane_scales_offset,
-                v_sink_offset: visit.v_plane_sink_offset,
-                sliding: visit.sliding,
-                indexer: visit.indexer,
-                transform: visit.transform,
-            });
+            visit_meta.push(Self::visit_state_spec(visit));
+            if owns_private_planes {
+                keys.push(a.zeroed(visit.k_plane_bytes)?);
+                let value = if visit.v_format.is_some() {
+                    Some(a.zeroed(visit.v_plane_bytes)?)
+                } else {
+                    None
+                };
+                values.push(value);
+            }
             let index_key = match visit.indexer {
                 Some(indexer) => Some(a.zeroed(indexer.index_key_bytes(visit.physical_rows)?)?),
                 None => None,
             };
             index_keys.push(index_key);
         }
+        let external_kv = match kv_backing {
+            StandaloneKvBacking::Owned => None,
+            StandaloneKvBacking::ExternalPool => Some(a.zeroed(16)?),
+        };
         Ok(Self {
             rows: layout.rows(),
             epoch: std::sync::atomic::AtomicU64::new(0),
             last_transition: std::sync::atomic::AtomicU8::new(0),
             backing: std::sync::atomic::AtomicU64::new(0),
-            recurrent_slots: rec.slots,
+            recurrent_slots,
             recurrent_kind,
             position_encoding: layout.position_encoding().cloned(),
             visit_meta,
             ring,
             record,
-            keys: Vec::new(),
-            values: Vec::new(),
+            keys,
+            values,
             index_keys,
             raw_rings,
-            external_kv: Some(a.zeroed(16)?),
+            external_kv,
             #[cfg(feature = "native-cuda")]
             vmm_f16: None,
         })
@@ -1034,12 +1043,7 @@ impl State<DefaultBuffer> {
             VmmAccountingHooks, VmmCreditSubdivider, decide_vmm_or_conventional,
         };
 
-        initial_layout.verify_layout()?;
-        if initial_layout.extra_fixed().bytes > 0 {
-            return Err(EngError::BadRequest(
-                "standalone step::State does not allocate auxiliary fixed rings".to_owned(),
-            ));
-        }
+        Self::validate_standalone_layout(initial_layout)?;
         if max_rows < initial_layout.rows() || initial_layout.rows() == 0 {
             return Err(EngError::BadRequest(format!(
                 "vmm f16 state requires 1 <= initial_rows ({}) <= max_rows ({max_rows})",
@@ -1079,23 +1083,13 @@ impl State<DefaultBuffer> {
 
         let chunk_bytes = caps.recommended_granularity;
         let alloc = super::scratch::Zeroed(super::scratch::OnDevice(ctx));
-        let raw_rings = if initial_layout.qsa_raw_rings_bytes() == 0 {
-            None
-        } else {
-            Some(alloc.zeroed(initial_layout.qsa_raw_rings_bytes())?)
-        };
-        let rec = initial_layout.recurrent();
-        let recurrent_kind = (rec.slots > 0).then_some(rec.kind);
-        let ring = if rec.slots == 0 {
-            None
-        } else {
-            Some(alloc.zeroed(rec.rings.bytes)?)
-        };
-        let record = if rec.slots == 0 {
-            None
-        } else {
-            Some(alloc.zeroed(rec.records.bytes)?)
-        };
+        let AllocatedRecurrent {
+            raw_rings,
+            ring,
+            record,
+            slots: recurrent_slots,
+            kind: recurrent_kind,
+        } = Self::allocate_recurrent_state(&alloc, initial_layout)?;
 
         let attention = initial_layout.attention();
         let mut visit_meta = Vec::with_capacity(attention.len());
@@ -1106,21 +1100,7 @@ impl State<DefaultBuffer> {
         let mut total_initial_vmm_bytes = 0u64;
 
         for (slot, visit) in attention.iter().enumerate() {
-            visit_meta.push(VisitStateSpec {
-                row_shape: visit.row_shape,
-                physical_rows: visit.physical_rows,
-                k_format: visit.k_format,
-                v_format: visit.v_format,
-                k_hi_offset: visit.k_plane_hi_offset,
-                k_scales_offset: visit.k_plane_scales_offset,
-                k_sink_offset: visit.k_plane_sink_offset,
-                v_hi_offset: visit.v_plane_hi_offset,
-                v_scales_offset: visit.v_plane_scales_offset,
-                v_sink_offset: visit.v_plane_sink_offset,
-                sliding: visit.sliding,
-                indexer: visit.indexer,
-                transform: visit.transform,
-            });
+            visit_meta.push(Self::visit_state_spec(visit));
             if visit.sliding.is_some() {
                 keys.push(alloc.zeroed(visit.k_plane_bytes)?);
                 let value = if visit.v_format.is_some() {
@@ -1234,7 +1214,7 @@ impl State<DefaultBuffer> {
                 epoch: std::sync::atomic::AtomicU64::new(0),
                 last_transition: std::sync::atomic::AtomicU8::new(0),
                 backing: std::sync::atomic::AtomicU64::new(0),
-                recurrent_slots: rec.slots,
+                recurrent_slots,
                 recurrent_kind,
                 position_encoding: initial_layout.position_encoding().cloned(),
                 visit_meta,
@@ -3681,6 +3661,86 @@ mod tests {
         assert!(state.indexer_key_plane(1).is_err());
         assert!(state.indexer_ring(1).is_err());
         assert_eq!(state.buffers().count(), 6);
+    }
+
+    #[test]
+    fn from_layout_external_kv_allocates_only_recurrent_and_indexer_metadata() {
+        let shape = KvRowShape {
+            heads_kv: 2,
+            head_dim: 128,
+        };
+        let indexer = QsaIndexerSpec::new(4, 128).unwrap();
+        let layout = StepStateLayout::builder(1_024)
+            .recurrent(8, 3 * 512, 16 * 64 * 64)
+            .push_attention(
+                AttentionSpec::uniform(KvFormat::F16, shape, None).with_indexer(indexer),
+            )
+            .push_attention(AttentionSpec::single_plane(
+                KvFormat::F16,
+                KvRowShape {
+                    heads_kv: 1,
+                    head_dim: 576,
+                },
+                None,
+            ))
+            .finalize()
+            .unwrap();
+        let standalone_bytes = layout.standalone_bytes().unwrap();
+        let private_kv_bytes: u64 = layout
+            .attention()
+            .iter()
+            .map(|visit| (visit.k_plane_bytes + visit.v_plane_bytes) as u64)
+            .sum();
+
+        let owned_count = Count::default();
+        let owned = State::from_layout(&owned_count, &layout).unwrap();
+        assert_eq!(owned_count.total(), standalone_bytes);
+        assert!(!owned.is_external_kv());
+
+        let external_count = Count::default();
+        let external = State::from_layout_external_kv(&external_count, &layout).unwrap();
+        assert_eq!(
+            external_count.total(),
+            standalone_bytes - private_kv_bytes + 16,
+            "external backing owns recurrent, raw-ring, indexer-key and guard bytes only"
+        );
+        assert!(external.is_external_kv());
+        assert!(external.key_buffer(0).is_err());
+        assert!(external.value_buffer(0).is_err());
+        assert!(external.ring_buffer().is_some());
+        assert!(external.record_buffer().is_some());
+        assert!(external.indexer_key_plane(0).is_ok());
+        assert!(external.indexer_ring(0).is_ok());
+        assert_eq!(external.visit_spec(0).unwrap().indexer, Some(indexer));
+        assert_eq!(external.visit_spec(1).unwrap().v_format, None);
+        assert_eq!(
+            external.buffers().count(),
+            external.running().count() + 1,
+            "only the indexer key plane is carried beside the running buffers"
+        );
+    }
+
+    #[test]
+    fn standalone_state_constructors_share_layout_validation() {
+        let layout = StepStateLayout::builder(128)
+            .attention_uniform(
+                1,
+                KvFormat::F16,
+                KvRowShape {
+                    heads_kv: 1,
+                    head_dim: 64,
+                },
+                None,
+            )
+            .extra_fixed_bytes(8)
+            .finalize()
+            .unwrap();
+        let owned_count = Count::default();
+        assert!(State::from_layout(&owned_count, &layout).is_err());
+        let external_count = Count::default();
+        assert!(State::from_layout_external_kv(&external_count, &layout).is_err());
+        assert_eq!(owned_count.total(), 0);
+        assert_eq!(external_count.total(), 0);
     }
 
     #[cfg(feature = "native-cuda")]
