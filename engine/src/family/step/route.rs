@@ -153,10 +153,19 @@ pub(crate) fn disk_refusal(disk: &Persistence, pools: bool, dormant: bool) -> Op
     }
 }
 
-/// Whether the environment arms dormant KV recall, as the card step reads it at open.
+/// Whether the environment arms dormant KV recall in a mode that blocks on-disk prefix persistence
+/// on shared `LoopStep`. Linear dormant recall without GPU CoW keeps cold blocks outside linear
+/// snapshots; unified `FIFI_HONEYCOMB_GPU_COW=1` with exact 128-token local dormant recall
+/// persists hot and cold blocks through Honeycomb `SessionParkStore`.
 pub(crate) fn dormant_recall_requested() -> bool {
-    crate::family::step::dormant_exec::DormantExecConfig::from_env()
-        .is_ok_and(|config| config.is_some())
+    let Ok(Some(config)) = crate::family::step::dormant_exec::DormantExecConfig::from_env() else {
+        return false;
+    };
+    let unified_cow_exact = config.mode == crate::family::step::dormant_exec::DormantMode::Exact
+        && config.block_tokens == 128
+        && config.peer.is_none()
+        && crate::family::session_park::gpu_cow_wanted_with_default(false).unwrap_or(false);
+    !unified_cow_exact
 }
 
 #[cfg(test)]
