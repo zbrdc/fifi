@@ -24,8 +24,9 @@ use crate::family::qwen::flash_next::cuda::feeds::device::DevicePle;
 use crate::{
     EngError,
     family::{
-        exl3_tensors::f32_le_bytes, scoring::CompactRow,
-        step::stepper::compact_row_from_device_range,
+        exl3_tensors::f32_le_bytes,
+        scoring::CompactRow,
+        step::stepper::{compact_row_from_device_range, compact_rows_from_device_range},
     },
     kernels::cuda::resident::step_params::StepParams,
 };
@@ -420,6 +421,34 @@ impl super::driver::chunk::ChunkDevice for CardChunkDevice {
             self.logits_width * super::step::F32,
         )?;
         self.step.read_f32(last, self.logits_width)
+    }
+
+    fn compact_vocab(&self) -> Option<usize> {
+        Some(self.logits_width)
+    }
+
+    fn read_compact_rows(
+        &mut self,
+        selected: &[u32],
+        sampler_vocab: usize,
+    ) -> Result<Option<Vec<CompactRow>>, EngError> {
+        if selected.len() != self.m {
+            return Err(EngError::BadRequest(format!(
+                "flash_next compact_rows: {} != {}",
+                selected.len(),
+                self.m
+            )));
+        }
+        let s = &self.step;
+        compact_rows_from_device_range(
+            &s.ctx,
+            &s.stream,
+            s.slot(Slot::Logits)?,
+            self.logits_width,
+            sampler_vocab,
+            selected,
+        )
+        .map(Some)
     }
 
     fn check_health(&mut self) -> Result<(), EngError> {

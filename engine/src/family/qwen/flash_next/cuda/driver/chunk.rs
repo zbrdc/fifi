@@ -33,6 +33,7 @@ use std::time::Instant;
 use super::{DriverShape, ResumeSnapshot, TokenFeeds};
 use crate::EngError;
 use crate::family::qwen::flash_next::cuda::ple_feed::{HostProjection, PleKeyValue, PleProjection};
+use crate::family::scoring::CompactRow;
 use crate::family::session::TokenStepper;
 
 type Result<T> = std::result::Result<T, EngError>;
@@ -332,6 +333,18 @@ pub(in super::super) trait ChunkDevice: Owner {
     fn head(&mut self) -> Result<()>;
     /// The logits row of the last row's head, behind the queued work.
     fn read_logits(&mut self) -> Result<Vec<f32>>;
+    /// Vocabulary width of on-device compact scoring, if supported.
+    fn compact_vocab(&self) -> Option<usize> {
+        None
+    }
+    /// Reduces all `m` rows of the chunk's `Logits` slot on-device into compact rows.
+    fn read_compact_rows(
+        &mut self,
+        _selected: &[u32],
+        _sampler_vocab: usize,
+    ) -> Result<Option<Vec<CompactRow>>> {
+        Ok(None)
+    }
     /// Reads the status word and the arithmetic flag; refuses a chunk that set either.
     fn check_health(&mut self) -> Result<()>;
     /// Synchronises the step stream of this device — the only stream the host-stage
@@ -396,6 +409,19 @@ pub(in crate::family::qwen::flash_next::cuda) struct ChunkDriver<D: ChunkDevice,
     pub(in crate::family::qwen::flash_next::cuda) ple_host_batch: Option<Box<HostProjection>>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ChunkHead<'a> {
+    None,
+    Logits,
+    Compact(&'a [u32], usize),
+}
+
+pub(super) enum ChunkOut {
+    None,
+    Logits(Vec<f32>),
+    Compact(Vec<CompactRow>),
+}
+
 impl<D: ChunkDevice, F: TokenFeeds> ChunkDriver<D, F> {
     pub(in crate::family::qwen::flash_next::cuda) fn new(
         device: D,
@@ -442,13 +468,19 @@ impl<D: ChunkDevice, F: TokenFeeds> ChunkDriver<D, F> {
         &self.feeds
     }
 
-    /// The chunk of `tokens` (at least one): feeds every token, runs the layers with one PLE
-    /// roundtrip, and returns the logits of the LAST row when `want_logits`.
-    pub(super) fn run_chunk(
-        &mut self,
-        tokens: &[u32],
-        want_logits: bool,
-    ) -> Result<Option<Vec<f32>>> {
+    pub(super) fn run_chunk(&mut self, tokens: &[u32], logits: bool) -> Result<Option<Vec<f32>>> {
+        let head = if logits {
+            ChunkHead::Logits
+        } else {
+            ChunkHead::None
+        };
+        match self.run_chunk_head(tokens, head)? {
+            ChunkOut::Logits(row) => Ok(Some(row)),
+            _ => Ok(None),
+        }
+    }
+
+    fn run_chunk_head(&mut self, tokens: &[u32], head: ChunkHead<'_>) -> Result<ChunkOut> {
         let m = tokens.len();
         if self.poisoned {
             return Err(EngError::BadRequest(
@@ -466,58 +498,44 @@ impl<D: ChunkDevice, F: TokenFeeds> ChunkDriver<D, F> {
                 self.shape.positions, self.pos
             )));
         }
-        // A refused id changes nothing; the chunk start repeats the rule, but inside the queued
-        // part, where a failure poisons the driver.
-        if tokens.iter().any(|token| {
-            usize::try_from(*token).is_ok_and(|id| id >= self.shape.start.sampler_vocab)
-        }) {
+        if tokens
+            .iter()
+            .any(|&t| (t as usize) >= self.shape.start.sampler_vocab)
+        {
             return Err(EngError::BadRequest(format!(
                 "Flash-Next chunk driver: a token id is outside the sampler vocabulary 0..{}",
                 self.shape.start.sampler_vocab
             )));
         }
-        // Host reads only: a failure here leaves the state as it was.
-        let t0 = Instant::now();
-        let profile = prof::on();
+        let (t0, profile) = (Instant::now(), prof::on());
         let starts = self.feeds.begin_chunk(tokens, profile)?;
         if profile {
             prof::add(0, t0.elapsed());
             prof::ROWS.fetch_add(m as u64, AtomicOrdering::Relaxed);
         }
-        // The generation advances at the ATTEMPT of a fresh sequence's first chunk, not only
-        // on success: a failed chunk that queued device work may still have written the rows,
-        // and a stale snapshot must never survive that.
         if self.pos == 0 {
             self.generation += 1;
         }
-        let outcome = self.queue(tokens, &starts, want_logits);
+        let outcome = (|| -> Result<ChunkOut> {
+            let mut clock = ChunkClock::new();
+            let ple_rows = self.write_inputs(tokens, &starts)?;
+            self.device.begin_chunk()?;
+            clock.tick(&mut self.device, 1)?;
+            self.queue_layers(self.pos, tokens, &ple_rows, &mut clock)?;
+            let out = self.queue_head(head, &mut clock)?;
+            self.device.check_health()?;
+            Ok(out)
+        })();
         match outcome {
-            Ok(logits) => {
+            Ok(out) => {
                 self.pos += m;
-                Ok(logits)
+                Ok(out)
             }
             Err(error) => {
                 self.poisoned = true;
                 Err(error)
             }
         }
-    }
-
-    /// Everything after the first write to the card.
-    fn queue(
-        &mut self,
-        tokens: &[u32],
-        starts: &[super::StartVectors],
-        want_logits: bool,
-    ) -> Result<Option<Vec<f32>>> {
-        let mut clock = ChunkClock::new();
-        let ple_rows = self.write_inputs(tokens, starts)?;
-        self.device.begin_chunk()?;
-        clock.tick(&mut self.device, 1)?;
-        self.queue_layers(self.pos, tokens, &ple_rows, &mut clock)?;
-        let logits = self.queue_head(want_logits, &mut clock)?;
-        self.device.check_health()?;
-        Ok(logits)
     }
 
     fn write_inputs(&mut self, tokens: &[u32], starts: &[super::StartVectors]) -> Result<Vec<f32>> {
@@ -618,18 +636,38 @@ impl<D: ChunkDevice, F: TokenFeeds> ChunkDriver<D, F> {
         Ok(())
     }
 
-    fn queue_head(
-        &mut self,
-        want_logits: bool,
-        clock: &mut ChunkClock,
-    ) -> Result<Option<Vec<f32>>> {
-        if !want_logits {
-            return Ok(None);
+    fn queue_head(&mut self, head: ChunkHead<'_>, clock: &mut ChunkClock) -> Result<ChunkOut> {
+        if matches!(head, ChunkHead::None) {
+            return Ok(ChunkOut::None);
         }
         self.device.head()?;
-        let row = self.device.read_logits()?;
+        let out = match head {
+            ChunkHead::None => unreachable!(),
+            ChunkHead::Logits => ChunkOut::Logits(self.device.read_logits()?),
+            ChunkHead::Compact(selected, vocab) => {
+                ChunkOut::Compact(self.device.read_compact_rows(selected, vocab)?.ok_or_else(
+                    || EngError::BadRequest("score: chunk device returned no compact rows".into()),
+                )?)
+            }
+        };
         clock.tick(&mut self.device, 7)?;
-        Ok(Some(row))
+        Ok(out)
+    }
+
+    fn run_head(&mut self, tokens: &[u32], head: ChunkHead<'_>, close: bool) -> Result<ChunkOut> {
+        let out = if self.shared_window {
+            self.run_shared_chunk(tokens, head, false, close)?
+        } else {
+            self.run_chunk_head(tokens, head)?
+        };
+        if close {
+            if let Err(error) = self.device.end_prefill() {
+                self.poisoned = true;
+                return Err(error);
+            }
+            self.shared_window = false;
+        }
+        Ok(out)
     }
 }
 
@@ -643,36 +681,29 @@ impl<D: ChunkDevice, F: TokenFeeds> TokenStepper for ChunkDriver<D, F> {
     const OPERATION: &'static str = "flash_next_cuda_chunk";
 
     fn feed(&mut self, token: u32) -> Result<()> {
+        if self.shared_window {
+            self.device
+                .end_prefill()
+                .inspect_err(|_| self.poisoned = true)?;
+            self.shared_window = false;
+        }
         self.run_chunk(&[token], false).map(|_| ())
     }
 
-    /// The prefill path: the whole prompt chunk lands as device chunks of at most `chunk_cap`
-    /// rows, so the executor's `feed_rows` call is the chunked prefill entry.
     fn feed_rows(&mut self, tokens: &[u32]) -> Result<()> {
-        if tokens.is_empty() {
-            return Ok(());
+        if !tokens.is_empty() {
+            self.feed_shared_rows(tokens)?;
         }
-        self.feed_shared_rows(tokens)
+        Ok(())
     }
 
     fn logits(&mut self, token: u32) -> Result<Vec<f32>> {
-        let logits = (if self.shared_window {
-            self.run_shared_chunk(&[token], true, false)?
-        } else {
-            self.run_chunk(&[token], true)?
-        })
-        .ok_or_else(|| EngError::Backend {
-            operation: Self::OPERATION,
-            message: "the logits step returned no logits".to_string(),
-        })?;
-        // The sampling row closed the prefill: the ring's window ends with it, and every
-        // later single-token step takes the decode path. A failure here leaves the prefill
-        // window open on an advanced position: poison, so a reset is required.
-        if let Err(error) = self.device.end_prefill() {
-            self.poisoned = true;
-            return Err(error);
-        }
-        self.shared_window = false;
+        let ChunkOut::Logits(logits) = self.run_head(&[token], ChunkHead::Logits, true)? else {
+            return Err(EngError::Backend {
+                operation: Self::OPERATION,
+                message: "the logits step returned no logits".into(),
+            });
+        };
         if prof::on() {
             prof::dump_and_reset(prof::ROWS.load(AtomicOrdering::Relaxed));
             if let Some(timing) = self.feeds.take_feed_profile() {
@@ -680,6 +711,60 @@ impl<D: ChunkDevice, F: TokenFeeds> TokenStepper for ChunkDriver<D, F> {
             }
         }
         Ok(logits)
+    }
+
+    fn supports_compact_scoring(&self) -> bool {
+        self.device.compact_vocab().is_some()
+    }
+
+    fn compact_batch_size(&self) -> usize {
+        let cap = crate::family::project::exl3_jobs_plan::exl3_rows_ceiling().unwrap_or(1);
+        usize::from(self.supports_compact_scoring()) * self.chunk_cap.max(1).min(cap)
+    }
+
+    fn compact_row(
+        &mut self,
+        token: u32,
+        selected: u32,
+        vocab: usize,
+    ) -> Result<Option<CompactRow>> {
+        let Some(full) = self.device.compact_vocab() else {
+            return Ok(None);
+        };
+        crate::family::step::stepper::check_compact_row_token(full, vocab, selected)?;
+        match self.run_head(&[token], ChunkHead::Compact(&[selected], vocab), true)? {
+            ChunkOut::Compact(mut rows) if rows.len() == 1 => Ok(rows.pop()),
+            _ => Err(EngError::Backend {
+                operation: Self::OPERATION,
+                message: "the compact step returned no row".into(),
+            }),
+        }
+    }
+
+    fn compact_rows_batch(
+        &mut self,
+        inputs: &[u32],
+        selected: &[u32],
+        vocab: usize,
+    ) -> Result<Option<Vec<CompactRow>>> {
+        let Some(full) = self.device.compact_vocab() else {
+            return Ok(None);
+        };
+        if !crate::family::step::stepper::check_compact_batch_tokens(
+            "flash_next",
+            (inputs, selected),
+            (self.pos, self.shape.positions),
+            (full, vocab, self.compact_batch_size()),
+        )? {
+            return Ok(None);
+        }
+        match self.run_head(inputs, ChunkHead::Compact(selected, vocab), false)? {
+            ChunkOut::Compact(rows) if rows.len() == inputs.len() => Ok(Some(rows)),
+            _ => Err(EngError::Backend {
+                operation: Self::OPERATION,
+                message: "the compact batch returned mismatched rows".into(),
+            }),
+        }
     }
 
     fn fed(&self) -> usize {
@@ -714,29 +799,15 @@ impl<D: ChunkDevice + super::StateIo, F: TokenFeeds> super::ResumesState for Chu
     }
 
     fn resume_host_bytes(&self) -> u64 {
-        let (ple_history, ple_ring) = self.feeds.ple_state().unwrap_or((&[], &[]));
-        let history = (ple_history.len() as u64) * std::mem::size_of::<u32>() as u64;
-        let ring = (ple_ring.len() as u64) * std::mem::size_of::<f32>() as u64;
-        self.device.fixed_state_bytes() + history + ring
+        super::driver_resume_host_bytes(&self.device, &self.feeds)
     }
 
     fn save_resume(&self) -> Result<ResumeSnapshot> {
-        let parts = self.device.read_fixed_state()?;
-        let (ple_history, ple_ring) = self.feeds.ple_state().unwrap_or((&[], &[]));
-        Ok(ResumeSnapshot {
-            parts,
-            pos: self.pos,
-            ple_history: ple_history.to_vec(),
-            ple_ring: ple_ring.to_vec(),
-        })
+        super::driver_save_resume(&self.device, &self.feeds, self.pos)
     }
 
     fn restore_resume(&mut self, snapshot: &ResumeSnapshot) -> Result<()> {
-        self.device.write_fixed_state(&snapshot.parts)?;
-        if !snapshot.ple_ring.is_empty() {
-            self.feeds
-                .ple_resume(&snapshot.ple_history, &snapshot.ple_ring)?;
-        }
+        super::driver_restore_resume(&mut self.device, &mut self.feeds, snapshot)?;
         self.pos = snapshot.pos;
         self.poisoned = false;
         self.shared_window = false;

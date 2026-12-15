@@ -1,6 +1,9 @@
 //! Flash-Next's chunk-family binding. The driver keeps token state; this wrapper only borrows it.
 
-use super::{ChunkDevice, ChunkDriver, DriverShape, Result, TokenFeeds, advance_boundary, prof};
+use super::{
+    ChunkDevice, ChunkDriver, ChunkHead, ChunkOut, DriverShape, Result, TokenFeeds,
+    advance_boundary, prof,
+};
 use crate::{
     EngError,
     family::{
@@ -161,7 +164,7 @@ impl<D: ChunkDevice, F: TokenFeeds> ChunkDriver<D, F> {
         };
         let mut first = true;
         drive_prompt(start, tokens, &plan, |_, rows| {
-            self.run_shared_chunk(rows, false, first)?;
+            self.run_shared_chunk(rows, ChunkHead::None, first, false)?;
             first = false;
             Ok(())
         })?;
@@ -171,9 +174,10 @@ impl<D: ChunkDevice, F: TokenFeeds> ChunkDriver<D, F> {
     pub(super) fn run_shared_chunk(
         &mut self,
         tokens: &[u32],
-        want_logits: bool,
+        head: ChunkHead<'_>,
         open_window: bool,
-    ) -> Result<Option<Vec<f32>>> {
+        close_moe: bool,
+    ) -> Result<ChunkOut> {
         self.preflight_shared(tokens)?;
         let (p0, m) = (self.pos, tokens.len());
         let rows_ceiling = exl3_rows_ceiling().map_err(|d| refuse(&d))?;
@@ -209,7 +213,7 @@ impl<D: ChunkDevice, F: TokenFeeds> ChunkDriver<D, F> {
             clock: ChunkClock::new(),
         };
         let mut family = FlashChunkFamily { driver: self };
-        let mut logits = None;
+        let mut out = ChunkOut::None;
         let order = ChunkOrder {
             open_window,
             clear_status: StatusClear::AfterInputs,
@@ -220,18 +224,18 @@ impl<D: ChunkDevice, F: TokenFeeds> ChunkDriver<D, F> {
             (p0, m),
             order,
             |family, _| {
-                if want_logits {
+                if close_moe {
                     family.driver.device.begin_prefill_logits()?;
                 }
                 Ok(())
             },
             |family, ctx| {
-                logits = family.driver.queue_head(want_logits, &mut ctx.clock)?;
+                out = family.driver.queue_head(head, &mut ctx.clock)?;
                 Ok(())
             },
             |_| Ok(()),
         )
-        .map(|_| logits);
+        .map(|_| out);
         if result.is_err() {
             family.driver.poisoned = true;
         }

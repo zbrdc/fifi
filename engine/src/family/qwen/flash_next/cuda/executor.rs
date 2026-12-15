@@ -83,53 +83,34 @@ impl<S> FlashStepper<S> {
     }
 }
 
+macro_rules! fwd_driver_field {
+    ($(fn $name:ident(&self $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)?;)*) => {
+        $(fn $name(&self $(, $arg: $ty)*) $(-> $ret)? { self.driver.$name($($arg),*) })*
+    };
+    ($(fn $name:ident(&mut self $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)?;)*) => {
+        $(fn $name(&mut self $(, $arg: $ty)*) $(-> $ret)? { self.driver.$name($($arg),*) })*
+    };
+}
+
 impl<S: ResumesState> TokenStepper for FlashStepper<S> {
     fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
         crate::family::mem::accounting_report::AccountingOwner::accounting_slot(&self.driver)
     }
 
     const OPERATION: &'static str = S::OPERATION;
-
-    fn feed(&mut self, token: u32) -> Result<()> {
-        self.driver.feed(token)
+    fwd_driver_field! {
+        fn supports_compact_scoring(&self) -> bool;
+        fn compact_batch_size(&self) -> usize;
+        fn fed(&self) -> usize;
     }
-
-    fn feed_rows(&mut self, tokens: &[u32]) -> Result<()> {
-        self.driver.feed_rows(tokens)
-    }
-
-    fn logits(&mut self, token: u32) -> Result<Vec<f32>> {
-        self.driver.logits(token)
-    }
-
-    fn supports_compact_scoring(&self) -> bool {
-        self.driver.supports_compact_scoring()
-    }
-
-    fn compact_row(
-        &mut self,
-        token: u32,
-        selected: u32,
-        sampler_vocab: usize,
-    ) -> Result<Option<CompactRow>> {
-        self.driver.compact_row(token, selected, sampler_vocab)
-    }
-
-    fn next_token(
-        &mut self,
-        token: u32,
-        sampler: &mut Sampler,
-        sampler_vocab: usize,
-    ) -> Result<u32> {
-        self.driver.next_token(token, sampler, sampler_vocab)
-    }
-
-    fn fed(&self) -> usize {
-        self.driver.fed()
-    }
-
-    fn reset(&mut self) -> Result<()> {
-        self.driver.reset()
+    fwd_driver_field! {
+        fn feed(&mut self, token: u32) -> Result<()>;
+        fn feed_rows(&mut self, tokens: &[u32]) -> Result<()>;
+        fn logits(&mut self, token: u32) -> Result<Vec<f32>>;
+        fn compact_row(&mut self, token: u32, selected: u32, sampler_vocab: usize) -> Result<Option<CompactRow>>;
+        fn compact_rows_batch(&mut self, inputs: &[u32], selected: &[u32], sampler_vocab: usize) -> Result<Option<Vec<CompactRow>>>;
+        fn next_token(&mut self, token: u32, sampler: &mut Sampler, sampler_vocab: usize) -> Result<u32>;
+        fn reset(&mut self) -> Result<()>;
     }
 
     fn kept_bytes(&self) -> Option<u64> {

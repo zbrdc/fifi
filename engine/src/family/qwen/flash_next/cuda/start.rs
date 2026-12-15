@@ -1406,183 +1406,84 @@ pub(super) enum StepDriver {
     Chunk(ChunkDriver<CardChunkDevice, PackFeeds>),
 }
 
+macro_rules! fwd_step {
+    ($(fn $name:ident(&self $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)?;)*) => {
+        $(fn $name(&self $(, $arg: $ty)*) $(-> $ret)? {
+            match self { Self::Token(d) => d.$name($($arg),*), Self::Chunk(d) => d.$name($($arg),*) }
+        })*
+    };
+    ($(fn $name:ident(&mut self $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)?;)*) => {
+        $(fn $name(&mut self $(, $arg: $ty)*) $(-> $ret)? {
+            match self { Self::Token(d) => d.$name($($arg),*), Self::Chunk(d) => d.$name($($arg),*) }
+        })*
+    };
+}
+
 impl crate::family::session::TokenStepper for StepDriver {
     const OPERATION: &'static str = "flash_next_cuda";
-
-    fn feed(&mut self, token: u32) -> Result<(), EngError> {
-        match self {
-            Self::Token(driver) => driver.feed(token),
-            Self::Chunk(driver) => driver.feed(token),
-        }
+    fwd_step! {
+        fn supports_compact_scoring(&self) -> bool;
+        fn compact_batch_size(&self) -> usize;
+        fn fed(&self) -> usize;
     }
-
-    /// Forwarded, not defaulted: the chunk driver's whole point is the chunked `feed_rows`.
-    fn feed_rows(&mut self, tokens: &[u32]) -> Result<(), EngError> {
-        match self {
-            Self::Token(driver) => driver.feed_rows(tokens),
-            Self::Chunk(driver) => driver.feed_rows(tokens),
-        }
-    }
-
-    fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
-        match self {
-            Self::Token(driver) => driver.logits(token),
-            Self::Chunk(driver) => driver.logits(token),
-        }
-    }
-
-    fn fed(&self) -> usize {
-        match self {
-            Self::Token(driver) => driver.fed(),
-            Self::Chunk(driver) => driver.fed(),
-        }
-    }
-
-    fn reset(&mut self) -> Result<(), EngError> {
-        match self {
-            Self::Token(driver) => driver.reset(),
-            Self::Chunk(driver) => driver.reset(),
-        }
+    fwd_step! {
+        fn feed(&mut self, token: u32) -> Result<(), EngError>;
+        fn feed_rows(&mut self, tokens: &[u32]) -> Result<(), EngError>;
+        fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError>;
+        fn compact_row(&mut self, token: u32, selected: u32, sampler_vocab: usize) -> Result<Option<crate::family::scoring::CompactRow>, EngError>;
+        fn compact_rows_batch(&mut self, inputs: &[u32], selected: &[u32], sampler_vocab: usize) -> Result<Option<Vec<crate::family::scoring::CompactRow>>, EngError>;
+        fn reset(&mut self) -> Result<(), EngError>;
     }
 }
 
 impl StepperPositions for StepDriver {
-    fn positions(&self) -> usize {
-        match self {
-            Self::Token(driver) => driver.positions(),
-            Self::Chunk(driver) => driver.positions(),
-        }
-    }
+    fwd_step! { fn positions(&self) -> usize; }
 }
 
 impl ResumesState for StepDriver {
-    fn resume_generation(&self) -> u64 {
-        match self {
-            Self::Token(driver) => driver.resume_generation(),
-            Self::Chunk(driver) => driver.resume_generation(),
-        }
+    fwd_step! {
+        fn resume_generation(&self) -> u64;
+        fn rung_miss_line(&self) -> Option<String>;
+        fn discard_decode_step(&self);
+        fn resume_host_bytes(&self) -> u64;
+        fn save_resume(&self) -> Result<ResumeSnapshot, EngError>;
+        fn snapshot_shape(&self) -> Option<Result<crate::family::step::snapshot::SnapshotShape, EngError>>;
+        fn export_full_snapshot(&self) -> Result<Option<crate::family::step::snapshot::StateSnapshot>, EngError>;
     }
-
+    fwd_step! {
+        fn restore_resume(&mut self, snapshot: &ResumeSnapshot) -> Result<(), EngError>;
+        fn import_full_snapshot(&mut self, snap: &crate::family::step::snapshot::StateSnapshot) -> Result<(), EngError>;
+    }
     fn bank_snapshot(&self) -> Option<crate::sched::job::PrefillBankReport> {
         StepDriver::bank_snapshot(self)
-    }
-
-    fn rung_miss_line(&self) -> Option<String> {
-        match self {
-            Self::Token(driver) => driver.rung_miss_line(),
-            Self::Chunk(driver) => driver.rung_miss_line(),
-        }
-    }
-
-    fn discard_decode_step(&self) {
-        match self {
-            Self::Token(driver) => driver.discard_decode_step(),
-            Self::Chunk(driver) => driver.discard_decode_step(),
-        }
-    }
-
-    fn resume_host_bytes(&self) -> u64 {
-        match self {
-            Self::Token(driver) => driver.resume_host_bytes(),
-            Self::Chunk(driver) => driver.resume_host_bytes(),
-        }
-    }
-
-    fn save_resume(&self) -> Result<ResumeSnapshot, EngError> {
-        match self {
-            Self::Token(driver) => driver.save_resume(),
-            Self::Chunk(driver) => driver.save_resume(),
-        }
-    }
-
-    fn restore_resume(&mut self, snapshot: &ResumeSnapshot) -> Result<(), EngError> {
-        match self {
-            Self::Token(driver) => driver.restore_resume(snapshot),
-            Self::Chunk(driver) => driver.restore_resume(snapshot),
-        }
-    }
-
-    fn snapshot_shape(
-        &self,
-    ) -> Option<Result<crate::family::step::snapshot::SnapshotShape, EngError>> {
-        match self {
-            Self::Token(driver) => driver.snapshot_shape(),
-            Self::Chunk(driver) => driver.snapshot_shape(),
-        }
-    }
-
-    fn export_full_snapshot(
-        &self,
-    ) -> Result<Option<crate::family::step::snapshot::StateSnapshot>, EngError> {
-        match self {
-            Self::Token(driver) => driver.export_full_snapshot(),
-            Self::Chunk(driver) => driver.export_full_snapshot(),
-        }
-    }
-
-    fn import_full_snapshot(
-        &mut self,
-        snap: &crate::family::step::snapshot::StateSnapshot,
-    ) -> Result<(), EngError> {
-        match self {
-            Self::Token(driver) => driver.import_full_snapshot(snap),
-            Self::Chunk(driver) => driver.import_full_snapshot(snap),
-        }
     }
 }
 forward_owner!(enum StepDriver, Token, Chunk);
 
-impl StepDriver {
-    /// The bank's miss count for the per-job report.
-    pub(super) fn bank_misses(&self) -> u64 {
-        match self {
-            Self::Token(driver) => driver.device().bank_misses(),
-            Self::Chunk(driver) => driver.device().bank_misses(),
-        }
-    }
+macro_rules! fwd_device {
+    ($($(#[$meta:meta])* fn $name:ident(&self) -> $ret:ty;)*) => {
+        $($(#[$meta])* pub(super) fn $name(&self) -> $ret {
+            match self { Self::Token(d) => d.device().$name(), Self::Chunk(d) => d.device().$name() }
+        })*
+    };
+}
 
-    /// The bank's lifetime counters for the request log's `prefill_bank_*` keys (log-only):
-    /// the counters of whichever driver mode holds the device.
+impl StepDriver {
+    fwd_device! {
+        fn bank_misses(&self) -> u64;
+        #[cfg(test)] fn kernel_launches(&self) -> crate::kernels::single_row::SingleRowLaunches;
+        #[cfg(test)] fn single_row_kernel_name(&self) -> Result<&'static str, EngError>;
+        #[cfg(test)] fn placement_digest(&self) -> (u32, String);
+    }
     pub(super) fn bank_snapshot(&self) -> Option<crate::sched::job::PrefillBankReport> {
         match self {
-            Self::Token(driver) => ResumesState::bank_snapshot(driver),
-            Self::Chunk(driver) => ResumesState::bank_snapshot(driver),
+            Self::Token(d) => ResumesState::bank_snapshot(d),
+            Self::Chunk(d) => ResumesState::bank_snapshot(d),
         }
     }
-
-    /// The single-row kernel counters, for the device tests.
-    #[cfg(test)]
-    pub(super) fn kernel_launches(&self) -> crate::kernels::single_row::SingleRowLaunches {
-        match self {
-            Self::Token(driver) => driver.device().kernel_launches(),
-            Self::Chunk(driver) => driver.device().kernel_launches(),
-        }
-    }
-
-    /// The single-row kernel name, for the device tests (both devices expose it).
-    #[cfg(test)]
-    pub(super) fn single_row_kernel_name(&self) -> Result<&'static str, EngError> {
-        match self {
-            Self::Token(driver) => driver.device().single_row_kernel_name(),
-            Self::Chunk(driver) => driver.device().single_row_kernel_name(),
-        }
-    }
-
-    /// The bank's placement digest (slots per layer, SHA-256 of the resident set at load):
-    /// the state a run record's step-0 logits hash compares at.
-    #[cfg(test)]
-    pub(super) fn placement_digest(&self) -> (u32, String) {
-        match self {
-            Self::Token(driver) => driver.device().placement_digest(),
-            Self::Chunk(driver) => driver.device().placement_digest(),
-        }
-    }
-
-    /// The last step's stage times, for the driver device tests. The chunk driver does not
-    /// track stage times; the stage table runs on the token driver.
     pub(super) fn last_times(&self) -> TokenTimes {
         match self {
-            Self::Token(driver) => driver.last_times(),
+            Self::Token(d) => d.last_times(),
             Self::Chunk(_) => TokenTimes::default(),
         }
     }

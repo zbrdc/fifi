@@ -1166,6 +1166,66 @@ pub(crate) fn compact_row_from_device_range(
     Ok(compact_row_from_score(score))
 }
 
+#[cfg(feature = "native-cuda")]
+pub(crate) fn compact_rows_from_device_range(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    logits: DeviceRange<'_>,
+    vocab: usize,
+    sampler_vocab: usize,
+    selected: &[u32],
+) -> Result<Vec<CompactRow>, EngError> {
+    check_compact_vocab(vocab, sampler_vocab)?;
+    let m = selected.len();
+    if m == 0 {
+        return Ok(Vec::new());
+    }
+    if let Some(&bad) = selected.iter().find(|&&id| id as usize >= sampler_vocab) {
+        return Err(EngError::BadRequest(format!(
+            "score: selected token {bad} is outside sampler_vocab {sampler_vocab}"
+        )));
+    }
+    let row_bytes = vocab
+        .checked_mul(4)
+        .ok_or_else(|| EngError::BadRequest("score: vocabulary overflows bytes".into()))?;
+    let compact_bytes = m
+        .checked_mul(60)
+        .ok_or_else(|| EngError::BadRequest("score: compact batch overflows bytes".into()))?;
+    let out = ctx.allocate(compact_bytes)?;
+    let step = CudaContext::ROW_SCORE_BATCH_MAX;
+    for off in (0..m).step_by(step) {
+        let take = step.min(m - off);
+        ctx.row_score_batch_launch(
+            stream,
+            logits.slice(off * row_bytes, take * row_bytes)?,
+            vocab,
+            sampler_vocab,
+            &selected[off..off + take],
+            out.range(off * 60, take * 60)?,
+        )?;
+    }
+    Ok(ctx
+        .row_score_batch_readback(stream, &out, m, sampler_vocab)?
+        .into_iter()
+        .map(compact_row_from_score)
+        .collect())
+}
+
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+pub(crate) fn check_compact_row_token(
+    vocab: usize,
+    sampler_vocab: usize,
+    selected: u32,
+) -> Result<(), EngError> {
+    check_compact_vocab(vocab, sampler_vocab)?;
+    if selected as usize >= sampler_vocab {
+        return Err(EngError::BadRequest(format!(
+            "score: selected token {selected} is outside sampler_vocab {sampler_vocab}"
+        )));
+    }
+    Ok(())
+}
+
 /// Validates upfront bounds for a batched compact-scoring chunk before any device KV/recurrent
 /// state is mutated. Returns `Ok(true)` when the chunk is eligible for batched scoring
 /// (`2..=max_batch`), `Ok(false)` when callers should fall back to single-row scoring.
@@ -3602,5 +3662,60 @@ mod compact_device_tests {
             check_compact_batch_tokens("raon1", (&[1, 2], &[3, 4]), (0, 16), (100, 101, 8))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn check_compact_row_token_validates_bounds() {
+        check_compact_row_token(100, 90, 0).unwrap();
+        check_compact_row_token(100, 90, 89).unwrap();
+        assert!(check_compact_row_token(100, 90, 90).is_err());
+        assert!(check_compact_row_token(100, 101, 0).is_err());
+        assert!(check_compact_row_token(100, 1, 0).is_err());
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn compact_rows_from_device_range_matches_single_row_bit_identically() {
+        if !crate::kernels::cuda::device_present("compact_rows_from_device_range") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda context");
+        let stream = ctx.stream().expect("cuda stream");
+        let (vocab, sampler_vocab, m) = (128usize, 113usize, 7usize);
+        let selected: [u32; 7] = [0, 7, 19, 42, 77, 99, 112];
+        let logits: Vec<f32> = (0..m * vocab)
+            .map(|i| ((i as f32) * 0.21).sin() * 4.5 + ((i % 13) as f32) * 0.3)
+            .collect();
+        let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let buf = ctx.upload(&bytes).expect("upload logits");
+        let range = buf.range(0, buf.bytes()).expect("range");
+        assert!(
+            compact_rows_from_device_range(&ctx, &stream, range, vocab, sampler_vocab, &[113])
+                .is_err()
+        );
+        let batch =
+            compact_rows_from_device_range(&ctx, &stream, range, vocab, sampler_vocab, &selected)
+                .expect("batched compact rows");
+        assert_eq!(batch.len(), m);
+        for (row, &sel) in selected.iter().enumerate() {
+            let single = compact_row_from_device_range(
+                &ctx,
+                &stream,
+                range.slice(row * vocab * 4, vocab * 4).expect("row slice"),
+                vocab,
+                sampler_vocab,
+                sel,
+            )
+            .expect("single compact row");
+            assert_eq!(
+                batch[row].selected_logprob.to_bits(),
+                single.selected_logprob.to_bits()
+            );
+            assert_eq!(batch[row].entropy.to_bits(), single.entropy.to_bits());
+            assert_eq!(batch[row].argmax, single.argmax);
+            assert_eq!(batch[row].runner_up, single.runner_up);
+            assert_eq!(batch[row].margin.to_bits(), single.margin.to_bits());
+            assert_eq!(batch[row].top, single.top);
+        }
     }
 }

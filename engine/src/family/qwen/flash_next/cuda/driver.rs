@@ -231,6 +231,38 @@ pub(super) trait StateIo {
     }
 }
 
+pub(super) fn driver_resume_host_bytes<D: StateIo, F: TokenFeeds>(device: &D, feeds: &F) -> u64 {
+    let (h, r) = feeds.ple_state().unwrap_or((&[], &[]));
+    device.fixed_state_bytes() + (h.len() + r.len()) as u64 * 4
+}
+
+pub(super) fn driver_save_resume<D: StateIo, F: TokenFeeds>(
+    device: &D,
+    feeds: &F,
+    pos: usize,
+) -> Result<ResumeSnapshot> {
+    let parts = device.read_fixed_state()?;
+    let (h, r) = feeds.ple_state().unwrap_or((&[], &[]));
+    Ok(ResumeSnapshot {
+        parts,
+        pos,
+        ple_history: h.to_vec(),
+        ple_ring: r.to_vec(),
+    })
+}
+
+pub(super) fn driver_restore_resume<D: StateIo, F: TokenFeeds>(
+    device: &mut D,
+    feeds: &mut F,
+    snap: &ResumeSnapshot,
+) -> Result<()> {
+    device.write_fixed_state(&snap.parts)?;
+    if !snap.ple_ring.is_empty() {
+        feeds.ple_resume(&snap.ple_history, &snap.ple_ring)?;
+    }
+    Ok(())
+}
+
 pub(super) fn driver_snapshot_shape<D: StateIo, F: TokenFeeds>(
     device: &D,
     feeds: &F,
@@ -659,11 +691,7 @@ impl<D: TokenDevice, F: TokenFeeds> TokenStepper for TokenDriver<D, F> {
         let Some(vocab) = self.device.compact_vocab() else {
             return Ok(None);
         };
-        if !(2..=vocab).contains(&sampler_vocab) {
-            return Err(EngError::BadRequest(format!(
-                "score: sampler vocabulary {sampler_vocab} is outside 2..={vocab}"
-            )));
-        }
+        crate::family::step::stepper::check_compact_row_token(vocab, sampler_vocab, selected)?;
         match self.run_token(
             token,
             HeadRequest::Compact {
@@ -709,32 +737,18 @@ impl<D: TokenDevice + StateIo, F: TokenFeeds> ResumesState for TokenDriver<D, F>
     }
 
     fn save_resume(&self) -> Result<ResumeSnapshot> {
-        let parts = self.device.read_fixed_state()?;
-        let (ple_history, ple_ring) = self.feeds.ple_state().unwrap_or((&[], &[]));
-        Ok(ResumeSnapshot {
-            parts,
-            pos: self.pos,
-            ple_history: ple_history.to_vec(),
-            ple_ring: ple_ring.to_vec(),
-        })
+        driver_save_resume(&self.device, &self.feeds, self.pos)
     }
 
     fn restore_resume(&mut self, snapshot: &ResumeSnapshot) -> Result<()> {
-        self.device.write_fixed_state(&snapshot.parts)?;
-        if !snapshot.ple_ring.is_empty() {
-            self.feeds
-                .ple_resume(&snapshot.ple_history, &snapshot.ple_ring)?;
-        }
+        driver_restore_resume(&mut self.device, &mut self.feeds, snapshot)?;
         self.pos = snapshot.pos;
         self.poisoned = false;
         Ok(())
     }
 
     fn resume_host_bytes(&self) -> u64 {
-        let (ple_history, ple_ring) = self.feeds.ple_state().unwrap_or((&[], &[]));
-        let history = (ple_history.len() as u64) * std::mem::size_of::<u32>() as u64;
-        let ring = (ple_ring.len() as u64) * std::mem::size_of::<f32>() as u64;
-        self.device.fixed_state_bytes() + history + ring
+        driver_resume_host_bytes(&self.device, &self.feeds)
     }
 
     fn snapshot_shape(&self) -> Option<Result<crate::family::step::snapshot::SnapshotShape>> {
