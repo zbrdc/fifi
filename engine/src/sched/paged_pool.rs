@@ -2,7 +2,8 @@
 //! sequence forking, deferred unpin fences, and a separate non-pageable
 //! per-sequence state-slot allocator.
 
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Borrow;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::EngError;
 
@@ -19,20 +20,39 @@ pub struct PrefixMatch {
     pub matched_tokens: usize,
 }
 
-/// Node in the content-addressed prefix trie (`PrefixBlockCache`).
+/// Immutable token-block key enabling zero-allocation `&[u32]` lookups in [`HashMap`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TokenBlockKey(Box<[u32]>);
+
+impl Borrow<[u32]> for TokenBlockKey {
+    fn borrow(&self) -> &[u32] {
+        &self.0
+    }
+}
+
+/// Arena-allocated node in the content-addressed prefix trie (`PrefixBlockCache`).
 #[derive(Debug, Clone)]
 struct TrieNode {
     physical_block: u32,
-    children: BTreeMap<Vec<u32>, TrieNode>,
+    parent: Option<usize>,
+    key_in_parent: TokenBlockKey,
+    children: HashMap<TokenBlockKey, usize>,
     last_access_tick: u64,
 }
 
 /// Content-addressed in-VRAM prefix block cache coordinated with [`PagedBlockPool`].
+///
+/// Uses an arena-indexed trie with `O(1)` physical-block lookup (`block_to_node`) and an
+/// ordered leaf LRU index (`leaf_lru`) so prefix matching, physical remapping, and long-context
+/// (`128K-1M`) LRU eviction avoid full-trie scans and per-node path cloning.
 pub struct PrefixBlockCache {
     block_size: usize,
     namespace: [u8; 32],
-    root: BTreeMap<Vec<u32>, TrieNode>,
-    cached_set: HashMap<u32, usize>,
+    root: HashMap<TokenBlockKey, usize>,
+    nodes: Vec<Option<TrieNode>>,
+    free_slots: Vec<usize>,
+    block_to_node: HashMap<u32, usize>,
+    leaf_lru: BTreeSet<(u64, u32)>,
     next_tick: u64,
 }
 
@@ -47,8 +67,11 @@ impl PrefixBlockCache {
         Ok(Self {
             block_size,
             namespace,
-            root: BTreeMap::new(),
-            cached_set: HashMap::new(),
+            root: HashMap::new(),
+            nodes: Vec::new(),
+            free_slots: Vec::new(),
+            block_to_node: HashMap::new(),
+            leaf_lru: BTreeSet::new(),
             next_tick: 1,
         })
     }
@@ -65,31 +88,21 @@ impl PrefixBlockCache {
 
     /// Number of cached nodes in the trie.
     pub fn cached_blocks(&self) -> usize {
-        self.cached_set.len()
+        self.block_to_node.len()
     }
 
     /// True iff physical block `phys_block` currently holds a cache pin inside this trie.
     pub fn contains_physical_block(&self, phys_block: u32) -> bool {
-        self.cached_set.contains_key(&phys_block)
+        self.block_to_node.contains_key(&phys_block)
     }
 
     /// Number of cached nodes whose physical block has `refcount == 1` (owned solely by cache)
     /// and which have no children, making them immediately evictable idle leaf nodes.
     pub fn evictable_blocks(&self, pool: &PagedBlockPool) -> usize {
-        fn count_evictable(nodes: &BTreeMap<Vec<u32>, TrieNode>, pool: &PagedBlockPool) -> usize {
-            let mut c = 0;
-            for node in nodes.values() {
-                if node.children.is_empty() {
-                    if pool.refcount(node.physical_block) == Some(1) {
-                        c += 1;
-                    }
-                } else {
-                    c += count_evictable(&node.children, pool);
-                }
-            }
-            c
-        }
-        count_evictable(&self.root, pool)
+        self.leaf_lru
+            .iter()
+            .filter(|&&(_, phys)| pool.refcount(phys) == Some(1))
+            .count()
     }
 
     fn verify_namespace(&self, namespace: &[u8; 32]) -> Result<(), EngError> {
@@ -97,6 +110,68 @@ impl PrefixBlockCache {
             return Err(EngError::BadRequest(
                 "PrefixBlockCache namespace mismatch".to_string(),
             ));
+        }
+        Ok(())
+    }
+
+    fn touch_node_tick(&mut self, idx: usize, tick: u64) {
+        let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) else {
+            return;
+        };
+        if node.last_access_tick == tick {
+            return;
+        }
+        if node.children.is_empty() {
+            self.leaf_lru
+                .remove(&(node.last_access_tick, node.physical_block));
+            node.last_access_tick = tick;
+            self.leaf_lru.insert((tick, node.physical_block));
+        } else {
+            node.last_access_tick = tick;
+        }
+    }
+
+    fn alloc_node(&mut self, node: TrieNode) -> usize {
+        if let Some(slot) = self.free_slots.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        }
+    }
+
+    fn evict_leaf_node(
+        &mut self,
+        pool: &mut PagedBlockPool,
+        tick: u64,
+        phys_block: u32,
+    ) -> Result<(), EngError> {
+        // Release pool pin first so any pool error leaves the trie untouched.
+        pool.release(phys_block)?;
+        self.leaf_lru.remove(&(tick, phys_block));
+        let Some(idx) = self.block_to_node.remove(&phys_block) else {
+            return Err(EngError::BadRequest(format!(
+                "PrefixBlockCache index inconsistency: evicted block {phys_block} missing"
+            )));
+        };
+        let Some(node) = self.nodes.get_mut(idx).and_then(Option::take) else {
+            return Err(EngError::BadRequest(format!(
+                "PrefixBlockCache arena inconsistency: slot {idx} empty for block {phys_block}"
+            )));
+        };
+        self.free_slots.push(idx);
+        if let Some(parent_idx) = node.parent {
+            if let Some(parent) = self.nodes.get_mut(parent_idx).and_then(Option::as_mut) {
+                parent.children.remove(&node.key_in_parent);
+                if parent.children.is_empty() {
+                    self.leaf_lru
+                        .insert((parent.last_access_tick, parent.physical_block));
+                }
+            }
+        } else {
+            self.root.remove(&node.key_in_parent);
         }
         Ok(())
     }
@@ -138,27 +213,33 @@ impl PrefixBlockCache {
             });
         }
 
-        // Pass 1: read-only walk + refcount headroom pre-validation.
+        // Pass 1: single-pass zero-allocation trie lookup + refcount headroom pre-validation.
         let mut shared_blocks = Vec::new();
-        let mut required_pins: HashMap<u32, u32> = HashMap::new();
-        let mut curr_read = &self.root;
+        let mut matched_nodes = Vec::new();
+        let mut curr_map = &self.root;
         for block_idx in 0..max_full_blocks {
             let start = block_idx * self.block_size;
             let end = start + self.block_size;
-            let Some(node) = curr_read.get(&prompt[start..end]) else {
+            let Some(&node_idx) = curr_map.get(&prompt[start..end]) else {
                 break;
+            };
+            let Some(node) = self.nodes.get(node_idx).and_then(Option::as_ref) else {
+                return Err(EngError::BadRequest(format!(
+                    "PrefixBlockCache arena inconsistency at slot {node_idx}"
+                )));
             };
             let phys = node.physical_block;
             pool.validate_live_block(phys)?;
-            let entry = required_pins.entry(phys).or_insert(0);
-            *entry = entry.saturating_add(1);
-            if pool.refcounts[phys as usize].checked_add(*entry).is_none() {
+            // Every trie node owns a unique physical_block (enforced by `block_to_node`), so
+            // matching a prefix path pins each physical block at most once.
+            if pool.refcounts[phys as usize].checked_add(1).is_none() {
                 return Err(EngError::MemoryPlan(format!(
                     "block {phys} reference count would overflow on match_prefix"
                 )));
             }
             shared_blocks.push(phys);
-            curr_read = &node.children;
+            matched_nodes.push(node_idx);
+            curr_map = &node.children;
         }
 
         if shared_blocks.is_empty() {
@@ -168,19 +249,12 @@ impl PrefixBlockCache {
             });
         }
 
-        // Pass 2: commit pins and LRU ticks (infallible after pre-validation).
+        // Pass 2: commit pins and LRU ticks in O(1) per node via arena indices (no second walk).
         let tick = self.next_tick;
         self.next_tick = self.next_tick.saturating_add(1);
-        let mut curr_mut = &mut self.root;
-        for (block_idx, &phys) in shared_blocks.iter().enumerate() {
-            let start = block_idx * self.block_size;
-            let end = start + self.block_size;
-            let node = curr_mut
-                .get_mut(&prompt[start..end])
-                .expect("matched node verified in pass 1");
+        for (&node_idx, &phys) in matched_nodes.iter().zip(shared_blocks.iter()) {
             let _ = pool.pin(phys)?;
-            node.last_access_tick = tick;
-            curr_mut = &mut node.children;
+            self.touch_node_tick(node_idx, tick);
         }
 
         let matched_tokens = shared_blocks.len() * self.block_size;
@@ -223,21 +297,28 @@ impl PrefixBlockCache {
             return Ok(0);
         }
 
-        // Pass 1: validate every candidate block, determine which suffix of blocks will be
-        // newly inserted into the trie, and reject duplicate physical blocks across distinct
-        // cached trie nodes before mutating `self` or `pool`.
-        let mut curr_read: Option<&BTreeMap<Vec<u32>, TrieNode>> = Some(&self.root);
-        let mut new_pins: HashMap<u32, usize> = HashMap::new();
+        // Pass 1: validate every candidate block, collect existing matched prefix nodes with zero
+        // allocation, and reject duplicate physical blocks across distinct cached trie nodes before
+        // mutating `self` or `pool`.
+        let mut curr_read: Option<&HashMap<TokenBlockKey, usize>> = Some(&self.root);
+        let mut existing_nodes: Vec<usize> = Vec::new();
+        let mut new_pins: HashSet<u32> = HashSet::new();
         for (b, &phys_block) in blocks.iter().take(full_blocks).enumerate() {
             pool.validate_live_block(phys_block)?;
             let start = b * self.block_size;
             let end = start + self.block_size;
-            let existing = curr_read.and_then(|m| m.get(&tokens[start..end]));
-            if let Some(node) = existing {
+            let existing = curr_read.and_then(|m| m.get(&tokens[start..end]).copied());
+            if let Some(node_idx) = existing {
+                let Some(node) = self.nodes.get(node_idx).and_then(Option::as_ref) else {
+                    return Err(EngError::BadRequest(format!(
+                        "PrefixBlockCache arena inconsistency at slot {node_idx}"
+                    )));
+                };
+                existing_nodes.push(node_idx);
                 curr_read = Some(&node.children);
             } else {
                 curr_read = None;
-                if self.cached_set.contains_key(&phys_block) || new_pins.contains_key(&phys_block) {
+                if self.block_to_node.contains_key(&phys_block) || new_pins.contains(&phys_block) {
                     return Err(EngError::BadRequest(format!(
                         "physical block {phys_block} is already registered at another prefix node"
                     )));
@@ -247,32 +328,50 @@ impl PrefixBlockCache {
                         "block {phys_block} reference count would overflow on insert_prefix"
                     )));
                 }
-                new_pins.insert(phys_block, b);
+                new_pins.insert(phys_block);
             }
         }
 
-        // Pass 2: apply mutations atomically.
+        // Pass 2: apply mutations atomically; allocate keys ONLY for newly inserted suffix nodes.
         let tick = self.next_tick;
         self.next_tick = self.next_tick.saturating_add(1);
+        for &node_idx in &existing_nodes {
+            self.touch_node_tick(node_idx, tick);
+        }
+        let mut parent_idx = existing_nodes.last().copied();
         let mut newly_cached = 0;
-        let mut curr_nodes = &mut self.root;
-        for (b, &phys_block) in blocks.iter().take(full_blocks).enumerate() {
+        for (b, &phys_block) in blocks
+            .iter()
+            .take(full_blocks)
+            .enumerate()
+            .skip(existing_nodes.len())
+        {
             let start = b * self.block_size;
             let end = start + self.block_size;
-            let chunk = tokens[start..end].to_vec();
-            let is_new = !curr_nodes.contains_key(&chunk);
-            if is_new {
-                let _ = pool.pin(phys_block)?;
-                self.cached_set.insert(phys_block, 1);
-                newly_cached += 1;
-            }
-            let node = curr_nodes.entry(chunk).or_insert_with(|| TrieNode {
+            let key = TokenBlockKey(tokens[start..end].into());
+            let _ = pool.pin(phys_block)?;
+            let child_idx = self.alloc_node(TrieNode {
                 physical_block: phys_block,
-                children: BTreeMap::new(),
+                parent: parent_idx,
+                key_in_parent: key.clone(),
+                children: HashMap::new(),
                 last_access_tick: tick,
             });
-            node.last_access_tick = tick;
-            curr_nodes = &mut node.children;
+            if let Some(p_idx) = parent_idx {
+                if let Some(parent) = self.nodes.get_mut(p_idx).and_then(Option::as_mut) {
+                    if parent.children.is_empty() {
+                        self.leaf_lru
+                            .remove(&(parent.last_access_tick, parent.physical_block));
+                    }
+                    parent.children.insert(key, child_idx);
+                }
+            } else {
+                self.root.insert(key, child_idx);
+            }
+            self.block_to_node.insert(phys_block, child_idx);
+            self.leaf_lru.insert((tick, phys_block));
+            newly_cached += 1;
+            parent_idx = Some(child_idx);
         }
 
         Ok(newly_cached)
@@ -288,14 +387,14 @@ impl PrefixBlockCache {
         let mut evicted_count = 0;
 
         while pool.available_blocks() < target_available {
-            let Some((path, phys_block)) = Self::find_oldest_evictable_leaf(&self.root, pool)
+            let Some(&(tick, phys_block)) = self
+                .leaf_lru
+                .iter()
+                .find(|&&(_, phys)| pool.refcount(phys) == Some(1))
             else {
                 break;
             };
-
-            Self::remove_node_path(&mut self.root, &path);
-            self.cached_set.remove(&phys_block);
-            pool.release(phys_block)?;
+            self.evict_leaf_node(pool, tick, phys_block)?;
             evicted_count += 1;
         }
 
@@ -312,12 +411,12 @@ impl PrefixBlockCache {
     ) -> Result<usize, EngError> {
         let mut evicted_count = 0;
 
-        while let Some((path, phys_block)) =
-            Self::find_oldest_evictable_leaf_above(&self.root, pool, threshold_block)
+        while let Some(&(tick, phys_block)) = self
+            .leaf_lru
+            .iter()
+            .find(|&&(_, phys)| phys >= threshold_block && pool.refcount(phys) == Some(1))
         {
-            Self::remove_node_path(&mut self.root, &path);
-            self.cached_set.remove(&phys_block);
-            pool.release(phys_block)?;
+            self.evict_leaf_node(pool, tick, phys_block)?;
             evicted_count += 1;
         }
 
@@ -333,40 +432,29 @@ impl PrefixBlockCache {
         old_block: u32,
         new_block: u32,
     ) -> Result<bool, EngError> {
-        if !self.cached_set.contains_key(&old_block) {
+        let Some(&idx) = self.block_to_node.get(&old_block) else {
             return Ok(false);
-        }
+        };
         if old_block == new_block {
             return Ok(true);
         }
-        if self.cached_set.contains_key(&new_block) {
+        if self.block_to_node.contains_key(&new_block) {
             return Err(EngError::BadRequest(format!(
                 "PrefixBlockCache remap target block {new_block} is already cached"
             )));
         }
-        fn replace_in(
-            nodes: &mut BTreeMap<Vec<u32>, TrieNode>,
-            old_block: u32,
-            new_block: u32,
-        ) -> bool {
-            for node in nodes.values_mut() {
-                if node.physical_block == old_block {
-                    node.physical_block = new_block;
-                    return true;
-                }
-                if replace_in(&mut node.children, old_block, new_block) {
-                    return true;
-                }
-            }
-            false
-        }
-        if !replace_in(&mut self.root, old_block, new_block) {
+        let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) else {
             return Err(EngError::BadRequest(format!(
                 "PrefixBlockCache index inconsistency: block {old_block} missing from trie"
             )));
+        };
+        if node.children.is_empty() {
+            self.leaf_lru.remove(&(node.last_access_tick, old_block));
+            self.leaf_lru.insert((node.last_access_tick, new_block));
         }
-        self.cached_set.remove(&old_block);
-        self.cached_set.insert(new_block, 1);
+        node.physical_block = new_block;
+        self.block_to_node.remove(&old_block);
+        self.block_to_node.insert(new_block, idx);
         Ok(true)
     }
 
@@ -381,104 +469,6 @@ impl PrefixBlockCache {
             let _ = self.evict_lru(pool, n)?;
         }
         pool.allocate(n)
-    }
-
-    fn find_oldest_evictable_leaf_above(
-        nodes: &BTreeMap<Vec<u32>, TrieNode>,
-        pool: &PagedBlockPool,
-        threshold_block: u32,
-    ) -> Option<(Vec<Vec<u32>>, u32)> {
-        let mut oldest_tick: Option<u64> = None;
-        let mut best_path: Option<(Vec<Vec<u32>>, u32)> = None;
-
-        fn walk(
-            nodes: &BTreeMap<Vec<u32>, TrieNode>,
-            pool: &PagedBlockPool,
-            threshold_block: u32,
-            prefix: &mut Vec<Vec<u32>>,
-            oldest_tick: &mut Option<u64>,
-            best_path: &mut Option<(Vec<Vec<u32>>, u32)>,
-        ) {
-            for (chunk, node) in nodes {
-                prefix.push(chunk.clone());
-                if node.children.is_empty() {
-                    if node.physical_block >= threshold_block
-                        && pool.refcount(node.physical_block) == Some(1)
-                        && oldest_tick.is_none_or(|t| node.last_access_tick < t)
-                    {
-                        *oldest_tick = Some(node.last_access_tick);
-                        *best_path = Some((prefix.clone(), node.physical_block));
-                    }
-                } else {
-                    walk(
-                        &node.children,
-                        pool,
-                        threshold_block,
-                        prefix,
-                        oldest_tick,
-                        best_path,
-                    );
-                }
-                prefix.pop();
-            }
-        }
-
-        let mut prefix = Vec::new();
-        walk(
-            nodes,
-            pool,
-            threshold_block,
-            &mut prefix,
-            &mut oldest_tick,
-            &mut best_path,
-        );
-        best_path
-    }
-
-    fn find_oldest_evictable_leaf(
-        nodes: &BTreeMap<Vec<u32>, TrieNode>,
-        pool: &PagedBlockPool,
-    ) -> Option<(Vec<Vec<u32>>, u32)> {
-        let mut oldest_tick: Option<u64> = None;
-        let mut best_path: Option<(Vec<Vec<u32>>, u32)> = None;
-
-        fn walk(
-            nodes: &BTreeMap<Vec<u32>, TrieNode>,
-            pool: &PagedBlockPool,
-            prefix: &mut Vec<Vec<u32>>,
-            oldest_tick: &mut Option<u64>,
-            best_path: &mut Option<(Vec<Vec<u32>>, u32)>,
-        ) {
-            for (chunk, node) in nodes {
-                prefix.push(chunk.clone());
-                if node.children.is_empty() {
-                    if pool.refcount(node.physical_block) == Some(1)
-                        && oldest_tick.is_none_or(|t| node.last_access_tick < t)
-                    {
-                        *oldest_tick = Some(node.last_access_tick);
-                        *best_path = Some((prefix.clone(), node.physical_block));
-                    }
-                } else {
-                    walk(&node.children, pool, prefix, oldest_tick, best_path);
-                }
-                prefix.pop();
-            }
-        }
-
-        let mut prefix = Vec::new();
-        walk(nodes, pool, &mut prefix, &mut oldest_tick, &mut best_path);
-        best_path
-    }
-
-    fn remove_node_path(nodes: &mut BTreeMap<Vec<u32>, TrieNode>, path: &[Vec<u32>]) {
-        if path.is_empty() {
-            return;
-        }
-        if path.len() == 1 {
-            nodes.remove(&path[0]);
-        } else if let Some(child) = nodes.get_mut(&path[0]) {
-            Self::remove_node_path(&mut child.children, &path[1..]);
-        }
     }
 }
 
@@ -2165,5 +2155,92 @@ mod tests {
         assert_eq!(pool.usable_blocks(), 4);
         assert_eq!(pool.refcount(5), None);
         assert_eq!(pool.refcount(low[0]), Some(2));
+    }
+
+    #[test]
+    fn prefix_block_cache_long_context_256k_eviction_remap_and_slot_reuse() {
+        // 256K context (2,048 blocks of 128 tokens) plus second branch to exercise cascading
+        // O(log N) LRU eviction, O(1) physical remap, arena slot recycling, and strict LRU order.
+        let block_size = 128usize;
+        let depth = 2048usize;
+        let mut pool = PagedBlockPool::new(depth + 65).expect("pool");
+        let mut cache = PrefixBlockCache::new(block_size, [0x77; 32]).expect("cache");
+
+        let tokens_a: Vec<u32> = (0..(depth * block_size) as u32).collect();
+        let blocks_a = pool.allocate(depth).expect("alloc 256k");
+        let inserted = cache
+            .insert_prefix(&mut pool, &tokens_a, &blocks_a)
+            .expect("insert 256k");
+        assert_eq!(inserted, depth);
+        assert_eq!(cache.cached_blocks(), depth);
+
+        // Re-inserting an identical prefix must be a zero-growth no-op.
+        let inserted_again = cache
+            .insert_prefix(&mut pool, &tokens_a, &blocks_a)
+            .expect("re-insert 256k");
+        assert_eq!(inserted_again, 0);
+        assert_eq!(cache.cached_blocks(), depth);
+
+        // Match full 256K prefix (leave_tail = 1 -> 2,047 full blocks matched).
+        let m = cache
+            .match_prefix(&mut pool, &tokens_a, 1)
+            .expect("match 256k");
+        assert_eq!(m.shared_blocks.len(), depth - 1);
+        assert_eq!(m.matched_tokens, (depth - 1) * block_size);
+        pool.release_all(&m.shared_blocks)
+            .expect("release match pins");
+
+        // Remap the deepest leaf block in O(1) and verify subsequent match resolves the new id.
+        let old_leaf = *blocks_a.last().unwrap();
+        let spare = pool.allocate(1).expect("spare")[0];
+        assert!(
+            cache
+                .remap_physical_block(old_leaf, spare)
+                .expect("remap leaf")
+        );
+        pool.remap_live_block(old_leaf, spare)
+            .expect("remap live leaf");
+        assert!(!cache.contains_physical_block(old_leaf));
+        assert!(cache.contains_physical_block(spare));
+        let mut blocks_a_live = blocks_a;
+        *blocks_a_live.last_mut().unwrap() = spare;
+        let mut prompt_plus_one = tokens_a.clone();
+        prompt_plus_one.push(u32::MAX);
+        let m_remapped = cache
+            .match_prefix(&mut pool, &prompt_plus_one, 1)
+            .expect("match remapped leaf");
+        assert_eq!(m_remapped.shared_blocks.last(), Some(&spare));
+        pool.release_all(&m_remapped.shared_blocks)
+            .expect("release remapped");
+
+        // Drop session pins so all 2,048 cached blocks become idle (refcount == 1).
+        pool.release_all(&blocks_a_live)
+            .expect("release session pins");
+        assert_eq!(cache.evictable_blocks(&pool), 1);
+
+        // Cascading eviction of 1,024 blocks from the 2,048-deep chain must complete in O(N log N)
+        // and leave the upper 1,024 prefix blocks intact.
+        let avail_before = pool.available_blocks();
+        let evicted = cache
+            .evict_lru(&mut pool, avail_before + 1024)
+            .expect("evict 1024");
+        assert_eq!(evicted, 1024);
+        assert_eq!(cache.cached_blocks(), depth - 1024);
+        assert_eq!(cache.evictable_blocks(&pool), 1);
+
+        // Re-insert a new 64-block branch to verify arena free-slot recycling preserves exact counts.
+        let tokens_b: Vec<u32> = (0..(64 * block_size) as u32)
+            .map(|x| x.wrapping_add(10_000_000))
+            .collect();
+        let blocks_b = pool.allocate(64).expect("alloc branch b");
+        assert_eq!(
+            cache
+                .insert_prefix(&mut pool, &tokens_b, &blocks_b)
+                .expect("insert branch b"),
+            64
+        );
+        assert_eq!(cache.cached_blocks(), depth - 1024 + 64);
+        pool.release_all(&blocks_b).expect("release b");
+        assert_eq!(cache.evictable_blocks(&pool), 2);
     }
 }
