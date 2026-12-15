@@ -2613,19 +2613,17 @@ impl StepDormantExecutor {
         // When `FIFI_KV_DORMANT_HOST_ATTN=1` is armed, partition RAM-resident cold blocks for
         // direct host-DDR5 AVX-512 partial evaluation (zero cold-KV PCIe transfer) and stream only
         // remaining NVMe-resident blocks over PCIe.
-        let (ram_cold_entries, gpu_cold_blocks): (
-            Vec<(usize, std::sync::Arc<crate::family::parking::ParkedPayload>)>,
-            Vec<(usize, ChunkId)>,
-        ) = if bounded.host_attn.is_some() && !cold_blocks.is_empty() {
-            let pairs: Vec<(usize, ChunkId)> =
-                cold_blocks.iter().map(|&(b, cid, _)| (b, cid)).collect();
-            self.stages.borrow()[cache.slot].partition_ram_cold_payloads_readonly(&pairs)?
-        } else {
-            (
-                Vec::new(),
-                cold_blocks.iter().map(|&(b, cid, _)| (b, cid)).collect(),
-            )
-        };
+        let (ram_cold_entries, gpu_cold_blocks) =
+            if bounded.host_attn.is_some() && !cold_blocks.is_empty() {
+                let pairs: Vec<(usize, ChunkId)> =
+                    cold_blocks.iter().map(|&(b, cid, _)| (b, cid)).collect();
+                self.stages.borrow()[cache.slot].partition_ram_cold_payloads_readonly(&pairs)?
+            } else {
+                (
+                    Vec::new(),
+                    cold_blocks.iter().map(|&(b, cid, _)| (b, cid)).collect(),
+                )
+            };
         let has_ram_partial = !ram_cold_entries.is_empty();
         let host_slots = usize::from(has_ram_partial);
 

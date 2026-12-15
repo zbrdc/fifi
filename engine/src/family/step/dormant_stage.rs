@@ -50,6 +50,14 @@ use crate::family::parking::{
 use crate::kernels::cuda::PinnedPingPong;
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceEvent, DeviceStream, PinnedBuf};
+
+/// Host-RAM-resident cold KV block payload paired with its valid token count.
+#[cfg(feature = "native-cuda")]
+pub(crate) type RamColdEntry = (usize, Arc<ParkedPayload>);
+
+/// Partition of cold blocks into host-RAM payloads (served in DDR5) and non-RAM block descriptors.
+#[cfg(feature = "native-cuda")]
+pub(crate) type RamColdPartition = (Vec<RamColdEntry>, Vec<(usize, ChunkId)>);
 #[cfg(feature = "native-cuda")]
 use crate::sched::dormant_recall::{
     BlockResidency, DormantBlockTracker, RecallPlan, TrackerSnapshot,
@@ -4267,7 +4275,7 @@ impl DormantRecallStage {
     pub(crate) fn partition_ram_cold_payloads_readonly(
         &self,
         blocks: &[(usize, ChunkId)],
-    ) -> Result<(Vec<(usize, Arc<ParkedPayload>)>, Vec<(usize, ChunkId)>), EngError> {
+    ) -> Result<RamColdPartition, EngError> {
         let mut ram_entries = Vec::with_capacity(blocks.len());
         let mut nvme_blocks = Vec::new();
         for &(block_idx, chunk_id) in blocks {
