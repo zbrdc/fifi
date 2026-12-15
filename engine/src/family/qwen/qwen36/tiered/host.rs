@@ -1087,6 +1087,12 @@ impl TieredHost {
         self.guess.is_some()
     }
 
+    /// Deterministic delivery at the same boundary as an arrived worker guess.
+    #[cfg(all(test, feature = "native-cuda"))]
+    pub(crate) fn inject_arrived_advice(&mut self, layer: usize, advice: Vec<u16>) {
+        self.arrived = Some((layer, advice));
+    }
+
     /// The advice the latest `begin_layer` of its target layer consumed, if any: the
     /// runtime takes it to issue the prefetch fills. One-shot.
     pub fn take_arrived_advice(&mut self) -> Option<(usize, Vec<u16>)> {

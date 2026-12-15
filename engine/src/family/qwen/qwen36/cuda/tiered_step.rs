@@ -514,12 +514,13 @@ impl<'w> TieredRuntime<'w> {
 
     /// Grouping redistributes dummy columns after classification (including to
     /// nonzero slots), so the original plan IDs are not a complete reader set.
-    pub(super) fn order_chunk_reads(
+    pub(super) fn routed_chunk_weights(
         &self,
         stream: &DeviceStream,
         layer: usize,
-    ) -> Result<(), EngError> {
-        self.fills.order_reads(stream, layer, None)
+    ) -> Result<MoeLayerWeights<'_>, EngError> {
+        self.fills.order_reads(stream, layer, None)?;
+        self.layer_weights(layer)
     }
 
     /// The weights of `layer` for any MoE launch — the per-token block today, the chunk
@@ -1163,3 +1164,9 @@ mod warm_gate_tests {
         assert!(!unset.fire(4096));
     }
 }
+
+#[cfg(test)]
+#[path = "tiered_reader_probe.rs"]
+mod reader_probe;
+#[cfg(test)]
+pub(super) use reader_probe::exercise_readers;
