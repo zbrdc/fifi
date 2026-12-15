@@ -540,6 +540,34 @@ impl TokenStepper for CpuForward {
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn run_resident_profiled<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<Option<T>, EngError>,
+    ) -> Result<Option<T>, EngError> {
+        self.maybe_probe_decode_vram_pressure()?;
+        let step = self
+            .phase_profile
+            .as_ref()
+            .map(|p| p.begin_decode(self.position()));
+        match run(self) {
+            Ok(Some(out)) => {
+                if let Some(step) = step {
+                    self.finish_profile_step(step, 1);
+                }
+                Ok(Some(out))
+            }
+            Ok(None) => Ok(None),
+            Err(err) => {
+                if let Some(step) = step {
+                    self.finish_profile_step(step, 0);
+                    self.report_profile(false);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     fn compact_row(
         &mut self,
         token: u32,
@@ -549,6 +577,11 @@ impl TokenStepper for CpuForward {
         use crate::family::step::stepper::{check_compact_vocab, compact_row_from_logits};
         let vocab = self.spec.unpadded_vocab_size as usize;
         check_compact_vocab(vocab, sampler_vocab)?;
+        if let Some(row) = self.run_resident_profiled(|s| {
+            s.compact_row_resident_token(token, selected, sampler_vocab)
+        })? {
+            return Ok(Some(row));
+        }
         let logits = TokenStepper::logits(self, token)?;
         compact_row_from_logits(&logits, vocab, sampler_vocab, selected).map(Some)
     }
@@ -578,28 +611,11 @@ impl TokenStepper for CpuForward {
         sampler_vocab: usize,
     ) -> Result<u32, EngError> {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        if sampler.allows_device_greedy() {
-            self.maybe_probe_decode_vram_pressure()?;
-            let step = self
-                .phase_profile
-                .as_ref()
-                .map(|p| p.begin_decode(self.position()));
-            match self.greedy_resident_token(token, sampler_vocab) {
-                Ok(Some(next)) => {
-                    if let Some(step) = step {
-                        self.finish_profile_step(step, 1);
-                    }
-                    return Ok(next);
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    if let Some(step) = step {
-                        self.finish_profile_step(step, 0);
-                        self.report_profile(false);
-                    }
-                    return Err(err);
-                }
-            }
+        if sampler.allows_device_greedy()
+            && let Some(next) =
+                self.run_resident_profiled(|s| s.greedy_resident_token(token, sampler_vocab))?
+        {
+            return Ok(next);
         }
         let logits = self.logits(token)?;
         self.sample_target(&logits, sampler, sampler_vocab)

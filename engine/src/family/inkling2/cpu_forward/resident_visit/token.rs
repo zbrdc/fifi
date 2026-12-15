@@ -313,11 +313,6 @@ pub(crate) struct TokenWorkspace {
     warm: Vec<bool>,
 }
 
-enum StepOut {
-    Logits(Vec<f32>),
-    Token(u32),
-}
-
 impl TokenWorkspace {
     fn layout(f: &CpuForward) -> Vec<crate::family::inkling2::recipe::Visit> {
         use crate::family::inkling2::recipe;
@@ -481,41 +476,16 @@ impl TokenWorkspace {
         })
     }
 
-    pub(in super::super) fn run(
+    pub(super) fn run_step<T>(
         &mut self,
         f: &CpuForward,
         cuda: &GgufCuda,
         states: &[VisitState],
         id: u32,
-    ) -> Result<Vec<f32>, EngError> {
-        match self.run_step(f, cuda, states, id, None)? {
-            StepOut::Logits(logits) => Ok(logits),
-            StepOut::Token(_) => unreachable!("logits step returned token"),
-        }
-    }
-
-    pub(in super::super) fn run_greedy(
-        &mut self,
-        f: &CpuForward,
-        cuda: &GgufCuda,
-        states: &[VisitState],
-        id: u32,
-        vocab: usize,
-    ) -> Result<u32, EngError> {
-        match self.run_step(f, cuda, states, id, Some(vocab))? {
-            StepOut::Token(id) => Ok(id),
-            StepOut::Logits(_) => unreachable!("greedy step returned logits"),
-        }
-    }
-
-    fn run_step(
-        &mut self,
-        f: &CpuForward,
-        cuda: &GgufCuda,
-        states: &[VisitState],
-        id: u32,
+        read_logits: bool,
         greedy: Option<usize>,
-    ) -> Result<StepOut, EngError> {
+        read_out: impl FnOnce(&Self, &CudaContext) -> Result<T, EngError>,
+    ) -> Result<T, EngError> {
         debug_assert_eq!(self.logits.start, 0);
         debug_assert_eq!(self.logits.end(), self.health.start);
         let ctx = cuda.context();
@@ -716,10 +686,10 @@ impl TokenWorkspace {
             } else {
                 enqueue_body()?;
             }
-            let (read_start, read_len) = if greedy.is_some() {
-                (self.health.start, self.journal.bytes() - self.health.start)
-            } else {
+            let (read_start, read_len) = if read_logits {
                 (0, self.journal.bytes())
+            } else {
+                (self.health.start, self.journal.bytes() - self.health.start)
             };
             ctx.copy_to_pinned(
                 stream,
@@ -749,19 +719,7 @@ impl TokenWorkspace {
             })?;
         }
         cuda.on_moe_heat_step_end(stream, false)?;
-        if greedy.is_some() {
-            let mut pair = [0u8; RESULT_PAIR_BYTES];
-            self.pinned.read(self.pick.start, &mut pair)?;
-            let picked = ResultPair::from_bytes(pair).into_token()?;
-            let id = u32::try_from(picked)
-                .map_err(|_| bad("resident token pick produced negative id"))?;
-            return Ok(StepOut::Token(id));
-        }
-        let logits = self.logits.read(&self.pinned)?;
-        if logits.iter().any(|v| !v.is_finite()) {
-            return Err(bad("resident head produced nonfinite logits"));
-        }
-        Ok(StepOut::Logits(logits))
+        read_out(self, ctx)
     }
 
     /// Makes the device the owner of the committed rows. Call only after `run` returned its
