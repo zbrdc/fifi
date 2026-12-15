@@ -3298,7 +3298,9 @@ pub(crate) fn execute_coalesced_slab_reads(
                     let bad: Vec<ChunkId> = slice.iter().map(|it| it.chunk_id).collect();
                     (
                         bad,
-                        EngError::Checkpoint(format!("{label}: NVMe direct buffer length overflow")),
+                        EngError::Checkpoint(format!(
+                            "{label}: NVMe direct buffer length overflow"
+                        )),
                     )
                 })?
         } else {
@@ -3362,7 +3364,11 @@ pub(crate) fn execute_coalesced_slab_reads(
                 )),
             ));
         }
-        Ok((VerifiedDiskRun { items: locs, buf }, logical_bytes, amp_bytes))
+        Ok((
+            VerifiedDiskRun { items: locs, buf },
+            logical_bytes,
+            amp_bytes,
+        ))
     };
 
     let results: Vec<DetailedRunResult> = if runs.len() <= 1 {

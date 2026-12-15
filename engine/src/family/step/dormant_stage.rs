@@ -2288,7 +2288,9 @@ impl NvmeSpillFile {
             .map(|b| {
                 disk_items
                     .iter()
-                    .map(|it| b.acquire_reader_fence(SharedDiskResource::HoneycombChunk(it.chunk_id)))
+                    .map(|it| {
+                        b.acquire_reader_fence(SharedDiskResource::HoneycombChunk(it.chunk_id))
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -4265,6 +4267,8 @@ impl DormantRecallStage {
         self.drain_pinned_if_pending()?;
 
         let bt = self.layout.block_tokens();
+        let reqs: Vec<(usize, ChunkId)> = blocks.iter().map(|&(b, cid, _)| (b, cid)).collect();
+        let resolved = self.read_parked_payloads_readonly_batch(&reqs)?;
         struct SlabRun {
             start_phys: usize,
             total_tokens: usize,
@@ -4274,8 +4278,9 @@ impl DormantRecallStage {
         let mut runs: Vec<SlabRun> = Vec::new();
         let mut total_blocks = 0usize;
         let mut total_bytes = 0usize;
-        for &(block_idx, chunk_id, dst_phys_block) in blocks {
-            let (valid_tokens, payload) = self.read_parked_payload_readonly(block_idx, chunk_id)?;
+        for (&(block_idx, _, dst_phys_block), (valid_tokens, payload)) in
+            blocks.iter().zip(resolved)
+        {
             let expected_len = self.layout.block_payload_bytes(valid_tokens)?;
             if payload.kv_rows.len() != expected_len {
                 return Err(EngError::Checkpoint(format!(
@@ -4366,11 +4371,13 @@ impl DormantRecallStage {
         let dev_layout = self.layout.with_capacity(device_capacity)?;
         Self::validate_planes_at(&dev_layout, planes)?;
         let bt = self.layout.block_tokens();
-        let mut entries = Vec::with_capacity(blocks.len());
+        let entries = self.read_parked_payloads_readonly_batch(blocks)?;
         let mut total_tokens = 0usize;
         let mut total_bytes = 0usize;
-        for (i, &(block_idx, chunk_id)) in blocks.iter().enumerate() {
-            let (valid_tokens, payload) = self.read_parked_payload_readonly(block_idx, chunk_id)?;
+        for (i, (&(block_idx, _), (valid_tokens, payload))) in
+            blocks.iter().zip(&entries).enumerate()
+        {
+            let valid_tokens = *valid_tokens;
             if i + 1 < blocks.len() && valid_tokens != bt {
                 return Err(EngError::Checkpoint(format!(
                     "dormant_stage: non-final cold wave block {block_idx} has partial valid_tokens={valid_tokens} != {bt}"
@@ -4385,7 +4392,6 @@ impl DormantRecallStage {
             }
             total_tokens += valid_tokens;
             total_bytes += expected_len;
-            entries.push((valid_tokens, payload));
         }
         ping_pong.wait_if_pending(slot_idx)?;
         let (pinned, copy_done_ev) = ping_pong.slot_pair_mut(slot_idx);
@@ -4449,45 +4455,70 @@ impl DormantRecallStage {
         Ok((ram_entries, nvme_blocks))
     }
 
-    /// Reads a cold parked block payload from RAM `ParkStore` (O(1) zero-copy borrow of the
-    /// immutable SHA-256-verified entry) or local `NvmeSpillFile` (full SHA-256 verification on
-    /// every disk read) without evicting it or mutating residency state.
-    fn read_parked_payload_readonly(
+    /// Reads a wave of cold parked block payloads from RAM `ParkStore` (O(1) zero-copy borrow of
+    /// immutable SHA-256-verified entries) and coalesces all local `NvmeSpillFile` misses into a
+    /// single [`NvmeSpillFile::read_blocks_batch`] call with parallel SHA-256 verification,
+    /// without evicting entries or mutating residency state.
+    fn read_parked_payloads_readonly_batch(
         &mut self,
-        block_idx: usize,
-        chunk_id: ChunkId,
-    ) -> Result<(usize, Arc<ParkedPayload>), EngError> {
-        let valid_tokens = self.verify_parked_entry(block_idx, chunk_id)?;
-        let key = block_park_key(
-            self.entry_id,
-            block_idx,
-            chunk_id,
-            &self.layout,
-            valid_tokens,
-        )?;
-        let payload = if let Some(ram_hit) = self.store.peek_exact(&key) {
-            ram_hit
-        } else {
+        blocks: &[(usize, ChunkId)],
+    ) -> Result<Vec<(usize, Arc<ParkedPayload>)>, EngError> {
+        let mut results: Vec<Option<(usize, Arc<ParkedPayload>)>> = vec![None; blocks.len()];
+        let mut expected_tokens: Vec<usize> = Vec::with_capacity(blocks.len());
+        let mut nvme_indices: Vec<usize> = Vec::new();
+        let mut nvme_reqs: Vec<(usize, ChunkId)> = Vec::new();
+
+        for (i, &(block_idx, chunk_id)) in blocks.iter().enumerate() {
+            let valid_tokens = self.verify_parked_entry(block_idx, chunk_id)?;
+            expected_tokens.push(valid_tokens);
+            let key = block_park_key(
+                self.entry_id,
+                block_idx,
+                chunk_id,
+                &self.layout,
+                valid_tokens,
+            )?;
+            if let Some(ram_hit) = self.store.peek_exact(&key) {
+                results[i] = Some((valid_tokens, ram_hit));
+            } else {
+                nvme_indices.push(i);
+                nvme_reqs.push((block_idx, chunk_id));
+            }
+        }
+
+        if !nvme_reqs.is_empty() {
             #[cfg(unix)]
-            let nvme_hit = match &mut self.nvme_spill {
-                Some(spill) => spill.read_block(block_idx, chunk_id)?,
-                None => None,
+            let batch_hits = match &mut self.nvme_spill {
+                Some(spill) => spill.read_blocks_batch(&nvme_reqs)?,
+                None => Vec::new(),
             };
             #[cfg(not(unix))]
-            let nvme_hit: Option<(usize, ParkedPayload)> = None;
-            let Some((nvme_tokens, payload)) = nvme_hit else {
+            let batch_hits: Vec<(usize, usize, ParkedPayload)> = Vec::new();
+
+            for (req_idx, nvme_tokens, payload) in batch_hits {
+                let orig_i = nvme_indices[req_idx];
+                let block_idx = blocks[orig_i].0;
+                let valid_tokens = expected_tokens[orig_i];
+                if nvme_tokens != valid_tokens {
+                    return Err(EngError::Checkpoint(format!(
+                        "dormant_stage: NVMe spill valid_tokens mismatch on cold wave block {block_idx}"
+                    )));
+                }
+                results[orig_i] = Some((valid_tokens, Arc::new(payload)));
+            }
+        }
+
+        let mut out = Vec::with_capacity(blocks.len());
+        for (i, slot) in results.into_iter().enumerate() {
+            let Some(entry) = slot else {
+                let block_idx = blocks[i].0;
                 return Err(EngError::Checkpoint(format!(
                     "dormant_stage: parked payload missing for cold wave block {block_idx}"
                 )));
             };
-            if nvme_tokens != valid_tokens {
-                return Err(EngError::Checkpoint(format!(
-                    "dormant_stage: NVMe spill valid_tokens mismatch on cold wave block {block_idx}"
-                )));
-            }
-            Arc::new(payload)
-        };
-        Ok((valid_tokens, payload))
+            out.push(entry);
+        }
+        Ok(out)
     }
 
     fn fetch_promoted_payloads(
