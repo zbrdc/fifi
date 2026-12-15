@@ -495,7 +495,7 @@ impl PrefixBlockCache {
             let root = self.nodes[root_idx]
                 .as_ref()
                 .expect("validated root node present");
-            (root.parent, root.key_in_parent)
+            (root.parent, root.key_in_parent.clone())
         };
         if let Some(parent_idx) = parent_opt {
             if let Some(parent) = self.nodes.get_mut(parent_idx).and_then(Option::as_mut) {

@@ -39,8 +39,7 @@ use crate::family::step::rows::{Cuda as CudaDev, Device, Out as StepOut, Rows as
 use crate::family::step::scratch::{Alloc, OnDevice};
 use crate::family::step::state::{SnapshotShape, StateSnapshot};
 use crate::family::step::walk::{self, Half, Visits};
-use crate::kernels::cuda::resident::attn_decode_q8::GROUP;
-use crate::kernels::cuda::resident::attn_prep::{HEAD_DIM, RopeParams};
+use crate::kernels::cuda::resident::attn_prep::RopeParams;
 use crate::kernels::cuda::resident::gdn_conv::ConvShape;
 use crate::kernels::cuda::resident::gdn_delta::{DeltaShape, DeltaWeights};
 use crate::kernels::cuda::resident::kv8_block_table::KV8_BT_BLOCK_TOKENS;

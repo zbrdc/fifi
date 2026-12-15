@@ -1850,7 +1850,7 @@ mod cuda {
         spec: &StepPlanSpec,
         dims: [usize; 5],
         flags: [bool; 4],
-        kv_transform: crate::family::step::attend::KvTransform,
+        kv_transform: KvTransformMeta,
         cow_pool: Option<&StepCowPool>,
         dormant: Option<&StepDormantExecutor>,
     ) -> bool {
