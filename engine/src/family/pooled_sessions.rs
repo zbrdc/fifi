@@ -358,6 +358,33 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     }
     /// The cells of the part the step runs now.
     fn context_cells(&self) -> usize;
+    /// Exact physical device backing of one part by `(GlobalKv, SlidingWindowKv, RecurrentState)`
+    /// bytes, when the host states its categories directly. `None` keeps the aggregate summary
+    /// authoritative.
+    fn part_category_backed_bytes(&self, _part: &Self::Part) -> Option<(u64, u64, u64)> {
+        None
+    }
+    /// Exact materialized bytes of one part's `(GlobalKv, SlidingWindowKv)` planes.
+    fn part_category_occupied_bytes(
+        &self,
+        _part: &Self::Part,
+        _materialized_rows: usize,
+    ) -> Option<(u64, u64)> {
+        None
+    }
+    /// Exact physical device backing of the resident part by category.
+    fn resident_category_backed_bytes(&self) -> Option<(u64, u64, u64)> {
+        None
+    }
+    /// Exact materialized bytes of the resident part's `(GlobalKv, SlidingWindowKv)` planes.
+    fn resident_category_occupied_bytes(&self, _materialized_rows: usize) -> Option<(u64, u64)> {
+        None
+    }
+    /// Planned per-category requirement `(GlobalKv, SlidingWindowKv, RecurrentState)` from the
+    /// admission contract, when the host carries one.
+    fn planned_kv_category_bytes(&self) -> Option<(u64, u64, u64)> {
+        None
+    }
     /// The most cells a session may grow to, which become the pool: the context the step was
     /// built for. A step whose own state is smaller than its context (it grows on demand) says
     /// the context here; the default is the running part's cells.
@@ -485,6 +512,17 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     /// on where it was, in larger planes. `part` is out of the step. On an error the part is as
     /// it was.
     fn grow_part(&mut self, part: &mut Self::Part, cells: usize) -> Result<()>;
+    /// Contracts one inactive private part's physical KV backing toward `cells` (`>= part fed`)
+    /// and returns the device bytes actually reclaimed. Shared CoW/VMM pools and hosts without a
+    /// private shrink path return `0`.
+    fn shrink_part(&mut self, _part: &mut Self::Part, _cells: usize) -> Result<u64> {
+        Ok(0)
+    }
+    /// Contracts the resident part's private physical KV backing toward `cells` (`>= populated`)
+    /// and returns the device bytes actually reclaimed.
+    fn shrink_resident_kv(&mut self, _cells: usize, _populated: usize) -> Result<u64> {
+        Ok(0)
+    }
     /// The cells `part` holds.
     fn part_cells(part: &Self::Part) -> usize;
     /// The positions `part` has consumed.
@@ -810,6 +848,9 @@ pub(crate) struct PooledSessions<E: PartHost> {
     /// busy-spins on `Duration::ZERO` when contraction returns an error.
     kv_contraction_backoff_until: std::cell::Cell<Option<Instant>>,
     current_tenant_scope: [u8; 32],
+    /// Signature of the physical backing last published for pooled multi-session accounting, so
+    /// per-token occupancy changes do not take the publication lock until a turn boundary.
+    accounting_backing_signature: std::cell::Cell<Option<u64>>,
     ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
     step: E,
 }
@@ -928,6 +969,7 @@ impl<E: PartHost> PooledSessions<E> {
                 moe_restore_cooldown: Duration::from_secs(5),
                 kv_contraction_backoff_until: std::cell::Cell::new(None),
                 current_tenant_scope: [0u8; 32],
+                accounting_backing_signature: std::cell::Cell::new(None),
                 ledger,
                 step,
             };
@@ -1038,6 +1080,7 @@ impl<E: PartHost> PooledSessions<E> {
             moe_restore_cooldown: Duration::from_secs(5),
             kv_contraction_backoff_until: std::cell::Cell::new(None),
             current_tenant_scope: [0u8; 32],
+            accounting_backing_signature: std::cell::Cell::new(None),
             ledger,
             step,
         };
@@ -1407,7 +1450,7 @@ impl<E: PartHost> PooledSessions<E> {
                 return;
             }
             let vmm_reclaimed = self.contract_live_vmm_parts(step.new_physical_tokens);
-            let reclaimed_bytes = match vmm_reclaimed {
+            let mut reclaimed_bytes = match vmm_reclaimed {
                 Ok(b) if b > 0 => b,
                 Ok(_) => step.freed_kv_bytes,
                 Err(err) => {
@@ -1426,6 +1469,23 @@ impl<E: PartHost> PooledSessions<E> {
                     step.freed_kv_bytes
                 }
             };
+            match self.contract_linear_parts(step.new_physical_tokens) {
+                Ok(bytes) => reclaimed_bytes = reclaimed_bytes.saturating_add(bytes),
+                Err(err) => {
+                    tracing::warn!(
+                        operation = "progressive_kv_contract",
+                        family = E::LABEL,
+                        resource = "kv_cache",
+                        cells = step.new_physical_tokens,
+                        outcome = "linear_contract_deferred",
+                        "linear physical KV contraction deferred after error"
+                    );
+                    eprintln!(
+                        "{}: linear physical KV contraction error: {err:?}",
+                        E::LABEL
+                    );
+                }
+            }
             self.kv_contraction_backoff_until.set(None);
             let target_pool = step.new_physical_tokens.max(self.base_pool_total);
             if self.pool.total() > target_pool {
@@ -1449,6 +1509,68 @@ impl<E: PartHost> PooledSessions<E> {
         } else {
             self.kv_contraction_backoff_until.set(None);
         }
+    }
+
+    /// Contracts private linear/VMM KV parts (inactive warm-idle, idle, live slots and the
+    /// resident part) toward `target_tokens`, preserving every materialized row (`target` is
+    /// clamped above each part's fed rows). Returns device bytes actually reclaimed; shared CoW
+    /// pools and parts without a private shrink path contribute zero.
+    fn contract_linear_parts(&mut self, target_tokens: usize) -> Result<u64> {
+        if self.single {
+            return Ok(0);
+        }
+        let mut reclaimed = 0u64;
+        for entry in &mut self.warm_idle {
+            let target = target_tokens.max(E::part_fed(&entry.part).max(1));
+            if E::part_cells(&entry.part) > target {
+                reclaimed =
+                    reclaimed.saturating_add(self.step.shrink_part(&mut entry.part, target)?);
+            }
+        }
+        let mut seen: Vec<*const SeqSlot<E::Part>> = Vec::new();
+        let mut slots: Vec<Rc<SeqSlot<E::Part>>> = Vec::new();
+        for weak in self.live_slots.iter().chain(&self.idle_slots) {
+            let Some(slot) = weak.upgrade() else {
+                continue;
+            };
+            let ptr = Rc::as_ptr(&slot);
+            if seen.contains(&ptr) {
+                continue;
+            }
+            seen.push(ptr);
+            if !self.resident.as_ref().is_some_and(|r| Rc::ptr_eq(r, &slot)) {
+                slots.push(slot);
+            }
+        }
+        for slot in slots {
+            let mut inner = slot.inner.borrow_mut();
+            let Some(part) = inner.part.as_mut() else {
+                continue;
+            };
+            let target = target_tokens.max(E::part_fed(part).max(1));
+            if E::part_cells(part) > target {
+                reclaimed = reclaimed.saturating_add(self.step.shrink_part(part, target)?);
+            }
+        }
+        if self.resident.is_some() {
+            let populated = self
+                .step
+                .resident_fed()
+                .unwrap_or_else(|| self.step.context_cells());
+            let target = target_tokens.max(populated.max(1));
+            if self.step.context_cells() > target {
+                reclaimed =
+                    reclaimed.saturating_add(self.step.shrink_resident_kv(target, populated)?);
+            }
+        } else {
+            let populated = self.step.resident_fed().unwrap_or(0);
+            let target = target_tokens.max(populated.max(1));
+            if self.step.context_cells() > target {
+                reclaimed =
+                    reclaimed.saturating_add(self.step.shrink_resident_kv(target, populated)?);
+            }
+        }
+        Ok(reclaimed)
     }
 
     fn progressive_kv_contraction_wait(&self, now: Instant) -> Option<Duration> {
@@ -2418,6 +2540,325 @@ impl<E: PartHost> PooledSessions<E> {
         }
     }
 
+    /// Publishes the pooled engine's complete per-category accounting snapshot from the actual
+    /// physical backing and materialized rows of every live, warm-idle and spare part. Only
+    /// figures a part host states are carried; a figure no host states stays absent rather than
+    /// becoming zero. The backing signature/owner generation deduplicates unchanged snapshots.
+    fn publish_pooled_accounting(&self) -> bool {
+        use std::hash::{Hash, Hasher};
+        if self.single {
+            return false;
+        }
+        let Some(slot) = ExecutorOps::accounting_slot(&self.step) else {
+            return false;
+        };
+        let Some(mut report) = self.pooled_accounting_report() else {
+            return false;
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        report.categories.hash(&mut hasher);
+        let mut generation = hasher.finish();
+        if generation == u64::MAX {
+            generation = 0;
+        }
+        if !slot.take_dirty() && slot.published_generation() == Some(generation) {
+            return false;
+        }
+        report.allocation_generation = generation;
+        if slot.publish_at(generation, report) {
+            true
+        } else {
+            // No worker identity yet: retry at the next boundary instead of dropping the facts.
+            slot.mark_dirty();
+            false
+        }
+    }
+
+    /// Assembles the complete multi-session accounting report. Exact per-part category backing
+    /// and occupancy are preferred; when a host delegates to a shared pool or cannot state its
+    /// categories, the aggregate backing summary populates only the categories it can prove.
+    fn pooled_accounting_report(
+        &self,
+    ) -> Option<crate::family::mem::accounting_report::AccountingReport> {
+        use crate::family::mem::accounting_report::{AccountingReport, CategoryAccounting};
+        use crate::family::mem::resource_ledger::{
+            PhysicalMemoryDomain, PooledKvBackingSummary, ResourceCategory,
+        };
+        if self.single {
+            return None;
+        }
+        enum Life {
+            Live,
+            Retained,
+            Idle,
+        }
+        struct Entry {
+            backed: Option<(u64, u64, u64)>,
+            occupied: Option<(u64, u64)>,
+            life: Life,
+        }
+        let domain = PhysicalMemoryDomain::DiscreteDevice;
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut exact = true;
+
+        let add_part = |entries: &mut Vec<Entry>,
+                        exact: &mut bool,
+                        backed: Option<(u64, u64, u64)>,
+                        occupied: Option<(u64, u64)>,
+                        life: Life| {
+            if backed.is_none() {
+                *exact = false;
+            }
+            entries.push(Entry {
+                backed,
+                occupied,
+                life,
+            });
+        };
+
+        for entry in &self.warm_idle {
+            let fed = E::part_fed(&entry.part);
+            let backed = self.step.part_category_backed_bytes(&entry.part);
+            let occupied =
+                backed.and_then(|_| self.step.part_category_occupied_bytes(&entry.part, fed));
+            add_part(&mut entries, &mut exact, backed, occupied, Life::Retained);
+        }
+
+        let mut seen_ptrs: Vec<*const SeqSlot<E::Part>> = Vec::new();
+        for weak in self.live_slots.iter().chain(&self.idle_slots) {
+            let Some(slot) = weak.upgrade() else {
+                continue;
+            };
+            let ptr = Rc::as_ptr(&slot);
+            if seen_ptrs.contains(&ptr) {
+                continue;
+            }
+            seen_ptrs.push(ptr);
+            let is_res = self.resident.as_ref().is_some_and(|r| Rc::ptr_eq(r, &slot));
+            if is_res {
+                continue;
+            }
+            let inner = slot.inner.borrow();
+            if let Some(part) = inner.part.as_ref() {
+                let fed = E::part_fed(part);
+                let backed = self.step.part_category_backed_bytes(part);
+                let occupied =
+                    backed.and_then(|_| self.step.part_category_occupied_bytes(part, fed));
+                let life = if inner.idle {
+                    Life::Retained
+                } else {
+                    Life::Live
+                };
+                add_part(&mut entries, &mut exact, backed, occupied, life);
+            }
+        }
+
+        if let Some(resident) = self.resident.as_ref() {
+            let fed = self
+                .step
+                .resident_fed()
+                .unwrap_or_else(|| resident.inner.borrow().lease.cells());
+            let backed = self.step.resident_category_backed_bytes();
+            let occupied = backed.and_then(|_| self.step.resident_category_occupied_bytes(fed));
+            add_part(&mut entries, &mut exact, backed, occupied, Life::Live);
+            if let Some(part) = self.idle.as_ref() {
+                let backed = self.step.part_category_backed_bytes(part);
+                let occupied = backed.and_then(|_| {
+                    self.step
+                        .part_category_occupied_bytes(part, E::part_fed(part))
+                });
+                add_part(&mut entries, &mut exact, backed, occupied, Life::Idle);
+            }
+        } else {
+            // The step itself runs the spare idle part while no session is resident.
+            let backed = self.step.resident_category_backed_bytes();
+            let occupied = backed.and_then(|_| self.step.resident_category_occupied_bytes(0));
+            add_part(&mut entries, &mut exact, backed, occupied, Life::Idle);
+        }
+
+        let row = |category,
+                   backed_bytes: u64,
+                   occupied_bytes: Option<u64>,
+                   live_bytes: Option<u64>,
+                   retained_bytes: Option<u64>| CategoryAccounting {
+            domain,
+            category,
+            finalized_requirement_bytes: None,
+            backed_bytes,
+            occupied_bytes,
+            live_bytes,
+            retained_bytes,
+            sidecar_bytes: None,
+            outstanding_credit_bytes: None,
+        };
+
+        if exact && entries.iter().all(|entry| entry.backed.is_some()) {
+            let (mut global, mut sliding, mut recurrent) = (0u64, 0u64, 0u64);
+            let occupied_known = entries.iter().all(|entry| entry.occupied.is_some());
+            let (mut og, mut os) = (0u64, 0u64);
+            let (mut lg, mut ls, mut rg, mut rs) = (0u64, 0u64, 0u64, 0u64);
+            for entry in &entries {
+                let (g, s, r) = entry.backed.expect("checked above");
+                global = global.saturating_add(g);
+                sliding = sliding.saturating_add(s);
+                recurrent = recurrent.saturating_add(r);
+                if occupied_known {
+                    let (cg, cs) = entry.occupied.expect("checked above");
+                    og = og.saturating_add(cg);
+                    os = os.saturating_add(cs);
+                    match entry.life {
+                        Life::Live => {
+                            lg = lg.saturating_add(cg);
+                            ls = ls.saturating_add(cs);
+                        }
+                        Life::Retained => {
+                            rg = rg.saturating_add(cg);
+                            rs = rs.saturating_add(cs);
+                        }
+                        Life::Idle => {}
+                    }
+                }
+            }
+            let og = og.min(global);
+            let os = os.min(sliding);
+            let lg = lg.min(og);
+            let ls = ls.min(os);
+            let rg = rg.min(og);
+            let rs = rs.min(os);
+            let (occ, live, retained) = if occupied_known {
+                (Some((og, os)), Some((lg, ls)), Some((rg, rs)))
+            } else {
+                (None, None, None)
+            };
+            let categories = vec![
+                row(
+                    ResourceCategory::GlobalKv,
+                    global,
+                    occ.map(|v| v.0),
+                    live.map(|v| v.0),
+                    retained.map(|v| v.0),
+                ),
+                row(
+                    ResourceCategory::SlidingWindowKv,
+                    sliding,
+                    occ.map(|v| v.1),
+                    live.map(|v| v.1),
+                    retained.map(|v| v.1),
+                ),
+                row(
+                    ResourceCategory::RecurrentState,
+                    recurrent,
+                    None,
+                    None,
+                    None,
+                ),
+            ];
+            return Some(AccountingReport {
+                worker_instance_id: String::new(),
+                reservation_id: None,
+                commitment_version: 0,
+                allocation_generation: 0,
+                snapshot_sequence: 0,
+                categories,
+            });
+        }
+
+        // Aggregate fallback: state only what the backing summary proves. A category the summary
+        // cannot split stays absent so the parent keeps its commitment for it.
+        let summary = self.step.kv_backing_summary();
+        let (
+            total_parts,
+            reclaimable_parts,
+            _,
+            backed_linear_kv_bytes,
+            _,
+            active_occupied_tokens,
+            warm_idle_kv_bytes,
+            _,
+        ) = self.collect_pooled_kv_ledger_stats(domain, summary);
+        let mut categories = Vec::new();
+        let fixed;
+        match summary {
+            PooledKvBackingSummary::LinearPerPart {
+                fixed_bytes_per_part,
+                bytes_per_cell,
+            } => {
+                fixed = fixed_bytes_per_part;
+                if bytes_per_cell == 0 {
+                    categories.push(row(
+                        ResourceCategory::GlobalKv,
+                        0,
+                        Some(0),
+                        Some(0),
+                        Some(0),
+                    ));
+                } else {
+                    let backed = backed_linear_kv_bytes;
+                    let active = active_occupied_tokens;
+                    let warm = warm_idle_kv_bytes.min(backed);
+                    let occupied = active
+                        .saturating_mul(bytes_per_cell)
+                        .saturating_add(warm)
+                        .min(backed);
+                    let live = active.saturating_mul(bytes_per_cell).min(occupied);
+                    let retained = warm.min(occupied);
+                    categories.push(row(
+                        ResourceCategory::GlobalKv,
+                        backed,
+                        Some(occupied),
+                        Some(live),
+                        Some(retained),
+                    ));
+                }
+            }
+            PooledKvBackingSummary::PagedCowPool {
+                fixed_bytes_per_part,
+                bytes_per_block,
+                slab_backed_bytes,
+                in_use_blocks,
+                evictable_blocks,
+                ..
+            } => {
+                fixed = fixed_bytes_per_part;
+                let occupied = (in_use_blocks as u64)
+                    .saturating_mul(bytes_per_block)
+                    .min(slab_backed_bytes);
+                let reclaimable = (evictable_blocks as u64)
+                    .saturating_mul(bytes_per_block)
+                    .min(occupied);
+                // Shared CoW slab liveness needs the active/dormant reference owners (barrier 3);
+                // keep live absent so the parent retains its conservative commitment meanwhile.
+                categories.push(row(
+                    ResourceCategory::GlobalKv,
+                    slab_backed_bytes,
+                    Some(occupied),
+                    None,
+                    Some(reclaimable),
+                ));
+            }
+        }
+        if fixed > 0 {
+            let backed = (total_parts as u64).saturating_mul(fixed);
+            let reclaimable = (reclaimable_parts as u64).saturating_mul(fixed).min(backed);
+            let live = backed.saturating_sub(reclaimable);
+            categories.push(row(
+                ResourceCategory::RecurrentState,
+                backed,
+                Some(backed),
+                Some(live),
+                Some(reclaimable),
+            ));
+        }
+        Some(AccountingReport {
+            worker_instance_id: String::new(),
+            reservation_id: None,
+            commitment_version: 0,
+            allocation_generation: 0,
+            snapshot_sequence: 0,
+            categories,
+        })
+    }
+
     fn sync_allocated_cells(&self) {
         let total = self.pool.total();
         let allocated = total.saturating_sub(self.pool.free());
@@ -2437,9 +2878,9 @@ impl<E: PartHost> PooledSessions<E> {
         self.step
             .set_moe_runtime_context(live_sessions, kv_pressure_ratio);
         self.update_moe_calm_clock(Instant::now());
+        let summary = self.step.kv_backing_summary();
         if !E::OWNS_PER_PART_LEDGER {
             let dom = self.ledger.canonical_device_domain();
-            let summary = self.step.kv_backing_summary();
             let (
                 total_parts,
                 reclaimable_parts,
@@ -2460,6 +2901,36 @@ impl<E: PartHost> PooledSessions<E> {
                 }
                 self.ledger.record_pooled_kv_vmm_telemetry(vmm_input);
             } else {
+                if let Some(coord) = self.step.progressive_kv() {
+                    let actual = match summary {
+                        crate::family::mem::resource_ledger::PooledKvBackingSummary::LinearPerPart {
+                            bytes_per_cell,
+                            ..
+                        } => (
+                            backed_linear_kv_bytes,
+                            active_occupied_tokens
+                                .saturating_mul(bytes_per_cell)
+                                .min(backed_linear_kv_bytes),
+                            warm_idle_kv_bytes.min(backed_linear_kv_bytes),
+                        ),
+                        crate::family::mem::resource_ledger::PooledKvBackingSummary::PagedCowPool {
+                            bytes_per_block,
+                            slab_backed_bytes,
+                            in_use_blocks,
+                            evictable_blocks,
+                            ..
+                        } => (
+                            slab_backed_bytes,
+                            (in_use_blocks as u64)
+                                .saturating_mul(bytes_per_block)
+                                .min(slab_backed_bytes),
+                            (evictable_blocks as u64)
+                                .saturating_mul(bytes_per_block)
+                                .min(slab_backed_bytes),
+                        ),
+                    };
+                    coord.record_resource_ledger(&self.ledger, dom, Some(actual));
+                }
                 self.ledger.record_pooled_kv_for_owner(
                     self.step.ledger_owner_id(),
                     crate::family::mem::resource_ledger::PooledKvLedgerInput {
@@ -2479,6 +2950,49 @@ impl<E: PartHost> PooledSessions<E> {
                     },
                 );
             }
+        }
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        summary.hash(&mut hasher);
+        self.max_pool_ceiling.hash(&mut hasher);
+        if let crate::family::mem::resource_ledger::PooledKvBackingSummary::LinearPerPart {
+            ..
+        } = summary
+        {
+            // Linear hosts report a constant stride; part capacity changes are the backing
+            // change. A shared CoW summary already carries its slab backing counters.
+            let mut cells = 0u64;
+            for entry in &self.warm_idle {
+                cells = cells.saturating_add(E::part_cells(&entry.part) as u64);
+            }
+            let mut seen: Vec<*const SeqSlot<E::Part>> = Vec::new();
+            for weak in self.live_slots.iter().chain(&self.idle_slots) {
+                let Some(slot) = weak.upgrade() else {
+                    continue;
+                };
+                let ptr = Rc::as_ptr(&slot);
+                if seen.contains(&ptr) {
+                    continue;
+                }
+                seen.push(ptr);
+                let is_res = self.resident.as_ref().is_some_and(|r| Rc::ptr_eq(r, &slot));
+                if is_res {
+                    cells = cells.saturating_add(self.step.context_cells() as u64);
+                } else if let Some(part) = slot.inner.borrow().part.as_ref() {
+                    cells = cells.saturating_add(E::part_cells(part) as u64);
+                }
+            }
+            if let Some(part) = self.idle.as_ref() {
+                cells = cells.saturating_add(E::part_cells(part) as u64);
+            } else if self.resident.is_none() {
+                cells = cells.saturating_add(self.step.context_cells() as u64);
+            }
+            cells.hash(&mut hasher);
+        }
+        let signature = hasher.finish();
+        if self.accounting_backing_signature.get() != Some(signature) {
+            self.accounting_backing_signature.set(Some(signature));
+            self.publish_pooled_accounting();
         }
     }
 
@@ -4704,7 +5218,11 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             Ok(_) => finished,
         };
         if let Some(aborted) = aborted {
-            TokenStepper::on_turn_end(&mut self.step, aborted);
+            if self.single {
+                TokenStepper::on_turn_end(&mut self.step, aborted);
+            } else {
+                self.publish_pooled_accounting();
+            }
         }
         batch
     }
@@ -4744,7 +5262,11 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                 }
             };
             if let Some(aborted) = turn_end {
-                TokenStepper::on_turn_end(&mut self.step, aborted);
+                if self.single {
+                    TokenStepper::on_turn_end(&mut self.step, aborted);
+                } else {
+                    self.publish_pooled_accounting();
+                }
             }
             return res;
         }
@@ -5625,6 +6147,9 @@ mod tests {
         last_assessed_protected: std::cell::Cell<Option<u64>>,
         cow_block_headroom: Option<(usize, usize, usize)>,
         cow_blocks_freed_per_reclaim: usize,
+        accounting: Option<crate::family::mem::accounting_report::AccountingSlot>,
+        category_hooks: bool,
+        linear_shrink: bool,
     }
 
     impl Fake {
@@ -5690,7 +6215,27 @@ mod tests {
                 last_assessed_protected: std::cell::Cell::new(None),
                 cow_block_headroom: None,
                 cow_blocks_freed_per_reclaim: 0,
+                accounting: None,
+                category_hooks: false,
+                linear_shrink: false,
             }
+        }
+
+        fn with_pooled_accounting(mut self) -> Self {
+            self.accounting = Some(crate::family::mem::accounting_report::AccountingSlot::new());
+            self
+        }
+
+        fn category_backing(cells: usize, fed: usize) -> ((u64, u64, u64), (u64, u64)) {
+            let global = (cells as u64).saturating_mul(1_000);
+            let sliding = (cells as u64).saturating_mul(100);
+            let recurrent = 4_096;
+            let occupied_global = (fed as u64).saturating_mul(1_000).min(global);
+            let occupied_sliding = (fed.min(64) as u64).saturating_mul(100).min(sliding);
+            (
+                (global, sliding, recurrent),
+                (occupied_global, occupied_sliding),
+            )
         }
 
         /// A staged save finishes, or is discarded, over the part it was staged on.
@@ -5732,6 +6277,10 @@ mod tests {
 
     impl ExecutorOps for Fake {
         type Session = DecodeSession;
+
+        fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+            self.accounting.clone()
+        }
 
         fn enforces_output_constraints(&self) -> bool {
             self.enforces
@@ -5836,6 +6385,30 @@ mod tests {
 
         fn context_cells(&self) -> usize {
             self.running.cells
+        }
+
+        fn part_category_backed_bytes(&self, part: &FakePart) -> Option<(u64, u64, u64)> {
+            self.category_hooks
+                .then(|| Self::category_backing(part.cells, part.fed).0)
+        }
+
+        fn part_category_occupied_bytes(
+            &self,
+            part: &FakePart,
+            materialized_rows: usize,
+        ) -> Option<(u64, u64)> {
+            self.category_hooks
+                .then(|| Self::category_backing(part.cells, materialized_rows).1)
+        }
+
+        fn resident_category_backed_bytes(&self) -> Option<(u64, u64, u64)> {
+            self.category_hooks
+                .then(|| Self::category_backing(self.running.cells, self.running.fed).0)
+        }
+
+        fn resident_category_occupied_bytes(&self, materialized_rows: usize) -> Option<(u64, u64)> {
+            self.category_hooks
+                .then(|| Self::category_backing(self.running.cells, materialized_rows).1)
         }
 
         fn ceiling_cells(&self) -> usize {
@@ -5990,6 +6563,32 @@ mod tests {
 
         fn swap_part(&mut self, part: &mut FakePart) {
             std::mem::swap(&mut self.running, part);
+        }
+
+        fn shrink_part(&mut self, part: &mut FakePart, cells: usize) -> Result<u64> {
+            if !self.linear_shrink {
+                return Ok(0);
+            }
+            let target = cells.max(part.fed.max(1));
+            if target >= part.cells {
+                return Ok(0);
+            }
+            let freed = (part.cells - target) as u64 * self.per_cell_bytes;
+            part.cells = target;
+            Ok(freed)
+        }
+
+        fn shrink_resident_kv(&mut self, cells: usize, populated: usize) -> Result<u64> {
+            if !self.linear_shrink {
+                return Ok(0);
+            }
+            let target = cells.max(populated.max(1));
+            if target >= self.running.cells {
+                return Ok(0);
+            }
+            let freed = (self.running.cells - target) as u64 * self.per_cell_bytes;
+            self.running.cells = target;
+            Ok(freed)
         }
 
         fn grow_part(&mut self, part: &mut FakePart, cells: usize) -> Result<()> {
@@ -6345,6 +6944,164 @@ mod tests {
         generations: &mut [&mut GenerationState],
     ) -> Vec<Result<DecodeBatch>> {
         decode_window(engine, sessions, generations).expect("window")
+    }
+
+    #[test]
+    fn pooled_accounting_publishes_complete_pool_backing_and_separates_live_from_retained() {
+        use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory};
+        let dom = PhysicalMemoryDomain::DiscreteDevice;
+        let mut host = Fake::new(false).with_pooled_accounting();
+        host.category_hooks = true;
+        let (mut engine, first) =
+            PooledSessions::new(host, DecodeSession::default(), 2, false).expect("engine");
+        let slot = ExecutorOps::accounting_slot(&engine).expect("slot");
+
+        // Without a worker identity no snapshot is published; the pending facts stay dirty.
+        assert!(slot.latest().is_none());
+        assert!(!engine.publish_pooled_accounting());
+        assert!(slot.latest().is_none());
+
+        slot.set_worker_instance("pooled-accounting-test");
+        slot.set_reservation("reservation-a", 1);
+        let s1 = prefilled(&mut engine, first, &[1, 2, 3, 4, 5]);
+        let s2 = next_session(&mut engine, &[6, 7, 8, 9]);
+
+        // Backing changes publish through the owner slot without waiting for a manual call.
+        let report = slot.latest().expect("backing change published a report");
+        assert!(report.invariant_holds(), "report: {report:?}");
+        let global = report
+            .row(dom, ResourceCategory::GlobalKv)
+            .expect("global row");
+        let sliding = report
+            .row(dom, ResourceCategory::SlidingWindowKv)
+            .expect("sliding row");
+        let recurrent = report
+            .row(dom, ResourceCategory::RecurrentState)
+            .expect("recurrent row");
+
+        // Resident, swapped session part and the spare idle part are each counted exactly once.
+        assert!(global.backed_bytes > 0);
+        assert_eq!(global.backed_bytes, sliding.backed_bytes.saturating_mul(10));
+        assert_eq!(recurrent.backed_bytes, 3 * 4_096);
+        assert!(
+            global
+                .occupied_bytes
+                .is_some_and(|v| v <= global.backed_bytes)
+        );
+        assert!(
+            sliding
+                .occupied_bytes
+                .is_some_and(|v| v <= sliding.backed_bytes)
+        );
+        // Both sessions are live (one resident, one active swapped part): nothing retained.
+        assert_eq!(global.live_bytes, global.occupied_bytes);
+        assert_eq!(sliding.live_bytes, sliding.occupied_bytes);
+        assert_eq!(global.retained_bytes, Some(0));
+        assert!(global.is_complete() && sliding.is_complete());
+        // Per-category planned requirement for the pool is the parent's own commitment fact.
+        assert_eq!(global.finalized_requirement_bytes, None);
+        assert_eq!(sliding.finalized_requirement_bytes, None);
+
+        // The turn boundary publishes the settled occupancy once; an unchanged boundary then
+        // republishes nothing and keeps the same generation.
+        let _ = engine.publish_pooled_accounting();
+        let generation = slot.published_generation().expect("generation");
+        assert!(!engine.publish_pooled_accounting());
+        assert_eq!(slot.published_generation(), Some(generation));
+
+        // Dropping a session removes its physical backing from the next publication instead of
+        // leaving stale bytes in the published report.
+        let backed_before = global.backed_bytes;
+        drop(s1);
+        drop(s2);
+        engine.reclaim();
+        let _ = engine.publish_pooled_accounting();
+        let after = slot.latest().expect("republished report");
+        let global_after = after
+            .row(dom, ResourceCategory::GlobalKv)
+            .expect("global row");
+        assert!(
+            global_after.backed_bytes < backed_before,
+            "stale backing survived reclamation: before={backed_before}, after={global_after:?}"
+        );
+        assert!(after.invariant_holds());
+    }
+
+    #[test]
+    fn pooled_accounting_fallback_keeps_unproven_categories_absent() {
+        use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory};
+        let dom = PhysicalMemoryDomain::DiscreteDevice;
+        let host = Fake::new(false).with_pooled_accounting();
+        let (mut engine, first) =
+            PooledSessions::new(host, DecodeSession::default(), 2, false).expect("engine");
+        let slot = ExecutorOps::accounting_slot(&engine).expect("slot");
+        let _s1 = prefilled(&mut engine, first, &[1, 2, 3, 4, 5]);
+        let _s2 = next_session(&mut engine, &[6, 7, 8, 9]);
+        slot.set_worker_instance("pooled-fallback-test");
+        slot.set_reservation("reservation-b", 1);
+        assert!(engine.publish_pooled_accounting());
+        let report = slot.latest().expect("published report");
+        assert!(report.invariant_holds(), "report: {report:?}");
+        let global = report
+            .row(dom, ResourceCategory::GlobalKv)
+            .expect("global row");
+        assert!(global.backed_bytes > 0);
+        // The linear summary cannot separate sliding-window backing, so it must stay absent
+        // rather than reporting the category as zero and authorizing its release.
+        assert!(report.row(dom, ResourceCategory::SlidingWindowKv).is_none());
+        assert!(global.occupied_bytes.is_some() && global.live_bytes.is_some());
+    }
+
+    #[test]
+    fn pooled_linear_contraction_reclaims_backed_bytes_and_preserves_materialized_rows() {
+        let mut fake = Fake::new(false);
+        fake.running.cells = 32_768;
+        fake.running.fed = 20_000;
+        fake.per_cell_bytes = 4_096;
+        fake.linear_shrink = true;
+        let (mut engine, _first) =
+            PooledSessions::new(fake, DecodeSession::default(), 1, false).expect("engine");
+        // No session is resident: the spare state is contracted toward the rung, clamped above
+        // its materialized rows.
+        engine.step.running.cells = 32_768;
+        engine.step.running.fed = 20_000;
+        let before = engine.step.running.cells;
+        let freed = engine.contract_linear_parts(16_384).expect("contract");
+        assert_eq!(engine.step.running.cells, 20_000);
+        assert_eq!(before - engine.step.running.cells, 12_768);
+        assert_eq!(freed, 12_768 * 4_096);
+        // A second call at the same target is a no-op and reports no reclaimed bytes.
+        assert_eq!(engine.contract_linear_parts(16_384).expect("noop"), 0);
+        assert_eq!(engine.step.running.cells, 20_000);
+    }
+
+    #[test]
+    fn pooled_progressive_growth_records_actual_kv_backing_without_billing_expert_plan() {
+        use crate::family::mem::resource_ledger::ResourceCategory;
+        let mut fake = fake_with_progressive_kv(65_536, false);
+        fake.per_cell_bytes = 1_024;
+        let (mut engine, first) =
+            PooledSessions::new(fake, DecodeSession::default(), 2, false).expect("engine");
+        let _s1 = prefilled(&mut engine, first, &[1, 2, 3]);
+        let snapshot = engine.ledger.snapshot();
+        let dom = engine.ledger.canonical_device_domain();
+        let kv = snapshot.category(dom, ResourceCategory::GlobalKv);
+        let experts = snapshot.category(dom, ResourceCategory::ExpertWeights);
+        let coord = engine.step.progressive_kv().expect("coordinator");
+        // The actual pooled part backing (cells * stride), not the much larger rung geometry.
+        assert!(kv.backed_bytes > 0);
+        assert!(
+            kv.backed_bytes < coord.current_kv_bytes(),
+            "actual backing {} must stay below rung geometry {}",
+            kv.backed_bytes,
+            coord.current_kv_bytes()
+        );
+        assert_eq!(kv.logical_bytes, coord.logical_max_tokens() as u64 * 1_024);
+        // The arbitrator's expert plan is a budget, not physical backing; the real expert
+        // store owns ExpertWeights, so the coordinator must not bill the plan here.
+        assert_eq!(experts.backed_bytes, 0);
+        assert!(kv.reclaimable_bytes <= kv.backed_bytes);
+        assert_eq!(kv.live_bytes, kv.occupied_bytes);
     }
 
     /// The tokens one prompt generates alone on a one-session engine.

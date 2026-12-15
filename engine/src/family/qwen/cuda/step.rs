@@ -575,6 +575,34 @@ impl<'a> LoopStep<'a> {
         self.planned_tier_plan
     }
 
+    /// Private resident state category backing `(GlobalKv, SlidingWindowKv, RecurrentState)`, or
+    /// `None` when blocks are shared with a CoW or external pool whose own summary is authoritative.
+    pub(crate) fn resident_category_backed_bytes(&self) -> Option<(u64, u64, u64)> {
+        if self.active_cow.is_some() || self.cow_pool.is_some() || self.state.is_external_kv() {
+            return None;
+        }
+        Some(self.state.category_backed_bytes())
+    }
+
+    /// Materialized `(GlobalKv, SlidingWindowKv)` bytes of the resident state at `materialized_rows`.
+    pub(crate) fn resident_category_occupied_bytes(
+        &self,
+        materialized_rows: usize,
+    ) -> Option<(u64, u64)> {
+        if self.active_cow.is_some() || self.cow_pool.is_some() || self.state.is_external_kv() {
+            return None;
+        }
+        Some((
+            self.state.global_kv_occupied_bytes(materialized_rows)?,
+            self.state.sliding_kv_occupied_bytes(materialized_rows)?,
+        ))
+    }
+
+    /// Planned per-category requirement fixed at admission, if any.
+    pub(crate) fn planned_kv_category_bytes(&self) -> Option<(u64, u64, u64)> {
+        self.planned_categories
+    }
+
     /// Installs the admission plan and its planned per-category requirements before the step is
     /// returned to its owner; the next owner boundary publishes them through the existing slot.
     pub(crate) fn set_planned_admission(

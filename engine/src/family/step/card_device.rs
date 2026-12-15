@@ -281,6 +281,14 @@ impl PooledDeviceStep for CardDevice {
         self.step.grow_part(part, cells)
     }
 
+    fn shrink_part(&mut self, part: &mut LoopPart, cells: usize) -> Result<u64, EngError> {
+        self.step.shrink_linear_part(part, cells)
+    }
+
+    fn shrink_resident_kv(&mut self, cells: usize, populated: usize) -> Result<u64, EngError> {
+        self.step.shrink_linear_resident(cells, populated)
+    }
+
     fn part_cells(part: &LoopPart) -> usize {
         part.cells()
     }
@@ -295,6 +303,30 @@ impl PooledDeviceStep for CardDevice {
 
     fn part_bytes_at(&self, cells: usize) -> u64 {
         self.step.part_bytes_at(cells)
+    }
+
+    fn part_category_backed_bytes(part: &LoopPart) -> Option<(u64, u64, u64)> {
+        part.category_backed_bytes()
+    }
+
+    fn part_category_occupied_bytes(
+        part: &LoopPart,
+        materialized_rows: usize,
+    ) -> Option<(u64, u64)> {
+        part.category_occupied_bytes(materialized_rows)
+    }
+
+    fn resident_category_backed_bytes(&self) -> Option<(u64, u64, u64)> {
+        self.step.resident_category_backed_bytes()
+    }
+
+    fn resident_category_occupied_bytes(&self, materialized_rows: usize) -> Option<(u64, u64)> {
+        self.step
+            .resident_category_occupied_bytes(materialized_rows)
+    }
+
+    fn planned_kv_category_bytes(&self) -> Option<(u64, u64, u64)> {
+        self.step.planned_kv_category_bytes()
     }
 
     fn free_device_bytes(&self) -> Option<u64> {

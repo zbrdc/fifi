@@ -470,6 +470,21 @@ impl RelativeKvPart {
             .sum()
     }
 
+    /// Physical `(GlobalKv, SlidingWindowKv, RecurrentState)` device backing of this part.
+    pub(crate) fn category_backed_bytes(&self) -> (u64, u64, u64) {
+        let global = self.global_bytes();
+        let sliding = if self.local_kv.is_some() {
+            self.slots
+                .iter()
+                .filter(|s| !s.is_global)
+                .map(|s| (s.cache_bytes as u64).saturating_mul(2))
+                .sum()
+        } else {
+            0
+        };
+        (global, sliding, 0)
+    }
+
     pub(crate) fn growth_delta_bytes(
         &self,
         kv_format: crate::kernels::cuda::resident::relative_attention::RelativeKvFormat,

@@ -169,6 +169,7 @@ mod cuda {
         prefix_path: String,
         funded_sessions: usize,
         vocab: usize,
+        accounting: crate::family::mem::accounting_report::AccountingSlot,
     }
 
     impl InklingPooledStep {
@@ -222,12 +223,43 @@ mod cuda {
                 prefix_path,
                 funded_sessions: funded,
                 vocab,
+                accounting: crate::family::mem::accounting_report::AccountingSlot::new(),
             })
         }
     }
 
     impl DeviceStep for InklingPooledStep {
         const OPERATION: &'static str = "inkling2_pooled";
+
+        fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+            Some(self.accounting.clone())
+        }
+
+        /// Publishes only the physical category backing of the active pooled part. Materialized
+        /// occupancy and liveness are not tracked per category by relative rings, so they stay
+        /// absent and the parent keeps its conservative commitment.
+        fn publish_accounting(&self) -> bool {
+            use crate::family::mem::resource_ledger::ResourceCategory;
+            let Some((global, sliding, recurrent)) = self
+                .forward
+                .cuda_attention()
+                .and_then(|(_, a)| a.active_kv_category_backed_bytes())
+            else {
+                return false;
+            };
+            let generation = global
+                .rotate_left(17)
+                .wrapping_add(sliding.rotate_left(31))
+                .wrapping_add(recurrent.rotate_left(7));
+            self.accounting.publish_backing_rows(
+                generation,
+                &[
+                    (ResourceCategory::GlobalKv, global),
+                    (ResourceCategory::SlidingWindowKv, sliding),
+                    (ResourceCategory::RecurrentState, recurrent),
+                ],
+            )
+        }
 
         fn feed_rows(&mut self, tokens: &[u32], _pos: usize) -> Result<(), EngError> {
             <CpuForward as TokenStepper>::feed_rows(&mut self.forward, tokens)
@@ -464,6 +496,36 @@ mod cuda {
 
         fn swap_part(&mut self, part: &mut InklingCudaPart) {
             swap_pooled_state(&mut self.forward, part);
+        }
+
+        fn part_category_backed_bytes(part: &InklingCudaPart) -> Option<(u64, u64, u64)> {
+            Some(part.kv.category_backed_bytes())
+        }
+
+        fn resident_category_backed_bytes(&self) -> Option<(u64, u64, u64)> {
+            self.forward
+                .cuda_attention()
+                .and_then(|(_, a)| a.active_kv_category_backed_bytes())
+        }
+
+        fn contract_vmm_backing(
+            &mut self,
+            target_tokens: usize,
+            live_parts: &mut [&mut InklingCudaPart],
+        ) -> Result<u64, EngError> {
+            let Some((ctx, attn)) = self.forward.cuda_attention() else {
+                return Ok(0);
+            };
+            let mut reclaimed = 0u64;
+            for part in live_parts.iter_mut() {
+                let target = target_tokens.max(part.fed.max(1));
+                let bytes = attn.contract_kv_part_to(ctx, &mut part.kv, target, part.fed)?;
+                if bytes > 0 {
+                    part.graphs.invalidate();
+                }
+                reclaimed = reclaimed.saturating_add(bytes);
+            }
+            Ok(reclaimed)
         }
 
         fn grow_part(&mut self, part: &mut InklingCudaPart, cells: usize) -> Result<(), EngError> {

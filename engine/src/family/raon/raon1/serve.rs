@@ -293,6 +293,14 @@ mod device {
             Raon1Device::grow_part(self, part, cells)
         }
 
+        fn shrink_part(&mut self, part: &mut Raon1Part, cells: usize) -> Result<u64, EngError> {
+            Raon1Device::shrink_linear_part(self, part, cells)
+        }
+
+        fn shrink_resident_kv(&mut self, cells: usize, populated: usize) -> Result<u64, EngError> {
+            Raon1Device::shrink_resident_linear(self, cells, populated)
+        }
+
         fn part_cells(part: &Raon1Part) -> usize {
             part.cells()
         }
@@ -307,6 +315,25 @@ mod device {
 
         fn part_bytes_at(&self, cells: usize) -> u64 {
             Raon1Device::part_bytes_at(self, cells)
+        }
+
+        fn part_category_backed_bytes(part: &Raon1Part) -> Option<(u64, u64, u64)> {
+            Some(part.category_backed_bytes())
+        }
+
+        fn part_category_occupied_bytes(
+            part: &Raon1Part,
+            materialized_rows: usize,
+        ) -> Option<(u64, u64)> {
+            part.category_occupied_bytes(materialized_rows)
+        }
+
+        fn resident_category_backed_bytes(&self) -> Option<(u64, u64, u64)> {
+            Some(Raon1Device::category_backed_bytes(self))
+        }
+
+        fn resident_category_occupied_bytes(&self, materialized_rows: usize) -> Option<(u64, u64)> {
+            Raon1Device::category_occupied_bytes(self, materialized_rows)
         }
 
         fn free_device_bytes(&self) -> Option<u64> {

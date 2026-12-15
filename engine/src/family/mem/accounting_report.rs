@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::family::mem::resource_ledger::ResourceCategory;
 
 /// One resource category inside a report.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct CategoryAccounting {
     /// The physical domain this row describes, so a row is never applied to another domain's
     /// allocation once residency is hierarchical.

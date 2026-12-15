@@ -751,6 +751,48 @@ impl ResidentAttention {
             .map_or(0, |p| p.logical_context)
     }
 
+    /// Physical `(GlobalKv, SlidingWindowKv, RecurrentState)` device backing of the active
+    /// pooled part.
+    pub(crate) fn active_kv_category_backed_bytes(&self) -> Option<(u64, u64, u64)> {
+        let prog = self.progressive.borrow();
+        let p = prog.as_ref()?;
+        Some(p.part.category_backed_bytes())
+    }
+
+    /// Contracts a pooled part's global rings toward `target_cells` using the same D2D copy that
+    /// preserves every populated row, returning the device bytes actually reclaimed.
+    pub(crate) fn contract_kv_part_to(
+        &self,
+        context: &CudaContext,
+        part: &mut AttentionKvPart,
+        target_cells: usize,
+        populated_tokens: usize,
+    ) -> Result<u64, EngError> {
+        let (kv_format, logical_context) = {
+            let prog = self.progressive.borrow();
+            let Some(ref p) = *prog else {
+                return Ok(0);
+            };
+            (p.kv_format, p.logical_context)
+        };
+        let target = target_cells.clamp(1, logical_context);
+        if target >= part.cells || populated_tokens > target {
+            return Ok(0);
+        }
+        let old_bytes = part.global_bytes();
+        part.grow_d2d(
+            context,
+            &self.stream,
+            kv_format,
+            None,
+            target,
+            populated_tokens,
+            None,
+        )?;
+        let new_bytes = part.global_bytes();
+        Ok(old_bytes.saturating_sub(new_bytes))
+    }
+
     pub(crate) fn kv_part_bytes_at(&self, cells: usize) -> u64 {
         self.progressive
             .borrow()

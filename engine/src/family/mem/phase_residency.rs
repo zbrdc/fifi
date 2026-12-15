@@ -1472,6 +1472,11 @@ impl ProgressiveKvArbitrator {
         self.physical_tokens
     }
 
+    /// Total logical expert bytes of the model geometry this arbitrator contracts and expands.
+    pub(crate) fn total_expert_logical_bytes(&self) -> u64 {
+        self.base_geometry.total_expert_bytes()
+    }
+
     pub(crate) fn current_allocation(&self) -> &ResidencyAllocation {
         &self.current_alloc
     }

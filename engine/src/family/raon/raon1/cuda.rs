@@ -326,6 +326,19 @@ pub(crate) struct Raon1Part {
 }
 
 impl Raon1Part {
+    /// Materialized `(GlobalKv, SlidingWindowKv)` bytes of this part at `materialized_rows`.
+    pub(crate) fn category_occupied_bytes(&self, materialized_rows: usize) -> Option<(u64, u64)> {
+        Some((
+            self.state.global_kv_occupied_bytes(materialized_rows)?,
+            self.state.sliding_kv_occupied_bytes(materialized_rows)?,
+        ))
+    }
+
+    /// Physical device category backing `(GlobalKv, SlidingWindowKv, RecurrentState)`.
+    pub(crate) fn category_backed_bytes(&self) -> (u64, u64, u64) {
+        self.state.category_backed_bytes()
+    }
+
     /// Allocated MLA latent cache rows held by this sequence part.
     pub(crate) fn cells(&self) -> usize {
         self.cells
@@ -433,6 +446,19 @@ pub(crate) use crate::family::step::walk::HeadRows;
 
 impl Raon1Device {
     /// This device's accounting publication point, for the owner thread to publish into.
+    /// Physical device category backing `(GlobalKv, SlidingWindowKv, RecurrentState)`.
+    pub(crate) fn category_backed_bytes(&self) -> (u64, u64, u64) {
+        self.state.category_backed_bytes()
+    }
+
+    /// Materialized `(GlobalKv, SlidingWindowKv)` bytes at `materialized_rows`.
+    pub(crate) fn category_occupied_bytes(&self, materialized_rows: usize) -> Option<(u64, u64)> {
+        Some((
+            self.state.global_kv_occupied_bytes(materialized_rows)?,
+            self.state.sliding_kv_occupied_bytes(materialized_rows)?,
+        ))
+    }
+
     pub(crate) fn accounting_slot(&self) -> crate::family::mem::accounting_report::AccountingSlot {
         self.accounting.clone()
     }
@@ -1290,6 +1316,59 @@ impl Raon1Device {
             &[("new_cells", new_cells as i64), ("fed", part.fed as i64)],
         );
         Ok(())
+    }
+
+    /// Contracts an inactive private linear part toward `cells` (`>= part.fed`), preserving its
+    /// populated rows and recurrent state; returns the device bytes reclaimed.
+    pub(crate) fn shrink_linear_part(
+        &mut self,
+        part: &mut Raon1Part,
+        cells: usize,
+    ) -> Result<u64, EngError> {
+        let target = cells.max(part.fed.max(1));
+        if target >= part.cells || target < part.fed || target == 0 {
+            return Ok(0);
+        }
+        let before = part.state.category_backed_bytes();
+        self.grow_part(part, target)?;
+        let after = part.state.category_backed_bytes();
+        Ok(before
+            .0
+            .saturating_add(before.1)
+            .saturating_add(before.2)
+            .saturating_sub(after.0.saturating_add(after.1).saturating_add(after.2)))
+    }
+
+    /// Contracts the resident private linear state toward `cells` (`>= populated`), invalidating
+    /// recorded graphs before releasing the old buffers; returns the device bytes reclaimed.
+    pub(crate) fn shrink_resident_linear(
+        &mut self,
+        cells: usize,
+        populated: usize,
+    ) -> Result<u64, EngError> {
+        let target = cells.max(populated.max(1));
+        let max_cells = self.trained_ceiling.max(self.ceiling);
+        if target >= self.cells || target < populated || target == 0 || target > max_cells {
+            return Ok(0);
+        }
+        self.stream.synchronize()?;
+        let layout = state_layout(&self.layers, target)?;
+        let before = self.state.category_backed_bytes();
+        let shrunk = self
+            .state
+            .grow_cuda(&self.ctx, &self.stream, &layout, populated)?;
+        self.stream.synchronize()?;
+        self.decode_replay = Replay::default();
+        self.tail_replay = Replay::default();
+        self.active_graph_generation = self.expert_generation;
+        self.state = shrunk;
+        self.cells = target;
+        let after = self.state.category_backed_bytes();
+        Ok(before
+            .0
+            .saturating_add(before.1)
+            .saturating_add(before.2)
+            .saturating_sub(after.0.saturating_add(after.1).saturating_add(after.2)))
     }
 
     /// Lazily prepares the bounded 16 MiB pinned stage, dedicated copy stream, and handoff event

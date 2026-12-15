@@ -513,6 +513,36 @@ impl StepProgressiveKvCoordinator {
         self.arbitrator.current_allocation()
     }
 
+    /// Records the coordinator's expert-budget allocation and logical/physical KV accounting
+    /// into the shared ledger. `actual` carries `(backed, occupied, reclaimable)` device KV bytes
+    /// from the parts that actually own physical backing; it is never replaced by the rung ceiling.
+    pub(crate) fn record_resource_ledger(
+        &self,
+        ledger: &crate::family::mem::resource_ledger::ResourceLedger,
+        domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain,
+        actual: Option<(u64, u64, u64)>,
+    ) {
+        let (backed_kv_bytes, occupied_kv_bytes, reclaimable_kv_bytes) = match actual {
+            Some((backed, occupied, reclaimable)) => {
+                (Some(backed), Some(occupied), Some(reclaimable))
+            }
+            None => (None, None, None),
+        };
+        ledger.record_progressive_kv_arbitrator(
+            crate::family::mem::resource_ledger::ProgressiveKvLedgerInput {
+                domain,
+                arbitrator: &self.arbitrator,
+                config: &self.cfg,
+                total_expert_logical_bytes: self.arbitrator.total_expert_logical_bytes(),
+                populated_tokens: self.populated_tokens,
+                backed_kv_bytes,
+                occupied_kv_bytes,
+                reclaimable_kv_bytes,
+                record_expert_weights: false,
+            },
+        );
+    }
+
     pub(crate) fn current_kv_bytes(&self) -> u64 {
         self.cfg.kv_bytes_for(self.arbitrator.physical_tokens())
     }

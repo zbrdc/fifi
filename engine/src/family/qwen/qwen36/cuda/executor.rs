@@ -181,10 +181,22 @@ impl TokenStepper for QwenResidentStep<'_> {
     fn resource_ledger_arc(&self) -> Option<Arc<ResourceLedger>> {
         Some(Arc::clone(&self.ledger))
     }
+
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        Some(self.accounting_slot())
+    }
+
+    fn on_turn_end(&mut self, _aborted: bool) {
+        self.publish_accounting_if_dirty();
+    }
 }
 
 impl ExecutorOps for QwenResidentStep<'_> {
     type Session = DecodeSession;
+
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        Some(self.accounting_slot())
+    }
 
     /// Refuses a prompt that cannot fit before any state changes. The limit is the same KV
     /// capacity that `prefill` enforces chunk by chunk (`self.context_limit()`).

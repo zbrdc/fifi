@@ -204,6 +204,17 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     fn set_progressive_kv_ceiling(&mut self, _target_tokens: usize) -> Result<(), EngError> {
         Ok(())
     }
+    /// Contracts one inactive private part's physical KV backing toward `cells` (`>= part fed`)
+    /// and returns the device bytes actually reclaimed. Shared CoW/VMM pools and parts whose
+    /// layout cannot shrink return `0`; the pool or VMM contraction path owns those bytes.
+    fn shrink_part(&mut self, _part: &mut Self::Part, _cells: usize) -> Result<u64, EngError> {
+        Ok(0)
+    }
+    /// Contracts the resident part's private physical KV backing toward `cells`
+    /// (`>= populated`) and returns the device bytes actually reclaimed.
+    fn shrink_resident_kv(&mut self, _cells: usize, _populated: usize) -> Result<u64, EngError> {
+        Ok(0)
+    }
     /// Applies a breakeven-gated phase residency transition (`DecodeAdaptiveCache` <-> `PrefillWholeLayer`).
     fn apply_phase_residency_mode(&mut self, _decision: &PhaseDecision) -> Result<(), EngError> {
         Ok(())
@@ -261,6 +272,33 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     fn part_cursor_mut(part: &mut Self::Part) -> (&mut usize, &mut bool);
     /// Exact device bytes required for a part holding `cells` positions.
     fn part_bytes_at(&self, cells: usize) -> u64;
+    /// Exact physical device backing of one part by `(GlobalKv, SlidingWindowKv, RecurrentState)`
+    /// bytes, when this step can state its categories directly. A step whose part delegates KV
+    /// storage to a shared pool returns `None` so the pool summary remains authoritative.
+    fn part_category_backed_bytes(_part: &Self::Part) -> Option<(u64, u64, u64)> {
+        None
+    }
+    /// Exact materialized bytes of one part's `(GlobalKv, SlidingWindowKv)` planes at
+    /// `materialized_rows`, when the state tracks occupancy per category.
+    fn part_category_occupied_bytes(
+        _part: &Self::Part,
+        _materialized_rows: usize,
+    ) -> Option<(u64, u64)> {
+        None
+    }
+    /// Exact physical device backing of the resident part by category, when private to the step.
+    fn resident_category_backed_bytes(&self) -> Option<(u64, u64, u64)> {
+        None
+    }
+    /// Exact materialized bytes of the resident part's `(GlobalKv, SlidingWindowKv)` planes.
+    fn resident_category_occupied_bytes(&self, _materialized_rows: usize) -> Option<(u64, u64)> {
+        None
+    }
+    /// Planned per-category requirement `(GlobalKv, SlidingWindowKv, RecurrentState)` fixed at
+    /// admission, when this step carries one from its existing admission plan.
+    fn planned_kv_category_bytes(&self) -> Option<(u64, u64, u64)> {
+        None
+    }
     /// Free device VRAM bytes now, when queryable.
     fn free_device_bytes(&self) -> Option<u64>;
     /// Total physical device VRAM capacity in bytes, when queryable.
@@ -1304,6 +1342,16 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         self.stepper.device_mut().grow_part(part, cells)
     }
 
+    fn shrink_part(&mut self, part: &mut Self::Part, cells: usize) -> Result<u64, EngError> {
+        self.stepper.device_mut().shrink_part(part, cells)
+    }
+
+    fn shrink_resident_kv(&mut self, cells: usize, populated: usize) -> Result<u64, EngError> {
+        self.stepper
+            .device_mut()
+            .shrink_resident_kv(cells, populated)
+    }
+
     fn part_cells(part: &Self::Part) -> usize {
         D::part_cells(part)
     }
@@ -1314,6 +1362,32 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
 
     fn part_bytes_at(&self, cells: usize) -> u64 {
         self.stepper.device().part_bytes_at(cells)
+    }
+
+    fn part_category_backed_bytes(&self, part: &Self::Part) -> Option<(u64, u64, u64)> {
+        D::part_category_backed_bytes(part)
+    }
+
+    fn part_category_occupied_bytes(
+        &self,
+        part: &Self::Part,
+        materialized_rows: usize,
+    ) -> Option<(u64, u64)> {
+        D::part_category_occupied_bytes(part, materialized_rows)
+    }
+
+    fn resident_category_backed_bytes(&self) -> Option<(u64, u64, u64)> {
+        self.stepper.device().resident_category_backed_bytes()
+    }
+
+    fn resident_category_occupied_bytes(&self, materialized_rows: usize) -> Option<(u64, u64)> {
+        self.stepper
+            .device()
+            .resident_category_occupied_bytes(materialized_rows)
+    }
+
+    fn planned_kv_category_bytes(&self) -> Option<(u64, u64, u64)> {
+        self.stepper.device().planned_kv_category_bytes()
     }
 
     fn free_device_bytes(&self) -> Option<u64> {

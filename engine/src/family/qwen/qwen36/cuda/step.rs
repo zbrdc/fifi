@@ -456,6 +456,8 @@ pub(crate) struct QwenResidentStep<'a> {
     pending_prefix: Option<PendingPrefix>,
     pub(super) park: Option<crate::family::session_park::SessionParkStore>,
     pub(super) ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    /// This step's owner accounting publication point; see [`AccountingSlot`].
+    accounting: crate::family::mem::accounting_report::AccountingSlot,
 }
 
 pub(super) use crate::family::decode_step::ChunkVerdict;
@@ -820,6 +822,7 @@ impl<'a> QwenResidentStep<'a> {
             pending_prefix: None,
             park,
             ledger: Arc::clone(&ledger),
+            accounting: crate::family::mem::accounting_report::AccountingSlot::new(),
         };
         if let Some(ref p) = step.park {
             p.telemetry_arc().attach_resource_ledger(ledger);
@@ -1298,6 +1301,70 @@ impl<'a> QwenResidentStep<'a> {
 
     pub(crate) fn context_limit(&self) -> usize {
         self.state.layout().kv.capacity
+    }
+
+    /// This step's accounting publication point.
+    pub(crate) fn accounting_slot(&self) -> crate::family::mem::accounting_report::AccountingSlot {
+        self.accounting.clone()
+    }
+
+    /// Publishes what this step can prove from its private resident state at a turn boundary:
+    /// physical backing, materialized occupancy and liveness. Shared/paged states state backing
+    /// absent; figures no owner tracks stay absent rather than zero.
+    pub(crate) fn publish_accounting_if_dirty(&self) -> bool {
+        use crate::family::mem::accounting_report::{AccountingReport, CategoryAccounting};
+        use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory};
+        use std::hash::{Hash, Hasher};
+        let Some((global, sliding, recurrent)) = self.state.category_backed_bytes() else {
+            return false;
+        };
+        let occupied = self.state.category_occupied_bytes(self.state.tokens());
+        let domain = PhysicalMemoryDomain::DiscreteDevice;
+        let row =
+            |category, backed_bytes: u64, occupied_bytes: Option<u64>| -> CategoryAccounting {
+                CategoryAccounting {
+                    domain,
+                    category,
+                    finalized_requirement_bytes: None,
+                    backed_bytes,
+                    occupied_bytes,
+                    live_bytes: occupied_bytes,
+                    retained_bytes: None,
+                    sidecar_bytes: None,
+                    outstanding_credit_bytes: None,
+                }
+            };
+        let (global_occ, slider_occ) = occupied.map_or((None, None), |(g, s)| (Some(g), Some(s)));
+        let categories = vec![
+            row(ResourceCategory::GlobalKv, global, global_occ),
+            row(ResourceCategory::SlidingWindowKv, sliding, slider_occ),
+            row(ResourceCategory::RecurrentState, recurrent, None),
+        ];
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        categories.hash(&mut hasher);
+        let mut generation = hasher.finish();
+        if generation == u64::MAX {
+            generation = 0;
+        }
+        if !self.accounting.take_dirty()
+            && self.accounting.published_generation() == Some(generation)
+        {
+            return false;
+        }
+        let report = AccountingReport {
+            worker_instance_id: String::new(),
+            reservation_id: None,
+            commitment_version: 0,
+            allocation_generation: generation,
+            snapshot_sequence: 0,
+            categories,
+        };
+        if self.accounting.publish_at(generation, report) {
+            true
+        } else {
+            self.accounting.mark_dirty();
+            false
+        }
     }
 
     pub(crate) fn tokens(&self) -> usize {

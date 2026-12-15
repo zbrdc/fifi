@@ -361,6 +361,40 @@ impl ResidentState {
         }
     }
 
+    /// Physical device backing of this private state by
+    /// `(GlobalKv, SlidingWindowKv, RecurrentState)`. Returns `None` for paged/cached KV owners
+    /// whose physical backing belongs to a store, so an unknown figure stays absent.
+    pub(crate) fn category_backed_bytes(&self) -> Option<(u64, u64, u64)> {
+        if !matches!(self.kv, KvStorage::Resident(_)) {
+            return None;
+        }
+        Some((
+            self.kv_bytes() as u64,
+            0,
+            (self.delta.bytes() as u64).saturating_add(self.words.bytes() as u64),
+        ))
+    }
+
+    /// Materialized `(GlobalKv, SlidingWindowKv)` bytes for `materialized_rows` positions.
+    pub(crate) fn category_occupied_bytes(&self, materialized_rows: usize) -> Option<(u64, u64)> {
+        if !matches!(self.kv, KvStorage::Resident(_)) {
+            return None;
+        }
+        let per_position = self
+            .layout
+            .kv
+            .canonical_kv_layout()
+            .ok()?
+            .kv_bytes_per_position()
+            .ok()?;
+        let rows = materialized_rows.min(self.layout.kv.capacity) as u64;
+        Some((
+            rows.saturating_mul(per_position)
+                .min(self.kv_bytes() as u64),
+            0,
+        ))
+    }
+
     /// Binds this resident state's host backing (when paged or device-first cached) and physical
     /// accelerator buffers to an authoritative shared [`ResourceLedger`].
     pub(crate) fn bind_resource_ledger(

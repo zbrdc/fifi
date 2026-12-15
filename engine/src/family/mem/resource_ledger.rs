@@ -5014,13 +5014,19 @@ impl ResourceLedger {
         let physical_tokens = input.arbitrator.physical_tokens();
         let populated = input.populated_tokens.min(physical_tokens);
         let logical_kv = input.config.kv_bytes_for(input.config.logical_max_tokens);
-        let backed_kv = input.config.kv_bytes_for(physical_tokens);
-        let occupied_kv = if populated == 0 {
-            input.config.fixed_kv_base_bytes
-        } else {
-            input.config.kv_bytes_for(populated)
-        }
-        .min(backed_kv);
+        let rung_kv = input.config.kv_bytes_for(physical_tokens);
+        let backed_kv = input.backed_kv_bytes.unwrap_or(rung_kv);
+        let occupied_kv = input
+            .occupied_kv_bytes
+            .unwrap_or_else(|| {
+                if populated == 0 {
+                    input.config.fixed_kv_base_bytes
+                } else {
+                    input.config.kv_bytes_for(populated)
+                }
+            })
+            .min(backed_kv);
+        let reclaimable_kv = input.reclaimable_kv_bytes.unwrap_or(0).min(backed_kv);
 
         let slot_dom = self.slot_domain(input.domain);
         self.with_cross_process_book_lock(|cp, book| {
@@ -5033,29 +5039,32 @@ impl ResourceLedger {
                     logical_bytes: max_u64(logical_kv, backed_kv),
                     backed_bytes: backed_kv,
                     occupied_bytes: occupied_kv,
-                    live_bytes: occupied_kv,
+                    live_bytes: occupied_kv.saturating_sub(reclaimable_kv),
                     peak_live_bytes: occupied_kv,
+                    reclaimable_bytes: reclaimable_kv,
                     ..ResourceMetrics::default()
                 },
             );
 
-            let alloc = input.arbitrator.current_allocation();
-            let backed_experts = alloc.total_bytes();
-            let logical_experts = max_u64(input.total_expert_logical_bytes, backed_experts);
-            self.set_category_locked(
-                book,
-                slot_dom,
-                ResourceCategory::ExpertWeights,
-                ResourceMetrics {
-                    logical_bytes: logical_experts,
-                    backed_bytes: backed_experts,
-                    occupied_bytes: backed_experts,
-                    live_bytes: alloc.whole_bytes,
-                    peak_live_bytes: backed_experts,
-                    reclaimable_bytes: alloc.cache_bytes,
-                    ..ResourceMetrics::default()
-                },
-            );
+            if input.record_expert_weights {
+                let alloc = input.arbitrator.current_allocation();
+                let backed_experts = alloc.total_bytes();
+                let logical_experts = max_u64(input.total_expert_logical_bytes, backed_experts);
+                self.set_category_locked(
+                    book,
+                    slot_dom,
+                    ResourceCategory::ExpertWeights,
+                    ResourceMetrics {
+                        logical_bytes: logical_experts,
+                        backed_bytes: backed_experts,
+                        occupied_bytes: backed_experts,
+                        live_bytes: alloc.whole_bytes,
+                        peak_live_bytes: backed_experts,
+                        reclaimable_bytes: alloc.cache_bytes,
+                        ..ResourceMetrics::default()
+                    },
+                );
+            }
             self.publish_cross_process_best_effort(cp, book);
         });
     }
@@ -6964,10 +6973,21 @@ pub(crate) struct ProgressiveKvLedgerInput<'a> {
     pub(crate) config: &'a ProgressiveKvConfig,
     pub(crate) total_expert_logical_bytes: u64,
     pub(crate) populated_tokens: usize,
+    /// Actual physical KV bytes backed by the owner's parts when known. `None` falls back to
+    /// the arbitrary rung geometry (`kv_bytes_for(physical_tokens)`) for unit-test callers.
+    pub(crate) backed_kv_bytes: Option<u64>,
+    /// Actual materialized KV bytes owned by live/retained parts when known.
+    pub(crate) occupied_kv_bytes: Option<u64>,
+    /// Actual reclaimable idle KV bytes when known.
+    pub(crate) reclaimable_kv_bytes: Option<u64>,
+    /// Whether to derive `ExpertWeights` from the arbitrator's allocation plan. Production calls
+    /// this `false` when the real expert store owns `ExpertWeights` through `record_expert_residency`;
+    /// recording the plan on top would bill a logical budget as physical backing.
+    pub(crate) record_expert_weights: bool,
 }
 
 /// Authoritative backing geometry and block/cell occupancy summary for [`ResourceLedger::record_pooled_kv`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PooledKvBackingSummary {
     /// Independently allocated per-part linear KV planes (`fixed + cells * bytes_per_cell`),
     /// where `bytes_per_cell == 0` marks fixed-size or non-linear host parts.
@@ -7682,6 +7702,10 @@ mod tests {
             config: &p_cfg,
             total_expert_logical_bytes: total_experts,
             populated_tokens: 1_024,
+            backed_kv_bytes: None,
+            occupied_kv_bytes: None,
+            reclaimable_kv_bytes: None,
+            record_expert_weights: true,
         });
         let p_snap = ledger.snapshot();
         let kv_m = p_snap.category(
@@ -7747,6 +7771,53 @@ mod tests {
         assert_eq!(b_kv.occupied_bytes, 4 * 65_536);
         assert_eq!(b_kv.shared_bytes, 4 * 65_536);
         assert_eq!(b_kv.outstanding_credits, 2 * 65_536);
+    }
+
+    #[test]
+    fn progressive_kv_arbitrator_ledger_keeps_actual_physical_backing_distinct_from_rung_ceiling() {
+        let ledger = ResourceLedger::discrete(24 * GIB, 64 * GIB);
+        let cfg = ProgressiveKvConfig {
+            logical_max_tokens: 65_536,
+            fixed_kv_base_bytes: 16 * MIB,
+            kv_bytes_per_token: 16_384,
+            total_arbitrable_bytes: 4 * GIB,
+            initial_physical_tokens: 4_096,
+            block_tokens: 128,
+            growth_headroom_tokens: 256,
+        };
+        let geom = ResidencyGeometry::uniform(16, 128, 256 * MIB, 3 * GIB).expect("geom");
+        let total_experts = geom.total_expert_bytes();
+        let arb = ProgressiveKvArbitrator::new(cfg.clone(), geom, DEFAULT_DECODE_CACHE_FRACTION)
+            .expect("arb");
+        let actual_backed = 7 * MIB;
+        let actual_occupied = 3 * MIB;
+        let actual_reclaimable = MIB;
+        ledger.record_progressive_kv_arbitrator(ProgressiveKvLedgerInput {
+            domain: PhysicalMemoryDomain::DiscreteDevice,
+            arbitrator: &arb,
+            config: &cfg,
+            total_expert_logical_bytes: total_experts,
+            populated_tokens: 1_024,
+            backed_kv_bytes: Some(actual_backed),
+            occupied_kv_bytes: Some(actual_occupied),
+            reclaimable_kv_bytes: Some(actual_reclaimable),
+            record_expert_weights: true,
+        });
+        let snap = ledger.snapshot();
+        let kv = snap.category(
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+        );
+        assert_eq!(kv.backed_bytes, actual_backed);
+        assert_eq!(kv.logical_bytes, cfg.kv_bytes_for(cfg.logical_max_tokens));
+        assert_eq!(kv.occupied_bytes, actual_occupied);
+        assert_eq!(kv.live_bytes, actual_occupied - actual_reclaimable);
+        assert_eq!(kv.reclaimable_bytes, actual_reclaimable);
+        let experts = snap.category(
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::ExpertWeights,
+        );
+        assert_eq!(experts.backed_bytes, arb.current_allocation().total_bytes());
     }
 
     #[test]

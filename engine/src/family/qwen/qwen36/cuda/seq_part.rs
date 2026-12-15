@@ -157,6 +157,55 @@ impl<'a> QwenResidentStep<'a> {
         Ok(())
     }
 
+    /// Contracts an inactive private sequence part toward `cells` (`>= its tokens`),
+    /// reallocating the resident state while preserving its tokens and recurrent state.
+    pub(crate) fn shrink_seq(
+        &mut self,
+        part: &mut SeqPart<'a>,
+        cells: usize,
+    ) -> Result<u64, EngError> {
+        self.check_sessions()?;
+        let target = cells.max(part.state.tokens().max(1));
+        if target >= part.cells() {
+            return Ok(0);
+        }
+        let before = self.seq_bytes_at(part.cells());
+        let options = self.seq_options(target);
+        self.stream.synchronize()?;
+        let shrunk = part
+            .state
+            .grown(self.context, &self.stream, &self.res.dims, &options)?;
+        shrunk.bind_post_allocation_ledger(&self.ledger);
+        part.graph = None;
+        part.warmed = false;
+        part.state = shrunk;
+        Ok(before.saturating_sub(self.seq_bytes_at(target)))
+    }
+
+    /// Contracts the running resident private state toward `cells` (`>= populated`).
+    pub(crate) fn shrink_resident_state(
+        &mut self,
+        cells: usize,
+        populated: usize,
+    ) -> Result<u64, EngError> {
+        self.check_sessions()?;
+        let target = cells.max(populated.max(self.state.tokens()).max(1));
+        if target >= self.seq_cells() {
+            return Ok(0);
+        }
+        let before = self.seq_bytes_at(self.seq_cells());
+        let options = self.seq_options(target);
+        self.stream.synchronize()?;
+        let shrunk = self
+            .state
+            .grown(self.context, &self.stream, &self.res.dims, &options)?;
+        shrunk.bind_post_allocation_ledger(&self.ledger);
+        self.graph = None;
+        self.warmed = false;
+        self.state = shrunk;
+        Ok(before.saturating_sub(self.seq_bytes_at(target)))
+    }
+
     /// The KV cells the running part holds.
     pub(crate) fn seq_cells(&self) -> usize {
         self.state.layout().kv.capacity
@@ -193,6 +242,34 @@ impl crate::family::pooled_sessions::PartHost for QwenResidentStep<'static> {
 
     fn grow_part(&mut self, part: &mut Self::Part, cells: usize) -> Result<(), EngError> {
         self.grow_seq(part, cells)
+    }
+
+    fn shrink_part(&mut self, part: &mut Self::Part, cells: usize) -> Result<u64, EngError> {
+        self.shrink_seq(part, cells)
+    }
+
+    fn shrink_resident_kv(&mut self, cells: usize, populated: usize) -> Result<u64, EngError> {
+        self.shrink_resident_state(cells, populated)
+    }
+
+    fn part_category_backed_bytes(&self, part: &Self::Part) -> Option<(u64, u64, u64)> {
+        part.state.category_backed_bytes()
+    }
+
+    fn part_category_occupied_bytes(
+        &self,
+        part: &Self::Part,
+        materialized_rows: usize,
+    ) -> Option<(u64, u64)> {
+        part.state.category_occupied_bytes(materialized_rows)
+    }
+
+    fn resident_category_backed_bytes(&self) -> Option<(u64, u64, u64)> {
+        self.state.category_backed_bytes()
+    }
+
+    fn resident_category_occupied_bytes(&self, materialized_rows: usize) -> Option<(u64, u64)> {
+        self.state.category_occupied_bytes(materialized_rows)
     }
 
     fn before_decode(&mut self) {

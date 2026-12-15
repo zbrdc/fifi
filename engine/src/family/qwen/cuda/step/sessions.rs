@@ -111,6 +111,27 @@ impl LoopPart {
         self.fed
     }
 
+    /// Physical device bytes of this part's private KV/state planes by
+    /// `(GlobalKv, SlidingWindowKv, RecurrentState)`. `None` when the part shares blocks with a
+    /// CoW pool or delegates its KV to an external block pool, whose pool summary is authoritative.
+    pub(crate) fn category_backed_bytes(&self) -> Option<(u64, u64, u64)> {
+        if self.cow.is_some() || self.state.is_external_kv() {
+            return None;
+        }
+        Some(self.state.category_backed_bytes())
+    }
+
+    /// Materialized `(GlobalKv, SlidingWindowKv)` bytes for the rows this part has fed.
+    pub(crate) fn category_occupied_bytes(&self, materialized_rows: usize) -> Option<(u64, u64)> {
+        if self.cow.is_some() || self.state.is_external_kv() {
+            return None;
+        }
+        Some((
+            self.state.global_kv_occupied_bytes(materialized_rows)?,
+            self.state.sliding_kv_occupied_bytes(materialized_rows)?,
+        ))
+    }
+
     /// Drops any recorded single-token CUDA graphs held by this sequence part.
     pub(crate) fn invalidate_graphs(&mut self) {
         self.replay = super::DecodeReplayBuckets::default();
@@ -590,6 +611,107 @@ impl LoopStep<'_> {
         part.state_backing_generation = part.state.backing_generation();
         part.cache_rows = cells;
         Ok(())
+    }
+
+    /// Contracts an inactive private linear `part` toward `cells` (`>= part.fed`), reallocating
+    /// the state through the same layout-preserving copy used for growth. Returns the device
+    /// bytes reclaimed; shared CoW, VMM-backed and unshrinkable states are the pool/VMM path's job.
+    pub(crate) fn shrink_linear_part(
+        &mut self,
+        part: &mut LoopPart,
+        cells: usize,
+    ) -> Result<u64, EngError> {
+        self.check_sessions()?;
+        if part.cow.is_some() || part.state.is_vmm_f16() || part.state.is_external_kv() {
+            return Ok(0);
+        }
+        let target = cells.max(part.fed.max(1));
+        if target >= part.cache_rows {
+            return Ok(0);
+        }
+        if let Some(d) = &self.dormant
+            && part.fed > 0
+        {
+            let prev_sid = d.active_session_id();
+            let part_sid = part
+                .dormant_session
+                .as_ref()
+                .map_or(0, DormantSessionGuard::session_id);
+            d.select_session(part_sid)?;
+            let res = d.ensure_hot_through_state(&self.ctx, &self.stream, &part.state, part.fed);
+            let restore_res = d.select_session(prev_sid);
+            res?;
+            restore_res?;
+        }
+        self.stream.synchronize()?;
+        let layout = self.state_layout_for(target)?;
+        let before: u64 = part
+            .state
+            .category_backed_bytes()
+            .0
+            .saturating_add(part.state.category_backed_bytes().1)
+            .saturating_add(part.state.category_backed_bytes().2);
+        let shrunk = part
+            .state
+            .grow_cuda(&self.ctx, &self.stream, &layout, part.fed)?;
+        part.replay = super::DecodeReplayBuckets::default();
+        part.tail_replay = super::DecodeReplayBuckets::default();
+        part.state = shrunk;
+        part.state_backing_generation = part.state.backing_generation();
+        part.cache_rows = target;
+        let after: u64 = part
+            .state
+            .category_backed_bytes()
+            .0
+            .saturating_add(part.state.category_backed_bytes().1)
+            .saturating_add(part.state.category_backed_bytes().2);
+        Ok(before.saturating_sub(after))
+    }
+
+    /// Contracts the resident private linear state toward `cells` (`>= populated`). Shared CoW,
+    /// dormant ownership, VMM and external states are deferred to their own contraction owners.
+    pub(crate) fn shrink_linear_resident(
+        &mut self,
+        cells: usize,
+        populated: usize,
+    ) -> Result<u64, EngError> {
+        self.check_sessions()?;
+        if self.active_cow.is_some()
+            || self.cow_pool.is_some()
+            || self.active_dormant_session.is_some()
+            || self.dormant.is_some()
+            || self.state.is_vmm_f16()
+            || self.state.is_external_kv()
+        {
+            return Ok(0);
+        }
+        let target = cells.max(populated.max(1));
+        if target >= self.cache_rows {
+            return Ok(0);
+        }
+        self.stream.synchronize()?;
+        let layout = self.state_layout_for(target)?;
+        let before: u64 = self
+            .state
+            .category_backed_bytes()
+            .0
+            .saturating_add(self.state.category_backed_bytes().1)
+            .saturating_add(self.state.category_backed_bytes().2);
+        let shrunk = self
+            .state
+            .grow_cuda(&self.ctx, &self.stream, &layout, populated)?;
+        self.replay = super::DecodeReplayBuckets::default();
+        self.tail_replay = super::DecodeReplayBuckets::default();
+        self.state = shrunk;
+        self.state_backing_generation = self.state.backing_generation();
+        self.cache_rows = target;
+        let after: u64 = self
+            .state
+            .category_backed_bytes()
+            .0
+            .saturating_add(self.state.category_backed_bytes().1)
+            .saturating_add(self.state.category_backed_bytes().2);
+        Ok(before.saturating_sub(after))
     }
 
     /// Contracts an inactive VMM-backed F16 `part` down to `cells` (`>= part.fed.max(1)`),
