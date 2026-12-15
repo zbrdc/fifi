@@ -13,7 +13,7 @@ Example files live in [`engine/config`](../../engine/config/README.md).
 | `listen` | yes | | Loopback address and port, for example `127.0.0.1:18791` (`127.0.0.1` or `::1` only). Startup refuses port `8788`. |
 | `api_key_env` | yes | | Name of the environment variable holding the primary operator API key. Startup fails if unset or empty. |
 | `tenant_keys_env` | no | `{}` | Map of `tenant_id` (`[A-Za-z0-9_-]{1,64}`, `"default"` reserved) to environment variable names holding per-tenant bearer keys. Isolates `/v1/sampler-trace` rings per tenant and restricts `/v1/slo*` to the primary operator key. |
-| `prefix_reuse` | no | unset | Reuses finished conversation prefixes. Unset turns on for `qwen3_6_35b_a3b`, `qwen3_8_flash_next`, and `gemma4` on CUDA, and for `qwen3_6_35b_a3b` on Apple Silicon MLX when host memory fits; off elsewhere. `true` or `false` sets every engine that omits its own `prefix_reuse`. |
+| `prefix_reuse` | no | unset | Reuses finished conversation prefixes. Unset uses each family's qualified default: on for Qwen3.6 CUDA (unless `tiered` or `Q36_P2P_PREFIX=1`), Flash-Next CUDA, Bolt (`gemma4`) CUDA, Inkling 2 Loop CUDA, Raon-1 CUDA, Flint GGUF on CUDA and Apple Silicon Metal, and Qwen3.6 on Apple Silicon MLX when host memory fits; off elsewhere. `true` or `false` sets every engine that omits its own `prefix_reuse`; Flint still honors `FIFI_FLINT_PREFIX_REUSE`, and Inkling 2 Mini native Metal still requires its qualified envelope. |
 | `sample_trace` | no | `false` | Permits requests on `/v1/chat/completions` to arm candidate-probability capture via `"x-sample-trace": true`. |
 | `supervised_engines` | no | `false` | Enables dynamic engine start/stop (`POST /v1/engines` and `DELETE /v1/engines/{id}`), spawning supervised worker processes for families whose device allocations persist for the process lifetime. |
 | `residency` | no | off | Opt-in single-GPU dynamic model residency. Swaps supervised worker processes on demand while persisting each model's prefixes on disk. See [`residency`](#residency) and [Share one GPU across multiple models](../how-to/single-gpu-residency.md). |
@@ -102,8 +102,9 @@ MLX ignores `capture` and refuses `tiered` and `gguf_sha256`.
 
 ### Prefix cache on disk
 
-`kv_cache` persists saved prefixes to local disk for single-card Qwen3.6 CUDA, Bolt (`gemma4`) CUDA, Raon-1 CUDA, Inkling 2 Loop CUDA, Flash-Next CUDA, SenseNova CUDA, Qwen3.6 MLX, and Flint MLX.
-Set `kv_cache` on the engine entry (or `qwen36.kv_cache` / `gemma4.kv_cache`, never both).
+`kv_cache` persists saved prefixes to local disk for Qwen3.6/Qwen3.8, Bolt (`gemma4`), Raon-1, MiniCPM5, Inkling 2 Loop, Inkling 2 Mini, Mellum 2.1, and Flint GGUF. Set `kv_cache` on the engine entry (or `qwen36.kv_cache` / `gemma4.kv_cache`, never both).
+
+Flash-Next CUDA and Flint MLX refuse the `kv_cache` configuration key. They arm their opt-in disk tier through `FIFI_KV_CACHE=1` or `FIFI_KV_CACHE_DIR`; Flint MLX also requires `FIFI_FLINT_PREFIX_REUSE=1`, and canonical MLX snapshots default on (`FIFI_MLX_CANONICAL_SNAPSHOT=0` rolls back). SenseNova keeps no on-disk prefix cache.
 
 ```json
 "kv_cache": { "dir": "/var/cache/fifi/kv", "quota_bytes": 21474836480 }
@@ -189,7 +190,7 @@ Options for `qwen3_8_flash_next` (experimental).
 
 | Key | Values | Meaning |
 | --- | --- | --- |
-| `backend` | `"cuda"`, `"cpu_reference"` | `cuda` requires `--features native-cuda` on Linux and accepts greedy decoding (`temperature: 0`) only. `cpu_reference` runs on CPU. |
+| `backend` | `"cuda"`, `"cpu_reference"` | `cuda` requires `--features native-cuda` on Linux. Unconstrained greedy (`temperature: 0`) stays on the device argmax fast path; non-greedy, logit modifiers, `logprobs` and constrained requests use the shared host sampler (implemented and fixture-tested, not live-qualified). `cpu_reference` runs on CPU. |
 | `context_limit` | `1` or more | Context limit in tokens. |
 | `cache_entries` | `1` or more, or omitted | Decoded expert tensors in host RAM. Omitting it auto-sizes to 85% of available host budget and trims the `12 GiB` CUDA cache request to fit VRAM. |
 | `prefill_chunk` | `1` to `context_limit` | Prompt tokens per step. |

@@ -190,7 +190,7 @@ Every real model works the same way. Only the engine entry and the build change.
 
 ## Next steps
 
-- Run a real model: [Qwen3.6](how-to/qwen36.md), [Flint](how-to/flint.md) or [Nemotron 3.5 Super](how-to/nemotron.md).
+- Choose a real model: the [model reference](reference/models.md) covers Qwen3.6, Inkling 2, Raon-1, Nemotron Bolt E4B, Mellum 2.1, Flint, Nemotron 3.5 Super, Qwen3.8 Flash-Next, SenseNova-Loop, Qwen3.8-27B and MiniCPM5. Start with [Qwen3.6](how-to/qwen36.md), [Flint](how-to/flint.md) or [Nemotron 3.5 Super](how-to/nemotron.md).
 - Start a model from a path or a name, without a config file: [Serve a model without a config file](how-to/serve-a-model.md).
 - Open the browser workbench: [Use the web UI](how-to/web-ui.md).
 - Point an SDK or another tool at the server: [Connect a client](how-to/clients.md).

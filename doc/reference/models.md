@@ -42,11 +42,13 @@ Without `FIFI_SENSENOVA_CUDA=1`, the experimental CPU reference path serves text
 
 | Format | Used by |
 | --- | --- |
-| GGUF (`F16`, `BF16`, `Q4_K`, `Q5_0`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ1`–`IQ4`) | Qwen3.6 (CUDA & Apple Silicon Metal), Flint v1.1 (CUDA & Apple Silicon Metal), Raon-1 (CUDA), Mellum 2.1 (Metal), SenseNova-Loop (CPU & CUDA), Inkling 2 Mini (CUDA, CPU, & MLX), Bolt E4B (`Q8_0` & K-quants on CUDA) |
+| GGUF (`F16`, `BF16`, `Q4_K`, `Q5_0`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ1`–`IQ4`) | Qwen3.6 (CUDA & Apple Silicon Metal), Flint v1.1 (CUDA & Apple Silicon Metal), Raon-1 (CUDA), Mellum 2.1 (Metal), SenseNova-Loop (CPU & CUDA), Inkling 2 Mini (CUDA, CPU, & MLX), Bolt E4B (`Q8_0` & K-quants on CUDA), Flash-Next (opt-in GGUF, experimental), MiniCPM5 (CUDA, implemented not qualified) |
 | MLX affine-quantized safetensors (`config.json` quantization) | Qwen3.6, Qwen3.8-27B, Qwen3.8-Flash-Next, and Flint on Apple Silicon MLX |
 | EXL3 safetensors | Qwen3.8-Flash-Next on CUDA |
 | NVFP4 safetensors | Nemotron 3.5 Super (CUDA & CPU) |
 | Mixed NVFP4 and MXFP8 safetensors | Inkling 2 Mini on Apple Silicon (Metal & MLX), CUDA, and CPU |
+
+Qwen4-35B-A3B has recipe, tokenizer and GGUF weight loading only; it has no serving path.
 
 ## Context limits
 
