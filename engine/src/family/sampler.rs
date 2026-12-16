@@ -20,8 +20,12 @@
 //! random draw. The contract has no seed, so production seeds come from `entropy_seed`.
 //!
 //! The defaults of an absent field belong to the engine, not to this module: every engine entry
-//! reads `temperature`, `top_p`, and `top_k` from `generation_config.json` in its model directory
-//! at start (`SamplingDefaults`).
+//! resolves them at start (`SamplingDefaults`): from `generation_config.json` in its model
+//! directory, from a GGUF header, or the contract values for a lone weights file. The
+//! `generation_config.json` reader takes those three members only. Every other member
+//! (`do_sample`, `repetition_penalty`, `min_p`, ...) is ignored by decision: the file is a source
+//! of three numbers, not a Hugging Face `GenerationConfig`, so `do_sample: false` with unset
+//! fields does not select greedy decoding and a file's penalty does not reach the sampler.
 
 use crate::EngError;
 use crate::checkpoint_json::UniqueValue;
@@ -2311,7 +2315,7 @@ mod sample_path {
 #[cfg(test)]
 mod tests {
     use super::{
-        CANDIDATES_SHOWN, DEFAULT_TEMPERATURE, LoadedDefaults, PREFIX_ROWS, Sampler,
+        CANDIDATES_SHOWN, DEFAULT_TEMPERATURE, DEFAULT_TOP_P, LoadedDefaults, PREFIX_ROWS, Sampler,
         SamplingDefaults, SamplingParams, SplitMix64, argmax, check_logits, entropy_seed,
         invalid_logits, pick_row_masked, ranked_prefix, ranked_row, ranked_weights,
         ranked_weights_prefix, sample_path, top_logit, top_ranked,
@@ -2853,6 +2857,44 @@ mod tests {
             SamplingParams::from_request(None, None, None, &loaded.values),
             Ok(params(1.0, 0.95, 20))
         );
+    }
+
+    /// A base checkpoint's `generation_config.json` as Hugging Face publishes it: sampling
+    /// switched off, a repetition penalty, and `null` for the three members this reader takes.
+    const HF_BASE_GENERATION_CONFIG: &str = r#"{
+    "bos_token_id": 248044,
+    "do_sample": false,
+    "eos_token_id": 248046,
+    "repetition_penalty": 1.05,
+    "temperature": null,
+    "top_k": null,
+    "top_p": null
+}"#;
+
+    /// Pins the compatibility decision of the module contract: members other than the three
+    /// read fields change nothing. Reading `do_sample` or applying a file's penalty would be a
+    /// separate decision, not a refactor.
+    #[test]
+    fn members_other_than_the_three_fields_do_not_change_the_defaults() {
+        let dir = dir_with_generation_config(HF_BASE_GENERATION_CONFIG);
+        let loaded = SamplingDefaults::from_model_dir(dir.path()).expect("defaults");
+        assert_eq!(loaded.values, SamplingDefaults::CONTRACT);
+        assert!(
+            loaded.from_file,
+            "the file is present, so the start log says so"
+        );
+        let resolved =
+            SamplingParams::from_request(None, None, None, &loaded.values).expect("params");
+        assert_eq!(resolved, params(DEFAULT_TEMPERATURE, DEFAULT_TOP_P, 0));
+        assert!(
+            !resolved.is_greedy(),
+            "do_sample false is not read: {resolved:?}"
+        );
+        assert!(
+            !resolved.has_penalties(),
+            "the file's repetition_penalty is not read: {resolved:?}"
+        );
+        assert_eq!((resolved.min_p(), resolved.typical_p()), (0.0, 1.0));
     }
 
     #[test]
