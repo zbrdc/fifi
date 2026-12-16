@@ -32,6 +32,10 @@ constexpr int kGroups = kHeadDim / kGroup;  // 4
 constexpr int kWarp = 32;
 constexpr int kWarps = 4;
 constexpr int kThreads = kWarps * kWarp;    // 128
+constexpr int kPartWarps = 8;
+constexpr int kPartThreads = kPartWarps * kWarp;  // 256
+constexpr float kLog2e = 1.4426950408889634f;
+constexpr float kLn2 = 0.6931471805599453f;
 constexpr int kMaxHeads = 64;
 constexpr int kMaxKvHeads = 32;
 constexpr int kMaxGqa = 8;
@@ -201,19 +205,54 @@ __device__ __forceinline__ void load_lane4(const void *ring, const void *sink_bu
 
 /* Step 2: Coalesced split-K decode over 1 KV head serving ALL G query heads simultaneously.
  * Zero __syncthreads() inside the 0..kv_len token loop! */
+template <int Fmt>
+__device__ __forceinline__ void load_ring_raw_with_scale(
+    const char *k_base, const unsigned short *k_sc_base, int kv_heads, int kvh, int slot,
+    int lane, int grp, uint32_t &kcode_out, float &ks_out) {
+    const size_t row_idx = (size_t)slot * (size_t)kv_heads + (size_t)kvh;
+    if constexpr (Fmt == INFERENCE_CUDA_REL_H128_FMT_INT4_SYM) {
+        kcode_out = (uint32_t)__ldg(
+            reinterpret_cast<const unsigned short *>(k_base + row_idx * kHalfDim) + lane);
+    } else {
+        kcode_out = __ldg(reinterpret_cast<const uint32_t *>(k_base + row_idx * kHeadDim) + lane);
+    }
+    ks_out = __half2float(__ushort_as_half(__ldg(k_sc_base + row_idx * kGroups + grp)));
+}
+
+template <int Fmt>
+__device__ __forceinline__ void unpack_lane4_raw(uint32_t packed, float s, float (&out)[4]) {
+    if constexpr (Fmt == INFERENCE_CUDA_REL_H128_FMT_INT4_SYM) {
+        out[0] = (float)((int)(packed & 0x000Fu) - 8) * s;
+        out[1] = (float)((int)((packed >> 4) & 0x000Fu) - 8) * s;
+        out[2] = (float)((int)((packed >> 8) & 0x000Fu) - 8) * s;
+        out[3] = (float)((int)((packed >> 12) & 0x000Fu) - 8) * s;
+    } else {
+        out[0] = (float)(signed char)(packed & 0xffu) * s;
+        out[1] = (float)(signed char)((packed >> 8) & 0xffu) * s;
+        out[2] = (float)(signed char)((packed >> 16) & 0xffu) * s;
+        out[3] = (float)(signed char)((packed >> 24) & 0xffu) * s;
+    }
+}
+
+__device__ __forceinline__ int ring_slot_wrap(int slot0, int dist, int capacity) {
+    const int s = slot0 - dist;
+    return s < 0 ? s + capacity : s;
+}
+
 template <int Fmt, int kGqa>
-__global__ void __launch_bounds__(kThreads) rel_h128_split_part_k(Args a) {
+__global__ void __launch_bounds__(kPartThreads) rel_h128_split_part_k(Args a) {
     __shared__ float s_fwht[kHeadDim];
     __shared__ float s_q[kGqa][kHeadDim];
-    __shared__ float s_m[kGqa][kWarps];
-    __shared__ float s_l[kGqa][kWarps];
-    __shared__ float s_acc[kWarps][kHeadDim];
+    __shared__ float s_m[kGqa][kPartWarps];
+    __shared__ float s_l[kGqa][kPartWarps];
+    __shared__ float s_acc[kPartWarps][kHeadDim];
 
     const int kvh = blockIdx.x;
     const int sp = blockIdx.y;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    const int grp = lane >> 3;
     const int h0 = kvh * kGqa;
 
     const long long pos = (long long)(*a.pos_dev);
@@ -225,7 +264,9 @@ __global__ void __launch_bounds__(kThreads) rel_h128_split_part_k(Args a) {
                 dst[0] = -INFINITY;
                 dst[1] = 0.0f;
             }
-            dst[2 + tid] = 0.0f;
+            if (tid < kHeadDim) {
+                dst[2 + tid] = 0.0f;
+            }
         }
         return;
     }
@@ -234,17 +275,32 @@ __global__ void __launch_bounds__(kThreads) rel_h128_split_part_k(Args a) {
     const int chunk = (count + a.splits - 1) / a.splits;
     const int start = sp * chunk;
     const int end = min(start + chunk, count);
+    if (start >= end) {
+#pragma unroll
+        for (int g = 0; g < kGqa; ++g) {
+            float *dst = a.split_scratch + ((size_t)(h0 + g) * a.splits + sp) * (2 + kHeadDim);
+            if (tid == 0) {
+                dst[0] = -INFINITY;
+                dst[1] = 0.0f;
+            }
+            if (tid < kHeadDim) {
+                dst[2 + tid] = 0.0f;
+            }
+        }
+        return;
+    }
 
-    /* Rotate all G query heads once in shared memory (no separate FWHT(Q) kernel launch). */
-    const float sgn = rademacher_sign(a.sign_seed, tid);
+    /* Rotate all G query heads once in shared memory using all kPartThreads. */
+    const float sgn = (tid < kHeadDim) ? rademacher_sign(a.sign_seed, tid) : 1.0f;
 #pragma unroll
     for (int g = 0; g < kGqa; ++g) {
-        float qv = a.q[(size_t)(h0 + g) * kHeadDim + tid];
+        float qv = (tid < kHeadDim) ? a.q[(size_t)(h0 + g) * kHeadDim + tid] : 0.0f;
         if (a.sign_seed != INFERENCE_CUDA_REL_H128_SKIP_SEED) {
             qv = fwht_128(qv * sgn, s_fwht);
-            __syncthreads();
         }
-        s_q[g][tid] = qv;
+        if (tid < kHeadDim) {
+            s_q[g][tid] = qv;
+        }
     }
     __syncthreads();
 
@@ -254,14 +310,17 @@ __global__ void __launch_bounds__(kThreads) rel_h128_split_part_k(Args a) {
     float m_max[kGqa];
     float l_sum[kGqa];
 
+    constexpr float kScaleLog2 = kScale * kLog2e;
 #pragma unroll
     for (int g = 0; g < kGqa; ++g) {
         const int c0 = 4 * lane;
-        q4[g][0] = s_q[g][c0 + 0] * kScale;
-        q4[g][1] = s_q[g][c0 + 1] * kScale;
-        q4[g][2] = s_q[g][c0 + 2] * kScale;
-        q4[g][3] = s_q[g][c0 + 3] * kScale;
-        rel[g] = (lane < a.relative_dims) ? a.relative[(size_t)(h0 + g) * a.relative_dims + lane] : 0.0f;
+        q4[g][0] = s_q[g][c0 + 0] * kScaleLog2;
+        q4[g][1] = s_q[g][c0 + 1] * kScaleLog2;
+        q4[g][2] = s_q[g][c0 + 2] * kScaleLog2;
+        q4[g][3] = s_q[g][c0 + 3] * kScaleLog2;
+        rel[g] = (lane < a.relative_dims)
+                     ? a.relative[(size_t)(h0 + g) * a.relative_dims + lane] * kLog2e
+                     : 0.0f;
         m_max[g] = -INFINITY;
         l_sum[g] = 0.0f;
         acc[g][0] = 0.0f;
@@ -270,8 +329,137 @@ __global__ void __launch_bounds__(kThreads) rel_h128_split_part_k(Args a) {
         acc[g][3] = 0.0f;
     }
 
-    /* Inner loop: each warp independently scans dist = start+warp, start+warp+4, ... */
-    for (int dist = start + warp; dist < end; dist += kWarps) {
+    const int slot0 = (int)(pos % (long long)a.capacity);
+    const size_t payload_row_bytes =
+        (Fmt == INFERENCE_CUDA_REL_H128_FMT_INT4_SYM) ? (size_t)kHalfDim : (size_t)kHeadDim;
+    const size_t sc_off = (size_t)a.capacity * a.kv_heads * payload_row_bytes;
+    const char *const k_base = (const char *)a.keys;
+    const char *const v_base = (const char *)a.values;
+    const unsigned short *const k_sc_base = reinterpret_cast<const unsigned short *>(k_base + sc_off);
+    const unsigned short *const v_sc_base = reinterpret_cast<const unsigned short *>(v_base + sc_off);
+
+    const long long ring_only_end_ll =
+        (a.sink_tokens > 0) ? (pos + 1LL - (long long)a.sink_tokens) : (long long)end;
+    const int ring_end = (int)max((long long)start, min((long long)end, ring_only_end_ll));
+    const int bias_end = min(ring_end, a.relative_extent);
+
+    int dist = start + warp;
+
+    /* Phase 1: biased non-sink ring tokens [start, min(ring_end, relative_extent)) */
+    for (; dist < bias_end; dist += kPartWarps) {
+        const int sl = ring_slot_wrap(slot0, dist, a.capacity);
+        uint32_t kcode, vcode;
+        float ks, vs;
+        load_ring_raw_with_scale<Fmt>(k_base, k_sc_base, a.kv_heads, kvh, sl, lane, grp, kcode, ks);
+        load_ring_raw_with_scale<Fmt>(v_base, v_sc_base, a.kv_heads, kvh, sl, lane, grp, vcode, vs);
+        float kv[4], vv[4];
+        unpack_lane4_raw<Fmt>(kcode, ks, kv);
+        unpack_lane4_raw<Fmt>(vcode, vs, vv);
+        const float tab =
+            (lane < a.relative_dims) ? __ldg(a.table + (size_t)lane * a.relative_extent + dist) : 0.0f;
+#pragma unroll
+        for (int g = 0; g < kGqa; ++g) {
+            float dot = fmaf(q4[g][0], kv[0], 0.0f);
+            dot = fmaf(q4[g][1], kv[1], dot);
+            dot = fmaf(q4[g][2], kv[2], dot);
+            dot = fmaf(q4[g][3], kv[3], dot);
+            const float score = warp_sum(dot) + warp_sum(rel[g] * tab);
+            const float new_m = fmaxf(m_max[g], score);
+            const float alpha = (m_max[g] == -INFINITY) ? 0.0f : exp2f(m_max[g] - new_m);
+            const float w_j = exp2f(score - new_m);
+            m_max[g] = new_m;
+            l_sum[g] = fmaf(l_sum[g], alpha, w_j);
+            acc[g][0] = fmaf(w_j, vv[0], acc[g][0] * alpha);
+            acc[g][1] = fmaf(w_j, vv[1], acc[g][1] * alpha);
+            acc[g][2] = fmaf(w_j, vv[2], acc[g][2] * alpha);
+            acc[g][3] = fmaf(w_j, vv[3], acc[g][3] * alpha);
+        }
+    }
+
+    /* Phase 2: unbiased non-sink hot loop [..., ring_end), kUnroll interleaved tokens */
+    constexpr int kUnroll = (kGqa <= 4) ? 4 : 2;
+    for (; dist + (kUnroll - 1) * kPartWarps < ring_end; dist += kUnroll * kPartWarps) {
+        uint32_t kc[kUnroll], vc[kUnroll];
+        float ks[kUnroll], vs[kUnroll];
+#pragma unroll
+        for (int u = 0; u < kUnroll; ++u) {
+            const int sl = ring_slot_wrap(slot0, dist + u * kPartWarps, a.capacity);
+            load_ring_raw_with_scale<Fmt>(k_base, k_sc_base, a.kv_heads, kvh, sl, lane, grp, kc[u], ks[u]);
+            load_ring_raw_with_scale<Fmt>(v_base, v_sc_base, a.kv_heads, kvh, sl, lane, grp, vc[u], vs[u]);
+        }
+        float kv[kUnroll][4], vv[kUnroll][4];
+#pragma unroll
+        for (int u = 0; u < kUnroll; ++u) {
+            unpack_lane4_raw<Fmt>(kc[u], ks[u], kv[u]);
+            unpack_lane4_raw<Fmt>(vc[u], vs[u], vv[u]);
+        }
+#pragma unroll
+        for (int g = 0; g < kGqa; ++g) {
+            float sc[kUnroll];
+#pragma unroll
+            for (int u = 0; u < kUnroll; ++u) {
+                float dot = fmaf(q4[g][0], kv[u][0], 0.0f);
+                dot = fmaf(q4[g][1], kv[u][1], dot);
+                dot = fmaf(q4[g][2], kv[u][2], dot);
+                dot = fmaf(q4[g][3], kv[u][3], dot);
+                sc[u] = warp_sum(dot);
+            }
+            float m_loc = sc[0];
+#pragma unroll
+            for (int u = 1; u < kUnroll; ++u) m_loc = fmaxf(m_loc, sc[u]);
+            const float new_m = fmaxf(m_max[g], m_loc);
+            if (!(new_m <= m_max[g])) {
+                const float alpha = (m_max[g] == -INFINITY) ? 0.0f : exp2f(m_max[g] - new_m);
+                m_max[g] = new_m;
+                l_sum[g] *= alpha;
+                acc[g][0] *= alpha;
+                acc[g][1] *= alpha;
+                acc[g][2] *= alpha;
+                acc[g][3] *= alpha;
+            }
+            const float mx = m_max[g];
+#pragma unroll
+            for (int u = 0; u < kUnroll; ++u) {
+                const float w_j = exp2f(sc[u] - mx);
+                l_sum[g] += w_j;
+                acc[g][0] = fmaf(w_j, vv[u][0], acc[g][0]);
+                acc[g][1] = fmaf(w_j, vv[u][1], acc[g][1]);
+                acc[g][2] = fmaf(w_j, vv[u][2], acc[g][2]);
+                acc[g][3] = fmaf(w_j, vv[u][3], acc[g][3]);
+            }
+        }
+    }
+
+    for (; dist < ring_end; dist += kPartWarps) {
+        const int sl = ring_slot_wrap(slot0, dist, a.capacity);
+        uint32_t kcode, vcode;
+        float ks, vs;
+        load_ring_raw_with_scale<Fmt>(k_base, k_sc_base, a.kv_heads, kvh, sl, lane, grp, kcode, ks);
+        load_ring_raw_with_scale<Fmt>(v_base, v_sc_base, a.kv_heads, kvh, sl, lane, grp, vcode, vs);
+        float kv[4], vv[4];
+        unpack_lane4_raw<Fmt>(kcode, ks, kv);
+        unpack_lane4_raw<Fmt>(vcode, vs, vv);
+#pragma unroll
+        for (int g = 0; g < kGqa; ++g) {
+            float dot = fmaf(q4[g][0], kv[0], 0.0f);
+            dot = fmaf(q4[g][1], kv[1], dot);
+            dot = fmaf(q4[g][2], kv[2], dot);
+            dot = fmaf(q4[g][3], kv[3], dot);
+            const float score = warp_sum(dot);
+            const float new_m = fmaxf(m_max[g], score);
+            const float alpha = (m_max[g] == -INFINITY) ? 0.0f : exp2f(m_max[g] - new_m);
+            const float w_j = exp2f(score - new_m);
+            m_max[g] = new_m;
+            l_sum[g] = fmaf(l_sum[g], alpha, w_j);
+            acc[g][0] = fmaf(w_j, vv[0], acc[g][0] * alpha);
+            acc[g][1] = fmaf(w_j, vv[1], acc[g][1] * alpha);
+            acc[g][2] = fmaf(w_j, vv[2], acc[g][2] * alpha);
+            acc[g][3] = fmaf(w_j, vv[3], acc[g][3] * alpha);
+        }
+    }
+
+    /* Phase 3: F16 sink sidecar tail [ring_end, end) (only pos - dist < sink_tokens) */
+    for (; dist < end; dist += kPartWarps) {
         const long long key_pos = pos - (long long)dist;
         float kv[4], vv[4];
         load_lane4<Fmt>(a.keys, a.sink_keys, a.capacity, a.kv_heads, kvh, a.sink_tokens, key_pos,
@@ -279,9 +467,8 @@ __global__ void __launch_bounds__(kThreads) rel_h128_split_part_k(Args a) {
         load_lane4<Fmt>(a.values, a.sink_values, a.capacity, a.kv_heads, kvh, a.sink_tokens, key_pos,
                         lane, vv);
         const float tab = (dist < a.relative_extent && lane < a.relative_dims)
-                              ? a.table[(size_t)lane * a.relative_extent + dist]
+                              ? __ldg(a.table + (size_t)lane * a.relative_extent + dist)
                               : 0.0f;
-
 #pragma unroll
         for (int g = 0; g < kGqa; ++g) {
             float dot = fmaf(q4[g][0], kv[0], 0.0f);
@@ -293,8 +480,8 @@ __global__ void __launch_bounds__(kThreads) rel_h128_split_part_k(Args a) {
                 score += warp_sum(rel[g] * tab);
             }
             const float new_m = fmaxf(m_max[g], score);
-            const float alpha = (m_max[g] == -INFINITY) ? 0.0f : expf(m_max[g] - new_m);
-            const float w_j = expf(score - new_m);
+            const float alpha = (m_max[g] == -INFINITY) ? 0.0f : exp2f(m_max[g] - new_m);
+            const float w_j = exp2f(score - new_m);
             m_max[g] = new_m;
             l_sum[g] = fmaf(l_sum[g], alpha, w_j);
             acc[g][0] = fmaf(w_j, vv[0], acc[g][0] * alpha);
@@ -304,11 +491,11 @@ __global__ void __launch_bounds__(kThreads) rel_h128_split_part_k(Args a) {
         }
     }
 
-    /* Merge the 4 warps per query head and write ONE split partial to split_scratch. */
+    /* Merge all kPartWarps warps in natural-log domain so combine needs no changes. */
 #pragma unroll
     for (int g = 0; g < kGqa; ++g) {
         if (lane == 0) {
-            s_m[g][warp] = m_max[g];
+            s_m[g][warp] = (m_max[g] == -INFINITY) ? -INFINITY : (m_max[g] * kLn2);
             s_l[g][warp] = l_sum[g];
         }
         const int c0 = 4 * lane;
@@ -318,25 +505,27 @@ __global__ void __launch_bounds__(kThreads) rel_h128_split_part_k(Args a) {
         s_acc[warp][c0 + 3] = acc[g][3];
         __syncthreads();
 
-        float M = -INFINITY;
+        if (tid < kHeadDim) {
+            float M = -INFINITY;
 #pragma unroll
-        for (int w = 0; w < kWarps; ++w) M = fmaxf(M, s_m[g][w]);
-        float L = 0.0f;
-        float A = 0.0f;
+            for (int w = 0; w < kPartWarps; ++w) M = fmaxf(M, s_m[g][w]);
+            float L = 0.0f;
+            float A = 0.0f;
 #pragma unroll
-        for (int w = 0; w < kWarps; ++w) {
-            if (s_l[g][w] > 0.0f && s_m[g][w] != -INFINITY) {
-                const float wt = expf(s_m[g][w] - M);
-                L += s_l[g][w] * wt;
-                A += s_acc[w][tid] * wt;
+            for (int w = 0; w < kPartWarps; ++w) {
+                if (s_l[g][w] > 0.0f && s_m[g][w] != -INFINITY) {
+                    const float wt = expf(s_m[g][w] - M);
+                    L += s_l[g][w] * wt;
+                    A += s_acc[w][tid] * wt;
+                }
             }
+            float *dst = a.split_scratch + ((size_t)(h0 + g) * a.splits + sp) * (2 + kHeadDim);
+            if (tid == 0) {
+                dst[0] = M;
+                dst[1] = L;
+            }
+            dst[2 + tid] = A;
         }
-        float *dst = a.split_scratch + ((size_t)(h0 + g) * a.splits + sp) * (2 + kHeadDim);
-        if (tid == 0) {
-            dst[0] = M;
-            dst[1] = L;
-        }
-        dst[2 + tid] = A;
         __syncthreads();
     }
 }
@@ -416,7 +605,6 @@ __global__ void __launch_bounds__(kThreads) rel_h128_tile_k(Args a) {
         float qv = a.q[q_at];
         if (a.sign_seed != INFERENCE_CUDA_REL_H128_SKIP_SEED) {
             qv = fwht_128(qv * sgn, s_fwht);
-            __syncthreads();
         }
         s_q[g][tid] = qv;
     }
@@ -565,14 +753,14 @@ bool valid_common(const Args *a) {
 template <int Fmt>
 void launch_split_part_by_gqa(int g, dim3 grid, cudaStream_t s, const Args &a) {
     switch (g) {
-        case 1: rel_h128_split_part_k<Fmt, 1><<<grid, kThreads, 0, s>>>(a); break;
-        case 2: rel_h128_split_part_k<Fmt, 2><<<grid, kThreads, 0, s>>>(a); break;
-        case 3: rel_h128_split_part_k<Fmt, 3><<<grid, kThreads, 0, s>>>(a); break;
-        case 4: rel_h128_split_part_k<Fmt, 4><<<grid, kThreads, 0, s>>>(a); break;
-        case 5: rel_h128_split_part_k<Fmt, 5><<<grid, kThreads, 0, s>>>(a); break;
-        case 6: rel_h128_split_part_k<Fmt, 6><<<grid, kThreads, 0, s>>>(a); break;
-        case 7: rel_h128_split_part_k<Fmt, 7><<<grid, kThreads, 0, s>>>(a); break;
-        default: rel_h128_split_part_k<Fmt, 8><<<grid, kThreads, 0, s>>>(a); break;
+        case 1: rel_h128_split_part_k<Fmt, 1><<<grid, kPartThreads, 0, s>>>(a); break;
+        case 2: rel_h128_split_part_k<Fmt, 2><<<grid, kPartThreads, 0, s>>>(a); break;
+        case 3: rel_h128_split_part_k<Fmt, 3><<<grid, kPartThreads, 0, s>>>(a); break;
+        case 4: rel_h128_split_part_k<Fmt, 4><<<grid, kPartThreads, 0, s>>>(a); break;
+        case 5: rel_h128_split_part_k<Fmt, 5><<<grid, kPartThreads, 0, s>>>(a); break;
+        case 6: rel_h128_split_part_k<Fmt, 6><<<grid, kPartThreads, 0, s>>>(a); break;
+        case 7: rel_h128_split_part_k<Fmt, 7><<<grid, kPartThreads, 0, s>>>(a); break;
+        default: rel_h128_split_part_k<Fmt, 8><<<grid, kPartThreads, 0, s>>>(a); break;
     }
 }
 

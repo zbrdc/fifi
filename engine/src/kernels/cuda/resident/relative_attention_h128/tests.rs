@@ -93,7 +93,7 @@ fn quant_sym_128_host(x: &[f32], qmax: i32) -> Vec<f32> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn host_relative_h128_step(
+fn host_relative_h128_step_with_capacity(
     q: &[f32],     // [T][Hq][128]
     k_all: &[f32], // [T][Hkv][128]
     v_all: &[f32], // [T][Hkv][128]
@@ -109,6 +109,7 @@ fn host_relative_h128_step(
     seed: u64,
     fmt: RelativeH128Format,
     sink_tokens: usize,
+    capacity: usize,
 ) -> Vec<f32> {
     let group = hq / hkv;
     let scale = 1.0 / (HEAD_DIM as f32).sqrt();
@@ -117,10 +118,11 @@ fn host_relative_h128_step(
         RelativeH128Format::Int4Sym => 7,
     };
 
-    // Prepare rotated quantized K and V for positions 0..=t_idx
+    let count = (t_idx + 1).min(capacity);
+    let win_start = t_idx + 1 - count;
     let mut kr = vec![vec![vec![0.0f32; HEAD_DIM]; hkv]; t_idx + 1];
     let mut vr = vec![vec![vec![0.0f32; HEAD_DIM]; hkv]; t_idx + 1];
-    for p in 0..=t_idx {
+    for p in win_start..=t_idx {
         for kvh in 0..hkv {
             let off = (p * hkv + kvh) * HEAD_DIM;
             let mut kh = k_all[off..off + HEAD_DIM].to_vec();
@@ -156,7 +158,7 @@ fn host_relative_h128_step(
             fwht_128_host(&mut qh);
         }
         let sink = sinks[t_idx * hq + h];
-        let mut scores = vec![0.0f32; t_idx + 1];
+        let mut scores = vec![0.0f32; count];
         let mut max_s = sink;
         for (dist, sc) in scores.iter_mut().enumerate() {
             let p = t_idx - dist;
@@ -197,6 +199,44 @@ fn host_relative_h128_step(
         }
     }
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn host_relative_h128_step(
+    q: &[f32],
+    k_all: &[f32],
+    v_all: &[f32],
+    rel: &[f32],
+    table: &[f32],
+    sinks: &[f32],
+    gates: &[f32],
+    t_idx: usize,
+    hq: usize,
+    hkv: usize,
+    rel_dims: usize,
+    rel_ext: usize,
+    seed: u64,
+    fmt: RelativeH128Format,
+    sink_tokens: usize,
+) -> Vec<f32> {
+    host_relative_h128_step_with_capacity(
+        q,
+        k_all,
+        v_all,
+        rel,
+        table,
+        sinks,
+        gates,
+        t_idx,
+        hq,
+        hkv,
+        rel_dims,
+        rel_ext,
+        seed,
+        fmt,
+        sink_tokens,
+        t_idx + 1,
+    )
 }
 
 #[test]
@@ -736,5 +776,380 @@ fn inkling_h128_int4_vs_int8_rtx3090_bandwidth_bench() {
         q4_bytes * 2,
         entries.join(",")
     );
+    testkit::record_gpu_passed(NAME);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_h128_split_edge_case(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    rng: &mut Rng,
+    label: &str,
+    hq: usize,
+    hkv: usize,
+    rel_dims: usize,
+    rel_ext: usize,
+    cap: usize,
+    fmt: RelativeH128Format,
+    sink_tokens: usize,
+    seed: u64,
+    prefill_rows: usize,
+    splits: usize,
+) {
+    let total_rows = prefill_rows + 1;
+    let q_all = rand_f32(rng, total_rows * hq * HEAD_DIM, 1.5);
+    let mut k_all = rand_f32(rng, total_rows * hkv * HEAD_DIM, 1.5);
+    let mut v_all = rand_f32(rng, total_rows * hkv * HEAD_DIM, 1.5);
+    for i in 0..(sink_tokens.min(total_rows) * hkv * HEAD_DIM) {
+        k_all[i] *= 4.0;
+        v_all[i] *= 4.0;
+    }
+    let rel_all = rand_f32(rng, total_rows * hq * rel_dims, 0.8);
+    let table = rand_f32(rng, rel_dims * rel_ext, 0.5);
+    let sinks_all = rand_f32(rng, total_rows * hq, 1.5);
+    let gates_all = rand_f32(rng, total_rows * hq * HEAD_DIM, 2.0);
+    let table_buf = ctx.upload(&f32_to_bytes(&table)).expect("table");
+
+    let ring_bytes = fmt.ring_bytes(cap, hkv).unwrap();
+    let keys_buf = ctx.allocate(ring_bytes).expect("keys");
+    let vals_buf = ctx.allocate(ring_bytes).expect("vals");
+    let sink_k = (sink_tokens > 0).then(|| {
+        ctx.allocate(sink_plane_bytes(sink_tokens, hkv).unwrap())
+            .expect("sk")
+    });
+    let sink_v = (sink_tokens > 0).then(|| {
+        ctx.allocate(sink_plane_bytes(sink_tokens, hkv).unwrap())
+            .expect("sv")
+    });
+    let status_buf = ctx.upload(&0i32.to_le_bytes()).expect("status");
+
+    let shape = RelativeH128Shape {
+        query_heads: hq,
+        kv_heads: hkv,
+        relative_dims: rel_dims,
+        relative_extent: rel_ext,
+        capacity: cap,
+        kv_format: fmt,
+        sink_tokens,
+        sign_seed: seed,
+    };
+
+    let mut first = 0usize;
+    while first < prefill_rows {
+        let chunk = (prefill_rows - first).min(cap);
+        let q_c = ctx
+            .upload(&f32_to_bytes(
+                &q_all[first * hq * HEAD_DIM..(first + chunk) * hq * HEAD_DIM],
+            ))
+            .expect("q_c");
+        let k_c = ctx
+            .upload(&f32_to_bytes(
+                &k_all[first * hkv * HEAD_DIM..(first + chunk) * hkv * HEAD_DIM],
+            ))
+            .expect("k_c");
+        let v_c = ctx
+            .upload(&f32_to_bytes(
+                &v_all[first * hkv * HEAD_DIM..(first + chunk) * hkv * HEAD_DIM],
+            ))
+            .expect("v_c");
+        let rel_c = ctx
+            .upload(&f32_to_bytes(
+                &rel_all[first * hq * rel_dims..(first + chunk) * hq * rel_dims],
+            ))
+            .expect("rel_c");
+        let sinks_c = ctx
+            .upload(&f32_to_bytes(&sinks_all[first * hq..(first + chunk) * hq]))
+            .expect("sinks_c");
+        let gates_c = ctx
+            .upload(&f32_to_bytes(
+                &gates_all[first * hq * HEAD_DIM..(first + chunk) * hq * HEAD_DIM],
+            ))
+            .expect("gates_c");
+        let out_c = ctx.allocate(chunk * hq * HEAD_DIM * 4).expect("out_c");
+        ctx.relative_h128_tile(
+            stream,
+            shape,
+            RelativeH128Io {
+                out: whole(&out_c),
+                keys: whole(&keys_buf),
+                values: whole(&vals_buf),
+                sink_keys: sink_k.as_ref().map(whole),
+                sink_values: sink_v.as_ref().map(whole),
+                status: whole(&status_buf),
+                q: whole(&q_c),
+                k: whole(&k_c),
+                v: whole(&v_c),
+                relative: whole(&rel_c),
+                table: whole(&table_buf),
+                sinks: whole(&sinks_c),
+                gates: whole(&gates_c),
+            },
+            first,
+            chunk,
+        )
+        .expect("tile");
+        first += chunk;
+    }
+
+    let pos_dev = ctx
+        .upload(&(prefill_rows as i32).to_le_bytes())
+        .expect("pos");
+    let scratch = ctx
+        .allocate(split_scratch_bytes(hq, splits).unwrap())
+        .expect("scratch");
+    let q1 = ctx
+        .upload(&f32_to_bytes(&q_all[prefill_rows * hq * HEAD_DIM..]))
+        .expect("q1");
+    let k1 = ctx
+        .upload(&f32_to_bytes(&k_all[prefill_rows * hkv * HEAD_DIM..]))
+        .expect("k1");
+    let v1 = ctx
+        .upload(&f32_to_bytes(&v_all[prefill_rows * hkv * HEAD_DIM..]))
+        .expect("v1");
+    let rel1 = ctx
+        .upload(&f32_to_bytes(&rel_all[prefill_rows * hq * rel_dims..]))
+        .expect("rel1");
+    let sinks1 = ctx
+        .upload(&f32_to_bytes(&sinks_all[prefill_rows * hq..]))
+        .expect("sinks1");
+    let gates1 = ctx
+        .upload(&f32_to_bytes(&gates_all[prefill_rows * hq * HEAD_DIM..]))
+        .expect("gates1");
+    let out1 = ctx.allocate(hq * HEAD_DIM * 4).expect("out1");
+
+    ctx.relative_h128_decode(
+        stream,
+        shape,
+        RelativeH128Io {
+            out: whole(&out1),
+            keys: whole(&keys_buf),
+            values: whole(&vals_buf),
+            sink_keys: sink_k.as_ref().map(whole),
+            sink_values: sink_v.as_ref().map(whole),
+            status: whole(&status_buf),
+            q: whole(&q1),
+            k: whole(&k1),
+            v: whole(&v1),
+            relative: whole(&rel1),
+            table: whole(&table_buf),
+            sinks: whole(&sinks1),
+            gates: whole(&gates1),
+        },
+        whole(&pos_dev),
+        whole(&scratch),
+        splits,
+    )
+    .expect("decode");
+
+    let mut dec_bytes = vec![0u8; out1.bytes()];
+    out1.read_at(stream, 0, &mut dec_bytes).expect("read dec");
+    let dec_out = bytes_to_f32(&dec_bytes);
+    let want_dec = host_relative_h128_step_with_capacity(
+        &q_all,
+        &k_all,
+        &v_all,
+        &rel_all,
+        &table,
+        &sinks_all,
+        &gates_all,
+        prefill_rows,
+        hq,
+        hkv,
+        rel_dims,
+        rel_ext,
+        seed,
+        fmt,
+        sink_tokens,
+        cap,
+    );
+    let max_dec_err = dec_out
+        .iter()
+        .zip(&want_dec)
+        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    let mut st_bytes = [0u8; 4];
+    status_buf.read_at(stream, 0, &mut st_bytes).expect("st");
+    assert_eq!(i32::from_le_bytes(st_bytes), 0, "{label}: non-zero status");
+    assert!(
+        max_dec_err < 1e-4,
+        "{label}: split-K decode parity mismatch {max_dec_err}"
+    );
+    println!("INKLING_H128_EDGE_PARITY_OK case={label} max_dec_err={max_dec_err:.7}");
+}
+
+/// Covers Phase 2 (`rel_ext < count`) kUnroll + scalar tail, `pos >= capacity` ring wrap,
+/// `count < splits` (`start >= end` early exit), `SKIP_SEED`, `Int8 + sink_tokens > 0`,
+/// and all GQA factors `1..=8`.
+#[test]
+#[ignore = "requires CUDA device via fifi-gpu-run"]
+fn inkling_h128_split_phase2_and_edge_cases_parity() {
+    const NAME: &str = "inkling_h128_split_phase2_and_edge_cases_parity";
+    if !testkit::device_present(NAME) {
+        return;
+    }
+    let ctx = CudaContext::new().expect("cuda ctx");
+    let stream = ctx.stream().expect("stream");
+    let mut rng = Rng::new(0x2026_1216_0128_beef);
+    let active_seed = KvSignPolicy::SplitMix64LayerV1 {
+        salt: KvSignPolicy::DEFAULT_SALT,
+    }
+    .layer_seed(0);
+
+    // Phase 2 unrolled loop + scalar tail (`rel_ext = 16 < count = 96`, `splits = 3`) + `Int8` with `sink4`.
+    for (fmt, label) in [
+        (RelativeH128Format::Int8, "phase2_int8_sink4"),
+        (RelativeH128Format::Int4Sym, "phase2_int4_sink4"),
+    ] {
+        verify_h128_split_edge_case(
+            &ctx,
+            &stream,
+            &mut rng,
+            label,
+            24,
+            8,
+            16,
+            16,
+            128,
+            fmt,
+            4,
+            active_seed,
+            95,
+            3,
+        );
+    }
+
+    // Ring wrap (`pos = 67 >= cap = 48`) hitting `ring_slot_wrap` `s < 0`.
+    verify_h128_split_edge_case(
+        &ctx,
+        &stream,
+        &mut rng,
+        "wrap_int8_sink4",
+        24,
+        8,
+        16,
+        12,
+        48,
+        RelativeH128Format::Int8,
+        4,
+        active_seed,
+        67,
+        4,
+    );
+    verify_h128_split_edge_case(
+        &ctx,
+        &stream,
+        &mut rng,
+        "wrap_mixed_sink_int8",
+        24,
+        8,
+        16,
+        12,
+        48,
+        RelativeH128Format::Int8,
+        4,
+        active_seed,
+        49,
+        4,
+    );
+    verify_h128_split_edge_case(
+        &ctx,
+        &stream,
+        &mut rng,
+        "wrap_int4_nosink",
+        24,
+        8,
+        16,
+        12,
+        48,
+        RelativeH128Format::Int4Sym,
+        0,
+        active_seed,
+        67,
+        4,
+    );
+
+    // `count < splits` (`start >= end` early exit on splits 3..7).
+    verify_h128_split_edge_case(
+        &ctx,
+        &stream,
+        &mut rng,
+        "empty_splits_int8",
+        24,
+        8,
+        16,
+        16,
+        64,
+        RelativeH128Format::Int8,
+        0,
+        active_seed,
+        2,
+        8,
+    );
+
+    // `SKIP_SEED` (rotation disabled).
+    verify_h128_split_edge_case(
+        &ctx,
+        &stream,
+        &mut rng,
+        "skip_seed_int8_sink4",
+        24,
+        8,
+        16,
+        12,
+        64,
+        RelativeH128Format::Int8,
+        4,
+        SKIP_SEED,
+        49,
+        3,
+    );
+    verify_h128_split_edge_case(
+        &ctx,
+        &stream,
+        &mut rng,
+        "skip_seed_int4_nosink",
+        24,
+        8,
+        16,
+        12,
+        64,
+        RelativeH128Format::Int4Sym,
+        0,
+        SKIP_SEED,
+        49,
+        3,
+    );
+
+    // All remaining `kGqa` factors `{1, 2, 4, 5, 6, 7, 8}` (`kUnroll=4` for <=4, `kUnroll=2` for >=5).
+    for (hq, hkv, g) in [
+        (4usize, 4usize, 1),
+        (8, 4, 2),
+        (16, 4, 4),
+        (10, 2, 5),
+        (12, 2, 6),
+        (14, 2, 7),
+        (16, 2, 8),
+    ] {
+        for (fmt, fmt_tag) in [
+            (RelativeH128Format::Int8, "int8"),
+            (RelativeH128Format::Int4Sym, "int4"),
+        ] {
+            verify_h128_split_edge_case(
+                &ctx,
+                &stream,
+                &mut rng,
+                &format!("gqa{g}_{fmt_tag}_sink4"),
+                hq,
+                hkv,
+                16,
+                12,
+                64,
+                fmt,
+                4,
+                active_seed,
+                49,
+                3,
+            );
+        }
+    }
     testkit::record_gpu_passed(NAME);
 }
