@@ -33,14 +33,17 @@ const TOLERANCE: f32 = 1e-3; // the prespecified subset-oracle tolerance
 
 #[derive(Clone)]
 struct Fixture {
-    q: Vec<f32>,        // [N_HEAD][D]
-    k_codes: Vec<i8>,   // [KV_HEADS][CELLS][D]
-    k_scales: Vec<u16>, // [KV_HEADS][CELLS][D / 32]
+    kv_heads: usize,
+    per_kv_head: usize,
+    d: usize,
+    q: Vec<f32>,        // [n_head][d]
+    k_codes: Vec<i8>,   // [kv_heads][CELLS][d]
+    k_scales: Vec<u16>, // [kv_heads][CELLS][d / 32]
     v_codes: Vec<i8>,
     v_scales: Vec<u16>,
-    indices: Vec<u32>, // [KV_HEADS][ROW]
-    counts: Vec<u32>,  // [KV_HEADS]
-    /// Optional gated-attention proj row [N_HEAD][2D]: sigmoid of the D half gates out.
+    indices: Vec<u32>, // [kv_heads][ROW]
+    counts: Vec<u32>,  // [kv_heads]
+    /// Optional gated-attention proj row [n_head][2d]: sigmoid of the d half gates out.
     proj: Option<Vec<f32>>,
 }
 
@@ -48,18 +51,29 @@ struct Fixture {
 /// (the spread the production decode tests use, so dequantized values span ~N(0,1)), and a
 /// random ascending pick set per head disjoint from sinks and the recent window.
 fn fixture(rng: &mut Rng, pick_len: usize) -> Fixture {
+    fixture_with(rng, KV_HEADS, PER_KV_HEAD, D, pick_len)
+}
+
+fn fixture_with(
+    rng: &mut Rng,
+    kv_heads: usize,
+    per_kv_head: usize,
+    d: usize,
+    pick_len: usize,
+) -> Fixture {
     debug_assert!(pick_len <= TOP_K);
-    let mut q = Vec::with_capacity(N_HEAD * D);
-    for _ in 0..N_HEAD * D {
+    let n_head = kv_heads * per_kv_head;
+    let mut q = Vec::with_capacity(n_head * d);
+    for _ in 0..n_head * d {
         q.push(rng.normal() as f32);
     }
     let codes = |rng: &mut Rng, plane: &mut Vec<i8>| {
-        for _ in 0..KV_HEADS * CELLS * D {
+        for _ in 0..kv_heads * CELLS * d {
             plane.push((rng.below(255) as i64 - 127) as i8);
         }
     };
     let scales = |rng: &mut Rng, plane: &mut Vec<u16>| {
-        for _ in 0..KV_HEADS * CELLS * (D / 32) {
+        for _ in 0..kv_heads * CELLS * (d / 32) {
             plane.push(f16_bits((rng.normal().abs() * (4.0 / 127.0)) as f32));
         }
     };
@@ -70,9 +84,9 @@ fn fixture(rng: &mut Rng, pick_len: usize) -> Fixture {
     scales(rng, &mut k_scales);
     scales(rng, &mut v_scales);
 
-    let mut indices = Vec::with_capacity(KV_HEADS * ROW);
-    let mut counts = Vec::with_capacity(KV_HEADS);
-    for _ in 0..KV_HEADS {
+    let mut indices = Vec::with_capacity(kv_heads * ROW);
+    let mut counts = Vec::with_capacity(kv_heads);
+    for _ in 0..kv_heads {
         // Ascending picks inside the candidate range, via a boolean occupancy mask.
         let mut occupied = vec![false; CELLS];
         let mut picked = 0usize;
@@ -97,6 +111,9 @@ fn fixture(rng: &mut Rng, pick_len: usize) -> Fixture {
         counts.push((pick_len + SINK + RECENT) as u32);
     }
     Fixture {
+        kv_heads,
+        per_kv_head,
+        d,
         q,
         k_codes,
         k_scales,
@@ -109,46 +126,52 @@ fn fixture(rng: &mut Rng, pick_len: usize) -> Fixture {
 }
 
 impl Fixture {
+    fn n_head(&self) -> usize {
+        self.kv_heads * self.per_kv_head
+    }
+
     fn dequant_k(&self, kvh: usize, cell: usize) -> Vec<f64> {
-        let groups = D / 32;
-        (0..D)
+        let groups = self.d / 32;
+        (0..self.d)
             .map(|d| {
                 let s = f16_to_f32(self.k_scales[(kvh * CELLS + cell) * groups + d / 32]);
-                s as f64 * self.k_codes[(kvh * CELLS + cell) * D + d] as f64
+                s as f64 * self.k_codes[(kvh * CELLS + cell) * self.d + d] as f64
             })
             .collect()
     }
 
     fn dequant_v(&self, kvh: usize, cell: usize, d: usize) -> f64 {
-        let groups = D / 32;
+        let groups = self.d / 32;
         let s = f16_to_f32(self.v_scales[(kvh * CELLS + cell) * groups + d / 32]);
-        s as f64 * self.v_codes[(kvh * CELLS + cell) * D + d] as f64
+        s as f64 * self.v_codes[(kvh * CELLS + cell) * self.d + d] as f64
     }
 
     /// The independent subset oracle: f64 scores against the dequantized keys, a stable f64
     /// softmax over the head's selected multiset, and a weighted sum of dequantized V rows.
     fn oracle(&self) -> Vec<f32> {
-        let mut out = vec![0f32; N_HEAD * D];
-        for kvh in 0..KV_HEADS {
+        let n_head = self.n_head();
+        let d_len = self.d;
+        let mut out = vec![0f32; n_head * d_len];
+        for kvh in 0..self.kv_heads {
             let count = self.counts[kvh] as usize;
             let sel = &self.indices[kvh * ROW..][..count];
-            for g in 0..PER_KV_HEAD {
-                let h = kvh * PER_KV_HEAD + g;
+            for g in 0..self.per_kv_head {
+                let h = kvh * self.per_kv_head + g;
                 let scores: Vec<f64> = sel
                     .iter()
                     .map(|&cell| {
                         let key = self.dequant_k(kvh, cell as usize);
                         let mut dot = 0f64;
-                        for (qv, kv) in self.q[h * D..][..D].iter().zip(&key) {
+                        for (qv, kv) in self.q[h * d_len..][..d_len].iter().zip(&key) {
                             dot += *qv as f64 * kv;
                         }
-                        dot * SCALE as f64
+                        dot * ((d_len as f32).sqrt().recip()) as f64
                     })
                     .collect();
                 let m = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                 let weights: Vec<f64> = scores.iter().map(|s| (s - m).exp()).collect();
                 let l: f64 = weights.iter().sum();
-                for d in 0..D {
+                for d in 0..d_len {
                     let mut acc = 0f64;
                     for (j, &cell) in sel.iter().enumerate() {
                         acc += weights[j] * self.dequant_v(kvh, cell as usize, d);
@@ -156,13 +179,26 @@ impl Fixture {
                     // The production gated-attention output: sigmoid of the proj D half.
                     let sig = match self.proj.as_ref() {
                         None => 1.0,
-                        Some(proj) => 1.0 / (1.0 + (-proj[h * 2 * D + D + d] as f64).exp()),
+                        Some(proj) => {
+                            1.0 / (1.0 + (-proj[h * 2 * d_len + d_len + d] as f64).exp())
+                        }
                     };
-                    out[h * D + d] = ((acc / l) * sig) as f32;
+                    out[h * d_len + d] = ((acc / l) * sig) as f32;
                 }
             }
         }
         out
+    }
+
+    fn shape(&self) -> SparseDecodeShape {
+        SparseDecodeShape {
+            n_kv_head: self.kv_heads,
+            n_head: self.n_head(),
+            head_dim: self.d,
+            cells: CELLS,
+            row: ROW,
+            scale: (self.d as f32).sqrt().recip(),
+        }
     }
 }
 
@@ -177,8 +213,14 @@ fn shape() -> SparseDecodeShape {
     }
 }
 
-fn run(ctx: &CudaContext, stream: &DeviceStream, f: &Fixture) -> Vec<f32> {
-    let out_bytes = N_HEAD * D * 4;
+fn run_with_splits(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    f: &Fixture,
+    splits: Option<usize>,
+) -> Vec<f32> {
+    let (kv_heads, n_head, d) = (f.kv_heads, f.n_head(), f.d);
+    let out_bytes = n_head * d * 4;
     let q = testkit::upload_f32(ctx, &f.q);
     let k_codes = testkit::upload_bytes(
         ctx,
@@ -221,24 +263,28 @@ fn run(ctx: &CudaContext, stream: &DeviceStream, f: &Fixture) -> Vec<f32> {
     let proj = f.proj.as_ref().map(|rows| testkit::upload_f32(ctx, rows));
     let gate = proj
         .as_ref()
-        .map(|buf| buf.range(0, N_HEAD * 2 * D * 4).unwrap());
-    ctx.sparse_decode(
-        stream,
-        shape(),
-        SparseDecodeData {
-            q: q.range(0, N_HEAD * D * 4).unwrap(),
-            k_codes: k_codes.range(0, KV_HEADS * CELLS * D).unwrap(),
-            k_scales: k_scales.range(0, KV_HEADS * CELLS * D / 32 * 2).unwrap(),
-            v_codes: v_codes.range(0, KV_HEADS * CELLS * D).unwrap(),
-            v_scales: v_scales.range(0, KV_HEADS * CELLS * D / 32 * 2).unwrap(),
-            indices: indices.range(0, KV_HEADS * ROW * 4).unwrap(),
-            counts: counts.range(0, KV_HEADS * 4).unwrap(),
-            out: out.range(0, out_bytes).unwrap(),
-            proj: gate,
-            status: status.range(0, 4).unwrap(),
-        },
-    )
-    .expect("decode queued");
+        .map(|buf| buf.range(0, n_head * 2 * d * 4).unwrap());
+    let data = SparseDecodeData {
+        q: q.range(0, n_head * d * 4).unwrap(),
+        k_codes: k_codes.range(0, kv_heads * CELLS * d).unwrap(),
+        k_scales: k_scales.range(0, kv_heads * CELLS * d / 32 * 2).unwrap(),
+        v_codes: v_codes.range(0, kv_heads * CELLS * d).unwrap(),
+        v_scales: v_scales.range(0, kv_heads * CELLS * d / 32 * 2).unwrap(),
+        indices: indices.range(0, kv_heads * ROW * 4).unwrap(),
+        counts: counts.range(0, kv_heads * 4).unwrap(),
+        out: out.range(0, out_bytes).unwrap(),
+        proj: gate,
+        status: status.range(0, 4).unwrap(),
+    };
+    if let Some(s) = splits {
+        let part_bytes = super::sparse_decode_part_bytes(n_head, d, s).unwrap();
+        let part = testkit::upload_filled(ctx, 0xaa, part_bytes);
+        ctx.sparse_decode_split(stream, f.shape(), s, part.range(0, part_bytes).unwrap(), data)
+            .expect("split decode queued");
+    } else {
+        ctx.sparse_decode(stream, f.shape(), data)
+            .expect("decode queued");
+    }
     stream.synchronize().expect("drain");
     let status_word = u32::from_ne_bytes(
         testkit::read_bytes(ctx, &status, 4)[..4]
@@ -250,6 +296,10 @@ fn run(ctx: &CudaContext, stream: &DeviceStream, f: &Fixture) -> Vec<f32> {
         "a valid selection must not raise a status mask"
     );
     testkit::floats(&testkit::read_bytes(ctx, &out, out_bytes))
+}
+
+fn run(ctx: &CudaContext, stream: &DeviceStream, f: &Fixture) -> Vec<f32> {
+    run_with_splits(ctx, stream, f, None)
 }
 
 #[test]
@@ -588,6 +638,9 @@ fn nan_q_stays_isolated_to_its_head() {
 impl Fixture {
     fn clone_fixture(&self) -> Fixture {
         Fixture {
+            kv_heads: self.kv_heads,
+            per_kv_head: self.per_kv_head,
+            d: self.d,
             q: self.q.clone(),
             k_codes: self.k_codes.clone(),
             k_scales: self.k_scales.clone(),
@@ -843,4 +896,52 @@ fn sparse_decode_split_matches_oracle_handles_zero_count_and_enforces_poison_rul
         vec![0xffu8; out_bytes],
         "poison split must leave out untouched"
     );
+}
+
+#[test]
+fn sparse_decode_cross_family_gqa16_d128_matches_oracle_and_rejects_d256() {
+    let mut rng = Rng::new(0x16_128);
+    let mut f = fixture_with(&mut rng, 2, 16, 128, TOP_K);
+    let proj: Vec<f32> = (0..f.n_head() * 2 * 128)
+        .map(|_| rng.normal() as f32)
+        .collect();
+    f.proj = Some(proj);
+
+    // G=16 with head_dim=256 is outside the supported geometry and must fail closed on host.
+    let bad = SparseDecodeShape {
+        n_kv_head: 2,
+        n_head: 32,
+        head_dim: 256,
+        cells: CELLS,
+        row: ROW,
+        scale: (256f32).sqrt().recip(),
+    };
+    assert!(super::check_shape(&bad).is_err());
+    assert!(super::check_shape(&f.shape()).is_ok());
+
+    if !testkit::device_present("sparse_decode GQA=16 D=128 parity and splits") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let want = f.oracle();
+    for splits in [None, Some(8)] {
+        let got = run_with_splits(&ctx, &stream, &f, splits);
+        for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                (g - w).abs() < TOLERANCE,
+                "G=16 splits={splits:?} elem {i}: got {g} vs oracle {w}"
+            );
+        }
+    }
+    // Wave-2 zero count (heads 8..15 on kv_head=1) under split-K must zero-fill cleanly.
+    let mut f_zero = f;
+    f_zero.counts[1] = 0;
+    f_zero.proj = None;
+    let got_zero = run_with_splits(&ctx, &stream, &f_zero, Some(8));
+    for h in 16..32 {
+        for d in 0..128 {
+            assert_eq!(got_zero[h * 128 + d], 0.0, "head {h} dim {d}");
+        }
+    }
 }

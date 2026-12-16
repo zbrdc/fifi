@@ -377,8 +377,9 @@ bool valid_common_geometry(int n_kv_head, int n_head, int head_dim, int cells, i
     if (!(n_kv_head >= 1 && n_kv_head <= 64)) return false;
     if (n_head % n_kv_head != 0) return false;
     const int g = n_head / n_kv_head;
-    if (!(g >= 1 && g <= 8)) return false;
     if (head_dim != 128 && head_dim != 256) return false;
+    const int max_g = head_dim == 128 ? 16 : 8;
+    if (!(g >= 1 && g <= max_g)) return false;
     if (!(cells >= 1 && (long long)cells <= 0x3fffffffLL)) return false;
     if (!(row >= 1 && row <= (1 << 24))) return false;
     return !proj || aligned_to(proj, 4);
@@ -443,7 +444,11 @@ extern "C" int inference_cuda_sparse_decode_launch(const inference_cuda_sparse_d
         a.row = in->row;
         a.splits = 1;
         a.scale = in->scale;
-        sparse_decode_k<8><<<in->n_kv_head, kThreads, 0, (cudaStream_t)stream>>>(a);
+        if (in->n_head / in->n_kv_head <= 8) {
+            sparse_decode_k<8><<<in->n_kv_head, kThreads, 0, (cudaStream_t)stream>>>(a);
+        } else {
+            sparse_decode_k<16><<<in->n_kv_head, kThreads, 0, (cudaStream_t)stream>>>(a);
+        }
         Failure failure;
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);
@@ -478,7 +483,11 @@ extern "C" int inference_cuda_sparse_decode_split_launch(
         a.splits = in->splits;
         a.scale = in->scale;
         dim3 grid((unsigned)in->n_kv_head, (unsigned)in->splits, 1u);
-        sparse_decode_part_k<8><<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
+        if (in->n_head / in->n_kv_head <= 8) {
+            sparse_decode_part_k<8><<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
+        } else {
+            sparse_decode_part_k<16><<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
+        }
         Failure failure;
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         if (failure.err != INFERENCE_CUDA_OK) {

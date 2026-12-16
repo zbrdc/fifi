@@ -55,9 +55,10 @@ pub(crate) fn sparse_decode_part_bytes(
 }
 
 /// Geometry of one sparse-decode launch: `n_kv_head` KV heads, `n_head` query heads
-/// (`n_head / n_kv_head` per KV head, 1 to 8), `head_dim` 128 or 256, `cells` plane cells per
-/// head, `row` indices capacity per head (`top_k + sink + recent` of the selection), and the
-/// production attention `scale`.
+/// (`n_head / n_kv_head` per KV head, 1 to 8 for `head_dim = 256` or 1 to 16 for
+/// `head_dim = 128`), `head_dim` 128 or 256, `cells` plane cells per head, `row` indices
+/// capacity per head (`top_k + sink + recent` of the selection), and the production
+/// attention `scale`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SparseDecodeShape {
     pub(crate) n_kv_head: usize,
@@ -153,15 +154,17 @@ fn check_shape(shape: &SparseDecodeShape) -> Result<SparseDecodeInts, EngError> 
             shape.n_head, shape.n_kv_head
         )));
     }
-    let per_head = shape.n_head / shape.n_kv_head;
-    if !(1..=8).contains(&per_head) {
-        return Err(rule(&format!(
-            "n_head / n_kv_head is {per_head}, not 1 to 8"
-        )));
-    }
     if shape.head_dim != 128 && shape.head_dim != 256 {
         return Err(rule(&format!(
             "head_dim is {}, not 128 or 256",
+            shape.head_dim
+        )));
+    }
+    let max_per_head = if shape.head_dim == 128 { 16 } else { 8 };
+    let per_head = shape.n_head / shape.n_kv_head;
+    if !(1..=max_per_head).contains(&per_head) {
+        return Err(rule(&format!(
+            "n_head / n_kv_head is {per_head}, not 1 to {max_per_head} for head_dim {}",
             shape.head_dim
         )));
     }

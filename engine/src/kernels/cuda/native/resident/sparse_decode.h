@@ -34,8 +34,8 @@
  * normalized per head (acc / l). A zero count (impossible from sparse_topk, which always
  * emits sink + recent) writes zeros, not NaN.
  *
- * Geometry: n_kv_head 1..64, n_head = n_kv_head * G with G in 1..8, head_dim 128 or 256,
- * cells 1..2^30 - 1, row 1..2^24, count 0..row. One kernel on stream (NULL: default; the
+ * Geometry: n_kv_head 1..64, n_head = n_kv_head * G with G in 1..8 (D=256) or 1..16 (D=128),
+ * head_dim 128 or 256, cells 1..2^30 - 1, row 1..2^24, count 0..row. One kernel on stream (NULL: default; the
  * Rust wrapper always passes one), grid n_kv_head, 256 threads. Bad arguments return
  * INFERENCE_CUDA_INVALID_ARGUMENT before any launch.
  */
@@ -60,7 +60,7 @@ typedef struct inference_cuda_sparse_decode_args {
     const void *proj;      /* optional f32 [n_head][2*head_dim]: sigmoid of the head_dim half gates out (NULL = no gate) */
     void *status;          /* one device i32: receives mask 4 on a refused launch */
     int n_kv_head;         /* 1..64 */
-    int n_head;            /* n_kv_head * G, G in 1..8 */
+    int n_head;            /* n_kv_head * G, G in 1..8 (D=256) or 1..16 (D=128) */
     int head_dim;          /* 128 or 256 */
     int cells;             /* KV capacity cells per head, 1..2^30 - 1 */
     int row;               /* indices row capacity = top_k + sink + recent, 1..2^24 */
@@ -99,7 +99,7 @@ typedef struct inference_cuda_sparse_decode_split_args {
     const void *proj;      /* optional f32 [n_head][2*head_dim] gate (NULL = no gate) */
     void *status;          /* one device i32: receives mask 4 on a refused launch */
     int n_kv_head;         /* 1..64 */
-    int n_head;            /* n_kv_head * G, G in 1..8 */
+    int n_head;            /* n_kv_head * G, G in 1..8 (D=256) or 1..16 (D=128) */
     int head_dim;          /* 128 or 256 */
     int cells;             /* KV capacity cells per head, 1..2^30 - 1 */
     int row;               /* indices row capacity, 1..2^24 */
