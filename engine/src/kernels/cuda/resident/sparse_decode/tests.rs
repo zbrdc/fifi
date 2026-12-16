@@ -31,6 +31,7 @@ const KV_LEN: usize = 200; // < CELLS: room above the visible window
 const SCALE: f32 = 0.088_388_35; // 1/sqrt(128), a production-style attention scale
 const TOLERANCE: f32 = 1e-3; // the prespecified subset-oracle tolerance
 
+#[derive(Clone)]
 struct Fixture {
     q: Vec<f32>,        // [N_HEAD][D]
     k_codes: Vec<i8>,   // [KV_HEADS][CELLS][D]
@@ -638,5 +639,204 @@ fn gated_output_matches_the_oracle_and_differs_from_ungated() {
         distinct > N_HEAD * D / 4,
         "the gate must materially change the output (only {distinct} of {} dims differ)",
         N_HEAD * D
+    );
+}
+
+#[test]
+fn sparse_decode_split_matches_oracle_handles_zero_count_and_enforces_poison_rule() {
+    if !testkit::device_present("sparse_decode split-K parity and poison") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let mut rng = Rng::new(0x5a17);
+    let mut f = fixture(&mut rng, TOP_K);
+    let mut proj = vec![0f32; N_HEAD * 2 * D];
+    for v in proj.iter_mut() {
+        *v = rng.normal() as f32;
+    }
+    f.proj = Some(proj);
+    let want = f.oracle();
+
+    let q = testkit::upload_f32(&ctx, &f.q);
+    let k_codes = testkit::upload_bytes(
+        &ctx,
+        &f.k_codes.iter().map(|c| *c as u8).collect::<Vec<u8>>(),
+    );
+    let k_scales = testkit::upload_bytes(
+        &ctx,
+        &f.k_scales
+            .iter()
+            .flat_map(|b| b.to_ne_bytes().into_iter())
+            .collect::<Vec<_>>(),
+    );
+    let v_codes = testkit::upload_bytes(
+        &ctx,
+        &f.v_codes.iter().map(|c| *c as u8).collect::<Vec<u8>>(),
+    );
+    let v_scales = testkit::upload_bytes(
+        &ctx,
+        &f.v_scales
+            .iter()
+            .flat_map(|b| b.to_ne_bytes().into_iter())
+            .collect::<Vec<_>>(),
+    );
+    let indices = testkit::upload_bytes(
+        &ctx,
+        &f.indices
+            .iter()
+            .flat_map(|b| b.to_ne_bytes().into_iter())
+            .collect::<Vec<_>>(),
+    );
+    let counts = testkit::upload_bytes(
+        &ctx,
+        &f.counts
+            .iter()
+            .flat_map(|b| b.to_ne_bytes().into_iter())
+            .collect::<Vec<_>>(),
+    );
+    let proj_buf = testkit::upload_f32(&ctx, f.proj.as_ref().unwrap());
+    let out_bytes = N_HEAD * D * 4;
+
+    for &splits in &[1usize, 4, 16, 32] {
+        let part_bytes = super::sparse_decode_part_bytes(N_HEAD, D, splits).unwrap();
+        let part = testkit::upload_filled(&ctx, 0xaa, part_bytes);
+        let out = testkit::upload_filled(&ctx, 0xff, out_bytes);
+        let status = testkit::upload_filled(&ctx, 0x00, 4);
+        ctx.sparse_decode_split(
+            &stream,
+            shape(),
+            splits,
+            part.range(0, part_bytes).unwrap(),
+            SparseDecodeData {
+                q: q.range(0, N_HEAD * D * 4).unwrap(),
+                k_codes: k_codes.range(0, KV_HEADS * CELLS * D).unwrap(),
+                k_scales: k_scales.range(0, KV_HEADS * CELLS * D / 32 * 2).unwrap(),
+                v_codes: v_codes.range(0, KV_HEADS * CELLS * D).unwrap(),
+                v_scales: v_scales.range(0, KV_HEADS * CELLS * D / 32 * 2).unwrap(),
+                indices: indices.range(0, KV_HEADS * ROW * 4).unwrap(),
+                counts: counts.range(0, KV_HEADS * 4).unwrap(),
+                out: out.range(0, out_bytes).unwrap(),
+                proj: Some(proj_buf.range(0, N_HEAD * 2 * D * 4).unwrap()),
+                status: status.range(0, 4).unwrap(),
+            },
+        )
+        .expect("split launch");
+        stream.synchronize().expect("drain");
+        let word = u32::from_ne_bytes(
+            testkit::read_bytes(&ctx, &status, 4)[..4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(word, 0, "splits={splits}: unexpected refusal {word}");
+        let got: Vec<f32> = testkit::read_bytes(&ctx, &out, out_bytes)
+            .chunks_exact(4)
+            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        for i in 0..N_HEAD * D {
+            assert!(
+                (got[i] - want[i]).abs() < TOLERANCE,
+                "splits={splits} dim {i}: got {} vs oracle {}",
+                got[i],
+                want[i]
+            );
+        }
+    }
+
+    // Zero count on head 1 under splits=8 must produce clean zeros (no NaN) and status=0.
+    let mut f_zero = f.clone();
+    f_zero.counts[1] = 0;
+    let counts_zero = testkit::upload_bytes(
+        &ctx,
+        &f_zero
+            .counts
+            .iter()
+            .flat_map(|b| b.to_ne_bytes().into_iter())
+            .collect::<Vec<_>>(),
+    );
+    let part_bytes = super::sparse_decode_part_bytes(N_HEAD, D, 8).unwrap();
+    let part = testkit::upload_filled(&ctx, 0xaa, part_bytes);
+    let out = testkit::upload_filled(&ctx, 0xff, out_bytes);
+    let status = testkit::upload_filled(&ctx, 0x00, 4);
+    ctx.sparse_decode_split(
+        &stream,
+        shape(),
+        8,
+        part.range(0, part_bytes).unwrap(),
+        SparseDecodeData {
+            q: q.range(0, N_HEAD * D * 4).unwrap(),
+            k_codes: k_codes.range(0, KV_HEADS * CELLS * D).unwrap(),
+            k_scales: k_scales.range(0, KV_HEADS * CELLS * D / 32 * 2).unwrap(),
+            v_codes: v_codes.range(0, KV_HEADS * CELLS * D).unwrap(),
+            v_scales: v_scales.range(0, KV_HEADS * CELLS * D / 32 * 2).unwrap(),
+            indices: indices.range(0, KV_HEADS * ROW * 4).unwrap(),
+            counts: counts_zero.range(0, KV_HEADS * 4).unwrap(),
+            out: out.range(0, out_bytes).unwrap(),
+            proj: None,
+            status: status.range(0, 4).unwrap(),
+        },
+    )
+    .expect("zero-count split launch");
+    stream.synchronize().expect("drain");
+    let word = u32::from_ne_bytes(
+        testkit::read_bytes(&ctx, &status, 4)[..4]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(word, 0, "zero-count split must not set refusal");
+    let got_zero: Vec<f32> = testkit::read_bytes(&ctx, &out, out_bytes)
+        .chunks_exact(4)
+        .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+        .collect();
+    for d in 0..D {
+        assert_eq!(got_zero[PER_KV_HEAD * D + d], 0.0);
+    }
+
+    // Out-of-range index on head 1 under splits=16 must set mask 4 and leave ALL of `out` untouched.
+    let mut f_bad = f;
+    let last_idx = (f_bad.counts[1] as usize) - 1;
+    f_bad.indices[ROW + last_idx] = CELLS as u32;
+    let bad_indices = testkit::upload_bytes(
+        &ctx,
+        &f_bad
+            .indices
+            .iter()
+            .flat_map(|b| b.to_ne_bytes().into_iter())
+            .collect::<Vec<_>>(),
+    );
+    let part_bytes = super::sparse_decode_part_bytes(N_HEAD, D, 16).unwrap();
+    let part = testkit::upload_filled(&ctx, 0xaa, part_bytes);
+    let out = testkit::upload_filled(&ctx, 0xff, out_bytes);
+    let status = testkit::upload_filled(&ctx, 0x00, 4);
+    ctx.sparse_decode_split(
+        &stream,
+        shape(),
+        16,
+        part.range(0, part_bytes).unwrap(),
+        SparseDecodeData {
+            q: q.range(0, N_HEAD * D * 4).unwrap(),
+            k_codes: k_codes.range(0, KV_HEADS * CELLS * D).unwrap(),
+            k_scales: k_scales.range(0, KV_HEADS * CELLS * D / 32 * 2).unwrap(),
+            v_codes: v_codes.range(0, KV_HEADS * CELLS * D).unwrap(),
+            v_scales: v_scales.range(0, KV_HEADS * CELLS * D / 32 * 2).unwrap(),
+            indices: bad_indices.range(0, KV_HEADS * ROW * 4).unwrap(),
+            counts: counts.range(0, KV_HEADS * 4).unwrap(),
+            out: out.range(0, out_bytes).unwrap(),
+            proj: None,
+            status: status.range(0, 4).unwrap(),
+        },
+    )
+    .expect("poison split launch");
+    stream.synchronize().expect("drain");
+    let word = u32::from_ne_bytes(
+        testkit::read_bytes(&ctx, &status, 4)[..4]
+            .try_into()
+            .unwrap(),
+    );
+    assert!(super::status_refused(word), "poison split must set mask 4");
+    assert_eq!(
+        testkit::read_bytes(&ctx, &out, out_bytes),
+        vec![0xffu8; out_bytes],
+        "poison split must leave out untouched"
     );
 }

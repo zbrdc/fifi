@@ -56,10 +56,52 @@ const _: () = assert!(
         && offset_of!(SparseDecodeArgsRaw, n_kv_head) == 80
 );
 
+#[repr(C)]
+struct SparseDecodeSplitArgsRaw {
+    q: *const c_void,
+    k_codes: *const c_void,
+    k_scales: *const c_void,
+    v_codes: *const c_void,
+    v_scales: *const c_void,
+    indices: *const c_void,
+    counts: *const c_void,
+    part: *mut c_void,
+    out: *mut c_void,
+    proj: *const c_void,
+    status: *mut c_void,
+    n_kv_head: c_int,
+    n_head: c_int,
+    head_dim: c_int,
+    cells: c_int,
+    row: c_int,
+    splits: c_int,
+    scale: f32,
+}
+
+const _: () = assert!(
+    size_of::<SparseDecodeSplitArgsRaw>() == 120
+        && align_of::<SparseDecodeSplitArgsRaw>() == 8
+        && offset_of!(SparseDecodeSplitArgsRaw, q) == 0
+        && offset_of!(SparseDecodeSplitArgsRaw, part) == 56
+        && offset_of!(SparseDecodeSplitArgsRaw, out) == 64
+        && offset_of!(SparseDecodeSplitArgsRaw, proj) == 72
+        && offset_of!(SparseDecodeSplitArgsRaw, status) == 80
+        && offset_of!(SparseDecodeSplitArgsRaw, n_kv_head) == 88
+        && offset_of!(SparseDecodeSplitArgsRaw, splits) == 108
+        && offset_of!(SparseDecodeSplitArgsRaw, scale) == 112
+);
+
 unsafe extern "C" {
     #[link_name = "inference_cuda_sparse_decode_launch"]
     fn sparse_decode_launch_raw(
         args: *const SparseDecodeArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+
+    #[link_name = "inference_cuda_sparse_decode_split_launch"]
+    fn sparse_decode_split_launch_raw(
+        args: *const SparseDecodeSplitArgsRaw,
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
@@ -214,9 +256,117 @@ pub(in crate::kernels::cuda) fn sparse_decode_launch(
     checked(status, stage)
 }
 
+pub(in crate::kernels::cuda) struct SparseDecodeSplitDataRaw<'a> {
+    pub(in crate::kernels::cuda) q: RawRange<'a>,
+    pub(in crate::kernels::cuda) k_codes: RawRange<'a>,
+    pub(in crate::kernels::cuda) k_scales: RawRange<'a>,
+    pub(in crate::kernels::cuda) v_codes: RawRange<'a>,
+    pub(in crate::kernels::cuda) v_scales: RawRange<'a>,
+    pub(in crate::kernels::cuda) indices: RawRange<'a>,
+    pub(in crate::kernels::cuda) counts: RawRange<'a>,
+    pub(in crate::kernels::cuda) part: RawRange<'a>,
+    pub(in crate::kernels::cuda) out: RawRange<'a>,
+    pub(in crate::kernels::cuda) proj: Option<RawRange<'a>>,
+    pub(in crate::kernels::cuda) status: RawRange<'a>,
+    pub(in crate::kernels::cuda) splits: c_int,
+    pub(in crate::kernels::cuda) ints: SparseDecodeInts,
+}
+
+pub(in crate::kernels::cuda) fn sparse_decode_split_launch(
+    stream: &RawStream,
+    io: SparseDecodeSplitDataRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let e = sparse_decode_extents(&io.ints)?;
+    let splits = size(io.splits)?;
+    if !(1..=128).contains(&splits) {
+        return Err(invalid_argument());
+    }
+    let part_bytes = product(&[
+        size(io.ints.n_head)?,
+        splits,
+        size(io.ints.head_dim)?
+            .checked_add(2)
+            .ok_or_else(invalid_argument)?,
+        4,
+    ])?;
+    let fits = |range: &RawRange<'_>, need: usize, align: usize| {
+        range.bytes >= need && range.offset.is_multiple_of(align)
+    };
+    if !(fits(&io.q, e.q_out, 16)
+        && fits(&io.k_codes, e.codes, 4)
+        && fits(&io.k_scales, e.scales, 2)
+        && fits(&io.v_codes, e.codes, 4)
+        && fits(&io.v_scales, e.scales, 2)
+        && fits(&io.indices, e.indices, 4)
+        && fits(&io.counts, size(io.ints.n_kv_head)? * 4, 4)
+        && fits(&io.part, part_bytes, 4)
+        && fits(&io.out, e.q_out, 16)
+        && io.proj.as_ref().is_none_or(|proj| fits(proj, e.gate, 4))
+        && fits(&io.status, 4, 4))
+    {
+        return Err(invalid_argument());
+    }
+    let written = [
+        Span::of(&io.part, part_bytes),
+        Span::of(&io.out, e.q_out),
+        Span::of(&io.status, 4),
+    ];
+    let mut read = vec![
+        Span::of(&io.q, e.q_out),
+        Span::of(&io.k_codes, e.codes),
+        Span::of(&io.k_scales, e.scales),
+        Span::of(&io.v_codes, e.codes),
+        Span::of(&io.v_scales, e.scales),
+        Span::of(&io.indices, e.indices),
+        Span::of(&io.counts, size(io.ints.n_kv_head)? * 4),
+    ];
+    if let Some(proj) = io.proj.as_ref() {
+        read.push(Span::of(proj, e.gate));
+    }
+    for (i, a) in written.iter().enumerate() {
+        let apart = written[i + 1..]
+            .iter()
+            .chain(read.iter())
+            .all(|b| a.apart(b));
+        if !apart {
+            return Err(invalid_argument());
+        }
+    }
+    let ints = io.ints;
+    let args = SparseDecodeSplitArgsRaw {
+        q: io.q.address().cast_const(),
+        k_codes: io.k_codes.address().cast_const(),
+        k_scales: io.k_scales.address().cast_const(),
+        v_codes: io.v_codes.address().cast_const(),
+        v_scales: io.v_scales.address().cast_const(),
+        indices: io.indices.address().cast_const(),
+        counts: io.counts.address().cast_const(),
+        part: io.part.address(),
+        out: io.out.address(),
+        proj: io
+            .proj
+            .as_ref()
+            .map_or(std::ptr::null(), |p| p.address().cast_const()),
+        status: io.status.address(),
+        n_kv_head: ints.n_kv_head,
+        n_head: ints.n_head,
+        head_dim: ints.head_dim,
+        cells: ints.cells,
+        row: ints.row,
+        splits: io.splits,
+        scale: ints.scale,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: same invariants as `sparse_decode_launch`, extended with `part` proved fit,
+    // 4-byte aligned, and disjoint from all other written and read extents.
+    let status =
+        unsafe { sparse_decode_split_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::SparseDecodeArgsRaw;
+    use super::{SparseDecodeArgsRaw, SparseDecodeSplitArgsRaw};
     use std::mem::{align_of, offset_of, size_of};
 
     #[test]
@@ -228,5 +378,16 @@ mod tests {
         assert_eq!(offset_of!(SparseDecodeArgsRaw, status), 72);
         assert_eq!(offset_of!(SparseDecodeArgsRaw, n_kv_head), 80);
         assert_eq!(align_of::<SparseDecodeArgsRaw>(), 8);
+
+        assert_eq!(size_of::<SparseDecodeSplitArgsRaw>(), 120);
+        assert_eq!(offset_of!(SparseDecodeSplitArgsRaw, q), 0);
+        assert_eq!(offset_of!(SparseDecodeSplitArgsRaw, part), 56);
+        assert_eq!(offset_of!(SparseDecodeSplitArgsRaw, out), 64);
+        assert_eq!(offset_of!(SparseDecodeSplitArgsRaw, proj), 72);
+        assert_eq!(offset_of!(SparseDecodeSplitArgsRaw, status), 80);
+        assert_eq!(offset_of!(SparseDecodeSplitArgsRaw, n_kv_head), 88);
+        assert_eq!(offset_of!(SparseDecodeSplitArgsRaw, splits), 108);
+        assert_eq!(offset_of!(SparseDecodeSplitArgsRaw, scale), 112);
+        assert_eq!(align_of::<SparseDecodeSplitArgsRaw>(), 8);
     }
 }

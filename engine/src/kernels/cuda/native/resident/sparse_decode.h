@@ -80,6 +80,63 @@ _Static_assert(_Alignof(inference_cuda_sparse_decode_args) == 8 && sizeof(infere
 int inference_cuda_sparse_decode_launch(const inference_cuda_sparse_decode_args *args,
                                         void *stream, int *out_stage);
 
+/* Split-K sparse-attention decode: partitions the selected index range across `splits`
+ * (1..128) blocks per KV head (`dim3(n_kv_head, splits)`, 256 threads) writing per-head
+ * partials `[acc[0..head_dim], m, l]` into `part` (`n_head * splits * (head_dim + 2)` f32),
+ * followed by a deterministic fixed-order combine kernel (`grid n_head, head_dim threads`).
+ * Preserves the exact Q8 arithmetic and poison rule: if any split refuses (`count > row` or
+ * `sel[i] >= cells`), mask 4 is OR-ed into `*status` and the combine kernel exits without
+ * touching `out`. */
+typedef struct inference_cuda_sparse_decode_split_args {
+    const void *q;         /* f32 [n_head][head_dim], one token, unscaled */
+    const void *k_codes;   /* int8 [n_kv_head][cells][head_dim] */
+    const void *k_scales;  /* u16 fp16 bits [n_kv_head][cells][head_dim / 32] */
+    const void *v_codes;   /* int8 [n_kv_head][cells][head_dim] */
+    const void *v_scales;  /* u16 fp16 bits [n_kv_head][cells][head_dim / 32] */
+    const void *indices;   /* u32 [n_kv_head][row], the sparse_topk output */
+    const void *counts;    /* u32 [n_kv_head], the sparse_topk counts */
+    void *part;            /* f32 [n_head][splits][head_dim + 2] scratch partials */
+    void *out;             /* f32 [n_head * head_dim] */
+    const void *proj;      /* optional f32 [n_head][2*head_dim] gate (NULL = no gate) */
+    void *status;          /* one device i32: receives mask 4 on a refused launch */
+    int n_kv_head;         /* 1..64 */
+    int n_head;            /* n_kv_head * G, G in 1..8 */
+    int head_dim;          /* 128 or 256 */
+    int cells;             /* KV capacity cells per head, 1..2^30 - 1 */
+    int row;               /* indices row capacity, 1..2^24 */
+    int splits;            /* 1..128 */
+    float scale;           /* the production attention scale */
+} inference_cuda_sparse_decode_split_args;
+
+#ifdef __cplusplus
+static_assert(alignof(inference_cuda_sparse_decode_split_args) == 8 &&
+                  sizeof(inference_cuda_sparse_decode_split_args) == 120 &&
+                  offsetof(inference_cuda_sparse_decode_split_args, q) == 0 &&
+                  offsetof(inference_cuda_sparse_decode_split_args, part) == 56 &&
+                  offsetof(inference_cuda_sparse_decode_split_args, out) == 64 &&
+                  offsetof(inference_cuda_sparse_decode_split_args, proj) == 72 &&
+                  offsetof(inference_cuda_sparse_decode_split_args, status) == 80 &&
+                  offsetof(inference_cuda_sparse_decode_split_args, n_kv_head) == 88 &&
+                  offsetof(inference_cuda_sparse_decode_split_args, splits) == 108 &&
+                  offsetof(inference_cuda_sparse_decode_split_args, scale) == 112,
+              "inference_cuda_sparse_decode_split_args layout");
+#else
+_Static_assert(_Alignof(inference_cuda_sparse_decode_split_args) == 8 &&
+                   sizeof(inference_cuda_sparse_decode_split_args) == 120 &&
+                   offsetof(inference_cuda_sparse_decode_split_args, q) == 0 &&
+                   offsetof(inference_cuda_sparse_decode_split_args, part) == 56 &&
+                   offsetof(inference_cuda_sparse_decode_split_args, out) == 64 &&
+                   offsetof(inference_cuda_sparse_decode_split_args, proj) == 72 &&
+                   offsetof(inference_cuda_sparse_decode_split_args, status) == 80 &&
+                   offsetof(inference_cuda_sparse_decode_split_args, n_kv_head) == 88 &&
+                   offsetof(inference_cuda_sparse_decode_split_args, splits) == 108 &&
+                   offsetof(inference_cuda_sparse_decode_split_args, scale) == 112,
+               "inference_cuda_sparse_decode_split_args layout");
+#endif
+
+int inference_cuda_sparse_decode_split_launch(
+    const inference_cuda_sparse_decode_split_args *args, void *stream, int *out_stage);
+
 #ifdef __cplusplus
 }
 #endif

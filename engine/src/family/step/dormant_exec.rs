@@ -61,7 +61,9 @@ use crate::kernels::cuda::resident::attn_prep::{
 use crate::kernels::cuda::resident::gpu_kv_pool::{GpuKvBlockPool, GpuKvSequenceHandle};
 use crate::kernels::cuda::resident::kv8_append::{Kv8CodeScale, Kv8Data, Kv8Shape};
 use crate::kernels::cuda::resident::kv8_block_table::KV8_BT_BLOCK_TOKENS;
-use crate::kernels::cuda::resident::sparse_decode::{SparseDecodeData, SparseDecodeShape};
+use crate::kernels::cuda::resident::sparse_decode::{
+    SPARSE_DECODE_MAX_SPLITS, SparseDecodeData, SparseDecodeShape, sparse_decode_part_bytes,
+};
 use crate::kernels::cuda::resident::sparse_score::{SparseScoreData, SparseScoreShape};
 use crate::kernels::cuda::resident::sparse_sketch::{SparseSketchData, SparseSketchShape};
 use crate::kernels::cuda::resident::sparse_topk::{SparseTopkData, SparseTopkShape};
@@ -654,6 +656,29 @@ fn kv_planes_with_bases<'a>(
     scales_offset: usize,
 ) -> [(&'a DeviceBuffer, usize); 4] {
     [(k, 0), (k, scales_offset), (v, 0), (v, scales_offset)]
+}
+
+fn dispatch_sparse_decode(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    part: &DeviceBuffer,
+    shape: SparseDecodeShape,
+    data: SparseDecodeData<'_>,
+) -> Result<(), EngError> {
+    let per_split = sparse_decode_part_bytes(shape.n_head, shape.head_dim, 1)?;
+    let max_splits_buf = part
+        .bytes()
+        .checked_div(per_split)
+        .unwrap_or(1)
+        .min(SPARSE_DECODE_MAX_SPLITS);
+    let n_tiles = shape.row.div_ceil(64);
+    let splits = (n_tiles / 2).clamp(1, max_splits_buf.max(1));
+    if splits > 1 {
+        let part_bytes = sparse_decode_part_bytes(shape.n_head, shape.head_dim, splits)?;
+        ctx.sparse_decode_split(stream, shape, splits, part.range(0, part_bytes)?, data)
+    } else {
+        ctx.sparse_decode(stream, shape, data)
+    }
 }
 
 fn percentile(sorted: &[f64], q: f64) -> f64 {
@@ -2401,6 +2426,7 @@ impl StepDormantExecutor {
                     p0,
                     query,
                     proj,
+                    part,
                     attended,
                     pos_word,
                     status_word,
@@ -4133,6 +4159,7 @@ impl StepDormantExecutor {
         plane_idx: usize,
         query: DeviceRange<'_>,
         proj: DeviceRange<'_>,
+        part: &DeviceBuffer,
         attended: DeviceRange<'_>,
         status_word: DeviceRange<'_>,
     ) -> Result<bool, EngError> {
@@ -4265,8 +4292,10 @@ impl StepDormantExecutor {
         let code_bytes = cells * hkv * hd;
         let scale_bytes = cells * hkv * (hd / 32) * 2;
         let phys_idx_bytes = hkv * exp_row_stride * 4;
-        io.ctx.sparse_decode(
+        dispatch_sparse_decode(
+            io.ctx,
             io.stream,
+            part,
             SparseDecodeShape {
                 n_kv_head: hkv,
                 n_head: hq,
@@ -4302,6 +4331,7 @@ impl StepDormantExecutor {
         p0: usize,
         query: DeviceRange<'_>,
         proj: DeviceRange<'_>,
+        part: &DeviceBuffer,
         attended: DeviceRange<'_>,
         pos_word: DeviceRange<'_>,
         status_word: DeviceRange<'_>,
@@ -4326,6 +4356,7 @@ impl StepDormantExecutor {
             plane_idx,
             query,
             proj,
+            part,
             attended,
             status_word,
         )? {
@@ -4823,8 +4854,10 @@ impl StepDormantExecutor {
 
             let code_bytes = cs.hot_cells * hkv * hd;
             let scale_bytes = cs.hot_cells * hkv * (hd / 32) * 2;
-            return io.ctx.sparse_decode(
+            return dispatch_sparse_decode(
+                io.ctx,
                 io.stream,
+                part,
                 SparseDecodeShape {
                     n_kv_head: hkv,
                     n_head: hq,
@@ -4999,8 +5032,10 @@ impl StepDormantExecutor {
 
         let code_bytes = self.full_cache_rows * hkv * hd;
         let scale_bytes = self.full_cache_rows * hkv * (hd / 32) * 2;
-        io.ctx.sparse_decode(
+        dispatch_sparse_decode(
+            io.ctx,
             io.stream,
+            part,
             SparseDecodeShape {
                 n_kv_head: hkv,
                 n_head: hq,

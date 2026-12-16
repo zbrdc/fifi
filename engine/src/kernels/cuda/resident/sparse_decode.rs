@@ -33,8 +33,26 @@ use crate::kernels::cuda::context::{
     Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
 };
 use crate::kernels::cuda::native::resident::sparse_decode::{
-    SparseDecodeDataRaw, SparseDecodeInts, sparse_decode_launch,
+    SparseDecodeDataRaw, SparseDecodeInts, SparseDecodeSplitDataRaw, sparse_decode_launch,
+    sparse_decode_split_launch,
 };
+
+pub(crate) const SPARSE_DECODE_MAX_SPLITS: usize = 128;
+
+/// Exact byte size of the split-K partial scratch buffer for `sparse_decode_split`:
+/// `n_head * splits * (head_dim + 2) * 4`, matching `attn_q8_part_bytes_for(1, n_head, head_dim, splits)`.
+pub(crate) fn sparse_decode_part_bytes(
+    n_head: usize,
+    head_dim: usize,
+    splits: usize,
+) -> Result<usize, EngError> {
+    head_dim
+        .checked_add(2)
+        .and_then(|v| v.checked_mul(4))
+        .and_then(|v| v.checked_mul(splits))
+        .and_then(|v| v.checked_mul(n_head))
+        .ok_or_else(|| rule("part buffer size overflow"))
+}
 
 /// Geometry of one sparse-decode launch: `n_kv_head` KV heads, `n_head` query heads
 /// (`n_head / n_kv_head` per KV head, 1 to 8), `head_dim` 128 or 256, `cells` plane cells per
@@ -246,6 +264,89 @@ impl CudaContext {
         };
         self.launch_on(stream, move |raw_stream| {
             sparse_decode_launch(raw_stream, raw)
+        })
+    }
+
+    /// Split-K sparse-attention decode: launches `n_kv_head * splits` partial blocks (256 threads
+    /// each) writing per-head `(acc, m, l)` into `part`, followed by a deterministic fixed-order
+    /// combine kernel (`n_head` blocks of `head_dim` threads).
+    pub(crate) fn sparse_decode_split(
+        &self,
+        stream: &DeviceStream,
+        shape: SparseDecodeShape,
+        splits: usize,
+        part: DeviceRange<'_>,
+        data: SparseDecodeData<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        if !(1..=SPARSE_DECODE_MAX_SPLITS).contains(&splits) {
+            return Err(rule(&format!(
+                "splits is {splits}, not 1 to {SPARSE_DECODE_MAX_SPLITS}"
+            )));
+        }
+        let ints = check_shape(&shape)?;
+        let splits_i32 = to_int(splits)?;
+        let part_bytes = sparse_decode_part_bytes(shape.n_head, shape.head_dim, splits)?;
+        let (codes, scales, indices, q_out, counts) = (
+            shape.code_bytes(),
+            shape.scale_bytes(),
+            shape.index_bytes(),
+            shape.q_out_bytes(),
+            shape.count_bytes(),
+        );
+        require_fit("q", &data.q, q_out, 16)?;
+        require_fit("k_codes", &data.k_codes, codes, 4)?;
+        require_fit("k_scales", &data.k_scales, scales, 2)?;
+        require_fit("v_codes", &data.v_codes, codes, 4)?;
+        require_fit("v_scales", &data.v_scales, scales, 2)?;
+        require_fit("indices", &data.indices, indices, 4)?;
+        require_fit("counts", &data.counts, counts, 4)?;
+        require_fit("part", &part, part_bytes, 4)?;
+        require_fit("out", &data.out, q_out, 16)?;
+        require_fit("status", &data.status, 4, 4)?;
+        let gate = shape.n_head * 2 * shape.head_dim * 4;
+        if let Some(proj) = data.proj.as_ref() {
+            require_fit("proj", proj, gate, 4)?;
+        }
+        let written = [
+            Claim::of("part", &part, part_bytes),
+            Claim::of("out", &data.out, q_out),
+            Claim::of("status", &data.status, 4),
+        ];
+        let mut read = vec![
+            Claim::of("q", &data.q, q_out),
+            Claim::of("k_codes", &data.k_codes, codes),
+            Claim::of("k_scales", &data.k_scales, scales),
+            Claim::of("v_codes", &data.v_codes, codes),
+            Claim::of("v_scales", &data.v_scales, scales),
+            Claim::of("indices", &data.indices, indices),
+            Claim::of("counts", &data.counts, counts),
+        ];
+        if let Some(proj) = data.proj.as_ref() {
+            read.push(Claim::of("proj", proj, gate));
+        }
+        for (i, claim) in written.iter().enumerate() {
+            for other in written[i + 1..].iter().chain(read.iter()) {
+                require_apart(claim, other)?;
+            }
+        }
+        let raw = SparseDecodeSplitDataRaw {
+            q: self.raw_range(&data.q)?,
+            k_codes: self.raw_range(&data.k_codes)?,
+            k_scales: self.raw_range(&data.k_scales)?,
+            v_codes: self.raw_range(&data.v_codes)?,
+            v_scales: self.raw_range(&data.v_scales)?,
+            indices: self.raw_range(&data.indices)?,
+            counts: self.raw_range(&data.counts)?,
+            part: self.raw_range(&part)?,
+            out: self.raw_range(&data.out)?,
+            proj: data.proj.as_ref().map(|p| self.raw_range(p)).transpose()?,
+            status: self.raw_range(&data.status)?,
+            splits: splits_i32,
+            ints,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            sparse_decode_split_launch(raw_stream, raw)
         })
     }
 }
