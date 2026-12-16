@@ -201,12 +201,12 @@ __device__ __forceinline__ void load_lane4(const void *ring, const void *sink_bu
 
 /* Step 2: Coalesced split-K decode over 1 KV head serving ALL G query heads simultaneously.
  * Zero __syncthreads() inside the 0..kv_len token loop! */
-template <int Fmt>
+template <int Fmt, int kGqa>
 __global__ void __launch_bounds__(kThreads) rel_h128_split_part_k(Args a) {
     __shared__ float s_fwht[kHeadDim];
-    __shared__ float s_q[kMaxGqa][kHeadDim];
-    __shared__ float s_m[kMaxGqa][kWarps];
-    __shared__ float s_l[kMaxGqa][kWarps];
+    __shared__ float s_q[kGqa][kHeadDim];
+    __shared__ float s_m[kGqa][kWarps];
+    __shared__ float s_l[kGqa][kWarps];
     __shared__ float s_acc[kWarps][kHeadDim];
 
     const int kvh = blockIdx.x;
@@ -214,12 +214,12 @@ __global__ void __launch_bounds__(kThreads) rel_h128_split_part_k(Args a) {
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int G = a.query_heads / a.kv_heads;
-    const int h0 = kvh * G;
+    const int h0 = kvh * kGqa;
 
     const long long pos = (long long)(*a.pos_dev);
     if (pos < 0 || pos >= (long long)kMaxCells) {
-        for (int g = 0; g < G; ++g) {
+#pragma unroll
+        for (int g = 0; g < kGqa; ++g) {
             float *dst = a.split_scratch + ((size_t)(h0 + g) * a.splits + sp) * (2 + kHeadDim);
             if (tid == 0) {
                 dst[0] = -INFINITY;
@@ -237,7 +237,8 @@ __global__ void __launch_bounds__(kThreads) rel_h128_split_part_k(Args a) {
 
     /* Rotate all G query heads once in shared memory (no separate FWHT(Q) kernel launch). */
     const float sgn = rademacher_sign(a.sign_seed, tid);
-    for (int g = 0; g < G; ++g) {
+#pragma unroll
+    for (int g = 0; g < kGqa; ++g) {
         float qv = a.q[(size_t)(h0 + g) * kHeadDim + tid];
         if (a.sign_seed != INFERENCE_CUDA_REL_H128_SKIP_SEED) {
             qv = fwht_128(qv * sgn, s_fwht);
@@ -247,13 +248,14 @@ __global__ void __launch_bounds__(kThreads) rel_h128_split_part_k(Args a) {
     }
     __syncthreads();
 
-    float q4[kMaxGqa][4];
-    float acc[kMaxGqa][4];
-    float rel[kMaxGqa];
-    float m_max[kMaxGqa];
-    float l_sum[kMaxGqa];
+    float q4[kGqa][4];
+    float acc[kGqa][4];
+    float rel[kGqa];
+    float m_max[kGqa];
+    float l_sum[kGqa];
 
-    for (int g = 0; g < G; ++g) {
+#pragma unroll
+    for (int g = 0; g < kGqa; ++g) {
         const int c0 = 4 * lane;
         q4[g][0] = s_q[g][c0 + 0] * kScale;
         q4[g][1] = s_q[g][c0 + 1] * kScale;
@@ -280,7 +282,8 @@ __global__ void __launch_bounds__(kThreads) rel_h128_split_part_k(Args a) {
                               ? a.table[(size_t)lane * a.relative_extent + dist]
                               : 0.0f;
 
-        for (int g = 0; g < G; ++g) {
+#pragma unroll
+        for (int g = 0; g < kGqa; ++g) {
             float dot = fmaf(q4[g][0], kv[0], 0.0f);
             dot = fmaf(q4[g][1], kv[1], dot);
             dot = fmaf(q4[g][2], kv[2], dot);
@@ -302,7 +305,8 @@ __global__ void __launch_bounds__(kThreads) rel_h128_split_part_k(Args a) {
     }
 
     /* Merge the 4 warps per query head and write ONE split partial to split_scratch. */
-    for (int g = 0; g < G; ++g) {
+#pragma unroll
+    for (int g = 0; g < kGqa; ++g) {
         if (lane == 0) {
             s_m[g][warp] = m_max[g];
             s_l[g][warp] = l_sum[g];
@@ -388,12 +392,12 @@ __global__ void __launch_bounds__(kThreads) rel_h128_split_combine_k(Args a) {
 }
 
 /* Causal prefill tile kernel: 1 block per (kv_head, row), 128 threads (4 warps). */
-template <int Fmt>
+template <int Fmt, int kGqa>
 __global__ void __launch_bounds__(kThreads) rel_h128_tile_k(Args a) {
     __shared__ float s_fwht[kHeadDim];
-    __shared__ float s_q[kMaxGqa][kHeadDim];
-    __shared__ float s_m[kMaxGqa][kWarps];
-    __shared__ float s_l[kMaxGqa][kWarps];
+    __shared__ float s_q[kGqa][kHeadDim];
+    __shared__ float s_m[kGqa][kWarps];
+    __shared__ float s_l[kGqa][kWarps];
     __shared__ float s_acc[kWarps][kHeadDim];
 
     const int kvh = blockIdx.x;
@@ -401,13 +405,13 @@ __global__ void __launch_bounds__(kThreads) rel_h128_tile_k(Args a) {
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int G = a.query_heads / a.kv_heads;
-    const int h0 = kvh * G;
+    const int h0 = kvh * kGqa;
     const long long pos = (long long)a.first_pos + r;
     const int count = (int)min(pos + 1LL, (long long)a.capacity);
 
     const float sgn = rademacher_sign(a.sign_seed, tid);
-    for (int g = 0; g < G; ++g) {
+#pragma unroll
+    for (int g = 0; g < kGqa; ++g) {
         const size_t q_at = ((size_t)r * a.query_heads + (h0 + g)) * kHeadDim + tid;
         float qv = a.q[q_at];
         if (a.sign_seed != INFERENCE_CUDA_REL_H128_SKIP_SEED) {
@@ -418,13 +422,14 @@ __global__ void __launch_bounds__(kThreads) rel_h128_tile_k(Args a) {
     }
     __syncthreads();
 
-    float q4[kMaxGqa][4];
-    float acc[kMaxGqa][4];
-    float rel[kMaxGqa];
-    float m_max[kMaxGqa];
-    float l_sum[kMaxGqa];
+    float q4[kGqa][4];
+    float acc[kGqa][4];
+    float rel[kGqa];
+    float m_max[kGqa];
+    float l_sum[kGqa];
 
-    for (int g = 0; g < G; ++g) {
+#pragma unroll
+    for (int g = 0; g < kGqa; ++g) {
         const int c0 = 4 * lane;
         q4[g][0] = s_q[g][c0 + 0] * kScale;
         q4[g][1] = s_q[g][c0 + 1] * kScale;
@@ -452,7 +457,8 @@ __global__ void __launch_bounds__(kThreads) rel_h128_tile_k(Args a) {
                               ? a.table[(size_t)lane * a.relative_extent + dist]
                               : 0.0f;
 
-        for (int g = 0; g < G; ++g) {
+#pragma unroll
+        for (int g = 0; g < kGqa; ++g) {
             float dot = fmaf(q4[g][0], kv[0], 0.0f);
             dot = fmaf(q4[g][1], kv[1], dot);
             dot = fmaf(q4[g][2], kv[2], dot);
@@ -474,7 +480,8 @@ __global__ void __launch_bounds__(kThreads) rel_h128_tile_k(Args a) {
     }
 
     /* Merge 4 warps, fold learned sink, fused inverse D_l * H_128 + sigmoid(gates). */
-    for (int g = 0; g < G; ++g) {
+#pragma unroll
+    for (int g = 0; g < kGqa; ++g) {
         if (lane == 0) {
             s_m[g][warp] = m_max[g];
             s_l[g][warp] = l_sum[g];
@@ -555,6 +562,34 @@ bool valid_common(const Args *a) {
     return true;
 }
 
+template <int Fmt>
+void launch_split_part_by_gqa(int g, dim3 grid, cudaStream_t s, const Args &a) {
+    switch (g) {
+        case 1: rel_h128_split_part_k<Fmt, 1><<<grid, kThreads, 0, s>>>(a); break;
+        case 2: rel_h128_split_part_k<Fmt, 2><<<grid, kThreads, 0, s>>>(a); break;
+        case 3: rel_h128_split_part_k<Fmt, 3><<<grid, kThreads, 0, s>>>(a); break;
+        case 4: rel_h128_split_part_k<Fmt, 4><<<grid, kThreads, 0, s>>>(a); break;
+        case 5: rel_h128_split_part_k<Fmt, 5><<<grid, kThreads, 0, s>>>(a); break;
+        case 6: rel_h128_split_part_k<Fmt, 6><<<grid, kThreads, 0, s>>>(a); break;
+        case 7: rel_h128_split_part_k<Fmt, 7><<<grid, kThreads, 0, s>>>(a); break;
+        default: rel_h128_split_part_k<Fmt, 8><<<grid, kThreads, 0, s>>>(a); break;
+    }
+}
+
+template <int Fmt>
+void launch_tile_by_gqa(int g, dim3 grid, cudaStream_t s, const Args &a) {
+    switch (g) {
+        case 1: rel_h128_tile_k<Fmt, 1><<<grid, kThreads, 0, s>>>(a); break;
+        case 2: rel_h128_tile_k<Fmt, 2><<<grid, kThreads, 0, s>>>(a); break;
+        case 3: rel_h128_tile_k<Fmt, 3><<<grid, kThreads, 0, s>>>(a); break;
+        case 4: rel_h128_tile_k<Fmt, 4><<<grid, kThreads, 0, s>>>(a); break;
+        case 5: rel_h128_tile_k<Fmt, 5><<<grid, kThreads, 0, s>>>(a); break;
+        case 6: rel_h128_tile_k<Fmt, 6><<<grid, kThreads, 0, s>>>(a); break;
+        case 7: rel_h128_tile_k<Fmt, 7><<<grid, kThreads, 0, s>>>(a); break;
+        default: rel_h128_tile_k<Fmt, 8><<<grid, kThreads, 0, s>>>(a); break;
+    }
+}
+
 }  // namespace
 
 extern "C" int inference_cuda_relative_h128_decode_launch(const Args *a, void *stream,
@@ -569,21 +604,20 @@ extern "C" int inference_cuda_relative_h128_decode_launch(const Args *a, void *s
         cudaStream_t s = static_cast<cudaStream_t>(stream);
         const dim3 agrid((unsigned)a->kv_heads, 1u);
         const dim3 pgrid((unsigned)a->kv_heads, (unsigned)a->splits);
+        const int g = a->query_heads / a->kv_heads;
         Failure f;
         if (a->kv_format == INFERENCE_CUDA_REL_H128_FMT_INT4_SYM) {
             rel_h128_append_k<INFERENCE_CUDA_REL_H128_FMT_INT4_SYM><<<agrid, kThreads, 0, s>>>(*a);
             f.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
             if (f.ok()) {
-                rel_h128_split_part_k<INFERENCE_CUDA_REL_H128_FMT_INT4_SYM>
-                    <<<pgrid, kThreads, 0, s>>>(*a);
+                launch_split_part_by_gqa<INFERENCE_CUDA_REL_H128_FMT_INT4_SYM>(g, pgrid, s, *a);
                 f.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
             }
         } else {
             rel_h128_append_k<INFERENCE_CUDA_REL_H128_FMT_INT8><<<agrid, kThreads, 0, s>>>(*a);
             f.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
             if (f.ok()) {
-                rel_h128_split_part_k<INFERENCE_CUDA_REL_H128_FMT_INT8>
-                    <<<pgrid, kThreads, 0, s>>>(*a);
+                launch_split_part_by_gqa<INFERENCE_CUDA_REL_H128_FMT_INT8>(g, pgrid, s, *a);
                 f.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
             }
         }
@@ -608,19 +642,20 @@ extern "C" int inference_cuda_relative_h128_tile_launch(const Args *a, void *str
         }
         cudaStream_t s = static_cast<cudaStream_t>(stream);
         const dim3 grid((unsigned)a->kv_heads, (unsigned)a->rows);
+        const int g = a->query_heads / a->kv_heads;
         Failure f;
         if (a->kv_format == INFERENCE_CUDA_REL_H128_FMT_INT4_SYM) {
             rel_h128_append_k<INFERENCE_CUDA_REL_H128_FMT_INT4_SYM><<<grid, kThreads, 0, s>>>(*a);
             f.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
             if (f.ok()) {
-                rel_h128_tile_k<INFERENCE_CUDA_REL_H128_FMT_INT4_SYM><<<grid, kThreads, 0, s>>>(*a);
+                launch_tile_by_gqa<INFERENCE_CUDA_REL_H128_FMT_INT4_SYM>(g, grid, s, *a);
                 f.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
             }
         } else {
             rel_h128_append_k<INFERENCE_CUDA_REL_H128_FMT_INT8><<<grid, kThreads, 0, s>>>(*a);
             f.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
             if (f.ok()) {
-                rel_h128_tile_k<INFERENCE_CUDA_REL_H128_FMT_INT8><<<grid, kThreads, 0, s>>>(*a);
+                launch_tile_by_gqa<INFERENCE_CUDA_REL_H128_FMT_INT8>(g, grid, s, *a);
                 f.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
             }
         }

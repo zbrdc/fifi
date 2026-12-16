@@ -77,13 +77,14 @@ bool apart(const void *a, size_t ab, const void *b, size_t bb) {
     return x <= y ? ab <= y - x : bb <= x - y;
 }
 
-template <bool kMany = false>
+template <bool kMany = false, int kHeadDim = 256>
 __global__ void attn_decode_gemma_kernel(
     float *out, unsigned int *status, const float *q,
     const signed char *k_codes, const unsigned short *k_scales,
     const signed char *v_codes, const unsigned short *v_scales, const int *kv_len_word,
     int n_q_head, int n_kv_head, int head_dim, int cells, int window, float scale, int ring,
     const inference_cuda_kv_row *rows = nullptr) {
+    constexpr int kPerLane = kHeadDim / 32;
     const int token = blockIdx.y;
     const int qh = blockIdx.x;
     const int tid = threadIdx.x;
@@ -95,9 +96,9 @@ __global__ void attn_decode_gemma_kernel(
                                          cells, rows, token);
     const int64_t requested_len = (int64_t)rw.kv_len + (kMany ? 0 : token);
     const int out_of_range = !gemma_len_ok(requested_len, rw.cells, ring);
-    const size_t out_base = ((size_t)token * n_q_head + qh) * (size_t)head_dim;
+    const size_t out_base = ((size_t)token * n_q_head + qh) * (size_t)kHeadDim;
     if (out_of_range) {
-        for (int d = tid; d < head_dim; d += blockDim.x)
+        for (int d = tid; d < kHeadDim; d += blockDim.x)
             out[out_base + d] = __int_as_float(0x7fc00000);
         if (tid == 0 && rw.status != NULL) atomicOr(rw.status, 4u);
         return;
@@ -105,20 +106,21 @@ __global__ void attn_decode_gemma_kernel(
     const int kv_len = (int)requested_len;
     const int visible = (window > 0 && window < kv_len) ? window : kv_len;
     const int first = kv_len - visible;
-    const int groups = head_dim / 32;
-    const int per_lane = head_dim / 32;
-    float qv[16];
-    for (int k = 0; k < per_lane; ++k) qv[k] = q[out_base + lane + 32 * k];
-    float acc[16];
-    for (int k = 0; k < per_lane; ++k) acc[k] = 0.0f;
+    float qv[kPerLane];
+#pragma unroll
+    for (int k = 0; k < kPerLane; ++k) qv[k] = q[out_base + lane + 32 * k];
+    float acc[kPerLane];
+#pragma unroll
+    for (int k = 0; k < kPerLane; ++k) acc[k] = 0.0f;
     float run_m = -INFINITY;
     float run_l = 0.0f;
     for (int cell = first + warp; cell < kv_len; cell += nwarps) {
         const size_t at = (size_t)kvh * rw.cells + gemma_cell(cell, ring);
-        const size_t plane = at * (size_t)head_dim;
-        const size_t sbase = at * (size_t)groups;
+        const size_t plane = at * (size_t)kHeadDim;
+        const size_t sbase = at * (size_t)kPerLane;
         float partial = 0.0f;
-        for (int k = 0; k < per_lane; ++k) {
+#pragma unroll
+        for (int k = 0; k < kPerLane; ++k) {
             const float kscale = __half2float(__ushort_as_half(rw.k_scales[sbase + k]));
             partial += qv[k] * ((float)rw.k_codes[plane + lane + 32 * k] * kscale);
         }
@@ -130,7 +132,8 @@ __global__ void attn_decode_gemma_kernel(
         const float p = expf(score - new_m);
         const float correction = (run_l == 0.0f) ? 0.0f : expf(run_m - new_m);
         run_l = run_l * correction + p;
-        for (int k = 0; k < per_lane; ++k) {
+#pragma unroll
+        for (int k = 0; k < kPerLane; ++k) {
             const float vscale = __half2float(__ushort_as_half(rw.v_scales[sbase + k]));
             acc[k] = acc[k] * correction + p * ((float)rw.v_codes[plane + lane + 32 * k] * vscale);
         }
@@ -156,7 +159,9 @@ __global__ void attn_decode_gemma_kernel(
             denom += sh_l[w] * wl;
         }
     }
-    for (int k = 0; k < per_lane; ++k) {
+    (void)head_dim;
+#pragma unroll
+    for (int k = 0; k < kPerLane; ++k) {
         sh_a[warp][lane] = acc[k];
         __syncthreads();
         if (warp == 0) {
@@ -166,7 +171,7 @@ __global__ void attn_decode_gemma_kernel(
                 combined += sh_a[w][lane] * wl;
             }
             const int d = lane + 32 * k;
-            if (d < head_dim) out[out_base + d] = combined / denom;
+            out[out_base + d] = combined / denom;
         }
         __syncthreads();
     }
@@ -177,13 +182,14 @@ __global__ void attn_decode_gemma_kernel(
 // range (identical arithmetic per key), then stages the cross-warp merge the
 // single-pass kernel performs and writes ONE split partial: stats (max, sum) then the
 // accumulator vector, in the attn_decode_q8 partial order (stats region first).
-template <bool kMany = false>
+template <bool kMany = false, int kHeadDim = 256>
 __global__ void __launch_bounds__(256) attn_decode_gemma_part_k(
     float *part, unsigned int *status, const float *q,
     const signed char *k_codes, const unsigned short *k_scales,
     const signed char *v_codes, const unsigned short *v_scales, const int *kv_len_word,
     int n_q_head, int n_kv_head, int head_dim, int cells, int window, float scale,
     int max_splits, int min_keys, int ring, const inference_cuda_kv_row *rows = nullptr) {
+    constexpr int kPerLane = kHeadDim / 32;
     const int token = blockIdx.y;
     const int qh = blockIdx.x;
     const int slot = blockIdx.z;
@@ -208,21 +214,22 @@ __global__ void __launch_bounds__(256) attn_decode_gemma_part_k(
     if (slot >= n_active) return;
     const int begin = first + slot * chunk;
     const int end = min(kv_len, begin + chunk);
-    const int groups = head_dim / 32;
-    const int per_lane = head_dim / 32;
-    const size_t out_base = ((size_t)token * n_q_head + qh) * (size_t)head_dim;
-    float qv[16];
-    for (int k = 0; k < per_lane; ++k) qv[k] = q[out_base + lane + 32 * k];
-    float acc[16];
-    for (int k = 0; k < per_lane; ++k) acc[k] = 0.0f;
+    const size_t out_base = ((size_t)token * n_q_head + qh) * (size_t)kHeadDim;
+    float qv[kPerLane];
+#pragma unroll
+    for (int k = 0; k < kPerLane; ++k) qv[k] = q[out_base + lane + 32 * k];
+    float acc[kPerLane];
+#pragma unroll
+    for (int k = 0; k < kPerLane; ++k) acc[k] = 0.0f;
     float run_m = -INFINITY;
     float run_l = 0.0f;
     for (int cell = begin + warp; cell < end; cell += nwarps) {
         const size_t at = (size_t)kvh * rw.cells + gemma_cell(cell, ring);
-        const size_t plane = at * (size_t)head_dim;
-        const size_t sbase = at * (size_t)groups;
+        const size_t plane = at * (size_t)kHeadDim;
+        const size_t sbase = at * (size_t)kPerLane;
         float partial = 0.0f;
-        for (int k = 0; k < per_lane; ++k) {
+#pragma unroll
+        for (int k = 0; k < kPerLane; ++k) {
             const float kscale = __half2float(__ushort_as_half(rw.k_scales[sbase + k]));
             partial += qv[k] * ((float)rw.k_codes[plane + lane + 32 * k] * kscale);
         }
@@ -234,7 +241,8 @@ __global__ void __launch_bounds__(256) attn_decode_gemma_part_k(
         const float p = expf(score - new_m);
         const float correction = (run_l == 0.0f) ? 0.0f : expf(run_m - new_m);
         run_l = run_l * correction + p;
-        for (int k = 0; k < per_lane; ++k) {
+#pragma unroll
+        for (int k = 0; k < kPerLane; ++k) {
             const float vscale = __half2float(__ushort_as_half(rw.v_scales[sbase + k]));
             acc[k] = acc[k] * correction + p * ((float)rw.v_codes[plane + lane + 32 * k] * vscale);
         }
@@ -264,8 +272,10 @@ __global__ void __launch_bounds__(256) attn_decode_gemma_part_k(
     const size_t n_cells = (size_t)gridDim.y * (size_t)n_q_head * (size_t)max_splits;
     const size_t cellx = ((size_t)token * n_q_head + qh) * (size_t)max_splits + slot;
     float *ml = part + cellx * 2;
-    float *ac = part + n_cells * 2 + cellx * (size_t)head_dim;
-    for (int k = 0; k < per_lane; ++k) {
+    float *ac = part + n_cells * 2 + cellx * (size_t)kHeadDim;
+    (void)head_dim;
+#pragma unroll
+    for (int k = 0; k < kPerLane; ++k) {
         sh_a[warp][lane] = acc[k];
         __syncthreads();
         if (warp == 0) {
@@ -407,13 +417,23 @@ extern "C" int inference_cuda_attn_decode_gemma_launch(
         if (args->split != 0) {
             const dim3 part_grid((unsigned)args->n_q_head, (unsigned)args->m,
                                  (unsigned)args->max_splits);
-            attn_decode_gemma_part_k<><<<part_grid, 256, 0, s>>>(
-                (float *)args->part, (unsigned int *)args->status, (const float *)args->q,
-                (const signed char *)args->k_codes, (const unsigned short *)args->k_scales,
-                (const signed char *)args->v_codes, (const unsigned short *)args->v_scales,
-                (const int *)args->kv_len, args->n_q_head, args->n_kv_head,
-                args->head_dim, args->cells, args->window, args->scale,
-                args->max_splits, args->min_keys, args->ring);
+            if (args->head_dim == 512) {
+                attn_decode_gemma_part_k<false, 512><<<part_grid, 256, 0, s>>>(
+                    (float *)args->part, (unsigned int *)args->status, (const float *)args->q,
+                    (const signed char *)args->k_codes, (const unsigned short *)args->k_scales,
+                    (const signed char *)args->v_codes, (const unsigned short *)args->v_scales,
+                    (const int *)args->kv_len, args->n_q_head, args->n_kv_head,
+                    args->head_dim, args->cells, args->window, args->scale,
+                    args->max_splits, args->min_keys, args->ring);
+            } else {
+                attn_decode_gemma_part_k<false, 256><<<part_grid, 256, 0, s>>>(
+                    (float *)args->part, (unsigned int *)args->status, (const float *)args->q,
+                    (const signed char *)args->k_codes, (const unsigned short *)args->k_scales,
+                    (const signed char *)args->v_codes, (const unsigned short *)args->v_scales,
+                    (const int *)args->kv_len, args->n_q_head, args->n_kv_head,
+                    args->head_dim, args->cells, args->window, args->scale,
+                    args->max_splits, args->min_keys, args->ring);
+            }
             failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
             if (failure.ok()) {
                 const dim3 comb_grid((unsigned)args->n_q_head, (unsigned)args->m);
@@ -434,12 +454,21 @@ extern "C" int inference_cuda_attn_decode_gemma_launch(
             }
         } else {
             const dim3 grid((unsigned)args->n_q_head, (unsigned)args->m);
-            attn_decode_gemma_kernel<><<<grid, 256, 0, s>>>(
-                (float *)args->out, (unsigned int *)args->status, (const float *)args->q,
-                (const signed char *)args->k_codes, (const unsigned short *)args->k_scales,
-                (const signed char *)args->v_codes, (const unsigned short *)args->v_scales,
-                (const int *)args->kv_len, args->n_q_head, args->n_kv_head,
-                args->head_dim, args->cells, args->window, args->scale, args->ring);
+            if (args->head_dim == 512) {
+                attn_decode_gemma_kernel<false, 512><<<grid, 256, 0, s>>>(
+                    (float *)args->out, (unsigned int *)args->status, (const float *)args->q,
+                    (const signed char *)args->k_codes, (const unsigned short *)args->k_scales,
+                    (const signed char *)args->v_codes, (const unsigned short *)args->v_scales,
+                    (const int *)args->kv_len, args->n_q_head, args->n_kv_head,
+                    args->head_dim, args->cells, args->window, args->scale, args->ring);
+            } else {
+                attn_decode_gemma_kernel<false, 256><<<grid, 256, 0, s>>>(
+                    (float *)args->out, (unsigned int *)args->status, (const float *)args->q,
+                    (const signed char *)args->k_codes, (const unsigned short *)args->k_scales,
+                    (const signed char *)args->v_codes, (const unsigned short *)args->v_scales,
+                    (const int *)args->kv_len, args->n_q_head, args->n_kv_head,
+                    args->head_dim, args->cells, args->window, args->scale, args->ring);
+            }
             failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         }
         report_stage(out_stage, failure.stage);
@@ -483,10 +512,18 @@ extern "C" int inference_cuda_attn_decode_gemma_multi_launch(
         const cudaStream_t s = (cudaStream_t)stream;
         const unsigned n = (unsigned)in->n;
         if (in->split != 0) {
-            attn_decode_gemma_part_k<true><<<dim3((unsigned)in->n_q_head, n, (unsigned)in->max_splits), 256, 0, s>>>(
-                (float *)in->part, NULL, (const float *)in->q, NULL, NULL, NULL, NULL, NULL,
-                in->n_q_head, in->n_kv_head, in->head_dim, in->cells, in->window, in->scale,
-                in->max_splits, in->min_keys, in->ring, in->rows);
+            const dim3 part_grid((unsigned)in->n_q_head, n, (unsigned)in->max_splits);
+            if (in->head_dim == 512) {
+                attn_decode_gemma_part_k<true, 512><<<part_grid, 256, 0, s>>>(
+                    (float *)in->part, NULL, (const float *)in->q, NULL, NULL, NULL, NULL, NULL,
+                    in->n_q_head, in->n_kv_head, in->head_dim, in->cells, in->window, in->scale,
+                    in->max_splits, in->min_keys, in->ring, in->rows);
+            } else {
+                attn_decode_gemma_part_k<true, 256><<<part_grid, 256, 0, s>>>(
+                    (float *)in->part, NULL, (const float *)in->q, NULL, NULL, NULL, NULL, NULL,
+                    in->n_q_head, in->n_kv_head, in->head_dim, in->cells, in->window, in->scale,
+                    in->max_splits, in->min_keys, in->ring, in->rows);
+            }
             failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
             if (failure.ok()) {
                 const dim3 comb_grid((unsigned)in->n_q_head, n);
@@ -504,10 +541,18 @@ extern "C" int inference_cuda_attn_decode_gemma_multi_launch(
                 failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
             }
         } else {
-            attn_decode_gemma_kernel<true><<<dim3((unsigned)in->n_q_head, n), 256, 0, s>>>(
-                (float *)in->out, NULL, (const float *)in->q, NULL, NULL, NULL, NULL, NULL,
-                in->n_q_head, in->n_kv_head, in->head_dim, in->cells, in->window, in->scale,
-                in->ring, in->rows);
+            const dim3 grid((unsigned)in->n_q_head, n);
+            if (in->head_dim == 512) {
+                attn_decode_gemma_kernel<true, 512><<<grid, 256, 0, s>>>(
+                    (float *)in->out, NULL, (const float *)in->q, NULL, NULL, NULL, NULL, NULL,
+                    in->n_q_head, in->n_kv_head, in->head_dim, in->cells, in->window, in->scale,
+                    in->ring, in->rows);
+            } else {
+                attn_decode_gemma_kernel<true, 256><<<grid, 256, 0, s>>>(
+                    (float *)in->out, NULL, (const float *)in->q, NULL, NULL, NULL, NULL, NULL,
+                    in->n_q_head, in->n_kv_head, in->head_dim, in->cells, in->window, in->scale,
+                    in->ring, in->rows);
+            }
             failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         }
         report_stage(out_stage, failure.stage);

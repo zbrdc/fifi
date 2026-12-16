@@ -43,6 +43,32 @@ struct Args {
     int m, n_kv_head, head_dim, rank, cells;
 };
 
+template <int kSteps>
+__global__ void sparse_sketch_fixed_k(Args a) {
+    const int kvh = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
+    const long long base = a.pos_dev ? (long long)*a.pos_dev : (long long)a.pos0;
+    if (base < 0 || base + a.m > a.cells) {
+        if (a.status && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0)
+            atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+    const size_t cell = (size_t)(base + t);
+    const size_t in_at = ((size_t)t * a.n_kv_head + kvh) * a.head_dim + d;
+    float row[kSteps];
+#pragma unroll
+    for (int i = 0; i < kSteps; ++i) row[i] = a.k[in_at + (size_t)i * kWarp];
+    const float *b = a.basis + (size_t)kvh * a.rank * a.head_dim;
+    __half *cell_out = a.sketch + (size_t)kvh * a.cells * a.rank + cell * a.rank;
+    for (int r = 0; r < a.rank; ++r, b += a.head_dim) {
+        float acc = 0.f;
+#pragma unroll
+        for (int i = 0; i < kSteps; ++i) acc = __fmaf_rn(row[i], b[(size_t)i * kWarp + d], acc);
+#pragma unroll
+        for (int o = kWarp / 2; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+        if (d == 0) cell_out[r] = __float2half_rn(acc);
+    }
+}
+
 __global__ void sparse_sketch_k(Args a) {
     const int kvh = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
     // Poison rule, as in attn_prep and kv8_append: the position of token 0 is read from the
@@ -108,7 +134,16 @@ Args make_args(const void *k, const void *basis, void *sketch, int rows, int n_k
 
 Failure launch(const Args &a, cudaStream_t s) {
     Failure failure;
-    sparse_sketch_k<<<dim3(a.n_kv_head, a.m), kWarp, 0, s>>>(a);
+    const dim3 grid(a.n_kv_head, a.m);
+    if (a.head_dim == 64) {
+        sparse_sketch_fixed_k<2><<<grid, kWarp, 0, s>>>(a);
+    } else if (a.head_dim == 128) {
+        sparse_sketch_fixed_k<4><<<grid, kWarp, 0, s>>>(a);
+    } else if (a.head_dim == 256) {
+        sparse_sketch_fixed_k<8><<<grid, kWarp, 0, s>>>(a);
+    } else {
+        sparse_sketch_k<<<grid, kWarp, 0, s>>>(a);
+    }
     failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     return failure;
 }
