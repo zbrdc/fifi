@@ -1242,9 +1242,20 @@ pub(crate) fn score_serial_session<E: ExecutorOps>(
             } else {
                 align
             };
-            let save_at = score_prefix_save_at(prefix_len, align, exec.score_prefix_fed_align());
+            let fed_align = exec.score_prefix_fed_align();
+            let hold_pending = align == 1 && fed_align.is_some();
+            let save_at = score_prefix_save_at(prefix_len, align, fed_align);
             if save_at > restored {
-                prefill_score_range(exec, st, &request.prompt, restored, save_at, piece, cancel)?;
+                prefill_score_range(
+                    exec,
+                    st,
+                    &request.prompt,
+                    restored,
+                    save_at,
+                    piece,
+                    hold_pending,
+                    cancel,
+                )?;
                 if !cancel.load(std::sync::atomic::Ordering::SeqCst) {
                     let save_key = &request.prompt[..save_at];
                     if !exec.semantic_anchors_armed() || exec.has_disk_tier() {
@@ -1286,6 +1297,7 @@ pub(crate) fn score_serial_session<E: ExecutorOps>(
                     cursor,
                     request.prompt.len(),
                     piece,
+                    hold_pending,
                     cancel,
                 )?;
             }
@@ -1311,6 +1323,16 @@ pub(crate) fn score_serial_session<E: ExecutorOps>(
     result
 }
 
+/// Least common multiple of two positive alignments, clamped to at least 1.
+pub(crate) fn lcm_usize(a: usize, b: usize) -> usize {
+    let (mut x, mut y) = (a.max(1), b.max(1));
+    let orig_y = y;
+    while y != 0 {
+        (x, y) = (y, x % y);
+    }
+    (a.max(1) / x.max(1)).saturating_mul(orig_y)
+}
+
 fn score_prefix_save_at(prefix_len: usize, align: usize, fed_align: Option<usize>) -> usize {
     if align == 1
         && let Some(fed_step) = fed_align.filter(|&n| n > 1)
@@ -1324,6 +1346,12 @@ fn score_prefix_save_at(prefix_len: usize, align: usize, fed_align: Option<usize
     prefix_len - (prefix_len % align)
 }
 
+/// Prefills `prompt[from..to]` in `piece` chunks. When `hold_pending` is true (`align == 1` with
+/// `score_prefix_fed_align`), the underlying `DecodeSession::prefill` holds one token pending so an
+/// empty session receives `piece + 1` tokens on chunk 0 to emit an exact `piece`-row batch; when
+/// `hold_pending` is false (including `SerialDecode` lattice executors with `align > 1`), every
+/// chunk stays within `piece` and preserves exact `align`-multiple history lengths.
+#[allow(clippy::too_many_arguments)]
 fn prefill_score_range<E: ExecutorOps>(
     exec: &mut E,
     st: &mut E::Session,
@@ -1331,14 +1359,13 @@ fn prefill_score_range<E: ExecutorOps>(
     mut from: usize,
     to: usize,
     piece: usize,
+    hold_pending: bool,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    if from == 0 && from < to && exec.history(st).is_empty() {
+    if hold_pending && from == 0 && from < to && exec.history(st).is_empty() {
         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(EngError::BadRequest("score: cancelled".into()));
         }
-        // `DecodeSession::prefill` holds one token pending before feeding rows, so passing
-        // `piece + 1` on the empty-session initial chunk feeds an exact `piece`-row batch.
         let end = (from + piece + 1).min(to);
         exec.prefill(st, &prompt[from..end])?;
         from = end;
@@ -7002,6 +7029,7 @@ mod tests {
 
     #[test]
     fn score_serial_session_aligns_fed_prefix_to_prefill_piece_without_lone_tail_rows() {
+        use crate::sched::job::{PrefixHit, PrefixReport};
         use std::collections::BTreeMap;
         use std::sync::atomic::AtomicBool;
 
@@ -7049,7 +7077,8 @@ mod tests {
 
         struct ChunkedStepper<'a> {
             exec: &'a mut ChunkedExec,
-            st: &'a mut ChunkedSession,
+            fed: &'a mut usize,
+            fed_history: &'a mut Vec<u32>,
         }
 
         impl TokenStepper for ChunkedStepper<'_> {
@@ -7062,8 +7091,8 @@ mod tests {
             fn feed_rows(&mut self, tokens: &[u32]) -> super::Result<()> {
                 for chunk in tokens.chunks(self.exec.piece) {
                     self.exec.fed_chunks.push(chunk.to_vec());
-                    self.st.fed += chunk.len();
-                    self.st.fed_history.extend_from_slice(chunk);
+                    *self.fed += chunk.len();
+                    self.fed_history.extend_from_slice(chunk);
                 }
                 Ok(())
             }
@@ -7071,19 +7100,19 @@ mod tests {
             fn logits(&mut self, token: u32) -> super::Result<Vec<f32>> {
                 self.feed(token)?;
                 Ok(ChunkedExec::row_logits(
-                    &self.st.fed_history,
+                    self.fed_history,
                     token,
                     self.exec.vocab,
                 ))
             }
 
             fn fed(&self) -> usize {
-                self.st.fed
+                *self.fed
             }
 
             fn reset(&mut self) -> super::Result<()> {
-                self.st.fed = 0;
-                self.st.fed_history.clear();
+                *self.fed = 0;
+                self.fed_history.clear();
                 Ok(())
             }
         }
@@ -7103,7 +7132,11 @@ mod tests {
                 self.restored_hit = PrefixHit::Miss;
                 st.fed = 0;
                 st.fed_history.clear();
-                st.core.reset(&mut ChunkedStepper { exec: self, st })
+                st.core.reset(&mut ChunkedStepper {
+                    exec: self,
+                    fed: &mut st.fed,
+                    fed_history: &mut st.fed_history,
+                })
             }
 
             fn prefill_piece(&self) -> Option<usize> {
@@ -7122,9 +7155,18 @@ mod tests {
             }
 
             fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> super::Result<()> {
-                st.core
-                    .prefill(&mut ChunkedStepper { exec: self, st }, toks, 512)
+                st.core.prefill(
+                    &mut ChunkedStepper {
+                        exec: self,
+                        fed: &mut st.fed,
+                        fed_history: &mut st.fed_history,
+                    },
+                    toks,
+                    512,
+                )
             }
+
+            fn boundary(&mut self, _st: &mut Self::Session) {}
 
             fn decode(
                 &mut self,
@@ -7160,8 +7202,8 @@ mod tests {
                 {
                     st.fed = fed;
                     st.fed_history = prompt[..fed].to_vec();
-                    let _ = (pending, fed);
-                    st.core.replace_for_restore_test(key, fed);
+                    let _ = pending;
+                    st.core.apply_restored_prefix(key);
                     self.restored_hit = PrefixHit::Tip;
                     return Ok(key.len());
                 }
@@ -7183,11 +7225,26 @@ mod tests {
                 })
             }
 
-            super::impl_serial_score!(ChunkedSession, |this, st, req, cancel| {
-                let vocab = this.vocab;
-                let mut step = ChunkedStepper { exec: this, st };
-                super::score_serial_rows(&mut step, req, cancel, vocab)
-            });
+            fn supports_score(&self) -> bool {
+                true
+            }
+
+            fn score(
+                &mut self,
+                st: &mut Self::Session,
+                request: &crate::family::scoring::ScoreRequest,
+                cancel: &AtomicBool,
+            ) -> super::Result<crate::family::scoring::ScoreOutput> {
+                super::score_serial_session(self, st, request, cancel, |this, st, req, cancel| {
+                    let vocab = this.vocab;
+                    let mut step = ChunkedStepper {
+                        exec: this,
+                        fed: &mut st.fed,
+                        fed_history: &mut st.fed_history,
+                    };
+                    super::score_serial_rows(&mut step, req, cancel, vocab)
+                })
+            }
         }
 
         let cancel = AtomicBool::new(false);
@@ -7284,6 +7341,92 @@ mod tests {
             run_case((0..7).map(|i| (i % 4) as u32).collect(), vec![2, 1]);
         assert_eq!(hit6.reused_tokens, 0);
         assert_eq!(hit_chunks6, ref_chunks6);
+
+        // 3. `SerialDecode`-style lattice alignment (`align = 64, piece = 64, score_prefix_fed_align = None`)
+        //    with `save_at = 192 > piece = 64`: empty session must feed exact `piece` chunks (not `piece + 1`).
+        assert_eq!(super::lcm_usize(64, 128), 128);
+        let req200 = score_request((0..201).map(|i| (i % 7) as u32).collect(), vec![1], false);
+        assert_eq!(
+            super::score_prefix_save_at(200, 64, None),
+            192,
+            "lattice align > 1 keeps multiple-of-align save boundary"
+        );
+        let mut seen = Vec::new();
+        struct LatticeCapture<'a>(&'a mut Vec<usize>);
+        impl ExecutorOps for LatticeCapture<'_> {
+            type Session = Vec<u32>;
+            fn check_prompt(&self, _: usize) -> super::Result<()> {
+                Ok(())
+            }
+            fn history<'s>(&self, st: &'s Self::Session) -> &'s [u32] {
+                st
+            }
+            fn reset(&mut self, st: &mut Self::Session) -> super::Result<()> {
+                st.clear();
+                Ok(())
+            }
+            fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> super::Result<()> {
+                self.0.push(toks.len());
+                st.extend_from_slice(toks);
+                Ok(())
+            }
+            fn boundary(&mut self, _: &mut Self::Session) {}
+            fn decode(
+                &mut self,
+                _: &mut Self::Session,
+                _: &mut GenerationState,
+            ) -> super::Result<DecodeBatch> {
+                unreachable!()
+            }
+            fn prefill_piece(&self) -> Option<usize> {
+                Some(64)
+            }
+            fn prefix_lattice_piece(&self) -> Option<usize> {
+                Some(64)
+            }
+            fn prefix_limits(&self) -> StoreLimits {
+                StoreLimits {
+                    roots: 1,
+                    entries: 1,
+                }
+            }
+            fn save_prefix(
+                &mut self,
+                st: &Self::Session,
+                key: &[u32],
+                _: SaveKind,
+            ) -> super::Result<bool> {
+                assert_eq!(st.len(), key.len());
+                assert_eq!(st.len() % 64, 0, "lattice save must stay aligned");
+                Ok(true)
+            }
+            fn restore_prefix_under(
+                &mut self,
+                _: &mut Self::Session,
+                _: &[u32],
+                _: usize,
+            ) -> super::Result<usize> {
+                Ok(0)
+            }
+        }
+        let mut cap_exec = LatticeCapture(&mut seen);
+        let mut cap_st = Vec::new();
+        let _ = super::score_serial_session(
+            &mut cap_exec,
+            &mut cap_st,
+            &req200,
+            &cancel,
+            |_, _, r, _| {
+                crate::family::scoring::ScoreOutput::from_records(
+                    r.prompt.len(),
+                    r.continuation.len(),
+                    vec![None; r.prompt.len()],
+                    Vec::new(),
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, vec![64, 64, 64, 9]);
     }
 
     #[test]

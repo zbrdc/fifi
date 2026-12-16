@@ -1124,6 +1124,7 @@ impl RefState {
                     Query::HasDiskTier => format!("{}", arm.is_spec()),
                     Query::AlignedTipCheckpointPiece => format!("Some({})", 16 + index),
                     Query::PrefixLatticePiece => format!("Some({})", 32 + index),
+                    Query::ScorePrefixFedAlign => format!("Some({})", 48 + index),
                     Query::PrefixLimits => format!(
                         "{:?}",
                         StoreLimits {
@@ -1698,7 +1699,7 @@ fn extended_forwarding_campaign_is_opt_in() {
 fn fixed_seed_replay_reproduces_operation_digest() {
     let outcome = run_campaign_with_seed("executor_forwarding.bounded", 256, 1);
     assert_eq!(
-        outcome.digest, "e489f1fc12f675822b2c381bcc99748a1f0b84e1542a0647edad5be8a6d7209a",
+        outcome.digest, "58b2c9661e60a6c515f4f69b94e3a80099a702f3d57fd41cbfa028af020b42ce",
         "a fixed seed must reproduce the exact generated operation-sequence digest"
     );
 }
@@ -1717,8 +1718,8 @@ fn rotating_seed_exploration_is_opt_in() {
 }
 
 /// The methods of the contract `EitherExecutor` forwards. `history` is compared after every
-/// operation; the other 41 are the 17 mutating operations and the 24 questions above.
-const FORWARDED: usize = 44;
+/// operation; the other 44 are the 17 mutating operations and the 27 questions above.
+const FORWARDED: usize = 45;
 
 /// The methods of the contract `EitherExecutor` does not forward: the wrapper answers the
 /// trait default for them whatever the running arm overrides.
@@ -1864,8 +1865,8 @@ fn every_forwarded_method_reaches_its_arm() {
 fn the_methods_the_forwarder_does_not_forward_are_pinned() {
     assert_eq!(
         FORWARDED + NOT_FORWARDED.len(),
-        69,
-        "the contract's five required and sixty-four default methods"
+        70,
+        "the contract's five required and sixty-five default methods"
     );
     for which in Query::ALL {
         assert!(
