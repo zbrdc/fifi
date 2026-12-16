@@ -649,37 +649,38 @@ mod tests {
         use crate::family::step::state_disk::{StepDiskTier, family_contract, load_identity};
 
         let dir = tempfile::tempdir().expect("tempdir for score reqlog prefix store");
-        let layout = StepStateLayout::builder(4_096)
-            .recurrent(2, 64, 256)
-            .attention_uniform(
-                2,
-                KvFormat::F16,
-                KvRowShape {
-                    heads_kv: 2,
-                    head_dim: 64,
-                },
-                None,
-            )
-            .finalize()
-            .expect("layout");
-        let resolved = Resolved {
-            dir: dir.path().join("cache"),
-            quota_bytes: 1 << 30,
-            host_bytes: None,
-        };
-        let plan = CheckpointPlan::for_layout(&layout, 256, 2, None).expect("checkpoint plan");
-        let shape = SnapshotShape::from_layout(&layout, 0).expect("shape");
-        let contract =
-            family_contract("step.host", "host", &shape, &PositionEncoding::None, "chat");
-        let prefix_id = PrefixIdentity::pinned("weights-score", "tok-score", "tpl-score");
-        let identity = load_identity(&prefix_id, &shape, contract, "score-reqlog".to_string());
-        let mut disk = with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
-            HostStoreDisk::open("step-exec-test", &resolved, "test", &identity, 4)
-        })
-        .expect("disk tier opens");
-        disk.tier.cache.set_min_free(0);
-        let tier = StepDiskTier::new(disk, &layout, plan, Vec::new()).expect("step disk tier");
+        let cache_dir = dir.path().join("cache");
         let engine = spawn_engine(512, move |_| {
+            let layout = StepStateLayout::builder(4_096)
+                .recurrent(2, 64, 256)
+                .attention_uniform(
+                    2,
+                    KvFormat::F16,
+                    KvRowShape {
+                        heads_kv: 2,
+                        head_dim: 64,
+                    },
+                    None,
+                )
+                .finalize()
+                .expect("layout");
+            let resolved = Resolved {
+                dir: cache_dir,
+                quota_bytes: 1 << 30,
+                host_bytes: None,
+            };
+            let plan = CheckpointPlan::for_layout(&layout, 256, 2, None).expect("checkpoint plan");
+            let shape = SnapshotShape::from_layout(&layout, 0).expect("shape");
+            let contract =
+                family_contract("step.host", "host", &shape, &PositionEncoding::None, "chat");
+            let prefix_id = PrefixIdentity::pinned("weights-score", "tok-score", "tpl-score");
+            let identity = load_identity(&prefix_id, &shape, contract, "score-reqlog".to_string());
+            let mut disk = with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+                HostStoreDisk::open("step-exec-test", &resolved, "test", &identity, 4)
+            })
+            .expect("disk tier opens");
+            disk.tier.cache.set_min_free(0);
+            let tier = StepDiskTier::new(disk, &layout, plan, Vec::new()).expect("step disk tier");
             let exec = SerialDecode::new(ReusingRouteStep::default(), vec![], 300, 4_096)
                 .with_reuse_limits(
                     1,
