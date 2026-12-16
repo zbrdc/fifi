@@ -30,7 +30,9 @@ use crate::family::expert_bank::doorbell::HostSyncGuard;
 #[cfg(feature = "native-cuda")]
 use crate::family::speculate::planner::VerifyStepKind;
 #[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::{CapturePlan, CudaContext, DeviceStream, GraphExec, is_capture_refusal};
+use crate::kernels::cuda::{
+    ArenaHold, CapturePlan, CudaContext, DeviceStream, GraphExec, is_capture_refusal,
+};
 
 /// Executes `body` inside a [`HostSyncGuard`] no-sync scope so any accidental blocking host
 /// synchronization during graph capture fails closed immediately and unwinds the scope cleanly
@@ -313,6 +315,18 @@ impl<T: Copy> Replay<T> {
         &mut self,
         ctx: &CudaContext,
         stream: &DeviceStream,
+        body: impl FnMut() -> Result<T, EngError>,
+    ) -> Result<T, EngError> {
+        self.run_with_holds(ctx, stream, Vec::new(), body)
+    }
+
+    /// Runs one step on `stream`, pinning caller-owned `holds` alongside the context workspace so
+    /// all device addresses stay valid and un-reallocated while recorded.
+    pub(crate) fn run_with_holds(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        mut holds: Vec<ArenaHold>,
         mut body: impl FnMut() -> Result<T, EngError>,
     ) -> Result<T, EngError> {
         match std::mem::take(&mut self.state) {
@@ -322,10 +336,8 @@ impl<T: Copy> Replay<T> {
                 Ok(left)
             }
             State::Warm => {
-                let plan = CapturePlan {
-                    pins: &[],
-                    holds: vec![ctx.workspace_hold()?],
-                };
+                holds.push(ctx.workspace_hold()?);
+                let plan = CapturePlan { pins: &[], holds };
                 match ctx.capture(stream, plan, || run_capture_guarded(&mut body)) {
                     Ok((graph, left)) => {
                         graph.launch(stream)?;
@@ -358,6 +370,84 @@ impl<T: Copy> Replay<T> {
     /// Whether the last step was a replay of the record.
     pub(crate) fn recorded(&self) -> bool {
         matches!(self.state, State::Recorded(_))
+    }
+
+    /// Whether graph capture was refused and this replay fell back to eager execution.
+    pub(crate) fn is_refused(&self) -> bool {
+        matches!(self.state, State::Refused)
+    }
+}
+
+/// Per-layer CUDA Graph replay cache for multi-layer decode trunks.
+///
+/// Clears captured graphs when decode arithmetic/precision changes and disarms all layers if
+/// capture is refused so unsupported hardware falls back eagerly without retrying per token.
+#[cfg(feature = "native-cuda")]
+#[derive(Default)]
+pub(crate) struct LayerReplays {
+    armed: bool,
+    layers: Vec<Replay<()>>,
+}
+
+#[cfg(feature = "native-cuda")]
+impl LayerReplays {
+    /// Creates a per-layer replay table; allocates no layer slots unless `armed` is true.
+    pub(crate) fn new(armed: bool) -> Self {
+        Self {
+            armed,
+            layers: Vec::new(),
+        }
+    }
+
+    /// Creates a per-layer replay table governed by tri-state switch `var` (default off).
+    pub(crate) fn from_env(var: &'static str, allow: bool) -> Self {
+        let raw = std::env::var_os(var);
+        let armed = allow && crate::env_switch::eval_scoped_switch(var, raw.as_deref(), false);
+        Self::new(armed)
+    }
+
+    /// Whether graph capture/replay is currently armed.
+    pub(crate) fn armed(&self) -> bool {
+        self.armed
+    }
+
+    /// Whether `layer` currently holds a captured graph.
+    #[cfg(test)]
+    pub(crate) fn is_recorded(&self, layer: usize) -> bool {
+        self.layers.get(layer).is_some_and(Replay::recorded)
+    }
+
+    /// Drops captured graphs while preserving `armed` so future tokens can recapture cleanly.
+    pub(crate) fn clear(&mut self) {
+        self.layers.clear();
+    }
+
+    /// Disables replay across every layer and frees any already-captured graphs.
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+        self.layers.clear();
+    }
+
+    /// Runs `body` for `layer`, recording/replaying on `stream` with `holds` when armed.
+    pub(crate) fn run(
+        &mut self,
+        layer: usize,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        holds: Vec<ArenaHold>,
+        mut body: impl FnMut() -> Result<(), EngError>,
+    ) -> Result<(), EngError> {
+        if !self.armed {
+            return body();
+        }
+        if layer >= self.layers.len() {
+            self.layers.resize_with(layer + 1, Replay::default);
+        }
+        let result = self.layers[layer].run_with_holds(ctx, stream, holds, body);
+        if self.layers[layer].is_refused() {
+            self.disarm();
+        }
+        result
     }
 }
 
@@ -897,5 +987,51 @@ mod tests {
         assert_eq!(active.trunk, FakeReplay(None));
         assert_eq!(active.tail, FakeReplay(None));
         assert_eq!(active.tail_vocab(), 0);
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn layer_replays_clear_preserves_armed_and_disarm_clears_state() {
+        let mut off = LayerReplays::new(false);
+        assert!(!off.armed());
+        off.clear();
+        assert!(!off.armed());
+
+        let mut on = LayerReplays::new(true);
+        assert!(on.armed());
+        on.clear();
+        assert!(on.armed());
+        on.disarm();
+        assert!(!on.armed());
+    }
+
+    #[test]
+    fn flash_next_trunk_graph_switch_defaults_off_enables_and_rolls_back() {
+        use std::ffi::OsStr;
+        assert!(!crate::env_switch::eval_scoped_switch(
+            "FIFI_FLASH_NEXT_TRUNK_GRAPH",
+            None,
+            false
+        ));
+        for on in ["1", "true", "on"] {
+            assert!(
+                crate::env_switch::eval_scoped_switch(
+                    "FIFI_FLASH_NEXT_TRUNK_GRAPH",
+                    Some(OsStr::new(on)),
+                    false
+                ),
+                "{on} should enable"
+            );
+        }
+        for off in ["0", "false", "off", "no", "yes", "invalid"] {
+            assert!(
+                !crate::env_switch::eval_scoped_switch(
+                    "FIFI_FLASH_NEXT_TRUNK_GRAPH",
+                    Some(OsStr::new(off)),
+                    false
+                ),
+                "{off} should stay off / roll back"
+            );
+        }
     }
 }

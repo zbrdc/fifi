@@ -1617,3 +1617,250 @@ fn flash_step_shortlist_and_masked_match_host_sampler() {
     assert!(matches!(err, EngError::Backend { .. }), "{err:?}");
     assert!(step.is_poisoned());
 }
+
+#[test]
+#[ignore = "requires an admitted CUDA device"]
+fn gguf_trunk_graph_matches_eager_and_invalidates_on_precision_switch() {
+    use crate::{
+        family::{
+            decode_step::{launch::MoeDims, moe_bufs::MoeBufs as Exl3MoeBufs},
+            qwen::flash_next::{
+                load::gguf::tests::synthetic_trunk_layer_with_hyper, step::GgufDecodePrecision,
+            },
+        },
+        kernels::cuda::{CudaContext, device_present, resident::step_params::StepParams},
+    };
+
+    struct ZeroMoe;
+    impl MoeBlock for ZeroMoe {
+        fn run(
+            &mut self,
+            launch: &Launch<'_>,
+            _layer: usize,
+            _pos: usize,
+            bufs: &Exl3MoeBufs<'_>,
+            dims: &MoeDims,
+        ) -> Result<(), EngError> {
+            let zeros = vec![0u8; dims.rows * dims.hidden * 4];
+            bufs.route.resid_out.buffer().write_at(
+                launch.stream,
+                bufs.route.resid_out.offset(),
+                &zeros,
+            )
+        }
+    }
+
+    assert!(device_present(
+        "gguf_trunk_graph_matches_eager_and_invalidates_on_precision_switch"
+    ));
+    let ctx = CudaContext::new().unwrap();
+    let stream = ctx.stream().unwrap();
+    let write_stream_row = |step: &FlashStep<'_>, values: &[f32]| {
+        let range = step.slot(Slot::Stream).expect("stream");
+        range
+            .buffer()
+            .write_at(
+                &stream,
+                range.offset(),
+                &crate::family::tensor_bytes::f32_le_bytes(values),
+            )
+            .expect("write stream");
+    };
+    let config = include_bytes!("../../../../../tests/fixtures/qwen3_8_flash_next_config.json");
+    let (model, kinds) = model_shape(config).unwrap();
+
+    for (layer, qsa) in [(0usize, false), (3usize, true)] {
+        let weights =
+            CudaWeights::from_native(synthetic_trunk_layer_with_hyper(&ctx, &stream, qsa)).unwrap();
+        let mut eager = FlashStep::new_gguf_decode_in(
+            &ctx,
+            &stream,
+            &weights,
+            model,
+            &kinds,
+            8,
+            6144,
+            QsaCacheStorage::F16,
+            layer..layer + 1,
+        )
+        .unwrap();
+        let mut graphed = FlashStep::new_gguf_decode_in(
+            &ctx,
+            &stream,
+            &weights,
+            model,
+            &kinds,
+            8,
+            6144,
+            QsaCacheStorage::F16,
+            layer..layer + 1,
+        )
+        .unwrap();
+        eager.set_trunk_graphs_for_test(false);
+        graphed.set_trunk_graphs_for_test(true);
+
+        let stream_len = eager.geometry.hidden * eager.model.hyper.branches();
+        let seed: Vec<f32> = (0..stream_len)
+            .map(|i| 0.02 + ((i * 7 + layer) % 13) as f32 * 0.005)
+            .collect();
+        write_stream_row(&eager, &seed);
+        write_stream_row(&graphed, &seed);
+        let mut moe_eager = ZeroMoe;
+        let mut moe_graph = ZeroMoe;
+
+        let prep_step = |step: &FlashStep<'_>, pos: usize| {
+            step.begin_token().unwrap();
+            let (words, at) = step.words_buffer().unwrap();
+            words
+                .write_at(
+                    &stream,
+                    at,
+                    &StepParams::new(1, pos as i32).unwrap().to_bytes(),
+                )
+                .unwrap();
+        };
+
+        for pos in 0..6 {
+            if pos == 3 {
+                eager.set_gguf_decode_precision(GgufDecodePrecision::Q8);
+                graphed.set_gguf_decode_precision(GgufDecodePrecision::Q8);
+                assert!(!graphed.trunk_graphs.borrow().is_recorded(layer));
+                assert!(graphed.trunk_graphs.borrow().armed());
+            }
+            for step in [&eager, &graphed] {
+                prep_step(step, pos);
+            }
+            eager
+                .run_gguf_range(layer..layer + 1, pos, 1, &mut moe_eager)
+                .unwrap();
+            graphed
+                .run_gguf_range(layer..layer + 1, pos, 1, &mut moe_graph)
+                .unwrap();
+            assert_eq!(eager.health().unwrap(), (0, 0));
+            assert_eq!(graphed.health().unwrap(), (0, 0));
+            let expect_recorded = pos % 3 >= 1;
+            assert_eq!(
+                graphed.trunk_graphs.borrow().is_recorded(layer),
+                expect_recorded,
+                "layer={layer} pos={pos} recorded mismatch"
+            );
+            assert!(!eager.trunk_graphs.borrow().armed());
+
+            let want = eager
+                .read_f32(eager.slot(Slot::Stream).unwrap(), stream_len)
+                .unwrap();
+            let got = graphed
+                .read_f32(graphed.slot(Slot::Stream).unwrap(), stream_len)
+                .unwrap();
+            assert!(want.iter().all(|v| v.is_finite()) && want.iter().any(|v| v.abs() > 1e-6));
+            let want_bits: Vec<u32> = want.iter().map(|v| v.to_bits()).collect();
+            let got_bits: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(
+                got_bits, want_bits,
+                "stream mismatch at layer={layer} pos={pos}"
+            );
+        }
+        let mut alt_part = graphed.new_state_part().unwrap();
+        let mut alt_eager = eager.new_state_part().unwrap();
+        graphed.swap_state_part(&mut alt_part);
+        eager.swap_state_part(&mut alt_eager);
+        assert!(!graphed.trunk_graphs.borrow().is_recorded(layer));
+        assert!(graphed.trunk_graphs.borrow().armed());
+        write_stream_row(&eager, &seed);
+        write_stream_row(&graphed, &seed);
+        for pos in 0..2 {
+            for step in [&eager, &graphed] {
+                prep_step(step, pos);
+            }
+            eager
+                .run_gguf_range(layer..layer + 1, pos, 1, &mut moe_eager)
+                .unwrap();
+            graphed
+                .run_gguf_range(layer..layer + 1, pos, 1, &mut moe_graph)
+                .unwrap();
+            let want: Vec<u32> = eager
+                .read_f32(eager.slot(Slot::Stream).unwrap(), stream_len)
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            let got: Vec<u32> = graphed
+                .read_f32(graphed.slot(Slot::Stream).unwrap(), stream_len)
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            assert_eq!(got, want, "post-swap mismatch layer={layer} pos={pos}");
+        }
+        assert!(graphed.trunk_graphs.borrow().is_recorded(layer));
+        graphed.swap_state_part(&mut alt_part);
+        eager.swap_state_part(&mut alt_eager);
+    }
+
+    // F32 QSA cache disables graph capture and stays eager while preserving bit-exact output.
+    let weights =
+        CudaWeights::from_native(synthetic_trunk_layer_with_hyper(&ctx, &stream, true)).unwrap();
+    let mut f32_step = FlashStep::new_gguf_decode_in(
+        &ctx,
+        &stream,
+        &weights,
+        model,
+        &kinds,
+        4,
+        6144,
+        QsaCacheStorage::F32,
+        3..4,
+    )
+    .unwrap();
+    let mut f32_eager = FlashStep::new_gguf_decode_in(
+        &ctx,
+        &stream,
+        &weights,
+        model,
+        &kinds,
+        4,
+        6144,
+        QsaCacheStorage::F32,
+        3..4,
+    )
+    .unwrap();
+    f32_step.set_trunk_graphs_for_test(true);
+    f32_eager.set_trunk_graphs_for_test(false);
+    let stream_len = f32_step.geometry.hidden * f32_step.model.hyper.branches();
+    let seed: Vec<f32> = (0..stream_len)
+        .map(|i| 0.03 + (i % 11) as f32 * 0.004)
+        .collect();
+    write_stream_row(&f32_step, &seed);
+    write_stream_row(&f32_eager, &seed);
+    let mut moe_a = ZeroMoe;
+    let mut moe_b = ZeroMoe;
+    for pos in 0..3 {
+        for step in [&f32_step, &f32_eager] {
+            step.begin_token().unwrap();
+            let (words, at) = step.words_buffer().unwrap();
+            words
+                .write_at(
+                    &stream,
+                    at,
+                    &StepParams::new(1, pos as i32).unwrap().to_bytes(),
+                )
+                .unwrap();
+        }
+        f32_step.run_gguf_range(3..4, pos, 1, &mut moe_a).unwrap();
+        f32_eager.run_gguf_range(3..4, pos, 1, &mut moe_b).unwrap();
+        assert!(!f32_step.trunk_graphs.borrow().is_recorded(3));
+        let want: Vec<u32> = f32_eager
+            .read_f32(f32_eager.slot(Slot::Stream).unwrap(), stream_len)
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        let got: Vec<u32> = f32_step
+            .read_f32(f32_step.slot(Slot::Stream).unwrap(), stream_len)
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        assert_eq!(got, want, "F32 QSA fallback stream mismatch at pos={pos}");
+    }
+}

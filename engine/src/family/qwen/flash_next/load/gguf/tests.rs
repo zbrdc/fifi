@@ -4732,3 +4732,133 @@ fn deferred_ngram_pack_feeds_matches_eager_bit_for_bit_and_overlaps_read_ahead()
         "ple_update must reuse pre-gathered rows with zero extra reads"
     );
 }
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(in super::super::super) fn synthetic_trunk_layer_with_hyper(
+    ctx: &crate::kernels::cuda::CudaContext,
+    stream: &crate::kernels::cuda::DeviceStream,
+    qsa: bool,
+) -> Vec<crate::family::project::cuda::CudaWeight> {
+    let layer = if qsa { 3 } else { 0 };
+    let retype = if qsa {
+        [
+            "attn_q.weight",
+            "attn_k.weight",
+            "attn_v.weight",
+            "attn_output.weight",
+        ]
+        .into_iter()
+        .map(|suffix| (format!("blk.3.{suffix}"), GgufType::Q80))
+        .collect()
+    } else {
+        vec![
+            ("blk.0.attn_qkv.weight".into(), GgufType::Q80),
+            ("blk.0.attn_gate.weight".into(), GgufType::Q80),
+            ("blk.0.ssm_out.weight".into(), GgufType::Q80),
+            ("blk.0.ssm_beta.weight".into(), GgufType::F32),
+            ("blk.0.ssm_alpha.weight".into(), GgufType::F32),
+            ("blk.0.ssm_conv1d.weight".into(), GgufType::F32),
+            ("blk.0.ssm_a".into(), GgufType::F32),
+            ("blk.0.ssm_dt.bias".into(), GgufType::F32),
+            ("blk.0.ssm_norm.weight".into(), GgufType::F32),
+        ]
+    };
+    let (file, model) = open(&Spec {
+        retype,
+        ..Spec::default()
+    });
+    for site in [Site::Mixer, Site::Ffn] {
+        for part in [
+            SiteTensor::Norm,
+            SiteTensor::Down,
+            SiteTensor::Up,
+            SiteTensor::Inject,
+        ] {
+            let entry = model
+                .map()
+                .get(Slot::hyper(site, part), Some(layer))
+                .unwrap();
+            let bytes = match entry.ty {
+                GgufType::F32 => (0..entry.bytes as usize / 4)
+                    .flat_map(|i| (0.75f32 + (i % 7) as f32 * 0.05).to_le_bytes())
+                    .collect::<Vec<_>>(),
+                GgufType::Q80 => {
+                    let mut block = 0x2000u16.to_le_bytes().to_vec();
+                    block.extend_from_slice(&[2u8; 32]);
+                    block.repeat(entry.bytes as usize / 34)
+                }
+                other => panic!("unexpected synthetic hyper type {other:?}"),
+            };
+            file.patch(&entry.name, 0, &bytes);
+        }
+    }
+    let mut uploaded = model
+        .upload_hyper(Site::Mixer, Some(layer), ctx, stream)
+        .unwrap();
+    uploaded.extend(
+        model
+            .upload_hyper(Site::Ffn, Some(layer), ctx, stream)
+            .unwrap(),
+    );
+    if qsa {
+        let get = |role| model.map().get(role, Some(3)).unwrap();
+        for role in [Wanted::QProj, Wanted::KProj, Wanted::VProj, Wanted::OProj] {
+            let entry = get(role);
+            let mut block = 0x1000u16.to_le_bytes().to_vec();
+            block.extend_from_slice(&[2u8; 32]);
+            file.patch(&entry.name, 0, &block.repeat(entry.bytes as usize / 34));
+        }
+        for role in [Wanted::IndexProj, Wanted::IndexKey] {
+            let entry = get(role);
+            let mut payload = Vec::with_capacity(entry.bytes as usize);
+            for row in 0..entry.dims[1] {
+                let value = if row % 2 == 0 { 0x3b80u16 } else { 0x3c00u16 };
+                payload.extend_from_slice(&value.to_le_bytes().repeat(entry.dims[0] as usize));
+            }
+            file.patch(&entry.name, 0, &payload);
+        }
+        for role in [
+            Wanted::QNorm,
+            Wanted::KNorm,
+            Wanted::IndexQNorm,
+            Wanted::IndexKNorm,
+        ] {
+            let entry = get(role);
+            let values: Vec<u8> = (0..entry.dims[0])
+                .flat_map(|i| (0.75f32 + (i % 3) as f32 * 0.25).to_le_bytes())
+                .collect();
+            file.patch(&entry.name, 0, &values);
+        }
+        uploaded.extend(model.upload_qsa_trunk(3, ctx, stream).unwrap());
+    } else {
+        for role in [Wanted::DeltaQkv, Wanted::DeltaGate, Wanted::DeltaOut] {
+            let entry = model.map().get(role, Some(0)).unwrap();
+            let mut block = 0x1400u16.to_le_bytes().to_vec();
+            block.extend_from_slice(&[3u8; 32]);
+            file.patch(&entry.name, 0, &block.repeat(entry.bytes as usize / 34));
+        }
+        for role in [
+            Wanted::DeltaBeta,
+            Wanted::DeltaAlpha,
+            Wanted::DeltaConv,
+            Wanted::DeltaDecay,
+            Wanted::DeltaDtBias,
+            Wanted::DeltaNorm,
+        ] {
+            let entry = model.map().get(role, Some(0)).unwrap();
+            let values: Vec<u8> = (0..entry.bytes as usize / 4)
+                .flat_map(|i| {
+                    let v = match role {
+                        Wanted::DeltaDecay => -0.25 - (i % 5) as f32 * 0.02,
+                        Wanted::DeltaDtBias => (i % 5) as f32 * 0.02 - 0.04,
+                        _ => 0.15 + (i % 5) as f32 * 0.02,
+                    };
+                    v.to_le_bytes()
+                })
+                .collect();
+            file.patch(&entry.name, 0, &values);
+        }
+        uploaded.extend(model.upload_delta_trunk(0, ctx, stream).unwrap());
+    }
+    uploaded
+}

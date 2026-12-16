@@ -167,6 +167,7 @@ pub(super) const MIXER: &str = "model.language_model.hyper_connection_mixer";
 /// The step of one token over a window of layers `first_layer..end_layer` (all 48 for a full
 /// model, a few for a parity window).
 pub(super) struct FlashStep<'a> {
+    pub(super) trunk_graphs: std::cell::RefCell<crate::family::step::replay::LayerReplays>,
     pub(super) ctx: Handle<'a, CudaContext>,
     pub(super) stream: Handle<'a, DeviceStream>,
     pub(super) weights: Handle<'a, CudaWeights>,
@@ -629,6 +630,12 @@ impl<'a> FlashStep<'a> {
             prefill_window: Cell::new(false),
             clock: Marks::default(),
             poisoned: Cell::new(false),
+            trunk_graphs: std::cell::RefCell::new(
+                crate::family::step::replay::LayerReplays::from_env(
+                    "FIFI_FLASH_NEXT_TRUNK_GRAPH",
+                    gguf.is_some(),
+                ),
+            ),
         };
         step.reset()?;
         Ok(step)
@@ -639,9 +646,18 @@ impl<'a> FlashStep<'a> {
         self.scratch.bytes()
     }
 
+    #[cfg(test)]
+    pub(super) fn set_trunk_graphs_for_test(&mut self, armed: bool) {
+        self.trunk_graphs
+            .replace(crate::family::step::replay::LayerReplays::new(armed));
+    }
+
     /// Selects the arithmetic of the native GGUF decode projections ([`GgufDecodePrecision`]).
     /// The scratch of both is planned either way, so an owner may switch between tokens.
     pub(super) fn set_gguf_decode_precision(&mut self, precision: GgufDecodePrecision) {
+        if self.gguf_decode != precision {
+            self.trunk_graphs.borrow_mut().clear();
+        }
         self.gguf_decode = precision;
     }
 
@@ -695,6 +711,9 @@ impl<'a> FlashStep<'a> {
     /// Exchanges the running persistent state and per-sequence flags with `part`. No device
     /// work is queued: both states were built on this step's stream.
     pub(super) fn swap_state_part(&mut self, part: &mut FlashStatePart) {
+        // Captured trunk graphs embed `self.state`'s device addresses; drop stale graphs before
+        // binding another sequence's state arena while keeping the arm flag intact.
+        self.trunk_graphs.borrow_mut().clear();
         std::mem::swap(&mut self.state, &mut part.state);
         let poison = self.poisoned.replace(part.poisoned);
         part.poisoned = poison;

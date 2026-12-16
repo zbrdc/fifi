@@ -89,7 +89,7 @@ impl Visits for GgufVisits<'_, '_> {
 }
 
 impl FlashStep<'_> {
-    pub(super) fn run_gguf_range(
+    pub(in super::super) fn run_gguf_range(
         &self,
         range: Range<usize>,
         pos: usize,
@@ -103,6 +103,21 @@ impl FlashStep<'_> {
             profile: prof::on(),
             clock: None,
         };
-        self.poison_on(walk::visits_in(&mut visits, range, n, pos, |_, _| Ok(())))
+        let graphed = n == 1
+            && !self.qsa_cache_f32
+            && !visits.profile
+            && !self.clock.is_armed()
+            && self.trunk_graphs.borrow().armed();
+        let result = if graphed {
+            walk::visits_in_pre_forward_graphed(&mut visits, range, n, pos, |layer, body| {
+                let holds = vec![self.state.hold(), self.scratch.hold()];
+                self.trunk_graphs
+                    .borrow_mut()
+                    .run(layer, &self.ctx, &self.stream, holds, body)
+            })
+        } else {
+            walk::visits_in(&mut visits, range, n, pos, |_, _| Ok(()))
+        };
+        self.poison_on(result)
     }
 }

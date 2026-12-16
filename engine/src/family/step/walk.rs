@@ -204,5 +204,35 @@ pub(crate) fn visits_in<V: Visits + ?Sized>(
     Ok(())
 }
 
+/// Runs each visit in `range`, passing the static pre-forward prefix (`enter`, the full `Mixer`
+/// half, and `Forward::read`) into `replay_pre` so compatible single-row decode steps can capture
+/// and replay trunk launches per layer while leaving `Forward::branch` (e.g. dynamic MoE),
+/// `Forward::apply`, and `input_rows` eager.
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "consumed by CUDA graphed walk paths")
+)]
+pub(crate) fn visits_in_pre_forward_graphed<V: Visits + ?Sized>(
+    model: &mut V,
+    range: Range<usize>,
+    n: usize,
+    p0: usize,
+    mut replay_pre: impl FnMut(usize, &mut dyn FnMut() -> Result<(), EngError>) -> Result<(), EngError>,
+) -> Result<(), EngError> {
+    for visit in range {
+        replay_pre(visit, &mut || {
+            model.enter(visit, n, p0)?;
+            model.read(visit, Half::Mixer, n)?;
+            model.branch(visit, Half::Mixer, n, p0)?;
+            model.apply(visit, Half::Mixer, n)?;
+            model.read(visit, Half::Forward, n)
+        })?;
+        model.branch(visit, Half::Forward, n, p0)?;
+        model.apply(visit, Half::Forward, n)?;
+        model.input_rows(visit, n, p0)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;

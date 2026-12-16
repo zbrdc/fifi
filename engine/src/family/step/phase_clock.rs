@@ -120,6 +120,11 @@ impl Marks {
         Self(Some(Rc::new(RefCell::new(clock))))
     }
 
+    /// True when a phase clock is attached (`INFERENCE_FLASH_NEXT_PROFILE`).
+    pub(crate) fn is_armed(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// Opens `phase`: an event on the stream behind the work queued so far, and a host stamp.
     pub(crate) fn open(&self, stream: &DeviceStream, phase: usize) {
         if let Some(clock) = &self.0 {
