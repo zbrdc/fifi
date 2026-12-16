@@ -1409,7 +1409,7 @@ mod tests {
         assert!(
             !uncapped.grouped_verify && uncapped.prefill_rows == 1 && uncapped.host_reserve == 200
         );
-        let capped = base_plan.with_verify_and_prefill(
+        let capped = uncapped.with_verify_and_prefill(
             200,
             80,
             60,
