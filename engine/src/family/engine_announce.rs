@@ -1397,6 +1397,32 @@ mod tests {
             dual_kv_host_copies_for_park(false, false, 3, 1, &legacy),
             (4, 0)
         );
+        let base_plan = HostPrefillPlan {
+            prefill_rows: 1,
+            host_reserve: 200,
+            grouped_verify: false,
+            host_base: 200,
+            bytes_per_row: 0,
+        };
+        let uncapped =
+            base_plan.with_verify_and_prefill(200, 80, 60, Some(40), 512, 262_144, 500, 100, None);
+        assert!(
+            !uncapped.grouped_verify && uncapped.prefill_rows == 1 && uncapped.host_reserve == 200
+        );
+        let capped = base_plan.with_verify_and_prefill(
+            200,
+            80,
+            60,
+            Some(40),
+            512,
+            262_144,
+            500,
+            100,
+            Some(100_000),
+        );
+        assert!(capped.grouped_verify);
+        assert_eq!(capped.prefill_rows, 512);
+        assert_eq!(capped.host_reserve_for(512), 52_000);
     }
 
     #[test]
