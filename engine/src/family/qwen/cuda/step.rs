@@ -443,22 +443,8 @@ impl StepSpec {
             f64::from(flint.freq_base),
             flint.context,
         )?;
-        let sliding = flint.sliding_per_slot(sliding_slack)?;
-        let plan_spec = StepPlanSpec::from_parts(
-            FLINT_ARCH,
-            [0, 0, 0, flint.block_count],
-            [flint.heads_q, flint.heads_kv, flint.head_dim],
-            false,
-            (
-                flint.rot_dims,
-                [0, 0, 0, 0],
-                flint.freq_base,
-                1.0,
-                flint.context,
-            ),
-        )
-        .with_layers_of(&layers)?
-        .with_sliding_per_slot(sliding)?;
+        let plan_spec =
+            StepPlanSpec::from_flint(flint, sliding_slack, q8_kv)?.with_layers_of(&layers)?;
         Ok(Self {
             family: FLINT_ARCH,
             shape,

@@ -11509,7 +11509,9 @@ fn flint_v1_1_residency_and_stage1_packed_kv_screening() {
     use crate::family::flint::recipe::FlintGgufSpec;
     use crate::family::kv_format::{KvFormat, KvPlanePair, KvTransformMeta};
     use crate::family::mem::DEVICE;
-    use crate::family::step::expert_store::{load_planned_native_dense, swa_kv_device_reserve};
+    use crate::family::step::expert_store::{
+        kv_device_reserve, load_planned_native_dense, swa_kv_base_reserve,
+    };
     use crate::family::step::recipe::{dense_tensors, gate_fuses, tensors};
     use std::time::Instant;
 
@@ -11555,18 +11557,16 @@ fn flint_v1_1_residency_and_stage1_packed_kv_screening() {
     let fuses = gate_fuses(&model_layers, flint.head_dim);
     let f16_kv_per_cell = LoopStep::flint_kv_bytes_per_cell_for(&flint, slack).expect("kv/cell");
     let target_kv = 4096usize;
-    let reserve_bytes = swa_kv_device_reserve(
-        "flint",
+    let reserve_base = swa_kv_base_reserve(
         DEVICE.load_headroom + (1536 << 20),
         swa_layers,
         flint.sliding_window,
         slack,
         flint.heads_kv,
         flint.head_dim,
-        f16_kv_per_cell,
-        target_kv as u64,
-    )
-    .expect("swa_kv_device_reserve");
+    );
+    let reserve_bytes = kv_device_reserve("flint", reserve_base, f16_kv_per_cell, target_kv as u64)
+        .expect("flint reserve");
     let (loaded, spill_plan) = load_planned_native_dense(
         "flint",
         &ctx,

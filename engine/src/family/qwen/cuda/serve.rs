@@ -125,30 +125,15 @@ pub(crate) fn load_card_step(
         let target_kv = requested.unwrap_or_else(|| geometry.piece_rows.max(2048));
         let kv_per_cell = LoopStep::kv_bytes_per_cell_for(ctx.as_ref(), &model)?;
         let plan_spec = LoopStep::plan_spec(&model, LoopStep::q8_kv(Some(ctx.as_ref()), &model)?)?;
-        let reserve = if let Some(dormant_plan) =
-            crate::family::step::dormant_exec::dormant_startup_gpu_reserve_plan(
-                &plan_spec,
-                target_kv,
-                sessions,
-                exact_sessions,
-                geometry.piece_rows,
-            )? {
-            keep_with_table
-                .checked_add(dormant_plan.gpu_total_bytes)
-                .ok_or_else(|| {
-                    EngError::MemoryPlan(format!(
-                        "{}: bounded dormant startup reserve overflow",
-                        model.family
-                    ))
-                })?
-        } else {
-            crate::family::step::expert_store::kv_device_reserve(
-                model.family,
-                keep_with_table,
-                kv_per_cell,
-                u64::try_from(target_kv).unwrap_or(u64::MAX),
-            )?
-        };
+        let reserve = crate::family::step::dormant_exec::dormant_startup_gpu_reserve_bytes(
+            &plan_spec,
+            keep_with_table,
+            kv_per_cell,
+            target_kv,
+            sessions,
+            exact_sessions,
+            geometry.piece_rows,
+        )?;
         let name_refs: Vec<&str> = all_names.iter().map(String::as_str).collect();
         let dense_refs: Vec<&str> = dense.iter().map(String::as_str).collect();
         let total_weight_bytes = crate::family::project::cuda::native_load_bytes_with_dense(
@@ -641,18 +626,15 @@ pub(crate) fn start_flint(
             let dense = dense_tensors(&model_layers, Some("output.weight"));
             let fuses = gate_fuses(&model_layers, flint.head_dim);
             let target_kv = requested.unwrap_or_else(|| flint.context.min(32_768));
-            let swa_layers = flint.is_swa.iter().filter(|&&swa| swa).count();
-            let reserve_bytes = crate::family::step::expert_store::swa_kv_device_reserve(
-                "flint",
-                keep_free,
-                swa_layers,
-                flint.sliding_window,
-                slack,
-                flint.heads_kv,
-                flint.head_dim,
-                kv_per_cell,
-                u64::try_from(target_kv).unwrap_or(u64::MAX),
-            )?;
+            let reserve_bytes =
+                crate::family::step::dormant_exec::dormant_flint_startup_gpu_reserve_bytes(
+                    &flint,
+                    keep_free,
+                    slack,
+                    kv_per_cell,
+                    target_kv,
+                    piece,
+                )?;
             let (loaded, _plan) = crate::family::step::expert_store::load_planned_native_dense(
                 "flint",
                 &ctx,

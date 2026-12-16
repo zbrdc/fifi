@@ -789,7 +789,7 @@ pub(crate) fn kv_device_reserve(
     })
 }
 
-/// Startup device reserve for mixed full+SWA step families (keep_free + device headroom + SWA rings + full-KV).
+/// Base non-full-KV startup reserve (keep_free + device headroom + sliding-window rings).
 #[cfg_attr(
     not(any(
         test,
@@ -798,28 +798,22 @@ pub(crate) fn kv_device_reserve(
     )),
     allow(
         dead_code,
-        reason = "Flint SWA+full KV reserve shared by CUDA loader and host admission tests"
+        reason = "Flint SWA+full KV base reserve shared by CUDA loader and host admission tests"
     )
 )]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn swa_kv_device_reserve(
-    label: &str,
+pub(crate) fn swa_kv_base_reserve(
     keep_free: u64,
     swa_layers: usize,
     sliding_window: usize,
     slack: usize,
     heads_kv: usize,
     head_dim: usize,
-    kv_per_cell: u64,
-    target_cells: u64,
-) -> Result<u64, EngError> {
+) -> u64 {
     let dev = crate::family::mem::DEVICE;
     let swa_bytes = (swa_layers as u64)
         .saturating_mul(sliding_window.saturating_add(slack) as u64)
         .saturating_mul((2 * heads_kv * head_dim * 2) as u64);
-    let base =
-        keep_free + dev.load_headroom + dev.load_unplanned + dev.uncertainty_band + swa_bytes;
-    kv_device_reserve(label, base, kv_per_cell, target_cells)
+    keep_free + dev.load_headroom + dev.load_unplanned + dev.uncertainty_band + swa_bytes
 }
 
 #[cfg(test)]

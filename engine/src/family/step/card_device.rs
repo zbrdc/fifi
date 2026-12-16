@@ -956,15 +956,25 @@ fn minicpm5_step_spec(
     })
 }
 
+fn minicpm5_kv_plan(
+    ctx: &CudaContext,
+    spec: MiniCPM5Spec,
+    context_tokens: usize,
+) -> Result<(u64, StepPlanSpec), EngError> {
+    let q8_default_on = minicpm5_q8_default_on(ctx, spec, context_tokens)?;
+    let plan = minicpm5_step_spec(spec, false, q8_default_on)?.plan_spec;
+    let pair = plan.resolved_kv_pair()?;
+    let bytes =
+        attend::kv_pair_bytes_per_cell(plan.attend_slots, plan.heads_kv, plan.head_dim, pair)?;
+    Ok((bytes, plan))
+}
+
 pub(crate) fn minicpm5_kv_bytes_per_cell_for(
     ctx: &CudaContext,
     spec: MiniCPM5Spec,
     context_tokens: usize,
 ) -> Result<u64, EngError> {
-    let q8_default_on = minicpm5_q8_default_on(ctx, spec, context_tokens)?;
-    let plan = minicpm5_step_spec(spec, false, q8_default_on)?.plan_spec;
-    let pair = plan.resolved_kv_pair()?;
-    attend::kv_pair_bytes_per_cell(plan.attend_slots, plan.heads_kv, plan.head_dim, pair)
+    Ok(minicpm5_kv_plan(ctx, spec, context_tokens)?.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1108,8 +1118,9 @@ fn load_minicpm5_step(
         .collect();
     all_names.extend(["output_norm.weight".to_owned(), "output.weight".to_owned()]);
     let (keep_free, _) = embed_table_keep_free(&gguf, true);
-    let kv_per_cell =
-        minicpm5_kv_bytes_per_cell_for(&ctx, spec, requested.unwrap_or(spec.context as usize))?;
+    let target_kv = requested.unwrap_or_else(|| (spec.context as usize).min(32_768));
+    let (kv_per_cell, plan_spec) =
+        minicpm5_kv_plan(&ctx, spec, requested.unwrap_or(spec.context as usize))?;
     let (loaded, mut expert_store) = if spec.leading_dense < spec.layers && evict_cfg.enabled {
         let moe_dims = crate::family::step::moe::Dims {
             hidden: spec.hidden as usize,
@@ -1133,13 +1144,16 @@ fn load_minicpm5_step(
     } else {
         let dense = dense_tensors(&model_layers, Some("output.weight"));
         let fuses = gate_fuses(&model_layers, spec.head_dim as usize);
-        let target_kv = requested.unwrap_or_else(|| (spec.context as usize).min(32_768));
-        let reserve_bytes = crate::family::step::expert_store::kv_device_reserve(
-            MINICPM5_FAMILY,
-            keep_free,
-            kv_per_cell,
-            u64::try_from(target_kv).unwrap_or(u64::MAX),
-        )?;
+        let reserve_bytes =
+            crate::family::step::dormant_exec::dormant_startup_gpu_reserve_bytes(
+                &plan_spec,
+                keep_free,
+                kv_per_cell,
+                target_kv,
+                sessions_target,
+                false,
+                piece,
+            )?;
         let (loaded, _plan) = crate::family::step::expert_store::load_planned_native_dense(
             MINICPM5_FAMILY,
             &ctx,
