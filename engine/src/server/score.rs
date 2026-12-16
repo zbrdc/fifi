@@ -14,14 +14,16 @@ use super::auth::TenantId;
 use super::chat::{read_body, refusal};
 use super::error::ServerError;
 use super::messages::bad;
+use super::reqlog::{RequestLog, default_clock};
 use super::score_wire::{ScoreInput, parse_score, score_reply};
 use super::state::AppState;
-use super::tokenize::{blocking, entry_of, log_served};
+use super::tokenize::{blocking, entry_of};
 use super::validate::json_object;
+use super::wire::{FinishReason, Usage};
 use crate::EngError;
 use crate::family::executor::GenerationState;
 use crate::family::scoring::{ScoreOutput, ScoreRequest};
-use crate::sched::job::{Job, JobEvent};
+use crate::sched::job::{Job, JobEvent, JobUsage};
 use crate::tokenizer::IncrementalDecoder;
 use axum::Extension;
 use axum::Json;
@@ -103,12 +105,43 @@ async fn reply(state: &AppState, tenant: &TenantId, body: Body) -> Result<Respon
         top_n,
         include_prompt_logprobs,
     };
+    let total_tokens = u32::try_from(prompt_tokens + scored_tokens).unwrap_or(u32::MAX);
+    let mut log = RequestLog::new(
+        state.request_log(),
+        default_clock(),
+        &entry.model,
+        false,
+        total_tokens,
+        "POST",
+        "/v1/score",
+    );
+    log.set_id(&state.next_completion_id());
+    log.set_engine(&entry.id);
+    log.set_ring(state.recent_ring());
+    log.set_active(state.active_board());
+    log.set_kv_transform(entry.handle.kv_transform());
+    log.set_prefix_boundary();
+    if state.nvml_telemetry().is_some() {
+        log.set_serving_counters(
+            state.serving_counters(),
+            Some(entry.handle.slo_inspect().config),
+        );
+    }
     let (job, mut handle, received) = Job::new_score(full, generation, request)?;
     let job = job.with_tenant_scope(state.resolve_tenant_scope(tenant));
     if let Err(error) = entry.handle.try_submit(job) {
-        return Err(refusal(error));
+        let err = refusal(error);
+        log.fail(&err, 0);
+        return Err(err);
     }
-    let mut output = await_score(&mut handle, received).await?;
+    log.admit();
+    let (mut output, finished) = match await_score(&mut handle, received, &mut log).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            log.fail(&err, 0);
+            return Err(err);
+        }
+    };
     // The executor scores without the tokenizer, so its records carry no byte lengths. Attach
     // the UTF-8 bytes each continuation token emits, in sequence: a token that completes a
     // multi-byte character carries the whole character. `bits` and `bpb` are recomputed from
@@ -130,21 +163,48 @@ async fn reply(state: &AppState, tenant: &TenantId, body: Body) -> Result<Respon
                 .map(|&id| decoder.push(id).map(|text| text.len()))
                 .collect::<Result<Vec<usize>, EngError>>()
         })
-        .await?
+        .await
     };
-    output.attach_token_bytes(byte_lengths)?;
-    log_served(state, &entry, prompt_tokens + scored_tokens, "/v1/score");
+    let reused_tokens = u32::try_from(output.reused_tokens)
+        .unwrap_or(u32::MAX)
+        .max(finished.reused_tokens);
+    let byte_lengths = match byte_lengths {
+        Ok(lengths) => lengths,
+        Err(err) => {
+            log.fail(&err, reused_tokens);
+            return Err(err);
+        }
+    };
+    if let Err(err) = output.attach_token_bytes(byte_lengths) {
+        let err = ServerError::from(err);
+        log.fail(&err, reused_tokens);
+        return Err(err);
+    }
+    log.set_dormant(finished.dormant.map(|d| *d));
+    log.set_session_park(finished.session_park.map(|s| *s));
+    let usage = Usage::new(total_tokens, 0, reused_tokens);
+    let prefix = output.prefix.as_ref().or(finished.prefix.as_ref());
+    log.done(
+        FinishReason::Stop,
+        &usage,
+        prefix,
+        finished.prefill_bank.as_deref(),
+        finished.prefill_pieces,
+        finished.first_token_margin,
+    );
     Ok(Json(score_reply(&entry.model, output)).into_response())
 }
 
 async fn await_score(
     handle: &mut crate::sched::job::JobHandle,
     received: tokio::sync::oneshot::Receiver<Result<ScoreOutput, EngError>>,
-) -> Result<ScoreOutput, ServerError> {
-    loop {
+    log: &mut RequestLog,
+) -> Result<(ScoreOutput, JobUsage), ServerError> {
+    let finished = loop {
         match handle.events.recv().await {
-            Some(JobEvent::Started | JobEvent::Batch(_)) => {}
-            Some(JobEvent::Finished(_)) => break,
+            Some(JobEvent::Started) => log.started(),
+            Some(JobEvent::Batch(_)) => {}
+            Some(JobEvent::Finished(usage)) => break usage,
             Some(JobEvent::Error(error)) => return Err(error.into()),
             Some(JobEvent::Overloaded {
                 message,
@@ -162,8 +222,8 @@ async fn await_score(
                 }));
             }
         }
-    }
-    received
+    };
+    let output = received
         .await
         .map_err(|_| {
             ServerError::Eng(EngError::Backend {
@@ -171,7 +231,8 @@ async fn await_score(
                 message: "the engine finished the scoring job without a score".into(),
             })
         })?
-        .map_err(ServerError::from)
+        .map_err(ServerError::from)?;
+    Ok((output, finished))
 }
 
 #[cfg(test)]
@@ -491,5 +552,134 @@ mod tests {
                 .contains("raw model probabilities"),
             "{body}"
         );
+    }
+
+    #[derive(Default)]
+    struct ReusingRouteStep {
+        fed: Vec<u32>,
+    }
+
+    impl TokenStepper for ReusingRouteStep {
+        const OPERATION: &'static str = "test_route_score_reuse";
+
+        fn feed(&mut self, token: u32) -> Result<(), EngError> {
+            self.fed.push(token);
+            Ok(())
+        }
+
+        fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
+            self.fed.push(token);
+            Ok(vec![1.0; 300])
+        }
+
+        fn fed(&self) -> usize {
+            self.fed.len()
+        }
+
+        fn reset(&mut self) -> Result<(), EngError> {
+            self.fed.clear();
+            Ok(())
+        }
+
+        fn kept_bytes(&self) -> Option<u64> {
+            Some((self.fed.len() * 4) as u64)
+        }
+
+        fn keep(&mut self) -> Result<crate::family::session::Kept, EngError> {
+            let bytes: Vec<u8> = self.fed.iter().flat_map(|t| t.to_le_bytes()).collect();
+            Ok(crate::family::session::Kept {
+                rows: self.fed.len(),
+                parts: vec![bytes],
+            })
+        }
+
+        fn put_back(&mut self, kept: &crate::family::session::Kept) -> Result<(), EngError> {
+            self.fed = kept.parts[0]
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn score_request_log_reports_reused_tokens_and_prefix_telemetry() {
+        use crate::family::session::StoreLimits;
+        let engine = spawn_engine(512, move |_| {
+            let exec = SerialDecode::new(ReusingRouteStep::default(), vec![], 300, 4_096)
+                .with_reuse_limits(
+                    1,
+                    None,
+                    |_| Ok(()),
+                    StoreLimits {
+                        roots: 1,
+                        entries: 2,
+                    },
+                );
+            Ok((exec, DecodeSession::default()))
+        })
+        .expect("spawn reusing scoring engine");
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        let capture = LogCapture::default();
+        let mut entry = testkit::entry("e1", "model-a", &engine, 4_096);
+        entry.prefix_reuse = true;
+        let state = Arc::new(
+            AppState::new(testkit::API_KEY, vec![entry]).with_request_log(capture.clone()),
+        );
+        let app = router(Arc::clone(&state));
+        let req = json!({
+            "model": "model-a",
+            "prompt": "abcde",
+            "continuation": "fg"
+        });
+        let (s1, b1) = post(&app, &req).await;
+        assert_eq!(s1, StatusCode::OK, "{b1}");
+        let (s2, b2) = post(&app, &req).await;
+        assert_eq!(s2, StatusCode::OK, "{b2}");
+
+        let raw = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<Value> = raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0]["endpoint"], "/v1/score");
+        assert_eq!(lines[0]["engine"], "e1");
+        assert_eq!(lines[0]["outcome"], "ok");
+        assert_eq!(lines[0]["status"], 200);
+        assert_eq!(lines[0]["finish_reason"], "stop");
+        assert_eq!(lines[0]["prompt_tokens"], 7);
+        assert_eq!(lines[0]["reused_tokens"], 0);
+        assert_eq!(lines[0]["prefix_hit"], "miss");
+
+        assert_eq!(lines[1]["endpoint"], "/v1/score");
+        assert_eq!(lines[1]["engine"], "e1");
+        assert_eq!(lines[1]["outcome"], "ok");
+        assert_eq!(lines[1]["status"], 200);
+        assert_eq!(lines[1]["finish_reason"], "stop");
+        assert_eq!(lines[1]["prompt_tokens"], 7);
+        assert_eq!(lines[1]["reused_tokens"], 4);
+        assert_eq!(lines[1]["prefix_hit"], "hit");
+        assert_eq!(lines[1]["prefix_source"], "ram");
+
+        let ring = state.recent_ring().rows_newest_first();
+        assert_eq!(ring.len(), 2, "{ring:?}");
+        assert_eq!(ring[0]["reused_tokens"], 4);
+        assert_eq!(ring[1]["reused_tokens"], 0);
     }
 }
