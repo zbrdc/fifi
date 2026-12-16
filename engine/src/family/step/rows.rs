@@ -2772,10 +2772,9 @@ impl Device for Cuda {
                             .map(|()| false);
                     }
                     if let Some((exec, p0)) = q8_cfg.dormant {
-                        if !has_gate || sinks.is_some() || cache.ring > 0 || cache.window.is_some()
-                        {
+                        if sinks.is_some() || cache.ring > 0 || cache.window.is_some() {
                             return Err(EngError::BadRequest(format!(
-                                "{}: dormant Q8 attention requires rotary gated linear caches without sinks",
+                                "{}: dormant Q8 attention requires rotary linear caches without sinks",
                                 io.family
                             )));
                         }
@@ -2794,6 +2793,7 @@ impl Device for Cuda {
                                 ld,
                                 n,
                                 p0,
+                                has_gate,
                                 proj,
                                 norms,
                                 Some(inv_freq),
