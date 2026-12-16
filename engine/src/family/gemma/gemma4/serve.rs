@@ -105,12 +105,12 @@ mod tests {
 
 #[cfg(feature = "native-cuda")]
 mod device {
-    use std::path::Path;
+    use std::{path::Path, sync::Arc};
 
     use super::super::config::MaxSeqs;
     use super::super::kv_tier::{self, BoltFamily, TIER_LABEL};
     use super::super::resident::bolt::{self, Bolt, BoltSeq, BoltSnapshot, VOCAB};
-    use crate::family::mem::hybrid_kv;
+    use crate::family::mem::{hybrid_kv, resource_ledger::ResourceLedger};
     use crate::family::spec::NEMOTRON_BOLT_E4B;
     use crate::{
         EngError,
@@ -120,11 +120,11 @@ mod device {
                 session_cells_or_queue,
             },
             engine_announce::{Announcement, announce_failure, await_announced},
-            executor::{ExecutorOps, GenerationState},
+            executor::{ExecutorOps, GenerationState, SessionCapacityBounds},
             host_store::{HostStorePlan, largest_entry_bytes},
             kv_disk::{
                 self as kv_cache, AsyncDiskOwner, DiskOwner, DiskParts, HostStoreDisk,
-                KvCacheSettings, PumpPhase,
+                KvCacheSettings, PumpPhase, SharedDiskBudget,
             },
             qwen::flash_next::factory::StartedEngine,
             seq_plan::{SeqInputs, plan_seqs},
@@ -644,16 +644,16 @@ mod device {
             self.model.coalesce_qualified_default()
         }
 
-        fn resource_ledger_arc(
-            &self,
-        ) -> Option<std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
+        fn shared_disk_budget(&mut self) -> Option<Arc<SharedDiskBudget>> {
+            self.disk.as_mut().map(HostStoreDisk::ensure_shared_budget)
+        }
+
+        fn resource_ledger_arc(&self) -> Option<Arc<ResourceLedger>> {
             Some(self.model.resource_ledger())
         }
 
-        fn session_capacity_bounds(
-            &self,
-        ) -> Option<crate::family::executor::SessionCapacityBounds> {
-            Some(crate::family::executor::SessionCapacityBounds {
+        fn session_capacity_bounds(&self) -> Option<SessionCapacityBounds> {
+            Some(SessionCapacityBounds {
                 total_cells: self.model.pool().total(),
                 max_session_cells: self.model.cells(),
             })
@@ -985,6 +985,7 @@ mod device {
                 eprintln!("gemma4 bolt: {}", store.describe());
                 let disk = tier_plan.as_ref().and_then(|(resolved, origin)| {
                     HostStoreDisk::open(TIER_LABEL, resolved, origin, &load, store.entries.max(1))
+                        .map(|d| d.with_resource_ledger(&model.resource_ledger()))
                 });
                 let model_pool = model.pool().total();
                 let mut serve = BoltServe {

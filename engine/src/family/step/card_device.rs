@@ -1214,7 +1214,17 @@ pub(crate) fn start_minicpm5(
             let funded = step
                 .funded_sessions()
                 .unwrap_or(crate::family::seq_plan::GLOBAL_SESSION_TARGET);
-            let (park, _shared_disk) = step.open_session_park(None)?;
+            let planned_kv = if prefix_reuse {
+                crate::family::kv_disk::plan_tier_explicit(
+                    kv_cache.as_ref(),
+                    MINICPM5_FAMILY,
+                    "step.minicpm5",
+                )?
+            } else {
+                None
+            };
+            let (park, shared_disk) =
+                step.open_session_park(planned_kv.as_ref().map(|(r, _)| r))?;
             let session_reserve = step.pooled_session_reserve(funded)?;
             let card = CardDevice::new_for_shape(
                 step,
@@ -1224,20 +1234,27 @@ pub(crate) fn start_minicpm5(
                 session_reserve,
             )?;
             let shape = card.snapshot_shape();
-            let disk = crate::family::step::state_disk::open_gguf_host_store_disk(
-                MINICPM5_FAMILY,
-                MINICPM5_FAMILY,
-                "step.minicpm5",
-                kv_cache.as_ref(),
-                prefix_reuse,
-                &path,
-                gguf.header(),
-                &text_identity,
-                &shape,
-                &pos_enc,
-                numeric_path,
-                4,
-            )?;
+            let mut disk = if let Some((ref resolved, origin)) = planned_kv {
+                let effective_resolved = shared_disk.as_ref().map_or(resolved, |(adj, _)| adj);
+                crate::family::step::state_disk::open_gguf_host_store_disk_resolved(
+                    MINICPM5_FAMILY,
+                    "step.minicpm5",
+                    effective_resolved,
+                    origin,
+                    &path,
+                    gguf.header(),
+                    &text_identity,
+                    &shape,
+                    &pos_enc,
+                    numeric_path,
+                    4,
+                )?
+            } else {
+                None
+            };
+            if let (Some(disk_tier), Some((_, budget))) = (disk.as_mut(), shared_disk) {
+                disk_tier.attach_shared_budget(budget);
+            }
             let prefix_limits = if prefix_reuse {
                 KEPT_LIMITS
             } else {

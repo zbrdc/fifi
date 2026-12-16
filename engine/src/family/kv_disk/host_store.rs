@@ -958,6 +958,40 @@ impl HostStoreDisk {
         self.sync_shared_budget();
     }
 
+    /// Returns the attached [`SharedDiskBudget`], initializing a `KvDisk`-scoped budget when none
+    /// was attached yet so non-Honeycomb paths share the exact same `ResourceLedger` NVMe sync.
+    pub(crate) fn ensure_shared_budget(&mut self) -> Arc<super::SharedDiskBudget> {
+        if let Some(budget) = self.shared_budget.as_ref() {
+            return Arc::clone(budget);
+        }
+        let budget =
+            super::SharedDiskBudget::partition(self.tier.cache.quota_bytes(), Some(0), true);
+        self.attach_shared_budget(Arc::clone(&budget));
+        budget
+    }
+
+    /// Binds `ledger` onto this disk store's [`SharedDiskBudget`] (creating a `KvDisk`-scoped
+    /// shared budget when no Honeycomb budget is attached).
+    pub(crate) fn attach_resource_ledger(
+        &mut self,
+        ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    ) {
+        self.ensure_shared_budget().attach_resource_ledger(ledger);
+    }
+
+    /// Builder form of [`Self::attach_resource_ledger`].
+    #[allow(
+        dead_code,
+        reason = "used by direct HostStoreDisk starters across engines"
+    )]
+    pub(crate) fn with_resource_ledger(
+        mut self,
+        ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    ) -> Self {
+        self.attach_resource_ledger(ledger);
+        self
+    }
+
     pub(crate) fn sync_shared_budget(&self) {
         if self.shared_budget.is_some() {
             self.tier.cache.sync_shared_budget();

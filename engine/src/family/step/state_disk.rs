@@ -1565,6 +1565,22 @@ impl StepDiskTier {
         self.disk.attach_shared_budget(budget);
     }
 
+    /// Ensures a shared physical storage budget is attached and binds `ledger` for automatic
+    /// `LocalNvme` accounting across all engine families.
+    pub(crate) fn ensure_shared_budget(
+        &mut self,
+    ) -> std::sync::Arc<crate::family::kv_disk::SharedDiskBudget> {
+        self.disk.ensure_shared_budget()
+    }
+
+    /// Attaches `ledger` to the underlying disk store's [`SharedDiskBudget`].
+    pub(crate) fn attach_resource_ledger(
+        &mut self,
+        ledger: &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    ) {
+        self.disk.attach_resource_ledger(ledger);
+    }
+
     /// Whether any background disk write is still queued or running.
     pub(crate) fn pending(&self) -> bool {
         self.disk.pending()
@@ -1740,6 +1756,42 @@ pub(crate) fn open_host_store_disk_resolved(
     let contract = family_contract(adapter, backend_tag, shape, position_encoding, "chat");
     let load = load_identity(&identity, shape, contract, numeric_path);
     HostStoreDisk::open(label, resolved, origin, &load, slots.max(1))
+}
+
+/// Resolves the GGUF checkpoint identity digest once and opens [`HostStoreDisk`] against an
+/// already-resolved [`crate::family::kv_disk::Resolved`] tier directory and quota.
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_gguf_host_store_disk_resolved(
+    label: &'static str,
+    adapter: &'static str,
+    resolved: &crate::family::kv_disk::Resolved,
+    origin: &str,
+    gguf_path: &std::path::Path,
+    header: &crate::weights::GgufHeader,
+    text_identity: &crate::tokenizer::TokenizerIdentity,
+    shape: &SnapshotShape,
+    position_encoding: &PositionEncoding,
+    numeric_path: String,
+    slots: usize,
+) -> Result<Option<HostStoreDisk>, EngError> {
+    let weights_hex = crate::weights::sha256_hex(
+        &crate::weights::gguf_identity_digest(header, gguf_path, None)
+            .map_err(|error| EngError::Checkpoint(format!("{label} prefix identity: {error}")))?,
+    );
+    Ok(open_host_store_disk_resolved(
+        label,
+        adapter,
+        "cuda.single-card",
+        resolved,
+        origin,
+        weights_hex,
+        text_identity,
+        shape,
+        position_encoding,
+        numeric_path,
+        slots,
+    ))
 }
 
 /// Plans and opens an opt-in [`HostStoreDisk`] for any GGUF-backed CUDA family using the shared

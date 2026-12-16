@@ -1042,7 +1042,19 @@ pub(crate) fn honeycomb_nvme_direct_io_pressured(
 ///
 /// Keeps `promotion_qualified: false` (default-off) pending shared concurrent-prefix host
 /// deduplication and forced cgroup host-memory-pressure qualification.
-pub(crate) fn resolve_honeycomb_direct_io_decision(
+fn current_device_is_integrated() -> bool {
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    {
+        crate::kernels::cuda::device_is_integrated().unwrap_or(true)
+    }
+    #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+    {
+        true
+    }
+}
+
+pub(crate) fn resolve_honeycomb_direct_io_decision_from_override(
+    override_state: DirectIoEnvOverride,
     host_budget_bytes: Option<u64>,
     nvme_dir_present: bool,
     nvme_max_bytes: Option<u64>,
@@ -1057,14 +1069,13 @@ pub(crate) fn resolve_honeycomb_direct_io_decision(
         host_pressure_or_nvme_spill: pressured,
         promotion_qualified: false,
     };
-    let override_state = direct_io_env_override_from_env()?;
     let req = match override_state {
-        DirectIoEnvOverride::Enable => DirectIoRequest::OptIn,
-        DirectIoEnvOverride::Disable => DirectIoRequest::ForceBuffered,
-        DirectIoEnvOverride::UnsetOrAuto => resolve_direct_io_request_with_policy(None, policy)?,
+        DirectIoEnvOverride::ForceDirect => DirectIoRequest::OptIn,
+        DirectIoEnvOverride::ForceBuffered => DirectIoRequest::ForceBuffered,
+        DirectIoEnvOverride::Auto => resolve_direct_io_request_with_policy(None, policy)?,
     };
     let default_req = resolve_direct_io_request_with_policy(None, policy)?;
-    let explicit_env = override_state != DirectIoEnvOverride::UnsetOrAuto;
+    let explicit_env = override_state != DirectIoEnvOverride::Auto;
     let host_mib = host_budget_bytes
         .map(|b| b / (1024 * 1024))
         .map_or_else(|| "unknown".to_owned(), |m| format!("{m} MiB"));
@@ -1113,6 +1124,27 @@ pub(crate) fn resolve_honeycomb_direct_io_decision(
         tuning_ms: None,
     };
     Ok((req, decision))
+}
+
+/// Resolves `FIFI_HONEYCOMB_NVME_DIRECT_IO` via [`HoneycombDirectIoPolicyInput`] using live
+/// `HostFacts`/`HostLedger` headroom against NVMe spill capacity, returning the effective
+/// [`DirectIoRequest`] and its [`crate::family::plan_decision::PlanDecision`].
+///
+/// Keeps `promotion_qualified: false` (default-off) pending shared concurrent-prefix host
+/// deduplication and forced cgroup host-memory-pressure qualification.
+pub(crate) fn resolve_honeycomb_direct_io_decision(
+    host_budget_bytes: Option<u64>,
+    nvme_dir_present: bool,
+    nvme_max_bytes: Option<u64>,
+    is_integrated: bool,
+) -> Result<(DirectIoRequest, crate::family::plan_decision::PlanDecision), EngError> {
+    resolve_honeycomb_direct_io_decision_from_override(
+        direct_io_env_override_from_env()?,
+        host_budget_bytes,
+        nvme_dir_present,
+        nvme_max_bytes,
+        is_integrated,
+    )
 }
 
 /// Default `FIFI_HONEYCOMB_SESSION_PARK` mode when unset.
@@ -2097,7 +2129,8 @@ pub(crate) struct SessionParkTelemetry {
     shared_disk_autowire_failures: AtomicU64,
     cell_pool: OnceLock<Arc<crate::family::cell_pool::CellPool>>,
     shared_disk_budget: OnceLock<Arc<crate::family::kv_disk::SharedDiskBudget>>,
-    resource_ledger: OnceLock<Arc<crate::family::mem::resource_ledger::ResourceLedger>>,
+    standalone_ledger_source_id: AtomicU64,
+    resource_ledger: Mutex<Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>>>,
     nvme_slab_fallback: Mutex<Option<SlabPhysicalAccounting>>,
     policy: Mutex<SessionParkPolicy>,
     save_hint: Mutex<SaveHint>,
@@ -2455,27 +2488,59 @@ impl SessionParkTelemetry {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn shared_disk_budget(
         &self,
     ) -> Option<Arc<crate::family::kv_disk::SharedDiskBudget>> {
         self.shared_disk_budget.get().map(Arc::clone)
     }
 
+    fn get_or_init_standalone_source_id(&self) -> u64 {
+        crate::family::mem::resource_ledger::ResourceLedger::get_or_init_local_nvme_source_id(
+            &self.standalone_ledger_source_id,
+        )
+    }
+
     pub(crate) fn attach_shared_disk_budget(
         &self,
         budget: Arc<crate::family::kv_disk::SharedDiskBudget>,
     ) {
-        let _ = self.shared_disk_budget.set(budget);
-        self.sync_resource_ledger();
+        let _ = self.shared_disk_budget.set(Arc::clone(&budget));
+        let active_budget = self.shared_disk_budget.get().unwrap_or(&budget);
+        let prev_standalone = self.standalone_ledger_source_id.swap(0, Ordering::AcqRel);
+        let ledger = self
+            .resource_ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(ledger) = ledger {
+            if prev_standalone != 0 {
+                ledger.clear_local_nvme_budget_for(prev_standalone);
+            }
+            active_budget.attach_resource_ledger(&ledger);
+        } else {
+            self.sync_resource_ledger();
+        }
     }
 
     pub(crate) fn attach_resource_ledger(
         &self,
         ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
     ) {
-        let _ = self.resource_ledger.set(ledger);
-        self.sync_resource_ledger();
+        let prev = self
+            .resource_ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(Arc::clone(&ledger));
+        crate::family::mem::resource_ledger::ResourceLedger::clear_local_nvme_source_on_rebind(
+            &self.standalone_ledger_source_id,
+            prev.as_ref(),
+            &ledger,
+        );
+        if let Some(budget) = self.shared_disk_budget.get() {
+            budget.attach_resource_ledger(&ledger);
+        } else {
+            self.sync_resource_ledger();
+        }
     }
 
     pub(crate) fn set_nvme_slab_fallback(&self, slab: Option<SlabPhysicalAccounting>) {
@@ -2486,7 +2551,16 @@ impl SessionParkTelemetry {
     }
 
     pub(crate) fn sync_resource_ledger(&self) {
-        let Some(ledger) = self.resource_ledger.get() else {
+        if let Some(budget) = self.shared_disk_budget.get() {
+            budget.sync_resource_ledger();
+            return;
+        }
+        let ledger = self
+            .resource_ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(ledger) = ledger else {
             return;
         };
         let written = self.nvme_written_bytes.load(Ordering::Relaxed);
@@ -2496,25 +2570,17 @@ impl SessionParkTelemetry {
             .nvme_slab_fallback
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(budget) = self.shared_disk_budget.get() {
-            let shared = budget.snapshot();
-            let input = match budget.aggregated_honeycomb_slab_accounting().or(fallback_slab) {
-                Some(ref slab) => {
-                    crate::family::mem::resource_ledger::LocalNvmeBudgetInput::from_shared_disk_and_slab(
-                        &shared,
-                        slab,
-                    )
-                }
-                None => {
-                    crate::family::mem::resource_ledger::LocalNvmeBudgetInput::from_shared_disk_snapshot(
-                        &shared,
-                        physical_bytes,
-                    )
-                }
-            };
-            ledger.record_local_nvme_budget(input);
-        } else if let Some(slab) = fallback_slab {
-            ledger.record_local_nvme_budget(
+        if fallback_slab.is_none() && physical_bytes == 0 {
+            let prev_standalone = self.standalone_ledger_source_id.swap(0, Ordering::AcqRel);
+            if prev_standalone != 0 {
+                ledger.clear_local_nvme_budget_for(prev_standalone);
+            }
+            return;
+        }
+        let source_id = self.get_or_init_standalone_source_id();
+        if let Some(slab) = fallback_slab {
+            ledger.record_local_nvme_budget_for(
+                source_id,
                 crate::family::mem::resource_ledger::LocalNvmeBudgetInput {
                     honeycomb_physical_bytes: Some(
                         slab.physical_allocated_bytes.max(physical_bytes),
@@ -2528,7 +2594,8 @@ impl SessionParkTelemetry {
                 },
             );
         } else {
-            ledger.record_local_nvme_budget(
+            ledger.record_local_nvme_budget_for(
+                source_id,
                 crate::family::mem::resource_ledger::LocalNvmeBudgetInput {
                     honeycomb_physical_bytes: Some(physical_bytes),
                     honeycomb_committed_bytes: physical_bytes,
@@ -2553,6 +2620,21 @@ impl SessionParkTelemetry {
             let snap = budget.snapshot();
             let used = snap.honeycomb_used_bytes;
             budget.set_honeycomb_state(used, evictions);
+        }
+    }
+}
+
+impl Drop for SessionParkTelemetry {
+    fn drop(&mut self) {
+        let id = self.standalone_ledger_source_id.load(Ordering::Acquire);
+        if id != 0
+            && let Some(ledger) = self
+                .resource_ledger
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+        {
+            ledger.clear_local_nvme_budget_for(id);
         }
     }
 }
@@ -7807,9 +7889,39 @@ pub(crate) fn open_shared_host_store_disk(
     Some(disk)
 }
 
+/// Binds a shared [`crate::family::mem::resource_ledger::ResourceLedger`] across an optional
+/// [`crate::family::kv_disk::HostStoreDisk`] and optional [`SessionParkStore`].
+pub(crate) fn rebind_disk_and_park_ledger(
+    disk: Option<&mut crate::family::kv_disk::HostStoreDisk>,
+    park: Option<&SessionParkStore>,
+    ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+) {
+    if let Some(disk) = disk {
+        disk.attach_resource_ledger(ledger);
+    }
+    if let Some(park) = park {
+        park.telemetry_arc()
+            .attach_resource_ledger(Arc::clone(ledger));
+    }
+}
+
+/// Resolves the active [`crate::family::kv_disk::SharedDiskBudget`] across an optional
+/// [`crate::family::kv_disk::HostStoreDisk`] and optional [`SessionParkStore`].
+pub(crate) fn shared_disk_and_park_budget(
+    disk: Option<&mut crate::family::kv_disk::HostStoreDisk>,
+    park: Option<&SessionParkStore>,
+) -> Option<Arc<crate::family::kv_disk::SharedDiskBudget>> {
+    disk.map(crate::family::kv_disk::HostStoreDisk::ensure_shared_budget)
+        .or_else(|| park.and_then(SessionParkStore::shared_disk_budget))
+}
+
 impl SessionParkStore {
     /// Attaches an authoritative [`SharedDiskBudget`] across both this store's NVMe spill tier
     /// and its Prometheus telemetry counters.
+    pub(crate) fn shared_disk_budget(&self) -> Option<Arc<SharedDiskBudget>> {
+        self.telemetry.shared_disk_budget()
+    }
+
     pub(crate) fn attach_shared_disk_budget(&mut self, budget: Arc<SharedDiskBudget>) {
         if let Some(nv) = self.nvme.as_mut() {
             nv.attach_shared_budget(Arc::clone(&budget));
@@ -7836,15 +7948,21 @@ impl SessionParkStore {
         if !self.config.any_armed() {
             return Ok(None);
         }
+        let prev_nvme_dir_none = self.config.nvme_dir.is_none();
         let nvme_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_DIR")?;
         let shared =
             self.config
                 .apply_kv_cache_nvme_default(nvme_raw.as_deref(), Some(kv_cache), true)?;
-        self.config.apply_env_direct_io_policy(
-            honeycomb_host_budget_bytes(),
-            crate::kernels::cuda::device_is_integrated().unwrap_or(true),
-            "honeycomb",
-        )?;
+        if prev_nvme_dir_none
+            && self.config.nvme_dir.is_some()
+            && self.config.nvme_direct_io == DirectIoRequest::DefaultOff
+        {
+            self.config.apply_env_direct_io_policy(
+                honeycomb_host_budget_bytes(),
+                current_device_is_integrated(),
+                "honeycomb",
+            )?;
+        }
         if let Some((_, ref budget)) = shared {
             if let Some(nvme) = self.nvme.as_mut() {
                 nvme.cap_max_bytes(budget.honeycomb_quota_bytes())?;
@@ -8712,7 +8830,7 @@ impl SessionParkStore {
         );
         let nvme_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_DIR")?;
         let shared = cfg.apply_kv_cache_nvme_default(nvme_raw.as_deref(), kv_cache, true)?;
-        cfg.apply_env_direct_io_policy(host_budget, admission.is_integrated, &spec.family)?;
+        cfg.apply_env_direct_io_policy(host_budget, admission.is_integrated, spec.family)?;
         let mut store = Self::from_loop_step_config(ctx, spec, q8_kv, cfg)?;
         if let Some((_, ref budget)) = shared {
             store.attach_shared_disk_budget(Arc::clone(budget));
@@ -8924,6 +9042,11 @@ impl SessionParkStore {
             return Ok(None);
         }
         apply_elastic_host_park_budget(&mut cfg, host_budget)?;
+        cfg.apply_env_direct_io_policy(
+            host_budget,
+            crate::kernels::cuda::device_is_integrated().unwrap_or(true),
+            "qwen36",
+        )?;
         Self::from_qwen36_config(ctx, layout, rotary_dim, theta, identity, cfg).map(Some)
     }
 
@@ -19714,8 +19837,8 @@ mod tests {
             Some(4 * 1024 * 1024 * 1024)
         ));
 
-        let _env_guard = env_lock();
-        let (req_spacious, d_dio_spacious) = resolve_honeycomb_direct_io_decision(
+        let (req_spacious, d_dio_spacious) = resolve_honeycomb_direct_io_decision_from_override(
+            DirectIoEnvOverride::Auto,
             Some(32 * 1024 * 1024 * 1024),
             true,
             Some(4 * 1024 * 1024 * 1024),
@@ -19726,6 +19849,18 @@ mod tests {
         assert_eq!(d_dio_spacious.name, "honeycomb.nvme_direct_io");
         assert!(d_dio_spacious.chosen.contains("pressured=false"));
         assert_eq!(d_dio_spacious.vram_bytes, Some(0));
+
+        let (req_opt_in, d_dio_opt_in) = resolve_honeycomb_direct_io_decision_from_override(
+            DirectIoEnvOverride::ForceDirect,
+            Some(3 * 1024 * 1024 * 1024),
+            true,
+            Some(4 * 1024 * 1024 * 1024),
+            false,
+        )
+        .expect("opt-in direct-io policy decision");
+        assert_eq!(req_opt_in, DirectIoRequest::OptIn);
+        assert_eq!(d_dio_opt_in.source, PlanSource::Env);
+        assert!(d_dio_opt_in.chosen.contains("pressured=true"));
     }
 
     #[test]

@@ -2264,8 +2264,8 @@ impl NvmeSpillFile {
             Ok(pair) => pair,
             Err(err) => {
                 drop(in_flight_guard);
-                drop(write_reservation);
                 self.sync_budget_slab();
+                drop(write_reservation);
                 return Err(err);
             }
         };
@@ -2273,25 +2273,23 @@ impl NvmeSpillFile {
         #[cfg(test)]
         if self.inject_write_failure {
             drop(in_flight_guard);
-            drop(write_reservation);
             self.release_slot_alloc(slot_idx, from_free);
             self.sync_budget_slab();
+            drop(write_reservation);
             return Err(EngError::Checkpoint(format!(
                 "dormant_stage: injected write failure for block {block_idx}"
             )));
         }
-        let write_res = {
-            let file = self.file.as_ref().ok_or_else(|| {
-                EngError::Checkpoint("dormant_stage: NVMe spill file closed".to_owned())
-            })?;
-            write_slot_bytes(
+        let write_res = match self.file.as_ref() {
+            None => Err(std::io::Error::other("NVMe spill file closed")),
+            Some(file) => write_slot_bytes(
                 file,
                 self.direct_file.as_ref(),
                 &mut self.io_buf,
                 &self.direct_io_report,
                 offset,
                 kv_rows,
-            )
+            ),
         };
         let write_amp = match write_res {
             Ok(amp) => amp,
@@ -2312,12 +2310,13 @@ impl NvmeSpillFile {
                         self.free_slots.push(slot_idx);
                         self.reconcile_shrink(0);
                     } else {
-                        drop(res);
                         self.release_slot_alloc(slot_idx, from_free);
                         self.sync_budget_slab();
+                        drop(res);
                     }
                 } else {
                     self.release_slot_alloc(slot_idx, from_free);
+                    self.sync_budget_slab();
                 }
                 return Err(EngError::Checkpoint(format!(
                     "dormant_stage: failed writing block {block_idx} to NVMe spill: {e}"
@@ -3025,7 +3024,28 @@ impl DormantRecallStage {
         storage: &HoneycombStorageConfig,
         entry_id: u64,
         #[cfg(unix)] shared_budget: Option<Arc<SharedDiskBudget>>,
+        #[cfg(not(unix))] shared_budget: (),
+    ) -> Result<Self, EngError> {
+        Self::from_storage_config_with_budget_logged(
+            ctx,
+            tracker,
+            layout,
+            storage,
+            entry_id,
+            shared_budget,
+            true,
+        )
+    }
+
+    pub(crate) fn from_storage_config_with_budget_logged(
+        ctx: &CudaContext,
+        tracker: DormantBlockTracker,
+        layout: BlockPlaneLayout,
+        storage: &HoneycombStorageConfig,
+        entry_id: u64,
+        #[cfg(unix)] shared_budget: Option<Arc<SharedDiskBudget>>,
         #[cfg(not(unix))] _shared_budget: (),
+        #[cfg_attr(not(unix), allow(unused_variables))] log_direct_io: bool,
     ) -> Result<Self, EngError> {
         storage.validate()?;
         if tracker.config().block_tokens != layout.block_tokens() {
@@ -3052,7 +3072,7 @@ impl DormantRecallStage {
                     storage.nvme_max_bytes,
                     crate::kernels::cuda::device_is_integrated_on(ctx.device()).unwrap_or(true),
                 )?;
-            if storage.nvme_dir.is_some() {
+            if log_direct_io && storage.nvme_dir.is_some() {
                 eprintln!(
                     "fifi dormant: {} = {} (source={:?})",
                     direct_io_decision.name, direct_io_decision.chosen, direct_io_decision.source
@@ -4750,6 +4770,11 @@ impl DormantRecallStage {
     #[cfg(unix)]
     pub(crate) fn nvme_spill(&self) -> Option<&NvmeSpillFile> {
         self.nvme_spill.as_ref()
+    }
+
+    #[cfg(all(unix, test))]
+    pub(crate) fn nvme_spill_mut(&mut self) -> Option<&mut NvmeSpillFile> {
+        self.nvme_spill.as_mut()
     }
 
     #[cfg(unix)]
@@ -9127,6 +9152,50 @@ mod cuda_tests {
             ),
             (0, 0, 0)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nvme_spill_closed_file_releases_slot_and_in_flight_reservation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spill_root = dir.path().join("spill");
+        let ledger = Arc::new(
+            crate::family::mem::resource_ledger::ResourceLedger::discrete(8 << 30, 16 << 30),
+        );
+        let budget = SharedDiskBudget::shared_for_test(64 << 20);
+        budget.attach_resource_ledger(&ledger);
+        let mut spill = NvmeSpillFile::open_with_budget(
+            &spill_root,
+            9,
+            4096,
+            None,
+            Some(Arc::clone(&budget)),
+            DirectIoRequest::DefaultOff,
+        )
+        .expect("open spill");
+        spill.file = None;
+        let payload = vec![0xA5u8; 4096];
+        let err = spill
+            .write_block(0, [1u8; 32], 128, &payload, &[2u8; 32])
+            .expect_err("closed file must return error without leaking reservation");
+        assert!(format!("{err:?}").contains("closed"), "{err:?}");
+        assert_eq!(spill.high_water_slots, 0);
+        assert!(spill.free_slots.is_empty());
+        assert_eq!(
+            spill
+                .in_flight_reservation_bytes
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+        let snap = budget.snapshot();
+        assert_eq!(snap.honeycomb_in_flight_bytes, 0);
+        assert_eq!(snap.honeycomb_used_bytes, 0);
+        let hc = ledger.snapshot().category(
+            crate::family::mem::resource_ledger::PhysicalMemoryDomain::LocalNvme,
+            crate::family::mem::resource_ledger::ResourceCategory::SessionState,
+        );
+        assert_eq!(hc.outstanding_credits, 0);
+        assert_eq!(hc.backed_bytes, 0);
     }
 
     #[cfg(feature = "native-cuda")]

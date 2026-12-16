@@ -354,6 +354,36 @@ impl ResourceMetrics {
         self.occupied_bytes.saturating_sub(self.padding_bytes)
     }
 
+    #[inline]
+    const fn saturating_add_metrics(&self, rhs: &Self) -> Self {
+        Self {
+            logical_bytes: self.logical_bytes.saturating_add(rhs.logical_bytes),
+            backed_bytes: self.backed_bytes.saturating_add(rhs.backed_bytes),
+            occupied_bytes: self.occupied_bytes.saturating_add(rhs.occupied_bytes),
+            live_bytes: self.live_bytes.saturating_add(rhs.live_bytes),
+            peak_live_bytes: self.peak_live_bytes.saturating_add(rhs.peak_live_bytes),
+            outstanding_credits: self
+                .outstanding_credits
+                .saturating_add(rhs.outstanding_credits),
+            shared_bytes: self.shared_bytes.saturating_add(rhs.shared_bytes),
+            reclaimable_bytes: self.reclaimable_bytes.saturating_add(rhs.reclaimable_bytes),
+            static_reserve_bytes: self
+                .static_reserve_bytes
+                .saturating_add(rhs.static_reserve_bytes),
+            transient_peak_bytes: self
+                .transient_peak_bytes
+                .saturating_add(rhs.transient_peak_bytes),
+            external_usage_bytes: self
+                .external_usage_bytes
+                .saturating_add(rhs.external_usage_bytes),
+            pinned_bytes: self.pinned_bytes.saturating_add(rhs.pinned_bytes),
+            reserved_va_bytes: self.reserved_va_bytes.saturating_add(rhs.reserved_va_bytes),
+            quarantined_bytes: self.quarantined_bytes.saturating_add(rhs.quarantined_bytes),
+            sidecar_bytes: self.sidecar_bytes.saturating_add(rhs.sidecar_bytes),
+            padding_bytes: self.padding_bytes.saturating_add(rhs.padding_bytes),
+        }
+    }
+
     /// Worst-case physical footprint during an active transition (`committed_physical + transient_peak`).
     #[inline]
     pub(crate) const fn transition_envelope_bytes(&self) -> u64 {
@@ -956,12 +986,21 @@ impl std::fmt::Display for ResourceReserveError {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct LocalNvmeSourceEntry {
+    total_quota_bytes: u64,
+    kv: ResourceMetrics,
+    hc: ResourceMetrics,
+    overhead_bytes: u64,
+}
+
 #[derive(Default, Debug)]
 struct ReservationBook {
     next_owner_id: u64,
     next_vmm_id: u64,
     next_grant_id: u64,
     local_nvme_capacity_bytes: Option<u64>,
+    local_nvme_sources: BTreeMap<u64, LocalNvmeSourceEntry>,
     owners: BTreeMap<ResourceOwnerId, OwnerLedgerSnapshot>,
     vmm_credits: BTreeMap<u64, VmmCreditEntry>,
     vmm_physical_handles: BTreeMap<u64, VmmPhysicalEntry>,
@@ -1918,6 +1957,7 @@ impl ResourceLedger {
                 next_vmm_id: 1,
                 next_grant_id: 1,
                 local_nvme_capacity_bytes: None,
+                local_nvme_sources: BTreeMap::new(),
                 owners: BTreeMap::new(),
                 vmm_credits: BTreeMap::new(),
                 vmm_physical_handles: BTreeMap::new(),
@@ -6379,11 +6419,44 @@ impl ResourceLedger {
         self.record_host_ledger_promises_locked(&book, others_promised_bytes);
     }
 
-    /// Records local NVMe tier accounting (`SharedDiskBudget` + Honeycomb NVMe spill) inside
-    /// [`PhysicalMemoryDomain::LocalNvme`] without conflating local disk quotas with host RAM or
-    /// device VRAM physical capacity.
-    pub(crate) fn record_local_nvme_budget(&self, input: LocalNvmeBudgetInput) {
-        let dom = PhysicalMemoryDomain::LocalNvme;
+    /// Allocates a globally unique non-zero source ID for independent [`LocalNvmeBudgetInput`]
+    /// publishers sharing a [`ResourceLedger`]. Source ID `0` is reserved for direct calls.
+    pub(crate) fn next_local_nvme_source_id() -> u64 {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Lazily initializes and returns the non-zero `source_id` stored in `slot`.
+    pub(crate) fn get_or_init_local_nvme_source_id(slot: &AtomicU64) -> u64 {
+        let cur = slot.load(Ordering::Acquire);
+        if cur != 0 {
+            return cur;
+        }
+        let next = Self::next_local_nvme_source_id();
+        match slot.compare_exchange(0, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => next,
+            Err(existing) => existing,
+        }
+    }
+
+    /// Clears any standalone `source_id` published to `prev_ledger` when rebinding onto a different
+    /// [`ResourceLedger`] instance.
+    pub(crate) fn clear_local_nvme_source_on_rebind(
+        slot: &AtomicU64,
+        prev_ledger: Option<&Arc<Self>>,
+        new_ledger: &Arc<Self>,
+    ) {
+        if let Some(prev) = prev_ledger
+            && !Arc::ptr_eq(prev, new_ledger)
+        {
+            let prev_id = slot.swap(0, Ordering::AcqRel);
+            if prev_id != 0 {
+                prev.clear_local_nvme_budget_for(prev_id);
+            }
+        }
+    }
+
+    fn eval_local_nvme_source(input: &LocalNvmeBudgetInput) -> LocalNvmeSourceEntry {
         let kv_reclaim = input
             .kv_disk_reclaimable_bytes
             .unwrap_or(if input.kv_disk_active_readers == 0 {
@@ -6421,51 +6494,87 @@ impl ResourceLedger {
         let partitioned = input
             .kv_disk_quota_bytes
             .saturating_add(input.honeycomb_quota_bytes);
+        LocalNvmeSourceEntry {
+            total_quota_bytes: input.total_quota_bytes,
+            kv: ResourceMetrics {
+                logical_bytes: input.kv_disk_quota_bytes,
+                backed_bytes: input.kv_disk_used_bytes,
+                occupied_bytes: input.kv_disk_committed_bytes.max(input.kv_disk_used_bytes),
+                live_bytes: kv_live,
+                peak_live_bytes: input.kv_disk_used_bytes,
+                outstanding_credits: input.kv_disk_in_flight_bytes,
+                reclaimable_bytes: kv_reclaim,
+                padding_bytes: input.kv_disk_padding_bytes,
+                ..ResourceMetrics::default()
+            },
+            hc: ResourceMetrics {
+                logical_bytes: input.honeycomb_quota_bytes,
+                backed_bytes: hc_phys,
+                occupied_bytes: input
+                    .honeycomb_committed_bytes
+                    .max(input.honeycomb_used_bytes),
+                live_bytes: hc_live,
+                peak_live_bytes: hc_phys,
+                outstanding_credits: input.honeycomb_in_flight_bytes,
+                reclaimable_bytes: hc_unpinned_used.saturating_add(hc_reclaimable_holes),
+                padding_bytes: input.honeycomb_padding_bytes,
+                ..ResourceMetrics::default()
+            },
+            overhead_bytes: input.total_quota_bytes.saturating_sub(partitioned),
+        }
+    }
 
+    fn republish_local_nvme_sources_locked(
+        &self,
+        cp: CrossProcessLock<'_>,
+        book: &mut ReservationBook,
+    ) {
+        let dom = PhysicalMemoryDomain::LocalNvme;
+        let mut total_quota_bytes = 0u64;
+        let mut overhead_bytes = 0u64;
+        let mut kv_total = ResourceMetrics::ZERO;
+        let mut hc_total = ResourceMetrics::ZERO;
+        for entry in book.local_nvme_sources.values() {
+            total_quota_bytes = total_quota_bytes.saturating_add(entry.total_quota_bytes);
+            overhead_bytes = overhead_bytes.saturating_add(entry.overhead_bytes);
+            kv_total = kv_total.saturating_add_metrics(&entry.kv);
+            hc_total = hc_total.saturating_add_metrics(&entry.hc);
+        }
+        let _pub = self.publish_guard(book);
+        self.set_local_nvme_capacity_locked(
+            book,
+            (!book.local_nvme_sources.is_empty()).then_some(total_quota_bytes),
+        );
+        self.set_category_locked(book, dom, ResourceCategory::GlobalKv, kv_total);
+        self.set_category_locked(book, dom, ResourceCategory::SessionState, hc_total);
+        self.set_domain_overhead_locked(book, dom, overhead_bytes, 0);
+        self.publish_cross_process_best_effort(cp, book);
+    }
+
+    /// Records local NVMe tier accounting (`SharedDiskBudget` + Honeycomb NVMe spill) inside
+    /// [`PhysicalMemoryDomain::LocalNvme`] without conflating local disk quotas with host RAM or
+    /// device VRAM physical capacity.
+    pub(crate) fn record_local_nvme_budget(&self, input: LocalNvmeBudgetInput) {
+        self.record_local_nvme_budget_for(0, input);
+    }
+
+    /// Records local NVMe tier accounting keyed by `source_id` so independent NVMe publishers
+    /// sharing one [`ResourceLedger`] aggregate cleanly across `GlobalKv` and `SessionState`.
+    pub(crate) fn record_local_nvme_budget_for(&self, source_id: u64, input: LocalNvmeBudgetInput) {
+        let entry = Self::eval_local_nvme_source(&input);
         self.with_cross_process_book_lock(|cp, book| {
-            let _pub = self.publish_guard(book);
-            self.set_local_nvme_capacity_locked(book, Some(input.total_quota_bytes));
-            self.set_category_locked(
-                book,
-                dom,
-                ResourceCategory::GlobalKv,
-                ResourceMetrics {
-                    logical_bytes: input.kv_disk_quota_bytes,
-                    backed_bytes: input.kv_disk_used_bytes,
-                    occupied_bytes: input.kv_disk_committed_bytes.max(input.kv_disk_used_bytes),
-                    live_bytes: kv_live,
-                    peak_live_bytes: input.kv_disk_used_bytes,
-                    outstanding_credits: input.kv_disk_in_flight_bytes,
-                    reclaimable_bytes: kv_reclaim,
-                    padding_bytes: input.kv_disk_padding_bytes,
-                    ..ResourceMetrics::default()
-                },
-            );
-            self.set_category_locked(
-                book,
-                dom,
-                ResourceCategory::SessionState,
-                ResourceMetrics {
-                    logical_bytes: input.honeycomb_quota_bytes,
-                    backed_bytes: hc_phys,
-                    occupied_bytes: input
-                        .honeycomb_committed_bytes
-                        .max(input.honeycomb_used_bytes),
-                    live_bytes: hc_live,
-                    peak_live_bytes: hc_phys,
-                    outstanding_credits: input.honeycomb_in_flight_bytes,
-                    reclaimable_bytes: hc_unpinned_used.saturating_add(hc_reclaimable_holes),
-                    padding_bytes: input.honeycomb_padding_bytes,
-                    ..ResourceMetrics::default()
-                },
-            );
-            self.set_domain_overhead_locked(
-                book,
-                dom,
-                input.total_quota_bytes.saturating_sub(partitioned),
-                0,
-            );
-            self.publish_cross_process_best_effort(cp, book);
+            book.local_nvme_sources.insert(source_id, entry);
+            self.republish_local_nvme_sources_locked(cp, book);
+        });
+    }
+
+    /// Clears a previously published `source_id` entry when that storage tier tears down or
+    /// transfers ownership onto a shared [`crate::family::kv_disk::SharedDiskBudget`].
+    pub(crate) fn clear_local_nvme_budget_for(&self, source_id: u64) {
+        self.with_cross_process_book_lock(|cp, book| {
+            if book.local_nvme_sources.remove(&source_id).is_some() {
+                self.republish_local_nvme_sources_locked(cp, book);
+            }
         });
     }
 
@@ -8756,6 +8865,81 @@ mod tests {
         assert_eq!(hc_unpinned.live_bytes, 0);
         assert_eq!(hc_unpinned.reclaimable_bytes, 200_704);
         assert!(hc_unpinned.reclaimable_bytes <= hc_unpinned.backed_bytes);
+    }
+
+    #[test]
+    fn independent_local_nvme_sources_aggregate_without_clobbering_and_clear_on_release() {
+        let ledger = ResourceLedger::discrete(24 * GIB, 64 * GIB);
+        let kv_source = ResourceLedger::next_local_nvme_source_id();
+        let hc_source = ResourceLedger::next_local_nvme_source_id();
+        assert_ne!(kv_source, 0);
+        assert_ne!(kv_source, hc_source);
+
+        ledger.record_local_nvme_budget_for(
+            kv_source,
+            LocalNvmeBudgetInput {
+                total_quota_bytes: 8 * GIB,
+                kv_disk_quota_bytes: 8 * GIB,
+                kv_disk_used_bytes: 512 * MIB,
+                kv_disk_committed_bytes: 512 * MIB,
+                kv_disk_in_flight_bytes: 16 * MIB,
+                kv_disk_active_readers: 1,
+                ..LocalNvmeBudgetInput::default()
+            },
+        );
+        ledger.record_local_nvme_budget_for(
+            hc_source,
+            LocalNvmeBudgetInput {
+                total_quota_bytes: 4 * GIB,
+                honeycomb_quota_bytes: 4 * GIB,
+                honeycomb_physical_bytes: Some(256 * MIB),
+                honeycomb_used_bytes: 192 * MIB,
+                honeycomb_committed_bytes: 192 * MIB,
+                honeycomb_padding_bytes: 12 * MIB,
+                honeycomb_in_flight_bytes: 8 * MIB,
+                honeycomb_trailing_reclaimable_bytes: Some(64 * MIB),
+                honeycomb_active_readers: 1,
+                ..LocalNvmeBudgetInput::default()
+            },
+        );
+
+        let snap = ledger.snapshot();
+        let kv = snap.category(PhysicalMemoryDomain::LocalNvme, ResourceCategory::GlobalKv);
+        let hc = snap.category(
+            PhysicalMemoryDomain::LocalNvme,
+            ResourceCategory::SessionState,
+        );
+        assert_eq!(kv.logical_bytes, 8 * GIB);
+        assert_eq!(kv.backed_bytes, 512 * MIB);
+        assert_eq!(kv.live_bytes, 512 * MIB);
+        assert_eq!(kv.outstanding_credits, 16 * MIB);
+
+        assert_eq!(hc.logical_bytes, 4 * GIB);
+        assert_eq!(hc.backed_bytes, 256 * MIB);
+        assert_eq!(hc.occupied_bytes, 192 * MIB);
+        assert_eq!(hc.padding_bytes, 12 * MIB);
+        assert_eq!(hc.reclaimable_bytes, 64 * MIB);
+        assert_eq!(hc.outstanding_credits, 8 * MIB);
+        assert_eq!(snap.local_nvme().logical_bytes, 12 * GIB);
+
+        ledger.clear_local_nvme_budget_for(hc_source);
+        let after_clear = ledger.snapshot();
+        assert_eq!(
+            after_clear
+                .category(
+                    PhysicalMemoryDomain::LocalNvme,
+                    ResourceCategory::SessionState
+                )
+                .backed_bytes,
+            0
+        );
+        assert_eq!(
+            after_clear
+                .category(PhysicalMemoryDomain::LocalNvme, ResourceCategory::GlobalKv)
+                .backed_bytes,
+            512 * MIB
+        );
+        assert_eq!(after_clear.local_nvme().logical_bytes, 8 * GIB);
     }
 
     #[test]

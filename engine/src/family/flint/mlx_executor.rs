@@ -12,7 +12,7 @@ use crate::{
     EngError,
     family::{
         executor::{ExecutorOps, GenerationState, PrefillPairOutcome, impl_serial_score},
-        kv_disk::{AsyncDiskOwner, DiskOwner, HostStoreDisk, PumpPhase},
+        kv_disk::{AsyncDiskOwner, DiskOwner, HostStoreDisk, PumpPhase, SharedDiskBudget},
         mlx_budget::{self, RetentionAdmission},
         mlx_report::MlxExecutionPlan,
         session::{
@@ -24,7 +24,7 @@ use crate::{
 use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::{Arc, atomic::AtomicBool},
 };
 
 type Result<T> = std::result::Result<T, EngError>;
@@ -879,6 +879,10 @@ impl ExecutorOps for FlintExecutor {
             None,
             scope,
         );
+    }
+
+    fn shared_disk_budget(&mut self) -> Option<Arc<SharedDiskBudget>> {
+        self.disk.as_mut().map(HostStoreDisk::ensure_shared_budget)
     }
 
     fn save_prefix(&mut self, st: &FlintSession, key: &[u32], kind: SaveKind) -> Result<bool> {

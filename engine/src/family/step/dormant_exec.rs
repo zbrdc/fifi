@@ -617,6 +617,7 @@ pub(crate) struct StepDormantExecutor {
     #[cfg(unix)]
     shared_disk_budget: RefCell<Option<Arc<SharedDiskBudget>>>,
     resource_ledger: RefCell<Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>>>,
+    standalone_nvme_source_id: std::sync::atomic::AtomicU64,
     explicit_token_range: Cell<(usize, usize)>,
     pending_running_reset: Cell<bool>,
     force_adaptive_next: Cell<bool>,
@@ -820,13 +821,14 @@ impl StepDormantExecutor {
         for slot in 0..layers {
             let tracker = DormantBlockTracker::new(tracker_cfg)?;
             #[cfg(unix)]
-            let stage = DormantRecallStage::from_storage_config_with_budget(
+            let stage = DormantRecallStage::from_storage_config_with_budget_logged(
                 ctx,
                 tracker,
                 layout.clone(),
                 &stage_storage,
                 (slot as u64) + 1,
                 shared_disk_budget.clone(),
+                slot == 0,
             )?;
             #[cfg(not(unix))]
             let stage = DormantRecallStage::from_storage_config(
@@ -1010,6 +1012,7 @@ impl StepDormantExecutor {
             #[cfg(unix)]
             shared_disk_budget: RefCell::new(shared_disk_budget),
             resource_ledger: RefCell::new(None),
+            standalone_nvme_source_id: std::sync::atomic::AtomicU64::new(0),
             explicit_token_range: Cell::new((0, 0)),
             pending_running_reset: Cell::new(false),
             force_adaptive_next: Cell::new(true),
@@ -1053,15 +1056,38 @@ impl StepDormantExecutor {
             stage.attach_shared_disk_budget(Arc::clone(budget));
         }
         *self.shared_disk_budget.borrow_mut() = Some(Arc::clone(budget));
-        self.sync_nvme_resource_ledger();
+        let prev_standalone = self
+            .standalone_nvme_source_id
+            .swap(0, std::sync::atomic::Ordering::AcqRel);
+        let ledger = self.resource_ledger.borrow().as_ref().map(Arc::clone);
+        if let Some(ref ledger) = ledger {
+            if prev_standalone != 0 {
+                ledger.clear_local_nvme_budget_for(prev_standalone);
+            }
+            budget.attach_resource_ledger(ledger);
+        } else {
+            self.sync_nvme_resource_ledger();
+        }
     }
 
     pub(crate) fn attach_resource_ledger(
         &self,
         ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,
     ) {
-        *self.resource_ledger.borrow_mut() = Some(Arc::clone(ledger));
-        self.sync_nvme_resource_ledger();
+        let prev = self
+            .resource_ledger
+            .borrow_mut()
+            .replace(Arc::clone(ledger));
+        crate::family::mem::resource_ledger::ResourceLedger::clear_local_nvme_source_on_rebind(
+            &self.standalone_nvme_source_id,
+            prev.as_ref(),
+            ledger,
+        );
+        if let Some(budget) = self.shared_disk_budget() {
+            budget.attach_resource_ledger(ledger);
+        } else {
+            self.sync_nvme_resource_ledger();
+        }
     }
 
     /// Binds an optional newly opened `StepDormantExecutor` onto `ledger`, wraps it in `Rc`,
@@ -1148,32 +1174,28 @@ impl StepDormantExecutor {
     }
 
     pub(crate) fn sync_nvme_resource_ledger(&self) {
-        let Some(ledger) = self.resource_ledger.borrow().as_ref().map(Arc::clone) else {
-            return;
-        };
         #[cfg(unix)]
         {
             if let Some(budget) = self.shared_disk_budget() {
-                let shared = budget.snapshot();
-                let slab = budget
-                    .aggregated_honeycomb_slab_accounting()
-                    .or_else(|| self.nvme_physical_accounting());
-                let input = match slab {
-                    Some(ref s) => crate::family::mem::resource_ledger::LocalNvmeBudgetInput::from_shared_disk_and_slab(
-                        &shared,
-                        s,
-                    ),
-                    None => crate::family::mem::resource_ledger::LocalNvmeBudgetInput::from_shared_disk_snapshot(
-                        &shared,
-                        shared.honeycomb_used_bytes,
-                    ),
-                };
-                ledger.record_local_nvme_budget(input);
+                budget.sync_resource_ledger();
                 return;
             }
         }
-        if let Some(slab) = self.nvme_physical_accounting() {
-            ledger.record_local_nvme_budget(
+        let Some(ledger) = self.resource_ledger.borrow().as_ref().map(Arc::clone) else {
+            return;
+        };
+        if let Some(slab) = self.nvme_physical_accounting()
+            && (slab.physical_allocated_bytes > 0
+                || slab.aligned_extent_bytes > 0
+                || slab.in_flight_reservation_bytes > 0
+                || slab.reclaimable_bytes > 0)
+        {
+            let source_id =
+                crate::family::mem::resource_ledger::ResourceLedger::get_or_init_local_nvme_source_id(
+                    &self.standalone_nvme_source_id,
+                );
+            ledger.record_local_nvme_budget_for(
+                source_id,
                 crate::family::mem::resource_ledger::LocalNvmeBudgetInput {
                     honeycomb_physical_bytes: Some(slab.physical_allocated_bytes),
                     honeycomb_committed_bytes: slab.aligned_extent_bytes,
@@ -1184,6 +1206,13 @@ impl StepDormantExecutor {
                     ..Default::default()
                 },
             );
+        } else {
+            let prev_standalone = self
+                .standalone_nvme_source_id
+                .swap(0, std::sync::atomic::Ordering::AcqRel);
+            if prev_standalone != 0 {
+                ledger.clear_local_nvme_budget_for(prev_standalone);
+            }
         }
     }
 
@@ -5097,60 +5126,62 @@ impl StepDormantExecutor {
         }
         self.invalidate_all_reuse();
         let recency = recency_masses(num_blocks);
-        let chain = self.prefix_chain.borrow();
-        let mut stages = self.stages.borrow_mut();
-        for (slot, stage) in stages.iter_mut().enumerate() {
-            let tracker_snap = stage.tracker().snapshot();
-            let plan = {
-                let mut tmp = stage.tracker().clone();
-                let p = tmp.observe_and_plan_bounded(
-                    committed,
-                    &recency,
-                    &[],
-                    |b| chain.chunk_id(b, slot).unwrap_or([0; 32]),
-                    false,
-                    |promos, cands| {
-                        let cand_meta: Vec<(usize, ChunkId, u64, usize)> = cands
-                            .iter()
-                            .map(|&(b, cid)| {
-                                let v = chain.block(b).map_or(1, |e| e.version);
-                                let vt = chain.valid_tokens(b).unwrap_or(bt).min(bt);
-                                (b, cid, v, vt)
-                            })
-                            .collect();
-                        stage.admissible_demotion_limit_with_promotions(promos, &cand_meta)
-                    },
-                )?;
-                *stage.tracker_mut() = tmp;
-                p
-            };
-            if plan.demotions.is_empty() && plan.promotions.is_empty() {
-                continue;
-            }
-            let cache = state.cache(slot)?;
-            let scales_offset = plane_scales_offset(cache.rows, self.heads_kv, self.head_dim);
-            let planes = kv_planes_with_bases(cache.k, cache.v, scales_offset);
-            let stats = match stage.execute_plan_at_versioned(
-                ctx,
-                stream,
-                &planes,
-                cache.rows,
-                committed,
-                &plan,
-                |b| b,
-                |b| b,
-                |b| chain.block(b).map_or(1, |e| e.version),
-                self.config.zero_evicted,
-                true,
-            ) {
-                Ok(stats) => stats,
-                Err(err) => {
-                    stage.tracker_mut().restore_snapshot(tracker_snap);
-                    return Err(err);
+        {
+            let chain = self.prefix_chain.borrow();
+            let mut stages = self.stages.borrow_mut();
+            for (slot, stage) in stages.iter_mut().enumerate() {
+                let tracker_snap = stage.tracker().snapshot();
+                let plan = {
+                    let mut tmp = stage.tracker().clone();
+                    let p = tmp.observe_and_plan_bounded(
+                        committed,
+                        &recency,
+                        &[],
+                        |b| chain.chunk_id(b, slot).unwrap_or([0; 32]),
+                        false,
+                        |promos, cands| {
+                            let cand_meta: Vec<(usize, ChunkId, u64, usize)> = cands
+                                .iter()
+                                .map(|&(b, cid)| {
+                                    let v = chain.block(b).map_or(1, |e| e.version);
+                                    let vt = chain.valid_tokens(b).unwrap_or(bt).min(bt);
+                                    (b, cid, v, vt)
+                                })
+                                .collect();
+                            stage.admissible_demotion_limit_with_promotions(promos, &cand_meta)
+                        },
+                    )?;
+                    *stage.tracker_mut() = tmp;
+                    p
+                };
+                if plan.demotions.is_empty() && plan.promotions.is_empty() {
+                    continue;
                 }
-            };
-            self.telemetry.borrow_mut().blocks_demoted += stats.demoted_blocks as u64;
-            self.telemetry.borrow_mut().blocks_promoted += stats.promoted_blocks as u64;
+                let cache = state.cache(slot)?;
+                let scales_offset = plane_scales_offset(cache.rows, self.heads_kv, self.head_dim);
+                let planes = kv_planes_with_bases(cache.k, cache.v, scales_offset);
+                let stats = match stage.execute_plan_at_versioned(
+                    ctx,
+                    stream,
+                    &planes,
+                    cache.rows,
+                    committed,
+                    &plan,
+                    |b| b,
+                    |b| b,
+                    |b| chain.block(b).map_or(1, |e| e.version),
+                    self.config.zero_evicted,
+                    true,
+                ) {
+                    Ok(stats) => stats,
+                    Err(err) => {
+                        stage.tracker_mut().restore_snapshot(tracker_snap);
+                        return Err(err);
+                    }
+                };
+                self.telemetry.borrow_mut().blocks_demoted += stats.demoted_blocks as u64;
+                self.telemetry.borrow_mut().blocks_promoted += stats.promoted_blocks as u64;
+            }
         }
         self.sync_nvme_resource_ledger();
         Ok(())
@@ -5580,103 +5611,113 @@ impl StepDormantExecutor {
             self.expand_state_to_full(ctx, stream, state, kept_rows)?;
         }
 
-        if let Some(compact_vec) = self.compact.borrow_mut().as_mut() {
-            let mut stages = self.stages.borrow_mut();
-            for (slot, (cs, stage)) in compact_vec.iter_mut().zip(stages.iter_mut()).enumerate() {
-                stage.drain_pending()?;
-                for b in keep_blocks..cs.logical_to_phys.len() {
-                    let _ = cs.free_logical(b);
-                }
-                if has_partial_tail
-                    && let Some(BlockResidency::CappedStub { chunk_id }) =
-                        stage.tracker().residency(full_blocks)
+        let handled_compact = {
+            let mut compact_guard = self.compact.borrow_mut();
+            if let Some(compact_vec) = compact_guard.as_mut() {
+                let mut stages = self.stages.borrow_mut();
+                for (slot, (cs, stage)) in compact_vec.iter_mut().zip(stages.iter_mut()).enumerate()
                 {
-                    let cache = state.cache(slot)?;
-                    let planes = kv_planes_with_bases(cache.k, cache.v, cs.scales_offset);
-                    let chain = self.prefix_chain.borrow();
-                    if cs.free_phys.is_empty() {
-                        let victim = cs
-                            .phys_to_logical
-                            .iter()
-                            .flatten()
-                            .copied()
-                            .filter(|&b| b != full_blocks)
-                            .min_by(|&a, &b| {
-                                let ua = stage.tracker().utility(a).unwrap_or(0.0);
-                                let ub = stage.tracker().utility(b).unwrap_or(0.0);
-                                ua.total_cmp(&ub).then_with(|| a.cmp(&b))
-                            })
-                            .ok_or_else(|| {
-                                bad_request(format!(
-                                    "compact pool exhausted recalling partial tail block {full_blocks}"
-                                ))
-                            })?;
-                        let victim_phys = cs.phys_of(victim).expect("victim was mapped");
-                        let (v_cid, v_ver) =
-                            chain.id_and_version(victim, slot).ok_or_else(|| {
-                                bad_request(format!(
-                                    "missing causal chain entry for block {victim}"
-                                ))
-                            })?;
-                        let v_tokens = chain.valid_tokens(victim).unwrap_or(bt).min(bt);
-                        if stage.admissible_demotion_limit(&[(victim, v_cid, v_ver, v_tokens)]) == 0
-                        {
-                            return Err(EngError::MemoryPlan(format!(
-                                "dormant_exec: cold tier capacity exhausted evicting block {victim} during put_back"
-                            )));
+                    stage.drain_pending()?;
+                    for b in keep_blocks..cs.logical_to_phys.len() {
+                        let _ = cs.free_logical(b);
+                    }
+                    if has_partial_tail
+                        && let Some(BlockResidency::CappedStub { chunk_id }) =
+                            stage.tracker().residency(full_blocks)
+                    {
+                        let cache = state.cache(slot)?;
+                        let planes = kv_planes_with_bases(cache.k, cache.v, cs.scales_offset);
+                        let chain = self.prefix_chain.borrow();
+                        if cs.free_phys.is_empty() {
+                            let victim = cs
+                                .phys_to_logical
+                                .iter()
+                                .flatten()
+                                .copied()
+                                .filter(|&b| b != full_blocks)
+                                .min_by(|&a, &b| {
+                                    let ua = stage.tracker().utility(a).unwrap_or(0.0);
+                                    let ub = stage.tracker().utility(b).unwrap_or(0.0);
+                                    ua.total_cmp(&ub).then_with(|| a.cmp(&b))
+                                })
+                                .ok_or_else(|| {
+                                    bad_request(format!(
+                                        "compact pool exhausted recalling partial tail block {full_blocks}"
+                                    ))
+                                })?;
+                            let victim_phys = cs.phys_of(victim).expect("victim was mapped");
+                            let (v_cid, v_ver) =
+                                chain.id_and_version(victim, slot).ok_or_else(|| {
+                                    bad_request(format!(
+                                        "missing causal chain entry for block {victim}"
+                                    ))
+                                })?;
+                            let v_tokens = chain.valid_tokens(victim).unwrap_or(bt).min(bt);
+                            if stage.admissible_demotion_limit(&[(victim, v_cid, v_ver, v_tokens)])
+                                == 0
+                            {
+                                return Err(EngError::MemoryPlan(format!(
+                                    "dormant_exec: cold tier capacity exhausted evicting block {victim} during put_back"
+                                )));
+                            }
+                            stage.demote_block_at_versioned(
+                                ctx,
+                                stream,
+                                &planes,
+                                cs.hot_cells,
+                                victim,
+                                victim_phys,
+                                v_tokens,
+                                v_cid,
+                                v_ver,
+                                false,
+                            )?;
+                            let _ = cs.free_logical(victim);
+                            stage.tracker_mut().mark_capped(victim, v_cid);
+                            self.telemetry.borrow_mut().blocks_demoted += 1;
                         }
-                        stage.demote_block_at_versioned(
+                        let phys = cs.alloc_phys(full_blocks).ok_or_else(|| {
+                            bad_request(format!(
+                                "compact pool exhausted recalling partial tail block {full_blocks}"
+                            ))
+                        })?;
+                        let plan = crate::sched::dormant_recall::RecallPlan {
+                            promotions: vec![(full_blocks, chunk_id)],
+                            demotions: Vec::new(),
+                            stall_for_recall: true,
+                            dormant_mass_share: 1.0,
+                            hot_blocks: stage.tracker().hot_blocks() + 1,
+                            capped_blocks: stage.tracker().capped_blocks() - 1,
+                        };
+                        if let Err(err) = stage.execute_plan_at_versioned(
                             ctx,
                             stream,
                             &planes,
                             cs.hot_cells,
-                            victim,
-                            victim_phys,
-                            v_tokens,
-                            v_cid,
-                            v_ver,
+                            kept_rows,
+                            &plan,
+                            |b| b,
+                            |_| phys,
+                            |b| chain.block(b).map_or(1, |e| e.version),
                             false,
-                        )?;
-                        let _ = cs.free_logical(victim);
-                        stage.tracker_mut().mark_capped(victim, v_cid);
-                        self.telemetry.borrow_mut().blocks_demoted += 1;
+                            true,
+                        ) {
+                            let _ = cs.free_logical(full_blocks);
+                            return Err(err);
+                        }
+                        stage.tracker_mut().mark_hot(full_blocks);
                     }
-                    let phys = cs.alloc_phys(full_blocks).ok_or_else(|| {
-                        bad_request(format!(
-                            "compact pool exhausted recalling partial tail block {full_blocks}"
-                        ))
-                    })?;
-                    let plan = crate::sched::dormant_recall::RecallPlan {
-                        promotions: vec![(full_blocks, chunk_id)],
-                        demotions: Vec::new(),
-                        stall_for_recall: true,
-                        dormant_mass_share: 1.0,
-                        hot_blocks: stage.tracker().hot_blocks() + 1,
-                        capped_blocks: stage.tracker().capped_blocks() - 1,
-                    };
-                    if let Err(err) = stage.execute_plan_at_versioned(
-                        ctx,
-                        stream,
-                        &planes,
-                        cs.hot_cells,
-                        kept_rows,
-                        &plan,
-                        |b| b,
-                        |_| phys,
-                        |b| chain.block(b).map_or(1, |e| e.version),
-                        false,
-                        true,
-                    ) {
-                        let _ = cs.free_logical(full_blocks);
-                        return Err(err);
+                    stage.rewind_to(kept_rows, false);
+                    if has_partial_tail {
+                        stage.tracker_mut().mark_hot(full_blocks);
                     }
-                    stage.tracker_mut().mark_hot(full_blocks);
                 }
-                stage.rewind_to(kept_rows, false);
-                if has_partial_tail {
-                    stage.tracker_mut().mark_hot(full_blocks);
-                }
+                true
+            } else {
+                false
             }
+        };
+        if handled_compact {
             let _ = self
                 .prefix_chain
                 .borrow_mut()
@@ -5909,6 +5950,19 @@ impl StepDormantExecutor {
             recall_us_p99: percentile(&sorted, 0.99),
             recall_us_mean,
             fallbacks: self.sparse.as_ref().map_or(0, SparseExec::fallbacks),
+        }
+    }
+}
+
+impl Drop for StepDormantExecutor {
+    fn drop(&mut self) {
+        let id = self
+            .standalone_nvme_source_id
+            .load(std::sync::atomic::Ordering::Acquire);
+        if id != 0
+            && let Some(ledger) = self.resource_ledger.get_mut().take()
+        {
+            ledger.clear_local_nvme_budget_for(id);
         }
     }
 }
@@ -10326,5 +10380,146 @@ mod tests {
             ResourceCategory::SessionState,
         );
         assert_eq!(hc_cleared.backed_bytes, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standalone_nvme_source_id_avoids_key_zero_rebinds_and_clears_on_drop() {
+        use crate::family::mem::resource_ledger::{
+            LocalNvmeBudgetInput, PhysicalMemoryDomain, ResourceCategory, ResourceLedger,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::Ordering;
+
+        if !crate::kernels::cuda::device_present(
+            "dormant_exec::standalone_nvme_source_id_avoids_key_zero_rebinds_and_clears_on_drop",
+        ) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("CUDA context");
+        let spec = qwen36_plan_spec();
+        let dormant_dir = tempfile::tempdir().expect("dormant tempdir");
+        std::fs::set_permissions(dormant_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 dormant");
+
+        let mut dormant_cfg = test_dormant_config(None);
+        dormant_cfg.park_budget_bytes = 512 * 1024;
+        dormant_cfg.nvme_dir = Some(dormant_dir.path().to_path_buf());
+        dormant_cfg.nvme_max_bytes = Some(16 << 20);
+        let exec = StepDormantExecutor::new_with_peer_pool(
+            &ctx,
+            spec.attend_slots,
+            spec.heads_q,
+            spec.heads_kv,
+            spec.head_dim,
+            512,
+            spec.delta_slots,
+            dormant_cfg,
+            spec.causal_namespace(129),
+            None,
+        )
+        .expect("dormant executor");
+        // Exercise the standalone path (shared_disk_budget == None) before attaching any ledger.
+        *exec.shared_disk_budget.borrow_mut() = None;
+        let expected_bytes = {
+            let mut stages = exec.stages.borrow_mut();
+            let block_bytes = stages[0]
+                .layout()
+                .block_payload_bytes(128)
+                .expect("block len");
+            let payload = vec![0x5Au8; block_bytes];
+            stages[0]
+                .nvme_spill_mut()
+                .expect("nvme spill")
+                .write_block(0, [7u8; 32], 128, &payload, &[0x11u8; 32])
+                .expect("write standalone block");
+            drop(stages);
+            exec.nvme_physical_accounting()
+                .expect("physical accounting")
+                .physical_allocated_bytes
+        };
+        assert!(expected_bytes > 0);
+
+        let ledger1 = Arc::new(ResourceLedger::discrete(24 << 30, 32 << 30));
+        // Direct source_id=0 publish must remain isolated and un-clobbered across syncs and drop.
+        ledger1.record_local_nvme_budget(LocalNvmeBudgetInput {
+            total_quota_bytes: 8 << 20,
+            kv_disk_quota_bytes: 8 << 20,
+            kv_disk_used_bytes: 4096,
+            kv_disk_committed_bytes: 4096,
+            ..LocalNvmeBudgetInput::default()
+        });
+
+        exec.attach_resource_ledger(&ledger1);
+        let source_id = exec.standalone_nvme_source_id.load(Ordering::Acquire);
+        assert_ne!(
+            source_id, 0,
+            "standalone CAS must never resolve to source_id=0"
+        );
+        let snap1 = ledger1.snapshot();
+        assert_eq!(
+            snap1
+                .category(
+                    PhysicalMemoryDomain::LocalNvme,
+                    ResourceCategory::SessionState
+                )
+                .backed_bytes,
+            expected_bytes
+        );
+
+        // Second sync must update the same non-zero source_id without leaving an orphaned key-0 row.
+        exec.sync_nvme_resource_ledger();
+        let snap2 = ledger1.snapshot();
+        assert_eq!(
+            snap2
+                .category(
+                    PhysicalMemoryDomain::LocalNvme,
+                    ResourceCategory::SessionState
+                )
+                .backed_bytes,
+            expected_bytes
+        );
+        assert_eq!(
+            snap2
+                .category(PhysicalMemoryDomain::LocalNvme, ResourceCategory::GlobalKv)
+                .backed_bytes,
+            4096
+        );
+
+        // Rebinding onto a second ledger clears the prior ledger's standalone SessionState entry.
+        let ledger2 = Arc::new(ResourceLedger::discrete(24 << 30, 32 << 30));
+        exec.attach_resource_ledger(&ledger2);
+        assert_eq!(
+            ledger1
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::LocalNvme,
+                    ResourceCategory::SessionState
+                )
+                .backed_bytes,
+            0
+        );
+        assert_eq!(
+            ledger2
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::LocalNvme,
+                    ResourceCategory::SessionState
+                )
+                .backed_bytes,
+            expected_bytes
+        );
+
+        drop(exec);
+        assert_eq!(
+            ledger2
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::LocalNvme,
+                    ResourceCategory::SessionState
+                )
+                .backed_bytes,
+            0
+        );
     }
 }

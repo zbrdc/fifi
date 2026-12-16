@@ -69,7 +69,7 @@
 
 mod kv_tier;
 
-use crate::family::kv_disk::{DiskOwner, PumpPhase};
+use crate::family::kv_disk::{DiskOwner, HostStoreDisk, PumpPhase, SharedDiskBudget};
 
 use super::attn::growth_bytes;
 use super::chunk_plan::{ChunkCost, PrefillPlan, PrefillTerms, admitted_chunk};
@@ -1558,6 +1558,10 @@ impl ExecutorOps for Q36Executor {
             None,
             scope,
         );
+    }
+
+    fn shared_disk_budget(&mut self) -> Option<std::sync::Arc<SharedDiskBudget>> {
+        self.disk.as_mut().map(HostStoreDisk::ensure_shared_budget)
     }
 
     /// The prefix-store report of this executor: the entries the store holds after the job's save

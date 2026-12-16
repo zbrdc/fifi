@@ -19,7 +19,10 @@ use super::{
     },
     QwenResidentStep,
 };
+use crate::family::session_park;
+use crate::family::{kv_disk::SharedDiskBudget, mem::resource_ledger::ResourceLedger};
 use crate::{EngError, family::decode_step::state_layout::StateLayout, kernels::cuda::GraphExec};
+use std::sync::Arc;
 
 /// One sequence's state on the device and the bookkeeping that follows it.
 pub(crate) struct SeqPart<'a> {
@@ -455,27 +458,21 @@ impl crate::family::pooled_sessions::PartHost for QwenResidentStep<'static> {
 
     const OWNS_PER_PART_LEDGER: bool = true;
 
-    fn resource_ledger_arc(
-        &self,
-    ) -> Option<std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
-        Some(std::sync::Arc::clone(&self.ledger))
+    fn resource_ledger_arc(&self) -> Option<Arc<ResourceLedger>> {
+        Some(Arc::clone(&self.ledger))
     }
 
-    fn bind_resource_ledger(
-        &mut self,
-        ledger: &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
-    ) {
-        self.ledger = std::sync::Arc::clone(ledger);
+    fn shared_disk_budget(&mut self) -> Option<Arc<SharedDiskBudget>> {
+        session_park::shared_disk_and_park_budget(self.disk.as_mut(), self.park.as_ref())
+    }
+
+    fn bind_resource_ledger(&mut self, ledger: &Arc<ResourceLedger>) {
+        self.ledger = Arc::clone(ledger);
         self.state.bind_resource_ledger(ledger);
-        if let Some(park) = self.park.as_ref() {
-            park.telemetry_arc()
-                .attach_resource_ledger(std::sync::Arc::clone(ledger));
-        }
+        session_park::rebind_disk_and_park_ledger(self.disk.as_mut(), self.park.as_ref(), ledger);
     }
 
-    fn session_park_telemetry(
-        &self,
-    ) -> Option<&std::sync::Arc<crate::family::session_park::SessionParkTelemetry>> {
+    fn session_park_telemetry(&self) -> Option<&Arc<session_park::SessionParkTelemetry>> {
         self.park.as_ref().map(|p| p.telemetry_arc())
     }
 }

@@ -883,6 +883,10 @@ pub(crate) trait ExecutorOps {
     ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
         None
     }
+    /// Shared physical NVMe budget (`KvDisk` + Honeycomb) owned by this executor, when armed.
+    fn shared_disk_budget(&mut self) -> Option<Arc<crate::family::kv_disk::SharedDiskBudget>> {
+        None
+    }
     /// The largest prompt, in tokens, that the session budget could still admit for a fresh attempt
     /// of `st`: the pool-derived effective ceiling, not the configured context limit. The worker
     /// reports it as `PromptTooLong::limit_tokens` when an admission cannot be served even after
@@ -1012,6 +1016,11 @@ impl<S: TokenStepper> SerialDecode<S> {
     )]
     pub(crate) fn with_resource_ledger(mut self, ledger: Arc<ResourceLedger>) -> Self {
         self.step.bind_resource_ledger(&ledger);
+        if let Some(reuse) = self.reuse.as_mut()
+            && let Some(tier) = reuse.disk_tier.as_mut()
+        {
+            tier.attach_resource_ledger(&ledger);
+        }
         self.ledger = ledger;
         self
     }
@@ -1109,8 +1118,9 @@ impl<S: TokenStepper> SerialDecode<S> {
     /// Attaches an opt-in persistent disk tier to an executor whose prompt reuse is enabled.
     /// Leaves behavior untouched when prompt reuse is off.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn with_disk_tier(mut self, tier: StepDiskTier) -> Self {
+    pub(crate) fn with_disk_tier(mut self, mut tier: StepDiskTier) -> Self {
         if let Some(reuse) = self.reuse.as_mut() {
+            tier.attach_resource_ledger(&self.ledger);
             reuse.disk_tier = Some(tier);
         }
         self
@@ -2113,6 +2123,13 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
     fn resource_ledger_arc(&self) -> Option<Arc<ResourceLedger>> {
         Some(Arc::clone(&self.ledger))
     }
+
+    fn shared_disk_budget(&mut self) -> Option<Arc<crate::family::kv_disk::SharedDiskBudget>> {
+        self.reuse
+            .as_mut()
+            .and_then(|r| r.disk_tier.as_mut())
+            .map(StepDiskTier::ensure_shared_budget)
+    }
 }
 
 /// Kept running state plus an optional trailing target-feature tap window for speculative prefix
@@ -2208,8 +2225,9 @@ impl<S: WindowModel, D: Drafter> SpeculativeDecode<S, D> {
         dead_code,
         reason = "wired by CPU and CUDA speculative serving and tests"
     )]
-    pub(crate) fn with_disk_tier(mut self, tier: StepDiskTier) -> Self {
+    pub(crate) fn with_disk_tier(mut self, mut tier: StepDiskTier) -> Self {
         if let Some(reuse) = self.reuse.as_mut() {
+            tier.attach_resource_ledger(&self.ledger);
             reuse.disk_tier = Some(tier);
         }
         self
@@ -2622,6 +2640,13 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
     fn resource_ledger_arc(&self) -> Option<Arc<ResourceLedger>> {
         Some(Arc::clone(&self.ledger))
     }
+
+    fn shared_disk_budget(&mut self) -> Option<Arc<crate::family::kv_disk::SharedDiskBudget>> {
+        self.reuse
+            .as_mut()
+            .and_then(|r| r.disk_tier.as_mut())
+            .map(StepDiskTier::ensure_shared_budget)
+    }
 }
 
 /// Dispatches between a default plain executor and an opt-in speculative executor without dynamic
@@ -2958,6 +2983,13 @@ where
         match self {
             Self::Plain(a) => a.resource_ledger_arc(),
             Self::Spec(b) => b.resource_ledger_arc(),
+        }
+    }
+
+    fn shared_disk_budget(&mut self) -> Option<Arc<crate::family::kv_disk::SharedDiskBudget>> {
+        match self {
+            Self::Plain(a) => a.shared_disk_budget(),
+            Self::Spec(b) => b.shared_disk_budget(),
         }
     }
 
@@ -5513,6 +5545,43 @@ mod tests {
                 .domain(PhysicalMemoryDomain::LocalNvme)
                 .occupied_bytes,
             2048
+        );
+
+        use crate::family::kv_format::{KvFormat, KvRowShape};
+        use crate::family::step::layout::StepStateLayout;
+        let disk_dir = tempfile::tempdir().expect("tempdir for disk tier");
+        let layout = StepStateLayout::builder(4_096)
+            .recurrent(2, 64, 256)
+            .attention_uniform(
+                2,
+                KvFormat::F16,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 64,
+                },
+                None,
+            )
+            .finalize()
+            .unwrap();
+        let tier = test_disk_tier(disk_dir.path(), &layout, "cross-engine-ledger", Vec::new());
+        let custom_disk_ledger = Arc::new(ResourceLedger::discrete(0, 1 << 30));
+        let mut disk_exec = SerialDecode::new(LayoutStepper::new(layout), vec![1], 4, 64)
+            .with_reuse(256, None, |_| Ok(()))
+            .with_disk_tier(tier)
+            .with_resource_ledger(Arc::clone(&custom_disk_ledger));
+        let shared_budget = disk_exec
+            .shared_disk_budget()
+            .expect("SerialDecode with StepDiskTier exposes SharedDiskBudget");
+        shared_budget.reconcile_tier(
+            crate::family::kv_disk::SharedDiskTier::KvDisk,
+            0,
+            8192,
+            0,
+            0,
+        );
+        assert_eq!(
+            custom_disk_ledger.snapshot().local_nvme().occupied_bytes,
+            8192
         );
     }
 

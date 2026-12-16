@@ -1350,9 +1350,11 @@ fn work_loaded<E: ExecutorOps>(
     if let Some(tel) = executor.session_park_telemetry_arc() {
         let _ = shared.session_park.set(tel);
     }
+    let disk_budget = executor.shared_disk_budget();
     let resolved_ledger = executor.resource_ledger_arc().or_else(|| {
         (crate::family::mem::resource_ledger::resource_audit_enabled()
-            || shared.session_park.get().is_some())
+            || shared.session_park.get().is_some()
+            || disk_budget.is_some())
         .then(|| {
             Arc::new(
                 crate::family::mem::resource_ledger::ResourceLedger::from_current_host(0, 0, 0),
@@ -1360,6 +1362,9 @@ fn work_loaded<E: ExecutorOps>(
         })
     });
     if let Some(ledger) = resolved_ledger {
+        if let Some(budget) = disk_budget {
+            budget.attach_resource_ledger(&ledger);
+        }
         if let Some(tel) = shared.session_park.get() {
             tel.attach_resource_ledger(Arc::clone(&ledger));
         }

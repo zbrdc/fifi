@@ -221,7 +221,8 @@ impl QwenResidentStep<'_> {
             &self.load_identity(),
             retained,
             self.park.as_mut(),
-        );
+        )
+        .map(|d| d.with_resource_ledger(&self.ledger));
         self.log_host_budget();
     }
 

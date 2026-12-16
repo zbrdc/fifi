@@ -743,6 +743,10 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
         _ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,
     ) {
     }
+    /// Shared physical NVMe budget (`KvDisk` + Honeycomb) owned by this part host, when armed.
+    fn shared_disk_budget(&mut self) -> Option<Arc<crate::family::kv_disk::SharedDiskBudget>> {
+        None
+    }
     /// Cancels an active copy-stream H2D restore on an inactive `part`, resetting device state.
     fn abort_part_h2d_restore(&mut self, _part: &mut Self::Part, _st: &mut DecodeSession) {}
 }
@@ -5830,6 +5834,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         &self,
     ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
         Some(Arc::clone(&self.ledger))
+    }
+
+    fn shared_disk_budget(&mut self) -> Option<Arc<crate::family::kv_disk::SharedDiskBudget>> {
+        PartHost::shared_disk_budget(&mut self.step)
     }
 
     fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {

@@ -4959,6 +4959,8 @@ impl DiskWriteReservation {
                 ledger.settle_locked(lock, self.reserved_bytes, actual_bytes)
             });
         }
+        drop(inner);
+        self.budget.sync_resource_ledger();
     }
 
     /// Atomically releases `in_flight_bytes` and reconciles a delta-tracked tier (such as content-
@@ -4989,6 +4991,8 @@ impl DiskWriteReservation {
                 ledger.settle_to_committed_locked(lock, self.reserved_bytes, total_committed)
             });
         }
+        drop(inner);
+        self.budget.sync_resource_ledger();
     }
 
     /// Cancels an uncommitted in-flight reservation immediately, releasing 100% of its credits.
@@ -5010,6 +5014,8 @@ impl Drop for DiskWriteReservation {
                     ledger.cancel_locked(lock, self.reserved_bytes)
                 });
             }
+            drop(inner);
+            self.budget.sync_resource_ledger();
         }
     }
 }
@@ -5040,7 +5046,9 @@ impl Drop for DiskReaderFence {
 /// independently assumes ownership of the same physical disk capacity.
 #[derive(Debug)]
 pub(crate) struct SharedDiskBudget {
+    ledger_source_id: u64,
     inner: Mutex<SharedDiskBudgetInner>,
+    ledgers: Mutex<Vec<std::sync::Weak<crate::family::mem::resource_ledger::ResourceLedger>>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -5086,6 +5094,8 @@ impl SharedDiskBudget {
             (0, hc)
         };
         Arc::new(Self {
+            ledger_source_id:
+                crate::family::mem::resource_ledger::ResourceLedger::next_local_nvme_source_id(),
             inner: Mutex::new(SharedDiskBudgetInner {
                 total_quota_bytes,
                 kv_disk: TierDiskAccounting {
@@ -5104,12 +5114,15 @@ impl SharedDiskBudget {
                 ledger: None,
                 honeycomb_slabs: HashMap::new(),
             }),
+            ledgers: Mutex::new(Vec::new()),
         })
     }
 
     #[cfg(test)]
     pub(crate) fn shared_for_test(total_quota_bytes: u64) -> Arc<Self> {
         Arc::new(Self {
+            ledger_source_id:
+                crate::family::mem::resource_ledger::ResourceLedger::next_local_nvme_source_id(),
             inner: Mutex::new(SharedDiskBudgetInner {
                 total_quota_bytes,
                 kv_disk: TierDiskAccounting {
@@ -5128,6 +5141,7 @@ impl SharedDiskBudget {
                 ledger: None,
                 honeycomb_slabs: HashMap::new(),
             }),
+            ledgers: Mutex::new(Vec::new()),
         })
     }
 
@@ -5136,22 +5150,25 @@ impl SharedDiskBudget {
         NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub(crate) fn set_honeycomb_slab_accounting(
+    /// Registers a physical [`crate::family::mem::resource_ledger::ResourceLedger`] to receive
+    /// authoritative local NVMe quota, physical, in-flight, and reclaimable byte updates across
+    /// both `KvDisk` and Honeycomb spill tiers.
+    pub(crate) fn attach_resource_ledger(
         &self,
-        source_id: u64,
-        accounting: crate::family::expert_bank::host_tier::SlabPhysicalAccounting,
+        ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,
     ) {
-        self.lock().honeycomb_slabs.insert(source_id, accounting);
+        let weak = Arc::downgrade(ledger);
+        {
+            let mut guard = self.ledgers.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|w| w.strong_count() > 0 && !w.ptr_eq(&weak));
+            guard.push(weak);
+        }
+        self.sync_resource_ledger();
     }
 
-    pub(crate) fn remove_honeycomb_slab_accounting(&self, source_id: u64) {
-        self.lock().honeycomb_slabs.remove(&source_id);
-    }
-
-    pub(crate) fn aggregated_honeycomb_slab_accounting(
-        &self,
+    fn aggregate_slabs_locked(
+        inner: &SharedDiskBudgetInner,
     ) -> Option<crate::family::expert_bank::host_tier::SlabPhysicalAccounting> {
-        let inner = self.lock();
         if inner.honeycomb_slabs.is_empty() {
             return None;
         }
@@ -5160,6 +5177,72 @@ impl SharedDiskBudget {
             total = total.saturating_add(acct);
         }
         Some(total)
+    }
+
+    /// Pushes current `KvDisk` + Honeycomb slab accounting into all attached live `ResourceLedger`s
+    /// without holding any `SharedDiskBudget` lock across the ledger update.
+    pub(crate) fn sync_resource_ledger(&self) {
+        let live: Vec<Arc<crate::family::mem::resource_ledger::ResourceLedger>> = {
+            let mut guard = self.ledgers.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_empty() {
+                return;
+            }
+            let mut out = Vec::with_capacity(guard.len());
+            guard.retain(|w| {
+                if let Some(arc) = w.upgrade() {
+                    out.push(arc);
+                    true
+                } else {
+                    false
+                }
+            });
+            out
+        };
+        if live.is_empty() {
+            return;
+        }
+        let (shared, slab) = self.snapshot_and_honeycomb_slab();
+        let input = match slab {
+            Some(ref s) => {
+                crate::family::mem::resource_ledger::LocalNvmeBudgetInput::from_shared_disk_and_slab(
+                    &shared, s,
+                )
+            }
+            None => {
+                crate::family::mem::resource_ledger::LocalNvmeBudgetInput::from_shared_disk_snapshot(
+                    &shared,
+                    shared.honeycomb_used_bytes,
+                )
+            }
+        };
+        for ledger in live {
+            ledger.record_local_nvme_budget_for(self.ledger_source_id, input);
+        }
+    }
+
+    pub(crate) fn set_honeycomb_slab_accounting(
+        &self,
+        source_id: u64,
+        accounting: crate::family::expert_bank::host_tier::SlabPhysicalAccounting,
+    ) {
+        {
+            self.lock().honeycomb_slabs.insert(source_id, accounting);
+        }
+        self.sync_resource_ledger();
+    }
+
+    pub(crate) fn remove_honeycomb_slab_accounting(&self, source_id: u64) {
+        {
+            self.lock().honeycomb_slabs.remove(&source_id);
+        }
+        self.sync_resource_ledger();
+    }
+
+    pub(crate) fn aggregated_honeycomb_slab_accounting(
+        &self,
+    ) -> Option<crate::family::expert_bank::host_tier::SlabPhysicalAccounting> {
+        let inner = self.lock();
+        Self::aggregate_slabs_locked(&inner)
     }
 
     pub(crate) fn kv_disk_quota_bytes(&self) -> u64 {
@@ -5176,13 +5259,16 @@ impl SharedDiskBudget {
         if bytes == 0 || identity == (0, 0) {
             return;
         }
-        let mut inner = self.lock();
-        inner.failed_unlinks.push(FailedUnlinkCharge {
-            path: path.to_path_buf(),
-            bytes,
-            dev: identity.0,
-            ino: identity.1,
-        });
+        {
+            let mut inner = self.lock();
+            inner.failed_unlinks.push(FailedUnlinkCharge {
+                path: path.to_path_buf(),
+                bytes,
+                dev: identity.0,
+                ino: identity.1,
+            });
+        }
+        self.sync_resource_ledger();
     }
 
     /// Records the physical filesystem backing `dir` and the host reserve that must remain free
@@ -5449,6 +5535,8 @@ impl SharedDiskBudget {
         }
         let acc = inner.tier_mut(tier);
         acc.in_flight_bytes = acc.in_flight_bytes.saturating_add(bytes);
+        drop(inner);
+        self.sync_resource_ledger();
         Ok(DiskWriteReservation {
             budget: Arc::clone(self),
             tier,
@@ -5511,12 +5599,15 @@ impl SharedDiskBudget {
         prev_evictions: u64,
         new_evictions: u64,
     ) {
-        let mut inner = self.lock();
-        inner.kv_root_committed.insert(root_key, new_used);
-        inner
-            .kv_disk
-            .reconcile_tracked(prev_used, new_used, prev_evictions, new_evictions);
-        inner.sync_ledger_committed();
+        {
+            let mut inner = self.lock();
+            inner.kv_root_committed.insert(root_key, new_used);
+            inner
+                .kv_disk
+                .reconcile_tracked(prev_used, new_used, prev_evictions, new_evictions);
+            inner.sync_ledger_committed();
+        }
+        self.sync_resource_ledger();
     }
 
     /// Reconciles delta changes from a tier (adding newly committed bytes or releasing evicted ones)
@@ -5530,18 +5621,27 @@ impl SharedDiskBudget {
         prev_evictions: u64,
         new_evictions: u64,
     ) {
-        let mut inner = self.lock();
-        inner
-            .tier_mut(tier)
-            .reconcile_tracked(prev_used, new_used, prev_evictions, new_evictions);
-        inner.sync_ledger_committed();
+        {
+            let mut inner = self.lock();
+            inner.tier_mut(tier).reconcile_tracked(
+                prev_used,
+                new_used,
+                prev_evictions,
+                new_evictions,
+            );
+            inner.sync_ledger_committed();
+        }
+        self.sync_resource_ledger();
     }
 
     /// Explicitly releases committed bytes belonging to evicted, purged, or closed entries.
     pub(crate) fn release_committed(&self, tier: SharedDiskTier, bytes: u64) {
-        let mut inner = self.lock();
-        inner.tier_mut(tier).release_committed(bytes);
-        inner.sync_ledger_committed();
+        {
+            let mut inner = self.lock();
+            inner.tier_mut(tier).release_committed(bytes);
+            inner.sync_ledger_committed();
+        }
+        self.sync_resource_ledger();
     }
 
     /// Releases committed bytes for an evicted entry and records `evictions` contention events.
@@ -5551,11 +5651,14 @@ impl SharedDiskBudget {
         bytes: u64,
         evictions: u64,
     ) {
-        let mut inner = self.lock();
-        let acc = inner.tier_mut(tier);
-        acc.release_committed(bytes);
-        acc.evictions = acc.evictions.saturating_add(evictions);
-        inner.sync_ledger_committed();
+        {
+            let mut inner = self.lock();
+            let acc = inner.tier_mut(tier);
+            acc.release_committed(bytes);
+            acc.evictions = acc.evictions.saturating_add(evictions);
+            inner.sync_ledger_committed();
+        }
+        self.sync_resource_ledger();
     }
 
     pub(crate) fn record_eviction(&self, tier: SharedDiskTier, evictions: u64) {
@@ -5683,16 +5786,24 @@ impl SharedDiskBudget {
     }
 
     pub(crate) fn set_honeycomb_state(&self, used_bytes: u64, evictions: u64) {
-        let mut inner = self.lock();
-        let hc = &mut inner.honeycomb;
-        hc.reported_used_bytes = used_bytes.max(hc.committed_reserved_bytes);
-        hc.evictions = hc.evictions.max(evictions);
+        {
+            let mut inner = self.lock();
+            let hc = &mut inner.honeycomb;
+            hc.reported_used_bytes = used_bytes.max(hc.committed_reserved_bytes);
+            hc.evictions = hc.evictions.max(evictions);
+        }
+        self.sync_resource_ledger();
     }
 
-    pub(crate) fn snapshot(&self) -> SharedDiskBudgetSnapshot {
+    fn snapshot_and_honeycomb_slab(
+        &self,
+    ) -> (
+        SharedDiskBudgetSnapshot,
+        Option<crate::family::expert_bank::host_tier::SlabPhysicalAccounting>,
+    ) {
         let mut inner = self.lock();
         inner.reconcile_failed_unlinks();
-        SharedDiskBudgetSnapshot {
+        let snap = SharedDiskBudgetSnapshot {
             total_quota_bytes: inner.total_quota_bytes,
             kv_disk_quota_bytes: inner.kv_disk.quota_bytes,
             honeycomb_quota_bytes: inner.honeycomb.quota_bytes,
@@ -5706,6 +5817,27 @@ impl SharedDiskBudget {
                 .kv_disk
                 .evictions
                 .saturating_add(inner.honeycomb.evictions),
+        };
+        let slab = Self::aggregate_slabs_locked(&inner);
+        (snap, slab)
+    }
+
+    pub(crate) fn snapshot(&self) -> SharedDiskBudgetSnapshot {
+        self.snapshot_and_honeycomb_slab().0
+    }
+}
+
+impl Drop for SharedDiskBudget {
+    fn drop(&mut self) {
+        for weak in self
+            .ledgers
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
+            if let Some(ledger) = weak.upgrade() {
+                ledger.clear_local_nvme_budget_for(self.ledger_source_id);
+            }
         }
     }
 }

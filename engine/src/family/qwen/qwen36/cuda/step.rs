@@ -748,7 +748,7 @@ impl<'a> QwenResidentStep<'a> {
             res.dims.shape.attn.theta,
             &PrefixIdentity::default(),
         )?;
-        let step = Self {
+        let mut step = Self {
             pins,
             graph: None,
             #[cfg(feature = "research-activation")]
@@ -821,13 +821,13 @@ impl<'a> QwenResidentStep<'a> {
             forked_experts: options.forked_experts,
             pending_prefix: None,
             park,
-            ledger: Arc::clone(&ledger),
+            ledger,
             accounting: crate::family::mem::accounting_report::AccountingSlot::new(),
         };
         if let Some(ref p) = step.park {
-            p.telemetry_arc().attach_resource_ledger(ledger);
+            p.telemetry_arc()
+                .attach_resource_ledger(Arc::clone(&step.ledger));
         }
-        let mut step = step;
         step.refill_prefill_report();
         Ok(step)
     }

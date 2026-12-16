@@ -1794,10 +1794,20 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
     ) {
         self.ledger = Arc::clone(ledger);
         self.stepper.bind_resource_ledger(ledger);
+        if let Some(disk) = self.disk.as_mut() {
+            disk.attach_resource_ledger(ledger);
+        }
         if let Some(park) = self.park.as_ref() {
             park.telemetry_arc()
                 .attach_resource_ledger(Arc::clone(ledger));
         }
+    }
+
+    fn shared_disk_budget(&mut self) -> Option<Arc<crate::family::kv_disk::SharedDiskBudget>> {
+        self.disk
+            .as_mut()
+            .map(HostStoreDisk::ensure_shared_budget)
+            .or_else(|| self.park.as_ref().and_then(|p| p.shared_disk_budget()))
     }
 }
 
@@ -1857,24 +1867,19 @@ pub(crate) fn pooled_reuse_gguf_disk<D: PooledDeviceStep>(
     };
     let mut disk = if let Some((ref resolved, origin)) = planned_kv {
         let effective_resolved = shared_disk.as_ref().map_or(resolved, |(adj, _)| adj);
-        let weights_hex = crate::weights::sha256_hex(
-            &crate::weights::gguf_identity_digest(header, gguf_path, None).map_err(|error| {
-                EngError::Checkpoint(format!("{} prefix identity: {error}", D::OPERATION))
-            })?,
-        );
-        crate::family::step::state_disk::open_host_store_disk_resolved(
+        crate::family::step::state_disk::open_gguf_host_store_disk_resolved(
             D::OPERATION,
             adapter,
-            "cuda.single-card",
             effective_resolved,
             origin,
-            weights_hex,
+            gguf_path,
+            header,
             text_identity,
             &shape,
             position_encoding,
             numeric_path,
             slots,
-        )
+        )?
     } else {
         None
     };
@@ -1971,7 +1976,7 @@ fn finish_pooled_step_host_inner<D: PooledDeviceStep>(
     allow_single: bool,
     shape: SnapshotShape,
     prefix_limits: StoreLimits,
-    disk: Option<HostStoreDisk>,
+    mut disk: Option<HostStoreDisk>,
     park: Option<SessionParkStore>,
     ledger_override: Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>>,
 ) -> Result<BuiltPooledStep<D>, EngError> {
@@ -2009,6 +2014,9 @@ fn finish_pooled_step_host_inner<D: PooledDeviceStep>(
         Arc::new(crate::family::mem::resource_ledger::ResourceLedger::from_current_host(0, 0, 0))
     });
     stepper.bind_resource_ledger(&ledger);
+    if let Some(disk_ref) = disk.as_mut() {
+        disk_ref.attach_resource_ledger(&ledger);
+    }
     if let Some(park_ref) = park.as_ref() {
         park_ref
             .telemetry_arc()

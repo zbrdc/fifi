@@ -34,7 +34,10 @@
 
 use super::prefix::{CudaPrefillPath, CudaSavedPrefix, entry_bytes, stored_prefix_report};
 use super::step::{ChunkVerdict, QwenResidentStep};
-use crate::family::kv_disk::DiskOwner;
+use crate::family::{
+    kv_disk::{DiskOwner, SharedDiskBudget},
+    session_park::shared_disk_and_park_budget,
+};
 use crate::{
     EngError,
     family::{
@@ -309,6 +312,10 @@ impl ExecutorOps for QwenResidentStep<'_> {
 
     fn has_disk_tier(&self) -> bool {
         DiskOwner::disk_ref(self).is_some()
+    }
+
+    fn shared_disk_budget(&mut self) -> Option<Arc<SharedDiskBudget>> {
+        shared_disk_and_park_budget(self.disk.as_mut(), self.park.as_ref())
     }
 
     fn resource_ledger_arc(&self) -> Option<Arc<ResourceLedger>> {
