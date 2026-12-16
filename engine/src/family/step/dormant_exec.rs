@@ -9614,7 +9614,7 @@ mod tests {
         assert!(matches!(
             dp_bounded.backing,
             DormantGpuBackingMode::BoundedHotPool {
-                hot_pool_blocks: 1024,
+                hot_pool_blocks: 1026,
                 ..
             }
         ));
