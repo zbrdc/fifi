@@ -653,6 +653,91 @@ fn plan_raon1_demand(
     })
 }
 
+/// Step architecture geometry passed to [`resolve_dormant_kv_bytes`].
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(
+        dead_code,
+        reason = "fields are read only when feature native-cuda resolves dormant step reserve"
+    )
+)]
+struct DormantReserveSpec {
+    family: &'static str,
+    counts: [usize; 4],
+    heads: [usize; 3],
+    q8_kv: bool,
+    rope: (usize, [u32; 4], f32, f32, usize),
+    target_kv: usize,
+    sessions: usize,
+    exact_sessions: bool,
+    piece_rows: usize,
+    sliding: bool,
+}
+
+#[cfg(feature = "native-cuda")]
+fn resolve_dormant_kv_bytes_with_cfg(
+    engine: &EngineConfig,
+    eligible: bool,
+    desc: DormantReserveSpec,
+    dense_kv: u64,
+    cfg: Option<&crate::family::step::dormant_exec::DormantExecConfig>,
+) -> Result<(bool, u64, u64, u64), String> {
+    if !eligible || desc.sliding {
+        return Ok((false, dense_kv, 0, 0));
+    }
+    let spec = crate::family::step::dormant_exec::StepPlanSpec::from_parts(
+        desc.family,
+        desc.counts,
+        desc.heads,
+        desc.q8_kv,
+        desc.rope,
+    );
+    let plan = match cfg {
+        Some(c) => crate::family::step::dormant_exec::dormant_startup_gpu_reserve_plan_with_cfg(
+            &spec,
+            c,
+            desc.target_kv,
+            desc.sessions,
+            desc.exact_sessions,
+            desc.piece_rows,
+        ),
+        None => crate::family::step::dormant_exec::dormant_startup_gpu_reserve_plan(
+            &spec,
+            desc.target_kv,
+            desc.sessions,
+            desc.exact_sessions,
+            desc.piece_rows,
+        ),
+    }
+    .map_err(|e| map_eng_err(engine, e))?;
+    Ok(match plan {
+        Some(dp) => (
+            true,
+            dp.gpu_total_bytes,
+            dp.host_pinned_staging_bytes,
+            dp.host_park_commitment_bytes,
+        ),
+        None => (false, dense_kv, 0, 0),
+    })
+}
+
+fn resolve_dormant_kv_bytes(
+    engine: &EngineConfig,
+    eligible: bool,
+    desc: DormantReserveSpec,
+    dense_kv: u64,
+) -> Result<(bool, u64, u64, u64), String> {
+    #[cfg(feature = "native-cuda")]
+    {
+        resolve_dormant_kv_bytes_with_cfg(engine, eligible, desc, dense_kv, None)
+    }
+    #[cfg(not(feature = "native-cuda"))]
+    {
+        let _ = (engine, eligible, desc);
+        Ok((false, dense_kv, 0, 0))
+    }
+}
+
 fn plan_q36_demand(
     engine: &EngineConfig,
     dense_only: bool,
@@ -780,45 +865,25 @@ fn plan_q36_demand(
         .unwrap_or(Q36_MAX_CONTEXT_FLOOR);
     let delta_state = delta_state_bytes(&QWEN3_6_35B_A3B).map_err(|e| map_eng_err(engine, e))?;
     let tiered = engine.qwen36.as_ref().and_then(|q| q.tiered);
-    #[cfg(feature = "native-cuda")]
-    let dormant_bounded_plan = if !is_mlx && tiered.is_none() && matches!(kv_mode, KvDtype::Q8) {
-        let max_seqs_opt = engine.qwen36.as_ref().and_then(|q| q.max_seqs);
-        let sessions = max_seqs_opt.unwrap_or(1);
-        let exact_sessions = max_seqs_opt.is_some();
-        let plan_spec = crate::family::step::dormant_exec::StepPlanSpec::from_parts(
-            "qwen",
-            [30, 0, 0, 10],
-            [16, 2, 256],
-            true,
-            (ROTARY_DIM as usize, [0; 4], 10_000_000.0, 1.0, 262_144),
-        );
-        crate::family::step::dormant_exec::dormant_startup_gpu_reserve_plan(
-            &plan_spec,
-            ctx as usize,
-            sessions,
-            exact_sessions,
-            256,
-        )
-        .map_err(|e| map_eng_err(engine, e))?
-    } else {
-        None
-    };
-    #[cfg(not(feature = "native-cuda"))]
-    let dormant_bounded_plan: Option<()> = None;
-    #[cfg(feature = "native-cuda")]
-    let (kv_bytes, dormant_host_pinned, dormant_host_park) = match dormant_bounded_plan {
-        Some(dp) => (
-            dp.gpu_total_bytes,
-            dp.host_pinned_staging_bytes,
-            dp.host_park_commitment_bytes,
-        ),
-        None => (kv_per_pos.saturating_mul(u64::from(ctx)), 0, 0),
-    };
-    #[cfg(not(feature = "native-cuda"))]
-    let (kv_bytes, dormant_host_pinned, dormant_host_park) = {
-        let _ = dormant_bounded_plan;
-        (kv_per_pos.saturating_mul(u64::from(ctx)), 0_u64, 0_u64)
-    };
+    let max_seqs_opt = engine.qwen36.as_ref().and_then(|q| q.max_seqs);
+    let (dormant_bounded, kv_bytes, dormant_host_pinned, dormant_host_park) =
+        resolve_dormant_kv_bytes(
+            engine,
+            !is_mlx && tiered.is_none() && matches!(kv_mode, KvDtype::Q8),
+            DormantReserveSpec {
+                family: "qwen",
+                counts: [30, 0, 0, 10],
+                heads: [16, 2, 256],
+                q8_kv: matches!(kv_mode, KvDtype::Q8),
+                rope: (ROTARY_DIM as usize, [0; 4], 10_000_000.0, 1.0, 262_144),
+                target_kv: ctx as usize,
+                sessions: max_seqs_opt.unwrap_or(1),
+                exact_sessions: max_seqs_opt.is_some(),
+                piece_rows: 256,
+                sliding: false,
+            },
+            kv_per_pos.saturating_mul(u64::from(ctx)),
+        )?;
     let inference_state_bytes = delta_state.saturating_add(kv_bytes);
     let workspace_and_peak_bytes = DEVICE.part_charge.saturating_add(DEVICE.spare_min);
     let staging_peak = largest_tensor.min(DEVICE.part_charge);
@@ -878,7 +943,7 @@ fn plan_q36_demand(
                 .saturating_add(persistent_base)
                 .saturating_add(DEVICE.load_headroom)
                 .saturating_add(DEVICE.admission_margin);
-            let device_reserve = if dormant_bounded_plan.is_some() {
+            let device_reserve = if dormant_bounded {
                 base_non_kv
                     .checked_add(kv_bytes)
                     .ok_or_else(|| refuse_plan(engine, "bounded dormant device reserve overflow"))?

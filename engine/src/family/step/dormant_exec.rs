@@ -7380,6 +7380,37 @@ pub(crate) fn plan_dormant_physical_backing(
     })
 }
 
+/// Computes the startup GPU reserve plan using an explicit `DormantExecConfig` (zero env reads).
+pub(crate) fn dormant_startup_gpu_reserve_plan_with_cfg(
+    spec: &StepPlanSpec,
+    cfg: &DormantExecConfig,
+    target_kv: usize,
+    sessions: usize,
+    exact_sessions: bool,
+    prefill_chunk_rows: usize,
+) -> Result<Option<DormantPhysicalPlan>, EngError> {
+    if !cfg.compact_vram || cfg.peer.is_some() || (exact_sessions && sessions > 1) {
+        return Ok(None);
+    }
+    let q8_kv = spec.q8_kv()?;
+    let bt = cfg.block_tokens.max(1);
+    if !bounded_hot_geometry_ok(spec, q8_kv, bt)
+        || !sparse_bounded_geometry_ok(spec, cfg, target_kv)
+    {
+        return Ok(None);
+    }
+    let hot_pool_blocks = bounded_hot_pool_blocks(cfg, prefill_chunk_rows);
+    if hot_pool_blocks >= target_kv.div_ceil(bt) {
+        return Ok(None);
+    }
+    let inputs = DormantPhysicalInputs::probe(Some(cfg), prefill_chunk_rows)?;
+    let plan = plan_dormant_physical_backing(spec, cfg, q8_kv, target_kv, 1, inputs)?;
+    match plan.backing {
+        DormantGpuBackingMode::BoundedHotPool { .. } => Ok(Some(plan)),
+        DormantGpuBackingMode::Dense => Ok(None),
+    }
+}
+
 /// Computes the startup GPU reserve plan when bounded hot-pool dormant recall is armed so weight
 /// loaders (`qwen/cuda/serve.rs`) and server admission (`server/admission.rs`) reserve the actual
 /// physical hot-pool + staging footprint rather than dense full-context KV bytes.
@@ -7393,26 +7424,14 @@ pub(crate) fn dormant_startup_gpu_reserve_plan(
     let Some(cfg) = DormantExecConfig::from_env()? else {
         return Ok(None);
     };
-    if !cfg.compact_vram || cfg.peer.is_some() || (exact_sessions && sessions > 1) {
-        return Ok(None);
-    }
-    let q8_kv = spec.q8_kv()?;
-    let bt = cfg.block_tokens.max(1);
-    if !bounded_hot_geometry_ok(spec, q8_kv, bt)
-        || !sparse_bounded_geometry_ok(spec, &cfg, target_kv)
-    {
-        return Ok(None);
-    }
-    let hot_pool_blocks = bounded_hot_pool_blocks(&cfg, prefill_chunk_rows);
-    if hot_pool_blocks >= target_kv.div_ceil(bt) {
-        return Ok(None);
-    }
-    let inputs = DormantPhysicalInputs::probe(Some(&cfg), prefill_chunk_rows)?;
-    let plan = plan_dormant_physical_backing(spec, &cfg, q8_kv, target_kv, 1, inputs)?;
-    match plan.backing {
-        DormantGpuBackingMode::BoundedHotPool { .. } => Ok(Some(plan)),
-        DormantGpuBackingMode::Dense => Ok(None),
-    }
+    dormant_startup_gpu_reserve_plan_with_cfg(
+        spec,
+        &cfg,
+        target_kv,
+        sessions,
+        exact_sessions,
+        prefill_chunk_rows,
+    )
 }
 
 /// Resolves startup GPU KV reserve bytes through [`dormant_startup_gpu_reserve_plan`] when
@@ -8574,11 +8593,10 @@ pub(crate) fn le_f32(values: &[f32]) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn test_dormant_config(peer: Option<PeerTierConfig>) -> DormantExecConfig {
-        DormantExecConfig {
+impl DormantExecConfig {
+    /// Deterministic test configuration with bounded compaction off until enabled by caller.
+    pub(crate) fn for_test() -> Self {
+        Self {
             mode: DormantMode::Exact,
             block_tokens: 128,
             sink_blocks: 1,
@@ -8601,7 +8619,19 @@ mod tests {
             park_budget_bytes: 16 * 1024 * 1024,
             nvme_dir: None,
             nvme_max_bytes: None,
+            peer: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dormant_config(peer: Option<PeerTierConfig>) -> DormantExecConfig {
+        DormantExecConfig {
             peer,
+            ..DormantExecConfig::for_test()
         }
     }
 
