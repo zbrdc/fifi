@@ -1171,6 +1171,11 @@ impl StepDormantExecutor {
             if pos + 1 >= bounded.hot_pool_rows || self.has_any_cold_blocks() {
                 return false;
             }
+            if self.config.mode == DormantMode::Sparse
+                && pos >= self.config.sink + self.config.recent
+            {
+                return false;
+            }
             let bt = self.config.block_tokens;
             let num_blocks = pos.div_ceil(bt);
             let append_blk = pos / bt;
@@ -1227,6 +1232,11 @@ impl StepDormantExecutor {
         if let Some(ha) = &bounded.host_attn {
             ha.borrow_mut().drain_pending()?;
         }
+        if let Some(sparse) = &self.sparse {
+            sparse.note_restore(0);
+        }
+        self.invalidate_all_reuse();
+        self.force_adaptive_next.set(true);
         let bt = self.config.block_tokens;
         let full_blocks = self.full_cache_rows.div_ceil(bt);
         let hot_plane_bytes =
@@ -1932,6 +1942,28 @@ impl StepDormantExecutor {
                     v_rows,
                 )?;
             }
+            if let Some(sparse) = &self.sparse {
+                let plane_idx = sparse.plane_of(cache.slot).ok_or_else(|| {
+                    bad_request(format!("attention slot {} out of range", cache.slot))
+                })?;
+                io.ctx.sparse_sketch(
+                    io.stream,
+                    SparseSketchShape {
+                        rows: n,
+                        n_kv_head: hkv,
+                        head_dim: hd,
+                        rank: self.config.rank,
+                        cells: self.full_cache_rows,
+                    },
+                    SparseSketchData {
+                        k: k_rows,
+                        basis: sparse.basis_range()?,
+                        sketch: sparse.sketch_plane(plane_idx)?,
+                    },
+                    pos_word,
+                    status_word,
+                )?;
+            }
             let visible_end = p0 + n;
             if self.is_linear_hot_prefix(cache.slot, visible_end) {
                 return self.launch_dense_q8_decode(
@@ -1945,6 +1977,24 @@ impl StepDormantExecutor {
                     part,
                     attended,
                     kv_len_word,
+                );
+            }
+            if n == 1
+                && self.config.mode == DormantMode::Sparse
+                && let Some(sparse) = &self.sparse
+                && sparse.sketch_covers(p0)
+                && visible_end > self.config.sink + self.config.recent
+            {
+                return self.launch_sparse_decode(
+                    io,
+                    dims,
+                    cache,
+                    p0,
+                    query,
+                    proj,
+                    attended,
+                    pos_word,
+                    status_word,
                 );
             }
             return self.run_bounded_paged_attention(
@@ -2288,6 +2338,7 @@ impl StepDormantExecutor {
             k_rows,
             v_rows,
         )?;
+        self.sketch_chunk(io.ctx, io.stream, cache.slot, k_rows, p0, n)?;
         let visible_end = p0 + n;
         if self.is_linear_hot_prefix(cache.slot, visible_end) {
             let code_bytes = hot_cells * hkv * hd;
@@ -6650,6 +6701,28 @@ fn bounded_hot_geometry_ok(spec: &StepPlanSpec, q8_kv: bool, block_tokens: usize
         && matches!(spec.head_dim, 128 | 256)
 }
 
+fn sparse_bounded_geometry_ok(
+    spec: &StepPlanSpec,
+    cfg: &DormantExecConfig,
+    logical_rows: usize,
+) -> bool {
+    cfg.mode != DormantMode::Sparse
+        || SparseGeometry {
+            n_q_head: spec.heads_q,
+            n_kv_head: spec.heads_kv,
+            head_dim: spec.head_dim,
+            layers: spec.attend_slots,
+            capacity: logical_rows,
+        }
+        .check(&SparseConfig {
+            rank: cfg.rank,
+            top_k: cfg.max_top_k,
+            sink: cfg.sink,
+            recent: cfg.recent,
+        })
+        .is_ok()
+}
+
 fn bounded_hot_pool_blocks(cfg: &DormantExecConfig, prefill_chunk_rows: usize) -> usize {
     let bt = cfg.block_tokens.max(1);
     let chunk_blocks = prefill_chunk_rows.div_ceil(bt).saturating_add(1);
@@ -6749,11 +6822,11 @@ pub(crate) fn plan_dormant_physical_backing(
     let hot_pool_blocks = bounded_hot_pool_blocks(cfg, inputs.prefill_chunk_rows);
     let gpu_cow_on =
         crate::family::session_park::gpu_cow_wanted_with_default(false).unwrap_or(false);
-    let use_bounded = cfg.mode == DormantMode::Exact
-        && cfg.compact_vram
+    let use_bounded = cfg.compact_vram
         && cfg.peer.is_none()
-        && (sessions <= 1 || gpu_cow_on)
+        && (sessions <= 1 || (cfg.mode == DormantMode::Exact && gpu_cow_on))
         && bounded_hot_geometry_ok(spec, q8_kv, bt)
+        && sparse_bounded_geometry_ok(spec, cfg, logical_rows)
         && hot_pool_blocks < logical_blocks;
 
     let (
@@ -6783,6 +6856,16 @@ pub(crate) fn plan_dormant_physical_backing(
         let working_set = paged_total
             .checked_add(wave_stage)
             .ok_or_else(|| EngError::MemoryPlan("dormant working set overflow".into()))?;
+        let sparse_bytes = if cfg.mode == DormantMode::Sparse {
+            let fixed = StepDormantExecutor::fixed_bytes(hkv, hd, cfg);
+            let per_pos = StepDormantExecutor::per_position_bytes(spec.attend_slots, hkv, cfg.rank);
+            (logical_rows as u64)
+                .checked_mul(per_pos)
+                .and_then(|v| v.checked_add(fixed))
+                .ok_or_else(|| EngError::MemoryPlan("dormant sparse bytes overflow".into()))?
+        } else {
+            0
+        };
         (
             DormantGpuBackingMode::BoundedHotPool {
                 hot_pool_blocks,
@@ -6793,7 +6876,7 @@ pub(crate) fn plan_dormant_physical_backing(
             gpu_kv,
             working_set,
             0_u64,
-            0_u64,
+            sparse_bytes,
             (page_cells / bt).max(1) as u64,
         )
     } else {
@@ -6941,16 +7024,14 @@ pub(crate) fn dormant_startup_gpu_reserve_plan(
     let Some(cfg) = DormantExecConfig::from_env()? else {
         return Ok(None);
     };
-    if cfg.mode != DormantMode::Exact
-        || !cfg.compact_vram
-        || cfg.peer.is_some()
-        || (exact_sessions && sessions > 1)
-    {
+    if !cfg.compact_vram || cfg.peer.is_some() || (exact_sessions && sessions > 1) {
         return Ok(None);
     }
     let q8_kv = spec.q8_kv();
     let bt = cfg.block_tokens.max(1);
-    if !bounded_hot_geometry_ok(spec, q8_kv, bt) {
+    if !bounded_hot_geometry_ok(spec, q8_kv, bt)
+        || !sparse_bounded_geometry_ok(spec, &cfg, target_kv)
+    {
         return Ok(None);
     }
     let hot_pool_blocks = bounded_hot_pool_blocks(&cfg, prefill_chunk_rows);
@@ -6981,24 +7062,21 @@ pub(crate) fn dormant_should_bypass_progressive_kv(
     let Some(cfg) = DormantExecConfig::from_env()? else {
         return Ok(false);
     };
-    if cfg.mode != DormantMode::Exact
-        || !cfg.compact_vram
-        || cfg.peer.is_some()
-        || (exact_sessions && sessions > 1)
-    {
+    if !cfg.compact_vram || cfg.peer.is_some() || (exact_sessions && sessions > 1) {
         return Ok(false);
     }
     let q8_kv = spec.q8_kv();
     let bt = cfg.block_tokens.max(1);
-    if !bounded_hot_geometry_ok(spec, q8_kv, bt) {
+    let target = requested.map_or(trained, |r| r.min(trained));
+    if !bounded_hot_geometry_ok(spec, q8_kv, bt) || !sparse_bounded_geometry_ok(spec, &cfg, target)
+    {
         return Ok(false);
     }
-    let target = requested.map_or(trained, |r| r.min(trained));
     let hot_pool_blocks = bounded_hot_pool_blocks(&cfg, prefill_chunk_rows);
     if hot_pool_blocks >= target.div_ceil(bt) {
         return Ok(false);
     }
-    if sessions <= 1 {
+    if sessions <= 1 || cfg.mode == DormantMode::Sparse {
         return Ok(true);
     }
     let per_pos = step_bytes_per_position(spec)?;
@@ -7517,11 +7595,11 @@ pub(crate) fn plan_step_rows_for_free_with_tiers(
         if let Some(cfg) = dormant {
             let bt = cfg.block_tokens.max(1);
             let hot_pool_blocks = bounded_hot_pool_blocks(cfg, dormant_inputs.prefill_chunk_rows);
-            let bounded_eligible = cfg.mode == DormantMode::Exact
-                && cfg.compact_vram
+            let bounded_eligible = cfg.compact_vram
                 && cfg.peer.is_none()
                 && candidate <= 1
-                && bounded_hot_geometry_ok(spec, q8_kv, bt);
+                && bounded_hot_geometry_ok(spec, q8_kv, bt)
+                && sparse_bounded_geometry_ok(spec, cfg, requested.unwrap_or(trained));
             let target_rows = if let Some(req) = requested {
                 req
             } else {
@@ -7563,7 +7641,40 @@ pub(crate) fn plan_step_rows_for_free_with_tiers(
                         (spec.attend_slots as u64).saturating_add(2),
                         upper_page_blocks as u64,
                     );
-                    let capped = candidate_upper.min(cap_by_cold);
+                    let cap_by_sparse_vram = if cfg.mode == DormantMode::Sparse {
+                        let hot_kv = (spec.attend_slots as u64).saturating_mul(2).saturating_mul(
+                            plane_bytes(hot_pool_blocks * bt, spec.heads_kv, spec.head_dim, true)
+                                as u64,
+                        );
+                        let page_cells = upper_page_blocks.saturating_mul(bt).max(bt);
+                        let paged_one =
+                            attn_q8_part_bytes(1, spec.heads_kv, spec.head_dim, PAGED_SPLITS)?
+                                as u64;
+                        let working = (BOUNDED_WAVE_Q_BATCH as u64)
+                            .saturating_mul(paged_one)
+                            .saturating_add(4_u64.saturating_mul(plane_bytes(
+                                page_cells,
+                                spec.heads_kv,
+                                spec.head_dim,
+                                true,
+                            )
+                                as u64));
+                        let fixed = base_fixed
+                            .saturating_add(dormant_fixed)
+                            .saturating_add(hot_kv)
+                            .saturating_add(working);
+                        let sparse_per_pos = StepDormantExecutor::per_position_bytes(
+                            spec.attend_slots,
+                            spec.heads_kv,
+                            cfg.rank,
+                        )
+                        .max(1);
+                        usize::try_from(device_budget.saturating_sub(fixed) / sparse_per_pos)
+                            .unwrap_or(usize::MAX)
+                    } else {
+                        usize::MAX
+                    };
+                    let capped = candidate_upper.min(cap_by_cold).min(cap_by_sparse_vram);
                     if capped < effective_floor {
                         return Err(EngError::MemoryPlan(format!(
                             "{}: dormant bounded physical capacity ({capped} rows) is below floor {effective_floor}",
@@ -9488,19 +9599,30 @@ mod tests {
         let keep_free = 256u64 << 20;
         let policy = crate::family::pooled_sessions::DynamicRecurrentReserveConfig::default();
 
-        // 1. Sparse mode with compact_vram=true accounts for temporary simultaneous full+hot backing.
-        let mut sparse_cfg = exact_dormant_cfg(64, 1024, Some(4096), true);
+        // 1a. Sparse mode with compact_vram=true on Q8 KV uses BoundedHotPool and accounts for
+        //     `gpu_sparse_bytes` (sketch + score planes) without full-context GPU KV allocation.
+        let mut sparse_cfg = exact_dormant_cfg(1024, 2048, Some(8192), true);
         sparse_cfg.mode = DormantMode::Sparse;
         let inputs = DormantPhysicalInputs {
-            host_avail_bytes: Some(16u64 << 30),
-            nvme_fs_free_bytes: Some(64u64 << 30),
+            host_avail_bytes: Some(32u64 << 30),
+            nvme_fs_free_bytes: Some(128u64 << 30),
             prefill_chunk_rows: 256,
         };
-        let dp = plan_dormant_physical_backing(&spec, &sparse_cfg, true, 32_768, 1, inputs)
-            .expect("sparse physical plan");
-        assert_eq!(dp.backing, DormantGpuBackingMode::Dense);
-        assert!(dp.gpu_simultaneous_bytes > 0);
-        assert!(dp.gpu_sparse_bytes > 0);
+        let dp_bounded =
+            plan_dormant_physical_backing(&spec, &sparse_cfg, true, 524_288, 1, inputs)
+                .expect("sparse bounded physical plan");
+        assert!(matches!(
+            dp_bounded.backing,
+            DormantGpuBackingMode::BoundedHotPool {
+                hot_pool_blocks: 1024,
+                ..
+            }
+        ));
+        assert_eq!(dp_bounded.gpu_simultaneous_bytes, 0);
+        assert!(dp_bounded.gpu_sparse_bytes > 0);
+        // Free VRAM covering hot KV + recall staging WITHOUT sparse sketch plane must fail closed.
+        let no_sparse_free =
+            keep_free + dp_bounded.gpu_kv_bytes + dp_bounded.gpu_recall_working_set_bytes;
         let sparse_per_pos = 10_880u64
             + StepDormantExecutor::per_position_bytes(
                 spec.attend_slots,
@@ -9509,17 +9631,15 @@ mod tests {
             );
         let sparse_fixed =
             StepDormantExecutor::fixed_bytes(spec.heads_kv, spec.head_dim, &sparse_cfg);
-        // Free VRAM covering dense + sparse WITHOUT simultaneous compact pool must fail closed.
-        let no_sim_free = keep_free + dp.gpu_kv_bytes + dp.gpu_sparse_bytes;
         let err = plan_step_rows_for_free_with_dormant(
             &spec,
             true,
             sparse_per_pos,
             sparse_fixed,
-            no_sim_free,
+            no_sparse_free,
             keep_free,
-            32_768,
-            Some(32_768),
+            524_288,
+            Some(524_288),
             512,
             1,
             true,
@@ -9531,12 +9651,73 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
-        // Adding simultaneous bytes admits cleanly.
-        let with_sim = plan_step_rows_for_free_with_dormant(
+        // Adding sparse plane bytes admits 512K cleanly on ~2.1 GiB free VRAM.
+        let with_sparse = plan_step_rows_for_free_with_dormant(
             &spec,
             true,
             sparse_per_pos,
             sparse_fixed,
+            no_sparse_free + dp_bounded.gpu_sparse_bytes,
+            keep_free,
+            524_288,
+            Some(524_288),
+            512,
+            1,
+            true,
+            false,
+            policy,
+            false,
+            Some(&sparse_cfg),
+            inputs,
+        )
+        .expect("sparse bounded 512K plan with sparse headroom");
+        assert_eq!(with_sparse.rows, 524_288);
+
+        // 1b. Sparse mode on non-bounded Q8 geometry (4:1 GQA instead of 8:1) falls back to Dense
+        //     and accounts for temporary simultaneous full+hot backing.
+        let mut gqa4_spec = spec.clone();
+        gqa4_spec.heads_q = 8;
+        let mut dense_sparse_cfg = exact_dormant_cfg(64, 1024, Some(4096), true);
+        dense_sparse_cfg.mode = DormantMode::Sparse;
+        let dp =
+            plan_dormant_physical_backing(&gqa4_spec, &dense_sparse_cfg, true, 32_768, 1, inputs)
+                .expect("sparse dense physical plan");
+        assert_eq!(dp.backing, DormantGpuBackingMode::Dense);
+        assert!(dp.gpu_simultaneous_bytes > 0);
+        assert!(dp.gpu_sparse_bytes > 0);
+        let dense_sparse_fixed = StepDormantExecutor::fixed_bytes(
+            gqa4_spec.heads_kv,
+            gqa4_spec.head_dim,
+            &dense_sparse_cfg,
+        );
+        // Free VRAM covering dense + sparse WITHOUT simultaneous compact pool must fail closed.
+        let no_sim_free = keep_free + dp.gpu_kv_bytes + dp.gpu_sparse_bytes;
+        let err = plan_step_rows_for_free_with_dormant(
+            &gqa4_spec,
+            true,
+            sparse_per_pos,
+            dense_sparse_fixed,
+            no_sim_free,
+            keep_free,
+            32_768,
+            Some(32_768),
+            512,
+            1,
+            true,
+            false,
+            policy,
+            false,
+            Some(&dense_sparse_cfg),
+            inputs,
+        )
+        .unwrap_err();
+        assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+        // Adding simultaneous bytes admits cleanly.
+        let with_sim = plan_step_rows_for_free_with_dormant(
+            &gqa4_spec,
+            true,
+            sparse_per_pos,
+            dense_sparse_fixed,
             no_sim_free + dp.gpu_simultaneous_bytes,
             keep_free,
             32_768,
@@ -9547,7 +9728,7 @@ mod tests {
             false,
             policy,
             false,
-            Some(&sparse_cfg),
+            Some(&dense_sparse_cfg),
             inputs,
         )
         .expect("sparse plan with simultaneous headroom");
