@@ -1757,6 +1757,17 @@ const INHOUSE_TYPES: [QuantType; 10] = [
     QuantType::Iq2S,
 ];
 
+const WINDOW_EXPERT_TYPES: [QuantType; 8] = [
+    QuantType::Q40,
+    QuantType::Q5K,
+    QuantType::Q3K,
+    QuantType::Q2K,
+    QuantType::Iq3Xxs,
+    QuantType::Iq3S,
+    QuantType::Iq4Xs,
+    QuantType::Iq1M,
+];
+
 fn quantize_test_rows(
     ctx: &CudaContext,
     stream: &DeviceStream,
@@ -1805,14 +1816,15 @@ fn check_rel_rms(label: &str, got: &[f32], want: &[f32], stride: usize, rows: us
     );
 }
 
-/// Host f64 reference for an in-house routed-expert matvec (plain or fused SwiGLU), returning
-/// `[n_used][stride]` floats.
+/// Host f64 reference for a routed-expert matvec (plain or fused SwiGLU), returning
+/// `[n_used][stride]` floats. Applies [`inhouse_q8_1_shift`] only for [`ExpertKernel::InHouse`].
 #[allow(
     clippy::too_many_arguments,
     reason = "host reference helper mirroring expert launch arguments"
 )]
 fn host_expert_reference(
     ty: QuantType,
+    kernel: ExpertKernel,
     w_bytes: &[u8],
     g_bytes: Option<&[u8]>,
     x_q8_bytes: &[u8],
@@ -1855,10 +1867,12 @@ fn host_expert_reference(
         let DecodedX { xq, block_sums } = &decoded_x[x_idx];
         let w = &deq[(id * rows + row) * k..][..k];
         let mut sum: f64 = w.iter().zip(xq).map(|(&wv, &xv)| f64::from(wv) * xv).sum();
-        let row_blocks = &raw[(id * rows + row) * row_bytes..];
-        for (b, (quantized, stored)) in block_sums.iter().enumerate() {
-            if let Some(shift) = inhouse_q8_1_shift(ty, row_blocks, b) {
-                sum += shift * (stored - quantized);
+        if kernel == ExpertKernel::InHouse {
+            let row_blocks = &raw[(id * rows + row) * row_bytes..];
+            for (b, (quantized, stored)) in block_sums.iter().enumerate() {
+                if let Some(shift) = inhouse_q8_1_shift(ty, row_blocks, b) {
+                    sum += shift * (stored - quantized);
+                }
             }
         }
         sum
@@ -1881,49 +1895,45 @@ fn host_expert_reference(
     out
 }
 
-#[test]
-fn inhouse_expert_matvec_matches_reference_across_all_ten_types() {
+fn verify_expert_matvec_modes(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    types: &[QuantType],
+    kernel: ExpertKernel,
+    (k, rows, stride): (usize, usize, usize),
+    cases: &[(&str, bool, bool, u8)],
+) {
     use crate::kernels::cuda::resident::matvec_gguf_f32::tests::fixture;
-    if !testkit::device_present("inhouse_expert_matvec_matches_reference_across_all_ten_types") {
-        return;
-    }
-    let ctx = CudaContext::new().expect("context");
-    let stream = ctx.stream().expect("stream");
-    let (k, rows, stride) = (512_usize, 64_usize, 64 + 37);
-    let ids = ids_buffer(&ctx, &IDS);
+    let ids = ids_buffer(ctx, &IDS);
     let x_shared_f32: Vec<f32> = (0..k)
         .map(|i| ((i * 7 % 29) as f32 - 14.0) * 0.01)
         .collect();
     let x_slot_f32: Vec<f32> = (0..N_USED * k)
         .map(|i| ((i * 11 % 31) as f32 - 15.0) * 0.01)
         .collect();
-    let (x_shared, x_shared_bytes) = quantize_test_rows(&ctx, &stream, &x_shared_f32, k, 1);
-    let (x_slot, x_slot_bytes) = quantize_test_rows(&ctx, &stream, &x_slot_f32, k, N_USED);
-    let x_shared_host = testkit::read_bytes(&ctx, &x_shared, x_shared_bytes);
-    let x_slot_host = testkit::read_bytes(&ctx, &x_slot, x_slot_bytes);
+    let (x_shared, x_shared_bytes) = quantize_test_rows(ctx, stream, &x_shared_f32, k, 1);
+    let (x_slot, x_slot_bytes) = quantize_test_rows(ctx, stream, &x_slot_f32, k, N_USED);
+    let x_shared_host = testkit::read_bytes(ctx, &x_shared, x_shared_bytes);
+    let x_slot_host = testkit::read_bytes(ctx, &x_slot, x_slot_bytes);
 
     let y_total = stride * N_USED * 4;
     let y_active = (stride * (N_USED - 1) + rows) * 4;
-    for (ti, &ty) in INHOUSE_TYPES.iter().enumerate() {
+    for (ti, &ty) in types.iter().enumerate() {
+        assert_eq!(ExpertKernel::of(ty), kernel, "{ty:?} kernel route mismatch");
         let (w_bytes, _) = fixture(ty, rows * N_EXPERT, k, 0, 0xA000 + ti as u32);
         let (g_bytes, _) = fixture(ty, rows * N_EXPERT, k, 0, 0xB000 + ti as u32);
-        let w_stack = testkit::upload_bytes(&ctx, &w_bytes);
-        let g_stack = testkit::upload_bytes(&ctx, &g_bytes);
+        let w_stack = testkit::upload_bytes(ctx, &w_bytes);
+        let g_stack = testkit::upload_bytes(ctx, &g_bytes);
 
-        let cases = [
-            ("shared", false, false, 0xAA_u8),
-            ("per_slot", true, false, 0x55_u8),
-            ("glu", false, true, 0xCC_u8),
-        ];
-        for (tag, x_per_slot, has_gate, fill) in cases {
+        for &(tag, x_per_slot, has_gate, fill) in cases {
             let (x_buf, x_len, x_host) = if x_per_slot {
                 (&x_slot, x_slot_bytes, &x_slot_host)
             } else {
                 (&x_shared, x_shared_bytes, &x_shared_host)
             };
-            let y = testkit::upload_filled(&ctx, fill, y_total);
+            let y = testkit::upload_filled(ctx, fill, y_total);
             ctx.matvec_expert_on(
-                &stream,
+                stream,
                 ExpertMatvecCall {
                     ty,
                     w_stack: w_stack.range(0, w_bytes.len()).expect("w"),
@@ -1938,11 +1948,11 @@ fn inhouse_expert_matvec_matches_reference_across_all_ten_types() {
                     n_used: N_USED,
                     glu_gate: has_gate.then(|| g_stack.range(0, g_bytes.len()).expect("g")),
                 },
-                ExpertKernel::InHouse,
+                kernel,
             )
-            .unwrap_or_else(|err| panic!("{ty:?} {tag} InHouse: {err:?}"));
+            .unwrap_or_else(|err| panic!("{ty:?} {tag} {kernel:?}: {err:?}"));
             stream.synchronize().expect("drain");
-            let ours = testkit::read_bytes(&ctx, &y, y_total);
+            let ours = testkit::read_bytes(ctx, &y, y_total);
             for slot in 0..N_USED {
                 for &b in &ours[slot * stride * 4 + rows * 4..(slot + 1) * stride * 4] {
                     assert_eq!(b, fill, "{ty:?} {tag} slot {slot}: stride gap modified");
@@ -1950,6 +1960,7 @@ fn inhouse_expert_matvec_matches_reference_across_all_ten_types() {
             }
             let want = host_expert_reference(
                 ty,
+                kernel,
                 &w_bytes,
                 has_gate.then_some(g_bytes.as_slice()),
                 x_host,
@@ -1960,7 +1971,7 @@ fn inhouse_expert_matvec_matches_reference_across_all_ten_types() {
                 stride,
             );
             check_rel_rms(
-                &format!("{ty:?} {tag}"),
+                &format!("{ty:?} {tag} k={k}"),
                 &bytes_to_f32(&ours),
                 &want,
                 stride,
@@ -1969,6 +1980,29 @@ fn inhouse_expert_matvec_matches_reference_across_all_ten_types() {
             );
         }
     }
+}
+
+#[test]
+fn inhouse_expert_matvec_matches_reference_across_all_ten_types() {
+    use crate::kernels::cuda::resident::matvec_gguf_f32::tests::fixture;
+    if !testkit::device_present("inhouse_expert_matvec_matches_reference_across_all_ten_types") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let cases = [
+        ("shared", false, false, 0xAA_u8),
+        ("per_slot", true, false, 0x55_u8),
+        ("glu", false, true, 0xCC_u8),
+    ];
+    verify_expert_matvec_modes(
+        &ctx,
+        &stream,
+        &INHOUSE_TYPES,
+        ExpertKernel::InHouse,
+        (512, 64, 64 + 37),
+        &cases,
+    );
 
     // Exercise the wider LanesPerRow=32 and LanesPerRow=16 dispatch arms on standard formats.
     let wide_cases: [(QuantType, usize, usize, usize, bool); 4] = [
@@ -2017,6 +2051,7 @@ fn inhouse_expert_matvec_matches_reference_across_all_ten_types() {
         let ours = bytes_to_f32(&testkit::read_bytes(&ctx, &y, wy_bytes));
         let want = host_expert_reference(
             ty,
+            ExpertKernel::InHouse,
             &w_bytes,
             g_bytes.as_deref(),
             &wx_host,
@@ -2033,6 +2068,204 @@ fn inhouse_expert_matvec_matches_reference_across_all_ten_types() {
             wrows,
             wrows,
             wused,
+        );
+    }
+}
+
+#[test]
+fn window_expert_fused_swiglu_matches_reference_across_all_eight_types() {
+    use crate::kernels::cuda::resident::matvec_gguf_f32::tests::fixture;
+    if !testkit::device_present(
+        "window_expert_fused_swiglu_matches_reference_across_all_eight_types",
+    ) {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let cases = [
+        ("shared", false, false, 0xAA_u8),
+        ("per_slot", true, false, 0x55_u8),
+        ("glu", false, true, 0xCC_u8),
+    ];
+    for shape in [(512, 64, 64 + 37), (2048, 96, 128)] {
+        verify_expert_matvec_modes(
+            &ctx,
+            &stream,
+            &WINDOW_EXPERT_TYPES,
+            ExpertKernel::Window,
+            shape,
+            &cases,
+        );
+    }
+
+    // Verify invalid expert id `-1` emits quiet NaN while valid slots retain exact values under glu_gate.
+    let (k, rows, n_expert, n_used) = (2048_usize, 64_usize, 16_usize, 8_usize);
+    let ids_vec: [i32; 8] = [-1, 0, 15, 3, 7, 11, 2, 16];
+    let ids = ids_buffer(&ctx, &ids_vec);
+    let x_f32: Vec<f32> = (0..k).map(|i| ((i % 23) as f32 - 11.0) * 0.01).collect();
+    let (x_q8, x_bytes) = quantize_test_rows(&ctx, &stream, &x_f32, k, 1);
+    let x_host = testkit::read_bytes(&ctx, &x_q8, x_bytes);
+    let y_bytes = n_used * rows * 4;
+    for (ti, &ty) in WINDOW_EXPERT_TYPES.iter().enumerate() {
+        let (w_bytes, _) = fixture(ty, rows * n_expert, k, 0, 0xE100 + ti as u32);
+        let (g_bytes, _) = fixture(ty, rows * n_expert, k, 0, 0xE200 + ti as u32);
+        let w_stack = testkit::upload_bytes(&ctx, &w_bytes);
+        let g_stack = testkit::upload_bytes(&ctx, &g_bytes);
+        let y = testkit::upload_filled(&ctx, 0x55, y_bytes);
+        ctx.matvec_expert_on(
+            &stream,
+            ExpertMatvecCall {
+                ty,
+                w_stack: w_stack.range(0, w_bytes.len()).expect("w"),
+                ids: ids.range(0, n_used * 4).expect("ids"),
+                x_q8: x_q8.range(0, x_bytes).expect("x"),
+                x_per_slot: false,
+                y: y.range(0, y_bytes).expect("y"),
+                y_slot_stride: rows,
+                k,
+                rows,
+                n_expert,
+                n_used,
+                glu_gate: Some(g_stack.range(0, g_bytes.len()).expect("g")),
+            },
+            ExpertKernel::Window,
+        )
+        .unwrap_or_else(|err| panic!("invalid-id {ty:?}: {err:?}"));
+        stream.synchronize().expect("drain");
+        let got = bytes_to_f32(&testkit::read_bytes(&ctx, &y, y_bytes));
+        for &bad_slot in &[0usize, 7usize] {
+            assert!(
+                got[bad_slot * rows..(bad_slot + 1) * rows]
+                    .iter()
+                    .all(|v| v.to_bits() == NAN_BITS),
+                "{ty:?} bad slot {bad_slot} did not write quiet NaN"
+            );
+        }
+        let valid_ids = &ids_vec[1..7];
+        let want = host_expert_reference(
+            ty,
+            ExpertKernel::Window,
+            &w_bytes,
+            Some(&g_bytes),
+            &x_host,
+            valid_ids,
+            false,
+            k,
+            rows,
+            rows,
+        );
+        check_rel_rms(
+            &format!("window_valid_slots_{ty:?}"),
+            &got[rows..7 * rows],
+            &want,
+            rows,
+            rows,
+            6,
+        );
+    }
+}
+
+/// Device microbenchmark comparing fused (`matvec_expert(glu_gate) + quantize_q8_1`) vs
+/// unfused (`matvec_expert(gate) + matvec_expert(up) + swiglu_q8`) across all 8 `Window` formats.
+#[test]
+#[ignore = "device benchmark: prints Window fused vs unfused expert matvec latencies"]
+fn bench_window_expert_fused_swiglu_vs_unfused() {
+    use crate::kernels::cuda::resident::swiglu_q8::SwigluQ8Call;
+    if !testkit::device_present("bench_window_expert_fused_swiglu_vs_unfused") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let (n_expert, n_used, rows, k) = (128_usize, 8_usize, 768_usize, 2048_usize);
+    let ids_vec: Vec<i32> = (0..n_used)
+        .map(|i| ((i * 19 + 5) % n_expert) as i32)
+        .collect();
+    let ids = ids_buffer(&ctx, &ids_vec);
+    let x_bytes = q8_1_bytes(k, 1).expect("x");
+    let x = testkit::upload_filled(&ctx, 0x11, x_bytes);
+    let act_bytes = n_used * rows * 4;
+    let act = testkit::upload_filled(&ctx, 0, act_bytes);
+    let gu_bytes = n_used * 2 * rows * 4;
+    let gu = testkit::upload_filled(&ctx, 0, gu_bytes);
+    let q8_out_bytes = q8_1_bytes(rows, n_used).expect("q8");
+    let q8_out = testkit::upload_filled(&ctx, 0, q8_out_bytes);
+
+    for ty in WINDOW_EXPERT_TYPES {
+        let w_bytes = ty.weight_bytes(rows * n_expert, k).expect("w");
+        let w = testkit::upload_filled(&ctx, 0x3C, w_bytes);
+        let g = testkit::upload_filled(&ctx, 0x2A, w_bytes);
+
+        let fused_us = bench(&ctx, &stream, 200, &|| {
+            ctx.matvec_expert_on(
+                &stream,
+                ExpertMatvecCall {
+                    ty,
+                    w_stack: w.range(0, w_bytes).expect("w"),
+                    ids: ids.range(0, n_used * 4).expect("ids"),
+                    x_q8: x.range(0, x_bytes).expect("x"),
+                    x_per_slot: false,
+                    y: act.range(0, act_bytes).expect("act"),
+                    y_slot_stride: rows,
+                    k,
+                    rows,
+                    n_expert,
+                    n_used,
+                    glu_gate: Some(g.range(0, w_bytes).expect("g")),
+                },
+                ExpertKernel::Window,
+            )
+            .expect("fused");
+            ctx.quantize_q8_1(
+                &stream,
+                QuantizeCall {
+                    x: act.range(0, act_bytes).expect("act"),
+                    y: q8_out.range(0, q8_out_bytes).expect("q8"),
+                    k: rows,
+                    ncols: n_used,
+                },
+            )
+            .expect("quantize");
+        });
+
+        let unfused_us = bench(&ctx, &stream, 200, &|| {
+            for (stack, off) in [(&g, 0_usize), (&w, rows * 4)] {
+                ctx.matvec_expert_on(
+                    &stream,
+                    ExpertMatvecCall {
+                        ty,
+                        w_stack: stack.range(0, w_bytes).expect("stack"),
+                        ids: ids.range(0, n_used * 4).expect("ids"),
+                        x_q8: x.range(0, x_bytes).expect("x"),
+                        x_per_slot: false,
+                        y: gu.range(off, gu_bytes - off).expect("gu"),
+                        y_slot_stride: 2 * rows,
+                        k,
+                        rows,
+                        n_expert,
+                        n_used,
+                        glu_gate: None,
+                    },
+                    ExpertKernel::Window,
+                )
+                .expect("unfused");
+            }
+            ctx.swiglu_q8(
+                &stream,
+                SwigluQ8Call {
+                    gu: gu.range(0, gu_bytes).expect("gu"),
+                    q8: q8_out.range(0, q8_out_bytes).expect("q8"),
+                    n_ff: rows,
+                    y_slot_stride: 2 * rows,
+                    slots: n_used,
+                    glu_done: false,
+                },
+            )
+            .expect("swiglu_q8");
+        });
+
+        println!(
+            "{ty:?}: fused {fused_us:6.2} us vs unfused {unfused_us:6.2} us (speedup {:.3}x)",
+            unfused_us / fused_us
         );
     }
 }
@@ -2439,8 +2672,18 @@ fn inhouse_expert_covers_padded_stride_unaligned_q4k_and_graph_replay() {
             .unwrap_or_else(|err| panic!("padded {ty:?} InHouse: {err:?}"));
             stream.synchronize().expect("drain");
             let ours = bytes_to_f32(&testkit::read_bytes(&ctx, &y, y_bytes));
-            let want =
-                host_expert_reference(ty, &w_bytes, None, &x_host, &IDS, true, k, rows, rows);
+            let want = host_expert_reference(
+                ty,
+                ExpertKernel::InHouse,
+                &w_bytes,
+                None,
+                &x_host,
+                &IDS,
+                true,
+                k,
+                rows,
+                rows,
+            );
             check_rel_rms(
                 &format!("padded k=768 per_slot {ty:?}"),
                 &ours,

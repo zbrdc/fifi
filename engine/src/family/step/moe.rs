@@ -96,12 +96,12 @@ impl StackDispatchProfile {
 #[cfg(feature = "native-cuda")]
 pub(crate) fn cuda_stack_profile(ctx: &CudaContext, weight: &NativeWeight) -> StackDispatchProfile {
     use crate::kernels::cuda::prefill::grouped::{routed_serves, routed_uses_gemm_q};
-    use crate::kernels::cuda::resident::matvec_expert::ExpertKernel;
 
     let grouped = routed_serves(weight);
     let uses_gemm_q = grouped && routed_uses_gemm_q(ctx, weight);
-    let fused_cap = fused_moe_swiglu_enabled()
-        && matches!(ExpertKernel::of(weight.quant()), ExpertKernel::InHouse);
+    // Both `ExpertKernel::InHouse` (`matvec_expert_q.cu`) and `ExpertKernel::Window`
+    // (`matvec_gguf.cu`) support fused `glu_gate` SwiGLU across all `QuantType` formats.
+    let fused_cap = fused_moe_swiglu_enabled();
     StackDispatchProfile::from_gguf(weight.quant().gguf(), grouped, uses_gemm_q, fused_cap)
 }
 
@@ -1566,7 +1566,7 @@ pub(super) fn run_shared_cuda(
     )
 }
 
-/// Whether `gate` and `up` native stacks support the fused in-house SwiGLU expert matvec.
+/// Whether `gate` and `up` native stacks support the fused SwiGLU expert matvec (`InHouse` or `Window`).
 #[cfg(feature = "native-cuda")]
 pub(super) fn fused_moe_swiglu_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1574,17 +1574,24 @@ pub(super) fn fused_moe_swiglu_enabled() -> bool {
 }
 
 #[cfg(feature = "native-cuda")]
+fn fused_swiglu_weights_match(
+    gate: &crate::kernels::cuda::NativeWeight,
+    up: &crate::kernels::cuda::NativeWeight,
+) -> bool {
+    gate.quant() == up.quant()
+        && gate.k() == up.k()
+        && gate.n_rows() == up.n_rows()
+        && gate.active_bytes() == up.active_bytes()
+        && gate.experts().is_some()
+        && gate.experts() == up.experts()
+}
+
+#[cfg(feature = "native-cuda")]
 pub(super) fn fused_swiglu_serves_weights(
     gate: &crate::kernels::cuda::NativeWeight,
     up: &crate::kernels::cuda::NativeWeight,
 ) -> bool {
-    fused_moe_swiglu_enabled()
-        && gate.quant() == up.quant()
-        && gate.k() == up.k()
-        && gate.n_rows() == up.n_rows()
-        && gate.active_bytes() == up.active_bytes()
-        && crate::kernels::cuda::resident::matvec_expert::ExpertKernel::of(up.quant())
-            == crate::kernels::cuda::resident::matvec_expert::ExpertKernel::InHouse
+    fused_moe_swiglu_enabled() && fused_swiglu_weights_match(gate, up)
 }
 
 /// Runs the routed gate/up/activation/down expert projections into `sc.down` without calling
@@ -1655,6 +1662,36 @@ pub(super) fn run_stacks_down_cuda_with_decision(
     n: usize,
     decision: MoeDispatchDecision,
 ) -> Result<(), EngError> {
+    run_stacks_down_cuda_with_decision_mode(
+        io,
+        stacks,
+        n_expert,
+        (d, join),
+        sc,
+        ids_buf,
+        weights_buf,
+        x,
+        n,
+        decision,
+        true,
+    )
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn run_stacks_down_cuda_with_decision_mode(
+    io: &StepIo<'_>,
+    stacks: [&crate::kernels::cuda::NativeWeight; 3],
+    n_expert: usize,
+    (d, join): (Dims, ffn::Join),
+    sc: &Scratch,
+    ids_buf: &crate::kernels::cuda::DeviceBuffer,
+    weights_buf: Option<&crate::kernels::cuda::DeviceBuffer>,
+    x: Rows<'_>,
+    n: usize,
+    decision: MoeDispatchDecision,
+    allow_fused_swiglu: bool,
+) -> Result<(), EngError> {
     use super::experts::{self, Picks};
     use super::rows::Cuda as CudaDev;
     use crate::kernels::cuda::prefill::gemm_q::GemmQZeroInactiveCall;
@@ -1704,7 +1741,8 @@ pub(super) fn run_stacks_down_cuda_with_decision(
         None
     };
     let expert_f32 = io.exact;
-    let fused_swiglu = !gate_up
+    let fused_swiglu = allow_fused_swiglu
+        && !gate_up
         && !io.exact
         && matches!(join, ffn::Join::Swiglu)
         && !down_grouped
@@ -2110,13 +2148,17 @@ mod tests {
 
     fn profile_for(ty: GgufType) -> StackDispatchProfile {
         match ty.moe_quant_class() {
-            MoeQuantClass::StandardInHouse | MoeQuantClass::CodebookInHouse => {
-                StackDispatchProfile::from_gguf(ty, true, true, true)
-            }
-            MoeQuantClass::StandardWindow
+            MoeQuantClass::StandardInHouse
+            | MoeQuantClass::CodebookInHouse
+            | MoeQuantClass::StandardWindow
             | MoeQuantClass::CodebookWindow
-            | MoeQuantClass::Nvfp4 => StackDispatchProfile::from_gguf(ty, true, true, false),
-            MoeQuantClass::DequantOnly => StackDispatchProfile::from_gguf(ty, true, false, false),
+            | MoeQuantClass::DequantOnly => StackDispatchProfile::from_gguf(
+                ty,
+                true,
+                !matches!(ty.moe_quant_class(), MoeQuantClass::DequantOnly),
+                true,
+            ),
+            MoeQuantClass::Nvfp4 => StackDispatchProfile::from_gguf(ty, true, true, false),
             MoeQuantClass::Mxfp4 | MoeQuantClass::Other => {
                 StackDispatchProfile::from_gguf(ty, false, false, false)
             }
@@ -2383,18 +2425,35 @@ mod tests {
             64
         );
 
-        // CodebookWindow (IQ3_XXS) lacks fused SwiGLU and pays scalar LUT decode overhead,
-        // crossing to grouped earlier (m = 4) than StandardInHouse (Q4_K, m = 9).
+        // Window formats (CodebookWindow IQ3_XXS, DequantOnly Q3_K/Q4_0, StandardWindow Q5_K) now
+        // inherit fused SwiGLU in loop mode: lighter formats stay loop with fused SwiGLU at
+        // m = 4 (`IQ3_XXS`: 158.32 < 168.44 us) and switch by m = 8 (312.97 > 270.50 us);
+        // heavier `StandardWindow` Q5_K (`0.6875` B/elem) stays loop with fused SwiGLU at m = 2
+        // (`115.77 < 138.22 us`) and crosses to grouped by m = 4 (`228.05 > 218.49 us`).
+        let d_q5k_2 = adaptive.decide(&qwen36_query(2, GgufType::Q5K));
+        assert!(!d_q5k_2.all_grouped(), "Q5K m=2 should stay loop");
         assert!(
-            !adaptive
-                .decide(&qwen36_query(2, GgufType::Iq3Xxs))
-                .all_grouped()
+            d_q5k_2.uses_fused_swiglu_in_loop,
+            "Q5K m=2 should use fused SwiGLU"
         );
         assert!(
             adaptive
-                .decide(&qwen36_query(4, GgufType::Iq3Xxs))
-                .all_grouped()
+                .decide(&qwen36_query(4, GgufType::Q5K))
+                .all_grouped(),
+            "Q5K m=4 should flip grouped"
         );
+        for ty in [GgufType::Iq3Xxs, GgufType::Q3K, GgufType::Q40] {
+            let d4 = adaptive.decide(&qwen36_query(4, ty));
+            assert!(!d4.all_grouped(), "{ty:?} m=4 should stay loop");
+            assert!(
+                d4.uses_fused_swiglu_in_loop,
+                "{ty:?} m=4 should use fused SwiGLU"
+            );
+            assert!(
+                adaptive.decide(&qwen36_query(8, ty)).all_grouped(),
+                "{ty:?} m=8 should flip grouped"
+            );
+        }
 
         // CodebookInHouse (IQ2_S) gets fused SwiGLU at m <= 8 and crosses at m = 9.
         assert!(
@@ -2408,17 +2467,7 @@ mod tests {
                 .all_grouped()
         );
 
-        // DequantOnly (Q3_K) and Nvfp4 lack fused SwiGLU and switch by m = 8; Mxfp4 is loop-only.
-        assert!(
-            !adaptive
-                .decide(&qwen36_query(4, GgufType::Q3K))
-                .all_grouped()
-        );
-        assert!(
-            adaptive
-                .decide(&qwen36_query(8, GgufType::Q3K))
-                .all_grouped()
-        );
+        // Nvfp4 lacks fused SwiGLU and switches by m = 8; Mxfp4 is loop-only.
         assert!(
             !adaptive
                 .decide(&qwen36_query(4, GgufType::Nvfp4))
@@ -2818,12 +2867,24 @@ mod cuda_tests {
         }
         for block in bytes.chunks_mut(bb) {
             let d = SCALES[(rng.next_u64() % 4) as usize].to_le_bytes();
-            if ty == GgufType::Q3K {
-                block[bb - 2..bb].copy_from_slice(&d);
-            } else {
-                block[0..2].copy_from_slice(&d);
-                if ty == GgufType::Q4K {
-                    block[2..4].copy_from_slice(&SCALES[0].to_le_bytes());
+            match ty {
+                GgufType::Q3K | GgufType::Q6K => block[bb - 2..bb].copy_from_slice(&d),
+                GgufType::Q2K => {
+                    block[bb - 4..bb - 2].copy_from_slice(&d);
+                    block[bb - 2..bb].copy_from_slice(&SCALES[0].to_le_bytes());
+                }
+                GgufType::Iq1M => {
+                    // Encode finite f16 `d = 0x1c00` across the top nibbles of the 4 scale words.
+                    let w = [0x0123u16, 0x0456u16, 0xc789u16, 0x1234u16];
+                    for (wi, word) in w.into_iter().enumerate() {
+                        block[48 + 2 * wi..50 + 2 * wi].copy_from_slice(&word.to_le_bytes());
+                    }
+                }
+                _ => {
+                    block[0..2].copy_from_slice(&d);
+                    if matches!(ty, GgufType::Q4K | GgufType::Q5K) {
+                        block[2..4].copy_from_slice(&SCALES[0].to_le_bytes());
+                    }
                 }
             }
         }
@@ -3650,6 +3711,224 @@ mod cuda_tests {
                 &loop_nan_x[d.hidden..],
                 bounds,
             );
+        }
+    }
+
+    #[test]
+    fn cuda_fused_moe_swiglu_covers_window_formats_and_matches_unfused() {
+        use crate::test_parity::assert_cross_precision_parity;
+
+        if !device_present("cuda_fused_moe_swiglu_covers_window_formats_and_matches_unfused") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda context");
+        let stream = ctx.stream().expect("stream");
+        let alloc = OnDevice(&ctx);
+        let weights = CudaWeights::from_weights(Vec::new()).expect("empty weights");
+
+        let d = Dims {
+            hidden: 256,
+            inner: 256,
+            experts: 8,
+            used: 4,
+            gated_shared: false,
+        };
+        let max_m = 2usize;
+        let sc = Scratch::new(&alloc, d, max_m).expect("scratch");
+        let product_q8 = alloc
+            .zeroed(product_q8_bytes(d.hidden.max(d.inner), max_m * d.used).expect("pq8"))
+            .expect("product_q8");
+        let fixup = alloc
+            .zeroed(ctx.gemm_q_fixup_bytes().expect("fixup bytes"))
+            .expect("fixup");
+        let io = StepIo {
+            family: "moe_window_fused",
+            ctx: &ctx,
+            stream: &stream,
+            weights: &weights,
+            derived: None,
+            product_q8: &product_q8,
+            fixup: &fixup,
+            exact: false,
+        };
+
+        let x_host: Vec<f32> = (0..max_m * d.hidden)
+            .map(|i| ((i % 29) as f32 - 14.0) * 0.03)
+            .collect();
+        let x_f32 = ctx
+            .upload(&encode_le(&x_host, f32::to_le_bytes))
+            .expect("x_f32");
+        let x_q8 = alloc.zeroed(q8(d.hidden, max_m)).expect("x_q8");
+        CudaDev::quantize_rows(
+            &io,
+            x_f32.range(0, max_m * d.hidden * 4).expect("x_f32 range"),
+            x_q8.range(0, q8(d.hidden, max_m)).expect("x_q8 range"),
+            d.hidden,
+            max_m,
+        )
+        .expect("quantize x");
+
+        let shared_host: Vec<f32> = (0..max_m * d.hidden)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.025)
+            .collect();
+        let shared_bytes = encode_le(&shared_host, f32::to_le_bytes);
+        let out_buf = alloc.zeroed(max_m * d.hidden * 4).expect("out");
+
+        let ids_host: Vec<i32> = vec![0, 3, 5, 7, 1, 2, 4, 6];
+        let weights_host: Vec<f32> = vec![0.4, 0.3, 0.2, 0.1, 0.25, 0.25, 0.25, 0.25];
+        sc.ids
+            .write_at_enqueue(&stream, 0, &encode_le(&ids_host, i32::to_le_bytes))
+            .expect("ids");
+        sc.weights
+            .write_at_enqueue(&stream, 0, &encode_le(&weights_host, f32::to_le_bytes))
+            .expect("weights");
+
+        let nan_gu = encode_le(
+            &vec![f32::NAN; max_m * d.used * 2 * d.inner],
+            f32::to_le_bytes,
+        );
+        let nan_act = encode_le(&vec![f32::NAN; max_m * d.used * d.inner], f32::to_le_bytes);
+        let nan_down = encode_le(&vec![f32::NAN; max_m * d.used * d.hidden], f32::to_le_bytes);
+        let nan_out = encode_le(&vec![f32::NAN; max_m * d.hidden], f32::to_le_bytes);
+        let poison = || {
+            sc.gate_up
+                .write_at_enqueue(&stream, 0, &nan_gu)
+                .expect("poison gu");
+            sc.act
+                .write_at_enqueue(&stream, 0, &nan_act)
+                .expect("poison act");
+            sc.down
+                .write_at_enqueue(&stream, 0, &nan_down)
+                .expect("poison down");
+            sc.shared
+                .write_at_enqueue(&stream, 0, &shared_bytes)
+                .expect("shared");
+            out_buf
+                .write_at_enqueue(&stream, 0, &nan_out)
+                .expect("poison out");
+        };
+
+        let bounds = crate::test_parity::CrossPrecisionBounds {
+            min_ref_max_abs: 1e-4,
+            min_cosine: 0.99999,
+            max_rms_rel_abs: 1e-3,
+            floor_rms_fraction: 0.05,
+            min_floor: 1e-4,
+            max_mean_rel_err: 1e-3,
+            max_rel_err: 5e-3,
+        };
+
+        let mut rng = Lcg(0x701d_0001_2026_1216);
+        let window_types = [
+            GgufType::Q40,
+            GgufType::Q5K,
+            GgufType::Q3K,
+            GgufType::Q2K,
+            GgufType::Iq3Xxs,
+            GgufType::Iq3S,
+            GgufType::Iq4Xs,
+            GgufType::Iq1M,
+        ];
+        for ty in window_types {
+            let gu_bytes = make_blocks(ty, d.experts * d.inner, d.hidden, &mut rng);
+            let up_bytes = make_blocks(ty, d.experts * d.inner, d.hidden, &mut rng);
+            let dn_bytes = make_blocks(ty, d.experts * d.hidden, d.inner, &mut rng);
+            let gate = upload_stack(&ctx, ty, &gu_bytes, d.experts, d.inner, d.hidden);
+            let up = upload_stack(&ctx, ty, &up_bytes, d.experts, d.inner, d.hidden);
+            let down = upload_stack(&ctx, ty, &dn_bytes, d.experts, d.inner, d.hidden);
+
+            assert!(fused_swiglu_weights_match(&gate, &up), "{ty:?}");
+            if ty == GgufType::Q40 {
+                let factored =
+                    upload_stack(&ctx, ty, &up_bytes, d.experts * 2, d.inner / 2, d.hidden);
+                assert!(
+                    !fused_swiglu_weights_match(&gate, &factored),
+                    "equal total n_rows with distinct expert stack depths must not match"
+                );
+            }
+            assert_eq!(
+                fused_swiglu_serves_weights(&gate, &up),
+                fused_moe_swiglu_enabled(),
+                "{ty:?}"
+            );
+            assert_eq!(
+                cuda_stack_profile(&ctx, &up).fused_swiglu_capable,
+                fused_moe_swiglu_enabled(),
+                "{ty:?} profile"
+            );
+
+            for m in [1usize, 2usize] {
+                let decision = GroupedPolicy::AlwaysLoop.decide(&MoeDispatchQuery {
+                    exact: false,
+                    m,
+                    hidden: d.hidden,
+                    inner: d.inner,
+                    n_experts: d.experts,
+                    used: d.used,
+                    fused_swiglu_join: true,
+                    gate: cuda_stack_profile(&ctx, &gate),
+                    up: cuda_stack_profile(&ctx, &up),
+                    down: cuda_stack_profile(&ctx, &down),
+                    spread: RoutingSpread::ExpectedUniform,
+                    residency: ExpertResidency::Resident,
+                    workspace_preallocated: true,
+                });
+
+                let run_mode = |fused: bool| {
+                    poison();
+                    run_stacks_down_cuda_with_decision_mode(
+                        &io,
+                        [&gate, &up, &down],
+                        d.experts,
+                        (d, ffn::Join::Swiglu),
+                        &sc,
+                        &sc.ids,
+                        Some(&sc.weights),
+                        Rows::both(&x_q8, &x_f32),
+                        m,
+                        decision,
+                        fused,
+                    )
+                    .expect("run down");
+                    CudaDev::moe_combine(
+                        &io,
+                        CombineDims {
+                            m,
+                            n: d.hidden,
+                            top_k: d.used,
+                            ld_down: d.hidden,
+                        },
+                        sc.shared.range(0, m * d.hidden * 4).expect("shared"),
+                        sc.down.range(0, m * d.used * d.hidden * 4).expect("down"),
+                        sc.weights.range(0, m * d.used * 4).expect("weights"),
+                        None,
+                        out_buf.range(0, m * d.hidden * 4).expect("out"),
+                    )
+                    .expect("combine");
+                    stream.synchronize().expect("sync");
+                    let gu_vals = read_f32s(&stream, &sc.gate_up, m * d.used * 2 * d.inner);
+                    (read_f32s(&stream, &out_buf, m * d.hidden), gu_vals)
+                };
+
+                let (out_unfused, gu_unfused) = run_mode(false);
+                assert!(
+                    gu_unfused.iter().all(|v| v.is_finite()),
+                    "unfused path must populate sc.gate_up for {ty:?} m={m}"
+                );
+                let (out_fused, gu_fused) = run_mode(true);
+                if fused_moe_swiglu_enabled() {
+                    assert!(
+                        gu_fused.iter().all(|v| v.is_nan()),
+                        "fused path must bypass sc.gate_up writes for {ty:?} m={m}"
+                    );
+                }
+                assert_cross_precision_parity(
+                    &format!("window_fused_vs_unfused_{ty:?}_m{m}"),
+                    &out_fused,
+                    &out_unfused,
+                    bounds,
+                );
+            }
         }
     }
 }

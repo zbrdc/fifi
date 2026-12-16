@@ -103,17 +103,17 @@ pub enum MoeQuantClass {
     /// Standard block/K-quant served by in-house sub-warp `matvec_expert_q` + fused SwiGLU
     /// and non-LUT `gemm_q_mmid` (`Q4_K`, `Q5_0`, `Q6_K`, `Q8_0`).
     StandardInHouse,
-    /// Standard K-quant using the window `matvec_gguf` loop path (no fused SwiGLU) and
+    /// Standard K-quant using the window `matvec_gguf` loop path + fused SwiGLU and
     /// non-LUT `gemm_q_mmid` (`Q5_K`).
     StandardWindow,
     /// Codebook or 2-bit format served by in-house `matvec_expert_q` + fused SwiGLU and
     /// codebook `gemm_q_mmid` (`IQ1_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ4_NL`, `Q2_0`).
     CodebookInHouse,
-    /// Codebook format using the window `matvec_gguf` loop path (no fused SwiGLU) and
+    /// Codebook format using the window `matvec_gguf` loop path + fused SwiGLU and
     /// codebook `gemm_q_mmid` (`IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ1_M`).
     CodebookWindow,
-    /// Quantized format without `gemm_q_mmid`: window `matvec_gguf` loop vs `gemm_dq_mmid`
-    /// (`Q3_K`, `Q4_0`, `Q2_K`).
+    /// Quantized format without `gemm_q_mmid`: window `matvec_gguf` loop + fused SwiGLU vs
+    /// `gemm_dq_mmid` (`Q3_K`, `Q4_0`, `Q2_K`).
     DequantOnly,
     /// Microscaled FP4 (`MXFP4`): loop-only in CUDA routed MoE until a grouped kernel exists.
     Mxfp4,

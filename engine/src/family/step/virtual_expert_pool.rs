@@ -23,9 +23,7 @@ use crate::kernels::cuda::prefill::gemm_q::{GemmQIds, GemmQType};
 use crate::kernels::cuda::prefill::grouped::{
     GroupedWeight, RoutedGroupedCall, RoutedX, routed_gemm_grouped,
 };
-use crate::kernels::cuda::resident::matvec_expert::{
-    ExpertKernel as CudaExpertKernel, ExpertMatvecCall,
-};
+use crate::kernels::cuda::resident::matvec_expert::ExpertMatvecCall;
 use crate::kernels::cuda::resident::matvec_gguf_f32::ExpertF32Call;
 use crate::kernels::cuda::resident::matvec_q::QuantType;
 use crate::kernels::cuda::{
@@ -704,18 +702,24 @@ impl<'a> StageBackend<'a> {
     }
 }
 
-/// Whether fused gate+up+SwiGLU serves `gate` and `up` staged projections.
+/// Whether `gate` and `up` staged projections satisfy the structural fused-SwiGLU requirements.
+fn fused_swiglu_staged_match(gate: StagedProjection<'_>, up: StagedProjection<'_>) -> bool {
+    gate.quant == up.quant
+        && gate.k == up.k
+        && gate.rows_per_expert == up.rows_per_expert
+        && gate.experts > 0
+        && gate.experts == up.experts
+        && gate.stride_bytes == up.stride_bytes
+        && up.quant.weight_bytes(up.rows_per_expert, up.k) == Some(up.stride_bytes)
+        && gate.range.bytes() == up.range.bytes()
+}
+
+/// Whether fused gate+up+SwiGLU serves `gate` and `up` staged projections (`InHouse` and `Window`).
 pub(super) fn fused_swiglu_serves_staged(
     gate: StagedProjection<'_>,
     up: StagedProjection<'_>,
 ) -> bool {
-    crate::family::step::moe::fused_moe_swiglu_enabled()
-        && gate.quant == up.quant
-        && gate.k == up.k
-        && gate.rows_per_expert == up.rows_per_expert
-        && gate.experts == up.experts
-        && gate.range.bytes() == up.range.bytes()
-        && CudaExpertKernel::of(up.quant) == CudaExpertKernel::InHouse
+    crate::family::step::moe::fused_moe_swiglu_enabled() && fused_swiglu_staged_match(gate, up)
 }
 
 /// Launches fused `gate + up + SwiGLU` over `StagedProjection` sub-ranges.
@@ -889,5 +893,80 @@ mod tests {
             RawStagePoolPlan::split_vs_shared_slots(reserve, 2, 8, 256, slices_a, widest_bytes)
                 .expect("split vs shared");
         assert_eq!(shared_a, 2 * split_a);
+    }
+
+    #[test]
+    fn fused_swiglu_serves_staged_covers_window_and_inhouse_with_shape_guards() {
+        if !crate::kernels::cuda::device_present(
+            "fused_swiglu_serves_staged_covers_window_and_inhouse_with_shape_guards",
+        ) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda context");
+        for ty in [
+            QuantType::Q4K,
+            QuantType::Q5K,
+            QuantType::Q3K,
+            QuantType::Q40,
+            QuantType::Q2K,
+            QuantType::Iq3Xxs,
+            QuantType::Iq3S,
+            QuantType::Iq4Xs,
+            QuantType::Iq1M,
+            QuantType::Iq2S,
+        ] {
+            let stride = ty.weight_bytes(32, 256).expect("stride");
+            let bytes = stride * 4;
+            let buf_g = ctx.allocate(bytes).expect("gate buf");
+            let buf_u = ctx.allocate(bytes).expect("up buf");
+            fn mk(
+                b: &DeviceBuffer,
+                quant: QuantType,
+                k: usize,
+                rows: usize,
+                experts: usize,
+                stride_bytes: usize,
+                len: usize,
+            ) -> StagedProjection<'_> {
+                StagedProjection {
+                    quant,
+                    k,
+                    rows_per_expert: rows,
+                    experts,
+                    stride_bytes,
+                    range: b.range(0, len).expect("range"),
+                }
+            }
+            let g = mk(&buf_g, ty, 256, 32, 4, stride, bytes);
+            let u = mk(&buf_u, ty, 256, 32, 4, stride, bytes);
+            assert!(
+                fused_swiglu_staged_match(g, u),
+                "{ty:?} matching staged projections must satisfy fused SwiGLU match"
+            );
+            assert_eq!(
+                fused_swiglu_serves_staged(g, u),
+                crate::family::step::moe::fused_moe_swiglu_enabled(),
+                "{ty:?} serves_staged must track fused_moe_swiglu_enabled()"
+            );
+            let bad_rows = mk(&buf_u, ty, 256, 64, 4, stride, bytes);
+            assert!(!fused_swiglu_staged_match(g, bad_rows));
+            let bad_k = mk(&buf_u, ty, 512, 32, 4, stride, bytes);
+            assert!(!fused_swiglu_staged_match(g, bad_k));
+            let other_q = if ty == QuantType::Q40 {
+                QuantType::Q4K
+            } else {
+                QuantType::Q40
+            };
+            let bad_quant = mk(&buf_u, other_q, 256, 32, 4, stride, bytes);
+            assert!(!fused_swiglu_staged_match(g, bad_quant));
+            let bad_experts = mk(&buf_u, ty, 256, 32, 2, stride, bytes);
+            assert!(!fused_swiglu_staged_match(g, bad_experts));
+            let zero_experts = mk(&buf_g, ty, 256, 32, 0, stride, bytes);
+            assert!(!fused_swiglu_staged_match(zero_experts, u));
+            let bad_stride = mk(&buf_u, ty, 256, 32, 4, stride - 4, bytes);
+            assert!(!fused_swiglu_staged_match(g, bad_stride));
+            let bad_bytes = mk(&buf_u, ty, 256, 32, 4, stride, bytes - 4);
+            assert!(!fused_swiglu_staged_match(g, bad_bytes));
+        }
     }
 }
