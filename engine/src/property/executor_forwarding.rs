@@ -341,6 +341,11 @@ impl ExecutorOps for Probe {
         Some(32 + self.arm.index())
     }
 
+    fn score_prefix_fed_align(&self) -> Option<usize> {
+        self.note(|| "score_prefix_fed_align".to_string());
+        Some(48 + self.arm.index())
+    }
+
     fn prefix_limits(&self) -> StoreLimits {
         self.note(|| "prefix_limits".to_string());
         StoreLimits {
@@ -711,6 +716,7 @@ enum Query {
     HasDiskTier,
     AlignedTipCheckpointPiece,
     PrefixLatticePiece,
+    ScorePrefixFedAlign,
     PrefixLimits,
     PrefixCatalog,
     DormantReport,
@@ -728,7 +734,7 @@ enum Query {
     CoalesceQualifiedDefault,
 }
 
-const QUERY_COUNT: usize = 26;
+const QUERY_COUNT: usize = 27;
 
 impl Query {
     const ALL: [Query; QUERY_COUNT] = [
@@ -743,6 +749,7 @@ impl Query {
         Query::HasDiskTier,
         Query::AlignedTipCheckpointPiece,
         Query::PrefixLatticePiece,
+        Query::ScorePrefixFedAlign,
         Query::PrefixLimits,
         Query::PrefixCatalog,
         Query::DormantReport,
@@ -777,6 +784,7 @@ impl Query {
             Query::HasDiskTier => "has_disk_tier",
             Query::AlignedTipCheckpointPiece => "aligned_tip_checkpoint_piece",
             Query::PrefixLatticePiece => "prefix_lattice_piece",
+            Query::ScorePrefixFedAlign => "score_prefix_fed_align",
             Query::PrefixLimits => "prefix_limits",
             Query::PrefixCatalog => "prefix_catalog",
             Query::DormantReport => "dormant_report",
@@ -1348,6 +1356,7 @@ impl<F: ExecutorOps<Session = DecodeSession>> SequenceModel for ForwardWorld<F> 
                     Query::HasDiskTier => ask!(f, d, has_disk_tier),
                     Query::AlignedTipCheckpointPiece => ask!(f, d, aligned_tip_checkpoint_piece),
                     Query::PrefixLatticePiece => ask!(f, d, prefix_lattice_piece),
+                    Query::ScorePrefixFedAlign => ask!(f, d, score_prefix_fed_align),
                     Query::PrefixLimits => ask!(f, d, prefix_limits),
                     Query::PrefixCatalog => ask!(f, d, prefix_catalog),
                     Query::DormantReport => {

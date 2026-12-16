@@ -112,6 +112,8 @@ pub(crate) const PLE: usize = 256;
 pub(crate) const FFN: usize = 10_240;
 /// The fewest prompt rows of a chunk that run on the tensor cores; a shorter chunk keeps the matvec.
 const GEMM_MIN_ROWS: usize = 16;
+/// Fixed token block size used by Bolt's GPU CoW KV block table.
+pub(crate) const COW_BLOCK_TOKENS: usize = KV8_BT_BLOCK_TOKENS;
 /// The widest activation a chunk projects.
 const GEMM_K_MAX: usize = FFN;
 

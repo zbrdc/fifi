@@ -5503,6 +5503,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         ExecutorOps::prefix_lattice_piece(&self.step)
     }
 
+    fn score_prefix_fed_align(&self) -> Option<usize> {
+        ExecutorOps::score_prefix_fed_align(&self.step)
+    }
+
     fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
         ExecutorOps::dormant_report(&self.step)
     }

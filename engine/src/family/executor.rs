@@ -669,6 +669,12 @@ pub(crate) trait ExecutorOps {
     fn prefix_lattice_piece(&self) -> Option<usize> {
         self.aligned_tip_checkpoint_piece()
     }
+    /// Exact KV / chunk feed multiple enforced below `prefix_len` before saving a scoring prefix
+    /// (`fed` tokens committed into the model, leaving `prefix_len - fed` tokens for the trailing
+    /// tail), or `None` when [`Self::prefix_lattice_piece`] alone applies.
+    fn score_prefix_fed_align(&self) -> Option<usize> {
+        None
+    }
     /// Saves the session as an entry of the engine's prefix store. `kind` names the save point:
     /// `SaveKind::Root` a pinned root at the end of the first system message, `SaveKind::Periodic`
     /// a periodic checkpoint of a long prompt, and `SaveKind::Tip` the last message boundary. `key`
@@ -1236,14 +1242,9 @@ pub(crate) fn score_serial_session<E: ExecutorOps>(
             } else {
                 align
             };
-            let save_at = prefix_len - (prefix_len % align);
+            let save_at = score_prefix_save_at(prefix_len, align, exec.score_prefix_fed_align());
             if save_at > restored {
-                for chunk in request.prompt[restored..save_at].chunks(piece) {
-                    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                        return Err(EngError::BadRequest("score: cancelled".into()));
-                    }
-                    exec.prefill(st, chunk)?;
-                }
+                prefill_score_range(exec, st, &request.prompt, restored, save_at, piece, cancel)?;
                 if !cancel.load(std::sync::atomic::Ordering::SeqCst) {
                     let save_key = &request.prompt[..save_at];
                     if !exec.semantic_anchors_armed() || exec.has_disk_tier() {
@@ -1278,12 +1279,15 @@ pub(crate) fn score_serial_session<E: ExecutorOps>(
                 // Flush the held pending token from `restore_prefix_under`/`save_prefix` plus any
                 // unaligned prompt tail so `step.fed() == prefix_len` while the final prompt token
                 // stays pending for `score_serial_rows`.
-                for chunk in request.prompt[cursor..].chunks(piece) {
-                    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                        return Err(EngError::BadRequest("score: cancelled".into()));
-                    }
-                    exec.prefill(st, chunk)?;
-                }
+                prefill_score_range(
+                    exec,
+                    st,
+                    &request.prompt,
+                    cursor,
+                    request.prompt.len(),
+                    piece,
+                    cancel,
+                )?;
             }
         }
         Ok(())
@@ -1305,6 +1309,47 @@ pub(crate) fn score_serial_session<E: ExecutorOps>(
     };
     exec.boundary(st);
     result
+}
+
+fn score_prefix_save_at(prefix_len: usize, align: usize, fed_align: Option<usize>) -> usize {
+    if align == 1
+        && let Some(fed_step) = fed_align.filter(|&n| n > 1)
+    {
+        // A saved prefix key of length `save_at` has `fed = save_at - 1` committed rows plus one
+        // held pending token. Keeping `fed < prefix_len` and aligned to `fed_step` guarantees both
+        // Loop 1 and the flushed tail preserve exact uninterrupted `prefill_piece` chunking.
+        let fed = (prefix_len.saturating_sub(1) / fed_step) * fed_step;
+        return if fed == 0 { 0 } else { fed + 1 };
+    }
+    prefix_len - (prefix_len % align)
+}
+
+fn prefill_score_range<E: ExecutorOps>(
+    exec: &mut E,
+    st: &mut E::Session,
+    prompt: &[u32],
+    mut from: usize,
+    to: usize,
+    piece: usize,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    if from == 0 && from < to && exec.history(st).is_empty() {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(EngError::BadRequest("score: cancelled".into()));
+        }
+        // `DecodeSession::prefill` holds one token pending before feeding rows, so passing
+        // `piece + 1` on the empty-session initial chunk feeds an exact `piece`-row batch.
+        let end = (from + piece + 1).min(to);
+        exec.prefill(st, &prompt[from..end])?;
+        from = end;
+    }
+    for chunk in prompt[from..to].chunks(piece) {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(EngError::BadRequest("score: cancelled".into()));
+        }
+        exec.prefill(st, chunk)?;
+    }
+    Ok(())
 }
 
 /// Implements `ExecutorOps::supports_score` and `ExecutorOps::score` for a serial executor
@@ -2846,6 +2891,13 @@ where
         match self {
             Self::Plain(a) => a.prefix_lattice_piece(),
             Self::Spec(b) => b.prefix_lattice_piece(),
+        }
+    }
+
+    fn score_prefix_fed_align(&self) -> Option<usize> {
+        match self {
+            Self::Plain(a) => a.score_prefix_fed_align(),
+            Self::Spec(b) => b.score_prefix_fed_align(),
         }
     }
 
@@ -6946,6 +6998,292 @@ mod tests {
             0,
             "cancelled prefix prefill must not save partial state"
         );
+    }
+
+    #[test]
+    fn score_serial_session_aligns_fed_prefix_to_prefill_piece_without_lone_tail_rows() {
+        use std::collections::BTreeMap;
+        use std::sync::atomic::AtomicBool;
+
+        struct ChunkedExec {
+            piece: usize,
+            fed_align: usize,
+            reuse: bool,
+            vocab: usize,
+            fed_chunks: Vec<Vec<u32>>,
+            stored: BTreeMap<Vec<u32>, (u32, usize)>,
+            restored_hit: PrefixHit,
+        }
+
+        impl ChunkedExec {
+            fn new(piece: usize, fed_align: usize, reuse: bool) -> Self {
+                Self {
+                    piece,
+                    fed_align,
+                    reuse,
+                    vocab: 4,
+                    fed_chunks: Vec::new(),
+                    stored: BTreeMap::new(),
+                    restored_hit: PrefixHit::Miss,
+                }
+            }
+
+            fn row_logits(history: &[u32], token: u32, vocab: usize) -> Vec<f32> {
+                let sum: f32 = history
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &t)| ((i + 1) as f32) * 0.13 * (t as f32 + 1.0))
+                    .sum();
+                let seed = sum + (token as f32 + 1.0) * 0.41;
+                (0..vocab)
+                    .map(|v| (seed * (v as f32 + 1.0)).sin())
+                    .collect()
+            }
+        }
+
+        struct ChunkedSession {
+            core: DecodeSession,
+            fed: usize,
+            fed_history: Vec<u32>,
+        }
+
+        struct ChunkedStepper<'a> {
+            exec: &'a mut ChunkedExec,
+            st: &'a mut ChunkedSession,
+        }
+
+        impl TokenStepper for ChunkedStepper<'_> {
+            const OPERATION: &'static str = "chunked_score_prefix";
+
+            fn feed(&mut self, token: u32) -> super::Result<()> {
+                self.feed_rows(&[token])
+            }
+
+            fn feed_rows(&mut self, tokens: &[u32]) -> super::Result<()> {
+                for chunk in tokens.chunks(self.exec.piece) {
+                    self.exec.fed_chunks.push(chunk.to_vec());
+                    self.st.fed += chunk.len();
+                    self.st.fed_history.extend_from_slice(chunk);
+                }
+                Ok(())
+            }
+
+            fn logits(&mut self, token: u32) -> super::Result<Vec<f32>> {
+                self.feed(token)?;
+                Ok(ChunkedExec::row_logits(
+                    &self.st.fed_history,
+                    token,
+                    self.exec.vocab,
+                ))
+            }
+
+            fn fed(&self) -> usize {
+                self.st.fed
+            }
+
+            fn reset(&mut self) -> super::Result<()> {
+                self.st.fed = 0;
+                self.st.fed_history.clear();
+                Ok(())
+            }
+        }
+
+        impl ExecutorOps for ChunkedExec {
+            type Session = ChunkedSession;
+
+            fn check_prompt(&self, _prompt_tokens: usize) -> super::Result<()> {
+                Ok(())
+            }
+
+            fn history<'s>(&self, st: &'s Self::Session) -> &'s [u32] {
+                st.core.history()
+            }
+
+            fn reset(&mut self, st: &mut Self::Session) -> super::Result<()> {
+                self.restored_hit = PrefixHit::Miss;
+                st.fed = 0;
+                st.fed_history.clear();
+                st.core.reset(&mut ChunkedStepper { exec: self, st })
+            }
+
+            fn prefill_piece(&self) -> Option<usize> {
+                Some(self.piece)
+            }
+
+            fn score_prefix_fed_align(&self) -> Option<usize> {
+                Some(self.fed_align)
+            }
+
+            fn prefix_limits(&self) -> StoreLimits {
+                StoreLimits {
+                    roots: usize::from(self.reuse),
+                    entries: usize::from(self.reuse),
+                }
+            }
+
+            fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> super::Result<()> {
+                st.core
+                    .prefill(&mut ChunkedStepper { exec: self, st }, toks, 512)
+            }
+
+            fn decode(
+                &mut self,
+                _st: &mut Self::Session,
+                _generation: &mut GenerationState,
+            ) -> super::Result<DecodeBatch> {
+                unreachable!()
+            }
+
+            fn save_prefix(
+                &mut self,
+                st: &Self::Session,
+                key: &[u32],
+                _kind: SaveKind,
+            ) -> super::Result<bool> {
+                let pending = st.core.history().last().copied().expect("pending");
+                assert_eq!(st.fed + 1, key.len());
+                assert_eq!(st.fed % self.fed_align, 0);
+                self.stored.insert(key.to_vec(), (pending, st.fed));
+                Ok(true)
+            }
+
+            fn restore_prefix_under(
+                &mut self,
+                st: &mut Self::Session,
+                prompt: &[u32],
+                tip: usize,
+            ) -> super::Result<usize> {
+                if let Some((key, &(pending, fed))) = self
+                    .stored
+                    .iter()
+                    .rfind(|(k, _)| k.len() < tip && prompt.starts_with(k))
+                {
+                    st.fed = fed;
+                    st.fed_history = prompt[..fed].to_vec();
+                    let _ = (pending, fed);
+                    st.core.replace_for_restore_test(key, fed);
+                    self.restored_hit = PrefixHit::Tip;
+                    return Ok(key.len());
+                }
+                self.restored_hit = PrefixHit::Miss;
+                Ok(0)
+            }
+
+            fn prefix_report(&self) -> Option<PrefixReport> {
+                self.reuse.then_some(PrefixReport {
+                    entries: u32::try_from(self.stored.len()).unwrap_or(u32::MAX),
+                    bytes: 0,
+                    hit: self.restored_hit,
+                    uncached_shared: 0,
+                    shadow: None,
+                    restore_drops: 0,
+                    evictions: 0,
+                    save_side: crate::family::session::SaveSideTotals::default(),
+                    tier: crate::sched::job::PrefixTier::default(),
+                })
+            }
+
+            super::impl_serial_score!(ChunkedSession, |this, st, req, cancel| {
+                let vocab = this.vocab;
+                let mut step = ChunkedStepper { exec: this, st };
+                super::score_serial_rows(&mut step, req, cancel, vocab)
+            });
+        }
+
+        let cancel = AtomicBool::new(false);
+        let run_case = |prompt: Vec<u32>, cont: Vec<u32>| {
+            let mut ref_exec = ChunkedExec::new(4, 8, false);
+            let mut ref_st = ChunkedSession {
+                core: DecodeSession::default(),
+                fed: 0,
+                fed_history: Vec::new(),
+            };
+            let out_ref = ref_exec
+                .score(
+                    &mut ref_st,
+                    &score_request(prompt.clone(), cont.clone(), false),
+                    &cancel,
+                )
+                .unwrap();
+
+            let mut reuse_exec = ChunkedExec::new(4, 8, true);
+            let mut reuse_st = ChunkedSession {
+                core: DecodeSession::default(),
+                fed: 0,
+                fed_history: Vec::new(),
+            };
+            let out_miss = reuse_exec
+                .score(
+                    &mut reuse_st,
+                    &score_request(prompt.clone(), cont.clone(), false),
+                    &cancel,
+                )
+                .unwrap();
+            assert_eq!(out_miss.reused_tokens, 0);
+            assert_eq!(
+                reuse_exec.fed_chunks,
+                ref_exec.fed_chunks,
+                "cold miss chunk sequence must match uninterrupted baseline exactly (prompt_len={})",
+                prompt.len()
+            );
+            assert_eq!(out_miss.continuation, out_ref.continuation);
+            assert_eq!(out_miss.nll, out_ref.nll);
+
+            reuse_exec.fed_chunks.clear();
+            let out_hit = reuse_exec
+                .score(
+                    &mut reuse_st,
+                    &score_request(prompt.clone(), cont, false),
+                    &cancel,
+                )
+                .unwrap();
+            assert_eq!(out_hit.continuation, out_ref.continuation);
+            assert_eq!(out_hit.nll, out_ref.nll);
+            (
+                out_miss,
+                out_hit,
+                ref_exec.fed_chunks,
+                reuse_exec.fed_chunks,
+            )
+        };
+
+        // 1. Exact block multiple prefix (`prompt.len() == 17`, `prefix_len == 16`, `piece == 4`,
+        //    `fed_align == 8`): saves `fed = 8` (`key.len() = 9`), zero lone tail rows in miss or hit!
+        let p16: Vec<u32> = (0..17).map(|i| (i % 4) as u32).collect();
+        let (miss16, hit16, ref_chunks16, hit_chunks16) = run_case(p16, vec![1, 2, 3]);
+        assert!(miss16.continuation.len() == 3);
+        assert_eq!(
+            ref_chunks16.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![4, 4, 4, 4, 1, 1, 1]
+        );
+        assert_eq!(hit16.reused_tokens, 9);
+        assert_eq!(
+            hit_chunks16.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![4, 4, 1, 1, 1]
+        );
+
+        // 2. Unaligned prompt (`prefix_len == 19`) and exact `+1` prompt (`prefix_len == 17`)
+        //    and short prompt (`prefix_len == 6 < fed_align == 8`).
+        let (_, hit19, _, hit_chunks19) =
+            run_case((0..20).map(|i| (i % 4) as u32).collect(), vec![2, 1]);
+        assert_eq!(hit19.reused_tokens, 17);
+        assert_eq!(
+            hit_chunks19.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![3, 1, 1]
+        );
+
+        let (_, hit17, _, hit_chunks17) =
+            run_case((0..18).map(|i| (i % 4) as u32).collect(), vec![2, 1]);
+        assert_eq!(hit17.reused_tokens, 17);
+        assert_eq!(
+            hit_chunks17.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![1, 1, 1]
+        );
+
+        let (_, hit6, ref_chunks6, hit_chunks6) =
+            run_case((0..7).map(|i| (i % 4) as u32).collect(), vec![2, 1]);
+        assert_eq!(hit6.reused_tokens, 0);
+        assert_eq!(hit_chunks6, ref_chunks6);
     }
 
     #[test]

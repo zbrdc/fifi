@@ -382,6 +382,18 @@ mod device {
             st.core.history()
         }
 
+        fn prefill_piece(&self) -> Option<usize> {
+            Some(self.model.rows)
+        }
+
+        fn score_prefix_fed_align(&self) -> Option<usize> {
+            Some(if self.model.gpu_cow_enabled() {
+                lcm_usize(self.model.rows, bolt::COW_BLOCK_TOKENS)
+            } else {
+                self.model.rows
+            })
+        }
+
         fn reset(&mut self, st: &mut Self::Session) -> Result<(), EngError> {
             self.model.reclaim_stale_graph();
             // The restore facts of the report do not survive a job.
@@ -675,6 +687,19 @@ mod device {
         }
 
         #[rustfmt::skip]        crate::family::executor::impl_serial_score!(BoltSession, |this, st, req, cancel| { this.model.make_room(&mut st.seq, st.pos, req.prompt.len() + req.continuation.len())?; crate::family::executor::score_serial_rows(&mut Step { model: &mut this.model, seq: &st.seq, pos: &mut st.pos }, req, cancel, VOCAB) });
+    }
+
+    fn gcd_usize(mut a: usize, mut b: usize) -> usize {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a.max(1)
+    }
+
+    fn lcm_usize(a: usize, b: usize) -> usize {
+        let a = a.max(1);
+        let b = b.max(1);
+        (a / gcd_usize(a, b)).saturating_mul(b)
     }
 
     impl DiskOwner for BoltServe {
