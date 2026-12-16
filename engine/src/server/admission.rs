@@ -35,7 +35,7 @@ use crate::family::spec::{NEMOTRON_BOLT_E4B, QWEN3_6_35B_A3B};
     all(feature = "native-cuda", target_os = "linux"),
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
-use crate::family::step::expert_placement::swa_kv_device_reserve;
+use crate::family::step::expert_placement::swa_kv_base_reserve;
 use crate::family::step::expert_placement::{
     DevicePlacementBudget, HostPlacementBudget, PlacementTopology, RoutedWeightRole,
     RoutedWeightSummary, is_routed_expert_stack_name, kv_device_reserve, plan_routed_host_spill,
@@ -1556,7 +1556,22 @@ fn plan_flint_demand(
                 heads_kv: flint.heads_kv as u64,
                 head_dim: flint.head_dim as u64,
             };
-            let layer_per_pos = KvFormat::F16
+            let q8_kv = step_q8_kv_enabled_with_default(
+                flint.heads_q,
+                flint.heads_kv,
+                flint.head_dim,
+                false,
+            )
+            .map_err(|e| map_eng_err(engine, e))?;
+            let kv_fmt = if q8_kv {
+                KvFormat::INT8_G32
+            } else {
+                KvFormat::F16
+            };
+            let layer_per_pos = kv_fmt
+                .layer_position_bytes(row)
+                .map_err(|e| map_eng_err(engine, e))?;
+            let swa_per_pos = KvFormat::F16
                 .layer_position_bytes(row)
                 .map_err(|e| map_eng_err(engine, e))?;
             let target_ctx = u64::from(engine.context_limit.unwrap_or(INITIAL_CELLS as u32))
@@ -1566,21 +1581,38 @@ fn plan_flint_demand(
             let swa_slots = (flint.sliding_window as u64).saturating_add(slack as u64);
             let swa_bytes = (swa_layers as u64)
                 .saturating_mul(swa_slots)
-                .saturating_mul(layer_per_pos);
-            let full_kv_bytes = full_kv_per_cell.saturating_mul(target_ctx);
+                .saturating_mul(swa_per_pos);
+            let dense_full_kv = full_kv_per_cell.saturating_mul(target_ctx);
+            let (_, full_kv_bytes, dormant_host_pinned, dormant_host_park) =
+                resolve_dormant_kv_bytes(
+                    engine,
+                    q8_kv,
+                    DormantReserveSpec {
+                        family: "flint",
+                        counts: [0, 0, 0, flint.block_count],
+                        heads: [flint.heads_q, flint.heads_kv, flint.head_dim],
+                        q8_kv,
+                        rope: (flint.rot_dims, [0; 4], flint.freq_base, 1.0, flint.context),
+                        target_kv: target_ctx as usize,
+                        sessions: 1,
+                        exact_sessions: false,
+                        piece_rows: slack,
+                        sliding: swa_layers > 0,
+                    },
+                    dense_full_kv,
+                )?;
             let keep_free = embed_table_keep_free_bytes(header);
-            let swa_full_reserve = swa_kv_device_reserve(
-                "flint",
+            let swa_base = swa_kv_base_reserve(
                 keep_free,
                 swa_layers,
                 flint.sliding_window,
                 slack,
                 flint.heads_kv,
                 flint.head_dim,
-                full_kv_per_cell,
-                target_ctx,
-            )
-            .map_err(|e| map_eng_err(engine, e))?;
+            );
+            let swa_full_reserve = swa_base
+                .checked_add(full_kv_bytes)
+                .ok_or_else(|| refuse_plan(engine, "flint device reserve overflow"))?;
             let headroom_bytes = DEVICE.flint_headroom.max(DEVICE.load_headroom);
             let spill_reserve = swa_full_reserve
                 .saturating_add(headroom_bytes.saturating_sub(DEVICE.load_headroom))
@@ -1594,6 +1626,9 @@ fn plan_flint_demand(
                 budget,
             )
             .map_err(|e| map_eng_err(engine, e))?;
+            let host_persistent = spilled_experts
+                .saturating_add(dormant_host_park)
+                .saturating_add(dormant_host_pinned);
 
             return Ok(RuntimeMemoryDemand {
                 family: engine.family.clone(),
@@ -1607,8 +1642,8 @@ fn plan_flint_demand(
                 persistent_and_staging_bytes: keep_free
                     .saturating_add(DEVICE.load_unplanned)
                     .saturating_add(DEVICE.uncertainty_band),
-                host_pinned_and_staging_bytes: spilled_experts.saturating_add(DEVICE.part_charge),
-                host_persistent_bytes: spilled_experts,
+                host_pinned_and_staging_bytes: host_persistent.saturating_add(DEVICE.part_charge),
+                host_persistent_bytes: host_persistent,
                 headroom_bytes,
             });
         }
@@ -1706,12 +1741,54 @@ fn plan_minicpm5_from_parts(
     };
     let spilled_experts = expert_bytes.saturating_sub(kept_experts);
 
-    let bytes_per_cell = (spec.layers as u64)
-        .saturating_mul(spec.kv_heads)
-        .saturating_mul(spec.head_dim)
-        .saturating_mul(4);
+    let (heads_q, heads_kv, head_dim) = (
+        spec.heads as usize,
+        spec.kv_heads as usize,
+        spec.head_dim as usize,
+    );
+    let q8_kv = step_q8_kv_enabled_with_default(heads_q, heads_kv, head_dim, false)
+        .map_err(|e| map_eng_err(engine, e))?;
+    let kv_fmt = if q8_kv {
+        KvFormat::INT8_G32
+    } else {
+        KvFormat::F16
+    };
+    let per_slot = kv_fmt
+        .layer_position_bytes(KvRowShape {
+            heads_kv: spec.kv_heads,
+            head_dim: spec.head_dim,
+        })
+        .map_err(|e| map_eng_err(engine, e))?;
     let ctx = u64::from(engine.context_limit.unwrap_or(INITIAL_CELLS as u32)).min(spec.context);
-    let kv_bytes = bytes_per_cell.saturating_mul(ctx);
+    let dense_kv = (spec.layers as u64)
+        .saturating_mul(per_slot)
+        .saturating_mul(ctx);
+    let (_, kv_bytes, dormant_host_pinned, dormant_host_park) = resolve_dormant_kv_bytes(
+        engine,
+        q8_kv,
+        DormantReserveSpec {
+            family: MINICPM5_ARCHITECTURE,
+            counts: [0, 0, 0, spec.layers],
+            heads: [heads_q, heads_kv, head_dim],
+            q8_kv,
+            rope: (
+                head_dim,
+                [0; 4],
+                spec.rope_theta,
+                1.0,
+                spec.context as usize,
+            ),
+            target_kv: ctx as usize,
+            sessions: 1,
+            exact_sessions: false,
+            piece_rows: 256,
+            sliding: false,
+        },
+        dense_kv,
+    )?;
+    let host_persistent = spilled_experts
+        .saturating_add(dormant_host_park)
+        .saturating_add(dormant_host_pinned);
 
     Ok(RuntimeMemoryDemand {
         family: engine.family.clone(),
@@ -1725,9 +1802,9 @@ fn plan_minicpm5_from_parts(
         persistent_and_staging_bytes: DEVICE
             .runtime_overhead_floor
             .saturating_add(DEVICE.load_unplanned),
-        host_pinned_and_staging_bytes: spilled_experts
+        host_pinned_and_staging_bytes: host_persistent
             .saturating_add(files.unique_bytes.min(DEVICE.part_charge)),
-        host_persistent_bytes: spilled_experts,
+        host_persistent_bytes: host_persistent,
         // Matches MiniCPM5's 2 GiB GPU runtime headroom (`minicpm5/serve.rs:65`).
         headroom_bytes: DEVICE.load_headroom.saturating_mul(2),
     })
@@ -1976,8 +2053,35 @@ fn sensenova_cuda_from_loop(
             .map_err(|e| map_eng_err(engine, e))?;
     let ctx =
         u64::from(engine.context_limit.unwrap_or(INITIAL_CELLS as u32)).min(shape.context as u64);
-    let (kv_bytes, recurrent_bytes) = sensenova_cuda_kv_and_recurrent(shape, plan, ctx, q8_kv)
+    let (dense_kv, recurrent_bytes) = sensenova_cuda_kv_and_recurrent(shape, plan, ctx, q8_kv)
         .map_err(|e| map_eng_err(engine, e))?;
+    let delta_slots = plan.recurrent.iter().filter(|&&r| r).count();
+    let attend_slots = plan.recurrent.len().saturating_sub(delta_slots);
+    let rope = loop_weights.rope();
+    let (_, kv_bytes, dormant_host_pinned, dormant_host_park) = resolve_dormant_kv_bytes(
+        engine,
+        q8_kv,
+        DormantReserveSpec {
+            family: sensenova::ARCHITECTURE,
+            counts: [delta_slots, 0, 0, attend_slots],
+            heads: [shape.heads_q, shape.heads_kv, shape.head_dim],
+            q8_kv,
+            rope: (
+                rope.dims,
+                rope.sections,
+                rope.freq_base,
+                rope.factor,
+                rope.original_context,
+            ),
+            target_kv: ctx as usize,
+            sessions: 1,
+            exact_sessions: false,
+            piece_rows: 256,
+            sliding: false,
+        },
+        dense_kv,
+    )?;
+    let host_persistent = dormant_host_park.saturating_add(dormant_host_pinned);
 
     Ok(RuntimeMemoryDemand {
         family: engine.family.clone(),
@@ -1989,8 +2093,9 @@ fn sensenova_cuda_from_loop(
         inference_state_bytes: kv_bytes.saturating_add(recurrent_bytes),
         workspace_and_peak_bytes: DEVICE.spare_min,
         persistent_and_staging_bytes: DEVICE.load_unplanned.saturating_add(embed_keep),
-        host_pinned_and_staging_bytes: files.unique_bytes.min(DEVICE.part_charge),
-        host_persistent_bytes: 0,
+        host_pinned_and_staging_bytes: host_persistent
+            .saturating_add(files.unique_bytes.min(DEVICE.part_charge)),
+        host_persistent_bytes: host_persistent,
         headroom_bytes: DEVICE.load_headroom,
     })
 }
@@ -3008,5 +3113,97 @@ mod tests {
         )
         .expect_err("Raon-1 unified memory cannot spill to host");
         assert!(unified_err.starts_with("memory_plan: "), "{unified_err}");
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn cross_family_dormant_reserve_covers_minicpm5_sensenova_and_skips_flint_sliding() {
+        use crate::family::step::dormant_exec::{DormantExecConfig, DormantMode};
+        let mut cfg = DormantExecConfig::for_test();
+        cfg.mode = DormantMode::Exact;
+        cfg.compact_vram = true;
+        cfg.high_watermark_blocks = 512;
+        cfg.low_watermark_blocks = 384;
+        cfg.park_budget_bytes = 4 << 30;
+        let engine = test_engine("cross", "minicpm5", PathBuf::from("/tmp"));
+
+        for (label, desc, max_kv) in [
+            (
+                "minicpm5_g16_d128",
+                DormantReserveSpec {
+                    family: MINICPM5_ARCHITECTURE,
+                    counts: [0, 0, 0, 40],
+                    heads: [32, 2, 128],
+                    q8_kv: true,
+                    rope: (128, [0; 4], 10_000.0, 1.0, 262_144),
+                    target_kv: 131_072,
+                    sessions: 1,
+                    exact_sessions: false,
+                    piece_rows: 256,
+                    sliding: false,
+                },
+                1u64 << 30,
+            ),
+            (
+                "sensenova_g4_d256",
+                DormantReserveSpec {
+                    family: sensenova::ARCHITECTURE,
+                    counts: [42, 0, 0, 14],
+                    heads: [16, 4, 256],
+                    q8_kv: true,
+                    rope: (64, [0; 4], 10_000_000.0, 1.0, 131_072),
+                    target_kv: 131_072,
+                    sessions: 1,
+                    exact_sessions: false,
+                    piece_rows: 256,
+                    sliding: false,
+                },
+                2u64 << 30,
+            ),
+            (
+                "flint_nonsliding_g8_d128",
+                DormantReserveSpec {
+                    family: "flint",
+                    counts: [0, 0, 0, 8],
+                    heads: [32, 4, 128],
+                    q8_kv: true,
+                    rope: (64, [0; 4], 10_000.0, 1.0, 131_072),
+                    target_kv: 131_072,
+                    sessions: 1,
+                    exact_sessions: false,
+                    piece_rows: 256,
+                    sliding: false,
+                },
+                1u64 << 30,
+            ),
+        ] {
+            let (bounded, kv, pin, park) =
+                resolve_dormant_kv_bytes_with_cfg(&engine, true, desc, u64::MAX, Some(&cfg))
+                    .unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert!(bounded, "{label}");
+            assert!(kv < max_kv && pin > 0 && park > 0, "{label}: kv={kv}");
+        }
+
+        let (bounded_flint, kv_flint, pin_flint, park_flint) = resolve_dormant_kv_bytes_with_cfg(
+            &engine,
+            true,
+            DormantReserveSpec {
+                family: "flint",
+                counts: [0, 0, 0, 8],
+                heads: [32, 4, 128],
+                q8_kv: true,
+                rope: (64, [0; 4], 10_000.0, 1.0, 131_072),
+                target_kv: 131_072,
+                sessions: 1,
+                exact_sessions: false,
+                piece_rows: 256,
+                sliding: true,
+            },
+            123_456,
+            Some(&cfg),
+        )
+        .expect("flint sliding fallback");
+        assert!(!bounded_flint);
+        assert_eq!((kv_flint, pin_flint, park_flint), (123_456, 0, 0));
     }
 }
