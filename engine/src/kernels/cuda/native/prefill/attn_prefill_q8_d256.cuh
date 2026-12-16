@@ -27,9 +27,25 @@ struct Q8D256RawF16 {
     unsigned short ks[2], vs[2];
 };
 
+__device__ inline int q8_d256_paged_row(const Args &a, int pos, int *invalid_flag) {
+    const int lb = pos >> 7;
+    if (lb < 0 || lb >= a.max_blocks) {
+        if ((threadIdx.x & 31) == 0) atomicOr(invalid_flag, 1);
+        return -1;
+    }
+    const unsigned int phys = a.block_table[lb];
+    if (phys == 0u ||
+        ((unsigned long long)phys + 1ULL) * 128ULL > (unsigned long long)a.cache_rows) {
+        if ((threadIdx.x & 31) == 0) atomicOr(invalid_flag, 1);
+        return -1;
+    }
+    return (int)((phys << 7) | (unsigned int)(pos & 127));
+}
+
+template <bool Paged = false>
 __device__ inline void q8_d256_load_raw_gen(const Args &a, const Block &b,
                                             const inference_cuda_attn_kv_pair &views, int kvh,
-                                            int base, Q8D256RawGen &r) {
+                                            int base, Q8D256RawGen &r, int *invalid_flag) {
     const int j0 = threadIdx.x >> 5, lane = threadIdx.x & 31, group = lane >> 2;
     const unsigned char *kp = (const unsigned char *)views.k.payload +
                               (size_t)kvh * views.k.payload_head_stride_bytes + 8 * lane;
@@ -49,7 +65,20 @@ __device__ inline void q8_d256_load_raw_gen(const Args &a, const Block &b,
             r.vs[t] = 0.f;
             continue;
         }
-        const int row = cache_row(a, b.first, key);
+        int row;
+        if constexpr (Paged) {
+            row = q8_d256_paged_row(a, b.first + key, invalid_flag);
+            if (row < 0) {
+                r.k[t] = make_uint2(0, 0);
+                r.v[t] = make_uint2(0, 0);
+                r.ks[t] = 0.f;
+                r.vs[t] = 0.f;
+                continue;
+            }
+        } else {
+            (void)invalid_flag;
+            row = cache_row(a, b.first, key);
+        }
         r.k[t] = *reinterpret_cast<const uint2 *>(kp + (size_t)row * views.k.payload_time_stride_bytes);
         r.v[t] = *reinterpret_cast<const uint2 *>(vp + (size_t)row * views.v.payload_time_stride_bytes);
         r.ks[t] = affine_scalar(views.k.scales, views.k.scale_dtype,
@@ -61,10 +90,11 @@ __device__ inline void q8_d256_load_raw_gen(const Args &a, const Block &b,
 
 /* Raw non-blocking loads for signed Int8 + F16 scales: no type conversion on load, so all eight
  * LDGs stay in flight across the tile's MMAs. Interior linear tiles skip per-key bounds and ring
- * modulo completely. */
+ * modulo completely; interior aligned paged tiles do one block-table lookup for all 32 keys. */
+template <bool Paged = false>
 __device__ inline void q8_d256_load_raw_f16(const Args &a, const Block &b,
                                             const inference_cuda_attn_kv_pair &views, int kvh,
-                                            int base, Q8D256RawF16 &r) {
+                                            int base, Q8D256RawF16 &r, int *invalid_flag) {
     const int j0 = threadIdx.x >> 5, lane = threadIdx.x & 31, group = lane >> 2;
     const unsigned char *kp = (const unsigned char *)views.k.payload +
                               (size_t)kvh * views.k.payload_head_stride_bytes + 8 * lane;
@@ -76,9 +106,38 @@ __device__ inline void q8_d256_load_raw_f16(const Args &a, const Block &b,
     const unsigned char *vsp = (const unsigned char *)views.v.scales +
                                (size_t)kvh * views.v.scale_head_stride_bytes +
                                (size_t)group * views.v.scale_group_stride_bytes;
-    if (a.mode == 0 && a.ring == 0 && base + kTile <= b.k_end &&
-        b.first + base + kTile - 1 <= b.max_p) {
-        const size_t row0 = (size_t)(b.first + base + j0);
+    if constexpr (!Paged) {
+        (void)invalid_flag;
+        if (a.mode == 0 && a.ring == 0 && base + kTile <= b.k_end &&
+            b.first + base + kTile - 1 <= b.max_p) {
+            const size_t row0 = (size_t)(b.first + base + j0);
+            const size_t row1 = row0 + 16;
+            r.k[0] = *reinterpret_cast<const uint2 *>(kp + row0 * views.k.payload_time_stride_bytes);
+            r.k[1] = *reinterpret_cast<const uint2 *>(kp + row1 * views.k.payload_time_stride_bytes);
+            r.v[0] = *reinterpret_cast<const uint2 *>(vp + row0 * views.v.payload_time_stride_bytes);
+            r.v[1] = *reinterpret_cast<const uint2 *>(vp + row1 * views.v.payload_time_stride_bytes);
+            r.ks[0] = *reinterpret_cast<const unsigned short *>(ksp + row0 * views.k.scale_time_stride_bytes);
+            r.ks[1] = *reinterpret_cast<const unsigned short *>(ksp + row1 * views.k.scale_time_stride_bytes);
+            r.vs[0] = *reinterpret_cast<const unsigned short *>(vsp + row0 * views.v.scale_time_stride_bytes);
+            r.vs[1] = *reinterpret_cast<const unsigned short *>(vsp + row1 * views.v.scale_time_stride_bytes);
+            return;
+        }
+    } else if (base + kTile <= b.k_end && b.first + base + kTile - 1 <= b.max_p &&
+               ((b.first + base) & 31) == 0) {
+        const int pos0 = b.first + base;
+        const int base_row = q8_d256_paged_row(a, pos0, invalid_flag);
+        if (base_row < 0) {
+            r.k[0] = make_uint2(0, 0);
+            r.k[1] = make_uint2(0, 0);
+            r.v[0] = make_uint2(0, 0);
+            r.v[1] = make_uint2(0, 0);
+            r.ks[0] = 0;
+            r.ks[1] = 0;
+            r.vs[0] = 0;
+            r.vs[1] = 0;
+            return;
+        }
+        const size_t row0 = (size_t)(base_row + j0);
         const size_t row1 = row0 + 16;
         r.k[0] = *reinterpret_cast<const uint2 *>(kp + row0 * views.k.payload_time_stride_bytes);
         r.k[1] = *reinterpret_cast<const uint2 *>(kp + row1 * views.k.payload_time_stride_bytes);
@@ -100,7 +159,20 @@ __device__ inline void q8_d256_load_raw_f16(const Args &a, const Block &b,
             r.vs[t] = 0;
             continue;
         }
-        const size_t row = (size_t)cache_row(a, b.first, key);
+        int row_i;
+        if constexpr (Paged) {
+            row_i = q8_d256_paged_row(a, b.first + key, invalid_flag);
+            if (row_i < 0) {
+                r.k[t] = make_uint2(0, 0);
+                r.v[t] = make_uint2(0, 0);
+                r.ks[t] = 0;
+                r.vs[t] = 0;
+                continue;
+            }
+        } else {
+            row_i = cache_row(a, b.first, key);
+        }
+        const size_t row = (size_t)row_i;
         r.k[t] = *reinterpret_cast<const uint2 *>(kp + row * views.k.payload_time_stride_bytes);
         r.v[t] = *reinterpret_cast<const uint2 *>(vp + row * views.v.payload_time_stride_bytes);
         r.ks[t] = *reinterpret_cast<const unsigned short *>(ksp + row * views.k.scale_time_stride_bytes);
@@ -162,7 +234,7 @@ __device__ inline void q8_d256_store_stage_f16(const Q8D256RawF16 &r, unsigned c
 }
 #endif
 
-template <bool FastSignedF16, int kG = kGroup>
+template <bool FastSignedF16, int kG = kGroup, bool Paged = false>
 __global__ void __launch_bounds__(kThreadsD, 1)
     attn_prefill_part_q8_dsplit_k(Args a, inference_cuda_attn_kv_pair views) {
 #if __CUDA_ARCH__ >= 800
@@ -171,6 +243,11 @@ __global__ void __launch_bounds__(kThreadsD, 1)
         return;  // no partial
     }
     extern __shared__ __align__(16) unsigned char dsmem[];
+    __shared__ int paged_invalid;
+    if constexpr (Paged) {
+        if (threadIdx.x == 0) paged_invalid = 0;
+    }
+    int *const invalid_flag = Paged ? &paged_invalid : nullptr;
     const int q_tiles = (a.m + kQTile - 1) / kQTile;
     const int tile = q_tiles - 1 - (int)blockIdx.x, kvh = blockIdx.y, s = blockIdx.z;
     Block b;
@@ -200,12 +277,15 @@ __global__ void __launch_bounds__(kThreadsD, 1)
     Q8D256RawF16 raw_f16;
     Q8D256RawGen raw_gen;
     const bool has_tile = b.k_begin < b.k_end && b.first + b.k_begin <= b.max_p;
+    if constexpr (Paged) {
+        __syncthreads();  // ensure paged_invalid == 0 before any tile load atomicOr
+    }
     if (has_tile) {
         if constexpr (FastSignedF16) {
-            q8_d256_load_raw_f16(a, b, views, kvh, b.k_begin, raw_f16);
+            q8_d256_load_raw_f16<Paged>(a, b, views, kvh, b.k_begin, raw_f16, invalid_flag);
             q8_d256_store_stage_f16(raw_f16, dsmem);
         } else {
-            q8_d256_load_raw_gen(a, b, views, kvh, b.k_begin, raw_gen);
+            q8_d256_load_raw_gen<Paged>(a, b, views, kvh, b.k_begin, raw_gen, invalid_flag);
             q8_d256_store_stage_gen(raw_gen, k_signed, v_signed, dsmem);
         }
     }
@@ -217,9 +297,9 @@ __global__ void __launch_bounds__(kThreadsD, 1)
         const bool more = next < b.k_end && b.first + next <= b.max_p;
         if (more) {
             if constexpr (FastSignedF16)
-                q8_d256_load_raw_f16(a, b, views, kvh, next, raw_f16);
+                q8_d256_load_raw_f16<Paged>(a, b, views, kvh, next, raw_f16, invalid_flag);
             else
-                q8_d256_load_raw_gen(a, b, views, kvh, next, raw_gen);
+                q8_d256_load_raw_gen<Paged>(a, b, views, kvh, next, raw_gen, invalid_flag);
         }
         const unsigned kst = stages + (n & 1) * kStageBytes;
         const unsigned vst = kst + kPlaneBytes;
@@ -362,6 +442,23 @@ __global__ void __launch_bounds__(kThreadsD, 1)
         }
     }
 
+    if constexpr (Paged) {
+        __syncthreads();
+        if (paged_invalid != 0) {
+            if (threadIdx.x == 0 && a.status != NULL) {
+                atomicOr(a.status, INFERENCE_CUDA_PREFILL_STATUS_BOUND_VIOLATION);
+            }
+            m_run[0] = NAN;
+            m_run[1] = NAN;
+            l_run[0] = NAN;
+            l_run[1] = NAN;
+#pragma unroll
+            for (int j = 0; j < kHeadDim / 32; ++j)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) o[j][e] = NAN;
+        }
+    }
+
     if constexpr (kG < kGroup) {
         if (g >= kG) return;
     }
@@ -410,18 +507,42 @@ struct Q8Fa2RawPlane {
     unsigned short scales[4];
 };
 
-__device__ inline void q8_fa2_load_plane(const inference_cuda_attn_kv_view &view, int kvh, int base,
-                                         int loop_end, int loop_max_p, Q8Fa2RawPlane &r) {
+template <bool Paged = false>
+__device__ inline void q8_fa2_load_plane(const Args &a, const inference_cuda_attn_kv_view &view,
+                                         int kvh, int base, int loop_end, int loop_max_p,
+                                         Q8Fa2RawPlane &r, int *invalid_flag) {
     const int j0 = threadIdx.x >> 5, lane = threadIdx.x & 31, group = lane >> 2;
     const unsigned char *p = (const unsigned char *)view.payload +
                              (size_t)kvh * view.payload_head_stride_bytes + 8 * lane;
     const unsigned char *sp = (const unsigned char *)view.scales +
                               (size_t)kvh * view.scale_head_stride_bytes +
                               (size_t)group * view.scale_group_stride_bytes;
-    if (base + kTile <= loop_end && base + kTile - 1 <= loop_max_p) {
+    if constexpr (!Paged) {
+        (void)a;
+        (void)invalid_flag;
+        if (base + kTile <= loop_end && base + kTile - 1 <= loop_max_p) {
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const size_t row = (size_t)(base + j0 + 8 * t);
+                r.codes[t] = *reinterpret_cast<const uint2 *>(p + row * view.payload_time_stride_bytes);
+                r.scales[t] = *reinterpret_cast<const unsigned short *>(
+                    sp + row * view.scale_time_stride_bytes);
+            }
+            return;
+        }
+    } else if (base + kTile <= loop_end && base + kTile - 1 <= loop_max_p && (base & 31) == 0) {
+        const int base_row = q8_d256_paged_row(a, base, invalid_flag);
+        if (base_row < 0) {
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                r.codes[t] = make_uint2(0, 0);
+                r.scales[t] = 0;
+            }
+            return;
+        }
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
-            const size_t row = (size_t)(base + j0 + 8 * t);
+            const size_t row = (size_t)(base_row + j0 + 8 * t);
             r.codes[t] = *reinterpret_cast<const uint2 *>(p + row * view.payload_time_stride_bytes);
             r.scales[t] = *reinterpret_cast<const unsigned short *>(
                 sp + row * view.scale_time_stride_bytes);
@@ -436,7 +557,18 @@ __device__ inline void q8_fa2_load_plane(const inference_cuda_attn_kv_view &view
             r.scales[t] = 0;
             continue;
         }
-        const size_t row = (size_t)key;
+        int row_i;
+        if constexpr (Paged) {
+            row_i = q8_d256_paged_row(a, key, invalid_flag);
+            if (row_i < 0) {
+                r.codes[t] = make_uint2(0, 0);
+                r.scales[t] = 0;
+                continue;
+            }
+        } else {
+            row_i = key;
+        }
+        const size_t row = (size_t)row_i;
         r.codes[t] = *reinterpret_cast<const uint2 *>(p + row * view.payload_time_stride_bytes);
         r.scales[t] =
             *reinterpret_cast<const unsigned short *>(sp + row * view.scale_time_stride_bytes);
@@ -480,6 +612,7 @@ __device__ inline void q8_fa2_load_q_smem(const Args &a, int t0_base, int kvh,
 }
 #endif
 
+template <bool Paged = false>
 __global__ void __launch_bounds__(kFa2Threads, 1)
     attn_prefill_part_q8_fa2_k(Args a, inference_cuda_attn_kv_pair views) {
 #if __CUDA_ARCH__ >= 800
@@ -488,6 +621,11 @@ __global__ void __launch_bounds__(kFa2Threads, 1)
         return;
     }
     extern __shared__ __align__(16) unsigned char dsmem[];
+    __shared__ int paged_invalid;
+    if constexpr (Paged) {
+        if (threadIdx.x == 0) paged_invalid = 0;
+    }
+    int *const invalid_flag = Paged ? &paged_invalid : nullptr;
     const int q_tiles = (a.m + kQTile - 1) / kQTile;
     const int q_pairs = (q_tiles + 1) / 2;
     const int pair = q_pairs - 1 - (int)blockIdx.x;
@@ -512,11 +650,15 @@ __global__ void __launch_bounds__(kFa2Threads, 1)
     const unsigned v_smem_addr = smem_addr(v_smem);
 
     q8_fa2_load_q_smem(a, tile0 * kQTile, kvh, q_smem);
+    if constexpr (Paged) {
+        __syncthreads();  // ensure paged_invalid == 0 before first load
+    }
 
     Q8Fa2RawPlane raw_plane;
     const bool has_tile = loop_begin < loop_end && loop_begin <= loop_max_p;
     if (has_tile) {
-        q8_fa2_load_plane(views.k, kvh, loop_begin, loop_end, loop_max_p, raw_plane);
+        q8_fa2_load_plane<Paged>(a, views.k, kvh, loop_begin, loop_end, loop_max_p, raw_plane,
+                                 invalid_flag);
 #pragma unroll
         for (int t = 0; t < 4; ++t) q8_fa2_store_plane_step(raw_plane, k_smem, t);
     }
@@ -552,7 +694,8 @@ __global__ void __launch_bounds__(kFa2Threads, 1)
 
     for (int base = loop_begin; base < loop_end && base <= loop_max_p; base += kTile) {
         /* Issue V(base) loads before Q*K^T; V_smem is free until the barrier below. */
-        q8_fa2_load_plane(views.v, kvh, base, loop_end, loop_max_p, raw_plane);
+        q8_fa2_load_plane<Paged>(a, views.v, kvh, base, loop_end, loop_max_p, raw_plane,
+                                 invalid_flag);
 
         float sq[4][4];
 #pragma unroll
@@ -687,7 +830,8 @@ __global__ void __launch_bounds__(kFa2Threads, 1)
         const int next = base + kTile;
         const bool more = next < loop_end && next <= loop_max_p;
         if (more) {
-            q8_fa2_load_plane(views.k, kvh, next, loop_end, loop_max_p, raw_plane);
+            q8_fa2_load_plane<Paged>(a, views.k, kvh, next, loop_end, loop_max_p, raw_plane,
+                                     invalid_flag);
         }
 
 #pragma unroll
@@ -707,6 +851,26 @@ __global__ void __launch_bounds__(kFa2Threads, 1)
         if (more) {
             /* K_smem(next) visible to all warps; V_smem(base) free for V(next). */
             __syncthreads();
+        }
+    }
+
+    if constexpr (Paged) {
+        __syncthreads();
+        if (paged_invalid != 0) {
+            if (threadIdx.x == 0 && a.status != NULL) {
+                atomicOr(a.status, INFERENCE_CUDA_PREFILL_STATUS_BOUND_VIOLATION);
+            }
+            m_run[0] = NAN;
+            m_run[1] = NAN;
+            l_run[0] = NAN;
+            l_run[1] = NAN;
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                o[j][0] = NAN;
+                o[j][1] = NAN;
+                o[j][2] = NAN;
+                o[j][3] = NAN;
+            }
         }
     }
 

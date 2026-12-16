@@ -1215,7 +1215,7 @@ fn raw_kv<'b>(ctx: &CudaContext, view: &AttnKvView<'b>) -> Result<AttnKvRaw<'b>,
     })
 }
 
-/// Block-table descriptor for paged `head_dim = 512` prefill over 128-token KV8 slab blocks.
+/// Block-table descriptor for paged `head_dim` in `{256, 512}` prefill over 128-token KV8 slab blocks.
 pub(crate) struct AttnBlockTable<'a> {
     /// Device `u32[max_blocks]` physical block IDs (`0` is reserved `NULL_BLOCK`).
     pub(crate) block_table: DeviceRange<'a>,
@@ -1281,7 +1281,7 @@ impl CudaContext {
             })
     }
 
-    /// Queues paged `head_dim = 512` chunked-prefill attention over 128-token KV8 slab blocks
+    /// Queues paged `head_dim` in `{256, 512}` chunked-prefill attention over 128-token KV8 slab blocks
     /// indexed by `paged.block_table`, sharing the `sm_80+` MMA part and combine kernels with
     /// [`Self::attn_prefill`].
     pub(crate) fn attn_prefill_paged(
@@ -1291,10 +1291,10 @@ impl CudaContext {
         paged: AttnBlockTable<'_>,
     ) -> Result<(), EngError> {
         const BLOCK_TOKENS: usize = 128;
-        if call.shape.head_dim != CPF_ATTN_WIDE_HEAD_DIM {
+        if call.shape.head_dim != CPF_ATTN_WIDE_HEAD_DIM && call.shape.head_dim != 256 {
             return Err(rule(
                 "paged",
-                &format!("paged prefill requires head_dim {CPF_ATTN_WIDE_HEAD_DIM}"),
+                &format!("paged prefill requires head_dim 256 or {CPF_ATTN_WIDE_HEAD_DIM}"),
             ));
         }
         if call.span.window != 0 || call.span.ring != 0 {
@@ -1336,7 +1336,9 @@ impl CudaContext {
         }
         ints.ld = if call.proj.is_some() { ints.ld } else { 0 };
         check_span_split(&call)?;
-        if call.split.max_splits.saturating_mul(call.split.min_keys) < logical_end {
+        if call.shape.head_dim == CPF_ATTN_WIDE_HEAD_DIM
+            && call.split.max_splits.saturating_mul(call.split.min_keys) < logical_end
+        {
             return Err(rule(
                 "wide split",
                 &format!(
@@ -1366,7 +1368,9 @@ impl CudaContext {
             require_apart(&bt_claim, &Claim::of("status", status, 4))?;
         }
         check_kv_views(self, &call, &need)?;
-        self.check_wide_device()?;
+        if call.shape.head_dim == CPF_ATTN_WIDE_HEAD_DIM {
+            self.check_wide_device()?;
+        }
         ints.max_splits = to_int("max_splits", call.split.max_splits)?;
         ints.min_keys = to_int("min_keys", call.split.min_keys)?;
         ints.window = 0;

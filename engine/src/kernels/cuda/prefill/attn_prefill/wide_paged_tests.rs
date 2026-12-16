@@ -13,8 +13,8 @@
 
 use super::{
     AttnBlockTable, AttnPrefillCall, AttnPrefillShape, CPF_ATTN_Q_TILE, CPF_ATTN_WIDE_HEAD_DIM,
-    CpfAttnSpan, WideAttention, WideBlockTable, WideCall, WideGeometry, cpf_attn_wide_split,
-    kv8_plane_view,
+    CpfAttnGeometry, CpfAttnSpan, CpfAttnSplit, WideAttention, WideBlockTable, WideCall,
+    WideGeometry, cpf_attn_launch_plan, cpf_attn_part_bytes, cpf_attn_wide_split, kv8_plane_view,
 };
 use crate::kernels::cuda::resident::attn_decode::AttnSplit;
 use crate::kernels::cuda::resident::gpu_kv_pool::GpuKvBlockPool;
@@ -801,4 +801,271 @@ fn wide_paged_block_table_update_and_cuda_graph_decode_replay() {
     drop(graph);
     pool.release_handle_blocks(&mut seq).unwrap();
     assert_eq!(pool.in_use_blocks(), 0);
+}
+
+#[test]
+fn d256_paged_prefill_matches_linear_and_refuses_null_blocks() {
+    if !testkit::device_present("d256_paged_prefill_matches_linear_and_refuses_null_blocks") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let sm_count = ctx.device_multiprocessors().expect("sm_count");
+    let dim = 256usize;
+    let max_blocks = 4usize;
+    let total_blocks = 8usize;
+    let slab_cells = total_blocks * KV8_BT_BLOCK_TOKENS;
+
+    for &(n_kv_head, n_head, p0, m, gated) in &[
+        (2usize, 16usize, 0usize, 128usize, true),
+        (2, 16, 135, 37, true),
+        (4, 16, 135, 37, false),
+        (2, 16, 300, 64, true),
+    ] {
+        let total_tokens = p0 + m;
+        let scale = (dim as f32).sqrt().recip();
+        let ld = if gated {
+            n_head * 2 * dim + 2 * n_kv_head * dim
+        } else {
+            0
+        };
+        let mut pool = GpuKvBlockPool::new(&ctx, 1, n_kv_head, dim, total_blocks).expect("pool");
+        let mut seq = pool
+            .new_empty_handle(&ctx, &stream, [0xA5u8; 32], max_blocks)
+            .expect("seq");
+        pool.ensure_writable_range(&ctx, &stream, &mut seq, 0, total_tokens)
+            .expect("alloc");
+
+        let k_all = det_f32(2101 + n_head as u64, total_tokens * n_kv_head * dim, 0.7);
+        let v_all = det_f32(2102 + n_head as u64, total_tokens * n_kv_head * dim, 0.7);
+        let q_chunk = det_f32(2103 + p0 as u64, m * n_head * dim, 0.9);
+        let k_dev = upload_f32(&ctx, &stream, &k_all);
+        let v_dev = upload_f32(&ctx, &stream, &v_all);
+        let q_dev = upload_f32(&ctx, &stream, &q_chunk);
+        let proj_dev = gated.then(|| upload_f32(&ctx, &stream, &det_f32(2104, m * ld, 1.5)));
+        let status = upload_u32(&ctx, &stream, &[0u32]);
+
+        // Populate paged GpuKvBlockPool slab via kv8_bt_chunk.
+        ctx.kv8_bt_chunk(
+            &stream,
+            Kv8BtChunkCall {
+                slab: pool.layer_slab(0).unwrap(),
+                k: k_dev.range(0, total_tokens * n_kv_head * dim * 4).unwrap(),
+                v: v_dev.range(0, total_tokens * n_kv_head * dim * 4).unwrap(),
+                block_table: seq.device_table_range().unwrap(),
+                status: status.range(0, 4).unwrap(),
+                pos0: 0,
+                rows: total_tokens,
+                max_blocks,
+                code_scale: Kv8CodeScale::StoredHalf,
+            },
+        )
+        .unwrap();
+
+        // Populate contiguous linear KV8 plane with the exact same quantized K/V tokens.
+        let lin_code_bytes = total_tokens * n_kv_head * dim;
+        let lin_scale_bytes = total_tokens * n_kv_head * (dim / 32) * 2;
+        let lin_kc = ctx.allocate(lin_code_bytes).unwrap();
+        let lin_ks = ctx.allocate(lin_scale_bytes).unwrap();
+        let lin_vc = ctx.allocate(lin_code_bytes).unwrap();
+        let lin_vs = ctx.allocate(lin_scale_bytes).unwrap();
+        ctx.kv8_chunk(
+            &stream,
+            Kv8Shape::linear(
+                total_tokens,
+                n_kv_head,
+                dim,
+                total_tokens,
+                Kv8CodeScale::StoredHalf,
+            ),
+            Kv8Data {
+                k: k_dev.range(0, total_tokens * n_kv_head * dim * 4).unwrap(),
+                v: v_dev.range(0, total_tokens * n_kv_head * dim * 4).unwrap(),
+                k_codes: lin_kc.range(0, lin_code_bytes).unwrap(),
+                k_scales: lin_ks.range(0, lin_scale_bytes).unwrap(),
+                v_codes: lin_vc.range(0, lin_code_bytes).unwrap(),
+                v_scales: lin_vs.range(0, lin_scale_bytes).unwrap(),
+            },
+            0,
+        )
+        .unwrap();
+
+        let geom = CpfAttnGeometry {
+            m,
+            n_head,
+            n_kv_head,
+            head_dim: dim,
+        };
+        let plan = cpf_attn_launch_plan(geom, total_tokens, 0, sm_count).unwrap();
+        if total_tokens >= 364 && sm_count >= 4 {
+            assert!(
+                plan.max_splits >= 2,
+                "multi-split case (total_tokens={total_tokens}, sm_count={sm_count}) expected max_splits >= 2, got {}",
+                plan.max_splits
+            );
+        }
+        let part_bytes = cpf_attn_part_bytes(geom, plan).unwrap();
+        let part_buf = ctx.allocate(part_bytes).unwrap();
+        let out_lin = ctx.allocate(m * n_head * dim * 4).unwrap();
+        let out_pg = ctx.allocate(m * n_head * dim * 4).unwrap();
+        let proj_range = proj_dev.as_ref().map(|b| b.range(0, m * ld * 4).unwrap());
+
+        let lin_views = [
+            kv8_plane_view(
+                lin_kc.range(0, lin_code_bytes).unwrap(),
+                lin_ks.range(0, lin_scale_bytes).unwrap(),
+                total_tokens,
+                dim,
+            ),
+            kv8_plane_view(
+                lin_vc.range(0, lin_code_bytes).unwrap(),
+                lin_vs.range(0, lin_scale_bytes).unwrap(),
+                total_tokens,
+                dim,
+            ),
+        ];
+        ctx.attn_prefill(
+            &stream,
+            AttnPrefillCall {
+                storage: lin_views[0].layout.storage,
+                kv_views: Some(lin_views),
+                shape: AttnPrefillShape {
+                    m,
+                    n_head,
+                    n_kv_head,
+                    head_dim: dim,
+                    cache_rows: total_tokens,
+                    ld,
+                    p0: p0 as i64,
+                },
+                span: CpfAttnSpan::FULL,
+                split: CpfAttnSplit {
+                    max_splits: plan.max_splits,
+                    min_keys: plan.min_keys,
+                },
+                q_tile: CPF_ATTN_Q_TILE,
+                scale,
+                q: q_dev.range(0, m * n_head * dim * 4).unwrap(),
+                proj: proj_range,
+                sinks: None,
+                k_cache: lin_views[0].payload,
+                v_cache: lin_views[1].payload,
+                part: part_buf.range(0, part_bytes).unwrap(),
+                out: out_lin.range(0, m * n_head * dim * 4).unwrap(),
+                status: Some(status.range(0, 4).unwrap()),
+            },
+        )
+        .unwrap();
+
+        let slab = pool.layer_slab(0).unwrap();
+        let pg_views = [
+            kv8_plane_view(slab.k_codes, slab.k_scales, slab_cells, dim),
+            kv8_plane_view(slab.v_codes, slab.v_scales, slab_cells, dim),
+        ];
+        ctx.attn_prefill_paged(
+            &stream,
+            AttnPrefillCall {
+                storage: pg_views[0].layout.storage,
+                kv_views: Some(pg_views),
+                shape: AttnPrefillShape {
+                    m,
+                    n_head,
+                    n_kv_head,
+                    head_dim: dim,
+                    cache_rows: slab_cells,
+                    ld,
+                    p0: p0 as i64,
+                },
+                span: CpfAttnSpan::FULL,
+                split: CpfAttnSplit {
+                    max_splits: plan.max_splits,
+                    min_keys: plan.min_keys,
+                },
+                q_tile: CPF_ATTN_Q_TILE,
+                scale,
+                q: q_dev.range(0, m * n_head * dim * 4).unwrap(),
+                proj: proj_range,
+                sinks: None,
+                k_cache: pg_views[0].payload,
+                v_cache: pg_views[1].payload,
+                part: part_buf.range(0, part_bytes).unwrap(),
+                out: out_pg.range(0, m * n_head * dim * 4).unwrap(),
+                status: Some(status.range(0, 4).unwrap()),
+            },
+            AttnBlockTable {
+                block_table: seq.device_table_range().unwrap(),
+                max_blocks,
+            },
+        )
+        .unwrap();
+
+        let got_lin = read_f32(&stream, &out_lin, m * n_head * dim);
+        let got_pg = read_f32(&stream, &out_pg, m * n_head * dim);
+        assert_bits_eq(
+            &got_lin,
+            &got_pg,
+            &format!(
+                "d256 paged vs linear (H={n_head}, KV={n_kv_head}, p0={p0}, m={m}, gate={gated})"
+            ),
+        );
+
+        // Verify NULL_BLOCK (0) and OOB physical block (total_blocks) both trigger exact
+        // INFERENCE_CUDA_PREFILL_STATUS_BOUND_VIOLATION (mask 8) and NaN-poisoned outputs.
+        for (fault_label, bad_entries) in [
+            ("null_block", [0u32; 4]),
+            ("oob_block", [total_blocks as u32; 4]),
+        ] {
+            let bad_bt = upload_u32(&ctx, &stream, &bad_entries);
+            let bad_status = upload_u32(&ctx, &stream, &[0u32]);
+            ctx.attn_prefill_paged(
+                &stream,
+                AttnPrefillCall {
+                    storage: pg_views[0].layout.storage,
+                    kv_views: Some(pg_views),
+                    shape: AttnPrefillShape {
+                        m,
+                        n_head,
+                        n_kv_head,
+                        head_dim: dim,
+                        cache_rows: slab_cells,
+                        ld,
+                        p0: p0 as i64,
+                    },
+                    span: CpfAttnSpan::FULL,
+                    split: CpfAttnSplit {
+                        max_splits: plan.max_splits,
+                        min_keys: plan.min_keys,
+                    },
+                    q_tile: CPF_ATTN_Q_TILE,
+                    scale,
+                    q: q_dev.range(0, m * n_head * dim * 4).unwrap(),
+                    proj: proj_range,
+                    sinks: None,
+                    k_cache: pg_views[0].payload,
+                    v_cache: pg_views[1].payload,
+                    part: part_buf.range(0, part_bytes).unwrap(),
+                    out: out_pg.range(0, m * n_head * dim * 4).unwrap(),
+                    status: Some(bad_status.range(0, 4).unwrap()),
+                },
+                AttnBlockTable {
+                    block_table: bad_bt.range(0, max_blocks * 4).unwrap(),
+                    max_blocks,
+                },
+            )
+            .unwrap();
+            let poisoned = read_f32(&stream, &out_pg, m * n_head * dim);
+            assert!(
+                poisoned.iter().all(|v| v.is_nan()),
+                "{fault_label}: all outputs must be NaN on invalid block_table entry"
+            );
+            let st = read_i32(&stream, &bad_status);
+            assert_eq!(
+                st & BOUND_VIOLATION_MASK,
+                BOUND_VIOLATION_MASK,
+                "{fault_label}: must set INFERENCE_CUDA_PREFILL_STATUS_BOUND_VIOLATION (mask 8), got {st}"
+            );
+        }
+
+        pool.release_handle_blocks(&mut seq).unwrap();
+    }
 }

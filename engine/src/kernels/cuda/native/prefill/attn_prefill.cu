@@ -121,7 +121,9 @@ __device__ inline bool bounds_ok(const Args &a) {
     if (a.block_table != NULL) {
         if (a.max_blocks < 1 || a.block_tokens != 128 || a.cache_rows < a.block_tokens)
             return false;
-        return a.p0 >= 0 && a.m >= 1 && end <= (long long)a.max_blocks * a.block_tokens;
+        const long long paged_limit =
+            min((long long)a.max_blocks * a.block_tokens, (long long)kMaxRows);
+        return a.p0 >= 0 && a.m >= 1 && end <= paged_limit;
     }
     if (a.p0 < 0 || a.m < 1 || end > (a.mode == 0 && a.ring == 0 ? a.cache_rows : kMaxRows)) return false;
     return a.mode != 1 ||
@@ -654,7 +656,25 @@ __global__ void attn_prefill_part_q8_k(Args a, inference_cuda_attn_kv_pair views
         for (int j = b.k_begin; j < b.k_end; ++j) {
             const int position = b.first + j, last = a.p0 + t;
             if (position > last || (a.window > 0 && position < last - a.window + 1)) continue;
-            const int row = a.mode == 1 ? j : (a.ring > 0 ? position % a.ring : position);
+            int row;
+            if (a.block_table != NULL) {
+                const int lb = position >> 7;
+                const unsigned int phys =
+                    (lb >= 0 && lb < a.max_blocks) ? a.block_table[lb] : 0u;
+                if (phys == 0u || ((unsigned long long)phys + 1ULL) * 128ULL >
+                                      (unsigned long long)a.cache_rows) {
+                    if (d == 0 && a.status != NULL) {
+                        atomicOr(a.status, INFERENCE_CUDA_PREFILL_STATUS_BOUND_VIOLATION);
+                    }
+                    maximum = NAN;
+                    normalizer = NAN;
+                    accumulator = NAN;
+                    break;
+                }
+                row = (int)((phys << 7) | (unsigned int)(position & 127));
+            } else {
+                row = a.mode == 1 ? j : (a.ring > 0 ? position % a.ring : position);
+            }
             const float product = d < kHeadDim ? q * q8_value(views.k, row, kh, d) : 0.f;
             float partial = product;
             for (int shift = 16; shift > 0; shift >>= 1)
@@ -832,7 +852,8 @@ bool valid(const inference_cuda_attn_prefill_args *a, bool segmented = false,
         return false;
     if (paged != NULL) {
         if (segmented || paged->block_table == NULL || !aligned_to(paged->block_table, 4) ||
-            paged->max_blocks < 1 || paged->block_tokens != 128 || a->head_dim != kD512 ||
+            paged->max_blocks < 1 || paged->block_tokens != 128 ||
+            (a->head_dim != kD512 && a->head_dim != kHeadDim) ||
             a->window != 0 || a->ring != 0 || a->kv_mode != INFERENCE_CUDA_PREFILL_KV_VIEW ||
             a->cache_rows < paged->block_tokens || a->cache_rows % paged->block_tokens != 0)
             return false;
@@ -856,8 +877,11 @@ bool valid(const inference_cuda_attn_prefill_args *a, bool segmented = false,
                          (a->ring == 0 || (a->window > 0 && a->ring <= a->cache_rows &&
                                            (long long)a->ring >= (long long)a->window + a->m - 1));
     const long long logical_limit =
-        paged != NULL ? (long long)paged->max_blocks * paged->block_tokens
-                      : (segmented || a->ring > 0 ? (long long)kMaxRows : (long long)a->cache_rows);
+        paged != NULL
+            ? ((long long)paged->max_blocks * paged->block_tokens < (long long)kMaxRows
+                   ? (long long)paged->max_blocks * paged->block_tokens
+                   : (long long)kMaxRows)
+            : (segmented || a->ring > 0 ? (long long)kMaxRows : (long long)a->cache_rows);
     const bool bounds = a->p0 >= 0 && (long long)a->p0 + a->m <= logical_limit;
     const bool plan = a->max_splits >= 1 && a->max_splits <= kMaxSplits &&
                       a->min_keys >= kTile && a->min_keys % kTile == 0 &&
@@ -1553,7 +1577,7 @@ bool q8_d256_dsplit_views(const inference_cuda_attn_kv_pair &views, const Args &
     return true;
 }
 
-template <int kG = kGroup>
+template <int kG = kGroup, bool Paged = false>
 D512Arm q8_d256_arm(int device) {
     static std::mutex arms_mutex;
     static std::map<int, D512Arm> arms;
@@ -1567,9 +1591,9 @@ D512Arm q8_d256_arm(int device) {
         arm.err = cudaDeviceGetAttribute(&device_threads, cudaDevAttrMaxThreadsPerBlock, device);
     cudaFuncAttributes attr_fast = {}, attr_gen = {};
     if (arm.err == cudaSuccess)
-        arm.err = cudaFuncGetAttributes(&attr_fast, attn_prefill_part_q8_dsplit_k<true, kG>);
+        arm.err = cudaFuncGetAttributes(&attr_fast, attn_prefill_part_q8_dsplit_k<true, kG, Paged>);
     if (arm.err == cudaSuccess)
-        arm.err = cudaFuncGetAttributes(&attr_gen, attn_prefill_part_q8_dsplit_k<false, kG>);
+        arm.err = cudaFuncGetAttributes(&attr_gen, attn_prefill_part_q8_dsplit_k<false, kG, Paged>);
     if (arm.err != cudaSuccess) return arm;
     arm.ok = attn_prefill_plan::d512_available(attr_fast.ptxVersion, limit > 0 ? size_t(limit) : 0,
                                                attr_fast.sharedSizeBytes, kSmemBytes,
@@ -1578,11 +1602,11 @@ D512Arm q8_d256_arm(int device) {
                                                attr_gen.sharedSizeBytes, kSmemBytes,
                                                device_threads, attr_gen.maxThreadsPerBlock);
     if (arm.ok)
-        arm.err = cudaFuncSetAttribute(attn_prefill_part_q8_dsplit_k<true, kG>,
+        arm.err = cudaFuncSetAttribute(attn_prefill_part_q8_dsplit_k<true, kG, Paged>,
                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
                                        kSmemBytes);
     if (arm.ok && arm.err == cudaSuccess)
-        arm.err = cudaFuncSetAttribute(attn_prefill_part_q8_dsplit_k<false, kG>,
+        arm.err = cudaFuncSetAttribute(attn_prefill_part_q8_dsplit_k<false, kG, Paged>,
                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
                                        kSmemBytes);
     if (arm.err == cudaSuccess) arms.emplace(device, arm);
@@ -1593,6 +1617,7 @@ D512Arm q8_d256_arm(int device) {
  * qualified sm_86 hardware; FIFI_CUDA_ATTN_PREFILL_Q8_FA2=0 rolls back to dsplit everywhere
  * and =1 opts in on any other device whose runtime attributes pass q8_fa2_available. Cached per
  * device once per process. */
+template <bool Paged = false>
 D512Arm q8_d256_fa2_arm(int device) {
     static std::mutex arms_mutex;
     static std::map<int, D512Arm> arms;
@@ -1615,13 +1640,14 @@ D512Arm q8_d256_fa2_arm(int device) {
     if (arm.err == cudaSuccess)
         arm.err = cudaDeviceGetAttribute(&device_threads, cudaDevAttrMaxThreadsPerBlock, device);
     cudaFuncAttributes attr = {};
-    if (arm.err == cudaSuccess) arm.err = cudaFuncGetAttributes(&attr, attn_prefill_part_q8_fa2_k);
+    if (arm.err == cudaSuccess)
+        arm.err = cudaFuncGetAttributes(&attr, attn_prefill_part_q8_fa2_k<Paged>);
     if (arm.err != cudaSuccess) return arm;
     arm.ok = attn_prefill_plan::q8_fa2_available(
         attr.ptxVersion, limit > 0 ? size_t(limit) : 0, attr.sharedSizeBytes, kSmemBytes,
         attr.localSizeBytes, device_threads, attr.maxThreadsPerBlock);
     if (arm.ok)
-        arm.err = cudaFuncSetAttribute(attn_prefill_part_q8_fa2_k,
+        arm.err = cudaFuncSetAttribute(attn_prefill_part_q8_fa2_k<Paged>,
                                        cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes);
     if (arm.err == cudaSuccess) arms.emplace(device, arm);
     return arm;
@@ -1629,14 +1655,14 @@ D512Arm q8_d256_fa2_arm(int device) {
 
 /* Direct Q8 tensor-core path for head_dim 256, GQA 4 or 8 on sm_80+ with 96 KB opt-in smem; falls
  * back transparently to the scalar Q8 kernel on older architectures or smaller smem opt-in limits. */
-template <int kG = kGroup>
-static Failure enqueue_q8_d256_dsplit(const Args &k, inference_cuda_attn_kv_pair views,
-                                      void *stream) {
+template <int kG = kGroup, bool Paged = false>
+static Failure enqueue_q8_d256_dsplit_impl(const Args &k, inference_cuda_attn_kv_pair views,
+                                           void *stream) {
     Failure failure;
     int device = -1;
     failure.record(cudaGetDevice(&device), INFERENCE_CUDA_STAGE_LAUNCH);
     D512Arm arm = {false, cudaSuccess};
-    if (failure.ok()) arm = q8_d256_arm<kG>(device);
+    if (failure.ok()) arm = q8_d256_arm<kG, Paged>(device);
     if (failure.ok() && arm.err != cudaSuccess) {
         failure.record(arm.err, INFERENCE_CUDA_STAGE_LAUNCH);
         if (cudaPeekAtLastError() == arm.err)
@@ -1651,7 +1677,7 @@ static Failure enqueue_q8_d256_dsplit(const Args &k, inference_cuda_attn_kv_pair
         bool launched_fa2 = false;
         if constexpr (kG == kGroup) {
             if (fast_f16 && k.mode == 0 && k.ring == 0 && k.window == 0) {
-                const D512Arm fa2 = q8_d256_fa2_arm(device);
+                const D512Arm fa2 = q8_d256_fa2_arm<Paged>(device);
                 if (fa2.err != cudaSuccess) {
                     failure.record(fa2.err, INFERENCE_CUDA_STAGE_LAUNCH);
                     if (cudaPeekAtLastError() == fa2.err) (void)cudaGetLastError();
@@ -1659,17 +1685,17 @@ static Failure enqueue_q8_d256_dsplit(const Args &k, inference_cuda_attn_kv_pair
                 }
                 if (fa2.ok) {
                     const int q_pairs = (q_tiles + 1) / 2;
-                    attn_prefill_part_q8_fa2_k<<<dim3(q_pairs, k.n_kv_head, k.max_splits),
-                                                 kFa2Threads, kSmemBytes, (cudaStream_t)stream>>>(
-                        k, views);
+                    attn_prefill_part_q8_fa2_k<Paged><<<dim3(q_pairs, k.n_kv_head, k.max_splits),
+                                                        kFa2Threads, kSmemBytes,
+                                                        (cudaStream_t)stream>>>(k, views);
                     failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
                     launched_fa2 = true;
                 }
             }
         }
         if (!launched_fa2) {
-            const auto part = fast_f16 ? attn_prefill_part_q8_dsplit_k<true, kG>
-                                       : attn_prefill_part_q8_dsplit_k<false, kG>;
+            const auto part = fast_f16 ? attn_prefill_part_q8_dsplit_k<true, kG, Paged>
+                                       : attn_prefill_part_q8_dsplit_k<false, kG, Paged>;
             part<<<dim3(q_tiles, k.n_kv_head, k.mode == 1 ? 1 : k.max_splits), kThreadsD,
                    kSmemBytes, (cudaStream_t)stream>>>(k, views);
             failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
@@ -1681,6 +1707,13 @@ static Failure enqueue_q8_d256_dsplit(const Args &k, inference_cuda_attn_kv_pair
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     }
     return failure;
+}
+
+template <int kG = kGroup>
+static Failure enqueue_q8_d256_dsplit(const Args &k, inference_cuda_attn_kv_pair views,
+                                      void *stream) {
+    if (k.block_table != NULL) return enqueue_q8_d256_dsplit_impl<kG, true>(k, views, stream);
+    return enqueue_q8_d256_dsplit_impl<kG, false>(k, views, stream);
 }
 
 template <int kWarps, int kG, bool IsQ8, bool FastSignedF16>

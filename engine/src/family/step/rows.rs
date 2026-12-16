@@ -3115,7 +3115,7 @@ impl Device for Cuda {
                             if let Some(cow) = q8_cfg.cow {
                                 return cow.rotary_chunk(
                                     io, dims, cache.slot, cache_rows, q8_cfg, ld, n, p0, proj,
-                                    norms, inv_freq, query, part, attended,
+                                    norms, inv_freq, query, part, attended, sm_count,
                                 );
                             }
                             if let Some((exec, _)) = q8_cfg.dormant {
