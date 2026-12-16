@@ -64,6 +64,25 @@ impl Kv8CpuPartial {
         }
     }
 
+    /// Reuses existing heap capacity to reset this partial with seeded reference maxima `m_seed`.
+    fn reset_with_seed(
+        &mut self,
+        n_head: usize,
+        n_kv_head: usize,
+        head_dim: usize,
+        m_seed: &[f32],
+    ) {
+        self.n_head = n_head;
+        self.n_kv_head = n_kv_head;
+        self.head_dim = head_dim;
+        self.m.clear();
+        self.m.extend_from_slice(&m_seed[..n_head]);
+        self.l.clear();
+        self.l.resize(n_head, 0.0);
+        self.acc.clear();
+        self.acc.resize(n_head * head_dim, 0.0);
+    }
+
     /// Merges `other` into `self` via exact FP32 online softmax rescaling.
     pub(crate) fn merge_from(&mut self, other: &Self) {
         debug_assert_eq!(self.n_head, other.n_head);
@@ -71,11 +90,11 @@ impl Kv8CpuPartial {
         let d = self.head_dim;
         for h in 0..self.n_head {
             let m_other = other.m[h];
-            if other.l[h] == 0.0 && m_other == f32::NEG_INFINITY {
+            if other.l[h] == 0.0 && !m_other.is_nan() {
                 continue;
             }
             let m_self = self.m[h];
-            if self.l[h] == 0.0 && m_self == f32::NEG_INFINITY {
+            if self.l[h] == 0.0 && !m_self.is_nan() {
                 self.m[h] = m_other;
                 self.l[h] = other.l[h];
                 self.acc[h * d..(h + 1) * d].copy_from_slice(&other.acc[h * d..(h + 1) * d]);
@@ -142,18 +161,28 @@ impl Kv8CpuPartial {
 /// Persistent multi-core host-RAM KV8 cold-attention executor reusing [`Exl3Pool`].
 pub(crate) struct Kv8CpuAttnEngine {
     pool: Exl3Pool,
+    /// Serializes concurrent `&self` callers sharing `chunk_partials`.
+    call_lock: Mutex<()>,
+    /// Pre-allocated per-worker partial accumulators (reused across layers with zero alloc churn).
+    chunk_partials: Vec<Mutex<Kv8CpuPartial>>,
     force_scalar: bool,
 }
 
 impl Kv8CpuAttnEngine {
     /// Creates a persistent host-RAM attention pool with `threads` workers (including caller).
     pub(crate) fn new(threads: usize) -> Result<Self, EngError> {
+        let n_threads = threads.max(1);
         let pool = Exl3Pool::new(
-            threads.max(1),
+            n_threads,
             WaitPolicy::SpinThenPark(Duration::from_micros(200)),
         )?;
+        let chunk_partials = (0..n_threads)
+            .map(|_| Mutex::new(Kv8CpuPartial::empty(0, 0, 0)))
+            .collect();
         Ok(Self {
             pool,
+            call_lock: Mutex::new(()),
+            chunk_partials,
             force_scalar: false,
         })
     }
@@ -242,47 +271,75 @@ impl Kv8CpuAttnEngine {
         let use_avx512 = !self.force_scalar && avx512::supported() && gqa == 8 && head_dim == 256;
 
         let n_chunks = self.pool.threads().min(blocks.len()).max(1);
-        let chunk_partials: Vec<Mutex<Option<Kv8CpuPartial>>> =
-            (0..n_chunks).map(|_| Mutex::new(None)).collect();
 
+        // Seed exact lower-bound peak logits from Block 0 (attention sink) and the last cold block
+        // so every worker chunk can skip negligible V reads (`< m_run - 24.0`) from block 0 onward
+        // in one single pass without ever re-reading K.
+        let mut m_seed = vec![f32::NEG_INFINITY; n_head];
+        if use_avx512 && blocks.len() > n_chunks.saturating_mul(2) {
+            let probe = [blocks[0], blocks[blocks.len() - 1]];
+            let mut dummy_l = [];
+            let mut dummy_acc = [];
+            avx512::attend_blocks_g8_d256(
+                n_kv_head,
+                &q_scaled,
+                &probe,
+                true,
+                &mut m_seed,
+                &mut dummy_l,
+                &mut dummy_acc,
+            );
+        }
+
+        let _call_guard = self.call_lock.lock().expect("kv8_cpu_attn call_lock");
         self.pool.run(n_chunks, |chunk_idx| {
             let start = (chunk_idx * blocks.len()) / n_chunks;
             let end = ((chunk_idx + 1) * blocks.len()) / n_chunks;
-            let mut local = Kv8CpuPartial::empty(n_head, n_kv_head, head_dim);
-            for blk in &blocks[start..end] {
-                accumulate_block(
-                    blk.valid_tokens,
-                    blk.payload,
+            let mut local = self.chunk_partials[chunk_idx].lock().expect("chunk mutex");
+            local.reset_with_seed(n_head, n_kv_head, head_dim, &m_seed);
+            if use_avx512 {
+                let p = &mut *local;
+                avx512::attend_blocks_g8_d256(
                     n_kv_head,
-                    gqa,
-                    head_dim,
                     &q_scaled,
-                    use_avx512,
-                    &mut local,
+                    &blocks[start..end],
+                    false,
+                    &mut p.m,
+                    &mut p.l,
+                    &mut p.acc,
                 );
+            } else {
+                for blk in &blocks[start..end] {
+                    accumulate_block_scalar(
+                        blk.valid_tokens,
+                        blk.payload,
+                        n_kv_head,
+                        gqa,
+                        head_dim,
+                        &q_scaled,
+                        &mut local,
+                    );
+                }
             }
-            *chunk_partials[chunk_idx].lock().expect("chunk mutex") = Some(local);
         });
 
         let mut merged = Kv8CpuPartial::empty(n_head, n_kv_head, head_dim);
-        for slot in chunk_partials {
-            if let Some(p) = slot.into_inner().expect("chunk mutex") {
-                merged.merge_from(&p);
-            }
+        for slot in &self.chunk_partials[..n_chunks] {
+            let p = slot.lock().expect("chunk mutex");
+            merged.merge_from(&p);
         }
         Ok(merged)
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn accumulate_block(
+fn accumulate_block_scalar(
     valid_tokens: usize,
     payload: &[u8],
     n_kv_head: usize,
     gqa: usize,
     head_dim: usize,
     q_scaled: &[f32],
-    use_avx512: bool,
     out: &mut Kv8CpuPartial,
 ) {
     let scales_per_row = head_dim / QUANT_GROUP;
@@ -302,36 +359,6 @@ fn accumulate_block(
         let vs = &payload
             [v_scales_base + kvh * k_scales_head..v_scales_base + (kvh + 1) * k_scales_head];
 
-        #[cfg(target_arch = "x86_64")]
-        if use_avx512 && gqa == 8 && head_dim == 256 {
-            let mut m_arr = [0.0f32; 8];
-            let mut l_arr = [0.0f32; 8];
-            let mut acc_arr = [[0.0f32; 256]; 8];
-            let h0 = kvh * 8;
-            for g in 0..8 {
-                m_arr[g] = out.m[h0 + g];
-                l_arr[g] = out.l[h0 + g];
-                acc_arr[g].copy_from_slice(&out.acc[(h0 + g) * 256..(h0 + g + 1) * 256]);
-            }
-            avx512::attend_kv_head_block_g8_d256(
-                valid_tokens,
-                &q_scaled[h0 * 256..(h0 + 8) * 256],
-                kc,
-                ks,
-                vc,
-                vs,
-                &mut m_arr,
-                &mut l_arr,
-                &mut acc_arr,
-            );
-            for g in 0..8 {
-                out.m[h0 + g] = m_arr[g];
-                out.l[h0 + g] = l_arr[g];
-                out.acc[(h0 + g) * 256..(h0 + g + 1) * 256].copy_from_slice(&acc_arr[g]);
-            }
-            continue;
-        }
-        let _ = use_avx512;
         accumulate_kv_head_scalar(
             valid_tokens,
             kvh,
@@ -363,27 +390,33 @@ fn accumulate_kv_head_scalar(
     let scales_per_row = head_dim / QUANT_GROUP;
     let h0 = kvh * gqa;
     let mut scores = vec![0.0f32; gqa * valid_tokens];
-    let mut m_blk = out.m[h0..h0 + gqa].to_vec();
+    let mut m_blk = vec![f32::NEG_INFINITY; gqa];
+    m_blk.copy_from_slice(&out.m[h0..h0 + gqa]);
 
     for t in 0..valid_tokens {
-        let kc_row = &k_codes[t * head_dim..(t + 1) * head_dim];
-        let ks_row = &k_scales[t * scales_per_row * 2..(t + 1) * scales_per_row * 2];
-        for g in 0..gqa {
-            let qh = &q_scaled[(h0 + g) * head_dim..(h0 + g + 1) * head_dim];
-            let mut dot = 0.0f32;
-            for grp in 0..scales_per_row {
-                let s = f16::from_le_bytes([ks_row[grp * 2], ks_row[grp * 2 + 1]]).to_f32();
-                let base = grp * QUANT_GROUP;
-                let mut gdot = 0.0f32;
-                for i in 0..QUANT_GROUP {
-                    let kv = (kc_row[base + i] as i8) as f32 * s;
-                    gdot = qh[base + i].mul_add(kv, gdot);
-                }
-                dot += gdot;
+        let mut k_deq = [0.0f32; QUANT_GROUP];
+        let mut dots = vec![0.0f32; gqa];
+        for grp in 0..scales_per_row {
+            let s_off = (t * scales_per_row + grp) * 2;
+            let k_scale = f16::from_le_bytes([k_scales[s_off], k_scales[s_off + 1]]).to_f32();
+            let base = grp * QUANT_GROUP;
+            for i in 0..QUANT_GROUP {
+                k_deq[i] = (k_codes[t * head_dim + base + i] as i8) as f32 * k_scale;
             }
-            scores[g * valid_tokens + t] = dot;
-            if dot > m_blk[g] {
-                m_blk[g] = dot;
+            for g in 0..gqa {
+                let q_row =
+                    &q_scaled[(h0 + g) * head_dim + base..(h0 + g) * head_dim + base + QUANT_GROUP];
+                let mut acc = 0.0f32;
+                for i in 0..QUANT_GROUP {
+                    acc = q_row[i].mul_add(k_deq[i], acc);
+                }
+                dots[g] += acc;
+            }
+        }
+        for g in 0..gqa {
+            scores[g * valid_tokens + t] = dots[g];
+            if dots[g] > m_blk[g] {
+                m_blk[g] = dots[g];
             }
         }
     }
@@ -391,12 +424,13 @@ fn accumulate_kv_head_scalar(
     let mut probs = vec![0.0f32; gqa * valid_tokens];
     for g in 0..gqa {
         let h = h0 + g;
-        let m_new = m_blk[g];
-        let corr = (out.m[h] - m_new).exp();
-        for v in &mut out.acc[h * head_dim..(h + 1) * head_dim] {
+        let corr = (out.m[h] - m_blk[g]).exp();
+        let acc = &mut out.acc[h * head_dim..(h + 1) * head_dim];
+        for v in acc.iter_mut() {
             *v *= corr;
         }
         let mut psum = 0.0f32;
+        let m_new = m_blk[g];
         for t in 0..valid_tokens {
             let p = (scores[g * valid_tokens + t] - m_new).exp();
             probs[g * valid_tokens + t] = p;
@@ -407,14 +441,13 @@ fn accumulate_kv_head_scalar(
     }
 
     for t in 0..valid_tokens {
-        let vc_row = &v_codes[t * head_dim..(t + 1) * head_dim];
-        let vs_row = &v_scales[t * scales_per_row * 2..(t + 1) * scales_per_row * 2];
+        let mut v_deq = [0.0f32; QUANT_GROUP];
         for grp in 0..scales_per_row {
-            let s = f16::from_le_bytes([vs_row[grp * 2], vs_row[grp * 2 + 1]]).to_f32();
+            let s_off = (t * scales_per_row + grp) * 2;
+            let v_scale = f16::from_le_bytes([v_scales[s_off], v_scales[s_off + 1]]).to_f32();
             let base = grp * QUANT_GROUP;
-            let mut v_deq = [0.0f32; QUANT_GROUP];
             for i in 0..QUANT_GROUP {
-                v_deq[i] = (vc_row[base + i] as i8) as f32 * s;
+                v_deq[i] = (v_codes[t * head_dim + base + i] as i8) as f32 * v_scale;
             }
             for g in 0..gqa {
                 let p = probs[g * valid_tokens + t];
@@ -470,6 +503,36 @@ mod tests {
             out.extend_from_slice(&f16::from_f32(s).to_le_bytes());
         }
         out
+    }
+
+    /// Injects a strong key alignment into token `tok` of `payload` so that `q · k` peaks strongly
+    /// for all query heads sharing `kvh`, exercising exact block/token V-skipping + seeded max.
+    fn plant_peak_key(
+        payload: &mut [u8],
+        n_kv_head: usize,
+        head_dim: usize,
+        valid_tokens: usize,
+        tok: usize,
+        k_scale: f32,
+        sign_pattern: &[f32],
+    ) {
+        let scales_per_row = head_dim / QUANT_GROUP;
+        let k_codes_head = valid_tokens * head_dim;
+        let k_scales_head = valid_tokens * scales_per_row * 2;
+        let k_codes_total = n_kv_head * k_codes_head;
+        for kvh in 0..n_kv_head {
+            let kc_off = kvh * k_codes_head + tok * head_dim;
+            for d in 0..head_dim {
+                let c: i8 = if sign_pattern[d] >= 0.0 { 120 } else { -120 };
+                payload[kc_off + d] = c as u8;
+            }
+            let ks_off = k_codes_total + kvh * k_scales_head + tok * scales_per_row * 2;
+            let s_bytes = f16::from_f32(k_scale).to_le_bytes();
+            for grp in 0..scales_per_row {
+                payload[ks_off + grp * 2] = s_bytes[0];
+                payload[ks_off + grp * 2 + 1] = s_bytes[1];
+            }
+        }
     }
 
     #[test]
@@ -564,6 +627,179 @@ mod tests {
     }
 
     #[test]
+    fn peaked_attention_sink_and_distant_needle_match_exact_scalar_reference() {
+        let n_head = 16;
+        let n_kv_head = 2;
+        let head_dim = 256;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        // Construct a positive-biased query pattern so planted keys align strongly for all heads.
+        let base_dir: Vec<f32> = (0..head_dim)
+            .map(|d| if d % 3 == 0 { 1.2 } else { -0.9 })
+            .collect();
+        let mut q = vec![0.0f32; n_head * head_dim];
+        for h in 0..n_head {
+            for d in 0..head_dim {
+                q[h * head_dim + d] = base_dir[d] * (1.0 + 0.03 * (h as f32));
+            }
+        }
+
+        // 40 blocks (> 2 * 4 threads) triggers seeded m_seed from blocks[0] and blocks[39].
+        // Block 0 holds an attention sink (~+28 logits); block 27 holds a stronger needle (~+38);
+        // bulk blocks sit near 0 logits (< m_seed - 24.0) so they skip V reads completely.
+        let mut payloads: Vec<(usize, Vec<u8>)> = (0..40)
+            .map(|i| {
+                (
+                    128,
+                    synth_q8_block(n_kv_head, head_dim, 128, 100 + i as u64),
+                )
+            })
+            .collect();
+        plant_peak_key(
+            &mut payloads[0].1,
+            n_kv_head,
+            head_dim,
+            128,
+            2,
+            0.015,
+            &base_dir,
+        );
+        plant_peak_key(
+            &mut payloads[27].1,
+            n_kv_head,
+            head_dim,
+            128,
+            91,
+            0.022,
+            &base_dir,
+        );
+        let refs: Vec<Kv8ColdBlockRef<'_>> = payloads
+            .iter()
+            .map(|(vt, p)| Kv8ColdBlockRef {
+                valid_tokens: *vt,
+                payload: p.as_slice(),
+            })
+            .collect();
+
+        let scalar_1t = Kv8CpuAttnEngine::new_with_scalar_override(1, true).expect("scalar");
+        let fast_4t = Kv8CpuAttnEngine::new(4).expect("fast 4t");
+
+        let out_scalar = scalar_1t
+            .attend_cold_blocks(n_head, n_kv_head, head_dim, scale, &q, &refs)
+            .expect("scalar")
+            .finalize_output();
+        let out_fast = fast_4t
+            .attend_cold_blocks(n_head, n_kv_head, head_dim, scale, &q, &refs)
+            .expect("fast")
+            .finalize_output();
+        let max_diff = out_scalar
+            .iter()
+            .zip(&out_fast)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-5,
+            "peaked V-skip + seeded max vs exact scalar drift {max_diff} >= 1e-5"
+        );
+    }
+
+    #[test]
+    fn vnni_prescreen_handles_negative_scales_outliers_and_nan_fail_closed() {
+        let n_head = 16;
+        let n_kv_head = 2;
+        let head_dim = 256;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let base_dir: Vec<f32> = (0..head_dim)
+            .map(|d| if d % 3 == 0 { 1.2 } else { -0.9 })
+            .collect();
+        let mut q = vec![0.0f32; n_head * head_dim];
+        for h in 0..n_head {
+            for d in 0..head_dim {
+                // Large-magnitude outlier query channels test proportional rounding slack.
+                q[h * head_dim + d] = base_dir[d] * (4.0 + 0.15 * (h as f32));
+            }
+        }
+
+        // Case 1: Negative k_scale on a high-logit needle block must fail closed to exact FP32.
+        let mut payloads: Vec<(usize, Vec<u8>)> = (0..20)
+            .map(|i| {
+                (
+                    128,
+                    synth_q8_block(n_kv_head, head_dim, 128, 500 + i as u64),
+                )
+            })
+            .collect();
+        plant_peak_key(
+            &mut payloads[0].1,
+            n_kv_head,
+            head_dim,
+            128,
+            0,
+            0.008,
+            &base_dir,
+        );
+        // Flip sign pattern with negative k_scale so (-k) * (-scale) still produces a strong +peak.
+        let neg_dir: Vec<f32> = base_dir.iter().map(|&v| -v).collect();
+        plant_peak_key(
+            &mut payloads[11].1,
+            n_kv_head,
+            head_dim,
+            128,
+            55,
+            -0.012,
+            &neg_dir,
+        );
+        let refs: Vec<Kv8ColdBlockRef<'_>> = payloads
+            .iter()
+            .map(|(vt, p)| Kv8ColdBlockRef {
+                valid_tokens: *vt,
+                payload: p.as_slice(),
+            })
+            .collect();
+
+        let scalar_1t = Kv8CpuAttnEngine::new_with_scalar_override(1, true).expect("scalar");
+        let fast_4t = Kv8CpuAttnEngine::new(4).expect("fast 4t");
+        let out_scalar = scalar_1t
+            .attend_cold_blocks(n_head, n_kv_head, head_dim, scale, &q, &refs)
+            .expect("scalar")
+            .finalize_output();
+        let out_fast = fast_4t
+            .attend_cold_blocks(n_head, n_kv_head, head_dim, scale, &q, &refs)
+            .expect("fast")
+            .finalize_output();
+        let max_diff = out_scalar
+            .iter()
+            .zip(&out_fast)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "negative k_scale + outlier q drift {max_diff} >= 1e-4"
+        );
+
+        // Case 2: NaN k_scale in a mid-stream block must propagate NaN (never silently skipped).
+        let scales_per_row = head_dim / QUANT_GROUP;
+        let k_codes_total = n_kv_head * 128 * head_dim;
+        let nan_bytes = f16::NAN.to_le_bytes();
+        payloads[12].1[k_codes_total] = nan_bytes[0];
+        payloads[12].1[k_codes_total + 1] = nan_bytes[1];
+        let refs_nan: Vec<Kv8ColdBlockRef<'_>> = payloads
+            .iter()
+            .map(|(vt, p)| Kv8ColdBlockRef {
+                valid_tokens: *vt,
+                payload: p.as_slice(),
+            })
+            .collect();
+        let p_nan = fast_4t
+            .attend_cold_blocks(n_head, n_kv_head, head_dim, scale, &q, &refs_nan)
+            .expect("nan");
+        assert!(
+            p_nan.m[0].is_nan(),
+            "NaN k_scale must fail closed to exact FP32 and propagate NaN"
+        );
+        let _ = scales_per_row;
+    }
+
+    #[test]
     fn refuses_corrupt_payload_length_and_invalid_geometry_and_handles_empty_and_g4() {
         let eng = Kv8CpuAttnEngine::new(2).expect("eng");
         let q = vec![0.1f32; 16 * 256];
@@ -624,5 +860,135 @@ mod tests {
         merged.merge_from(&p_g4);
         assert_eq!(merged, p_g4);
         assert!(merged.finalize_output().iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    #[ignore = "roofline microbenchmark for host DDR5 KV8 cold attention (run in --release)"]
+    fn bench_kv8_cpu_attn_460k_roofline() {
+        use std::time::Instant;
+        let n_head = 16;
+        let n_kv_head = 2;
+        let head_dim = 256;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let n_blocks = 2564usize; // 328,192 cold tokens (exact Qwen3.6 460K single-layer cold set)
+        let base_dir: Vec<f32> = (0..head_dim)
+            .map(|d| if d % 3 == 0 { 1.2 } else { -0.9 })
+            .collect();
+        let mut q = vec![0.0f32; n_head * head_dim];
+        for h in 0..n_head {
+            for d in 0..head_dim {
+                q[h * head_dim + d] = base_dir[d] * (1.0 + 0.03 * (h as f32));
+            }
+        }
+        let mut payloads: Vec<Vec<u8>> = (0..n_blocks)
+            .map(|i| synth_q8_block(n_kv_head, head_dim, 128, 1000 + i as u64))
+            .collect();
+        let uniform_refs: Vec<Kv8ColdBlockRef<'_>> = payloads
+            .iter()
+            .map(|p| Kv8ColdBlockRef {
+                valid_tokens: 128,
+                payload: p.as_slice(),
+            })
+            .collect();
+        let total_kv_bytes = (n_blocks * payloads[0].len()) as f64;
+        let total_k_bytes = total_kv_bytes * 0.5;
+        let k_len = payloads[0].len() / 2;
+
+        // Measure raw DDR5 sequential read ceiling over the exact K halves of all 2,564 blocks.
+        let raw_pool = Exl3Pool::new(12, WaitPolicy::SpinThenPark(Duration::from_micros(200)))
+            .expect("raw pool");
+        let raw_iters = 10;
+        let t_raw = Instant::now();
+        for _ in 0..raw_iters {
+            raw_pool.run(12, |tid| {
+                let s = (tid * n_blocks) / 12;
+                let e = ((tid + 1) * n_blocks) / 12;
+                let mut acc = 0u64;
+                for p in &payloads[s..e] {
+                    let (chunks, _) = p[..k_len].as_chunks::<8>();
+                    for c in chunks {
+                        acc = acc.wrapping_add(u64::from_le_bytes(*c));
+                    }
+                }
+                std::hint::black_box(acc);
+            });
+        }
+        let raw_ms = t_raw.elapsed().as_secs_f64() * 1e3 / raw_iters as f64;
+        let raw_gbps = (total_k_bytes / 1e9) / (raw_ms / 1e3);
+        eprintln!(
+            "ROOFLINE raw DDR5 read (K-only) threads=12: {raw_ms:6.2} ms/layer (10L={:6.1} ms) raw_bw={raw_gbps:5.2} GB/s",
+            raw_ms * 10.0
+        );
+
+        for &threads in &[12usize, 16, 24] {
+            let eng = Kv8CpuAttnEngine::new(threads).expect("eng");
+            // Warmup
+            let _ = eng
+                .attend_cold_blocks(n_head, n_kv_head, head_dim, scale, &q, &uniform_refs)
+                .expect("warm");
+            let t0 = Instant::now();
+            let iters = 10;
+            for _ in 0..iters {
+                let p = eng
+                    .attend_cold_blocks(n_head, n_kv_head, head_dim, scale, &q, &uniform_refs)
+                    .expect("run");
+                std::hint::black_box(p.l[0]);
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+            let gbps = (total_kv_bytes / 1e9) / (ms / 1e3);
+            eprintln!(
+                "ROOFLINE uniform (0% V-skip) threads={threads:2}: {ms:6.2} ms/layer (10L={:6.1} ms) eff_kv_bw={gbps:5.2} GB/s",
+                ms * 10.0
+            );
+        }
+
+        // Plant attention sink at block 0 and distant needle at block 1800 -> ~99.9% V-skip.
+        plant_peak_key(
+            &mut payloads[0],
+            n_kv_head,
+            head_dim,
+            128,
+            1,
+            0.015,
+            &base_dir,
+        );
+        plant_peak_key(
+            &mut payloads[1800],
+            n_kv_head,
+            head_dim,
+            128,
+            42,
+            0.022,
+            &base_dir,
+        );
+        let peaked_refs: Vec<Kv8ColdBlockRef<'_>> = payloads
+            .iter()
+            .map(|p| Kv8ColdBlockRef {
+                valid_tokens: 128,
+                payload: p.as_slice(),
+            })
+            .collect();
+
+        for &threads in &[12usize, 16, 24] {
+            let eng = Kv8CpuAttnEngine::new(threads).expect("eng");
+            let _ = eng
+                .attend_cold_blocks(n_head, n_kv_head, head_dim, scale, &q, &peaked_refs)
+                .expect("warm");
+            let t0 = Instant::now();
+            let iters = 10;
+            for _ in 0..iters {
+                let p = eng
+                    .attend_cold_blocks(n_head, n_kv_head, head_dim, scale, &q, &peaked_refs)
+                    .expect("run");
+                std::hint::black_box(p.l[0]);
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+            let k_gbps = (total_k_bytes / 1e9) / (ms / 1e3);
+            let kv_equiv_gbps = (total_kv_bytes / 1e9) / (ms / 1e3);
+            eprintln!(
+                "ROOFLINE peaked (V-skip ON)  threads={threads:2}: {ms:6.2} ms/layer (10L={:6.1} ms) k_bw={k_gbps:5.2} GB/s (kv_equiv={kv_equiv_gbps:5.2} GB/s)",
+                ms * 10.0
+            );
+        }
     }
 }
