@@ -140,28 +140,61 @@ impl CudaContext {
         stream: &DeviceStream,
         call: ExpertMatvecCall<'_>,
     ) -> Result<(), EngError> {
+        self.matvec_expert_routed(stream, call, None, 0)
+    }
+
+    /// [`Self::matvec_expert`] with optional `out_slots` rank scatter mapping each launched slot
+    /// `s` into output/input rank `out_slots[s]` inside `[0, y_slots_total)` across all formats.
+    pub(crate) fn matvec_expert_routed<'b>(
+        &self,
+        stream: &DeviceStream,
+        call: ExpertMatvecCall<'b>,
+        out_slots: Option<DeviceRange<'b>>,
+        y_slots_total: usize,
+    ) -> Result<(), EngError> {
         let kernel = ExpertKernel::of(call.ty);
-        self.matvec_expert_on(stream, call, kernel)
+        self.matvec_expert_routed_on(stream, call, kernel, out_slots, y_slots_total)
     }
 
     /// [`Self::matvec_expert`] on a named kernel instead of the type's route.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "explicit backend kernel dispatch helper exercised by kernel comparison tests"
+        )
+    )]
     pub(crate) fn matvec_expert_on(
         &self,
         stream: &DeviceStream,
         call: ExpertMatvecCall<'_>,
         kernel: ExpertKernel,
     ) -> Result<(), EngError> {
+        self.matvec_expert_routed_on(stream, call, kernel, None, 0)
+    }
+
+    /// [`Self::matvec_expert_routed`] on a named kernel instead of the type's route.
+    pub(crate) fn matvec_expert_routed_on<'b>(
+        &self,
+        stream: &DeviceStream,
+        call: ExpertMatvecCall<'b>,
+        kernel: ExpertKernel,
+        out_slots: Option<DeviceRange<'b>>,
+        y_slots_total: usize,
+    ) -> Result<(), EngError> {
         self.ensure_usable()?;
         match kernel {
             ExpertKernel::Window => {
-                let raw = self.plan_matvec_expert_codebook(&call)?;
+                let raw =
+                    self.plan_matvec_expert_codebook(&call, out_slots.as_ref(), y_slots_total)?;
                 let row_bytes = q8_1_bytes(call.k, 1).expect("checked in plan");
                 self.launch_on(stream, |stream_raw| {
                     matvec_gguf_expert_launch(stream_raw, &raw, row_bytes)
                 })
             }
             ExpertKernel::InHouse => {
-                let raw = self.plan_matvec_expert_inhouse(&call)?;
+                let raw =
+                    self.plan_matvec_expert_inhouse(&call, out_slots.as_ref(), y_slots_total)?;
                 let row_bytes = q8_1_bytes(call.k, 1).expect("checked in plan");
                 self.launch_inhouse_expert(stream, raw, row_bytes)
             }
@@ -190,6 +223,8 @@ impl CudaContext {
                     n_used: raw.n_used,
                     glu_gate: raw.glu_gate,
                     table: Some(table_raw),
+                    out_slots: raw.out_slots,
+                    y_slots: raw.y_slots,
                 };
                 self.launch_on(stream, |stream_raw| {
                     matvec_expert_q_launch(stream_raw, &with_table, row_bytes)
@@ -205,8 +240,8 @@ impl CudaContext {
     /// Whether [`Self::matvec_expert`] takes `call`: the checks it makes before queuing.
     pub(crate) fn matvec_expert_takes(&self, call: &ExpertMatvecCall<'_>) -> bool {
         match ExpertKernel::of(call.ty) {
-            ExpertKernel::Window => self.plan_matvec_expert_codebook(call).is_ok(),
-            ExpertKernel::InHouse => self.plan_matvec_expert_inhouse(call).is_ok(),
+            ExpertKernel::Window => self.plan_matvec_expert_codebook(call, None, 0).is_ok(),
+            ExpertKernel::InHouse => self.plan_matvec_expert_inhouse(call, None, 0).is_ok(),
         }
     }
 
@@ -289,8 +324,12 @@ impl CudaContext {
                 glu_gate: call.glu_gate,
             };
             plans.push(match kernel {
-                ExpertKernel::Window => Plan::Window(self.plan_matvec_expert_codebook(&chunk)?),
-                ExpertKernel::InHouse => Plan::InHouse(self.plan_matvec_expert_inhouse(&chunk)?),
+                ExpertKernel::Window => {
+                    Plan::Window(self.plan_matvec_expert_codebook(&chunk, None, 0)?)
+                }
+                ExpertKernel::InHouse => {
+                    Plan::InHouse(self.plan_matvec_expert_inhouse(&chunk, None, 0)?)
+                }
             });
         }
         for plan in plans {
@@ -304,22 +343,13 @@ impl CudaContext {
         Ok(())
     }
 
-    fn plan_matvec_expert_inhouse<'b>(
+    fn validate_expert_common<'b>(
         &self,
         call: &ExpertMatvecCall<'b>,
-    ) -> Result<ExpertQRaw<'b>, EngError> {
-        if !inhouse_supports(call.ty) {
-            return Err(EngError::BadRequest(format!(
-                "the in-house CUDA expert matvec does not support {:?}",
-                call.ty
-            )));
-        }
-        let (w_raw, ids_raw, x_raw, y_raw) = (
-            self.raw_range(&call.w_stack)?,
-            self.raw_range(&call.ids)?,
-            self.raw_range(&call.x_q8)?,
-            self.raw_range(&call.y)?,
-        );
+        out_slots: Option<&DeviceRange<'b>>,
+        y_slots_total: usize,
+        max_used: usize,
+    ) -> Result<Option<crate::kernels::cuda::native::resident::RawRange<'b>>, EngError> {
         if !call.k.is_multiple_of(call.ty.block_size()) || call.k == 0 {
             return Err(EngError::BadRequest(format!(
                 "the CUDA expert matvec needs k as a multiple of {}, got {}",
@@ -332,10 +362,10 @@ impl CudaContext {
                 "the CUDA expert matvec needs rows and experts above zero".to_owned(),
             ));
         }
-        if call.n_used < 1 || call.n_used > INHOUSE_MAX_USED || call.n_used > call.n_expert {
+        if call.n_used < 1 || call.n_used > max_used || call.n_used > call.n_expert {
             return Err(EngError::BadRequest(format!(
                 "the CUDA expert launch takes 1 to {} used slots, got {}",
-                call.n_expert.min(INHOUSE_MAX_USED),
+                call.n_expert.min(max_used),
                 call.n_used
             )));
         }
@@ -345,8 +375,31 @@ impl CudaContext {
                 call.y_slot_stride, call.rows
             )));
         }
-        let need = expert_needs(&call.shape())
+        let base_shape = call.shape();
+        let base_need = expert_needs(&base_shape)
             .ok_or_else(|| EngError::BadRequest("the CUDA expert size overflows".to_owned()))?;
+        let need = if out_slots.is_some() {
+            if y_slots_total < call.n_used || y_slots_total > max_used {
+                return Err(EngError::BadRequest(
+                    "the CUDA expert launch has invalid y_slots_total".to_owned(),
+                ));
+            }
+            let y_need = expert_needs(&ExpertShape {
+                n_used: y_slots_total,
+                ..base_shape
+            })
+            .ok_or_else(|| EngError::BadRequest("the CUDA expert size overflows".to_owned()))?;
+            ExpertNeeds {
+                ids: base_need.ids,
+                ..y_need
+            }
+        } else if y_slots_total != 0 {
+            return Err(EngError::BadRequest(
+                "the CUDA expert launch expects y_slots_total == 0 without out_slots".to_owned(),
+            ));
+        } else {
+            base_need
+        };
         require_fit("w_stack", &call.w_stack, need.w_stack, 4)?;
         require_fit("ids", &call.ids, need.ids, 4)?;
         require_fit("x_q8", &call.x_q8, need.x_q8, 4)?;
@@ -364,6 +417,36 @@ impl CudaContext {
             require_fit("glu_gate", gate, need.w_stack, 4)?;
             require_apart(&written, &Claim::of("glu_gate", gate, need.w_stack))?;
         }
+        match out_slots {
+            Some(os) => {
+                require_fit("out_slots", os, need.ids, 4)?;
+                require_apart(&written, &Claim::of("out_slots", os, need.ids))?;
+                Ok(Some(self.raw_range(os)?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn plan_matvec_expert_inhouse<'b>(
+        &self,
+        call: &ExpertMatvecCall<'b>,
+        out_slots: Option<&DeviceRange<'b>>,
+        y_slots_total: usize,
+    ) -> Result<ExpertQRaw<'b>, EngError> {
+        if !inhouse_supports(call.ty) {
+            return Err(EngError::BadRequest(format!(
+                "the in-house CUDA expert matvec does not support {:?}",
+                call.ty
+            )));
+        }
+        let (w_raw, ids_raw, x_raw, y_raw) = (
+            self.raw_range(&call.w_stack)?,
+            self.raw_range(&call.ids)?,
+            self.raw_range(&call.x_q8)?,
+            self.raw_range(&call.y)?,
+        );
+        let out_slots_raw =
+            self.validate_expert_common(call, out_slots, y_slots_total, INHOUSE_MAX_USED)?;
         Ok(ExpertQRaw {
             ty: call.ty,
             w_stack: w_raw,
@@ -382,12 +465,20 @@ impl CudaContext {
                 .map(|g| self.raw_range(g))
                 .transpose()?,
             table: None,
+            out_slots: out_slots_raw,
+            y_slots: if out_slots.is_some() {
+                y_slots_total
+            } else {
+                0
+            },
         })
     }
 
     fn plan_matvec_expert_codebook<'b>(
         &self,
         call: &ExpertMatvecCall<'b>,
+        out_slots: Option<&DeviceRange<'b>>,
+        y_slots_total: usize,
     ) -> Result<ExpertGgufRaw<'b>, EngError> {
         let (w_raw, ids_raw, x_raw, y_raw) = (
             self.raw_range(&call.w_stack)?,
@@ -395,50 +486,8 @@ impl CudaContext {
             self.raw_range(&call.x_q8)?,
             self.raw_range(&call.y)?,
         );
-        if !call.k.is_multiple_of(call.ty.block_size()) || call.k == 0 {
-            return Err(EngError::BadRequest(format!(
-                "the CUDA expert matvec needs k as a multiple of {}, got {}",
-                call.ty.block_size(),
-                call.k
-            )));
-        }
-        if call.rows == 0 || call.n_expert == 0 {
-            return Err(EngError::BadRequest(
-                "the CUDA expert matvec needs rows and experts above zero".to_owned(),
-            ));
-        }
-        if call.n_used < 1 || call.n_used > MAX_USED || call.n_used > call.n_expert {
-            return Err(EngError::BadRequest(format!(
-                "the CUDA expert launch takes 1 to {} used slots, got {}",
-                call.n_expert.min(MAX_USED),
-                call.n_used
-            )));
-        }
-        if call.y_slot_stride < call.rows {
-            return Err(EngError::BadRequest(format!(
-                "the CUDA expert y stride {} is below the {} rows of a slot",
-                call.y_slot_stride, call.rows
-            )));
-        }
-        let need = expert_needs(&call.shape())
-            .ok_or_else(|| EngError::BadRequest("the CUDA expert size overflows".to_owned()))?;
-        require_fit("w_stack", &call.w_stack, need.w_stack, 4)?;
-        require_fit("ids", &call.ids, need.ids, 4)?;
-        require_fit("x_q8", &call.x_q8, need.x_q8, 4)?;
-        require_fit("y", &call.y, need.y, 4)?;
-        let written = Claim::of("y", &call.y, need.y);
-        require_apart(&written, &Claim::of("w_stack", &call.w_stack, need.w_stack))?;
-        require_apart(&written, &Claim::of("ids", &call.ids, need.ids))?;
-        require_apart(&written, &Claim::of("x_q8", &call.x_q8, need.x_q8))?;
-        if let Some(gate) = &call.glu_gate {
-            if call.x_per_slot {
-                return Err(EngError::BadRequest(
-                    "the CUDA expert GLU fusion takes the shared-x view only".to_owned(),
-                ));
-            }
-            require_fit("glu_gate", gate, need.w_stack, 4)?;
-            require_apart(&written, &Claim::of("glu_gate", gate, need.w_stack))?;
-        }
+        let out_slots_raw =
+            self.validate_expert_common(call, out_slots, y_slots_total, MAX_USED)?;
         Ok(ExpertGgufRaw {
             ty: call.ty,
             w_stack: w_raw,
@@ -456,8 +505,12 @@ impl CudaContext {
                 .as_ref()
                 .map(|g| self.raw_range(g))
                 .transpose()?,
-            out_slots: None,
-            y_slots: 0,
+            out_slots: out_slots_raw,
+            y_slots: if out_slots.is_some() {
+                y_slots_total
+            } else {
+                0
+            },
         })
     }
 }

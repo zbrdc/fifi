@@ -35,11 +35,14 @@ typedef struct inference_cuda_matvec_expert_q_args {
     float *y;            /* f32 out [n_used][y_slot_stride], 4-byte aligned */
     const void *glu_gate;/* NULL, or gate stack (same layout as w_stack; x_per_slot must be 0) */
     const void *table;   /* device lookup table for IQ1_S / IQ2_*; NULL for non-table types */
+    const void *out_slots; /* NULL (slot s -> rank s), or device i32 [n_used] mapping each
+                              launched slot s to its output/input rank in [0, y_slots) */
+    size_t y_slots;        /* 0 when out_slots is NULL; else total rank capacity in y/x */
 } inference_cuda_matvec_expert_q_args;
 
 #ifdef __cplusplus
 static_assert(
-    sizeof(inference_cuda_matvec_expert_q_args) == 80 &&
+    sizeof(inference_cuda_matvec_expert_q_args) == 96 &&
         offsetof(inference_cuda_matvec_expert_q_args, type) == 0 &&
         offsetof(inference_cuda_matvec_expert_q_args, k) == 4 &&
         offsetof(inference_cuda_matvec_expert_q_args, rows) == 8 &&
@@ -53,11 +56,13 @@ static_assert(
         offsetof(inference_cuda_matvec_expert_q_args, x_q8) == 48 &&
         offsetof(inference_cuda_matvec_expert_q_args, y) == 56 &&
         offsetof(inference_cuda_matvec_expert_q_args, glu_gate) == 64 &&
-        offsetof(inference_cuda_matvec_expert_q_args, table) == 72,
+        offsetof(inference_cuda_matvec_expert_q_args, table) == 72 &&
+        offsetof(inference_cuda_matvec_expert_q_args, out_slots) == 80 &&
+        offsetof(inference_cuda_matvec_expert_q_args, y_slots) == 88,
     "inference_cuda_matvec_expert_q_args layout");
 #else
 _Static_assert(
-    sizeof(inference_cuda_matvec_expert_q_args) == 80 &&
+    sizeof(inference_cuda_matvec_expert_q_args) == 96 &&
         offsetof(inference_cuda_matvec_expert_q_args, type) == 0 &&
         offsetof(inference_cuda_matvec_expert_q_args, k) == 4 &&
         offsetof(inference_cuda_matvec_expert_q_args, rows) == 8 &&
@@ -71,7 +76,9 @@ _Static_assert(
         offsetof(inference_cuda_matvec_expert_q_args, x_q8) == 48 &&
         offsetof(inference_cuda_matvec_expert_q_args, y) == 56 &&
         offsetof(inference_cuda_matvec_expert_q_args, glu_gate) == 64 &&
-        offsetof(inference_cuda_matvec_expert_q_args, table) == 72,
+        offsetof(inference_cuda_matvec_expert_q_args, table) == 72 &&
+        offsetof(inference_cuda_matvec_expert_q_args, out_slots) == 80 &&
+        offsetof(inference_cuda_matvec_expert_q_args, y_slots) == 88,
     "inference_cuda_matvec_expert_q_args layout");
 #endif
 

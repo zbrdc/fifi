@@ -66,10 +66,12 @@ struct ExpertQArgsRepr {
     y: *mut f32,
     glu_gate: *const c_void,
     table: *const c_void,
+    out_slots: *const c_void,
+    y_slots: usize,
 }
 
 const _: () = assert!(
-    size_of::<ExpertQArgsRepr>() == 80
+    size_of::<ExpertQArgsRepr>() == 96
         && offset_of!(ExpertQArgsRepr, ty) == 0
         && offset_of!(ExpertQArgsRepr, k) == 4
         && offset_of!(ExpertQArgsRepr, rows) == 8
@@ -84,6 +86,8 @@ const _: () = assert!(
         && offset_of!(ExpertQArgsRepr, y) == 56
         && offset_of!(ExpertQArgsRepr, glu_gate) == 64
         && offset_of!(ExpertQArgsRepr, table) == 72
+        && offset_of!(ExpertQArgsRepr, out_slots) == 80
+        && offset_of!(ExpertQArgsRepr, y_slots) == 88
 );
 
 unsafe extern "C" {
@@ -176,6 +180,8 @@ pub(in crate::kernels::cuda) struct ExpertQRaw<'a> {
     pub(in crate::kernels::cuda) n_used: usize,
     pub(in crate::kernels::cuda) glu_gate: Option<RawRange<'a>>,
     pub(in crate::kernels::cuda) table: Option<RawRange<'a>>,
+    pub(in crate::kernels::cuda) out_slots: Option<RawRange<'a>>,
+    pub(in crate::kernels::cuda) y_slots: usize,
 }
 
 struct Sizes {
@@ -190,10 +196,21 @@ fn call_sizes(call: &ExpertQRaw<'_>, x_row_bytes: usize) -> Option<Sizes> {
     if x_row_bytes < min_x_row || !x_row_bytes.is_multiple_of(4) {
         return None;
     }
-    let x_rows = if call.x_per_slot { call.n_used } else { 1 };
+    let y_total = if call.out_slots.is_some() {
+        if call.y_slots < call.n_used || call.y_slots > MAX_USED {
+            return None;
+        }
+        call.y_slots
+    } else {
+        if call.y_slots != 0 {
+            return None;
+        }
+        call.n_used
+    };
+    let x_rows = if call.x_per_slot { y_total } else { 1 };
     let y_floats = call
         .y_slot_stride
-        .checked_mul(call.n_used.checked_sub(1)?)?
+        .checked_mul(y_total.checked_sub(1)?)?
         .checked_add(call.rows)?;
     Some(Sizes {
         w_stack: call
@@ -241,6 +258,10 @@ pub(in crate::kernels::cuda) fn check_matvec_expert_q(
         }
         _ => false,
     };
+    let out_slots_ok = match &call.out_slots {
+        Some(os) => os.bytes >= need.ids && aligned4(os) && y.apart(&Span::of(os, need.ids)),
+        None => true,
+    };
     let apart = y.apart(&Span::of(&call.w_stack, need.w_stack))
         && y.apart(&Span::of(&call.ids, need.ids))
         && y.apart(&Span::of(&call.x_q8, need.x_q8));
@@ -256,6 +277,7 @@ pub(in crate::kernels::cuda) fn check_matvec_expert_q(
         || !apart
         || !gate_ok
         || !table_ok
+        || !out_slots_ok
         || call.k == 0
         || call.rows < 1
         || call.n_expert < 1
@@ -297,6 +319,11 @@ pub(in crate::kernels::cuda) fn matvec_expert_q_launch(
             None => std::ptr::null(),
         },
         table: table_ptr,
+        out_slots: match &call.out_slots {
+            Some(os) => os.address().cast_const(),
+            None => std::ptr::null(),
+        },
+        y_slots: call.y_slots,
     };
     let mut stage = STAGE_NONE;
     // SAFETY: `check_matvec_expert_q` proved every range inside its live allocation, large enough,
@@ -377,6 +404,8 @@ mod tests {
         y: (usize, usize),
         glu_gate: Option<(usize, usize)>,
         table: Option<(usize, usize)>,
+        out_slots: Option<(usize, usize)>,
+        y_slots: usize,
         k: usize,
         rows: usize,
         n_expert: usize,
@@ -399,6 +428,8 @@ mod tests {
         y: (3 << 20, Y_FOOTPRINT),
         glu_gate: None,
         table: None,
+        out_slots: None,
+        y_slots: 0,
         k: 768,
         rows: 65,
         n_expert: 16,
@@ -427,6 +458,8 @@ mod tests {
                 n_used: layout.n_used,
                 glu_gate: layout.glu_gate.map(range),
                 table: layout.table.map(range),
+                out_slots: layout.out_slots.map(range),
+                y_slots: layout.y_slots,
             },
             layout.x_row_bytes,
         )
@@ -518,6 +551,29 @@ mod tests {
         let mut bad_overlap = iq2s;
         bad_overlap.y.0 = 4 << 20;
         assert_eq!(verdict(&device, &bad_overlap), Err(invalid_argument()));
+
+        // out_slots bounds, alignment, and y overlap checks.
+        let mut scattered = VALID;
+        scattered.n_used = 4;
+        scattered.ids.1 = 4 * 4;
+        scattered.out_slots = Some((4 << 20, 4 * 4));
+        scattered.y_slots = 8;
+        assert_eq!(verdict(&device, &scattered), Ok(()));
+
+        let mut bad_y_slots = VALID;
+        bad_y_slots.y_slots = 1;
+        assert_eq!(verdict(&device, &bad_y_slots), Err(invalid_argument()));
+
+        let mut short_out_slots = scattered;
+        short_out_slots.out_slots = Some((4 << 20, 3 * 4));
+        assert_eq!(verdict(&device, &short_out_slots), Err(invalid_argument()));
+
+        let mut overlap_out_slots = scattered;
+        overlap_out_slots.out_slots = Some((scattered.y.0 + 16, 4 * 4));
+        assert_eq!(
+            verdict(&device, &overlap_out_slots),
+            Err(invalid_argument())
+        );
     }
 
     #[derive(Clone, Copy)]
@@ -536,6 +592,8 @@ mod tests {
         y: usize,
         glu_gate: usize,
         table: usize,
+        out_slots: usize,
+        y_slots: usize,
         table_bytes: usize,
         x_row_bytes: usize,
         stream: usize,
@@ -556,6 +614,8 @@ mod tests {
         y: 0x100_0000,
         glu_gate: 0,
         table: 0,
+        out_slots: 0,
+        y_slots: 0,
         table_bytes: 0,
         x_row_bytes: 64 * 36,
         stream: 0x1,
@@ -581,6 +641,8 @@ mod tests {
             y: ptr(a.y),
             glu_gate: ptr::<c_void>(a.glu_gate).cast_const(),
             table: ptr::<c_void>(a.table).cast_const(),
+            out_slots: ptr::<c_void>(a.out_slots).cast_const(),
+            y_slots: a.y_slots,
         };
         let mut stage = STAGE_NONE;
         // SAFETY: every case below violates a precondition refused before any pointer dereference
@@ -655,6 +717,19 @@ mod tests {
                 a.ty = 22;
                 a.table = 0x200_0004;
                 a.table_bytes = IQ2S_TABLE_BYTES;
+            }),
+            ("y_slots without out_slots", |a| a.y_slots = 8),
+            ("out_slots with short y_slots", |a| {
+                a.out_slots = 0x200_0000;
+                a.y_slots = 4;
+            }),
+            ("out_slots misaligned", |a| {
+                a.out_slots = 0x200_0002;
+                a.y_slots = 8;
+            }),
+            ("out_slots overlaps y", |a| {
+                a.out_slots = a.y + 8;
+                a.y_slots = 8;
             }),
         ];
         let mut not_refused = Vec::new();

@@ -2840,3 +2840,224 @@ fn inhouse_expert_covers_padded_stride_unaligned_q4k_and_graph_replay() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires an admitted CUDA device"]
+fn routed_out_slots_scatter_and_miss_skip_match_dense_across_window_and_inhouse() {
+    use crate::kernels::cuda::resident::matvec_gguf_f32::tests::fixture;
+
+    let ctx = CudaContext::new().unwrap();
+    let stream = ctx.stream().unwrap();
+    let (n_expert, n_used, y_slots_total) = (16_usize, 6_usize, 8_usize);
+    let scatter: [i32; 6] = [5, -1, 1, 7, -1, 2];
+    let slot_ids: [i32; 6] = [4, 99, 11, 2, 15, 7];
+    let k = 512_usize;
+    let rows = 65_usize;
+    let stride = rows + 7;
+
+    let slot_ids_dev = ids_buffer(&ctx, &slot_ids);
+    let out_slots_dev = ids_buffer(&ctx, &scatter);
+    let (x_shared, x_shared_bytes) = quantize_test_rows(
+        &ctx,
+        &stream,
+        &(0..k)
+            .map(|i| ((i * 17 % 41) as f32 - 20.0) * 0.01)
+            .collect::<Vec<_>>(),
+        k,
+        1,
+    );
+    let (x_ranked, x_ranked_bytes) = quantize_test_rows(
+        &ctx,
+        &stream,
+        &(0..y_slots_total * k)
+            .map(|i| ((i * 23 % 53) as f32 - 26.0) * 0.008)
+            .collect::<Vec<_>>(),
+        k,
+        y_slots_total,
+    );
+
+    let all_types = [
+        // Window
+        QuantType::Q40,
+        QuantType::Q5K,
+        QuantType::Iq3Xxs,
+        QuantType::Iq4Xs,
+        // InHouse
+        QuantType::Q4K,
+        QuantType::Q50,
+        QuantType::Q6K,
+        QuantType::Q80,
+        QuantType::Iq4Nl,
+        QuantType::Q20,
+        QuantType::Iq1S,
+        QuantType::Iq2Xxs,
+        QuantType::Iq2Xs,
+        QuantType::Iq2S,
+    ];
+
+    for (ti, ty) in all_types.into_iter().enumerate() {
+        let (w_bytes, _) = fixture(ty, rows * n_expert, k, 0, 0xA100 + ti as u32);
+        let (g_bytes, _) = fixture(ty, rows * n_expert, k, 0, 0xB100 + ti as u32);
+        let w_stack = testkit::upload_bytes(&ctx, &w_bytes);
+        let g_stack = testkit::upload_bytes(&ctx, &g_bytes);
+
+        for (mode_idx, (x_per_slot, with_gate)) in [(false, false), (true, false), (false, true)]
+            .into_iter()
+            .enumerate()
+        {
+            let (x_buf, x_len) = if x_per_slot {
+                (&x_ranked, x_ranked_bytes)
+            } else {
+                (&x_shared, x_shared_bytes)
+            };
+            let y_bytes = ((y_slots_total - 1) * stride + rows) * 4;
+            let got_y = testkit::upload_filled(&ctx, 0xA5, y_bytes + 16);
+            ctx.matvec_expert_routed(
+                &stream,
+                ExpertMatvecCall {
+                    ty,
+                    w_stack: w_stack.range(0, w_bytes.len()).unwrap(),
+                    ids: slot_ids_dev.range(0, n_used * 4).unwrap(),
+                    x_q8: x_buf.range(0, x_len).unwrap(),
+                    x_per_slot,
+                    y: got_y.range(4, y_bytes).unwrap(),
+                    y_slot_stride: stride,
+                    k,
+                    rows,
+                    n_expert,
+                    n_used,
+                    glu_gate: with_gate.then(|| g_stack.range(0, g_bytes.len()).unwrap()),
+                },
+                Some(out_slots_dev.range(0, n_used * 4).unwrap()),
+                y_slots_total,
+            )
+            .unwrap_or_else(|e| {
+                panic!("{ty:?} mode={mode_idx} routed_out_slots launch failed: {e:?}")
+            });
+            stream.synchronize().unwrap();
+            let raw = testkit::read_bytes(&ctx, &got_y, y_bytes + 16);
+            assert_eq!(&raw[..4], &[0xA5; 4], "{ty:?} left redzone touched");
+            assert_eq!(
+                &raw[y_bytes + 4..],
+                &[0xA5; 12],
+                "{ty:?} right redzone touched"
+            );
+
+            let mut touched_ranks = [false; 8];
+            let qrow = q8_1_bytes(k, 1).unwrap();
+            for (slot, &rank) in scatter.iter().enumerate() {
+                if rank < 0 {
+                    continue;
+                }
+                let r = rank as usize;
+                touched_ranks[r] = true;
+                let single_id = ids_buffer(&ctx, &[slot_ids[slot]]);
+                let ref_y = testkit::upload_filled(&ctx, 0x5A, rows * 4);
+                let x_off = if x_per_slot { r * qrow } else { 0 };
+                ctx.matvec_expert(
+                    &stream,
+                    ExpertMatvecCall {
+                        ty,
+                        w_stack: w_stack.range(0, w_bytes.len()).unwrap(),
+                        ids: single_id.range(0, 4).unwrap(),
+                        x_q8: x_buf.range(x_off, qrow).unwrap(),
+                        x_per_slot: false,
+                        y: ref_y.range(0, rows * 4).unwrap(),
+                        y_slot_stride: rows,
+                        k,
+                        rows,
+                        n_expert,
+                        n_used: 1,
+                        glu_gate: with_gate.then(|| g_stack.range(0, g_bytes.len()).unwrap()),
+                    },
+                )
+                .unwrap();
+                stream.synchronize().unwrap();
+                let want_bytes = testkit::read_bytes(&ctx, &ref_y, rows * 4);
+                let off = 4 + r * stride * 4;
+                assert_eq!(
+                    &raw[off..off + rows * 4],
+                    &want_bytes[..],
+                    "{ty:?} mode={mode_idx} slot={slot} rank={r} mismatch"
+                );
+            }
+            for (r, &was_hit) in touched_ranks.iter().enumerate() {
+                let base = 4 + r * stride * 4;
+                if !was_hit {
+                    assert!(
+                        raw[base..base + rows * 4].iter().all(|&b| b == 0xA5),
+                        "{ty:?} skipped rank {r} was overwritten"
+                    );
+                }
+                if r + 1 < y_slots_total {
+                    assert!(
+                        raw[base + rows * 4..base + stride * 4]
+                            .iter()
+                            .all(|&b| b == 0xA5),
+                        "{ty:?} stride gap after rank {r} was overwritten"
+                    );
+                }
+            }
+        }
+    }
+
+    // Refusal guards on CudaContext::matvec_expert_routed before launch.
+    let ty = QuantType::Q4K;
+    let (w_bytes, _) = fixture(ty, rows * n_expert, k, 0, 0xC100);
+    let w_stack = testkit::upload_bytes(&ctx, &w_bytes);
+    let y_bytes = ((y_slots_total - 1) * stride + rows) * 4;
+    let guard_y = testkit::upload_filled(&ctx, 0xA5, y_bytes);
+    let make_call = || ExpertMatvecCall {
+        ty,
+        w_stack: w_stack.range(0, w_bytes.len()).unwrap(),
+        ids: slot_ids_dev.range(0, n_used * 4).unwrap(),
+        x_q8: x_shared.range(0, x_shared_bytes).unwrap(),
+        x_per_slot: false,
+        y: guard_y.range(0, y_bytes).unwrap(),
+        y_slot_stride: stride,
+        k,
+        rows,
+        n_expert,
+        n_used,
+        glu_gate: None,
+    };
+    assert_bad_request(
+        ctx.matvec_expert_routed(
+            &stream,
+            make_call(),
+            Some(out_slots_dev.range(0, n_used * 4).unwrap()),
+            n_used - 1,
+        ),
+        "y_slots_total < n_used",
+        "y_slots_total",
+    );
+    assert_bad_request(
+        ctx.matvec_expert_routed(&stream, make_call(), None, 8),
+        "y_slots_total != 0 without out_slots",
+        "without out_slots",
+    );
+    assert_bad_request(
+        ctx.matvec_expert_routed(
+            &stream,
+            make_call(),
+            Some(out_slots_dev.range(0, (n_used - 1) * 4).unwrap()),
+            y_slots_total,
+        ),
+        "short out_slots",
+        "out_slots",
+    );
+    assert_bad_request(
+        ctx.matvec_expert_routed(
+            &stream,
+            make_call(),
+            Some(guard_y.range(4, n_used * 4).unwrap()),
+            y_slots_total,
+        ),
+        "out_slots overlapping y",
+        "overlap",
+    );
+    assert_eq!(
+        testkit::read_bytes(&ctx, &guard_y, y_bytes),
+        vec![0xA5; y_bytes]
+    );
+}

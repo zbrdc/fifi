@@ -108,6 +108,30 @@ bool mul_overflow(size_t a, size_t b, size_t *out) {
     return false;
 }
 
+bool resolve_y_slots(const void *out_slots, size_t y_slots, int n_used, size_t *out_total) {
+    if (out_slots == nullptr) {
+        if (y_slots != 0u) {
+            return false;
+        }
+        *out_total = static_cast<size_t>(n_used);
+        return true;
+    }
+    if (!aligned(out_slots, 4u) || y_slots < static_cast<size_t>(n_used) ||
+        y_slots > static_cast<size_t>(kMaxUsed)) {
+        return false;
+    }
+    *out_total = y_slots;
+    return true;
+}
+
+__device__ __forceinline__ int resolve_out_slot(const int32_t *out_slots, int slot, int y_slots) {
+    if (out_slots == nullptr) {
+        return slot;
+    }
+    const int out_slot = out_slots[slot];
+    return (out_slot >= 0 && out_slot < y_slots) ? out_slot : -1;
+}
+
 __device__ __forceinline__ float half_at(const unsigned char *p) {
     return __half2float(__ldg(reinterpret_cast<const __half *>(p)));
 }
@@ -209,7 +233,8 @@ expert_q4k(const unsigned char *__restrict__ w_stack,
            const unsigned char *__restrict__ x_q8,
            float *__restrict__ y,
            int rows, int n_sb, int n_expert, int x_per_slot,
-           size_t x_row_bytes, int y_slot_stride) {
+           size_t x_row_bytes, int y_slot_stride,
+           const int32_t *__restrict__ out_slots, int y_slots) {
     constexpr int kGroupsPerWarp = 32 / LanesPerRow;
     constexpr int kRowsPerCta = 4 * kGroupsPerWarp;
     constexpr int kSbStep = LanesPerRow / 8;
@@ -220,8 +245,12 @@ expert_q4k(const unsigned char *__restrict__ w_stack,
     const int sub = lane & (LanesPerRow - 1);
     const int row = static_cast<int>(blockIdx.x) * kRowsPerCta + warp * kGroupsPerWarp + group;
     const int slot = static_cast<int>(blockIdx.y);
+    const int out_slot = resolve_out_slot(out_slots, slot, y_slots);
+    if (out_slot < 0) {
+        return;
+    }
     const uint32_t id = static_cast<uint32_t>(ids[slot]);
-    float *yslot = y + static_cast<size_t>(slot) * static_cast<size_t>(y_slot_stride);
+    float *yslot = y + static_cast<size_t>(out_slot) * static_cast<size_t>(y_slot_stride);
 
     if (id >= static_cast<uint32_t>(n_expert)) {
         if (sub == 0 && row < rows) {
@@ -239,7 +268,7 @@ expert_q4k(const unsigned char *__restrict__ w_stack,
     const unsigned char *w_row = w_stack + expert_off;
     const unsigned char *g_row = HasGate ? (gate_stack + expert_off) : nullptr;
     const unsigned char *x_base =
-        x_q8 + (x_per_slot ? static_cast<size_t>(slot) * x_row_bytes : 0u);
+        x_q8 + (x_per_slot ? static_cast<size_t>(out_slot) * x_row_bytes : 0u);
 
     const int sub8 = sub & 7;
     const int sb0 = sub >> 3;
@@ -300,7 +329,8 @@ expert_q50(const unsigned char *__restrict__ w_stack,
            const unsigned char *__restrict__ x_q8,
            float *__restrict__ y,
            int rows, int n_blocks, int n_expert, int x_per_slot,
-           size_t x_row_bytes, int y_slot_stride) {
+           size_t x_row_bytes, int y_slot_stride,
+           const int32_t *__restrict__ out_slots, int y_slots) {
     constexpr int kGroupsPerWarp = 32 / LanesPerRow;
     constexpr int kRowsPerCta = 4 * kGroupsPerWarp;
 
@@ -310,8 +340,12 @@ expert_q50(const unsigned char *__restrict__ w_stack,
     const int sub = lane & (LanesPerRow - 1);
     const int row = static_cast<int>(blockIdx.x) * kRowsPerCta + warp * kGroupsPerWarp + group;
     const int slot = static_cast<int>(blockIdx.y);
+    const int out_slot = resolve_out_slot(out_slots, slot, y_slots);
+    if (out_slot < 0) {
+        return;
+    }
     const uint32_t id = static_cast<uint32_t>(ids[slot]);
-    float *yslot = y + static_cast<size_t>(slot) * static_cast<size_t>(y_slot_stride);
+    float *yslot = y + static_cast<size_t>(out_slot) * static_cast<size_t>(y_slot_stride);
 
     if (id >= static_cast<uint32_t>(n_expert)) {
         if (sub == 0 && row < rows) {
@@ -329,7 +363,7 @@ expert_q50(const unsigned char *__restrict__ w_stack,
     const unsigned char *w_row = w_stack + expert_off;
     const unsigned char *g_row = HasGate ? (gate_stack + expert_off) : nullptr;
     const unsigned char *x_base =
-        x_q8 + (x_per_slot ? static_cast<size_t>(slot) * x_row_bytes : 0u);
+        x_q8 + (x_per_slot ? static_cast<size_t>(out_slot) * x_row_bytes : 0u);
 
     float acc = 0.0f;
     float gate_acc = 0.0f;
@@ -415,7 +449,8 @@ expert_q6k(const unsigned char *__restrict__ w_stack,
            const unsigned char *__restrict__ x_q8,
            float *__restrict__ y,
            int rows, int n_sb, int n_expert, int x_per_slot,
-           size_t x_row_bytes, int y_slot_stride) {
+           size_t x_row_bytes, int y_slot_stride,
+           const int32_t *__restrict__ out_slots, int y_slots) {
     constexpr int kGroupsPerWarp = 32 / LanesPerRow;
     constexpr int kRowsPerCta = 4 * kGroupsPerWarp;
     constexpr int kSbStep = LanesPerRow / 8;
@@ -426,8 +461,12 @@ expert_q6k(const unsigned char *__restrict__ w_stack,
     const int sub = lane & (LanesPerRow - 1);
     const int row = static_cast<int>(blockIdx.x) * kRowsPerCta + warp * kGroupsPerWarp + group;
     const int slot = static_cast<int>(blockIdx.y);
+    const int out_slot = resolve_out_slot(out_slots, slot, y_slots);
+    if (out_slot < 0) {
+        return;
+    }
     const uint32_t id = static_cast<uint32_t>(ids[slot]);
-    float *yslot = y + static_cast<size_t>(slot) * static_cast<size_t>(y_slot_stride);
+    float *yslot = y + static_cast<size_t>(out_slot) * static_cast<size_t>(y_slot_stride);
 
     if (id >= static_cast<uint32_t>(n_expert)) {
         if (sub == 0 && row < rows) {
@@ -445,7 +484,7 @@ expert_q6k(const unsigned char *__restrict__ w_stack,
     const unsigned char *w_row = w_stack + expert_off;
     const unsigned char *g_row = HasGate ? (gate_stack + expert_off) : nullptr;
     const unsigned char *x_base =
-        x_q8 + (x_per_slot ? static_cast<size_t>(slot) * x_row_bytes : 0u);
+        x_q8 + (x_per_slot ? static_cast<size_t>(out_slot) * x_row_bytes : 0u);
 
     const int sub8 = sub & 7;
     const int sb0 = sub >> 3;
@@ -496,7 +535,8 @@ expert_q80(const unsigned char *__restrict__ w_stack,
            const unsigned char *__restrict__ x_q8,
            float *__restrict__ y,
            int rows, int n_blocks, int n_expert, int x_per_slot,
-           size_t x_row_bytes, int y_slot_stride) {
+           size_t x_row_bytes, int y_slot_stride,
+           const int32_t *__restrict__ out_slots, int y_slots) {
     constexpr int kGroupsPerWarp = 32 / LanesPerRow;
     constexpr int kRowsPerCta = 4 * kGroupsPerWarp;
 
@@ -506,8 +546,12 @@ expert_q80(const unsigned char *__restrict__ w_stack,
     const int sub = lane & (LanesPerRow - 1);
     const int row = static_cast<int>(blockIdx.x) * kRowsPerCta + warp * kGroupsPerWarp + group;
     const int slot = static_cast<int>(blockIdx.y);
+    const int out_slot = resolve_out_slot(out_slots, slot, y_slots);
+    if (out_slot < 0) {
+        return;
+    }
     const uint32_t id = static_cast<uint32_t>(ids[slot]);
-    float *yslot = y + static_cast<size_t>(slot) * static_cast<size_t>(y_slot_stride);
+    float *yslot = y + static_cast<size_t>(out_slot) * static_cast<size_t>(y_slot_stride);
 
     if (id >= static_cast<uint32_t>(n_expert)) {
         if (sub == 0 && row < rows) {
@@ -525,7 +569,7 @@ expert_q80(const unsigned char *__restrict__ w_stack,
     const unsigned char *w_row = w_stack + expert_off;
     const unsigned char *g_row = HasGate ? (gate_stack + expert_off) : nullptr;
     const unsigned char *x_base =
-        x_q8 + (x_per_slot ? static_cast<size_t>(slot) * x_row_bytes : 0u);
+        x_q8 + (x_per_slot ? static_cast<size_t>(out_slot) * x_row_bytes : 0u);
 
     float acc = 0.0f;
     float gate_acc = 0.0f;
@@ -598,7 +642,8 @@ expert_iq4nl(const unsigned char *__restrict__ w_stack,
              const unsigned char *__restrict__ x_q8,
              float *__restrict__ y,
              int rows, int n_blocks, int n_expert, int x_per_slot,
-             size_t x_row_bytes, int y_slot_stride) {
+             size_t x_row_bytes, int y_slot_stride,
+             const int32_t *__restrict__ out_slots, int y_slots) {
     constexpr int kRowsPerCta = (Threads / 32) * 4;
     const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
@@ -606,8 +651,12 @@ expert_iq4nl(const unsigned char *__restrict__ w_stack,
     const int sub = lane & 7;
     const int row = static_cast<int>(blockIdx.x) * kRowsPerCta + warp * 4 + group;
     const int slot = static_cast<int>(blockIdx.y);
+    const int out_slot = resolve_out_slot(out_slots, slot, y_slots);
+    if (out_slot < 0) {
+        return;
+    }
     const uint32_t id = static_cast<uint32_t>(ids[slot]);
-    float *yslot = y + static_cast<size_t>(slot) * static_cast<size_t>(y_slot_stride);
+    float *yslot = y + static_cast<size_t>(out_slot) * static_cast<size_t>(y_slot_stride);
 
     if (id >= static_cast<uint32_t>(n_expert)) {
         if (sub == 0 && row < rows) {
@@ -625,7 +674,7 @@ expert_iq4nl(const unsigned char *__restrict__ w_stack,
     const unsigned char *w_row = w_stack + expert_off;
     const unsigned char *g_row = HasGate ? (gate_stack + expert_off) : nullptr;
     const unsigned char *x_base =
-        x_q8 + (x_per_slot ? static_cast<size_t>(slot) * x_row_bytes : 0u);
+        x_q8 + (x_per_slot ? static_cast<size_t>(out_slot) * x_row_bytes : 0u);
 
     float acc = 0.0f;
     float gate_acc = 0.0f;
@@ -674,7 +723,8 @@ expert_q20(const unsigned char *__restrict__ w_stack,
            const unsigned char *__restrict__ x_q8,
            float *__restrict__ y,
            int rows, int n_win, int n_expert, int x_per_slot,
-           size_t x_row_bytes, int y_slot_stride) {
+           size_t x_row_bytes, int y_slot_stride,
+           const int32_t *__restrict__ out_slots, int y_slots) {
     constexpr int kRowsPerCta = (Threads / 32) * 4;
     const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
@@ -682,8 +732,12 @@ expert_q20(const unsigned char *__restrict__ w_stack,
     const int sub = lane & 7;
     const int row = static_cast<int>(blockIdx.x) * kRowsPerCta + warp * 4 + group;
     const int slot = static_cast<int>(blockIdx.y);
+    const int out_slot = resolve_out_slot(out_slots, slot, y_slots);
+    if (out_slot < 0) {
+        return;
+    }
     const uint32_t id = static_cast<uint32_t>(ids[slot]);
-    float *yslot = y + static_cast<size_t>(slot) * static_cast<size_t>(y_slot_stride);
+    float *yslot = y + static_cast<size_t>(out_slot) * static_cast<size_t>(y_slot_stride);
 
     if (id >= static_cast<uint32_t>(n_expert)) {
         if (sub == 0 && row < rows) {
@@ -701,7 +755,7 @@ expert_q20(const unsigned char *__restrict__ w_stack,
     const unsigned char *w_row = w_stack + expert_off;
     const unsigned char *g_row = HasGate ? (gate_stack + expert_off) : nullptr;
     const unsigned char *x_base =
-        x_q8 + (x_per_slot ? static_cast<size_t>(slot) * x_row_bytes : 0u);
+        x_q8 + (x_per_slot ? static_cast<size_t>(out_slot) * x_row_bytes : 0u);
 
     float acc = 0.0f;
     float gate_acc = 0.0f;
@@ -757,15 +811,20 @@ expert_iq1s_plain(const unsigned char *__restrict__ w_stack,
                   const uint32_t *__restrict__ grid_ptr,
                   float *__restrict__ y,
                   int rows, int n_sb, int n_expert, int x_per_slot,
-                  size_t x_row_bytes, int y_slot_stride) {
+                  size_t x_row_bytes, int y_slot_stride,
+                  const int32_t *__restrict__ out_slots, int y_slots) {
     const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int group = lane >> 3;
     const int sub = lane & 7;
     const int row0 = static_cast<int>(blockIdx.x) * 16 + (warp * 4 + group) * 2;
     const int slot = static_cast<int>(blockIdx.y);
+    const int out_slot = resolve_out_slot(out_slots, slot, y_slots);
+    if (out_slot < 0) {
+        return;
+    }
     const uint32_t id = static_cast<uint32_t>(ids[slot]);
-    float *yslot = y + static_cast<size_t>(slot) * static_cast<size_t>(y_slot_stride);
+    float *yslot = y + static_cast<size_t>(out_slot) * static_cast<size_t>(y_slot_stride);
 
     if (id >= static_cast<uint32_t>(n_expert)) {
         if (sub == 0) {
@@ -789,7 +848,7 @@ expert_iq1s_plain(const unsigned char *__restrict__ w_stack,
     const unsigned char *w0 = w_stack + expert_off;
     const unsigned char *w1 = live1 ? (w0 + row_bytes) : w0;
     const unsigned char *x_base =
-        x_q8 + (x_per_slot ? static_cast<size_t>(slot) * x_row_bytes : 0u);
+        x_q8 + (x_per_slot ? static_cast<size_t>(out_slot) * x_row_bytes : 0u);
 
     float acc0 = 0.0f;
     float acc1 = 0.0f;
@@ -820,15 +879,20 @@ expert_iq1s_glu(const unsigned char *__restrict__ w_stack,
                 const unsigned char *__restrict__ x_q8,
                 const uint32_t *__restrict__ grid_ptr,
                 float *__restrict__ y,
-                int rows, int n_sb, int n_expert, int y_slot_stride) {
+                int rows, int n_sb, int n_expert, int y_slot_stride,
+                const int32_t *__restrict__ out_slots, int y_slots) {
     const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int group = lane >> 3;
     const int sub = lane & 7;
     const int row = static_cast<int>(blockIdx.x) * 16 + warp * 4 + group;
     const int slot = static_cast<int>(blockIdx.y);
+    const int out_slot = resolve_out_slot(out_slots, slot, y_slots);
+    if (out_slot < 0) {
+        return;
+    }
     const uint32_t id = static_cast<uint32_t>(ids[slot]);
-    float *yslot = y + static_cast<size_t>(slot) * static_cast<size_t>(y_slot_stride);
+    float *yslot = y + static_cast<size_t>(out_slot) * static_cast<size_t>(y_slot_stride);
 
     if (id >= static_cast<uint32_t>(n_expert)) {
         if (sub == 0 && row < rows) {
@@ -908,7 +972,8 @@ expert_iq2xxs(const unsigned char *__restrict__ w_stack,
               const uint2 *__restrict__ grid_ptr,
               float *__restrict__ y,
               int rows, int n_sb, int n_expert, int x_per_slot,
-              size_t x_row_bytes, int y_slot_stride) {
+              size_t x_row_bytes, int y_slot_stride,
+              const int32_t *__restrict__ out_slots, int y_slots) {
     constexpr int kRowsPerCta = (Threads / 32) * 4;
     const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
@@ -916,8 +981,12 @@ expert_iq2xxs(const unsigned char *__restrict__ w_stack,
     const int sub = lane & 7;
     const int row = static_cast<int>(blockIdx.x) * kRowsPerCta + warp * 4 + group;
     const int slot = static_cast<int>(blockIdx.y);
+    const int out_slot = resolve_out_slot(out_slots, slot, y_slots);
+    if (out_slot < 0) {
+        return;
+    }
     const uint32_t id = static_cast<uint32_t>(ids[slot]);
-    float *yslot = y + static_cast<size_t>(slot) * static_cast<size_t>(y_slot_stride);
+    float *yslot = y + static_cast<size_t>(out_slot) * static_cast<size_t>(y_slot_stride);
 
     if (id >= static_cast<uint32_t>(n_expert)) {
         if (sub == 0 && row < rows) {
@@ -935,7 +1004,7 @@ expert_iq2xxs(const unsigned char *__restrict__ w_stack,
     const unsigned char *w_row = w_stack + expert_off;
     const unsigned char *g_row = HasGate ? (gate_stack + expert_off) : nullptr;
     const unsigned char *x_base =
-        x_q8 + (x_per_slot ? static_cast<size_t>(slot) * x_row_bytes : 0u);
+        x_q8 + (x_per_slot ? static_cast<size_t>(out_slot) * x_row_bytes : 0u);
 
     float acc = 0.0f;
     float gate_acc = 0.0f;
@@ -1002,15 +1071,20 @@ expert_iq2xs_plain(const unsigned char *__restrict__ w_stack,
                    const uint2 *__restrict__ grid_ptr,
                    float *__restrict__ y,
                    int rows, int n_sb, int n_expert, int x_per_slot,
-                   size_t x_row_bytes, int y_slot_stride) {
+                   size_t x_row_bytes, int y_slot_stride,
+                   const int32_t *__restrict__ out_slots, int y_slots) {
     const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int group = lane >> 3;
     const int sub = lane & 7;
     const int row0 = static_cast<int>(blockIdx.x) * 16 + (warp * 4 + group) * 2;
     const int slot = static_cast<int>(blockIdx.y);
+    const int out_slot = resolve_out_slot(out_slots, slot, y_slots);
+    if (out_slot < 0) {
+        return;
+    }
     const uint32_t id = static_cast<uint32_t>(ids[slot]);
-    float *yslot = y + static_cast<size_t>(slot) * static_cast<size_t>(y_slot_stride);
+    float *yslot = y + static_cast<size_t>(out_slot) * static_cast<size_t>(y_slot_stride);
 
     if (id >= static_cast<uint32_t>(n_expert)) {
         if (sub == 0) {
@@ -1034,7 +1108,7 @@ expert_iq2xs_plain(const unsigned char *__restrict__ w_stack,
     const unsigned char *w0 = w_stack + expert_off;
     const unsigned char *w1 = live1 ? (w0 + row_bytes) : w0;
     const unsigned char *x_base =
-        x_q8 + (x_per_slot ? static_cast<size_t>(slot) * x_row_bytes : 0u);
+        x_q8 + (x_per_slot ? static_cast<size_t>(out_slot) * x_row_bytes : 0u);
 
     float acc0 = 0.0f;
     float acc1 = 0.0f;
@@ -1063,15 +1137,20 @@ expert_iq2xs_glu(const unsigned char *__restrict__ w_stack,
                  const unsigned char *__restrict__ x_q8,
                  const uint2 *__restrict__ grid_ptr,
                  float *__restrict__ y,
-                 int rows, int n_sb, int n_expert, int y_slot_stride) {
+                 int rows, int n_sb, int n_expert, int y_slot_stride,
+                 const int32_t *__restrict__ out_slots, int y_slots) {
     const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int group = lane >> 3;
     const int sub = lane & 7;
     const int row = static_cast<int>(blockIdx.x) * 16 + warp * 4 + group;
     const int slot = static_cast<int>(blockIdx.y);
+    const int out_slot = resolve_out_slot(out_slots, slot, y_slots);
+    if (out_slot < 0) {
+        return;
+    }
     const uint32_t id = static_cast<uint32_t>(ids[slot]);
-    float *yslot = y + static_cast<size_t>(slot) * static_cast<size_t>(y_slot_stride);
+    float *yslot = y + static_cast<size_t>(out_slot) * static_cast<size_t>(y_slot_stride);
 
     if (id >= static_cast<uint32_t>(n_expert)) {
         if (sub == 0 && row < rows) {
@@ -1152,15 +1231,20 @@ expert_iq2s_plain(const unsigned char *__restrict__ w_stack,
                   const uint2 *__restrict__ grid_ptr,
                   float *__restrict__ y,
                   int rows, int n_sb, int n_expert, int x_per_slot,
-                  size_t x_row_bytes, int y_slot_stride) {
+                  size_t x_row_bytes, int y_slot_stride,
+                  const int32_t *__restrict__ out_slots, int y_slots) {
     const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int group = lane >> 3;
     const int sub = lane & 7;
     const int row0 = static_cast<int>(blockIdx.x) * 16 + (warp * 4 + group) * 2;
     const int slot = static_cast<int>(blockIdx.y);
+    const int out_slot = resolve_out_slot(out_slots, slot, y_slots);
+    if (out_slot < 0) {
+        return;
+    }
     const uint32_t id = static_cast<uint32_t>(ids[slot]);
-    float *yslot = y + static_cast<size_t>(slot) * static_cast<size_t>(y_slot_stride);
+    float *yslot = y + static_cast<size_t>(out_slot) * static_cast<size_t>(y_slot_stride);
 
     if (id >= static_cast<uint32_t>(n_expert)) {
         if (sub == 0) {
@@ -1184,7 +1268,7 @@ expert_iq2s_plain(const unsigned char *__restrict__ w_stack,
     const unsigned char *w0 = w_stack + expert_off;
     const unsigned char *w1 = live1 ? (w0 + row_bytes) : w0;
     const unsigned char *x_base =
-        x_q8 + (x_per_slot ? static_cast<size_t>(slot) * x_row_bytes : 0u);
+        x_q8 + (x_per_slot ? static_cast<size_t>(out_slot) * x_row_bytes : 0u);
 
     float acc0 = 0.0f;
     float acc1 = 0.0f;
@@ -1213,15 +1297,20 @@ expert_iq2s_glu(const unsigned char *__restrict__ w_stack,
                 const unsigned char *__restrict__ x_q8,
                 const uint2 *__restrict__ grid_ptr,
                 float *__restrict__ y,
-                int rows, int n_sb, int n_expert, int y_slot_stride) {
+                int rows, int n_sb, int n_expert, int y_slot_stride,
+                const int32_t *__restrict__ out_slots, int y_slots) {
     const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int group = lane >> 3;
     const int sub = lane & 7;
     const int row = static_cast<int>(blockIdx.x) * 16 + warp * 4 + group;
     const int slot = static_cast<int>(blockIdx.y);
+    const int out_slot = resolve_out_slot(out_slots, slot, y_slots);
+    if (out_slot < 0) {
+        return;
+    }
     const uint32_t id = static_cast<uint32_t>(ids[slot]);
-    float *yslot = y + static_cast<size_t>(slot) * static_cast<size_t>(y_slot_stride);
+    float *yslot = y + static_cast<size_t>(out_slot) * static_cast<size_t>(y_slot_stride);
 
     if (id >= static_cast<uint32_t>(n_expert)) {
         if (sub == 0 && row < rows) {
@@ -1264,6 +1353,7 @@ template <bool HasGate>
 void launch_standard(int type, const unsigned char *w, const unsigned char *g,
                      const int32_t *ids, const unsigned char *x, int x_per_slot,
                      size_t x_row_bytes, float *y, int y_slot_stride,
+                     const int32_t *out_slots, int y_slots,
                      int rows, int k, int n_expert, int n_used, cudaStream_t st) {
     const int64_t total_rows = static_cast<int64_t>(rows) * static_cast<int64_t>(n_used);
     auto grid_for = [&](int lanes) {
@@ -1282,28 +1372,34 @@ void launch_standard(int type, const unsigned char *w, const unsigned char *g,
             const dim3 grid = grid_for(32);
             if (a16) {
                 expert_q4k<HasGate, true, 32><<<grid, 128, 0, st>>>(
-                    w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride);
+                    w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
+                    out_slots, y_slots);
             } else {
                 expert_q4k<HasGate, false, 32><<<grid, 128, 0, st>>>(
-                    w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride);
+                    w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
+                    out_slots, y_slots);
             }
         } else if (wide16) {
             const dim3 grid = grid_for(16);
             if (a16) {
                 expert_q4k<HasGate, true, 16><<<grid, 128, 0, st>>>(
-                    w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride);
+                    w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
+                    out_slots, y_slots);
             } else {
                 expert_q4k<HasGate, false, 16><<<grid, 128, 0, st>>>(
-                    w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride);
+                    w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
+                    out_slots, y_slots);
             }
         } else {
             const dim3 grid = grid_for(8);
             if (a16) {
                 expert_q4k<HasGate, true, 8><<<grid, 128, 0, st>>>(
-                    w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride);
+                    w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
+                    out_slots, y_slots);
             } else {
                 expert_q4k<HasGate, false, 8><<<grid, 128, 0, st>>>(
-                    w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride);
+                    w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
+                    out_slots, y_slots);
             }
         }
         break;
@@ -1312,13 +1408,16 @@ void launch_standard(int type, const unsigned char *w, const unsigned char *g,
         const int n_blk = k / 32;
         if (total_rows <= 4096 && n_blk >= 64 && ((n_blk & 31) == 0)) {
             expert_q50<HasGate, 32><<<grid_for(32), 128, 0, st>>>(
-                w, g, ids, x, y, rows, n_blk, n_expert, x_per_slot, x_row_bytes, y_slot_stride);
+                w, g, ids, x, y, rows, n_blk, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
+                out_slots, y_slots);
         } else if (total_rows <= 8192 && n_blk >= 32 && ((n_blk & 15) == 0)) {
             expert_q50<HasGate, 16><<<grid_for(16), 128, 0, st>>>(
-                w, g, ids, x, y, rows, n_blk, n_expert, x_per_slot, x_row_bytes, y_slot_stride);
+                w, g, ids, x, y, rows, n_blk, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
+                out_slots, y_slots);
         } else {
             expert_q50<HasGate, 8><<<grid_for(8), 128, 0, st>>>(
-                w, g, ids, x, y, rows, n_blk, n_expert, x_per_slot, x_row_bytes, y_slot_stride);
+                w, g, ids, x, y, rows, n_blk, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
+                out_slots, y_slots);
         }
         break;
     }
@@ -1326,13 +1425,16 @@ void launch_standard(int type, const unsigned char *w, const unsigned char *g,
         const int n_sb = k / 256;
         if (total_rows <= 4096 && n_sb >= 8 && ((n_sb & 3) == 0)) {
             expert_q6k<HasGate, 32><<<grid_for(32), 128, 0, st>>>(
-                w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride);
+                w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
+                out_slots, y_slots);
         } else if (n_sb >= 2 && ((n_sb & 1) == 0)) {
             expert_q6k<HasGate, 16><<<grid_for(16), 128, 0, st>>>(
-                w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride);
+                w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
+                out_slots, y_slots);
         } else {
             expert_q6k<HasGate, 8><<<grid_for(8), 128, 0, st>>>(
-                w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride);
+                w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
+                out_slots, y_slots);
         }
         break;
     }
@@ -1340,10 +1442,12 @@ void launch_standard(int type, const unsigned char *w, const unsigned char *g,
         const int n_blk = k / 32;
         if (total_rows <= 4096 && n_blk >= 64 && ((n_blk & 31) == 0)) {
             expert_q80<HasGate, 32><<<grid_for(32), 128, 0, st>>>(
-                w, g, ids, x, y, rows, n_blk, n_expert, x_per_slot, x_row_bytes, y_slot_stride);
+                w, g, ids, x, y, rows, n_blk, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
+                out_slots, y_slots);
         } else {
             expert_q80<HasGate, 8><<<grid_for(8), 128, 0, st>>>(
-                w, g, ids, x, y, rows, n_blk, n_expert, x_per_slot, x_row_bytes, y_slot_stride);
+                w, g, ids, x, y, rows, n_blk, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
+                out_slots, y_slots);
         }
         break;
     }
@@ -1355,6 +1459,7 @@ void launch_standard(int type, const unsigned char *w, const unsigned char *g,
 void launch_codebook(int type, const unsigned char *w, const unsigned char *g,
                      const int32_t *ids, const unsigned char *x, const void *table,
                      int x_per_slot, size_t x_row_bytes, float *y, int y_slot_stride,
+                     const int32_t *out_slots, int y_slots,
                      int rows, int k, int n_expert, int n_used, cudaStream_t st) {
     const dim3 grid8(1u + static_cast<unsigned>(rows - 1) / 8u, static_cast<unsigned>(n_used));
     const dim3 grid16(1u + static_cast<unsigned>(rows - 1) / 16u, static_cast<unsigned>(n_used));
@@ -1364,32 +1469,35 @@ void launch_codebook(int type, const unsigned char *w, const unsigned char *g,
     case kTypeIq4Nl:
         if (has_gate) {
             expert_iq4nl<true, 128, 8><<<grid16, 128, 0, st>>>(
-                w, g, ids, x, y, rows, k / 32, n_expert, x_per_slot, x_row_bytes, y_slot_stride);
+                w, g, ids, x, y, rows, k / 32, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
+                out_slots, y_slots);
         } else {
             expert_iq4nl<false, 64, 16><<<grid8, 64, 0, st>>>(
                 w, nullptr, ids, x, y, rows, k / 32, n_expert, x_per_slot, x_row_bytes,
-                y_slot_stride);
+                y_slot_stride, out_slots, y_slots);
         }
         break;
     case kTypeQ20:
         if (has_gate) {
             expert_q20<true, 128, 8><<<grid16, 128, 0, st>>>(
-                w, g, ids, x, y, rows, k / 32, n_expert, x_per_slot, x_row_bytes, y_slot_stride);
+                w, g, ids, x, y, rows, k / 32, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
+                out_slots, y_slots);
         } else {
             expert_q20<false, 64, 16><<<grid8, 64, 0, st>>>(
                 w, nullptr, ids, x, y, rows, k / 32, n_expert, x_per_slot, x_row_bytes,
-                y_slot_stride);
+                y_slot_stride, out_slots, y_slots);
         }
         break;
     case kTypeIq1S: {
         const auto *grid_ptr = static_cast<const uint32_t *>(table);
         if (has_gate) {
             expert_iq1s_glu<<<grid16, 128, 0, st>>>(
-                w, g, ids, x, grid_ptr, y, rows, k / 256, n_expert, y_slot_stride);
+                w, g, ids, x, grid_ptr, y, rows, k / 256, n_expert, y_slot_stride, out_slots,
+                y_slots);
         } else {
             expert_iq1s_plain<<<grid16, 64, 0, st>>>(
                 w, ids, x, grid_ptr, y, rows, k / 256, n_expert, x_per_slot, x_row_bytes,
-                y_slot_stride);
+                y_slot_stride, out_slots, y_slots);
         }
         break;
     }
@@ -1398,11 +1506,11 @@ void launch_codebook(int type, const unsigned char *w, const unsigned char *g,
         if (has_gate) {
             expert_iq2xxs<true, 128, 8><<<grid16, 128, 0, st>>>(
                 w, g, ids, x, grid_ptr, y, rows, k / 256, n_expert, x_per_slot, x_row_bytes,
-                y_slot_stride);
+                y_slot_stride, out_slots, y_slots);
         } else {
             expert_iq2xxs<false, 64, 16><<<grid8, 64, 0, st>>>(
                 w, nullptr, ids, x, grid_ptr, y, rows, k / 256, n_expert, x_per_slot, x_row_bytes,
-                y_slot_stride);
+                y_slot_stride, out_slots, y_slots);
         }
         break;
     }
@@ -1410,11 +1518,12 @@ void launch_codebook(int type, const unsigned char *w, const unsigned char *g,
         const auto *grid_ptr = static_cast<const uint2 *>(table);
         if (has_gate) {
             expert_iq2xs_glu<<<grid16, 128, 0, st>>>(
-                w, g, ids, x, grid_ptr, y, rows, k / 256, n_expert, y_slot_stride);
+                w, g, ids, x, grid_ptr, y, rows, k / 256, n_expert, y_slot_stride, out_slots,
+                y_slots);
         } else {
             expert_iq2xs_plain<<<grid16, 64, 0, st>>>(
                 w, ids, x, grid_ptr, y, rows, k / 256, n_expert, x_per_slot, x_row_bytes,
-                y_slot_stride);
+                y_slot_stride, out_slots, y_slots);
         }
         break;
     }
@@ -1422,11 +1531,12 @@ void launch_codebook(int type, const unsigned char *w, const unsigned char *g,
         const auto *grid_ptr = static_cast<const uint2 *>(table);
         if (has_gate) {
             expert_iq2s_glu<<<grid16, 128, 0, st>>>(
-                w, g, ids, x, grid_ptr, y, rows, k / 256, n_expert, y_slot_stride);
+                w, g, ids, x, grid_ptr, y, rows, k / 256, n_expert, y_slot_stride, out_slots,
+                y_slots);
         } else {
             expert_iq2s_plain<<<grid16, 64, 0, st>>>(
                 w, ids, x, grid_ptr, y, rows, k / 256, n_expert, x_per_slot, x_row_bytes,
-                y_slot_stride);
+                y_slot_stride, out_slots, y_slots);
         }
         break;
     }
@@ -1460,6 +1570,10 @@ extern "C" int inference_cuda_matvec_expert_q_launch(
             !aligned(args->y, 4u)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
+        size_t y_total = 0u;
+        if (!resolve_y_slots(args->out_slots, args->y_slots, n_used, &y_total)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
         if (layout.table_bytes == 0u) {
             if (args->table != NULL || table_bytes != 0u) {
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
@@ -1487,8 +1601,8 @@ extern "C" int inference_cuda_matvec_expert_q_launch(
                          &row_bytes) ||
             mul_overflow(static_cast<size_t>(n_expert), static_cast<size_t>(rows), &total_rows) ||
             mul_overflow(total_rows, row_bytes, &w_bytes) ||
-            mul_overflow(x_row_bytes, static_cast<size_t>(per_slot ? n_used : 1), &x_bytes) ||
-            mul_overflow(static_cast<size_t>(n_used - 1), static_cast<size_t>(y_slot_stride),
+            mul_overflow(x_row_bytes, static_cast<size_t>(per_slot ? y_total : 1u), &x_bytes) ||
+            mul_overflow(static_cast<size_t>(y_total - 1u), static_cast<size_t>(y_slot_stride),
                          &y_stride_span) ||
             y_stride_span > SIZE_MAX - static_cast<size_t>(rows) ||
             ((y_elems = y_stride_span + static_cast<size_t>(rows)), false) ||
@@ -1500,7 +1614,10 @@ extern "C" int inference_cuda_matvec_expert_q_launch(
             !range_ok(args->x_q8, x_bytes) || !range_ok(args->y, y_bytes) ||
             !apart(args->y, y_bytes, args->w_stack, w_bytes) ||
             !apart(args->y, y_bytes, args->ids, ids_bytes) ||
-            !apart(args->y, y_bytes, args->x_q8, x_bytes)) {
+            !apart(args->y, y_bytes, args->x_q8, x_bytes) ||
+            (args->out_slots != NULL &&
+             (!range_ok(args->out_slots, ids_bytes) ||
+              !apart(args->y, y_bytes, args->out_slots, ids_bytes)))) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         if (args->glu_gate != NULL) {
@@ -1521,20 +1638,24 @@ extern "C" int inference_cuda_matvec_expert_q_launch(
         const auto *g = static_cast<const unsigned char *>(args->glu_gate);
         const auto *ids = static_cast<const int32_t *>(args->ids);
         const auto *x = static_cast<const unsigned char *>(args->x_q8);
+        const auto *out_slots = static_cast<const int32_t *>(args->out_slots);
+        const int y_slots = static_cast<int>(y_total);
         const auto st = static_cast<cudaStream_t>(stream);
 
         if (args->type == kTypeQ4K || args->type == kTypeQ50 || args->type == kTypeQ6K ||
             args->type == kTypeQ80) {
             if (g != nullptr) {
                 launch_standard<true>(args->type, w, g, ids, x, per_slot, x_row_bytes, args->y,
-                                      y_slot_stride, rows, k, n_expert, n_used, st);
+                                      y_slot_stride, out_slots, y_slots, rows, k, n_expert, n_used,
+                                      st);
             } else {
                 launch_standard<false>(args->type, w, nullptr, ids, x, per_slot, x_row_bytes,
-                                       args->y, y_slot_stride, rows, k, n_expert, n_used, st);
+                                       args->y, y_slot_stride, out_slots, y_slots, rows, k,
+                                       n_expert, n_used, st);
             }
         } else {
             launch_codebook(args->type, w, g, ids, x, args->table, per_slot, x_row_bytes, args->y,
-                            y_slot_stride, rows, k, n_expert, n_used, st);
+                            y_slot_stride, out_slots, y_slots, rows, k, n_expert, n_used, st);
         }
 
         Failure failure;
