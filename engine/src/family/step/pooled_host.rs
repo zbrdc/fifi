@@ -1149,6 +1149,22 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         self.stepper.device().has_evicted_experts()
     }
 
+    fn expert_residency_ledger_input(
+        &self,
+    ) -> Option<crate::family::mem::resource_ledger::ExpertResidencyLedgerInput> {
+        #[cfg(feature = "native-cuda")]
+        {
+            self.stepper
+                .device()
+                .compacted_expert_store()
+                .map(|store| store.residency_ledger_input(false))
+        }
+        #[cfg(not(feature = "native-cuda"))]
+        {
+            None
+        }
+    }
+
     fn moe_evict_staging_bytes(&self) -> u64 {
         self.stepper.device().moe_evict_staging_bytes()
     }

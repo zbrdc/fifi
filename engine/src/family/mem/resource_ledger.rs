@@ -5103,89 +5103,79 @@ impl ResourceLedger {
         let slot_dom = self.slot_domain(input.domain);
         self.with_cross_process_book_lock(|cp, book| {
             let _pub = self.publish_guard(book);
-            let fixed = match input.summary {
-                PooledKvBackingSummary::LinearPerPart {
-                    fixed_bytes_per_part,
-                    bytes_per_cell,
-                } => {
-                    if bytes_per_cell == 0 {
-                        self.set_category_for_owner_locked(
-                            book,
-                            owner,
-                            slot_dom,
-                            ResourceCategory::GlobalKv,
-                            ResourceMetrics::default(),
-                        );
+            self.write_pooled_kv_locked(book, owner, slot_dom, input, None);
+            self.publish_cross_process_best_effort(cp, book);
+        });
+    }
+
+    /// Publishes expert `ExpertWeights`/`StagingBuffers` and pooled KV `GlobalKv`/`RecurrentState`
+    /// in ONE ledger transaction under the shared progressive arbitrator. The KV summary remains
+    /// authoritative for physical backing, liveness and shared-block metrics; the arbitrator
+    /// contributes only the logical KV ceiling and the model's total logical expert bytes.
+    pub(crate) fn record_coordinated_expert_kv(&self, input: CoordinatedExpertKvLedgerInput<'_>) {
+        let slot_dom = self.slot_domain(input.pooled_kv.domain);
+        let budget = CoordinatedPooledKvBudget {
+            logical_kv_bytes: input.config.kv_bytes_for(input.config.logical_max_tokens),
+        };
+        self.with_cross_process_book_lock(|cp, book| {
+            let _pub = self.publish_guard(book);
+            self.write_pooled_kv_locked(book, input.owner, slot_dom, input.pooled_kv, Some(budget));
+            if let Some(mut expert) = input.expert {
+                expert.logical_expert_bytes = max_u64(
+                    expert.logical_expert_bytes,
+                    input.arbitrator.total_expert_logical_bytes(),
+                );
+                self.write_expert_residency_locked(book, expert);
+            }
+            self.publish_cross_process_best_effort(cp, book);
+        });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn write_pooled_kv_locked(
+        &self,
+        book: &mut ReservationBook,
+        owner: Option<ResourceOwnerId>,
+        slot_dom: PhysicalMemoryDomain,
+        input: PooledKvLedgerInput<'_>,
+        coordinator: Option<CoordinatedPooledKvBudget>,
+    ) -> u64 {
+        let d = slot_dom.index();
+        let c = ResourceCategory::GlobalKv.index();
+        let prev = match owner {
+            Some(owner_id) => book.owner_overlays.get(&owner_id).map(|m| m[d][c]),
+            None => Some(book.snapshot_overlays[d][c]),
+        }
+        .unwrap_or(ResourceMetrics::ZERO);
+        let budget_logical = coordinator.map_or(0, |b| b.logical_kv_bytes);
+        let fixed = match input.summary {
+            PooledKvBackingSummary::LinearPerPart {
+                fixed_bytes_per_part,
+                bytes_per_cell,
+            } => {
+                if bytes_per_cell == 0 {
+                    self.set_category_for_owner_locked(
+                        book,
+                        owner,
+                        slot_dom,
+                        ResourceCategory::GlobalKv,
+                        ResourceMetrics::default(),
+                    );
+                } else {
+                    let backed = input.backed_linear_kv_bytes;
+                    let logical = input.logical_kv_bytes.max(backed).max(budget_logical);
+                    let occupied = input
+                        .active_occupied_tokens
+                        .saturating_mul(bytes_per_cell)
+                        .min(backed);
+                    let reclaimable = input.warm_idle_kv_bytes.min(backed);
+                    let credits =
+                        (input.pending_credit_cells as u64).saturating_mul(bytes_per_cell);
+                    let transient_peak_bytes = if coordinator.is_some() {
+                        input.transient_resize_bytes.max(prev.transient_peak_bytes)
                     } else {
-                        let backed = input.backed_linear_kv_bytes;
-                        let logical = input.logical_kv_bytes.max(backed);
-                        let occupied = input
-                            .active_occupied_tokens
-                            .saturating_mul(bytes_per_cell)
-                            .min(backed);
-                        let reclaimable = input.warm_idle_kv_bytes.min(backed);
-                        let credits =
-                            (input.pending_credit_cells as u64).saturating_mul(bytes_per_cell);
-                        self.set_category_for_owner_locked(
-                            book,
-                            owner,
-                            slot_dom,
-                            ResourceCategory::GlobalKv,
-                            ResourceMetrics {
-                                logical_bytes: logical,
-                                backed_bytes: backed,
-                                occupied_bytes: occupied,
-                                live_bytes: occupied,
-                                peak_live_bytes: occupied,
-                                outstanding_credits: credits,
-                                reclaimable_bytes: reclaimable,
-                                transient_peak_bytes: input.transient_resize_bytes,
-                                ..ResourceMetrics::default()
-                            },
-                        );
-                    }
-                    fixed_bytes_per_part
-                }
-                PooledKvBackingSummary::PagedCowPool {
-                    fixed_bytes_per_part,
-                    bytes_per_block,
-                    block_tokens,
-                    slab_backed_bytes,
-                    usable_blocks,
-                    in_use_blocks,
-                    shared_blocks,
-                    logical_ref_blocks,
-                    evictable_blocks,
-                    pending_unpin_blocks: _,
-                    reserved_private_blocks: _,
-                    transient_cow_blocks: _,
-                    active_owner_blocks: _,
-                    dormant_owner_blocks: _,
-                    owner_live_blocks,
-                    cache_only_blocks: _,
-                } => {
-                    let bpb = bytes_per_block;
-                    let bt = block_tokens.max(1) as u64;
-                    let logical_from_ceil = (input.logical_ceiling_cells as u64)
-                        .div_ceil(bt)
-                        .saturating_mul(bpb);
-                    let logical_from_refs = (logical_ref_blocks as u64).saturating_mul(bpb);
-                    let backed = slab_backed_bytes;
-                    let logical = logical_from_ceil.max(logical_from_refs).max(backed);
-                    let occupied = (in_use_blocks as u64).saturating_mul(bpb).min(backed);
-                    let shared = (shared_blocks as u64).saturating_mul(bpb).min(occupied);
-                    let reclaimable = (evictable_blocks as u64).saturating_mul(bpb).min(occupied);
-                    // Prefer the verified owner-pin liveness figure; while owner pins are
-                    // unverified, fall back to only the cache-exclusive exclusion.
-                    let live = owner_live_blocks
-                        .map(|blocks| (blocks as u64).saturating_mul(bpb).min(occupied))
-                        .unwrap_or_else(|| occupied.saturating_sub(reclaimable));
-                    let free_in_slab = usable_blocks
-                        .saturating_sub(in_use_blocks)
-                        .saturating_add(evictable_blocks);
-                    let pending_blocks = input.pending_credit_cells.div_ceil(block_tokens.max(1));
-                    let unbacked_credits =
-                        (pending_blocks.saturating_sub(free_in_slab) as u64).saturating_mul(bpb);
+                        input.transient_resize_bytes
+                    };
                     self.set_category_for_owner_locked(
                         book,
                         owner,
@@ -5195,44 +5185,117 @@ impl ResourceLedger {
                             logical_bytes: logical,
                             backed_bytes: backed,
                             occupied_bytes: occupied,
-                            live_bytes: live,
+                            live_bytes: occupied,
                             peak_live_bytes: occupied,
-                            outstanding_credits: unbacked_credits,
-                            shared_bytes: shared,
+                            outstanding_credits: credits,
                             reclaimable_bytes: reclaimable,
+                            transient_peak_bytes,
+                            shared_bytes: if coordinator.is_some() {
+                                prev.shared_bytes
+                            } else {
+                                0
+                            },
                             ..ResourceMetrics::default()
                         },
                     );
-                    fixed_bytes_per_part
                 }
-            };
-            if fixed > 0 {
-                let backed_rec = (input.total_parts as u64).saturating_mul(fixed);
-                let reclaim_rec = (input.reclaimable_parts as u64)
-                    .saturating_mul(fixed)
-                    .min(backed_rec);
-                let live_rec = backed_rec.saturating_sub(reclaim_rec);
-                let logical_rec = (input.logical_parts_ceiling.max(input.total_parts) as u64)
-                    .saturating_mul(fixed)
-                    .max(backed_rec);
+                fixed_bytes_per_part
+            }
+            PooledKvBackingSummary::PagedCowPool {
+                fixed_bytes_per_part,
+                bytes_per_block,
+                block_tokens,
+                slab_backed_bytes,
+                usable_blocks,
+                in_use_blocks,
+                shared_blocks,
+                logical_ref_blocks,
+                evictable_blocks,
+                pending_unpin_blocks: _,
+                reserved_private_blocks: _,
+                transient_cow_blocks: _,
+                active_owner_blocks: _,
+                dormant_owner_blocks: _,
+                owner_live_blocks,
+                cache_only_blocks: _,
+            } => {
+                let bpb = bytes_per_block;
+                let bt = block_tokens.max(1) as u64;
+                let logical_from_ceil = (input.logical_ceiling_cells as u64)
+                    .div_ceil(bt)
+                    .saturating_mul(bpb);
+                let logical_from_refs = (logical_ref_blocks as u64).saturating_mul(bpb);
+                let backed = slab_backed_bytes;
+                let logical = logical_from_ceil
+                    .max(logical_from_refs)
+                    .max(backed)
+                    .max(budget_logical);
+                let occupied = (in_use_blocks as u64).saturating_mul(bpb).min(backed);
+                let shared = (shared_blocks as u64).saturating_mul(bpb).min(occupied);
+                let reclaimable = (evictable_blocks as u64).saturating_mul(bpb).min(occupied);
+                // Prefer the verified owner-pin liveness figure; while owner pins are
+                // unverified, fall back to only the cache-exclusive exclusion.
+                let live = owner_live_blocks
+                    .map(|blocks| (blocks as u64).saturating_mul(bpb).min(occupied))
+                    .unwrap_or_else(|| occupied.saturating_sub(reclaimable));
+                let free_in_slab = usable_blocks
+                    .saturating_sub(in_use_blocks)
+                    .saturating_add(evictable_blocks);
+                let pending_blocks = input.pending_credit_cells.div_ceil(block_tokens.max(1));
+                let unbacked_credits =
+                    (pending_blocks.saturating_sub(free_in_slab) as u64).saturating_mul(bpb);
+                let transient_peak_bytes = if coordinator.is_some() {
+                    prev.transient_peak_bytes
+                } else {
+                    0
+                };
                 self.set_category_for_owner_locked(
                     book,
                     owner,
                     slot_dom,
-                    ResourceCategory::RecurrentState,
+                    ResourceCategory::GlobalKv,
                     ResourceMetrics {
-                        logical_bytes: logical_rec,
-                        backed_bytes: backed_rec,
-                        occupied_bytes: live_rec,
-                        live_bytes: live_rec,
-                        peak_live_bytes: live_rec,
-                        reclaimable_bytes: reclaim_rec,
+                        logical_bytes: logical,
+                        backed_bytes: backed,
+                        occupied_bytes: occupied,
+                        live_bytes: live,
+                        peak_live_bytes: occupied,
+                        outstanding_credits: unbacked_credits,
+                        shared_bytes: shared,
+                        reclaimable_bytes: reclaimable,
+                        transient_peak_bytes,
                         ..ResourceMetrics::default()
                     },
                 );
+                fixed_bytes_per_part
             }
-            self.publish_cross_process_best_effort(cp, book);
-        });
+        };
+        if fixed > 0 {
+            let backed_rec = (input.total_parts as u64).saturating_mul(fixed);
+            let reclaim_rec = (input.reclaimable_parts as u64)
+                .saturating_mul(fixed)
+                .min(backed_rec);
+            let live_rec = backed_rec.saturating_sub(reclaim_rec);
+            let logical_rec = (input.logical_parts_ceiling.max(input.total_parts) as u64)
+                .saturating_mul(fixed)
+                .max(backed_rec);
+            self.set_category_for_owner_locked(
+                book,
+                owner,
+                slot_dom,
+                ResourceCategory::RecurrentState,
+                ResourceMetrics {
+                    logical_bytes: logical_rec,
+                    backed_bytes: backed_rec,
+                    occupied_bytes: live_rec,
+                    live_bytes: live_rec,
+                    peak_live_bytes: live_rec,
+                    reclaimable_bytes: reclaim_rec,
+                    ..ResourceMetrics::default()
+                },
+            );
+        }
+        fixed
     }
 
     /// Publishes non-physical-slab occupancy, CoW sharing, sidecar/padding, reclaimability, and
@@ -6355,6 +6418,18 @@ impl ResourceLedger {
     /// bytes are conserved. Explicitly pinned CUDA host buffers (`host_pinned_*`) are recorded in
     /// `pinned_bytes` independently of OS page-cache mapped weights.
     pub(crate) fn record_expert_residency(&self, input: ExpertResidencyLedgerInput) {
+        self.with_cross_process_book_lock(|cp, book| {
+            let _pub = self.publish_guard(book);
+            self.write_expert_residency_locked(book, input);
+            self.publish_cross_process_best_effort(cp, book);
+        });
+    }
+
+    fn write_expert_residency_locked(
+        &self,
+        book: &mut ReservationBook,
+        input: ExpertResidencyLedgerInput,
+    ) {
         let dev = self.canonical_device_domain();
         let host = self.canonical_host_domain();
         let occ = input.occupancy;
@@ -6371,122 +6446,117 @@ impl ResourceLedger {
         let dev_transient = occ
             .temporary_peak_bytes
             .saturating_add(input.transient_migration_bytes);
-
-        self.with_cross_process_book_lock(|cp, book| {
-            let write_cat = |book: &mut ReservationBook,
-                             domain: PhysicalMemoryDomain,
-                             cat: ResourceCategory,
-                             mut m: ResourceMetrics| {
-                let prev_peak = book.snapshot_overlays[domain.index()][cat.index()].peak_live_bytes;
-                m.peak_live_bytes = prev_peak.max(m.peak_live_bytes).max(m.live_bytes);
-                if input.adopt_preallocated {
-                    self.set_adopted_category_locked(book, domain, cat, m);
-                } else {
-                    self.set_category_locked(book, domain, cat, m);
-                }
-            };
-            let _pub = self.publish_guard(book);
-            if host == dev {
-                // Single shared physical pool (`UnifiedMemory`): sum distinct physical allocations
-                // once without mirroring across discrete device + host slots.
-                let total_backed = dev_backed.saturating_add(input.host_pinned_expert_bytes);
-                let total_occupied = occ
-                    .resident_bytes
-                    .saturating_add(input.host_pinned_expert_bytes);
-                let total_live = dev_live.saturating_add(input.host_pinned_expert_bytes);
-                write_cat(
-                    book,
-                    dev,
-                    ResourceCategory::ExpertWeights,
-                    ResourceMetrics {
-                        logical_bytes: input.logical_expert_bytes.max(total_backed),
-                        backed_bytes: total_backed,
-                        occupied_bytes: total_occupied,
-                        live_bytes: total_live,
-                        peak_live_bytes: total_live,
-                        reclaimable_bytes: occ.reclaimable_bytes,
-                        transient_peak_bytes: dev_transient,
-                        pinned_bytes: input.host_pinned_expert_bytes,
-                        quarantined_bytes: occ.poisoned_bytes,
-                        ..ResourceMetrics::default()
-                    },
-                );
-                let total_staging = dev_staging.saturating_add(input.host_pinned_staging_bytes);
-                write_cat(
-                    book,
-                    dev,
-                    ResourceCategory::StagingBuffers,
-                    ResourceMetrics {
-                        logical_bytes: total_staging,
-                        backed_bytes: total_staging,
-                        occupied_bytes: total_staging,
-                        live_bytes: total_staging,
-                        peak_live_bytes: total_staging,
-                        pinned_bytes: input.host_pinned_staging_bytes,
-                        ..ResourceMetrics::default()
-                    },
-                );
+        let write_cat = |book: &mut ReservationBook,
+                         domain: PhysicalMemoryDomain,
+                         cat: ResourceCategory,
+                         mut m: ResourceMetrics| {
+            let prev_peak = book.snapshot_overlays[domain.index()][cat.index()].peak_live_bytes;
+            m.peak_live_bytes = prev_peak.max(m.peak_live_bytes).max(m.live_bytes);
+            if input.adopt_preallocated {
+                self.set_adopted_category_locked(book, domain, cat, m);
             } else {
-                write_cat(
-                    book,
-                    dev,
-                    ResourceCategory::ExpertWeights,
-                    ResourceMetrics {
-                        logical_bytes: input.logical_expert_bytes.max(dev_backed),
-                        backed_bytes: dev_backed,
-                        occupied_bytes: occ.resident_bytes,
-                        live_bytes: dev_live,
-                        peak_live_bytes: dev_live,
-                        reclaimable_bytes: occ.reclaimable_bytes,
-                        transient_peak_bytes: dev_transient,
-                        quarantined_bytes: occ.poisoned_bytes,
-                        ..ResourceMetrics::default()
-                    },
-                );
-                write_cat(
-                    book,
-                    dev,
-                    ResourceCategory::StagingBuffers,
-                    ResourceMetrics {
-                        logical_bytes: dev_staging,
-                        backed_bytes: dev_staging,
-                        occupied_bytes: dev_staging,
-                        live_bytes: dev_staging,
-                        peak_live_bytes: dev_staging,
-                        ..ResourceMetrics::default()
-                    },
-                );
-                write_cat(
-                    book,
-                    host,
-                    ResourceCategory::ExpertWeights,
-                    ResourceMetrics {
-                        logical_bytes: input.host_pinned_expert_bytes,
-                        backed_bytes: input.host_pinned_expert_bytes,
-                        occupied_bytes: input.host_pinned_expert_bytes,
-                        live_bytes: input.host_pinned_expert_bytes,
-                        peak_live_bytes: input.host_pinned_expert_bytes,
-                        pinned_bytes: input.host_pinned_expert_bytes,
-                        ..ResourceMetrics::default()
-                    },
-                );
-                write_cat(
-                    book,
-                    host,
-                    ResourceCategory::StagingBuffers,
-                    ResourceMetrics {
-                        logical_bytes: input.host_pinned_staging_bytes,
-                        backed_bytes: input.host_pinned_staging_bytes,
-                        occupied_bytes: input.host_pinned_staging_bytes,
-                        live_bytes: input.host_pinned_staging_bytes,
-                        peak_live_bytes: input.host_pinned_staging_bytes,
-                        pinned_bytes: input.host_pinned_staging_bytes,
-                        ..ResourceMetrics::default()
-                    },
-                );
+                self.set_category_locked(book, domain, cat, m);
             }
-            self.publish_cross_process_best_effort(cp, book);
-        });
+        };
+        if host == dev {
+            // Single shared physical pool (`UnifiedMemory`): sum distinct physical allocations
+            // once without mirroring across discrete device + host slots.
+            let total_backed = dev_backed.saturating_add(input.host_pinned_expert_bytes);
+            let total_occupied = occ
+                .resident_bytes
+                .saturating_add(input.host_pinned_expert_bytes);
+            let total_live = dev_live.saturating_add(input.host_pinned_expert_bytes);
+            write_cat(
+                book,
+                dev,
+                ResourceCategory::ExpertWeights,
+                ResourceMetrics {
+                    logical_bytes: input.logical_expert_bytes.max(total_backed),
+                    backed_bytes: total_backed,
+                    occupied_bytes: total_occupied,
+                    live_bytes: total_live,
+                    peak_live_bytes: total_live,
+                    reclaimable_bytes: occ.reclaimable_bytes,
+                    transient_peak_bytes: dev_transient,
+                    pinned_bytes: input.host_pinned_expert_bytes,
+                    quarantined_bytes: occ.poisoned_bytes,
+                    ..ResourceMetrics::default()
+                },
+            );
+            let total_staging = dev_staging.saturating_add(input.host_pinned_staging_bytes);
+            write_cat(
+                book,
+                dev,
+                ResourceCategory::StagingBuffers,
+                ResourceMetrics {
+                    logical_bytes: total_staging,
+                    backed_bytes: total_staging,
+                    occupied_bytes: total_staging,
+                    live_bytes: total_staging,
+                    peak_live_bytes: total_staging,
+                    pinned_bytes: input.host_pinned_staging_bytes,
+                    ..ResourceMetrics::default()
+                },
+            );
+        } else {
+            write_cat(
+                book,
+                dev,
+                ResourceCategory::ExpertWeights,
+                ResourceMetrics {
+                    logical_bytes: input.logical_expert_bytes.max(dev_backed),
+                    backed_bytes: dev_backed,
+                    occupied_bytes: occ.resident_bytes,
+                    live_bytes: dev_live,
+                    peak_live_bytes: dev_live,
+                    reclaimable_bytes: occ.reclaimable_bytes,
+                    transient_peak_bytes: dev_transient,
+                    quarantined_bytes: occ.poisoned_bytes,
+                    ..ResourceMetrics::default()
+                },
+            );
+            write_cat(
+                book,
+                dev,
+                ResourceCategory::StagingBuffers,
+                ResourceMetrics {
+                    logical_bytes: dev_staging,
+                    backed_bytes: dev_staging,
+                    occupied_bytes: dev_staging,
+                    live_bytes: dev_staging,
+                    peak_live_bytes: dev_staging,
+                    ..ResourceMetrics::default()
+                },
+            );
+            write_cat(
+                book,
+                host,
+                ResourceCategory::ExpertWeights,
+                ResourceMetrics {
+                    logical_bytes: input.host_pinned_expert_bytes,
+                    backed_bytes: input.host_pinned_expert_bytes,
+                    occupied_bytes: input.host_pinned_expert_bytes,
+                    live_bytes: input.host_pinned_expert_bytes,
+                    peak_live_bytes: input.host_pinned_expert_bytes,
+                    pinned_bytes: input.host_pinned_expert_bytes,
+                    ..ResourceMetrics::default()
+                },
+            );
+            write_cat(
+                book,
+                host,
+                ResourceCategory::StagingBuffers,
+                ResourceMetrics {
+                    logical_bytes: input.host_pinned_staging_bytes,
+                    backed_bytes: input.host_pinned_staging_bytes,
+                    occupied_bytes: input.host_pinned_staging_bytes,
+                    live_bytes: input.host_pinned_staging_bytes,
+                    peak_live_bytes: input.host_pinned_staging_bytes,
+                    pinned_bytes: input.host_pinned_staging_bytes,
+                    ..ResourceMetrics::default()
+                },
+            );
+        }
     }
 
     /// Scopes a transient expert-migration peak (`bytes`, e.g. temporary dual-slab D2D compaction
@@ -7012,6 +7082,30 @@ pub(crate) struct ProgressiveKvLedgerInput<'a> {
     /// this `false` when the real expert store owns `ExpertWeights` through `record_expert_residency`;
     /// recording the plan on top would bill a logical budget as physical backing.
     pub(crate) record_expert_weights: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CoordinatedPooledKvBudget {
+    logical_kv_bytes: u64,
+}
+
+/// Builder inputs for [`ResourceLedger::record_coordinated_expert_kv`].
+///
+/// One ledger transaction publishes both the actual pooled KV backing/reclaimability (including
+/// shared-GPU CoW owner liveness) and the actual routed-expert `ExpertWeights` + staging
+/// occupancy derived from the same [`ProgressiveKvArbitrator`] budget. Physical facts remain
+/// authoritative; the arbitrator only supplies the logical KV ceiling and expert model total, so
+/// no plan budget is billed as physical backing and no category is written twice.
+#[derive(Clone, Copy)]
+pub(crate) struct CoordinatedExpertKvLedgerInput<'a> {
+    pub(crate) owner: Option<ResourceOwnerId>,
+    pub(crate) pooled_kv: PooledKvLedgerInput<'a>,
+    pub(crate) arbitrator: &'a ProgressiveKvArbitrator,
+    pub(crate) config: &'a ProgressiveKvConfig,
+    pub(crate) populated_tokens: usize,
+    /// Actual routed-expert residency owned by the shared expert store, when present. `None`
+    /// leaves expert metrics absent rather than publishing a synthetic zero or budget figure.
+    pub(crate) expert: Option<ExpertResidencyLedgerInput>,
 }
 
 /// Authoritative backing geometry and block/cell occupancy summary for [`ResourceLedger::record_pooled_kv`].
@@ -7860,6 +7954,253 @@ mod tests {
             ResourceCategory::ExpertWeights,
         );
         assert_eq!(experts.backed_bytes, arb.current_allocation().total_bytes());
+    }
+
+    #[test]
+    fn coordinated_expert_kv_publishes_actual_backing_once_and_preserves_shared_cow_metrics() {
+        let ledger = ResourceLedger::discrete(24 * GIB, 64 * GIB);
+        let cfg = ProgressiveKvConfig {
+            logical_max_tokens: 65_536,
+            fixed_kv_base_bytes: 16 * MIB,
+            kv_bytes_per_token: 16_384,
+            total_arbitrable_bytes: 4 * GIB,
+            initial_physical_tokens: 4_096,
+            block_tokens: 128,
+            growth_headroom_tokens: 256,
+        };
+        let geom = ResidencyGeometry::uniform(16, 128, 256 * MIB, 3 * GIB).expect("geom");
+        let arb = ProgressiveKvArbitrator::new(cfg.clone(), geom, DEFAULT_DECODE_CACHE_FRACTION)
+            .expect("arb");
+        let pool = CellPool::new(16_384);
+        let summary = PooledKvBackingSummary::PagedCowPool {
+            fixed_bytes_per_part: 2 * MIB,
+            bytes_per_block: 64 * 1024,
+            block_tokens: 128,
+            slab_backed_bytes: 8 * MIB,
+            usable_blocks: 128,
+            in_use_blocks: 64,
+            shared_blocks: 16,
+            logical_ref_blocks: 96,
+            evictable_blocks: 24,
+            pending_unpin_blocks: 2,
+            reserved_private_blocks: 0,
+            transient_cow_blocks: 0,
+            active_owner_blocks: Some(32),
+            dormant_owner_blocks: Some(16),
+            owner_live_blocks: Some(48),
+            cache_only_blocks: Some(8),
+        };
+        let occ = crate::expert_tier::LayerOccupancySnapshot {
+            resident_bytes: 512 * MIB,
+            staging_bytes: 32 * MIB,
+            draining_bytes: 0,
+            poisoned_bytes: 0,
+            pinned_live_bytes: 384 * MIB,
+            reclaimable_bytes: 128 * MIB,
+            resident_blocks: 128,
+            ..crate::expert_tier::LayerOccupancySnapshot::default()
+        };
+        ledger.record_coordinated_expert_kv(CoordinatedExpertKvLedgerInput {
+            owner: None,
+            pooled_kv: PooledKvLedgerInput {
+                domain: PhysicalMemoryDomain::DiscreteDevice,
+                pool: &pool,
+                summary,
+                total_parts: 2,
+                reclaimable_parts: 1,
+                logical_parts_ceiling: 2,
+                backed_linear_kv_bytes: 0,
+                logical_kv_bytes: 0,
+                active_occupied_tokens: 0,
+                warm_idle_kv_bytes: 0,
+                pending_credit_cells: 0,
+                logical_ceiling_cells: 131_072,
+                transient_resize_bytes: 0,
+            },
+            arbitrator: &arb,
+            config: &cfg,
+            populated_tokens: 1_024,
+            expert: Some(ExpertResidencyLedgerInput {
+                logical_expert_bytes: 2 * GIB,
+                occupancy: occ,
+                device_staging_bytes: 0,
+                host_pinned_expert_bytes: 256 * MIB,
+                host_pinned_staging_bytes: 16 * MIB,
+                transient_migration_bytes: 0,
+                adopt_preallocated: false,
+            }),
+        });
+        let snap = ledger.snapshot();
+        let kv = snap.category(
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::GlobalKv,
+        );
+        assert_eq!(kv.backed_bytes, 8 * MIB);
+        assert_eq!(kv.occupied_bytes, 4 * MIB);
+        assert_eq!(kv.live_bytes, 3 * MIB);
+        assert_eq!(kv.shared_bytes, MIB);
+        assert_eq!(kv.reclaimable_bytes, 3 * MIB / 2);
+        assert_eq!(kv.logical_bytes, cfg.kv_bytes_for(cfg.logical_max_tokens));
+
+        let experts = snap.category(
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::ExpertWeights,
+        );
+        assert_eq!(experts.backed_bytes, 512 * MIB);
+        assert_eq!(experts.occupied_bytes, 512 * MIB);
+        assert_eq!(experts.live_bytes, 384 * MIB);
+        assert_eq!(experts.reclaimable_bytes, 128 * MIB);
+        assert_eq!(
+            experts.logical_bytes,
+            (2 * GIB).max(arb.total_expert_logical_bytes())
+        );
+        assert_eq!(
+            snap.category(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::StagingBuffers,
+            )
+            .backed_bytes,
+            32 * MIB
+        );
+        assert_eq!(
+            snap.category(
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::ExpertWeights,
+            )
+            .pinned_bytes,
+            256 * MIB
+        );
+        assert_eq!(
+            snap.category(
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::StagingBuffers,
+            )
+            .pinned_bytes,
+            16 * MIB
+        );
+        assert_eq!(
+            snap.domain(PhysicalMemoryDomain::DiscreteDevice)
+                .committed_physical_bytes(),
+            (8 + 4 + 512 + 32) * MIB,
+            "KV and actual experts publish once each with no synthetic plan overlay"
+        );
+        assert_eq!(
+            snap.domain(PhysicalMemoryDomain::HostRam)
+                .committed_physical_bytes(),
+            (256 + 16) * MIB
+        );
+    }
+
+    #[test]
+    fn coordinated_expert_kv_on_unified_counts_host_pinned_once() {
+        let ledger = ResourceLedger::unified(32 * GIB, Some(24 * GIB));
+        let cfg = ProgressiveKvConfig {
+            logical_max_tokens: 65_536,
+            fixed_kv_base_bytes: 16 * MIB,
+            kv_bytes_per_token: 16_384,
+            total_arbitrable_bytes: 4 * GIB,
+            initial_physical_tokens: 4_096,
+            block_tokens: 128,
+            growth_headroom_tokens: 256,
+        };
+        let geom = ResidencyGeometry::uniform(16, 128, 256 * MIB, 3 * GIB).expect("geom");
+        let arb = ProgressiveKvArbitrator::new(cfg.clone(), geom, DEFAULT_DECODE_CACHE_FRACTION)
+            .expect("arb");
+        let pool = CellPool::new(16_384);
+        let summary = PooledKvBackingSummary::PagedCowPool {
+            fixed_bytes_per_part: 2 * MIB,
+            bytes_per_block: 64 * 1024,
+            block_tokens: 128,
+            slab_backed_bytes: 8 * MIB,
+            usable_blocks: 128,
+            in_use_blocks: 64,
+            shared_blocks: 16,
+            logical_ref_blocks: 96,
+            evictable_blocks: 24,
+            pending_unpin_blocks: 2,
+            reserved_private_blocks: 0,
+            transient_cow_blocks: 0,
+            active_owner_blocks: Some(32),
+            dormant_owner_blocks: Some(16),
+            owner_live_blocks: Some(48),
+            cache_only_blocks: Some(8),
+        };
+        let occ = crate::expert_tier::LayerOccupancySnapshot {
+            resident_bytes: 512 * MIB,
+            staging_bytes: 32 * MIB,
+            draining_bytes: 0,
+            poisoned_bytes: 0,
+            pinned_live_bytes: 384 * MIB,
+            reclaimable_bytes: 128 * MIB,
+            resident_blocks: 128,
+            ..crate::expert_tier::LayerOccupancySnapshot::default()
+        };
+        ledger.record_coordinated_expert_kv(CoordinatedExpertKvLedgerInput {
+            owner: None,
+            pooled_kv: PooledKvLedgerInput {
+                domain: PhysicalMemoryDomain::DiscreteDevice,
+                pool: &pool,
+                summary,
+                total_parts: 2,
+                reclaimable_parts: 1,
+                logical_parts_ceiling: 2,
+                backed_linear_kv_bytes: 0,
+                logical_kv_bytes: 0,
+                active_occupied_tokens: 0,
+                warm_idle_kv_bytes: 0,
+                pending_credit_cells: 0,
+                logical_ceiling_cells: 131_072,
+                transient_resize_bytes: 0,
+            },
+            arbitrator: &arb,
+            config: &cfg,
+            populated_tokens: 1_024,
+            expert: Some(ExpertResidencyLedgerInput {
+                logical_expert_bytes: 2 * GIB,
+                occupancy: occ,
+                device_staging_bytes: 0,
+                host_pinned_expert_bytes: 256 * MIB,
+                host_pinned_staging_bytes: 16 * MIB,
+                transient_migration_bytes: 0,
+                adopt_preallocated: false,
+            }),
+        });
+        let snap = ledger.snapshot();
+        assert_eq!(
+            snap.domain(PhysicalMemoryDomain::DiscreteDevice)
+                .committed_physical_bytes(),
+            0
+        );
+        assert_eq!(
+            snap.domain(PhysicalMemoryDomain::HostRam)
+                .committed_physical_bytes(),
+            0
+        );
+        let unified = snap.domain(PhysicalMemoryDomain::UnifiedMemory);
+        assert_eq!(
+            unified.committed_physical_bytes(),
+            (8 + 4 + 512 + 256 + 32 + 16) * MIB,
+            "host-pinned experts/staging share UnifiedMemory and are charged once"
+        );
+        assert_eq!(unified.pinned_bytes, (256 + 16) * MIB);
+        let expert_metrics = snap.category(
+            PhysicalMemoryDomain::UnifiedMemory,
+            ResourceCategory::ExpertWeights,
+        );
+        assert_eq!(expert_metrics.backed_bytes, (512 + 256) * MIB);
+        assert_eq!(expert_metrics.live_bytes, (384 + 256) * MIB);
+        assert_eq!(
+            snap.category(
+                PhysicalMemoryDomain::UnifiedMemory,
+                ResourceCategory::GlobalKv,
+            )
+            .shared_bytes,
+            MIB
+        );
+        assert_eq!(
+            snap.effective_physical.committed_physical_bytes(),
+            unified.committed_physical_bytes()
+        );
     }
 
     #[test]

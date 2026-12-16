@@ -2473,10 +2473,10 @@ impl CompactedExpertStore {
     /// Pushes current non-VMM `LayerBlockTable` occupancy + CUDA-pinned staging bytes to
     /// `ResourceLedger`. VMM-backed layers are owned additively by [`ResourceLedgerVmmHooks`] and
     /// excluded from the snapshot overlay to preserve exact single-count physical conservation.
-    pub(crate) fn sync_resource_ledger(&self, adopt_preallocated: bool) {
-        let Some(ledger) = self.ledger.borrow().clone() else {
-            return;
-        };
+    pub(crate) fn residency_ledger_input(
+        &self,
+        adopt_preallocated: bool,
+    ) -> ExpertResidencyLedgerInput {
         let mut logical_expert_bytes = 0u64;
         let mut snap = LayerOccupancySnapshot::default();
         for layer in &self.layers {
@@ -2504,7 +2504,7 @@ impl CompactedExpertStore {
         let stage_vram = self.staging_vram_bytes();
         snap.staging_bytes = snap.staging_bytes.saturating_add(stage_vram);
         snap.temporary_peak_bytes = snap.staging_bytes.saturating_add(snap.draining_bytes);
-        ledger.record_expert_residency(ExpertResidencyLedgerInput {
+        ExpertResidencyLedgerInput {
             logical_expert_bytes,
             occupancy: snap,
             device_staging_bytes: 0,
@@ -2512,7 +2512,14 @@ impl CompactedExpertStore {
             host_pinned_staging_bytes: self.pinned_host_bytes(),
             transient_migration_bytes: 0,
             adopt_preallocated,
-        });
+        }
+    }
+
+    pub(crate) fn sync_resource_ledger(&self, adopt_preallocated: bool) {
+        let Some(ledger) = self.ledger.borrow().clone() else {
+            return;
+        };
+        ledger.record_expert_residency(self.residency_ledger_input(adopt_preallocated));
     }
 
     /// Evicts lowest-benefit routed experts until at least `deficit_bytes` of headroom is reclaimed,

@@ -547,6 +547,13 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     ) -> crate::family::mem::resource_ledger::PooledKvBackingSummary {
         self.kv_backing_summary()
     }
+    /// Actual routed-expert residency for coordinated publication with pooled KV. Hosts without a
+    /// shared expert store return `None`, keeping expert metrics absent rather than zero.
+    fn expert_residency_ledger_input(
+        &self,
+    ) -> Option<crate::family::mem::resource_ledger::ExpertResidencyLedgerInput> {
+        None
+    }
     /// Consumed positions of the part currently active inside the step (`None` if unknown).
     fn resident_fed(&self) -> Option<usize> {
         None
@@ -2978,53 +2985,30 @@ impl<E: PartHost> PooledSessions<E> {
                 self.ledger.record_pooled_kv_vmm_telemetry(vmm_input);
             } else {
                 let owner = self.step.ledger_owner_id();
-                self.ledger.record_pooled_kv_for_owner(
-                    owner,
-                    crate::family::mem::resource_ledger::PooledKvLedgerInput {
-                        domain: dom,
-                        pool: &self.pool,
-                        summary,
-                        total_parts,
-                        reclaimable_parts,
-                        logical_parts_ceiling,
-                        backed_linear_kv_bytes,
-                        logical_kv_bytes,
-                        active_occupied_tokens,
-                        warm_idle_kv_bytes,
-                        pending_credit_cells,
-                        logical_ceiling_cells: self.max_pool_ceiling,
-                        transient_resize_bytes: 0,
-                    },
-                );
+                let pooled_input = crate::family::mem::resource_ledger::PooledKvLedgerInput {
+                    domain: dom,
+                    pool: &self.pool,
+                    summary,
+                    total_parts,
+                    reclaimable_parts,
+                    logical_parts_ceiling,
+                    backed_linear_kv_bytes,
+                    logical_kv_bytes,
+                    active_occupied_tokens,
+                    warm_idle_kv_bytes,
+                    pending_credit_cells,
+                    logical_ceiling_cells: self.max_pool_ceiling,
+                    transient_resize_bytes: 0,
+                };
                 if let Some(coord) = self.step.progressive_kv() {
-                    let actual = match summary {
-                        crate::family::mem::resource_ledger::PooledKvBackingSummary::LinearPerPart {
-                            bytes_per_cell,
-                            ..
-                        } => (
-                            backed_linear_kv_bytes,
-                            active_occupied_tokens
-                                .saturating_mul(bytes_per_cell)
-                                .min(backed_linear_kv_bytes),
-                            warm_idle_kv_bytes.min(backed_linear_kv_bytes),
-                        ),
-                        crate::family::mem::resource_ledger::PooledKvBackingSummary::PagedCowPool {
-                            bytes_per_block,
-                            slab_backed_bytes,
-                            in_use_blocks,
-                            evictable_blocks,
-                            ..
-                        } => (
-                            slab_backed_bytes,
-                            (in_use_blocks as u64)
-                                .saturating_mul(bytes_per_block)
-                                .min(slab_backed_bytes),
-                            (evictable_blocks as u64)
-                                .saturating_mul(bytes_per_block)
-                                .min(slab_backed_bytes),
-                        ),
-                    };
-                    coord.record_resource_ledger(&self.ledger, dom, owner, Some(actual));
+                    coord.record_resource_ledger(
+                        &self.ledger,
+                        owner,
+                        pooled_input,
+                        self.step.expert_residency_ledger_input(),
+                    );
+                } else {
+                    self.ledger.record_pooled_kv_for_owner(owner, pooled_input);
                 }
             }
         }
@@ -6229,6 +6213,8 @@ mod tests {
         resident_cow_blocks: Vec<u32>,
         part_cow_blocks: Vec<u32>,
         cow_owner_probe: Option<CowOwnerProbe>,
+        expert_ledger_input:
+            Option<crate::family::mem::resource_ledger::ExpertResidencyLedgerInput>,
         accounting: Option<crate::family::mem::accounting_report::AccountingSlot>,
         category_hooks: bool,
         linear_shrink: bool,
@@ -6300,6 +6286,7 @@ mod tests {
                 resident_cow_blocks: Vec::new(),
                 part_cow_blocks: Vec::new(),
                 cow_owner_probe: None,
+                expert_ledger_input: None,
                 accounting: None,
                 category_hooks: false,
                 linear_shrink: false,
@@ -6788,6 +6775,12 @@ mod tests {
             summary
         }
 
+        fn expert_residency_ledger_input(
+            &self,
+        ) -> Option<crate::family::mem::resource_ledger::ExpertResidencyLedgerInput> {
+            self.expert_ledger_input
+        }
+
         fn resident_fed(&self) -> Option<usize> {
             Some(self.running.fed)
         }
@@ -7251,6 +7244,101 @@ mod tests {
         );
         // Every retained/reclaimable block stays covered by the lifecycle invariant.
         assert!(global.live_bytes.unwrap() <= global.occupied_bytes.unwrap());
+    }
+
+    #[test]
+    fn pooled_progressive_sync_publishes_joint_kv_and_expert_without_clobbering_owner_liveness() {
+        use crate::family::mem::resource_ledger::{
+            ExpertResidencyLedgerInput, PhysicalMemoryDomain, PooledKvBackingSummary,
+            ResourceCategory, ResourceLedger,
+        };
+        let dom = PhysicalMemoryDomain::DiscreteDevice;
+        let ledger = Arc::new(ResourceLedger::discrete(24 << 30, 64 << 30));
+        let probe = Rc::new(std::cell::RefCell::new((Vec::new(), Vec::new())));
+        let mut host = fake_with_progressive_kv(65_536, false).with_pooled_accounting();
+        host.bound_ledger = Some(Arc::clone(&ledger));
+        host.kv_summary_override = Some(PooledKvBackingSummary::PagedCowPool {
+            fixed_bytes_per_part: 64,
+            bytes_per_block: 10,
+            block_tokens: 4,
+            slab_backed_bytes: 100,
+            usable_blocks: 10,
+            in_use_blocks: 5,
+            shared_blocks: 1,
+            logical_ref_blocks: 6,
+            evictable_blocks: 1,
+            pending_unpin_blocks: 0,
+            reserved_private_blocks: 0,
+            transient_cow_blocks: 0,
+            active_owner_blocks: None,
+            dormant_owner_blocks: None,
+            owner_live_blocks: None,
+            cache_only_blocks: None,
+        });
+        host.expert_ledger_input = Some(ExpertResidencyLedgerInput {
+            logical_expert_bytes: 2 << 30,
+            occupancy: crate::expert_tier::LayerOccupancySnapshot {
+                resident_bytes: 400,
+                staging_bytes: 20,
+                reclaimable_bytes: 100,
+                pinned_live_bytes: 300,
+                resident_blocks: 4,
+                ..crate::expert_tier::LayerOccupancySnapshot::default()
+            },
+            device_staging_bytes: 0,
+            host_pinned_expert_bytes: 50,
+            host_pinned_staging_bytes: 4,
+            transient_migration_bytes: 0,
+            adopt_preallocated: false,
+        });
+        let host = host.with_cow_owners(vec![1, 2, 3], vec![2, 3, 4], Rc::clone(&probe));
+        let (mut engine, first) =
+            PooledSessions::new(host, DecodeSession::default(), 2, false).expect("engine");
+        let _s1 = prefilled(&mut engine, first, &[1, 2, 3, 4, 5]);
+        engine.sync_allocated_cells();
+        let snap = ledger.snapshot();
+        let kv = snap.category(dom, ResourceCategory::GlobalKv);
+        assert_eq!(kv.backed_bytes, 100);
+        assert_eq!(kv.occupied_bytes, 50);
+        assert_eq!(
+            kv.live_bytes, 40,
+            "verified CoW owner liveness must survive coordinator sync"
+        );
+        assert_eq!(kv.reclaimable_bytes, 10);
+        assert_eq!(
+            kv.shared_bytes, 10,
+            "shared-block metrics must not be clobbered"
+        );
+        let experts = snap.category(dom, ResourceCategory::ExpertWeights);
+        assert_eq!(experts.backed_bytes, 400);
+        assert_eq!(experts.live_bytes, 300);
+        assert!(
+            experts.logical_bytes >= 2 << 30,
+            "model logical expert total comes from the shared arbitrator geometry"
+        );
+        assert_eq!(
+            snap.category(dom, ResourceCategory::StagingBuffers)
+                .backed_bytes,
+            20
+        );
+        assert_eq!(
+            snap.category(
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::ExpertWeights
+            )
+            .pinned_bytes,
+            50
+        );
+        let recurrent = snap
+            .category(dom, ResourceCategory::RecurrentState)
+            .backed_bytes;
+        assert!(recurrent > 0);
+        let total_expected = 100 + recurrent + 400 + 20;
+        assert_eq!(
+            snap.domain(dom).committed_physical_bytes(),
+            total_expected,
+            "coordinated publication charges actual KV and expert backing once each"
+        );
     }
 
     #[test]
