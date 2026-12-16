@@ -2769,12 +2769,14 @@ impl Drop for NvmeSpillFile {
 }
 
 /// Metadata recorded for each parked cold block in [`DormantRecallStage`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
 pub(crate) struct ParkedBlockMeta {
     pub(crate) chunk_id: ChunkId,
     pub(crate) valid_tokens: usize,
     pub(crate) version: u64,
+    #[cfg(feature = "native-cuda")]
+    pub(crate) park_key: ParkKey,
 }
 
 #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
@@ -2880,6 +2882,9 @@ pub(crate) struct DormantRecallStage {
     peer: Option<(Rc<CudaContext>, PeerKvTier)>,
     layout: BlockPlaneLayout,
     entry_id: u64,
+    park_key_cache_config: [u8; 32],
+    park_key_profile: ParkProfile,
+    park_key_byte_len: u64,
     parked: BTreeMap<usize, ParkedBlockMeta>,
     chunk_to_block: HashMap<ChunkId, usize>,
     pending_peer_promotions: BTreeSet<ChunkId>,
@@ -2991,6 +2996,17 @@ impl DormantRecallStage {
         let pinned = ctx.pinned_buf(initial_bytes)?;
         let copy_stream = ctx.stream()?;
         let sync_event = ctx.event()?;
+        let park_key_cache_config = park_key_cache_config_digest(&layout);
+        let park_key_profile = profile_for(layout.k_format(), layout.v_format());
+        let park_key_byte_len = block_park_key_with_config(
+            entry_id,
+            0,
+            [0; 32],
+            park_key_cache_config,
+            park_key_profile,
+            layout.block_tokens(),
+        )?
+        .byte_len();
         Ok(Self {
             active_session: 0,
             sessions: HashMap::new(),
@@ -3001,6 +3017,9 @@ impl DormantRecallStage {
             peer: None,
             layout,
             entry_id,
+            park_key_cache_config,
+            park_key_profile,
+            park_key_byte_len,
             parked: BTreeMap::new(),
             chunk_to_block: HashMap::new(),
             pending_peer_promotions: BTreeSet::new(),
@@ -3205,25 +3224,41 @@ impl DormantRecallStage {
         })
     }
 
+    fn make_park_key(
+        &self,
+        block_idx: usize,
+        chunk_id: ChunkId,
+        valid_tokens: usize,
+    ) -> Result<ParkKey, EngError> {
+        block_park_key_with_config(
+            self.entry_id,
+            block_idx,
+            chunk_id,
+            self.park_key_cache_config,
+            self.park_key_profile,
+            valid_tokens,
+        )
+    }
+
     fn any_session_needs_chunk(
         &self,
         block_idx: usize,
         chunk_id: ChunkId,
     ) -> Option<ParkedBlockMeta> {
-        if let Some(meta) = self.parked.get(&block_idx).copied()
+        if let Some(meta) = self.parked.get(&block_idx)
             && meta.chunk_id == chunk_id
             && (!matches!(self.tracker.residency(block_idx), Some(BlockResidency::Hot))
                 || self.pending_peer_promotions.contains(&chunk_id))
         {
-            return Some(meta);
+            return Some(meta.clone());
         }
         for s in self.sessions.values() {
-            if let Some(meta) = s.parked.get(&block_idx).copied()
+            if let Some(meta) = s.parked.get(&block_idx)
                 && meta.chunk_id == chunk_id
                 && (!matches!(s.tracker.residency(block_idx), Some(BlockResidency::Hot))
                     || s.pending_peer_promotions.contains(&chunk_id))
             {
-                return Some(meta);
+                return Some(meta.clone());
             }
         }
         None
@@ -3231,17 +3266,17 @@ impl DormantRecallStage {
 
     fn find_session_block_for_chunk(&self, chunk_id: ChunkId) -> Option<(usize, ParkedBlockMeta)> {
         if let Some(&b) = self.chunk_to_block.get(&chunk_id)
-            && let Some(meta) = self.parked.get(&b).copied()
+            && let Some(meta) = self.parked.get(&b)
             && meta.chunk_id == chunk_id
         {
-            return Some((b, meta));
+            return Some((b, meta.clone()));
         }
         for s in self.sessions.values() {
             if let Some(&b) = s.chunk_to_block.get(&chunk_id)
-                && let Some(meta) = s.parked.get(&b).copied()
+                && let Some(meta) = s.parked.get(&b)
                 && meta.chunk_id == chunk_id
             {
-                return Some((b, meta));
+                return Some((b, meta.clone()));
             }
         }
         None
@@ -3281,30 +3316,15 @@ impl DormantRecallStage {
             if self
                 .any_session_needs_chunk(block_idx, meta.chunk_id)
                 .is_none()
-                && let Ok(key) = block_park_key(
-                    self.entry_id,
-                    block_idx,
-                    meta.chunk_id,
-                    &self.layout,
-                    meta.valid_tokens,
-                )
             {
-                let _ = self.store.set_clean_shadow(&key, true);
+                let _ = self.store.set_clean_shadow(&meta.park_key, true);
             }
             return;
         }
         if let Some((_, tier)) = &mut self.peer {
             tier.remove(&meta.chunk_id);
         }
-        if let Ok(key) = block_park_key(
-            self.entry_id,
-            block_idx,
-            meta.chunk_id,
-            &self.layout,
-            meta.valid_tokens,
-        ) {
-            let _ = self.store.remove(&key);
-        }
+        let _ = self.store.remove(&meta.park_key);
         #[cfg(unix)]
         if let Some(spill) = &mut self.nvme_spill {
             let _ = spill.remove_chunk(block_idx, meta.chunk_id);
@@ -3334,7 +3354,7 @@ impl DormantRecallStage {
         let doomed: Vec<(usize, ParkedBlockMeta)> = self
             .parked
             .range(drop_from..)
-            .map(|(&b, &m)| (b, m))
+            .map(|(&b, m)| (b, m.clone()))
             .collect();
         for (b, meta) in doomed {
             self.parked.remove(&b);
@@ -3401,18 +3421,11 @@ impl DormantRecallStage {
         for &(promo_block, promo_cid) in promotions {
             if let Some(meta) = self.parked.get(&promo_block)
                 && meta.chunk_id == promo_cid
-                && let Ok(key) = block_park_key(
-                    self.entry_id,
-                    promo_block,
-                    promo_cid,
-                    &self.layout,
-                    meta.valid_tokens,
-                )
-                && self.store.is_clean_shadow(&key) == Some(true)
+                && self.store.is_clean_shadow(&meta.park_key) == Some(true)
                 && let Ok(payload_bytes) = self.layout.block_payload_bytes(meta.valid_tokens)
             {
-                ram_avail_bytes =
-                    ram_avail_bytes.saturating_sub(key.byte_len() + 32 + payload_bytes as u64);
+                ram_avail_bytes = ram_avail_bytes
+                    .saturating_sub(meta.park_key.byte_len() + 32 + payload_bytes as u64);
             }
         }
 
@@ -3433,30 +3446,29 @@ impl DormantRecallStage {
             .layout
             .block_payload_bytes(full_tokens)
             .unwrap_or(usize::MAX);
-        let max_park_charge = block_park_key(self.entry_id, 0, [0; 32], &self.layout, full_tokens)
-            .map_or(u64::MAX, |k| k.byte_len() + 32 + max_payload as u64);
+        let max_park_charge = if max_payload == usize::MAX {
+            u64::MAX
+        } else {
+            self.park_key_byte_len
+                .saturating_add(32)
+                .saturating_add(max_payload as u64)
+        };
 
         let mut classified = Vec::with_capacity(candidates.len());
         for &(block_idx, chunk_id, version, valid_tokens) in candidates {
             let Ok(payload_bytes) = self.layout.block_payload_bytes(valid_tokens) else {
                 break;
             };
-            let Ok(key) = block_park_key(
-                self.entry_id,
-                block_idx,
-                chunk_id,
-                &self.layout,
-                valid_tokens,
-            ) else {
+            if u32::try_from(block_idx).is_err() {
                 break;
-            };
-            let charge = key.byte_len() + 32 + payload_bytes as u64;
-            let matches_meta = self.parked.get(&block_idx).is_some_and(|meta| {
+            }
+            let charge = self.park_key_byte_len + 32 + payload_bytes as u64;
+            let matched_meta = self.parked.get(&block_idx).filter(|meta| {
                 meta.chunk_id == chunk_id
                     && meta.version == version
                     && meta.valid_tokens == valid_tokens
             });
-            let state = if matches_meta {
+            let state = if let Some(meta) = matched_meta {
                 let in_peer = self
                     .peer
                     .as_ref()
@@ -3470,7 +3482,7 @@ impl DormantRecallStage {
                 let in_nvme = false;
                 if in_peer || in_nvme {
                     CandidateColdState::InPeerOrNvme
-                } else if let Some(clean_shadow) = self.store.is_clean_shadow(&key) {
+                } else if let Some(clean_shadow) = self.store.is_clean_shadow(&meta.park_key) {
                     CandidateColdState::InRam {
                         clean_shadow,
                         charge,
@@ -3606,7 +3618,8 @@ impl DormantRecallStage {
 
         let slices = dev_layout.slice_ranges(phys_block_idx, valid_tokens)?;
         let total_bytes = self.layout.block_payload_bytes(valid_tokens)?;
-        let old_meta = self.parked.get(&logical_block_idx).copied();
+        let old_meta = self.parked.get(&logical_block_idx).cloned();
+        let park_key = self.make_park_key(logical_block_idx, chunk_id, valid_tokens)?;
 
         if self.peer.is_some() {
             let pre_spilled = {
@@ -3644,6 +3657,7 @@ impl DormantRecallStage {
                     chunk_id,
                     valid_tokens,
                     version,
+                    park_key,
                 },
             );
             if let Some((_, tier)) = &self.peer {
@@ -3679,6 +3693,7 @@ impl DormantRecallStage {
             logical_block_idx,
             chunk_id,
             valid_tokens,
+            park_key.clone(),
             payload,
             total_bytes,
         )?;
@@ -3694,6 +3709,7 @@ impl DormantRecallStage {
                 chunk_id,
                 valid_tokens,
                 version,
+                park_key,
             },
         );
 
@@ -3708,16 +3724,10 @@ impl DormantRecallStage {
         block_idx: usize,
         chunk_id: ChunkId,
         valid_tokens: usize,
+        key: ParkKey,
         payload: ParkedPayload,
         total_bytes: usize,
     ) -> Result<(), EngError> {
-        let key = block_park_key(
-            self.entry_id,
-            block_idx,
-            chunk_id,
-            &self.layout,
-            valid_tokens,
-        )?;
         #[cfg(unix)]
         let already_in_nvme = self
             .nvme_spill
@@ -3768,6 +3778,7 @@ impl DormantRecallStage {
             victim_block,
             spilled.chunk_id,
             spilled.valid_tokens,
+            meta.park_key,
             payload,
             total_bytes,
         )
@@ -4022,16 +4033,9 @@ impl DormantRecallStage {
         for &(block_idx, chunk_id) in &peer_promotions {
             if let Some(meta) = self.parked.get(&block_idx)
                 && meta.chunk_id == chunk_id
-                && let Ok(key) = block_park_key(
-                    self.entry_id,
-                    block_idx,
-                    chunk_id,
-                    &self.layout,
-                    meta.valid_tokens,
-                )
-                && self.store.is_clean_shadow(&key).is_some()
+                && self.store.is_clean_shadow(&meta.park_key).is_some()
             {
-                promoted_ram_keys.push(key);
+                promoted_ram_keys.push(meta.park_key.clone());
             }
         }
         // Protect promoted ParkStore copies from same-step eviction and keep `clean_shadow = false`
@@ -4231,7 +4235,7 @@ impl DormantRecallStage {
         version: u64,
         zero_device_ranges: bool,
     ) -> Result<bool, EngError> {
-        let Some(prev) = self.parked.get(&logical_block_idx).copied() else {
+        let Some(prev) = self.parked.get(&logical_block_idx).cloned() else {
             return Ok(false);
         };
         let full_tokens = self.layout.block_tokens();
@@ -4250,13 +4254,7 @@ impl DormantRecallStage {
         let (in_ram, in_nvme) = if in_peer {
             (false, false)
         } else {
-            let key = block_park_key(
-                self.entry_id,
-                logical_block_idx,
-                prev.chunk_id,
-                &self.layout,
-                prev.valid_tokens,
-            )?;
+            let key = &prev.park_key;
             let ram = self.store.restore(&key.tokens, &key.identity).is_some();
             #[cfg(unix)]
             let nvme = self
@@ -4267,7 +4265,7 @@ impl DormantRecallStage {
             let nvme = false;
             if ram && !nvme {
                 // GPU live copy is being evicted; ParkStore is again the sole cold copy.
-                let _ = self.store.set_clean_shadow(&key, false);
+                let _ = self.store.set_clean_shadow(key, false);
             }
             (ram, nvme)
         };
@@ -4284,7 +4282,11 @@ impl DormantRecallStage {
         Ok(true)
     }
 
-    fn verify_parked_entry(&self, block_idx: usize, chunk_id: ChunkId) -> Result<usize, EngError> {
+    fn verify_parked_entry(
+        &self,
+        block_idx: usize,
+        chunk_id: ChunkId,
+    ) -> Result<&ParkedBlockMeta, EngError> {
         let meta = self.parked.get(&block_idx).ok_or_else(|| {
             EngError::Checkpoint(format!(
                 "dormant_stage: promoted block {block_idx} is missing from parked table"
@@ -4295,7 +4297,7 @@ impl DormantRecallStage {
                 "dormant_stage: chunk id mismatch on promoted block {block_idx}"
             )));
         }
-        Ok(meta.valid_tokens)
+        Ok(meta)
     }
 
     /// Packs a contiguous run of `dst_phys_block` entries (`run[i]` at `start_phys + i`, where all
@@ -4428,16 +4430,7 @@ impl DormantRecallStage {
         if meta.chunk_id != chunk_id || meta.valid_tokens != valid_tokens {
             return false;
         }
-        let Ok(key) = block_park_key(
-            self.entry_id,
-            block_idx,
-            chunk_id,
-            &self.layout,
-            valid_tokens,
-        ) else {
-            return false;
-        };
-        if self.store.peek_exact(&key).is_some() {
+        if self.store.peek_exact(&meta.park_key).is_some() {
             return true;
         }
         #[cfg(unix)]
@@ -4475,12 +4468,14 @@ impl DormantRecallStage {
                 raw_bytes.len()
             )));
         }
-        let old_meta = self.parked.get(&logical_block_idx).copied();
+        let old_meta = self.parked.get(&logical_block_idx).cloned();
+        let park_key = self.make_park_key(logical_block_idx, chunk_id, valid_tokens)?;
         let payload = build_verified_payload(raw_bytes)?;
         self.park_host_payload(
             logical_block_idx,
             chunk_id,
             valid_tokens,
+            park_key.clone(),
             payload,
             expected_bytes,
         )?;
@@ -4496,6 +4491,7 @@ impl DormantRecallStage {
                 chunk_id,
                 valid_tokens,
                 version,
+                park_key,
             },
         );
         Ok(())
@@ -4631,16 +4627,9 @@ impl DormantRecallStage {
         #[cfg(unix)]
         let mut nvme_reqs = Vec::new();
         for (i, &(block_idx, chunk_id)) in blocks.iter().enumerate() {
-            let valid_tokens = self.verify_parked_entry(block_idx, chunk_id)?;
-            expected_tokens.push(valid_tokens);
-            let key = block_park_key(
-                self.entry_id,
-                block_idx,
-                chunk_id,
-                &self.layout,
-                valid_tokens,
-            )?;
-            if let Some(ram_hit) = self.store.peek_exact(&key) {
+            let meta = self.verify_parked_entry(block_idx, chunk_id)?;
+            expected_tokens.push(meta.valid_tokens);
+            if let Some(ram_hit) = self.store.peek_exact(&meta.park_key) {
                 ram_hits.push(Some(ram_hit));
             } else {
                 ram_hits.push(None);
@@ -4832,15 +4821,9 @@ impl DormantRecallStage {
         let mut ram_entries = Vec::with_capacity(blocks.len());
         let mut nvme_blocks = Vec::new();
         for &(block_idx, chunk_id) in blocks {
-            let valid_tokens = self.verify_parked_entry(block_idx, chunk_id)?;
-            let key = block_park_key(
-                self.entry_id,
-                block_idx,
-                chunk_id,
-                &self.layout,
-                valid_tokens,
-            )?;
-            if let Some(payload) = self.store.peek_exact(&key) {
+            let meta = self.verify_parked_entry(block_idx, chunk_id)?;
+            let valid_tokens = meta.valid_tokens;
+            if let Some(payload) = self.store.peek_exact(&meta.park_key) {
                 let expected_len = self.layout.block_payload_bytes(valid_tokens)?;
                 if payload.kv_rows.len() != expected_len {
                     return Err(EngError::Checkpoint(format!(
@@ -4870,16 +4853,10 @@ impl DormantRecallStage {
         let mut nvme_reqs: Vec<(usize, ChunkId)> = Vec::new();
 
         for (i, &(block_idx, chunk_id)) in blocks.iter().enumerate() {
-            let valid_tokens = self.verify_parked_entry(block_idx, chunk_id)?;
+            let meta = self.verify_parked_entry(block_idx, chunk_id)?;
+            let valid_tokens = meta.valid_tokens;
             expected_tokens.push(valid_tokens);
-            let key = block_park_key(
-                self.entry_id,
-                block_idx,
-                chunk_id,
-                &self.layout,
-                valid_tokens,
-            )?;
-            if let Some(ram_hit) = self.store.peek_exact(&key) {
+            if let Some(ram_hit) = self.store.peek_exact(&meta.park_key) {
                 results[i] = Some((valid_tokens, ram_hit));
             } else {
                 nvme_indices.push(i);
@@ -4931,14 +4908,10 @@ impl DormantRecallStage {
         let mut ram_keys = Vec::new();
         let mut nvme_pending: Vec<(usize, usize, ChunkId, usize)> = Vec::new();
         for (idx, &(block_idx, chunk_id)) in promotions.iter().enumerate() {
-            let valid_tokens = self.verify_parked_entry(block_idx, chunk_id)?;
-            let key = block_park_key(
-                self.entry_id,
-                block_idx,
-                chunk_id,
-                &self.layout,
-                valid_tokens,
-            )?;
+            let (valid_tokens, key) = {
+                let meta = self.verify_parked_entry(block_idx, chunk_id)?;
+                (meta.valid_tokens, meta.park_key.clone())
+            };
             if let Some((_, payload)) = self.store.restore(&key.tokens, &key.identity) {
                 verify_payload_digest(&payload)?;
                 ram_keys.push(key);
@@ -5142,11 +5115,24 @@ fn profile_for(k_format: KvFormat, v_format: Option<KvFormat>) -> ParkProfile {
 }
 
 #[cfg(feature = "native-cuda")]
-fn block_park_key(
+fn park_key_cache_config_digest(layout: &BlockPlaneLayout) -> [u8; 32] {
+    let mut cfg_hasher = Sha256::new();
+    cfg_hasher.update(encode_kv_format_tag(layout.k_format()));
+    cfg_hasher.update(encode_optional_kv_format_tag(layout.v_format()));
+    cfg_hasher.update(layout.shape().heads_kv.to_le_bytes());
+    cfg_hasher.update(layout.shape().head_dim.to_le_bytes());
+    cfg_hasher.update((layout.capacity() as u64).to_le_bytes());
+    cfg_hasher.update((layout.block_tokens() as u64).to_le_bytes());
+    cfg_hasher.finalize().into()
+}
+
+#[cfg(feature = "native-cuda")]
+fn block_park_key_with_config(
     entry_id: u64,
     block_idx: usize,
     chunk_id: ChunkId,
-    layout: &BlockPlaneLayout,
+    cache_config: [u8; 32],
+    profile: ParkProfile,
     valid_tokens: usize,
 ) -> Result<ParkKey, EngError> {
     let block_u32 = u32::try_from(block_idx).map_err(|_| bad_request("block_idx overflows u32"))?;
@@ -5157,26 +5143,35 @@ fn block_park_key(
     tmpl_hasher.update((valid_tokens as u64).to_le_bytes());
     let template: [u8; 32] = tmpl_hasher.finalize().into();
 
-    let mut cfg_hasher = Sha256::new();
-    cfg_hasher.update(encode_kv_format_tag(layout.k_format()));
-    cfg_hasher.update(encode_optional_kv_format_tag(layout.v_format()));
-    cfg_hasher.update(layout.shape().heads_kv.to_le_bytes());
-    cfg_hasher.update(layout.shape().head_dim.to_le_bytes());
-    cfg_hasher.update((layout.capacity() as u64).to_le_bytes());
-    cfg_hasher.update((layout.block_tokens() as u64).to_le_bytes());
-    let cache_config: [u8; 32] = cfg_hasher.finalize().into();
-
     Ok(ParkKey {
         identity: ParkIdentity {
             model: chunk_id,
             template,
             cache_config,
             format: PARK_FORMAT_VERSION,
-            profile: profile_for(layout.k_format(), layout.v_format()),
+            profile,
             images: Vec::new(),
         },
         tokens: vec![block_u32],
     })
+}
+
+#[cfg(all(test, feature = "native-cuda"))]
+fn block_park_key(
+    entry_id: u64,
+    block_idx: usize,
+    chunk_id: ChunkId,
+    layout: &BlockPlaneLayout,
+    valid_tokens: usize,
+) -> Result<ParkKey, EngError> {
+    block_park_key_with_config(
+        entry_id,
+        block_idx,
+        chunk_id,
+        park_key_cache_config_digest(layout),
+        profile_for(layout.k_format(), layout.v_format()),
+        valid_tokens,
+    )
 }
 
 #[cfg(test)]
@@ -8958,5 +8953,49 @@ mod cuda_tests {
             ),
             (0, 0, 0)
         );
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn cached_park_key_matches_block_park_key_and_has_constant_byte_len() {
+        let layout = BlockPlaneLayout::symmetric(
+            KvFormat::Int8 {
+                group: 32,
+                scale_bytes: 2,
+            },
+            KvRowShape {
+                heads_kv: 2,
+                head_dim: 256,
+            },
+            524_288,
+            128,
+        )
+        .expect("layout");
+        let cfg_digest = park_key_cache_config_digest(&layout);
+        let profile = profile_for(layout.k_format(), layout.v_format());
+        let expected_len = block_park_key(1, 0, [0; 32], &layout, 128)
+            .expect("base key")
+            .byte_len();
+        for &(entry_id, block_idx, valid_tokens) in &[
+            (1u64, 0usize, 128usize),
+            (1, 4095, 128),
+            (7, 13, 42),
+            (10, 3583, 1),
+        ] {
+            let cid = chunk_id_of(block_idx + entry_id as usize);
+            let direct =
+                block_park_key(entry_id, block_idx, cid, &layout, valid_tokens).expect("direct");
+            let cached = block_park_key_with_config(
+                entry_id,
+                block_idx,
+                cid,
+                cfg_digest,
+                profile,
+                valid_tokens,
+            )
+            .expect("cached");
+            assert_eq!(cached, direct);
+            assert_eq!(cached.byte_len(), expected_len);
+        }
     }
 }
