@@ -7,24 +7,25 @@
 //!
 //! Computes exact FP32 online-softmax partial statistics `(m, l, acc)` directly over
 //! host-RAM-resident `Int8G32` KV blocks without transferring cold KV bytes over PCIe.
+//! Supports all power-of-two head dimensions `D in {64, 128, 256}` and arbitrary GQA
+//! ratios `G >= 1` (partitioned into register-blocked chunks of up to 8 query heads) so
+//! Qwen3.5/3.6, SenseNova, Flint, MiniCPM5, Nemotron, and other shared-KV families share
+//! one vectorized implementation.
 //!
 //! Data-locality and roofline design (zero double-scan, full DDR5 throughput even on
 //! uniform / QK-Norm attention distributions):
-//! - Phase 1 (`Q·K`): 4-head × 4-token register-blocked FP32 micro-kernel (21 ZMM registers,
-//!   zero stack spills) cuts L1d query loads by 4× and feeds 16 independent FMA chains per pass.
+//! - Phase 1 (`Q·K`): register-blocked 4-head × 4-token FP32 micro-kernel (<= 21 ZMMs,
+//!   zero stack spills) cuts L1d query loads by 4× and feeds independent FMA chains per pass.
 //! - Phase 2 (`softmax`): vectorized AVX-512 `exp_f32x16` (`vscalefps` + degree-5 Cody-Waite
-//!   Taylor polynomial, `< 2.5e-6` relative error) replaces scalar `libm::expf` (`>16×` faster),
+//!   Taylor polynomial, `< 2.5e-6` relative error) replaces scalar `libm::expf`,
 //!   skipping any head or block whose peak sits `< m_run - 24.0` (`exp(-24) = 3.775e-11`).
-//! - Phase 3 (`P·V`): 32-token L1d-tiled register-blocked accumulator loop holds all 8 query
-//!   heads' `acc` chunks in 8 ZMM registers across each 32-token tile (`32×` fewer L1d `acc`
-//!   loads/stores) while skipping individual zero-weight tokens via a `u128` bitmask.
-//! - Accumulators live in L1d-resident stack arrays across all blocks in a worker's slice.
-//! - Unsafe scope is confined strictly to four sites (3 fixed-length array load/store wrappers
-//!   plus 1 runtime-feature-checked dispatch call, verified by
-//!   `unsafe_is_confined_to_the_avx2_module`).
+//! - Phase 3 (`P·V`): 32-token L1d-tiled register-blocked accumulator loop holds all active
+//!   query heads' `acc` chunks in ZMM registers across each 32-token tile while skipping
+//!   zero-weight tokens via a `u128` bitmask.
+//! - Unsafe scope is strictly confined and bounded by `unsafe_is_confined_to_the_avx2_module`.
 
 #[cfg(target_arch = "x86_64")]
-pub(crate) use imp::{attend_blocks_g8_d256, supported};
+pub(crate) use imp::{attend_blocks, supported};
 
 #[cfg(not(target_arch = "x86_64"))]
 pub(crate) fn supported() -> bool {
@@ -33,8 +34,10 @@ pub(crate) fn supported() -> bool {
 
 #[cfg(not(target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn attend_blocks_g8_d256(
+pub(crate) fn attend_blocks(
     _n_kv_head: usize,
+    _gqa: usize,
+    _head_dim: usize,
     _q_scaled: &[f32],
     _blocks: &[super::kv8_cpu_attn::Kv8ColdBlockRef<'_>],
     _k_only_max: bool,
@@ -51,11 +54,11 @@ mod imp {
 
     use super::super::kv8_cpu_attn::Kv8ColdBlockRef;
 
-    const GROUP: usize = 8;
-    const HEAD_DIM: usize = 256;
+    const MAX_CHUNK_G: usize = 8;
     const QUANT: usize = 32;
-    const SCALES_PER_ROW: usize = HEAD_DIM / QUANT;
     const MAX_BLOCK_TOKENS: usize = 128;
+    /// L2/L1-friendly block tile size when a KV head serves `G > 8` query heads (`e.g. G = 16`).
+    const MULTI_PASS_BLOCK_TILE: usize = 16;
     /// Exact tail cutoff: `exp(-24.0) = 3.775e-11`, so even 500,000 skipped tokens contribute
     /// `< 1.9e-5` worst-case unnormalized weight (and `< 1e-8` on realistic attention tails).
     const LOGIT_SKIP_CUTOFF: f32 = -24.0;
@@ -108,6 +111,23 @@ mod imp {
         ]
     }
 
+    #[inline]
+    #[target_feature(enable = "avx512f,f16c")]
+    fn load_f16_scales<const SCALES_PER_ROW: usize>(bytes: &[u8]) -> [f32; SCALES_PER_ROW] {
+        let need = SCALES_PER_ROW * 2;
+        const { assert!(MAX_BLOCK_TOKENS == 128) };
+        let full = if need == 16 {
+            load_f16x8_as_f32(bytes[..16].try_into().unwrap())
+        } else {
+            let mut raw = [0u8; 16];
+            raw[..need].copy_from_slice(&bytes[..need]);
+            load_f16x8_as_f32(&raw)
+        };
+        let mut out = [0.0f32; SCALES_PER_ROW];
+        out.copy_from_slice(&full[..SCALES_PER_ROW]);
+        out
+    }
+
     /// Vectorized 16-wide `exp(x)` for non-positive softmax deltas (`x <= 0.0`) using Cody-Waite
     /// range reduction, degree-5 Taylor polynomial, and native `vscalefps`.
     /// Preserves `NaN` propagation and returns `0.0` cleanly for `x < -87.33`.
@@ -120,7 +140,6 @@ mod imp {
         let lo_clamp = _mm512_set1_ps(-88.0_f32);
         let zero = _mm512_setzero_ps();
 
-        // Clamp underflow while keeping NaN intact via mask (cmp_ps with _CMP_LT_OQ is false on NaN).
         let under = _mm512_cmp_ps_mask::<_CMP_LT_OQ>(x, lo_clamp);
         let xc = _mm512_mask_mov_ps(x, under, lo_clamp);
 
@@ -184,11 +203,13 @@ mod imp {
         ]
     }
 
-    /// Accumulates a slice of `Int8G32` KV blocks (`valid_tokens <= 128`, `G = 8`, `D = 256`) into
-    /// `(m_run, l_run, acc)` using 512-bit SIMD instructions.
+    /// Accumulates a slice of `Int8G32` KV blocks (`valid_tokens <= 128`, `D in {64, 128, 256}`,
+    /// arbitrary `gqa >= 1`) into `(m_run, l_run, acc)` using 512-bit SIMD instructions.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn attend_blocks_g8_d256(
+    pub(crate) fn attend_blocks(
         n_kv_head: usize,
+        gqa: usize,
+        head_dim: usize,
         q_scaled: &[f32],
         blocks: &[Kv8ColdBlockRef<'_>],
         k_only_max: bool,
@@ -197,7 +218,39 @@ mod imp {
         acc: &mut [f32],
     ) {
         assert!(supported());
-        let n_head = n_kv_head * GROUP;
+        assert!(gqa >= 1);
+        match head_dim {
+            64 => attend_blocks_dim::<64, 2>(
+                n_kv_head, gqa, q_scaled, blocks, k_only_max, m_run, l_run, acc,
+            ),
+            128 => attend_blocks_dim::<128, 4>(
+                n_kv_head, gqa, q_scaled, blocks, k_only_max, m_run, l_run, acc,
+            ),
+            256 => attend_blocks_dim::<256, 8>(
+                n_kv_head, gqa, q_scaled, blocks, k_only_max, m_run, l_run, acc,
+            ),
+            _ => unreachable!(
+                "kv8_cpu_attn_avx512 supports head_dim in {{64, 128, 256}}, got {head_dim}"
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attend_blocks_dim<const HEAD_DIM: usize, const SCALES_PER_ROW: usize>(
+        n_kv_head: usize,
+        gqa: usize,
+        q_scaled: &[f32],
+        blocks: &[Kv8ColdBlockRef<'_>],
+        k_only_max: bool,
+        m_run: &mut [f32],
+        l_run: &mut [f32],
+        acc: &mut [f32],
+    ) {
+        const {
+            assert!(HEAD_DIM == SCALES_PER_ROW * QUANT);
+            assert!(HEAD_DIM.is_multiple_of(16));
+        }
+        let n_head = n_kv_head * gqa;
         assert!(q_scaled.len() >= n_head * HEAD_DIM);
         assert!(m_run.len() >= n_head);
         if !k_only_max {
@@ -206,22 +259,22 @@ mod imp {
         }
         // SAFETY: `supported()` verified avx512f/bw/vl/f16c/fma on this CPU.
         unsafe {
-            attend_blocks_g8_d256_avx512(
-                n_kv_head, q_scaled, blocks, k_only_max, m_run, l_run, acc,
+            attend_blocks_dim_avx512::<HEAD_DIM, SCALES_PER_ROW>(
+                n_kv_head, gqa, q_scaled, blocks, k_only_max, m_run, l_run, acc,
             );
         }
     }
 
-    /// 4-head × 4-token register-blocked FP32 Q·K micro-kernel (21 ZMMs, zero spills).
+    /// 4-head × 4-token register-blocked FP32 Q·K micro-kernel (<= 21 ZMMs, zero spills).
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
-    fn qk_4heads_4tokens(
-        q4_chunks: &[[f32; 16]],
+    fn qk_4heads_4tokens<const HEAD_DIM: usize, const SCALES_PER_ROW: usize>(
+        q_heads: [&[[f32; 16]]; 4],
         k_codes4: &[u8],
-        ks0: &[f32; 8],
-        ks1: &[f32; 8],
-        ks2: &[f32; 8],
-        ks3: &[f32; 8],
+        ks0: &[f32; SCALES_PER_ROW],
+        ks1: &[f32; SCALES_PER_ROW],
+        ks2: &[f32; SCALES_PER_ROW],
+        ks3: &[f32; SCALES_PER_ROW],
     ) -> [[f32; 4]; 4] {
         let mut d00 = _mm512_setzero_ps();
         let mut d01 = _mm512_setzero_ps();
@@ -272,25 +325,25 @@ mod imp {
                     s3,
                 );
 
-                let q0 = load_f32x16(&q4_chunks[c]);
+                let q0 = load_f32x16(&q_heads[0][c]);
                 d00 = _mm512_fmadd_ps(q0, k0, d00);
                 d01 = _mm512_fmadd_ps(q0, k1, d01);
                 d02 = _mm512_fmadd_ps(q0, k2, d02);
                 d03 = _mm512_fmadd_ps(q0, k3, d03);
 
-                let q1 = load_f32x16(&q4_chunks[16 + c]);
+                let q1 = load_f32x16(&q_heads[1][c]);
                 d10 = _mm512_fmadd_ps(q1, k0, d10);
                 d11 = _mm512_fmadd_ps(q1, k1, d11);
                 d12 = _mm512_fmadd_ps(q1, k2, d12);
                 d13 = _mm512_fmadd_ps(q1, k3, d13);
 
-                let q2 = load_f32x16(&q4_chunks[32 + c]);
+                let q2 = load_f32x16(&q_heads[2][c]);
                 d20 = _mm512_fmadd_ps(q2, k0, d20);
                 d21 = _mm512_fmadd_ps(q2, k1, d21);
                 d22 = _mm512_fmadd_ps(q2, k2, d22);
                 d23 = _mm512_fmadd_ps(q2, k3, d23);
 
-                let q3 = load_f32x16(&q4_chunks[48 + c]);
+                let q3 = load_f32x16(&q_heads[3][c]);
                 d30 = _mm512_fmadd_ps(q3, k0, d30);
                 d31 = _mm512_fmadd_ps(q3, k1, d31);
                 d32 = _mm512_fmadd_ps(q3, k2, d32);
@@ -306,98 +359,207 @@ mod imp {
     }
 
     #[inline]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,fma")]
+    fn qk_4heads_1token<const SCALES_PER_ROW: usize>(
+        q_heads: [&[[f32; 16]]; 4],
+        k_chunks: &[[u8; 16]],
+        ks: &[f32; SCALES_PER_ROW],
+    ) -> [f32; 4] {
+        let mut d0 = _mm512_setzero_ps();
+        let mut d1 = _mm512_setzero_ps();
+        let mut d2 = _mm512_setzero_ps();
+        let mut d3 = _mm512_setzero_ps();
+        for (grp, &k_scale) in ks.iter().enumerate() {
+            let s_vec = _mm512_set1_ps(k_scale);
+            for half in 0..2 {
+                let c = grp * 2 + half;
+                let k = _mm512_mul_ps(
+                    _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(load_i8x16(&k_chunks[c]))),
+                    s_vec,
+                );
+                d0 = _mm512_fmadd_ps(load_f32x16(&q_heads[0][c]), k, d0);
+                d1 = _mm512_fmadd_ps(load_f32x16(&q_heads[1][c]), k, d1);
+                d2 = _mm512_fmadd_ps(load_f32x16(&q_heads[2][c]), k, d2);
+                d3 = _mm512_fmadd_ps(load_f32x16(&q_heads[3][c]), k, d3);
+            }
+        }
+        reduce4_f32x16(d0, d1, d2, d3)
+    }
+
+    #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
     #[allow(clippy::too_many_arguments)]
-    fn attend_one_kv_head_block(
+    fn pv_accumulate_tile<
+        const HEAD_DIM: usize,
+        const SCALES_PER_ROW: usize,
+        const EIGHT_HEADS: bool,
+    >(
+        n_act: usize,
+        active_idx: &[usize; 32],
+        vs_tile: &[[f32; SCALES_PER_ROW]; 32],
+        v_codes: &[u8],
+        probs: &[[f32; MAX_BLOCK_TOKENS]; MAX_CHUNK_G],
+        acc: &mut [[f32; HEAD_DIM]; MAX_CHUNK_G],
+    ) {
+        let [a0, a1, a2, a3, a4, a5, a6, a7] = acc;
+        let (a0c, _) = a0.as_chunks_mut::<16>();
+        let (a1c, _) = a1.as_chunks_mut::<16>();
+        let (a2c, _) = a2.as_chunks_mut::<16>();
+        let (a3c, _) = a3.as_chunks_mut::<16>();
+        let (a4c, _) = a4.as_chunks_mut::<16>();
+        let (a5c, _) = a5.as_chunks_mut::<16>();
+        let (a6c, _) = a6.as_chunks_mut::<16>();
+        let (a7c, _) = a7.as_chunks_mut::<16>();
+
+        #[allow(clippy::needless_range_loop)]
+        for grp in 0..SCALES_PER_ROW {
+            for half in 0..2 {
+                let c = grp * 2 + half;
+                let mut z0 = load_f32x16(&a0c[c]);
+                let mut z1 = load_f32x16(&a1c[c]);
+                let mut z2 = load_f32x16(&a2c[c]);
+                let mut z3 = load_f32x16(&a3c[c]);
+                let (mut z4, mut z5, mut z6, mut z7) = if EIGHT_HEADS {
+                    (
+                        load_f32x16(&a4c[c]),
+                        load_f32x16(&a5c[c]),
+                        load_f32x16(&a6c[c]),
+                        load_f32x16(&a7c[c]),
+                    )
+                } else {
+                    let z = _mm512_setzero_ps();
+                    (z, z, z, z)
+                };
+
+                let byte_off = c * 16;
+                for i in 0..n_act {
+                    let t = active_idx[i];
+                    let v_ptr: &[u8; 16] = v_codes
+                        [t * HEAD_DIM + byte_off..t * HEAD_DIM + byte_off + 16]
+                        .try_into()
+                        .unwrap();
+                    let v16 = _mm512_mul_ps(
+                        _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(load_i8x16(v_ptr))),
+                        _mm512_set1_ps(vs_tile[i][grp]),
+                    );
+                    z0 = _mm512_fmadd_ps(_mm512_set1_ps(probs[0][t]), v16, z0);
+                    z1 = _mm512_fmadd_ps(_mm512_set1_ps(probs[1][t]), v16, z1);
+                    z2 = _mm512_fmadd_ps(_mm512_set1_ps(probs[2][t]), v16, z2);
+                    z3 = _mm512_fmadd_ps(_mm512_set1_ps(probs[3][t]), v16, z3);
+                    if EIGHT_HEADS {
+                        z4 = _mm512_fmadd_ps(_mm512_set1_ps(probs[4][t]), v16, z4);
+                        z5 = _mm512_fmadd_ps(_mm512_set1_ps(probs[5][t]), v16, z5);
+                        z6 = _mm512_fmadd_ps(_mm512_set1_ps(probs[6][t]), v16, z6);
+                        z7 = _mm512_fmadd_ps(_mm512_set1_ps(probs[7][t]), v16, z7);
+                    }
+                }
+
+                store_f32x16(&mut a0c[c], z0);
+                store_f32x16(&mut a1c[c], z1);
+                store_f32x16(&mut a2c[c], z2);
+                store_f32x16(&mut a3c[c], z3);
+                if EIGHT_HEADS {
+                    store_f32x16(&mut a4c[c], z4);
+                    store_f32x16(&mut a5c[c], z5);
+                    store_f32x16(&mut a6c[c], z6);
+                    store_f32x16(&mut a7c[c], z7);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
+    #[allow(clippy::too_many_arguments)]
+    fn attend_one_kv_head_block<const HEAD_DIM: usize, const SCALES_PER_ROW: usize>(
+        chunk_g: usize,
         valid_tokens: usize,
-        q_chunks: &[[f32; 16]],
+        q_chunk_raw: &[f32],
         k_codes: &[u8],
         k_scales: &[u8],
         v_codes: &[u8],
         v_scales: &[u8],
         k_only_max: bool,
-        m_run: &mut [f32; GROUP],
-        l_run: &mut [f32; GROUP],
-        acc: &mut [[f32; HEAD_DIM]; GROUP],
+        m_run: &mut [f32; MAX_CHUNK_G],
+        l_run: &mut [f32; MAX_CHUNK_G],
+        acc: &mut [[f32; HEAD_DIM]; MAX_CHUNK_G],
     ) {
-        let mut scores = [[0.0f32; MAX_BLOCK_TOKENS]; GROUP];
-        let mut block_max = [f32::NEG_INFINITY; GROUP];
+        let q_chunks_per_head = HEAD_DIM / 16;
+        let (all_q, _) = q_chunk_raw[..chunk_g * HEAD_DIM].as_chunks::<16>();
+        let qh = |g: usize| -> &[[f32; 16]] {
+            let idx = g.min(chunk_g - 1);
+            &all_q[idx * q_chunks_per_head..(idx + 1) * q_chunks_per_head]
+        };
+        let q_lo = [qh(0), qh(1), qh(2), qh(3)];
+        let has_hi = chunk_g > 4;
+        let q_hi = [qh(4), qh(5), qh(6), qh(7)];
 
-        // Phase 1: 4-head × 4-token register-blocked exact FP32 Q·K (4× fewer L1d query loads).
+        let scale_bytes = SCALES_PER_ROW * 2;
+        let mut scores = [[0.0f32; MAX_BLOCK_TOKENS]; MAX_CHUNK_G];
+        let mut block_max = [f32::NEG_INFINITY; MAX_CHUNK_G];
+
+        // Phase 1: 4-head × 4-token register-blocked exact FP32 Q·K.
         let mut t = 0usize;
         while t + 4 <= valid_tokens {
-            let ks0 = load_f16x8_as_f32(k_scales[t * 16..(t + 1) * 16].try_into().unwrap());
-            let ks1 = load_f16x8_as_f32(k_scales[(t + 1) * 16..(t + 2) * 16].try_into().unwrap());
-            let ks2 = load_f16x8_as_f32(k_scales[(t + 2) * 16..(t + 3) * 16].try_into().unwrap());
-            let ks3 = load_f16x8_as_f32(k_scales[(t + 3) * 16..(t + 4) * 16].try_into().unwrap());
+            let ks0 = load_f16_scales::<SCALES_PER_ROW>(&k_scales[t * scale_bytes..]);
+            let ks1 = load_f16_scales::<SCALES_PER_ROW>(&k_scales[(t + 1) * scale_bytes..]);
+            let ks2 = load_f16_scales::<SCALES_PER_ROW>(&k_scales[(t + 2) * scale_bytes..]);
+            let ks3 = load_f16_scales::<SCALES_PER_ROW>(&k_scales[(t + 3) * scale_bytes..]);
             let k4 = &k_codes[t * HEAD_DIM..(t + 4) * HEAD_DIM];
 
-            let lo = qk_4heads_4tokens(&q_chunks[0..64], k4, &ks0, &ks1, &ks2, &ks3);
-            let hi = qk_4heads_4tokens(&q_chunks[64..128], k4, &ks0, &ks1, &ks2, &ks3);
-
-            for g in 0..4 {
+            let lo =
+                qk_4heads_4tokens::<HEAD_DIM, SCALES_PER_ROW>(q_lo, k4, &ks0, &ks1, &ks2, &ks3);
+            let lo_limit = chunk_g.min(4);
+            for g in 0..lo_limit {
                 for j in 0..4 {
                     let s = lo[g][j];
                     scores[g][t + j] = s;
                     if s > block_max[g] || s.is_nan() {
                         block_max[g] = s;
                     }
-                    let sh = hi[g][j];
-                    scores[4 + g][t + j] = sh;
-                    if sh > block_max[4 + g] || sh.is_nan() {
-                        block_max[4 + g] = sh;
+                }
+            }
+            if has_hi {
+                let hi =
+                    qk_4heads_4tokens::<HEAD_DIM, SCALES_PER_ROW>(q_hi, k4, &ks0, &ks1, &ks2, &ks3);
+                for g in 0..(chunk_g - 4) {
+                    for j in 0..4 {
+                        let sh = hi[g][j];
+                        scores[4 + g][t + j] = sh;
+                        if sh > block_max[4 + g] || sh.is_nan() {
+                            block_max[4 + g] = sh;
+                        }
                     }
                 }
             }
             t += 4;
         }
         while t < valid_tokens {
-            let ks_arr = load_f16x8_as_f32(k_scales[t * 16..(t + 1) * 16].try_into().unwrap());
-            let mut d0 = _mm512_setzero_ps();
-            let mut d1 = _mm512_setzero_ps();
-            let mut d2 = _mm512_setzero_ps();
-            let mut d3 = _mm512_setzero_ps();
-            let mut d4 = _mm512_setzero_ps();
-            let mut d5 = _mm512_setzero_ps();
-            let mut d6 = _mm512_setzero_ps();
-            let mut d7 = _mm512_setzero_ps();
-
+            let ks_arr = load_f16_scales::<SCALES_PER_ROW>(&k_scales[t * scale_bytes..]);
             let (k_chunks, _) = k_codes[t * HEAD_DIM..(t + 1) * HEAD_DIM].as_chunks::<16>();
-            for (grp, &k_scale) in ks_arr.iter().enumerate() {
-                let s_vec = _mm512_set1_ps(k_scale);
-                for half in 0..2 {
-                    let c = grp * 2 + half;
-                    let k = _mm512_mul_ps(
-                        _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(load_i8x16(&k_chunks[c]))),
-                        s_vec,
-                    );
-                    d0 = _mm512_fmadd_ps(load_f32x16(&q_chunks[c]), k, d0);
-                    d1 = _mm512_fmadd_ps(load_f32x16(&q_chunks[16 + c]), k, d1);
-                    d2 = _mm512_fmadd_ps(load_f32x16(&q_chunks[32 + c]), k, d2);
-                    d3 = _mm512_fmadd_ps(load_f32x16(&q_chunks[48 + c]), k, d3);
-                    d4 = _mm512_fmadd_ps(load_f32x16(&q_chunks[64 + c]), k, d4);
-                    d5 = _mm512_fmadd_ps(load_f32x16(&q_chunks[80 + c]), k, d5);
-                    d6 = _mm512_fmadd_ps(load_f32x16(&q_chunks[96 + c]), k, d6);
-                    d7 = _mm512_fmadd_ps(load_f32x16(&q_chunks[112 + c]), k, d7);
-                }
-            }
-            let r03 = reduce4_f32x16(d0, d1, d2, d3);
-            let r47 = reduce4_f32x16(d4, d5, d6, d7);
-            let row_dots = [
-                r03[0], r03[1], r03[2], r03[3], r47[0], r47[1], r47[2], r47[3],
-            ];
-            for g in 0..GROUP {
-                let s = row_dots[g];
+            let r03 = qk_4heads_1token::<SCALES_PER_ROW>(q_lo, k_chunks, &ks_arr);
+            for g in 0..chunk_g.min(4) {
+                let s = r03[g];
                 scores[g][t] = s;
                 if s > block_max[g] || s.is_nan() {
                     block_max[g] = s;
+                }
+            }
+            if has_hi {
+                let r47 = qk_4heads_1token::<SCALES_PER_ROW>(q_hi, k_chunks, &ks_arr);
+                for g in 0..(chunk_g - 4) {
+                    let s = r47[g];
+                    scores[4 + g][t] = s;
+                    if s > block_max[4 + g] || s.is_nan() {
+                        block_max[4 + g] = s;
+                    }
                 }
             }
             t += 1;
         }
 
         if k_only_max {
-            for g in 0..GROUP {
+            for g in 0..chunk_g {
                 if block_max[g] > m_run[g] || block_max[g].is_nan() {
                     m_run[g] = block_max[g];
                 }
@@ -407,7 +569,7 @@ mod imp {
 
         // Exact block-level V & exp() skip when all heads sit below `m_run - 24.0`.
         let mut active_heads_mask: u8 = 0;
-        for g in 0..GROUP {
+        for g in 0..chunk_g {
             let cutoff = m_run[g] + LOGIT_SKIP_CUTOFF;
             if block_max[g] >= cutoff || block_max[g].is_nan() || cutoff.is_nan() {
                 active_heads_mask |= 1u8 << g;
@@ -418,14 +580,14 @@ mod imp {
         }
 
         // Phase 2: vectorized AVX-512 `exp_f32x16_nonpos` softmax + active-token bitmask.
-        let mut probs = [[0.0f32; MAX_BLOCK_TOKENS]; GROUP];
+        let mut probs = [[0.0f32; MAX_BLOCK_TOKENS]; MAX_CHUNK_G];
         let mut active_tokens: u128 = 0;
         let full_blocks16 = valid_tokens / 16;
         let tail_start = full_blocks16 * 16;
         let cutoff_vec = _mm512_set1_ps(LOGIT_SKIP_CUTOFF);
         let zero_vec = _mm512_setzero_ps();
 
-        for g in 0..GROUP {
+        for g in 0..chunk_g {
             if (active_heads_mask & (1u8 << g)) == 0 {
                 continue;
             }
@@ -454,7 +616,6 @@ mod imp {
             let (p_chunks, _) = probs[g].as_chunks_mut::<16>();
             for b in 0..full_blocks16 {
                 let delta = _mm512_sub_ps(load_f32x16(&s_chunks[b]), m_vec);
-                // Keep lanes where `!(delta < LOGIT_SKIP_CUTOFF)` (true for NaN as well).
                 let keep_mask = _mm512_cmp_ps_mask::<_CMP_NLT_UQ>(delta, cutoff_vec);
                 if keep_mask != 0 {
                     let e = exp_f32x16_nonpos(delta);
@@ -484,20 +645,8 @@ mod imp {
         }
 
         // Phase 3: 32-token L1d-tiled register-blocked P·V accumulation.
-        // Holds all 8 query heads' `acc[0..8][c]` in 8 ZMM registers across each 32-token tile
-        // (eliminating 97% of L1d load/store traffic on `acc` while keeping `v_codes` L1d-hot).
         let mut vs_tile = [[0.0f32; SCALES_PER_ROW]; 32];
         let mut active_idx = [0usize; 32];
-        let [a0, a1, a2, a3, a4, a5, a6, a7] = acc;
-        let (a0c, _) = a0.as_chunks_mut::<16>();
-        let (a1c, _) = a1.as_chunks_mut::<16>();
-        let (a2c, _) = a2.as_chunks_mut::<16>();
-        let (a3c, _) = a3.as_chunks_mut::<16>();
-        let (a4c, _) = a4.as_chunks_mut::<16>();
-        let (a5c, _) = a5.as_chunks_mut::<16>();
-        let (a6c, _) = a6.as_chunks_mut::<16>();
-        let (a7c, _) = a7.as_chunks_mut::<16>();
-
         let mut tile_base = 0usize;
         while tile_base < valid_tokens {
             let tile_bits = ((active_tokens >> tile_base) as u32)
@@ -517,54 +666,28 @@ mod imp {
                 m &= m - 1;
                 let t = tile_base + off;
                 active_idx[n_act] = t;
-                vs_tile[n_act] =
-                    load_f16x8_as_f32(v_scales[t * 16..(t + 1) * 16].try_into().unwrap());
+                vs_tile[n_act] = load_f16_scales::<SCALES_PER_ROW>(&v_scales[t * scale_bytes..]);
                 n_act += 1;
             }
 
-            #[allow(clippy::needless_range_loop)]
-            for grp in 0..SCALES_PER_ROW {
-                for half in 0..2 {
-                    let c = grp * 2 + half;
-                    let mut z0 = load_f32x16(&a0c[c]);
-                    let mut z1 = load_f32x16(&a1c[c]);
-                    let mut z2 = load_f32x16(&a2c[c]);
-                    let mut z3 = load_f32x16(&a3c[c]);
-                    let mut z4 = load_f32x16(&a4c[c]);
-                    let mut z5 = load_f32x16(&a5c[c]);
-                    let mut z6 = load_f32x16(&a6c[c]);
-                    let mut z7 = load_f32x16(&a7c[c]);
-
-                    let byte_off = c * 16;
-                    for i in 0..n_act {
-                        let t = active_idx[i];
-                        let v_ptr: &[u8; 16] = v_codes
-                            [t * HEAD_DIM + byte_off..t * HEAD_DIM + byte_off + 16]
-                            .try_into()
-                            .unwrap();
-                        let v16 = _mm512_mul_ps(
-                            _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(load_i8x16(v_ptr))),
-                            _mm512_set1_ps(vs_tile[i][grp]),
-                        );
-                        z0 = _mm512_fmadd_ps(_mm512_set1_ps(probs[0][t]), v16, z0);
-                        z1 = _mm512_fmadd_ps(_mm512_set1_ps(probs[1][t]), v16, z1);
-                        z2 = _mm512_fmadd_ps(_mm512_set1_ps(probs[2][t]), v16, z2);
-                        z3 = _mm512_fmadd_ps(_mm512_set1_ps(probs[3][t]), v16, z3);
-                        z4 = _mm512_fmadd_ps(_mm512_set1_ps(probs[4][t]), v16, z4);
-                        z5 = _mm512_fmadd_ps(_mm512_set1_ps(probs[5][t]), v16, z5);
-                        z6 = _mm512_fmadd_ps(_mm512_set1_ps(probs[6][t]), v16, z6);
-                        z7 = _mm512_fmadd_ps(_mm512_set1_ps(probs[7][t]), v16, z7);
-                    }
-
-                    store_f32x16(&mut a0c[c], z0);
-                    store_f32x16(&mut a1c[c], z1);
-                    store_f32x16(&mut a2c[c], z2);
-                    store_f32x16(&mut a3c[c], z3);
-                    store_f32x16(&mut a4c[c], z4);
-                    store_f32x16(&mut a5c[c], z5);
-                    store_f32x16(&mut a6c[c], z6);
-                    store_f32x16(&mut a7c[c], z7);
-                }
+            if has_hi {
+                pv_accumulate_tile::<HEAD_DIM, SCALES_PER_ROW, true>(
+                    n_act,
+                    &active_idx,
+                    &vs_tile,
+                    v_codes,
+                    &probs,
+                    acc,
+                );
+            } else {
+                pv_accumulate_tile::<HEAD_DIM, SCALES_PER_ROW, false>(
+                    n_act,
+                    &active_idx,
+                    &vs_tile,
+                    v_codes,
+                    &probs,
+                    acc,
+                );
             }
             tile_base += 32;
         }
@@ -572,8 +695,11 @@ mod imp {
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
     #[allow(clippy::too_many_arguments)]
-    fn attend_blocks_g8_d256_avx512(
+    fn run_head_chunk<const HEAD_DIM: usize, const SCALES_PER_ROW: usize>(
+        kvh: usize,
         n_kv_head: usize,
+        h_start: usize,
+        chunk_g: usize,
         q_scaled: &[f32],
         blocks: &[Kv8ColdBlockRef<'_>],
         k_only_max: bool,
@@ -581,26 +707,88 @@ mod imp {
         l_run: &mut [f32],
         acc: &mut [f32],
     ) {
-        if n_kv_head == 2 {
-            let (q0_chunks, _) = q_scaled[0..GROUP * HEAD_DIM].as_chunks::<16>();
-            let (q1_chunks, _) = q_scaled[GROUP * HEAD_DIM..2 * GROUP * HEAD_DIM].as_chunks::<16>();
-            let mut m0 = [0.0f32; GROUP];
-            let mut m1 = [0.0f32; GROUP];
-            let mut l0 = [0.0f32; GROUP];
-            let mut l1 = [0.0f32; GROUP];
-            let mut acc0 = [[0.0f32; HEAD_DIM]; GROUP];
-            let mut acc1 = [[0.0f32; HEAD_DIM]; GROUP];
-            m0.copy_from_slice(&m_run[0..GROUP]);
-            m1.copy_from_slice(&m_run[GROUP..2 * GROUP]);
+        let mut m_arr = [0.0f32; MAX_CHUNK_G];
+        let mut l_arr = [0.0f32; MAX_CHUNK_G];
+        let mut acc_arr = [[0.0f32; HEAD_DIM]; MAX_CHUNK_G];
+        m_arr[..chunk_g].copy_from_slice(&m_run[h_start..h_start + chunk_g]);
+        if !k_only_max {
+            l_arr[..chunk_g].copy_from_slice(&l_run[h_start..h_start + chunk_g]);
+            for g in 0..chunk_g {
+                acc_arr[g]
+                    .copy_from_slice(&acc[(h_start + g) * HEAD_DIM..(h_start + g + 1) * HEAD_DIM]);
+            }
+        }
+        let q_slice = &q_scaled[h_start * HEAD_DIM..(h_start + chunk_g) * HEAD_DIM];
+
+        for blk in blocks {
+            let vt = blk.valid_tokens;
+            let payload = blk.payload;
+            let k_codes_head = vt * HEAD_DIM;
+            let k_scales_head = vt * SCALES_PER_ROW * 2;
+            let k_codes_total = n_kv_head * k_codes_head;
+            let k_scales_total = n_kv_head * k_scales_head;
+            let v_codes_base = k_codes_total + k_scales_total;
+            let v_scales_base = v_codes_base + k_codes_total;
+
+            attend_one_kv_head_block::<HEAD_DIM, SCALES_PER_ROW>(
+                chunk_g,
+                vt,
+                q_slice,
+                &payload[kvh * k_codes_head..(kvh + 1) * k_codes_head],
+                &payload[k_codes_total + kvh * k_scales_head
+                    ..k_codes_total + (kvh + 1) * k_scales_head],
+                &payload
+                    [v_codes_base + kvh * k_codes_head..v_codes_base + (kvh + 1) * k_codes_head],
+                &payload[v_scales_base + kvh * k_scales_head
+                    ..v_scales_base + (kvh + 1) * k_scales_head],
+                k_only_max,
+                &mut m_arr,
+                &mut l_arr,
+                &mut acc_arr,
+            );
+        }
+
+        m_run[h_start..h_start + chunk_g].copy_from_slice(&m_arr[..chunk_g]);
+        if !k_only_max {
+            l_run[h_start..h_start + chunk_g].copy_from_slice(&l_arr[..chunk_g]);
+            for g in 0..chunk_g {
+                acc[(h_start + g) * HEAD_DIM..(h_start + g + 1) * HEAD_DIM]
+                    .copy_from_slice(&acc_arr[g]);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
+    #[allow(clippy::too_many_arguments)]
+    fn attend_blocks_dim_avx512<const HEAD_DIM: usize, const SCALES_PER_ROW: usize>(
+        n_kv_head: usize,
+        gqa: usize,
+        q_scaled: &[f32],
+        blocks: &[Kv8ColdBlockRef<'_>],
+        k_only_max: bool,
+        m_run: &mut [f32],
+        l_run: &mut [f32],
+        acc: &mut [f32],
+    ) {
+        if n_kv_head == 2 && gqa <= MAX_CHUNK_G {
+            let mut m0 = [0.0f32; MAX_CHUNK_G];
+            let mut m1 = [0.0f32; MAX_CHUNK_G];
+            let mut l0 = [0.0f32; MAX_CHUNK_G];
+            let mut l1 = [0.0f32; MAX_CHUNK_G];
+            let mut acc0 = [[0.0f32; HEAD_DIM]; MAX_CHUNK_G];
+            let mut acc1 = [[0.0f32; HEAD_DIM]; MAX_CHUNK_G];
+            m0[..gqa].copy_from_slice(&m_run[0..gqa]);
+            m1[..gqa].copy_from_slice(&m_run[gqa..2 * gqa]);
             if !k_only_max {
-                l0.copy_from_slice(&l_run[0..GROUP]);
-                l1.copy_from_slice(&l_run[GROUP..2 * GROUP]);
-                for g in 0..GROUP {
+                l0[..gqa].copy_from_slice(&l_run[0..gqa]);
+                l1[..gqa].copy_from_slice(&l_run[gqa..2 * gqa]);
+                for g in 0..gqa {
                     acc0[g].copy_from_slice(&acc[g * HEAD_DIM..(g + 1) * HEAD_DIM]);
-                    acc1[g]
-                        .copy_from_slice(&acc[(GROUP + g) * HEAD_DIM..(GROUP + g + 1) * HEAD_DIM]);
+                    acc1[g].copy_from_slice(&acc[(gqa + g) * HEAD_DIM..(gqa + g + 1) * HEAD_DIM]);
                 }
             }
+            let q0 = &q_scaled[0..gqa * HEAD_DIM];
+            let q1 = &q_scaled[gqa * HEAD_DIM..2 * gqa * HEAD_DIM];
 
             for blk in blocks {
                 let vt = blk.valid_tokens;
@@ -612,9 +800,10 @@ mod imp {
                 let v_codes_base = k_codes_total + k_scales_total;
                 let v_scales_base = v_codes_base + k_codes_total;
 
-                attend_one_kv_head_block(
+                attend_one_kv_head_block::<HEAD_DIM, SCALES_PER_ROW>(
+                    gqa,
                     vt,
-                    q0_chunks,
+                    q0,
                     &payload[0..k_codes_head],
                     &payload[k_codes_total..k_codes_total + k_scales_head],
                     &payload[v_codes_base..v_codes_base + k_codes_head],
@@ -624,9 +813,10 @@ mod imp {
                     &mut l0,
                     &mut acc0,
                 );
-                attend_one_kv_head_block(
+                attend_one_kv_head_block::<HEAD_DIM, SCALES_PER_ROW>(
+                    gqa,
                     vt,
-                    q1_chunks,
+                    q1,
                     &payload[k_codes_head..k_codes_total],
                     &payload[k_codes_total + k_scales_head..v_codes_base],
                     &payload[v_codes_base + k_codes_head..v_scales_base],
@@ -638,66 +828,45 @@ mod imp {
                 );
             }
 
-            m_run[0..GROUP].copy_from_slice(&m0);
-            m_run[GROUP..2 * GROUP].copy_from_slice(&m1);
+            m_run[0..gqa].copy_from_slice(&m0[..gqa]);
+            m_run[gqa..2 * gqa].copy_from_slice(&m1[..gqa]);
             if !k_only_max {
-                l_run[0..GROUP].copy_from_slice(&l0);
-                l_run[GROUP..2 * GROUP].copy_from_slice(&l1);
-                for g in 0..GROUP {
+                l_run[0..gqa].copy_from_slice(&l0[..gqa]);
+                l_run[gqa..2 * gqa].copy_from_slice(&l1[..gqa]);
+                for g in 0..gqa {
                     acc[g * HEAD_DIM..(g + 1) * HEAD_DIM].copy_from_slice(&acc0[g]);
-                    acc[(GROUP + g) * HEAD_DIM..(GROUP + g + 1) * HEAD_DIM]
-                        .copy_from_slice(&acc1[g]);
+                    acc[(gqa + g) * HEAD_DIM..(gqa + g + 1) * HEAD_DIM].copy_from_slice(&acc1[g]);
                 }
             }
             return;
         }
 
+        // Single pass per KV head when `gqa <= 8`; tile `blocks` in cache-hot groups when `gqa > 8`
+        // so all head chunks of a KV head share L1d/L2-resident KV blocks instead of re-streaming RAM.
+        let tile_len = if gqa <= MAX_CHUNK_G {
+            blocks.len().max(1)
+        } else {
+            MULTI_PASS_BLOCK_TILE
+        };
         for kvh in 0..n_kv_head {
-            let h0 = kvh * GROUP;
-            let (q_chunks, _) = q_scaled[h0 * HEAD_DIM..(h0 + GROUP) * HEAD_DIM].as_chunks::<16>();
-            let mut m_arr = [0.0f32; GROUP];
-            let mut l_arr = [0.0f32; GROUP];
-            let mut acc_arr = [[0.0f32; HEAD_DIM]; GROUP];
-            m_arr.copy_from_slice(&m_run[h0..h0 + GROUP]);
-            if !k_only_max {
-                l_arr.copy_from_slice(&l_run[h0..h0 + GROUP]);
-                for g in 0..GROUP {
-                    acc_arr[g].copy_from_slice(&acc[(h0 + g) * HEAD_DIM..(h0 + g + 1) * HEAD_DIM]);
-                }
-            }
-
-            for blk in blocks {
-                let vt = blk.valid_tokens;
-                let payload = blk.payload;
-                let k_codes_head = vt * HEAD_DIM;
-                let k_scales_head = vt * SCALES_PER_ROW * 2;
-                let k_codes_total = n_kv_head * k_codes_head;
-                let k_scales_total = n_kv_head * k_scales_head;
-                let v_codes_base = k_codes_total + k_scales_total;
-                let v_scales_base = v_codes_base + k_codes_total;
-
-                attend_one_kv_head_block(
-                    vt,
-                    q_chunks,
-                    &payload[kvh * k_codes_head..(kvh + 1) * k_codes_head],
-                    &payload[k_codes_total + kvh * k_scales_head
-                        ..k_codes_total + (kvh + 1) * k_scales_head],
-                    &payload[v_codes_base + kvh * k_codes_head
-                        ..v_codes_base + (kvh + 1) * k_codes_head],
-                    &payload[v_scales_base + kvh * k_scales_head
-                        ..v_scales_base + (kvh + 1) * k_scales_head],
-                    k_only_max,
-                    &mut m_arr,
-                    &mut l_arr,
-                    &mut acc_arr,
-                );
-            }
-
-            m_run[h0..h0 + GROUP].copy_from_slice(&m_arr);
-            if !k_only_max {
-                l_run[h0..h0 + GROUP].copy_from_slice(&l_arr);
-                for g in 0..GROUP {
-                    acc[(h0 + g) * HEAD_DIM..(h0 + g + 1) * HEAD_DIM].copy_from_slice(&acc_arr[g]);
+            let h0 = kvh * gqa;
+            for blk_tile in blocks.chunks(tile_len) {
+                let mut g_off = 0usize;
+                while g_off < gqa {
+                    let chunk_g = (gqa - g_off).min(MAX_CHUNK_G);
+                    run_head_chunk::<HEAD_DIM, SCALES_PER_ROW>(
+                        kvh,
+                        n_kv_head,
+                        h0 + g_off,
+                        chunk_g,
+                        q_scaled,
+                        blk_tile,
+                        k_only_max,
+                        m_run,
+                        l_run,
+                        acc,
+                    );
+                    g_off += chunk_g;
                 }
             }
         }

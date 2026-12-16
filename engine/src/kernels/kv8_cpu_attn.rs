@@ -268,7 +268,10 @@ impl Kv8CpuAttnEngine {
 
         let q_scaled: Vec<f32> = q[..q_len].iter().map(|&v| v * scale).collect();
         let gqa = n_head / n_kv_head;
-        let use_avx512 = !self.force_scalar && avx512::supported() && gqa == 8 && head_dim == 256;
+        let use_avx512 = !self.force_scalar
+            && avx512::supported()
+            && matches!(head_dim, 64 | 128 | 256)
+            && gqa >= 1;
 
         let n_chunks = self.pool.threads().min(blocks.len()).max(1);
 
@@ -280,8 +283,10 @@ impl Kv8CpuAttnEngine {
             let probe = [blocks[0], blocks[blocks.len() - 1]];
             let mut dummy_l = [];
             let mut dummy_acc = [];
-            avx512::attend_blocks_g8_d256(
+            avx512::attend_blocks(
                 n_kv_head,
+                gqa,
+                head_dim,
                 &q_scaled,
                 &probe,
                 true,
@@ -299,8 +304,10 @@ impl Kv8CpuAttnEngine {
             local.reset_with_seed(n_head, n_kv_head, head_dim, &m_seed);
             if use_avx512 {
                 let p = &mut *local;
-                avx512::attend_blocks_g8_d256(
+                avx512::attend_blocks(
                     n_kv_head,
+                    gqa,
+                    head_dim,
                     &q_scaled,
                     &blocks[start..end],
                     false,
@@ -838,7 +845,7 @@ mod tests {
             .expect("empty");
         assert_eq!(empty, Kv8CpuPartial::empty(16, 2, 256));
 
-        // Non-AVX-512 geometry (G=4, D=128) executes cleanly on scalar fallback and merges with empty.
+        // Geometry (G=4, D=128) executes cleanly on AVX-512 / scalar and merges with empty.
         let q_g4: Vec<f32> = (0..8 * 128)
             .map(|i| ((i % 19) as f32 - 9.0) * 0.03)
             .collect();
@@ -860,6 +867,90 @@ mod tests {
         merged.merge_from(&p_g4);
         assert_eq!(merged, p_g4);
         assert!(merged.finalize_output().iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn cross_family_geometries_match_scalar_reference() {
+        let geometries = [
+            // SenseNova / Qwen3.5: G=4, D=256
+            ("sensenova-g4-d256", 16usize, 4usize, 256usize, 20usize),
+            // Flint: G=8, D=128
+            ("flint-g8-d128", 32usize, 4usize, 128usize, 22usize),
+            // Partial high half (5..=7): G=6, D=128
+            ("partial-hi-g6-d128", 12usize, 2usize, 128usize, 20usize),
+            // MiniCPM5: G=16, D=128 (exercises G > 8 chunking and 16-block L2 tiling)
+            ("minicpm5-g16-d128", 32usize, 2usize, 128usize, 38usize),
+            // Odd GQA ratio + tail token count: G=3, D=128
+            ("odd-g3-d128", 6usize, 2usize, 128usize, 19usize),
+            // Compact D=64 G=2
+            ("compact-g2-d64", 4usize, 2usize, 64usize, 18usize),
+        ];
+
+        let scalar_1t = Kv8CpuAttnEngine::new_with_scalar_override(1, true).expect("scalar");
+        let fast_4t = Kv8CpuAttnEngine::new(4).expect("fast 4t");
+
+        for (label, n_head, n_kv_head, head_dim, n_blocks) in geometries {
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            let base_dir: Vec<f32> = (0..head_dim)
+                .map(|d| if d % 3 == 0 { 1.1 } else { -0.8 })
+                .collect();
+            let mut q = vec![0.0f32; n_head * head_dim];
+            for h in 0..n_head {
+                for d in 0..head_dim {
+                    q[h * head_dim + d] = base_dir[d] * (1.0 + 0.025 * (h as f32));
+                }
+            }
+            let mut payloads: Vec<(usize, Vec<u8>)> = (0..n_blocks)
+                .map(|i| {
+                    let vt = if i + 1 == n_blocks { 73 } else { 128 };
+                    (vt, synth_q8_block(n_kv_head, head_dim, vt, 700 + i as u64))
+                })
+                .collect();
+            plant_peak_key(
+                &mut payloads[0].1,
+                n_kv_head,
+                head_dim,
+                128,
+                3,
+                0.015,
+                &base_dir,
+            );
+            plant_peak_key(
+                &mut payloads[n_blocks / 2].1,
+                n_kv_head,
+                head_dim,
+                128,
+                61,
+                0.022,
+                &base_dir,
+            );
+            let refs: Vec<Kv8ColdBlockRef<'_>> = payloads
+                .iter()
+                .map(|(vt, p)| Kv8ColdBlockRef {
+                    valid_tokens: *vt,
+                    payload: p.as_slice(),
+                })
+                .collect();
+
+            let p_scalar = scalar_1t
+                .attend_cold_blocks(n_head, n_kv_head, head_dim, scale, &q, &refs)
+                .unwrap_or_else(|e| panic!("{label} scalar: {e:?}"));
+            let p_fast = fast_4t
+                .attend_cold_blocks(n_head, n_kv_head, head_dim, scale, &q, &refs)
+                .unwrap_or_else(|e| panic!("{label} fast: {e:?}"));
+
+            let out_scalar = p_scalar.finalize_output();
+            let out_fast = p_fast.finalize_output();
+            let max_diff = out_scalar
+                .iter()
+                .zip(&out_fast)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 2e-5,
+                "{label}: AVX-512 vs scalar output drift {max_diff} >= 2e-5"
+            );
+        }
     }
 
     #[test]
