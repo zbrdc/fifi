@@ -8303,6 +8303,110 @@ mod tests {
     }
 
     #[test]
+    fn coordinated_expert_kv_uses_expert_owner_overlay_without_double_counting() {
+        let ledger = ResourceLedger::discrete(24 * GIB, 64 * GIB);
+        let expert_owner =
+            ledger.register_owner(ResourceOwnerKind::ExpertPool, "compacted_expert_store");
+        let kv_owner = ledger.register_owner(ResourceOwnerKind::PagedKv, "pooled_kv");
+        let cfg = ProgressiveKvConfig {
+            logical_max_tokens: 65_536,
+            fixed_kv_base_bytes: 16 * MIB,
+            kv_bytes_per_token: 16_384,
+            total_arbitrable_bytes: 4 * GIB,
+            initial_physical_tokens: 4_096,
+            block_tokens: 128,
+            growth_headroom_tokens: 256,
+        };
+        let geom = ResidencyGeometry::uniform(16, 128, 256 * MIB, 3 * GIB).expect("geom");
+        let arb = ProgressiveKvArbitrator::new(cfg.clone(), geom, DEFAULT_DECODE_CACHE_FRACTION)
+            .expect("arb");
+        let pool = CellPool::new(16_384);
+        let occ = crate::expert_tier::LayerOccupancySnapshot {
+            resident_bytes: 512 * MIB,
+            staging_bytes: 32 * MIB,
+            pinned_live_bytes: 384 * MIB,
+            reclaimable_bytes: 128 * MIB,
+            resident_blocks: 128,
+            ..crate::expert_tier::LayerOccupancySnapshot::default()
+        };
+        let expert_in = ExpertResidencyLedgerInput {
+            logical_expert_bytes: 2 * GIB,
+            occupancy: occ,
+            device_staging_bytes: 0,
+            host_pinned_expert_bytes: 256 * MIB,
+            host_pinned_staging_bytes: 16 * MIB,
+            host_pageable_staging_bytes: 8 * MIB,
+            transient_migration_bytes: 0,
+            adopt_preallocated: false,
+        };
+        ledger.record_expert_residency_for_owner(Some(expert_owner), expert_in);
+        ledger.record_coordinated_expert_kv(CoordinatedExpertKvLedgerInput {
+            owner: Some(kv_owner),
+            pooled_kv: PooledKvLedgerInput {
+                domain: PhysicalMemoryDomain::DiscreteDevice,
+                pool: &pool,
+                summary: PooledKvBackingSummary::LinearPerPart {
+                    fixed_bytes_per_part: 2 * MIB,
+                    bytes_per_cell: 16_384,
+                },
+                total_parts: 1,
+                reclaimable_parts: 0,
+                logical_parts_ceiling: 1,
+                backed_linear_kv_bytes: 8 * MIB,
+                logical_kv_bytes: 8 * MIB,
+                active_occupied_tokens: 256,
+                warm_idle_kv_bytes: 0,
+                pending_credit_cells: 0,
+                logical_ceiling_cells: 131_072,
+                transient_resize_bytes: 0,
+            },
+            arbitrator: &arb,
+            config: &cfg,
+            populated_tokens: 1_024,
+            expert: Some(expert_in),
+            expert_owner: Some(expert_owner),
+        });
+        let snap = ledger.snapshot();
+        assert_eq!(
+            snap.category(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::ExpertWeights,
+            )
+            .backed_bytes,
+            512 * MIB,
+            "coordinated publish must update expert_owner rather than adding a snapshot overlay"
+        );
+        assert_eq!(
+            snap.category(
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::StagingBuffers,
+            )
+            .backed_bytes,
+            (16 + 8) * MIB
+        );
+        ledger.remove_owner_overlay(expert_owner);
+        let after = ledger.snapshot();
+        assert_eq!(
+            after
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::ExpertWeights,
+                )
+                .backed_bytes,
+            0
+        );
+        assert_eq!(
+            after
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::GlobalKv,
+                )
+                .backed_bytes,
+            8 * MIB
+        );
+    }
+
+    #[test]
     fn audit_receipt_switch_parses_cleanly_and_emits_structured_json_schema() {
         let ledger = ResourceLedger::discrete(24 * GIB, 64 * GIB);
         ledger.set_category(
