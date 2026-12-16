@@ -1516,27 +1516,6 @@ impl SessionParkHostDemand {
         Ok(demand)
     }
 
-    /// Computes total host state bytes for `working_state_bytes` either under Honeycomb
-    /// (`1` working state + `total_host_bytes`) or under legacy `legacy_copies` `PrefixStore`.
-    pub(crate) fn host_state_bytes(
-        &self,
-        working_state_bytes: u64,
-        legacy_copies: u64,
-        family: &str,
-    ) -> Result<u64, EngError> {
-        if self.replaces_legacy_prefix_store {
-            working_state_bytes
-                .checked_add(self.total_host_bytes)
-                .ok_or_else(|| {
-                    EngError::MemoryPlan(format!("{family} Honeycomb host reserve overflows"))
-                })
-        } else {
-            working_state_bytes
-                .checked_mul(legacy_copies)
-                .ok_or_else(|| EngError::MemoryPlan(format!("{family} host state size overflows")))
-        }
-    }
-
     /// Emits structured startup telemetry for Honeycomb host RAM admission.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(crate) fn emit_admission_log(&self, family: &str, armed: bool) {

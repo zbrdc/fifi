@@ -1173,35 +1173,39 @@ impl TextSettings {
             || self.prefix_reuse
             || window_bytes != 0
             || effective_park.replaces_legacy_prefix_store;
-        let (effective_demand, state_bytes, (plan, capacity)) =
-            planned::admit_host_state_with_bounds(
-                "Inkling text state",
-                "Inkling",
-                working_state_bytes,
-                prefix_bounds,
-                (prefix_limits.roots + prefix_limits.entries) as u64,
-                window_bytes,
-                &effective_park,
-                state_needs_admission,
-                requested_rows > 1,
-            )?;
+        let admitted = planned::admit_host_state_with_bounds(
+            "Inkling text state",
+            "Inkling",
+            working_state_bytes,
+            prefix_bounds,
+            (prefix_limits.roots + prefix_limits.entries) as u64,
+            window_bytes,
+            &effective_park,
+            state_needs_admission,
+            requested_rows > 1,
+        )?;
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        let plan = plan.with_verify_and_prefill(
-            state_bytes,
-            draft_workspace,
-            verify_bytes,
-            grouped_verify_requested
-                .then(|| forward.grouped_verify_workspace_bytes())
-                .transpose()?,
-            requested_rows,
-            forward.context,
-            super::cuda_projection::gguf::attention::prefill::host_reserve(),
-            forward.prefill_workspace_bytes_per_row()?,
-            capacity,
-        );
+        {
+            let plan = admitted.plan.with_verify_and_prefill(
+                admitted.state_bytes,
+                draft_workspace,
+                verify_bytes,
+                grouped_verify_requested
+                    .then(|| forward.grouped_verify_workspace_bytes())
+                    .transpose()?,
+                requested_rows,
+                forward.context,
+                super::cuda_projection::gguf::attention::prefill::host_reserve(),
+                forward.prefill_workspace_bytes_per_row()?,
+                admitted.capacity,
+            );
+            Ok((plan, admitted.demand))
+        }
         #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
-        let _ = (capacity, grouped_verify_requested, state_bytes);
-        Ok((plan, effective_demand))
+        {
+            let _ = grouped_verify_requested;
+            Ok(admitted.into_plan_ignoring_cuda())
+        }
     }
 }
 

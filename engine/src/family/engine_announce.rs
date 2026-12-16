@@ -496,6 +496,27 @@ pub(crate) fn host_state_budget_for_kv(
     }
 }
 
+/// Outcome of bounded host-state admission, carrying effective Honeycomb demand and prefill plan.
+pub(crate) struct BoundedHostStateAdmission {
+    pub(crate) demand: crate::family::session_park::SessionParkHostDemand,
+    pub(crate) state_bytes: u64,
+    pub(crate) plan: HostPrefillPlan,
+    pub(crate) capacity: Option<u64>,
+}
+
+impl BoundedHostStateAdmission {
+    #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+    pub(crate) fn into_plan_ignoring_cuda(
+        self,
+    ) -> (
+        HostPrefillPlan,
+        crate::family::session_park::SessionParkHostDemand,
+    ) {
+        let _ = (self.state_bytes, self.capacity);
+        (self.plan, self.demand)
+    }
+}
+
 /// Admits host state against `prefix_bounds = (min_entry, max_entry)` and Honeycomb auto-fallback.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn admit_host_state_with_bounds(
@@ -508,14 +529,7 @@ pub(crate) fn admit_host_state_with_bounds(
     park_demand: &crate::family::session_park::SessionParkHostDemand,
     state_needs_admission: bool,
     want_capacity: bool,
-) -> Result<
-    (
-        crate::family::session_park::SessionParkHostDemand,
-        u64,
-        (HostPrefillPlan, Option<u64>),
-    ),
-    EngError,
-> {
+) -> Result<BoundedHostStateAdmission, EngError> {
     let admit_with_demand = |demand: &crate::family::session_park::SessionParkHostDemand| {
         let max_state = host_state_budget_for_kv(
             subject,
@@ -559,14 +573,24 @@ pub(crate) fn admit_host_state_with_bounds(
         }
     };
     match admit_with_demand(park_demand) {
-        Ok((state_bytes, admitted)) => Ok((*park_demand, state_bytes, admitted)),
+        Ok((state_bytes, (plan, capacity))) => Ok(BoundedHostStateAdmission {
+            demand: *park_demand,
+            state_bytes,
+            plan,
+            capacity,
+        }),
         Err(EngError::MemoryPlan(reason)) if park_demand.auto_fallback_eligible() => {
             eprintln!(
                 "{subject}: Honeycomb auto host admission deferred ({reason}); falling back to legacy PrefixStore"
             );
             let fallback = crate::family::session_park::SessionParkHostDemand::disabled();
-            let (fallback_bytes, admitted) = admit_with_demand(&fallback)?;
-            Ok((fallback, fallback_bytes, admitted))
+            let (fallback_bytes, (plan, capacity)) = admit_with_demand(&fallback)?;
+            Ok(BoundedHostStateAdmission {
+                demand: fallback,
+                state_bytes: fallback_bytes,
+                plan,
+                capacity,
+            })
         }
         Err(err) => Err(err),
     }
