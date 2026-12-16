@@ -786,19 +786,23 @@ impl PagedBlockPool {
         record(transient_blocks, 2)?;
         record(cache_blocks, 3)?;
         let mut out = SharedSlabOwnerPins::default();
-        for block in 1..self.total_blocks {
-            let idx = block as usize;
-            let [active, dormant, transient, cache] = scratch[idx];
-            let pending = self.pending_block_refs[idx];
+        for ((cell, &pending), &refcount) in scratch
+            .iter()
+            .zip(self.pending_block_refs.iter())
+            .zip(self.refcounts.iter())
+            .take(self.total_blocks)
+            .skip(1)
+        {
+            let [active, dormant, transient, cache] = *cell;
             let known = active
                 .checked_add(dormant)?
                 .checked_add(transient)?
                 .checked_add(cache)?
                 .checked_add(pending)?;
-            if known != self.refcounts[idx] {
+            if known != refcount {
                 return None;
             }
-            if self.refcounts[idx] == 0 {
+            if refcount == 0 {
                 continue;
             }
             let owned = active.saturating_add(dormant).saturating_add(transient);

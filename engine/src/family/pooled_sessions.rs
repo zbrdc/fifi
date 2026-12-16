@@ -6164,6 +6164,8 @@ mod tests {
         graph_invalidations: usize,
     }
 
+    type CowOwnerProbe = Rc<std::cell::RefCell<(Vec<u32>, Vec<u32>)>>;
+
     /// A host with no device: the step runs one part, and a batched step draws `next_of`.
     struct Fake {
         /// Whether the step refuses to host sessions, as a tiered-experts step does.
@@ -6226,7 +6228,7 @@ mod tests {
         cow_blocks_freed_per_reclaim: usize,
         resident_cow_blocks: Vec<u32>,
         part_cow_blocks: Vec<u32>,
-        cow_owner_probe: Option<Rc<std::cell::RefCell<(Vec<u32>, Vec<u32>)>>>,
+        cow_owner_probe: Option<CowOwnerProbe>,
         accounting: Option<crate::family::mem::accounting_report::AccountingSlot>,
         category_hooks: bool,
         linear_shrink: bool,
@@ -6313,7 +6315,7 @@ mod tests {
             mut self,
             resident: Vec<u32>,
             part: Vec<u32>,
-            probe: Rc<std::cell::RefCell<(Vec<u32>, Vec<u32>)>>,
+            probe: CowOwnerProbe,
         ) -> Self {
             self.resident_cow_blocks = resident;
             self.part_cow_blocks = part;
