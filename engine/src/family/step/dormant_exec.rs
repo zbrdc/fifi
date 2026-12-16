@@ -2226,6 +2226,7 @@ impl StepDormantExecutor {
                     p0,
                     query,
                     proj,
+                    part,
                     attended,
                     pos_word,
                     status_word,
