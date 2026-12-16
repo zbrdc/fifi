@@ -297,7 +297,25 @@ fn shortlist_fast_handles_k64_tie_storms_and_signed_zeros() {
     sparse_k20[16] = f32::INFINITY;
     sparse_k20[17] = f32::NEG_INFINITY;
 
+    // Wide Raon-1 vocabulary (259,840) uniform in [-14, 14] with sharp peaks: populates > 1,024
+    // elements in the coarse 11-bit threshold bucket [12, 14], exercising the 2nd-level 11-bit
+    // (22-bit ordered key) refinement path without falling back to the K-pass global scan.
+    let mut raon_refine_259k: Vec<f32> = Vec::with_capacity(259_840);
+    let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+    for _ in 0..259_840 {
+        rng = rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let u = ((rng >> 40) & 0x00FF_FFFF) as f32 / (1u32 << 24) as f32;
+        raon_refine_259k.push((u - 0.5) * 28.0);
+    }
+    raon_refine_259k[44] = 21.8;
+    raon_refine_259k[58] = 19.9;
+    raon_refine_259k[369] = 19.5;
+
     let mut cases: Vec<(&str, usize, Vec<f32>)> = vec![
+        ("raon_level2_refine_k20", K, raon_refine_259k.clone()),
+        ("raon_level2_refine_k64", WIDE_K, raon_refine_259k),
         (
             "bolt_vocab_262144",
             WIDE_K,
@@ -430,4 +448,181 @@ fn shortlist_fast_handles_k64_tie_storms_and_signed_zeros() {
             }
         }
     }
+}
+
+#[test]
+fn shortlist_tri_state_policy_rollback_rows_and_graph_replay_are_bit_exact() {
+    if !testkit::device_present(
+        "shortlist_tri_state_policy_rollback_rows_and_graph_replay_are_bit_exact",
+    ) {
+        return;
+    }
+    const CHILD_MARK: &str = "CUDA_SHORTLIST_TRISTATE_CHILD";
+    const TEST_NAME: &str = "kernels::cuda::resident::shortlist::tests::shortlist_tri_state_policy_rollback_rows_and_graph_replay_are_bit_exact";
+
+    if std::env::var_os(CHILD_MARK).is_none() {
+        let exe = std::env::current_exe().expect("test binary");
+        for (mode, val, expect_warn) in [
+            ("unset", None, false),
+            ("force_on", Some("1"), false),
+            ("rollback_zero", Some("0"), false),
+            ("malformed_fail_safe", Some("bogus"), true),
+        ] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", TEST_NAME, "--test-threads", "1"])
+                .env(CHILD_MARK, mode)
+                .env_remove("FIFI_CUDA_SHORTLIST_FAST");
+            if let Some(v) = val {
+                cmd.env("FIFI_CUDA_SHORTLIST_FAST", v);
+            }
+            let out = cmd.output().expect("spawn tri-state shortlist child");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success(),
+                "shortlist tri-state child mode={mode} failed with {}\nstdout:\n{}\nstderr:\n{stderr}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+            );
+            if expect_warn {
+                assert!(
+                    stderr.contains("FIFI_CUDA_SHORTLIST_FAST"),
+                    "mode={mode}: expected fail-safe stderr warning naming FIFI_CUDA_SHORTLIST_FAST, got:\n{stderr}"
+                );
+            }
+        }
+        return;
+    }
+
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let n = 259_840usize;
+    let m = 4usize;
+    let mut rows_data: Vec<f32> = Vec::with_capacity(m * n);
+    let mut rng: u64 = 0x517c_c1b7_2722_0a95;
+    for r in 0..m {
+        for i in 0..n {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let u = ((rng >> 40) & 0x00FF_FFFF) as f32 / (1u32 << 24) as f32;
+            let mut v = (u - 0.5) * 28.0;
+            if i == (r * 131 + 44) % n {
+                v = 21.8 + r as f32 * 0.25;
+            } else if i == (r * 131 + 58) % n {
+                v = 19.9;
+            }
+            rows_data.push(v);
+        }
+    }
+    let raw_bytes: Vec<u8> = rows_data.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let d_logits = ctx.upload(&raw_bytes).expect("upload logits");
+
+    for k_val in [K, WIDE_K] {
+        let sh = shape(k_val).expect("shape");
+        let stride = sh.result_offset;
+        let d_scratch = ctx.upload(&vec![0u8; m * stride]).expect("upload scratch");
+        let d_out = ctx
+            .upload(&vec![0u8; m * sh.part_bytes])
+            .expect("upload out");
+        ctx.shortlist_rows(
+            &stream,
+            ShortlistRowsCall {
+                m,
+                n,
+                ld: n,
+                logits: d_logits.range(0, m * n * 4).expect("logits range"),
+                scratch: d_scratch.range(0, m * stride).expect("scratch range"),
+                scratch_stride: stride,
+                out: d_out.range(0, m * sh.part_bytes).expect("out range"),
+                k: k_val,
+            },
+        )
+        .expect("shortlist_rows");
+        let mut out_bytes = vec![0u8; m * sh.part_bytes];
+        d_out.read_at(&stream, 0, &mut out_bytes).expect("read out");
+        for r in 0..m {
+            let row = &rows_data[r * n..(r + 1) * n];
+            let mut expected: Vec<(u32, f32)> = row
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (i as u32, v))
+                .collect();
+            expected.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then_with(|| a.0.cmp(&b.0)));
+            expected.truncate(k_val);
+            let rec = &out_bytes[r * sh.part_bytes..(r + 1) * sh.part_bytes];
+            for (rank, &(eid, eval)) in expected.iter().enumerate() {
+                let o = rank * 8;
+                let gval = f32::from_le_bytes([rec[o], rec[o + 1], rec[o + 2], rec[o + 3]]);
+                let gid = u32::from_le_bytes([rec[o + 4], rec[o + 5], rec[o + 6], rec[o + 7]]);
+                assert_eq!(gid, eid, "k={k_val} row={r} rank={rank} id mismatch");
+                assert_eq!(
+                    gval.to_bits(),
+                    eval.to_bits(),
+                    "k={k_val} row={r} rank={rank} logit mismatch"
+                );
+            }
+            // Verify non_finite == 0 and zeroed pad[0..3] words in each PartK record.
+            let tail = &rec[k_val * 8..sh.part_bytes];
+            assert_eq!(
+                tail, &[0u8; 16],
+                "k={k_val} row={r} non_finite/pad tail must be zeroed"
+            );
+        }
+    }
+
+    // Verify CUDA Graph capture + replay bit-exact parity against eager execution for K=20.
+    let sh = shape(K).expect("shape K");
+    let d_scratch_eager = ctx
+        .upload(&vec![0u8; sh.scratch_bytes])
+        .expect("eager scratch");
+    let d_scratch_graph = ctx
+        .upload(&vec![0u8; sh.scratch_bytes])
+        .expect("graph scratch");
+    ctx.shortlist(
+        &stream,
+        ShortlistCall {
+            k: K,
+            logits: d_logits.range(0, n * 4).expect("row0 logits"),
+            scratch: d_scratch_eager
+                .range(0, sh.scratch_bytes)
+                .expect("eager scratch range"),
+            n,
+        },
+    )
+    .expect("eager shortlist");
+    let mut eager_bytes = vec![0u8; sh.part_bytes];
+    d_scratch_eager
+        .read_at(&stream, sh.result_offset, &mut eager_bytes)
+        .expect("read eager");
+
+    let pins = [&d_logits, &d_scratch_graph];
+    let (graph, ()) = ctx
+        .capture(
+            &stream,
+            crate::kernels::cuda::CapturePlan {
+                pins: &pins,
+                holds: Vec::new(),
+            },
+            || {
+                ctx.shortlist(
+                    &stream,
+                    ShortlistCall {
+                        k: K,
+                        logits: d_logits.range(0, n * 4)?,
+                        scratch: d_scratch_graph.range(0, sh.scratch_bytes)?,
+                        n,
+                    },
+                )
+            },
+        )
+        .expect("capture shortlist graph");
+    graph.launch(&stream).expect("replay shortlist graph");
+    let mut graph_bytes = vec![0u8; sh.part_bytes];
+    d_scratch_graph
+        .read_at(&stream, sh.result_offset, &mut graph_bytes)
+        .expect("read graph");
+    assert_eq!(
+        graph_bytes, eager_bytes,
+        "captured shortlist graph replay mismatch"
+    );
 }

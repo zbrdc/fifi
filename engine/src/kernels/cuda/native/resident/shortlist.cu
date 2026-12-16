@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 #include <math.h>
+#include <atomic>
 #include <cstdlib>
 #include <stdint.h>
 #include <type_traits>
@@ -41,20 +42,51 @@ __device__ bool better(Candidate a, Candidate b) {
 constexpr int kHistBins = 2048;
 constexpr int kMaxCand = 1024;
 
-__device__ __forceinline__ uint32_t float_to_ordered_bin(float f) {
-    // Map -0.0f to +0.0f so equal values always fall into the exact same histogram bin.
+__device__ __forceinline__ uint32_t float_to_ordered_key(float f) {
+    // Map -0.0f to +0.0f so equal values always share the exact same ordered key.
     if (f == 0.0f) f = 0.0f;
     const uint32_t u = __float_as_uint(f);
-    const uint32_t key = (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
-    return key >> 21;
+    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
+bool device_qualified_for_shortlist_fast() {
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    static std::atomic<int8_t> cache[64] = {};
+    if (dev < 64) {
+        const int8_t cached = cache[dev].load(std::memory_order_relaxed);
+        if (cached != 0) {
+            return cached > 0;
+        }
+    }
+    int major = 0, minor = 0, integrated = 1;
+    const bool queried =
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess;
+    if (!queried) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    const bool ok = integrated == 0 && major == 8 && (minor == 6 || minor == 9);
+    if (dev < 64) {
+        cache[dev].store(ok ? int8_t{1} : int8_t{-1}, std::memory_order_relaxed);
+    }
+    return ok;
 }
 
 bool shortlist_fast_enabled() {
-    // Opt-in experimental path (`experimental-with-gates`); set FIFI_CUDA_SHORTLIST_FAST=1
-    // before startup to enable 2-pass 11-bit histogram shortlist. Read ONCE per process.
-    static const bool enabled = fifi_cuda_env::parse_default_off_named(
+    // Capability-scoped tri-state resolution (`env_override.unwrap_or(qualified_default)`):
+    // automatically enabled on verified discrete sm_86 / sm_89 when unset; explicit =1 opts in
+    // on other CUDA devices; explicit =0/false/off or malformed value rolls back fail-safe.
+    static const fifi_cuda_env::SwitchOverride env_ov = fifi_cuda_env::parse_tri_state_named(
         "FIFI_CUDA_SHORTLIST_FAST", std::getenv("FIFI_CUDA_SHORTLIST_FAST"));
-    return enabled;
+    if (env_ov == fifi_cuda_env::SwitchOverride::ForceOn) return true;
+    if (env_ov == fifi_cuda_env::SwitchOverride::ForceOff) return false;
+    return device_qualified_for_shortlist_fast();
 }
 
 __device__ Candidate warp_best(Candidate best) {
@@ -80,46 +112,15 @@ __device__ Candidate block_best(Candidate best, Candidate *warps, Candidate *cho
     return *chosen;
 }
 
-template <int K>
-__device__ void shortlist_parts_fast_impl(const float *row_logits, int n, PartK<K> *parts) {
-    __shared__ uint32_t s_hist[kHistBins];
-    __shared__ uint32_t s_grp[256];
-    __shared__ uint32_t s_warp_tot[kWarps];
-    __shared__ Candidate s_cand[kMaxCand];
-    __shared__ Candidate warps[kWarps], chosen;
-    __shared__ unsigned warp_bad[kWarps];
-    __shared__ uint32_t s_thr_bin;
-    __shared__ uint32_t s_total_cand;
-    __shared__ uint32_t s_cand_n;
-
-    const size_t first = size_t(n) * blockIdx.x / kTiles;
-    const size_t end = size_t(n) * (blockIdx.x + 1) / kTiles;
+__device__ void find_hist_threshold(const uint32_t *s_hist,
+                                    uint32_t *s_grp,
+                                    uint32_t *s_warp_tot,
+                                    uint32_t target,
+                                    uint32_t *s_thr_bin,
+                                    uint32_t *s_strict_above,
+                                    uint32_t *s_total_cand) {
     const int tid = threadIdx.x;
     const int lane = tid & 31, warp = tid >> 5;
-
-    // Zero 2048-bin histogram (8 bins per thread).
-#pragma unroll
-    for (int i = 0; i < kHistBins / kThreads; ++i) {
-        s_hist[tid + i * kThreads] = 0u;
-    }
-    __syncthreads();
-
-    // Pass 1: single coalesced read of [first, end) to build the 11-bit order-preserving histogram
-    // and check finiteness.
-    bool bad = false;
-    for (size_t index = first + tid; index < end; index += kThreads) {
-        const float v = row_logits[index];
-        if (!isfinite(v)) {
-            bad = true;
-        } else {
-            atomicAdd(&s_hist[float_to_ordered_bin(v)], 1u);
-        }
-    }
-    const unsigned any_bad_warp = __any_sync(0xffffffffu, bad);
-    if (lane == 0) warp_bad[warp] = any_bad_warp;
-    __syncthreads();
-
-    // Find the largest threshold bin such that sum_{b >= thr_bin} s_hist[b] >= K (descending order).
     // Group g (0..255) covers 8 consecutive bins from high to low: [(255-g)*8 + 7 .. (255-g)*8].
     const int base_bin = (255 - tid) * 8;
     uint32_t gsum = 0u;
@@ -140,53 +141,133 @@ __device__ void shortlist_parts_fast_impl(const float *row_logits, int n, PartK<
         uint32_t acc = 0u;
         int w_hit = -1;
         for (int w = 0; w < kWarps; ++w) {
-            if (acc + s_warp_tot[w] >= uint32_t(K)) {
+            if (acc + s_warp_tot[w] >= target) {
                 w_hit = w;
                 break;
             }
             acc += s_warp_tot[w];
         }
         if (w_hit < 0) {
-            // Fewer than K finite elements in this tile: retain every finite element (bin >= 0).
-            s_thr_bin = 0u;
-            s_total_cand = acc;
-            s_cand_n = 0u;
+            // Fewer than `target` elements in the histogram: retain every bin (>= 0).
+            *s_thr_bin = 0u;
+            *s_strict_above = 0u;
+            *s_total_cand = acc;
         } else {
             int g_hit = w_hit * 32 + 31;
             for (int l = 0; l < 32; ++l) {
                 const int g = w_hit * 32 + l;
-                if (acc + s_grp[g] >= uint32_t(K)) {
+                if (acc + s_grp[g] >= target) {
                     g_hit = g;
                     break;
                 }
                 acc += s_grp[g];
             }
             int b_hit = (255 - g_hit) * 8;
+            uint32_t above = acc;
             for (int j = 7; j >= 0; --j) {
                 const int b = (255 - g_hit) * 8 + j;
+                above = acc;
                 acc += s_hist[b];
                 b_hit = b;
-                if (acc >= uint32_t(K)) {
+                if (acc >= target) {
                     break;
                 }
             }
-            s_thr_bin = uint32_t(b_hit);
-            s_total_cand = acc;
-            s_cand_n = 0u;
+            *s_thr_bin = uint32_t(b_hit);
+            *s_strict_above = above;
+            *s_total_cand = acc;
         }
     }
     __syncthreads();
+}
+
+template <int K>
+__device__ void shortlist_parts_fast_impl(const float *row_logits, int n, PartK<K> *parts) {
+    __shared__ uint32_t s_hist[kHistBins];
+    __shared__ uint32_t s_grp[256];
+    __shared__ uint32_t s_warp_tot[kWarps];
+    __shared__ Candidate s_cand[kMaxCand];
+    __shared__ Candidate warps[kWarps], chosen;
+    __shared__ unsigned warp_bad[kWarps];
+    __shared__ uint32_t s_thr_bin;
+    __shared__ uint32_t s_strict_above;
+    __shared__ uint32_t s_total_cand;
+    __shared__ uint32_t s_cand_n;
+
+    const size_t first = size_t(n) * blockIdx.x / kTiles;
+    const size_t end = size_t(n) * (blockIdx.x + 1) / kTiles;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+
+    // Zero 2048-bin histogram (8 bins per thread) and candidate counter.
+#pragma unroll
+    for (int i = 0; i < kHistBins / kThreads; ++i) {
+        s_hist[tid + i * kThreads] = 0u;
+    }
+    if (tid == 0) s_cand_n = 0u;
+    __syncthreads();
+
+    // Pass 1: single coalesced read of [first, end) to build the coarse 11-bit order-preserving
+    // histogram and check finiteness.
+    bool bad = false;
+    for (size_t index = first + tid; index < end; index += kThreads) {
+        const float v = row_logits[index];
+        if (!isfinite(v)) {
+            bad = true;
+        } else {
+            atomicAdd(&s_hist[float_to_ordered_key(v) >> 21], 1u);
+        }
+    }
+    const unsigned any_bad_warp = __any_sync(0xffffffffu, bad);
+    if (lane == 0) warp_bad[warp] = any_bad_warp;
+    __syncthreads();
+
+    // Find the largest coarse bin such that sum_{b >= thr_bin} s_hist[b] >= K.
+    find_hist_threshold(s_hist, s_grp, s_warp_tot, uint32_t(K),
+                        &s_thr_bin, &s_strict_above, &s_total_cand);
 
     const uint32_t thr_bin = s_thr_bin;
-    const uint32_t total_cand = s_total_cand;
+    const uint32_t strict_above = s_strict_above;
+    uint32_t eff_total_cand = s_total_cand;
+    uint32_t thr_key22 = thr_bin << 11;
 
-    if (total_cand <= uint32_t(kMaxCand)) {
-        // Fast path (>99.9999% of inputs): collect all finite elements with bin >= thr_bin into
-        // SMEM (data is already L1/L2-hot from Pass 1), then run the exact K-round block_best
-        // over only the collected candidates.
+    if (eff_total_cand > uint32_t(kMaxCand)) {
+        // Level-2 11-bit refinement (22-bit ordered key = sign + exponent + top 14 mantissa bits)
+        // reusing s_hist with zero extra shared memory. Eliminates coarse-bin overflow on wide
+        // vocabularies (e.g., 248K-262K logits clustered in one 3-bit mantissa bucket).
+#pragma unroll
+        for (int i = 0; i < kHistBins / kThreads; ++i) {
+            s_hist[tid + i * kThreads] = 0u;
+        }
+        __syncthreads();
+
         for (size_t index = first + tid; index < end; index += kThreads) {
             const float v = row_logits[index];
-            if (isfinite(v) && float_to_ordered_bin(v) >= thr_bin) {
+            if (isfinite(v)) {
+                const uint32_t key = float_to_ordered_key(v);
+                if ((key >> 21) == thr_bin) {
+                    atomicAdd(&s_hist[(key >> 10) & 2047u], 1u);
+                }
+            }
+        }
+        __syncthreads();
+
+        // strict_above < K is guaranteed whenever eff_total_cand > kMaxCand >= K.
+        const uint32_t need = uint32_t(K) - strict_above;
+        find_hist_threshold(s_hist, s_grp, s_warp_tot, need,
+                            &s_thr_bin, &s_strict_above, &s_total_cand);
+        thr_key22 = (thr_bin << 11) | s_thr_bin;
+        eff_total_cand = strict_above + s_total_cand;
+    }
+
+    if (eff_total_cand <= uint32_t(kMaxCand)) {
+        // Fast path: collect all finite elements with (ordered_key >> 10) >= thr_key22 into SMEM
+        // (L1/L2-hot from Pass 1), then run the exact K-round block_best over the <= kMaxCand
+        // candidates. Every element equal to the K-th value shares the exact same 22-bit prefix,
+        // so tie-breaking by smallest token id is bit-identical to the baseline K-pass scan.
+        for (size_t index = first + tid; index < end; index += kThreads) {
+            const float v = row_logits[index];
+            if (isfinite(v) && (float_to_ordered_key(v) >> 10) >= thr_key22) {
                 const uint32_t pos = atomicAdd(&s_cand_n, 1u);
                 s_cand[pos] = Candidate{v, unsigned(index)};
             }
@@ -207,8 +288,8 @@ __device__ void shortlist_parts_fast_impl(const float *row_logits, int n, PartK<
             if (tid == 0) parts[blockIdx.x].entries[rank] = cutoff;
         }
     } else {
-        // Pathological tie storm (> kMaxCand elements tied in thr_bin): fall back cleanly to the
-        // exact K-pass global scan with zero overflow risk.
+        // Genuine 22-bit tie storm (> kMaxCand elements within the same 22-bit ordered bucket):
+        // fall back cleanly to the exact K-pass global scan with zero overflow risk.
         Candidate cutoff{INFINITY, 0};
 #pragma unroll 1
         for (int rank = 0; rank < K; ++rank) {
