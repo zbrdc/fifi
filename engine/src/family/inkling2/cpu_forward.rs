@@ -2315,20 +2315,14 @@ impl CpuForward {
     /// `ResidentAttention::try_load`.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(super) fn planned_cuda_prefix_entry_bounds(&self) -> Result<(u64, u64), EngError> {
-        use crate::kernels::cuda::resident::relative_attention::{
-            RelativeKvFormat, inkling_kv_candidates,
-        };
+        use crate::kernels::cuda::resident::relative_attention::inkling_kv_candidates;
         let tx =
             KvTransformMeta::parse_env_for_head_dim("FIFI_KV_HADAMARD", self.spec.head_dim, false)?;
         let candidates = inkling_kv_candidates(tx)?;
         let mut min_bytes = u64::MAX;
         let mut max_bytes = 0u64;
         for cand in candidates {
-            let fmt = match cand {
-                RelativeKvFormat::F32 => KvFormat::F32,
-                RelativeKvFormat::F16 => KvFormat::F16,
-                RelativeKvFormat::Int8 => KvFormat::Int8G32,
-            };
+            let fmt = cand.kv_format();
             let shape = self.snapshot_spec_with_kv(fmt, fmt, tx).shape()?;
             let bytes = u64::try_from(shape.bytes(self.context)?).map_err(|_| {
                 EngError::MemoryPlan("Inkling native prefix snapshot size overflows u64".into())
@@ -2349,6 +2343,7 @@ impl CpuForward {
         Ok((bytes, bytes))
     }
 
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(super) fn actual_prefix_entry_bytes(&self) -> Result<u64, EngError> {
         let shape = self.snapshot_spec().shape()?;
         u64::try_from(shape.bytes(self.context)?).map_err(|_| {
@@ -2587,10 +2582,25 @@ impl CpuForward {
         self.failed = false;
     }
 
+    /// Serving prompt-tail feed: stays device-resident without materializing host KV mirrors and
+    /// skips `prepare_decode_residency` so single-token tails never trigger Mode I <-> Mode H thrash.
+    pub(super) fn feed_serving_token(&mut self, id: u32) -> Result<(), EngError> {
+        self.token_inner(id, false, true).map(|_| ())
+    }
+
     pub(super) fn token(
         &mut self,
         id: u32,
         collect_logits: bool,
+    ) -> Result<Option<Vec<f32>>, EngError> {
+        self.token_inner(id, collect_logits, false)
+    }
+
+    fn token_inner(
+        &mut self,
+        id: u32,
+        collect_logits: bool,
+        serving_feed: bool,
     ) -> Result<Option<Vec<f32>>, EngError> {
         if self.failed {
             return Err(bad(
@@ -2603,19 +2613,22 @@ impl CpuForward {
 
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         {
-            if collect_logits {
+            if !serving_feed {
                 self.prepare_decode_residency()?;
             }
             self.ensure_progressive_kv_capacity(self.position + 1)?;
         }
+        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+        let _ = serving_feed;
 
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         if self.admit_resident_token()? {
-            return if collect_logits {
-                self.commit_resident_token(id).map(Some)
-            } else {
-                self.commit_resident_feed(id).map(|()| None)
-            };
+            if collect_logits {
+                return self.commit_resident_token(id).map(Some);
+            }
+            if serving_feed {
+                return self.commit_resident_feed(id).map(|()| None);
+            }
         }
         #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
         if collect_logits {

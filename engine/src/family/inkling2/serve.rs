@@ -115,7 +115,7 @@ pub(crate) fn start_engine(
         } else {
             initial_park_demand
         };
-        let (plan, effective_park_demand) = settings.host_prefill_plan(
+        let (mut plan, mut effective_park_demand) = settings.plan_host_prefill(
             &forward,
             context,
             planning_rows,
@@ -123,6 +123,7 @@ pub(crate) fn start_engine(
             grouped_verify_requested,
             device_only_kv,
             cuda_native_kv_budget,
+            false,
             &requested_park_demand,
         )?;
         let limits = settings.prefix_limits();
@@ -145,19 +146,19 @@ pub(crate) fn start_engine(
             ));
         }
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        let (plan, effective_park_demand) = if cuda_native_kv_budget {
-            settings.reconcile_post_cuda_host_prefill_plan(
+        if cuda_native_kv_budget {
+            (plan, effective_park_demand) = settings.plan_host_prefill(
                 &forward,
                 context,
                 planning_rows,
                 draft_workspace,
                 grouped_verify_requested,
                 device_only_kv,
+                true,
+                true,
                 &effective_park_demand,
-            )?
-        } else {
-            (plan, effective_park_demand)
-        };
+            )?;
+        }
         let draft_digest = draft.as_ref().map(|d| d.draft_digest.clone());
         let speculator = draft
             .take()
@@ -519,7 +520,7 @@ impl TokenStepper for CpuForward {
     fn feed(&mut self, token: u32) -> Result<(), EngError> {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         self.maybe_probe_decode_vram_pressure()?;
-        self.token(token, false).map(|_| ())
+        self.feed_serving_token(token)
     }
 
     fn set_request_budget(&mut self, prompt_tokens: usize, completion_limit: Option<u32>) {
@@ -1037,19 +1038,19 @@ impl TextSettings {
         }
         let limits = self.prefix_limits();
         let prefix_copies = (limits.roots + limits.entries) as u64;
-        if self.cuda_native_kv_host_budget(backend, false) {
-            let working_copy = u64::from(!Switch::ResidentToken.on());
-            if park_demand.replaces_legacy_prefix_store {
-                return Ok((working_copy, park_demand.total_host_bytes));
-            }
-            let scaled_prefix = cuda_native_prefix_f32_copy_equiv(head_dim, prefix_copies)?;
-            return Ok((working_copy + scaled_prefix, 0));
-        }
-        Ok(if park_demand.replaces_legacy_prefix_store {
-            (1, park_demand.total_host_bytes)
+        let native_prefix = self.cuda_native_kv_host_budget(backend, false);
+        let scaled_prefix = if native_prefix && !park_demand.replaces_legacy_prefix_store {
+            cuda_native_prefix_f32_copy_equiv(head_dim, prefix_copies)?
         } else {
-            (1 + prefix_copies, 0)
-        })
+            prefix_copies
+        };
+        Ok(planned::dual_kv_host_copies_for_park(
+            native_prefix && Switch::ResidentToken.on(),
+            native_prefix,
+            prefix_copies,
+            scaled_prefix,
+            park_demand,
+        ))
     }
 
     fn resolve_context(
@@ -1097,7 +1098,7 @@ impl TextSettings {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn host_prefill_plan(
+    fn plan_host_prefill(
         &self,
         forward: &CpuForward,
         context: u32,
@@ -1106,6 +1107,7 @@ impl TextSettings {
         grouped_verify_requested: bool,
         device_only_kv: bool,
         cuda_native_kv_budget: bool,
+        post_cuda: bool,
         park_demand: &crate::family::session_park::SessionParkHostDemand,
     ) -> Result<
         (
@@ -1114,219 +1116,92 @@ impl TextSettings {
         ),
         EngError,
     > {
-        let working_resident_kv =
-            device_only_kv || (cuda_native_kv_budget && Switch::ResidentToken.on());
-        let working_state_bytes = forward.host_state_bytes(working_resident_kv)?;
-        let prefix_bounds = if cuda_native_kv_budget {
-            forward.planned_cuda_prefix_entry_bounds()?
+        let mut effective_park = *park_demand;
+        let (working_resident_kv, prefix_bounds) = if !post_cuda {
+            let working = device_only_kv || (cuda_native_kv_budget && Switch::ResidentToken.on());
+            let bounds = if cuda_native_kv_budget {
+                forward.planned_cuda_prefix_entry_bounds()?
+            } else {
+                let b = forward.host_state_bytes(false)?;
+                (b, b)
+            };
+            (working, bounds)
         } else {
-            let entry_bytes = forward.host_state_bytes(false)?;
-            (entry_bytes, entry_bytes)
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            {
+                if !forward.has_resident_attention() {
+                    effective_park = crate::family::session_park::SessionParkHostDemand::disabled();
+                }
+                let native_rings = forward.has_native_relative_rings();
+                let working = device_only_kv
+                    || (native_rings
+                        && Switch::ResidentToken.on()
+                        && !forward.has_evicted_experts()
+                        && !forward.runtime_per_expert_evict_armed());
+                let entry_bytes = if native_rings {
+                    forward.actual_prefix_entry_bytes()?
+                } else {
+                    forward.host_state_bytes(false)?
+                };
+                (working, (entry_bytes, entry_bytes))
+            }
+            #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+            {
+                let b = forward.host_state_bytes(false)?;
+                (device_only_kv, (b, b))
+            }
         };
-        self.admit_host_prefill_plan(
-            forward,
-            context,
-            requested_rows,
-            draft_workspace,
-            grouped_verify_requested,
-            working_state_bytes,
-            prefix_bounds,
-            park_demand,
-        )
-    }
-
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    #[allow(clippy::too_many_arguments)]
-    fn reconcile_post_cuda_host_prefill_plan(
-        &self,
-        forward: &CpuForward,
-        context: u32,
-        requested_rows: usize,
-        draft_workspace: u64,
-        grouped_verify_requested: bool,
-        device_only_kv: bool,
-        park_demand: &crate::family::session_park::SessionParkHostDemand,
-    ) -> Result<
-        (
-            planned::HostPrefillPlan,
-            crate::family::session_park::SessionParkHostDemand,
-        ),
-        EngError,
-    > {
-        let native_rings = forward.has_native_relative_rings();
-        let working_resident_kv = device_only_kv
-            || (native_rings && Switch::ResidentToken.on() && !forward.has_evicted_experts());
         let working_state_bytes = forward.host_state_bytes(working_resident_kv)?;
-        let entry_bytes = if native_rings {
-            forward.actual_prefix_entry_bytes()?
-        } else {
-            forward.host_state_bytes(false)?
-        };
-        self.admit_host_prefill_plan(
-            forward,
-            context,
-            requested_rows,
-            draft_workspace,
-            grouped_verify_requested,
-            working_state_bytes,
-            (entry_bytes, entry_bytes),
-            park_demand,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn admit_host_prefill_plan(
-        &self,
-        forward: &CpuForward,
-        context: u32,
-        requested_rows: usize,
-        draft_workspace: u64,
-        grouped_verify_requested: bool,
-        working_state_bytes: u64,
-        prefix_bounds: (u64, u64),
-        park_demand: &crate::family::session_park::SessionParkHostDemand,
-    ) -> Result<
-        (
-            planned::HostPrefillPlan,
-            crate::family::session_park::SessionParkHostDemand,
-        ),
-        EngError,
-    > {
         let prefix_limits = self.prefix_limits();
-        // The draft proposal finishes before the target opens its verification window.
         let verify_bytes = forward.window_workspace_bytes()?;
         let window_bytes = verify_bytes.max(draft_workspace);
         let state_needs_admission = context > UNPLANNED_TEXT_CONTEXT
             || self.prefix_reuse
             || window_bytes != 0
-            || park_demand.replaces_legacy_prefix_store;
-        let admit_with_demand = |demand: &crate::family::session_park::SessionParkHostDemand| {
-            let max_state = host_state_budget_for_kv(
-                working_state_bytes,
-                prefix_bounds.1,
-                prefix_limits,
-                demand,
-            )?;
-            match planned::admit_host_state(
+            || effective_park.replaces_legacy_prefix_store;
+        let (effective_demand, state_bytes, (mut plan, capacity)) =
+            planned::admit_host_state_with_bounds(
                 "Inkling text state",
                 "Inkling",
-                max_state,
+                working_state_bytes,
+                prefix_bounds,
+                (prefix_limits.roots + prefix_limits.entries) as u64,
                 window_bytes,
+                &effective_park,
                 state_needs_admission,
                 requested_rows > 1,
-            ) {
-                Ok(admitted) => Ok((max_state, admitted)),
-                Err(EngError::MemoryPlan(_))
-                    if prefix_bounds.0 < prefix_bounds.1
-                        && !demand.replaces_legacy_prefix_store
-                        && (prefix_limits.roots + prefix_limits.entries) > 0 =>
-                {
-                    let min_state = host_state_budget_for_kv(
-                        working_state_bytes,
-                        prefix_bounds.0,
-                        prefix_limits,
-                        demand,
-                    )?;
-                    let admitted = planned::admit_host_state(
-                        "Inkling text state",
-                        "Inkling",
-                        min_state,
-                        window_bytes,
-                        state_needs_admission,
-                        requested_rows > 1,
-                    )?;
-                    Ok((min_state, admitted))
-                }
-                Err(err) => Err(err),
-            }
-        };
-        let (effective_demand, state_bytes, (mut plan, capacity)) = match admit_with_demand(
-            park_demand,
-        ) {
-            Ok((state_bytes, admitted)) => (*park_demand, state_bytes, admitted),
-            Err(EngError::MemoryPlan(reason)) if park_demand.auto_fallback_eligible() => {
-                eprintln!(
-                    "inkling2: Honeycomb auto host admission deferred ({reason}); falling back to legacy PrefixStore"
-                );
-                let fallback = crate::family::session_park::SessionParkHostDemand::disabled();
-                let (fallback_bytes, admitted) = admit_with_demand(&fallback)?;
-                (fallback, fallback_bytes, admitted)
-            }
-            Err(err) => return Err(err),
-        };
+            )?;
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        if let Some(capacity) = capacity {
-            if grouped_verify_requested {
-                let extra = forward.grouped_verify_workspace_bytes()?;
-                if let Some(host_reserve) = planned::fit_grouped_verify(
-                    state_bytes,
-                    draft_workspace,
-                    verify_bytes,
-                    extra,
-                    capacity,
-                ) {
-                    plan.grouped_verify = true;
-                    plan.host_reserve = host_reserve;
-                }
-            }
-            if requested_rows > 1 {
-                plan.admit_prefill(
-                    requested_rows,
-                    forward.context,
-                    super::cuda_projection::gguf::attention::prefill::host_reserve(),
-                    forward.prefill_workspace_bytes_per_row()?,
-                    capacity,
-                );
-            }
+        {
+            let extra = grouped_verify_requested
+                .then(|| forward.grouped_verify_workspace_bytes())
+                .transpose()?;
+            plan.finish_verify_and_prefill(
+                state_bytes,
+                draft_workspace,
+                verify_bytes,
+                extra,
+                requested_rows,
+                forward.context,
+                super::cuda_projection::gguf::attention::prefill::host_reserve(),
+                forward.prefill_workspace_bytes_per_row()?,
+                capacity,
+            );
         }
         #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
-        let _ = (&mut plan, capacity, grouped_verify_requested, state_bytes);
+        let _ = (capacity, grouped_verify_requested, state_bytes);
         Ok((plan, effective_demand))
-    }
-}
-
-fn host_state_budget_for_kv(
-    working_state_bytes: u64,
-    prefix_entry_bytes: u64,
-    prefix_limits: StoreLimits,
-    park_demand: &crate::family::session_park::SessionParkHostDemand,
-) -> Result<u64, EngError> {
-    if park_demand.replaces_legacy_prefix_store {
-        working_state_bytes
-            .checked_add(park_demand.total_host_bytes)
-            .ok_or_else(|| EngError::MemoryPlan("Inkling Honeycomb host reserve overflows".into()))
-    } else {
-        let prefix_copies = (prefix_limits.roots + prefix_limits.entries) as u64;
-        let prefix_bytes = prefix_entry_bytes
-            .checked_mul(prefix_copies)
-            .ok_or_else(|| EngError::MemoryPlan("Inkling host state size overflows".into()))?;
-        working_state_bytes
-            .checked_add(prefix_bytes)
-            .ok_or_else(|| EngError::MemoryPlan("Inkling host state size overflows".into()))
     }
 }
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 fn cuda_native_prefix_f32_copy_equiv(head_dim: u64, prefix_copies: u64) -> Result<u64, EngError> {
-    use crate::family::kv_format::KvTransformMeta;
-    use crate::kernels::cuda::resident::relative_attention::{
-        RelativeKvFormat, inkling_kv_candidates,
-    };
-    if prefix_copies == 0 {
-        return Ok(0);
-    }
-    let tx = KvTransformMeta::parse_env_for_head_dim("FIFI_KV_HADAMARD", head_dim, false)?;
-    let candidates = inkling_kv_candidates(tx)?;
-    let equiv = candidates
-        .iter()
-        .map(|cand| match cand {
-            RelativeKvFormat::F32 => prefix_copies,
-            RelativeKvFormat::F16 => prefix_copies.div_ceil(2),
-            RelativeKvFormat::Int8 => prefix_copies.div_ceil(3),
-        })
-        .min()
-        .unwrap_or(prefix_copies);
-    Ok(equiv)
+    let tx = crate::family::kv_format::KvTransformMeta::parse_env_for_head_dim(
+        "FIFI_KV_HADAMARD",
+        head_dim,
+        false,
+    )?;
+    crate::kernels::cuda::resident::relative_attention::f32_copy_equiv_for_prefix(tx, prefix_copies)
 }
 
 #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
@@ -1437,42 +1312,6 @@ mod disk_identity_tests {
     }
 
     #[test]
-    fn host_state_budget_for_kv_uses_native_prefix_entry_bytes_and_honors_honeycomb() {
-        use crate::family::prefix::StoreLimits;
-        use crate::family::session_park::SessionParkHostDemand;
-
-        let limits = StoreLimits {
-            roots: 1,
-            entries: 2,
-        };
-        let legacy = SessionParkHostDemand::disabled();
-        // 128K Inkling-2 Int8G32 native rings: ~12.58 MiB non-KV working state + 3 * ~2.384 GB
-        // packed entries (vs 36.31 GB when four F32 host KV copies were reserved).
-        let working_resident = 12_582_912u64;
-        let native_entry = 2_384_068_608u64;
-        let total =
-            super::host_state_budget_for_kv(working_resident, native_entry, limits, &legacy)
-                .expect("native prefix budget");
-        assert_eq!(total, working_resident + 3 * native_entry);
-        assert!(total < 8 * (1 << 30));
-
-        // Honeycomb replaces the 3 legacy PrefixStore entries with its bounded host demand.
-        let honeycomb = SessionParkHostDemand {
-            mode: crate::family::session_park::SessionParkMode::DirectMixed,
-            park_budget_bytes: 16 << 30,
-            staging_bytes: 64 << 20,
-            total_host_bytes: (16 << 30) + (64 << 20),
-            replaces_legacy_prefix_store: true,
-            explicit_env_override: false,
-            activation: "test",
-        };
-        let hc_total =
-            super::host_state_budget_for_kv(working_resident, native_entry, limits, &honeycomb)
-                .expect("honeycomb budget");
-        assert_eq!(hc_total, working_resident + honeycomb.total_host_bytes);
-    }
-
-    #[test]
     fn dual_kv_host_copies_avoids_phantom_four_copy_budget_when_resident() {
         use crate::family::session_park::{SessionParkHostDemand, SessionParkMode};
 
@@ -1488,13 +1327,13 @@ mod disk_identity_tests {
         assert_eq!((copies, extra), (4, 0));
 
         let honeycomb = SessionParkHostDemand {
-            mode: SessionParkMode::DirectMixed,
+            mode: SessionParkMode::Auto,
             park_budget_bytes: 4 << 30,
+            gdn_budget_bytes: 0,
             staging_bytes: 32 << 20,
             total_host_bytes: (4 << 30) + (32 << 20),
             replaces_legacy_prefix_store: true,
             explicit_env_override: false,
-            activation: "test",
         };
         let (hc_copies, hc_extra) = settings
             .dual_kv_host_copies(TextBackend::Cuda, 128, &honeycomb)

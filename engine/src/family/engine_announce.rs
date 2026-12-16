@@ -345,6 +345,53 @@ impl HostPrefillPlan {
         let _ = rows;
         self.host_reserve
     }
+
+    /// Fits optional grouped-verify workspace and upscaled prefill rows into `capacity`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_verify_and_prefill(
+        &mut self,
+        state_bytes: u64,
+        draft_workspace: u64,
+        verify_bytes: u64,
+        grouped_verify_extra: Option<u64>,
+        requested_rows: usize,
+        context: usize,
+        prefill_fixed: u64,
+        prefill_per_row: u64,
+        capacity: Option<u64>,
+    ) {
+        #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+        if let Some(capacity) = capacity {
+            if let Some(extra) = grouped_verify_extra
+                && let Some(host_reserve) =
+                    fit_grouped_verify(state_bytes, draft_workspace, verify_bytes, extra, capacity)
+            {
+                self.grouped_verify = true;
+                self.host_reserve = host_reserve;
+            }
+            if requested_rows > 1 {
+                self.admit_prefill(
+                    requested_rows,
+                    context,
+                    prefill_fixed,
+                    prefill_per_row,
+                    capacity,
+                );
+            }
+        }
+        #[cfg(not(any(test, all(feature = "native-cuda", target_os = "linux"))))]
+        let _ = (
+            state_bytes,
+            draft_workspace,
+            verify_bytes,
+            grouped_verify_extra,
+            requested_rows,
+            context,
+            prefill_fixed,
+            prefill_per_row,
+            capacity,
+        );
+    }
 }
 
 /// Parses an optional positive `usize` environment override, returning `BadRequest` on invalid text.
@@ -412,6 +459,128 @@ pub(crate) fn fit_grouped_verify(
 ) -> Option<u64> {
     let reserve = state.checked_add(verify.checked_add(extra)?.max(draft))?;
     (reserve <= capacity).then_some(reserve)
+}
+
+/// Resolves dual-tier host copy count and extra fixed Honeycomb bytes for context planning.
+pub(crate) fn dual_kv_host_copies_for_park(
+    resident_working_kv: bool,
+    native_prefix: bool,
+    prefix_copies: u64,
+    scaled_prefix_copies: u64,
+    park_demand: &crate::family::session_park::SessionParkHostDemand,
+) -> (u64, u64) {
+    let working_copy = u64::from(!resident_working_kv);
+    if park_demand.replaces_legacy_prefix_store {
+        (working_copy, park_demand.total_host_bytes)
+    } else {
+        let prefix = if native_prefix {
+            scaled_prefix_copies
+        } else {
+            prefix_copies
+        };
+        (working_copy + prefix, 0)
+    }
+}
+
+/// Computes host state reserve from working state plus either Honeycomb demand or legacy prefix
+/// snapshot copies of `prefix_entry_bytes`.
+pub(crate) fn host_state_budget_for_kv(
+    subject: &'static str,
+    working_state_bytes: u64,
+    prefix_entry_bytes: u64,
+    prefix_copies: u64,
+    park_demand: &crate::family::session_park::SessionParkHostDemand,
+) -> Result<u64, EngError> {
+    if park_demand.replaces_legacy_prefix_store {
+        working_state_bytes
+            .checked_add(park_demand.total_host_bytes)
+            .ok_or_else(|| {
+                EngError::MemoryPlan(format!("{subject} Honeycomb host reserve overflows"))
+            })
+    } else {
+        let prefix_bytes = prefix_entry_bytes
+            .checked_mul(prefix_copies)
+            .ok_or_else(|| EngError::MemoryPlan(format!("{subject} host state size overflows")))?;
+        working_state_bytes
+            .checked_add(prefix_bytes)
+            .ok_or_else(|| EngError::MemoryPlan(format!("{subject} host state size overflows")))
+    }
+}
+
+/// Admits host state against `prefix_bounds = (min_entry, max_entry)` and Honeycomb auto-fallback.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn admit_host_state_with_bounds(
+    label: &'static str,
+    subject: &'static str,
+    working_state_bytes: u64,
+    prefix_bounds: (u64, u64),
+    prefix_copies: u64,
+    window_bytes: u64,
+    park_demand: &crate::family::session_park::SessionParkHostDemand,
+    state_needs_admission: bool,
+    want_capacity: bool,
+) -> Result<
+    (
+        crate::family::session_park::SessionParkHostDemand,
+        u64,
+        (HostPrefillPlan, Option<u64>),
+    ),
+    EngError,
+> {
+    let admit_with_demand = |demand: &crate::family::session_park::SessionParkHostDemand| {
+        let max_state = host_state_budget_for_kv(
+            subject,
+            working_state_bytes,
+            prefix_bounds.1,
+            prefix_copies,
+            demand,
+        )?;
+        match admit_host_state(
+            label,
+            subject,
+            max_state,
+            window_bytes,
+            state_needs_admission,
+            want_capacity,
+        ) {
+            Ok(admitted) => Ok((max_state, admitted)),
+            Err(EngError::MemoryPlan(_))
+                if prefix_bounds.0 < prefix_bounds.1
+                    && !demand.replaces_legacy_prefix_store
+                    && prefix_copies > 0 =>
+            {
+                let min_state = host_state_budget_for_kv(
+                    subject,
+                    working_state_bytes,
+                    prefix_bounds.0,
+                    prefix_copies,
+                    demand,
+                )?;
+                let admitted = admit_host_state(
+                    label,
+                    subject,
+                    min_state,
+                    window_bytes,
+                    state_needs_admission,
+                    want_capacity,
+                )?;
+                Ok((min_state, admitted))
+            }
+            Err(err) => Err(err),
+        }
+    };
+    match admit_with_demand(park_demand) {
+        Ok((state_bytes, admitted)) => Ok((*park_demand, state_bytes, admitted)),
+        Err(EngError::MemoryPlan(reason)) if park_demand.auto_fallback_eligible() => {
+            eprintln!(
+                "{subject}: Honeycomb auto host admission deferred ({reason}); falling back to legacy PrefixStore"
+            );
+            let fallback = crate::family::session_park::SessionParkHostDemand::disabled();
+            let (fallback_bytes, admitted) = admit_with_demand(&fallback)?;
+            Ok((fallback, fallback_bytes, admitted))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Fits a grouped prefill row width into the remaining host payload capacity.
@@ -1203,6 +1372,42 @@ mod tests {
         assert_eq!(fit_grouped_verify(200, 80, 60, 40, 299), None);
         assert_eq!(fit_grouped_verify(200, 150, 60, 40, 350), Some(350));
         assert_eq!(fit_grouped_verify(200, 0, u64::MAX, 40, u64::MAX), None);
+    }
+
+    #[test]
+    fn host_state_budget_for_kv_honors_native_prefix_and_honeycomb() {
+        use crate::family::session_park::{SessionParkHostDemand, SessionParkMode};
+
+        let legacy = SessionParkHostDemand::disabled();
+        // 128K (131,072 pos) Inkling-2 Int8G32 native rings: 12.0 MiB non-KV working state
+        // + 3 * 2,374,664,192 B (conv 3,833,856 + 1,089,536 * 2,176) = 7,136,575,488 B (< 7 GiB).
+        let working_resident = 12_582_912u64;
+        let native_entry = 2_374_664_192u64;
+        let total = host_state_budget_for_kv("Inkling", working_resident, native_entry, 3, &legacy)
+            .expect("native prefix budget");
+        assert_eq!(total, 7_136_575_488);
+
+        let honeycomb = SessionParkHostDemand {
+            mode: SessionParkMode::Auto,
+            park_budget_bytes: 16 << 30,
+            gdn_budget_bytes: 0,
+            staging_bytes: 64 << 20,
+            total_host_bytes: (16 << 30) + (64 << 20),
+            replaces_legacy_prefix_store: true,
+            explicit_env_override: false,
+        };
+        let hc_total =
+            host_state_budget_for_kv("Inkling", working_resident, native_entry, 3, &honeycomb)
+                .expect("honeycomb budget");
+        assert_eq!(hc_total, working_resident + honeycomb.total_host_bytes);
+        assert_eq!(
+            dual_kv_host_copies_for_park(true, true, 3, 1, &honeycomb),
+            (0, honeycomb.total_host_bytes)
+        );
+        assert_eq!(
+            dual_kv_host_copies_for_park(false, false, 3, 1, &legacy),
+            (4, 0)
+        );
     }
 
     #[test]

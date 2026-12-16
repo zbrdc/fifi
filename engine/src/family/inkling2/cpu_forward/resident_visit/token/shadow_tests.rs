@@ -66,11 +66,6 @@ fn shadow_snapshot_restore_and_resume() {
             f.taps = vec![f.visits.len()];
         }
         f.token(1, false).unwrap();
-        assert_eq!(
-            f.state.iter().all(VisitState::is_resident),
-            !oracle,
-            "collect_logits=false must remain device-resident when admitted"
-        );
         let mut logits = Vec::new();
         logits.push(f.token(2, true).unwrap().unwrap());
         let saved = f.snapshot().unwrap();
@@ -122,4 +117,46 @@ fn shadow_snapshot_restore_and_resume() {
         }
     }
     states.check("snapshot K/V and convolution rows", 0.1, 0.001);
+}
+
+/// Serving `feed_serving_token` stays device-resident across commit, snapshot restore, and continuation
+/// while matching the oracle step numerically.
+#[test]
+#[ignore]
+fn feed_serving_token_stays_resident_and_matches_oracle() {
+    if !exact_products("feed_serving_token_stays_resident_and_matches_oracle") {
+        return;
+    }
+    let Some(mut oracle) = super::super::prefill::small_tests::small() else {
+        return;
+    };
+    let Some(mut resident) = super::super::prefill::small_tests::small() else {
+        return;
+    };
+    oracle.taps = vec![oracle.visits.len()];
+    oracle.feed_serving_token(1).unwrap();
+    resident.feed_serving_token(1).unwrap();
+    assert!(resident.state.iter().all(VisitState::is_resident));
+
+    let mut ref_logits = vec![oracle.token(2, true).unwrap().unwrap()];
+    let mut cand_logits = vec![resident.token(2, true).unwrap().unwrap()];
+    let saved = resident.snapshot().unwrap();
+    let oracle_saved = oracle.snapshot().unwrap();
+    resident.feed_serving_token(3).unwrap();
+    oracle.feed_serving_token(3).unwrap();
+    resident.restore(&saved);
+    oracle.restore(&oracle_saved);
+    resident.feed_serving_token(4).unwrap();
+    oracle.feed_serving_token(4).unwrap();
+    assert!(resident.state.iter().all(VisitState::is_resident));
+    ref_logits.push(oracle.token(5, true).unwrap().unwrap());
+    cand_logits.push(resident.token(5, true).unwrap().unwrap());
+    resident.materialize_resident().unwrap();
+    assert!(!resident.state.iter().any(VisitState::is_resident));
+
+    let mut logits = Error::default();
+    for (a, b) in ref_logits.iter().zip(&cand_logits) {
+        logits.rows(a, b);
+    }
+    logits.check("serving feed logits", 0.02, 0.001);
 }

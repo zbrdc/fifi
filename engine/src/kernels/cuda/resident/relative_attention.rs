@@ -86,6 +86,14 @@ impl RelativeKvFormat {
         }
     }
 
+    pub(crate) const fn f32_copy_divisor(self) -> u64 {
+        match self {
+            Self::F32 => 1,
+            Self::F16 => 2,
+            Self::Int8 => 3,
+        }
+    }
+
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::F32 => "f32",
@@ -837,6 +845,22 @@ pub(crate) fn inkling_kv_candidates(
             RelativeKvFormat::Int8,
         ],
     })
+}
+
+/// Minimum F32-equivalent host prefix copies needed for `prefix_copies` packed snapshots under
+/// `tx`.
+pub(crate) fn f32_copy_equiv_for_prefix(
+    tx: KvTransformMeta,
+    prefix_copies: u64,
+) -> Result<u64, EngError> {
+    if prefix_copies == 0 {
+        return Ok(0);
+    }
+    Ok(inkling_kv_candidates(tx)?
+        .iter()
+        .map(|cand| prefix_copies.div_ceil(cand.f32_copy_divisor()))
+        .min()
+        .unwrap_or(prefix_copies))
 }
 
 #[inline]
