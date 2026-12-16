@@ -1001,9 +1001,8 @@ impl LoopStep<'_> {
         &self,
         kv_cache: Option<&crate::family::kv_disk::Resolved>,
     ) -> Result<crate::family::session_park::OpenedSessionPark, EngError> {
-        use crate::family::session_park::SessionParkStore as Park;
-        let opts = (self.q8_kv, self.funded_sessions);
-        Park::from_loop_step_env_with_kv_cache(&self.ctx, &self.spec, opts, kv_cache)
+        let o = (self.q8_kv, self.funded_sessions, kv_cache);
+        StepDormantExecutor::open_park(&self.ctx, &self.spec, o, &self.dormant, &self.vmm_ledger)
     }
 
     pub(crate) fn sync_for_reclaim(&self) -> Result<(), EngError> {

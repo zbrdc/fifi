@@ -33,7 +33,9 @@ use crate::family::expert_bank::host_tier::{
     query_file_footprint,
 };
 use crate::family::expert_bank::host_tier::{
-    DirectIoProbeReport, DirectIoRequest, SlabPhysicalAccounting, direct_io_request_from_env,
+    DirectIoEnvOverride, DirectIoProbeReport, DirectIoRequest, HONEYCOMB_NVME_DIRECT_IO_VAR,
+    HoneycombDirectIoPolicyInput, SlabPhysicalAccounting, direct_io_env_override_from_env,
+    resolve_direct_io_request_with_policy,
 };
 use crate::family::kv_disk::cost_model::{
     OverlapBackend, OverlapContext, PayloadSizeBucket, ReadDistributionTracker, RestoreAction,
@@ -1016,6 +1018,103 @@ pub(crate) fn clamp_default_park_budget_to_host(
     default_park_bytes.min(available)
 }
 
+/// Returns `true` when host RAM headroom above the OS floor, cgroup limit, and peer
+/// `HostLedger` commitments (`host_budget_bytes`) is constrained relative to the NVMe spill
+/// working set (`nvme_max_bytes`), so bypassing OS page-cache double-buffering protects host RAM.
+/// Spacious hosts retain buffered I/O (measured 2.78x faster warm restores on Qwen3.6 RTX 3090).
+pub(crate) fn honeycomb_nvme_direct_io_pressured(
+    host_budget_bytes: Option<u64>,
+    nvme_max_bytes: Option<u64>,
+) -> bool {
+    let Some(host_budget) = host_budget_bytes else {
+        return false;
+    };
+    let spill_working_set = nvme_max_bytes.unwrap_or(MIN_AUTO_PARK_HOST_BYTES);
+    host_budget
+        < spill_working_set
+            .saturating_mul(2)
+            .max(4 * 1024 * 1024 * 1024)
+}
+
+/// Resolves `FIFI_HONEYCOMB_NVME_DIRECT_IO` via [`HoneycombDirectIoPolicyInput`] using live
+/// `HostFacts`/`HostLedger` headroom against NVMe spill capacity, returning the effective
+/// [`DirectIoRequest`] and its [`crate::family::plan_decision::PlanDecision`].
+///
+/// Keeps `promotion_qualified: false` (default-off) pending shared concurrent-prefix host
+/// deduplication and forced cgroup host-memory-pressure qualification.
+pub(crate) fn resolve_honeycomb_direct_io_decision(
+    host_budget_bytes: Option<u64>,
+    nvme_dir_present: bool,
+    nvme_max_bytes: Option<u64>,
+    is_integrated: bool,
+) -> Result<(DirectIoRequest, crate::family::plan_decision::PlanDecision), EngError> {
+    use crate::family::plan_decision::{
+        PlanAlternative, PlanDecision, PlanFixity, PlanNumerics, PlanScope, PlanSource,
+    };
+    let pressured = honeycomb_nvme_direct_io_pressured(host_budget_bytes, nvme_max_bytes);
+    let policy = HoneycombDirectIoPolicyInput {
+        hardware_qualified: !is_integrated && nvme_dir_present,
+        host_pressure_or_nvme_spill: pressured,
+        promotion_qualified: false,
+    };
+    let override_state = direct_io_env_override_from_env()?;
+    let req = match override_state {
+        DirectIoEnvOverride::Enable => DirectIoRequest::OptIn,
+        DirectIoEnvOverride::Disable => DirectIoRequest::ForceBuffered,
+        DirectIoEnvOverride::UnsetOrAuto => resolve_direct_io_request_with_policy(None, policy)?,
+    };
+    let default_req = resolve_direct_io_request_with_policy(None, policy)?;
+    let explicit_env = override_state != DirectIoEnvOverride::UnsetOrAuto;
+    let host_mib = host_budget_bytes
+        .map(|b| b / (1024 * 1024))
+        .map_or_else(|| "unknown".to_owned(), |m| format!("{m} MiB"));
+    let req_label = |r: DirectIoRequest| match r {
+        DirectIoRequest::OptIn => "on (direct_io)",
+        DirectIoRequest::ForceBuffered => "off (forced buffered rollback)",
+        DirectIoRequest::DefaultOff => "off (buffered default)",
+    };
+    let mut alternatives = Vec::new();
+    if explicit_env && req != default_req {
+        alternatives.push(PlanAlternative {
+            option: req_label(default_req).to_owned(),
+            verdict: "fits".to_owned(),
+            reason: format!(
+                "overridden by {HONEYCOMB_NVME_DIRECT_IO_VAR} (host_budget={host_mib}, pressured={pressured}, integrated={is_integrated}, promotion_qualified={})",
+                policy.promotion_qualified
+            ),
+        });
+    } else if !policy.auto_direct_eligible() {
+        alternatives.push(PlanAlternative {
+            option: "on (direct_io)".to_owned(),
+            verdict: "does not fit".to_owned(),
+            reason: format!(
+                "requires promotion qualification, discrete host pressure/cold spill, and direct-IO path (promotion_qualified={}, hardware_qualified={}, pressured={pressured}, host_budget={host_mib})",
+                policy.promotion_qualified, policy.hardware_qualified
+            ),
+        });
+    }
+    let decision = PlanDecision {
+        name: "honeycomb.nvme_direct_io".to_owned(),
+        chosen: format!(
+            "{} (host_budget={host_mib}, pressured={pressured})",
+            req_label(req)
+        ),
+        alternatives,
+        fixed_at: PlanFixity::Load,
+        scope: PlanScope::Device,
+        source: if explicit_env {
+            PlanSource::Env
+        } else {
+            PlanSource::Default
+        },
+        env: explicit_env.then(|| HONEYCOMB_NVME_DIRECT_IO_VAR.to_owned()),
+        numerics: PlanNumerics::BitIdentical,
+        vram_bytes: Some(0),
+        tuning_ms: None,
+    };
+    Ok((req, decision))
+}
+
 /// Default `FIFI_HONEYCOMB_SESSION_PARK` mode when unset.
 ///
 /// Auto session parking is qualified on Ampere+ (`sm_80`+) discrete CUDA devices. Pre-Ampere or
@@ -1614,6 +1713,31 @@ pub(crate) fn eval_cuda_scoped_auto_pool(
 }
 
 impl SessionParkConfig {
+    /// Applies live host-budget and hardware capability policy to `nvme_direct_io` after
+    /// resolving any `nvme_dir`/`nvme_max_bytes` overrides and logs the resulting
+    /// `honeycomb.nvme_direct_io` [`crate::family::plan_decision::PlanDecision`].
+    pub(crate) fn apply_env_direct_io_policy(
+        &mut self,
+        host_budget_bytes: Option<u64>,
+        is_integrated: bool,
+        family: &str,
+    ) -> Result<(), EngError> {
+        let (req, decision) = resolve_honeycomb_direct_io_decision(
+            host_budget_bytes,
+            self.nvme_dir.is_some(),
+            self.nvme_max_bytes,
+            is_integrated,
+        )?;
+        self.nvme_direct_io = req;
+        if self.nvme_dir.is_some() {
+            eprintln!(
+                "{family} cuda: {} = {} (source={:?})",
+                decision.name, decision.chosen, decision.source
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn effective_mode(&self) -> SessionParkMode {
         self.park_mode.unwrap_or(if self.session_park {
             SessionParkMode::Eager
@@ -1650,7 +1774,6 @@ impl SessionParkConfig {
         let high_wm_raw = parse_env_opt("FIFI_HONEYCOMB_HIGH_WM_PCT")?;
         let idle_ms_raw = parse_env_opt("FIFI_HONEYCOMB_IDLE_TIMEOUT_MS")?;
         let lineage_raw = parse_env_opt("FIFI_GDN_ANCHOR_MAX_PER_LINEAGE")?;
-        let nvme_direct_io = direct_io_request_from_env()?;
         let peer = PeerTierConfig::from_env()?;
         let mut cfg = Self::from_raw_with_options(
             (default_mode, imply_semantic_anchors),
@@ -1662,6 +1785,12 @@ impl SessionParkConfig {
             nvme_dir_raw.as_deref(),
             nvme_max_mib_raw.as_deref(),
             peer,
+        )?;
+        let (nvme_direct_io, _) = resolve_honeycomb_direct_io_decision(
+            honeycomb_host_budget_bytes(),
+            cfg.nvme_dir.is_some(),
+            cfg.nvme_max_bytes,
+            false,
         )?;
         cfg.nvme_direct_io = nvme_direct_io;
         if let Some(raw) = low_wm_raw.as_deref() {
@@ -1969,6 +2098,7 @@ pub(crate) struct SessionParkTelemetry {
     cell_pool: OnceLock<Arc<crate::family::cell_pool::CellPool>>,
     shared_disk_budget: OnceLock<Arc<crate::family::kv_disk::SharedDiskBudget>>,
     resource_ledger: OnceLock<Arc<crate::family::mem::resource_ledger::ResourceLedger>>,
+    nvme_slab_fallback: Mutex<Option<SlabPhysicalAccounting>>,
     policy: Mutex<SessionParkPolicy>,
     save_hint: Mutex<SaveHint>,
     restore_skip_blocks: Mutex<Option<usize>>,
@@ -2325,6 +2455,13 @@ impl SessionParkTelemetry {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn shared_disk_budget(
+        &self,
+    ) -> Option<Arc<crate::family::kv_disk::SharedDiskBudget>> {
+        self.shared_disk_budget.get().map(Arc::clone)
+    }
+
     pub(crate) fn attach_shared_disk_budget(
         &self,
         budget: Arc<crate::family::kv_disk::SharedDiskBudget>,
@@ -2341,6 +2478,13 @@ impl SessionParkTelemetry {
         self.sync_resource_ledger();
     }
 
+    pub(crate) fn set_nvme_slab_fallback(&self, slab: Option<SlabPhysicalAccounting>) {
+        *self
+            .nvme_slab_fallback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = slab;
+    }
+
     pub(crate) fn sync_resource_ledger(&self) {
         let Some(ledger) = self.resource_ledger.get() else {
             return;
@@ -2348,13 +2492,40 @@ impl SessionParkTelemetry {
         let written = self.nvme_written_bytes.load(Ordering::Relaxed);
         let physical = self.nvme_physical_bytes.load(Ordering::Relaxed);
         let physical_bytes = physical.max(written);
+        let fallback_slab = *self
+            .nvme_slab_fallback
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(budget) = self.shared_disk_budget.get() {
             let shared = budget.snapshot();
+            let input = match budget.aggregated_honeycomb_slab_accounting().or(fallback_slab) {
+                Some(ref slab) => {
+                    crate::family::mem::resource_ledger::LocalNvmeBudgetInput::from_shared_disk_and_slab(
+                        &shared,
+                        slab,
+                    )
+                }
+                None => {
+                    crate::family::mem::resource_ledger::LocalNvmeBudgetInput::from_shared_disk_snapshot(
+                        &shared,
+                        physical_bytes,
+                    )
+                }
+            };
+            ledger.record_local_nvme_budget(input);
+        } else if let Some(slab) = fallback_slab {
             ledger.record_local_nvme_budget(
-                crate::family::mem::resource_ledger::LocalNvmeBudgetInput::from_shared_disk_snapshot(
-                    &shared,
-                    physical_bytes,
-                ),
+                crate::family::mem::resource_ledger::LocalNvmeBudgetInput {
+                    honeycomb_physical_bytes: Some(
+                        slab.physical_allocated_bytes.max(physical_bytes),
+                    ),
+                    honeycomb_committed_bytes: slab.aligned_extent_bytes,
+                    honeycomb_used_bytes: slab.aligned_extent_bytes,
+                    honeycomb_padding_bytes: slab.padding_overhead_bytes,
+                    honeycomb_in_flight_bytes: slab.in_flight_reservation_bytes,
+                    honeycomb_trailing_reclaimable_bytes: Some(slab.reclaimable_bytes),
+                    ..Default::default()
+                },
             );
         } else {
             ledger.record_local_nvme_budget(
@@ -3475,6 +3646,7 @@ pub(crate) struct FreelistSpillStore {
     #[cfg(not(unix))]
     mem_slots: Vec<Vec<u8>>,
     budget: Option<Arc<SharedDiskBudget>>,
+    slab_source_id: u64,
     unresolved_orphans_on_open: bool,
     slot_stride_bytes: usize,
     aligned_slot_stride_bytes: usize,
@@ -3693,6 +3865,7 @@ impl FreelistSpillStore {
             #[cfg(not(unix))]
             mem_slots: Vec::new(),
             budget: None,
+            slab_source_id: SharedDiskBudget::next_honeycomb_slab_source_id(),
             unresolved_orphans_on_open,
             slot_stride_bytes,
             aligned_slot_stride_bytes,
@@ -3724,11 +3897,36 @@ impl FreelistSpillStore {
     }
 
     /// Mutually distinct physical storage accounting for this spill slab.
+    /// Excludes entries that are still strictly in-flight (not yet written/committed on disk)
+    /// from live `logical_payload_bytes` and `aligned_extent_bytes`, reporting them exclusively
+    /// in `in_flight_reservation_bytes` to prevent double counting before write commit.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn physical_accounting(&self) -> SlabPhysicalAccounting {
         let stride = self.aligned_slot_stride_bytes as u64;
-        let logical_payload_bytes: u64 = self.slots.values().map(|m| m.len as u64).sum();
-        let aligned_extent_bytes = (self.slots.len() as u64).saturating_mul(stride);
+        let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let is_live_committed = |m: &&SpillSlotMeta| -> bool {
+            match m.budget_state {
+                SlotBudgetState::None | SlotBudgetState::Committed => true,
+                SlotBudgetState::InFlight => {
+                    #[cfg(unix)]
+                    {
+                        guard.committed_ops.contains(&m.op_seq)
+                            || guard.completed_digests.contains_key(&m.op_seq)
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        false
+                    }
+                }
+            }
+        };
+        let mut live_slots = 0u64;
+        let mut logical_payload_bytes = 0u64;
+        for m in self.slots.values().filter(is_live_committed) {
+            live_slots = live_slots.saturating_add(1);
+            logical_payload_bytes = logical_payload_bytes.saturating_add(m.len as u64);
+        }
+        let aligned_extent_bytes = live_slots.saturating_mul(stride);
         let padding_overhead_bytes = aligned_extent_bytes.saturating_sub(logical_payload_bytes);
         let fallback_apparent = self.physical_bytes();
         #[cfg(unix)]
@@ -3741,7 +3939,6 @@ impl FreelistSpillStore {
         #[cfg(not(unix))]
         let (apparent_file_bytes, physical_allocated_bytes) =
             (fallback_apparent, fallback_apparent);
-        let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let in_flight_reservation_bytes =
             (guard.pending_reservations.len() as u64).saturating_mul(stride);
         let mut reclaim_high = self.high_water_slots;
@@ -3772,6 +3969,12 @@ impl FreelistSpillStore {
         }
     }
 
+    fn sync_budget_slab(&self) {
+        if let Some(ref budget) = self.budget {
+            budget.set_honeycomb_slab_accounting(self.slab_source_id, self.physical_accounting());
+        }
+    }
+
     pub(crate) fn has_shared_budget(&self) -> bool {
         self.budget.is_some()
     }
@@ -3779,9 +3982,18 @@ impl FreelistSpillStore {
     /// Attaches the authoritative [`SharedDiskBudget`] and accounts the current physical slab
     /// footprint without double-counting already tracked slots or holes.
     pub(crate) fn attach_shared_budget(&mut self, budget: Arc<SharedDiskBudget>) {
+        if self
+            .budget
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &budget))
+        {
+            self.sync_budget_slab();
+            return;
+        }
         self.flush();
         let phys = self.physical_bytes();
         let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_committed = guard.tracked_committed_bytes;
         for meta in self.slots.values_mut() {
             meta.budget_bytes = self.aligned_slot_stride_bytes as u64;
             meta.budget_state = SlotBudgetState::Committed;
@@ -3789,6 +4001,12 @@ impl FreelistSpillStore {
         }
         guard.tracked_committed_bytes = phys;
         drop(guard);
+        if let Some(old_budget) = self.budget.take() {
+            old_budget.remove_honeycomb_slab_accounting(self.slab_source_id);
+            if prev_committed > 0 {
+                old_budget.release_committed(SharedDiskTier::Honeycomb, prev_committed);
+            }
+        }
         budget.seed_tier(
             SharedDiskTier::Honeycomb,
             phys,
@@ -3806,6 +4024,7 @@ impl FreelistSpillStore {
             }
         }
         self.budget = Some(budget);
+        self.sync_budget_slab();
     }
 
     /// Acquires RAII active-reader eviction fences covering `chunk_ids` across both this store
@@ -3907,6 +4126,7 @@ impl FreelistSpillStore {
         self.shrink_trailing_free_slots();
         self.compact_if_empty();
         if let Some(ref budget) = self.budget {
+            budget.remove_honeycomb_slab_accounting(self.slab_source_id);
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             let phys = self.physical_bytes();
             let stride = self.aligned_slot_stride_bytes as u64;
@@ -3924,6 +4144,7 @@ impl FreelistSpillStore {
                 guard.tracked_committed_bytes = expected_committed;
             }
         }
+        self.sync_budget_slab();
     }
 
     fn reclaim_deferred_state(&mut self) {
@@ -4022,6 +4243,7 @@ impl FreelistSpillStore {
     #[cfg(unix)]
     fn drain_completed_digests(&mut self) {
         self.sync_completed_budget_states();
+        self.sync_budget_slab();
     }
 
     pub(crate) fn contains(&self, chunk_id: &ChunkId) -> bool {
@@ -4354,6 +4576,7 @@ impl FreelistSpillStore {
         self.written_entries = self.written_entries.saturating_add(1);
         self.written_bytes = self.written_bytes.saturating_add(byte_len as u64);
         self.touch(&chunk_id);
+        self.sync_budget_slab();
         Ok(())
     }
 
@@ -4923,6 +5146,7 @@ impl Drop for FreelistSpillStore {
             !forced_fail
         };
         if let Some(ref budget) = self.budget {
+            budget.remove_honeycomb_slab_accounting(self.slab_source_id);
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             guard.pending_reservations.clear();
             guard.committed_ops.clear();
@@ -6344,6 +6568,8 @@ impl SessionParkStore {
         self.telemetry.set_tier_counts(peer, ram, nvme);
         self.telemetry
             .set_anchor_gauges(self.anchors.len() as u64, self.total_gdn_bytes());
+        let slab_acct = self.nvme_physical_accounting();
+        self.telemetry.set_nvme_slab_fallback(slab_acct);
         let (we, wb, ev, phys, managed) = self.nvme.as_ref().map_or((0, 0, 0, 0, false), |nv| {
             (
                 nv.written_entries,
@@ -7614,6 +7840,11 @@ impl SessionParkStore {
         let shared =
             self.config
                 .apply_kv_cache_nvme_default(nvme_raw.as_deref(), Some(kv_cache), true)?;
+        self.config.apply_env_direct_io_policy(
+            honeycomb_host_budget_bytes(),
+            crate::kernels::cuda::device_is_integrated().unwrap_or(true),
+            "honeycomb",
+        )?;
         if let Some((_, ref budget)) = shared {
             if let Some(nvme) = self.nvme.as_mut() {
                 nvme.cap_max_bytes(budget.honeycomb_quota_bytes())?;
@@ -8481,6 +8712,7 @@ impl SessionParkStore {
         );
         let nvme_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_DIR")?;
         let shared = cfg.apply_kv_cache_nvme_default(nvme_raw.as_deref(), kv_cache, true)?;
+        cfg.apply_env_direct_io_policy(host_budget, admission.is_integrated, &spec.family)?;
         let mut store = Self::from_loop_step_config(ctx, spec, q8_kv, cfg)?;
         if let Some((_, ref budget)) = shared {
             store.attach_shared_disk_budget(Arc::clone(budget));
@@ -8560,6 +8792,11 @@ impl SessionParkStore {
         apply_elastic_host_park_budget(&mut cfg, host_budget)?;
         let nvme_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_DIR")?;
         let shared = cfg.apply_kv_cache_nvme_default(nvme_raw.as_deref(), kv_cache, true)?;
+        cfg.apply_env_direct_io_policy(
+            host_budget,
+            crate::kernels::cuda::device_is_integrated().unwrap_or(true),
+            "step_state",
+        )?;
         let mut store = Self::from_step_state_config(
             ctx,
             state,
@@ -11924,6 +12161,11 @@ impl SessionParkStore {
         let nvme_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_DIR")?;
         let shared =
             cfg.apply_kv_cache_nvme_default(nvme_raw.as_deref(), kv_cache, share_with_kv_disk)?;
+        cfg.apply_env_direct_io_policy(
+            host_budget,
+            crate::kernels::cuda::device_is_integrated().unwrap_or(true),
+            family,
+        )?;
         let mut store = Self::from_mixed_device_config(
             ctx,
             family,
@@ -19457,8 +19699,33 @@ mod tests {
         let d_cow_unqual = gpu_cow_plan_decision((7, 2), None, false, None);
         assert_eq!(d_cow_unqual.source, PlanSource::Default);
         assert!(d_cow_unqual.chosen.starts_with("off "));
-        assert!(d_cow_unqual.chosen.starts_with("off "));
         assert_eq!(d_cow_unqual.alternatives.len(), 1);
+
+        assert!(!honeycomb_nvme_direct_io_pressured(
+            Some(32 * 1024 * 1024 * 1024),
+            Some(4 * 1024 * 1024 * 1024)
+        ));
+        assert!(honeycomb_nvme_direct_io_pressured(
+            Some(3 * 1024 * 1024 * 1024),
+            Some(4 * 1024 * 1024 * 1024)
+        ));
+        assert!(!honeycomb_nvme_direct_io_pressured(
+            None,
+            Some(4 * 1024 * 1024 * 1024)
+        ));
+
+        let _env_guard = env_lock();
+        let (req_spacious, d_dio_spacious) = resolve_honeycomb_direct_io_decision(
+            Some(32 * 1024 * 1024 * 1024),
+            true,
+            Some(4 * 1024 * 1024 * 1024),
+            false,
+        )
+        .expect("spacious direct-io policy decision");
+        assert_eq!(req_spacious, DirectIoRequest::DefaultOff);
+        assert_eq!(d_dio_spacious.name, "honeycomb.nvme_direct_io");
+        assert!(d_dio_spacious.chosen.contains("pressured=false"));
+        assert_eq!(d_dio_spacious.vram_bytes, Some(0));
     }
 
     #[test]
@@ -19673,6 +19940,111 @@ mod tests {
             .expect("late nvme accounting present");
         assert_eq!(late_acct.logical_payload_bytes, 0);
         assert_eq!(late_acct.aligned_extent_bytes, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn freelist_spill_inflight_writes_do_not_double_count_and_sync_slab_to_resource_ledger() {
+        use crate::family::kv_disk::SharedDiskBudget;
+        use crate::family::mem::resource_ledger::{
+            PhysicalMemoryDomain, ResourceCategory, ResourceLedger,
+        };
+
+        let dir = temp_nvme_dir("inflight_and_ledger_sync");
+        let stride = 4096usize;
+        let payload_len = 3000usize;
+        let budget = SharedDiskBudget::partition(32 * 4096, None, false);
+        let ledger = Arc::new(ResourceLedger::discrete(8 << 30, 16 << 30));
+
+        let mut spill = FreelistSpillStore::open(&dir, stride, Some(16 * 4096)).unwrap();
+        spill.attach_shared_budget(Arc::clone(&budget));
+
+        let tel = SessionParkTelemetry::default();
+        tel.attach_shared_disk_budget(Arc::clone(&budget));
+        tel.attach_resource_ledger(Arc::clone(&ledger));
+
+        let hook = Arc::new((Mutex::new((false, false)), std::sync::Condvar::new()));
+        spill.set_write_pause_hook(Some(Arc::clone(&hook)));
+
+        let cid = |b: u8| -> ChunkId { [b; 32] };
+        spill
+            .enqueue_spill(cid(1), vec![0x55; payload_len])
+            .unwrap();
+
+        {
+            let (lock, cvar) = &*hook;
+            let mut st = lock.lock().unwrap();
+            while !st.0 {
+                st = cvar.wait(st).unwrap();
+            }
+        }
+
+        // While paused mid-write, slot 0 is queued as `InFlight`: it must NOT count as live
+        // committed payload/extent yet, and must appear strictly once in `in_flight_reservation_bytes`.
+        let mid_acct = spill.physical_accounting();
+        assert_eq!(mid_acct.logical_payload_bytes, 0);
+        assert_eq!(mid_acct.aligned_extent_bytes, 0);
+        assert_eq!(mid_acct.in_flight_reservation_bytes, stride as u64);
+
+        tel.sync_resource_ledger();
+        let mid_snap = ledger.snapshot();
+        let mid_hc = mid_snap.category(
+            PhysicalMemoryDomain::LocalNvme,
+            ResourceCategory::SessionState,
+        );
+        assert_eq!(mid_hc.logical_payload_before_padding_bytes(), 0);
+        assert_eq!(mid_hc.occupied_bytes, 0);
+        assert_eq!(mid_hc.outstanding_credits, stride as u64);
+
+        // Unpause worker and flush: slot commits cleanly into logical + aligned extent + padding.
+        {
+            let (lock, cvar) = &*hook;
+            let mut st = lock.lock().unwrap();
+            st.1 = true;
+            cvar.notify_all();
+        }
+        spill.set_write_pause_hook(None);
+        spill.flush();
+
+        let done_acct = spill.physical_accounting();
+        assert_eq!(done_acct.logical_payload_bytes, payload_len as u64);
+        assert_eq!(done_acct.aligned_extent_bytes, stride as u64);
+        assert_eq!(
+            done_acct.padding_overhead_bytes,
+            (stride - payload_len) as u64
+        );
+        assert_eq!(done_acct.in_flight_reservation_bytes, 0);
+
+        tel.sync_resource_ledger();
+        let done_snap = ledger.snapshot();
+        let done_hc = done_snap.category(
+            PhysicalMemoryDomain::LocalNvme,
+            ResourceCategory::SessionState,
+        );
+        assert_eq!(
+            done_hc.logical_payload_before_padding_bytes(),
+            payload_len as u64
+        );
+        assert_eq!(done_hc.padding_bytes, (stride - payload_len) as u64);
+        assert_eq!(done_hc.occupied_bytes, stride as u64);
+        assert_eq!(done_hc.outstanding_credits, 0);
+        // Unpinned flushed Honeycomb slab entries remain reclaimable under disk quota pressure.
+        assert_eq!(done_hc.reclaimable_bytes, stride as u64);
+
+        // Acquiring an active reader fence protects the entry so reclaimable_bytes drops to 0.
+        let reader_fence = spill.acquire_reader_fences(&[cid(1)]);
+        tel.sync_resource_ledger();
+        let fenced_hc = ledger.snapshot().category(
+            PhysicalMemoryDomain::LocalNvme,
+            ResourceCategory::SessionState,
+        );
+        assert_eq!(fenced_hc.reclaimable_bytes, 0);
+        drop(reader_fence);
+
+        drop(spill);
+        tel.sync_resource_ledger();
+        assert_eq!(budget.aggregated_honeycomb_slab_accounting(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

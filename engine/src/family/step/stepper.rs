@@ -1551,6 +1551,13 @@ pub(crate) trait DeviceStep {
         None
     }
 
+    /// Returns the shared [`StepDormantExecutor`] when this device owns one, allowing
+    /// [`DeviceStepper`] to attach the authoritative [`ResourceLedger`] for NVMe spill tracking.
+    #[cfg(feature = "native-cuda")]
+    fn dormant_executor(&self) -> Option<&crate::family::step::dormant_exec::StepDormantExecutor> {
+        None
+    }
+
     /// Returns an existing authoritative [`ResourceLedger`] already bound by this device (e.g.
     /// when VMM backing allocated against it during open), so [`DeviceStepper::over`] reuses it
     /// instead of constructing a second ledger.
@@ -1596,6 +1603,10 @@ pub(crate) trait DeviceStep {
         owner: ResourceOwnerId,
         is_new_shared: bool,
     ) {
+        #[cfg(feature = "native-cuda")]
+        if let Some(dormant) = self.dormant_executor() {
+            dormant.attach_resource_ledger(ledger);
+        }
         if self.step_state().is_some() || self.compacted_expert_store().is_some() {
             if let Some((state, _)) = self.step_state() {
                 let (global_kv, swa_kv, recurrent) = state.category_backed_bytes();
@@ -1619,11 +1630,16 @@ pub(crate) trait DeviceStep {
     /// Rebinds any device-resident resource tables onto a shared [`ResourceLedger`].
     fn bind_resource_ledger(&self, ledger: &Arc<ResourceLedger>) {
         #[cfg(feature = "native-cuda")]
-        if let Some(store) = self.compacted_expert_store() {
-            let adopt = store
-                .resource_ledger()
-                .is_none_or(|cur| !Arc::ptr_eq(&cur, ledger));
-            store.bind_resource_ledger(ledger, adopt);
+        {
+            if let Some(store) = self.compacted_expert_store() {
+                let adopt = store
+                    .resource_ledger()
+                    .is_none_or(|cur| !Arc::ptr_eq(&cur, ledger));
+                store.bind_resource_ledger(ledger, adopt);
+            }
+            if let Some(dormant) = self.dormant_executor() {
+                dormant.attach_resource_ledger(ledger);
+            }
         }
         #[cfg(not(feature = "native-cuda"))]
         let _ = ledger;

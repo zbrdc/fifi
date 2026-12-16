@@ -2098,125 +2098,196 @@ fn direct_io_probe_cache_reuses_rate_and_invalidates_on_expiry_or_mismatch() {
     let root = dir.path().join("kv");
     std::fs::create_dir_all(&root).unwrap();
 
-    // Cold probe writes the cache file and reports a fresh measurement.
-    // Disable latency thresholds here so real-drive latency spikes don't confound TTL/mismatch checks.
-    let no_latency_warn = SectorContentionConfig {
-        warn_ms: 0.0,
-        rel_mult: 0.0,
-        rel_floor_ms: 0.0,
-    };
-    let first = probe_direct_io_with(&root, 1_000, 900, 60, no_latency_warn).unwrap();
-    assert!(!first.from_cache, "first probe must measure fresh");
-    assert!(first.rate_bps >= WRITE_RATE_FLOOR);
-    assert!(root.join(PROBE_CACHE_FILE).is_file());
+    fn fake_sector(_: &Path) -> Result<f64, String> {
+        Ok(1.2)
+    }
+    fn fake_probe(_: &Path) -> Result<f64, String> {
+        Ok(HEALTHY_TEST_PROBE_RATE_BPS)
+    }
 
-    // Within TTL (and degraded cooldown if scratch disk is momentarily slow): reuses cached rate.
-    let second = probe_direct_io_with(&root, 1_030, 900, 60, no_latency_warn).unwrap();
-    assert!(
-        second.from_cache,
-        "second probe inside window must hit cache"
+    with_test_probe_funcs(fake_sector, fake_probe, || {
+        // Cold probe writes the cache file and reports a fresh measurement.
+        // Disable latency thresholds so timing variations don't confound TTL/mismatch checks.
+        let no_latency_warn = SectorContentionConfig {
+            warn_ms: 0.0,
+            rel_mult: 0.0,
+            rel_floor_ms: 0.0,
+        };
+        let first = probe_direct_io_with(&root, 1_000, 900, 60, no_latency_warn).unwrap();
+        assert!(!first.from_cache, "first probe must measure fresh");
+        assert!(first.rate_bps >= WRITE_RATE_FLOOR);
+        assert!(root.join(PROBE_CACHE_FILE).is_file());
+
+        // Within TTL (and degraded cooldown): reuses cached rate.
+        let second = probe_direct_io_with(&root, 1_030, 900, 60, no_latency_warn).unwrap();
+        assert!(
+            second.from_cache,
+            "second probe inside window must hit cache"
+        );
+        assert_eq!(second.rate_bps, first.rate_bps);
+
+        // TTL=0 disables cache reuse and forces a fresh probe.
+        let zero_ttl = probe_direct_io_with(&root, 1_030, 0, 60, no_latency_warn).unwrap();
+        assert!(!zero_ttl.from_cache, "ttl=0 must bypass probe cache");
+
+        // Expired TTL re-probes and refreshes the cache timestamp.
+        let expired = probe_direct_io_with(&root, 2_000, 900, 60, no_latency_warn).unwrap();
+        assert!(!expired.from_cache, "expired cache entry must re-probe");
+
+        // Backward clock jump (now < ts) invalidates the cache entry.
+        let backwards = probe_direct_io_with(&root, 1_999, 900, 60, no_latency_warn).unwrap();
+        assert!(
+            !backwards.from_cache,
+            "future cache timestamp must re-probe"
+        );
+
+        // Mismatched dev/ino invalidates the cache entry.
+        let (dev, ino) = dir_dev_ino(&root).unwrap();
+        let stale_ino = serde_json::to_vec(&DirectProbeCache {
+            v: PROBE_CACHE_VERSION,
+            dev,
+            ino: ino.wrapping_add(1),
+            rate_bps: 300.0 * 1024.0 * 1024.0,
+            healthy: true,
+            ts: 2_500,
+            read_bps: None,
+            read_dev_bps: None,
+            read_p95_bps: None,
+            read_samples: 0,
+            read_ts: 0,
+            read_max_bytes: 0,
+            write_bps: None,
+            write_dev_bps: None,
+            write_samples: 0,
+            write_ts: 0,
+            degraded_streak: 0,
+            degraded_ts: 0,
+            sector_baseline_ms: None,
+            sector_samples: 0,
+        })
+        .unwrap();
+        std::fs::write(root.join(PROBE_CACHE_FILE), &stale_ino).unwrap();
+        let wrong_ino = probe_direct_io_with(&root, 2_501, 900, 60, no_latency_warn).unwrap();
+        assert!(
+            !wrong_ino.from_cache,
+            "mismatched inode must invalidate cache"
+        );
+
+        // Corrupt JSON or below-floor rate falls back cleanly to a fresh probe.
+        std::fs::write(root.join(PROBE_CACHE_FILE), b"{corrupt").unwrap();
+        let corrupt = probe_direct_io_with(&root, 2_600, 900, 60, no_latency_warn).unwrap();
+        assert!(!corrupt.from_cache, "corrupt probe cache must re-probe");
+
+        let low_rate = serde_json::to_vec(&DirectProbeCache {
+            v: PROBE_CACHE_VERSION,
+            dev,
+            ino,
+            rate_bps: WRITE_RATE_FLOOR * 0.5,
+            healthy: true,
+            ts: 2_700,
+            read_bps: None,
+            read_dev_bps: None,
+            read_p95_bps: None,
+            read_samples: 0,
+            read_ts: 0,
+            read_max_bytes: 0,
+            write_bps: None,
+            write_dev_bps: None,
+            write_samples: 0,
+            write_ts: 0,
+            degraded_streak: 0,
+            degraded_ts: 0,
+            sector_baseline_ms: None,
+            sector_samples: 0,
+        })
+        .unwrap();
+        std::fs::write(root.join(PROBE_CACHE_FILE), &low_rate).unwrap();
+        let low = probe_direct_io_with(&root, 2_701, 900, 60, no_latency_warn).unwrap();
+        assert!(!low.from_cache, "below-floor cached rate must re-probe");
+
+        // `KvDisk::open` + `purge` cleans up the probe cache file along with the rest of the dir.
+        let cache_dir = dir.path().join("kv_open");
+        let (cache, _) = KvDisk::open(&cache_dir, 1 << 30, &load("w")).unwrap();
+        drop(cache);
+        assert!(cache_dir.join(PROBE_CACHE_FILE).is_file());
+        assert_eq!(
+            held_bytes(&cache_dir),
+            0,
+            "probe cache must not count as held KV bytes"
+        );
+        purge(&cache_dir).unwrap();
+        assert!(
+            !cache_dir.join(PROBE_CACHE_FILE).exists(),
+            "purge must remove the probe cache file"
+        );
+        assert_eq!(
+            std::fs::read_dir(&cache_dir).unwrap().count(),
+            0,
+            "purge must leave the cache directory empty"
+        );
+    });
+}
+
+#[test]
+fn test_probe_funcs_guard_resets_after_panic_and_shared_budget_sums_slabs() {
+    fn fake_sector(_: &Path) -> Result<f64, String> {
+        Ok(0.5)
+    }
+    fn fake_probe(_: &Path) -> Result<f64, String> {
+        Ok(HEALTHY_TEST_PROBE_RATE_BPS)
+    }
+    assert!(TEST_PROBE_FUNCS.with(|cell| cell.get()).is_none());
+    let res = std::panic::catch_unwind(|| {
+        with_test_probe_funcs(fake_sector, fake_probe, || {
+            assert!(TEST_PROBE_FUNCS.with(|cell| cell.get()).is_some());
+            panic!("intentional unwind check");
+        });
+    });
+    assert!(res.is_err());
+    assert!(TEST_PROBE_FUNCS.with(|cell| cell.get()).is_none());
+
+    let budget = SharedDiskBudget::shared_for_test(64 << 20);
+    assert_eq!(budget.aggregated_honeycomb_slab_accounting(), None);
+    let s1 = SharedDiskBudget::next_honeycomb_slab_source_id();
+    let s2 = SharedDiskBudget::next_honeycomb_slab_source_id();
+    assert_ne!(s1, s2);
+    budget.set_honeycomb_slab_accounting(
+        s1,
+        crate::family::expert_bank::host_tier::SlabPhysicalAccounting {
+            logical_payload_bytes: 1000,
+            aligned_extent_bytes: 4096,
+            padding_overhead_bytes: 3096,
+            apparent_file_bytes: 8192,
+            physical_allocated_bytes: 8192,
+            in_flight_reservation_bytes: 4096,
+            reclaimable_bytes: 4096,
+        },
     );
-    assert_eq!(second.rate_bps, first.rate_bps);
-
-    // TTL=0 disables cache reuse and forces a fresh probe.
-    let zero_ttl = probe_direct_io_with(&root, 1_030, 0, 60, no_latency_warn).unwrap();
-    assert!(!zero_ttl.from_cache, "ttl=0 must bypass probe cache");
-
-    // Expired TTL re-probes and refreshes the cache timestamp.
-    let expired = probe_direct_io_with(&root, 2_000, 900, 60, no_latency_warn).unwrap();
-    assert!(!expired.from_cache, "expired cache entry must re-probe");
-
-    // Backward clock jump (now < ts) invalidates the cache entry.
-    let backwards = probe_direct_io_with(&root, 1_999, 900, 60, no_latency_warn).unwrap();
-    assert!(
-        !backwards.from_cache,
-        "future cache timestamp must re-probe"
+    budget.set_honeycomb_slab_accounting(
+        s2,
+        crate::family::expert_bank::host_tier::SlabPhysicalAccounting {
+            logical_payload_bytes: 2000,
+            aligned_extent_bytes: 4096,
+            padding_overhead_bytes: 2096,
+            apparent_file_bytes: 4096,
+            physical_allocated_bytes: 4096,
+            in_flight_reservation_bytes: 0,
+            reclaimable_bytes: 0,
+        },
     );
-
-    // Mismatched dev/ino invalidates the cache entry.
-    let (dev, ino) = dir_dev_ino(&root).unwrap();
-    let stale_ino = serde_json::to_vec(&DirectProbeCache {
-        v: PROBE_CACHE_VERSION,
-        dev,
-        ino: ino.wrapping_add(1),
-        rate_bps: 300.0 * 1024.0 * 1024.0,
-        healthy: true,
-        ts: 2_500,
-        read_bps: None,
-        read_dev_bps: None,
-        read_p95_bps: None,
-        read_samples: 0,
-        read_ts: 0,
-        read_max_bytes: 0,
-        write_bps: None,
-        write_dev_bps: None,
-        write_samples: 0,
-        write_ts: 0,
-        degraded_streak: 0,
-        degraded_ts: 0,
-        sector_baseline_ms: None,
-        sector_samples: 0,
-    })
-    .unwrap();
-    std::fs::write(root.join(PROBE_CACHE_FILE), &stale_ino).unwrap();
-    let wrong_ino = probe_direct_io_with(&root, 2_501, 900, 60, no_latency_warn).unwrap();
-    assert!(
-        !wrong_ino.from_cache,
-        "mismatched inode must invalidate cache"
-    );
-
-    // Corrupt JSON or below-floor rate falls back cleanly to a fresh probe.
-    std::fs::write(root.join(PROBE_CACHE_FILE), b"{corrupt").unwrap();
-    let corrupt = probe_direct_io_with(&root, 2_600, 900, 60, no_latency_warn).unwrap();
-    assert!(!corrupt.from_cache, "corrupt probe cache must re-probe");
-
-    let low_rate = serde_json::to_vec(&DirectProbeCache {
-        v: PROBE_CACHE_VERSION,
-        dev,
-        ino,
-        rate_bps: WRITE_RATE_FLOOR * 0.5,
-        healthy: true,
-        ts: 2_700,
-        read_bps: None,
-        read_dev_bps: None,
-        read_p95_bps: None,
-        read_samples: 0,
-        read_ts: 0,
-        read_max_bytes: 0,
-        write_bps: None,
-        write_dev_bps: None,
-        write_samples: 0,
-        write_ts: 0,
-        degraded_streak: 0,
-        degraded_ts: 0,
-        sector_baseline_ms: None,
-        sector_samples: 0,
-    })
-    .unwrap();
-    std::fs::write(root.join(PROBE_CACHE_FILE), &low_rate).unwrap();
-    let low = probe_direct_io_with(&root, 2_701, 900, 60, no_latency_warn).unwrap();
-    assert!(!low.from_cache, "below-floor cached rate must re-probe");
-
-    // `KvDisk::open` + `purge` cleans up the probe cache file along with the rest of the dir.
-    let cache_dir = dir.path().join("kv_open");
-    let (cache, _) = KvDisk::open(&cache_dir, 1 << 30, &load("w")).unwrap();
-    drop(cache);
-    assert!(cache_dir.join(PROBE_CACHE_FILE).is_file());
-    assert_eq!(
-        held_bytes(&cache_dir),
-        0,
-        "probe cache must not count as held KV bytes"
-    );
-    purge(&cache_dir).unwrap();
-    assert!(
-        !cache_dir.join(PROBE_CACHE_FILE).exists(),
-        "purge must remove the probe cache file"
-    );
-    assert_eq!(
-        std::fs::read_dir(&cache_dir).unwrap().count(),
-        0,
-        "purge must leave the cache directory empty"
-    );
+    let sum = budget
+        .aggregated_honeycomb_slab_accounting()
+        .expect("aggregated slab accounting");
+    assert_eq!(sum.logical_payload_bytes, 3000);
+    assert_eq!(sum.aligned_extent_bytes, 8192);
+    assert_eq!(sum.padding_overhead_bytes, 5192);
+    assert_eq!(sum.apparent_file_bytes, 12288);
+    assert_eq!(sum.physical_allocated_bytes, 12288);
+    assert_eq!(sum.in_flight_reservation_bytes, 4096);
+    assert_eq!(sum.reclaimable_bytes, 4096);
+    budget.remove_honeycomb_slab_accounting(s1);
+    budget.remove_honeycomb_slab_accounting(s2);
+    assert_eq!(budget.aggregated_honeycomb_slab_accounting(), None);
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]

@@ -655,6 +655,9 @@ impl DeviceStep for CardDevice {
         fn adopt_initial_ledger(&self, ledger: &Arc<ResourceLedger>) -> ();
         fn compacted_expert_store(&self) -> Option<&CompactedExpertStore>;
     );
+    fn dormant_executor(&self) -> Option<&crate::family::step::dormant_exec::StepDormantExecutor> {
+        self.step.dormant_executor()
+    }
 }
 
 static CARD_ENGINE_BUILT: AtomicBool = AtomicBool::new(false);

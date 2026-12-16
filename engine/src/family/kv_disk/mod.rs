@@ -1793,14 +1793,20 @@ fn probe_direct_io_with(
     degraded_cooldown_secs: u64,
     sector_cfg: SectorContentionConfig,
 ) -> Result<ProbeOutcome, String> {
+    #[cfg(test)]
+    let (sector_fn, probe_fn) = TEST_PROBE_FUNCS
+        .with(|cell| cell.get())
+        .unwrap_or((verify_direct_io_sector, probe_direct_io));
+    #[cfg(not(test))]
+    let (sector_fn, probe_fn) = (verify_direct_io_sector, probe_direct_io);
     probe_direct_io_core(
         dir,
         now_secs,
         ttl_secs,
         degraded_cooldown_secs,
         sector_cfg,
-        verify_direct_io_sector,
-        probe_direct_io,
+        sector_fn,
+        probe_fn,
     )
 }
 
@@ -2040,9 +2046,38 @@ fn probe_direct_io_core(
 pub(crate) const HEALTHY_TEST_PROBE_RATE_BPS: f64 = 500.0 * 1024.0 * 1024.0;
 
 #[cfg(test)]
+type ProbeHookFn = fn(&Path) -> Result<f64, String>;
+
+#[cfg(test)]
+type TestProbeFuncs = (ProbeHookFn, ProbeHookFn);
+
+#[cfg(test)]
 thread_local! {
     /// Optional synthetic `probe_rate` (`bytes/sec`) injected for deterministic `#[cfg(test)]` runs.
     static TEST_PROBE_RATE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+    /// Optional synthetic `(verify_sector, full_probe)` hooks injected for deterministic cache-policy
+    /// calibration tests without contending with parallel host scratch I/O.
+    static TEST_PROBE_FUNCS: std::cell::Cell<Option<TestProbeFuncs>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Runs `body` with injected `(sector_check, full_probe)` hooks inside [`probe_direct_io_with`]
+/// while restoring the previous thread-local setting cleanly on unwind.
+#[cfg(test)]
+pub(crate) fn with_test_probe_funcs<T>(
+    sector_check: ProbeHookFn,
+    full_probe: ProbeHookFn,
+    body: impl FnOnce() -> T,
+) -> T {
+    struct Reset(Option<TestProbeFuncs>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_PROBE_FUNCS.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = TEST_PROBE_FUNCS.with(|cell| cell.replace(Some((sector_check, full_probe))));
+    let _guard = Reset(prev);
+    body()
 }
 
 /// Runs `body` with an injected startup `probe_rate` (`bytes/sec`), avoiding live `O_DIRECT`
@@ -4791,6 +4826,7 @@ struct SharedDiskBudgetInner {
     failed_unlinks: Vec<FailedUnlinkCharge>,
     filesystem_guard: Option<FilesystemGuard>,
     ledger: Option<Arc<disk_ledger::DiskLedger>>,
+    honeycomb_slabs: HashMap<u64, crate::family::expert_bank::host_tier::SlabPhysicalAccounting>,
 }
 
 impl SharedDiskBudgetInner {
@@ -4897,6 +4933,12 @@ pub(crate) struct DiskWriteReservation {
 }
 
 impl DiskWriteReservation {
+    /// Returns the reserved byte count still held against `in_flight_bytes`.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn reserved_bytes(&self) -> u64 {
+        self.reserved_bytes
+    }
+
     /// Atomically transitions `self.reserved_bytes` out of `in_flight_bytes` and commits
     /// `actual_bytes` into durable tier usage (protected from premature passive reclamation).
     pub(crate) fn commit(mut self, actual_bytes: u64) {
@@ -5060,6 +5102,7 @@ impl SharedDiskBudget {
                 failed_unlinks: Vec::new(),
                 filesystem_guard: None,
                 ledger: None,
+                honeycomb_slabs: HashMap::new(),
             }),
         })
     }
@@ -5083,8 +5126,40 @@ impl SharedDiskBudget {
                 failed_unlinks: Vec::new(),
                 filesystem_guard: None,
                 ledger: None,
+                honeycomb_slabs: HashMap::new(),
             }),
         })
+    }
+
+    pub(crate) fn next_honeycomb_slab_source_id() -> u64 {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_honeycomb_slab_accounting(
+        &self,
+        source_id: u64,
+        accounting: crate::family::expert_bank::host_tier::SlabPhysicalAccounting,
+    ) {
+        self.lock().honeycomb_slabs.insert(source_id, accounting);
+    }
+
+    pub(crate) fn remove_honeycomb_slab_accounting(&self, source_id: u64) {
+        self.lock().honeycomb_slabs.remove(&source_id);
+    }
+
+    pub(crate) fn aggregated_honeycomb_slab_accounting(
+        &self,
+    ) -> Option<crate::family::expert_bank::host_tier::SlabPhysicalAccounting> {
+        let inner = self.lock();
+        if inner.honeycomb_slabs.is_empty() {
+            return None;
+        }
+        let mut total = crate::family::expert_bank::host_tier::SlabPhysicalAccounting::default();
+        for acct in inner.honeycomb_slabs.values().copied() {
+            total = total.saturating_add(acct);
+        }
+        Some(total)
     }
 
     pub(crate) fn kv_disk_quota_bytes(&self) -> u64 {

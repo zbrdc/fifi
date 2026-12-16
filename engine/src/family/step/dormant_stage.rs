@@ -26,8 +26,6 @@ use super::peer_tier::PeerTierConfig;
 #[cfg(feature = "native-cuda")]
 use super::peer_tier::{PeerKvTier, PeerTierTelemetry, SpilledPeerBlock};
 use crate::EngError;
-#[cfg(all(unix, feature = "native-cuda"))]
-use crate::family::expert_bank::host_tier::direct_io_request_from_env;
 #[cfg(unix)]
 use crate::family::expert_bank::host_tier::{
     AlignedIoBuffer, DirectIoFallbackReason, DirectIoProbeReport, DirectIoRequest,
@@ -826,7 +824,9 @@ pub(crate) struct NvmeSpillFile {
     high_water_slots: usize,
     slots: std::collections::BTreeMap<(usize, ChunkId), NvmeSpillSlot>,
     budget: Option<Arc<SharedDiskBudget>>,
+    slab_source_id: u64,
     tracked_committed_bytes: u64,
+    in_flight_reservation_bytes: Arc<std::sync::atomic::AtomicU64>,
     /// `(st_dev, st_ino)` of the slab captured from the open file handle.
     identity: (u64, u64),
     write_bytes: u64,
@@ -1850,7 +1850,9 @@ impl NvmeSpillFile {
             high_water_slots: 0,
             slots: std::collections::BTreeMap::new(),
             budget,
+            slab_source_id: SharedDiskBudget::next_honeycomb_slab_source_id(),
             tracked_committed_bytes: 0,
+            in_flight_reservation_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             identity,
             write_bytes: 0,
             read_bytes: 0,
@@ -1924,9 +1926,49 @@ impl NvmeSpillFile {
             padding_overhead_bytes,
             apparent_file_bytes,
             physical_allocated_bytes,
-            in_flight_reservation_bytes: 0,
+            in_flight_reservation_bytes: self
+                .in_flight_reservation_bytes
+                .load(std::sync::atomic::Ordering::Acquire),
             reclaimable_bytes,
         }
+    }
+
+    fn sync_budget_slab(&self) {
+        if let Some(ref budget) = self.budget {
+            budget.set_honeycomb_slab_accounting(self.slab_source_id, self.physical_accounting());
+        }
+    }
+
+    pub(crate) fn attach_shared_budget(&mut self, budget: Arc<SharedDiskBudget>) {
+        if self
+            .budget
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &budget))
+        {
+            self.sync_budget_slab();
+            return;
+        }
+        let phys = self.physical_file_bytes();
+        let prev = self.tracked_committed_bytes;
+        if let Some(old) = self.budget.take() {
+            old.remove_honeycomb_slab_accounting(self.slab_source_id);
+            if prev > 0 {
+                old.release_committed(SharedDiskTier::Honeycomb, prev);
+            }
+        }
+        self.tracked_committed_bytes = phys;
+        budget.seed_tier(SharedDiskTier::Honeycomb, phys, 0);
+        if let Some(parent) = self.path.parent()
+            && parent.exists()
+        {
+            let _ = budget.attach_local_storage_backing_if_unset(
+                parent,
+                crate::family::kv_disk::MIN_FREE_RESERVE,
+            );
+            let _ = budget.reconcile_ledger_orphans();
+        }
+        self.budget = Some(budget);
+        self.sync_budget_slab();
     }
 
     fn alloc_slot(&mut self) -> Result<(usize, bool), EngError> {
@@ -2012,6 +2054,7 @@ impl NvmeSpillFile {
                 self.tracked_committed_bytes = expected_committed;
             }
         }
+        self.sync_budget_slab();
     }
 
     pub(crate) fn write_block(
@@ -2114,10 +2157,30 @@ impl NvmeSpillFile {
         } else {
             None
         };
+        struct InFlightBytesGuard(Arc<std::sync::atomic::AtomicU64>, u64);
+        impl Drop for InFlightBytesGuard {
+            fn drop(&mut self) {
+                if self.1 > 0 {
+                    self.0
+                        .fetch_sub(self.1, std::sync::atomic::Ordering::AcqRel);
+                }
+            }
+        }
+        let reserved_bytes = write_reservation.as_ref().map_or(0, |r| r.reserved_bytes());
+        if reserved_bytes > 0 {
+            self.in_flight_reservation_bytes
+                .fetch_add(reserved_bytes, std::sync::atomic::Ordering::AcqRel);
+            self.sync_budget_slab();
+        }
+        let in_flight_guard = InFlightBytesGuard(
+            Arc::clone(&self.in_flight_reservation_bytes),
+            reserved_bytes,
+        );
         let can_alloc_fresh_slot = has_local_spare_slot
             && (!need_new_budget || self.budget.is_none() || write_reservation.is_some());
 
         if !can_alloc_fresh_slot && !old_keys.is_empty() {
+            drop(in_flight_guard);
             // Slab or shared budget is at full physical capacity and `block_idx` already owns a
             // slot: back up the old slot payload in memory so write errors preserve the prior copy.
             let reuse_slot = self.slots[&old_keys[0]].clone();
@@ -2200,15 +2263,19 @@ impl NvmeSpillFile {
         let (slot_idx, from_free) = match self.alloc_slot() {
             Ok(pair) => pair,
             Err(err) => {
+                drop(in_flight_guard);
                 drop(write_reservation);
+                self.sync_budget_slab();
                 return Err(err);
             }
         };
         let offset = (slot_idx as u64).saturating_mul(self.aligned_slot_stride_bytes as u64);
         #[cfg(test)]
         if self.inject_write_failure {
+            drop(in_flight_guard);
             drop(write_reservation);
             self.release_slot_alloc(slot_idx, from_free);
+            self.sync_budget_slab();
             return Err(EngError::Checkpoint(format!(
                 "dormant_stage: injected write failure for block {block_idx}"
             )));
@@ -2235,6 +2302,7 @@ impl NvmeSpillFile {
                     let (apparent, _) = query_file_footprint(f, self.tracked_committed_bytes);
                     apparent > self.tracked_committed_bytes
                 });
+                drop(in_flight_guard);
                 if let Some(res) = write_reservation {
                     if extended_past_tracked {
                         self.tracked_committed_bytes = self
@@ -2246,6 +2314,7 @@ impl NvmeSpillFile {
                     } else {
                         drop(res);
                         self.release_slot_alloc(slot_idx, from_free);
+                        self.sync_budget_slab();
                     }
                 } else {
                     self.release_slot_alloc(slot_idx, from_free);
@@ -2255,6 +2324,7 @@ impl NvmeSpillFile {
                 )));
             }
         };
+        drop(in_flight_guard);
         if let Some(res) = write_reservation {
             self.tracked_committed_bytes = self
                 .tracked_committed_bytes
@@ -2605,13 +2675,15 @@ impl NvmeSpillFile {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        if let Some(ref budget) = self.budget
-            && self.tracked_committed_bytes > 0
-        {
-            let prev = self.tracked_committed_bytes;
-            budget.reconcile_tier(SharedDiskTier::Honeycomb, prev, 0, 0, 0);
-            self.tracked_committed_bytes = 0;
+        if let Some(ref budget) = self.budget {
+            budget.remove_honeycomb_slab_accounting(self.slab_source_id);
+            if self.tracked_committed_bytes > 0 {
+                let prev = self.tracked_committed_bytes;
+                budget.reconcile_tier(SharedDiskTier::Honeycomb, prev, 0, 0, 0);
+                self.tracked_committed_bytes = 0;
+            }
         }
+        self.sync_budget_slab();
         Ok(())
     }
 
@@ -2731,15 +2803,16 @@ impl Drop for NvmeSpillFile {
         };
         drop(self.direct_file.take());
         drop(self.file.take());
-        if let Some(ref budget) = self.budget
-            && self.tracked_committed_bytes > 0
-        {
-            if unlinked {
-                let release = self.tracked_committed_bytes;
-                self.tracked_committed_bytes = 0;
-                budget.release_committed(SharedDiskTier::Honeycomb, release);
-            } else {
-                budget.record_failed_deletion(self.tracked_committed_bytes);
+        if let Some(ref budget) = self.budget {
+            budget.remove_honeycomb_slab_accounting(self.slab_source_id);
+            if self.tracked_committed_bytes > 0 {
+                if unlinked {
+                    let release = self.tracked_committed_bytes;
+                    self.tracked_committed_bytes = 0;
+                    budget.release_committed(SharedDiskTier::Honeycomb, release);
+                } else {
+                    budget.record_failed_deletion(self.tracked_committed_bytes);
+                }
             }
         }
         if let Some(dir) = self.path.parent() {
@@ -2972,7 +3045,19 @@ impl DormantRecallStage {
         let slot_stride_bytes = layout.block_payload_bytes(layout.block_tokens())?;
         #[cfg(unix)]
         let nvme_spill = {
-            let direct_io_req = direct_io_request_from_env()?;
+            let (direct_io_req, direct_io_decision) =
+                crate::family::session_park::resolve_honeycomb_direct_io_decision(
+                    crate::family::session_park::honeycomb_host_budget_bytes(),
+                    storage.nvme_dir.is_some(),
+                    storage.nvme_max_bytes,
+                    crate::kernels::cuda::device_is_integrated_on(ctx.device()).unwrap_or(true),
+                )?;
+            if storage.nvme_dir.is_some() {
+                eprintln!(
+                    "fifi dormant: {} = {} (source={:?})",
+                    direct_io_decision.name, direct_io_decision.chosen, direct_io_decision.source
+                );
+            }
             storage
                 .nvme_dir
                 .as_deref()
@@ -4665,6 +4750,30 @@ impl DormantRecallStage {
     #[cfg(unix)]
     pub(crate) fn nvme_spill(&self) -> Option<&NvmeSpillFile> {
         self.nvme_spill.as_ref()
+    }
+
+    #[cfg(unix)]
+    #[allow(dead_code)]
+    pub(crate) fn attach_shared_disk_budget(&mut self, budget: Arc<SharedDiskBudget>) {
+        if let Some(spill) = self.nvme_spill.as_mut() {
+            spill.attach_shared_budget(budget);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn nvme_physical_accounting(
+        &self,
+    ) -> Option<crate::family::expert_bank::host_tier::SlabPhysicalAccounting> {
+        #[cfg(unix)]
+        {
+            self.nvme_spill
+                .as_ref()
+                .map(NvmeSpillFile::physical_accounting)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
     }
 
     #[cfg(unix)]
@@ -6554,6 +6663,71 @@ mod tests {
             );
             let _ = std::fs::remove_file(&leaked_path);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nvme_spill_rebind_and_shared_budget_slab_aggregation_conservation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("rebind_spill");
+        std::fs::create_dir_all(&root).expect("create root");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
+        verify_owner_only_dir(&root, "rebind test").expect("owner dir");
+
+        let solo_budget = SharedDiskBudget::partition(16 << 20, None, false);
+        let shared_budget = SharedDiskBudget::partition(32 << 20, Some(16 << 20), true);
+        let logical_stride = 4_096usize;
+
+        let mut layer0 = NvmeSpillFile::open_with_budget(
+            &root,
+            0,
+            logical_stride,
+            None,
+            Some(Arc::clone(&solo_budget)),
+            DirectIoRequest::DefaultOff,
+        )
+        .expect("layer0");
+        let mut layer1 = NvmeSpillFile::open_with_budget(
+            &root,
+            1,
+            logical_stride,
+            None,
+            Some(Arc::clone(&shared_budget)),
+            DirectIoRequest::DefaultOff,
+        )
+        .expect("layer1");
+
+        let p0 = vec![0x11u8; 3000];
+        let p1 = vec![0x22u8; 2500];
+        let d0: [u8; 32] = Sha256::digest(&p0).into();
+        let d1: [u8; 32] = Sha256::digest(&p1).into();
+        layer0.write_block(0, [1u8; 32], 128, &p0, &d0).unwrap();
+        layer1.write_block(0, [2u8; 32], 128, &p1, &d1).unwrap();
+        assert_eq!(solo_budget.snapshot().honeycomb_used_bytes, 4096);
+        assert_eq!(shared_budget.snapshot().honeycomb_used_bytes, 4096);
+
+        // Rebind layer0 onto shared_budget: solo_budget releases its charge and shared_budget
+        // aggregates both layers cleanly via `aggregated_honeycomb_slab_accounting`.
+        layer0.attach_shared_budget(Arc::clone(&shared_budget));
+        assert_eq!(solo_budget.snapshot().honeycomb_used_bytes, 0);
+        assert_eq!(solo_budget.aggregated_honeycomb_slab_accounting(), None);
+        assert_eq!(shared_budget.snapshot().honeycomb_used_bytes, 8192);
+
+        let agg = shared_budget
+            .aggregated_honeycomb_slab_accounting()
+            .expect("aggregated across layer0 and layer1");
+        assert_eq!(agg.logical_payload_bytes, 5500);
+        assert_eq!(agg.aligned_extent_bytes, 8192);
+        assert_eq!(agg.padding_overhead_bytes, 8192 - 5500);
+        assert_eq!(agg.in_flight_reservation_bytes, 0);
+
+        drop(layer0);
+        drop(layer1);
+        assert_eq!(shared_budget.snapshot().honeycomb_used_bytes, 0);
+        assert_eq!(shared_budget.aggregated_honeycomb_slab_accounting(), None);
     }
     #[cfg(unix)]
     #[test]

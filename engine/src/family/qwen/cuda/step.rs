@@ -1571,10 +1571,8 @@ impl<'a> LoopStep<'a> {
         );
         let cow_backing_generation = cow_pool.as_ref().map_or(0, StepCowPool::backing_generation);
         let state_backing_generation = state.backing_generation();
-        let dormant = dormant.map(Rc::new);
-        let active_dormant_session = dormant
-            .as_ref()
-            .map(StepDormantExecutor::root_session_guard);
+        let (dormant, active_dormant_session) =
+            StepDormantExecutor::bind_dormant_init(dormant, vmm_ledger.as_ref());
         let experts_per_layer = moe_dims.map_or(1, |d| d.experts);
         let (visit_to_routed, routed_count, expert_bytes) = if external_routed {
             let (map_v, entries) = crate::family::step::expert_store::routed_visit_entries(&layers);
@@ -2290,6 +2288,10 @@ impl<'a> LoopStep<'a> {
 
     pub(crate) fn existing_resource_ledger(&self) -> Option<Arc<ResourceLedger>> {
         self.vmm_ledger.as_ref().map(Arc::clone)
+    }
+
+    pub(crate) fn dormant_executor(&self) -> Option<&StepDormantExecutor> {
+        self.dormant.as_deref()
     }
 
     pub(crate) fn vmm_kv_telemetry_input(

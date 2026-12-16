@@ -615,8 +615,8 @@ pub(crate) struct StepDormantExecutor {
     delta_slots: usize,
     _peer_pool: Option<Rc<SharedPeerPool>>,
     #[cfg(unix)]
-    #[allow(dead_code)]
-    shared_disk_budget: Option<Arc<SharedDiskBudget>>,
+    shared_disk_budget: RefCell<Option<Arc<SharedDiskBudget>>>,
+    resource_ledger: RefCell<Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>>>,
     explicit_token_range: Cell<(usize, usize)>,
     pending_running_reset: Cell<bool>,
     force_adaptive_next: Cell<bool>,
@@ -1008,7 +1008,8 @@ impl StepDormantExecutor {
             delta_slots,
             _peer_pool: active_peer_pool,
             #[cfg(unix)]
-            shared_disk_budget,
+            shared_disk_budget: RefCell::new(shared_disk_budget),
+            resource_ledger: RefCell::new(None),
             explicit_token_range: Cell::new((0, 0)),
             pending_running_reset: Cell::new(false),
             force_adaptive_next: Cell::new(true),
@@ -1019,6 +1020,171 @@ impl StepDormantExecutor {
             head_dim,
             full_cache_rows,
         })
+    }
+
+    /// Attaches `ledger` when present and returns the root session lifetime guard.
+    pub(crate) fn attach_ledger_and_root_guard(
+        self: &std::rc::Rc<Self>,
+        ledger: Option<&Arc<crate::family::mem::resource_ledger::ResourceLedger>>,
+    ) -> DormantSessionGuard {
+        if let Some(ledger) = ledger {
+            self.attach_resource_ledger(ledger);
+        }
+        self.root_session_guard()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn shared_disk_budget(&self) -> Option<Arc<SharedDiskBudget>> {
+        self.shared_disk_budget.borrow().as_ref().map(Arc::clone)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn attach_shared_disk_budget(&self, budget: &Arc<SharedDiskBudget>) {
+        if self
+            .shared_disk_budget
+            .borrow()
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, budget))
+        {
+            self.sync_nvme_resource_ledger();
+            return;
+        }
+        for stage in self.stages.borrow_mut().iter_mut() {
+            stage.attach_shared_disk_budget(Arc::clone(budget));
+        }
+        *self.shared_disk_budget.borrow_mut() = Some(Arc::clone(budget));
+        self.sync_nvme_resource_ledger();
+    }
+
+    pub(crate) fn attach_resource_ledger(
+        &self,
+        ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    ) {
+        *self.resource_ledger.borrow_mut() = Some(Arc::clone(ledger));
+        self.sync_nvme_resource_ledger();
+    }
+
+    /// Binds an optional newly opened `StepDormantExecutor` onto `ledger`, wraps it in `Rc`,
+    /// and acquires the root session lifetime guard when present.
+    pub(crate) fn bind_dormant_init(
+        dormant: Option<Self>,
+        ledger: Option<&Arc<crate::family::mem::resource_ledger::ResourceLedger>>,
+    ) -> (Option<std::rc::Rc<Self>>, Option<DormantSessionGuard>) {
+        let dormant = dormant.map(std::rc::Rc::new);
+        let guard = dormant
+            .as_ref()
+            .map(|exec| exec.attach_ledger_and_root_guard(ledger));
+        (dormant, guard)
+    }
+
+    /// Reconciles one authoritative `SharedDiskBudget` and `ResourceLedger` across an
+    /// already-opened [`SessionParkStore`](crate::family::session_park::SessionParkStore)
+    /// and [`StepDormantExecutor`].
+    pub(crate) fn reconcile_opened_session_park(
+        dormant: Option<&Self>,
+        opened: &mut crate::family::session_park::OpenedSessionPark,
+        vmm_ledger: Option<&Arc<crate::family::mem::resource_ledger::ResourceLedger>>,
+    ) {
+        let (park, shared_disk) = opened;
+        if let Some(exec) = dormant {
+            #[cfg(unix)]
+            if let Some((_, budget)) = shared_disk.as_ref() {
+                exec.attach_shared_disk_budget(budget);
+            } else if let Some(dormant_budget) = exec.shared_disk_budget()
+                && let Some(p) = park.as_mut()
+            {
+                p.attach_shared_disk_budget(dormant_budget);
+            }
+            if let Some(ledger) = vmm_ledger {
+                exec.attach_resource_ledger(ledger);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = shared_disk;
+        if let (Some(p), Some(ledger)) = (park.as_ref(), vmm_ledger) {
+            p.telemetry_arc().attach_resource_ledger(Arc::clone(ledger));
+        }
+    }
+
+    /// Opens the optional step session park and reconciles one authoritative
+    /// `SharedDiskBudget` and `ResourceLedger` across `SessionParkStore` and
+    /// `StepDormantExecutor`.
+    pub(crate) fn open_park(
+        ctx: &crate::kernels::cuda::CudaContext,
+        spec: &StepPlanSpec,
+        opts: (
+            bool,
+            Option<usize>,
+            Option<&crate::family::kv_disk::Resolved>,
+        ),
+        dormant: &Option<std::rc::Rc<Self>>,
+        vmm_ledger: &Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>>,
+    ) -> Result<crate::family::session_park::OpenedSessionPark, EngError> {
+        let (q8_kv, funded_sessions, kv_cache) = opts;
+        let mut opened =
+            crate::family::session_park::SessionParkStore::from_loop_step_env_with_kv_cache(
+                ctx,
+                spec,
+                (q8_kv, funded_sessions),
+                kv_cache,
+            )?;
+        Self::reconcile_opened_session_park(dormant.as_deref(), &mut opened, vmm_ledger.as_ref());
+        Ok(opened)
+    }
+
+    pub(crate) fn nvme_physical_accounting(
+        &self,
+    ) -> Option<crate::family::expert_bank::host_tier::SlabPhysicalAccounting> {
+        let mut total: Option<crate::family::expert_bank::host_tier::SlabPhysicalAccounting> = None;
+        for stage in self.stages.borrow().iter() {
+            if let Some(acct) = stage.nvme_physical_accounting() {
+                total = Some(match total {
+                    Some(prev) => prev.saturating_add(acct),
+                    None => acct,
+                });
+            }
+        }
+        total
+    }
+
+    pub(crate) fn sync_nvme_resource_ledger(&self) {
+        let Some(ledger) = self.resource_ledger.borrow().as_ref().map(Arc::clone) else {
+            return;
+        };
+        #[cfg(unix)]
+        {
+            if let Some(budget) = self.shared_disk_budget() {
+                let shared = budget.snapshot();
+                let slab = budget
+                    .aggregated_honeycomb_slab_accounting()
+                    .or_else(|| self.nvme_physical_accounting());
+                let input = match slab {
+                    Some(ref s) => crate::family::mem::resource_ledger::LocalNvmeBudgetInput::from_shared_disk_and_slab(
+                        &shared,
+                        s,
+                    ),
+                    None => crate::family::mem::resource_ledger::LocalNvmeBudgetInput::from_shared_disk_snapshot(
+                        &shared,
+                        shared.honeycomb_used_bytes,
+                    ),
+                };
+                ledger.record_local_nvme_budget(input);
+                return;
+            }
+        }
+        if let Some(slab) = self.nvme_physical_accounting() {
+            ledger.record_local_nvme_budget(
+                crate::family::mem::resource_ledger::LocalNvmeBudgetInput {
+                    honeycomb_physical_bytes: Some(slab.physical_allocated_bytes),
+                    honeycomb_committed_bytes: slab.aligned_extent_bytes,
+                    honeycomb_used_bytes: slab.aligned_extent_bytes,
+                    honeycomb_padding_bytes: slab.padding_overhead_bytes,
+                    honeycomb_in_flight_bytes: slab.in_flight_reservation_bytes,
+                    honeycomb_trailing_reclaimable_bytes: Some(slab.reclaimable_bytes),
+                    ..Default::default()
+                },
+            );
+        }
     }
 
     /// Computes exact GPU working-set bytes (linear wave staging + paged online-softmax scratch)
@@ -1412,6 +1578,7 @@ impl StepDormantExecutor {
         for stage in self.stages.borrow_mut().iter_mut() {
             stage.reset()?;
         }
+        self.sync_nvme_resource_ledger();
         Ok(())
     }
 
@@ -1534,6 +1701,7 @@ impl StepDormantExecutor {
         for stage in self.stages.borrow_mut().iter_mut() {
             stage.reset()?;
         }
+        self.sync_nvme_resource_ledger();
         Ok(())
     }
 
@@ -3679,6 +3847,8 @@ impl StepDormantExecutor {
             (logical_block + 1).saturating_mul(self.config.block_tokens),
         );
         stage.tracker_mut().mark_capped(logical_block, chunk_id);
+        drop(stages);
+        self.sync_nvme_resource_ledger();
         Ok(())
     }
 
@@ -4982,6 +5152,7 @@ impl StepDormantExecutor {
             self.telemetry.borrow_mut().blocks_demoted += stats.demoted_blocks as u64;
             self.telemetry.borrow_mut().blocks_promoted += stats.promoted_blocks as u64;
         }
+        self.sync_nvme_resource_ledger();
         Ok(())
     }
 
@@ -5242,6 +5413,7 @@ impl StepDormantExecutor {
         for stage in self.stages.borrow_mut().iter_mut() {
             stage.reset()?;
         }
+        self.sync_nvme_resource_ledger();
         Ok(())
     }
 
@@ -5512,6 +5684,7 @@ impl StepDormantExecutor {
             if let Some(sparse) = &self.sparse {
                 sparse.note_restore(kept_rows);
             }
+            self.sync_nvme_resource_ledger();
             return Ok(());
         }
 
@@ -10027,5 +10200,131 @@ mod tests {
             layout.kv_slab_bytes() as u64 + expected_recurrent,
             "the planned requirement accounts the layout's KV slab plus recurrent backing"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dormant_and_session_park_share_one_disk_budget_and_sync_resource_ledger() {
+        use crate::family::kv_disk::{Resolved, SharedDiskBudget, SharedDiskTier};
+        use crate::family::mem::resource_ledger::{
+            PhysicalMemoryDomain, ResourceCategory, ResourceLedger,
+        };
+        use crate::family::session_park::{SessionParkConfig, SessionParkStore};
+
+        if !crate::kernels::cuda::device_present(
+            "dormant_exec::dormant_and_session_park_share_one_disk_budget_and_sync_resource_ledger",
+        ) {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+
+        let ctx = CudaContext::new().expect("CUDA context");
+        let spec = qwen36_plan_spec();
+        let dormant_dir = tempfile::tempdir().expect("dormant tempdir");
+        let park_dir = tempfile::tempdir().expect("park tempdir");
+        std::fs::set_permissions(dormant_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 dormant");
+        std::fs::set_permissions(park_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 park");
+
+        let mut dormant_cfg = test_dormant_config(None);
+        dormant_cfg.park_budget_bytes = 512 * 1024;
+        dormant_cfg.nvme_dir = Some(dormant_dir.path().to_path_buf());
+        dormant_cfg.nvme_max_bytes = Some(16 << 20);
+        let exec = StepDormantExecutor::new_with_peer_pool(
+            &ctx,
+            spec.attend_slots,
+            spec.heads_q,
+            spec.heads_kv,
+            spec.head_dim,
+            512,
+            spec.delta_slots,
+            dormant_cfg,
+            spec.causal_namespace(128),
+            None,
+        )
+        .expect("dormant executor");
+        let initial_budget = exec
+            .shared_disk_budget()
+            .expect("dormant opens a SharedDiskBudget");
+
+        let ledger = Arc::new(ResourceLedger::discrete(24 << 30, 32 << 30));
+        let (dormant_rc, _guard) =
+            StepDormantExecutor::bind_dormant_init(Some(exec), Some(&ledger));
+        let exec_ref = dormant_rc.as_deref().expect("rc executor");
+
+        let park_cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: false,
+            max_entries: 4,
+            gdn_budget_bytes: 16 << 20,
+            park_budget_bytes: 512 * 1024,
+            nvme_dir: Some(park_dir.path().to_path_buf()),
+            nvme_max_bytes: Some(16 << 20),
+            ..SessionParkConfig::default()
+        };
+        let park = SessionParkStore::from_loop_step_config(&ctx, &spec, true, park_cfg)
+            .expect("session park");
+
+        // 1. When no external SharedDiskBudget was created by kv_disk, SessionParkStore adopts
+        //    dormant's existing Arc<SharedDiskBudget>.
+        let mut opened_inherit = (Some(park), None);
+        StepDormantExecutor::reconcile_opened_session_park(
+            Some(exec_ref),
+            &mut opened_inherit,
+            Some(&ledger),
+        );
+        let adopted_budget = opened_inherit
+            .0
+            .as_ref()
+            .expect("live session park")
+            .telemetry_arc()
+            .shared_disk_budget()
+            .expect("inherited dormant SharedDiskBudget");
+        assert!(Arc::ptr_eq(&initial_budget, &adopted_budget));
+        assert!(opened_inherit.1.is_none());
+
+        // 2. When kv_disk yields a new authoritative SharedDiskBudget, dormant rebinds onto it
+        //    and ResourceLedger aggregates both without double counting.
+        let kv_budget = SharedDiskBudget::partition(32 << 20, None, true);
+        let resolved = Resolved {
+            dir: park_dir.path().to_path_buf(),
+            quota_bytes: 32 << 20,
+            host_bytes: None,
+        };
+        let mut opened_override = (
+            opened_inherit.0.take(),
+            Some((resolved, Arc::clone(&kv_budget))),
+        );
+        StepDormantExecutor::reconcile_opened_session_park(
+            Some(exec_ref),
+            &mut opened_override,
+            Some(&ledger),
+        );
+        let rebound_budget = exec_ref
+            .shared_disk_budget()
+            .expect("rebound SharedDiskBudget");
+        assert!(Arc::ptr_eq(&rebound_budget, &kv_budget));
+
+        kv_budget.reconcile_tier(SharedDiskTier::Honeycomb, 0, 4096, 0, 0);
+        exec_ref.sync_nvme_resource_ledger();
+        let snap = ledger.snapshot();
+        let hc = snap.category(
+            PhysicalMemoryDomain::LocalNvme,
+            ResourceCategory::SessionState,
+        );
+        assert_eq!(hc.backed_bytes, 4096);
+        assert!(
+            exec_ref.nvme_physical_accounting().is_some(),
+            "active dormant NvmeSpillFile slabs expose physical accounting"
+        );
+        kv_budget.release_committed(SharedDiskTier::Honeycomb, 4096);
+        exec_ref.sync_nvme_resource_ledger();
+        let cleared = ledger.snapshot();
+        let hc_cleared = cleared.category(
+            PhysicalMemoryDomain::LocalNvme,
+            ResourceCategory::SessionState,
+        );
+        assert_eq!(hc_cleared.backed_bytes, 0);
     }
 }

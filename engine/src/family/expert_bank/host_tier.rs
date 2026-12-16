@@ -47,6 +47,35 @@ pub(crate) const HONEYCOMB_NVME_DIRECT_IO_VAR: &str = "FIFI_HONEYCOMB_NVME_DIREC
 #[cfg(target_os = "linux")]
 const STATX_DIO_READ_ALIGN_MASK: u32 = 0x0002_0000;
 
+/// Operator override state for spill-slab direct I/O.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectIoEnvOverride {
+    Auto,
+    ForceDirect,
+    ForceBuffered,
+}
+
+/// Model-tier and host-memory inputs guiding automatic `FIFI_HONEYCOMB_NVME_DIRECT_IO`
+/// selection (`env_override.unwrap_or(qualified_default)`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HoneycombDirectIoPolicyInput {
+    /// True when executing on verified discrete-GPU Linux local-NVMe hardware (`!integrated`).
+    pub(crate) hardware_qualified: bool,
+    /// True when `TierPlan` / `StepKvTierPlan` / host admission indicates active host-RAM pressure
+    /// or non-trivial NVMe cold-tier spill where OS page-cache double-buffering harms headroom.
+    pub(crate) host_pressure_or_nvme_spill: bool,
+    /// Conservative automatic qualification gate (remains `false` until cold-page-cache A/B + C5
+    /// combined-stack hardware evidence qualifies automatic activation).
+    pub(crate) promotion_qualified: bool,
+}
+
+impl HoneycombDirectIoPolicyInput {
+    #[allow(dead_code)]
+    pub(crate) const fn auto_direct_eligible(self) -> bool {
+        self.promotion_qualified && self.hardware_qualified && self.host_pressure_or_nvme_spill
+    }
+}
+
 /// Operator request state for spill-slab direct I/O.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum DirectIoRequest {
@@ -60,24 +89,64 @@ pub(crate) enum DirectIoRequest {
     ForceBuffered,
 }
 
+/// Parses [`HONEYCOMB_NVME_DIRECT_IO_VAR`] into tri-state override semantics.
+pub(crate) fn direct_io_env_override_from_raw(
+    raw: Option<&str>,
+) -> Result<DirectIoEnvOverride, crate::EngError> {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(DirectIoEnvOverride::Auto);
+    };
+    if v.eq_ignore_ascii_case("auto") {
+        return Ok(DirectIoEnvOverride::Auto);
+    }
+    match crate::env_switch::parse_bool_word_yes_no(v) {
+        Some(true) => Ok(DirectIoEnvOverride::ForceDirect),
+        Some(false) => Ok(DirectIoEnvOverride::ForceBuffered),
+        None => Err(crate::EngError::BadRequest(format!(
+            "{HONEYCOMB_NVME_DIRECT_IO_VAR} accepts auto, 1/true/on/yes, or 0/false/off/no; got {v:?}"
+        ))),
+    }
+}
+
+/// Reads [`HONEYCOMB_NVME_DIRECT_IO_VAR`] into tri-state override semantics.
+#[allow(dead_code)]
+pub(crate) fn direct_io_env_override_from_env() -> Result<DirectIoEnvOverride, crate::EngError> {
+    match std::env::var(HONEYCOMB_NVME_DIRECT_IO_VAR) {
+        Ok(v) => direct_io_env_override_from_raw(Some(&v)),
+        Err(std::env::VarError::NotPresent) => Ok(DirectIoEnvOverride::Auto),
+        Err(std::env::VarError::NotUnicode(_)) => Err(crate::EngError::BadRequest(format!(
+            "{HONEYCOMB_NVME_DIRECT_IO_VAR} contains invalid UTF-8"
+        ))),
+    }
+}
+
+/// Resolves [`DirectIoRequest`] via tri-state override and `TierPlan`-informed capability policy.
+#[allow(dead_code)]
+pub(crate) fn resolve_direct_io_request_with_policy(
+    raw: Option<&str>,
+    policy: HoneycombDirectIoPolicyInput,
+) -> Result<DirectIoRequest, crate::EngError> {
+    match direct_io_env_override_from_raw(raw)? {
+        DirectIoEnvOverride::ForceDirect => Ok(DirectIoRequest::OptIn),
+        DirectIoEnvOverride::ForceBuffered => Ok(DirectIoRequest::ForceBuffered),
+        DirectIoEnvOverride::Auto => Ok(if policy.auto_direct_eligible() {
+            DirectIoRequest::OptIn
+        } else {
+            DirectIoRequest::DefaultOff
+        }),
+    }
+}
+
 /// Parses [`HONEYCOMB_NVME_DIRECT_IO_VAR`] with tri-state fail-closed semantics:
 /// `None` / `"auto"` -> [`DirectIoRequest::DefaultOff`], truthy -> [`DirectIoRequest::OptIn`],
 /// falsy -> [`DirectIoRequest::ForceBuffered`], unrecognized -> `Err(EngError::BadRequest)`.
 pub(crate) fn direct_io_request_from_raw(
     raw: Option<&str>,
 ) -> Result<DirectIoRequest, crate::EngError> {
-    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(DirectIoRequest::DefaultOff);
-    };
-    if v.eq_ignore_ascii_case("auto") {
-        return Ok(DirectIoRequest::DefaultOff);
-    }
-    match crate::env_switch::parse_bool_word_yes_no(v) {
-        Some(true) => Ok(DirectIoRequest::OptIn),
-        Some(false) => Ok(DirectIoRequest::ForceBuffered),
-        None => Err(crate::EngError::BadRequest(format!(
-            "{HONEYCOMB_NVME_DIRECT_IO_VAR} accepts auto, 1/true/on/yes, or 0/false/off/no; got {v:?}"
-        ))),
+    match direct_io_env_override_from_raw(raw)? {
+        DirectIoEnvOverride::Auto => Ok(DirectIoRequest::DefaultOff),
+        DirectIoEnvOverride::ForceDirect => Ok(DirectIoRequest::OptIn),
+        DirectIoEnvOverride::ForceBuffered => Ok(DirectIoRequest::ForceBuffered),
     }
 }
 
@@ -187,6 +256,8 @@ impl DirectIoAlignSource {
 pub(crate) enum DirectIoFallbackReason {
     /// Unset or `auto` while `FIFI_HONEYCOMB_NVME_DIRECT_IO` remains default-off experimental.
     ExperimentalDefaultOff,
+    /// TierPlan/host-memory headroom policy selected buffered page-cache I/O.
+    PolicyBuffered,
     /// Explicitly rolled back via `FIFI_HONEYCOMB_NVME_DIRECT_IO=0|false|off|no`.
     DisabledByOperator,
     /// Target OS has no supported direct-I/O / uncached descriptor contract.
@@ -203,6 +274,7 @@ impl DirectIoFallbackReason {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::ExperimentalDefaultOff => "experimental_default_off",
+            Self::PolicyBuffered => "policy_buffered",
             Self::DisabledByOperator => "disabled_by_operator",
             Self::UnsupportedPlatform => "unsupported_platform",
             Self::FilesystemRefused => "filesystem_refused",
@@ -313,6 +385,33 @@ pub(crate) struct SlabPhysicalAccounting {
     pub(crate) in_flight_reservation_bytes: u64,
     /// Strictly unfenced, non-active-writer trailing free-slot bytes eligible for `set_len` shrink.
     pub(crate) reclaimable_bytes: u64,
+}
+
+impl SlabPhysicalAccounting {
+    /// Combines two disjoint Honeycomb slab accounting snapshots (saturating per bucket).
+    pub(crate) fn saturating_add(self, rhs: Self) -> Self {
+        Self {
+            logical_payload_bytes: self
+                .logical_payload_bytes
+                .saturating_add(rhs.logical_payload_bytes),
+            aligned_extent_bytes: self
+                .aligned_extent_bytes
+                .saturating_add(rhs.aligned_extent_bytes),
+            padding_overhead_bytes: self
+                .padding_overhead_bytes
+                .saturating_add(rhs.padding_overhead_bytes),
+            apparent_file_bytes: self
+                .apparent_file_bytes
+                .saturating_add(rhs.apparent_file_bytes),
+            physical_allocated_bytes: self
+                .physical_allocated_bytes
+                .saturating_add(rhs.physical_allocated_bytes),
+            in_flight_reservation_bytes: self
+                .in_flight_reservation_bytes
+                .saturating_add(rhs.in_flight_reservation_bytes),
+            reclaimable_bytes: self.reclaimable_bytes.saturating_add(rhs.reclaimable_bytes),
+        }
+    }
 }
 
 /// Queries `(apparent_st_size, physical_st_blocks_bytes)` for `file` from OS metadata.
@@ -1392,9 +1491,10 @@ pub(crate) mod tests {
 
     use super::{
         AdmitOutcome, AlignedIoBuffer, CopyFence, DirectIoAlignment, DirectIoFallbackReason,
-        DirectIoRequest, HostTierLru, ImmediateFence, ODirectRing, SECTOR, align_down_sector,
-        align_up_checked_u64, align_up_checked_usize, align_up_sector, aligned_span,
-        direct_io_request_from_raw, open_direct, open_slab_direct_rw,
+        DirectIoRequest, HoneycombDirectIoPolicyInput, HostTierLru, ImmediateFence, ODirectRing,
+        SECTOR, align_down_sector, align_up_checked_u64, align_up_checked_usize, align_up_sector,
+        aligned_span, direct_io_request_from_raw, open_direct, open_slab_direct_rw,
+        resolve_direct_io_request_with_policy,
     };
     use std::num::{NonZeroU64, NonZeroUsize};
 
@@ -1831,6 +1931,61 @@ pub(crate) mod tests {
             std::fs::read(&non_empty_path).expect("read sentinel"),
             sentinel,
             "open_slab_direct_rw must never overwrite non-empty files"
+        );
+    }
+
+    #[test]
+    fn honeycomb_direct_io_tier_plan_tri_state_policy_respects_overrides_and_gate() {
+        let base_policy = HoneycombDirectIoPolicyInput {
+            hardware_qualified: true,
+            host_pressure_or_nvme_spill: true,
+            promotion_qualified: false,
+        };
+        assert_eq!(
+            resolve_direct_io_request_with_policy(None, base_policy).unwrap(),
+            DirectIoRequest::DefaultOff
+        );
+        assert_eq!(
+            resolve_direct_io_request_with_policy(Some("1"), base_policy).unwrap(),
+            DirectIoRequest::OptIn
+        );
+        assert_eq!(
+            resolve_direct_io_request_with_policy(Some("0"), base_policy).unwrap(),
+            DirectIoRequest::ForceBuffered
+        );
+
+        let qualified_pressured = HoneycombDirectIoPolicyInput {
+            hardware_qualified: true,
+            host_pressure_or_nvme_spill: true,
+            promotion_qualified: true,
+        };
+        assert_eq!(
+            resolve_direct_io_request_with_policy(None, qualified_pressured).unwrap(),
+            DirectIoRequest::OptIn
+        );
+        assert_eq!(
+            resolve_direct_io_request_with_policy(Some("auto"), qualified_pressured).unwrap(),
+            DirectIoRequest::OptIn
+        );
+        assert_eq!(
+            resolve_direct_io_request_with_policy(Some("0"), qualified_pressured).unwrap(),
+            DirectIoRequest::ForceBuffered,
+            "explicit =0 rollback must always force buffered even inside qualified scope"
+        );
+
+        let qualified_spacious = HoneycombDirectIoPolicyInput {
+            hardware_qualified: true,
+            host_pressure_or_nvme_spill: false,
+            promotion_qualified: true,
+        };
+        assert_eq!(
+            resolve_direct_io_request_with_policy(None, qualified_spacious).unwrap(),
+            DirectIoRequest::DefaultOff,
+            "TierPlan without host-memory pressure or cold NVMe spill stays buffered by default"
+        );
+        assert_eq!(
+            DirectIoFallbackReason::PolicyBuffered.as_str(),
+            "policy_buffered"
         );
     }
 }
