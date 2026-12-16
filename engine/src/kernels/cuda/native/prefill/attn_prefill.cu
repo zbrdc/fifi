@@ -150,20 +150,29 @@ __device__ inline float normalizer_weight(bool visible, float score, float weigh
     return visible && !isfinite(score) ? NAN : weight;
 }
 
-/* The block of split s, kv head kvh and query tile `tile`; false when the split holds no key
+/* Partial output buffer pointers for one (tile, kvh, split) cell. Shared by `block_of` and
+ * epilogue-only recomputation (keeps partial pointers out of main-loop live registers). */
+template <int kHeadDim, int kGroup>
+__device__ inline void block_part_ptrs(const Args &a, int s, int kvh, int tile, float *&stats,
+                                       float *&accs) {
+    const int kRows = kQTile * (kGroup == 0 ? a.n_head / a.n_kv_head : kGroup);
+    const size_t n_cells = (size_t)((a.m + kQTile - 1) / kQTile) * a.n_kv_head * a.max_splits;
+    const int slot = a.mode == 1 ? a.part_index : s;
+    const size_t cell = ((size_t)tile * a.n_kv_head + kvh) * a.max_splits + slot;
+    stats = a.part + cell * (kRows * 2);
+    accs = a.part + n_cells * (kRows * 2) + cell * ((size_t)kRows * kHeadDim);
+}
+
+/* Computes the tile's position bounds, partial slice pointers, and the starting cache position
+ * `first` and visible range [k_begin, k_end). Returns false if this tile/split covers zero keys
  * of the tile (the block then exits before any barrier). */
 template <int kHeadDim, int kGroup>
 __device__ inline bool block_of(const Args &a, int s, int kvh, int tile, Block &b) {
-    const int kRows = kQTile * (kGroup == 0 ? a.n_head / a.n_kv_head : kGroup);
     b.t0 = tile * kQTile;
     b.tile_end = min(a.m, b.t0 + kQTile);
     b.n_keys = a.p0 + b.tile_end;  // keys 0..p0 + tile_end - 1 exist for this tile
     b.max_p = b.n_keys - 1;
-    const size_t n_cells = (size_t)((a.m + kQTile - 1) / kQTile) * a.n_kv_head * a.max_splits;
-    const int slot = a.mode == 1 ? a.part_index : s;
-    const size_t cell = ((size_t)tile * a.n_kv_head + kvh) * a.max_splits + slot;
-    b.stats = a.part + cell * (kRows * 2);
-    b.accs = a.part + n_cells * (kRows * 2) + cell * ((size_t)kRows * kHeadDim);
+    block_part_ptrs<kHeadDim, kGroup>(a, s, kvh, tile, b.stats, b.accs);
     if (a.mode == 1) {
         b.first = a.key_origin;
         b.k_begin = 0;

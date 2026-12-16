@@ -321,8 +321,14 @@ __global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
     }
     const int k_begin = s * chunk, k_end = min(count, k_begin + chunk);
     const int groups = D / kQuant;
-    const size_t code_stride = a.code_head_cells * D;
-    const size_t scale_stride = a.scale_head_cells * groups;
+    // Scalar per-head pointers directly (avoid struct return/shared offset locals so ptxas keeps
+    // 0B stack on D=128, G=8 under CUDA 13.0).
+    const signed char *const k_codes_h = a.k_codes + (size_t)kvh * (a.code_head_cells * D);
+    const unsigned short *const k_scales_h =
+        a.k_scales + (size_t)kvh * (a.scale_head_cells * groups);
+    const signed char *const v_codes_h = a.v_codes + (size_t)kvh * (a.code_head_cells * D);
+    const unsigned short *const v_scales_h =
+        a.v_scales + (size_t)kvh * (a.scale_head_cells * groups);
 
     float4 qv[G][NCH];
 #pragma unroll
@@ -375,9 +381,8 @@ __global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
             if (j < nvalid) {
                 const size_t phys_cell =
                     (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
-                const signed char *kc = a.k_codes + (size_t)kvh * code_stride + phys_cell * D;
-                const unsigned short *ks =
-                    a.k_scales + (size_t)kvh * scale_stride + phys_cell * groups;
+                const signed char *kc = k_codes_h + phys_cell * D;
+                const unsigned short *ks = k_scales_h + phys_cell * groups;
                 float dots[G];
 #pragma unroll
                 for (int c = 0; c < NCH; ++c) {
@@ -446,9 +451,8 @@ __global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
                 acc[vd][g] *= s_corr[g];
             }
             if (d < D) {
-                const signed char *vcol = a.v_codes + (size_t)kvh * code_stride + d;
-                const unsigned short *vrow =
-                    a.v_scales + (size_t)kvh * scale_stride + (d / kQuant);
+                const signed char *vcol = v_codes_h + d;
+                const unsigned short *vrow = v_scales_h + (d / kQuant);
                 const int n0 = single_block ? nvalid : min(nvalid, split_j);
                 kv8_bt_accum_v_span<D, G>(vcol + phys0 * D, vrow + phys0 * groups, s_p, 0, n0,
                                           acc[vd]);
@@ -868,8 +872,14 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_suffix_k(CascadeDecodeArgs
     }
     const int k_begin = s * chunk, k_end = min(count, k_begin + chunk);
     const int groups = D / kQuant;
-    const size_t code_stride = a.base.code_head_cells * D;
-    const size_t scale_stride = a.base.scale_head_cells * groups;
+    const signed char *const k_codes_h =
+        a.base.k_codes + (size_t)kvh * (a.base.code_head_cells * D);
+    const unsigned short *const k_scales_h =
+        a.base.k_scales + (size_t)kvh * (a.base.scale_head_cells * groups);
+    const signed char *const v_codes_h =
+        a.base.v_codes + (size_t)kvh * (a.base.code_head_cells * D);
+    const unsigned short *const v_scales_h =
+        a.base.v_scales + (size_t)kvh * (a.base.scale_head_cells * groups);
 
     float4 qv[G][NCH];
 #pragma unroll
@@ -920,9 +930,8 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_suffix_k(CascadeDecodeArgs
             if (j < nvalid) {
                 const size_t phys_cell =
                     (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
-                const signed char *kc = a.base.k_codes + (size_t)kvh * code_stride + phys_cell * D;
-                const unsigned short *ks =
-                    a.base.k_scales + (size_t)kvh * scale_stride + phys_cell * groups;
+                const signed char *kc = k_codes_h + phys_cell * D;
+                const unsigned short *ks = k_scales_h + phys_cell * groups;
                 float dots[G];
 #pragma unroll
                 for (int c = 0; c < NCH; ++c) {
@@ -989,9 +998,8 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_suffix_k(CascadeDecodeArgs
                 acc[vd][g] *= s_corr[g];
             }
             if (d < D) {
-                const signed char *vcol = a.base.v_codes + (size_t)kvh * code_stride + d;
-                const unsigned short *vrow =
-                    a.base.v_scales + (size_t)kvh * scale_stride + (d / kQuant);
+                const signed char *vcol = v_codes_h + d;
+                const unsigned short *vrow = v_scales_h + (d / kQuant);
                 const int n0 = single_block ? nvalid : min(nvalid, split_j);
                 kv8_bt_accum_v_span<D, G>(vcol + phys0 * D, vrow + phys0 * groups, s_p, 0, n0,
                                           acc[vd]);
@@ -1134,8 +1142,14 @@ __global__ void __launch_bounds__(256) kv8_bt_prefill_k(PrefillArgs a) {
     const int count = a.window > 0 ? min(kv_len, a.window) : kv_len;
     const int first = kv_len - count;
     const int groups = D / kQuant;
-    const size_t code_stride = a.code_head_cells * D;
-    const size_t scale_stride = a.scale_head_cells * groups;
+    // Scalar per-head pointers directly (avoid struct return/shared offset locals so ptxas keeps
+    // 0B stack on D=128, G=8 under CUDA 13.0).
+    const signed char *const k_codes_h = a.k_codes + (size_t)kvh * (a.code_head_cells * D);
+    const unsigned short *const k_scales_h =
+        a.k_scales + (size_t)kvh * (a.scale_head_cells * groups);
+    const signed char *const v_codes_h = a.v_codes + (size_t)kvh * (a.code_head_cells * D);
+    const unsigned short *const v_scales_h =
+        a.v_scales + (size_t)kvh * (a.scale_head_cells * groups);
 
     float4 qv[G][NCH];
 #pragma unroll
@@ -1186,9 +1200,8 @@ __global__ void __launch_bounds__(256) kv8_bt_prefill_k(PrefillArgs a) {
             if (j < nvalid) {
                 const size_t phys_cell =
                     (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
-                const signed char *kc = a.k_codes + (size_t)kvh * code_stride + phys_cell * D;
-                const unsigned short *ks =
-                    a.k_scales + (size_t)kvh * scale_stride + phys_cell * groups;
+                const signed char *kc = k_codes_h + phys_cell * D;
+                const unsigned short *ks = k_scales_h + phys_cell * groups;
                 float dots[G];
 #pragma unroll
                 for (int c = 0; c < NCH; ++c) {
@@ -1255,9 +1268,8 @@ __global__ void __launch_bounds__(256) kv8_bt_prefill_k(PrefillArgs a) {
                 acc[vd][g] *= s_corr[g];
             }
             if (d < D) {
-                const signed char *vcol = a.v_codes + (size_t)kvh * code_stride + d;
-                const unsigned short *vrow =
-                    a.v_scales + (size_t)kvh * scale_stride + (d / kQuant);
+                const signed char *vcol = v_codes_h + d;
+                const unsigned short *vrow = v_scales_h + (d / kQuant);
 #pragma unroll 4
                 for (int j = 0; j < nvalid; ++j) {
                     const size_t phys_cell =

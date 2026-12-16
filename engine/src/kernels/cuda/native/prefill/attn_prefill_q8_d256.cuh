@@ -463,18 +463,22 @@ __global__ void __launch_bounds__(kThreadsD, 1)
         if (g >= kG) return;
     }
     const int r0 = 2 * rg * kG + g, r1 = r0 + kG;
+    // Recompute epilogue partial pointers locally so b.stats/b.accs stay dead across the main loop.
+    float *ep_stats = nullptr, *ep_accs = nullptr;
+    const int ep_tile = ((a.m + kQTile - 1) / kQTile) - 1 - (int)blockIdx.x;
+    block_part_ptrs<kHeadDim, kG>(a, (int)blockIdx.z, (int)blockIdx.y, ep_tile, ep_stats, ep_accs);
     if (dq == 0 && (lane & 3) == 0) {
-        b.stats[r0 * 2] = m_run[0];
-        b.stats[r0 * 2 + 1] = l_run[0];
-        b.stats[r1 * 2] = m_run[1];
-        b.stats[r1 * 2 + 1] = l_run[1];
+        ep_stats[r0 * 2] = m_run[0];
+        ep_stats[r0 * 2 + 1] = l_run[0];
+        ep_stats[r1 * 2] = m_run[1];
+        ep_stats[r1 * 2 + 1] = l_run[1];
     }
 #pragma unroll
     for (int j = 0; j < kHeadDim / 32; ++j) {
         const int dim = (kHeadDim / 4) * dq + 8 * j + c;
-        *reinterpret_cast<float2 *>(b.accs + (size_t)r0 * kHeadDim + dim) =
+        *reinterpret_cast<float2 *>(ep_accs + (size_t)r0 * kHeadDim + dim) =
             make_float2(o[j][0], o[j][1]);
-        *reinterpret_cast<float2 *>(b.accs + (size_t)r1 * kHeadDim + dim) =
+        *reinterpret_cast<float2 *>(ep_accs + (size_t)r1 * kHeadDim + dim) =
             make_float2(o[j][2], o[j][3]);
     }
 #else
