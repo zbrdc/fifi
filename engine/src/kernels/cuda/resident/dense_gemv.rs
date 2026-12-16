@@ -469,9 +469,11 @@ impl CudaContext {
 }
 
 /// Whether Ampere TF32 Tensor Core prefill GEMM is enabled for `F32`/`BF16`/`F16` weights
-/// (`m >= 16`): default on, set `FIFI_CUDA_GEMM_FP_TC=0` to roll back to SIMT FP32.
+/// (`m >= 16`): fail-safe default on via shared `crate::env_switch::env_allows_default_on`
+/// (absent or `1`/`true`/`on` keeps TF32 enabled; `0`/`false`/`off` or malformed rolls back
+/// to SIMT FP32).
 pub(crate) fn fp_tc_enabled() -> bool {
-    std::env::var_os("FIFI_CUDA_GEMM_FP_TC").is_none_or(|v| v.to_str() != Some("0"))
+    crate::env_switch::env_allows_default_on("FIFI_CUDA_GEMM_FP_TC")
 }
 
 mod moe;
@@ -739,5 +741,29 @@ mod group_tests {
         );
         shape.ld_y -= 1;
         assert!(group_kernel(shape, q8, None, false, true).is_err());
+    }
+
+    #[test]
+    fn fp_tc_switch_fails_safe_through_shared_env_switch() {
+        for allowed in [None, Some("1"), Some("true"), Some("TRUE"), Some(" on ")] {
+            assert!(
+                crate::env_switch::env_allows_value(allowed),
+                "expected {allowed:?} to keep FIFI_CUDA_GEMM_FP_TC enabled"
+            );
+        }
+        for rollback in [
+            Some("0"),
+            Some("false"),
+            Some("off"),
+            Some("no"),
+            Some(""),
+            Some("   "),
+            Some("invalid"),
+        ] {
+            assert!(
+                !crate::env_switch::env_allows_value(rollback),
+                "expected {rollback:?} to roll back FIFI_CUDA_GEMM_FP_TC to SIMT FP32"
+            );
+        }
     }
 }

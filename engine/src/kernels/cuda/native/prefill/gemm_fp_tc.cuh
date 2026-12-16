@@ -2,9 +2,10 @@
  * Ampere sm_80+ TF32 Tensor Core prefill GEMM for dense floating-point weights
  * (F32, BF16, F16) with FP32 activations and FP32 accumulation.
  *
- * Included by native/resident/dense_gemv.cu behind the opt-in
- * INFERENCE_CUDA_DENSE_GEMV_FP_TC flag (FIFI_CUDA_GEMM_FP_TC=1, default off
- * until qualified). Computes:
+ * Included by native/resident/dense_gemv.cu behind the
+ * INFERENCE_CUDA_DENSE_GEMV_FP_TC flag (FIFI_CUDA_GEMM_FP_TC, fail-safe default
+ * on via crate::env_switch::env_allows_default_on; 0/off/false/malformed rolls
+ * back to SIMT FP32). Computes:
  *   y[t * ld_y + r] = sum_{c=0..cols-1} w[r * cols + c] * x[t * ld_x + c]
  *
  * Uses mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 with double-buffered

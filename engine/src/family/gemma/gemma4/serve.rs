@@ -123,7 +123,8 @@ mod device {
             executor::{ExecutorOps, GenerationState},
             host_store::{HostStorePlan, largest_entry_bytes},
             kv_disk::{
-                self as kv_cache, DiskOwner, DiskParts, HostStoreDisk, KvCacheSettings, PumpPhase,
+                self as kv_cache, AsyncDiskOwner, DiskOwner, DiskParts, HostStoreDisk,
+                KvCacheSettings, PumpPhase,
             },
             qwen::flash_next::factory::StartedEngine,
             seq_plan::{SeqInputs, plan_seqs},
@@ -620,23 +621,23 @@ mod device {
             _tip: Option<usize>,
             cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
         ) -> crate::family::executor::AsyncDiskPromoteStart {
-            use crate::family::kv_disk::AsyncDiskOwner;
             self.start_async_disk_promote_owner((), prompt, cancel)
         }
 
         fn poll_async_disk_promotes(&mut self) -> Vec<(u64, bool)> {
-            use crate::family::kv_disk::AsyncDiskOwner;
             self.poll_async_disk_promotes_owner(())
         }
 
         fn cancel_async_disk_promote_id(&mut self, id: u64) {
-            use crate::family::kv_disk::AsyncDiskOwner;
             self.cancel_async_disk_promote_owner(Some(id));
         }
 
         fn cancel_async_disk_promote(&mut self) {
-            use crate::family::kv_disk::AsyncDiskOwner;
             self.cancel_async_disk_promote_owner(None);
+        }
+
+        fn kv_dtype_label(&self) -> Option<String> {
+            Some(crate::family::kv_format::KvFormat::INT8_G32.canonical_name())
         }
 
         fn coalesce_qualified_default(&self) -> bool {
@@ -1892,6 +1893,11 @@ mod device {
                     .expect("save other")
             );
 
+            assert_eq!(serve.kv_dtype_label().as_deref(), Some("int8-g32"));
+            assert_eq!(
+                serve.kv_transform(),
+                crate::family::kv_format::KvTransformMeta::NONE
+            );
             let mut second = serve.new_session().expect("second");
             serve.reset(&mut second).expect("reset");
             let stale: Vec<u32> = first_key.iter().copied().chain(500..512).collect();
