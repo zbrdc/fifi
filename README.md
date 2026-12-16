@@ -17,12 +17,12 @@ Capability availability and default enablement depend on the model, backend, har
 
 | Area | What fifi provides |
 | --- | --- |
-| Shared execution | One scheduler, session manager and sampler serve every family. Layer execution is shared where the mathematics agree, including fused SwiGLU/GLU, dense-GLU matvec and EXL3 output reconstruction; attention layouts, recurrent layers, expert routing and positional encodings stay specialized where they differ. |
+| Shared execution | One scheduler, session manager and sampler serve every family. Layer execution is shared where the mathematics agree, including fused SwiGLU/GLU and dense-GLU matvec; attention layouts, recurrent layers, expert routing and positional encodings stay specialized where they differ. |
 | Long-context admission | Memory is planned before weights load, and the context limit and required memory are checked before work starts. Explicit limits and KV formats are never silently lowered: a plan that does not fit refuses the load. |
 | Tier-aware KV caching | On CUDA, when a spill tier is authorized, one shared planner splits KV into whole positions across device memory, host RAM and local NVMe. Unknown or unauthorized spill capacity counts as zero, and a remainder that exceeds it refuses the load. Dormant recall keeps its own physical plan. |
 | Honeycomb state reuse | Conversation state is saved after turns and at block boundaries, then restored when the new prompt's token IDs match a saved prefix. State lives on the GPU, in pinned host RAM or on local NVMe. Idle sessions can be parked under pressure and restored when needed, and a restore-cost gate recomputes when that is cheaper. |
 | Memory and residency | One ledger accounts for discrete device memory, host RAM, unified memory and local NVMe. Execution owners publish immutable per-category physical accounting rows, exposed by `GET /v1/engines` where available. Multiple models can share one GPU through opt-in admission and eviction. |
-| Numerical choices | Supported weight formats include GGUF quantizations, MLX affine-quantized safetensors, EXL3, NVFP4, and mixed NVFP4/MXFP8 checkpoints. Attention state uses supported `f32`, `bf16`, `f16` and grouped 8-bit formats according to hardware, quality and memory needs. |
+| Numerical choices | Supported weight formats include GGUF quantizations, MLX affine-quantized safetensors, NVFP4, and mixed NVFP4/MXFP8 checkpoints. Attention state uses supported `f32`, `bf16`, `f16` and grouped 8-bit formats according to hardware, quality and memory needs. |
 | Concurrent serving | Several sessions share one engine thread and decode window. Concurrency limits, latency targets, prefill chunk sizes and adaptive scheduling are configurable under `slo`. Concurrent greedy requests return the same tokens as sending them alone. |
 | Local APIs | OpenAI-compatible Chat Completions, Completions and stateless Responses, plus Anthropic Messages, with streaming, tool calling, thinking and reasoning controls, metrics, lifecycle logs, a web UI and engine targeting. |
 | Token scoring | `POST /v1/score` returns raw model probabilities, per-token log-probabilities, top-N entries, entropy and bits per byte for a prompt and optional continuation. When prompt log-probabilities are not requested, scoring reuses and saves the engine's shared prompt prefix. Scoring is capability-gated: engines that advertise it answer, and engines that cannot refuse rather than fabricate a score. |
@@ -86,7 +86,7 @@ The table summarizes current family scope. The [model reference](doc/reference/m
 | `mellum2_1` | Mellum 2.1 | Apple Metal GGUF | Qualified on M4 Max and default-on there; requires `--features native-metal` and `--config` JSON. |
 | `flint` | Flint | CUDA GGUF; Apple Metal GGUF; Apple MLX `int4` | Qualified on qualified CUDA and Apple Silicon paths; configured GGUF and Metal paths default-on within their limits. Uses shared `LoopStep` with automatic routed-expert spillover on CUDA. |
 | `nemotron35` | Nemotron 3.5 Super | CUDA and CPU NVFP4 safetensors | Measured on CUDA for greedy execution and configured explicitly. The greedy fast path is live-measured; non-greedy and constrained paths are implemented and fixture-tested but not live-qualified. No prefix reuse; refuses GGUF. |
-| `qwen3_8_flash_next` | Qwen3.8 Flash-Next | CUDA EXL3; Apple MLX; CUDA GGUF opt-in | Experimental. Shared fused SwiGLU routed experts, shared EXL3 reconstruction and physical accounting rows on the CUDA device step. |
+| `qwen3_8_flash_next` | Qwen3.8 Flash-Next | CUDA experimental pack; Apple MLX; CUDA GGUF opt-in | Experimental. EXL3 is not a supported weight format. Shared fused SwiGLU routed experts and physical accounting rows on the CUDA device step. |
 | `sensenova` | SenseNova-Loop-9B | CPU; opt-in CUDA GGUF | Experimental. CPU serves text up to its configured limit; CUDA is opt-in via `FIFI_SENSENOVA_CUDA=1` and requires `--family sensenova`. |
 | `qwen3_8_27b_dense` | Qwen3.8-27B (dense) | Apple MLX safetensors | In source tree, not device-qualified end to end; single-sequence MLX only, refused on CUDA. |
 | `minicpm5` | MiniCPM5 | CUDA GGUF | Implemented on the shared step code but not qualified; one session at a time and no published performance figures. |
@@ -104,7 +104,7 @@ The project measured these figures with `fifisrv` on 2 December 2026 and reporte
 | RTX 3090 (24 GB) | Qwen3.6-35B-A3B | `UD-IQ4_XS` | unverified at 4K | unverified at 4K | 262,144 tokens (admitted with 8-bit KV); 258,390 with 16-bit KV |
 | RTX 3090 (24 GB) | Raon-1-mini | `Q4_K_M` | unverified at 8K | 104.9 tokens/s at 8K | 262,144 tokens (configured limit) |
 | RTX 3090 (24 GB) | Nemotron Bolt E4B | `Q4_K_M` | unverified at 4K | unverified at 4K | 65,536 tokens (auto-sized, typical on 24 GB; not a measured run) |
-| RTX 3090 (24 GB) | Qwen3.8 Flash-Next | EXL3 3.05 bpw | 66–72 tokens/s at 4K | 23–29 tokens/s | 262,144 tokens (configured limit) |
+| RTX 3090 (24 GB) | Qwen3.8 Flash-Next | Experimental CUDA pack (EXL3 3.05 bpw) | 66–72 tokens/s at 4K | 23–29 tokens/s | 262,144 tokens (configured limit) |
 | RTX 3090 (24 GB) | Inkling 2 Mini | GGUF | unverified at 32K | unverified | not recorded |
 | Apple M4 Max (36 GB) | Qwen3.6-35B-A3B | `Q4_K_M` | 1,308 tokens/s at 4K | 76.7 tokens/s at 4K | 262,144 tokens (configured limit) |
 | Apple M4 Max (36 GB) | Inkling 2 Mini | safetensors | about 255 tokens/s at 2K | 31.1 tokens/s at 2K | 262,144 tokens (independently qualified context) |

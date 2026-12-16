@@ -10,7 +10,7 @@
 | `mellum2_1` | JetBrains Mellum 2.1, 12B total, 2.5B active | **yes** (native Metal GGUF default-on on M4 Max `<= 32K`) | no | `Mellum-2.1-12B-A2.5B-Thinking-Q8_0.gguf` (`general.architecture` = `mellum`) via `--config` on `--features native-metal`. |
 | `flint` | Flint, 39.8B total, 2.5B active | **yes** (MLX; native Metal GGUF default-on on M4 Max `<= 128K`) | **yes** (GGUF via shared `LoopStep` + automatic spillover) | MLX: `RecursiveSI/flint-int4` (revision `3b93f905`). GGUF (`general.architecture` = `flint`): e.g. `flint-v1.1-UD-Q4_K_XL.gguf` on CUDA or `--features native-metal`. |
 | `nemotron35` | Nemotron 3.5 Super, 120B total, 12B active | CPU reference | **yes** (device argmax fast path for greedy; shared `Sampler` + `LazyGrammar` on CUDA) | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` (revision `8a115b9d`). |
-| `qwen3_8_flash_next` | Qwen3.8-Flash-Next (80B-A3B) | experimental (MLX) | experimental (EXL3; GGUF opt-in) | EXL3 pack (`cuda_decode: true` default on Linux CUDA) or opt-in GGUF (`FIFI_FLASH_NEXT_GGUF=1`). |
+| `qwen3_8_flash_next` | Qwen3.8-Flash-Next (80B-A3B) | experimental (MLX) | experimental (GGUF opt-in; CUDA pack unsupported) | Experimental CUDA pack (`cuda_decode: true` default on Linux CUDA; EXL3 is not a supported weight format) or opt-in GGUF (`FIFI_FLASH_NEXT_GGUF=1`). |
 | `sensenova` | SenseNova-Loop-9B (text) | CPU (`<= 4,096` ctx) | opt-in (`FIFI_SENSENOVA_CUDA=1`) | `sensenova/SenseNova-Loop-9B-GGUF` (`--family sensenova`). |
 | `qwen3_8_27b_dense` | Qwen3.8-27B (dense) | in source tree (MLX) | no | Not qualified end to end; single-sequence MLX only. |
 | `minicpm5` | MiniCPM5 | no | **yes** (GGUF; implemented, not qualified) | MiniCPM5 GGUF (`general.architecture` = `minicpm5_moe`). Implemented on CUDA over the shared step code; not qualified. No performance figures are published. |
@@ -44,11 +44,10 @@ Without `FIFI_SENSENOVA_CUDA=1`, the experimental CPU reference path serves text
 | --- | --- |
 | GGUF (`F16`, `BF16`, `Q4_K`, `Q5_0`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ1`–`IQ4`) | Qwen3.6 (CUDA & Apple Silicon Metal), Flint v1.1 (CUDA & Apple Silicon Metal), Raon-1 (CUDA), Mellum 2.1 (Metal), SenseNova-Loop (CPU & CUDA), Inkling 2 Mini (CUDA, CPU, & MLX), Bolt E4B (`Q8_0` & K-quants on CUDA), Flash-Next (opt-in GGUF, experimental), MiniCPM5 (CUDA, implemented not qualified) |
 | MLX affine-quantized safetensors (`config.json` quantization) | Qwen3.6, Qwen3.8-27B, Qwen3.8-Flash-Next, and Flint on Apple Silicon MLX |
-| EXL3 safetensors | Qwen3.8-Flash-Next on CUDA |
 | NVFP4 safetensors | Nemotron 3.5 Super (CUDA & CPU) |
 | Mixed NVFP4 and MXFP8 safetensors | Inkling 2 Mini on Apple Silicon (Metal & MLX), CUDA, and CPU |
 
-Qwen4-35B-A3B has recipe, tokenizer and GGUF weight loading only; it has no serving path.
+EXL3 is not supported. Qwen4-35B-A3B has recipe, tokenizer and GGUF weight loading only; it has no serving path.
 
 ## Context limits
 

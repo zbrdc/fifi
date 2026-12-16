@@ -24,7 +24,7 @@ A model is described to the engine as its layer structure, its tensor names and 
 
 One shared sampler picks every token, including grammar-constrained output for structured replies. Engines that cannot enforce an output constraint refuse it with `400` instead of answering without it; `GET /v1/system` reports `grammar_constrained` for each engine.
 
-The same executor contracts back `POST /v1/score`: an engine that can expose a logits row returns raw probabilities, per-token log-probabilities, entropy and bits per byte for a prompt and optional continuation, and an engine that cannot refuses with `400` instead of fabricating a score. Shared fused GLU/SwiGLU and dense-GLU matvec paths cover routed experts and dense projections where the mathematics agree, and EXL3 output reconstruction is shared between exact and binary16 outputs. These are implementation choices inside the shared paths, not per-family benchmark claims.
+The same executor contracts back `POST /v1/score`: an engine that can expose a logits row returns raw probabilities, per-token log-probabilities, entropy and bits per byte for a prompt and optional continuation, and an engine that cannot refuses with `400` instead of fabricating a score. Shared fused GLU/SwiGLU and dense-GLU matvec paths cover routed experts and dense projections where the mathematics agree. These are implementation choices inside the shared paths, not per-family benchmark claims.
 
 ## Backend operations
 
@@ -32,7 +32,7 @@ Each backend supplies its own kernels: CUDA for NVIDIA GPUs, Metal and MLX for A
 
 ## Numerical representations
 
-Weights load from the formats the [model reference](../reference/models.md) lists: GGUF quantizations, MLX affine-quantized safetensors, EXL3, NVFP4, and mixed NVFP4 and MXFP8 checkpoints. Attention state is stored as `f32`, `bf16`, `f16` or an 8-bit grouped integer format, and the byte cost of each format is computed in one shared place.
+Weights load from the formats the [model reference](../reference/models.md) lists: GGUF quantizations, MLX affine-quantized safetensors, NVFP4, and mixed NVFP4 and MXFP8 checkpoints. Attention state is stored as `f32`, `bf16`, `f16` or an 8-bit grouped integer format, and the byte cost of each format is computed in one shared place.
 
 The engine also has process-wide numerical switches for a few kernels. They change results at the bit level, so saved state from one setting is not reused under another.
 

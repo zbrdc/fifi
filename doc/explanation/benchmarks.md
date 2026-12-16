@@ -174,7 +174,7 @@ fifi reads a 250K prompt at 274 tokens per second; its generation speed at that 
 | Raon-1-mini (28B) | RTX 3090 (24 GB) | `Q4_K_M` | unverified at 8K | 104.9 at 8K | 262,144 | configured limit |
 | Nemotron Bolt E4B | RTX 3090 (24 GB) | `Q4_K_M` | unverified at 4K | unverified at 4K | 65,536 | auto-sized, typical on 24 GB (not a measured run) |
 | Inkling 2 Mini | RTX 3090 (24 GB) | GGUF, quantization not recorded | unverified at 32K | unverified | not recorded | not recorded |
-| Qwen3.8 Flash-Next (80B) | RTX 3090 (24 GB) | EXL3 3.05 bpw | 66–72 at 4K | 23–29 | 262,144 | configured limit |
+| Qwen3.8 Flash-Next (80B) | RTX 3090 (24 GB) | Experimental CUDA pack (EXL3 3.05 bpw) | 66–72 at 4K | 23–29 | 262,144 | configured limit |
 | Inkling 2 Mini | M4 Max (36 GB) | safetensors | about 255 at 2K | 31.1 at 2K | 262,144 | independently qualified context |
 | Mellum 2.1 | M4 Max (36 GB) | `Q8_0` | unverified at 4K | 106.2 at 4K (upper bound unverified) | 32,768 | independently qualified context |
 | Flint | M4 Max (36 GB) | MLX `int4` | unverified at 4K | unverified at 4K | 32,768 | configured limit |
