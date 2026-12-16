@@ -143,7 +143,10 @@ fn feed_serving_token_stays_resident_and_matches_oracle() {
         if oracle {
             f.taps = vec![f.visits.len()];
         }
+        // Position 0 falls back to host to warm device attention rings before resident decode.
         f.feed_serving_token(1).unwrap();
+        assert!(!f.state.iter().any(VisitState::is_resident));
+        f.feed_serving_token(7).unwrap();
         assert_eq!(f.state.iter().all(VisitState::is_resident), !oracle);
         let mut logits = vec![f.token(2, true).unwrap().unwrap()];
         let saved = f.snapshot().unwrap();
