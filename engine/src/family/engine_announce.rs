@@ -347,6 +347,7 @@ impl HostPrefillPlan {
     }
 
     /// Fits optional grouped-verify workspace and upscaled prefill rows into `capacity`.
+    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_verify_and_prefill(
         &mut self,
@@ -360,7 +361,6 @@ impl HostPrefillPlan {
         prefill_per_row: u64,
         capacity: Option<u64>,
     ) {
-        #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
         if let Some(capacity) = capacity {
             if let Some(extra) = grouped_verify_extra
                 && let Some(host_reserve) =
@@ -379,18 +379,6 @@ impl HostPrefillPlan {
                 );
             }
         }
-        #[cfg(not(any(test, all(feature = "native-cuda", target_os = "linux"))))]
-        let _ = (
-            state_bytes,
-            draft_workspace,
-            verify_bytes,
-            grouped_verify_extra,
-            requested_rows,
-            context,
-            prefill_fixed,
-            prefill_per_row,
-            capacity,
-        );
     }
 }
 

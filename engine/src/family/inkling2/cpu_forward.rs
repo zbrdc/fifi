@@ -2613,7 +2613,7 @@ impl CpuForward {
 
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         {
-            if !serving_feed {
+            if collect_logits {
                 self.prepare_decode_residency()?;
             }
             self.ensure_progressive_kv_capacity(self.position + 1)?;
@@ -2622,13 +2622,11 @@ impl CpuForward {
         let _ = serving_feed;
 
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        if self.admit_resident_token()? {
+        if (collect_logits || serving_feed) && self.admit_resident_token()? {
             if collect_logits {
                 return self.commit_resident_token(id).map(Some);
             }
-            if serving_feed {
-                return self.commit_resident_feed(id).map(|()| None);
-            }
+            return self.commit_resident_feed(id).map(|()| None);
         }
         #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
         if collect_logits {

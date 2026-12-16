@@ -122,41 +122,61 @@ fn shadow_snapshot_restore_and_resume() {
 /// Serving `feed_serving_token` stays device-resident across commit, snapshot restore, and continuation
 /// while matching the oracle step numerically.
 #[test]
-#[ignore]
+#[ignore = "requires leased CUDA and Inkling Mini GGUF (FIFI_INKLING_MODEL_DIR)"]
 fn feed_serving_token_stays_resident_and_matches_oracle() {
     if !exact_products("feed_serving_token_stays_resident_and_matches_oracle") {
         return;
     }
-    let Some(mut oracle) = super::super::prefill::small_tests::small() else {
+    let Some(path) = std::env::var_os("FIFI_INKLING_MODEL_DIR") else {
+        eprintln!(
+            "feed_serving_token_stays_resident_and_matches_oracle: skipped, set FIFI_INKLING_MODEL_DIR"
+        );
         return;
     };
-    let Some(mut resident) = super::super::prefill::small_tests::small() else {
-        return;
+    let open = || {
+        let mut f = CpuForward::open(std::path::Path::new(&path), 768).unwrap();
+        f.enable_cuda(0).unwrap();
+        f
     };
-    oracle.taps = vec![oracle.visits.len()];
-    oracle.feed_serving_token(1).unwrap();
-    resident.feed_serving_token(1).unwrap();
-    assert!(resident.state.iter().all(VisitState::is_resident));
-
-    let mut ref_logits = vec![oracle.token(2, true).unwrap().unwrap()];
-    let mut cand_logits = vec![resident.token(2, true).unwrap().unwrap()];
-    let saved = resident.snapshot().unwrap();
-    let oracle_saved = oracle.snapshot().unwrap();
-    resident.feed_serving_token(3).unwrap();
-    oracle.feed_serving_token(3).unwrap();
-    resident.restore(&saved);
-    oracle.restore(&oracle_saved);
-    resident.feed_serving_token(4).unwrap();
-    oracle.feed_serving_token(4).unwrap();
-    assert!(resident.state.iter().all(VisitState::is_resident));
-    ref_logits.push(oracle.token(5, true).unwrap().unwrap());
-    cand_logits.push(resident.token(5, true).unwrap().unwrap());
-    resident.materialize_resident().unwrap();
-    assert!(!resident.state.iter().any(VisitState::is_resident));
+    let mut run = |oracle: bool| {
+        let mut f = open();
+        if oracle {
+            f.taps = vec![f.visits.len()];
+        }
+        f.feed_serving_token(1).unwrap();
+        assert_eq!(f.state.iter().all(VisitState::is_resident), !oracle);
+        let mut logits = vec![f.token(2, true).unwrap().unwrap()];
+        let saved = f.snapshot().unwrap();
+        f.feed_serving_token(3).unwrap();
+        assert_eq!(f.state.iter().all(VisitState::is_resident), !oracle);
+        f.restore(&saved);
+        // Restore invalidates device attention rings until a host step rebuilds device cursors.
+        assert!(!f.admit_resident_token().unwrap());
+        logits.push(f.token(4, true).unwrap().unwrap());
+        assert_eq!(f.admit_resident_token().unwrap(), !oracle);
+        f.feed_serving_token(5).unwrap();
+        assert_eq!(f.state.iter().all(VisitState::is_resident), !oracle);
+        logits.push(f.token(6, true).unwrap().unwrap());
+        f.materialize_resident().unwrap();
+        assert!(!f.state.iter().any(VisitState::is_resident));
+        (logits, saved.visits, f.state)
+    };
+    let (reference, sa, fa) = run(true);
+    let (candidate, sb, fb) = run(false);
 
     let mut logits = Error::default();
-    for (a, b) in ref_logits.iter().zip(&cand_logits) {
+    for (a, b) in reference.iter().zip(&candidate) {
         logits.rows(a, b);
     }
     logits.check("serving feed logits", 0.02, 0.001);
+    let mut states = Error::default();
+    for (a, b) in sa.iter().chain(&fa).zip(sb.iter().chain(&fb)) {
+        assert_eq!(a.position(), b.position());
+        let (aa, bb) = (a.shadow_rows(), b.shadow_rows());
+        assert_eq!(aa.len(), bb.len());
+        for (x, y) in aa.into_iter().zip(bb) {
+            states.rows(x, y);
+        }
+    }
+    states.check("serving feed K/V and convolution rows", 0.1, 0.001);
 }
