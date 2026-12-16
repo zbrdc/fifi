@@ -1056,6 +1056,7 @@ mod tests {
         let mut session = DecodeSession::default();
         session.prefill(&mut lm, &PROMPT, context).expect("prefill");
         let mut generation = generation(sampler, max_tokens);
+        let requested = generation.sampler.params();
         let limits = Limits {
             eos,
             sampler_vocab: VOCAB,
@@ -1075,6 +1076,14 @@ mod tests {
                 break;
             }
         }
+        // Every driver run doubles as the check that speculation never rewrites the settings
+        // the request resolved: a window may stand down, roll back or take the greedy fast
+        // path, but the sampler the job started with is the sampler it ends with.
+        assert_eq!(
+            generation.sampler.params(),
+            requested,
+            "a speculative step must not alter the job's sampling parameters"
+        );
         out
     }
 

@@ -928,15 +928,6 @@ mod tests {
         router(Arc::new(AppState::new(testkit::API_KEY, vec![entry])))
     }
 
-    fn file_defaults(text: &str) -> SamplingDefaults {
-        let dir = tempfile::tempdir().expect("temp dir");
-        std::fs::write(dir.path().join("generation_config.json"), text)
-            .expect("write generation_config.json");
-        SamplingDefaults::from_model_dir(dir.path())
-            .expect("defaults")
-            .values
-    }
-
     fn request(extra: Value) -> Value {
         let mut body = json!({"model": "model-a", "messages": [{"role": "user", "content": "hi"}]});
         for (key, value) in extra.as_object().expect("object").iter() {
@@ -1252,7 +1243,7 @@ mod tests {
     async fn an_omitted_temperature_takes_the_engine_default_through_the_chat_path() {
         // The model directory sets temperature 0, so a request that omits the field must reach
         // the job's sampler as greedy: the probe's two logits then always draw id 1.
-        let defaults = file_defaults("{\"temperature\": 0.0}");
+        let defaults = testkit::file_defaults("{\"temperature\": 0.0}");
         assert_eq!(defaults.temperature, 0.0);
         let (engine, _seen) = testkit::probe_engine();
         let body = request(json!({"max_tokens": 200}));
@@ -1273,7 +1264,7 @@ mod tests {
     async fn a_set_temperature_overrides_a_greedy_engine_default() {
         // The engine default is greedy, but the request sets temperature 2, so the sampler draws
         // both ids of the probe's two-logit row instead of always picking id 1.
-        let defaults = file_defaults("{\"temperature\": 0.0}");
+        let defaults = testkit::file_defaults("{\"temperature\": 0.0}");
         let (engine, _seen) = testkit::probe_engine();
         let body = request(json!({"temperature": 2, "max_tokens": 200}));
         let (status, reply) = post(&app_with_defaults(&engine, defaults), &body).await;
@@ -1290,7 +1281,8 @@ mod tests {
         // The file sets top_k 20; the request turns the filter off. The probe records the
         // settings the chat handler resolved, so the observed sampler must hold top_k 0 with
         // the file's temperature 1.0 and top_p 0.95.
-        let defaults = file_defaults(r#"{"temperature": 1.0, "top_p": 0.95, "top_k": 20}"#);
+        let defaults =
+            testkit::file_defaults(r#"{"temperature": 1.0, "top_p": 0.95, "top_k": 20}"#);
         let probes = testkit::probe_engine_with_sampling();
         let body = request(json!({"top_k": 0, "max_tokens": 1}));
         let (status, reply) = post(&app_with_defaults(&probes.engine, defaults), &body).await;

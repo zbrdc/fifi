@@ -89,6 +89,8 @@ Request fields on `POST /v1/chat/completions`:
 | `x-engine` | none | Target engine `id` directly (overrides `model`; unknown ID returns `404`). |
 | `x-session` | none | Sticky routing key (`1`..`128` ASCII graphic chars, 256-entry LRU): binds to the serving engine on first use and routes subsequent requests with the same `x-session` to that engine. Unbound `x-session` with neither `model` nor `x-engine` returns `404`. |
 
+The `generation_config.json` defaults cover `temperature`, `top_p`, and `top_k` only. The server does not read the other members of that file (`do_sample`, `repetition_penalty`, `min_p`, ...), so a file with `do_sample: false` and unset fields resolves to the contract defaults above. This is a compatibility decision for three numbers, not Hugging Face `GenerationConfig` parity.
+
 Reply messages include `content`, optional `tool_calls`, and optional `reasoning_content`, with `finish_reason` of `stop`, `length`, or `tool_calls`.
 `usage` reports `prompt_tokens`, `completion_tokens`, `total_tokens`, plus `reused_tokens` and `prompt_tokens_details.cached_tokens` unless `ENGINESRV_CACHE_USAGE=0`.
 

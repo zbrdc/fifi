@@ -160,6 +160,16 @@ pub(super) fn entry(id: &str, model: &str, engine: &Engine, context_limit: u32) 
     )
 }
 
+/// The defaults a model directory loads from a `generation_config.json` holding `text`.
+pub(super) fn file_defaults(text: &str) -> crate::family::sampler::SamplingDefaults {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(dir.path().join("generation_config.json"), text)
+        .expect("write generation_config.json");
+    crate::family::sampler::SamplingDefaults::from_model_dir(dir.path())
+        .expect("defaults")
+        .values
+}
+
 pub(super) fn entry_with_defaults(
     id: &str,
     model: &str,
