@@ -85,10 +85,12 @@ struct ExpertArgsRepr {
     x_q8: *const c_void,
     y: *mut f32,
     glu_gate: *const c_void,
+    out_slots: *const c_void,
+    y_slots: usize,
 }
 
 const _: () = assert!(
-    size_of::<ExpertArgsRepr>() == 72
+    size_of::<ExpertArgsRepr>() == 88
         && offset_of!(ExpertArgsRepr, ty) == 0
         && offset_of!(ExpertArgsRepr, k) == 4
         && offset_of!(ExpertArgsRepr, rows) == 8
@@ -102,6 +104,8 @@ const _: () = assert!(
         && offset_of!(ExpertArgsRepr, x_q8) == 48
         && offset_of!(ExpertArgsRepr, y) == 56
         && offset_of!(ExpertArgsRepr, glu_gate) == 64
+        && offset_of!(ExpertArgsRepr, out_slots) == 72
+        && offset_of!(ExpertArgsRepr, y_slots) == 80
 );
 
 /// Mirror of `inference_cuda_embed_gguf_args` (`matvec_gguf.h`), field for field.
@@ -170,6 +174,13 @@ unsafe extern "C" {
         args: *const EmbedArgsRepr,
         table: *const c_void,
         table_bytes: usize,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+
+    #[link_name = "inference_cuda_resolve_bank_hits_launch"]
+    fn resolve_bank_hits_launch_raw(
+        args: *const ResolveBankHitsArgsRepr,
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
@@ -418,6 +429,8 @@ pub(in crate::kernels::cuda) struct ExpertGgufRaw<'a> {
     pub(in crate::kernels::cuda) n_expert: usize,
     pub(in crate::kernels::cuda) n_used: usize,
     pub(in crate::kernels::cuda) glu_gate: Option<RawRange<'a>>,
+    pub(in crate::kernels::cuda) out_slots: Option<RawRange<'a>>,
+    pub(in crate::kernels::cuda) y_slots: usize,
 }
 
 /// The ranges and geometry of an expert call, whichever entry takes it.
@@ -435,6 +448,8 @@ struct ExpertView<'r, 'a> {
     n_expert: usize,
     n_used: usize,
     glu_gate: Option<&'r RawRange<'a>>,
+    out_slots: Option<&'r RawRange<'a>>,
+    y_slots: usize,
 }
 
 struct ExpertSizes {
@@ -445,10 +460,21 @@ struct ExpertSizes {
 }
 
 fn expert_sizes(call: &ExpertView<'_, '_>, act: Activation) -> Option<ExpertSizes> {
-    let x_rows = if call.x_per_slot { call.n_used } else { 1 };
+    let y_total = if call.out_slots.is_some() {
+        if call.y_slots < call.n_used || call.y_slots > MAX_USED {
+            return None;
+        }
+        call.y_slots
+    } else {
+        if call.y_slots != 0 {
+            return None;
+        }
+        call.n_used
+    };
+    let x_rows = if call.x_per_slot { y_total } else { 1 };
     let y_floats = call
         .y_slot_stride
-        .checked_mul(call.n_used.checked_sub(1)?)?
+        .checked_mul(y_total.checked_sub(1)?)?
         .checked_add(call.rows)?;
     Some(ExpertSizes {
         w_stack: call
@@ -483,6 +509,10 @@ fn check_expert(call: &ExpertView<'_, '_>, act: Activation) -> Result<(), Device
         }
         None => true,
     };
+    let out_slots_ok = match call.out_slots {
+        Some(os) => os.bytes >= need.ids && aligned4(os) && y.apart(&Span::of(os, need.ids)),
+        None => true,
+    };
     let apart = y.apart(&Span::of(call.w_stack, need.w_stack))
         && y.apart(&Span::of(call.x, need.x))
         && y.apart(&Span::of(call.ids, need.ids));
@@ -497,6 +527,7 @@ fn check_expert(call: &ExpertView<'_, '_>, act: Activation) -> Result<(), Device
         || !aligned4(call.y)
         || !apart
         || !gate_ok
+        || !out_slots_ok
         || call.k == 0
         || call.rows < 1
         || call.n_expert < 1
@@ -535,6 +566,11 @@ pub(in crate::kernels::cuda) fn matvec_gguf_expert_launch(
             Some(gate) => gate.address().cast_const(),
             None => std::ptr::null(),
         },
+        out_slots: match &call.out_slots {
+            Some(os) => os.address().cast_const(),
+            None => std::ptr::null(),
+        },
+        y_slots: call.y_slots,
     };
     let mut stage = STAGE_NONE;
     // SAFETY: `check_matvec_gguf_expert` proved every range inside its live allocation, large
@@ -570,6 +606,8 @@ impl<'a> ExpertGgufRaw<'a> {
             n_expert: self.n_expert,
             n_used: self.n_used,
             glu_gate: self.glu_gate.as_ref(),
+            out_slots: self.out_slots.as_ref(),
+            y_slots: self.y_slots,
         }
     }
 }
@@ -663,6 +701,8 @@ pub(in crate::kernels::cuda) struct ExpertGgufF32Raw<'a> {
     pub(in crate::kernels::cuda) n_expert: usize,
     pub(in crate::kernels::cuda) n_used: usize,
     pub(in crate::kernels::cuda) glu_gate: Option<RawRange<'a>>,
+    pub(in crate::kernels::cuda) out_slots: Option<RawRange<'a>>,
+    pub(in crate::kernels::cuda) y_slots: usize,
 }
 
 impl<'a> ExpertGgufF32Raw<'a> {
@@ -680,6 +720,8 @@ impl<'a> ExpertGgufF32Raw<'a> {
             n_expert: self.n_expert,
             n_used: self.n_used,
             glu_gate: self.glu_gate.as_ref(),
+            out_slots: self.out_slots.as_ref(),
+            y_slots: self.y_slots,
         }
     }
 }
@@ -708,6 +750,11 @@ pub(in crate::kernels::cuda) fn matvec_gguf_f32_expert_launch(
             Some(gate) => gate.address().cast_const(),
             None => std::ptr::null(),
         },
+        out_slots: match &call.out_slots {
+            Some(os) => os.address().cast_const(),
+            None => std::ptr::null(),
+        },
+        y_slots: call.y_slots,
     };
     let mut stage = STAGE_NONE;
     // SAFETY: `check_expert` proved every range inside its live allocation, large enough for
@@ -856,5 +903,84 @@ pub(in crate::kernels::cuda) fn embed_gguf_launch(
             &mut stage,
         )
     };
+    checked(status, stage)
+}
+
+#[repr(C)]
+struct ResolveBankHitsArgsRepr {
+    picks: *const c_int,
+    slot_row: *const c_int,
+    hit_slots: *mut c_int,
+    hit_out_slots: *mut c_int,
+    n_expert: c_int,
+    top_k: c_int,
+    n_slots: c_int,
+    reserved: c_int,
+}
+
+const _: () = assert!(
+    size_of::<ResolveBankHitsArgsRepr>() == 48
+        && offset_of!(ResolveBankHitsArgsRepr, picks) == 0
+        && offset_of!(ResolveBankHitsArgsRepr, slot_row) == 8
+        && offset_of!(ResolveBankHitsArgsRepr, hit_slots) == 16
+        && offset_of!(ResolveBankHitsArgsRepr, hit_out_slots) == 24
+        && offset_of!(ResolveBankHitsArgsRepr, n_expert) == 32
+        && offset_of!(ResolveBankHitsArgsRepr, top_k) == 36
+        && offset_of!(ResolveBankHitsArgsRepr, n_slots) == 40
+        && offset_of!(ResolveBankHitsArgsRepr, reserved) == 44
+);
+
+/// Raw ranges and dimensions for [`resolve_bank_hits_launch`].
+pub(in crate::kernels::cuda) struct ResolveBankHitsRaw<'a> {
+    pub(in crate::kernels::cuda) picks: RawRange<'a>,
+    pub(in crate::kernels::cuda) slot_row: RawRange<'a>,
+    pub(in crate::kernels::cuda) hit_slots: RawRange<'a>,
+    pub(in crate::kernels::cuda) hit_out_slots: RawRange<'a>,
+    pub(in crate::kernels::cuda) n_expert: usize,
+    pub(in crate::kernels::cuda) top_k: usize,
+    pub(in crate::kernels::cuda) n_slots: usize,
+}
+
+/// Queues the single-warp device hit resolver for `picks` against `slot_row`.
+pub(in crate::kernels::cuda) fn resolve_bank_hits_launch(
+    stream: &RawStream,
+    call: &ResolveBankHitsRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    if call.n_expert == 0 || call.top_k == 0 || call.top_k > MAX_USED || call.n_slots == 0 {
+        return Err(invalid_argument());
+    }
+    let need_picks = call.top_k.checked_mul(4).ok_or_else(invalid_argument)?;
+    let need_row = call.n_expert.checked_mul(4).ok_or_else(invalid_argument)?;
+    let apart = Span::of(&call.hit_slots, need_picks).apart(&Span::of(&call.picks, need_picks))
+        && Span::of(&call.hit_slots, need_picks).apart(&Span::of(&call.slot_row, need_row))
+        && Span::of(&call.hit_out_slots, need_picks).apart(&Span::of(&call.picks, need_picks))
+        && Span::of(&call.hit_out_slots, need_picks).apart(&Span::of(&call.slot_row, need_row))
+        && Span::of(&call.hit_slots, need_picks).apart(&Span::of(&call.hit_out_slots, need_picks));
+    if !apart
+        || !aligned4(&call.picks)
+        || !aligned4(&call.slot_row)
+        || !aligned4(&call.hit_slots)
+        || !aligned4(&call.hit_out_slots)
+        || call.picks.bytes < need_picks
+        || call.slot_row.bytes < need_row
+        || call.hit_slots.bytes < need_picks
+        || call.hit_out_slots.bytes < need_picks
+    {
+        return Err(invalid_argument());
+    }
+    let mut stage = STAGE_NONE;
+    let args = ResolveBankHitsArgsRepr {
+        picks: call.picks.address().cast_const().cast::<c_int>(),
+        slot_row: call.slot_row.address().cast_const().cast::<c_int>(),
+        hit_slots: call.hit_slots.address().cast::<c_int>(),
+        hit_out_slots: call.hit_out_slots.address().cast::<c_int>(),
+        n_expert: c_int::try_from(call.n_expert).map_err(|_| invalid_argument())?,
+        top_k: c_int::try_from(call.top_k).map_err(|_| invalid_argument())?,
+        n_slots: c_int::try_from(call.n_slots).map_err(|_| invalid_argument())?,
+        reserved: 0,
+    };
+    // SAFETY: every range is proved live, aligned, disjoint on output vs input/output, and
+    // appropriately sized; `stream` is live.
+    let status = unsafe { resolve_bank_hits_launch_raw(&args, stream.0.as_ptr(), &mut stage) };
     checked(status, stage)
 }

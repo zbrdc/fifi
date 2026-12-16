@@ -456,6 +456,8 @@ impl CudaContext {
                 .as_ref()
                 .map(|g| self.raw_range(g))
                 .transpose()?,
+            out_slots: None,
+            y_slots: 0,
         })
     }
 }

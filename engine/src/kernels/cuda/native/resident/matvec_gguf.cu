@@ -668,12 +668,18 @@ __global__ void __launch_bounds__(BlockWarps * 32)
 template <class T, class Act, bool HasGate, bool HalfWarp = false>
 __global__ void __launch_bounds__(kThreads)
     matvec_expert(const unsigned char *w_stack, const int *ids, float *y,
-                  const unsigned char *gate_stack, int rows, int n_expert, int x_per_slot,
-                  int y_slot_stride, Act act, Tab<T::kTabWords> tab) {
+                  const unsigned char *gate_stack, const int *out_slots, int y_slots, int rows,
+                  int n_expert, int x_per_slot, int y_slot_stride, Act act,
+                  Tab<T::kTabWords> tab) {
     extern __shared__ __align__(16) unsigned char smem[];
     const int slot = (int)blockIdx.y;
+    const int out_slot = out_slots != NULL ? out_slots[slot] : slot;
+    /* Inactive/missed slots return before __syncthreads(); blockIdx.y is uniform across the CTA. */
+    if (out_slots != NULL && (out_slot < 0 || out_slot >= y_slots)) {
+        return;
+    }
     const int id = ids[slot];
-    float *yslot = y + (size_t)slot * y_slot_stride;
+    float *yslot = y + (size_t)out_slot * y_slot_stride;
     if (id < 0 || id >= n_expert) {
         for (int r = (int)(blockIdx.x * kThreads + threadIdx.x); r < rows;
              r += (int)(gridDim.x * kThreads)) {
@@ -683,7 +689,7 @@ __global__ void __launch_bounds__(kThreads)
     }
     uint32_t *stab = reinterpret_cast<uint32_t *>(smem);
     unsigned char *sx = smem + 4 * T::kTabWords;
-    const int xrow = x_per_slot ? slot : 0;
+    const int xrow = x_per_slot ? out_slot : 0;
     stage_table<T::kTabWords, kThreads>(tab, stab);
     act.stage(sx, 0, act.row(xrow));
     __syncthreads();
@@ -798,6 +804,26 @@ __global__ void __launch_bounds__(kEmbedThreads)
                                   window_value<T>(wn, 4 * j + 2), window_value<T>(wn, 4 * j + 3));
         }
     }
+}
+
+__global__ void __launch_bounds__(32)
+    resolve_bank_hits_k(const int *picks, const int *slot_row, int *hit_slots, int *hit_out_slots,
+                        int n_expert, int top_k, int n_slots) {
+    const int r = (int)threadIdx.x;
+    if (r >= top_k) {
+        return;
+    }
+    const int id = picks[r];
+    if (id >= 0 && id < n_expert) {
+        const int slot = slot_row[id];
+        if (slot >= 0 && slot < n_slots) {
+            hit_slots[r] = slot;
+            hit_out_slots[r] = r;
+            return;
+        }
+    }
+    hit_slots[r] = 0;
+    hit_out_slots[r] = -1;
 }
 
 bool aligned(const void *p, size_t alignment) { return (uintptr_t)p % alignment == 0; }
@@ -918,37 +944,57 @@ inline void launch_dense_dispatch(const unsigned char *w, const unsigned char *g
 
 template <class T, bool HasGate, bool HalfWarp, class Act>
 inline void launch_expert_kernel(const unsigned char *w, const int *ids, float *y,
-                                 const unsigned char *gate, int rows, int n_expert, int n_used,
-                                 int per_slot, int y_slot_stride, int groups, int sms, size_t smem,
-                                 Act act, Tab<T::kTabWords> tab, void *stream) {
+                                 const unsigned char *gate, const int *out_slots, int y_slots,
+                                 int rows, int n_expert, int n_used, int per_slot,
+                                 int y_slot_stride, int groups, int sms, size_t smem, Act act,
+                                 Tab<T::kTabWords> tab, void *stream) {
     const auto kernel = matvec_expert<T, Act, HasGate, HalfWarp>;
     const int cap = sms * ctas_per_sm<T, Act, HasGate ? 1 : 0, HalfWarp ? 1 : 0>(
                               kernel, kThreads, smem, stream);
     const int want = (cap + n_used - 1) / n_used;
     const dim3 grid(groups < want ? groups : want, n_used);
-    kernel<<<grid, kThreads, smem, (cudaStream_t)stream>>>(w, ids, y, gate, rows, n_expert,
-                                                         per_slot, y_slot_stride, act, tab);
+    kernel<<<grid, kThreads, smem, (cudaStream_t)stream>>>(
+        w, ids, y, gate, out_slots, y_slots, rows, n_expert, per_slot, y_slot_stride, act, tab);
 }
 
 template <class T, class Act>
 inline void launch_expert_dispatch(const unsigned char *w, const int *ids, float *y,
-                                   const unsigned char *gate, int rows, int n_expert, int n_used,
-                                   int per_slot, int y_slot_stride, size_t smem, Act act,
-                                   Tab<T::kTabWords> tab, void *stream) {
+                                   const unsigned char *gate, const int *out_slots, int y_slots,
+                                   int rows, int n_expert, int n_used, int per_slot,
+                                   int y_slot_stride, size_t smem, Act act, Tab<T::kTabWords> tab,
+                                   void *stream) {
     const bool half_warp = (gate == NULL && act.nwin <= 16);
     const int rows_per_cta = half_warp ? (kWarps * 2) : kWarps;
     const int groups = (rows + rows_per_cta - 1) / rows_per_cta;
     const int sms = sm_count();
     if (gate != NULL) {
-        launch_expert_kernel<T, true, false>(w, ids, y, gate, rows, n_expert, n_used, per_slot,
-                                             y_slot_stride, groups, sms, smem, act, tab, stream);
+        launch_expert_kernel<T, true, false>(w, ids, y, gate, out_slots, y_slots, rows, n_expert,
+                                             n_used, per_slot, y_slot_stride, groups, sms, smem,
+                                             act, tab, stream);
     } else if (half_warp) {
-        launch_expert_kernel<T, false, true>(w, ids, y, gate, rows, n_expert, n_used, per_slot,
-                                             y_slot_stride, groups, sms, smem, act, tab, stream);
+        launch_expert_kernel<T, false, true>(w, ids, y, gate, out_slots, y_slots, rows, n_expert,
+                                             n_used, per_slot, y_slot_stride, groups, sms, smem,
+                                             act, tab, stream);
     } else {
-        launch_expert_kernel<T, false, false>(w, ids, y, gate, rows, n_expert, n_used, per_slot,
-                                              y_slot_stride, groups, sms, smem, act, tab, stream);
+        launch_expert_kernel<T, false, false>(w, ids, y, gate, out_slots, y_slots, rows, n_expert,
+                                              n_used, per_slot, y_slot_stride, groups, sms, smem,
+                                              act, tab, stream);
     }
+}
+
+bool resolve_y_slots(const void *out_slots, size_t y_slots, int n_used, size_t *out_total) {
+    if (out_slots == NULL) {
+        if (y_slots != 0) {
+            return false;
+        }
+        *out_total = (size_t)n_used;
+        return true;
+    }
+    if (!aligned(out_slots, 4) || y_slots < (size_t)n_used || y_slots > (size_t)kMaxUsed) {
+        return false;
+    }
+    *out_total = y_slots;
+    return true;
 }
 
 int finish_launch(int *out_stage, size_t argument_bytes) {
@@ -1048,6 +1094,10 @@ extern "C" int inference_cuda_matvec_gguf_expert_launch(
         if (args->glu_gate != NULL && (per_slot != 0 || !aligned(args->glu_gate, 4))) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
+        size_t y_total = 0;
+        if (!resolve_y_slots(args->out_slots, args->y_slots, n_used, &y_total)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
         return with_type(args->type, [&](auto tag) -> int {
             using T = typename decltype(tag)::Type;
             if (k % (32 * T::kWinPerBlock) != 0) {
@@ -1060,14 +1110,15 @@ extern "C" int inference_cuda_matvec_gguf_expert_launch(
             const size_t expert_bytes =
                 (size_t)rows * (size_t)(k / (32 * T::kWinPerBlock)) * T::kBlockBytes;
             const size_t w_bytes = expert_bytes * (size_t)n_expert;
-            const size_t x_bytes = x_row_bytes * (size_t)(per_slot ? n_used : 1);
+            const size_t x_bytes = x_row_bytes * (size_t)(per_slot ? y_total : 1);
             const size_t y_bytes =
-                ((size_t)(n_used - 1) * (size_t)args->y_slot_stride + (size_t)rows) *
-                sizeof(float);
+                ((y_total - 1) * (size_t)args->y_slot_stride + (size_t)rows) * sizeof(float);
             if (!apart(args->y, y_bytes, args->w_stack, w_bytes) ||
                 !apart(args->y, y_bytes, args->x_q8, x_bytes) ||
                 !apart(args->y, y_bytes, args->ids, (size_t)n_used * sizeof(int32_t)) ||
-                (args->glu_gate != NULL && !apart(args->y, y_bytes, args->glu_gate, w_bytes))) {
+                (args->glu_gate != NULL && !apart(args->y, y_bytes, args->glu_gate, w_bytes)) ||
+                (args->out_slots != NULL &&
+                 !apart(args->y, y_bytes, args->out_slots, (size_t)n_used * sizeof(int32_t)))) {
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
             }
             const int nwin = k / 32;
@@ -1078,13 +1129,15 @@ extern "C" int inference_cuda_matvec_gguf_expert_launch(
             const int *ids = (const int *)args->ids;
             const unsigned char *x = (const unsigned char *)args->x_q8;
             const unsigned char *gate = (const unsigned char *)args->glu_gate;
+            const int *out_slots = (const int *)args->out_slots;
+            const int y_slots = (int)y_total;
             if (use_smem) {
-                launch_expert_dispatch<T>(w, ids, args->y, gate, rows, n_expert, n_used, per_slot,
-                                          args->y_slot_stride, smem,
+                launch_expert_dispatch<T>(w, ids, args->y, gate, out_slots, y_slots, rows, n_expert,
+                                          n_used, per_slot, args->y_slot_stride, smem,
                                           Q8Act<true>::of(x, x_row_bytes, k), tab, stream);
             } else {
-                launch_expert_dispatch<T>(w, ids, args->y, gate, rows, n_expert, n_used, per_slot,
-                                          args->y_slot_stride, smem,
+                launch_expert_dispatch<T>(w, ids, args->y, gate, out_slots, y_slots, rows, n_expert,
+                                          n_used, per_slot, args->y_slot_stride, smem,
                                           Q8Act<false>::of(x, x_row_bytes, k), tab, stream);
             }
             return finish_launch(out_stage, sizeof(tab));
@@ -1234,6 +1287,10 @@ extern "C" int inference_cuda_matvec_gguf_f32_expert_launch(
         if (args->glu_gate != NULL && (per_slot != 0 || !aligned(args->glu_gate, 4))) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
+        size_t y_total = 0;
+        if (!resolve_y_slots(args->out_slots, args->y_slots, n_used, &y_total)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
         return with_type(args->type, [&](auto tag) -> int {
             using T = typename decltype(tag)::Type;
             if (k % (32 * T::kWinPerBlock) != 0) {
@@ -1246,14 +1303,15 @@ extern "C" int inference_cuda_matvec_gguf_f32_expert_launch(
             const size_t expert_bytes =
                 (size_t)rows * (size_t)(k / (32 * T::kWinPerBlock)) * T::kBlockBytes;
             const size_t w_bytes = expert_bytes * (size_t)n_expert;
-            const size_t x_bytes = (size_t)k * (size_t)(per_slot ? n_used : 1) * sizeof(float);
+            const size_t x_bytes = (size_t)k * (size_t)(per_slot ? y_total : 1) * sizeof(float);
             const size_t y_bytes =
-                ((size_t)(n_used - 1) * (size_t)args->y_slot_stride + (size_t)rows) *
-                sizeof(float);
+                ((y_total - 1) * (size_t)args->y_slot_stride + (size_t)rows) * sizeof(float);
             if (!apart(args->y, y_bytes, args->w_stack, w_bytes) ||
                 !apart(args->y, y_bytes, args->x, x_bytes) ||
                 !apart(args->y, y_bytes, args->ids, (size_t)n_used * sizeof(int32_t)) ||
-                (args->glu_gate != NULL && !apart(args->y, y_bytes, args->glu_gate, w_bytes))) {
+                (args->glu_gate != NULL && !apart(args->y, y_bytes, args->glu_gate, w_bytes)) ||
+                (args->out_slots != NULL &&
+                 !apart(args->y, y_bytes, args->out_slots, (size_t)n_used * sizeof(int32_t)))) {
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
             }
             const int nwin = k / 32;
@@ -1263,17 +1321,48 @@ extern "C" int inference_cuda_matvec_gguf_f32_expert_launch(
             const unsigned char *w = (const unsigned char *)args->w_stack;
             const int *ids = (const int *)args->ids;
             const unsigned char *gate = (const unsigned char *)args->glu_gate;
+            const int *out_slots = (const int *)args->out_slots;
+            const int y_slots = (int)y_total;
             if (use_smem) {
-                launch_expert_dispatch<T>(w, ids, args->y, gate, rows, n_expert, n_used, per_slot,
-                                          args->y_slot_stride, smem, F32Act<true>::of(args->x, k),
-                                          tab, stream);
+                launch_expert_dispatch<T>(w, ids, args->y, gate, out_slots, y_slots, rows, n_expert,
+                                          n_used, per_slot, args->y_slot_stride, smem,
+                                          F32Act<true>::of(args->x, k), tab, stream);
             } else {
-                launch_expert_dispatch<T>(w, ids, args->y, gate, rows, n_expert, n_used, per_slot,
-                                          args->y_slot_stride, smem, F32Act<false>::of(args->x, k),
-                                          tab, stream);
+                launch_expert_dispatch<T>(w, ids, args->y, gate, out_slots, y_slots, rows, n_expert,
+                                          n_used, per_slot, args->y_slot_stride, smem,
+                                          F32Act<false>::of(args->x, k), tab, stream);
             }
             return finish_launch(out_stage, sizeof(tab));
         });
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_resolve_bank_hits_launch(
+    const inference_cuda_resolve_bank_hits_args *args, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (args == NULL || stream == NULL || args->picks == NULL || args->slot_row == NULL ||
+            args->hit_slots == NULL || args->hit_out_slots == NULL || args->n_expert < 1 ||
+            args->top_k < 1 || args->top_k > kMaxUsed || args->n_slots < 1 ||
+            args->reserved != 0 || !aligned(args->picks, 4) || !aligned(args->slot_row, 4) ||
+            !aligned(args->hit_slots, 4) || !aligned(args->hit_out_slots, 4)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        const size_t need_picks = static_cast<size_t>(args->top_k) * sizeof(int);
+        const size_t need_row = static_cast<size_t>(args->n_expert) * sizeof(int);
+        if (!apart(args->hit_slots, need_picks, args->picks, need_picks) ||
+            !apart(args->hit_slots, need_picks, args->slot_row, need_row) ||
+            !apart(args->hit_out_slots, need_picks, args->picks, need_picks) ||
+            !apart(args->hit_out_slots, need_picks, args->slot_row, need_row) ||
+            !apart(args->hit_slots, need_picks, args->hit_out_slots, need_picks)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        resolve_bank_hits_k<<<1, 32, 0, (cudaStream_t)stream>>>(
+            args->picks, args->slot_row, args->hit_slots, args->hit_out_slots, args->n_expert,
+            args->top_k, args->n_slots);
+        return finish_launch(out_stage, 0);
     } catch (...) {
         return INFERENCE_CUDA_NATIVE_EXCEPTION;
     }

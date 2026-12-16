@@ -59,6 +59,9 @@ typedef struct inference_cuda_matvec_gguf_expert_args {
     const void *glu_gate; /* NULL, or the gate stack (same type, k, rows, n_expert as w_stack):
                              y = up * silu(gate) per element, w_stack being the UP stack;
                              x_per_slot must be 0 */
+    const void *out_slots; /* NULL (slot s -> rank s), or device i32 [n_used] mapping each
+                              launched slot s to its output/input rank in [0, y_slots) */
+    size_t y_slots;        /* 0 when out_slots is NULL; else total rank capacity in y/x */
 } inference_cuda_matvec_gguf_expert_args;
 
 /* One expert launch on stream: slot s computes y[s * y_slot_stride .. + rows) against expert
@@ -102,7 +105,10 @@ typedef struct inference_cuda_matvec_gguf_f32_expert_args {
     const void *ids;     /* device i32 [n_used], read when the kernel runs */
     const float *x;      /* f32: one row of k (x_per_slot 0) or n_used packed rows, 16-byte aligned */
     float *y;            /* f32 out [n_used][y_slot_stride], rows used per slot */
-    const void *glu_gate; /* as for the q8_1 expert entry: y = up * silu(gate), x_per_slot 0 */
+    const void *glu_gate;  /* as for the q8_1 expert entry: y = up * silu(gate), x_per_slot 0 */
+    const void *out_slots; /* NULL (slot s -> rank s), or device i32 [n_used] mapping each
+                              launched slot s to its output/input rank in [0, y_slots) */
+    size_t y_slots;        /* 0 when out_slots is NULL; else total rank capacity in y/x */
 } inference_cuda_matvec_gguf_f32_expert_args;
 
 /* The exact twin of the expert entry, with the same slot and id contract. */
@@ -140,6 +146,22 @@ int inference_cuda_embed_gguf_launch(const inference_cuda_embed_gguf_args *args,
                                      const void *table, size_t table_bytes, void *stream,
                                      int *out_stage);
 
+typedef struct inference_cuda_resolve_bank_hits_args {
+    const int *picks;   /* device i32 [top_k] router expert ids */
+    const int *slot_row; /* device i32 [n_expert] bank slot index or -1 */
+    int *hit_slots;     /* device i32 [top_k] out: resident slot or 0 */
+    int *hit_out_slots; /* device i32 [top_k] out: rank (0..top_k-1) or -1 */
+    int n_expert;       /* > 0 */
+    int top_k;          /* 1..32 */
+    int n_slots;        /* > 0 */
+    int reserved;       /* zero */
+} inference_cuda_resolve_bank_hits_args;
+
+/* Resolves router expert picks against a resident bank slot lookup table on stream without host
+ * synchronization: hits write (slot, rank) and misses write (0, -1). */
+int inference_cuda_resolve_bank_hits_launch(const inference_cuda_resolve_bank_hits_args *args,
+                                            void *stream, int *out_stage);
+
 #ifdef __cplusplus
 }
 static_assert(sizeof(inference_cuda_matvec_gguf_args) == 48 &&
@@ -159,7 +181,7 @@ static_assert(sizeof(inference_cuda_embed_gguf_args) == 48 &&
                   offsetof(inference_cuda_embed_gguf_args, type) == 32 &&
                   offsetof(inference_cuda_embed_gguf_args, k) == 44,
               "inference_cuda_embed_gguf_args layout");
-static_assert(sizeof(inference_cuda_matvec_gguf_expert_args) == 72 &&
+static_assert(sizeof(inference_cuda_matvec_gguf_expert_args) == 88 &&
                   offsetof(inference_cuda_matvec_gguf_expert_args, type) == 0 &&
                   offsetof(inference_cuda_matvec_gguf_expert_args, k) == 4 &&
                   offsetof(inference_cuda_matvec_gguf_expert_args, rows) == 8 &&
@@ -172,7 +194,9 @@ static_assert(sizeof(inference_cuda_matvec_gguf_expert_args) == 72 &&
                   offsetof(inference_cuda_matvec_gguf_expert_args, ids) == 40 &&
                   offsetof(inference_cuda_matvec_gguf_expert_args, x_q8) == 48 &&
                   offsetof(inference_cuda_matvec_gguf_expert_args, y) == 56 &&
-                  offsetof(inference_cuda_matvec_gguf_expert_args, glu_gate) == 64,
+                  offsetof(inference_cuda_matvec_gguf_expert_args, glu_gate) == 64 &&
+                  offsetof(inference_cuda_matvec_gguf_expert_args, out_slots) == 72 &&
+                  offsetof(inference_cuda_matvec_gguf_expert_args, y_slots) == 80,
               "inference_cuda_matvec_gguf_expert_args layout");
 static_assert(sizeof(inference_cuda_matvec_gguf_f32_args) == 48 &&
                   offsetof(inference_cuda_matvec_gguf_f32_args, type) == 0 &&
@@ -184,7 +208,7 @@ static_assert(sizeof(inference_cuda_matvec_gguf_f32_args) == 48 &&
                   offsetof(inference_cuda_matvec_gguf_f32_args, y) == 32 &&
                   offsetof(inference_cuda_matvec_gguf_f32_args, glu_gate) == 40,
               "inference_cuda_matvec_gguf_f32_args layout");
-static_assert(sizeof(inference_cuda_matvec_gguf_f32_expert_args) == 72 &&
+static_assert(sizeof(inference_cuda_matvec_gguf_f32_expert_args) == 88 &&
                   offsetof(inference_cuda_matvec_gguf_f32_expert_args, type) == 0 &&
                   offsetof(inference_cuda_matvec_gguf_f32_expert_args, k) == 4 &&
                   offsetof(inference_cuda_matvec_gguf_f32_expert_args, rows) == 8 &&
@@ -197,8 +221,20 @@ static_assert(sizeof(inference_cuda_matvec_gguf_f32_expert_args) == 72 &&
                   offsetof(inference_cuda_matvec_gguf_f32_expert_args, ids) == 40 &&
                   offsetof(inference_cuda_matvec_gguf_f32_expert_args, x) == 48 &&
                   offsetof(inference_cuda_matvec_gguf_f32_expert_args, y) == 56 &&
-                  offsetof(inference_cuda_matvec_gguf_f32_expert_args, glu_gate) == 64,
+                  offsetof(inference_cuda_matvec_gguf_f32_expert_args, glu_gate) == 64 &&
+                  offsetof(inference_cuda_matvec_gguf_f32_expert_args, out_slots) == 72 &&
+                  offsetof(inference_cuda_matvec_gguf_f32_expert_args, y_slots) == 80,
               "inference_cuda_matvec_gguf_f32_expert_args layout");
+static_assert(sizeof(inference_cuda_resolve_bank_hits_args) == 48 &&
+                  offsetof(inference_cuda_resolve_bank_hits_args, picks) == 0 &&
+                  offsetof(inference_cuda_resolve_bank_hits_args, slot_row) == 8 &&
+                  offsetof(inference_cuda_resolve_bank_hits_args, hit_slots) == 16 &&
+                  offsetof(inference_cuda_resolve_bank_hits_args, hit_out_slots) == 24 &&
+                  offsetof(inference_cuda_resolve_bank_hits_args, n_expert) == 32 &&
+                  offsetof(inference_cuda_resolve_bank_hits_args, top_k) == 36 &&
+                  offsetof(inference_cuda_resolve_bank_hits_args, n_slots) == 40 &&
+                  offsetof(inference_cuda_resolve_bank_hits_args, reserved) == 44,
+              "inference_cuda_resolve_bank_hits_args layout");
 #endif
 
 #endif /* INFERENCE_CUDA_RESIDENT_MATVEC_GGUF_H */

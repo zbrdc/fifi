@@ -23,8 +23,8 @@ use crate::kernels::cuda::context::{
     Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
 };
 use crate::kernels::cuda::native::resident::matvec_gguf::{
-    ExpertGgufF32Raw, MAX_USED, MatvecGgufF32Raw, matvec_gguf_f32_expert_launch,
-    matvec_gguf_f32_launch,
+    ExpertGgufF32Raw, MAX_USED, MatvecGgufF32Raw, ResolveBankHitsRaw,
+    matvec_gguf_f32_expert_launch, matvec_gguf_f32_launch, resolve_bank_hits_launch,
 };
 use crate::kernels::cuda::resident::matvec_q::QuantType;
 
@@ -168,6 +168,23 @@ impl ExpertF32Call<'_> {
     }
 }
 
+fn expert_xy_bytes(call: &ExpertShape, slots: usize) -> Result<(usize, usize), EngError> {
+    let x_rows = if call.x_per_slot { slots } else { 1 };
+    let y_floats = call
+        .y_slot_stride
+        .checked_mul(slots.checked_sub(1).ok_or_else(|| bad("size overflows"))?)
+        .and_then(|n| n.checked_add(call.rows));
+    match (
+        4usize
+            .checked_mul(call.k)
+            .and_then(|n| n.checked_mul(x_rows)),
+        y_floats.and_then(|n| n.checked_mul(4)),
+    ) {
+        (Some(x), Some(y)) => Ok((x, y)),
+        _ => Err(bad("size overflows")),
+    }
+}
+
 /// The expert call's geometry and the bytes it reads and writes, before any range is looked
 /// at.
 fn expert_needs(call: &ExpertShape) -> Result<ExpertNeeds, EngError> {
@@ -198,28 +215,18 @@ fn expert_needs(call: &ExpertShape) -> Result<ExpertNeeds, EngError> {
         ("n_expert", call.n_expert),
         ("y_slot_stride", call.y_slot_stride),
     ])?;
-    let x_rows = if call.x_per_slot { call.n_used } else { 1 };
-    let y_floats = call
-        .y_slot_stride
-        .checked_mul(call.n_used - 1)
-        .and_then(|n| n.checked_add(call.rows));
     let Some(expert_rows) = call.rows.checked_mul(call.n_expert) else {
         return Err(bad("size overflows"));
     };
-    let (Some(w_stack), Some(x), Some(y_floats)) = (
-        call.ty.weight_bytes(expert_rows, call.k),
-        4usize
-            .checked_mul(call.k)
-            .and_then(|n| n.checked_mul(x_rows)),
-        y_floats,
-    ) else {
+    let Some(w_stack) = call.ty.weight_bytes(expert_rows, call.k) else {
         return Err(bad("size overflows"));
     };
+    let (x, y) = expert_xy_bytes(call, call.n_used)?;
     Ok(ExpertNeeds {
         w_stack,
         ids: call.n_used * 4,
         x,
-        y: y_floats * 4,
+        y,
     })
 }
 
@@ -290,20 +297,64 @@ impl CudaContext {
         stream: &DeviceStream,
         call: ExpertF32Call<'_>,
     ) -> Result<(), EngError> {
+        self.matvec_gguf_f32_expert_routed(stream, call, None, 0)
+    }
+
+    /// Exact expert projection with optional `out_slots` rank scatter across `[0, y_slots_total)`.
+    pub(crate) fn matvec_gguf_f32_expert_routed(
+        &self,
+        stream: &DeviceStream,
+        call: ExpertF32Call<'_>,
+        out_slots: Option<DeviceRange<'_>>,
+        y_slots_total: usize,
+    ) -> Result<(), EngError> {
         self.ensure_usable()?;
-        let need = expert_needs(&call.shape())?;
-        require_fit("w_stack", &call.w_stack, need.w_stack, 4)?;
-        require_fit("ids", &call.ids, need.ids, 4)?;
-        require_fit("x", &call.x, need.x, 16)?;
-        require_fit("y", &call.y, need.y, 4)?;
-        let written = Claim::of("y", &call.y, need.y);
-        require_apart(&written, &Claim::of("w_stack", &call.w_stack, need.w_stack))?;
-        require_apart(&written, &Claim::of("x", &call.x, need.x))?;
-        require_apart(&written, &Claim::of("ids", &call.ids, need.ids))?;
+        let shape = call.shape();
+        let need_call = expert_needs(&shape)?;
+        let (need_x, need_y) = if out_slots.is_some() {
+            if y_slots_total < call.n_used || y_slots_total > MAX_USED {
+                return Err(EngError::BadRequest(
+                    "the CUDA exact GGUF routed projection has invalid y_slots_total".into(),
+                ));
+            }
+            expert_xy_bytes(&shape, y_slots_total)?
+        } else if y_slots_total != 0 {
+            return Err(EngError::BadRequest(
+                "the CUDA exact GGUF projection expects y_slots_total == 0 without out_slots"
+                    .into(),
+            ));
+        } else {
+            (need_call.x, need_call.y)
+        };
+        let need_total = ExpertNeeds {
+            w_stack: need_call.w_stack,
+            ids: need_call.ids,
+            x: need_x,
+            y: need_y,
+        };
+        require_fit("w_stack", &call.w_stack, need_total.w_stack, 4)?;
+        require_fit("ids", &call.ids, need_total.ids, 4)?;
+        require_fit("x", &call.x, need_total.x, 16)?;
+        require_fit("y", &call.y, need_total.y, 4)?;
+        let written = Claim::of("y", &call.y, need_total.y);
+        require_apart(
+            &written,
+            &Claim::of("w_stack", &call.w_stack, need_total.w_stack),
+        )?;
+        require_apart(&written, &Claim::of("x", &call.x, need_total.x))?;
+        require_apart(&written, &Claim::of("ids", &call.ids, need_total.ids))?;
         if let Some(gate) = &call.glu_gate {
-            require_fit("glu_gate", gate, need.w_stack, 4)?;
-            require_apart(&written, &Claim::of("glu_gate", gate, need.w_stack))?;
+            require_fit("glu_gate", gate, need_total.w_stack, 4)?;
+            require_apart(&written, &Claim::of("glu_gate", gate, need_total.w_stack))?;
         }
+        let out_slots_raw = match &out_slots {
+            Some(os) => {
+                require_fit("out_slots", os, need_total.ids, 4)?;
+                require_apart(&written, &Claim::of("out_slots", os, need_total.ids))?;
+                Some(self.raw_range(os)?)
+            }
+            None => None,
+        };
         let raw = ExpertGgufF32Raw {
             ty: call.ty,
             w_stack: self.raw_range(&call.w_stack)?,
@@ -320,11 +371,86 @@ impl CudaContext {
                 Some(gate) => Some(self.raw_range(gate)?),
                 None => None,
             },
+            out_slots: out_slots_raw,
+            y_slots: if out_slots.is_some() {
+                y_slots_total
+            } else {
+                0
+            },
         };
         self.launch_on(stream, |stream_raw| {
             matvec_gguf_f32_expert_launch(stream_raw, &raw)
         })
     }
+
+    /// Resolves router `picks` against a device-resident expert bank `slot_row` on `stream`
+    /// without host synchronization: resident hits write `(slot, rank)` and misses write `(0, -1)`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "shared device hit resolver for CompactedExpertStore hit-scatter overlap"
+        )
+    )]
+    pub(crate) fn resolve_bank_hits(
+        &self,
+        stream: &DeviceStream,
+        call: ResolveBankHitsCall<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        if call.n_expert == 0 || call.top_k == 0 || call.top_k > MAX_USED || call.n_slots == 0 {
+            return Err(EngError::BadRequest(
+                "the CUDA bank hit resolver received invalid dimensions".into(),
+            ));
+        }
+        let need_picks = call.top_k.checked_mul(4).ok_or_else(|| {
+            EngError::BadRequest("the CUDA bank hit resolver picks size overflows".into())
+        })?;
+        let need_row = call.n_expert.checked_mul(4).ok_or_else(|| {
+            EngError::BadRequest("the CUDA bank hit resolver slot_row size overflows".into())
+        })?;
+        require_fit("picks", &call.picks, need_picks, 4)?;
+        require_fit("slot_row", &call.slot_row, need_row, 4)?;
+        require_fit("hit_slots", &call.hit_slots, need_picks, 4)?;
+        require_fit("hit_out_slots", &call.hit_out_slots, need_picks, 4)?;
+        let out_slots_claim = Claim::of("hit_out_slots", &call.hit_out_slots, need_picks);
+        let hits_claim = Claim::of("hit_slots", &call.hit_slots, need_picks);
+        for written in [&hits_claim, &out_slots_claim] {
+            require_apart(written, &Claim::of("picks", &call.picks, need_picks))?;
+            require_apart(written, &Claim::of("slot_row", &call.slot_row, need_row))?;
+        }
+        require_apart(&hits_claim, &out_slots_claim)?;
+        let raw = ResolveBankHitsRaw {
+            picks: self.raw_range(&call.picks)?,
+            slot_row: self.raw_range(&call.slot_row)?,
+            hit_slots: self.raw_range(&call.hit_slots)?,
+            hit_out_slots: self.raw_range(&call.hit_out_slots)?,
+            n_expert: call.n_expert,
+            top_k: call.top_k,
+            n_slots: call.n_slots,
+        };
+        self.launch_on(stream, |stream_raw| {
+            resolve_bank_hits_launch(stream_raw, &raw)
+        })
+    }
+}
+
+/// Device-side expert bank hit resolution arguments for [`CudaContext::resolve_bank_hits`].
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "shared device hit resolver args for CompactedExpertStore overlap"
+    )
+)]
+pub(crate) struct ResolveBankHitsCall<'a> {
+    pub(crate) picks: DeviceRange<'a>,
+    pub(crate) slot_row: DeviceRange<'a>,
+    pub(crate) hit_slots: DeviceRange<'a>,
+    pub(crate) hit_out_slots: DeviceRange<'a>,
+    pub(crate) n_expert: usize,
+    pub(crate) top_k: usize,
+    pub(crate) n_slots: usize,
 }
 
 #[cfg(test)]

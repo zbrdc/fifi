@@ -742,3 +742,202 @@ fn dense_glu_matches_separate_up_gate_and_swiglu() {
     }
     assert_eq!(read(&y, &stream), vec![0xa5; y_bytes]);
 }
+
+#[test]
+#[ignore = "requires an admitted CUDA device"]
+fn resolve_bank_hits_and_f32_expert_routed_scatter() {
+    use super::ResolveBankHitsCall;
+    use crate::kernels::cuda::resident::matvec_q::QuantType;
+
+    let ctx = CudaContext::new().unwrap();
+    let stream = ctx.stream().unwrap();
+    let (n_expert, top_k, n_slots) = (16_usize, 6_usize, 8_usize);
+    let picks_host: [i32; 6] = [5, 2, -1, 14, 16, 9];
+    let mut slot_row_host = [-1_i32; 16];
+    slot_row_host[5] = 2; // rank 0 -> slot 2 (hit)
+    slot_row_host[2] = 9; // out-of-range slot (>= n_slots=8) -> treated as miss
+    slot_row_host[14] = 0; // rank 3 -> slot 0 (hit)
+    slot_row_host[9] = 3; // rank 5 -> slot 3 (hit)
+
+    let upload_i32 = |vals: &[i32]| {
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        ctx.upload(&bytes).unwrap()
+    };
+    let picks_buf = upload_i32(&picks_host);
+    let slot_row_buf = upload_i32(&slot_row_host);
+    let hit_slots_buf = ctx.upload(&vec![0xAA; top_k * 4]).unwrap();
+    let hit_out_slots_buf = ctx.upload(&vec![0xBB; top_k * 4]).unwrap();
+
+    ctx.resolve_bank_hits(
+        &stream,
+        ResolveBankHitsCall {
+            picks: picks_buf.range(0, top_k * 4).unwrap(),
+            slot_row: slot_row_buf.range(0, n_expert * 4).unwrap(),
+            hit_slots: hit_slots_buf.range(0, top_k * 4).unwrap(),
+            hit_out_slots: hit_out_slots_buf.range(0, top_k * 4).unwrap(),
+            n_expert,
+            top_k,
+            n_slots,
+        },
+    )
+    .unwrap();
+    stream.synchronize().unwrap();
+
+    let got_hit_slots: Vec<i32> = read(&hit_slots_buf, &stream)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| i32::from_le_bytes(*c))
+        .collect();
+    let got_hit_out: Vec<i32> = read(&hit_out_slots_buf, &stream)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| i32::from_le_bytes(*c))
+        .collect();
+    assert_eq!(got_hit_slots, vec![2, 0, 0, 0, 0, 3]);
+    assert_eq!(got_hit_out, vec![0, -1, -1, 3, -1, 5]);
+
+    // Refusal guards on ResolveBankHitsCall.
+    for (bad_k, bad_hits, bad_out) in [
+        (
+            0_usize,
+            hit_slots_buf.range(0, top_k * 4).unwrap(),
+            hit_out_slots_buf.range(0, top_k * 4).unwrap(),
+        ),
+        (
+            top_k,
+            picks_buf.range(0, top_k * 4).unwrap(),
+            hit_out_slots_buf.range(0, top_k * 4).unwrap(),
+        ),
+        (
+            top_k,
+            hit_slots_buf.range(0, top_k * 4).unwrap(),
+            hit_slots_buf.range(0, top_k * 4).unwrap(),
+        ),
+    ] {
+        assert!(matches!(
+            ctx.resolve_bank_hits(
+                &stream,
+                ResolveBankHitsCall {
+                    picks: picks_buf.range(0, top_k * 4).unwrap(),
+                    slot_row: slot_row_buf.range(0, n_expert * 4).unwrap(),
+                    hit_slots: bad_hits,
+                    hit_out_slots: bad_out,
+                    n_expert,
+                    top_k: bad_k,
+                    n_slots,
+                },
+            ),
+            Err(EngError::BadRequest(_))
+        ));
+    }
+
+    // Compose directly into matvec_gguf_f32_expert_routed with Q4_K (non-GLU per-slot and GLU shared-x).
+    let (ty, rows, k, stride) = (QuantType::Q4K, 37_usize, 256_usize, 48_usize);
+    let (w_bytes, x_shared_vec) = fixture(ty, n_slots * rows, k, 1, 0x3344_0001);
+    let (g_bytes, _) = fixture(ty, n_slots * rows, k, 1, 0x3344_0002);
+    let w_stack = ctx.upload(&w_bytes).unwrap();
+    let g_stack = ctx.upload(&g_bytes).unwrap();
+    let x_per_slot_vec: Vec<f32> = (0..top_k * k)
+        .map(|i| ((i * 19 % 37) as f32 - 18.0) * 0.01)
+        .collect();
+    let x_shared = ctx.upload(&f32_bytes(&x_shared_vec)).unwrap();
+    let x_ranked = ctx.upload(&f32_bytes(&x_per_slot_vec)).unwrap();
+
+    for (x_per_slot, with_gate) in [(false, true), (true, false)] {
+        let y_bytes = ((top_k - 1) * stride + rows) * 4;
+        let y_buf = ctx.upload(&vec![0xA5; y_bytes + 8]).unwrap();
+        let x_buf = if x_per_slot { &x_ranked } else { &x_shared };
+        let x_bytes = if x_per_slot { top_k * k * 4 } else { k * 4 };
+        ctx.matvec_gguf_f32_expert_routed(
+            &stream,
+            ExpertF32Call {
+                ty,
+                w_stack: w_stack.range(0, w_bytes.len()).unwrap(),
+                ids: hit_slots_buf.range(0, top_k * 4).unwrap(),
+                x: x_buf.range(0, x_bytes).unwrap(),
+                x_per_slot,
+                y: y_buf.range(4, y_bytes).unwrap(),
+                y_slot_stride: stride,
+                k,
+                rows,
+                n_expert: n_slots,
+                n_used: top_k,
+                glu_gate: with_gate.then(|| g_stack.range(0, g_bytes.len()).unwrap()),
+            },
+            Some(hit_out_slots_buf.range(0, top_k * 4).unwrap()),
+            top_k,
+        )
+        .unwrap();
+        let raw = read(&y_buf, &stream);
+        assert_eq!(&raw[..4], &[0xA5; 4]);
+        assert_eq!(&raw[y_bytes + 4..], &[0xA5; 4]);
+
+        for rank in 0..top_k {
+            let slot = got_hit_slots[rank];
+            let base = 4 + rank * stride * 4;
+            if got_hit_out[rank] < 0 {
+                assert!(
+                    raw[base..base + rows * 4].iter().all(|&b| b == 0xA5),
+                    "missed rank {rank} was touched"
+                );
+                continue;
+            }
+            let one_id = upload_i32(&[slot]);
+            let ref_y = ctx.upload(&vec![0x5A; rows * 4]).unwrap();
+            let x_off = if x_per_slot { rank * k * 4 } else { 0 };
+            ctx.matvec_gguf_f32_expert(
+                &stream,
+                ExpertF32Call {
+                    ty,
+                    w_stack: w_stack.range(0, w_bytes.len()).unwrap(),
+                    ids: one_id.range(0, 4).unwrap(),
+                    x: x_buf.range(x_off, k * 4).unwrap(),
+                    x_per_slot: false,
+                    y: ref_y.range(0, rows * 4).unwrap(),
+                    y_slot_stride: rows,
+                    k,
+                    rows,
+                    n_expert: n_slots,
+                    n_used: 1,
+                    glu_gate: with_gate.then(|| g_stack.range(0, g_bytes.len()).unwrap()),
+                },
+            )
+            .unwrap();
+            let want = read(&ref_y, &stream);
+            assert_eq!(
+                &raw[base..base + rows * 4],
+                &want[..],
+                "f32 routed scatter mismatch at rank={rank} slot={slot}"
+            );
+        }
+    }
+
+    assert!(matches!(
+        ctx.matvec_gguf_f32_expert_routed(
+            &stream,
+            ExpertF32Call {
+                ty,
+                w_stack: w_stack.range(0, w_bytes.len()).unwrap(),
+                ids: hit_slots_buf.range(0, top_k * 4).unwrap(),
+                x: x_shared.range(0, k * 4).unwrap(),
+                x_per_slot: false,
+                y: ctx
+                    .upload(&vec![0u8; top_k * stride * 4])
+                    .unwrap()
+                    .range(0, top_k * stride * 4)
+                    .unwrap(),
+                y_slot_stride: stride,
+                k,
+                rows,
+                n_expert: 4,
+                n_used: top_k,
+                glu_gate: None,
+            },
+            Some(hit_out_slots_buf.range(0, top_k * 4).unwrap()),
+            top_k,
+        ),
+        Err(EngError::BadRequest(_))
+    ));
+}
