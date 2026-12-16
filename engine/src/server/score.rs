@@ -18,7 +18,7 @@ use super::reqlog::{RequestLog, default_clock};
 use super::score_wire::{ScoreInput, parse_score, score_reply};
 use super::state::AppState;
 use super::tokenize::{blocking, entry_of};
-use super::validate::json_object;
+use super::validate::{json_object, optional_string};
 use super::wire::{FinishReason, Usage};
 use crate::EngError;
 use crate::family::executor::GenerationState;
@@ -54,6 +54,7 @@ async fn reply(state: &AppState, tenant: &TenantId, body: Body) -> Result<Respon
         top_n,
         include_prompt_logprobs,
     } = input;
+    let session = optional_string(&object, "x-session", "")?;
     let entry = entry_of(state, &object)?;
     if !entry.handle.supports_score() {
         return Err(bad(
@@ -116,18 +117,31 @@ async fn reply(state: &AppState, tenant: &TenantId, body: Body) -> Result<Respon
         "/v1/score",
     );
     log.set_id(&state.next_completion_id());
+    if let Some(ref session_id) = session {
+        log.set_session(session_id);
+    }
     log.set_engine(&entry.id);
     log.set_ring(state.recent_ring());
     log.set_active(state.active_board());
     log.set_kv_transform(entry.handle.kv_transform());
-    log.set_prefix_boundary();
+    let prefix_boundary = !include_prompt_logprobs && prompt_tokens > 1;
+    if prefix_boundary {
+        log.set_prefix_boundary();
+    }
     if state.nvml_telemetry().is_some() {
         log.set_serving_counters(
             state.serving_counters(),
             Some(entry.handle.slo_inspect().config),
         );
     }
-    let (job, mut handle, received) = Job::new_score(full, generation, request)?;
+    let (job, mut handle, received) = match Job::new_score(full, generation, request) {
+        Ok(parts) => parts,
+        Err(error) => {
+            let err = ServerError::from(error);
+            log.fail(&err, 0);
+            return Err(err);
+        }
+    };
     let job = job.with_tenant_scope(state.resolve_tenant_scope(tenant));
     if let Err(error) = entry.handle.try_submit(job) {
         let err = refusal(error);
@@ -182,8 +196,13 @@ async fn reply(state: &AppState, tenant: &TenantId, body: Body) -> Result<Respon
     }
     log.set_dormant(finished.dormant.map(|d| *d));
     log.set_session_park(finished.session_park.map(|s| *s));
+    log.set_job_state(handle.take_state());
     let usage = Usage::new(total_tokens, 0, reused_tokens);
-    let prefix = output.prefix.as_ref().or(finished.prefix.as_ref());
+    let prefix = if prefix_boundary {
+        output.prefix.as_ref().or(finished.prefix.as_ref())
+    } else {
+        None
+    };
     log.done(
         FinishReason::Stop,
         &usage,
@@ -595,8 +614,10 @@ mod tests {
 
         fn put_back(&mut self, kept: &crate::family::session::Kept) -> Result<(), EngError> {
             self.fed = kept.parts[0]
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
                 .collect();
             Ok(())
         }
@@ -650,6 +671,14 @@ mod tests {
         assert_eq!(s1, StatusCode::OK, "{b1}");
         let (s2, b2) = post(&app, &req).await;
         assert_eq!(s2, StatusCode::OK, "{b2}");
+        let req_prompt_lp = json!({
+            "model": "model-a",
+            "prompt": "abcde",
+            "continuation": "fg",
+            "include_prompt_logprobs": true
+        });
+        let (s3, b3) = post(&app, &req_prompt_lp).await;
+        assert_eq!(s3, StatusCode::OK, "{b3}");
 
         let raw = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
         let lines: Vec<Value> = raw
@@ -657,7 +686,7 @@ mod tests {
             .filter(|l| !l.trim().is_empty())
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines.len(), 3, "{lines:?}");
         assert_eq!(lines[0]["endpoint"], "/v1/score");
         assert_eq!(lines[0]["engine"], "e1");
         assert_eq!(lines[0]["outcome"], "ok");
@@ -677,9 +706,16 @@ mod tests {
         assert_eq!(lines[1]["prefix_hit"], "hit");
         assert_eq!(lines[1]["prefix_source"], "ram");
 
+        assert_eq!(lines[2]["endpoint"], "/v1/score");
+        assert_eq!(lines[2]["outcome"], "ok");
+        assert_eq!(lines[2]["reused_tokens"], 0);
+        assert!(lines[2].get("prefix_hit").is_none(), "{:?}", lines[2]);
+        assert!(lines[2].get("prefix_source").is_none(), "{:?}", lines[2]);
+
         let ring = state.recent_ring().rows_newest_first();
-        assert_eq!(ring.len(), 2, "{ring:?}");
-        assert_eq!(ring[0]["reused_tokens"], 4);
-        assert_eq!(ring[1]["reused_tokens"], 0);
+        assert_eq!(ring.len(), 3, "{ring:?}");
+        assert_eq!(ring[0]["reused_tokens"], 0);
+        assert_eq!(ring[1]["reused_tokens"], 4);
+        assert_eq!(ring[2]["reused_tokens"], 0);
     }
 }
