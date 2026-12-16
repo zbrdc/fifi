@@ -13,12 +13,12 @@
 use super::auth::TenantId;
 use super::chat::{read_body, refusal};
 use super::error::ServerError;
-use super::messages::bad;
+use super::messages::{bad, optional_string};
 use super::reqlog::{RequestLog, default_clock};
 use super::score_wire::{ScoreInput, parse_score, score_reply};
 use super::state::AppState;
 use super::tokenize::{blocking, entry_of};
-use super::validate::{json_object, optional_string};
+use super::validate::json_object;
 use super::wire::{FinishReason, Usage};
 use crate::EngError;
 use crate::family::executor::GenerationState;
