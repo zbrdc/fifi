@@ -4,8 +4,8 @@
  * mirrors the struct in native/resident/attn_decode_q8.rs (child module of native/resident.rs).
  *
  * The same contract as attn_decode.h, over the 8-bit KV planes that kv8_append writes: q is f32
- * [m][n_head][head_dim] (attn_prep's q; m <= 16), query heads grouped 8 per kv head
- * (n_head == 8 * n_kv_head), head_dim 128 or 256, proj NULL (no output gate) or the f32
+ * [m][n_head][head_dim] (attn_prep's q; m <= 16), query heads grouped 4 or 8 per kv head
+ * (or 16 at head_dim 128), head_dim 128 or 256, proj NULL (no output gate) or the f32
  * projection row [m][ld] whose head h gate is at column h * 2 * head_dim + head_dim. K and V are
  * the code and scale planes of the frozen KV8 format, one pair per side:
  *   k_codes, v_codes     int8 [n_kv_head][cells][head_dim]
@@ -18,8 +18,9 @@
  * W > 0: the last min(kv_len + t, W) positions. ring = 0: position p is cell p, and kv_len must
  * lie in [1, cells - (m - 1)]; ring = R > 0 (needs window > 0 and R >= window + m - 1, R <=
  * cells): position p is cell p % R. A kv_len outside its range makes the output NaN. part is f32
- * scratch of at least inference_cuda_attn_decode_q8_part_floats(m, n_kv_head, head_dim,
- * max_splits) floats (the layout of attn_decode), 16-byte aligned, no initialization needed.
+ * scratch of at least `m * n_head * max_splits * (2 + head_dim)` floats (or
+ * inference_cuda_attn_decode_q8_part_floats(m, n_kv_head, head_dim, max_splits) for 8:1),
+ * 16-byte aligned, no initialization needed.
  * out is f32 [m][n_head * head_dim]. max_splits (1..128) is the grid size; min_keys is a
  * MULTIPLE OF 64 (the tile of the KV8 kernel; attn_decode takes 32) and at most 2^20; scale
  * multiplies the scores. Enqueues two kernels on stream (NULL: the default stream): the partial

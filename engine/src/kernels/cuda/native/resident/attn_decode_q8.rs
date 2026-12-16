@@ -589,20 +589,26 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+fn paged_head_ints_ok(i: &AttnQ8Ints) -> bool {
+    i.m == 1
+        && (1..=64).contains(&i.n_kv_head)
+        && matches!(i.head_dim, 128 | 256)
+        && (i.n_head == 8 * i.n_kv_head
+            || i.n_head == 4 * i.n_kv_head
+            || (i.head_dim == 128 && i.n_head == 16 * i.n_kv_head))
+        && i.max_splits == 128
+        && i.window == 0
+        && i.ring == 0
+}
+
 fn paged_geometry(i: &AttnQ8Ints, visible: c_int, gate: bool) -> Result<(), DeviceFailure> {
-    if i.m != 1
-        || !(1..=64).contains(&i.n_kv_head)
-        || i.n_head != 8 * i.n_kv_head
-        || !matches!(i.head_dim, 128 | 256)
-        || i.max_splits != 128
+    if !paged_head_ints_ok(i)
         || !(64..=(1 << 20)).contains(&i.min_keys)
         || i.min_keys % 64 != 0
         || i.cells < 1
         || i64::from(i.cells) > i64::from(i.min_keys) * 128
         || visible < 1
         || visible > i.cells
-        || i.window != 0
-        || i.ring != 0
     {
         return Err(invalid_argument());
     }
@@ -742,16 +748,10 @@ pub(in crate::kernels::cuda) fn attn_q8_partial_range_launch(
     io: AttnQ8PartialRangeRaw<'_>,
 ) -> Result<(), DeviceFailure> {
     let i = &io.ints;
-    if i.m != 1
-        || !(1..=64).contains(&i.n_kv_head)
-        || i.n_head != 8 * i.n_kv_head
-        || !matches!(i.head_dim, 128 | 256)
-        || i.max_splits != 128
+    if !paged_head_ints_ok(i)
         || !(64..=(1 << 20)).contains(&i.min_keys)
         || i.min_keys % 64 != 0
         || i.cells < 1
-        || i.window != 0
-        || i.ring != 0
         || io.first_key < 0
         || io.key_count < 1
         || i64::from(io.first_key) + i64::from(io.key_count) > i64::from(i.cells)
@@ -811,13 +811,7 @@ pub(in crate::kernels::cuda) fn attn_q8_combine_groups_launch(
     io: AttnQ8CombineGroupsRaw<'_>,
 ) -> Result<(), DeviceFailure> {
     let i = &io.ints;
-    if i.m != 1
-        || !(1..=64).contains(&i.n_kv_head)
-        || i.n_head != 8 * i.n_kv_head
-        || !matches!(i.head_dim, 128 | 256)
-        || i.max_splits != 128
-        || i.window != 0
-        || i.ring != 0
+    if !paged_head_ints_ok(i)
         || !(1..=128).contains(&io.num_groups)
         || (io.proj.is_some() && i.ld < i.n_head * 2 * i.head_dim)
     {

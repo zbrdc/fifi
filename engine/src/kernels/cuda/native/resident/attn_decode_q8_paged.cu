@@ -20,6 +20,7 @@ using kv_decode::ld_cs_u16;
 using kv_decode::ld_cs_u2;
 using kv_decode::load_code;
 using kv_decode::reduce8;
+using kv_decode::reduce_gqa;
 using kv_decode::unpack4_f32_exact;
 using kv_decode::warp_max_a;
 using kv_decode::warp_sum_a;
@@ -70,11 +71,14 @@ __device__ inline int cache_cell(const Args &a, int first, int i) {
     return a.ring > 0 ? (first + i) % a.ring : first + i;
 }
 
-template <int D>
+template <int D, int G = kGroup>
 __global__ void __launch_bounds__(256)
 attn_q8_paged_part_k(Args a, int first_key, int key_count, int output_group, int num_splits) {
-    constexpr int G = kGroup, NCH = D / 128;  // chunks of 4 dims per lane: 2 (D 256) or 1 (D 128)
+    constexpr int NCH = D / 128;  // chunks of 4 dims per lane: 2 (D 256) or 1 (D 128)
+    constexpr int kHeadWaves = (G + 7) / 8;
     static_assert(D == 128 || D == 256, "head_dim 128 or 256");
+    static_assert(G == 4 || G == 8 || G == 16, "query heads per kv head must be 4, 8 or 16");
+    static_assert(!(D == 256 && G == 16), "head_dim 256 supports G in {4, 8}");
     __shared__ float s_sc[G][kTile + 1];      // scores of the tile, head-major, padded
     __shared__ __align__(16) float s_p[kTile][G];  // probabilities, key-major (float4 reads)
     __shared__ float s_corr[G];
@@ -113,7 +117,12 @@ attn_q8_paged_part_k(Args a, int first_key, int key_count, int output_group, int
     for (int g = 0; g < G; ++g) {
         acc[g] = 0.f;
     }
-    float m_run = -INFINITY, l_run = 0.f;  // head `warp`'s running max and sum, same in every lane
+    float m_run[kHeadWaves], l_run[kHeadWaves];  // running max/sum per head owned by this warp
+#pragma unroll
+    for (int hw = 0; hw < kHeadWaves; ++hw) {
+        m_run[hw] = -INFINITY;
+        l_run[hw] = 0.f;
+    }
 
     for (int base = k_begin; base < k_end; base += kTile) {
         const int nvalid = min(kTile, k_end - base);
@@ -155,7 +164,7 @@ attn_q8_paged_part_k(Args a, int first_key, int key_count, int output_group, int
                     kf[4 * c + 2] = sv * (float)(signed char)((word >> 16) & 0xff);
                     kf[4 * c + 3] = sv * (float)(signed char)((word >> 24) & 0xff);
                 }
-                float dots[8];
+                float dots[G];
 #pragma unroll
                 for (int g = 0; g < G; ++g) {
                     float p = qv[g][0].x * kf[0];
@@ -169,35 +178,40 @@ attn_q8_paged_part_k(Args a, int first_key, int key_count, int output_group, int
                     dots[g] = p;
                 }
                 int head;
-                const float sum = reduce8(dots, lane, head);
-                if ((lane & 3) == 0) {
+                const float sum = reduce_gqa<G>(dots, lane, head);
+                constexpr int kLaneStep = 32 / G;
+                if ((lane & (kLaneStep - 1)) == 0) {
                     s_sc[head][j] = sum;
                 }
             }
         }
         __syncthreads();
-        // Phase 2: softmax statistics of head `warp` over the whole 64-key tile, in two 32-lane
-        // passes with a fixed order: the exact max first, then the probabilities under it.
-        {
-            float m_new = m_run;
-            for (int half = 0; half < kTile / 32; ++half) {
-                const int j = half * 32 + lane;
-                const float sc = j < nvalid ? s_sc[warp][j] : -INFINITY;
-                m_new = fmaxf(m_new, warp_max_a(sc));
-            }
-            const float corr = expf(m_run - m_new);
-            float psum = 0.f;
-            for (int half = 0; half < kTile / 32; ++half) {
-                const int j = half * 32 + lane;
-                const float sc = j < nvalid ? s_sc[warp][j] : -INFINITY;
-                const float p = j < nvalid ? expf(sc - m_new) : 0.f;
-                psum += p;  // reduced below, in lane order within each half
-                s_p[j][warp] = p;
-            }
-            l_run = l_run * corr + warp_sum_a(psum);
-            m_run = m_new;
-            if (lane == 0) {
-                s_corr[warp] = corr;
+        // Phase 2: softmax statistics of head(s) owned by `warp` over the whole 64-key tile, in
+        // two 32-lane passes with a fixed order: the exact max first, then the probabilities.
+#pragma unroll
+        for (int hw = 0; hw < kHeadWaves; ++hw) {
+            const int head = warp + 8 * hw;
+            if (head < G) {
+                float m_new = m_run[hw];
+                for (int half = 0; half < kTile / 32; ++half) {
+                    const int j = half * 32 + lane;
+                    const float sc = j < nvalid ? s_sc[head][j] : -INFINITY;
+                    m_new = fmaxf(m_new, warp_max_a(sc));
+                }
+                const float corr = expf(m_run[hw] - m_new);
+                float psum = 0.f;
+                for (int half = 0; half < kTile / 32; ++half) {
+                    const int j = half * 32 + lane;
+                    const float sc = j < nvalid ? s_sc[head][j] : -INFINITY;
+                    const float p = j < nvalid ? expf(sc - m_new) : 0.f;
+                    psum += p;  // reduced below, in lane order within each half
+                    s_p[j][head] = p;
+                }
+                l_run[hw] = l_run[hw] * corr + warp_sum_a(psum);
+                m_run[hw] = m_new;
+                if (lane == 0) {
+                    s_corr[head] = corr;
+                }
             }
         }
         __syncthreads();
@@ -212,11 +226,21 @@ attn_q8_paged_part_k(Args a, int first_key, int key_count, int output_group, int
             for (int j = 0; j < kTile; ++j) {
                 const float v = h2f(vs[j]) * (float)vc[j];
                 const float4 pa = *reinterpret_cast<const float4 *>(&s_p[j][0]);
-                const float4 pb = *reinterpret_cast<const float4 *>(&s_p[j][4]);
                 acc[0] = fmaf(pa.x, v, acc[0]); acc[1] = fmaf(pa.y, v, acc[1]);
                 acc[2] = fmaf(pa.z, v, acc[2]); acc[3] = fmaf(pa.w, v, acc[3]);
-                acc[4] = fmaf(pb.x, v, acc[4]); acc[5] = fmaf(pb.y, v, acc[5]);
-                acc[6] = fmaf(pb.z, v, acc[6]); acc[7] = fmaf(pb.w, v, acc[7]);
+                if constexpr (G >= 8) {
+                    const float4 pb = *reinterpret_cast<const float4 *>(&s_p[j][4]);
+                    acc[4] = fmaf(pb.x, v, acc[4]); acc[5] = fmaf(pb.y, v, acc[5]);
+                    acc[6] = fmaf(pb.z, v, acc[6]); acc[7] = fmaf(pb.w, v, acc[7]);
+                }
+                if constexpr (G == 16) {
+                    const float4 pc = *reinterpret_cast<const float4 *>(&s_p[j][8]);
+                    const float4 pd = *reinterpret_cast<const float4 *>(&s_p[j][12]);
+                    acc[8] = fmaf(pc.x, v, acc[8]); acc[9] = fmaf(pc.y, v, acc[9]);
+                    acc[10] = fmaf(pc.z, v, acc[10]); acc[11] = fmaf(pc.w, v, acc[11]);
+                    acc[12] = fmaf(pd.x, v, acc[12]); acc[13] = fmaf(pd.y, v, acc[13]);
+                    acc[14] = fmaf(pd.z, v, acc[14]); acc[15] = fmaf(pd.w, v, acc[15]);
+                }
             }
         }
     }
@@ -226,8 +250,14 @@ attn_q8_paged_part_k(Args a, int first_key, int key_count, int output_group, int
     float *ml = a.part + cell * G * 2;
     float *ac = a.part + n_cells * G * 2 + cell * G * D;
     if (lane == 0) {
-        ml[warp * 2] = m_run;
-        ml[warp * 2 + 1] = l_run;
+#pragma unroll
+        for (int hw = 0; hw < kHeadWaves; ++hw) {
+            const int head = warp + 8 * hw;
+            if (head < G) {
+                ml[head * 2] = m_run[hw];
+                ml[head * 2 + 1] = l_run[hw];
+            }
+        }
     }
     if (own) {
 #pragma unroll
@@ -237,9 +267,9 @@ attn_q8_paged_part_k(Args a, int first_key, int key_count, int output_group, int
     }
 }
 
-template <int D>
+template <int D, int G = kGroup>
 __global__ void __launch_bounds__(D) attn_q8_paged_combine_k(Args a, int visible_keys) {
-    constexpr int G = kGroup;
+    static_assert(G == 4 || G == 8 || G == 16, "query heads per kv head must be 4, 8 or 16");
     __shared__ float s_w[kMaxSplits], s_l[kMaxSplits], s_red[D / 32];
     const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
     const int kvh = h / G, g = h % G;
@@ -294,9 +324,9 @@ __global__ void __launch_bounds__(D) attn_q8_paged_combine_k(Args a, int visible
     *o = (A / L) * sig;
 }
 
-template <int D>
+template <int D, int G = kGroup>
 __global__ void __launch_bounds__(D) attn_q8_paged_combine_groups_k(Args a, int n_active) {
-    constexpr int G = kGroup;
+    static_assert(G == 4 || G == 8 || G == 16, "query heads per kv head must be 4, 8 or 16");
     __shared__ float s_w[kMaxSplits], s_l[kMaxSplits], s_red[D / 32];
     const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
     const int kvh = h / G, g = h % G;
@@ -368,9 +398,21 @@ Args arguments(const inference_cuda_attn_decode_q8_args *in) {
                         in->scale};
 }
 
+int paged_gqa_group(const inference_cuda_attn_decode_q8_args *a) {
+    if (a == NULL || a->m != 1 || a->n_kv_head < 1 || a->n_kv_head > 64 ||
+        (a->head_dim != 128 && a->head_dim != 256) || a->n_head <= 0 ||
+        (a->n_head % a->n_kv_head) != 0) {
+        return 0;
+    }
+    const int g = a->n_head / a->n_kv_head;
+    if (g == 4 || g == 8 || (a->head_dim == 128 && g == 16)) {
+        return g;
+    }
+    return 0;
+}
+
 bool paged_geometry(const inference_cuda_attn_decode_q8_args *a, int visible_keys) {
-    return a != NULL && a->m == 1 && a->n_kv_head >= 1 && a->n_kv_head <= 64 &&
-           a->n_head == kGroup * a->n_kv_head && (a->head_dim == 128 || a->head_dim == 256) &&
+    return paged_gqa_group(a) != 0 &&
            a->max_splits == kMaxSplits && a->min_keys >= kTile && a->min_keys <= (1 << 20) &&
            a->min_keys % kTile == 0 && a->cells >= 1 &&
            (long long)a->cells <= (long long)a->min_keys * kMaxSplits &&
@@ -397,8 +439,7 @@ bool valid_combine(const inference_cuda_attn_decode_q8_args *a, int visible_keys
 
 bool valid_partial_range(const inference_cuda_attn_decode_q8_args *a, int first_key, int key_count,
                          int group_offset, int num_splits, int &out_active) {
-    if (a == NULL || a->m != 1 || a->n_kv_head < 1 || a->n_kv_head > 64 ||
-        a->n_head != kGroup * a->n_kv_head || (a->head_dim != 128 && a->head_dim != 256) ||
+    if (paged_gqa_group(a) == 0 ||
         a->max_splits != kMaxSplits || a->min_keys < kTile || a->min_keys > (1 << 20) ||
         (a->min_keys % kTile) != 0 || a->cells < 1 || a->window != 0 || a->ring != 0 ||
         first_key < 0 || key_count < 1 || (long long)first_key + key_count > a->cells ||
@@ -417,8 +458,7 @@ bool valid_partial_range(const inference_cuda_attn_decode_q8_args *a, int first_
 }
 
 bool valid_combine_groups(const inference_cuda_attn_decode_q8_args *a, int num_groups) {
-    return a != NULL && a->m == 1 && a->n_kv_head >= 1 && a->n_kv_head <= 64 &&
-           a->n_head == kGroup * a->n_kv_head && (a->head_dim == 128 || a->head_dim == 256) &&
+    return paged_gqa_group(a) != 0 &&
            a->max_splits == kMaxSplits && a->window == 0 && a->ring == 0 &&
            num_groups >= 1 && num_groups <= kMaxSplits &&
            a->part != NULL && aligned_to(a->part, 16) &&
@@ -837,11 +877,28 @@ bool paged_peak_enabled() {
     return enabled;
 }
 
+template <int D>
+static void dispatch_paged_partial_dim(const Args &a, int g, int first_key, int key_count,
+                                       int group_offset, int num_splits, dim3 grid,
+                                       cudaStream_t s) {
+    if (g == 4) {
+        attn_q8_paged_part_k<D, 4><<<grid, 256, 0, s>>>(
+            a, first_key, key_count, group_offset, num_splits);
+    } else if (g == 8) {
+        attn_q8_paged_part_k<D, 8><<<grid, 256, 0, s>>>(
+            a, first_key, key_count, group_offset, num_splits);
+    } else if constexpr (D == 128) {
+        attn_q8_paged_part_k<128, 16><<<grid, 256, 0, s>>>(
+            a, first_key, key_count, group_offset, num_splits);
+    }
+}
+
 static void launch_paged_partial_grid(const Args &a, int head_dim, int first_key, int key_count,
                                       int group_offset, int num_splits, int n_active,
                                       cudaStream_t s) {
+    const int g = a.n_head / a.n_kv_head;
     const dim3 grid((unsigned)n_active, (unsigned)a.n_kv_head, 1u);
-    if (paged_peak_enabled() &&
+    if (g == 8 && paged_peak_enabled() &&
         (head_dim == 128 || (aligned_to(a.k_codes, 8) && aligned_to(a.v_codes, 8)))) {
         if (head_dim == 128) {
             static const bool carved_128 = [] {
@@ -869,11 +926,46 @@ static void launch_paged_partial_grid(const Args &a, int head_dim, int first_key
                 a, first_key, key_count, group_offset, num_splits);
         }
     } else if (head_dim == 128) {
-        attn_q8_paged_part_k<128><<<grid, 256, 0, s>>>(
-            a, first_key, key_count, group_offset, num_splits);
+        dispatch_paged_partial_dim<128>(
+            a, g, first_key, key_count, group_offset, num_splits, grid, s);
     } else {
-        attn_q8_paged_part_k<256><<<grid, 256, 0, s>>>(
-            a, first_key, key_count, group_offset, num_splits);
+        dispatch_paged_partial_dim<256>(
+            a, g, first_key, key_count, group_offset, num_splits, grid, s);
+    }
+}
+
+template <int D>
+static void dispatch_paged_combine_dim(const Args &a, int g, bool by_groups, int arg,
+                                       cudaStream_t s) {
+    const dim3 grid((unsigned)a.n_head, 1u);
+    if (g == 4) {
+        if (by_groups) {
+            attn_q8_paged_combine_groups_k<D, 4><<<grid, D, 0, s>>>(a, arg);
+        } else {
+            attn_q8_paged_combine_k<D, 4><<<grid, D, 0, s>>>(a, arg);
+        }
+    } else if (g == 8) {
+        if (by_groups) {
+            attn_q8_paged_combine_groups_k<D, 8><<<grid, D, 0, s>>>(a, arg);
+        } else {
+            attn_q8_paged_combine_k<D, 8><<<grid, D, 0, s>>>(a, arg);
+        }
+    } else if constexpr (D == 128) {
+        if (by_groups) {
+            attn_q8_paged_combine_groups_k<128, 16><<<grid, 128, 0, s>>>(a, arg);
+        } else {
+            attn_q8_paged_combine_k<128, 16><<<grid, 128, 0, s>>>(a, arg);
+        }
+    }
+}
+
+static void launch_paged_combine(const Args &a, int head_dim, bool by_groups, int arg,
+                                 cudaStream_t s) {
+    const int g = a.n_head / a.n_kv_head;
+    if (head_dim == 128) {
+        dispatch_paged_combine_dim<128>(a, g, by_groups, arg, s);
+    } else {
+        dispatch_paged_combine_dim<256>(a, g, by_groups, arg, s);
     }
 }
 
@@ -932,11 +1024,7 @@ extern "C" int inference_cuda_attn_decode_q8_combine_launch(
         }
         const Args a = arguments(in);
         const cudaStream_t s = (cudaStream_t)stream;
-        if (in->head_dim == 128) {
-            attn_q8_paged_combine_k<128><<<dim3(a.n_head, 1), 128, 0, s>>>(a, visible_keys);
-        } else {
-            attn_q8_paged_combine_k<256><<<dim3(a.n_head, 1), 256, 0, s>>>(a, visible_keys);
-        }
+        launch_paged_combine(a, in->head_dim, false, visible_keys, s);
         Failure failure;
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);
@@ -956,11 +1044,7 @@ extern "C" int inference_cuda_attn_decode_q8_combine_groups_launch(
         }
         const Args a = arguments(in);
         const cudaStream_t s = (cudaStream_t)stream;
-        if (in->head_dim == 128) {
-            attn_q8_paged_combine_groups_k<128><<<dim3(a.n_head, 1), 128, 0, s>>>(a, num_groups);
-        } else {
-            attn_q8_paged_combine_groups_k<256><<<dim3(a.n_head, 1), 256, 0, s>>>(a, num_groups);
-        }
+        launch_paged_combine(a, in->head_dim, true, num_groups, s);
         Failure failure;
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);

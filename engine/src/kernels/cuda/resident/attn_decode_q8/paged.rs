@@ -1,7 +1,7 @@
 //! Operation-scoped page composition; one scratch owner, one stream and one immutable query.
 use super::{
     AttnQ8CombineCall, AttnQ8CombineGroupsCall, AttnQ8PartialCall, AttnQ8PartialRangeCall,
-    AttnQ8Shape, PAGED_SPLITS, attn_q8_part_bytes, paged_ints, product, rule,
+    AttnQ8Shape, PAGED_SPLITS, attn_q8_part_bytes_for, paged_ints, product, rule,
 };
 use crate::EngError;
 use crate::kernels::cuda::context::{
@@ -108,7 +108,7 @@ impl PagedQ8Scratch {
         page_cells: usize,
     ) -> Result<usize, EngError> {
         paged_ints(shape, page_cells, shape.cells, false)?;
-        attn_q8_part_bytes(1, shape.n_kv_head, shape.head_dim, PAGED_SPLITS)
+        attn_q8_part_bytes_for(1, shape.n_head, shape.head_dim, PAGED_SPLITS)
     }
 
     /// Byte-range fit cannot establish a host store's physical strides or logical capacity.
@@ -367,5 +367,132 @@ impl PagedQ8Pass<'_> {
                 out,
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paged_gqa_allocation_bytes_scales_with_head_group() {
+        let g4_d256 = AttnQ8Shape {
+            m: 1,
+            n_head: 8,
+            n_kv_head: 2,
+            head_dim: 256,
+            cells: 256,
+            ld: 0,
+        };
+        assert_eq!(
+            PagedQ8Scratch::allocation_bytes(&g4_d256, 256).unwrap(),
+            8 * PAGED_SPLITS * (256 + 2) * 4
+        );
+
+        let g8_d128 = AttnQ8Shape {
+            m: 1,
+            n_head: 16,
+            n_kv_head: 2,
+            head_dim: 128,
+            cells: 256,
+            ld: 0,
+        };
+        assert_eq!(
+            PagedQ8Scratch::allocation_bytes(&g8_d128, 256).unwrap(),
+            16 * PAGED_SPLITS * (128 + 2) * 4
+        );
+
+        // MiniCPM5 geometry (G = 16, D = 128): must scale by n_head = 16 * kv, not 8 * kv.
+        let g16_d128 = AttnQ8Shape {
+            m: 1,
+            n_head: 32,
+            n_kv_head: 2,
+            head_dim: 128,
+            cells: 256,
+            ld: 0,
+        };
+        let bytes_g16 = PagedQ8Scratch::allocation_bytes(&g16_d128, 256).unwrap();
+        assert_eq!(bytes_g16, 32 * PAGED_SPLITS * (128 + 2) * 4);
+        assert_eq!(
+            bytes_g16,
+            2 * PagedQ8Scratch::allocation_bytes(&g8_d128, 256).unwrap()
+        );
+        let g4_d128 = AttnQ8Shape {
+            head_dim: 128,
+            ..g4_d256
+        };
+        assert_eq!(
+            PagedQ8Scratch::allocation_bytes(&g4_d128, 256).unwrap(),
+            8 * PAGED_SPLITS * (128 + 2) * 4
+        );
+        let g8_d256 = AttnQ8Shape {
+            n_head: 16,
+            n_kv_head: 2,
+            head_dim: 256,
+            cells: 256,
+            m: 1,
+            ld: 0,
+        };
+        assert_eq!(
+            PagedQ8Scratch::allocation_bytes(&g8_d256, 256).unwrap(),
+            16 * PAGED_SPLITS * (256 + 2) * 4
+        );
+
+        for bad in [
+            AttnQ8Shape {
+                head_dim: 256,
+                ..g16_d128
+            },
+            AttnQ8Shape {
+                n_head: 12,
+                n_kv_head: 2,
+                head_dim: 128,
+                cells: 256,
+                m: 1,
+                ld: 0,
+            },
+            AttnQ8Shape {
+                n_head: 13,
+                n_kv_head: 2,
+                head_dim: 128,
+                cells: 256,
+                m: 1,
+                ld: 0,
+            },
+            AttnQ8Shape {
+                n_head: 0,
+                n_kv_head: 2,
+                head_dim: 128,
+                cells: 256,
+                m: 1,
+                ld: 0,
+            },
+            AttnQ8Shape {
+                n_head: 8,
+                n_kv_head: 0,
+                head_dim: 128,
+                cells: 256,
+                m: 1,
+                ld: 0,
+            },
+            AttnQ8Shape {
+                n_head: 520,
+                n_kv_head: 65,
+                head_dim: 128,
+                cells: 256,
+                m: 1,
+                ld: 0,
+            },
+            AttnQ8Shape {
+                head_dim: 64,
+                ..g4_d256
+            },
+            AttnQ8Shape { m: 2, ..g4_d256 },
+        ] {
+            assert!(
+                PagedQ8Scratch::allocation_bytes(&bad, 256).is_err(),
+                "expected invalid paged geometry rejection for {bad:?}"
+            );
+        }
     }
 }

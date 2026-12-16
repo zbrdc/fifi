@@ -1,4 +1,5 @@
 //! Normal-API page partial/combine against independent dense input and f64 closed form.
+use super::paged::{PagedQ8Input, PagedQ8Page, PagedQ8Range};
 use super::{
     AttnDecodeQ8Call, AttnQ8CombineCall, AttnQ8PartialCall, AttnQ8Shape, AttnSpan, AttnSplit,
     attn_q8_part_bytes,
@@ -352,7 +353,7 @@ fn paged_fixture_committed_rows_match_independent_dense() {
 }
 
 // Identical split boundaries isolate the paged TU from resident split-plan differences.
-fn identity_rows(d: usize, cells: usize, first: usize) -> Rows {
+fn identity_rows_for(kv: usize, d: usize, cells: usize, first: usize) -> Rows {
     let mut rows = Rows {
         cells,
         k: Vec::new(),
@@ -360,7 +361,7 @@ fn identity_rows(d: usize, cells: usize, first: usize) -> Rows {
         ks: Vec::new(),
         vs: Vec::new(),
     };
-    for head in 0..KV {
+    for head in 0..kv {
         for local in 0..cells {
             let token = first + local;
             for dim in 0..d {
@@ -378,6 +379,10 @@ fn identity_rows(d: usize, cells: usize, first: usize) -> Rows {
         }
     }
     rows
+}
+
+fn identity_rows(d: usize, cells: usize, first: usize) -> Rows {
+    identity_rows_for(KV, d, cells, first)
 }
 
 fn identity_case(d: usize, keys: usize, gated: bool) -> Result<(), EngError> {
@@ -525,6 +530,311 @@ fn identity_pages_are_bit_exact_for_d128_and_d256() {
         for keys in [1023, 1024, 16383, 16384] {
             for gated in [false, true] {
                 identity_case(d, keys, gated).expect("paged/resident identity boundaries");
+            }
+        }
+    }
+}
+
+fn f16_bits_to_f64(bits: u16) -> f64 {
+    let sign = if (bits & 0x8000) != 0 { -1.0 } else { 1.0 };
+    let exp = ((bits >> 10) & 0x1f) as i32;
+    let frac = (bits & 0x03ff) as u32;
+    match exp {
+        0 => sign * f64::from(frac) * 2.0_f64.powi(-24),
+        31 => {
+            if frac == 0 {
+                sign * f64::INFINITY
+            } else {
+                f64::NAN
+            }
+        }
+        _ => sign * (1.0 + f64::from(frac) / 1024.0) * 2.0_f64.powi(exp - 15),
+    }
+}
+
+fn paged_q8_f64_reference(
+    shape: &AttnQ8Shape,
+    scale: f32,
+    query: &[f32],
+    gate: Option<&[f32]>,
+    rows: &Rows,
+    visible_keys: usize,
+) -> Vec<f64> {
+    let (heads, kv, d) = (shape.n_head, shape.n_kv_head, shape.head_dim);
+    let g = heads / kv;
+    let quant_groups = d / 32;
+    let mut out = vec![0.0_f64; heads * d];
+    for head in 0..heads {
+        let kvh = head / g;
+        let mut scores = vec![0.0_f64; visible_keys];
+        let mut m = f64::NEG_INFINITY;
+        for (token, score_slot) in scores.iter_mut().enumerate().take(visible_keys) {
+            let cell = kvh * rows.cells + token;
+            let mut dot = 0.0_f64;
+            for dim in 0..d {
+                let qv = f64::from(query[head * d + dim]) * f64::from(scale);
+                let ks = f16_bits_to_f64(rows.ks[cell * quant_groups + (dim / 32)]);
+                let kv_val = f64::from(rows.k[cell * d + dim]) * ks;
+                dot += qv * kv_val;
+            }
+            *score_slot = dot;
+            m = m.max(dot);
+        }
+        let mut weights = Vec::with_capacity(visible_keys);
+        let mut denom = 0.0_f64;
+        for &sc in &scores {
+            let w = (sc - m).exp();
+            denom += w;
+            weights.push(w);
+        }
+        for dim in 0..d {
+            let mut acc = 0.0_f64;
+            for (token, &w) in weights.iter().enumerate() {
+                let cell = kvh * rows.cells + token;
+                let vs = f16_bits_to_f64(rows.vs[cell * quant_groups + (dim / 32)]);
+                acc += w * f64::from(rows.v[cell * d + dim]) * vs;
+            }
+            let sig = match gate {
+                Some(gbuf) => 1.0 / (1.0 + (-f64::from(gbuf[head * 2 * d + d + dim])).exp()),
+                None => 1.0,
+            };
+            out[head * d + dim] = (acc / denom) * sig;
+        }
+    }
+    out
+}
+
+fn check_f64_reference(
+    actual_bytes: &[u8],
+    expected: &[f64],
+    heads: usize,
+    d: usize,
+    label: &str,
+) -> Result<(), EngError> {
+    if actual_bytes.len() != expected.len() * 4 {
+        return Err(fixture_error("output length"));
+    }
+    let actual: Vec<f32> = actual_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    if !actual.iter().all(|v| v.is_finite()) || !actual.iter().any(|&v| v != 0.0) {
+        return Err(fixture_error("non-finite or zero output"));
+    }
+    for head in 0..heads {
+        let start = head * d;
+        let reference = &expected[start..start + d];
+        let bound = E3 * reference.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
+        for dim in 0..d {
+            let got = f64::from(actual[start + dim]);
+            let error = (got - reference[dim]).abs();
+            if error > ABS || error > bound {
+                return Err(fixture_error(&format!(
+                    "{label} head{head} dim{dim}: got={got} ref={} err={error} bound={bound}",
+                    reference[dim]
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_gqa_paged_case(
+    d: usize,
+    kv: usize,
+    g: usize,
+    keys: usize,
+    gated: bool,
+) -> Result<(), EngError> {
+    let ctx = CudaContext::new()?;
+    let stream = ctx.stream()?;
+    let heads = kv * g;
+    let page_cells = C;
+    let shape = AttnQ8Shape {
+        m: 1,
+        n_head: heads,
+        n_kv_head: kv,
+        head_dim: d,
+        cells: keys.max(page_cells),
+        ld: heads * 2 * d,
+    };
+    let query: Vec<f32> = (0..heads * d)
+        .map(|i| (i % 19) as f32 / 64.0 - 0.125)
+        .collect();
+    let q = upload_f32(&ctx, &query)?;
+    let mut gate = vec![f32::NAN; heads * 2 * d];
+    for head in 0..heads {
+        for dim in 0..d {
+            gate[head * 2 * d + d + dim] = ((head + dim) % 13) as f32 / 8.0 - 0.75;
+        }
+    }
+    let projection = upload_f32(&ctx, &gate)?;
+    let proj = if gated {
+        Some(projection.range(0, projection.bytes())?)
+    } else {
+        None
+    };
+    let dense_rows = identity_rows_for(kv, d, keys, 0);
+    let expected = paged_q8_f64_reference(
+        &shape,
+        0.25,
+        &query,
+        if gated { Some(&gate) } else { None },
+        &dense_rows,
+        keys,
+    );
+
+    let mut push_scratch = ctx.paged_q8_scratch(shape, page_cells)?;
+    let page_out = ctx.upload(&vec![0xffu8; heads * d * 4])?;
+    let mut pass = push_scratch.begin(
+        &ctx,
+        &stream,
+        PagedQ8Input {
+            visible_keys: keys,
+            scale: 0.25,
+            q: q.range(0, q.bytes())?,
+        },
+    )?;
+    let groups = keys.div_ceil(page_cells);
+    let mut owned_pages = Vec::with_capacity(groups);
+    for group in 0..groups {
+        let mut rows = identity_rows_for(kv, d, page_cells, group * page_cells);
+        let visible = (keys - group * page_cells).min(page_cells);
+        for head in 0..kv {
+            for local in visible..page_cells {
+                let s0 = (head * page_cells + local) * (d / 32);
+                for quant in 0..d / 32 {
+                    rows.ks[s0 + quant] = POISON;
+                    rows.vs[s0 + quant] = POISON;
+                }
+            }
+        }
+        let gpu_page = GpuRows::upload(&ctx, &rows)?;
+        pass.push(PagedQ8Page {
+            group,
+            k_codes: gpu_page.k.range(0, gpu_page.k.bytes())?,
+            k_scales: gpu_page.ks.range(0, gpu_page.ks.bytes())?,
+            v_codes: gpu_page.v.range(0, gpu_page.v.bytes())?,
+            v_scales: gpu_page.vs.range(0, gpu_page.vs.bytes())?,
+        })?;
+        owned_pages.push(gpu_page);
+    }
+    pass.finish(proj, page_out.range(0, page_out.bytes())?)?;
+    stream.synchronize()?;
+    let mut page_bytes = vec![0u8; page_out.bytes()];
+    ctx.download(&page_out, &mut page_bytes)?;
+    check_f64_reference(
+        &page_bytes,
+        &expected,
+        heads,
+        d,
+        &format!("paged-push G={g} KV={kv} D={d} keys={keys} gated={gated}"),
+    )?;
+
+    // Also exercise multi-split push_range + finish_ranges on a fresh poisoned scratch.
+    let mut range_scratch = ctx.paged_q8_scratch(shape, page_cells)?;
+    let gpu_full = GpuRows::upload(&ctx, &dense_rows)?;
+    let range_out = ctx.upload(&vec![0xffu8; heads * d * 4])?;
+    let split_at = keys / 2;
+    let mut range_pass = range_scratch.begin(
+        &ctx,
+        &stream,
+        PagedQ8Input {
+            visible_keys: keys,
+            scale: 0.25,
+            q: q.range(0, q.bytes())?,
+        },
+    )?;
+    let s1 = range_pass.push_range(PagedQ8Range {
+        cells: dense_rows.cells,
+        first_key: 0,
+        key_count: split_at,
+        num_splits: 2,
+        min_keys: 64,
+        k_codes: gpu_full.k.range(0, gpu_full.k.bytes())?,
+        k_scales: gpu_full.ks.range(0, gpu_full.ks.bytes())?,
+        v_codes: gpu_full.v.range(0, gpu_full.v.bytes())?,
+        v_scales: gpu_full.vs.range(0, gpu_full.vs.bytes())?,
+    })?;
+    let s2 = range_pass.push_range(PagedQ8Range {
+        cells: dense_rows.cells,
+        first_key: split_at,
+        key_count: keys - split_at,
+        num_splits: 3,
+        min_keys: 64,
+        k_codes: gpu_full.k.range(0, gpu_full.k.bytes())?,
+        k_scales: gpu_full.ks.range(0, gpu_full.ks.bytes())?,
+        v_codes: gpu_full.v.range(0, gpu_full.v.bytes())?,
+        v_scales: gpu_full.vs.range(0, gpu_full.vs.bytes())?,
+    })?;
+    if s1 == 0 || s2 == 0 {
+        return Err(fixture_error("range split produced zero active splits"));
+    }
+    range_pass.finish_ranges(proj, range_out.range(0, range_out.bytes())?)?;
+    stream.synchronize()?;
+    let mut range_bytes = vec![0u8; range_out.bytes()];
+    ctx.download(&range_out, &mut range_bytes)?;
+    check_f64_reference(
+        &range_bytes,
+        &expected,
+        heads,
+        d,
+        &format!("paged-range G={g} KV={kv} D={d} keys={keys} gated={gated}"),
+    )?;
+    eprintln!(
+        "PAGED_CROSS_FAMILY G={g} KV={kv} D={d} keys={keys} gated={gated} push_vs_f64=PASS range_vs_f64=PASS"
+    );
+    Ok(())
+}
+
+#[test]
+fn paged_cross_family_gqa_geometries_match_f64_reference() {
+    if !device_present("paged_cross_family_gqa_geometries_match_f64_reference") {
+        return;
+    }
+    // Negative controls: unsupported (G=16, D=256) and G=6 must fail closed as BadRequest
+    // before touching CUDA and keep the backend usable for subsequent geometries.
+    let ctx = CudaContext::new().expect("cuda context");
+    for bad in [
+        AttnQ8Shape {
+            m: 1,
+            n_head: 32,
+            n_kv_head: 2,
+            head_dim: 256,
+            cells: 256,
+            ld: 0,
+        },
+        AttnQ8Shape {
+            m: 1,
+            n_head: 12,
+            n_kv_head: 2,
+            head_dim: 128,
+            cells: 256,
+            ld: 0,
+        },
+    ] {
+        assert!(
+            matches!(ctx.paged_q8_scratch(bad, C), Err(EngError::BadRequest(_))),
+            "expected BadRequest for unsupported paged GQA shape {bad:?}"
+        );
+    }
+    drop(ctx);
+
+    // Covers all 5 specializations: (4, 256) SenseNova/Qwen3.5, (8, 256) Qwen3.6,
+    // (4, 128), (8, 128) Flint, and (16, 128) MiniCPM5.
+    for (g, kv, d) in [
+        (4, 2, 256),
+        (8, 2, 256),
+        (4, 2, 128),
+        (8, 2, 128),
+        (16, 2, 128),
+    ] {
+        for keys in [320, 1025] {
+            for gated in [false, true] {
+                verify_gqa_paged_case(d, kv, g, keys, gated)
+                    .expect("cross-family paged GQA geometry parity");
             }
         }
     }

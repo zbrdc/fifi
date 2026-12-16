@@ -49,9 +49,9 @@ const TILE_KEYS: usize = 64;
 pub(crate) const MAX_MIN_KEYS: usize = 1 << 20;
 const SCALE_LIMIT: f32 = 1e30;
 
-/// Geometry of one call: `m` tokens, `n_head` query heads over `n_kv_head` kv heads (exactly 8
-/// per kv head), `head_dim` 128 or 256, `cells` plane cells per kv head (the KV capacity) and
-/// the row length `ld` of the projection (0 or unused without `proj`).
+/// Geometry of one call: `m` tokens, `n_head` query heads over `n_kv_head` kv heads (4 or 8
+/// per kv head, or 16 at `head_dim` 128), `head_dim` 128 or 256, `cells` plane cells per kv head
+/// (the KV capacity) and the row length `ld` of the projection (0 or unused without `proj`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AttnQ8Shape {
     pub(crate) m: usize,
@@ -70,8 +70,8 @@ pub(crate) struct AttnQ8Shape {
 /// - `k_codes`, `v_codes`: int8 `[n_kv_head][cells][head_dim]`, 4-byte aligned.
 /// - `k_scales`, `v_scales`: fp16 `[n_kv_head][cells][head_dim / 32]`, 4-byte aligned.
 /// - `kv_len`: one device `i32`, 4-byte aligned.
-/// - `part`: f32 scratch of [`attn_q8_part_bytes`] bytes, 16-byte aligned, needs no
-///   initialization.
+/// - `part`: f32 scratch of [`attn_q8_part_bytes_for`] (or [`attn_q8_part_bytes`] for 8:1) bytes,
+///   16-byte aligned, needs no initialization.
 /// - `out`: f32 `[m][n_head * head_dim]`.
 /// - `scale`: multiplies the scores, finite and in `(0, 1e30)`; `1/16` for head 256.
 pub(crate) struct AttnDecodeQ8Call<'b> {
@@ -113,7 +113,8 @@ pub(crate) fn attn_q8_part_bytes(
 }
 
 /// Bytes of the `part` scratch for any supported GQA geometry (`n_head` query heads = `G * n_kv_head`,
-/// `G` in `{4, 8}`): `m * n_head * max_splits * (2 + head_dim) * 4`.
+/// `G` in `{4, 8}` at `head_dim = 256`, or `{4, 8, 16}` at `head_dim = 128`):
+/// `m * n_head * max_splits * (2 + head_dim) * 4`.
 pub(crate) fn attn_q8_part_bytes_for(
     m: usize,
     n_head: usize,
@@ -156,16 +157,27 @@ fn convert_ints(call: &AttnDecodeQ8Call<'_>) -> Result<AttnQ8Ints, EngError> {
     })
 }
 
+fn supported_gqa_group(n_head: usize, n_kv_head: usize, head_dim: usize) -> bool {
+    n_head == GROUP * n_kv_head
+        || n_head == 4 * n_kv_head
+        || (head_dim == 128 && n_head == 16 * n_kv_head)
+}
+
+fn paged_shape_ok(shape: &AttnQ8Shape) -> bool {
+    shape.m == 1
+        && (1..=MAX_KV_HEADS).contains(&shape.n_kv_head)
+        && matches!(shape.head_dim, 128 | 256)
+        && supported_gqa_group(shape.n_head, shape.n_kv_head, shape.head_dim)
+}
+
 fn check_geometry(call: &AttnDecodeQ8Call<'_>) -> Result<(), EngError> {
     let shape = &call.shape;
     if !(1..=MAX_TOKENS).contains(&shape.m) {
         return Err(rule("tokens", &format!("m is {}, not 1 to 16", shape.m)));
     }
     let kv_heads = (1..=MAX_KV_HEADS).contains(&shape.n_kv_head);
-    let group_ok = shape.n_head == GROUP * shape.n_kv_head
-        || shape.n_head == 4 * shape.n_kv_head
-        || (shape.head_dim == 128 && shape.n_head == 16 * shape.n_kv_head);
-    if !kv_heads || !group_ok {
+    let group_ok = kv_heads && supported_gqa_group(shape.n_head, shape.n_kv_head, shape.head_dim);
+    if !group_ok {
         return Err(rule(
             "heads",
             &format!(
@@ -545,12 +557,11 @@ fn paged_ints(
     visible: usize,
     has_proj: bool,
 ) -> Result<AttnQ8Ints, EngError> {
-    if shape.m != 1
-        || !(1..=MAX_KV_HEADS).contains(&shape.n_kv_head)
-        || shape.n_head != GROUP * shape.n_kv_head
-        || !matches!(shape.head_dim, 128 | 256)
-    {
-        return Err(rule("paged geometry", "requires m1, 8:1 heads, D128/256"));
+    if !paged_shape_ok(shape) {
+        return Err(rule(
+            "paged geometry",
+            "requires m1, GQA 4/8(:D256)/16(:D128), D128/256",
+        ));
     }
     if !(TILE_KEYS..=MAX_MIN_KEYS).contains(&page_cells)
         || !page_cells.is_multiple_of(TILE_KEYS)
@@ -696,10 +707,7 @@ impl CudaContext {
         self.ensure_usable()?;
         self.ensure_uncaptured("paged attention")?;
         let shape = &call.shape;
-        if shape.m != 1
-            || !(1..=MAX_KV_HEADS).contains(&shape.n_kv_head)
-            || shape.n_head != GROUP * shape.n_kv_head
-            || !matches!(shape.head_dim, 128 | 256)
+        if !paged_shape_ok(shape)
             || shape.cells == 0
             || !(TILE_KEYS..=MAX_MIN_KEYS).contains(&call.min_keys)
             || !call.min_keys.is_multiple_of(TILE_KEYS)
@@ -778,10 +786,7 @@ impl CudaContext {
         self.ensure_uncaptured("paged attention")?;
         let shape = &call.shape;
         let has_proj = call.proj.is_some();
-        if shape.m != 1
-            || !(1..=MAX_KV_HEADS).contains(&shape.n_kv_head)
-            || shape.n_head != GROUP * shape.n_kv_head
-            || !matches!(shape.head_dim, 128 | 256)
+        if !paged_shape_ok(shape)
             || !(1..=PAGED_SPLITS).contains(&call.num_groups)
             || (has_proj && shape.ld < shape.n_head * 2 * shape.head_dim)
         {
