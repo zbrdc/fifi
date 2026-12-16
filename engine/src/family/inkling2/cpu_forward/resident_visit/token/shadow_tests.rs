@@ -138,7 +138,7 @@ fn feed_serving_token_stays_resident_and_matches_oracle() {
         f.enable_cuda(0).unwrap();
         f
     };
-    let mut run = |oracle: bool| {
+    let run = |oracle: bool| {
         let mut f = open();
         if oracle {
             f.taps = vec![f.visits.len()];

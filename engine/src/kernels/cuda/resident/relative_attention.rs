@@ -847,15 +847,15 @@ pub(crate) fn inkling_kv_candidates(
     })
 }
 
-/// Minimum F32-equivalent host prefix copies needed for `prefix_copies` packed snapshots under
-/// `tx`.
+/// Minimum F32-equivalent host prefix copies needed for `prefix_copies` packed snapshots.
 pub(crate) fn f32_copy_equiv_for_prefix(
-    tx: KvTransformMeta,
+    head_dim: u64,
     prefix_copies: u64,
 ) -> Result<u64, EngError> {
     if prefix_copies == 0 {
         return Ok(0);
     }
+    let tx = KvTransformMeta::parse_env_for_head_dim("FIFI_KV_HADAMARD", head_dim, false)?;
     Ok(inkling_kv_candidates(tx)?
         .iter()
         .map(|cand| prefix_copies.div_ceil(cand.f32_copy_divisor()))

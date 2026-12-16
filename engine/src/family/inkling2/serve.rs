@@ -115,7 +115,7 @@ pub(crate) fn start_engine(
         } else {
             initial_park_demand
         };
-        let (mut plan, mut effective_park_demand) = settings.plan_host_prefill(
+        let (plan, effective_park_demand) = settings.plan_host_prefill(
             &forward,
             context,
             planning_rows,
@@ -146,8 +146,8 @@ pub(crate) fn start_engine(
             ));
         }
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        if cuda_native_kv_budget {
-            (plan, effective_park_demand) = settings.plan_host_prefill(
+        let (plan, effective_park_demand) = if cuda_native_kv_budget {
+            settings.plan_host_prefill(
                 &forward,
                 context,
                 planning_rows,
@@ -157,8 +157,10 @@ pub(crate) fn start_engine(
                 true,
                 true,
                 &effective_park_demand,
-            )?;
-        }
+            )?
+        } else {
+            (plan, effective_park_demand)
+        };
         let draft_digest = draft.as_ref().map(|d| d.draft_digest.clone());
         let speculator = draft
             .take()
@@ -1040,7 +1042,18 @@ impl TextSettings {
         let prefix_copies = (limits.roots + limits.entries) as u64;
         let native_prefix = self.cuda_native_kv_host_budget(backend, false);
         let scaled_prefix = if native_prefix && !park_demand.replaces_legacy_prefix_store {
-            cuda_native_prefix_f32_copy_equiv(head_dim, prefix_copies)?
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            {
+                crate::kernels::cuda::resident::relative_attention::f32_copy_equiv_for_prefix(
+                    head_dim,
+                    prefix_copies,
+                )?
+            }
+            #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+            {
+                let _ = head_dim;
+                prefix_copies
+            }
         } else {
             prefix_copies
         };
@@ -1116,8 +1129,7 @@ impl TextSettings {
         ),
         EngError,
     > {
-        let mut effective_park = *park_demand;
-        let (working_resident_kv, prefix_bounds) = if !post_cuda {
+        let (working_resident_kv, prefix_bounds, effective_park) = if !post_cuda {
             let working = device_only_kv || (cuda_native_kv_budget && Switch::ResidentToken.on());
             let bounds = if cuda_native_kv_budget {
                 forward.planned_cuda_prefix_entry_bounds()?
@@ -1125,13 +1137,15 @@ impl TextSettings {
                 let b = forward.host_state_bytes(false)?;
                 (b, b)
             };
-            (working, bounds)
+            (working, bounds, *park_demand)
         } else {
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             {
-                if !forward.has_resident_attention() {
-                    effective_park = crate::family::session_park::SessionParkHostDemand::disabled();
-                }
+                let effective_park = if forward.has_resident_attention() {
+                    *park_demand
+                } else {
+                    crate::family::session_park::SessionParkHostDemand::disabled()
+                };
                 let native_rings = forward.has_native_relative_rings();
                 let working = device_only_kv
                     || (native_rings
@@ -1143,12 +1157,12 @@ impl TextSettings {
                 } else {
                     forward.host_state_bytes(false)?
                 };
-                (working, (entry_bytes, entry_bytes))
+                (working, (entry_bytes, entry_bytes), effective_park)
             }
             #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
             {
                 let b = forward.host_state_bytes(false)?;
-                (device_only_kv, (b, b))
+                (device_only_kv, (b, b), *park_demand)
             }
         };
         let working_state_bytes = forward.host_state_bytes(working_resident_kv)?;
@@ -1159,7 +1173,7 @@ impl TextSettings {
             || self.prefix_reuse
             || window_bytes != 0
             || effective_park.replaces_legacy_prefix_store;
-        let (effective_demand, state_bytes, (mut plan, capacity)) =
+        let (effective_demand, state_bytes, (plan, capacity)) =
             planned::admit_host_state_with_bounds(
                 "Inkling text state",
                 "Inkling",
@@ -1172,41 +1186,23 @@ impl TextSettings {
                 requested_rows > 1,
             )?;
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        {
-            let extra = grouped_verify_requested
+        let plan = plan.with_verify_and_prefill(
+            state_bytes,
+            draft_workspace,
+            verify_bytes,
+            grouped_verify_requested
                 .then(|| forward.grouped_verify_workspace_bytes())
-                .transpose()?;
-            plan.finish_verify_and_prefill(
-                state_bytes,
-                draft_workspace,
-                verify_bytes,
-                extra,
-                requested_rows,
-                forward.context,
-                super::cuda_projection::gguf::attention::prefill::host_reserve(),
-                forward.prefill_workspace_bytes_per_row()?,
-                capacity,
-            );
-        }
+                .transpose()?,
+            requested_rows,
+            forward.context,
+            super::cuda_projection::gguf::attention::prefill::host_reserve(),
+            forward.prefill_workspace_bytes_per_row()?,
+            capacity,
+        );
         #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
         let _ = (capacity, grouped_verify_requested, state_bytes);
         Ok((plan, effective_demand))
     }
-}
-
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
-fn cuda_native_prefix_f32_copy_equiv(head_dim: u64, prefix_copies: u64) -> Result<u64, EngError> {
-    let tx = crate::family::kv_format::KvTransformMeta::parse_env_for_head_dim(
-        "FIFI_KV_HADAMARD",
-        head_dim,
-        false,
-    )?;
-    crate::kernels::cuda::resident::relative_attention::f32_copy_equiv_for_prefix(tx, prefix_copies)
-}
-
-#[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
-fn cuda_native_prefix_f32_copy_equiv(_head_dim: u64, prefix_copies: u64) -> Result<u64, EngError> {
-    Ok(prefix_copies)
 }
 
 #[cfg(test)]
