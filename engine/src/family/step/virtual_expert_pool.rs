@@ -968,5 +968,8 @@ mod tests {
             let bad_bytes = mk(&buf_u, ty, 256, 32, 4, stride, bytes - 4);
             assert!(!fused_swiglu_staged_match(g, bad_bytes));
         }
+        crate::kernels::cuda::record_device_test_passed(
+            "fused_swiglu_serves_staged_covers_window_and_inhouse_with_shape_guards",
+        );
     }
 }
