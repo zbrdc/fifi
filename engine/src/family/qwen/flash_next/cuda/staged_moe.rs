@@ -19,19 +19,16 @@ use super::{
 use crate::{
     EngError,
     family::{
-        exl3::{
-            launch::{Launch, MoeDims},
-            moe::Exl3MoeBufs,
-            prefill::Projector,
-        },
-        exl3_pack::layer_name,
+        decode_step::launch::{Launch, MoeDims},
+        decode_step::moe_bufs::MoeBufs as Exl3MoeBufs,
+        hf_names::layer_name,
         project::cuda::{CudaWeight, CudaWeights},
         qwen::flash_next::load::gguf::{routed::PersistentRouted, staged_trunk::GgufTrunk},
         qwen::flash_next::step::GgufDecodePrecision,
         step::phase_clock::Marks,
     },
     kernels::cuda::{
-        CudaContext, DeviceRange, DeviceStream,
+        CudaContext, DeviceStream,
         resident::router::{RouterCall, RouterOut, RouterShape, RouterWeights},
     },
 };
@@ -292,7 +289,7 @@ impl GgufMoe<'_, '_> {
 impl MoeBlock for GgufMoe<'_, '_> {
     fn run(
         &mut self,
-        launch: &Launch<'_>,
+        launch: &crate::family::decode_step::launch::Launch<'_>,
         layer: usize,
         _pos: usize,
         bufs: &Exl3MoeBufs<'_>,
@@ -306,18 +303,6 @@ impl MoeBlock for GgufMoe<'_, '_> {
             self.owner.poisoned = true;
         }
         result
-    }
-
-    fn run_prefill(
-        &mut self,
-        _projector: &Projector<'_>,
-        _layer: usize,
-        _bufs: &Exl3MoeBufs<'_>,
-        _dims: &MoeDims,
-        _perm: DeviceRange<'_>,
-    ) -> Result<(), EngError> {
-        self.owner.poisoned = true;
-        Err(refuse("GGUF MoE bridge supports decode only".into()))
     }
 }
 
@@ -384,9 +369,6 @@ fn same_bufs(a: &Exl3MoeBufs<'_>, b: &Exl3MoeBufs<'_>) -> bool {
         a.shared_gu,
         a.shared_act,
         a.shared_out,
-        a.scratch.xh,
-        a.scratch.z,
-        a.scratch.flag,
     ];
     let right = [
         b.route.resid_in,
@@ -403,9 +385,6 @@ fn same_bufs(a: &Exl3MoeBufs<'_>, b: &Exl3MoeBufs<'_>) -> bool {
         b.shared_gu,
         b.shared_act,
         b.shared_out,
-        b.scratch.xh,
-        b.scratch.z,
-        b.scratch.flag,
     ];
     left.into_iter().zip(right).all(|(a, b)| {
         std::ptr::eq(a.buffer(), b.buffer()) && a.offset() == b.offset() && a.bytes() == b.bytes()

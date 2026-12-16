@@ -18,7 +18,7 @@
 //! only on a word that entry already refused. They run after `step_begin` and before the router and
 //! `argmax`, as `step_plan.rs` requires. A block takes the `Pos`, `KvLen` and `Status` words as
 //! 4-byte ranges (`ResidentState::step_field`), never the 32-byte block.
-use crate::family::exl3::layer_table::LayerTable;
+use crate::family::decode_step::layer_table::LayerTable;
 
 use super::{
     dims::KvMode,

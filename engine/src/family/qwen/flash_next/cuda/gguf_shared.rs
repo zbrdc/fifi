@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     EngError,
-    family::{exl3_pack::layer_name, project::cuda::CudaWeight, step::rows::NativeRow},
+    family::{hf_names::layer_name, project::cuda::CudaWeight, step::rows::NativeRow},
     kernels::cuda::prefill::swiglu_rows::{SwigluRowsCall, SwigluRowsShape},
 };
 

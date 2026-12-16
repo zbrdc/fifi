@@ -1,31 +1,19 @@
-//! The Qwen3.8 Flash-Next CUDA path (`docs/plans/flash-next-cuda.md`).
+//! The Qwen3.8 Flash-Next CUDA GGUF path.
 //!
-//! - Loading: `load` (the trunk tensors from the pack walk) and the host feeds `embedding`,
-//!   `ple_feed`, `feeds`, `pack_feeds` and `stream_io`.
+//! - Loading & feeds: `embedding`, `ple_feed`, `feeds`, `pack_feeds`, `stream_io`, `load::gguf`.
 //! - State: `state` and `step_plan` (the device state and the decode arena plan).
-//! - Expert placement: `bank` (device slots, pinned host store and the slot policy), `bank_source`
-//!   (the records from the pack) and `moe_block` (the MoE block split over the bank).
-//! - The decode step: `step`, `mixer`, `driver`, `executor`, `device` and `start`.
-//!
-//! Each module's own header says what it does.
+//! - The decode step: `step`, `mixer`, `staged_moe`, `gguf_moe`, `gguf_stream`, `gguf_device`,
+//!   `staged_device`, `gguf_start`, `driver`, `executor`, `decode_misses`.
 
-mod bank;
 // The resume switch: INFERENCE_FLASH_NEXT_PREFIX_RESUME, read once, strict spelling. It rides
 // the driver's cfg: the switch only matters where a driver can be built.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(super) mod resume;
 
-// The pack reader exists where the pack files do (`load::pack_files`): tests and native-cuda Linux.
 #[cfg(test)]
 mod bank_pick_golden_host_tests;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
-mod bank_source;
-#[cfg(test)]
-mod bank_source_tests;
-#[cfg(test)]
-mod bank_tests;
-#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
-mod disk_prefetch;
+mod decode_misses;
 #[cfg(test)]
 mod driver_glue_tests;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -34,27 +22,8 @@ pub(in crate::family::qwen::flash_next) mod gguf_device;
 pub(in crate::family::qwen::flash_next) mod gguf_moe;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(in crate::family::qwen::flash_next) mod gguf_stream;
-mod moe_block;
-#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
-mod moe_block_device_tests;
-#[cfg(test)]
-mod moe_block_tests;
-mod prefill_adapter;
-#[cfg(test)]
-mod prefill_adapter_host_tests;
-mod prefill_ring;
-#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
-mod prefill_ring_device_tests;
-#[cfg(test)]
-mod prefill_ring_tests;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 mod router_proxy;
-#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
-#[cfg(test)]
-#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
-mod rung_device_tests;
-#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
-mod victim_cache;
 // S3: the state and decode arena plans size device memory with the kernel wrappers, so they build
 // with the native CUDA backend only. Staged: the decode step (S4) is the first caller.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -98,16 +67,11 @@ pub(super) fn gguf_decode_arena_bytes(
 mod step_plan_hazard_tests;
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod step_plan_tests;
-// The trunk list needs the pack walk (`load::exl3_pack`), which exists in tests and on native-cuda
-// Linux.
+// The trunk & PLE host feeds for GGUF decode and host unit tests.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 mod embedding;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 mod feeds;
-#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
-pub(super) mod load;
-#[cfg(test)]
-mod load_tests;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(in crate::family::qwen::flash_next) mod ple_feed;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -163,9 +127,6 @@ mod staged_device;
 // The executor build of that path on the engine thread; `load::gguf::start` spawns it.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(in crate::family::qwen::flash_next) mod gguf_start;
-/// The pack start's one-engine flag, which the GGUF start's engine thread takes as well.
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
-pub(in crate::family::qwen::flash_next) use start::BuildGuard;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 mod mixer;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -175,13 +136,9 @@ mod step_tests;
 
 // The token driver and the executor on top of it. The driver runs against fakes in host tests;
 // the card implementations and the engine start need the native CUDA backend.
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
-mod device;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 #[cfg_attr(not(test), allow(dead_code, reason = "staged for the engine start"))]
 pub(in crate::family::qwen::flash_next) mod driver;
-#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
-mod driver_device_tests;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 #[cfg_attr(not(test), allow(dead_code, reason = "staged for the engine start"))]
 pub(in crate::family::qwen::flash_next) mod executor;
@@ -198,5 +155,3 @@ pub(in crate::family::qwen::flash_next) mod pack_feeds;
     )
 )]
 pub(in crate::family::qwen::flash_next) mod phases;
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
-pub(in crate::family::qwen::flash_next) mod start;

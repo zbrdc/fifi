@@ -4,9 +4,9 @@ use super::{
     dims::{KvMode, StepDims, StepOptions},
     step_plan::{KernelScratch, Phase, Slot, StepPlan},
 };
+use crate::family::decode_step::dense_spec::{DenseSpec, check_dense};
 use crate::family::decode_step::mixer_geometry::MixerGeometry;
 use crate::family::decode_step::shard::ShardTable;
-use crate::family::exl3::source::{DenseSpec, check_dense};
 use crate::family::project::cuda::WeightLayout;
 use crate::family::{AttentionKind, gguf_model::Role};
 use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;

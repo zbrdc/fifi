@@ -8,7 +8,7 @@ use std::ops::Range;
 
 use super::super::driver::StateSlot;
 use super::{DriverShape, StartVectors, TokenDevice, TokenFeeds, chunk::ChunkDevice};
-use crate::family::qwen::flash_next::cuda::bank_source::DecodeMisses;
+use crate::family::qwen::flash_next::cuda::decode_misses::DecodeMisses;
 use crate::family::qwen::flash_next::cuda::ple_feed::PleKeyValue;
 use crate::{
     EngError,

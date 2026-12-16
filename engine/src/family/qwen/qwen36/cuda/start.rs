@@ -8,7 +8,7 @@
 //! qualified step, >= 1,000 lines). ONE CUDA engine is built per process: `BuildGuard` pins the
 //! flag before `spawn_engine`, commits it right after the leaks, and every retry in the same
 //! process is refused.
-use crate::family::exl3::layer_table::LayerTable;
+use crate::family::decode_step::layer_table::LayerTable;
 
 use super::super::settings::{
     AUTO_MAX_SEQS, CudaFit, CudaFitAsk, DEFAULT_CUDA_PREFILL_CHUNK, KvDtype, NO_BUDGET_PIECE,
@@ -2455,7 +2455,7 @@ fn make(
     }
     eprintln!(
         "q36 cuda: gguf weights resident ({} B), free after load {} B, context_limit {}, kv {}, \
-         capture {}{}",
+         capture {}",
         before.free.saturating_sub(after.free),
         after.free,
         ceiling_cells,
@@ -2463,8 +2463,7 @@ fn make(
             KvMode::Fp16 => "fp16",
             KvMode::Int8G32 => "int8g32",
         },
-        if settings.capture { "on" } else { "off" },
-        projector.context().single_gather_suffix()
+        if settings.capture { "on" } else { "off" }
     );
     // The load's own reading is the first mark; the receipt is a report, never a reason to fail a
     // start that is otherwise good.

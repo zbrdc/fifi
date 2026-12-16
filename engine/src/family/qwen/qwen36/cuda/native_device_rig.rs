@@ -14,7 +14,7 @@
 use super::mixer_weights::DenseWeight;
 use super::moe::{MoeLayerWeights, StackWeights};
 use crate::EngError;
-use crate::family::exl3::launch::MoeDims;
+use crate::family::decode_step::launch::MoeDims;
 use crate::family::project::cuda::WeightLayout;
 pub(super) use crate::kernels::cuda::device_present;
 pub(super) use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;

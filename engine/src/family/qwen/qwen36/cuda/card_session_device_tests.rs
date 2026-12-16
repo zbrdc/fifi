@@ -14,9 +14,9 @@ use super::card_step::CardStack;
 use super::dims::{KvMode, StepDims, StepOptions};
 use super::native_device_rig::{Rng, device_present, q4k_rows, raw_values};
 use super::resources::{GlobalNames, MoeSpecs};
+use crate::family::decode_step::layer_table::LayerTable;
 use crate::family::decode_step::mixer_geometry::MixerGeometry;
 use crate::family::decode_step::shard::ShardTable;
-use crate::family::exl3::layer_table::LayerTable;
 
 use crate::EngError;
 use crate::family::AttentionKind;

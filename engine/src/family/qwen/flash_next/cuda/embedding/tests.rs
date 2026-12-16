@@ -1,7 +1,7 @@
 use super::{embedding_row, stream_row};
 use crate::{
     EngError,
-    family::{exl3_pack::EMBED_NAME, qwen::flash_next::cuda::testkit::checkpoint},
+    family::{hf_names::EMBED_NAME, qwen::flash_next::cuda::testkit::checkpoint},
 };
 use half::bf16;
 

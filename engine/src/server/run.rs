@@ -1256,7 +1256,6 @@ fn start_flash(
             settings,
         ),
         None => {
-            let weight_format = if settings.is_some() { "exl3" } else { "gguf" };
             let context_origin = if config
                 .flash_next
                 .as_ref()
@@ -1271,7 +1270,7 @@ fn start_flash(
             shared_served_effective(
                 "cuda",
                 crate::capability::effective::Origin::Derived,
-                weight_format,
+                "gguf",
                 &config.model_dir,
                 started.context_limit,
                 context_origin,

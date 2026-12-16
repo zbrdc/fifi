@@ -7,7 +7,7 @@
 //!
 //! One row only: the MoE block takes `m = 1`, so the plan, the arena and every launch of the step
 //! are made for [`STEP_ROWS`] row.
-use crate::family::exl3::layer_table::LayerTable;
+use crate::family::decode_step::layer_table::LayerTable;
 
 use super::sparse_exec::{SparseConfig, SparseExec, SparseGeometry};
 use super::{
@@ -20,11 +20,11 @@ use super::{
     step_plan::{KernelScratch, StepPlan},
     tiered_step::LayerParts,
 };
+use crate::family::decode_step::dense_spec::{DenseSpec, check_dense};
+use crate::family::decode_step::launch::MoeDims;
 use crate::family::decode_step::mixer_geometry::{MixerGeometry, check_native_dense};
 use crate::family::decode_step::shard::ShardTable;
 use crate::family::decode_step::state_layout::StateLayout;
-use crate::family::exl3::launch::MoeDims;
-use crate::family::exl3::source::{DenseSpec, check_dense};
 use crate::{
     EngError,
     family::spec::AttentionKind,
@@ -604,11 +604,6 @@ fn stack_of<'w>(
         (Some(CudaWeight::Native { .. }), WeightLayout::Tiled) => Err(EngError::Checkpoint(
             format!("moe weights: {name} is loaded in the other layout than the session"),
         )),
-        (Some(CudaWeight::Exl3 { .. } | CudaWeight::Exl3Bank { .. }), _) => {
-            Err(EngError::Checkpoint(format!(
-                "moe weights: {name} is an EXL3 stack; the GGUF step serves GGUF blocks"
-            )))
-        }
         (Some(CudaWeight::Raw { .. }), _) | (None, _) => Err(EngError::Checkpoint(format!(
             "moe weights: {name} is not a quantized stack"
         ))),

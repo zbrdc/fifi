@@ -7,8 +7,8 @@ use super::step::moe_override_uniform;
 use super::step_plan::{Phase, Slot};
 use crate::EngError;
 use crate::family::AttentionKind;
+use crate::family::decode_step::dense_spec::{DenseSpec, check_dense};
 use crate::family::decode_step::mixer_geometry::{MixerGeometry, check_native_dense};
-use crate::family::exl3::source::{DenseSpec, check_dense};
 use crate::family::gguf_model::Role;
 use crate::family::project::cuda::{
     TensorKind, WeightLayout, check_sliced_override, load_layout, tiled_override_admission,

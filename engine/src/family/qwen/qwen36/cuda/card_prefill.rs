@@ -33,7 +33,7 @@
 
 use std::ffi::OsStr;
 
-use crate::family::exl3::{launch::Launch, layer_table::LayerTable};
+use crate::family::decode_step::{launch::Launch, layer_table::LayerTable};
 use crate::family::state_words::Word;
 
 use super::card_expert_timing::tiered_trace;
@@ -764,7 +764,7 @@ fn run_card_chunk_layer(
                         launches[card].ctx.moe_combine(
                             launches[card].stream,
                             crate::kernels::cuda::resident::moe_combine::CombineCall {
-                                shape: crate::family::exl3::shapes::chunk_combine_shape(
+                                shape: crate::family::decode_step::shapes::chunk_combine_shape(
                                     &io.dims, m,
                                 ),
                                 res: zero,

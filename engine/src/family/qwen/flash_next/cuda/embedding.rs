@@ -11,7 +11,7 @@
 
 use crate::{
     EngError,
-    family::{exl3_pack::EMBED_NAME, exl3_tensors::widen_f32},
+    family::{hf_names::EMBED_NAME, tensor_bytes::widen_f32},
     tensor::{Dtype, Tensor},
     weights::StreamedCheckpoint,
 };

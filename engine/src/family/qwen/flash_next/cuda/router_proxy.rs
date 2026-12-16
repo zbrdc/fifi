@@ -3,7 +3,7 @@
 use crate::kernels::cuda::CudaContext;
 use crate::{
     EngError,
-    family::exl3::launch::Launch,
+    family::decode_step::launch::Launch,
     kernels::cuda::{
         DeviceBuffer, DeviceRange,
         resident::router::{

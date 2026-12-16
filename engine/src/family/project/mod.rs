@@ -10,7 +10,6 @@ use crate::EngError;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) mod cuda;
 
-pub(crate) mod exl3_jobs_plan;
 pub(crate) mod gguf;
 
 /// Executes the quantized projections of one forward step.

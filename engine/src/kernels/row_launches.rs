@@ -91,17 +91,6 @@ pub(crate) struct RowLaunches {
 }
 
 impl RowLaunches {
-    /// Counts one wide projection launch of the rows kernel `kernel`.
-    pub(crate) fn record_projection(&mut self, kernel: RowsKernel) {
-        let slot = match kernel {
-            RowsKernel::SmallWide1 => &mut self.small_wide1,
-            RowsKernel::Rows2 => &mut self.rows2,
-            RowsKernel::Rows4 => &mut self.rows4,
-            RowsKernel::Rows8 => &mut self.rows8,
-        };
-        *slot += 1;
-    }
-
     /// Counts one launch of `kernel`.
     pub(crate) fn record(&mut self, kernel: RowKernel) {
         let slot = match kernel {

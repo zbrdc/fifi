@@ -11,8 +11,6 @@ pub(crate) mod factory;
 pub(in crate::family::qwen::flash_next) use crate::family::mem::moe_context as host_plan;
 mod hyper;
 pub(crate) mod load;
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
-pub(crate) use load::exl3_pack::inspect_flash_pack;
 pub(crate) use load::model_shape;
 
 /// The preflight rows entry of this build: the family's own function where

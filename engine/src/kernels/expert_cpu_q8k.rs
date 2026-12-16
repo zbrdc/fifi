@@ -1004,14 +1004,7 @@ mod tests {
                 include_str!("nvfp4_cpu/neon.rs"),
                 3usize,
             ),
-            ("exl3_cpu_avx2.rs", include_str!("exl3_cpu_avx2.rs"), 4usize),
-            (
-                "exl3_cpu_avx512.rs",
-                include_str!("exl3_cpu_avx512.rs"),
-                4usize,
-            ),
-            ("exl3_cpu_pool.rs", include_str!("exl3_cpu_pool.rs"), 2usize),
-            ("exl3_cpu.rs", include_str!("exl3_cpu.rs"), 0),
+            ("cpu_pool.rs", include_str!("cpu_pool.rs"), 2usize),
             ("kv8_cpu_attn.rs", include_str!("kv8_cpu_attn.rs"), 0),
             (
                 "kv8_cpu_attn_avx512.rs",

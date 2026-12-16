@@ -19,22 +19,18 @@
 //! Host cost: the key projection is `width x ple_embed` (10,240 x 2,560) F32 and the value
 //! projection `hidden x ple_embed`, about 33 M multiply-adds per token on `threads` host threads.
 
-use std::{rc::Rc, sync::Arc};
+use std::rc::Rc;
 
 use super::feeds::{self, ChunkRows, RowBlock, RowReader};
 use crate::{
     EngError,
     family::{
-        exl3_pack::Root,
+        hf_names::Root,
         project::Projector,
-        qwen::flash_next::ple::{self, PleShape, PleState, PleWeights, RowPlan},
+        qwen::flash_next::ple::{self, PleShape, PleState, PleWeights, ROW_DIM, RowPlan},
         stored::host_f32,
     },
-    weights::{
-        StreamedCheckpoint,
-        exl3::ngram::{NgramAux, NgramDecoder, ROW_DIM},
-        exl3::ngram_file::NgramFile,
-    },
+    weights::StreamedCheckpoint,
 };
 
 /// The scale of the n-gram rows in the step. The EXL3 table has none (see the module doc).
@@ -55,9 +51,9 @@ fn le_i64(bytes: &[u8], what: &str) -> Result<Vec<i64>, EngError> {
 }
 
 /// Where the rows of the n-gram table come from: a table of `row_count` rows of values and the
-/// hash constants that map n-grams to rows. Implemented by the EXL3 file ([`NgramRows`]) and by
-/// a GGUF tensor, so one feed serves both formats. `Sync`: the rows of the next token may be
-/// gathered on another thread while the card works.
+/// hash constants that map n-grams to rows. Implemented by the GGUF tensor source, so one feed
+/// serves the step. `Sync`: the rows of the next token may be gathered on another thread while the
+/// card works.
 pub(in crate::family) trait NgramRowSource: Sync {
     /// Rows in the table, the single virtual table the step addresses.
     fn row_count(&self) -> u64;
@@ -97,92 +93,6 @@ pub(in crate::family) fn gather_rows(
     Ok(Gathered::Serial(rows))
 }
 
-impl NgramRowSource for NgramRows {
-    fn row_count(&self) -> u64 {
-        self.rows()
-    }
-    fn row(&self, row: u64) -> Result<Vec<f32>, EngError> {
-        NgramRows::row(self, row)
-    }
-    fn multipliers(&self) -> &[i64] {
-        &self.multipliers
-    }
-    fn vocab(&self) -> &[i64] {
-        &self.vocab
-    }
-    fn offsets(&self) -> &[i64] {
-        &self.offsets
-    }
-    fn reader(&self, threads: usize) -> Result<RowReader, EngError> {
-        NgramRows::reader(self, threads)
-    }
-}
-
-/// The n-gram file with its decoder and hash tensors: global row to values. `Sync`, so the rows of
-/// the next token can be gathered on another thread while the card works (asserted below).
-pub(in crate::family) struct NgramRows {
-    file: Arc<NgramFile>,
-    decoder: Arc<NgramDecoder>,
-    multipliers: Vec<i64>,
-    vocab: Vec<i64>,
-    offsets: Vec<i64>,
-}
-
-impl NgramRows {
-    /// Takes the table `FlashPackFiles::open` opened through the guard (the key and layout were
-    /// checked there) and reads its small hash tensors.
-    pub(in crate::family) fn new(file: NgramFile) -> Result<Self, EngError> {
-        let offsets = le_i64(&file.read_aux(NgramAux::HeadOffsets)?, "head offsets")?;
-        let vocab = le_i64(
-            &file.read_aux(NgramAux::HeadVocabSizes)?,
-            "head vocabulary sizes",
-        )?;
-        let multipliers = le_i64(
-            &file.read_aux(NgramAux::LayerMultipliers)?,
-            "layer multipliers",
-        )?;
-        let bias: Vec<u16> = file
-            .read_aux(NgramAux::HeadBias)?
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_le_bytes(*pair))
-            .collect();
-        let decoder = NgramDecoder::new(file.table(), &offsets, &vocab, &bias)?;
-        Ok(Self {
-            file: Arc::new(file),
-            decoder: Arc::new(decoder),
-            multipliers,
-            vocab,
-            offsets,
-        })
-    }
-
-    pub(in crate::family) fn reader(&self, threads: usize) -> Result<RowReader, EngError> {
-        RowReader::new(Arc::clone(&self.file), Arc::clone(&self.decoder), threads)
-    }
-
-    /// Rows in the table, the single virtual table the step addresses.
-    fn rows(&self) -> u64 {
-        self.file.table().rows()
-    }
-
-    /// Reads and decodes the rows of `plan`, in plan order. Takes `&self` and no lock, so it may
-    /// run on another thread while the device works: the rows depend on the token history only.
-    pub(in crate::family) fn gather(&self, plan: &RowPlan) -> Result<Gathered, EngError> {
-        gather_rows(self, plan)
-    }
-
-    /// Reads and decodes global row `row`.
-    pub(in crate::family) fn row(&self, row: u64) -> Result<Vec<f32>, EngError> {
-        let mut packed = vec![0u8; self.file.table().row_bytes()];
-        self.file.read_row(row, &mut packed)?;
-        let mut values = [0f32; ROW_DIM];
-        self.decoder.decode_row(row, &packed, &mut values)?;
-        Ok(values.to_vec())
-    }
-}
-
 /// The keys and the value the PLE block projects from a token's gathered embedding.
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::family) struct PleKeyValue {
@@ -202,11 +112,6 @@ pub(in crate::family) struct PleKeyValue {
 pub(in crate::family) trait PleProjection {
     fn project(&mut self, embedding: &[f32]) -> Result<PleKeyValue, EngError>;
 }
-
-const _: () = {
-    const fn assert_sync<T: Sync>() {}
-    assert_sync::<NgramRows>();
-};
 
 /// A dense row-major `[rows, cols]` F32 matrix on the host.
 pub(in crate::family) struct HostMatrix {

@@ -37,7 +37,7 @@ use super::super::cuda::multi::fold_ring_status;
 use super::super::cuda::state::ResidentState;
 use super::super::cuda::step_plan::Slot;
 use crate::EngError;
-use crate::family::exl3::launch::Launch;
+use crate::family::decode_step::launch::Launch;
 use crate::kernels::cuda::DeviceRange;
 use crate::kernels::cuda::peer_ring::RingMode;
 

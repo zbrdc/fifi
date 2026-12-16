@@ -20,7 +20,6 @@ use crate::{
     EngError,
     family::{
         engine_owner::{EngineOwner, Handle},
-        exl3_tensors::f32_le_bytes,
         expert_bank::layer_stream::Home,
         mem::fill::{self, FreeMarks, LayerTier, TierReceipt},
         project::cuda::{CudaProjector, CudaWeights},
@@ -33,6 +32,7 @@ use crate::{
         scoring::CompactRow,
         step::phase_clock::Marks,
         step::stepper::compact_row_from_device_range,
+        tensor_bytes::f32_le_bytes,
     },
     kernels::cuda::{
         CudaContext, DeviceStream, prefill::gdn_scan_seq::GdnForm,

@@ -36,9 +36,9 @@ use super::run_report::prefix_lookup;
 use super::state::export::ExportedState;
 use super::state::{ResidentState, StepField};
 use super::step_plan::Slot;
+use crate::family::decode_step::dense_spec::DenseSpec;
+use crate::family::decode_step::layer_table::LayerTable;
 use crate::family::decode_step::mixer_geometry::{MixerGeometry, check_native_dense};
-use crate::family::exl3::layer_table::LayerTable;
-use crate::family::exl3::source::DenseSpec;
 use crate::sched::job::PrefixReport;
 
 use crate::EngError;

@@ -11,7 +11,7 @@ use super::{
     },
     prefill_plan::{M_LADDER, chunk_tensors},
 };
-use crate::family::exl3::shapes::{chunk_combine_shape, routed_swiglu, shared_swiglu};
+use crate::family::decode_step::shapes::{chunk_combine_shape, routed_swiglu, shared_swiglu};
 use crate::family::project::cuda::WeightLayout;
 use crate::{
     EngError,
@@ -436,7 +436,7 @@ fn the_routed_stages_declare_the_f32_rows_the_dequantizing_gemm_reads() {
 /// The up-half sub-view follows `dims.inter`, never a literal column.
 #[test]
 fn routed_up_view_follows_the_moe_inter() {
-    use crate::family::exl3::launch::MoeDims;
+    use crate::family::decode_step::launch::MoeDims;
     for dims in [
         MoeDims::new(&common_tests::dims(), 1),
         super::native_device_rig::DIMS,
@@ -568,7 +568,7 @@ fn prefill_call_shapes_are_the_plan_values() {
         "the launch plan's part bytes pass the flat cap"
     );
 
-    let moe = crate::family::exl3::launch::MoeDims::new(&dims, 130);
+    let moe = crate::family::decode_step::launch::MoeDims::new(&dims, 130);
     let router = chunk_router_shape(&moe, 130);
     assert_eq!(
         (router.m, router.hidden, router.n_expert, router.top_k),
@@ -655,7 +655,7 @@ fn prefill_stage_needs_fit_the_session_slots() {
             }
             let rows = ChunkRows::new(0, m, cap, m_sess).expect("rows");
             let (h, d, a) = (g.hidden, &g.delta, &g.attn);
-            let moe = crate::family::exl3::launch::MoeDims::new(&dims, m);
+            let moe = crate::family::decode_step::launch::MoeDims::new(&dims, m);
             let routed = m * moe.top_k;
             let row = |n| row_bytes(m, n).expect("row bytes");
             let q8 = |k, cols| gemm_q_act_bytes(k, cols).expect("q8 bytes");
@@ -865,8 +865,8 @@ fn bufs_refuse_each_guard() {
 /// `run_refuses_each_bound`: kinds and roles from the real table and geometry, every weight Native.
 fn model_fixture() -> super::prefill::ModelFacts {
     use super::prefill::LayerFacts;
+    use crate::family::decode_step::layer_table::LayerTable;
     use crate::family::decode_step::mixer_geometry::MixerGeometry;
-    use crate::family::exl3::layer_table::LayerTable;
     use crate::kernels::cuda::prefill::gdn_scan_seq::GDN_SCAN_EPS;
 
     let dims = common_tests::dims();

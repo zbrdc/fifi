@@ -6,7 +6,7 @@
 //! tested here ends at the driver's `rung_miss_line`, the exact call the
 //! executor makes at the turn boundary.
 
-use super::bank_source::DecodeMisses;
+use super::decode_misses::DecodeMisses;
 use super::driver::ResumesState;
 use super::driver::TokenDriver;
 use super::driver::chunk::ChunkDriver;

@@ -178,9 +178,9 @@ fn launch(
 ))]
 fn launch(
     settings: &FlashSettings,
-    kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
+    _kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
     _prefix_reuse: bool,
-    ready_note: ReadyNote,
+    _ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     if settings.cuda.is_none() {
         return Err(EngError::BadRequest(
@@ -188,7 +188,9 @@ fn launch(
                 .to_string(),
         ));
     }
-    super::cuda::start::start(settings, kv_cache, ready_note)
+    Err(EngError::BadRequest(
+        "engine config: Flash-Next EXL3 packs are retired and no longer supported on CUDA (pass --features native-mlx on Apple Silicon for MLX checkpoints)".to_string(),
+    ))
 }
 
 #[cfg(not(any(

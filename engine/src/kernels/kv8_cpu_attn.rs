@@ -20,7 +20,7 @@ use std::time::Duration;
 use half::f16;
 
 use crate::EngError;
-use crate::kernels::exl3_cpu_pool::Exl3Pool;
+use crate::kernels::cpu_pool::CpuPool;
 use crate::kernels::kv8_cpu_attn_avx512 as avx512;
 use crate::kernels::nvfp4_cpu::WaitPolicy;
 
@@ -158,9 +158,9 @@ impl Kv8CpuPartial {
     }
 }
 
-/// Persistent multi-core host-RAM KV8 cold-attention executor reusing [`Exl3Pool`].
+/// Persistent multi-core host-RAM KV8 cold-attention executor reusing [`CpuPool`].
 pub(crate) struct Kv8CpuAttnEngine {
-    pool: Exl3Pool,
+    pool: CpuPool,
     /// Serializes concurrent `&self` callers sharing `chunk_partials`.
     call_lock: Mutex<()>,
     /// Pre-allocated per-worker partial accumulators (reused across layers with zero alloc churn).
@@ -172,7 +172,7 @@ impl Kv8CpuAttnEngine {
     /// Creates a persistent host-RAM attention pool with `threads` workers (including caller).
     pub(crate) fn new(threads: usize) -> Result<Self, EngError> {
         let n_threads = threads.max(1);
-        let pool = Exl3Pool::new(
+        let pool = CpuPool::new(
             n_threads,
             WaitPolicy::SpinThenPark(Duration::from_micros(200)),
         )?;
@@ -895,7 +895,7 @@ mod tests {
         let k_len = payloads[0].len() / 2;
 
         // Measure raw DDR5 sequential read ceiling over the exact K halves of all 2,564 blocks.
-        let raw_pool = Exl3Pool::new(12, WaitPolicy::SpinThenPark(Duration::from_micros(200)))
+        let raw_pool = CpuPool::new(12, WaitPolicy::SpinThenPark(Duration::from_micros(200)))
             .expect("raw pool");
         let raw_iters = 10;
         let t_raw = Instant::now();

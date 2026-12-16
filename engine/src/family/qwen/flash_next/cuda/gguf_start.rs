@@ -22,8 +22,8 @@ use super::{
     phases,
     staged_device::GgufCardDevice,
     staged_moe::{GgufMoeOwner, GgufStep},
-    start::{BuildGuard, ple_threads, register_served_kernels},
 };
+use crate::family::decode_step::flash_runtime::{BuildGuard, ple_threads};
 use crate::{
     EngError,
     family::{
@@ -116,9 +116,7 @@ fn make(
     let index_format = load.context.index_format;
     let began = Instant::now();
     stage("the CUDA context");
-    // The served admission and the Flash-Next kernel registry: how the pack's start opens its card.
     let projector = CudaProjector::new()?;
-    register_served_kernels(projector.context())?;
     let stream = projector.context().stream()?;
     // LEAK: the owners are leaked for the process lifetime, giving the step `'static` borrows.
     // From the first leak a failure leaves the card loaded, so the one-engine flag is pinned here.
@@ -351,7 +349,6 @@ mod feed_tests {
     ) -> (GgufExecutor, DecodeSession) {
         let projector: &'static CudaProjector =
             Box::leak(Box::new(CudaProjector::new().expect("the card")));
-        register_served_kernels(projector.context()).expect("the served kernels");
         let ctx = projector.context();
         let stream: &'static DeviceStream = Box::leak(Box::new(ctx.stream().expect("a stream")));
         let model: &'static GgufModel = Box::leak(Box::new(model));

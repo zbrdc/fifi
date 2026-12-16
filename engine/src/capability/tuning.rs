@@ -28,6 +28,13 @@ pub(crate) enum MemoryTopology {
     // are exercised by tests until an MLX start constructs Unified.
     #[allow(dead_code)]
     CpuOnly { host_budget_bytes: u64 },
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "shared load-time tuner retained pending start wiring"
+        )
+    )]
     Discrete {
         host_budget_bytes: u64,
         devices: Vec<DeviceFacts>,
@@ -212,6 +219,13 @@ pub(crate) fn split_path_name(prefix: &str, splits: Option<usize>, tuned: usize)
 /// best-first (the family derives each with its own qualified machinery
 /// and says why in the source string), plus the value the start uses
 /// today and where that came from.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "shared load-time tuner retained pending start wiring"
+    )
+)]
 #[derive(Clone, Debug)]
 pub(crate) struct Decision {
     pub(crate) name: &'static str,
@@ -221,6 +235,13 @@ pub(crate) struct Decision {
 
 /// The one all-off switch: `Off` keeps every decision at its in-use
 /// value; the plan then states the start's own configuration.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "shared load-time tuner retained pending start wiring"
+    )
+)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) enum TuningMode {
     #[default]
@@ -229,11 +250,25 @@ pub(crate) enum TuningMode {
 }
 
 /// The explicit settings that override any candidate, by decision name.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "shared load-time tuner retained pending start wiring"
+    )
+)]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct TuningOverrides {
     pub(crate) values: Vec<(&'static str, u64)>,
 }
 
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "shared load-time tuner retained pending start wiring"
+    )
+)]
 #[derive(Clone, Debug)]
 pub(crate) struct TuningInput<'a> {
     pub(crate) mode: TuningMode,
@@ -243,6 +278,13 @@ pub(crate) struct TuningInput<'a> {
 }
 
 /// What the tuner decided for one decision and where it came from.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "shared load-time tuner retained pending start wiring"
+    )
+)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Choice {
     pub(crate) name: &'static str,
@@ -255,6 +297,13 @@ pub(crate) struct Choice {
 /// The pure decider. An override wins over every candidate and is named;
 /// mode off keeps the in-use value; an empty candidate list keeps the
 /// in-use value rather than inventing one.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "shared load-time tuner retained pending start wiring"
+    )
+)]
 pub(crate) fn decide(input: &TuningInput<'_>) -> Vec<Choice> {
     input
         .decisions
@@ -302,6 +351,13 @@ pub(crate) fn decide(input: &TuningInput<'_>) -> Vec<Choice> {
 /// value yet. `overrides_known` is false until the settings layer hands
 /// the tuner its explicit keys; the line says so instead of claiming
 /// "none".
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "shared load-time tuner retained pending start wiring"
+    )
+)]
 pub(crate) fn log_line(
     choices: &[Choice],
     input: &TuningInput<'_>,

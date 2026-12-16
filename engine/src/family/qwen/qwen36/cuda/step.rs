@@ -35,7 +35,7 @@
 
 use std::sync::Arc;
 
-use crate::family::exl3::launch::{Launch, MoeDims, RouteBufs};
+use crate::family::decode_step::launch::{Launch, MoeDims, RouteBufs};
 
 use super::{
     dims::{KvMode, StepOptions},

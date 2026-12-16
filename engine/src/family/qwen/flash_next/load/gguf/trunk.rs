@@ -24,10 +24,10 @@ use super::{
 use crate::{
     EngError,
     family::{
-        exl3_pack::layer_name,
-        exl3_tensors::f32_le_bytes,
+        hf_names::layer_name,
         project::cuda::{CudaWeight, CudaWeights},
         recipe::{Global, Role as Wanted, Site, SiteTensor},
+        tensor_bytes::f32_le_bytes,
     },
     kernels::cuda::{CudaContext, QuantTensor},
     weights::{GgufType, dequantize},

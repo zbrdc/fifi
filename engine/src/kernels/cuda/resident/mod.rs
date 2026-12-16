@@ -92,7 +92,6 @@ pub(crate) mod depth_attention;
 pub(crate) mod dflash2_ops;
 pub(crate) mod draft_attention_bf16;
 pub(crate) mod embed;
-pub(crate) mod exl3;
 pub(crate) mod expert_activation;
 pub(crate) mod gdn_conv;
 pub(crate) mod gdn_delta;

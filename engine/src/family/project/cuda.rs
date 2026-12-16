@@ -185,12 +185,6 @@ pub(crate) enum CudaWeight {
     /// native embedding gather read it. The stack depth of a rank-3 tensor rides
     /// `weight.experts()`.
     Native { name: String, weight: NativeWeight },
-    Exl3 {
-        name: String,
-        weight: exl3::Exl3Weight,
-    },
-    /// The routed experts of one projection of one layer, in one bank.
-    Exl3Bank { name: String, bank: exl3::Exl3Bank },
     /// An F32 or F16 tensor copied as read.
     Raw {
         name: String,
@@ -203,7 +197,6 @@ impl CudaWeight {
     pub(crate) fn name(&self) -> &str {
         match self {
             Self::Tiled { name, .. } | Self::Native { name, .. } | Self::Raw { name, .. } => name,
-            Self::Exl3 { name, .. } | Self::Exl3Bank { name, .. } => name,
         }
     }
 
@@ -212,8 +205,6 @@ impl CudaWeight {
             Self::Tiled { weight, .. } => vec![weight.buffer()],
             Self::Native { weight, .. } => vec![weight.buffer()],
             Self::Raw { buffer, .. } => vec![buffer],
-            Self::Exl3 { weight, .. } => weight.device_buffers().collect(),
-            Self::Exl3Bank { bank, .. } => bank.device_buffers().collect(),
         }
     }
 
@@ -225,8 +216,6 @@ impl CudaWeight {
             Self::Tiled { weight, .. } => weight.buffer().bytes(),
             Self::Native { weight, .. } => weight.buffer().bytes(),
             Self::Raw { buffer, .. } => buffer.bytes(),
-            Self::Exl3 { weight, .. } => weight.device_bytes(),
-            Self::Exl3Bank { bank, .. } => bank.device_bytes(),
         }
     }
 
@@ -296,27 +285,6 @@ impl CudaWeights {
         if layout != WeightLayout::Native {
             return Err(EngError::Checkpoint(
                 "native load has no native matrices".into(),
-            ));
-        }
-        Ok(loaded)
-    }
-
-    /// Own an explicit EXL3 load after its source adapter checked the stored metadata.
-    pub(crate) fn from_exl3(weights: Vec<CudaWeight>) -> Result<Self, EngError> {
-        let mut loaded = Self {
-            weights,
-            index: HashMap::new(),
-            times: LoadTimes::default(),
-        };
-        let names: Vec<_> = loaded.weights.iter().map(CudaWeight::name).collect();
-        loaded.index = load_index(&names)?;
-        if !loaded
-            .weights
-            .iter()
-            .any(|weight| weight.kind() == TensorKind::Exl3)
-        {
-            return Err(EngError::Checkpoint(
-                "EXL3 load has no EXL3 matrices".into(),
             ));
         }
         Ok(loaded)
@@ -402,7 +370,6 @@ pub(crate) enum TensorKind {
     Tiled,
     Native,
     Raw,
-    Exl3,
 }
 
 impl CudaWeight {
@@ -411,7 +378,6 @@ impl CudaWeight {
             Self::Tiled { .. } => TensorKind::Tiled,
             Self::Native { .. } => TensorKind::Native,
             Self::Raw { .. } => TensorKind::Raw,
-            Self::Exl3 { .. } | Self::Exl3Bank { .. } => TensorKind::Exl3,
         }
     }
 }
@@ -429,11 +395,6 @@ pub(crate) fn load_layout<'a>(
             TensorKind::Tiled => WeightLayout::Tiled,
             TensorKind::Native => WeightLayout::Native,
             TensorKind::Raw => continue,
-            TensorKind::Exl3 => {
-                return Err(EngError::Checkpoint(format!(
-                    "tensor {name} is an EXL3 matrix: the resident GGUF step has no layout for it"
-                )));
-            }
         };
         let earlier = layout.replace(this);
         if earlier.is_some_and(|earlier| earlier != this) {
@@ -1108,11 +1069,6 @@ impl Projector for CudaProjector {
 fn tiled<'w>(weight: &'w CudaWeight, operation: &str) -> Result<&'w TiledWeight, EngError> {
     match weight {
         CudaWeight::Tiled { weight, .. } => Ok(weight),
-        CudaWeight::Exl3 { name, .. } | CudaWeight::Exl3Bank { name, .. } => {
-            Err(EngError::Checkpoint(format!(
-                "tensor {name} is EXL3; cuda {operation} reads tiles"
-            )))
-        }
         CudaWeight::Native { name, .. } => Err(EngError::Checkpoint(format!(
             "tensor {name} is loaded in the native layout; cuda {operation} reads tiles"
         ))),
@@ -1534,9 +1490,6 @@ fn matrix_shape(tensor: &GgufTensor) -> Result<(usize, usize), EngError> {
     Ok((n_rows, k))
 }
 
-pub(crate) mod exl3;
-pub(crate) use exl3::{Exl3JobsIo, Exl3MatrixView};
-pub(crate) mod exl3_jobs;
 pub(crate) mod matrix;
 #[cfg(test)]
 mod model_tests;

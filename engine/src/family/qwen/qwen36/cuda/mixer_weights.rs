@@ -10,10 +10,9 @@
 //! Native load; `new` takes the session's layout and refuses a tensor of the other layout by name,
 //! so a mixed load cannot reach a launch (beside `CudaWeights::layout`'s own mixed refusal). The
 //! Native rows%4 rule is `mixer_geometry::check_native_dense`.
-use crate::family::exl3::layer_table::LayerTable;
-
+use crate::family::decode_step::dense_spec::{DenseSpec, check_dense};
+use crate::family::decode_step::layer_table::LayerTable;
 use crate::family::decode_step::mixer_geometry::{MixerGeometry, check_native_dense};
-use crate::family::exl3::source::{DenseSpec, check_dense};
 use crate::{
     EngError,
     family::{
@@ -206,11 +205,6 @@ pub(super) fn dense_weight<'w>(
         (Some(CudaWeight::Native { .. }), WeightLayout::Tiled) => Err(EngError::Checkpoint(
             format!("mixer weights: {name} is loaded in the native layout, the step runs tiled"),
         )),
-        (Some(CudaWeight::Exl3 { .. } | CudaWeight::Exl3Bank { .. }), _) => {
-            Err(EngError::Checkpoint(format!(
-                "mixer weights: {name} is an EXL3 matrix; the GGUF step serves GGUF blocks"
-            )))
-        }
         (Some(CudaWeight::Raw { .. }), _) | (None, _) => Err(EngError::Checkpoint(format!(
             "mixer weights: {name} is not a quantized tensor"
         ))),

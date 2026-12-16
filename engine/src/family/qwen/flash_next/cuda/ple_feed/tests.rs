@@ -1,39 +1,36 @@
 //! The PLE feed against the recorded real rows of the committed n-gram fixture and an independent
 //! fp64 evaluation of the step.
 //!
-//! - Rows: the sparse n-gram file with the real header and the 80 real rows of a five-token prompt
-//!   (`tests/fixtures/flash_next_exl3_ngram`). Hashing the prompt must land on the recorded global
-//!   rows, and the rows read back must decode to the recorded bits.
+//! - Rows: `tests/fixtures/flash_next_exl3_ngram` carries the real hash metadata and the 80 real
+//!   decoded rows of a five-token prompt. Hashing the prompt must land on the recorded global rows,
+//!   and the gathered rows must match the recorded decoded bits.
 //! - Numbers: the update of five tokens on small synthetic projections must agree with an fp64
 //!   reimplementation of the step written from the design (not from `ple::step`), history and
 //!   convolution ring included.
-//! - Real pack (ignored): `FIFI_FLASH_NEXT_EXL3_PACK` names the full local pack; the same rows come
-//!   from the 30 GiB table, and the real PLE projections of layer 1 run through the feed.
 
-use std::path::Path;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+
+use serde_json::Value;
 
 use super::super::{
     driver::TokenFeeds, feeds::RowReader, pack_feeds::PackFeeds, testkit::checkpoint,
 };
 use super::{
-    FixedProjection, Gathered, HostMatrix, HostProjection, NgramRows, PleFeed, PleKeyValue,
+    FixedProjection, Gathered, HostMatrix, HostProjection, NgramRowSource, PleFeed, PleKeyValue,
     PleProjection, PleVectors,
 };
-use crate::family::exl3_pack::EMBED_NAME;
+use crate::family::hf_names::EMBED_NAME;
 use crate::{
     EngError,
-    family::qwen::flash_next::ple::{PleDims, PleShape},
-    storage_guard::LocalGuard,
-    weights::exl3::{
-        ngram::ROW_DIM,
-        ngram_file::{
-            NgramFile,
-            tests::{DECODED, KEY, LAYOUT, manifest_integers, write_table},
-        },
-    },
+    family::qwen::flash_next::ple::{PleDims, PleShape, ROW_DIM},
 };
+
+const MANIFEST_JSON: &str =
+    include_str!("../../../../../../tests/fixtures/flash_next_exl3_ngram/manifest.json");
+const DECODED: &[u8] =
+    include_bytes!("../../../../../../tests/fixtures/flash_next_exl3_ngram/decoded_f32.bin");
 
 const PROMPT: [u32; 5] = [760, 6511, 314, 9338, 369];
 const EOS: u32 = 248_044;
@@ -82,15 +79,112 @@ fn host(shape: &PleShape) -> (PleVectors, HostProjection) {
     (vectors, projection)
 }
 
-fn feed_on(dir: &Path, hidden: u32) -> PleFeed {
-    let path = dir.join("ngram_embedding.safetensors");
-    write_table(&path);
-    let file = NgramFile::open(&path, &LocalGuard::new().unwrap(), KEY, LAYOUT).unwrap();
+fn manifest_integers(key: &str) -> Vec<i64> {
+    let manifest: Value = serde_json::from_str(MANIFEST_JSON).expect("manifest json");
+    manifest[key]
+        .as_array()
+        .expect("manifest integer array")
+        .iter()
+        .map(|v| v.as_i64().expect("i64"))
+        .collect()
+}
+
+fn manifest_row_count() -> u64 {
+    let manifest: Value = serde_json::from_str(MANIFEST_JSON).expect("manifest json");
+    manifest["ngram_metadata"]["rows"]
+        .as_str()
+        .expect("rows string")
+        .parse()
+        .expect("rows u64")
+}
+
+struct FixtureNgramRows {
+    total_rows: u64,
+    multipliers: Vec<i64>,
+    vocab: Vec<i64>,
+    offsets: Vec<i64>,
+    rows: HashMap<u64, usize>,
+}
+
+impl FixtureNgramRows {
+    fn fixture() -> Arc<Self> {
+        let recorded = manifest_integers("global_rows");
+        let rows = recorded
+            .iter()
+            .enumerate()
+            .map(|(idx, &id)| (id as u64, idx))
+            .collect();
+        Arc::new(Self {
+            total_rows: manifest_row_count(),
+            multipliers: manifest_integers("layer_multipliers"),
+            vocab: manifest_integers("head_vocab_sizes"),
+            offsets: manifest_integers("head_offsets"),
+            rows,
+        })
+    }
+
+    fn decode(&self, row: u64) -> Result<Vec<f32>, EngError> {
+        if row >= self.total_rows {
+            return Err(EngError::Checkpoint(format!(
+                "n-gram row {row} is outside the {} table rows",
+                self.total_rows
+            )));
+        }
+        Ok(match self.rows.get(&row) {
+            Some(&idx) => (0..ROW_DIM)
+                .map(|pos| {
+                    let at = (idx * ROW_DIM + pos) * 4;
+                    f32::from_le_bytes(DECODED[at..at + 4].try_into().unwrap())
+                })
+                .collect(),
+            // Sparse fixture holes (for unrecorded tokens such as EOS) read as zero bias.
+            None => vec![0.0; ROW_DIM],
+        })
+    }
+}
+
+impl NgramRowSource for Arc<FixtureNgramRows> {
+    fn row_count(&self) -> u64 {
+        self.total_rows
+    }
+
+    fn row(&self, row: u64) -> Result<Vec<f32>, EngError> {
+        self.decode(row)
+    }
+
+    fn multipliers(&self) -> &[i64] {
+        &self.multipliers
+    }
+
+    fn vocab(&self) -> &[i64] {
+        &self.vocab
+    }
+
+    fn offsets(&self) -> &[i64] {
+        &self.offsets
+    }
+
+    fn reader(&self, threads: usize) -> Result<RowReader, EngError> {
+        let table = Arc::clone(self);
+        RowReader::with_reader(
+            Arc::new(move |rows: &[u64]| {
+                let mut out = Vec::with_capacity(rows.len() * ROW_DIM);
+                for &row in rows {
+                    out.extend(table.decode(row)?);
+                }
+                Ok(out)
+            }),
+            threads,
+        )
+    }
+}
+
+fn feed_on(hidden: u32) -> PleFeed {
     let shape = PleShape::new(dims(hidden)).unwrap();
     let (vectors, projection) = host(&shape);
     PleFeed::new(
         shape,
-        NgramRows::new(file).unwrap(),
+        FixtureNgramRows::fixture(),
         vectors,
         Box::new(projection),
     )
@@ -124,8 +218,7 @@ fn feed_prompt(feed: &mut PleFeed, hidden: usize) -> Vec<(Vec<u64>, Gathered, Ve
 
 #[test]
 fn the_prompt_hashes_to_the_recorded_rows_and_they_decode_to_the_recorded_bits() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut feed = feed_on(dir.path(), 8);
+    let mut feed = feed_on(8);
     let recorded_rows = manifest_integers("global_rows");
     for (index, (globals, gathered, _)) in feed_prompt(&mut feed, 8).iter().enumerate() {
         let want: Vec<u64> = recorded_rows[index * 16..(index + 1) * 16]
@@ -243,8 +336,7 @@ fn relative_l2(got: &[f32], want: &[f64]) -> f64 {
 #[test]
 fn five_updates_agree_with_the_fp64_step_including_history_and_ring() {
     let hidden = 8usize;
-    let dir = tempfile::tempdir().unwrap();
-    let mut feed = feed_on(dir.path(), hidden as u32);
+    let mut feed = feed_on(hidden as u32);
     let d = feed.shape.dims();
     let mut reference = Reference { normed: Vec::new() };
     let (vectors, projection) = host(&feed.shape);
@@ -266,9 +358,8 @@ fn five_updates_agree_with_the_fp64_step_including_history_and_ring() {
 #[test]
 fn a_failed_update_leaves_the_history_and_ring_alone() {
     let hidden = 8usize;
-    let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let mut feed = feed_on(dir_a.path(), hidden as u32);
-    let mut fresh = feed_on(dir_b.path(), hidden as u32);
+    let mut feed = feed_on(hidden as u32);
+    let mut fresh = feed_on(hidden as u32);
     let plan = feed.plan(PROMPT[0]).unwrap();
     let gathered = feed.gather(&plan).unwrap();
     let stream = values(BRANCHES * hidden, 40, 1.0);
@@ -291,8 +382,7 @@ fn a_failed_update_leaves_the_history_and_ring_alone() {
 #[test]
 fn end_of_sequence_clears_the_history_and_reset_restarts_the_sequence() {
     let hidden = 8usize;
-    let dir = tempfile::tempdir().unwrap();
-    let mut feed = feed_on(dir.path(), hidden as u32);
+    let mut feed = feed_on(hidden as u32);
     let stream = values(BRANCHES * hidden, 7, 1.0);
     let plan = feed.plan(PROMPT[0]).unwrap();
     let gathered = feed.gather(&plan).unwrap();
@@ -310,49 +400,6 @@ fn end_of_sequence_clears_the_history_and_reset_restarts_the_sequence() {
     assert_eq!(first, again, "a reset feed repeats the first token");
 }
 
-#[test]
-#[ignore = "opens the full local Flash-Next pack in FIFI_FLASH_NEXT_EXL3_PACK (30 GiB n-gram table)"]
-fn the_real_table_gives_the_recorded_rows_and_the_real_projections_run() {
-    use crate::family::qwen::flash_next::load::pack_files::FlashPackFiles;
-    let dir = std::env::var_os("FIFI_FLASH_NEXT_EXL3_PACK").expect("FIFI_FLASH_NEXT_EXL3_PACK");
-    let files = FlashPackFiles::open(Path::new(&dir)).expect("open the pack");
-    let (shape, _) =
-        crate::family::qwen::flash_next::load::model_shape(&files.checkpoint.model_config)
-            .expect("model shape");
-    let layer = shape.ple_layer;
-    let (vectors, projection) =
-        PleVectors::read(&files.checkpoint.source, layer, &shape.ple, 8).expect("PLE tensors");
-    let rows = NgramRows::new(files.ngram).expect("n-gram rows");
-    let hidden = shape.ple.dims().hidden as usize;
-    let mut feed = PleFeed::new(shape.ple, rows, vectors, Box::new(projection));
-    let recorded_rows = manifest_integers("global_rows");
-    for (index, &token) in PROMPT.iter().enumerate() {
-        let plan = feed.plan(token).unwrap();
-        let started = std::time::Instant::now();
-        let gathered = feed.gather(&plan).unwrap();
-        eprintln!("token {token}: 16 rows in {:?}", started.elapsed());
-        for head in 0..16 {
-            let row = recorded_rows[index * 16 + head] as u64;
-            let got = gathered.get(row).expect("the recorded row");
-            let exact = recorded(index, head);
-            assert!(
-                got.iter()
-                    .zip(&exact)
-                    .all(|(a, b)| a.to_bits() == b.to_bits())
-            );
-        }
-        let stream = values(BRANCHES * hidden, 90 + index, 1.0);
-        let started = std::time::Instant::now();
-        let update = feed.update(token, &gathered, &stream).unwrap();
-        eprintln!("token {token}: update in {:?}", started.elapsed());
-        assert_eq!(update.len(), BRANCHES * hidden);
-        assert!(update.iter().all(|v| v.is_finite()));
-    }
-}
-
-/// A route that counts its calls and can be made to fail; the step must call it once per update
-/// (the keys and the value of one embedding come from one `project`), and a failure must leave the
-/// state alone.
 struct Counting {
     inner: HostProjection,
     calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -371,11 +418,7 @@ impl PleProjection for Counting {
 
 #[test]
 fn the_projection_route_is_called_once_per_update_and_its_failure_is_not_applied() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("ngram_embedding.safetensors");
-    write_table(&path);
     let build = |fail: bool, calls: &std::sync::Arc<std::sync::atomic::AtomicUsize>| {
-        let file = NgramFile::open(&path, &LocalGuard::new().unwrap(), KEY, LAYOUT).unwrap();
         let shape = PleShape::new(dims(8)).unwrap();
         let (vectors, inner) = host(&shape);
         let route = Counting {
@@ -383,16 +426,11 @@ fn the_projection_route_is_called_once_per_update_and_its_failure_is_not_applied
             calls: calls.clone(),
             fail,
         };
-        PleFeed::new(
-            shape,
-            NgramRows::new(file).unwrap(),
-            vectors,
-            Box::new(route),
-        )
+        PleFeed::new(shape, FixtureNgramRows::fixture(), vectors, Box::new(route))
     };
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut feed = build(false, &calls);
-    let mut reference = feed_on(dir.path(), 8);
+    let mut reference = feed_on(8);
     let stream = values(BRANCHES * 8, 11, 1.0);
     let plan = feed.plan(PROMPT[0]).unwrap();
     let gathered = feed.gather(&plan).unwrap();
@@ -516,10 +554,6 @@ fn the_chunk_product_is_bit_identical_to_the_per_token_projections() {
 
 #[test]
 fn the_batched_chunk_equals_the_per_token_steps_on_the_recorded_rows() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("ngram_embedding.safetensors");
-    write_table(&path);
-    let open = || NgramFile::open(&path, &LocalGuard::new().unwrap(), KEY, LAYOUT).unwrap();
     let shape = PleShape::new(dims(8)).unwrap();
 
     // The reference: the live per-token route, capturing each embedding the step projects.
@@ -529,12 +563,7 @@ fn the_batched_chunk_equals_the_per_token_steps_on_the_recorded_rows() {
         inner,
         seen: Arc::clone(&seen),
     };
-    let mut reference = PleFeed::new(
-        shape,
-        NgramRows::new(open()).unwrap(),
-        vectors,
-        Box::new(route),
-    );
+    let mut reference = PleFeed::new(shape, FixtureNgramRows::fixture(), vectors, Box::new(route));
     let mut per_token = Vec::new();
     for (index, &token) in PROMPT.iter().enumerate() {
         let plan = reference.plan(token).unwrap();
@@ -549,7 +578,7 @@ fn the_batched_chunk_equals_the_per_token_steps_on_the_recorded_rows() {
     let fixed = Rc::new(FixedProjection::new());
     let mut batched = PleFeed::with_fixed(
         shape,
-        NgramRows::new(open()).unwrap(),
+        FixtureNgramRows::fixture(),
         vectors,
         Rc::clone(&fixed),
     );
@@ -611,17 +640,13 @@ fn the_packed_chunk_embeddings_match_the_per_token_step_embeddings() {
     // vectors from (plan_after + gather + concat, unscaled); the per-token step builds its
     // own from `plan` + `gather`. Pin the two together bit for bit — they agree because
     // `WEIGHT_SCALE` is one and both concatenate the same gathered rows in the same order.
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("ngram_embedding.safetensors");
-    write_table(&path);
-    let open = || NgramFile::open(&path, &LocalGuard::new().unwrap(), KEY, LAYOUT).unwrap();
     let shape = PleShape::new(dims(8)).unwrap();
 
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (vectors, inner) = host(&shape);
     let mut reference = PleFeed::new(
         shape,
-        NgramRows::new(open()).unwrap(),
+        FixtureNgramRows::fixture(),
         vectors,
         Box::new(Capturing {
             inner,
@@ -639,7 +664,7 @@ fn the_packed_chunk_embeddings_match_the_per_token_step_embeddings() {
     let (vectors, _projection) = host(&shape);
     let packed = PleFeed::with_fixed(
         shape,
-        NgramRows::new(open()).unwrap(),
+        FixtureNgramRows::fixture(),
         vectors,
         Rc::new(FixedProjection::new()),
     );
@@ -663,7 +688,6 @@ fn the_packed_chunk_embeddings_match_the_per_token_step_embeddings() {
 
 #[test]
 fn bulk_pack_feeds_match_ordered_steps_across_resume_and_eos() {
-    let dir = tempfile::tempdir().unwrap();
     let hidden = 2;
     let vocab = EOS + 1;
     let source = Box::leak(Box::new(checkpoint(&[(
@@ -672,8 +696,8 @@ fn bulk_pack_feeds_match_ordered_steps_across_resume_and_eos() {
         vec![vocab, hidden],
         vec![0; (vocab * hidden * 2) as usize],
     )])));
-    let baseline = feed_on(dir.path(), hidden);
-    let bulk = feed_on(dir.path(), hidden);
+    let baseline = feed_on(hidden);
+    let bulk = feed_on(hidden);
     let reader = bulk.rows().reader(2).unwrap();
     let mut serial = PackFeeds::new(source, baseline, hidden as usize, BRANCHES, None);
     let mut batched = PackFeeds::new(source, bulk, hidden as usize, BRANCHES, Some(reader));
@@ -732,8 +756,8 @@ fn stream_of(hidden: usize, token: u32) -> Vec<f32> {
 }
 
 /// A feed whose history and ring come from stepping `fed` one token at a time.
-fn stepped_feed(dir: &Path, hidden: u32, fed: &[u32]) -> PleFeed {
-    let mut feed = feed_on(dir, hidden);
+fn stepped_feed(hidden: u32, fed: &[u32]) -> PleFeed {
+    let mut feed = feed_on(hidden);
     for &token in fed {
         let plan = feed.plan(token).unwrap();
         let gathered = feed.gather(&plan).unwrap();
@@ -752,7 +776,6 @@ fn a_chunk_row_plans_against_the_history_the_step_gives_it_wherever_eos_falls() 
     // `plan_after` is what the serial chunk path plans each row with. It must pick the rows the
     // per-token step picks: the end-of-sequence token empties the history, so the token after
     // it hashes against no previous tokens whatever came before.
-    let dir = tempfile::tempdir().unwrap();
     let hidden = 8u32;
     let chunks: [&[u32]; 7] = [
         &[PROMPT[2], EOS, PROMPT[3], PROMPT[4]],
@@ -774,8 +797,8 @@ fn a_chunk_row_plans_against_the_history_the_step_gives_it_wherever_eos_falls() 
     ];
     for fed in committed {
         for chunk in chunks {
-            let planned = stepped_feed(dir.path(), hidden, fed);
-            let mut stepper = stepped_feed(dir.path(), hidden, fed);
+            let planned = stepped_feed(hidden, fed);
+            let mut stepper = stepped_feed(hidden, fed);
             for (index, &token) in chunk.iter().enumerate() {
                 let by_step = local_rows(&stepper.plan(token).unwrap());
                 let by_chunk = local_rows(&planned.plan_after(&chunk[..index], token).unwrap());
@@ -802,7 +825,7 @@ fn a_chunk_row_plans_against_the_history_the_step_gives_it_wherever_eos_falls() 
 
 /// A `PackFeeds` over a fixture n-gram table and a zero BF16 embedding table, with the row pool
 /// when `reader` is set. The checkpoint is leaked: the feeds borrow it for the process.
-fn pack_feeds(dir: &Path, hidden: u32, reader: Option<RowReader>) -> PackFeeds {
+fn pack_feeds(hidden: u32, reader: Option<RowReader>) -> PackFeeds {
     let vocab = EOS + 1;
     let source = Box::leak(Box::new(checkpoint(&[(
         EMBED_NAME,
@@ -810,18 +833,12 @@ fn pack_feeds(dir: &Path, hidden: u32, reader: Option<RowReader>) -> PackFeeds {
         vec![vocab, hidden],
         vec![0; (vocab * hidden * 2) as usize],
     )])));
-    PackFeeds::new(
-        source,
-        feed_on(dir, hidden),
-        hidden as usize,
-        BRANCHES,
-        reader,
-    )
+    PackFeeds::new(source, feed_on(hidden), hidden as usize, BRANCHES, reader)
 }
 
 /// The feed's pooled reader, as `build_driver` makes it.
-fn pooled(dir: &Path, hidden: u32) -> RowReader {
-    let feed = feed_on(dir, hidden);
+fn pooled(hidden: u32) -> RowReader {
+    let feed = feed_on(hidden);
     feed.rows().reader(2).unwrap()
 }
 
@@ -880,11 +897,10 @@ fn feed_chunk_three_ways(
 
 #[test]
 fn bulk_and_serial_chunks_and_per_token_steps_agree_bit_for_bit_with_eos_mid_chunk() {
-    let dir = tempfile::tempdir().unwrap();
     let hidden = 2u32;
-    let mut stepped = pack_feeds(dir.path(), hidden, None);
-    let mut serial = pack_feeds(dir.path(), hidden, None);
-    let mut bulk = pack_feeds(dir.path(), hidden, Some(pooled(dir.path(), hidden)));
+    let mut stepped = pack_feeds(hidden, None);
+    let mut serial = pack_feeds(hidden, None);
+    let mut bulk = pack_feeds(hidden, Some(pooled(hidden)));
     // The first chunk opens with a history of zero tokens; the later chunks open on the
     // histories the earlier ones left, one of them ending on EOS.
     let chunks: [&[u32]; 6] = [
@@ -904,13 +920,9 @@ fn bulk_and_serial_chunks_and_per_token_steps_agree_bit_for_bit_with_eos_mid_chu
 fn a_failed_bulk_read_fails_that_chunk_alone_and_the_retry_matches_the_serial_chunk() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let dir = tempfile::tempdir().unwrap();
     let hidden = 2u32;
     // A pool whose first read fails and whose later reads decode the real rows.
-    let path = dir.path().join("ngram_embedding.safetensors");
-    write_table(&path);
-    let file = NgramFile::open(&path, &LocalGuard::new().unwrap(), KEY, LAYOUT).unwrap();
-    let table = Arc::new(NgramRows::new(file).unwrap());
+    let table = FixtureNgramRows::fixture();
     let failed_once = Arc::new(AtomicBool::new(false));
     let reader = RowReader::with_reader(
         Arc::new({
@@ -921,7 +933,7 @@ fn a_failed_bulk_read_fails_that_chunk_alone_and_the_retry_matches_the_serial_ch
                 }
                 let mut out = Vec::with_capacity(rows.len() * ROW_DIM);
                 for &row in rows {
-                    out.extend(table.row(row)?);
+                    out.extend(table.decode(row)?);
                 }
                 Ok(out)
             }
@@ -929,9 +941,9 @@ fn a_failed_bulk_read_fails_that_chunk_alone_and_the_retry_matches_the_serial_ch
         2,
     )
     .unwrap();
-    let mut bulk = pack_feeds(dir.path(), hidden, Some(reader));
-    let mut serial = pack_feeds(dir.path(), hidden, None);
-    let mut stepped = pack_feeds(dir.path(), hidden, None);
+    let mut bulk = pack_feeds(hidden, Some(reader));
+    let mut serial = pack_feeds(hidden, None);
+    let mut stepped = pack_feeds(hidden, None);
     let first: &[u32] = &[PROMPT[0], PROMPT[1]];
     let chunk: &[u32] = &[PROMPT[2], EOS, PROMPT[3], PROMPT[4]];
 
@@ -950,9 +962,8 @@ fn a_failed_bulk_read_fails_that_chunk_alone_and_the_retry_matches_the_serial_ch
 
 #[test]
 fn the_feed_profile_survives_unprofiled_calls_until_it_is_taken() {
-    let dir = tempfile::tempdir().unwrap();
     let hidden = 2u32;
-    let mut feeds = pack_feeds(dir.path(), hidden, Some(pooled(dir.path(), hidden)));
+    let mut feeds = pack_feeds(hidden, Some(pooled(hidden)));
     let chunk = [PROMPT[0], PROMPT[1], PROMPT[2]];
     feeds.begin_chunk(&chunk, true).unwrap();
     for &token in &chunk {

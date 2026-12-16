@@ -232,7 +232,6 @@ const CUDA_SOURCES: &[&str] = &[
     "src/kernels/cuda/native/resident/embed.cu",
     "src/kernels/cuda/native/resident/moe_combine.cu",
     "src/kernels/cuda/native/resident/moe_heat_tally.cu",
-    "src/kernels/cuda/native/resident/exl3.cu",
     "src/kernels/cuda/native/resident/swiglu_pack.cu",
     "src/kernels/cuda/native/resident/add_norm_pack.cu",
     "src/kernels/cuda/native/resident/quantize_q8_1.cu",
@@ -378,10 +377,6 @@ const CUDA_HEADERS: &[&str] = &[
     "src/kernels/cuda/native/resident/dflash2_ops.h",
     "src/kernels/cuda/native/resident/draft_attention_bf16.h",
     "src/kernels/cuda/native/resident/embed.h",
-    "src/kernels/cuda/native/resident/exl3.h",
-    "src/kernels/cuda/native/resident/exl3_rotate_butterfly.h",
-    "src/kernels/cuda/native/resident/exl3_rotate_pair.h",
-    "src/kernels/cuda/native/resident/exl3_rotate_wide.h",
     "src/kernels/cuda/native/resident/gdn_conv.h",
     "src/kernels/cuda/native/resident/multi_row.h",
     "src/kernels/cuda/native/resident/gdn_delta.h",
@@ -584,10 +579,6 @@ fn build_cuda() {
     // turns it on DOES contain the arm and its receipt.
     if std::env::var_os("CARGO_FEATURE_CUDA_ARMS_QUALIFICATION").is_some() {
         build.define("INFERENCE_CUDA_ARMS_QUALIFICATION", None);
-    }
-    // The deliberately wrong input-rotation variants of the EXL3 job-table mutation tests.
-    if std::env::var_os("CARGO_FEATURE_CUDA_EXL3_ROTATE_MUTANTS").is_some() {
-        build.define("INFERENCE_CUDA_EXL3_ROTATE_MUTANTS", None);
     }
     // The deliberately wrong variants of the conv prefill and narrow-block scan kernels of the GDN mutation
     // tests (resident/gdn_mutants.h). Without the feature no kernel contains a mutant branch.
@@ -1308,7 +1299,6 @@ fn cuda_native_fingerprint(toolkit: &CudaToolkit, archs: &[String]) -> Option<St
         "CARGO_FEATURE_CUDA_FAULT_QUALIFICATION",
         "CARGO_FEATURE_CUDA_Q8_REFERENCE",
         "CARGO_FEATURE_CUDA_ARMS_QUALIFICATION",
-        "CARGO_FEATURE_CUDA_EXL3_ROTATE_MUTANTS",
         "CARGO_FEATURE_CUDA_GDN_MUTANTS",
     ];
     for key in env_keys {

@@ -688,28 +688,6 @@ impl ExpertRecordStore for RingRecords {
 }
 
 impl RingRecords {
-    /// A single-slot lane over the same index with its own checkout pool and fill lock.
-    /// Demand reads can proceed even while this lane has a read in flight.
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    pub(crate) fn one_slot_reader(&self, mem: &'static mut [u8]) -> Result<Self, EngError> {
-        let span = NonZeroU64::new(align_up_sector(self.record_bytes) + SECTOR)
-            .ok_or_else(|| index_arithmetic_overflow("slot span"))?;
-        let slots = NonZeroUsize::MIN;
-        let ring = ODirectRing::new(slots, span, mem).map_err(EngError::Checkpoint)?;
-        Ok(Self {
-            addressing: Arc::clone(&self.addressing),
-            ring: Arc::new(Mutex::new(ring)),
-            layers: self.layers,
-            experts_per_layer: self.experts_per_layer,
-            record_bytes: self.record_bytes,
-            slots: 1,
-            shard_open: self.shard_open,
-            max_wait: self.max_wait,
-            pool: ReadPool::spawn(1)?,
-            fill_lock: Mutex::new(()),
-        })
-    }
-
     /// Fills a batch through the read pool — dispatch, reap, lease — the
     /// shape both addressings share; the per-mode work lives in
     /// [`Self::fill_flat`] and [`Self::fill_spans`]. On error the batch's

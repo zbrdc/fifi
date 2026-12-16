@@ -10,7 +10,7 @@ mod tests;
 
 use crate::{
     EngError,
-    family::{exl3_pack::layer_name, project::cuda::CudaWeight, recipe::Role},
+    family::{hf_names::layer_name, project::cuda::CudaWeight, recipe::Role},
     kernels::cuda::{CHUNK_LIMIT, CudaContext, DeviceStream},
     weights::{GgufType, dequantize},
 };

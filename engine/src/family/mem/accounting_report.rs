@@ -915,4 +915,43 @@ mod backing_tally_tests {
         assert_eq!(owner.owned_rows().len(), 1);
         assert_eq!(owner.owned_rows()[0].physical_bytes, 64);
     }
+
+    /// The rows an owner states carry the arenas' own bytes and nothing it cannot prove: an
+    /// absent occupancy is not a zero. (Relocated from retired EXL3 `flash_next/cuda/device.rs`.)
+    #[test]
+    fn the_rows_state_only_what_the_arenas_back() {
+        use crate::family::mem::accounting_report::AccountingSlot;
+        use crate::family::mem::resource_ledger::ResourceCategory;
+
+        let slot = AccountingSlot::new();
+        slot.set_worker_instance("w1");
+        assert!(slot.publish_arena_backing(4096, 2048));
+        let report = slot.latest().expect("a published snapshot");
+        assert_eq!(report.worker_instance_id, "w1");
+        assert_eq!(report.allocation_generation, 1);
+        let kv = report
+            .row(
+                crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv,
+            )
+            .expect("the state arena row");
+        assert_eq!(kv.backed_bytes, 4096);
+        assert!(kv.occupied_bytes.is_none() && kv.live_bytes.is_none());
+        let workspace = report
+            .row(
+                crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::ExecutionWorkspace,
+            )
+            .expect("the scratch arena row");
+        assert_eq!(workspace.backed_bytes, 2048);
+        assert!(
+            !report.authorizes(
+                crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv
+            ),
+            "a row that cannot account for its occupancy authorizes nothing"
+        );
+        // An unchanged device publishes once.
+        assert!(!slot.publish_arena_backing(4096, 2048));
+    }
 }

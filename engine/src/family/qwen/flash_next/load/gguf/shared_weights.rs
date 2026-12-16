@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     EngError,
-    family::{exl3_pack::layer_name, project::cuda::CudaWeight, recipe::Role},
+    family::{hf_names::layer_name, project::cuda::CudaWeight, recipe::Role},
     kernels::cuda::{CudaContext, resident::matvec_q::QuantType},
 };
 

@@ -392,9 +392,9 @@ fn split_gguf_expert_fixture_builds_valid_q8_records() {
 fn persistent_routed_synthetic_hits_eviction_and_poison() {
     use super::routed::PersistentRouted;
     use crate::family::{
-        exl3::{
+        decode_step::{
             launch::{MoeDims, RouteBufs},
-            moe::{Exl3MoeBufs, Scratch},
+            moe_bufs::MoeBufs as Exl3MoeBufs,
         },
         recipe::Role,
     };
@@ -454,11 +454,6 @@ fn persistent_routed_synthetic_hits_eviction_and_poison() {
         shared_gu: range(&dummy),
         shared_act: range(&dummy),
         shared_out: range(&shared),
-        scratch: Scratch {
-            xh: range(&dummy),
-            z: range(&dummy),
-            flag: range(&dummy),
-        },
     };
     let mut bank = PersistentRouted::new(&ctx, &stream, &model, 0..1, dims.top_k + 1).unwrap();
     let write_ids = |values: &[i32]| {
@@ -2495,7 +2490,7 @@ fn checkpoint_delta_out_q6_grouped_activation_matches_host() {
     };
     assert_eq!(
         name,
-        crate::family::exl3_pack::layer_name(0, "linear_attn.out_proj")
+        crate::family::hf_names::layer_name(0, "linear_attn.out_proj")
     );
     let input_bytes: Vec<u8> = inputs.iter().flat_map(|v| v.to_ne_bytes()).collect();
     let grouped = ctx.allocate(input_bytes.len()).unwrap();

@@ -6,26 +6,29 @@
 //! module.
 
 use crate::family::device_budget::KvPlan;
-use crate::family::exl3_pack::{Marker, PackReport};
 use crate::family::mem::moe_context::*;
+use crate::family::qwen::flash_next::load::model_shape;
 use crate::family::qwen::flash_next::moe::load_plan::FlashLoadPlan;
 use crate::family::qwen::flash_next::moe::tier_plan::TierShape;
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 const CONFIG: &[u8] =
     include_bytes!("../../../../../../tests/fixtures/qwen3_8_flash_next_config.json");
 
-fn pack_report(trunk: u64) -> PackReport {
+fn load_plan(trunk_bytes: u64, ngram_bytes: u64, card: TierInputs) -> FlashLoadPlan {
+    let (model, kinds) = model_shape(CONFIG).unwrap();
     let experts = 24_576 * EXPERT_BYTES;
-    let embedding = 248_320u64 * 2560 * 2;
-    PackReport {
-        device_bytes: experts + embedding + trunk,
-        expert_bytes: experts,
-        matrices: 74_041,
-        rates: BTreeMap::new(),
-        codebook: Marker::Mul1,
-    }
+    let embedding_bytes = (model.vocab as u64) * (model.moe.hidden as u64 * 2);
+    let shape =
+        TierShape::from_pack(kinds.len(), model.moe.experts, model.moe.top_k, experts).unwrap();
+    FlashLoadPlan::from_sizes(
+        &model,
+        &kinds,
+        (shape, trunk_bytes, embedding_bytes),
+        ngram_bytes,
+        card,
+    )
+    .unwrap()
 }
 
 const MIB: u64 = 1 << 20;
@@ -122,8 +125,7 @@ fn slots_text() -> String {
         },
         0,
     );
-    let load =
-        FlashLoadPlan::new(&pack_report(3_854_000_000), CONFIG, 32_640_183_408, card).unwrap();
+    let load = load_plan(3_854_000_000, 32_640_183_408, card);
     for positions in [262_144u64, 131_072, 32_768] {
         let plan = load.at_context(positions, KvFormat::F16, 100).unwrap();
         let _ = writeln!(

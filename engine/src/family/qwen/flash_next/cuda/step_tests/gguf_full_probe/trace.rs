@@ -1,6 +1,6 @@
 //! First-token diagnostics: observe the live routed IDs before the arena can reuse their slot.
 use super::*;
-use crate::family::exl3::{launch::MoeDims, moe::Exl3MoeBufs};
+use crate::family::decode_step::{launch::MoeDims, moe_bufs::MoeBufs as Exl3MoeBufs};
 
 pub(super) struct RouteSnapshot {
     ids: Vec<i32>,

@@ -11,7 +11,7 @@ use super::{
 use crate::{
     EngError,
     family::{
-        exl3_pack::layer_name,
+        hf_names::layer_name,
         project::cuda::CudaWeight,
         recipe::{Site, SiteTensor},
     },

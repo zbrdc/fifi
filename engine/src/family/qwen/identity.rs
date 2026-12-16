@@ -134,8 +134,7 @@ pub(crate) fn protocol_of(spec: &FamilySpec) -> ChatProtocol {
 /// itself, not from an inventory it may not keep in the stock layout.
 #[cfg(any(
     test,
-    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
-    all(feature = "native-cuda", target_os = "linux")
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
 ))]
 pub(crate) fn protocol_of_config(config: &[u8]) -> Result<ChatProtocol, EngError> {
     Ok(protocol_of(by_dims(&Dims::read(config)?, Shape::Next)?))
@@ -152,8 +151,7 @@ pub(in crate::family::qwen) fn protocol_of_dims(dims: &Dims) -> Result<ChatProto
 /// The protocol of the next-shape model a checkpoint directory declares in its `config.json`.
 #[cfg(any(
     test,
-    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),
-    all(feature = "native-cuda", target_os = "linux")
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
 ))]
 pub(crate) fn protocol_of_dir(dir: &Path) -> Result<ChatProtocol, EngError> {
     let path = dir.join("config.json");

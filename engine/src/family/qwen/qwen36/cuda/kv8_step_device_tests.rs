@@ -487,7 +487,7 @@ fn rig_phase(clean: usize, poison_words: &[i32]) -> Result<RigData, EngError> {
         .collect();
     let arena = context.arena(&unaliased)?;
     let inventory_value = inventory();
-    let table = crate::family::exl3::layer_table::LayerTable::new(&dims, &inventory_value)?;
+    let table = crate::family::decode_step::layer_table::LayerTable::new(&dims, &inventory_value)?;
     let geometry = crate::family::decode_step::mixer_geometry::MixerGeometry::new(&dims)?;
     let mut state = ResidentState::allocate(&context, &stream, &dims, &options)?;
     state.write_step_params(&stream, &StepParams::new(0, 0)?)?;

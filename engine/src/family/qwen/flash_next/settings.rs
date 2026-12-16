@@ -7,7 +7,7 @@
 
 use super::moe::context_budget::KvFormat;
 use crate::EngError;
-use crate::family::project::exl3_jobs_plan::exl3_rows_ceiling;
+use crate::family::prefill_rows::{DEFAULT_PREFILL_ROWS, prefill_rows_ceiling};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -494,16 +494,13 @@ pub(super) fn cuda_settings(options: &FlashOptions) -> Result<Option<CudaSetting
     {
         return Err(bad("expert_stats must not be empty".into()));
     }
-    // The step plan refuses widths above the rows ceiling (`cuda/step_plan.rs`), which
-    // floors at `SUPPORTED_EXL3_ROWS` of `project/exl3_jobs_plan.rs`; refusing here names
-    // `prefill_rows` at parse time instead of a plan refusal at boot. The ceiling may be
-    // raised above the supported width by `INFERENCE_EXL3_ROWS_MAX` (a measurement width
-    // above the supported ceiling).
-    let rows_ceiling = exl3_rows_ceiling().map_err(EngError::BadRequest)?;
+    // The step plan refuses widths above the supported prefill ceiling (`cuda/step_plan.rs`);
+    // refusing here names `prefill_rows` at parse time instead of a plan refusal at boot.
+    let rows_ceiling = prefill_rows_ceiling().map_err(EngError::BadRequest)?;
     let prefill_rows = ranged(
         "prefill_rows",
         options.prefill_rows,
-        256,
+        DEFAULT_PREFILL_ROWS as u32,
         1,
         rows_ceiling as u32,
     )?;

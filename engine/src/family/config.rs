@@ -468,15 +468,14 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn exl3_architecture_is_checked_without_mlx_quantization() {
+    fn non_mlx_architecture_is_checked_without_mlx_quantization() {
         let mut config: Value = serde_json::from_slice(include_bytes!(
             "../../tests/fixtures/qwen3_6_35b_a3b_config.json"
         ))
         .unwrap();
         config.as_object_mut().unwrap().remove("quantization");
-        config["quantization_config"] = json!({"quant_method": "exl3", "version": "1.4.9"});
+        config["quantization_config"] = json!({"quant_method": "awq", "bits": 4});
         let bytes = config.to_string();
-        crate::weights::exl3::Config::from_json(bytes.as_bytes()).expect("supported EXL3 format");
         QWEN3_6_35B_A3B
             .check_architecture_config(bytes.as_bytes())
             .expect("Qwen architecture must not require MLX affine quantization");

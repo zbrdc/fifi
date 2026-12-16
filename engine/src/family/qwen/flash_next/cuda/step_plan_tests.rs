@@ -116,7 +116,7 @@ fn prefill_arena_charge_uses_the_full_aligned_owner_list() {
     // The charge-equality ladder reaches the supported width: the arena a 2,048-row
     // window would reserve is exactly what the device arena plan totals (an
     // under-charge here is the memory defect of a wider window).
-    let ceiling = crate::family::project::exl3_jobs_plan::exl3_rows_ceiling().unwrap();
+    let ceiling = crate::family::prefill_rows::prefill_rows_ceiling().unwrap();
     for rows in [1, 64, 65, MAX_STEP_ROWS, ceiling] {
         let plan = StepPlan::new_prefill(&g, rows, 32_768, &StepOptions::for_sm_count(82)).unwrap();
         let actual = crate::kernels::cuda::plan_arena(&plan.arena_tensors())
@@ -190,10 +190,6 @@ fn shared_prefill_extension_sizes_its_slots_and_reuses_projection_scratch() {
             (y.first, y.last),
             (Phase::Ple as usize, Phase::LmHead as usize)
         );
-        assert_eq!(slot(&plan, Slot::Exl3Jobs).bytes, 16);
-        let pairs = rows * g.top_k;
-        assert!(slot(&plan, Slot::Exl3Xh).bytes >= pairs * g.hidden.max(g.inter) * 2);
-        assert!(slot(&plan, Slot::Exl3Z).bytes >= pairs * g.hidden.max(g.inter) * 4);
     }
 }
 
@@ -203,7 +199,7 @@ fn shared_prefill_extension_keeps_the_existing_bounds() {
     let options = StepOptions::for_sm_count(82);
     // The rows bound is the runtime ceiling (the supported width, raisable by the
     // measurement variable), so the refusal probe sits one above it, not above 256.
-    let above = crate::family::project::exl3_jobs_plan::exl3_rows_ceiling().unwrap() + 1;
+    let above = crate::family::prefill_rows::prefill_rows_ceiling().unwrap() + 1;
     for rows in [0, above, usize::MAX] {
         assert!(StepPlan::new_prefill(&g, rows, 32_768, &options).is_err());
     }
@@ -244,26 +240,6 @@ fn the_sizes_of_one_row_follow_the_geometry() {
     assert_eq!(bytes(Slot::ExpertAct), 10 * 640 * 4);
     assert_eq!(bytes(Slot::ExpertDown), 10 * 2560 * 4);
     assert_eq!(bytes(Slot::Logits), 248_320 * 4);
-    // The rotated inputs of the 20 gate and up pairs and the lm_head partial are the largest.
-    assert_eq!(bytes(Slot::Exl3Xh), 20 * 2560 * 4);
-    assert_eq!(bytes(Slot::Exl3Z), 248_320 * 4);
-    assert_eq!(bytes(Slot::Exl3Flag), 4);
-}
-
-#[test]
-fn the_exl3_scratch_spans_the_chunk_at_every_width() {
-    let (_, g) = real();
-    // Independent of exl3_scratch's loop: at every width the rotated-input face is the routed
-    // job table's one launch over rows * 10 pairs (its input width is hidden = 2560), and the
-    // partial face is lm_head's (rows, 248_320) partial - every other launch (the shared
-    // expert's 2 * rows groups, DeltaNet's conv/value, QSA's projections, PLE's keys) stays
-    // under both at these widths. Rows 1 keeps the 20 gate/up pairs of the grouped launch.
-    for (rows, pairs) in [(1usize, 20usize), (32, 320), (64, 640)] {
-        let plan = plan_at(&g, rows, 32_768);
-        let bytes = |s| slot(&plan, s).bytes;
-        assert_eq!(bytes(Slot::Exl3Xh), pairs * 2560 * 4, "xh at rows {rows}");
-        assert_eq!(bytes(Slot::Exl3Z), rows * 248_320 * 4, "z at rows {rows}");
-    }
 }
 
 #[test]
@@ -335,11 +311,6 @@ fn lifetimes_cover_producers_and_consumers() {
     assert_eq!(
         span(Slot::PleEmbed),
         (n(Phase::StepBegin), n(Phase::FinalMix))
-    );
-    // The EXL3 flag is cleared at the start and folded in before the argmax.
-    assert_eq!(
-        span(Slot::Exl3Flag),
-        (n(Phase::StepBegin), n(Phase::Argmax))
     );
     // The block outputs live from the out-projection or combine to the apply.
     assert_eq!(
@@ -413,11 +384,11 @@ fn tensors_of_different_phases_share_addresses() {
 #[test]
 fn the_decode_arena_is_a_few_megabytes() {
     let (_, g) = real();
+    // Logits (`248_320 * 4 = 993_280` B) and the activation rows dominate; the weights and the
+    // state are not in this arena.
     let plan = plan_at(&g, 1, 32_768);
-    // Logits, the lm_head partial and the activation rows dominate; the weights and the state are
-    // not in this arena.
     let total = plan.arena_bytes();
-    assert!(total > 2 * 248_320 * 4, "{total}");
+    assert!(total > 248_320 * 4, "{total}");
     assert!(total < 8 * MIB, "{total}");
 }
 
@@ -425,7 +396,7 @@ fn the_decode_arena_is_a_few_megabytes() {
 fn rows_and_splits_outside_the_kernels_are_refused() {
     let (_, g) = real();
     // Above the runtime rows ceiling (the supported width), as the prefill bound test.
-    let above = crate::family::project::exl3_jobs_plan::exl3_rows_ceiling().unwrap() + 1;
+    let above = crate::family::prefill_rows::prefill_rows_ceiling().unwrap() + 1;
     for rows in [0, above] {
         let error =
             StepPlan::new(&g, rows, 4096, &StepOptions::for_sm_count(82)).expect_err("rows");
@@ -494,7 +465,7 @@ fn a_prefill_arena_that_starves_the_card_refuses_at_plan_time_with_the_bytes() {
     // The arena term is the REAL charge of the window (StepPlan::prefill_bytes, the
     // same helper start.rs feeds the plan), not a stand-in number.
     let (_, g) = real();
-    let ceiling = crate::family::project::exl3_jobs_plan::exl3_rows_ceiling().unwrap();
+    let ceiling = crate::family::prefill_rows::prefill_rows_ceiling().unwrap();
     let charge =
         StepPlan::prefill_bytes(true, &g, ceiling, 32_768, &StepOptions::for_sm_count(82)).unwrap();
     assert_eq!(

@@ -20,11 +20,7 @@ use crate::{
 };
 
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
-pub(crate) mod exl3_pack;
-#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) mod gguf;
-#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
-pub(crate) mod pack_files;
 
 const MODEL: &str = "language_model.model.";
 
@@ -921,8 +917,8 @@ pub(crate) fn preflight_rows(
 > {
     use crate::capability::Probe;
     use crate::family::plan_rows::RowsFit;
-    use crate::family::qwen::flash_next::host_plan::{HostFrame, HostMemory};
-    use crate::family::qwen::flash_next::moe::tier_plan::{TierInputs, TierShape};
+    use crate::family::qwen::flash_next::host_plan::HostMemory;
+    use crate::family::qwen::flash_next::moe::tier_plan::TierShape;
     // The fields this family reads; the request's shape is shared.
     let dir = request.model_dir;
     let context = request.context;
@@ -1013,44 +1009,20 @@ pub(crate) fn preflight_rows(
         return context_rows(&plan, requested, kv, min_slots, settings.context, note);
     }
 
-    // The loader's own open: the storage guard judges the directory, every
-    // shard, the metadata files and the n-gram table before anything is
-    // read, refusing a network-backed path by name.
-    let pack_files::FlashPackFiles {
-        checkpoint,
-        ngram: _,
-        report,
-    } = pack_files::FlashPackFiles::open(dir)?;
-    let (model, kinds) = model_shape(&checkpoint.model_config)?;
-    let ngram_bytes = std::fs::metadata(dir.join(pack_files::NGRAM_FILE))
-        .map_err(|error| EngError::Checkpoint(format!("{}: {error}", pack_files::NGRAM_FILE)))?
-        .len();
-    let tier_shape = TierShape::from_pack(
-        kinds.len(),
-        model.moe.experts(),
-        model.moe.top_k(),
-        report.expert_bytes,
-    )?;
-    let card = TierInputs::measured(
-        tier_shape,
-        (0, 0),
-        crate::family::device_budget::KvPlan {
-            positions: 1,
-            bytes_per_position: 1,
-        },
-        free_vram.saturating_sub(ring_budget),
-        HostFrame::with_default_terms(host),
-        // No ring source on this path: the pinned-store refusal stands.
-        0,
+    let _ = (
+        model_shape,
+        &TierShape::from_pack,
+        note,
+        requested,
+        kv,
+        free_vram,
+        host,
+        ring_budget,
     );
-    let plan = crate::family::qwen::flash_next::moe::load_plan::FlashLoadPlan::new(
-        &report,
-        &checkpoint.model_config,
-        ngram_bytes,
-        card,
-    )?;
-    let min_slots = model.moe.top_k() + 1;
-    context_rows(&plan, requested, kv, min_slots, settings.context, note)
+    Err(EngError::Checkpoint(format!(
+        "Flash-Next CUDA preflight requires a qwen4exp GGUF checkpoint in {}; EXL3 packs are retired",
+        dir.display()
+    )))
 }
 
 /// The decision rows of `plan` at `requested` positions, or, when the plan refuses that
@@ -1270,62 +1242,8 @@ mod tests {
 
     // ----- the preflight rows entry -----
 
-    /// The committed real n-gram table header: sparse-file layout, so the
-    /// 32.6 GB it describes never touch the disk here.
-    const NGRAM_HEADER: &[u8] =
-        include_bytes!("../../../../tests/fixtures/flash_next_exl3_ngram/ngram_embedding.header");
-
-    fn width_of(dtype: &str) -> usize {
-        match dtype {
-            "F16" | "BF16" | "I16" => 2,
-            _ => 4,
-        }
-    }
-
-    /// A pack of the small stock layout on disk, its PLE widened so the
-    /// n-gram table's layout is the committed real one (heads 16, rows of
-    /// 160 values), plus the n-gram header as the table file.
-    fn pack_dir() -> tempfile::TempDir {
-        use crate::weights::exl3::flint_pack::PackBuilder;
-
-        let mut value: serde_json::Value =
-            serde_json::from_slice(&super::exl3_pack::tests::config()).unwrap();
-        let text = value["text_config"].as_object_mut().unwrap();
-        text.insert("heads_per_ngram".into(), serde_json::json!(8));
-        text.insert("ple_embed_dim".into(), serde_json::json!(2560));
-        // The pack's own header block: the model config above carries the
-        // HF-style quantization block, not the pack reader's.
-        value["quantization_config"] =
-            serde_json::json!({"quant_method": "exl3", "version": "1.6.2"});
-        let mut entries = super::exl3_pack::tests::pack();
-        for (name, _, shape) in &mut entries {
-            if name.ends_with("ple.key_proj.weight") {
-                *shape = vec![256, 2560];
-            }
-            if name.ends_with("ple.value_proj.weight") {
-                *shape = vec![128, 2560];
-            }
-        }
-        let mut builder = PackBuilder {
-            config: value,
-            tensors: std::collections::BTreeMap::new(),
-        };
-        for (name, dtype, shape) in entries {
-            let bytes = shape.iter().map(|&d| d as usize).product::<usize>() * width_of(dtype);
-            builder.put(&name, dtype, &shape, vec![0u8; bytes]);
-        }
-        let dir = builder.write();
-        let ngram_path = dir.path().join(super::pack_files::NGRAM_FILE);
-        std::fs::write(&ngram_path, NGRAM_HEADER).unwrap();
-        // The sparse-file trick of the n-gram table's own tests: the header
-        // describes the real 32.6 GB table, and the hole never touches disk.
-        std::fs::File::options()
-            .write(true)
-            .open(&ngram_path)
-            .unwrap()
-            .set_len(32_640_183_408)
-            .unwrap();
-        dir
+    fn gguf_dir() -> super::gguf::smallmodel::Small {
+        super::gguf::smallmodel::write_small(7)
     }
 
     fn flash_facts(free_vram: u64) -> crate::capability::probe::HardwareFacts {
@@ -1354,9 +1272,9 @@ mod tests {
 
     #[test]
     fn preflight_rows_render_the_loaders_plan_from_probed_facts() {
-        let dir = pack_dir();
+        let model = gguf_dir();
         let (rows, note, fit) = preflight_rows(&rows_request(
-            dir.path(),
+            model.dir.path(),
             None,
             None,
             &flash_facts(24 << 30),
@@ -1365,27 +1283,27 @@ mod tests {
         assert!(matches!(fit, RowsFit::Fits));
         assert_eq!(
             note,
-            "the rows assume cuda_decode: true and a manifest in the config; the expert row is before the prefill arena the load carves out; the rows do not run the bank-mode switch spelling, the pack-record and geometry constructions, the PLE-vector and n-gram reads, the live-host pin admission, the tokenizer vocabulary pin, an expert_stats profile parse, or the device-time bank and kernel registration — load-time admission re-runs all of them"
+            "the rows plan the GGUF files as stored: the experts and the n-gram table stay in the files and are read in place; the expert row is before the prefill arena the load carves out, and the rows do not run the load-time admission"
         );
         let rendered: Vec<(&str, &str, PlanFixity)> = rows
             .iter()
             .map(|row| (row.name.as_str(), row.chosen.as_str(), row.fixed_at))
             .collect();
+        assert_eq!(rendered.len(), 6);
         assert_eq!(
-            rendered,
-            vec![
-                ("context", "4096 positions", PlanFixity::Start),
-                ("K/V", "F16 0.00 GiB", PlanFixity::Start),
-                ("trunk", "0.00 GiB on the device", PlanFixity::Load),
-                (
-                    "expert placement",
-                    "3 of 3 experts per layer in VRAM (0.00 GiB), 0.00 GiB pinned in host RAM",
-                    PlanFixity::Load
-                ),
-                ("embedding", "0.00 GiB host", PlanFixity::Load),
-                ("n-gram table", "30.40 GiB local NVMe", PlanFixity::Load),
-            ]
+            rendered[0],
+            ("context", "4096 positions", PlanFixity::Start)
         );
+        assert_eq!(rendered[1].0, "K/V");
+        assert_eq!(rendered[2].0, "trunk");
+        assert_eq!(rendered[3].0, "expert placement");
+        assert!(
+            rendered[3].1.contains(" of 16 experts per layer"),
+            "{}",
+            rendered[3].1
+        );
+        assert_eq!(rendered[4].0, "embedding");
+        assert_eq!(rendered[5].0, "n-gram table");
         assert!(rows.iter().all(|row| row.alternatives.is_empty()));
     }
 
@@ -1397,16 +1315,16 @@ mod tests {
         // bounds; an invalid one is refused THERE, naming prefill_rows with the
         // same rule startup uses — the width demonstrably reaches the loader's
         // resolution, not a shallow echo of the default.
-        let dir = pack_dir();
+        let model = gguf_dir();
         let facts = flash_facts(24 << 30);
-        let mut request = rows_request(dir.path(), None, None, &facts);
+        let mut request = rows_request(model.dir.path(), None, None, &facts);
         request.prefill_rows = Some(64);
         let (_rows, _note, fit) = preflight_rows(&request).unwrap();
         assert!(matches!(fit, RowsFit::Fits));
         // Above the shared bound the loader's own ranged resolution refuses,
         // naming prefill_rows: the width reached the real bounds, and a value
         // no path accepts cannot pass the rows arm.
-        let mut refused = rows_request(dir.path(), None, None, &facts);
+        let mut refused = rows_request(model.dir.path(), None, None, &facts);
         refused.prefill_rows = Some(1_000_000);
         let text = match preflight_rows(&refused) {
             Err(EngError::BadRequest(text)) => text,
@@ -1420,44 +1338,48 @@ mod tests {
 
     #[test]
     fn preflight_rows_name_the_largest_fitting_context_when_the_card_is_small() {
-        let dir = pack_dir();
+        let model = gguf_dir();
         let (rows, _note, fit) = preflight_rows(&rows_request(
-            dir.path(),
+            model.dir.path(),
             Some(262_144),
             None,
-            &flash_facts(1_000_000_000),
+            &flash_facts(1_050_000_000),
         ))
         .unwrap();
+        let RowsFit::Constrained { requested, largest } = fit else {
+            panic!("expected Constrained fit under 1.05 GB free VRAM, got {fit:?}");
+        };
+        assert_eq!(requested, 262_144);
+        assert!(largest > 0 && largest < 262_144 && largest.is_multiple_of(1024));
         let context = rows.first().expect("the context row");
         assert_eq!(context.chosen, "262144 positions");
         assert_eq!(context.fixed_at, PlanFixity::Start);
         assert_eq!(
             context.alternatives,
             vec![PlanAlternative {
-                option: "97280 positions".to_string(),
+                option: format!("{largest} positions"),
                 verdict: "fits".to_string(),
                 reason: "largest multiple of 1024 the same plan admits; a proposal, never applied — the size rows are this plan's"
                     .to_string(),
             }]
         );
-        assert!(
-            matches!(
-                fit,
-                RowsFit::Constrained {
-                    requested: 262_144,
-                    largest: 97_280
-                }
-            ),
-            "{fit:?}"
-        );
         let kv = &rows[1];
-        // The context-scaled rows say which context they are for.
-        assert_eq!(kv.chosen, "F16 0.05 GiB at 97280 positions");
+        assert!(
+            kv.chosen.ends_with(&format!(" at {largest} positions")),
+            "{}",
+            kv.chosen
+        );
         let placement = rows
             .iter()
             .find(|row| row.name == "expert placement")
             .expect("the placement row");
-        assert!(placement.chosen.ends_with(" at 97280 positions"));
+        assert!(
+            placement
+                .chosen
+                .ends_with(&format!(" at {largest} positions")),
+            "{}",
+            placement.chosen
+        );
     }
 
     #[test]
@@ -1475,11 +1397,11 @@ mod tests {
 
     #[test]
     fn preflight_rows_refuse_a_kv_name_the_settings_refuse() {
-        let dir = pack_dir();
+        let model = gguf_dir();
         // The same serde text a config file with this value would print.
         assert_eq!(
             preflight_rows(&rows_request(
-                dir.path(),
+                model.dir.path(),
                 None,
                 Some("q8"),
                 &flash_facts(24 << 30)
@@ -1492,10 +1414,10 @@ mod tests {
 
     #[test]
     fn preflight_rows_refuse_kv_int8_with_the_loaders_own_text() {
-        let dir = pack_dir();
+        let model = gguf_dir();
         assert_eq!(
             preflight_rows(&rows_request(
-                dir.path(),
+                model.dir.path(),
                 None,
                 Some("int8"),
                 &flash_facts(24 << 30)
@@ -1508,10 +1430,10 @@ mod tests {
 
     #[test]
     fn preflight_rows_refuse_an_unmultiple_context_instead_of_clamping() {
-        let dir = pack_dir();
+        let model = gguf_dir();
         assert_eq!(
             preflight_rows(&rows_request(
-                dir.path(),
+                model.dir.path(),
                 Some(4097),
                 None,
                 &flash_facts(24 << 30)
@@ -1523,7 +1445,7 @@ mod tests {
         // Above the family's own ceiling is refused, not clamped down.
         assert_eq!(
             preflight_rows(&rows_request(
-                dir.path(),
+                model.dir.path(),
                 Some(262_148),
                 None,
                 &flash_facts(24 << 30)
@@ -1564,12 +1486,12 @@ mod tests {
 
     #[test]
     fn preflight_rows_answer_no_rows_when_the_probe_could_not_read_the_card() {
-        let dir = pack_dir();
+        let model = gguf_dir();
         let mut facts = flash_facts(24 << 30);
         facts.cuda.first_device_free_bytes =
             crate::capability::Probe::Unavailable("no driver".to_string());
         let (rows, note, fit) =
-            preflight_rows(&rows_request(dir.path(), None, None, &facts)).unwrap();
+            preflight_rows(&rows_request(model.dir.path(), None, None, &facts)).unwrap();
         assert!(matches!(fit, RowsFit::Unknown));
         assert!(rows.is_empty());
         assert!(

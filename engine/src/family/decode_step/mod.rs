@@ -179,15 +179,23 @@ mod tests {
     reason = "shared specialist arena state accessed by CUDA steps and host driver/executor tests"
 )]
 pub(crate) mod arena_state;
+pub(in crate::family) mod dense_spec;
 pub(crate) mod draw;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(in crate::family) mod flash_runtime;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(in crate::family) mod hadamard;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(in crate::family) mod launch;
+pub(in crate::family) mod layer_table;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[allow(
     dead_code,
     reason = "accessors that only the Flash-Next step and the tests reach until the shared resident step replaces both steppers"
 )]
 pub(crate) mod mixer_geometry;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(in crate::family) mod moe_bufs;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(in crate::family) mod paging_store;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -200,6 +208,8 @@ mod readback_tests;
 pub(crate) mod run_report;
 #[cfg(test)]
 pub(crate) mod run_report_tests;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(in crate::family) mod shapes;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[allow(
     dead_code,

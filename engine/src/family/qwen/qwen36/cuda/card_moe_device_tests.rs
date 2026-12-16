@@ -37,8 +37,8 @@ use super::moe::{
 };
 use super::native_device_rig::{Rng, device_present, f32_buf, q4k_rows, q8_1_bytes, zero_buf};
 use crate::EngError;
+use crate::family::decode_step::launch::{Launch, MoeDims, RouteBufs};
 use crate::family::decode_step::shard::ShardTable;
-use crate::family::exl3::launch::{Launch, MoeDims, RouteBufs};
 use crate::family::project::cuda::WeightLayout;
 use crate::family::project::cuda::served_admission;
 use crate::kernels::cuda::NativeWeight;

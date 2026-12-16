@@ -6,7 +6,6 @@ pub(crate) mod dspark_gguf;
     target_arch = "aarch64"
 ))]
 pub(crate) use acquire::read_all_vectored_at;
-pub mod exl3;
 
 // No caller yet; kept compiling and tested standalone.
 #[cfg_attr(not(test), allow(dead_code))]

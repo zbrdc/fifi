@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     EngError,
-    family::{exl3_tensors::f32_le_bytes, expert_bank::BankStats},
+    family::{expert_bank::BankStats, tensor_bytes::f32_le_bytes},
     kernels::cuda::resident::step_params::StepParams,
 };
 

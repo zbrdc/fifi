@@ -1,18 +1,13 @@
-//! The feeds against the committed real rows of the Flash-Next n-gram table.
+//! The feeds against the committed real rows of the Flash-Next n-gram table fixture.
 //!
-//! - Rows: the sparse n-gram file of `tests/fixtures/flash_next_exl3_ngram` carries the real
-//!   header, the auxiliary tensors and the 80 real rows of a five-token prompt (16 per token).
-//!   Hashing the prompt through `ple::plan_rows` / `plan_chunk_rows` must land on the recorded
-//!   global rows, and the pool read must return the recorded decoded bits, for any thread count,
-//!   any request order and with repeats.
+//! - Rows: `tests/fixtures/flash_next_exl3_ngram` carries the real hash metadata and the 80 real
+//!   decoded rows of a five-token prompt (16 per token). Hashing the prompt through `ple::plan_rows`
+//!   / `plan_chunk_rows` must land on the recorded global rows, and the pool read must return the
+//!   recorded decoded bits, for any thread count, any request order, and with repeats.
 //! - Start block: a recording sink shows the write order and that a refusal writes nothing.
-//! - Real pack (ignored): `FIFI_FLASH_NEXT_EXL3_PACK` names the full local pack. The same prompt
-//!   is hashed and read from the 30.4 GiB table (the bits equal the fixture's, same revision), a
-//!   chunk is read sorted, and the per-token latency of the production reader is printed cold and
-//!   warm.
 
 use std::{
-    path::Path,
+    collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -20,22 +15,21 @@ use std::{
     time::Duration,
 };
 
+use serde_json::Value;
+
 use super::{
     DEFAULT_THREADS, NGRAM_PAGE_CACHE_RESERVE_BYTES, RowReader, StartShape, StartSink, global_rows,
     ngram_staging_bytes, plan_chunk, write_start,
 };
 use crate::{
     EngError,
-    family::qwen::flash_next::ple::{self, PleDims, PleShape, PleWeights},
-    storage_guard::LocalGuard,
-    weights::exl3::{
-        ngram::{NgramAux, NgramDecoder, ROW_DIM},
-        ngram_file::{
-            NgramFile,
-            tests::{DECODED, KEY, LAYOUT, manifest_integers, write_table},
-        },
-    },
+    family::qwen::flash_next::ple::{self, PleDims, PleShape, PleWeights, ROW_DIM},
 };
+
+const MANIFEST_JSON: &str =
+    include_str!("../../../../../../tests/fixtures/flash_next_exl3_ngram/manifest.json");
+const DECODED: &[u8] =
+    include_bytes!("../../../../../../tests/fixtures/flash_next_exl3_ngram/decoded_f32.bin");
 
 const PROMPT: [u32; 5] = [760, 6511, 314, 9338, 369];
 const EOS: u32 = 248_044;
@@ -53,31 +47,83 @@ fn dims() -> PleDims {
     }
 }
 
-fn le_i64(bytes: &[u8]) -> Vec<i64> {
-    bytes
-        .as_chunks::<8>()
-        .0
+fn manifest_integers(key: &str) -> Vec<i64> {
+    let manifest: Value = serde_json::from_str(MANIFEST_JSON).expect("manifest json");
+    manifest[key]
+        .as_array()
+        .expect("manifest integer array")
         .iter()
-        .map(|word| i64::from_le_bytes(*word))
+        .map(|v| v.as_i64().expect("i64"))
         .collect()
 }
 
-/// The hash tensors of a table file, as the feed reads them.
+fn manifest_row_count() -> u64 {
+    let manifest: Value = serde_json::from_str(MANIFEST_JSON).expect("manifest json");
+    manifest["ngram_metadata"]["rows"]
+        .as_str()
+        .expect("rows string")
+        .parse()
+        .expect("rows u64")
+}
+
+/// The hash tensors and decoded rows of the committed fixture, as the feed reads them.
 struct Hash {
     multipliers: Vec<i64>,
     vocab: Vec<i64>,
     offsets: Vec<i64>,
     shard_rows: [u64; 1],
+    rows: HashMap<u64, usize>,
 }
 
 impl Hash {
-    fn of(file: &NgramFile) -> Self {
-        Self {
-            multipliers: le_i64(&file.read_aux(NgramAux::LayerMultipliers).unwrap()),
-            vocab: le_i64(&file.read_aux(NgramAux::HeadVocabSizes).unwrap()),
-            offsets: le_i64(&file.read_aux(NgramAux::HeadOffsets).unwrap()),
-            shard_rows: [file.table().rows()],
+    fn fixture() -> Arc<Self> {
+        let recorded = recorded_rows();
+        let rows = recorded
+            .iter()
+            .enumerate()
+            .map(|(idx, &id)| (id, idx))
+            .collect();
+        Arc::new(Self {
+            multipliers: manifest_integers("layer_multipliers"),
+            vocab: manifest_integers("head_vocab_sizes"),
+            offsets: manifest_integers("head_offsets"),
+            shard_rows: [manifest_row_count()],
+            rows,
+        })
+    }
+
+    fn total_rows(&self) -> u64 {
+        self.shard_rows[0]
+    }
+
+    fn read_row(&self, row: u64) -> Result<Vec<f32>, EngError> {
+        if row >= self.total_rows() {
+            return Err(EngError::Checkpoint(format!(
+                "n-gram row {row} is outside the {} table rows",
+                self.total_rows()
+            )));
         }
+        let max_head_end = self
+            .offsets
+            .last()
+            .copied()
+            .and_then(|off| self.vocab.last().map(|&sz| off as u64 + sz as u64))
+            .unwrap_or(0);
+        if row >= max_head_end {
+            return Err(EngError::BadRequest(format!(
+                "n-gram row {row} falls outside every hash head"
+            )));
+        }
+        let idx = *self
+            .rows
+            .get(&row)
+            .ok_or_else(|| EngError::BadRequest(format!("fixture has no row {row}")))?;
+        Ok((0..ROW_DIM)
+            .map(|pos| {
+                let at = (idx * ROW_DIM + pos) * 4;
+                f32::from_le_bytes(DECODED[at..at + 4].try_into().unwrap())
+            })
+            .collect())
     }
 
     /// The planner's view: only the hash tensors and the one virtual table are read.
@@ -97,30 +143,6 @@ impl Hash {
             conv: &[],
         }
     }
-}
-
-fn decoder_of(file: &NgramFile) -> NgramDecoder {
-    let bias: Vec<u16> = file
-        .read_aux(NgramAux::HeadBias)
-        .unwrap()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| u16::from_le_bytes(*pair))
-        .collect();
-    NgramDecoder::new(
-        file.table(),
-        &le_i64(&file.read_aux(NgramAux::HeadOffsets).unwrap()),
-        &le_i64(&file.read_aux(NgramAux::HeadVocabSizes).unwrap()),
-        &bias,
-    )
-    .unwrap()
-}
-
-fn fixture_file(dir: &Path) -> Arc<NgramFile> {
-    let path = dir.join("ngram_embedding.safetensors");
-    write_table(&path);
-    Arc::new(NgramFile::open(&path, &LocalGuard::new().unwrap(), KEY, LAYOUT).unwrap())
 }
 
 fn recorded_rows() -> Vec<u64> {
@@ -144,15 +166,24 @@ fn bits(values: &[f32]) -> Vec<u32> {
     values.iter().map(|v| v.to_bits()).collect()
 }
 
-fn reader(file: &Arc<NgramFile>, threads: usize) -> RowReader {
-    RowReader::new(Arc::clone(file), Arc::new(decoder_of(file)), threads).unwrap()
+fn reader(fixture: &Arc<Hash>, threads: usize) -> RowReader {
+    let fixture = Arc::clone(fixture);
+    RowReader::with_reader(
+        Arc::new(move |rows: &[u64]| {
+            let mut out = Vec::with_capacity(rows.len() * ROW_DIM);
+            for &row in rows {
+                out.extend(fixture.read_row(row)?);
+            }
+            Ok(out)
+        }),
+        threads,
+    )
+    .unwrap()
 }
 
 #[test]
 fn hashing_the_prompt_lands_on_the_recorded_rows_token_by_token_and_as_a_chunk() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = fixture_file(dir.path());
-    let hash = Hash::of(&file);
+    let hash = Hash::fixture();
     let (unit, key) = ([()], ());
     let weights = hash.weights(&unit, &key);
     let shape = PleShape::new(dims()).unwrap();
@@ -186,8 +217,7 @@ fn hashing_the_prompt_lands_on_the_recorded_rows_token_by_token_and_as_a_chunk()
 
 #[test]
 fn the_pool_returns_the_recorded_bits_for_any_thread_count_order_and_repeats() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = fixture_file(dir.path());
+    let file = Hash::fixture();
     let recorded = recorded_rows();
     // Reversed, every row twice: the block is sorted and distinct whatever the request.
     let request: Vec<u64> = recorded
@@ -220,9 +250,8 @@ fn the_pool_returns_the_recorded_bits_for_any_thread_count_order_and_repeats() {
 
 #[test]
 fn a_token_embedding_is_its_sixteen_rows_in_head_order_times_the_scale() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = fixture_file(dir.path());
-    let hash = Hash::of(&file);
+    let file = Hash::fixture();
+    let hash = &file;
     let (unit, key) = ([()], ());
     let weights = hash.weights(&unit, &key);
     let shape = PleShape::new(dims()).unwrap();
@@ -244,8 +273,7 @@ fn a_token_embedding_is_its_sixteen_rows_in_head_order_times_the_scale() {
 
 #[test]
 fn submissions_overlap_and_an_empty_or_failing_read_is_reported() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = fixture_file(dir.path());
+    let file = Hash::fixture();
     let recorded = recorded_rows();
     let reader = reader(&file, 8);
     // Two reads in flight at once, awaited in the other order.
@@ -259,13 +287,13 @@ fn submissions_overlap_and_an_empty_or_failing_read_is_reported() {
     assert_eq!(empty.len(), 0);
 
     // A row in the padding after the last head decodes to no head: BadRequest, not a panic.
-    let past_heads = file.table().rows() - 10;
+    let past_heads = file.total_rows() - 10;
     match reader.read(&[recorded[0], past_heads]) {
         Err(EngError::BadRequest(message)) => assert!(message.contains("hash head"), "{message}"),
         other => panic!("{other:?}"),
     }
     // A row outside the table is refused by the file.
-    assert!(reader.read(&[file.table().rows()]).is_err());
+    assert!(reader.read(&[file.total_rows()]).is_err());
     // The pool still works after a failed read.
     assert_eq!(reader.read(&recorded[..16]).unwrap().len(), 16);
 }
@@ -471,109 +499,6 @@ fn a_failing_part_fails_the_whole_read_and_the_other_parts_do_not_leak_into_the_
     let block = reader.read(&others).unwrap();
     assert_eq!(block.ids(), others);
     assert!(block.get(9).unwrap().iter().all(|v| *v == 9.0));
-}
-
-fn percentile(values: &mut [f64], p: f64) -> f64 {
-    values.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    values[((values.len() as f64 - 1.0) * p).round() as usize]
-}
-
-/// The full pack's table: the same prompt hashes to the same rows and decodes to the same bits as
-/// the fixture, and the production reader's per-token latency and the time of 256- and 4096-token
-/// chunks (plan, read plus decode, embedding assembly) are printed. Run with `--ignored
-/// --nocapture`; the pack must be on local storage. The test drops no pages: a "cold" figure
-/// relies on fresh pseudo-random rows over 30 GiB rarely being resident, so check `fincore` of the
-/// file before the run when the figure matters. "Warm" is the same rows read again at once.
-#[test]
-#[ignore = "reads the 30.4 GiB n-gram table of the full pack: FIFI_FLASH_NEXT_EXL3_PACK"]
-fn the_full_pack_table_serves_the_recorded_rows_and_reports_read_latency() {
-    use std::time::Instant;
-
-    let dir = std::env::var("FIFI_FLASH_NEXT_EXL3_PACK")
-        .expect("FIFI_FLASH_NEXT_EXL3_PACK names the full pack directory");
-    // The guarded opener of the loader (`FlashPackFiles` opens the same file the same way).
-    let file = Arc::new(
-        NgramFile::open(
-            &Path::new(&dir).join("ngram_embedding.safetensors"),
-            &LocalGuard::new().unwrap(),
-            KEY,
-            LAYOUT,
-        )
-        .unwrap(),
-    );
-    let hash = Hash::of(&file);
-    let (unit, key) = ([()], ());
-    let weights = hash.weights(&unit, &key);
-    let shape = PleShape::new(dims()).unwrap();
-    let reader = reader(&file, DEFAULT_THREADS);
-
-    // Same revision as the fixture: the same rows, the same bits.
-    let chunk = plan_chunk(&shape, &weights, &[], &PROMPT).unwrap();
-    assert_eq!(chunk.all(), recorded_rows());
-    let block = reader.read(&chunk.all()).unwrap();
-    for (index, &row) in recorded_rows().iter().enumerate() {
-        assert_eq!(
-            bits(block.get(row).unwrap()),
-            recorded_values(index),
-            "row {row}"
-        );
-    }
-
-    // Decode latency: 400 tokens of pseudo-random ids, history carried, cold then warm.
-    let mut state = 0x9E37_79B9_7F4A_7C15u64;
-    let mut next = move || {
-        state ^= state >> 12;
-        state ^= state << 25;
-        state ^= state >> 27;
-        state.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    };
-    let tokens: Vec<u32> = (0..400).map(|_| (next() % 248_000) as u32).collect();
-    let chunk = plan_chunk(&shape, &weights, &[], &tokens).unwrap();
-    let (mut cold, mut warm) = (Vec::new(), Vec::new());
-    for rows in &chunk.per_token {
-        for out in [&mut cold, &mut warm] {
-            let start = Instant::now();
-            let block = reader.submit(rows).unwrap().wait().unwrap();
-            let embedding = block.embedding(rows, 1.0).unwrap();
-            out.push(start.elapsed().as_secs_f64() * 1e6);
-            assert_eq!(embedding.len(), shape.embed());
-        }
-    }
-    println!(
-        "token (16 rows) reader threads={DEFAULT_THREADS}, n={}: cold p50 {:.0} us p99 {:.0} us; warm p50 {:.0} us p99 {:.0} us",
-        chunk.per_token.len(),
-        percentile(&mut cold, 0.5),
-        percentile(&mut cold, 0.99),
-        percentile(&mut warm, 0.5),
-        percentile(&mut warm, 0.99)
-    );
-
-    // Prefill chunks: all ids planned up front, one sorted read, then the embedding of every
-    // token assembled from the block, which is what a chunk feed does.
-    for count in [256usize, 4096] {
-        let tokens: Vec<u32> = (0..count).map(|_| (next() % 248_000) as u32).collect();
-        let t0 = Instant::now();
-        let chunk = plan_chunk(&shape, &weights, &[], &tokens).unwrap();
-        let planned = t0.elapsed();
-        let t1 = Instant::now();
-        let block = reader.read(&chunk.all()).unwrap();
-        let read = t1.elapsed();
-        let t2 = Instant::now();
-        let mut checksum = 0.0f32;
-        for rows in &chunk.per_token {
-            checksum += block.embedding(rows, 1.0).unwrap()[0];
-        }
-        let assembled = t2.elapsed();
-        println!(
-            "chunk of {count} tokens: {} distinct rows; plan {:.1} ms, read+decode {:.1} ms, \
-             embeddings {:.1} ms, total {:.1} ms (checksum {checksum})",
-            block.len(),
-            planned.as_secs_f64() * 1e3,
-            read.as_secs_f64() * 1e3,
-            assembled.as_secs_f64() * 1e3,
-            t0.elapsed().as_secs_f64() * 1e3
-        );
-    }
 }
 
 #[test]

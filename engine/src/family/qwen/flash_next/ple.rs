@@ -4,6 +4,10 @@ use crate::EngError;
 use crate::family::math::{dot, expect_len, rms0, silu};
 use crate::family::project::Projector;
 
+/// Width of each Flash-Next n-gram head vector (`PleDims::head_dim`).
+#[allow(dead_code, reason = "used by host PLE feeds under test or native-cuda")]
+pub(in crate::family::qwen::flash_next) const ROW_DIM: usize = 160;
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PleDims {
     pub(crate) branches: u32,

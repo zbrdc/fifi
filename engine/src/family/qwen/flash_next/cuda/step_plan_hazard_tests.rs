@@ -63,7 +63,7 @@ fn layer_ops(kind: AttentionKind) -> Vec<Op> {
                 "delta in-projections",
                 Phase::MixerIn,
                 &[Slot::Mixed(Site::Attn)],
-                &[Slot::DeltaProj, Slot::Exl3Xh, Slot::Exl3Z, Slot::Exl3Flag],
+                &[Slot::DeltaProj],
             ));
             ops.push(op(
                 "gdn_conv",
@@ -81,7 +81,7 @@ fn layer_ops(kind: AttentionKind) -> Vec<Op> {
                 "delta out-projection",
                 Phase::MixerOut,
                 &[Slot::DeltaCore],
-                &[Slot::BlockOut(Site::Attn), Slot::Exl3Xh, Slot::Exl3Z],
+                &[Slot::BlockOut(Site::Attn)],
             ));
         }
         _ => {
@@ -89,7 +89,7 @@ fn layer_ops(kind: AttentionKind) -> Vec<Op> {
                 "qsa in-projections",
                 Phase::MixerIn,
                 &[Slot::Mixed(Site::Attn)],
-                &[Slot::AttnProj, Slot::Exl3Xh, Slot::Exl3Z, Slot::Exl3Flag],
+                &[Slot::AttnProj],
             ));
             ops.push(op(
                 "attn_prep",
@@ -125,7 +125,7 @@ fn layer_ops(kind: AttentionKind) -> Vec<Op> {
                 "qsa out-projection",
                 Phase::MixerOut,
                 &[Slot::AttnCore],
-                &[Slot::BlockOut(Site::Attn), Slot::Exl3Xh, Slot::Exl3Z],
+                &[Slot::BlockOut(Site::Attn)],
             ));
         }
     }
@@ -156,13 +156,11 @@ fn layer_ops(kind: AttentionKind) -> Vec<Op> {
             Slot::SharedGate,
         ],
     ));
-    // The EXL3 MoE block is one op in stream order: gate and up of the picks and the shared
-    // expert, SwiGLU, down, combine.
     ops.push(op(
         "moe gate/up",
         Phase::GateUp,
         &[Slot::Mixed(Site::Mlp), Slot::TopkId],
-        &[Slot::ExpertGu, Slot::SharedGu, Slot::Exl3Xh, Slot::Exl3Z],
+        &[Slot::ExpertGu, Slot::SharedGu],
     ));
     ops.push(op(
         "moe swiglu",
@@ -174,7 +172,7 @@ fn layer_ops(kind: AttentionKind) -> Vec<Op> {
         "moe down",
         Phase::Down,
         &[Slot::ExpertAct, Slot::SharedAct, Slot::TopkId],
-        &[Slot::ExpertDown, Slot::SharedOut, Slot::Exl3Xh, Slot::Exl3Z],
+        &[Slot::ExpertDown, Slot::SharedOut],
     ));
     ops.push(op(
         "moe combine",
@@ -210,7 +208,7 @@ fn token_ops(geometry: &FlashGeometry) -> Vec<Op> {
             "feeds and flag clear",
             Phase::StepBegin,
             &[],
-            &[Slot::EmbedRow, Slot::PleEmbed, Slot::Exl3Flag],
+            &[Slot::EmbedRow, Slot::PleEmbed],
         ),
         op("embed", Phase::Embed, &[Slot::EmbedRow], &[Slot::Stream]),
     ];
@@ -247,12 +245,12 @@ fn token_ops(geometry: &FlashGeometry) -> Vec<Op> {
         "lm_head",
         Phase::LmHead,
         &[Slot::Mixed(Site::Final)],
-        &[Slot::Logits, Slot::Exl3Xh, Slot::Exl3Z],
+        &[Slot::Logits],
     ));
     ops.push(op(
         "argmax",
         Phase::Argmax,
-        &[Slot::Logits, Slot::Exl3Flag],
+        &[Slot::Logits],
         &[Slot::ArgmaxPart],
     ));
     ops

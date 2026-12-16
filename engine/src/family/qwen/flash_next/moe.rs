@@ -397,25 +397,7 @@ mod tests {
 pub(in crate::family::qwen::flash_next) use crate::family::mem::moe_context as context_budget;
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod cuda_tests;
-#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
-mod dense_bench;
-#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
-pub(in crate::family::qwen::flash_next) mod exl3_cuda_tests;
-#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
-mod graph_bench;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) mod load_plan;
-#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
-mod projection_bench;
-#[cfg(test)]
-mod real_attention_tests;
-#[cfg(test)]
-mod real_layer_tests;
-#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
-mod residency_bench;
-pub(in crate::family::qwen::flash_next) mod slot_bank;
-#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
-mod tier_cuda_tests;
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(in crate::family::qwen::flash_next) use crate::family::mem::moe_context as tier_plan;
-#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
-mod trunk_cuda_tests;

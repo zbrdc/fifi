@@ -967,7 +967,7 @@ fn account_gguf_split_tensors(
     ))
 }
 
-fn flash_next_exl3_state_bytes(
+fn flash_next_pack_state_bytes(
     config_bytes: &[u8],
     ctx: u64,
     index_format: QsaIndexFormat,
@@ -1056,163 +1056,74 @@ fn resolve_spill_for_budget(
     Ok((plan.resident_device_bytes, plan.planned_host_bytes))
 }
 
+fn plan_flash_next_pack_demand(
+    engine: &EngineConfig,
+    ctx: u64,
+    index_format: QsaIndexFormat,
+) -> Result<RuntimeMemoryDemand, String> {
+    let config_path = engine.model_dir.join("config.json");
+    let config_bytes =
+        read_bounded_bytes(&config_path, CONFIG_JSON_LIMIT).map_err(|e| map_eng_err(engine, e))?;
+    let pack =
+        resolve_indexed_safetensors(&engine.model_dir).map_err(|e| map_eng_err(engine, e))?;
+
+    let mut all_paths = pack.files.unique_files.clone();
+    let ngram = engine.model_dir.join(NGRAM_EMBEDDING_FILE);
+    let ngram_bytes = if ngram.exists() {
+        let len = fs::metadata(&ngram).map_or(0, |m| m.len());
+        all_paths.push(ngram);
+        len
+    } else {
+        0
+    };
+    let resolved = resolve_referenced_files(&all_paths).map_err(|e| map_eng_err(engine, e))?;
+    require_nonempty_files(engine, &resolved)?;
+
+    let (expansion, trunk_bytes) = flash_next_pack_runtime_bytes(&pack);
+    let (inference_state_bytes, workspace_and_peak_bytes) =
+        flash_next_pack_state_bytes(&config_bytes, ctx, index_format);
+
+    Ok(RuntimeMemoryDemand {
+        family: engine.family.clone(),
+        referenced_files: resolved.unique_files,
+        unique_file_bytes: resolved.unique_bytes,
+        deduplicated_links: resolved
+            .deduplicated_links
+            .saturating_add(pack.files.deduplicated_links),
+        weights_device_bytes: trunk_bytes,
+        expansion_and_repack_bytes: expansion,
+        inference_state_bytes,
+        workspace_and_peak_bytes,
+        persistent_and_staging_bytes: DEVICE
+            .load_unplanned
+            .saturating_add(pack.largest_tensor_bytes),
+        host_pinned_and_staging_bytes: DEVICE.part_charge.saturating_add(ngram_bytes),
+        host_persistent_bytes: ngram_bytes,
+        headroom_bytes: DEVICE.load_headroom.saturating_add(DEVICE.admission_margin),
+    })
+}
+
 fn plan_flash_next_demand(
     engine: &EngineConfig,
     budget: PhysicalAdmissionBudget,
 ) -> Result<RuntimeMemoryDemand, String> {
     let config_path = engine.model_dir.join("config.json");
     let index_path = engine.model_dir.join("model.safetensors.index.json");
-    if config_path.is_file() && index_path.is_file() {
-        let config_bytes = read_bounded_bytes(&config_path, CONFIG_JSON_LIMIT)
-            .map_err(|e| map_eng_err(engine, e))?;
-        let _exl3_cfg = crate::weights::exl3::Config::from_json(&config_bytes)
-            .map_err(|e| map_eng_err(engine, e))?;
-        let pack =
-            resolve_indexed_safetensors(&engine.model_dir).map_err(|e| map_eng_err(engine, e))?;
-
-        let mut all_paths = pack.files.unique_files.clone();
-        let ngram = engine.model_dir.join(NGRAM_EMBEDDING_FILE);
-        let ngram_bytes = if ngram.exists() {
-            let len = fs::metadata(&ngram).map_or(0, |m| m.len());
-            all_paths.push(ngram);
-            len
-        } else {
-            0
-        };
-        let resolved = resolve_referenced_files(&all_paths).map_err(|e| map_eng_err(engine, e))?;
-        require_nonempty_files(engine, &resolved)?;
-
-        let ctx = u64::from(engine.context_limit.unwrap_or(INITIAL_CELLS as u32));
-        let index_format = QsaIndexFormat::from_env().map_err(|e| map_eng_err(engine, e))?;
-
-        #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
-        if let Ok((shape, _)) = flash_next::model_shape(&config_bytes) {
-            use crate::family::admission_sketch::{
-                ADMISSION_UNCERTAINTY_BAND_BYTES, FIXED_ADMISSION_MARGIN_BYTES,
-                PREFILL_SPARE_MIN_BYTES,
-            };
-            use crate::family::mem::moe_context::{
-                HostFrame, HostMemory, KvFormat as TierKvFormat, TierInputs, TierShape,
-            };
-            use flash_next::load::exl3_pack::inspect_flash_pack;
-            use flash_next::moe::load_plan::FlashLoadPlan;
-
-            let ckpt = crate::weights::exl3::Checkpoint::open(&engine.model_dir)
-                .map_err(|e| map_eng_err(engine, e))?;
-            let report = inspect_flash_pack(&ckpt.source, &ckpt.model_config)
-                .map_err(|e| map_eng_err(engine, e))?;
-            let ring_budget = flash_next::settings::ring_budget_bytes(
-                std::env::var("INFERENCE_FLASH_NEXT_RING_BUDGET")
-                    .ok()
-                    .as_deref(),
-            )
-            .map_err(|e| map_eng_err(engine, e))?;
-            let min_slots = shape.moe.top_k() + 1;
-            let host_avail = budget.host_available_bytes.unwrap_or(u64::MAX / 2);
-            let host = HostMemory::with_floor(host_avail, host_avail, 0);
-            let solve_exl3 = |free_vram: u64| -> Result<FlashLoadPlan, EngError> {
-                let placeholder = TierShape::from_pack(1, 1, shape.moe.top_k(), 1)?;
-                let card = TierInputs::measured(
-                    placeholder,
-                    (0, 0),
-                    crate::family::device_budget::KvPlan {
-                        positions: 1,
-                        bytes_per_position: 1,
-                    },
-                    free_vram,
-                    HostFrame::with_default_terms(host),
-                    0,
-                );
-                Ok(
-                    FlashLoadPlan::new(&report, &ckpt.model_config, ngram_bytes, card)?
-                        .with_index_format(index_format),
-                )
-            };
-            let reserve_sum = DEVICE
-                .runtime_overhead_floor
-                .saturating_add(DEVICE.part_charge)
-                .saturating_add(FIXED_ADMISSION_MARGIN_BYTES as u64)
-                .saturating_add(PREFILL_SPARE_MIN_BYTES as u64)
-                .saturating_add(ADMISSION_UNCERTAINTY_BAND_BYTES);
-            let free_vram = match budget.free_device_bytes {
-                Some(free) => free.saturating_sub(budget.outstanding_device_reservations_bytes),
-                None => {
-                    let probe_plan =
-                        solve_exl3(u64::MAX / 2).map_err(|e| map_eng_err(engine, e))?;
-                    let probe_load = probe_plan
-                        .at_context(ctx, TierKvFormat::F16, min_slots)
-                        .map_err(|e| map_eng_err(engine, e))?;
-                    probe_load
-                        .trunk_bytes
-                        .saturating_add(probe_plan.delta_state_bytes)
-                        .saturating_add(probe_load.kv_bytes)
-                        .saturating_add(
-                            (min_slots as u64)
-                                .saturating_mul(probe_load.context.plan.shape().slot_cost()),
-                        )
-                        .saturating_add(reserve_sum)
-                        .saturating_add(ring_budget)
-                }
-            };
-            let plan = solve_exl3(free_vram.saturating_sub(ring_budget))
-                .map_err(|e| map_eng_err(engine, e))?;
-            let load = plan
-                .at_context(ctx, TierKvFormat::F16, min_slots)
-                .map_err(|e| map_eng_err(engine, e))?;
-            let expansion = report.device_bytes.saturating_sub(pack.payload_bytes);
-            let host_cold = load.context.plan.cold_bytes();
-            let host_persistent = load
-                .embedding_bytes
-                .saturating_add(host_cold)
-                .saturating_add(load.ngram_bytes);
-            return Ok(RuntimeMemoryDemand {
-                family: engine.family.clone(),
-                referenced_files: resolved.unique_files,
-                unique_file_bytes: resolved.unique_bytes,
-                deduplicated_links: resolved
-                    .deduplicated_links
-                    .saturating_add(pack.files.deduplicated_links),
-                weights_device_bytes: load
-                    .trunk_bytes
-                    .saturating_add(load.context.plan.bank_bytes()),
-                expansion_and_repack_bytes: expansion,
-                inference_state_bytes: load.kv_bytes.saturating_add(plan.delta_state_bytes),
-                workspace_and_peak_bytes: DEVICE
-                    .part_charge
-                    .saturating_add(DEVICE.runtime_overhead_floor),
-                persistent_and_staging_bytes: ring_budget
-                    .saturating_add(DEVICE.load_unplanned)
-                    .saturating_add(pack.largest_tensor_bytes),
-                host_pinned_and_staging_bytes: DEVICE.part_charge.saturating_add(host_persistent),
-                host_persistent_bytes: host_persistent,
-                headroom_bytes: (FIXED_ADMISSION_MARGIN_BYTES as u64)
-                    .saturating_add(PREFILL_SPARE_MIN_BYTES as u64)
-                    .saturating_add(ADMISSION_UNCERTAINTY_BAND_BYTES),
-            });
+    let is_mlx = cfg!(all(
+        feature = "native-mlx",
+        target_os = "macos",
+        target_arch = "aarch64"
+    ));
+    if config_path.is_file() && index_path.is_file() && !has_gguf_checkpoint(&engine.model_dir) {
+        if is_mlx {
+            let ctx = u64::from(engine.context_limit.unwrap_or(INITIAL_CELLS as u32));
+            let index_format = QsaIndexFormat::from_env().map_err(|e| map_eng_err(engine, e))?;
+            return plan_flash_next_pack_demand(engine, ctx, index_format);
         }
-
-        let (expansion, trunk_bytes) = flash_next_pack_runtime_bytes(&engine.model_dir, &pack);
-        let (inference_state_bytes, workspace_and_peak_bytes) =
-            flash_next_exl3_state_bytes(&config_bytes, ctx, index_format);
-
-        return Ok(RuntimeMemoryDemand {
-            family: engine.family.clone(),
-            referenced_files: resolved.unique_files,
-            unique_file_bytes: resolved.unique_bytes,
-            deduplicated_links: resolved
-                .deduplicated_links
-                .saturating_add(pack.files.deduplicated_links),
-            weights_device_bytes: trunk_bytes,
-            expansion_and_repack_bytes: expansion,
-            inference_state_bytes,
-            workspace_and_peak_bytes,
-            persistent_and_staging_bytes: DEVICE
-                .load_unplanned
-                .saturating_add(pack.largest_tensor_bytes),
-            host_pinned_and_staging_bytes: DEVICE.part_charge.saturating_add(ngram_bytes),
-            host_persistent_bytes: ngram_bytes,
-            headroom_bytes: DEVICE.load_headroom.saturating_add(DEVICE.admission_margin),
-        });
+        return Err(refuse_plan(
+            engine,
+            "qwen3_8_flash_next requires a valid qwen4exp GGUF checkpoint on CUDA (EXL3 packs are retired)",
+        ));
     }
 
     // Flash-Next GGUF checkpoint (`qwen4exp`)
@@ -1220,7 +1131,7 @@ fn plan_flash_next_demand(
         .map_err(|e| map_eng_err(engine, e))?;
     let selected = candidates
         .first()
-        .ok_or_else(|| refuse_plan(engine, "no Flash-Next EXL3 pack or qwen4exp GGUF resolved"))?;
+        .ok_or_else(|| refuse_plan(engine, "no Flash-Next qwen4exp GGUF resolved"))?;
 
     #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
     {
@@ -1346,15 +1257,7 @@ fn plan_flash_next_demand(
     }
 }
 
-fn flash_next_pack_runtime_bytes(_dir: &Path, pack: &IndexedSafetensorsPlan) -> (u64, u64) {
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    if let Ok(ckpt) = crate::weights::exl3::Checkpoint::open(_dir)
-        && let Ok(report) = flash_next::inspect_flash_pack(&ckpt.source, &ckpt.model_config)
-    {
-        let trunk = report.device_bytes;
-        let expansion = trunk.saturating_sub(pack.payload_bytes);
-        return (expansion, trunk);
-    }
+fn flash_next_pack_runtime_bytes(pack: &IndexedSafetensorsPlan) -> (u64, u64) {
     (0, pack.payload_bytes)
 }
 
@@ -2476,7 +2379,7 @@ mod tests {
     }
 
     #[test]
-    fn flash_next_exl3_pack_deduplicates_ngram_symlink_and_excludes_extra_files() {
+    fn flash_next_pack_deduplicates_ngram_symlink_excludes_extra_files_and_cuda_refuses() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("config.json"),
@@ -2506,7 +2409,17 @@ mod tests {
         .unwrap();
 
         let engine = test_engine("flash", "qwen3_8_flash_next", dir.path().to_path_buf());
-        let demand = plan_runtime_memory_demand(&engine).expect("flash pack resolves");
+        if !cfg!(all(
+            feature = "native-mlx",
+            target_os = "macos",
+            target_arch = "aarch64"
+        )) {
+            let err = plan_runtime_memory_demand(&engine)
+                .expect_err("EXL3 safetensors pack on CUDA must fail closed");
+            assert!(err.contains("memory_plan:"), "{err}");
+        }
+        let demand =
+            plan_flash_next_pack_demand(&engine, 4096, QsaIndexFormat::F32).expect("pack sizes");
         assert_eq!(demand.referenced_files.len(), 1);
         assert_eq!(demand.unique_file_bytes, st_bytes.len() as u64);
         assert_eq!(demand.deduplicated_links, 1);
@@ -2521,7 +2434,7 @@ mod tests {
     #[test]
     fn flash_next_qsa_indexer_and_deltanet_state_sizing() {
         let full_cfg = br#"{
-          "quantization_config":{"quant_method":"exl3","version":"1.4.9"},
+          "quantization":{"mode":"affine","bits":4,"group_size":64},
           "text_config": {
             "vocab_size": 248320,
             "hidden_size": 2048,
@@ -2556,8 +2469,8 @@ mod tests {
           }
         }"#;
         assert!(flash_next::model_shape(full_cfg).is_ok());
-        let (f32_state, ws) = flash_next_exl3_state_bytes(full_cfg, 4096, QsaIndexFormat::F32);
-        let (q8_state, _) = flash_next_exl3_state_bytes(full_cfg, 4096, QsaIndexFormat::Int8G32);
+        let (f32_state, ws) = flash_next_pack_state_bytes(full_cfg, 4096, QsaIndexFormat::F32);
+        let (q8_state, _) = flash_next_pack_state_bytes(full_cfg, 4096, QsaIndexFormat::Int8G32);
         assert!(ws >= DEVICE.part_charge + DEVICE.spare_min);
         assert!(f32_state > q8_state);
     }

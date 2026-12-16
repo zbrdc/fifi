@@ -78,7 +78,6 @@ For disk prefix-cache variables (`FIFI_KV_CACHE_*`), see [Prefix cache on disk](
 | `Q36_CUDA_PAGED_DEVICE_FIRST` | `0` | `0`, `1` | With `kv_offload_host_bytes`: keep as much of the KV cache on the GPU as fits after a 1 GiB reserve. |
 | `FLASH_NEXT_ARTIFACT_MANIFEST` | unset | path | Path of the Flash-Next artifact manifest, read once at engine start. |
 | `FLASH_NEXT_CACHE_LIMIT` | unset | byte count | Flash-Next cache limit in bytes, read once at engine start. |
-| `FIFI_FLASH_NEXT_BANK_MODE` | `auto` | `auto`, `inclusive`, `exclusive`, `disk` | Expert-bank store mode (`auto` picks inclusive, else exclusive, else `disk` ring). |
 | `INFERENCE_FLASH_NEXT_PREFIX_RESUME` | on | switch | Prefix reuse for Flash-Next CUDA (`0`/`false`/`off` opt out). Needs `prefix_reuse` enabled or unset. |
 | `FIFI_BOLT_ATTN_SPLIT` | on | switch | Split decode attention for Bolt (`0` or `off` restores single-pass kernel). |
 | `FIFI_BOLT_ATTN_SPLITS` | device-derived | `1` to `128` | Overrides Bolt decode attention split count. Changes prefix keys. |

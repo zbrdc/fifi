@@ -41,30 +41,22 @@
 // Staged: the executor is the first caller of the whole step.
 #![cfg_attr(not(test), allow(dead_code, reason = "staged for the executor"))]
 
+use crate::family::decode_step::launch::{Launch, MoeDims, RouteBufs};
 use crate::family::engine_owner::Handle;
-use crate::family::exl3::launch::{Launch, MoeDims, RouteBufs};
 use crate::kernels::cuda::resident::attn_prep::MAX_DECODE_ROWS;
 use std::cell::Cell;
 
 use crate::{
     EngError,
     family::{
-        exl3::{
-            moe::{Exl3MoeBufs, Exl3MoeWeights, Scratch, run_exl3_moe},
-            prefill::{Exl3Scratch, Output, Projector, write_dense_jobs},
-        },
-        exl3_pack::layer_name,
-        gguf_model::Role,
+        decode_step::moe_bufs::MoeBufs as Exl3MoeBufs,
+        hf_names::layer_name,
         prefill::arena::{ArenaHooks, allocate_zeroed},
-        project::cuda::{
-            CudaWeight, CudaWeights,
-            exl3::{Exl3Io, Exl3JobsIo, Exl3Weight},
-        },
+        project::cuda::{CudaWeight, CudaWeights},
         qwen::flash_next::{
             cuda::{
-                moe_block::{SplitMoe, SplitMoeTrunk},
                 state::{FlashGeometry, QsaCacheStorage, StatePlan, StateSlot, WORD_STEP_PARAMS},
-                step_plan::{PREFILL_TILE_ROWS, Site, Slot, StepOptions, StepPlan},
+                step_plan::{Site, Slot, StepOptions, StepPlan},
             },
             load::model_shape,
             moe::context_budget::KvFormat,
@@ -78,7 +70,6 @@ use crate::{
         prefill::gdn_scan_seq::GdnForm,
         resident::{
             dense_gemv::{DenseDtype, DenseGemvCall, DenseGemvShape},
-            exl3::Exl3Job,
             hyper::{
                 HyperApplyCall, HyperDtype, HyperReadCall, HyperScratch, HyperShape, HyperWeights,
             },
@@ -781,13 +772,6 @@ impl<'a> FlashStep<'a> {
 
     // ------------------------------------------------------------------ weights
 
-    pub(super) fn exl3(&self, prefix: &str) -> Result<&Exl3Weight, EngError> {
-        match self.weights.get(prefix) {
-            Some(CudaWeight::Exl3 { weight, .. }) => Ok(weight),
-            _ => Err(refuse(format!("{prefix} is not an uploaded EXL3 matrix"))),
-        }
-    }
-
     /// An F32 tensor uploaded as such (a vector widened at load).
     pub(super) fn float(&self, name: &str) -> Result<DeviceRange<'_>, EngError> {
         match self.weights.get(name) {
@@ -820,25 +804,6 @@ impl<'a> FlashStep<'a> {
 
     pub(super) fn shared_prefill(&self) -> bool {
         self.prefill_window.get() && self.step_plan.index(Slot::PrefillPerm).is_some()
-    }
-
-    pub(super) fn prefill_projector<'b>(
-        &'b self,
-        launch: &'b Launch<'b>,
-        m: usize,
-    ) -> Result<Projector<'b>, EngError> {
-        self.check_rows(m)?;
-        Ok(Projector {
-            launch,
-            rows: m,
-            tile_rows: PREFILL_TILE_ROWS,
-            scratch: Exl3Scratch {
-                xh: self.slot(Slot::Exl3Xh)?,
-                z: self.slot(Slot::Exl3Z)?,
-                flag: self.slot(Slot::Exl3Flag)?,
-                jobs: self.slot(Slot::Exl3Jobs)?,
-            },
-        })
     }
 
     // ------------------------------------------------------------------ launches
@@ -950,33 +915,9 @@ impl<'a> FlashStep<'a> {
         {
             return self.project_gguf_indexer(prefix, x, out, m);
         }
-        let weight = self.exl3(prefix)?;
-        if self.shared_prefill() {
-            let launch = Launch {
-                ctx: &self.ctx,
-                stream: &self.stream,
-            };
-            return self
-                .prefill_projector(&launch, m)?
-                .project(weight, x, Output::Rows(out));
-        }
-        if m == 1 {
-            let view = weight.view()?;
-            let io = Exl3Io {
-                x,
-                xh: self.slot(Slot::Exl3Xh)?,
-                z: self.slot(Slot::Exl3Z)?,
-                out,
-                flag: self.slot(Slot::Exl3Flag)?,
-                rows: m,
-                fused: false,
-            };
-            return self.ctx.exl3_linear(&self.stream, view.linear_call(&io));
-        }
-        // The job-table path: the out of many rows is strided (`out_ld` per row), which the
-        // contiguous single-row call cannot express.
-        let [_, n] = weight.shape;
-        self.exl3_jobs(prefix, x, out, n, 0, m)
+        Err(refuse(format!(
+            "{prefix} is not an uploaded native GGUF or dense matrix"
+        )))
     }
 
     /// One native matvec: the activation is quantized to q8_1 into the step's pack, then the
@@ -1147,63 +1088,19 @@ impl<'a> FlashStep<'a> {
         ld: usize,
         m: usize,
     ) -> Result<(), EngError> {
-        if self.shared_prefill() {
-            let launch = Launch {
-                ctx: &self.ctx,
-                stream: &self.stream,
-            };
-            return self.prefill_projector(&launch, m)?.project(
-                self.exl3(prefix)?,
-                x,
-                Output::Columns {
-                    dst: row,
-                    ld,
-                    col_off,
-                },
-            );
-        }
+        let _ = ld;
         if m == 1 {
             let out = Self::columns(&row, col_off, n)?;
             return self.project(prefix, x, out, 1);
         }
         self.check_rows(m)?;
-        self.exl3_jobs(prefix, x, row, ld, col_off, m)
-    }
-
-    /// The job-table projection behind [`Self::project`] and [`Self::project_cols`].
-    fn exl3_jobs(
-        &self,
-        prefix: &str,
-        x: DeviceRange<'_>,
-        out: DeviceRange<'_>,
-        out_ld: usize,
-        out_col: usize,
-        m: usize,
-    ) -> Result<(), EngError> {
-        let weight = self.exl3(prefix)?;
-        let members = weight.members()?;
-        let jobs = self.slot(Slot::Exl3Jobs)?;
-        let io = Exl3JobsIo {
-            x,
-            xh: self.slot(Slot::Exl3Xh)?,
-            z: self.slot(Slot::Exl3Z)?,
-            out,
-            flag: self.slot(Slot::Exl3Flag)?,
-            jobs,
-            jobs_count: 1,
-            max_rows: m,
-            total_rows: m,
-            out_ld,
-            out_col,
-        };
-        self.ctx.exl3_jobs(&self.stream, members.jobs_call(&io))
+        Err(refuse(format!(
+            "{prefix}: multi-row column projection requires a native prefill kernel"
+        )))
     }
 
     /// The input projections `parts` as one grouped launch: part `(prefix, col, n)` writes the
-    /// `n` floats of column `col` of `row`, exactly as one [`Self::project`] call per part would;
-    /// only the kernel grouping changes. The scratch slices follow group order, so the plan sizes
-    /// them for the member sums ([`exl3_scratch`]); the flag is shared, as in every group this
-    /// engine launches.
+    /// `n` floats of column `col` of `row`.
     pub(super) fn project_group(
         &self,
         parts: &[(&str, usize, usize)],
@@ -1219,7 +1116,9 @@ impl<'a> FlashStep<'a> {
             .count();
         if self.gguf_decode_step() && native_count != 0 {
             if native_count != parts.len() {
-                return Err(refuse("mixed native and EXL3 projection group".into()));
+                return Err(refuse(
+                    "mixed native and non-native projection group".into(),
+                ));
             }
             self.check_rows(m)?;
             if m != 1 || self.shared_prefill() {
@@ -1341,61 +1240,10 @@ impl<'a> FlashStep<'a> {
             }
             return Ok(());
         }
-        let (xh, z, flag) = (
-            self.slot(Slot::Exl3Xh)?,
-            self.slot(Slot::Exl3Z)?,
-            self.slot(Slot::Exl3Flag)?,
-        );
-        let mut xh_at = xh.offset();
-        let mut z_at = z.offset();
-        // The grouped launch takes one width per group (exl3.cu group_args: every call's k and n
-        // equal the first's), so the guards below refuse a mixer change that mixes widths.
-        let group_n = parts.first().map(|&(_, _, n)| n);
-        // The views and their io outlive the calls that borrow them: collect the members first,
-        // then build the calls in a second pass.
-        let mut members = Vec::with_capacity(parts.len());
-        let mut group_k: Option<usize> = None;
-        for (prefix, col, n) in parts {
-            if Some(*n) != group_n {
-                return Err(refuse(format!(
-                    "{prefix} is {n} wide, the group takes one width ({:?})",
-                    group_n
-                )));
-            }
-            let view = self.exl3(prefix)?.view()?;
-            let [k, wide] = view.shape;
-            if group_k.is_some_and(|gk| gk != k) {
-                return Err(refuse(format!(
-                    "{prefix} reads a {k} wide input, the group takes one input width ({:?})",
-                    group_k
-                )));
-            }
-            group_k = Some(k);
-            if wide != *n {
-                return Err(refuse(format!(
-                    "{prefix} is {wide} wide, the mixer row expects {n}"
-                )));
-            }
-            members.push((
-                view,
-                Exl3Io {
-                    x,
-                    xh: xh.buffer().range(xh_at, k * F32)?,
-                    z: z.buffer().range(z_at, n * F32)?,
-                    out: Self::columns(row, *col, *n)?,
-                    flag,
-                    rows: m,
-                    fused: false,
-                },
-            ));
-            xh_at += k * F32;
-            z_at += n * F32;
+        for &(prefix, col, n) in parts {
+            self.project(prefix, x, Self::columns(row, col, n)?, m)?;
         }
-        let calls: Vec<_> = members
-            .iter()
-            .map(|(view, io)| view.linear_call(io))
-            .collect();
-        self.ctx.exl3_grouped_step(&self.stream, &calls)
+        Ok(())
     }
 
     /// `width` floats of `row` from float column `col`.
@@ -1502,22 +1350,6 @@ impl<'a> FlashStep<'a> {
         }
     }
 
-    /// The pack keys of the MoE tensors of `layer` in the uploaded set, by role. The routed banks
-    /// are the three `Exl3Bank` entries named by [`bank_key`].
-    pub(super) fn moe_roles(layer: usize) -> Vec<(Role, String)> {
-        let at = |suffix: &str| layer_name(layer, suffix);
-        vec![
-            (Role::FfnGateInp, at("mlp.gate.weight")),
-            (Role::FfnGateInpShexp, at("mlp.shared_expert_gate.weight")),
-            (Role::FfnGateExps, bank_key(layer, "gate_proj")),
-            (Role::FfnUpExps, bank_key(layer, "up_proj")),
-            (Role::FfnDownExps, bank_key(layer, "down_proj")),
-            (Role::FfnGateShexp, at("mlp.shared_expert.gate_proj")),
-            (Role::FfnUpShexp, at("mlp.shared_expert.up_proj")),
-            (Role::FfnDownShexp, at("mlp.shared_expert.down_proj")),
-        ]
-    }
-
     /// The buffers of the MoE block, views of the plan's slots: the block reads `Mixed(Mlp)` and
     /// writes `BlockOut(Mlp)` (no residual: the hyper apply adds it to the stream).
     pub(super) fn moe_bufs(&self) -> Result<Exl3MoeBufs<'_>, EngError> {
@@ -1560,47 +1392,6 @@ impl<'a> FlashStep<'a> {
             shared_gu,
             shared_act,
             shared_out: at(Slot::SharedOut, g.hidden)?,
-            scratch: Scratch {
-                xh: self.slot(Slot::Exl3Xh)?,
-                z: self.slot(Slot::Exl3Z)?,
-                flag: self.slot(Slot::Exl3Flag)?,
-            },
-        })
-    }
-
-    /// The buffers of the MoE block over all `m` rows at once: every slot spans `m` rows and
-    /// the residual input is the plan's zero rows. The batched block
-    /// of the prefill pass; `m` must match the plan's row count.
-    pub(super) fn moe_bufs_rows(&self, m: usize) -> Result<Exl3MoeBufs<'_>, EngError> {
-        let g = &self.geometry;
-        let at = |slot: Slot, width: usize| -> Result<DeviceRange<'_>, EngError> {
-            let range = self.slot(slot)?;
-            range.buffer().range(range.offset(), width * m * F32)
-        };
-        let ids = self.slot(Slot::TopkId)?;
-        let ids = ids.buffer().range(ids.offset(), g.top_k * m * F32)?;
-        Ok(Exl3MoeBufs {
-            route: RouteBufs {
-                resid_in: self.zeros.range(0, self.zeros.bytes())?,
-                resid_out: at(Slot::BlockOut(Site::Mlp), g.hidden)?,
-                norm_row: at(Slot::Mixed(Site::Mlp), g.hidden)?,
-                logits: at(Slot::RouterLogits, g.experts + 1)?,
-                ids,
-                weights: at(Slot::TopkWeight, g.top_k)?,
-                shared_gate: at(Slot::SharedGate, 1)?,
-                status: self.status_word()?,
-            },
-            expert_gu: at(Slot::ExpertGu, g.top_k * 2 * g.inter)?,
-            expert_act: at(Slot::ExpertAct, g.top_k * g.inter)?,
-            expert_down: at(Slot::ExpertDown, g.top_k * g.hidden)?,
-            shared_gu: at(Slot::SharedGu, 2 * g.shared_inter)?,
-            shared_act: at(Slot::SharedAct, g.shared_inter)?,
-            shared_out: at(Slot::SharedOut, g.hidden)?,
-            scratch: Scratch {
-                xh: self.slot(Slot::Exl3Xh)?,
-                z: self.slot(Slot::Exl3Z)?,
-                flag: self.slot(Slot::Exl3Flag)?,
-            },
         })
     }
 
@@ -1618,13 +1409,9 @@ impl<'a> FlashStep<'a> {
             stream: &self.stream,
         };
         if self.shared_prefill() {
-            return moe.run_prefill(
-                &self.prefill_projector(&launch, m)?,
-                layer,
-                &self.moe_bufs_rows(m)?,
-                &self.moe_dims(m),
-                self.slot(Slot::PrefillPerm)?,
-            );
+            return Err(refuse(
+                "shared prefill MoE execution requires a native prefill block".into(),
+            ));
         }
         // Outside a prefill window every block runs one row at a time. A multi-row
         // step here cannot occur (the driver opens the window for every chunked
@@ -1695,57 +1482,25 @@ impl<'a> FlashStep<'a> {
         self.poison_on(result)
     }
 
-    /// `begin_token` plus the dense job table of an `m`-row chunk: the job-table projections of
-    /// `m > 1` rows read it. The table write waits for the stream, so it runs once per chunk.
-    pub(super) fn begin_chunk(&self, m: usize) -> Result<(), EngError> {
-        self.begin_token()?;
-        self.check_rows(m)?;
-        if self.shared_prefill() {
-            let launch = Launch {
-                ctx: &self.ctx,
-                stream: &self.stream,
-            };
-            return write_dense_jobs(
-                &launch,
-                &self.prefill_projector(&launch, m)?.scratch,
-                m,
-                PREFILL_TILE_ROWS,
-            );
-        }
-        // A chunk of at most MAX_STEP_ROWS rows is one dense job of member 0: the kernel's
-        // job row cap (`jobs_row_cap`, 256, exl3.cu) is wider than any planned chunk.
-        let job = Exl3Job {
-            member: 0,
-            row0: 0,
-            rows: m as u32,
-        };
-        let table = self.slot(Slot::Exl3Jobs)?;
-        table
-            .buffer()
-            .write_at(&self.stream, table.offset(), &Exl3Job::table(&[job]))
-    }
-
-    /// Clears the sticky EXL3 flag and the status word: the first launch of a token.
+    /// Clears the status word: the first launch of a token.
     pub(super) fn begin_token(&self) -> Result<(), EngError> {
         self.ensure_usable()?;
         let result = (|| {
-            let flag = self.slot(Slot::Exl3Flag)?;
-            flag.buffer().zero_at(&self.stream, flag.offset(), 4)?;
             let status = self.status_word()?;
             status.buffer().zero_at(&self.stream, status.offset(), 4)
         })();
         self.poison_on(result)
     }
 
-    /// Reads the status word and the EXL3 flag behind the queued work (so it drains the stream's
-    /// work up to here) and turns a fault into an error: a nonzero status word or EXL3 flag, or a
-    /// failed read, poisons the step. Call it after the last launch of a token, `head` included.
+    /// Reads the status word behind the queued work (draining the stream's work up to here) and
+    /// turns a fault into an error; a nonzero status or a failed read poisons the step. Call it
+    /// after the last launch of a token, `head` included.
     pub(super) fn finish_token(&self) -> Result<(), EngError> {
         let (status, flag) = self.poison_on(self.health())?;
         if status != 0 || flag != 0 {
             self.poisoned.set(true);
             return Err(EngError::ModelOutput(format!(
-                "Flash-Next step: the token finished with status word {status} and EXL3 flag {flag}"
+                "Flash-Next step: the token finished with status word {status} and flag {flag}"
             )));
         }
         Ok(())
@@ -1850,24 +1605,15 @@ impl<'a> FlashStep<'a> {
             .collect())
     }
 
-    /// The status word and the EXL3 arithmetic flag, read back: `(status, flag)`.
+    /// The status word read back: `(status, 0)`.
     pub(super) fn health(&self) -> Result<(i32, u32), EngError> {
         let mut word = [0u8; 4];
         let status = self.status_word()?;
         status
             .buffer()
             .read_at(&self.stream, status.offset(), &mut word)?;
-        let status = i32::from_le_bytes(word);
-        let flag = self.slot(Slot::Exl3Flag)?;
-        flag.buffer()
-            .read_at(&self.stream, flag.offset(), &mut word)?;
-        Ok((status, u32::from_le_bytes(word)))
+        Ok((i32::from_le_bytes(word), 0))
     }
-}
-
-/// The key of the bank of every routed expert's `part` of `layer` in the uploaded set.
-pub(super) fn bank_key(layer: usize, part: &str) -> String {
-    format!("layer {layer} routed {part} bank")
 }
 
 /// The MoE block of a layer, as the step calls it between the MLP hyper read and its apply.
@@ -1888,170 +1634,6 @@ pub(super) trait MoeBlock {
         bufs: &Exl3MoeBufs<'_>,
         dims: &MoeDims,
     ) -> Result<(), EngError>;
-
-    fn run_prefill(
-        &mut self,
-        _projector: &Projector<'_>,
-        _layer: usize,
-        _bufs: &Exl3MoeBufs<'_>,
-        _dims: &MoeDims,
-        _perm: DeviceRange<'_>,
-    ) -> Result<(), EngError> {
-        Err(refuse("this MoE block has no shared prefill path".into()))
-    }
-}
-
-/// The stand-in until the split block lands: Qwen3.6's EXL3 MoE block over routed experts that
-/// are all resident, as three `Exl3Bank`s per layer in the uploaded set (keys from [`bank_key`]).
-pub(super) struct AllResidentMoe<'w> {
-    pub(super) weights: &'w CudaWeights,
-}
-
-impl MoeBlock for AllResidentMoe<'_> {
-    fn run(
-        &mut self,
-        launch: &Launch<'_>,
-        layer: usize,
-        _pos: usize,
-        bufs: &Exl3MoeBufs<'_>,
-        dims: &MoeDims,
-    ) -> Result<(), EngError> {
-        let roles = FlashStep::moe_roles(layer);
-        let weights = Exl3MoeWeights::resolve_by(self.weights, layer, dims, |role| {
-            roles
-                .iter()
-                .find(|(found, _)| *found == role)
-                .map(|(_, name)| name.as_str())
-                .ok_or_else(|| refuse(format!("layer {layer} has no key for {role:?}")))
-        })?;
-        // Flash-Next runs the captured block; the q36 expert bank never reaches it (the
-        // bank is a q36 member and the eager read path is the resolver's).
-        run_exl3_moe(launch, &weights, bufs, dims, true, None, false)
-    }
-}
-
-/// The trunk weights of `layer`'s MoE block that the split block needs, borrowed from the uploaded
-/// set: the router, the shared-expert gate row and the three shared-expert matrices.
-pub(super) fn split_trunk(
-    weights: &CudaWeights,
-    layer: usize,
-) -> Result<SplitMoeTrunk<'_>, EngError> {
-    let at = |suffix: &str| layer_name(layer, suffix);
-    let raw = |name: String| match weights.get(&name) {
-        Some(CudaWeight::Raw {
-            ty: GgufType::F32,
-            buffer,
-            ..
-        }) => Ok(buffer),
-        _ => Err(refuse(format!("{name} is not an uploaded F32 tensor"))),
-    };
-    let matrix = |name: String| match weights.get(&name) {
-        Some(CudaWeight::Exl3 { weight, .. }) => Ok(weight),
-        _ => Err(refuse(format!("{name} is not an uploaded EXL3 matrix"))),
-    };
-    Ok(SplitMoeTrunk {
-        router: raw(at("mlp.gate.weight"))?,
-        router_shared: raw(at("mlp.shared_expert_gate.weight"))?,
-        shared_gate: matrix(at("mlp.shared_expert.gate_proj"))?,
-        shared_up: matrix(at("mlp.shared_expert.up_proj"))?,
-        shared_down: matrix(at("mlp.shared_expert.down_proj"))?,
-    })
-}
-
-/// The split block as the step's MoE block. The bank has one row per layer of a contiguous window
-/// of the model that starts at `first_layer`: a bank over a window of layers is indexed from its
-/// own first row, a bank over the whole model from 0.
-pub(super) struct SplitMoeAt<'w> {
-    pub(super) inner: SplitMoe<'w>,
-    first_layer: usize,
-    rows: usize,
-}
-
-impl<'w> SplitMoeAt<'w> {
-    /// `layers` are the model layers of the bank's rows, in row order: consecutive layers.
-    pub(super) fn new(inner: SplitMoe<'w>, layers: &[usize]) -> Result<Self, EngError> {
-        let Some(&first_layer) = layers.first() else {
-            return Err(refuse("a split block over no layers".to_owned()));
-        };
-        if layers
-            .iter()
-            .enumerate()
-            .any(|(row, &layer)| layer != first_layer + row)
-        {
-            return Err(refuse(format!(
-                "the split block maps rows to layers by offset, the layers {layers:?} are not consecutive"
-            )));
-        }
-        Ok(Self {
-            inner,
-            first_layer,
-            rows: layers.len(),
-        })
-    }
-
-    /// The bank behind the split block (its counters and slot row).
-    pub(super) fn bank(&self) -> &super::bank::device::DeviceBank {
-        self.inner.bank()
-    }
-
-    /// Re-plans the prefill ring of the inner block against the bank as decode left it.
-    pub(super) fn begin_prefill(&mut self) -> Result<(), EngError> {
-        self.inner.begin_prefill()
-    }
-
-    /// Closes the prefill window; the decode steps after it use the bank's miss path again.
-    pub(super) fn end_prefill(&mut self) -> Result<(), EngError> {
-        self.inner.end_prefill()
-    }
-
-    /// Resets the prefill ring's per-chunk cursors.
-    pub(super) fn begin_chunk(&mut self) {
-        self.inner.begin_chunk();
-    }
-}
-
-impl MoeBlock for SplitMoeAt<'_> {
-    fn run(
-        &mut self,
-        launch: &Launch<'_>,
-        layer: usize,
-        pos: usize,
-        bufs: &Exl3MoeBufs<'_>,
-        dims: &MoeDims,
-    ) -> Result<(), EngError> {
-        let row = layer
-            .checked_sub(self.first_layer)
-            .filter(|&row| row < self.rows)
-            .ok_or_else(|| {
-                refuse(format!(
-                    "layer {layer} is outside the bank's layers {}..{}",
-                    self.first_layer,
-                    self.first_layer + self.rows
-                ))
-            })?;
-        self.inner.run(launch, row, pos, bufs, dims)
-    }
-
-    fn run_prefill(
-        &mut self,
-        projector: &Projector<'_>,
-        layer: usize,
-        bufs: &Exl3MoeBufs<'_>,
-        dims: &MoeDims,
-        perm: DeviceRange<'_>,
-    ) -> Result<(), EngError> {
-        let row = layer
-            .checked_sub(self.first_layer)
-            .filter(|&row| row < self.rows)
-            .ok_or_else(|| {
-                refuse(format!(
-                    "layer {layer} is outside the bank's layers {}..{}",
-                    self.first_layer,
-                    self.first_layer + self.rows
-                ))
-            })?;
-        self.inner.run_prefill(projector, row, bufs, dims, perm)
-    }
 }
 
 /// A tensor of `weights` kept as stored: F16 or BF16 with its dtype, or the Q8_0 blocks of a

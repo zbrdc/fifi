@@ -664,7 +664,7 @@ fn delta_trunk_checks_layer_kinds_without_cuda() {
 #[test]
 #[ignore = "requires an admitted CUDA device"]
 fn delta_trunk_upload_matches_role_loaders_and_refuses_before_allocation() {
-    use crate::family::{exl3_pack::layer_name, project::cuda::CudaWeight};
+    use crate::family::{hf_names::layer_name, project::cuda::CudaWeight};
     use crate::kernels::cuda::CudaContext;
     let (file, model) = open(&Spec::default());
     let roles = [
@@ -1001,7 +1001,7 @@ fn delta_projection_row_plan_matches_host_untile() {
 #[test]
 #[ignore = "requires an admitted CUDA device"]
 fn delta_state_upload_groups_heads_and_preserves_decay() {
-    use crate::family::{exl3_pack::layer_name, project::cuda::CudaWeight};
+    use crate::family::{hf_names::layer_name, project::cuda::CudaWeight};
     use crate::kernels::cuda::CudaContext;
     let roles = [
         (
@@ -1106,7 +1106,7 @@ fn delta_state_upload_groups_heads_and_preserves_decay() {
 #[test]
 #[ignore = "requires an admitted CUDA device"]
 fn delta_qkv_gate_upload_gathers_logical_rows() {
-    use crate::family::{exl3_pack::layer_name, project::cuda::CudaWeight};
+    use crate::family::{hf_names::layer_name, project::cuda::CudaWeight};
     use crate::kernels::cuda::CudaContext;
     let (file, model) = open(&Spec {
         retype: vec![
@@ -1179,7 +1179,7 @@ fn delta_qkv_gate_upload_gathers_logical_rows() {
 #[test]
 #[ignore = "requires an admitted CUDA device"]
 fn delta_out_upload_groups_encoded_heads_per_row() {
-    use crate::family::{exl3_pack::layer_name, project::cuda::CudaWeight};
+    use crate::family::{hf_names::layer_name, project::cuda::CudaWeight};
     use crate::kernels::cuda::CudaContext;
 
     let (file, model) = open(&Spec {
@@ -1240,7 +1240,7 @@ fn delta_out_upload_groups_encoded_heads_per_row() {
 #[test]
 #[ignore = "requires an admitted CUDA device"]
 fn delta_beta_alpha_upload_gathers_float_rows() {
-    use crate::family::{exl3_pack::layer_name, project::cuda::CudaWeight};
+    use crate::family::{hf_names::layer_name, project::cuda::CudaWeight};
     use crate::kernels::cuda::CudaContext;
 
     let (file, model) = open(&Spec {
@@ -1417,7 +1417,7 @@ fn native_head_upload_reads_mapped_bytes_under_executor_name() {
 #[test]
 #[ignore = "requires an admitted CUDA device"]
 fn qsa_norm_loader_preserves_consumer_conventions() {
-    use crate::family::{exl3_pack::layer_name, project::cuda::CudaWeight};
+    use crate::family::{hf_names::layer_name, project::cuda::CudaWeight};
     use crate::kernels::cuda::CudaContext;
     let (file, model) = open(&Spec::default());
     let roles = [
@@ -1461,7 +1461,7 @@ fn qsa_norm_loader_preserves_consumer_conventions() {
 #[test]
 #[ignore = "requires an admitted CUDA device"]
 fn qsa_projection_loader_uploads_each_mapped_role() {
-    use crate::family::{exl3_pack::layer_name, project::cuda::CudaWeight};
+    use crate::family::{hf_names::layer_name, project::cuda::CudaWeight};
     use crate::kernels::cuda::CudaContext;
     let (file, model) = open(&Spec::default());
     let ctx = CudaContext::new().unwrap();

@@ -377,8 +377,12 @@ fn real_flash_next_gguf_paired_ab_run() {
         "total_steps {total_steps} > context {}",
         workload.context
     );
-    let mut feed = GgufTokenFeeds::new(trunk.model(), &ngram, super::super::start::ple_threads())
-        .expect("feeds");
+    let mut feed = GgufTokenFeeds::new(
+        trunk.model(),
+        &ngram,
+        crate::family::decode_step::flash_runtime::ple_threads(),
+    )
+    .expect("feeds");
 
     let before_step = ctx.live_bytes();
     let mut bound = GgufStep::new_with_index(&ctx, &stream, &trunk, workload.context, index_format)
@@ -615,9 +619,12 @@ fn real_flash_next_gguf_paired_ab_run() {
             .expect("import 48-layer snapshot");
         assert_eq!(restored_fed, cur_pos);
         // Re-seed a fresh host PLE 3-gram feed from the last 2 tokens prior to `cur_pos`.
-        let mut restored_feed =
-            GgufTokenFeeds::new(trunk.model(), &ngram, super::super::start::ple_threads())
-                .expect("restored feed");
+        let mut restored_feed = GgufTokenFeeds::new(
+            trunk.model(),
+            &ngram,
+            crate::family::decode_step::flash_runtime::ple_threads(),
+        )
+        .expect("restored feed");
         let seed_start = all_fed_tokens.len().saturating_sub(2);
         for &prev_tok in &all_fed_tokens[seed_start..] {
             let _ = restored_feed.begin(prev_tok).expect("seed ple history");

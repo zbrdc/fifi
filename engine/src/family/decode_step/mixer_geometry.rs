@@ -8,8 +8,8 @@
 //! `[m][rows]`). Stage 1 therefore runs the mixers at one row; a verify window or chunked prefill
 //! needs a matmul with a row stride or one concatenated weight.
 
+use crate::family::decode_step::dense_spec::{DenseSpec, check_dense};
 use crate::family::decode_step::shard::ShardTable;
-use crate::family::exl3::source::{DenseSpec, check_dense};
 use crate::family::project::cuda::WeightLayout;
 use crate::family::step_dims::StepDims;
 use crate::family::yarn_policy::YarnPolicy;

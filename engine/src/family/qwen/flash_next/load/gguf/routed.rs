@@ -20,7 +20,7 @@ use super::{
 use crate::{
     EngError,
     family::{
-        exl3::{launch::MoeDims, moe::Exl3MoeBufs},
+        decode_step::{launch::MoeDims, moe_bufs::MoeBufs as Exl3MoeBufs},
         expert_bank::{BankGeometry, ExpertBankState, HostMode, PassCopies, ReplaceOnMissLru},
         qwen::flash_next::cuda::phases::Phases,
         recipe::Role,

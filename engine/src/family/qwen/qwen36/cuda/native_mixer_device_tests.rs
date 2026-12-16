@@ -44,7 +44,7 @@ struct BlockRun {
 /// The device phase (the isolation rule: only `?` inside). One mixer block of `layer` in
 /// `layout` from the same Q4_K sources - uploaded as tiles and as native blocks, OWNED in this
 /// scope (no leaks).
-fn tiled_index(specs: &[crate::family::exl3::source::DenseSpec], role: Role) -> usize {
+fn tiled_index(specs: &[crate::family::decode_step::dense_spec::DenseSpec], role: Role) -> usize {
     specs
         .iter()
         .position(|s| s.role == role)
@@ -87,7 +87,7 @@ fn run_block(
         })
         .collect();
     let arena = ctx.arena(&unaliased)?;
-    let table = crate::family::exl3::layer_table::LayerTable::new(&dims, &inv)?;
+    let table = crate::family::decode_step::layer_table::LayerTable::new(&dims, &inv)?;
     let geometry = crate::family::decode_step::mixer_geometry::MixerGeometry::new(&dims)?;
     let mut state = super::state::ResidentState::allocate(ctx, stream, &dims, &options)?;
     state.write_step_params(stream, &StepParams::new(0, 0)?)?;
@@ -322,7 +322,7 @@ fn native_mixer_block_matches_the_tiled_block() {
     let dims = step_dims();
     let inventory = inventory();
     let table =
-        crate::family::exl3::layer_table::LayerTable::new(&dims, &inventory).expect("table");
+        crate::family::decode_step::layer_table::LayerTable::new(&dims, &inventory).expect("table");
     let geometry =
         crate::family::decode_step::mixer_geometry::MixerGeometry::new(&dims).expect("geometry");
     let mut rng = Rng::new(0x5eed_b10c);

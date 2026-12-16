@@ -27,7 +27,7 @@ use super::{
     mixer_weights::{DenseWeight, MixerWeights},
 };
 use crate::EngError;
-use crate::family::exl3::launch::{Launch, MoeDims};
+use crate::family::decode_step::launch::{Launch, MoeDims};
 use crate::family::project::cuda::WeightLayout;
 use crate::kernels::cuda::prefill::gemm_q::{
     expert_bounds_ints, gemm_q_act_bytes, gemm_q_fixup_bytes_for_sm, gemm_q_grouped_act_bytes,
@@ -909,8 +909,8 @@ use super::mixer_weights::LayerWeights;
 use super::prefill::ChunkMoe;
 use super::prefill_plan::Phase;
 use super::state::{ResidentState, StepField};
+use crate::family::decode_step::layer_table::LayerTable;
 use crate::family::decode_step::mixer_geometry::MixerGeometry;
-use crate::family::exl3::layer_table::LayerTable;
 use crate::family::gguf_model::Role;
 use crate::family::state_words::Word;
 use crate::kernels::cuda::prefill::attn_prefill::CPF_ATTN_PART_CAP;
@@ -997,7 +997,7 @@ fn build_rig() -> Result<Rig, EngError> {
                 // wrap produces them (a separate weight of `rows` rows reads a 4 MiB pool
                 // as an infinite tape), so the fused upload's rows are bitwise the bytes
                 // the unfused arm's weights hold.
-                let exact_tape = |sibling: &crate::family::exl3::source::DenseSpec| {
+                let exact_tape = |sibling: &crate::family::decode_step::dense_spec::DenseSpec| {
                     let pool = role_pool(sibling.role);
                     let need = sibling.rows * (sibling.k / 32) * 34;
                     (0..need)
@@ -1103,7 +1103,7 @@ fn build_rig() -> Result<Rig, EngError> {
                 // wrap produces them (a separate weight of `rows` rows reads a 4 MiB pool
                 // as an infinite tape), so the fused upload's rows are bitwise the bytes
                 // the unfused arm's weights hold.
-                let exact_tape = |sibling: &crate::family::exl3::source::DenseSpec| {
+                let exact_tape = |sibling: &crate::family::decode_step::dense_spec::DenseSpec| {
                     let pool = role_pool(sibling.role);
                     let need = sibling.rows * (sibling.k / 32) * 34;
                     (0..need)

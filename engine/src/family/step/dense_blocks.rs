@@ -40,7 +40,6 @@ pub(crate) enum RuntimeWeightRepr {
     NativeGguf(GgufType),
     TiledNative,
     RawF32,
-    Exl3,
     HostMapped(GgufType),
 }
 
@@ -50,7 +49,6 @@ impl RuntimeWeightRepr {
             Self::NativeGguf(_) => 1,
             Self::TiledNative => 2,
             Self::RawF32 => 3,
-            Self::Exl3 => 4,
             Self::HostMapped(_) => 5,
         }
     }
@@ -316,7 +314,6 @@ impl DenseWeightRegistry {
                         TensorKind::Native => RuntimeWeightRepr::NativeGguf(ggml_type),
                         TensorKind::Tiled => RuntimeWeightRepr::TiledNative,
                         TensorKind::Raw => RuntimeWeightRepr::RawF32,
-                        TensorKind::Exl3 => RuntimeWeightRepr::Exl3,
                     }
                 };
                 let backing = if device_bytes > 0 {

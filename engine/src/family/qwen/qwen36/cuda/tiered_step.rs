@@ -8,7 +8,7 @@
 //! block, [`TieredRuntime::end_token`] runs the token boundary: policy P decides the swaps and the
 //! bank slots are filled with blocking writes.
 
-use crate::family::exl3::launch::{Launch, MoeDims};
+use crate::family::decode_step::launch::{Launch, MoeDims};
 use std::ops::Range;
 use std::sync::Arc;
 

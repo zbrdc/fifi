@@ -11,7 +11,7 @@
 //! timing events only when `FIFI_Q36_SERVE_PHASE` arms it. KV8 attention tiles update one device
 //! word with `write_at`, which waits for the owning stream. The body also calls
 //! [`super::state::ResidentState::check_chunk`].
-use crate::family::exl3::layer_table::LayerTable;
+use crate::family::decode_step::layer_table::LayerTable;
 
 use super::{
     card_expert_timing::RoutedTiming,
@@ -27,10 +27,10 @@ use super::{
     tiered_step::TieredRuntime,
 };
 use crate::family::decode_step::hadamard as kv_hadamard;
+use crate::family::decode_step::launch::{Launch, MoeDims};
 use crate::family::decode_step::mixer_geometry::MixerGeometry;
+use crate::family::decode_step::shapes::{chunk_combine_shape, routed_swiglu, shared_swiglu};
 use crate::family::decode_step::state_layout::Plane;
-use crate::family::exl3::launch::{Launch, MoeDims};
-use crate::family::exl3::shapes::{chunk_combine_shape, routed_swiglu, shared_swiglu};
 use crate::family::project::cuda::WeightLayout;
 use crate::family::spec::AttentionKind;
 use crate::family::state_words::Word;
@@ -1168,8 +1168,8 @@ impl<'a, 'w> ChunkModel<'a, 'w> {
         };
         let facts = model_facts_with(table, geometry, dims, &weights, table.len(), Some(host_moe))?;
         check_model(&facts, table.len())?;
-        let moe_dims = crate::family::exl3::launch::MoeDims::new(dims, 1);
-        let moe_dims = crate::family::exl3::launch::MoeDims {
+        let moe_dims = crate::family::decode_step::launch::MoeDims::new(dims, 1);
+        let moe_dims = crate::family::decode_step::launch::MoeDims {
             inter,
             shared_inter,
             ..moe_dims

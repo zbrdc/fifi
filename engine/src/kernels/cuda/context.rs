@@ -233,9 +233,6 @@ pub(crate) struct CudaContext {
     device_record: OnceCell<DeviceRef>,
     // Device region of one argmax reduction, allocated on first use.
     argmax_scratch: RefCell<Option<DeviceBuffer>>,
-    /// The device regions of the pointer-table EXL3 launch, one per stream id: written by a
-    /// stream-ordered host copy that never waits on the device, grown when a batch outgrows one.
-    exl3_table_regions: RefCell<Vec<(u64, DeviceBuffer)>>,
     /// Read-only IQ lookup table buffer uploaded once on first use of an in-house IQ1_S/IQ2_*
     /// routed-expert kernel.
     iq_expert_tables: RefCell<Option<DeviceBuffer>>,
@@ -247,33 +244,14 @@ pub(crate) struct CudaContext {
     workspace_allocations: std::cell::Cell<usize>,
     #[cfg(all(test, feature = "native-cuda"))]
     successful_allocations: std::cell::Cell<usize>,
-    /// The kernel an unset `FIFI_EXL3_SINGLE_GATHER` selects for the EXL3 projections run on this
-    /// context: set by the session that owns it, so two engines in one process choose apart.
-    pub(in crate::kernels::cuda) exl3_single_row_default:
-        std::cell::Cell<Option<super::resident::exl3::SingleRow>>,
-    /// The id-indexed options an unset `FIFI_EXL3_DP4A` or `FIFI_EXL3_INDEXED_PAIRS` leaves to this
-    /// context: set by the session that owns it.
-    pub(in crate::kernels::cuda) exl3_indexed_default:
-        std::cell::Cell<Option<super::resident::exl3::IndexedOptions>>,
-    /// Whether the one-tile wide launches may take the rate 10 and rate 6 body of book 2.
-    pub(in crate::kernels::cuda) exl3_odd_rates: std::cell::Cell<bool>,
     /// The dense matvec kernels the session that owns this context chose: the plain kernels until
     /// it sets them, so two engines in one process choose apart.
     pub(in crate::kernels::cuda) dense_group_policy:
         std::cell::Cell<super::resident::dense_gemv::DenseGroupPolicy>,
-    /// Launches per single-row EXL3 variant (test builds; see `kernels/single_row.rs`).
-    #[cfg(test)]
-    pub(in crate::kernels::cuda) exl3_launches:
-        std::cell::Cell<crate::kernels::single_row::SingleRowLaunches>,
     /// Launches per K-row kernel identity (test builds; see `kernels/row_launches.rs`).
     #[cfg(test)]
     pub(in crate::kernels::cuda) row_launches:
         std::cell::Cell<crate::kernels::row_launches::RowLaunches>,
-    /// The id-indexed launch options a test or bench set on this context (test builds); `None`
-    /// takes the environment's.
-    #[cfg(test)]
-    pub(in crate::kernels::cuda) exl3_indexed_options:
-        std::cell::Cell<Option<super::resident::exl3::IndexedOptions>>,
     _thread_confined: PhantomData<*const ()>,
     alloc_cache: Option<Rc<alloc_cache::AllocCache>>,
     /// Keep this field last. It returns credit only after native owners finish cleanup.
@@ -517,7 +495,6 @@ impl CudaContext {
             integrated: OnceCell::new(),
             device_record: OnceCell::new(),
             argmax_scratch: RefCell::new(None),
-            exl3_table_regions: RefCell::new(Vec::new()),
             iq_expert_tables: RefCell::new(None),
             aux_lane: OnceCell::new(),
             pinned_stage: RefCell::new(None),
@@ -528,16 +505,9 @@ impl CudaContext {
             successful_allocations: std::cell::Cell::new(0),
             _thread_confined: PhantomData,
             alloc_cache: None,
-            exl3_single_row_default: std::cell::Cell::new(None),
-            exl3_indexed_default: std::cell::Cell::new(None),
-            exl3_odd_rates: std::cell::Cell::new(false),
             dense_group_policy: std::cell::Cell::new(Default::default()),
             #[cfg(test)]
-            exl3_launches: std::cell::Cell::new(Default::default()),
-            #[cfg(test)]
             row_launches: std::cell::Cell::new(Default::default()),
-            #[cfg(test)]
-            exl3_indexed_options: std::cell::Cell::new(None),
             pinned_stage_admission: None,
             upload_ring_batched: Cell::new(false),
             native_upload_profile: Cell::new(NativeUploadProfile::default()),
@@ -1548,61 +1518,15 @@ impl CudaContext {
         Ok(buffer)
     }
 
-    /// Stages the record table of a pointer-table EXL3 launch on `stream` and returns the device
-    /// address of the records. One region per stream, written by a stream-ordered host copy: the
-    /// copy lands behind the kernel that read the previous table, so the launch path never waits
-    /// on the device the way a cached upload would (its reuse settles, a full sync). Grown when a
-    /// batch outgrows the region; the replaced region frees only after its readers ran.
-    pub(in crate::kernels::cuda) fn stage_exl3_indexed_table(
+    /// Test builds: counts one launch of a K-row kernel.
+    #[cfg(test)]
+    pub(in crate::kernels::cuda) fn note_row_kernel(
         &self,
-        stream: &DeviceStream,
-        records: &[u8],
-    ) -> Result<*mut std::ffi::c_void, EngError> {
-        self.ensure_usable()?;
-        graph::ensure_closed("an upload")?;
-        // Before the copy takes the stream's raw handle: a stream of another adapter must be
-        // refused before it receives any work (launch_on checks only after its launches).
-        stream::same_adapter(&self.lease, stream.lease(), "stream")?;
-        if records.is_empty() {
-            return Err(EngError::BadRequest(
-                "EXL3 indexed table: empty records".into(),
-            ));
-        }
-        let stream_raw = stream.raw()?;
-        let _dispatch = self.enter()?;
-        let mut regions = self
-            .exl3_table_regions
-            .try_borrow_mut()
-            .map_err(|_| workspace_in_use())?;
-        let region = match regions.iter_mut().find(|(id, _)| *id == stream.id()) {
-            Some((_, buffer)) => {
-                if buffer.bytes() < records.len() {
-                    // The free entry device-syncs before cudaFree, so readers of the replaced
-                    // region have completed; growth pays that sync (rare, only when a batch
-                    // outgrows the region).
-                    *buffer = DeviceBuffer::allocate(
-                        &self.lease,
-                        records.len().max(buffer.bytes() * 2).max(4096),
-                    )?;
-                }
-                buffer
-            }
-            None => {
-                regions.push((
-                    stream.id(),
-                    DeviceBuffer::allocate(&self.lease, records.len().max(4096))?,
-                ));
-                &mut regions.last_mut().expect("just pushed").1
-            }
-        };
-        let raw = self.owned(region)?;
-        // Unreachable in practice (`records.len()` was checked non-zero and the region grown to
-        // fit); a `None` would mean the byte math above disagrees with `RawRange::new`.
-        let range = native::resident::RawRange::new(raw, 0, records.len()).ok_or_else(|| {
-            EngError::BadRequest("EXL3 indexed table: the region does not fit the records".into())
-        })?;
-        native::resident::copy_h2d_enqueue(range, records, stream_raw).map_err(device_error)?;
-        Ok(range.address())
+        kernel: crate::kernels::row_launches::RowKernel,
+    ) {
+        let mut counts = self.row_launches.get();
+        counts.record(kernel);
+        self.row_launches.set(counts);
     }
 
     /// Ensures the shared read-only IQ lookup tables are resident on this context's device.

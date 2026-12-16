@@ -1157,7 +1157,7 @@ pub(crate) fn compact_row_from_device_range(
     Ok(compact_row_from_score(score))
 }
 
-#[cfg(feature = "native-cuda")]
+#[cfg(all(test, feature = "native-cuda"))]
 pub(crate) fn compact_rows_from_device_range(
     ctx: &CudaContext,
     stream: &DeviceStream,

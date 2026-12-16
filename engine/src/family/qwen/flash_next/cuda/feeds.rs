@@ -46,11 +46,7 @@ use std::{
 
 use crate::{
     EngError,
-    family::qwen::flash_next::ple::{self, PleShape, PleWeights},
-    weights::exl3::{
-        ngram::{NgramDecoder, ROW_DIM},
-        ngram_file::NgramFile,
-    },
+    family::qwen::flash_next::ple::{self, PleShape, PleWeights, ROW_DIM},
 };
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -182,19 +178,6 @@ pub(in crate::family) struct RowReader {
 }
 
 impl RowReader {
-    /// `threads` is clamped to `1..=128`. The file was opened through the local-storage guard by
-    /// `FlashPackFiles`; the reader only reads it.
-    pub(in crate::family) fn new(
-        file: Arc<NgramFile>,
-        decoder: Arc<NgramDecoder>,
-        threads: usize,
-    ) -> Result<Self, EngError> {
-        Self::with_reader(
-            Arc::new(move |rows: &[u64]| read_run(&file, &decoder, rows)),
-            threads,
-        )
-    }
-
     pub(in crate::family) fn with_reader(
         read: Arc<ReadRun>,
         threads: usize,
@@ -277,19 +260,6 @@ fn panic_text(payload: &(dyn Any + Send)) -> &str {
         .copied()
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("no message")
-}
-
-/// Reads and decodes a run of ascending rows on the calling thread.
-fn read_run(file: &NgramFile, decoder: &NgramDecoder, rows: &[u64]) -> Result<Vec<f32>, EngError> {
-    let mut packed = vec![0u8; file.table().row_bytes()];
-    let mut out = Vec::with_capacity(rows.len() * ROW_DIM);
-    let mut values = [0f32; ROW_DIM];
-    for &row in rows {
-        file.read_row(row, &mut packed)?;
-        decoder.decode_row(row, &packed, &mut values)?;
-        out.extend_from_slice(&values);
-    }
-    Ok(out)
 }
 
 /// The first global row of each table, then the total: `starts[t] + local` is the global row.

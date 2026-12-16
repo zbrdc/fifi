@@ -727,7 +727,7 @@ impl<D: ChunkDevice, F: TokenFeeds> TokenStepper for ChunkDriver<D, F> {
     }
 
     fn compact_batch_size(&self) -> usize {
-        let cap = crate::family::project::exl3_jobs_plan::exl3_rows_ceiling().unwrap_or(1);
+        let cap = crate::family::prefill_rows::prefill_rows_ceiling().unwrap_or(1);
         usize::from(self.supports_compact_scoring()) * self.chunk_cap.max(1).min(cap)
     }
 

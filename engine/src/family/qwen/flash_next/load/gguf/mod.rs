@@ -129,7 +129,7 @@ fn upload_indexer_pair(
     ctx: &crate::kernels::cuda::CudaContext,
     stream: &crate::kernels::cuda::DeviceStream,
 ) -> Result<crate::family::project::cuda::CudaWeight, EngError> {
-    use crate::{family::exl3_pack::layer_name, kernels::cuda::CHUNK_LIMIT, weights::GgufType};
+    use crate::{family::hf_names::layer_name, kernels::cuda::CHUNK_LIMIT, weights::GgufType};
     let bad = || {
         EngError::Checkpoint(format!(
             "Flash-Next GGUF: invalid indexer pair at layer {layer}"
@@ -347,7 +347,7 @@ impl GgufModel {
         ctx: &crate::kernels::cuda::CudaContext,
     ) -> Result<Vec<crate::family::project::cuda::CudaWeight>, EngError> {
         use crate::{
-            family::{exl3_pack::layer_name, project::cuda::CudaWeight, recipe::Role},
+            family::{hf_names::layer_name, project::cuda::CudaWeight, recipe::Role},
             kernels::cuda::{CHUNK_LIMIT, QuantTensor},
         };
         [
@@ -408,7 +408,7 @@ impl GgufModel {
         stream: &crate::kernels::cuda::DeviceStream,
     ) -> Result<Vec<crate::family::project::cuda::CudaWeight>, EngError> {
         use crate::{
-            family::{exl3_pack::layer_name, project::cuda::CudaWeight, recipe::Role},
+            family::{hf_names::layer_name, project::cuda::CudaWeight, recipe::Role},
             weights::{GgufType, dequantize},
         };
         [
@@ -480,7 +480,7 @@ impl GgufModel {
         ctx: &crate::kernels::cuda::CudaContext,
     ) -> Result<crate::family::project::cuda::CudaWeight, EngError> {
         use crate::{
-            family::{exl3_pack::layer_name, project::cuda::CudaWeight, recipe::Role},
+            family::{hf_names::layer_name, project::cuda::CudaWeight, recipe::Role},
             kernels::cuda::{CHUNK_LIMIT, QuantTensor},
         };
         let bad = || {
@@ -575,7 +575,7 @@ impl GgufModel {
         layer: usize,
         ctx: &crate::kernels::cuda::CudaContext,
     ) -> Result<Vec<crate::family::project::cuda::CudaWeight>, EngError> {
-        use crate::family::{exl3_pack::layer_name, recipe::Role};
+        use crate::family::{hf_names::layer_name, recipe::Role};
         let projections = [
             (Role::QProj, "self_attn.q_proj"),
             (Role::KProj, "self_attn.k_proj"),
@@ -604,7 +604,7 @@ impl GgufModel {
         stream: &crate::kernels::cuda::DeviceStream,
     ) -> Result<Vec<crate::family::project::cuda::CudaWeight>, EngError> {
         use crate::{
-            family::{exl3_pack::layer_name, project::cuda::CudaWeight, recipe::Role},
+            family::{hf_names::layer_name, project::cuda::CudaWeight, recipe::Role},
             weights::{GgufType, dequantize},
         };
         use tensors::Convention;

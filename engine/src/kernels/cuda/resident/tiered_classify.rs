@@ -183,6 +183,7 @@ fn to_int(name: &str, value: usize) -> Result<c_int, EngError> {
 impl CudaContext {
     /// Queues the classification of one layer on `stream`. See the module doc and
     /// `native/resident/tiered_classify.h` for the semantics.
+    #[cfg(test)]
     pub(crate) fn tiered_classify(
         &self,
         stream: &DeviceStream,

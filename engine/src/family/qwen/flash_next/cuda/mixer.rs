@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     EngError,
-    family::{AttentionKind, exl3_pack::layer_name, project::cuda::CudaWeight},
+    family::{AttentionKind, hf_names::layer_name, project::cuda::CudaWeight},
     kernels::cuda::{
         DeviceRange,
         prefill::gdn_scan_seq::{GDN_SCAN_EPS, GdnScanSeqCall, ScanShape, ScanWeights, scan_bytes},

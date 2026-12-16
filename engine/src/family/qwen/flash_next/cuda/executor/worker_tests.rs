@@ -174,7 +174,7 @@ fn the_worker_drives_three_turns_a_suffix_and_a_switch() {
 mod turn_line {
     use super::super::{CudaRules, FlashCudaExecutor};
     use crate::family::executor::{ExecutorOps, GenerationState};
-    use crate::family::qwen::flash_next::cuda::bank_source::DecodeMisses;
+    use crate::family::qwen::flash_next::cuda::decode_misses::DecodeMisses;
     use crate::family::qwen::flash_next::cuda::driver::DriverShape;
     use crate::family::qwen::flash_next::cuda::driver::chunk::ChunkDriver;
     use crate::family::qwen::flash_next::cuda::driver::fakes::{

@@ -41,7 +41,7 @@ use crate::capability::tuning::attention_splits;
 use crate::{
     EngError,
     family::{
-        project::exl3_jobs_plan::{MAX_EXL3_ROWS, exl3_job_bytes, exl3_rows_ceiling},
+        prefill_rows::{DEFAULT_PREFILL_ROWS, prefill_job_bytes, prefill_rows_ceiling},
         qwen::flash_next::moe::context_budget::KvFormat,
     },
     kernels::cuda::{
@@ -59,18 +59,10 @@ use crate::{
 const F32: usize = size_of::<f32>();
 const I32: usize = size_of::<i32>();
 
-/// Most rows of one decode step. Qwen3.6 caps the merged expert launches at 8 rows and its
-/// verify window there; the Flash-Next chunk driver builds its plan at the prefill chunk width,
-/// whose shared expert splits its down groups at the kernel's 8-row bound, so the plan takes
-/// wider chunks: every doubling halves the per-layer-chunk drain count of a deep prefill.
-/// The bound is the shared `MAX_EXL3_ROWS`: `shared_rows` refuses wider windows whatever the
-/// caller. The kernel's dense job bound is wider still (`jobs_row_cap`, 256, exl3.cu), so
-/// raising this is a planning decision, not a kernel port; see `begin_chunk`. The supported
-/// window reaches `exl3_rows_ceiling()`; this const stays the default width and the
-/// per-assertion ladder point the oracle and parity suites pin.
-pub(super) const MAX_STEP_ROWS: usize = MAX_EXL3_ROWS;
+/// Default max rows of one step plan (`DEFAULT_PREFILL_ROWS`).
+pub(super) const MAX_STEP_ROWS: usize = DEFAULT_PREFILL_ROWS;
 
-/// Shared by the arena charge, dense job writer and actual prefill Projector.
+/// Shared by the arena charge and prefill job planning.
 pub(super) const PREFILL_TILE_ROWS: usize = 256;
 
 /// Splits of the QSA attention in a decode step on the 82-SM card it was tuned on, unless the
@@ -169,13 +161,6 @@ pub(super) enum Slot {
     SharedGu,
     SharedAct,
     SharedOut,
-    /// The EXL3 projections' scratch: rotated inputs, the split-K partial, the sticky flag.
-    Exl3Xh,
-    Exl3Z,
-    Exl3Flag,
-    /// The device job table of a chunk's job-table projections: one entry (a whole chunk,
-    /// whatever its row count within `MAX_STEP_ROWS`), 16 bytes.
-    Exl3Jobs,
     /// One padded Q8_1 activation row for a staged GGUF decode projection.
     GgufDecodeQ8,
     /// One tiled f32 value-head row for GGUF DeltaNet output projection.
@@ -319,65 +304,6 @@ impl SlotList {
     fn row(&self, width: usize) -> Result<usize, EngError> {
         product(&[self.rows, width, F32])
     }
-}
-
-/// The largest rotated-input and partial sizes of any EXL3 launch of the step: for each launch
-/// `(rows, input width, output width)`, the inputs take `rows * k` f32 and the partial `rows * n`.
-fn exl3_scratch(geometry: &FlashGeometry, rows: usize) -> Result<(usize, usize), EngError> {
-    let (h, moe, delta, qsa) = (
-        geometry.hidden,
-        (geometry.top_k, geometry.inter, geometry.shared_inter),
-        &geometry.delta,
-        &geometry.qsa,
-    );
-    let (top_k, inter, shared_inter) = moe;
-    // The routed experts: one row runs the grouped launch of both projections (2 * top_k member
-    // rows); a chunk runs them as one job-table launch over its routed pairs, and the pair
-    // layout rotates the second projection's input from the partial tail, so the rotation
-    // face holds one routed face, not two.
-    let (routed_in, routed_out) = if rows == 1 {
-        (2 * top_k, top_k)
-    } else {
-        let routed = rows.checked_mul(top_k).ok_or_else(|| {
-            EngError::BadRequest("the chunk's routed pair count overflows".into())
-        })?;
-        (routed, routed)
-    };
-    let mut launches = vec![
-        // lm_head
-        (rows, h, geometry.vocab),
-        // the routed job table of the chunked prefill: one launch covers every pair of the
-        // chunk, so the rotation and the partials hold the whole chunk's pairs
-        (routed_in, h, inter),
-        (routed_out, inter, h),
-        // shared gate and up as 2 * rows groups, then its down
-        (2 * rows, h, shared_inter),
-        (rows, shared_inter, h),
-        // DeltaNet: qkv, z, out (beta and alpha are dense f32)
-        (rows, h, delta.conv_dim),
-        (rows, h, delta.value_width()),
-        (rows, delta.value_width(), h),
-        // QSA: q and gate, k, v, indexer, out
-        (rows, h, 2 * qsa.q_width()),
-        (rows, h, qsa.kv_width()),
-        (rows, h, qsa.idx_proj()),
-        (rows, qsa.q_width(), h),
-        // the grouped k and v input projections of the QSA mixer: both read the same k and share
-        // kv_width, the one mixer pair the grouped launch's single-width contract allows (the
-        // tuple counts members as rows, so z covers both members' outputs)
-        (2 * rows, h, qsa.kv_width()),
-        // PLE: key and value projections of the n-gram row
-        (rows, geometry.ple_embed, geometry.width()),
-        (rows, geometry.ple_embed, h),
-    ];
-    launches.retain(|&(r, k, n)| r > 0 && k > 0 && n > 0);
-    let mut xh = 0usize;
-    let mut z = 0usize;
-    for &(r, k, n) in &launches {
-        xh = xh.max(product(&[r, k])?);
-        z = z.max(product(&[r, n])?);
-    }
-    Ok((product(&[xh, F32])?, product(&[z, F32])?))
 }
 
 fn list_slots(
@@ -566,13 +492,7 @@ fn list_slots(
         list.add(slot, bytes, Phase::GateUp, Phase::Combine)?;
     }
 
-    // The EXL3 scratch, the head and the argmax.
-    let (xh, z) = exl3_scratch(geometry, rows)?;
-    list.add(Slot::Exl3Xh, Ok(xh), Phase::Ple, Phase::LmHead)?;
-    list.add(Slot::Exl3Z, Ok(z), Phase::Ple, Phase::LmHead)?;
-    // The step clears the flag at StepBegin and folds it into the status just before the argmax.
-    list.add(Slot::Exl3Flag, Ok(4), Phase::StepBegin, Phase::Argmax)?;
-    list.add(Slot::Exl3Jobs, Ok(16), Phase::StepBegin, Phase::Argmax)?;
+    // The head and the argmax.
     list.add(
         Slot::Logits,
         list.row(geometry.vocab),
@@ -597,7 +517,7 @@ impl StepPlan {
         positions: usize,
         options: &StepOptions,
     ) -> Result<Self, EngError> {
-        let rows_ceiling = exl3_rows_ceiling().map_err(refuse)?;
+        let rows_ceiling = prefill_rows_ceiling().map_err(refuse)?;
         if !(1..=rows_ceiling).contains(&rows) {
             return Err(refuse(format!(
                 "{rows} rows, a decode step takes 1 to {rows_ceiling}"
@@ -638,18 +558,13 @@ impl StepPlan {
         options: &StepOptions,
     ) -> Result<Self, EngError> {
         let mut plan = Self::new(geometry, rows, positions, options)?;
-        let (dense_bytes, perm_bytes) =
-            exl3_job_bytes(rows, PREFILL_TILE_ROWS, geometry.experts, geometry.top_k)
+        let (_dense_bytes, perm_bytes) =
+            prefill_job_bytes(rows, PREFILL_TILE_ROWS, geometry.experts, geometry.top_k)
                 .ok_or_else(overflow)?;
         let mut list = SlotList {
             rows,
             slots: plan.slots,
         };
-        list.slots
-            .iter_mut()
-            .find(|entry| entry.slot == Slot::Exl3Jobs)
-            .ok_or_else(|| refuse("the dense EXL3 job slot is missing".into()))?
-            .bytes = dense_bytes;
         // Prefill zero-copies the residual into BlockOut(Mlp) at Route and every sub-block's
         // in-place combine reads it back, so its decode lifetime (Combine..HyperApplyM) is too
         // narrow: plan_arena then aliases it with PrefillPerm and a sub-block's permutation write
@@ -660,7 +575,6 @@ impl StepPlan {
             .find(|entry| entry.slot == Slot::BlockOut(Site::Mlp))
             .ok_or_else(|| refuse("the MoE block output slot is missing".into()))?
             .first = Phase::Route as usize;
-        // One stream serializes dense and routed uses of the existing, pairs-sized EXL3 scratch.
         list.add(
             Slot::PrefillPerm,
             Ok(perm_bytes),

@@ -30,6 +30,7 @@ pub(crate) mod pinned_region;
 )]
 pub(crate) mod disk_store;
 pub(crate) mod policy;
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) use policy::ReplaceOnMissLru;
 
 use crate::EngError;

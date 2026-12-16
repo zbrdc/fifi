@@ -107,10 +107,10 @@ pub fn mib(bytes: u64) -> String {
     format!("{:.0} MiB", bytes as f64 / (1u64 << 20) as f64)
 }
 
-/// Threads and best SIMD ISA of this host: the CUDA start's tuner line reads both figures.
-#[cfg_attr(
-    not(all(feature = "native-cuda", target_os = "linux")),
-    allow(dead_code, reason = "its caller is compiled with the CUDA backend")
+/// Threads and best SIMD ISA of this host: shared host capabilities helper for tuner lines.
+#[allow(
+    dead_code,
+    reason = "shared host helper retained pending start tuner wiring"
 )]
 pub(crate) fn host_side() -> (u32, String) {
     (

@@ -13,7 +13,7 @@ use crate::{
             piece_rows::MEASURED_ANCHORS,
             steps::check_chunk_start,
         },
-        project::exl3_jobs_plan::exl3_rows_ceiling,
+        prefill_rows::prefill_rows_ceiling,
     },
 };
 use std::{sync::atomic::Ordering, time::Instant};
@@ -150,8 +150,8 @@ impl<D: ChunkDevice, F: TokenFeeds> ChunkDriver<D, F> {
     pub(super) fn feed_shared_rows(&mut self, tokens: &[u32]) -> Result<()> {
         self.preflight_shared(tokens)?;
         let cap = self.chunk_cap.max(1);
-        // The supported window ceiling; INFERENCE_EXL3_ROWS_MAX raises it further.
-        let rows_ceiling = exl3_rows_ceiling().map_err(|d| refuse(&d))?;
+        // The supported window ceiling for chunked prefill.
+        let rows_ceiling = prefill_rows_ceiling().map_err(|d| refuse(&d))?;
         if cap > rows_ceiling {
             return Err(refuse(
                 format!("the shared path is not qualified above {rows_ceiling} rows").as_str(),
@@ -180,7 +180,7 @@ impl<D: ChunkDevice, F: TokenFeeds> ChunkDriver<D, F> {
     ) -> Result<ChunkOut> {
         self.preflight_shared(tokens)?;
         let (p0, m) = (self.pos, tokens.len());
-        let rows_ceiling = exl3_rows_ceiling().map_err(|d| refuse(&d))?;
+        let rows_ceiling = prefill_rows_ceiling().map_err(|d| refuse(&d))?;
         if !(1..=rows_ceiling).contains(&m) {
             return Err(refuse(
                 format!("a chunk must hold 1 to {rows_ceiling} rows").as_str(),

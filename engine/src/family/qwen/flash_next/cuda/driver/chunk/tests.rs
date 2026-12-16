@@ -105,7 +105,7 @@ fn shared_prefill_preflight_refusals_do_not_open_or_poison() {
     assert!(driver.feed_rows(&[1; 7]).is_err());
     // A chunk cap above the rows ceiling (the supported width, raisable by the measurement
     // variable) refuses preflight without opening or poisoning the device.
-    driver.chunk_cap = crate::family::project::exl3_jobs_plan::exl3_rows_ceiling().unwrap() + 1;
+    driver.chunk_cap = crate::family::prefill_rows::prefill_rows_ceiling().unwrap() + 1;
     assert!(driver.feed_rows(&[1]).is_err());
     assert!(driver.device().log.is_empty());
     driver.feed_rows(&[]).unwrap();
@@ -211,19 +211,6 @@ fn default_chunk_refuses_partial_device_ple_pairs() {
     assert!(driver.feed_rows(&[1, 2]).is_err());
     assert_eq!(driver.fed(), 0);
     assert!(driver.feed(1).is_err());
-}
-
-#[test]
-fn shared_prefill_switch_precedes_cuda_initialization() {
-    let source = include_str!("../../start.rs");
-    let build = &source[source.find("fn build_driver(").expect("driver builder")..];
-    let check = build
-        .find("prof::check_switch_spelling()?")
-        .expect("switch check");
-    let initialize = build
-        .find("CudaProjector::new()")
-        .expect("CUDA initialization");
-    assert!(check < initialize);
 }
 
 /// The route counters are process globals: every test that reads them serialises here, so an

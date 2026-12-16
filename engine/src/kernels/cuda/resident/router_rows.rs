@@ -19,7 +19,9 @@ use crate::kernels::cuda::context::{Claim, require_apart, require_fit};
 use crate::kernels::cuda::native::resident::router_rows::{
     STRIDED_MAX_ROWS, StridedLogitsRaw, router_logits_strided_launch,
 };
-use crate::kernels::cuda::resident::router::{RouterCall, RouterOut, RouterShape, RouterWeights};
+use crate::kernels::cuda::resident::router::RouterShape;
+#[cfg(test)]
+use crate::kernels::cuda::resident::router::{RouterCall, RouterOut, RouterWeights};
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
 
 /// Rows of one launch when a window is chunked.
@@ -83,6 +85,7 @@ impl CudaContext {
     /// row count: below 8 rows one launch (exactly `router`), from 8 rows chunks of 4. Row `t`
     /// of every output is the row `t` of the single launch of `router` for the same row, bit for
     /// bit.
+    #[cfg(test)]
     pub(crate) fn router_rows(
         &self,
         stream: &DeviceStream,

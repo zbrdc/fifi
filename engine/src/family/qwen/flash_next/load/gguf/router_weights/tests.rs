@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     family::{
-        exl3_pack::layer_name,
+        hf_names::layer_name,
         qwen::flash_next::{
             load::gguf::{
                 ple_weights::read_floats,

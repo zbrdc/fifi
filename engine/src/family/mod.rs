@@ -4,6 +4,7 @@ pub(crate) mod cell_pool;
 pub mod chat_protocols;
 mod config;
 pub(crate) mod pooled_sessions;
+pub(in crate::family) mod prefill_rows;
 // Gated with the CUDA families: the step's result pair and kernels are device types.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[allow(
@@ -19,11 +20,9 @@ pub(crate) mod execution_identity;
     reason = "the worker and the server jobs run the seam and every family executor implements it; the allow covers the members only tests still reach"
 )]
 pub(crate) mod executor;
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
-pub(in crate::family) mod exl3;
-#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
-pub(crate) mod exl3_pack;
 pub(crate) mod hardware_capability;
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+pub(in crate::family) mod hf_names;
 
 pub(crate) mod device_budget;
 #[allow(
@@ -31,8 +30,6 @@ pub(crate) mod device_budget;
     reason = "ungated so plain host gates run its order test; the card families that build their step on it are native-cuda"
 )]
 pub(crate) mod engine_owner;
-#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
-pub(in crate::family) mod exl3_tensors;
 /// The shared host half of the expert-bank seam: the slot-policy contract, the host places,
 /// the copy plan of a pass, the counters. Ungated on purpose so plain host gates compile and
 /// run the seam's tests without the card feature.
@@ -122,6 +119,8 @@ pub(crate) mod step_dims;
     reason = "test-only staged step session pool; no family executor adopts it on main"
 )]
 pub(crate) mod step_sessions;
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+pub(in crate::family) mod tensor_bytes;
 #[allow(
     dead_code,
     reason = "shared YaRN RoPE validation and scaling policy compiled and tested on host builds; family loaders adopt it incrementally"
