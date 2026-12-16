@@ -730,8 +730,10 @@ fn sparse_decode_split_matches_oracle_handles_zero_count_and_enforces_poison_rul
         );
         assert_eq!(word, 0, "splits={splits}: unexpected refusal {word}");
         let got: Vec<f32> = testkit::read_bytes(&ctx, &out, out_bytes)
-            .chunks_exact(4)
-            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_ne_bytes(c))
             .collect();
         for i in 0..N_HEAD * D {
             assert!(
@@ -785,8 +787,10 @@ fn sparse_decode_split_matches_oracle_handles_zero_count_and_enforces_poison_rul
     );
     assert_eq!(word, 0, "zero-count split must not set refusal");
     let got_zero: Vec<f32> = testkit::read_bytes(&ctx, &out, out_bytes)
-        .chunks_exact(4)
-        .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_ne_bytes(c))
         .collect();
     for d in 0..D {
         assert_eq!(got_zero[PER_KV_HEAD * D + d], 0.0);
