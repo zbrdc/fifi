@@ -66,6 +66,11 @@ fn shadow_snapshot_restore_and_resume() {
             f.taps = vec![f.visits.len()];
         }
         f.token(1, false).unwrap();
+        assert_eq!(
+            f.state.iter().all(VisitState::is_resident),
+            !oracle,
+            "collect_logits=false must remain device-resident when admitted"
+        );
         let mut logits = Vec::new();
         logits.push(f.token(2, true).unwrap().unwrap());
         let saved = f.snapshot().unwrap();

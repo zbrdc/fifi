@@ -319,6 +319,15 @@ impl CpuForward {
         })
     }
 
+    pub(in crate::family::inkling2::cpu_forward) fn commit_resident_feed(
+        &mut self,
+        id: u32,
+    ) -> Result<(), EngError> {
+        self.commit_resident_with(|ws, f, cuda, states| {
+            ws.run_step(f, cuda, states, id, (false, None), |_, _| Ok(()))
+        })
+    }
+
     fn commit_resident_with<T>(
         &mut self,
         run: impl FnOnce(

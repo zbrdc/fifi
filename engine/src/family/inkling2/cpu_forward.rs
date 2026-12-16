@@ -2282,6 +2282,15 @@ impl CpuForward {
     pub(super) fn snapshot_spec(&self) -> InklingSnapshotSpec {
         let (local_kv_format, global_kv_format, kv_transform) =
             self.device_kv_formats_and_transform();
+        self.snapshot_spec_with_kv(local_kv_format, global_kv_format, kv_transform)
+    }
+
+    pub(super) fn snapshot_spec_with_kv(
+        &self,
+        local_kv_format: KvFormat,
+        global_kv_format: KvFormat,
+        kv_transform: KvTransformMeta,
+    ) -> InklingSnapshotSpec {
         InklingSnapshotSpec {
             visits: self.visits.clone(),
             context: self.context,
@@ -2297,6 +2306,54 @@ impl CpuForward {
             global_kv_format,
             kv_transform,
         }
+    }
+
+    /// Candidate `(min_bytes, max_bytes)` packed byte sizes of one legacy `PrefixStore` entry
+    /// when CUDA native relative rings pack directly from device KV (`pack_device_native`)
+    /// without materializing a host F32 KV mirror. Resolves the candidate KV formats through
+    /// the same shared `inkling_kv_candidates` / `KvTransformMeta` policy used by
+    /// `ResidentAttention::try_load`.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(super) fn planned_cuda_prefix_entry_bounds(&self) -> Result<(u64, u64), EngError> {
+        use crate::kernels::cuda::resident::relative_attention::{
+            RelativeKvFormat, inkling_kv_candidates,
+        };
+        let tx =
+            KvTransformMeta::parse_env_for_head_dim("FIFI_KV_HADAMARD", self.spec.head_dim, false)?;
+        let candidates = inkling_kv_candidates(tx)?;
+        let mut min_bytes = u64::MAX;
+        let mut max_bytes = 0u64;
+        for cand in candidates {
+            let fmt = match cand {
+                RelativeKvFormat::F32 => KvFormat::F32,
+                RelativeKvFormat::F16 => KvFormat::F16,
+                RelativeKvFormat::Int8 => KvFormat::Int8G32,
+            };
+            let shape = self.snapshot_spec_with_kv(fmt, fmt, tx).shape()?;
+            let bytes = u64::try_from(shape.bytes(self.context)?).map_err(|_| {
+                EngError::MemoryPlan("Inkling native prefix snapshot size overflows u64".into())
+            })?;
+            min_bytes = min_bytes.min(bytes);
+            max_bytes = max_bytes.max(bytes);
+        }
+        if min_bytes == u64::MAX {
+            let fallback = self.host_state_bytes(false)?;
+            return Ok((fallback, fallback));
+        }
+        Ok((min_bytes, max_bytes))
+    }
+
+    #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+    pub(super) fn planned_cuda_prefix_entry_bounds(&self) -> Result<(u64, u64), EngError> {
+        let bytes = self.host_state_bytes(false)?;
+        Ok((bytes, bytes))
+    }
+
+    pub(super) fn actual_prefix_entry_bytes(&self) -> Result<u64, EngError> {
+        let shape = self.snapshot_spec().shape()?;
+        u64::try_from(shape.bytes(self.context)?).map_err(|_| {
+            EngError::MemoryPlan("Inkling native prefix snapshot size overflows u64".into())
+        })
     }
 
     pub(super) fn disk_numeric_path(
@@ -2553,8 +2610,12 @@ impl CpuForward {
         }
 
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        if collect_logits && self.admit_resident_token()? {
-            return self.commit_resident_token(id).map(Some);
+        if self.admit_resident_token()? {
+            return if collect_logits {
+                self.commit_resident_token(id).map(Some)
+            } else {
+                self.commit_resident_feed(id).map(|()| None)
+            };
         }
         #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
         if collect_logits {
