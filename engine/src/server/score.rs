@@ -639,7 +639,46 @@ mod tests {
 
     #[tokio::test]
     async fn score_request_log_reports_reused_tokens_and_prefix_telemetry() {
-        use crate::family::session::StoreLimits;
+        use crate::family::kv_disk::{
+            HEALTHY_TEST_PROBE_RATE_BPS, HostStoreDisk, Resolved, with_test_probe_rate,
+        };
+        use crate::family::kv_format::{KvFormat, KvRowShape};
+        use crate::family::session::{PrefixIdentity, StoreLimits};
+        use crate::family::step::layout::{CheckpointPlan, PositionEncoding, StepStateLayout};
+        use crate::family::step::snapshot::SnapshotShape;
+        use crate::family::step::state_disk::{StepDiskTier, family_contract, load_identity};
+
+        let dir = tempfile::tempdir().expect("tempdir for score reqlog prefix store");
+        let layout = StepStateLayout::builder(4_096)
+            .recurrent(2, 64, 256)
+            .attention_uniform(
+                2,
+                KvFormat::F16,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 64,
+                },
+                None,
+            )
+            .finalize()
+            .expect("layout");
+        let resolved = Resolved {
+            dir: dir.path().join("cache"),
+            quota_bytes: 1 << 30,
+            host_bytes: None,
+        };
+        let plan = CheckpointPlan::for_layout(&layout, 256, 2, None).expect("checkpoint plan");
+        let shape = SnapshotShape::from_layout(&layout, 0).expect("shape");
+        let contract =
+            family_contract("step.host", "host", &shape, &PositionEncoding::None, "chat");
+        let prefix_id = PrefixIdentity::pinned("weights-score", "tok-score", "tpl-score");
+        let identity = load_identity(&prefix_id, &shape, contract, "score-reqlog".to_string());
+        let mut disk = with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+            HostStoreDisk::open("step-exec-test", &resolved, "test", &identity, 4)
+        })
+        .expect("disk tier opens");
+        disk.tier.cache.set_min_free(0);
+        let tier = StepDiskTier::new(disk, layout, plan, Vec::new()).expect("step disk tier");
         let engine = spawn_engine(512, move |_| {
             let exec = SerialDecode::new(ReusingRouteStep::default(), vec![], 300, 4_096)
                 .with_reuse_limits(
@@ -650,7 +689,8 @@ mod tests {
                         roots: 1,
                         entries: 2,
                     },
-                );
+                )
+                .with_disk_tier(tier);
             Ok((exec, DecodeSession::default()))
         })
         .expect("spawn reusing scoring engine");
@@ -703,7 +743,7 @@ mod tests {
         assert_eq!(lines[1]["finish_reason"], "stop");
         assert_eq!(lines[1]["prompt_tokens"], 7);
         assert_eq!(lines[1]["reused_tokens"], 4);
-        assert_eq!(lines[1]["prefix_hit"], "hit");
+        assert_eq!(lines[1]["prefix_hit"], "tip");
         assert_eq!(lines[1]["prefix_source"], "ram");
 
         assert_eq!(lines[2]["endpoint"], "/v1/score");
