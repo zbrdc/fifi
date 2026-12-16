@@ -593,6 +593,7 @@ mod cuda {
                 StepDormantExecutor::cow_dormant_working_set_bytes(
                     logical_cells,
                     reserve_hot,
+                    geom.heads_q,
                     geom.heads_kv,
                     geom.head_dim,
                     cfg.block_tokens,
@@ -2561,7 +2562,7 @@ mod cuda {
         } else {
             kv_transform.is_none() || kv_transform.uses_fused_kv8()
         };
-        let sliding = spec.sliding_per_slot.is_some();
+        let sliding = spec.has_sliding_windows();
         layers_ok
             && batched_window
             && !dormant.is_some_and(StepDormantExecutor::is_cow_backed)

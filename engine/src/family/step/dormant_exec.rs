@@ -52,8 +52,7 @@ use crate::kernels::cuda::resident::attn_decode_q8::paged::{
     PagedQ8Input, PagedQ8Page, PagedQ8Range, PagedQ8Scratch,
 };
 use crate::kernels::cuda::resident::attn_decode_q8::{
-    AttnDecodeQ8Call, AttnQ8Shape, PAGED_SPLITS, attn_q8_part_bytes, attn_q8_part_bytes_for,
-    paged_range_active_splits,
+    AttnDecodeQ8Call, AttnQ8Shape, PAGED_SPLITS, attn_q8_part_bytes_for, paged_range_active_splits,
 };
 use crate::kernels::cuda::resident::attn_prep::{
     AttnPrepRowsCall, AttnPrepShape, RopeParams, SlotMode,
@@ -1259,21 +1258,13 @@ impl StepDormantExecutor {
     pub(crate) fn cow_dormant_working_set_bytes(
         logical_rows: usize,
         hot_pool_blocks: usize,
+        heads_q: usize,
         heads_kv: usize,
         head_dim: usize,
         block_tokens: usize,
     ) -> Result<u64, EngError> {
         let page_cells = bounded_page_cells_for(logical_rows, hot_pool_blocks, block_tokens)?;
-        let paged_one = attn_q8_part_bytes(1, heads_kv, head_dim, PAGED_SPLITS)? as u64;
-        let paged_total = (BOUNDED_WAVE_Q_BATCH as u64)
-            .checked_mul(paged_one)
-            .ok_or_else(|| EngError::MemoryPlan("cow dormant paged scratch overflow".into()))?;
-        let wave_stage = 4_u64
-            .checked_mul(plane_bytes(page_cells, heads_kv, head_dim, true) as u64)
-            .ok_or_else(|| EngError::MemoryPlan("cow dormant wave stage overflow".into()))?;
-        paged_total
-            .checked_add(wave_stage)
-            .ok_or_else(|| EngError::MemoryPlan("cow dormant working set overflow".into()))
+        bounded_working_set_bytes(page_cells, heads_q, heads_kv, head_dim)
     }
 
     /// Constructs a `StepDormantExecutor` backed by a shared [`GpuKvBlockPool`] as its physical
@@ -6293,6 +6284,13 @@ impl StepPlanSpec {
         Ok(self)
     }
 
+    /// Returns `true` when at least one attention visit carries a sliding-window ring bound.
+    pub(crate) fn has_sliding_windows(&self) -> bool {
+        self.sliding_per_slot
+            .as_deref()
+            .is_some_and(|windows| windows.iter().any(Option::is_some))
+    }
+
     /// Declares explicit per-attention-visit K/V plane pairs (including per-visit transforms) for
     /// heterogeneous active-session cache precision.
     #[cfg_attr(
@@ -6626,7 +6624,7 @@ pub(crate) fn step_bytes_per_position(spec: &StepPlanSpec) -> Result<u64, EngErr
     let dormant = DormantExecConfig::from_env()?;
     if dormant.is_some() && !q8 {
         return Err(EngError::BadRequest(
-            "FIFI_KV_DORMANT_RECALL=1 requires FIFI_STEP_KV_FORMAT=q8 and group in {4, 8}, head_dim=256"
+            "FIFI_KV_DORMANT_RECALL=1 requires FIFI_STEP_KV_FORMAT=q8 and supported GQA geometry (G in {4, 8} at head_dim=256 or G in {8, 16} at head_dim=128)"
                 .into(),
         ));
     }
@@ -7019,9 +7017,28 @@ fn bounded_hot_geometry_ok(spec: &StepPlanSpec, q8_kv: bool, block_tokens: usize
         && block_tokens > 0
         && block_tokens.is_multiple_of(64)
         && spec.kv_transform.is_none()
-        && spec.sliding_per_slot.is_none()
-        && spec.heads_q == 8 * spec.heads_kv
-        && matches!(spec.head_dim, 128 | 256)
+        && !spec.has_sliding_windows()
+        && crate::family::step::q8_kv_geometry_ok(spec.heads_q, spec.heads_kv, spec.head_dim)
+}
+
+/// Shared bounded recall working-set bytes (paged partial scratch across all `heads_q` plus
+/// 4 linear wave-staging planes) for both standalone dormant plans and CoW-backed pools.
+fn bounded_working_set_bytes(
+    page_cells: usize,
+    heads_q: usize,
+    heads_kv: usize,
+    head_dim: usize,
+) -> Result<u64, EngError> {
+    let paged_one = attn_q8_part_bytes_for(1, heads_q, head_dim, PAGED_SPLITS)? as u64;
+    let paged_total = (BOUNDED_WAVE_Q_BATCH as u64)
+        .checked_mul(paged_one)
+        .ok_or_else(|| EngError::MemoryPlan("dormant paged scratch overflow".into()))?;
+    let wave_stage = 4_u64
+        .checked_mul(plane_bytes(page_cells, heads_kv, head_dim, true) as u64)
+        .ok_or_else(|| EngError::MemoryPlan("dormant wave stage overflow".into()))?;
+    paged_total
+        .checked_add(wave_stage)
+        .ok_or_else(|| EngError::MemoryPlan("dormant working set overflow".into()))
 }
 
 fn sparse_bounded_geometry_ok(
@@ -7169,16 +7186,7 @@ pub(crate) fn plan_dormant_physical_backing(
             .checked_mul(2)
             .and_then(|v| v.checked_mul(plane_bytes(hot_pool_rows, hkv, hd, true) as u64))
             .ok_or_else(|| EngError::MemoryPlan("dormant hot GPU KV overflow".into()))?;
-        let paged_one = attn_q8_part_bytes(1, hkv, hd, PAGED_SPLITS)? as u64;
-        let paged_total = (wave_q_batch as u64)
-            .checked_mul(paged_one)
-            .ok_or_else(|| EngError::MemoryPlan("dormant paged scratch overflow".into()))?;
-        let wave_stage = 4_u64
-            .checked_mul(plane_bytes(page_cells, hkv, hd, true) as u64)
-            .ok_or_else(|| EngError::MemoryPlan("dormant wave stage overflow".into()))?;
-        let working_set = paged_total
-            .checked_add(wave_stage)
-            .ok_or_else(|| EngError::MemoryPlan("dormant working set overflow".into()))?;
+        let working_set = bounded_working_set_bytes(page_cells, spec.heads_q, hkv, hd)?;
         let sparse_bytes = if cfg.mode == DormantMode::Sparse {
             let fixed = StepDormantExecutor::fixed_bytes(hkv, hd, cfg);
             let per_pos = StepDormantExecutor::per_position_bytes(spec.attend_slots, hkv, cfg.rank);
@@ -7875,12 +7883,12 @@ pub(crate) fn plan_step_rows_for_free_with_tiers(
         } else {
             0
         };
-        let sliding_room =
-            if candidate == 1 && spec.delta_slots == 0 && spec.sliding_per_slot.is_some() {
-                count_state_bytes(spec, 1, q8_kv)?.saturating_sub(per_position)
-            } else {
-                0
-            };
+        let sliding_room = if candidate == 1 && spec.delta_slots == 0 && spec.has_sliding_windows()
+        {
+            count_state_bytes(spec, 1, q8_kv)?.saturating_sub(per_position)
+        } else {
+            0
+        };
         let base_fixed = keep_free
             .checked_add(session_reserve)
             .and_then(|v| v.checked_add(indexer_room))
@@ -7970,18 +7978,12 @@ pub(crate) fn plan_step_rows_for_free_with_tiers(
                                 as u64,
                         );
                         let page_cells = upper_page_blocks.saturating_mul(bt).max(bt);
-                        let paged_one =
-                            attn_q8_part_bytes(1, spec.heads_kv, spec.head_dim, PAGED_SPLITS)?
-                                as u64;
-                        let working = (BOUNDED_WAVE_Q_BATCH as u64)
-                            .saturating_mul(paged_one)
-                            .saturating_add(4_u64.saturating_mul(plane_bytes(
-                                page_cells,
-                                spec.heads_kv,
-                                spec.head_dim,
-                                true,
-                            )
-                                as u64));
+                        let working = bounded_working_set_bytes(
+                            page_cells,
+                            spec.heads_q,
+                            spec.heads_kv,
+                            spec.head_dim,
+                        )?;
                         let fixed = base_fixed
                             .saturating_add(dormant_fixed)
                             .saturating_add(hot_kv)
@@ -8404,7 +8406,7 @@ pub(crate) fn open_step_state_and_dormant_with_plan(
     };
     if !q8_kv || !attend::q8_kv_geometry_ok(spec.heads_q, spec.heads_kv, spec.head_dim) {
         return Err(EngError::BadRequest(
-            "FIFI_KV_DORMANT_RECALL=1 requires q8 KV format and group=8, head_dim=256".into(),
+            "FIFI_KV_DORMANT_RECALL=1 requires q8 KV format and supported GQA geometry (G in {4, 8} at head_dim=256 or G in {8, 16} at head_dim=128)".into(),
         ));
     }
     let namespace = spec.causal_namespace(cfg.block_tokens);
@@ -10626,5 +10628,75 @@ mod tests {
                 .backed_bytes,
             0
         );
+    }
+
+    #[test]
+    fn bounded_dormant_plans_cross_family_gqa4_and_gqa16_accurately() {
+        let cfg = exact_dormant_cfg(1024, 2048, Some(8192), true);
+        let inputs = DormantPhysicalInputs {
+            host_avail_bytes: Some(32u64 << 30),
+            nvme_fs_free_bytes: Some(128u64 << 30),
+            prefill_chunk_rows: 256,
+        };
+
+        // MiniCPM5 geometry: G=16 (H=32, KV=2, D=128), verifying 2,129,920 B G=16 paged scratch
+        // (1 * 32 * 128 * 130 * 4 B at PAGED_SPLITS=128) + 4 * 1,114,112 B wave stage =
+        // 6,586,368 B working set (not under-counted via 8 * KV_HEADS).
+        let minicpm = StepPlanSpec::from_parts(
+            "minicpm5_moe",
+            [0, 0, 0, 40],
+            [32, 2, 128],
+            true,
+            (128, [0; 4], 10_000.0, 1.0, 262_144),
+        );
+        let plan16 = plan_dormant_physical_backing(&minicpm, &cfg, true, 262_144, 1, inputs)
+            .expect("G=16 D=128 plan");
+        assert!(matches!(
+            plan16.backing,
+            DormantGpuBackingMode::BoundedHotPool {
+                page_cells: 4096,
+                ..
+            }
+        ));
+        let expected_g16_paged = attn_q8_part_bytes_for(1, 32, 128, PAGED_SPLITS).unwrap() as u64;
+        assert_eq!(expected_g16_paged, 2_129_920);
+        assert_eq!(plan16.gpu_recall_working_set_bytes, 6_586_368);
+        assert_eq!(
+            StepDormantExecutor::cow_dormant_working_set_bytes(262_144, 1026, 32, 2, 128, 128)
+                .unwrap(),
+            6_586_368
+        );
+
+        // SenseNova / Qwen3.5 G=4 geometry: H=16, KV=4, D=256 (2,113,536 B paged scratch at
+        // PAGED_SPLITS=128 + 4 * 4,456,448 B wave stage = 19,939,328 B working set).
+        let sensenova = StepPlanSpec::from_parts(
+            "sensenova_loop",
+            [24, 8192 * 3, 32 * 128 * 128, 14],
+            [16, 4, 256],
+            true,
+            (64, [11, 11, 10, 0], 10_000_000.0, 1.0, 262_144),
+        );
+        let plan4 = plan_dormant_physical_backing(&sensenova, &cfg, true, 262_144, 1, inputs)
+            .expect("G=4 D=256 plan");
+        assert!(matches!(
+            plan4.backing,
+            DormantGpuBackingMode::BoundedHotPool {
+                page_cells: 4096,
+                ..
+            }
+        ));
+        let expected_g4_paged = attn_q8_part_bytes_for(1, 16, 256, PAGED_SPLITS).unwrap() as u64;
+        assert_eq!(expected_g4_paged, 2_113_536);
+        assert_eq!(plan4.gpu_recall_working_set_bytes, 19_939_328);
+
+        // Unsupported geometry G=16 with head_dim=256 must never select BoundedHotPool.
+        let bad_g16_d256 = StepPlanSpec::from_parts(
+            "unsupported",
+            [0, 0, 0, 8],
+            [32, 2, 256],
+            true,
+            (128, [0; 4], 10_000.0, 1.0, 262_144),
+        );
+        assert!(!bounded_hot_geometry_ok(&bad_g16_d256, true, 128));
     }
 }
