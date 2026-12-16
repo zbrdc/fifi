@@ -53,7 +53,7 @@ impl IncrementalDecoder {
         }
         let chunk = tokenizers::step_decode_stream(
             &self.tokenizer,
-            id,
+            vec![id],
             self.skip_special_tokens,
             &mut self.ids,
             &mut self.prefix,

@@ -59,7 +59,7 @@ pub struct Tokenizer {
 /// finite probe strings can never guarantee (Sol9's vacuous-vocab
 /// duplication bypass).
 // Soundness of this observation depends on the CLOSED five-variant
-// post-processor set of tokenizers 0.21.4 (Bert/Roberta/ByteLevel/
+// post-processor set of tokenizers 0.23.2 (Bert/Roberta/ByteLevel/
 // Template/Sequence): none of them reads ids or token content at
 // add_special_tokens=false. A crate upgrade must re-audit this.
 fn synthetic_encoding() -> tokenizers::Encoding {
