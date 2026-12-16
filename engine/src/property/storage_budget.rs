@@ -12,10 +12,10 @@ use std::collections::HashSet;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed, TestCaseError, TestError, TestRunner};
 
+use crate::family::kv_disk::SharedDiskTier;
 use crate::family::kv_disk::disk_ledger::{
     DiskLedger, DiskLedgerErr, DiskLedgerRecord, filesystem_identity, process_start_time,
 };
-use crate::family::kv_disk::{SharedDiskTier, free_bytes};
 
 use super::model::{SequenceModel, run_sequence};
 use super::report::{
@@ -203,7 +203,9 @@ impl SequenceModel for StorageWorld {
                     .lock_exclusive()
                     .map_err(|err| format!("lock: {err:?}"))?;
                 let reserve_bytes = if *exhaust_host_reserve {
-                    free_bytes(self._dir.path()).unwrap_or(0)
+                    // Unconditionally exceed host free space so concurrent build scratch changes
+                    // between reading free_bytes and DiskLedger::admit_locked cannot race past it.
+                    u64::MAX
                 } else {
                     0
                 };

@@ -129,7 +129,9 @@ fn a_dead_owner_becomes_orphaned_backing_not_a_live_reservation() {
 fn a_peer_reservation_consumes_physical_headroom() {
     let dir = tempfile::tempdir().unwrap();
     let (device, fsid) = filesystem_identity(dir.path()).unwrap();
-    let free = free_bytes(dir.path()).unwrap();
+    // Exceed free space by 1 GiB so concurrent host scratch reclamation between statvfs and
+    // admit_locked cannot raise free_bytes above this simulated peer reservation.
+    let free = free_bytes(dir.path()).unwrap().saturating_add(1 << 30);
     ledger_peer(
         dir.path(),
         std::process::id(),
