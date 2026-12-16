@@ -179,6 +179,17 @@ impl PinnedBuf {
         len: usize,
         fill: impl FnOnce(&mut [u8]) -> Result<(), EngError>,
     ) -> Result<(), EngError> {
+        self.fill_range(0, len, fill)
+    }
+
+    /// Lets `fill` write `len` bytes starting at `offset` in place, enforcing the same pending
+    /// transfer and bounds invariants as [`Self::fill`].
+    pub(crate) fn fill_range(
+        &mut self,
+        offset: usize,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), EngError>,
+    ) -> Result<(), EngError> {
         ensure_usable(&TERMINAL)?;
         ensure_closed("a pinned fill")?;
         if self.pending.is_some() {
@@ -186,9 +197,10 @@ impl PinnedBuf {
                 "the CUDA pinned buffer has a copy outstanding: wait for an event recorded behind it first",
             ));
         }
-        if len == 0 || len > self.bytes {
+        let end = offset.checked_add(len).filter(|&end| end <= self.bytes);
+        if len == 0 || end.is_none() {
             return Err(refuse(format!(
-                "the CUDA pinned fill of {len} bytes lies outside a pinned buffer of {} bytes",
+                "the CUDA pinned fill of {len} bytes at offset {offset} lies outside a pinned buffer of {} bytes",
                 self.bytes
             )));
         }
@@ -196,7 +208,7 @@ impl PinnedBuf {
             .raw
             .as_mut()
             .ok_or_else(|| refuse("the CUDA pinned buffer was already freed"))?;
-        fill(&mut resident::pinned_view_mut(raw)[..len])
+        fill(&mut resident::pinned_view_mut(raw)[offset..offset + len])
     }
 
     pub(crate) fn len(&self) -> usize {

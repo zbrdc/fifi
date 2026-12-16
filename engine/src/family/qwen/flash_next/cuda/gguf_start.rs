@@ -211,7 +211,8 @@ fn make(
     let slots = shape.moe.top_k() + 1;
     let mut owner = GgufMoeOwner::new(&step, slots)?;
     owner.set_phase_clock(step.step().clock.clone());
-    let (device_expert_bytes, host_staging_bytes) = owner.bank_and_staging_bytes();
+    let (device_expert_bytes, host_expert_bytes, host_staging_bytes) =
+        owner.bank_and_staging_bytes();
     // The memory plan the calling thread printed sized `planned_slots` experts per layer; this
     // executor builds fewer: an LRU bank of `slots`, refilled from the files on a miss.
     eprintln!(
@@ -219,6 +220,19 @@ fn make(
          routed expert outside it is refilled from the files at the step); the memory plan sized \
          {planned_slots}"
     );
+    let (adopted, dev, _) = staged_budget::staged_load_args(
+        &load,
+        step_context_bytes,
+        device_expert_bytes,
+        host_staging_bytes,
+    );
+    let ledger = ResourceLedger::adopt_cuda_load(
+        ctx,
+        &adopted,
+        dev,
+        (host_expert_bytes, host_staging_bytes),
+    )?;
+    owner.bind_resource_ledger(&ledger);
     stage("the host feeds");
     let ngram = Box::leak(Box::new(model.ngram()?));
     let feeds = GgufTokenFeeds::new(model, ngram, ple_threads())?;
@@ -232,13 +246,6 @@ fn make(
         feeds,
         driver_shape(&shape, layers, positions, rules.sampler_vocab),
     )?;
-    let (adopted, dev, host) = staged_budget::staged_load_args(
-        &load,
-        step_context_bytes,
-        device_expert_bytes,
-        host_staging_bytes,
-    );
-    let ledger = ResourceLedger::adopt_cuda_load(ctx, &adopted, dev, host)?;
     let device = FlashDeviceStep::new(driver)?;
     let shape = device.snapshot_shape();
     let (prefix_limits, disk, armed) = staged_disk_config(
@@ -317,6 +324,22 @@ mod tests {
         let slots = model.config().top_k() + 1;
         let positions = 128usize;
         let routed = routed_budget(&model, 0..layers, slots).unwrap();
+        let max_rec = (0..layers)
+            .map(|l| {
+                crate::family::qwen::flash_next::load::gguf::expert_layout::ExpertLayout::for_layer(
+                    &model, l,
+                )
+                .unwrap()
+                .bytes
+            })
+            .max()
+            .unwrap();
+        let expected_staging =
+            crate::family::expert_bank::pinned_region::pinned_stage_and_id_bytes(
+                model.config().top_k(),
+                max_rec,
+            )
+            .unwrap();
         let index_format = QsaIndexFormat::from_env().unwrap();
         let load = model
             .load_plan_staged(Card {
@@ -388,7 +411,15 @@ mod tests {
                 ResourceCategory::StagingBuffers
             )
             .pinned_bytes,
-            routed.pinned_records as u64
+            expected_staging as u64
+        );
+        assert_eq!(
+            snap.category(
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::ExpertWeights
+            )
+            .pinned_bytes,
+            0
         );
     }
 }

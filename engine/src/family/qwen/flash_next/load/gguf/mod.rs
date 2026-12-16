@@ -32,7 +32,7 @@ mod delta_rows;
 mod delta_state;
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod device_tests;
-mod expert_layout;
+pub(in crate::family::qwen::flash_next) mod expert_layout;
 pub(in crate::family::qwen::flash_next) mod feeds;
 #[cfg(test)]
 mod host;

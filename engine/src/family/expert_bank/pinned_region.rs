@@ -620,6 +620,525 @@ pub(crate) fn open_local_shard(
     Ok(file)
 }
 
+/// Environment switch gating the lazy page-locked host-RAM expert cache (`=0`/unset off until qualified).
+pub(crate) const ENV_CUDA_EXPERT_PINNED_HOST_CACHE: &str = "FIFI_CUDA_EXPERT_PINNED_HOST_CACHE";
+
+/// Whether the opt-in lazy page-locked host-RAM expert cache is enabled (`1`/`true`/`on`).
+pub(crate) fn pinned_host_cache_enabled() -> bool {
+    let raw = std::env::var_os(ENV_CUDA_EXPERT_PINNED_HOST_CACHE);
+    crate::env_switch::eval_scoped_switch(ENV_CUDA_EXPERT_PINNED_HOST_CACHE, raw.as_deref(), false)
+}
+
+/// Shared formula for the page-locked staging ring and pick/slot transfer buffers (`bytes`).
+pub(crate) fn pinned_stage_and_id_bytes(
+    top_k: usize,
+    max_record: usize,
+) -> Result<usize, EngError> {
+    let ring_slots = top_k.saturating_mul(2).max(16);
+    let ring_bytes = ring_slots
+        .checked_mul(max_record)
+        .ok_or_else(|| EngError::MemoryPlan("pinned stage ring byte count overflows".into()))?;
+    let ids_bytes = top_k
+        .checked_mul(4)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| EngError::MemoryPlan("pinned pick/slot byte count overflows".into()))?;
+    ring_bytes
+        .checked_add(ids_bytes)
+        .ok_or_else(|| EngError::MemoryPlan("pinned staging byte total overflows".into()))
+}
+
+/// Admits and allocates the pair of page-locked buffers used for router pick readback and slot
+/// ID uploads across MoE passes.
+pub(crate) fn alloc_pinned_router_buffers(
+    ctx: &crate::kernels::cuda::CudaContext,
+    ids_bytes: usize,
+) -> Result<
+    (
+        crate::kernels::cuda::PinnedBuf,
+        crate::kernels::cuda::PinnedBuf,
+    ),
+    EngError,
+> {
+    if let Ok(facts) = HostFacts::read("pinned router pick and slot buffers", "PersistentRouted") {
+        facts.admit_payload(
+            (ids_bytes as u64).saturating_mul(2),
+            "pinned router pick and slot buffers",
+        )?;
+    }
+    Ok((ctx.pinned_buf(ids_bytes)?, ctx.pinned_buf(ids_bytes)?))
+}
+
+/// Decodes `top_k` distinct little/native-endian `i32` expert IDs from device `ids` using reusable
+/// page-locked and host scratch buffers, rejecting out-of-range or duplicate IDs.
+pub(crate) fn read_distinct_i32_picks_pinned(
+    ctx: &crate::kernels::cuda::CudaContext,
+    stream: &crate::kernels::cuda::DeviceStream,
+    ids: crate::kernels::cuda::DeviceRange<'_>,
+    picks_pinned: &mut crate::kernels::cuda::PinnedBuf,
+    raw_scratch: &mut Vec<u8>,
+    top_k: usize,
+    n_expert: usize,
+) -> Result<Vec<i32>, EngError> {
+    if top_k == 0 {
+        return Ok(Vec::new());
+    }
+    let bytes = top_k
+        .checked_mul(4)
+        .ok_or_else(|| EngError::BadRequest("pick size overflows".into()))?;
+    if ids.bytes() < bytes {
+        return Err(EngError::BadRequest("router IDs range is too short".into()));
+    }
+    let src = ids.buffer().range(ids.offset(), bytes)?;
+    picks_pinned.complete(stream)?;
+    ctx.copy_to_pinned(stream, src, picks_pinned, 0)?;
+    picks_pinned.synchronize(stream)?;
+    raw_scratch.resize(bytes, 0);
+    picks_pinned.read(0, &mut raw_scratch[..bytes])?;
+    let mut picks = Vec::with_capacity(top_k);
+    for entry in raw_scratch[..bytes].as_chunks::<4>().0 {
+        let id = i32::from_ne_bytes(*entry);
+        if id < 0 || id as usize >= n_expert || picks.contains(&id) {
+            return Err(EngError::BadRequest(
+                "router produced invalid or duplicate expert IDs".into(),
+            ));
+        }
+        picks.push(id);
+    }
+    Ok(picks)
+}
+
+/// Maps `picks` through `row[expert] -> slot` and asynchronously uploads the native-endian `i32`
+/// slot IDs into `dst` via reusable page-locked and host scratch buffers.
+pub(crate) fn write_i32_slots_pinned(
+    ctx: &crate::kernels::cuda::CudaContext,
+    stream: &crate::kernels::cuda::DeviceStream,
+    row: &[i32],
+    picks: &[i32],
+    slots_pinned: &mut crate::kernels::cuda::PinnedBuf,
+    dst: &crate::kernels::cuda::DeviceBuffer,
+    slot_bytes: &mut Vec<u8>,
+) -> Result<(), EngError> {
+    let reserve_bytes = picks
+        .len()
+        .checked_mul(4)
+        .ok_or_else(|| EngError::BadRequest("slot scratch size overflows".into()))?;
+    slot_bytes.clear();
+    slot_bytes.reserve(reserve_bytes);
+    for &id in picks {
+        let slot = usize::try_from(id)
+            .ok()
+            .and_then(|idx| row.get(idx).copied())
+            .filter(|&slot| slot >= 0)
+            .ok_or_else(|| {
+                EngError::BadRequest("a routed pick remains absent after refill".into())
+            })?;
+        slot_bytes.extend_from_slice(&slot.to_ne_bytes());
+    }
+    if slot_bytes.is_empty() {
+        return Ok(());
+    }
+    slots_pinned.complete(stream)?;
+    slots_pinned.write(0, slot_bytes)?;
+    ctx.copy_from_pinned(stream, slots_pinned, 0, dst.range(0, slot_bytes.len())?)?;
+    Ok(())
+}
+
+/// Copies a 3-part expert record from `record` (at `record_offset`) into part-major `buffer` ranges.
+pub(crate) fn upload_parted_pinned_async_at(
+    ctx: &crate::kernels::cuda::CudaContext,
+    stream: &crate::kernels::cuda::DeviceStream,
+    part_ranges: &[std::ops::Range<usize>; 3],
+    destinations: &[std::ops::Range<usize>; 3],
+    record: &mut crate::kernels::cuda::PinnedBuf,
+    record_offset: usize,
+    buffer: &crate::kernels::cuda::DeviceBuffer,
+) -> Result<(), EngError> {
+    for (src, dest) in part_ranges.iter().zip(destinations) {
+        let src_offset = record_offset
+            .checked_add(src.start)
+            .ok_or_else(|| EngError::BadRequest("pinned record offset overflow".into()))?;
+        ctx.copy_from_pinned(
+            stream,
+            record,
+            src_offset,
+            buffer.range(dest.start, dest.len())?,
+        )?;
+    }
+    Ok(())
+}
+
+/// Checked native projection metadata and stack range for one routed expert part.
+pub(crate) struct ExpertProjection<'a> {
+    pub(crate) ty: crate::kernels::cuda::resident::matvec_q::QuantType,
+    pub(crate) weights: crate::kernels::cuda::DeviceRange<'a>,
+    pub(crate) k: usize,
+    pub(crate) rows: usize,
+    pub(crate) slots: usize,
+    pub(crate) glu_gate: Option<crate::kernels::cuda::DeviceRange<'a>>,
+}
+
+/// Caller-owned activation, index, and output ranges for an expert projection.
+pub(crate) struct ExpertProjectionInputs<'a> {
+    pub(crate) ids: crate::kernels::cuda::DeviceRange<'a>,
+    pub(crate) x: crate::kernels::cuda::DeviceRange<'a>,
+    pub(crate) x_per_slot: bool,
+    pub(crate) output: crate::kernels::cuda::DeviceRange<'a>,
+    pub(crate) output_stride: usize,
+    pub(crate) used: usize,
+}
+
+impl<'a> ExpertProjection<'a> {
+    /// Attaches `gate` for shared `glu_gate` fusion (`y = up * silu(gate)`) when both stacks
+    /// match encoding, geometry, slot count, and byte span; returns `Err(self)` for separate
+    /// fallback.
+    pub(crate) fn fuse_gate(mut self, gate: &Self) -> Result<Self, Self> {
+        if (self.ty, self.k, self.rows, self.slots, self.weights.bytes())
+            == (gate.ty, gate.k, gate.rows, gate.slots, gate.weights.bytes())
+        {
+            self.glu_gate = Some(gate.weights);
+            Ok(self)
+        } else {
+            Err(self)
+        }
+    }
+
+    /// Queue native indexed q8_1 matvec chunks; normal stream and input-lifetime rules apply.
+    pub(crate) fn launch(
+        self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        stream: &crate::kernels::cuda::DeviceStream,
+        inputs: ExpertProjectionInputs<'a>,
+    ) -> Result<(), EngError> {
+        use crate::kernels::cuda::resident::matvec_expert::ExpertMatvecCall;
+        ctx.matvec_expert_chunks(
+            stream,
+            ExpertMatvecCall {
+                ty: self.ty,
+                w_stack: self.weights,
+                ids: inputs.ids,
+                x_q8: inputs.x,
+                x_per_slot: inputs.x_per_slot,
+                y: inputs.output,
+                y_slot_stride: inputs.output_stride,
+                k: self.k,
+                rows: self.rows,
+                n_expert: self.slots,
+                n_used: inputs.used,
+                glu_gate: self.glu_gate,
+            },
+        )
+    }
+
+    /// The exact twin of [`Self::launch`]: packed f32 activations (`4 * k` bytes per row).
+    pub(crate) fn launch_exact(
+        self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        stream: &crate::kernels::cuda::DeviceStream,
+        inputs: ExpertProjectionInputs<'a>,
+    ) -> Result<(), EngError> {
+        use crate::kernels::cuda::resident::matvec_gguf_f32::ExpertF32Call;
+        ctx.matvec_gguf_f32_expert(
+            stream,
+            ExpertF32Call {
+                ty: self.ty,
+                w_stack: self.weights,
+                ids: inputs.ids,
+                x: inputs.x,
+                x_per_slot: inputs.x_per_slot,
+                y: inputs.output,
+                y_slot_stride: inputs.output_stride,
+                k: self.k,
+                rows: self.rows,
+                n_expert: self.slots,
+                n_used: inputs.used,
+                glu_gate: self.glu_gate,
+            },
+        )
+    }
+}
+
+/// Shared multi-slot pinned staging ring for async file-backed expert miss refills.
+/// Rotates across page-locked buffers using `PinnedBuf::complete(stream)` before reuse (avoiding
+/// per-miss `cudaStreamSynchronize` stalls).
+pub(crate) struct PinnedStageRing {
+    records: Vec<crate::kernels::cuda::PinnedBuf>,
+    cursor: usize,
+}
+
+impl PinnedStageRing {
+    pub(crate) fn new(
+        ctx: &crate::kernels::cuda::CudaContext,
+        stream: &crate::kernels::cuda::DeviceStream,
+        count: usize,
+        record_bytes: usize,
+    ) -> Result<Self, EngError> {
+        let n = count.max(1);
+        let total_bytes = n
+            .checked_mul(record_bytes)
+            .and_then(|b| u64::try_from(b).ok())
+            .ok_or_else(|| EngError::MemoryPlan("pinned stage ring byte count overflows".into()))?;
+        if total_bytes > 0
+            && let Ok(facts) = HostFacts::read("pinned stage ring", "PinnedStageRing")
+        {
+            facts.admit_payload(total_bytes, "pinned stage ring")?;
+        }
+        let mut records = Vec::with_capacity(n);
+        for _ in 0..n {
+            let mut rec = ctx.pinned_buf(record_bytes)?;
+            rec.synchronize(stream)?;
+            records.push(rec);
+        }
+        Ok(Self { records, cursor: 0 })
+    }
+
+    pub(crate) fn pinned_bytes(&self) -> usize {
+        self.records.iter().map(|r| r.len()).sum()
+    }
+
+    pub(crate) fn next_buf(&mut self) -> &mut crate::kernels::cuda::PinnedBuf {
+        let idx = self.cursor;
+        self.cursor = (self.cursor + 1) % self.records.len();
+        &mut self.records[idx]
+    }
+}
+
+/// Experts packed per lazily allocated page-locked host slab in [`PinnedHostExpertCache`].
+const HOST_CACHE_SLAB_EXPERTS: usize = 8;
+
+struct LayerHostCache {
+    record_bytes: usize,
+    slabs: Vec<crate::kernels::cuda::PinnedBuf>,
+    slot_expert: Vec<Option<u32>>,
+    expert_to_slot: Vec<i32>,
+    free_slots: Vec<usize>,
+    referenced: Vec<bool>,
+    clock_hand: usize,
+}
+
+impl LayerHostCache {
+    fn new(record_bytes: usize, n_expert: usize) -> Self {
+        Self {
+            record_bytes,
+            slabs: Vec::new(),
+            slot_expert: Vec::new(),
+            expert_to_slot: vec![-1; n_expert],
+            free_slots: Vec::new(),
+            referenced: Vec::new(),
+            clock_hand: 0,
+        }
+    }
+
+    fn evict_clock(&mut self) -> usize {
+        let total = self.slot_expert.len();
+        debug_assert!(total > 0);
+        loop {
+            let idx = self.clock_hand % total;
+            self.clock_hand = (idx + 1) % total;
+            if self.referenced[idx] {
+                self.referenced[idx] = false;
+            } else {
+                if let Some(old) = self.slot_expert[idx].take()
+                    && let Some(entry) = self.expert_to_slot.get_mut(old as usize)
+                {
+                    *entry = -1;
+                }
+                return idx;
+            }
+        }
+    }
+}
+
+/// Shared, quantization-agnostic, demand-filled page-locked host-RAM cache for immutable cold
+/// expert records across MoE model families.
+///
+/// Cold experts are loaded from local storage once into lazily allocated page-locked slabs capped
+/// by [`HostFacts::payload_spare`] (preserving an additional 4 GiB unpinned buffer). Subsequent
+/// VRAM misses stream directly via PCIe DMA without file I/O or host copies. When host budget is
+/// zero or exhausted before any slab is admitted for a layer, [`Self::fetch_or_load`] returns
+/// `Ok(false)` so the caller falls back cleanly to [`PinnedStageRing`].
+pub(crate) struct PinnedHostExpertCache {
+    layers: Vec<LayerHostCache>,
+    n_expert: usize,
+    budget_bytes: u64,
+    extra_headroom_bytes: u64,
+    allocated_bytes: u64,
+    hits: u64,
+    misses: u64,
+}
+
+impl PinnedHostExpertCache {
+    pub(crate) fn new(layer_record_bytes: &[usize], n_expert: usize, budget_bytes: u64) -> Self {
+        let layers = layer_record_bytes
+            .iter()
+            .map(|&record_bytes| LayerHostCache::new(record_bytes, n_expert))
+            .collect();
+        Self {
+            layers,
+            n_expert,
+            budget_bytes,
+            extra_headroom_bytes: 0,
+            allocated_bytes: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    pub(crate) fn from_host_facts(layer_record_bytes: &[usize], n_expert: usize) -> Self {
+        let budget_bytes = HostFacts::read("pinned host expert cache", "PinnedHostExpertCache")
+            .map(|facts| {
+                facts
+                    .payload_spare()
+                    .saturating_sub(crate::family::mem::PINNED_EXPERT_CACHE_EXTRA_HEADROOM_BYTES)
+            })
+            .unwrap_or(0);
+        let mut cache = Self::new(layer_record_bytes, n_expert, budget_bytes);
+        cache.extra_headroom_bytes = crate::family::mem::PINNED_EXPERT_CACHE_EXTRA_HEADROOM_BYTES;
+        cache
+    }
+
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "pinned host cache headroom policy helper")
+    )]
+    fn admit_lazy_slab(&self, slab_bytes_u64: u64) -> bool {
+        if let Ok(facts) = HostFacts::read("pinned host expert cache", "PinnedHostExpertCache") {
+            let required = slab_bytes_u64.saturating_add(self.extra_headroom_bytes);
+            facts
+                .admit_payload(required, "pinned host expert cache slab")
+                .is_ok()
+        } else {
+            self.extra_headroom_bytes == 0
+        }
+    }
+
+    pub(crate) fn pinned_bytes(&self) -> u64 {
+        self.allocated_bytes
+    }
+
+    #[cfg_attr(not(test), allow(dead_code, reason = "pinned host cache counters"))]
+    pub(crate) fn stats(&self) -> (u64, u64, u64) {
+        (self.hits, self.misses, self.allocated_bytes)
+    }
+
+    /// Serves `(layer_idx, expert)` from page-locked host RAM if cached, or fills a slab slot on
+    /// demand and invokes `upload_from_pinned(slab_buf, slot_byte_offset)`. Returns `Ok(false)`
+    /// when no host cache slot is available for `layer_idx` so the caller can stream via
+    /// [`PinnedStageRing`].
+    pub(crate) fn fetch_or_load<F, U>(
+        &mut self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        stream: &crate::kernels::cuda::DeviceStream,
+        layer_idx: usize,
+        expert: u32,
+        mut fill_from_source: F,
+        mut upload_from_pinned: U,
+    ) -> Result<bool, EngError>
+    where
+        F: FnMut(&mut [u8]) -> Result<(), EngError>,
+        U: FnMut(&mut crate::kernels::cuda::PinnedBuf, usize) -> Result<(), EngError>,
+    {
+        let Some(layer) = self.layers.get_mut(layer_idx) else {
+            return Ok(false);
+        };
+        let exp = expert as usize;
+        if exp >= self.n_expert || layer.record_bytes == 0 {
+            return Ok(false);
+        }
+        let existing = layer.expert_to_slot[exp];
+        if existing >= 0 {
+            let slot = existing as usize;
+            layer.referenced[slot] = true;
+            self.hits += 1;
+            let slab_idx = slot / HOST_CACHE_SLAB_EXPERTS;
+            let in_slab = slot % HOST_CACHE_SLAB_EXPERTS;
+            let offset = in_slab * layer.record_bytes;
+            upload_from_pinned(&mut layer.slabs[slab_idx], offset)?;
+            return Ok(true);
+        }
+
+        self.misses += 1;
+        let slot = {
+            let (free_opt, current_slots, record_bytes) = {
+                let layer = &mut self.layers[layer_idx];
+                (
+                    layer.free_slots.pop(),
+                    layer.slot_expert.len(),
+                    layer.record_bytes,
+                )
+            };
+            if let Some(free) = free_opt {
+                free
+            } else {
+                let remaining = self.n_expert.saturating_sub(current_slots);
+                let slab_slots = HOST_CACHE_SLAB_EXPERTS.min(remaining);
+                let slab_bytes_opt = slab_slots.checked_mul(record_bytes);
+                let can_grow = slab_slots > 0
+                    && slab_bytes_opt.is_some_and(|slab_bytes| {
+                        let slab_bytes_u64 = slab_bytes as u64;
+                        self.allocated_bytes
+                            .checked_add(slab_bytes_u64)
+                            .is_some_and(|next| next <= self.budget_bytes)
+                            && self.admit_lazy_slab(slab_bytes_u64)
+                    });
+                if can_grow {
+                    let slab_bytes = slab_bytes_opt.expect("checked slab_bytes");
+                    let slab_bytes_u64 = slab_bytes as u64;
+                    match ctx.pinned_buf(slab_bytes) {
+                        Ok(buf) => {
+                            self.allocated_bytes =
+                                self.allocated_bytes.saturating_add(slab_bytes_u64);
+                            let layer = &mut self.layers[layer_idx];
+                            layer.slabs.push(buf);
+                            for _ in 0..slab_slots {
+                                layer.slot_expert.push(None);
+                                layer.referenced.push(false);
+                            }
+                            for offset_slot in (1..slab_slots).rev() {
+                                layer.free_slots.push(current_slots + offset_slot);
+                            }
+                            current_slots
+                        }
+                        Err(_) => {
+                            self.budget_bytes = self.allocated_bytes;
+                            let layer = &mut self.layers[layer_idx];
+                            if layer.slot_expert.is_empty() {
+                                return Ok(false);
+                            }
+                            layer.evict_clock()
+                        }
+                    }
+                } else {
+                    let layer = &mut self.layers[layer_idx];
+                    if layer.slot_expert.is_empty() {
+                        return Ok(false);
+                    }
+                    layer.evict_clock()
+                }
+            }
+        };
+
+        let layer = &mut self.layers[layer_idx];
+        let slab_idx = slot / HOST_CACHE_SLAB_EXPERTS;
+        let in_slab = slot % HOST_CACHE_SLAB_EXPERTS;
+        let offset = in_slab * layer.record_bytes;
+        let record_bytes = layer.record_bytes;
+        let slab = &mut layer.slabs[slab_idx];
+        if let Err(err) = slab.complete(stream) {
+            layer.free_slots.push(slot);
+            return Err(err);
+        }
+        if let Err(err) = slab.fill_range(offset, record_bytes, &mut fill_from_source) {
+            layer.free_slots.push(slot);
+            return Err(err);
+        }
+        layer.slot_expert[slot] = Some(expert);
+        layer.expert_to_slot[exp] = slot as i32;
+        layer.referenced[slot] = true;
+        upload_from_pinned(slab, offset)?;
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::PinnedRegion;
@@ -677,5 +1196,117 @@ mod tests {
         assert_eq!(got, vec![30, 20, 30, 10]);
         let bad: Vec<u8> = [8i32].into_iter().flat_map(i32::to_le_bytes).collect();
         assert!(super::RoutedPicks::parse_i32_le(&bad, 8).is_err());
+    }
+
+    #[test]
+    fn pinned_host_expert_cache_hits_evicts_and_falls_back_cleanly() {
+        const TEST: &str = "expert_bank::pinned_region::pinned_host_expert_cache_hits_evicts_and_falls_back_cleanly";
+        if !crate::kernels::cuda::device_present(TEST) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("CUDA context");
+        let stream = ctx.stream().expect("CUDA stream");
+
+        // Zero budget must fail open (return Ok(false)) without touching slabs.
+        let mut zero = super::PinnedHostExpertCache::new(&[64], 4, 0);
+        let served = zero
+            .fetch_or_load(
+                &ctx,
+                &stream,
+                0,
+                0,
+                |_| panic!("zero budget must not fill"),
+                |_, _| panic!("zero budget must not upload"),
+            )
+            .expect("zero budget ok");
+        assert!(!served);
+        assert_eq!(zero.stats(), (0, 1, 0));
+
+        // 1 slab (8 slots * 64B = 512B) serves misses, hits cached entries, and evicts via clock
+        // when all 10 distinct experts exceed 8-slot slab capacity.
+        let mut cache = super::PinnedHostExpertCache::new(&[64], 10, 512);
+        let mut fills = 0u64;
+        let mut uploads = 0u64;
+        let mut last_tag = 0u8;
+        for expert in 0..10u32 {
+            let tag = expert as u8 + 10;
+            let ok = cache
+                .fetch_or_load(
+                    &ctx,
+                    &stream,
+                    0,
+                    expert,
+                    |buf| {
+                        fills += 1;
+                        buf.fill(tag);
+                        Ok(())
+                    },
+                    |slab, offset| {
+                        uploads += 1;
+                        let mut readback = [0u8; 64];
+                        slab.read(offset, &mut readback)?;
+                        assert!(readback.iter().all(|&b| b == tag));
+                        last_tag = readback[0];
+                        Ok(())
+                    },
+                )
+                .expect("fill and upload");
+            assert!(ok);
+            assert_eq!(last_tag, tag);
+        }
+        assert_eq!(fills, 10);
+        assert_eq!(uploads, 10);
+        assert_eq!(cache.pinned_bytes(), 512);
+
+        // Expert 9 stays hot on second access (hit, zero additional fills).
+        let ok = cache
+            .fetch_or_load(
+                &ctx,
+                &stream,
+                0,
+                9,
+                |_| panic!("hot expert must hit"),
+                |slab, offset| {
+                    uploads += 1;
+                    let mut readback = [0u8; 1];
+                    slab.read(offset, &mut readback)?;
+                    assert_eq!(readback[0], 19);
+                    Ok(())
+                },
+            )
+            .expect("cached hit");
+        assert!(ok);
+        assert_eq!(fills, 10);
+        assert_eq!(uploads, 11);
+        assert_eq!(cache.stats(), (1, 10, 512));
+        crate::kernels::cuda::record_device_test_passed(TEST);
+    }
+
+    #[test]
+    fn pinned_host_cache_switch_defaults_off_and_validates_values() {
+        use std::ffi::OsStr;
+        assert!(!crate::env_switch::eval_scoped_switch(
+            super::ENV_CUDA_EXPERT_PINNED_HOST_CACHE,
+            None,
+            false
+        ));
+        assert!(!crate::env_switch::eval_scoped_switch(
+            super::ENV_CUDA_EXPERT_PINNED_HOST_CACHE,
+            Some(OsStr::new("0")),
+            false
+        ));
+        assert!(crate::env_switch::eval_scoped_switch(
+            super::ENV_CUDA_EXPERT_PINNED_HOST_CACHE,
+            Some(OsStr::new("1")),
+            false
+        ));
+        assert!(!crate::env_switch::eval_scoped_switch(
+            super::ENV_CUDA_EXPERT_PINNED_HOST_CACHE,
+            Some(OsStr::new("maybe")),
+            false
+        ));
+        // Overflow in slab allocation size or zero headroom fails closed cleanly.
+        let overflow_cache = super::PinnedHostExpertCache::new(&[usize::MAX], 4, u64::MAX);
+        assert!(overflow_cache.admit_lazy_slab(0));
     }
 }

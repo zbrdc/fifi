@@ -10,6 +10,8 @@
 
 use std::ops::Range;
 
+use crate::kernels::cuda::DeviceRange;
+
 use super::{
     GgufModel,
     expert_layout::{
@@ -21,13 +23,20 @@ use crate::{
     EngError,
     family::{
         decode_step::{launch::MoeDims, moe_bufs::MoeBufs as Exl3MoeBufs},
-        expert_bank::{BankGeometry, ExpertBankState, HostMode, PassCopies, ReplaceOnMissLru},
+        expert_bank::{
+            BankGeometry, ExpertBankState, HostMode, PassCopies, ReplaceOnMissLru,
+            pinned_region::{
+                PinnedHostExpertCache, PinnedStageRing, alloc_pinned_router_buffers,
+                pinned_host_cache_enabled, read_distinct_i32_picks_pinned, write_i32_slots_pinned,
+            },
+        },
+        mem::ResourceLedger,
         qwen::flash_next::cuda::phases::Phases,
         recipe::Role,
         step::phase_clock::Marks,
     },
     kernels::cuda::{
-        CudaContext, DeviceBuffer, DeviceRange, DeviceStream,
+        CudaContext, DeviceBuffer, DeviceStream, PinnedBuf,
         prefill::swiglu_rows::{SwigluRowsCall, SwigluRowsShape},
         resident::{
             moe_combine::{CombineCall, CombineOut, CombineShape, SharedTerm},
@@ -103,6 +112,12 @@ pub(in super::super::super) struct PersistentRouted<'a> {
     state: ExpertBankState<ReplaceOnMissLru>,
     banks: Vec<ExpertDeviceStacks<'a>>,
     refills: Vec<PinnedDiskRefill<'a>>,
+    host_cache: PinnedHostExpertCache,
+    stage_ring: PinnedStageRing,
+    picks_pinned: PinnedBuf,
+    slots_pinned: PinnedBuf,
+    picks_scratch: Vec<u8>,
+    slots_scratch: Vec<u8>,
     record: usize,
     slots: DeviceBuffer,
     qx: DeviceBuffer,
@@ -114,6 +129,8 @@ pub(in super::super::super) struct PersistentRouted<'a> {
     precision: GgufDecodePrecision,
     /// The phase clock of the decode step (the profile switch).
     clock: Marks,
+    ledger: Option<std::sync::Arc<ResourceLedger>>,
+    last_host_expert_bytes: u64,
     poisoned: bool,
 }
 
@@ -148,10 +165,12 @@ impl<'a> PersistentRouted<'a> {
             shared_inter: shape.moe.shared_inter(),
         };
         let mut max_record = 0usize;
+        let mut layer_record_bytes = Vec::with_capacity(layers.len());
         for layer in layers.clone() {
             let layout = ExpertLayout::for_layer(model, layer)?;
             ExpertStacks::new(&layout, slots)?;
             max_record = max_record.max(layout.bytes);
+            layer_record_bytes.push(layout.bytes);
         }
         // BankGeometry's record width is policy bookkeeping, not a GGUF allocation size:
         // different layers can have different encoded layouts and part alignment.
@@ -176,15 +195,24 @@ impl<'a> PersistentRouted<'a> {
         let policy = ReplaceOnMissLru::from_fill(geometry, &rows, &counts, None)?;
         let state = ExpertBankState::with_policy(geometry, HostMode::Disk, policy)?;
         let initial: Vec<u32> = (0..slots).map(|v| v as u32).collect();
+        let ring_slots = dims.top_k.saturating_mul(2).max(16);
+        let stage_ring = PinnedStageRing::new(ctx, stream, ring_slots, max_record)?;
+        let host_cache = if pinned_host_cache_enabled() {
+            PinnedHostExpertCache::from_host_facts(&layer_record_bytes, dims.n_expert)
+        } else {
+            PinnedHostExpertCache::new(&layer_record_bytes, dims.n_expert, 0)
+        };
+        let (picks_pinned, slots_pinned) = alloc_pinned_router_buffers(ctx, ids_bytes)?;
         let mut banks = Vec::with_capacity(layers.len());
         let mut refills = Vec::with_capacity(layers.len());
         for layer in layers.clone() {
-            let refill = PinnedDiskRefill::new(ctx, stream, model, layer)?;
+            let refill = PinnedDiskRefill::without_record(ctx, stream, model, layer)?;
             banks.push(ExpertDeviceStacks::from_model(
                 ctx, stream, model, layer, &initial,
             )?);
             refills.push(refill);
         }
+        let last_host_expert_bytes = host_cache.pinned_bytes();
         Ok(Self {
             ctx,
             stream,
@@ -193,6 +221,12 @@ impl<'a> PersistentRouted<'a> {
             state,
             banks,
             refills,
+            host_cache,
+            stage_ring,
+            picks_pinned,
+            slots_pinned,
+            picks_scratch: Vec::with_capacity(ids_bytes),
+            slots_scratch: Vec::with_capacity(ids_bytes),
             record,
             slots: ctx.allocate(ids_bytes)?,
             qx: ctx.allocate(qx_bytes)?,
@@ -201,6 +235,8 @@ impl<'a> PersistentRouted<'a> {
             f16_down_probe,
             precision: GgufDecodePrecision::default(),
             clock: Marks::default(),
+            ledger: None,
+            last_host_expert_bytes,
             poisoned: false,
         })
     }
@@ -214,6 +250,17 @@ impl<'a> PersistentRouted<'a> {
     /// Attaches the phase clock of the decode step (the profile switch).
     pub(in super::super::super) fn set_phase_clock(&mut self, clock: Marks) {
         self.clock = clock;
+    }
+
+    /// Binds a shared [`ResourceLedger`] so lazy host-cache slab pins stay accounted live.
+    pub(in super::super::super) fn bind_resource_ledger(
+        &mut self,
+        ledger: &std::sync::Arc<ResourceLedger>,
+    ) {
+        let cur = self.host_cache.pinned_bytes();
+        ledger.update_host_pinned_expert_bytes(self.last_host_expert_bytes, cur);
+        self.last_host_expert_bytes = cur;
+        self.ledger = Some(std::sync::Arc::clone(ledger));
     }
 
     /// Consumes the caller's GPU router output in rank order; the shared expert output and gate
@@ -245,26 +292,55 @@ impl<'a> PersistentRouted<'a> {
             return Err(bad("dimensions or layer do not match the owner"));
         }
         self.clock.open(self.stream, Phases::MoePicks.index());
-        let picks = read_picks(self.stream, bufs.route.ids, dims)?;
+        let picks = read_distinct_i32_picks_pinned(
+            self.ctx,
+            self.stream,
+            bufs.route.ids,
+            &mut self.picks_pinned,
+            &mut self.picks_scratch,
+            dims.top_k,
+            dims.n_expert,
+        )?;
         let index = layer - self.layers.start;
         self.clock.open(self.stream, Phases::MoeStage.index());
-        let copies = self.refills[index].step(&mut self.banks[index], &mut self.state, &picks)?;
+        let copies = self.refills[index].step_with_host_cache(
+            index,
+            &mut self.host_cache,
+            &mut self.stage_ring,
+            &mut self.banks[index],
+            &mut self.state,
+            &picks,
+        )?;
+        let host_expert_bytes = self.host_cache.pinned_bytes();
+        if host_expert_bytes != self.last_host_expert_bytes {
+            if let Some(ledger) = self.ledger.as_ref() {
+                ledger.update_host_pinned_expert_bytes(
+                    self.last_host_expert_bytes,
+                    host_expert_bytes,
+                );
+            }
+            self.last_host_expert_bytes = host_expert_bytes;
+        }
         let bank = &self.banks[index];
         let row = self.state.slot_row(layer);
-        let mut slot_bytes = Vec::with_capacity(dims.top_k * 4);
-        #[cfg(test)]
-        let mut host_slots = Vec::with_capacity(dims.top_k);
-        for &id in &picks {
-            let slot = row[id as usize];
-            if slot < 0 {
-                return Err(bad("a routed pick remains absent after refill"));
-            }
-            slot_bytes.extend_from_slice(&slot.to_ne_bytes());
-            #[cfg(test)]
-            host_slots.push(slot);
-        }
         self.clock.open(self.stream, Phases::MoeExperts.index());
-        self.slots.write_at(self.stream, 0, &slot_bytes)?;
+        write_i32_slots_pinned(
+            self.ctx,
+            self.stream,
+            row,
+            &picks,
+            &mut self.slots_pinned,
+            &self.slots,
+            &mut self.slots_scratch,
+        )?;
+        #[cfg(test)]
+        let host_slots: Vec<i32> = self
+            .slots_scratch
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&bytes| i32::from_ne_bytes(bytes))
+            .collect();
         launch_experts(
             self,
             bank,
@@ -296,42 +372,25 @@ impl<'a> PersistentRouted<'a> {
         self.record
     }
 
-    /// Physical CUDA device stack and page-locked host disk-refill bytes across all layers.
-    pub(in super::super::super) fn bank_and_staging_bytes(&self) -> (u64, u64) {
+    /// Physical CUDA device stack, pinned host expert cache, and host staging bytes.
+    pub(in super::super::super) fn bank_and_staging_bytes(&self) -> (u64, u64, u64) {
         let dev = self.banks.iter().map(|b| b.device_bytes() as u64).sum();
-        let host = self.refills.iter().map(|r| r.pinned_bytes() as u64).sum();
-        (dev, host)
+        let host_experts = self.host_cache.pinned_bytes();
+        let host_staging = self.stage_ring.pinned_bytes() as u64
+            + self.picks_pinned.len() as u64
+            + self.slots_pinned.len() as u64
+            + self
+                .refills
+                .iter()
+                .map(|r| r.pinned_bytes() as u64)
+                .sum::<u64>();
+        (dev, host_experts, host_staging)
     }
 
     #[cfg(test)]
     pub(in super::super::super) fn slot_row(&self, layer: usize) -> &[i32] {
         self.state.slot_row(layer)
     }
-}
-
-fn read_picks(
-    stream: &DeviceStream,
-    ids: DeviceRange<'_>,
-    dims: &MoeDims,
-) -> Result<Vec<i32>, EngError> {
-    let bytes = dims
-        .top_k
-        .checked_mul(4)
-        .ok_or_else(|| bad("pick size overflows"))?;
-    if ids.bytes() < bytes {
-        return Err(bad("router IDs range is too short"));
-    }
-    let mut raw = vec![0; bytes];
-    ids.buffer().read_at(stream, ids.offset(), &mut raw)?;
-    let mut picks = Vec::with_capacity(dims.top_k);
-    for entry in raw.as_chunks::<4>().0 {
-        let id = i32::from_ne_bytes(*entry);
-        if id < 0 || id as usize >= dims.n_expert || picks.contains(&id) {
-            return Err(bad("router produced invalid or duplicate expert IDs"));
-        }
-        picks.push(id);
-    }
-    Ok(picks)
 }
 
 /// The expert launches of one routed call, on the owner's stream, from its bank state and

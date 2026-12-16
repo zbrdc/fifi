@@ -7148,6 +7148,59 @@ impl ResourceLedger {
         }
     }
 
+    /// Updates dynamically allocated CUDA page-locked host expert-cache bytes without rewriting
+    /// unrelated device expert, KV, or dense-weight ledger metrics.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn update_host_pinned_expert_bytes(&self, old_bytes: u64, new_bytes: u64) {
+        let dev = self.canonical_device_domain();
+        let host = self.canonical_host_domain();
+        self.with_cross_process_book_lock(|cp, book| {
+            let _pub = self.publish_guard(book);
+            if host == dev {
+                let mut cur =
+                    book.snapshot_overlays[dev.index()][ResourceCategory::ExpertWeights.index()];
+                cur.backed_bytes = cur
+                    .backed_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(new_bytes);
+                cur.occupied_bytes = cur
+                    .occupied_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(new_bytes);
+                cur.live_bytes = cur
+                    .live_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(new_bytes);
+                cur.pinned_bytes = cur
+                    .pinned_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(new_bytes);
+                cur.logical_bytes = cur.logical_bytes.max(cur.backed_bytes);
+                cur.peak_live_bytes = cur.peak_live_bytes.max(cur.live_bytes);
+                self.set_category_locked(book, dev, ResourceCategory::ExpertWeights, cur);
+            } else {
+                let prev_peak = book.snapshot_overlays[host.index()]
+                    [ResourceCategory::ExpertWeights.index()]
+                .peak_live_bytes;
+                self.set_category_locked(
+                    book,
+                    host,
+                    ResourceCategory::ExpertWeights,
+                    ResourceMetrics {
+                        logical_bytes: new_bytes,
+                        backed_bytes: new_bytes,
+                        occupied_bytes: new_bytes,
+                        live_bytes: new_bytes,
+                        peak_live_bytes: prev_peak.max(new_bytes),
+                        pinned_bytes: new_bytes,
+                        ..ResourceMetrics::default()
+                    },
+                );
+            }
+            self.publish_cross_process_best_effort(cp, book);
+        });
+    }
+
     /// Initializes a shared CUDA + host [`ResourceLedger`] from a startup [`TierReceipt`] and
     /// immediately adopts dense, KV, and block-granular expert/pinned allocations without
     /// double-counting unified-memory hosts.
@@ -12947,6 +13000,75 @@ mod tests {
             grant.settled_allocation_generation(),
             3,
             "an older generation never rewinds the accepted generation"
+        );
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    #[test]
+    fn host_pinned_expert_bytes_updates_discrete_and_unified_ledgers() {
+        let discrete = ResourceLedger::discrete(24 * GIB, 32 * GIB);
+        let host = discrete.canonical_host_domain();
+        let dev = discrete.canonical_device_domain();
+        assert_ne!(host, dev);
+        discrete.update_host_pinned_expert_bytes(0, 128 * MIB);
+        let snap1 = discrete.snapshot();
+        assert_eq!(
+            snap1
+                .category(host, ResourceCategory::ExpertWeights)
+                .pinned_bytes,
+            128 * MIB
+        );
+        assert_eq!(
+            snap1
+                .category(host, ResourceCategory::ExpertWeights)
+                .backed_bytes,
+            128 * MIB
+        );
+        discrete.update_host_pinned_expert_bytes(128 * MIB, 256 * MIB);
+        let snap2 = discrete.snapshot();
+        assert_eq!(
+            snap2
+                .category(host, ResourceCategory::ExpertWeights)
+                .pinned_bytes,
+            256 * MIB
+        );
+        assert_eq!(
+            snap2
+                .category(host, ResourceCategory::ExpertWeights)
+                .peak_live_bytes,
+            256 * MIB
+        );
+
+        let unified = ResourceLedger::unified(64 * GIB, None);
+        let udev = unified.canonical_device_domain();
+        assert_eq!(udev, unified.canonical_host_domain());
+        unified.update_host_pinned_expert_bytes(0, 64 * MIB);
+        let usnap1 = unified.snapshot();
+        assert_eq!(
+            usnap1
+                .category(udev, ResourceCategory::ExpertWeights)
+                .pinned_bytes,
+            64 * MIB
+        );
+        assert_eq!(
+            usnap1
+                .category(udev, ResourceCategory::ExpertWeights)
+                .backed_bytes,
+            64 * MIB
+        );
+        unified.update_host_pinned_expert_bytes(64 * MIB, 96 * MIB);
+        let usnap2 = unified.snapshot();
+        assert_eq!(
+            usnap2
+                .category(udev, ResourceCategory::ExpertWeights)
+                .pinned_bytes,
+            96 * MIB
+        );
+        assert_eq!(
+            usnap2
+                .category(udev, ResourceCategory::ExpertWeights)
+                .peak_live_bytes,
+            96 * MIB
         );
     }
 }

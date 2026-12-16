@@ -328,6 +328,14 @@ impl<'a> GgufMoeOwner<'a> {
         self.routed.set_phase_clock(clock);
     }
 
+    /// Binds a shared resource ledger to track dynamically pinned host expert-cache slabs.
+    pub(super) fn bind_resource_ledger(
+        &mut self,
+        ledger: &std::sync::Arc<crate::family::mem::ResourceLedger>,
+    ) {
+        self.routed.bind_resource_ledger(ledger);
+    }
+
     /// The shared bank's counters, for a receipt: what the admitted capacity actually bought.
     pub(super) fn stats(&self) -> &crate::family::expert_bank::BankStats {
         self.routed.stats()
@@ -338,8 +346,8 @@ impl<'a> GgufMoeOwner<'a> {
         self.routed.record_bytes()
     }
 
-    /// Physical device stack and CUDA page-locked host staging bytes across all per-layer banks.
-    pub(super) fn bank_and_staging_bytes(&self) -> (u64, u64) {
+    /// Physical device stack, page-locked host expert cache, and host staging bytes.
+    pub(super) fn bank_and_staging_bytes(&self) -> (u64, u64, u64) {
         self.routed.bank_and_staging_bytes()
     }
 

@@ -187,6 +187,10 @@ pub(crate) const CUDA_HOST_STAGING_RESERVE: u64 = 256 << 20;
 /// moving them under [`os_floor_of`] changes what they admit, so it is its own change.
 pub(crate) const HOST_HEADROOM_BYTES: u64 = GIB;
 
+/// Unpinned host headroom reserved on top of [`HostFacts::payload_spare`] before admitting lazy
+/// pinned host-RAM expert slabs (two host margins = 4 GiB).
+pub(crate) const PINNED_EXPERT_CACHE_EXTRA_HEADROOM_BYTES: u64 = 2 * HOST_MARGIN_BYTES;
+
 /// The bytes the OS keeps out of every host plan: a tenth of physical memory, never under 8 GiB,
 /// and never more than a quarter of it, so a small host keeps room for a store (an 8 GiB host
 /// keeps 2 GiB, a 16 GiB host 4 GiB, a 32 GiB host 8 GiB, a 62 GiB host 8 GiB).

@@ -850,6 +850,155 @@ impl<P: SlotPolicy> ExpertBankState<P> {
     }
 }
 
+/// Byte span descriptor of a 3-part (`[gate, up, down]`) packed expert record.
+pub(crate) trait PartedRecord {
+    fn record_bytes(&self) -> usize;
+    fn part_ranges(&self) -> [std::ops::Range<usize>; 3];
+}
+
+/// Part-major stacks match `matvec_expert`: each part contains all slots contiguously.
+/// The buffer base and each part start remain 4-byte aligned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PartedExpertStacks {
+    pub(crate) parts: [std::ops::Range<usize>; 3],
+    pub(crate) bytes: usize,
+    slots: usize,
+}
+
+impl PartedExpertStacks {
+    pub(crate) fn new<R: PartedRecord>(record: &R, slots: usize) -> Result<Self, EngError> {
+        let bad = || EngError::MemoryPlan("invalid expert stack size".into());
+        if slots == 0 {
+            return Err(bad());
+        }
+        let mut offset = 0usize;
+        let mut ranges = Vec::with_capacity(3);
+        for part in record.part_ranges() {
+            let len = part
+                .end
+                .checked_sub(part.start)
+                .filter(|n| *n > 0)
+                .ok_or_else(bad)?;
+            let start = offset.checked_add(3).ok_or_else(bad)? & !3;
+            let end = start
+                .checked_add(len.checked_mul(slots).ok_or_else(bad)?)
+                .ok_or_else(bad)?;
+            ranges.push(start..end);
+            offset = end;
+        }
+        Ok(Self {
+            parts: ranges.try_into().map_err(|_| bad())?,
+            bytes: offset,
+            slots,
+        })
+    }
+
+    /// Copy one packed host record into its part-major slot; validation occurs before writes.
+    #[cfg_attr(not(test), allow(dead_code, reason = "parted stack CPU helper"))]
+    pub(crate) fn copy_record<R: PartedRecord>(
+        &self,
+        layout: &R,
+        slot: usize,
+        record: &[u8],
+        stack: &mut [u8],
+    ) -> Result<(), EngError> {
+        let destinations = self.copy_ranges(layout, slot, record.len(), stack.len())?;
+        for (src, dest) in layout.part_ranges().into_iter().zip(destinations) {
+            stack[dest].copy_from_slice(&record[src]);
+        }
+        Ok(())
+    }
+
+    /// Synchronous ordered uploads into a device stack buffer.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn upload_record<R: PartedRecord>(
+        &self,
+        layout: &R,
+        slot: usize,
+        record: &[u8],
+        stack: &crate::kernels::cuda::DeviceBuffer,
+        stream: &crate::kernels::cuda::DeviceStream,
+    ) -> Result<(), EngError> {
+        let destinations = self.copy_ranges(layout, slot, record.len(), stack.bytes())?;
+        for (src, dest) in layout.part_ranges().into_iter().zip(destinations) {
+            stack.write_at(stream, dest.start, &record[src])?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn copy_ranges<R: PartedRecord>(
+        &self,
+        layout: &R,
+        slot: usize,
+        record_bytes: usize,
+        stack_bytes: usize,
+    ) -> Result<[std::ops::Range<usize>; 3], EngError> {
+        let bad = || EngError::BadRequest("invalid expert stack copy".into());
+        if record_bytes != layout.record_bytes()
+            || stack_bytes != self.bytes
+            || *self != Self::new(layout, self.slots)?
+        {
+            return Err(bad());
+        }
+        let mut destinations = Vec::with_capacity(3);
+        for (index, part) in layout.part_ranges().into_iter().enumerate() {
+            if part.start > part.end || part.end > record_bytes {
+                return Err(bad());
+            }
+            let dest = self.slot(index, slot)?;
+            if part.len() != dest.len() || dest.end > stack_bytes {
+                return Err(bad());
+            }
+            destinations.push(dest);
+        }
+        destinations.try_into().map_err(|_| bad())
+    }
+
+    pub(crate) fn slot(
+        &self,
+        part: usize,
+        slot: usize,
+    ) -> Result<std::ops::Range<usize>, EngError> {
+        let bad = || EngError::BadRequest("invalid expert stack slot".into());
+        let range = self.parts.get(part).ok_or_else(bad)?;
+        if slot >= self.slots {
+            return Err(bad());
+        }
+        let stride = range.len() / self.slots;
+        let start = range
+            .start
+            .checked_add(stride.checked_mul(slot).ok_or_else(bad)?)
+            .ok_or_else(bad)?;
+        Ok(start..start.checked_add(stride).ok_or_else(bad)?)
+    }
+}
+
+pub(crate) fn disk_pass<P: SlotPolicy>(
+    state: &mut ExpertBankState<P>,
+    layer: usize,
+    picks: &[i32],
+    slots: &mut Vec<u32>,
+    mut replace: impl FnMut(usize, u32) -> Result<(), EngError>,
+) -> Result<PassCopies, EngError> {
+    let copies = state.begin_pass(layer, picks)?;
+    let mut next = slots.clone();
+    for op in &copies.ops {
+        let slot = usize::from(op.slot);
+        let result = if op.src_place == NO_PLACE && op.demote.is_none() && slot < next.len() {
+            replace(slot, u32::from(op.incoming))
+        } else {
+            Err(EngError::BadRequest("unexpected disk copy plan".into()))
+        };
+        if let Err(error) = result {
+            state.poison();
+            return Err(error);
+        }
+        next[slot] = u32::from(op.incoming);
+    }
+    *slots = next;
+    Ok(copies)
+}
+
 #[cfg(test)]
 mod heterogeneous_bank_tests {
     use super::cross_pass_pin::SelectiveCrossPassLru;
@@ -1071,5 +1220,71 @@ mod heterogeneous_bank_tests {
         );
         assert_eq!(placement.slots_per_layer, None);
         assert_eq!(placement.layer_slots_min_max, Some(geom.slot_bounds()));
+    }
+}
+
+#[cfg(test)]
+mod disk_pass_tests {
+    use super::{BankGeometry, ExpertBankState, HostMode, ReplaceOnMissLru, disk_pass};
+    use crate::EngError;
+
+    fn state() -> ExpertBankState<ReplaceOnMissLru> {
+        let geometry = BankGeometry::new(1, 5, 2, 3, 32).unwrap();
+        let mapping = [0, 1, 2, -1, -1];
+        let policy =
+            ReplaceOnMissLru::from_fill(geometry, &[&mapping], &[vec![0; 5]], None).unwrap();
+        ExpertBankState::with_policy(geometry, HostMode::Disk, policy).unwrap()
+    }
+
+    #[test]
+    fn disk_pass_publishes_after_hit_and_multiple_misses() {
+        let mut state = state();
+        let mut slots = vec![0, 1, 2];
+        let mut contents = slots.clone();
+        let hit = disk_pass(&mut state, 0, &[1, 2], &mut slots, |_, _| {
+            panic!("hit copied")
+        })
+        .unwrap();
+        assert!(hit.ops.is_empty());
+        let mut order = Vec::new();
+        let copies = disk_pass(&mut state, 0, &[3, 4], &mut slots, |slot, expert| {
+            order.push((slot, expert));
+            contents[slot] = expert;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            order,
+            copies
+                .ops
+                .iter()
+                .map(|op| (usize::from(op.slot), u32::from(op.incoming)))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(order.len(), 2);
+        assert_eq!(slots, contents);
+        for (slot, expert) in slots.iter().enumerate() {
+            assert_eq!(state.expert_in_slot(0, slot).map(u32::from), Some(*expert));
+        }
+    }
+
+    #[test]
+    fn disk_pass_failure_does_not_publish_and_poisons_state() {
+        let mut state = state();
+        let mut slots = vec![0, 1, 2];
+        let before = slots.clone();
+        let mut calls = 0;
+        let result = disk_pass(&mut state, 0, &[3, 4], &mut slots, |_, _| {
+            calls += 1;
+            if calls == 2 {
+                Err(EngError::BadRequest("injected".into()))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 2);
+        assert!(state.is_poisoned());
+        assert_eq!(slots, before);
     }
 }

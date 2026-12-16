@@ -6,6 +6,8 @@ use std::ops::Range;
 use super::GgufModel;
 use crate::{EngError, family::recipe::Role, weights::GgufType};
 
+pub(in super::super::super) use crate::family::expert_bank::PartedExpertStacks as ExpertStacks;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in super::super::super) struct ExpertPart {
     pub(in super::super::super) role: Role,
@@ -20,13 +22,18 @@ pub(in super::super::super) struct ExpertLayout {
     pub(in super::super::super) bytes: usize,
 }
 
-/// Part-major stacks match `matvec_expert`: each part contains all slots contiguously.
-/// The buffer base and each part start must be four-byte aligned.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(in super::super::super) struct ExpertStacks {
-    pub(in super::super::super) parts: [Range<usize>; 3],
-    pub(in super::super::super) bytes: usize,
-    slots: usize,
+impl crate::family::expert_bank::PartedRecord for ExpertLayout {
+    fn record_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    fn part_ranges(&self) -> [Range<usize>; 3] {
+        [
+            self.parts[0].bytes.clone(),
+            self.parts[1].bytes.clone(),
+            self.parts[2].bytes.clone(),
+        ]
+    }
 }
 
 /// Exact allocations for one device stack per layer and one reusable host record.
@@ -68,241 +75,10 @@ impl ExpertAllocation {
     }
 }
 
-impl ExpertStacks {
-    pub(in super::super::super) fn new(
-        record: &ExpertLayout,
-        slots: usize,
-    ) -> Result<Self, EngError> {
-        let bad = || EngError::MemoryPlan("invalid GGUF expert stack size".into());
-        if slots == 0 {
-            return Err(bad());
-        }
-        let mut offset = 0usize;
-        let mut ranges = Vec::with_capacity(3);
-        for part in &record.parts {
-            let len = part
-                .bytes
-                .end
-                .checked_sub(part.bytes.start)
-                .filter(|n| *n > 0)
-                .ok_or_else(bad)?;
-            let start = offset.checked_add(3).ok_or_else(bad)? & !3;
-            let end = start
-                .checked_add(len.checked_mul(slots).ok_or_else(bad)?)
-                .ok_or_else(bad)?;
-            ranges.push(start..end);
-            offset = end;
-        }
-        Ok(Self {
-            parts: ranges.try_into().map_err(|_| bad())?,
-            bytes: offset,
-            slots,
-        })
-    }
-
-    /// Copy one packed host record into its part-major slot; validation occurs before writes.
-    pub(in super::super::super) fn copy_record(
-        &self,
-        layout: &ExpertLayout,
-        slot: usize,
-        record: &[u8],
-        stack: &mut [u8],
-    ) -> Result<(), EngError> {
-        let destinations = self.copy_ranges(layout, slot, record.len(), stack.len())?;
-        for (part, dest) in layout.parts.iter().zip(destinations) {
-            stack[dest].copy_from_slice(&record[part.bytes.clone()]);
-        }
-        Ok(())
-    }
-
-    /// Synchronous ordered uploads. If a device copy fails, discard the partially written slot.
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    pub(in super::super::super) fn upload_record(
-        &self,
-        layout: &ExpertLayout,
-        slot: usize,
-        record: &[u8],
-        stack: &crate::kernels::cuda::DeviceBuffer,
-        stream: &crate::kernels::cuda::DeviceStream,
-    ) -> Result<(), EngError> {
-        let destinations = self.copy_ranges(layout, slot, record.len(), stack.bytes())?;
-        for (part, dest) in layout.parts.iter().zip(destinations) {
-            stack.write_at(stream, dest.start, &record[part.bytes.clone()])?;
-        }
-        Ok(())
-    }
-
-    fn copy_ranges(
-        &self,
-        layout: &ExpertLayout,
-        slot: usize,
-        record_bytes: usize,
-        stack_bytes: usize,
-    ) -> Result<Vec<Range<usize>>, EngError> {
-        let bad = || EngError::BadRequest("invalid GGUF expert stack copy".into());
-        if record_bytes != layout.bytes
-            || stack_bytes != self.bytes
-            || *self != Self::new(layout, self.slots)?
-        {
-            return Err(bad());
-        }
-        let mut destinations = Vec::with_capacity(3);
-        for (index, part) in layout.parts.iter().enumerate() {
-            if part.bytes.start > part.bytes.end || part.bytes.end > record_bytes {
-                return Err(bad());
-            }
-            let dest = self.slot(index, slot)?;
-            if part.bytes.len() != dest.len() || dest.end > stack_bytes {
-                return Err(bad());
-            }
-            destinations.push(dest);
-        }
-        Ok(destinations)
-    }
-
-    pub(in super::super::super) fn slot(
-        &self,
-        part: usize,
-        slot: usize,
-    ) -> Result<Range<usize>, EngError> {
-        let bad = || EngError::BadRequest("invalid GGUF expert stack slot".into());
-        let range = self.parts.get(part).ok_or_else(bad)?;
-        if slot >= self.slots {
-            return Err(bad());
-        }
-        let stride = range.len() / self.slots;
-        let start = range
-            .start
-            .checked_add(stride.checked_mul(slot).ok_or_else(bad)?)
-            .ok_or_else(bad)?;
-        Ok(start..start.checked_add(stride).ok_or_else(bad)?)
-    }
-}
-
-/// Checked native projection metadata and stack range for one routed expert part.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-pub(in super::super::super) struct ExpertProjection<'a> {
-    pub(in super::super::super) ty: crate::kernels::cuda::resident::matvec_q::QuantType,
-    pub(in super::super::super) weights: crate::kernels::cuda::DeviceRange<'a>,
-    pub(in super::super::super) k: usize,
-    pub(in super::super::super) rows: usize,
-    pub(in super::super::super) slots: usize,
-    pub(in super::super::super) glu_gate: Option<crate::kernels::cuda::DeviceRange<'a>>,
-}
-
-/// Caller-owned activation, index and output ranges for an expert projection.
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
-pub(in super::super::super) struct ExpertProjectionInputs<'a> {
-    pub(in super::super::super) ids: crate::kernels::cuda::DeviceRange<'a>,
-    /// The activation: q8_1 blocks for [`ExpertProjection::launch`], packed f32 rows (one, or
-    /// one per slot) for [`ExpertProjection::launch_exact`].
-    pub(in super::super::super) x: crate::kernels::cuda::DeviceRange<'a>,
-    pub(in super::super::super) x_per_slot: bool,
-    pub(in super::super::super) output: crate::kernels::cuda::DeviceRange<'a>,
-    pub(in super::super::super) output_stride: usize,
-    pub(in super::super::super) used: usize,
-}
-
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
-impl<'a> ExpertProjection<'a> {
-    /// Attaches `gate` for shared `glu_gate` fusion (`y = up * silu(gate)`) when both stacks match
-    /// encoding, geometry, slot count, and byte span; returns `Err(self)` for separate fallback.
-    pub(in super::super::super) fn fuse_gate(mut self, gate: &Self) -> Result<Self, Self> {
-        if (self.ty, self.k, self.rows, self.slots, self.weights.bytes())
-            == (gate.ty, gate.k, gate.rows, gate.slots, gate.weights.bytes())
-        {
-            self.glu_gate = Some(gate.weights);
-            Ok(self)
-        } else {
-            Err(self)
-        }
-    }
-
-    /// Queue native indexed matvec chunks; normal stream and input-lifetime rules apply.
-    pub(in super::super::super) fn launch(
-        self,
-        ctx: &crate::kernels::cuda::CudaContext,
-        stream: &crate::kernels::cuda::DeviceStream,
-        inputs: ExpertProjectionInputs<'a>,
-    ) -> Result<(), EngError> {
-        use crate::kernels::cuda::resident::matvec_expert::ExpertMatvecCall;
-        ctx.matvec_expert_chunks(
-            stream,
-            ExpertMatvecCall {
-                ty: self.ty,
-                w_stack: self.weights,
-                ids: inputs.ids,
-                x_q8: inputs.x,
-                x_per_slot: inputs.x_per_slot,
-                y: inputs.output,
-                y_slot_stride: inputs.output_stride,
-                k: self.k,
-                rows: self.rows,
-                n_expert: self.slots,
-                n_used: inputs.used,
-                glu_gate: self.glu_gate,
-            },
-        )
-    }
-
-    /// The exact twin of [`Self::launch`]: the same slots and layout, the activation as packed
-    /// f32 rows (`4 * k` bytes each: one shared row, or one per slot) and every product the
-    /// decoded weight times the activation. One launch; `inputs.used` is at most 32.
-    pub(in super::super::super) fn launch_exact(
-        self,
-        ctx: &crate::kernels::cuda::CudaContext,
-        stream: &crate::kernels::cuda::DeviceStream,
-        inputs: ExpertProjectionInputs<'a>,
-    ) -> Result<(), EngError> {
-        use crate::kernels::cuda::resident::matvec_gguf_f32::ExpertF32Call;
-        ctx.matvec_gguf_f32_expert(
-            stream,
-            ExpertF32Call {
-                ty: self.ty,
-                w_stack: self.weights,
-                ids: inputs.ids,
-                x: inputs.x,
-                x_per_slot: inputs.x_per_slot,
-                y: inputs.output,
-                y_slot_stride: inputs.output_stride,
-                k: self.k,
-                rows: self.rows,
-                n_expert: self.slots,
-                n_used: inputs.used,
-                glu_gate: self.glu_gate,
-            },
-        )
-    }
-}
-
-fn disk_pass<P: crate::family::expert_bank::SlotPolicy>(
-    state: &mut crate::family::expert_bank::ExpertBankState<P>,
-    layer: usize,
-    picks: &[i32],
-    slots: &mut Vec<u32>,
-    mut replace: impl FnMut(usize, u32) -> Result<(), EngError>,
-) -> Result<crate::family::expert_bank::PassCopies, EngError> {
-    use crate::family::expert_bank::NO_PLACE;
-    let copies = state.begin_pass(layer, picks)?;
-    let mut next = slots.clone();
-    for op in &copies.ops {
-        let slot = usize::from(op.slot);
-        let result = if op.src_place == NO_PLACE && op.demote.is_none() && slot < next.len() {
-            replace(slot, u32::from(op.incoming))
-        } else {
-            Err(EngError::BadRequest(
-                "unexpected GGUF disk copy plan".into(),
-            ))
-        };
-        if let Err(error) = result {
-            state.poison();
-            return Err(error);
-        }
-        next[slot] = u32::from(op.incoming);
-    }
-    *slots = next;
-    Ok(copies)
-}
+pub(in super::super::super) use crate::family::expert_bank::pinned_region::{
+    ExpertProjection, ExpertProjectionInputs,
+};
 
 /// Staged device owner. Every slot must be initialized before exposing any stack,
 /// since indexed kernels may access any slot. Cross-stream ordering is the caller's duty.
@@ -405,9 +181,13 @@ impl<'a> ExpertDeviceStacks<'a> {
         }
         self.check_source(model, layer)?;
         let mut slots = self.check_state(state)?.to_vec();
-        let result = disk_pass(state, layer, picks, &mut slots, |slot, expert| {
-            replace(self, slot, expert)
-        });
+        let result = crate::family::expert_bank::disk_pass(
+            state,
+            layer,
+            picks,
+            &mut slots,
+            |slot, expert| replace(self, slot, expert),
+        );
         if state.is_poisoned() {
             self.poisoned = true;
         }
@@ -477,8 +257,55 @@ impl<'a> ExpertDeviceStacks<'a> {
         Ok(())
     }
 
-    /// One reusable pinned record feeds all three ordered copies; do not publish the slot
-    /// until the stream fence has completed. PinnedBuf retains pending DMA on error.
+    /// One reusable pinned record feeds all three ordered copies; CUDA stream order guarantees all
+    /// three copies complete before any subsequent kernel on `stream` reads `slot`. The caller must
+    /// fence `record` before mutating the source slice on the host.
+    fn upload_pinned_async(
+        &mut self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        stream: &crate::kernels::cuda::DeviceStream,
+        slot: usize,
+        record: &mut crate::kernels::cuda::PinnedBuf,
+    ) -> Result<(), EngError> {
+        self.upload_pinned_async_at(ctx, stream, slot, record, 0)
+    }
+
+    fn upload_pinned_async_at(
+        &mut self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        stream: &crate::kernels::cuda::DeviceStream,
+        slot: usize,
+        record: &mut crate::kernels::cuda::PinnedBuf,
+        record_offset: usize,
+    ) -> Result<(), EngError> {
+        if self.poisoned {
+            return Err(EngError::BadRequest("poisoned GGUF expert bank".into()));
+        }
+        let destinations =
+            self.stacks
+                .copy_ranges(&self.layout, slot, self.layout.bytes, self.buffer.bytes())?;
+        let ready = self
+            .ready
+            .get_mut(slot)
+            .ok_or_else(|| EngError::BadRequest("invalid GGUF device expert slot".into()))?;
+        *ready = false;
+        self.slot_experts = None;
+        let part_ranges =
+            <ExpertLayout as crate::family::expert_bank::PartedRecord>::part_ranges(&self.layout);
+        crate::family::expert_bank::pinned_region::upload_parted_pinned_async_at(
+            ctx,
+            stream,
+            &part_ranges,
+            &destinations,
+            record,
+            record_offset,
+            &self.buffer,
+        )?;
+        *ready = true;
+        Ok(())
+    }
+
+    /// Blocking pinned upload for standalone single-buffer disk refill callers.
     fn upload_pinned(
         &mut self,
         ctx: &crate::kernels::cuda::CudaContext,
@@ -486,29 +313,8 @@ impl<'a> ExpertDeviceStacks<'a> {
         slot: usize,
         record: &mut crate::kernels::cuda::PinnedBuf,
     ) -> Result<(), EngError> {
-        if self.poisoned {
-            return Err(EngError::BadRequest("poisoned GGUF expert bank".into()));
-        }
-        let destinations =
-            self.stacks
-                .copy_ranges(&self.layout, slot, record.len(), self.buffer.bytes())?;
-        let ready = self
-            .ready
-            .get_mut(slot)
-            .ok_or_else(|| EngError::BadRequest("invalid GGUF device expert slot".into()))?;
-        *ready = false;
-        self.slot_experts = None;
-        for (part, dest) in self.layout.parts.iter().zip(destinations) {
-            ctx.copy_from_pinned(
-                stream,
-                record,
-                part.bytes.start,
-                self.buffer.range(dest.start, dest.len())?,
-            )?;
-        }
-        record.synchronize(stream)?;
-        *ready = true;
-        Ok(())
+        self.upload_pinned_async(ctx, stream, slot, record)?;
+        record.synchronize(stream)
     }
 
     fn check_state<P: crate::family::expert_bank::SlotPolicy>(
@@ -594,9 +400,7 @@ impl<'a> ExpertDeviceStacks<'a> {
     }
 }
 
-/// Explicit opt-in for the staged GGUF disk bank. One record is read directly into
-/// page-locked memory, reused only after its three device copies finish. The caller must
-/// admit `layout.bytes` of pinned host memory in addition to the device stacks.
+/// Per-layer GGUF refill metadata (precomputed output row counts; zero per-miss layout rescan).
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(in super::super::super) struct PinnedDiskRefill<'a> {
     ctx: &'a crate::kernels::cuda::CudaContext,
@@ -604,37 +408,95 @@ pub(in super::super::super) struct PinnedDiskRefill<'a> {
     model: &'a GgufModel,
     layer: usize,
     layout: ExpertLayout,
-    record: crate::kernels::cuda::PinnedBuf,
+    outputs: [u64; 3],
+    record: Option<crate::kernels::cuda::PinnedBuf>,
 }
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 impl<'a> PinnedDiskRefill<'a> {
-    pub(in super::super::super) fn new(
+    pub(in super::super::super) fn without_record(
         ctx: &'a crate::kernels::cuda::CudaContext,
         stream: &'a crate::kernels::cuda::DeviceStream,
         model: &'a GgufModel,
         layer: usize,
     ) -> Result<Self, EngError> {
+        ctx.check_launch_stream(stream)?;
         let layout = ExpertLayout::for_layer(model, layer)?;
-        let mut record = ctx.pinned_buf(layout.bytes)?;
-        // Reject a foreign stream before policy can advance, and begin with no in-flight DMA.
-        record.synchronize(stream)?;
+        let outputs = layout.outputs(model, layer)?;
         Ok(Self {
             ctx,
             stream,
             model,
             layer,
             layout,
-            record,
+            outputs,
+            record: None,
         })
     }
 
+    pub(in super::super::super) fn new(
+        ctx: &'a crate::kernels::cuda::CudaContext,
+        stream: &'a crate::kernels::cuda::DeviceStream,
+        model: &'a GgufModel,
+        layer: usize,
+    ) -> Result<Self, EngError> {
+        let mut refill = Self::without_record(ctx, stream, model, layer)?;
+        let mut record = ctx.pinned_buf(refill.layout.bytes)?;
+        // Begin with no in-flight DMA on a validated adapter stream.
+        record.synchronize(stream)?;
+        refill.record = Some(record);
+        Ok(refill)
+    }
+
     pub(in super::super::super) fn pinned_bytes(&self) -> usize {
-        self.record.len()
+        self.record.as_ref().map_or(0, |r| r.len())
     }
 
     pub(in super::super::super) fn step<P: crate::family::expert_bank::SlotPolicy>(
         &mut self,
+        bank: &mut ExpertDeviceStacks<'_>,
+        state: &mut crate::family::expert_bank::ExpertBankState<P>,
+        picks: &[i32],
+    ) -> Result<crate::family::expert_bank::PassCopies, EngError> {
+        let record = self.record.as_mut().ok_or_else(|| {
+            EngError::BadRequest("GGUF pinned refill lacks per-layer record buffer".into())
+        })?;
+        if bank.layout != self.layout {
+            return Err(EngError::BadRequest(
+                "GGUF pinned refill layout mismatch".into(),
+            ));
+        }
+        // Reject foreign owners even on a hit-only pass, before policy state advances.
+        self.ctx.owned(&bank.buffer)?;
+        let (ctx, stream, model, layer, layout, outputs) = (
+            self.ctx,
+            self.stream,
+            self.model,
+            self.layer,
+            &self.layout,
+            self.outputs,
+        );
+        bank.step_disk_with(model, state, layer, picks, |bank, slot, expert| {
+            if slot >= bank.ready.len() || expert >= model.config().dims.experts {
+                return Err(EngError::BadRequest(
+                    "invalid GGUF expert replacement".into(),
+                ));
+            }
+            record.fill(layout.bytes, |buf| {
+                layout.read_precomputed(model, layer, outputs, u64::from(expert), buf)
+            })?;
+            bank.upload_pinned(ctx, stream, slot, record)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super::super) fn step_with_host_cache<
+        P: crate::family::expert_bank::SlotPolicy,
+    >(
+        &self,
+        layer_idx: usize,
+        host_cache: &mut crate::family::expert_bank::pinned_region::PinnedHostExpertCache,
+        ring: &mut crate::family::expert_bank::pinned_region::PinnedStageRing,
         bank: &mut ExpertDeviceStacks<'_>,
         state: &mut crate::family::expert_bank::ExpertBankState<P>,
         picks: &[i32],
@@ -644,19 +506,38 @@ impl<'a> PinnedDiskRefill<'a> {
                 "GGUF pinned refill layout mismatch".into(),
             ));
         }
-        // Reject foreign owners even on a hit-only pass, before policy state advances.
         self.ctx.owned(&bank.buffer)?;
-        let (model, layer) = (self.model, self.layer);
+        let (model, layer, ctx, stream, layout, outputs) = (
+            self.model,
+            self.layer,
+            self.ctx,
+            self.stream,
+            &self.layout,
+            self.outputs,
+        );
         bank.step_disk_with(model, state, layer, picks, |bank, slot, expert| {
             if slot >= bank.ready.len() || expert >= model.config().dims.experts {
                 return Err(EngError::BadRequest(
                     "invalid GGUF expert replacement".into(),
                 ));
             }
-            self.record.fill(self.layout.bytes, |record| {
-                self.layout.read(model, layer, u64::from(expert), record)
+            let served = host_cache.fetch_or_load(
+                ctx,
+                stream,
+                layer_idx,
+                expert,
+                |buf| layout.read_precomputed(model, layer, outputs, u64::from(expert), buf),
+                |slab, offset| bank.upload_pinned_async_at(ctx, stream, slot, slab, offset),
+            )?;
+            if served {
+                return Ok(());
+            }
+            let record = ring.next_buf();
+            record.complete(stream)?;
+            record.fill(layout.bytes, |buf| {
+                layout.read_precomputed(model, layer, outputs, u64::from(expert), buf)
             })?;
-            bank.upload_pinned(self.ctx, self.stream, slot, &mut self.record)
+            bank.upload_pinned_async(ctx, stream, slot, record)
         })
     }
 }
@@ -700,6 +581,23 @@ impl ExpertLayout {
         })
     }
 
+    fn outputs(&self, model: &GgufModel, layer: usize) -> Result<[u64; 3], EngError> {
+        let bad = || EngError::BadRequest("invalid GGUF expert record request".into());
+        let mut rows = [0u64; 3];
+        for (i, part) in self.parts.iter().enumerate() {
+            let tensor = model.map().get(part.role, Some(layer)).ok_or_else(bad)?;
+            let [_, outputs, _] = tensor.dims.as_slice() else {
+                return Err(bad());
+            };
+            let (_, bytes) = tensor.row_span(Some(0), 0..*outputs)?;
+            if bytes != part.bytes.len() {
+                return Err(bad());
+            }
+            rows[i] = *outputs;
+        }
+        Ok(rows)
+    }
+
     /// Fill a packed host record. Validation precedes reads; an I/O error can still leave
     /// an already-read prefix in `out`, so callers must discard the whole record on error.
     pub(in super::super::super) fn read(
@@ -713,96 +611,33 @@ impl ExpertLayout {
         if out.len() != self.bytes || *self != Self::for_layer(model, layer)? {
             return Err(bad());
         }
-        let mut rows = [0u64; 3];
-        for (i, part) in self.parts.iter().enumerate() {
-            let tensor = model.map().get(part.role, Some(layer)).ok_or_else(bad)?;
-            let [_, outputs, _] = tensor.dims.as_slice() else {
-                return Err(bad());
-            };
-            let (_, bytes) = tensor.row_span(Some(expert), 0..*outputs)?;
-            if bytes != part.bytes.len() {
-                return Err(bad());
-            }
-            rows[i] = *outputs;
+        let rows = self.outputs(model, layer)?;
+        self.read_precomputed(model, layer, rows, expert, out)
+    }
+
+    /// Reads one expert record using output row counts validated at construction.
+    pub(in super::super::super) fn read_precomputed(
+        &self,
+        model: &GgufModel,
+        layer: usize,
+        outputs: [u64; 3],
+        expert: u64,
+        out: &mut [u8],
+    ) -> Result<(), EngError> {
+        if out.len() != self.bytes {
+            return Err(EngError::BadRequest(
+                "invalid GGUF expert record request".into(),
+            ));
         }
-        for (part, outputs) in self.parts.iter().zip(rows) {
+        for (part, rows) in self.parts.iter().zip(outputs) {
             model.read_expert_rows(
                 layer,
                 part.role,
                 expert,
-                0..outputs,
+                0..rows,
                 &mut out[part.bytes.clone()],
             )?;
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod disk_pass_tests {
-    use super::disk_pass;
-    use crate::{
-        EngError,
-        family::expert_bank::{BankGeometry, ExpertBankState, HostMode, ReplaceOnMissLru},
-    };
-
-    fn state() -> ExpertBankState<ReplaceOnMissLru> {
-        let geometry = BankGeometry::new(1, 5, 2, 3, 32).unwrap();
-        let mapping = [0, 1, 2, -1, -1];
-        let policy =
-            ReplaceOnMissLru::from_fill(geometry, &[&mapping], &[vec![0; 5]], None).unwrap();
-        ExpertBankState::with_policy(geometry, HostMode::Disk, policy).unwrap()
-    }
-
-    #[test]
-    fn disk_pass_publishes_after_hit_and_multiple_misses() {
-        let mut state = state();
-        let mut slots = vec![0, 1, 2];
-        let mut contents = slots.clone();
-        let hit = disk_pass(&mut state, 0, &[1, 2], &mut slots, |_, _| {
-            panic!("hit copied")
-        })
-        .unwrap();
-        assert!(hit.ops.is_empty());
-        let mut order = Vec::new();
-        let copies = disk_pass(&mut state, 0, &[3, 4], &mut slots, |slot, expert| {
-            order.push((slot, expert));
-            contents[slot] = expert;
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(
-            order,
-            copies
-                .ops
-                .iter()
-                .map(|op| (usize::from(op.slot), u32::from(op.incoming)))
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(order.len(), 2);
-        assert_eq!(slots, contents);
-        for (slot, expert) in slots.iter().enumerate() {
-            assert_eq!(state.expert_in_slot(0, slot).map(u32::from), Some(*expert));
-        }
-    }
-
-    #[test]
-    fn disk_pass_failure_does_not_publish_and_poisons_state() {
-        let mut state = state();
-        let mut slots = vec![0, 1, 2];
-        let before = slots.clone();
-        let mut calls = 0;
-        let result = disk_pass(&mut state, 0, &[3, 4], &mut slots, |_, _| {
-            calls += 1;
-            if calls == 2 {
-                Err(EngError::BadRequest("injected".into()))
-            } else {
-                Ok(())
-            }
-        });
-        assert!(result.is_err());
-        assert_eq!(calls, 2);
-        assert!(state.is_poisoned());
-        assert_eq!(slots, before);
     }
 }
