@@ -10,10 +10,9 @@
  * scale per 32 values (kQuant of attn_decode_q8.cu), dequantized in registers as
  * f32(scale) * (float)(signed char)code, q pre-scaled once, f32 fmaf dots with the same fixed
  * warp/butterfly reduction order, 64-cell tiles under an online softmax (m/corr/p/l), no
- * float atomics. Single block per KV head (correctness baseline; splits only with measured
- * evidence, and then only by reproducing the combine-k merge). The head's G query heads
- * (G = n_head / n_kv_head, one warp each) land in out as (kvh * G + g), the production GQA
- * mapping. Selected cells are a SET by contract: the selection range is disjoint from sinks
+ * Single block per KV head for single-split decode, or split-K partial blocks merged across splits
+ * by sparse_decode_combine_k. The head's G query heads (G = n_head / n_kv_head, one warp each)
+ * land in out as (kvh * G + g), the production GQA mapping. Selected cells are a SET by contract: the selection range is disjoint from sinks
  * and the recent window by construction (sparse_topk), so no token contributes twice;
  * duplicate indices in a malformed buffer are garbage-in-garbage-out and the wrapper pins
  * disjointness instead.
