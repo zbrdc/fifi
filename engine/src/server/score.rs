@@ -678,7 +678,7 @@ mod tests {
         })
         .expect("disk tier opens");
         disk.tier.cache.set_min_free(0);
-        let tier = StepDiskTier::new(disk, layout, plan, Vec::new()).expect("step disk tier");
+        let tier = StepDiskTier::new(disk, &layout, plan, Vec::new()).expect("step disk tier");
         let engine = spawn_engine(512, move |_| {
             let exec = SerialDecode::new(ReusingRouteStep::default(), vec![], 300, 4_096)
                 .with_reuse_limits(
@@ -744,7 +744,7 @@ mod tests {
         assert_eq!(lines[1]["prompt_tokens"], 7);
         assert_eq!(lines[1]["reused_tokens"], 4);
         assert_eq!(lines[1]["prefix_hit"], "tip");
-        assert_eq!(lines[1]["prefix_source"], "ram");
+        assert_eq!(lines[1]["prefix_source"], "pinned");
 
         assert_eq!(lines[2]["endpoint"], "/v1/score");
         assert_eq!(lines[2]["outcome"], "ok");
