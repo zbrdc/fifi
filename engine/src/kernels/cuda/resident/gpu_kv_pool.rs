@@ -17,6 +17,7 @@
     expect(dead_code, reason = "staged for Honeycomb GPU CoW KV integration")
 )]
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -38,7 +39,9 @@ use crate::kernels::vmm_core::{
     VmmAccountingHooks, VmmBackingLease, VmmCreditSubdivider, VmmFallbackDecision, VmmSwitchConfig,
     decide_vmm_or_conventional, vmm_cancelled_error,
 };
-use crate::sched::paged_pool::{DeferredUnpin, NULL_BLOCK, PagedBlockPool, PrefixBlockCache};
+use crate::sched::paged_pool::{
+    DeferredUnpin, NULL_BLOCK, PagedBlockPool, PrefixBlockCache, SharedSlabOwnerPins,
+};
 
 const fn gcd_usize(mut a: usize, mut b: usize) -> usize {
     while b != 0 {
@@ -1014,6 +1017,11 @@ pub(crate) struct GpuKvBlockPool {
     evictions_total: u64,
     /// Sum of `reserved_private_blocks` across all currently live sequence handles.
     reserved_private_blocks: usize,
+    /// Reusable per-block owner counters for [`Self::verify_owner_pins`] (avoids per-snapshot
+    /// allocations on the shared slab accounting boundary).
+    owner_scratch: RefCell<Vec<[u32; 4]>>,
+    /// Reusable prefix-cache pin observations for [`Self::verify_owner_pins`].
+    cache_scratch: RefCell<Vec<u32>>,
     #[cfg(test)]
     injected_fault: Option<CowFaultStage>,
 }
@@ -1064,6 +1072,8 @@ impl GpuKvBlockPool {
             rollbacks_total: 0,
             evictions_total: 0,
             reserved_private_blocks: 0,
+            owner_scratch: RefCell::new(Vec::new()),
+            cache_scratch: RefCell::new(Vec::new()),
             #[cfg(test)]
             injected_fault: None,
         })
@@ -1276,6 +1286,8 @@ impl GpuKvBlockPool {
             rollbacks_total: 0,
             evictions_total: 0,
             reserved_private_blocks: 0,
+            owner_scratch: RefCell::new(Vec::new()),
+            cache_scratch: RefCell::new(Vec::new()),
             #[cfg(test)]
             injected_fault: None,
         };
@@ -1569,6 +1581,28 @@ impl GpuKvBlockPool {
         live_handles: &mut [&mut GpuKvSequenceHandle],
         cancelled: &dyn Fn() -> bool,
     ) -> Result<GpuKvShrinkReport, EngError> {
+        self.shrink_blocks_with_transient(
+            ctx,
+            stream,
+            target_mapped_blocks,
+            live_handles,
+            &[],
+            cancelled,
+        )
+    }
+
+    /// [`Self::shrink_blocks`] variant that also names transient active-host staging block pins.
+    /// Transient blocks are verified as known owners, never treated as excess, and prevent
+    /// contraction if they sit in the tail that would be unmapped.
+    pub(crate) fn shrink_blocks_with_transient(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        target_mapped_blocks: usize,
+        live_handles: &mut [&mut GpuKvSequenceHandle],
+        transient_blocks: &[u32],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<GpuKvShrinkReport, EngError> {
         let Some(plan) = self.vmm_plan else {
             return Err(EngError::BadRequest(
                 "gpu_kv_pool::shrink_blocks requires an elastic VMM-backed pool".into(),
@@ -1602,15 +1636,38 @@ impl GpuKvBlockPool {
             return Err(vmm_cancelled_error());
         }
 
-        // Respect committed private admission reservations so contraction never undercuts
-        // admitted requests.
+        // Verify every live slab pin belongs to a known handle owner, prefix-cache pin, or
+        // deferred-unpin fence before touching the backing. Unaccounted pins withhold contraction
+        // so no block can be released while an unknown owner still references it.
+        let mut owner_blocks = Vec::new();
+        for handle in live_handles.iter() {
+            owner_blocks.extend_from_slice(handle.host_blocks());
+        }
+        let Some(owner_pins) = self.verify_owner_pins(&owner_blocks, &[], transient_blocks) else {
+            return Ok(GpuKvShrinkReport {
+                old_blocks,
+                new_blocks: old_blocks,
+                evicted_prefix_blocks: 0,
+                evacuated_live_blocks: 0,
+                reclaimed_physical_bytes: 0,
+                backing_generation: self.backing_generation,
+            });
+        };
+
+        // Respect verified owner pins and committed private admission reservations so contraction
+        // never undercuts live references or admitted requests.
         let min_for_commitments = self
             .reserved_private_blocks
             .saturating_add(self.active_shared_unique_blocks())
-            .saturating_add(1);
+            .saturating_add(1)
+            .max(owner_pins.live_blocks.saturating_add(1));
         let effective_target =
             plan.aligned_shrink_boundary(self.shape, aligned_target.max(min_for_commitments));
-        if effective_target >= old_blocks {
+        if effective_target >= old_blocks
+            || transient_blocks
+                .iter()
+                .any(|&block| block != NULL_BLOCK && block as usize >= effective_target)
+        {
             return Ok(GpuKvShrinkReport {
                 old_blocks,
                 new_blocks: old_blocks,
@@ -1682,8 +1739,14 @@ impl GpuKvBlockPool {
                     .values()
                     .filter(|c| c.contains_physical_block(old_pb))
                     .count() as u32;
+                let transient_refs =
+                    transient_blocks.iter().filter(|&&b| b == old_pb).count() as u32;
                 let actual_rc = self.pool.refcount(old_pb).unwrap_or(0);
-                if actual_rc > handle_refs.saturating_add(cache_refs) {
+                if actual_rc
+                    > handle_refs
+                        .saturating_add(cache_refs)
+                        .saturating_add(transient_refs)
+                {
                     return Ok(GpuKvShrinkReport {
                         old_blocks,
                         new_blocks: old_blocks,
@@ -2154,6 +2217,7 @@ impl GpuKvBlockPool {
             padding_bytes: tel.stranded_bytes,
             shared_bytes,
             reclaimable_bytes: tel.reclaimable_physical_bytes,
+            live_bytes: None,
             transient_peak_bytes,
             recurrent_backed_bytes,
             recurrent_logical_bytes,
@@ -2253,11 +2317,36 @@ impl GpuKvBlockPool {
         }
     }
 
-    /// Captures an authoritative point-in-time [`PooledKvBackingSummary`] directly from physical
-    /// slab allocations, refcounts, leaf-evictable prefix blocks, and pending unpin fences.
-    pub(crate) fn ledger_summary(
+    /// Verifies that every live physical block pin in the slab is accounted for by the named
+    /// active/dormant/transient owners, prefix-cache pins, or deferred-unpin fences.
+    ///
+    /// Returns `None` when any pin is unaccounted for, so callers cannot publish a liveness or
+    /// excess figure that ignores an unknown reference.
+    pub(crate) fn verify_owner_pins(
+        &self,
+        active_blocks: &[u32],
+        dormant_blocks: &[u32],
+        transient_blocks: &[u32],
+    ) -> Option<SharedSlabOwnerPins> {
+        let mut cache_blocks = self.cache_scratch.borrow_mut();
+        cache_blocks.clear();
+        for cache in self.caches.values() {
+            cache.for_each_cached_physical_block(&mut |block| cache_blocks.push(block));
+        }
+        let mut scratch = self.owner_scratch.borrow_mut();
+        self.pool.verify_shared_owner_pins(
+            active_blocks,
+            dormant_blocks,
+            transient_blocks,
+            &cache_blocks,
+            &mut scratch,
+        )
+    }
+
+    fn ledger_summary_inner(
         &self,
         fixed_bytes_per_part: u64,
+        owners: Option<(&[u32], &[u32], &[u32])>,
     ) -> crate::family::mem::resource_ledger::PooledKvBackingSummary {
         let mut shared_blocks = 0usize;
         let mut logical_ref_blocks = 0usize;
@@ -2276,6 +2365,9 @@ impl GpuKvBlockPool {
             .map(|c| c.evictable_blocks(&self.pool))
             .sum();
         let pending_unpin_blocks = self.pool.pending_unpin_block_count();
+        let owner_pins = owners.and_then(|(active, dormant, transient)| {
+            self.verify_owner_pins(active, dormant, transient)
+        });
         crate::family::mem::resource_ledger::PooledKvBackingSummary::PagedCowPool {
             fixed_bytes_per_part,
             bytes_per_block: self.bytes_per_block() as u64,
@@ -2289,7 +2381,37 @@ impl GpuKvBlockPool {
             pending_unpin_blocks,
             reserved_private_blocks: self.reserved_private_blocks,
             transient_cow_blocks: pending_unpin_blocks,
+            active_owner_blocks: owner_pins.map(|p| p.active_owner_blocks),
+            dormant_owner_blocks: owner_pins.map(|p| p.dormant_owner_blocks),
+            owner_live_blocks: owner_pins.map(|p| p.live_blocks),
+            cache_only_blocks: owner_pins.map(|p| p.cache_only_blocks),
         }
+    }
+
+    /// Captures an authoritative point-in-time [`PooledKvBackingSummary`] directly from physical
+    /// slab allocations, refcounts, leaf-evictable prefix blocks, and pending unpin fences.
+    /// Owner liveness remains absent until a caller names every active/dormant handle owner.
+    pub(crate) fn ledger_summary(
+        &self,
+        fixed_bytes_per_part: u64,
+    ) -> crate::family::mem::resource_ledger::PooledKvBackingSummary {
+        self.ledger_summary_inner(fixed_bytes_per_part, None)
+    }
+
+    /// Captures a pooled backing summary whose live/active/dormant/cache-only block counts are
+    /// verified against the named active CoW handles, dormant-recall handles, and transient
+    /// active-host staging blocks. Shared physical blocks are counted once across all owners.
+    pub(crate) fn ledger_summary_with_owner_blocks(
+        &self,
+        fixed_bytes_per_part: u64,
+        active_blocks: &[u32],
+        dormant_blocks: &[u32],
+        transient_blocks: &[u32],
+    ) -> crate::family::mem::resource_ledger::PooledKvBackingSummary {
+        self.ledger_summary_inner(
+            fixed_bytes_per_part,
+            Some((active_blocks, dormant_blocks, transient_blocks)),
+        )
     }
 
     pub(crate) fn shape(&self) -> Kv8BtSlabShape {
@@ -3838,6 +3960,16 @@ impl ActiveHostKvStagePool {
 
     pub(crate) fn bytes_staged(&self) -> u64 {
         self.bytes_staged
+    }
+
+    /// Visits every physical block reserved by the active-host staging slots so the shared slab
+    /// owner verifier accounts for these transient owners rather than treating them as unknown.
+    pub(crate) fn for_each_phys_block(&self, f: &mut dyn FnMut(u32)) {
+        for slot in &self.slots {
+            for &block in &slot.phys_blocks {
+                f(block);
+            }
+        }
     }
 
     /// Returns the fixed device-table range for `slot_idx` (`0` or `1`) for CUDA Graph capture.

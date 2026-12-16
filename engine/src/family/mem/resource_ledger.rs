@@ -5159,6 +5159,10 @@ impl ResourceLedger {
                     pending_unpin_blocks: _,
                     reserved_private_blocks: _,
                     transient_cow_blocks: _,
+                    active_owner_blocks: _,
+                    dormant_owner_blocks: _,
+                    owner_live_blocks,
+                    cache_only_blocks: _,
                 } => {
                     let bpb = bytes_per_block;
                     let bt = block_tokens.max(1) as u64;
@@ -5171,7 +5175,11 @@ impl ResourceLedger {
                     let occupied = (in_use_blocks as u64).saturating_mul(bpb).min(backed);
                     let shared = (shared_blocks as u64).saturating_mul(bpb).min(occupied);
                     let reclaimable = (evictable_blocks as u64).saturating_mul(bpb).min(occupied);
-                    let live = occupied.saturating_sub(reclaimable);
+                    // Prefer the verified owner-pin liveness figure; while owner pins are
+                    // unverified, fall back to only the cache-exclusive exclusion.
+                    let live = owner_live_blocks
+                        .map(|blocks| (blocks as u64).saturating_mul(bpb).min(occupied))
+                        .unwrap_or_else(|| occupied.saturating_sub(reclaimable));
                     let free_in_slab = usable_blocks
                         .saturating_sub(in_use_blocks)
                         .saturating_add(evictable_blocks);
@@ -5270,11 +5278,15 @@ impl ResourceLedger {
                     .saturating_sub(additive.reclaimable_bytes)
                     .saturating_sub(other_reclaim),
             );
-            let live = occupied.saturating_sub(reclaimable).min(
-                healthy_backed
-                    .saturating_sub(additive.live_bytes)
-                    .saturating_sub(other_live),
-            );
+            let live = input
+                .live_bytes
+                .unwrap_or_else(|| occupied.saturating_sub(reclaimable))
+                .min(occupied)
+                .min(
+                    healthy_backed
+                        .saturating_sub(additive.live_bytes)
+                        .saturating_sub(other_live),
+                );
             let shared = input.shared_bytes.min(occupied);
             let owner_logical = input
                 .owner
@@ -7026,6 +7038,15 @@ pub(crate) enum PooledKvBackingSummary {
         pending_unpin_blocks: usize,
         reserved_private_blocks: usize,
         transient_cow_blocks: usize,
+        /// Unique physical blocks pinned by active CoW handles, when owner pins were verified.
+        active_owner_blocks: Option<usize>,
+        /// Unique physical blocks pinned by dormant/recall/retained handles, when verified.
+        dormant_owner_blocks: Option<usize>,
+        /// Unique live physical blocks (`active ∪ dormant ∪ transient ∪ pending-unpin`), or
+        /// `None` when the pool contains a pin no named owner accounts for.
+        owner_live_blocks: Option<usize>,
+        /// Unique physical blocks referenced only by the prefix cache, when verified.
+        cache_only_blocks: Option<usize>,
     },
 }
 
@@ -7157,6 +7178,9 @@ pub(crate) struct PooledKvVmmTelemetryInput {
     pub(crate) padding_bytes: u64,
     pub(crate) shared_bytes: u64,
     pub(crate) reclaimable_bytes: u64,
+    /// Verified owner-pin live bytes when the caller's shared-slab owner verifier established
+    /// every pin; `None` keeps the previous occupancy-minus-reclaimable estimate.
+    pub(crate) live_bytes: Option<u64>,
     pub(crate) transient_peak_bytes: u64,
     pub(crate) recurrent_backed_bytes: u64,
     pub(crate) recurrent_logical_bytes: u64,
@@ -10277,6 +10301,7 @@ mod tests {
             padding_bytes: 16 * MIB,
             shared_bytes: 128 * MIB,
             reclaimable_bytes: 64 * MIB,
+            live_bytes: None,
             transient_peak_bytes: 32 * MIB,
             recurrent_backed_bytes: 128 * MIB,
             recurrent_logical_bytes: 256 * MIB,
@@ -10318,6 +10343,7 @@ mod tests {
             padding_bytes: 16 * MIB,
             shared_bytes: 128 * MIB,
             reclaimable_bytes: 64 * MIB,
+            live_bytes: None,
             transient_peak_bytes: 0,
             recurrent_backed_bytes: 0,
             recurrent_logical_bytes: 0,
@@ -11047,6 +11073,7 @@ mod tests {
             padding_bytes: 8 * MIB,
             shared_bytes: 128 * MIB,
             reclaimable_bytes: 32 * MIB,
+            live_bytes: None,
             transient_peak_bytes: 16 * MIB,
             recurrent_backed_bytes: 256 * MIB,
             recurrent_logical_bytes: 512 * MIB,
@@ -11061,6 +11088,7 @@ mod tests {
             padding_bytes: 16 * MIB,
             shared_bytes: 256 * MIB,
             reclaimable_bytes: 64 * MIB,
+            live_bytes: None,
             transient_peak_bytes: 32 * MIB,
             recurrent_backed_bytes: 512 * MIB,
             recurrent_logical_bytes: GIB,
@@ -11098,5 +11126,40 @@ mod tests {
         ledger.remove_owner_overlay(ow2);
         h1.release_physical(p1);
         h2.release_physical(p2);
+    }
+
+    #[test]
+    fn pooled_vmm_telemetry_uses_verified_owner_live_and_clamps_to_occupied() {
+        let ledger = Arc::new(ResourceLedger::discrete(24 * GIB, 32 * GIB));
+        let owner = ledger.register_owner(ResourceOwnerKind::Engine, "vmm-owner-live");
+        let dev = PhysicalMemoryDomain::DiscreteDevice;
+        let hooks = ledger.vmm_hooks(owner, dev, ResourceCategory::GlobalKv);
+        let physical = hooks.commit_allocated(hooks.reserve_physical(GIB).unwrap());
+        let input = |live_bytes: Option<u64>| PooledKvVmmTelemetryInput {
+            domain: dev,
+            owner: Some(owner),
+            logical_ceiling_bytes: 4 * GIB,
+            occupied_bytes: 512 * MIB,
+            sidecar_bytes: 0,
+            padding_bytes: 0,
+            shared_bytes: 128 * MIB,
+            reclaimable_bytes: 32 * MIB,
+            live_bytes,
+            transient_peak_bytes: 0,
+            recurrent_backed_bytes: 0,
+            recurrent_logical_bytes: 0,
+            recurrent_reclaimable_bytes: 0,
+        };
+        ledger.record_pooled_kv_vmm_telemetry(input(Some(400 * MIB)));
+        let kv = ledger.snapshot().category(dev, ResourceCategory::GlobalKv);
+        assert_eq!(
+            kv.live_bytes,
+            400 * MIB,
+            "verified owner liveness overrides occupancy-minus-reclaimable"
+        );
+        ledger.record_pooled_kv_vmm_telemetry(input(Some(600 * MIB)));
+        let clamped = ledger.snapshot().category(dev, ResourceCategory::GlobalKv);
+        assert_eq!(clamped.live_bytes, 512 * MIB, "live is clamped to occupied");
+        hooks.release_physical(physical);
     }
 }

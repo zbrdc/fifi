@@ -132,6 +132,13 @@ impl LoopPart {
         ))
     }
 
+    /// Visits every physical GPU CoW block pinned by this part's sequence handle.
+    pub(crate) fn for_each_cow_block(&self, f: &mut dyn FnMut(u32)) {
+        if let Some(cow) = self.cow.as_ref() {
+            cow.for_each_pinned_block(f);
+        }
+    }
+
     /// Drops any recorded single-token CUDA graphs held by this sequence part.
     pub(crate) fn invalidate_graphs(&mut self) {
         self.replay = super::DecodeReplayBuckets::default();

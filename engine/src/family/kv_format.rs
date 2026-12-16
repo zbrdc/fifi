@@ -1938,6 +1938,7 @@ mod tests {
             padding_bytes: rep_20reg.padding_bytes as u64,
             shared_bytes: 0,
             reclaimable_bytes: 0,
+            live_bytes: None,
             transient_peak_bytes: rep_20reg.workspace_bytes as u64,
             recurrent_backed_bytes: 0,
             recurrent_logical_bytes: 0,

@@ -337,6 +337,25 @@ impl PooledDeviceStep for CardDevice {
         Some(self.step.kv_backing_summary())
     }
 
+    fn for_each_resident_cow_block(&self, f: &mut dyn FnMut(u32)) {
+        self.step.for_each_active_cow_block(f);
+    }
+
+    fn for_each_part_cow_block(&self, part: &LoopPart, f: &mut dyn FnMut(u32)) {
+        crate::family::qwen::cuda::step::LoopStep::for_each_part_cow_block(part, f);
+    }
+
+    fn owned_kv_backing_summary(
+        &self,
+        active_blocks: &[u32],
+        dormant_blocks: &[u32],
+    ) -> Option<PooledKvBackingSummary> {
+        Some(
+            self.step
+                .owned_kv_backing_summary(active_blocks, dormant_blocks),
+        )
+    }
+
     fn cow_pool_block_headroom(&self) -> Option<(usize, usize, usize)> {
         self.step.cow_pool_block_headroom()
     }

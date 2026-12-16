@@ -96,6 +96,14 @@ impl PrefixBlockCache {
         self.block_to_node.contains_key(&phys_block)
     }
 
+    /// Visits every physical block currently holding a cache pin in this trie (one visit per
+    /// pin). Used by shared-slab owner verification to classify cache pins in one pass.
+    pub fn for_each_cached_physical_block(&self, f: &mut dyn FnMut(u32)) {
+        for &block in self.block_to_node.keys() {
+            f(block);
+        }
+    }
+
     /// Number of cached nodes whose physical block has `refcount == 1` (owned solely by cache)
     /// and which have no children, making them immediately evictable idle leaf nodes.
     pub fn evictable_blocks(&self, pool: &PagedBlockPool) -> usize {
@@ -620,6 +628,30 @@ pub struct ForkResult {
     pub deferred_unpin: Option<DeferredUnpin>,
 }
 
+/// Verified physical-block ownership over a shared KV slab.
+///
+/// Every live block is classified by the owner sets that pin it. Physical blocks shared by
+/// active CoW handles, dormant-recall handles, or the prefix cache are counted once in
+/// [`Self::live_blocks`] and [`Self::cache_only_blocks`], so the slab's occupied backing can be
+/// split into live and cache-only bytes without double-counting shared prefixes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SharedSlabOwnerPins {
+    /// Unique physical blocks referenced by at least one active owner handle.
+    pub active_owner_blocks: usize,
+    /// Unique physical blocks referenced by at least one dormant/retained owner handle.
+    pub dormant_owner_blocks: usize,
+    /// Unique physical blocks referenced by both active and dormant owners.
+    pub active_dormant_shared_blocks: usize,
+    /// Unique physical blocks referenced by a transient staging owner (active host stage).
+    pub transient_owner_blocks: usize,
+    /// Unique physical blocks pinned by an in-flight deferred-unpin fence.
+    pub pending_unpin_blocks: usize,
+    /// Unique physical blocks referenced only by the prefix cache and no live owner or fence.
+    pub cache_only_blocks: usize,
+    /// Unique physical blocks pinned by any live owner (`active ∪ dormant ∪ transient ∪ fence`).
+    pub live_blocks: usize,
+}
+
 /// Reference-counted physical KV block allocator.
 ///
 /// Block `0` ([`NULL_BLOCK`]) is permanently reserved and never appears in the
@@ -627,6 +659,9 @@ pub struct ForkResult {
 pub struct PagedBlockPool {
     total_blocks: usize,
     refcounts: Vec<u32>,
+    /// Per-block count of in-flight deferred-unpin fence pins. Kept in lockstep with
+    /// `pending_unpins` so ownership verification is O(total_blocks) rather than O(fences).
+    pending_block_refs: Vec<u32>,
     free: Vec<u32>,
     next_unpin_id: u64,
     pending_unpins: HashMap<u64, Vec<u32>>,
@@ -655,6 +690,7 @@ impl PagedBlockPool {
         Ok(Self {
             total_blocks,
             refcounts: vec![0; total_blocks],
+            pending_block_refs: vec![0; total_blocks],
             free,
             next_unpin_id: 1,
             pending_unpins: HashMap::new(),
@@ -703,6 +739,91 @@ impl PagedBlockPool {
     /// Total physical blocks currently held by uncompleted deferred-unpin fences.
     pub fn pending_unpin_block_count(&self) -> usize {
         self.pending_unpins.values().map(Vec::len).sum()
+    }
+
+    /// Number of in-flight deferred-unpin fences pinning `block`.
+    pub fn pending_unpin_refcount(&self, block: u32) -> u32 {
+        self.pending_block_refs
+            .get(block as usize)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Verifies that every live refcount on the slab is accounted for by exactly one of the
+    /// named owners (active handles, dormant-recall handles, transient owner blocks, prefix-cache
+    /// pins, or deferred-unpin fences) and returns the deduplicated block counts.
+    ///
+    /// Returns `None` when any block carries an unknown pin, a handle names an invalid or
+    /// null-block reference, a refcount overflows the owner sum, or an owner names a block that
+    /// the pool does not hold. Callers must treat `None` as withholding liveness rather than
+    /// guessing that unaccounted pins are reclaimable.
+    pub fn verify_shared_owner_pins(
+        &self,
+        active_blocks: &[u32],
+        dormant_blocks: &[u32],
+        transient_blocks: &[u32],
+        cache_blocks: &[u32],
+        scratch: &mut Vec<[u32; 4]>,
+    ) -> Option<SharedSlabOwnerPins> {
+        scratch.clear();
+        scratch.resize(self.total_blocks, [0u32; 4]);
+        let mut record = |blocks: &[u32], column: usize| -> Option<()> {
+            for &block in blocks {
+                if block == NULL_BLOCK {
+                    continue;
+                }
+                let idx = block as usize;
+                if idx >= self.total_blocks {
+                    return None;
+                }
+                let cell = &mut scratch[idx][column];
+                *cell = cell.checked_add(1)?;
+            }
+            Some(())
+        };
+        record(active_blocks, 0)?;
+        record(dormant_blocks, 1)?;
+        record(transient_blocks, 2)?;
+        record(cache_blocks, 3)?;
+        let mut out = SharedSlabOwnerPins::default();
+        for block in 1..self.total_blocks {
+            let idx = block as usize;
+            let [active, dormant, transient, cache] = scratch[idx];
+            let pending = self.pending_block_refs[idx];
+            let known = active
+                .checked_add(dormant)?
+                .checked_add(transient)?
+                .checked_add(cache)?
+                .checked_add(pending)?;
+            if known != self.refcounts[idx] {
+                return None;
+            }
+            if self.refcounts[idx] == 0 {
+                continue;
+            }
+            let owned = active.saturating_add(dormant).saturating_add(transient);
+            if active > 0 {
+                out.active_owner_blocks += 1;
+            }
+            if dormant > 0 {
+                out.dormant_owner_blocks += 1;
+            }
+            if active > 0 && dormant > 0 {
+                out.active_dormant_shared_blocks += 1;
+            }
+            if transient > 0 {
+                out.transient_owner_blocks += 1;
+            }
+            if pending > 0 {
+                out.pending_unpin_blocks += 1;
+            }
+            if owned > 0 || pending > 0 {
+                out.live_blocks += 1;
+            } else if cache > 0 {
+                out.cache_only_blocks += 1;
+            }
+        }
+        Some(out)
     }
 
     /// Atomically allocates `n` fresh blocks with reference count `1`.
@@ -867,6 +988,12 @@ impl PagedBlockPool {
                 .next_unpin_id
                 .checked_add(1)
                 .ok_or_else(|| EngError::MemoryPlan("deferred unpin id overflow".to_string()))?;
+            let pending_refs = &mut self.pending_block_refs[src_block as usize];
+            *pending_refs = pending_refs.checked_add(1).ok_or_else(|| {
+                EngError::MemoryPlan(format!(
+                    "deferred unpin reference count overflow for block {src_block}"
+                ))
+            })?;
             self.pending_unpins.insert(token_id, vec![src_block]);
             (
                 Some(TailCopy {
@@ -969,6 +1096,12 @@ impl PagedBlockPool {
                 .next_unpin_id
                 .checked_add(1)
                 .ok_or_else(|| EngError::MemoryPlan("deferred unpin id overflow".to_string()))?;
+            let pending_refs = &mut self.pending_block_refs[src_block as usize];
+            *pending_refs = pending_refs.checked_add(1).ok_or_else(|| {
+                EngError::MemoryPlan(format!(
+                    "deferred unpin reference count overflow for block {src_block}"
+                ))
+            })?;
             self.pending_unpins.insert(token_id, vec![src_block]);
             (
                 Some(TailCopy {
@@ -1001,6 +1134,17 @@ impl PagedBlockPool {
         };
         let count = blocks.len();
         for block in blocks {
+            let idx = block as usize;
+            let pending = self.pending_block_refs.get_mut(idx).ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "deferred unpin block {block} out of range for pool"
+                ))
+            })?;
+            *pending = pending.checked_sub(1).ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "deferred unpin block {block} has no pending fence record"
+                ))
+            })?;
             let _ = self.release(block)?;
         }
         Ok(count)
@@ -1034,6 +1178,7 @@ impl PagedBlockPool {
         }
         let old_total = self.total_blocks;
         self.refcounts.resize(new_total_blocks, 0);
+        self.pending_block_refs.resize(new_total_blocks, 0);
         let mut new_free = Vec::with_capacity(self.free.len() + added);
         for block in (old_total..new_total_blocks).rev() {
             new_free.push(block as u32);
@@ -1155,6 +1300,7 @@ impl PagedBlockPool {
         }
         self.free.retain(|&b| (b as usize) < target_total_blocks);
         self.refcounts.truncate(target_total_blocks);
+        self.pending_block_refs.truncate(target_total_blocks);
         self.total_blocks = target_total_blocks;
         Ok(removed)
     }
@@ -2588,6 +2734,100 @@ mod tests {
         assert_eq!(cache.cached_blocks(), 0);
         assert_eq!(cache.evictable_blocks(&pool), 0);
         assert_eq!(pool.in_use_blocks(), 0);
+    }
+
+    #[test]
+    fn shared_owner_pin_verification_dedups_and_withholds_unknown_pins() {
+        let mut pool = PagedBlockPool::new(10).expect("pool");
+        let blocks = pool.allocate(3).expect("owner blocks");
+        let (shared, active_only, dormant_only) = (blocks[0], blocks[1], blocks[2]);
+        // One physical block is shared by the active and dormant handles (two pins).
+        pool.pin(shared).expect("dormant shares active block");
+        let active = vec![shared, active_only];
+        let dormant = vec![shared, dormant_only];
+        let mut scratch = Vec::new();
+        let verified = pool
+            .verify_shared_owner_pins(&active, &dormant, &[], &[], &mut scratch)
+            .expect("every pin classified");
+        assert_eq!(verified.active_owner_blocks, 2);
+        assert_eq!(verified.dormant_owner_blocks, 2);
+        assert_eq!(verified.active_dormant_shared_blocks, 1);
+        assert_eq!(verified.transient_owner_blocks, 0);
+        assert_eq!(verified.pending_unpin_blocks, 0);
+        assert_eq!(verified.cache_only_blocks, 0);
+        assert_eq!(verified.live_blocks, 3, "shared block is counted once");
+        assert_eq!(scratch.len(), 10);
+
+        // A cache-only pin is classified as retained cache, not live.
+        let cached = pool.allocate(1).expect("cached block")[0];
+        let cached_pins = [cached];
+        let with_cache = pool
+            .verify_shared_owner_pins(&active, &dormant, &[], &cached_pins, &mut scratch)
+            .expect("cache pin classified");
+        assert_eq!(with_cache.cache_only_blocks, 1);
+        assert_eq!(with_cache.live_blocks, 3);
+        // Omitting the cache pin leaves an unknown pin and withholds every figure.
+        assert!(
+            pool.verify_shared_owner_pins(&active, &dormant, &[], &[], &mut scratch)
+                .is_none()
+        );
+
+        // A transient staging pin is a known live owner.
+        pool.release(cached).expect("release cached");
+        let transient_block = pool.allocate(1).expect("transient block")[0];
+        let transient_pins = [transient_block];
+        let with_transient = pool
+            .verify_shared_owner_pins(&active, &dormant, &transient_pins, &[], &mut scratch)
+            .expect("transient pin classified");
+        assert_eq!(with_transient.transient_owner_blocks, 1);
+        assert_eq!(with_transient.live_blocks, 4);
+
+        // A block id outside the pool is refused rather than misclassified.
+        assert!(
+            pool.verify_shared_owner_pins(&[999], &dormant, &transient_pins, &[], &mut scratch)
+                .is_none()
+        );
+        // An extra handle pin that no owner claims withholds verification.
+        pool.pin(active_only).expect("unknown extra pin");
+        assert!(
+            pool.verify_shared_owner_pins(&active, &dormant, &transient_pins, &[], &mut scratch)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn shared_owner_pin_verification_accounts_deferred_unpin_fence() {
+        let mut pool = PagedBlockPool::new(6).expect("pool");
+        let parent = pool.allocate(2).expect("parent blocks");
+        let fork = pool
+            .fork_sequence(&parent, 21, 16)
+            .expect("partial tail fork");
+        let mut active = parent.clone();
+        active.extend_from_slice(&fork.child_blocks);
+        let mut scratch = Vec::new();
+        let verified = pool
+            .verify_shared_owner_pins(&active, &[], &[], &[], &mut scratch)
+            .expect("fence is a known owner");
+        assert_eq!(verified.pending_unpin_blocks, 1);
+        assert_eq!(verified.active_owner_blocks, 3);
+        assert_eq!(verified.live_blocks, 3);
+
+        // Releasing the parent leaves only the fence pin on its partial tail; the fence keeps
+        // that block live until the copy-done unpin completes.
+        pool.release_all(&parent).expect("release parent");
+        let after_parent = pool
+            .verify_shared_owner_pins(&fork.child_blocks, &[], &[], &[], &mut scratch)
+            .expect("fence pin remains classified");
+        assert_eq!(after_parent.pending_unpin_blocks, 1);
+        assert_eq!(after_parent.live_blocks, 3);
+
+        pool.complete_deferred_unpin(fork.deferred_unpin.expect("fence"))
+            .expect("complete fence");
+        let after_fence = pool
+            .verify_shared_owner_pins(&fork.child_blocks, &[], &[], &[], &mut scratch)
+            .expect("fence released");
+        assert_eq!(after_fence.pending_unpin_blocks, 0);
+        assert_eq!(after_fence.live_blocks, 2);
     }
 
     #[test]

@@ -535,6 +535,18 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     fn kv_backing_summary(&self) -> crate::family::mem::resource_ledger::PooledKvBackingSummary {
         linear_kv_backing_summary(|c| self.part_bytes_at(c))
     }
+    /// Visits every physical GPU CoW block pinned by the resident sequence handle.
+    fn for_each_resident_cow_block(&self, _f: &mut dyn FnMut(u32)) {}
+    /// Visits every physical GPU CoW block pinned by one inactive/dormant part handle.
+    fn for_each_part_cow_block(&self, _part: &Self::Part, _f: &mut dyn FnMut(u32)) {}
+    /// Owner-aware shared-slab summary naming active and dormant physical block owners.
+    fn owned_kv_backing_summary(
+        &self,
+        _active_blocks: &[u32],
+        _dormant_blocks: &[u32],
+    ) -> crate::family::mem::resource_ledger::PooledKvBackingSummary {
+        self.kv_backing_summary()
+    }
     /// Consumed positions of the part currently active inside the step (`None` if unknown).
     fn resident_fed(&self) -> Option<usize> {
         None
@@ -846,6 +858,9 @@ pub(crate) struct PooledSessions<E: PartHost> {
     /// Signature of the physical backing last published for pooled multi-session accounting, so
     /// per-token occupancy changes do not take the publication lock until a turn boundary.
     accounting_backing_signature: std::cell::Cell<Option<u64>>,
+    /// Reusable active/dormant physical-block lists and visited-slot addresses for verified
+    /// shared-CoW owner accounting.
+    cow_owner_scratch: std::cell::RefCell<(Vec<u32>, Vec<u32>, Vec<usize>)>,
     ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
     step: E,
 }
@@ -965,6 +980,7 @@ impl<E: PartHost> PooledSessions<E> {
                 kv_contraction_backoff_until: std::cell::Cell::new(None),
                 current_tenant_scope: [0u8; 32],
                 accounting_backing_signature: std::cell::Cell::new(None),
+                cow_owner_scratch: std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())),
                 ledger,
                 step,
             };
@@ -1076,6 +1092,7 @@ impl<E: PartHost> PooledSessions<E> {
             kv_contraction_backoff_until: std::cell::Cell::new(None),
             current_tenant_scope: [0u8; 32],
             accounting_backing_signature: std::cell::Cell::new(None),
+            cow_owner_scratch: std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())),
             ledger,
             step,
         };
@@ -2535,6 +2552,47 @@ impl<E: PartHost> PooledSessions<E> {
         }
     }
 
+    /// Collects every active and inactive/dormant CoW handle's physical blocks and asks the host
+    /// for a verified shared-slab summary. Blocks shared between active CoW and dormant recall
+    /// are deduplicated by the pool's owner verifier; unknown pins withhold liveness.
+    fn owned_kv_backing_summary(
+        &self,
+    ) -> crate::family::mem::resource_ledger::PooledKvBackingSummary {
+        let mut scratch = self.cow_owner_scratch.borrow_mut();
+        let (active, dormant, seen) = &mut *scratch;
+        active.clear();
+        dormant.clear();
+        seen.clear();
+        self.step
+            .for_each_resident_cow_block(&mut |block| active.push(block));
+        for entry in &self.warm_idle {
+            self.step
+                .for_each_part_cow_block(&entry.part, &mut |block| dormant.push(block));
+        }
+        for weak in self.live_slots.iter().chain(&self.idle_slots) {
+            let Some(slot) = weak.upgrade() else {
+                continue;
+            };
+            let ptr = Rc::as_ptr(&slot) as usize;
+            if seen.contains(&ptr) {
+                continue;
+            }
+            seen.push(ptr);
+            if self.resident.as_ref().is_some_and(|r| Rc::ptr_eq(r, &slot)) {
+                continue;
+            }
+            if let Some(part) = slot.inner.borrow().part.as_ref() {
+                self.step
+                    .for_each_part_cow_block(part, &mut |block| dormant.push(block));
+            }
+        }
+        if let Some(part) = self.idle.as_ref() {
+            self.step
+                .for_each_part_cow_block(part, &mut |block| dormant.push(block));
+        }
+        self.step.owned_kv_backing_summary(active, dormant)
+    }
+
     /// Publishes the pooled engine's complete per-category accounting snapshot from the actual
     /// physical backing and materialized rows of every live, warm-idle and spare part. Only
     /// figures a part host states are carried; a figure no host states stays absent rather than
@@ -2760,7 +2818,7 @@ impl<E: PartHost> PooledSessions<E> {
 
         // Aggregate fallback: state only what the backing summary proves. A category the summary
         // cannot split stays absent so the parent keeps its commitment for it.
-        let summary = self.step.kv_backing_summary();
+        let summary = self.owned_kv_backing_summary();
         let (
             total_parts,
             reclaimable_parts,
@@ -2812,6 +2870,7 @@ impl<E: PartHost> PooledSessions<E> {
                 slab_backed_bytes,
                 in_use_blocks,
                 evictable_blocks,
+                owner_live_blocks,
                 ..
             } => {
                 fixed = fixed_bytes_per_part;
@@ -2821,13 +2880,18 @@ impl<E: PartHost> PooledSessions<E> {
                 let reclaimable = (evictable_blocks as u64)
                     .saturating_mul(bytes_per_block)
                     .min(occupied);
-                // Shared CoW slab liveness needs the active/dormant reference owners (barrier 3);
-                // keep live absent so the parent retains its conservative commitment meanwhile.
+                // Publish liveness only from verified active/dormant owner pins; an unaccounted
+                // pin leaves live absent rather than guessing that shared blocks are excess.
+                let live = owner_live_blocks.map(|blocks| {
+                    (blocks as u64)
+                        .saturating_mul(bytes_per_block)
+                        .min(occupied)
+                });
                 categories.push(row(
                     ResourceCategory::GlobalKv,
                     slab_backed_bytes,
                     Some(occupied),
-                    None,
+                    live,
                     Some(reclaimable),
                 ));
             }
@@ -2873,7 +2937,7 @@ impl<E: PartHost> PooledSessions<E> {
         self.step
             .set_moe_runtime_context(live_sessions, kv_pressure_ratio);
         self.update_moe_calm_clock(Instant::now());
-        let summary = self.step.kv_backing_summary();
+        let summary = self.owned_kv_backing_summary();
         if !E::OWNS_PER_PART_LEDGER {
             let dom = self.ledger.canonical_device_domain();
             let (
@@ -2893,6 +2957,23 @@ impl<E: PartHost> PooledSessions<E> {
             ) {
                 if vmm_input.owner.is_none() {
                     vmm_input.owner = self.step.ledger_owner_id();
+                }
+                if let crate::family::mem::resource_ledger::PooledKvBackingSummary::PagedCowPool {
+                    bytes_per_block,
+                    slab_backed_bytes,
+                    in_use_blocks,
+                    owner_live_blocks,
+                    ..
+                } = summary
+                {
+                    let occupied = (in_use_blocks as u64)
+                        .saturating_mul(bytes_per_block)
+                        .min(slab_backed_bytes);
+                    vmm_input.live_bytes = owner_live_blocks.map(|blocks| {
+                        (blocks as u64)
+                            .saturating_mul(bytes_per_block)
+                            .min(occupied)
+                    });
                 }
                 self.ledger.record_pooled_kv_vmm_telemetry(vmm_input);
             } else {
@@ -6143,6 +6224,9 @@ mod tests {
         last_assessed_protected: std::cell::Cell<Option<u64>>,
         cow_block_headroom: Option<(usize, usize, usize)>,
         cow_blocks_freed_per_reclaim: usize,
+        resident_cow_blocks: Vec<u32>,
+        part_cow_blocks: Vec<u32>,
+        cow_owner_probe: Option<Rc<std::cell::RefCell<(Vec<u32>, Vec<u32>)>>>,
         accounting: Option<crate::family::mem::accounting_report::AccountingSlot>,
         category_hooks: bool,
         linear_shrink: bool,
@@ -6211,6 +6295,9 @@ mod tests {
                 last_assessed_protected: std::cell::Cell::new(None),
                 cow_block_headroom: None,
                 cow_blocks_freed_per_reclaim: 0,
+                resident_cow_blocks: Vec::new(),
+                part_cow_blocks: Vec::new(),
+                cow_owner_probe: None,
                 accounting: None,
                 category_hooks: false,
                 linear_shrink: false,
@@ -6219,6 +6306,18 @@ mod tests {
 
         fn with_pooled_accounting(mut self) -> Self {
             self.accounting = Some(crate::family::mem::accounting_report::AccountingSlot::new());
+            self
+        }
+
+        fn with_cow_owners(
+            mut self,
+            resident: Vec<u32>,
+            part: Vec<u32>,
+            probe: Rc<std::cell::RefCell<(Vec<u32>, Vec<u32>)>>,
+        ) -> Self {
+            self.resident_cow_blocks = resident;
+            self.part_cow_blocks = part;
+            self.cow_owner_probe = Some(probe);
             self
         }
 
@@ -6640,6 +6739,53 @@ mod tests {
                 .unwrap_or_else(|| linear_kv_backing_summary(|c| self.part_bytes_at(c)))
         }
 
+        fn for_each_resident_cow_block(&self, f: &mut dyn FnMut(u32)) {
+            for &block in &self.resident_cow_blocks {
+                f(block);
+            }
+        }
+
+        fn for_each_part_cow_block(&self, _part: &FakePart, f: &mut dyn FnMut(u32)) {
+            for &block in &self.part_cow_blocks {
+                f(block);
+            }
+        }
+
+        fn owned_kv_backing_summary(
+            &self,
+            active_blocks: &[u32],
+            dormant_blocks: &[u32],
+        ) -> crate::family::mem::resource_ledger::PooledKvBackingSummary {
+            if let Some(probe) = &self.cow_owner_probe {
+                *probe.borrow_mut() = (active_blocks.to_vec(), dormant_blocks.to_vec());
+            }
+            let mut summary = self.kv_backing_summary();
+            if let crate::family::mem::resource_ledger::PooledKvBackingSummary::PagedCowPool {
+                active_owner_blocks,
+                dormant_owner_blocks,
+                owner_live_blocks,
+                cache_only_blocks,
+                ..
+            } = &mut summary
+            {
+                let mut active = active_blocks.to_vec();
+                active.sort_unstable();
+                active.dedup();
+                let mut dormant = dormant_blocks.to_vec();
+                dormant.sort_unstable();
+                dormant.dedup();
+                let mut union = active_blocks.to_vec();
+                union.extend_from_slice(dormant_blocks);
+                union.sort_unstable();
+                union.dedup();
+                *active_owner_blocks = Some(active.len());
+                *dormant_owner_blocks = Some(dormant.len());
+                *owner_live_blocks = Some(union.len());
+                *cache_only_blocks = Some(0);
+            }
+            summary
+        }
+
         fn resident_fed(&self) -> Option<usize> {
             Some(self.running.fed)
         }
@@ -7046,6 +7192,63 @@ mod tests {
         // rather than reporting the category as zero and authorizing its release.
         assert!(report.row(dom, ResourceCategory::SlidingWindowKv).is_none());
         assert!(global.occupied_bytes.is_some() && global.live_bytes.is_some());
+    }
+
+    #[test]
+    fn pooled_accounting_publishes_verified_shared_cow_liveness_from_owner_blocks() {
+        use crate::family::mem::resource_ledger::{
+            PhysicalMemoryDomain, PooledKvBackingSummary, ResourceCategory,
+        };
+        let dom = PhysicalMemoryDomain::DiscreteDevice;
+        let probe = Rc::new(std::cell::RefCell::new((Vec::new(), Vec::new())));
+        let mut host = Fake::new(false).with_pooled_accounting();
+        host.kv_summary_override = Some(PooledKvBackingSummary::PagedCowPool {
+            fixed_bytes_per_part: 64,
+            bytes_per_block: 10,
+            block_tokens: 4,
+            slab_backed_bytes: 100,
+            usable_blocks: 10,
+            in_use_blocks: 5,
+            shared_blocks: 1,
+            logical_ref_blocks: 6,
+            evictable_blocks: 1,
+            pending_unpin_blocks: 0,
+            reserved_private_blocks: 0,
+            transient_cow_blocks: 0,
+            active_owner_blocks: None,
+            dormant_owner_blocks: None,
+            owner_live_blocks: None,
+            cache_only_blocks: None,
+        });
+        let host = host.with_cow_owners(vec![1, 2, 3], vec![2, 3, 4], Rc::clone(&probe));
+        let (mut engine, first) =
+            PooledSessions::new(host, DecodeSession::default(), 2, false).expect("engine");
+        let slot = ExecutorOps::accounting_slot(&engine).expect("slot");
+        slot.set_worker_instance("pooled-cow-owner-test");
+        slot.set_reservation("reservation-cow", 1);
+        let _s1 = prefilled(&mut engine, first, &[1, 2, 3, 4, 5]);
+        let _s2 = next_session(&mut engine, &[6, 7, 8, 9]);
+        assert!(engine.publish_pooled_accounting());
+        let report = slot.latest().expect("published report");
+        assert!(report.invariant_holds(), "report: {report:?}");
+        let global = report
+            .row(dom, ResourceCategory::GlobalKv)
+            .expect("global row");
+        assert_eq!(global.backed_bytes, 100);
+        assert_eq!(global.occupied_bytes, Some(50));
+        // Shared blocks (2, 3) are counted once across the active handle and every dormant part.
+        assert_eq!(global.live_bytes, Some(40));
+        assert_eq!(global.retained_bytes, Some(10));
+        assert!(global.is_complete());
+        let (active, dormant) = &*probe.borrow();
+        assert_eq!(active, &vec![1, 2, 3]);
+        assert!(dormant.contains(&2) && dormant.contains(&3) && dormant.contains(&4));
+        assert!(
+            !dormant.contains(&1),
+            "resident-only block reported dormant"
+        );
+        // Every retained/reclaimable block stays covered by the lifecycle invariant.
+        assert!(global.live_bytes.unwrap() <= global.occupied_bytes.unwrap());
     }
 
     #[test]

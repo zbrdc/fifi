@@ -307,6 +307,19 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     ) -> Option<crate::family::mem::resource_ledger::PooledKvBackingSummary> {
         None
     }
+    /// Visits every physical GPU CoW block pinned by the resident sequence handle.
+    fn for_each_resident_cow_block(&self, _f: &mut dyn FnMut(u32)) {}
+    /// Visits every physical GPU CoW block pinned by one inactive/dormant part handle.
+    fn for_each_part_cow_block(&self, _part: &Self::Part, _f: &mut dyn FnMut(u32)) {}
+    /// Owner-aware shared-slab summary naming the active and dormant handles that pin its
+    /// physical blocks. Devices without a shared CoW pool return their existing summary.
+    fn owned_kv_backing_summary(
+        &self,
+        _active_blocks: &[u32],
+        _dormant_blocks: &[u32],
+    ) -> Option<crate::family::mem::resource_ledger::PooledKvBackingSummary> {
+        self.kv_backing_summary()
+    }
     /// Physical GPU CoW KV block pool headroom: `(available_blocks, per_session_target_blocks,
     /// block_tokens)`, or `None` for non-CoW/linear-slab devices.
     fn cow_pool_block_headroom(&self) -> Option<(usize, usize, usize)> {
@@ -1398,6 +1411,39 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         self.stepper
             .device()
             .kv_backing_summary()
+            .unwrap_or_else(|| {
+                crate::family::pooled_sessions::linear_kv_backing_summary(|c| {
+                    self.stepper.device().part_bytes_at(c)
+                })
+            })
+    }
+
+    fn for_each_resident_cow_block(&self, f: &mut dyn FnMut(u32)) {
+        self.stepper.device().for_each_resident_cow_block(f);
+    }
+
+    fn for_each_part_cow_block(&self, part: &Self::Part, f: &mut dyn FnMut(u32)) {
+        self.stepper.device().for_each_part_cow_block(part, f);
+    }
+
+    fn owned_kv_backing_summary(
+        &self,
+        active_blocks: &[u32],
+        dormant_blocks: &[u32],
+    ) -> crate::family::mem::resource_ledger::PooledKvBackingSummary {
+        self.stepper
+            .device()
+            .kv_backing_summary()
+            .map(|summary| match summary {
+                crate::family::mem::resource_ledger::PooledKvBackingSummary::PagedCowPool {
+                    ..
+                } => self
+                    .stepper
+                    .device()
+                    .owned_kv_backing_summary(active_blocks, dormant_blocks)
+                    .unwrap_or(summary),
+                other => other,
+            })
             .unwrap_or_else(|| {
                 crate::family::pooled_sessions::linear_kv_backing_summary(|c| {
                     self.stepper.device().part_bytes_at(c)

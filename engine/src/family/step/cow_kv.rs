@@ -505,6 +505,8 @@ mod cuda {
         cascade_shared_tokens_total: Cell<u64>,
         cascade_hbm_bytes_saved_total: Cell<u64>,
         active_host_stage: Option<Rc<RefCell<ActiveHostSnapshotStage>>>,
+        /// Reusable physical-block list of the active-host stager's transient owners.
+        stage_blocks_scratch: RefCell<Vec<u32>>,
     }
 
     impl Drop for StepCowPool {
@@ -803,6 +805,7 @@ mod cuda {
                 cascade_shared_tokens_total: Cell::new(0),
                 cascade_hbm_bytes_saved_total: Cell::new(0),
                 active_host_stage,
+                stage_blocks_scratch: RefCell::new(Vec::new()),
             }))
         }
 
@@ -892,10 +895,18 @@ mod cuda {
             target_blocks: usize,
             live_parts: &mut [&mut StepCowPart],
         ) -> Result<GpuKvShrinkReport, EngError> {
+            let transient = self.collect_stage_blocks();
             let mut pool = self.pool.borrow_mut();
             let mut handles: Vec<&mut GpuKvSequenceHandle> =
                 live_parts.iter_mut().map(|p| &mut p.handle).collect();
-            pool.shrink_blocks(ctx, stream, target_blocks, &mut handles, &|| false)
+            pool.shrink_blocks_with_transient(
+                ctx,
+                stream,
+                target_blocks,
+                &mut handles,
+                &transient,
+                &|| false,
+            )
         }
 
         pub(crate) fn record_graph_replay_fences(
@@ -1075,6 +1086,38 @@ mod cuda {
             self.pool.borrow().ledger_summary(fixed)
         }
 
+        /// Authoritative shared-slab summary with verified active/dormant owner handles and any
+        /// reserved active-host staging blocks, deduplicating physical blocks across owners.
+        fn collect_stage_blocks(&self) -> std::cell::RefMut<'_, Vec<u32>> {
+            let mut blocks = self.stage_blocks_scratch.borrow_mut();
+            blocks.clear();
+            if let Some(stage) = self.active_host_stage.as_ref() {
+                let guard = stage.borrow();
+                if let Some(active) = guard.stage.as_ref() {
+                    active.for_each_phys_block(&mut |block| blocks.push(block));
+                }
+            }
+            blocks
+        }
+
+        pub(crate) fn ledger_summary_with_owner_blocks(
+            &self,
+            delta_bytes: u64,
+            active_blocks: &[u32],
+            dormant_blocks: &[u32],
+        ) -> crate::family::mem::resource_ledger::PooledKvBackingSummary {
+            let fixed = delta_bytes
+                .saturating_add(self.per_part_overhead_bytes())
+                .saturating_add(STEP_PARAMS_BYTES as u64);
+            let transient = self.collect_stage_blocks();
+            self.pool.borrow().ledger_summary_with_owner_blocks(
+                fixed,
+                active_blocks,
+                dormant_blocks,
+                &transient,
+            )
+        }
+
         pub(crate) fn accounting(&self, logical_tokens_total: usize) -> CowBlockAccounting {
             let st = self.pool.borrow().stats();
             let bytes_per_block = self.pool.borrow().bytes_per_block();
@@ -1134,6 +1177,7 @@ mod cuda {
                 cascade_shared_tokens_total: Cell::new(0),
                 cascade_hbm_bytes_saved_total: Cell::new(0),
                 active_host_stage: None,
+                stage_blocks_scratch: RefCell::new(Vec::new()),
             })
         }
 
@@ -1188,6 +1232,17 @@ mod cuda {
     impl StepCowPart {
         pub(crate) fn handle(&self) -> &GpuKvSequenceHandle {
             &self.handle
+        }
+
+        /// Visits every physical GPU block pinned by this part's sequence handle (excluding cold
+        /// `NULL_BLOCK` entries), so callers can name this part as an active or dormant owner of
+        /// the shared slab without exposing its private handle table.
+        pub(crate) fn for_each_pinned_block(&self, f: &mut dyn FnMut(u32)) {
+            for &block in self.handle.host_blocks() {
+                if block != crate::sched::paged_pool::NULL_BLOCK {
+                    f(block);
+                }
+            }
         }
 
         pub(crate) fn pool(&self) -> &RefCell<GpuKvBlockPool> {
@@ -2758,6 +2813,7 @@ mod cuda {
                 padding_bytes: 0,
                 shared_bytes: 0,
                 reclaimable_bytes: 0,
+                live_bytes: None,
                 transient_peak_bytes: 0,
                 recurrent_backed_bytes: fixed,
                 recurrent_logical_bytes: fixed,

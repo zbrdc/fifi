@@ -174,6 +174,9 @@ pub(crate) struct LoopStep<'a> {
     state_backing_generation: u64,
     /// The execution owner's accounting publication point; see `AccountingSlot`.
     accounting: crate::family::mem::accounting_report::AccountingSlot,
+    /// Last published shared-CoW slab accounting signature, so occupancy/liveness changes that
+    /// leave the backing generation unchanged still republish at the owner boundary.
+    cow_accounting_signature: Cell<Option<u64>>,
     /// Physical tier placement admitted for this step (`None` for direct opens or dormant recall,
     /// whose existing [`DormantPhysicalPlan`] remains authoritative).
     planned_tier_plan: Option<dormant_exec::StepKvTierPlan>,
@@ -598,6 +601,32 @@ impl<'a> LoopStep<'a> {
         ))
     }
 
+    /// Visits every physical GPU block pinned by the resident active CoW sequence handle.
+    pub(crate) fn for_each_active_cow_block(&self, f: &mut dyn FnMut(u32)) {
+        if let Some(cow) = self.active_cow.as_ref() {
+            cow.for_each_pinned_block(f);
+        }
+    }
+
+    /// Visits every physical GPU block pinned by one pooled sequence part's CoW handle.
+    pub(crate) fn for_each_part_cow_block(part: &LoopPart, f: &mut dyn FnMut(u32)) {
+        part.for_each_cow_block(f);
+    }
+
+    /// Owner-aware shared-slab backing summary naming the active and dormant CoW handles that
+    /// pin its physical blocks. Non-CoW steps keep their existing summary unchanged.
+    pub(crate) fn owned_kv_backing_summary(
+        &self,
+        active_blocks: &[u32],
+        dormant_blocks: &[u32],
+    ) -> crate::family::mem::resource_ledger::PooledKvBackingSummary {
+        let (_, _, recurrent) = self.state.category_backed_bytes();
+        if let Some(cow) = self.cow_pool.as_ref() {
+            return cow.ledger_summary_with_owner_blocks(recurrent, active_blocks, dormant_blocks);
+        }
+        self.kv_backing_summary()
+    }
+
     /// Installs the admission plan and its planned per-category requirements before the step is
     /// returned to its owner; the next owner boundary publishes them through the existing slot.
     pub(crate) fn set_planned_admission(
@@ -632,7 +661,7 @@ impl<'a> LoopStep<'a> {
     /// facts and are never re-derived from a plan.
     pub(crate) fn publish_accounting_if_dirty(&self) -> bool {
         use crate::family::mem::accounting_report::{AccountingReport, CategoryAccounting};
-        use crate::family::mem::resource_ledger::ResourceCategory;
+        use crate::family::mem::resource_ledger::{PooledKvBackingSummary, ResourceCategory};
         // Live is stated only when this step can show that every materialized row of the active
         // state belongs to the running execution: no parked session, no copy-on-write part, no
         // dormant backing and no shared block pool. Planned funded capacity (`funded_sessions`)
@@ -646,23 +675,47 @@ impl<'a> LoopStep<'a> {
             self.active_cow.is_some(),
             self.state.shares_blocks(),
         );
+        // A shared CoW slab is owned through its pool and active handle. Refresh the verified
+        // owner-liveness accounting signature first so reference changes republish even when the
+        // backing generation did not move.
+        let cow_summary = if self.cow_pool.is_some() {
+            let mut active_blocks = Vec::new();
+            self.for_each_active_cow_block(&mut |block| active_blocks.push(block));
+            let summary = self.owned_kv_backing_summary(&active_blocks, &[]);
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            summary.hash(&mut hasher);
+            let signature = hasher.finish();
+            if self.cow_accounting_signature.get() != Some(signature) {
+                self.cow_accounting_signature.set(Some(signature));
+                self.accounting.mark_dirty();
+            }
+            Some(summary)
+        } else {
+            None
+        };
         // A change in what this step can prove invalidates the published snapshot: parking moves
         // rows out of the running execution and restoration moves them back, and neither changes
         // the backing generation.
-        let published_protected = self
-            .accounting
-            .latest()
-            .is_some_and(|report| report.categories.iter().any(|row| row.live_bytes.is_some()));
-        if published_protected != protected {
-            self.accounting.mark_dirty();
+        if cow_summary.is_none() {
+            let published_protected = self
+                .accounting
+                .latest()
+                .is_some_and(|report| report.categories.iter().any(|row| row.live_bytes.is_some()));
+            if published_protected != protected {
+                self.accounting.mark_dirty();
+            }
         }
-        let generation = self.state.backing_generation();
+        let generation = self.cow_pool.as_ref().map_or(
+            self.state.backing_generation(),
+            StepCowPool::backing_generation,
+        );
         if !self.accounting.take_dirty()
             && self.accounting.published_generation() == Some(generation)
         {
             return false;
         }
-        let (global_kv, sliding_window_kv, recurrent_state) = self.state.category_backed_bytes();
+        let (state_global, sliding_window_kv, state_recurrent) = self.state.category_backed_bytes();
         let materialized = self.cache_rows();
         let global_occupied = self.state.global_kv_occupied_bytes(materialized);
         let sliding_occupied = self.state.sliding_kv_occupied_bytes(materialized);
@@ -678,17 +731,75 @@ impl<'a> LoopStep<'a> {
             };
             (planned_bytes > 0 && bytes > 0).then_some(planned_bytes)
         };
-        let row = |index, category, backed_bytes, occupied_bytes| CategoryAccounting {
+        let row = |index,
+                   category,
+                   backed_bytes,
+                   occupied_bytes,
+                   live_bytes: Option<u64>,
+                   retained_bytes: Option<u64>| CategoryAccounting {
             domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
             category,
             finalized_requirement_bytes: finalized(index, backed_bytes),
             backed_bytes,
             occupied_bytes,
-            live_bytes: if protected { occupied_bytes } else { None },
-            retained_bytes: None,
+            live_bytes,
+            retained_bytes,
             sidecar_bytes: None,
             outstanding_credit_bytes: None,
         };
+        let (global_backed, global_occupied, global_live, global_retained, recurrent_state) =
+            if let Some(cow) = cow_summary {
+                match cow {
+                    PooledKvBackingSummary::PagedCowPool {
+                        bytes_per_block,
+                        slab_backed_bytes,
+                        in_use_blocks,
+                        evictable_blocks,
+                        owner_live_blocks,
+                        fixed_bytes_per_part,
+                        ..
+                    } => {
+                        let occupied = (in_use_blocks as u64)
+                            .saturating_mul(bytes_per_block)
+                            .min(slab_backed_bytes);
+                        let live = owner_live_blocks.map(|blocks| {
+                            (blocks as u64)
+                                .saturating_mul(bytes_per_block)
+                                .min(occupied)
+                        });
+                        let retained = Some(
+                            (evictable_blocks as u64)
+                                .saturating_mul(bytes_per_block)
+                                .min(occupied),
+                        );
+                        (
+                            slab_backed_bytes,
+                            Some(occupied),
+                            live,
+                            retained,
+                            fixed_bytes_per_part,
+                        )
+                    }
+                    PooledKvBackingSummary::LinearPerPart {
+                        fixed_bytes_per_part,
+                        ..
+                    } => (
+                        state_global,
+                        global_occupied,
+                        protected.then_some(global_occupied).flatten(),
+                        None,
+                        fixed_bytes_per_part,
+                    ),
+                }
+            } else {
+                (
+                    state_global,
+                    global_occupied,
+                    protected.then_some(global_occupied).flatten(),
+                    None,
+                    state_recurrent,
+                )
+            };
         self.accounting.publish_at(
             generation,
             AccountingReport {
@@ -698,14 +809,30 @@ impl<'a> LoopStep<'a> {
                 allocation_generation: generation,
                 snapshot_sequence: 0,
                 categories: vec![
-                    row(0, ResourceCategory::GlobalKv, global_kv, global_occupied),
+                    row(
+                        0,
+                        ResourceCategory::GlobalKv,
+                        global_backed,
+                        global_occupied,
+                        global_live,
+                        global_retained,
+                    ),
                     row(
                         1,
                         ResourceCategory::SlidingWindowKv,
                         sliding_window_kv,
                         sliding_occupied,
+                        protected.then_some(sliding_occupied).flatten(),
+                        None,
                     ),
-                    row(2, ResourceCategory::RecurrentState, recurrent_state, None),
+                    row(
+                        2,
+                        ResourceCategory::RecurrentState,
+                        recurrent_state,
+                        None,
+                        None,
+                        None,
+                    ),
                 ],
             },
         )
@@ -1484,6 +1611,7 @@ impl<'a> LoopStep<'a> {
         ctx.ensure_aux_lane()?;
         Ok(Self {
             accounting: crate::family::mem::accounting_report::AccountingSlot::new(),
+            cow_accounting_signature: Cell::new(None),
             planned_tier_plan: None,
             planned_categories: None,
             stream,
@@ -2145,6 +2273,7 @@ impl<'a> LoopStep<'a> {
                 padding_bytes: stranded.saturating_mul(total_parts as u64),
                 shared_bytes: 0,
                 reclaimable_bytes: 0,
+                live_bytes: None,
                 transient_peak_bytes: 0,
                 recurrent_backed_bytes: fixed.saturating_mul(total_parts as u64),
                 recurrent_logical_bytes: fixed
