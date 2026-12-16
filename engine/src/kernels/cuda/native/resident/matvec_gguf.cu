@@ -32,6 +32,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -47,6 +48,7 @@ namespace {
 using namespace gguf;
 
 const int kWarps = 8;
+const int kSmallWarps = 4;
 const int kThreads = kWarps * 32;
 const int kXBlock = 36;       /* bytes per q8_1 block of 32 values */
 const int kXQuantStride = 48; /* shared bytes per window of 32 int8 quants */
@@ -58,6 +60,85 @@ const int kMaxCols = 8;
 const int kMaxUsed = 32;
 const int kCtasPerSm = 4;
 
+inline int active_device() {
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 16) {
+        (void)cudaGetLastError();
+        return -1;
+    }
+    return device;
+}
+
+/* Keyed by explicit template parameters so quant types sharing Tab<kTabWords> never mask each
+ * other's one-time carveout configuration, tracked per CUDA device and skipped cleanly during
+ * CUDA Graph capture. Returns true if max-shared carveout has been configured for `device`. */
+template <class T, class Act, int TagA, int TagB, typename Kernel>
+inline bool prefer_max_shared(Kernel kernel, void *stream, int device) {
+    if (device < 0) {
+        return false;
+    }
+    static std::atomic<uint32_t> configured_mask{0};
+    const uint32_t bit = 1u << device;
+    if ((configured_mask.load(std::memory_order_acquire) & bit) != 0) {
+        return true;
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing((cudaStream_t)stream, &cap) != cudaSuccess ||
+        cap != cudaStreamCaptureStatusNone) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (cudaFuncSetAttribute(reinterpret_cast<const void *>(kernel),
+                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                             cudaSharedmemCarveoutMaxShared) != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    configured_mask.fetch_or(bit, std::memory_order_acq_rel);
+    return true;
+}
+
+/* Wait-free 4-way per-(kernel, device, smem, carveout_configured) occupancy cache so decode avoids
+ * repeated cudaOccupancyMaxActiveBlocksPerMultiprocessor driver queries across alternating widths. */
+template <class T, class Act, int TagA, int TagB, typename Kernel>
+inline int ctas_per_sm(Kernel kernel, int threads, size_t smem, void *stream) {
+    const int dev = active_device();
+    const bool max_shared = (smem > 16384) && prefer_max_shared<T, Act, TagA, TagB>(kernel, stream, dev);
+    constexpr size_t ways = 4;
+    static std::atomic<uint64_t> cache[16][ways]{};
+    const uint64_t tag = (1ULL << 63) | ((uint64_t)smem << 8) | (max_shared ? 0x80ULL : 0ULL);
+    if (dev >= 0 && smem < ((size_t)1 << 40)) {
+        for (size_t i = 0; i < ways; ++i) {
+            const uint64_t entry = cache[dev][i].load(std::memory_order_acquire);
+            if ((entry & ~0x7fULL) == tag) {
+                return (int)(entry & 0x7fULL);
+            }
+        }
+    }
+    int max_blocks = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks, kernel, threads, smem) !=
+            cudaSuccess ||
+        max_blocks < 1) {
+        (void)cudaGetLastError();
+        return kCtasPerSm;
+    }
+    const int clamped = max_blocks < kCtasPerSm ? kCtasPerSm : (max_blocks > 6 ? 6 : max_blocks);
+    if (dev >= 0 && smem < ((size_t)1 << 40)) {
+        const uint64_t packed = tag | (uint64_t)clamped;
+        for (size_t i = 0; i < ways; ++i) {
+            uint64_t expected = 0;
+            if (cache[dev][i].compare_exchange_strong(expected, packed, std::memory_order_acq_rel) ||
+                (expected & ~0x7fULL) == tag) {
+                cache[dev][i].store(packed, std::memory_order_release);
+                return clamped;
+            }
+        }
+        static std::atomic<uint32_t> rr[16]{};
+        const size_t slot = rr[dev].fetch_add(1u, std::memory_order_relaxed) % ways;
+        cache[dev][slot].store(packed, std::memory_order_release);
+    }
+    return clamped;
+}
+
 /* Shared bytes of one staged activation column of nwin windows (nwin rounded up to 4 so every
  * array stays 16-byte aligned). */
 __host__ __device__ inline int staged_windows(int nwin) { return (nwin + 3) & ~3; }
@@ -65,12 +146,13 @@ __host__ __device__ inline int staged_windows(int nwin) { return (nwin + 3) & ~3
 /* Copies one activation column of q8_1 blocks to the shared layout: the f32 scales first
  * (nwp of them), then the 48-byte-stride quant windows. Consecutive threads copy consecutive
  * words of the row, so the global loads coalesce. */
+template <int BlockThreads = kThreads>
 __device__ __forceinline__ void stage_x_column(const unsigned char *x, int nwin, int nwp,
                                                unsigned char *sm) {
     const unsigned *src = reinterpret_cast<const unsigned *>(x);
     float *scales = reinterpret_cast<float *>(sm);
     unsigned char *quants = sm + 4 * nwp;
-    for (int i = (int)threadIdx.x; i < nwin * 9; i += kThreads) {
+    for (int i = (int)threadIdx.x; i < nwin * 9; i += BlockThreads) {
         const int win = i / 9;
         const int word = i - win * 9;
         const unsigned v = src[i];
@@ -117,11 +199,12 @@ struct XRef {
 
 /* Copies one f32 activation column into shared memory with 36-float window stride (144 B),
  * avoiding 32-way LDS.128 bank conflicts when 32 lanes read adjacent 32-float windows. */
+template <int BlockThreads = kThreads>
 __device__ __forceinline__ void stage_f32_column(const float *x, int nwin, unsigned char *sm) {
     const float4 *src = reinterpret_cast<const float4 *>(x);
     float4 *dst = reinterpret_cast<float4 *>(sm);
     const int vecs = nwin * 8;
-    for (int i = (int)threadIdx.x; i < vecs; i += kThreads) {
+    for (int i = (int)threadIdx.x; i < vecs; i += BlockThreads) {
         const int win = i >> 3;
         const int sub = i & 7;
         dst[win * 9 + sub] = src[i];
@@ -146,6 +229,7 @@ struct XRefF32 {
  * products read. */
 template <bool Staged>
 struct Q8Act {
+    static constexpr bool kStaged = Staged;
     const unsigned char *x;
     size_t x_row_bytes;
     int nwin;
@@ -158,9 +242,11 @@ struct Q8Act {
     __device__ __forceinline__ const unsigned char *row(int j) const {
         return x + (size_t)j * x_row_bytes;
     }
+    template <int BlockThreads = kThreads>
     __device__ __forceinline__ void stage(unsigned char *sm, int j, const unsigned char *r) const {
         if constexpr (Staged) {
-            stage_x_column(r, nwin, nwp, sm + (size_t)j * (size_t)nwp * kXWindowSmem);
+            stage_x_column<BlockThreads>(r, nwin, nwp,
+                                         sm + (size_t)j * (size_t)nwp * kXWindowSmem);
         }
     }
     /* The staged rows (column j at sm + j * stride) or the global row r. */
@@ -173,6 +259,7 @@ struct Q8Act {
 
 template <bool Staged>
 struct F32Act {
+    static constexpr bool kStaged = Staged;
     const float *x;
     int nwin;
 
@@ -181,9 +268,11 @@ struct F32Act {
     __device__ __forceinline__ const float *row(int j) const {
         return x + (size_t)j * (size_t)nwin * 32;
     }
+    template <int BlockThreads = kThreads>
     __device__ __forceinline__ void stage(unsigned char *sm, int j, const float *r) const {
         if constexpr (Staged) {
-            stage_f32_column(r, nwin, sm + (size_t)j * (size_t)nwin * kXF32Stride * sizeof(float));
+            stage_f32_column<BlockThreads>(
+                r, nwin, sm + (size_t)j * (size_t)nwin * kXF32Stride * sizeof(float));
         } else {
             (void)sm;
             (void)j;
@@ -430,9 +519,29 @@ __device__ __forceinline__ void row_dot(const unsigned char *wrow, const XR &xr,
     }
 }
 
+/* Two-pass row dot for heavy/exact fused SwiGLU: runs two un-unrolled row_dot passes against
+ * scalar accumulators so nvcc keeps a single decoder body with zero stack spills. */
+template <class T, class XR>
+__device__ __forceinline__ void row_dot_glu_two_pass(const unsigned char *wrow_up,
+                                                     const unsigned char *wrow_gate,
+                                                     const XR &xr, int nwin, const uint32_t *tab,
+                                                     int lane, float &acc_up, float &acc_gate) {
+#pragma unroll 1
+    for (int p = 0; p < 2; ++p) {
+        const unsigned char *wrow = (p == 0) ? wrow_up : wrow_gate;
+        float acc[1] = {(p == 0) ? acc_up : acc_gate};
+        row_dot<T>(wrow, xr, nwin, 1, tab, lane, acc);
+        if (p == 0) {
+            acc_up = acc[0];
+        } else {
+            acc_gate = acc[0];
+        }
+    }
+}
+
 /* Single-pass fused up+gate row dot (q8_1 activations): shares the activation load and dp4a
- * sums across up and gate; heavy super-block types (Q3K, Q5K, Q6K) run two un-unrolled row_dot
- * passes so only one decoder body and Raw struct stay live in registers. */
+ * sums across up and gate; heavy super-block types (Q3K, Q5K, Q6K) delegate to
+ * row_dot_glu_two_pass so only one decoder body and Raw struct stay live in registers. */
 template <class T, bool Staged>
 __device__ __forceinline__ void row_dot_glu(const unsigned char *wrow_up,
                                             const unsigned char *wrow_gate,
@@ -440,16 +549,7 @@ __device__ __forceinline__ void row_dot_glu(const unsigned char *wrow_up,
                                             int lane, float &acc_up, float &acc_gate) {
     if constexpr (sizeof(typename T::Raw) >= 40 && T::kWinPerBlock == 8 && T::kBlockBytes >= 110 &&
                   !T::kHasAdd) {
-        float out[2] = {acc_up, acc_gate};
-#pragma unroll 1
-        for (int p = 0; p < 2; ++p) {
-            const unsigned char *wrow = (p == 0) ? wrow_up : wrow_gate;
-            float acc[1] = {out[p]};
-            row_dot<T>(wrow, xr, nwin, 1, tab, lane, acc);
-            out[p] = acc[0];
-        }
-        acc_up = out[0];
-        acc_gate = out[1];
+        row_dot_glu_two_pass<T>(wrow_up, wrow_gate, xr, nwin, tab, lane, acc_up, acc_gate);
     } else {
         for (int base = 0; base < nwin; base += 32) {
             const int wa = base + lane;
@@ -464,25 +564,16 @@ __device__ __forceinline__ void row_dot_glu(const unsigned char *wrow_up,
     }
 }
 
-/* Single-pass fused up+gate row dot (exact f32 activations): runs two un-unrolled row_dot passes
- * against the shared-memory staged activations so nvcc emits one decoder body (zero stack spills
- * across Q4_K/Q5_K/Q6_K/Q8_0/IQ2_S/IQ3_XXS/IQ4_NL with identical floating-point summation order). */
+/* Single-pass fused up+gate row dot (exact f32 activations): delegates to row_dot_glu_two_pass
+ * against the shared-memory staged activations (zero stack spills with identical summation
+ * order across all GGUF encodings). */
 template <class T, bool Staged>
 __device__ __forceinline__ void row_dot_glu(const unsigned char *wrow_up,
                                             const unsigned char *wrow_gate,
                                             const XRefF32<Staged> &xr, int nwin,
                                             const uint32_t *tab, int lane, float &acc_up,
                                             float &acc_gate) {
-    float out[2] = {acc_up, acc_gate};
-#pragma unroll 1
-    for (int p = 0; p < 2; ++p) {
-        const unsigned char *wrow = (p == 0) ? wrow_up : wrow_gate;
-        float acc[1] = {out[p]};
-        row_dot<T>(wrow, xr, nwin, 1, tab, lane, acc);
-        out[p] = acc[0];
-    }
-    acc_up = out[0];
-    acc_gate = out[1];
+    row_dot_glu_two_pass<T>(wrow_up, wrow_gate, xr, nwin, tab, lane, acc_up, acc_gate);
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -501,8 +592,8 @@ __device__ __forceinline__ float half_warp_sum(float v) {
     return v + 0.0f;
 }
 
-template <class T, class Act, int MaxCols>
-__global__ void __launch_bounds__(kThreads)
+template <class T, class Act, int MaxCols, int BlockWarps = kWarps>
+__global__ void __launch_bounds__(BlockWarps * 32)
     matvec_dense(const unsigned char *w, float *y, int rows, int ncols, Act act,
                  Tab<T::kTabWords> tab) {
     extern __shared__ __align__(16) unsigned char smem[];
@@ -510,14 +601,15 @@ __global__ void __launch_bounds__(kThreads)
     unsigned char *sx = smem + 4 * T::kTabWords;
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31);
-    stage_table<T::kTabWords, kThreads>(tab, stab);
+    stage_table<T::kTabWords, BlockWarps * 32>(tab, stab);
     for (int c = 0; c < (MaxCols == 1 ? 1 : ncols); ++c) {
-        act.stage(sx, c, act.row(c));
+        act.template stage<BlockWarps * 32>(sx, c, act.row(c));
     }
     __syncthreads();
     const auto xr = act.ref(sx, act.row(0));
     const size_t row_bytes = (size_t)(act.nwin / T::kWinPerBlock) * T::kBlockBytes;
-    for (int row = (int)blockIdx.x * kWarps + warp; row < rows; row += (int)gridDim.x * kWarps) {
+    for (int row = (int)blockIdx.x * BlockWarps + warp; row < rows;
+         row += (int)gridDim.x * BlockWarps) {
         float acc[MaxCols];
 #pragma unroll
         for (int c = 0; c < MaxCols; ++c) {
@@ -539,8 +631,8 @@ __global__ void __launch_bounds__(kThreads)
 /* Single-pass fused dense SwiGLU: y[row] = (w_up[row] . x) * silu(w_gate[row] . x).
  * Reuses shared row_dot_glu so activations stage once and every GGUF quantization inherits
  * identical arithmetic to separate dense projections + swiglu_rows_k. */
-template <class T, class Act>
-__global__ void __launch_bounds__(kThreads)
+template <class T, class Act, int BlockWarps = kWarps>
+__global__ void __launch_bounds__(BlockWarps * 32)
     matvec_dense_glu(const unsigned char *w_up, const unsigned char *w_gate, float *y, int rows,
                      Act act, Tab<T::kTabWords> tab) {
     extern __shared__ __align__(16) unsigned char smem[];
@@ -548,12 +640,13 @@ __global__ void __launch_bounds__(kThreads)
     unsigned char *sx = smem + 4 * T::kTabWords;
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31);
-    stage_table<T::kTabWords, kThreads>(tab, stab);
-    act.stage(sx, 0, act.row(0));
+    stage_table<T::kTabWords, BlockWarps * 32>(tab, stab);
+    act.template stage<BlockWarps * 32>(sx, 0, act.row(0));
     __syncthreads();
     const auto xr = act.ref(sx, act.row(0));
     const size_t row_bytes = (size_t)(act.nwin / T::kWinPerBlock) * T::kBlockBytes;
-    for (int row = (int)blockIdx.x * kWarps + warp; row < rows; row += (int)gridDim.x * kWarps) {
+    for (int row = (int)blockIdx.x * BlockWarps + warp; row < rows;
+         row += (int)gridDim.x * BlockWarps) {
         float acc_up = 0.0f;
         float acc_gate = 0.0f;
         const size_t roff = (size_t)row * row_bytes;
@@ -715,8 +808,8 @@ bool apart(const void *a, size_t a_bytes, const void *b, size_t b_bytes) {
 
 int sm_count() {
     static int cached[16] = {0};
-    int device = 0;
-    if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 16) {
+    const int device = active_device();
+    if (device < 0) {
         return 1;
     }
     if (cached[device] == 0) {
@@ -780,6 +873,84 @@ int with_type(int type, F &&f) {
     }
 }
 
+template <class T, int MaxCols, int BlockWarps, class Act>
+inline void launch_dense_kernel(const unsigned char *w, float *y, int rows, int ncols, int sms,
+                                size_t smem, Act act, Tab<T::kTabWords> tab, void *stream) {
+    const auto kernel = matvec_dense<T, Act, MaxCols, BlockWarps>;
+    const int groups = (rows + BlockWarps - 1) / BlockWarps;
+    const int cap = sms * ctas_per_sm<T, Act, MaxCols, BlockWarps>(kernel, BlockWarps * 32, smem, stream);
+    const int blocks = groups < cap ? groups : cap;
+    kernel<<<blocks, BlockWarps * 32, smem, (cudaStream_t)stream>>>(w, y, rows, ncols, act, tab);
+}
+
+template <class T, int BlockWarps, class Act>
+inline void launch_glu_kernel(const unsigned char *w, const unsigned char *gate, float *y, int rows,
+                              int sms, size_t smem, Act act, Tab<T::kTabWords> tab, void *stream) {
+    const auto kernel = matvec_dense_glu<T, Act, BlockWarps>;
+    const int groups = (rows + BlockWarps - 1) / BlockWarps;
+    const int cap = sms * ctas_per_sm<T, Act, 0, BlockWarps>(kernel, BlockWarps * 32, smem, stream);
+    const int blocks = groups < cap ? groups : cap;
+    kernel<<<blocks, BlockWarps * 32, smem, (cudaStream_t)stream>>>(w, gate, y, rows, act, tab);
+}
+
+template <class T, class Act>
+inline void launch_dense_dispatch(const unsigned char *w, const unsigned char *gate, float *y,
+                                  int rows, int ncols, size_t smem, Act act, Tab<T::kTabWords> tab,
+                                  void *stream) {
+    const int sms = sm_count();
+    const bool small = Act::kStaged && T::kTabWords <= 64 && rows <= sms * kWarps;
+    if (gate != NULL) {
+        if (small) {
+            launch_glu_kernel<T, kSmallWarps>(w, gate, y, rows, sms, smem, act, tab, stream);
+        } else {
+            launch_glu_kernel<T, kWarps>(w, gate, y, rows, sms, smem, act, tab, stream);
+        }
+    } else if (ncols == 1) {
+        if (small) {
+            launch_dense_kernel<T, 1, kSmallWarps>(w, y, rows, ncols, sms, smem, act, tab, stream);
+        } else {
+            launch_dense_kernel<T, 1, kWarps>(w, y, rows, ncols, sms, smem, act, tab, stream);
+        }
+    } else {
+        launch_dense_kernel<T, kMaxCols, kWarps>(w, y, rows, ncols, sms, smem, act, tab, stream);
+    }
+}
+
+template <class T, bool HasGate, bool HalfWarp, class Act>
+inline void launch_expert_kernel(const unsigned char *w, const int *ids, float *y,
+                                 const unsigned char *gate, int rows, int n_expert, int n_used,
+                                 int per_slot, int y_slot_stride, int groups, int sms, size_t smem,
+                                 Act act, Tab<T::kTabWords> tab, void *stream) {
+    const auto kernel = matvec_expert<T, Act, HasGate, HalfWarp>;
+    const int cap = sms * ctas_per_sm<T, Act, HasGate ? 1 : 0, HalfWarp ? 1 : 0>(
+                              kernel, kThreads, smem, stream);
+    const int want = (cap + n_used - 1) / n_used;
+    const dim3 grid(groups < want ? groups : want, n_used);
+    kernel<<<grid, kThreads, smem, (cudaStream_t)stream>>>(w, ids, y, gate, rows, n_expert,
+                                                         per_slot, y_slot_stride, act, tab);
+}
+
+template <class T, class Act>
+inline void launch_expert_dispatch(const unsigned char *w, const int *ids, float *y,
+                                   const unsigned char *gate, int rows, int n_expert, int n_used,
+                                   int per_slot, int y_slot_stride, size_t smem, Act act,
+                                   Tab<T::kTabWords> tab, void *stream) {
+    const bool half_warp = (gate == NULL && act.nwin <= 16);
+    const int rows_per_cta = half_warp ? (kWarps * 2) : kWarps;
+    const int groups = (rows + rows_per_cta - 1) / rows_per_cta;
+    const int sms = sm_count();
+    if (gate != NULL) {
+        launch_expert_kernel<T, true, false>(w, ids, y, gate, rows, n_expert, n_used, per_slot,
+                                             y_slot_stride, groups, sms, smem, act, tab, stream);
+    } else if (half_warp) {
+        launch_expert_kernel<T, false, true>(w, ids, y, gate, rows, n_expert, n_used, per_slot,
+                                             y_slot_stride, groups, sms, smem, act, tab, stream);
+    } else {
+        launch_expert_kernel<T, false, false>(w, ids, y, gate, rows, n_expert, n_used, per_slot,
+                                              y_slot_stride, groups, sms, smem, act, tab, stream);
+    }
+}
+
 int finish_launch(int *out_stage, size_t argument_bytes) {
     Failure failure;
     const cudaError_t err = cudaGetLastError();
@@ -836,42 +1007,15 @@ extern "C" int inference_cuda_matvec_gguf_launch(const inference_cuda_matvec_ggu
             const size_t staged = (size_t)ncols * staged_windows(nwin) * kXWindowSmem;
             const bool use_smem = 4 * (size_t)T::kTabWords + staged <= (size_t)kMaxSmem;
             const size_t smem = 4 * (size_t)T::kTabWords + (use_smem ? staged : 0);
-            const int groups = (rows + kWarps - 1) / kWarps;
-            const int blocks = groups < sm_count() * kCtasPerSm ? groups : sm_count() * kCtasPerSm;
             const unsigned char *w = (const unsigned char *)args->w;
             const unsigned char *x = (const unsigned char *)args->x_q8;
             const unsigned char *gate = (const unsigned char *)args->glu_gate;
-            if (gate != NULL) {
-                if (use_smem) {
-                    const auto act = Q8Act<true>::of(x, x_row_bytes, k);
-                    matvec_dense_glu<T, Q8Act<true>><<<blocks, kThreads, smem, (cudaStream_t)stream>>>(
-                        w, gate, args->y, rows, act, tab);
-                } else {
-                    const auto act = Q8Act<false>::of(x, x_row_bytes, k);
-                    matvec_dense_glu<T, Q8Act<false>><<<blocks, kThreads, smem, (cudaStream_t)stream>>>(
-                        w, gate, args->y, rows, act, tab);
-                }
-            } else if (use_smem) {
-                const auto act = Q8Act<true>::of(x, x_row_bytes, k);
-                if (ncols == 1) {
-                    matvec_dense<T, Q8Act<true>, 1><<<blocks, kThreads, smem, (cudaStream_t)stream>>>(
-                        w, args->y, rows, ncols, act, tab);
-                } else {
-                    matvec_dense<T, Q8Act<true>, kMaxCols>
-                        <<<blocks, kThreads, smem, (cudaStream_t)stream>>>(w, args->y, rows, ncols,
-                                                                           act, tab);
-                }
+            if (use_smem) {
+                launch_dense_dispatch<T>(w, gate, args->y, rows, ncols, smem,
+                                         Q8Act<true>::of(x, x_row_bytes, k), tab, stream);
             } else {
-                const auto act = Q8Act<false>::of(x, x_row_bytes, k);
-                if (ncols == 1) {
-                    matvec_dense<T, Q8Act<false>, 1>
-                        <<<blocks, kThreads, smem, (cudaStream_t)stream>>>(w, args->y, rows, ncols,
-                                                                           act, tab);
-                } else {
-                    matvec_dense<T, Q8Act<false>, kMaxCols>
-                        <<<blocks, kThreads, smem, (cudaStream_t)stream>>>(w, args->y, rows, ncols,
-                                                                           act, tab);
-                }
+                launch_dense_dispatch<T>(w, gate, args->y, rows, ncols, smem,
+                                         Q8Act<false>::of(x, x_row_bytes, k), tab, stream);
             }
             return finish_launch(out_stage, sizeof(tab));
         });
@@ -934,31 +1078,14 @@ extern "C" int inference_cuda_matvec_gguf_expert_launch(
             const int *ids = (const int *)args->ids;
             const unsigned char *x = (const unsigned char *)args->x_q8;
             const unsigned char *gate = (const unsigned char *)args->glu_gate;
-            const bool half_warp = (gate == NULL && nwin <= 16);
-            const int rows_per_cta = half_warp ? (kWarps * 2) : kWarps;
-            const int groups = (rows + rows_per_cta - 1) / rows_per_cta;
-            const int want = (sm_count() * kCtasPerSm + n_used - 1) / n_used;
-            const dim3 grid(groups < want ? groups : want, n_used);
-            auto launch = [&](auto act) {
-                using Act = decltype(act);
-                if (gate != NULL) {
-                    matvec_expert<T, Act, true, false><<<grid, kThreads, smem, (cudaStream_t)stream>>>(
-                        w, ids, args->y, gate, rows, n_expert, per_slot, args->y_slot_stride,
-                        act, tab);
-                } else if (half_warp) {
-                    matvec_expert<T, Act, false, true><<<grid, kThreads, smem, (cudaStream_t)stream>>>(
-                        w, ids, args->y, gate, rows, n_expert, per_slot, args->y_slot_stride,
-                        act, tab);
-                } else {
-                    matvec_expert<T, Act, false, false><<<grid, kThreads, smem, (cudaStream_t)stream>>>(
-                        w, ids, args->y, gate, rows, n_expert, per_slot, args->y_slot_stride,
-                        act, tab);
-                }
-            };
             if (use_smem) {
-                launch(Q8Act<true>::of(x, x_row_bytes, k));
+                launch_expert_dispatch<T>(w, ids, args->y, gate, rows, n_expert, n_used, per_slot,
+                                          args->y_slot_stride, smem,
+                                          Q8Act<true>::of(x, x_row_bytes, k), tab, stream);
             } else {
-                launch(Q8Act<false>::of(x, x_row_bytes, k));
+                launch_expert_dispatch<T>(w, ids, args->y, gate, rows, n_expert, n_used, per_slot,
+                                          args->y_slot_stride, smem,
+                                          Q8Act<false>::of(x, x_row_bytes, k), tab, stream);
             }
             return finish_launch(out_stage, sizeof(tab));
         });
@@ -1068,44 +1195,14 @@ extern "C" int inference_cuda_matvec_gguf_f32_launch(
             const size_t staged = (size_t)ncols * (size_t)nwin * kXF32Stride * sizeof(float);
             const bool use_smem = 4 * (size_t)T::kTabWords + staged <= (size_t)kMaxF32Smem;
             const size_t smem = 4 * (size_t)T::kTabWords + (use_smem ? staged : 0);
-            const int groups = (rows + kWarps - 1) / kWarps;
-            const int blocks = groups < sm_count() * kCtasPerSm ? groups : sm_count() * kCtasPerSm;
             const unsigned char *w = (const unsigned char *)args->w;
             const unsigned char *gate = (const unsigned char *)args->glu_gate;
-            if (gate != NULL) {
-                if (use_smem) {
-                    const auto act = F32Act<true>::of(args->x, k);
-                    matvec_dense_glu<T, F32Act<true>>
-                        <<<blocks, kThreads, smem, (cudaStream_t)stream>>>(w, gate, args->y, rows,
-                                                                           act, tab);
-                } else {
-                    const auto act = F32Act<false>::of(args->x, k);
-                    matvec_dense_glu<T, F32Act<false>>
-                        <<<blocks, kThreads, smem, (cudaStream_t)stream>>>(w, gate, args->y, rows,
-                                                                           act, tab);
-                }
-            } else if (use_smem) {
-                const auto act = F32Act<true>::of(args->x, k);
-                if (ncols == 1) {
-                    matvec_dense<T, F32Act<true>, 1>
-                        <<<blocks, kThreads, smem, (cudaStream_t)stream>>>(
-                            (const unsigned char *)args->w, args->y, rows, ncols, act, tab);
-                } else {
-                    matvec_dense<T, F32Act<true>, kMaxCols>
-                        <<<blocks, kThreads, smem, (cudaStream_t)stream>>>(
-                            (const unsigned char *)args->w, args->y, rows, ncols, act, tab);
-                }
+            if (use_smem) {
+                launch_dense_dispatch<T>(w, gate, args->y, rows, ncols, smem,
+                                         F32Act<true>::of(args->x, k), tab, stream);
             } else {
-                const auto act = F32Act<false>::of(args->x, k);
-                if (ncols == 1) {
-                    matvec_dense<T, F32Act<false>, 1>
-                        <<<blocks, kThreads, smem, (cudaStream_t)stream>>>(
-                            (const unsigned char *)args->w, args->y, rows, ncols, act, tab);
-                } else {
-                    matvec_dense<T, F32Act<false>, kMaxCols>
-                        <<<blocks, kThreads, smem, (cudaStream_t)stream>>>(
-                            (const unsigned char *)args->w, args->y, rows, ncols, act, tab);
-                }
+                launch_dense_dispatch<T>(w, gate, args->y, rows, ncols, smem,
+                                         F32Act<false>::of(args->x, k), tab, stream);
             }
             return finish_launch(out_stage, sizeof(tab));
         });
@@ -1166,31 +1263,14 @@ extern "C" int inference_cuda_matvec_gguf_f32_expert_launch(
             const unsigned char *w = (const unsigned char *)args->w_stack;
             const int *ids = (const int *)args->ids;
             const unsigned char *gate = (const unsigned char *)args->glu_gate;
-            const bool half_warp = (gate == NULL && nwin <= 16);
-            const int rows_per_cta = half_warp ? (kWarps * 2) : kWarps;
-            const int groups = (rows + rows_per_cta - 1) / rows_per_cta;
-            const int want = (sm_count() * kCtasPerSm + n_used - 1) / n_used;
-            const dim3 grid(groups < want ? groups : want, n_used);
-            auto launch = [&](auto act) {
-                using Act = decltype(act);
-                if (gate != NULL) {
-                    matvec_expert<T, Act, true, false><<<grid, kThreads, smem, (cudaStream_t)stream>>>(
-                        w, ids, args->y, gate, rows, n_expert, per_slot, args->y_slot_stride,
-                        act, tab);
-                } else if (half_warp) {
-                    matvec_expert<T, Act, false, true><<<grid, kThreads, smem, (cudaStream_t)stream>>>(
-                        w, ids, args->y, gate, rows, n_expert, per_slot, args->y_slot_stride,
-                        act, tab);
-                } else {
-                    matvec_expert<T, Act, false, false><<<grid, kThreads, smem, (cudaStream_t)stream>>>(
-                        w, ids, args->y, gate, rows, n_expert, per_slot, args->y_slot_stride,
-                        act, tab);
-                }
-            };
             if (use_smem) {
-                launch(F32Act<true>::of(args->x, k));
+                launch_expert_dispatch<T>(w, ids, args->y, gate, rows, n_expert, n_used, per_slot,
+                                          args->y_slot_stride, smem, F32Act<true>::of(args->x, k),
+                                          tab, stream);
             } else {
-                launch(F32Act<false>::of(args->x, k));
+                launch_expert_dispatch<T>(w, ids, args->y, gate, rows, n_expert, n_used, per_slot,
+                                          args->y_slot_stride, smem, F32Act<false>::of(args->x, k),
+                                          tab, stream);
             }
             return finish_launch(out_stage, sizeof(tab));
         });
