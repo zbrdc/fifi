@@ -18,9 +18,11 @@ use crate::kernels::cuda::{
     },
 };
 
-/// Maximum sequences stepped together in one batched decode window (matches the 16-column
-/// in-house matvec width and the 16-row KV8 decode attention tile).
-pub(crate) const WINDOW_MAX_ROWS: usize = 16;
+/// Maximum sequences stepped together in one exact batched decode window. This is the shared
+/// [`crate::family::step::rows::EXACT_BATCH_ROWS`] contract, not a performance heuristic:
+/// every caller is chunked into windows at or below the proven row-invariant kernel width.
+/// Raising it requires first extending the backend conformance tests to the new width.
+pub(crate) const WINDOW_MAX_ROWS: usize = crate::family::step::rows::EXACT_BATCH_ROWS;
 
 /// Environment switch for Qwen3.6 batched multi-sequence decode windows (enabled by default;
 /// set `Q36_BATCHED_WINDOW=0` / `false` / `off` / `no` to fall back to time-sliced decode).
@@ -60,7 +62,7 @@ pub(crate) fn window_chunk_ranges(total: usize) -> Vec<(usize, usize)> {
     out
 }
 
-/// Capacity rung for [`WindowScratch`]: 4, 8 or 16 rows so modest concurrency pays only for what
+/// Capacity rung for [`WindowScratch`]: 4 or 8 rows so modest concurrency pays only for what
 /// it uses and never reallocates while staying inside a rung.
 pub(crate) fn window_capacity(rows: usize) -> usize {
     rows.clamp(2, WINDOW_MAX_ROWS)
@@ -230,11 +232,18 @@ mod tests {
         assert_eq!(window_chunk_ranges(1), vec![(0, 1)]);
         assert_eq!(window_chunk_ranges(2), vec![(0, 2)]);
         assert_eq!(window_chunk_ranges(8), vec![(0, 8)]);
-        assert_eq!(window_chunk_ranges(16), vec![(0, 16)]);
-        assert_eq!(window_chunk_ranges(17), vec![(0, 15), (15, 2)]);
-        assert_eq!(window_chunk_ranges(18), vec![(0, 16), (16, 2)]);
-        assert_eq!(window_chunk_ranges(32), vec![(0, 16), (16, 16)]);
-        assert_eq!(window_chunk_ranges(33), vec![(0, 16), (16, 15), (31, 2)]);
+        assert_eq!(window_chunk_ranges(9), vec![(0, 7), (7, 2)]);
+        assert_eq!(window_chunk_ranges(16), vec![(0, 8), (8, 8)]);
+        assert_eq!(window_chunk_ranges(17), vec![(0, 8), (8, 7), (15, 2)]);
+        assert_eq!(window_chunk_ranges(18), vec![(0, 8), (8, 8), (16, 2)]);
+        assert_eq!(
+            window_chunk_ranges(32),
+            vec![(0, 8), (8, 8), (16, 8), (24, 8)]
+        );
+        assert_eq!(
+            window_chunk_ranges(33),
+            vec![(0, 8), (8, 8), (16, 8), (24, 7), (31, 2)]
+        );
         for total in 2..=64 {
             let chunks = window_chunk_ranges(total);
             let sum: usize = chunks.iter().map(|&(_, len)| len).sum();
@@ -248,14 +257,27 @@ mod tests {
     }
 
     #[test]
+    fn window_contract_is_the_shared_exact_eight_row_bound() {
+        assert_eq!(WINDOW_MAX_ROWS, crate::family::step::rows::EXACT_BATCH_ROWS);
+        assert_eq!(WINDOW_MAX_ROWS, 8);
+        for total in 1..=64 {
+            let chunks = window_chunk_ranges(total);
+            assert!(
+                chunks.iter().all(|&(_, len)| len <= WINDOW_MAX_ROWS),
+                "total {total} crossed the exact window bound: {chunks:?}"
+            );
+        }
+    }
+
+    #[test]
     fn window_capacity_uses_power_of_two_rungs_up_to_max() {
         assert_eq!(window_capacity(2), 4);
         assert_eq!(window_capacity(4), 4);
         assert_eq!(window_capacity(5), 8);
         assert_eq!(window_capacity(8), 8);
-        assert_eq!(window_capacity(9), 16);
-        assert_eq!(window_capacity(16), 16);
-        assert_eq!(window_capacity(32), 16);
+        assert_eq!(window_capacity(9), 8);
+        assert_eq!(window_capacity(16), 8);
+        assert_eq!(window_capacity(32), 8);
     }
 
     #[test]

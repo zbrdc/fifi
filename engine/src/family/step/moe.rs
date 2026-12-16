@@ -20,7 +20,7 @@ use super::ffn;
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
-use super::rows::{DefaultBuffer, DefaultDevice, Device, Out, Rows, StepIo, q8};
+use super::rows::{DefaultBuffer, DefaultDevice, Device, EXACT_BATCH_ROWS, Out, Rows, StepIo, q8};
 #[cfg(any(
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
@@ -44,7 +44,9 @@ use crate::weights::{GgufType, MoeQuantClass};
 use crate::{EngError, env_switch};
 
 /// Rows from which the experts run grouped by default on backends that support grouped execution.
-pub(super) const GROUPED_FROM: usize = 9;
+/// Starts one row above the proven exact-batch contract; raising it or grouping inside the exact
+/// width requires a row-invariance conformance test for the grouped kernels.
+pub(super) const GROUPED_FROM: usize = EXACT_BATCH_ROWS + 1;
 
 /// Minimum row count override (`>= 1`) for grouped MoE execution.
 pub(crate) const ENV_MOE_GROUPED_FROM: &str = "FIFI_MOE_GROUPED_FROM";
@@ -424,6 +426,7 @@ fn can_use_fused_swiglu(
         && !q.exact
         && q.fused_swiglu_join
         && fused_cap_gu
+        && q.m <= EXACT_BATCH_ROWS
         && q.m.saturating_mul(q.used) <= 64
         && q.inner >= 32
         && q.inner.is_multiple_of(32)
@@ -656,9 +659,16 @@ impl GroupedPolicy {
     /// Evaluates grouped-vs-loop dispatch for `(gate, up)` and `down` stacks.
     pub(crate) fn decide(&self, q: &MoeDispatchQuery) -> MoeDispatchDecision {
         let has_work = q.m > 0 && q.used > 0 && q.hidden > 0 && q.inner > 0 && q.n_experts > 0;
+        // Exact batches stay on the loop path. Only explicit diagnostic overrides may select
+        // grouped kernels inside the exact row width; adaptive/default policy must not.
+        let explicit_diagnostic_override = matches!(*self, Self::AlwaysGrouped)
+            || matches!(*self, Self::Fixed { grouped_from } if grouped_from <= EXACT_BATCH_ROWS);
         let grouped_shape_ok = has_work && !q.exact && q.n_experts >= q.used;
-        let gu_ok = grouped_shape_ok && q.gate.grouped_supported && q.up.grouped_supported;
-        let dn_ok = grouped_shape_ok && q.down.grouped_supported;
+        // Support is a property of the weights and dispatch shape; the exact-row bound is an
+        // execution-placement gate applied to the chosen regime, not a "weights unsupported" outcome.
+        let gu_supported = grouped_shape_ok && q.gate.grouped_supported && q.up.grouped_supported;
+        let dn_supported = grouped_shape_ok && q.down.grouped_supported;
+        let exact_allows_group = explicit_diagnostic_override || q.m > EXACT_BATCH_ROWS;
         let u = expected_unique_experts(q.m, q.used, q.n_experts, q.spread);
         let slots_per_exp = if u > 0.0 {
             ((q.m as f64) * (q.used as f64)) / u
@@ -674,8 +684,15 @@ impl GroupedPolicy {
         } else {
             0.0
         };
-        let cost_grouped = if gu_ok || dn_ok {
-            score_dispatch_regime(q, &default_params, gu_ok, dn_ok, u, fused_cap_gu)
+        let cost_grouped = if gu_supported || dn_supported {
+            score_dispatch_regime(
+                q,
+                &default_params,
+                gu_supported,
+                dn_supported,
+                u,
+                fused_cap_gu,
+            )
         } else {
             f64::INFINITY
         };
@@ -707,7 +724,7 @@ impl GroupedPolicy {
         if !has_work {
             return make(false, false, MoeDispatchReason::ZeroWork, 0.0, 0.0);
         }
-        if !gu_ok && !dn_ok {
+        if !gu_supported && !dn_supported {
             return make(
                 false,
                 false,
@@ -726,8 +743,8 @@ impl GroupedPolicy {
                 cost_grouped,
             ),
             Self::AlwaysGrouped => make(
-                gu_ok,
-                dn_ok,
+                gu_supported,
+                dn_supported,
                 MoeDispatchReason::ForcedGrouped,
                 cost_loop,
                 cost_grouped,
@@ -735,8 +752,8 @@ impl GroupedPolicy {
             Self::Fixed { grouped_from } => {
                 let over = q.m >= grouped_from;
                 make(
-                    over && gu_ok,
-                    over && dn_ok,
+                    over && gu_supported,
+                    over && dn_supported,
                     MoeDispatchReason::FixedThreshold,
                     cost_loop,
                     cost_grouped,
@@ -744,12 +761,17 @@ impl GroupedPolicy {
             }
             Self::Adaptive { min_rows, params } => {
                 let cl = score_dispatch_regime(q, &params, false, false, u, fused_cap_gu);
-                let cg_full = score_dispatch_regime(q, &params, gu_ok, dn_ok, u, fused_cap_gu);
+                let cg_full =
+                    score_dispatch_regime(q, &params, gu_supported, dn_supported, u, fused_cap_gu);
                 if q.m < min_rows {
                     return make(false, false, MoeDispatchReason::BelowMinRows, cl, cg_full);
                 }
                 let mut best = (false, false, cl);
-                for (cand_gu, cand_dn) in [(gu_ok, dn_ok), (gu_ok, false), (false, dn_ok)] {
+                for (cand_gu, cand_dn) in [
+                    (gu_supported, dn_supported),
+                    (gu_supported, false),
+                    (false, dn_supported),
+                ] {
                     if !cand_gu && !cand_dn {
                         continue;
                     }
@@ -760,7 +782,13 @@ impl GroupedPolicy {
                     }
                 }
                 let cg = if best.0 || best.1 { best.2 } else { cg_full };
-                make(best.0, best.1, MoeDispatchReason::AdaptiveCostModel, cl, cg)
+                make(
+                    best.0 && exact_allows_group,
+                    best.1 && exact_allows_group,
+                    MoeDispatchReason::AdaptiveCostModel,
+                    cl,
+                    cg,
+                )
             }
         }
     }
@@ -1252,7 +1280,11 @@ pub(super) fn forward_on_with_policy<D: Device>(
             && !exec_io.exact
             && matches!(join, ffn::Join::Swiglu)
             && (expert_f32
-                || (!down_grouped && n * used <= 64 && inner >= 32 && inner.is_multiple_of(32)))
+                || (n <= EXACT_BATCH_ROWS
+                    && !down_grouped
+                    && n * used <= 64
+                    && inner >= 32
+                    && inner.is_multiple_of(32)))
             && D::moe_fused_swiglu_serves(exec_io, gate, up);
         if fused_swiglu {
             let act_row = used * inner * 4;
@@ -1782,6 +1814,7 @@ fn run_stacks_down_cuda_with_decision_mode(
         && !gate_up
         && !io.exact
         && matches!(join, ffn::Join::Swiglu)
+        && n <= EXACT_BATCH_ROWS
         && !down_grouped
         && n * used <= 64
         && inner >= 32
@@ -2401,6 +2434,20 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_policy_never_groups_within_the_exact_row_contract() {
+        let adaptive = default_adaptive();
+        for ty in [GgufType::Q4K, GgufType::Q50] {
+            for m in 1..=EXACT_BATCH_ROWS {
+                let d = adaptive.decide(&qwen36_query(m, ty));
+                assert!(
+                    !d.gate_up && !d.down,
+                    "{ty:?} m={m} must stay on the loop path within exact rows: {d:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn adaptive_policy_sweeps_m_2_to_32_for_resident_uniform_qwen36() {
         let adaptive = default_adaptive();
         // Light & standard InHouse block quants (Q4_K, Q5_0) gain from fused SwiGLU through m = 8
@@ -2434,20 +2481,20 @@ mod tests {
                 }
             }
         }
-        // Heavier InHouse weights (Q6_K, Q8_0) carry ~1.5-1.9x more bytes per expert, so
-        // deduplicating repeated active experts pays off earlier at m = 8 (staying loop for m <= 4).
+        // Heavier InHouse weights (Q6_K, Q8_0) carry ~1.5-1.9x more bytes per expert, so the
+        // cost model wants grouped earlier, but the exact-row contract keeps m <= 8 on loop.
         for ty in [GgufType::Q6K, GgufType::Q80] {
-            for m in [2usize, 4] {
+            for m in [2usize, 4, 8] {
                 assert!(!adaptive.decide(&qwen36_query(m, ty)).all_grouped());
             }
-            for m in [8usize, 9, 16, 32] {
+            for m in [9usize, 16, 32] {
                 assert!(adaptive.decide(&qwen36_query(m, ty)).all_grouped());
             }
         }
-        // `E = 128` has higher birthday collision rate than `E = 256`, bringing m = 8 grouped.
+        // `E = 128` brings the cost model to grouped at m = 8; the exact-row guard still loops.
         let mut q128 = qwen36_query(8, GgufType::Q4K);
         q128.n_experts = 128;
-        assert!(adaptive.decide(&q128).all_grouped());
+        assert!(!adaptive.decide(&q128).all_grouped());
     }
 
     #[test]
@@ -2462,33 +2509,43 @@ mod tests {
             64
         );
 
-        // Window formats (CodebookWindow IQ3_XXS, DequantOnly Q3_K/Q4_0, StandardWindow Q5_K) now
-        // inherit fused SwiGLU in loop mode: lighter formats stay loop with fused SwiGLU at
-        // m = 4 (`IQ3_XXS`: 158.32 < 168.44 us) and switch by m = 8 (312.97 > 270.50 us);
-        // heavier `StandardWindow` Q5_K (`0.6875` B/elem) stays loop with fused SwiGLU at m = 2
-        // (`115.77 < 138.22 us`) and crosses to grouped by m = 4 (`228.05 > 218.49 us`).
+        // Window formats inherit fused SwiGLU in loop mode after main's guard lift; the exact
+        // row contract keeps every m <= 8 window on the loop path regardless of cost model.
         let d_q5k_2 = adaptive.decide(&qwen36_query(2, GgufType::Q5K));
         assert!(!d_q5k_2.all_grouped(), "Q5K m=2 should stay loop");
         assert!(
             d_q5k_2.uses_fused_swiglu_in_loop,
             "Q5K m=2 should use fused SwiGLU"
         );
+        let d_q5k_4 = adaptive.decide(&qwen36_query(4, GgufType::Q5K));
         assert!(
-            adaptive
-                .decide(&qwen36_query(4, GgufType::Q5K))
-                .all_grouped(),
-            "Q5K m=4 should flip grouped"
+            !d_q5k_4.all_grouped(),
+            "Q5K m=4 should stay loop under the exact row bound"
         );
-        for ty in [GgufType::Iq3Xxs, GgufType::Q3K, GgufType::Q40] {
-            let d4 = adaptive.decide(&qwen36_query(4, ty));
-            assert!(!d4.all_grouped(), "{ty:?} m=4 should stay loop");
+        assert!(
+            d_q5k_4.uses_fused_swiglu_in_loop,
+            "Q5K m=4 should use fused SwiGLU"
+        );
+        for ty in [
+            GgufType::Iq3Xxs,
+            GgufType::Q3K,
+            GgufType::Q40,
+            GgufType::Q5K,
+        ] {
+            for m in [4usize, 8] {
+                let d = adaptive.decide(&qwen36_query(m, ty));
+                assert!(
+                    !d.all_grouped(),
+                    "{ty:?} m={m} should stay loop under the exact row bound"
+                );
+                assert!(
+                    d.uses_fused_swiglu_in_loop,
+                    "{ty:?} m={m} should use fused SwiGLU"
+                );
+            }
             assert!(
-                d4.uses_fused_swiglu_in_loop,
-                "{ty:?} m=4 should use fused SwiGLU"
-            );
-            assert!(
-                adaptive.decide(&qwen36_query(8, ty)).all_grouped(),
-                "{ty:?} m=8 should flip grouped"
+                adaptive.decide(&qwen36_query(9, ty)).all_grouped(),
+                "{ty:?} m=9 should flip grouped"
             );
         }
 
@@ -2504,15 +2561,19 @@ mod tests {
                 .all_grouped()
         );
 
-        // Nvfp4 lacks fused SwiGLU and switches by m = 8; Mxfp4 is loop-only.
-        assert!(
-            !adaptive
-                .decide(&qwen36_query(4, GgufType::Nvfp4))
-                .all_grouped()
-        );
+        // Nvfp4 lacks fused SwiGLU; the cost model wants grouped by m = 8, but the exact-row
+        // contract keeps all m <= 8 on loop and transitions at m = 9. Mxfp4 is loop-only.
+        for m in [4usize, 8] {
+            let d = adaptive.decide(&qwen36_query(m, GgufType::Nvfp4));
+            assert!(!d.all_grouped(), "Nvfp4 m={m} should stay loop");
+            assert!(
+                !d.uses_fused_swiglu_in_loop,
+                "Nvfp4 m={m} lacks fused SwiGLU"
+            );
+        }
         assert!(
             adaptive
-                .decide(&qwen36_query(8, GgufType::Nvfp4))
+                .decide(&qwen36_query(9, GgufType::Nvfp4))
                 .all_grouped()
         );
         assert!(
@@ -2543,8 +2604,8 @@ mod tests {
             concentration: 0.95,
         };
         let d_skew = adaptive.decide(&q_skew);
-        assert!(d_skew.all_grouped());
-        assert!((d_skew.chosen_cost_us() - d_skew.cost_grouped_us).abs() < 1e-9);
+        assert!(!d_skew.all_grouped());
+        assert!((d_skew.chosen_cost_us() - d_skew.cost_loop_us).abs() < 1e-9);
         assert!(d_skew.cost_grouped_us < d_uni.cost_grouped_us);
         assert!(d_skew.gate_up_pad_efficiency > d_uni.gate_up_pad_efficiency);
 
@@ -2552,7 +2613,7 @@ mod tests {
         let mut q_obs_reuse = q_uni;
         q_obs_reuse.spread = RoutingSpread::Observed { unique_experts: 8 };
         let d_obs_reuse = adaptive.decide(&q_obs_reuse);
-        assert!(d_obs_reuse.all_grouped());
+        assert!(!d_obs_reuse.all_grouped());
 
         // Observed maximal scatter (32 unique experts across 32 slots) keeps m = 4 in loop.
         let mut q_obs_scatter = q_uni;
@@ -2591,7 +2652,7 @@ mod tests {
             max_staged_per_batch: 8,
         };
         let d_reuse = adaptive.decide(&q_reuse_cold);
-        assert!(d_reuse.all_grouped());
+        assert!(!d_reuse.all_grouped());
 
         // Higher cold hit count increases loop scatter/copy cost while grouped handles it in 1 batch.
         let mut q_fewer_hits = q_reuse_cold;
@@ -2634,7 +2695,7 @@ mod tests {
             },
         };
         assert!(
-            high_launch
+            !high_launch
                 .decide(&qwen36_query(8, GgufType::Q4K))
                 .all_grouped()
         );
@@ -3967,5 +4028,17 @@ mod cuda_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod exact_batch_contract_tests {
+    use super::*;
+
+    #[test]
+    fn grouped_and_fused_moe_boundaries_stay_above_the_exact_row_contract() {
+        assert_eq!(GROUPED_FROM, EXACT_BATCH_ROWS + 1);
+        assert!(GROUPED_FROM > 8);
+        assert_eq!(EXACT_BATCH_ROWS, 8);
     }
 }

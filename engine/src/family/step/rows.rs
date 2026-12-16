@@ -861,6 +861,13 @@ impl<'a, D: Device> Map<'a, D> {
     }
 }
 
+/// Shared exact-batch row contract. Up to this many rows the shared decode paths use
+/// row-invariant arithmetic proven bit-exact against one-row serial execution (the
+/// multi-column decode matvec covers 1..=8 columns and the fused SwiGLU q8 kernel covers
+/// 1..=8 slots). Every row-dependent decode threshold stays at or below this width until a
+/// backend conformance test extends the contract. Shared decode windows chunk larger totals
+/// into sub-windows of at most this many rows, so no shared-window caller can bypass it.
+pub(crate) const EXACT_BATCH_ROWS: usize = 8;
 /// The most rows of a chunk whose every projection goes through the matvec: up to four
 /// activation columns it reads the weights once and gives every column the bits of a
 /// one-column launch. On an RTX 3090 its weight sweep took 1.06 times one column at two columns
@@ -870,11 +877,11 @@ impl<'a, D: Device> Map<'a, D> {
 pub(crate) const FEW_ROWS: usize = 4;
 /// The most rows a speculative verify window carries: few enough that a mixer serving few
 /// rows by the one-row rule serves every row of the window that way.
-pub(crate) const VERIFY_WINDOW_ROWS: usize = 8;
+pub(crate) const VERIFY_WINDOW_ROWS: usize = EXACT_BATCH_ROWS;
 /// The most rows the matvec takes for rows that land back to back. From 5 to 8 rows the rows
 /// that land apart take the batched product: the matvec for those too measured slower.
 #[cfg(feature = "native-cuda")]
-pub(crate) const MATVEC_ROWS: usize = 8;
+pub(crate) const MATVEC_ROWS: usize = EXACT_BATCH_ROWS;
 
 /// Width from which a row's norm takes the wide block, and the most rows of a chunk that do: a
 /// few rows then norm with the bits of a one-row step, and faster than in the narrow block.
@@ -5992,5 +5999,19 @@ mod swiglu_fusion_tests {
             "ffn::gated(GeluTanh) must execute unfused gate/up projection"
         );
         crate::kernels::cuda::record_device_test_passed(TEST);
+    }
+}
+
+#[cfg(test)]
+mod exact_batch_contract_tests {
+    use super::*;
+
+    #[test]
+    fn shared_row_dispatch_never_exceeds_the_proven_exact_batch() {
+        assert_eq!(EXACT_BATCH_ROWS, 8);
+        assert_eq!(VERIFY_WINDOW_ROWS, EXACT_BATCH_ROWS);
+        #[cfg(feature = "native-cuda")]
+        assert_eq!(MATVEC_ROWS, EXACT_BATCH_ROWS);
+        assert!(FEW_ROWS <= EXACT_BATCH_ROWS);
     }
 }

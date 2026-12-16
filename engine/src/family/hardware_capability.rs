@@ -230,6 +230,13 @@ fn capabilities_of_this_build() -> Vec<Capability> {
             "no device is probed at engine start; the link comes with the device and the \
              calibration pass measures its transfer",
         ),
+        Capability::new(
+            "step:batched_window_max_rows_8",
+            CapabilityState::Unmeasured,
+            "the shared decode window chunks totals above 8 rows into <=8-row windows; \
+             each backend's row identity at <=8 rows must be covered by conformance tests, \
+             and wider batches require a qualified contract and explicit policy decision",
+        ),
     ]
 }
 
@@ -1211,7 +1218,7 @@ mod tests {
         let record = CapabilityRecord::observe();
         assert_eq!(record.statics.cpu_arch, std::env::consts::ARCH);
         assert!(record.observations.cpu_threads.value.is_some());
-        assert_eq!(record.statics.capabilities.len(), 2);
+        assert_eq!(record.statics.capabilities.len(), 3);
         assert_eq!(record.statics.capabilities[0].name, "cuda:ampere_int8_gemm");
         let expected = if cfg!(feature = "native-cuda") {
             CapabilityState::Unknown
@@ -1222,6 +1229,14 @@ mod tests {
         assert_eq!(
             record.statics.capabilities[1].state,
             CapabilityState::Unknown
+        );
+        assert_eq!(
+            record.statics.capabilities[2].name,
+            "step:batched_window_max_rows_8"
+        );
+        assert_eq!(
+            record.statics.capabilities[2].state,
+            CapabilityState::Unmeasured
         );
         #[cfg(target_os = "linux")]
         assert!(record.observations.host_memory_total.value.is_some());
