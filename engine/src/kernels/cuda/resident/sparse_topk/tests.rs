@@ -1,4 +1,4 @@
-//! Wrapper tests of sparse_topk. Device runs go through gpu_run.sh only.
+//! Wrapper tests of `sparse_topk` and `sparse_block_mass`. Device runs go through gpu_run.sh only.
 
 use super::*;
 use crate::kernels::cuda::CudaContext;
@@ -396,4 +396,269 @@ fn wrapper_rejects_bad_calls_before_any_launch() {
             other => panic!("{label}: expected a BadRequest, got {other:?}"),
         }
     }
+}
+
+fn host_block_mass(scores: &[f32], shape: SparseBlockMassShape, kv_len: usize) -> Vec<f32> {
+    let blocks = shape.block_count();
+    let cand_hi_limit = kv_len - shape.recent;
+    let mut expected = vec![0.0f32; shape.n_kv_head * blocks];
+    for head in 0..shape.n_kv_head {
+        let plane = &scores[head * shape.cells..(head + 1) * shape.cells];
+        for b in 0..blocks {
+            let b_start = b * shape.block_tokens;
+            let b_end = b_start + shape.block_tokens;
+            let lo = b_start.max(shape.sink);
+            let hi = b_end.min(cand_hi_limit);
+            let mut sum = 0.0f64;
+            if lo < hi {
+                for &v in &plane[lo..hi] {
+                    if v.is_finite() && v > 0.0 {
+                        sum += v as f64;
+                    }
+                }
+            }
+            expected[head * blocks + b] = sum as f32;
+        }
+    }
+    expected
+}
+
+#[test]
+fn block_mass_matches_host_reference_and_ignores_non_positive_or_non_finite() {
+    if !testkit::device_present("sparse_block_mass parity") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let mut rng = Rng::new(0x6d61_7373_5f74_6573);
+    for &(n_kv_head, cells, block_tokens, sink, recent, kv_len) in &[
+        (2usize, 1024usize, 128usize, 16usize, 64usize, 1000usize),
+        (3usize, 1024usize, 77usize, 9usize, 33usize, 600usize),
+        // Non-divisible cells at full length and recent=0 exercises b_end clamping at cells - 1.
+        (2usize, 1001usize, 128usize, 0usize, 0usize, 1001usize),
+        // Exercises grid_x saturation (512 blocks > 256 gridDim.x) and multi-iteration reuse of warp_sums.
+        (2usize, 1024usize, 2usize, 16usize, 64usize, 900usize),
+    ] {
+        let shape = SparseBlockMassShape {
+            n_kv_head,
+            cells,
+            block_tokens,
+            sink,
+            recent,
+        };
+        let mut host_scores = vec![0.0f32; n_kv_head * cells];
+        for head in 0..n_kv_head {
+            for t in 0..cells {
+                let idx = head * cells + t;
+                host_scores[idx] = if t < sink || t >= kv_len - recent {
+                    // Large sentinel in sink/recent/trailing cells: must be excluded.
+                    100.0 + (head as f32)
+                } else {
+                    match t % 19 {
+                        0 => 0.0f32,
+                        1 => -0.0f32,
+                        2 => -2.5f32,
+                        3 => f32::NAN,
+                        4 => f32::INFINITY,
+                        5 => f32::NEG_INFINITY,
+                        _ => (rng.unit() * 0.5) as f32 * ((head + 1) as f32),
+                    }
+                };
+            }
+        }
+        let expected = host_block_mass(&host_scores, shape, kv_len);
+        let scores = testkit::upload_f32(&ctx, &host_scores);
+        let block_sum_bytes = shape.block_sum_bytes();
+        let block_sums = testkit::upload_filled(&ctx, 0xff, block_sum_bytes);
+        let pos = ctx
+            .upload(&((kv_len - 1) as u32).to_ne_bytes())
+            .expect("pos");
+        let status = ctx.upload(&0u32.to_ne_bytes()).expect("status");
+        ctx.sparse_block_mass(
+            &stream,
+            shape,
+            SparseBlockMassData {
+                scores: scores.range(0, shape.score_bytes()).unwrap(),
+                block_sums: block_sums.range(0, block_sum_bytes).unwrap(),
+            },
+            pos.range(0, 4).unwrap(),
+            status.range(0, 4).unwrap(),
+        )
+        .expect("launch sparse_block_mass");
+        stream.synchronize().expect("drain");
+        assert_eq!(testkit::read_bytes(&ctx, &status, 4), 0u32.to_ne_bytes());
+        let raw = testkit::read_bytes(&ctx, &block_sums, block_sum_bytes);
+        let (chunks, tail) = raw.as_chunks::<4>();
+        assert!(tail.is_empty());
+        let got: Vec<f32> = chunks.iter().map(|&c| f32::from_ne_bytes(c)).collect();
+        assert_eq!(got.len(), expected.len());
+        for (idx, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (g - e).abs() <= 1e-6 * e.abs().max(1.0),
+                "bt={block_tokens} idx={idx}: got={g} expected={e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn block_mass_refused_launches_write_nothing_and_raise_mask_4() {
+    if !testkit::device_present("sparse_block_mass refusals") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let shape = SparseBlockMassShape {
+        n_kv_head: 2,
+        cells: 512,
+        block_tokens: 128,
+        sink: 16,
+        recent: 64,
+    };
+    let score_bytes = shape.score_bytes();
+    let block_sum_bytes = shape.block_sum_bytes();
+    for (label, pos_value, init_status) in [
+        ("pos above cells", shape.cells as u32, 0u32),
+        (
+            "candidate-free length",
+            (shape.sink + shape.recent - 1) as u32,
+            0u32,
+        ),
+        ("pos INT_MAX", i32::MAX as u32, 1u32),
+        ("pos negative", (-1i32) as u32, 2u32),
+    ] {
+        let scores = testkit::upload_filled(&ctx, 0x00, score_bytes);
+        let block_sums = testkit::upload_filled(&ctx, 0xff, block_sum_bytes);
+        let pos = ctx.upload(&pos_value.to_ne_bytes()).expect("pos");
+        let status = ctx.upload(&init_status.to_ne_bytes()).expect("status");
+        ctx.sparse_block_mass(
+            &stream,
+            shape,
+            SparseBlockMassData {
+                scores: scores.range(0, score_bytes).unwrap(),
+                block_sums: block_sums.range(0, block_sum_bytes).unwrap(),
+            },
+            pos.range(0, 4).unwrap(),
+            status.range(0, 4).unwrap(),
+        )
+        .expect("queued; device refuses it");
+        stream.synchronize().expect("drain");
+        assert_eq!(
+            testkit::read_bytes(&ctx, &block_sums, block_sum_bytes),
+            vec![0xffu8; block_sum_bytes],
+            "{label}: refused launch must not overwrite block_sums"
+        );
+        assert_eq!(
+            testkit::read_bytes(&ctx, &status, 4),
+            (init_status | 4u32).to_ne_bytes(),
+            "{label}: mask 4"
+        );
+    }
+}
+
+#[test]
+fn block_mass_wrapper_rejects_bad_calls_before_any_launch() {
+    if !testkit::device_present("sparse_block_mass rejections") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let base = SparseBlockMassShape {
+        n_kv_head: 2,
+        cells: 512,
+        block_tokens: 128,
+        sink: 16,
+        recent: 64,
+    };
+    let score_bytes = base.score_bytes();
+    let block_sum_bytes = base.block_sum_bytes();
+    let scores = testkit::upload_filled(&ctx, 0x00, score_bytes);
+    let block_sums = testkit::upload_filled(&ctx, 0xff, block_sum_bytes);
+    let pos = ctx.upload(&100u32.to_ne_bytes()).expect("pos");
+    let status = ctx.upload(&0u32.to_ne_bytes()).expect("status");
+    let mut zero_bt = base;
+    zero_bt.block_tokens = 0;
+    let mut over_bt = base;
+    over_bt.block_tokens = base.cells + 1;
+    let mut no_gap = base;
+    no_gap.sink = base.cells - base.recent;
+    let cases: Vec<(&str, Result<(), EngError>)> = vec![
+        (
+            "block_tokens 0",
+            ctx.sparse_block_mass(
+                &stream,
+                zero_bt,
+                SparseBlockMassData {
+                    scores: scores.range(0, score_bytes).unwrap(),
+                    block_sums: block_sums.range(0, block_sum_bytes).unwrap(),
+                },
+                pos.range(0, 4).unwrap(),
+                status.range(0, 4).unwrap(),
+            ),
+        ),
+        (
+            "block_tokens above cells",
+            ctx.sparse_block_mass(
+                &stream,
+                over_bt,
+                SparseBlockMassData {
+                    scores: scores.range(0, score_bytes).unwrap(),
+                    block_sums: block_sums.range(0, block_sum_bytes).unwrap(),
+                },
+                pos.range(0, 4).unwrap(),
+                status.range(0, 4).unwrap(),
+            ),
+        ),
+        (
+            "no candidate gap",
+            ctx.sparse_block_mass(
+                &stream,
+                no_gap,
+                SparseBlockMassData {
+                    scores: scores.range(0, score_bytes).unwrap(),
+                    block_sums: block_sums.range(0, block_sum_bytes).unwrap(),
+                },
+                pos.range(0, 4).unwrap(),
+                status.range(0, 4).unwrap(),
+            ),
+        ),
+        (
+            "short block_sums",
+            ctx.sparse_block_mass(
+                &stream,
+                base,
+                SparseBlockMassData {
+                    scores: scores.range(0, score_bytes).unwrap(),
+                    block_sums: block_sums.range(0, 4).unwrap(),
+                },
+                pos.range(0, 4).unwrap(),
+                status.range(0, 4).unwrap(),
+            ),
+        ),
+        (
+            "overlap",
+            ctx.sparse_block_mass(
+                &stream,
+                base,
+                SparseBlockMassData {
+                    scores: scores.range(0, score_bytes).unwrap(),
+                    block_sums: scores.range(0, block_sum_bytes).unwrap(),
+                },
+                pos.range(0, 4).unwrap(),
+                status.range(0, 4).unwrap(),
+            ),
+        ),
+    ];
+    for (label, result) in cases {
+        match result {
+            Err(EngError::BadRequest(message)) => {
+                assert!(!message.is_empty(), "{label}: expected a refusal text")
+            }
+            other => panic!("{label}: expected a BadRequest, got {other:?}"),
+        }
+    }
+    assert!(
+        ctx.ensure_usable().is_ok(),
+        "rejected calls must not latch the CUDA backend"
+    );
 }

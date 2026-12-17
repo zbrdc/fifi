@@ -63,6 +63,31 @@ _Static_assert(_Alignof(inference_cuda_sparse_topk_args) == 8 && sizeof(inferenc
 int inference_cuda_sparse_topk_launch(const inference_cuda_sparse_topk_args *args,
                                       void *stream, int *out_stage);
 
+typedef struct inference_cuda_sparse_block_mass_args {
+    const void *scores; /* f32 [n_kv_head][cells], candidate range only is read */
+    void *block_sums;   /* f32 [n_kv_head][blocks], positive finite sum per block (0.0f if empty) */
+    const void *pos;    /* one device i32: the position of the token being appended */
+    void *status;       /* one device i32: receives mask 4 on a refused launch */
+    int n_kv_head;      /* 1..64 */
+    int cells;          /* plane cells per head (the KV capacity), 1..2^30 - 1 */
+    int block_tokens;   /* tokens per block, 1..cells */
+    int blocks;         /* ceil(cells / block_tokens) */
+    int sink;           /* leading forced cells, 0..cells-1 */
+    int recent;         /* trailing forced cells, 0..cells-1 */
+} inference_cuda_sparse_block_mass_args;
+
+#ifdef __cplusplus
+static_assert(alignof(inference_cuda_sparse_block_mass_args) == 8 && sizeof(inference_cuda_sparse_block_mass_args) == 56 && offsetof(inference_cuda_sparse_block_mass_args, scores) == 0 && offsetof(inference_cuda_sparse_block_mass_args, block_sums) == 8 && offsetof(inference_cuda_sparse_block_mass_args, pos) == 16 && offsetof(inference_cuda_sparse_block_mass_args, status) == 24 && offsetof(inference_cuda_sparse_block_mass_args, n_kv_head) == 32,
+              "inference_cuda_sparse_block_mass_args layout");
+#else
+_Static_assert(_Alignof(inference_cuda_sparse_block_mass_args) == 8 && sizeof(inference_cuda_sparse_block_mass_args) == 56 && offsetof(inference_cuda_sparse_block_mass_args, scores) == 0 && offsetof(inference_cuda_sparse_block_mass_args, block_sums) == 8 && offsetof(inference_cuda_sparse_block_mass_args, pos) == 16 && offsetof(inference_cuda_sparse_block_mass_args, status) == 24 && offsetof(inference_cuda_sparse_block_mass_args, n_kv_head) == 32,
+               "inference_cuda_sparse_block_mass_args layout");
+#endif
+
+/* One launch (grid (min(blocks, 256), n_kv_head), 128 threads). */
+int inference_cuda_sparse_block_mass_launch(
+    const inference_cuda_sparse_block_mass_args *args, void *stream, int *out_stage);
+
 #ifdef __cplusplus
 }
 #endif

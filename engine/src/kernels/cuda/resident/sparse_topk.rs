@@ -27,7 +27,8 @@ use crate::kernels::cuda::context::{
     Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
 };
 use crate::kernels::cuda::native::resident::sparse_topk::{
-    SparseTopkDataRaw, SparseTopkInts, SparseTopkWordsRaw, sparse_topk_launch,
+    SparseBlockMassDataRaw, SparseBlockMassInts, SparseTopkDataRaw, SparseTopkInts,
+    SparseTopkWordsRaw, sparse_block_mass_launch, sparse_topk_launch,
 };
 
 pub(crate) const MAX_N_KV_HEAD: usize = 64;
@@ -72,46 +73,148 @@ pub(crate) struct SparseTopkData<'b> {
     pub(crate) counts: DeviceRange<'b>,
 }
 
-fn rule(detail: &str) -> EngError {
-    EngError::BadRequest(format!("sparse_topk: {detail}"))
+/// Geometry of one per-block candidate score-mass launch.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "staged for adaptive dormant_exec consumer")
+)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SparseBlockMassShape {
+    pub(crate) n_kv_head: usize,
+    pub(crate) cells: usize,
+    pub(crate) block_tokens: usize,
+    pub(crate) sink: usize,
+    pub(crate) recent: usize,
 }
 
-fn to_int(value: usize) -> Result<c_int, EngError> {
-    c_int::try_from(value).map_err(|_| rule(&format!("an integer is {value}, above i32::MAX")))
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "staged for adaptive dormant_exec consumer")
+)]
+impl SparseBlockMassShape {
+    pub(crate) fn block_count(&self) -> usize {
+        self.cells.div_ceil(self.block_tokens.max(1))
+    }
+
+    pub(crate) fn score_bytes(&self) -> usize {
+        self.n_kv_head.saturating_mul(self.cells).saturating_mul(4)
+    }
+
+    pub(crate) fn block_sum_bytes(&self) -> usize {
+        self.n_kv_head
+            .saturating_mul(self.block_count())
+            .saturating_mul(4)
+    }
+}
+
+/// The two data ranges of one per-block score-mass launch.
+///
+/// - `scores`: f32 `[n_kv_head][cells]`, 4-byte aligned (the `sparse_score` output).
+/// - `block_sums`: f32 `[n_kv_head][block_count()]`, 4-byte aligned.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "staged for adaptive dormant_exec consumer")
+)]
+pub(crate) struct SparseBlockMassData<'b> {
+    pub(crate) scores: DeviceRange<'b>,
+    pub(crate) block_sums: DeviceRange<'b>,
+}
+
+fn rule(tag: &str, detail: &str) -> EngError {
+    EngError::BadRequest(format!("{tag}: {detail}"))
+}
+
+fn to_int(tag: &str, value: usize) -> Result<c_int, EngError> {
+    c_int::try_from(value).map_err(|_| rule(tag, &format!("an integer is {value}, above i32::MAX")))
+}
+
+fn check_window_bounds(
+    tag: &str,
+    n_kv_head: usize,
+    cells: usize,
+    sink: usize,
+    recent: usize,
+) -> Result<(c_int, c_int, c_int, c_int), EngError> {
+    if !(1..=MAX_N_KV_HEAD).contains(&n_kv_head) {
+        return Err(rule(
+            tag,
+            &format!("n_kv_head is {n_kv_head}, not 1 to {MAX_N_KV_HEAD}"),
+        ));
+    }
+    if !(1..=MAX_CELLS).contains(&cells) {
+        return Err(rule(
+            tag,
+            &format!("cells is {cells}, not 1 to {MAX_CELLS}"),
+        ));
+    }
+    if sink.saturating_add(recent) >= cells {
+        return Err(rule(
+            tag,
+            &format!("sink {sink} + recent {recent} leaves no candidate of cells {cells}"),
+        ));
+    }
+    Ok((
+        to_int(tag, n_kv_head)?,
+        to_int(tag, cells)?,
+        to_int(tag, sink)?,
+        to_int(tag, recent)?,
+    ))
 }
 
 fn check_shape(shape: &SparseTopkShape) -> Result<SparseTopkInts, EngError> {
-    if !(1..=MAX_N_KV_HEAD).contains(&shape.n_kv_head) {
-        return Err(rule(&format!(
-            "n_kv_head is {}, not 1 to {MAX_N_KV_HEAD}",
-            shape.n_kv_head
-        )));
-    }
-    if !(1..=MAX_CELLS).contains(&shape.cells) {
-        return Err(rule(&format!(
-            "cells is {}, not 1 to {MAX_CELLS}",
-            shape.cells
-        )));
-    }
+    const TAG: &str = "sparse_topk";
+    let (n_kv_head, cells, sink, recent) =
+        check_window_bounds(TAG, shape.n_kv_head, shape.cells, shape.sink, shape.recent)?;
     if !(1..=MAX_TOP_K).contains(&shape.top_k) {
-        return Err(rule(&format!(
-            "top_k is {}, not 1 to {MAX_TOP_K}",
-            shape.top_k
-        )));
-    }
-    if shape.sink + shape.recent >= shape.cells {
-        return Err(rule(&format!(
-            "sink {} + recent {} leaves no candidate of cells {}",
-            shape.sink, shape.recent, shape.cells
-        )));
+        return Err(rule(
+            TAG,
+            &format!("top_k is {}, not 1 to {MAX_TOP_K}", shape.top_k),
+        ));
     }
     Ok(SparseTopkInts {
-        n_kv_head: to_int(shape.n_kv_head)?,
-        cells: to_int(shape.cells)?,
-        top_k: to_int(shape.top_k)?,
-        sink: to_int(shape.sink)?,
-        recent: to_int(shape.recent)?,
+        n_kv_head,
+        cells,
+        top_k: to_int(TAG, shape.top_k)?,
+        sink,
+        recent,
     })
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "staged for adaptive dormant_exec consumer")
+)]
+fn check_block_mass_shape(shape: &SparseBlockMassShape) -> Result<SparseBlockMassInts, EngError> {
+    const TAG: &str = "sparse_block_mass";
+    let (n_kv_head, cells, sink, recent) =
+        check_window_bounds(TAG, shape.n_kv_head, shape.cells, shape.sink, shape.recent)?;
+    if !(1..=shape.cells).contains(&shape.block_tokens) {
+        return Err(rule(
+            TAG,
+            &format!(
+                "block_tokens is {}, not 1 to cells {}",
+                shape.block_tokens, shape.cells
+            ),
+        ));
+    }
+    let blocks = shape.block_count();
+    Ok(SparseBlockMassInts {
+        n_kv_head,
+        cells,
+        block_tokens: to_int(TAG, shape.block_tokens)?,
+        blocks: to_int(TAG, blocks)?,
+        sink,
+        recent,
+    })
+}
+
+fn check_claims_apart(written: &[Claim<'_>], read: &[Claim<'_>]) -> Result<(), EngError> {
+    for (i, claim) in written.iter().enumerate() {
+        for other in written[i + 1..].iter().chain(read.iter()) {
+            require_apart(claim, other)?;
+        }
+    }
+    Ok(())
 }
 
 impl CudaContext {
@@ -157,11 +260,7 @@ impl CudaContext {
             Claim::of("scores", &data.scores, scores),
             Claim::of("pos", &pos, 4),
         ];
-        for (i, claim) in written.iter().enumerate() {
-            for other in written[i + 1..].iter().chain(read.iter()) {
-                require_apart(claim, other)?;
-            }
-        }
+        check_claims_apart(&written, &read)?;
         let raw = SparseTopkDataRaw {
             scores: self.raw_range(&data.scores)?,
             indices: self.raw_range(&data.indices)?,
@@ -174,6 +273,51 @@ impl CudaContext {
         };
         self.launch_on(stream, move |raw_stream| {
             sparse_topk_launch(raw_stream, raw, words)
+        })
+    }
+
+    /// Queues per-block positive finite candidate score-mass reductions of `data.scores` into
+    /// `data.block_sums` `[n_kv_head][block_count()]`, enforcing the same `*pos`/`status` poison
+    /// rule as [`Self::sparse_topk`].
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "staged for adaptive dormant_exec consumer")
+    )]
+    pub(crate) fn sparse_block_mass(
+        &self,
+        stream: &DeviceStream,
+        shape: SparseBlockMassShape,
+        data: SparseBlockMassData<'_>,
+        pos: DeviceRange<'_>,
+        status: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let ints = check_block_mass_shape(&shape)?;
+        let (scores, block_sums) = (shape.score_bytes(), shape.block_sum_bytes());
+        require_fit("scores", &data.scores, scores, 4)?;
+        require_fit("block_sums", &data.block_sums, block_sums, 4)?;
+        require_fit("pos", &pos, 4, 4)?;
+        require_fit("status", &status, 4, 4)?;
+        let written = [
+            Claim::of("block_sums", &data.block_sums, block_sums),
+            Claim::of("status", &status, 4),
+        ];
+        let read = [
+            Claim::of("scores", &data.scores, scores),
+            Claim::of("pos", &pos, 4),
+        ];
+        check_claims_apart(&written, &read)?;
+        let raw = SparseBlockMassDataRaw {
+            scores: self.raw_range(&data.scores)?,
+            block_sums: self.raw_range(&data.block_sums)?,
+            ints,
+        };
+        let words = SparseTopkWordsRaw {
+            pos: self.raw_range(&pos)?,
+            status: self.raw_range(&status)?,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            sparse_block_mass_launch(raw_stream, raw, words)
         })
     }
 }

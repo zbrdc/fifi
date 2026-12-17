@@ -7,6 +7,7 @@
  * attn_prep and kv8_append.
  */
 #include <cuda_runtime.h>
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -18,6 +19,9 @@ namespace {
 
 constexpr int kThreads = 512;
 constexpr int kWarps = kThreads / 32;
+constexpr int kMassThreads = 128;
+constexpr int kMassWarps = kMassThreads / 32;
+constexpr int kMaxMassGridX = 256;
 constexpr int kMaxKvHeads = 64;
 constexpr int kMaxCells = (1 << 30) - 1;
 constexpr int kMaxTopK = 1 << 24;
@@ -32,6 +36,14 @@ struct Args {
     const int *pos_dev;
     int *status;
     int n_kv_head, cells, top_k, sink, recent;
+};
+
+struct BlockMassArgs {
+    const float *scores;  // [n_kv_head][cells]
+    float *block_sums;    // [n_kv_head][blocks]
+    const int *pos_dev;
+    int *status;
+    int n_kv_head, cells, block_tokens, blocks, sink, recent;
 };
 
 __global__ void sparse_topk_k(Args a) {
@@ -211,7 +223,59 @@ __global__ void sparse_topk_k(Args a) {
     if (tid == 0) a.counts[kvh] = (unsigned)(take + a.sink + a.recent);
 }
 
+__global__ void sparse_block_mass_k(BlockMassArgs a) {
+    // Same poison check as sparse_topk_k; promote to 64-bit before +1 so INT_MAX does not wrap.
+    const long long pos_val = (long long)(*a.pos_dev);
+    const long long kv_len_ll = pos_val + 1;
+    if (pos_val < 0 || kv_len_ll > a.cells || kv_len_ll <= (long long)a.sink + a.recent) {
+        if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
+            atomicOr(a.status, kStatusInvalidStepState);
+        }
+        return;
+    }
+    const long long cand_end_limit = kv_len_ll - a.recent;
+    const int kvh = (int)blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ double warp_sums[kMassWarps];
+
+    const float *plane = a.scores + (size_t)kvh * a.cells;
+    float *out = a.block_sums + (size_t)kvh * a.blocks;
+
+    for (int b = (int)blockIdx.x; b < a.blocks; b += (int)gridDim.x) {
+        const long long b_start = (long long)b * a.block_tokens;
+        const long long b_end = b_start + a.block_tokens;
+        const long long cand_lo = b_start > a.sink ? b_start : a.sink;
+        const long long cand_hi = b_end < cand_end_limit ? b_end : cand_end_limit;
+
+        double sum = 0.0;
+        for (long long t = cand_lo + tid; t < cand_hi; t += kMassThreads) {
+            const float v = plane[t];
+            if (isfinite(v) && v > 0.0f) sum += (double)v;
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            sum += __shfl_down_sync(0xffffffffu, sum, off);
+        }
+        if (lane == 0) warp_sums[warp] = sum;
+        __syncthreads();
+        if (warp == 0) {
+            double block_sum = (lane < kMassWarps) ? warp_sums[lane] : 0.0;
+            for (int off = kMassWarps / 2; off > 0; off >>= 1) {
+                block_sum += __shfl_down_sync(0xffffffffu, block_sum, off);
+            }
+            if (lane == 0) out[b] = (float)block_sum;
+        }
+        __syncthreads();
+    }
+}
+
 bool aligned_to(const void *p, uintptr_t n) { return ((uintptr_t)p & (n - 1)) == 0; }
+
+bool valid_head_cells_window(int n_kv_head, int cells, int sink, int recent) {
+    return n_kv_head >= 1 && n_kv_head <= kMaxKvHeads && cells >= 1 && cells <= kMaxCells &&
+           sink >= 0 && recent >= 0 && (long long)sink + recent < cells;
+}
 
 bool valid_args(const inference_cuda_sparse_topk_args *in) {
     if (in == NULL || in->scores == NULL || in->indices == NULL || in->counts == NULL ||
@@ -223,14 +287,42 @@ bool valid_args(const inference_cuda_sparse_topk_args *in) {
           aligned_to(in->status, 4))) {
         return false;
     }
-    return in->n_kv_head >= 1 && in->n_kv_head <= kMaxKvHeads && in->cells >= 1 &&
-           in->cells <= kMaxCells && in->top_k >= 1 && in->top_k <= kMaxTopK &&
-           in->sink >= 0 && in->recent >= 0 && (long long)in->sink + in->recent < in->cells;
+    return valid_head_cells_window(in->n_kv_head, in->cells, in->sink, in->recent) &&
+           in->top_k >= 1 && in->top_k <= kMaxTopK;
+}
+
+bool valid_block_mass_args(const inference_cuda_sparse_block_mass_args *in) {
+    if (in == NULL || in->scores == NULL || in->block_sums == NULL || in->pos == NULL ||
+        in->status == NULL) {
+        return false;
+    }
+    if (!(aligned_to(in->scores, 4) && aligned_to(in->block_sums, 4) &&
+          aligned_to(in->pos, 4) && aligned_to(in->status, 4))) {
+        return false;
+    }
+    if (!valid_head_cells_window(in->n_kv_head, in->cells, in->sink, in->recent)) {
+        return false;
+    }
+    if (in->block_tokens < 1 || in->block_tokens > in->cells) {
+        return false;
+    }
+    const long long expected_blocks =
+        ((long long)in->cells + in->block_tokens - 1) / in->block_tokens;
+    return in->blocks >= 1 && (long long)in->blocks == expected_blocks;
 }
 
 Failure launch(const Args &a, cudaStream_t s) {
     Failure failure;
     sparse_topk_k<<<a.n_kv_head, kThreads, 0, s>>>(a);
+    failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    return failure;
+}
+
+Failure launch_block_mass(const BlockMassArgs &a, cudaStream_t s) {
+    Failure failure;
+    const int grid_x = a.blocks < kMaxMassGridX ? a.blocks : kMaxMassGridX;
+    const dim3 grid((unsigned)grid_x, (unsigned)a.n_kv_head);
+    sparse_block_mass_k<<<grid, kMassThreads, 0, s>>>(a);
     failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     return failure;
 }
@@ -256,6 +348,32 @@ extern "C" int inference_cuda_sparse_topk_launch(const inference_cuda_sparse_top
         a.sink = in->sink;
         a.recent = in->recent;
         const Failure failure = launch(a, (cudaStream_t)stream);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_sparse_block_mass_launch(
+    const inference_cuda_sparse_block_mass_args *in, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (!valid_block_mass_args(in)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        BlockMassArgs a = {};
+        a.scores = (const float *)in->scores;
+        a.block_sums = (float *)in->block_sums;
+        a.pos_dev = (const int *)in->pos;
+        a.status = (int *)in->status;
+        a.n_kv_head = in->n_kv_head;
+        a.cells = in->cells;
+        a.block_tokens = in->block_tokens;
+        a.blocks = in->blocks;
+        a.sink = in->sink;
+        a.recent = in->recent;
+        const Failure failure = launch_block_mass(a, (cudaStream_t)stream);
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
     } catch (...) {

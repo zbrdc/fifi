@@ -1,4 +1,4 @@
-//! Raw FFI to the sparse-attention deterministic top-K entry of
+//! Raw FFI to the sparse-attention deterministic top-K and per-block mass entries of
 //! `native/resident/sparse_topk.cu` (declared in `native/resident/sparse_topk.h`). Child module
 //! of `native/resident.rs`, so it inherits the `allow(unsafe_code)` of `native.rs`.
 //!
@@ -44,10 +44,42 @@ const _: () = assert!(
         && offset_of!(SparseTopkArgsRaw, n_kv_head) == 40
 );
 
+/// Mirror of `inference_cuda_sparse_block_mass_args` in `sparse_topk.h`, field for field.
+#[repr(C)]
+struct SparseBlockMassArgsRaw {
+    scores: *const c_void,
+    block_sums: *mut c_void,
+    pos: *const c_void,
+    status: *mut c_void,
+    n_kv_head: c_int,
+    cells: c_int,
+    block_tokens: c_int,
+    blocks: c_int,
+    sink: c_int,
+    recent: c_int,
+}
+
+const _: () = assert!(
+    size_of::<SparseBlockMassArgsRaw>() == 56
+        && align_of::<SparseBlockMassArgsRaw>() == 8
+        && offset_of!(SparseBlockMassArgsRaw, scores) == 0
+        && offset_of!(SparseBlockMassArgsRaw, block_sums) == 8
+        && offset_of!(SparseBlockMassArgsRaw, pos) == 16
+        && offset_of!(SparseBlockMassArgsRaw, status) == 24
+        && offset_of!(SparseBlockMassArgsRaw, n_kv_head) == 32
+);
+
 unsafe extern "C" {
     #[link_name = "inference_cuda_sparse_topk_launch"]
     fn sparse_topk_launch_raw(
         args: *const SparseTopkArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+
+    #[link_name = "inference_cuda_sparse_block_mass_launch"]
+    fn sparse_block_mass_launch_raw(
+        args: *const SparseBlockMassArgsRaw,
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
@@ -69,6 +101,23 @@ pub(in crate::kernels::cuda) struct SparseTopkDataRaw<'a> {
     pub(in crate::kernels::cuda) indices: RawRange<'a>,
     pub(in crate::kernels::cuda) counts: RawRange<'a>,
     pub(in crate::kernels::cuda) ints: SparseTopkInts,
+}
+
+/// Integer arguments of `sparse_block_mass_launch`, bounded before `launch_on`.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::kernels::cuda) struct SparseBlockMassInts {
+    pub(in crate::kernels::cuda) n_kv_head: c_int,
+    pub(in crate::kernels::cuda) cells: c_int,
+    pub(in crate::kernels::cuda) block_tokens: c_int,
+    pub(in crate::kernels::cuda) blocks: c_int,
+    pub(in crate::kernels::cuda) sink: c_int,
+    pub(in crate::kernels::cuda) recent: c_int,
+}
+
+pub(in crate::kernels::cuda) struct SparseBlockMassDataRaw<'a> {
+    pub(in crate::kernels::cuda) scores: RawRange<'a>,
+    pub(in crate::kernels::cuda) block_sums: RawRange<'a>,
+    pub(in crate::kernels::cuda) ints: SparseBlockMassInts,
 }
 
 /// The entry's device words: the position of the appended token (read; kv_len = *pos + 1) and
@@ -99,9 +148,38 @@ fn needs(ints: &SparseTopkInts) -> Result<(usize, usize, usize), DeviceFailure> 
     ))
 }
 
+fn needs_block_mass(ints: &SparseBlockMassInts) -> Result<(usize, usize), DeviceFailure> {
+    let (kv_heads, cells) = (size(ints.n_kv_head)?, size(ints.cells)?);
+    let (block_tokens, blocks) = (size(ints.block_tokens)?, size(ints.blocks)?);
+    let (_sink, _recent) = (size(ints.sink)?, size(ints.recent)?);
+    if kv_heads == 0 || cells == 0 || block_tokens == 0 || block_tokens > cells {
+        return Err(invalid_argument());
+    }
+    if blocks != cells.div_ceil(block_tokens) {
+        return Err(invalid_argument());
+    }
+    Ok((
+        product(&[kv_heads, cells, 4])?,
+        product(&[kv_heads, blocks, 4])?,
+    ))
+}
+
 /// Alignment 4: the f32 scores, the u32 index rows, the u32 counts and the device words.
 fn fits(range: &RawRange<'_>, need: usize) -> bool {
     range.bytes >= need && range.offset.is_multiple_of(4)
+}
+
+fn check_disjoint(written: &[Span], read: &[Span]) -> Result<(), DeviceFailure> {
+    for (i, a) in written.iter().enumerate() {
+        let apart = written[i + 1..]
+            .iter()
+            .chain(read.iter())
+            .all(|b| a.apart(b));
+        if !apart {
+            return Err(invalid_argument());
+        }
+    }
+    Ok(())
 }
 
 pub(in crate::kernels::cuda) fn sparse_topk_launch(
@@ -127,15 +205,7 @@ pub(in crate::kernels::cuda) fn sparse_topk_launch(
         Span::of(&words.status, 4),
     ];
     let read = [Span::of(&io.scores, scores), Span::of(&words.pos, 4)];
-    for (i, a) in written.iter().enumerate() {
-        let apart = written[i + 1..]
-            .iter()
-            .chain(read.iter())
-            .all(|b| a.apart(b));
-        if !apart {
-            return Err(invalid_argument());
-        }
-    }
+    check_disjoint(&written, &read)?;
     let ints = io.ints;
     let args = SparseTopkArgsRaw {
         scores: io.scores.address().cast_const(),
@@ -162,9 +232,49 @@ pub(in crate::kernels::cuda) fn sparse_topk_launch(
     checked(status, stage)
 }
 
+pub(in crate::kernels::cuda) fn sparse_block_mass_launch(
+    stream: &RawStream,
+    io: SparseBlockMassDataRaw<'_>,
+    words: SparseTopkWordsRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let (scores, block_sums) = needs_block_mass(&io.ints)?;
+    if !(fits(&io.scores, scores)
+        && fits(&io.block_sums, block_sums)
+        && fits(&words.pos, 4)
+        && fits(&words.status, 4))
+    {
+        return Err(invalid_argument());
+    }
+    let written = [
+        Span::of(&io.block_sums, block_sums),
+        Span::of(&words.status, 4),
+    ];
+    let read = [Span::of(&io.scores, scores), Span::of(&words.pos, 4)];
+    check_disjoint(&written, &read)?;
+    let ints = io.ints;
+    let args = SparseBlockMassArgsRaw {
+        scores: io.scores.address().cast_const(),
+        block_sums: io.block_sums.address(),
+        pos: words.pos.address().cast_const(),
+        status: words.status.address(),
+        n_kv_head: ints.n_kv_head,
+        cells: ints.cells,
+        block_tokens: ints.block_tokens,
+        blocks: ints.blocks,
+        sink: ints.sink,
+        recent: ints.recent,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: Same fit, alignment, disjointness, allocation lifetime, borrowed stream, local
+    // argument struct, and `launch_on` dispatch-guard invariants as `sparse_topk_launch`.
+    let status =
+        unsafe { sparse_block_mass_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::SparseTopkArgsRaw;
+    use super::{SparseBlockMassArgsRaw, SparseTopkArgsRaw};
     use std::mem::{align_of, offset_of, size_of};
 
     #[test]
@@ -174,5 +284,16 @@ mod tests {
         assert_eq!(offset_of!(SparseTopkArgsRaw, counts), 16);
         assert_eq!(offset_of!(SparseTopkArgsRaw, n_kv_head), 40);
         assert_eq!(align_of::<SparseTopkArgsRaw>(), 8);
+    }
+
+    #[test]
+    fn sparse_block_mass_argument_layout_pins_the_c_struct() {
+        assert_eq!(size_of::<SparseBlockMassArgsRaw>(), 56);
+        assert_eq!(offset_of!(SparseBlockMassArgsRaw, scores), 0);
+        assert_eq!(offset_of!(SparseBlockMassArgsRaw, block_sums), 8);
+        assert_eq!(offset_of!(SparseBlockMassArgsRaw, pos), 16);
+        assert_eq!(offset_of!(SparseBlockMassArgsRaw, status), 24);
+        assert_eq!(offset_of!(SparseBlockMassArgsRaw, n_kv_head), 32);
+        assert_eq!(align_of::<SparseBlockMassArgsRaw>(), 8);
     }
 }
