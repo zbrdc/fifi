@@ -25,6 +25,7 @@
 //!    results stand.
 
 use crate::EngError;
+use crate::family::decode_step::window::{WINDOW_MAX_ROWS, window_chunk_ranges};
 use crate::family::executor::{ExecutorOps, GenerationState};
 use crate::family::sampler::Sampler;
 use crate::family::session::{
@@ -138,6 +139,21 @@ pub(crate) fn decode_window<F: WindowRows>(
         return Err(EngError::BadRequest(
             "a decode window needs equal nonempty slices within max_seqs".into(),
         ));
+    }
+    if rows > WINDOW_MAX_ROWS {
+        // Every batched family that shares this driver obeys the exact row contract here, not
+        // in a family-specific copy: totals above WINDOW_MAX_ROWS split into chunks that each
+        // call the same driver, preserving row order and per-row results.
+        let mut results = Vec::with_capacity(rows);
+        for (start, len) in window_chunk_ranges(rows) {
+            let end = start + len;
+            results.extend(decode_window(
+                family,
+                &mut sessions[start..end],
+                &mut generations[start..end],
+            )?);
+        }
+        return Ok(results);
     }
     if rows == 1 {
         return family
