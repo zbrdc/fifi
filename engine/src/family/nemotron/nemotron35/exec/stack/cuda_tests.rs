@@ -442,6 +442,141 @@ fn cuda_shared_stack_parts_keep_independent_state_and_match_solo() {
 }
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[test]
+fn host_shared_parts_batch_matches_solo_stacks() {
+    let base = cpu_stack();
+    let mut part_a = base.new_part().unwrap();
+    let mut part_b = base.new_part().unwrap();
+    let mut part_c = base.new_part().unwrap();
+    let mut solo_a = cpu_stack();
+    let mut solo_b = cpu_stack();
+    let mut solo_c = cpu_stack();
+    part_a.set_greedy_head_only(true);
+    solo_a.set_greedy_head_only(true);
+
+    part_a.prefill(&[0, 1]).unwrap();
+    solo_a.prefill(&[0, 1]).unwrap();
+    part_b.prefill(&[2, 0, 1]).unwrap();
+    solo_b.prefill(&[2, 0, 1]).unwrap();
+    part_c.prefill(&[0]).unwrap();
+    solo_c.prefill(&[0]).unwrap();
+
+    let before_a = part_a.attention_keys(1).map(<[f32]>::to_vec);
+    let err = NemotronStack::step_parts(&mut [&mut part_a, &mut part_b], &[0, 99], &[false, false])
+        .unwrap_err();
+    assert!(
+        matches!(err, EngError::BadRequest(_) | EngError::Checkpoint(_)),
+        "{err:?}"
+    );
+    assert_eq!(part_a.attention_keys(1), before_a.as_deref());
+    assert_eq!(part_a.state().position(), 2);
+
+    for round in 0..3 {
+        let tokens = [
+            part_a.last_prediction().unwrap(),
+            part_b.last_prediction().unwrap(),
+            part_c.last_prediction().unwrap(),
+        ];
+        let need = [round == 0, true, false];
+        NemotronStack::step_parts(&mut [&mut part_a, &mut part_b, &mut part_c], &tokens, &need)
+            .unwrap();
+        let want_a = solo_a.step_for_decode(tokens[0], need[0]).unwrap();
+        let want_b = solo_b.step_for_decode(tokens[1], need[1]).unwrap();
+        let want_c = solo_c.step_for_decode(tokens[2], need[2]).unwrap();
+        assert_eq!(part_a.last_prediction(), Some(want_a), "round {round} a");
+        assert_eq!(part_b.last_prediction(), Some(want_b), "round {round} b");
+        assert_eq!(part_c.last_prediction(), Some(want_c), "round {round} c");
+        for (part, solo, label) in [
+            (&part_a, &solo_a, "a"),
+            (&part_b, &solo_b, "b"),
+            (&part_c, &solo_c, "c"),
+        ] {
+            assert_eq!(part.state().position(), solo.state().position(), "{label}");
+            assert_eq!(part.logits(), solo.logits(), "round {round} {label} logits");
+            assert_eq!(part.attention_keys(1), solo.attention_keys(1));
+            let (conv, ssm) = part.state().mamba_state(0).unwrap();
+            let (want_conv, want_ssm) = solo.state().mamba_state(0).unwrap();
+            assert_eq!(conv.host_bytes(), want_conv.host_bytes());
+            assert_eq!(ssm.host_bytes(), want_ssm.host_bytes());
+        }
+    }
+    assert_ne!(part_a.attention_keys(1), part_b.attention_keys(1));
+    let mut too_many: Vec<_> = (0..9).map(|_| base.new_part().unwrap()).collect();
+    let mut too_many_refs: Vec<_> = too_many.iter_mut().collect();
+    let over = NemotronStack::step_parts(&mut too_many_refs, &[0; 9], &[false; 9]).unwrap_err();
+    assert!(
+        matches!(over, EngError::BadRequest(_) | EngError::Checkpoint(_)),
+        "{over:?}"
+    );
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[test]
+fn cuda_shared_parts_batch_matches_solo_stacks() {
+    let _gpu = super::gpu_test_lock();
+    if !cuda_device_present() {
+        return;
+    }
+    let base = cuda_stack();
+    let mut part_a = base.new_part().unwrap();
+    let mut part_b = base.new_part().unwrap();
+    let mut part_c = base.new_part().unwrap();
+    let mut cpu_a = cpu_stack();
+    let mut cpu_b = cpu_stack();
+    let mut cpu_c = cpu_stack();
+    part_a.prefill(&[0, 1]).unwrap();
+    cpu_a.prefill(&[0, 1]).unwrap();
+    part_b.prefill(&[2, 0, 1]).unwrap();
+    cpu_b.prefill(&[2, 0, 1]).unwrap();
+    part_c.prefill(&[0]).unwrap();
+    cpu_c.prefill(&[0]).unwrap();
+    assert_cuda_head(&cpu_a, &part_a);
+    assert_cuda_head(&cpu_b, &part_b);
+    assert_cuda_head(&cpu_c, &part_c);
+    assert_cuda_state(&cpu_a, &part_a);
+    assert_cuda_state(&cpu_b, &part_b);
+    assert_cuda_state(&cpu_c, &part_c);
+
+    for round in 0..3 {
+        let tokens = [
+            part_a.last_prediction().unwrap(),
+            part_b.last_prediction().unwrap(),
+            part_c.last_prediction().unwrap(),
+        ];
+        let need = match round {
+            0 => [true, false, true],
+            1 => [false, true, false],
+            _ => [false, false, false],
+        };
+        NemotronStack::step_parts(&mut [&mut part_a, &mut part_b, &mut part_c], &tokens, &need)
+            .unwrap();
+        let want_a = cpu_a.step_for_decode(tokens[0], need[0]).unwrap();
+        let want_b = cpu_b.step_for_decode(tokens[1], need[1]).unwrap();
+        let want_c = cpu_c.step_for_decode(tokens[2], need[2]).unwrap();
+        for (part, cpu, want, logits, label) in [
+            (&part_a, &cpu_a, want_a, need[0], "a"),
+            (&part_b, &cpu_b, want_b, need[1], "b"),
+            (&part_c, &cpu_c, want_c, need[2], "c"),
+        ] {
+            assert_eq!(part.last_prediction(), Some(want), "round {round} {label}");
+            if logits {
+                assert_cuda_logits_parity(
+                    &format!("round {round} {label} logits"),
+                    part.logits().expect("logits requested"),
+                    cpu.logits().expect("cpu logits"),
+                );
+                assert!(!part.has_head_hidden());
+            } else {
+                assert_cuda_head(cpu, part);
+                assert!(part.has_head_hidden());
+            }
+            assert_cuda_state(cpu, part);
+        }
+    }
+    assert_ne!(part_a.attention_keys(1), part_b.attention_keys(1));
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
 fn cuda_stack() -> NemotronStack<NonzeroMixedSource> {
     let spec = cuda_fixture_spec();
     let mut source = NonzeroMixedSource::new();

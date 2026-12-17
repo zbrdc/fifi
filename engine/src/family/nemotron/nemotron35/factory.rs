@@ -36,8 +36,9 @@ pub(crate) struct NemotronOptions {
     #[serde(default)]
     cache_entries: Option<usize>,
     prefill_chunk: u32,
-    /// Explicit concurrent sessions; omitted means one. Stage 1 steps rows sequentially
-    /// over shared weights with independent per-session recurrent and attention state.
+    /// Explicit concurrent sessions; omitted means one. Decode windows up to eight rows
+    /// share one exact pass (Mamba and attention per row, routed MoE batched), with larger
+    /// windows chunked at eight rows; hybrid stacks fall back to sequential rows.
     #[serde(default)]
     pub(crate) max_seqs: Option<u32>,
 }

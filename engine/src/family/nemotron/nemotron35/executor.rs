@@ -12,6 +12,14 @@ use crate::{
     tokenizer::{DecodeBatch, DecodeFinish},
 };
 
+struct PendingDecode {
+    token: u32,
+    eos: bool,
+    finish: Option<DecodeFinish>,
+    need_logits: bool,
+    tokens: Vec<u32>,
+}
+
 pub(crate) struct NemotronSession<S> {
     stack: NemotronStack<S>,
     history: Vec<u32>,
@@ -133,26 +141,11 @@ impl<S: WeightSource> NemotronExecutor<S> {
         Ok(())
     }
 
-    fn decode_inner(
+    fn prepare_decode(
         &self,
         st: &mut NemotronSession<S>,
         generation: &mut GenerationState,
-    ) -> Result<DecodeBatch, EngError> {
-        if st.finished || st.history.is_empty() {
-            return Err(bad("decode requires prefill and an unfinished session"));
-        }
-        if generation.cancel.load(Ordering::SeqCst) {
-            return Self::cancel(st, generation);
-        }
-        if generation.remaining_tokens() == Some(0) || st.history.len() >= self.context_limit {
-            let text = generation.decoder.finish()?;
-            st.finished = true;
-            return Ok(DecodeBatch {
-                tokens: Vec::new(),
-                text,
-                finish: Some(DecodeFinish::Length),
-            });
-        }
+    ) -> Result<PendingDecode, EngError> {
         let banned = generation.min_tokens_remaining() > 0;
         if banned {
             generation.sampler.set_banned_tokens(&self.eos);
@@ -199,9 +192,25 @@ impl<S: WeightSource> NemotronExecutor<S> {
             None
         };
         let eos_banned_next = !eos && generation.min_tokens_remaining() > 1;
-        let next_needs_logits =
+        let need_logits =
             finish.is_none() && (eos_banned_next || !can_use_device_greedy(&generation.sampler));
-        st.stack.step_for_decode(token, next_needs_logits)?;
+        Ok(PendingDecode {
+            token,
+            eos,
+            finish,
+            need_logits,
+            tokens,
+        })
+    }
+
+    fn finish_decode(
+        st: &mut NemotronSession<S>,
+        generation: &mut GenerationState,
+        token: u32,
+        eos: bool,
+        finish: Option<DecodeFinish>,
+        mut tokens: Vec<u32>,
+    ) -> Result<DecodeBatch, EngError> {
         if generation.cancel.load(Ordering::SeqCst) {
             return Self::cancel(st, generation);
         }
@@ -224,6 +233,57 @@ impl<S: WeightSource> NemotronExecutor<S> {
             text,
             finish,
         })
+    }
+
+    fn decode_inner(
+        &self,
+        st: &mut NemotronSession<S>,
+        generation: &mut GenerationState,
+    ) -> Result<DecodeBatch, EngError> {
+        if st.finished || st.history.is_empty() {
+            return Err(bad("decode requires prefill and an unfinished session"));
+        }
+        if generation.cancel.load(Ordering::SeqCst) {
+            return Self::cancel(st, generation);
+        }
+        if generation.remaining_tokens() == Some(0) || st.history.len() >= self.context_limit {
+            let text = generation.decoder.finish()?;
+            st.finished = true;
+            return Ok(DecodeBatch {
+                tokens: Vec::new(),
+                text,
+                finish: Some(DecodeFinish::Length),
+            });
+        }
+        let pending = self.prepare_decode(st, generation)?;
+        st.stack
+            .step_for_decode(pending.token, pending.need_logits)?;
+        Self::finish_decode(
+            st,
+            generation,
+            pending.token,
+            pending.eos,
+            pending.finish,
+            pending.tokens,
+        )
+    }
+
+    fn batch_eligible(
+        &self,
+        sessions: &[&mut NemotronSession<S>],
+        generations: &[&mut GenerationState],
+    ) -> bool {
+        sessions.len() >= 2
+            && sessions.iter().all(|st| {
+                !st.finished
+                    && !st.history.is_empty()
+                    && st.history.len() < self.context_limit
+                    && st.stack.supports_exact_batch()
+            })
+            && generations.iter().all(|generation| {
+                !generation.cancel.load(Ordering::SeqCst)
+                    && generation.remaining_tokens() != Some(0)
+            })
     }
     fn clear_on_error<T>(
         r: Result<T, EngError>,
@@ -275,12 +335,82 @@ impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
                 "a decode window needs equal nonempty slices within max_seqs",
             ));
         }
-        // Stage 1 steps each row's exact one-row path in row order over the shared weights.
-        let mut results = Vec::with_capacity(sessions.len());
-        for (session, generation) in sessions.iter_mut().zip(generations.iter_mut()) {
-            results.push(self.decode(&mut **session, generation));
+        if !self.batch_eligible(sessions, generations) {
+            let mut results = Vec::with_capacity(sessions.len());
+            for (session, generation) in sessions.iter_mut().zip(generations.iter_mut()) {
+                results.push(self.decode(&mut **session, generation));
+            }
+            return Ok(results);
         }
-        Ok(results)
+        let count = sessions.len();
+        let mut results: Vec<Option<Result<DecodeBatch, EngError>>> =
+            (0..count).map(|_| None).collect();
+        let mut active = Vec::with_capacity(count);
+        for index in 0..count {
+            let st = &mut *sessions[index];
+            let generation = &mut *generations[index];
+            match self.prepare_decode(st, generation) {
+                Ok(pending) => active.push((index, pending)),
+                Err(error) => {
+                    if !matches!(&error, EngError::Backend { .. }) {
+                        st.clear();
+                    }
+                    results[index] = Some(Err(error));
+                }
+            }
+        }
+        while !active.is_empty() {
+            let take = active
+                .len()
+                .min(crate::family::step::rows::EXACT_BATCH_ROWS);
+            let chunk: Vec<(usize, PendingDecode)> = active.drain(..take).collect();
+            let mut forward_errors: Vec<Option<EngError>> =
+                (0..chunk.len()).map(|_| None).collect();
+            if chunk.len() >= 2 {
+                let tokens: Vec<u32> = chunk.iter().map(|(_, row)| row.token).collect();
+                let need_logits: Vec<bool> = chunk.iter().map(|(_, row)| row.need_logits).collect();
+                let indices: Vec<usize> = chunk.iter().map(|(index, _)| *index).collect();
+                let mut stacks = Vec::with_capacity(chunk.len());
+                for (slot, session) in sessions.iter_mut().enumerate() {
+                    if indices.contains(&slot) {
+                        stacks.push(&mut session.stack);
+                    }
+                }
+                let batch = NemotronStack::step_parts(&mut stacks, &tokens, &need_logits);
+                drop(stacks);
+                if batch.is_err() {
+                    for (slot, (index, row)) in chunk.iter().enumerate() {
+                        let st = &mut *sessions[*index];
+                        let step = st.stack.step_for_decode(row.token, row.need_logits);
+                        if let Err(error) = Self::clear_on_error(step, st) {
+                            forward_errors[slot] = Some(error);
+                        }
+                    }
+                }
+            } else {
+                let (index, row) = &chunk[0];
+                let st = &mut *sessions[*index];
+                let step = st.stack.step_for_decode(row.token, row.need_logits);
+                if let Err(error) = Self::clear_on_error(step, st) {
+                    forward_errors[0] = Some(error);
+                }
+            }
+            for (slot, (index, row)) in chunk.into_iter().enumerate() {
+                if let Some(error) = forward_errors[slot].take() {
+                    results[index] = Some(Err(error));
+                    continue;
+                }
+                let st = &mut *sessions[index];
+                let generation = &mut *generations[index];
+                let finished =
+                    Self::finish_decode(st, generation, row.token, row.eos, row.finish, row.tokens);
+                results[index] = Some(Self::clear_on_error(finished, st));
+            }
+        }
+        Ok(results
+            .into_iter()
+            .map(|result| result.expect("decode window result"))
+            .collect())
     }
 
     fn history<'s>(&self, st: &'s Self::Session) -> &'s [u32] {
@@ -872,6 +1002,123 @@ mod tests {
             exec.decode_window(&mut one_session, &mut two_generations),
             Err(EngError::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn decode_window_falls_back_rowwise_after_batch_forward_error() {
+        let control = Arc::new(Mutex::new(Control::default()));
+        let (mut exec, mut first) =
+            NemotronExecutor::new_with_max_seqs(stack(8, control.clone(), false), vec![3], 2)
+                .unwrap();
+        let mut second = exec.new_session().unwrap();
+        let (mut solo_a_exec, mut solo_a, _) = adapter(8, &[3], false);
+        let (mut solo_b_exec, mut solo_b, _) = adapter(8, &[3], false);
+        exec.prefill(&mut first, &[0]).unwrap();
+        exec.prefill(&mut second, &[1]).unwrap();
+        solo_a_exec.prefill(&mut solo_a, &[0]).unwrap();
+        solo_b_exec.prefill(&mut solo_b, &[1]).unwrap();
+        let mut generation_a = generation();
+        let mut generation_b = generation();
+        let mut solo_generation_a = generation();
+        let mut solo_generation_b = generation();
+        first.stack.clear_expert_cache();
+        control.lock().unwrap().fail = Some(EngError::Checkpoint("injected batch failure".into()));
+        let batches = exec
+            .decode_window(
+                &mut [&mut first, &mut second],
+                &mut [&mut generation_a, &mut generation_b],
+            )
+            .unwrap();
+        assert!(control.lock().unwrap().fail.is_none());
+        assert_eq!(
+            batches[0].as_ref().unwrap(),
+            &solo_a_exec
+                .decode(&mut solo_a, &mut solo_generation_a)
+                .unwrap()
+        );
+        assert_eq!(
+            batches[1].as_ref().unwrap(),
+            &solo_b_exec
+                .decode(&mut solo_b, &mut solo_generation_b)
+                .unwrap()
+        );
+        let batches = exec
+            .decode_window(
+                &mut [&mut first, &mut second],
+                &mut [&mut generation_a, &mut generation_b],
+            )
+            .unwrap();
+        assert_eq!(
+            batches[0].as_ref().unwrap(),
+            &solo_a_exec
+                .decode(&mut solo_a, &mut solo_generation_a)
+                .unwrap()
+        );
+        assert_eq!(
+            batches[1].as_ref().unwrap(),
+            &solo_b_exec
+                .decode(&mut solo_b, &mut solo_generation_b)
+                .unwrap()
+        );
+        assert_eq!(exec.history(&first), solo_a_exec.history(&solo_a));
+        assert_eq!(exec.history(&second), solo_b_exec.history(&solo_b));
+    }
+
+    #[test]
+    fn decode_window_chunks_more_than_eight_sessions_exactly() {
+        let prompts: Vec<Vec<u32>> = (0..10)
+            .map(|index| match index % 4 {
+                0 => vec![0],
+                1 => vec![3],
+                2 => vec![0, 3],
+                _ => vec![3, 0],
+            })
+            .collect();
+        let control = Arc::new(Mutex::new(Control::default()));
+        let (mut exec, first) =
+            NemotronExecutor::new_with_max_seqs(stack(8, control, false), vec![3], 10).unwrap();
+        let mut sessions = vec![first];
+        for _ in 1..10 {
+            sessions.push(exec.new_session().unwrap());
+        }
+        let mut solos: Vec<_> = prompts
+            .iter()
+            .map(|prompt| {
+                let (mut solo_exec, mut solo, _) = adapter(8, &[3], false);
+                solo_exec.prefill(&mut solo, prompt).unwrap();
+                (solo_exec, solo, generation())
+            })
+            .collect();
+        for (session, prompt) in sessions.iter_mut().zip(&prompts) {
+            exec.prefill(session, prompt).unwrap();
+        }
+        let mut generations: Vec<_> = (0..10).map(|_| generation()).collect();
+        for round in 0..2 {
+            let mut session_refs: Vec<_> = sessions.iter_mut().collect();
+            let mut generation_refs: Vec<_> = generations.iter_mut().collect();
+            let batches = exec
+                .decode_window(&mut session_refs, &mut generation_refs)
+                .unwrap();
+            assert_eq!(batches.len(), 10);
+            for index in 0..10 {
+                let (solo_exec, solo, solo_generation) = &mut solos[index];
+                let expected = solo_exec.decode(solo, solo_generation).unwrap();
+                assert_eq!(
+                    batches[index].as_ref().unwrap(),
+                    &expected,
+                    "round {round} session {index}"
+                );
+                assert_eq!(
+                    exec.history(&sessions[index]),
+                    solo_exec.history(solo),
+                    "round {round} session {index} history"
+                );
+                assert_eq!(
+                    sessions[index].stack.state().position(),
+                    solo.stack.state().position()
+                );
+            }
+        }
     }
 
     fn generation() -> GenerationState {

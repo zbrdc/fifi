@@ -195,7 +195,7 @@ Options for `qwen3_8_flash_next` (experimental).
 | `context_limit` | `1` or more | Context limit in tokens. |
 | `cache_entries` | `1` or more, or omitted | Decoded expert tensors in host RAM. Omitting it auto-sizes to 85% of available host budget and trims the `12 GiB` CUDA cache request to fit VRAM. |
 | `prefill_chunk` | `1` to `context_limit` | Prompt tokens per step. |
-| `max_seqs` | `1` (default) or positive | Concurrent decode sessions over one shared stack. Each session owns independent Mamba recurrent and attention K/V state while weights, expert caches and the projector are shared; stage 1 steps rows sequentially through the exact one-row path. |
+| `max_seqs` | `1` (default) or positive | Concurrent decode sessions over one shared stack. Each session owns independent Mamba recurrent and attention K/V state while weights, expert caches and the projector are shared. Decode windows run in exact chunks of at most eight rows: Mamba and attention stay per row over each session's own state, while the routed MoE uses its multi-row exact path. Hybrid CPU-routed stacks fall back to sequential one-row steps. |
 
 ## `residency`
 

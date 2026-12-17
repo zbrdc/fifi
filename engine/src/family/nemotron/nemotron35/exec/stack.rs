@@ -315,6 +315,14 @@ fn top_two(logits: &[f32]) -> Option<TopTwo> {
 /// Each expert projection is validated against the execution geometry once per run, not per use:
 /// the checkpoint is read-only and identity-bound at admission, so a key that validated once
 /// keeps immutable bytes for the whole run. No backend activation quantization is performed.
+struct BatchUndo {
+    part: usize,
+    visit: usize,
+    offset: usize,
+    keys: Vec<f32>,
+    values: Vec<f32>,
+}
+
 pub(crate) struct NemotronShared<S> {
     source: RefCell<S>,
     dense: RefCell<HashMap<String, Tensor>>,
@@ -498,6 +506,11 @@ impl<S: WeightSource> NemotronStack<S> {
         Ok(part)
     }
 
+    /// True when this stack can step several session parts together exactly (no hybrid tier).
+    pub(crate) fn supports_exact_batch(&self) -> bool {
+        self.shared.hybrid.borrow().is_none()
+    }
+
     /// Exchanges the per-session state between two stacks that share one weight handle.
     #[cfg(test)]
     pub(crate) fn swap_part(&mut self, other: &mut Self) -> Result<(), EngError> {
@@ -651,6 +664,304 @@ impl<S: WeightSource> NemotronStack<S> {
             self.step_inner(token, mode)?;
         }
         Ok(())
+    }
+
+    /// Steps one exact row per part through the shared weights in one layer-major pass.
+    ///
+    /// Mamba and attention stay per-row over each part's own recurrent and key/value state; routed MoE
+    /// runs its existing batched row path. Attention key and value writes are logged so a failed pass leaves
+    /// every part untouched and the caller can retry the already-sampled rows sequentially.
+    pub(crate) fn step_parts(
+        parts: &mut [&mut Self],
+        tokens: &[u32],
+        need_logits: &[bool],
+    ) -> Result<(), EngError> {
+        let n = parts.len();
+        if n == 0
+            || n > crate::family::step::rows::EXACT_BATCH_ROWS
+            || tokens.len() != n
+            || need_logits.len() != n
+        {
+            return Err(invalid(
+                "exact batch needs 1..=8 parts with matching tokens and head modes",
+            ));
+        }
+        let shared = Rc::clone(&parts[0].shared);
+        let spec = parts[0].spec.clone();
+        if shared.hybrid.borrow().is_some()
+            || parts
+                .iter()
+                .any(|part| !Rc::ptr_eq(&part.shared, &shared) || part.spec != spec)
+        {
+            return Err(invalid(
+                "exact batch requires non-hybrid parts of one stack",
+            ));
+        }
+        let g = spec.geometry;
+        let width = g.hidden_size as usize;
+        let mut next_states = Vec::with_capacity(n);
+        for (index, part) in parts.iter().enumerate() {
+            let state = part.state();
+            if state.position >= state.capacity {
+                return Err(invalid("context capacity exceeded"));
+            }
+            if tokens[index] >= g.vocab_size {
+                return Err(invalid("token exceeds vocabulary"));
+            }
+            next_states.push(state.clone());
+        }
+        let embedding = parts[0].dense_weight(
+            &format!("{ROOT}embeddings.weight"),
+            &[g.vocab_size, g.hidden_size],
+        )?;
+        let embedding_bytes = embedding
+            .host_bytes()
+            .ok_or_else(|| invalid("embedding not host-backed"))?;
+        let mut hidden_values = Vec::with_capacity(n * width);
+        for &token in tokens {
+            let start = token as usize * width;
+            let row = &embedding_bytes[start * 4..(start + width) * 4];
+            hidden_values.extend(
+                row.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|bytes| f32::from_le_bytes(*bytes)),
+            );
+        }
+        let mut hidden = tensor(&[n as u32, g.hidden_size], &hidden_values)?;
+        let mut undo: Vec<BatchUndo> = Vec::new();
+        let outcome = (|| -> Result<(), EngError> {
+            for block in 0..spec.blocks.len() {
+                let prefix = format!("{ROOT}layers.{block}.");
+                let norm =
+                    parts[0].dense_weight(&format!("{prefix}norm.weight"), &[g.hidden_size])?;
+                match &next_states[0].blocks[block] {
+                    BlockState::Mamba { .. } => {
+                        let m = spec.mamba;
+                        let conv_dim = spec.conv_dim()?;
+                        let projected = sum(sum(m.inner_size, conv_dim)?, m.heads)?;
+                        let mixer_norm =
+                            parts[0].mixer_weight(&prefix, "norm.weight", &[m.inner_size])?;
+                        let input = parts[0].mixer_weight(
+                            &prefix,
+                            "in_proj.weight",
+                            &[projected, g.hidden_size],
+                        )?;
+                        let output = parts[0].mixer_weight(
+                            &prefix,
+                            "out_proj.weight",
+                            &[g.hidden_size, m.inner_size],
+                        )?;
+                        let conv_weight = parts[0].mixer_weight(
+                            &prefix,
+                            "conv1d.weight",
+                            &[conv_dim, 1, m.conv_kernel],
+                        )?;
+                        let conv_bias =
+                            parts[0].mixer_weight(&prefix, "conv1d.bias", &[conv_dim])?;
+                        let dt_bias = parts[0].mixer_weight(&prefix, "dt_bias", &[m.heads])?;
+                        let a_log = parts[0].mixer_weight(&prefix, "A_log", &[m.heads])?;
+                        let d = parts[0].mixer_weight(&prefix, "D", &[m.heads])?;
+                        let values = read(&hidden, &[n as u32, g.hidden_size])?;
+                        let mut outputs = Vec::with_capacity(values.len());
+                        for (index, row) in values.chunks_exact(width).enumerate() {
+                            let input_row = tensor(&[1, g.hidden_size], row)?;
+                            let BlockState::Mamba { conv, ssm } =
+                                &mut next_states[index].blocks[block]
+                            else {
+                                unreachable!();
+                            };
+                            let (out, new_conv, new_ssm) = mamba_block_forward_with_projector(
+                                &norm,
+                                &mixer_norm,
+                                &input_row,
+                                &input,
+                                &output,
+                                &conv_weight,
+                                &conv_bias,
+                                &dt_bias,
+                                &a_log,
+                                &d,
+                                conv,
+                                ssm,
+                                MambaConfig {
+                                    num_heads: m.heads,
+                                    head_dim: m.head_dim,
+                                    state_size: m.state_size,
+                                    n_groups: m.groups,
+                                    conv_kernel: m.conv_kernel,
+                                    eps: g.layer_norm_epsilon as f32,
+                                    time_step_min: 0.001,
+                                },
+                                &mut *shared.projector.borrow_mut(),
+                                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                                Some(&format!("{prefix}mixer.in_proj.weight")),
+                                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                                Some(&format!("{prefix}mixer.out_proj.weight")),
+                                #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+                                None,
+                                #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+                                None,
+                            )
+                            .map_err(block_error)?;
+                            *conv = new_conv;
+                            *ssm = new_ssm;
+                            outputs.extend(read(&out, &[1, g.hidden_size])?);
+                        }
+                        hidden = tensor(&[n as u32, g.hidden_size], &outputs)?;
+                    }
+                    BlockState::Attention => {
+                        let kv_width = product(g.num_key_value_heads, g.head_dim)? as usize;
+                        let q = parts[0].mixer_weight(
+                            &prefix,
+                            "q_proj.weight",
+                            &[g.hidden_size, g.hidden_size],
+                        )?;
+                        let k = parts[0].mixer_weight(
+                            &prefix,
+                            "k_proj.weight",
+                            &[kv_width as u32, g.hidden_size],
+                        )?;
+                        let v = parts[0].mixer_weight(
+                            &prefix,
+                            "v_proj.weight",
+                            &[kv_width as u32, g.hidden_size],
+                        )?;
+                        let o = parts[0].mixer_weight(
+                            &prefix,
+                            "o_proj.weight",
+                            &[g.hidden_size, g.hidden_size],
+                        )?;
+                        let visit = parts[0]
+                            .attn_visit_of_block
+                            .get(block)
+                            .copied()
+                            .flatten()
+                            .ok_or_else(|| invalid("missing attention visit slot"))?;
+                        let values = read(&hidden, &[n as u32, g.hidden_size])?;
+                        let mut outputs = Vec::with_capacity(values.len());
+                        for (index, row) in values.chunks_exact(width).enumerate() {
+                            let position = next_states[index].position as usize;
+                            let offset = position * kv_width;
+                            let (keys, values_plane) =
+                                match parts[index].kv_state.visit_kv_mut(visit) {
+                                    Some((keys, Some(values))) => (keys, values),
+                                    Some((_, None)) => {
+                                        return Err(invalid(
+                                            "Nemotron attention visit lacks value plane",
+                                        ));
+                                    }
+                                    None => return Err(invalid("missing attention KV planes")),
+                                };
+                            if keys.len() != values_plane.len() || offset + kv_width > keys.len() {
+                                return Err(invalid(
+                                    "attention key/value cache cannot hold this position",
+                                ));
+                            }
+                            undo.push(BatchUndo {
+                                part: index,
+                                visit,
+                                offset,
+                                keys: keys[offset..offset + kv_width].to_vec(),
+                                values: values_plane[offset..offset + kv_width].to_vec(),
+                            });
+                            let out = attention_block_step_with_projector(
+                                &norm,
+                                row,
+                                &q,
+                                &k,
+                                &v,
+                                &o,
+                                keys,
+                                values_plane,
+                                position,
+                                g.num_attention_heads,
+                                g.num_key_value_heads,
+                                g.head_dim,
+                                g.layer_norm_epsilon as f32,
+                                &mut *shared.projector.borrow_mut(),
+                                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                                Some(&format!("{prefix}mixer.q_proj.weight")),
+                                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                                Some(&format!("{prefix}mixer.k_proj.weight")),
+                                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                                Some(&format!("{prefix}mixer.v_proj.weight")),
+                                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                                Some(&format!("{prefix}mixer.o_proj.weight")),
+                                #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+                                None,
+                                #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+                                None,
+                                #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+                                None,
+                                #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+                                None,
+                            )
+                            .map_err(block_error)?;
+                            outputs.extend_from_slice(&out);
+                        }
+                        hidden = tensor(&[n as u32, g.hidden_size], &outputs)?;
+                    }
+                    BlockState::Moe => {
+                        hidden = parts[0].moe(block as u32, &prefix, &norm, &hidden)?;
+                    }
+                }
+            }
+            for state in &mut next_states {
+                state.position = state
+                    .position
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("position overflow"))?;
+            }
+            let final_norm =
+                parts[0].dense_weight(&format!("{ROOT}norm_f.weight"), &[g.hidden_size])?;
+            let normalized =
+                rms_norm(&hidden, &final_norm, g.layer_norm_epsilon as f32).map_err(block_error)?;
+            let rows = read(&normalized, &[n as u32, g.hidden_size])?;
+            let mut picks = Vec::with_capacity(n);
+            let mut logits: Vec<Option<Vec<f32>>> = Vec::with_capacity(n);
+            let mut hidden_rows: Vec<Option<Vec<f32>>> = Vec::with_capacity(n);
+            for (index, row) in rows.chunks_exact(width).enumerate() {
+                let want = need_logits[index];
+                let suppress = parts[index].greedy_head_control.suppresses();
+                let (pick, mut projected) = parts[0].run_head_projection(row, want)?;
+                if !want && suppress {
+                    projected = None;
+                }
+                picks.push(pick);
+                match projected {
+                    Some(row) => {
+                        logits.push(Some(row));
+                        hidden_rows.push(None);
+                    }
+                    None => {
+                        logits.push(None);
+                        hidden_rows.push(Some(row.to_vec()));
+                    }
+                }
+            }
+            for (index, part) in parts.iter_mut().enumerate() {
+                part.working = Some(next_states[index].clone());
+                part.logits = logits[index].take();
+                part.head_hidden = hidden_rows[index].take();
+                part.next_id = Some(picks[index]);
+            }
+            Ok(())
+        })();
+        if outcome.is_err() {
+            for entry in undo.into_iter().rev() {
+                if let Some((keys, Some(values))) =
+                    parts[entry.part].kv_state.visit_kv_mut(entry.visit)
+                {
+                    let end = entry.offset + entry.keys.len();
+                    if end <= keys.len() && end <= values.len() {
+                        keys[entry.offset..end].copy_from_slice(&entry.keys);
+                        values[entry.offset..end].copy_from_slice(&entry.values);
+                    }
+                }
+            }
+        }
+        outcome
     }
 
     /// Consume the previous prediction and return the new greedy prediction.
