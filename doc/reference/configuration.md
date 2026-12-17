@@ -77,7 +77,7 @@ Options for `qwen3_6_35b_a3b` and `qwen3_8_27b_dense`.
 | `prefill_chunk` | MLX | `256` | Maximum prompt chunk size, `1` to `2,048` rows. |
 | `compile` | MLX | `true` (probed MoE without speculation), else `false` | Compile the decode step with `mlx_compile`. Ignored on CUDA. |
 | `compile_program_limit` | MLX | `8` | Compiled program key budget per adapter (minimum `1`). Refused on CUDA. |
-| `max_seqs` | MLX, CUDA | CUDA plain GGUF up to `8`; MLX compiled MoE `4`; else `1` | Concurrent decode sequences (`1` to `8`). Explicit `1` selects single-session execution; values above `1` require MoE routing without speculation (and `compile: true`, `prefill_chunk >= 4`, and funded budgets on MLX). |
+| `max_seqs` | MLX, CUDA | CUDA plain GGUF funded by the pool/context plan; MLX compiled MoE `4`; else `1` | Concurrent decode sequences (positive count on CUDA, `1` to `8` on MLX). Explicit `1` selects single-session execution; values above `1` require MoE routing without speculation (and `compile: true`, `prefill_chunk >= 4`, and funded budgets on MLX). |
 | `prefix_store_entries` | MLX, CUDA | MLX `6`, CUDA `6` (pooled) or `2` (single) | Saved prefixes kept when `prefix_reuse` is on (`1` to `4,096`). Honored by MLX and shared `LoopStep`; ignored by specialist `QwenResidentStep`. |
 | `weight_format` | CUDA | `gguf` | Checkpoint format (`gguf` only; `exl3` and other values are refused). |
 | `gguf_sha256` | CUDA GGUF | off | Expected 64-hex-digit SHA-256 of the GGUF file. Refused on MLX. See [content pinning](#gguf-content-pinning-cuda). |
@@ -153,7 +153,7 @@ Options for Nemotron Bolt E4B (`family: "gemma4"`).
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `max_seqs` | `"auto"` (up to `4`) | Concurrent decode sequences (`1` to `8`, or `"auto"`). Values above `1` disable single-token CUDA graph capture. |
+| `max_seqs` | `"auto"` (funded by the session pool) | Concurrent decode sequences (positive count, or `"auto"`). Values above `1` disable single-token CUDA graph capture; decode windows still execute in exact chunks of at most eight rows. |
 | `prompt_rows` | device-derived | Prompt tokens processed per prefill chunk (`8` to `4,096`). |
 | `kv_cache` | on (`$XDG_CACHE_HOME/fifi/kv`) | Disk prefix cache options (`dir`, `quota_bytes`, `enabled`). |
 

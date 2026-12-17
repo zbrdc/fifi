@@ -821,14 +821,14 @@ mod device {
             // its fixed local sliding-window rings and window buffers.
             cost.per_position = 0;
         }
+        let ceiling = (model.pool().total() / INITIAL_CELLS).max(1);
         let inputs = SeqInputs {
             free,
             headroom: crate::family::mem::DEVICE.bolt_headroom,
             cost,
             context: INITIAL_CELLS as u64,
-            row_cap: hybrid_kv::WINDOW_MAX_SEQS_8,
-            ceiling: hybrid_kv::WINDOW_MAX_SEQS_8
-                .min((model.pool().total() / INITIAL_CELLS).max(1)),
+            row_cap: ceiling,
+            ceiling,
         };
         plan_seqs(inputs, seqs.explicit())
     }
@@ -918,7 +918,7 @@ mod device {
                     );
                 }
                 if plan.seqs > 1 {
-                    model.reserve_window(plan.seqs)?;
+                    model.reserve_window(plan.seqs.min(Bolt::WINDOW_ROWS))?;
                     if model.graph_mode.active() {
                         eprintln!(
                             "gemma4 bolt: {} sessions share the model; single-active-session decode uses the CUDA graph and concurrent windows run eagerly",

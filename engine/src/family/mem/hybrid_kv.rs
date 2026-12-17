@@ -135,8 +135,7 @@ pub(crate) fn window_batch_policy() -> BatchPolicy {
     }
 }
 
-/// Standard 8-row decode-window session cap and descending `[64, 32, 16, 8]` prefill chunk ladder.
-pub(crate) const WINDOW_MAX_SEQS_8: usize = 8;
+/// Descending `[64, 32, 16, 8]` prefill chunk ladder; its bottom rung is the kernel window width.
 pub(crate) const WINDOW_PREFILL_LADDER_64_TO_8: &[usize] = &[64, 32, 16, 8];
 
 /// Resolved session count (`None` = auto, `Some(n)` = fixed) and optional startup log note when
@@ -266,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn the_default_plans_four_sessions_on_a_6_gb_card_and_eight_on_an_8_gb_card() {
+    fn the_default_plans_what_the_card_funds_without_a_session_cap() {
         use crate::family::seq_plan::{SeqInputs, plan_seqs};
         let mib = |value: f64| (value * f64::from(1u32 << 20)) as u64;
         let cost = spec_hybrid_seq_cost(&NEMOTRON_BOLT_E4B, 8).expect("cost");
@@ -274,21 +273,22 @@ mod tests {
         let first_session = cost.per_position * 32_768 + (cost.fixed - fixed_seq);
         let plan = |card_mib: f64| {
             let free = mib(card_mib - 300.0 - 4_033.5 - 9.0) - first_session;
+            let ceiling = 64;
             plan_seqs(
                 SeqInputs {
                     free,
                     headroom: crate::family::mem::DEVICE.bolt_headroom,
                     cost,
                     context: 32_768,
-                    row_cap: WINDOW_MAX_SEQS_8,
-                    ceiling: WINDOW_MAX_SEQS_8,
+                    row_cap: ceiling,
+                    ceiling,
                 },
                 None,
             )
             .expect("plan")
         };
         assert_eq!(plan(6_144.0).seqs, 4);
-        assert_eq!(plan(8_192.0).seqs, 8);
+        assert_eq!(plan(8_192.0).seqs, 11);
     }
 
     #[test]

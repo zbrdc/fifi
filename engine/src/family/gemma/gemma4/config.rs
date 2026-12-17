@@ -6,7 +6,7 @@ use crate::{EngError, checkpoint_json::UniqueValue};
 const ARCHITECTURE: &str = "Gemma4UnifiedForConditionalGeneration";
 const BOLT_ARCHITECTURE: &str = "Gemma4ForConditionalGeneration";
 
-/// How many sessions the Bolt engine serves at once: an explicit count from 1 to 8, or `auto`
+/// How many sessions the Bolt engine serves at once: an explicit positive count, or `auto`
 /// (the default), which asks the sequence planner for the count the free device memory funds
 /// after the first session. Sessions are allocated when requests need them, so a lone client
 /// holds one session and the window rows of the plan.
@@ -65,17 +65,17 @@ impl TryFrom<RawMaxSeqs> for MaxSeqs {
 
     fn try_from(raw: RawMaxSeqs) -> Result<Self, String> {
         match raw {
-            RawMaxSeqs::Count(count) if (1..=8).contains(&count) => Ok(Self::Count(count as usize)),
+            RawMaxSeqs::Count(count) if count >= 1 => Ok(Self::Count(count as usize)),
             RawMaxSeqs::Word(word) if word == "auto" => Ok(Self::Auto),
-            RawMaxSeqs::Count(other) => {
-                Err(format!("max_seqs accepts 1 to 8 or \"auto\", got {other}"))
-            }
-            RawMaxSeqs::Word(other) => Err(format!(
-                "max_seqs accepts 1 to 8 or \"auto\", got {other:?}"
+            RawMaxSeqs::Count(other) => Err(format!(
+                "max_seqs accepts 1 or more, or \"auto\", got {other}"
             )),
-            RawMaxSeqs::Other(other) => {
-                Err(format!("max_seqs accepts 1 to 8 or \"auto\", got {other}"))
-            }
+            RawMaxSeqs::Word(other) => Err(format!(
+                "max_seqs accepts 1 or more, or \"auto\", got {other:?}"
+            )),
+            RawMaxSeqs::Other(other) => Err(format!(
+                "max_seqs accepts 1 or more, or \"auto\", got {other}"
+            )),
         }
     }
 }

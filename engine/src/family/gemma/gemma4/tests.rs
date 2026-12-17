@@ -1591,10 +1591,9 @@ fn the_allocation_geometry_matches_the_budget_derivation() {
         Some(rings),
         hybrid_kv::spec_ring_kv8_bytes(&NEMOTRON_BOLT_E4B, 8)
     );
-    assert_eq!(hybrid_kv::WINDOW_MAX_SEQS_8, Bolt::WINDOW_ROWS);
     assert_eq!(
         hybrid_kv::WINDOW_PREFILL_LADDER_64_TO_8.last(),
-        Some(&hybrid_kv::WINDOW_MAX_SEQS_8)
+        Some(&Bolt::WINDOW_ROWS)
     );
     assert!(
         hybrid_kv::WINDOW_PREFILL_LADDER_64_TO_8

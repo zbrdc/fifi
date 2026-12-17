@@ -2018,20 +2018,21 @@ mod tests {
         assert_eq!(format!("{:?}", seqs(r#"{"max_seqs": "auto"}"#)), "Auto");
         assert_eq!(format!("{:?}", seqs("{}")), "Auto");
         assert_eq!(format!("{:?}", seqs(r#"{"max_seqs": 1}"#)), "Count(1)");
+        assert_eq!(format!("{:?}", seqs(r#"{"max_seqs": 9}"#)), "Count(9)");
+        assert_eq!(format!("{:?}", seqs(r#"{"max_seqs": 16}"#)), "Count(16)");
     }
 
     #[test]
-    fn a_gemma4_session_count_outside_the_kernel_rows_is_rejected() {
+    fn a_gemma4_session_count_below_one_is_rejected() {
         for bad in [
             r#"{"max_seqs": 0}"#,
-            r#"{"max_seqs": 9}"#,
             r#"{"max_seqs": -1}"#,
             r#"{"max_seqs": 2.5}"#,
             r#"{"max_seqs": "many"}"#,
             r#"{"max_seqs": true}"#,
         ] {
             let text = message(load(&gemma4_entry(bad)));
-            assert!(text.contains("accepts 1 to 8"), "{bad}: {text}");
+            assert!(text.contains("accepts 1 or more"), "{bad}: {text}");
         }
         let text = message(load(&gemma4_entry(r#"{"max_seqs": 2, "extra": 1}"#)));
         assert!(text.contains("extra"), "{text}");

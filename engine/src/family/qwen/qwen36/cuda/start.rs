@@ -1222,11 +1222,9 @@ fn session_plan(settings: &Q36Settings, device_first: bool) -> Option<usize> {
         && settings.kv_offload_host_bytes.is_none()
         && !device_first
         && !super::sparse_exec::armed();
-    plain.then_some(DEFAULT_SESSION_CAP)
+    // No fixed session cap: the context and memory planner funds the live count.
+    plain.then_some(usize::MAX)
 }
-
-/// The most sessions a default start serves; the pool decides how many are live.
-const DEFAULT_SESSION_CAP: usize = 8;
 
 fn p2p_host_expert_bytes(name: &str, value: Option<&std::ffi::OsStr>) -> Result<u64, EngError> {
     match value {

@@ -881,9 +881,9 @@ fn admit(shape: &HostShape, rules: &Q36Rules) -> Result<()> {
             rules.context_limit, rules.session_cap
         )));
     }
-    if !(1..=8).contains(&rules.max_seqs) || (rules.max_seqs > 1 && !rules.compile) {
+    if rules.max_seqs == 0 || (rules.max_seqs > 1 && !rules.compile) {
         return Err(EngError::BadRequest(
-            "Qwen decode windows need max_seqs in 1..=8 and compile on above one".into(),
+            "Qwen decode windows need max_seqs at least 1 and compile on above one".into(),
         ));
     }
     if rules.max_seqs > 1 {

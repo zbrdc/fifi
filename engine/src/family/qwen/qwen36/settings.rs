@@ -215,7 +215,8 @@ pub(crate) struct Q36Options {
     /// MLX-only distinct compiled programs per adapter, positive and addressable. Default 8.
     /// Raising this budget is opt-in and does not enable compilation.
     pub(crate) compile_program_limit: Option<usize>,
-    /// Concurrent MLX sessions, from 1 to 8. The default is 1; larger windows require compile.
+    /// Concurrent sessions, from 1 or more on CUDA (bounded by the pool and context planner)
+    /// and from 1 to 8 on MLX. The default is 1; larger windows require compile.
     pub(crate) max_seqs: Option<usize>,
     /// The exact LRU entry count of the prefix store of a `prefix_reuse` engine, as the operator's
     /// OPT-IN override. The default for every spec stays the fixed six - an entry's real cost grows
@@ -1461,7 +1462,16 @@ impl Q36Settings {
             Some(value) => crate::kernels::ProgramLimit::new(value)?,
             None => crate::kernels::ProgramLimit::default(),
         };
-        let max_seqs_given = ranged("max_seqs", options.max_seqs, 1, 1, 8)?;
+        let max_seqs_given = match options.max_seqs {
+            None => 1,
+            Some(0) => return Err(bad("max_seqs must be at least 1, found 0".into())),
+            Some(value) if backend == Backend::Cuda || value <= 8 => value,
+            Some(value) => {
+                return Err(bad(format!(
+                    "max_seqs must be between 1 and 8 on MLX, found {value}"
+                )));
+            }
+        };
         // The shipped Mac profile turns the compiled decode blocks on. A host-derived start does
         // the same for the MoE family, except under speculation, whose windows the compiled
         // blocks were not measured with.
@@ -3058,9 +3068,21 @@ mod tests {
         options.prefill_chunk = Some(1);
         assert!(message(settings(Some(&options), &env)).contains("prefill_chunk"));
         options.prefill_chunk = Some(2);
-        for value in [0, 9] {
+        options.max_seqs = Some(0);
+        assert!(message(settings(Some(&options), &env)).contains("max_seqs"));
+        for value in [9, 16, 64] {
+            let cuda = Q36Options {
+                max_seqs: Some(value),
+                ..with_limit()
+            };
+            assert_eq!(
+                settings_for(Some(&cuda), &env, Backend::Cuda)
+                    .unwrap()
+                    .max_seqs,
+                value
+            );
             options.max_seqs = Some(value);
-            assert!(message(settings(Some(&options), &env)).contains("max_seqs"));
+            assert!(message(settings_for(Some(&options), &env, Backend::Mlx)).contains("max_seqs"));
         }
         for value in [
             serde_json::json!(-1),
