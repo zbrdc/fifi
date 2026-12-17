@@ -1183,12 +1183,16 @@ fn card_runs_the_routed_expert_model_of_the_lineage() {
 /// through the file's tokenizer, else 64 hashed ids of seed 16; `FIFI_WINDOW_PARITY_TOKENS`
 /// caps them) in one-row steps, which take the served decode, and in windows of
 /// each `FIFI_WINDOW_PARITY_KS` (default `1,2,8,9,14,16`), every window on a fresh step through
-/// the multi-row trunk pass a pooled window takes. The step here is full-resident, every arm on
-/// a fresh step over the loaded weights. With `FIFI_WINDOW_PARITY_SOLO_K=<k>` the test runs one
+/// the prompt chunk driver (`LoopStep::prefill`); k consecutive tokens of one sequence in one
+/// step. Production's pooled decode window (`step_parts_drawn`: several sequences, one token
+/// each) is not what this test runs. The step here is full-resident, every arm on a fresh step
+/// over the loaded weights. With `FIFI_WINDOW_PARITY_SOLO_K=<k>` the test runs one
 /// window size per process on the served loader itself (`serve::load_card_step`, the evict store
 /// or the full residency as the environment resolves it, `FIFI_WINDOW_PARITY_SESSIONS` pooled
 /// sessions, default 16) and writes that arm alone; `scripts/window_parity_merge.py` compares
-/// the arms of such runs. With `FIFI_WINDOW_PARITY_OUT` set, the receipt `<prefix>.parity.json`
+/// the arms of such runs. With `FIFI_WINDOW_PARITY_SOLO_START=s` as well, the first `s` ids take
+/// one-row steps and the windows begin at `s`; `<prefix>.k<k>` then holds the rows from `s`.
+/// With `FIFI_WINDOW_PARITY_OUT` set, the receipt `<prefix>.parity.json`
 /// holds every position's row hash, the differing positions and greedy flips of each window
 /// against the one-row arm, the routed dispatches and the MoE evict counters; `<prefix>.ids` and
 /// `<prefix>.k<K>` hold the ids and each arm's f32 rows for another engine's comparison. Not a
@@ -1268,6 +1272,31 @@ fn card_records_where_windows_leave_the_served_decodes_bits() {
         let (vocab, hidden) = (model.shape.vocab, model.shape.hidden);
         let mut card = CardDevice::new_for_shape(step, &gguf, vocab, hidden, 0).unwrap();
         let ids = ids_of(vocab);
+        let start: usize =
+            std::env::var("FIFI_WINDOW_PARITY_SOLO_START").map_or(0, |v| v.parse().unwrap());
+        if start > 0 {
+            // `FIFI_WINDOW_PARITY_SOLO_START=s`: the first s ids one row at a time, then windows
+            // of k from s. `<prefix>.k<k>` holds the rows from s; compare them with a one-row
+            // receipt's rows at the same offset.
+            let rows =
+                window_parity::arm_from(&mut card, &mut CardDevice::window_rows, &ids, k, start)
+                    .unwrap();
+            if let Some(prefix) = prefix.as_deref() {
+                let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+                std::fs::write(format!("{prefix}.ids"), bytes).unwrap();
+                let bytes: Vec<u8> = rows
+                    .iter()
+                    .flatten()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                std::fs::write(format!("{prefix}.k{k}"), bytes).unwrap();
+            }
+            eprintln!(
+                "window parity k={k} from {start} (solo, {sessions} sessions): {} rows",
+                rows.len()
+            );
+            return;
+        }
         let (arm, rows) =
             window_parity::arm(&mut card, &mut CardDevice::window_rows, &ids, k).unwrap();
         eprintln!(

@@ -219,6 +219,28 @@ pub(crate) fn arm<S: DeviceStep>(
     arm_replaying(step, rows_of, ids, k, replay)
 }
 
+/// One arm whose first `start` ids take one-row steps on `step` and whose windows of `k` begin
+/// at `start`: sets a window's own numerics apart from the state earlier windows left behind.
+/// Returns the rows from `start`; `start` must leave at least one row.
+pub(crate) fn arm_from<S: DeviceStep>(
+    step: &mut S,
+    rows_of: &mut impl FnMut(&mut S, &[u32], usize) -> Result<WindowRows, EngError>,
+    ids: &[u32],
+    k: usize,
+    start: usize,
+) -> Result<WindowRows, EngError> {
+    if start >= ids.len() {
+        return Err(EngError::BadRequest(format!(
+            "the start {start} leaves no row of the {} ids",
+            ids.len()
+        )));
+    }
+    for (pos, id) in ids[..start].iter().enumerate() {
+        rows_of(step, std::slice::from_ref(id), pos)?;
+    }
+    windows(step, rows_of, ids, start, k, None, &mut None)
+}
+
 fn arm_replaying<S: DeviceStep>(
     step: &mut S,
     rows_of: &mut impl FnMut(&mut S, &[u32], usize) -> Result<WindowRows, EngError>,
@@ -441,6 +463,35 @@ mod tests {
             &[1, 2, 8, 9, 16],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn an_arm_from_steps_its_prefix_one_row_at_a_time_then_windows_from_the_start() {
+        let ids: Vec<u32> = (0..8).collect();
+        let mut calls = Vec::new();
+        let mut recording = |step: &mut FakeStep, tokens: &[u32], pos: usize| {
+            calls.push((tokens.to_vec(), pos));
+            fake_rows(step, tokens, pos)
+        };
+        let mut step = FakeStep::new(0.0, usize::MAX, None);
+        let rows = arm_from(&mut step, &mut recording, &ids, 2, 3).unwrap();
+        assert_eq!(rows.len(), 5);
+        // A start past the last id refuses before any step.
+        assert!(matches!(
+            arm_from(&mut step, &mut recording, &ids, 2, 8),
+            Err(EngError::BadRequest(_))
+        ));
+        assert_eq!(
+            calls,
+            vec![
+                (vec![0], 0),
+                (vec![1], 1),
+                (vec![2], 2),
+                (vec![3, 4], 3),
+                (vec![5, 6], 5),
+                (vec![7], 7),
+            ]
+        );
     }
 
     #[test]
