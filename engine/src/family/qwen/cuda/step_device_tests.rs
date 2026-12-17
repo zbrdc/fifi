@@ -11999,3 +11999,49 @@ fn flint_v1_1_residency_and_stage1_packed_kv_screening() {
         }
     }
 }
+
+#[test]
+fn loopstep_open_planned_records_and_validates_kv_tier_plan() {
+    use super::step::LoopStep;
+    use crate::family::mem::DEVICE;
+    use crate::family::mem::resource_ledger::ResourceLedger;
+
+    if !device_present("loopstep_open_planned_records_and_validates_kv_tier_plan") {
+        return;
+    }
+
+    let f: &'static SynthG4Fixture = Box::leak(Box::new(SynthG4Fixture::open()));
+    let keep_free = DEVICE.runtime_overhead_floor;
+    let step = LoopStep::open_planned(
+        Rc::clone(&f.ctx),
+        &f.loaded,
+        &f.model,
+        f.routing,
+        SYNTH_CEILING_ROWS,
+        Some(SYNTH_CEILING_ROWS),
+        keep_free,
+    )
+    .expect("open_planned synthetic g4");
+    let tier = step
+        .planned_tier_plan()
+        .expect("open_planned must populate StepKvTierPlan");
+    assert_eq!(tier.rows, step.cache_rows());
+    assert_eq!(tier.device_positions, step.cache_rows() as u64);
+    assert_eq!(tier.host_positions, 0);
+    assert_eq!(tier.local_nvme_positions, 0);
+
+    // Fits a discrete ledger with sufficient headroom, and fails closed when tight.
+    let ample = ResourceLedger::discrete(tier.device_kv_bytes + keep_free, 0);
+    tier.validate_against_resource_ledger(&ample)
+        .expect("ample discrete ledger validates planned step tier");
+    if tier.device_kv_bytes > 1 {
+        let tight = ResourceLedger::discrete(tier.device_kv_bytes - 1, 0);
+        assert!(
+            matches!(
+                tier.validate_against_resource_ledger(&tight),
+                Err(EngError::MemoryPlan(_))
+            ),
+            "tight discrete ledger must refuse planned step KV tier"
+        );
+    }
+}

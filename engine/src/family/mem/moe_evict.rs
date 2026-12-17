@@ -834,6 +834,23 @@ impl MoeEvictConfig {
         self
     }
 
+    /// Emits the standard CUDA initialization notice describing resolved eviction configuration.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn log_armed(&self, family: &str, routed_layers: usize) {
+        eprintln!(
+            "{family} cuda: moe_evict armed (source={}, policy={} [{}], async_stage={}, layers={}, decode_budget={:.0} us/tok, prefill_budget={} MiB/1K, max_pct={}%, max_layers_pct={}%)",
+            self.resolution_source(),
+            self.policy.as_str(),
+            self.policy_resolution_source(),
+            self.async_cold_staging,
+            routed_layers,
+            self.decode_reload_budget_us_per_token,
+            self.prefill_pcie_budget_bytes_per_k_tokens >> 20,
+            self.max_evict_pct,
+            self.max_evicted_layers_pct,
+        );
+    }
+
     /// Resolves unset `FIFI_MOE_EVICT` and `FIFI_MOE_EVICT_POLICY` through
     /// `env_override.unwrap_or(qualified_default)` against [`MoeEvictPathDescriptor`].
     /// Explicit overrides (`=0`, `=1`, `=static`, etc.) always take precedence.

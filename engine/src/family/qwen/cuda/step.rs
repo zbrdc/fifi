@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use crate::EngError;
 use crate::family::mem::moe_evict::MoeEvictReport;
-use crate::family::mem::moe_heat::{MoeHeatGeometry, MoeHeatReport};
+use crate::family::mem::moe_heat::MoeHeatReport;
 use crate::family::mem::resource_ledger::{PooledKvVmmTelemetryInput, ResourceLedger};
 use crate::family::project::cuda::CudaWeights;
 use crate::family::session::Kept;
@@ -68,7 +68,7 @@ use crate::family::step::cow_kv::{
 };
 use crate::family::step::dormant_exec::{
     self, DormantExecConfig, DormantMode, DormantPhysicalPlan, DormantSessionGuard,
-    StepDormantExecutor, StepPlanSpec, plan_step_rows,
+    StepDormantExecutor, StepPlanSpec, plan_step_rows_for_store,
 };
 #[cfg(test)]
 use crate::family::step::dormant_exec::{DormantStepReport, step_bytes_per_position};
@@ -728,14 +728,21 @@ impl<'a> LoopStep<'a> {
     /// returned to its owner; the next owner boundary publishes them through the existing slot.
     pub(crate) fn set_planned_admission(
         &mut self,
-        tier_plan: Option<dormant_exec::StepKvTierPlan>,
-        categories: Option<(u64, u64, u64)>,
-    ) {
-        self.planned_tier_plan = tier_plan;
+        planned: &dormant_exec::PlannedStepRows,
+    ) -> Result<(), EngError> {
+        let categories = dormant_exec::step_planned_categories_if(
+            &self.spec,
+            planned.rows,
+            planned.q8_kv,
+            planned.tier_plan.is_some(),
+        )?;
+        self.funded_sessions = Some(planned.funded_sessions);
+        self.planned_tier_plan = planned.tier_plan;
         self.planned_categories = categories;
-        if tier_plan.is_some() || categories.is_some() {
+        if planned.tier_plan.is_some() || categories.is_some() {
             self.accounting.mark_dirty();
         }
+        Ok(())
     }
 
     /// This step's accounting publication point, for the owner thread to publish into.
@@ -1221,7 +1228,7 @@ impl<'a> LoopStep<'a> {
                 prog_kv::initial_budget_for_progressive_kv(requested, trained)?
             };
         let floor = plan_requested.unwrap_or(plan_trained).min(prefill_rows);
-        let planned = plan_step_rows(
+        let planned = plan_step_rows_for_store(
             &ctx,
             &plan_spec,
             plan_trained,
@@ -1231,6 +1238,7 @@ impl<'a> LoopStep<'a> {
             prefill_rows,
             sessions,
             exact_sessions,
+            expert_store.as_ref(),
             |q8| {
                 let mut probe_none = None;
                 let desc = build_spec(q8)?;
@@ -1259,8 +1267,8 @@ impl<'a> LoopStep<'a> {
             desc,
             planned.rows,
             planned.q8_kv,
-            planned.dormant,
-            planned.dormant_plan,
+            planned.dormant.clone(),
+            (planned.dormant_plan, planned.tier_plan),
             expert_store,
             has_external_routed,
             max_ceiling,
@@ -1268,17 +1276,7 @@ impl<'a> LoopStep<'a> {
             None,
             (planned.funded_sessions, keep_free),
         )?;
-        step.funded_sessions = Some(planned.funded_sessions);
-        let planned_categories = if planned.tier_plan.is_some() {
-            Some(dormant_exec::step_planned_category_bytes(
-                &step.spec,
-                planned.rows,
-                planned.q8_kv,
-            )?)
-        } else {
-            None
-        };
-        step.set_planned_admission(planned.tier_plan, planned_categories);
+        step.set_planned_admission(&planned)?;
         step.emit_fallback_telemetry();
         Ok(step)
     }
@@ -1566,7 +1564,7 @@ impl<'a> LoopStep<'a> {
             cache_rows,
             q8_kv,
             dormant_cfg,
-            None,
+            (None, None),
             expert_store,
             external_routed,
             trained_ceiling_cells,
@@ -1584,7 +1582,10 @@ impl<'a> LoopStep<'a> {
         cache_rows: usize,
         q8_kv: bool,
         dormant_cfg: Option<DormantExecConfig>,
-        dormant_plan: Option<DormantPhysicalPlan>,
+        (dormant_plan, planned_tier_plan): (
+            Option<DormantPhysicalPlan>,
+            Option<dormant_exec::StepKvTierPlan>,
+        ),
         expert_store: &mut Option<CompactedExpertStore>,
         external_routed: bool,
         trained_ceiling_cells: usize,
@@ -1686,12 +1687,11 @@ impl<'a> LoopStep<'a> {
             && has_gate
             && !is_packed
             && !attn_slot_window.iter().any(Option::is_some);
-        let vmm_switch_cfg = VmmSwitchConfig::from_env()?;
-        let vmm_ledger = crate::family::step::expert_store::resolve_shared_vmm_ledger(
+        let (vmm_switch_cfg, vmm_ledger) = dormant_exec::resolve_vmm_ledger_and_validate_tier(
             &ctx,
-            vmm_switch_cfg,
             cache_rows > 1,
             expert_store.as_ref(),
+            planned_tier_plan.as_ref(),
         )?;
         let (state, dormant, cow_pool, active_cow) = open_step_state_cow_or_dormant(
             &ctx,
@@ -1755,14 +1755,16 @@ impl<'a> LoopStep<'a> {
                     spec.head_dim,
                     kv_pair,
                 )?;
-                let geom = MoeHeatGeometry::with_default_granule(
+                StepMoeHeat::open_with_default_granule(
+                    &ctx,
+                    family,
                     routed_count,
                     moe_dims.experts,
                     moe_dims.used,
                     expert_bytes,
                     kv_bytes_per_cell,
-                );
-                StepMoeHeat::from_env_or_gpu(&ctx, family, geom, expert_store.is_some())?
+                    expert_store.is_some(),
+                )?
             }
             _ => None,
         };

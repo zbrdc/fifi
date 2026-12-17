@@ -580,13 +580,6 @@ impl TierPlan {
     /// Deducts settled Host RAM KV (`kv_placement.host_bytes`) from host headroom before
     /// selecting the expert store tier (`Inclusive`, `Exclusive`, or `Disk`) so active multi-tier
     /// KV and pinned expert weights never double-count or overcommit Host RAM.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "tier-aware multi-tier KV admission contract (Slice R3.4)"
-        )
-    )]
     pub(crate) fn new_joint_with_kv_tiers(
         inputs: &TierInputs,
         staging: Option<TierStagingSpec>,
@@ -739,15 +732,26 @@ impl TierPlan {
         allow_nvme_kv: bool,
     ) -> KvTierSpec {
         let is_unified = ledger.topology().is_unified();
+        let accel_avail = ledger.domain_headroom(super::PhysicalMemoryDomain::DiscreteDevice);
+        let effective_vram_cap = if is_unified {
+            Some(vram_kv_cap_bytes.map_or(accel_avail, |cap| cap.min(accel_avail)))
+        } else {
+            vram_kv_cap_bytes.map(|cap| cap.min(accel_avail))
+        };
         let host_domain = if is_unified {
             super::PhysicalMemoryDomain::UnifiedMemory
         } else {
             super::PhysicalMemoryDomain::HostRam
         };
+        let host_headroom = ledger.domain_headroom(host_domain);
         KvTierSpec {
-            vram_kv_cap_bytes,
+            vram_kv_cap_bytes: effective_vram_cap,
             host_kv_allowed: if allow_host_kv {
-                ledger.domain_headroom(host_domain)
+                if is_unified {
+                    host_headroom.saturating_sub(effective_vram_cap.unwrap_or(0))
+                } else {
+                    host_headroom
+                }
             } else {
                 0
             },
@@ -1257,7 +1261,13 @@ impl ContextBudget {
         self.geometry
     }
 
-    pub(crate) fn plan_at(&self, positions: u64, format: KvFormat) -> Result<TierPlan, EngError> {
+    pub(crate) fn plan_at_with(
+        &self,
+        positions: u64,
+        format: KvFormat,
+        kv_tiers: KvTierSpec,
+        ledger: Option<&super::ResourceLedger>,
+    ) -> Result<TierPlan, EngError> {
         if positions == 0 {
             return Err(refuse_context(
                 self.label,
@@ -1273,11 +1283,56 @@ impl ContextBudget {
                 self.index_format,
             )?,
         };
-        TierPlan::new(&inputs)
+        let plan =
+            TierPlan::new_joint_with_kv_tiers(&inputs, None, JointTieredMode::Legacy, kv_tiers)?;
+        if let Some(ledger) = ledger {
+            plan.validate_against_resource_ledger(ledger)?;
+        }
+        Ok(plan)
+    }
+
+    pub(crate) fn plan_at(&self, positions: u64, format: KvFormat) -> Result<TierPlan, EngError> {
+        self.plan_at_with(positions, format, KvTierSpec::vram_only(), None)
+    }
+
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "tier-aware ContextBudget planning against ResourceLedger (Slice R3.4)"
+        )
+    )]
+    pub(crate) fn plan_at_with_ledger(
+        &self,
+        positions: u64,
+        format: KvFormat,
+        ledger: &super::ResourceLedger,
+        vram_kv_cap_bytes: Option<u64>,
+        allow_host_kv: bool,
+        allow_nvme_kv: bool,
+    ) -> Result<TierPlan, EngError> {
+        let kv_tiers = TierPlan::kv_tier_spec_from_ledger(
+            ledger,
+            vram_kv_cap_bytes,
+            allow_host_kv,
+            allow_nvme_kv,
+        );
+        self.plan_at_with(positions, format, kv_tiers, Some(ledger))
     }
 
     fn meets(&self, positions: u64, format: KvFormat, min_slots: usize) -> bool {
-        self.plan_at(positions, format)
+        self.meets_with(positions, format, min_slots, KvTierSpec::vram_only(), None)
+    }
+
+    fn meets_with(
+        &self,
+        positions: u64,
+        format: KvFormat,
+        min_slots: usize,
+        kv_tiers: KvTierSpec,
+        ledger: Option<&super::ResourceLedger>,
+    ) -> bool {
+        self.plan_at_with(positions, format, kv_tiers, ledger)
             .is_ok_and(|plan| plan.slots_per_layer() >= min_slots)
     }
 
@@ -1287,21 +1342,34 @@ impl ContextBudget {
         min_slots: usize,
         limit: u64,
     ) -> Option<u64> {
+        self.largest_context_with(format, min_slots, limit, KvTierSpec::vram_only(), None)
+    }
+
+    pub(crate) fn largest_context_with(
+        &self,
+        format: KvFormat,
+        min_slots: usize,
+        limit: u64,
+        kv_tiers: KvTierSpec,
+        ledger: Option<&super::ResourceLedger>,
+    ) -> Option<u64> {
         let top = u32::try_from(limit / CONTEXT_GRANULE * CONTEXT_GRANULE).ok()?;
         if top < CONTEXT_SEARCH_STEP {
             return None;
         }
         crate::family::card_fit::longest_where(top, &|positions: u32| {
-            self.meets(u64::from(positions), format, min_slots)
+            self.meets_with(u64::from(positions), format, min_slots, kv_tiers, ledger)
         })
         .map(u64::from)
     }
 
-    pub(crate) fn resolve(
+    pub(crate) fn resolve_with(
         &self,
         requested: u64,
         format: KvFormat,
         min_slots: usize,
+        kv_tiers: KvTierSpec,
+        ledger: Option<&super::ResourceLedger>,
     ) -> Result<ContextPlan, EngError> {
         if !format.has_kernels() {
             return Err(refuse_context(
@@ -1310,19 +1378,20 @@ impl ContextBudget {
             ));
         }
         let shortfall = |detail: String| {
-            let longest = match self.largest_context(format, min_slots, requested) {
-                Some(positions) => {
-                    format!("the longest context with {min_slots} slots is {positions}")
-                }
-                None => format!("no context keeps {min_slots} slots"),
-            };
+            let longest =
+                match self.largest_context_with(format, min_slots, requested, kv_tiers, ledger) {
+                    Some(positions) => {
+                        format!("the longest context with {min_slots} slots is {positions}")
+                    }
+                    None => format!("no context keeps {min_slots} slots"),
+                };
             refuse_context(
                 self.label,
                 format!("{requested} positions {detail}; {longest}"),
             )
         };
         let plan = self
-            .plan_at(requested, format)
+            .plan_at_with(requested, format, kv_tiers, ledger)
             .map_err(|error| shortfall(format!("are refused ({})", error.describe())))?;
         if plan.slots_per_layer() < min_slots {
             return Err(shortfall(format!(
@@ -1336,6 +1405,45 @@ impl ContextBudget {
             index_format: self.index_format,
             plan,
         })
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        requested: u64,
+        format: KvFormat,
+        min_slots: usize,
+    ) -> Result<ContextPlan, EngError> {
+        self.resolve_with(requested, format, min_slots, KvTierSpec::vram_only(), None)
+    }
+
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "tier-aware ContextBudget resolution against ResourceLedger (Slice R3.4)"
+        )
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors StreamedMoeLoadPlan/TierPlan explicit ledger tier flags"
+    )]
+    pub(crate) fn resolve_with_ledger(
+        &self,
+        requested: u64,
+        format: KvFormat,
+        min_slots: usize,
+        ledger: &super::ResourceLedger,
+        vram_kv_cap_bytes: Option<u64>,
+        allow_host_kv: bool,
+        allow_nvme_kv: bool,
+    ) -> Result<ContextPlan, EngError> {
+        let kv_tiers = TierPlan::kv_tier_spec_from_ledger(
+            ledger,
+            vram_kv_cap_bytes,
+            allow_host_kv,
+            allow_nvme_kv,
+        );
+        self.resolve_with(requested, format, min_slots, kv_tiers, Some(ledger))
     }
 
     pub(crate) fn curve(
@@ -1404,13 +1512,17 @@ impl StreamedMoeLoadPlan {
         &self.budget
     }
 
-    pub(crate) fn at_context(
+    pub(crate) fn at_context_with(
         &self,
         requested: u64,
         format: KvFormat,
         min_slots: usize,
+        kv_tiers: KvTierSpec,
+        ledger: Option<&super::ResourceLedger>,
     ) -> Result<LoadPlan, EngError> {
-        let context = self.budget.resolve(requested, format, min_slots)?;
+        let context = self
+            .budget
+            .resolve_with(requested, format, min_slots, kv_tiers, ledger)?;
         let kv_bytes = requested
             .checked_mul(self.budget.geometry().position_bytes_with_index_format(
                 self.budget.label,
@@ -1428,6 +1540,74 @@ impl StreamedMoeLoadPlan {
             ngram_bytes: self.ngram_bytes,
             kv_bytes,
         })
+    }
+
+    pub(crate) fn at_context(
+        &self,
+        requested: u64,
+        format: KvFormat,
+        min_slots: usize,
+    ) -> Result<LoadPlan, EngError> {
+        self.at_context_with(requested, format, min_slots, KvTierSpec::vram_only(), None)
+    }
+
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "tier-aware StreamedMoeLoadPlan resolution against ResourceLedger (Slice R3.4)"
+        )
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors ContextBudget/TierPlan explicit ledger tier flags"
+    )]
+    pub(crate) fn at_context_with_ledger(
+        &self,
+        requested: u64,
+        format: KvFormat,
+        min_slots: usize,
+        ledger: &super::ResourceLedger,
+        vram_kv_cap_bytes: Option<u64>,
+        allow_host_kv: bool,
+        allow_nvme_kv: bool,
+    ) -> Result<LoadPlan, EngError> {
+        let kv_tiers = TierPlan::kv_tier_spec_from_ledger(
+            ledger,
+            vram_kv_cap_bytes,
+            allow_host_kv,
+            allow_nvme_kv,
+        );
+        self.at_context_with(requested, format, min_slots, kv_tiers, Some(ledger))
+    }
+
+    #[cfg_attr(
+        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+        allow(
+            dead_code,
+            reason = "Linux CUDA Flash-Next startup validation against ResourceLedger (Slice R3.4)"
+        )
+    )]
+    pub(crate) fn at_context_with_facts(
+        &self,
+        requested: u64,
+        format: KvFormat,
+        min_slots: usize,
+        facts: &super::Facts,
+    ) -> Result<LoadPlan, EngError> {
+        let ledger = super::ResourceLedger::from_host_facts(
+            &facts.host,
+            facts.card_total(),
+            facts.card_free(),
+            0,
+        );
+        self.at_context_with(
+            requested,
+            format,
+            min_slots,
+            KvTierSpec::vram_only(),
+            Some(&ledger),
+        )
     }
 }
 
@@ -1859,6 +2039,229 @@ mod host_tests {
         ample_unified.set_local_nvme_capacity(Some(16 * GIB));
         plan.validate_against_resource_ledger(&ample_unified)
             .expect("fits unified ledger without double-counting");
+    }
+
+    #[test]
+    fn context_budget_and_streamed_load_plan_honor_discrete_and_unified_ledgers() {
+        use crate::family::mem::{
+            Facts, HostFacts, PhysicalMemoryDomain, ResourceLedger, ResourceOwnerKind,
+        };
+
+        let shape = TierShape {
+            layers: 4,
+            experts: 64,
+            top_k: 4,
+            expert_bytes: 64 * MIB,
+        };
+        let geom = KvGeometry {
+            cached_layers: 4,
+            heads_kv: 2,
+            head_dim: 512,
+            idx_dim: 0,
+            ratio: 4,
+        };
+        assert_eq!(geom.position_bytes(KvFormat::F16).unwrap(), 16 * 1024);
+
+        let inputs = TierInputs {
+            shape,
+            vram: VramBudget {
+                usable: 8 * GIB,
+                non_expert: 2 * GIB,
+                state: 64 * MIB,
+                arena: 256 * MIB,
+                desktop_reserve: 512 * MIB,
+            },
+            kv: KvPlan {
+                positions: 1,
+                bytes_per_position: 1,
+            },
+            host: HostFrame::with_default_terms(HostMemory::from_pair(64 * GIB, 48 * GIB)),
+            ring_backing_bytes: 256 * MIB,
+        };
+        let budget = ContextBudget::new_labeled("joint-test", inputs, geom);
+        let load_planner = StreamedMoeLoadPlan::from_geometry(
+            ("joint-test", "joint-test"),
+            shape,
+            geom,
+            (2 * GIB, 0, 0, 0),
+            inputs,
+        )
+        .unwrap();
+
+        let discrete = std::sync::Arc::new(ResourceLedger::discrete(8 * GIB, 24 * GIB));
+        discrete.set_local_nvme_capacity(Some(16 * GIB));
+
+        // 1. With 24 GiB Host RAM headroom, 7 GiB host_kv + 12 GiB cold_host = 19 GiB <= 24 GiB
+        //    admits and validates cleanly via `StreamedMoeLoadPlan::at_context_with_ledger`.
+        let load_host = load_planner
+            .at_context_with_ledger(524_288, KvFormat::F16, 16, &discrete, Some(GIB), true, true)
+            .expect("24 GiB Host RAM admits 7 GiB host KV + 12 GiB cold experts");
+        assert_eq!(load_host.context.plan.kv_vram_positions(), 65_536);
+        assert_eq!(load_host.context.plan.kv_host_positions(), 458_752);
+        assert_eq!(load_host.context.plan.kv_nvme_positions(), 0);
+        assert_eq!(load_host.context.plan.slots_per_layer(), 16);
+        assert_eq!(load_host.context.plan.cold_bytes(), 12 * GIB);
+        assert_eq!(load_host.kv_bytes, 524_288 * 16 * 1024);
+
+        // 2. Peer reserving 8 GiB Host RAM leaves 16 GiB < 7 GiB host_kv + 12 GiB cold_host
+        //    (19 GiB), so `validate_against_resource_ledger` fails closed instead of overcommitting.
+        let host_owner = discrete.register_owner(ResourceOwnerKind::SessionPark, "peer_host");
+        let peer_host = discrete
+            .try_reserve(
+                host_owner,
+                PhysicalMemoryDomain::HostRam,
+                crate::family::mem::ResourceCategory::GlobalKv,
+                8 * GIB,
+            )
+            .expect("peer host reserve");
+        assert!(
+            budget
+                .plan_at_with_ledger(524_288, KvFormat::F16, &discrete, Some(GIB), true, true)
+                .is_err()
+        );
+        drop(peer_host);
+
+        // 3. When all experts fit in VRAM (`cold_host == 0`), a 4 GiB Host RAM + 16 GiB LocalNvme
+        //    ledger automatically places 1 GiB in VRAM, 4 GiB in Host RAM, and spills the remaining
+        //    3 GiB (196,608 positions) to LocalNvme, and refuses if peer NVMe shrinks headroom < 3 GiB.
+        let resident_shape = TierShape {
+            layers: 4,
+            experts: 16,
+            top_k: 4,
+            expert_bytes: 64 * MIB,
+        };
+        let resident_budget = ContextBudget::new_labeled(
+            "joint-3tier",
+            TierInputs {
+                shape: resident_shape,
+                ..inputs
+            },
+            geom,
+        );
+        let three_tier = std::sync::Arc::new(ResourceLedger::discrete(8 * GIB, 4 * GIB));
+        three_tier.set_local_nvme_capacity(Some(16 * GIB));
+        let plan_3tier = resident_budget
+            .plan_at_with_ledger(524_288, KvFormat::F16, &three_tier, Some(GIB), true, true)
+            .expect("3-tier ledger admits 1 GiB VRAM + 4 GiB Host + 3 GiB NVMe");
+        assert_eq!(plan_3tier.kv_vram_positions(), 65_536);
+        assert_eq!(plan_3tier.kv_host_positions(), 262_144);
+        assert_eq!(plan_3tier.kv_nvme_positions(), 196_608);
+
+        let peer_owner = three_tier.register_owner(ResourceOwnerKind::SessionPark, "peer_nvme");
+        let peer_nvme = three_tier
+            .try_reserve(
+                peer_owner,
+                PhysicalMemoryDomain::LocalNvme,
+                crate::family::mem::ResourceCategory::GlobalKv,
+                14 * GIB,
+            )
+            .expect("peer nvme reserve");
+        assert!(
+            resident_budget
+                .resolve_with_ledger(
+                    524_288,
+                    KvFormat::F16,
+                    16,
+                    &three_tier,
+                    Some(GIB),
+                    true,
+                    true,
+                )
+                .is_err()
+        );
+        drop(peer_nvme);
+
+        // Unified memory honors both accelerator working-set ceiling and single combined pool.
+        let tight_uma = ResourceLedger::unified(24 * GIB, Some(4 * GIB));
+        tight_uma.set_local_nvme_capacity(Some(16 * GIB));
+        assert!(
+            budget
+                .resolve_with_ledger(
+                    524_288,
+                    KvFormat::F16,
+                    16,
+                    &tight_uma,
+                    Some(GIB),
+                    true,
+                    true
+                )
+                .is_err()
+        );
+
+        let fit_uma = ResourceLedger::unified(32 * GIB, Some(5 * GIB));
+        fit_uma.set_local_nvme_capacity(Some(16 * GIB));
+        let uma_spec_1g = TierPlan::kv_tier_spec_from_ledger(&fit_uma, Some(GIB), true, true);
+        assert_eq!(uma_spec_1g.vram_kv_cap_bytes, Some(GIB));
+        assert_eq!(uma_spec_1g.host_kv_allowed, 31 * GIB);
+        let uma_spec_6g = TierPlan::kv_tier_spec_from_ledger(&fit_uma, Some(6 * GIB), true, true);
+        assert_eq!(uma_spec_6g.vram_kv_cap_bytes, Some(5 * GIB));
+        assert_eq!(uma_spec_6g.host_kv_allowed, 27 * GIB);
+        let uma_load = load_planner
+            .at_context_with_ledger(524_288, KvFormat::F16, 16, &fit_uma, Some(GIB), true, true)
+            .expect("UMA working-set + pool admits 512K without double-counting");
+        assert_eq!(uma_load.context.plan.slots_per_layer(), 16);
+        assert_eq!(uma_load.context.plan.cold_bytes(), 12 * GIB);
+
+        // Facts-backed validation passes when Host + Card snapshot fits and refuses tight card.
+        let host = HostFacts::from_meminfo(
+            "facts-check",
+            &format!(
+                "MemTotal: {} kB\nMemAvailable: {} kB\n",
+                (64 * GIB) >> 10,
+                (48 * GIB) >> 10
+            ),
+            None,
+        )
+        .unwrap();
+        let small_load = StreamedMoeLoadPlan::from_geometry(
+            ("facts-test", "facts-test"),
+            TierShape {
+                layers: 2,
+                experts: 16,
+                top_k: 4,
+                expert_bytes: 32 * MIB,
+            },
+            geom,
+            (GIB, 0, 0, 0),
+            TierInputs::measured(
+                TierShape {
+                    layers: 2,
+                    experts: 16,
+                    top_k: 4,
+                    expert_bytes: 32 * MIB,
+                },
+                (0, 0),
+                KvPlan {
+                    positions: 1,
+                    bytes_per_position: 1,
+                },
+                4 * GIB,
+                HostFrame::with_default_terms(HostMemory::of(&host)),
+                256 * MIB,
+            ),
+        )
+        .unwrap();
+        let ok_facts = Facts::with_host(host.clone()).with_card(6 * GIB, 8 * GIB);
+        small_load
+            .at_context_with_facts(4096, KvFormat::F16, 4, &ok_facts)
+            .expect("matching Facts admits");
+        let shortfall_facts = Facts::with_host(host.clone()).with_card(2 * GIB, 8 * GIB);
+        let shortfall_err = small_load
+            .at_context_with_facts(131_072, KvFormat::F16, 4, &shortfall_facts)
+            .expect_err("2 GiB card refuses 128K F16 context with shortfall guidance");
+        assert!(
+            matches!(shortfall_err, EngError::MemoryPlan(_))
+                && shortfall_err
+                    .describe()
+                    .contains("the longest context with 4 slots is"),
+            "unexpected shortfall error: {shortfall_err:?}"
+        );
+        let tight_facts = Facts::with_host(host).with_card(512 * MIB, 8 * GIB);
+        assert!(
+            small_load
+                .at_context_with_facts(4096, KvFormat::F16, 4, &tight_facts)
+                .is_err()
+        );
     }
 }
 

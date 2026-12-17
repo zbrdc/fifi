@@ -457,6 +457,30 @@ impl StepMoeHeat {
         Ok(Some(observer))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_with_default_granule(
+        ctx: &CudaContext,
+        family: &str,
+        routed_count: usize,
+        experts: usize,
+        used: usize,
+        expert_bytes: u64,
+        kv_bytes_per_cell: u64,
+        force_gpu: bool,
+    ) -> Result<Option<Self>, EngError> {
+        if routed_count == 0 {
+            return Ok(None);
+        }
+        let geom = MoeHeatGeometry::with_default_granule(
+            routed_count,
+            experts,
+            used,
+            expert_bytes,
+            kv_bytes_per_cell,
+        );
+        Self::from_env_or_gpu(ctx, family, geom, force_gpu)
+    }
+
     /// True when host-side per-step observation requires disabling CUDA Graph capture.
     pub(crate) fn disables_graph(&self) -> bool {
         matches!(self, Self::Host(_))

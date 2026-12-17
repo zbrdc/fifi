@@ -178,19 +178,7 @@ pub(crate) fn load_card_step(
                     kv_per_cell,
                     evict_cfg,
                 )?;
-            eprintln!(
-                "{} cuda: moe_evict armed (source={}, policy={} [{}], async_stage={}, layers={}, decode_budget={:.0} us/tok, prefill_budget={} MiB/1K, max_pct={}%, max_layers_pct={}%)",
-                model.family,
-                evict_cfg.resolution_source(),
-                evict_cfg.policy.as_str(),
-                evict_cfg.policy_resolution_source(),
-                evict_cfg.async_cold_staging,
-                store.routed_layer_count(),
-                evict_cfg.decode_reload_budget_us_per_token,
-                evict_cfg.prefill_pcie_budget_bytes_per_k_tokens >> 20,
-                evict_cfg.max_evict_pct,
-                evict_cfg.max_evicted_layers_pct,
-            );
+            evict_cfg.log_armed(model.family, store.routed_layer_count());
             (loaded, Some(store), None)
         } else {
             let fuses = gate_fuses(&model_layers, model.shape.head_dim);

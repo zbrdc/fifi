@@ -136,7 +136,7 @@ fn plan(
             yarn_ov,
         );
         let slots_at = |context: u32| {
-            plan.at_context(u64::from(context), kv, floor)
+            plan.at_context_with_facts(u64::from(context), kv, floor, &facts)
                 .ok()
                 .map(|load| load.context.plan.slots_per_layer())
         };
@@ -153,7 +153,7 @@ fn plan(
             None => cuda.context,
         }
     };
-    let load = plan.at_context(u64::from(context), kv, floor)?;
+    let load = plan.at_context_with_facts(u64::from(context), kv, floor, &facts)?;
     verify_expert_stack_budget(model, load.context.plan.slots_per_layer())?;
     eprintln!(
         "{load}; serving {} slots per layer; expert tier: {}; {}",
@@ -344,7 +344,7 @@ pub(in crate::family::qwen::flash_next) fn start(
             yarn_ov,
         );
         let slots_at = |context: u32| {
-            plan.at_context(u64::from(context), kv, floor)
+            plan.at_context_with_facts(u64::from(context), kv, floor, &facts)
                 .ok()
                 .map(|load| load.context.plan.slots_per_layer())
         };
@@ -361,7 +361,7 @@ pub(in crate::family::qwen::flash_next) fn start(
             None => cuda.context,
         }
     };
-    let load = plan.at_context(u64::from(context), kv, floor)?;
+    let load = plan.at_context_with_facts(u64::from(context), kv, floor, &facts)?;
     eprintln!(
         "{load}; serving {} slots per layer; expert tier: {}; {}",
         load.context.plan.slots_per_layer(),

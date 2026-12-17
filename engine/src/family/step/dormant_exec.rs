@@ -8591,7 +8591,7 @@ pub(crate) fn step_pooled_session_reserve(
     step_pooled_session_reserve_with_policy(spec, q8_kv, sessions, policy)
 }
 
-/// CUDA capability-resolved multi-session reserve matching [`plan_step_rows`] (`!device_is_integrated()`).
+/// CUDA capability-resolved multi-session reserve matching CUDA step row planning (`!device_is_integrated()`).
 pub(crate) fn step_pooled_session_reserve_for_cuda(
     spec: &StepPlanSpec,
     q8_kv: bool,
@@ -9282,7 +9282,7 @@ pub(crate) fn dormant_flint_startup_gpu_reserve_bytes(
 }
 
 /// Returns `true` when progressive-KV initial dense capping (`8192` rows) should be bypassed so
-/// [`plan_step_rows`] can plan full logical context directly via bounded hot-pool dormant recall.
+/// CUDA step row planning can plan full logical context directly via bounded hot-pool dormant recall.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dormant_should_bypass_progressive_kv(
     spec: &StepPlanSpec,
@@ -9418,6 +9418,51 @@ impl StepTierBudget {
                     self.local_nvme_outstanding_bytes
                 ))
             })
+    }
+
+    /// Derives physical tier capacities from an authoritative [`ResourceLedger`] alongside
+    /// the card's live `free_device_bytes`.
+    ///
+    /// On unified memory, host and accelerator allocations share one
+    /// [`PhysicalMemoryDomain::UnifiedMemory`] pool, so any host spill capacity only counts
+    /// headroom strictly above `free_device_bytes` (`unified_headroom - device_free`),
+    /// preventing double-counting.
+    pub(crate) fn from_ledger(
+        ledger: &crate::family::mem::ResourceLedger,
+        free_device_bytes: u64,
+        staging_device_bytes: u64,
+        transient_device_bytes: u64,
+        allow_host_kv: bool,
+        allow_nvme_kv: bool,
+    ) -> Self {
+        use crate::family::mem::{PhysicalMemoryDomain, moe_context::TierPlan};
+
+        let kv_spec =
+            TierPlan::kv_tier_spec_from_ledger(ledger, None, allow_host_kv, allow_nvme_kv);
+        let accel_headroom = ledger.domain_headroom(PhysicalMemoryDomain::DiscreteDevice);
+        let (bounded_dev, host_available_bytes) = if ledger.topology().is_unified() {
+            let unified_headroom = ledger.domain_headroom(PhysicalMemoryDomain::UnifiedMemory);
+            let bounded_dev = accel_headroom.min(unified_headroom).min(free_device_bytes);
+            let host_extra = allow_host_kv.then_some(unified_headroom.saturating_sub(bounded_dev));
+            (bounded_dev, host_extra)
+        } else {
+            (
+                accel_headroom.min(free_device_bytes),
+                allow_host_kv.then_some(kv_spec.host_kv_allowed),
+            )
+        };
+        Self {
+            free_device_bytes: bounded_dev,
+            outstanding_device_bytes: 0,
+            staging_device_bytes,
+            transient_device_bytes,
+            host_available_bytes,
+            host_outstanding_bytes: 0,
+            host_kv_authorized: allow_host_kv,
+            local_nvme_available_bytes: allow_nvme_kv.then_some(kv_spec.nvme_kv_allowed),
+            local_nvme_outstanding_bytes: 0,
+            local_nvme_kv_authorized: allow_nvme_kv,
+        }
     }
 }
 
@@ -9557,6 +9602,169 @@ fn plan_step_kv_tiers(
         host_capacity_bytes: host_capacity,
         local_nvme_capacity_bytes: nvme_capacity,
     })
+}
+
+impl StepKvTierPlan {
+    /// Validates that this admitted KV tier split fits within authoritative [`ResourceLedger`]
+    /// domain headroom across discrete or unified topologies without double-counting unified
+    /// memory.
+    pub(crate) fn validate_against_resource_ledger(
+        &self,
+        ledger: &crate::family::mem::ResourceLedger,
+    ) -> Result<(), EngError> {
+        use crate::family::mem::PhysicalMemoryDomain;
+
+        let device_need = self
+            .device_kv_bytes
+            .checked_add(self.device_staging_bytes)
+            .and_then(|v| v.checked_add(self.device_transient_bytes))
+            .ok_or_else(|| {
+                EngError::MemoryPlan("step tier plan: device KV byte sum overflows".into())
+            })?;
+        if ledger.topology().is_unified() {
+            let accel_avail = ledger.domain_headroom(PhysicalMemoryDomain::DiscreteDevice);
+            if device_need > accel_avail {
+                return Err(EngError::MemoryPlan(format!(
+                    "step tier plan: unified device KV {device_need} exceeds working-set headroom {accel_avail}"
+                )));
+            }
+            let unified_need = device_need.checked_add(self.host_kv_bytes).ok_or_else(|| {
+                EngError::MemoryPlan("step tier plan: unified KV byte sum overflows".into())
+            })?;
+            let unified_avail = ledger.domain_headroom(PhysicalMemoryDomain::UnifiedMemory);
+            if unified_need > unified_avail {
+                return Err(EngError::MemoryPlan(format!(
+                    "step tier plan: combined unified KV {unified_need} exceeds unified headroom {unified_avail}"
+                )));
+            }
+        } else {
+            let dev_avail = ledger.domain_headroom(PhysicalMemoryDomain::DiscreteDevice);
+            if device_need > dev_avail {
+                return Err(EngError::MemoryPlan(format!(
+                    "step tier plan: device KV {device_need} exceeds device headroom {dev_avail}"
+                )));
+            }
+            if self.host_kv_bytes > 0 {
+                let host_avail = ledger.domain_headroom(PhysicalMemoryDomain::HostRam);
+                if self.host_kv_bytes > host_avail {
+                    return Err(EngError::MemoryPlan(format!(
+                        "step tier plan: host KV {} exceeds host headroom {host_avail}",
+                        self.host_kv_bytes
+                    )));
+                }
+            }
+        }
+        if self.local_nvme_kv_bytes > 0 {
+            let nvme_avail = ledger.domain_headroom(PhysicalMemoryDomain::LocalNvme);
+            if self.local_nvme_kv_bytes > nvme_avail {
+                return Err(EngError::MemoryPlan(format!(
+                    "step tier plan: local NVMe KV {} exceeds NVMe headroom {nvme_avail}",
+                    self.local_nvme_kv_bytes
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_step_kv_tier_against_ledger(
+    tier_plan: Option<&StepKvTierPlan>,
+    ledger: Option<&crate::family::mem::ResourceLedger>,
+) -> Result<(), EngError> {
+    if let (Some(plan), Some(ledger)) = (tier_plan, ledger) {
+        plan.validate_against_resource_ledger(ledger)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn resolve_vmm_ledger_and_validate_tier(
+    ctx: &CudaContext,
+    kv_vmm_eligible: bool,
+    expert_store: Option<&crate::family::step::expert_store::CompactedExpertStore>,
+    tier_plan: Option<&StepKvTierPlan>,
+) -> Result<
+    (
+        crate::kernels::vmm_core::VmmSwitchConfig,
+        Option<std::sync::Arc<crate::family::mem::ResourceLedger>>,
+    ),
+    EngError,
+> {
+    let vmm_switch_cfg = crate::kernels::vmm_core::VmmSwitchConfig::from_env()?;
+    let vmm_ledger = crate::family::step::expert_store::resolve_shared_vmm_ledger(
+        ctx,
+        vmm_switch_cfg,
+        kv_vmm_eligible,
+        expert_store,
+    )?;
+    validate_step_kv_tier_against_ledger(tier_plan, vmm_ledger.as_deref())?;
+    Ok((vmm_switch_cfg, vmm_ledger))
+}
+
+pub(crate) fn step_planned_categories_if(
+    spec: &StepPlanSpec,
+    rows: usize,
+    q8_kv: bool,
+    has_tier_plan: bool,
+) -> Result<Option<(u64, u64, u64)>, EngError> {
+    if has_tier_plan {
+        Ok(Some(step_planned_category_bytes(spec, rows, q8_kv)?))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) fn plan_device_kv_tier_against_ledger(
+    family: &str,
+    rows: usize,
+    per_position: u64,
+    free_vram: u64,
+    keep_free: u64,
+    ledger: Option<&crate::family::mem::ResourceLedger>,
+) -> Result<StepKvTierPlan, EngError> {
+    let tiers = ledger.map_or_else(
+        || StepTierBudget::device_only(free_vram),
+        |l| StepTierBudget::from_ledger(l, free_vram, 0, 0, false, false),
+    );
+    let device_budget = tiers.device_budget_bytes(family)?;
+    let host_capacity = tiers.host_kv_capacity_bytes(family)?;
+    let nvme_capacity = tiers.local_nvme_kv_capacity_bytes(family)?;
+    let plan = plan_step_kv_tiers(
+        family,
+        rows,
+        per_position,
+        device_budget,
+        keep_free,
+        host_capacity,
+        nvme_capacity,
+        tiers,
+    )?;
+    if let Some(ledger) = ledger {
+        plan.validate_against_resource_ledger(ledger)?;
+    }
+    Ok(plan)
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn plan_device_kv_tier_for_store(
+    ctx: &CudaContext,
+    family: &str,
+    rows: usize,
+    per_position: u64,
+    keep_free: u64,
+    expert_store: Option<&crate::family::step::expert_store::CompactedExpertStore>,
+) -> Result<StepKvTierPlan, EngError> {
+    let free = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
+    let ledger = expert_store
+        .and_then(crate::family::step::expert_store::CompactedExpertStore::resource_ledger);
+    plan_device_kv_tier_against_ledger(
+        family,
+        rows,
+        per_position,
+        free,
+        keep_free,
+        ledger.as_deref(),
+    )
 }
 
 #[allow(
@@ -10122,7 +10330,7 @@ pub(crate) fn resolve_dynamic_recurrent_backed_sessions(funded_sessions: usize) 
         .filter(|&b| b < funded_sessions)
 }
 
-/// Planned startup capacity and policy outcome returned by [`plan_step_rows`].
+/// Planned startup capacity and policy outcome returned by CUDA step row planning.
 pub(crate) struct PlannedStepRows {
     pub(crate) rows: usize,
     pub(crate) funded_sessions: usize,
@@ -10132,8 +10340,25 @@ pub(crate) struct PlannedStepRows {
     pub(crate) tier_plan: Option<StepKvTierPlan>,
 }
 
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn open_device_state_with_tier_plan(
+    ctx: &CudaContext,
+    family: &str,
+    rows: usize,
+    per_position: u64,
+    keep_free: u64,
+    expert_store: Option<&crate::family::step::expert_store::CompactedExpertStore>,
+    layout: &StepStateLayout,
+) -> Result<(State, StepKvTierPlan), EngError> {
+    let plan =
+        plan_device_kv_tier_for_store(ctx, family, rows, per_position, keep_free, expert_store)?;
+    let state = State::from_layout(&Zeroed(OnDevice(ctx)), layout)?;
+    Ok((state, plan))
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn plan_step_rows<P>(
+pub(crate) fn plan_step_rows_for_store<P>(
     ctx: &CudaContext,
     spec: &StepPlanSpec,
     trained: usize,
@@ -10143,6 +10368,72 @@ pub(crate) fn plan_step_rows<P>(
     prefill_chunk_rows: usize,
     sessions: usize,
     exact_sessions: bool,
+    expert_store: Option<&crate::family::step::expert_store::CompactedExpertStore>,
+    probe_open: impl FnOnce(bool) -> Result<(P, bool), EngError>,
+) -> Result<PlannedStepRows, EngError> {
+    let ledger = expert_store
+        .and_then(crate::family::step::expert_store::CompactedExpertStore::resource_ledger);
+    plan_step_rows_with_ledger(
+        ctx,
+        spec,
+        trained,
+        requested,
+        keep_free,
+        floor,
+        prefill_chunk_rows,
+        sessions,
+        exact_sessions,
+        ledger.as_deref(),
+        probe_open,
+    )
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_step_rows_with_ledger<P>(
+    ctx: &CudaContext,
+    spec: &StepPlanSpec,
+    trained: usize,
+    requested: Option<usize>,
+    keep_free: u64,
+    floor: usize,
+    prefill_chunk_rows: usize,
+    sessions: usize,
+    exact_sessions: bool,
+    ledger: Option<&crate::family::mem::ResourceLedger>,
+    probe_open: impl FnOnce(bool) -> Result<(P, bool), EngError>,
+) -> Result<PlannedStepRows, EngError> {
+    plan_step_rows_with_tiers(
+        ctx,
+        spec,
+        trained,
+        requested,
+        keep_free,
+        floor,
+        prefill_chunk_rows,
+        sessions,
+        exact_sessions,
+        ledger,
+        false,
+        false,
+        probe_open,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_step_rows_with_tiers<P>(
+    ctx: &CudaContext,
+    spec: &StepPlanSpec,
+    trained: usize,
+    requested: Option<usize>,
+    keep_free: u64,
+    floor: usize,
+    prefill_chunk_rows: usize,
+    sessions: usize,
+    exact_sessions: bool,
+    ledger: Option<&crate::family::mem::ResourceLedger>,
+    allow_host_kv: bool,
+    allow_nvme_kv: bool,
     probe_open: impl FnOnce(bool) -> Result<(P, bool), EngError>,
 ) -> Result<PlannedStepRows, EngError> {
     let per_position = step_bytes_per_position(spec)?;
@@ -10190,12 +10481,16 @@ pub(crate) fn plan_step_rows<P>(
     drop(probe);
     let multi_session_supported = probe_supports_sessions && dormant_allows_sessions;
     let dormant_inputs = DormantPhysicalInputs::probe(dormant.as_ref(), prefill_chunk_rows)?;
-    let plan = plan_step_rows_for_free_with_dormant(
+    let tiers = ledger.map_or_else(
+        || StepTierBudget::device_only(free),
+        |l| StepTierBudget::from_ledger(l, free, 0, 0, allow_host_kv, allow_nvme_kv),
+    );
+    let plan = plan_step_rows_for_free_with_tiers(
         spec,
         q8,
         per_position,
         dormant_fixed,
-        free,
+        tiers,
         keep_free,
         trained,
         requested,
@@ -10208,6 +10503,7 @@ pub(crate) fn plan_step_rows<P>(
         dormant.as_ref(),
         dormant_inputs,
     )?;
+    validate_step_kv_tier_against_ledger(plan.tier_plan.as_ref(), ledger)?;
     if let Some(dp) = plan.dormant_plan {
         let mode_label = match dp.backing {
             DormantGpuBackingMode::Dense => "dense".to_owned(),
@@ -12612,6 +12908,163 @@ mod tests {
                 .backed_bytes,
             0
         );
+    #[test]
+    fn step_tier_budget_and_plan_validate_discrete_and_unified_resource_ledgers() {
+        use crate::family::mem::{
+            PhysicalMemoryDomain, ResourceCategory, ResourceLedger, ResourceOwnerKind,
+        };
+
+        const GIB: u64 = 1 << 30;
+        let spec = qwen36_plan_spec();
+        let q8 = spec.q8_kv().expect("q8_kv");
+        let per_position = step_layout_kv_bytes_per_token(&spec, q8).expect("layout rate");
+        let keep = 256 * 1024 * 1024;
+        let device_rows = 256usize;
+        let host_rows = 512usize;
+        let nvme_rows = 256usize;
+        let rows = device_rows + host_rows + nvme_rows;
+
+        let dev_free = keep + per_position * device_rows as u64;
+        let discrete = std::sync::Arc::new(ResourceLedger::discrete(
+            dev_free,
+            per_position * host_rows as u64,
+        ));
+        discrete.set_local_nvme_capacity(Some(per_position * nvme_rows as u64));
+
+        let tiers = StepTierBudget::from_ledger(&discrete, dev_free * 2, 0, 0, true, true);
+        let policy = crate::family::pooled_sessions::DynamicRecurrentReserveConfig::default();
+        let planned = plan_step_rows_for_free_with_tiers(
+            &spec,
+            q8,
+            per_position,
+            0,
+            tiers,
+            keep,
+            65_536,
+            Some(rows),
+            rows,
+            1,
+            true,
+            false,
+            policy,
+            false,
+            None,
+            DormantPhysicalInputs::default(),
+        )
+        .expect("discrete ResourceLedger admits 3-tier step KV plan");
+        let tp = planned.tier_plan.expect("tier receipt");
+        assert_eq!(tp.rows, rows);
+        assert_eq!(tp.device_positions, device_rows as u64);
+        assert_eq!(tp.host_positions, host_rows as u64);
+        assert_eq!(tp.local_nvme_positions, nvme_rows as u64);
+        tp.validate_against_resource_ledger(&discrete)
+            .expect("discrete ledger validates settled split");
+
+        // Concurrent LocalNvme peer reservation shrinks headroom and refuses cleanly.
+        let owner = discrete.register_owner(ResourceOwnerKind::SessionPark, "nvme_peer");
+        let lease = discrete
+            .try_reserve(
+                owner,
+                PhysicalMemoryDomain::LocalNvme,
+                ResourceCategory::GlobalKv,
+                per_position,
+            )
+            .expect("peer nvme reserve");
+        assert!(matches!(
+            tp.validate_against_resource_ledger(&discrete),
+            Err(EngError::MemoryPlan(_))
+        ));
+        drop(lease);
+
+        // Unified memory: working-set ceiling = dev_free, total pool = dev_free + host_rows*pos.
+        // `from_ledger` must NOT double-count unified memory as both device and host headroom.
+        let uma_cap = dev_free + per_position * host_rows as u64;
+        let uma = ResourceLedger::unified(uma_cap, Some(dev_free));
+        let uma_tiers = StepTierBudget::from_ledger(&uma, dev_free, 0, 0, true, false);
+        assert_eq!(uma_tiers.free_device_bytes, dev_free);
+        assert_eq!(
+            uma_tiers.host_available_bytes,
+            Some(per_position * host_rows as u64)
+        );
+        let uma_rows = device_rows + host_rows;
+        let uma_plan = plan_step_rows_for_free_with_tiers(
+            &spec,
+            q8,
+            per_position,
+            0,
+            uma_tiers,
+            keep,
+            65_536,
+            Some(uma_rows),
+            uma_rows,
+            1,
+            true,
+            false,
+            policy,
+            false,
+            None,
+            DormantPhysicalInputs::default(),
+        )
+        .expect("unified ResourceLedger admits up to combined pool without double-counting");
+        let uma_tp = uma_plan.tier_plan.expect("uma tier receipt");
+        uma_tp
+            .validate_against_resource_ledger(&uma)
+            .expect("validates against unified pool");
+        assert!(
+            plan_step_rows_for_free_with_tiers(
+                &spec,
+                q8,
+                per_position,
+                0,
+                uma_tiers,
+                keep,
+                65_536,
+                Some(uma_rows + 1),
+                uma_rows + 1,
+                1,
+                true,
+                false,
+                policy,
+                false,
+                None,
+                DormantPhysicalInputs::default(),
+            )
+            .is_err(),
+            "UMA ledger must refuse 1 row above combined pool"
+        );
+
+        // Device-only helper respects existing discrete expert/peer commitments.
+        let strict_dev = std::sync::Arc::new(ResourceLedger::discrete(4 * GIB, 8 * GIB));
+        let exp_owner = strict_dev.register_owner(ResourceOwnerKind::ExpertPool, "experts");
+        let _exp_lease = strict_dev
+            .try_reserve(
+                exp_owner,
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::ExpertWeights,
+                3 * GIB,
+            )
+            .expect("expert lease");
+        assert!(
+            plan_device_kv_tier_against_ledger(
+                "raon1",
+                ((2 * GIB) / per_position) as usize,
+                per_position,
+                8 * GIB,
+                0,
+                Some(&strict_dev),
+            )
+            .is_err(),
+            "must refuse 2 GiB KV when only 1 GiB remains above 3 GiB expert lease"
+        );
+        plan_device_kv_tier_against_ledger(
+            "raon1",
+            128,
+            per_position,
+            8 * GIB,
+            0,
+            Some(&strict_dev),
+        )
+        .expect("128 rows easily fit within 1 GiB remaining headroom");
     }
 
     #[test]

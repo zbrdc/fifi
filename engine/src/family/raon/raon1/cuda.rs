@@ -28,7 +28,7 @@ use crate::family::mem::moe_evict::{
     MemoryPressureDemand, MoeEvictConfig, MoeEvictQualificationEnvelope, MoeEvictReport,
     MoeEvictStructuralProfile,
 };
-use crate::family::mem::moe_heat::{MoeHeatGeometry, MoeHeatReport};
+use crate::family::mem::moe_heat::MoeHeatReport;
 use crate::family::project::cuda::{
     BorrowedLoader, CudaWeight, CudaWeights, LoadOptions, Reserve, WeightLayout, served_admission,
 };
@@ -427,6 +427,11 @@ pub(crate) struct Raon1Device {
     /// True when hardware and actual post-weight VRAM admission qualify Raon-1 for scoped
     /// automatic `Pooled + Auto + R5` defaults without reducing the single-session ceiling.
     auto_park_qualified: bool,
+    #[allow(
+        dead_code,
+        reason = "startup StepKvTierPlan receipt retained for inspection pending multi-tier Raon-1 KV reporting"
+    )]
+    planned_tier_plan: Option<crate::family::step::dormant_exec::StepKvTierPlan>,
 }
 
 impl Drop for Raon1Device {
@@ -697,18 +702,7 @@ impl Raon1Device {
                 evict_cfg,
             )?;
             crate::family::mem::alloc_sampler::sample("raon1_expert_store");
-            eprintln!(
-                "raon1 cuda: moe_evict armed (source={}, policy={} [{}], async_stage={}, layers={}, decode_budget={:.0} us/tok, prefill_budget={} MiB/1K, max_pct={}%, max_layers_pct={}%)",
-                evict_cfg.resolution_source(),
-                evict_cfg.policy.as_str(),
-                evict_cfg.policy_resolution_source(),
-                evict_cfg.async_cold_staging,
-                store.routed_layer_count(),
-                evict_cfg.decode_reload_budget_us_per_token,
-                evict_cfg.prefill_pcie_budget_bytes_per_k_tokens >> 20,
-                evict_cfg.max_evict_pct,
-                evict_cfg.max_evicted_layers_pct,
-            );
+            evict_cfg.log_armed("raon1", store.routed_layer_count());
             Some(store)
         } else {
             None
@@ -784,18 +778,16 @@ impl Raon1Device {
                     Ok(map.native(name)?.bytes() as u64)
                 }
             })?;
-        let moe_heat = if routed_count > 0 {
-            let geom = MoeHeatGeometry::with_default_granule(
-                routed_count,
-                EXPERTS,
-                USED,
-                expert_bytes,
-                kv_per_position,
-            );
-            StepMoeHeat::from_env_or_gpu(&ctx, "raon1", geom, expert_store.is_some())?
-        } else {
-            None
-        };
+        let moe_heat = StepMoeHeat::open_with_default_granule(
+            &ctx,
+            "raon1",
+            routed_count,
+            EXPERTS,
+            USED,
+            expert_bytes,
+            kv_per_position,
+            expert_store.is_some(),
+        )?;
         let mla_conv_ms = t_mla.elapsed().as_secs_f64() * 1e3;
         let t_tail = std::time::Instant::now();
         crate::family::mem::alloc_sampler::sample("raon1_scratch_before");
@@ -825,10 +817,18 @@ impl Raon1Device {
         } else {
             ceiling
         };
-        let state = State::from_layout(
-            &Zeroed(OnDevice(&ctx)),
-            &state_layout(&layers, initial_cells)?,
-        )?;
+        let layout = state_layout(&layers, initial_cells)?;
+        let (state, tier_plan) =
+            crate::family::step::dormant_exec::open_device_state_with_tier_plan(
+                &ctx,
+                "raon1",
+                initial_cells,
+                kv_per_position,
+                DEVICE.raon_headroom,
+                expert_store.as_ref(),
+                &layout,
+            )?;
+        let planned_tier_plan = Some(tier_plan);
         crate::family::mem::alloc_sampler::sample("raon1_state");
         let params = ctx.allocate(STEP_PARAMS_BYTES)?;
         params.write_at(&stream, 0, &[0u8; STEP_PARAMS_BYTES])?;
@@ -997,6 +997,7 @@ impl Raon1Device {
             moe_heat_is_decode: Cell::new(false),
             pooled,
             auto_park_qualified,
+            planned_tier_plan,
         })
     }
 
@@ -1009,6 +1010,13 @@ impl Raon1Device {
     /// Honeycomb `Auto` + R5 semantic anchors when env vars are unset.
     pub(crate) fn auto_park_qualified(&self) -> bool {
         self.auto_park_qualified
+    }
+
+    #[cfg(test)]
+    pub(crate) fn planned_tier_plan(
+        &self,
+    ) -> Option<crate::family::step::dormant_exec::StepKvTierPlan> {
+        self.planned_tier_plan
     }
 
     /// Positions the active latent cache holds.

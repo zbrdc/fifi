@@ -141,6 +141,11 @@ fn the_device_writes_its_greedy_sequence_and_logits() {
     );
     require_device("the_device_writes_its_greedy_sequence_and_logits");
     let mut device = Raon1Device::load(&path, Some(4096), &mut |_| {}).expect("device load");
+    let tier = device
+        .planned_tier_plan()
+        .expect("Raon1Device::load must populate StepKvTierPlan");
+    assert_eq!(tier.rows, device.cells());
+    assert_eq!(tier.device_positions, device.cells() as u64);
     let (tokens, rows) = device_sequence(&mut device);
     let bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
     std::fs::write(&out, bytes).expect("write the sequence");
@@ -697,6 +702,11 @@ fn the_device_top_logits_match_the_recorded_logits_on_the_fixture_prompt() {
     ];
     const RECORDED_TOP3: [(usize, f32); 3] = [(44, 21.71462), (58, 19.871094), (369, 19.577736)];
     let mut device = Raon1Device::load(&path, Some(4096), &mut |_| {}).expect("device load");
+    let tier = device
+        .planned_tier_plan()
+        .expect("Raon1Device::load must populate StepKvTierPlan");
+    assert_eq!(tier.rows, device.cells());
+    assert_eq!(tier.device_positions, device.cells() as u64);
     device.reset().expect("reset");
     let rows = device
         .feed(&FIXTURE, 0, HeadRows::Last)
@@ -784,6 +794,11 @@ fn the_replayed_decode_and_token_pick_match_across_reset() {
     let path = model_path();
     require_device("the_replayed_decode_and_token_pick_match_across_reset");
     let mut device = Raon1Device::load(&path, Some(4096), &mut |_| {}).expect("device load");
+    let tier = device
+        .planned_tier_plan()
+        .expect("Raon1Device::load must populate StepKvTierPlan");
+    assert_eq!(tier.rows, device.cells());
+    assert_eq!(tier.device_positions, device.cells() as u64);
     assert!(device.takes_tokens(), "expected device embedding table");
     let vocab = device.vocab();
     let argmax = |row: &[f32]| -> u32 {
@@ -4088,6 +4103,11 @@ fn looped_passes_hold_independent_state() {
     require_device("looped_passes_hold_independent_state");
     let path = model_path();
     let mut device = Raon1Device::load(&path, Some(4096), &mut |_| {}).expect("device load");
+    let tier = device
+        .planned_tier_plan()
+        .expect("Raon1Device::load must populate StepKvTierPlan");
+    assert_eq!(tier.rows, device.cells());
+    assert_eq!(tier.device_positions, device.cells() as u64);
     let passes = device.loop_account().expect("loop account")["passes"]
         .as_u64()
         .expect("passes") as usize;
@@ -4183,6 +4203,11 @@ fn looped_depth_piecewise_prefill_and_decode_match_one_shot() {
     require_device("looped_depth_piecewise_prefill_and_decode_match_one_shot");
     let path = model_path();
     let mut device = Raon1Device::load(&path, Some(4096), &mut |_| {}).expect("device load");
+    let tier = device
+        .planned_tier_plan()
+        .expect("Raon1Device::load must populate StepKvTierPlan");
+    assert_eq!(tier.rows, device.cells());
+    assert_eq!(tier.device_positions, device.cells() as u64);
     let passes = device.loop_account().expect("loop account")["passes"]
         .as_u64()
         .expect("passes");
