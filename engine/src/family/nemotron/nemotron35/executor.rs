@@ -278,7 +278,7 @@ impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
         // Stage 1 steps each row's exact one-row path in row order over the shared weights.
         let mut results = Vec::with_capacity(sessions.len());
         for (session, generation) in sessions.iter_mut().zip(generations.iter_mut()) {
-            results.push(self.decode(&mut **session, &mut **generation));
+            results.push(self.decode(&mut **session, generation));
         }
         Ok(results)
     }

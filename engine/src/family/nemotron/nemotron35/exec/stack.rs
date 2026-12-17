@@ -491,6 +491,7 @@ impl<S: WeightSource> NemotronStack<S> {
     }
 
     /// Creates an independent state part over the same weights, expert caches and projector.
+    #[cfg(test)]
     pub(crate) fn new_part(&self) -> Result<Self, EngError> {
         let mut part = self.fork_handle().new_stack()?;
         part.greedy_head_control = self.greedy_head_control;
@@ -498,6 +499,7 @@ impl<S: WeightSource> NemotronStack<S> {
     }
 
     /// Exchanges the per-session state between two stacks that share one weight handle.
+    #[cfg(test)]
     pub(crate) fn swap_part(&mut self, other: &mut Self) -> Result<(), EngError> {
         if !Rc::ptr_eq(&self.shared, &other.shared) || self.spec != other.spec {
             return Err(invalid("parts must share one model geometry"));
