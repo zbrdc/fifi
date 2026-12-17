@@ -767,6 +767,28 @@ fn minicpm5_q8_policy_with(
     Ok((q8_default_on, resolution))
 }
 
+/// Resolves the explicit `FIFI_STEP_KV_FORMAT` override to the policy boolean.
+/// MiniCPM5 step KV serves only uniform f16 (Reference) and int8_g32; any other
+/// packed pair is refused rather than silently folded to F16 (U-03, matches the
+/// Qwen LoopStep precision policy). `None` (unset) leaves the qualified default.
+fn minicpm5_step_kv_override(pair: Option<KvPlanePair>) -> Result<Option<bool>, EngError> {
+    let Some(pair) = pair else {
+        return Ok(None);
+    };
+    if pair.k == crate::family::step::layout::KV_INT8_G32
+        && pair.v == crate::family::step::layout::KV_INT8_G32
+    {
+        return Ok(Some(true));
+    }
+    if pair.k == KvFormat::F16 && pair.v == KvFormat::F16 {
+        return Ok(Some(false));
+    }
+    Err(EngError::BadRequest(format!(
+        "FIFI_STEP_KV_FORMAT={} is not supported by the {MINICPM5_ARCH} LoopStep precision policy (supported: f16, q8)",
+        pair.canonical_label()
+    )))
+}
+
 fn minicpm5_q8_policy(
     ctx: &CudaContext,
     spec: MiniCPM5Spec,
@@ -784,11 +806,9 @@ fn minicpm5_q8_policy(
         std::env::var("FIFI_STEP_KV_FORMAT"),
     )
     .map_err(EngError::BadRequest)?;
-    let explicit_override =
-        crate::family::step::parse_step_kv_plane_pair(raw.as_deref())?.map(|pair| {
-            pair.k == crate::family::step::layout::KV_INT8_G32
-                && pair.v == crate::family::step::layout::KV_INT8_G32
-        });
+    let explicit_override = minicpm5_step_kv_override(
+        crate::family::step::parse_step_kv_plane_pair(raw.as_deref())?,
+    )?;
     minicpm5_q8_policy_with(spec, cc, integrated, context_tokens, explicit_override)
 }
 
@@ -1320,5 +1340,25 @@ mod tests {
             .expect("integrated gpu falls back to f16");
         assert!(!uma);
         assert_eq!(res_uma.effective.k, KvFormat::F16);
+    }
+
+    #[test]
+    fn minicpm5_refuses_unsupported_packed_kv_but_keeps_f16_and_q8() {
+        use crate::family::step::parse_step_kv_plane_pair;
+        // f16 and q8 are honored; an unsupported packed format is refused, not
+        // silently folded to F16 (U-03). Unset leaves the qualified default.
+        let f16 = parse_step_kv_plane_pair(Some("f16")).expect("f16 parses");
+        assert_eq!(minicpm5_step_kv_override(f16).unwrap(), Some(false));
+        let q8 = parse_step_kv_plane_pair(Some("q8")).expect("q8 parses");
+        assert_eq!(minicpm5_step_kv_override(q8).unwrap(), Some(true));
+        assert_eq!(minicpm5_step_kv_override(None).unwrap(), None);
+        let needle = format!("is not supported by the {MINICPM5_ARCH} LoopStep precision policy");
+        let int4 = parse_step_kv_plane_pair(Some("int4_g32")).expect("int4_g32 parses");
+        let refused = minicpm5_step_kv_override(int4).expect_err("unsupported packed format");
+        assert!(refused.describe().contains(&needle), "{refused:?}");
+        // An asymmetric mixed-k/v pair is refused too, not folded (U-03).
+        let mixed = parse_step_kv_plane_pair(Some("k8v4_sym")).expect("k8v4_sym parses");
+        let refused = minicpm5_step_kv_override(mixed).expect_err("asymmetric packed format");
+        assert!(refused.describe().contains(&needle), "{refused:?}");
     }
 }
