@@ -1250,6 +1250,30 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
             .restore_experts_on_slack(slack_bytes, prefill_active)
     }
 
+    fn expert_resident_bytes(&self) -> u64 {
+        self.stepper.device().expert_residency_vram().0
+    }
+
+    fn enforce_expert_budget(&mut self, target_bytes: u64) -> Result<u64, EngError> {
+        let before = self.expert_resident_bytes();
+        let deficit = before.saturating_sub(target_bytes);
+        if deficit == 0 {
+            return Ok(0);
+        }
+        let ((_, freed), partial_err) =
+            self.reclaim_experts_for_demand_with_protected(deficit, 0, 0, false)?;
+        if let Some(err) = partial_err {
+            return Err(err);
+        }
+        let after = self.expert_resident_bytes();
+        if after > target_bytes {
+            return Err(EngError::MemoryPlan(format!(
+                "progressive KV expert budget {target_bytes} B cannot be met: {after} B routed-expert VRAM remains after reclaiming {freed} B"
+            )));
+        }
+        Ok(before.saturating_sub(after))
+    }
+
     fn progressive_kv(&self) -> Option<&StepProgressiveKvCoordinator> {
         self.progressive_kv
             .as_ref()

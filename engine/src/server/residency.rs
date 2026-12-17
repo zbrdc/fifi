@@ -1828,6 +1828,29 @@ impl ResidencyManager {
             } else {
                 0
             };
+            let mut category_commitments: Vec<
+                crate::family::mem::resource_ledger::CategoryCommitment,
+            > = dev_reservations
+                .iter()
+                .map(
+                    |(cat, res)| crate::family::mem::resource_ledger::CategoryCommitment {
+                        domain: res.domain(),
+                        category: *cat,
+                        requirement_bytes: res.reserved_bytes(),
+                        outstanding_credit_bytes: 0,
+                    },
+                )
+                .collect();
+            if let Some(host_reservation) = host_persistent_reservation.as_ref() {
+                category_commitments.push(
+                    crate::family::mem::resource_ledger::CategoryCommitment {
+                        domain: host_reservation.domain(),
+                        category: ResourceCategory::ExpertWeights,
+                        requirement_bytes: host_reservation.reserved_bytes(),
+                        outstanding_credit_bytes: 0,
+                    },
+                );
+            }
             let grant_res = self.ledger.issue_worker_grant(IssueWorkerGrantInput {
                 device_key: self.device_key.clone(),
                 strict_ceiling: self.strict_worker_grants,
@@ -1836,17 +1859,7 @@ impl ResidencyManager {
                 unified_accel_authorized,
                 unified_accel_parent_backed,
                 commitment_version: 1,
-                category_commitments: dev_reservations
-                    .iter()
-                    .map(
-                        |(cat, res)| crate::family::mem::resource_ledger::CategoryCommitment {
-                            domain: res.domain(),
-                            category: *cat,
-                            requirement_bytes: res.reserved_bytes(),
-                            outstanding_credit_bytes: 0,
-                        },
-                    )
-                    .collect(),
+                category_commitments,
             });
             let encoded = grant_res.and_then(|g| {
                 let env_str = g.encoded_env()?;

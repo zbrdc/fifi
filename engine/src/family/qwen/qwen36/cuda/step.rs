@@ -1306,7 +1306,9 @@ impl<'a> QwenResidentStep<'a> {
     /// physical backing, materialized occupancy and liveness. Shared/paged states state backing
     /// absent; figures no owner tracks stay absent rather than zero.
     pub(crate) fn publish_accounting_if_dirty(&self) -> bool {
-        use crate::family::mem::accounting_report::{AccountingReport, CategoryAccounting};
+        use crate::family::mem::accounting_report::{
+            AccountingReport, CategoryAccounting, ledger_non_device_rows,
+        };
         use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory};
         use std::hash::{Hash, Hasher};
         let Some((global, sliding, recurrent)) = self.state.category_backed_bytes() else {
@@ -1329,11 +1331,12 @@ impl<'a> QwenResidentStep<'a> {
                 }
             };
         let (global_occ, slider_occ) = occupied.map_or((None, None), |(g, s)| (Some(g), Some(s)));
-        let categories = vec![
+        let mut categories = vec![
             row(ResourceCategory::GlobalKv, global, global_occ),
             row(ResourceCategory::SlidingWindowKv, sliding, slider_occ),
             row(ResourceCategory::RecurrentState, recurrent, None),
         ];
+        categories.extend(ledger_non_device_rows(&self.ledger));
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         categories.hash(&mut hasher);
         let mut generation = hasher.finish();

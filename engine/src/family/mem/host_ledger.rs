@@ -2110,6 +2110,45 @@ mod tests {
     }
 
     #[test]
+    fn staging_rollback_withdraws_only_the_failed_key_and_preserves_siblings() {
+        let _serialized = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let directory = scratch("stage-rollback");
+        let ledger = HostLedger::new(directory.clone(), std::process::id());
+        assert!(ledger.try_record_stage("failed-load", 4096));
+        assert!(ledger.try_record_stage("kept-load", 8192));
+        assert_eq!(
+            ledger
+                .try_others_promised_excluding(None)
+                .expect("live staged promises are readable"),
+            12_288
+        );
+        // Rolling back the failed load removes only its stage file; the sibling promise stays.
+        ledger.clear_stage("failed-load");
+        assert!(
+            !ledger
+                .stage_file_of(ledger.pid, &stage_key_digest("failed-load"))
+                .exists(),
+            "the failed stage is withdrawn"
+        );
+        assert!(
+            ledger
+                .stage_file_of(ledger.pid, &stage_key_digest("kept-load"))
+                .exists(),
+            "an unrelated staged promise is preserved"
+        );
+        assert_eq!(
+            ledger
+                .try_others_promised_excluding(None)
+                .expect("sibling promise remains readable"),
+            8192
+        );
+        ledger.clear_stage("kept-load");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn the_window_keeps_its_largest_figure_and_withdraws_it_when_it_closes() {
         let _serialized = TEST_LOCK
             .lock()

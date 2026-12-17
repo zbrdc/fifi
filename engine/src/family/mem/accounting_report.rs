@@ -76,6 +76,43 @@ impl CategoryAccounting {
     }
 }
 
+/// Builds report rows for the non-device physical domains from the worker's authoritative
+/// [`crate::family::mem::resource_ledger::ResourceLedger`]. Host RAM and local NVMe are published
+/// only when the ledger actually records backing for that domain/category; a domain or category
+/// with no owner-stated backing stays absent and keeps the parent's conservative commitment.
+/// Device rows remain owned by the step's KV/expert owners and are not duplicated here.
+pub(crate) fn ledger_non_device_rows(
+    ledger: &crate::family::mem::resource_ledger::ResourceLedger,
+) -> Vec<CategoryAccounting> {
+    use crate::family::mem::resource_ledger::PhysicalMemoryDomain;
+    let snapshot = ledger.snapshot();
+    let mut rows = Vec::new();
+    for domain in [
+        PhysicalMemoryDomain::HostRam,
+        PhysicalMemoryDomain::UnifiedMemory,
+        PhysicalMemoryDomain::LocalNvme,
+    ] {
+        for category in ResourceCategory::ALL {
+            let metrics = snapshot.category(domain, category);
+            if metrics.backed_bytes == 0 && metrics.occupied_bytes == 0 && metrics.live_bytes == 0 {
+                continue;
+            }
+            rows.push(CategoryAccounting {
+                domain,
+                category,
+                finalized_requirement_bytes: None,
+                backed_bytes: metrics.backed_bytes,
+                occupied_bytes: Some(metrics.occupied_bytes),
+                live_bytes: Some(metrics.live_bytes),
+                retained_bytes: None,
+                sidecar_bytes: Some(metrics.sidecar_bytes),
+                outstanding_credit_bytes: Some(metrics.outstanding_credits),
+            });
+        }
+    }
+    rows
+}
+
 /// Verified excess from an authoritative accounting report, bound to one physical
 /// allocation. This token is produced only by [`AccountingReport::verified_excess`] and is the
 /// only authorization [`crate::family::mem::resource_ledger::CommittedAllocation::release_backed`]
@@ -1272,6 +1309,73 @@ mod tests {
                 "a spent token cannot authorize a second release"
             );
         }
+    }
+
+    #[test]
+    fn ledger_non_device_rows_publish_only_owner_stated_backing() {
+        use crate::family::mem::resource_ledger::{
+            MemoryTopology, PhysicalMemoryDomain, ResourceLedger, ResourceOwnerKind,
+        };
+        use std::sync::Arc;
+
+        const GIB: u64 = 1 << 30;
+        let ledger = Arc::new(ResourceLedger::new(MemoryTopology::Discrete {
+            device_capacity_bytes: 16 * GIB,
+            host_capacity_bytes: 16 * GIB,
+        }));
+        ledger.set_local_nvme_capacity(Some(16 * GIB));
+        let owner = ledger.register_owner(ResourceOwnerKind::Engine, "worker");
+        let _host = ledger
+            .try_reserve(
+                owner,
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::ExpertWeights,
+                3 * GIB,
+            )
+            .expect("host reserve fits")
+            .commit();
+        let _nvme = ledger
+            .try_reserve(
+                owner,
+                PhysicalMemoryDomain::LocalNvme,
+                ResourceCategory::GlobalKv,
+                2 * GIB,
+            )
+            .expect("nvme reserve fits")
+            .commit();
+        let rows = ledger_non_device_rows(&ledger);
+        let host = rows
+            .iter()
+            .find(|row| {
+                row.domain == PhysicalMemoryDomain::HostRam
+                    && row.category == ResourceCategory::ExpertWeights
+            })
+            .expect("host backing row");
+        assert_eq!(host.backed_bytes, 3 * GIB);
+        assert_eq!(host.occupied_bytes, Some(3 * GIB));
+        assert_eq!(host.live_bytes, Some(3 * GIB));
+        let nvme = rows
+            .iter()
+            .find(|row| {
+                row.domain == PhysicalMemoryDomain::LocalNvme
+                    && row.category == ResourceCategory::GlobalKv
+            })
+            .expect("local nvme backing row");
+        assert_eq!(nvme.backed_bytes, 2 * GIB);
+        assert_eq!(nvme.occupied_bytes, Some(2 * GIB));
+        assert_eq!(nvme.live_bytes, Some(2 * GIB));
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.domain == PhysicalMemoryDomain::UnifiedMemory),
+            "a domain with no owner-stated backing stays absent"
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.domain == PhysicalMemoryDomain::DiscreteDevice),
+            "device rows are owned by the step and are not duplicated"
+        );
     }
 }
 

@@ -474,6 +474,17 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     ) -> Result<((usize, u64), Option<EngError>)> {
         Ok(((0, 0), None))
     }
+    /// Resident routed-expert VRAM bytes when this host owns an authoritative expert store.
+    fn expert_resident_bytes(&self) -> u64 {
+        0
+    }
+    /// Contracts resident routed experts to `target_bytes` before progressive KV expands, reusing
+    /// the existing demand-reclamation owner. Returns the bytes actually released and fails closed
+    /// when the target cannot be reached, so KV and experts never exceed the shared arbitrable
+    /// budget together.
+    fn enforce_expert_budget(&mut self, _target_bytes: u64) -> Result<u64> {
+        Ok(0)
+    }
     /// Shared progressive KV runtime coordinator, when enabled.
     fn progressive_kv(&self) -> Option<&StepProgressiveKvCoordinator> {
         None
@@ -1431,6 +1442,10 @@ impl<E: PartHost> PooledSessions<E> {
         let Some(step) = growth else {
             return Ok(());
         };
+        // The arbitrator contracts the routed-expert budget when KV grows. Enforce that target
+        // on the physical expert owner before resizing any KV backing; failure leaves KV intact.
+        self.step
+            .enforce_expert_budget(step.new_expert_budget_bytes)?;
         self.reclaim_idle_kv_only(0, step.added_kv_bytes)?;
         self.invalidate_all_graphs();
         self.step.apply_progressive_kv_growth(&step)?;
@@ -1995,7 +2010,7 @@ impl<E: PartHost> PooledSessions<E> {
             .ledger
             .pressure_headroom(self.free_device_bytes(), 0, 1)
             .outstanding_commitment_bytes;
-        let usable_slack = match self.free_device_bytes() {
+        let mut usable_slack = match self.free_device_bytes() {
             Some(free) => {
                 let floor = crate::family::mem::DEVICE.runtime_overhead_floor;
                 let base_free_bytes = pool_free_bytes.saturating_sub(shrink_slack_bytes);
@@ -2027,6 +2042,13 @@ impl<E: PartHost> PooledSessions<E> {
                 }
             }
         };
+        // Restoration may not grow routed experts above the arbitrator's current expert budget.
+        // The same budget that contracted experts when KV grew now bounds expansion on slack.
+        if let Some(coord) = self.step.progressive_kv() {
+            let budget = coord.current_expert_budget_bytes();
+            let remaining = budget.saturating_sub(self.step.expert_resident_bytes());
+            usable_slack = usable_slack.min(remaining);
+        }
         if usable_slack == 0 || !self.step.would_restore_on_slack(usable_slack, false) {
             // Back off by one cooldown interval so `background_pending()` never busy-spins when
             // calm slack is temporarily insufficient or dwell hysteresis still holds.
@@ -2647,7 +2669,9 @@ impl<E: PartHost> PooledSessions<E> {
     fn pooled_accounting_report(
         &self,
     ) -> Option<crate::family::mem::accounting_report::AccountingReport> {
-        use crate::family::mem::accounting_report::{AccountingReport, CategoryAccounting};
+        use crate::family::mem::accounting_report::{
+            AccountingReport, CategoryAccounting, ledger_non_device_rows,
+        };
         use crate::family::mem::resource_ledger::{
             PhysicalMemoryDomain, PooledKvBackingSummary, ResourceCategory,
         };
@@ -2797,7 +2821,7 @@ impl<E: PartHost> PooledSessions<E> {
             } else {
                 (None, None, None)
             };
-            let categories = vec![
+            let mut categories = vec![
                 row(
                     ResourceCategory::GlobalKv,
                     global,
@@ -2820,6 +2844,7 @@ impl<E: PartHost> PooledSessions<E> {
                     None,
                 ),
             ];
+            categories.extend(ledger_non_device_rows(&self.ledger));
             return Some(AccountingReport {
                 worker_instance_id: String::new(),
                 reservation_id: None,
@@ -2922,6 +2947,7 @@ impl<E: PartHost> PooledSessions<E> {
                 Some(reclaimable),
             ));
         }
+        categories.extend(ledger_non_device_rows(&self.ledger));
         Some(AccountingReport {
             worker_instance_id: String::new(),
             reservation_id: None,
@@ -6227,6 +6253,8 @@ mod tests {
         accounting: Option<crate::family::mem::accounting_report::AccountingSlot>,
         category_hooks: bool,
         linear_shrink: bool,
+        expert_resident_bytes: u64,
+        expert_budget_enforcements: Vec<u64>,
     }
 
     impl Fake {
@@ -6299,6 +6327,8 @@ mod tests {
                 accounting: None,
                 category_hooks: false,
                 linear_shrink: false,
+                expert_resident_bytes: 0,
+                expert_budget_enforcements: Vec::new(),
             }
         }
 
@@ -6612,6 +6642,21 @@ mod tests {
 
         fn progressive_kv_mut(&mut self) -> Option<&mut StepProgressiveKvCoordinator> {
             self.progressive_kv.as_mut()
+        }
+
+        fn expert_resident_bytes(&self) -> u64 {
+            self.expert_resident_bytes
+        }
+
+        fn enforce_expert_budget(&mut self, target_bytes: u64) -> Result<u64> {
+            self.expert_budget_enforcements.push(target_bytes);
+            let before = self.expert_resident_bytes;
+            if before > target_bytes {
+                self.expert_resident_bytes = target_bytes;
+                Ok(before - target_bytes)
+            } else {
+                Ok(0)
+            }
         }
 
         fn apply_progressive_kv_growth(&mut self, step: &KvGrowthStep) -> Result<()> {
@@ -10495,6 +10540,32 @@ mod tests {
                 .unwrap()
                 .outstanding_credits,
             0
+        );
+    }
+
+    #[test]
+    fn progressive_kv_growth_enforces_expert_budget_before_expanding_kv() {
+        let mut fake = fake_with_progressive_kv(131_072, true);
+        // Above the shared arbitrable budget so KV growth must contract the expert owner.
+        fake.expert_resident_bytes = 6 * 1024 * 1024 * 1024;
+        let (mut engine, mut s1) =
+            PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
+        engine
+            .reset_for_request(&mut s1, 10_000, Some(256), false)
+            .expect("s1 admitted");
+        let mut s2 = engine.new_session().expect("s2 admitted");
+        engine
+            .reset_for_request(&mut s2, 8_000, Some(128), false)
+            .expect("s2 triggers growth");
+        let expected_budget = engine.step.growth_log[0].1;
+        assert_eq!(
+            engine.step.expert_budget_enforcements,
+            vec![expected_budget],
+            "growth must enforce the new expert budget on the physical expert owner"
+        );
+        assert_eq!(
+            engine.step.expert_resident_bytes, expected_budget,
+            "resident routed experts are contracted to the shared arbitrable budget"
         );
     }
 
