@@ -508,6 +508,25 @@ impl CpuForward {
             }
         }
     }
+
+    fn feed_rows_inner(&mut self, tokens: &[u32]) -> Result<(), EngError> {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if tokens.len() > 1 && self.supports_grouped_prefill() {
+            return super::super::prefill_rows::feed_grouped_chunks(
+                self,
+                tokens,
+                self.stepper_prefill_piece()
+                    .unwrap_or(CUDA_PREFILL_ROWS_MAX),
+                Self::prefill_grouped,
+                <Self as TokenStepper>::feed,
+            );
+        }
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        if tokens.len() > 1 && self.has_metal() {
+            return self.prefill_metal_grouped(tokens);
+        }
+        tokens.iter().try_for_each(|&t| self.feed(t))
+    }
 }
 
 impl TokenStepper for CpuForward {
@@ -534,25 +553,7 @@ impl TokenStepper for CpuForward {
             .phase_profile
             .as_ref()
             .map(|p| p.begin_prefill(self.position()));
-        let res = {
-            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-            if tokens.len() > 1 && self.supports_grouped_prefill() {
-                self.prefill_grouped(tokens)
-            } else {
-                tokens.iter().try_for_each(|&t| self.feed(t))
-            }
-            #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-            if tokens.len() > 1 && self.has_metal() {
-                self.prefill_metal_grouped(tokens)
-            } else {
-                tokens.iter().try_for_each(|&t| self.feed(t))
-            }
-            #[cfg(not(any(
-                all(feature = "native-cuda", target_os = "linux"),
-                all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
-            )))]
-            tokens.iter().try_for_each(|&t| self.feed(t))
-        };
+        let res = self.feed_rows_inner(tokens);
         if let Some(step) = step {
             self.finish_profile_step(step, 0);
             if res.is_err() {

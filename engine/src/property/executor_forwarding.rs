@@ -354,6 +354,11 @@ impl ExecutorOps for Probe {
         }
     }
 
+    fn prefix_store_active(&self) -> bool {
+        self.note(|| "prefix_store_active".to_string());
+        !self.arm.is_spec()
+    }
+
     fn save_prefix(
         &mut self,
         st: &DecodeSession,
@@ -718,6 +723,7 @@ enum Query {
     PrefixLatticePiece,
     ScorePrefixFedAlign,
     PrefixLimits,
+    PrefixStoreActive,
     PrefixCatalog,
     DormantReport,
     MoeHeatReport,
@@ -734,7 +740,7 @@ enum Query {
     CoalesceQualifiedDefault,
 }
 
-const QUERY_COUNT: usize = 27;
+const QUERY_COUNT: usize = 28;
 
 impl Query {
     const ALL: [Query; QUERY_COUNT] = [
@@ -751,6 +757,7 @@ impl Query {
         Query::PrefixLatticePiece,
         Query::ScorePrefixFedAlign,
         Query::PrefixLimits,
+        Query::PrefixStoreActive,
         Query::PrefixCatalog,
         Query::DormantReport,
         Query::MoeHeatReport,
@@ -786,6 +793,7 @@ impl Query {
             Query::PrefixLatticePiece => "prefix_lattice_piece",
             Query::ScorePrefixFedAlign => "score_prefix_fed_align",
             Query::PrefixLimits => "prefix_limits",
+            Query::PrefixStoreActive => "prefix_store_active",
             Query::PrefixCatalog => "prefix_catalog",
             Query::DormantReport => "dormant_report",
             Query::MoeHeatReport => "moe_heat_report",
@@ -1132,6 +1140,7 @@ impl RefState {
                             entries: 2 + index,
                         }
                     ),
+                    Query::PrefixStoreActive => format!("{}", !arm.is_spec()),
                     Query::PrefixCatalog => "[]".to_string(),
                     Query::DormantReport
                     | Query::MoeHeatReport
@@ -1359,6 +1368,7 @@ impl<F: ExecutorOps<Session = DecodeSession>> SequenceModel for ForwardWorld<F> 
                     Query::PrefixLatticePiece => ask!(f, d, prefix_lattice_piece),
                     Query::ScorePrefixFedAlign => ask!(f, d, score_prefix_fed_align),
                     Query::PrefixLimits => ask!(f, d, prefix_limits),
+                    Query::PrefixStoreActive => ask!(f, d, prefix_store_active),
                     Query::PrefixCatalog => ask!(f, d, prefix_catalog),
                     Query::DormantReport => {
                         (presence(&f.dormant_report()), presence(&d.dormant_report()))
@@ -1699,7 +1709,7 @@ fn extended_forwarding_campaign_is_opt_in() {
 fn fixed_seed_replay_reproduces_operation_digest() {
     let outcome = run_campaign_with_seed("executor_forwarding.bounded", 256, 1);
     assert_eq!(
-        outcome.digest, "58b2c9661e60a6c515f4f69b94e3a80099a702f3d57fd41cbfa028af020b42ce",
+        outcome.digest, "0511cb9a5c473961eef0ee4edfa1f3888462cd905d181c3a4027fc986f206359",
         "a fixed seed must reproduce the exact generated operation-sequence digest"
     );
 }
@@ -1718,8 +1728,8 @@ fn rotating_seed_exploration_is_opt_in() {
 }
 
 /// The methods of the contract `EitherExecutor` forwards. `history` is compared after every
-/// operation; the other 44 are the 17 mutating operations and the 27 questions above.
-const FORWARDED: usize = 45;
+/// operation; the other 45 are the 17 mutating operations and the 28 questions above.
+const FORWARDED: usize = 46;
 
 /// The methods of the contract `EitherExecutor` does not forward: the wrapper answers the
 /// trait default for them whatever the running arm overrides.
@@ -1865,8 +1875,8 @@ fn every_forwarded_method_reaches_its_arm() {
 fn the_methods_the_forwarder_does_not_forward_are_pinned() {
     assert_eq!(
         FORWARDED + NOT_FORWARDED.len(),
-        70,
-        "the contract's five required and sixty-five default methods"
+        71,
+        "the contract's five required and sixty-six default methods"
     );
     for which in Query::ALL {
         assert!(

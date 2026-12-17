@@ -23,6 +23,26 @@ pub(crate) fn prefill_rows_ceiling() -> Result<usize, String> {
     Ok(SUPPORTED_PREFILL_ROWS)
 }
 
+/// Splits `tokens` into grouped prefill chunks of at least two rows (`piece.max(2)`),
+/// routing any trailing single-token remainder through `feed_single` against `target`.
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+pub(crate) fn feed_grouped_chunks<T: ?Sized>(
+    target: &mut T,
+    tokens: &[u32],
+    piece: usize,
+    mut feed_group: impl FnMut(&mut T, &[u32]) -> Result<(), crate::EngError>,
+    mut feed_single: impl FnMut(&mut T, u32) -> Result<(), crate::EngError>,
+) -> Result<(), crate::EngError> {
+    for chunk in tokens.chunks(piece.max(2)) {
+        if chunk.len() > 1 {
+            feed_group(target, chunk)?;
+        } else if let Some(&tok) = chunk.first() {
+            feed_single(target, tok)?;
+        }
+    }
+    Ok(())
+}
+
 /// Upper bound on routed job descriptors for `routed` pairs across `experts` experts.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) fn max_prefill_jobs(experts: usize, routed: usize) -> usize {
@@ -73,5 +93,46 @@ mod tests {
         assert_eq!(prefill_job_bytes(usize::MAX, 256, 512, 10), None);
         assert_eq!(prefill_job_bytes(1, 256, usize::MAX, 1), None);
         assert_eq!(prefill_job_bytes(usize::MAX, 1, 0, 0), None);
+    }
+
+    #[test]
+    fn grouped_prefill_chunks_respect_piece_and_single_token_tails() {
+        let mut log = (Vec::new(), Vec::new());
+        let tokens: Vec<u32> = (0..11).collect();
+        feed_grouped_chunks(
+            &mut log,
+            &tokens,
+            5,
+            |dst, chunk| {
+                dst.0.push(chunk.to_vec());
+                Ok(())
+            },
+            |dst, tok| {
+                dst.1.push(tok);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(log.0, vec![vec![0, 1, 2, 3, 4], vec![5, 6, 7, 8, 9]]);
+        assert_eq!(log.1, vec![10]);
+
+        log.0.clear();
+        log.1.clear();
+        feed_grouped_chunks(
+            &mut log,
+            &[7, 8, 9],
+            1,
+            |dst, chunk| {
+                dst.0.push(chunk.to_vec());
+                Ok(())
+            },
+            |dst, tok| {
+                dst.1.push(tok);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(log.0, vec![vec![7, 8]]);
+        assert_eq!(log.1, vec![9]);
     }
 }

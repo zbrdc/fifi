@@ -648,6 +648,13 @@ pub(crate) trait ExecutorOps {
     fn prefix_limits(&self) -> StoreLimits {
         StoreLimits::default()
     }
+    /// Whether this executor maintains an active host prefix store that can save or restore
+    /// prompt state across requests. Serial executors whose `None` store keeps
+    /// [`StoreLimits::default()`] as a legacy limit override this so prefix-reuse-off scoring
+    /// feeds the prompt directly through `step.feed_rows` rather than running empty store chunks.
+    fn prefix_store_active(&self) -> bool {
+        self.prefix_limits().entries > 0
+    }
     /// The block prefix-match spacing (default ON): `None` only on the fail-safe rollback (a
     /// set value keeps the feature on solely for `1`/`true`/`on`, trimmed and case-folded;
     /// everything else, including non-UTF-8, disables); `Some(tokens)` cuts one rolling
@@ -1212,7 +1219,7 @@ pub(crate) fn score_serial_session<E: ExecutorOps>(
     let prefix_len = request.prompt.len() - 1;
     let reuse_enabled = !request.include_prompt_logprobs
         && prefix_len > 0
-        && (exec.prefix_limits().entries > 0
+        && (exec.prefix_store_active()
             || exec.session_parking_armed()
             || exec.semantic_anchors_armed()
             || exec.has_disk_tier());
@@ -1905,6 +1912,13 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         }
     }
 
+    fn prefix_store_active(&self) -> bool {
+        self.reuse
+            .as_ref()
+            .is_some_and(|reuse| reuse.limits.entries > 0)
+            || self.step.has_direct_park_store()
+    }
+
     fn set_tenant_scope(&mut self, scope: Option<&str>) {
         if let Some(reuse) = self.reuse.as_mut() {
             reuse.store.set_tenant_scope(scope);
@@ -2520,6 +2534,12 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
         }
     }
 
+    fn prefix_store_active(&self) -> bool {
+        self.reuse
+            .as_ref()
+            .is_some_and(|reuse| reuse.limits.entries > 0)
+    }
+
     fn set_tenant_scope(&mut self, scope: Option<&str>) {
         if let Some(reuse) = self.reuse.as_mut() {
             reuse.store.set_tenant_scope(scope);
@@ -2932,6 +2952,13 @@ where
         match self {
             Self::Plain(a) => a.prefix_limits(),
             Self::Spec(b) => b.prefix_limits(),
+        }
+    }
+
+    fn prefix_store_active(&self) -> bool {
+        match self {
+            Self::Plain(a) => a.prefix_store_active(),
+            Self::Spec(b) => b.prefix_store_active(),
         }
     }
 
@@ -7642,5 +7669,179 @@ mod tests {
                 .unwrap();
         assert_eq!(out_sem2.reused_tokens, 4);
         assert_eq!(out_sem2.prefix.map(|p| p.hit), Some(PrefixHit::Tip));
+    }
+
+    #[test]
+    fn score_serial_session_skips_inactive_store_and_preserves_device_prefill_piece() {
+        use std::sync::atomic::AtomicBool;
+
+        struct ProbeStepper {
+            piece: Option<usize>,
+            kept: bool,
+            direct_park: bool,
+            feed_batches: Vec<usize>,
+            pos: usize,
+        }
+
+        impl ProbeStepper {
+            fn new(piece: Option<usize>, kept: bool, direct_park: bool) -> Self {
+                Self {
+                    piece,
+                    kept,
+                    direct_park,
+                    feed_batches: Vec::new(),
+                    pos: 0,
+                }
+            }
+        }
+
+        impl TokenStepper for ProbeStepper {
+            const OPERATION: &'static str = "probe_serial_score_piece";
+            fn stepper_prefill_piece(&self) -> Option<usize> {
+                self.piece
+            }
+            fn feed(&mut self, _token: u32) -> super::Result<()> {
+                self.feed_batches.push(1);
+                self.pos += 1;
+                Ok(())
+            }
+            fn feed_rows(&mut self, tokens: &[u32]) -> super::Result<()> {
+                self.feed_batches.push(tokens.len());
+                self.pos += tokens.len();
+                Ok(())
+            }
+            fn logits(&mut self, _token: u32) -> super::Result<Vec<f32>> {
+                self.pos += 1;
+                Ok(vec![1.0, 2.0, 0.5, -0.5])
+            }
+            fn fed(&self) -> usize {
+                self.pos
+            }
+            fn reset(&mut self) -> super::Result<()> {
+                self.pos = 0;
+                Ok(())
+            }
+            fn kept_bytes(&self) -> Option<u64> {
+                self.kept.then_some(64)
+            }
+            fn keep(&mut self) -> super::Result<Kept> {
+                Ok(Kept {
+                    rows: self.pos,
+                    parts: Vec::new(),
+                })
+            }
+            fn put_back(&mut self, kept: &Kept) -> super::Result<()> {
+                self.pos = kept.rows;
+                Ok(())
+            }
+            fn has_direct_park_store(&self) -> bool {
+                self.direct_park
+            }
+        }
+
+        use super::SpeculativeDecode;
+        use crate::family::speculate::driver::{RepeatDrafter, Speculator, WindowModel};
+        use crate::family::speculate::window::Commit;
+        impl WindowModel for ProbeStepper {
+            fn run_window(&mut self, _inputs: &[u32]) -> super::Result<()> {
+                Ok(())
+            }
+            fn draw(
+                &mut self,
+                _row: usize,
+                _sampler: &mut Sampler,
+                _vocab: usize,
+            ) -> super::Result<u32> {
+                Ok(0)
+            }
+            fn commit_window(&mut self, _commit: &Commit) -> super::Result<()> {
+                Ok(())
+            }
+        }
+
+        let prompt: Vec<u32> = (0..21).collect();
+        let req = crate::family::scoring::ScoreRequest {
+            prompt: prompt.clone(),
+            continuation: vec![1, 2],
+            top_n: 1,
+            include_prompt_logprobs: false,
+        };
+        let cancel = AtomicBool::new(false);
+
+        // 1. With no reuse store (`self.reuse == None`) and no direct park store,
+        // `prefix_limits()` preserves `StoreLimits::default()` while `prefix_store_active()`
+        // reports `false`, so `score` bypasses `exec.prefill` chunking and hands the entire prefix
+        // directly to `feed_rows`.
+        let mut off = SerialDecode::new(ProbeStepper::new(Some(8), false, false), vec![3], 4, 64);
+        assert_eq!(off.prefix_limits(), StoreLimits::default());
+        assert!(!off.prefix_store_active());
+        let mut off_st = DecodeSession::default();
+        let off_out = off.score(&mut off_st, &req, &cancel).unwrap();
+        assert_eq!(off_out.reused_tokens, 0);
+        assert_eq!(
+            off.step.feed_batches,
+            vec![20],
+            "inactive store must invoke feed_rows once for the full prefix instead of chunking"
+        );
+
+        // Check `EitherExecutor::prefix_store_active()` forwarding across Plain/Spec arms too.
+        let active_plain =
+            SerialDecode::new(ProbeStepper::new(Some(8), true, false), vec![3], 4, 64).with_reuse(
+                8,
+                None,
+                |_| Ok(()),
+            );
+        assert!(active_plain.prefix_store_active());
+        let either_off: super::EitherExecutor<_, SerialDecode<ProbeStepper>> =
+            super::EitherExecutor::Plain(off);
+        let either_on: super::EitherExecutor<SerialDecode<ProbeStepper>, _> =
+            super::EitherExecutor::Spec(active_plain);
+        assert!(!either_off.prefix_store_active());
+        assert!(either_on.prefix_store_active());
+
+        let spec_off = SpeculativeDecode::new(
+            ProbeStepper::new(Some(8), false, false),
+            Speculator::new(RepeatDrafter::new((1, 1), (2, 2)), 2),
+            vec![3],
+            4,
+            64,
+        );
+        let spec_on = SpeculativeDecode::new(
+            ProbeStepper::new(Some(8), true, false),
+            Speculator::new(RepeatDrafter::new((1, 1), (2, 2)), 2),
+            vec![3],
+            4,
+            64,
+        )
+        .with_reuse_limits(8, None, |_| Ok(()), StoreLimits::default());
+        assert!(!spec_off.prefix_store_active());
+        assert!(spec_on.prefix_store_active());
+
+        // 2. When `prefix_store_active()` is true with `align == 1` (`with_reuse(1, ...)`),
+        // `score_serial_session` chunks `prompt[..save_at]` at `exec.prefill_piece()` (`8`)
+        // through `exec.prefill()` (holding one pending token per call, then flushing `[20..]`),
+        // yielding `[7, 8, 4, 1]` rather than a 256-token `[19, 1]` chunk.
+        let mut on = SerialDecode::new(ProbeStepper::new(Some(8), true, false), vec![3], 4, 64)
+            .with_reuse(1, None, |_| Ok(()));
+        assert!(on.prefix_store_active());
+        let mut on_st = DecodeSession::default();
+        let _ = on.score(&mut on_st, &req, &cancel).unwrap();
+        assert_eq!(
+            on.step.feed_batches,
+            vec![7, 8, 4, 1],
+            "active reuse with align=1 must chunk at the stepper's prefill_piece (8), not 256"
+        );
+
+        // 3. When a direct-park store is active with `self.reuse == None`,
+        // `prefix_store_active()` reports `true` and chunks at `exec.prefill_piece()` (`8`).
+        let mut parked = SerialDecode::new(ProbeStepper::new(Some(8), false, true), vec![3], 4, 64);
+        assert!(parked.prefix_store_active());
+        let mut parked_st = DecodeSession::default();
+        let _ = parked.score(&mut parked_st, &req, &cancel).unwrap();
+        assert_eq!(
+            parked.step.feed_batches,
+            vec![7, 8, 4, 1],
+            "active direct-park store must chunk at the stepper's prefill_piece (8), not 256"
+        );
     }
 }
