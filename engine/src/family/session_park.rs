@@ -8747,14 +8747,40 @@ impl SessionParkStore {
         self.set_identity(ns, ident);
     }
 
-    fn ensure_loop_step_transform(&self, state: &State) -> Result<(), EngError> {
+    /// Validates every attention slot's KV transform AND stored format against the store's
+    /// identity. The format arm closes U-12: the park identity derives its format from a
+    /// `q8_kv` bool (`namespace_for_loop_step`/`namespace_for_step_state`), so a state whose
+    /// actual `k_format`/`v_format` diverges from that bool must fail closed rather than
+    /// restore wrong-format KV. Production construction already restricts park formats to
+    /// F16/Int8G32 (see `docs/reviews/2026-12-16-u12-park-format-check.md`); this makes the
+    /// invariant machine-enforced.
+    fn ensure_loop_step_kv_compatible(&self, state: &State) -> Result<(), EngError> {
+        let expected = if self.q8_kv {
+            KvFormat::Int8 {
+                group: 32,
+                scale_bytes: 2,
+            }
+        } else {
+            KvFormat::F16
+        };
+        let expected_v = if self.single_plane {
+            None
+        } else {
+            Some(expected)
+        };
         for slot in 0..self.attend_slots {
-            let actual = state.visit_spec(slot)?.transform;
-            if actual != self.kv_transform {
+            let spec = state.visit_spec(slot)?;
+            if spec.transform != self.kv_transform {
                 return Err(bad_request(format!(
                     "loop step anchor KV transform mismatch at slot {slot}: state has {}, store expects {}",
-                    actual.tag(),
+                    spec.transform.tag(),
                     self.kv_transform.tag()
+                )));
+            }
+            if spec.k_format != expected || spec.v_format != expected_v {
+                return Err(bad_request(format!(
+                    "loop step anchor KV format mismatch at slot {slot}: state has {:?}/{:?}, store expects {expected:?}/{expected_v:?}",
+                    spec.k_format, spec.v_format
                 )));
             }
         }
@@ -8793,7 +8819,7 @@ impl SessionParkStore {
                 self.attend_slots
             )));
         }
-        if let Err(err) = self.ensure_loop_step_transform(state) {
+        if let Err(err) = self.ensure_loop_step_kv_compatible(state) {
             let _ = self.telemetry.take_save_hint();
             return Err(err);
         }
@@ -9068,7 +9094,7 @@ impl SessionParkStore {
                 self.attend_slots
             )));
         }
-        if let Err(err) = self.ensure_loop_step_transform(state) {
+        if let Err(err) = self.ensure_loop_step_kv_compatible(state) {
             let _ = self.telemetry.take_restore_skip_blocks();
             return Err(err);
         }
@@ -9684,7 +9710,7 @@ impl SessionParkStore {
         let total_t0 = Instant::now();
         let capacity = state.rows();
         let max_len = limit.min(capacity).min(prompt.len().saturating_sub(1));
-        self.ensure_loop_step_transform(state)?;
+        self.ensure_loop_step_kv_compatible(state)?;
         let Some((idx, anchor, loaded)) = self.find_and_load_longest(prompt, max_len)? else {
             return Ok(0);
         };
@@ -9923,7 +9949,7 @@ impl SessionParkStore {
                 "loop step cow anchor requires symmetric Int8G32 park store",
             ));
         }
-        if let Err(err) = self.ensure_loop_step_transform(state) {
+        if let Err(err) = self.ensure_loop_step_kv_compatible(state) {
             let _ = self.telemetry.take_save_hint();
             return Err(err);
         }
@@ -10149,7 +10175,7 @@ impl SessionParkStore {
         {
             return Err(bad_request("loop step cow restore attention slot mismatch"));
         }
-        self.ensure_loop_step_transform(state)?;
+        self.ensure_loop_step_kv_compatible(state)?;
         let capacity = state.rows();
         let max_len = limit.min(capacity).min(prompt.len().saturating_sub(1));
         let Some((idx, anchor, loaded)) = self.find_and_load_longest(prompt, max_len)? else {

@@ -6503,6 +6503,81 @@ fn loopstep_group4_q8_batched_window_parity_and_graph_replay() {
 }
 
 #[test]
+fn loop_step_park_format_mismatch_fails_closed() {
+    use super::step::LoopStep;
+    use crate::family::kv_format::KvTransformMeta;
+    use crate::family::session_park::{AnchorKind, SessionParkConfig, SessionParkStore};
+
+    if !device_present("loop_step_park_format_mismatch_fails_closed") {
+        return;
+    }
+    let f: &'static SynthG4Fixture = Box::leak(Box::new(SynthG4Fixture::open()));
+    const PERSIST_POS: usize = crate::family::kv_disk::MIN_POSITIONS + 16;
+    const PERSIST_CELLS: usize = PERSIST_POS + 16;
+    let persist_prompt: Vec<u32> = (0..(PERSIST_POS + 8) as u32)
+        .map(|i| (i * 13 + 7) % (SYNTH_VOCAB as u32))
+        .collect();
+    let mut step_reopen = LoopStep::open_model_with_kv_transform(
+        f.ctx.clone(),
+        &f.loaded,
+        &f.model,
+        f.routing,
+        PERSIST_CELLS,
+        true,
+        KvTransformMeta::FWHT_Q8_D256,
+    )
+    .expect("reopen rotated LoopStep");
+    let park_dir = tempfile::tempdir().unwrap();
+    let park_cfg = SessionParkConfig {
+        session_park: true,
+        semantic_anchors: true,
+        block_tokens: 128,
+        max_entries: 4,
+        park_budget_bytes: 128 * 1024 * 1024,
+        nvme_dir: Some(park_dir.path().join("spill")),
+        nvme_max_bytes: Some(256 * 1024 * 1024),
+        ..SessionParkConfig::default()
+    };
+    // U-12 format arm: an F16-expecting store (`q8_kv = false`) against an Int8G32 state whose
+    // transform MATCHES (the spec carries the same rotation). Only the format check in
+    // `ensure_loop_step_kv_compatible` rejects this; the pre-U-12 transform-only gate accepted it.
+    let mut park_format_mismatch = SessionParkStore::from_loop_step_config(
+        &f.ctx,
+        step_reopen.spec_for_test(),
+        false,
+        park_cfg,
+    )
+    .expect("F16-expecting loop_step park store");
+    let park_cancel = std::sync::atomic::AtomicBool::new(false);
+    let anchor_key = &persist_prompt[..PERSIST_POS + 1];
+    let save_err = step_reopen
+        .park_save_anchor(
+            &mut park_format_mismatch,
+            anchor_key,
+            AnchorKind::PostDecode,
+            &park_cancel,
+        )
+        .expect_err(
+            "Int8G32 state must fail closed on F16-expecting park store (U-12 format check)",
+        );
+    assert!(
+        matches!(&save_err, crate::EngError::BadRequest(m) if m.contains("KV format mismatch")),
+        "save must reject on the format arm, got: {save_err:?}"
+    );
+    let restore_err = step_reopen
+        .park_restore_anchor(
+            &mut park_format_mismatch,
+            &persist_prompt[..PERSIST_POS + 2],
+            PERSIST_POS + 1,
+        )
+        .expect_err("Int8G32 state must fail closed on F16-expecting park store restore (U-12 format check)");
+    assert!(
+        matches!(&restore_err, crate::EngError::BadRequest(m) if m.contains("KV format mismatch")),
+        "restore must reject on the format arm, got: {restore_err:?}"
+    );
+}
+
+#[test]
 fn loop_step_q8_hadamard_end_to_end() {
     use super::step::LoopStep;
     use crate::family::kv_disk::{HEALTHY_TEST_PROBE_RATE_BPS, Resolved, with_test_probe_rate};
