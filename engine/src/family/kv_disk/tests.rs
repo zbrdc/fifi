@@ -191,21 +191,26 @@ fn a_reservation_settles_exactly_once() {
 #[test]
 fn a_filesystem_guard_and_ledger_cannot_both_be_ignored() {
     let dir = tempfile::tempdir().unwrap();
-    let budget = SharedDiskBudget::shared_for_test(1 << 30);
+    let free_probe = free_bytes(dir.path()).unwrap();
+    // Scale the headroom window (up to 256 MiB) above the 1 GiB-scale host tempdir jitter so
+    // concurrent builds/tests writing or deleting megabytes cannot mask or trip the guard.
+    let probe_slack = (free_probe / 8).clamp(1 << 20, 256 << 20);
+    let budget = SharedDiskBudget::shared_for_test(probe_slack.saturating_mul(2));
     budget
         .attach_cross_process_ledger(dir.path().to_path_buf())
         .unwrap();
     // The ledger record occupies a filesystem block, so measure free space after it exists.
-    // Keep a 1 MiB guard slack so ordinary free-space movement cannot mask the ledger limit.
     let free = free_bytes(dir.path()).unwrap();
+    let slack = (free / 8).clamp(1 << 20, 256 << 20);
+    let req = ((slack * 2) / 3).max(1);
     budget
-        .attach_filesystem_guard(dir.path(), free.saturating_sub(1 << 20))
+        .attach_filesystem_guard(dir.path(), free.saturating_sub(slack))
         .unwrap();
     let first = budget
-        .try_reserve_write(SharedDiskTier::KvDisk, 600_000)
+        .try_reserve_write(SharedDiskTier::KvDisk, req)
         .unwrap();
     assert!(matches!(
-        budget.try_reserve_write(SharedDiskTier::KvDisk, 600_000),
+        budget.try_reserve_write(SharedDiskTier::KvDisk, req),
         Err(DiskReservationErr::InsufficientHeadroom { .. })
     ));
     drop(first);
@@ -490,12 +495,13 @@ fn attach_local_storage_backing_scopes_distinct_dirs_and_shares_same_dir_and_phy
         .attach_local_storage_backing_if_unset(dir_a.path(), 0)
         .unwrap();
 
-    // Ledger records exist on disk now; apply a 1 MiB physical reserve guard above free space
-    // so ordinary background filesystem jitter cannot flip the admission boundary.
+    // Ledger records exist on disk now; leave substantial headroom above the physical reserve
+    // (up to 256 MiB, at least 2 MiB) so background scratch activity cannot clip the 1 MB quota.
     let free_a = free_bytes(dir_a.path()).unwrap();
-    let reserve_1mib = free_a.saturating_sub(1 << 20);
+    let slack_a = (free_a / 8).clamp(2 << 20, 256 << 20);
+    let reserve_guard = free_a.saturating_sub(slack_a);
     same_dir_1
-        .attach_filesystem_guard(dir_a.path(), reserve_1mib)
+        .attach_filesystem_guard(dir_a.path(), reserve_guard)
         .unwrap();
 
     // Reservation on same_dir_1 consumes both shared physical headroom and same-scope quota.
