@@ -2072,6 +2072,8 @@ impl SessionParkConfig {
 pub(crate) struct RestoreStageBreakdown {
     pub(crate) plan_ns: u64,
     pub(crate) io_verify_ns: u64,
+    pub(crate) storage_io_ns: u64,
+    pub(crate) sha256_verify_ns: u64,
     pub(crate) gdn_h2d_ns: u64,
     pub(crate) kv_h2d_ns: u64,
     pub(crate) drain_ns: u64,
@@ -2079,6 +2081,10 @@ pub(crate) struct RestoreStageBreakdown {
     pub(crate) waves: u64,
     pub(crate) coalesced_reads: u64,
     pub(crate) blocks_restored: u64,
+    pub(crate) ram_bytes_restored: u64,
+    pub(crate) direct_nvme_read_bytes: u64,
+    pub(crate) page_cache_read_bytes: u64,
+    pub(crate) read_amplification_bytes: u64,
 }
 
 /// Atomic counters and gauges for idle-session parking and semantic GDN anchors.
@@ -3504,8 +3510,45 @@ pub(crate) struct VerifiedDiskRun {
     pub(crate) buf: Vec<u8>,
 }
 
+/// Cumulative or single-batch read metrics distinguishing logical payload, extent alignment/padding
+/// amplification, buffered OS page-cache transfers, and physical `O_DIRECT` NVMe transfers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SlabBatchMetrics {
+    pub(crate) coalesced_requests: usize,
+    pub(crate) logical_read_bytes: u64,
+    pub(crate) read_amplification_bytes: u64,
+    pub(crate) direct_nvme_read_bytes: u64,
+    pub(crate) page_cache_read_bytes: u64,
+    pub(crate) io_ns: u64,
+    pub(crate) verify_ns: u64,
+    pub(crate) wall_ns: u64,
+}
+
+impl SlabBatchMetrics {
+    pub(crate) fn add_assign(&mut self, rhs: &Self) {
+        self.coalesced_requests = self
+            .coalesced_requests
+            .saturating_add(rhs.coalesced_requests);
+        self.logical_read_bytes = self
+            .logical_read_bytes
+            .saturating_add(rhs.logical_read_bytes);
+        self.read_amplification_bytes = self
+            .read_amplification_bytes
+            .saturating_add(rhs.read_amplification_bytes);
+        self.direct_nvme_read_bytes = self
+            .direct_nvme_read_bytes
+            .saturating_add(rhs.direct_nvme_read_bytes);
+        self.page_cache_read_bytes = self
+            .page_cache_read_bytes
+            .saturating_add(rhs.page_cache_read_bytes);
+        self.io_ns = self.io_ns.saturating_add(rhs.io_ns);
+        self.verify_ns = self.verify_ns.saturating_add(rhs.verify_ns);
+        self.wall_ns = self.wall_ns.saturating_add(rhs.wall_ns);
+    }
+}
+
 /// Summary of one coalesced slab batch read executed by [`execute_coalesced_slab_reads`].
-#[cfg(unix)]
+#[derive(Default)]
 pub(crate) struct CoalescedSlabReadSummary {
     pub(crate) runs: Vec<VerifiedDiskRun>,
     pub(crate) coalesced_requests: usize,
@@ -3513,6 +3556,31 @@ pub(crate) struct CoalescedSlabReadSummary {
     pub(crate) logical_read_bytes: u64,
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) read_amplification_bytes: u64,
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) direct_nvme_read_bytes: u64,
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) page_cache_read_bytes: u64,
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) io_ns: u64,
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) verify_ns: u64,
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) wall_ns: u64,
+}
+
+impl CoalescedSlabReadSummary {
+    pub(crate) fn metrics(&self) -> SlabBatchMetrics {
+        SlabBatchMetrics {
+            coalesced_requests: self.coalesced_requests,
+            logical_read_bytes: self.logical_read_bytes,
+            read_amplification_bytes: self.read_amplification_bytes,
+            direct_nvme_read_bytes: self.direct_nvme_read_bytes,
+            page_cache_read_bytes: self.page_cache_read_bytes,
+            io_ns: self.io_ns,
+            verify_ns: self.verify_ns,
+            wall_ns: self.wall_ns,
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -3589,13 +3657,9 @@ pub(crate) fn execute_coalesced_slab_reads(
     label: &'static str,
 ) -> Result<CoalescedSlabReadSummary, DiskReadErr> {
     if disk_items.is_empty() {
-        return Ok(CoalescedSlabReadSummary {
-            runs: Vec::new(),
-            coalesced_requests: 0,
-            logical_read_bytes: 0,
-            read_amplification_bytes: 0,
-        });
+        return Ok(CoalescedSlabReadSummary::default());
     }
+    let wall_t0 = Instant::now();
     const MAX_COALESCED_RUN_BYTES: usize = 4 * 1024 * 1024;
     let stride = aligned_slot_stride_bytes.max(1);
     let max_run_slots = (MAX_COALESCED_RUN_BYTES / stride).max(1);
@@ -3619,7 +3683,8 @@ pub(crate) fn execute_coalesced_slab_reads(
     let coalesced_requests = runs.len();
     let parallel_intra_run = runs.len() <= 1;
 
-    type DetailedRunResult = Result<(VerifiedDiskRun, u64, u64), DiskReadErr>;
+    // (run, logical, amp, direct_bytes, page_cache_bytes, io_ns, verify_ns)
+    type DetailedRunResult = Result<(VerifiedDiskRun, u64, u64, u64, u64, u64, u64), DiskReadErr>;
     let run_one = |start: usize, end: usize| -> DetailedRunResult {
         let slice = &sorted[start..end];
         let first_slot = slice[0].slot_idx;
@@ -3707,6 +3772,7 @@ pub(crate) fn execute_coalesced_slab_reads(
             file
         };
         let file_off = (first_slot as u64).saturating_mul(stride as u64);
+        let io_t0 = Instant::now();
         let actual_read_bytes = if use_direct {
             crate::family::expert_bank::host_tier::read_at_least_retry(
                 target_file,
@@ -3733,9 +3799,17 @@ pub(crate) fn execute_coalesced_slab_reads(
             )?;
             read_bytes as u64
         };
+        let run_io_ns = u64::try_from(io_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let amp_bytes = actual_read_bytes.saturating_sub(unique_logical_bytes);
+        let (direct_bytes, cache_bytes) = if use_direct {
+            (actual_read_bytes, 0)
+        } else {
+            (0, actual_read_bytes)
+        };
+        let verify_t0 = Instant::now();
         let (locs, bad_cids) =
             verify_run_digests(&buf, head, first_slot, stride, slice, parallel_intra_run);
+        let run_verify_ns = u64::try_from(verify_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         if !bad_cids.is_empty() {
             return Err((
                 bad_cids,
@@ -3748,6 +3822,10 @@ pub(crate) fn execute_coalesced_slab_reads(
             VerifiedDiskRun { items: locs, buf },
             logical_bytes,
             amp_bytes,
+            direct_bytes,
+            cache_bytes,
+            run_io_ns,
+            run_verify_ns,
         ))
     };
 
@@ -3789,14 +3867,22 @@ pub(crate) fn execute_coalesced_slab_reads(
     let mut verified = Vec::with_capacity(results.len());
     let mut logical_read_bytes = 0u64;
     let mut read_amplification_bytes = 0u64;
+    let mut direct_nvme_read_bytes = 0u64;
+    let mut page_cache_read_bytes = 0u64;
+    let mut io_ns = 0u64;
+    let mut verify_ns = 0u64;
     let mut all_bad = Vec::new();
     let mut first_err: Option<EngError> = None;
     for r in results {
         match r {
-            Ok((run, logical, amp)) => {
+            Ok((run, logical, amp, direct_b, cache_b, r_io_ns, r_verify_ns)) => {
                 verified.push(run);
                 logical_read_bytes = logical_read_bytes.saturating_add(logical);
                 read_amplification_bytes = read_amplification_bytes.saturating_add(amp);
+                direct_nvme_read_bytes = direct_nvme_read_bytes.saturating_add(direct_b);
+                page_cache_read_bytes = page_cache_read_bytes.saturating_add(cache_b);
+                io_ns = io_ns.saturating_add(r_io_ns);
+                verify_ns = verify_ns.saturating_add(r_verify_ns);
             }
             Err((bad, err)) => {
                 all_bad.extend(bad);
@@ -3814,11 +3900,17 @@ pub(crate) fn execute_coalesced_slab_reads(
             }),
         ));
     }
+    let wall_ns = u64::try_from(wall_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
     Ok(CoalescedSlabReadSummary {
         runs: verified,
         coalesced_requests,
         logical_read_bytes,
         read_amplification_bytes,
+        direct_nvme_read_bytes,
+        page_cache_read_bytes,
+        io_ns,
+        verify_ns,
+        wall_ns,
     })
 }
 
@@ -3856,6 +3948,14 @@ pub(crate) struct FreelistSpillStore {
     written_entries: u32,
     written_bytes: u64,
     evicted_entries: u32,
+    read_bytes: u64,
+    read_requests: u64,
+    read_amplification_bytes: u64,
+    direct_nvme_read_bytes: u64,
+    page_cache_read_bytes: u64,
+    read_io_ns: u64,
+    read_verify_ns: u64,
+    last_read_metrics: SlabBatchMetrics,
     read_recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     #[cfg(test)]
     inject_write_failure: bool,
@@ -4076,6 +4176,14 @@ impl FreelistSpillStore {
             written_entries: 0,
             written_bytes: 0,
             evicted_entries: 0,
+            read_bytes: 0,
+            read_requests: 0,
+            read_amplification_bytes: 0,
+            direct_nvme_read_bytes: 0,
+            page_cache_read_bytes: 0,
+            read_io_ns: 0,
+            read_verify_ns: 0,
+            last_read_metrics: SlabBatchMetrics::default(),
             read_recycle_pool: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
             inject_write_failure: false,
@@ -5002,14 +5110,14 @@ impl FreelistSpillStore {
 
     /// Executes coalesced parallel NVMe reads and parallel digest verification for `disk_items`
     /// using an immutable borrow of the underlying slab store, optionally reusing pre-faulted run
-    /// buffers from `recycle_pool` to avoid repeated `mmap`/`munmap` TLB shootdowns across waves.
-    pub(crate) fn execute_disk_read_items_with_pool(
+    /// buffers from `recycle_pool`, and returning full storage/verification telemetry.
+    pub(crate) fn execute_disk_read_items_summary_with_pool(
         &self,
         disk_items: &[DiskReadItem],
         recycle_pool: Option<&Mutex<Vec<Vec<u8>>>>,
-    ) -> Result<(Vec<VerifiedDiskRun>, usize), DiskReadErr> {
+    ) -> Result<CoalescedSlabReadSummary, DiskReadErr> {
         if disk_items.is_empty() {
-            return Ok((Vec::new(), 0));
+            return Ok(CoalescedSlabReadSummary::default());
         }
         let disk_cids: Vec<ChunkId> = disk_items.iter().map(|it| it.chunk_id).collect();
         let _reader_fences = self.acquire_reader_fences(&disk_cids);
@@ -5021,7 +5129,7 @@ impl FreelistSpillStore {
                     EngError::Checkpoint("session_park: NVMe spill file closed".to_owned()),
                 )
             })?;
-            let summary = execute_coalesced_slab_reads(
+            execute_coalesced_slab_reads(
                 file,
                 self.direct_file.as_ref(),
                 &self.direct_io_report,
@@ -5029,12 +5137,12 @@ impl FreelistSpillStore {
                 disk_items,
                 recycle_pool,
                 "session_park",
-            )?;
-            Ok((summary.runs, summary.coalesced_requests))
+            )
         }
         #[cfg(not(unix))]
         {
             let _ = recycle_pool;
+            let wall_t0 = Instant::now();
             const MAX_COALESCED_RUN_BYTES: usize = 4 * 1024 * 1024;
             let stride = self.aligned_slot_stride_bytes;
             let max_run_slots = (MAX_COALESCED_RUN_BYTES / stride).max(1);
@@ -5055,9 +5163,11 @@ impl FreelistSpillStore {
                 }
             }
             runs.push((run_start, sorted.len()));
-            let coalesced_count = runs.len();
+            let coalesced_requests = runs.len();
             let mut verified = Vec::with_capacity(runs.len());
             let mut all_bad = Vec::new();
+            let mut logical_read_bytes = 0u64;
+            let mut verify_ns = 0u64;
             for &(start, end) in &runs {
                 let slice = &sorted[start..end];
                 let first_slot = slice[0].slot_idx;
@@ -5081,10 +5191,12 @@ impl FreelistSpillStore {
                     let copy_len = src.len().min(run_bytes.saturating_sub(s * stride));
                     buf[dst_off..dst_off + copy_len].copy_from_slice(&src[..copy_len]);
                 }
+                let verify_t0 = Instant::now();
                 let mut locs = Vec::with_capacity(slice.len());
                 for item in slice {
                     let off = (item.slot_idx - first_slot).saturating_mul(stride);
                     let payload = &buf[off..off + item.len];
+                    logical_read_bytes = logical_read_bytes.saturating_add(item.len as u64);
                     let actual: [u8; 32] = Sha256::digest(payload).into();
                     if actual != item.expected_digest {
                         all_bad.push(item.chunk_id);
@@ -5092,6 +5204,9 @@ impl FreelistSpillStore {
                         locs.push((item.out_idx, off, item.len));
                     }
                 }
+                verify_ns = verify_ns.saturating_add(
+                    u64::try_from(verify_t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                );
                 verified.push(VerifiedDiskRun { items: locs, buf });
             }
             if !all_bad.is_empty() {
@@ -5102,8 +5217,56 @@ impl FreelistSpillStore {
                     ),
                 ));
             }
-            Ok((verified, coalesced_count))
+            let wall_ns = u64::try_from(wall_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            Ok(CoalescedSlabReadSummary {
+                runs: verified,
+                coalesced_requests,
+                logical_read_bytes,
+                read_amplification_bytes: 0,
+                direct_nvme_read_bytes: 0,
+                page_cache_read_bytes: logical_read_bytes,
+                io_ns: 0,
+                verify_ns,
+                wall_ns,
+            })
         }
+    }
+
+    pub(crate) fn record_read_metrics(&mut self, metrics: SlabBatchMetrics) {
+        self.read_bytes = self.read_bytes.saturating_add(metrics.logical_read_bytes);
+        self.read_requests = self
+            .read_requests
+            .saturating_add(metrics.coalesced_requests as u64);
+        self.read_amplification_bytes = self
+            .read_amplification_bytes
+            .saturating_add(metrics.read_amplification_bytes);
+        self.direct_nvme_read_bytes = self
+            .direct_nvme_read_bytes
+            .saturating_add(metrics.direct_nvme_read_bytes);
+        self.page_cache_read_bytes = self
+            .page_cache_read_bytes
+            .saturating_add(metrics.page_cache_read_bytes);
+        self.read_io_ns = self.read_io_ns.saturating_add(metrics.io_ns);
+        self.read_verify_ns = self.read_verify_ns.saturating_add(metrics.verify_ns);
+        self.last_read_metrics = metrics;
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn read_metrics_totals(&self) -> SlabBatchMetrics {
+        SlabBatchMetrics {
+            coalesced_requests: usize::try_from(self.read_requests).unwrap_or(usize::MAX),
+            logical_read_bytes: self.read_bytes,
+            read_amplification_bytes: self.read_amplification_bytes,
+            direct_nvme_read_bytes: self.direct_nvme_read_bytes,
+            page_cache_read_bytes: self.page_cache_read_bytes,
+            io_ns: self.read_io_ns,
+            verify_ns: self.read_verify_ns,
+            wall_ns: 0,
+        }
+    }
+
+    pub(crate) fn last_read_metrics(&self) -> SlabBatchMetrics {
+        self.last_read_metrics
     }
 
     pub(crate) fn read_verified_batch(
@@ -5111,9 +5274,10 @@ impl FreelistSpillStore {
         requests: &[(usize, ChunkId)],
     ) -> Result<VerifiedBatch, DiskReadErr> {
         let (mut ready, disk_items) = self.prepare_disk_read_items(requests)?;
-        let (runs, coalesced) = match self
-            .execute_disk_read_items_with_pool(&disk_items, Some(self.read_recycle_pool.as_ref()))
-        {
+        let summary = match self.execute_disk_read_items_summary_with_pool(
+            &disk_items,
+            Some(self.read_recycle_pool.as_ref()),
+        ) {
             Ok(ok) => ok,
             Err((bad, err)) => {
                 for cid in &bad {
@@ -5122,9 +5286,12 @@ impl FreelistSpillStore {
                 return Err((bad, err));
             }
         };
+        let metrics = summary.metrics();
+        self.record_read_metrics(metrics);
+        let coalesced = summary.coalesced_requests;
         let cids: Vec<ChunkId> = requests.iter().map(|&(_, cid)| cid).collect();
         self.touch_batch(&cids);
-        for run in runs {
+        for run in summary.runs {
             let shared_run = Arc::new(SlabRunBuffer::new(
                 run.buf,
                 Some(Arc::clone(&self.read_recycle_pool)),
@@ -6257,6 +6424,7 @@ pub(crate) struct SessionParkStore {
     anchors: Vec<SemanticGdnAnchor>,
     anchor_seq: u64,
     throughput: TierThroughputEstimator,
+    last_loaded_nvme_metrics: SlabBatchMetrics,
     cost_shadow: HoneycombCostShadow,
     telemetry: Arc<SessionParkTelemetry>,
 }
@@ -6435,6 +6603,7 @@ impl SessionParkStore {
             anchors: Vec::new(),
             anchor_seq: 0,
             throughput: TierThroughputEstimator::default(),
+            last_loaded_nvme_metrics: SlabBatchMetrics::default(),
             cost_shadow: HoneycombCostShadow::new(),
             telemetry,
         })
@@ -7617,6 +7786,7 @@ impl SessionParkStore {
             }
         }
 
+        self.last_loaded_nvme_metrics = SlabBatchMetrics::default();
         if !nvme_reqs.is_empty() {
             let began = Instant::now();
             let Some(nvme) = self.nvme.as_mut() else {
@@ -7636,6 +7806,7 @@ impl SessionParkStore {
                     return Err(err);
                 }
             };
+            self.last_loaded_nvme_metrics = nvme.last_read_metrics();
             let elapsed_ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
             let per_block_ns = (elapsed_ns / (loaded.len().max(1) as u64)).max(1);
             for (idx, bytes) in loaded {
@@ -9629,8 +9800,7 @@ impl SessionParkStore {
             w_blocks: usize,
             ram_blocks: Vec<(usize, VerifiedBlockBytes)>,
             ready_nvme: Vec<(usize, VerifiedBlockBytes)>,
-            disk_runs: Vec<VerifiedDiskRun>,
-            coalesced: usize,
+            summary: CoalescedSlabReadSummary,
             io_ns: u64,
         }
 
@@ -9828,6 +9998,8 @@ impl SessionParkStore {
             let mut wave_wall_ns = 0u64;
             let mut total_coalesced = 0u64;
             let mut total_blocks = 0u64;
+            let mut total_ram_bytes = 0u64;
+            let mut wave_metrics = SlabBatchMetrics::default();
             let mut io_corruption: Option<Vec<ChunkId>> = None;
             let mut gpu_err: Option<EngError> = None;
 
@@ -9842,8 +10014,8 @@ impl SessionParkStore {
                     scope.spawn(move || {
                         for wp in waves {
                             let w_t0 = Instant::now();
-                            let (disk_runs, coalesced) = if wp.disk_items.is_empty() {
-                                (Vec::new(), 0)
+                            let summary = if wp.disk_items.is_empty() {
+                                CoalescedSlabReadSummary::default()
                             } else {
                                 let Some(nv) = nvme_ref else {
                                     let bad: Vec<ChunkId> =
@@ -9854,7 +10026,7 @@ impl SessionParkStore {
                                     )));
                                     return;
                                 };
-                                match nv.execute_disk_read_items_with_pool(
+                                match nv.execute_disk_read_items_summary_with_pool(
                                     &wp.disk_items,
                                     Some(pool_ref),
                                 ) {
@@ -9873,8 +10045,7 @@ impl SessionParkStore {
                                     w_blocks: wp.w_blocks,
                                     ram_blocks: wp.ram_blocks,
                                     ready_nvme: wp.ready_nvme,
-                                    disk_runs,
-                                    coalesced,
+                                    summary,
                                     io_ns,
                                 }))
                                 .is_err()
@@ -9900,7 +10071,10 @@ impl SessionParkStore {
                                 break;
                             }
                         };
-                        total_coalesced = total_coalesced.saturating_add(wave.coalesced as u64);
+                        let batch_m = wave.summary.metrics();
+                        wave_metrics.add_assign(&batch_m);
+                        total_coalesced =
+                            total_coalesced.saturating_add(batch_m.coalesced_requests as u64);
                         total_wave_io_ns = total_wave_io_ns.saturating_add(wave.io_ns);
 
                         let wave_chunks = wave.w_blocks * attend_slots;
@@ -9912,7 +10086,7 @@ impl SessionParkStore {
                         for (loc, bytes) in &wave.ready_nvme {
                             slice_map[*loc] = (bytes.as_slice(), BlockTier::Nvme);
                         }
-                        for run in &wave.disk_runs {
+                        for run in &wave.summary.runs {
                             for &(loc, off, len) in &run.items {
                                 slice_map[loc] = (&run.buf[off..off + len], BlockTier::Nvme);
                             }
@@ -10025,6 +10199,8 @@ impl SessionParkStore {
                             let blen = bytes.len() as u64;
                             if tier == BlockTier::Nvme {
                                 total_nvme_bytes = total_nvme_bytes.saturating_add(blen);
+                            } else if tier == BlockTier::HostRam {
+                                total_ram_bytes = total_ram_bytes.saturating_add(blen);
                             }
                             total_h2d_bytes = total_h2d_bytes.saturating_add(blen);
                             total_blocks = total_blocks.saturating_add(1);
@@ -10033,9 +10209,9 @@ impl SessionParkStore {
                         // Return pre-faulted run buffers to the bounded wave pool (<= 16 x 4 MiB =
                         // 64 MiB cap; dropped automatically when restore exits -> zero RSS retention).
                         drop(slice_map);
-                        if !wave.disk_runs.is_empty() {
+                        if !wave.summary.runs.is_empty() {
                             let mut pool = recycle_pool.lock().unwrap_or_else(|e| e.into_inner());
-                            for run in wave.disk_runs {
+                            for run in wave.summary.runs {
                                 if pool.len() < 16 {
                                     pool.push(run.buf);
                                 }
@@ -10144,11 +10320,16 @@ impl SessionParkStore {
             let drain_ns = u64::try_from(drain_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
             self.touch_blocks_batch(&restored_cids);
+            if let Some(nvme) = self.nvme.as_mut() {
+                nvme.record_read_metrics(wave_metrics);
+            }
             let total_ns = u64::try_from(total_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
             self.telemetry
                 .set_last_restore_stages(RestoreStageBreakdown {
                     plan_ns,
                     io_verify_ns: io_wait_ns,
+                    storage_io_ns: wave_metrics.io_ns,
+                    sha256_verify_ns: wave_metrics.verify_ns,
                     gdn_h2d_ns,
                     kv_h2d_ns,
                     drain_ns,
@@ -10156,6 +10337,10 @@ impl SessionParkStore {
                     waves: num_waves,
                     coalesced_reads: total_coalesced,
                     blocks_restored: total_blocks,
+                    ram_bytes_restored: total_ram_bytes,
+                    direct_nvme_read_bytes: wave_metrics.direct_nvme_read_bytes,
+                    page_cache_read_bytes: wave_metrics.page_cache_read_bytes,
+                    read_amplification_bytes: wave_metrics.read_amplification_bytes,
                 });
             if total_nvme_bytes > 0 || total_h2d_bytes > 0 {
                 let wave_chunk_bytes =
@@ -10380,17 +10565,29 @@ impl SessionParkStore {
         stream.synchronize()?;
         let kv_h2d_ns = u64::try_from(kv_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let total_ns = u64::try_from(total_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let ram_bytes_restored: u64 = loaded
+            .iter()
+            .filter(|(tier, bytes, _)| *tier == BlockTier::HostRam && !bytes.is_empty())
+            .map(|(_, bytes, _)| bytes.len() as u64)
+            .sum();
+        let nv_m = self.last_loaded_nvme_metrics;
         self.telemetry
             .set_last_restore_stages(RestoreStageBreakdown {
                 plan_ns: 0,
-                io_verify_ns: 0,
+                io_verify_ns: nv_m.wall_ns,
+                storage_io_ns: nv_m.io_ns,
+                sha256_verify_ns: nv_m.verify_ns,
                 gdn_h2d_ns,
                 kv_h2d_ns,
                 drain_ns: 0,
                 total_ns,
                 waves: 0,
-                coalesced_reads: 0,
+                coalesced_reads: nv_m.coalesced_requests as u64,
                 blocks_restored,
+                ram_bytes_restored,
+                direct_nvme_read_bytes: nv_m.direct_nvme_read_bytes,
+                page_cache_read_bytes: nv_m.page_cache_read_bytes,
+                read_amplification_bytes: nv_m.read_amplification_bytes,
             });
         let restored_len = anchor.key.len();
         self.commit_loaded_restore(idx, &anchor, timings);
@@ -10807,17 +11004,29 @@ impl SessionParkStore {
         }
         let kv_h2d_ns = u64::try_from(kv_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let total_ns = u64::try_from(total_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let ram_bytes_restored: u64 = loaded
+            .iter()
+            .filter(|(tier, bytes, _)| *tier == BlockTier::HostRam && !bytes.is_empty())
+            .map(|(_, bytes, _)| bytes.len() as u64)
+            .sum();
+        let nv_m = self.last_loaded_nvme_metrics;
         self.telemetry
             .set_last_restore_stages(RestoreStageBreakdown {
                 plan_ns: 0,
-                io_verify_ns: 0,
+                io_verify_ns: nv_m.wall_ns,
+                storage_io_ns: nv_m.io_ns,
+                sha256_verify_ns: nv_m.verify_ns,
                 gdn_h2d_ns,
                 kv_h2d_ns,
                 drain_ns: 0,
                 total_ns,
                 waves: 0,
-                coalesced_reads: 0,
+                coalesced_reads: nv_m.coalesced_requests as u64,
                 blocks_restored,
+                ram_bytes_restored,
+                direct_nvme_read_bytes: nv_m.direct_nvme_read_bytes,
+                page_cache_read_bytes: nv_m.page_cache_read_bytes,
+                read_amplification_bytes: nv_m.read_amplification_bytes,
             });
         let restored_len = anchor.key.len();
         self.commit_loaded_restore(idx, &anchor, timings);
@@ -20203,12 +20412,15 @@ mod tests {
             let (ready, disk_items) = store.prepare_disk_read_items(&reqs).expect("prepare");
             assert!(ready.is_empty());
             assert_eq!(disk_items.len(), 8);
-            let (runs, coalesced) = store
-                .execute_disk_read_items_with_pool(&disk_items, Some(&recycle_pool))
+            let summary = store
+                .execute_disk_read_items_summary_with_pool(&disk_items, Some(&recycle_pool))
                 .expect("coalesced direct read");
-            assert_eq!(coalesced, 1, "8 contiguous slots should coalesce to 1 run");
+            assert_eq!(
+                summary.coalesced_requests, 1,
+                "8 contiguous slots should coalesce to 1 run"
+            );
             let mut seen = vec![false; 8];
-            for run in runs {
+            for run in summary.runs {
                 for (out_idx, off, len) in run.items {
                     assert_eq!(&run.buf[off..off + len], expected[out_idx].1.as_slice());
                     seen[out_idx] = true;
@@ -20927,6 +21139,154 @@ mod tests {
             (total_bytes as f64 / 1e9) / (coal_d2h_ms / 1e3).max(1e-9),
             base_h2d_ms / coal_h2d_ms.max(1e-6),
             (total_bytes as f64 / 1e9) / (coal_h2d_ms / 1e3).max(1e-9),
+        );
+    }
+
+    #[test]
+    fn nvme_freelist_spill_distinguishes_ram_page_cache_direct_io_and_proc_io() {
+        use crate::family::expert_bank::host_tier::DirectIoRequest;
+        use crate::family::kv_disk::{
+            SharedDiskBudget, parse_proc_self_io_bytes, read_proc_self_io_bytes,
+        };
+
+        assert_eq!(
+            parse_proc_self_io_bytes("rchar: 123\nread_bytes: 4096\nwrite_bytes: 8192\n"),
+            Some((4096, 8192))
+        );
+        assert_eq!(parse_proc_self_io_bytes("rchar: 123\n"), None);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let logical_stride = 139_264usize; // Qwen3.6 128-token natural aligned block size
+        let num_blocks = 8usize;
+        let expected: Vec<(ChunkId, Vec<u8>)> = (0..num_blocks)
+            .map(|b| {
+                let mut cid = [0u8; 32];
+                cid[0] = (b as u8) + 1;
+                cid[31] = 0xD3;
+                let payload: Vec<u8> = (0..logical_stride)
+                    .map(|j| ((j.wrapping_mul(31) ^ b.wrapping_mul(97)) & 0xFF) as u8)
+                    .collect();
+                (cid, payload)
+            })
+            .collect();
+        let reqs: Vec<(usize, ChunkId)> = expected
+            .iter()
+            .enumerate()
+            .map(|(i, (cid, _))| (i, *cid))
+            .collect();
+
+        // 1. ForceBuffered exercises OS page cache path (`direct_nvme_read_bytes == 0`).
+        let buf_root = dir.path().join("buffered");
+        let mut buf_store = FreelistSpillStore::open_with_direct_io(
+            &buf_root,
+            logical_stride,
+            None,
+            DirectIoRequest::ForceBuffered,
+        )
+        .expect("open buffered spill");
+        assert!(!buf_store.direct_io_report().active);
+        for (cid, payload) in &expected {
+            buf_store
+                .enqueue_spill(*cid, payload.clone())
+                .expect("enqueue buffered");
+        }
+        buf_store.flush();
+        let (buf_batch, buf_coal) = buf_store.read_verified_batch(&reqs).expect("buffered read");
+        assert_eq!(buf_coal, 1);
+        assert_eq!(buf_batch.len(), num_blocks);
+        for (idx, bytes) in &buf_batch {
+            assert_eq!(bytes.as_slice(), expected[*idx].1.as_slice());
+        }
+        drop(buf_batch);
+        let buf_m = buf_store.last_read_metrics();
+        assert_eq!(
+            buf_m.logical_read_bytes,
+            (num_blocks * logical_stride) as u64
+        );
+        assert_eq!(buf_m.direct_nvme_read_bytes, 0);
+        assert_eq!(
+            buf_m.page_cache_read_bytes,
+            (num_blocks * logical_stride) as u64
+        );
+        assert!(buf_m.verify_ns > 0);
+        drop(buf_store);
+
+        // 2. OptIn O_DIRECT exercises page-cache bypass (`direct_nvme_read_bytes > 0` when active),
+        //    measures `/proc/self/io` `read_bytes` delta and SharedDiskBudget accounting.
+        let direct_root = dir.path().join("direct");
+        let quota = (logical_stride as u64) * 16;
+        let budget = SharedDiskBudget::partition(quota, None, false);
+        let mut direct_store = FreelistSpillStore::open_with_direct_io(
+            &direct_root,
+            logical_stride,
+            Some(quota),
+            DirectIoRequest::OptIn,
+        )
+        .expect("open direct spill");
+        direct_store.attach_shared_budget(Arc::clone(&budget));
+        for (cid, payload) in &expected {
+            direct_store
+                .enqueue_spill(*cid, payload.clone())
+                .expect("enqueue direct");
+        }
+        direct_store.flush();
+        let proc_before = read_proc_self_io_bytes();
+        let (dir_batch, dir_coal) = direct_store
+            .read_verified_batch(&reqs)
+            .expect("direct read");
+        let proc_after = read_proc_self_io_bytes();
+        assert_eq!(dir_coal, 1);
+        assert_eq!(dir_batch.len(), num_blocks);
+        for (idx, bytes) in &dir_batch {
+            assert_eq!(bytes.as_slice(), expected[*idx].1.as_slice());
+        }
+        let dir_m = direct_store.last_read_metrics();
+        let dir_tot = direct_store.read_metrics_totals();
+        assert_eq!(dir_tot.logical_read_bytes, dir_m.logical_read_bytes);
+        assert_eq!(dir_tot.direct_nvme_read_bytes, dir_m.direct_nvme_read_bytes);
+        assert_eq!(dir_tot.page_cache_read_bytes, dir_m.page_cache_read_bytes);
+        assert_eq!(
+            dir_m.logical_read_bytes,
+            (num_blocks * logical_stride) as u64
+        );
+        if direct_store.direct_io_report().active {
+            assert_eq!(dir_m.page_cache_read_bytes, 0);
+            assert!(dir_m.direct_nvme_read_bytes >= dir_m.logical_read_bytes);
+            if let (Some((r0, _)), Some((r1, _))) = (proc_before, proc_after) {
+                assert!(
+                    r1 >= r0,
+                    "/proc/self/io read_bytes must be monotonic across O_DIRECT reads"
+                );
+            }
+        } else {
+            assert_eq!(dir_m.direct_nvme_read_bytes, 0);
+            assert!(dir_m.page_cache_read_bytes >= dir_m.logical_read_bytes);
+        }
+        assert!(dir_m.io_ns > 0 && dir_m.verify_ns > 0 && dir_m.wall_ns > 0);
+        // Active `DiskReaderFence` defers cid0 removal even though `dir_batch` holds `SlabSlice`.
+        let cid0 = expected[0].0;
+        let fence = direct_store.acquire_reader_fences(&[cid0]);
+        assert!(!direct_store.remove(&cid0));
+        drop(fence);
+        drop(dir_batch);
+        assert!(direct_store.remove(&cid0));
+        let proc_delta = proc_before
+            .zip(proc_after)
+            .map_or(0, |((r0, _), (r1, _))| r1.saturating_sub(r0));
+        let dir_mib_s = (dir_m.logical_read_bytes as f64 / (1024.0 * 1024.0))
+            / (dir_m.wall_ns as f64 / 1e9).max(1e-9);
+        println!(
+            "STORAGE_TIER_DISTINCTION active={} logical_b={} direct_b={} page_cache_b={} \
+             proc_io_read_delta_b={} buf_io_ms={:.3} dir_io_ms={:.3} verify_ms={:.3} \
+             throughput_mib_s={dir_mib_s:.2}",
+            direct_store.direct_io_report().active,
+            dir_m.logical_read_bytes,
+            dir_m.direct_nvme_read_bytes,
+            dir_m.page_cache_read_bytes,
+            proc_delta,
+            buf_m.io_ns as f64 / 1e6,
+            dir_m.io_ns as f64 / 1e6,
+            dir_m.verify_ns as f64 / 1e6,
         );
     }
 }

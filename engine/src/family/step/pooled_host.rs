@@ -6035,6 +6035,8 @@ mod tests {
                     "cycle": cycle,
                     "plan_ms": stages.plan_ns as f64 / 1e6,
                     "io_verify_exposed_ms": stages.io_verify_ns as f64 / 1e6,
+                    "storage_io_ms": stages.storage_io_ns as f64 / 1e6,
+                    "sha256_verify_ms": stages.sha256_verify_ns as f64 / 1e6,
                     "gdn_h2d_ms": stages.gdn_h2d_ns as f64 / 1e6,
                     "kv_h2d_ms": stages.kv_h2d_ns as f64 / 1e6,
                     "drain_ms": stages.drain_ns as f64 / 1e6,
@@ -6047,6 +6049,10 @@ mod tests {
                     "waves": stages.waves,
                     "coalesced_reads": stages.coalesced_reads,
                     "blocks_restored": stages.blocks_restored,
+                    "ram_bytes_restored": stages.ram_bytes_restored,
+                    "direct_nvme_read_bytes": stages.direct_nvme_read_bytes,
+                    "page_cache_read_bytes": stages.page_cache_read_bytes,
+                    "read_amplification_bytes": stages.read_amplification_bytes,
                     "energy_j": energy_j,
                 }));
             }

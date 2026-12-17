@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+#[cfg(unix)]
+use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
@@ -835,6 +837,10 @@ pub(crate) struct NvmeSpillFile {
     read_requests: u64,
     write_amplification_bytes: u64,
     read_amplification_bytes: u64,
+    direct_nvme_read_bytes: u64,
+    page_cache_read_bytes: u64,
+    io_ns: u64,
+    verify_ns: u64,
     read_recycle_pool: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     #[cfg(test)]
     inject_write_failure: bool,
@@ -1682,30 +1688,6 @@ impl NvmeBatchReadPlan {
     }
 }
 
-/// Logical/physical accounting counters produced by one readonly NVMe batch execution.
-#[cfg(unix)]
-#[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct NvmeBatchReadStats {
-    pub(crate) logical_read_bytes: u64,
-    pub(crate) coalesced_requests: u64,
-    pub(crate) read_amplification_bytes: u64,
-}
-
-#[cfg(unix)]
-#[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
-impl NvmeBatchReadStats {
-    pub(crate) fn from_summary(
-        summary: &crate::family::session_park::CoalescedSlabReadSummary,
-    ) -> Self {
-        Self {
-            logical_read_bytes: summary.logical_read_bytes,
-            coalesced_requests: summary.coalesced_requests as u64,
-            read_amplification_bytes: summary.read_amplification_bytes,
-        }
-    }
-}
-
 #[cfg(unix)]
 impl NvmeSpillFile {
     /// Validates `dir` with `storage_guard::require_local`, creates an unbounded `.slab` file
@@ -1861,6 +1843,10 @@ impl NvmeSpillFile {
             read_requests: 0,
             write_amplification_bytes: 0,
             read_amplification_bytes: 0,
+            direct_nvme_read_bytes: 0,
+            page_cache_read_bytes: 0,
+            io_ns: 0,
+            verify_ns: 0,
             read_recycle_pool: Arc::new(std::sync::Mutex::new(Vec::new())),
             #[cfg(test)]
             inject_write_failure: false,
@@ -1896,9 +1882,29 @@ impl NvmeSpillFile {
         self.read_amplification_bytes
     }
 
-    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn read_requests(&self) -> u64 {
         self.read_requests
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn direct_nvme_read_bytes(&self) -> u64 {
+        self.direct_nvme_read_bytes
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn page_cache_read_bytes(&self) -> u64 {
+        self.page_cache_read_bytes
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn io_ns(&self) -> u64 {
+        self.io_ns
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn verify_ns(&self) -> u64 {
+        self.verify_ns
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -2016,7 +2022,6 @@ impl NvmeSpillFile {
     }
 
     fn alloc_slot(&mut self) -> Result<(usize, bool), EngError> {
-        self.reclaim_deferred_fenced_slots();
         if let Some(slot_idx) = self.free_slots.pop() {
             return Ok((slot_idx, true));
         }
@@ -2433,6 +2438,7 @@ impl NvmeSpillFile {
         });
         let offset = (slot.slot_idx as u64).saturating_mul(self.aligned_slot_stride_bytes as u64);
         let mut buf = vec![0u8; slot.len];
+        let io_t0 = Instant::now();
         let read_amp = {
             let file = self.file.as_ref().ok_or_else(|| {
                 EngError::Checkpoint("dormant_stage: NVMe spill file closed".to_owned())
@@ -2451,10 +2457,25 @@ impl NvmeSpillFile {
                 ))
             })?
         };
+        let single_io_ns = u64::try_from(io_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let actual_read_bytes = (slot.len as u64).saturating_add(read_amp);
+        if self.direct_file.is_some() && self.direct_io_report.active {
+            self.direct_nvme_read_bytes = self
+                .direct_nvme_read_bytes
+                .saturating_add(actual_read_bytes);
+        } else {
+            self.page_cache_read_bytes =
+                self.page_cache_read_bytes.saturating_add(actual_read_bytes);
+        }
+        self.io_ns = self.io_ns.saturating_add(single_io_ns);
         self.read_bytes = self.read_bytes.saturating_add(slot.len as u64);
         self.read_requests = self.read_requests.saturating_add(1);
         self.read_amplification_bytes = self.read_amplification_bytes.saturating_add(read_amp);
+        let verify_t0 = Instant::now();
         let actual = Sha256::digest(&buf);
+        self.verify_ns = self
+            .verify_ns
+            .saturating_add(u64::try_from(verify_t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
         drop(reader_fence);
         if actual.as_slice() != slot.digest.as_slice() {
             // Purge corrupt slot and reclaim trailing physical bytes / shared budget cleanly.
@@ -2520,12 +2541,7 @@ impl NvmeSpillFile {
     ) -> Result<crate::family::session_park::CoalescedSlabReadSummary, (Vec<ChunkId>, EngError)>
     {
         if plan.disk_items.is_empty() {
-            return Ok(crate::family::session_park::CoalescedSlabReadSummary {
-                runs: Vec::new(),
-                coalesced_requests: 0,
-                logical_read_bytes: 0,
-                read_amplification_bytes: 0,
-            });
+            return Ok(crate::family::session_park::CoalescedSlabReadSummary::default());
         }
         let reader_fences: Vec<_> = self
             .budget
@@ -2580,12 +2596,25 @@ impl NvmeSpillFile {
     }
 
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
-    pub(crate) fn record_read_stats(&mut self, stats: NvmeBatchReadStats) {
+    pub(crate) fn record_read_stats(
+        &mut self,
+        stats: crate::family::session_park::SlabBatchMetrics,
+    ) {
         self.read_bytes = self.read_bytes.saturating_add(stats.logical_read_bytes);
-        self.read_requests = self.read_requests.saturating_add(stats.coalesced_requests);
+        self.read_requests = self
+            .read_requests
+            .saturating_add(stats.coalesced_requests as u64);
         self.read_amplification_bytes = self
             .read_amplification_bytes
             .saturating_add(stats.read_amplification_bytes);
+        self.direct_nvme_read_bytes = self
+            .direct_nvme_read_bytes
+            .saturating_add(stats.direct_nvme_read_bytes);
+        self.page_cache_read_bytes = self
+            .page_cache_read_bytes
+            .saturating_add(stats.page_cache_read_bytes);
+        self.io_ns = self.io_ns.saturating_add(stats.io_ns);
+        self.verify_ns = self.verify_ns.saturating_add(stats.verify_ns);
     }
 
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
@@ -2639,7 +2668,7 @@ impl NvmeSpillFile {
                 return Err(err);
             }
         };
-        self.record_read_stats(NvmeBatchReadStats::from_summary(&summary));
+        self.record_read_stats(summary.metrics());
         Ok(Some((plan, summary)))
     }
 
@@ -2794,6 +2823,10 @@ impl NvmeSpillFile {
         self.read_requests = 0;
         self.write_amplification_bytes = 0;
         self.read_amplification_bytes = 0;
+        self.direct_nvme_read_bytes = 0;
+        self.page_cache_read_bytes = 0;
+        self.io_ns = 0;
+        self.verify_ns = 0;
         self.read_recycle_pool
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3304,6 +3337,37 @@ impl DormantRecallStage {
 
     pub(crate) fn tracker(&self) -> &DormantBlockTracker {
         &self.tracker
+    }
+
+    #[cfg(all(unix, test))]
+    pub(crate) fn nvme_direct_read_bytes(&self) -> u64 {
+        self.nvme_spill
+            .as_ref()
+            .map_or(0, NvmeSpillFile::direct_nvme_read_bytes)
+    }
+
+    #[cfg(all(unix, test))]
+    pub(crate) fn nvme_page_cache_read_bytes(&self) -> u64 {
+        self.nvme_spill
+            .as_ref()
+            .map_or(0, NvmeSpillFile::page_cache_read_bytes)
+    }
+
+    #[cfg(all(unix, test))]
+    pub(crate) fn nvme_read_io_ns(&self) -> u64 {
+        self.nvme_spill.as_ref().map_or(0, NvmeSpillFile::io_ns)
+    }
+
+    #[cfg(all(unix, test))]
+    pub(crate) fn nvme_read_verify_ns(&self) -> u64 {
+        self.nvme_spill.as_ref().map_or(0, NvmeSpillFile::verify_ns)
+    }
+
+    #[cfg(all(unix, test))]
+    pub(crate) fn nvme_direct_io_active(&self) -> bool {
+        self.nvme_spill
+            .as_ref()
+            .is_some_and(|s| s.direct_io_report().active)
     }
 
     pub(crate) fn tracker_mut(&mut self) -> &mut DormantBlockTracker {
@@ -4270,11 +4334,13 @@ impl DormantRecallStage {
                 host_promotions.push((block_idx, chunk_id));
             }
         }
-        let (mut fetched_promotions, mut promoted_ram_keys) = if host_promotions.is_empty() {
-            (Vec::new(), Vec::new())
+        let initial_batch = if host_promotions.is_empty() {
+            FetchedPromotions::default()
         } else {
             self.fetch_promoted_payloads(&host_promotions)?
         };
+        let mut fetched_promotions = initial_batch.entries;
+        let mut promoted_ram_keys = initial_batch.ram_keys;
         for &(block_idx, chunk_id) in &peer_promotions {
             if let Some(meta) = self.parked.get(&block_idx)
                 && meta.chunk_id == chunk_id
@@ -4356,13 +4422,12 @@ impl DormantRecallStage {
                 }
             }
             if !peer_fallback_promotions.is_empty() {
-                let (mut spilled_fetch, extra_keys) =
-                    self.fetch_promoted_payloads(&peer_fallback_promotions)?;
-                for key in &extra_keys {
+                let mut spilled_batch = self.fetch_promoted_payloads(&peer_fallback_promotions)?;
+                for key in &spilled_batch.ram_keys {
                     let _ = self.store.set_pinned(key, true);
                 }
-                promoted_ram_keys.extend(extra_keys);
-                fetched_promotions.append(&mut spilled_fetch);
+                promoted_ram_keys.extend(spilled_batch.ram_keys);
+                fetched_promotions.append(&mut spilled_batch.entries);
             }
 
             if fetched_promotions.is_empty() {
@@ -4379,15 +4444,14 @@ impl DormantRecallStage {
 
             let mut pinned_off = 0;
             let mut h2d_entries: Vec<(Vec<BlockSlice>, usize)> = Vec::with_capacity(restored.len());
-            for entry in &restored {
+            // Consume each entry so its borrowed SlabRunBuffer / Ram ref returns cleanly before async H2D DMA.
+            for entry in restored {
+                let payload_len = entry.payload.len();
                 self.pinned.write(pinned_off, &entry.payload)?;
-                pinned_off += entry.payload.len();
-                h2d_entries.push((entry.slices.clone(), entry.payload.len()));
+                pinned_off += payload_len;
+                h2d_entries.push((entry.slices, payload_len));
             }
             let restored_count = h2d_entries.len();
-            // Drop borrowed SlabRunBuffer / Ram refs right after writing pinned memory so coalesced
-            // run buffers return to NvmeSpillFile::read_recycle_pool before async H2D DMA.
-            drop(restored);
             // Order copy_stream H2D writes strictly after prior compute_stream reads/zeros.
             compute_stream.record(&self.sync_event)?;
             self.copy_stream.wait(&self.sync_event)?;
@@ -4948,7 +5012,10 @@ impl DormantRecallStage {
     }
 
     #[cfg(unix)]
-    pub(crate) fn commit_cold_wave_stats(&mut self, stats: &[NvmeBatchReadStats]) {
+    pub(crate) fn commit_cold_wave_stats(
+        &mut self,
+        stats: &[crate::family::session_park::SlabBatchMetrics],
+    ) {
         if let Some(spill) = self.nvme_spill.as_mut() {
             for &s in stats {
                 spill.record_read_stats(s);
@@ -5216,15 +5283,19 @@ impl DormantRecallStage {
             };
             out.push(entry);
         }
-        Ok((out, ram_keys))
+        Ok(FetchedPromotions {
+            entries: out,
+            ram_keys,
+        })
     }
 
     fn read_parked_payloads_readonly_batch(
         &mut self,
         blocks: &[(usize, ChunkId)],
     ) -> Result<Vec<(usize, crate::family::session_park::VerifiedBlockBytes)>, EngError> {
-        let (resolved, _) = self.read_ram_or_nvme_batch(blocks, false)?;
-        Ok(resolved
+        let batch = self.read_ram_or_nvme_batch(blocks, false)?;
+        Ok(batch
+            .entries
             .into_iter()
             .map(|(_, valid_tokens, payload)| (valid_tokens, payload))
             .collect())
@@ -5261,14 +5332,15 @@ impl DormantRecallStage {
 }
 
 #[cfg(feature = "native-cuda")]
-type FetchedPromotions = (
-    Vec<(
+#[derive(Default)]
+struct FetchedPromotions {
+    entries: Vec<(
         usize,
         usize,
         crate::family::session_park::VerifiedBlockBytes,
     )>,
-    Vec<ParkKey>,
-);
+    ram_keys: Vec<ParkKey>,
+}
 
 #[cfg(feature = "native-cuda")]
 struct RestoredBlock {
@@ -6603,7 +6675,7 @@ mod tests {
                         .join()
                         .expect("scoped reader joined")
                         .expect("readonly wave succeeded");
-                    stats.push(NvmeBatchReadStats::from_summary(&summary));
+                    stats.push(summary.metrics());
                     let meta = plan.meta_by_req();
                     let mut seen = 0usize;
                     for run in &summary.runs {

@@ -304,6 +304,12 @@ pub(crate) struct DormantStepReport {
     pub(crate) peak_park_bytes: u64,
     pub(crate) nvme_write_bytes: u64,
     pub(crate) nvme_read_bytes: u64,
+    pub(crate) nvme_direct_read_bytes: u64,
+    pub(crate) nvme_page_cache_read_bytes: u64,
+    pub(crate) nvme_read_requests: u64,
+    pub(crate) nvme_read_io_ns: u64,
+    pub(crate) nvme_read_verify_ns: u64,
+    pub(crate) nvme_direct_io_active: bool,
     pub(crate) blocks_demoted: u64,
     pub(crate) blocks_promoted: u64,
     pub(crate) fault_visits: u64,
@@ -329,6 +335,12 @@ impl DormantStepReport {
             "peak_park_bytes": self.peak_park_bytes,
             "nvme_write_bytes": self.nvme_write_bytes,
             "nvme_read_bytes": self.nvme_read_bytes,
+            "nvme_direct_read_bytes": self.nvme_direct_read_bytes,
+            "nvme_page_cache_read_bytes": self.nvme_page_cache_read_bytes,
+            "nvme_read_requests": self.nvme_read_requests,
+            "nvme_read_io_ns": self.nvme_read_io_ns,
+            "nvme_read_verify_ns": self.nvme_read_verify_ns,
+            "nvme_direct_io_active": self.nvme_direct_io_active,
             "blocks_demoted": self.blocks_demoted,
             "blocks_promoted": self.blocks_promoted,
             "fault_visits": self.fault_visits,
@@ -3164,7 +3176,8 @@ impl StepDormantExecutor {
         let hot_v_scales = cache.v.range(hot_scales_offset, hot_scale_bytes)?;
 
         #[cfg(unix)]
-        let mut committed_nvme_stats: Vec<super::dormant_stage::NvmeBatchReadStats> = Vec::new();
+        let mut committed_nvme_stats: Vec<crate::family::session_park::SlabBatchMetrics> =
+            Vec::new();
         #[cfg(unix)]
         let mut failed_nvme: Option<(
             super::dormant_stage::ColdWaveReadPlan,
@@ -3176,45 +3189,44 @@ impl StepDormantExecutor {
             let stages = self.stages.borrow();
             let stage = &stages[cache.slot];
 
-            let stage_prepared_wave =
-                |plan: &super::dormant_stage::ColdWaveReadPlan,
-                 #[cfg(unix)] nvme_summary: Option<
-                    crate::family::session_park::CoalescedSlabReadSummary,
-                >,
-                 buf_idx: usize,
-                 ping_pong: &mut PinnedPingPong,
-                 t0: Instant,
-                 #[cfg(unix)] stats_out: &mut Vec<super::dormant_stage::NvmeBatchReadStats>|
-                 -> Result<usize, EngError> {
+            let stage_prepared_wave = |plan: &super::dormant_stage::ColdWaveReadPlan,
+                                       #[cfg(unix)] nvme_summary: Option<
+                crate::family::session_park::CoalescedSlabReadSummary,
+            >,
+                                       buf_idx: usize,
+                                       ping_pong: &mut PinnedPingPong,
+                                       t0: Instant,
+                                       #[cfg(unix)] stats_out: &mut Vec<
+                crate::family::session_park::SlabBatchMetrics,
+            >|
+             -> Result<usize, EngError> {
+                #[cfg(unix)]
+                if let Some(summary) = nvme_summary.as_ref() {
+                    stats_out.push(summary.metrics());
+                }
+                let stage_planes = kv_planes_with_bases(
+                    &bounded.stage_k[buf_idx],
+                    &bounded.stage_v[buf_idx],
+                    bounded.stage_scales_offset,
+                );
+                let in_use = bounded.stage_in_use.get();
+                let prev_done = in_use[buf_idx].then_some(&bounded.stage_compute_done[buf_idx]);
+                let (staged, _bytes, wave_tokens) = stage.stage_prepared_cold_wave_async(
+                    io.ctx,
+                    &bounded.stage_copy_stream,
+                    ping_pong,
+                    buf_idx,
+                    prev_done,
+                    &stage_planes,
+                    page_cells,
+                    plan,
                     #[cfg(unix)]
-                    if let Some(summary) = nvme_summary.as_ref() {
-                        stats_out.push(super::dormant_stage::NvmeBatchReadStats::from_summary(
-                            summary,
-                        ));
-                    }
-                    let stage_planes = kv_planes_with_bases(
-                        &bounded.stage_k[buf_idx],
-                        &bounded.stage_v[buf_idx],
-                        bounded.stage_scales_offset,
-                    );
-                    let in_use = bounded.stage_in_use.get();
-                    let prev_done = in_use[buf_idx].then_some(&bounded.stage_compute_done[buf_idx]);
-                    let (staged, _bytes, wave_tokens) = stage.stage_prepared_cold_wave_async(
-                        io.ctx,
-                        &bounded.stage_copy_stream,
-                        ping_pong,
-                        buf_idx,
-                        prev_done,
-                        &stage_planes,
-                        page_cells,
-                        plan,
-                        #[cfg(unix)]
-                        nvme_summary,
-                    )?;
-                    let us = t0.elapsed().as_secs_f64() * 1e6;
-                    self.telemetry.borrow_mut().record_visit(staged, 0, 0, us);
-                    Ok(wave_tokens)
-                };
+                    nvme_summary,
+                )?;
+                let us = t0.elapsed().as_secs_f64() * 1e6;
+                self.telemetry.borrow_mut().record_visit(staged, 0, 0, us);
+                Ok(wave_tokens)
+            };
 
             std::thread::scope(|scope| {
                 #[cfg(not(unix))]
@@ -5888,6 +5900,40 @@ impl StepDormantExecutor {
         }
     }
 
+    /// Returns aggregate `(direct_nvme_read_bytes, page_cache_read_bytes, read_requests, io_ns, verify_ns, direct_io_active)` across all stages.
+    #[cfg(test)]
+    pub(crate) fn nvme_read_telemetry(&self) -> (u64, u64, u64, u64, u64, bool) {
+        let stages = self.stages.borrow();
+        #[cfg(unix)]
+        {
+            (
+                stages
+                    .iter()
+                    .map(DormantRecallStage::nvme_direct_read_bytes)
+                    .sum(),
+                stages
+                    .iter()
+                    .map(DormantRecallStage::nvme_page_cache_read_bytes)
+                    .sum(),
+                stages
+                    .iter()
+                    .map(DormantRecallStage::nvme_read_requests)
+                    .sum(),
+                stages.iter().map(DormantRecallStage::nvme_read_io_ns).sum(),
+                stages
+                    .iter()
+                    .map(DormantRecallStage::nvme_read_verify_ns)
+                    .sum(),
+                stages.iter().any(DormantRecallStage::nvme_direct_io_active),
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = stages;
+            (0, 0, 0, 0, 0, false)
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn report(&self, state: &State) -> DormantStepReport {
         let stages = self.stages.borrow();
@@ -5918,6 +5964,15 @@ impl StepDormantExecutor {
             .map(DormantRecallStage::nvme_write_bytes)
             .sum();
         let nvme_read_bytes: u64 = stages.iter().map(DormantRecallStage::nvme_read_bytes).sum();
+        drop(stages);
+        let (
+            nvme_direct_read_bytes,
+            nvme_page_cache_read_bytes,
+            nvme_read_requests,
+            nvme_read_io_ns,
+            nvme_read_verify_ns,
+            nvme_direct_io_active,
+        ) = self.nvme_read_telemetry();
         let total_visits = tel.fault_visits + tel.zero_fault_visits;
         let fault_rate = if total_visits > 0 {
             (tel.fault_visits as f64) / (total_visits as f64)
@@ -5945,6 +6000,12 @@ impl StepDormantExecutor {
             peak_park_bytes,
             nvme_write_bytes,
             nvme_read_bytes,
+            nvme_direct_read_bytes,
+            nvme_page_cache_read_bytes,
+            nvme_read_requests,
+            nvme_read_io_ns,
+            nvme_read_verify_ns,
+            nvme_direct_io_active,
             blocks_demoted: tel.blocks_demoted,
             blocks_promoted: tel.blocks_promoted,
             fault_visits: tel.fault_visits,

@@ -4962,6 +4962,7 @@ impl DiskWriteReservation {
 
     /// Atomically commits `actual_bytes` and updates `honeycomb_slabs` for `slab_source_id` before
     /// publishing once to attached [`ResourceLedger`] instances, eliminating intermediate commit windows.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn commit_with_honeycomb_slab(
         mut self,
         actual_bytes: u64,
@@ -5840,6 +5841,37 @@ impl SharedDiskBudget {
 
     pub(crate) fn snapshot(&self) -> SharedDiskBudgetSnapshot {
         self.snapshot_and_honeycomb_slab().0
+    }
+}
+
+/// Parses Linux `/proc/self/io` `read_bytes` and `write_bytes` block-layer counters.
+pub(crate) fn parse_proc_self_io_bytes(text: &str) -> Option<(u64, u64)> {
+    let field = |name: &str| -> Option<u64> {
+        text.lines()
+            .find(|l| l.starts_with(name))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse().ok())
+    };
+    Some((field("read_bytes:")?, field("write_bytes:")?))
+}
+
+/// Best-effort snapshot of Linux `/proc/self/io` `(read_bytes, write_bytes)` block-layer counters.
+/// Returns `None` off Linux or when `/proc/self/io` is unavailable.
+#[cfg_attr(
+    not(any(test, feature = "native-cuda")),
+    allow(
+        dead_code,
+        reason = "used by persistent-state and unified KV diagnostics"
+    )
+)]
+pub(crate) fn read_proc_self_io_bytes() -> Option<(u64, u64)> {
+    #[cfg(target_os = "linux")]
+    {
+        parse_proc_self_io_bytes(&std::fs::read_to_string("/proc/self/io").ok()?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }
 
