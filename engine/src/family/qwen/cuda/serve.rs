@@ -130,6 +130,7 @@ pub(crate) fn load_card_step(
             keep_with_table,
             kv_per_cell,
             target_kv,
+            target_kv,
             sessions,
             exact_sessions,
             geometry.piece_rows,
@@ -625,13 +626,15 @@ pub(crate) fn start_flint(
         } else {
             let dense = dense_tensors(&model_layers, Some("output.weight"));
             let fuses = gate_fuses(&model_layers, flint.head_dim);
-            let target_kv = requested.unwrap_or_else(|| flint.context.min(32_768));
+            let full_target_kv = requested.unwrap_or(flint.context);
+            let target_kv = requested.unwrap_or_else(|| full_target_kv.min(32_768));
             let reserve_bytes =
                 crate::family::step::dormant_exec::dormant_flint_startup_gpu_reserve_bytes(
                     &flint,
                     keep_free,
                     slack,
                     kv_per_cell,
+                    full_target_kv,
                     target_kv,
                     piece,
                 )?;

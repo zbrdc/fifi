@@ -256,7 +256,7 @@ __device__ bool validate_sparse_selection(const Args &a, int kvh, int lo, int hi
     __shared__ int s_bad;
     if (tid == 0) s_bad = (*a.status & kStatusInvalidStepState) ? 1 : 0;
     __syncthreads();
-    if count > (unsigned)a.row) {
+    if (count > (unsigned)a.row) {
         if (tid == 0) s_bad = 1;
     } else if (!s_bad) {
         bool bad = false;

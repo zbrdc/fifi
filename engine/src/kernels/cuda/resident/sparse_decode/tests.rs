@@ -179,9 +179,7 @@ impl Fixture {
                     // The production gated-attention output: sigmoid of the proj D half.
                     let sig = match self.proj.as_ref() {
                         None => 1.0,
-                        Some(proj) => {
-                            1.0 / (1.0 + (-proj[h * 2 * d_len + d_len + d] as f64).exp())
-                        }
+                        Some(proj) => 1.0 / (1.0 + (-proj[h * 2 * d_len + d_len + d] as f64).exp()),
                     };
                     out[h * d_len + d] = ((acc / l) * sig) as f32;
                 }
@@ -279,8 +277,14 @@ fn run_with_splits(
     if let Some(s) = splits {
         let part_bytes = super::sparse_decode_part_bytes(n_head, d, s).unwrap();
         let part = testkit::upload_filled(ctx, 0xaa, part_bytes);
-        ctx.sparse_decode_split(stream, f.shape(), s, part.range(0, part_bytes).unwrap(), data)
-            .expect("split decode queued");
+        ctx.sparse_decode_split(
+            stream,
+            f.shape(),
+            s,
+            part.range(0, part_bytes).unwrap(),
+            data,
+        )
+        .expect("split decode queued");
     } else {
         ctx.sparse_decode(stream, f.shape(), data)
             .expect("decode queued");

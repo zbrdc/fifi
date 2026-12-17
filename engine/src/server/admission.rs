@@ -666,7 +666,7 @@ struct DormantReserveSpec {
     counts: [usize; 4],
     heads: [usize; 3],
     q8_kv: bool,
-    rope: (usize, [u32; 4], f32, f32, usize),
+    rope: (usize, [usize; 4], f32, f32, usize),
     target_kv: usize,
     sessions: usize,
     exact_sessions: bool,
@@ -3142,7 +3142,9 @@ mod tests {
                     piece_rows: 256,
                     sliding: false,
                 },
-                1u64 << 30,
+                // 40 layers * 514 hot blocks * 69,632 B + 6,586,368 B working set = 1,438,220,288 B
+                // (vs 2,852,126,720 B full dense 131K KV).
+                3 * (512 * 1024 * 1024),
             ),
             (
                 "sensenova_g4_d256",

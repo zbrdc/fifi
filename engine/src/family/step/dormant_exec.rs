@@ -7434,47 +7434,106 @@ pub(crate) fn dormant_startup_gpu_reserve_plan(
     )
 }
 
-/// Resolves startup GPU KV reserve bytes through [`dormant_startup_gpu_reserve_plan`] when
-/// bounded hot-pool dormant recall applies, falling back to `base_reserve + kv_per_cell *
-/// target_kv` via [`crate::family::step::expert_placement::kv_device_reserve`].
-pub(crate) fn dormant_startup_gpu_reserve_bytes(
-    spec: &StepPlanSpec,
+fn resolve_dormant_or_dense_reserve(
+    plan: Option<DormantPhysicalPlan>,
+    family: &str,
     base_reserve: u64,
     kv_per_cell: u64,
-    target_kv: usize,
-    sessions: usize,
-    exact_sessions: bool,
-    piece_rows: usize,
+    dense_fallback_kv: usize,
 ) -> Result<u64, EngError> {
-    if let Some(dormant_plan) =
-        dormant_startup_gpu_reserve_plan(spec, target_kv, sessions, exact_sessions, piece_rows)?
-    {
+    if let Some(dormant_plan) = plan {
         base_reserve
             .checked_add(dormant_plan.gpu_total_bytes)
             .ok_or_else(|| {
                 EngError::MemoryPlan(format!(
-                    "{}: bounded dormant startup reserve overflow",
-                    spec.family
+                    "{family}: bounded dormant startup reserve overflow"
                 ))
             })
     } else {
         crate::family::step::expert_placement::kv_device_reserve(
-            spec.family,
+            family,
             base_reserve,
             kv_per_cell,
-            u64::try_from(target_kv).unwrap_or(u64::MAX),
+            u64::try_from(dense_fallback_kv).unwrap_or(u64::MAX),
         )
     }
 }
 
+/// Resolves startup GPU KV reserve bytes using an explicit [`DormantExecConfig`] (zero env reads).
+/// Uses `dormant_target_kv` when bounded hot-pool dormant recall applies, falling back to
+/// `base_reserve + kv_per_cell * dense_fallback_kv` via
+/// [`crate::family::step::expert_placement::kv_device_reserve`].
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dormant_startup_gpu_reserve_bytes_with_cfg(
+    spec: &StepPlanSpec,
+    cfg: &DormantExecConfig,
+    base_reserve: u64,
+    kv_per_cell: u64,
+    dormant_target_kv: usize,
+    dense_fallback_kv: usize,
+    sessions: usize,
+    exact_sessions: bool,
+    piece_rows: usize,
+) -> Result<u64, EngError> {
+    let plan = dormant_startup_gpu_reserve_plan_with_cfg(
+        spec,
+        cfg,
+        dormant_target_kv,
+        sessions,
+        exact_sessions,
+        piece_rows,
+    )?;
+    resolve_dormant_or_dense_reserve(
+        plan,
+        spec.family,
+        base_reserve,
+        kv_per_cell,
+        dense_fallback_kv,
+    )
+}
+
+/// Resolves startup GPU KV reserve bytes through [`dormant_startup_gpu_reserve_plan`] when
+/// bounded hot-pool dormant recall applies (`dormant_target_kv`), falling back to
+/// `base_reserve + kv_per_cell * dense_fallback_kv` via
+/// [`crate::family::step::expert_placement::kv_device_reserve`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dormant_startup_gpu_reserve_bytes(
+    spec: &StepPlanSpec,
+    base_reserve: u64,
+    kv_per_cell: u64,
+    dormant_target_kv: usize,
+    dense_fallback_kv: usize,
+    sessions: usize,
+    exact_sessions: bool,
+    piece_rows: usize,
+) -> Result<u64, EngError> {
+    let plan = dormant_startup_gpu_reserve_plan(
+        spec,
+        dormant_target_kv,
+        sessions,
+        exact_sessions,
+        piece_rows,
+    )?;
+    resolve_dormant_or_dense_reserve(
+        plan,
+        spec.family,
+        base_reserve,
+        kv_per_cell,
+        dense_fallback_kv,
+    )
+}
+
 /// Resolves startup GPU KV reserve bytes for a Flint GGUF model, combining SWA ring fixed
 /// headroom with [`dormant_startup_gpu_reserve_bytes`] for full-attention layers.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn dormant_flint_startup_gpu_reserve_bytes(
     flint: &crate::family::flint::recipe::FlintGgufSpec,
     keep_free: u64,
     slack: usize,
     kv_per_cell: u64,
-    target_kv: usize,
+    dormant_target_kv: usize,
+    dense_fallback_kv: usize,
     piece_rows: usize,
 ) -> Result<u64, EngError> {
     let swa_layers = flint.is_swa.iter().filter(|&&swa| swa).count();
@@ -7497,7 +7556,8 @@ pub(crate) fn dormant_flint_startup_gpu_reserve_bytes(
         &plan_spec,
         swa_base,
         kv_per_cell,
-        target_kv,
+        dormant_target_kv,
+        dense_fallback_kv,
         1,
         false,
         piece_rows,
@@ -10138,27 +10198,33 @@ mod tests {
         .expect("sparse bounded 512K plan with sparse headroom");
         assert_eq!(with_sparse.rows, 524_288);
 
-        // 1b. Sparse mode on non-bounded Q8 geometry (4:1 GQA instead of 8:1) falls back to Dense
+        // 1b. Sparse mode on non-bounded Q8 geometry (16:1 GQA at D=256) falls back to Dense
         //     and accounts for temporary simultaneous full+hot backing.
-        let mut gqa4_spec = spec.clone();
-        gqa4_spec.heads_q = 8;
+        let mut non_bounded_spec = spec.clone();
+        non_bounded_spec.heads_q = 32;
         let mut dense_sparse_cfg = exact_dormant_cfg(64, 1024, Some(4096), true);
         dense_sparse_cfg.mode = DormantMode::Sparse;
-        let dp =
-            plan_dormant_physical_backing(&gqa4_spec, &dense_sparse_cfg, true, 32_768, 1, inputs)
-                .expect("sparse dense physical plan");
+        let dp = plan_dormant_physical_backing(
+            &non_bounded_spec,
+            &dense_sparse_cfg,
+            true,
+            32_768,
+            1,
+            inputs,
+        )
+        .expect("sparse dense physical plan");
         assert_eq!(dp.backing, DormantGpuBackingMode::Dense);
         assert!(dp.gpu_simultaneous_bytes > 0);
         assert!(dp.gpu_sparse_bytes > 0);
         let dense_sparse_fixed = StepDormantExecutor::fixed_bytes(
-            gqa4_spec.heads_kv,
-            gqa4_spec.head_dim,
+            non_bounded_spec.heads_kv,
+            non_bounded_spec.head_dim,
             &dense_sparse_cfg,
         );
         // Free VRAM covering dense + sparse WITHOUT simultaneous compact pool must fail closed.
         let no_sim_free = keep_free + dp.gpu_kv_bytes + dp.gpu_sparse_bytes;
         let err = plan_step_rows_for_free_with_dormant(
-            &gqa4_spec,
+            &non_bounded_spec,
             true,
             sparse_per_pos,
             dense_sparse_fixed,
@@ -10179,7 +10245,7 @@ mod tests {
         assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
         // Adding simultaneous bytes admits cleanly.
         let with_sim = plan_step_rows_for_free_with_dormant(
-            &gqa4_spec,
+            &non_bounded_spec,
             true,
             sparse_per_pos,
             dense_sparse_fixed,
@@ -10836,5 +10902,399 @@ mod tests {
             (128, [0; 4], 10_000.0, 1.0, 262_144),
         );
         assert!(!bounded_hot_geometry_ok(&bad_g16_d256, true, 128));
+    }
+
+    #[test]
+    fn startup_gpu_reserve_uses_full_context_for_dormant_and_caps_dense_fallback() {
+        let minicpm = StepPlanSpec::from_parts(
+            "minicpm5_moe",
+            [0, 0, 0, 40],
+            [32, 2, 128],
+            true,
+            (128, [0; 4], 10_000.0, 1.0, 131_072),
+        );
+        let kv_per_cell =
+            attend::kv_pair_bytes_per_cell(40, 2, 128, minicpm.resolved_kv_pair().unwrap())
+                .unwrap();
+        let keep_free = 256u64 << 20;
+        let full_ctx = 131_072usize;
+        let dense_cap = 32_768usize;
+
+        let mut sparse_cfg = DormantExecConfig::for_test();
+        sparse_cfg.mode = DormantMode::Sparse;
+        sparse_cfg.compact_vram = true;
+        sparse_cfg.sink_blocks = 2;
+        sparse_cfg.recent_blocks = 4;
+        sparse_cfg.low_watermark_blocks = 192;
+        sparse_cfg.high_watermark_blocks = 256;
+        sparse_cfg.park_budget_bytes = 4u64 << 30;
+
+        let full_plan = dormant_startup_gpu_reserve_plan_with_cfg(
+            &minicpm,
+            &sparse_cfg,
+            full_ctx,
+            1,
+            false,
+            512,
+        )
+        .expect("full context plan")
+        .expect("256-block hot pool < 131K/128 stays bounded");
+        let capped_plan = dormant_startup_gpu_reserve_plan_with_cfg(
+            &minicpm,
+            &sparse_cfg,
+            dense_cap,
+            1,
+            false,
+            512,
+        )
+        .expect("32K plan");
+        assert!(
+            capped_plan.is_none(),
+            "32K (256 blocks) <= hot_pool_blocks would drop out of bounded dormant"
+        );
+
+        let sparse_reserve = dormant_startup_gpu_reserve_bytes_with_cfg(
+            &minicpm,
+            &sparse_cfg,
+            keep_free,
+            kv_per_cell,
+            full_ctx,
+            dense_cap,
+            1,
+            false,
+            512,
+        )
+        .expect("sparse full-context reserve");
+        assert_eq!(sparse_reserve, keep_free + full_plan.gpu_total_bytes);
+
+        let mut dense_cfg = sparse_cfg;
+        dense_cfg.compact_vram = false;
+        let dense_reserve = dormant_startup_gpu_reserve_bytes_with_cfg(
+            &minicpm,
+            &dense_cfg,
+            keep_free,
+            kv_per_cell,
+            full_ctx,
+            dense_cap,
+            1,
+            false,
+            512,
+        )
+        .expect("dense capped fallback");
+        let expected_dense = crate::family::step::expert_placement::kv_device_reserve(
+            "minicpm5_moe",
+            keep_free,
+            kv_per_cell,
+            dense_cap as u64,
+        )
+        .expect("dense fallback bytes");
+        assert_eq!(dense_reserve, expected_dense);
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn step_dormant_executor_sparse_g16_d128_and_ungated_rotary_row_parity() {
+        use crate::family::project::cuda::CudaWeights;
+
+        if !crate::kernels::cuda::device_present(
+            "dormant_exec::step_dormant_executor_sparse_g16_d128_and_ungated_rotary_row_parity",
+        ) {
+            return;
+        }
+        const HQ: usize = 32;
+        const HKV: usize = 2;
+        const HD: usize = 128;
+        const CAP: usize = 512;
+        let ctx = CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("cuda stream");
+        let empty_weights = CudaWeights::from_weights(Vec::new()).expect("empty weights");
+        let dummy = ctx.allocate(4096).expect("dummy scratch");
+        let io: StepIo<'_, Cuda> = StepIo {
+            family: "minicpm5_moe",
+            ctx: &ctx,
+            stream: &stream,
+            weights: &empty_weights,
+            derived: None,
+            product_q8: &dummy,
+            fixup: &dummy,
+            exact: false,
+        };
+        let dims = Dims {
+            heads: HQ,
+            kv_heads: HKV,
+            head_dim: HD,
+            scale: (HD as f32).sqrt().recip(),
+            eps: 1e-6,
+            rot_dims: 0,
+            freq_base: 10_000.0,
+            row_splits: 1,
+        };
+        let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+            model_digest: [0x11; 32],
+            tokenizer_digest: [0x22; 32],
+            adapter_digest: [0x33; 32],
+            rope_and_layout_digest: [0x44; 32],
+            tenant_scope: [0; 32],
+        });
+
+        let to_bytes =
+            |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let read_f32 = |buf: &DeviceBuffer, len: usize| -> Vec<f32> {
+            let mut raw = vec![0u8; len * 4];
+            buf.read_at(&stream, 0, &mut raw).expect("read f32");
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect()
+        };
+
+        let make_proj_rows = |start_pos: usize, count: usize, has_gate: bool| -> Vec<f32> {
+            let q_cols = if has_gate { 2 * HQ * HD } else { HQ * HD };
+            let ld = q_cols + 2 * HKV * HD;
+            let mut proj = vec![0.0f32; count * ld];
+            for t in 0..count {
+                let pos = start_pos + t;
+                let base = t * ld;
+                for h in 0..HQ {
+                    let h_stride = if has_gate { 2 * HD } else { HD };
+                    let q_off = base + h * h_stride;
+                    for d in 0..HD {
+                        let sign = if (d % 2) == 0 { 1.0 } else { -1.0 };
+                        proj[q_off + d] = sign * (0.25 + 0.01 * ((h % 8) as f32));
+                    }
+                    // Gate=0.0 => sigmoid(0.0) = 0.5 exactly against ungated has_gate=false.
+                }
+                let is_needle = pos == 23 || pos == 57 || pos == 96 || pos == 256;
+                for kvh in 0..HKV {
+                    let k_off = base + q_cols + kvh * HD;
+                    let v_off = base + q_cols + HKV * HD + kvh * HD;
+                    for d in 0..HD {
+                        let base_sign = if (d % 2) == 0 { 1.0 } else { -1.0 };
+                        proj[k_off + d] = if is_needle {
+                            base_sign * 2.0
+                        } else {
+                            -base_sign * 2.0
+                        };
+                        proj[v_off + d] = ((kvh + 1) as f32) * 0.2 * ((d % 7 + 1) as f32)
+                            + if pos == 23 {
+                                0.5
+                            } else if pos == 57 {
+                                -0.35
+                            } else {
+                                0.05 * ((pos % 5) as f32)
+                            };
+                    }
+                }
+            }
+            proj
+        };
+
+        let make_sparse_cfg =
+            |top_k: usize, min_top_k: usize, max_top_k: usize| DormantExecConfig {
+                mode: DormantMode::Sparse,
+                sink: 4,
+                recent: 16,
+                top_k,
+                min_top_k,
+                max_top_k,
+                adaptive_every: 1,
+                compact_vram: false,
+                ..DormantExecConfig::for_test()
+            };
+
+        let run_case = |prefill_rows: usize,
+                        top_k: usize,
+                        min_top_k: usize,
+                        max_top_k: usize,
+                        part_splits: usize,
+                        has_gate: bool|
+         -> Vec<f32> {
+            let cfg = make_sparse_cfg(top_k, min_top_k, max_top_k);
+            let exec = StepDormantExecutor::new_with_peer_pool(
+                &ctx, 1, HQ, HKV, HD, CAP, 0, cfg, ns, None,
+            )
+            .expect("sparse G=16 D=128 executor");
+            let pb = plane_bytes(CAP, HKV, HD, true);
+            let k_plane = ctx.allocate(pb).expect("k_plane");
+            let v_plane = ctx.allocate(pb).expect("v_plane");
+            k_plane.zero_at(&stream, 0, pb).expect("zero k_plane");
+            v_plane.zero_at(&stream, 0, pb).expect("zero v_plane");
+
+            let max_chunk = 16usize;
+            let k_rows = ctx.allocate(max_chunk * HKV * HD * 4).expect("k_rows");
+            let v_rows = ctx.allocate(max_chunk * HKV * HD * 4).expect("v_rows");
+            let query = ctx.allocate(max_chunk * HQ * HD * 4).expect("query");
+            let attended = ctx.allocate(max_chunk * HQ * HD * 4).expect("attended");
+            let part_bytes = sparse_decode_part_bytes(HQ, HD, part_splits)
+                .expect("part_bytes")
+                .max(attn_q8_part_bytes_for(max_chunk, HQ, HD, PAGED_SPLITS).expect("dense part"));
+            let part = ctx.allocate(part_bytes).expect("part");
+            let pos_buf = ctx.allocate(4).expect("pos");
+            let kv_len_buf = ctx.allocate(4).expect("kv_len");
+            let status_buf = ctx.upload(&0i32.to_le_bytes()).expect("status");
+
+            let ld = (if has_gate { 2 * HQ } else { HQ } + 2 * HKV) * HD;
+            let cache = Cache {
+                slot: 0,
+                k: &k_plane,
+                v: &v_plane,
+                rows: CAP,
+                window: None,
+                ring: 0,
+            };
+            let q8_cfg = Q8Attend {
+                k_rows: &k_rows,
+                v_rows: &v_rows,
+                k_format: KvFormat::INT8_G32,
+                v_format: KvFormat::INT8_G32,
+                k_hi_offset: 0,
+                scales_offset: plane_scales_offset(CAP, HKV, HD),
+                k_sink_offset: 0,
+                v_hi_offset: 0,
+                v_scales_offset: plane_scales_offset(CAP, HKV, HD),
+                v_sink_offset: 0,
+                kv_transform: KvTransformMeta::NONE,
+                dormant: Some((&exec, 0)),
+                cow: None,
+            };
+
+            let mut p = 0usize;
+            while p < prefill_rows {
+                let n = (prefill_rows - p).min(max_chunk);
+                let proj_host = make_proj_rows(p, n, has_gate);
+                let proj = ctx.upload(&to_bytes(&proj_host)).expect("proj chunk");
+                pos_buf
+                    .write_at_enqueue(&stream, 0, &(p as i32).to_le_bytes())
+                    .expect("pos write");
+                kv_len_buf
+                    .write_at_enqueue(&stream, 0, &((p + n) as i32).to_le_bytes())
+                    .expect("kv_len write");
+                exec.rotary_row(
+                    &io,
+                    dims,
+                    cache,
+                    q8_cfg,
+                    ld,
+                    n,
+                    p,
+                    has_gate,
+                    proj.range(0, n * ld * 4).expect("proj range"),
+                    None,
+                    None,
+                    query.range(0, n * HQ * HD * 4).expect("q range"),
+                    &part,
+                    attended.range(0, n * HQ * HD * 4).expect("out range"),
+                    pos_buf.range(0, 4).expect("pos range"),
+                    kv_len_buf.range(0, 4).expect("kv_len range"),
+                    status_buf.range(0, 4).expect("status range"),
+                )
+                .expect("prefill rotary_row");
+                p += n;
+            }
+            exec.note_prefill_chunk(0, prefill_rows);
+
+            // Decode one step past `sink + recent + top_k` -> enters `launch_sparse_decode`.
+            let decode_pos = prefill_rows;
+            let proj_dec = ctx
+                .upload(&to_bytes(&make_proj_rows(decode_pos, 1, has_gate)))
+                .expect("proj decode");
+            pos_buf
+                .write_at_enqueue(&stream, 0, &(decode_pos as i32).to_le_bytes())
+                .expect("pos decode");
+            kv_len_buf
+                .write_at_enqueue(&stream, 0, &((decode_pos + 1) as i32).to_le_bytes())
+                .expect("kv_len decode");
+            exec.rotary_row(
+                &io,
+                dims,
+                cache,
+                q8_cfg,
+                ld,
+                1,
+                decode_pos,
+                has_gate,
+                proj_dec.range(0, ld * 4).expect("proj dec range"),
+                None,
+                None,
+                query.range(0, HQ * HD * 4).expect("q dec range"),
+                &part,
+                attended.range(0, HQ * HD * 4).expect("out dec range"),
+                pos_buf.range(0, 4).expect("pos dec range"),
+                kv_len_buf.range(0, 4).expect("kv_len dec range"),
+                status_buf.range(0, 4).expect("status dec range"),
+            )
+            .expect("sparse decode rotary_row");
+            stream.synchronize().expect("sync");
+            let status_bytes = read_f32(&status_buf, 1);
+            assert_eq!(
+                status_bytes[0].to_bits(),
+                0,
+                "device status must remain zero"
+            );
+            read_f32(&attended, HQ * HD)
+        };
+
+        // 1. Non-split `sparse_decode_k<16>` (visible_keys=97 > 4+16+32=52) with `has_gate=false`
+        // vs `has_gate=true` (`gate=0.0 => 0.5x`), plus independent f64 attention oracle.
+        let out_nogate = run_case(96, 32, 16, 64, 1, false);
+        let out_gated = run_case(96, 32, 16, 64, 1, true);
+        assert!(out_nogate.iter().all(|v| v.is_finite()));
+        assert!(out_nogate.iter().any(|v| v.abs() > 1e-2));
+        for (i, (&u, &g)) in out_nogate.iter().zip(out_gated.iter()).enumerate() {
+            let diff = (g - 0.5 * u).abs();
+            assert!(
+                diff <= 1e-3,
+                "gated vs 0.5 * ungated mismatch at {i}: ungated={u}, gated={g}, diff={diff}"
+            );
+        }
+
+        let decode_row = make_proj_rows(96, 1, false);
+        let all_rows = make_proj_rows(0, 97, false);
+        let ld_nogate = (HQ + 2 * HKV) * HD;
+        for h in 0..HQ {
+            let kvh = h / (HQ / HKV);
+            let q = &decode_row[h * HD..(h + 1) * HD];
+            let mut logits = Vec::with_capacity(97);
+            let mut max_l = f64::NEG_INFINITY;
+            for pos in 0..97 {
+                let k = &all_rows[pos * ld_nogate + HQ * HD + kvh * HD
+                    ..pos * ld_nogate + HQ * HD + (kvh + 1) * HD];
+                let dot: f64 = q
+                    .iter()
+                    .zip(k)
+                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                    .sum();
+                let s = dot * f64::from(dims.scale);
+                max_l = max_l.max(s);
+                logits.push(s);
+            }
+            let exps: Vec<f64> = logits.iter().map(|&s| (s - max_l).exp()).collect();
+            let denom: f64 = exps.iter().sum();
+            for d in 0..HD {
+                let mut acc = 0.0f64;
+                for (pos, &w) in exps.iter().enumerate() {
+                    let v = all_rows[pos * ld_nogate + HQ * HD + HKV * HD + kvh * HD + d];
+                    acc += (w / denom) * f64::from(v);
+                }
+                let got = f64::from(out_nogate[h * HD + d]);
+                assert!(
+                    (got - acc).abs() <= 2e-2,
+                    "sparse G=16 D=128 ungated oracle mismatch head={h} d={d}: got={got}, ref={acc}"
+                );
+            }
+        }
+
+        // 2. Split-K `sparse_decode_part_k<16>` (`selected = 4 + 16 + 192 = 212 => 4 tiles => splits=2`)
+        // vs single-split (`part_splits = 1`) on identical G=16 D=128 has_gate=false state.
+        let out_split1 = run_case(256, 192, 128, 256, 1, false);
+        let out_split2 = run_case(256, 192, 128, 256, 4, false);
+        for (i, (&s1, &s2)) in out_split1.iter().zip(out_split2.iter()).enumerate() {
+            let diff = (s1 - s2).abs();
+            assert!(
+                diff <= 1e-4,
+                "split-K vs single-block G=16 D=128 mismatch at {i}: split1={s1}, split2={s2}, diff={diff}"
+            );
+        }
     }
 }

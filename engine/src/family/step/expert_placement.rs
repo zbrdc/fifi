@@ -791,11 +791,7 @@ pub(crate) fn kv_device_reserve(
 
 /// Base non-full-KV startup reserve (keep_free + device headroom + sliding-window rings).
 #[cfg_attr(
-    not(any(
-        test,
-        all(feature = "native-cuda", target_os = "linux"),
-        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
-    )),
+    not(any(test, all(feature = "native-cuda", target_os = "linux"))),
     allow(
         dead_code,
         reason = "Flint SWA+full KV base reserve shared by CUDA loader and host admission tests"

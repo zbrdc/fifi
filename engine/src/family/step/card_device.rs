@@ -969,6 +969,7 @@ fn minicpm5_kv_plan(
     Ok((bytes, plan))
 }
 
+#[cfg(test)]
 pub(crate) fn minicpm5_kv_bytes_per_cell_for(
     ctx: &CudaContext,
     spec: MiniCPM5Spec,
@@ -1118,9 +1119,9 @@ fn load_minicpm5_step(
         .collect();
     all_names.extend(["output_norm.weight".to_owned(), "output.weight".to_owned()]);
     let (keep_free, _) = embed_table_keep_free(&gguf, true);
-    let target_kv = requested.unwrap_or_else(|| (spec.context as usize).min(32_768));
-    let (kv_per_cell, plan_spec) =
-        minicpm5_kv_plan(&ctx, spec, requested.unwrap_or(spec.context as usize))?;
+    let full_target_kv = requested.unwrap_or(spec.context as usize);
+    let target_kv = requested.unwrap_or_else(|| full_target_kv.min(32_768));
+    let (kv_per_cell, plan_spec) = minicpm5_kv_plan(&ctx, spec, full_target_kv)?;
     let (loaded, mut expert_store) = if spec.leading_dense < spec.layers && evict_cfg.enabled {
         let moe_dims = crate::family::step::moe::Dims {
             hidden: spec.hidden as usize,
@@ -1144,16 +1145,16 @@ fn load_minicpm5_step(
     } else {
         let dense = dense_tensors(&model_layers, Some("output.weight"));
         let fuses = gate_fuses(&model_layers, spec.head_dim as usize);
-        let reserve_bytes =
-            crate::family::step::dormant_exec::dormant_startup_gpu_reserve_bytes(
-                &plan_spec,
-                keep_free,
-                kv_per_cell,
-                target_kv,
-                sessions_target,
-                false,
-                piece,
-            )?;
+        let reserve_bytes = crate::family::step::dormant_exec::dormant_startup_gpu_reserve_bytes(
+            &plan_spec,
+            keep_free,
+            kv_per_cell,
+            full_target_kv,
+            target_kv,
+            sessions_target,
+            false,
+            piece,
+        )?;
         let (loaded, _plan) = crate::family::step::expert_store::load_planned_native_dense(
             MINICPM5_FAMILY,
             &ctx,
