@@ -197,6 +197,7 @@ fn serve_gguf(
             rules,
             identity,
             load,
+            max_seqs: settings.max_seqs,
         },
         prefill_chunk,
         input.ready_note,
@@ -723,6 +724,7 @@ mod profile_tests {
                 "gguf-profile-tmpl",
             ),
             load,
+            max_seqs: 1,
         })
         .expect("the start builds the executor");
         let switch = std::env::var("INFERENCE_FLASH_NEXT_PROFILE").unwrap_or_default();

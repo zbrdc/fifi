@@ -205,6 +205,14 @@ pub(super) struct FlashStep<'a> {
     pub(super) accounting: crate::family::mem::accounting_report::ArenaAccounting,
 }
 
+/// One sequence's persistent state on the device and the two step flags that belong to it.
+/// The weights, step plan, scratch, activation pack and phase clock stay with the shared step.
+pub(crate) struct FlashStatePart {
+    state: DeviceArena,
+    poisoned: bool,
+    prefill_window: bool,
+}
+
 /// What the GGUF decode owner adds to the step: the exact scratch plan's `max_k` and the
 /// storage of the QSA attention caches.
 #[derive(Debug, Clone, Copy)]
@@ -626,6 +634,36 @@ impl<'a> FlashStep<'a> {
         Ok(())
     }
 
+    /// Allocates a fresh zeroed persistent state for another sequence on the same stream.
+    pub(super) fn new_state_part(&self) -> Result<FlashStatePart, EngError> {
+        let state = self.ctx.arena(&self.state_plan.arena_tensors())?;
+        self.state_plan.reset_arena(
+            &state,
+            &self.stream,
+            crate::family::qwen::flash_next::cuda::resume::on(),
+        )?;
+        Ok(FlashStatePart {
+            state,
+            poisoned: false,
+            prefill_window: false,
+        })
+    }
+
+    /// Exchanges the running persistent state and per-sequence flags with `part`. No device
+    /// work is queued: both states were built on this step's stream.
+    pub(super) fn swap_state_part(&mut self, part: &mut FlashStatePart) {
+        std::mem::swap(&mut self.state, &mut part.state);
+        let poison = self.poisoned.replace(part.poisoned);
+        part.poisoned = poison;
+        let window = self.prefill_window.replace(part.prefill_window);
+        part.prefill_window = window;
+    }
+
+    /// Allocated device bytes of the persistent state arena.
+    pub(super) fn state_bytes(&self) -> u64 {
+        self.state.bytes() as u64
+    }
+
     /// Reads `slot` of the persistent state back as raw little-endian bytes, behind the queued
     /// work.
     pub(super) fn read_state_bytes(&self, slot: StateSlot) -> Result<Vec<u8>, EngError> {
@@ -673,6 +711,11 @@ impl<'a> FlashStep<'a> {
     /// True when an error has poisoned the step.
     pub(super) fn is_poisoned(&self) -> bool {
         self.poisoned.get()
+    }
+
+    /// Drains queued work on the step's stream (before dropping a session state part).
+    pub(super) fn sync_stream(&self) -> Result<(), EngError> {
+        self.stream.synchronize()
     }
 
     /// The tensor of `slot` in the step arena.

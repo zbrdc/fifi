@@ -16,8 +16,8 @@
 use std::{sync::Arc, time::Instant};
 
 use super::{
-    driver::{DriverShape, TokenDriver},
-    executor::{CudaRules, FlashCudaExecutor},
+    driver::{DriverShape, FlashDeviceStep, TokenDriver},
+    executor::CudaRules,
     feeds::StartShape,
     phases,
     staged_device::GgufCardDevice,
@@ -29,6 +29,7 @@ use crate::{
     family::{
         executor::ExecutorOps,
         mem::{ResourceLedger, moe_context::LoadPlan},
+        pooled_sessions::{PartHost, PooledSession, PooledSessions},
         project::cuda::CudaProjector,
         qwen::flash_next::{
             load::gguf::{
@@ -36,16 +37,30 @@ use crate::{
             },
             step::ModelShape,
         },
-        session::{DecodeSession, PrefixIdentity},
+        session::{PrefixIdentity, StoreLimits},
+        step::pooled_host::{
+            PooledDeviceStep, PooledStepHost, finish_pooled_step_host_with_ledger,
+        },
     },
     kernels::cuda::{CudaContext, DeviceStream},
     sched::worker::{Engine, ReadyNote, spawn_engine_noted},
     tokenizer::TokenizerBundle,
 };
 
-/// The executor of one Flash-Next GGUF on a card: the token driver over the GGUF device.
-pub(in crate::family::qwen::flash_next) type GgufExecutor =
-    FlashCudaExecutor<TokenDriver<GgufCardDevice<'static>, GgufTokenFeeds<'static>>>;
+/// The shared-device adapter over the Flash-Next token driver.
+type GgufDevice = FlashDeviceStep<GgufCardDevice<'static>, GgufTokenFeeds<'static>>;
+
+/// The host of one Flash-Next GGUF card executor: the shared pooled host over the adapter.
+type GgufHost = PooledStepHost<GgufDevice>;
+
+/// The pooled executor of one Flash-Next GGUF on a card. A single session runs on the step's
+/// resident state; a named `max_seqs` above one swaps per-session state parts through the
+/// shared device.
+pub(in crate::family::qwen::flash_next) type GgufExecutor = PooledSessions<GgufHost>;
+
+/// The sequence part and session handle paired with a pooled GGUF executor.
+type GgufPart = <GgufHost as PartHost>::Part;
+pub(in crate::family::qwen::flash_next) type GgufSession = PooledSession<GgufPart>;
 
 /// What the calling thread hands the engine thread: the model it planned from, the context the
 /// caches hold, the tokenizer's limits, the store identity and the settled memory plan (`LoadPlan`).
@@ -56,6 +71,7 @@ pub(in super::super) struct PlannedStart {
     pub(in super::super) rules: CudaRules,
     pub(in super::super) identity: PrefixIdentity,
     pub(in super::super) load: LoadPlan,
+    pub(in super::super) max_seqs: usize,
 }
 
 /// The sizes the driver checks and splits the layers by, for the GGUF step (the pack's rule:
@@ -104,13 +120,14 @@ fn make(
     stage: &dyn Fn(&'static str),
     planned: PlannedStart,
     mut guard: BuildGuard,
-) -> Result<(GgufExecutor, DecodeSession), EngError> {
+) -> Result<(GgufExecutor, GgufSession), EngError> {
     let PlannedStart {
         model,
         positions,
         rules,
-        identity,
+        identity: _identity,
         load,
+        max_seqs,
     } = planned;
     let planned_slots = load.context.plan.slots_per_layer();
     let index_format = load.context.index_format;
@@ -153,12 +170,16 @@ fn make(
     stage("the host feeds");
     let ngram = Box::leak(Box::new(model.ngram()?));
     let feeds = GgufTokenFeeds::new(model, ngram, ple_threads())?;
+    if rules.sampler_vocab == 0 {
+        return Err(EngError::Checkpoint(
+            "Flash-Next CUDA: the sampler vocabulary must be above 0".to_string(),
+        ));
+    }
     let driver = TokenDriver::new(
         GgufCardDevice::new(step, owner),
         feeds,
         driver_shape(&shape, layers, positions, rules.sampler_vocab),
     )?;
-    let (executor, session) = FlashCudaExecutor::without_prefix_resume(driver, rules, identity)?;
     let (adopted, dev, host) = staged_budget::staged_load_args(
         &load,
         step_context_bytes,
@@ -166,10 +187,24 @@ fn make(
         host_staging_bytes,
     );
     let ledger = ResourceLedger::adopt_cuda_load(ctx, &adopted, dev, host);
-    let executor = executor.with_resource_ledger(ledger);
+    let device = FlashDeviceStep::new(driver)?;
+    let shape = device.snapshot_shape();
+    let (executor, session) = finish_pooled_step_host_with_ledger(
+        device,
+        rules.eos.to_vec(),
+        rules.sampler_vocab,
+        1,
+        max_seqs,
+        true,
+        shape,
+        StoreLimits::NONE,
+        None,
+        None,
+        ledger,
+    )?;
     eprintln!(
-        "flash-next gguf cuda: ready in {:.1} s, {positions} positions, prefix resume off \
-         (store limits {:?})",
+        "flash-next gguf cuda: ready in {:.1} s, {positions} positions, {max_seqs} named \
+         session(s), prefix resume off (store limits {:?})",
         began.elapsed().as_secs_f64(),
         executor.prefix_limits()
     );
@@ -180,7 +215,7 @@ fn make(
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 pub(in crate::family::qwen::flash_next) fn build_for_test(
     planned: PlannedStart,
-) -> Result<(GgufExecutor, DecodeSession), EngError> {
+) -> Result<(GgufExecutor, GgufSession), EngError> {
     make(&|_| {}, planned, BuildGuard::acquire()?)
 }
 
@@ -242,6 +277,7 @@ mod tests {
                 },
                 identity: PrefixIdentity::default(),
                 load,
+                max_seqs: 1,
             },
             guard,
         )
@@ -346,7 +382,16 @@ mod feed_tests {
     fn build_unhinted(
         model: GgufModel,
         index_format: QsaIndexFormat,
-    ) -> (GgufExecutor, DecodeSession) {
+    ) -> (GgufExecutor, GgufSession) {
+        build_unhinted_at(model, index_format, POSITIONS, 1)
+    }
+
+    fn build_unhinted_at(
+        model: GgufModel,
+        index_format: QsaIndexFormat,
+        positions: usize,
+        max_seqs: usize,
+    ) -> (GgufExecutor, GgufSession) {
         let projector: &'static CudaProjector =
             Box::leak(Box::new(CudaProjector::new().expect("the card")));
         let ctx = projector.context();
@@ -357,7 +402,7 @@ mod feed_tests {
         let trunk: &'static GgufTrunk<'static> = Box::leak(Box::new(
             GgufTrunk::upload_with_final(model, ctx, stream, 0..layers).expect("the trunk"),
         ));
-        let step = GgufStep::new_with_index(ctx, stream, trunk, POSITIONS, index_format)
+        let step = GgufStep::new_with_index(ctx, stream, trunk, positions, index_format)
             .expect("the decode step");
         let owner = GgufMoeOwner::new(&step, shape.moe.top_k() + 1).expect("the expert owner");
         let ngram = Box::leak(Box::new(model.ngram().expect("the n-gram table")));
@@ -366,10 +411,24 @@ mod feed_tests {
         let driver = TokenDriver::new(
             GgufCardDevice::new(step, owner),
             feeds,
-            driver_shape(&shape, layers, POSITIONS, rules().sampler_vocab),
+            driver_shape(&shape, layers, positions, rules().sampler_vocab),
         )
         .expect("the token driver");
-        FlashCudaExecutor::without_prefix_resume(driver, rules(), identity()).expect("the executor")
+        let device = FlashDeviceStep::new(driver).expect("the pooled device adapter");
+        let shape = device.snapshot_shape();
+        crate::family::step::pooled_host::finish_pooled_step_host(
+            device,
+            rules().eos.to_vec(),
+            rules().sampler_vocab,
+            1,
+            max_seqs,
+            true,
+            shape,
+            StoreLimits::NONE,
+            None,
+            None,
+        )
+        .expect("the executor")
     }
 
     #[test]
@@ -386,7 +445,7 @@ mod feed_tests {
         };
         // Tokens of the eight-byte vocabulary: none is the stop id 7 the rules name.
         let prompt: Vec<u32> = (0..96u32).map(|i| i % 7).collect();
-        let run = |exec: &mut GgufExecutor, st: &mut DecodeSession| -> Vec<u32> {
+        let run = |exec: &mut GgufExecutor, st: &mut GgufSession| -> Vec<u32> {
             exec.reset(st).expect("reset");
             exec.prefill(st, &prompt).expect("prefill");
             let mut g =
@@ -412,6 +471,7 @@ mod feed_tests {
                 rules: rules(),
                 identity: identity(),
                 load: load_plan(&open(), positions),
+                max_seqs: 1,
             },
             BuildGuard::acquire().expect("the build guard"),
         )
@@ -434,6 +494,88 @@ mod feed_tests {
              the same without the read-ahead hint: {:?}",
             hinted.len(),
             hinted
+        );
+    }
+
+    /// Two pooled sessions swapped through one Flash-Next device produce the same greedy
+    /// continuations as two serial runs of the same prompts.
+    #[test]
+    #[ignore = "needs a GPU (about 2 GiB) and two CUDA adapter leases"]
+    fn pooled_sessions_swap_independent_flash_next_state() {
+        use crate::family::executor::ExecutorOps;
+
+        let small = write_small(7);
+        let index_format = QsaIndexFormat::from_env().expect("the index format");
+        let tok = Tokenizer::from_bytes(TOKENIZER_JSON.as_bytes()).expect("tokenizer");
+        let open = || {
+            GgufModel::open(&small.first)
+                .expect("the small model opens")
+                .expect("a GGUF model")
+        };
+        let prompt_a: Vec<u32> = (0..24u32).map(|i| (i * 3 + 1) % 7).collect();
+        let prompt_b: Vec<u32> = (0..20u32).map(|i| (i * 5 + 2) % 7).collect();
+        let decode_steps = 8u32;
+
+        let run_serial = |exec: &mut GgufExecutor, st: &mut GgufSession, prompt: &[u32]| {
+            exec.reset(st).expect("reset");
+            exec.prefill(st, prompt).expect("prefill");
+            let mut g =
+                GenerationState::with_sampler(IncrementalDecoder::new(&tok), Sampler::greedy())
+                    .with_max_tokens(decode_steps);
+            let mut out = Vec::new();
+            loop {
+                let batch = exec.decode(st, &mut g).expect("decode");
+                out.extend(batch.tokens);
+                if batch.finish.is_some() {
+                    break;
+                }
+            }
+            out
+        };
+
+        let (mut serial_exec, mut serial_st) = build_unhinted_at(open(), index_format, 4096, 1);
+        let serial_a = run_serial(&mut serial_exec, &mut serial_st, &prompt_a);
+        let serial_b = run_serial(&mut serial_exec, &mut serial_st, &prompt_b);
+
+        let (mut pooled_exec, mut first) = build_unhinted_at(open(), index_format, 4096, 2);
+        let mut second = pooled_exec.new_session().expect("second pooled session");
+        pooled_exec.reset(&mut first).expect("reset a");
+        pooled_exec.reset(&mut second).expect("reset b");
+        pooled_exec
+            .prefill(&mut first, &prompt_a)
+            .expect("prefill a");
+        pooled_exec
+            .prefill(&mut second, &prompt_b)
+            .expect("prefill b");
+        let mut ga =
+            GenerationState::with_sampler(IncrementalDecoder::new(&tok), Sampler::greedy())
+                .with_max_tokens(decode_steps);
+        let mut gb =
+            GenerationState::with_sampler(IncrementalDecoder::new(&tok), Sampler::greedy())
+                .with_max_tokens(decode_steps);
+        let mut pooled_a = Vec::new();
+        let mut pooled_b = Vec::new();
+        loop {
+            let a = pooled_exec.decode(&mut first, &mut ga).expect("decode a");
+            pooled_a.extend(a.tokens);
+            let b = pooled_exec.decode(&mut second, &mut gb).expect("decode b");
+            pooled_b.extend(b.tokens);
+            if a.finish.is_some() && b.finish.is_some() {
+                break;
+            }
+            if (a.finish.is_some() && pooled_a.len() < 1)
+                || (b.finish.is_some() && pooled_b.len() < 1)
+            {
+                break;
+            }
+        }
+        assert_eq!(
+            pooled_a, serial_a,
+            "pooled session A diverged from its serial run"
+        );
+        assert_eq!(
+            pooled_b, serial_b,
+            "pooled session B diverged from its serial run"
         );
     }
 }

@@ -35,8 +35,13 @@ use std::{
 use super::feeds::{StartShape, StartSink, write_start};
 use super::phases::Phases;
 use super::ple_feed::PleKeyValue;
-use crate::family::scoring::CompactRow;
-use crate::{EngError, family::session::TokenStepper};
+use crate::EngError;
+use crate::family::{
+    mem::accounting_report::AccountingOwner,
+    scoring::CompactRow,
+    session::{Kept, TokenStepper},
+    step::{pooled_host::PooledDeviceStep, snapshot::SnapshotShape, stepper::DeviceStep},
+};
 
 type Result<T> = std::result::Result<T, EngError>;
 
@@ -164,6 +169,14 @@ pub(in crate::family::qwen::flash_next) trait TokenFeeds {
     }
 }
 
+/// A token feed that can make a fresh feed for another session while sharing its read-only
+/// model weights and reader. The fork starts with a clean PLE history and no pending rows.
+pub(in crate::family::qwen::flash_next) trait TokenFeedsFork:
+    TokenFeeds
+{
+    fn fork_fresh(&self) -> Self;
+}
+
 /// The fixed device state a resume saves: one raw byte image per copied slot (the GDN recurrent
 /// states, their conv rings, the PLE device ring AND the QSA raw-key ring — its slots hold the
 /// open block's accumulated raw keys, which the saving job's own continuation overwrites), the
@@ -196,7 +209,7 @@ impl ResumeSnapshot {
 
 /// Fixed-state and canonical snapshot device IO for a driver's device: the seam a [`ResumesState`]
 /// driver reads and installs its boundary or full [`StateSnapshot`] through.
-pub(super) trait StateIo {
+pub(crate) trait StateIo {
     /// Reads every copied slot, behind the queued work.
     fn read_fixed_state(&self) -> Result<Vec<(StateSlot, Vec<u8>)>>;
     /// The bytes [`Self::read_fixed_state`] will produce, without reading them: the host
@@ -440,6 +453,45 @@ pub(in super::super) trait TokenDevice: StartSink + Owner {
     /// Names the step: `sampled` when it ends in the head and the logits row, for a device that
     /// carries the phase clock; any other device does nothing.
     fn step_kind(&mut self, _sampled: bool) {}
+}
+
+/// A token device whose persistent state arena can be exchanged with another sequence's part
+/// without moving the loaded weights, context or stream. The pool host swaps one part in for
+/// each session row.
+pub(crate) trait FlashStateDevice: TokenDevice {
+    type StatePart;
+
+    /// Whether this device can host more than one sequence.
+    fn check_sessions(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Allocates a fresh zeroed state part on this device.
+    fn new_state_part(&mut self) -> Result<Self::StatePart>;
+    /// Exchanges the running part with `part`.
+    fn swap_state_part(&mut self, part: &mut Self::StatePart);
+    /// Allocated bytes of one persistent state part.
+    fn state_bytes(&self) -> u64;
+    /// Free device memory, when queryable.
+    fn free_device_bytes(&self) -> Option<u64> {
+        None
+    }
+    /// Rows in the embedding table (the token id bound before sampling).
+    fn embedding_rows(&self) -> usize;
+    /// Whether the active state part is poisoned by a failed step.
+    fn state_is_poisoned(&self) -> bool;
+    /// Drains queued work before an inactive part's buffers are released.
+    fn sync_stream(&self) -> Result<()>;
+}
+
+/// One sequence's mutable Flash-Next state hosted by a pooled executor: its persistent state
+/// arena, its host PLE feed, allocated cells, the shared stepper cursor and snapshot slot tags.
+pub(crate) struct FlashPart<P, F> {
+    pub(super) state: P,
+    pub(super) feeds: F,
+    pub(super) cells: usize,
+    pub(super) fed: usize,
+    pub(super) failed: bool,
+    pub(super) slot_tags: Vec<StateSlot>,
 }
 
 /// The token driver: a [`TokenStepper`] over a device and its feeds.
@@ -771,6 +823,284 @@ impl<D: TokenDevice + StateIo, F: TokenFeeds> ResumesState for TokenDriver<D, F>
     }
 }
 forward_owner!([D: TokenDevice + StateIo, F: TokenFeeds] TokenDriver<D, F>, device);
+
+/// Shared-device adapter for a Flash-Next token driver hosted by the shared
+/// [`PooledStepHost`](crate::family::step::pooled_host::PooledStepHost).
+///
+/// The step keeps the loaded weights, scratch and one stream; sequence parts swap only the
+/// persistent state arena, per-session PLE feed, slot tags and the stepper cursor. Stage 1 walks
+/// rows sequentially through the shared pool window; the one-row Flash MoE block is not yet
+/// widened to an exact eight-row window.
+pub(crate) struct FlashDeviceStep<D, F>
+where
+    D: FlashStateDevice + StateIo,
+    F: TokenFeedsFork,
+{
+    driver: TokenDriver<D, F>,
+    shape: SnapshotShape,
+    slot_tags: std::cell::RefCell<Vec<StateSlot>>,
+}
+
+impl<D, F> FlashDeviceStep<D, F>
+where
+    D: FlashStateDevice + StateIo,
+    F: TokenFeedsFork,
+{
+    pub(in crate::family::qwen::flash_next) fn new(driver: TokenDriver<D, F>) -> Result<Self> {
+        let shape = match driver_snapshot_shape(&driver.device, &driver.feeds) {
+            Some(Ok(shape)) => shape,
+            Some(Err(err)) => return Err(err),
+            None => {
+                return Err(EngError::BadRequest(
+                    "Flash-Next pooled step has no full-state snapshot shape".into(),
+                ));
+            }
+        };
+        Ok(Self {
+            driver,
+            shape,
+            slot_tags: std::cell::RefCell::new(Vec::new()),
+        })
+    }
+
+    /// Advances the driver to the stepper's position and mirrors the active part's poison.
+    fn at_position(&mut self, pos: usize) {
+        self.driver.pos = pos;
+        self.driver.poisoned = self.driver.device.state_is_poisoned();
+    }
+}
+
+impl<D, F> DeviceStep for FlashDeviceStep<D, F>
+where
+    D: FlashStateDevice + StateIo,
+    F: TokenFeedsFork,
+{
+    fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+        AccountingOwner::accounting_slot(&self.driver)
+    }
+
+    fn publish_accounting(&self) -> bool {
+        AccountingOwner::publish_accounting(&self.driver)
+    }
+
+    const OPERATION: &'static str = "flash_next_cuda";
+
+    fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<()> {
+        self.at_position(pos);
+        for &token in tokens {
+            TokenStepper::feed(&mut self.driver, token)?;
+        }
+        Ok(())
+    }
+
+    fn logits(&mut self, token: u32, pos: usize) -> Result<Vec<f32>> {
+        self.at_position(pos);
+        TokenStepper::logits(&mut self.driver, token)
+    }
+
+    fn takes_tokens(&self) -> bool {
+        false
+    }
+
+    fn decode_token(&mut self, _token: u32, _pos: usize, _sampler_vocab: usize) -> Result<u32> {
+        Err(EngError::BadRequest(
+            "Flash-Next pooled step uses the host sampler".into(),
+        ))
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        TokenStepper::reset(&mut self.driver)
+    }
+
+    fn reset_running(&mut self) -> Result<()> {
+        TokenStepper::reset(&mut self.driver)
+    }
+
+    fn kept_bytes(&self) -> u64 {
+        driver_resume_host_bytes(&self.driver.device, &self.driver.feeds)
+    }
+
+    fn keep(&self, rows: usize) -> Result<Kept> {
+        let snap = driver_save_resume(&self.driver.device, &self.driver.feeds, rows)?;
+        let has_ple = !snap.ple_history.is_empty() || !snap.ple_ring.is_empty();
+        let mut tags = Vec::with_capacity(snap.parts.len());
+        let mut parts = Vec::with_capacity(snap.parts.len() + usize::from(has_ple) * 2);
+        for (slot, bytes) in snap.parts {
+            tags.push(slot);
+            parts.push(bytes);
+        }
+        if has_ple {
+            let (history_bytes, ring_bytes) = crate::family::step::snapshot::pack_resume_ple_parts(
+                &snap.ple_history,
+                &snap.ple_ring,
+            );
+            parts.push(history_bytes);
+            parts.push(ring_bytes);
+        }
+        *self.slot_tags.borrow_mut() = tags;
+        Ok(Kept {
+            rows: snap.pos,
+            parts,
+        })
+    }
+
+    fn put_back(&mut self, kept: &Kept) -> Result<()> {
+        let tags = self.slot_tags.borrow();
+        let slot_count = tags.len();
+        if kept.parts.len() != slot_count && kept.parts.len() != slot_count + 2 {
+            return Err(EngError::Checkpoint(format!(
+                "Flash-Next resume snapshot holds {} parts, expected {} or {}",
+                kept.parts.len(),
+                slot_count,
+                slot_count + 2
+            )));
+        }
+        let parts: Vec<(StateSlot, Vec<u8>)> = tags
+            .iter()
+            .copied()
+            .zip(kept.parts[..slot_count].iter().cloned())
+            .collect();
+        let (ple_history, ple_ring) = if kept.parts.len() == slot_count + 2 {
+            crate::family::step::snapshot::unpack_resume_ple_parts(
+                &kept.parts[slot_count],
+                &kept.parts[slot_count + 1],
+            )?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        drop(tags);
+        ResumesState::restore_resume(
+            &mut self.driver,
+            &ResumeSnapshot {
+                parts,
+                pos: kept.rows,
+                ple_history,
+                ple_ring,
+            },
+        )
+    }
+
+    fn supports_full_snapshot(&self) -> bool {
+        true
+    }
+
+    fn export_snapshot(
+        &self,
+        rows: usize,
+    ) -> Result<Option<crate::family::step::snapshot::StateSnapshot>> {
+        export_driver_snapshot(&self.driver.device, &self.driver.feeds, rows)
+    }
+
+    fn import_snapshot(
+        &mut self,
+        snap: &crate::family::step::snapshot::StateSnapshot,
+    ) -> Result<()> {
+        let fed = import_driver_snapshot(&mut self.driver.device, &mut self.driver.feeds, snap)?;
+        self.driver.generation += 1;
+        self.driver.pos = fed;
+        self.driver.poisoned = false;
+        self.slot_tags.get_mut().clear();
+        Ok(())
+    }
+}
+
+impl<D, F> PooledDeviceStep for FlashDeviceStep<D, F>
+where
+    D: FlashStateDevice + StateIo + 'static,
+    F: TokenFeedsFork + 'static,
+{
+    type Part = FlashPart<D::StatePart, F>;
+    type PrefixPath = String;
+    const LABEL: &'static str = "flash-next gguf cuda";
+
+    fn prefix_path(&self) -> String {
+        "flash-next-cuda-qsa".to_string()
+    }
+
+    fn check_sessions(&self) -> Result<()> {
+        self.driver.device.check_sessions()
+    }
+
+    fn context_cells(&self) -> usize {
+        self.driver.positions()
+    }
+
+    fn ceiling_cells(&self) -> usize {
+        self.driver.positions()
+    }
+
+    fn vocab_rows(&self) -> usize {
+        self.driver.device.embedding_rows()
+    }
+
+    fn new_part(&mut self, cells: usize) -> Result<Self::Part> {
+        if cells > self.driver.positions() {
+            return Err(EngError::BadRequest(format!(
+                "Flash-Next pooled part asks for {cells} cells above the {} cached positions",
+                self.driver.positions()
+            )));
+        }
+        let state = self.driver.device.new_state_part()?;
+        let feeds = self.driver.feeds.fork_fresh();
+        Ok(FlashPart {
+            state,
+            feeds,
+            cells,
+            fed: 0,
+            failed: false,
+            slot_tags: Vec::new(),
+        })
+    }
+
+    fn swap_part(&mut self, part: &mut Self::Part) {
+        self.driver.device.swap_state_part(&mut part.state);
+        std::mem::swap(&mut self.driver.feeds, &mut part.feeds);
+        std::mem::swap(self.slot_tags.get_mut(), &mut part.slot_tags);
+    }
+
+    fn grow_part(&mut self, part: &mut Self::Part, cells: usize) -> Result<()> {
+        if cells > self.driver.positions() {
+            return Err(EngError::BadRequest(format!(
+                "Flash-Next pooled part grows to {cells} cells above the {} cached positions",
+                self.driver.positions()
+            )));
+        }
+        part.cells = cells;
+        Ok(())
+    }
+
+    fn part_cells(part: &Self::Part) -> usize {
+        part.cells
+    }
+
+    fn part_fed(part: &Self::Part) -> usize {
+        part.fed
+    }
+
+    fn part_cursor_mut(part: &mut Self::Part) -> (&mut usize, &mut bool) {
+        (&mut part.fed, &mut part.failed)
+    }
+
+    fn part_bytes_at(&self, _cells: usize) -> u64 {
+        self.driver.device.state_bytes()
+    }
+
+    fn free_device_bytes(&self) -> Option<u64> {
+        self.driver.device.free_device_bytes()
+    }
+
+    fn sync_for_reclaim(&mut self) -> Result<()> {
+        self.driver.device.sync_stream()
+    }
+
+    fn snapshot_shape(&self) -> SnapshotShape {
+        self.shape.clone()
+    }
+
+    fn snapshot_bytes(&self, fed: usize) -> Result<usize> {
+        self.shape.bytes(fed)
+    }
+}
 
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 #[cfg_attr(

@@ -13,7 +13,7 @@ use std::ops::Range;
 
 use super::{
     phases::Phases,
-    step::{FlashStep, MoeBlock, refuse},
+    step::{FlashStatePart, FlashStep, MoeBlock, refuse},
     step_plan::Slot,
 };
 use crate::{
@@ -103,6 +103,34 @@ impl<'a> GgufStep<'a> {
     /// trunk's; nothing here rebinds the step to another trunk.
     pub(super) fn step_mut(&mut self) -> &mut FlashStep<'a> {
         &mut self.step
+    }
+
+    pub(super) fn new_state_part(&self) -> Result<FlashStatePart, EngError> {
+        self.step.new_state_part()
+    }
+
+    pub(super) fn swap_state_part(&mut self, part: &mut FlashStatePart) {
+        self.step.swap_state_part(part);
+    }
+
+    pub(super) fn state_bytes(&self) -> u64 {
+        self.step.state_bytes()
+    }
+
+    pub(super) fn free_device_bytes(&self) -> Option<u64> {
+        self.step
+            .ctx
+            .memory_info()
+            .ok()
+            .map(|info| info.free as u64)
+    }
+
+    pub(super) fn state_is_poisoned(&self) -> bool {
+        self.step.is_poisoned()
+    }
+
+    pub(super) fn sync_stream(&self) -> Result<(), EngError> {
+        self.step.sync_stream()
     }
 
     /// Selects the arithmetic of the native GGUF decode projections on this trunk's step

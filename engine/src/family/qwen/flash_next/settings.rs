@@ -42,6 +42,10 @@ pub(crate) struct FlashOptions {
     /// names the MLX arm) and false elsewhere; `false` on a CUDA build refuses to
     /// serve Flash-Next. When true, `cache_limit_bytes` (an MLX allocator key) is not required and is refused if set.
     pub(crate) cuda_decode: Option<bool>,
+    /// CUDA GGUF only: concurrent decode sessions hosted by the pooled executor. Positive;
+    /// unset is one. The Flash-Next MoE block still runs one row per session, so sessions are
+    /// served sequentially under the pool's window walk in this stage.
+    pub(crate) max_seqs: Option<u32>,
     /// CUDA only: the positions the K/V caches hold, a multiple of 4 from 4 to 262144. Unset, the
     /// memory plan chooses it at start. The load refuses a context the card cannot hold next to
     /// the trunk.
@@ -322,6 +326,7 @@ pub(super) struct GgufStartSettings {
     pub(super) manifest: PathBuf,
     pub(super) tokenizer_vocab_size: u32,
     pub(super) prefill_chunk: u32,
+    pub(super) max_seqs: usize,
 }
 
 impl GgufStartSettings {
@@ -334,8 +339,15 @@ impl GgufStartSettings {
         let default = FlashOptions::default();
         let options = options.unwrap_or(&default);
         let (manifest, _) = manifest_path(options, env, model_dir, tokenizer_dir)?;
+        let max_seqs = options.max_seqs.unwrap_or(1);
+        if max_seqs == 0 {
+            return Err(bad("max_seqs must be at least 1, found 0".into()));
+        }
+        let max_seqs =
+            usize::try_from(max_seqs).map_err(|_| bad("max_seqs exceeds the host limit".into()))?;
         Ok(Self {
             manifest,
+            max_seqs,
             tokenizer_vocab_size: ranged(
                 "tokenizer_vocab_size",
                 options.tokenizer_vocab_size,
@@ -574,6 +586,11 @@ impl FlashSettings {
         let default = FlashOptions::default();
         let options = &options.unwrap_or(&default).card_default(cuda_default);
         let cuda = cuda_settings(options)?;
+        if cuda.is_none() && options.max_seqs.is_some_and(|n| n > 1) {
+            return Err(bad(
+                "max_seqs above 1 is supported on the Flash-Next GGUF CUDA path only".into(),
+            ));
+        }
         let (manifest, manifest_found_in_pack) =
             manifest_path(options, env, model_dir, tokenizer_dir)?;
         if let Some(budget) = options.prefill_budget_bytes {
@@ -907,7 +924,8 @@ pub(super) fn ple_batch_text(raw: Option<&str>) -> Result<bool, EngError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CudaSettings, FlashEnv, FlashOptions, FlashSettings, KvFormatName, ring_whole_chunk,
+        CudaSettings, FlashEnv, FlashOptions, FlashSettings, GgufStartSettings, KvFormatName,
+        ring_whole_chunk,
     };
     use crate::EngError;
     use crate::family::qwen::flash_next::moe::context_budget::KvFormat;
@@ -1596,6 +1614,41 @@ mod tests {
         assert!(
             message(settings(Some(&no_manifest), &FlashEnv::default()))
                 .contains("manifest is missing")
+        );
+    }
+
+    #[test]
+    fn gguf_start_max_seqs_is_positive_and_defaults_to_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("download-manifest.json"), b"{}").expect("write");
+        let build = |max_seqs| {
+            let options = FlashOptions {
+                max_seqs,
+                ..FlashOptions::default()
+            };
+            GgufStartSettings::new(dir.path(), dir.path(), Some(&options), &FlashEnv::default())
+        };
+        assert_eq!(build(None).unwrap().max_seqs, 1);
+        assert_eq!(build(Some(4)).unwrap().max_seqs, 4);
+        let zero = build(Some(0)).unwrap_err();
+        assert!(
+            format!("{zero:?}").contains("max_seqs must be at least 1, found 0"),
+            "{zero:?}"
+        );
+    }
+
+    #[test]
+    fn max_seqs_above_one_is_refused_on_the_mlx_path() {
+        let options = FlashOptions {
+            cache_limit_bytes: Some(1 << 30),
+            max_seqs: Some(2),
+            ..FlashOptions::default()
+        };
+        let err = settings(Some(&options), &FlashEnv::default()).unwrap_err();
+        assert!(
+            format!("{err:?}")
+                .contains("max_seqs above 1 is supported on the Flash-Next GGUF CUDA path only"),
+            "{err:?}"
         );
     }
 

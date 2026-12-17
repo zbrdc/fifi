@@ -21,7 +21,8 @@ use super::resume;
 
 type Result<T> = std::result::Result<T, EngError>;
 
-/// Tokenizer-derived generation rules handed to [`SerialDecode`].
+/// Tokenizer-derived generation rules handed to the serial and pooled executors.
+#[derive(Clone)]
 pub(in super::super) struct CudaRules {
     pub(in super::super) eos: Arc<[u32]>,
     pub(in super::super) sampler_vocab: usize,

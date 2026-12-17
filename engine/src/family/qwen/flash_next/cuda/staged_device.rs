@@ -18,10 +18,11 @@
 use std::{ops::Range, time::Duration};
 
 use super::{
-    driver::{StateIo, StateSlot, TokenDevice},
+    driver::{FlashStateDevice, StateIo, StateSlot, TokenDevice},
     feeds::StartSink,
     phases::Phases,
     staged_moe::{GgufMoeOwner, GgufStep},
+    step::FlashStatePart,
     step_plan::Slot,
 };
 use crate::{
@@ -201,5 +202,37 @@ impl StateIo for GgufCardDevice<'_> {
         self.step
             .step_mut()
             .import_snapshot_with_tail(snap, tail_bytes)
+    }
+}
+
+impl FlashStateDevice for GgufCardDevice<'_> {
+    type StatePart = FlashStatePart;
+
+    fn new_state_part(&mut self) -> Result<Self::StatePart, EngError> {
+        self.step.new_state_part()
+    }
+
+    fn swap_state_part(&mut self, part: &mut Self::StatePart) {
+        self.step.swap_state_part(part);
+    }
+
+    fn state_bytes(&self) -> u64 {
+        self.step.state_bytes()
+    }
+
+    fn free_device_bytes(&self) -> Option<u64> {
+        self.step.free_device_bytes()
+    }
+
+    fn embedding_rows(&self) -> usize {
+        self.step.step().model.vocab
+    }
+
+    fn state_is_poisoned(&self) -> bool {
+        self.step.state_is_poisoned()
+    }
+
+    fn sync_stream(&self) -> Result<(), EngError> {
+        self.step.sync_stream()
     }
 }

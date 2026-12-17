@@ -6,7 +6,7 @@
 //! ([`NgramRowSource::read_ahead`]), then reads the embedding row while they arrive, then the
 //! rows themselves: one wait for the token instead of sixteen.
 
-use std::collections::VecDeque;
+use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
 use super::{
     GgufModel,
@@ -20,7 +20,7 @@ use crate::{
         project::Projector,
         qwen::flash_next::{
             cuda::{
-                driver::{StartVectors, TokenFeeds},
+                driver::{StartVectors, TokenFeeds, TokenFeedsFork},
                 ple_feed::NgramRowSource,
             },
             ple::{self, PleState},
@@ -73,23 +73,31 @@ impl Projector for CachedProjector<'_, '_> {
     }
 }
 
-pub(in super::super::super) struct GgufTokenFeeds<'a> {
+/// The weights and reader shared by every session's GGUF token feed. One card model loads one
+/// copy of the PLE matrices and one projector; sessions own only their PLE state and pending
+/// rows.
+struct GgufFeedShared<'a> {
     weights: GgufPleWeights,
-    projector: HostProjector<'a>,
+    projector: RefCell<HostProjector<'a>>,
     table: &'a GgufNgramRows,
     /// Whether the feed asks for a token's rows ahead of reading them. Off only in a
     /// measurement that times the reads without the hint.
     read_ahead: bool,
+}
+
+pub(in super::super::super) struct GgufTokenFeeds<'a> {
+    shared: Rc<GgufFeedShared<'a>>,
     shape: ModelShape,
     state: PleState,
     pending: VecDeque<Pending>,
 }
 
 impl<'a> GgufTokenFeeds<'a> {
-    pub(in super::super::super) fn new(
+    fn with_read_ahead(
         model: &'a GgufModel,
         ngram: &'a GgufNgramRows,
         threads: usize,
+        read_ahead: bool,
     ) -> Result<Self, EngError> {
         if !ngram.same_source(&model.ngram()?)? {
             return Err(EngError::BadRequest(
@@ -98,14 +106,24 @@ impl<'a> GgufTokenFeeds<'a> {
         }
         let shape = model.config().model_shape()?;
         Ok(Self {
-            weights: GgufPleWeights::load(model)?,
-            projector: HostProjector::new(&model.weights, ngram, threads),
-            table: ngram,
-            read_ahead: true,
+            shared: Rc::new(GgufFeedShared {
+                weights: GgufPleWeights::load(model)?,
+                projector: RefCell::new(HostProjector::new(&model.weights, ngram, threads)),
+                table: ngram,
+                read_ahead,
+            }),
             state: PleState::new(&shape.ple),
             shape,
             pending: VecDeque::new(),
         })
+    }
+
+    pub(in super::super::super) fn new(
+        model: &'a GgufModel,
+        ngram: &'a GgufNgramRows,
+        threads: usize,
+    ) -> Result<Self, EngError> {
+        Self::with_read_ahead(model, ngram, threads, true)
     }
 
     /// [`Self::new`] without the read-ahead hint: the feed's rows are read exactly as the hint
@@ -116,9 +134,18 @@ impl<'a> GgufTokenFeeds<'a> {
         ngram: &'a GgufNgramRows,
         threads: usize,
     ) -> Result<Self, EngError> {
-        let mut feed = Self::new(model, ngram, threads)?;
-        feed.read_ahead = false;
-        Ok(feed)
+        Self::with_read_ahead(model, ngram, threads, false)
+    }
+}
+
+impl TokenFeedsFork for GgufTokenFeeds<'_> {
+    fn fork_fresh(&self) -> Self {
+        Self {
+            shared: Rc::clone(&self.shared),
+            shape: self.shape,
+            state: PleState::new(&self.shape.ple),
+            pending: VecDeque::new(),
+        }
     }
 }
 
@@ -132,7 +159,7 @@ impl TokenFeeds for GgufTokenFeeds<'_> {
         tokens: &[u32],
         _profile: bool,
     ) -> Result<Vec<StartVectors>, EngError> {
-        let w = self.weights.view();
+        let w = self.shared.weights.view();
         let mut history = self.state.history().to_vec();
         let mut pending = VecDeque::with_capacity(tokens.len());
         let mut starts = Vec::with_capacity(tokens.len());
@@ -142,11 +169,15 @@ impl TokenFeeds for GgufTokenFeeds<'_> {
             }
             // The rows first, so the kernel reads them while the embedding row is read.
             let plan = ple::plan_rows(&self.shape.ple, &w, &history, token)?;
-            if self.read_ahead {
+            if self.shared.read_ahead {
                 let wanted: Vec<u64> = plan.rows.iter().map(|&(_, row)| row as u64).collect();
-                self.table.read_ahead(&wanted);
+                self.shared.table.read_ahead(&wanted);
             }
-            let row = self.projector.rows(&self.weights.embed, &[token])?;
+            let row = self
+                .shared
+                .projector
+                .borrow_mut()
+                .rows(&self.shared.weights.embed, &[token])?;
             if row.len() != self.shape.hyper.hidden() {
                 return Err(EngError::BadRequest("GGUF embedding width mismatch".into()));
             }
@@ -154,7 +185,11 @@ impl TokenFeeds for GgufTokenFeeds<'_> {
             let mut rows = Vec::with_capacity(plan.rows.len());
             let mut embedding = Vec::new();
             for (table, local) in plan.rows {
-                let values = self.projector.rows(&w.shards[table], &[local])?;
+                let values = self
+                    .shared
+                    .projector
+                    .borrow_mut()
+                    .rows(&w.shards[table], &[local])?;
                 embedding.extend(values.iter().map(|x| x * w.weight_scale));
                 rows.push((local, values));
             }
@@ -175,9 +210,10 @@ impl TokenFeeds for GgufTokenFeeds<'_> {
             .pending
             .pop_front_if(|p| p.token == token)
             .ok_or_else(|| EngError::BadRequest(format!("no GGUF PLE rows for token {token}")))?;
-        let w = self.weights.view();
+        let w = self.shared.weights.view();
+        let mut inner = self.shared.projector.borrow_mut();
         let mut projector = CachedProjector {
-            inner: &mut self.projector,
+            inner: &mut *inner,
             table: &w.shards[0],
             rows: &pending.rows,
             next: 0,
