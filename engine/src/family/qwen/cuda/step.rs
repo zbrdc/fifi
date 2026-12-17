@@ -690,9 +690,7 @@ impl<'a> LoopStep<'a> {
     /// an absent figure as zero. Backed bytes and the backing generation are the state's own
     /// facts and are never re-derived from a plan.
     pub(crate) fn publish_accounting_if_dirty(&self) -> bool {
-        use crate::family::mem::accounting_report::{
-            AccountingReport, CategoryAccounting, ledger_non_device_rows,
-        };
+        use crate::family::mem::accounting_report::{AccountingReport, CategoryAccounting};
         use crate::family::mem::resource_ledger::{PooledKvBackingSummary, ResourceCategory};
         // Live is stated only when this step can show that every materialized row of the active
         // state belongs to the running execution: no parked session, no copy-on-write part, no
@@ -832,45 +830,38 @@ impl<'a> LoopStep<'a> {
                     state_recurrent,
                 )
             };
-        let mut categories = vec![
-            row(
-                0,
-                ResourceCategory::GlobalKv,
-                global_backed,
-                global_occupied,
-                global_live,
-                global_retained,
-            ),
-            row(
-                1,
-                ResourceCategory::SlidingWindowKv,
-                sliding_window_kv,
-                sliding_occupied,
-                protected.then_some(sliding_occupied).flatten(),
-                None,
-            ),
-            row(
-                2,
-                ResourceCategory::RecurrentState,
-                recurrent_state,
-                None,
-                None,
-                None,
-            ),
-        ];
-        if let Some(ledger) = self.vmm_ledger.as_deref() {
-            categories.extend(ledger_non_device_rows(ledger));
-        }
         self.accounting.publish_at(
             generation,
-            AccountingReport {
-                worker_instance_id: String::new(),
-                reservation_id: None,
-                commitment_version: 0,
-                allocation_generation: generation,
-                snapshot_sequence: 0,
-                categories,
-            },
+            AccountingReport::from_worker_categories(
+                generation,
+                vec![
+                    row(
+                        0,
+                        ResourceCategory::GlobalKv,
+                        global_backed,
+                        global_occupied,
+                        global_live,
+                        global_retained,
+                    ),
+                    row(
+                        1,
+                        ResourceCategory::SlidingWindowKv,
+                        sliding_window_kv,
+                        sliding_occupied,
+                        protected.then_some(sliding_occupied).flatten(),
+                        None,
+                    ),
+                    row(
+                        2,
+                        ResourceCategory::RecurrentState,
+                        recurrent_state,
+                        None,
+                        None,
+                        None,
+                    ),
+                ],
+                self.vmm_ledger.as_deref(),
+            ),
         )
     }
 

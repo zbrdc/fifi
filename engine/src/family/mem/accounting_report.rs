@@ -171,6 +171,27 @@ pub(crate) struct AccountingReport {
 }
 
 impl AccountingReport {
+    /// Builds an unbound worker report whose device rows are the step's own facts; owner-stated
+    /// non-device ledger backing is appended without replacing or duplicating device rows.
+    pub(crate) fn from_worker_categories(
+        generation: u64,
+        categories: Vec<CategoryAccounting>,
+        ledger: Option<&crate::family::mem::resource_ledger::ResourceLedger>,
+    ) -> Self {
+        let mut report = Self {
+            worker_instance_id: String::new(),
+            reservation_id: None,
+            commitment_version: 0,
+            allocation_generation: generation,
+            snapshot_sequence: 0,
+            categories,
+        };
+        if let Some(ledger) = ledger {
+            report.categories.extend(ledger_non_device_rows(ledger));
+        }
+        report
+    }
+
     /// Every category row must satisfy the invariant. The report as a whole is refused when one
     /// does not; the parent keeps its commitments and diagnoses.
     pub(crate) fn invariant_holds(&self) -> bool {
