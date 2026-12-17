@@ -179,8 +179,8 @@ pub(super) struct FlashStep<'a> {
     pub(super) qsa_cache_f32: bool,
     state: DeviceArena,
     scratch: DeviceArena,
-    /// f32 `[hidden]` zeros: the residual the shared MoE block adds to, since the hyper apply adds
-    /// the block output to the stream instead.
+    /// f32 `[rows][hidden]` zeros: the residual the shared MoE block adds to, since the hyper
+    /// apply adds the block output to the stream instead.
     zeros: DeviceBuffer,
     pub(super) layers: std::ops::Range<usize>,
     /// The q8_1 pack of the activation the native projections read: one row, padded.
@@ -211,6 +211,12 @@ pub(crate) struct FlashStatePart {
     state: DeviceArena,
     poisoned: bool,
     prefill_window: bool,
+}
+
+impl FlashStatePart {
+    pub(super) fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
 }
 
 /// What the GGUF decode owner adds to the step: the exact scratch plan's `max_k` and the
@@ -447,13 +453,43 @@ impl<'a> FlashStep<'a> {
         layers: std::ops::Range<usize>,
         index_format: crate::family::step::layout::QsaIndexFormat,
     ) -> Result<Self, EngError> {
+        Self::new_gguf_decode_rows_with_index(
+            ctx,
+            stream,
+            weights,
+            model,
+            kinds,
+            positions,
+            1,
+            max_k,
+            layers,
+            index_format,
+        )
+    }
+
+    /// The GGUF decode owner with a `rows`-row step plan (1..=8): the pooled exact window's
+    /// shared scratch and sequence-independent projections. Sequence state still lives in
+    /// `FlashStatePart`s swapped per row.
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn new_gguf_decode_rows_with_index(
+        ctx: impl Into<Handle<'a, CudaContext>>,
+        stream: impl Into<Handle<'a, DeviceStream>>,
+        weights: impl Into<Handle<'a, CudaWeights>>,
+        model: ModelShape,
+        kinds: &[bool],
+        positions: usize,
+        rows: usize,
+        max_k: usize,
+        layers: std::ops::Range<usize>,
+        index_format: crate::family::step::layout::QsaIndexFormat,
+    ) -> Result<Self, EngError> {
         Self::build(
             ctx,
             stream,
             weights,
             (model, kinds.to_vec()),
             positions,
-            1,
+            rows,
             layers,
             false,
             Some(GgufDecode {
@@ -531,7 +567,7 @@ impl<'a> FlashStep<'a> {
         )?;
         let options = StepOptions::for_sm_count(ctx.device_multiprocessors()? as u32);
         let step_plan = if let Some(decode) = gguf {
-            StepPlan::gguf_decode(&geometry, positions, &options, decode.max_k)?
+            StepPlan::gguf_decode_rows(&geometry, rows, positions, &options, decode.max_k)?
         } else if shared_prefill {
             StepPlan::new_prefill(&geometry, rows, positions, &options)?
         } else {
@@ -732,6 +768,54 @@ impl<'a> FlashStep<'a> {
         self.state_plan.tensor_range(&self.state, slot)
     }
 
+    /// `width` floats of slot `slot` at row `r` of a `[rows][width]` f32 slot.
+    pub(super) fn slot_row(
+        &self,
+        slot: Slot,
+        r: usize,
+        width: usize,
+    ) -> Result<DeviceRange<'_>, EngError> {
+        let bytes = width
+            .checked_mul(F32)
+            .ok_or_else(|| refuse("slot row width overflows".into()))?;
+        let at = r
+            .checked_mul(bytes)
+            .ok_or_else(|| refuse("slot row offset overflows".into()))?;
+        let range = self.slot(slot)?;
+        if at + bytes > range.bytes() {
+            return Err(refuse(format!(
+                "row {r} of width {width} is outside the {slot:?} slot"
+            )));
+        }
+        range.buffer().range(range.offset() + at, bytes)
+    }
+
+    /// `(slot, row)` alike: a byte range inside slot `slot` starting at `r * width` floats.
+    pub(super) fn slot_row_at(
+        &self,
+        slot: Slot,
+        r: usize,
+        width: usize,
+        offset_floats: usize,
+        n_floats: usize,
+    ) -> Result<DeviceRange<'_>, EngError> {
+        let base = self.slot(slot)?;
+        let at = r
+            .checked_mul(width)
+            .and_then(|v| v.checked_add(offset_floats))
+            .and_then(|v| v.checked_mul(F32))
+            .ok_or_else(|| refuse("slot row slice offset overflows".into()))?;
+        let bytes = n_floats
+            .checked_mul(F32)
+            .ok_or_else(|| refuse("slot row slice width overflows".into()))?;
+        if at + bytes > base.bytes() {
+            return Err(refuse(format!(
+                "a row slice lies outside the {slot:?} slot"
+            )));
+        }
+        base.buffer().range(base.offset() + at, bytes)
+    }
+
     /// The `StepParams` block in the words tensor, and one of its words.
     pub(super) fn params(&self) -> Result<DeviceRange<'_>, EngError> {
         let words = self.state_slot(StateSlot::Words)?;
@@ -867,9 +951,34 @@ impl<'a> FlashStep<'a> {
                     return self.project_native(weight, x, out, m);
                 }
                 if m != 1 || self.shared_prefill() {
-                    return Err(refuse(format!(
-                        "{prefix}: native projection supports decode only"
-                    )));
+                    if self.shared_prefill() || self.rows == 1 {
+                        return Err(refuse(format!(
+                            "{prefix}: native projection supports decode only"
+                        )));
+                    }
+                    if self.gguf_decode == GgufDecodePrecision::Exact {
+                        let (k, rows) = (weight.k(), weight.n_rows());
+                        let need_x = m
+                            .checked_mul(k)
+                            .and_then(|v| v.checked_mul(F32))
+                            .ok_or_else(|| refuse("native multi-row input overflows".into()))?;
+                        let need_y = m
+                            .checked_mul(rows)
+                            .and_then(|v| v.checked_mul(F32))
+                            .ok_or_else(|| refuse("native multi-row output overflows".into()))?;
+                        if x.bytes() < need_x || out.bytes() < need_y {
+                            return Err(refuse(format!(
+                                "{prefix}: native multi-row projection ranges are too short"
+                            )));
+                        }
+                        let call = NativeRow {
+                            weight,
+                            input: x,
+                            output: out,
+                        };
+                        return call.exact_rows(&self.ctx, &self.stream, m);
+                    }
+                    return self.project_native(weight, x, out, m);
                 }
                 let call = NativeRow {
                     weight,
@@ -1131,15 +1240,66 @@ impl<'a> FlashStep<'a> {
         ld: usize,
         m: usize,
     ) -> Result<(), EngError> {
-        let _ = ld;
         if m == 1 {
             let out = Self::columns(&row, col_off, n)?;
             return self.project(prefix, x, out, 1);
         }
         self.check_rows(m)?;
-        Err(refuse(format!(
-            "{prefix}: multi-row column projection requires a native prefill kernel"
-        )))
+        if !self.gguf_decode_step() {
+            return Err(refuse(format!(
+                "{prefix}: multi-row column projection requires a native prefill kernel"
+            )));
+        }
+        let k = match self.weights.get(prefix) {
+            Some(CudaWeight::Native { weight, .. }) => weight.k(),
+            Some(CudaWeight::Raw { ty, buffer, .. }) => {
+                if !matches!(ty, GgufType::F16 | GgufType::Bf16) || n == 0 {
+                    return Err(refuse(format!(
+                        "{prefix}: multi-row column projection needs a native or half weight"
+                    )));
+                }
+                let bytes = buffer.bytes();
+                let denom = n
+                    .checked_mul(2)
+                    .ok_or_else(|| refuse(format!("{prefix}: indexer shape overflows")))?;
+                if bytes % denom != 0 {
+                    return Err(refuse(format!(
+                        "{prefix}: half matrix size is not a whole number of columns"
+                    )));
+                }
+                bytes / denom
+            }
+            Some(_) => self.geometry.hidden,
+            None => self.geometry.hidden,
+        };
+        let row_need = n
+            .checked_mul(F32)
+            .ok_or_else(|| refuse("multi-row column projection output overflows".into()))?;
+        if row.bytes()
+            < ld.checked_mul(m)
+                .and_then(|v| v.checked_mul(F32))
+                .unwrap_or(usize::MAX)
+        {
+            return Err(refuse(format!(
+                "{prefix}: multi-row column projection row slot is too short"
+            )));
+        }
+        for r in 0..m {
+            let x_row = x.buffer().range(x.offset() + r * k * F32, k * F32)?;
+            let at = row
+                .offset()
+                .checked_add(r * ld * F32)
+                .and_then(|v| v.checked_add(col_off * F32))
+                .ok_or_else(|| refuse("multi-row column projection offset overflows".into()))?;
+            if at + row_need > row.buffer().bytes() {
+                return Err(refuse(format!(
+                    "{prefix}: multi-row column projection output is outside its row"
+                )));
+            }
+            let out = row.buffer().range(at, row_need)?;
+            self.project(prefix, x_row, out, 1)?;
+        }
+        Ok(())
     }
 
     /// The input projections `parts` as one grouped launch: part `(prefix, col, n)` writes the
@@ -1401,7 +1561,7 @@ impl<'a> FlashStep<'a> {
 
     /// The buffers of row `r` of the plan's multi-row slots: the split block runs one row at a
     /// time (M1D lifts it), so a chunk loops it per row.
-    fn moe_bufs_at(&self, r: usize) -> Result<Exl3MoeBufs<'_>, EngError> {
+    pub(super) fn moe_bufs_at(&self, r: usize) -> Result<Exl3MoeBufs<'_>, EngError> {
         let g = &self.geometry;
         let at = |slot: Slot, width: usize| -> Result<DeviceRange<'_>, EngError> {
             let range = self.slot(slot)?;
@@ -1620,7 +1780,7 @@ impl<'a> FlashStep<'a> {
     }
 
     /// Refuses a row count the plan does not hold.
-    fn check_rows(&self, m: usize) -> Result<(), EngError> {
+    pub(super) fn check_rows(&self, m: usize) -> Result<(), EngError> {
         if m == 0 || m > self.rows {
             return Err(refuse(format!(
                 "{m} rows, the step's plan holds 1 to {}",

@@ -107,6 +107,25 @@ fn gguf_decode_arena_sizes_the_exact_owner_plan() {
 }
 
 #[test]
+fn gguf_decode_rows_accept_the_exact_window_and_refuse_past_eight() {
+    let (_, g) = real();
+    let options = StepOptions::for_sm_count(82);
+    let bound = crate::family::step::EXACT_BATCH_ROWS;
+    for rows in 1..=bound {
+        let plan = StepPlan::gguf_decode_rows(&g, rows, 4096, &options, 6144).unwrap();
+        let base = StepPlan::new(&g, rows, 4096, &options).unwrap();
+        let expected = base
+            .with_gguf_decode_q8(6144)
+            .unwrap()
+            .with_gguf_delta_tile(g.delta.value_width())
+            .unwrap();
+        assert_eq!(plan, expected, "{rows} rows");
+    }
+    let refused = StepPlan::gguf_decode_rows(&g, bound + 1, 4096, &options, 0);
+    assert!(matches!(refused, Err(EngError::BadRequest(_))));
+}
+
+#[test]
 fn prefill_arena_charge_uses_the_full_aligned_owner_list() {
     let (_, g) = real();
     assert_eq!(

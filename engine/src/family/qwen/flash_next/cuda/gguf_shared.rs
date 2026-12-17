@@ -1,4 +1,5 @@
-//! Staged single-row GGUF shared-expert execution. The routed MoE and serving remain separate.
+//! Staged GGUF shared-expert execution. One row runs the original path; an exact batched window
+//! runs the shared expert once per row on that row's slices of the plan's slots.
 #![cfg_attr(
     not(test),
     allow(dead_code, reason = "staged for GGUF decode integration")
@@ -18,8 +19,20 @@ use crate::{
 impl FlashStep<'_> {
     /// Writes the ungated shared expert output to `SharedOut`; the MoE combine applies its gate.
     pub(super) fn gguf_shared_expert(&self, layer: usize) -> Result<(), EngError> {
-        if self.rows != 1 || self.shared_prefill() {
+        self.gguf_shared_expert_rows(layer, 1)
+    }
+
+    /// The shared expert for `m` rows: each row runs the same exact one-row projections and
+    /// SwiGLU on its slices of `Mixed(Mlp)`, `SharedGu`, `SharedAct` and `SharedOut`.
+    pub(super) fn gguf_shared_expert_rows(&self, layer: usize, m: usize) -> Result<(), EngError> {
+        if self.shared_prefill() {
             return Err(refuse("GGUF shared expert supports decode only".into()));
+        }
+        if m == 0 || m > self.rows {
+            return Err(refuse(format!(
+                "GGUF shared expert takes 1 to {} rows, got {m}",
+                self.rows
+            )));
         }
         if !self.layers.contains(&layer) {
             return Err(refuse(
@@ -27,6 +40,32 @@ impl FlashStep<'_> {
             ));
         }
         let (hidden, shared) = (self.geometry.hidden, self.geometry.shared_inter);
+        let twilight = shared
+            .checked_mul(2)
+            .ok_or_else(|| refuse("shared expert width overflows".into()))?;
+        for r in 0..m {
+            let x_row = self.slot_row(Slot::Mixed(Site::Mlp), r, hidden)?;
+            let act_row = self.slot_row(Slot::SharedAct, r, shared)?;
+            let out_row = self.slot_row(Slot::SharedOut, r, hidden)?;
+            let gu_row = self.slot_row(Slot::SharedGu, r, twilight)?;
+            self.gguf_shared_expert_row(
+                layer, &x_row, &act_row, &out_row, &gu_row, hidden, shared,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gguf_shared_expert_row(
+        &self,
+        layer: usize,
+        x: &crate::kernels::cuda::DeviceRange<'_>,
+        act: &crate::kernels::cuda::DeviceRange<'_>,
+        out: &crate::kernels::cuda::DeviceRange<'_>,
+        gu: &crate::kernels::cuda::DeviceRange<'_>,
+        hidden: usize,
+        shared: usize,
+    ) -> Result<(), EngError> {
         let [gate, up, down] = ["gate_proj", "up_proj", "down_proj"]
             .map(|s| layer_name(layer, &format!("mlp.shared_expert.{s}")));
         let native = |name: &str, k, n| match self.weights.get(name) {
@@ -45,9 +84,10 @@ impl FlashStep<'_> {
         let twice = shared
             .checked_mul(2)
             .ok_or_else(|| refuse("shared expert width overflows".into()))?;
-        let x = self.slot(Slot::Mixed(Site::Mlp))?;
-        let act = self.slot(Slot::SharedAct)?;
-        let out = self.slot(Slot::SharedOut)?;
+        let x = *x;
+        let act = *act;
+        let out = *out;
+        let gu = *gu;
         #[cfg(test)]
         let precise = std::env::var_os("FIFI_FLASH_GGUF_TEST_SHARED_PRECISE").is_some();
         #[cfg(test)]
@@ -60,7 +100,7 @@ impl FlashStep<'_> {
         {
             return self.project(&down, act, out, 1);
         }
-        let gu = self.slot(Slot::SharedGu)?;
+        let gu = gu.buffer().range(gu.offset(), twice * 4)?;
         #[cfg(test)]
         if precise {
             self.gguf_shared_precise(&gate, x, gu.buffer().range(gu.offset(), shared * 4)?)?;

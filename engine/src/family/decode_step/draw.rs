@@ -11,7 +11,7 @@ use crate::kernels::cuda::resident::sample::{
     SampleCall, SampleParams, SampleShortlistCall, ShortlistDraw,
 };
 use crate::kernels::cuda::resident::shortlist::{self, ShortlistRowsCall};
-use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream};
+use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
 
 /// The sampler one token takes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -169,12 +169,34 @@ impl DrawBuffers {
         routes: &[DrawRoute],
     ) -> Result<Vec<u32>, EngError> {
         let m = routes.len();
+        let base = logits.range(0, m * self.ld * 4)?;
+        self.draw_at(ctx, stream, base, routes)
+    }
+
+    /// As [`Self::draw`] with the logits row starting at `base` (a step arena slot range), each
+    /// row `ld` floats apart.
+    pub(crate) fn draw_at(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        base: DeviceRange<'_>,
+        routes: &[DrawRoute],
+    ) -> Result<Vec<u32>, EngError> {
+        let m = routes.len();
         if m == 0 || m > self.rows {
             return Err(EngError::BadRequest(format!(
                 "a draw takes 1 to {} rows, got {m}",
                 self.rows
             )));
         }
+        if base.bytes() < m * self.ld * 4 {
+            return Err(EngError::BadRequest(format!(
+                "a draw needs {} logits bytes, got {}",
+                m * self.ld * 4,
+                base.bytes()
+            )));
+        }
+        let logits = base;
         let (vocab, ld, width) = (self.vocab, self.ld, self.width);
         let ranking = shortlist::shape(width)?;
         let zero_stack = [0u8; 16 * WORD_BYTES];
@@ -194,7 +216,7 @@ impl DrawBuffers {
                     m,
                     n: vocab,
                     ld,
-                    logits: logits.range(0, m * ld * 4)?,
+                    logits: logits.buffer().range(logits.offset(), m * ld * 4)?,
                     scratch: self.scratch.range(0, m * ranking.result_offset)?,
                     scratch_stride: ranking.result_offset,
                     out: self.records.range(0, m * ranking.part_bytes)?,
@@ -232,7 +254,9 @@ impl DrawBuffers {
                             logprob,
                             status,
                             probs: self.probs.range(0, vocab * 4)?,
-                            logits: logits.range(row * ld * 4, vocab * 4)?,
+                            logits: logits
+                                .buffer()
+                                .range(logits.offset() + row * ld * 4, vocab * 4)?,
                             n: vocab,
                             params: *params,
                         },

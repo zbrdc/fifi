@@ -974,6 +974,40 @@ impl NativeRow<'_> {
         fence
     }
 
+    /// Decode the weight's blocks by type and multiply them by `m` packed f32 rows. Column `j`
+    /// of the output is bit-identical to a one-column launch (the matvec contract).
+    pub(crate) fn exact_rows(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        m: usize,
+    ) -> Result<(), EngError> {
+        if m == 0 || m > 8 {
+            return Err(EngError::BadRequest(format!(
+                "an exact multi-row projection takes 1 to 8 rows, got {m}"
+            )));
+        }
+        self.require_matrix()?;
+        let lease = self.weight.acquire_active_vmm_lease()?;
+        let res = (|| -> Result<(), EngError> {
+            ctx.matvec_gguf_f32(
+                stream,
+                DenseF32Call {
+                    ty: self.weight.quant(),
+                    w: self.weight.active_range(lease.as_ref())?,
+                    x: self.input,
+                    y: self.output,
+                    k: self.weight.k(),
+                    rows: self.weight.n_rows(),
+                    ncols: m,
+                },
+            )
+        })();
+        let fence = self.weight.finish_vmm_lease(ctx, stream, lease);
+        res?;
+        fence
+    }
+
     /// Process-wide rollback switch (`FIFI_CUDA_FUSED_DENSE_GLU`) gating fused single-column
     /// dense `gate` + `up` + SwiGLU (`matvec_gguf_f32_glu`) across `step::ffn::gated` and
     /// Flash-Next shared-expert decode. Default-on within qualified scope; `0`/`false`/`off`/`no`

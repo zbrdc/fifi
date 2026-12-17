@@ -43,8 +43,9 @@ pub(crate) struct FlashOptions {
     /// serve Flash-Next. When true, `cache_limit_bytes` (an MLX allocator key) is not required and is refused if set.
     pub(crate) cuda_decode: Option<bool>,
     /// CUDA GGUF only: concurrent decode sessions hosted by the pooled executor. Positive;
-    /// unset is one. The Flash-Next MoE block still runs one row per session, so sessions are
-    /// served sequentially under the pool's window walk in this stage.
+    /// unset is one. With a value above one the step plan is sized for an exact shared decode
+    /// window of up to eight rows; the window driver chunks larger counts into exact chunks,
+    /// keeping stateful mixer and routed-expert execution per row.
     pub(crate) max_seqs: Option<u32>,
     /// CUDA only: the positions the K/V caches hold, a multiple of 4 from 4 to 262144. Unset, the
     /// memory plan chooses it at start. The load refuses a context the card cannot hold next to

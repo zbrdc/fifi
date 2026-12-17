@@ -18,7 +18,7 @@
 use std::{ops::Range, time::Duration};
 
 use super::{
-    driver::{FlashStateDevice, StateIo, StateSlot, TokenDevice},
+    driver::{FlashStateDevice, StateIo, StateSlot, TokenDevice, TokenFeeds},
     feeds::StartSink,
     phases::Phases,
     staged_moe::{GgufMoeOwner, GgufStep},
@@ -27,8 +27,13 @@ use super::{
 };
 use crate::{
     EngError,
-    family::{expert_bank::BankStats, tensor_bytes::f32_le_bytes},
-    kernels::cuda::resident::step_params::StepParams,
+    family::{
+        decode_step::draw::{DrawBuffers, route},
+        expert_bank::BankStats,
+        sampler::Sampler,
+        tensor_bytes::f32_le_bytes,
+    },
+    kernels::cuda::resident::{shortlist::WIDE_K, step_params::StepParams},
 };
 
 /// The GGUF step and its MoE owner behind the token driver.
@@ -87,6 +92,186 @@ impl StartSink for GgufCardDevice<'_> {
 }
 
 impl GgufCardDevice<'_> {
+    /// Runs one exact batched decode window: row starts are written into each part's state
+    /// words and the shared stream slot; layers run in two walks around the host PLE update;
+    /// the head projects all rows and draws each row from its own sampler.
+    pub(super) fn step_parts<F: TokenFeeds>(
+        &mut self,
+        parts: &mut [&mut FlashStatePart],
+        feeds: &mut [&mut F],
+        tokens: &[u32],
+        positions: &[usize],
+        samplers: &[&Sampler],
+        sampler_vocab: usize,
+    ) -> Result<Vec<u32>, EngError> {
+        let result =
+            self.step_parts_inner(parts, feeds, tokens, positions, samplers, sampler_vocab);
+        if result.is_err() {
+            // The window drops its rows on an error: drain queued work before their state
+            // buffers are released.
+            let _ = self.step.sync_stream();
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_parts_inner<F: TokenFeeds>(
+        &mut self,
+        parts: &mut [&mut FlashStatePart],
+        feeds: &mut [&mut F],
+        tokens: &[u32],
+        positions: &[usize],
+        samplers: &[&Sampler],
+        sampler_vocab: usize,
+    ) -> Result<Vec<u32>, EngError> {
+        let m = parts.len();
+        let inner_rows = self.step.step().rows;
+        if m < 2
+            || m != feeds.len()
+            || m != tokens.len()
+            || m != positions.len()
+            || m != samplers.len()
+            || m > inner_rows
+        {
+            return Err(EngError::BadRequest(format!(
+                "a Flash-Next GGUF batched step needs 2 to {inner_rows} matching rows"
+            )));
+        }
+        let (positions_cap, ple_embed) = {
+            let inner = self.step.step();
+            (inner.state_plan.positions(), inner.geometry.ple_embed)
+        };
+        if sampler_vocab == 0 || sampler_vocab > self.logits_width {
+            return Err(EngError::BadRequest(format!(
+                "the sampler vocabulary {sampler_vocab} is outside 0..{}",
+                self.logits_width
+            )));
+        }
+        if positions.iter().any(|&pos| pos >= positions_cap) {
+            return Err(EngError::ContextLimit(format!(
+                "a batched Flash-Next row reaches the {positions_cap} cached positions"
+            )));
+        }
+        if parts.iter().any(|part| part.is_poisoned()) {
+            return Err(EngError::BadRequest(
+                "a Flash-Next batched row's state part is poisoned".into(),
+            ));
+        }
+        for &token in tokens {
+            if token as usize >= sampler_vocab {
+                return Err(EngError::BadRequest(format!(
+                    "token id {token} is outside the sampler vocabulary 0..{sampler_vocab}"
+                )));
+            }
+        }
+        // Host rows first: a feed failure changes no device state.
+        let mut starts = Vec::with_capacity(m);
+        for (r, &token) in tokens.iter().enumerate() {
+            let start = feeds[r].begin(token)?;
+            if start.stream.len() != self.stream_width {
+                return Err(EngError::BadRequest(format!(
+                    "the start stream has {} values, expected {}",
+                    start.stream.len(),
+                    self.stream_width
+                )));
+            }
+            if start.ple_embedding.len() != ple_embed {
+                return Err(EngError::BadRequest(format!(
+                    "the PLE embedding has {} values, expected {ple_embed}",
+                    start.ple_embedding.len()
+                )));
+            }
+            starts.push(start);
+        }
+        self.step.step().clock.begin_step();
+        self.step.step().begin_token()?;
+        for r in 0..m {
+            self.step.swap_state_part(parts[r]);
+            let result = (|| -> Result<(), EngError> {
+                let step = self.step.step();
+                step.begin_token()?;
+                let token = i32::try_from(tokens[r]).map_err(|_| {
+                    EngError::BadRequest("batched token does not fit an i32".into())
+                })?;
+                let pos = i32::try_from(positions[r]).map_err(|_| {
+                    EngError::BadRequest("batched position does not fit an i32".into())
+                })?;
+                let params = StepParams::new(token, pos)?;
+                let range = step.params()?;
+                range
+                    .buffer()
+                    .write_at_enqueue(&step.stream, range.offset(), &params.to_bytes())
+            })();
+            self.step.swap_state_part(parts[r]);
+            result?;
+            let step = self.step.step();
+            let stream_row = step.slot_row(Slot::Stream, r, self.stream_width)?;
+            stream_row.buffer().write_at_enqueue(
+                &step.stream,
+                stream_row.offset(),
+                &f32_le_bytes(&starts[r].stream),
+            )?;
+        }
+        let layers = self.step.step().layers.clone();
+        let ple = self.step.step().ple_layer();
+        {
+            let Self { step, moe, .. } = self;
+            step.run_parts_layers(moe, layers.start..ple, positions, parts)?;
+        }
+        // The stream comes back at the PLE layer, each row updates its feed's PLE state, and the
+        // summed rows go back before the second layer walk.
+        {
+            let mut values = {
+                let inner = self.step.step();
+                let range = inner.slot(Slot::Stream)?;
+                inner.read_f32(range, m * self.stream_width)?
+            };
+            for r in 0..m {
+                feeds[r].prepare_ple(tokens[r])?;
+                let begin = r * self.stream_width;
+                let end = begin + self.stream_width;
+                let update = feeds[r].ple_update(tokens[r], &values[begin..end])?;
+                if update.len() != self.stream_width {
+                    return Err(EngError::BadRequest(format!(
+                        "the PLE update has {} values for a stream of {}",
+                        update.len(),
+                        self.stream_width
+                    )));
+                }
+                for (value, delta) in values[begin..end].iter_mut().zip(&update) {
+                    *value += delta;
+                }
+            }
+            StartSink::write_stream(self, &values)?;
+        }
+        {
+            let Self { step, moe, .. } = self;
+            step.run_parts_layers(moe, ple..layers.end, positions, parts)?;
+        }
+        let drawn = {
+            let inner = self.step.step();
+            inner.head(m)?;
+            let routes: Vec<_> = positions
+                .iter()
+                .zip(samplers)
+                .map(|(&pos, sampler)| route(sampler, pos as u64, WIDE_K, sampler_vocab))
+                .collect();
+            let logits = inner.slot(Slot::Logits)?;
+            let draw =
+                DrawBuffers::new_strided(&inner.ctx, m, sampler_vocab, self.logits_width, WIDE_K)?;
+            let drawn = draw.draw_at(&inner.ctx, &inner.stream, logits, &routes)?;
+            inner.finish_token()?;
+            drawn
+        };
+        for part in parts.iter_mut() {
+            self.step.swap_state_part(part);
+            let result = self.step.step().finish_token();
+            self.step.swap_state_part(part);
+            result?;
+        }
+        Ok(drawn)
+    }
+
     /// Prints the phase clock's report and the expert bank's counters since the last report.
     fn report(&mut self) {
         eprint!("{}", self.step.step().clock.take_report());
@@ -234,5 +419,29 @@ impl FlashStateDevice for GgufCardDevice<'_> {
 
     fn sync_stream(&self) -> Result<(), EngError> {
         self.step.sync_stream()
+    }
+
+    fn batched(&self) -> bool {
+        self.step.step().gguf_decode_step() && self.step.step().rows >= 2
+    }
+
+    fn step_parts<F: TokenFeeds>(
+        &mut self,
+        parts: &mut [&mut Self::StatePart],
+        feeds: &mut [&mut F],
+        tokens: &[u32],
+        positions: &[usize],
+        samplers: &[&Sampler],
+        sampler_vocab: usize,
+    ) -> Result<Vec<u32>, EngError> {
+        GgufCardDevice::step_parts(
+            self,
+            parts,
+            feeds,
+            tokens,
+            positions,
+            samplers,
+            sampler_vocab,
+        )
     }
 }

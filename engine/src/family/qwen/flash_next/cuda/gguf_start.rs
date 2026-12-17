@@ -152,7 +152,13 @@ fn make(
         0..layers,
     )?));
     stage("the decode step");
-    let mut step = GgufStep::new_with_index(ctx, stream, trunk, positions, index_format)?;
+    let step_rows = if max_seqs > 1 {
+        crate::family::step::EXACT_BATCH_ROWS
+    } else {
+        1
+    };
+    let mut step =
+        GgufStep::new_with_rows_index(ctx, stream, trunk, positions, step_rows, index_format)?;
     step.step_mut().set_phase_clock(phases::clock(ctx, layers)?);
     let step_context_bytes = u64::try_from(step.step().state_plan.bytes()?.context_bytes())
         .map_err(|_| EngError::MemoryPlan("GGUF state context bytes overflow".into()))?;
@@ -402,8 +408,14 @@ mod feed_tests {
         let trunk: &'static GgufTrunk<'static> = Box::leak(Box::new(
             GgufTrunk::upload_with_final(model, ctx, stream, 0..layers).expect("the trunk"),
         ));
-        let step = GgufStep::new_with_index(ctx, stream, trunk, positions, index_format)
-            .expect("the decode step");
+        let step_rows = if max_seqs > 1 {
+            crate::family::step::EXACT_BATCH_ROWS
+        } else {
+            1
+        };
+        let step =
+            GgufStep::new_with_rows_index(ctx, stream, trunk, positions, step_rows, index_format)
+                .expect("the decode step");
         let owner = GgufMoeOwner::new(&step, shape.moe.top_k() + 1).expect("the expert owner");
         let ngram = Box::leak(Box::new(model.ngram().expect("the n-gram table")));
         let feeds = GgufTokenFeeds::without_read_ahead(model, ngram, ple_threads())
@@ -576,6 +588,221 @@ mod feed_tests {
         assert_eq!(
             pooled_b, serial_b,
             "pooled session B diverged from its serial run"
+        );
+    }
+
+    /// The exact batched window (`decode_window`) over two pooled sessions matches the
+    /// single-row serial runs token for token, including rows at different positions.
+    #[test]
+    #[ignore = "needs a GPU (about 2 GiB) and two CUDA adapter leases"]
+    fn batched_decode_window_matches_solo_rows_exactly() {
+        use crate::family::executor::ExecutorOps;
+
+        let small = write_small(7);
+        let index_format = QsaIndexFormat::from_env().expect("the index format");
+        let tok = Tokenizer::from_bytes(TOKENIZER_JSON.as_bytes()).expect("tokenizer");
+        let open = || {
+            GgufModel::open(&small.first)
+                .expect("the small model opens")
+                .expect("a GGUF model")
+        };
+        let prompt_a: Vec<u32> = (0..24u32).map(|i| (i * 3 + 1) % 7).collect();
+        let prompt_b: Vec<u32> = (0..20u32).map(|i| (i * 5 + 2) % 7).collect();
+        let decode_steps = 6u32;
+        let max_tokens = 64u32;
+        let mk_gen = || {
+            GenerationState::with_sampler(IncrementalDecoder::new(&tok), Sampler::greedy())
+                .with_max_tokens(max_tokens)
+        };
+        let run_solo =
+            |exec: &mut GgufExecutor, st: &mut GgufSession, prompt: &[u32]| -> Vec<u32> {
+                exec.reset(st).expect("reset");
+                exec.prefill(st, prompt).expect("prefill");
+                let mut g = mk_gen();
+                let mut out = Vec::new();
+                for _ in 0..decode_steps {
+                    let batch = exec.decode(st, &mut g).expect("decode");
+                    out.extend(batch.tokens);
+                    if batch.finish.is_some() {
+                        break;
+                    }
+                }
+                out
+            };
+
+        let (mut serial_exec, mut serial_st) = build_unhinted_at(open(), index_format, 4096, 1);
+        let serial_a = run_solo(&mut serial_exec, &mut serial_st, &prompt_a);
+        let serial_b = run_solo(&mut serial_exec, &mut serial_st, &prompt_b);
+
+        let (mut pooled_exec, first) = build_unhinted_at(open(), index_format, 4096, 2);
+        let second = pooled_exec.new_session().expect("second pooled session");
+        let mut sessions = vec![first, second];
+        for (session, prompt) in sessions.iter_mut().zip([&prompt_a, &prompt_b]) {
+            pooled_exec.reset(session).expect("reset");
+            pooled_exec.prefill(session, prompt).expect("prefill");
+        }
+        let mut gens = vec![mk_gen(), mk_gen()];
+        let mut pooled = vec![Vec::new(), Vec::new()];
+        let mut active = vec![0usize, 1usize];
+        for _ in 0..decode_steps {
+            if active.is_empty() {
+                break;
+            }
+            let mut taken_sessions: Vec<Option<&mut GgufSession>> =
+                sessions.iter_mut().map(Some).collect();
+            let mut taken_gens: Vec<Option<&mut GenerationState>> =
+                gens.iter_mut().map(Some).collect();
+            let mut row_sessions: Vec<&mut GgufSession> = Vec::with_capacity(active.len());
+            let mut row_gens: Vec<&mut GenerationState> = Vec::with_capacity(active.len());
+            for &i in &active {
+                row_sessions.push(taken_sessions[i].take().expect("active session"));
+                row_gens.push(taken_gens[i].take().expect("active generation"));
+            }
+            drop(taken_sessions);
+            drop(taken_gens);
+            let rows = pooled_exec
+                .decode_window(&mut row_sessions, &mut row_gens)
+                .expect("batched window");
+            assert_eq!(
+                rows.len(),
+                active.len(),
+                "the window returns one result per row"
+            );
+            let mut finished = Vec::new();
+            for (row, &index) in rows.into_iter().zip(active.iter()) {
+                let batch = row.expect("window row decode");
+                pooled[index].extend(batch.tokens);
+                if batch.finish.is_some() {
+                    finished.push(index);
+                }
+            }
+            active.retain(|index| !finished.contains(index));
+        }
+        let pooled_a = std::mem::take(&mut pooled[0]);
+        let pooled_b = std::mem::take(&mut pooled[1]);
+        assert_eq!(
+            pooled_a, serial_a,
+            "batched window row A diverged from its solo run"
+        );
+        assert_eq!(
+            pooled_b, serial_b,
+            "batched window row B diverged from its solo run"
+        );
+        eprintln!(
+            "flash-next gguf exact window: rows A={:?} B={:?} match solo",
+            pooled_a, pooled_b
+        );
+    }
+
+    /// A ten-session window chunks at the exact eight-row bound and every row matches its
+    /// single-row serial run token for token over several rounds.
+    #[test]
+    #[ignore = "needs a GPU (about 3 GiB) and two CUDA adapter leases"]
+    fn batched_decode_window_chunks_ten_sessions_and_matches_solo() {
+        use crate::family::executor::ExecutorOps;
+
+        let small = write_small(7);
+        let index_format = QsaIndexFormat::from_env().expect("the index format");
+        let tok = Tokenizer::from_bytes(TOKENIZER_JSON.as_bytes()).expect("tokenizer");
+        let open = || {
+            GgufModel::open(&small.first)
+                .expect("the small model opens")
+                .expect("a GGUF model")
+        };
+        let count = 10usize;
+        let positions = 32768usize;
+        let prompts: Vec<Vec<u32>> = (0..count)
+            .map(|s| {
+                let len = 16 + (s % 7);
+                (0..len as u32)
+                    .map(|i| (i * (s as u32 + 3) + s as u32) % 7)
+                    .collect()
+            })
+            .collect();
+        let decode_steps = 4u32;
+        let max_tokens = 64u32;
+        let mk_gen = || {
+            GenerationState::with_sampler(IncrementalDecoder::new(&tok), Sampler::greedy())
+                .with_max_tokens(max_tokens)
+        };
+        let run_solo =
+            |exec: &mut GgufExecutor, st: &mut GgufSession, prompt: &[u32]| -> Vec<u32> {
+                exec.reset(st).expect("reset");
+                exec.prefill(st, prompt).expect("prefill");
+                let mut g = mk_gen();
+                let mut out = Vec::new();
+                for _ in 0..decode_steps {
+                    let batch = exec.decode(st, &mut g).expect("decode");
+                    out.extend(batch.tokens);
+                    if batch.finish.is_some() {
+                        break;
+                    }
+                }
+                out
+            };
+
+        let (mut serial_exec, mut serial_st) =
+            build_unhinted_at(open(), index_format, positions, 1);
+        let serial: Vec<Vec<u32>> = prompts
+            .iter()
+            .map(|prompt| run_solo(&mut serial_exec, &mut serial_st, prompt))
+            .collect();
+
+        let (mut pooled_exec, first) = build_unhinted_at(open(), index_format, positions, count);
+        let mut sessions = vec![first];
+        for _ in 1..count {
+            sessions.push(pooled_exec.new_session().expect("another pooled session"));
+        }
+        for (session, prompt) in sessions.iter_mut().zip(&prompts) {
+            pooled_exec.reset(session).expect("reset");
+            pooled_exec.prefill(session, prompt).expect("prefill");
+        }
+        let mut gens: Vec<GenerationState> = (0..count).map(|_| mk_gen()).collect();
+        let mut pooled: Vec<Vec<u32>> = vec![Vec::new(); count];
+        let mut active: Vec<usize> = (0..count).collect();
+        for _ in 0..decode_steps {
+            if active.is_empty() {
+                break;
+            }
+            let mut taken_sessions: Vec<Option<&mut GgufSession>> =
+                sessions.iter_mut().map(Some).collect();
+            let mut taken_gens: Vec<Option<&mut GenerationState>> =
+                gens.iter_mut().map(Some).collect();
+            let mut row_sessions: Vec<&mut GgufSession> = Vec::with_capacity(active.len());
+            let mut row_gens: Vec<&mut GenerationState> = Vec::with_capacity(active.len());
+            for &i in &active {
+                row_sessions.push(taken_sessions[i].take().expect("active session"));
+                row_gens.push(taken_gens[i].take().expect("active generation"));
+            }
+            drop(taken_sessions);
+            drop(taken_gens);
+            let rows = pooled_exec
+                .decode_window(&mut row_sessions, &mut row_gens)
+                .expect("batched window");
+            assert_eq!(
+                rows.len(),
+                active.len(),
+                "the window returns one result per row"
+            );
+            let mut finished = Vec::new();
+            for (row, &index) in rows.into_iter().zip(active.iter()) {
+                let batch = row.expect("window row decode");
+                pooled[index].extend(batch.tokens);
+                if batch.finish.is_some() {
+                    finished.push(index);
+                }
+            }
+            active.retain(|index| !finished.contains(index));
+        }
+        for (index, (got, want)) in pooled.iter().zip(&serial).enumerate() {
+            assert_eq!(
+                got, want,
+                "batched window row {index} diverged from its solo run"
+            );
+        }
+        eprintln!(
+            "flash-next gguf exact window: {} rows (chunked at 8) match solo",
+            count
         );
     }
 }

@@ -600,7 +600,27 @@ impl StepPlan {
         options: &StepOptions,
         max_k: usize,
     ) -> Result<Self, EngError> {
-        let plan = Self::new(geometry, 1, positions, options)?;
+        Self::gguf_decode_rows(geometry, 1, positions, options, max_k)
+    }
+
+    /// The aligned arena of a GGUF decode owner with `rows` decode rows (1..=8). The one-row
+    /// activation scratch slots and the one-row DeltaNet tile are still one row: a multi-row
+    /// projection uses the global activation pack or loops rows through that scratch in stream
+    /// order.
+    pub(super) fn gguf_decode_rows(
+        geometry: &FlashGeometry,
+        rows: usize,
+        positions: usize,
+        options: &StepOptions,
+        max_k: usize,
+    ) -> Result<Self, EngError> {
+        if !(1..=crate::family::step::EXACT_BATCH_ROWS).contains(&rows) {
+            return Err(refuse(format!(
+                "{rows} rows, a GGUF decode step takes 1 to {}",
+                crate::family::step::EXACT_BATCH_ROWS
+            )));
+        }
+        let plan = Self::new(geometry, rows, positions, options)?;
         if max_k == 0 {
             Ok(plan)
         } else {
@@ -615,10 +635,8 @@ impl StepPlan {
             .checked_mul(F32)
             .filter(|&n| n > 0)
             .ok_or_else(overflow)?;
-        if self.rows != 1 || self.index(Slot::GgufDeltaTile).is_some() {
-            return Err(refuse(
-                "GGUF DeltaNet tile needs one row and one slot".into(),
-            ));
+        if self.index(Slot::GgufDeltaTile).is_some() {
+            return Err(refuse("GGUF DeltaNet tile already planned".into()));
         }
         self.slots.push(PlannedSlot {
             slot: Slot::GgufDeltaTile,

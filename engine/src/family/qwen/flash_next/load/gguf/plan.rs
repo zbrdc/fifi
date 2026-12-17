@@ -182,14 +182,27 @@ impl GgufModel {
         positions: usize,
         sm_count: u32,
     ) -> Result<(FlashLoadPlan, u64), EngError> {
+        self.load_plan_with_decode_arena_rows(card, positions, sm_count, 1)
+    }
+
+    /// Stage a decode-only load plan after reserving the decode arena of a `rows`-row step.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn load_plan_with_decode_arena_rows(
+        &self,
+        card: Card,
+        positions: usize,
+        sm_count: u32,
+        rows: usize,
+    ) -> Result<(FlashLoadPlan, u64), EngError> {
         let shape = self.config.model_shape()?;
         let max_k = self.map.max_quantized_input_width()?;
-        let bytes = super::super::super::cuda::gguf_decode_arena_bytes(
+        let bytes = super::super::super::cuda::gguf_decode_arena_bytes_rows(
             &shape,
             self.config.kinds(),
             positions,
             sm_count,
             max_k,
+            rows,
         )?;
         let free_vram = card
             .free_vram

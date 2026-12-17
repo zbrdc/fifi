@@ -487,6 +487,27 @@ pub(crate) trait FlashStateDevice: TokenDevice {
     fn state_is_poisoned(&self) -> bool;
     /// Drains queued work before an inactive part's buffers are released.
     fn sync_stream(&self) -> Result<()>;
+    /// Whether this device executes an exact shared decode window over several state parts.
+    fn batched(&self) -> bool {
+        false
+    }
+    /// Steps `m` inactive state parts together, one token and position per row, and draws each
+    /// row's next token from its sampler.
+    #[allow(clippy::too_many_arguments)]
+    fn step_parts<F: TokenFeeds>(
+        &mut self,
+        _parts: &mut [&mut Self::StatePart],
+        _feeds: &mut [&mut F],
+        _tokens: &[u32],
+        _positions: &[usize],
+        _samplers: &[&crate::family::sampler::Sampler],
+        _sampler_vocab: usize,
+    ) -> Result<Vec<u32>> {
+        Err(EngError::Backend {
+            operation: "flash_next_cuda",
+            message: "this Flash-Next device has no batched step".to_string(),
+        })
+    }
 }
 
 /// One sequence's mutable Flash-Next state hosted by a pooled executor: its persistent state
@@ -835,9 +856,11 @@ forward_owner!([D: TokenDevice + StateIo, F: TokenFeeds] TokenDriver<D, F>, devi
 /// [`PooledStepHost`](crate::family::step::pooled_host::PooledStepHost).
 ///
 /// The step keeps the loaded weights, scratch and one stream; sequence parts swap only the
-/// persistent state arena, per-session PLE feed, slot tags and the stepper cursor. Stage 1 walks
-/// rows sequentially through the shared pool window; the one-row Flash MoE block is not yet
-/// widened to an exact eight-row window.
+/// persistent state arena, per-session PLE feed, slot tags and the stepper cursor. With a
+/// multi-row step plan, `PooledSessions` steps an exact window of up to eight rows through
+/// `step_parts_drawn`: the plan's slots are row-indexed, stateless projections, hyper reads,
+/// the router and the head run over the rows, and stateful mixer work stays per row with that
+/// row's state part swapped in. A one-row step keeps the original single-row path.
 #[cfg(feature = "native-cuda")]
 pub(crate) struct FlashDeviceStep<D, F>
 where
@@ -1099,6 +1122,46 @@ where
 
     fn snapshot_bytes(&self, fed: usize) -> Result<usize> {
         self.shape.bytes(fed)
+    }
+
+    fn batched(&self) -> bool {
+        self.driver.device.batched()
+    }
+
+    fn step_parts_drawn(
+        &mut self,
+        parts: &mut [&mut Self::Part],
+        tokens: &[u32],
+        samplers: &[&crate::family::sampler::Sampler],
+        sampler_vocab: usize,
+    ) -> Result<Vec<u32>> {
+        let m = parts.len();
+        if m < 2 || m != tokens.len() || m != samplers.len() {
+            return Err(EngError::BadRequest(
+                "a Flash-Next batched window needs 2 or more matching parts, tokens and samplers"
+                    .into(),
+            ));
+        }
+        let positions: Vec<usize> = parts.iter().map(|part| part.fed).collect();
+        let mut states = Vec::with_capacity(m);
+        let mut feeds = Vec::with_capacity(m);
+        for part in parts.iter_mut() {
+            let (state, feed) = (&mut part.state, &mut part.feeds);
+            states.push(state);
+            feeds.push(feed);
+        }
+        let drawn = self.driver.device.step_parts(
+            &mut states,
+            &mut feeds,
+            tokens,
+            &positions,
+            samplers,
+            sampler_vocab,
+        )?;
+        for part in parts.iter_mut() {
+            part.fed += 1;
+        }
+        Ok(drawn)
     }
 }
 

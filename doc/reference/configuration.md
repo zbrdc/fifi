@@ -183,7 +183,7 @@ Options for `qwen3_8_flash_next` (experimental).
 | `expert_stats` | unset | Optional path to a popularity-profile JSON file for pre-warming hot experts. |
 | `context` | auto-planned (`>= 4,096`) | KV positions on CUDA, a multiple of `4` from `4` to `262,144`. |
 | `kv_format` | `f16` | KV storage on card (`f16` only; `int8` is refused). |
-| `max_seqs` | `1` | CUDA GGUF only: positive concurrent decode sessions hosted by the pooled executor. Each session owns an independent Flash-Next state arena and PLE feed over the shared weights; this stage steps rows sequentially (the one-row Flash MoE block is not yet widened to an eight-row exact window). Values above `1` are refused on the MLX path. |
+| `max_seqs` | `1` | CUDA GGUF only: positive concurrent decode sessions hosted by the pooled executor. Each session owns an independent Flash-Next state arena and PLE feed over the shared weights. Decode windows run in exact chunks of at most eight rows: stateless projections, hyper reads, the router and the head run over the rows, while stateful mixer kernels and routed experts stay per row over each session's own state. Values above `1` are refused on the MLX path. |
 
 ## `nemotron`
 

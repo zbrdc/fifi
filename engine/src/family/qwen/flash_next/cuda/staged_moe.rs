@@ -1,9 +1,11 @@
-//! Staged single-row GGUF MoE bridge for `FlashStep`.
+//! Staged GGUF MoE bridge for `FlashStep`.
 //!
 //! A short-lived binding borrows the step to reuse its checked GGUF projections and arena;
-//! the persistent bank can be stored separately without a self-reference. This is not connected
-//! to startup or admission. Trunk weights and expert banks come from one opened GGUF model; the
-//! caller must still admit the banks, pinned records and scratch before construction.
+//! the persistent bank can be stored separately without a self-reference. One-row decode steps
+//! keep the original single-row block; an exact batched window runs the router and shared expert
+//! over its rows and the routed experts one row at a time on the shared banks. Trunk weights and
+//! expert banks come from one opened GGUF model; the caller must still admit the banks, pinned
+//! records and scratch before construction.
 #![cfg_attr(
     not(test),
     allow(dead_code, reason = "staged for GGUF decode integration")
@@ -14,7 +16,7 @@ use std::ops::Range;
 use super::{
     phases::Phases,
     step::{FlashStatePart, FlashStep, MoeBlock, refuse},
-    step_plan::Slot,
+    step_plan::{Site, Slot},
 };
 use crate::{
     EngError,
@@ -66,14 +68,26 @@ impl<'a> GgufStep<'a> {
         positions: usize,
         index_format: crate::family::step::layout::QsaIndexFormat,
     ) -> Result<Self, EngError> {
+        Self::new_with_rows_index(ctx, stream, trunk, positions, 1, index_format)
+    }
+
+    pub(super) fn new_with_rows_index(
+        ctx: &'a CudaContext,
+        stream: &'a DeviceStream,
+        trunk: &'a GgufTrunk<'a>,
+        positions: usize,
+        rows: usize,
+        index_format: crate::family::step::layout::QsaIndexFormat,
+    ) -> Result<Self, EngError> {
         let model = trunk.model();
-        let step = FlashStep::new_gguf_decode_with_index(
+        let step = FlashStep::new_gguf_decode_rows_with_index(
             ctx,
             stream,
             trunk.weights(),
             model.config().model_shape()?,
             model.config().kinds(),
             positions,
+            rows,
             model.map().max_quantized_input_width()?,
             trunk.layers().clone(),
             index_format,
@@ -96,6 +110,94 @@ impl<'a> GgufStep<'a> {
             return Ok(()); // PLE may be at layer zero.
         }
         self.step.run_layers(range, pos, 1, &mut owner.bind(self)?)
+    }
+
+    /// The exact batched layer walk: projections and the router run over `m` rows; every stateful
+    /// mixer kernel and routed expert runs one row at a time with that row's state part swapped
+    /// in, and the routed experts share the owner's banks.
+    pub(super) fn run_parts_layers(
+        &mut self,
+        owner: &mut GgufMoeOwner<'a>,
+        range: Range<usize>,
+        positions: &[usize],
+        parts: &mut [&mut FlashStatePart],
+    ) -> Result<(), EngError> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        if range.start >= range.end
+            || range.start < self.step.layers.start
+            || range.end > self.step.layers.end
+        {
+            return Err(refuse(format!(
+                "layers {}..{} are not inside the step's window {}..{}",
+                range.start, range.end, self.step.layers.start, self.step.layers.end
+            )));
+        }
+        let m = positions.len();
+        if m == 0 || m != parts.len() || m > self.step.rows {
+            return Err(refuse(
+                "a batched layer walk needs one position and part per planned row".into(),
+            ));
+        }
+        for layer in range {
+            self.step.mark(Phases::HyperAttnRead.index());
+            self.step
+                .hyper_read(Site::Attn, &layer_name(layer, "attn_hyper_connection"), m)?;
+            self.step.mixer_rows(layer, positions, parts)?;
+            self.step.mark(Phases::HyperAttnApply.index());
+            self.step.hyper_apply(Site::Attn, m)?;
+            self.step.mark(Phases::HyperMlpRead.index());
+            self.step
+                .hyper_read(Site::Mlp, &layer_name(layer, "mlp_hyper_connection"), m)?;
+            self.step.mark(Phases::Moe.index());
+            self.moe_router_rows(layer, m)?;
+            self.step.mark(Phases::MoeShared.index());
+            self.step.gguf_shared_expert_rows(layer, m)?;
+            self.step.mark(Phases::MoeExperts.index());
+            for row in 0..m {
+                owner.run_row(self, layer, row)?;
+            }
+            self.step.mark(Phases::HyperMlpApply.index());
+            self.step.hyper_apply(Site::Mlp, m)?;
+        }
+        Ok(())
+    }
+
+    /// The batch router over `m` rows into the `RouterLogits`, `TopkId`, `TopkWeight` and
+    /// `SharedGate` slots, with the shared step's status word.
+    pub(super) fn moe_router_rows(&self, layer: usize, m: usize) -> Result<(), EngError> {
+        let step = &self.step;
+        let dims = step.moe_dims(m);
+        let launch = Launch {
+            ctx: &step.ctx,
+            stream: &step.stream,
+        };
+        let router = step.float(&layer_name(layer, "mlp.gate.weight"))?;
+        let shared = step.float(&layer_name(layer, "mlp.shared_expert_gate.weight"))?;
+        launch.ctx.router(
+            launch.stream,
+            RouterCall {
+                shape: RouterShape {
+                    m,
+                    hidden: dims.hidden,
+                    n_expert: dims.n_expert,
+                    top_k: dims.top_k,
+                },
+                x: step.slot(Slot::Mixed(Site::Mlp))?,
+                weights: RouterWeights {
+                    w: router,
+                    w_shared: Some(shared),
+                },
+                logits: step.slot(Slot::RouterLogits)?,
+                out: RouterOut {
+                    ids: step.slot(Slot::TopkId)?,
+                    weights: step.slot(Slot::TopkWeight)?,
+                    shared_gate: Some(step.slot(Slot::SharedGate)?),
+                    status: step.status_word()?,
+                },
+            },
+        )
     }
 
     /// The inner step mutably: the serving device (`cuda/staged_device.rs`) installs a saved state
@@ -194,9 +296,12 @@ impl<'a> GgufMoeOwner<'a> {
             inter: shape.moe.inter(),
             shared_inter: shape.moe.shared_inter(),
         };
-        if step.rows != 1 || step.shared_prefill() || step.moe_dims(1) != dims {
+        if !(1..=crate::family::step::EXACT_BATCH_ROWS).contains(&step.rows)
+            || step.shared_prefill()
+            || step.moe_dims(1) != dims
+        {
             return Err(refuse(
-                "GGUF MoE requires a matching single-row decode step".into(),
+                "GGUF MoE requires a matching decode step of 1 to 8 rows".into(),
             ));
         }
         // Refuse missing/incompatible trunk weights before constructing the persistent banks.
@@ -251,12 +356,43 @@ impl<'a> GgufMoeOwner<'a> {
             || !std::ptr::eq(self.weights, &*step.weights)
             || self.layers != step.layers
             || self.dims != step.moe_dims(1)
-            || step.rows != 1
+            || !(1..=crate::family::step::EXACT_BATCH_ROWS).contains(&step.rows)
             || step.shared_prefill()
         {
             return Err(refuse("GGUF MoE owner cannot bind this step".into()));
         }
         Ok(GgufMoe { step, owner: self })
+    }
+
+    /// Runs the routed part of `layer` for row `row` of a batched step. The router and shared
+    /// expert outputs of every row are already queued; this consumes this row's picks and writes
+    /// its `BlockOut(Mlp)` row.
+    pub(super) fn run_row(
+        &mut self,
+        bound: &GgufStep<'a>,
+        layer: usize,
+        row: usize,
+    ) -> Result<(), EngError> {
+        let step = &bound.step;
+        if self.poisoned
+            || !std::ptr::eq(self.ctx, &*step.ctx)
+            || !std::ptr::eq(self.stream, &*step.stream)
+            || !std::ptr::eq(self.weights, &*step.weights)
+            || self.layers != step.layers
+            || self.dims != step.moe_dims(1)
+            || !(1..=crate::family::step::EXACT_BATCH_ROWS).contains(&step.rows)
+            || step.shared_prefill()
+            || row >= step.rows
+        {
+            return Err(refuse("GGUF MoE owner cannot run this row".into()));
+        }
+        let bufs = step.moe_bufs_at(row)?;
+        let dims = self.dims;
+        let result = self.routed.run(layer, &bufs, &dims);
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result.map(|_| ())
     }
 }
 

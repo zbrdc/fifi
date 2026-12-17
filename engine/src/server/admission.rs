@@ -1163,6 +1163,17 @@ fn plan_flash_next_demand(
         let min_slots = model.config().top_k() + 1;
         let host_avail = budget.host_available_bytes.unwrap_or(u64::MAX / 2);
         let host = HostMemory::with_floor(host_avail, host_avail, 0);
+        let decode_rows = if engine
+            .flash_next
+            .as_ref()
+            .and_then(|options| options.max_seqs)
+            .unwrap_or(1)
+            > 1
+        {
+            crate::family::step::EXACT_BATCH_ROWS
+        } else {
+            1
+        };
 
         let resolve_for = |free_vram: u64| -> Result<
             (flash_next::moe::load_plan::FlashLoadPlan, u64),
@@ -1175,7 +1186,12 @@ fn plan_flash_next_demand(
             };
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             {
-                let (plan, arena) = model.load_plan_with_decode_arena(card, ctx_u32 as usize, 0)?;
+                let (plan, arena) = model.load_plan_with_decode_arena_rows(
+                    card,
+                    ctx_u32 as usize,
+                    0,
+                    decode_rows,
+                )?;
                 Ok((plan.with_index_format(index_format), arena))
             }
             #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
