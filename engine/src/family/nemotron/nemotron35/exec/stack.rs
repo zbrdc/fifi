@@ -678,7 +678,7 @@ impl<S: WeightSource> NemotronStack<S> {
     ) -> Result<(), EngError> {
         let n = parts.len();
         if n == 0
-            || n > crate::family::step::rows::EXACT_BATCH_ROWS
+            || n > crate::family::step::EXACT_BATCH_ROWS
             || tokens.len() != n
             || need_logits.len() != n
         {

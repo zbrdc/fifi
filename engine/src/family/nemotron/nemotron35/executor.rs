@@ -360,9 +360,7 @@ impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
             }
         }
         while !active.is_empty() {
-            let take = active
-                .len()
-                .min(crate::family::step::rows::EXACT_BATCH_ROWS);
+            let take = active.len().min(crate::family::step::EXACT_BATCH_ROWS);
             let chunk: Vec<(usize, PendingDecode)> = active.drain(..take).collect();
             let mut forward_errors: Vec<Option<EngError>> =
                 (0..chunk.len()).map(|_| None).collect();
