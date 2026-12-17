@@ -1086,15 +1086,35 @@ fn load_choosing_inner(
         let held_after_part = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
         let cow_pool_cells =
             cell_figures(split, wide, rows)?.held_pool(pool, held_after_part, reserved);
-        // A named count never pre-allocates beyond `sessions * cells` (the maximum logical cells
-        // all admitted sessions can hold at full context), preventing eager multi-GiB
-        // over-allocation on high-VRAM cards and unified-memory hosts like Jetson Xavier. The
-        // global automatic target has no named ceiling: its slab is what the card carries beside
-        // the weights, and the post-load sequence plan funds the sessions that share it.
-        let capped_pool_cells = match named_sessions {
-            Some(sessions) => cow_pool_cells.min(sessions.saturating_mul(cells).max(cells)),
-            None => cow_pool_cells,
+        // Never pre-allocate the slab beyond the full-context cells of the sessions the card
+        // funds beside the weights (a named count, or the shared sequence planner's automatic
+        // memory-funded count), preventing eager multi-GiB over-allocation on high-VRAM cards and
+        // unified-memory hosts like Jetson Xavier while leaving free memory for each session's
+        // private sliding rings.
+        let funded_sessions = match named_sessions {
+            Some(sessions) => sessions,
+            None => {
+                let cost =
+                    crate::family::mem::hybrid_kv::spec_hybrid_seq_cost(&NEMOTRON_BOLT_E4B, rows)
+                        .ok_or_else(|| {
+                        EngError::MemoryPlan("the Bolt sequence cost overflows".into())
+                    })?;
+                crate::family::seq_plan::plan_seqs(
+                    crate::family::seq_plan::SeqInputs {
+                        free: held_after_part,
+                        headroom: crate::family::mem::DEVICE.bolt_headroom,
+                        cost,
+                        context: cells as u64,
+                        row_cap: crate::family::seq_plan::GLOBAL_SESSION_TARGET,
+                        ceiling: crate::family::seq_plan::GLOBAL_SESSION_TARGET,
+                    },
+                    None,
+                )?
+                .seqs
+            }
         };
+        let max_useful_cells = funded_sessions.saturating_mul(cells).max(cells);
+        let capped_pool_cells = cow_pool_cells.min(max_useful_cells);
         let total_blocks = (capped_pool_cells / KV8_BT_BLOCK_TOKENS).max(2);
         let usable_blocks = total_blocks - 1;
         let ns = gpu_cow_scoped_namespace(
