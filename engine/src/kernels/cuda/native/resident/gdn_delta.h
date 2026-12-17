@@ -49,8 +49,8 @@ typedef struct inference_cuda_gdn_delta_args {
 int inference_cuda_gdn_delta_launch(const inference_cuda_gdn_delta_args *args, void *stream,
                                     int *out_stage);
 
-/* In-house IEEE expf variant of gated_delta (same AddEps L2 norm and 128-thread head layout as
- * ops.cu, replacing fast-math __expf with IEEE expf to match prefill gdn_scan_seq). */
+/* In-house IEEE expf variant of gated_delta (same AddEps L2 norm as ops.cu, executed with a
+ * shared 4-way row-partitioned D=128 kernel matching gdn_delta_multi bit for bit). */
 int inference_cuda_gdn_delta_ieee_launch(const inference_cuda_gdn_delta_args *args, void *stream,
                                          int *out_stage);
 

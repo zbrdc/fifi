@@ -380,6 +380,7 @@ const CUDA_HEADERS: &[&str] = &[
     "src/kernels/cuda/native/resident/gdn_conv.h",
     "src/kernels/cuda/native/resident/multi_row.h",
     "src/kernels/cuda/native/resident/gdn_delta.h",
+    "src/kernels/cuda/native/resident/gdn_delta_ieee.cuh",
     "src/kernels/cuda/native/resident/gdn_delta_partition.cuh",
     "src/kernels/cuda/native/resident/gdn_mutants.h",
     "src/kernels/cuda/native/resident/gguf_decode.cuh",

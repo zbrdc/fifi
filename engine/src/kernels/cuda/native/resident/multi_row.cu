@@ -16,6 +16,7 @@
 
 #include "abi.h"
 #include "device.h"
+#include "resident/gdn_delta_ieee.cuh"
 #include "resident/multi_row.h"
 
 namespace {
@@ -47,7 +48,6 @@ __device__ __forceinline__ float silu_f(float x) {
 }
 __device__ __forceinline__ float sigmoid_f(float x) { return 1.f / (1.f + __expf(-x)); }
 __device__ __forceinline__ float softplus_f(float x) { return x > 20.f ? x : log1pf(__expf(x)); }
-__device__ __forceinline__ float softplus_ieee_f(float x) { return x > 20.f ? x : log1pf(expf(x)); }
 
 __device__ float warp_sum_f(float v) {
 #pragma unroll
@@ -143,53 +143,18 @@ __global__ void __launch_bounds__(kStateDim) gated_delta_multi_k(DeltaMulti a) {
     for (int i = 0; i < D; ++i) st[i * D + j] = s[i];
 }
 
-// IEEE counterpart of gated_delta_ieee_m1_k in gdn_delta.cu for n rows: hoists decay, beta and
-// silu(z) before loading s[D] so IEEE expf/log1pf temporaries never spill the state register file,
-// and matches single-row gdn_delta_ieee_launch bit for bit.
-__global__ void __launch_bounds__(kStateDim) gated_delta_multi_ieee_k(DeltaMulti a) {
-    constexpr int D = kStateDim;
-    __shared__ float qs[D], ks[D];
-    __shared__ float sh_decay, sh_beta;
-    const int h = blockIdx.x, r = blockIdx.y, j = threadIdx.x, kh = h % a.n_k_heads;
+// IEEE counterpart of gated_delta_ieee_m1_k in gdn_delta.cu for n rows: delegates to shared
+// gdn_delta_ieee::step_d128 so single-row and multi-row launches match bit for bit.
+__global__ void __launch_bounds__(kStateDim * gdn_delta_ieee::kPart)
+gated_delta_multi_ieee_k(DeltaMulti a) {
+    static_assert(kStateDim == gdn_delta_ieee::kDim, "GDN state dim mismatch");
+    const int h = blockIdx.x, r = blockIdx.y;
     const float *c = a.conv + (size_t)r * a.conv_ld;
     const float *p = a.proj + (size_t)r * a.ld;
-    const float qv = c[kh * D + j];
-    const float kv = c[(a.n_k_heads + kh) * D + j];
-    const float vv = c[2 * a.n_k_heads * D + h * D + j];
-    const float qn = rsqrtf(block_sum_f(qv * qv) + a.eps) * rsqrtf((float)D);
-    const float kn = rsqrtf(block_sum_f(kv * kv) + a.eps);
-    qs[j] = qv * qn;
-    ks[j] = kv * kn;
-    if (j == 0) {
-        sh_decay = expf(softplus_ieee_f(p[a.alpha_off + h] + a.dt_bias[h]) * a.a[h]);
-        sh_beta = 1.f / (1.f + expf(-p[a.beta_off + h]));
-    }
-    const float z = p[a.z_off + h * D + j];
-    const float silu_z = z / (1.f + expf(-z));
-    __syncthreads();
-    const float decay = sh_decay;
-    const float beta = sh_beta;
-    float *st = a.states[r] + (size_t)h * D * D;
-    float s[D];
-#pragma unroll
-    for (int i = 0; i < D; ++i) s[i] = st[i * D + j];
-    float sk = 0.f;
-#pragma unroll
-    for (int i = 0; i < D; ++i) {
-        s[i] *= decay;
-        sk += s[i] * ks[i];
-    }
-    const float d = (vv - sk) * beta;
-    float o = 0.f;
-#pragma unroll
-    for (int i = 0; i < D; ++i) {
-        s[i] += ks[i] * d;
-        o += s[i] * qs[i];
-    }
-#pragma unroll
-    for (int i = 0; i < D; ++i) st[i * D + j] = s[i];
-    const float rstd = rsqrtf(block_sum_f(o * o) / (float)D + a.eps);
-    a.out[(size_t)r * a.n_v_heads * D + h * D + j] = o * rstd * a.norm_w[j] * silu_z;
+    float *st = a.states[r] + (size_t)h * kStateDim * kStateDim;
+    float *out_row = a.out + (size_t)r * a.n_v_heads * kStateDim;
+    gdn_delta_ieee::step_d128(c, p, a.z_off, a.beta_off, a.alpha_off, a.a, a.dt_bias, a.norm_w, st,
+                              out_row, a.n_k_heads, a.n_v_heads, a.eps);
 }
 
 struct PrepMulti {
@@ -304,7 +269,9 @@ int delta_multi_launch_impl(const inference_cuda_gdn_delta_multi_args *a, void *
                         (const float *)a->norm_w, (float *const *)a->states, (float *)a->out,
                         a->n_k_heads, a->n_v_heads, a->eps};
         if constexpr (ExactExp) {
-            gated_delta_multi_ieee_k<<<dim3(a->n_v_heads, a->n), kStateDim, 0, (cudaStream_t)stream>>>(k);
+            const dim3 block(kStateDim, gdn_delta_ieee::kPart);
+            gated_delta_multi_ieee_k<<<dim3(a->n_v_heads, a->n), block, 0,
+                                       (cudaStream_t)stream>>>(k);
         } else {
             gated_delta_multi_k<<<dim3(a->n_v_heads, a->n), kStateDim, 0, (cudaStream_t)stream>>>(k);
         }

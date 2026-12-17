@@ -26,7 +26,7 @@ use crate::kernels::cuda::resident::gdn_delta::{DeltaCall, DeltaShape, DeltaWeig
 use crate::kernels::cuda::resident::kv8_append::{Kv8CodeScale, Kv8Data, Kv8Shape};
 use crate::kernels::cuda::resident::step_params::StepParams;
 use crate::kernels::cuda::testkit::{self, Rng};
-use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream};
+use crate::kernels::cuda::{CapturePlan, CudaContext, DeviceBuffer, DeviceStream};
 
 struct Rig {
     ctx: CudaContext,
@@ -153,41 +153,56 @@ const DELTA_CONV_LD: usize = (2 * NK + NV) * 128;
 const DELTA_LD: usize = 4096 + 64 + 32;
 const STATE_FLOATS: usize = NV * 128 * 128;
 
+fn delta_conv_ld(nk: usize, nv: usize) -> usize {
+    (2 * nk + nv) * 128
+}
+
+fn delta_ld(nv: usize) -> usize {
+    nv * 128 + 2 * nv
+}
+
 fn delta_shape(m: usize) -> DeltaShape {
+    delta_shape_geom(NK, NV, m)
+}
+
+fn delta_shape_geom(nk: usize, nv: usize, m: usize) -> DeltaShape {
     DeltaShape {
         m,
-        n_k_heads: NK,
-        n_v_heads: NV,
-        conv_ld: DELTA_CONV_LD,
-        ld: DELTA_LD,
+        n_k_heads: nk,
+        n_v_heads: nv,
+        conv_ld: delta_conv_ld(nk, nv),
+        ld: delta_ld(nv),
         z_off: 0,
-        beta_off: 4096,
-        alpha_off: 4128,
+        beta_off: nv * 128,
+        alpha_off: nv * 128 + nv,
     }
 }
 
-fn delta_case(rig: &Rig, n: usize, seed: u64) {
+fn delta_case_geom(rig: &Rig, nk: usize, nv: usize, n: usize, seed: u64, verify_capture: bool) {
     let mut rng = Rng::new(seed);
-    let conv = normal(&mut rng, n * DELTA_CONV_LD, 1.0);
-    let proj = normal(&mut rng, n * DELTA_LD, 1.0);
-    let a: Vec<f32> = (0..NV).map(|_| -(rng.unit() as f32) - 0.1).collect();
-    let dt_bias = normal(&mut rng, NV, 0.5);
+    let conv_ld = delta_conv_ld(nk, nv);
+    let ld = delta_ld(nv);
+    let state_floats = nv * 128 * 128;
+    let conv = normal(&mut rng, n * conv_ld, 1.0);
+    let proj = normal(&mut rng, n * ld, 1.0);
+    let a: Vec<f32> = (0..nv).map(|_| -(rng.unit() as f32) - 0.1).collect();
+    let dt_bias = normal(&mut rng, nv, 0.5);
     let norm_w = normal(&mut rng, 128, 0.3)
         .iter()
         .map(|v| v + 1.0)
         .collect::<Vec<_>>();
     let states: Vec<Vec<f32>> = (0..n)
-        .map(|_| normal(&mut rng, STATE_FLOATS, 0.2))
+        .map(|_| normal(&mut rng, state_floats, 0.2))
         .collect();
     let (conv_b, proj_b) = (rig.up(&conv), rig.up(&proj));
     let (a_b, dt_b, nw_b) = (rig.up(&a), rig.up(&dt_bias), rig.up(&norm_w));
     let weights = || DeltaWeights {
-        a: a_b.range(0, NV * 4).unwrap(),
-        dt_bias: dt_b.range(0, NV * 4).unwrap(),
+        a: a_b.range(0, nv * 4).unwrap(),
+        dt_bias: dt_b.range(0, nv * 4).unwrap(),
         norm_w: nw_b.range(0, 128 * 4).unwrap(),
     };
-    let state_bytes = STATE_FLOATS * 4;
-    let out_row = NV * 128 * 4;
+    let state_bytes = state_floats * 4;
+    let out_row = nv * 128 * 4;
 
     let many_states: Vec<DeviceBuffer> = states.iter().map(|s| rig.up(s)).collect();
     let ranges: Vec<_> = many_states
@@ -196,26 +211,54 @@ fn delta_case(rig: &Rig, n: usize, seed: u64) {
         .collect();
     let table = rig.ctx.state_rows(&ranges).expect("table");
     let many_out = rig.filled(SENTINEL, n * out_row);
-    let shape = delta_shape(n);
-    rig.ctx
-        .gdn_delta_multi(
+    let shape = delta_shape_geom(nk, nv, n);
+    let run_multi = |tbl: &super::StateRows<'_>, out_buf: &DeviceBuffer| {
+        rig.ctx.gdn_delta_multi(
             &rig.stream,
             DeltaMultiCall {
                 shape,
                 eps: GDN_EPS,
-                conv: conv_b
-                    .range(0, ((n - 1) * DELTA_CONV_LD + DELTA_CONV_LD) * 4)
-                    .unwrap(),
-                proj: proj_b
-                    .range(0, ((n - 1) * DELTA_LD + DELTA_LD) * 4)
-                    .unwrap(),
+                conv: conv_b.range(0, n * conv_ld * 4).unwrap(),
+                proj: proj_b.range(0, n * ld * 4).unwrap(),
                 weights: weights(),
-                states: &table,
-                out: many_out.range(0, n * out_row).unwrap(),
+                states: tbl,
+                out: out_buf.range(0, n * out_row).unwrap(),
             },
         )
-        .expect("many rows");
+    };
+    run_multi(&table, &many_out).expect("many rows");
     let many = rig.read(&many_out, n * out_row);
+
+    if verify_capture {
+        let cap_states: Vec<DeviceBuffer> = states.iter().map(|s| rig.up(s)).collect();
+        let cap_ranges: Vec<_> = cap_states
+            .iter()
+            .map(|b| b.range(0, state_bytes).unwrap())
+            .collect();
+        let cap_table = rig.ctx.state_rows(&cap_ranges).expect("cap table");
+        let cap_out = rig.filled(SENTINEL, n * out_row);
+        let (graph, ()) = rig
+            .ctx
+            .capture(
+                &rig.stream,
+                CapturePlan {
+                    pins: &[],
+                    holds: Vec::new(),
+                },
+                || run_multi(&cap_table, &cap_out),
+            )
+            .expect("capture gdn_delta_multi");
+        assert_eq!(graph.nodes(), 1, "one multi-row delta kernel node");
+        graph.launch(&rig.stream).expect("replay gdn_delta_multi");
+        assert_eq!(rig.read(&cap_out, n * out_row), many, "capture multi out");
+        for r in 0..n {
+            assert_eq!(
+                rig.read(&cap_states[r], state_bytes),
+                rig.read(&many_states[r], state_bytes),
+                "capture multi state row {r}"
+            );
+        }
+    }
 
     for r in 0..n {
         let state = rig.up(&states[r]);
@@ -224,12 +267,10 @@ fn delta_case(rig: &Rig, n: usize, seed: u64) {
             .gdn_delta(
                 &rig.stream,
                 DeltaCall {
-                    shape: delta_shape(1),
+                    shape: delta_shape_geom(nk, nv, 1),
                     eps: GDN_EPS,
-                    conv: conv_b
-                        .range(r * DELTA_CONV_LD * 4, DELTA_CONV_LD * 4)
-                        .unwrap(),
-                    proj: proj_b.range(r * DELTA_LD * 4, DELTA_LD * 4).unwrap(),
+                    conv: conv_b.range(r * conv_ld * 4, conv_ld * 4).unwrap(),
+                    proj: proj_b.range(r * ld * 4, ld * 4).unwrap(),
                     weights: weights(),
                     state: state.range(0, state_bytes).unwrap(),
                     out: out.range(0, out_row).unwrap(),
@@ -239,12 +280,12 @@ fn delta_case(rig: &Rig, n: usize, seed: u64) {
         assert_eq!(
             rig.read(&out, out_row),
             many[r * out_row..(r + 1) * out_row],
-            "delta out, n={n} row {r}"
+            "delta out, nk={nk} nv={nv} n={n} row {r}"
         );
         assert_eq!(
             rig.read(&state, state_bytes),
             rig.read(&many_states[r], state_bytes),
-            "delta state, n={n} row {r}"
+            "delta state, nk={nk} nv={nv} n={n} row {r}"
         );
     }
 }
@@ -256,7 +297,18 @@ fn delta_rows_in_one_launch_are_the_bytes_of_single_row_launches() {
     }
     let rig = Rig::new();
     for n in [1usize, 2, 5, 8, 9, 16] {
-        delta_case(&rig, n, 0x6d52_0200 + n as u64);
+        delta_case_geom(&rig, NK, NV, n, 0x6d52_0200 + n as u64, false);
+    }
+}
+
+#[test]
+fn delta_flash_next_48v_multi_rows_and_capture_match_single_row() {
+    if !testkit::device_present("delta_flash_next_48v_multi_rows_and_capture_match_single_row") {
+        return;
+    }
+    let rig = Rig::new();
+    for n in [1usize, 4, 8, 16] {
+        delta_case_geom(&rig, 16, 48, n, 0x6d52_4800 + n as u64, n == 4);
     }
 }
 
