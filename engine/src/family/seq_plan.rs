@@ -11,6 +11,11 @@
 
 use crate::EngError;
 
+/// The global automatic session target: no family hardcodes an operational session ceiling.
+/// Every pool/context planner funds the live count from the actual memory/card plan, and the
+/// shared decode-window driver chunks any count above the exact eight-row kernel bound.
+pub(crate) const GLOBAL_SESSION_TARGET: usize = usize::MAX;
+
 /// What one more sequence costs beyond the shared weights and scratch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SeqCost {

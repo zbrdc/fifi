@@ -31,14 +31,15 @@ pub(crate) const FAMILY: &str = "raon1";
 #[cfg(any(test, feature = "native-cuda"))]
 pub(crate) const RAON_POOLED_SESSIONS_VAR: &str = "FIFI_RAON_POOLED_SESSIONS";
 
-/// Optional session ceiling when pooled serving is active (default 4, range 1..=16).
+/// Optional session ceiling when pooled serving is active (default: the global memory-funded
+/// target; an explicit value is capped only by the device/context plan).
 #[cfg(any(test, feature = "native-cuda"))]
 pub(crate) const RAON_MAX_SEQS_VAR: &str = "FIFI_RAON_MAX_SEQS";
 
 #[cfg(any(test, feature = "native-cuda"))]
-const DEFAULT_POOLED_MAX_SEQS: usize = 4;
+const DEFAULT_POOLED_MAX_SEQS: usize = crate::family::seq_plan::GLOBAL_SESSION_TARGET;
 #[cfg(any(test, feature = "native-cuda"))]
-const MAX_POOLED_SEQS: usize = 16;
+const MAX_POOLED_SEQS: usize = crate::family::seq_plan::GLOBAL_SESSION_TARGET;
 
 #[cfg(feature = "native-cuda")]
 fn raon_pool_preference_from_env() -> Result<crate::family::session_park::PoolPreference, EngError>

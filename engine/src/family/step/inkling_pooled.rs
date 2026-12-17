@@ -11,17 +11,20 @@ use crate::family::plan_decision::{
     PlanAlternative, PlanDecision, PlanFixity, PlanNumerics, PlanScope, PlanSource,
 };
 
-/// Default pooled session cap for Inkling-2 CUDA when `FIFI_STEP_POOLED_SESSIONS=1` is opted in.
+/// Default pooled session target for Inkling-2 CUDA: the global memory-funded target.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-pub(crate) const DEFAULT_INKLING_POOLED_MAX_SEQS: usize = 4;
+pub(crate) const DEFAULT_INKLING_POOLED_MAX_SEQS: usize =
+    crate::family::seq_plan::GLOBAL_SESSION_TARGET;
 
 /// Resolves the shared `FIFI_STEP_POOLED_SESSIONS` preference for Inkling-2 CUDA:
-/// - `Ok(None)` when unset, blank, or `"auto"` (remains serial until RTX 3090 qualification passes).
-/// - `Ok(Some(true))` for explicit opt-in (`1|true|on|yes`).
-/// - `Ok(Some(false))` for explicit rollback to `SerialDecode` (`0|false|off|no`).
+/// - unset, blank, or `"auto"` uses the global memory-funded pooled path (falls back to one
+///   session when the card funds only one).
+/// - explicit `1|true|on|yes` forces pooled serving.
+/// - explicit `0|false|off|no` rolls back to `SerialDecode`.
 pub(crate) fn inkling_pooled_preference() -> Result<Option<bool>, EngError> {
     let raw = std::env::var("FIFI_STEP_POOLED_SESSIONS").ok();
     crate::env_switch::parse_auto_or_bool("FIFI_STEP_POOLED_SESSIONS", raw.as_deref())
+        .map(|preference| preference.or(Some(true)))
         .map_err(EngError::BadRequest)
 }
 

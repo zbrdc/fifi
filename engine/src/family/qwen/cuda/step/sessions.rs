@@ -8,8 +8,8 @@
 //! - [`LoopStep::grow_part`] reallocates a part's KV planes on demand while preserving every
 //!   already-written position (head-major codes+scales for `Int8G32`, cell-major for `F16`) and
 //!   all recurrent/conv state.
-//! - [`LoopStep::step_parts_drawn`] steps 2..=16 concurrent sequences through all trunk visits in
-//!   one batched pass, sharing norms, dense projections, routed MoE (`moe::forward_on`), shared
+//! - [`LoopStep::step_parts_drawn`] steps concurrent sequences through all trunk visits in exact
+//!   windows of at most eight rows, sharing norms, dense projections, routed MoE (`moe::forward_on`), shared
 //!   FFN, final norm, and LM head while dispatching per-sequence DeltaNet and Attention via the
 //!   existing `multi_row` CUDA kernels and drawing each sequence's next token on device via
 //!   [`WindowScratch`].
@@ -1091,8 +1091,8 @@ impl LoopStep<'_> {
         Ok(n)
     }
 
-    /// Whether this step can run batched multi-sequence decode windows (up to 16 rows in one trunk
-    /// pass). Opt out with `FIFI_STEP_BATCHED_WINDOW=0`.
+    /// Whether this step can run batched multi-sequence decode windows (exact chunks of at most
+    /// eight rows per trunk pass). Opt out with `FIFI_STEP_BATCHED_WINDOW=0`.
     pub(crate) fn can_batch_window(&self) -> bool {
         let (ad, dd) = (self.attn_dims, self.delta_dims);
         let dims = [ad.heads, ad.kv_heads, ad.head_dim, dd.key_dim, dd.value_dim];
@@ -1109,7 +1109,7 @@ impl LoopStep<'_> {
             )
     }
 
-    /// Steps two or more inactive sequence parts together in batched windows of up to 16 rows and
+    /// Steps two or more inactive sequence parts together in exact batched windows of at most eight rows and
     /// draws each sequence's next token on the device from its own sampler.
     pub(crate) fn step_parts_drawn<F>(
         &mut self,

@@ -11,8 +11,8 @@
 use crate::family::decode_step::layer_table::LayerTable;
 
 use super::super::settings::{
-    AUTO_MAX_SEQS, CudaFit, CudaFitAsk, DEFAULT_CUDA_PREFILL_CHUNK, KvDtype, NO_BUDGET_PIECE,
-    Q36Settings, check_cuda_serves, choose_cuda_fit, tokenizer_pin,
+    CudaFit, CudaFitAsk, DEFAULT_CUDA_PREFILL_CHUNK, KvDtype, NO_BUDGET_PIECE, Q36Settings,
+    check_cuda_serves, choose_cuda_fit, tokenizer_pin,
 };
 use super::{
     card_load::{ModelWeights, checkpoint_card_loads},
@@ -1862,7 +1862,7 @@ fn planned_sessions(settings: &Q36Settings) -> usize {
     let target = if settings.max_seqs_set {
         settings.max_seqs
     } else {
-        AUTO_MAX_SEQS
+        crate::family::seq_plan::GLOBAL_SESSION_TARGET
     };
     target.min((settings.context_limit / initial_cells(settings.context_limit).max(1)) as usize)
 }

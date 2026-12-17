@@ -8,7 +8,7 @@ If you have not built fifi before, complete the [getting-started tutorial](../ge
 fifi supports two Apple Silicon execution paths for `Qwen3.6-35B-A3B`:
 
 - **Native Metal (`--features native-metal`, GGUF)**: **Enabled by default on Apple M4 Max** (`>= 28 GiB` recommended Metal working set) up to `262,144` context (`FIFI_Q36_METAL=0` rolls back to MLX; `FIFI_Q36_METAL=1` opts in on other Apple Silicon SKUs or with `FIFI_STEP_YARN_FACTOR=2.0` up to 512K). Uses zero-copy `mmap` GGUF weights, `Int8G32` Q8 KV cache, and single-sequence `SerialDecode`.
-- **MLX (`--features native-mlx`, 4-bit safetensors)**: Default on 16–24 GB or non-M4-Max Apple Silicon Macs (and whenever loading an MLX-only safetensors pack). Supports compiled multi-sequence decoding (`max_seqs` up to 4) and `step-state-v2` NVMe disk prefix caching; an experimental disk-streamed expert profile also serves on 16 GB Macs at 4,096 context.
+- **MLX (`--features native-mlx`, 4-bit safetensors)**: Default on 16–24 GB or non-M4-Max Apple Silicon Macs (and whenever loading an MLX-only safetensors pack). Supports compiled multi-sequence decoding (`max_seqs` positive; automatic starts target the memory-funded session count and the shared decode-window driver chunks it at the exact eight-row kernel bound) and `step-state-v2` NVMe disk prefix caching; an experimental disk-streamed expert profile also serves on 16 GB Macs at 4,096 context.
 
 Prerequisites on macOS:
 

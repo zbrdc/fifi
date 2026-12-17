@@ -1164,13 +1164,22 @@ pub(crate) fn start_minicpm5(
     if pooled_sessions {
         return spawn_planned_engine(piece, ready_note, "the card", move |_, announce| {
             let began = Instant::now();
-            let (_ctx, gguf, step) =
-                load_minicpm5_step(&path, spec, requested, piece, 8, evict_cfg, &mut guard)?;
+            let (_ctx, gguf, step) = load_minicpm5_step(
+                &path,
+                spec,
+                requested,
+                piece,
+                crate::family::seq_plan::GLOBAL_SESSION_TARGET,
+                evict_cfg,
+                &mut guard,
+            )?;
             let rows = step.cache_rows();
             let (kv_fmt, kv_tx) = (step.kv_format_label(), step.kv_transform_label());
             let numeric_path = step.numeric_path();
             let fallbacks = minicpm5_fallback_list(&step);
-            let funded = step.funded_sessions().unwrap_or(8);
+            let funded = step
+                .funded_sessions()
+                .unwrap_or(crate::family::seq_plan::GLOBAL_SESSION_TARGET);
             let (park, _shared_disk) = step.open_session_park(None)?;
             let session_reserve = step.pooled_session_reserve(funded)?;
             let card = CardDevice::new_for_shape(

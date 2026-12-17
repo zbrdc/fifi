@@ -18,7 +18,7 @@ use super::step::{LoopStep, Routing, looped};
 use crate::EngError;
 pub(crate) use crate::family::step::card_device::CardStep;
 use crate::family::{
-    engine_announce::{bounded_context, spawn_planned_engine},
+    engine_announce::{bounded_context, spawn_planned_either, spawn_planned_engine},
     executor::{EitherExecutor, SerialDecode},
     flint::recipe::{ARCH as FLINT_ARCH, FlintGgufSpec},
     mem::moe_evict::{MoeEvictQualificationEnvelope, MoeEvictStructuralProfile},
@@ -29,7 +29,7 @@ use crate::family::{
     step::card_device::{CardDevice, acquire_card_guard, embed_table_keep_free, open_card_disk},
     step::dense_blocks::{DenseWeightRegistry, log_card_load_profile, open_dense_card_weights},
     step::expert_store,
-    step::pooled_host::{PooledDeviceStep, finish_pooled_step_host},
+    step::pooled_host::{PooledDeviceStep, finish_pooled_step_host, pooled_reuse_gguf_disk},
     step::prefill_geometry::PrefillGeometry,
     step::recipe::{dense_tensors, gate_fuses},
     step::state_disk::{DiskPlan, TIER_LABEL},
@@ -290,10 +290,7 @@ pub(crate) fn start(
     trained: u32,
     context_limit: Option<u32>,
 ) -> Result<(Engine, u32), EngError> {
-    let none_limits = StoreLimits {
-        roots: 0,
-        entries: 0,
-    };
+    let kept = crate::family::executor::KEPT_LIMITS;
     start_with_sessions(
         file,
         limits,
@@ -302,10 +299,10 @@ pub(crate) fn start(
         sampler_vocab,
         trained,
         context_limit,
-        None,
+        Some(crate::family::seq_plan::GLOBAL_SESSION_TARGET),
         true,
-        none_limits,
-        Some(crate::family::executor::KEPT_LIMITS),
+        kept,
+        Some(kept),
         None,
         PrefillGeometry::default(),
     )
@@ -581,8 +578,15 @@ pub(crate) fn start_flint(
     let pos_enc = flint.position_encoding();
     let vocab = flint.vocab;
     let hidden = flint.hidden;
+    let pooled_requested = super::step::step_pooled_sessions_from_env();
+    let sessions_target = if pooled_requested {
+        crate::family::seq_plan::GLOBAL_SESSION_TARGET
+    } else {
+        1
+    };
+    let exact_sessions = !pooled_requested;
 
-    spawn_planned_engine(piece, ready_note, "the card", move |stages, announce| {
+    spawn_planned_either(piece, ready_note, "the card", move |stages, announce| {
         let began = Instant::now();
         let ctx = Rc::new(CudaContext::with_admission(&served_admission())?);
         let gguf = Arc::new(GgufWeights::open_any_type(&file, limits, None)?);
@@ -649,8 +653,8 @@ pub(crate) fn start_flint(
             flint.context,
             requested,
             keep_free,
-            1,
-            true,
+            sessions_target,
+            exact_sessions,
             &mut expert_store,
             piece,
         )?;
@@ -662,6 +666,37 @@ pub(crate) fn start_flint(
         stages.publish_kv_identity(kv_pair, kv_tx_id);
         let gqa_group = flint.heads_q / flint.heads_kv.max(1);
         let head_dim = flint.head_dim;
+        let pooled_ok = pooled_requested && step.check_sessions().is_ok();
+        if pooled_ok {
+            let funded = step
+                .funded_sessions()
+                .unwrap_or(crate::family::seq_plan::GLOBAL_SESSION_TARGET);
+            let session_reserve = step.pooled_session_reserve(funded)?;
+            let card = CardDevice::new_for_shape(step, &gguf, vocab, hidden, session_reserve)?;
+            announce(u32::try_from(rows).unwrap_or(u32::MAX));
+            let (pooled, session) = pooled_reuse_gguf_disk(
+                card,
+                eos,
+                sampler_vocab,
+                piece,
+                funded,
+                true,
+                crate::family::flint::FAMILY,
+                "step.flint",
+                kv_cache.as_ref(),
+                prefix_reuse,
+                &file,
+                &header,
+                &text_identity,
+                &pos_enc,
+                numeric_path,
+            )?;
+            eprintln!(
+                "{FLINT_ARCH} cuda: ready in {:.1} s; kv={kv_fmt} gqa_group={gqa_group} head_dim={head_dim}; pooled card step (up to {funded} sessions, prefix_reuse={prefix_reuse}) serves {rows} positions",
+                began.elapsed().as_secs_f64(),
+            );
+            return Ok(crate::sched::worker::BuiltExecutor::Second(pooled, session));
+        }
         let device = CardDevice::new_for_shape(step, &gguf, vocab, hidden, 0)?;
         announce(u32::try_from(rows).unwrap_or(u32::MAX));
         let (plain, session) = crate::family::step::stepper::serial_reuse_gguf_disk(
@@ -684,7 +719,7 @@ pub(crate) fn start_flint(
             "{FLINT_ARCH} cuda: ready in {:.1} s; kv={kv_fmt} gqa_group={gqa_group} head_dim={head_dim} (prefix_reuse={prefix_reuse}) serves {rows} positions",
             began.elapsed().as_secs_f64(),
         );
-        Ok((plain, session))
+        Ok(crate::sched::worker::BuiltExecutor::First(plain, session))
     })
 }
 

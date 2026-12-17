@@ -839,6 +839,44 @@ fn tiles_one_row_products(shape: &HostShape, rules: &Q36Rules) -> bool {
     rules.compile && shape.dense_inter.is_none()
 }
 
+/// Cache bytes one full context of one session needs under the active growth law.
+fn context_cache_bytes(shape: &HostShape, rules: &Q36Rules) -> Result<u64> {
+    // Under the geometric law the LAST capacity clamp rounds the context limit up to a
+    // KV_STEP multiple (and the first row already charges one whole step), so admission
+    // must size the cap for that rounded need - the quantum law keeps the exact product.
+    let geometric = super::state::geometric_growth()?;
+    let limit = if geometric {
+        u64::try_from(super::kv_plan::round_up(
+            rules.context_limit as usize,
+            super::kv_plan::KV_STEP,
+        )?)
+        .map_err(|_| EngError::BadRequest("context limit rounds past u64".into()))?
+    } else {
+        u64::from(rules.context_limit)
+    };
+    growth_per_position(shape, rules.kv_dtype, rules.activation)?
+        .checked_mul(limit)
+        .ok_or_else(|| EngError::MemoryPlan("cache bytes at the limit overflow u64".to_string()))
+}
+
+/// Resolves the global automatic session target to the count the aggregate session cap funds:
+/// one full context stays available and each extra session costs its fixed recurrent state.
+fn mlx_funded_session_count(shape: &HostShape, rules: &Q36Rules) -> Result<usize, EngError> {
+    if shape.dense_inter.is_some() || !rules.compile {
+        return Ok(1);
+    }
+    let needed = context_cache_bytes(shape, rules)?;
+    if needed > rules.session_cap {
+        return Ok(1);
+    }
+    let per = fixed_session_bytes(shape)?;
+    if per == 0 {
+        return Ok(1);
+    }
+    let available = rules.session_cap.saturating_sub(needed);
+    Ok(usize::try_from(available / per).unwrap_or(1).max(1))
+}
+
 /// Checks the rules against the model before any weight is imported.
 fn admit(shape: &HostShape, rules: &Q36Rules) -> Result<()> {
     if shape.dense_inter.is_some() && rules.max_seqs > 1 {
@@ -859,22 +897,7 @@ fn admit(shape: &HostShape, rules: &Q36Rules) -> Result<()> {
             rules.context_limit
         )));
     }
-    // Under the geometric law the LAST capacity clamp rounds the context limit up to a
-    // KV_STEP multiple (and the first row already charges one whole step), so admission
-    // must size the cap for that rounded need - the quantum law keeps the exact product.
-    let geometric = super::state::geometric_growth()?;
-    let limit = if geometric {
-        u64::try_from(super::kv_plan::round_up(
-            rules.context_limit as usize,
-            super::kv_plan::KV_STEP,
-        )?)
-        .map_err(|_| EngError::BadRequest("context limit rounds past u64".into()))?
-    } else {
-        u64::from(rules.context_limit)
-    };
-    let needed = growth_per_position(shape, rules.kv_dtype, rules.activation)?
-        .checked_mul(limit)
-        .ok_or_else(|| EngError::MemoryPlan("cache bytes at the limit overflow u64".to_string()))?;
+    let needed = context_cache_bytes(shape, rules)?;
     if needed > rules.session_cap {
         return Err(EngError::MemoryPlan(format!(
             "context limit {} needs {needed} bytes of cache; the session cap is {} bytes",
@@ -954,6 +977,10 @@ impl Q36Executor {
         // The rules are checked against the shape from `config.json` before any shard opens, so a
         // refused rule costs no load (the project rules: enforce the memory plan at engine load).
         let shape = shape_of(&config, spec)?;
+        let mut rules = rules;
+        if rules.max_seqs == crate::family::seq_plan::GLOBAL_SESSION_TARGET {
+            rules.max_seqs = mlx_funded_session_count(&shape, &rules)?;
+        }
         admit(&shape, &rules)?;
         let plan = placement
             .map(|(device, settings, _, force_stream)| {
@@ -1049,9 +1076,12 @@ impl Q36Executor {
         mut kernels: MlxKernels,
         ckpt: &'static StreamedCheckpoint,
         host: HostWeights,
-        rules: Q36Rules,
+        mut rules: Q36Rules,
         device_plan: Option<ExpertDevicePlan>,
     ) -> Result<(Self, Q36Session)> {
+        if rules.max_seqs == crate::family::seq_plan::GLOBAL_SESSION_TARGET {
+            rules.max_seqs = mlx_funded_session_count(host.shape(), &rules)?;
+        }
         admit(host.shape(), &rules)?;
         // A compiled MoE start decodes a row with the product kernel a window of rows takes, alone
         // or not, which is also its faster kernel on the 35B model; the dense family and a start
@@ -3067,6 +3097,29 @@ mod tests {
         executor.prefill(&mut session, &PROMPT).unwrap();
         let got = tokens_of(&decode_all(&mut executor, &mut session, &mut next));
         assert_eq!(got, want, "tokens after a cancelled job");
+    }
+
+    #[test]
+    fn the_global_auto_session_target_resolves_from_the_aggregate_cap() {
+        const FIXED: u64 = 19_456;
+        let _serial = crate::native_test_lock();
+        let ckpt: &'static StreamedCheckpoint = Box::leak(Box::new(tiny::checkpoint(&TINY_GQA)));
+        let host = HostWeights::load(ckpt, &TINY_GQA, &tiny::config(&TINY_GQA)).unwrap();
+        let context = u64::from(LIMIT) * GROWTH;
+        let auto_rules = Q36Rules {
+            compile: true,
+            max_seqs: crate::family::seq_plan::GLOBAL_SESSION_TARGET,
+            session_cap: 7 * FIXED + context,
+            ..rules(vec![], VOCAB)
+        };
+        assert_eq!(
+            mlx_funded_session_count(host.shape(), &auto_rules).unwrap(),
+            7
+        );
+        let (executor, _) =
+            Q36Executor::from_parts(MlxKernels::try_new().unwrap(), ckpt, host, auto_rules)
+                .unwrap();
+        assert_eq!(crate::family::executor::ExecutorOps::max_seqs(&executor), 7);
     }
 
     #[test]

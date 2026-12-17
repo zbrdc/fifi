@@ -131,10 +131,10 @@ pub(crate) fn plain_prefix_limits_of(
     })
 }
 
-/// The concurrent sessions a start derives for itself on the MLX arm when `max_seqs` is not set:
-/// four decode in one window. Measured on the 36 GiB Mac with the 35B-A3B 4-bit model, four
-/// clients decode at about twice the rate of one in aggregate and a lone client keeps its rate.
-pub(crate) const AUTO_MAX_SEQS: usize = 4;
+/// The concurrent sessions a start derives for itself when `max_seqs` is not set: the global
+/// memory-funded target. The host plan and the executor's memory admission fund the actual
+/// count, and the shared decode-window driver chunks it at the exact eight-row bound.
+pub(crate) const AUTO_MAX_SEQS: usize = crate::family::seq_plan::GLOBAL_SESSION_TARGET;
 
 /// Opens an engine under `settings`, and when its `max_seqs` was derived and the memory plan
 /// refuses it (`MemoryPlan`), opens one session instead (and says so): concurrent sessions the
@@ -1465,12 +1465,7 @@ impl Q36Settings {
         let max_seqs_given = match options.max_seqs {
             None => 1,
             Some(0) => return Err(bad("max_seqs must be at least 1, found 0".into())),
-            Some(value) if backend == Backend::Cuda || value <= 8 => value,
-            Some(value) => {
-                return Err(bad(format!(
-                    "max_seqs must be between 1 and 8 on MLX, found {value}"
-                )));
-            }
+            Some(value) => value,
         };
         // The shipped Mac profile turns the compiled decode blocks on. A host-derived start does
         // the same for the MoE family, except under speculation, whose windows the compiled
@@ -1492,9 +1487,10 @@ impl Q36Settings {
             Some(value) => Some(ranged("prefix_store_entries", Some(value), value, 1, 4096)?),
         };
         // A host-derived MoE start whose compiled decode and prefill budget already fund sessions
-        // runs `AUTO_MAX_SEQS` of them when `max_seqs` is not named: the batch worker decodes
-        // several clients' rows in one window, and a lone client takes the single-row step as
-        // before. A named count wins. (The CUDA arm sizes its sessions from its cache pool.)
+        // targets the global memory-funded session count when `max_seqs` is not named: the batch
+        // worker decodes several clients' rows in one window, and a lone client takes the
+        // single-row step as before. A named count wins. (The CUDA arm sizes its sessions from
+        // its cache pool.)
         let max_seqs_derived = options.max_seqs.is_none()
             && backend == Backend::Mlx
             && env.host.is_some()
@@ -3070,6 +3066,14 @@ mod tests {
         options.prefill_chunk = Some(2);
         options.max_seqs = Some(0);
         assert!(message(settings(Some(&options), &env)).contains("max_seqs"));
+        let valid_mlx = Q36Options {
+            compile: Some(true),
+            max_seqs: Some(1),
+            prefill_budget_bytes: Some(8 << 30),
+            prefill_chunk: Some(4),
+            prefill_session_reserve_bytes: Some(0),
+            ..with_limit()
+        };
         for value in [9, 16, 64] {
             let cuda = Q36Options {
                 max_seqs: Some(value),
@@ -3081,8 +3085,16 @@ mod tests {
                     .max_seqs,
                 value
             );
-            options.max_seqs = Some(value);
-            assert!(message(settings_for(Some(&options), &env, Backend::Mlx)).contains("max_seqs"));
+            let mlx = Q36Options {
+                max_seqs: Some(value),
+                ..valid_mlx.clone()
+            };
+            assert_eq!(
+                settings_for(Some(&mlx), &env, Backend::Mlx)
+                    .unwrap()
+                    .max_seqs,
+                value
+            );
         }
         for value in [
             serde_json::json!(-1),
