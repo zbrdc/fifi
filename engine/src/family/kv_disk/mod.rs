@@ -4932,14 +4932,7 @@ impl DiskWriteReservation {
         self.reserved_bytes
     }
 
-    /// Atomically transitions `self.reserved_bytes` out of `in_flight_bytes` and commits
-    /// `actual_bytes` into durable tier usage (protected from premature passive reclamation).
-    pub(crate) fn commit(mut self, actual_bytes: u64) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
-        let mut inner = self.budget.lock();
+    fn finish_commit_locked(&self, inner: &mut SharedDiskBudgetInner, actual_bytes: u64) {
         let tier = inner.tier_mut(self.tier);
         tier.in_flight_bytes = tier.in_flight_bytes.saturating_sub(self.reserved_bytes);
         tier.committed_reserved_bytes = tier.committed_reserved_bytes.saturating_add(actual_bytes);
@@ -4952,6 +4945,36 @@ impl DiskWriteReservation {
                 ledger.settle_locked(lock, self.reserved_bytes, actual_bytes)
             });
         }
+    }
+
+    /// Atomically transitions `self.reserved_bytes` out of `in_flight_bytes` and commits
+    /// `actual_bytes` into durable tier usage (protected from premature passive reclamation).
+    pub(crate) fn commit(mut self, actual_bytes: u64) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut inner = self.budget.lock();
+        self.finish_commit_locked(&mut inner, actual_bytes);
+        drop(inner);
+        self.budget.sync_resource_ledger();
+    }
+
+    /// Atomically commits `actual_bytes` and updates `honeycomb_slabs` for `slab_source_id` before
+    /// publishing once to attached [`ResourceLedger`] instances, eliminating intermediate commit windows.
+    pub(crate) fn commit_with_honeycomb_slab(
+        mut self,
+        actual_bytes: u64,
+        slab_source_id: u64,
+        slab: crate::family::expert_bank::host_tier::SlabPhysicalAccounting,
+    ) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut inner = self.budget.lock();
+        self.finish_commit_locked(&mut inner, actual_bytes);
+        inner.honeycomb_slabs.insert(slab_source_id, slab);
         drop(inner);
         self.budget.sync_resource_ledger();
     }

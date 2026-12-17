@@ -821,6 +821,7 @@ pub(crate) struct NvmeSpillFile {
     aligned_slot_stride_bytes: usize,
     max_slots: Option<usize>,
     free_slots: Vec<usize>,
+    deferred_fenced_slots: Vec<(ChunkId, usize)>,
     high_water_slots: usize,
     slots: std::collections::BTreeMap<(usize, ChunkId), NvmeSpillSlot>,
     budget: Option<Arc<SharedDiskBudget>>,
@@ -1847,6 +1848,7 @@ impl NvmeSpillFile {
             aligned_slot_stride_bytes,
             max_slots,
             free_slots: Vec::new(),
+            deferred_fenced_slots: Vec::new(),
             high_water_slots: 0,
             slots: std::collections::BTreeMap::new(),
             budget,
@@ -1971,7 +1973,50 @@ impl NvmeSpillFile {
         self.sync_budget_slab();
     }
 
+    fn chunk_reader_fenced(&self, chunk_id: ChunkId) -> bool {
+        self.budget
+            .as_ref()
+            .is_some_and(|b| b.is_reader_fenced(&SharedDiskResource::HoneycombChunk(chunk_id)))
+    }
+
+    fn retire_or_defer_slot(&mut self, chunk_id: ChunkId, slot_idx: usize) {
+        if self.chunk_reader_fenced(chunk_id) {
+            self.deferred_fenced_slots.push((chunk_id, slot_idx));
+        } else {
+            self.free_slots.push(slot_idx);
+        }
+    }
+
+    fn reclaim_deferred_fenced_slots(&mut self) -> bool {
+        let mut reclaimed = false;
+        let mut idx = self.deferred_fenced_slots.len();
+        while idx > 0 {
+            idx -= 1;
+            let (cid, slot_idx) = self.deferred_fenced_slots[idx];
+            if !self.chunk_reader_fenced(cid) {
+                self.deferred_fenced_slots.swap_remove(idx);
+                self.free_slots.push(slot_idx);
+                reclaimed = true;
+            }
+        }
+        reclaimed
+    }
+
+    /// Reclaims deferred slots whose active reader fences have drained and shrinks trailing space.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn reclaim_deferred(&mut self) {
+        if self.reclaim_deferred_fenced_slots() {
+            self.reconcile_shrink(0);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deferred_fenced_slot_count(&self) -> usize {
+        self.deferred_fenced_slots.len()
+    }
+
     fn alloc_slot(&mut self) -> Result<(usize, bool), EngError> {
+        self.reclaim_deferred_fenced_slots();
         if let Some(slot_idx) = self.free_slots.pop() {
             return Ok((slot_idx, true));
         }
@@ -2023,7 +2068,7 @@ impl NvmeSpillFile {
     }
 
     fn compact_if_empty(&mut self) {
-        if self.slots.is_empty() {
+        if self.slots.is_empty() && self.deferred_fenced_slots.is_empty() {
             #[cfg(test)]
             let forced_fail = self.inject_truncate_failure;
             #[cfg(not(test))]
@@ -2038,6 +2083,7 @@ impl NvmeSpillFile {
     }
 
     fn reconcile_shrink(&mut self, eviction_delta: u64) {
+        self.reclaim_deferred_fenced_slots();
         self.shrink_trailing_free_slots();
         self.compact_if_empty();
         if let Some(ref budget) = self.budget {
@@ -2122,6 +2168,7 @@ impl NvmeSpillFile {
         } else {
             Vec::new()
         };
+        self.reclaim_deferred_fenced_slots();
         let slot_budget_bytes = self.aligned_slot_stride_bytes as u64;
         let has_local_spare_slot = !self.free_slots.is_empty()
             || self.max_slots.is_none_or(|max| self.high_water_slots < max);
@@ -2181,13 +2228,27 @@ impl NvmeSpillFile {
 
         if !can_alloc_fresh_slot && !old_keys.is_empty() {
             drop(in_flight_guard);
-            // Slab or shared budget is at full physical capacity and `block_idx` already owns a
-            // slot: back up the old slot payload in memory so write errors preserve the prior copy.
-            let reuse_slot = self.slots[&old_keys[0]].clone();
+            if reserved_bytes > 0 {
+                self.sync_budget_slab();
+            }
+            let Some(unfenced_key) = old_keys
+                .iter()
+                .copied()
+                .find(|k| !self.chunk_reader_fenced(k.1))
+            else {
+                drop(write_reservation);
+                return Err(EngError::MemoryPlan(format!(
+                    "dormant_stage: NVMe spill slots for block {block_idx} are actively reader-fenced and no spare slot or headroom is available"
+                )));
+            };
+            // Slab or shared budget is at full physical capacity and `block_idx` already owns an
+            // unfenced slot: back up its payload in memory so write errors preserve the prior copy.
+            let reuse_slot = self.slots[&unfenced_key].clone();
             let offset =
                 (reuse_slot.slot_idx as u64).saturating_mul(self.aligned_slot_stride_bytes as u64);
             #[cfg(test)]
             if self.inject_write_failure {
+                drop(write_reservation);
                 return Err(EngError::Checkpoint(format!(
                     "dormant_stage: injected write failure for block {block_idx}"
                 )));
@@ -2241,7 +2302,7 @@ impl NvmeSpillFile {
                 if let Some(old_slot) = self.slots.remove(&old_k)
                     && old_slot.slot_idx != reuse_slot.slot_idx
                 {
-                    self.free_slots.push(old_slot.slot_idx);
+                    self.retire_or_defer_slot(old_k.1, old_slot.slot_idx);
                 }
             }
             self.write_bytes = self.write_bytes.saturating_add(kv_rows.len() as u64);
@@ -2254,6 +2315,7 @@ impl NvmeSpillFile {
                     digest: fixed_digest,
                 },
             );
+            drop(write_reservation);
             self.reconcile_shrink(0);
             return Ok(());
         }
@@ -2324,17 +2386,11 @@ impl NvmeSpillFile {
             }
         };
         drop(in_flight_guard);
-        if let Some(res) = write_reservation {
-            self.tracked_committed_bytes = self
-                .tracked_committed_bytes
-                .saturating_add(slot_budget_bytes);
-            res.commit(slot_budget_bytes);
-        }
         self.write_amplification_bytes = self.write_amplification_bytes.saturating_add(write_amp);
 
         for old_k in old_keys {
             if let Some(old_slot) = self.slots.remove(&old_k) {
-                self.free_slots.push(old_slot.slot_idx);
+                self.retire_or_defer_slot(old_k.1, old_slot.slot_idx);
             }
         }
         self.write_bytes = self.write_bytes.saturating_add(kv_rows.len() as u64);
@@ -2347,6 +2403,16 @@ impl NvmeSpillFile {
                 digest: fixed_digest,
             },
         );
+        if let Some(res) = write_reservation {
+            self.tracked_committed_bytes = self
+                .tracked_committed_bytes
+                .saturating_add(slot_budget_bytes);
+            res.commit_with_honeycomb_slab(
+                slot_budget_bytes,
+                self.slab_source_id,
+                self.physical_accounting(),
+            );
+        }
         self.reconcile_shrink(0);
         Ok(())
     }
@@ -2393,7 +2459,7 @@ impl NvmeSpillFile {
         if actual.as_slice() != slot.digest.as_slice() {
             // Purge corrupt slot and reclaim trailing physical bytes / shared budget cleanly.
             if let Some(removed) = self.slots.remove(&(block_idx, chunk_id)) {
-                self.free_slots.push(removed.slot_idx);
+                self.retire_or_defer_slot(chunk_id, removed.slot_idx);
                 self.reconcile_shrink(0);
             }
             return Err(EngError::Checkpoint(format!(
@@ -2539,7 +2605,7 @@ impl NvmeSpillFile {
         let mut purged = false;
         for key in doomed {
             if let Some(removed) = self.slots.remove(&key) {
-                self.free_slots.push(removed.slot_idx);
+                self.retire_or_defer_slot(key.1, removed.slot_idx);
                 purged = true;
             }
         }
@@ -2599,7 +2665,7 @@ impl NvmeSpillFile {
         let Some(slot) = self.slots.remove(&(block_idx, chunk_id)) else {
             return false;
         };
-        self.free_slots.push(slot.slot_idx);
+        self.retire_or_defer_slot(chunk_id, slot.slot_idx);
         self.reconcile_shrink(0);
         true
     }
@@ -2628,7 +2694,7 @@ impl NvmeSpillFile {
         let removed = doomed.len();
         for k in doomed {
             if let Some(slot) = self.slots.remove(&k) {
-                self.free_slots.push(slot.slot_idx);
+                self.retire_or_defer_slot(k.1, slot.slot_idx);
             }
         }
         self.reconcile_shrink(0);
@@ -2649,22 +2715,25 @@ impl NvmeSpillFile {
             .collect();
         for k in doomed {
             if let Some(slot) = self.slots.remove(&k) {
-                self.free_slots.push(slot.slot_idx);
+                self.retire_or_defer_slot(k.1, slot.slot_idx);
             }
         }
         self.reconcile_shrink(0);
     }
 
     pub(crate) fn reset(&mut self) -> Result<(), EngError> {
-        let file = self.file.as_ref().ok_or_else(|| {
-            EngError::Checkpoint("dormant_stage: NVMe spill file closed".to_owned())
-        })?;
-        file.set_len(0).map_err(|e| {
-            EngError::Checkpoint(format!("dormant_stage: NVMe spill reset failed: {e}"))
-        })?;
-        self.slots.clear();
-        self.free_slots.clear();
-        self.high_water_slots = 0;
+        if self.file.is_none() {
+            return Err(EngError::Checkpoint(
+                "dormant_stage: NVMe spill file closed".to_owned(),
+            ));
+        }
+        let all_keys: Vec<(usize, ChunkId)> = self.slots.keys().copied().collect();
+        for k in all_keys {
+            if let Some(slot) = self.slots.remove(&k) {
+                self.retire_or_defer_slot(k.1, slot.slot_idx);
+            }
+        }
+        self.reclaim_deferred_fenced_slots();
         self.write_bytes = 0;
         self.read_bytes = 0;
         self.read_requests = 0;
@@ -2674,6 +2743,18 @@ impl NvmeSpillFile {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        if !self.deferred_fenced_slots.is_empty() {
+            self.reconcile_shrink(0);
+            return Ok(());
+        }
+        let file = self.file.as_ref().ok_or_else(|| {
+            EngError::Checkpoint("dormant_stage: NVMe spill file closed".to_owned())
+        })?;
+        file.set_len(0).map_err(|e| {
+            EngError::Checkpoint(format!("dormant_stage: NVMe spill reset failed: {e}"))
+        })?;
+        self.free_slots.clear();
+        self.high_water_slots = 0;
         if let Some(ref budget) = self.budget {
             budget.remove_honeycomb_slab_accounting(self.slab_source_id);
             if self.tracked_committed_bytes > 0 {
@@ -2693,9 +2774,13 @@ impl NvmeSpillFile {
 
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn remaining_free_slots(&self) -> Option<usize> {
-        let local_rem = self
-            .max_slots
-            .map(|max| max.saturating_sub(self.slots.len()));
+        let local_rem = self.max_slots.map(|max| {
+            max.saturating_sub(
+                self.slots
+                    .len()
+                    .saturating_add(self.deferred_fenced_slots.len()),
+            )
+        });
         let shared_rem = self.budget.as_ref().map(|budget| {
             let stride = (self.aligned_slot_stride_bytes as u64).max(1);
             let snap = budget.snapshot();
@@ -7098,6 +7183,106 @@ mod tests {
             "matching held handle removes its own path cleanly"
         );
         assert!(!aside.exists(), "matching path is unlinked");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nvme_spill_reader_fenced_slots_defer_overwrite_remove_truncate_and_reset() {
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("spill");
+        let ledger = Arc::new(
+            crate::family::mem::resource_ledger::ResourceLedger::discrete(8 << 30, 16 << 30),
+        );
+        let budget = SharedDiskBudget::shared_for_test(64 << 20);
+        budget.attach_resource_ledger(&ledger);
+        let stride = 8192usize;
+        let max_bytes = (stride * 2) as u64;
+        let mut spill = NvmeSpillFile::open_with_budget(
+            &root,
+            7,
+            stride,
+            Some(max_bytes),
+            Some(Arc::clone(&budget)),
+            DirectIoRequest::ForceBuffered,
+        )
+        .expect("open spill");
+        let aligned_stride = spill.aligned_slot_stride_bytes();
+        let make_block = |tag: u8| -> (ChunkId, Vec<u8>, [u8; 32]) {
+            let mut cid = [0u8; 32];
+            cid[0] = tag;
+            cid[31] = tag.wrapping_mul(3);
+            let buf = vec![tag; stride];
+            let digest: [u8; 32] = Sha256::digest(&buf).into();
+            (cid, buf, digest)
+        };
+        let (cid0, buf0, dig0) = make_block(11);
+        let (cid1, buf1, dig1) = make_block(22);
+        let (cid2, buf2, dig2) = make_block(33);
+
+        spill
+            .write_chunk(0, cid0, 128, &buf0, &dig0)
+            .expect("write cid0");
+        spill
+            .write_chunk(1, cid1, 128, &buf1, &dig1)
+            .expect("write cid1");
+        assert_eq!(spill.physical_file_bytes(), (aligned_stride * 2) as u64);
+
+        // Hold an active reader fence on `cid1` while `remove_chunk`, `remove_block`, and `reset`
+        // attempt to retire/truncate slot 1: the slot must stay deferred and backed on disk.
+        let fence1 = budget.acquire_reader_fence(SharedDiskResource::HoneycombChunk(cid1));
+        assert!(spill.remove_chunk(1, cid1));
+        assert_eq!(spill.deferred_fenced_slot_count(), 1);
+        assert_eq!(spill.physical_file_bytes(), (aligned_stride * 2) as u64);
+        assert_eq!(spill.physical_accounting().reclaimable_bytes, 0);
+        assert_eq!(spill.remaining_free_slots(), Some(0));
+
+        // Full capacity + fenced slot: overwriting `cid0` works unfenced? `cid0` still lives at
+        // slot 0 while fenced slot 1 blocks fresh-slot writes until its reader fence drops.
+        let err = spill
+            .write_chunk(2, cid2, 128, &buf2, &dig2)
+            .expect_err("fenced slot must not be overwritten before fence release");
+        assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+
+        // Overwrite `block 0` while `cid0` ALSO holds a reader fence when spare capacity is gone
+        // fails closed rather than clobbering `cid0` in place.
+        let fence0 = budget.acquire_reader_fence(SharedDiskResource::HoneycombChunk(cid0));
+        let err = spill
+            .write_block(0, cid2, 128, &buf2, &dig2)
+            .expect_err("in-place overwrite must refuse fenced chunk");
+        assert!(matches!(err, EngError::MemoryPlan(_)), "got {err:?}");
+
+        // `reset()` while fences are held removes keys cleanly but refuses to truncate live slots.
+        spill.reset().expect("reset while reader fences active");
+        assert_eq!(spill.deferred_fenced_slot_count(), 2);
+        assert_eq!(spill.physical_file_bytes(), (aligned_stride * 2) as u64);
+        assert!(
+            std::fs::metadata(spill.path()).expect("meta").len() >= (aligned_stride * 2) as u64
+        );
+
+        drop(fence0);
+        spill.reclaim_deferred();
+        // Slot 0 freed inside free_slots, while trailing slot 1 stays fenced -> still 2 slots.
+        assert_eq!(spill.deferred_fenced_slot_count(), 1);
+        assert_eq!(spill.physical_file_bytes(), (aligned_stride * 2) as u64);
+
+        drop(fence1);
+        spill.reclaim_deferred();
+        assert_eq!(spill.deferred_fenced_slot_count(), 0);
+        assert_eq!(spill.physical_file_bytes(), 0);
+        assert_eq!(std::fs::metadata(spill.path()).expect("meta").len(), 0);
+        assert_eq!(budget.snapshot().honeycomb_used_bytes, 0);
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(
+                    crate::family::mem::resource_ledger::PhysicalMemoryDomain::LocalNvme,
+                    crate::family::mem::resource_ledger::ResourceCategory::SessionState,
+                )
+                .backed_bytes,
+            0
+        );
     }
 }
 
