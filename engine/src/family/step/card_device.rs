@@ -556,9 +556,13 @@ impl DeviceStep for CardDevice {
 
     const OPERATION: &'static str = "lineage_logits";
 
+    fn prefill_rows(&self) -> Option<usize> {
+        Some(self.step.prefill_rows().max(1))
+    }
+
     fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
         let mut cursor = pos;
-        for chunk in tokens.chunks(self.step.prefill_rows()) {
+        for chunk in tokens.chunks(self.step.prefill_rows().max(1)) {
             let rows = self.embed_rows(chunk)?;
             self.step.note_dormant_tokens(cursor, chunk)?;
             self.step.prefill(&rows, cursor)?;

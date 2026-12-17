@@ -1784,6 +1784,10 @@ impl TokenStepper for MetalTokenStepper {
         self.fed
     }
 
+    fn stepper_prefill_piece(&self) -> Option<usize> {
+        Some(self.runner.max_chunk.max(1))
+    }
+
     fn reset(&mut self) -> Result<(), EngError> {
         if self.failed {
             self.runner.reset()?;

@@ -104,6 +104,10 @@ impl<S: ResumesState> TokenStepper for FlashStepper<S> {
         fn compact_batch_size(&self) -> usize;
         fn fed(&self) -> usize;
     }
+
+    fn stepper_prefill_piece(&self) -> Option<usize> {
+        self.driver.prefill_piece()
+    }
     fwd_driver_field! {
         fn feed(&mut self, token: u32) -> Result<()>;
         fn feed_rows(&mut self, tokens: &[u32]) -> Result<()>;

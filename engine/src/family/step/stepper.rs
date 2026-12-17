@@ -1403,6 +1403,12 @@ pub(crate) trait DeviceStep {
     /// Feeds `tokens` starting at `pos` without running the output head.
     fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError>;
 
+    /// Native prompt prefill chunk width in tokens (`Some(piece.max(1))` when reported by a
+    /// fixed device stepper, or `None` when unchunked or host-planned).
+    fn prefill_rows(&self) -> Option<usize> {
+        None
+    }
+
     /// Runs one decode step at `pos`, leaving the logits row on the device.
     fn decode_to_logits(&mut self, _token: u32, _pos: usize) -> Result<(), EngError> {
         Err(EngError::BadRequest(
@@ -1948,6 +1954,10 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
 
     fn stepper_layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
         self.device.layer_visit_report()
+    }
+
+    fn stepper_prefill_piece(&self) -> Option<usize> {
+        self.device.prefill_rows()
     }
 
     fn feed(&mut self, token: u32) -> Result<(), EngError> {
@@ -3415,6 +3425,62 @@ mod tests {
         };
         assert!(message.contains("8192"), "{message}");
         assert!(message.contains("4096"), "{message}");
+    }
+
+    #[test]
+    fn device_stepper_forwards_native_prefill_rows_through_serial_decode() {
+        use crate::family::executor::{ExecutorOps, SerialDecode};
+
+        struct ChunkedFake(FakeDevice, Option<usize>);
+        impl DeviceStep for ChunkedFake {
+            const OPERATION: &'static str = "chunked_fake";
+            fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
+                self.0.feed_rows(tokens, pos)
+            }
+            fn prefill_rows(&self) -> Option<usize> {
+                self.1
+            }
+            fn logits(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, EngError> {
+                self.0.logits(token, pos)
+            }
+            fn shortlist_io(&self) -> Option<ShortlistIo<'_>> {
+                None
+            }
+            fn takes_tokens(&self) -> bool {
+                false
+            }
+            fn decode_token(
+                &mut self,
+                token: u32,
+                pos: usize,
+                vocab: usize,
+            ) -> Result<u32, EngError> {
+                self.0.decode_token(token, pos, vocab)
+            }
+            fn reset(&mut self) -> Result<(), EngError> {
+                self.0.reset()
+            }
+            fn kept_bytes(&self) -> u64 {
+                0
+            }
+            fn keep(&self, rows: usize) -> Result<Kept, EngError> {
+                self.0.keep(rows)
+            }
+            fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+                self.0.put_back(kept)
+            }
+        }
+
+        let default_stepper = DeviceStepper::over(FakeDevice::default());
+        assert_eq!(default_stepper.stepper_prefill_piece(), None);
+
+        let chunked = SerialDecode::new(
+            DeviceStepper::over(ChunkedFake(FakeDevice::default(), Some(1024))),
+            vec![0],
+            8,
+            4096,
+        );
+        assert_eq!(chunked.prefill_piece(), Some(1024));
     }
 }
 

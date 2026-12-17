@@ -23,6 +23,12 @@ pub(crate) fn prefill_rows_ceiling() -> Result<usize, String> {
     Ok(SUPPORTED_PREFILL_ROWS)
 }
 
+/// Bounds an active chunk capacity (`> 1`) by the supported prefill rows ceiling.
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+pub(crate) fn bounded_chunk_rows(cap: usize) -> Option<usize> {
+    (cap > 1).then(|| cap.min(SUPPORTED_PREFILL_ROWS))
+}
+
 /// Splits `tokens` into grouped prefill chunks of at least two rows (`piece.max(2)`),
 /// routing any trailing single-token remainder through `feed_single` against `target`.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
@@ -78,6 +84,13 @@ mod tests {
     #[test]
     fn prefill_rows_ceiling_matches_supported_width() {
         assert_eq!(prefill_rows_ceiling().unwrap(), SUPPORTED_PREFILL_ROWS);
+        assert_eq!(bounded_chunk_rows(0), None);
+        assert_eq!(bounded_chunk_rows(1), None);
+        assert_eq!(bounded_chunk_rows(512), Some(512));
+        assert_eq!(
+            bounded_chunk_rows(SUPPORTED_PREFILL_ROWS + 64),
+            Some(SUPPORTED_PREFILL_ROWS)
+        );
     }
 
     #[test]

@@ -354,6 +354,10 @@ pub(in super::super) trait ResumesState: StepperPositions + Owner {
     /// stamps it into the prefix store's path, so a restore at any other generation never
     /// matches the entry — the rows it left in place may have been overwritten meanwhile.
     fn resume_generation(&self) -> u64;
+    /// Preferred prefill chunk width reported through [`TokenStepper::stepper_prefill_piece`].
+    fn prefill_piece(&self) -> Option<usize> {
+        None
+    }
     /// The expert bank's lifetime counters for the request log's `prefill_bank_*` keys
     /// (log-only). The default is `None`: a driver without an expert bank reports nothing.
     fn bank_snapshot(&self) -> Option<crate::sched::job::PrefillBankReport> {

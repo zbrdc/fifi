@@ -661,3 +661,23 @@ fn compact_rows_batch_opens_and_replans_prefill_window_and_validates_bounds() {
         "compact_row bounds error must not advance or poison"
     );
 }
+
+#[test]
+fn chunk_driver_and_flash_stepper_forward_chunk_cap_prefill_piece() {
+    use crate::family::{executor::ExecutorOps, qwen::flash_next::cuda::executor::*};
+    let mut d = chunk_driver();
+    assert_eq!(d.stepper_prefill_piece(), None);
+    d.chunk_cap = 4;
+    assert_eq!(d.stepper_prefill_piece(), Some(4));
+    let rules = CudaRules {
+        eos: std::sync::Arc::from([]),
+        sampler_vocab: SAMPLER_VOCAB,
+    };
+    assert_eq!(
+        FlashCudaExecutor::open(d, rules, Default::default())
+            .unwrap()
+            .0
+            .prefill_piece(),
+        Some(4)
+    );
+}

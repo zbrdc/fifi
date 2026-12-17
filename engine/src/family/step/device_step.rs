@@ -143,6 +143,10 @@ impl<S: RowsStep, E: Embedding> ChunkStep for RowsDeviceStep<S, E> {
 impl<S: RowsStep, E: Embedding> DeviceStep for RowsDeviceStep<S, E> {
     const OPERATION: &'static str = S::OPERATION;
 
+    fn prefill_rows(&self) -> Option<usize> {
+        Some(self.step.chunk_rows().max(1))
+    }
+
     fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
         walk::feed(self, tokens, pos, HeadRows::None)?;
         Ok(())

@@ -115,6 +115,10 @@ mod device {
 
         const OPERATION: &'static str = "raon1";
 
+        fn prefill_rows(&self) -> Option<usize> {
+            Some(CHUNK)
+        }
+
         fn layer_visit_report(&self) -> Option<crate::sched::job::LayerVisitReport> {
             Raon1Device::layer_visit_report(self)
         }

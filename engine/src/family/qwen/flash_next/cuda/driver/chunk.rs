@@ -727,8 +727,8 @@ impl<D: ChunkDevice, F: TokenFeeds> TokenStepper for ChunkDriver<D, F> {
     }
 
     fn compact_batch_size(&self) -> usize {
-        let cap = crate::family::prefill_rows::prefill_rows_ceiling().unwrap_or(1);
-        usize::from(self.supports_compact_scoring()) * self.chunk_cap.max(1).min(cap)
+        usize::from(self.supports_compact_scoring())
+            * crate::family::prefill_rows::bounded_chunk_rows(self.chunk_cap).unwrap_or(1)
     }
 
     fn compact_row(&mut self, tok: u32, sel: u32, vocab: usize) -> Result<Option<CompactRow>> {
@@ -776,11 +776,19 @@ impl<D: ChunkDevice, F: TokenFeeds> TokenStepper for ChunkDriver<D, F> {
         self.shared_window = false;
         Ok(())
     }
+
+    fn stepper_prefill_piece(&self) -> Option<usize> {
+        crate::family::prefill_rows::bounded_chunk_rows(self.chunk_cap)
+    }
 }
 
 impl<D: ChunkDevice + super::StateIo, F: TokenFeeds> super::ResumesState for ChunkDriver<D, F> {
     fn resume_generation(&self) -> u64 {
         self.generation
+    }
+
+    fn prefill_piece(&self) -> Option<usize> {
+        self.stepper_prefill_piece()
     }
 
     fn bank_snapshot(&self) -> Option<crate::sched::job::PrefillBankReport> {
