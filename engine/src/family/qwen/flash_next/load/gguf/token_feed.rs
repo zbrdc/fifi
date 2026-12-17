@@ -213,7 +213,7 @@ impl TokenFeeds for GgufTokenFeeds<'_> {
         let w = self.shared.weights.view();
         let mut inner = self.shared.projector.borrow_mut();
         let mut projector = CachedProjector {
-            inner: &mut *inner,
+            inner: &mut inner,
             table: &w.shards[0],
             rows: &pending.rows,
             next: 0,

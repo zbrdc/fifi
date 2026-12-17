@@ -36,12 +36,17 @@ use super::feeds::{StartShape, StartSink, write_start};
 use super::phases::Phases;
 use super::ple_feed::PleKeyValue;
 use crate::EngError;
+#[cfg(feature = "native-cuda")]
 use crate::family::{
     mem::accounting_report::AccountingOwner,
-    scoring::CompactRow,
-    session::{Kept, TokenStepper},
-    step::{pooled_host::PooledDeviceStep, snapshot::SnapshotShape, stepper::DeviceStep},
+    session::Kept,
+    step::{
+        pooled_host::PooledDeviceStep,
+        snapshot::{SnapshotShape, StateSnapshot, pack_resume_ple_parts, unpack_resume_ple_parts},
+        stepper::DeviceStep,
+    },
 };
+use crate::family::{scoring::CompactRow, session::TokenStepper};
 
 type Result<T> = std::result::Result<T, EngError>;
 
@@ -458,6 +463,7 @@ pub(in super::super) trait TokenDevice: StartSink + Owner {
 /// A token device whose persistent state arena can be exchanged with another sequence's part
 /// without moving the loaded weights, context or stream. The pool host swaps one part in for
 /// each session row.
+#[cfg(feature = "native-cuda")]
 pub(crate) trait FlashStateDevice: TokenDevice {
     type StatePart;
 
@@ -485,6 +491,7 @@ pub(crate) trait FlashStateDevice: TokenDevice {
 
 /// One sequence's mutable Flash-Next state hosted by a pooled executor: its persistent state
 /// arena, its host PLE feed, allocated cells, the shared stepper cursor and snapshot slot tags.
+#[cfg(feature = "native-cuda")]
 pub(crate) struct FlashPart<P, F> {
     pub(super) state: P,
     pub(super) feeds: F,
@@ -831,6 +838,7 @@ forward_owner!([D: TokenDevice + StateIo, F: TokenFeeds] TokenDriver<D, F>, devi
 /// persistent state arena, per-session PLE feed, slot tags and the stepper cursor. Stage 1 walks
 /// rows sequentially through the shared pool window; the one-row Flash MoE block is not yet
 /// widened to an exact eight-row window.
+#[cfg(feature = "native-cuda")]
 pub(crate) struct FlashDeviceStep<D, F>
 where
     D: FlashStateDevice + StateIo,
@@ -841,6 +849,7 @@ where
     slot_tags: std::cell::RefCell<Vec<StateSlot>>,
 }
 
+#[cfg(feature = "native-cuda")]
 impl<D, F> FlashDeviceStep<D, F>
 where
     D: FlashStateDevice + StateIo,
@@ -870,6 +879,7 @@ where
     }
 }
 
+#[cfg(feature = "native-cuda")]
 impl<D, F> DeviceStep for FlashDeviceStep<D, F>
 where
     D: FlashStateDevice + StateIo,
@@ -930,10 +940,8 @@ where
             parts.push(bytes);
         }
         if has_ple {
-            let (history_bytes, ring_bytes) = crate::family::step::snapshot::pack_resume_ple_parts(
-                &snap.ple_history,
-                &snap.ple_ring,
-            );
+            let (history_bytes, ring_bytes) =
+                pack_resume_ple_parts(&snap.ple_history, &snap.ple_ring);
             parts.push(history_bytes);
             parts.push(ring_bytes);
         }
@@ -961,10 +969,7 @@ where
             .zip(kept.parts[..slot_count].iter().cloned())
             .collect();
         let (ple_history, ple_ring) = if kept.parts.len() == slot_count + 2 {
-            crate::family::step::snapshot::unpack_resume_ple_parts(
-                &kept.parts[slot_count],
-                &kept.parts[slot_count + 1],
-            )?
+            unpack_resume_ple_parts(&kept.parts[slot_count], &kept.parts[slot_count + 1])?
         } else {
             (Vec::new(), Vec::new())
         };
@@ -984,17 +989,11 @@ where
         true
     }
 
-    fn export_snapshot(
-        &self,
-        rows: usize,
-    ) -> Result<Option<crate::family::step::snapshot::StateSnapshot>> {
+    fn export_snapshot(&self, rows: usize) -> Result<Option<StateSnapshot>> {
         export_driver_snapshot(&self.driver.device, &self.driver.feeds, rows)
     }
 
-    fn import_snapshot(
-        &mut self,
-        snap: &crate::family::step::snapshot::StateSnapshot,
-    ) -> Result<()> {
+    fn import_snapshot(&mut self, snap: &StateSnapshot) -> Result<()> {
         let fed = import_driver_snapshot(&mut self.driver.device, &mut self.driver.feeds, snap)?;
         self.driver.generation += 1;
         self.driver.pos = fed;
@@ -1004,6 +1003,7 @@ where
     }
 }
 
+#[cfg(feature = "native-cuda")]
 impl<D, F> PooledDeviceStep for FlashDeviceStep<D, F>
 where
     D: FlashStateDevice + StateIo + 'static,

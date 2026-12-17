@@ -563,8 +563,8 @@ mod feed_tests {
             if a.finish.is_some() && b.finish.is_some() {
                 break;
             }
-            if (a.finish.is_some() && pooled_a.len() < 1)
-                || (b.finish.is_some() && pooled_b.len() < 1)
+            if (a.finish.is_some() && pooled_a.is_empty())
+                || (b.finish.is_some() && pooled_b.is_empty())
             {
                 break;
             }
