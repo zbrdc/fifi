@@ -36,6 +36,7 @@
 use std::sync::Arc;
 
 use crate::family::decode_step::launch::{Launch, MoeDims, RouteBufs};
+use crate::family::session_park::rebind_disk_and_park_ledger;
 
 use super::{
     dims::{KvMode, StepOptions},
@@ -824,10 +825,7 @@ impl<'a> QwenResidentStep<'a> {
             ledger,
             accounting: crate::family::mem::accounting_report::AccountingSlot::new(),
         };
-        if let Some(ref p) = step.park {
-            p.telemetry_arc()
-                .attach_resource_ledger(Arc::clone(&step.ledger));
-        }
+        rebind_disk_and_park_ledger(None, step.park.as_ref(), &step.ledger);
         step.refill_prefill_report();
         Ok(step)
     }

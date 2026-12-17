@@ -200,20 +200,17 @@ impl QwenResidentStep<'_> {
     /// pool exists: the tier saves and restores through pinned slots. A directory that cannot
     /// be opened keeps the tier off and never fails the start.
     pub(crate) fn enable_disk_tier(&mut self, resolved: &Resolved, origin: &str) {
-        if self.prefix_pins.is_none() {
+        let Some(pool) = self.prefix_pins.as_ref() else {
             eprintln!("q36 cuda: kv disk tier off: the pinned prefix pool is off");
             return;
-        }
+        };
         if !self.prefix_identity.is_persistable() {
             eprintln!(
                 "q36 cuda: kv disk tier off: the load has no weights, tokenizer and template digest to name its entries"
             );
             return;
         }
-        let retained = self
-            .prefix_pins
-            .as_ref()
-            .map_or(1, |pool| pool.retained_entries());
+        let retained = pool.retained_entries();
         self.disk = crate::family::session_park::open_shared_host_store_disk(
             TIER_LABEL,
             resolved,
