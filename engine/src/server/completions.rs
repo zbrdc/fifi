@@ -20,7 +20,6 @@ use super::validate::{
     requested_max_tokens, requested_sampling, stops, stream_include_usage_field,
 };
 use super::wire::{Completion, TextChoiceSpec, Usage, format_completion_logprobs};
-use crate::family::sampler::SamplingParams;
 use crate::tokenizer::PromptBoundaries;
 use axum::Extension;
 use axum::Json;
@@ -205,21 +204,7 @@ async fn submit(
         input.engine.as_deref(),
         input.model.as_deref(),
     )?;
-    let mut sampling = SamplingParams::from_request(
-        input.sampling.temperature,
-        input.sampling.top_p,
-        input.sampling.top_k,
-        &entry.defaults,
-    )?;
-    sampling = sampling.with_penalties(
-        input.sampling.presence_penalty.unwrap_or(0.0),
-        input.sampling.frequency_penalty.unwrap_or(0.0),
-    )?;
-    sampling = sampling.with_extensions(
-        input.sampling.min_p.unwrap_or(0.0),
-        input.sampling.typical_p.unwrap_or(1.0),
-        input.sampling.repetition_penalty.unwrap_or(1.0),
-    )?;
+    let sampling = input.sampling.resolve(&entry.defaults)?;
     let bundle = Arc::clone(&entry.bundle);
     let text = input.prompt;
     let prompt = blocking(move || bundle.tokenizer().encode(&text)).await?;

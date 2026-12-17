@@ -9,6 +9,7 @@ use super::messages::{
     ParsedToolChoice, bad, optional_string, parse_messages, parse_tool_choice_mode, parse_tools,
     required_string,
 };
+use crate::EngError;
 use crate::family::sampler::{
     MAX_CHAT_TOP_LOGPROBS, MAX_COMPLETION_LOGPROBS, MAX_LOGIT_BIAS, MAX_PENALTY, MIN_LOGIT_BIAS,
     MIN_PENALTY, SamplingDefaults, SamplingParams,
@@ -44,6 +45,23 @@ pub(crate) struct RequestedSampling {
     pub(crate) logit_bias: Vec<(u32, f32)>,
     pub(crate) seed: Option<u64>,
     pub(crate) logprobs_top_k: Option<u8>,
+}
+
+impl RequestedSampling {
+    /// The request's fields over `defaults`, then the penalties and the extensions; an
+    /// absent field takes the engine default or the neutral value.
+    pub(crate) fn resolve(&self, defaults: &SamplingDefaults) -> Result<SamplingParams, EngError> {
+        SamplingParams::from_request(self.temperature, self.top_p, self.top_k, defaults)?
+            .with_penalties(
+                self.presence_penalty.unwrap_or(0.0),
+                self.frequency_penalty.unwrap_or(0.0),
+            )?
+            .with_extensions(
+                self.min_p.unwrap_or(0.0),
+                self.typical_p.unwrap_or(1.0),
+                self.repetition_penalty.unwrap_or(1.0),
+            )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -138,22 +156,7 @@ pub(super) fn requested_sampling(
         seed: seed_field(object.get("seed"))?,
         logprobs_top_k: None,
     };
-    let mut params = SamplingParams::from_request(
-        sampling.temperature,
-        sampling.top_p,
-        sampling.top_k,
-        &SamplingDefaults::CONTRACT,
-    )?;
-    params = params.with_penalties(
-        sampling.presence_penalty.unwrap_or(0.0),
-        sampling.frequency_penalty.unwrap_or(0.0),
-    )?;
-    params = params.with_extensions(
-        sampling.min_p.unwrap_or(0.0),
-        sampling.typical_p.unwrap_or(1.0),
-        sampling.repetition_penalty.unwrap_or(1.0),
-    )?;
-    let _ = params;
+    sampling.resolve(&SamplingDefaults::CONTRACT)?;
     Ok(sampling)
 }
 
@@ -581,7 +584,7 @@ pub(super) fn stops(object: &Map<String, Value>) -> Result<Vec<String>, ServerEr
 
 #[cfg(test)]
 mod tests {
-    use super::{ChatInput, parse_chat};
+    use super::{ChatInput, RequestedSampling, parse_chat};
     use crate::EngError;
     use crate::family::sampler::{SamplingDefaults, SamplingParams};
     use crate::server::error::ServerError;
@@ -686,6 +689,35 @@ mod tests {
                 &SamplingDefaults::CONTRACT
             )
         );
+    }
+
+    #[test]
+    fn resolve_applies_each_requested_field_in_its_place() {
+        let requested = RequestedSampling {
+            temperature: Some(0.6),
+            top_p: Some(0.8),
+            top_k: Some(40),
+            presence_penalty: Some(0.3),
+            frequency_penalty: Some(0.4),
+            min_p: Some(0.1),
+            typical_p: Some(0.9),
+            repetition_penalty: Some(1.2),
+            ..RequestedSampling::default()
+        };
+        assert_eq!(
+            requested.resolve(&SamplingDefaults::CONTRACT),
+            SamplingParams::from_request(
+                Some(0.6),
+                Some(0.8),
+                Some(40),
+                &SamplingDefaults::CONTRACT
+            )
+            .and_then(|params| params.with_penalties(0.3, 0.4))
+            .and_then(|params| params.with_extensions(0.1, 0.9, 1.2))
+        );
+        let mut out_of_bounds = requested;
+        out_of_bounds.presence_penalty = Some(2.5);
+        assert!(out_of_bounds.resolve(&SamplingDefaults::CONTRACT).is_err());
     }
 
     #[test]

@@ -213,21 +213,7 @@ pub(super) async fn submit_many_for_tenant(
             crate::sched::worker::UNENFORCED_CONSTRAINT.to_owned(),
         )));
     }
-    let mut sampling = SamplingParams::from_request(
-        input.sampling.temperature,
-        input.sampling.top_p,
-        input.sampling.top_k,
-        &entry.defaults,
-    )?;
-    sampling = sampling.with_penalties(
-        input.sampling.presence_penalty.unwrap_or(0.0),
-        input.sampling.frequency_penalty.unwrap_or(0.0),
-    )?;
-    sampling = sampling.with_extensions(
-        input.sampling.min_p.unwrap_or(0.0),
-        input.sampling.typical_p.unwrap_or(1.0),
-        input.sampling.repetition_penalty.unwrap_or(1.0),
-    )?;
+    let sampling = input.sampling.resolve(&entry.defaults)?;
     let bundle = Arc::clone(&entry.bundle);
     let (messages, thinking) = (input.messages, input.thinking);
     let template_tools = input.tools.clone();

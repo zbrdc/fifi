@@ -18,7 +18,7 @@ use super::validate::{
 };
 use super::wire::{FinishReason, ReplyHead, Usage, cache_fields_on};
 use crate::EngError;
-use crate::family::sampler::{SamplingDefaults, SamplingParams};
+use crate::family::sampler::SamplingDefaults;
 use crate::tokenizer::{
     OutputConstraintKind, PromptMessage, ReasoningEffort, Role, ThinkingControl, ToolCallSpec,
     ToolSpec, validate_output_constraint,
@@ -144,21 +144,7 @@ pub(crate) fn parse_responses(body: &[u8]) -> Result<ChatInput, ServerError> {
         seed,
         logprobs_top_k: None,
     };
-    SamplingParams::from_request(
-        sampling.temperature,
-        sampling.top_p,
-        sampling.top_k,
-        &SamplingDefaults::CONTRACT,
-    )?
-    .with_penalties(
-        sampling.presence_penalty.unwrap_or(0.0),
-        sampling.frequency_penalty.unwrap_or(0.0),
-    )?
-    .with_extensions(
-        sampling.min_p.unwrap_or(0.0),
-        sampling.typical_p.unwrap_or(1.0),
-        sampling.repetition_penalty.unwrap_or(1.0),
-    )?;
+    sampling.resolve(&SamplingDefaults::CONTRACT)?;
     let thinking = parse_reasoning(object.get("reasoning"))?;
 
     let (max_tokens, max_tokens_source) = match nullable_count(object, "max_output_tokens", 1)? {
