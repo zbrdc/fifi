@@ -283,7 +283,6 @@ pub(in crate::family::qwen::flash_next) fn start(
     options: Option<&FlashOptions>,
     opt_in: bool,
     tokenizer_dir: &Path,
-    kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     let model = &owned;
@@ -422,8 +421,7 @@ pub(in crate::family::qwen::flash_next) fn start(
             load.context.index_format,
         )?;
         let ledger = Arc::clone(&driver.device().ledger);
-        let (exec, sess) =
-            FlashCudaExecutor::open_with_disk(driver, rules, identity, kv_cache.as_ref())?;
+        let (exec, sess) = FlashCudaExecutor::open_with_disk(driver, rules, identity, None)?;
         Ok((exec.with_resource_ledger(ledger), sess))
     })?;
     Ok((engine, bundle, context))

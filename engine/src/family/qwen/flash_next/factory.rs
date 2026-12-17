@@ -59,26 +59,6 @@ pub(crate) fn start_engine_resolved(
     prefix_reuse: bool,
     ready_note: ReadyNote,
 ) -> Result<(StartedEngine, Option<FlashSettings>), EngError> {
-    start_engine_resolved_with_kv(
-        model_dir,
-        tokenizer_dir,
-        options,
-        env,
-        None,
-        prefix_reuse,
-        ready_note,
-    )
-}
-
-pub(crate) fn start_engine_resolved_with_kv(
-    model_dir: &Path,
-    tokenizer_dir: &Path,
-    options: Option<&FlashOptions>,
-    env: &FlashEnv,
-    kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
-    prefix_reuse: bool,
-    ready_note: ReadyNote,
-) -> Result<(StartedEngine, Option<FlashSettings>), EngError> {
     // A directory that starts from a pack keeps the pack's start, whatever GGUF lies beside it,
     // unless `INFERENCE_FLASH_NEXT_GGUF_SERVE` is on: the staged start pins its tokenizer through
     // the same manifest lookup and cannot run without one, so with the switch on a GGUF
@@ -114,7 +94,6 @@ pub(crate) fn start_engine_resolved_with_kv(
                 options,
                 env.gguf_opt_in(),
                 tokenizer_dir,
-                kv_cache,
                 ready_note,
             )?
         };
@@ -136,7 +115,7 @@ pub(crate) fn start_engine_resolved_with_kv(
     }
     // The CUDA decoder serves the positions its caches hold (the memory plan's choice when the
     // config sets none); the MLX one a fixed limit.
-    let (engine, bundle, context_limit) = launch(&settings, kv_cache, prefix_reuse, ready_note)?;
+    let (engine, bundle, context_limit) = launch(&settings, prefix_reuse, ready_note)?;
     Ok((
         StartedEngine {
             engine,
@@ -160,7 +139,6 @@ pub(crate) fn check_mlx_settings(settings: &FlashSettings) -> Result<(), EngErro
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 fn launch(
     settings: &FlashSettings,
-    _kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
     prefix_reuse: bool,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
@@ -178,7 +156,6 @@ fn launch(
 ))]
 fn launch(
     settings: &FlashSettings,
-    _kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
     _prefix_reuse: bool,
     _ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
@@ -199,7 +176,6 @@ fn launch(
 )))]
 fn launch(
     _settings: &FlashSettings,
-    _kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
     _prefix_reuse: bool,
     _ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {

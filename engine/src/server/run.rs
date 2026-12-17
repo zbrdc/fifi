@@ -1165,6 +1165,19 @@ fn start_flint(
     })
 }
 
+/// MLX inkling2_mini keeps no on-disk kv_cache: a configured one is refused before the engine
+/// starts, matching the flint MLX refusal. The metal backend keeps it. Pure so the decision is
+/// host-testable without an MLX device.
+fn inkling_mlx_kv_cache_refusal(backend: &str, kv_cache_configured: bool) -> Option<EngError> {
+    if backend == "mlx" && kv_cache_configured {
+        Some(EngError::BadRequest(
+            "engine config: MLX inkling2_mini checkpoints do not keep an on-disk kv_cache".into(),
+        ))
+    } else {
+        None
+    }
+}
+
 fn start_inkling(
     config: &EngineConfig,
     prefix_reuse: bool,
@@ -1177,14 +1190,6 @@ fn start_inkling(
         .transpose()
         .map_err(EngError::BadRequest)?;
     let kv_disk = kv_cache.is_some();
-    let (engine, bundle, context_limit) = inkling2_mini::factory::start_engine(
-        &config.model_dir,
-        &config.tokenizer_dir,
-        config.context_limit,
-        prefix_reuse,
-        kv_cache,
-        ready_note,
-    )?;
     #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
     let backend =
         if inkling2_mini::factory::uses_mlx_backend(&config.model_dir, config.context_limit) {
@@ -1194,6 +1199,17 @@ fn start_inkling(
         };
     #[cfg(not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")))]
     let backend = "metal";
+    if let Some(refusal) = inkling_mlx_kv_cache_refusal(backend, kv_disk) {
+        return Err(refusal);
+    }
+    let (engine, bundle, context_limit) = inkling2_mini::factory::start_engine(
+        &config.model_dir,
+        &config.tokenizer_dir,
+        config.context_limit,
+        prefix_reuse,
+        kv_cache,
+        ready_note,
+    )?;
     #[cfg(target_pointer_width = "64")]
     let weight_format = if crate::family::inkling2::gguf_path(&config.model_dir)?.is_some() {
         "gguf"
@@ -1230,19 +1246,14 @@ fn start_flash(
     use crate::family::qwen::flash_next::settings::{FlashEnv, FlashOptions};
 
     let env = FlashEnv::capture();
-    let kv_cache = config
-        .kv_cache
-        .as_ref()
-        .map(crate::family::kv_disk::KvCacheOptions::checked)
-        .transpose()
-        .map_err(EngError::BadRequest)?;
-    let kv_disk = kv_cache.is_some();
-    let (started, settings) = factory::start_engine_resolved_with_kv(
+    // Flash-Next takes no `kv_cache` config key (the config gate refuses it), so the start takes
+    // none; U-06 removed the dead carry/drop plumbing. The env opt-in disk tier (FIFI_KV_CACHE=1)
+    // is unaffected.
+    let (started, settings) = factory::start_engine_resolved(
         &config.model_dir,
         &config.tokenizer_dir,
         config.flash_next.as_ref(),
         &env,
-        kv_cache,
         prefix_reuse,
         ready_note,
     )?;
@@ -1266,7 +1277,6 @@ fn start_flash(
             } else {
                 crate::capability::effective::Origin::Derived
             };
-            let staged_gguf = settings.is_none() && env.gguf_serve().unwrap_or(false);
             shared_served_effective(
                 "cuda",
                 crate::capability::effective::Origin::Derived,
@@ -1276,7 +1286,7 @@ fn start_flash(
                 context_origin,
                 prefix_reuse,
                 prefix_reuse_origin_of(config, false),
-                kv_disk && !staged_gguf,
+                false,
                 None,
             )
         }
@@ -2119,6 +2129,16 @@ mod tests {
             !record_requested(None),
             "an absent variable keeps ordinary output"
         );
+    }
+
+    #[test]
+    fn inkling_mlx_refuses_a_configured_kv_cache_but_metal_keeps_it() {
+        use super::inkling_mlx_kv_cache_refusal;
+        let refused = inkling_mlx_kv_cache_refusal("mlx", true);
+        assert!(matches!(refused, Some(crate::EngError::BadRequest(_))));
+        assert!(inkling_mlx_kv_cache_refusal("mlx", false).is_none());
+        assert!(inkling_mlx_kv_cache_refusal("metal", true).is_none());
+        assert!(inkling_mlx_kv_cache_refusal("metal", false).is_none());
     }
 
     #[test]
