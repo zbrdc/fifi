@@ -4320,3 +4320,48 @@ fn compact_rows_batch_matches_serial_and_preserves_state() {
         "post-batch follow-up logprob drifted: {after_lp_diff}"
     );
 }
+
+/// The shared window-parity sweep on the served Raon-1 step (`family::step::window_parity`): one
+/// teacher-forced stream (`FIFI_WINDOW_PARITY_PROMPT`'s ids through the file's tokenizer, else
+/// 64 hashed ids) in one-row steps, which take `step_decode`, and in windows through the
+/// multi-row walk with every row's head, every arm on a freshly loaded model. The walk holds
+/// chunks to the single rows within a tolerance, so the sweep records instead of gating: it
+/// prints the receipt and, with `FIFI_WINDOW_PARITY_OUT` set, writes `<prefix>.raon1.json`.
+#[test]
+#[ignore = "needs RAON_Q4_KM and a device; run with --ignored"]
+fn raon1_windows_beside_the_served_decode() {
+    use crate::family::step::window_parity;
+
+    let path = model_path();
+    require_device("raon1_windows_beside_the_served_decode");
+    let vocab = open_raon_1_mini_preview(&path, None)
+        .expect("the Raon-1 file")
+        .spec()
+        .vocab as usize;
+    let open = || Raon1Device::load(&path, Some(4096), &mut |_| {});
+    let window_rows = |step: &mut Raon1Device, tokens: &[u32], pos: usize| {
+        step.feed(
+            tokens,
+            pos,
+            if tokens.len() < 2 {
+                HeadRows::Last
+            } else {
+                HeadRows::All
+            },
+        )
+    };
+    let ids = window_parity::stream_ids(&path, 64, vocab).expect("the stream");
+    let (report, rows) = window_parity::sweep(open, window_rows, &ids, &[1, 2, 8, 9, 14, 16])
+        .expect("the sweep runs");
+    assert_eq!(report.operation, "raon1");
+    assert!(rows.iter().all(|arm| arm.len() == ids.len()));
+    for arm in &report.arms {
+        eprintln!(
+            "raon1 window parity k={}: {:.2} s, dispatches {:?}, evict {:?}, difference {:?}",
+            arm.k, arm.seconds, arm.dispatches, arm.evict, arm.difference
+        );
+    }
+    if let Ok(prefix) = std::env::var("FIFI_WINDOW_PARITY_OUT") {
+        std::fs::write(format!("{prefix}.raon1.json"), report.to_json()).expect("the receipt");
+    }
+}

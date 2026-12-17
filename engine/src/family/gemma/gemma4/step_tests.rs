@@ -996,3 +996,48 @@ fn short_chunks_match_the_reference() {
         .collect();
     assert!(failed.is_empty(), "over the limit: {failed:?}");
 }
+
+/// The shared window-parity sweep on this family's step (`family::step::window_parity`): the
+/// same hashed stream in one-row steps and in windows, every window through the multi-row
+/// chunk and each row's head. This step holds chunks to the reference within a tolerance, not
+/// to the single rows' bits, so the sweep records: it prints the receipt and, with
+/// `FIFI_WINDOW_PARITY_OUT` set, writes `<prefix>.gemma4.json`.
+#[test]
+fn the_window_parity_sweep_runs_over_the_gemma_step() {
+    use crate::family::step::window_parity;
+
+    let Some(ctx) = context() else {
+        return;
+    };
+    let open = || Ok(device(&ctx, false).0);
+    let window_rows = |step: &mut GemmaDeviceStep<Table>,
+                       tokens: &[u32],
+                       pos: usize|
+     -> Result<Vec<Vec<f32>>, EngError> {
+        if tokens.len() < 2 {
+            return Ok(vec![step.logits(tokens[0], pos)?]);
+        }
+        step.feed_rows(tokens, pos)?;
+        let io = step.shortlist_io().expect("logits buffer");
+        (0..tokens.len())
+            .map(|row| {
+                step.step.head_row(row)?;
+                read_logits_row(io.stream, io.logits, VOCAB)
+            })
+            .collect()
+    };
+    let ids = window_parity::hashed_ids(48, VOCAB, 16);
+    let (report, rows) = window_parity::sweep(open, window_rows, &ids, &[1, 2, 4, 8, 9, 16])
+        .expect("the sweep runs");
+    assert_eq!(report.operation, "gemma4 step");
+    assert!(rows.iter().all(|arm| arm.len() == 48));
+    for arm in &report.arms {
+        println!(
+            "gemma4 window parity k={}: difference {:?}",
+            arm.k, arm.difference
+        );
+    }
+    if let Ok(prefix) = std::env::var("FIFI_WINDOW_PARITY_OUT") {
+        std::fs::write(format!("{prefix}.gemma4.json"), report.to_json()).expect("the receipt");
+    }
+}
