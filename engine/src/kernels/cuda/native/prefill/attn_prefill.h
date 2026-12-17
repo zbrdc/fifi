@@ -219,6 +219,11 @@ int inference_cuda_attn_prefill_part_launch(const inference_cuda_attn_prefill_ar
                                             void *stream, int *out_stage);
 int inference_cuda_attn_prefill_combine_launch(const inference_cuda_attn_prefill_args *args,
                                                void *stream, int *out_stage);
+/* Fold `src_slot` partial (m, l, acc) into `dst_slot` in `part` and reset `src_slot` to neutral
+ * (-inf, 0, 0). Requires stream != NULL, valid(args, true), dst_slot != src_slot in 0..N-1. */
+int inference_cuda_attn_prefill_merge_launch(const inference_cuda_attn_prefill_args *args,
+                                             int dst_slot, int src_slot, void *stream,
+                                             int *out_stage);
 
 #ifdef INFERENCE_CUDA_FAULT_QUALIFICATION
 /* Qualified fault path (the device re-check of the launch arguments): validates every rule of the

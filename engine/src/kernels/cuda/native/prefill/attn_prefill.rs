@@ -203,6 +203,14 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[link_name = "inference_cuda_attn_prefill_merge_launch"]
+    fn attn_prefill_merge_launch_raw(
+        args: *const AttnPrefillArgsRaw,
+        dst_slot: c_int,
+        src_slot: c_int,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
     #[cfg(test)]
     #[link_name = "inference_cuda_attn_prefill_d128_g16_probe"]
     fn attn_prefill_d128_g16_probe_raw(
@@ -298,6 +306,14 @@ pub(in crate::kernels::cuda) enum AttnPrefillLaunch {
     },
     #[cfg(test)]
     D128G16Mode(c_int),
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "staged for the chunked-prefill driver")
+    )]
+    Merge {
+        dst_slot: c_int,
+        src_slot: c_int,
+    },
     Combine,
 }
 
@@ -758,6 +774,15 @@ pub(in crate::kernels::cuda) fn attn_prefill_launch(
     launch: AttnPrefillLaunch,
 ) -> Result<(), DeviceFailure> {
     check_attn(&io)?;
+    if let AttnPrefillLaunch::Merge { dst_slot, src_slot } = launch
+        && (dst_slot < 0
+            || dst_slot >= io.ints.max_splits
+            || src_slot < 0
+            || src_slot >= io.ints.max_splits
+            || dst_slot == src_slot)
+    {
+        return Err(invalid_argument());
+    }
     let views = c_views(&io)?;
     let args = c_args(&io, views.as_ref());
     let mut stage = STAGE_NONE;
@@ -785,6 +810,13 @@ pub(in crate::kernels::cuda) fn attn_prefill_launch(
             AttnPrefillLaunch::Combine => {
                 attn_prefill_combine_launch_raw(&args, stream.as_ptr(), &mut stage)
             }
+            AttnPrefillLaunch::Merge { dst_slot, src_slot } => attn_prefill_merge_launch_raw(
+                &args,
+                dst_slot,
+                src_slot,
+                stream.as_ptr(),
+                &mut stage,
+            ),
             #[cfg(all(test, feature = "cuda-q8-reference"))]
             AttnPrefillLaunch::Q8Reference => {
                 attn_prefill_q8_reference_raw(&args, stream.as_ptr(), &mut stage)
@@ -1029,6 +1061,42 @@ mod tests {
                 (status, stage),
                 (expected.status, expected.stage),
                 "part: mode {mode}"
+            );
+            let mut merge_args = args;
+            merge_args.max_splits = 2;
+            let mut stage = -1;
+            // SAFETY: same refusal contract for merge; valid distinct slots isolate transport refusal.
+            let status = unsafe {
+                super::attn_prefill_merge_launch_raw(&merge_args, 0, 1, stream, &mut stage)
+            };
+            assert_eq!(
+                (status, stage),
+                (expected.status, expected.stage),
+                "merge: mode {mode}"
+            );
+        }
+        let valid_fp16 = {
+            let mut a = reserved_args(super::KV_FP16, core::ptr::null());
+            a.max_splits = 2;
+            a
+        };
+        for (dst, src, strm) in [
+            (-1, 1, stream),
+            (0, -1, stream),
+            (0, 0, stream),
+            (2, 0, stream),
+            (0, 2, stream),
+            (0, 1, core::ptr::null_mut()),
+        ] {
+            let mut stage = -1;
+            // SAFETY: invalid slot or null stream must be refused before any CUDA work.
+            let status = unsafe {
+                super::attn_prefill_merge_launch_raw(&valid_fp16, dst, src, strm, &mut stage)
+            };
+            assert_eq!(
+                (status, stage),
+                (expected.status, expected.stage),
+                "merge bad slots ({dst}, {src})"
             );
         }
     }

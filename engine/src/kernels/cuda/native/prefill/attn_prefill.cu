@@ -57,7 +57,7 @@ struct Args {
     int ld, p0, m, n_head, n_kv_head, head_dim, cache_rows, max_splits, min_keys, window, ring;
     int max_blocks, block_tokens;
     float scale;
-    int mode, key_origin, key_rows, part_index;  // 0 full, 1 segment part, 2 all-slot combine
+    int mode, key_origin, key_rows, part_index; // 0 full, 1 segment part, 2 all-slot combine, 3 slot merge
 };
 
 /* Key range plan from the number of keys alone: attn_decode's split_plan verbatim
@@ -777,6 +777,82 @@ __global__ void __launch_bounds__(kHeadDim < 128 ? 128 : kHeadDim) attn_prefill_
                           : 1.f / (1.f + expf(-a.proj[(size_t)t * a.ld + (size_t)h * 2 * kHeadDim + kHeadDim + d]));
     // Only a truly neutral empty row is zero; preserve non-finite partial failures.
     *o = (L == 0.f && A == 0.f ? 0.f : A / L) * sig;
+}
+
+template <int kHeadDim>
+__global__ void __launch_bounds__(kHeadDim < 128 ? 128 : kHeadDim) attn_prefill_merge_k(
+    Args a, int dst_slot, int src_slot) {
+    if (!bounds_ok(a)) {
+        report_bound_violation(a);
+        return;
+    }
+    const int h = (int)blockIdx.x;
+    const int t = (int)blockIdx.y;
+    const int d = (int)threadIdx.x;
+    if (h >= a.n_head || t >= a.m) return;
+
+    const int group = a.n_head / a.n_kv_head;
+    const int kvh = h / group;
+    const int g = h % group;
+    const int tile = t >> 3;
+    const int kRows = kQTile * group;
+    const size_t n_cells = (size_t)((a.m + kQTile - 1) / kQTile) * a.n_kv_head * a.max_splits;
+    const size_t cell0 = ((size_t)tile * a.n_kv_head + kvh) * a.max_splits;
+    const int rr = (t & (kQTile - 1)) * group + g;
+    float *const stats_dst = a.part + (cell0 + (size_t)dst_slot) * (size_t)(kRows * 2) + rr * 2;
+    float *const stats_src = a.part + (cell0 + (size_t)src_slot) * (size_t)(kRows * 2) + rr * 2;
+    float *const acc_dst =
+        d < kHeadDim
+            ? a.part + n_cells * (size_t)(kRows * 2) +
+                  ((cell0 + (size_t)dst_slot) * (size_t)kRows + rr) * kHeadDim + d
+            : NULL;
+    float *const acc_src =
+        d < kHeadDim
+            ? a.part + n_cells * (size_t)(kRows * 2) +
+                  ((cell0 + (size_t)src_slot) * (size_t)kRows + rr) * kHeadDim + d
+            : NULL;
+
+    const float m0 = stats_dst[0];
+    const float l0 = stats_dst[1];
+    const float m1 = stats_src[0];
+    const float l1 = stats_src[1];
+    const float a0 = acc_dst != NULL ? *acc_dst : 0.f;
+    const float a1 = acc_src != NULL ? *acc_src : 0.f;
+
+    const bool n0 = (m0 == -INFINITY && l0 == 0.f);
+    const bool n1 = (m1 == -INFINITY && l1 == 0.f);
+    float M = -INFINITY;
+    float L = 0.f;
+    float A = 0.f;
+    if (!n0 || !n1) {
+        if (n1) {
+            M = m0;
+            L = l0;
+            A = a0;
+        } else if (n0) {
+            M = m1;
+            L = l1;
+            A = a1;
+        } else {
+            M = (isnan(m0) || isnan(m1)) ? NAN : fmaxf(m0, m1);
+            const float w0 = expf(m0 - M);
+            const float w1 = expf(m1 - M);
+            L = l0 * w0 + l1 * w1;
+            A = a0 * w0 + a1 * w1;
+        }
+    }
+    // Wait for all warps to read stats_dst/stats_src before lane 0 overwrites/resets them.
+    __syncthreads();
+    if (acc_dst != NULL) {
+        *acc_dst = A;
+        *acc_src = 0.f;
+    }
+    if (d == 0) {
+        stats_dst[0] = M;
+        stats_dst[1] = L;
+        stats_src[0] = -INFINITY;
+        stats_src[1] = 0.f;
+    }
 }
 
 }  // namespace
@@ -1911,6 +1987,35 @@ Failure enqueue(const Args &k, void *stream, const inference_cuda_attn_kv_pair *
                                        : enqueue_typed<256, 8>(k, stream);
 }
 
+Failure enqueue_merge(const Args &k, int dst_slot, int src_slot, void *stream) {
+    Failure f;
+    const dim3 grid(k.n_head, k.m);
+    const int threads = k.head_dim < 128 ? 128 : k.head_dim;
+    switch (k.head_dim) {
+        case 64:
+            attn_prefill_merge_k<64><<<grid, threads, 0, (cudaStream_t)stream>>>(
+                k, dst_slot, src_slot);
+            break;
+        case 128:
+            attn_prefill_merge_k<128><<<grid, threads, 0, (cudaStream_t)stream>>>(
+                k, dst_slot, src_slot);
+            break;
+        case 256:
+            attn_prefill_merge_k<256><<<grid, threads, 0, (cudaStream_t)stream>>>(
+                k, dst_slot, src_slot);
+            break;
+        case kD512:
+            attn_prefill_merge_k<kD512><<<grid, threads, 0, (cudaStream_t)stream>>>(
+                k, dst_slot, src_slot);
+            break;
+        default:
+            f.record(cudaErrorInvalidValue, INFERENCE_CUDA_STAGE_LAUNCH);
+            return f;
+    }
+    f.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    return f;
+}
+
 }  // namespace
 
 /* Floats of `part` for the rule above; the Rust side pins the same numbers
@@ -1967,16 +2072,20 @@ extern "C" int inference_cuda_attn_prefill_paged_launch(
     }
 }
 
+static bool valid_segmented(const inference_cuda_attn_prefill_args *a, void *stream) {
+    return stream != nullptr && valid(a, true) &&
+           inference_cuda_attn_prefill_part_floats(a->m, a->n_kv_head, a->head_dim,
+                                                  a->max_splits, a->n_head / a->n_kv_head) <=
+               (64u << 20) / sizeof(float);
+}
+
 extern "C" int inference_cuda_attn_prefill_part_launch(
     const inference_cuda_attn_prefill_args *a, int key_origin, int key_rows, int part_index,
     void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
-        if (stream == nullptr || !valid(a, true) ||
-            inference_cuda_attn_prefill_part_floats(a->m, a->n_kv_head, a->head_dim,
-                                                   a->max_splits, a->n_head / a->n_kv_head) >
-                (64u << 20) / sizeof(float) ||
-            key_origin < 0 || key_rows <= 0 || key_rows > a->cache_rows ||
+        if (!valid_segmented(a, stream) || key_origin < 0 || key_rows <= 0 ||
+            key_rows > a->cache_rows ||
             (long long)key_origin + key_rows > (long long)a->p0 + a->m ||
             part_index < 0 || part_index >= a->max_splits)
             return INFERENCE_CUDA_INVALID_ARGUMENT;
@@ -1997,14 +2106,28 @@ extern "C" int inference_cuda_attn_prefill_combine_launch(
     const inference_cuda_attn_prefill_args *a, void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
-        if (stream == nullptr || !valid(a, true) ||
-            inference_cuda_attn_prefill_part_floats(a->m, a->n_kv_head, a->head_dim,
-                                                   a->max_splits, a->n_head / a->n_kv_head) >
-                (64u << 20) / sizeof(float))
-            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        if (!valid_segmented(a, stream)) return INFERENCE_CUDA_INVALID_ARGUMENT;
         Args k = to_args(a);
         k.mode = 2;
         const Failure failure = enqueue(k, stream, a->kv_views);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_attn_prefill_merge_launch(
+    const inference_cuda_attn_prefill_args *a, int dst_slot, int src_slot, void *stream,
+    int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (!valid_segmented(a, stream) || dst_slot < 0 || dst_slot >= a->max_splits ||
+            src_slot < 0 || src_slot >= a->max_splits || dst_slot == src_slot)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        Args k = to_args(a);
+        k.mode = 3;
+        const Failure failure = enqueue_merge(k, dst_slot, src_slot, stream);
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
     } catch (...) {

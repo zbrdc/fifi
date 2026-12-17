@@ -1446,6 +1446,31 @@ impl CudaContext {
         self.attn_prefill_enqueue(stream, call, launch)
     }
 
+    /// Folds partial slot `src_slot` into `dst_slot` on the same stream using online-softmax
+    /// scaling and resets `src_slot` to the neutral empty-split state `(-inf, 0, 0)`.
+    pub(crate) fn attn_prefill_merge(
+        &self,
+        stream: &DeviceStream,
+        call: AttnPrefillCall<'_>,
+        dst_slot: usize,
+        src_slot: usize,
+    ) -> Result<(), EngError> {
+        if dst_slot >= call.split.max_splits
+            || src_slot >= call.split.max_splits
+            || dst_slot == src_slot
+        {
+            return Err(rule(
+                "segment",
+                "merge slots must be distinct and within max_splits",
+            ));
+        }
+        let launch = AttnPrefillLaunch::Merge {
+            dst_slot: to_int("dst_slot", dst_slot)?,
+            src_slot: to_int("src_slot", src_slot)?,
+        };
+        self.attn_prefill_enqueue(stream, call, launch)
+    }
+
     /// Combines every initialized segment slot on the same stream and gates once.
     pub(crate) fn attn_prefill_combine(
         &self,
