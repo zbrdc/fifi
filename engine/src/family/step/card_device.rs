@@ -167,6 +167,36 @@ impl CardDevice {
         self._dense_blocks = dense_blocks;
         self
     }
+
+    /// The rows of a window: every token through one multi-row trunk pass (`prefill`, the
+    /// production pooled trunk), each row's head read through the decode head
+    /// (`head_of_row`), not the batched heads a production pooled window draws
+    /// ([`PooledDeviceStep::step_parts_drawn`]); one token takes the served decode. The
+    /// window-parity sweep feeds this.
+    #[cfg(all(test, feature = "native-cuda"))]
+    pub(crate) fn window_rows(
+        &mut self,
+        tokens: &[u32],
+        pos: usize,
+    ) -> Result<Vec<Vec<f32>>, EngError> {
+        if tokens.len() < 2 {
+            return Ok(vec![self.logits(tokens[0], pos)?]);
+        }
+        self.after_decode_sync()?;
+        let rows = self.projector.rows(&self.embd, tokens)?;
+        self.step.note_dormant_tokens(pos, tokens)?;
+        self.step.prefill(&rows, pos)?;
+        let io = self.step.shortlist_io();
+        let mut out = Vec::with_capacity(tokens.len());
+        for row in 0..tokens.len() {
+            self.step.head_of_row(row)?;
+            out.push(crate::family::step::tail::read_logits_row(
+                io.stream, io.logits, io.vocab,
+            )?);
+        }
+        self.after_decode_sync()?;
+        Ok(out)
+    }
 }
 
 /// The served stepper over [`CardDevice`]: shared position/generation/failure tracking.

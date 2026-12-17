@@ -1644,6 +1644,41 @@ pub(super) fn run_stacks_down_cuda_with_policy(
     )
 }
 
+/// One resolved dispatch as the window-parity device tests read it: the row count, the kernels
+/// the pass took and the policy's reason.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DispatchNote {
+    pub(crate) rows: usize,
+    pub(crate) gate_up_grouped: bool,
+    pub(crate) down_grouped: bool,
+    pub(crate) reason: MoeDispatchReason,
+}
+
+#[cfg(test)]
+thread_local! {
+    static DISPATCH_NOTES: std::cell::RefCell<Vec<DispatchNote>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Takes the dispatch decisions this thread recorded since the last take, in call order.
+#[cfg(test)]
+pub(crate) fn take_dispatch_notes() -> Vec<DispatchNote> {
+    DISPATCH_NOTES.with_borrow_mut(std::mem::take)
+}
+
+#[cfg(test)]
+fn note_dispatch(rows: usize, gate_up: bool, down: bool, reason: MoeDispatchReason) {
+    DISPATCH_NOTES.with_borrow_mut(|notes| {
+        notes.push(DispatchNote {
+            rows,
+            gate_up_grouped: gate_up,
+            down_grouped: down,
+            reason,
+        })
+    });
+}
+
 /// Runs routed gate/up/activation/down projections using a pre-resolved [`MoeDispatchDecision`].
 /// When `weights_buf` is `Some`, zero-weight dummy/duplicate slots are excluded from grouped
 /// expert-bounds dispatch and their corresponding `sc.gate_up` / `sc.down` rows are zeroed so
@@ -1710,6 +1745,8 @@ fn run_stacks_down_cuda_with_decision_mode(
     let grouped_shape_ok = !io.exact && n_expert >= used;
     let gate_up = grouped_shape_ok && decision.gate_up;
     let down_grouped = grouped_shape_ok && decision.down;
+    #[cfg(test)]
+    note_dispatch(n, gate_up, down_grouped, decision.reason);
     tracing::trace!(
         operation = "moe_grouped_dispatch",
         resource = "moe_ffn",

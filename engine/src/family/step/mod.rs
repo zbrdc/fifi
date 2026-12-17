@@ -387,6 +387,10 @@ pub(crate) mod verify;
     )
 )]
 pub(crate) mod walk;
+/// Serial-versus-window parity sweep over any [`DeviceStep`]; the families' device tests
+/// call it with their steps.
+#[cfg(all(test, feature = "native-cuda"))]
+pub(crate) mod window_parity;
 
 /// The phase clock of a step: the device time and the host time of each phase, one shared
 /// timing event behind every mark. The clock itself builds with the CUDA backend; the phases
