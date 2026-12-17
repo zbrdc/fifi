@@ -124,7 +124,7 @@ impl<S: WeightSource> NemotronStack<S> {
     /// Switches the stack to hybrid decode: each routed expert is device-resident or CPU-served.
     /// Only a fresh stack may switch (nothing may have been decoded yet).
     pub(crate) fn enable_hybrid(&mut self, config: HybridConfig) -> Result<(), EngError> {
-        if self.hybrid.is_some() || self.working.is_some() {
+        if self.shared.hybrid.borrow().is_some() || self.working.is_some() {
             return Err(invalid(
                 "hybrid decode must be enabled once, before any token",
             ));
@@ -145,18 +145,22 @@ impl<S: WeightSource> NemotronStack<S> {
             if !runtime.residency.has_cold(layer) {
                 continue;
             }
-            let views = self.source.cpu_expert_layer(layer)?;
+            let views = self.shared.source.borrow_mut().cpu_expert_layer(layer)?;
             runtime.cpu.add_layer(layer, views);
         }
         runtime.gpu_resident_bytes = self.resident_bytes();
         runtime.load = started.elapsed();
-        self.hybrid = Some(runtime);
+        self.shared.hybrid.borrow_mut().replace(runtime);
         Ok(())
     }
 
     /// The hybrid's placement and per-token split; `None` on the sequential path.
     pub fn hybrid_report(&self) -> Option<HybridReport> {
-        self.hybrid.as_ref().map(HybridRuntime::report)
+        self.shared
+            .hybrid
+            .borrow()
+            .as_ref()
+            .map(HybridRuntime::report)
     }
 
     /// Whole-layer placement through the shared tier, fitted to the free VRAM.
@@ -167,11 +171,12 @@ impl<S: WeightSource> NemotronStack<S> {
     ) -> Result<Residency, EngError> {
         let e = self.spec.moe;
         let nominal = nominal_layer_bytes(e.routed_experts, e.moe_intermediate_size, e.latent_size);
-        let Self {
-            source, projector, ..
-        } = self;
-        let mut payloads = NemotronPayloads { source };
-        match projector {
+        let mut source = self.shared.source.borrow_mut();
+        let mut projector = self.shared.projector.borrow_mut();
+        let mut payloads = NemotronPayloads {
+            source: &mut *source,
+        };
+        match &mut *projector {
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             StackProjector::Cuda(cuda) => {
                 if let Some(stream) = cuda.stream_plan() {
@@ -208,7 +213,7 @@ impl<S: WeightSource> NemotronStack<S> {
 
     fn resident_bytes(&self) -> u64 {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        if let StackProjector::Cuda(cuda) = &self.projector {
+        if let StackProjector::Cuda(cuda) = &*self.shared.projector.borrow() {
             return cuda.resident_bytes();
         }
         0
@@ -233,15 +238,16 @@ impl<S: WeightSource> NemotronStack<S> {
         // (eliminates ~6.7 GiB of heap from the expert_cache).
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         let device_shared: Option<Vec<f32>> = {
-            if let StackProjector::Cuda(cuda) = &mut self.projector {
-                let up = self
-                    .source
+            let mut projector = self.shared.projector.borrow_mut();
+            if let StackProjector::Cuda(cuda) = &mut *projector {
+                let mut source = self.shared.source.borrow_mut();
+                let up = source
                     .expert_packed(layer, ExpertIndex::Shared, ExpertProjection::Up)
                     .ok();
-                let down = self
-                    .source
+                let down = source
                     .expert_packed(layer, ExpertIndex::Shared, ExpertProjection::Down)
                     .ok();
+                drop(source);
                 if let (Some(up), Some(down)) = (up, down) {
                     let _ = cuda.ensure_shared_resident(
                         layer,
@@ -294,15 +300,16 @@ impl<S: WeightSource> NemotronStack<S> {
             down: &shared_down,
         };
         let latent = e.latent_size as usize;
-        let Self {
-            hybrid, projector, ..
-        } = self;
-        let hybrid = hybrid
+        let shared_handle = std::rc::Rc::clone(&self.shared);
+        let mut hybrid_guard = shared_handle.hybrid.borrow_mut();
+        let hybrid = hybrid_guard
             .as_mut()
             .ok_or_else(|| invalid("CPU-routed MoE needs hybrid decode"))?;
+        let mut projector_guard = shared_handle.projector.borrow_mut();
+        let projector = &mut *projector_guard;
         // Borrowed once for the device-stream arm of the chunk closure below.
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        let source = &mut self.source;
+        let source = &shared_handle.source;
         let rows = hidden.shape().first().copied().unwrap_or(0);
         if rows > 1 {
             // The CPU pool preserves ascending-expert accumulation. The opted-in
@@ -349,10 +356,11 @@ impl<S: WeightSource> NemotronStack<S> {
                                     env,
                                 )
                         }) {
+                            let mut source = source.borrow_mut();
                             return super::streaming::gpu_stream_routed(
                                 cuda,
                                 hybrid,
-                                source,
+                                &mut *source,
                                 layer,
                                 self.spec.moe.routed_experts,
                                 xs,
@@ -451,8 +459,9 @@ impl<S: WeightSource> NemotronStack<S> {
         wall: std::time::Duration,
         device_before: super::DeviceSnapshot,
     ) {
-        let after = self.projector.device_snapshot();
-        let Some(hybrid) = self.hybrid.as_mut() else {
+        let after = self.shared.projector.borrow().device_snapshot();
+        let mut hybrid_guard = self.shared.hybrid.borrow_mut();
+        let Some(hybrid) = hybrid_guard.as_mut() else {
             return;
         };
         let mut split: TokenSplit = std::mem::take(&mut hybrid.current);

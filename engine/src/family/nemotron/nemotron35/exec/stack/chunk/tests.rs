@@ -251,10 +251,10 @@ fn nem35_chunk_mixed_nonzero_matches_sequential_and_decode() {
         sequential.prefill(&tokens).unwrap();
         chunked.prefill_chunked(&tokens, rows).unwrap();
         assert_same(&chunked, &sequential);
-        assert_eq!(sequential.source.routed, [0, 1, 2, 1, 0]);
+        assert_eq!(sequential.shared.source.borrow().routed, [0, 1, 2, 1, 0]);
         if rows == 16 {
             // One expert union for the whole chunk, not repeated one-token MoE.
-            assert_eq!(chunked.source.routed, [0, 1, 2]);
+            assert_eq!(chunked.shared.source.borrow().routed, [0, 1, 2]);
         }
         // The raw hidden history is gone with incremental K/V; nonzero
         // projected keys still prove the mamba block fed the attention.
@@ -350,10 +350,10 @@ fn nem35_chunk_failure_keeps_state_logits_and_prediction_atomic() {
     let mut expected = stack(12);
     actual.step(1).unwrap();
     expected.step(1).unwrap();
-    actual.source.fail_expert = Some(2);
+    actual.shared.source.borrow_mut().fail_expert = Some(2);
     assert!(actual.prefill_chunked(&[0, 2], 2).is_err());
     assert_same(&actual, &expected);
-    actual.source.fail_expert = None;
+    actual.shared.source.borrow_mut().fail_expert = None;
     actual.prefill_chunked(&[0, 2], 2).unwrap();
     expected.prefill(&[0, 2]).unwrap();
     assert_same(&actual, &expected);
@@ -363,7 +363,7 @@ fn nem35_chunk_failure_keeps_state_logits_and_prediction_atomic() {
     // A later failed chunk does not roll back earlier successfully committed chunks.
     let mut actual = stack(12);
     let mut expected = stack(12);
-    actual.source.fail_expert = Some(2);
+    actual.shared.source.borrow_mut().fail_expert = Some(2);
     assert!(actual.prefill_chunked(&[0, 1, 2], 2).is_err());
     expected.prefill(&[0, 1]).unwrap();
     assert_same(&actual, &expected);
@@ -371,7 +371,12 @@ fn nem35_chunk_failure_keeps_state_logits_and_prediction_atomic() {
     // Even a failure after every block (at the head) cannot publish partial state.
     let mut actual = stack(12);
     let expected = stack(12);
-    actual.source.dense.remove("language_model.lm_head.weight");
+    actual
+        .shared
+        .source
+        .borrow_mut()
+        .dense
+        .remove("language_model.lm_head.weight");
     assert!(actual.prefill_chunked(&[0, 1], 2).is_err());
     assert_same(&actual, &expected);
 }

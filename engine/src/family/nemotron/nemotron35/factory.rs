@@ -36,6 +36,10 @@ pub(crate) struct NemotronOptions {
     #[serde(default)]
     cache_entries: Option<usize>,
     prefill_chunk: u32,
+    /// Explicit concurrent sessions; omitted means one. Stage 1 steps rows sequentially
+    /// over shared weights with independent per-session recurrent and attention state.
+    #[serde(default)]
+    pub(crate) max_seqs: Option<u32>,
 }
 
 impl NemotronOptions {
@@ -72,6 +76,9 @@ impl NemotronOptions {
             return Err(config_error(
                 "prefill_chunk must be positive and at most context_limit",
             ));
+        }
+        if self.max_seqs == Some(0) {
+            return Err(config_error("max_seqs must be positive when given"));
         }
         Ok(())
     }
@@ -162,7 +169,9 @@ pub(crate) fn start_engine(
         let state = NemotronState::new(&spec, owned.context_limit)?;
         let source = LoaderWeightSource::open(&model, cache_entries)?;
         let stack = build_stack(admitted, spec, source, state)?;
-        NemotronExecutor::new(stack, eos)
+        let max_seqs = usize::try_from(owned.max_seqs.unwrap_or(1))
+            .map_err(|_| config_error("max_seqs exceeds host limits"))?;
+        NemotronExecutor::new_with_max_seqs(stack, eos, max_seqs)
     })?;
     Ok(StartedEngine {
         engine,
@@ -273,6 +282,25 @@ mod tests {
         assert!(check(zero_chunk).contains("prefill_chunk"));
         let over_chunk = r#"{"backend":"cpu_reference","context_limit":64,"cache_entries":1,"prefill_chunk":65}"#;
         assert!(check(over_chunk).contains("prefill_chunk"));
+    }
+
+    #[test]
+    fn max_seqs_is_positive_and_defaults_to_one() {
+        let default =
+            options(r#"{"backend":"cpu_reference","context_limit":64,"prefill_chunk":1}"#);
+        assert_eq!(default.max_seqs, None);
+        default
+            .check()
+            .expect("omitting max_seqs accepts the single-session default");
+        let over = options(
+            r#"{"backend":"cpu_reference","context_limit":64,"prefill_chunk":1,"max_seqs":2}"#,
+        );
+        assert_eq!(over.max_seqs, Some(2));
+        over.check()
+            .expect("an explicit positive max_seqs is accepted");
+        let zero =
+            r#"{"backend":"cpu_reference","context_limit":64,"prefill_chunk":1,"max_seqs":0}"#;
+        assert!(check(zero).contains("max_seqs"));
     }
 
     #[test]

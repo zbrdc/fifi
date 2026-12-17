@@ -5,6 +5,7 @@ mod stack;
 mod state;
 
 pub use hybrid::{GpuLayerPlan, HybridConfig, HybridReport, TokenSplit};
+pub(crate) use stack::NemotronFork;
 pub use stack::NemotronStack;
 pub use state::NemotronState;
 

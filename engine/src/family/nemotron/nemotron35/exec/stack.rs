@@ -1,4 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 use super::{
     ExpertIndex, ExpertProjection, NemotronExecSpec, NemotronState, WeightSource,
@@ -205,6 +209,7 @@ pub(super) enum HeadMode {
 }
 
 #[cfg(not(test))]
+#[derive(Clone, Copy)]
 struct GreedyHeadControl;
 #[cfg(not(test))]
 impl GreedyHeadControl {
@@ -217,6 +222,7 @@ impl GreedyHeadControl {
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy)]
 struct GreedyHeadControl(bool);
 #[cfg(test)]
 impl GreedyHeadControl {
@@ -309,23 +315,58 @@ fn top_two(logits: &[f32]) -> Option<TopTwo> {
 /// Each expert projection is validated against the execution geometry once per run, not per use:
 /// the checkpoint is read-only and identity-bound at admission, so a key that validated once
 /// keeps immutable bytes for the whole run. No backend activation quantization is performed.
+pub(crate) struct NemotronShared<S> {
+    source: RefCell<S>,
+    dense: RefCell<HashMap<String, Tensor>>,
+    /// Names that went FP8/BF16 device-resident: dense_weight caches a
+    /// dummy (not the decoded F32) for these; linear_by_name handles compute.
+    resident_loaded: RefCell<std::collections::HashSet<String>>,
+    trusted_experts: RefCell<HashSet<(u32, ExpertIndex, ExpertProjection)>>,
+    /// Cached expert weight tensors (shared expert etc.) — eliminates the
+    /// per-token mmap re-read that cost 242.5ms/layer (cpu_routed split).
+    expert_cache: RefCell<HashMap<(u32, ExpertIndex, ExpertProjection), Tensor>>,
+    projector: RefCell<StackProjector>,
+    hybrid: RefCell<Option<HybridRuntime>>,
+}
+
+/// Shared-weight fork source for creating additional sessions over one stack.
+pub(crate) struct NemotronFork<S> {
+    spec: NemotronExecSpec,
+    capacity: u32,
+    shared: Rc<NemotronShared<S>>,
+}
+
+impl<S: WeightSource> NemotronFork<S> {
+    pub(crate) fn new_stack(&self) -> Result<NemotronStack<S>, EngError> {
+        let state = NemotronState::new(&self.spec, self.capacity)?;
+        let layout = self.spec.canonical_state_layout(self.capacity)?;
+        let kv_state = crate::family::step::host_state::HostStepState::new(layout)
+            .map_err(|e| invalid(&format!("{e:?}")))?;
+        Ok(NemotronStack {
+            spec: self.spec.clone(),
+            shared: Rc::clone(&self.shared),
+            pristine: state,
+            working: None,
+            kv_state,
+            attn_visit_of_block: visit_slots(&self.spec),
+            logits: None,
+            head_hidden: None,
+            next_id: None,
+            greedy_head_control: GreedyHeadControl::new(),
+            resident_guard_fired: false,
+        })
+    }
+}
+
 pub struct NemotronStack<S> {
     spec: NemotronExecSpec,
-    source: S,
+    shared: Rc<NemotronShared<S>>,
     pristine: NemotronState,
     working: Option<NemotronState>,
-    /// Canonical [`crate::family::step::host_state::HostStepState`] backing the stack's
+    /// Canonical [`crate::family::step::host_state::HostStepState`] backing this session's
     /// incremental attention K/V planes and `step-state-v2` snapshot serialization.
     kv_state: crate::family::step::host_state::HostStepState,
     attn_visit_of_block: Vec<Option<usize>>,
-    dense: HashMap<String, Tensor>,
-    /// Names that went FP8/BF16 device-resident: dense_weight caches a
-    /// dummy (not the decoded F32) for these; linear_by_name handles compute.
-    resident_loaded: std::collections::HashSet<String>,
-    trusted_experts: HashSet<(u32, ExpertIndex, ExpertProjection)>,
-    /// Cached expert weight tensors (shared expert etc.) — eliminates the
-    /// per-token mmap re-read that cost 242.5ms/layer (cpu_routed split).
-    expert_cache: HashMap<(u32, ExpertIndex, ExpertProjection), Tensor>,
     logits: Option<Vec<f32>>,
     /// Post-`norm_f` hidden row saved when CUDA greedy argmax runs without downloading logits,
     /// allowing exact on-demand `lm_head` projection if the job transitions to host sampling or
@@ -334,8 +375,22 @@ pub struct NemotronStack<S> {
     next_id: Option<u32>,
     greedy_head_control: GreedyHeadControl,
     resident_guard_fired: bool,
-    projector: StackProjector,
-    hybrid: Option<HybridRuntime>,
+}
+
+fn visit_slots(spec: &NemotronExecSpec) -> Vec<Option<usize>> {
+    let mut next_visit = 0usize;
+    spec.blocks
+        .iter()
+        .map(|kind| {
+            if matches!(kind, super::super::NemotronBlockKind::Attention) {
+                let v = next_visit;
+                next_visit += 1;
+                Some(v)
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 impl<S: WeightSource> NemotronStack<S> {
@@ -403,39 +458,57 @@ impl<S: WeightSource> NemotronStack<S> {
         let layout = spec.canonical_state_layout(state.capacity)?;
         let kv_state = crate::family::step::host_state::HostStepState::new(layout)
             .map_err(|e| invalid(&format!("{e:?}")))?;
-        let mut next_visit = 0usize;
-        let attn_visit_of_block = spec
-            .blocks
-            .iter()
-            .map(|kind| {
-                if matches!(kind, super::super::NemotronBlockKind::Attention) {
-                    let v = next_visit;
-                    next_visit += 1;
-                    Some(v)
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let shared = Rc::new(NemotronShared {
+            source: RefCell::new(source),
+            dense: RefCell::new(HashMap::new()),
+            resident_loaded: RefCell::new(std::collections::HashSet::new()),
+            trusted_experts: RefCell::new(HashSet::new()),
+            expert_cache: RefCell::new(HashMap::new()),
+            projector: RefCell::new(projector),
+            hybrid: RefCell::new(None),
+        });
         Ok(Self {
+            attn_visit_of_block: visit_slots(&spec),
             spec,
-            source,
+            shared,
             pristine: state,
             working: None,
             kv_state,
-            attn_visit_of_block,
-            dense: HashMap::new(),
-            resident_loaded: std::collections::HashSet::new(),
-            trusted_experts: HashSet::new(),
-            expert_cache: HashMap::new(),
             logits: None,
             head_hidden: None,
             next_id: None,
             greedy_head_control: GreedyHeadControl::new(),
             resident_guard_fired: false,
-            projector,
-            hybrid: None,
         })
+    }
+
+    pub(crate) fn fork_handle(&self) -> NemotronFork<S> {
+        NemotronFork {
+            spec: self.spec.clone(),
+            capacity: self.pristine.capacity,
+            shared: Rc::clone(&self.shared),
+        }
+    }
+
+    /// Creates an independent state part over the same weights, expert caches and projector.
+    pub(crate) fn new_part(&self) -> Result<Self, EngError> {
+        let mut part = self.fork_handle().new_stack()?;
+        part.greedy_head_control = self.greedy_head_control;
+        Ok(part)
+    }
+
+    /// Exchanges the per-session state between two stacks that share one weight handle.
+    pub(crate) fn swap_part(&mut self, other: &mut Self) -> Result<(), EngError> {
+        if !Rc::ptr_eq(&self.shared, &other.shared) || self.spec != other.spec {
+            return Err(invalid("parts must share one model geometry"));
+        }
+        std::mem::swap(&mut self.pristine, &mut other.pristine);
+        std::mem::swap(&mut self.working, &mut other.working);
+        std::mem::swap(&mut self.kv_state, &mut other.kv_state);
+        std::mem::swap(&mut self.logits, &mut other.logits);
+        std::mem::swap(&mut self.head_hidden, &mut other.head_hidden);
+        std::mem::swap(&mut self.next_id, &mut other.next_id);
+        Ok(())
     }
 
     pub fn state(&self) -> &NemotronState {
@@ -477,7 +550,7 @@ impl<S: WeightSource> NemotronStack<S> {
     /// decode-time failures and count per-token fetches.
     #[cfg(test)]
     pub(crate) fn clear_expert_cache(&mut self) {
-        self.expert_cache.clear();
+        self.shared.expert_cache.borrow_mut().clear();
     }
 
     pub(crate) fn vocab_size(&self) -> u32 {
@@ -527,9 +600,13 @@ impl<S: WeightSource> NemotronStack<S> {
             "language_model.lm_head.weight",
             &[g.vocab_size, g.hidden_size],
         )?;
-        let out =
-            self.projector
-                .head(&head, hidden_row, g.vocab_size, g.hidden_size, want_logits)?;
+        let out = self.shared.projector.borrow_mut().head(
+            &head,
+            hidden_row,
+            g.vocab_size,
+            g.hidden_size,
+            want_logits,
+        )?;
         phase_record(3, head_start.elapsed());
         Ok(out)
     }
@@ -550,7 +627,9 @@ impl<S: WeightSource> NemotronStack<S> {
         // Hybrid (CPU-expert) only: the plain CUDA stack's multi-row MoE
         // would multiply rows x top-k pairs into nvfp4_matvec_batch_keyed,
         // which the packed path documents as zeroing at production shapes.
-        if matches!(self.projector, StackProjector::Cuda(_)) && self.hybrid.is_some() {
+        if matches!(&*self.shared.projector.borrow(), StackProjector::Cuda(_))
+            && self.shared.hybrid.borrow().is_some()
+        {
             let value = std::env::var_os("NEM35_CUDA_CHUNK_PREFILL");
             if let Some(rows) = chunk::parse_rows(value.as_deref())? {
                 return self.prefill_chunked(tokens, rows);
@@ -615,14 +694,14 @@ impl<S: WeightSource> NemotronStack<S> {
                             .and_then(|v| v.parse::<u64>().ok())
                     })
             });
-        if self.hybrid.is_none() {
+        if self.shared.hybrid.borrow().is_none() {
             let result = self.step_one(token, head_mode);
             self.resident_guard();
             self.report_io(io_before);
             return result;
         }
         let started = std::time::Instant::now();
-        let device_before = self.projector.device_snapshot();
+        let device_before = self.shared.projector.borrow().device_snapshot();
         let result = self.step_one(token, head_mode);
         self.resident_guard();
         self.finish_token_split(started.elapsed(), device_before);
@@ -656,7 +735,7 @@ impl<S: WeightSource> NemotronStack<S> {
             && !self.resident_guard_fired
         {
             self.resident_guard_fired = true;
-            if let StackProjector::Cuda(cuda) = &self.projector {
+            if let StackProjector::Cuda(cuda) = &*self.shared.projector.borrow() {
                 let f8_count = cuda.resident_f8_count();
                 let f8_bytes = cuda.resident_f8_bytes();
                 let shared_count = cuda.resident_shared_count();
@@ -830,7 +909,7 @@ impl<S: WeightSource> NemotronStack<S> {
                 // projections); count each layer.
                 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
                 if std::env::var_os("NEM35_DEVICE_CHAIN").is_some_and(|v| v == "1")
-                    && let StackProjector::Cuda(cuda) = &self.projector
+                    && let StackProjector::Cuda(cuda) = &*self.shared.projector.borrow()
                 {
                     cuda.count_mamba_step();
                 }
@@ -870,7 +949,7 @@ impl<S: WeightSource> NemotronStack<S> {
                         eps: g.layer_norm_epsilon as f32,
                         time_step_min: 0.001,
                     },
-                    &mut self.projector,
+                    &mut *self.shared.projector.borrow_mut(),
                     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
                     Some(&format!("{prefix}mixer.in_proj.weight")),
                     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -927,7 +1006,7 @@ impl<S: WeightSource> NemotronStack<S> {
                         g.num_key_value_heads,
                         g.head_dim,
                         g.layer_norm_epsilon as f32,
-                        &mut self.projector,
+                        &mut *self.shared.projector.borrow_mut(),
                         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
                         Some(&format!("{prefix}mixer.q_proj.weight")),
                         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -1034,12 +1113,12 @@ impl<S: WeightSource> NemotronStack<S> {
     }
 
     fn dense_weight(&mut self, name: &str, shape: &[u32]) -> Result<Tensor, EngError> {
-        if let Some(weight) = self.dense.get(name) {
-            return Ok(weight.clone());
+        if let Some(weight) = self.shared.dense.borrow().get(name).cloned() {
+            return Ok(weight);
         }
         let weight = {
             let _host_span = HostSpan::new("dense_acquire");
-            self.source.dense(name)?
+            self.shared.source.borrow_mut().dense(name)?
         };
         {
             let _host_span = HostSpan::new("dense_validation");
@@ -1049,9 +1128,11 @@ impl<S: WeightSource> NemotronStack<S> {
         // route to `f8_matvec` instead of re-uploading F32 every call.
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         if std::env::var_os("NEM35_RESIDENT_DENSE").is_some_and(|v| v == "1") {
-            let stored = self.source.dense_stored(name);
+            let stored = self.shared.source.borrow_mut().dense_stored(name);
             let ptr = weight.host_bytes().map(|b| b.as_ptr() as usize);
-            if let (StackProjector::Cuda(cuda), Some(ptr)) = (&mut self.projector, ptr) {
+            if let (StackProjector::Cuda(cuda), Some(ptr)) =
+                (&mut *self.shared.projector.borrow_mut(), ptr)
+            {
                 match stored {
                     Ok(StoredWeight::F8 {
                         codes,
@@ -1067,7 +1148,10 @@ impl<S: WeightSource> NemotronStack<S> {
                                 .is_ok()
                         {
                             cuda.link_f8_pointer(ptr, name);
-                            self.resident_loaded.insert(name.to_owned());
+                            self.shared
+                                .resident_loaded
+                                .borrow_mut()
+                                .insert(name.to_owned());
                         }
                     }
                     Ok(StoredWeight::Bf16 {
@@ -1093,7 +1177,7 @@ impl<S: WeightSource> NemotronStack<S> {
         // FP8/BF16 resident cache a 4-byte dummy (linear_by_name handles
         // compute). Latent/shared keep the real cache (their shapes are
         // needed for intermediate tensors in the moe forward).
-        let dummy_ok = self.resident_loaded.contains(name)
+        let dummy_ok = self.shared.resident_loaded.borrow().contains(name)
             && (name.contains("mixer.in_proj")
                 || name.contains("mixer.out_proj")
                 || name.contains("mixer.q_proj")
@@ -1109,14 +1193,17 @@ impl<S: WeightSource> NemotronStack<S> {
             // linear() routes to f8_linear even if linear_by_name misses.
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             if let (StackProjector::Cuda(cuda), Some(ptr)) = (
-                &mut self.projector,
+                &mut *self.shared.projector.borrow_mut(),
                 dummy.host_bytes().map(|b| b.as_ptr() as usize),
             ) {
                 cuda.link_f8_pointer(ptr, name);
             }
-            self.dense.insert(name.into(), dummy);
+            self.shared.dense.borrow_mut().insert(name.into(), dummy);
         } else {
-            self.dense.insert(name.into(), weight.clone());
+            self.shared
+                .dense
+                .borrow_mut()
+                .insert(name.into(), weight.clone());
         }
         Ok(weight)
     }
@@ -1144,9 +1231,9 @@ impl<S: WeightSource> NemotronStack<S> {
         // host-side routed cache would grow without bound and fight the
         // streaming tier.
         if matches!(index, ExpertIndex::Shared)
-            && let Some(cached) = self.expert_cache.get(&key)
+            && let Some(cached) = self.shared.expert_cache.borrow().get(&key).cloned()
         {
-            return Ok(cached.clone());
+            return Ok(cached);
         }
         let e = self.spec.moe;
         let (intermediate, width, acquire_region) = match index {
@@ -1168,16 +1255,22 @@ impl<S: WeightSource> NemotronStack<S> {
         };
         let weight = {
             let _host_span = HostSpan::new(acquire_region);
-            self.source.expert(layer, index, projection)?
+            self.shared
+                .source
+                .borrow_mut()
+                .expert(layer, index, projection)?
         };
         let key = (layer, index, projection);
-        if !self.trusted_experts.contains(&key) {
+        if !self.shared.trusted_experts.borrow().contains(&key) {
             let _host_span = HostSpan::new("expert_validation");
             validate(&weight, &shape)?;
-            self.trusted_experts.insert(key);
+            self.shared.trusted_experts.borrow_mut().insert(key);
         }
         if matches!(index, ExpertIndex::Shared) {
-            self.expert_cache.insert(key, weight.clone());
+            self.shared
+                .expert_cache
+                .borrow_mut()
+                .insert(key, weight.clone());
         }
         Ok(weight)
     }
@@ -1215,7 +1308,7 @@ impl<S: WeightSource> NemotronStack<S> {
             &router,
             &correction,
             config,
-            &mut self.projector,
+            &mut *self.shared.projector.borrow_mut(),
         )
         .map_err(block_error)?;
         if subop {
@@ -1223,11 +1316,13 @@ impl<S: WeightSource> NemotronStack<S> {
             t = std::time::Instant::now();
         }
         let picked: Vec<u32> = selected[0].iter().map(|pick| pick.index).collect();
-        match self
+        let coverage = self
+            .shared
             .hybrid
+            .borrow()
             .as_ref()
-            .map(|hybrid| hybrid.residency.coverage(layer, &picked))
-        {
+            .map(|hybrid| hybrid.residency.coverage(layer, &picked));
+        match coverage {
             Some(Coverage::Host) => {
                 if subop {
                     eprintln!("moe_subop coverage {:?}", t.elapsed());
@@ -1251,7 +1346,9 @@ impl<S: WeightSource> NemotronStack<S> {
             eprintln!("moe_subop coverage {:?}", t.elapsed());
             t = std::time::Instant::now();
         }
-        if self.source.has_packed_experts() && self.projector.supports_packed() {
+        if self.shared.source.borrow().has_packed_experts()
+            && self.shared.projector.borrow().supports_packed()
+        {
             // Packed experts skip the host expansion; the shared expert stays decoded.
             let shared_up = self.expert_weight(layer, ExpertIndex::Shared, ExpertProjection::Up)?;
             let shared_down =
@@ -1272,7 +1369,7 @@ impl<S: WeightSource> NemotronStack<S> {
             };
             // Both packed closures may read experts; only one runs per call,
             // so a shared RefCell gives each unique access when it executes.
-            let source = std::cell::RefCell::new(&mut self.source);
+            let source = Rc::clone(&self.shared);
             let gpu_routed = std::cell::Cell::new(std::time::Duration::ZERO);
             let mut project = |projector: &mut StackProjector,
                                index: ExpertIndex,
@@ -1298,7 +1395,10 @@ impl<S: WeightSource> NemotronStack<S> {
                 }
                 let packed = {
                     let _host_span = HostSpan::new("expert_packed_acquire");
-                    source.borrow_mut().expert_packed(layer, index, which)?
+                    source
+                        .source
+                        .borrow_mut()
+                        .expert_packed(layer, index, which)?
                 };
                 let values = projector.nvfp4_matvec_keyed(
                     key,
@@ -1337,9 +1437,11 @@ impl<S: WeightSource> NemotronStack<S> {
                         for (pair, &(index, which)) in requests.iter().enumerate() {
                             let packed = {
                                 let _host_span = HostSpan::new("expert_packed_acquire");
-                                source
-                                    .borrow_mut()
-                                    .expert_packed(layer_for_batch, index, which)?
+                                source.source.borrow_mut().expert_packed(
+                                    layer_for_batch,
+                                    index,
+                                    which,
+                                )?
                             };
                             let x = &inputs[pair * columns..(pair + 1) * columns];
                             let y = &mut outputs[pair * rows..(pair + 1) * rows];
@@ -1369,9 +1471,11 @@ impl<S: WeightSource> NemotronStack<S> {
                             }
                             let packed = {
                                 let _host_span = HostSpan::new("expert_packed_acquire");
-                                source
-                                    .borrow_mut()
-                                    .expert_packed(layer_for_batch, index, which)?
+                                source.source.borrow_mut().expert_packed(
+                                    layer_for_batch,
+                                    index,
+                                    which,
+                                )?
                             };
                             cuda.ensure_packed_resident(
                                 packed_cache_key(layer_for_batch, index, which),
@@ -1404,7 +1508,11 @@ impl<S: WeightSource> NemotronStack<S> {
             // restriction on the legacy batch kernel, or its grouped closure is unreachable.
             let per_pair = routed_per_pair(
                 std::env::var_os("NEM35_NO_BATCH").is_some_and(|v| v == "1"),
-                self.hybrid.as_ref().map(|hybrid| hybrid.gpu_batch),
+                self.shared
+                    .hybrid
+                    .borrow()
+                    .as_ref()
+                    .map(|hybrid| hybrid.gpu_batch),
                 std::env::var_os("NEM35_CUDA_GROUPED_EXPERTS").is_some_and(|v| v == "1"),
             );
             if per_pair {
@@ -1416,7 +1524,7 @@ impl<S: WeightSource> NemotronStack<S> {
                     &latent_down,
                     shared,
                     e.moe_intermediate_size as usize,
-                    &mut self.projector,
+                    &mut *self.shared.projector.borrow_mut(),
                     &mut project,
                     None,
                     None,
@@ -1432,7 +1540,7 @@ impl<S: WeightSource> NemotronStack<S> {
                     None,
                 )
                 .map_err(block_error);
-                if let Some(hybrid) = self.hybrid.as_mut() {
+                if let Some(hybrid) = self.shared.hybrid.borrow_mut().as_mut() {
                     hybrid.current.gpu_routed += gpu_routed.get();
                 }
                 return output;
@@ -1445,7 +1553,7 @@ impl<S: WeightSource> NemotronStack<S> {
                 &latent_down,
                 shared,
                 e.moe_intermediate_size as usize,
-                &mut self.projector,
+                &mut *self.shared.projector.borrow_mut(),
                 &mut project,
                 Some(&mut project_batch),
                 None,
@@ -1461,7 +1569,7 @@ impl<S: WeightSource> NemotronStack<S> {
                 None,
             )
             .map_err(block_error);
-            if let Some(hybrid) = self.hybrid.as_mut() {
+            if let Some(hybrid) = self.shared.hybrid.borrow_mut().as_mut() {
                 hybrid.current.gpu_routed += gpu_routed.get();
             }
             if subop {
@@ -1511,7 +1619,8 @@ impl<S: WeightSource> NemotronStack<S> {
             down: &shared_down,
         };
         // Keep the host wrapper exercised; CUDA must reuse the stack's selected context.
-        match &mut self.projector {
+        let mut projector = self.shared.projector.borrow_mut();
+        match &mut *projector {
             StackProjector::Host(_) => moe_apply_selected(
                 hidden,
                 &normalized,
@@ -1941,6 +2050,52 @@ mod expert_trust_tests {
             resumed.state().mamba_state(0).unwrap().1.host_bytes(),
             continuous.state().mamba_state(0).unwrap().1.host_bytes()
         );
+
+        // Independent parts over the same shared weights keep separate attention K/V.
+        let base_spec = spec.clone();
+        let source = || HybridSource;
+        let fresh = || {
+            NemotronStack::new(
+                base_spec.clone(),
+                source(),
+                NemotronState::new(&base_spec, 8).unwrap(),
+            )
+            .unwrap()
+        };
+        let base = fresh();
+        let mut part_a = base.new_part().expect("first part");
+        let mut part_b = base.new_part().expect("second part");
+        let mut solo_a = fresh();
+        let mut solo_b = fresh();
+        part_a.prefill(&[0]).unwrap();
+        solo_a.prefill(&[0]).unwrap();
+        part_b.prefill(&[1]).unwrap();
+        solo_b.prefill(&[1]).unwrap();
+        let mut next_a = 1;
+        let mut next_b = 2;
+        for _ in 0..2 {
+            let got_a = part_a.step(next_a).unwrap();
+            let want_a = solo_a.step(next_a).unwrap();
+            assert_eq!(got_a, want_a);
+            let got_b = part_b.step(next_b).unwrap();
+            let want_b = solo_b.step(next_b).unwrap();
+            assert_eq!(got_b, want_b);
+            next_a = (next_a + 1) % 3;
+            next_b = (next_b + 1) % 3;
+        }
+        assert_eq!(part_a.attention_keys(1), solo_a.attention_keys(1));
+        assert_eq!(part_b.attention_keys(1), solo_b.attention_keys(1));
+        let keys_a = part_a.attention_keys(1).unwrap().to_vec();
+        let keys_b = part_b.attention_keys(1).unwrap().to_vec();
+        assert_ne!(keys_a, keys_b, "sessions must not share attention K/V");
+        let snap_a = part_a.export_state_snapshot().unwrap();
+        let mut restored = base.new_part().expect("restored part");
+        restored.import_state_snapshot(&snap_a).unwrap();
+        assert_eq!(restored.attention_keys(1), part_a.attention_keys(1));
+        part_a.swap_part(&mut part_b).unwrap();
+        assert_eq!(part_a.attention_keys(1).unwrap(), keys_b);
+        assert_eq!(part_b.attention_keys(1).unwrap(), keys_a);
+        part_a.swap_part(&mut part_b).unwrap();
     }
 }
 

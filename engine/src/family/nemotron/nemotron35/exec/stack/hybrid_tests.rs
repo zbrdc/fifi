@@ -613,7 +613,14 @@ mod cuda {
             assert_eq!(stack.state().position(), 12);
             assert!(stack.last_prediction().is_some());
             assert_eq!(
-                stack.hybrid.as_ref().unwrap().stream_banks.is_some(),
+                stack
+                    .shared
+                    .hybrid
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .stream_banks
+                    .is_some(),
                 case == "gpu"
             );
             return;
@@ -839,15 +846,14 @@ mod cuda {
         let state = NemotronState::new(&spec, 16).unwrap();
         let mut fixture = Fixture::with_intermediate(intermediate);
         let ticket = streaming_admission(&mut fixture, rows);
-        let mut stack =
+        let stack =
             NemotronStack::new_cuda_hybrid(spec, fixture, state, ticket, cpu_only(2)).unwrap();
-        let super::super::NemotronStack {
-            hybrid,
-            projector,
-            source,
-            ..
-        } = &mut stack;
-        let hybrid = hybrid.as_mut().expect("hybrid runtime");
+        let mut hybrid_guard = stack.shared.hybrid.borrow_mut();
+        let hybrid = hybrid_guard.as_mut().expect("hybrid runtime");
+        let mut projector_guard = stack.shared.projector.borrow_mut();
+        let projector = &mut *projector_guard;
+        let mut source_guard = stack.shared.source.borrow_mut();
+        let source = &mut *source_guard;
         let got = match projector {
             super::super::StackProjector::Cuda(cuda) => {
                 let first = vec![
@@ -915,11 +921,16 @@ mod cuda {
             }
             _ => panic!("the cuda fixture must hold a CUDA projector"),
         };
+        drop(source_guard);
+        drop(projector_guard);
+        drop(hybrid_guard);
         let mut want = vec![0.0; xs.len()];
         let pick_refs: Vec<&[crate::expert_tier::ExpertPick]> =
             picks.iter().map(|row| row.as_slice()).collect();
         stack
+            .shared
             .hybrid
+            .borrow()
             .as_ref()
             .unwrap()
             .cpu
@@ -969,15 +980,14 @@ mod cuda {
         );
         let ticket = streaming_admission(&mut fixture, rows);
         let state = NemotronState::new(&spec(), rows as u32).unwrap();
-        let mut stack =
+        let stack =
             NemotronStack::new_cuda_hybrid(spec(), fixture, state, ticket, cpu_only(2)).unwrap();
-        let super::super::NemotronStack {
-            hybrid,
-            projector,
-            source,
-            ..
-        } = &mut stack;
-        let hybrid = hybrid.as_mut().expect("hybrid runtime");
+        let mut hybrid_guard = stack.shared.hybrid.borrow_mut();
+        let hybrid = hybrid_guard.as_mut().expect("hybrid runtime");
+        let mut projector_guard = stack.shared.projector.borrow_mut();
+        let projector = &mut *projector_guard;
+        let mut source_guard = stack.shared.source.borrow_mut();
+        let source = &mut *source_guard;
         let got = match projector {
             super::super::StackProjector::Cuda(cuda) => super::super::streaming::gpu_stream_routed(
                 cuda, hybrid, source, 1, EXPERTS, &xs, &picks,
@@ -985,11 +995,16 @@ mod cuda {
             .expect("the guarded device arm streams the layer"),
             _ => panic!("the cuda fixture must hold a CUDA projector"),
         };
+        drop(source_guard);
+        drop(projector_guard);
+        drop(hybrid_guard);
         let mut want = vec![0.0; xs.len()];
         let pick_refs: Vec<&[crate::expert_tier::ExpertPick]> =
             picks.iter().map(|row| row.as_slice()).collect();
         stack
+            .shared
             .hybrid
+            .borrow()
             .as_ref()
             .unwrap()
             .cpu

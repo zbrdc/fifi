@@ -402,6 +402,46 @@ fn cuda_stack_matches_cpu_across_prefill_and_decode() {
 }
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[test]
+fn cuda_shared_stack_parts_keep_independent_state_and_match_solo() {
+    let _gpu = super::gpu_test_lock();
+    if !cuda_device_present() {
+        return;
+    }
+    let base = cuda_stack();
+    let mut part_a = base.new_part().unwrap();
+    let mut part_b = base.new_part().unwrap();
+    let mut cpu_a = cpu_stack();
+    let mut cpu_b = cpu_stack();
+
+    part_a.prefill(&[0, 1]).unwrap();
+    cpu_a.prefill(&[0, 1]).unwrap();
+    part_b.prefill(&[2, 0, 1]).unwrap();
+    cpu_b.prefill(&[2, 0, 1]).unwrap();
+    assert_cuda_head(&cpu_a, &part_a);
+    assert_cuda_head(&cpu_b, &part_b);
+    assert_cuda_state(&cpu_a, &part_a);
+    assert_cuda_state(&cpu_b, &part_b);
+
+    for _ in 0..3 {
+        assert_eq!(part_a.next_token().unwrap(), cpu_a.next_token().unwrap());
+        assert_cuda_head(&cpu_a, &part_a);
+        assert_cuda_state(&cpu_a, &part_a);
+        assert_eq!(part_b.next_token().unwrap(), cpu_b.next_token().unwrap());
+        assert_cuda_head(&cpu_b, &part_b);
+        assert_cuda_state(&cpu_b, &part_b);
+    }
+
+    part_a.swap_part(&mut part_b).unwrap();
+    assert_cuda_head(&cpu_b, &part_a);
+    assert_cuda_state(&cpu_b, &part_a);
+    assert_cuda_head(&cpu_a, &part_b);
+    assert_cuda_state(&cpu_a, &part_b);
+    assert_eq!(part_a.next_token().unwrap(), cpu_b.next_token().unwrap());
+    assert_eq!(part_b.next_token().unwrap(), cpu_a.next_token().unwrap());
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
 fn cuda_stack() -> NemotronStack<NonzeroMixedSource> {
     let spec = cuda_fixture_spec();
     let mut source = NonzeroMixedSource::new();

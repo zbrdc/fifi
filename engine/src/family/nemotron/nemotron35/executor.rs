@@ -5,7 +5,7 @@
 
 use std::{marker::PhantomData, sync::atomic::Ordering};
 
-use super::exec::{NemotronStack, WeightSource};
+use super::exec::{NemotronFork, NemotronStack, WeightSource};
 use crate::{
     EngError,
     family::executor::{ExecutorOps, GenerationState},
@@ -40,7 +40,9 @@ pub(crate) struct NemotronExecutor<S> {
     eos: Vec<u32>,
     vocab_size: u32,
     context_limit: usize,
+    max_seqs: usize,
     ledger: std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    fork: NemotronFork<S>,
     source: PhantomData<fn() -> S>,
 }
 
@@ -49,6 +51,17 @@ impl<S: WeightSource> NemotronExecutor<S> {
         stack: NemotronStack<S>,
         eos: Vec<u32>,
     ) -> Result<(Self, NemotronSession<S>), EngError> {
+        Self::new_with_max_seqs(stack, eos, 1)
+    }
+
+    pub(crate) fn new_with_max_seqs(
+        stack: NemotronStack<S>,
+        eos: Vec<u32>,
+        max_seqs: usize,
+    ) -> Result<(Self, NemotronSession<S>), EngError> {
+        if max_seqs == 0 {
+            return Err(bad("max_seqs must be positive"));
+        }
         let vocab_size = stack.vocab_size();
         let context_limit = usize::try_from(stack.context_capacity())
             .map_err(|_| bad("context capacity exceeds host limits"))?;
@@ -63,12 +76,15 @@ impl<S: WeightSource> NemotronExecutor<S> {
         }
         let ledger = crate::family::mem::resource_ledger::ResourceLedger::host_arc();
         stack.bind_resource_ledger(&ledger);
+        let fork = stack.fork_handle();
         Ok((
             Self {
                 eos,
                 vocab_size,
                 context_limit,
+                max_seqs,
                 ledger,
+                fork,
                 source: PhantomData,
             },
             NemotronSession {
@@ -230,6 +246,41 @@ impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
     /// logprobs, sample capture, and active grammar masks draw through `Sampler::sample`.
     fn enforces_output_constraints(&self) -> bool {
         true
+    }
+
+    fn max_seqs(&self) -> usize {
+        self.max_seqs
+    }
+
+    fn new_session(&mut self) -> Result<Self::Session, EngError> {
+        let stack = self.fork.new_stack()?;
+        stack.bind_resource_ledger(&self.ledger);
+        Ok(NemotronSession {
+            stack,
+            history: Vec::new(),
+            finished: false,
+        })
+    }
+
+    fn decode_window(
+        &mut self,
+        sessions: &mut [&mut Self::Session],
+        generations: &mut [&mut GenerationState],
+    ) -> Result<Vec<std::result::Result<DecodeBatch, EngError>>, EngError> {
+        if sessions.is_empty()
+            || sessions.len() != generations.len()
+            || sessions.len() > self.max_seqs
+        {
+            return Err(bad(
+                "a decode window needs equal nonempty slices within max_seqs",
+            ));
+        }
+        // Stage 1 steps each row's exact one-row path in row order over the shared weights.
+        let mut results = Vec::with_capacity(sessions.len());
+        for (session, generation) in sessions.iter_mut().zip(generations.iter_mut()) {
+            results.push(self.decode(&mut **session, &mut **generation));
+        }
+        Ok(results)
     }
 
     fn history<'s>(&self, st: &'s Self::Session) -> &'s [u32] {
@@ -756,6 +807,71 @@ mod tests {
             job.sampler.grammar_state_digest(),
             oracle_job.sampler.grammar_state_digest()
         );
+    }
+
+    #[test]
+    fn shared_stack_sessions_step_independently_through_decode_window() {
+        let control = Arc::new(Mutex::new(Control::default()));
+        let (mut exec, mut first) =
+            NemotronExecutor::new_with_max_seqs(stack(8, control, false), vec![3], 2).unwrap();
+        assert_eq!(exec.max_seqs(), 2);
+        let mut second = exec.new_session().unwrap();
+        let (mut solo_a_exec, mut solo_a, _) = adapter(8, &[3], false);
+        let (mut solo_b_exec, mut solo_b, _) = adapter(8, &[3], false);
+        assert!(matches!(
+            NemotronExecutor::new_with_max_seqs(
+                stack(8, Arc::new(Mutex::new(Control::default())), false),
+                vec![3],
+                0
+            ),
+            Err(EngError::BadRequest(_))
+        ));
+
+        exec.prefill(&mut first, &[0]).unwrap();
+        exec.prefill(&mut second, &[1]).unwrap();
+        solo_a_exec.prefill(&mut solo_a, &[0]).unwrap();
+        solo_b_exec.prefill(&mut solo_b, &[1]).unwrap();
+        let mut generation_a = generation();
+        let mut generation_b = generation();
+        let mut solo_generation_a = generation();
+        let mut solo_generation_b = generation();
+        for _ in 0..2 {
+            let batches = exec
+                .decode_window(
+                    &mut [&mut first, &mut second],
+                    &mut [&mut generation_a, &mut generation_b],
+                )
+                .unwrap();
+            assert_eq!(batches.len(), 2);
+            assert_eq!(
+                batches[0].as_ref().unwrap(),
+                &solo_a_exec
+                    .decode(&mut solo_a, &mut solo_generation_a)
+                    .unwrap()
+            );
+            assert_eq!(
+                batches[1].as_ref().unwrap(),
+                &solo_b_exec
+                    .decode(&mut solo_b, &mut solo_generation_b)
+                    .unwrap()
+            );
+        }
+        assert_eq!(exec.history(&first), solo_a_exec.history(&solo_a));
+        assert_eq!(exec.history(&second), solo_b_exec.history(&solo_b));
+        assert_eq!(
+            first.stack.state().position(),
+            solo_a.stack.state().position()
+        );
+        assert_eq!(
+            second.stack.state().position(),
+            solo_b.stack.state().position()
+        );
+        let mut one_session = [&mut first];
+        let mut two_generations = [&mut generation_a, &mut generation_b];
+        assert!(matches!(
+            exec.decode_window(&mut one_session, &mut two_generations),
+            Err(EngError::BadRequest(_))
+        ));
     }
 
     fn generation() -> GenerationState {
