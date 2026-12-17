@@ -2,7 +2,7 @@
 //! function of the pending token, so a row's tokens cannot depend on the window it rode in, and
 //! every test compares a window against solo runs.
 
-use super::{WindowRows, decode_window};
+use super::{WindowRows, decode_window, window_chunk_ranges};
 use crate::EngError;
 use crate::family::executor::{ExecutorOps, GenerationState};
 use crate::family::sampler::{Sampler, SamplingParams};
@@ -383,11 +383,10 @@ fn every_window_size_through_sixteen_matches_solo_and_obeys_the_exact_chunk_boun
     ];
     for row_count in 1..=16 {
         let prompts = &prompts[..row_count];
-        let expected: Vec<usize> =
-            crate::family::decode_step::window::window_chunk_ranges(row_count)
-                .into_iter()
-                .map(|(_, len)| len)
-                .collect();
+        let expected: Vec<usize> = window_chunk_ranges(row_count)
+            .into_iter()
+            .map(|(_, len)| len)
+            .collect();
         assert!(expected.iter().all(|&len| len <= 8));
         for device_draw in [false, true] {
             let mut family = Rows::new(16);

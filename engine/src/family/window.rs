@@ -25,7 +25,6 @@
 //!    results stand.
 
 use crate::EngError;
-use crate::family::decode_step::window::{WINDOW_MAX_ROWS, window_chunk_ranges};
 use crate::family::executor::{ExecutorOps, GenerationState};
 use crate::family::sampler::Sampler;
 use crate::family::session::{
@@ -35,6 +34,40 @@ use crate::tokenizer::DecodeBatch;
 use std::sync::atomic::Ordering;
 
 type Result<T> = std::result::Result<T, EngError>;
+
+/// Maximum sequences stepped together in one exact batched decode window. This is the shared
+/// [`crate::family::step::EXACT_BATCH_ROWS`] contract, not a performance heuristic:
+/// every caller is chunked into windows at or below the proven row-invariant kernel width.
+/// Raising it requires first extending the backend conformance tests to the new width.
+pub(crate) const WINDOW_MAX_ROWS: usize = crate::family::step::EXACT_BATCH_ROWS;
+
+/// Splits `total` concurrent rows into `(start, len)` sub-windows of `2..=WINDOW_MAX_ROWS`
+/// (except when `total < 2`, which returns `[(0, total)]` or empty). Avoids stranding a
+/// trailing 1-row chunk when `total > WINDOW_MAX_ROWS` by borrowing one row from the previous
+/// chunk (`9 -> [(0, 7), (7, 2)]`, `17 -> [(0, 8), (8, 7), (15, 2)]`).
+pub(crate) fn window_chunk_ranges(total: usize) -> Vec<(usize, usize)> {
+    if total == 0 {
+        return Vec::new();
+    }
+    if total <= WINDOW_MAX_ROWS {
+        return vec![(0, total)];
+    }
+    let mut out = Vec::with_capacity(total.div_ceil(WINDOW_MAX_ROWS));
+    let mut start = 0;
+    while start < total {
+        let rem = total - start;
+        let len = if rem <= WINDOW_MAX_ROWS {
+            rem
+        } else if rem == WINDOW_MAX_ROWS + 1 {
+            WINDOW_MAX_ROWS - 1
+        } else {
+            WINDOW_MAX_ROWS
+        };
+        out.push((start, len));
+        start += len;
+    }
+    out
+}
 
 /// What a family supplies to run its windows through [`decode_window`].
 pub(crate) trait WindowRows: ExecutorOps {

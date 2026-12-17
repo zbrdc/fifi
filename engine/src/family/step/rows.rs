@@ -861,13 +861,7 @@ impl<'a, D: Device> Map<'a, D> {
     }
 }
 
-/// Shared exact-batch row contract. Up to this many rows the shared decode paths use
-/// row-invariant arithmetic proven bit-exact against one-row serial execution (the
-/// multi-column decode matvec covers 1..=8 columns and the fused SwiGLU q8 kernel covers
-/// 1..=8 slots). Every row-dependent decode threshold stays at or below this width until a
-/// backend conformance test extends the contract. Shared decode windows chunk larger totals
-/// into sub-windows of at most this many rows, so no shared-window caller can bypass it.
-pub(crate) const EXACT_BATCH_ROWS: usize = 8;
+pub(crate) use super::EXACT_BATCH_ROWS;
 /// The most rows of a chunk whose every projection goes through the matvec: up to four
 /// activation columns it reads the weights once and gives every column the bits of a
 /// one-column launch. On an RTX 3090 its weight sweep took 1.06 times one column at two columns
@@ -6012,6 +6006,8 @@ mod exact_batch_contract_tests {
         assert_eq!(VERIFY_WINDOW_ROWS, EXACT_BATCH_ROWS);
         #[cfg(feature = "native-cuda")]
         assert_eq!(MATVEC_ROWS, EXACT_BATCH_ROWS);
-        assert!(FEW_ROWS <= EXACT_BATCH_ROWS);
+        const {
+            assert!(FEW_ROWS <= EXACT_BATCH_ROWS);
+        }
     }
 }

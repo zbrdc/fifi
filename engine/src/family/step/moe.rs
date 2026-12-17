@@ -9,6 +9,7 @@
 
 use std::sync::OnceLock;
 
+use super::EXACT_BATCH_ROWS;
 #[cfg(feature = "native-cuda")]
 use super::experts::Picks;
 #[cfg(any(
@@ -20,7 +21,7 @@ use super::ffn;
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
-use super::rows::{DefaultBuffer, DefaultDevice, Device, EXACT_BATCH_ROWS, Out, Rows, StepIo, q8};
+use super::rows::{DefaultBuffer, DefaultDevice, Device, Out, Rows, StepIo, q8};
 #[cfg(any(
     feature = "native-cuda",
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
@@ -4038,7 +4039,9 @@ mod exact_batch_contract_tests {
     #[test]
     fn grouped_and_fused_moe_boundaries_stay_above_the_exact_row_contract() {
         assert_eq!(GROUPED_FROM, EXACT_BATCH_ROWS + 1);
-        assert!(GROUPED_FROM > 8);
+        const {
+            assert!(GROUPED_FROM > 8);
+        }
         assert_eq!(EXACT_BATCH_ROWS, 8);
     }
 }

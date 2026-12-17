@@ -18,11 +18,7 @@ use crate::kernels::cuda::{
     },
 };
 
-/// Maximum sequences stepped together in one exact batched decode window. This is the shared
-/// [`crate::family::step::rows::EXACT_BATCH_ROWS`] contract, not a performance heuristic:
-/// every caller is chunked into windows at or below the proven row-invariant kernel width.
-/// Raising it requires first extending the backend conformance tests to the new width.
-pub(crate) const WINDOW_MAX_ROWS: usize = crate::family::step::rows::EXACT_BATCH_ROWS;
+pub(crate) use crate::family::window::{WINDOW_MAX_ROWS, window_chunk_ranges};
 
 /// Environment switch for Qwen3.6 batched multi-sequence decode windows (enabled by default;
 /// set `Q36_BATCHED_WINDOW=0` / `false` / `off` / `no` to fall back to time-sliced decode).
@@ -32,34 +28,6 @@ pub(crate) const BATCHED_WINDOW_VAR: &str = "Q36_BATCHED_WINDOW";
 /// `off`, or `no` (case-insensitive).
 pub(crate) fn batched_window_enabled(value: Option<&str>) -> bool {
     value.is_none_or(|raw| crate::env_switch::parse_bool_word(raw, true) != Some(false))
-}
-
-/// Splits `total` concurrent rows into `(start, len)` sub-windows of `2..=WINDOW_MAX_ROWS`
-/// (except when `total < 2`, which returns `[(0, total)]` or empty). Avoids stranding a
-/// trailing 1-row chunk when `total > WINDOW_MAX_ROWS` by borrowing one row from the previous
-/// chunk (`17 -> [(0, 15), (15, 2)]`).
-pub(crate) fn window_chunk_ranges(total: usize) -> Vec<(usize, usize)> {
-    if total == 0 {
-        return Vec::new();
-    }
-    if total <= WINDOW_MAX_ROWS {
-        return vec![(0, total)];
-    }
-    let mut out = Vec::with_capacity(total.div_ceil(WINDOW_MAX_ROWS));
-    let mut start = 0;
-    while start < total {
-        let rem = total - start;
-        let len = if rem <= WINDOW_MAX_ROWS {
-            rem
-        } else if rem == WINDOW_MAX_ROWS + 1 {
-            WINDOW_MAX_ROWS - 1
-        } else {
-            WINDOW_MAX_ROWS
-        };
-        out.push((start, len));
-        start += len;
-    }
-    out
 }
 
 /// Capacity rung for [`WindowScratch`]: 4 or 8 rows so modest concurrency pays only for what

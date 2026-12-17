@@ -392,6 +392,14 @@ pub(crate) mod walk;
 #[cfg(all(test, feature = "native-cuda"))]
 pub(crate) mod window_parity;
 
+/// Shared exact-batch row contract. Up to this many rows the shared decode paths use
+/// row-invariant arithmetic proven bit-exact against one-row serial execution (the
+/// multi-column decode matvec covers 1..=8 columns and the fused SwiGLU q8 kernel covers
+/// 1..=8 slots). Every row-dependent decode threshold stays at or below this width until a
+/// backend conformance test extends the contract. Shared decode windows chunk larger totals
+/// into sub-windows of at most this many rows, so no shared-window caller can bypass it.
+pub(crate) const EXACT_BATCH_ROWS: usize = 8;
+
 /// The phase clock of a step: the device time and the host time of each phase, one shared
 /// timing event behind every mark. The clock itself builds with the CUDA backend; the phases
 /// and their totals are plain host code.
