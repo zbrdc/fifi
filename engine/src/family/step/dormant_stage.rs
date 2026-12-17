@@ -835,7 +835,7 @@ pub(crate) struct NvmeSpillFile {
     read_requests: u64,
     write_amplification_bytes: u64,
     read_amplification_bytes: u64,
-    read_recycle_pool: std::sync::Mutex<Vec<Vec<u8>>>,
+    read_recycle_pool: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     #[cfg(test)]
     inject_write_failure: bool,
     #[cfg(test)]
@@ -1861,7 +1861,7 @@ impl NvmeSpillFile {
             read_requests: 0,
             write_amplification_bytes: 0,
             read_amplification_bytes: 0,
-            read_recycle_pool: std::sync::Mutex::new(Vec::new()),
+            read_recycle_pool: Arc::new(std::sync::Mutex::new(Vec::new())),
             #[cfg(test)]
             inject_write_failure: false,
             #[cfg(test)]
@@ -2615,16 +2615,22 @@ impl NvmeSpillFile {
     }
 
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
-    pub(crate) fn read_blocks_batch(
+    fn read_blocks_batch_plan(
         &mut self,
         requests: &[(usize, ChunkId)],
-    ) -> Result<Vec<(usize, usize, ParkedPayload)>, EngError> {
+    ) -> Result<
+        Option<(
+            NvmeBatchReadPlan,
+            crate::family::session_park::CoalescedSlabReadSummary,
+        )>,
+        EngError,
+    > {
         if requests.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let plan = self.prepare_blocks_batch(requests);
         if plan.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let summary = match self.execute_blocks_batch_readonly(&plan) {
             Ok(s) => s,
@@ -2634,7 +2640,56 @@ impl NvmeSpillFile {
             }
         };
         self.record_read_stats(NvmeBatchReadStats::from_summary(&summary));
+        Ok(Some((plan, summary)))
+    }
 
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn read_blocks_batch_zero_copy(
+        &mut self,
+        requests: &[(usize, ChunkId)],
+    ) -> Result<
+        Vec<(
+            usize,
+            usize,
+            crate::family::session_park::VerifiedBlockBytes,
+        )>,
+        EngError,
+    > {
+        let Some((plan, summary)) = self.read_blocks_batch_plan(requests)? else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(plan.meta_by_req.len());
+        for run in summary.runs {
+            let shared_run = Arc::new(crate::family::session_park::SlabRunBuffer::new(
+                run.buf,
+                Some(Arc::clone(&self.read_recycle_pool)),
+            ));
+            for (local_idx, off, len) in run.items {
+                let (req_idx, _block_idx, _cid, valid_tokens, _digest) =
+                    plan.meta_by_req[local_idx];
+                out.push((
+                    req_idx,
+                    valid_tokens,
+                    crate::family::session_park::VerifiedBlockBytes::SlabSlice {
+                        run: Arc::clone(&shared_run),
+                        off,
+                        len,
+                    },
+                ));
+            }
+        }
+        out.sort_unstable_by_key(|(req_idx, _, _)| *req_idx);
+        Ok(out)
+    }
+
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn read_blocks_batch(
+        &mut self,
+        requests: &[(usize, ChunkId)],
+    ) -> Result<Vec<(usize, usize, ParkedPayload)>, EngError> {
+        let Some((plan, summary)) = self.read_blocks_batch_plan(requests)? else {
+            return Ok(Vec::new());
+        };
         let mut out = Vec::with_capacity(plan.meta_by_req.len());
         let mut recycled_runs = Vec::with_capacity(summary.runs.len());
         for run in summary.runs {
@@ -4273,7 +4328,8 @@ impl DormantRecallStage {
             }
 
             // Demotions have finished freeing/zeroing any aliased physical slots, so now recall
-            // peer-resident promotions via P2P (or ParkStore/NVMe if a full-slab demote spilled them).
+            // peer-resident promotions via P2P (or batch-coalesced ParkStore/NVMe if spilled).
+            let mut peer_fallback_promotions: Vec<(usize, ChunkId)> = Vec::new();
             for (block_idx, chunk_id) in peer_promotions {
                 let still_in_peer = self
                     .peer
@@ -4296,14 +4352,17 @@ impl DormantRecallStage {
                     stats.peer_promoted_blocks += 1;
                     stats.recalled_bytes += recalled_bytes;
                 } else {
-                    let (mut spilled_fetch, extra_keys) =
-                        self.fetch_promoted_payloads(&[(block_idx, chunk_id)])?;
-                    for key in &extra_keys {
-                        let _ = self.store.set_pinned(key, true);
-                    }
-                    promoted_ram_keys.extend(extra_keys);
-                    fetched_promotions.append(&mut spilled_fetch);
+                    peer_fallback_promotions.push((block_idx, chunk_id));
                 }
+            }
+            if !peer_fallback_promotions.is_empty() {
+                let (mut spilled_fetch, extra_keys) =
+                    self.fetch_promoted_payloads(&peer_fallback_promotions)?;
+                for key in &extra_keys {
+                    let _ = self.store.set_pinned(key, true);
+                }
+                promoted_ram_keys.extend(extra_keys);
+                fetched_promotions.append(&mut spilled_fetch);
             }
 
             if fetched_promotions.is_empty() {
@@ -4319,23 +4378,29 @@ impl DormantRecallStage {
             }
 
             let mut pinned_off = 0;
+            let mut h2d_entries: Vec<(Vec<BlockSlice>, usize)> = Vec::with_capacity(restored.len());
             for entry in &restored {
                 self.pinned.write(pinned_off, &entry.payload)?;
                 pinned_off += entry.payload.len();
+                h2d_entries.push((entry.slices.clone(), entry.payload.len()));
             }
+            let restored_count = h2d_entries.len();
+            // Drop borrowed SlabRunBuffer / Ram refs right after writing pinned memory so coalesced
+            // run buffers return to NvmeSpillFile::read_recycle_pool before async H2D DMA.
+            drop(restored);
             // Order copy_stream H2D writes strictly after prior compute_stream reads/zeros.
             compute_stream.record(&self.sync_event)?;
             self.copy_stream.wait(&self.sync_event)?;
             let mut pinned_off = 0;
-            for entry in &restored {
+            for (slices, payload_len) in &h2d_entries {
                 let mut slice_off = pinned_off;
-                for slice in &entry.slices {
+                for slice in slices {
                     let (buf, base) = planes[slice.plane_idx];
                     let dst = buf.range(base + slice.byte_offset, slice.byte_len)?;
                     ctx.copy_from_pinned(&self.copy_stream, &mut self.pinned, slice_off, dst)?;
                     slice_off += slice.byte_len;
                 }
-                pinned_off += entry.payload.len();
+                pinned_off += payload_len;
             }
             self.copy_stream.record(&self.sync_event)?;
 
@@ -4345,7 +4410,7 @@ impl DormantRecallStage {
                 self.pinned.wait(&self.sync_event)?;
             }
 
-            stats.promoted_blocks += restored.len();
+            stats.promoted_blocks += restored_count;
             stats.recalled_bytes += total_recall_bytes;
             stats.stalled = stalled;
             Ok(stats)
@@ -4493,19 +4558,7 @@ impl DormantRecallStage {
     /// Packs a contiguous run of `dst_phys_block` entries (`run[i]` at `start_phys + i`, where all
     /// preceding entries are full `block_tokens` blocks) into `pinned` in slab-major
     /// `(plane_idx, head_idx)` order so every `(plane, head)` across the entire run is one single
-    /// contiguous H2D copy. Returns the exact `total_bytes` written starting at `pinned_offset`.
-    fn pack_slab_major_run(
-        dev_layout: &BlockPlaneLayout,
-        run: &[(usize, Arc<ParkedPayload>)],
-        dst: &mut [u8],
-    ) -> Result<usize, EngError> {
-        let slices: Vec<(usize, &[u8])> = run
-            .iter()
-            .map(|(vt, p)| (*vt, p.kv_rows.as_slice()))
-            .collect();
-        Self::pack_slab_major_run_slices(dev_layout, &slices, dst)
-    }
-
+    /// contiguous H2D copy. Returns the exact `total_bytes` written starting at `dst` start.
     fn pack_slab_major_run_slices(
         dev_layout: &BlockPlaneLayout,
         run: &[(usize, &[u8])],
@@ -4701,7 +4754,7 @@ impl DormantRecallStage {
                 "missing parked payload for block {block_idx} during readonly export"
             ))
         })?;
-        Ok(payload.kv_rows.clone())
+        Ok(payload.as_slice().to_vec())
     }
 
     /// Stages a batch of cold parked blocks `(logical_block_idx, chunk_id, dst_phys_block)` into
@@ -4731,7 +4784,7 @@ impl DormantRecallStage {
             start_phys: usize,
             total_tokens: usize,
             total_bytes: usize,
-            entries: Vec<(usize, Arc<ParkedPayload>)>,
+            entries: Vec<(usize, crate::family::session_park::VerifiedBlockBytes)>,
         }
         let mut runs: Vec<SlabRun> = Vec::new();
         let mut total_blocks = 0usize;
@@ -4740,10 +4793,10 @@ impl DormantRecallStage {
             blocks.iter().zip(resolved)
         {
             let expected_len = self.layout.block_payload_bytes(valid_tokens)?;
-            if payload.kv_rows.len() != expected_len {
+            if payload.len() != expected_len {
                 return Err(EngError::Checkpoint(format!(
                     "dormant_stage: cold wave block {block_idx} byte length {} != expected {expected_len}",
-                    payload.kv_rows.len()
+                    payload.len()
                 )));
             }
             let can_extend = runs.last().is_some_and(|r| {
@@ -4772,15 +4825,23 @@ impl DormantRecallStage {
         self.pinned.fill(total_bytes, |dst| {
             let mut off = 0usize;
             for run in &runs {
-                let written = Self::pack_slab_major_run(
+                let slices: Vec<(usize, &[u8])> = run
+                    .entries
+                    .iter()
+                    .map(|(vt, bytes)| (*vt, bytes.as_slice()))
+                    .collect();
+                let written = Self::pack_slab_major_run_slices(
                     &dev_layout,
-                    &run.entries,
+                    &slices,
                     &mut dst[off..off + run.total_bytes],
                 )?;
                 off += written;
             }
             Ok(())
         })?;
+        for run in &mut runs {
+            run.entries.clear();
+        }
         compute_stream.record(&self.sync_event)?;
         self.copy_stream.wait(&self.sync_event)?;
         let mut pinned_off = 0usize;
@@ -5058,50 +5119,90 @@ impl DormantRecallStage {
         Ok((ram_entries, nvme_blocks))
     }
 
-    /// Reads a wave of cold parked block payloads from RAM `ParkStore` (O(1) zero-copy borrow of
-    /// immutable SHA-256-verified entries) and coalesces all local `NvmeSpillFile` misses into a
-    /// single [`NvmeSpillFile::read_blocks_batch`] call with parallel SHA-256 verification,
-    /// without evicting entries or mutating residency state.
-    fn read_parked_payloads_readonly_batch(
+    /// Resolves a batch of parked block payloads from RAM `ParkStore` (`Arc<ParkedPayload>`) and
+    /// coalesced `NvmeSpillFile` slices (`VerifiedBlockBytes::SlabSlice`) with zero `.to_vec()`.
+    fn read_ram_or_nvme_batch(
         &mut self,
         blocks: &[(usize, ChunkId)],
-    ) -> Result<Vec<(usize, Arc<ParkedPayload>)>, EngError> {
-        let mut results: Vec<Option<(usize, Arc<ParkedPayload>)>> = vec![None; blocks.len()];
-        let mut expected_tokens: Vec<usize> = Vec::with_capacity(blocks.len());
-        let mut nvme_indices: Vec<usize> = Vec::new();
-        let mut nvme_reqs: Vec<(usize, ChunkId)> = Vec::new();
+        touch_and_verify_ram: bool,
+    ) -> Result<FetchedPromotions, EngError> {
+        let mut results: Vec<
+            Option<(
+                usize,
+                usize,
+                crate::family::session_park::VerifiedBlockBytes,
+            )>,
+        > = vec![None; blocks.len()];
+        let mut ram_keys = Vec::new();
+        let mut nvme_pending: Vec<(usize, usize, ChunkId, usize)> = Vec::new();
 
         for (i, &(block_idx, chunk_id)) in blocks.iter().enumerate() {
-            let meta = self.verify_parked_entry(block_idx, chunk_id)?;
-            let valid_tokens = meta.valid_tokens;
-            expected_tokens.push(valid_tokens);
-            if let Some(ram_hit) = self.store.peek_exact(&meta.park_key) {
-                results[i] = Some((valid_tokens, ram_hit));
+            let (valid_tokens, key) = {
+                let meta = self.verify_parked_entry(block_idx, chunk_id)?;
+                (meta.valid_tokens, meta.park_key.clone())
+            };
+            let ram_hit = if touch_and_verify_ram {
+                self.store.restore_exact(&key)
             } else {
-                nvme_indices.push(i);
-                nvme_reqs.push((block_idx, chunk_id));
+                self.store.peek_exact(&key)
+            };
+            if let Some(payload) = ram_hit {
+                if touch_and_verify_ram {
+                    verify_payload_digest(&payload)?;
+                    ram_keys.push(key);
+                }
+                results[i] = Some((
+                    block_idx,
+                    valid_tokens,
+                    crate::family::session_park::VerifiedBlockBytes::Ram(payload),
+                ));
+            } else {
+                nvme_pending.push((i, block_idx, chunk_id, valid_tokens));
             }
         }
 
-        if !nvme_reqs.is_empty() {
+        if !nvme_pending.is_empty() {
             #[cfg(unix)]
-            let batch_hits = match &mut self.nvme_spill {
-                Some(spill) => spill.read_blocks_batch(&nvme_reqs)?,
-                None => Vec::new(),
-            };
-            #[cfg(not(unix))]
-            let batch_hits: Vec<(usize, usize, ParkedPayload)> = Vec::new();
-
-            for (req_idx, nvme_tokens, payload) in batch_hits {
-                let orig_i = nvme_indices[req_idx];
-                let block_idx = blocks[orig_i].0;
-                let valid_tokens = expected_tokens[orig_i];
-                if nvme_tokens != valid_tokens {
-                    return Err(EngError::Checkpoint(format!(
-                        "dormant_stage: NVMe spill valid_tokens mismatch on cold wave block {block_idx}"
-                    )));
+            {
+                let spill = self.nvme_spill.as_mut().ok_or_else(|| {
+                    let (_, block_idx, _, _) = nvme_pending[0];
+                    EngError::Checkpoint(format!(
+                        "dormant_stage: parked payload missing for block {block_idx}"
+                    ))
+                })?;
+                let reqs: Vec<(usize, ChunkId)> = nvme_pending
+                    .iter()
+                    .map(|&(_, block_idx, chunk_id, _)| (block_idx, chunk_id))
+                    .collect();
+                let batch_hits = spill.read_blocks_batch_zero_copy(&reqs)?;
+                let mut by_req: Vec<
+                    Option<(usize, crate::family::session_park::VerifiedBlockBytes)>,
+                > = (0..nvme_pending.len()).map(|_| None).collect();
+                for (req_idx, nvme_tokens, payload) in batch_hits {
+                    by_req[req_idx] = Some((nvme_tokens, payload));
                 }
-                results[orig_i] = Some((valid_tokens, Arc::new(payload)));
+                for (req_idx, &(orig_i, block_idx, _chunk_id, valid_tokens)) in
+                    nvme_pending.iter().enumerate()
+                {
+                    let Some((nvme_tokens, payload)) = by_req[req_idx].take() else {
+                        return Err(EngError::Checkpoint(format!(
+                            "dormant_stage: parked payload missing for block {block_idx}"
+                        )));
+                    };
+                    if nvme_tokens != valid_tokens {
+                        return Err(EngError::Checkpoint(format!(
+                            "dormant_stage: NVMe spill valid_tokens mismatch on block {block_idx}"
+                        )));
+                    }
+                    results[orig_i] = Some((block_idx, valid_tokens, payload));
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let (_, block_idx, _, _) = nvme_pending[0];
+                return Err(EngError::Checkpoint(format!(
+                    "dormant_stage: parked payload missing for block {block_idx}"
+                )));
             }
         }
 
@@ -5110,114 +5211,69 @@ impl DormantRecallStage {
             let Some(entry) = slot else {
                 let block_idx = blocks[i].0;
                 return Err(EngError::Checkpoint(format!(
-                    "dormant_stage: parked payload missing for cold wave block {block_idx}"
+                    "dormant_stage: parked payload missing for block {block_idx}"
                 )));
             };
             out.push(entry);
         }
-        Ok(out)
+        Ok((out, ram_keys))
+    }
+
+    fn read_parked_payloads_readonly_batch(
+        &mut self,
+        blocks: &[(usize, ChunkId)],
+    ) -> Result<Vec<(usize, crate::family::session_park::VerifiedBlockBytes)>, EngError> {
+        let (resolved, _) = self.read_ram_or_nvme_batch(blocks, false)?;
+        Ok(resolved
+            .into_iter()
+            .map(|(_, valid_tokens, payload)| (valid_tokens, payload))
+            .collect())
     }
 
     fn fetch_promoted_payloads(
         &mut self,
         promotions: &[(usize, ChunkId)],
     ) -> Result<FetchedPromotions, EngError> {
-        let mut out: Vec<Option<(usize, usize, ParkedPayload)>> =
-            (0..promotions.len()).map(|_| None).collect();
-        let mut ram_keys = Vec::new();
-        let mut nvme_pending: Vec<(usize, usize, ChunkId, usize)> = Vec::new();
-        for (idx, &(block_idx, chunk_id)) in promotions.iter().enumerate() {
-            let (valid_tokens, key) = {
-                let meta = self.verify_parked_entry(block_idx, chunk_id)?;
-                (meta.valid_tokens, meta.park_key.clone())
-            };
-            if let Some((_, payload)) = self.store.restore(&key.tokens, &key.identity) {
-                verify_payload_digest(&payload)?;
-                ram_keys.push(key);
-                out[idx] = Some((block_idx, valid_tokens, payload));
-            } else {
-                nvme_pending.push((idx, block_idx, chunk_id, valid_tokens));
-            }
-        }
-        if !nvme_pending.is_empty() {
-            #[cfg(unix)]
-            {
-                let spill = self.nvme_spill.as_mut().ok_or_else(|| {
-                    let (_, block_idx, _, _) = nvme_pending[0];
-                    EngError::Checkpoint(format!(
-                        "dormant_stage: parked payload missing for promoted block {block_idx}"
-                    ))
-                })?;
-                let reqs: Vec<(usize, ChunkId)> = nvme_pending
-                    .iter()
-                    .map(|&(_, block_idx, chunk_id, _)| (block_idx, chunk_id))
-                    .collect();
-                let batch = spill.read_blocks_batch(&reqs)?;
-                let mut by_req: Vec<Option<(usize, ParkedPayload)>> =
-                    (0..nvme_pending.len()).map(|_| None).collect();
-                for (req_idx, nvme_tokens, payload) in batch {
-                    by_req[req_idx] = Some((nvme_tokens, payload));
-                }
-                for (req_idx, &(out_idx, block_idx, _chunk_id, valid_tokens)) in
-                    nvme_pending.iter().enumerate()
-                {
-                    let Some((nvme_tokens, payload)) = by_req[req_idx].take() else {
-                        return Err(EngError::Checkpoint(format!(
-                            "dormant_stage: parked payload missing for promoted block {block_idx}"
-                        )));
-                    };
-                    if nvme_tokens != valid_tokens {
-                        return Err(EngError::Checkpoint(format!(
-                            "dormant_stage: NVMe spill valid_tokens mismatch on block {block_idx}"
-                        )));
-                    }
-                    out[out_idx] = Some((block_idx, valid_tokens, payload));
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                let (_, block_idx, _, _) = nvme_pending[0];
-                return Err(EngError::Checkpoint(format!(
-                    "dormant_stage: parked payload missing for promoted block {block_idx}"
-                )));
-            }
-        }
-        let fetched = out
-            .into_iter()
-            .map(|entry| entry.expect("every promoted entry populated"))
-            .collect();
-        Ok((fetched, ram_keys))
+        self.read_ram_or_nvme_batch(promotions, true)
     }
 
     fn build_restored_blocks_at(
         &self,
         dev_layout: &BlockPlaneLayout,
-        fetched: Vec<(usize, usize, ParkedPayload)>,
+        fetched: Vec<(
+            usize,
+            usize,
+            crate::family::session_park::VerifiedBlockBytes,
+        )>,
         promote_phys_of: impl Fn(usize) -> usize,
     ) -> Result<Vec<RestoredBlock>, EngError> {
         let mut out = Vec::with_capacity(fetched.len());
         for (block_idx, valid_tokens, payload) in fetched {
             let _ = self
                 .layout
-                .unpack_block_slices(valid_tokens, &payload.kv_rows)?;
+                .unpack_block_slices(valid_tokens, payload.as_slice())?;
             let phys_idx = promote_phys_of(block_idx);
             let slices = dev_layout.slice_ranges(phys_idx, valid_tokens)?;
-            out.push(RestoredBlock {
-                slices,
-                payload: payload.kv_rows,
-            });
+            out.push(RestoredBlock { slices, payload });
         }
         Ok(out)
     }
 }
 
 #[cfg(feature = "native-cuda")]
-type FetchedPromotions = (Vec<(usize, usize, ParkedPayload)>, Vec<ParkKey>);
+type FetchedPromotions = (
+    Vec<(
+        usize,
+        usize,
+        crate::family::session_park::VerifiedBlockBytes,
+    )>,
+    Vec<ParkKey>,
+);
 
 #[cfg(feature = "native-cuda")]
 struct RestoredBlock {
     slices: Vec<BlockSlice>,
-    payload: Vec<u8>,
+    payload: crate::family::session_park::VerifiedBlockBytes,
 }
 
 #[cfg(feature = "native-cuda")]
@@ -7283,6 +7339,81 @@ mod tests {
                 .backed_bytes,
             0
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nvme_spill_zero_copy_batch_shares_run_buffer_and_auto_recycles() {
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("spill");
+        let budget = SharedDiskBudget::shared_for_test(64 << 20);
+        let stride = 8192usize;
+        let mut spill = NvmeSpillFile::open_with_budget(
+            &root,
+            7,
+            stride,
+            None,
+            Some(budget),
+            DirectIoRequest::ForceBuffered,
+        )
+        .expect("open spill");
+        let p0 = vec![0x41u8; stride];
+        let p1 = vec![0x42u8; stride];
+        let d0: [u8; 32] = Sha256::digest(&p0).into();
+        let d1: [u8; 32] = Sha256::digest(&p1).into();
+        let c0 = [0x11u8; 32];
+        let c1 = [0x22u8; 32];
+        spill.write_block(0, c0, 128, &p0, &d0).expect("write 0");
+        spill.write_block(1, c1, 128, &p1, &d1).expect("write 1");
+
+        let batch = spill
+            .read_blocks_batch_zero_copy(&[(0, c0), (1, c1)])
+            .expect("zero copy batch");
+        assert_eq!(batch.len(), 2);
+        match (&batch[0].2, &batch[1].2) {
+            (
+                crate::family::session_park::VerifiedBlockBytes::SlabSlice { run: r0, .. },
+                crate::family::session_park::VerifiedBlockBytes::SlabSlice { run: r1, .. },
+            ) => {
+                assert!(
+                    Arc::ptr_eq(r0, r1),
+                    "blocks in same coalesced run must share one SlabRunBuffer"
+                );
+            }
+            other => panic!("expected SlabSlice variants, got {other:?}"),
+        }
+        assert_eq!(batch[0].2.as_slice(), p0.as_slice());
+        assert_eq!(batch[1].2.as_slice(), p1.as_slice());
+        assert_eq!(
+            spill
+                .read_recycle_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            0
+        );
+        drop(batch);
+        let ptr0 = {
+            let pool = spill
+                .read_recycle_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(pool.len(), 1);
+            pool[0].as_ptr() as usize
+        };
+        let batch2 = spill
+            .read_blocks_batch_zero_copy(&[(0, c0), (1, c1)])
+            .expect("second zero copy batch");
+        assert_eq!(batch2[0].2.as_slice(), p0.as_slice());
+        drop(batch2);
+        let pool = spill
+            .read_recycle_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].as_ptr() as usize, ptr0);
     }
 }
 

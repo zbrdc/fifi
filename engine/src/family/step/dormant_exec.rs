@@ -3855,7 +3855,7 @@ impl StepDormantExecutor {
         slot: usize,
         logical_block: usize,
         valid_tokens: usize,
-        raw_bytes: Vec<u8>,
+        raw_bytes: &[u8],
     ) -> Result<(), EngError> {
         let (chunk_id, version) = self
             .prefix_chain
@@ -3870,7 +3870,13 @@ impl StepDormantExecutor {
         let stage = stages
             .get_mut(slot)
             .ok_or_else(|| bad_request(format!("attention slot {slot} out of range")))?;
-        stage.park_packed_block_bytes(logical_block, valid_tokens, chunk_id, version, raw_bytes)?;
+        stage.park_packed_block_bytes(
+            logical_block,
+            valid_tokens,
+            chunk_id,
+            version,
+            raw_bytes.to_vec(),
+        )?;
         stage.tracker_mut().ensure_hot_block(
             logical_block,
             (logical_block + 1).saturating_mul(self.config.block_tokens),

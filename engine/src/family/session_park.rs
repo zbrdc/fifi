@@ -3370,8 +3370,123 @@ fn run_spill_writer(
 }
 
 type DiskReadErr = (Vec<ChunkId>, EngError);
-type PreparedDiskReads = (Vec<(usize, Vec<u8>)>, Vec<DiskReadItem>);
-type VerifiedBatch = (Vec<(usize, Vec<u8>)>, usize);
+type PreparedDiskReads = (Vec<(usize, VerifiedBlockBytes)>, Vec<DiskReadItem>);
+type VerifiedBatch = (Vec<(usize, VerifiedBlockBytes)>, usize);
+
+/// Shared pre-faulted coalesced NVMe run buffer that returns itself to a bounded recycle pool
+/// when the last [`VerifiedBlockBytes::SlabSlice`] referencing it is dropped.
+pub(crate) struct SlabRunBuffer {
+    buf: Option<Vec<u8>>,
+    recycle: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
+}
+
+impl SlabRunBuffer {
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn new(buf: Vec<u8>, recycle: Option<Arc<Mutex<Vec<Vec<u8>>>>>) -> Self {
+        Self {
+            buf: Some(buf),
+            recycle,
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        self.buf.as_deref().unwrap_or(&[])
+    }
+}
+
+impl std::fmt::Debug for SlabRunBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlabRunBuffer")
+            .field("len", &self.as_slice().len())
+            .finish()
+    }
+}
+
+impl Drop for SlabRunBuffer {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take()
+            && let Some(pool) = &self.recycle
+        {
+            const MAX_RECYCLED_RUN_BUFS: usize = 8;
+            let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() < MAX_RECYCLED_RUN_BUFS {
+                guard.push(buf);
+            }
+        }
+    }
+}
+
+/// Verified block payload returned from host memory, in-flight write queues, or coalesced NVMe
+/// run buffers without per-block heap allocation or payload copying.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum VerifiedBlockBytes {
+    #[default]
+    Empty,
+    Owned(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
+    Ram(Arc<ParkedPayload>),
+    SlabSlice {
+        run: Arc<SlabRunBuffer>,
+        off: usize,
+        len: usize,
+    },
+}
+
+impl VerifiedBlockBytes {
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Empty => &[],
+            Self::Owned(v) => v.as_slice(),
+            Self::Shared(v) => v.as_slice(),
+            Self::Ram(p) => p.kv_rows.as_slice(),
+            Self::SlabSlice { run, off, len } => &run.as_slice()[*off..*off + *len],
+        }
+    }
+}
+
+impl std::ops::Deref for VerifiedBlockBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for VerifiedBlockBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl From<Vec<u8>> for VerifiedBlockBytes {
+    fn from(v: Vec<u8>) -> Self {
+        if v.is_empty() {
+            Self::Empty
+        } else {
+            Self::Owned(v)
+        }
+    }
+}
+
+impl PartialEq for VerifiedBlockBytes {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for VerifiedBlockBytes {}
+
+impl PartialEq<[u8]> for VerifiedBlockBytes {
+    fn eq(&self, other: &[u8]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl PartialEq<Vec<u8>> for VerifiedBlockBytes {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
 
 /// Immutable descriptor for one verified on-disk NVMe spill read.
 #[derive(Clone, Copy, Debug)]
@@ -3741,6 +3856,7 @@ pub(crate) struct FreelistSpillStore {
     written_entries: u32,
     written_bytes: u64,
     evicted_entries: u32,
+    read_recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     #[cfg(test)]
     inject_write_failure: bool,
     #[cfg(test)]
@@ -3960,6 +4076,7 @@ impl FreelistSpillStore {
             written_entries: 0,
             written_bytes: 0,
             evicted_entries: 0,
+            read_recycle_pool: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
             inject_write_failure: false,
             #[cfg(test)]
@@ -4837,7 +4954,7 @@ impl FreelistSpillStore {
                 };
                 match state {
                     Ok(Err(arc_bytes)) => {
-                        ready.push((out_idx, (*arc_bytes).clone()));
+                        ready.push((out_idx, VerifiedBlockBytes::Shared(arc_bytes)));
                         continue;
                     }
                     Ok(Ok(d)) => {
@@ -4994,7 +5111,9 @@ impl FreelistSpillStore {
         requests: &[(usize, ChunkId)],
     ) -> Result<VerifiedBatch, DiskReadErr> {
         let (mut ready, disk_items) = self.prepare_disk_read_items(requests)?;
-        let (runs, coalesced) = match self.execute_disk_read_items_with_pool(&disk_items, None) {
+        let (runs, coalesced) = match self
+            .execute_disk_read_items_with_pool(&disk_items, Some(self.read_recycle_pool.as_ref()))
+        {
             Ok(ok) => ok,
             Err((bad, err)) => {
                 for cid in &bad {
@@ -5006,8 +5125,19 @@ impl FreelistSpillStore {
         let cids: Vec<ChunkId> = requests.iter().map(|&(_, cid)| cid).collect();
         self.touch_batch(&cids);
         for run in runs {
+            let shared_run = Arc::new(SlabRunBuffer::new(
+                run.buf,
+                Some(Arc::clone(&self.read_recycle_pool)),
+            ));
             for (out_idx, off, len) in run.items {
-                ready.push((out_idx, run.buf[off..off + len].to_vec()));
+                ready.push((
+                    out_idx,
+                    VerifiedBlockBytes::SlabSlice {
+                        run: Arc::clone(&shared_run),
+                        off,
+                        len,
+                    },
+                ));
             }
         }
         Ok((ready, coalesced))
@@ -6133,7 +6263,7 @@ pub(crate) struct SessionParkStore {
 
 static NEXT_STORE_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
-pub(crate) type LoadedBlock = (BlockTier, Vec<u8>, u64);
+pub(crate) type LoadedBlock = (BlockTier, VerifiedBlockBytes, u64);
 pub(crate) type AnchorRestorePlan = (usize, SemanticGdnAnchor, Vec<LoadedBlock>);
 
 impl SessionParkStore {
@@ -7451,7 +7581,7 @@ impl SessionParkStore {
     ) -> Result<Vec<LoadedBlock>, EngError> {
         let total = anchor.block_chunks.len();
         let mut out: Vec<LoadedBlock> = (0..total)
-            .map(|_| (BlockTier::Peer, Vec::new(), 0))
+            .map(|_| (BlockTier::Peer, VerifiedBlockBytes::Empty, 0))
             .collect();
         let skip_chunks = skip_blocks.min(anchor.full_blocks) * self.global_slots();
         let mut nvme_reqs: Vec<(usize, ChunkId)> = Vec::new();
@@ -7474,7 +7604,7 @@ impl SessionParkStore {
                         ));
                     };
                     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    out[idx] = (BlockTier::HostRam, payload.kv_rows.clone(), ns);
+                    out[idx] = (BlockTier::HostRam, VerifiedBlockBytes::Ram(payload), ns);
                 }
                 BlockTier::Nvme => {
                     nvme_reqs.push((idx, cid));
@@ -9490,15 +9620,15 @@ impl SessionParkStore {
         struct WavePlan {
             start_b: usize,
             w_blocks: usize,
-            ram_blocks: Vec<(usize, Vec<u8>)>,
-            ready_nvme: Vec<(usize, Vec<u8>)>,
+            ram_blocks: Vec<(usize, VerifiedBlockBytes)>,
+            ready_nvme: Vec<(usize, VerifiedBlockBytes)>,
             disk_items: Vec<DiskReadItem>,
         }
         struct WavePayload {
             start_b: usize,
             w_blocks: usize,
-            ram_blocks: Vec<(usize, Vec<u8>)>,
-            ready_nvme: Vec<(usize, Vec<u8>)>,
+            ram_blocks: Vec<(usize, VerifiedBlockBytes)>,
+            ready_nvme: Vec<(usize, VerifiedBlockBytes)>,
             disk_runs: Vec<VerifiedDiskRun>,
             coalesced: usize,
             io_ns: u64,
@@ -9588,7 +9718,7 @@ impl SessionParkStore {
                                     plan_failed = true;
                                     break;
                                 };
-                                ram_blocks.push((local_idx, payload.kv_rows.clone()));
+                                ram_blocks.push((local_idx, VerifiedBlockBytes::Ram(payload)));
                                 restored_cids.push(cid);
                             }
                             BlockTier::Nvme => {
@@ -10522,7 +10652,7 @@ impl SessionParkStore {
         limit: usize,
         allow_cold_split: bool,
         mut on_restored: impl FnMut(&[u32], usize) -> Result<(), EngError>,
-        mut park_cold_block: impl FnMut(usize, usize, usize, Vec<u8>) -> Result<(), EngError>,
+        mut park_cold_block: impl FnMut(usize, usize, usize, &[u8]) -> Result<(), EngError>,
     ) -> Result<usize, EngError> {
         let total_t0 = Instant::now();
         let _ = self.telemetry.take_restore_skip_blocks();
@@ -10634,7 +10764,7 @@ impl SessionParkStore {
                     .get(b)
                     .ok_or_else(|| bad_request("loop step cow restore block out of range"))?;
                 if phys_u32 == crate::sched::paged_pool::NULL_BLOCK {
-                    park_cold_block(slot, b, block_tokens, bytes.clone())?;
+                    park_cold_block(slot, b, block_tokens, bytes.as_slice())?;
                 } else {
                     let planes = cow_pool.layer_plane_buffers(slot)?;
                     write_q8_cow_slices_sync(
@@ -13811,13 +13941,91 @@ mod tests {
         store.flush();
 
         let (single, _) = store.read_verified_batch(&[(0, c0)]).unwrap();
-        assert_eq!(single, vec![(0, p0.clone())]);
+        assert_eq!(single, vec![(0, VerifiedBlockBytes::from(p0.clone()))]);
 
         let (mut coalesced, runs) = store.read_verified_batch(&[(0, c0), (1, c1)]).unwrap();
         coalesced.sort_by_key(|(idx, _)| *idx);
         assert_eq!(runs, 1);
-        assert_eq!(coalesced, vec![(0, p0), (1, p1)]);
+        assert_eq!(
+            coalesced,
+            vec![
+                (0, VerifiedBlockBytes::from(p0)),
+                (1, VerifiedBlockBytes::from(p1)),
+            ]
+        );
 
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn freelist_spill_zero_copy_slab_slice_and_recycle_pool_reuse() {
+        let dir = temp_nvme_dir("zero-copy-slab-slice");
+        let mut store = FreelistSpillStore::open(&dir, 9_216, None).unwrap();
+        let c0: ChunkId = [0x31u8; 32];
+        let c1: ChunkId = [0x32u8; 32];
+        let p0 = vec![0x5Au8; 2_048];
+        let p1 = vec![0xA5u8; 2_048];
+        store.enqueue_spill(c0, p0.clone()).unwrap();
+        store.enqueue_spill(c1, p1.clone()).unwrap();
+        store.flush();
+
+        assert_eq!(
+            store
+                .read_recycle_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            0
+        );
+        let (mut batch, runs) = store.read_verified_batch(&[(0, c0), (1, c1)]).unwrap();
+        assert_eq!(runs, 1);
+        batch.sort_by_key(|(idx, _)| *idx);
+        match (&batch[0].1, &batch[1].1) {
+            (
+                VerifiedBlockBytes::SlabSlice { run: r0, .. },
+                VerifiedBlockBytes::SlabSlice { run: r1, .. },
+            ) => {
+                assert!(
+                    Arc::ptr_eq(r0, r1),
+                    "blocks in same coalesced run must share one SlabRunBuffer without to_vec"
+                );
+            }
+            other => panic!("expected SlabSlice variants, got {other:?}"),
+        }
+        assert_eq!(batch[0].1, p0);
+        assert_eq!(batch[1].1, p1);
+        // Pool remains empty while callers still borrow slices; drop returns buffer automatically.
+        assert_eq!(
+            store
+                .read_recycle_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            0
+        );
+        drop(batch);
+        let recycled_ptr = {
+            let pool = store
+                .read_recycle_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert_eq!(pool.len(), 1);
+            pool[0].as_ptr() as usize
+        };
+
+        // Second read pops the pre-faulted buffer and returns the same allocation on Drop.
+        let (batch2, _) = store.read_verified_batch(&[(0, c0), (1, c1)]).unwrap();
+        assert_eq!(batch2[0].1, p0);
+        drop(batch2);
+        let pool = store
+            .read_recycle_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].as_ptr() as usize, recycled_ptr);
+
+        drop(pool);
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -17171,7 +17379,10 @@ mod tests {
             .unwrap()
             .expect("shared trusted namespace anchor hit");
         assert_eq!(anchor.gdn.buffers, vec![vec![0x34u8; 256]]);
-        let payloads: Vec<Vec<u8>> = blocks.into_iter().map(|(_, data, _)| data).collect();
+        let payloads: Vec<Vec<u8>> = blocks
+            .into_iter()
+            .map(|(_, data, _)| data.to_vec())
+            .collect();
         assert_eq!(payloads, vec![vec![0x33u8; blk_bytes]]);
     }
 
@@ -17941,7 +18152,7 @@ mod tests {
             let mut got = Vec::new();
             let restored = store
                 .restore_longest_prefix(&prompt, prompt.len() - 1, |_, blocks| {
-                    got = blocks[0].1.clone();
+                    got = blocks[0].1.to_vec();
                     Ok(blocks
                         .iter()
                         .map(|(t, b, ns)| (*t, b.len() as u64, *ns))

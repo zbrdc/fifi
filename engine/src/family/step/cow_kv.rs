@@ -1432,7 +1432,7 @@ mod cuda {
                     }
                     Ok(())
                 },
-                |slot, block_idx, valid_tokens, raw_bytes| {
+                |slot, block_idx, valid_tokens, raw_bytes: &[u8]| {
                     let d = cow_dormant.ok_or_else(|| {
                         EngError::BadRequest(format!(
                             "restore_park_anchor cold park block {block_idx} without dormant executor"
