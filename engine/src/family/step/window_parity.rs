@@ -385,7 +385,8 @@ pub(crate) struct PooledArm {
     /// Per window, per session of `sessions` in order: the FNV-1a of its logits row.
     pub row_hashes: Vec<Vec<u64>>,
     /// Per session: how its window rows differ from its one-row decodes' rows at the same
-    /// positions; `None` where the window kept the bits.
+    /// positions; `None` where the window kept the bits. `positions` and `greedy_flips` are
+    /// window indexes.
     pub differences: Vec<Option<RowDifference>>,
     /// Per session: whether its part's prefix rows, fed one at a time, kept the reference's.
     pub prefix_equal: Vec<bool>,
@@ -417,7 +418,8 @@ impl PooledParityReport {
         serde_json::to_string_pretty(self).expect("the report serializes")
     }
 
-    /// Per window: whether every arm holding `session` gave its row the same bits.
+    /// Per window: whether every arm holding `session` gave its row the same bits. A session
+    /// no arm holds reads `false` in every window.
     pub(crate) fn rows_stable_across_arms(&self, session: usize) -> Vec<bool> {
         (0..self.windows)
             .map(|w| {
@@ -452,6 +454,17 @@ fn well_formed(arm: &[usize], sessions: usize) -> bool {
             .iter()
             .enumerate()
             .all(|(i, &s)| s < sessions && !arm[..i].contains(&s))
+}
+
+/// Refuses a step that takes no pooled decode window.
+fn require_window<D: PooledDeviceStep>(step: &D) -> Result<(), EngError> {
+    if step.batched() {
+        return Ok(());
+    }
+    Err(EngError::Backend {
+        operation: "pooled window parity",
+        message: format!("{} takes no pooled decode window", D::LABEL),
+    })
 }
 
 /// The pooled decode window beside the served decode on one step, for any [`PooledDeviceStep`]
@@ -492,6 +505,7 @@ pub(crate) fn pooled<D: PooledDeviceStep>(
             "every pooled window parity stream holds at least {rows} ids"
         )));
     }
+    require_window(step)?;
 
     let mut reference = Vec::with_capacity(streams.len());
     let mut parts_repeat_equal = Vec::with_capacity(streams.len());
@@ -554,12 +568,7 @@ fn pooled_arm<D: PooledDeviceStep>(
     windows: usize,
     sampler_vocab: usize,
 ) -> Result<(PooledArm, Vec<WindowRows>), EngError> {
-    if !step.batched() {
-        return Err(EngError::Backend {
-            operation: "pooled window parity",
-            message: format!("{} takes no pooled decode window", D::LABEL),
-        });
-    }
+    require_window(step)?;
     let mut parts = Vec::with_capacity(sessions.len());
     let mut prefix_equal = Vec::with_capacity(sessions.len());
     for &session in sessions {
@@ -1094,6 +1103,30 @@ mod tests {
         .unwrap_err();
         assert!(
             refused.describe().contains("takes no pooled decode window"),
+            "{}",
+            refused.describe()
+        );
+        // A window that leaves fewer rows than parts is refused.
+        let streams: Vec<Vec<u32>> = (0..2).map(|s| hashed_ids(8, 16, s as u32 + 1)).collect();
+        let mut step = FakeStep::pooled(0.0, true);
+        let mut short = |_: &FakeStep, count: usize| -> Result<WindowRows, EngError> {
+            Ok(vec![vec![0.0; 16]; count - 1])
+        };
+        let refused = pooled(
+            &mut step,
+            &mut fake_feed,
+            &mut short,
+            &streams,
+            4,
+            4,
+            &[vec![0, 1]],
+            16,
+        )
+        .unwrap_err();
+        assert!(
+            refused
+                .describe()
+                .contains("a window of 2 parts left 1 rows"),
             "{}",
             refused.describe()
         );
