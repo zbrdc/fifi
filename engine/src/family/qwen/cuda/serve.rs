@@ -84,7 +84,9 @@ type CardLoadBundle = (
 );
 
 #[allow(clippy::too_many_arguments)]
-fn load_card_step(
+/// The device load of the served step. The window-parity device test opens the same step
+/// through it, on the evict store or fully resident as the environment resolves.
+pub(crate) fn load_card_step(
     file: &std::path::Path,
     limits: GgufLimits,
     effective_trained: u32,

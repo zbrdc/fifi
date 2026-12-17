@@ -1144,6 +1144,7 @@ fn card_runs_the_routed_expert_model_of_the_lineage() {
         let mut card = open();
         let mut bytes = Vec::with_capacity(count * shape.vocab * 4);
         let t0 = std::time::Instant::now();
+        crate::family::step::moe::take_dispatch_notes();
         for (chunk, tokens) in ids.chunks(k).enumerate() {
             for row in feed(&mut card, tokens, chunk * k) {
                 assert!(worst_abs(&row).is_finite(), "a logits row is not finite");
@@ -1151,10 +1152,310 @@ fn card_runs_the_routed_expert_model_of_the_lineage() {
             }
         }
         std::fs::write(format!("{out}.k{k}"), bytes).unwrap();
+        // TODO(bw4-1): a copy of the harness's mapping in window_parity::arm_replaying; share it.
+        let mut dispatches: Vec<_> = crate::family::step::moe::take_dispatch_notes()
+            .into_iter()
+            .map(|note| {
+                (
+                    note.rows,
+                    note.gate_up_grouped,
+                    note.down_grouped,
+                    note.reason.as_str(),
+                )
+            })
+            .collect();
+        dispatches.sort();
+        dispatches.dedup();
+        eprintln!(
+            "chunks of {k} rows: dispatches (rows, gate/up grouped, down grouped, reason): {dispatches:?}"
+        );
         eprintln!(
             "chunks of {k} rows: {count} logits rows written in {:.2} s",
             t0.elapsed().as_secs_f64()
         );
+    }
+}
+
+/// Any model of the lineage on the served step, through the shared window-parity sweep
+/// (`family::step::window_parity`): one teacher-forced stream (`FIFI_WINDOW_PARITY_PROMPT`'s ids
+/// through the file's tokenizer, else 64 hashed ids of seed 16; `FIFI_WINDOW_PARITY_TOKENS`
+/// caps them) in one-row steps, which take the served decode, and in windows of
+/// each `FIFI_WINDOW_PARITY_KS` (default `1,2,8,9,14,16`), every window on a fresh step through
+/// the multi-row trunk pass a pooled window takes. The step here is full-resident, every arm on
+/// a fresh step over the loaded weights. With `FIFI_WINDOW_PARITY_SOLO_K=<k>` the test runs one
+/// window size per process on the served loader itself (`serve::load_card_step`, the evict store
+/// or the full residency as the environment resolves it, `FIFI_WINDOW_PARITY_SESSIONS` pooled
+/// sessions, default 16) and writes that arm alone; `scripts/window_parity_merge.py` compares
+/// the arms of such runs. With `FIFI_WINDOW_PARITY_OUT` set, the receipt `<prefix>.parity.json`
+/// holds every position's row hash, the differing positions and greedy flips of each window
+/// against the one-row arm, the routed dispatches and the MoE evict counters; `<prefix>.ids` and
+/// `<prefix>.k<K>` hold the ids and each arm's f32 rows for another engine's comparison. Not a
+/// gate: it records.
+#[test]
+#[ignore = "real checkpoint: set FIFI_WINDOW_PARITY_GGUF"]
+fn card_records_where_windows_leave_the_served_decodes_bits() {
+    use crate::family::qwen::recipe::Model;
+    use crate::family::step::card_device::{CardDevice, acquire_card_guard};
+    use crate::family::step::prefill_geometry::PrefillGeometry;
+    use crate::family::step::window_parity;
+
+    let Ok(path) = std::env::var("FIFI_WINDOW_PARITY_GGUF") else {
+        eprintln!("skipped: set FIFI_WINDOW_PARITY_GGUF");
+        return;
+    };
+    if !device_present("the window parity sweep") {
+        return;
+    }
+    let limits = GgufLimits {
+        max_header_bytes: 32 << 20,
+        max_tensor_bytes: 8 << 30,
+    };
+    let count: usize =
+        std::env::var("FIFI_WINDOW_PARITY_TOKENS").map_or(64, |v| v.parse().unwrap());
+    let prefix = std::env::var("FIFI_WINDOW_PARITY_OUT").ok();
+    let ids_of = |vocab: usize| {
+        window_parity::stream_ids(std::path::Path::new(&path), count, vocab).unwrap()
+    };
+    let write_arm = |report: &window_parity::WindowParityReport, rows: &[Vec<Vec<f32>>]| {
+        let Some(prefix) = prefix.as_deref() else {
+            return;
+        };
+        let bytes: Vec<u8> = ids_of(report.vocab)
+            .iter()
+            .flat_map(|id| id.to_le_bytes())
+            .collect();
+        std::fs::write(format!("{prefix}.ids"), bytes).unwrap();
+        for (arm, rows) in report.arms.iter().zip(rows) {
+            let bytes: Vec<u8> = rows
+                .iter()
+                .flatten()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            std::fs::write(format!("{prefix}.k{}", arm.k), bytes).unwrap();
+            std::fs::write(
+                format!("{prefix}.k{}.json", arm.k),
+                window_parity::WindowParityReport {
+                    operation: report.operation,
+                    tokens: report.tokens,
+                    vocab: report.vocab,
+                    arms: vec![arm.clone()],
+                }
+                .to_json(),
+            )
+            .unwrap();
+        }
+    };
+
+    if let Ok(solo) = std::env::var("FIFI_WINDOW_PARITY_SOLO_K") {
+        let k: usize = solo.parse().unwrap();
+        let sessions: usize =
+            std::env::var("FIFI_WINDOW_PARITY_SESSIONS").map_or(16, |v| v.parse().unwrap());
+        let mut guard = acquire_card_guard().unwrap();
+        let (_ctx, gguf, model, step, _dense) = super::serve::load_card_step(
+            std::path::Path::new(&path),
+            limits,
+            u32::MAX,
+            None,
+            false,
+            sessions,
+            false,
+            &mut guard,
+            PrefillGeometry::default(),
+        )
+        .unwrap();
+        let (vocab, hidden) = (model.shape.vocab, model.shape.hidden);
+        let mut card = CardDevice::new_for_shape(step, &gguf, vocab, hidden, 0).unwrap();
+        let ids = ids_of(vocab);
+        let (arm, rows) =
+            window_parity::arm(&mut card, &mut CardDevice::window_rows, &ids, k).unwrap();
+        eprintln!(
+            "window parity k={k} (solo, {sessions} sessions): {:.2} s, dispatches {:?}, evict {:?}",
+            arm.seconds, arm.dispatches, arm.evict
+        );
+        let report = window_parity::WindowParityReport {
+            operation: <CardDevice as crate::family::step::stepper::DeviceStep>::OPERATION,
+            tokens: ids.len(),
+            vocab,
+            arms: vec![arm],
+        };
+        write_arm(&report, &[rows]);
+        return;
+    }
+
+    let ks: Vec<usize> = std::env::var("FIFI_WINDOW_PARITY_KS")
+        .map(|list| list.split(',').map(|k| k.parse().unwrap()).collect())
+        .unwrap_or_else(|_| vec![1, 2, 8, 9, 14, 16]);
+    let file = Arc::new(
+        GgufWeights::open_any_type(&std::path::PathBuf::from(&path), limits, None).unwrap(),
+    );
+    let (model, routing) = super::serve::model_of(&file).unwrap();
+    let ctx = Rc::new(CudaContext::new().unwrap());
+    let loaded: &'static crate::family::project::cuda::CudaWeights = Box::leak(Box::new(
+        super::serve::load_model(&ctx, &file, &model).unwrap(),
+    ));
+    let Model { shape, .. } = &model;
+    let open = || {
+        let step = LoopStep::open_model(ctx.clone(), loaded, &model, routing, count + 1)?;
+        CardDevice::new_for_shape(step, &file, shape.vocab, shape.hidden, 0)
+    };
+    let ids = ids_of(shape.vocab);
+    let (report, rows) = window_parity::sweep(open, CardDevice::window_rows, &ids, &ks).unwrap();
+    for arm in &report.arms {
+        eprintln!(
+            "window parity k={}: {:.2} s, dispatches {:?}, evict {:?}",
+            arm.k, arm.seconds, arm.dispatches, arm.evict
+        );
+    }
+    eprintln!(
+        "window parity (k, differing positions, greedy flips): {:?}",
+        report.summary()
+    );
+    write_arm(&report, &rows);
+    if let Some(prefix) = prefix.as_deref() {
+        std::fs::write(format!("{prefix}.parity.json"), report.to_json()).unwrap();
+    }
+}
+
+/// The rows of the GGUF's `token_embd.weight` on the host, the way [`CardDevice`] gathers them.
+struct GgufEmbedding {
+    projector: std::cell::RefCell<GgufProjector>,
+    embd: GgufMatrix,
+}
+
+impl TargetEmbedding for GgufEmbedding {
+    fn embed_rows(&self, tokens: &[u32]) -> Result<Vec<f32>, EngError> {
+        self.projector.borrow_mut().rows(&self.embd, tokens)
+    }
+}
+
+/// The real checkpoint through the window a speculative session runs
+/// (`StepWindowModel::run_window` on the shared step: the walked path, and the verify-spec graph
+/// path once `enable_verify_spec` is on), every window beside the one-row steps from the same
+/// state. The one-row arm feeds the stream with a snapshot at every window start; each window
+/// then runs from its snapshot and its rows are compared with the steps' rows at those
+/// positions, so nothing compounds over windows. Records: prints the receipt and, with
+/// `FIFI_WINDOW_PARITY_OUT` set, writes `<prefix>.walked.json` and `<prefix>.spec.json`.
+#[test]
+#[ignore = "real checkpoint: set FIFI_WINDOW_PARITY_GGUF"]
+fn card_windows_beside_their_steps_through_the_verify_paths() {
+    use crate::family::qwen::recipe::Model;
+    use crate::family::speculate::taps::{
+        FINAL_NORM_TAP_SENTINEL, FeatureTapBuffer, TargetTapSpec,
+    };
+    use crate::family::step::card_device::CardDevice;
+    use crate::family::step::window_parity;
+
+    let Ok(path) = std::env::var("FIFI_WINDOW_PARITY_GGUF") else {
+        eprintln!("skipped: set FIFI_WINDOW_PARITY_GGUF");
+        return;
+    };
+    if !device_present("the verify-path window parity sweep") {
+        return;
+    }
+    let file = Arc::new(
+        GgufWeights::open_any_type(
+            &std::path::PathBuf::from(&path),
+            GgufLimits {
+                max_header_bytes: 32 << 20,
+                max_tensor_bytes: 8 << 30,
+            },
+            None,
+        )
+        .unwrap(),
+    );
+    let (model, routing) = super::serve::model_of(&file).unwrap();
+    let ctx = Rc::new(CudaContext::new().unwrap());
+    let loaded: &'static CudaWeights = Box::leak(Box::new(
+        super::serve::load_model(&ctx, &file, &model).unwrap(),
+    ));
+    let Model { shape, .. } = &model;
+    let count: usize =
+        std::env::var("FIFI_WINDOW_PARITY_TOKENS").map_or(64, |v| v.parse().unwrap());
+    let ids =
+        window_parity::stream_ids(&std::path::PathBuf::from(&path), count, shape.vocab).unwrap();
+    let ks = [2usize, 8, 9, 16];
+    let embedding = || GgufEmbedding {
+        projector: std::cell::RefCell::new(GgufProjector::new(Arc::clone(&file))),
+        embd: GgufMatrix::new(
+            file.header(),
+            "token_embd.weight",
+            shape.vocab,
+            shape.hidden,
+        )
+        .unwrap(),
+    };
+    for spec in [false, true] {
+        let mut step =
+            LoopStep::open_model(ctx.clone(), loaded, &model, routing, count + 1).unwrap();
+        if spec {
+            step.enable_verify_spec(ks[ks.len() - 1] - 1)
+                .expect("verify spec");
+        }
+        let taps = FeatureTapBuffer::new(
+            TargetTapSpec::new(
+                vec![FINAL_NORM_TAP_SENTINEL],
+                shape.hidden,
+                step.visit_count(),
+            )
+            .expect("tap spec"),
+        );
+        let backend = TappedSpecBackend::over(step, taps, embedding());
+        let mut subject = D1OnStep::new(StepWindowModel::over(backend), shape.vocab);
+        // The one-row arm, with a snapshot at every window start of every K.
+        let starts: std::collections::BTreeSet<usize> =
+            ks.iter().flat_map(|&k| (0..ids.len()).step_by(k)).collect();
+        let (mut reference, mut bases) = (
+            Vec::with_capacity(ids.len()),
+            std::collections::BTreeMap::new(),
+        );
+        for (pos, &token) in ids.iter().enumerate() {
+            if starts.contains(&pos) {
+                bases.insert(pos, subject.snapshot().expect("snapshot"));
+            }
+            reference.push(subject.logits(token).expect("one-row step"));
+        }
+        let path = if spec { "spec" } else { "walked" };
+        let mut arms = Vec::new();
+        for &k in &ks {
+            let started = std::time::Instant::now();
+            let mut rows = Vec::with_capacity(ids.len());
+            for (chunk, tokens) in ids.chunks(k).enumerate() {
+                subject
+                    .restore(&bases[&(chunk * k)])
+                    .expect("back to the window start");
+                subject.run_window(tokens).expect("the window");
+                rows.extend(subject.rows.iter().cloned());
+            }
+            // TODO(bw4-2): take the dispatch notes around each run_window and the evict report,
+            // so this receipt carries them as the sweep's does.
+            let arm = window_parity::WindowArm {
+                k,
+                seconds: started.elapsed().as_secs_f64(),
+                row_hashes: rows
+                    .iter()
+                    .map(|row| window_parity::row_hash(row))
+                    .collect(),
+                difference: window_parity::differing(&rows, &reference),
+                dispatches: Vec::new(),
+                evict: None,
+                warm_equal: None,
+                reuse_equal: None,
+            };
+            eprintln!(
+                "window parity {path} k={k}: difference {:?}",
+                arm.difference
+            );
+            arms.push(arm);
+        }
+        let report = window_parity::WindowParityReport {
+            operation: <CardDevice as crate::family::step::stepper::DeviceStep>::OPERATION,
+            tokens: ids.len(),
+            vocab: shape.vocab,
+            arms,
+        };
+        if let Ok(prefix) = std::env::var("FIFI_WINDOW_PARITY_OUT") {
+            std::fs::write(format!("{prefix}.{path}.json"), report.to_json()).unwrap();
+        }
     }
 }
 
@@ -9163,6 +9464,15 @@ fn d1_real_device_names_the_first_stage_where_a_window_leaves_its_one_row_steps(
     );
 }
 
+/// The token sequences the window sweeps feed: 16 ids each, so a window of up to 16 rows has its
+/// own input at every row. The first eight of each are the one-to-eight sweep's.
+const D1_WINDOW_SEQUENCES: [[u32; 16]; 4] = [
+    [3, 1, 4, 1, 5, 2, 6, 9, 5, 3, 5, 8, 9, 7, 9, 3],
+    [3, 1, 4, 1, 41, 2, 6, 9, 2, 6, 4, 3, 3, 8, 3, 2],
+    [0; 16],
+    [255, 128, 7, 63, 200, 1, 1, 1, 42, 0, 255, 17, 64, 9, 201, 3],
+];
+
 /// Windows of one to eight rows beside their one-row steps, on both ways a session runs a
 /// window: the walked path a step takes before it opens the verify spec, and the device spec
 /// path with the verify graphs a production session opens (a capture, then replays). Four
@@ -9171,11 +9481,31 @@ fn d1_real_device_names_the_first_stage_where_a_window_leaves_its_one_row_steps(
 /// `fifi-gpu-run`; skips without a device.
 #[test]
 fn d1_real_device_windows_of_one_to_eight_rows_keep_their_steps_bits() {
+    d1_windows_beside_their_steps(8, "one_to_eight");
+}
+
+/// The same sweep over one to sixteen rows: the band the identity ledger left unclassified
+/// (`doc/explanation/execution-identity-responsibilities.md`, R4), where a trunk pass takes the
+/// mid-row kernels. Rows 1..=8 must keep their bits; for 9..=16 the test records, per window
+/// size, how many windows leave the one-row steps' bits, the greatest logit difference and the
+/// greedy flips, and judges nothing: it is `#[ignore]`d and run for its record. The fixture is
+/// dense, so the routed grouped dispatch is not on this path; the routed-expert model's harness
+/// covers that one. Runs under `fifi-gpu-run`; skips without a device.
+#[test]
+#[ignore = "records where rows 9..=16 leave the one-row steps' bits; run with --ignored"]
+fn d1_real_device_windows_of_nine_to_sixteen_rows_record_where_they_leave_their_steps_bits() {
+    d1_windows_beside_their_steps(16, "one_to_sixteen");
+}
+
+/// Rows a window of this size is held to the one-row steps' bits; above, the sweep records.
+const D1_BIT_IDENTICAL_ROWS: usize = 8;
+
+fn d1_windows_beside_their_steps(max_rows: usize, label: &str) {
     use crate::family::speculate::taps::{
         FINAL_NORM_TAP_SENTINEL, FeatureTapBuffer, TargetTapSpec,
     };
 
-    if !device_present("d1_windows_both_paths") {
+    if !device_present(label) {
         eprintln!("skipped: no CUDA device");
         return;
     }
@@ -9189,13 +9519,20 @@ fn d1_real_device_windows_of_one_to_eight_rows_keep_their_steps_bits() {
             .count()
             + a.len().abs_diff(b.len())
     }
-    let sequences: [[u32; 8]; 4] = [
-        [3, 1, 4, 1, 5, 2, 6, 9],
-        [3, 1, 4, 1, 41, 2, 6, 9],
-        [0, 0, 0, 0, 0, 0, 0, 0],
-        [255, 128, 7, 63, 200, 1, 1, 1],
-    ];
+    fn argmax(row: &[f32]) -> usize {
+        row.iter()
+            .enumerate()
+            .fold((0, f32::NEG_INFINITY), |(best, top), (i, &v)| {
+                if v > top { (i, v) } else { (best, top) }
+            })
+            .0
+    }
+    let sequences = D1_WINDOW_SEQUENCES;
     for with_spec in [false, true] {
+        // Per window size: (windows run, windows that left the bits, greatest logit difference,
+        // rows whose greedy pick differs, first runs whose carried state differs).
+        let mut per_n: std::collections::BTreeMap<usize, (usize, usize, f32, usize, usize)> =
+            Default::default();
         let mut step = LoopStep::open_model_with_kv(
             f.ctx.clone(),
             &f.loaded,
@@ -9207,7 +9544,7 @@ fn d1_real_device_windows_of_one_to_eight_rows_keep_their_steps_bits() {
         .expect("open LoopStep");
         let visits = step.visit_count();
         if with_spec {
-            step.enable_verify_spec(7).expect("verify spec");
+            step.enable_verify_spec(max_rows - 1).expect("verify spec");
         }
         let taps = FeatureTapBuffer::new(
             TargetTapSpec::new(
@@ -9235,8 +9572,9 @@ fn d1_real_device_windows_of_one_to_eight_rows_keep_their_steps_bits() {
         let path = if with_spec { "verify-spec" } else { "walked" };
         let mut bad: Vec<String> = Vec::new();
         let mut windows = 0usize;
+        let mut dispatch_notes = std::collections::BTreeSet::new();
         for (pos, kept) in &bases {
-            for n in 1..=8usize {
+            for n in 1..=max_rows {
                 for seq in &sequences {
                     subject.restore(kept).expect("restore");
                     let mut reference = Vec::with_capacity(n);
@@ -9245,10 +9583,29 @@ fn d1_real_device_windows_of_one_to_eight_rows_keep_their_steps_bits() {
                     }
                     let after_steps =
                         carried_snapshot(&f.ctx, subject.model.backend().test_step(), rows);
+                    let mut dispatches = std::collections::BTreeSet::new();
                     for repeat in 0..3 {
                         subject.restore(kept).expect("restore");
+                        crate::family::step::moe::take_dispatch_notes();
                         subject.run_window(&seq[..n]).expect("window");
+                        // TODO(bw4-1): a copy of the harness's mapping in window_parity::arm_replaying.
+                        dispatches.extend(
+                            crate::family::step::moe::take_dispatch_notes()
+                                .into_iter()
+                                .map(|note| {
+                                    (
+                                        note.rows,
+                                        note.gate_up_grouped,
+                                        note.down_grouped,
+                                        note.reason.as_str(),
+                                    )
+                                }),
+                        );
                         windows += 1;
+                        dispatch_notes.extend(dispatches.iter().copied());
+                        let entry = per_n.entry(n).or_default();
+                        entry.0 += 1;
+                        let mut left_the_bits = false;
                         for (row, (got, want)) in subject
                             .window_rows()
                             .expect("window rows")
@@ -9257,12 +9614,27 @@ fn d1_real_device_windows_of_one_to_eight_rows_keep_their_steps_bits() {
                             .enumerate()
                         {
                             let differing = differing(got, want);
-                            if differing != 0 {
-                                bad.push(format!(
-                                    "{path}: pos {pos} n {n} first token {} repeat {repeat} row {row}: {differing} logits differ",
-                                    seq[0]
-                                ));
+                            if argmax(got) != argmax(want) {
+                                entry.3 += 1;
                             }
+                            if differing != 0 {
+                                left_the_bits = true;
+                                entry.2 = entry.2.max(
+                                    got.iter()
+                                        .zip(want)
+                                        .map(|(x, y)| (x - y).abs())
+                                        .fold(0.0, f32::max),
+                                );
+                                if n <= D1_BIT_IDENTICAL_ROWS {
+                                    bad.push(format!(
+                                        "{path}: pos {pos} n {n} first token {} repeat {repeat} row {row}: {differing} logits differ",
+                                        seq[0]
+                                    ));
+                                }
+                            }
+                        }
+                        if left_the_bits {
+                            entry.1 += 1;
                         }
                         if repeat == 0 {
                             let after_window =
@@ -9270,36 +9642,64 @@ fn d1_real_device_windows_of_one_to_eight_rows_keep_their_steps_bits() {
                             // The trunk's residual staging row is scratch: after a window it
                             // holds the first row's, after steps the last step's. Everything a
                             // later row reads is compared.
+                            let mut carried_differs = false;
                             for ((name, x), (_, y)) in after_steps.iter().zip(&after_window) {
                                 if name == "Hidden" {
                                     continue;
                                 }
                                 let differing = differing(x, y);
                                 if differing != 0 {
-                                    bad.push(format!(
-                                        "{path}: pos {pos} n {n} first token {}: carried {name}: {differing} values differ after the window",
-                                        seq[0]
-                                    ));
+                                    carried_differs = true;
+                                    if n <= D1_BIT_IDENTICAL_ROWS {
+                                        bad.push(format!(
+                                            "{path}: pos {pos} n {n} first token {}: carried {name}: {differing} values differ after the window",
+                                            seq[0]
+                                        ));
+                                    }
                                 }
+                            }
+                            if carried_differs {
+                                entry.4 += 1;
                             }
                         }
                     }
                     subject.restore(kept).expect("restore");
+                    if !dispatches.is_empty() {
+                        eprintln!(
+                            "D1 dispatch ({label}/{path}): n {n} first token {}: {:?}",
+                            seq[0], dispatches
+                        );
+                    }
                 }
             }
         }
         let (captures, replays) = crate::family::step::spec_host::take_verify_graph_counts();
         eprintln!(
-            "D1 windows ({path}): {windows} windows over {} positions; graph captures {captures}, replays {replays}; {} differences",
+            "D1 windows ({label}/{path}): {windows} windows over {} positions; graph captures {captures}, replays {replays}; {} differences in rows 1..={D1_BIT_IDENTICAL_ROWS}",
             bases.len(),
             bad.len()
         );
         for line in bad.iter().take(40) {
-            eprintln!("D1 windows ({path}): {line}");
+            eprintln!("D1 windows ({label}/{path}): {line}");
+        }
+        // Printed also when empty: the record then shows the path took no routed dispatch.
+        eprintln!(
+            "D1 dispatch ({label}/{path}): {} distinct routed dispatches over all windows {:?}",
+            dispatch_notes.len(),
+            dispatch_notes
+        );
+        for (n, (run, left, max_abs, flips, carried)) in &per_n {
+            eprintln!(
+                "D1 windows ({label}/{path}): n {n}: {left}/{run} windows leave the bits, max |dlogit| {max_abs:.3e}, greedy flips on {flips} rows, carried state differs after {carried} first runs"
+            );
         }
         assert!(
+            windows > 0,
+            "the sweep ran no window on the {label}/{path} path"
+        );
+        assert!(
             bad.is_empty(),
-            "{} differences on the {path} path; the first are printed above",
+            "{} differences in rows 1..={D1_BIT_IDENTICAL_ROWS} on the {label}/{path} path; the first are printed above",
             bad.len()
         );
     }

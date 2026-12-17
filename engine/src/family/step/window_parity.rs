@@ -14,6 +14,7 @@ use crate::EngError;
 use crate::family::step::moe;
 use crate::family::step::stepper::DeviceStep;
 use serde::Serialize;
+use std::path::Path;
 
 /// The logits of one window: one row per token.
 pub(crate) type WindowRows = Vec<Vec<f32>>;
@@ -130,6 +131,22 @@ pub(crate) fn hashed_ids(count: usize, vocab: usize, seed: u32) -> Vec<u32> {
         .map(|i| (i.wrapping_mul(2_654_435_761) ^ seed.wrapping_mul(0x9e37_79b9)) >> 7)
         .map(|v| v % vocab.max(1) as u32)
         .collect()
+}
+
+/// The sweep's stream for the GGUF at `gguf`: with `FIFI_WINDOW_PARITY_PROMPT` set, the first
+/// `count` ids below `vocab` of that text through the file's own tokenizer (natural text, the
+/// way a session feeds rows); else [`hashed_ids`] of seed 16.
+pub(crate) fn stream_ids(gguf: &Path, count: usize, vocab: usize) -> Result<Vec<u32>, EngError> {
+    let Ok(prompt) = std::env::var("FIFI_WINDOW_PARITY_PROMPT") else {
+        return Ok(hashed_ids(count, vocab, 16));
+    };
+    let bundle = crate::tokenizer::gguf::bundle_from_gguf(gguf)?;
+    let ids = bundle.tokenizer().encode(&prompt)?;
+    Ok(ids
+        .into_iter()
+        .filter(|&id| (id as usize) < vocab)
+        .take(count)
+        .collect())
 }
 
 fn argmax(row: &[f32]) -> usize {
