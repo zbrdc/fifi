@@ -1163,6 +1163,7 @@ fn plan_flash_next_demand(
         let min_slots = model.config().top_k() + 1;
         let host_avail = budget.host_available_bytes.unwrap_or(u64::MAX / 2);
         let host = HostMemory::with_floor(host_avail, host_avail, 0);
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         let decode_rows = if engine
             .flash_next
             .as_ref()

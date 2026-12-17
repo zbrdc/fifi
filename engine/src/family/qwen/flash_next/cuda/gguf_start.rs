@@ -636,13 +636,13 @@ mod feed_tests {
 
         let (mut pooled_exec, first) = build_unhinted_at(open(), index_format, 4096, 2);
         let second = pooled_exec.new_session().expect("second pooled session");
-        let mut sessions = vec![first, second];
+        let mut sessions = [first, second];
         for (session, prompt) in sessions.iter_mut().zip([&prompt_a, &prompt_b]) {
             pooled_exec.reset(session).expect("reset");
             pooled_exec.prefill(session, prompt).expect("prefill");
         }
-        let mut gens = vec![mk_gen(), mk_gen()];
-        let mut pooled = vec![Vec::new(), Vec::new()];
+        let mut gens = [mk_gen(), mk_gen()];
+        let mut pooled = [Vec::new(), Vec::new()];
         let mut active = vec![0usize, 1usize];
         for _ in 0..decode_steps {
             if active.is_empty() {
