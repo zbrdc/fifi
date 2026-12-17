@@ -438,6 +438,35 @@ fn swiglu_rows_takes_one_row_and_the_extreme_widths() {
     }
 }
 
+/// Every row of a wide launch is bit-identical to a one-row launch on that row, across
+/// nine through sixteen rows: `swiglu_rows` keeps the same per-row arithmetic when its row
+/// count crosses the shared exact window.
+#[test]
+fn swiglu_rows_rows_match_single_row_launches_past_eight() {
+    if !testkit::device_present("swiglu_rows_rows_match_single_row_launches_past_eight") {
+        return;
+    }
+    let mut rng = Rng::new(0x5a_0016);
+    for rows in 9..=16usize {
+        let wide = qwen(rows);
+        let values = gu_values(&wide, &mut rng, &|r| gate(r, SW0_GATE), &up);
+        let wide_act = launch(wide, &values).expect("wide swiglu_rows").0;
+        let need = needs(&wide).expect("wide needs");
+        for row in 0..rows {
+            let one = shape(1, wide.n_ff, wide.up_off, wide.ld_in, wide.ld_out);
+            let one_values = &values[row * wide.ld_in..(row + 1) * wide.ld_in];
+            let one_act = launch(one, one_values).expect("single-row swiglu_rows").0;
+            let at = PAD + row * wide.ld_out * 4;
+            assert_eq!(
+                &wide_act[at..at + wide.ld_out * 4],
+                &one_act[PAD..PAD + wide.ld_out * 4],
+                "rows {rows} row {row}"
+            );
+        }
+        assert_eq!(wide_act.len(), PAD + need.act + SLACK, "rows {rows} extent");
+    }
+}
+
 /// Test (4): two runs of the same call, with act reset to the fill between them, are bit-equal.
 #[test]
 fn swiglu_rows_is_deterministic() {

@@ -511,9 +511,13 @@ fn add_rmsnorm_q8_batches_rows_like_single_launches() {
         (2048usize, 5usize, false),
         (512, 13, false),
         (256, 7, false),
+        (4096, 9, false),
+        (4096, 16, false),
         (2048, 5, true),
         (512, 4, true),
         (256, 7, true),
+        (4096, 9, true),
+        (4096, 16, true),
     ] {
         let need = add_rmsnorm_q8_needs(n, 1).expect("sizes");
         let all = add_rmsnorm_q8_needs(n, rows).expect("sizes");

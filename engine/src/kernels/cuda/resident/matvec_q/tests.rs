@@ -336,10 +336,11 @@ fn read_f32(ctx: &CudaContext, buffer: &DeviceBuffer, len: usize) -> Vec<f32> {
 }
 
 /// The column-invariant contract of `matvec_q_invariant`, pinned for every quant arm:
-/// an eight-column launch and eight one-column launches over the same weight bytes and
-/// activation rows agree bit-for-bit. The vendored MMVQ launcher alone does not promise
-/// this past four columns (its launch geometry changes with the column count — the plain
-/// entry diverged at 5.3e-4 relative, which broke the dense prefill arm), so the invariant
+/// a wide launch at the format's column bound (16 columns for Q8_0, Q4_K, Q5_0 and Q6_K;
+/// 8 columns for the remaining formats) and that many one-column launches over the same
+/// weight bytes and activation rows agree bit-for-bit. The vendored MMVQ launcher alone does
+/// not promise this past four columns (its launch geometry changes with the column count — the
+/// plain entry diverged at 5.3e-4 relative, which broke the dense prefill arm), so the invariant
 /// entry routes Q8_0, Q4_K, Q5_0 and Q6_K to in-house warp-per-row kernels that batch at every
 /// width.
 #[test]
@@ -349,7 +350,7 @@ fn matvec_invariant_columns_match_single_column_launches() {
     }
     let ctx = CudaContext::new().expect("context");
     let stream = ctx.stream().expect("stream");
-    let (k, rows, ncols) = (2560usize, 2048usize, 8usize);
+    let (k, rows) = (2560usize, 2048usize);
     for (ti, ty) in [
         QuantType::Q80,
         QuantType::Q4K,
@@ -362,6 +363,14 @@ fn matvec_invariant_columns_match_single_column_launches() {
     .into_iter()
     .enumerate()
     {
+        let ncols = if matches!(
+            ty,
+            QuantType::Q80 | QuantType::Q4K | QuantType::Q50 | QuantType::Q6K
+        ) {
+            16
+        } else {
+            8
+        };
         let mut rng = testkit::Rng::new(0xB077_0000 + ti as u64);
         let w_bytes = reference::build_weight(ty, rows, k, &mut rng);
         let w = testkit::upload_bytes(&ctx, &w_bytes);
@@ -369,7 +378,7 @@ fn matvec_invariant_columns_match_single_column_launches() {
             .map(|_| (rng.normal() as f32) * 0.05)
             .collect();
 
-        // Batch: one quantize + one invariant matvec over all eight columns.
+        // Batch: one quantize + one invariant matvec over all ncols columns.
         let x_f32 = testkit::upload_f32(&ctx, &x);
         let x_bytes = q8_1_bytes(k, ncols).expect("size");
         let x_q8 = testkit::upload_filled(&ctx, 0xAA, x_bytes);
@@ -472,8 +481,24 @@ fn matvec_small_shapes_columns_match_single_column_launches() {
     .into_iter()
     .enumerate()
     {
+        let max_ncols = if matches!(
+            ty,
+            QuantType::Q80 | QuantType::Q4K | QuantType::Q50 | QuantType::Q6K
+        ) {
+            16
+        } else {
+            8
+        };
         for rows in [1usize, 2, 3, 4, 5, 8, 16, 37, 64, 256] {
-            let (w, x_q8, row_bytes) = rig(&ctx, &stream, ty, k, rows, 8, 0xB08_0000 + ti as u64);
+            let (w, x_q8, row_bytes) = rig(
+                &ctx,
+                &stream,
+                ty,
+                k,
+                rows,
+                max_ncols,
+                0xB08_0000 + ti as u64,
+            );
             for (name, invariant) in [("plain", false), ("invariant", true)] {
                 let run = |x: DeviceRange<'_>, y: &DeviceBuffer, ncols: usize| {
                     let call = MatvecCall {
@@ -491,8 +516,8 @@ fn matvec_small_shapes_columns_match_single_column_launches() {
                         ctx.matvec_q(&stream, call)
                     }
                 };
-                let mut single = Vec::with_capacity(8);
-                for c in 0..8 {
+                let mut single = Vec::with_capacity(max_ncols);
+                for c in 0..max_ncols {
                     let y = testkit::upload_filled(&ctx, 0, rows * 4);
                     run(
                         x_q8.range(c * row_bytes, row_bytes).expect("x range"),
@@ -503,7 +528,7 @@ fn matvec_small_shapes_columns_match_single_column_launches() {
                     stream.synchronize().expect("drain");
                     single.push(read_f32(&ctx, &y, rows * 4));
                 }
-                for ncols in 1..=8 {
+                for ncols in 1..=max_ncols {
                     let y = testkit::upload_filled(&ctx, 0, rows * ncols * 4);
                     run(
                         x_q8.range(0, ncols * row_bytes).expect("x range"),

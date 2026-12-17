@@ -255,7 +255,7 @@ fn delta_rows_in_one_launch_are_the_bytes_of_single_row_launches() {
         return;
     }
     let rig = Rig::new();
-    for n in [1usize, 2, 5, 8] {
+    for n in [1usize, 2, 5, 8, 9, 16] {
         delta_case(&rig, n, 0x6d52_0200 + n as u64);
     }
 }
@@ -607,7 +607,9 @@ fn decode_rows_with_a_window_and_a_ring_are_the_bytes_of_single_row_launches() {
         return;
     }
     let rig = Rig::new();
-    let kv_lens = [1, 30, 99, 100, 101, 149, 150, 190];
+    let kv_lens = [
+        1, 30, 99, 100, 101, 149, 150, 190, 2, 63, 64, 65, 129, 191, 31, 128,
+    ];
     let n = kv_lens.len();
     let mut rng = Rng::new(0x6d52_0306);
     let rows: Vec<RowBytes> = kv_lens
@@ -758,7 +760,9 @@ fn gemma_rows_in_one_launch_are_the_bytes_of_single_row_launches() {
         return;
     }
     let rig = Rig::new();
-    let kv_lens = [1, 30, 99, 100, 101, 149, 150, 190];
+    let kv_lens = [
+        1, 30, 99, 100, 101, 149, 150, 190, 2, 63, 64, 65, 129, 191, 31, 128,
+    ];
     let mut rng = Rng::new(0x6d52_0500);
     // (head_dim, window, ring, split): local layers (256, window, ring), a global layer (512).
     let cases: [GemmaCase; 7] = [
@@ -883,7 +887,9 @@ fn ring_append_rows_are_the_bytes_of_single_row_launches() {
     }
     let rig = Rig::new();
     let ring = 150;
-    let positions = [3, 149, 150, 151, 389, 1000, 0, 191];
+    let positions = [
+        3, 149, 150, 151, 389, 1000, 0, 191, 2, 148, 152, 390, 999, 4, 190, 150,
+    ];
     let n = positions.len();
     let mut rng = Rng::new(0x6d52_0501);
     let rows: Vec<RowBytes> = positions
@@ -1771,7 +1777,9 @@ fn decode_rows_at_head_dim_128_are_the_bytes_of_single_row_launches() {
         return;
     }
     let rig = Rig::new();
-    let kv_lens = [1, 63, 64, 65, 130, 191, 192, 100];
+    let kv_lens = [
+        1, 63, 64, 65, 130, 191, 192, 100, 2, 31, 32, 33, 129, 190, 32, 128,
+    ];
     let n = kv_lens.len();
     let head_dim = 128;
     let mut rng = Rng::new(0x6d52_0800);

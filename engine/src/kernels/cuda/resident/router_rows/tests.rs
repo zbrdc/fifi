@@ -138,8 +138,8 @@ fn run_router(
     }
 }
 
-/// The MoE router on m = 1 to 8 rows (8 as two 4-row launches) writes the bytes of m
-/// single-row launches: logits, ids, weights, shared gate and status.
+/// The MoE router on m = 1 to 16 rows (chunked as 4-row launches from 8 up) writes the bytes
+/// of m single-row launches: logits, ids, weights, shared gate and status.
 #[test]
 fn the_router_on_k_rows_equals_k_single_row_launches() {
     if !testkit::device_present("router_rows against single-row launches") {
@@ -149,8 +149,8 @@ fn the_router_on_k_rows_equals_k_single_row_launches() {
     let mut rng = Rng::new(0x4b52_0020);
     let w = normal(&mut rng, 256 * HIDDEN, 0.05);
     let gate_w = normal(&mut rng, HIDDEN, 0.05);
-    let x = normal(&mut rng, 8 * HIDDEN, 1.0);
-    for m in 1..=8usize {
+    let x = normal(&mut rng, 16 * HIDDEN, 1.0);
+    for m in 1..=16usize {
         let rows = run_router(&rig, &x[..m * HIDDEN], &w, &gate_w, m, true);
         let singles = run_router(&rig, &x[..m * HIDDEN], &w, &gate_w, m, false);
         assert_eq!(rows, singles, "m {m}");
@@ -240,8 +240,8 @@ fn run_strided(rig: &Rig, x: &[f32], w: &[f32], m: usize, (ld, off): (usize, usi
 
 /// Beta and alpha written straight into the `[K][ld]` row. Row t's 32 values sit at
 /// `t * ld + off`, equal bit for bit to the single-row tight launch on that row, and no other
-/// column of the destination is written, for K = 1 to 8 (8 as two 4-row launches) and the real
-/// column offsets (beta 12288, alpha 12320 of a 12352-wide row).
+/// column of the destination is written, for K = 1 to 16 (chunked as 4-row launches from 8 up)
+/// and the real column offsets (beta 12288, alpha 12320 of a 12352-wide row).
 #[test]
 fn the_strided_logits_land_in_the_row_and_equal_the_tight_launch() {
     if !testkit::device_present("router_logits_rows_strided") {
@@ -251,8 +251,8 @@ fn the_strided_logits_land_in_the_row_and_equal_the_tight_launch() {
     let mut rng = Rng::new(0x4b52_0022);
     let n_expert = 32usize;
     let w = normal(&mut rng, n_expert * HIDDEN, 0.05);
-    let x = normal(&mut rng, 8 * HIDDEN, 1.0);
-    for m in 1..=8usize {
+    let x = normal(&mut rng, 16 * HIDDEN, 1.0);
+    for m in 1..=16usize {
         for (ld, off) in [
             (12_352usize, 12_288usize),
             (12_352, 12_320),
