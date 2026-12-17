@@ -4895,4 +4895,444 @@ mod tests {
             );
         }
     }
+
+    #[cfg(all(unix, feature = "native-cuda"))]
+    #[test]
+    fn cuda_unified_kv_cow_dormant_honeycomb_direct_io_parity_and_metrics() {
+        use crate::family::kv_disk::{SharedDiskBudget, read_proc_self_io_bytes};
+        use crate::family::kv_format::KvRowShape;
+        use crate::family::mem::resource_ledger::{
+            PhysicalMemoryDomain, ResourceCategory, ResourceLedger,
+        };
+        use crate::family::parking::{PARK_FORMAT_VERSION, ParkIdentity, ParkProfile};
+        use crate::family::session_park::{
+            AnchorKind, SessionParkConfig, SessionParkMode, SessionParkStore,
+        };
+        use crate::family::step::chunk_identity::{
+            CausalChunkNamespace, CausalNamespaceSpec, RopeAndLayoutSpec,
+        };
+        use crate::family::step::dormant_exec::{
+            DormantExecConfig, DormantMode, StepDormantExecutor,
+        };
+        use crate::family::step::layout::{KV_INT8_G32, StepStateLayout};
+        use crate::family::step::scratch::{OnDevice, Zeroed};
+        use crate::family::step::snapshot::StateSnapshot;
+        use crate::family::step::state::State;
+        use crate::kernels::cuda::resident::step_params::STEP_PARAMS_BYTES;
+        use crate::kernels::cuda::{CudaContext, device_present};
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        if !device_present("cuda_unified_kv_cow_dormant_honeycomb_direct_io_parity_and_metrics") {
+            return;
+        }
+
+        const UNIFIED_KV_SUBPROC_VAR: &str = "FIFI_TEST_UNIFIED_KV_COMBINED_MODE";
+        const DIRECT_IO_VAR: &str = "FIFI_HONEYCOMB_NVME_DIRECT_IO";
+        if let Ok(mode) = std::env::var(UNIFIED_KV_SUBPROC_VAR) {
+            let want_direct = match mode.as_str() {
+                "buffered" => false,
+                "direct" => true,
+                other => panic!("unexpected {UNIFIED_KV_SUBPROC_VAR}={other}"),
+            };
+            let ctx = CudaContext::new().expect("cuda ctx");
+            let stream = ctx.stream().expect("cuda stream");
+
+            for &(geom_label, attend_slots, heads_q, heads_kv, head_dim) in &[
+                ("qwen36_gqa2_d256", 2usize, 16usize, 2usize, 256usize),
+                (
+                    "raon_inkling_flint_gqa4_d128",
+                    2usize,
+                    32usize,
+                    4usize,
+                    128usize,
+                ),
+            ] {
+                let geom = CowKvGeometry {
+                    attend_slots,
+                    heads_q,
+                    heads_kv,
+                    head_dim,
+                    q8_kv: true,
+                    kv_transform: KvTransformMeta::NONE,
+                };
+                let rope_and_layout = RopeAndLayoutSpec {
+                    k_format: KV_INT8_G32,
+                    v_format: KV_INT8_G32,
+                    heads_kv,
+                    head_dim,
+                    block_tokens: COW_KV_BLOCK_TOKENS,
+                    attend_slots,
+                    delta_slots: 2,
+                    rot_dims: 64,
+                    rope_sections: [11, 11, 10, 0],
+                    freq_base: 1_000_000.0,
+                    rope_factor: 1.0,
+                    original_context: 1536,
+                };
+                let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+                    model_digest: [0xA1; 32],
+                    tokenizer_digest: [0xB2; 32],
+                    adapter_digest: [0xC3; 32],
+                    rope_and_layout_digest: rope_and_layout.digest(),
+                    tenant_scope: [0xD4; 32],
+                });
+                let layout = StepStateLayout::builder(1536)
+                    .recurrent(2, 32, 64)
+                    .attention_uniform(
+                        attend_slots,
+                        KV_INT8_G32,
+                        KvRowShape {
+                            heads_kv: heads_kv as u64,
+                            head_dim: head_dim as u64,
+                        },
+                        None,
+                    )
+                    .finalize()
+                    .expect("layout");
+
+                let tmp = tempfile::tempdir().expect("unified kv tempdir");
+                let dormant_dir = tmp.path().join("dormant-spill");
+                let park_dir = tmp.path().join("honeycomb-park");
+                std::fs::create_dir_all(&dormant_dir).expect("mkdir dormant");
+                std::fs::create_dir_all(&park_dir).expect("mkdir park");
+                std::fs::set_permissions(&dormant_dir, std::fs::Permissions::from_mode(0o700))
+                    .expect("chmod dormant");
+                std::fs::set_permissions(&park_dir, std::fs::Permissions::from_mode(0o700))
+                    .expect("chmod park");
+
+                let shared_budget = SharedDiskBudget::partition(32 << 20, None, false);
+                let ledger = ResourceLedger::cuda_arc(&ctx);
+
+                // Small HostRam park budget (300 KiB) forces cold blocks onto NVMe spill.
+                let dormant_cfg = DormantExecConfig {
+                    mode: DormantMode::Exact,
+                    block_tokens: COW_KV_BLOCK_TOKENS,
+                    sink_blocks: 1,
+                    recent_blocks: 1,
+                    low_watermark_blocks: 4,
+                    high_watermark_blocks: 6,
+                    top_k: 512,
+                    adaptive_every: 8,
+                    min_top_k: 128,
+                    max_top_k: 1024,
+                    target_mass: 0.97,
+                    rank: 16,
+                    sink: 128,
+                    recent: 128,
+                    ema_decay: 0.75,
+                    stall_threshold: 0.10,
+                    zero_evicted: false,
+                    compact_vram: false,
+                    host_attn: false,
+                    park_budget_bytes: 300 * 1024,
+                    nvme_dir: Some(dormant_dir.clone()),
+                    nvme_max_bytes: Some(16 << 20),
+                    peer: None,
+                };
+                dormant_cfg.validate().expect("validate dormant cfg");
+
+                let pool1 = StepCowPool::open_for_test(&ctx, geom, 14, 12).expect("cow pool1");
+                let params1 = ctx.upload(&[0u8; STEP_PARAMS_BYTES]).expect("params1");
+                let mut state1 =
+                    State::from_layout_external_kv(&Zeroed(OnDevice(&ctx)), &layout).expect("st1");
+                let mut cow1 = pool1.new_part(&ctx, &stream, &params1).expect("cow1");
+                let dormant1 = StepDormantExecutor::new_cow_backed(
+                    &ctx,
+                    attend_slots,
+                    heads_q,
+                    heads_kv,
+                    head_dim,
+                    1536,
+                    6,
+                    2,
+                    dormant_cfg.clone(),
+                    ns,
+                )
+                .expect("dormant1");
+                dormant1.attach_shared_disk_budget(&shared_budget);
+                dormant1.attach_resource_ledger(&ledger);
+
+                // 9 full blocks + 37 tail tokens = 10 blocks -> watermark=6 forces 5+ cold blocks.
+                let fed = 9 * COW_KV_BLOCK_TOKENS + 37;
+                let shape = state1.snapshot_shape();
+                let payload_len = shape.bytes(fed).expect("shape bytes");
+                let payload: Vec<u8> = (0..payload_len)
+                    .map(|i| ((i.wrapping_mul(73) ^ (i >> 5) ^ heads_kv) & 0xff) as u8)
+                    .collect();
+                let snap =
+                    StateSnapshot::from_parts(shape.clone(), fed, payload.clone()).expect("snap");
+                let tokens: Vec<u32> = (0..=fed as u32).map(|t| 10_000 + t).collect();
+
+                cow1.import_snapshot(
+                    &stream,
+                    &state1,
+                    &snap,
+                    Some(&tokens),
+                    pool1.active_namespace(),
+                )
+                .expect("import1");
+                dormant1
+                    .note_imported_snapshot(&ctx, &stream, &mut state1, Some(&tokens), fed)
+                    .expect("note imported");
+                let _ = seal_prefill_cow_dormant_opt(
+                    Some(&mut cow1),
+                    Some(&dormant1),
+                    &ctx,
+                    &stream,
+                    &mut state1,
+                    0,
+                    fed,
+                )
+                .expect("seal prefill cow+dormant");
+
+                let d_acct = dormant1
+                    .nvme_physical_accounting()
+                    .expect("dormant nvme physical accounting");
+                assert!(
+                    d_acct.aligned_extent_bytes > 0 && d_acct.logical_payload_bytes > 0,
+                    "{geom_label} {mode}: expected dormant cold spill to NVMe, got {d_acct:?}"
+                );
+                let ledger_nvme_before_save = ledger.snapshot().category(
+                    PhysicalMemoryDomain::LocalNvme,
+                    ResourceCategory::SessionState,
+                );
+                assert!(ledger_nvme_before_save.backed_bytes >= d_acct.aligned_extent_bytes);
+
+                let pre_drop_export = cow1
+                    .export_snapshot(&stream, &state1, Some(&dormant1), fed)
+                    .expect("export pre-drop");
+                assert_eq!(
+                    pre_drop_export.buffer(),
+                    payload.as_slice(),
+                    "{geom_label} {mode}: pre-drop unified export parity mismatch"
+                );
+                let (d_dir_bytes, d_cache_bytes, d_reqs_save, d_io_ns, d_verify_ns, d_dir_active) =
+                    dormant1.nvme_read_telemetry();
+                if want_direct && d_dir_active {
+                    assert!(d_dir_bytes > 0);
+                    assert_eq!(d_cache_bytes, 0);
+                } else {
+                    assert_eq!(d_dir_bytes, 0);
+                    assert!(d_cache_bytes > 0);
+                }
+                assert!(d_reqs_save > 0 && d_io_ns > 0 && d_verify_ns > 0);
+
+                // Persist into Honeycomb SessionParkStore (small 512 KiB RAM -> NVMe FreelistSpill).
+                let park_dir_str = park_dir.to_string_lossy().into_owned();
+                let mut park_cfg = SessionParkConfig::from_raw_with_options(
+                    (SessionParkMode::Auto, true),
+                    Some("1"),
+                    Some("1"),
+                    None,
+                    Some("16"),
+                    Some("1"),
+                    Some(&park_dir_str),
+                    Some("16"),
+                    None,
+                )
+                .expect("park cfg");
+                park_cfg.block_tokens = COW_KV_BLOCK_TOKENS;
+                park_cfg.park_budget_bytes = 512 * 1024;
+                park_cfg
+                    .apply_env_direct_io_policy(None, false, "cow_kv")
+                    .expect("park direct_io policy");
+                let mut park = SessionParkStore::new_cuda(
+                    &ctx,
+                    park_cfg,
+                    ns,
+                    ParkIdentity {
+                        model: [0xA1; 32],
+                        template: [0xB2; 32],
+                        cache_config: rope_and_layout.digest(),
+                        format: PARK_FORMAT_VERSION,
+                        profile: ParkProfile::Q8,
+                        images: Vec::new(),
+                    },
+                    attend_slots,
+                    2,
+                    heads_kv,
+                    head_dim,
+                    true,
+                )
+                .expect("session park");
+                park.attach_shared_disk_budget(Arc::clone(&shared_budget));
+                park.telemetry_arc()
+                    .attach_resource_ledger(Arc::clone(&ledger));
+
+                let cancel_false = AtomicBool::new(false);
+                assert!(
+                    save_cow_park_anchor_opt(
+                        Some(&cow1),
+                        &mut park,
+                        &ctx,
+                        &stream,
+                        &state1,
+                        Some(&dormant1),
+                        &tokens,
+                        AnchorKind::PostDecode,
+                        &cancel_false,
+                    )
+                    .expect("save cow park anchor")
+                );
+
+                // Drop Session 1 worker objects completely to simulate worker replacement.
+                drop(cow1);
+                drop(dormant1);
+                drop(state1);
+                drop(pool1);
+
+                // Reopen fresh worker stack and restore via Honeycomb.
+                let pool2 = StepCowPool::open_for_test(&ctx, geom, 22, 12).expect("cow pool2");
+                let params2 = ctx.upload(&[0u8; STEP_PARAMS_BYTES]).expect("params2");
+                let state2 =
+                    State::from_layout_external_kv(&Zeroed(OnDevice(&ctx)), &layout).expect("st2");
+                let mut cow2 = pool2.new_part(&ctx, &stream, &params2).expect("cow2");
+                // `restore_loop_step_cow_anchor_with_cold` requires at least one token past `anchor.key.len()`.
+                let mut restore_prompt = tokens.clone();
+                restore_prompt.push(99_999);
+                let io_before = read_proc_self_io_bytes();
+                let restored_len = restore_cow_park_anchor_opt(
+                    Some(&pool2),
+                    Some(&mut cow2),
+                    &mut park,
+                    &stream,
+                    &state2,
+                    None,
+                    &restore_prompt,
+                    restore_prompt.len(),
+                )
+                .expect("restore cow park anchor");
+                let io_after = read_proc_self_io_bytes();
+                assert_eq!(restored_len, tokens.len());
+                let restored_export = cow2
+                    .export_snapshot(&stream, &state2, None, fed)
+                    .expect("export post-restore");
+                assert_eq!(
+                    restored_export.buffer(),
+                    payload.as_slice(),
+                    "{geom_label} {mode}: post-worker-replacement restore must be bit-exact"
+                );
+
+                let stages = park.telemetry_arc().last_restore_stages();
+                assert!(
+                    stages.direct_nvme_read_bytes > 0
+                        || stages.page_cache_read_bytes > 0
+                        || stages.ram_bytes_restored > 0
+                );
+                if want_direct && park.nvme_direct_io_active() {
+                    assert_eq!(stages.page_cache_read_bytes, 0);
+                    assert!(stages.direct_nvme_read_bytes > 0);
+                } else {
+                    assert_eq!(stages.direct_nvme_read_bytes, 0);
+                    assert!(
+                        stages.page_cache_read_bytes > 0,
+                        "{geom_label} {mode}: expected buffered NVMe page-cache read bytes > 0"
+                    );
+                }
+                let p_acct = park
+                    .nvme_physical_accounting()
+                    .expect("park nvme physical accounting");
+
+                // Verify CoW shared-prefix dedup + branch isolation on the restored pool Stack.
+                let params3 = ctx.upload(&[0u8; STEP_PARAMS_BYTES]).expect("params3");
+                let state3 =
+                    State::from_layout_external_kv(&Zeroed(OnDevice(&ctx)), &layout).expect("st3");
+                let mut cow3 = pool2.new_part(&ctx, &stream, &params3).expect("cow3");
+                let _ = restore_cow_park_anchor_opt(
+                    Some(&pool2),
+                    Some(&mut cow3),
+                    &mut park,
+                    &stream,
+                    &state3,
+                    None,
+                    &restore_prompt,
+                    restore_prompt.len(),
+                )
+                .expect("restore sibling onto shared CoW pool");
+                let cow_acct = pool2.accounting(fed * 2);
+                assert!(
+                    cow_acct.deduplicated_blocks() > 0,
+                    "{geom_label} {mode}: second session must share restored prefix blocks in VRAM"
+                );
+                cow3.ensure_writable(&ctx, &stream, 128, 257, pool2.active_namespace())
+                    .expect("cow3 fork isolated from cow2");
+                let cow2_after_fork = cow2
+                    .export_snapshot(&stream, &state2, None, fed)
+                    .expect("export cow2 after cow3 fork");
+                assert_eq!(
+                    cow2_after_fork.buffer(),
+                    payload.as_slice(),
+                    "{geom_label} {mode}: CoW fork in cow3 must leave cow2 bit-exact"
+                );
+                let proc_delta = io_before
+                    .zip(io_after)
+                    .map_or(0, |((r0, _), (r1, _))| r1.saturating_sub(r0));
+                let mib_s = ((stages.ram_bytes_restored
+                    + stages.direct_nvme_read_bytes
+                    + stages.page_cache_read_bytes) as f64
+                    / (1024.0 * 1024.0))
+                    / (stages.total_ns as f64 / 1e9).max(1e-9);
+                println!(
+                    "UNIFIED_KV_COMBINED_METRICS geom={geom_label} mode={mode} \
+                     direct_active={} ram_b={} direct_nvme_b={} page_cache_b={} \
+                     read_amp_b={} coalesced_reads={} io_ms={:.3} verify_ms={:.3} \
+                     exposed_wait_ms={:.3} total_ms={:.3} proc_read_delta_b={} \
+                     throughput_mib_s={mib_s:.2} cow_dedup_blocks={} cow_vram_saved_b={} \
+                     nvme_logical_b={} nvme_aligned_b={} nvme_phys_b={} nvme_reclaimable_b={} \
+                     bit_exact=true",
+                    park.nvme_direct_io_active(),
+                    stages.ram_bytes_restored,
+                    stages.direct_nvme_read_bytes,
+                    stages.page_cache_read_bytes,
+                    stages.read_amplification_bytes,
+                    stages.coalesced_reads,
+                    stages.storage_io_ns as f64 / 1e6,
+                    stages.sha256_verify_ns as f64 / 1e6,
+                    stages.io_verify_ns as f64 / 1e6,
+                    stages.total_ns as f64 / 1e6,
+                    proc_delta,
+                    cow_acct.deduplicated_blocks(),
+                    cow_acct.physical_vram_saved_bytes(),
+                    p_acct.logical_payload_bytes,
+                    p_acct.aligned_extent_bytes,
+                    p_acct.physical_allocated_bytes,
+                    p_acct.reclaimable_bytes,
+                );
+
+                drop(cow3);
+                drop(cow2);
+                drop(park);
+                drop(state3);
+                drop(state2);
+                drop(pool2);
+                stream.synchronize().expect("sync cleanup");
+
+                let end_snap = shared_budget.snapshot();
+                assert_eq!(end_snap.honeycomb_used_bytes, 0);
+                assert_eq!(end_snap.honeycomb_in_flight_bytes, 0);
+                assert_eq!(end_snap.honeycomb_active_readers, 0);
+            }
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("current test binary");
+        for &(case, val) in &[("buffered", "0"), ("direct", "1")] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("--exact")
+                .arg("family::step::cow_kv::tests::cuda_unified_kv_cow_dormant_honeycomb_direct_io_parity_and_metrics")
+                .arg("--nocapture")
+                .env(UNIFIED_KV_SUBPROC_VAR, case)
+                .env(DIRECT_IO_VAR, val);
+            let out = cmd.output().expect("spawn unified kv combined test");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            print!("{stdout}");
+            assert!(
+                out.status.success(),
+                "unified kv combined case={case} failed:\nstdout={stdout}\nstderr={stderr}"
+            );
+        }
+    }
 }
