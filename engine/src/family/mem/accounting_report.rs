@@ -15,7 +15,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::family::mem::resource_ledger::ResourceCategory;
+use crate::family::mem::resource_ledger::{
+    CategoryCommitment, PhysicalMemoryDomain, ResourceCategory,
+};
 
 /// One resource category inside a report.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -59,6 +61,11 @@ impl CategoryAccounting {
         {
             return false;
         }
+        if let (Some(retained), Some(occupied)) = (self.retained_bytes, self.occupied_bytes)
+            && retained > occupied
+        {
+            return false;
+        }
         true
     }
 
@@ -66,6 +73,46 @@ impl CategoryAccounting {
     /// A row that does not is retained conservatively rather than refused.
     pub(crate) fn is_complete(&self) -> bool {
         self.occupied_bytes.is_some() && self.live_bytes.is_some()
+    }
+}
+
+/// Verified excess from an authoritative accounting report, bound to one physical
+/// allocation. This token is produced only by [`AccountingReport::verified_excess`] and is the
+/// only authorization [`crate::family::mem::resource_ledger::CommittedAllocation::release_backed`]
+/// accepts, so publication alone releases nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedExcess {
+    domain: PhysicalMemoryDomain,
+    category: ResourceCategory,
+    allocation_generation: u64,
+    parent_backed_bytes: u64,
+    bytes: u64,
+}
+
+impl VerifiedExcess {
+    #[inline]
+    pub(crate) const fn domain(self) -> PhysicalMemoryDomain {
+        self.domain
+    }
+
+    #[inline]
+    pub(crate) const fn category(self) -> ResourceCategory {
+        self.category
+    }
+
+    #[inline]
+    pub(crate) const fn allocation_generation(self) -> u64 {
+        self.allocation_generation
+    }
+
+    #[inline]
+    pub(crate) const fn parent_backed_bytes(self) -> u64 {
+        self.parent_backed_bytes
+    }
+
+    #[inline]
+    pub(crate) const fn bytes(self) -> u64 {
+        self.bytes
     }
 }
 
@@ -116,6 +163,13 @@ impl AccountingReport {
     ///
     /// Authorization is per category on purpose. A category this report cannot account for keeps
     /// its commitment, and one it can account for does not wait on the others.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "category authorization summary used by the reconciliation model; production releases only through verified_excess"
+        )
+    )]
     pub(crate) fn authorizes(
         &self,
         domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain,
@@ -137,6 +191,81 @@ impl AccountingReport {
         self.categories
             .iter()
             .find(|row| row.domain == domain && row.category == category)
+    }
+
+    /// Verifies this report against the parent's own binding and returns the excess it proves
+    /// reclaimable from `parent_backed_bytes` for one domain and category.
+    ///
+    /// The check is fail-closed: a missing worker identity, reservation identity, stale or absent
+    /// commitment version, absent or stale allocation generation, a broken lifecycle invariant,
+    /// a missing or incomplete row, or a disagreement with the parent's own requirement or
+    /// outstanding credit withholds the token and keeps the conservative commitment. Physical
+    /// backing and the parent's logical reservation remain distinct: only the excess above both
+    /// the parent's obligation and the worker's reported backing is authorized.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verified_excess(
+        &self,
+        worker_instance_id: Option<&str>,
+        reservation_id: &str,
+        commitment_version: u64,
+        minimum_allocation_generation: u64,
+        domain: PhysicalMemoryDomain,
+        category: ResourceCategory,
+        commitment: &CategoryCommitment,
+        parent_backed_bytes: u64,
+    ) -> Result<VerifiedExcess, &'static str> {
+        if !self.binds_to(worker_instance_id) {
+            return Err("worker identity");
+        }
+        if self.reservation_id.as_deref() != Some(reservation_id) {
+            return Err("reservation identity");
+        }
+        if self.commitment_version != commitment_version {
+            return Err("stale commitment");
+        }
+        if self.allocation_generation == 0 {
+            return Err("allocation generation absent");
+        }
+        if self.allocation_generation < minimum_allocation_generation {
+            return Err("stale allocation generation");
+        }
+        if !self.invariant_holds() {
+            return Err("invariant");
+        }
+        let Some(row) = self.row(domain, category) else {
+            return Err("category absent");
+        };
+        if !row.is_complete() {
+            return Err("occupancy or liveness absent");
+        }
+        let (Some(occupied), Some(live)) = (row.occupied_bytes, row.live_bytes) else {
+            return Err("occupancy or liveness absent");
+        };
+        if occupied > row.backed_bytes || live > occupied {
+            return Err("commit order");
+        }
+        if let Some(reported) = row.finalized_requirement_bytes
+            && reported != commitment.requirement_bytes
+        {
+            return Err("finalized requirement disagrees");
+        }
+        if let Some(reported) = row.outstanding_credit_bytes
+            && reported != commitment.outstanding_credit_bytes
+        {
+            return Err("outstanding credit disagrees");
+        }
+        let required = commitment
+            .requirement_bytes
+            .saturating_add(commitment.outstanding_credit_bytes);
+        let keep = required.max(row.backed_bytes);
+        let bytes = parent_backed_bytes.saturating_sub(keep);
+        Ok(VerifiedExcess {
+            domain,
+            category,
+            allocation_generation: self.allocation_generation,
+            parent_backed_bytes,
+            bytes,
+        })
     }
 }
 
@@ -254,6 +383,10 @@ struct SlotInner {
     /// The parent commitment this worker was admitted under, and its version.
     reservation: Option<(String, u64)>,
     report: Option<AccountingReport>,
+    /// Monotonic backing generation stamped into every published snapshot. It advances when the
+    /// owner's own generation key changes, so a stale snapshot can never authorize a newer
+    /// allocation and a steady decode pays no extra work.
+    allocation_generation: u64,
 }
 
 /// Bind a snapshot to the commitment the slot holds. The owner thread cannot invent it, and a
@@ -296,6 +429,12 @@ impl AccountingSlot {
         report.worker_instance_id = worker_instance_id;
         report.snapshot_sequence = inner.next_sequence;
         stamp(&inner, &mut report);
+        if report.allocation_generation == 0 {
+            inner.allocation_generation = inner.allocation_generation.saturating_add(1).max(1);
+        } else if report.allocation_generation > inner.allocation_generation {
+            inner.allocation_generation = report.allocation_generation;
+        }
+        report.allocation_generation = inner.allocation_generation;
         inner.report = Some(report);
         true
     }
@@ -342,6 +481,15 @@ impl AccountingSlot {
         report.worker_instance_id = worker_instance_id;
         report.snapshot_sequence = inner.next_sequence;
         stamp(&inner, &mut report);
+        let previous = self
+            .published_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        if previous != generation.saturating_add(1) {
+            inner.allocation_generation = inner.allocation_generation.saturating_add(1).max(1);
+        } else if inner.allocation_generation == 0 {
+            inner.allocation_generation = 1;
+        }
+        report.allocation_generation = inner.allocation_generation;
         inner.report = Some(report);
         self.published_generation.store(
             generation.saturating_add(1),
@@ -836,6 +984,294 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    fn bound_report(
+        worker: &str,
+        reservation: &str,
+        version: u64,
+        generation: u64,
+        category_row: CategoryAccounting,
+    ) -> AccountingReport {
+        AccountingReport {
+            worker_instance_id: worker.to_owned(),
+            reservation_id: Some(reservation.to_owned()),
+            commitment_version: version,
+            allocation_generation: generation,
+            snapshot_sequence: 1,
+            categories: vec![category_row],
+        }
+    }
+
+    #[test]
+    fn verified_excess_requires_every_binding_and_respects_the_obligation_and_backing() {
+        use crate::family::mem::resource_ledger::CategoryCommitment;
+
+        const GIB: u64 = 1 << 30;
+        let commitment = CategoryCommitment {
+            domain: PhysicalMemoryDomain::DiscreteDevice,
+            category: ResourceCategory::GlobalKv,
+            requirement_bytes: 2 * GIB,
+            outstanding_credit_bytes: GIB / 16,
+        };
+        let report = bound_report("w1", "r1", 3, 2, row(2 * GIB, Some(2 * GIB), Some(GIB)));
+        let verified = report
+            .verified_excess(
+                Some("w1"),
+                "r1",
+                3,
+                2,
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv,
+                &commitment,
+                8 * GIB,
+            )
+            .expect("a complete, bound report authorizes the excess");
+        assert_eq!(verified.bytes(), 8 * GIB - 2 * GIB - GIB / 16);
+        assert_eq!(verified.parent_backed_bytes(), 8 * GIB);
+        assert_eq!(verified.allocation_generation(), 2);
+        assert_eq!(verified.domain(), PhysicalMemoryDomain::DiscreteDevice);
+        assert_eq!(verified.category(), ResourceCategory::GlobalKv);
+
+        let cases = [
+            (
+                bound_report("w2", "r1", 3, 2, row(2 * GIB, Some(GIB), Some(GIB))),
+                Some("w1"),
+                3,
+                2,
+                "worker identity",
+            ),
+            (
+                bound_report("w1", "r1", 3, 2, row(2 * GIB, Some(GIB), Some(GIB))),
+                None,
+                3,
+                2,
+                "worker identity",
+            ),
+            (
+                bound_report("w1", "other", 3, 2, row(2 * GIB, Some(GIB), Some(GIB))),
+                Some("w1"),
+                3,
+                2,
+                "reservation identity",
+            ),
+            (
+                bound_report("w1", "r1", 2, 2, row(2 * GIB, Some(GIB), Some(GIB))),
+                Some("w1"),
+                3,
+                2,
+                "stale commitment",
+            ),
+            (
+                bound_report("w1", "r1", 3, 0, row(2 * GIB, Some(GIB), Some(GIB))),
+                Some("w1"),
+                3,
+                0,
+                "allocation generation absent",
+            ),
+            (
+                bound_report("w1", "r1", 3, 1, row(2 * GIB, Some(GIB), Some(GIB))),
+                Some("w1"),
+                3,
+                2,
+                "stale allocation generation",
+            ),
+            (
+                bound_report("w1", "r1", 3, 2, row(2 * GIB, Some(3 * GIB), Some(GIB))),
+                Some("w1"),
+                3,
+                2,
+                "invariant",
+            ),
+            (
+                bound_report("w1", "r1", 3, 2, row(2 * GIB, None, Some(GIB))),
+                Some("w1"),
+                3,
+                2,
+                "occupancy or liveness absent",
+            ),
+            (
+                bound_report("w1", "r1", 3, 2, {
+                    let mut row = row(2 * GIB, Some(GIB), Some(GIB));
+                    row.finalized_requirement_bytes = Some(3 * GIB);
+                    row
+                }),
+                Some("w1"),
+                3,
+                2,
+                "finalized requirement disagrees",
+            ),
+            (
+                bound_report("w1", "r1", 3, 2, {
+                    let mut row = row(2 * GIB, Some(GIB), Some(GIB));
+                    row.outstanding_credit_bytes = Some(GIB);
+                    row
+                }),
+                Some("w1"),
+                3,
+                2,
+                "outstanding credit disagrees",
+            ),
+        ];
+        for (report, worker, version, min_generation, reason) in cases {
+            assert_eq!(
+                report
+                    .verified_excess(
+                        worker,
+                        "r1",
+                        version,
+                        min_generation,
+                        PhysicalMemoryDomain::DiscreteDevice,
+                        ResourceCategory::GlobalKv,
+                        &commitment,
+                        8 * GIB,
+                    )
+                    .unwrap_err(),
+                reason,
+                "{reason}"
+            );
+        }
+
+        // A row whose retained bytes exceed its occupied backing is contradictory.
+        let mut retained = row(2 * GIB, Some(GIB), Some(GIB));
+        retained.retained_bytes = Some(2 * GIB);
+        let report = bound_report("w1", "r1", 3, 2, retained);
+        assert_eq!(
+            report
+                .verified_excess(
+                    Some("w1"),
+                    "r1",
+                    3,
+                    2,
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::GlobalKv,
+                    &commitment,
+                    8 * GIB,
+                )
+                .unwrap_err(),
+            "invariant"
+        );
+
+        // A row for another domain cannot authorize this domain's release.
+        let mut other_domain = row(2 * GIB, Some(GIB), Some(GIB));
+        other_domain.domain = PhysicalMemoryDomain::HostRam;
+        let report = bound_report("w1", "r1", 3, 2, other_domain);
+        assert_eq!(
+            report
+                .verified_excess(
+                    Some("w1"),
+                    "r1",
+                    3,
+                    2,
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::GlobalKv,
+                    &commitment,
+                    8 * GIB,
+                )
+                .unwrap_err(),
+            "category absent"
+        );
+    }
+
+    #[test]
+    fn publish_at_stamps_a_monotonic_allocation_generation() {
+        let slot = AccountingSlot::new();
+        slot.set_worker_instance("w1");
+        let make = || AccountingReport {
+            worker_instance_id: String::new(),
+            reservation_id: None,
+            commitment_version: 0,
+            allocation_generation: 0,
+            snapshot_sequence: 0,
+            categories: vec![row(100, Some(60), Some(40))],
+        };
+        assert!(slot.publish_at(7, make()));
+        assert_eq!(slot.latest().expect("published").allocation_generation, 1);
+        assert!(slot.publish_at(7, make()));
+        assert_eq!(
+            slot.latest().expect("published").allocation_generation,
+            1,
+            "occupancy changes on the same backing keep the generation"
+        );
+        assert!(slot.publish_at(8, make()));
+        assert_eq!(slot.latest().expect("published").allocation_generation, 2);
+        assert!(slot.publish_at(1, make()));
+        assert_eq!(slot.latest().expect("published").allocation_generation, 3);
+        assert!(slot.publish_at(1, make()));
+        assert_eq!(
+            slot.latest().expect("published").allocation_generation,
+            3,
+            "an unchanged owner generation keeps the allocation generation"
+        );
+        assert!(slot.publish_at(u64::MAX, make()));
+        assert_eq!(slot.latest().expect("published").allocation_generation, 4);
+        assert!(slot.publish_at(u64::MAX, make()));
+        assert_eq!(
+            slot.latest().expect("published").allocation_generation,
+            4,
+            "saturating generations stay stable once stamped"
+        );
+        // A non-zero incoming generation from a stale owner is clamped to the slot's own
+        // monotonic counter rather than rewinding the snapshot.
+        let mut stale = make();
+        stale.allocation_generation = 1;
+        assert!(slot.publish(stale));
+        assert_eq!(slot.latest().expect("published").allocation_generation, 4);
+    }
+
+    #[test]
+    fn verified_excess_releases_backing_in_every_domain_and_keeps_logical_reservation() {
+        use crate::family::mem::resource_ledger::{
+            CategoryCommitment, MemoryTopology, ResourceLedger, ResourceOwnerKind,
+        };
+        use std::sync::Arc;
+
+        const GIB: u64 = 1 << 30;
+        for domain in [
+            PhysicalMemoryDomain::DiscreteDevice,
+            PhysicalMemoryDomain::HostRam,
+            PhysicalMemoryDomain::LocalNvme,
+        ] {
+            let ledger = Arc::new(ResourceLedger::new(MemoryTopology::Discrete {
+                device_capacity_bytes: 16 * GIB,
+                host_capacity_bytes: 16 * GIB,
+            }));
+            ledger.set_local_nvme_capacity(Some(16 * GIB));
+            let owner = ledger.register_owner(ResourceOwnerKind::Engine, "parent");
+            let mut allocation = ledger
+                .try_reserve(owner, domain, ResourceCategory::GlobalKv, 8 * GIB)
+                .expect("the reservation fits")
+                .commit();
+            let commitment = CategoryCommitment {
+                domain,
+                category: ResourceCategory::GlobalKv,
+                requirement_bytes: 2 * GIB,
+                outstanding_credit_bytes: 0,
+            };
+            let mut category_row = row(2 * GIB, Some(2 * GIB), Some(GIB));
+            category_row.domain = domain;
+            let report = bound_report("w1", "r1", 3, 1, category_row);
+            let verified = report
+                .verified_excess(
+                    Some("w1"),
+                    "r1",
+                    3,
+                    1,
+                    domain,
+                    ResourceCategory::GlobalKv,
+                    &commitment,
+                    allocation.backed_bytes(),
+                )
+                .expect("the report verifies");
+            assert_eq!(allocation.release_backed(verified), 6 * GIB);
+            let snapshot = ledger.snapshot();
+            assert_eq!(snapshot.domain(domain).backed_bytes, 2 * GIB);
+            assert_eq!(
+                allocation.release_backed(verified),
+                0,
+                "a spent token cannot authorize a second release"
+            );
+        }
     }
 }
 

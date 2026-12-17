@@ -40,6 +40,7 @@ use super::host_ledger::{
 };
 
 const _: () = assert!(PhysicalMemoryDomain::COUNT == PHYSICAL_DOMAIN_COUNT);
+use super::accounting_report::VerifiedExcess;
 use super::moe_context::TierPlan;
 use super::phase_residency::{ProgressiveKvArbitrator, ProgressiveKvConfig};
 #[cfg(any(test, target_os = "macos"))]
@@ -1019,6 +1020,9 @@ pub(crate) struct IssuedWorkerGrantGuard {
     category_commitments: Mutex<Vec<CategoryCommitment>>,
     /// The newest snapshot sequence already reconciled against this grant.
     settled_sequence: AtomicU64,
+    /// The newest allocation generation accepted for this grant. A stale report from an older
+    /// backing generation is refused before any release.
+    settled_allocation_generation: AtomicU64,
     /// Changes whenever the parent changes what this grant commits, so an eligibility decision
     /// taken against an earlier state cannot authorize a release against a later one.
     reservation_version: AtomicU64,
@@ -1060,6 +1064,43 @@ impl IssuedWorkerGrantGuard {
     /// The newest snapshot sequence already reconciled against this grant.
     pub(crate) fn settled_sequence(&self) -> u64 {
         self.settled_sequence.load(Ordering::Acquire)
+    }
+
+    /// Whether a report's allocation generation is current: present, non-zero, and not older
+    /// than the newest generation this grant already accepted.
+    pub(crate) fn accepts_allocation_generation(&self, generation: u64) -> bool {
+        generation != 0 && generation >= self.settled_allocation_generation.load(Ordering::Acquire)
+    }
+
+    /// The newest allocation generation this grant has accepted.
+    pub(crate) fn settled_allocation_generation(&self) -> u64 {
+        self.settled_allocation_generation.load(Ordering::Acquire)
+    }
+
+    /// Records the allocation generation a settled observation described. A generation older
+    /// than one already accepted is refused.
+    pub(crate) fn claim_allocation_generation(&self, generation: u64) -> bool {
+        if generation == 0 {
+            return false;
+        }
+        let mut current = self.settled_allocation_generation.load(Ordering::Acquire);
+        loop {
+            if generation < current {
+                return false;
+            }
+            if generation == current {
+                return true;
+            }
+            match self.settled_allocation_generation.compare_exchange_weak(
+                current,
+                generation,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(next) => current = next,
+            }
+        }
     }
 
     /// The version of what this grant currently commits.
@@ -1360,6 +1401,7 @@ impl LedgerReservation {
                 backed_bytes: 0,
                 occupied_bytes: 0,
                 live_bytes: 0,
+                verified_allocation_generation: 0,
                 active: false,
             });
         }
@@ -1532,6 +1574,8 @@ pub(crate) struct CommittedAllocation {
     backed_bytes: u64,
     occupied_bytes: u64,
     live_bytes: u64,
+    /// Newest allocation generation whose report authorized a release or occupancy update.
+    verified_allocation_generation: u64,
     active: bool,
 }
 
@@ -1604,13 +1648,24 @@ impl CommittedAllocation {
     }
 
     /// Releases committed backing the parent no longer requires, in one cross-process
-    /// transaction. Occupied and live watermarks shrink with the backing that held them, so
-    /// `live <= occupied <= backed` still holds. Returns the bytes actually released.
-    pub(crate) fn release_backed(&mut self, bytes: u64) -> u64 {
-        if !self.active || bytes == 0 {
+    /// transaction, using only a [`VerifiedExcess`] token produced by an authoritative accounting
+    /// report. The token must match this allocation's domain, category, current backed bytes and
+    /// generation, so a stale, foreign, absent or unbound claim releases nothing. Occupied and live
+    /// watermarks shrink with the backing that held them, so `live <= occupied <= backed` still
+    /// holds; logical reservation and reserved VA are untouched. Returns the bytes actually
+    /// released.
+    pub(crate) fn release_backed(&mut self, authorization: VerifiedExcess) -> u64 {
+        if !self.active
+            || authorization.bytes() == 0
+            || authorization.domain() != self.domain
+            || authorization.category() != self.category
+            || authorization.parent_backed_bytes() != self.backed_bytes
+            || authorization.allocation_generation() == 0
+            || authorization.allocation_generation() < self.verified_allocation_generation
+        {
             return 0;
         }
-        let released = bytes.min(self.backed_bytes);
+        let released = authorization.bytes().min(self.backed_bytes);
         if released == 0 {
             return 0;
         }
@@ -1640,6 +1695,7 @@ impl CommittedAllocation {
         self.backed_bytes = self.backed_bytes.saturating_sub(released);
         self.occupied_bytes = self.occupied_bytes.saturating_sub(occupied);
         self.live_bytes = self.live_bytes.saturating_sub(live);
+        self.verified_allocation_generation = authorization.allocation_generation();
         released
     }
 
@@ -3004,6 +3060,7 @@ impl ResourceLedger {
                 commitment_version: input.commitment_version,
                 category_commitments: Mutex::new(input.category_commitments),
                 settled_sequence: AtomicU64::new(0),
+                settled_allocation_generation: AtomicU64::new(0),
                 reservation_version: AtomicU64::new(0),
                 authorized_bytes: Mutex::new(input.authorized_bytes),
                 unified_accel_authorized: AtomicU64::new(input.unified_accel_authorized),
@@ -3155,6 +3212,7 @@ impl ResourceLedger {
                         .collect(),
                 ),
                 settled_sequence: AtomicU64::new(0),
+                settled_allocation_generation: AtomicU64::new(0),
                 reservation_version: AtomicU64::new(0),
                 authorized_bytes: Mutex::new(parent_backed),
                 unified_accel_authorized: AtomicU64::new(accel_backed),
@@ -3466,6 +3524,7 @@ impl ResourceLedger {
             backed_bytes: actual_backed_bytes,
             occupied_bytes: occ,
             live_bytes: live,
+            verified_allocation_generation: 0,
             active: true,
         }
     }
@@ -3484,6 +3543,7 @@ impl ResourceLedger {
             backed_bytes: 0,
             occupied_bytes: 0,
             live_bytes: 0,
+            verified_allocation_generation: 0,
             active: false,
         }
     }
@@ -12231,5 +12291,43 @@ mod tests {
         assert_eq!(l2_after.outstanding_credits, 24 * MIB);
         drop(kv_res1);
         drop(kv_res2);
+    }
+
+    #[test]
+    fn a_grant_accepts_only_nonzero_monotonic_allocation_generations() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ledger = Arc::new(ResourceLedger::discrete(24 * GIB, 8 * GIB));
+        ledger
+            .attach_host_ledger(dir.path().join("host-ledger"), None, None)
+            .expect("attach host ledger");
+        let grant = ledger
+            .issue_worker_grant(IssueWorkerGrantInput {
+                device_key: None,
+                strict_ceiling: false,
+                authorized_bytes: [0; PhysicalMemoryDomain::COUNT],
+                parent_backed_bytes: [0; PhysicalMemoryDomain::COUNT],
+                unified_accel_authorized: 0,
+                unified_accel_parent_backed: 0,
+                commitment_version: 1,
+                category_commitments: Vec::new(),
+            })
+            .expect("issue grant");
+        assert!(!grant.accepts_allocation_generation(0));
+        assert!(!grant.claim_allocation_generation(0));
+        assert_eq!(grant.settled_allocation_generation(), 0);
+        assert!(grant.accepts_allocation_generation(1));
+        assert!(grant.claim_allocation_generation(1));
+        assert_eq!(grant.settled_allocation_generation(), 1);
+        assert!(grant.accepts_allocation_generation(1));
+        assert!(grant.claim_allocation_generation(1));
+        assert!(grant.claim_allocation_generation(3));
+        assert_eq!(grant.settled_allocation_generation(), 3);
+        assert!(!grant.accepts_allocation_generation(2));
+        assert!(!grant.claim_allocation_generation(2));
+        assert_eq!(
+            grant.settled_allocation_generation(),
+            3,
+            "an older generation never rewinds the accepted generation"
+        );
     }
 }

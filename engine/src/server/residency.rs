@@ -6965,73 +6965,26 @@ fn reconcile_reservation_from_report(
             reason: "already settled",
         };
     }
-    if !report.binds_to(commitment.worker_instance_id.as_deref()) {
-        return Reconciliation::Retained {
-            reason: "worker identity",
-        };
-    }
-    if report.reservation_id.as_deref() != Some(commitment.reservation_id.as_str()) {
-        return Reconciliation::Retained {
-            reason: "reservation identity",
-        };
-    }
-    if report.commitment_version != commitment.commitment_version {
-        return Reconciliation::Retained {
-            reason: "stale commitment",
-        };
-    }
-    if !report.invariant_holds() {
-        return Reconciliation::Retained {
-            reason: "invariant",
-        };
-    }
-    let Some(row) = report.row(
+    let reserved = reservation.reserved_bytes();
+    let verified = match report.verified_excess(
+        commitment.worker_instance_id.as_deref(),
+        &commitment.reservation_id,
+        commitment.commitment_version,
+        0,
         crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
         category,
-    ) else {
-        return Reconciliation::Retained {
-            reason: "category absent",
-        };
+        &crate::family::mem::resource_ledger::CategoryCommitment {
+            domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
+            category,
+            requirement_bytes: commitment.finalized_requirement_bytes,
+            outstanding_credit_bytes: commitment.outstanding_credit_bytes,
+        },
+        reserved,
+    ) {
+        Ok(verified) => verified,
+        Err(reason) => return Reconciliation::Retained { reason },
     };
-    if !row.is_complete() {
-        return Reconciliation::Retained {
-            reason: "occupancy or liveness absent",
-        };
-    }
-    let (Some(occupied), Some(live)) = (row.occupied_bytes, row.live_bytes) else {
-        return Reconciliation::Retained {
-            reason: "occupancy or liveness absent",
-        };
-    };
-    if validate_commit_order(row.backed_bytes, occupied, live).is_err() {
-        return Reconciliation::Retained {
-            reason: "commit order",
-        };
-    }
-    // The finalized requirement and the outstanding credit are the parent's own facts: the
-    // planning contract states the first and the admission owner the second. A report describes
-    // what the worker committed; it cannot speak for the parent's commitment.
-    let finalized = commitment.finalized_requirement_bytes;
-    let outstanding = commitment.outstanding_credit_bytes;
-    // A report may carry these figures, but it is not their owner: a disagreement withholds.
-    if let Some(reported) = row.finalized_requirement_bytes
-        && reported != finalized
-    {
-        return Reconciliation::Retained {
-            reason: "finalized requirement disagrees",
-        };
-    }
-    if let Some(reported) = row.outstanding_credit_bytes
-        && reported != outstanding
-    {
-        return Reconciliation::Retained {
-            reason: "outstanding credit disagrees",
-        };
-    }
-    let required = finalized.saturating_add(outstanding);
-    let reserved = reservation.reserved_bytes();
-    let releasable = reserved.saturating_sub(required);
-    let release = releasable.min(relinquished_credit_bytes);
+    let release = verified.bytes().min(relinquished_credit_bytes);
     let retained = reserved.saturating_sub(release);
     let kept = release_resolved_excess(reservation, retained);
     let released_bytes = match &kept {
@@ -7331,12 +7284,17 @@ pub(crate) struct ReportReconciliation {
 }
 
 impl ResidencyManager {
-    /// Reads the accounting snapshot a resident worker currently publishes.
+    /// Reads the worker identity and accounting snapshot a resident worker currently publishes
+    /// from one engine row. Both facts come from the same observation so a report can never be
+    /// bound to an identity read from another row or another time.
     fn fetch_worker_accounting(
         addr: &str,
         key: &str,
         id: &str,
-    ) -> Option<crate::family::mem::accounting_report::AccountingReport> {
+    ) -> Option<(
+        Option<String>,
+        crate::family::mem::accounting_report::AccountingReport,
+    )> {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(5)))
             .timeout_global(Some(Duration::from_secs(5)))
@@ -7351,12 +7309,18 @@ impl ResidencyManager {
         // The row is selected by the engine's own identity, never by position: a worker's status
         // page may carry several rows, and a report read from the wrong one must not reach the
         // transaction. The grant identity is checked separately against the report itself.
-        body["engines"]
+        let row = body["engines"]
             .as_array()?
             .iter()
-            .find(|row| row.get("id").and_then(Value::as_str) == Some(id))?
+            .find(|row| row.get("id").and_then(Value::as_str) == Some(id))?;
+        let instance_id = row
+            .get("instance_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let report = row
             .get("accounting")
-            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .and_then(|value| serde_json::from_value(value.clone()).ok())?;
+        Some((instance_id, report))
     }
 
     /// Refreshes one resident worker's observation and reconciles it when it is eligible.
@@ -7370,7 +7334,7 @@ impl ResidencyManager {
             released_bytes: 0,
             withheld: Some(reason),
         };
-        let (addr, key, grant, generation) = {
+        let (addr, key, grant, generation, worker_instance_id) = {
             let inner = self.inner.lock().unwrap_or_else(poison);
             let Some(slot) = inner.slots.iter().find(|slot| slot.spec.id == id) else {
                 return withheld("no resident slot");
@@ -7386,15 +7350,25 @@ impl ResidencyManager {
                 worker.key.clone(),
                 grant,
                 slot.load_count,
+                worker.instance_id.clone(),
             )
         };
 
         // Observe outside every lock.
-        let Some(report) = Self::fetch_worker_accounting(&addr, &key, id) else {
+        let Some((row_instance_id, report)) = Self::fetch_worker_accounting(&addr, &key, id) else {
             return withheld("no observation");
         };
+        // The report must name the worker the parent observed in the same row and, when the
+        // worker was named at spawn, the same instance the parent holds. An absent or
+        // contradictory identity withholds instead of becoming a wildcard.
+        let expected_worker = match (worker_instance_id.as_deref(), row_instance_id.as_deref()) {
+            (Some(parent), Some(row)) if parent != row => return withheld("worker identity"),
+            (Some(parent), _) => Some(parent.to_owned()),
+            (None, Some(row)) => Some(row.to_owned()),
+            (None, None) => None,
+        };
 
-        let (commitments, version, mut allocs) = {
+        let (commitments, identity, commitment_version, version, mut allocs) = {
             let mut inner = self.inner.lock().unwrap_or_else(poison);
             let Some(slot) = inner.slots.iter_mut().find(|slot| slot.spec.id == id) else {
                 return withheld("no resident slot");
@@ -7415,6 +7389,11 @@ impl ResidencyManager {
             if report.commitment_version != commitment_version {
                 return withheld("stale commitment");
             }
+            if report.allocation_generation == 0
+                || !grant.accepts_allocation_generation(report.allocation_generation)
+            {
+                return withheld("allocation generation");
+            }
             if !report.invariant_holds() {
                 return withheld("invariant");
             }
@@ -7427,6 +7406,8 @@ impl ResidencyManager {
             // Taking the allocations means this transaction is the only one that can release them.
             (
                 grant.category_commitments(),
+                identity,
+                commitment_version,
                 grant.reservation_version(),
                 std::mem::take(&mut slot.resident_allocs),
             )
@@ -7435,12 +7416,9 @@ impl ResidencyManager {
         let outcome = (|| -> Option<u64> {
             // Every category is decided against the commitment this transaction read, and
             // nothing is released until the commitment is still the one that was read.
-            let mut plan: Vec<(ResourceCategory, u64)> = Vec::new();
+            let mut plan = Vec::new();
             for alloc in allocs.iter() {
                 let category = alloc.category();
-                if !report.authorizes(alloc.domain(), category) {
-                    continue;
-                }
                 // A commitment is matched by domain as well as category: the same category can
                 // be owed in more than one physical domain once residency is hierarchical, and a
                 // device obligation must never be satisfied by another domain's commitment.
@@ -7450,34 +7428,40 @@ impl ResidencyManager {
                 else {
                     continue;
                 };
-                let obligation = commitment
-                    .requirement_bytes
-                    .saturating_add(commitment.outstanding_credit_bytes);
-                // The parent keeps what it still owes and what the worker still physically
-                // holds; only capacity above both is reclaimable.
-                let reported_backed = report
-                    .row(alloc.domain(), category)
-                    .map(|row| row.backed_bytes)
-                    .unwrap_or(0);
-                let keep = obligation.max(reported_backed);
-                let excess = alloc.backed_bytes().saturating_sub(keep);
-                if excess > 0 {
-                    plan.push((category, excess));
+                // The report gate checks the worker identity, commitment version, allocation
+                // generation, lifecycle invariant, row completeness and parent-agreed figures,
+                // and computes only the excess above the obligation and reported backing.
+                match report.verified_excess(
+                    expected_worker.as_deref(),
+                    &identity,
+                    commitment_version,
+                    grant.settled_allocation_generation(),
+                    alloc.domain(),
+                    category,
+                    commitment,
+                    alloc.backed_bytes(),
+                ) {
+                    Ok(excess) if excess.bytes() > 0 => plan.push(excess),
+                    Ok(_) => {}
+                    Err(_) => continue,
                 }
             }
             #[cfg(test)]
             if let Some(hook) = BEFORE_RELEASE_HOOK.lock().unwrap_or_else(poison).as_ref() {
                 hook(id);
             }
-            // An eligibility decision taken against an earlier commitment releases nothing at
-            // all, not even the categories already decided.
-            if grant.reservation_version() != version {
+            // An eligibility decision taken against an earlier commitment or allocation
+            // generation releases nothing at all, not even the categories already decided.
+            if grant.reservation_version() != version
+                || !grant.accepts_allocation_generation(report.allocation_generation)
+            {
                 return None;
             }
             let mut released = 0u64;
-            for (category, excess) in plan {
-                let Some(alloc) = allocs.iter_mut().find(|alloc| alloc.category() == category)
-                else {
+            for excess in plan {
+                let Some(alloc) = allocs.iter_mut().find(|alloc| {
+                    alloc.domain() == excess.domain() && alloc.category() == excess.category()
+                }) else {
                     continue;
                 };
                 released = released.saturating_add(alloc.release_backed(excess));
@@ -7497,7 +7481,8 @@ impl ResidencyManager {
 
         match outcome {
             Some(released) => {
-                grant.claim_sequence(report.snapshot_sequence);
+                let _ = grant.claim_sequence(report.snapshot_sequence);
+                let _ = grant.claim_allocation_generation(report.allocation_generation);
                 if released > 0 {
                     grant.bump_reservation_version();
                 }
@@ -7546,9 +7531,14 @@ mod production_reclamation_tests {
         addr
     }
 
-    fn row(backed: u64, occupied: u64, live: u64) -> CategoryAccounting {
+    fn row_in(
+        domain: PhysicalMemoryDomain,
+        backed: u64,
+        occupied: u64,
+        live: u64,
+    ) -> CategoryAccounting {
         CategoryAccounting {
-            domain: crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice,
+            domain,
             category: ResourceCategory::GlobalKv,
             finalized_requirement_bytes: None,
             backed_bytes: backed,
@@ -7558,6 +7548,10 @@ mod production_reclamation_tests {
             sidecar_bytes: None,
             outstanding_credit_bytes: None,
         }
+    }
+
+    fn row(backed: u64, occupied: u64, live: u64) -> CategoryAccounting {
+        row_in(DEV, backed, occupied, live)
     }
 
     /// The production caller reconciles a real observation against real committed capacity: it
@@ -7607,6 +7601,25 @@ mod production_reclamation_tests {
             .try_reserve(first, DEV, ResourceCategory::GlobalKv, 8 * GIB)
             .expect("the conservative reservation fits")
             .commit();
+        ledger.set_local_nvme_capacity(Some(16 * GIB));
+        let host_allocation = ledger
+            .try_reserve(
+                first,
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::GlobalKv,
+                4 * GIB,
+            )
+            .expect("the host reservation fits")
+            .commit();
+        let nvme_allocation = ledger
+            .try_reserve(
+                first,
+                PhysicalMemoryDomain::LocalNvme,
+                ResourceCategory::GlobalKv,
+                4 * GIB,
+            )
+            .expect("the local NVMe reservation fits")
+            .commit();
         let grant = ledger
             .issue_worker_grant(IssueWorkerGrantInput {
                 device_key: None,
@@ -7616,12 +7629,26 @@ mod production_reclamation_tests {
                 unified_accel_authorized: 0,
                 unified_accel_parent_backed: 0,
                 commitment_version: 1,
-                category_commitments: vec![CategoryCommitment {
-                    domain: DEV,
-                    category: ResourceCategory::GlobalKv,
-                    requirement_bytes: 2 * GIB,
-                    outstanding_credit_bytes: 0,
-                }],
+                category_commitments: vec![
+                    CategoryCommitment {
+                        domain: DEV,
+                        category: ResourceCategory::GlobalKv,
+                        requirement_bytes: 2 * GIB,
+                        outstanding_credit_bytes: 0,
+                    },
+                    CategoryCommitment {
+                        domain: PhysicalMemoryDomain::HostRam,
+                        category: ResourceCategory::GlobalKv,
+                        requirement_bytes: GIB,
+                        outstanding_credit_bytes: 0,
+                    },
+                    CategoryCommitment {
+                        domain: PhysicalMemoryDomain::LocalNvme,
+                        category: ResourceCategory::GlobalKv,
+                        requirement_bytes: GIB,
+                        outstanding_credit_bytes: 0,
+                    },
+                ],
             })
             .expect("issue the grant");
 
@@ -7651,7 +7678,11 @@ mod production_reclamation_tests {
             commitment_version: version,
             allocation_generation: 1,
             snapshot_sequence: 1,
-            categories: vec![row(2 * GIB, 2 * GIB, 2 * GIB)],
+            categories: vec![
+                row(2 * GIB, 2 * GIB, 2 * GIB),
+                row_in(PhysicalMemoryDomain::HostRam, GIB, GIB, GIB),
+                row_in(PhysicalMemoryDomain::LocalNvme, GIB, GIB, GIB),
+            ],
         };
         // The other engine's row comes first on purpose: positional selection would read its report
         // and the transaction would withhold on the reservation identity.
@@ -7660,8 +7691,8 @@ mod production_reclamation_tests {
         let addr = serve(
             serde_json::json!({
                 "engines": [
-                    { "id": "b", "accounting": other_engine_report },
-                    { "id": "a", "accounting": report },
+                    { "id": "b", "instance_id": "w2", "accounting": other_engine_report },
+                    { "id": "a", "instance_id": "w1", "accounting": report },
                 ]
             })
             .to_string(),
@@ -7680,22 +7711,43 @@ mod production_reclamation_tests {
                 addr,
                 key: "k".to_owned(),
                 context_limit: None,
-                instance_id: None,
+                instance_id: Some("w1".to_owned()),
                 degradation: None,
                 accounting: None,
                 child: Mutex::new(None),
                 config_path: dir.path().join("worker.json"),
                 drain_outcome: Arc::new(Mutex::new(None)),
             }));
-            slot.resident_allocs = vec![allocation];
+            slot.resident_allocs = vec![allocation, host_allocation, nvme_allocation];
             slot.worker_grant = Some(Arc::new(grant));
         }
 
+        let host_before = ledger
+            .snapshot()
+            .domain(PhysicalMemoryDomain::HostRam)
+            .backed_bytes;
+        let nvme_before = ledger
+            .snapshot()
+            .domain(PhysicalMemoryDomain::LocalNvme)
+            .backed_bytes;
         let outcome = manager.refresh_and_reconcile("a");
         assert_eq!(
             outcome.released_bytes,
-            6 * GIB,
-            "only what exceeds the parent's own requirement is released"
+            12 * GIB,
+            "each tier releases only what exceeds its own parent requirement"
+        );
+        let snapshot = ledger.snapshot();
+        assert_eq!(
+            snapshot.domain(PhysicalMemoryDomain::HostRam).backed_bytes,
+            host_before - 3 * GIB,
+            "host RAM releases only its verified excess"
+        );
+        assert_eq!(
+            snapshot
+                .domain(PhysicalMemoryDomain::LocalNvme)
+                .backed_bytes,
+            nvme_before - 3 * GIB,
+            "local NVMe releases only its verified excess"
         );
 
         // A second real workload now admits against the reclaimed capacity.
@@ -7760,6 +7812,10 @@ mod production_reclamation_tests {
         AbsentReport,
         /// A snapshot that names no parent reservation.
         UnboundReservation,
+        /// A snapshot whose allocation generation is absent.
+        AbsentAllocationGeneration,
+        /// A snapshot bound to another worker instance.
+        ForeignWorkerInstance,
         /// A snapshot the parent can act on.
         Matching,
         /// A matching snapshot, then the same one again.
@@ -7805,7 +7861,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
     def do_GET(self):
-        row = {{"id": eid, "model": eid, "state": "ready", "context_limit": 32768}}
+        row = {{"id": eid, "instance_id": "mock-worker", "model": eid, "state": "ready", "context_limit": 32768}}
         try:
             row["accounting"] = json.loads(accounting_path.read_text())
         except Exception:
@@ -7983,15 +8039,17 @@ httpd.serve_forever()
                 })
                 .collect::<Vec<_>>()
         };
-        let publish = |sequence: u64,
-                       reservation_id: Option<String>,
-                       commitment_version: u64,
-                       categories: Vec<CategoryAccounting>| {
+        let publish_as = |worker: &str,
+                          allocation_generation: u64,
+                          sequence: u64,
+                          reservation_id: Option<String>,
+                          commitment_version: u64,
+                          categories: Vec<CategoryAccounting>| {
             let report = AccountingReport {
-                worker_instance_id: "mock-worker".to_owned(),
+                worker_instance_id: worker.to_owned(),
                 reservation_id,
                 commitment_version,
-                allocation_generation: 0,
+                allocation_generation,
                 snapshot_sequence: sequence,
                 categories,
             };
@@ -8000,6 +8058,19 @@ httpd.serve_forever()
                 serde_json::to_string(&report).expect("serialize report"),
             )
             .expect("publish report");
+        };
+        let publish = |sequence: u64,
+                       reservation_id: Option<String>,
+                       commitment_version: u64,
+                       categories: Vec<CategoryAccounting>| {
+            publish_as(
+                "mock-worker",
+                1,
+                sequence,
+                reservation_id,
+                commitment_version,
+                categories,
+            );
         };
 
         let outstanding_before = ledger.snapshot().domain(dev).outstanding_credits;
@@ -8063,6 +8134,28 @@ httpd.serve_forever()
             }
             ObservationCase::UnboundReservation => {
                 publish(settled + 1, None, version, rows_of(&honest));
+                trigger!();
+            }
+            ObservationCase::AbsentAllocationGeneration => {
+                publish_as(
+                    "mock-worker",
+                    0,
+                    settled + 1,
+                    Some(identity),
+                    version,
+                    rows_of(&honest),
+                );
+                trigger!();
+            }
+            ObservationCase::ForeignWorkerInstance => {
+                publish_as(
+                    "intruder-worker",
+                    1,
+                    settled + 1,
+                    Some(identity),
+                    version,
+                    rows_of(&honest),
+                );
                 trigger!();
             }
             ObservationCase::Matching => {
@@ -8216,6 +8309,8 @@ httpd.serve_forever()
             ObservationCase::ContradictoryRow,
             ObservationCase::AbsentReport,
             ObservationCase::UnboundReservation,
+            ObservationCase::AbsentAllocationGeneration,
+            ObservationCase::ForeignWorkerInstance,
         ] {
             let outcome = run_observation_case(case, "a").await;
             assert!(outcome.resident, "{case:?}: the worker stays resident");
@@ -8609,7 +8704,7 @@ httpd.serve_forever()
                 addr,
                 key: "k".to_owned(),
                 context_limit: None,
-                instance_id: None,
+                instance_id: Some(named.instance_id.clone()),
                 degradation: None,
                 accounting: None,
                 child: Mutex::new(None),
