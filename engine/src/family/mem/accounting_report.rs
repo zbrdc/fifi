@@ -586,6 +586,17 @@ impl AccountingSlot {
         generation: u64,
         rows: &[(ResourceCategory, u64)],
     ) -> bool {
+        self.publish_backing_rows_with_ledger(generation, rows, None)
+    }
+
+    /// Like [`Self::publish_backing_rows`], but also publishes any owner-stated non-device
+    /// [`ResourceLedger`] backing via the shared report constructor.
+    pub(crate) fn publish_backing_rows_with_ledger(
+        &self,
+        generation: u64,
+        rows: &[(ResourceCategory, u64)],
+        ledger: Option<&crate::family::mem::resource_ledger::ResourceLedger>,
+    ) -> bool {
         if !self.take_dirty() && self.published_generation() == Some(generation) {
             return false;
         }
@@ -605,14 +616,7 @@ impl AccountingSlot {
             .collect();
         self.publish_at(
             generation,
-            AccountingReport {
-                worker_instance_id: String::new(),
-                reservation_id: None,
-                commitment_version: 0,
-                allocation_generation: generation,
-                snapshot_sequence: 0,
-                categories,
-            },
+            AccountingReport::from_worker_categories(generation, categories, ledger),
         )
     }
 

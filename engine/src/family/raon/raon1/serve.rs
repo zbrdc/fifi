@@ -125,6 +125,19 @@ mod device {
             Raon1Device::compacted_expert_store(self)
         }
 
+        fn whole_stack_host_mapped_experts(
+            &self,
+        ) -> Option<crate::family::step::stepper::WholeStackExpertResidency> {
+            Raon1Device::whole_stack_host_mapped_experts(self)
+        }
+
+        fn bind_accounting_ledger(
+            &self,
+            ledger: &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+        ) {
+            Raon1Device::bind_accounting_ledger(self, ledger)
+        }
+
         fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
             self.feed(tokens, pos, HeadRows::None)?;
             Ok(())

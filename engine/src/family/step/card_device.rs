@@ -46,7 +46,7 @@ use crate::family::{
     step::recipe::{dense_tensors, gate_fuses},
     step::state::{SnapshotShape, StateSnapshot},
     step::state_disk::DiskPlan,
-    step::stepper::{DeviceStep, DeviceStepper, ShortlistIo},
+    step::stepper::{DeviceStep, DeviceStepper, ShortlistIo, WholeStackExpertResidency},
     step::{attend, delta},
     yarn_policy::YarnPolicy,
 };
@@ -653,7 +653,9 @@ impl DeviceStep for CardDevice {
         fn keep(&self, rows: usize) -> Result<Kept, EngError>;
         fn existing_resource_ledger(&self) -> Option<Arc<ResourceLedger>>;
         fn adopt_initial_ledger(&self, ledger: &Arc<ResourceLedger>) -> ();
+        fn bind_accounting_ledger(&self, ledger: &Arc<ResourceLedger>) -> ();
         fn compacted_expert_store(&self) -> Option<&CompactedExpertStore>;
+        fn whole_stack_host_mapped_experts(&self) -> Option<WholeStackExpertResidency>;
     );
     fn dormant_executor(&self) -> Option<&crate::family::step::dormant_exec::StepDormantExecutor> {
         self.step.dormant_executor()

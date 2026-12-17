@@ -10,7 +10,9 @@
 
 use crate::EngError;
 use crate::family::executor::SerialDecode;
-use crate::family::mem::resource_ledger::{ResourceLedger, ResourceOwnerId, ResourceOwnerKind};
+use crate::family::mem::resource_ledger::{
+    ExpertResidencyLedgerInput, ResourceLedger, ResourceOwnerId, ResourceOwnerKind,
+};
 use crate::family::sampler::Sampler;
 use crate::family::scoring::{CompactRow, TopLogprob};
 use crate::family::session::{DecodeSession, Kept, StoreLimits, TokenStepper, sample_logits};
@@ -1274,6 +1276,63 @@ pub(crate) fn score_step_multistream_head_rows(
     )
 }
 
+/// Physical residency of whole-stack routed expert tensors loaded into [`CudaWeights`] without
+/// a [`CompactedExpertStore`] tier. `host_mapped_bytes > 0` identifies a production spillover
+/// load whose pinned host backing must be stated on [`ResourceLedger`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WholeStackExpertResidency {
+    pub(crate) logical_bytes: u64,
+    pub(crate) resident_device_bytes: u64,
+    pub(crate) host_mapped_bytes: u64,
+}
+
+/// Sums routed expert stack residency over each unique `Forward::Routed` stack triple once
+/// (repeated loop visits share one stack entry).
+pub(crate) fn whole_stack_routed_expert_residency(
+    layers: &[crate::family::step::recipe::Layer],
+    mut stack_bytes: impl FnMut(&str) -> Result<(u64, u64, u64), EngError>,
+) -> Result<WholeStackExpertResidency, EngError> {
+    let (_, entries) = crate::family::step::expert_store::routed_visit_entries(layers);
+    let mut out = WholeStackExpertResidency::default();
+    for stack in entries.iter().flatten() {
+        let (logical, device, host) = stack_bytes(stack)?;
+        out.logical_bytes = out.logical_bytes.saturating_add(logical);
+        out.resident_device_bytes = out.resident_device_bytes.saturating_add(device);
+        out.host_mapped_bytes = out.host_mapped_bytes.saturating_add(host);
+    }
+    Ok(out)
+}
+
+/// Refuses a load that would let the tiered `CompactedExpertStore` and whole-stack host-mapped
+/// routed experts both state the same bytes.
+pub(crate) fn ensure_whole_stack_experts_exclusive(
+    label: &str,
+    tiered_experts: bool,
+    host_mapped_bytes: u64,
+) -> Result<(), EngError> {
+    if tiered_experts && host_mapped_bytes > 0 {
+        return Err(EngError::MemoryPlan(format!(
+            "{label}: tiered expert store cannot share a load with {host_mapped_bytes} bytes of host-mapped whole-stack routed experts"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a whole-stack load whose loaded host-mapped bytes do not exactly match the routed
+/// expert stacks that will be recorded, preventing an understated accounting row.
+pub(crate) fn validate_whole_stack_host_mapped_bytes(
+    label: &str,
+    loaded_host_mapped_bytes: u64,
+    routed_host_mapped_bytes: u64,
+) -> Result<(), EngError> {
+    if loaded_host_mapped_bytes != routed_host_mapped_bytes {
+        return Err(EngError::MemoryPlan(format!(
+            "{label}: loaded host-mapped expert bytes ({loaded_host_mapped_bytes}) diverged from routed stack sum ({routed_host_mapped_bytes})"
+        )));
+    }
+    Ok(())
+}
+
 /// Model-specific device operations driven by [`DeviceStepper`].
 pub(crate) trait DeviceStep {
     /// This device's accounting publication point, when it owns one. The owner thread publishes
@@ -1559,6 +1618,14 @@ pub(crate) trait DeviceStep {
         None
     }
 
+    /// Whole-stack routed expert residency when this device loaded host-mapped experts without
+    /// a tiered [`CompactedExpertStore`]. [`DeviceStepper`] records this once under a dedicated
+    /// `ExpertPool` owner so the pinned host backing and matching device occupancy are stated on
+    /// the shared [`ResourceLedger`] and released when the stepper drops.
+    fn whole_stack_host_mapped_experts(&self) -> Option<WholeStackExpertResidency> {
+        None
+    }
+
     /// Returns an existing authoritative [`ResourceLedger`] already bound by this device (e.g.
     /// when VMM backing allocated against it during open), so [`DeviceStepper::over`] reuses it
     /// instead of constructing a second ledger.
@@ -1628,6 +1695,10 @@ pub(crate) trait DeviceStep {
         }
     }
 
+    /// Lets the device's accounting emitter read owner-stated non-device rows recorded on the
+    /// shared [`ResourceLedger`] (for example whole-stack host-mapped expert backing).
+    fn bind_accounting_ledger(&self, _ledger: &Arc<ResourceLedger>) {}
+
     /// Rebinds any device-resident resource tables onto a shared [`ResourceLedger`].
     fn bind_resource_ledger(&self, ledger: &Arc<ResourceLedger>) {
         #[cfg(feature = "native-cuda")]
@@ -1642,8 +1713,7 @@ pub(crate) trait DeviceStep {
                 dormant.attach_resource_ledger(ledger);
             }
         }
-        #[cfg(not(feature = "native-cuda"))]
-        let _ = ledger;
+        self.bind_accounting_ledger(ledger);
     }
 }
 
@@ -1658,6 +1728,38 @@ impl Drop for StepperOwnerDropGuard {
     }
 }
 
+fn record_whole_stack_experts<D: DeviceStep>(
+    device: &D,
+    ledger: &Arc<ResourceLedger>,
+    adopt_preallocated: bool,
+) -> Option<StepperOwnerDropGuard> {
+    let residency = device.whole_stack_host_mapped_experts()?;
+    let expert_owner = ledger.register_owner(
+        ResourceOwnerKind::ExpertPool,
+        "whole-stack host-mapped experts",
+    );
+    ledger.record_expert_residency_for_owner(
+        Some(expert_owner),
+        ExpertResidencyLedgerInput {
+            logical_expert_bytes: residency.logical_bytes,
+            occupancy: crate::expert_tier::LayerOccupancySnapshot {
+                resident_bytes: residency.resident_device_bytes,
+                ..Default::default()
+            },
+            device_staging_bytes: 0,
+            host_pinned_expert_bytes: residency.host_mapped_bytes,
+            host_pinned_staging_bytes: 0,
+            host_pageable_staging_bytes: 0,
+            transient_migration_bytes: 0,
+            adopt_preallocated,
+        },
+    );
+    Some(StepperOwnerDropGuard {
+        ledger: Arc::clone(ledger),
+        owner: expert_owner,
+    })
+}
+
 /// Shared [`TokenStepper`] over any [`DeviceStep`].
 pub(crate) struct DeviceStepper<D> {
     device: D,
@@ -1669,6 +1771,7 @@ pub(crate) struct DeviceStepper<D> {
     ledger: Arc<ResourceLedger>,
     owner_id: ResourceOwnerId,
     owner_guard: StepperOwnerDropGuard,
+    expert_owner_guard: Option<StepperOwnerDropGuard>,
 }
 
 impl<D: DeviceStep> DeviceStepper<D> {
@@ -1720,6 +1823,7 @@ impl<D: DeviceStep> DeviceStepper<D> {
             device.adopt_initial_ledger_for_owner(&ledger, owner_id, is_new_shared);
         }
         device.bind_resource_ledger(&ledger);
+        let expert_owner_guard = record_whole_stack_experts(&device, &ledger, is_new_shared);
         Ok(Self {
             device,
             pos: 0,
@@ -1729,6 +1833,7 @@ impl<D: DeviceStep> DeviceStepper<D> {
                 ledger: Arc::clone(&ledger),
                 owner: owner_id,
             },
+            expert_owner_guard,
             owner_id,
             ledger,
         })
@@ -2078,6 +2183,7 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
     fn bind_resource_ledger(&mut self, ledger: &Arc<ResourceLedger>) {
         if !Arc::ptr_eq(&self.ledger, ledger) {
             self.ledger.remove_owner_overlay(self.owner_id);
+            let _ = self.expert_owner_guard.take();
             let new_owner = ledger.register_owner(ResourceOwnerKind::Engine, D::OPERATION);
             self.ledger = Arc::clone(ledger);
             self.owner_id = new_owner;
@@ -2087,6 +2193,7 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
             };
             self.device
                 .adopt_initial_ledger_for_owner(ledger, new_owner, false);
+            self.expert_owner_guard = record_whole_stack_experts(&self.device, ledger, false);
         }
         self.device.bind_resource_ledger(ledger);
     }
@@ -2115,6 +2222,7 @@ mod tests {
         fail_reset_running: bool,
         fail_sample_token: bool,
         shortlist_decodes: usize,
+        whole_stack_host_mapped_experts: Option<WholeStackExpertResidency>,
     }
 
     impl DeviceStep for FakeDevice {
@@ -2152,6 +2260,10 @@ mod tests {
 
         fn takes_tokens(&self) -> bool {
             self.takes_tokens
+        }
+
+        fn whole_stack_host_mapped_experts(&self) -> Option<WholeStackExpertResidency> {
+            self.whole_stack_host_mapped_experts
         }
 
         fn decode_token(
@@ -2924,6 +3036,144 @@ mod tests {
         assert!(check_compact_batch_bounds("bolt", 15, 16, 100, &[1, 2]).is_err());
         assert!(check_compact_batch_bounds("bolt", 0, 16, 100, &[1, 100]).is_err());
         check_compact_batch_bounds("bolt", 14, 16, 100, &[0, 99]).expect("in bounds");
+    }
+
+    #[test]
+    fn whole_stack_host_mapped_experts_record_owner_scoped_device_and_host_rows() {
+        use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory};
+        const GIB: u64 = 1 << 30;
+        let ledger = Arc::new(ResourceLedger::discrete(10 * GIB, 16 * GIB));
+        let residency = WholeStackExpertResidency {
+            logical_bytes: 3 * GIB,
+            resident_device_bytes: GIB,
+            host_mapped_bytes: 2 * GIB,
+        };
+        let step = DeviceStepper::over_with_ledger_opt(
+            FakeDevice {
+                whole_stack_host_mapped_experts: Some(residency),
+                ..Default::default()
+            },
+            Some(Arc::clone(&ledger)),
+        )
+        .unwrap();
+        let snap = ledger.snapshot();
+        let dev = snap.category(
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::ExpertWeights,
+        );
+        assert_eq!(dev.backed_bytes, GIB);
+        assert_eq!(dev.occupied_bytes, GIB);
+        assert_eq!(dev.live_bytes, GIB);
+        let host = snap.category(
+            PhysicalMemoryDomain::HostRam,
+            ResourceCategory::ExpertWeights,
+        );
+        assert_eq!(host.backed_bytes, 2 * GIB);
+        assert_eq!(host.occupied_bytes, 2 * GIB);
+        assert_eq!(host.live_bytes, 2 * GIB);
+        assert_eq!(host.pinned_bytes, 2 * GIB);
+        drop(step);
+        let after = ledger.snapshot();
+        assert_eq!(
+            after
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::ExpertWeights
+                )
+                .backed_bytes,
+            0
+        );
+        assert_eq!(
+            after
+                .category(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::ExpertWeights
+                )
+                .backed_bytes,
+            0
+        );
+    }
+
+    #[test]
+    fn whole_stack_routed_expert_residency_sums_each_unique_stack_once() {
+        use crate::family::step::moe;
+        use crate::family::step::recipe::{Forward, Layer, Mixer, Site};
+        let routed = |block: usize| {
+            let name = |suffix: &str| format!("blk.{block}.{suffix}");
+            Layer {
+                norms: [None, None],
+                site: Site::Plain,
+                mixer: Mixer::Attend {
+                    scoring: crate::family::step::attend::Scoring::Rotary {
+                        norms: true,
+                        stem: name(""),
+                        gate: None,
+                        sinks: None,
+                    },
+                    slot: 0,
+                },
+                forward: Forward::Routed(moe::Names {
+                    router: name("ffn_gate_inp.weight"),
+                    rule: moe::Router::SoftmaxOnly,
+                    stacks: [
+                        name("ffn_gate_exps.weight"),
+                        name("ffn_up_exps.weight"),
+                        name("ffn_down_exps.weight"),
+                    ],
+                    shared: [
+                        name("ffn_gate_shexp.weight"),
+                        name("ffn_up_shexp.weight"),
+                        name("ffn_down_shexp.weight"),
+                    ],
+                }),
+            }
+        };
+        let vec = |name: &str| -> (u64, u64, u64) {
+            match name {
+                "blk.0.ffn_gate_exps.weight" => (10, 4, 6),
+                "blk.0.ffn_up_exps.weight" => (11, 5, 6),
+                "blk.0.ffn_down_exps.weight" => (12, 6, 6),
+                "blk.1.ffn_gate_exps.weight" => (20, 20, 0),
+                "blk.1.ffn_up_exps.weight" => (21, 21, 0),
+                "blk.1.ffn_down_exps.weight" => (22, 22, 0),
+                other => panic!("unexpected stack {other}"),
+            }
+        };
+        let total =
+            whole_stack_routed_expert_residency(&[routed(0), routed(1), routed(0)], |name| {
+                Ok(vec(name))
+            })
+            .unwrap();
+        assert_eq!(
+            total,
+            WholeStackExpertResidency {
+                logical_bytes: 10 + 11 + 12 + 20 + 21 + 22,
+                resident_device_bytes: 4 + 5 + 6 + 20 + 21 + 22,
+                host_mapped_bytes: 6 + 6 + 6,
+            }
+        );
+    }
+
+    #[test]
+    fn whole_stack_experts_guard_refuses_mixed_tiered_and_host_mapped_paths() {
+        assert!(ensure_whole_stack_experts_exclusive("test", false, 0).is_ok());
+        assert!(ensure_whole_stack_experts_exclusive("test", true, 0).is_ok());
+        assert!(ensure_whole_stack_experts_exclusive("test", false, 4096).is_ok());
+        let Err(EngError::MemoryPlan(message)) =
+            ensure_whole_stack_experts_exclusive("test", true, 4096)
+        else {
+            panic!("tiered + host-mapped must be refused");
+        };
+        assert!(message.contains("tiered expert store"), "{message}");
+        assert!(message.contains("4096"), "{message}");
+        assert!(validate_whole_stack_host_mapped_bytes("test", 4096, 4096).is_ok());
+        let Err(EngError::MemoryPlan(message)) =
+            validate_whole_stack_host_mapped_bytes("test", 8192, 4096)
+        else {
+            panic!("host-mapped divergence must be refused");
+        };
+        assert!(message.contains("8192"), "{message}");
+        assert!(message.contains("4096"), "{message}");
     }
 }
 

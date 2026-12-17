@@ -22,7 +22,7 @@
 //! returns without synchronizing (the caller drains via [`LoopStep::stream`]), so the same
 //! list is what a later capture slice replays.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -42,6 +42,10 @@ use crate::family::step::replay::Replay;
 use crate::family::step::rows::Map;
 use crate::family::step::spec_host::VerifySpecState;
 use crate::family::step::state::{AsyncStageOwner, State};
+use crate::family::step::stepper::{
+    WholeStackExpertResidency, ensure_whole_stack_experts_exclusive,
+    validate_whole_stack_host_mapped_bytes, whole_stack_routed_expert_residency,
+};
 use crate::family::step::tail::Tail;
 use crate::family::step::{attend, delta, keep};
 use crate::kernels::cuda::resident::embed::EmbedTable;
@@ -188,6 +192,12 @@ pub(crate) struct LoopStep<'a> {
     /// Shared authoritative [`ResourceLedger`] created at open when `FIFI_CUDA_VMM=1` is opted in,
     /// reused by [`DeviceStepper`] and [`PooledSessions`] so VMM hooks never split accounting.
     vmm_ledger: Option<Arc<ResourceLedger>>,
+    /// Whole-stack host-mapped routed expert residency recorded by [`DeviceStepper`] onto its
+    /// shared ledger when neither a tiered expert store nor VMM owns the same bytes.
+    whole_stack_expert_residency: Option<WholeStackExpertResidency>,
+    /// Shared ledger bound by [`DeviceStepper`], read by the accounting emitter when whole-stack
+    /// host-mapped experts make the ledger's non-device rows authoritative for this step.
+    accounting_ledger: RefCell<Option<Arc<ResourceLedger>>>,
     /// Resolved `FIFI_CUDA_VMM` tri-state configuration (strictly default-off until qualified).
     vmm_switch_cfg: VmmSwitchConfig,
     /// Whether attention layers carry `Int8G32` KV caches (`FIFI_STEP_KV_FORMAT=q8`).
@@ -906,6 +916,13 @@ impl<'a> LoopStep<'a> {
                     state_recurrent,
                 )
             };
+        let bound_accounting = self.accounting_ledger.borrow();
+        let accounting_ledger =
+            if self.whole_stack_expert_residency.is_some() && bound_accounting.is_some() {
+                bound_accounting.as_deref()
+            } else {
+                self.vmm_ledger.as_deref()
+            };
         self.accounting.publish_at(
             generation,
             AccountingReport::from_worker_categories(
@@ -936,7 +953,7 @@ impl<'a> LoopStep<'a> {
                         None,
                     ),
                 ],
-                self.vmm_ledger.as_deref(),
+                accounting_ledger,
             ),
         )
     }
@@ -1621,6 +1638,30 @@ impl<'a> LoopStep<'a> {
             let slot_attn = attn_slot_dims.get(slot).copied().unwrap_or(attn_dims);
             layer.check_with_external_routed(&map, delta_dims, Some(slot_attn), external_routed)?;
         }
+        let tiered_experts = external_routed || expert_store.is_some();
+        ensure_whole_stack_experts_exclusive(
+            family,
+            tiered_experts,
+            weights.host_mapped_bytes() as u64,
+        )?;
+        let whole_stack_expert_residency = if tiered_experts {
+            None
+        } else {
+            let residency = whole_stack_routed_expert_residency(&layers, |name| {
+                let weight = native(weights, family, name)?;
+                Ok((
+                    weight.bytes() as u64,
+                    weight.buffer().physical_device_bytes() as u64,
+                    weight.buffer().host_mapped_bytes() as u64,
+                ))
+            })?;
+            validate_whole_stack_host_mapped_bytes(
+                family,
+                weights.host_mapped_bytes() as u64,
+                residency.host_mapped_bytes,
+            )?;
+            (residency.host_mapped_bytes > 0).then_some(residency)
+        };
         let discrete_ampere_or_newer = ctx.is_ampere().unwrap_or(false)
             && !crate::kernels::cuda::device_is_integrated_on(ctx.device()).unwrap_or(true);
         let kv_pair = if let Some(pair) = spec.kv_pair {
@@ -1800,6 +1841,8 @@ impl<'a> LoopStep<'a> {
             cow_backing_generation,
             state_backing_generation,
             vmm_ledger,
+            whole_stack_expert_residency,
+            accounting_ledger: RefCell::new(None),
             vmm_switch_cfg,
             q8_kv,
             kv_transform,
@@ -2374,6 +2417,13 @@ impl<'a> LoopStep<'a> {
         self.expert_store.as_ref()
     }
 
+    pub(crate) fn whole_stack_host_mapped_experts(&self) -> Option<WholeStackExpertResidency> {
+        if self.expert_store.is_some() {
+            return None;
+        }
+        self.whole_stack_expert_residency
+    }
+
     pub(crate) fn open_progressive_kv_from_env(
         &self,
         header: &crate::weights::GgufHeader,
@@ -2409,6 +2459,10 @@ impl<'a> LoopStep<'a> {
 
     pub(crate) fn dormant_executor(&self) -> Option<&StepDormantExecutor> {
         self.dormant.as_deref()
+    }
+
+    pub(crate) fn bind_accounting_ledger(&self, ledger: &Arc<ResourceLedger>) {
+        *self.accounting_ledger.borrow_mut() = Some(Arc::clone(ledger));
     }
 
     pub(crate) fn vmm_kv_telemetry_input(

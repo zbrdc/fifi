@@ -16,6 +16,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
+use std::sync::Arc;
 
 use super::reference::{Hyper, hyper};
 use super::{RAON_1_MINI_PREVIEW, Raon1Model, Raon1Spec, open_raon_1_mini_preview};
@@ -50,7 +51,9 @@ use crate::family::step::scratch::{self, Core, Count, OnDevice, PhasedAlloc, Wid
 use crate::family::step::snapshot::{SnapshotShape, StateSnapshot};
 use crate::family::step::state::{AsyncSnapshotImport, AsyncStageOwner, SnapshotStage, State};
 use crate::family::step::stepper::{
-    ShortlistIo, check_compact_batch_tokens, score_step_multistream_head_rows,
+    ShortlistIo, WholeStackExpertResidency, check_compact_batch_tokens,
+    ensure_whole_stack_experts_exclusive, score_step_multistream_head_rows,
+    validate_whole_stack_host_mapped_bytes, whole_stack_routed_expert_residency,
 };
 use crate::family::step::tail::{Tail, f32_bytes, f32_values, read_logits_row};
 use crate::family::step::walk::{self, ChunkStep, Half};
@@ -373,6 +376,12 @@ pub(crate) struct Raon1Device {
     /// Shared lazily allocated 16 MiB double-buffered pinned host stage, copy stream, and fence.
     stage_owner: AsyncStageOwner,
     weights: CudaWeights,
+    /// Whole-stack host-mapped routed expert residency recorded by [`DeviceStepper`] onto its
+    /// shared ledger when neither a tiered expert store nor VMM owns the same bytes.
+    whole_stack_expert_residency: Option<WholeStackExpertResidency>,
+    /// Shared ledger bound by [`DeviceStepper`], read by the accounting emitter when whole-stack
+    /// host-mapped experts make the ledger's non-device rows authoritative for this device.
+    accounting_ledger: RefCell<Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>>>,
     model: Raon1Model,
     spec: Raon1Spec,
     hy: Hyper,
@@ -471,14 +480,22 @@ impl Raon1Device {
     pub(crate) fn publish_accounting(&self) -> bool {
         use crate::family::mem::resource_ledger::ResourceCategory;
         let (global_kv, sliding_window_kv, recurrent_state) = self.state.category_backed_bytes();
-        self.accounting.publish_backing_rows(
-            self.state.backing_generation(),
-            &[
-                (ResourceCategory::GlobalKv, global_kv),
-                (ResourceCategory::SlidingWindowKv, sliding_window_kv),
-                (ResourceCategory::RecurrentState, recurrent_state),
-            ],
-        )
+        let rows = [
+            (ResourceCategory::GlobalKv, global_kv),
+            (ResourceCategory::SlidingWindowKv, sliding_window_kv),
+            (ResourceCategory::RecurrentState, recurrent_state),
+        ];
+        let bound = self.accounting_ledger.borrow();
+        if self.whole_stack_expert_residency.is_some() && bound.is_some() {
+            return self.accounting.publish_backing_rows_with_ledger(
+                self.state.backing_generation(),
+                &rows,
+                bound.as_deref(),
+            );
+        }
+        drop(bound);
+        self.accounting
+            .publish_backing_rows(self.state.backing_generation(), &rows)
     }
 
     #[allow(clippy::type_complexity)]
@@ -730,6 +747,32 @@ impl Raon1Device {
         layers.iter().try_for_each(|l| {
             l.check_with_external_routed(&map, DELTA, None, expert_store.is_some())
         })?;
+        let tiered_experts = expert_store.is_some();
+        ensure_whole_stack_experts_exclusive(
+            "raon1",
+            tiered_experts,
+            weights.host_mapped_bytes() as u64,
+        )?;
+        let whole_stack_expert_residency = if tiered_experts {
+            None
+        } else {
+            let residency = whole_stack_routed_expert_residency(&layers, |name| {
+                let weight = weights.get(name).ok_or_else(|| {
+                    EngError::Checkpoint(format!("raon1: missing routed stack {name}"))
+                })?;
+                Ok((
+                    weight.device_bytes() as u64,
+                    weight.physical_device_bytes() as u64,
+                    weight.host_mapped_bytes() as u64,
+                ))
+            })?;
+            validate_whole_stack_host_mapped_bytes(
+                "raon1",
+                weights.host_mapped_bytes() as u64,
+                residency.host_mapped_bytes,
+            )?;
+            (residency.host_mapped_bytes > 0).then_some(residency)
+        };
         let (visit_to_routed, routed_count, expert_bytes) =
             routed_visit_map_and_expert_bytes(&layers, EXPERTS, |name| {
                 if expert_store.is_some() {
@@ -925,6 +968,8 @@ impl Raon1Device {
             stream,
             stage_owner: AsyncStageOwner::new(true),
             weights,
+            whole_stack_expert_residency,
+            accounting_ledger: RefCell::new(None),
             model,
             spec,
             hy,
@@ -1031,6 +1076,20 @@ impl Raon1Device {
 
     pub(crate) fn compacted_expert_store(&self) -> Option<&CompactedExpertStore> {
         self.expert_store.as_ref()
+    }
+
+    pub(crate) fn whole_stack_host_mapped_experts(&self) -> Option<WholeStackExpertResidency> {
+        if self.expert_store.is_some() {
+            return None;
+        }
+        self.whole_stack_expert_residency
+    }
+
+    pub(crate) fn bind_accounting_ledger(
+        &self,
+        ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    ) {
+        *self.accounting_ledger.borrow_mut() = Some(Arc::clone(ledger));
     }
 
     pub(crate) fn assess_reclaim_for_demand(
