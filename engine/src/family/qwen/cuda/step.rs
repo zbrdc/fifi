@@ -2211,6 +2211,25 @@ impl<'a> LoopStep<'a> {
         &self.rows.core.logits
     }
 
+    /// The logits rows the last pooled window pass left in its scratch, `rows` of them in part
+    /// order, each cut to the vocabulary. A call that takes more than one pass leaves its last
+    /// pass's rows. Device tests compare them with the parts' one-row decodes.
+    #[cfg(all(test, feature = "native-cuda"))]
+    pub(crate) fn window_logits_rows(&self, rows: usize) -> Result<Vec<Vec<f32>>, EngError> {
+        let window = self.window.as_ref().ok_or_else(|| EngError::Backend {
+            operation: "window logits rows",
+            message: "no pooled window ran on this step".to_owned(),
+        })?;
+        let stride = window.head_rows * F32;
+        let mut bytes = vec![0u8; rows * stride];
+        window.logits.read_at(&self.stream, 0, &mut bytes)?;
+        let vocab = self.shape.vocab * F32;
+        Ok(bytes
+            .chunks_exact(stride)
+            .map(|row| crate::family::step::tail::f32_values(&row[..vocab]))
+            .collect())
+    }
+
     /// Device buffers for logits readback and host-equal shortlist sampling.
     pub(crate) fn shortlist_io(&self) -> crate::family::step::stepper::ShortlistIo<'_> {
         self.rows

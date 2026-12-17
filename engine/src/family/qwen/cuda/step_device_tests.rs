@@ -1347,6 +1347,145 @@ fn card_records_where_windows_leave_the_served_decodes_bits() {
     }
 }
 
+/// The served pooled decode window beside each session's one-row decodes, through the shared
+/// pooled window-parity arm (`family::step::window_parity::pooled`): on the served loader
+/// (`serve::load_card_step`, `FIFI_WINDOW_PARITY_SESSIONS` pooled sessions, default 16),
+/// `FIFI_WINDOW_PARITY_POOLED_SESSIONS` sessions (default 8) each take a hashed stream of
+/// their own; a part takes its stream's first `FIFI_WINDOW_PARITY_POOLED_PREFIX` ids (default
+/// 8) one row at a time through the served decode; then `FIFI_WINDOW_PARITY_POOLED_WINDOWS`
+/// windows (default 8) step the parts together, one token each, through
+/// `CardDevice::step_parts_drawn`, the window a served batched decode takes
+/// (`LoopStep::step_parts_drawn`: passes of at most `WINDOW_MAX_ROWS` rows). The arms are one
+/// per width of `FIFI_WINDOW_PARITY_POOLED_WIDTHS` (default `2,4,8`, each at most
+/// `WINDOW_MAX_ROWS`; a wider call takes two passes and keeps only the last pass's rows), over
+/// the first sessions, and `FIFI_WINDOW_PARITY_POOLED_MATES` (default 3) more of two parts:
+/// session 0 with session 1, 2 and 3, for whether a session's row depends on its window-mates.
+/// Every session's window rows are compared with its one-row decodes' rows at the same
+/// positions. With `FIFI_WINDOW_PARITY_OUT` set, `<prefix>.pooled.json` holds the receipt. Not a
+/// gate: it records.
+#[test]
+#[ignore = "real checkpoint: set FIFI_WINDOW_PARITY_GGUF"]
+fn card_records_whether_pooled_windows_keep_each_parts_decode_bits() {
+    use super::step::LoopPart;
+    use crate::family::step::card_device::{CardDevice, acquire_card_guard};
+    use crate::family::step::pooled_host::PooledDeviceStep;
+    use crate::family::step::prefill_geometry::PrefillGeometry;
+    use crate::family::step::stepper::DeviceStep;
+    use crate::family::step::window_parity;
+    use crate::family::window::WINDOW_MAX_ROWS;
+
+    let Ok(path) = std::env::var("FIFI_WINDOW_PARITY_GGUF") else {
+        eprintln!("skipped: set FIFI_WINDOW_PARITY_GGUF");
+        return;
+    };
+    if !device_present("the pooled window parity arm") {
+        return;
+    }
+    let number = |name: &str, default: usize| {
+        std::env::var(name).map_or(default, |value| value.parse().unwrap())
+    };
+    let sessions = number("FIFI_WINDOW_PARITY_POOLED_SESSIONS", 8);
+    let prefix = number("FIFI_WINDOW_PARITY_POOLED_PREFIX", 8);
+    let windows = number("FIFI_WINDOW_PARITY_POOLED_WINDOWS", 8);
+    let widths: Vec<usize> = std::env::var("FIFI_WINDOW_PARITY_POOLED_WIDTHS").map_or_else(
+        |_| vec![2, 4, 8],
+        |list| {
+            list.split(',')
+                .map(|width| width.parse().unwrap())
+                .collect()
+        },
+    );
+    let mates = number("FIFI_WINDOW_PARITY_POOLED_MATES", 3);
+    assert!(
+        widths
+            .iter()
+            .all(|&width| 2 <= width && width <= WINDOW_MAX_ROWS),
+        "each width is 2..={WINDOW_MAX_ROWS}: a wider call takes more than one pass and keeps only the last pass's rows"
+    );
+    let mut arms: Vec<Vec<usize>> = widths.iter().map(|&width| (0..width).collect()).collect();
+    arms.extend((1..=mates).map(|mate| vec![0, mate]));
+    assert!(
+        arms.iter().all(|arm| arm.iter().all(|&s| s < sessions)),
+        "the arms name sessions below {sessions}"
+    );
+
+    let limits = GgufLimits {
+        max_header_bytes: 32 << 20,
+        max_tensor_bytes: 8 << 30,
+    };
+    let mut guard = acquire_card_guard().unwrap();
+    let (_ctx, gguf, model, step, _dense) = super::serve::load_card_step(
+        std::path::Path::new(&path),
+        limits,
+        u32::MAX,
+        None,
+        false,
+        number("FIFI_WINDOW_PARITY_SESSIONS", 16),
+        false,
+        &mut guard,
+        PrefillGeometry::default(),
+    )
+    .unwrap();
+    let vocab = model.shape.vocab;
+    let hidden = model.shape.hidden;
+    let mut card = CardDevice::new_for_shape(step, &gguf, vocab, hidden, 0).unwrap();
+    assert!(
+        card.batched(),
+        "the served step takes no pooled decode window"
+    );
+    let streams: Vec<Vec<u32>> = (0..sessions)
+        .map(|session| window_parity::hashed_ids(prefix + windows, vocab, session as u32 + 1))
+        .collect();
+    // The served decode on a part: its rows one at a time with the part swapped in.
+    let mut feed = |card: &mut CardDevice, part: &mut LoopPart, ids: &[u32], pos: usize| {
+        card.swap_part(part);
+        let rows: Result<window_parity::WindowRows, EngError> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| card.logits(id, pos + i))
+            .collect();
+        card.swap_part(part);
+        *CardDevice::part_cursor_mut(part).0 = pos + ids.len();
+        rows
+    };
+    let report = window_parity::pooled(
+        &mut card,
+        &mut feed,
+        &mut CardDevice::window_logits_rows,
+        &streams,
+        prefix,
+        windows,
+        &arms,
+        vocab,
+    )
+    .unwrap();
+    for arm in &report.arms {
+        eprintln!(
+            "pooled window parity, sessions {:?}: {:.2} s, (differing positions, greedy flips, max abs) {:?}, prefix equal {:?}",
+            arm.sessions,
+            arm.seconds,
+            arm.differences
+                .iter()
+                .map(|d| d
+                    .as_ref()
+                    .map(|d| (d.positions.len(), d.greedy_flips.len(), d.max_abs)))
+                .collect::<Vec<_>>(),
+            arm.prefix_equal
+        );
+    }
+    eprintln!(
+        "pooled window parity: parts repeat equal {:?}, first arm repeated equal {}",
+        report.parts_repeat_equal, report.repeat_equal
+    );
+    eprintln!(
+        "pooled window parity: session 0's rows stable across its arms, per window: {:?}",
+        report.rows_stable_across_arms(0)
+    );
+    if let Ok(out) = std::env::var("FIFI_WINDOW_PARITY_OUT") {
+        std::fs::write(format!("{out}.pooled.json"), report.to_json()).unwrap();
+    }
+}
+
 /// The rows of the GGUF's `token_embd.weight` on the host, the way [`CardDevice`] gathers them.
 struct GgufEmbedding {
     projector: std::cell::RefCell<GgufProjector>,

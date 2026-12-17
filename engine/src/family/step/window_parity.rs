@@ -8,10 +8,15 @@
 //! window and returns each row's logits; a step without a multi-row path passes [`serial_rows`].
 //! The sweep records where the routed experts ran and the MoE evict counters after every arm,
 //! and judges nothing.
+//!
+//! The pooled arm ([`pooled`]) sets a step's pooled decode window (several sessions, one token
+//! each) beside each session's one-row decodes, for every family whose step takes one.
 #![cfg(all(test, feature = "native-cuda"))]
 
 use crate::EngError;
+use crate::family::sampler::{Sampler, SamplingParams};
 use crate::family::step::moe;
+use crate::family::step::pooled_host::PooledDeviceStep;
 use crate::family::step::stepper::DeviceStep;
 use serde::Serialize;
 use std::path::Path;
@@ -255,17 +260,7 @@ fn arm_replaying<S: DeviceStep>(
     let mut kept = None;
     let rows = windows(step, rows_of, ids, 0, k, boundary, &mut kept)?;
     let seconds = started.elapsed().as_secs_f64();
-    let mut dispatches: Vec<DispatchRecord> = moe::take_dispatch_notes()
-        .into_iter()
-        .map(|note| DispatchRecord {
-            rows: note.rows,
-            gate_up_grouped: note.gate_up_grouped,
-            down_grouped: note.down_grouped,
-            reason: note.reason.as_str(),
-        })
-        .collect();
-    dispatches.sort();
-    dispatches.dedup();
+    let dispatches = dispatch_records();
     let (warm_equal, reuse_equal) = if replay {
         let reuse_equal = match (kept.take(), boundary) {
             (Some(snapshot), Some(at)) => {
@@ -365,28 +360,307 @@ pub(crate) fn sweep<S: DeviceStep>(
     ))
 }
 
+/// The dispatch notes this thread recorded since the last take, each once.
+fn dispatch_records() -> Vec<DispatchRecord> {
+    let mut dispatches: Vec<DispatchRecord> = moe::take_dispatch_notes()
+        .into_iter()
+        .map(|note| DispatchRecord {
+            rows: note.rows,
+            gate_up_grouped: note.gate_up_grouped,
+            down_grouped: note.down_grouped,
+            reason: note.reason.as_str(),
+        })
+        .collect();
+    dispatches.sort();
+    dispatches.dedup();
+    dispatches
+}
+
+/// One pooled decode window configuration: the sessions `sessions` (indexes into the report's
+/// streams) stepped together, one token each, for every window.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct PooledArm {
+    pub sessions: Vec<usize>,
+    pub seconds: f64,
+    /// Per window, per session of `sessions` in order: the FNV-1a of its logits row.
+    pub row_hashes: Vec<Vec<u64>>,
+    /// Per session: how its window rows differ from its one-row decodes' rows at the same
+    /// positions; `None` where the window kept the bits.
+    pub differences: Vec<Option<RowDifference>>,
+    /// Per session: whether its part's prefix rows, fed one at a time, kept the reference's.
+    pub prefix_equal: Vec<bool>,
+    pub dispatches: Vec<DispatchRecord>,
+    pub evict: Option<EvictRecord>,
+}
+
+/// The pooled decode window over several sessions, beside each session's one-row decodes.
+#[derive(Debug, Serialize)]
+pub(crate) struct PooledParityReport {
+    pub operation: &'static str,
+    /// Sessions, each with its own stream.
+    pub sessions: usize,
+    /// Rows each part takes one at a time before its first window.
+    pub prefix: usize,
+    pub windows: usize,
+    pub vocab: usize,
+    /// Per session: whether its stream fed again on another part gave the reference rows' bits.
+    pub parts_repeat_equal: Vec<bool>,
+    /// Per session, per window: the FNV-1a of its one-row decode's row.
+    pub reference_hashes: Vec<Vec<u64>>,
+    pub arms: Vec<PooledArm>,
+    /// Whether the first arm, run again after the others on the same step, gave its rows' bits.
+    pub repeat_equal: bool,
+}
+
+impl PooledParityReport {
+    pub(crate) fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("the report serializes")
+    }
+
+    /// Per window: whether every arm holding `session` gave its row the same bits.
+    pub(crate) fn rows_stable_across_arms(&self, session: usize) -> Vec<bool> {
+        (0..self.windows)
+            .map(|w| {
+                let mut hashes = self.arms.iter().filter_map(|arm| {
+                    arm.sessions
+                        .iter()
+                        .position(|&s| s == session)
+                        .map(|at| arm.row_hashes[w][at])
+                });
+                hashes
+                    .next()
+                    .is_some_and(|first| hashes.all(|hash| hash == first))
+            })
+            .collect()
+    }
+}
+
+/// Feeds `ids` to a new part of `step`, one row at a time from position 0 through `feed`.
+fn fed<D: PooledDeviceStep>(
+    step: &mut D,
+    feed: &mut impl FnMut(&mut D, &mut D::Part, &[u32], usize) -> Result<WindowRows, EngError>,
+    ids: &[u32],
+) -> Result<WindowRows, EngError> {
+    let mut part = step.new_part(ids.len())?;
+    feed(step, &mut part, ids, 0)
+}
+
+/// Whether `arm` steps two or more distinct sessions of `sessions` streams.
+fn well_formed(arm: &[usize], sessions: usize) -> bool {
+    arm.len() >= 2
+        && arm
+            .iter()
+            .enumerate()
+            .all(|(i, &s)| s < sessions && !arm[..i].contains(&s))
+}
+
+/// The pooled decode window beside the served decode on one step, for any [`PooledDeviceStep`]
+/// that takes one. `streams` is one teacher-forced stream per session. The reference feeds
+/// every stream's first `prefix + windows` ids to a part of its own, one row at a time through
+/// `feed` (the served decode), and then again to another part: `parts_repeat_equal` says
+/// whether the second part gave the first's bits. Each arm feeds the prefix of each of its
+/// sessions to a new part the same way, then steps the parts together, one token each, for
+/// `windows` windows through the step's pooled window; `window_rows_of` returns the rows a
+/// window left, one per part in order. Every session's window rows are compared with its
+/// reference rows at the same positions, and the first arm runs once more after the others.
+/// Records; judges nothing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pooled<D: PooledDeviceStep>(
+    step: &mut D,
+    feed: &mut impl FnMut(&mut D, &mut D::Part, &[u32], usize) -> Result<WindowRows, EngError>,
+    window_rows_of: &mut impl FnMut(&D, usize) -> Result<WindowRows, EngError>,
+    streams: &[Vec<u32>],
+    prefix: usize,
+    windows: usize,
+    arms: &[Vec<usize>],
+    sampler_vocab: usize,
+) -> Result<PooledParityReport, EngError> {
+    let rows = prefix
+        .checked_add(windows)
+        .filter(|_| prefix > 0 && windows > 0)
+        .ok_or_else(|| {
+            EngError::BadRequest("the pooled window parity needs a prefix and windows".to_owned())
+        })?;
+    if arms.is_empty() || arms.iter().any(|arm| !well_formed(arm, streams.len())) {
+        return Err(EngError::BadRequest(
+            "every pooled window parity arm names two or more distinct sessions of the streams"
+                .to_owned(),
+        ));
+    }
+    if streams.iter().any(|stream| stream.len() < rows) {
+        return Err(EngError::BadRequest(format!(
+            "every pooled window parity stream holds at least {rows} ids"
+        )));
+    }
+
+    let mut reference = Vec::with_capacity(streams.len());
+    let mut parts_repeat_equal = Vec::with_capacity(streams.len());
+    for stream in streams {
+        let first = fed(step, feed, &stream[..rows])?;
+        let second = fed(step, feed, &stream[..rows])?;
+        parts_repeat_equal.push(same_bits(&second, &first));
+        reference.push(first);
+    }
+
+    let mut runs = Vec::with_capacity(arms.len() + 1);
+    for sessions in arms.iter().chain(arms.first()) {
+        runs.push(pooled_arm(
+            step,
+            feed,
+            window_rows_of,
+            streams,
+            &reference,
+            sessions,
+            prefix,
+            windows,
+            sampler_vocab,
+        )?);
+    }
+    let repeated = runs.pop().expect("the first arm ran again");
+    let repeat_equal = runs[0]
+        .1
+        .iter()
+        .zip(&repeated.1)
+        .all(|(first, again)| same_bits(first, again));
+    let reference_hashes = reference
+        .iter()
+        .map(|rows| rows[prefix..].iter().map(|row| row_hash(row)).collect())
+        .collect();
+    let vocab = reference[0][0].len();
+    Ok(PooledParityReport {
+        operation: D::OPERATION,
+        sessions: streams.len(),
+        prefix,
+        windows,
+        vocab,
+        parts_repeat_equal,
+        reference_hashes,
+        arms: runs.into_iter().map(|(arm, _)| arm).collect(),
+        repeat_equal,
+    })
+}
+
+/// One arm: `sessions` through `windows` pooled windows, each session's rows against its
+/// reference. Returns the arm and, per session, its window rows.
+#[allow(clippy::too_many_arguments)]
+fn pooled_arm<D: PooledDeviceStep>(
+    step: &mut D,
+    feed: &mut impl FnMut(&mut D, &mut D::Part, &[u32], usize) -> Result<WindowRows, EngError>,
+    window_rows_of: &mut impl FnMut(&D, usize) -> Result<WindowRows, EngError>,
+    streams: &[Vec<u32>],
+    reference: &[WindowRows],
+    sessions: &[usize],
+    prefix: usize,
+    windows: usize,
+    sampler_vocab: usize,
+) -> Result<(PooledArm, Vec<WindowRows>), EngError> {
+    if !step.batched() {
+        return Err(EngError::Backend {
+            operation: "pooled window parity",
+            message: format!("{} takes no pooled decode window", D::LABEL),
+        });
+    }
+    let mut parts = Vec::with_capacity(sessions.len());
+    let mut prefix_equal = Vec::with_capacity(sessions.len());
+    for &session in sessions {
+        let mut part = step.new_part(prefix + windows)?;
+        let rows = feed(step, &mut part, &streams[session][..prefix], 0)?;
+        prefix_equal.push(same_bits(&rows, &reference[session][..prefix]));
+        parts.push(part);
+    }
+    let greedy = Sampler::new(SamplingParams::greedy(), 0);
+    let samplers: Vec<&Sampler> = (0..sessions.len()).map(|_| &greedy).collect();
+    moe::take_dispatch_notes();
+    let started = std::time::Instant::now();
+    let mut per_session: Vec<WindowRows> = vec![Vec::with_capacity(windows); sessions.len()];
+    for w in 0..windows {
+        let tokens: Vec<u32> = sessions
+            .iter()
+            .map(|&session| streams[session][prefix + w])
+            .collect();
+        let mut window: Vec<&mut D::Part> = parts.iter_mut().collect();
+        step.step_parts_drawn(&mut window, &tokens, &samplers, sampler_vocab)?;
+        let rows = window_rows_of(step, sessions.len())?;
+        if rows.len() != sessions.len() {
+            return Err(EngError::Backend {
+                operation: "pooled window parity",
+                message: format!(
+                    "a window of {} parts left {} rows",
+                    sessions.len(),
+                    rows.len()
+                ),
+            });
+        }
+        for (into, row) in per_session.iter_mut().zip(rows) {
+            into.push(row);
+        }
+    }
+    let seconds = started.elapsed().as_secs_f64();
+    let dispatches = dispatch_records();
+    let differences = per_session
+        .iter()
+        .zip(sessions)
+        .map(|(rows, &session)| differing(rows, &reference[session][prefix..]))
+        .collect();
+    let row_hashes = (0..windows)
+        .map(|w| per_session.iter().map(|rows| row_hash(&rows[w])).collect())
+        .collect();
+    Ok((
+        PooledArm {
+            sessions: sessions.to_vec(),
+            seconds,
+            row_hashes,
+            differences,
+            prefix_equal,
+            dispatches,
+            evict: evict_record(step),
+        },
+        per_session,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::family::kv_disk::RecurrenceDescriptor;
     use crate::family::session::Kept;
+    use crate::family::step::snapshot::SnapshotShape;
 
     /// A step whose row at `pos` is 1 at `token` and `pos / 8` elsewhere, over 16 ids. After
-    /// `reset` the zero of position 0 comes back as `-0.0`: the same float, other bits.
+    /// `reset` the zero of position 0 comes back as `-0.0`: the same float, other bits. Its
+    /// pooled window gives every part its one-row row, plus `mate_drift` from four parts on.
     struct FakeStep {
         drift: f32,
         drift_from: usize,
         flip_at: Option<usize>,
         negated_zeros: bool,
+        mate_drift: f32,
+        batched: bool,
+        last_window: std::cell::RefCell<Vec<Vec<f32>>>,
     }
 
     impl FakeStep {
         fn new(drift: f32, drift_from: usize, flip_at: Option<usize>) -> Self {
+            Self::pooled(0.0, true).with_drift(drift, drift_from, flip_at)
+        }
+
+        fn pooled(mate_drift: f32, batched: bool) -> Self {
             Self {
-                drift,
-                drift_from,
-                flip_at,
+                drift: 0.0,
+                drift_from: usize::MAX,
+                flip_at: None,
                 negated_zeros: false,
+                mate_drift,
+                batched,
+                last_window: std::cell::RefCell::new(Vec::new()),
             }
+        }
+
+        fn with_drift(mut self, drift: f32, drift_from: usize, flip_at: Option<usize>) -> Self {
+            self.drift = drift;
+            self.drift_from = drift_from;
+            self.flip_at = flip_at;
+            self
         }
     }
 
@@ -580,5 +854,248 @@ mod tests {
         assert!(ids.iter().all(|&id| id < 151_936));
         assert_ne!(ids, hashed_ids(64, 151_936, 8));
         assert_eq!(row_hash(&[1.0]), 0x4b72_477f_9c5c_2f98);
+    }
+
+    /// A part of the fake's pooled window: where its stream stands.
+    struct FakePart {
+        fed: usize,
+        failed: bool,
+    }
+
+    impl PooledDeviceStep for FakeStep {
+        type Part = FakePart;
+        type PrefixPath = ();
+        const LABEL: &'static str = "fake";
+
+        fn prefix_path(&self) {}
+
+        fn context_cells(&self) -> usize {
+            64
+        }
+
+        fn ceiling_cells(&self) -> usize {
+            64
+        }
+
+        fn vocab_rows(&self) -> usize {
+            16
+        }
+
+        fn new_part(&mut self, _cells: usize) -> Result<FakePart, EngError> {
+            Ok(FakePart {
+                fed: 0,
+                failed: false,
+            })
+        }
+
+        fn swap_part(&mut self, _part: &mut FakePart) {}
+
+        fn grow_part(&mut self, _part: &mut FakePart, _cells: usize) -> Result<(), EngError> {
+            Ok(())
+        }
+
+        fn part_cells(_part: &FakePart) -> usize {
+            64
+        }
+
+        fn part_fed(part: &FakePart) -> usize {
+            part.fed
+        }
+
+        fn part_cursor_mut(part: &mut FakePart) -> (&mut usize, &mut bool) {
+            (&mut part.fed, &mut part.failed)
+        }
+
+        fn part_bytes_at(&self, _cells: usize) -> u64 {
+            0
+        }
+
+        fn free_device_bytes(&self) -> Option<u64> {
+            None
+        }
+
+        fn sync_for_reclaim(&mut self) -> Result<(), EngError> {
+            Ok(())
+        }
+
+        fn snapshot_shape(&self) -> SnapshotShape {
+            SnapshotShape {
+                recurrent_kind: None,
+                ring: None,
+                record: None,
+                extra_fixed: None,
+                visits: Vec::new(),
+                visit_transforms: Vec::new(),
+                position_encoding: None,
+                recurrence: RecurrenceDescriptor::stock(),
+            }
+        }
+
+        fn snapshot_bytes(&self, _fed: usize) -> Result<usize, EngError> {
+            Ok(0)
+        }
+
+        fn batched(&self) -> bool {
+            self.batched
+        }
+
+        fn step_parts_drawn(
+            &mut self,
+            parts: &mut [&mut FakePart],
+            tokens: &[u32],
+            _samplers: &[&Sampler],
+            _sampler_vocab: usize,
+        ) -> Result<Vec<u32>, EngError> {
+            let drift = if parts.len() >= 4 {
+                self.mate_drift
+            } else {
+                0.0
+            };
+            let mut rows = Vec::with_capacity(parts.len());
+            for (part, &token) in parts.iter_mut().zip(tokens) {
+                let mut row = self.logits(token, part.fed)?;
+                row[1] += drift;
+                part.fed += 1;
+                rows.push(row);
+            }
+            *self.last_window.borrow_mut() = rows;
+            Ok(tokens.to_vec())
+        }
+    }
+
+    /// The rows of `ids` one at a time, the part's cursor left where the served decode leaves it.
+    fn fake_feed(
+        step: &mut FakeStep,
+        part: &mut FakePart,
+        ids: &[u32],
+        pos: usize,
+    ) -> Result<WindowRows, EngError> {
+        let rows = serial_rows(step, ids, pos)?;
+        part.fed = pos + ids.len();
+        Ok(rows)
+    }
+
+    fn fake_window_rows(step: &FakeStep, count: usize) -> Result<WindowRows, EngError> {
+        let rows = step.last_window.borrow().clone();
+        if rows.len() != count {
+            return Err(EngError::BadRequest(format!(
+                "the fake left {} rows, not {count}",
+                rows.len()
+            )));
+        }
+        Ok(rows)
+    }
+
+    fn pooled_fake(
+        mate_drift: f32,
+        batched: bool,
+        arms: &[Vec<usize>],
+    ) -> Result<PooledParityReport, EngError> {
+        let streams: Vec<Vec<u32>> = (0..8).map(|s| hashed_ids(8, 16, s as u32 + 1)).collect();
+        let mut step = FakeStep::pooled(mate_drift, batched);
+        pooled(
+            &mut step,
+            &mut fake_feed,
+            &mut fake_window_rows,
+            &streams,
+            4,
+            4,
+            arms,
+            16,
+        )
+    }
+
+    #[test]
+    fn a_pooled_window_without_a_mate_effect_keeps_every_parts_bits() {
+        let report =
+            pooled_fake(0.0, true, &[vec![0, 1], vec![0, 1, 2, 3], (0..8).collect()]).unwrap();
+        assert_eq!(report.arms.len(), 3);
+        assert_eq!(
+            (report.sessions, report.prefix, report.windows, report.vocab),
+            (8, 4, 4, 16)
+        );
+        for arm in &report.arms {
+            assert!(arm.differences.iter().all(Option::is_none));
+            assert!(arm.prefix_equal.iter().all(|&equal| equal));
+            assert_eq!(arm.row_hashes.len(), 4);
+            assert_eq!(arm.differences.len(), arm.sessions.len());
+        }
+        assert!(report.parts_repeat_equal.iter().all(|&equal| equal));
+        assert!(report.repeat_equal);
+        assert_eq!(report.rows_stable_across_arms(0), vec![true; 4]);
+        assert_eq!(report.rows_stable_across_arms(7), vec![true; 4]);
+        // Every arm's window rows are the reference rows at the same positions.
+        for arm in &report.arms {
+            for (w, window) in arm.row_hashes.iter().enumerate() {
+                for (hash, &session) in window.iter().zip(&arm.sessions) {
+                    assert_eq!(*hash, report.reference_hashes[session][w]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_mate_effect_shows_in_the_wide_arms_and_in_the_rows_across_arms() {
+        let report =
+            pooled_fake(0.5, true, &[vec![0, 1], vec![0, 1, 2, 3], (0..8).collect()]).unwrap();
+        assert!(report.arms[0].differences.iter().all(Option::is_none));
+        for arm in &report.arms[1..] {
+            for difference in &arm.differences {
+                let difference = difference.as_ref().expect("the wide window differs");
+                assert_eq!(difference.positions, vec![0, 1, 2, 3]);
+                assert_eq!(difference.max_abs, 0.5);
+                assert!(difference.greedy_flips.is_empty());
+            }
+        }
+        assert_eq!(report.rows_stable_across_arms(0), vec![false; 4]);
+        assert_eq!(report.rows_stable_across_arms(1), vec![false; 4]);
+        assert!(report.parts_repeat_equal.iter().all(|&equal| equal));
+        assert!(report.repeat_equal);
+    }
+
+    #[test]
+    fn pooled_refuses_malformed_arms_short_streams_and_a_step_without_a_window() {
+        for arms in [
+            vec![vec![0]],
+            vec![vec![0, 0]],
+            vec![vec![0, 8]],
+            vec![vec![0, 1], vec![1, 1]],
+            vec![],
+        ] {
+            assert!(pooled_fake(0.0, true, &arms).is_err(), "{arms:?}");
+        }
+        let streams = [vec![1, 2, 3], hashed_ids(8, 16, 2)];
+        let mut step = FakeStep::pooled(0.0, true);
+        assert!(
+            pooled(
+                &mut step,
+                &mut fake_feed,
+                &mut fake_window_rows,
+                &streams,
+                4,
+                4,
+                &[vec![0, 1]],
+                16
+            )
+            .is_err()
+        );
+        let streams: Vec<Vec<u32>> = (0..2).map(|s| hashed_ids(8, 16, s as u32 + 1)).collect();
+        let mut step = FakeStep::pooled(0.0, false);
+        let refused = pooled(
+            &mut step,
+            &mut fake_feed,
+            &mut fake_window_rows,
+            &streams,
+            4,
+            4,
+            &[vec![0, 1]],
+            16,
+        )
+        .unwrap_err();
+        assert!(
+            refused.describe().contains("takes no pooled decode window"),
+            "{}",
+            refused.describe()
+        );
     }
 }

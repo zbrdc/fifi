@@ -197,6 +197,13 @@ impl CardDevice {
         self.after_decode_sync()?;
         Ok(out)
     }
+
+    /// The logits rows the last pooled window pass left, one per part in order; the pooled
+    /// window-parity arm reads them after [`PooledDeviceStep::step_parts_drawn`].
+    #[cfg(all(test, feature = "native-cuda"))]
+    pub(crate) fn window_logits_rows(&self, rows: usize) -> Result<Vec<Vec<f32>>, EngError> {
+        self.step.window_logits_rows(rows)
+    }
 }
 
 /// The served stepper over [`CardDevice`]: shared position/generation/failure tracking.
