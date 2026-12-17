@@ -1828,29 +1828,8 @@ impl ResidencyManager {
             } else {
                 0
             };
-            let mut category_commitments: Vec<
-                crate::family::mem::resource_ledger::CategoryCommitment,
-            > = dev_reservations
-                .iter()
-                .map(
-                    |(cat, res)| crate::family::mem::resource_ledger::CategoryCommitment {
-                        domain: res.domain(),
-                        category: *cat,
-                        requirement_bytes: res.reserved_bytes(),
-                        outstanding_credit_bytes: 0,
-                    },
-                )
-                .collect();
-            if let Some(host_reservation) = host_persistent_reservation.as_ref() {
-                category_commitments.push(
-                    crate::family::mem::resource_ledger::CategoryCommitment {
-                        domain: host_reservation.domain(),
-                        category: ResourceCategory::ExpertWeights,
-                        requirement_bytes: host_reservation.reserved_bytes(),
-                        outstanding_credit_bytes: 0,
-                    },
-                );
-            }
+            let category_commitments =
+                grant_category_commitments(&dev_reservations, host_persistent_reservation.as_ref());
             let grant_res = self.ledger.issue_worker_grant(IssueWorkerGrantInput {
                 device_key: self.device_key.clone(),
                 strict_ceiling: self.strict_worker_grants,
@@ -7509,6 +7488,36 @@ impl ResidencyManager {
     }
 }
 
+/// Builds the category commitments carried by a worker grant: every device reservation, plus the
+/// parent's host persistent reservation when one was made, stated under `ExpertWeights` on its
+/// own physical domain so a host report can be reconciled against the promise the parent owes.
+fn grant_category_commitments(
+    dev_reservations: &[(ResourceCategory, LedgerReservation)],
+    host_persistent_reservation: Option<&LedgerReservation>,
+) -> Vec<crate::family::mem::resource_ledger::CategoryCommitment> {
+    let mut commitments: Vec<crate::family::mem::resource_ledger::CategoryCommitment> =
+        dev_reservations
+            .iter()
+            .map(
+                |(cat, res)| crate::family::mem::resource_ledger::CategoryCommitment {
+                    domain: res.domain(),
+                    category: *cat,
+                    requirement_bytes: res.reserved_bytes(),
+                    outstanding_credit_bytes: 0,
+                },
+            )
+            .collect();
+    if let Some(host_reservation) = host_persistent_reservation {
+        commitments.push(crate::family::mem::resource_ledger::CategoryCommitment {
+            domain: host_reservation.domain(),
+            category: ResourceCategory::ExpertWeights,
+            requirement_bytes: host_reservation.reserved_bytes(),
+            outstanding_credit_bytes: 0,
+        });
+    }
+    commitments
+}
+
 #[cfg(test)]
 mod production_reclamation_tests {
     use super::*;
@@ -9001,5 +9010,37 @@ httpd.serve_forever()
             "the parent keeps the complete backing the worker reports and releases only its bounded excess"
         );
         engine.shutdown();
+    }
+    #[test]
+    fn grant_category_commitments_state_the_host_persistent_reservation() {
+        let ledger = Arc::new(ResourceLedger::from_current_host(16 << 30, 16 << 30, 0));
+        let owner = ledger.register_owner(ResourceOwnerKind::Engine, "host-grant-test");
+        let dev = ledger
+            .try_reserve(owner, DEV, ResourceCategory::GlobalKv, 64 << 20)
+            .expect("device reservation");
+        let host = ledger
+            .try_reserve(
+                owner,
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::GlobalKv,
+                32 << 20,
+            )
+            .expect("host reservation");
+        let commitments =
+            grant_category_commitments(&[(ResourceCategory::GlobalKv, dev)], Some(&host));
+        assert_eq!(commitments.len(), 2);
+        let device = commitments
+            .iter()
+            .find(|c| c.domain == DEV)
+            .expect("device commitment");
+        assert_eq!(device.category, ResourceCategory::GlobalKv);
+        assert_eq!(device.requirement_bytes, 64 << 20);
+        let host_commitment = commitments
+            .iter()
+            .find(|c| c.domain == PhysicalMemoryDomain::HostRam)
+            .expect("host commitment");
+        assert_eq!(host_commitment.category, ResourceCategory::ExpertWeights);
+        assert_eq!(host_commitment.requirement_bytes, 32 << 20);
+        assert_eq!(host_commitment.outstanding_credit_bytes, 0);
     }
 }

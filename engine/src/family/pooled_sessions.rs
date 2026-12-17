@@ -482,7 +482,11 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     /// the existing demand-reclamation owner. Returns the bytes actually released and fails closed
     /// when the target cannot be reached, so KV and experts never exceed the shared arbitrable
     /// budget together.
-    fn enforce_expert_budget(&mut self, _target_bytes: u64) -> Result<u64> {
+    fn enforce_expert_budget(
+        &mut self,
+        _target_bytes: u64,
+        _protected_commitments: u64,
+    ) -> Result<u64> {
         Ok(0)
     }
     /// Shared progressive KV runtime coordinator, when enabled.
@@ -1444,8 +1448,10 @@ impl<E: PartHost> PooledSessions<E> {
         };
         // The arbitrator contracts the routed-expert budget when KV grows. Enforce that target
         // on the physical expert owner before resizing any KV backing; failure leaves KV intact.
+        // Protect every unrelated outstanding device commitment while planning the migration.
+        let protected_commitments = self.protected_device_outstanding_commitments(0, 0);
         self.step
-            .enforce_expert_budget(step.new_expert_budget_bytes)?;
+            .enforce_expert_budget(step.new_expert_budget_bytes, protected_commitments)?;
         self.reclaim_idle_kv_only(0, step.added_kv_bytes)?;
         self.invalidate_all_graphs();
         self.step.apply_progressive_kv_growth(&step)?;
@@ -1457,6 +1463,26 @@ impl<E: PartHost> PooledSessions<E> {
         self.moe_calm_since.set(None);
         self.sync_allocated_cells();
         Ok(())
+    }
+
+    /// Applies a coordinator growth step and restores the pre-operation coordinator snapshot
+    /// when the physical step refuses, so the arbitrator never stays ahead of physical KV.
+    fn apply_progressive_growth_step_rolling_back(
+        &mut self,
+        growth: Option<KvGrowthStep>,
+        saved_coordinator: Option<StepProgressiveKvCoordinator>,
+    ) -> Result<()> {
+        match self.apply_progressive_growth_step(growth) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if let (Some(prev), Some(coord)) =
+                    (saved_coordinator, self.step.progressive_kv_mut())
+                {
+                    *coord = prev;
+                }
+                Err(err)
+            }
+        }
     }
 
     fn maybe_contract_progressive_kv(&mut self) {
@@ -1669,6 +1695,7 @@ impl<E: PartHost> PooledSessions<E> {
         mut op: impl FnMut(&mut StepProgressiveKvCoordinator) -> Result<Option<KvGrowthStep>>,
     ) -> Result<()> {
         self.sweep_dropped_progressive_credits();
+        let saved_coordinator = self.step.progressive_kv().cloned();
         let growth = loop {
             let res = match self.step.progressive_kv_mut() {
                 Some(coord) => op(coord),
@@ -1680,7 +1707,7 @@ impl<E: PartHost> PooledSessions<E> {
                 Err(err) => return Err(err),
             }
         };
-        self.apply_progressive_growth_step(growth)
+        self.apply_progressive_growth_step_rolling_back(growth, saved_coordinator)
     }
 
     fn reserve_progressive_turn(
@@ -1702,10 +1729,21 @@ impl<E: PartHost> PooledSessions<E> {
     ) -> Result<()> {
         self.sweep_dropped_progressive_credits();
         if min_cells < target_cells {
-            if let Some(coord) = self.step.progressive_kv_mut()
-                && let Ok(growth) = coord.ensure_lease_target(credit_id, target_cells)
-            {
-                return self.apply_progressive_growth_step(growth);
+            let saved_coordinator = self.step.progressive_kv().cloned();
+            if let Some(coord) = self.step.progressive_kv_mut() {
+                match coord.ensure_lease_target(credit_id, target_cells) {
+                    Ok(growth) => {
+                        return self
+                            .apply_progressive_growth_step_rolling_back(growth, saved_coordinator);
+                    }
+                    Err(_) => {
+                        if let (Some(prev), Some(coord)) =
+                            (saved_coordinator, self.step.progressive_kv_mut())
+                        {
+                            *coord = prev;
+                        }
+                    }
+                }
             }
             return self.run_progressive_with_reclaim(|coord| {
                 coord.ensure_lease_target(credit_id, min_cells)
@@ -1717,19 +1755,21 @@ impl<E: PartHost> PooledSessions<E> {
     }
 
     fn advance_progressive_populated(&mut self, credit_id: u64, populated: usize) -> Result<()> {
+        let saved_coordinator = self.step.progressive_kv().cloned();
         let growth = match self.step.progressive_kv_mut() {
             Some(coord) => coord.advance_populated(credit_id, populated)?,
             None => return Ok(()),
         };
-        self.apply_progressive_growth_step(growth)
+        self.apply_progressive_growth_step_rolling_back(growth, saved_coordinator)
     }
 
     fn finish_progressive_turn(&mut self, credit_id: u64, populated: usize) -> Result<()> {
+        let saved_coordinator = self.step.progressive_kv().cloned();
         let growth = match self.step.progressive_kv_mut() {
             Some(coord) => coord.finish_turn(credit_id, populated)?,
             None => return Ok(()),
         };
-        self.apply_progressive_growth_step(growth)
+        self.apply_progressive_growth_step_rolling_back(growth, saved_coordinator)
     }
 
     fn release_progressive_credit(&mut self, credit_id: u64) {
@@ -2669,9 +2709,7 @@ impl<E: PartHost> PooledSessions<E> {
     fn pooled_accounting_report(
         &self,
     ) -> Option<crate::family::mem::accounting_report::AccountingReport> {
-        use crate::family::mem::accounting_report::{
-            AccountingReport, CategoryAccounting, ledger_non_device_rows,
-        };
+        use crate::family::mem::accounting_report::{AccountingReport, CategoryAccounting};
         use crate::family::mem::resource_ledger::{
             PhysicalMemoryDomain, PooledKvBackingSummary, ResourceCategory,
         };
@@ -2821,7 +2859,7 @@ impl<E: PartHost> PooledSessions<E> {
             } else {
                 (None, None, None)
             };
-            let mut categories = vec![
+            let categories = vec![
                 row(
                     ResourceCategory::GlobalKv,
                     global,
@@ -2844,15 +2882,11 @@ impl<E: PartHost> PooledSessions<E> {
                     None,
                 ),
             ];
-            categories.extend(ledger_non_device_rows(&self.ledger));
-            return Some(AccountingReport {
-                worker_instance_id: String::new(),
-                reservation_id: None,
-                commitment_version: 0,
-                allocation_generation: 0,
-                snapshot_sequence: 0,
+            return Some(AccountingReport::from_worker_categories(
+                0,
                 categories,
-            });
+                Some(&self.ledger),
+            ));
         }
 
         // Aggregate fallback: state only what the backing summary proves. A category the summary
@@ -2947,15 +2981,11 @@ impl<E: PartHost> PooledSessions<E> {
                 Some(reclaimable),
             ));
         }
-        categories.extend(ledger_non_device_rows(&self.ledger));
-        Some(AccountingReport {
-            worker_instance_id: String::new(),
-            reservation_id: None,
-            commitment_version: 0,
-            allocation_generation: 0,
-            snapshot_sequence: 0,
+        Some(AccountingReport::from_worker_categories(
+            0,
             categories,
-        })
+            Some(&self.ledger),
+        ))
     }
 
     fn sync_allocated_cells(&self) {
@@ -6255,6 +6285,8 @@ mod tests {
         linear_shrink: bool,
         expert_resident_bytes: u64,
         expert_budget_enforcements: Vec<u64>,
+        expert_budget_protected: Vec<u64>,
+        fail_progressive_growth: bool,
     }
 
     impl Fake {
@@ -6329,6 +6361,8 @@ mod tests {
                 linear_shrink: false,
                 expert_resident_bytes: 0,
                 expert_budget_enforcements: Vec::new(),
+                expert_budget_protected: Vec::new(),
+                fail_progressive_growth: false,
             }
         }
 
@@ -6648,8 +6682,13 @@ mod tests {
             self.expert_resident_bytes
         }
 
-        fn enforce_expert_budget(&mut self, target_bytes: u64) -> Result<u64> {
+        fn enforce_expert_budget(
+            &mut self,
+            target_bytes: u64,
+            protected_commitments: u64,
+        ) -> Result<u64> {
             self.expert_budget_enforcements.push(target_bytes);
+            self.expert_budget_protected.push(protected_commitments);
             let before = self.expert_resident_bytes;
             if before > target_bytes {
                 self.expert_resident_bytes = target_bytes;
@@ -6665,6 +6704,12 @@ mod tests {
                 step.new_expert_budget_bytes,
                 self.new_parts,
             ));
+            if self.fail_progressive_growth {
+                return Err(EngError::Backend {
+                    operation: "fake_kv_growth",
+                    message: "simulated growth apply failure".to_owned(),
+                });
+            }
             Ok(())
         }
 
@@ -10545,11 +10590,28 @@ mod tests {
 
     #[test]
     fn progressive_kv_growth_enforces_expert_budget_before_expanding_kv() {
+        use crate::family::mem::ResourceOwnerKind;
+        use crate::family::mem::resource_ledger::ResourceCategory;
         let mut fake = fake_with_progressive_kv(131_072, true);
         // Above the shared arbitrable budget so KV growth must contract the expert owner.
         fake.expert_resident_bytes = 6 * 1024 * 1024 * 1024;
+        fake.bound_ledger = Some(std::sync::Arc::new(
+            crate::family::mem::resource_ledger::ResourceLedger::from_current_host(
+                16 << 30,
+                16 << 30,
+                0,
+            ),
+        ));
         let (mut engine, mut s1) =
             PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
+        let dom = engine.ledger.canonical_device_domain();
+        let owner = engine
+            .ledger
+            .register_owner(ResourceOwnerKind::Staging, "peer_growth_stage");
+        let peer_res = engine
+            .ledger
+            .try_reserve(owner, dom, ResourceCategory::ExecutionWorkspace, 32 << 20)
+            .expect("reserve a peer device commitment");
         engine
             .reset_for_request(&mut s1, 10_000, Some(256), false)
             .expect("s1 admitted");
@@ -10563,10 +10625,55 @@ mod tests {
             vec![expected_budget],
             "growth must enforce the new expert budget on the physical expert owner"
         );
+        assert!(
+            engine
+                .step
+                .expert_budget_protected
+                .iter()
+                .all(|&protected| protected >= 32 << 20),
+            "growth enforcement must protect unrelated outstanding device commitments"
+        );
         assert_eq!(
             engine.step.expert_resident_bytes, expected_budget,
             "resident routed experts are contracted to the shared arbitrable budget"
         );
+        drop(peer_res);
+    }
+
+    #[test]
+    fn failed_progressive_growth_restores_the_coordinator_snapshot() {
+        let mut fake = fake_with_progressive_kv(131_072, false);
+        fake.fail_progressive_growth = true;
+        let (mut engine, s1) =
+            PooledSessions::new(fake, DecodeSession::default(), 4, false).expect("engine");
+        let cid = s1.slot.inner.borrow().credit_id;
+        let before = engine.progressive_kv_snapshot().expect("coordinator");
+        let before_state = engine
+            .step
+            .progressive_kv()
+            .expect("coordinator")
+            .session_state(cid);
+        let err = engine
+            .reserve_progressive_turn(cid, 0, 32_768)
+            .expect_err("growth application must fail");
+        assert!(
+            matches!(err, EngError::Backend { .. }),
+            "unexpected error: {err:?}"
+        );
+        let after = engine.progressive_kv_snapshot().expect("coordinator");
+        assert_eq!(after.physical_tokens, before.physical_tokens);
+        assert_eq!(after.outstanding_credits, before.outstanding_credits);
+        assert_eq!(after.rung_transitions, before.rung_transitions);
+        assert_eq!(
+            engine
+                .step
+                .progressive_kv()
+                .expect("coordinator")
+                .session_state(cid),
+            before_state,
+            "a failed growth must not leave the session credit committed"
+        );
+        assert_eq!(engine.step.expert_budget_enforcements.len(), 1);
     }
 
     #[test]

@@ -1251,17 +1251,29 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
     }
 
     fn expert_resident_bytes(&self) -> u64 {
-        self.stepper.device().expert_residency_vram().0
+        self.stepper
+            .device()
+            .expert_residency_vram()
+            .0
+            .saturating_sub(self.moe_evict_staging_bytes())
     }
 
-    fn enforce_expert_budget(&mut self, target_bytes: u64) -> Result<u64, EngError> {
+    fn enforce_expert_budget(
+        &mut self,
+        target_bytes: u64,
+        protected_commitments: u64,
+    ) -> Result<u64, EngError> {
         let before = self.expert_resident_bytes();
         let deficit = before.saturating_sub(target_bytes);
         if deficit == 0 {
             return Ok(0);
         }
-        let ((_, freed), partial_err) =
-            self.reclaim_experts_for_demand_with_protected(deficit, 0, 0, false)?;
+        let ((_, freed), partial_err) = self.reclaim_experts_for_demand_with_protected(
+            deficit,
+            0,
+            protected_commitments,
+            false,
+        )?;
         if let Some(err) = partial_err {
             return Err(err);
         }

@@ -1306,9 +1306,7 @@ impl<'a> QwenResidentStep<'a> {
     /// physical backing, materialized occupancy and liveness. Shared/paged states state backing
     /// absent; figures no owner tracks stay absent rather than zero.
     pub(crate) fn publish_accounting_if_dirty(&self) -> bool {
-        use crate::family::mem::accounting_report::{
-            AccountingReport, CategoryAccounting, ledger_non_device_rows,
-        };
+        use crate::family::mem::accounting_report::{AccountingReport, CategoryAccounting};
         use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory};
         use std::hash::{Hash, Hasher};
         let Some((global, sliding, recurrent)) = self.state.category_backed_bytes() else {
@@ -1331,14 +1329,15 @@ impl<'a> QwenResidentStep<'a> {
                 }
             };
         let (global_occ, slider_occ) = occupied.map_or((None, None), |(g, s)| (Some(g), Some(s)));
-        let mut categories = vec![
+        let categories = vec![
             row(ResourceCategory::GlobalKv, global, global_occ),
             row(ResourceCategory::SlidingWindowKv, sliding, slider_occ),
             row(ResourceCategory::RecurrentState, recurrent, None),
         ];
-        categories.extend(ledger_non_device_rows(&self.ledger));
+        let mut report =
+            AccountingReport::from_worker_categories(0, categories, Some(&self.ledger));
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        categories.hash(&mut hasher);
+        report.categories.hash(&mut hasher);
         let mut generation = hasher.finish();
         if generation == u64::MAX {
             generation = 0;
@@ -1348,14 +1347,7 @@ impl<'a> QwenResidentStep<'a> {
         {
             return false;
         }
-        let report = AccountingReport {
-            worker_instance_id: String::new(),
-            reservation_id: None,
-            commitment_version: 0,
-            allocation_generation: generation,
-            snapshot_sequence: 0,
-            categories,
-        };
+        report.allocation_generation = generation;
         if self.accounting.publish_at(generation, report) {
             true
         } else {
