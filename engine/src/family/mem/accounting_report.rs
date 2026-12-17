@@ -81,6 +81,13 @@ impl CategoryAccounting {
 /// only when the ledger actually records backing for that domain/category; a domain or category
 /// with no owner-stated backing stays absent and keeps the parent's conservative commitment.
 /// Device rows remain owned by the step's KV/expert owners and are not duplicated here.
+///
+/// A category the ledger states out of this report's commit order (`occupied` above `backed`, or
+/// `live` above `occupied`) is not published either: [`AccountingReport::invariant_holds`] gates
+/// the whole snapshot, so one such row would refuse the step's own device rows. The ledger states
+/// some categories in another sense — the local-NVMe owner reports occupancy as committed bytes
+/// against physically used backing — and that sense is not a contradiction about physical memory.
+/// The category stays absent, which withholds that category's release and nothing else.
 pub(crate) fn ledger_non_device_rows(
     ledger: &crate::family::mem::resource_ledger::ResourceLedger,
 ) -> Vec<CategoryAccounting> {
@@ -97,7 +104,7 @@ pub(crate) fn ledger_non_device_rows(
             if metrics.backed_bytes == 0 && metrics.occupied_bytes == 0 && metrics.live_bytes == 0 {
                 continue;
             }
-            rows.push(CategoryAccounting {
+            let row = CategoryAccounting {
                 domain,
                 category,
                 finalized_requirement_bytes: None,
@@ -107,7 +114,11 @@ pub(crate) fn ledger_non_device_rows(
                 retained_bytes: None,
                 sidecar_bytes: Some(metrics.sidecar_bytes),
                 outstanding_credit_bytes: Some(metrics.outstanding_credits),
-            });
+            };
+            if !row.invariant_holds() {
+                continue;
+            }
+            rows.push(row);
         }
     }
     rows
@@ -1396,6 +1407,54 @@ mod tests {
                 .iter()
                 .any(|row| row.domain == PhysicalMemoryDomain::DiscreteDevice),
             "device rows are owned by the step and are not duplicated"
+        );
+    }
+
+    #[test]
+    fn an_out_of_commit_order_ledger_row_never_refuses_the_device_rows() {
+        use crate::family::mem::resource_ledger::{
+            LocalNvmeBudgetInput, MemoryTopology, PhysicalMemoryDomain, ResourceLedger,
+        };
+        use std::sync::Arc;
+
+        const GIB: u64 = 1 << 30;
+        let ledger = Arc::new(ResourceLedger::new(MemoryTopology::Discrete {
+            device_capacity_bytes: 16 * GIB,
+            host_capacity_bytes: 16 * GIB,
+        }));
+        ledger.set_local_nvme_capacity(Some(16 * GIB));
+        // The disk owner states occupancy as committed bytes, which may exceed the physically
+        // used bytes it states as backing.
+        ledger.record_local_nvme_budget(LocalNvmeBudgetInput {
+            total_quota_bytes: 16 * GIB,
+            kv_disk_quota_bytes: 8 * GIB,
+            kv_disk_used_bytes: 2 * GIB,
+            kv_disk_committed_bytes: 6 * GIB,
+            ..Default::default()
+        });
+        let report = AccountingReport::from_worker_categories(
+            1,
+            vec![row(4 * GIB, Some(GIB), Some(GIB))],
+            Some(&ledger),
+        );
+        assert!(
+            report
+                .row(PhysicalMemoryDomain::LocalNvme, ResourceCategory::GlobalKv)
+                .is_none(),
+            "a non-device category the ledger states out of commit order is not published"
+        );
+        assert!(
+            report.invariant_holds(),
+            "an owner-stated non-device row must never refuse the step's own device rows"
+        );
+        assert!(
+            report
+                .row(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::GlobalKv
+                )
+                .is_some(),
+            "the step's device row is still published"
         );
     }
 }
