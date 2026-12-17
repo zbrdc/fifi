@@ -596,7 +596,13 @@ pub(crate) fn bolt_demand(
 }
 
 /// The cells, prefill rows and demand of one load.
-type Planned = (usize, usize, usize, crate::kernels::cuda::plan::Demand);
+type Planned = (
+    usize,
+    usize,
+    usize,
+    crate::kernels::cuda::plan::Demand,
+    Option<usize>,
+);
 
 /// The working set shared by every session and the first session's sliding rings, which are
 /// charged with it: the rings do not grow with the context, so they are not part of the pool.
@@ -640,16 +646,20 @@ fn header_context(path: &std::path::Path) -> Option<usize> {
         .map(|value| value.min(MAX_CELLS))
 }
 
-/// The sessions a start plans its cells for: the count the config names, else the most the
-/// planner would ever fund (one only when the load-time gate resolved to explicit single-session
-/// `FIFI_BOLT_DECODE_GRAPH=1`/`true`/`on` on qualified hardware; default-on keeps multi-session
-/// planning intact and graphs single-active-session decode ticks while running windows eagerly).
-fn planned_sessions(seqs: super::super::config::MaxSeqs, explicit_single_session: bool) -> usize {
+/// The sessions a start reserves beside the first: the count the config names, or one when the
+/// load-time gate resolved to explicit single-session `FIFI_BOLT_DECODE_GRAPH=1`/`true`/`on` on
+/// qualified hardware. `None` is the global automatic target: the shared cell planner sizes the
+/// pool from the card for one session and the post-load sequence plan funds the live count from
+/// free memory, with no family session ceiling.
+fn planned_sessions(
+    seqs: super::super::config::MaxSeqs,
+    explicit_single_session: bool,
+) -> Option<usize> {
     use super::super::config::MaxSeqs;
     match seqs {
-        MaxSeqs::Count(count) => count,
-        MaxSeqs::Auto if explicit_single_session => 1,
-        MaxSeqs::Auto => Bolt::WINDOW_ROWS,
+        MaxSeqs::Count(count) => Some(count),
+        MaxSeqs::Auto if explicit_single_session => Some(1),
+        MaxSeqs::Auto => None,
     }
 }
 
@@ -717,7 +727,7 @@ fn load_choosing_inner(
     let stream = ctx.stream()?;
     let (cc, graph_gate) =
         resolve_bolt_load_gate(|| Ok(ctx.device_attributes()?.compute_capability))?;
-    let sessions = planned_sessions(seqs, graph_gate.is_explicit_on());
+    let named_sessions = planned_sessions(seqs, graph_gate.is_explicit_on());
     // Admit the device budget before allocating: weights + KV cache + scratch
     // plus headroom against free device memory, through the shared plan::admit
     // the other resident executors use. An exact fit of the allocations alone
@@ -756,19 +766,21 @@ fn load_choosing_inner(
             "FIFI_BOLT_PREFILL_ROWS",
         );
         let figures = cell_figures(split, wide, rows)?;
+        let reserved = named_sessions.unwrap_or(1);
         let (cells, pool) =
-            figures.planned(free, file.bytes, sessions, (MAX_CELLS, FALLBACK_CELLS));
+            figures.planned(free, file.bytes, reserved, (MAX_CELLS, FALLBACK_CELLS));
         let cells = cells.min(header_context(&file.path).unwrap_or(MAX_CELLS));
         Ok((
             cells,
             pool,
             rows,
             bolt_demand(file.bytes, split, cells, wide, rows)?,
+            named_sessions,
         ))
     };
     let choice = crate::family::gguf_select::choose(files, &|file| {
         plan(file)
-            .and_then(|(_, _, _, demand)| crate::kernels::cuda::plan::admit(&demand, free))
+            .and_then(|(_, _, _, demand, _)| crate::kernels::cuda::plan::admit(&demand, free))
             .map(|_| ())
             .map_err(|error| error.describe())
     })?;
@@ -788,13 +800,18 @@ fn load_choosing_inner(
             choice.chosen.path.display()
         );
     }
-    let (cells, pool, rows, demand) = plan(&choice.chosen)?;
+    let (cells, pool, rows, demand, named_sessions) = plan(&choice.chosen)?;
+    let reserved = named_sessions.unwrap_or(1);
     crate::kernels::cuda::plan::admit(&demand, free)?;
     planned(cells);
     eprintln!(
         "bolt cuda: {pool} KV cells per layer and {rows} prefill rows per chunk chosen from the \
-         card, shared by every session up to {cells} each ({free} bytes free, {} bytes of \
+         card, shared by every session up to {cells} each, {} ({free} bytes free, {} bytes of \
          weights; the model maximum is {MAX_CELLS})",
+        match named_sessions {
+            Some(n) => format!("{n} named sessions"),
+            None => "automatic sessions funded from memory".to_string(),
+        },
         choice.chosen.bytes
     );
     let mut layers = Vec::with_capacity(LAYERS);
@@ -1020,7 +1037,7 @@ fn load_choosing_inner(
     // The pool was planned from the free memory before the weights went up; what the load
     // allocated beyond its demand is already gone, so the pool is cut to what the card holds now.
     let held = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
-    let pool = cell_figures(split, wide, rows)?.held_pool(pool, held, sessions);
+    let pool = cell_figures(split, wide, rows)?.held_pool(pool, held, reserved);
     // The memory receipt: a report, never a reason to fail a good start.
     let receipt = ctx.memory_info().map(|info| {
         let per_position =
@@ -1068,12 +1085,16 @@ fn load_choosing_inner(
         let cow_part = zero(&ctx, cow_part_bytes)?;
         let held_after_part = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
         let cow_pool_cells =
-            cell_figures(split, wide, rows)?.held_pool(pool, held_after_part, sessions);
-        // Never pre-allocate beyond `sessions * cells` (the maximum logical cells all admitted
-        // sessions can hold at full context), preventing eager multi-GiB over-allocation on
-        // high-VRAM cards and unified-memory hosts like Jetson Xavier.
-        let max_useful_cells = sessions.saturating_mul(cells).max(cells);
-        let capped_pool_cells = cow_pool_cells.min(max_useful_cells);
+            cell_figures(split, wide, rows)?.held_pool(pool, held_after_part, reserved);
+        // A named count never pre-allocates beyond `sessions * cells` (the maximum logical cells
+        // all admitted sessions can hold at full context), preventing eager multi-GiB
+        // over-allocation on high-VRAM cards and unified-memory hosts like Jetson Xavier. The
+        // global automatic target has no named ceiling: its slab is what the card carries beside
+        // the weights, and the post-load sequence plan funds the sessions that share it.
+        let capped_pool_cells = match named_sessions {
+            Some(sessions) => cow_pool_cells.min(sessions.saturating_mul(cells).max(cells)),
+            None => cow_pool_cells,
+        };
         let total_blocks = (capped_pool_cells / KV8_BT_BLOCK_TOKENS).max(2);
         let usable_blocks = total_blocks - 1;
         let ns = gpu_cow_scoped_namespace(
