@@ -941,3 +941,117 @@ fn resolve_bank_hits_and_f32_expert_routed_scatter() {
         Err(EngError::BadRequest(_))
     ));
 }
+
+#[test]
+fn wide_staged_and_optin_smem_match_one_column_and_capture() {
+    let name = "wide_staged_and_optin_smem_match_one_column_and_capture";
+    if !crate::kernels::cuda::testkit::device_present(name) {
+        return;
+    }
+    let (ctx, rows, ncols) = (CudaContext::new().unwrap(), 37usize, 8usize);
+    let stream = ctx.stream().unwrap();
+    let y_bytes = rows * ncols * 4;
+    let poison = vec![0xa5; 4 + y_bytes + 4];
+    for &k in &[1024usize, 1536, 2816] {
+        for ty in [
+            QuantType::Q80,
+            QuantType::Q4K,
+            QuantType::Q6K,
+            QuantType::Q3K,
+        ] {
+            let (blocks, x) = fixture(ty, rows, k, ncols, 0x7a12_0000 ^ k as u32);
+            let eager = run_dense(&ctx, &stream, ty, &blocks, &x, rows, k, ncols);
+            for c in 0..ncols {
+                let one = run_dense(
+                    &ctx,
+                    &stream,
+                    ty,
+                    &blocks,
+                    &x[c * k..(c + 1) * k],
+                    rows,
+                    k,
+                    1,
+                );
+                assert_eq!(
+                    eager[c * rows..(c + 1) * rows],
+                    one,
+                    "ty={ty:?} k={k} c={c}"
+                );
+            }
+            let (w, xb) = (ctx.upload(&blocks).unwrap(), f32_bytes(&x));
+            let (input, output) = (ctx.upload(&xb).unwrap(), ctx.upload(&poison).unwrap());
+            let pins = [&w, &input, &output];
+            let call = DenseF32Call {
+                ty,
+                w: w.range(0, blocks.len()).unwrap(),
+                x: input.range(0, xb.len()).unwrap(),
+                y: output.range(4, y_bytes).unwrap(),
+                k,
+                rows,
+                ncols,
+            };
+            let plan = crate::kernels::cuda::CapturePlan {
+                pins: &pins,
+                holds: Vec::new(),
+            };
+            let (graph, ()) = ctx
+                .capture(&stream, plan, || ctx.matvec_gguf_f32(&stream, call))
+                .unwrap();
+            output.write_at(&stream, 0, &poison).unwrap();
+            graph.launch(&stream).unwrap();
+            let raw = read(&output, &stream);
+            assert!(
+                raw[..4] == [0xa5; 4] && raw[4 + y_bytes..] == [0xa5; 4],
+                "sentinel k={k}"
+            );
+            assert_eq!(
+                f32_words(&raw[4..4 + y_bytes]),
+                eager,
+                "capture ty={ty:?} k={k}"
+            );
+        }
+    }
+    let (gr, gk, gy) = (16usize, 11264usize, 64usize);
+    let (up, gx) = fixture(QuantType::Q80, gr, gk, 1, 0x6100_1122);
+    let (gate, _) = fixture(QuantType::Q80, gr, gk, 1, 0x6100_3344);
+    let (wu, wg, xb) = (
+        ctx.upload(&up).unwrap(),
+        ctx.upload(&gate).unwrap(),
+        f32_bytes(&gx),
+    );
+    let (inp, oe, oc) = (
+        ctx.upload(&xb).unwrap(),
+        ctx.upload(&poison[..gy]).unwrap(),
+        ctx.upload(&poison[..gy]).unwrap(),
+    );
+    for (out, cap) in [(&oe, false), (&oc, true)] {
+        let gcall = DenseF32GluCall {
+            ty: QuantType::Q80,
+            up: wu.range(0, up.len()).unwrap(),
+            gate: wg.range(0, gate.len()).unwrap(),
+            x: inp.range(0, xb.len()).unwrap(),
+            y: out.range(0, gy).unwrap(),
+            k: gk,
+            rows: gr,
+        };
+        if !cap {
+            ctx.matvec_gguf_f32_glu(&stream, gcall).unwrap();
+        } else {
+            let pins = [&wu, &wg, &inp, out];
+            let plan = crate::kernels::cuda::CapturePlan {
+                pins: &pins,
+                holds: Vec::new(),
+            };
+            let (graph, ()) = ctx
+                .capture(&stream, plan, || ctx.matvec_gguf_f32_glu(&stream, gcall))
+                .unwrap();
+            out.write_at(&stream, 0, &poison[..gy]).unwrap();
+            graph.launch(&stream).unwrap();
+        }
+    }
+    assert_eq!(
+        f32_words(&read(&oc, &stream)),
+        f32_words(&read(&oe, &stream)),
+        "glu optin"
+    );
+}

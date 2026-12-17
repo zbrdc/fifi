@@ -7,7 +7,9 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "abi.h"
 
@@ -153,6 +155,74 @@ resolve_cuda_driver_entry(const char *symbol, Fn &out,
     static_assert(sizeof(Fn) == sizeof(void *), "function pointer width");
     __builtin_memcpy(&out, &raw, sizeof(Fn));
     return cudaSuccess;
+}
+
+/* Returns the active CUDA device id in [0, 32), or -1 if unavailable. */
+static inline int current_cuda_device() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 32) return dev;
+    (void)cudaGetLastError();
+    return -1;
+}
+
+/* Cached per-device maximum opt-in shared memory per block (0 if unavailable). */
+static inline int max_optin_shared_bytes(int device) {
+    if (device < 0 || device >= 32) return 0;
+    static std::atomic<int> cached[32]{};
+    const int hit = cached[device].load(std::memory_order_acquire);
+    if (hit != 0) return hit > 0 ? hit : 0;
+    int optin = 0;
+    if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) !=
+            cudaSuccess ||
+        optin < 0) {
+        (void)cudaGetLastError();
+        cached[device].store(-1, std::memory_order_release);
+        return 0;
+    }
+    cached[device].store(optin > 0 ? optin : -1, std::memory_order_release);
+    return optin;
+}
+
+/* Requests max shared memory carveout (and optional dynamic SMEM opt-in cap) once per
+ * (Tag, device), skipping cleanly during CUDA Graph capture. */
+template <typename Tag, typename Kernel>
+inline bool prefer_max_shared_carveout(Kernel kernel, void *stream, int device,
+                                       size_t dynamic_cap_bytes = 0) {
+    if (device < 0 || device >= 32) return false;
+    static std::atomic<uint32_t> carve_mask{0};
+    static std::atomic<uint32_t> optin_mask{0};
+    const uint32_t bit = 1u << device;
+    const bool need_optin = dynamic_cap_bytes > 48u * 1024u;
+    const bool has_carve = (carve_mask.load(std::memory_order_acquire) & bit) != 0;
+    const bool has_optin =
+        !need_optin || (optin_mask.load(std::memory_order_acquire) & bit) != 0;
+    if (has_carve && has_optin) return true;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing((cudaStream_t)stream, &cap) != cudaSuccess ||
+        cap != cudaStreamCaptureStatusNone) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    const void *fn = reinterpret_cast<const void *>(kernel);
+    if (!has_carve) {
+        if (cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared) != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
+        carve_mask.fetch_or(bit, std::memory_order_acq_rel);
+    }
+    if (!has_optin) {
+        const int optin = max_optin_shared_bytes(device);
+        const int top = (size_t)optin < dynamic_cap_bytes ? optin : (int)dynamic_cap_bytes;
+        if (top <= 48 * 1024 ||
+            cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, top) !=
+                cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        optin_mask.fetch_or(bit, std::memory_order_acq_rel);
+    }
+    return true;
 }
 
 #endif /* INFERENCE_CUDA_DEVICE_H */

@@ -56,57 +56,27 @@ const int kXWindowSmem = kXQuantStride + 4; /* quants plus the f32 scale */
 const int kXF32Stride = 36;   /* shared floats per f32 window (32 + 4 pad: 0 LDS.128 bank conflicts) */
 const int kMaxSmem = 48 * 1024;
 const int kMaxF32Smem = kMaxSmem; /* covers up to k=10,240 single-column staged f32 rows */
+const size_t kMaxF32OptinSmem = 96u * 1024u;
 const int kMaxCols = 8;
 const int kMaxUsed = 32;
 const int kCtasPerSm = 4;
 
-inline int active_device() {
-    int device = 0;
-    if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 16) {
-        (void)cudaGetLastError();
-        return -1;
-    }
-    return device;
-}
-
-/* Keyed by explicit template parameters so quant types sharing Tab<kTabWords> never mask each
- * other's one-time carveout configuration, tracked per CUDA device and skipped cleanly during
- * CUDA Graph capture. Returns true if max-shared carveout has been configured for `device`. */
-template <class T, class Act, int TagA, int TagB, typename Kernel>
-inline bool prefer_max_shared(Kernel kernel, void *stream, int device) {
-    if (device < 0) {
-        return false;
-    }
-    static std::atomic<uint32_t> configured_mask{0};
-    const uint32_t bit = 1u << device;
-    if ((configured_mask.load(std::memory_order_acquire) & bit) != 0) {
-        return true;
-    }
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing((cudaStream_t)stream, &cap) != cudaSuccess ||
-        cap != cudaStreamCaptureStatusNone) {
-        (void)cudaGetLastError();
-        return false;
-    }
-    if (cudaFuncSetAttribute(reinterpret_cast<const void *>(kernel),
-                             cudaFuncAttributePreferredSharedMemoryCarveout,
-                             cudaSharedmemCarveoutMaxShared) != cudaSuccess) {
-        (void)cudaGetLastError();
-    }
-    configured_mask.fetch_or(bit, std::memory_order_acq_rel);
-    return true;
-}
+template <class T, class Act, int TagA, int TagB>
+struct MatvecCarveoutTag {};
 
 /* Wait-free 4-way per-(kernel, device, smem, carveout_configured) occupancy cache so decode avoids
  * repeated cudaOccupancyMaxActiveBlocksPerMultiprocessor driver queries across alternating widths. */
 template <class T, class Act, int TagA, int TagB, typename Kernel>
 inline int ctas_per_sm(Kernel kernel, int threads, size_t smem, void *stream) {
-    const int dev = active_device();
-    const bool max_shared = (smem > 16384) && prefer_max_shared<T, Act, TagA, TagB>(kernel, stream, dev);
+    const int dev = current_cuda_device();
+    const bool max_shared =
+        (smem > 16384) && prefer_max_shared_carveout<MatvecCarveoutTag<T, Act, TagA, TagB>>(
+                              kernel, stream, dev, kMaxF32OptinSmem);
     constexpr size_t ways = 4;
-    static std::atomic<uint64_t> cache[16][ways]{};
+    static std::atomic<uint64_t> cache[32][ways]{};
     const uint64_t tag = (1ULL << 63) | ((uint64_t)smem << 8) | (max_shared ? 0x80ULL : 0ULL);
-    if (dev >= 0 && smem < ((size_t)1 << 40)) {
+    const bool cacheable = dev >= 0 && dev < 32 && smem < ((size_t)1 << 40);
+    if (cacheable) {
         for (size_t i = 0; i < ways; ++i) {
             const uint64_t entry = cache[dev][i].load(std::memory_order_acquire);
             if ((entry & ~0x7fULL) == tag) {
@@ -122,7 +92,7 @@ inline int ctas_per_sm(Kernel kernel, int threads, size_t smem, void *stream) {
         return kCtasPerSm;
     }
     const int clamped = max_blocks < kCtasPerSm ? kCtasPerSm : (max_blocks > 6 ? 6 : max_blocks);
-    if (dev >= 0 && smem < ((size_t)1 << 40)) {
+    if (cacheable) {
         const uint64_t packed = tag | (uint64_t)clamped;
         for (size_t i = 0; i < ways; ++i) {
             uint64_t expected = 0;
@@ -132,9 +102,9 @@ inline int ctas_per_sm(Kernel kernel, int threads, size_t smem, void *stream) {
                 return clamped;
             }
         }
-        static std::atomic<uint32_t> rr[16]{};
-        const size_t slot = rr[dev].fetch_add(1u, std::memory_order_relaxed) % ways;
-        cache[dev][slot].store(packed, std::memory_order_release);
+        static std::atomic<uint32_t> rr[32]{};
+        const size_t way = rr[dev].fetch_add(1u, std::memory_order_relaxed) % ways;
+        cache[dev][way].store(packed, std::memory_order_release);
     }
     return clamped;
 }
@@ -338,47 +308,70 @@ __device__ __forceinline__ void accumulate(const typename T::Raw &raw, int win,
                                            const uint32_t *tab, float (&acc)[MaxCols]) {
     Win wn;
     T::decode(raw, tab, wn);
-    const float *xv[MaxCols];
+    if constexpr (Staged) {
 #pragma unroll
-    for (int c = 0; c < MaxCols; ++c) {
-        if (MaxCols == 1 || c < ncols) {
-            xv[c] = xr.window(c, win);
+        for (int h = 0; h < 4; ++h) {
+            const float w[8] = {window_value<T>(wn, 8 * h),     window_value<T>(wn, 8 * h + 1),
+                                window_value<T>(wn, 8 * h + 2), window_value<T>(wn, 8 * h + 3),
+                                window_value<T>(wn, 8 * h + 4), window_value<T>(wn, 8 * h + 5),
+                                window_value<T>(wn, 8 * h + 6), window_value<T>(wn, 8 * h + 7)};
+#pragma unroll
+            for (int c = 0; c < MaxCols; ++c) {
+                if (MaxCols == 1 || c < ncols) {
+                    const float4 *p = reinterpret_cast<const float4 *>(xr.window(c, win) + 8 * h);
+                    const float4 a = p[0];
+                    const float4 b = p[1];
+                    float t = acc[c];
+                    t = fmaf(w[0], a.x, t);
+                    t = fmaf(w[1], a.y, t);
+                    t = fmaf(w[2], a.z, t);
+                    t = fmaf(w[3], a.w, t);
+                    t = fmaf(w[4], b.x, t);
+                    t = fmaf(w[5], b.y, t);
+                    t = fmaf(w[6], b.z, t);
+                    t = fmaf(w[7], b.w, t);
+                    acc[c] = t;
+                }
+            }
         }
-    }
-#pragma unroll
-    for (int h = 0; h < 4; ++h) {
-        float4 a[MaxCols] = {};
-        float4 b[MaxCols] = {};
+    } else {
+        const float *xv[MaxCols];
 #pragma unroll
         for (int c = 0; c < MaxCols; ++c) {
             if (MaxCols == 1 || c < ncols) {
-                const float4 *p = reinterpret_cast<const float4 *>(xv[c] + 8 * h);
-                if constexpr (Staged) {
-                    a[c] = p[0];
-                    b[c] = p[1];
-                } else {
+                xv[c] = xr.window(c, win);
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            float4 a[MaxCols] = {};
+            float4 b[MaxCols] = {};
+#pragma unroll
+            for (int c = 0; c < MaxCols; ++c) {
+                if (MaxCols == 1 || c < ncols) {
+                    const float4 *p = reinterpret_cast<const float4 *>(xv[c] + 8 * h);
                     a[c] = __ldg(p);
                     b[c] = __ldg(p + 1);
                 }
             }
-        }
-        const float w[8] = {window_value<T>(wn, 8 * h),     window_value<T>(wn, 8 * h + 1),
-                            window_value<T>(wn, 8 * h + 2), window_value<T>(wn, 8 * h + 3),
-                            window_value<T>(wn, 8 * h + 4), window_value<T>(wn, 8 * h + 5),
-                            window_value<T>(wn, 8 * h + 6), window_value<T>(wn, 8 * h + 7)};
+            const float w[8] = {window_value<T>(wn, 8 * h),     window_value<T>(wn, 8 * h + 1),
+                                window_value<T>(wn, 8 * h + 2), window_value<T>(wn, 8 * h + 3),
+                                window_value<T>(wn, 8 * h + 4), window_value<T>(wn, 8 * h + 5),
+                                window_value<T>(wn, 8 * h + 6), window_value<T>(wn, 8 * h + 7)};
 #pragma unroll
-        for (int c = 0; c < MaxCols; ++c) {
-            if (MaxCols == 1 || c < ncols) {
-                float t = acc[c];
-                t = fmaf(w[0], a[c].x, t);
-                t = fmaf(w[1], a[c].y, t);
-                t = fmaf(w[2], a[c].z, t);
-                t = fmaf(w[3], a[c].w, t);
-                t = fmaf(w[4], b[c].x, t);
-                t = fmaf(w[5], b[c].y, t);
-                t = fmaf(w[6], b[c].z, t);
-                t = fmaf(w[7], b[c].w, t);
-                acc[c] = t;
+            for (int c = 0; c < MaxCols; ++c) {
+                if (MaxCols == 1 || c < ncols) {
+                    float t = acc[c];
+                    t = fmaf(w[0], a[c].x, t);
+                    t = fmaf(w[1], a[c].y, t);
+                    t = fmaf(w[2], a[c].z, t);
+                    t = fmaf(w[3], a[c].w, t);
+                    t = fmaf(w[4], b[c].x, t);
+                    t = fmaf(w[5], b[c].y, t);
+                    t = fmaf(w[6], b[c].z, t);
+                    t = fmaf(w[7], b[c].w, t);
+                    acc[c] = t;
+                }
             }
         }
     }
@@ -833,8 +826,8 @@ bool apart(const void *a, size_t a_bytes, const void *b, size_t b_bytes) {
 }
 
 int sm_count() {
-    static int cached[16] = {0};
-    const int device = active_device();
+    static int cached[32] = {0};
+    const int device = current_cuda_device();
     if (device < 0) {
         return 1;
     }
@@ -1246,7 +1239,21 @@ extern "C" int inference_cuda_matvec_gguf_f32_launch(
             }
             const int nwin = k / 32;
             const size_t staged = (size_t)ncols * (size_t)nwin * kXF32Stride * sizeof(float);
-            const bool use_smem = 4 * (size_t)T::kTabWords + staged <= (size_t)kMaxF32Smem;
+            const size_t need_smem = 4 * (size_t)T::kTabWords + staged;
+            size_t limit = (size_t)kMaxF32Smem;
+            if (need_smem > limit && need_smem <= kMaxF32OptinSmem) {
+                cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing((cudaStream_t)stream, &cs) == cudaSuccess &&
+                    cs == cudaStreamCaptureStatusNone) {
+                    const int optin = max_optin_shared_bytes(current_cuda_device());
+                    if ((size_t)optin >= need_smem) {
+                        limit = (size_t)optin < kMaxF32OptinSmem ? (size_t)optin : kMaxF32OptinSmem;
+                    }
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
+            const bool use_smem = need_smem <= limit;
             const size_t smem = 4 * (size_t)T::kTabWords + (use_smem ? staged : 0);
             const unsigned char *w = (const unsigned char *)args->w;
             const unsigned char *gate = (const unsigned char *)args->glu_gate;
