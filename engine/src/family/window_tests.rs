@@ -362,8 +362,8 @@ fn every_row_of_a_window_equals_its_solo_run() {
 }
 
 #[test]
-fn a_window_above_the_exact_bound_splits_into_chunks_and_matches_solo() {
-    let prompts: [&[u32]; 9] = [
+fn every_window_size_through_sixteen_matches_solo_and_obeys_the_exact_chunk_bound() {
+    let prompts: [&[u32]; 16] = [
         &[1, 2, 3],
         &[4],
         &[7, 9, 11, 2],
@@ -373,23 +373,57 @@ fn a_window_above_the_exact_bound_splits_into_chunks_and_matches_solo() {
         &[2, 2, 2, 2],
         &[10, 1],
         &[12, 6, 3],
+        &[9, 9],
+        &[11],
+        &[13, 4, 7],
+        &[1, 1, 1],
+        &[14, 2],
+        &[8, 5, 6],
+        &[3],
     ];
-    for device_draw in [false, true] {
-        let mut family = Rows::new(16);
-        family.device_draw = device_draw;
-        let mut sessions: Vec<RowSession> =
-            prompts.iter().map(|p| session(&mut family, p)).collect();
-        let mut generations: Vec<GenerationState> = prompts.iter().map(|_| generation(1)).collect();
-        let mut rows: Vec<&mut RowSession> = sessions.iter_mut().collect();
-        let mut gens: Vec<&mut GenerationState> = generations.iter_mut().collect();
-        let batches = decode_window(&mut family, &mut rows, &mut gens).expect("window");
-        assert_eq!(family.stepped_rows, [7, 2], "9 rows split into <=8 chunks");
-        assert_eq!(family.step_calls, 2);
-        assert_eq!(family.drawn_calls, usize::from(device_draw) * 2);
-        assert_eq!(batches.len(), prompts.len());
-        for (prompt, batch) in prompts.iter().zip(batches) {
-            let got = batch.expect("row").tokens;
-            assert_eq!(got, solo(prompt, 1), "prompt {prompt:?}");
+    for row_count in 1..=16 {
+        let prompts = &prompts[..row_count];
+        let expected: Vec<usize> =
+            crate::family::decode_step::window::window_chunk_ranges(row_count)
+                .into_iter()
+                .map(|(_, len)| len)
+                .collect();
+        assert!(expected.iter().all(|&len| len <= 8));
+        for device_draw in [false, true] {
+            let mut family = Rows::new(16);
+            family.device_draw = device_draw;
+            let mut sessions: Vec<RowSession> =
+                prompts.iter().map(|p| session(&mut family, p)).collect();
+            let mut generations: Vec<GenerationState> =
+                prompts.iter().map(|_| generation(1)).collect();
+            let mut rows: Vec<&mut RowSession> = sessions.iter_mut().collect();
+            let mut gens: Vec<&mut GenerationState> = generations.iter_mut().collect();
+            let batches = decode_window(&mut family, &mut rows, &mut gens).expect("window");
+            if row_count == 1 {
+                assert!(
+                    family.stepped_rows.is_empty(),
+                    "a lone row takes solo decode"
+                );
+            } else {
+                assert_eq!(
+                    family.stepped_rows, expected,
+                    "{row_count} rows split into <=8 chunks"
+                );
+                assert_eq!(family.step_calls, expected.len());
+                assert_eq!(
+                    family.drawn_calls,
+                    usize::from(device_draw) * expected.len()
+                );
+            }
+            assert_eq!(batches.len(), prompts.len());
+            for (prompt, batch) in prompts.iter().zip(batches) {
+                let got = batch.expect("row").tokens;
+                assert_eq!(
+                    got,
+                    solo(prompt, 1),
+                    "row_count {row_count} prompt {prompt:?}"
+                );
+            }
         }
     }
 }
