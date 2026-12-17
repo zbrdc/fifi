@@ -165,7 +165,9 @@ __global__ void sparse_score_k(Args a) {
             tree_max(red);
             const float m_lane = red[0];
             __syncthreads();
-            red[tid] = (lm[lane] == -INFINITY) ? -INFINITY : ls[lane] * expf(lm[lane] - m_lane);
+            // Threads with no candidate (`lo + tid >= hi`) keep `lm == -INFINITY` and contribute 0
+            // to the block sum rather than poisoning `tree_sum` with `-INFINITY`.
+            red[tid] = (lm[lane] == -INFINITY) ? 0.f : ls[lane] * expf(lm[lane] - m_lane);
             tree_sum(red);
             if (tid == 0) {
                 m[lane] = m_lane;

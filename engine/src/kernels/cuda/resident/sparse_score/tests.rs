@@ -387,3 +387,66 @@ fn wrapper_rejects_bad_calls_before_any_launch() {
         }
     }
 }
+
+#[test]
+fn scores_with_fewer_candidates_than_block_threads_match_host_reference() {
+    if !testkit::device_present("sparse_score sub-256 candidate count") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let mut rng = Rng::new(0x5c0a_5e57_0256_0016);
+    let mut draw =
+        |len: usize| -> Vec<f32> { (0..len).map(|_| (rng.unit() * 2.0 - 1.0) as f32).collect() };
+    let mut cases = vec![(fixture(), 157usize)];
+    let (nq, nkv, hd, rank, cells, sink, recent) = (32usize, 2, 128, 16, 512, 4, 16);
+    cases.push((
+        Fixture {
+            n_q_head: nq,
+            n_kv_head: nkv,
+            head_dim: hd,
+            rank,
+            cells,
+            sink,
+            recent,
+            scale: (hd as f32).sqrt().recip() * ((hd as f32) / (rank as f32)).sqrt(),
+            q: draw(nq * hd),
+            k: draw(cells * nkv * hd),
+            basis: draw(nkv * rank * hd),
+        },
+        97usize,
+    ));
+
+    for (f, kv_len) in cases {
+        let (scores, mask) = run_pipeline(&f, &ctx, &stream, kv_len);
+        assert_eq!(mask, 0, "kv_len={kv_len} must keep status zero");
+        let got = testkit::floats(&testkit::read_bytes(
+            &ctx,
+            &scores,
+            f.n_kv_head * f.cells * 4,
+        ));
+        for head in 0..f.n_kv_head {
+            let want = reference_scores(&f, head, kv_len);
+            assert!(
+                want.len() < 256,
+                "regression test requires fewer candidates than kThreads=256"
+            );
+            for (offset, w) in want.iter().enumerate() {
+                let t = f.sink + offset;
+                let g = got[head * f.cells + t];
+                assert!(
+                    (g - w).abs() <= w.abs() * 1e-3 + 1e-6,
+                    "kv_len={kv_len} nq={} head {head} cell {t}: got {g}, want {w}",
+                    f.n_q_head
+                );
+            }
+            for t in (0..f.sink).chain(kv_len - f.recent..f.cells) {
+                assert_eq!(
+                    got[head * f.cells + t].to_bits(),
+                    0xffff_ffffu32,
+                    "head {head} cell {t} must keep sentinel"
+                );
+            }
+        }
+    }
+}
