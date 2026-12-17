@@ -1958,7 +1958,7 @@ mod tests {
         kv_dtype_name, kv_dtype_of, parse_kv_dtype, scale_pairing_error, tokenizer_pin,
         tokenizer_pin_for_spec,
     };
-    use super::{QWEN36_MAX_WINDOW_ROWS, check_window_rows};
+    use super::{QWEN36_MAX_WINDOW_ROWS, check_cuda_serves, check_window_rows};
     use crate::EngError;
     use crate::family::session::StoreLimits;
     use crate::family::spec::{QWEN3_6_35B_A3B, QWEN3_8_27B_DENSE};
@@ -2461,6 +2461,28 @@ mod tests {
             o.mtp_model_dir = Some(PathBuf::from("/h"));
         })));
         assert_eq!(text, "engine config: draft_mode mtp has no draft step yet");
+    }
+
+    #[test]
+    fn speculation_is_refused_on_cuda_at_preflight() {
+        // The parser already refuses a draft mode on the CUDA backend; check_cuda_serves is the
+        // preflight backstop for a settings value that carries one, so the cap-16 grouped-window
+        // investigation can exclude speculation from CUDA drift on two refusals.
+        let on = settings_for(
+            Some(&window_options(|o| o.draft_mode = Some("ngram".into()))),
+            &Q36Env::default(),
+            Backend::Mlx,
+        )
+        .unwrap();
+        assert!(on.speculation.enabled());
+        let text = error_text(check_cuda_serves(&on));
+        assert!(
+            text.starts_with("engine config: Qwen3.6 CUDA speculative verify is removed"),
+            "{text}"
+        );
+        assert!(text.ends_with("unset the draft options"), "{text}");
+        check_cuda_serves(&cuda_offload("{}").unwrap())
+            .expect("a CUDA entry without a draft is served");
     }
 
     #[test]
