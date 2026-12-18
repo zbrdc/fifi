@@ -193,10 +193,31 @@ impl CudaContext {
         upload_ns: u64,
         launch_ns: u64,
     ) -> Result<RowScore, EngError> {
+        self.finish_row_score_into_with_xf(stream, n, None, out, upload_ns, launch_ns)
+    }
+
+    pub(in crate::kernels::cuda) fn finish_row_score_into_with_xf(
+        &self,
+        stream: &DeviceStream,
+        n: usize,
+        xf: Option<(&DeviceBuffer, usize)>,
+        out: &DeviceBuffer,
+        upload_ns: u64,
+        launch_ns: u64,
+    ) -> Result<RowScore, EngError> {
         let sync_started = std::time::Instant::now();
         stream.synchronize()?;
         let sync_ns = sync_started.elapsed().as_nanos() as u64;
         let download_started = std::time::Instant::now();
+        if let Some((xf_buf, xf_offset)) = xf {
+            let mut flag = [0u8; 4];
+            xf_buf.read_at(stream, xf_offset, &mut flag)?;
+            if u32::from_ne_bytes(flag) != 0 {
+                return Err(EngError::BadRequest(
+                    "cuda compact head: weight matrix contains non-finite values".to_owned(),
+                ));
+            }
+        }
         let mut bytes = [0u8; 60];
         self.download(out, &mut bytes)?;
         let download_ns = download_started.elapsed().as_nanos() as u64;

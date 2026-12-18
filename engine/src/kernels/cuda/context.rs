@@ -1552,6 +1552,9 @@ impl CudaContext {
                 "cuda compact head: expected finite input row matching columns".to_owned(),
             ));
         }
+        let row_bytes = sampler_vocab
+            .checked_mul(4)
+            .ok_or_else(|| EngError::BadRequest("score: vocabulary overflows bytes".to_owned()))?;
         let upload_started = std::time::Instant::now();
         {
             let mut lane = self
@@ -1569,6 +1572,8 @@ impl CudaContext {
             .try_borrow()
             .map_err(|_| workspace_in_use())?;
         let (stream, out) = lane.as_ref().expect("row_score_lane just ensured");
+        let _ = out.range(0, 60)?;
+        self.check_launch_stream(stream)?;
         let mut workspace = self
             .workspace
             .try_borrow_mut()
@@ -1576,6 +1581,7 @@ impl CudaContext {
         self.reserve_workspace(&mut workspace, need)?;
         self.ensure_usable()?;
         let place = workspace.placement;
+        let _ = workspace.buffer.range(place.y.offset, row_bytes)?;
         let x_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
         workspace
             .buffer
@@ -1597,30 +1603,29 @@ impl CudaContext {
                     device_error(failure)
                 }
             })?;
+            stream.note_enqueue();
         }
-        let row_bytes = sampler_vocab
-            .checked_mul(4)
-            .ok_or_else(|| EngError::BadRequest("score: vocabulary overflows bytes".to_owned()))?;
-        self.row_score_launch(
-            stream,
-            workspace.buffer.range(place.y.offset, row_bytes)?,
-            sampler_vocab,
-            selected,
-            out.range(0, 60)?,
-        )?;
+        if let Err(err) = (|| -> Result<(), EngError> {
+            self.row_score_launch(
+                stream,
+                workspace.buffer.range(place.y.offset, row_bytes)?,
+                sampler_vocab,
+                selected,
+                out.range(0, 60)?,
+            )
+        })() {
+            let _ = stream.synchronize();
+            return Err(err);
+        }
         let launch_ns = launch_started.elapsed().as_nanos() as u64;
-        if check_xf {
-            let mut flag = [0u8; 4];
-            workspace
-                .buffer
-                .read_at(stream, place.xf.offset, &mut flag)?;
-            if u32::from_ne_bytes(flag) != 0 {
-                return Err(EngError::BadRequest(
-                    "cuda compact head: weight matrix contains non-finite values".to_owned(),
-                ));
-            }
-        }
-        self.finish_row_score_into(stream, sampler_vocab, out, upload_ns, launch_ns)
+        self.finish_row_score_into_with_xf(
+            stream,
+            sampler_vocab,
+            check_xf.then_some((&workspace.buffer, place.xf.offset)),
+            out,
+            upload_ns,
+            launch_ns,
+        )
     }
 
     /// Projects one finite F32 row on the device and returns the 60-byte compact row score.

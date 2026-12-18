@@ -582,8 +582,8 @@ impl<S: WeightSource> NemotronStack<S> {
     pub fn reset(&mut self) {
         self.working = None;
         self.logits = None;
-        self.compact_row = None;
         self.head_hidden = None;
+        self.compact_row = None;
         self.next_id = None;
     }
 
@@ -1534,6 +1534,7 @@ impl<S: WeightSource> NemotronStack<S> {
         self.working = (restored.position > 0).then_some(restored);
         self.logits = None;
         self.head_hidden = None;
+        self.compact_row = None;
         self.next_id = None;
         Ok(())
     }

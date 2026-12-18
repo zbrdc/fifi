@@ -1596,4 +1596,54 @@ mod tests {
         let single = tensor(&[1, 2], &[2.0, -1.0]);
         assert_eq!(projector.head_argmax(&single, &[1.0, 1.0]).unwrap().0, 0);
     }
+
+    #[test]
+    fn cuda_head_row_score_covers_pinned_f32_bf16_and_f8_resident_paths() {
+        use crate::family::{scoring::score_row, step::stepper::compact_row_from_score};
+
+        if !crate::kernels::cuda::device_present(
+            "cuda_head_row_score_covers_pinned_f32_bf16_and_f8_resident_paths",
+        ) {
+            return;
+        }
+        let f32_weight = tensor(&[3, 2], &[1.0, -0.5, 2.0, 0.25, -1.5, 3.0]);
+        let input = [2.0f32, -1.0];
+
+        // 1. budget=0 exercises the pinned F32 linear_row_score_pinned_f32 path.
+        let mut pinned = admitted_projector([3, 2]);
+        assert_eq!(pinned.weight_cache_budget(), 0);
+        let full = pinned.linear(&f32_weight, &input).unwrap();
+        let want_f32 = score_row(&full[..3], 2);
+        let got_f32 = pinned.head_row_score(&f32_weight, &input, 2, 3).unwrap();
+        assert_eq!(compact_row_from_score(got_f32).unwrap(), want_f32);
+
+        // 2. BF16 resident link via ensure_f8_resident(..., bf16=true) -> bf16_matvec_row_score.
+        let bf16_vals = [1.0f32, -2.0, 0.5, 4.0, 0.25, -0.5];
+        let bf16_codes: Vec<u8> = bf16_vals
+            .iter()
+            .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
+        let bf16_ptr = f32_weight.host_bytes().unwrap().as_ptr() as usize;
+        pinned
+            .ensure_f8_resident("lm_head_bf16", &bf16_codes, 1.0, [3, 2], true)
+            .unwrap();
+        pinned.link_f8_pointer(bf16_ptr, "lm_head_bf16");
+        let bf16_logits = pinned.f8_linear("lm_head_bf16", &input).unwrap();
+        let want_bf16 = score_row(&bf16_logits[..2], 1);
+        let got_bf16 = pinned.head_row_score(&f32_weight, &input, 1, 2).unwrap();
+        assert_eq!(compact_row_from_score(got_bf16).unwrap(), want_bf16);
+
+        // 3. F8_E4M3 resident link via ensure_f8_resident(..., bf16=false) -> f8_matvec_row_score.
+        let f8_weight = tensor(&[3, 2], &[0.0; 6]);
+        let f8_codes = [0x38u8, 0x40, 0xb8, 0x30, 0x3c, 0xbc];
+        let f8_ptr = f8_weight.host_bytes().unwrap().as_ptr() as usize;
+        pinned
+            .ensure_f8_resident("lm_head_f8", &f8_codes, 2.0, [3, 2], false)
+            .unwrap();
+        pinned.link_f8_pointer(f8_ptr, "lm_head_f8");
+        let f8_logits = pinned.f8_linear("lm_head_f8", &input).unwrap();
+        let want_f8 = score_row(&f8_logits[..3], 0);
+        let got_f8 = pinned.head_row_score(&f8_weight, &input, 0, 3).unwrap();
+        assert_eq!(compact_row_from_score(got_f8).unwrap(), want_f8);
+    }
 }

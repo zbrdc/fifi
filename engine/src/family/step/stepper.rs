@@ -1429,6 +1429,22 @@ pub(crate) trait DeviceStep {
         Ok(None)
     }
 
+    /// Whether [`DeviceStepper`] should advertise and execute single-row compact scoring.
+    fn supports_compact_scoring(&self) -> bool {
+        #[cfg(feature = "native-cuda")]
+        if self.compact_batch_size() > 1 {
+            return true;
+        }
+        self.shortlist_io().is_some()
+    }
+
+    /// Output vocabulary size used by [`DeviceStepper::compact_row`] to validate inputs before
+    /// advancing `generation` or poisoning device state.
+    #[cfg(feature = "native-cuda")]
+    fn compact_vocab(&self) -> Option<usize> {
+        self.shortlist_io().map(|io| io.vocab)
+    }
+
     /// Maximum batch size supported by [`Self::compact_rows_batch`].
     #[cfg(feature = "native-cuda")]
     fn compact_batch_size(&self) -> usize {
@@ -1980,11 +1996,7 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
         Ok(row)
     }
     fn supports_compact_scoring(&self) -> bool {
-        #[cfg(feature = "native-cuda")]
-        if self.device.compact_batch_size() > 1 {
-            return true;
-        }
-        self.device.shortlist_io().is_some()
+        self.device.supports_compact_scoring()
     }
 
     #[cfg(feature = "native-cuda")]
@@ -1994,8 +2006,21 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
         selected: u32,
         sampler_vocab: usize,
     ) -> Result<Option<CompactRow>, EngError> {
+        if sampler_vocab < 2 {
+            return Err(EngError::BadRequest(format!(
+                "score: sampler vocabulary {sampler_vocab} must be at least 2"
+            )));
+        }
+        if usize::try_from(selected).is_none_or(|token_idx| token_idx >= sampler_vocab) {
+            return Err(EngError::BadRequest(format!(
+                "score: selected token {selected} is outside sampler_vocab {sampler_vocab}"
+            )));
+        }
+        if let Some(vocab) = self.device.compact_vocab() {
+            crate::family::scoring::check_compact_row_token(vocab, sampler_vocab, selected)?;
+        }
         self.begin();
-        let Some(vocab) = self.device.shortlist_io().map(|io| io.vocab) else {
+        let Some(_) = self.device.shortlist_io() else {
             let row = self
                 .device
                 .compact_row(token, selected, self.pos, sampler_vocab);
@@ -2010,11 +2035,6 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
             self.checked(post)?;
             return Ok(Some(score));
         };
-        if !(2..=vocab).contains(&sampler_vocab) {
-            return Err(EngError::BadRequest(format!(
-                "score: sampler vocabulary {sampler_vocab} is outside 2..={vocab}"
-            )));
-        }
         let decoded = self.device.decode_to_logits(token, self.pos);
         if decoded.is_err() {
             let _ = self.device.after_decode_sync();
@@ -3484,6 +3504,134 @@ mod tests {
             4096,
         );
         assert_eq!(chunked.prefill_piece(), Some(1024));
+    }
+
+    #[test]
+    fn device_stepper_forwards_device_compact_scoring_capability() {
+        struct OverrideCompactFake(FakeDevice, bool);
+        impl DeviceStep for OverrideCompactFake {
+            const OPERATION: &'static str = "override_compact_fake";
+            fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
+                self.0.feed_rows(tokens, pos)
+            }
+            fn supports_compact_scoring(&self) -> bool {
+                self.1
+            }
+            fn logits(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, EngError> {
+                self.0.logits(token, pos)
+            }
+            fn shortlist_io(&self) -> Option<ShortlistIo<'_>> {
+                None
+            }
+            fn takes_tokens(&self) -> bool {
+                false
+            }
+            fn decode_token(
+                &mut self,
+                token: u32,
+                pos: usize,
+                vocab: usize,
+            ) -> Result<u32, EngError> {
+                self.0.decode_token(token, pos, vocab)
+            }
+            fn reset(&mut self) -> Result<(), EngError> {
+                self.0.reset()
+            }
+            fn kept_bytes(&self) -> u64 {
+                0
+            }
+            fn keep(&self, rows: usize) -> Result<Kept, EngError> {
+                self.0.keep(rows)
+            }
+            fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+                self.0.put_back(kept)
+            }
+        }
+
+        assert!(
+            !DeviceStepper::over(OverrideCompactFake(FakeDevice::default(), false))
+                .supports_compact_scoring()
+        );
+        assert!(
+            DeviceStepper::over(OverrideCompactFake(FakeDevice::default(), true))
+                .supports_compact_scoring()
+        );
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn device_stepper_compact_row_validates_inputs_without_poisoning_or_advancing_gen() {
+        struct CompactVocabFake(FakeDevice);
+        impl DeviceStep for CompactVocabFake {
+            const OPERATION: &'static str = "compact_vocab_fake";
+            fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
+                self.0.feed_rows(tokens, pos)
+            }
+            fn supports_compact_scoring(&self) -> bool {
+                true
+            }
+            fn compact_vocab(&self) -> Option<usize> {
+                Some(8)
+            }
+            fn compact_row(
+                &mut self,
+                token: u32,
+                selected: u32,
+                pos: usize,
+                sampler_vocab: usize,
+            ) -> Result<Option<CompactRow>, EngError> {
+                let logits = self.0.logits(token, pos)?;
+                Ok(Some(compact_row_from_logits(
+                    &logits,
+                    8,
+                    sampler_vocab,
+                    selected,
+                )?))
+            }
+            fn logits(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, EngError> {
+                self.0.logits(token, pos)
+            }
+            fn shortlist_io(&self) -> Option<ShortlistIo<'_>> {
+                None
+            }
+            fn takes_tokens(&self) -> bool {
+                false
+            }
+            fn decode_token(
+                &mut self,
+                token: u32,
+                pos: usize,
+                vocab: usize,
+            ) -> Result<u32, EngError> {
+                self.0.decode_token(token, pos, vocab)
+            }
+            fn reset(&mut self) -> Result<(), EngError> {
+                self.0.reset()
+            }
+            fn kept_bytes(&self) -> u64 {
+                0
+            }
+            fn keep(&self, rows: usize) -> Result<Kept, EngError> {
+                self.0.keep(rows)
+            }
+            fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+                self.0.put_back(kept)
+            }
+        }
+
+        let mut stepper = DeviceStepper::over(CompactVocabFake(FakeDevice::default()));
+        assert!(stepper.supports_compact_scoring());
+        assert_eq!(stepper.resume_generation(), 0);
+        assert!(stepper.compact_row(0, 1, 1).is_err());
+        assert!(stepper.compact_row(0, 8, 8).is_err());
+        assert!(stepper.compact_row(0, 0, 9).is_err());
+        assert_eq!(stepper.resume_generation(), 0);
+        assert!(!stepper.failed);
+        assert_eq!(stepper.fed(), 0);
+        let row = stepper.compact_row(0, 2, 8).unwrap().expect("compact row");
+        assert_eq!(stepper.resume_generation(), 1);
+        assert_eq!(stepper.fed(), 1);
+        assert!(row.selected_logprob.is_finite());
     }
 }
 

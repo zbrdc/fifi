@@ -1165,3 +1165,35 @@ fn cuda_stack_score_step_compact_row_matches_logits_and_preserves_state() {
     let materialized = compact_cuda.ensure_logits().unwrap().to_vec();
     assert_eq!(materialized, full_logits);
 }
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[test]
+fn cuda_executor_compact_score_matches_full_logits() {
+    use crate::family::{
+        executor::ExecutorOps, nemotron::nemotron35::executor::NemotronExecutor,
+        scoring::ScoreRequest,
+    };
+
+    let _gpu = super::gpu_test_lock();
+    if !cuda_device_present() {
+        return;
+    }
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let req = ScoreRequest {
+        prompt: vec![0, 1],
+        continuation: vec![2, 0],
+        top_n: 3,
+        include_prompt_logprobs: false,
+    };
+    let (mut exec, mut sess) = NemotronExecutor::new(cuda_stack(), vec![2]).unwrap();
+    let compact = exec.score(&mut sess, &req, &cancel).expect("compact score");
+    let full_req = ScoreRequest {
+        include_prompt_logprobs: true,
+        ..req
+    };
+    let reference = exec
+        .score(&mut sess, &full_req, &cancel)
+        .expect("full score");
+    assert_eq!(compact.continuation.len(), 2);
+    assert_eq!(compact.continuation, reference.continuation);
+}

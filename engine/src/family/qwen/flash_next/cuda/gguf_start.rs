@@ -967,6 +967,10 @@ mod feed_tests {
             include_prompt_logprobs: false,
         };
         let (mut exec, mut sess) = build_unhinted_at(open(), index_format, POSITIONS, 1);
+        assert!(
+            exec.step_supports_compact_scoring(),
+            "Flash-Next GGUF pooled executor must activate compact scoring"
+        );
         let compact = exec
             .score(&mut sess, &req, &std::sync::atomic::AtomicBool::new(false))
             .expect("compact score");

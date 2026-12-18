@@ -939,6 +939,14 @@ where
         TokenStepper::logits(&mut self.driver, token)
     }
 
+    fn supports_compact_scoring(&self) -> bool {
+        TokenStepper::supports_compact_scoring(&self.driver)
+    }
+
+    fn compact_vocab(&self) -> Option<usize> {
+        self.driver.device.compact_vocab()
+    }
+
     fn compact_row(
         &mut self,
         token: u32,

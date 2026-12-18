@@ -163,10 +163,12 @@ extern "C" int inference_cuda_bf16_gemv_launch(
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         Needs need;
-        if (workspace == nullptr || !checked_needs(rows, columns, need) ||
+        if (workspace == nullptr || stream == nullptr || !checked_needs(rows, columns, need) ||
             !bf16_regions_usable(codes, codes_bytes, *workspace, need) ||
             !usable(x, x_bytes, need.x, alignof(float)) ||
-            !apart(x, need.x, workspace->y, need.y))
+            !apart(codes, codes_bytes, x, need.x) ||
+            !apart(x, need.x, workspace->y, need.y) ||
+            !apart(x, need.x, workspace->xf, need.flag))
             return INFERENCE_CUDA_INVALID_ARGUMENT;
 
         const cudaError_t sticky = cudaPeekAtLastError();

@@ -257,11 +257,13 @@ extern "C" int inference_cuda_f8_gemv_launch(
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         Needs need;
-        if (workspace == nullptr || !std::isfinite(weight_scale) ||
+        if (workspace == nullptr || stream == nullptr || !std::isfinite(weight_scale) ||
             weight_scale <= 0.0f || !checked_needs(rows, columns, need) ||
             !f8_regions_usable(codes, codes_bytes, *workspace, need) ||
             !usable(x, x_bytes, need.x, alignof(float)) ||
-            !apart(x, need.x, workspace->y, need.y))
+            !apart(codes, codes_bytes, x, need.x) ||
+            !apart(x, need.x, workspace->y, need.y) ||
+            !apart(x, need.x, workspace->xf, need.flag))
             return INFERENCE_CUDA_INVALID_ARGUMENT;
 
         const cudaError_t sticky = cudaPeekAtLastError();

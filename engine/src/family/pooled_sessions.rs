@@ -906,6 +906,11 @@ pub(crate) struct PooledSessions<E: PartHost> {
 }
 
 impl<E: PartHost> PooledSessions<E> {
+    #[cfg(test)]
+    pub(crate) fn step_supports_compact_scoring(&self) -> bool {
+        self.step.supports_compact_scoring()
+    }
+
     /// Takes over a built step and the session the engine opened with. The step's planes were
     /// sized for the whole context: they go back to the card and their cells become the pool.
     /// Every session starts with the cells its request needs and grows as it decodes.
