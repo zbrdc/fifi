@@ -1,12 +1,13 @@
 //! A table of optional paths that an engine reads from the environment, each with its name and
 //! default.
 //!
-//! `1` turns a path on and `0` turns it off; an unset name takes the default, `auto` is the
-//! default on every row and is never reported, and any other value keeps the default and is
-//! reported once. A row may state `auto` for its default: `0` and `1` then stay explicit, and an
-//! unset name, `auto` or any other value leaves the path's value to the code that runs it, which
-//! asks `value()` for `None` (such a row is on under `1` alone). The whole table is read once
-//! per process, on the first question.
+//! The shared boolean words turn a path on (`1`/`true`/`on`) or off (`0`/`false`/`off`/`no`),
+//! trimmed and case-folded; an unset name takes the default, `auto` is the default on every row
+//! and is never reported, and any other value keeps the default and is reported once. A row may
+//! state `auto` for its default: the boolean words then stay explicit, and an unset name, `auto`
+//! or any other value leaves the path's value to the code that runs it, which asks `value()`
+//! for `None` (such a row is on under an explicit enable word alone). The whole table is read
+//! once per process, on the first question.
 
 /// A row's default as the table states it: `true`, `false`, or `auto` (no fixed value).
 macro_rules! default_value {
@@ -48,15 +49,16 @@ macro_rules! switch_table {
                 TABLE[self as usize].1
             }
 
-            /// Whether the path is on: the environment value when it is `0` or `1`, else the
-            /// default. A row that defaults to `auto` is on only under `1`.
+            /// Whether the path is on: the environment value when it is a recognized boolean
+            /// word, else the default. A row that defaults to `auto` is on only under an
+            /// explicit enable word.
             $vis fn on(self) -> bool {
                 self.value() == Some(true)
             }
 
-            /// The row's value, read once per process: `Some` under `0` and `1`; `None` when the
-            /// default is `auto` and the name is unset, holds `auto` or another value: the code
-            /// that runs the path then decides.
+            /// The row's value, read once per process: `Some` under a recognized boolean word;
+            /// `None` when the default is `auto` and the name is unset, holds `auto` or another
+            /// value: the code that runs the path then decides.
             $vis fn value(self) -> Option<bool> {
                 static VALUES: std::sync::OnceLock<Vec<Option<bool>>> = std::sync::OnceLock::new();
                 VALUES.get_or_init(|| {
@@ -77,27 +79,30 @@ macro_rules! switch_table {
 }
 pub(crate) use switch_table;
 
-/// One row's value: `1` and `0` as given, an unset name or `auto` the default (`None` when the
-/// default is `auto`), anything else (a value that is not UTF-8, or empty) the default with a
-/// warning.
+/// One row's value: the shared boolean words (`1`/`true`/`on`, `0`/`false`/`off`/`no`, trimmed
+/// and case-folded) as given, an unset name or `auto` the default (`None` when the default is
+/// `auto`), anything else (a value that is not UTF-8, or empty) the default with a warning.
 pub(crate) fn read(
     name: &str,
     value: Option<std::ffi::OsString>,
     default: Option<bool>,
 ) -> Option<bool> {
-    match value.as_deref().and_then(std::ffi::OsStr::to_str) {
-        None if value.is_none() => default,
-        Some("1") => Some(true),
-        Some("0") => Some(false),
-        Some("auto") => default,
-        _ => {
-            eprintln!(
-                "{name} takes 0, 1 or auto; keeping the default ({})",
-                default.map_or("auto".to_owned(), |on| u8::from(on).to_string())
-            );
-            default
+    let Some(raw) = value else {
+        return default;
+    };
+    if let Some(text) = raw.to_str() {
+        if text.trim().eq_ignore_ascii_case("auto") {
+            return default;
+        }
+        if let Some(flag) = crate::env_switch::parse_bool_word(text, true) {
+            return Some(flag);
         }
     }
+    eprintln!(
+        "{name} takes 0/false/off/no, 1/true/on or auto; keeping the default ({})",
+        default.map_or("auto".to_owned(), |on| u8::from(on).to_string())
+    );
+    default
 }
 
 #[cfg(test)]
@@ -106,7 +111,7 @@ mod tests {
     use std::os::unix::ffi::OsStringExt;
 
     #[test]
-    fn a_value_other_than_zero_or_one_keeps_the_default() {
+    fn an_unrecognized_value_keeps_the_default() {
         let name = "FIFI_SWITCH_TABLE_TEST";
         assert_eq!(read(name, None, Some(true)), Some(true));
         assert_eq!(read(name, None, Some(false)), Some(false));
@@ -128,10 +133,30 @@ mod tests {
     }
 
     #[test]
-    fn a_row_that_defaults_to_auto_keeps_only_zero_and_one_explicit() {
+    fn the_shared_boolean_words_are_explicit_and_case_folded() {
+        let name = "FIFI_SWITCH_TABLE_TEST";
+        for on in ["1", "true", "on", "TRUE", "On", " on "] {
+            assert_eq!(
+                read(name, Some(on.into()), Some(false)),
+                Some(true),
+                "{on:?}"
+            );
+        }
+        for off in ["0", "false", "off", "no", "FALSE", "Off", " NO "] {
+            assert_eq!(
+                read(name, Some(off.into()), Some(true)),
+                Some(false),
+                "{off:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_that_defaults_to_auto_keeps_only_boolean_words_explicit() {
         let name = "FIFI_SWITCH_TABLE_TEST";
         assert_eq!(read(name, None, None), None);
         assert_eq!(read(name, Some("auto".into()), None), None);
+        assert_eq!(read(name, Some("AUTO".into()), None), None);
         assert_eq!(read(name, Some("yes".into()), None), None);
         assert_eq!(read(name, Some("".into()), None), None);
         assert_eq!(
@@ -140,5 +165,9 @@ mod tests {
         );
         assert_eq!(read(name, Some("0".into()), None), Some(false));
         assert_eq!(read(name, Some("1".into()), None), Some(true));
+        assert_eq!(read(name, Some("off".into()), None), Some(false));
+        assert_eq!(read(name, Some("no".into()), None), Some(false));
+        assert_eq!(read(name, Some("true".into()), None), Some(true));
+        assert_eq!(read(name, Some("on".into()), None), Some(true));
     }
 }
