@@ -211,7 +211,7 @@ impl CudaContext {
         let download_started = std::time::Instant::now();
         if let Some((xf_buf, xf_offset)) = xf {
             let mut flag = [0u8; 4];
-            xf_buf.read_at(stream, xf_offset, &mut flag)?;
+            self.download_range(xf_buf.range(xf_offset, 4)?, &mut flag)?;
             if u32::from_ne_bytes(flag) != 0 {
                 return Err(EngError::BadRequest(
                     "cuda compact head: weight matrix contains non-finite values".to_owned(),

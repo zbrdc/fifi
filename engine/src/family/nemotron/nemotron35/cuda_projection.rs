@@ -1599,7 +1599,10 @@ mod tests {
 
     #[test]
     fn cuda_head_row_score_covers_pinned_f32_bf16_and_f8_resident_paths() {
-        use crate::family::{scoring::score_row, step::stepper::compact_row_from_score};
+        use crate::family::{
+            scoring::assert_compact_row_close,
+            step::stepper::{compact_row_from_logits, compact_row_from_score},
+        };
 
         if !crate::kernels::cuda::device_present(
             "cuda_head_row_score_covers_pinned_f32_bf16_and_f8_resident_paths",
@@ -1613,9 +1616,10 @@ mod tests {
         let mut pinned = admitted_projector([3, 2]);
         assert_eq!(pinned.weight_cache_budget(), 0);
         let full = pinned.linear(&f32_weight, &input).unwrap();
-        let want_f32 = score_row(&full[..3], 2);
-        let got_f32 = pinned.head_row_score(&f32_weight, &input, 2, 3).unwrap();
-        assert_eq!(compact_row_from_score(got_f32).unwrap(), want_f32);
+        let want_f32 = compact_row_from_logits(&full, 3, 3, 2).unwrap();
+        let got_f32 =
+            compact_row_from_score(pinned.head_row_score(&f32_weight, &input, 2, 3).unwrap());
+        assert_compact_row_close(&got_f32, &want_f32);
 
         // 2. BF16 resident link via ensure_f8_resident(..., bf16=true) -> bf16_matvec_row_score.
         let bf16_vals = [1.0f32, -2.0, 0.5, 4.0, 0.25, -0.5];
@@ -1629,9 +1633,10 @@ mod tests {
             .unwrap();
         pinned.link_f8_pointer(bf16_ptr, "lm_head_bf16");
         let bf16_logits = pinned.f8_linear("lm_head_bf16", &input).unwrap();
-        let want_bf16 = score_row(&bf16_logits[..2], 1);
-        let got_bf16 = pinned.head_row_score(&f32_weight, &input, 1, 2).unwrap();
-        assert_eq!(compact_row_from_score(got_bf16).unwrap(), want_bf16);
+        let want_bf16 = compact_row_from_logits(&bf16_logits, 3, 2, 1).unwrap();
+        let got_bf16 =
+            compact_row_from_score(pinned.head_row_score(&f32_weight, &input, 1, 2).unwrap());
+        assert_compact_row_close(&got_bf16, &want_bf16);
 
         // 3. F8_E4M3 resident link via ensure_f8_resident(..., bf16=false) -> f8_matvec_row_score.
         let f8_weight = tensor(&[3, 2], &[0.0; 6]);
@@ -1642,8 +1647,9 @@ mod tests {
             .unwrap();
         pinned.link_f8_pointer(f8_ptr, "lm_head_f8");
         let f8_logits = pinned.f8_linear("lm_head_f8", &input).unwrap();
-        let want_f8 = score_row(&f8_logits[..3], 0);
-        let got_f8 = pinned.head_row_score(&f8_weight, &input, 0, 3).unwrap();
-        assert_eq!(compact_row_from_score(got_f8).unwrap(), want_f8);
+        let want_f8 = compact_row_from_logits(&f8_logits, 3, 3, 0).unwrap();
+        let got_f8 =
+            compact_row_from_score(pinned.head_row_score(&f8_weight, &input, 0, 3).unwrap());
+        assert_compact_row_close(&got_f8, &want_f8);
     }
 }

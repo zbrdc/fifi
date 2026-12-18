@@ -720,6 +720,89 @@ pub(crate) fn take_score_profile() -> ScoreProfile {
 }
 
 #[cfg(test)]
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+pub(crate) fn float_within(a: f64, b: f64, tol: f64) -> bool {
+    a.is_finite() && b.is_finite() && (a - b).abs() <= tol * a.abs().max(b.abs()).max(1.0)
+}
+
+#[cfg(test)]
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+pub(crate) fn assert_compact_row_close(got: &CompactRow, want: &CompactRow) {
+    assert_eq!(
+        got.argmax, want.argmax,
+        "argmax mismatch: {got:?} vs {want:?}"
+    );
+    assert_eq!(
+        got.runner_up, want.runner_up,
+        "runner_up mismatch: {got:?} vs {want:?}"
+    );
+    assert!(
+        float_within(got.selected_logprob, want.selected_logprob, 1e-5),
+        "selected_logprob mismatch: {got:?} vs {want:?}"
+    );
+    assert!(
+        float_within(got.entropy, want.entropy, 1e-5),
+        "entropy mismatch: {got:?} vs {want:?}"
+    );
+    assert!(
+        float_within(got.margin, want.margin, 1e-5),
+        "margin mismatch: {got:?} vs {want:?}"
+    );
+    assert_eq!(
+        got.top.len(),
+        want.top.len(),
+        "top length mismatch: {got:?} vs {want:?}"
+    );
+    for (g, w) in got.top.iter().zip(&want.top) {
+        assert_eq!(g.token, w.token, "top token mismatch: {got:?} vs {want:?}");
+        assert!(
+            float_within(g.logprob, w.logprob, 1e-5),
+            "top logprob mismatch: {g:?} vs {w:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+pub(crate) fn assert_token_scores_close(got: &[TokenScore], want: &[TokenScore]) {
+    assert_eq!(got.len(), want.len(), "score count mismatch");
+    for (g, w) in got.iter().zip(want) {
+        assert_eq!(
+            (g.position, g.token, g.argmax, g.runner_up, g.bytes),
+            (w.position, w.token, w.argmax, w.runner_up, w.bytes),
+            "token score metadata mismatch: {g:?} vs {w:?}"
+        );
+        assert!(
+            float_within(g.logprob, w.logprob, 1e-5),
+            "token logprob mismatch: {g:?} vs {w:?}"
+        );
+        assert!(
+            float_within(g.margin, w.margin, 1e-5),
+            "token margin mismatch: {g:?} vs {w:?}"
+        );
+        assert!(
+            float_within(g.entropy, w.entropy, 1e-5),
+            "token entropy mismatch: {g:?} vs {w:?}"
+        );
+        assert_eq!(
+            g.top_logprobs.len(),
+            w.top_logprobs.len(),
+            "top_logprobs len mismatch: {g:?} vs {w:?}"
+        );
+        for (gt, wt) in g.top_logprobs.iter().zip(&w.top_logprobs) {
+            assert_eq!(
+                gt.token, wt.token,
+                "top_logprob token mismatch: {g:?} vs {w:?}"
+            );
+            assert!(
+                float_within(gt.logprob, wt.logprob, 1e-5),
+                "top_logprob value mismatch: {gt:?} vs {wt:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

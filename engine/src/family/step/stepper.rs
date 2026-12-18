@@ -2018,6 +2018,11 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
         }
         if let Some(vocab) = self.device.compact_vocab() {
             crate::family::scoring::check_compact_row_token(vocab, sampler_vocab, selected)?;
+            if usize::try_from(token).is_none_or(|token_idx| token_idx >= vocab) {
+                return Err(EngError::BadRequest(format!(
+                    "score: input token {token} is outside the {vocab}-id vocabulary"
+                )));
+            }
         }
         self.begin();
         let Some(_) = self.device.shortlist_io() else {
@@ -3580,7 +3585,8 @@ mod tests {
                 pos: usize,
                 sampler_vocab: usize,
             ) -> Result<Option<CompactRow>, EngError> {
-                let logits = self.0.logits(token, pos)?;
+                let mut logits = self.0.logits(token, pos)?;
+                logits.extend_from_slice(&[-0.5, -1.0, -1.5, -2.0, -2.5]);
                 Ok(Some(compact_row_from_logits(
                     &logits,
                     8,
@@ -3625,6 +3631,7 @@ mod tests {
         assert!(stepper.compact_row(0, 1, 1).is_err());
         assert!(stepper.compact_row(0, 8, 8).is_err());
         assert!(stepper.compact_row(0, 0, 9).is_err());
+        assert!(stepper.compact_row(8, 0, 8).is_err());
         assert_eq!(stepper.resume_generation(), 0);
         assert!(!stepper.failed);
         assert_eq!(stepper.fed(), 0);

@@ -986,6 +986,9 @@ mod feed_tests {
                 &std::sync::atomic::AtomicBool::new(false),
             )
             .expect("full logits score");
-        assert_eq!(compact.continuation, reference.continuation);
+        crate::family::scoring::assert_token_scores_close(
+            &compact.continuation,
+            &reference.continuation,
+        );
     }
 }

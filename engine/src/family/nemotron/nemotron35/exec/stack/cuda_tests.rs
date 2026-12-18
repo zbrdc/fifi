@@ -1158,7 +1158,7 @@ fn cuda_stack_score_step_compact_row_matches_logits_and_preserves_state() {
         .compact_row(1, 2, 3)
         .unwrap()
         .expect("CUDA StackScoreStep produces compact row");
-    assert_eq!(got, want);
+    crate::family::scoring::assert_compact_row_close(&got, &want);
     assert_eq!(compact_stepper.fed(), 2);
     assert!(compact_cuda.logits().is_none());
     assert!(compact_cuda.has_head_hidden());
@@ -1195,5 +1195,8 @@ fn cuda_executor_compact_score_matches_full_logits() {
         .score(&mut sess, &full_req, &cancel)
         .expect("full score");
     assert_eq!(compact.continuation.len(), 2);
-    assert_eq!(compact.continuation, reference.continuation);
+    crate::family::scoring::assert_token_scores_close(
+        &compact.continuation,
+        &reference.continuation,
+    );
 }

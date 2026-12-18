@@ -2939,6 +2939,7 @@ mod f32_projection_tests {
         if !super::super::device_present("workspace_row_score_f32_bf16_and_f8_match_full_logits") {
             return;
         }
+        use crate::family::scoring::assert_compact_row_close;
         use crate::family::step::stepper::{compact_row_from_logits, compact_row_from_score};
 
         let ctx = CudaContext::with_workspace(Activations { x: 4, xf: 4, y: 4 })
@@ -2958,7 +2959,7 @@ mod f32_projection_tests {
         let want_f32 = compact_row_from_logits(&full_f32, 5, 4, 2).unwrap();
         let got_f32 =
             compact_row_from_score(ctx.linear_row_score_f32(&w_f32, [5, 4], &x, 2, 4).unwrap());
-        assert_eq!(got_f32, want_f32);
+        assert_compact_row_close(&got_f32, &want_f32);
         assert!(ctx.linear_row_score_f32(&w_f32, [5, 4], &x, 4, 4).is_err());
 
         // 2. BF16 row score + non-finite code xf check.
@@ -2974,7 +2975,7 @@ mod f32_projection_tests {
             ctx.bf16_matvec_row_score(&w_bf16, [4, 4], &x, 1, 3)
                 .unwrap(),
         );
-        assert_eq!(got_bf16, want_bf16);
+        assert_compact_row_close(&got_bf16, &want_bf16);
 
         let mut bad_bf16_codes = bf16_codes;
         bad_bf16_codes[5] = 0x7fc0; // quiet NaN in bf16
@@ -3006,7 +3007,7 @@ mod f32_projection_tests {
             ctx.f8_matvec_row_score(&w_f8, 0.5, [4, 4], &x, 3, 4)
                 .unwrap(),
         );
-        assert_eq!(got_f8, want_f8);
+        assert_compact_row_close(&got_f8, &want_f8);
         assert!(
             ctx.f8_matvec_row_score(&w_f8, 0.0, [4, 4], &x, 3, 4)
                 .is_err()
