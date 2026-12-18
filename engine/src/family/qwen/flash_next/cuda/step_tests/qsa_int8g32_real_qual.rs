@@ -572,6 +572,14 @@ fn real_flash_next_gguf_paired_ab_run() {
             )
             .expect("greedy step")
             .expect("logits");
+            if dump_set.contains(&cur_pos)
+                && let Some(w) = logits_bin.as_mut()
+            {
+                for &v in &row {
+                    w.write_all(&v.to_le_bytes()).expect("write logit");
+                }
+                dumped_positions.push(cur_pos);
+            }
             decode_latencies_ms.push(t_tok.elapsed().as_secs_f64() * 1e3);
             let (top_id, top_v, sec_v) = greedy(&row);
             logit_summaries.push(serde_json::json!({
