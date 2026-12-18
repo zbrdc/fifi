@@ -1536,6 +1536,9 @@ fn make_multi(
             }
         },
         chunk_rows,
+        // The score capability follows the device set: a mixed compute-capability set does
+        // not score, whatever its opt-in let the ring do.
+        exec_plan.homogeneous_cc,
     )?;
     // Experimental and default off: chunked prefill through both cards
     // (card_prefill.rs). Q36_P2P_CHUNK=<rows> sets the chunk size, capped

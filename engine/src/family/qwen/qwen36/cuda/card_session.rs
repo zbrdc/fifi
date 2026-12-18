@@ -43,12 +43,15 @@ use crate::sched::job::PrefixReport;
 
 use crate::EngError;
 use crate::family::AttentionKind;
-use crate::family::executor::{ExecutorOps, GenerationState};
+use crate::family::executor::{
+    ExecutorOps, GenerationState, score_serial_rows, score_serial_session,
+};
 use crate::family::gguf_model::{Inventory, Role};
 use crate::family::mem::resource_ledger::ResourceLedger;
 use crate::family::project::cuda::{CudaWeight, CudaWeights, WeightLayout};
 use crate::family::qwen::qwen36::cuda::rules::check_token_id;
 use crate::family::sampler::Sampler;
+use crate::family::scoring::{DeviceSetScoring, ScoreOutput, ScoreRequest};
 use crate::family::session::{
     DecodeSession, Limits, PrefixIdentity, PrefixSlot, SaveKind, StoreLimits, TokenStepper,
     check_prompt, sample_logits,
@@ -106,6 +109,9 @@ pub(crate) struct CardSession {
     pub(super) compact_draws: usize,
     eos: Arc<[u32]>,
     sampler_vocab: usize,
+    /// The start-time score capability of this device set: a heterogeneous (mixed
+    /// compute-capability) set does not score.
+    scoring: DeviceSetScoring,
     ledger: Arc<ResourceLedger>,
 }
 
@@ -154,6 +160,7 @@ impl CardSession {
         identity: PrefixIdentity,
         prefix_limits: StoreLimits,
         chunk_rows: Option<usize>,
+        homogeneous_cc: bool,
     ) -> Result<Self, EngError> {
         let cards = stack.shards().len();
         if weights.len() != cards {
@@ -350,6 +357,7 @@ impl CardSession {
             prefix_lookup: PrefixReport::default(),
             eos,
             sampler_vocab,
+            scoring: DeviceSetScoring::new(homogeneous_cc),
             ledger,
         })
     }
@@ -894,10 +902,24 @@ impl ExecutorOps for CardSession {
         st.reset(self)
     }
 
-    crate::family::executor::impl_serial_score!(DecodeSession, |this, _st, req, cancel| {
-        let vocab = this.sampler_vocab;
-        crate::family::executor::score_serial_rows(this, req, cancel, vocab)
-    });
+    /// A heterogeneous card set does not score: the refusal precedes the session reset, and the
+    /// capability is withdrawn so the routes and the worker never dispatch a score here.
+    fn supports_score(&self) -> bool {
+        self.scoring.supports_score()
+    }
+
+    fn score(
+        &mut self,
+        st: &mut DecodeSession,
+        request: &ScoreRequest,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ScoreOutput, EngError> {
+        self.scoring.check()?;
+        score_serial_session(self, st, request, cancel, |this, _st, req, cancel| {
+            let vocab = this.sampler_vocab;
+            score_serial_rows(this, req, cancel, vocab)
+        })
+    }
 
     fn prefill(&mut self, st: &mut DecodeSession, toks: &[u32]) -> Result<(), EngError> {
         let out = st.prefill(self, toks, self.context_limit);

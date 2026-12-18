@@ -292,6 +292,8 @@ pub(super) fn build_rig_session(
         Default::default(),
         prefix_limits,
         None,
+        // The rig's cards share one compute capability.
+        true,
     )?;
     session.set_skip_prefill_head_for_test(false);
 

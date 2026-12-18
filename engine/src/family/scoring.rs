@@ -23,6 +23,47 @@ type Result<T> = std::result::Result<T, EngError>;
 /// The natural-logarithm base of the bit: `bits = nats / ln 2`.
 const LN2: f64 = std::f64::consts::LN_2;
 
+/// Whether a multi-device executor advertises token scoring, decided once at start from its
+/// device set. A set whose cards do not share one compute capability starts only under an
+/// unqualified opt-in, and a raw distribution read back from it has passed no numerical gate, so
+/// heterogeneous card sessions do not score. The value is kept apart from the device-bound
+/// sessions so the rule is tested on the host.
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeviceSetScoring {
+    homogeneous_compute_capability: bool,
+}
+
+/// `test` keeps the rule compiled for its host tests. Its one production caller is the multi-card
+/// session, which exists only in the native CUDA build.
+#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+impl DeviceSetScoring {
+    /// The `BadRequest` text a heterogeneous device set answers to `ExecutorOps::score`.
+    const REFUSAL: &'static str =
+        "score: a heterogeneous card set (mixed compute capability) does not support token scoring";
+
+    pub(crate) const fn new(homogeneous_compute_capability: bool) -> Self {
+        Self {
+            homogeneous_compute_capability,
+        }
+    }
+
+    /// The `ExecutorOps::supports_score` answer of an executor over this device set.
+    pub(crate) fn supports_score(self) -> bool {
+        self.homogeneous_compute_capability
+    }
+
+    /// `Err` for a heterogeneous set, returned by `ExecutorOps::score` before it resets the
+    /// session, so a refused score leaves the session untouched.
+    pub(crate) fn check(self) -> Result<()> {
+        if self.homogeneous_compute_capability {
+            Ok(())
+        } else {
+            Err(EngError::BadRequest(Self::REFUSAL.into()))
+        }
+    }
+}
+
 /// The f64 log-probability of `token` and the full-row summary around it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TokenScore {
@@ -958,5 +999,25 @@ mod tests {
         let mut output = ScoreOutput::from_records(1, 1, vec![None], vec![record]).unwrap();
         assert!(output.attach_token_bytes(vec![1, 2]).is_err());
         assert_eq!(output.continuation_bytes, 0);
+    }
+
+    #[test]
+    fn a_heterogeneous_device_set_does_not_advertise_scoring() {
+        assert!(!DeviceSetScoring::new(false).supports_score());
+        assert!(DeviceSetScoring::new(true).supports_score());
+    }
+
+    #[test]
+    fn a_heterogeneous_device_set_refuses_the_score_as_a_named_bad_request() {
+        let error = DeviceSetScoring::new(false).check().unwrap_err();
+        assert!(
+            matches!(&error, EngError::BadRequest(message) if message.contains("heterogeneous card set")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_homogeneous_device_set_passes_the_score_gate() {
+        assert_eq!(DeviceSetScoring::new(true).check(), Ok(()));
     }
 }
