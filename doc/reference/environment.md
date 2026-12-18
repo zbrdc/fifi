@@ -71,14 +71,14 @@ For disk prefix-cache variables (`FIFI_KV_CACHE_*`), see [Prefix cache on disk](
 | --- | --- | --- | --- |
 | `Q36_VERIFY_GGUF_SHA256` | `0` | `0`, `1` | `1` checks the built-in GGUF SHA-256 at load. Explicit `qwen36.gguf_sha256` overrides this. |
 | `Q36_ALLOW_UNPINNED_GGUF` | `1` | `0`, `1` | `0` serves only the pinned file. `1` or unset serves the directory's largest valid `.gguf` when the pinned file is absent. |
-| `Q36_CUDA_CHUNK_PREFILL` | `1` | `0`, `1` | `0` processes the prompt one token at a time instead of in chunks (specialist `QwenResidentStep`). The shared `LoopStep` route chunks every prefill and refuses an explicit `0` at start, naming `FIFI_Q36_SHARED_STEP=0`. |
+| `Q36_CUDA_CHUNK_PREFILL` | `1` | `0`, `1` | `0` processes the prompt one token at a time instead of in chunks (specialist `QwenResidentStep`). The shared `LoopStep` route chunks every prefill and refuses an explicit `0` at start, naming `FIFI_Q36_SHARED_STEP=0`. Start-up refuses an unrecognized value before the start decides whether the int8 cache is usable; that decision would otherwise count it as `0`. |
 | `Q36_CUDA_CHUNK_ROWS` | `1024` | `16`, `128`, `512`, `1024`, `2048` | Prompt chunk size in rows on both shared `LoopStep` and specialist `QwenResidentStep` (`piece_rows * hidden <= 4,194,304`). |
 | `Q36_CUDA_PINNED_PREFIX` | on | only `1` is on | Any other value keeps saved prefixes in pageable host memory and turns off the GPU copy. |
 | `Q36_CUDA_PINNED_PREFIX_BYTES` | smaller of 9 slots and half of available host memory | byte count | Size of the pinned host pool for saved prefixes (up to 8 retained prefixes). `0` keeps none. |
 | `Q36_CUDA_PAGED_DEVICE_FIRST` | `0` | `0`, `1` | With `kv_offload_host_bytes`: keep as much of the KV cache on the GPU as fits after a 1 GiB reserve. |
 | `FLASH_NEXT_ARTIFACT_MANIFEST` | unset | path | Path of the Flash-Next artifact manifest, read once at engine start. |
 | `FLASH_NEXT_CACHE_LIMIT` | unset | byte count | Flash-Next cache limit in bytes, read once at engine start. |
-| `INFERENCE_FLASH_NEXT_PREFIX_RESUME` | on | switch | Prefix reuse for Flash-Next CUDA (`0`/`false`/`off` opt out). Needs `prefix_reuse` enabled or unset. |
+| `INFERENCE_FLASH_NEXT_PREFIX_RESUME` | on | switch | Prefix reuse for Flash-Next CUDA (`0`/`false`/`off` opt out). Needs `prefix_reuse` enabled or unset. An unrecognized value turns it off. |
 | `FIFI_BOLT_ATTN_SPLIT` | on | switch | Split decode attention for Bolt (`0` or `off` restores single-pass kernel). |
 | `FIFI_BOLT_ATTN_SPLITS` | device-derived | `1` to `128` | Overrides Bolt decode attention split count. Changes prefix keys. |
 
