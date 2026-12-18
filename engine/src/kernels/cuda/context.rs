@@ -1655,6 +1655,67 @@ impl CudaContext {
         )
     }
 
+    /// Projects one BF16 resident row on the device and returns the 60-byte compact row score.
+    pub(crate) fn bf16_matvec_row_score(
+        &self,
+        codes: &DeviceBuffer,
+        shape: [usize; 2],
+        x: &[f32],
+        selected: u32,
+        sampler_vocab: usize,
+    ) -> Result<resident::top_logits::RowScore, EngError> {
+        let raw = self.owned(codes)?;
+        let (codes_bytes, need) = native::bf16_matvec_bytes(shape).ok_or_else(|| {
+            EngError::BadRequest("cuda bf16 compact head: invalid matrix shape".to_owned())
+        })?;
+        if raw.bytes() != codes_bytes {
+            return Err(EngError::BadRequest(
+                "cuda bf16 compact head: code byte count does not match shape".to_owned(),
+            ));
+        }
+        self.workspace_row_score(
+            codes,
+            shape,
+            need,
+            x,
+            selected,
+            sampler_vocab,
+            true,
+            |w, work, s| native::bf16_gemv_launch(w, shape, work, s),
+        )
+    }
+
+    /// Projects one F8_E4M3 resident row on the device and returns the 60-byte compact row score.
+    pub(crate) fn f8_matvec_row_score(
+        &self,
+        codes: &DeviceBuffer,
+        weight_scale: f32,
+        shape: [usize; 2],
+        x: &[f32],
+        selected: u32,
+        sampler_vocab: usize,
+    ) -> Result<resident::top_logits::RowScore, EngError> {
+        let raw = self.owned(codes)?;
+        let (codes_bytes, need) = native::f8_matvec_bytes(shape).ok_or_else(|| {
+            EngError::BadRequest("cuda f8 compact head: invalid matrix shape".to_owned())
+        })?;
+        if raw.bytes() != codes_bytes || !weight_scale.is_finite() || weight_scale <= 0.0 {
+            return Err(EngError::BadRequest(
+                "cuda f8 compact head: code bytes or scale mismatch".to_owned(),
+            ));
+        }
+        self.workspace_row_score(
+            codes,
+            shape,
+            need,
+            x,
+            selected,
+            sampler_vocab,
+            true,
+            |w, work, s| native::f8_gemv_launch(w, weight_scale, shape, work, s),
+        )
+    }
+
     /// Whether freeing the allocation cache's idle blocks leaves room for `bytes`.
     fn idle_makes_room(&self, bytes: usize) -> bool {
         self.alloc_cache

@@ -795,8 +795,16 @@ impl CudaProjector {
         sampler_vocab: usize,
     ) -> Result<crate::kernels::cuda::RowScore, EngError> {
         let _timer = CallTimer::start(&self.clock);
-        if self.f8_name_for(weight).is_some() {
-            return Err(invalid("compact row scoring for resident BF16/F8 not yet enabled"));
+        if let Some(name) = self.f8_name_for(weight) {
+            return self.resident_f8_dispatch(
+                name,
+                |ctx, codes, shape| {
+                    ctx.bf16_matvec_row_score(codes, shape, input, selected, sampler_vocab)
+                },
+                |ctx, codes, scale, shape| {
+                    ctx.f8_matvec_row_score(codes, scale, shape, input, selected, sampler_vocab)
+                },
+            );
         }
         let (shape, bytes) = checked_matrix(weight, input)?;
         let _host_span = HostSpan::new("head_compact_projection");

@@ -574,6 +574,19 @@ unsafe extern "C" {
         workspace: *const WorkspaceRaw,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[link_name = "inference_cuda_bf16_gemv_launch"]
+    #[allow(clippy::too_many_arguments, reason = "mirrors native/bf16_gemv.h")]
+    fn bf16_gemv_launch_raw(
+        codes: *const c_void,
+        codes_bytes: usize,
+        rows: usize,
+        columns: usize,
+        x: *const f32,
+        x_bytes: usize,
+        workspace: *const WorkspaceRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
     #[link_name = "inference_cuda_f8_gemv_ws"]
     #[allow(clippy::too_many_arguments, reason = "mirrors native/f8_gemv.h")]
     fn f8_gemv_ws_raw(
@@ -587,6 +600,20 @@ unsafe extern "C" {
         y: *mut f32,
         y_bytes: usize,
         workspace: *const WorkspaceRaw,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    #[link_name = "inference_cuda_f8_gemv_launch"]
+    #[allow(clippy::too_many_arguments, reason = "mirrors native/f8_gemv.h")]
+    fn f8_gemv_launch_raw(
+        codes: *const c_void,
+        codes_bytes: usize,
+        weight_scale: f32,
+        rows: usize,
+        columns: usize,
+        x: *const f32,
+        x_bytes: usize,
+        workspace: *const WorkspaceRaw,
+        stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
     #[link_name = "inference_cuda_mxfp8_gemv_ws"]
@@ -1642,6 +1669,68 @@ pub(super) fn linear_f32_launch(
         nemotron_gemv_f32_launch_raw(
             weight.ptr.as_ptr(),
             weight.bytes,
+            shape[0],
+            shape[1],
+            x_ptr,
+            need.x,
+            &workspace,
+            stream.as_ptr(),
+            &mut stage,
+        )
+    };
+    checked(status, stage)
+}
+
+/// Launches one BF16 matvec from `workspace.x` into `workspace.y` (flag in `workspace.xf`).
+pub(super) fn bf16_gemv_launch(
+    codes: &RawDevice,
+    shape: [usize; 2],
+    work: Work<'_>,
+    stream: &resident::RawStream,
+) -> Result<(), DeviceFailure> {
+    let (codes_bytes, need) = bf16_matvec_bytes(shape).ok_or_else(invalid_argument)?;
+    if codes.bytes != codes_bytes {
+        return Err(invalid_argument());
+    }
+    let (x_ptr, workspace) = launch_workspace_x(codes, &work, need)?;
+    let mut stage = STAGE_NONE;
+    // SAFETY: `codes`, `workspace`, and `stream` are checked live handles with disjoint regions.
+    let status = unsafe {
+        bf16_gemv_launch_raw(
+            codes.ptr.as_ptr(),
+            codes.bytes,
+            shape[0],
+            shape[1],
+            x_ptr,
+            need.x,
+            &workspace,
+            stream.as_ptr(),
+            &mut stage,
+        )
+    };
+    checked(status, stage)
+}
+
+/// Launches one F8_E4M3 matvec from `workspace.x` into `workspace.y` (flag in `workspace.xf`).
+pub(super) fn f8_gemv_launch(
+    codes: &RawDevice,
+    weight_scale: f32,
+    shape: [usize; 2],
+    work: Work<'_>,
+    stream: &resident::RawStream,
+) -> Result<(), DeviceFailure> {
+    let (codes_bytes, need) = f8_matvec_bytes(shape).ok_or_else(invalid_argument)?;
+    if codes.bytes != codes_bytes || !weight_scale.is_finite() || weight_scale <= 0.0 {
+        return Err(invalid_argument());
+    }
+    let (x_ptr, workspace) = launch_workspace_x(codes, &work, need)?;
+    let mut stage = STAGE_NONE;
+    // SAFETY: `codes`, `workspace`, and `stream` are checked live handles with disjoint regions.
+    let status = unsafe {
+        f8_gemv_launch_raw(
+            codes.ptr.as_ptr(),
+            codes.bytes,
+            weight_scale,
             shape[0],
             shape[1],
             x_ptr,
