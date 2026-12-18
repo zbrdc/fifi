@@ -1412,6 +1412,34 @@ mod tests {
                 .any(|row| row.domain == PhysicalMemoryDomain::DiscreteDevice),
             "device rows are owned by the step and are not duplicated"
         );
+        let slot = AccountingSlot::new();
+        slot.set_worker_instance("w1");
+        assert!(slot.publish_backing_rows_with_ledger(
+            7,
+            &[(ResourceCategory::GlobalKv, 4 * GIB)],
+            Some(&ledger),
+        ));
+        let published = slot.latest().expect("published report");
+        assert_eq!(
+            published
+                .row(
+                    PhysicalMemoryDomain::HostRam,
+                    ResourceCategory::ExpertWeights
+                )
+                .map(|row| row.backed_bytes),
+            Some(3 * GIB)
+        );
+        assert!(!slot.publish_backing_rows_with_ledger(
+            7,
+            &[(ResourceCategory::GlobalKv, 4 * GIB)],
+            Some(&ledger),
+        ));
+        slot.mark_dirty();
+        assert!(slot.publish_backing_rows_with_ledger(
+            7,
+            &[(ResourceCategory::GlobalKv, 4 * GIB)],
+            Some(&ledger),
+        ));
     }
 
     #[test]

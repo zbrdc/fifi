@@ -1754,6 +1754,10 @@ fn record_whole_stack_experts<D: DeviceStep>(
             adopt_preallocated,
         },
     );
+    if let Some(slot) = device.accounting_slot() {
+        // The overlay can be added after the device's first report, even at the same generation.
+        slot.mark_dirty();
+    }
     Some(StepperOwnerDropGuard {
         ledger: Arc::clone(ledger),
         owner: expert_owner,
@@ -2223,6 +2227,7 @@ mod tests {
         fail_sample_token: bool,
         shortlist_decodes: usize,
         whole_stack_host_mapped_experts: Option<WholeStackExpertResidency>,
+        accounting: crate::family::mem::accounting_report::AccountingSlot,
     }
 
     impl DeviceStep for FakeDevice {
@@ -2264,6 +2269,10 @@ mod tests {
 
         fn whole_stack_host_mapped_experts(&self) -> Option<WholeStackExpertResidency> {
             self.whole_stack_host_mapped_experts
+        }
+
+        fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
+            Some(self.accounting.clone())
         }
 
         fn decode_token(
@@ -3048,7 +3057,7 @@ mod tests {
             resident_device_bytes: GIB,
             host_mapped_bytes: 2 * GIB,
         };
-        let step = DeviceStepper::over_with_ledger_opt(
+        let mut step = DeviceStepper::over_with_ledger_opt(
             FakeDevice {
                 whole_stack_host_mapped_experts: Some(residency),
                 ..Default::default()
@@ -3072,8 +3081,47 @@ mod tests {
         assert_eq!(host.occupied_bytes, 2 * GIB);
         assert_eq!(host.live_bytes, 2 * GIB);
         assert_eq!(host.pinned_bytes, 2 * GIB);
+        let accounting = step.device().accounting.clone();
+        assert!(
+            accounting.take_dirty(),
+            "initial overlay recording must invalidate an earlier report"
+        );
+        accounting.set_worker_instance("whole-stack-test");
+        assert!(accounting.take_dirty());
+        let rebound = Arc::new(ResourceLedger::discrete(10 * GIB, 16 * GIB));
+        TokenStepper::bind_resource_ledger(&mut step, &rebound);
+        assert!(
+            accounting.take_dirty(),
+            "a ledger change must republish even at the same device generation"
+        );
+        let old = ledger.snapshot();
+        assert_eq!(
+            old.category(
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::ExpertWeights
+            )
+            .backed_bytes,
+            0
+        );
+        let new = rebound.snapshot();
+        assert_eq!(
+            new.category(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::ExpertWeights
+            )
+            .backed_bytes,
+            GIB
+        );
+        assert_eq!(
+            new.category(
+                PhysicalMemoryDomain::HostRam,
+                ResourceCategory::ExpertWeights
+            )
+            .backed_bytes,
+            2 * GIB
+        );
         drop(step);
-        let after = ledger.snapshot();
+        let after = rebound.snapshot();
         assert_eq!(
             after
                 .category(
