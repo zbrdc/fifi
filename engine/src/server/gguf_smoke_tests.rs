@@ -1,6 +1,7 @@
 //! The HTTP smokes of the opt-in GGUF serving paths, each the real server in process over one
-//! engine: a greedy Flash-Next continuation checked against the host oracle, and the seeded
-//! SenseNova-Loop twin, which must give the same tokens with the DFlash2 draft step off and on.
+//! engine: a greedy Flash-Next continuation checked against the host oracle, the seeded
+//! SenseNova-Loop twin, which must give the same tokens with the DFlash2 draft step off and on,
+//! and the Inkling-2 parity of the sampling-file extensions policy, switch off, on and `0`.
 
 use super::{config::EngineConfig, run, state::AppState, testkit};
 use crate::{family::qwen::flash_next::settings::FlashEnv, sched::worker::Engine};
@@ -141,9 +142,10 @@ async fn send(
         .expect("client task")
 }
 
-/// The JSON body of a `200` reply; anything else fails with the whole response.
+/// The JSON body of a `200` reply; anything else fails with the whole response. A `null` body
+/// sends none, for `GET`.
 async fn json_call(address: std::net::SocketAddr, method: &str, path: &str, body: &Value) -> Value {
-    let answer = send(address, method, path, Some(body)).await;
+    let answer = send(address, method, path, (!body.is_null()).then_some(body)).await;
     assert!(
         answer.starts_with("HTTP/1.1 200"),
         "{method} {path}: {answer}"
@@ -347,10 +349,11 @@ type Pipes = (
 
 /// Runs one leg to its end and returns its status with its combined output. The pipes are drained
 /// on their own threads while the leg runs, so a talkative leg never blocks on a full pipe, and a
-/// leg that outlives `LEG_WAIT` is killed and reported with the output it produced.
+/// leg that outlives `wait` is killed and reported with the output it produced.
 async fn leg_output(
     command: &mut std::process::Command,
     leg: &str,
+    wait: Duration,
 ) -> (std::process::ExitStatus, String) {
     let mut child = command
         .stdout(std::process::Stdio::piped())
@@ -365,14 +368,14 @@ async fn leg_output(
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return (status, drained(pipes)),
-            Ok(None) if began.elapsed() < LEG_WAIT => {
+            Ok(None) if began.elapsed() < wait => {
                 tokio::time::sleep(Duration::from_millis(100)).await
             }
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 panic!(
-                    "the {leg} leg did not end within {LEG_WAIT:?}: {}",
+                    "the {leg} leg did not end within {wait:?}: {}",
                     drained(pipes)
                 );
             }
@@ -460,12 +463,12 @@ fn spec_totals(output: &str) -> Option<SpecTotals> {
 /// The JSON after the sentinel in one leg's output, without the leg's name. Under `--nocapture`
 /// the harness prints the test's name before the test's first output line, so the sentinel is
 /// looked for anywhere in a line (measured on the admitted CUDA device, 2026-12-18).
-fn leg_result(output: &str) -> Value {
+fn leg_result(sentinel: &str, output: &str) -> Value {
     let at = output
-        .find(TWIN_SENTINEL)
+        .find(sentinel)
         .unwrap_or_else(|| panic!("no sentinel in the leg's output: {output}"));
     let line = output[at..].lines().next().unwrap_or_default();
-    let mut value: Value = serde_json::from_str(line.trim_start_matches(TWIN_SENTINEL).trim())
+    let mut value: Value = serde_json::from_str(line.trim_start_matches(sentinel).trim())
         .expect("the sentinel's JSON");
     value
         .as_object_mut()
@@ -600,13 +603,13 @@ async fn sensenova_dflash2_http_seeded_twin_matches_plain() {
         if leg == "on" {
             command.env(DRAFTER, &drafter);
         }
-        let (status, text) = leg_output(&mut command, leg).await;
+        let (status, text) = leg_output(&mut command, leg, LEG_WAIT).await;
         assert!(status.success(), "the {leg} leg failed: {text}");
         assert!(
             text.contains("1 passed"),
             "the {leg} leg ran zero tests: {text}"
         );
-        results.push(leg_result(&text));
+        results.push(leg_result(TWIN_SENTINEL, &text));
         outputs.push(text);
     }
     let (off, on) = (&results[0], &results[1]);
@@ -659,8 +662,271 @@ fn spec_totals_reads_the_drafter_summary_line() {
 fn a_leg_result_is_the_sentinel_json_without_the_leg_name() {
     let output = "running 1 test\ntest server::gguf_smoke_tests::sensenova_dflash2_http_seeded_twin_matches_plain ... sensenova dflash2 twin leg: {\"leg\":\"off\",\"chat\":{\"completion_tokens\":9}}\nok\ntest result: ok. 1 passed\n";
     assert_eq!(
-        leg_result(output),
+        leg_result(TWIN_SENTINEL, output),
         json!({"chat": {"completion_tokens": 9}})
     );
-    assert!(std::panic::catch_unwind(|| leg_result("no sentinel here\n")).is_err());
+    assert!(std::panic::catch_unwind(|| leg_result(TWIN_SENTINEL, "no sentinel here\n")).is_err());
+}
+
+const INKLING_GGUF: &str = "INKLING_GGUF";
+const INKLING_TOK_DIR: &str = "INKLING_TOK_DIR";
+/// Names the leg inside the process the parent spawned (`off`, `on` or `zero`); unset in the parent.
+const PARITY_LEG: &str = "FIFI_TEST_SAMPLING_PARITY_LEG";
+const PARITY_SELECTOR: &str =
+    "server::gguf_smoke_tests::sampling_file_extensions_http_seeded_parity";
+const POLICY: &str = "FIFI_SAMPLING_FILE_EXTENSIONS";
+const INKLING_MODEL: &str = "inkling2-mini-gguf";
+const PARITY_PROMPT: &str = "The capital of France is";
+const PARITY_SEEDS: [u64; 3] = [7, 11, 13];
+const PARITY_TOKENS: u32 = 48;
+/// The fixture file: the Inkling-2 Mini `generation_config.json` (`do_sample: true`,
+/// `temperature` 1.0) with the two extension members the policy reads. No checkpoint directory on
+/// this host carries them (2026-12-18), so each leg writes its own directory around the real GGUF.
+/// The penalty is `PARITY_PENALTY`; keep the two equal.
+const PARITY_FILE: &str = r#"{"do_sample": false, "temperature": 1.0, "eos_token_id": 200006, "pad_token_id": 199999, "repetition_penalty": 1.3}"#;
+/// Strong enough that the witness (the penalty changes at least one greedy token) is near-certain
+/// over `PARITY_TOKENS` steps; within the contract's `(0, 4]`.
+const PARITY_PENALTY: f64 = 1.3;
+const PARITY_SENTINEL: &str = "sampling file extensions parity leg:";
+/// Three legs, each bounded by this, must end inside one device lease: 900 s covers the worst
+/// case (3 × 240 s) with the load.
+const PARITY_LEG_WAIT: Duration = Duration::from_secs(240);
+
+/// The server of the parity run: one `inkling2_loop` engine over a directory that holds the
+/// Inkling-2 Mini GGUF and the fixture `generation_config.json`. This module compiles only in a
+/// `native-cuda` Linux build, so the parity is the CUDA arm; the Metal and CPU arms need their
+/// own instrument.
+async fn serve_inkling2(
+    model_dir: &std::path::Path,
+    tokenizer_dir: &str,
+) -> (
+    Engine,
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<std::result::Result<(), super::config::StartupError>>,
+) {
+    let entry: EngineConfig = serde_json::from_value(json!({
+        "id": "inkling-parity",
+        "family": crate::family::inkling2::FAMILY,
+        "model": INKLING_MODEL,
+        "model_dir": model_dir,
+        "tokenizer_dir": tokenizer_dir,
+        "context_limit": 512
+    }))
+    .expect("a valid engine entry");
+    let (engine, started) = run::start_one(&entry, Some(false))
+        .unwrap_or_else(|error| panic!("the Inkling start refused: {}", error.0));
+    let state = std::sync::Arc::new(AppState::new(testkit::API_KEY, vec![started]));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = tokio::spawn(run::serve(listener, state, std::future::pending()));
+    await_ready(address, &engine).await;
+    (engine, address, server)
+}
+
+/// The text and the tokens of one completion reply; a reply without them fails.
+fn completion(reply: &Value) -> Value {
+    let choice = &reply["choices"][0];
+    assert!(choice["text"].is_string(), "no completion text: {reply}");
+    assert!(
+        choice["logprobs"]["tokens"].is_array(),
+        "no completion logprobs: {reply}"
+    );
+    json!({"text": choice["text"], "tokens": choice["logprobs"]["tokens"]})
+}
+
+/// One leg, in the process the parent spawned: its fixture directory, the server over it under
+/// the leg's policy, then for every seed a request that omits the sampling fields (`file`), one
+/// that sets `temperature` 0 and the fixture's `repetition_penalty` (`explicit`) and one that
+/// sets `temperature` 0 with the neutral penalty (`unpenalized`), and the engine's `/v1/system`
+/// row after the sentinel.
+async fn parity_leg() {
+    let leg =
+        std::env::var(PARITY_LEG).unwrap_or_else(|_| panic!("{PARITY_LEG} must name the leg"));
+    let gguf = required(INKLING_GGUF);
+    let tokenizer = required(INKLING_TOK_DIR);
+    let dir = tempfile::tempdir().expect("the fixture directory");
+    let target = std::path::Path::new(&gguf);
+    assert!(
+        target.is_absolute() && target.extension().is_some_and(|e| e == "gguf"),
+        "{INKLING_GGUF} must name a .gguf file by absolute path: {gguf}"
+    );
+    std::os::unix::fs::symlink(
+        target,
+        dir.path()
+            .join(target.file_name().expect("the GGUF's name")),
+    )
+    .expect("link the GGUF into the fixture directory");
+    std::fs::write(dir.path().join("generation_config.json"), PARITY_FILE)
+        .expect("write the fixture file");
+    let (engine, address, server) = serve_inkling2(dir.path(), &tokenizer).await;
+    let mut file = Vec::new();
+    let mut explicit = Vec::new();
+    let mut unpenalized = Vec::new();
+    for &seed in &PARITY_SEEDS {
+        let omitted = json!({
+            "model": INKLING_MODEL,
+            "prompt": PARITY_PROMPT,
+            "max_tokens": PARITY_TOKENS,
+            "seed": seed,
+            "logprobs": 1,
+        });
+        let mut set = omitted.clone();
+        set["temperature"] = json!(0.0);
+        set["repetition_penalty"] = json!(PARITY_PENALTY);
+        file.push(completion(
+            &json_call(address, "POST", "/v1/completions", &omitted).await,
+        ));
+        explicit.push(completion(
+            &json_call(address, "POST", "/v1/completions", &set).await,
+        ));
+        set["repetition_penalty"] = json!(1.0);
+        unpenalized.push(completion(
+            &json_call(address, "POST", "/v1/completions", &set).await,
+        ));
+    }
+    let system = json_call(address, "GET", "/v1/system", &Value::Null).await;
+    println!(
+        "{PARITY_SENTINEL} {}",
+        json!({
+            "leg": leg,
+            "sampling_defaults": system["engines"][0]["sampling_defaults"],
+            "file": file,
+            "explicit": explicit,
+            "unpenalized": unpenalized,
+        })
+    );
+    server.abort();
+    let _ = engine.shutdown();
+}
+
+/// The device parity of the sampling-file extensions policy (`FIFI_SAMPLING_FILE_EXTENSIONS`).
+/// One process holds one card engine, so the parent runs three children of this test, each over
+/// its own fixture directory: `off` unsets the switch, `on` sets it to `1` and `zero` sets it to
+/// `0`, the documented rollback. Under `on` a request that omits the sampling fields inherits the
+/// file's `do_sample: false` (greedy) and `repetition_penalty`, so for every seed it draws the
+/// tokens of a request that sets the same two values; `/v1/system` and the start line say the
+/// policy was on. Under `off` the same file still starts and resolves to its three-number
+/// defaults, and the seeded requests answer alike under `off` and `zero`. A leg that ran zero
+/// tests cannot pass. Two witnesses keep the parity from passing over a dropped value: the
+/// fixture's penalty changes at least one token of the greedy reply, and the seeded replies under
+/// `off` are not all identical, so the omitted-field request samples there.
+///
+/// Inputs: `INKLING_GGUF` (an Inkling-2 Mini GGUF by absolute path) and `INKLING_TOK_DIR` (its
+/// tokenizer bundle), the names the Inkling device tests read. The lease is 900 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an Inkling-2 Mini GGUF, its tokenizer bundle and an admitted CUDA device; run with --ignored --exact --test-threads=1"]
+async fn sampling_file_extensions_http_seeded_parity() {
+    if std::env::var_os(PARITY_LEG).is_some() {
+        parity_leg().await;
+        return;
+    }
+    if !crate::kernels::cuda::device_present("the sampling file extensions parity run") {
+        eprintln!("sampling file extensions parity: no CUDA device, skipping");
+        return;
+    }
+    let gguf = required(INKLING_GGUF);
+    let tokenizer = required(INKLING_TOK_DIR);
+    let mut results = Vec::new();
+    let mut outputs = Vec::new();
+    for (leg, policy) in [("off", None), ("on", Some("1")), ("zero", Some("0"))] {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                PARITY_SELECTOR,
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PARITY_LEG, leg)
+            .env(INKLING_GGUF, &gguf)
+            .env(INKLING_TOK_DIR, &tokenizer)
+            .env("INFERENCE_CUDA_REQUIRE_DEVICE", "1");
+        match policy {
+            Some(value) => {
+                command.env(POLICY, value);
+            }
+            None => {
+                command.env_remove(POLICY);
+            }
+        }
+        let (status, text) = leg_output(&mut command, leg, PARITY_LEG_WAIT).await;
+        assert!(status.success(), "the {leg} leg failed: {text}");
+        assert!(
+            text.contains("1 passed"),
+            "the {leg} leg ran zero tests: {text}"
+        );
+        results.push(leg_result(PARITY_SENTINEL, &text));
+        outputs.push(text);
+    }
+    println!(
+        "sampling file extensions parity: {}",
+        serde_json::to_string(&results).expect("the legs' JSON")
+    );
+    let defaults = |leg: usize| results[leg]["sampling_defaults"].clone();
+    assert_eq!(
+        defaults(1),
+        json!({
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "top_k": 0,
+            "repetition_penalty": PARITY_PENALTY,
+            "sampling_file_extensions": true,
+        }),
+        "the on leg did not resolve the file's extension defaults"
+    );
+    for leg in [0, 2] {
+        assert_eq!(
+            defaults(leg),
+            json!({
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "top_k": 0,
+                "repetition_penalty": 1.0,
+                "sampling_file_extensions": false,
+            }),
+            "leg {leg} did not resolve the three-number defaults"
+        );
+    }
+    for (index, &seed) in PARITY_SEEDS.iter().enumerate() {
+        assert_eq!(
+            &results[1]["file"][index], &results[1]["explicit"][index],
+            "seed {seed}: under the switch on, the file's defaults drew other tokens than the explicit greedy request"
+        );
+        for leg in [0, 2] {
+            assert_eq!(
+                &results[leg]["explicit"][index], &results[1]["explicit"][index],
+                "seed {seed}: the explicit greedy request changed in leg {leg}"
+            );
+        }
+        assert_eq!(
+            &results[0]["file"][index], &results[2]["file"][index],
+            "seed {seed}: =0 did not restore the off policy"
+        );
+    }
+    assert!(
+        PARITY_SEEDS.iter().enumerate().any(|(index, _)| {
+            results[1]["unpenalized"][index] != results[1]["explicit"][index]
+        }),
+        "the fixture's repetition_penalty changed no greedy token: {}",
+        results[1]
+    );
+    assert!(
+        results[0]["file"][0] != results[0]["file"][1]
+            || results[0]["file"][1] != results[0]["file"][2],
+        "the seeded replies under off are all identical, so the omitted-field request does not sample: {}",
+        results[0]["file"]
+    );
+    assert!(
+        outputs[1].contains("sampling file extensions on"),
+        "the on leg's start line does not state the policy: {}",
+        outputs[1]
+    );
+    for leg in [0, 2] {
+        assert!(
+            outputs[leg].contains("sampling file extensions off"),
+            "leg {leg}'s start line does not state the policy: {}",
+            outputs[leg]
+        );
+    }
 }
