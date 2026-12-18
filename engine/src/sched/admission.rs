@@ -1,16 +1,27 @@
-//! Typed whole-context admission, latency-budgeted prefill chunking, and
-//! preemption policy for multi-request serving.
+//! Admission counters for the live scheduler, plus the staged whole-context
+//! admission, latency-budgeted prefill chunking, and preemption policy.
+//!
+//! [`AdmissionCounters`] is the only production-wired contract: `sched::worker`
+//! and `sched::batch_worker` record into it, and its snapshot feeds the metrics
+//! and status routes. The policy types below it have no production caller, so
+//! they compile for tests only, which exercise them together with the staged
+//! `family::step_sessions` contract. Wiring a policy into `batch_worker` lifts
+//! its `#[cfg(test)]` gate in the same change and updates the shared execution
+//! ledger row that records the staged status.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(test)]
 use crate::EngError;
 
 /// Default maximum share of usable KV block capacity that a single maximum-context
 /// sequence is permitted to occupy at startup.
+#[cfg(test)]
 pub const DEFAULT_MAX_CONTEXT_FRACTION: f64 = 0.80;
 
 /// Startup sizing parameters for whole-context KV admission.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg(test)]
 pub struct AdmissionConfig {
     /// Tokens stored per KV block.
     pub block_size: usize,
@@ -28,6 +39,7 @@ pub struct AdmissionConfig {
     pub max_context_fraction: f64,
 }
 
+#[cfg(test)]
 impl AdmissionConfig {
     /// Builds a configuration using [`DEFAULT_MAX_CONTEXT_FRACTION`].
     pub fn with_default_fraction(
@@ -50,6 +62,7 @@ impl AdmissionConfig {
 
 /// Typed verdict returned by whole-context admission checks.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub enum AdmitVerdict {
     /// Sufficient blocks are free now to reserve the sequence's full context window.
     Ok,
@@ -64,6 +77,7 @@ pub enum AdmitVerdict {
 
 /// Validated whole-context admission policy with explicit graph-pool headroom accounting.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg(test)]
 pub struct AdmissionPolicy {
     block_size: usize,
     effective_kv_bytes: u64,
@@ -74,6 +88,7 @@ pub struct AdmissionPolicy {
     max_context_fraction: f64,
 }
 
+#[cfg(test)]
 impl AdmissionPolicy {
     /// Validates startup capacity rules and constructs an [`AdmissionPolicy`].
     ///
@@ -227,6 +242,7 @@ impl AdmissionPolicy {
 /// Quadratic prefill latency model for bounded-latency chunk selection:
 /// `cost_ms(q, depth) = a * q + b * q * depth + c`.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg(test)]
 pub struct ChunkBudget {
     /// Linear per-token prefill cost coefficient (milliseconds per query token).
     pub a: f64,
@@ -236,6 +252,7 @@ pub struct ChunkBudget {
     pub c: f64,
 }
 
+#[cfg(test)]
 impl ChunkBudget {
     /// Creates a new prefill latency model.
     pub const fn new(a: f64, b: f64, c: f64) -> Self {
@@ -288,6 +305,7 @@ impl ChunkBudget {
 /// Controls the prefill row budget per scheduler tick given active decode concurrency,
 /// bounding inter-token decode latency when cold prompts arrive alongside live streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub struct StepMixPolicy {
     /// Total row budget per tick when decoding is active.
     pub max_tick_rows: usize,
@@ -299,6 +317,7 @@ pub struct StepMixPolicy {
     pub decode_row_weight: usize,
 }
 
+#[cfg(test)]
 impl Default for StepMixPolicy {
     fn default() -> Self {
         Self {
@@ -310,6 +329,7 @@ impl Default for StepMixPolicy {
     }
 }
 
+#[cfg(test)]
 impl StepMixPolicy {
     /// Computes the prefill row budget for one tick given `active_decode` ready sequences.
     pub fn prefill_row_budget(&self, active_decode: usize) -> usize {
@@ -335,6 +355,7 @@ pub enum PreemptAction {
 
 /// Live sequence eligible for preemption consideration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub struct PreemptCandidate {
     /// Stable sequence identifier.
     pub seq_id: u64,
@@ -351,6 +372,7 @@ pub struct PreemptCandidate {
 
 /// Outcome of victim selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub struct PreemptDecision {
     pub seq_id: u64,
     pub action: PreemptAction,
@@ -363,6 +385,7 @@ pub struct PreemptDecision {
 /// parser state is never torn down mid-generation. Sequences holding zero blocks
 /// are also skipped because preempting them reclaims no KV capacity. Ties break
 /// deterministically by largest `held_blocks`, then highest `seq_id`.
+#[cfg(test)]
 pub fn select_preemption_victim(
     candidates: &[PreemptCandidate],
     allow_swap: bool,
@@ -626,6 +649,75 @@ mod tests {
 
         // If every live sequence is grammar-constrained, no victim may be selected.
         assert_eq!(select_preemption_victim(&[candidates[0]], true), None);
+    }
+
+    /// The attribute lines directly above the first line of `source` containing `needle`.
+    fn attributes_above(source: &str, needle: &str) -> String {
+        let lines: Vec<&str> = source.lines().collect();
+        let at = lines
+            .iter()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} is gone; move this pin to its replacement"));
+        // Attributes that span lines open with `#[` and close with `]`; walking upward,
+        // a closing line is met before its opening line.
+        let mut depth: isize = 0;
+        let mut start = at;
+        for (index, line) in lines[..at].iter().enumerate().rev() {
+            let trimmed = line.trim();
+            if depth == 0 && !trimmed.starts_with("#[") && !trimmed.ends_with(']') {
+                break;
+            }
+            depth += trimmed.matches(']').count() as isize - trimmed.matches('[').count() as isize;
+            start = index;
+        }
+        lines[start..at].join("\n")
+    }
+
+    /// The policy contracts have no production caller, so they stay compiled for tests
+    /// only, and the scheduler keeps consuming the one contract that is live.
+    #[test]
+    fn policy_contracts_stay_test_only_while_the_scheduler_consumes_the_counters() {
+        let this_file = include_str!("admission.rs");
+        let production = this_file.split("\nmod tests {").next().unwrap_or_default();
+        for item in [
+            "use crate::EngError;",
+            "pub const DEFAULT_MAX_CONTEXT_FRACTION",
+            "pub struct AdmissionConfig {",
+            "impl AdmissionConfig {",
+            "pub enum AdmitVerdict {",
+            "pub struct AdmissionPolicy {",
+            "impl AdmissionPolicy {",
+            "pub struct ChunkBudget {",
+            "impl ChunkBudget {",
+            "pub struct StepMixPolicy {",
+            "impl Default for StepMixPolicy {",
+            "impl StepMixPolicy {",
+            "pub struct PreemptCandidate {",
+            "pub struct PreemptDecision {",
+            "pub fn select_preemption_victim(",
+        ] {
+            assert!(
+                attributes_above(production, item).contains("#[cfg(test)]"),
+                "{item} stays behind #[cfg(test)] until the scheduler consumes it"
+            );
+        }
+        // The only constructor of the policies is the staged step session pool.
+        let family_modules = include_str!("../family/mod.rs");
+        assert!(
+            attributes_above(family_modules, "mod step_sessions;").contains("#[cfg(test)]"),
+            "family::step_sessions is the staged pool and stays test-only"
+        );
+        // The live contract: both scheduler loops record into the counters.
+        for scheduler in [include_str!("batch_worker.rs"), include_str!("worker.rs")] {
+            assert!(
+                scheduler.contains("record_admitted()"),
+                "admissions stay counted"
+            );
+            assert!(
+                scheduler.contains("record_rejected()"),
+                "rejections stay counted"
+            );
+        }
     }
 
     #[test]
