@@ -399,6 +399,17 @@ pub(crate) mod window_parity;
 /// backend conformance test extends the contract. Caller windows are sized at runtime; each
 /// executor chunks them at its own qualified `direct_window_rows` width, so a larger caller
 /// window never widens a device launch without evidence.
+///
+/// That proof is per operation, on device unit tests with synthetic fixtures, and does not
+/// cover the served multi-session pooled window, which is measured rather than assumed. An
+/// admitted CUDA run of the pooled window parity probe (December 2026; direct width 8; eight
+/// sessions over eight windows on a real routed Qwen3.6 checkpoint) compared each pooled
+/// logits row with the same session's one-row decode at the same positions. In the
+/// eight-session arm 5 to 8 of 8 rows differed per session; the largest absolute logit
+/// difference over all arms ran from 0.164 to 1.025; 4 of 160 compared window rows changed
+/// their greedy token. Pooled-window exactness is therefore unqualified at this width, and
+/// this eight-row direct bound stays the safe reference: extend the contract only with a
+/// backend conformance test that covers the pooled window.
 pub(crate) const EXACT_BATCH_ROWS: usize = 8;
 
 /// Resolve a runtime caller/plan request to the direct width currently qualified for exact
