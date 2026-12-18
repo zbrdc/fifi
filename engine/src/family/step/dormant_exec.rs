@@ -11130,6 +11130,9 @@ mod tests {
                 .expect("part_bytes")
                 .max(attn_q8_part_bytes_for(max_chunk, HQ, HD, PAGED_SPLITS).expect("dense part"));
             let part = ctx.allocate(part_bytes).expect("part");
+            let decode_part = ctx
+                .allocate(sparse_decode_part_bytes(HQ, HD, part_splits).expect("decode_part_bytes"))
+                .expect("decode_part");
             let pos_buf = ctx.allocate(4).expect("pos");
             let kv_len_buf = ctx.allocate(4).expect("kv_len");
             let status_buf = ctx.upload(&0i32.to_le_bytes()).expect("status");
@@ -11218,7 +11221,7 @@ mod tests {
                 None,
                 None,
                 query.range(0, HQ * HD * 4).expect("q dec range"),
-                &part,
+                &decode_part,
                 attended.range(0, HQ * HD * 4).expect("out dec range"),
                 pos_buf.range(0, 4).expect("pos dec range"),
                 kv_len_buf.range(0, 4).expect("kv_len dec range"),
