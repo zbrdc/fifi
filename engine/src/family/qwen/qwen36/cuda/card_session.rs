@@ -914,6 +914,8 @@ impl ExecutorOps for CardSession {
         request: &ScoreRequest,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<ScoreOutput, EngError> {
+        // TODO(wfix-q1): device test of the mixed-CC refusal wiring on a two-card
+        // mixed-compute-capability rig
         self.scoring.check()?;
         score_serial_session(self, st, request, cancel, |this, _st, req, cancel| {
             let vocab = this.sampler_vocab;
