@@ -629,26 +629,32 @@ impl<S: WeightSource> NemotronStack<S> {
         Ok(self.logits.as_deref().expect("logits just populated"))
     }
 
-    fn run_head_projection(
-        &mut self,
-        hidden_row: &[f32],
-        want_logits: bool,
-    ) -> Result<(u32, Option<Vec<f32>>), EngError> {
+    fn with_lm_head<R>(
+        &self,
+        f: impl FnOnce(&mut StackProjector, &Tensor, u32, u32) -> Result<R, EngError>,
+    ) -> Result<R, EngError> {
         let g = self.spec.geometry;
         let head_start = std::time::Instant::now();
         let head = self.dense_weight(
             "language_model.lm_head.weight",
             &[g.vocab_size, g.hidden_size],
         )?;
-        let out = self.shared.projector.borrow_mut().head(
-            &head,
-            hidden_row,
-            g.vocab_size,
-            g.hidden_size,
-            want_logits,
-        )?;
+        let out = {
+            let mut projector = self.shared.projector.borrow_mut();
+            f(&mut projector, &head, g.vocab_size, g.hidden_size)?
+        };
         phase_record(3, head_start.elapsed());
         Ok(out)
+    }
+
+    fn run_head_projection(
+        &mut self,
+        hidden_row: &[f32],
+        want_logits: bool,
+    ) -> Result<(u32, Option<Vec<f32>>), EngError> {
+        self.with_lm_head(|projector, head, vocab, hidden| {
+            projector.head(head, hidden_row, vocab, hidden, want_logits)
+        })
     }
 
     /// The greedy prediction following the tokens consumed so far, without consuming it.

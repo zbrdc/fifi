@@ -167,15 +167,38 @@ impl CudaContext {
         let upload_started = std::time::Instant::now();
         let out = self.allocate(60)?;
         let upload_ns = upload_started.elapsed().as_nanos() as u64;
+        self.row_score_into(stream, row, n, selected, &out, upload_ns)
+    }
+
+    pub(in crate::kernels::cuda) fn row_score_into(
+        &self,
+        stream: &DeviceStream,
+        row: DeviceRange<'_>,
+        n: usize,
+        selected: u32,
+        out: &DeviceBuffer,
+        upload_ns: u64,
+    ) -> Result<RowScore, EngError> {
         let launch_started = std::time::Instant::now();
         self.row_score_launch(stream, row, n, selected, out.range(0, 60)?)?;
         let launch_ns = launch_started.elapsed().as_nanos() as u64;
+        self.finish_row_score_into(stream, n, out, upload_ns, launch_ns)
+    }
+
+    pub(in crate::kernels::cuda) fn finish_row_score_into(
+        &self,
+        stream: &DeviceStream,
+        n: usize,
+        out: &DeviceBuffer,
+        upload_ns: u64,
+        launch_ns: u64,
+    ) -> Result<RowScore, EngError> {
         let sync_started = std::time::Instant::now();
         stream.synchronize()?;
         let sync_ns = sync_started.elapsed().as_nanos() as u64;
         let download_started = std::time::Instant::now();
         let mut bytes = [0u8; 60];
-        self.download(&out, &mut bytes)?;
+        self.download(out, &mut bytes)?;
         let download_ns = download_started.elapsed().as_nanos() as u64;
         let decode_started = std::time::Instant::now();
         let decoded = decode_row_score(&bytes, n);

@@ -455,17 +455,29 @@ impl CudaProjector {
         Ok(())
     }
 
-    pub(crate) fn f8_linear(&self, name: &str, input: &[f32]) -> Result<Vec<f32>, EngError> {
+    fn resident_f8_dispatch<R>(
+        &self,
+        name: &str,
+        bf16: impl FnOnce(&CudaContext, &DeviceBuffer, [usize; 2]) -> Result<R, EngError>,
+        f8: impl FnOnce(&CudaContext, &DeviceBuffer, f32, [usize; 2]) -> Result<R, EngError>,
+    ) -> Result<R, EngError> {
         let entry = self
             .resident_f8
             .get(name)
             .ok_or_else(|| invalid("dense weight not resident"))?;
         if entry.is_bf16 {
-            self.context.bf16_matvec(&entry.codes, entry.shape, input)
+            bf16(&self.context, &entry.codes, entry.shape)
         } else {
-            self.context
-                .f8_matvec(&entry.codes, entry.scale, entry.shape, input)
+            f8(&self.context, &entry.codes, entry.scale, entry.shape)
         }
+    }
+
+    pub(crate) fn f8_linear(&self, name: &str, input: &[f32]) -> Result<Vec<f32>, EngError> {
+        self.resident_f8_dispatch(
+            name,
+            |ctx, codes, shape| ctx.bf16_matvec(codes, shape, input),
+            |ctx, codes, scale, shape| ctx.f8_matvec(codes, scale, shape, input),
+        )
     }
 
     /// Every key must already be resident (ensure_packed_resident); repeated
@@ -772,50 +784,47 @@ impl CudaProjector {
             self.context.linear_argmax_f32(&device_weight, shape, input)
         }
     }
-}
 
-impl Projector for CudaProjector {
-    type Weight = Tensor;
-
-    fn linear(&mut self, weight: &Tensor, input: &[f32]) -> Result<Vec<f32>, EngError> {
-        let _timer = CallTimer::start(&self.clock);
-        if let Some(name) = self.f8_name_for(weight) {
-            return self.f8_linear(name, input);
-        }
-        let (shape, bytes) = checked_matrix(weight, input)?;
-        let _host_span = HostSpan::new("f32_projection");
+    fn project_f32<R>(
+        &mut self,
+        weight: &Tensor,
+        bytes: &[u8],
+        shape: [usize; 2],
+        pinned: impl FnOnce(&CudaContext, &[u8], [usize; 2]) -> Result<R, EngError>,
+        resident: impl FnOnce(&CudaContext, &DeviceBuffer, [usize; 2]) -> Result<R, EngError>,
+    ) -> Result<R, EngError> {
         self.context.ensure_usable()?;
         self.limits.check_shape(shape)?;
         // NEM35_NO_F32_CACHE=1 falls back to the per-call pinned/pageable
         // upload path for isolating F32-cache issues at production scale.
         if std::env::var_os("NEM35_NO_F32_CACHE").is_some_and(|v| v == "1") {
             if bytes.len() <= PINNED_STAGE_LIMIT_BYTES {
-                return self.context.linear_pinned_f32(bytes, shape, input);
+                return pinned(&self.context, bytes, shape);
             }
             self.limits.check_pageable(bytes.len())?;
             let device_weight = self.timed_upload(bytes)?;
-            return self.context.linear_f32(&device_weight, shape, input);
+            return resident(&self.context, &device_weight, shape);
         }
         let key = bytes.as_ptr() as usize;
         if let Some(entry) = self.weight_cache.get(&key) {
             Self::touch(&mut self.lru, CacheKey::F32(key));
             accounting::record_resident_call(Category::Dense);
-            return self.context.linear_f32(&entry.buffer, shape, input);
+            return resident(&self.context, &entry.buffer, shape);
         }
         if self.cache_budget == 0 {
             if bytes.len() <= PINNED_STAGE_LIMIT_BYTES {
-                return self.context.linear_pinned_f32(bytes, shape, input);
+                return pinned(&self.context, bytes, shape);
             }
             self.limits.check_pageable(bytes.len())?;
             let device_weight = self.timed_upload(bytes)?;
-            return self.context.linear_f32(&device_weight, shape, input);
+            return resident(&self.context, &device_weight, shape);
         }
         // Cache mode: one pageable upload per weight, then device residency.
         self.limits.check_pageable(bytes.len())?;
         let byte_len = u64::try_from(bytes.len()).map_err(|_| invalid("weight exceeds u64"))?;
         accounting::record_upload(Category::Dense, bytes.len());
         let buffer = self.timed_upload(bytes)?;
-        let result = self.context.linear_f32(&buffer, shape, input);
+        let result = resident(&self.context, &buffer, shape);
         if result.is_ok() && byte_len <= self.cache_budget {
             self.evict_for(byte_len);
             self.cached_bytes += byte_len;
@@ -830,6 +839,26 @@ impl Projector for CudaProjector {
             );
         }
         result
+    }
+}
+
+impl Projector for CudaProjector {
+    type Weight = Tensor;
+
+    fn linear(&mut self, weight: &Tensor, input: &[f32]) -> Result<Vec<f32>, EngError> {
+        let _timer = CallTimer::start(&self.clock);
+        if let Some(name) = self.f8_name_for(weight) {
+            return self.f8_linear(name, input);
+        }
+        let (shape, bytes) = checked_matrix(weight, input)?;
+        let _host_span = HostSpan::new("f32_projection");
+        self.project_f32(
+            weight,
+            bytes,
+            shape,
+            |ctx, bytes, shape| ctx.linear_pinned_f32(bytes, shape, input),
+            |ctx, buf, shape| ctx.linear_f32(buf, shape, input),
+        )
     }
 
     fn nvfp4_matvec_keyed(
