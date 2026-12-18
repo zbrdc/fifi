@@ -1434,11 +1434,15 @@ fn start_gemma4(
 
 fn start_sensenova(
     config: &EngineConfig,
-    _prefix_reuse: bool,
+    prefix_reuse: bool,
     ready_note: ReadyNote,
 ) -> Result<StartedEngine, EngError> {
-    let (started, cuda) =
-        sensenova::serve::start_engine(&config.model_dir, config.context_limit, ready_note)?;
+    let (started, cuda) = sensenova::serve::start_engine(
+        &config.model_dir,
+        config.context_limit,
+        ready_note,
+        prefix_reuse,
+    )?;
     let (backend, backend_origin) = if cuda {
         ("cuda", crate::capability::effective::Origin::Environment)
     } else {
@@ -1451,8 +1455,8 @@ fn start_sensenova(
         &config.model_dir,
         started.context_limit,
         context_origin_of(config),
-        false,
-        prefix_reuse_origin_of(config, true),
+        cuda && prefix_reuse,
+        prefix_reuse_origin_of(config, !cuda),
         false,
         None,
     );

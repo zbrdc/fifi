@@ -82,6 +82,7 @@ pub(crate) fn start_engine(
     model: &Path,
     requested_context: Option<u32>,
     ready_note: ReadyNote,
+    prefix_reuse: bool,
 ) -> Result<(StartedEngine, bool), EngError> {
     let file = select_gguf(model)?;
     let bundle = bundle_from_lone_gguf_for(&file, crate::family::QWEN_PROTOCOL)?;
@@ -102,6 +103,7 @@ pub(crate) fn start_engine(
                 sampler_vocab,
                 trained,
                 requested_context,
+                prefix_reuse,
             )?
         }
         #[cfg(not(feature = "native-cuda"))]
@@ -113,6 +115,7 @@ pub(crate) fn start_engine(
                 sampler_vocab,
                 trained,
                 requested_context,
+                prefix_reuse,
             );
             return Err(EngError::BadRequest(
                 "engine config: FIFI_SENSENOVA_CUDA=1 needs a build with the native-cuda feature"
