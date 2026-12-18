@@ -6471,6 +6471,8 @@ pub(crate) struct StepPlanSpec {
     /// Optional per-attention-visit authoritative K/V plane pair overrides (heterogeneous
     /// active-session precision derived from [`KvPrecisionPolicy::pair_for_visit`]).
     pub(crate) visit_kv_pairs: Option<Vec<crate::family::kv_format::KvPlanePair>>,
+    /// True when any attention visit carries learned attention sinks (`attn_sinks`).
+    pub(crate) has_sinks: bool,
     /// `(rot_dims, sections, freq_base, factor, original_context)`.
     pub(crate) rope_params: (usize, [usize; 4], f32, f32, usize),
     pub(crate) model_digest: [u8; 32],
@@ -6559,6 +6561,7 @@ impl StepPlanSpec {
             indexer: None,
             sliding_per_slot: None,
             visit_kv_pairs: None,
+            has_sinks: false,
             rope_params,
             model_digest,
             tokenizer_digest: Sha256::digest(b"fifi-default-tokenizer-v1").into(),
@@ -6590,6 +6593,9 @@ impl StepPlanSpec {
         );
         if flint.is_swa.iter().any(|&swa| swa) {
             plan_spec = plan_spec.with_sliding_per_slot(flint.sliding_per_slot(sliding_slack)?)?;
+        }
+        if flint.has_sinks.iter().any(|&s| s) {
+            plan_spec = plan_spec.with_has_sinks(true);
         }
         Ok(plan_spec)
     }
@@ -6642,6 +6648,32 @@ impl StepPlanSpec {
         self.sliding_per_slot
             .as_deref()
             .is_some_and(|windows| windows.iter().any(Option::is_some))
+    }
+
+    /// Declares whether any attention visit carries learned attention sinks (`attn_sinks`).
+    pub(crate) const fn with_has_sinks(mut self, has_sinks: bool) -> Self {
+        self.has_sinks = has_sinks;
+        self
+    }
+
+    /// Number of full linear-attention slots (excluding fixed sliding-window rings).
+    pub(crate) fn global_attend_slots(&self) -> usize {
+        match &self.sliding_per_slot {
+            Some(windows) => windows.iter().filter(|w| w.is_none()).count(),
+            None => self.attend_slots,
+        }
+    }
+
+    /// Fails closed when dormant KV recall is requested for a topology that dormant kernels do
+    /// not yet support (sliding-window rings or learned attention sinks).
+    pub(crate) fn check_dormant_topology_support(&self) -> Result<(), EngError> {
+        if self.has_sliding_windows() || self.has_sinks {
+            return Err(EngError::BadRequest(format!(
+                "{}: FIFI_KV_DORMANT_RECALL=1 does not yet support sliding-window rings or learned attention sinks",
+                self.family
+            )));
+        }
+        Ok(())
     }
 
     /// Declares explicit per-attention-visit K/V plane pairs (including per-visit transforms) for
@@ -6975,17 +7007,24 @@ impl StepPlanSpec {
 pub(crate) fn step_bytes_per_position(spec: &StepPlanSpec) -> Result<u64, EngError> {
     let q8 = spec.q8_kv()?;
     let dormant = DormantExecConfig::from_env()?;
-    if dormant.is_some() && !q8 {
-        return Err(EngError::BadRequest(
-            "FIFI_KV_DORMANT_RECALL=1 requires FIFI_STEP_KV_FORMAT=q8 and supported GQA geometry (G in {4, 8} at head_dim=256 or G in {8, 16} at head_dim=128)"
-                .into(),
-        ));
+    if dormant.is_some() {
+        if !q8 {
+            return Err(EngError::BadRequest(
+                "FIFI_KV_DORMANT_RECALL=1 requires FIFI_STEP_KV_FORMAT=q8 and supported GQA geometry (G in {4, 8} at head_dim=256 or G in {8, 16} at head_dim=128)"
+                    .into(),
+            ));
+        }
+        spec.check_dormant_topology_support()?;
     }
     let sparse_per_pos = dormant.as_ref().map_or(0, |c| {
         if c.mode == DormantMode::Exact {
             0
         } else {
-            StepDormantExecutor::per_position_bytes(spec.attend_slots, spec.heads_kv, c.rank)
+            StepDormantExecutor::per_position_bytes(
+                spec.global_attend_slots(),
+                spec.heads_kv,
+                c.rank,
+            )
         }
     });
     // Marginal per-position growth (excluding fixed sliding rings when `sliding_per_slot` is set,
@@ -7365,11 +7404,12 @@ const PARK_BLOCK_OVERHEAD_BYTES: u64 =
 
 fn bounded_hot_geometry_ok(spec: &StepPlanSpec, q8_kv: bool, block_tokens: usize) -> bool {
     q8_kv
-        && spec.attend_slots > 0
+        && spec.global_attend_slots() > 0
         && (1..=64).contains(&spec.heads_kv)
         && block_tokens > 0
         && block_tokens.is_multiple_of(64)
         && spec.kv_transform.is_none()
+        && !spec.has_sinks
         && !spec.has_sliding_windows()
         && crate::family::step::q8_kv_geometry_ok(spec.heads_q, spec.heads_kv, spec.head_dim)
 }
@@ -7404,7 +7444,7 @@ fn sparse_bounded_geometry_ok(
             n_q_head: spec.heads_q,
             n_kv_head: spec.heads_kv,
             head_dim: spec.head_dim,
-            layers: spec.attend_slots,
+            layers: spec.global_attend_slots(),
             capacity: logical_rows,
         }
         .check(&SparseConfig {
@@ -7452,7 +7492,7 @@ fn dormant_cold_tier_capacities(
     block_payload_per_layer: u64,
     inputs: DormantPhysicalInputs,
 ) -> Result<(u64, u64), EngError> {
-    let layers = spec.attend_slots.max(1) as u64;
+    let layers = spec.global_attend_slots().max(1) as u64;
     let per_layer_park = (cfg.park_budget_bytes / layers).max(1);
     let per_block_park_charge = block_payload_per_layer
         .checked_add(PARK_BLOCK_OVERHEAD_BYTES)
@@ -7498,9 +7538,11 @@ pub(crate) fn plan_dormant_physical_backing(
             "FIFI_KV_DORMANT_RECALL=1 requires q8 KV format".into(),
         ));
     }
+    spec.check_dormant_topology_support()?;
     let bt = cfg.block_tokens.max(1);
     let logical_blocks = logical_rows.div_ceil(bt);
-    let layers = spec.attend_slots as u64;
+    let global_slots = spec.global_attend_slots();
+    let layers = global_slots as u64;
     let hkv = spec.heads_kv;
     let hd = spec.head_dim;
     let block_payload_per_layer = (2 * plane_bytes(bt, hkv, hd, true)) as u64;
@@ -7542,7 +7584,7 @@ pub(crate) fn plan_dormant_physical_backing(
         let working_set = bounded_working_set_bytes(page_cells, spec.heads_q, hkv, hd)?;
         let sparse_bytes = if cfg.mode == DormantMode::Sparse {
             let fixed = StepDormantExecutor::fixed_bytes(hkv, hd, cfg);
-            let per_pos = StepDormantExecutor::per_position_bytes(spec.attend_slots, hkv, cfg.rank);
+            let per_pos = StepDormantExecutor::per_position_bytes(global_slots, hkv, cfg.rank);
             let block_sums = (logical_blocks as u64)
                 .checked_mul(hkv as u64)
                 .and_then(|v| v.checked_mul(4))
@@ -7571,7 +7613,7 @@ pub(crate) fn plan_dormant_physical_backing(
     } else {
         let sparse_bytes = if cfg.mode == DormantMode::Sparse {
             let fixed = StepDormantExecutor::fixed_bytes(hkv, hd, cfg);
-            let per_pos = StepDormantExecutor::per_position_bytes(spec.attend_slots, hkv, cfg.rank);
+            let per_pos = StepDormantExecutor::per_position_bytes(global_slots, hkv, cfg.rank);
             let block_sums = (logical_blocks as u64)
                 .checked_mul(hkv as u64)
                 .and_then(|v| v.checked_mul(4))
@@ -8436,7 +8478,9 @@ pub(crate) fn plan_step_rows_for_free_with_tiers(
             floor
         };
         if let Some(cfg) = dormant {
+            spec.check_dormant_topology_support()?;
             let bt = cfg.block_tokens.max(1);
+            let global_slots = spec.global_attend_slots();
             let hot_pool_blocks = bounded_hot_pool_blocks(cfg, dormant_inputs.prefill_chunk_rows);
             let bounded_eligible = cfg.compact_vram
                 && cfg.peer.is_none()
@@ -8449,7 +8493,7 @@ pub(crate) fn plan_step_rows_for_free_with_tiers(
                 let block_payload_per_layer =
                     (2 * plane_bytes(bt, spec.heads_kv, spec.head_dim, true)) as u64;
                 let block_bytes_all_layers =
-                    (spec.attend_slots.max(1) as u64).saturating_mul(block_payload_per_layer);
+                    (global_slots.max(1) as u64).saturating_mul(block_payload_per_layer);
                 let (eff_ram_cold, nvme_usable) = dormant_cold_tier_capacities(
                     spec,
                     cfg,
@@ -8481,14 +8525,19 @@ pub(crate) fn plan_step_rows_for_free_with_tiers(
                         bounded_page_cells_for(candidate_upper, hot_pool_blocks, bt)? / bt;
                     let cap_by_cold = max_cold_rows(
                         kept_hot,
-                        (spec.attend_slots as u64).saturating_add(2),
+                        (global_slots as u64).saturating_add(2),
                         upper_page_blocks as u64,
                     );
                     let cap_by_sparse_vram = if cfg.mode == DormantMode::Sparse {
-                        let hot_kv = (spec.attend_slots as u64).saturating_mul(2).saturating_mul(
-                            plane_bytes(hot_pool_blocks * bt, spec.heads_kv, spec.head_dim, true)
-                                as u64,
-                        );
+                        let hot_kv =
+                            (global_slots as u64)
+                                .saturating_mul(2)
+                                .saturating_mul(plane_bytes(
+                                    hot_pool_blocks * bt,
+                                    spec.heads_kv,
+                                    spec.head_dim,
+                                    true,
+                                ) as u64);
                         let page_cells = upper_page_blocks.saturating_mul(bt).max(bt);
                         let working = bounded_working_set_bytes(
                             page_cells,
@@ -8501,7 +8550,7 @@ pub(crate) fn plan_step_rows_for_free_with_tiers(
                             .saturating_add(hot_kv)
                             .saturating_add(working);
                         let sparse_per_pos = StepDormantExecutor::per_position_bytes(
-                            spec.attend_slots,
+                            global_slots,
                             spec.heads_kv,
                             cfg.rank,
                         )
@@ -8520,19 +8569,22 @@ pub(crate) fn plan_step_rows_for_free_with_tiers(
                     }
                     capped
                 } else {
-                    let simultaneous_sparse =
-                        if cfg.mode == DormantMode::Sparse
-                            && cfg.compact_vram
-                            && cfg.high_watermark_blocks.saturating_add(2) < trained.div_ceil(bt)
-                        {
-                            let compact_rows = cfg.high_watermark_blocks.saturating_add(2) * bt;
-                            (spec.attend_slots as u64).saturating_mul(2).saturating_mul(
-                                plane_bytes(compact_rows, spec.heads_kv, spec.head_dim, q8_kv)
-                                    as u64,
-                            )
-                        } else {
-                            0
-                        };
+                    let simultaneous_sparse = if cfg.mode == DormantMode::Sparse
+                        && cfg.compact_vram
+                        && cfg.high_watermark_blocks.saturating_add(2) < trained.div_ceil(bt)
+                    {
+                        let compact_rows = cfg.high_watermark_blocks.saturating_add(2) * bt;
+                        (global_slots as u64)
+                            .saturating_mul(2)
+                            .saturating_mul(plane_bytes(
+                                compact_rows,
+                                spec.heads_kv,
+                                spec.head_dim,
+                                q8_kv,
+                            ) as u64)
+                    } else {
+                        0
+                    };
                     let fixed = base_fixed
                         .checked_add(dormant_fixed)
                         .and_then(|v| v.checked_add(simultaneous_sparse))
@@ -8557,7 +8609,7 @@ pub(crate) fn plan_step_rows_for_free_with_tiers(
                     let capped = if gpu_rows.div_ceil(bt) > cfg.high_watermark_blocks {
                         let cap_by_cold = max_cold_rows(
                             cfg.low_watermark_blocks,
-                            spec.attend_slots as u64,
+                            global_slots as u64,
                             MAX_COLD_PROMOTIONS_PER_STEP.max(1) as u64,
                         )
                         .max(cfg.high_watermark_blocks.saturating_mul(bt));
@@ -8723,6 +8775,9 @@ pub(crate) fn plan_step_rows<P>(
     let per_position = step_bytes_per_position(spec)?;
     let q8 = spec.q8_kv()?;
     let dormant = DormantExecConfig::from_env()?;
+    if dormant.is_some() {
+        spec.check_dormant_topology_support()?;
+    }
     let recurrent_policy =
         crate::family::pooled_sessions::DynamicRecurrentReserveConfig::from_env()?;
     let integrated = crate::kernels::cuda::device_is_integrated()?;
@@ -8885,6 +8940,9 @@ pub(crate) fn open_step_state_and_dormant_with_plan(
         feed_forward,
         row_splits,
     ] = state_dims;
+    if dormant_cfg.is_some() {
+        spec.check_dormant_topology_support()?;
+    }
     if spec.delta_slots > 0 {
         attend::check_loop_geometry(
             spec.heads_q,
@@ -12235,5 +12293,111 @@ mod tests {
             got_mass[2],
             got_mass[1]
         );
+    }
+
+    #[test]
+    fn flint_swa_and_sinks_dormant_refusal_and_global_slot_accounting() {
+        use crate::family::step::layout::SlidingWindow;
+
+        // 49-layer Flint topology: 14 global visits + 35 SWA (513, slack=16).
+        let mut sliding = Vec::with_capacity(49);
+        for i in 0..49 {
+            if i % 7 == 6 || i % 7 == 3 {
+                sliding.push(None);
+            } else {
+                sliding.push(Some(SlidingWindow::new(513, 16, 529).expect("sw")));
+            }
+        }
+        let flint_spec = StepPlanSpec::from_parts(
+            "flint",
+            [0, 0, 0, 49],
+            [32, 4, 128],
+            false,
+            (128, [0; 4], 10_000.0, 1.0, 262_144),
+        )
+        .with_sliding_per_slot(sliding)
+        .expect("sliding_per_slot")
+        .with_has_sinks(true);
+
+        assert_eq!(flint_spec.attend_slots, 49);
+        assert_eq!(flint_spec.global_attend_slots(), 14);
+        assert!(flint_spec.has_sliding_windows());
+        assert!(flint_spec.has_sinks);
+        assert!(matches!(
+            flint_spec.check_dormant_topology_support(),
+            Err(EngError::BadRequest(_))
+        ));
+
+        let mut cfg = test_dormant_config(None);
+        cfg.compact_vram = true;
+        cfg.park_budget_bytes = 512u64 << 20;
+        let inputs = DormantPhysicalInputs {
+            host_avail_bytes: Some(16u64 << 30),
+            nvme_fs_free_bytes: Some(64u64 << 30),
+            prefill_chunk_rows: 1024,
+        };
+
+        // Topologies with SWA rings or learned sinks fail closed with BadRequest in dormant
+        // planners rather than mispricing 49 slots into a post-load MemoryPlan failure.
+        assert!(matches!(
+            plan_dormant_physical_backing(&flint_spec, &cfg, true, 16_384, 1, inputs),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            plan_step_rows_for_free_with_dormant(
+                &flint_spec,
+                true,
+                15_232,
+                0,
+                4u64 << 30,
+                512u64 << 20,
+                262_144,
+                Some(16_384),
+                512,
+                1,
+                false,
+                false,
+                crate::family::pooled_sessions::DynamicRecurrentReserveConfig::default(),
+                false,
+                Some(&cfg),
+                inputs,
+            ),
+            Err(EngError::BadRequest(_))
+        ));
+
+        // Linear-only global slots without sinks admit cleanly at exact 14-layer KV bytes:
+        // 14 * 2 * 4 * 16384 * (128 + 8) = 249,561,088 B = 238 MiB (`math-ledger` verified).
+        let uniform_global = StepPlanSpec::from_parts(
+            "flint_global",
+            [0, 0, 0, 14],
+            [32, 4, 128],
+            false,
+            (128, [0; 4], 10_000.0, 1.0, 262_144),
+        );
+        assert_eq!(uniform_global.global_attend_slots(), 14);
+        assert!(!uniform_global.has_sliding_windows());
+        assert!(!uniform_global.has_sinks);
+        uniform_global
+            .check_dormant_topology_support()
+            .expect("linear global without sinks supported");
+        let global_dp =
+            plan_dormant_physical_backing(&uniform_global, &cfg, true, 16_384, 1, inputs)
+                .expect("14 global slots dense/bounded plan");
+        assert_eq!(global_dp.logical_kv_bytes, 238u64 << 20);
+        // Explicitly all-None sliding_per_slot preserves all 14 global slots without triggering SWA.
+        let explicit_none = uniform_global
+            .clone()
+            .with_sliding_per_slot(vec![None; 14])
+            .expect("all None sliding");
+        assert_eq!(explicit_none.global_attend_slots(), 14);
+        assert!(!explicit_none.has_sliding_windows());
+
+        // Sinks-only (even without sliding windows) also refuses cleanly up front.
+        let sinks_only = uniform_global.with_has_sinks(true);
+        assert!(matches!(
+            sinks_only.check_dormant_topology_support(),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(!bounded_hot_geometry_ok(&sinks_only, true, 128));
     }
 }

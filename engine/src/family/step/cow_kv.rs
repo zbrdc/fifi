@@ -3386,6 +3386,9 @@ mod cuda {
         let delta_per_session = (spec.delta_slots as u64)
             .saturating_mul((spec.ring_floats + spec.record_floats) as u64)
             .saturating_mul(4);
+        if dormant_cfg.is_some() {
+            spec.check_dormant_topology_support()?;
+        }
         let dormant_hot_blocks = dormant_plan.and_then(|plan| match plan.backing {
             DormantGpuBackingMode::BoundedHotPool {
                 hot_pool_blocks, ..
