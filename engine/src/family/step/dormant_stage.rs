@@ -4825,7 +4825,36 @@ impl DormantRecallStage {
     /// `planes` (a wave-staging device buffer of capacity `device_capacity`) using `self.pinned`
     /// and `self.copy_stream`, coalescing contiguous `dst_phys_block` runs into slab-major bulk
     /// H2D transfers without evicting entries from RAM/NVMe or mutating residency state.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::type_complexity)]
+    fn group_contiguous_runs<T>(
+        bt: usize,
+        items: impl IntoIterator<Item = (usize, usize, T)>,
+        byte_len: impl Fn(&T) -> usize,
+    ) -> Vec<(usize, usize, usize, Vec<(usize, T)>)> {
+        // `(start_phys, total_tokens, total_bytes, entries)`
+        let mut runs: Vec<(usize, usize, usize, Vec<(usize, T)>)> = Vec::new();
+        for (dst_phys_block, valid_tokens, payload) in items {
+            let entry_bytes = byte_len(&payload);
+            let can_extend = runs.last().is_some_and(|(sp, toks, _, _)| {
+                toks.is_multiple_of(bt) && sp + (toks / bt) == dst_phys_block
+            });
+            if can_extend {
+                let (_, toks, bytes, entries) = runs.last_mut().expect("checked non-empty");
+                *toks += valid_tokens;
+                *bytes += entry_bytes;
+                entries.push((valid_tokens, payload));
+            } else {
+                runs.push((
+                    dst_phys_block,
+                    valid_tokens,
+                    entry_bytes,
+                    vec![(valid_tokens, payload)],
+                ));
+            }
+        }
+        runs
+    }
+
     pub(crate) fn stage_parked_blocks_readonly(
         &mut self,
         ctx: &CudaContext,
@@ -4844,13 +4873,7 @@ impl DormantRecallStage {
         let bt = self.layout.block_tokens();
         let reqs: Vec<(usize, ChunkId)> = blocks.iter().map(|&(b, cid, _)| (b, cid)).collect();
         let resolved = self.read_parked_payloads_readonly_batch(&reqs)?;
-        struct SlabRun {
-            start_phys: usize,
-            total_tokens: usize,
-            total_bytes: usize,
-            entries: Vec<(usize, crate::family::session_park::VerifiedBlockBytes)>,
-        }
-        let mut runs: Vec<SlabRun> = Vec::new();
+        let mut validated = Vec::with_capacity(blocks.len());
         let mut total_blocks = 0usize;
         let mut total_bytes = 0usize;
         for (&(block_idx, _, dst_phys_block), (valid_tokens, payload)) in
@@ -4863,53 +4886,37 @@ impl DormantRecallStage {
                     payload.len()
                 )));
             }
-            let can_extend = runs.last().is_some_and(|r| {
-                r.total_tokens.is_multiple_of(bt)
-                    && r.start_phys + (r.total_tokens / bt) == dst_phys_block
-            });
-            if can_extend {
-                let r = runs.last_mut().expect("checked non-empty");
-                r.total_tokens += valid_tokens;
-                r.total_bytes += expected_len;
-                r.entries.push((valid_tokens, payload));
-            } else {
-                runs.push(SlabRun {
-                    start_phys: dst_phys_block,
-                    total_tokens: valid_tokens,
-                    total_bytes: expected_len,
-                    entries: vec![(valid_tokens, payload)],
-                });
-            }
+            validated.push((dst_phys_block, valid_tokens, payload));
             total_blocks += 1;
             total_bytes += expected_len;
         }
+        let mut runs = Self::group_contiguous_runs(bt, validated, |p| p.len());
         if self.pinned.len() < total_bytes {
             self.pinned = ctx.pinned_buf(total_bytes)?;
         }
         self.pinned.fill(total_bytes, |dst| {
             let mut off = 0usize;
-            for run in &runs {
-                let slices: Vec<(usize, &[u8])> = run
-                    .entries
+            for (_, _, run_bytes, entries) in &runs {
+                let slices: Vec<(usize, &[u8])> = entries
                     .iter()
                     .map(|(vt, bytes)| (*vt, bytes.as_slice()))
                     .collect();
                 let written = Self::pack_slab_major_run_slices(
                     &dev_layout,
                     &slices,
-                    &mut dst[off..off + run.total_bytes],
+                    &mut dst[off..off + *run_bytes],
                 )?;
                 off += written;
             }
             Ok(())
         })?;
-        for run in &mut runs {
-            run.entries.clear();
+        for (_, _, _, entries) in &mut runs {
+            entries.clear();
         }
         compute_stream.record(&self.sync_event)?;
         self.copy_stream.wait(&self.sync_event)?;
         let mut pinned_off = 0usize;
-        for run in &runs {
+        for &(start_phys, total_tokens, _, _) in &runs {
             let copied = Self::copy_slab_major_run_from_pinned(
                 ctx,
                 &self.copy_stream,
@@ -4917,8 +4924,8 @@ impl DormantRecallStage {
                 pinned_off,
                 &dev_layout,
                 planes,
-                run.start_phys,
-                run.total_tokens,
+                start_phys,
+                total_tokens,
             )?;
             pinned_off += copied;
         }
@@ -5037,8 +5044,8 @@ impl DormantRecallStage {
 
     /// Packs a prepared cold wave (combining O(1) RAM hits and optional zero-copy NVMe coalesced
     /// run slices) into `ping_pong[slot_idx]`, recycles the NVMe run buffers immediately, and
-    /// enqueues bulk slab-major H2D copies onto `copy_stream` with zero CPU sync on
-    /// `compute_stream`.
+    /// enqueues bulk slab-major H2D copies onto `copy_stream` at contiguous physical block 0 with
+    /// zero CPU sync on `compute_stream`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn stage_prepared_cold_wave_async(
         &self,
@@ -5052,6 +5059,76 @@ impl DormantRecallStage {
         plan: &ColdWaveReadPlan,
         #[cfg(unix)] nvme_summary: Option<crate::family::session_park::CoalescedSlabReadSummary>,
     ) -> Result<(usize, usize, usize), EngError> {
+        self.stage_prepared_cold_wave_async_inner(
+            ctx,
+            copy_stream,
+            ping_pong,
+            slot_idx,
+            prev_compute_done,
+            planes,
+            device_capacity,
+            plan,
+            None,
+            #[cfg(unix)]
+            nvme_summary,
+        )
+    }
+
+    /// Async scatter-gather variant of [`Self::stage_prepared_cold_wave_async`] placing `plan`'s
+    /// blocks at explicit destination block offsets `dst_phys_blocks` (coalesced into contiguous
+    /// slab-major runs) with zero CPU sync on `compute_stream`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage_prepared_cold_wave_at_async(
+        &self,
+        ctx: &CudaContext,
+        copy_stream: &DeviceStream,
+        ping_pong: &mut PinnedPingPong,
+        slot_idx: usize,
+        prev_compute_done: Option<&DeviceEvent>,
+        planes: &[(&DeviceBuffer, usize)],
+        device_capacity: usize,
+        plan: &ColdWaveReadPlan,
+        dst_phys_blocks: &[usize],
+        #[cfg(unix)] nvme_summary: Option<crate::family::session_park::CoalescedSlabReadSummary>,
+    ) -> Result<(usize, usize, usize), EngError> {
+        self.stage_prepared_cold_wave_async_inner(
+            ctx,
+            copy_stream,
+            ping_pong,
+            slot_idx,
+            prev_compute_done,
+            planes,
+            device_capacity,
+            plan,
+            Some(dst_phys_blocks),
+            #[cfg(unix)]
+            nvme_summary,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_prepared_cold_wave_async_inner(
+        &self,
+        ctx: &CudaContext,
+        copy_stream: &DeviceStream,
+        ping_pong: &mut PinnedPingPong,
+        slot_idx: usize,
+        prev_compute_done: Option<&DeviceEvent>,
+        planes: &[(&DeviceBuffer, usize)],
+        device_capacity: usize,
+        plan: &ColdWaveReadPlan,
+        dst_phys_blocks: Option<&[usize]>,
+        #[cfg(unix)] nvme_summary: Option<crate::family::session_park::CoalescedSlabReadSummary>,
+    ) -> Result<(usize, usize, usize), EngError> {
+        if let Some(dsts) = dst_phys_blocks
+            && dsts.len() != plan.blocks.len()
+        {
+            return Err(bad_request(format!(
+                "dormant_stage: dst_phys_blocks len {} != cold wave blocks {}",
+                dsts.len(),
+                plan.blocks.len()
+            )));
+        }
         if plan.blocks.is_empty() {
             return Ok((0, 0, 0));
         }
@@ -5073,7 +5150,7 @@ impl DormantRecallStage {
             }
         }
 
-        let mut slice_entries: Vec<(usize, &[u8])> = Vec::with_capacity(plan.blocks.len());
+        let mut slice_entries: Vec<(usize, usize, &[u8])> = Vec::with_capacity(plan.blocks.len());
         let mut total_tokens = 0usize;
         let mut total_bytes = 0usize;
         for (i, &(block_idx, _)) in plan.blocks.iter().enumerate() {
@@ -5116,17 +5193,31 @@ impl DormantRecallStage {
             }
             total_tokens += valid_tokens;
             total_bytes += expected_len;
-            slice_entries.push((valid_tokens, slice));
+            let dst_phys = dst_phys_blocks.map_or(i, |d| d[i]);
+            slice_entries.push((dst_phys, valid_tokens, slice));
         }
 
+        let runs = Self::group_contiguous_runs(bt, slice_entries, |s| s.len());
         ping_pong.wait_if_pending(slot_idx)?;
         let (pinned, copy_done_ev) = ping_pong.slot_pair_mut(slot_idx);
         let pack_res = pinned.fill(total_bytes, |dst| {
-            let _ = Self::pack_slab_major_run_slices(&dev_layout, &slice_entries, dst)?;
+            let mut off = 0usize;
+            for (_, _, run_bytes, entries) in &runs {
+                let written = Self::pack_slab_major_run_slices(
+                    &dev_layout,
+                    entries,
+                    &mut dst[off..off + *run_bytes],
+                )?;
+                off += written;
+            }
             Ok(())
         });
+        let run_spans: Vec<(usize, usize)> = runs
+            .iter()
+            .map(|&(start_phys, run_tokens, _, _)| (start_phys, run_tokens))
+            .collect();
         // Recycle aligned NVMe run buffers immediately after packing into pinned memory.
-        drop(slice_entries);
+        drop(runs);
         #[cfg(unix)]
         {
             drop(nvme_slices);
@@ -5139,20 +5230,26 @@ impl DormantRecallStage {
         if let Some(ev) = prev_compute_done {
             copy_stream.wait(ev)?;
         }
-        if let Err(err) = Self::copy_slab_major_run_from_pinned(
-            ctx,
-            copy_stream,
-            pinned,
-            0,
-            &dev_layout,
-            planes,
-            0,
-            total_tokens,
-        ) {
-            if pinned.pending_stream().is_some() {
-                let _ = copy_stream.record(copy_done_ev);
+        let mut pinned_off = 0usize;
+        for (start_phys, run_tokens) in run_spans {
+            match Self::copy_slab_major_run_from_pinned(
+                ctx,
+                copy_stream,
+                pinned,
+                pinned_off,
+                &dev_layout,
+                planes,
+                start_phys,
+                run_tokens,
+            ) {
+                Ok(copied) => pinned_off += copied,
+                Err(err) => {
+                    if pinned.pending_stream().is_some() {
+                        let _ = copy_stream.record(copy_done_ev);
+                    }
+                    return Err(err);
+                }
             }
-            return Err(err);
         }
         copy_stream.record(copy_done_ev)?;
         Ok((plan.blocks.len(), total_bytes, total_tokens))
@@ -9627,6 +9724,185 @@ mod cuda_tests {
             .expect("cached");
             assert_eq!(cached, direct);
             assert_eq!(cached.byte_len(), expected_len);
+        }
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn stage_prepared_cold_wave_at_async_scatter_gathers_non_contiguous_blocks_losslessly() {
+        if !device_present(
+            "dormant_stage::stage_prepared_cold_wave_at_async_scatter_gathers_non_contiguous_blocks_losslessly",
+        ) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda context");
+        let compute_stream = ctx.stream().expect("compute stream");
+        let copy_stream = ctx.stream().expect("copy stream");
+
+        let dev_cap = 512usize; // 8 physical blocks * 64 tokens
+        let layout = BlockPlaneLayout::symmetric(
+            KvFormat::Int8 {
+                group: 32,
+                scale_bytes: 2,
+            },
+            KvRowShape {
+                heads_kv: 2,
+                head_dim: 128,
+            },
+            dev_cap,
+            64,
+        )
+        .unwrap();
+        let code_bytes = layout.planes()[0].total_bytes;
+        let scale_bytes = layout.planes()[1].total_bytes;
+        let k_buf = ctx.allocate(code_bytes + scale_bytes).unwrap();
+        let v_buf = ctx.allocate(code_bytes + scale_bytes).unwrap();
+        k_buf
+            .zero_at(&compute_stream, 0, code_bytes + scale_bytes)
+            .unwrap();
+        v_buf
+            .zero_at(&compute_stream, 0, code_bytes + scale_bytes)
+            .unwrap();
+        let planes = [
+            (&k_buf, 0usize),
+            (&k_buf, code_bytes),
+            (&v_buf, 0usize),
+            (&v_buf, code_bytes),
+        ];
+
+        let mut expected = Vec::new();
+        for &(block_idx, valid_tokens, seed) in &[
+            (0usize, 64usize, 0x11u8),
+            (2, 64, 0x33),
+            (4, 64, 0x55),
+            (5, 37, 0x77),
+        ] {
+            let slices = layout.slice_ranges(block_idx, valid_tokens).unwrap();
+            let mut per_plane = Vec::with_capacity(slices.len());
+            for (p_i, s) in slices.iter().enumerate() {
+                let data: Vec<u8> = (0..s.byte_len)
+                    .map(|i| seed.wrapping_add((p_i as u8) * 13).wrapping_add(i as u8))
+                    .collect();
+                let (buf, base) = planes[s.plane_idx];
+                buf.write_at(&compute_stream, base + s.byte_offset, &data)
+                    .unwrap();
+                per_plane.push(data);
+            }
+            expected.push((valid_tokens, per_plane));
+        }
+
+        let block_bytes = layout.block_payload_bytes(64).unwrap();
+        let tracker = DormantBlockTracker::new(DormantBlockConfig {
+            block_tokens: 64,
+            sink_blocks: 0,
+            recent_blocks: 0,
+            low_watermark_blocks: 2,
+            high_watermark_blocks: 4,
+            ema_decay: 0.75,
+            dormant_mass_stall_threshold: 0.10,
+        })
+        .unwrap();
+        let mut stage =
+            DormantRecallStage::new(&ctx, tracker, layout.clone(), (block_bytes * 8) as u64, 17)
+                .unwrap();
+        for &(block_idx, valid_tokens, _) in
+            &[(0usize, 64usize, 0u8), (2, 64, 0), (4, 64, 0), (5, 37, 0)]
+        {
+            stage
+                .demote_block_at(
+                    &ctx,
+                    &compute_stream,
+                    &planes,
+                    dev_cap,
+                    block_idx,
+                    block_idx,
+                    valid_tokens,
+                    chunk_id_of(block_idx),
+                    false,
+                )
+                .unwrap();
+        }
+        k_buf
+            .zero_at(&compute_stream, 0, code_bytes + scale_bytes)
+            .unwrap();
+        v_buf
+            .zero_at(&compute_stream, 0, code_bytes + scale_bytes)
+            .unwrap();
+        compute_stream.synchronize().unwrap();
+
+        let wave_blocks = [
+            (0usize, chunk_id_of(0)),
+            (2, chunk_id_of(2)),
+            (4, chunk_id_of(4)),
+            (5, chunk_id_of(5)),
+        ];
+        let plan = stage.prepare_cold_wave_read(&wave_blocks).unwrap();
+        let mut ping_pong = PinnedPingPong::new(&ctx, 6 * 64 * layout.token_bytes()).unwrap();
+
+        assert!(matches!(
+            stage.stage_prepared_cold_wave_at_async(
+                &ctx,
+                &copy_stream,
+                &mut ping_pong,
+                0,
+                None,
+                &planes,
+                dev_cap,
+                &plan,
+                &[0, 1],
+                #[cfg(unix)]
+                None,
+            ),
+            Err(EngError::BadRequest(_))
+        ));
+
+        // Scatter [0, 2, 4, 5] into non-contiguous [6, 1] + contiguous run [3, 4] (4 ending partial).
+        let dst_phys = [6usize, 1, 3, 4];
+        let (staged, bytes, tokens) = stage
+            .stage_prepared_cold_wave_at_async(
+                &ctx,
+                &copy_stream,
+                &mut ping_pong,
+                0,
+                None,
+                &planes,
+                dev_cap,
+                &plan,
+                &dst_phys,
+                #[cfg(unix)]
+                None,
+            )
+            .unwrap();
+        assert_eq!(staged, 4);
+        assert_eq!(tokens, 3 * 64 + 37);
+        assert_eq!(
+            bytes,
+            3 * block_bytes + layout.block_payload_bytes(37).unwrap()
+        );
+        ping_pong.wait_if_pending(0).unwrap();
+
+        for (&phys_blk, (valid_tokens, want_slices)) in dst_phys.iter().zip(expected.iter()) {
+            let slices = layout.slice_ranges(phys_blk, *valid_tokens).unwrap();
+            for (s, want) in slices.iter().zip(want_slices.iter()) {
+                let (buf, base) = planes[s.plane_idx];
+                let mut got = vec![0u8; s.byte_len];
+                buf.read_at(&compute_stream, base + s.byte_offset, &mut got)
+                    .unwrap();
+                assert_eq!(&got, want, "phys={phys_blk} plane={}", s.plane_idx);
+            }
+        }
+        for &untouched in &[0usize, 2, 5, 7] {
+            for s in layout.slice_ranges(untouched, 64).unwrap() {
+                let (buf, base) = planes[s.plane_idx];
+                let mut got = vec![0u8; s.byte_len];
+                buf.read_at(&compute_stream, base + s.byte_offset, &mut got)
+                    .unwrap();
+                assert!(
+                    got.iter().all(|&b| b == 0),
+                    "untouched phys block {untouched} plane {} was modified",
+                    s.plane_idx
+                );
+            }
         }
     }
 }

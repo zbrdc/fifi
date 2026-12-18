@@ -4561,6 +4561,357 @@ mod tests {
 
     #[cfg(feature = "native-cuda")]
     #[test]
+    fn cuda_step_cow_dormant_tiered_prefill_waves_match_hot_and_oracle() {
+        use crate::family::kv_format::KvRowShape;
+        use crate::family::project::cuda::CudaWeights;
+        use crate::family::step::attend::{self, Q8Attend};
+        use crate::family::step::chunk_identity::{
+            CausalChunkNamespace, CausalNamespaceSpec, RopeAndLayoutSpec,
+        };
+        use crate::family::step::dormant_exec::{
+            DormantExecConfig, DormantMode, StepDormantExecutor,
+        };
+        use crate::family::step::layout::{KV_INT8_G32, StepStateLayout};
+        use crate::family::step::rows::StepIo;
+        use crate::family::step::scratch::{OnDevice, Zeroed};
+        use crate::family::step::snapshot::StateSnapshot;
+        use crate::family::step::state::State;
+        use crate::kernels::cuda::prefill::attn_prefill::CPF_ATTN_PART_CAP;
+        use crate::kernels::cuda::resident::step_params::STEP_PARAMS_BYTES;
+        use crate::kernels::cuda::{CudaContext, device_present};
+
+        if !device_present("cuda_step_cow_dormant_tiered_prefill_waves_match_hot_and_oracle") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("cuda stream");
+
+        let (hq, hkv, hd) = (16usize, 2usize, 256usize);
+        let ld = (2 * hq + 2 * hkv) * hd;
+        let p0 = 896usize; // 7 full 128-token blocks -> exceeds high_watermark_blocks=6 on cold pool
+        let n = 64usize;
+        let total = p0 + n;
+        let cache_rows = 1536usize;
+
+        let geom = CowKvGeometry {
+            attend_slots: 1,
+            heads_q: hq,
+            heads_kv: hkv,
+            head_dim: hd,
+            q8_kv: true,
+            kv_transform: KvTransformMeta::NONE,
+        };
+        let pool_hot = StepCowPool::open_for_test(&ctx, geom, 12, 12).expect("hot cow pool");
+        let pool_cold = StepCowPool::open_for_test(&ctx, geom, 8, 12).expect("cold cow pool");
+        let layout = StepStateLayout::builder(cache_rows)
+            .recurrent(1, 32, 64)
+            .attention_uniform(
+                1,
+                KV_INT8_G32,
+                KvRowShape {
+                    heads_kv: hkv as u64,
+                    head_dim: hd as u64,
+                },
+                None,
+            )
+            .finalize()
+            .expect("layout");
+        let rope_and_layout = RopeAndLayoutSpec {
+            k_format: KV_INT8_G32,
+            v_format: KV_INT8_G32,
+            heads_kv: hkv,
+            head_dim: hd,
+            block_tokens: 128,
+            attend_slots: 1,
+            delta_slots: 1,
+            rot_dims: 64,
+            rope_sections: [11, 11, 10, 0],
+            freq_base: 1_000_000.0,
+            rope_factor: 1.0,
+            original_context: cache_rows,
+        };
+        let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+            model_digest: [0x61; 32],
+            tokenizer_digest: [0x62; 32],
+            adapter_digest: [0x63; 32],
+            rope_and_layout_digest: rope_and_layout.digest(),
+            tenant_scope: [0x64; 32],
+        });
+        let nvme_tmp = tempfile::tempdir().expect("nvme tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(nvme_tmp.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700 nvme tempdir");
+        }
+        let cfg = DormantExecConfig {
+            mode: DormantMode::Exact,
+            block_tokens: 128,
+            sink_blocks: 1,
+            recent_blocks: 1,
+            low_watermark_blocks: 4,
+            high_watermark_blocks: 6,
+            top_k: 512,
+            adaptive_every: 8,
+            min_top_k: 128,
+            max_top_k: 1024,
+            target_mass: 0.97,
+            rank: 16,
+            sink: 128,
+            recent: 128,
+            ema_decay: 0.75,
+            stall_threshold: 0.10,
+            zero_evicted: true,
+            compact_vram: false,
+            host_attn: false,
+            park_budget_bytes: 256 * 1024,
+            nvme_dir: Some(nvme_tmp.path().to_path_buf()),
+            nvme_max_bytes: Some(64 * 1024 * 1024),
+            peer: None,
+        };
+        let dormant =
+            StepDormantExecutor::new_cow_backed(&ctx, 1, hq, hkv, hd, cache_rows, 1, 2, cfg, ns)
+                .expect("cow-backed dormant executor");
+
+        let params_hot = ctx.upload(&[0u8; STEP_PARAMS_BYTES]).expect("params hot");
+        let params_cold = ctx.upload(&[0u8; STEP_PARAMS_BYTES]).expect("params cold");
+        let state_hot =
+            State::from_layout_external_kv(&Zeroed(OnDevice(&ctx)), &layout).expect("state hot");
+        let state_cold =
+            State::from_layout_external_kv(&Zeroed(OnDevice(&ctx)), &layout).expect("state cold");
+        let mut cow_hot = pool_hot
+            .new_part(&ctx, &stream, &params_hot)
+            .expect("cow_hot");
+        let mut cow_cold = pool_cold
+            .new_part(&ctx, &stream, &params_cold)
+            .expect("cow_cold");
+
+        let empty_weights = CudaWeights::from_weights(Vec::new()).expect("empty weights");
+        let dummy = ctx.allocate(4096).expect("dummy");
+        let io = StepIo {
+            family: "cow_tiered_prefill_test",
+            ctx: &ctx,
+            stream: &stream,
+            weights: &empty_weights,
+            derived: None,
+            product_q8: &dummy,
+            fixup: &dummy,
+            exact: false,
+        };
+        let dims = attend::Dims {
+            heads: hq,
+            kv_heads: hkv,
+            head_dim: hd,
+            scale: (hd as f32).sqrt().recip(),
+            eps: 1e-6,
+            rot_dims: 64,
+            freq_base: 1_000_000.0,
+            row_splits: 1,
+        };
+        let det_f32 = |seed: u64, len: usize, scale: f32| -> Vec<f32> {
+            let mut s = seed;
+            (0..len)
+                .map(|_| {
+                    s = s
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let u = ((s >> 33) as f32) / (u32::MAX as f32);
+                    (u * 2.0 - 1.0) * scale
+                })
+                .collect()
+        };
+        let to_bytes =
+            |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let read_f32 = |buf: &crate::kernels::cuda::DeviceBuffer, len: usize| -> Vec<f32> {
+            let mut raw = vec![0u8; len * 4];
+            buf.read_at(&stream, 0, &mut raw).expect("read f32");
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect()
+        };
+
+        let proj_prefix = ctx
+            .upload(&to_bytes(&det_f32(301, p0 * ld, 0.75)))
+            .expect("proj_p");
+        let proj_chunk = ctx
+            .upload(&to_bytes(&det_f32(402, n * ld, 0.75)))
+            .expect("proj_c");
+        let q_norm = ctx.upload(&to_bytes(&vec![1.0f32; hd])).expect("q norm");
+        let k_norm = ctx.upload(&to_bytes(&vec![1.0f32; hd])).expect("k norm");
+        let query_pref = ctx.allocate(p0 * hq * hd * 4).expect("q pref");
+        let query_chunk = ctx.allocate(n * hq * hd * 4).expect("q chunk");
+        let k_rows = ctx.allocate(p0 * hkv * hd * 4).expect("k_rows");
+        let v_rows = ctx.allocate(p0 * hkv * hd * 4).expect("v_rows");
+        let part_full = ctx.allocate(CPF_ATTN_PART_CAP).expect("part_full");
+        let out_pref = ctx.allocate(p0 * hq * hd * 4).expect("out_pref");
+        let out_hot = ctx.allocate(n * hq * hd * 4).expect("out_hot");
+        let out_cold = ctx.allocate(n * hq * hd * 4).expect("out_cold");
+        let norms = Some((
+            q_norm.range(0, hd * 4).unwrap(),
+            k_norm.range(0, hd * 4).unwrap(),
+        ));
+
+        cow_hot
+            .ensure_writable(&ctx, &stream, 0, total, pool_hot.active_namespace())
+            .expect("grow hot");
+        let view_hot = StepCowAttend {
+            pool: cow_hot.pool(),
+            handle: cow_hot.handle(),
+            row_buf: cow_hot.row_buf(),
+            params: &params_hot,
+            p0: 0,
+        };
+        let q8_hot = Q8Attend {
+            k_rows: &k_rows,
+            v_rows: &v_rows,
+            k_format: KvFormat::INT8_G32,
+            v_format: KvFormat::INT8_G32,
+            k_hi_offset: 0,
+            scales_offset: 0,
+            k_sink_offset: 0,
+            v_hi_offset: 0,
+            v_scales_offset: 0,
+            v_sink_offset: 0,
+            kv_transform: KvTransformMeta::NONE,
+            dormant: None,
+            cow: Some(view_hot),
+        };
+        view_hot
+            .rotary_chunk(
+                &io,
+                dims,
+                0,
+                cache_rows,
+                q8_hot,
+                ld,
+                p0,
+                0,
+                proj_prefix.range(0, p0 * ld * 4).unwrap(),
+                norms,
+                None,
+                query_pref.range(0, p0 * hq * hd * 4).unwrap(),
+                &part_full,
+                out_pref.range(0, p0 * hq * hd * 4).unwrap(),
+                82,
+            )
+            .expect("hot prefix");
+        let snap = cow_hot
+            .export_snapshot(&stream, &state_hot, None, p0)
+            .expect("export prefix snapshot");
+        view_hot
+            .rotary_chunk(
+                &io,
+                dims,
+                0,
+                cache_rows,
+                q8_hot,
+                ld,
+                n,
+                p0,
+                proj_chunk.range(0, n * ld * 4).unwrap(),
+                norms,
+                None,
+                query_chunk.range(0, n * hq * hd * 4).unwrap(),
+                &part_full,
+                out_hot.range(0, n * hq * hd * 4).unwrap(),
+                82,
+            )
+            .expect("hot tail");
+
+        // Import p0=896 tokens into cow_cold (only 7 physical GPU blocks total), sync chain, and grow to
+        // total=960 -> forces eviction of middle blocks into RAM+NVMe so `has_cold_blocks() == true`.
+        let tokens: Vec<u32> = (0..=p0 as u32).map(|t| 8100 + t).collect();
+        let snap_rt = StateSnapshot::from_parts(snap.shape().clone(), p0, snap.buffer().to_vec())
+            .expect("snap");
+        assert_eq!(
+            cow_cold
+                .import_snapshot(
+                    &stream,
+                    &state_cold,
+                    &snap_rt,
+                    Some(&tokens),
+                    pool_cold.active_namespace()
+                )
+                .expect("import cold"),
+            0
+        );
+        dormant
+            .note_cow_restored_tokens(&tokens, p0)
+            .expect("sync chain");
+        cow_cold
+            .ensure_writable_with_dormant(
+                &ctx,
+                &stream,
+                p0,
+                total,
+                pool_cold.active_namespace(),
+                Some(&dormant),
+            )
+            .expect("grow cold + evict");
+        assert!(
+            cow_cold.handle().has_cold_blocks(),
+            "expected middle blocks evicted to RAM/NVMe before tiered wave attention"
+        );
+
+        let view_cold = StepCowAttend {
+            pool: cow_cold.pool(),
+            handle: cow_cold.handle(),
+            row_buf: cow_cold.row_buf(),
+            params: &params_cold,
+            p0: 0,
+        };
+        let q8_cold = Q8Attend {
+            k_rows: &k_rows,
+            v_rows: &v_rows,
+            k_format: KvFormat::INT8_G32,
+            v_format: KvFormat::INT8_G32,
+            k_hi_offset: 0,
+            scales_offset: 0,
+            k_sink_offset: 0,
+            v_hi_offset: 0,
+            v_scales_offset: 0,
+            v_sink_offset: 0,
+            kv_transform: KvTransformMeta::NONE,
+            dormant: Some((&dormant, 0)),
+            cow: Some(view_cold),
+        };
+        view_cold
+            .rotary_chunk(
+                &io,
+                dims,
+                0,
+                cache_rows,
+                q8_cold,
+                ld,
+                n,
+                p0,
+                proj_chunk.range(0, n * ld * 4).unwrap(),
+                norms,
+                None,
+                query_chunk.range(0, n * hq * hd * 4).unwrap(),
+                &part_full,
+                out_cold.range(0, n * hq * hd * 4).unwrap(),
+                82,
+            )
+            .expect("cow tiered tail");
+        stream.synchronize().expect("sync");
+
+        let want = read_f32(&out_hot, n * hq * hd);
+        let got = read_f32(&out_cold, n * hq * hd);
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            assert!(g.is_finite(), "non-finite cow tiered output at {i}");
+            let diff = (g - w).abs();
+            assert!(
+                diff <= 3e-3,
+                "cow tiered vs all-hot mismatch at {i}: got={g} want={w} diff={diff}"
+            );
+        }
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
     fn cuda_step_cow_pool_open_cascade_policy_env_and_rollback() {
         use crate::EngError;
         use crate::family::session_park::GPU_COW_VAR;

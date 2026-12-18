@@ -306,10 +306,6 @@ pub(in crate::kernels::cuda) enum AttnPrefillLaunch {
     },
     #[cfg(test)]
     D128G16Mode(c_int),
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "staged for the chunked-prefill driver")
-    )]
     Merge {
         dst_slot: c_int,
         src_slot: c_int,

@@ -40,9 +40,9 @@ use crate::family::kv_disk::SharedDiskBudget;
 use crate::family::kv_format::{KvFormat, KvRowShape, KvTransformMeta};
 use crate::kernels::cuda::PinnedPingPong;
 use crate::kernels::cuda::prefill::attn_prefill::{
-    AttnKvStorage, AttnPrefillCall, AttnPrefillSegment, AttnPrefillShape, CPF_ATTN_MAX_SPLITS,
-    CPF_ATTN_MIN_KEYS, CPF_ATTN_PART_CAP, CPF_ATTN_Q_TILE, CpfAttnGeometry, CpfAttnPlan,
-    CpfAttnSplit, cpf_attn_launch_plan, cpf_attn_part_bytes, kv8_plane_view,
+    AttnKvStorage, AttnPrefillCall, AttnPrefillSegment, AttnPrefillShape, CPF_ATTN_MIN_KEYS,
+    CPF_ATTN_PART_CAP, CPF_ATTN_Q_TILE, CpfAttnGeometry, CpfAttnPlan, CpfAttnSplit,
+    cpf_attn_launch_plan, cpf_attn_part_bytes, kv8_plane_view,
 };
 use crate::kernels::cuda::prefill::attn_prep_chunk::{
     AttnPrepChunkCall, AttnPrepChunkShape, PrepChunkMode,
@@ -555,6 +555,8 @@ struct BoundedHotExec {
     stage_v: [DeviceBuffer; 2],
     stage_scales_offset: usize,
     stage_copy_stream: DeviceStream,
+    stage_copy_done: [DeviceEvent; 2],
+    stage_append_done: DeviceEvent,
     stage_compute_done: [DeviceEvent; 2],
     stage_in_use: Cell<[bool; 2]>,
     cold_ping_pong: RefCell<PinnedPingPong>,
@@ -749,6 +751,27 @@ fn is_block_protected(block: usize, visible_keys: usize, cfg: &DormantExecConfig
     let recent_blk_start = num_blocks.saturating_sub(cfg.recent_blocks);
     let recent_start = recent_win_start.min(recent_blk_start);
     block < sink_end || block >= recent_start
+}
+
+#[derive(Clone, Copy)]
+enum WaveStagingSource<'a> {
+    Bounded {
+        cache: Cache<'a, Cuda>,
+    },
+    Cow {
+        cache_slot: usize,
+        pool: &'a GpuKvBlockPool,
+        handle: &'a GpuKvSequenceHandle,
+    },
+}
+
+impl WaveStagingSource<'_> {
+    fn stage_slot(self) -> usize {
+        match self {
+            Self::Bounded { cache } => cache.slot,
+            Self::Cow { cache_slot, .. } => cache_slot,
+        }
+    }
 }
 
 impl StepDormantExecutor {
@@ -1000,6 +1023,8 @@ impl StepDormantExecutor {
                 ];
                 let stage_scales_offset = plane_scales_offset(page_cells, heads_kv, head_dim);
                 let stage_copy_stream = ctx.stream()?;
+                let stage_copy_done = [ctx.event()?, ctx.event()?];
+                let stage_append_done = ctx.event()?;
                 let stage_compute_done = [ctx.event()?, ctx.event()?];
                 let cold_slot_bytes = page_cells
                     .checked_mul(stages[0].layout().token_bytes())
@@ -1050,6 +1075,8 @@ impl StepDormantExecutor {
                         stage_v,
                         stage_scales_offset,
                         stage_copy_stream,
+                        stage_copy_done,
+                        stage_append_done,
                         stage_compute_done,
                         stage_in_use: Cell::new([false, false]),
                         cold_ping_pong: RefCell::new(cold_ping_pong),
@@ -1371,6 +1398,8 @@ impl StepDormantExecutor {
         ];
         let stage_scales_offset = plane_scales_offset(page_cells, heads_kv, head_dim);
         let stage_copy_stream = ctx.stream()?;
+        let stage_copy_done = [ctx.event()?, ctx.event()?];
+        let stage_append_done = ctx.event()?;
         let stage_compute_done = [ctx.event()?, ctx.event()?];
         let paged_shape = AttnQ8Shape {
             m: 1,
@@ -1411,6 +1440,8 @@ impl StepDormantExecutor {
             stage_v,
             stage_scales_offset,
             stage_copy_stream,
+            stage_copy_done,
+            stage_append_done,
             stage_compute_done,
             stage_in_use: Cell::new([false, false]),
             cold_ping_pong: RefCell::new(cold_ping_pong),
@@ -1511,6 +1542,7 @@ impl StepDormantExecutor {
         bounded: &BoundedHotExec,
     ) -> Result<(), EngError> {
         bounded.cold_ping_pong.borrow_mut().drain_pending()?;
+        bounded.stage_copy_stream.synchronize()?;
         if let Some(ha) = &bounded.host_attn {
             ha.borrow_mut().drain_pending()?;
         }
@@ -2724,11 +2756,7 @@ impl StepDormantExecutor {
             query,
             part,
             attended,
-            |wave_start, wave_end| {
-                self.stage_wave_into_scratch(
-                    io.ctx, io.stream, cache, bounded, wave_start, wave_end,
-                )
-            },
+            WaveStagingSource::Bounded { cache },
         )
     }
 
@@ -2746,11 +2774,12 @@ impl StepDormantExecutor {
         query: DeviceRange<'_>,
         part: &DeviceBuffer,
         attended: DeviceRange<'_>,
-        mut stage_wave: impl FnMut(usize, usize) -> Result<(), EngError>,
+        source: WaveStagingSource<'_>,
     ) -> Result<(), EngError> {
         let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
         let page_cells = bounded.page_cells;
         let max_groups = (p0 + n).div_ceil(page_cells).max(1);
+        let slot_cap = max_groups.min(2);
         let part_cap = part.bytes().min(CPF_ATTN_PART_CAP);
         let tile_part_bytes = cpf_attn_part_bytes(
             CpfAttnGeometry {
@@ -2761,17 +2790,18 @@ impl StepDormantExecutor {
             },
             CpfAttnPlan {
                 q_tile: CPF_ATTN_Q_TILE,
-                max_splits: max_groups,
+                max_splits: slot_cap,
                 min_keys: CPF_ATTN_MIN_KEYS,
             },
         )?;
-        if n <= 1 || max_groups > CPF_ATTN_MAX_SPLITS || part_cap < tile_part_bytes {
+        if n <= 1 || part_cap < tile_part_bytes {
             return self.run_waves_paged(
-                io, dims, bounded, ld, n, p0, has_gate, proj, query, attended, stage_wave,
+                io, dims, bounded, ld, n, p0, has_gate, proj, query, attended, source,
             );
         }
         let max_tiles = (part_cap / tile_part_bytes).max(1);
-        let m_batch = max_tiles.saturating_mul(CPF_ATTN_Q_TILE).min(n);
+        // Clamp below attn_prefill MAX_TOKENS (65535), aligned to CPF_ATTN_Q_TILE (8).
+        let m_batch = max_tiles.saturating_mul(CPF_ATTN_Q_TILE).min(65528).min(n);
         let q_row_bytes = hq * hd * 4;
         let proj_row_bytes = ld * 4;
         let proj_gate_bytes = hq * hd * 2 * 4;
@@ -2781,117 +2811,360 @@ impl StepDormantExecutor {
             group_size: 32,
             signed: true,
         };
+        let stage_slot = source.stage_slot();
+        // Ensure no prior decode cold-wave DMA owns pinned slots before reusing them for prefill.
+        {
+            let mut ping_pong = bounded.cold_ping_pong.borrow_mut();
+            ping_pong.wait_if_pending(0)?;
+            ping_pong.wait_if_pending(1)?;
+        }
+        // Order async wave copy stream after preceding chunk KV appends on compute stream.
+        io.stream.record(&bounded.stage_append_done)?;
+        bounded.stage_copy_stream.wait(&bounded.stage_append_done)?;
 
-        let mut r0 = 0usize;
-        while r0 < n {
-            let r1 = (r0 + m_batch).min(n);
-            let batch_len = r1 - r0;
-            let batch_p0 = p0 + r0;
-            let batch_end = p0 + r1;
-            let batch_groups = batch_end.div_ceil(page_cells).max(1);
-            let split = CpfAttnSplit {
-                max_splits: batch_groups,
-                min_keys: CPF_ATTN_MIN_KEYS,
-            };
-            let part_bytes = cpf_attn_part_bytes(
-                CpfAttnGeometry {
-                    m: batch_len,
-                    n_head: hq,
-                    n_kv_head: hkv,
-                    head_dim: hd,
-                },
-                CpfAttnPlan {
-                    q_tile: CPF_ATTN_Q_TILE,
-                    max_splits: batch_groups,
-                    min_keys: CPF_ATTN_MIN_KEYS,
-                },
-            )?;
-            let q_sub = query.slice(r0 * q_row_bytes, batch_len * q_row_bytes)?;
-            let out_sub = attended.slice(r0 * q_row_bytes, batch_len * q_row_bytes)?;
-            let proj_sub = has_gate
-                .then(|| {
-                    proj.slice(
-                        r0 * proj_row_bytes,
-                        (batch_len - 1) * proj_row_bytes + proj_gate_bytes,
-                    )
-                })
-                .transpose()?;
-            let part_sub = part.range(0, part_bytes)?;
-            let k_codes = bounded.stage_k[0].range(0, stage_code_bytes)?;
-            let k_scales =
-                bounded.stage_k[0].range(bounded.stage_scales_offset, stage_scale_bytes)?;
-            let v_codes = bounded.stage_v[0].range(0, stage_code_bytes)?;
-            let v_scales =
-                bounded.stage_v[0].range(bounded.stage_scales_offset, stage_scale_bytes)?;
-            let kv_views = Some([
-                kv8_plane_view(k_codes, k_scales, page_cells, hd),
-                kv8_plane_view(v_codes, v_scales, page_cells, hd),
-            ]);
-            let shape = AttnPrefillShape {
-                m: batch_len,
-                n_head: hq,
-                n_kv_head: hkv,
-                head_dim: hd,
-                cache_rows: page_cells,
-                ld,
-                p0: batch_p0 as i64,
-            };
+        #[cfg(unix)]
+        let mut committed_nvme_stats: Vec<super::dormant_stage::NvmeBatchReadStats> = Vec::new();
+        #[cfg(unix)]
+        let mut failed_nvme: Option<(
+            super::dormant_stage::ColdWaveReadPlan,
+            Vec<ChunkId>,
+            EngError,
+        )> = None;
 
-            for group in 0..batch_groups {
-                let wave_start = group * page_cells;
-                let wave_end = ((group + 1) * page_cells).min(batch_end);
-                stage_wave(wave_start, wave_end)?;
-                io.ctx.attn_prefill_part(
-                    io.stream,
-                    AttnPrefillCall {
-                        storage,
-                        kv_views,
-                        shape,
-                        span: AttnSpan::FULL,
-                        split,
-                        q_tile: CPF_ATTN_Q_TILE,
-                        scale: dims.scale,
-                        q: q_sub,
-                        proj: proj_sub,
-                        sinks: None,
-                        k_cache: k_codes,
-                        v_cache: v_codes,
-                        part: part_sub,
-                        out: out_sub,
-                        status: None,
+        let scope_res: Result<(), EngError> = {
+            let stages = self.stages.borrow();
+            let stage = &stages[stage_slot];
+            let mut ping_pong = bounded.cold_ping_pong.borrow_mut();
+
+            std::thread::scope(|scope| {
+                #[cfg(not(unix))]
+                let _ = scope;
+                #[cfg(unix)]
+                type PrefetchHandle<'scope> = std::thread::ScopedJoinHandle<
+                    'scope,
+                    (
+                        super::dormant_stage::ColdWaveReadPlan,
+                        Result<
+                            crate::family::session_park::CoalescedSlabReadSummary,
+                            (Vec<ChunkId>, EngError),
+                        >,
+                    ),
+                >;
+
+                enum WavePrefetch<'scope> {
+                    Ready,
+                    #[cfg(unix)]
+                    PendingNvme {
+                        t0: Instant,
+                        dst_blks: Vec<usize>,
+                        handle: PrefetchHandle<'scope>,
                     },
-                    AttnPrefillSegment {
-                        key_origin: wave_start,
-                        key_rows: wave_end - wave_start,
-                        part_index: group,
-                    },
-                )?;
-                io.stream.record(&bounded.stage_compute_done[0])?;
-                let mut in_use = bounded.stage_in_use.get();
-                in_use[0] = true;
-                bounded.stage_in_use.set(in_use);
+                    #[cfg(not(unix))]
+                    _Phantom(std::marker::PhantomData<&'scope ()>),
+                }
+
+                let stage_cold =
+                    |plan: &super::dormant_stage::ColdWaveReadPlan,
+                     dst_blks: &[usize],
+                     #[cfg(unix)] nvme_summary: Option<
+                        crate::family::session_park::CoalescedSlabReadSummary,
+                    >,
+                     buf_idx: usize,
+                     ping_pong: &mut PinnedPingPong,
+                     t0: Instant,
+                     #[cfg(unix)] stats_out: &mut Vec<super::dormant_stage::NvmeBatchReadStats>|
+                     -> Result<(), EngError> {
+                        #[cfg(unix)]
+                        if let Some(summary) = nvme_summary.as_ref() {
+                            stats_out.push(super::dormant_stage::NvmeBatchReadStats::from_summary(
+                                summary,
+                            ));
+                        }
+                        let stage_planes = kv_planes_with_bases(
+                            &bounded.stage_k[buf_idx],
+                            &bounded.stage_v[buf_idx],
+                            bounded.stage_scales_offset,
+                        );
+                        let (staged, _bytes, _tokens) = stage.stage_prepared_cold_wave_at_async(
+                            io.ctx,
+                            &bounded.stage_copy_stream,
+                            ping_pong,
+                            buf_idx,
+                            None,
+                            &stage_planes,
+                            page_cells,
+                            plan,
+                            dst_blks,
+                            #[cfg(unix)]
+                            nvme_summary,
+                        )?;
+                        let us = t0.elapsed().as_secs_f64() * 1e6;
+                        self.telemetry.borrow_mut().record_visit(staged, 0, 0, us);
+                        Ok(())
+                    };
+
+                let prepare_wave = |wave_start: usize,
+                                    wave_end: usize,
+                                    buf_idx: usize,
+                                    ping_pong: &mut PinnedPingPong,
+                                    #[cfg(unix)] stats_out: &mut Vec<
+                    super::dormant_stage::NvmeBatchReadStats,
+                >|
+                 -> Result<WavePrefetch<'_>, EngError> {
+                    let in_use = bounded.stage_in_use.get();
+                    if in_use[buf_idx] {
+                        bounded
+                            .stage_copy_stream
+                            .wait(&bounded.stage_compute_done[buf_idx])?;
+                    }
+                    let cold_blocks = self.stage_hot_collect_cold(
+                        io.ctx,
+                        &bounded.stage_copy_stream,
+                        bounded,
+                        buf_idx,
+                        source,
+                        wave_start,
+                        wave_end,
+                    )?;
+                    if cold_blocks.is_empty() {
+                        self.telemetry.borrow_mut().zero_fault_visits += 1;
+                        bounded
+                            .stage_copy_stream
+                            .record(&bounded.stage_copy_done[buf_idx])?;
+                        return Ok(WavePrefetch::Ready);
+                    }
+                    let cold_reqs: Vec<(usize, ChunkId)> =
+                        cold_blocks.iter().map(|&(b, cid, _)| (b, cid)).collect();
+                    let dst_blks: Vec<usize> = cold_blocks.iter().map(|&(_, _, d)| d).collect();
+                    let t0 = Instant::now();
+                    let plan = stage.prepare_cold_wave_read(&cold_reqs)?;
+                    #[cfg(unix)]
+                    if let Some(spill) = stage.nvme_spill().filter(|_| plan.nvme_plan().is_some()) {
+                        let handle = scope.spawn(move || {
+                            let res = spill.execute_blocks_batch_readonly(
+                                plan.nvme_plan().expect("checked nvme plan"),
+                            );
+                            (plan, res)
+                        });
+                        return Ok(WavePrefetch::PendingNvme {
+                            t0,
+                            dst_blks,
+                            handle,
+                        });
+                    }
+                    stage_cold(
+                        &plan,
+                        &dst_blks,
+                        #[cfg(unix)]
+                        None,
+                        buf_idx,
+                        ping_pong,
+                        t0,
+                        #[cfg(unix)]
+                        stats_out,
+                    )?;
+                    bounded
+                        .stage_copy_stream
+                        .record(&bounded.stage_copy_done[buf_idx])?;
+                    Ok(WavePrefetch::Ready)
+                };
+
+                let mut r0 = 0usize;
+                while r0 < n {
+                    let r1 = (r0 + m_batch).min(n);
+                    let batch_len = r1 - r0;
+                    let batch_p0 = p0 + r0;
+                    let batch_end = p0 + r1;
+                    let batch_groups = batch_end.div_ceil(page_cells).max(1);
+                    let batch_splits = batch_groups.min(2);
+                    let split = CpfAttnSplit {
+                        max_splits: batch_splits,
+                        min_keys: CPF_ATTN_MIN_KEYS,
+                    };
+                    let part_bytes = cpf_attn_part_bytes(
+                        CpfAttnGeometry {
+                            m: batch_len,
+                            n_head: hq,
+                            n_kv_head: hkv,
+                            head_dim: hd,
+                        },
+                        CpfAttnPlan {
+                            q_tile: CPF_ATTN_Q_TILE,
+                            max_splits: batch_splits,
+                            min_keys: CPF_ATTN_MIN_KEYS,
+                        },
+                    )?;
+                    let q_sub = query.slice(r0 * q_row_bytes, batch_len * q_row_bytes)?;
+                    let out_sub = attended.slice(r0 * q_row_bytes, batch_len * q_row_bytes)?;
+                    let proj_sub = has_gate
+                        .then(|| {
+                            proj.slice(
+                                r0 * proj_row_bytes,
+                                (batch_len - 1) * proj_row_bytes + proj_gate_bytes,
+                            )
+                        })
+                        .transpose()?;
+                    let part_sub = part.range(0, part_bytes)?;
+                    let shape = AttnPrefillShape {
+                        m: batch_len,
+                        n_head: hq,
+                        n_kv_head: hkv,
+                        head_dim: hd,
+                        cache_rows: page_cells,
+                        ld,
+                        p0: batch_p0 as i64,
+                    };
+                    let make_call = |cur: usize| -> Result<AttnPrefillCall<'_>, EngError> {
+                        let k_codes = bounded.stage_k[cur].range(0, stage_code_bytes)?;
+                        let k_scales = bounded.stage_k[cur]
+                            .range(bounded.stage_scales_offset, stage_scale_bytes)?;
+                        let v_codes = bounded.stage_v[cur].range(0, stage_code_bytes)?;
+                        let v_scales = bounded.stage_v[cur]
+                            .range(bounded.stage_scales_offset, stage_scale_bytes)?;
+                        Ok(AttnPrefillCall {
+                            storage,
+                            kv_views: Some([
+                                kv8_plane_view(k_codes, k_scales, page_cells, hd),
+                                kv8_plane_view(v_codes, v_scales, page_cells, hd),
+                            ]),
+                            shape,
+                            span: AttnSpan::FULL,
+                            split,
+                            q_tile: CPF_ATTN_Q_TILE,
+                            scale: dims.scale,
+                            q: q_sub,
+                            proj: proj_sub,
+                            sinks: None,
+                            k_cache: k_codes,
+                            v_cache: v_codes,
+                            part: part_sub,
+                            out: out_sub,
+                            status: None,
+                        })
+                    };
+
+                    let mut cur_prefetch = prepare_wave(
+                        0,
+                        page_cells.min(batch_end),
+                        0,
+                        &mut ping_pong,
+                        #[cfg(unix)]
+                        &mut committed_nvme_stats,
+                    )?;
+                    for group in 0..batch_groups {
+                        let cur = group & 1;
+                        let wave_start = group * page_cells;
+                        let wave_end = ((group + 1) * page_cells).min(batch_end);
+                        #[cfg(unix)]
+                        if let WavePrefetch::PendingNvme {
+                            t0,
+                            dst_blks,
+                            handle,
+                        } = cur_prefetch
+                        {
+                            let (plan_w, nvme_res) = handle.join().map_err(|_| {
+                                EngError::Checkpoint(
+                                    "dormant_exec: NVMe prefill-wave prefetch worker panicked"
+                                        .to_owned(),
+                                )
+                            })?;
+                            match nvme_res {
+                                Ok(summary) => {
+                                    stage_cold(
+                                        &plan_w,
+                                        &dst_blks,
+                                        Some(summary),
+                                        cur,
+                                        &mut ping_pong,
+                                        t0,
+                                        &mut committed_nvme_stats,
+                                    )?;
+                                    bounded
+                                        .stage_copy_stream
+                                        .record(&bounded.stage_copy_done[cur])?;
+                                }
+                                Err((bad_cids, err)) => {
+                                    failed_nvme = Some((plan_w, bad_cids, err));
+                                    return Ok(());
+                                }
+                            }
+                        }
+
+                        io.stream.wait(&bounded.stage_copy_done[cur])?;
+                        let next_prefetch = if group + 1 < batch_groups {
+                            let nxt = (group + 1) & 1;
+                            let nxt_start = (group + 1) * page_cells;
+                            let nxt_end = ((group + 2) * page_cells).min(batch_end);
+                            // Enqueue GPU wave `group` first so wave `group + 1` CPU pack + H2D/NVMe runs concurrently.
+                            io.ctx.attn_prefill_part(
+                                io.stream,
+                                make_call(cur)?,
+                                AttnPrefillSegment {
+                                    key_origin: wave_start,
+                                    key_rows: wave_end - wave_start,
+                                    part_index: usize::from(group > 0),
+                                },
+                            )?;
+                            if group > 0 {
+                                io.ctx
+                                    .attn_prefill_merge(io.stream, make_call(cur)?, 0, 1)?;
+                            }
+                            io.stream.record(&bounded.stage_compute_done[cur])?;
+                            let mut in_use = bounded.stage_in_use.get();
+                            in_use[cur] = true;
+                            bounded.stage_in_use.set(in_use);
+                            prepare_wave(
+                                nxt_start,
+                                nxt_end,
+                                nxt,
+                                &mut ping_pong,
+                                #[cfg(unix)]
+                                &mut committed_nvme_stats,
+                            )?
+                        } else {
+                            io.ctx.attn_prefill_part(
+                                io.stream,
+                                make_call(cur)?,
+                                AttnPrefillSegment {
+                                    key_origin: wave_start,
+                                    key_rows: wave_end - wave_start,
+                                    part_index: usize::from(group > 0),
+                                },
+                            )?;
+                            io.stream.record(&bounded.stage_compute_done[cur])?;
+                            let mut in_use = bounded.stage_in_use.get();
+                            in_use[cur] = true;
+                            bounded.stage_in_use.set(in_use);
+                            WavePrefetch::Ready
+                        };
+                        cur_prefetch = next_prefetch;
+                    }
+                    let last_cur = (batch_groups - 1) & 1;
+                    io.ctx
+                        .attn_prefill_combine(io.stream, make_call(last_cur)?)?;
+                    r0 = r1;
+                }
+                Ok(())
+            })
+        };
+
+        #[cfg(unix)]
+        {
+            if !committed_nvme_stats.is_empty() || failed_nvme.is_some() {
+                let mut stages = self.stages.borrow_mut();
+                if !committed_nvme_stats.is_empty() {
+                    stages[stage_slot].commit_cold_wave_stats(&committed_nvme_stats);
+                }
+                if let Some((bad_plan, bad_cids, err)) = failed_nvme {
+                    let _ = bounded.stage_copy_stream.synchronize();
+                    stages[stage_slot].purge_failed_cold_wave(&bad_plan, bad_cids);
+                    return Err(err);
+                }
             }
-            io.ctx.attn_prefill_combine(
-                io.stream,
-                AttnPrefillCall {
-                    storage,
-                    kv_views,
-                    shape,
-                    span: AttnSpan::FULL,
-                    split,
-                    q_tile: CPF_ATTN_Q_TILE,
-                    scale: dims.scale,
-                    q: q_sub,
-                    proj: proj_sub,
-                    sinks: None,
-                    k_cache: k_codes,
-                    v_cache: v_codes,
-                    part: part_sub,
-                    out: out_sub,
-                    status: None,
-                },
-            )?;
-            r0 = r1;
+        }
+        if let Err(err) = scope_res {
+            let _ = bounded.stage_copy_stream.synchronize();
+            return Err(err);
         }
         Ok(())
     }
@@ -2971,94 +3244,152 @@ impl StepDormantExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn stage_wave_into_scratch(
+    fn stage_hot_collect_cold(
         &self,
         ctx: &CudaContext,
         stream: &DeviceStream,
-        cache: Cache<'_, Cuda>,
         bounded: &BoundedHotExec,
+        buf_idx: usize,
+        source: WaveStagingSource<'_>,
         wave_start: usize,
         wave_end: usize,
-    ) -> Result<(), EngError> {
-        // Ensure no prior async cold-decode DMA is still writing `stage[0]`.
-        bounded.cold_ping_pong.borrow_mut().wait_if_pending(0)?;
+    ) -> Result<Vec<(usize, ChunkId, usize)>, EngError> {
         let bt = self.config.block_tokens;
         let blk_start = wave_start / bt;
         let blk_end = wave_end.div_ceil(bt);
+        let stage_planes = kv_planes_with_bases(
+            &bounded.stage_k[buf_idx],
+            &bounded.stage_v[buf_idx],
+            bounded.stage_scales_offset,
+        );
+        let mut cold_blocks = Vec::new();
+        let stage_slot = source.stage_slot();
+        match source {
+            WaveStagingSource::Bounded { cache } => {
+                let compact = self.compact.borrow();
+                let cs = &compact
+                    .as_ref()
+                    .ok_or_else(|| bad_request("bounded hot pool missing compact slot table"))?
+                    [cache.slot];
+                let hot_planes = kv_planes_with_bases(cache.k, cache.v, cs.scales_offset);
+                let chain = self.prefix_chain.borrow();
+                // Coalesce contiguous hot physical runs into single D2D copies (up to 32x fewer
+                // cuMemcpyDtoDAsync calls per wave).
+                let mut hot_run: Option<(usize, usize, usize)> = None; // (src_phys_start, dst_blk_start, tokens)
+                let flush_hot_run =
+                    |run: &mut Option<(usize, usize, usize)>| -> Result<(), EngError> {
+                        if let Some((src_phys, dst_blk, tokens)) = run.take() {
+                            copy_block_d2d(
+                                ctx,
+                                stream,
+                                &hot_planes,
+                                cs.hot_cells,
+                                src_phys,
+                                &stage_planes,
+                                bounded.page_cells,
+                                dst_blk,
+                                tokens,
+                                bt,
+                                self.heads_kv,
+                                self.head_dim,
+                            )?;
+                        }
+                        Ok(())
+                    };
+                for b in blk_start..blk_end {
+                    let dst_blk = b - blk_start;
+                    let valid_tokens = (wave_end - b * bt).min(bt);
+                    if let Some(phys) = cs.phys_of(b) {
+                        let can_extend = match hot_run {
+                            Some((src0, dst0, toks)) => {
+                                toks.is_multiple_of(bt)
+                                    && src0 + (toks / bt) == phys
+                                    && dst0 + (toks / bt) == dst_blk
+                            }
+                            None => false,
+                        };
+                        if can_extend {
+                            if let Some((_, _, toks)) = hot_run.as_mut() {
+                                *toks += valid_tokens;
+                            }
+                        } else {
+                            flush_hot_run(&mut hot_run)?;
+                            hot_run = Some((phys, dst_blk, valid_tokens));
+                        }
+                    } else {
+                        flush_hot_run(&mut hot_run)?;
+                        let (chunk_id, _version) =
+                            chain.id_and_version(b, stage_slot).ok_or_else(|| {
+                                bad_request(format!(
+                                    "bounded wave missing causal chain identity for cold block {b}"
+                                ))
+                            })?;
+                        cold_blocks.push((b, chunk_id, dst_blk));
+                    }
+                }
+                flush_hot_run(&mut hot_run)?;
+            }
+            WaveStagingSource::Cow {
+                cache_slot,
+                pool,
+                handle,
+            } => {
+                let host_blocks = handle.host_blocks();
+                let chain = self.prefix_chain.borrow();
+                for b in blk_start..blk_end {
+                    let dst_blk = b - blk_start;
+                    let phys = host_blocks.get(b).copied().unwrap_or(NULL_BLOCK);
+                    if phys != NULL_BLOCK {
+                        pool.copy_phys_block_to_linear_stage(
+                            ctx,
+                            stream,
+                            cache_slot,
+                            phys,
+                            &bounded.stage_k[buf_idx],
+                            &bounded.stage_v[buf_idx],
+                            bounded.stage_scales_offset,
+                            bounded.stage_scales_offset,
+                            bounded.page_cells,
+                            dst_blk,
+                        )?;
+                    } else {
+                        let (chunk_id, _version) =
+                            chain.id_and_version(b, stage_slot).ok_or_else(|| {
+                                bad_request(format!(
+                                    "cow tiered wave missing causal chain identity for cold block {b}"
+                                ))
+                            })?;
+                        cold_blocks.push((b, chunk_id, dst_blk));
+                    }
+                }
+            }
+        }
+        Ok(cold_blocks)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_wave_blocking(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        bounded: &BoundedHotExec,
+        source: WaveStagingSource<'_>,
+        wave_start: usize,
+        wave_end: usize,
+    ) -> Result<(), EngError> {
+        bounded.cold_ping_pong.borrow_mut().wait_if_pending(0)?;
         let stage_planes = kv_planes_with_bases(
             &bounded.stage_k[0],
             &bounded.stage_v[0],
             bounded.stage_scales_offset,
         );
-        let mut cold_blocks = Vec::new();
-        {
-            let compact = self.compact.borrow();
-            let cs = &compact
-                .as_ref()
-                .ok_or_else(|| bad_request("bounded hot pool missing compact slot table"))?
-                [cache.slot];
-            let hot_planes = kv_planes_with_bases(cache.k, cache.v, cs.scales_offset);
-            let chain = self.prefix_chain.borrow();
-            // Coalesce contiguous hot physical runs into single D2D copies (up to 32x fewer
-            // cuMemcpyDtoDAsync calls per wave).
-            let mut hot_run: Option<(usize, usize, usize)> = None; // (src_phys_start, dst_blk_start, tokens)
-            let flush_hot_run = |run: &mut Option<(usize, usize, usize)>| -> Result<(), EngError> {
-                if let Some((src_phys, dst_blk, tokens)) = run.take() {
-                    copy_block_d2d(
-                        ctx,
-                        stream,
-                        &hot_planes,
-                        cs.hot_cells,
-                        src_phys,
-                        &stage_planes,
-                        bounded.page_cells,
-                        dst_blk,
-                        tokens,
-                        bt,
-                        self.heads_kv,
-                        self.head_dim,
-                    )?;
-                }
-                Ok(())
-            };
-            for b in blk_start..blk_end {
-                let dst_blk = b - blk_start;
-                let valid_tokens = (wave_end - b * bt).min(bt);
-                if let Some(phys) = cs.phys_of(b) {
-                    let can_extend = match hot_run {
-                        Some((src0, dst0, toks)) => {
-                            toks.is_multiple_of(bt)
-                                && src0 + (toks / bt) == phys
-                                && dst0 + (toks / bt) == dst_blk
-                        }
-                        None => false,
-                    };
-                    if can_extend {
-                        if let Some((_, _, toks)) = hot_run.as_mut() {
-                            *toks += valid_tokens;
-                        }
-                    } else {
-                        flush_hot_run(&mut hot_run)?;
-                        hot_run = Some((phys, dst_blk, valid_tokens));
-                    }
-                } else {
-                    flush_hot_run(&mut hot_run)?;
-                    let (chunk_id, _version) =
-                        chain.id_and_version(b, cache.slot).ok_or_else(|| {
-                            bad_request(format!(
-                                "bounded wave missing causal chain identity for cold block {b}"
-                            ))
-                        })?;
-                    cold_blocks.push((b, chunk_id, dst_blk));
-                }
-            }
-            flush_hot_run(&mut hot_run)?;
-        }
+        let cold_blocks =
+            self.stage_hot_collect_cold(ctx, stream, bounded, 0, source, wave_start, wave_end)?;
         if !cold_blocks.is_empty() {
             let t0 = Instant::now();
             let (staged, _bytes) = {
                 let mut stages = self.stages.borrow_mut();
-                stages[cache.slot].stage_parked_blocks_readonly(
+                stages[source.stage_slot()].stage_parked_blocks_readonly(
                     ctx,
                     stream,
                     &stage_planes,
@@ -3567,11 +3898,7 @@ impl StepDormantExecutor {
             proj,
             query,
             attended,
-            |wave_start, wave_end| {
-                self.stage_wave_into_scratch(
-                    io.ctx, io.stream, cache, bounded, wave_start, wave_end,
-                )
-            },
+            WaveStagingSource::Bounded { cache },
         )
     }
 
@@ -3588,7 +3915,7 @@ impl StepDormantExecutor {
         proj: DeviceRange<'_>,
         query: DeviceRange<'_>,
         attended: DeviceRange<'_>,
-        mut stage_wave: impl FnMut(usize, usize) -> Result<(), EngError>,
+        source: WaveStagingSource<'_>,
     ) -> Result<(), EngError> {
         let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
         let page_cells = bounded.page_cells;
@@ -3623,7 +3950,7 @@ impl StepDormantExecutor {
             for group in 0..max_groups {
                 let wave_start = group * page_cells;
                 let wave_end = ((group + 1) * page_cells).min(max_visible);
-                stage_wave(wave_start, wave_end)?;
+                self.stage_wave_blocking(io.ctx, io.stream, bounded, source, wave_start, wave_end)?;
                 let k_codes = bounded.stage_k[0].range(0, stage_code_bytes)?;
                 let k_scales =
                     bounded.stage_k[0].range(bounded.stage_scales_offset, stage_scale_bytes)?;
@@ -3660,79 +3987,8 @@ impl StepDormantExecutor {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn stage_cow_wave_into_scratch(
-        &self,
-        ctx: &CudaContext,
-        stream: &DeviceStream,
-        cache_slot: usize,
-        pool: &GpuKvBlockPool,
-        handle: &GpuKvSequenceHandle,
-        bounded: &BoundedHotExec,
-        wave_start: usize,
-        wave_end: usize,
-    ) -> Result<(), EngError> {
-        let bt = self.config.block_tokens;
-        let blk_start = wave_start / bt;
-        let blk_end = wave_end.div_ceil(bt);
-        let stage_planes = kv_planes_with_bases(
-            &bounded.stage_k[0],
-            &bounded.stage_v[0],
-            bounded.stage_scales_offset,
-        );
-        let host_blocks = handle.host_blocks();
-        let mut cold_blocks = Vec::new();
-        {
-            let chain = self.prefix_chain.borrow();
-            for b in blk_start..blk_end {
-                let dst_blk = b - blk_start;
-                let phys = host_blocks.get(b).copied().unwrap_or(NULL_BLOCK);
-                if phys != NULL_BLOCK {
-                    pool.copy_phys_block_to_linear_stage(
-                        ctx,
-                        stream,
-                        cache_slot,
-                        phys,
-                        &bounded.stage_k[0],
-                        &bounded.stage_v[0],
-                        bounded.stage_scales_offset,
-                        bounded.stage_scales_offset,
-                        bounded.page_cells,
-                        dst_blk,
-                    )?;
-                } else {
-                    let (chunk_id, _version) =
-                        chain.id_and_version(b, cache_slot).ok_or_else(|| {
-                            bad_request(format!(
-                                "cow tiered wave missing causal chain identity for cold block {b}"
-                            ))
-                        })?;
-                    cold_blocks.push((b, chunk_id, dst_blk));
-                }
-            }
-        }
-        if !cold_blocks.is_empty() {
-            let t0 = Instant::now();
-            let (staged, _bytes) = {
-                let mut stages = self.stages.borrow_mut();
-                stages[cache_slot].stage_parked_blocks_readonly(
-                    ctx,
-                    stream,
-                    &stage_planes,
-                    bounded.page_cells,
-                    &cold_blocks,
-                )?
-            };
-            let us = t0.elapsed().as_secs_f64() * 1e6;
-            self.telemetry.borrow_mut().record_visit(staged, 0, 0, us);
-        } else {
-            self.telemetry.borrow_mut().zero_fault_visits += 1;
-        }
-        Ok(())
-    }
-
     /// Runs tiered GPU-CoW + RAM/NVMe attention for a `GpuKvSequenceHandle` that has at least one
-    /// cold (`NULL_BLOCK`) entry, reusing the shared Tensor-Core `attn_prefill_part`/`combine`
+    /// cold (`NULL_BLOCK`) entry, reusing the shared Tensor-Core `attn_prefill_part`/`merge`/`combine`
     /// wave engine for `n > 1` and `PagedQ8Pass` for `n == 1`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_cow_tiered_attention(
@@ -3766,10 +4022,10 @@ impl StepDormantExecutor {
             query,
             part,
             attended,
-            |wave_start, wave_end| {
-                self.stage_cow_wave_into_scratch(
-                    io.ctx, io.stream, cache_slot, pool, handle, bounded, wave_start, wave_end,
-                )
+            WaveStagingSource::Cow {
+                cache_slot,
+                pool,
+                handle,
             },
         )
     }
@@ -11399,6 +11655,314 @@ mod tests {
         for (b, (&g, &w)) in mass.iter().zip(want.iter()).enumerate() {
             assert!((g - w).abs() < 1e-6, "block {b}: got={g} want={w}");
         }
+    }
+
+    #[test]
+    fn bounded_prefill_waves_cross_geometry_and_over_64_splits_parity() {
+        use crate::family::project::cuda::CudaWeights;
+
+        if !crate::kernels::cuda::device_present(
+            "dormant_exec::bounded_prefill_waves_cross_geometry_and_over_64_splits_parity",
+        ) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("cuda stream");
+        let empty_weights = CudaWeights::from_weights(Vec::new()).expect("empty weights");
+        let dummy = ctx.allocate(4096).expect("dummy scratch");
+        let io: StepIo<'_, Cuda> = StepIo {
+            family: "cross_family_bounded_test",
+            ctx: &ctx,
+            stream: &stream,
+            weights: &empty_weights,
+            derived: None,
+            product_q8: &dummy,
+            fixup: &dummy,
+            exact: false,
+        };
+        let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+            model_digest: [0x21; 32],
+            tokenizer_digest: [0x22; 32],
+            adapter_digest: [0x23; 32],
+            rope_and_layout_digest: [0x24; 32],
+            tenant_scope: [0; 32],
+        });
+        let to_bytes =
+            |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let read_f32 = |buf: &DeviceBuffer, len: usize| -> Vec<f32> {
+            let mut raw = vec![0u8; len * 4];
+            buf.read_at(&stream, 0, &mut raw).expect("read f32");
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect()
+        };
+
+        let bt = 64usize;
+        let hot_blocks = 8usize;
+        let hot_rows = hot_blocks * bt;
+        let make_proj =
+            |hq: usize, hkv: usize, hd: usize, has_gate: bool, p0: usize, count: usize| {
+                let q_cols = if has_gate { 2 * hq * hd } else { hq * hd };
+                let ld = q_cols + 2 * hkv * hd;
+                let mut proj = vec![0.0f32; count * ld];
+                for t in 0..count {
+                    let pos = p0 + t;
+                    let base = t * ld;
+                    for h in 0..hq {
+                        let h_stride = if has_gate { 2 * hd } else { hd };
+                        let q_off = base + h * h_stride;
+                        for d in 0..hd {
+                            let s = if (d + pos + h).is_multiple_of(3) {
+                                1.0
+                            } else {
+                                -1.0
+                            };
+                            proj[q_off + d] = s * (0.18 + 0.01 * ((d % 7) as f32));
+                        }
+                        if has_gate {
+                            for d in 0..hd {
+                                proj[q_off + hd + d] = 0.25 * (((pos + d) % 5) as f32 - 2.0);
+                            }
+                        }
+                    }
+                    for kvh in 0..hkv {
+                        let k_off = base + q_cols + kvh * hd;
+                        let v_off = base + q_cols + hkv * hd + kvh * hd;
+                        for d in 0..hd {
+                            let angle = ((pos * 7 + kvh * 13 + d * 3) % 29) as f32 * 0.11;
+                            proj[k_off + d] = 0.8 * angle.cos();
+                            proj[v_off + d] =
+                                0.6 * angle.sin() + if pos == 91 { 0.35 } else { 0.0 };
+                        }
+                    }
+                }
+                proj
+            };
+
+        let verify_case = |hq: usize,
+                           hkv: usize,
+                           hd: usize,
+                           has_gate: bool,
+                           total_tokens: usize| {
+            let cap = total_tokens.div_ceil(bt) * bt;
+            let dims = Dims {
+                heads: hq,
+                kv_heads: hkv,
+                head_dim: hd,
+                scale: (hd as f32).sqrt().recip(),
+                eps: 1e-6,
+                rot_dims: 0,
+                freq_base: 10_000.0,
+                row_splits: 1,
+            };
+            let cfg_bounded = DormantExecConfig {
+                mode: DormantMode::Exact,
+                block_tokens: bt,
+                sink_blocks: 1,
+                recent_blocks: 1,
+                low_watermark_blocks: 4,
+                high_watermark_blocks: 6,
+                compact_vram: true,
+                park_budget_bytes: 64 * 1024 * 1024,
+                ..DormantExecConfig::for_test()
+            };
+            let cfg_dense = DormantExecConfig {
+                compact_vram: false,
+                ..cfg_bounded.clone()
+            };
+            let dp = DormantPhysicalPlan {
+                logical_rows: cap,
+                logical_blocks: cap.div_ceil(bt),
+                logical_kv_bytes: 0,
+                backing: DormantGpuBackingMode::BoundedHotPool {
+                    hot_pool_blocks: hot_blocks,
+                    hot_pool_rows: hot_rows,
+                    page_cells: bt,
+                    wave_q_batch: 1,
+                },
+                gpu_kv_bytes: 0,
+                gpu_recall_working_set_bytes: 0,
+                gpu_simultaneous_bytes: 0,
+                gpu_sparse_bytes: 0,
+                gpu_total_bytes: 0,
+                host_pinned_staging_bytes: 0,
+                host_park_commitment_bytes: 0,
+                required_cold_bytes: 0,
+                effective_ram_cold_bytes: 0,
+                nvme_required_bytes: 0,
+                nvme_usable_bytes: 0,
+            };
+            let exec_b = StepDormantExecutor::new_with_peer_pool_and_plan(
+                &ctx,
+                1,
+                hq,
+                hkv,
+                hd,
+                cap,
+                0,
+                cfg_bounded,
+                ns,
+                None,
+                Some(dp),
+            )
+            .expect("bounded exec");
+            let exec_d = StepDormantExecutor::new_with_peer_pool(
+                &ctx, 1, hq, hkv, hd, cap, 0, cfg_dense, ns, None,
+            )
+            .expect("dense exec");
+            let atoms: Vec<SequenceAtom> = (0..total_tokens as u32)
+                .map(|t| SequenceAtom::TokenId(5000 + t))
+                .collect();
+            exec_b.write_chain_atoms(0, &atoms).expect("atoms");
+
+            let pb_b = plane_bytes(hot_rows, hkv, hd, true);
+            let k_b = ctx.allocate(pb_b).expect("kb");
+            let v_b = ctx.allocate(pb_b).expect("vb");
+            k_b.zero_at(&stream, 0, pb_b).expect("zkb");
+            v_b.zero_at(&stream, 0, pb_b).expect("zvb");
+
+            let pb_d = plane_bytes(cap, hkv, hd, true);
+            let k_d = ctx.allocate(pb_d).expect("kd");
+            let v_d = ctx.allocate(pb_d).expect("vd");
+            k_d.zero_at(&stream, 0, pb_d).expect("zkd");
+            v_d.zero_at(&stream, 0, pb_d).expect("zvd");
+
+            let max_chunk = 256usize;
+            let ld = (if has_gate { 2 * hq } else { hq } + 2 * hkv) * hd;
+            let k_rows = ctx.allocate(max_chunk * hkv * hd * 4).expect("k_rows");
+            let v_rows = ctx.allocate(max_chunk * hkv * hd * 4).expect("v_rows");
+            let query = ctx.allocate(max_chunk * hq * hd * 4).expect("query");
+            let out_b = ctx.allocate(max_chunk * hq * hd * 4).expect("out_b");
+            let out_d = ctx.allocate(max_chunk * hq * hd * 4).expect("out_d");
+            let part_bytes = attn_q8_part_bytes_for(max_chunk, hq, hd, PAGED_SPLITS)
+                .expect("q8 part")
+                .max(CPF_ATTN_PART_CAP);
+            let part = ctx.allocate(part_bytes).expect("part");
+
+            let cache_b = Cache {
+                slot: 0,
+                k: &k_b,
+                v: &v_b,
+                rows: hot_rows,
+                window: None,
+                ring: 0,
+            };
+            let cache_d = Cache {
+                slot: 0,
+                k: &k_d,
+                v: &v_d,
+                rows: cap,
+                window: None,
+                ring: 0,
+            };
+            let q8_b = Q8Attend {
+                k_rows: &k_rows,
+                v_rows: &v_rows,
+                k_format: KvFormat::INT8_G32,
+                v_format: KvFormat::INT8_G32,
+                k_hi_offset: 0,
+                scales_offset: plane_scales_offset(hot_rows, hkv, hd),
+                k_sink_offset: 0,
+                v_hi_offset: 0,
+                v_scales_offset: plane_scales_offset(hot_rows, hkv, hd),
+                v_sink_offset: 0,
+                kv_transform: KvTransformMeta::NONE,
+                dormant: Some((&exec_b, 0)),
+                cow: None,
+            };
+            let q8_d = Q8Attend {
+                k_rows: &k_rows,
+                v_rows: &v_rows,
+                k_format: KvFormat::INT8_G32,
+                v_format: KvFormat::INT8_G32,
+                k_hi_offset: 0,
+                scales_offset: plane_scales_offset(cap, hkv, hd),
+                k_sink_offset: 0,
+                v_hi_offset: 0,
+                v_scales_offset: plane_scales_offset(cap, hkv, hd),
+                v_sink_offset: 0,
+                kv_transform: KvTransformMeta::NONE,
+                dormant: Some((&exec_d, 0)),
+                cow: None,
+            };
+
+            let mut p0 = 0usize;
+            let mut last_b = Vec::new();
+            let mut last_d = Vec::new();
+            while p0 < total_tokens {
+                let n = (total_tokens - p0).min(max_chunk);
+                let proj_host = make_proj(hq, hkv, hd, has_gate, p0, n);
+                let proj = ctx.upload(&to_bytes(&proj_host)).expect("proj");
+                exec_b
+                    .rotary_chunk_bounded(
+                        &io,
+                        dims,
+                        cache_b,
+                        q8_b,
+                        ld,
+                        n,
+                        p0,
+                        has_gate,
+                        proj.range(0, n * ld * 4).expect("pr"),
+                        None,
+                        None,
+                        query.range(0, n * hq * hd * 4).expect("qr"),
+                        &part,
+                        out_b.range(0, n * hq * hd * 4).expect("ob"),
+                        82,
+                    )
+                    .expect("bounded chunk");
+                exec_b.note_prefill_chunk(0, n);
+
+                // Reference runs identically through dense Cuda::rotary_attend At::Chunk across all chunks.
+                {
+                    use crate::family::step::rows::Device as _;
+                    Cuda::rotary_attend(
+                        &io,
+                        dims,
+                        cache_d,
+                        Some(q8_d),
+                        ld,
+                        n,
+                        attend::At::Chunk { p0, sm_count: 82 },
+                        has_gate,
+                        proj.range(0, n * ld * 4).expect("prd"),
+                        None,
+                        None,
+                        None,
+                        query.range(0, n * hq * hd * 4).expect("qrd"),
+                        &part,
+                        out_d.range(0, n * hq * hd * 4).expect("od"),
+                    )
+                    .expect("dense chunk");
+                }
+                exec_d.note_prefill_chunk(0, n);
+
+                if p0 + n == total_tokens {
+                    stream.synchronize().expect("sync tail");
+                    last_b = read_f32(&out_b, n * hq * hd);
+                    last_d = read_f32(&out_d, n * hq * hd);
+                }
+                p0 += n;
+            }
+            for (i, (&gb, &gd)) in last_b.iter().zip(last_d.iter()).enumerate() {
+                assert!(gb.is_finite(), "non-finite bounded out at {i}");
+                let diff = (gb - gd).abs();
+                assert!(
+                    diff <= 3e-3,
+                    "hq={hq} hkv={hkv} hd={hd} gate={has_gate} total={total_tokens} mismatch at {i}: bounded={gb} dense={gd} diff={diff}"
+                );
+            }
+        };
+
+        // G=8, D=256, gated across 67 waves (4261 tokens > CPF_ATTN_MAX_SPLITS=64, partial tail 37).
+        verify_case(16, 2, 256, true, 66 * bt + 37);
+        // G=4, D=256, ungated (SenseNova geometry) multi-wave with partial tail.
+        verify_case(8, 2, 256, false, 9 * bt + 29);
+        // G=16, D=128, gated (MiniCPM5 geometry) multi-wave with partial tail.
+        verify_case(32, 2, 128, true, 9 * bt + 29);
     }
 
     #[test]
