@@ -1355,9 +1355,9 @@ fn card_records_where_windows_leave_the_served_decodes_bits() {
 /// 8) one row at a time through the served decode; then `FIFI_WINDOW_PARITY_POOLED_WINDOWS`
 /// windows (default 8) step the parts together, one token each, through
 /// `CardDevice::step_parts_drawn`, the window a served batched decode takes
-/// (`LoopStep::step_parts_drawn`: passes of at most `WINDOW_MAX_ROWS` rows). The arms are one
-/// per width of `FIFI_WINDOW_PARITY_POOLED_WIDTHS` (default `2,4,8`, each at most
-/// `WINDOW_MAX_ROWS`; a wider call takes two passes and keeps only the last pass's rows), over
+/// (`LoopStep::step_parts_drawn`: passes of at most the step's runtime `direct_window_rows()`).
+/// The arms are one per width of `FIFI_WINDOW_PARITY_POOLED_WIDTHS` (default `2,4,8`, each at most
+/// that capacity; a wider call takes two passes and keeps only the last pass's rows), over
 /// the first sessions, and `FIFI_WINDOW_PARITY_POOLED_MATES` (default 3) more of two parts:
 /// session 0 with session 1, 2 and 3, for whether a session's row depends on its window-mates.
 /// Every session's window rows are compared with its one-row decodes' rows at the same
@@ -1372,7 +1372,6 @@ fn card_records_whether_pooled_windows_keep_each_parts_decode_bits() {
     use crate::family::step::prefill_geometry::PrefillGeometry;
     use crate::family::step::stepper::DeviceStep;
     use crate::family::step::window_parity;
-    use crate::family::window::WINDOW_MAX_ROWS;
 
     let Ok(path) = std::env::var("FIFI_WINDOW_PARITY_GGUF") else {
         eprintln!("skipped: set FIFI_WINDOW_PARITY_GGUF");
@@ -1396,12 +1395,6 @@ fn card_records_whether_pooled_windows_keep_each_parts_decode_bits() {
         },
     );
     let mates = number("FIFI_WINDOW_PARITY_POOLED_MATES", 3);
-    assert!(
-        widths
-            .iter()
-            .all(|&width| 2 <= width && width <= WINDOW_MAX_ROWS),
-        "each width is 2..={WINDOW_MAX_ROWS}: a wider call takes more than one pass and keeps only the last pass's rows"
-    );
     let mut arms: Vec<Vec<usize>> = widths.iter().map(|&width| (0..width).collect()).collect();
     arms.extend((1..=mates).map(|mate| vec![0, mate]));
     assert!(
@@ -1432,6 +1425,11 @@ fn card_records_whether_pooled_windows_keep_each_parts_decode_bits() {
     assert!(
         card.batched(),
         "the served step takes no pooled decode window"
+    );
+    let max_rows = card.direct_window_rows();
+    assert!(
+        widths.iter().all(|&width| 2 <= width && width <= max_rows),
+        "each width is 2..={max_rows}: a wider call takes more than one pass and keeps only the last pass's rows"
     );
     let streams: Vec<Vec<u32>> = (0..sessions)
         .map(|session| window_parity::hashed_ids(prefix + windows, vocab, session as u32 + 1))
