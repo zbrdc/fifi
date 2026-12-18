@@ -1065,11 +1065,18 @@ fn the_gemma_step_windows_from_a_solo_start() {
     let ids = window_parity::hashed_ids(48, VOCAB, 16);
     let rows = window_parity::arm_from(&mut step, &mut rows_of, &ids, k, start)
         .expect("the solo-start arm");
-    eprintln!("gemma4 window parity k={k} from {start}: {} rows", rows.len());
+    eprintln!(
+        "gemma4 window parity k={k} from {start}: {} rows",
+        rows.len()
+    );
     if let Ok(prefix) = std::env::var("FIFI_WINDOW_PARITY_OUT") {
         let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
         std::fs::write(format!("{prefix}.ids"), bytes).expect("the ids");
-        let bytes: Vec<u8> = rows.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+        let bytes: Vec<u8> = rows
+            .iter()
+            .flatten()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
         std::fs::write(format!("{prefix}.k{k}"), bytes).expect("the rows");
     }
 }
