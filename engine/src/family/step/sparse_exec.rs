@@ -120,6 +120,16 @@ impl SparseGeometry {
 
 /// Exact device bytes of the persistent sparse planes plus the readback word.
 pub(crate) fn plane_bytes(geom: &SparseGeometry, cfg: &SparseConfig) -> u64 {
+    plane_bytes_with_block_tokens(geom, cfg, None)
+}
+
+/// Exact device bytes of persistent sparse planes, optionally including `[n_kv_head][blocks]`
+/// per-block score-mass reductions when `block_tokens` is `Some(bt)`.
+pub(crate) fn plane_bytes_with_block_tokens(
+    geom: &SparseGeometry,
+    cfg: &SparseConfig,
+    block_tokens: Option<usize>,
+) -> u64 {
     let (n_kv_head, layers, capacity) = (geom.n_kv_head, geom.layers, geom.capacity);
     let sketch = layers as u64 * n_kv_head as u64 * capacity as u64 * cfg.rank as u64 * 2;
     let basis = n_kv_head as u64 * cfg.rank as u64 * geom.head_dim as u64 * 4;
@@ -127,7 +137,10 @@ pub(crate) fn plane_bytes(geom: &SparseGeometry, cfg: &SparseConfig) -> u64 {
     let row = cfg.row();
     let indices = n_kv_head as u64 * row as u64 * 4;
     let counts = n_kv_head as u64 * 4;
-    sketch + basis + scores + indices + counts + 4
+    let block_sums = block_tokens
+        .filter(|&bt| bt > 0)
+        .map_or(0, |bt| n_kv_head as u64 * capacity.div_ceil(bt) as u64 * 4);
+    sketch + basis + scores + block_sums + indices + counts + 4
 }
 
 impl SparseConfig {
@@ -239,6 +252,8 @@ pub(crate) struct SparseExec {
     basis: DeviceBuffer,
     sketch: DeviceBuffer,
     scores: DeviceBuffer,
+    block_sums: Option<DeviceBuffer>,
+    block_tokens: Option<usize>,
     indices: DeviceBuffer,
     counts: DeviceBuffer,
     status: DeviceBuffer,
@@ -261,8 +276,36 @@ impl SparseExec {
         cfg: SparseConfig,
         headroom: u64,
     ) -> Result<Self, EngError> {
+        Self::new_inner(context, geom, cfg, headroom, None)
+    }
+
+    /// Allocates sparse planes plus per-block score-mass reduction buffer for `block_tokens`
+    /// (`>= 1`), enabling `sparse_block_mass` D2H readback (`1` float per block per KV head).
+    pub(crate) fn new_with_block_tokens(
+        context: &CudaContext,
+        geom: SparseGeometry,
+        cfg: SparseConfig,
+        headroom: u64,
+        block_tokens: usize,
+    ) -> Result<Self, EngError> {
+        if block_tokens == 0 || block_tokens > geom.capacity {
+            return Err(rule(format!(
+                "block_tokens {block_tokens} must lie in 1..={}",
+                geom.capacity
+            )));
+        }
+        Self::new_inner(context, geom, cfg, headroom, Some(block_tokens))
+    }
+
+    fn new_inner(
+        context: &CudaContext,
+        geom: SparseGeometry,
+        cfg: SparseConfig,
+        headroom: u64,
+        block_tokens: Option<usize>,
+    ) -> Result<Self, EngError> {
         geom.check(&cfg)?;
-        let bytes = plane_bytes(&geom, &cfg);
+        let bytes = plane_bytes_with_block_tokens(&geom, &cfg, block_tokens);
         let info = context.memory_info()?;
         if (info.free as u64) < bytes.saturating_add(headroom) {
             return Err(rule(format!(
@@ -283,6 +326,16 @@ impl SparseExec {
         )?;
         let scores = context
             .allocate(usize::try_from(plane * 4).map_err(|_| rule("scores above usize".into()))?)?;
+        let block_sums = if let Some(bt) = block_tokens {
+            let block_bytes = (geom.n_kv_head as u64)
+                .checked_mul(geom.capacity.div_ceil(bt) as u64)
+                .and_then(|v| v.checked_mul(4))
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| rule("block_sums above usize".into()))?;
+            Some(context.allocate(block_bytes)?)
+        } else {
+            None
+        };
         let row = cfg.row() as u64;
         let indices = context.allocate(
             usize::try_from(geom.n_kv_head as u64 * row * 4)
@@ -294,6 +347,8 @@ impl SparseExec {
             basis,
             sketch,
             scores,
+            block_sums,
+            block_tokens,
             indices,
             counts,
             status,
@@ -328,6 +383,29 @@ impl SparseExec {
     pub(crate) fn scores_range(&self) -> Result<DeviceRange<'_>, EngError> {
         let bytes = self.geom.n_kv_head * self.geom.capacity * 4;
         self.scores.range(0, bytes)
+    }
+
+    /// Logical block count (`capacity.div_ceil(block_tokens)`) for per-block score-mass readbacks.
+    pub(crate) fn blocks(&self) -> usize {
+        self.block_tokens
+            .map_or(0, |bt| self.geom.capacity.div_ceil(bt))
+    }
+
+    /// Per-block candidate score-mass output: `f32 [n_kv_head][blocks()]`.
+    pub(crate) fn block_sums_range(&self) -> Result<DeviceRange<'_>, EngError> {
+        let buf = self
+            .block_sums
+            .as_ref()
+            .ok_or_else(|| rule("block_sums buffer not allocated".into()))?;
+        let bytes = self.geom.n_kv_head * self.blocks() * 4;
+        buf.range(0, bytes)
+    }
+
+    /// Underlying per-block score-mass buffer for direct D2H readback.
+    pub(crate) fn block_sums_buffer(&self) -> Result<&DeviceBuffer, EngError> {
+        self.block_sums
+            .as_ref()
+            .ok_or_else(|| rule("block_sums buffer not allocated".into()))
     }
 
     /// Selection row output: `u32 [n_kv_head][top_k + sink + recent]`.
@@ -572,6 +650,8 @@ mod tests {
             bytes,
             939_524_096 + 8 * 16 * 128 * 4 + 8 * (1 << 17) * 4 + 8 * 324 * 4 + 32 + 4
         );
+        let with_blocks = plane_bytes_with_block_tokens(&geom(), &cfg, Some(128));
+        assert_eq!(with_blocks, bytes + 8 * ((1 << 17) / 128) * 4);
     }
 
     #[test]
@@ -611,5 +691,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn sparse_exec_block_sums_allocation_and_zero_block_tokens_refusal() {
+        if !crate::kernels::cuda::device_present(
+            "sparse_exec::sparse_exec_block_sums_allocation_and_zero_block_tokens_refusal",
+        ) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda ctx");
+        let g = SparseGeometry {
+            n_q_head: 16,
+            n_kv_head: 2,
+            head_dim: 256,
+            layers: 1,
+            capacity: 524_288,
+        };
+        let cfg = SparseConfig::default();
+        assert!(matches!(
+            SparseExec::new_with_block_tokens(&ctx, g, cfg, 0, 0),
+            Err(EngError::BadRequest(_))
+        ));
+        let exec = SparseExec::new_with_block_tokens(&ctx, g, cfg, 0, 128).expect("alloc sparse");
+        assert_eq!(exec.blocks(), 4096);
+        assert_eq!(exec.block_sums_range().expect("range").bytes(), 32_768);
+        assert_eq!(exec.block_sums_buffer().expect("buf").bytes(), 32_768);
     }
 }

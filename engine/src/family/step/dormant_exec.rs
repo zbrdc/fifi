@@ -65,7 +65,9 @@ use crate::kernels::cuda::resident::sparse_decode::{
 };
 use crate::kernels::cuda::resident::sparse_score::{SparseScoreData, SparseScoreShape};
 use crate::kernels::cuda::resident::sparse_sketch::{SparseSketchData, SparseSketchShape};
-use crate::kernels::cuda::resident::sparse_topk::{SparseTopkData, SparseTopkShape};
+use crate::kernels::cuda::resident::sparse_topk::{
+    SparseBlockMassData, SparseBlockMassShape, SparseTopkData, SparseTopkShape,
+};
 use crate::kernels::cuda::{
     CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, PinnedBuf,
 };
@@ -688,6 +690,57 @@ fn percentile(sorted: &[f64], q: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+#[allow(clippy::too_many_arguments)]
+fn normalize_block_sums_to_mass(
+    raw: &[u8],
+    hkv: usize,
+    stride_blocks: usize,
+    num_blocks: usize,
+    bt: usize,
+    sink: usize,
+    visible_keys: usize,
+    recent: usize,
+) -> Vec<f32> {
+    if num_blocks == 0 || hkv == 0 {
+        return Vec::new();
+    }
+    let cand_len = visible_keys.saturating_sub(sink + recent);
+    let cand_end = visible_keys.saturating_sub(recent);
+    let head_bytes = num_blocks * 4;
+    let mut per_block_f64 = vec![0.0_f64; num_blocks];
+    for kvh in 0..hkv {
+        let head_off = kvh * stride_blocks * 4;
+        let head_slice = &raw[head_off..head_off + head_bytes];
+        let mut head_sum = 0.0_f64;
+        for bytes in head_slice.as_chunks::<4>().0 {
+            let s = f32::from_le_bytes(*bytes);
+            if s.is_finite() && s > 0.0 {
+                head_sum += f64::from(s);
+            }
+        }
+        if head_sum > 0.0 {
+            let inv_head = 1.0 / (head_sum * (hkv as f64));
+            for (b, bytes) in head_slice.as_chunks::<4>().0.iter().enumerate() {
+                let s = f32::from_le_bytes(*bytes);
+                if s.is_finite() && s > 0.0 {
+                    per_block_f64[b] += f64::from(s) * inv_head;
+                }
+            }
+        } else {
+            let inv_head = 1.0 / ((cand_len.max(1) * hkv) as f64);
+            for (b, slot) in per_block_f64.iter_mut().enumerate() {
+                let lo = (b * bt).max(sink);
+                let hi = ((b + 1) * bt).min(cand_end);
+                let overlap = hi.saturating_sub(lo);
+                if overlap > 0 {
+                    *slot += (overlap as f64) * inv_head;
+                }
+            }
+        }
+    }
+    per_block_f64.into_iter().map(|m| m as f32).collect()
+}
+
 fn is_block_protected(block: usize, visible_keys: usize, cfg: &DormantExecConfig) -> bool {
     let bt = cfg.block_tokens;
     let num_blocks = visible_keys.div_ceil(bt);
@@ -795,7 +848,13 @@ impl StepDormantExecutor {
                 sink: config.sink,
                 recent: config.recent,
             };
-            Some(SparseExec::new(ctx, geom, sparse_cfg, 0)?)
+            Some(SparseExec::new_with_block_tokens(
+                ctx,
+                geom,
+                sparse_cfg,
+                0,
+                config.block_tokens,
+            )?)
         } else {
             None
         };
@@ -4424,6 +4483,24 @@ impl StepDormantExecutor {
             pos_word,
             status_word,
         )?;
+        if adaptive_step {
+            io.ctx.sparse_block_mass(
+                io.stream,
+                SparseBlockMassShape {
+                    n_kv_head: hkv,
+                    cells: self.full_cache_rows,
+                    block_tokens: bt,
+                    sink,
+                    recent,
+                },
+                SparseBlockMassData {
+                    scores: scores_range,
+                    block_sums: sparse.block_sums_range()?,
+                },
+                pos_word,
+                status_word,
+            )?;
+        }
 
         // Read indices + counts (<= 8.5 KiB) for physical slot remap and cluster detection.
         let mut host_idx_bytes = vec![0u8; topk_shape.index_bytes()];
@@ -4474,43 +4551,25 @@ impl StepDormantExecutor {
         }
 
         let per_block_mass: Vec<f32> = if adaptive_step {
-            let cand_len = visible_keys - sink - recent;
-            let need_raw = cand_len * 4;
+            let stride_blocks = sparse.blocks();
+            let need_span_bytes = ((hkv - 1) * stride_blocks + num_blocks) * 4;
             let mut raw = self.host_scores_raw.borrow_mut();
-            if raw.len() < need_raw {
-                raw.resize(need_raw, 0);
+            if raw.len() < need_span_bytes {
+                raw.resize(need_span_bytes, 0);
             }
-            let scores_buf = sparse.scores_buffer();
-            let mut per_block_f64 = vec![0.0_f64; num_blocks];
-            for kvh in 0..hkv {
-                let dev_off = (kvh * self.full_cache_rows + sink) * 4;
-                scores_buf.read_at(io.stream, dev_off, &mut raw[..need_raw])?;
-                let mut head_sum = 0.0_f64;
-                for bytes in raw[..need_raw].as_chunks::<4>().0 {
-                    let s = f32::from_le_bytes(*bytes);
-                    if s.is_finite() && s > 0.0 {
-                        head_sum += f64::from(s);
-                    }
-                }
-                let inv_head = if head_sum > 0.0 {
-                    1.0 / (head_sum * (hkv as f64))
-                } else {
-                    1.0 / ((cand_len.max(1) * hkv) as f64)
-                };
-                if head_sum > 0.0 {
-                    for (offset, bytes) in raw[..need_raw].as_chunks::<4>().0.iter().enumerate() {
-                        let s = f32::from_le_bytes(*bytes);
-                        if s.is_finite() && s > 0.0 {
-                            per_block_f64[(sink + offset) / bt] += f64::from(s) * inv_head;
-                        }
-                    }
-                } else {
-                    for offset in 0..cand_len {
-                        per_block_f64[(sink + offset) / bt] += inv_head;
-                    }
-                }
-            }
-            per_block_f64.into_iter().map(|m| m as f32).collect()
+            sparse
+                .block_sums_buffer()?
+                .read_at(io.stream, 0, &mut raw[..need_span_bytes])?;
+            normalize_block_sums_to_mass(
+                &raw[..need_span_bytes],
+                hkv,
+                stride_blocks,
+                num_blocks,
+                bt,
+                sink,
+                visible_keys,
+                recent,
+            )
         } else {
             let inv = if total_picks > 0 {
                 1.0 / (total_picks as f32)
@@ -7228,9 +7287,14 @@ pub(crate) fn plan_dormant_physical_backing(
         let sparse_bytes = if cfg.mode == DormantMode::Sparse {
             let fixed = StepDormantExecutor::fixed_bytes(hkv, hd, cfg);
             let per_pos = StepDormantExecutor::per_position_bytes(spec.attend_slots, hkv, cfg.rank);
+            let block_sums = (logical_blocks as u64)
+                .checked_mul(hkv as u64)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| EngError::MemoryPlan("dormant block_sums bytes overflow".into()))?;
             (logical_rows as u64)
                 .checked_mul(per_pos)
                 .and_then(|v| v.checked_add(fixed))
+                .and_then(|v| v.checked_add(block_sums))
                 .ok_or_else(|| EngError::MemoryPlan("dormant sparse bytes overflow".into()))?
         } else {
             0
@@ -7252,9 +7316,14 @@ pub(crate) fn plan_dormant_physical_backing(
         let sparse_bytes = if cfg.mode == DormantMode::Sparse {
             let fixed = StepDormantExecutor::fixed_bytes(hkv, hd, cfg);
             let per_pos = StepDormantExecutor::per_position_bytes(spec.attend_slots, hkv, cfg.rank);
+            let block_sums = (logical_blocks as u64)
+                .checked_mul(hkv as u64)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| EngError::MemoryPlan("dormant block_sums bytes overflow".into()))?;
             (logical_rows as u64)
                 .checked_mul(per_pos)
                 .and_then(|v| v.checked_add(fixed))
+                .and_then(|v| v.checked_add(block_sums))
                 .ok_or_else(|| EngError::MemoryPlan("dormant sparse bytes overflow".into()))?
         } else {
             0
@@ -11299,5 +11368,308 @@ mod tests {
                 "split-K vs single-block G=16 D=128 mismatch at {i}: split1={s1}, split2={s2}, diff={diff}"
             );
         }
+    }
+
+    #[test]
+    fn normalize_block_sums_handles_finite_positive_and_zero_head_overlap_fallback() {
+        // 2 KV heads, stride 4 blocks, 3 active blocks (192 visible, bt=64, sink=32, recent=32).
+        // Candidate interval is [32, 160), len=128: overlaps b0:[32,64)=32, b1:[64,128)=64, b2:[128,160)=32.
+        let bt = 64;
+        let stride = 4;
+        let num_blocks = 3;
+        let hkv = 2;
+        let mut raw = vec![0u8; hkv * stride * 4];
+        let write_f32 = |buf: &mut [u8], kvh: usize, b: usize, v: f32| {
+            let off = (kvh * stride + b) * 4;
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        // Head 0 has finite positive weights 1.0, 3.0, 0.0 + non-finite ignored in pad; sums to 4.0.
+        write_f32(&mut raw, 0, 0, 1.0);
+        write_f32(&mut raw, 0, 1, 3.0);
+        write_f32(&mut raw, 0, 2, -2.0);
+        write_f32(&mut raw, 0, 3, f32::NAN);
+        // Head 1 has all zeros -> falls back to [sink, cand_end) overlap [32/128, 64/128, 32/128].
+        let mass = normalize_block_sums_to_mass(&raw, hkv, stride, num_blocks, bt, 32, 192, 32);
+        assert_eq!(mass.len(), 3);
+        let want = [
+            0.5 * (1.0 / 4.0 + 32.0 / 128.0),
+            0.5 * (3.0 / 4.0 + 64.0 / 128.0),
+            0.5 * (0.0 + 32.0 / 128.0),
+        ];
+        for (b, (&g, &w)) in mass.iter().zip(want.iter()).enumerate() {
+            assert!((g - w).abs() < 1e-6, "block {b}: got={g} want={w}");
+        }
+    }
+
+    #[test]
+    fn sparse_block_mass_adaptive_d2h_matches_score_oracle_and_zero_fallback() {
+        use crate::family::project::cuda::CudaWeights;
+
+        if !crate::kernels::cuda::device_present(
+            "dormant_exec::sparse_block_mass_adaptive_d2h_matches_score_oracle_and_zero_fallback",
+        ) {
+            return;
+        }
+        const HQ: usize = 8;
+        const HKV: usize = 2;
+        const HD: usize = 256;
+        const BT: usize = 64;
+        const SINK: usize = 32;
+        const RECENT: usize = 32;
+        const CAP: usize = 512;
+        let ctx = CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("cuda stream");
+        let empty_weights = CudaWeights::from_weights(Vec::new()).expect("empty weights");
+        let dummy = ctx.allocate(4096).expect("dummy");
+        let io: StepIo<'_, Cuda> = StepIo {
+            family: "sensenova",
+            ctx: &ctx,
+            stream: &stream,
+            weights: &empty_weights,
+            derived: None,
+            product_q8: &dummy,
+            fixup: &dummy,
+            exact: false,
+        };
+        let dims = Dims {
+            heads: HQ,
+            kv_heads: HKV,
+            head_dim: HD,
+            scale: (HD as f32).sqrt().recip(),
+            eps: 1e-6,
+            rot_dims: 0,
+            freq_base: 10_000.0,
+            row_splits: 1,
+        };
+        let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+            model_digest: [0x51; 32],
+            tokenizer_digest: [0x52; 32],
+            adapter_digest: [0x53; 32],
+            rope_and_layout_digest: [0x54; 32],
+            tenant_scope: [0; 32],
+        });
+        let cfg = DormantExecConfig {
+            mode: DormantMode::Sparse,
+            block_tokens: BT,
+            sink_blocks: 1,
+            recent_blocks: 1,
+            low_watermark_blocks: 4,
+            high_watermark_blocks: 6,
+            top_k: 64,
+            min_top_k: 64,
+            max_top_k: 128,
+            adaptive_every: 1,
+            sink: SINK,
+            recent: RECENT,
+            compact_vram: false,
+            ..DormantExecConfig::for_test()
+        };
+        let exec =
+            StepDormantExecutor::new_with_peer_pool(&ctx, 1, HQ, HKV, HD, CAP, 0, cfg, ns, None)
+                .expect("sparse exec");
+        let pb = plane_bytes(CAP, HKV, HD, true);
+        let k_plane = ctx.allocate(pb).expect("k_plane");
+        let v_plane = ctx.allocate(pb).expect("v_plane");
+        k_plane.zero_at(&stream, 0, pb).expect("zk");
+        v_plane.zero_at(&stream, 0, pb).expect("zv");
+
+        let ld = (HQ + 2 * HKV) * HD;
+        let prefill_rows = 320usize; // 5 blocks: b0 straddles sink, b1..3 full candidate, b4 straddles recent.
+        let mut all_proj = vec![0.0f32; (prefill_rows + 1) * ld];
+        for pos in 0..=prefill_rows {
+            let base = pos * ld;
+            for h in 0..HQ {
+                for d in 0..HD {
+                    let s = if d.is_multiple_of(2) { 1.0 } else { -1.0 };
+                    all_proj[base + h * HD + d] = s * 0.35;
+                }
+            }
+            for kvh in 0..HKV {
+                let k_off = base + HQ * HD + kvh * HD;
+                let v_off = base + HQ * HD + HKV * HD + kvh * HD;
+                let amp = if (128..192).contains(&pos) {
+                    2.5
+                } else if (64..128).contains(&pos) {
+                    1.2
+                } else {
+                    0.4
+                };
+                for d in 0..HD {
+                    let s = if d.is_multiple_of(2) { 1.0 } else { -1.0 };
+                    all_proj[k_off + d] = s * amp;
+                    all_proj[v_off + d] = 0.1 * ((kvh + 1) as f32);
+                }
+            }
+        }
+        let to_bytes =
+            |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let k_rows = ctx.allocate(64 * HKV * HD * 4).expect("k_rows");
+        let v_rows = ctx.allocate(64 * HKV * HD * 4).expect("v_rows");
+        let query = ctx.allocate(64 * HQ * HD * 4).expect("query");
+        let attended = ctx.allocate(64 * HQ * HD * 4).expect("attended");
+        let part_bytes = sparse_decode_part_bytes(HQ, HD, 4)
+            .expect("dec part")
+            .max(CPF_ATTN_PART_CAP);
+        let part = ctx.allocate(part_bytes).expect("part");
+        let pos_buf = ctx.allocate(4).expect("pos");
+        let kv_len_buf = ctx.allocate(4).expect("kv_len");
+        let status_buf = ctx.upload(&0i32.to_le_bytes()).expect("status");
+
+        let cache = Cache {
+            slot: 0,
+            k: &k_plane,
+            v: &v_plane,
+            rows: CAP,
+            window: None,
+            ring: 0,
+        };
+        let q8_cfg = Q8Attend {
+            k_rows: &k_rows,
+            v_rows: &v_rows,
+            k_format: KvFormat::INT8_G32,
+            v_format: KvFormat::INT8_G32,
+            k_hi_offset: 0,
+            scales_offset: plane_scales_offset(CAP, HKV, HD),
+            k_sink_offset: 0,
+            v_hi_offset: 0,
+            v_scales_offset: plane_scales_offset(CAP, HKV, HD),
+            v_sink_offset: 0,
+            kv_transform: KvTransformMeta::NONE,
+            dormant: Some((&exec, 0)),
+            cow: None,
+        };
+
+        let mut p = 0;
+        while p < prefill_rows {
+            let n = (prefill_rows - p).min(64);
+            let proj = ctx
+                .upload(&to_bytes(&all_proj[p * ld..(p + n) * ld]))
+                .expect("proj");
+            {
+                use crate::family::step::rows::Device as _;
+                Cuda::rotary_attend(
+                    &io,
+                    dims,
+                    cache,
+                    Some(q8_cfg),
+                    ld,
+                    n,
+                    attend::At::Chunk {
+                        p0: p,
+                        sm_count: 82,
+                    },
+                    false,
+                    proj.range(0, n * ld * 4).expect("pr"),
+                    None,
+                    None,
+                    None,
+                    query.range(0, n * HQ * HD * 4).expect("qr"),
+                    &part,
+                    attended.range(0, n * HQ * HD * 4).expect("or"),
+                )
+                .expect("prefill");
+            }
+            p += n;
+        }
+        exec.note_prefill_chunk(0, prefill_rows);
+
+        // Decode triggers sparse_topk + sparse_block_mass (adaptive_every = 1).
+        let proj_dec = ctx
+            .upload(&to_bytes(
+                &all_proj[prefill_rows * ld..(prefill_rows + 1) * ld],
+            ))
+            .expect("proj_dec");
+        pos_buf
+            .write_at_enqueue(&stream, 0, &(prefill_rows as i32).to_le_bytes())
+            .expect("pdec");
+        kv_len_buf
+            .write_at_enqueue(&stream, 0, &((prefill_rows + 1) as i32).to_le_bytes())
+            .expect("kdec");
+        exec.rotary_row(
+            &io,
+            dims,
+            cache,
+            q8_cfg,
+            ld,
+            1,
+            prefill_rows,
+            false,
+            proj_dec.range(0, ld * 4).expect("pdr"),
+            None,
+            None,
+            query.range(0, HQ * HD * 4).expect("qdr"),
+            &part,
+            attended.range(0, HQ * HD * 4).expect("odr"),
+            pos_buf.range(0, 4).expect("posd"),
+            kv_len_buf.range(0, 4).expect("kvd"),
+            status_buf.range(0, 4).expect("std"),
+        )
+        .expect("decode");
+        stream.synchronize().expect("sync");
+
+        let sparse = exec.sparse.as_ref().expect("sparse");
+        let num_blocks = (prefill_rows + 1).div_ceil(BT);
+        let stride_blocks = sparse.blocks();
+        let cand_end = prefill_rows + 1 - RECENT;
+        let cand_len = cand_end - SINK;
+        let mut cand_scores = vec![0u8; HKV * cand_len * 4];
+        for kvh in 0..HKV {
+            let dst_off = kvh * cand_len * 4;
+            let src_off = (kvh * CAP + SINK) * 4;
+            sparse
+                .scores_buffer()
+                .read_at(
+                    &stream,
+                    src_off,
+                    &mut cand_scores[dst_off..dst_off + cand_len * 4],
+                )
+                .expect("read cand scores");
+        }
+        let mut raw_sums = vec![0u8; ((HKV - 1) * stride_blocks + num_blocks) * 4];
+        sparse
+            .block_sums_buffer()
+            .expect("block_sums")
+            .read_at(&stream, 0, &mut raw_sums)
+            .expect("read block_sums");
+        let got_mass = normalize_block_sums_to_mass(
+            &raw_sums,
+            HKV,
+            stride_blocks,
+            num_blocks,
+            BT,
+            SINK,
+            prefill_rows + 1,
+            RECENT,
+        );
+
+        let mut oracle_f64 = vec![0.0_f64; num_blocks];
+        for kvh in 0..HKV {
+            let mut head_sum = 0.0_f64;
+            let mut b_sums = vec![0.0_f64; num_blocks];
+            for (idx, t) in (SINK..cand_end).enumerate() {
+                let off = (kvh * cand_len + idx) * 4;
+                let s = f32::from_le_bytes(cand_scores[off..off + 4].try_into().unwrap());
+                if s.is_finite() && s > 0.0 {
+                    head_sum += f64::from(s);
+                    b_sums[t / BT] += f64::from(s);
+                }
+            }
+            assert!(head_sum > 0.0);
+            for b in 0..num_blocks {
+                oracle_f64[b] += b_sums[b] / (head_sum * (HKV as f64));
+            }
+        }
+        for (b, (&g, &w)) in got_mass.iter().zip(oracle_f64.iter()).enumerate() {
+            assert!(
+                (f64::from(g) - w).abs() <= 1e-5,
+                "block {b} D2H mass mismatch: got={g} oracle={w}"
+            );
+        }
+        assert!(
+            got_mass[2] > got_mass[1],
+            "expected spiked block 2 mass {} > block 1 mass {}",
+            got_mass[2],
+            got_mass[1]
+        );
     }
 }

@@ -74,10 +74,6 @@ pub(crate) struct SparseTopkData<'b> {
 }
 
 /// Geometry of one per-block candidate score-mass launch.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "staged for adaptive dormant_exec consumer")
-)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SparseBlockMassShape {
     pub(crate) n_kv_head: usize,
@@ -87,10 +83,6 @@ pub(crate) struct SparseBlockMassShape {
     pub(crate) recent: usize,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "staged for adaptive dormant_exec consumer")
-)]
 impl SparseBlockMassShape {
     pub(crate) fn block_count(&self) -> usize {
         self.cells.div_ceil(self.block_tokens.max(1))
@@ -111,10 +103,6 @@ impl SparseBlockMassShape {
 ///
 /// - `scores`: f32 `[n_kv_head][cells]`, 4-byte aligned (the `sparse_score` output).
 /// - `block_sums`: f32 `[n_kv_head][block_count()]`, 4-byte aligned.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "staged for adaptive dormant_exec consumer")
-)]
 pub(crate) struct SparseBlockMassData<'b> {
     pub(crate) scores: DeviceRange<'b>,
     pub(crate) block_sums: DeviceRange<'b>,
@@ -180,10 +168,6 @@ fn check_shape(shape: &SparseTopkShape) -> Result<SparseTopkInts, EngError> {
     })
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "staged for adaptive dormant_exec consumer")
-)]
 fn check_block_mass_shape(shape: &SparseBlockMassShape) -> Result<SparseBlockMassInts, EngError> {
     const TAG: &str = "sparse_block_mass";
     let (n_kv_head, cells, sink, recent) =
@@ -279,10 +263,6 @@ impl CudaContext {
     /// Queues per-block positive finite candidate score-mass reductions of `data.scores` into
     /// `data.block_sums` `[n_kv_head][block_count()]`, enforcing the same `*pos`/`status` poison
     /// rule as [`Self::sparse_topk`].
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "staged for adaptive dormant_exec consumer")
-    )]
     pub(crate) fn sparse_block_mass(
         &self,
         stream: &DeviceStream,
