@@ -43,31 +43,24 @@ static TEST_ON: AtomicBool = AtomicBool::new(false);
 static TEST_OFF: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
-fn test_on() -> bool {
-    TEST_ON.load(Ordering::Relaxed)
+fn test_on() -> Option<bool> {
+    if TEST_OFF.load(Ordering::Relaxed) {
+        Some(false)
+    } else if TEST_ON.load(Ordering::Relaxed) {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 #[cfg(not(test))]
-fn test_on() -> bool {
-    false
-}
-
-#[cfg(test)]
-fn test_off() -> bool {
-    TEST_OFF.load(Ordering::Relaxed)
-}
-
-#[cfg(not(test))]
-fn test_off() -> bool {
-    false
+fn test_on() -> Option<bool> {
+    None
 }
 
 pub(in super::super) fn on() -> bool {
-    if test_off() {
-        return false;
-    }
-    if test_on() {
-        return true;
+    if let Some(on) = test_on() {
+        return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
