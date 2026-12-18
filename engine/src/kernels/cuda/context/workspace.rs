@@ -66,7 +66,7 @@ pub(super) struct Placement {
 pub(super) struct Workspace {
     pub(super) buffer: DeviceBuffer,
     pub(super) caps: Activations,
-    placement: Placement,
+    pub(super) placement: Placement,
     /// Holds on this allocation; a grown workspace starts with none.
     holds: HoldCount,
     // Must retire after the buffer, including deferred CUDA frees.

@@ -186,6 +186,22 @@ impl CudaContext {
         self.linear_argmax_f32(&staged, shape, input)
     }
 
+    /// Returns the compact 60-byte score reduction from exactly the supplied F32 payload.
+    pub(crate) fn linear_row_score_pinned_f32(
+        &self,
+        weight: &[u8],
+        shape: [usize; 2],
+        input: &[f32],
+        selected: u32,
+        sampler_vocab: usize,
+    ) -> Result<super::resident::top_logits::RowScore, EngError> {
+        self.ensure_usable()?;
+        graph::ensure_closed("a pinned projection")?;
+        check_pinned_projection(weight, shape, input)?;
+        let staged = self.upload_pinned(weight)?;
+        self.linear_row_score_f32(&staged, shape, input, selected, sampler_vocab)
+    }
+
     /// Dense-weight upload through the pinned staging slot.
     ///
     /// Empty input and payloads above PINNED_STAGE_LIMIT_BYTES are

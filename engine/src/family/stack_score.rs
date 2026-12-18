@@ -33,6 +33,19 @@ impl<S: WeightSource> TokenStepper for StackScoreStep<'_, S> {
             })
     }
 
+    fn supports_compact_scoring(&self) -> bool {
+        self.0.supports_compact_scoring()
+    }
+
+    fn compact_row(
+        &mut self,
+        token: u32,
+        selected: u32,
+        sampler_vocab: usize,
+    ) -> Result<Option<crate::family::scoring::CompactRow>, EngError> {
+        self.0.step_for_compact(token, selected, sampler_vocab)
+    }
+
     fn fed(&self) -> usize {
         self.0.state().position() as usize
     }

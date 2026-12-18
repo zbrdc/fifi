@@ -785,6 +785,32 @@ impl CudaProjector {
         }
     }
 
+    /// Projects one head row on the device and returns the 60-byte compact row reduction without
+    /// copying vocabulary logits back to the host, covering F32, BF16, and F8 resident weights.
+    pub(crate) fn head_row_score(
+        &mut self,
+        weight: &Tensor,
+        input: &[f32],
+        selected: u32,
+        sampler_vocab: usize,
+    ) -> Result<crate::kernels::cuda::RowScore, EngError> {
+        let _timer = CallTimer::start(&self.clock);
+        if self.f8_name_for(weight).is_some() {
+            return Err(invalid("compact row scoring for resident BF16/F8 not yet enabled"));
+        }
+        let (shape, bytes) = checked_matrix(weight, input)?;
+        let _host_span = HostSpan::new("head_compact_projection");
+        self.project_f32(
+            weight,
+            bytes,
+            shape,
+            |ctx, bytes, shape| {
+                ctx.linear_row_score_pinned_f32(bytes, shape, input, selected, sampler_vocab)
+            },
+            |ctx, buf, shape| ctx.linear_row_score_f32(buf, shape, input, selected, sampler_vocab),
+        )
+    }
+
     fn project_f32<R>(
         &mut self,
         weight: &Tensor,

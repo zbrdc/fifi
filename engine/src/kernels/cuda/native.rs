@@ -487,6 +487,19 @@ unsafe extern "C" {
         workspace: *const WorkspaceRaw,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[link_name = "inference_cuda_nemotron_gemv_f32_launch"]
+    #[allow(clippy::too_many_arguments, reason = "mirrors native/nemotron_gemv.h")]
+    fn nemotron_gemv_f32_launch_raw(
+        weight: *const c_void,
+        weight_bytes: usize,
+        rows: usize,
+        columns: usize,
+        x: *const f32,
+        x_bytes: usize,
+        workspace: *const WorkspaceRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
     #[link_name = "inference_cuda_nemotron_gemv_argmax_f32_ws"]
     #[allow(clippy::too_many_arguments, reason = "mirrors native/nemotron_gemv.h")]
     fn nemotron_gemv_argmax_f32_ws_raw(
@@ -1585,6 +1598,56 @@ pub(super) fn bf16_gemv(
             y.as_mut_ptr(),
             need.y,
             &workspace,
+            &mut stage,
+        )
+    };
+    checked(status, stage)
+}
+
+fn launch_workspace_x(
+    weight: &RawDevice,
+    work: &Work<'_>,
+    need: Activations,
+) -> Result<(*const f32, WorkspaceRaw), DeviceFailure> {
+    if weight.ptr == work.device.ptr {
+        return Err(invalid_argument());
+    }
+    let workspace = workspace_raw(work, need).ok_or_else(invalid_argument)?;
+    Ok((workspace.x.cast::<f32>(), workspace))
+}
+
+/// Launches one F32 projection from `workspace.x` into `workspace.y` on `stream`.
+pub(super) fn linear_f32_launch(
+    weight: &RawDevice,
+    shape: [usize; 2],
+    work: Work<'_>,
+    stream: &resident::RawStream,
+) -> Result<(), DeviceFailure> {
+    let (weight_bytes, need) = f32_projection_bytes(shape).ok_or_else(invalid_argument)?;
+    if weight.bytes < weight_bytes {
+        return Err(invalid_argument());
+    }
+    let work = Work {
+        xf: Region {
+            offset: 0,
+            bytes: 0,
+        },
+        ..work
+    };
+    let (x_ptr, workspace) = launch_workspace_x(weight, &work, need)?;
+    let mut stage = STAGE_NONE;
+    // SAFETY: `weight`, `workspace`, and `stream` are checked live device/stream handles with
+    // disjoint regions covering `need`, and no pointers are retained past return.
+    let status = unsafe {
+        nemotron_gemv_f32_launch_raw(
+            weight.ptr.as_ptr(),
+            weight.bytes,
+            shape[0],
+            shape[1],
+            x_ptr,
+            need.x,
+            &workspace,
+            stream.as_ptr(),
             &mut stage,
         )
     };

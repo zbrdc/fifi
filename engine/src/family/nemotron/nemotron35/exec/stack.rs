@@ -206,6 +206,11 @@ pub(super) enum HeadMode {
     Skip,
     Greedy,
     Logits,
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    Compact {
+        selected: u32,
+        sampler_vocab: usize,
+    },
 }
 
 #[cfg(not(test))]
@@ -360,6 +365,7 @@ impl<S: WeightSource> NemotronFork<S> {
             kv_state,
             attn_visit_of_block: visit_slots(&self.spec),
             logits: None,
+            compact_row: None,
             head_hidden: None,
             next_id: None,
             greedy_head_control: GreedyHeadControl::new(),
@@ -385,6 +391,11 @@ pub struct NemotronStack<S> {
     kv_state: crate::family::step::host_state::HostStepState,
     attn_visit_of_block: Vec<Option<usize>>,
     logits: Option<Vec<f32>>,
+    #[cfg_attr(
+        not(all(feature = "native-cuda", target_os = "linux")),
+        allow(dead_code, reason = "populated by CUDA compact scoring")
+    )]
+    compact_row: Option<crate::family::scoring::CompactRow>,
     /// Post-`norm_f` hidden row saved when CUDA greedy argmax runs without downloading logits,
     /// allowing exact on-demand `lm_head` projection if the job transitions to host sampling or
     /// grammar masking before the next forward pass.
@@ -494,6 +505,7 @@ impl<S: WeightSource> NemotronStack<S> {
             working: None,
             kv_state,
             logits: None,
+            compact_row: None,
             head_hidden: None,
             next_id: None,
             greedy_head_control: GreedyHeadControl::new(),
@@ -546,6 +558,7 @@ impl<S: WeightSource> NemotronStack<S> {
         std::mem::swap(&mut self.working, &mut other.working);
         std::mem::swap(&mut self.kv_state, &mut other.kv_state);
         std::mem::swap(&mut self.logits, &mut other.logits);
+        std::mem::swap(&mut self.compact_row, &mut other.compact_row);
         std::mem::swap(&mut self.head_hidden, &mut other.head_hidden);
         std::mem::swap(&mut self.next_id, &mut other.next_id);
         Ok(())
@@ -569,6 +582,7 @@ impl<S: WeightSource> NemotronStack<S> {
     pub fn reset(&mut self) {
         self.working = None;
         self.logits = None;
+        self.compact_row = None;
         self.head_hidden = None;
         self.next_id = None;
     }
@@ -1008,6 +1022,52 @@ impl<S: WeightSource> NemotronStack<S> {
         self.step_for_decode(token, false)
     }
 
+    /// True when this stack can score tokens on CUDA without transferring full logits rows.
+    pub(crate) fn supports_compact_scoring(&self) -> bool {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            matches!(&*self.shared.projector.borrow(), StackProjector::Cuda(_))
+        }
+        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
+    /// Consume one token and score `selected` on CUDA without transferring full vocabulary logits.
+    /// Returns `Ok(None)` without mutating state when compact CUDA scoring is unsupported.
+    pub(crate) fn step_for_compact(
+        &mut self,
+        token: u32,
+        selected: u32,
+        sampler_vocab: usize,
+    ) -> Result<Option<crate::family::scoring::CompactRow>, EngError> {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            if !self.supports_compact_scoring() {
+                return Ok(None);
+            }
+            crate::family::scoring::check_compact_row_token(
+                self.spec.geometry.vocab_size as usize,
+                sampler_vocab,
+                selected,
+            )?;
+            let _ = self.step_inner(
+                token,
+                HeadMode::Compact {
+                    selected,
+                    sampler_vocab,
+                },
+            )?;
+            Ok(self.compact_row.take())
+        }
+        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+        {
+            let _ = (token, selected, sampler_vocab);
+            Ok(None)
+        }
+    }
+
     /// Consume one input token for serving decode, selecting device argmax (`need_logits = false`)
     /// or full host logits (`need_logits = true`) for the subsequent step.
     pub(crate) fn step_for_decode(
@@ -1388,7 +1448,9 @@ impl<S: WeightSource> NemotronStack<S> {
         let g = self.spec.geometry;
         let mut best = None;
         let mut logits = None;
+        let mut compact = None;
         let mut head_hidden = None;
+        self.compact_row = None;
         if !matches!(head_mode, HeadMode::Skip) {
             let final_norm =
                 self.dense_weight(&format!("{ROOT}norm_f.weight"), &[g.hidden_size])?;
@@ -1396,16 +1458,36 @@ impl<S: WeightSource> NemotronStack<S> {
                 rms_norm(&hidden, &final_norm, g.layer_norm_epsilon as f32).map_err(block_error)?;
             // shortcut: dequantized F32 lm_head without e4m3 activation quantization; upgrade when backend quantized projection parity is available.
             let hidden_row = read(&hidden, &[1, g.hidden_size])?;
-            let want_logits = matches!(head_mode, HeadMode::Logits);
-            let (pick, mut row) = self.run_head_projection(&hidden_row, want_logits)?;
-            if !want_logits && self.greedy_head_control.suppresses() {
-                row = None;
+            match head_mode {
+                HeadMode::Skip => unreachable!(),
+                HeadMode::Greedy | HeadMode::Logits => {
+                    let want_logits = matches!(head_mode, HeadMode::Logits);
+                    let (pick, mut row) = self.run_head_projection(&hidden_row, want_logits)?;
+                    if !want_logits && self.greedy_head_control.suppresses() {
+                        row = None;
+                    }
+                    best = Some(pick);
+                    if row.is_none() {
+                        head_hidden = Some(hidden_row);
+                    }
+                    logits = row;
+                }
+                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                HeadMode::Compact {
+                    selected,
+                    sampler_vocab,
+                } => {
+                    let score = self.with_lm_head(|projector, head, _, _| match projector {
+                        StackProjector::Cuda(cuda) => {
+                            cuda.head_row_score(head, &hidden_row, selected, sampler_vocab)
+                        }
+                        StackProjector::Host(_) => unreachable!("checked before HeadMode::Compact"),
+                    })?;
+                    best = Some(score.argmax);
+                    compact = Some(crate::family::step::stepper::compact_row_from_score(score));
+                    head_hidden = Some(hidden_row);
+                }
             }
-            best = Some(pick);
-            if row.is_none() {
-                head_hidden = Some(hidden_row);
-            }
-            logits = row;
         }
         next_state.position = next_state
             .position
@@ -1413,6 +1495,7 @@ impl<S: WeightSource> NemotronStack<S> {
             .ok_or_else(|| invalid("position overflow"))?;
         self.working = Some(next_state);
         self.logits = logits;
+        self.compact_row = compact;
         self.head_hidden = head_hidden;
         self.next_id = best;
         Ok(best)

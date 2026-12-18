@@ -233,6 +233,8 @@ pub(crate) struct CudaContext {
     device_record: OnceCell<DeviceRef>,
     // Device region of one argmax reduction, allocated on first use.
     argmax_scratch: RefCell<Option<DeviceBuffer>>,
+    // Lazy stream and 60-byte compact score buffer for workspace projections, allocated on first use.
+    row_score_lane: RefCell<Option<(DeviceStream, DeviceBuffer)>>,
     /// Read-only IQ lookup table buffer uploaded once on first use of an in-house IQ1_S/IQ2_*
     /// routed-expert kernel.
     iq_expert_tables: RefCell<Option<DeviceBuffer>>,
@@ -499,6 +501,7 @@ impl CudaContext {
             integrated: OnceCell::new(),
             device_record: OnceCell::new(),
             argmax_scratch: RefCell::new(None),
+            row_score_lane: RefCell::new(None),
             iq_expert_tables: RefCell::new(None),
             aux_lane: OnceCell::new(),
             pinned_stage: RefCell::new(None),
@@ -1513,6 +1516,142 @@ impl CudaContext {
                     device_error(failure)
                 }
             },
+        )
+    }
+
+    fn workspace_row_score(
+        &self,
+        weight: &DeviceBuffer,
+        shape: [usize; 2],
+        need: native::Activations,
+        x: &[f32],
+        selected: u32,
+        sampler_vocab: usize,
+        check_xf: bool,
+        launch: impl FnOnce(
+            &native::RawDevice,
+            native::Work<'_>,
+            &native::resident::RawStream,
+        ) -> Result<(), native::DeviceFailure>,
+    ) -> Result<resident::top_logits::RowScore, EngError> {
+        self.ensure_usable()?;
+        graph::ensure_closed("a compact row score")?;
+        if !(2..=4_194_304).contains(&sampler_vocab) || sampler_vocab > shape[0] {
+            return Err(EngError::BadRequest(format!(
+                "cuda compact head: sampler_vocab {sampler_vocab} invalid for {} rows",
+                shape[0]
+            )));
+        }
+        if usize::try_from(selected).is_none_or(|token| token >= sampler_vocab) {
+            return Err(EngError::BadRequest(format!(
+                "cuda compact head: selected token {selected} outside sampler_vocab {sampler_vocab}"
+            )));
+        }
+        if x.len() != shape[1] || !x.iter().all(|v| v.is_finite()) {
+            return Err(EngError::BadRequest(
+                "cuda compact head: expected finite input row matching columns".to_owned(),
+            ));
+        }
+        let upload_started = std::time::Instant::now();
+        {
+            let mut lane = self
+                .row_score_lane
+                .try_borrow_mut()
+                .map_err(|_| workspace_in_use())?;
+            if lane.is_none() {
+                let stream = self.stream()?;
+                let out = DeviceBuffer::allocate(&self.lease, 60)?;
+                *lane = Some((stream, out));
+            }
+        }
+        let lane = self
+            .row_score_lane
+            .try_borrow()
+            .map_err(|_| workspace_in_use())?;
+        let (stream, out) = lane.as_ref().expect("row_score_lane just ensured");
+        let mut workspace = self
+            .workspace
+            .try_borrow_mut()
+            .map_err(|_| workspace_in_use())?;
+        self.reserve_workspace(&mut workspace, need)?;
+        self.ensure_usable()?;
+        let place = workspace.placement;
+        let x_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        workspace
+            .buffer
+            .write_at_enqueue(stream, place.x.offset, &x_bytes)?;
+        let upload_ns = upload_started.elapsed().as_nanos() as u64;
+
+        let launch_started = std::time::Instant::now();
+        {
+            let _dispatch = self.enter()?;
+            let raw_weight = self.owned(weight)?;
+            let raw_work = self.owned(&workspace.buffer)?;
+            let raw_stream = stream.raw()?;
+            launch(raw_weight, workspace.work(raw_work), raw_stream).map_err(|failure| {
+                if failure.status == native::STATUS_INVALID_ARGUMENT {
+                    EngError::BadRequest(
+                        "cuda compact head: invalid projection arguments".to_owned(),
+                    )
+                } else {
+                    device_error(failure)
+                }
+            })?;
+        }
+        let row_bytes = sampler_vocab
+            .checked_mul(4)
+            .ok_or_else(|| EngError::BadRequest("score: vocabulary overflows bytes".to_owned()))?;
+        self.row_score_launch(
+            stream,
+            workspace.buffer.range(place.y.offset, row_bytes)?,
+            sampler_vocab,
+            selected,
+            out.range(0, 60)?,
+        )?;
+        let launch_ns = launch_started.elapsed().as_nanos() as u64;
+        if check_xf {
+            let mut flag = [0u8; 4];
+            workspace
+                .buffer
+                .read_at(stream, place.xf.offset, &mut flag)?;
+            if u32::from_ne_bytes(flag) != 0 {
+                return Err(EngError::BadRequest(
+                    "cuda compact head: weight matrix contains non-finite values".to_owned(),
+                ));
+            }
+        }
+        self.finish_row_score_into(stream, sampler_vocab, out, upload_ns, launch_ns)
+    }
+
+    /// Projects one finite F32 row on the device and returns the 60-byte compact row score.
+    pub(crate) fn linear_row_score_f32(
+        &self,
+        weight: &DeviceBuffer,
+        shape: [usize; 2],
+        x: &[f32],
+        selected: u32,
+        sampler_vocab: usize,
+    ) -> Result<resident::top_logits::RowScore, EngError> {
+        let raw = self.owned(weight)?;
+        let (weight_bytes, need) = native::f32_projection_bytes(shape).ok_or_else(|| {
+            EngError::BadRequest(
+                "cuda compact head: projection needs positive dimensions".to_owned(),
+            )
+        })?;
+        if raw.bytes() < weight_bytes {
+            return Err(EngError::BadRequest(
+                "cuda compact head: insufficient weight bytes".to_owned(),
+            ));
+        }
+        self.workspace_row_score(
+            weight,
+            shape,
+            need,
+            x,
+            selected,
+            sampler_vocab,
+            false,
+            |w, work, s| native::linear_f32_launch(w, shape, work, s),
         )
     }
 
@@ -2728,6 +2867,7 @@ mod f32_projection_tests {
         assert_eq!(ctx.workspace_allocations(), 2);
         assert_eq!(ctx.workspace_bytes(), bytes);
     }
+
 }
 
 #[cfg(test)]
