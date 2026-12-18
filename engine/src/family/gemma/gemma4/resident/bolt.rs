@@ -1914,6 +1914,14 @@ impl Bolt {
         Ok(gpu_matched)
     }
 
+    /// The direct multi-row body qualified for this model. The serving executor chunks larger
+    /// caller windows at this width; widening it requires composed row-parity evidence.
+    pub(crate) fn direct_window_rows(&self) -> usize {
+        self.window
+            .as_ref()
+            .map_or(Self::WINDOW_ROWS, |held| held.rows)
+    }
+
     /// Allocates the logits rows that a window of up to `rows` sequences needs, once. A request
     /// for fewer rows than are held keeps the buffers.
     pub(crate) fn reserve_window(&mut self, rows: usize) -> Result<(), EngError> {
@@ -2031,10 +2039,10 @@ impl Bolt {
                 "a Bolt window needs one token and one position per sequence".to_owned(),
             ));
         }
-        if !(2..=Self::WINDOW_ROWS).contains(&m) {
+        let direct = self.direct_window_rows();
+        if !(2..=direct).contains(&m) {
             return Err(EngError::BadRequest(format!(
-                "a Bolt window holds 2 to {} rows, got {m}",
-                Self::WINDOW_ROWS
+                "a Bolt window holds 2 to {direct} rows, got {m}"
             )));
         }
         if self.window.as_ref().is_none_or(|held| held.rows < m) {

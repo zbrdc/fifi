@@ -152,11 +152,7 @@ fn make(
         0..layers,
     )?));
     stage("the decode step");
-    let step_rows = if max_seqs > 1 {
-        crate::family::step::EXACT_BATCH_ROWS
-    } else {
-        1
-    };
+    let step_rows = crate::family::step::qualified_direct_rows(max_seqs);
     let mut step =
         GgufStep::new_with_rows_index(ctx, stream, trunk, positions, step_rows, index_format)?;
     step.step_mut().set_phase_clock(phases::clock(ctx, layers)?);
@@ -408,11 +404,7 @@ mod feed_tests {
         let trunk: &'static GgufTrunk<'static> = Box::leak(Box::new(
             GgufTrunk::upload_with_final(model, ctx, stream, 0..layers).expect("the trunk"),
         ));
-        let step_rows = if max_seqs > 1 {
-            crate::family::step::EXACT_BATCH_ROWS
-        } else {
-            1
-        };
+        let step_rows = crate::family::step::qualified_direct_rows(max_seqs);
         let step =
             GgufStep::new_with_rows_index(ctx, stream, trunk, positions, step_rows, index_format)
                 .expect("the decode step");
@@ -694,8 +686,8 @@ mod feed_tests {
         );
     }
 
-    /// A ten-session window chunks at the exact eight-row bound and every row matches its
-    /// single-row serial run token for token over several rounds.
+    /// A ten-session window chunks at the runtime qualified direct width and every row matches
+    /// its single-row serial run token for token over several rounds.
     #[test]
     #[ignore = "needs a GPU (about 3 GiB) and two CUDA adapter leases"]
     fn batched_decode_window_chunks_ten_sessions_and_matches_solo() {
@@ -801,7 +793,7 @@ mod feed_tests {
             );
         }
         eprintln!(
-            "flash-next gguf exact window: {} rows (chunked at 8) match solo",
+            "flash-next gguf exact window: {} rows (chunked at the runtime direct width) match solo",
             count
         );
     }

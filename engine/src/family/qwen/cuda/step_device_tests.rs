@@ -11038,6 +11038,9 @@ fn loopstep_pooled_window_and_stepper_honor_grammar_and_modifiers_on_device() {
         fn batched(&self) -> bool {
             self.step.can_batch_window()
         }
+        fn direct_window_rows(&self) -> usize {
+            self.step.direct_window_rows()
+        }
         fn step_parts_drawn(
             &mut self,
             parts: &mut [&mut LoopPart],

@@ -35,33 +35,29 @@ use std::sync::atomic::Ordering;
 
 type Result<T> = std::result::Result<T, EngError>;
 
-/// Maximum sequences stepped together in one exact batched decode window. This is the shared
-/// [`crate::family::step::EXACT_BATCH_ROWS`] contract, not a performance heuristic:
-/// every caller is chunked into windows at or below the proven row-invariant kernel width.
-/// Raising it requires first extending the backend conformance tests to the new width.
-pub(crate) const WINDOW_MAX_ROWS: usize = crate::family::step::EXACT_BATCH_ROWS;
-
-/// Splits `total` concurrent rows into `(start, len)` sub-windows of `2..=WINDOW_MAX_ROWS`
-/// (except when `total < 2`, which returns `[(0, total)]` or empty). Avoids stranding a
-/// trailing 1-row chunk when `total > WINDOW_MAX_ROWS` by borrowing one row from the previous
-/// chunk (`9 -> [(0, 7), (7, 2)]`, `17 -> [(0, 8), (8, 7), (15, 2)]`).
-pub(crate) fn window_chunk_ranges(total: usize) -> Vec<(usize, usize)> {
+/// Splits `total` concurrent rows into `(start, len)` sub-windows of at most `max_rows`.
+/// The limit is a runtime property of the executor, not a global row count. When `max_rows`
+/// is above one, a trailing one-row chunk is avoided by borrowing one row from the previous
+/// chunk (`9` at limit `8` -> `[(0, 7), (7, 2)]`; `17` at limit `8` ->
+/// `[(0, 8), (8, 7), (15, 2)]`). A limit of one returns one-row ranges.
+pub(crate) fn window_chunk_ranges(total: usize, max_rows: usize) -> Vec<(usize, usize)> {
+    assert!(max_rows > 0, "a decode window limit must be positive");
     if total == 0 {
         return Vec::new();
     }
-    if total <= WINDOW_MAX_ROWS {
+    if total <= max_rows {
         return vec![(0, total)];
     }
-    let mut out = Vec::with_capacity(total.div_ceil(WINDOW_MAX_ROWS));
+    let mut out = Vec::with_capacity(total.div_ceil(max_rows));
     let mut start = 0;
     while start < total {
         let rem = total - start;
-        let len = if rem <= WINDOW_MAX_ROWS {
+        let len = if rem <= max_rows {
             rem
-        } else if rem == WINDOW_MAX_ROWS + 1 {
-            WINDOW_MAX_ROWS - 1
+        } else if max_rows > 1 && rem == max_rows + 1 {
+            max_rows - 1
         } else {
-            WINDOW_MAX_ROWS
+            max_rows
         };
         out.push((start, len));
         start += len;
@@ -71,6 +67,13 @@ pub(crate) fn window_chunk_ranges(total: usize) -> Vec<(usize, usize)> {
 
 /// What a family supplies to run its windows through [`decode_window`].
 pub(crate) trait WindowRows: ExecutorOps {
+    /// The largest caller window this executor accepts. The default is its runtime,
+    /// memory-funded `max_seqs`; a family with a smaller direct body overrides this and chunks
+    /// larger calls exactly. Zero is refused by [`decode_window`].
+    fn window_row_limit(&self) -> usize {
+        self.max_seqs()
+    }
+
     /// The model side of one session, built per call from the executor and the session.
     type Stepper<'a>: TokenStepper
     where
@@ -173,12 +176,17 @@ pub(crate) fn decode_window<F: WindowRows>(
             "a decode window needs equal nonempty slices within max_seqs".into(),
         ));
     }
-    if rows > WINDOW_MAX_ROWS {
-        // Every batched family that shares this driver obeys the exact row contract here, not
-        // in a family-specific copy: totals above WINDOW_MAX_ROWS split into chunks that each
-        // call the same driver, preserving row order and per-row results.
+    let max_rows = family.window_row_limit();
+    if max_rows == 0 {
+        return Err(EngError::BadRequest(
+            "a decode window row limit must be positive".into(),
+        ));
+    }
+    if rows > max_rows {
+        // The caller's window limit is dynamic. Each sub-window calls the same driver, so row
+        // order, per-row refusals and results are preserved at every runtime limit.
         let mut results = Vec::with_capacity(rows);
-        for (start, len) in window_chunk_ranges(rows) {
+        for (start, len) in window_chunk_ranges(rows, max_rows) {
             let end = start + len;
             results.extend(decode_window(
                 family,

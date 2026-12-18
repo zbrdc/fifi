@@ -467,6 +467,10 @@ impl PooledDeviceStep for CardDevice {
         self.step.can_batch_window()
     }
 
+    fn direct_window_rows(&self) -> usize {
+        self.step.direct_window_rows()
+    }
+
     fn has_hot_resident_state(&self) -> bool {
         self.step.has_hot_resident_state()
     }

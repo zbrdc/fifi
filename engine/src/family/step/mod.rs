@@ -392,13 +392,21 @@ pub(crate) mod walk;
 #[cfg(all(test, feature = "native-cuda"))]
 pub(crate) mod window_parity;
 
-/// Shared exact-batch row contract. Up to this many rows the shared decode paths use
+/// Shared exact direct-launch row contract. Up to this many rows the shared decode paths use
 /// row-invariant arithmetic proven bit-exact against one-row serial execution (the
 /// multi-column decode matvec covers 1..=8 columns and the fused SwiGLU q8 kernel covers
 /// 1..=8 slots). Every row-dependent decode threshold stays at or below this width until a
-/// backend conformance test extends the contract. Shared decode windows chunk larger totals
-/// into sub-windows of at most this many rows, so no shared-window caller can bypass it.
+/// backend conformance test extends the contract. Caller windows are sized at runtime; each
+/// executor chunks them at its own qualified `direct_window_rows` width, so a larger caller
+/// window never widens a device launch without evidence.
 pub(crate) const EXACT_BATCH_ROWS: usize = 8;
+
+/// Resolve a runtime caller/plan request to the direct width currently qualified for exact
+/// composed execution. This is deliberately a clamp, not a scheduler window limit: callers may
+/// request more rows and chunk them, while an unqualified direct launch can never grow implicitly.
+pub(crate) fn qualified_direct_rows(requested: usize) -> usize {
+    requested.clamp(1, EXACT_BATCH_ROWS)
+}
 
 /// The phase clock of a step: the device time and the host time of each phase, one shared
 /// timing event behind every mark. The clock itself builds with the CUDA backend; the phases

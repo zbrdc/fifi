@@ -342,6 +342,8 @@ pub(crate) struct NemotronFork<S> {
     spec: NemotronExecSpec,
     capacity: u32,
     shared: Rc<NemotronShared<S>>,
+    /// Direct exact-body width inherited by every session forked from this stack.
+    direct_window_rows: usize,
 }
 
 impl<S: WeightSource> NemotronFork<S> {
@@ -362,7 +364,14 @@ impl<S: WeightSource> NemotronFork<S> {
             next_id: None,
             greedy_head_control: GreedyHeadControl::new(),
             resident_guard_fired: false,
+            direct_window_rows: self.direct_window_rows,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_direct_window_rows_for_test(&mut self, rows: usize) {
+        assert!((1..=crate::family::step::EXACT_BATCH_ROWS).contains(&rows));
+        self.direct_window_rows = rows;
     }
 }
 
@@ -383,6 +392,8 @@ pub struct NemotronStack<S> {
     next_id: Option<u32>,
     greedy_head_control: GreedyHeadControl,
     resident_guard_fired: bool,
+    /// The qualified direct exact-body width; the executor chunks larger caller windows here.
+    direct_window_rows: usize,
 }
 
 fn visit_slots(spec: &NemotronExecSpec) -> Vec<Option<usize>> {
@@ -487,6 +498,7 @@ impl<S: WeightSource> NemotronStack<S> {
             next_id: None,
             greedy_head_control: GreedyHeadControl::new(),
             resident_guard_fired: false,
+            direct_window_rows: crate::family::step::EXACT_BATCH_ROWS,
         })
     }
 
@@ -495,6 +507,7 @@ impl<S: WeightSource> NemotronStack<S> {
             spec: self.spec.clone(),
             capacity: self.pristine.capacity,
             shared: Rc::clone(&self.shared),
+            direct_window_rows: self.direct_window_rows,
         }
     }
 
@@ -504,6 +517,18 @@ impl<S: WeightSource> NemotronStack<S> {
         let mut part = self.fork_handle().new_stack()?;
         part.greedy_head_control = self.greedy_head_control;
         Ok(part)
+    }
+
+    /// The direct exact-body width qualified for this stack. Callers chunk larger windows at
+    /// this runtime value rather than at a scheduler-global row count.
+    pub(crate) fn direct_window_rows(&self) -> usize {
+        self.direct_window_rows
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_direct_window_rows_for_test(&mut self, rows: usize) {
+        assert!((1..=crate::family::step::EXACT_BATCH_ROWS).contains(&rows));
+        self.direct_window_rows = rows;
     }
 
     /// True when this stack can step several session parts together exactly (no hybrid tier).
@@ -677,21 +702,20 @@ impl<S: WeightSource> NemotronStack<S> {
         need_logits: &[bool],
     ) -> Result<(), EngError> {
         let n = parts.len();
-        if n == 0
-            || n > crate::family::step::EXACT_BATCH_ROWS
-            || tokens.len() != n
-            || need_logits.len() != n
-        {
-            return Err(invalid(
-                "exact batch needs 1..=8 parts with matching tokens and head modes",
-            ));
+        let direct = parts.first().map_or(0, |part| part.direct_window_rows);
+        if n == 0 || n > direct || tokens.len() != n || need_logits.len() != n {
+            return Err(invalid(&format!(
+                "exact batch needs 1..={direct} parts with matching tokens and head modes"
+            )));
         }
         let shared = Rc::clone(&parts[0].shared);
         let spec = parts[0].spec.clone();
         if shared.hybrid.borrow().is_some()
-            || parts
-                .iter()
-                .any(|part| !Rc::ptr_eq(&part.shared, &shared) || part.spec != spec)
+            || parts.iter().any(|part| {
+                !Rc::ptr_eq(&part.shared, &shared)
+                    || part.spec != spec
+                    || part.direct_window_rows != direct
+            })
         {
             return Err(invalid(
                 "exact batch requires non-hybrid parts of one stack",

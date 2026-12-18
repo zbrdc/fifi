@@ -774,9 +774,23 @@ mod device {
             sessions: &mut [&mut BoltSession],
             tokens: &[u32],
         ) -> Result<Vec<Vec<f32>>, EngError> {
-            let seqs: Vec<&BoltSeq> = sessions.iter().map(|session| &session.seq).collect();
-            let positions: Vec<usize> = sessions.iter().map(|session| session.pos).collect();
-            let rows = self.model.decode_rows(&seqs, tokens, &positions)?;
+            let direct = self.model.direct_window_rows();
+            let mut rows = Vec::with_capacity(sessions.len());
+            for (start, len) in crate::family::window::window_chunk_ranges(sessions.len(), direct) {
+                let end = start + len;
+                let seqs: Vec<&BoltSeq> = sessions[start..end]
+                    .iter()
+                    .map(|session| &session.seq)
+                    .collect();
+                let positions: Vec<usize> = sessions[start..end]
+                    .iter()
+                    .map(|session| session.pos)
+                    .collect();
+                rows.extend(
+                    self.model
+                        .decode_rows(&seqs, &tokens[start..end], &positions)?,
+                );
+            }
             for session in sessions.iter_mut() {
                 session.pos += 1;
             }
@@ -795,11 +809,25 @@ mod device {
             tokens: &[u32],
             samplers: &[&crate::family::sampler::Sampler],
         ) -> Result<Vec<u32>, EngError> {
-            let seqs: Vec<&BoltSeq> = sessions.iter().map(|session| &session.seq).collect();
-            let positions: Vec<usize> = sessions.iter().map(|session| session.pos).collect();
-            let drawn = self
-                .model
-                .decode_rows_draw(&seqs, tokens, &positions, samplers)?;
+            let direct = self.model.direct_window_rows();
+            let mut drawn = Vec::with_capacity(sessions.len());
+            for (start, len) in crate::family::window::window_chunk_ranges(sessions.len(), direct) {
+                let end = start + len;
+                let seqs: Vec<&BoltSeq> = sessions[start..end]
+                    .iter()
+                    .map(|session| &session.seq)
+                    .collect();
+                let positions: Vec<usize> = sessions[start..end]
+                    .iter()
+                    .map(|session| session.pos)
+                    .collect();
+                drawn.extend(self.model.decode_rows_draw(
+                    &seqs,
+                    &tokens[start..end],
+                    &positions,
+                    &samplers[start..end],
+                )?);
+            }
             for session in sessions.iter_mut() {
                 session.pos += 1;
             }

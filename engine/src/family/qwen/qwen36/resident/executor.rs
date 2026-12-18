@@ -1900,6 +1900,13 @@ impl WindowRows for Q36Executor {
     type Permit = GrowthPermit;
     const OPERATION: &'static str = <Q36Step<'_> as TokenStepper>::OPERATION;
 
+    /// The resident host/compiled row bodies have no composed >8-row qualification. Keep this
+    /// family fail-closed at the shared direct contract while pooled/device families chunk inside
+    /// their own runtime capability.
+    fn window_row_limit(&self) -> usize {
+        crate::family::step::qualified_direct_rows(self.max_seqs)
+    }
+
     fn atomic_window(&self) -> bool {
         true
     }

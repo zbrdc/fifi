@@ -343,6 +343,7 @@ impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
             return Ok(results);
         }
         let count = sessions.len();
+        let direct = sessions[0].stack.direct_window_rows();
         let mut results: Vec<Option<Result<DecodeBatch, EngError>>> =
             (0..count).map(|_| None).collect();
         let mut active = Vec::with_capacity(count);
@@ -359,8 +360,8 @@ impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
                 }
             }
         }
-        while !active.is_empty() {
-            let take = active.len().min(crate::family::step::EXACT_BATCH_ROWS);
+        let chunks = crate::family::window::window_chunk_ranges(active.len(), direct);
+        for (_, take) in chunks {
             let chunk: Vec<(usize, PendingDecode)> = active.drain(..take).collect();
             let mut forward_errors: Vec<Option<EngError>> =
                 (0..chunk.len()).map(|_| None).collect();
@@ -1063,7 +1064,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_window_chunks_more_than_eight_sessions_exactly() {
+    fn decode_window_chunks_above_the_runtime_direct_width_exactly() {
         let prompts: Vec<Vec<u32>> = (0..10)
             .map(|index| match index % 4 {
                 0 => vec![0],
@@ -1078,6 +1079,11 @@ mod tests {
         let mut sessions = vec![first];
         for _ in 1..10 {
             sessions.push(exec.new_session().unwrap());
+        }
+        // Ten caller rows exercise a runtime direct width other than the historical eight.
+        exec.fork.set_direct_window_rows_for_test(3);
+        for session in &mut sessions {
+            session.stack.set_direct_window_rows_for_test(3);
         }
         let mut solos: Vec<_> = prompts
             .iter()

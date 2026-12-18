@@ -2729,6 +2729,14 @@ impl<'a> QwenResidentStep<'a> {
         &self.logits_bytes
     }
 
+    /// The direct width admitted by this step's prefill arena, capped at the currently
+    /// qualified composed trunk width. Larger caller windows are chunked exactly by the host.
+    pub(super) fn direct_window_rows(&self) -> usize {
+        self.prefill.as_ref().map_or(1, |arena| {
+            crate::family::step::qualified_direct_rows(arena.m_sess())
+        })
+    }
+
     /// Whether this step can run batched multi-sequence decode windows (enabled by default;
     /// opt-out via `Q36_BATCHED_WINDOW=0`/`false`/`off`/`no`).
     pub(super) fn can_batch_window(&self) -> bool {
@@ -2737,10 +2745,7 @@ impl<'a> QwenResidentStep<'a> {
             return false;
         }
         self.batched_window
-            && self
-                .prefill
-                .as_ref()
-                .is_some_and(|a| a.m_sess() >= crate::family::decode_step::window::WINDOW_MAX_ROWS)
+            && self.direct_window_rows() >= 2
             && self.layout == WeightLayout::Native
             && matches!(
                 self.globals.embed,
@@ -2759,17 +2764,15 @@ impl<'a> QwenResidentStep<'a> {
             && !super::super::trace::trace_enabled()
     }
 
-    /// Steps two or more sequence parts together in batched windows of up to 16 rows and draws
-    /// each sequence's next token on the device from its own sampler.
+    /// Steps two or more sequence parts together in exact chunks at the runtime direct width
+    /// and draws each sequence's next token on the device from its own sampler.
     pub(super) fn step_parts_drawn_impl(
         &mut self,
         parts: &mut [&mut seq_part::SeqPart<'a>],
         tokens: &[u32],
         samplers: &[&Sampler],
     ) -> Result<Vec<u32>, EngError> {
-        use crate::family::decode_step::window::{
-            WINDOW_MAX_ROWS, WindowScratch, window_chunk_ranges,
-        };
+        use crate::family::decode_step::window::{WindowScratch, window_chunk_ranges};
 
         let total = parts.len();
         if total < 2 || total != tokens.len() || total != samplers.len() {
@@ -2827,17 +2830,23 @@ impl<'a> QwenResidentStep<'a> {
         }
         let delta_layers = self.state.layout().delta.layers;
         let attn_layers = self.state.layout().kv.layers;
+        let direct = self.direct_window_rows();
+        if direct < 2 {
+            return Err(EngError::BadRequest(
+                "a batched window needs a direct width of at least two rows".into(),
+            ));
+        }
         WindowScratch::ensure(
             &mut self.window,
             self.context,
-            total.min(WINDOW_MAX_ROWS),
+            total.min(direct),
             self.rules.sampler_vocab,
             head.n_rows(),
             delta_layers,
             attn_layers,
         )?;
         let mut drawn = Vec::with_capacity(total);
-        for (start, len) in window_chunk_ranges(total) {
+        for (start, len) in window_chunk_ranges(total, direct) {
             let chunk = self.step_window_sub(
                 &mut parts[start..start + len],
                 &ids_i32[start..start + len],

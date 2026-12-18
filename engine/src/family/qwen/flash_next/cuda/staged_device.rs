@@ -425,6 +425,10 @@ impl FlashStateDevice for GgufCardDevice<'_> {
         self.step.step().gguf_decode_step() && self.step.step().rows >= 2
     }
 
+    fn direct_window_rows(&self) -> usize {
+        self.step.step().rows
+    }
+
     fn step_parts<F: TokenFeeds>(
         &mut self,
         parts: &mut [&mut Self::StatePart],

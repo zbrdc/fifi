@@ -605,6 +605,13 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     fn batched(&self) -> bool {
         false
     }
+    /// The largest direct multi-row body this host has qualified. [`PooledSessions`] chunks a
+    /// larger caller window into exact pieces at this runtime width before calling
+    /// [`Self::step_parts_drawn`]. The conservative default is two rows; batched hosts declare
+    /// their own proven width.
+    fn direct_window_rows(&self) -> usize {
+        2
+    }
     /// Steps every part once with its token in one batched body, and draws the next token of
     /// each part from its own sampler on the device, in order. Called with two or more parts,
     /// each of which is out of the step (the step runs no part of its own). An error leaves
@@ -5353,8 +5360,8 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         batch
     }
 
-    /// A host with a batched body steps the window's rows in one step through the shared window
-    /// driver; any other host runs the rows one after another on the shared step, each through
+    /// A host with a batched body steps the window's rows through the shared window driver in
+    /// exact direct-width chunks; any other host runs the rows one after another on the shared step, each through
     /// the single-row decode. Either way a row's tokens are the ones the same request gets
     /// alone. A failed row is its own error; the step's state of that row is poisoned and the
     /// worker resets it.
@@ -5927,7 +5934,7 @@ impl<E: PartHost> TokenStepper for RowStep<'_, E> {
 }
 
 /// The window seam: the sessions of a pooled engine are the rows of a window, and a host that
-/// supplies [`PartHost::step_parts_drawn`] steps them in one body.
+/// supplies [`PartHost::step_parts_drawn`] steps them in exact direct-width bodies.
 impl<E: PartHost> WindowRows for PooledSessions<E> {
     type Stepper<'a>
         = RowStep<'a, E>
@@ -6055,7 +6062,24 @@ impl<E: PartHost> WindowRows for PooledSessions<E> {
                 message: "the session's sequence part is missing".to_owned(),
             })?);
         }
-        self.step.step_parts_drawn(&mut parts, tokens, samplers)
+        let direct = self.step.direct_window_rows();
+        if direct < 2 {
+            return Err(EngError::Backend {
+                operation: "pooled sessions",
+                message: "a batched host direct window width must be at least two".to_owned(),
+            });
+        }
+        let mut drawn = Vec::with_capacity(tokens.len());
+        for (start, len) in crate::family::window::window_chunk_ranges(tokens.len(), direct) {
+            let end = start + len;
+            let chunk = self.step.step_parts_drawn(
+                &mut parts[start..end],
+                &tokens[start..end],
+                &samplers[start..end],
+            )?;
+            drawn.extend(chunk);
+        }
+        Ok(drawn)
     }
 }
 
@@ -6224,6 +6248,8 @@ mod tests {
         running: FakePart,
         /// The cells of the parts of each batched step.
         batches: Vec<Vec<usize>>,
+        /// Runtime direct width exposed to the pooled window chunker.
+        direct_rows: usize,
         /// Fails the finish of a save on this call of it, counting from one.
         fail_save_on: Option<usize>,
         saves: usize,
@@ -6307,6 +6333,7 @@ mod tests {
                     graph_invalidations: 0,
                 },
                 batches: Vec::new(),
+                direct_rows: 2,
                 fail_save_on: None,
                 saves: 0,
                 fail_grow: false,
@@ -6944,6 +6971,10 @@ mod tests {
 
         fn batched(&self) -> bool {
             true
+        }
+
+        fn direct_window_rows(&self) -> usize {
+            self.direct_rows
         }
 
         fn step_parts_drawn(
@@ -7677,6 +7708,27 @@ mod tests {
         // The prompt [5] runs into EOS (9) mid-window: 6, 7, 8, 9.
         assert_eq!(got[1].last(), Some(&EOS));
         assert!(!engine.step.batches.is_empty(), "the rows were batched");
+    }
+
+    #[test]
+    fn pooled_window_uses_the_host_runtime_direct_width() {
+        let (mut engine, first) = engine(5);
+        engine.step.direct_rows = 3;
+        let prompts = [1u32, 2, 3, 4, 5];
+        let mut sessions = vec![prefilled(&mut engine, first, &[prompts[0]])];
+        for &token in &prompts[1..] {
+            sessions.push(next_session(&mut engine, &[token]));
+        }
+        let mut generations: Vec<_> = (0..prompts.len()).map(|_| generation(2)).collect();
+        let mut rows: Vec<_> = sessions.iter_mut().collect();
+        let mut gens: Vec<_> = generations.iter_mut().collect();
+        let batches = window(&mut engine, &mut rows, &mut gens);
+        assert_eq!(batches.len(), prompts.len());
+        let widths: Vec<usize> = engine.step.batches.iter().map(Vec::len).collect();
+        assert_eq!(widths, vec![3, 2]);
+        for (batch, &token) in batches.iter().zip(&prompts) {
+            assert_eq!(batch.as_ref().unwrap().tokens, vec![next_of(token)]);
+        }
     }
 
     #[test]

@@ -6040,6 +6040,10 @@ mod exact_batch_contract_tests {
     #[test]
     fn shared_row_dispatch_never_exceeds_the_proven_exact_batch() {
         assert_eq!(EXACT_BATCH_ROWS, 8);
+        assert_eq!(crate::family::step::qualified_direct_rows(1), 1);
+        assert_eq!(crate::family::step::qualified_direct_rows(3), 3);
+        assert_eq!(crate::family::step::qualified_direct_rows(8), 8);
+        assert_eq!(crate::family::step::qualified_direct_rows(16), 8);
         assert_eq!(VERIFY_WINDOW_ROWS, EXACT_BATCH_ROWS);
         #[cfg(feature = "native-cuda")]
         assert_eq!(MATVEC_ROWS, EXACT_BATCH_ROWS);

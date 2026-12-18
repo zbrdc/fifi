@@ -316,6 +316,10 @@ impl crate::family::pooled_sessions::PartHost for QwenResidentStep<'static> {
         self.can_batch_window()
     }
 
+    fn direct_window_rows(&self) -> usize {
+        QwenResidentStep::direct_window_rows(self)
+    }
+
     fn step_parts_drawn(
         &mut self,
         parts: &mut [&mut Self::Part],

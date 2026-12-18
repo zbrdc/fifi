@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::family::decode_step::window::{
-    WINDOW_MAX_ROWS, WindowScratch, batched_window_enabled, window_chunk_ranges,
+    WindowScratch, batched_window_enabled, window_chunk_ranges,
 };
 use crate::family::kv_format::KvTransformMeta;
 use crate::family::mem::resource_ledger::{PooledKvBackingSummary, ResourceLedger};
@@ -1091,13 +1091,24 @@ impl LoopStep<'_> {
         Ok(n)
     }
 
-    /// Whether this step can run batched multi-sequence decode windows (exact chunks of at most
-    /// eight rows per trunk pass). Opt out with `FIFI_STEP_BATCHED_WINDOW=0`.
+    /// The direct trunk width qualified for this step. Planned opens derive it from the
+    /// memory-funded session count; direct opens retain the currently qualified composed width.
+    /// The pooled host chunks larger caller windows exactly at this value.
+    pub(crate) fn direct_window_rows(&self) -> usize {
+        crate::family::step::qualified_direct_rows(
+            self.funded_sessions
+                .unwrap_or(crate::family::step::EXACT_BATCH_ROWS),
+        )
+    }
+
+    /// Whether this step can run batched multi-sequence decode windows. Opt out with
+    /// `FIFI_STEP_BATCHED_WINDOW=0`.
     pub(crate) fn can_batch_window(&self) -> bool {
         let (ad, dd) = (self.attn_dims, self.delta_dims);
         let dims = [ad.heads, ad.kv_heads, ad.head_dim, dd.key_dim, dd.value_dim];
         let flags = [self.q8_kv, self.batched_window, self.dq, self.exact_chunks];
-        self.check_sessions().is_ok()
+        self.direct_window_rows() >= 2
+            && self.check_sessions().is_ok()
             && step_can_batch_window_caps(
                 &self.spec,
                 &self.layers,
@@ -1109,8 +1120,8 @@ impl LoopStep<'_> {
             )
     }
 
-    /// Steps two or more inactive sequence parts together in exact batched windows of at most eight rows and
-    /// draws each sequence's next token on the device from its own sampler.
+    /// Steps two or more inactive sequence parts together in exact chunks at the runtime direct
+    /// width and draws each sequence's next token on the device from its own sampler.
     pub(crate) fn step_parts_drawn<F>(
         &mut self,
         parts: &mut [&mut LoopPart],
@@ -1132,23 +1143,29 @@ impl LoopStep<'_> {
             tokens,
             samplers.len(),
         )?;
+        let direct = self.direct_window_rows();
+        if direct < 2 {
+            return Err(EngError::BadRequest(
+                "a batched window needs a direct width of at least two rows".into(),
+            ));
+        }
         WindowScratch::ensure(
             &mut self.window,
             &self.ctx,
-            total.min(WINDOW_MAX_ROWS),
+            total.min(direct),
             sampler_vocab,
             self.head.n_rows(),
             self.spec.delta_slots,
             self.spec.attend_slots,
         )?;
         if !self.q8_kv && self.window_kv_scratch.is_none() {
-            let kv_bytes = WINDOW_MAX_ROWS * self.spec.heads_kv * self.spec.head_dim * F32;
+            let kv_bytes = direct * self.spec.heads_kv * self.spec.head_dim * F32;
             let a = OnDevice(&self.ctx);
             self.window_kv_scratch = Some((a.zeroed(kv_bytes)?, a.zeroed(kv_bytes)?));
         }
 
         let mut drawn = Vec::with_capacity(total);
-        for (start, len) in window_chunk_ranges(total) {
+        for (start, len) in window_chunk_ranges(total, direct) {
             let chunk_embeds = gather_embeds(&tokens[start..start + len])?;
             let chunk = self.step_window_sub(
                 &mut parts[start..start + len],

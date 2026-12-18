@@ -396,6 +396,11 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     fn batched(&self) -> bool {
         false
     }
+    /// The largest direct multi-row body this device has qualified. The pooled host chunks
+    /// larger caller windows exactly at this runtime width.
+    fn direct_window_rows(&self) -> usize {
+        2
+    }
     /// Steps two or more inactive parts together and draws each sequence's next token from its own
     /// sampler.
     fn step_parts_drawn(
@@ -1575,6 +1580,10 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
 
     fn batched(&self) -> bool {
         self.stepper.device().batched()
+    }
+
+    fn direct_window_rows(&self) -> usize {
+        self.stepper.device().direct_window_rows()
     }
 
     fn step_parts_drawn(

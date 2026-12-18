@@ -2,8 +2,8 @@
 //!
 //! A pooled resident step that implements [`crate::family::pooled_sessions::PartHost::step_parts_drawn`]
 //! lazily allocates one [`WindowScratch`] when the first multi-sequence window arrives (zero
-//! device overhead when only one sequence is served), grows it up to [`WINDOW_MAX_ROWS`] rows,
-//! and reuses the logits, draw, pointer-table and status buffers across every window without
+//! device overhead when only one sequence is served), grows it to the runtime row limit, and
+//! reuses the logits, draw, pointer-table and status buffers across every window without
 //! per-step allocations.
 
 use crate::EngError;
@@ -18,7 +18,7 @@ use crate::kernels::cuda::{
     },
 };
 
-pub(crate) use crate::family::window::{WINDOW_MAX_ROWS, window_chunk_ranges};
+pub(crate) use crate::family::window::window_chunk_ranges;
 
 /// Environment switch for Qwen3.6 batched multi-sequence decode windows (enabled by default;
 /// set `Q36_BATCHED_WINDOW=0` / `false` / `off` / `no` to fall back to time-sliced decode).
@@ -30,12 +30,13 @@ pub(crate) fn batched_window_enabled(value: Option<&str>) -> bool {
     value.is_none_or(|raw| crate::env_switch::parse_bool_word(raw, true) != Some(false))
 }
 
-/// Capacity rung for [`WindowScratch`]: 4 or 8 rows so modest concurrency pays only for what
-/// it uses and never reallocates while staying inside a rung.
-pub(crate) fn window_capacity(rows: usize) -> usize {
-    rows.clamp(2, WINDOW_MAX_ROWS)
-        .next_power_of_two()
-        .clamp(4, WINDOW_MAX_ROWS)
+/// Capacity rung for [`WindowScratch`]: the smallest power of two that covers the runtime
+/// request, with a four-row minimum so modest concurrency pays only for what it uses.
+pub(crate) fn window_capacity(rows: usize) -> Result<usize, EngError> {
+    rows.max(2)
+        .checked_next_power_of_two()
+        .map(|cap| cap.max(4))
+        .ok_or_else(|| EngError::MemoryPlan("window scratch: row capacity overflows".into()))
 }
 
 /// Computes whether a lazily allocated packed KV slot-table buffer needs allocation or growth.
@@ -75,7 +76,7 @@ pub(crate) struct WindowScratch {
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 impl WindowScratch {
-    /// Allocates reusable scratch for up to `cap` rows (at most [`WINDOW_MAX_ROWS`]).
+    /// Allocates reusable scratch for up to the runtime `rows` request.
     pub(crate) fn new(
         ctx: &CudaContext,
         rows: usize,
@@ -84,7 +85,7 @@ impl WindowScratch {
         delta_layers: usize,
         attn_layers: usize,
     ) -> Result<Self, EngError> {
-        let cap = window_capacity(rows);
+        let cap = window_capacity(rows)?;
         let logits_bytes = cap
             .checked_mul(head_rows)
             .and_then(|n| n.checked_mul(size_of::<f32>()))
@@ -143,8 +144,9 @@ impl WindowScratch {
         Ok(())
     }
 
-    /// Ensures `slot` holds a [`WindowScratch`] covering at least `rows` rows (in
-    /// `1..=WINDOW_MAX_ROWS`), freeing any smaller rung first to avoid transient double allocation.
+    /// Ensures `slot` holds a [`WindowScratch`] covering at least `rows` rows, freeing any
+    /// smaller rung first to avoid transient double allocation. The caller's runtime window
+    /// limit bounds `rows`; this allocator adds no separate global cap.
     pub(crate) fn ensure<'a>(
         slot: &'a mut Option<Self>,
         ctx: &CudaContext,
@@ -154,10 +156,10 @@ impl WindowScratch {
         delta_layers: usize,
         attn_layers: usize,
     ) -> Result<&'a Self, EngError> {
-        if rows == 0 || rows > WINDOW_MAX_ROWS {
-            return Err(EngError::BadRequest(format!(
-                "window scratch takes 1 to {WINDOW_MAX_ROWS} rows, got {rows}"
-            )));
+        if rows == 0 {
+            return Err(EngError::BadRequest(
+                "window scratch needs at least one row".into(),
+            ));
         }
         if slot.as_ref().is_none_or(|buf| buf.cap < rows) {
             *slot = None;
@@ -195,57 +197,27 @@ mod tests {
     }
 
     #[test]
-    fn window_chunks_never_strand_a_single_row_above_max() {
-        assert_eq!(window_chunk_ranges(0), vec![]);
-        assert_eq!(window_chunk_ranges(1), vec![(0, 1)]);
-        assert_eq!(window_chunk_ranges(2), vec![(0, 2)]);
-        assert_eq!(window_chunk_ranges(8), vec![(0, 8)]);
-        assert_eq!(window_chunk_ranges(9), vec![(0, 7), (7, 2)]);
-        assert_eq!(window_chunk_ranges(16), vec![(0, 8), (8, 8)]);
-        assert_eq!(window_chunk_ranges(17), vec![(0, 8), (8, 7), (15, 2)]);
-        assert_eq!(window_chunk_ranges(18), vec![(0, 8), (8, 8), (16, 2)]);
-        assert_eq!(
-            window_chunk_ranges(32),
-            vec![(0, 8), (8, 8), (16, 8), (24, 8)]
-        );
-        assert_eq!(
-            window_chunk_ranges(33),
-            vec![(0, 8), (8, 8), (16, 8), (24, 7), (31, 2)]
-        );
-        for total in 2..=64 {
-            let chunks = window_chunk_ranges(total);
-            let sum: usize = chunks.iter().map(|&(_, len)| len).sum();
-            assert_eq!(sum, total);
-            assert!(
-                chunks
-                    .iter()
-                    .all(|&(_, len)| (2..=WINDOW_MAX_ROWS).contains(&len))
-            );
+    fn window_chunks_honor_every_runtime_limit_without_stranding_a_single_row() {
+        for max_rows in [1usize, 2, 3, 4, 5, 8, 16, 31] {
+            assert_eq!(window_chunk_ranges(0, max_rows), vec![]);
+            for total in 1..=64usize {
+                let chunks = window_chunk_ranges(total, max_rows);
+                assert_eq!(chunks.iter().map(|&(_, len)| len).sum::<usize>(), total);
+                assert!(chunks.iter().all(|&(_, len)| len > 0 && len <= max_rows));
+                assert_eq!(chunks.first().map(|&(start, _)| start), Some(0));
+                for pair in chunks.windows(2) {
+                    assert_eq!(pair[0].0 + pair[0].1, pair[1].0);
+                }
+                if max_rows > 1 && total > max_rows {
+                    assert!(chunks.last().is_some_and(|&(_, len)| len >= 2));
+                }
+            }
         }
-    }
-
-    #[test]
-    fn window_contract_is_the_shared_exact_eight_row_bound() {
-        assert_eq!(WINDOW_MAX_ROWS, crate::family::step::rows::EXACT_BATCH_ROWS);
-        assert_eq!(WINDOW_MAX_ROWS, 8);
-        for total in 1..=64 {
-            let chunks = window_chunk_ranges(total);
-            assert!(
-                chunks.iter().all(|&(_, len)| len <= WINDOW_MAX_ROWS),
-                "total {total} crossed the exact window bound: {chunks:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn window_capacity_uses_power_of_two_rungs_up_to_max() {
-        assert_eq!(window_capacity(2), 4);
-        assert_eq!(window_capacity(4), 4);
-        assert_eq!(window_capacity(5), 8);
-        assert_eq!(window_capacity(8), 8);
-        assert_eq!(window_capacity(9), 8);
-        assert_eq!(window_capacity(16), 8);
-        assert_eq!(window_capacity(32), 8);
+        assert_eq!(window_chunk_ranges(9, 8), vec![(0, 7), (7, 2)]);
+        assert_eq!(window_chunk_ranges(17, 8), vec![(0, 8), (8, 7), (15, 2)]);
+        assert_eq!(window_chunk_ranges(17, 16), vec![(0, 15), (15, 2)]);
+        assert_eq!(window_chunk_ranges(5, 3), vec![(0, 3), (3, 2)]);
+        assert_eq!(window_chunk_ranges(3, 1), vec![(0, 1), (1, 1), (2, 1)]);
     }
 
     #[test]
@@ -259,7 +231,6 @@ mod tests {
             packed_kv_table_needed_bytes(None, 10, row_bytes).unwrap(),
             Some(10 * row_bytes)
         );
-        // Reuse when existing allocation already covers the requested layer count.
         assert_eq!(
             packed_kv_table_needed_bytes(Some(10 * row_bytes), 10, row_bytes).unwrap(),
             None
@@ -268,11 +239,23 @@ mod tests {
             packed_kv_table_needed_bytes(Some(10 * row_bytes), 6, row_bytes).unwrap(),
             None
         );
-        // Reallocate when reused across a larger attn_layers count (NB2 guard).
         assert_eq!(
             packed_kv_table_needed_bytes(Some(10 * row_bytes), 16, row_bytes).unwrap(),
             Some(16 * row_bytes)
         );
         assert!(packed_kv_table_needed_bytes(None, usize::MAX, row_bytes).is_err());
+    }
+
+    #[test]
+    fn window_capacity_uses_dynamic_power_of_two_rungs() {
+        assert_eq!(window_capacity(1).unwrap(), 4);
+        assert_eq!(window_capacity(2).unwrap(), 4);
+        assert_eq!(window_capacity(4).unwrap(), 4);
+        assert_eq!(window_capacity(5).unwrap(), 8);
+        assert_eq!(window_capacity(8).unwrap(), 8);
+        assert_eq!(window_capacity(9).unwrap(), 16);
+        assert_eq!(window_capacity(16).unwrap(), 16);
+        assert_eq!(window_capacity(17).unwrap(), 32);
+        assert!(window_capacity(usize::MAX).is_err());
     }
 }

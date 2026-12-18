@@ -491,6 +491,10 @@ pub(crate) trait FlashStateDevice: TokenDevice {
     fn batched(&self) -> bool {
         false
     }
+    /// The allocated direct GGUF decode width; the pooled host chunks larger windows exactly.
+    fn direct_window_rows(&self) -> usize {
+        2
+    }
     /// Steps `m` inactive state parts together, one token and position per row, and draws each
     /// row's next token from its sampler.
     #[allow(clippy::too_many_arguments)]
@@ -1126,6 +1130,10 @@ where
 
     fn batched(&self) -> bool {
         self.driver.device.batched()
+    }
+
+    fn direct_window_rows(&self) -> usize {
+        self.driver.device.direct_window_rows()
     }
 
     fn step_parts_drawn(
