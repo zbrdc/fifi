@@ -429,14 +429,32 @@ async fn serve_sensenova(
     (engine, address, server)
 }
 
-/// The `fifi_sched_windows_total` values of a `/metrics` body, summed over its label sets.
-fn window_totals(metrics: &str) -> u64 {
-    metrics
+/// The drafter's summary in a leg's output. The executor prints
+/// `speculate: spec: windows=W … accepted=A emitted=E …` at a boundary once its window count is
+/// above zero. The served SenseNova path is the pooled card step, which admits requests while
+/// leaving `fifi_sched_windows_total` at zero (measured on the admitted CUDA device, 2026-12-18),
+/// so this line is the one measure of the draft step that a leg's output holds.
+#[derive(Debug, PartialEq, Eq)]
+struct SpecTotals {
+    windows: u64,
+    accepted: u64,
+    emitted: u64,
+}
+
+/// `None` when the output holds no summary line, or one that lacks a field.
+fn spec_totals(output: &str) -> Option<SpecTotals> {
+    let line = output
         .lines()
-        .filter(|line| line.starts_with("fifi_sched_windows_total"))
-        .filter_map(|line| line.rsplit_once(' ').map(|(_, value)| value))
-        .filter_map(|value| value.trim().parse::<u64>().ok())
-        .sum()
+        .find(|line| line.contains("speculate: spec: windows="))?;
+    let field = |name: &str| {
+        line.split_whitespace()
+            .find_map(|word| word.strip_prefix(name)?.parse::<u64>().ok())
+    };
+    Some(SpecTotals {
+        windows: field("windows=")?,
+        accepted: field("accepted=")?,
+        emitted: field("emitted=")?,
+    })
 }
 
 /// The JSON after the sentinel in one leg's output, without the leg's name.
@@ -457,7 +475,7 @@ fn leg_result(output: &str) -> Value {
 /// One leg, in the process the parent spawned: the real server over `SENSENOVA_GGUF`, the same two
 /// seeded requests (`/v1/completions` with logprobs, `/v1/chat/completions`), and the leg's
 /// outcome after the sentinel: tokens, logprobs and text of the completion, text and token count of
-/// the chat reply, and the decode windows the executor counted for all of it.
+/// the chat reply.
 async fn twin_leg() {
     let leg = std::env::var(TWIN_LEG).unwrap_or_else(|_| panic!("{TWIN_LEG} must name the leg"));
     let gguf = required(SENSENOVA_GGUF);
@@ -491,8 +509,6 @@ async fn twin_leg() {
         }),
     )
     .await;
-    let metrics = send(address, "GET", "/metrics", None).await;
-    let windows = window_totals(&metrics);
     let choice = &completion["choices"][0];
     assert!(
         choice["text"].is_string(),
@@ -506,7 +522,6 @@ async fn twin_leg() {
         chat["choices"][0]["message"]["content"].is_string(),
         "no chat text: {chat}"
     );
-    assert!(windows > 0, "no decode window was counted: {metrics}");
     println!(
         "{TWIN_SENTINEL} {}",
         json!({
@@ -522,7 +537,6 @@ async fn twin_leg() {
                 "finish_reason": chat["choices"][0]["finish_reason"],
                 "completion_tokens": chat["usage"]["completion_tokens"],
             },
-            "windows": windows,
         })
     );
     server.abort();
@@ -538,9 +552,11 @@ async fn twin_leg() {
 /// A draft step may change how many tokens one decode call commits, never which tokens: the
 /// request's seed fixes the sampler's draws and a draft token is accepted only against the
 /// target's own logits, so the completion's tokens, logprobs and text and the chat reply's text
-/// and token count are the same in both legs. The `on` leg must have run strictly fewer decode
-/// windows (`fifi_sched_windows_total`) and must show the draft step's own two lines; a leg that
-/// ran zero tests cannot pass.
+/// and token count are the same in both legs. The `on` leg must show the draft step's own two
+/// lines, and its summary line must count accepted draft tokens: every accepted draft is a token
+/// the target committed without a decode step of its own. The served path is the pooled card step,
+/// which counts no `fifi_sched_windows_total`, so the summary line is the measure. A leg that ran
+/// zero tests cannot pass.
 ///
 /// Inputs: `SENSENOVA_GGUF` (the target GGUF) and `FIFI_SENSENOVA_DFLASH2_GGUF` (the sidecar), both
 /// read here in the parent only.
@@ -601,14 +617,12 @@ async fn sensenova_dflash2_http_seeded_twin_matches_plain() {
         off["chat"], on["chat"],
         "the seeded chat reply changed under the draft step"
     );
-    let (windows_off, windows_on) = (
-        off["windows"].as_u64().expect("the off leg's windows"),
-        on["windows"].as_u64().expect("the on leg's windows"),
-    );
+    let spec = spec_totals(&outputs[1]).expect("the on leg shows no draft step summary");
     assert!(
-        windows_on < windows_off,
-        "the draft step did not shorten the decode: {windows_on} windows on, {windows_off} off"
+        spec.accepted > 0,
+        "the draft step accepted nothing: {spec:?}"
     );
+    println!("sensenova dflash2 twin: draft step {spec:?}");
     assert!(
         outputs[1].contains("DFlash2 opt-in (k=") && outputs[1].contains("speculate: "),
         "the on leg shows no draft step: {}",
@@ -622,18 +636,28 @@ async fn sensenova_dflash2_http_seeded_twin_matches_plain() {
 }
 
 #[test]
-fn window_totals_sums_the_counter_over_its_label_sets() {
-    let metrics = "# HELP fifi_sched_windows_total Decode windows submitted to the executor.\n\n# TYPE fifi_sched_windows_total counter\nfifi_sched_windows_total{engine=\"a\"} 3\nfifi_sched_windows_total{engine=\"b\"} 5\nfifi_other_total{engine=\"a\"} 99\n";
-    assert_eq!(window_totals(metrics), 8);
+fn spec_totals_reads_the_drafter_summary_line() {
+    let output = "noise\nspeculate: spec: windows=9 rows_fed=30 drafted=21 accepted=12 emitted=21 stand_down_no_draft=0 stand_down_no_room=1 acceptance=0.571 tokens_per_step=2.33 | p0=0.800,p1=0.400 | draft=1.20ms/call verify=3.40ms/call\ntest ... ok\n";
     assert_eq!(
-        window_totals("fifi_sched_windows_total{engine=\"a\"} 12.0\n"),
-        0
+        spec_totals(output),
+        Some(SpecTotals {
+            windows: 9,
+            accepted: 12,
+            emitted: 21
+        })
+    );
+    assert_eq!(spec_totals("speculate: spec: windows=4 accepted=3\n"), None);
+    assert_eq!(
+        spec_totals("fifi_sched_windows_total{engine=\"a\"} 12\n"),
+        None
     );
 }
 
 #[test]
 fn a_leg_result_is_the_sentinel_json_without_the_leg_name() {
-    let output =
-        "noise\nsensenova dflash2 twin leg: {\"leg\":\"on\",\"windows\": 9}\ntest ... ok\n";
-    assert_eq!(leg_result(output), json!({"windows": 9}));
+    let output = "noise\nsensenova dflash2 twin leg: {\"leg\":\"on\",\"chat\":{\"completion_tokens\":9}}\ntest ... ok\n";
+    assert_eq!(
+        leg_result(output),
+        json!({"chat": {"completion_tokens": 9}})
+    );
 }
