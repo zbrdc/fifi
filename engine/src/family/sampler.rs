@@ -21,11 +21,22 @@
 //!
 //! The defaults of an absent field belong to the engine, not to this module: every engine entry
 //! resolves them at start (`SamplingDefaults`): from `generation_config.json` in its model
-//! directory, from a GGUF header, or the contract values for a lone weights file. The
-//! `generation_config.json` reader takes those three members only. Every other member
-//! (`do_sample`, `repetition_penalty`, `min_p`, ...) is ignored by decision: the file is a source
-//! of three numbers, not a Hugging Face `GenerationConfig`, so `do_sample: false` with unset
-//! fields does not select greedy decoding and a file's penalty does not reach the sampler.
+//! directory, from a GGUF header, or the contract values for a lone weights file. Two policies read
+//! that file, and the switch `FIFI_SAMPLING_FILE_EXTENSIONS` picks one for the process:
+//!
+//! | Member of `generation_config.json` | Switch off (the default) | Switch on |
+//! | --- | --- | --- |
+//! | `temperature`, `top_p`, `top_k` | read; an absent key or JSON `null` keeps the contract value | the same |
+//! | `do_sample` | ignored, whatever its value or type | `false` makes the engine default greedy (`temperature` 0); `true`, an absent key or `null` change nothing; any other type is an error |
+//! | `repetition_penalty` | ignored, whatever its value or type | a finite number in `(0.0, 4.0]` is the default of a request that omits the field; an absent key or `null` keeps the neutral 1.0; any other type, or a value outside the bounds, is an error |
+//! | every other member (`min_p`, `typical_p`, `presence_penalty`, ...) | ignored | ignored |
+//!
+//! A request's field always wins: a `temperature` above 0 samples over a greedy default, and a
+//! set `repetition_penalty` replaces the file's. The off policy is the compatibility decision that
+//! the file is a source of three numbers, not a Hugging Face `GenerationConfig`; the on policy adds
+//! the two members above and nothing more. A GGUF header carries neither member under either
+//! policy. A wrong type or an out-of-bounds value is an error only under the policy that reads the
+//! member, so a file whose `do_sample` is `"maybe"` still starts with the switch off.
 
 use crate::EngError;
 use crate::checkpoint_json::UniqueValue;
@@ -41,6 +52,9 @@ use std::sync::OnceLock;
 pub(crate) const DEFAULT_TEMPERATURE: f64 = 0.7;
 
 pub(crate) const DEFAULT_TOP_P: f64 = 1.0;
+
+/// The neutral multiplicative `repetition_penalty`: a token's logit is left as it is.
+pub(crate) const DEFAULT_REPETITION_PENALTY: f64 = 1.0;
 
 /// The contract maximum for `temperature` (the canonical request encoding of `kernels/sample_canon`
 /// names the same bound; a unit test pins the two together until they share one definition).
@@ -64,11 +78,42 @@ pub(crate) const MAX_COMPLETION_LOGPROBS: u8 = 5;
 
 const MAX_FILE_BYTES: usize = 1024 * 1024;
 
+const FILE_EXTENSIONS_VAR: &str = "FIFI_SAMPLING_FILE_EXTENSIONS";
+
+/// Off until device-qualified: a seeded device run still has to show that a request relying on
+/// the file's defaults draws the tokens of an explicit request carrying the same values.
+pub(crate) fn file_extensions_qualified_default() -> bool {
+    false
+}
+
+/// The policy for a raw switch word, through the shared scoped-switch rule: while the default
+/// is off, only `1`/`true`/`on` opts in and every other word (unset, the disable words, `no`, a
+/// typo) is off. Should the default turn on, the same call applies the fail-closed rollback rule,
+/// under which an unrecognized word disables with a one-time warning instead of keeping the
+/// path armed. The raw word is a parameter, never the process environment, so the rule has a
+/// portable test: edition 2024 makes `std::env::set_var` unsafe and the crate denies `unsafe`.
+pub(crate) fn file_extensions_enabled_from(raw: Option<&str>) -> bool {
+    crate::env_switch::eval_scoped_switch(
+        FILE_EXTENSIONS_VAR,
+        raw.map(std::ffi::OsStr::new),
+        file_extensions_qualified_default(),
+    )
+}
+
+/// Whether this process reads `do_sample` and `repetition_penalty` from
+/// `generation_config.json` (`FIFI_SAMPLING_FILE_EXTENSIONS`).
+pub(crate) fn file_extensions_enabled() -> bool {
+    file_extensions_enabled_from(std::env::var(FILE_EXTENSIONS_VAR).ok().as_deref())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SamplingDefaults {
     pub(crate) temperature: f64,
     pub(crate) top_p: f64,
     pub(crate) top_k: u32,
+    /// The `repetition_penalty` of a request that omits the field. The contract value 1.0 is the
+    /// neutral penalty; a file's value reaches it only under the extensions policy.
+    pub(crate) repetition_penalty: f64,
 }
 
 impl SamplingDefaults {
@@ -76,25 +121,44 @@ impl SamplingDefaults {
         temperature: DEFAULT_TEMPERATURE,
         top_p: DEFAULT_TOP_P,
         top_k: 0,
+        repetition_penalty: DEFAULT_REPETITION_PENALTY,
     };
 
     /// The defaults of a model path that names one weights file: the contract values, with no
     /// `generation_config.json` read. A file in a directory with other models has no side file of
-    /// its own; pass the directory to use its `generation_config.json`.
+    /// its own; pass the directory to use its `generation_config.json`. The record carries the
+    /// policy of the process, which the start line quotes for every engine alike.
     pub(crate) fn of_lone_file() -> LoadedDefaults {
         LoadedDefaults {
             values: Self::CONTRACT,
             from_file: false,
+            file_extensions: file_extensions_enabled(),
         }
     }
 
-    /// Reads the defaults from `generation_config.json` in `model_dir` and reports whether the
-    /// file supplied them. An absent file, an absent key, or an explicit JSON `null` for a key
-    /// keeps the contract default of that key (a Hugging Face config carries `null` for an
-    /// unset field). A file that cannot be read, is not a regular file, is larger than 1 MiB,
-    /// is not JSON, or holds a value outside the contract bounds is an error, so a broken
-    /// checkpoint stops the engine start instead of sampling at silently different settings.
+    /// Reads the defaults from `generation_config.json` in `model_dir` under the policy of this
+    /// process (`FIFI_SAMPLING_FILE_EXTENSIONS`).
     pub(crate) fn from_model_dir(model_dir: &Path) -> Result<LoadedDefaults, EngError> {
+        Self::from_model_dir_with(
+            model_dir,
+            std::env::var(FILE_EXTENSIONS_VAR).ok().as_deref(),
+        )
+    }
+
+    /// Reads the defaults from `generation_config.json` in `model_dir` under the policy that the
+    /// raw `FIFI_SAMPLING_FILE_EXTENSIONS` word `switch` selects, and reports whether the file
+    /// supplied them and which policy applied. An absent file, an absent key, or an explicit JSON
+    /// `null` for a key keeps the contract default of that key (a Hugging Face config carries
+    /// `null` for an unset field). A file that cannot be read, is not a regular file, is larger
+    /// than 1 MiB, is not JSON, or holds a value outside the contract bounds is an error, so a
+    /// broken checkpoint stops the engine start instead of sampling at silently different
+    /// settings. `do_sample` and `repetition_penalty` are read, validated and reported only when
+    /// the policy is on.
+    pub(crate) fn from_model_dir_with(
+        model_dir: &Path,
+        switch: Option<&str>,
+    ) -> Result<LoadedDefaults, EngError> {
+        let file_extensions = file_extensions_enabled_from(switch);
         let path = model_dir.join("generation_config.json");
         let metadata = match fs::metadata(&path) {
             Ok(metadata) => metadata,
@@ -102,6 +166,7 @@ impl SamplingDefaults {
                 return Ok(LoadedDefaults {
                     values: Self::CONTRACT,
                     from_file: false,
+                    file_extensions,
                 });
             }
             Err(error) => {
@@ -129,19 +194,27 @@ impl SamplingDefaults {
                 "generation_config.json must hold a JSON object".to_string(),
             ));
         }
+        let three_numbers = Self {
+            temperature: file_number(
+                &root,
+                "temperature",
+                DEFAULT_TEMPERATURE,
+                0.0,
+                MAX_TEMPERATURE,
+            )?,
+            top_p: file_number(&root, "top_p", DEFAULT_TOP_P, 0.0, 1.0)?,
+            top_k: file_top_k(&root)?,
+            repetition_penalty: DEFAULT_REPETITION_PENALTY,
+        };
+        let values = if file_extensions {
+            with_file_extensions(&root, three_numbers)?
+        } else {
+            three_numbers
+        };
         Ok(LoadedDefaults {
-            values: Self {
-                temperature: file_number(
-                    &root,
-                    "temperature",
-                    DEFAULT_TEMPERATURE,
-                    0.0,
-                    MAX_TEMPERATURE,
-                )?,
-                top_p: file_number(&root, "top_p", DEFAULT_TOP_P, 0.0, 1.0)?,
-                top_k: file_top_k(&root)?,
-            },
+            values,
             from_file: true,
+            file_extensions,
         })
     }
 }
@@ -150,6 +223,8 @@ impl SamplingDefaults {
     /// Reads the defaults a GGUF file carries in its own header: `general.sampling.temp`,
     /// `general.sampling.top_k` and `general.sampling.top_p`. An absent key keeps the contract
     /// default of that key; a value outside the contract bounds is an error that names the key.
+    /// A header carries no `do_sample` or `repetition_penalty` key under either policy, so the
+    /// penalty stays neutral.
     pub(crate) fn from_gguf(path: &Path) -> Result<Self, EngError> {
         use crate::weights::{MetaValue, shared_header};
         let bad = |message: String| EngError::Checkpoint(format!("{}: {message}", path.display()));
@@ -185,6 +260,7 @@ impl SamplingDefaults {
             )?,
             top_p: number("general.sampling.top_p", DEFAULT_TOP_P, 0.0, 1.0)?,
             top_k,
+            repetition_penalty: DEFAULT_REPETITION_PENALTY,
         })
     }
 }
@@ -276,13 +352,72 @@ fn file_top_k(root: &serde_json::Value) -> Result<u32, EngError> {
     })
 }
 
+/// The two members of the extensions policy over the three-number defaults of one
+/// `generation_config.json`: `do_sample: false` makes the engine default greedy, and a finite
+/// `repetition_penalty` in the contract bounds `(0.0, 4.0]` is the default of a request that
+/// omits the field. An absent key or an explicit JSON `null` changes nothing. A wrong type names
+/// the JSON type, never the value; a value outside the bounds names the bounds.
+fn with_file_extensions(
+    root: &serde_json::Value,
+    mut values: SamplingDefaults,
+) -> Result<SamplingDefaults, EngError> {
+    // `do_sample: false` selects greedy decoding through the one rule the sampler has for it: a
+    // default temperature of 0, which a request that sets a temperature above 0 overrides.
+    if file_sampling_off(root)? {
+        values.temperature = 0.0;
+    }
+    values.repetition_penalty = file_repetition_penalty(root)?;
+    Ok(values)
+}
+
+/// Reads the `do_sample` member: `true` when the file switches sampling off. `do_sample: true`,
+/// an absent key, or an explicit JSON `null` keeps the default; any other type is an error that
+/// names the JSON type.
+fn file_sampling_off(root: &serde_json::Value) -> Result<bool, EngError> {
+    match root.get("do_sample") {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(serde_json::Value::Bool(do_sample)) => Ok(!*do_sample),
+        Some(other) => Err(EngError::Checkpoint(format!(
+            "generation_config.json do_sample must be a boolean, found {}",
+            json_type(other)
+        ))),
+    }
+}
+
+/// Reads the `repetition_penalty` member: a finite number in the contract bounds `(0.0, 4.0]`,
+/// the bounds `SamplingParams::with_repetition_penalty` holds a request to. An absent key or an
+/// explicit JSON `null` keeps the neutral 1.0. A wrong type names the JSON type; a value outside
+/// the bounds is an error, as a file `temperature` outside its bounds is.
+fn file_repetition_penalty(root: &serde_json::Value) -> Result<f64, EngError> {
+    let found = match root.get("repetition_penalty") {
+        None | Some(serde_json::Value::Null) => return Ok(DEFAULT_REPETITION_PENALTY),
+        Some(value) => value.as_f64().ok_or_else(|| {
+            EngError::Checkpoint(format!(
+                "generation_config.json repetition_penalty must be a number, found {}",
+                json_type(value)
+            ))
+        })?,
+    };
+    if !found.is_finite() || found <= MIN_REPETITION_PENALTY || found > MAX_REPETITION_PENALTY {
+        return Err(EngError::Checkpoint(format!(
+            "generation_config.json repetition_penalty must be greater than 0 and at most \
+             {MAX_REPETITION_PENALTY}, found {found}"
+        )));
+    }
+    Ok(found)
+}
+
 /// The sampling defaults of one engine entry and their origin: whether a
-/// `generation_config.json` supplied them. The start log line takes its "from file" label from
-/// this flag, so the label cannot disagree with the read (no second `exists` call, no race).
+/// `generation_config.json` supplied them, and whether the extensions policy
+/// (`FIFI_SAMPLING_FILE_EXTENSIONS`) governed the read. The start log line takes its "from file"
+/// label from the first flag, so the label cannot disagree with the read (no second `exists` call,
+/// no race); `GET /v1/system` and the start line take the policy from the second, so a receipt
+/// shows which policy applied.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LoadedDefaults {
     pub(crate) values: SamplingDefaults,
     pub(crate) from_file: bool,
+    pub(crate) file_extensions: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2315,10 +2450,11 @@ mod sample_path {
 #[cfg(test)]
 mod tests {
     use super::{
-        CANDIDATES_SHOWN, DEFAULT_TEMPERATURE, DEFAULT_TOP_P, LoadedDefaults, PREFIX_ROWS, Sampler,
-        SamplingDefaults, SamplingParams, SplitMix64, argmax, check_logits, entropy_seed,
-        invalid_logits, pick_row_masked, ranked_prefix, ranked_row, ranked_weights,
-        ranked_weights_prefix, sample_path, top_logit, top_ranked,
+        CANDIDATES_SHOWN, DEFAULT_REPETITION_PENALTY, DEFAULT_TEMPERATURE, DEFAULT_TOP_P,
+        LoadedDefaults, PREFIX_ROWS, Sampler, SamplingDefaults, SamplingParams, SplitMix64, argmax,
+        check_logits, entropy_seed, file_extensions_enabled_from,
+        file_extensions_qualified_default, invalid_logits, pick_row_masked, ranked_prefix,
+        ranked_row, ranked_weights, ranked_weights_prefix, sample_path, top_logit, top_ranked,
     };
     use crate::EngError;
     use crate::tokenizer::{AllowedTokenSet, LazyGrammarConfig, LazyGrammarController};
@@ -2841,16 +2977,18 @@ mod tests {
     #[test]
     fn omitted_request_fields_resolve_to_the_generation_config_values() {
         let dir = dir_with_generation_config(EDGE0_GENERATION_CONFIG);
-        let loaded = SamplingDefaults::from_model_dir(dir.path()).expect("defaults");
+        let loaded = SamplingDefaults::from_model_dir_with(dir.path(), None).expect("defaults");
         assert_eq!(
             loaded,
             LoadedDefaults {
                 values: SamplingDefaults {
                     temperature: 1.0,
                     top_p: 0.95,
-                    top_k: 20
+                    top_k: 20,
+                    repetition_penalty: DEFAULT_REPETITION_PENALTY
                 },
-                from_file: true
+                from_file: true,
+                file_extensions: false
             }
         );
         assert_eq!(
@@ -2871,20 +3009,30 @@ mod tests {
     "top_p": null
 }"#;
 
-    /// Pins the compatibility decision of the module contract: members other than the three
-    /// read fields change nothing. Reading `do_sample` or applying a file's penalty would be a
-    /// separate decision, not a refactor.
+    /// Pins the compatibility decision of the module contract under the default policy: with the
+    /// switch off, members other than the three read fields change nothing. Reading `do_sample` or
+    /// applying a file's penalty happens only under `FIFI_SAMPLING_FILE_EXTENSIONS=1`
+    /// (`the_switch_on_policy_makes_do_sample_false_greedy_and_takes_the_file_penalty`), a
+    /// separate decision, not a refactor. The raw word is passed here, never the process
+    /// environment, so a developer's shell cannot turn this pin into a different one.
     #[test]
     fn members_other_than_the_three_fields_do_not_change_the_defaults() {
         let dir = dir_with_generation_config(HF_BASE_GENERATION_CONFIG);
-        let loaded = SamplingDefaults::from_model_dir(dir.path()).expect("defaults");
-        assert_eq!(loaded.values, SamplingDefaults::CONTRACT);
-        assert!(
-            loaded.from_file,
-            "the file is present, so the start log says so"
+        // Unset and the explicit rollback word are the same policy.
+        let unset = SamplingDefaults::from_model_dir_with(dir.path(), None).expect("defaults");
+        let rollback =
+            SamplingDefaults::from_model_dir_with(dir.path(), Some("0")).expect("defaults");
+        assert_eq!(unset, rollback);
+        assert_eq!(
+            unset,
+            LoadedDefaults {
+                values: SamplingDefaults::CONTRACT,
+                from_file: true,
+                file_extensions: false
+            }
         );
         let resolved =
-            SamplingParams::from_request(None, None, None, &loaded.values).expect("params");
+            SamplingParams::from_request(None, None, None, &unset.values).expect("params");
         assert_eq!(resolved, params(DEFAULT_TEMPERATURE, DEFAULT_TOP_P, 0));
         assert!(
             !resolved.is_greedy(),
@@ -2894,7 +3042,206 @@ mod tests {
             !resolved.has_penalties(),
             "the file's repetition_penalty is not read: {resolved:?}"
         );
+        assert_eq!(resolved.repetition_penalty(), DEFAULT_REPETITION_PENALTY);
         assert_eq!((resolved.min_p(), resolved.typical_p()), (0.0, 1.0));
+    }
+
+    /// The raw switch word under the shared scoped-switch rule: the enable words opt in, and
+    /// everything else (unset, the disable words, `no`, `yes`, a typo, an empty word) is off.
+    #[test]
+    fn the_file_extensions_switch_parses_the_operator_word_and_defaults_off() {
+        for on in ["1", " true ", "ON"] {
+            assert!(file_extensions_enabled_from(Some(on)), "{on:?}");
+        }
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("off"),
+            Some("False"),
+            Some("no"),
+            Some("yes"),
+            Some("2"),
+            Some("enable"),
+        ] {
+            assert!(!file_extensions_enabled_from(off), "{off:?} is off");
+        }
+        assert!(!file_extensions_qualified_default());
+    }
+
+    /// The rollback half of the same rule, for the day the qualified default turns on: unset
+    /// keeps the default, the disable words and `no` turn the path off, and an unrecognized
+    /// word (a typo, `yes`, `disable`) turns it off as well instead of keeping it armed. The
+    /// default is an argument of the shared rule, so the case is covered without flipping the
+    /// constant.
+    #[test]
+    fn the_switch_rule_rolls_an_unrecognized_word_back_once_the_default_is_on() {
+        use std::ffi::OsStr;
+        let rule = |raw: Option<&str>, default_on: bool| {
+            crate::env_switch::eval_scoped_switch(
+                super::FILE_EXTENSIONS_VAR,
+                raw.map(OsStr::new),
+                default_on,
+            )
+        };
+        assert!(rule(None, true), "unset keeps the default");
+        for on in ["1", " true ", "ON"] {
+            assert!(rule(Some(on), true), "{on:?}");
+        }
+        for off in ["0", "false", "off", "no", "", "yes", "disable"] {
+            assert!(!rule(Some(off), true), "{off:?} rolls back");
+        }
+        assert!(!file_extensions_qualified_default());
+    }
+
+    /// With the switch off, the two extension members are not even validated: a file whose
+    /// `do_sample` and `repetition_penalty` have the wrong type still starts, as it does today,
+    /// and the record says the policy was off.
+    #[test]
+    fn the_switch_off_policy_does_not_read_or_validate_the_extension_members() {
+        let dir = dir_with_generation_config(
+            r#"{"do_sample": "maybe", "repetition_penalty": "x", "temperature": 0.9}"#,
+        );
+        for switch in [None, Some("0"), Some("yes")] {
+            assert_eq!(
+                SamplingDefaults::from_model_dir_with(dir.path(), switch),
+                Ok(LoadedDefaults {
+                    values: SamplingDefaults {
+                        temperature: 0.9,
+                        top_p: DEFAULT_TOP_P,
+                        top_k: 0,
+                        repetition_penalty: DEFAULT_REPETITION_PENALTY
+                    },
+                    from_file: true,
+                    file_extensions: false
+                }),
+                "switch {switch:?}"
+            );
+        }
+    }
+
+    /// The extensions policy over the Hugging Face base checkpoint's file: `do_sample: false`
+    /// makes the engine default greedy, and the file's penalty is the default of a request that
+    /// omits the field. The three `null` members keep their contract values, and the record says
+    /// the policy was on.
+    #[test]
+    fn the_switch_on_policy_makes_do_sample_false_greedy_and_takes_the_file_penalty() {
+        let dir = dir_with_generation_config(HF_BASE_GENERATION_CONFIG);
+        let expected = LoadedDefaults {
+            values: SamplingDefaults {
+                temperature: 0.0,
+                top_p: DEFAULT_TOP_P,
+                top_k: 0,
+                repetition_penalty: 1.05,
+            },
+            from_file: true,
+            file_extensions: true,
+        };
+        for switch in [Some("1"), Some("true"), Some("on")] {
+            assert_eq!(
+                SamplingDefaults::from_model_dir_with(dir.path(), switch),
+                Ok(expected),
+                "switch {switch:?}"
+            );
+        }
+        // The server resolver (`RequestedSampling::resolve`): the three fields over the defaults,
+        // then the extensions with the file's penalty as the default of an omitted field.
+        let resolve = |temperature: Option<f64>, penalty: Option<f64>| {
+            SamplingParams::from_request(temperature, None, None, &expected.values)
+                .expect("params")
+                .with_repetition_penalty(penalty.unwrap_or(expected.values.repetition_penalty))
+                .expect("in bounds")
+        };
+        let resolved = resolve(None, None);
+        assert!(resolved.is_greedy(), "{resolved:?}");
+        assert!(resolved.has_penalties(), "{resolved:?}");
+        assert_eq!(resolved.repetition_penalty(), 1.05);
+        // A request's field wins over each default on its own: a set temperature samples and
+        // keeps the file's penalty, and a set penalty replaces the file's under a greedy default.
+        let sampled = resolve(Some(0.5), None);
+        assert!(!sampled.is_greedy(), "{sampled:?}");
+        assert_eq!(sampled.temperature(), 0.5);
+        assert_eq!(sampled.repetition_penalty(), 1.05);
+        let neutral = resolve(None, Some(1.0));
+        assert!(neutral.is_greedy(), "{neutral:?}");
+        assert!(!neutral.has_penalties(), "{neutral:?}");
+    }
+
+    /// Under the extensions policy, `do_sample: true`, an absent `do_sample` and a `null` one
+    /// change nothing, and a `null` penalty keeps the neutral value.
+    #[test]
+    fn under_the_switch_on_policy_true_absent_and_null_extension_members_change_nothing() {
+        for text in [
+            r#"{"do_sample": true, "temperature": 0.8}"#,
+            r#"{"temperature": 0.8}"#,
+            r#"{"do_sample": null, "repetition_penalty": null, "temperature": 0.8}"#,
+        ] {
+            let dir = dir_with_generation_config(text);
+            assert_eq!(
+                SamplingDefaults::from_model_dir_with(dir.path(), Some("1")),
+                Ok(LoadedDefaults {
+                    values: SamplingDefaults {
+                        temperature: 0.8,
+                        top_p: DEFAULT_TOP_P,
+                        top_k: 0,
+                        repetition_penalty: DEFAULT_REPETITION_PENALTY
+                    },
+                    from_file: true,
+                    file_extensions: true
+                }),
+                "{text}"
+            );
+        }
+    }
+
+    /// Under the extensions policy, a penalty outside `(0.0, 4.0]` or of the wrong type, and a
+    /// `do_sample` that is not a boolean, stop the engine start. The message names the member and
+    /// the JSON type of a wrong-typed value, never the value; `4` is inside the bounds.
+    #[test]
+    fn the_switch_on_policy_refuses_a_penalty_outside_the_bounds_or_a_non_boolean_do_sample() {
+        for (text, expected) in [
+            (
+                r#"{"repetition_penalty": 0}"#,
+                "repetition_penalty must be greater than 0 and at most 4, found 0",
+            ),
+            (
+                r#"{"repetition_penalty": -1.5}"#,
+                "repetition_penalty must be greater than 0 and at most 4, found -1.5",
+            ),
+            (
+                r#"{"repetition_penalty": 4.5}"#,
+                "repetition_penalty must be greater than 0 and at most 4, found 4.5",
+            ),
+            (
+                r#"{"repetition_penalty": "x"}"#,
+                "repetition_penalty must be a number, found string",
+            ),
+            (
+                r#"{"do_sample": "yes"}"#,
+                "do_sample must be a boolean, found string",
+            ),
+            (
+                r#"{"do_sample": 1}"#,
+                "do_sample must be a boolean, found number",
+            ),
+        ] {
+            let dir = dir_with_generation_config(text);
+            let message =
+                checkpoint_message(SamplingDefaults::from_model_dir_with(dir.path(), Some("1")));
+            assert!(message.contains(expected), "{text}: {message}");
+            assert!(
+                !message.contains("\"x\"") && !message.contains("\"yes\""),
+                "{text}: a wrong-typed value is echoed: {message}"
+            );
+        }
+        let edge = dir_with_generation_config(r#"{"repetition_penalty": 4}"#);
+        assert_eq!(
+            SamplingDefaults::from_model_dir_with(edge.path(), Some("1"))
+                .expect("defaults")
+                .values
+                .repetition_penalty,
+            4.0
+        );
     }
 
     #[test]
@@ -2903,15 +3250,16 @@ mod tests {
         // a file that happens to hold the contract defaults must stay distinguishable.
         let absent = tempfile::tempdir().expect("temp dir");
         assert_eq!(
-            SamplingDefaults::from_model_dir(absent.path()),
+            SamplingDefaults::from_model_dir_with(absent.path(), None),
             Ok(LoadedDefaults {
                 values: SamplingDefaults::CONTRACT,
-                from_file: false
+                from_file: false,
+                file_extensions: false
             })
         );
         let dir = dir_with_generation_config(EDGE0_GENERATION_CONFIG);
         assert!(
-            SamplingDefaults::from_model_dir(dir.path())
+            SamplingDefaults::from_model_dir_with(dir.path(), None)
                 .expect("defaults")
                 .from_file
         );
@@ -2920,7 +3268,7 @@ mod tests {
     #[test]
     fn a_request_temperature_of_zero_stays_greedy_over_the_generation_config_default() {
         let dir = dir_with_generation_config(EDGE0_GENERATION_CONFIG);
-        let defaults = SamplingDefaults::from_model_dir(dir.path())
+        let defaults = SamplingDefaults::from_model_dir_with(dir.path(), None)
             .expect("defaults")
             .values;
         let set = SamplingParams::from_request(Some(0.0), None, None, &defaults).expect("set");
@@ -2931,7 +3279,7 @@ mod tests {
     #[test]
     fn a_set_top_p_keeps_its_value_while_temperature_takes_the_generation_config_default() {
         let dir = dir_with_generation_config(EDGE0_GENERATION_CONFIG);
-        let defaults = SamplingDefaults::from_model_dir(dir.path())
+        let defaults = SamplingDefaults::from_model_dir_with(dir.path(), None)
             .expect("defaults")
             .values;
         assert_eq!(
@@ -2943,7 +3291,7 @@ mod tests {
     #[test]
     fn an_explicit_top_k_zero_overrides_the_file_default() {
         let dir = dir_with_generation_config(EDGE0_GENERATION_CONFIG);
-        let defaults = SamplingDefaults::from_model_dir(dir.path())
+        let defaults = SamplingDefaults::from_model_dir_with(dir.path(), None)
             .expect("defaults")
             .values;
         // The file sets top_k 20; the request turns the filter off, and the request must win.
@@ -2956,7 +3304,7 @@ mod tests {
     #[test]
     fn an_explicit_top_p_one_overrides_the_file_default() {
         let dir = dir_with_generation_config(EDGE0_GENERATION_CONFIG);
-        let defaults = SamplingDefaults::from_model_dir(dir.path())
+        let defaults = SamplingDefaults::from_model_dir_with(dir.path(), None)
             .expect("defaults")
             .values;
         // The file sets top_p 0.95; the request keeps every token, and the request must win.
@@ -2970,22 +3318,25 @@ mod tests {
     fn a_model_dir_without_generation_config_keeps_the_contract_defaults() {
         let dir = tempfile::tempdir().expect("temp dir");
         assert_eq!(
-            SamplingDefaults::from_model_dir(dir.path()),
+            SamplingDefaults::from_model_dir_with(dir.path(), None),
             Ok(LoadedDefaults {
                 values: SamplingDefaults::CONTRACT,
-                from_file: false
+                from_file: false,
+                file_extensions: false
             })
         );
         let partial = dir_with_generation_config("{\"top_k\": 7}");
         assert_eq!(
-            SamplingDefaults::from_model_dir(partial.path()),
+            SamplingDefaults::from_model_dir_with(partial.path(), None),
             Ok(LoadedDefaults {
                 values: SamplingDefaults {
                     temperature: 0.7,
                     top_p: 1.0,
-                    top_k: 7
+                    top_k: 7,
+                    repetition_penalty: DEFAULT_REPETITION_PENALTY
                 },
-                from_file: true
+                from_file: true,
+                file_extensions: false
             })
         );
     }
@@ -2993,36 +3344,36 @@ mod tests {
     #[test]
     fn a_malformed_generation_config_is_an_error() {
         let broken = dir_with_generation_config("{");
-        let text = checkpoint_message(SamplingDefaults::from_model_dir(broken.path()));
+        let text = checkpoint_message(SamplingDefaults::from_model_dir_with(broken.path(), None));
         assert!(text.contains("generation_config.json"), "{text}");
         assert!(text.contains("parse failed"), "{text}");
         let array = dir_with_generation_config("[1]");
-        let text = checkpoint_message(SamplingDefaults::from_model_dir(array.path()));
+        let text = checkpoint_message(SamplingDefaults::from_model_dir_with(array.path(), None));
         assert!(text.contains("must hold a JSON object"), "{text}");
         let typed = dir_with_generation_config("{\"temperature\": \"hot\"}");
-        let text = checkpoint_message(SamplingDefaults::from_model_dir(typed.path()));
+        let text = checkpoint_message(SamplingDefaults::from_model_dir_with(typed.path(), None));
         assert!(text.contains("temperature must be a number"), "{text}");
     }
 
     #[test]
     fn an_out_of_range_generation_config_value_is_an_error() {
         let hot = dir_with_generation_config("{\"temperature\": 2.5}");
-        let text = checkpoint_message(SamplingDefaults::from_model_dir(hot.path()));
+        let text = checkpoint_message(SamplingDefaults::from_model_dir_with(hot.path(), None));
         assert!(
             text.contains("temperature must be between 0 and 2"),
             "{text}"
         );
         let open = dir_with_generation_config("{\"top_p\": 1.5}");
-        let text = checkpoint_message(SamplingDefaults::from_model_dir(open.path()));
+        let text = checkpoint_message(SamplingDefaults::from_model_dir_with(open.path(), None));
         assert!(text.contains("top_p must be between 0 and 1"), "{text}");
         let negative = dir_with_generation_config("{\"top_k\": -3}");
-        let text = checkpoint_message(SamplingDefaults::from_model_dir(negative.path()));
+        let text = checkpoint_message(SamplingDefaults::from_model_dir_with(negative.path(), None));
         assert!(
             text.contains("top_k must be a non-negative integer"),
             "{text}"
         );
         let huge = dir_with_generation_config("{\"top_k\": 4294967296}");
-        let text = checkpoint_message(SamplingDefaults::from_model_dir(huge.path()));
+        let text = checkpoint_message(SamplingDefaults::from_model_dir_with(huge.path(), None));
         assert!(text.contains("top_k must be at most 4294967295"), "{text}");
     }
 
@@ -3061,7 +3412,8 @@ mod tests {
             ),
         ] {
             let typed = dir_with_generation_config(text);
-            let message = checkpoint_message(SamplingDefaults::from_model_dir(typed.path()));
+            let message =
+                checkpoint_message(SamplingDefaults::from_model_dir_with(typed.path(), None));
             assert!(message.contains(expected), "{text}: {message}");
             assert!(
                 !message.contains(leaked),
@@ -3077,10 +3429,11 @@ mod tests {
         let dir =
             dir_with_generation_config("{\"temperature\": null, \"top_p\": null, \"top_k\": null}");
         assert_eq!(
-            SamplingDefaults::from_model_dir(dir.path()),
+            SamplingDefaults::from_model_dir_with(dir.path(), None),
             Ok(LoadedDefaults {
                 values: SamplingDefaults::CONTRACT,
-                from_file: true
+                from_file: true,
+                file_extensions: false
             })
         );
     }
@@ -3090,7 +3443,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("generation_config.json");
         std::fs::create_dir(&path).expect("mkdir");
-        let text = checkpoint_message(SamplingDefaults::from_model_dir(dir.path()));
+        let text = checkpoint_message(SamplingDefaults::from_model_dir_with(dir.path(), None));
         assert!(text.contains("must be a regular file"), "{text}");
         assert!(text.contains(path.to_str().expect("utf-8 path")), "{text}");
     }
@@ -3100,7 +3453,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("generation_config.json");
         std::fs::write(&path, vec![b'{'; (1 << 20) + 1]).expect("write generation_config.json");
-        let text = checkpoint_message(SamplingDefaults::from_model_dir(dir.path()));
+        let text = checkpoint_message(SamplingDefaults::from_model_dir_with(dir.path(), None));
         assert!(text.contains("larger than 1 MiB"), "{text}");
         assert!(text.contains(path.to_str().expect("utf-8 path")), "{text}");
     }
@@ -3124,14 +3477,16 @@ mod tests {
         std::fs::write(dir.path().join("generation_config.json"), text)
             .expect("write generation_config.json");
         assert_eq!(
-            SamplingDefaults::from_model_dir(dir.path()),
+            SamplingDefaults::from_model_dir_with(dir.path(), None),
             Ok(LoadedDefaults {
                 values: SamplingDefaults {
                     temperature: 0.5,
                     top_p: 1.0,
-                    top_k: 0
+                    top_k: 0,
+                    repetition_penalty: DEFAULT_REPETITION_PENALTY
                 },
-                from_file: true
+                from_file: true,
+                file_extensions: false
             })
         );
     }

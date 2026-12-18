@@ -412,6 +412,9 @@ components:
       description: >-
         Engine-owned sampling defaults resolved from generation_config.json or
         the contract defaults. Applied whenever a chat request omits a field.
+        repetition_penalty is the neutral 1.0 unless the server started with
+        FIFI_SAMPLING_FILE_EXTENSIONS=1 and the file set it. repetition_penalty
+        and sampling_file_extensions are absent on builds before they were added.
       required: [temperature, top_p, top_k]
       properties:
         temperature:
@@ -425,6 +428,18 @@ components:
         top_k:
           type: integer
           minimum: 0
+        repetition_penalty:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 4
+        sampling_file_extensions:
+          type: boolean
+          description: >-
+            Whether the generation_config.json extensions policy read this engine's
+            file. With it on, do_sample false made temperature 0 (greedy) the
+            default and the file's repetition_penalty is the default of a request
+            that omits it; with it off the file is a source of temperature, top_p
+            and top_k only.
     ThinkingCapability:
       type: object
       description: Authoritative per-engine thinking and reasoning-effort capability.

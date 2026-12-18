@@ -27,7 +27,7 @@ use crate::family::qwen::flash_next::factory;
 use crate::family::qwen::qwen36::factory as q36_factory;
 use crate::family::qwen::sensenova;
 use crate::family::raon::raon1;
-use crate::family::sampler::{LoadedDefaults, SamplingDefaults};
+use crate::family::sampler::{LoadedDefaults, SamplingDefaults, file_extensions_enabled};
 use crate::sched::worker::{Engine, EngineNote, ReadyNote, ShutdownReport};
 use crate::storage_guard;
 use crate::tokenizer::TokenizerBundle;
@@ -523,7 +523,7 @@ fn load_sampling_defaults(
 /// `prefix_reuse` flag of the configuration file to the chat handler and to the Q36 engine
 /// start, whose session-cap rule reads it (`family::qwen::qwen36::settings::check_prefix_reuse_cap`),
 /// and the sampling defaults that its `generation_config.json` sets together with the flag of
-/// whether that file supplied them (the start line quotes both).
+/// whether that file supplied them and the policy that read it (the start line quotes all three).
 fn start_engines(file: &Config) -> Result<(Vec<Engine>, Vec<EngineEntry>), StartupError> {
     #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
     if crate::family::mlx_budget::enabled_with_default(file.engines.iter().any(|entry| {
@@ -600,10 +600,14 @@ pub(crate) fn start_one(
                 describe(&error)
             ))
         })? {
+        // A GGUF header carries neither extension member, whatever the policy: the record
+        // still names the policy of the process, so every engine's start line and
+        // `/v1/system` row state it alike.
         (
             LoadedDefaults {
                 values,
                 from_file: true,
+                file_extensions: file_extensions_enabled(),
             },
             file,
         )
@@ -776,7 +780,8 @@ pub(crate) fn start_one(
             &config.id,
             &defaults_source,
             &loaded.values,
-            loaded.from_file
+            loaded.from_file,
+            loaded.file_extensions
         )
     );
     if config.family == flint::FAMILY {
@@ -823,6 +828,7 @@ pub(crate) fn start_one(
         prefix_reuse_reason,
         warm: std::sync::Arc::new(std::sync::Mutex::new(None)),
         defaults: loaded.values,
+        defaults_file_extensions: loaded.file_extensions,
         effective,
         model_dir: config.model_dir.clone(),
         family: config.family.clone(),
@@ -831,27 +837,34 @@ pub(crate) fn start_one(
     Ok((engine, entry))
 }
 
-/// The start line of one engine: the effective sampling defaults and the file they came from.
-/// The line quotes the path of `generation_config.json` and the values in force, so a wrong
-/// default is visible before the first request.
+/// The start line of one engine: the effective sampling defaults, the file they came from, and
+/// whether the extensions policy (`FIFI_SAMPLING_FILE_EXTENSIONS`) governed the read. The line
+/// quotes the path of `generation_config.json` and the values in force, so a wrong default is
+/// visible before the first request, and a receipt shows which policy applied.
 fn defaults_line(
     id: &str,
     file: &std::path::Path,
     defaults: &SamplingDefaults,
     from_file: bool,
+    file_extensions: bool,
 ) -> String {
     let values = format!(
-        "temperature {}, top_p {}, top_k {}",
-        defaults.temperature, defaults.top_p, defaults.top_k
+        "temperature {}, top_p {}, top_k {}, repetition_penalty {}",
+        defaults.temperature, defaults.top_p, defaults.top_k, defaults.repetition_penalty
     );
+    let policy = if file_extensions {
+        "sampling file extensions on"
+    } else {
+        "sampling file extensions off"
+    };
     if from_file {
         format!(
-            "engine {id}: sampling defaults {values} from {}",
+            "engine {id}: sampling defaults {values} from {}; {policy}",
             file.display()
         )
     } else {
         format!(
-            "engine {id}: sampling defaults {values} ({} absent; contract defaults)",
+            "engine {id}: sampling defaults {values} ({} absent; contract defaults); {policy}",
             file.display()
         )
     }
@@ -3206,7 +3219,8 @@ mod tests {
             SamplingDefaults {
                 temperature: 1.0,
                 top_p: 0.95,
-                top_k: 20
+                top_k: 20,
+                repetition_penalty: 1.0
             }
         );
         drop(dir);
@@ -3291,7 +3305,7 @@ mod tests {
     }
 
     #[test]
-    fn the_start_line_quotes_the_file_and_the_effective_defaults() {
+    fn the_start_line_quotes_the_file_the_effective_defaults_and_the_policy() {
         let from_file = defaults_line(
             "q36",
             std::path::Path::new("/m/model/generation_config.json"),
@@ -3299,24 +3313,46 @@ mod tests {
                 temperature: 1.0,
                 top_p: 0.95,
                 top_k: 20,
+                repetition_penalty: 1.0,
             },
             true,
+            false,
         );
         assert_eq!(
             from_file,
-            "engine q36: sampling defaults temperature 1, top_p 0.95, top_k 20 \
-             from /m/model/generation_config.json"
+            "engine q36: sampling defaults temperature 1, top_p 0.95, top_k 20, \
+             repetition_penalty 1 from /m/model/generation_config.json; sampling file extensions off"
         );
         let absent = defaults_line(
             "e1",
             std::path::Path::new("unused/generation_config.json"),
             &SamplingDefaults::CONTRACT,
             false,
+            false,
         );
         assert_eq!(
             absent,
-            "engine e1: sampling defaults temperature 0.7, top_p 1, top_k 0 \
-             (unused/generation_config.json absent; contract defaults)"
+            "engine e1: sampling defaults temperature 0.7, top_p 1, top_k 0, repetition_penalty 1 \
+             (unused/generation_config.json absent; contract defaults); sampling file extensions off"
+        );
+        // A receipt shows which policy applied: the same file read under the extensions policy
+        // names it, with the greedy default and the file's penalty in the quoted values.
+        let extended = defaults_line(
+            "e2",
+            std::path::Path::new("/m/base/generation_config.json"),
+            &SamplingDefaults {
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                repetition_penalty: 1.05,
+            },
+            true,
+            true,
+        );
+        assert_eq!(
+            extended,
+            "engine e2: sampling defaults temperature 0, top_p 1, top_k 0, repetition_penalty 1.05 \
+             from /m/base/generation_config.json; sampling file extensions on"
         );
     }
 

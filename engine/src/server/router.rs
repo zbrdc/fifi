@@ -487,6 +487,11 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
                     "temperature": entry.defaults.temperature,
                     "top_p": entry.defaults.top_p,
                     "top_k": entry.defaults.top_k,
+                    "repetition_penalty": entry.defaults.repetition_penalty,
+                    // Whether the extensions policy (`FIFI_SAMPLING_FILE_EXTENSIONS`) read this
+                    // engine's file: `do_sample: false` then made the default greedy and the
+                    // file's `repetition_penalty` is the default of a request that omits it.
+                    "sampling_file_extensions": entry.defaults_file_extensions,
                 },
                 "capabilities": {
                     "prefix_reuse": prefix_reuse,
@@ -943,7 +948,13 @@ mod tests {
         );
         assert_eq!(
             body["engines"][0]["sampling_defaults"],
-            serde_json::json!({"temperature": 0.7, "top_p": 1.0, "top_k": 0})
+            serde_json::json!({
+                "temperature": 0.7,
+                "top_p": 1.0,
+                "top_k": 0,
+                "repetition_penalty": 1.0,
+                "sampling_file_extensions": false
+            })
         );
         assert_eq!(body["engines"][0]["capabilities"]["prefix_reuse"], false);
         assert_eq!(
@@ -1051,6 +1062,43 @@ mod tests {
         assert_eq!(rows[0]["key"], "context_limit");
         assert_eq!(rows[0]["value"], "32768");
         assert_eq!(rows[0]["origin"], "config_file");
+    }
+
+    /// The sampling row of an engine states which policy read its `generation_config.json`: the
+    /// values alone cannot say whether a greedy default came from `do_sample: false` or from a
+    /// file `temperature` of 0, and a receipt has to show it.
+    #[tokio::test]
+    async fn system_route_states_the_sampling_file_extensions_policy_of_each_engine() {
+        let engine = testkit::engine(Vec::new());
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        let entry = testkit::entry_with_extension_defaults(
+            "e1",
+            "model-a",
+            &engine,
+            4_096,
+            r#"{"do_sample": false, "repetition_penalty": 1.05, "temperature": null}"#,
+        );
+        let state = Arc::new(AppState::new(testkit::API_KEY, vec![entry]));
+        let app = router(state);
+        let _keep = &engine;
+        let request = testkit::get("/v1/system", Some(testkit::API_KEY));
+        let (status, _headers, body) = testkit::send(&app, request).await;
+        assert_eq!(status, StatusCode::OK);
+        let body = testkit::json_of(&body);
+        assert_pointer(
+            "/paths/~1v1~1system/get/responses/200/content/application~1json/schema",
+            &body,
+        );
+        assert_eq!(
+            body["engines"][0]["sampling_defaults"],
+            serde_json::json!({
+                "temperature": 0.0,
+                "top_p": 1.0,
+                "top_k": 0,
+                "repetition_penalty": 1.05,
+                "sampling_file_extensions": true
+            })
+        );
     }
 
     #[tokio::test]

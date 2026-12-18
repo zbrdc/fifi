@@ -160,12 +160,24 @@ pub(super) fn entry(id: &str, model: &str, engine: &Engine, context_limit: u32) 
     )
 }
 
-/// The defaults a model directory loads from a `generation_config.json` holding `text`.
+/// The defaults a model directory loads from a `generation_config.json` holding `text`, read
+/// under the default policy (the switch off, whatever the test environment holds).
 pub(super) fn file_defaults(text: &str) -> crate::family::sampler::SamplingDefaults {
+    file_defaults_with(text, Some("0"))
+}
+
+/// The defaults a model directory loads from a `generation_config.json` holding `text`, read
+/// under the policy that the raw `FIFI_SAMPLING_FILE_EXTENSIONS` word `switch` selects:
+/// `Some("1")` reads `do_sample` and `repetition_penalty`; `None` or `Some("0")` leaves them
+/// unread.
+pub(super) fn file_defaults_with(
+    text: &str,
+    switch: Option<&str>,
+) -> crate::family::sampler::SamplingDefaults {
     let dir = tempfile::tempdir().expect("temp dir");
     std::fs::write(dir.path().join("generation_config.json"), text)
         .expect("write generation_config.json");
-    crate::family::sampler::SamplingDefaults::from_model_dir(dir.path())
+    crate::family::sampler::SamplingDefaults::from_model_dir_with(dir.path(), switch)
         .expect("defaults")
         .values
 }
@@ -177,7 +189,29 @@ pub(super) fn entry_with_defaults(
     context_limit: u32,
     defaults: crate::family::sampler::SamplingDefaults,
 ) -> EngineEntry {
-    entry_with(id, model, engine, context_limit, defaults, Vec::new())
+    entry_with(
+        id,
+        model,
+        engine,
+        context_limit,
+        defaults,
+        false,
+        Vec::new(),
+    )
+}
+
+/// An entry whose defaults a `generation_config.json` set under the extensions policy, the
+/// state `FIFI_SAMPLING_FILE_EXTENSIONS=1` gives a started engine: the policy flag travels with
+/// the values to `GET /v1/system`.
+pub(super) fn entry_with_extension_defaults(
+    id: &str,
+    model: &str,
+    engine: &Engine,
+    context_limit: u32,
+    text: &str,
+) -> EngineEntry {
+    let defaults = file_defaults_with(text, Some("1"));
+    entry_with(id, model, engine, context_limit, defaults, true, Vec::new())
 }
 
 /// An entry carrying retained effective-configuration rows, for the
@@ -195,6 +229,7 @@ pub(super) fn entry_with_effective(
         engine,
         context_limit,
         crate::family::sampler::SamplingDefaults::CONTRACT,
+        false,
         effective,
     )
 }
@@ -205,6 +240,7 @@ fn entry_with(
     engine: &Engine,
     context_limit: u32,
     defaults: crate::family::sampler::SamplingDefaults,
+    defaults_file_extensions: bool,
     effective: Vec<crate::capability::effective::EffectiveSetting>,
 ) -> EngineEntry {
     engine.handle().name_instance(id);
@@ -218,6 +254,7 @@ fn entry_with(
         prefix_reuse: false,
         prefix_reuse_reason: "test entry: prefix reuse is off".to_string(),
         defaults,
+        defaults_file_extensions,
         effective,
         model_dir: std::path::PathBuf::new(),
         family: "fake".to_string(),

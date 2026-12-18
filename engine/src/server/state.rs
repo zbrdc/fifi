@@ -62,10 +62,18 @@ pub(crate) struct EngineEntry {
     /// one active slot plus one displaced slot. The first eligible
     /// request initializes this cache.
     pub(crate) warm: std::sync::Arc<std::sync::Mutex<Option<crate::tokenizer::WarmTurnCache>>>,
-    /// The sampling defaults of this engine: the `temperature`, `top_p`, and `top_k` that its
-    /// `model_dir/generation_config.json` sets, with the contract default for an absent file or
-    /// key. The chat handler applies them to every field that a request omits.
+    /// The sampling defaults of this engine: the `temperature`, `top_p`, `top_k` and
+    /// `repetition_penalty` that its `model_dir/generation_config.json` sets, with the contract
+    /// default for an absent file or key. The chat handler applies them to every field that a
+    /// request omits. The last two members of the file reach them only under the extensions
+    /// policy (`defaults_file_extensions`).
     pub(crate) defaults: SamplingDefaults,
+    /// Whether the extensions policy (`FIFI_SAMPLING_FILE_EXTENSIONS`) governed the read of this
+    /// engine's defaults: `do_sample: false` then makes the default greedy and the file's
+    /// `repetition_penalty` is the default of a request that omits it. Recorded at start from the
+    /// loader's result, so the start line and `GET /v1/system` report the policy that applied
+    /// without a second read.
+    pub(crate) defaults_file_extensions: bool,
     /// The resolved per-key configuration rows retained at start for
     /// `GET /v1/system` (the `config effective` view over the settings the
     /// engine actually started with — never a second resolution). Empty

@@ -49,7 +49,9 @@ pub(crate) struct RequestedSampling {
 
 impl RequestedSampling {
     /// The request's fields over `defaults`, then the penalties and the extensions; an
-    /// absent field takes the engine default or the neutral value.
+    /// absent field takes the engine default or the neutral value. `repetition_penalty` is the
+    /// one extension with an engine default: the file's value under
+    /// `FIFI_SAMPLING_FILE_EXTENSIONS=1`, else the neutral 1.0.
     pub(crate) fn resolve(&self, defaults: &SamplingDefaults) -> Result<SamplingParams, EngError> {
         SamplingParams::from_request(self.temperature, self.top_p, self.top_k, defaults)?
             .with_penalties(
@@ -59,7 +61,8 @@ impl RequestedSampling {
             .with_extensions(
                 self.min_p.unwrap_or(0.0),
                 self.typical_p.unwrap_or(1.0),
-                self.repetition_penalty.unwrap_or(1.0),
+                self.repetition_penalty
+                    .unwrap_or(defaults.repetition_penalty),
             )
     }
 }
@@ -718,6 +721,80 @@ mod tests {
         let mut out_of_bounds = requested;
         out_of_bounds.presence_penalty = Some(2.5);
         assert!(out_of_bounds.resolve(&SamplingDefaults::CONTRACT).is_err());
+    }
+
+    /// The defaults of a `generation_config.json` read under the extensions policy (raw switch
+    /// word `switch`): `do_sample: false` makes them greedy and the file's penalty is the
+    /// default of a request that omits the field. The reader takes the raw word, so the resolver
+    /// needs no environment.
+    fn extension_defaults(switch: Option<&str>) -> SamplingDefaults {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            dir.path().join("generation_config.json"),
+            r#"{"do_sample": false, "repetition_penalty": 1.1, "top_p": 0.9}"#,
+        )
+        .expect("write generation_config.json");
+        crate::family::sampler::SamplingDefaults::from_model_dir_with(dir.path(), switch)
+            .expect("defaults")
+            .values
+    }
+
+    #[test]
+    fn a_request_without_repetition_penalty_inherits_the_file_value_and_a_set_one_wins() {
+        let defaults = extension_defaults(Some("1"));
+        assert_eq!(defaults.repetition_penalty, 1.1);
+        let omitted = RequestedSampling::default()
+            .resolve(&defaults)
+            .expect("params");
+        assert_eq!(omitted.repetition_penalty(), 1.1);
+        assert!(
+            omitted.has_penalties(),
+            "the file's penalty reaches the sampler: {omitted:?}"
+        );
+        assert!(omitted.is_greedy(), "do_sample false: {omitted:?}");
+        let body = json!({
+            "model": "m", "messages": user("hi"), "repetition_penalty": 1.3
+        });
+        let input = parse(&body).expect("valid");
+        assert_eq!(input.sampling.repetition_penalty, Some(1.3));
+        let set = input.sampling.resolve(&defaults).expect("params");
+        assert_eq!(set.repetition_penalty(), 1.3);
+        assert!(
+            set.is_greedy(),
+            "a set penalty leaves the greedy default alone"
+        );
+        // The neutral value is a set value too: it switches the file's penalty off for this request.
+        let neutral = RequestedSampling {
+            repetition_penalty: Some(1.0),
+            ..RequestedSampling::default()
+        }
+        .resolve(&defaults)
+        .expect("params");
+        assert_eq!(neutral.repetition_penalty(), 1.0);
+        assert!(!neutral.has_penalties(), "{neutral:?}");
+        // Under the default policy the same file is three numbers: no penalty and not greedy.
+        for switch in [None, Some("0")] {
+            let off = extension_defaults(switch);
+            let resolved = RequestedSampling::default().resolve(&off).expect("params");
+            assert_eq!(resolved.repetition_penalty(), 1.0, "switch {switch:?}");
+            assert!(!resolved.is_greedy(), "switch {switch:?}: {resolved:?}");
+        }
+    }
+
+    #[test]
+    fn a_set_temperature_samples_over_a_do_sample_false_default() {
+        let defaults = extension_defaults(Some("1"));
+        assert_eq!(defaults.temperature, 0.0);
+        let sampled = RequestedSampling {
+            temperature: Some(0.5),
+            ..RequestedSampling::default()
+        }
+        .resolve(&defaults)
+        .expect("params");
+        assert!(!sampled.is_greedy(), "{sampled:?}");
+        assert_eq!(sampled.temperature(), 0.5);
+        assert_eq!(sampled.top_p(), 0.9, "the file's top_p stays the default");
+        assert_eq!(sampled.repetition_penalty(), 1.1);
     }
 
     #[test]

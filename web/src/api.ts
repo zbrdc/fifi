@@ -61,6 +61,10 @@ export interface EngineSamplingDefaults {
   temperature: number;
   top_p: number;
   top_k: number;
+  /** The default `repetition_penalty` of an omitted field; 1.0 is neutral. Absent on older builds. */
+  repetition_penalty?: number;
+  /** Whether `FIFI_SAMPLING_FILE_EXTENSIONS` read this engine's file (`do_sample`, `repetition_penalty`). Absent on older builds. */
+  sampling_file_extensions?: boolean;
 }
 
 export interface EngineSchedulerInfo {
