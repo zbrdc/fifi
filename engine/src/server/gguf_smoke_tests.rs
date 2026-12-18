@@ -1,5 +1,6 @@
-//! The HTTP smoke of the opt-in Flash-Next GGUF serving path: the real server, in process, one
-//! engine over the pinned GGUF, a greedy continuation checked against the host oracle.
+//! The HTTP smokes of the opt-in GGUF serving paths, each the real server in process over one
+//! engine: a greedy Flash-Next continuation checked against the host oracle, and the seeded
+//! SenseNova-Loop twin, which must give the same tokens with the DFlash2 draft step off and on.
 
 use super::{config::EngineConfig, run, state::AppState, testkit};
 use crate::{family::qwen::flash_next::settings::FlashEnv, sched::worker::Engine};
@@ -175,7 +176,7 @@ async fn await_ready(address: std::net::SocketAddr, engine: &Engine) {
         .starts_with("HTTP/1.1 200")
     {
         if let Some(cause) = engine.handle().failure() {
-            panic!("the Flash-Next GGUF engine failed to load: {cause}");
+            panic!("the GGUF engine failed to load: {cause}");
         }
         assert!(
             began.elapsed() < LOAD_WAIT,
@@ -321,4 +322,318 @@ fn a_reference_refuses_an_oracle_that_is_not_its_hash() {
     let path = dir.path().join("oracle.json");
     std::fs::write(&path, br#"{"prompt": [1], "greedy": [2]}"#).expect("write the oracle");
     let _ = Reference::read(&path, &"0".repeat(64));
+}
+
+const SENSENOVA_GGUF: &str = "SENSENOVA_GGUF";
+const SENSENOVA_CUDA: &str = "FIFI_SENSENOVA_CUDA";
+const DRAFTER: &str = "FIFI_SENSENOVA_DFLASH2_GGUF";
+/// Names the leg inside the process the parent spawned (`off` or `on`); unset in the parent.
+const TWIN_LEG: &str = "FIFI_TEST_SENSENOVA_TWIN_LEG";
+const TWIN_SELECTOR: &str =
+    "server::gguf_smoke_tests::sensenova_dflash2_http_seeded_twin_matches_plain";
+const SENSENOVA_MODEL: &str = "sensenova-loop-gguf";
+const TWIN_PROMPT: &str = "The capital of France is";
+const TWIN_SEED: u64 = 7;
+const TWIN_TOKENS: u32 = 64;
+const TWIN_SENTINEL: &str = "sensenova dflash2 twin leg:";
+/// One leg loads the model, answers two requests and shuts down; both legs must end inside one
+/// 780 s device lease, so each gets well under half of it.
+const LEG_WAIT: Duration = Duration::from_secs(360);
+
+type Pipes = (
+    std::thread::JoinHandle<Vec<u8>>,
+    std::thread::JoinHandle<Vec<u8>>,
+);
+
+/// Runs one leg to its end and returns its status with its combined output. The pipes are drained
+/// on their own threads while the leg runs, so a talkative leg never blocks on a full pipe, and a
+/// leg that outlives `LEG_WAIT` is killed and reported with the output it produced.
+async fn leg_output(
+    command: &mut std::process::Command,
+    leg: &str,
+) -> (std::process::ExitStatus, String) {
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("the {leg} leg did not start: {error}"));
+    let pipes = (
+        drain(child.stdout.take().expect("the leg's stdout")),
+        drain(child.stderr.take().expect("the leg's stderr")),
+    );
+    let began = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return (status, drained(pipes)),
+            Ok(None) if began.elapsed() < LEG_WAIT => {
+                tokio::time::sleep(Duration::from_millis(100)).await
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "the {leg} leg did not end within {LEG_WAIT:?}: {}",
+                    drained(pipes)
+                );
+            }
+            Err(error) => panic!("the {leg} leg could not be waited on: {error}"),
+        }
+    }
+}
+
+/// Reads a pipe to its end on its own thread and hands back the bytes.
+fn drain<R: Read + Send + 'static>(mut pipe: R) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        bytes
+    })
+}
+
+/// Joins both pipe readers; a reader that died yields no bytes, which the leg's exit shows.
+fn drained(pipes: Pipes) -> String {
+    let text = |reader: std::thread::JoinHandle<Vec<u8>>| {
+        reader
+            .join()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default()
+    };
+    format!("{}{}", text(pipes.0), text(pipes.1))
+}
+
+/// The server of the twin: one SenseNova-Loop engine over the target GGUF, on the CUDA arm the
+/// leg's environment selected (`FIFI_SENSENOVA_CUDA=1`; without it the starter serves on the CPU).
+async fn serve_sensenova(
+    gguf: &str,
+) -> (
+    Engine,
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<std::result::Result<(), super::config::StartupError>>,
+) {
+    let entry: EngineConfig = serde_json::from_value(json!({
+        "id": "sensenova-twin",
+        "family": "sensenova",
+        "model": SENSENOVA_MODEL,
+        "model_dir": gguf,
+        "tokenizer_dir": gguf,
+        "context_limit": 512
+    }))
+    .expect("a valid engine entry");
+    let (engine, started) = run::start_one(&entry, Some(false))
+        .unwrap_or_else(|error| panic!("the SenseNova start refused: {}", error.0));
+    let state = std::sync::Arc::new(AppState::new(testkit::API_KEY, vec![started]));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let server = tokio::spawn(run::serve(listener, state, std::future::pending()));
+    await_ready(address, &engine).await;
+    (engine, address, server)
+}
+
+/// The `fifi_sched_windows_total` values of a `/metrics` body, summed over its label sets.
+fn window_totals(metrics: &str) -> u64 {
+    metrics
+        .lines()
+        .filter(|line| line.starts_with("fifi_sched_windows_total"))
+        .filter_map(|line| line.rsplit_once(' ').map(|(_, value)| value))
+        .filter_map(|value| value.trim().parse::<u64>().ok())
+        .sum()
+}
+
+/// The JSON after the sentinel in one leg's output, without the leg's name.
+fn leg_result(output: &str) -> Value {
+    let line = output
+        .lines()
+        .find(|line| line.starts_with(TWIN_SENTINEL))
+        .unwrap_or_else(|| panic!("no sentinel in the leg's output: {output}"));
+    let mut value: Value = serde_json::from_str(line.trim_start_matches(TWIN_SENTINEL).trim())
+        .expect("the sentinel's JSON");
+    value
+        .as_object_mut()
+        .expect("the sentinel's object")
+        .remove("leg");
+    value
+}
+
+/// One leg, in the process the parent spawned: the real server over `SENSENOVA_GGUF`, the same two
+/// seeded requests (`/v1/completions` with logprobs, `/v1/chat/completions`), and the leg's
+/// outcome after the sentinel: tokens, logprobs and text of the completion, text and token count of
+/// the chat reply, and the decode windows the executor counted for all of it.
+async fn twin_leg() {
+    let leg = std::env::var(TWIN_LEG).unwrap_or_else(|_| panic!("{TWIN_LEG} must name the leg"));
+    let gguf = required(SENSENOVA_GGUF);
+    let (engine, address, server) = serve_sensenova(&gguf).await;
+    let completion = json_call(
+        address,
+        "POST",
+        "/v1/completions",
+        &json!({
+            "model": SENSENOVA_MODEL,
+            "prompt": TWIN_PROMPT,
+            "max_tokens": TWIN_TOKENS,
+            "temperature": 0.8,
+            "top_p": 0.95,
+            "seed": TWIN_SEED,
+            "logprobs": 1,
+        }),
+    )
+    .await;
+    let chat = json_call(
+        address,
+        "POST",
+        "/v1/chat/completions",
+        &json!({
+            "model": SENSENOVA_MODEL,
+            "messages": [{"role": "user", "content": TWIN_PROMPT}],
+            "max_tokens": TWIN_TOKENS,
+            "temperature": 0.8,
+            "top_p": 0.95,
+            "seed": TWIN_SEED,
+        }),
+    )
+    .await;
+    let metrics = send(address, "GET", "/metrics", None).await;
+    let windows = window_totals(&metrics);
+    let choice = &completion["choices"][0];
+    assert!(
+        choice["text"].is_string(),
+        "no completion text: {completion}"
+    );
+    assert!(
+        choice["logprobs"]["tokens"].is_array(),
+        "no completion logprobs: {completion}"
+    );
+    assert!(
+        chat["choices"][0]["message"]["content"].is_string(),
+        "no chat text: {chat}"
+    );
+    assert!(windows > 0, "no decode window was counted: {metrics}");
+    println!(
+        "{TWIN_SENTINEL} {}",
+        json!({
+            "leg": leg,
+            "completion": {
+                "text": choice["text"],
+                "finish_reason": choice["finish_reason"],
+                "logprobs": choice["logprobs"],
+                "completion_tokens": completion["usage"]["completion_tokens"],
+            },
+            "chat": {
+                "text": chat["choices"][0]["message"]["content"],
+                "finish_reason": chat["choices"][0]["finish_reason"],
+                "completion_tokens": chat["usage"]["completion_tokens"],
+            },
+            "windows": windows,
+        })
+    );
+    server.abort();
+    let _ = engine.shutdown();
+}
+
+/// The seeded DFlash2 twin of the opt-in SenseNova-Loop serving path. One process holds one card
+/// engine (`card_device.rs`), so the parent runs two children of this test: each starts the real
+/// server over `SENSENOVA_GGUF` and answers the same two seeded requests, once with every
+/// `FIFI_SENSENOVA_DFLASH2_*` variable and `FIFI_VERIFY_GRAPH` removed (`off`) and once with
+/// `FIFI_SENSENOVA_DFLASH2_GGUF` naming the sidecar (`on`).
+///
+/// A draft step may change how many tokens one decode call commits, never which tokens: the
+/// request's seed fixes the sampler's draws and a draft token is accepted only against the
+/// target's own logits, so the completion's tokens, logprobs and text and the chat reply's text
+/// and token count are the same in both legs. The `on` leg must have run strictly fewer decode
+/// windows (`fifi_sched_windows_total`) and must show the draft step's own two lines; a leg that
+/// ran zero tests cannot pass.
+///
+/// Inputs: `SENSENOVA_GGUF` (the target GGUF) and `FIFI_SENSENOVA_DFLASH2_GGUF` (the sidecar), both
+/// read here in the parent only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the SenseNova-Loop GGUF, its DFlash2 sidecar and an admitted CUDA device; run with --ignored --exact --test-threads=1"]
+async fn sensenova_dflash2_http_seeded_twin_matches_plain() {
+    if std::env::var_os(TWIN_LEG).is_some() {
+        twin_leg().await;
+        return;
+    }
+    if !crate::kernels::cuda::device_present("the SenseNova DFlash2 twin") {
+        eprintln!("sensenova dflash2 twin: no CUDA device, skipping");
+        return;
+    }
+    let gguf = required(SENSENOVA_GGUF);
+    let drafter = required(DRAFTER);
+    let mut results = Vec::new();
+    let mut outputs = Vec::new();
+    for leg in ["off", "on"] {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                TWIN_SELECTOR,
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(TWIN_LEG, leg)
+            .env(SENSENOVA_GGUF, &gguf)
+            .env(SENSENOVA_CUDA, "1")
+            .env("INFERENCE_CUDA_REQUIRE_DEVICE", "1");
+        for (key, _) in std::env::vars_os() {
+            let key = key.to_string_lossy();
+            if key.starts_with("FIFI_SENSENOVA_DFLASH2_") || key == "FIFI_VERIFY_GRAPH" {
+                command.env_remove(key.as_ref());
+            }
+        }
+        if leg == "on" {
+            command.env(DRAFTER, &drafter);
+        }
+        let (status, text) = leg_output(&mut command, leg).await;
+        assert!(status.success(), "the {leg} leg failed: {text}");
+        assert!(
+            text.contains("1 passed"),
+            "the {leg} leg ran zero tests: {text}"
+        );
+        results.push(leg_result(&text));
+        outputs.push(text);
+    }
+    let (off, on) = (&results[0], &results[1]);
+    println!("sensenova dflash2 twin: off {off} | on {on}");
+    assert_eq!(
+        off["completion"], on["completion"],
+        "the seeded completion changed under the draft step"
+    );
+    assert_eq!(
+        off["chat"], on["chat"],
+        "the seeded chat reply changed under the draft step"
+    );
+    let (windows_off, windows_on) = (
+        off["windows"].as_u64().expect("the off leg's windows"),
+        on["windows"].as_u64().expect("the on leg's windows"),
+    );
+    assert!(
+        windows_on < windows_off,
+        "the draft step did not shorten the decode: {windows_on} windows on, {windows_off} off"
+    );
+    assert!(
+        outputs[1].contains("DFlash2 opt-in (k=") && outputs[1].contains("speculate: "),
+        "the on leg shows no draft step: {}",
+        outputs[1]
+    );
+    assert!(
+        !outputs[0].contains("DFlash2 opt-in (k=") && !outputs[0].contains("speculate: "),
+        "the off leg ran a draft step: {}",
+        outputs[0]
+    );
+}
+
+#[test]
+fn window_totals_sums_the_counter_over_its_label_sets() {
+    let metrics = "# HELP fifi_sched_windows_total Decode windows submitted to the executor.\n\n# TYPE fifi_sched_windows_total counter\nfifi_sched_windows_total{engine=\"a\"} 3\nfifi_sched_windows_total{engine=\"b\"} 5\nfifi_other_total{engine=\"a\"} 99\n";
+    assert_eq!(window_totals(metrics), 8);
+    assert_eq!(
+        window_totals("fifi_sched_windows_total{engine=\"a\"} 12.0\n"),
+        0
+    );
+}
+
+#[test]
+fn a_leg_result_is_the_sentinel_json_without_the_leg_name() {
+    let output =
+        "noise\nsensenova dflash2 twin leg: {\"leg\":\"on\",\"windows\": 9}\ntest ... ok\n";
+    assert_eq!(leg_result(output), json!({"windows": 9}));
 }
