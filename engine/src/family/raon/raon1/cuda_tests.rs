@@ -4365,3 +4365,48 @@ fn raon1_windows_beside_the_served_decode() {
         std::fs::write(format!("{prefix}.raon1.json"), report.to_json()).expect("the receipt");
     }
 }
+
+/// The shared solo-start arm on the served Raon-1 step (`window_parity::arm_from`): the first
+/// `FIFI_WINDOW_PARITY_SOLO_START` ids one row at a time, then windows of `FIFI_WINDOW_PARITY_SOLO_K`
+/// from there. Writes `<prefix>.k<k>` (the rows from the start) and `.ids`, the cross-family
+/// counterpart of the Qwen solo-start arm; compare with a one-row receipt at the same offset by
+/// `row_hash`. Reuses the sweep's open/feed closures over the shared harness, no family copy.
+#[test]
+#[ignore = "needs RAON_Q4_KM and a device; run with --ignored"]
+fn raon1_windows_from_a_solo_start() {
+    use crate::family::step::window_parity;
+
+    let path = model_path();
+    require_device("raon1_windows_from_a_solo_start");
+    let k: usize = std::env::var("FIFI_WINDOW_PARITY_SOLO_K").map_or(2, |v| v.parse().unwrap());
+    let start: usize =
+        std::env::var("FIFI_WINDOW_PARITY_SOLO_START").map_or(8, |v| v.parse().unwrap());
+    let count: usize =
+        std::env::var("FIFI_WINDOW_PARITY_TOKENS").map_or(64, |v| v.parse().unwrap());
+    let vocab = open_raon_1_mini_preview(&path, None)
+        .expect("the Raon-1 file")
+        .spec()
+        .vocab as usize;
+    let mut step = Raon1Device::load(&path, Some(4096), &mut |_| {}).expect("the Raon-1 step");
+    let mut window_rows = |step: &mut Raon1Device, tokens: &[u32], pos: usize| {
+        step.feed(
+            tokens,
+            pos,
+            if tokens.len() < 2 {
+                HeadRows::Last
+            } else {
+                HeadRows::All
+            },
+        )
+    };
+    let ids = window_parity::stream_ids(&path, count, vocab).expect("the stream");
+    let rows = window_parity::arm_from(&mut step, &mut window_rows, &ids, k, start)
+        .expect("the solo-start arm");
+    eprintln!("raon1 window parity k={k} from {start}: {} rows", rows.len());
+    if let Ok(prefix) = std::env::var("FIFI_WINDOW_PARITY_OUT") {
+        let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+        std::fs::write(format!("{prefix}.ids"), bytes).expect("the ids");
+        let bytes: Vec<u8> = rows.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(format!("{prefix}.k{k}"), bytes).expect("the rows");
+    }
+}
