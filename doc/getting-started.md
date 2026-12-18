@@ -92,7 +92,7 @@ target/release/fifisrv --config fifi.json
 The server prints:
 
 ```text
-engine demo: sampling defaults temperature 0.7, top_p 1, top_k 0 from src/server/testdata/tokenizer/generation_config.json
+engine demo: sampling defaults temperature 0.7, top_p 1, top_k 0, repetition_penalty 1 from src/server/testdata/tokenizer/generation_config.json; sampling file extensions off
 warm turns: ON (default; ENGINESRV_WARM_TURNS=0 disables)
 seeded retries: ON (default; ENGINESRV_SEED_RESENDS=0 disables)
 fifisrv listening on 127.0.0.1:18791
