@@ -997,6 +997,26 @@ fn short_chunks_match_the_reference() {
     assert!(failed.is_empty(), "over the limit: {failed:?}");
 }
 
+/// The Gemma step's multi-row window expression, shared by the sweep and the solo-start arm: a
+/// single token through `logits`, a window through `feed_rows` with each row's head read back.
+fn gemma_window_rows(
+    step: &mut GemmaDeviceStep<Table>,
+    tokens: &[u32],
+    pos: usize,
+) -> Result<Vec<Vec<f32>>, EngError> {
+    if tokens.len() < 2 {
+        return Ok(vec![step.logits(tokens[0], pos)?]);
+    }
+    step.feed_rows(tokens, pos)?;
+    let io = step.shortlist_io().expect("logits buffer");
+    (0..tokens.len())
+        .map(|row| {
+            step.step.head_row(row)?;
+            read_logits_row(io.stream, io.logits, VOCAB)
+        })
+        .collect()
+}
+
 /// The shared window-parity sweep on this family's step (`family::step::window_parity`): the
 /// same hashed stream in one-row steps and in windows, every window through the multi-row
 /// chunk and each row's head. This step holds chunks to the reference within a tolerance, not
@@ -1010,24 +1030,8 @@ fn the_window_parity_sweep_runs_over_the_gemma_step() {
         return;
     };
     let open = || Ok(device(&ctx, false).0);
-    let window_rows = |step: &mut GemmaDeviceStep<Table>,
-                       tokens: &[u32],
-                       pos: usize|
-     -> Result<Vec<Vec<f32>>, EngError> {
-        if tokens.len() < 2 {
-            return Ok(vec![step.logits(tokens[0], pos)?]);
-        }
-        step.feed_rows(tokens, pos)?;
-        let io = step.shortlist_io().expect("logits buffer");
-        (0..tokens.len())
-            .map(|row| {
-                step.step.head_row(row)?;
-                read_logits_row(io.stream, io.logits, VOCAB)
-            })
-            .collect()
-    };
     let ids = window_parity::hashed_ids(48, VOCAB, 16);
-    let (report, rows) = window_parity::sweep(open, window_rows, &ids, &[1, 2, 4, 8, 9, 16])
+    let (report, rows) = window_parity::sweep(open, gemma_window_rows, &ids, &[1, 2, 4, 8, 9, 16])
         .expect("the sweep runs");
     assert_eq!(report.operation, "gemma4 step");
     assert!(rows.iter().all(|arm| arm.len() == 48));
@@ -1039,5 +1043,33 @@ fn the_window_parity_sweep_runs_over_the_gemma_step() {
     }
     if let Ok(prefix) = std::env::var("FIFI_WINDOW_PARITY_OUT") {
         std::fs::write(format!("{prefix}.gemma4.json"), report.to_json()).expect("the receipt");
+    }
+}
+
+/// The shared solo-start arm on the Gemma step (`window_parity::arm_from`): the first
+/// `FIFI_WINDOW_PARITY_SOLO_START` ids one row at a time, then windows of `FIFI_WINDOW_PARITY_SOLO_K`
+/// from there, reusing `gemma_window_rows`. Writes `<prefix>.k<k>` + `.ids` for cross-family
+/// `row_hash` comparison; the cross-family counterpart of the Qwen and Raon-1 solo-start arms.
+#[test]
+fn the_gemma_step_windows_from_a_solo_start() {
+    use crate::family::step::window_parity;
+
+    let Some(ctx) = context() else {
+        return;
+    };
+    let k: usize = std::env::var("FIFI_WINDOW_PARITY_SOLO_K").map_or(2, |v| v.parse().unwrap());
+    let start: usize =
+        std::env::var("FIFI_WINDOW_PARITY_SOLO_START").map_or(8, |v| v.parse().unwrap());
+    let mut step = device(&ctx, false).0;
+    let mut rows_of = gemma_window_rows;
+    let ids = window_parity::hashed_ids(48, VOCAB, 16);
+    let rows = window_parity::arm_from(&mut step, &mut rows_of, &ids, k, start)
+        .expect("the solo-start arm");
+    eprintln!("gemma4 window parity k={k} from {start}: {} rows", rows.len());
+    if let Ok(prefix) = std::env::var("FIFI_WINDOW_PARITY_OUT") {
+        let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+        std::fs::write(format!("{prefix}.ids"), bytes).expect("the ids");
+        let bytes: Vec<u8> = rows.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(format!("{prefix}.k{k}"), bytes).expect("the rows");
     }
 }
