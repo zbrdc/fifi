@@ -1040,7 +1040,9 @@ pub(crate) fn adaptive_rings_env_override() -> Option<bool> {
 }
 
 pub(crate) fn adaptive_rings_enabled() -> bool {
-    adaptive_rings_env_override().unwrap_or(true)
+    // Unset keeps the qualified default on; a malformed or non-UTF-8 value fails closed
+    // to single-ring checkout and warns once instead of silently enabling adaptive rings.
+    crate::env_switch::rollback_default_on(ASYNC_DISK_ADAPTIVE_RINGS_VAR)
 }
 
 struct AsyncReadFinished {

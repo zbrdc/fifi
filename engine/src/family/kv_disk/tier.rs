@@ -73,9 +73,11 @@ pub(crate) fn adaptive_pump_env_override() -> Option<bool> {
     }
 }
 
-/// Whether adaptive phase-aware spill draining is enabled (`env_override.unwrap_or(true)`).
+/// Whether adaptive phase-aware spill draining is enabled. An unset variable keeps the
+/// qualified default on; an unrecognized or non-UTF-8 value fails closed to disabled and
+/// warns once, so a typo can never silently enable the adaptive pump.
 pub(crate) fn adaptive_pump_enabled() -> bool {
-    adaptive_pump_env_override().unwrap_or(true)
+    crate::env_switch::rollback_default_on(KV_DISK_ADAPTIVE_PUMP_VAR)
 }
 
 /// Computes the byte emission budget for one `DiskTier::pump` call in `phase`, paced by

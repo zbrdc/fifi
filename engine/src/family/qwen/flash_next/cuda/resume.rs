@@ -68,15 +68,15 @@ pub(in super::super) fn on() -> bool {
 
 /// The default-on polarity of the resume switch: an unset variable arms it (the qualified
 /// default), `0`/`false`/`off` opts out, and every other value - a bad spelling or a
-/// non-UTF-8 variable - is refused at driver build by `check_switch_spelling`, so the
-/// fallback here is the default (true) for both: a booted process never reaches it.
+/// non-UTF-8 variable - fails closed to disabled. `check_switch_spelling` still refuses such
+/// a value at driver build; this fallback keeps a booted process from arming on a typo.
 pub(in super::super) fn resume_default(
     value: std::result::Result<String, std::env::VarError>,
 ) -> bool {
     match value {
         Err(std::env::VarError::NotPresent) => true,
-        Err(std::env::VarError::NotUnicode(_)) => true,
-        Ok(raw) => prof::parse_switch(Some(raw.as_str())).unwrap_or(true),
+        Err(std::env::VarError::NotUnicode(_)) => false,
+        Ok(raw) => prof::parse_switch(Some(raw.as_str())).unwrap_or(false),
     }
 }
 
@@ -118,12 +118,13 @@ mod default_tests {
     }
 
     #[test]
-    fn refused_values_fall_back_to_the_default() {
+    fn refused_values_fail_closed() {
         // Both are refused at driver build by check_switch_spelling; if one ever reached
-        // on(), the default (on) applies, never a silent opt-out.
-        assert!(resume_default(Err(VarError::NotUnicode(
+        // on(), it must disable, never silently arm the resume path.
+        assert!(!resume_default(Err(VarError::NotUnicode(
             std::ffi::OsString::new()
         ))));
-        assert!(resume_default(Ok("yes".to_owned())));
+        assert!(!resume_default(Ok("yes".to_owned())));
+        assert!(!resume_default(Ok("1 ".to_owned())));
     }
 }
