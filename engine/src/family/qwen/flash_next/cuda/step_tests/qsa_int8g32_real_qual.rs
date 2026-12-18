@@ -596,6 +596,26 @@ fn real_flash_next_gguf_paired_ab_run() {
     // 4. Optional real-checkpoint 48-layer snapshot save/restore + reset/cancellation check
     let mut snapshot_exact_parity = None;
     if workload.verify_snapshot_and_cancel && cur_pos + 1 < workload.context {
+        // Capture the host half before the original next step advances it. `begin` reads rows
+        // but changes no PLE state; only `ple_update` advances the history and ring.
+        let (ple_history, ple_ring) = feed.ple_state().expect("GGUF PLE host state");
+        let (ple_history, ple_ring) = (ple_history.to_vec(), ple_ring.to_vec());
+        let boundary_host_tail =
+            crate::family::step::snapshot::pack_host_ple_tail(&ple_history, &ple_ring)
+                .expect("pack boundary PLE host state");
+        let host_tail = |feeds: &GgufTokenFeeds<'_>| {
+            let (history, ring) = feeds.ple_state().expect("GGUF PLE host state");
+            crate::family::step::snapshot::pack_host_ple_tail(history, ring)
+                .expect("pack PLE host state")
+        };
+        let snapshot_bit_exact =
+            |got: &crate::family::step::snapshot::StateSnapshot,
+             want: &crate::family::step::snapshot::StateSnapshot| {
+                got.fed() == want.fed()
+                    && got.first_stored_rows() == want.first_stored_rows()
+                    && got.shape().same_layout(want.shape())
+                    && got.buffer() == want.buffer()
+            };
         let snap = bound
             .step()
             .export_snapshot_with_tail(cur_pos, &[])
@@ -612,23 +632,40 @@ fn real_flash_next_gguf_paired_ab_run() {
         )
         .expect("orig next step")
         .expect("logits");
+        let orig_post = bound
+            .step()
+            .export_snapshot_with_tail(cur_pos + 1, &[])
+            .expect("export original post-step state");
+        let orig_post_host_tail = host_tail(&feed);
         bound.step().reset().expect("reset/cancel");
         let (restored_fed, _) = bound
             .step_mut()
             .import_snapshot_with_tail(&snap, 0)
             .expect("import 48-layer snapshot");
         assert_eq!(restored_fed, cur_pos);
-        // Re-seed a fresh host PLE 3-gram feed from the last 2 tokens prior to `cur_pos`.
         let mut restored_feed = GgufTokenFeeds::new(
             trunk.model(),
             &ngram,
             crate::family::decode_step::flash_runtime::ple_threads(),
         )
         .expect("restored feed");
-        let seed_start = all_fed_tokens.len().saturating_sub(2);
-        for &prev_tok in &all_fed_tokens[seed_start..] {
-            let _ = restored_feed.begin(prev_tok).expect("seed ple history");
-        }
+        restored_feed
+            .ple_resume(&ple_history, &ple_ring)
+            .expect("restore the host PLE history and ring");
+        let roundtrip = bound
+            .step()
+            .export_snapshot_with_tail(cur_pos, &[])
+            .expect("export immediate restore roundtrip");
+        let immediate_device_bit_exact = snapshot_bit_exact(&roundtrip, &snap);
+        assert!(
+            immediate_device_bit_exact,
+            "immediate device snapshot roundtrip differed"
+        );
+        let boundary_host_bit_exact = host_tail(&restored_feed) == boundary_host_tail;
+        assert!(
+            boundary_host_bit_exact,
+            "restored boundary PLE host bytes differed"
+        );
         let restored_logits = run_step_one(
             &stream,
             dims,
@@ -640,17 +677,50 @@ fn real_flash_next_gguf_paired_ab_run() {
         )
         .expect("restored next step")
         .expect("logits");
+        let restored_post = bound
+            .step()
+            .export_snapshot_with_tail(cur_pos + 1, &[])
+            .expect("export restored post-step state");
+        let post_step_device_bit_exact = snapshot_bit_exact(&restored_post, &orig_post);
+        assert!(
+            post_step_device_bit_exact,
+            "post-step device state differed after restore"
+        );
+        let post_step_host_bit_exact = host_tail(&restored_feed) == orig_post_host_tail;
+        assert!(
+            post_step_host_bit_exact,
+            "post-step PLE host bytes differed after restore"
+        );
         let max_diff = orig_logits
             .iter()
             .zip(&restored_logits)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
+        let orig_argmax = greedy(&orig_logits).0;
+        let restored_argmax = greedy(&restored_logits).0;
+        let bit_exact = orig_logits.len() == restored_logits.len()
+            && orig_logits
+                .iter()
+                .zip(&restored_logits)
+                .all(|(a, b)| a.to_bits() == b.to_bits());
+        eprintln!(
+            "REAL_SNAPSHOT_PARITY restored_fed={restored_fed} max_logit_diff={max_diff} orig_argmax={orig_argmax} restored_argmax={restored_argmax} bit_exact={bit_exact} immediate_device={immediate_device_bit_exact} boundary_host={boundary_host_bit_exact} post_device={post_step_device_bit_exact} post_host={post_step_host_bit_exact}"
+        );
+        assert!(
+            bit_exact,
+            "snapshot restore changed logits: max_diff={max_diff}, orig_argmax={orig_argmax}, restored_argmax={restored_argmax}"
+        );
         snapshot_exact_parity = Some(serde_json::json!({
             "snapshot_bytes": snap.buffer().len(),
             "restored_fed": restored_fed,
+            "logits_bit_exact": bit_exact,
+            "immediate_device_roundtrip_bit_exact": immediate_device_bit_exact,
+            "boundary_host_tail_bit_exact": boundary_host_bit_exact,
+            "post_step_device_bit_exact": post_step_device_bit_exact,
+            "post_step_host_tail_bit_exact": post_step_host_bit_exact,
             "next_token_max_logit_diff": max_diff,
-            "orig_argmax": greedy(&orig_logits).0,
-            "restored_argmax": greedy(&restored_logits).0,
+            "orig_argmax": orig_argmax,
+            "restored_argmax": restored_argmax,
         }));
     }
 
