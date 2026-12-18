@@ -1701,9 +1701,11 @@ fn load_need_of<'a>(
 /// choice never plans a form the step then refuses ("fixed prefill admission: this step cannot use
 /// a chunk arena").
 fn int8_cache_usable() -> bool {
-    let chunked = std::env::var_os(CHUNK_PREFILL_VAR)
-        .and_then(|value| chunk_prefill_wanted(KvDtype::Q8, Some(&value)).ok())
-        .unwrap_or(true);
+    let chunked = match std::env::var_os(CHUNK_PREFILL_VAR) {
+        // A malformed value fails closed; only an unset variable keeps the Q8 default.
+        Some(value) => chunk_prefill_wanted(KvDtype::Q8, Some(&value)).unwrap_or(false),
+        None => chunk_prefill_wanted(KvDtype::Q8, None).unwrap_or(true),
+    };
     super::prefill_driver::needs_arena(WeightLayout::Native, KvMode::Int8G32, false, chunked)
 }
 
