@@ -32,6 +32,14 @@ int inference_cuda_nemotron_gemv_f32_ws(
     const float *x, size_t x_bytes, float *y, size_t y_bytes,
     const inference_cuda_workspace *workspace, int *out_stage);
 
+/* Stream-ordered launch-only variant: x is a borrowed DEVICE address of at
+ * least columns floats (e.g. workspace->x); writes y into workspace->y on
+ * the supplied cudaStream_t without allocating, copying to host, or waiting. */
+int inference_cuda_nemotron_gemv_f32_launch(
+    const void *weight, size_t weight_bytes, size_t rows, size_t columns,
+    const float *x, size_t x_bytes,
+    const inference_cuda_workspace *workspace, void *stream, int *out_stage);
+
 #ifdef __cplusplus
 }
 #endif

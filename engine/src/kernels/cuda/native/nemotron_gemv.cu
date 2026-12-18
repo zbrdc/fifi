@@ -228,3 +228,36 @@ extern "C" int inference_cuda_nemotron_gemv_argmax_f32_ws(
         return failure.ok() ? INFERENCE_CUDA_NATIVE_EXCEPTION : static_cast<int>(failure.err);
     }
 }
+
+extern "C" int inference_cuda_nemotron_gemv_f32_launch(
+    const void *weight, size_t weight_bytes, size_t rows, size_t columns,
+    const float *x, size_t x_bytes,
+    const inference_cuda_workspace *workspace, void *stream, int *out_stage) {
+    Failure failure;
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        Needs need;
+        if (workspace == nullptr || stream == nullptr || !checked_needs(rows, columns, need) ||
+            !device_regions_usable(weight, weight_bytes, *workspace, need) ||
+            !region_usable(x, x_bytes, need.x) ||
+            !apart(weight, weight_bytes, x, need.x) ||
+            !apart(x, need.x, workspace->y, need.y))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+
+        const cudaError_t sticky = cudaPeekAtLastError();
+        if (sticky != cudaSuccess && sticky_prior(sticky, out_stage))
+            return static_cast<int>(sticky);
+        const size_t blocks_needed = (rows - 1) / 128 + 1;
+        const unsigned blocks = static_cast<unsigned>(blocks_needed < 65535
+                                                         ? blocks_needed : 65535);
+        gemv_rows<<<blocks, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+            static_cast<const float *>(weight), static_cast<const float *>(x),
+            static_cast<float *>(workspace->y), rows, columns);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return static_cast<int>(failure.err);
+    } catch (...) {
+        report_stage(out_stage, failure.stage);
+        return failure.ok() ? INFERENCE_CUDA_NATIVE_EXCEPTION : static_cast<int>(failure.err);
+    }
+}
