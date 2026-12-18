@@ -5,8 +5,11 @@
 //! decoding, and a set field keeps its value. Each route parses the fields its own way and
 //! validates against the contract defaults; the chat path resolves the job's settings against
 //! the engine entry, so with several engines behind one router a request takes the defaults
-//! of the engine its `model` names. The probe engine records the `SamplingParams` its executor
-//! received, so these tests see the settings the sampler would use, not what a route validated.
+//! of the engine its `model` names. The `*_extension_defaults` twins run the same routes over an
+//! entry loaded under `FIFI_SAMPLING_FILE_EXTENSIONS=1`, where `do_sample: false` makes the engine
+//! default greedy and the file's `repetition_penalty` is the default of an omitted field. The probe
+//! engine records the `SamplingParams` its executor received, so these tests see the settings the
+//! sampler would use, not what a route validated.
 
 use super::router::router;
 use super::state::AppState;
@@ -28,6 +31,12 @@ const OTHER_FILE_DEFAULTS: &str = r#"{"temperature": 0.4, "top_p": 0.7, "top_k":
 
 /// A file whose temperature makes the engine default greedy.
 const GREEDY_FILE_DEFAULTS: &str = r#"{"temperature": 0.0, "top_p": 0.9}"#;
+
+/// A base checkpoint's `generation_config.json` as Hugging Face publishes it. Read under the
+/// extensions policy (`FIFI_SAMPLING_FILE_EXTENSIONS=1`) it makes the engine default greedy
+/// through `do_sample: false` and its penalty is the default of a request that omits
+/// `repetition_penalty`; read under the default policy it is three `null` members.
+const HF_BASE_FILE_DEFAULTS: &str = r#"{"do_sample": false, "repetition_penalty": 1.05, "temperature": null, "top_p": null, "top_k": null}"#;
 
 fn merged(mut body: Value, extra: &Value) -> Value {
     for (key, value) in extra.as_object().expect("object") {
@@ -165,6 +174,72 @@ async fn responses_hands_the_engine_the_resolved_settings() {
 #[tokio::test]
 async fn messages_hands_the_engine_the_resolved_settings() {
     assert_route("/v1/messages", messages_body).await;
+}
+
+/// The settings of an entry loaded from `HF_BASE_FILE_DEFAULTS` under the extensions policy:
+/// greedy, the contract `top_p` and `top_k`, and `penalty`.
+fn extended(temperature: f64, penalty: f64) -> SamplingParams {
+    params(temperature, 1.0, 0)
+        .with_repetition_penalty(penalty)
+        .expect("in bounds")
+}
+
+/// The extensions policy through one route. The Messages body carries no `repetition_penalty`,
+/// so there only the omitted case reaches the sampler.
+async fn assert_route_extensions(uri: &'static str, body: RouteBody) {
+    let defaults = testkit::file_defaults_with(HF_BASE_FILE_DEFAULTS, Some("1"));
+    let seen = observed(uri, &body(&json!({})), defaults).await;
+    assert_eq!(seen, extended(0.0, 1.05), "{uri}, omitted fields");
+    assert!(seen.is_greedy(), "{uri}, do_sample false: {seen:?}");
+    assert!(seen.has_penalties(), "{uri}, the file's penalty: {seen:?}");
+    // A set temperature samples over the greedy default and leaves the file's penalty in place.
+    let seen = observed(uri, &body(&json!({"temperature": 0.5})), defaults).await;
+    assert_eq!(
+        seen,
+        extended(0.5, 1.05),
+        "{uri}, a set temperature over the do_sample false default"
+    );
+    if uri != "/v1/messages" {
+        let seen = observed(uri, &body(&json!({"repetition_penalty": 1.3})), defaults).await;
+        assert_eq!(
+            seen,
+            extended(0.0, 1.3),
+            "{uri}, a set repetition_penalty over the file's"
+        );
+        let seen = observed(uri, &body(&json!({"repetition_penalty": 1.0})), defaults).await;
+        assert!(
+            !seen.has_penalties(),
+            "{uri}, the neutral value is a set value: {seen:?}"
+        );
+    }
+    // The same file under the default policy is three `null` members: the contract defaults.
+    let off = testkit::file_defaults(HF_BASE_FILE_DEFAULTS);
+    let seen = observed(uri, &body(&json!({})), off).await;
+    assert_eq!(
+        seen,
+        extended(DEFAULT_TEMPERATURE, 1.0),
+        "{uri}, the switch off"
+    );
+}
+
+#[tokio::test]
+async fn chat_completions_hands_the_engine_the_extension_defaults() {
+    assert_route_extensions("/v1/chat/completions", chat_body).await;
+}
+
+#[tokio::test]
+async fn completions_hands_the_engine_the_extension_defaults() {
+    assert_route_extensions("/v1/completions", completions_body).await;
+}
+
+#[tokio::test]
+async fn responses_hands_the_engine_the_extension_defaults() {
+    assert_route_extensions("/v1/responses", responses_body).await;
+}
+
+#[tokio::test]
+async fn messages_hands_the_engine_the_extension_defaults() {
+    assert_route_extensions("/v1/messages", messages_body).await;
 }
 
 /// Two engines with different file defaults behind one router: on every route, a request takes
