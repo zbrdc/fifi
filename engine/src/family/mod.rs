@@ -101,6 +101,7 @@ pub(crate) mod kv_ring;
 pub(crate) mod kvq_codec;
 pub mod minicpm;
 pub(crate) mod muse_glimmer;
+pub mod nemochonk;
 pub mod nemotron;
 pub mod qwen;
 pub mod raon;
@@ -155,6 +156,7 @@ mod mlx_stream_stats;
 pub mod layer_weights;
 pub mod mapped_file;
 pub(in crate::family) mod math;
+pub(crate) use math::sigmoid;
 #[allow(
     dead_code,
     reason = "no engine path calls the store yet; only its tests do"
@@ -223,8 +225,9 @@ pub(crate) mod window;
 
 pub use chat_protocols::{
     FLASH_NEXT_PROTOCOL, FLINT_PROTOCOL, GEMMA4_PROTOCOL, INKLING_LOOP_PROTOCOL,
-    INKLING_MINI_PROTOCOL, MELLUM_PROTOCOL, MINICPM5_PROTOCOL, NEMOTRON_35_PROTOCOL, QWEN_PROTOCOL,
-    QWEN4_PROTOCOL, RAON1_PROTOCOL, protocol_for_family, protocols_for_family,
+    INKLING_MINI_PROTOCOL, MELLUM_PROTOCOL, MINICPM5_PROTOCOL, NEMOCHONK_PROTOCOL,
+    NEMOCHONK_TEMPLATE, NEMOTRON_35_PROTOCOL, QWEN_PROTOCOL, QWEN4_PROTOCOL, RAON1_PROTOCOL,
+    protocol_for_family, protocols_for_family,
 };
 pub use keys::{KeyTier, TierAssignment};
 pub use layer_weights::{

@@ -108,11 +108,7 @@ impl NemotronShardReader {
         self.tensors.get(name)
     }
 
-    #[cfg(all(
-        feature = "native-cuda",
-        target_os = "linux",
-        target_pointer_width = "64"
-    ))]
+    /// Iterates over header metadata without reading tensor payloads.
     pub(crate) fn tensors(&self) -> impl Iterator<Item = (&str, &NemotronShardTensor)> {
         self.tensors
             .iter()
@@ -152,6 +148,42 @@ impl NemotronShardReader {
                     message: format!("posix_fadvise: {error}"),
                 })?;
         }
+        Ok(())
+    }
+
+    /// Reads a bounded range into an existing buffer without allocating.
+    pub fn read_tensor_range_into(
+        &mut self,
+        name: &str,
+        offset: u64,
+        bytes: &mut [u8],
+    ) -> Result<(), EngError> {
+        let tensor = self.tensors.get(name).ok_or_else(|| {
+            EngError::Checkpoint(format!("Nemotron shard has no tensor {name:?}"))
+        })?;
+        let length = u64::try_from(bytes.len())
+            .map_err(|_| EngError::MemoryPlan("tensor range length exceeds u64".into()))?;
+        offset
+            .checked_add(length)
+            .filter(|&end| end <= tensor.byte_len)
+            .ok_or_else(|| {
+                EngError::Checkpoint(format!(
+                    "range {offset}+{} exceeds tensor {name:?} of {} bytes",
+                    bytes.len(),
+                    tensor.byte_len
+                ))
+            })?;
+        let start = self
+            .data_start
+            .checked_add(tensor.offsets.start)
+            .and_then(|start| start.checked_add(offset))
+            .ok_or_else(|| EngError::Checkpoint("tensor file offset overflows".into()))?;
+        self.file
+            .seek(SeekFrom::Start(start))
+            .map_err(|error| EngError::Checkpoint(format!("seek to tensor {name:?}: {error}")))?;
+        self.file.read_exact(bytes).map_err(|error| {
+            EngError::Checkpoint(format!("read tensor range of {name:?}: {error}"))
+        })?;
         Ok(())
     }
 

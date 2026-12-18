@@ -37,6 +37,7 @@ pub enum ReasoningEffort {
     Medium,
     High,
     XHigh,
+    Max,
 }
 
 impl ReasoningEffort {
@@ -48,6 +49,7 @@ impl ReasoningEffort {
             Self::Medium => "medium",
             Self::High => "high",
             Self::XHigh => "xhigh",
+            Self::Max => "max",
         }
     }
 
@@ -59,6 +61,7 @@ impl ReasoningEffort {
             "medium" => Some(Self::Medium),
             "high" => Some(Self::High),
             "xhigh" => Some(Self::XHigh),
+            "max" => Some(Self::Max),
             _ => None,
         }
     }
@@ -71,6 +74,7 @@ impl ReasoningEffort {
             Self::Medium => 4,
             Self::High => 5,
             Self::XHigh => 6,
+            Self::Max => 7,
         }
     }
 }
@@ -103,7 +107,8 @@ impl ThinkingControl {
             | ReasoningEffort::Low
             | ReasoningEffort::Medium
             | ReasoningEffort::High
-            | ReasoningEffort::XHigh => ThinkingMode::On,
+            | ReasoningEffort::XHigh
+            | ReasoningEffort::Max => ThinkingMode::On,
         };
         Self {
             mode,
@@ -166,6 +171,12 @@ pub enum ThinkingSchema {
     /// Sets `reasoning_effort` (`"none"`/`"minimal"`/`"low"`/`"medium"`/`"high"`/`"xhigh"`) and
     /// `enable_thinking: bool`. When `default_off` is true, `Default` renders `"none"`.
     EffortSpectrum { default_off: bool },
+    /// Sets only `reasoning_effort`, one of the protocol's own `efforts`, with no off switch.
+    /// `Default` and `ThinkingMode::On` select `default`; `ThinkingMode::Off` is refused.
+    EffortOnly {
+        default: &'static str,
+        efforts: &'static [&'static str],
+    },
     /// Template exposes no thinking toggle; reasoning is model-controlled.
     ModelControlled,
 }
@@ -211,6 +222,12 @@ impl ThinkingSchema {
                 toggleable: true,
                 default: if default_off { "off" } else { "on" },
                 efforts: &["none", "minimal", "low", "medium", "high", "xhigh"],
+            },
+            Self::EffortOnly { default, efforts } => ThinkingCapability {
+                supported: true,
+                toggleable: false,
+                default,
+                efforts,
             },
             Self::ModelControlled => ThinkingCapability {
                 supported: true,
@@ -262,9 +279,13 @@ impl ThinkingSchema {
                 Ok(())
             }
             Self::FlagAndEffort { .. } => {
-                if control.effort == Some(ReasoningEffort::Minimal) && strict {
+                if let Some(effort) = control.effort
+                    && matches!(effort, ReasoningEffort::Minimal | ReasoningEffort::Max)
+                    && strict
+                {
                     return Err(EngError::BadRequest(format!(
-                        "{label} supports reasoning_effort none, low, medium, high, or xhigh, not minimal"
+                        "{label} supports reasoning_effort none, low, medium, high, or xhigh, not {}",
+                        effort.as_str()
                     )));
                 }
                 if matches!(control.mode, ThinkingMode::Off)
@@ -277,7 +298,9 @@ impl ThinkingSchema {
                         let mapped = match effort {
                             ReasoningEffort::Minimal | ReasoningEffort::Low => "low",
                             ReasoningEffort::Medium => "medium",
-                            ReasoningEffort::High | ReasoningEffort::XHigh => "xhigh",
+                            ReasoningEffort::High
+                            | ReasoningEffort::XHigh
+                            | ReasoningEffort::Max => "xhigh",
                             ReasoningEffort::None => unreachable!(),
                         };
                         context.insert("reasoning_effort".to_string(), json!(mapped));
@@ -312,7 +335,10 @@ impl ThinkingSchema {
                 if let Some(effort) = control.effort
                     && matches!(
                         effort,
-                        ReasoningEffort::Minimal | ReasoningEffort::Low | ReasoningEffort::XHigh
+                        ReasoningEffort::Minimal
+                            | ReasoningEffort::Low
+                            | ReasoningEffort::XHigh
+                            | ReasoningEffort::Max
                     )
                     && strict
                 {
@@ -339,14 +365,52 @@ impl ThinkingSchema {
                 }
                 Ok(())
             }
+            Self::EffortOnly { default, efforts } => {
+                if matches!(control.mode, ThinkingMode::Off)
+                    || control.effort == Some(ReasoningEffort::None)
+                {
+                    if strict {
+                        return Err(EngError::BadRequest(format!(
+                            "{label} always reasons and does not accept thinking off"
+                        )));
+                    }
+                    context.insert("reasoning_effort".to_string(), json!(default));
+                    return Ok(());
+                }
+                if let Some(effort) = control.effort {
+                    if efforts.contains(&effort.as_str()) {
+                        context.insert("reasoning_effort".to_string(), json!(effort.as_str()));
+                    } else if strict {
+                        return Err(EngError::BadRequest(format!(
+                            "{label} supports reasoning_effort {}, not {}",
+                            efforts.join(", "),
+                            effort.as_str()
+                        )));
+                    } else {
+                        context.insert("reasoning_effort".to_string(), json!(default));
+                    }
+                } else {
+                    context.insert("reasoning_effort".to_string(), json!(default));
+                }
+                Ok(())
+            }
             Self::EffortSpectrum { default_off } => {
+                if control.effort == Some(ReasoningEffort::Max) && strict {
+                    return Err(EngError::BadRequest(format!(
+                        "{label} supports reasoning_effort none, minimal, low, medium, high, or xhigh, not max"
+                    )));
+                }
                 match (control.mode, control.effort) {
                     (ThinkingMode::Off, _) | (_, Some(ReasoningEffort::None)) => {
                         context.insert("reasoning_effort".to_string(), json!("none"));
                         context.insert("enable_thinking".to_string(), json!(false));
                     }
                     (_, Some(effort)) => {
-                        context.insert("reasoning_effort".to_string(), json!(effort.as_str()));
+                        let mapped = match effort {
+                            ReasoningEffort::Max => "xhigh",
+                            other => other.as_str(),
+                        };
+                        context.insert("reasoning_effort".to_string(), json!(mapped));
                         context.insert("enable_thinking".to_string(), json!(true));
                     }
                     (ThinkingMode::On, None) => {
@@ -455,6 +519,9 @@ pub enum CallGrammar {
         open: &'static str,
         close: &'static str,
     },
+    /// `[TOOL_CALLS]NAME[ARGS]{...}` with no closing marker; parallel calls concatenate and
+    /// the final call ends at end of generation.
+    MistralArgs,
     /// Tool-call parsing disabled.
     Disabled,
 }
@@ -465,6 +532,7 @@ impl CallGrammar {
             Self::XmlFunction | Self::XmlArgPairs => Some("<tool_call>"),
             Self::ColonBrace => Some("<|tool_call>"),
             Self::JsonEnvelope { open, .. } => Some(open),
+            Self::MistralArgs => Some("[TOOL_CALLS]"),
             Self::Disabled => None,
         }
     }
@@ -474,7 +542,7 @@ impl CallGrammar {
             Self::XmlFunction | Self::XmlArgPairs => Some("</tool_call>"),
             Self::ColonBrace => Some("<tool_call|>"),
             Self::JsonEnvelope { close, .. } => Some(close),
-            Self::Disabled => None,
+            Self::MistralArgs | Self::Disabled => None,
         }
     }
 }
@@ -698,7 +766,46 @@ impl ChatProtocol {
             tool_calls: Vec::new(),
         }];
 
-        if matches!(self.thinking, ThinkingSchema::ModelControlled) {
+        if let ThinkingSchema::EffortOnly { efforts, .. } = self.thinking {
+            let probes: Vec<ThinkingControl> = efforts
+                .iter()
+                .filter_map(|raw| ReasoningEffort::parse(raw))
+                .map(ThinkingControl::with_effort)
+                .take(2)
+                .collect();
+            let rendered: Vec<String> = probes
+                .iter()
+                .map(|&control| {
+                    template.render(&probe, &[], control).map_err(|error| {
+                        EngError::Checkpoint(format!(
+                            "{label} protocol chat template failed effort load probe: {}",
+                            error.describe()
+                        ))
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+            if rendered.len() == 2 && rendered[0] == rendered[1] {
+                return Err(EngError::Checkpoint(format!(
+                    "{label} protocol chat template produced identical output for reasoning_effort {} and {}",
+                    efforts[0], efforts[1]
+                )));
+            }
+            let rendered_default = template
+                .render(&probe, &[], ThinkingControl::DEFAULT)
+                .map_err(|error| {
+                    EngError::Checkpoint(format!(
+                        "{label} protocol chat template failed default effort probe: {}",
+                        error.describe()
+                    ))
+                })?;
+            if let Some(suffix) = check.expected_generation_suffix
+                && !rendered_default.ends_with(suffix)
+            {
+                return Err(EngError::Checkpoint(format!(
+                    "{label} protocol chat template must end generation prompts with {suffix:?}"
+                )));
+            }
+        } else if matches!(self.thinking, ThinkingSchema::ModelControlled) {
             let on = template
                 .render_load_probe(&probe, Some(true))
                 .map_err(|error| {

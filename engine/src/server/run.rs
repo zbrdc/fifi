@@ -23,6 +23,7 @@ use crate::family::gemma::gemma4;
 use crate::family::inkling2_mini;
 use crate::family::minicpm::minicpm5;
 use crate::family::muse_glimmer;
+use crate::family::nemochonk;
 use crate::family::nemotron::nemotron35::factory as nemotron_factory;
 use crate::family::qwen::flash_next::factory;
 use crate::family::qwen::qwen36::factory as q36_factory;
@@ -613,6 +614,7 @@ pub(crate) fn start_one(
             file,
         )
     } else if config.family == sensenova::FAMILY
+        || config.family == nemochonk::FAMILY
         || crate::family::gguf_select::is_gguf_file(&config.model_dir)
     {
         (
@@ -1530,6 +1532,33 @@ fn start_gemma4(
     Err(gemma4::serve::cuda_required(&config.model_dir))
 }
 
+fn start_nemochonk(
+    config: &EngineConfig,
+    _prefix_reuse: bool,
+    ready_note: ReadyNote,
+) -> Result<StartedEngine, EngError> {
+    let (started, _cuda) =
+        nemochonk::serve::start_engine(&config.model_dir, config.context_limit, ready_note)?;
+    let effective = shared_served_effective(
+        "cpu",
+        crate::capability::effective::Origin::Default,
+        nemochonk::serve::weight_format(&config.model_dir),
+        &config.model_dir,
+        started.context_limit,
+        context_origin_of(config),
+        false,
+        prefix_reuse_origin_of(config, true),
+        false,
+        None,
+    );
+    Ok(StartedEngine {
+        engine: started.engine,
+        bundle: Arc::new(started.bundle),
+        context_limit: started.context_limit,
+        effective,
+    })
+}
+
 fn start_sensenova(
     config: &EngineConfig,
     prefix_reuse: bool,
@@ -1822,6 +1851,7 @@ const FAMILY_STARTERS: &[(&str, Starter, bool)] = &[
     (nemotron_factory::FAMILY, start_nemotron, false),
     (gemma4::FAMILY, start_gemma4, false),
     (sensenova::FAMILY, start_sensenova, false),
+    (nemochonk::FAMILY, start_nemochonk, false),
     (raon1::serve::FAMILY, start_raon1, false),
     (minicpm5::serve::FAMILY, start_minicpm5, false),
     (crate::family::inkling2::FAMILY, start_inkling2, false),

@@ -62,8 +62,8 @@ Request fields on `POST /v1/chat/completions`:
 | `model` | | Model name from `/v1/models`. Optional when `x-engine` or a previously bound `x-session` selects the engine. |
 | `messages` | required | Chat conversation array. |
 | `stream` | `false` | Server-sent events ending with `data: [DONE]`. |
-| `max_tokens` | `2,048` | Legacy token cap (clamped to fit the engine's context limit). |
-| `max_completion_tokens` | `2,048` | Preferred OpenAI token cap (`null` counts as absent; wins over `max_tokens` when both are sent). |
+| `max_tokens` | remaining context | Legacy token cap; omitted uses the engine's remaining context (an explicit value is clamped to fit). |
+| `max_completion_tokens` | remaining context | Preferred OpenAI token cap (`null` counts as absent; wins over `max_tokens` when both are sent); omitted uses the engine's remaining context. |
 | `temperature` | `generation_config.json`, else `0.7` | `0` to `2` (`0` selects greedy decoding). |
 | `top_p` | `generation_config.json`, else `1.0` | `0` to `1`. |
 | `top_k` | `generation_config.json`, else `0` | `0` disables top-k filtering. |
@@ -108,7 +108,7 @@ Reply messages include `content`, optional `tool_calls`, and optional `reasoning
 
 `POST /v1/completions` continues one non-empty `prompt` string without applying a chat template or adding a BOS token. Special token strings (such as `<|im_end|>`) tokenize directly, and raw output text is returned unparsed. Prefix boundaries are not saved or restored on this route.
 
-Accepted fields: `model`, `prompt`, `stream`, `max_tokens` (default `2,048`), `min_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `typical_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `logit_bias`, `seed`, `n` (`1` to `8`), `logprobs` (`0` to `5`), `stream_options.include_usage`, `stop`, `x-engine`, and `x-session`. `echo: true` and non-null `best_of` or `suffix` return `400`. Request bodies over `16 MiB` return `400`.
+Accepted fields: `model`, `prompt`, `stream`, `max_tokens` (omitted uses the engine's remaining context), `min_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `typical_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `logit_bias`, `seed`, `n` (`1` to `8`), `logprobs` (`0` to `5`), `stream_options.include_usage`, `stop`, `x-engine`, and `x-session`. `echo: true` and non-null `best_of` or `suffix` return `400`. Request bodies over `16 MiB` return `400`.
 
 ## Scoring
 

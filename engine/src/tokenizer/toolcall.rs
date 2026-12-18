@@ -218,6 +218,8 @@ impl ToolCallParser {
         let rest = std::mem::take(&mut self.buffer);
         if self.in_call {
             self.in_call = false;
+            // A complete Mistral argument object ends its call in `drain`; reaching finish while
+            // still in a call means the name or balanced JSON never arrived.
             events.push(ToolEvent::Malformed(MalformedCall {
                 error: ToolCallError::Unterminated,
                 raw: rest,
@@ -234,6 +236,16 @@ impl ToolCallParser {
     fn drain(&mut self, events: &mut Vec<ToolEvent>) {
         loop {
             if self.in_call {
+                if matches!(self.calls_grammar, CallGrammar::MistralArgs) {
+                    let Some(end) = mistral_call_end(&self.buffer) else {
+                        return;
+                    };
+                    let body = take_front(&mut self.buffer, end);
+                    self.in_call = false;
+                    self.leading = true;
+                    events.push(self.call_event(body));
+                    continue;
+                }
                 let Some(close_marker) = self.calls_grammar.close_marker() else {
                     self.in_call = false;
                     continue;
@@ -337,6 +349,7 @@ impl ToolCallParser {
             CallGrammar::XmlArgPairs => parse_xml_arg_pairs_body(&body, &self.schemas),
             CallGrammar::ColonBrace => parse_colon_brace_body(&body, &self.schemas),
             CallGrammar::JsonEnvelope { .. } => parse_json_envelope_body(&body, &self.schemas),
+            CallGrammar::MistralArgs => parse_mistral_args_body(&body),
             CallGrammar::Disabled => Err(ToolCallError::MissingFunction),
         };
         match parsed {
@@ -385,6 +398,13 @@ fn active_markers(framing: ReasoningFraming, calls: CallGrammar, reasoning: bool
         ReasoningFraming::Delimited { open, close, .. } => {
             if reasoning {
                 out.push(close);
+                // Only Mistral's envelope ends reasoning directly; other protocols keep
+                // call markers inactive until their own reasoning close marker arrives.
+                if matches!(calls, CallGrammar::MistralArgs)
+                    && let Some(call_open) = calls.open_marker()
+                {
+                    out.push(call_open);
+                }
             } else {
                 out.push(open);
                 if let Some(call_open) = calls.open_marker() {
@@ -431,6 +451,64 @@ fn partial_marker_len(buffer: &str, markers: &[&str]) -> usize {
             })
         })
         .unwrap_or(0)
+}
+
+/// End byte of a complete `NAME[ARGS]{json}` call in `buffer`, when its balanced argument object
+/// has arrived. No closing marker exists in this grammar; the next call or end of generation ends
+/// the previous one.
+fn mistral_call_end(buffer: &str) -> Option<usize> {
+    let args_at = buffer.find("[ARGS]")?;
+    let after = args_at + "[ARGS]".len();
+    let bytes = buffer.as_bytes();
+    let mut start = after;
+    while start < bytes.len() && matches!(bytes[start], b' ' | b'\t' | b'\r' | b'\n') {
+        start += 1;
+    }
+    if bytes.get(start) != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0_usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, &byte) in bytes.iter().enumerate().skip(start) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_mistral_args_body(body: &str) -> Result<(String, Map<String, Value>), ToolCallError> {
+    let body = body.trim();
+    let (name, arguments) = body
+        .split_once("[ARGS]")
+        .ok_or(ToolCallError::MissingFunction)?;
+    let name = name.trim();
+    check_name(name)?;
+    let parsed: Value =
+        serde_json::from_str(arguments.trim()).map_err(|_| ToolCallError::UnexpectedText)?;
+    let Value::Object(arguments) = parsed else {
+        return Err(ToolCallError::UnexpectedText);
+    };
+    Ok((name.to_string(), arguments))
 }
 
 fn check_name(name: &str) -> Result<(), ToolCallError> {

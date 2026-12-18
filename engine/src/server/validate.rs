@@ -20,8 +20,9 @@ use crate::tokenizer::{
 };
 use serde_json::{Map, Value};
 
-/// The contract default for `max_tokens`.
-const DEFAULT_MAX_TOKENS: u32 = 2_048;
+/// Sentinel for an omitted output-token cap. Admission clamps it to the
+/// engine's remaining context; `max_tokens_source` stays `default`.
+pub(super) const UNBOUNDED_TOKENS: u32 = u32::MAX;
 
 /// Maximum independent choices generated per request (`n`).
 pub(crate) const MAX_CHOICES: u32 = 8;
@@ -325,18 +326,23 @@ pub(super) fn completion_logprobs_field(
     }
 }
 
-/// Reads `max_tokens`: at least 1, 2,048 when absent, saturating at the `u32` limit.
-pub(super) fn requested_max_tokens(object: &Map<String, Value>) -> Result<u32, ServerError> {
+/// Reads the completions route's output cap and the request field that set it.
+/// `max_tokens` is at least 1 and saturates at the `u32` limit; an omitted
+/// field returns [`UNBOUNDED_TOKENS`], which admission clamps to the remaining
+/// context.
+pub(super) fn completion_output_cap(
+    object: &Map<String, Value>,
+) -> Result<(u32, &'static str), ServerError> {
     Ok(match count(object, "max_tokens", 1)? {
-        None => DEFAULT_MAX_TOKENS,
-        Some(limit) => u32::try_from(limit).unwrap_or(u32::MAX),
+        Some(limit) => (u32::try_from(limit).unwrap_or(u32::MAX), "max_tokens"),
+        None => (UNBOUNDED_TOKENS, "default"),
     })
 }
 
 /// The chat route's output cap: `max_completion_tokens` (the current OpenAI
 /// field) or legacy `max_tokens`, each read with the same bounds as
-/// `requested_max_tokens` and 2,048 when both are absent, plus the name of
-/// the field that set it for the request line. When both are sent,
+/// [`completion_output_cap`] and [`UNBOUNDED_TOKENS`] when both are absent, plus
+/// the name of the field that set it for the request line. When both are sent,
 /// `max_completion_tokens` wins - llama.cpp defines the same precedence:
 /// server-schema.h resolves a field's aliases "following the order they
 /// were added", and server-schema.cpp adds `max_completion_tokens` to
@@ -360,7 +366,7 @@ pub(super) fn chat_output_cap(
         ),
         None => match legacy {
             Some(limit) => (u32::try_from(limit).unwrap_or(u32::MAX), "max_tokens"),
-            None => (DEFAULT_MAX_TOKENS, "default"),
+            None => (UNBOUNDED_TOKENS, "default"),
         },
     })
 }
@@ -497,7 +503,7 @@ pub(super) fn flag(object: &Map<String, Value>, field: &str) -> Result<bool, Ser
 }
 
 /// Reads `x-thinking` (`default`, `on`, `off`), `chat_template_kwargs: {"enable_thinking": bool}`,
-/// and `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`). Contradictions
+/// and `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Contradictions
 /// between fields are rejected with `400`.
 pub(super) fn thinking(object: &Map<String, Value>) -> Result<ThinkingControl, ServerError> {
     let field = match optional_string(object, "x-thinking", "")?.as_deref() {
@@ -538,7 +544,7 @@ fn parse_reasoning_effort(
     match object.get("reasoning_effort") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(raw)) => ReasoningEffort::parse(raw).map(Some).ok_or_else(|| {
-            bad("reasoning_effort must be none, minimal, low, medium, high, or xhigh")
+            bad("reasoning_effort must be none, minimal, low, medium, high, xhigh, or max")
         }),
         Some(_) => Err(bad("reasoning_effort must be a string")),
     }
@@ -587,7 +593,7 @@ pub(super) fn stops(object: &Map<String, Value>) -> Result<Vec<String>, ServerEr
 
 #[cfg(test)]
 mod tests {
-    use super::{ChatInput, RequestedSampling, parse_chat};
+    use super::{ChatInput, RequestedSampling, UNBOUNDED_TOKENS, parse_chat};
     use crate::EngError;
     use crate::family::sampler::{SamplingDefaults, SamplingParams};
     use crate::server::error::ServerError;
@@ -644,7 +650,7 @@ mod tests {
         assert_eq!(input.model.as_deref(), Some("m"));
         assert_eq!(input.engine, None);
         assert_eq!(input.session, None);
-        assert_eq!(input.max_tokens, 2_048);
+        assert_eq!(input.max_tokens, UNBOUNDED_TOKENS);
         assert!(!input.stream);
         assert_eq!(input.thinking, ThinkingControl::DEFAULT);
         assert!(input.stops.is_empty());
@@ -879,7 +885,7 @@ mod tests {
     fn an_absent_cap_defaults_with_default_as_the_source() {
         let body = json!({"model": "m", "messages": user("hi")});
         let input = parse(&body).expect("valid");
-        assert_eq!(input.max_tokens, 2_048);
+        assert_eq!(input.max_tokens, UNBOUNDED_TOKENS);
         assert_eq!(input.max_tokens_source, "default");
     }
 
@@ -887,7 +893,7 @@ mod tests {
     fn a_null_max_completion_tokens_counts_as_absent() {
         let body = json!({"model": "m", "messages": user("hi"), "max_completion_tokens": null});
         let input = parse(&body).expect("valid");
-        assert_eq!(input.max_tokens, 2_048);
+        assert_eq!(input.max_tokens, UNBOUNDED_TOKENS);
         assert_eq!(input.max_tokens_source, "default");
     }
 
@@ -1098,6 +1104,7 @@ mod tests {
             ("medium", ReasoningEffort::Medium),
             ("high", ReasoningEffort::High),
             ("xhigh", ReasoningEffort::XHigh),
+            ("max", ReasoningEffort::Max),
         ] {
             let parsed =
                 parse(&json!({"model": "m", "messages": user("hi"), "reasoning_effort": raw}))

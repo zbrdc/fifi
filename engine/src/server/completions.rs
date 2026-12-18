@@ -16,8 +16,8 @@ use super::sse::{self, SseStreamOptions};
 use super::state::AppState;
 use super::tokenize::blocking;
 use super::validate::{
-    RequestedSampling, completion_logprobs_field, count, flag, json_object, n_field,
-    requested_max_tokens, requested_sampling, stops, stream_include_usage_field,
+    RequestedSampling, completion_logprobs_field, completion_output_cap, count, flag, json_object,
+    n_field, requested_sampling, stops, stream_include_usage_field,
 };
 use super::wire::{Completion, TextChoiceSpec, Usage, format_completion_logprobs};
 use crate::tokenizer::PromptBoundaries;
@@ -49,6 +49,7 @@ struct CompletionInput {
     stops: Vec<String>,
     sampling: RequestedSampling,
     max_tokens: u32,
+    max_tokens_source: &'static str,
     min_tokens: u32,
     stream: bool,
     stream_include_usage: bool,
@@ -137,7 +138,7 @@ fn parse_completion(body: &[u8]) -> Result<CompletionInput, ServerError> {
     check_supported(object)?;
     let mut sampling = requested_sampling(object)?;
     sampling.logprobs_top_k = completion_logprobs_field(object)?;
-    let max_tokens = requested_max_tokens(object)?;
+    let (max_tokens, max_tokens_source) = completion_output_cap(object)?;
     let min_tokens = count(object, "min_tokens", 0)?.unwrap_or(0);
     let min_tokens = u32::try_from(min_tokens).unwrap_or(u32::MAX);
     if min_tokens > max_tokens {
@@ -151,6 +152,7 @@ fn parse_completion(body: &[u8]) -> Result<CompletionInput, ServerError> {
         stops: completion_stops(object)?,
         sampling,
         max_tokens,
+        max_tokens_source,
         min_tokens,
         stream: flag(object, "stream")?,
         stream_include_usage: stream_include_usage_field(object)?,
@@ -220,7 +222,7 @@ async fn submit(
         stops: input.stops,
         max_tokens: input.max_tokens,
         min_tokens: input.min_tokens,
-        cap_source: "max_tokens",
+        cap_source: input.max_tokens_source,
         stream: input.stream,
         stream_include_usage: input.stream_include_usage,
         n: input.n,

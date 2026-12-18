@@ -81,7 +81,7 @@ export function buildChatBody(
       settings.drawer.topK !== null && settings.drawer.topK > 0
         ? settings.drawer.topK
         : undefined,
-    max_tokens: settings.drawer.maxTokens,
+    max_tokens: settings.drawer.maxTokens === null ? undefined : settings.drawer.maxTokens,
     "x-thinking": xThinking,
     reasoning_effort: reasoningEffort,
     "x-sample-trace": allowTrace && settings.drawer.recordTrace ? true : undefined,

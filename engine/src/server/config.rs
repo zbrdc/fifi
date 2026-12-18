@@ -6,6 +6,7 @@ use crate::family::flint::FAMILY as FLINT_FAMILY;
 use crate::family::gemma::gemma4::{FAMILY as GEMMA4_FAMILY, Gemma4Options};
 use crate::family::inkling2::FAMILY as INKLING2_FAMILY;
 use crate::family::inkling2_mini::FAMILY as INKLING_FAMILY;
+use crate::family::nemochonk::{ARCHITECTURE as NEMOCHONK_ARCH, FAMILY as NEMOCHONK_FAMILY};
 use crate::family::qwen::flash_next::{factory::FAMILY as FLASH_FAMILY, settings::FlashOptions};
 use crate::family::qwen::sensenova::{ARCHITECTURE as SENSENOVA_ARCH, FAMILY as SENSENOVA_FAMILY};
 use crate::family::step::metal_serve::MELLUM_FAMILY;
@@ -34,7 +35,7 @@ impl std::fmt::Display for StartupError {
 impl std::error::Error for StartupError {}
 
 /// The family names that this build recognizes, including staged backends.
-pub(crate) const FAMILIES: [&str; 15] = [
+pub(crate) const FAMILIES: [&str; 16] = [
     FAKE_FAMILY,
     FLASH_FAMILY,
     Q36_FAMILY,
@@ -50,6 +51,7 @@ pub(crate) const FAMILIES: [&str; 15] = [
     MELLUM_FAMILY,
     MINICPM5_FAMILY,
     crate::family::muse_glimmer::FAMILY,
+    NEMOCHONK_FAMILY,
 ];
 
 const FAKE_FAMILY: &str = super::fake::FAMILY;
@@ -77,6 +79,7 @@ pub(crate) const GGUF_ARCHITECTURE_FAMILIES: &[(&str, &str)] = &[
         crate::family::muse_glimmer::ARCH,
         crate::family::muse_glimmer::FAMILY,
     ),
+    (NEMOCHONK_ARCH, NEMOCHONK_FAMILY),
 ];
 
 /// Why a GGUF architecture that is not in [`GGUF_ARCHITECTURE_FAMILIES`] is not served, for the
@@ -409,6 +412,27 @@ pub(crate) fn check_sensenova_tokenizer_path(
     )))
 }
 
+/// NemoChonk always builds the tokenizer from the GGUF it loads. Accept the model path itself
+/// (the normal config convention), or the first shard for a file in a split set.
+pub(crate) fn check_nemochonk_tokenizer_path(
+    model: &Path,
+    tokenizer: &Path,
+) -> Result<(), StartupError> {
+    if model == tokenizer || crate::family::gguf_select::first_shard(model) == tokenizer {
+        return Ok(());
+    }
+    if crate::family::nemochonk::serve::has_checkpoint(model) {
+        return Err(StartupError(format!(
+            "the {NEMOCHONK_FAMILY} family reads the official Tekken tokenizer assets from its checkpoint directory; use the model path instead of {}",
+            tokenizer.display()
+        )));
+    }
+    Err(StartupError(format!(
+        "the {NEMOCHONK_FAMILY} family uses the embedded GGUF tokenizer; use the model path (or the first shard of the model) instead of {}",
+        tokenizer.display()
+    )))
+}
+
 impl EngineConfig {
     /// Returns the resolved [`crate::sched::slo::SloConfig`] (disabled when `slo` is omitted).
     pub(crate) fn slo_config(&self) -> crate::sched::slo::SloConfig {
@@ -558,6 +582,10 @@ impl Config {
                 } else {
                     engine.tokenizer_dir = resolved;
                 }
+                continue;
+            }
+            if crate::family::nemochonk::serve::has_checkpoint(&engine.model_dir) {
+                engine.tokenizer_dir = engine.model_dir.clone();
                 continue;
             }
             if engine.model_dir.is_dir() {
@@ -807,6 +835,7 @@ impl Config {
                         | RAON1_FAMILY
                         | MINICPM5_FAMILY
                         | SENSENOVA_FAMILY
+                        | NEMOCHONK_FAMILY
                         | MELLUM_FAMILY
                         | FLINT_FAMILY
                         | crate::family::muse_glimmer::FAMILY
@@ -853,6 +882,13 @@ impl Config {
                 && !engine.tokenizer_dir.as_os_str().is_empty()
                 && let Err(error) =
                     check_sensenova_tokenizer_path(&engine.model_dir, &engine.tokenizer_dir)
+            {
+                errors.push(format!("engines[{index}].tokenizer_dir: {error}"));
+            }
+            if engine.family == NEMOCHONK_FAMILY
+                && !engine.tokenizer_dir.as_os_str().is_empty()
+                && let Err(error) =
+                    check_nemochonk_tokenizer_path(&engine.model_dir, &engine.tokenizer_dir)
             {
                 errors.push(format!("engines[{index}].tokenizer_dir: {error}"));
             }

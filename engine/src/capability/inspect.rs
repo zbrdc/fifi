@@ -104,6 +104,17 @@ impl ModelInspection {
         matches.next().is_none().then_some(*family)
     }
 
+    /// Whether this directory has the consolidated safetensors checkpoint's
+    /// `params.json`, index, and at least one safetensors shard.
+    pub(crate) fn has_nemochonk_checkpoint(&self) -> bool {
+        self.safetensors_files > 0
+            && self.files.iter().any(|file| file.name == "params.json")
+            && self
+                .files
+                .iter()
+                .any(|file| file.name == "consolidated.safetensors.index.json")
+    }
+
     pub(crate) fn has_inkling_safetensors(&self) -> bool {
         self.safetensors_files > 0
             && self

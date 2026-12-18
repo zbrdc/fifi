@@ -367,6 +367,11 @@ fn evaluate(
         sensenova_checks(model_dir, tokenizer_dir, candidate, &mut checks);
         return shallow_preflight(model_dir, tokenizer_dir, inspection, family, checks);
     }
+    if family_name == Some(crate::family::nemochonk::FAMILY) {
+        checks.retain(|check| check.name != "gguf header");
+        nemochonk_checks(model_dir, tokenizer_dir, candidate, &mut checks);
+        return shallow_preflight(model_dir, tokenizer_dir, inspection, family, checks);
+    }
     if family_name == Some(crate::family::raon::raon1::serve::FAMILY) && !facts.backends.cuda {
         checks.push(Check::new(
             "backend",
@@ -738,6 +743,17 @@ fn identify_family(
         ));
         return Some(family.to_string());
     }
+    if inspection.has_nemochonk_checkpoint() {
+        checks.push(Check::new(
+            "family",
+            CheckStatus::Pass,
+            format!(
+                "{} carries the consolidated safetensors NemoChonk checkpoint (params.json and index)",
+                inspection.weights_path.display()
+            ),
+        ));
+        return Some(crate::family::nemochonk::FAMILY.to_string());
+    }
     checks.push(Check::new(
         "family",
         CheckStatus::Fail,
@@ -790,6 +806,91 @@ fn sensenova_checks(
                 "tokenizer files",
                 CheckStatus::Pass,
                 format!("the tokenizer is embedded in {}", path.display()),
+            )
+        }
+        Err(error) => Check::new("weights and tokenizer", CheckStatus::Fail, error),
+    };
+    checks.push(outcome);
+}
+
+fn nemochonk_checks(
+    model: &Path,
+    tokenizer: &Path,
+    candidate: &Candidate,
+    checks: &mut Vec<Check>,
+) {
+    use crate::family::NEMOCHONK_PROTOCOL;
+    use crate::family::NEMOCHONK_TEMPLATE;
+    use crate::family::nemochonk::serve::{Backend, select_backend};
+    use crate::server::config::check_nemochonk_tokenizer_path;
+    use crate::tokenizer::gguf::bundle_from_lone_gguf_with_template;
+    use crate::tokenizer::tekken::bundle_from_tekken_dir_with_template;
+    use crate::weights::nemochonk_checkpoint::CheckpointManifest;
+
+    checks.retain(|check| check.name != "tokenizer files");
+    if candidate.kv_dtype.is_some() || candidate.prefill_rows.is_some() {
+        checks.push(Check::new(
+            "options",
+            CheckStatus::Fail,
+            "NemoChonk uses fixed host KV storage and prefill width".to_string(),
+        ));
+    }
+    let built = check_nemochonk_tokenizer_path(model, tokenizer)
+        .map_err(|error| error.0)
+        .and_then(|()| select_backend(model).map_err(|error| error.describe()))
+        .and_then(|backend| match backend {
+            Backend::Gguf(path) => {
+                bundle_from_lone_gguf_with_template(&path, NEMOCHONK_PROTOCOL, NEMOCHONK_TEMPLATE)
+                    .map(|_| (true, path))
+                    .map_err(|error| error.describe())
+            }
+            Backend::Checkpoint(directory) => bundle_from_tekken_dir_with_template(
+                &directory,
+                NEMOCHONK_PROTOCOL,
+                NEMOCHONK_TEMPLATE,
+            )
+            .map_err(|error| error.describe())
+            .and_then(|_| {
+                CheckpointManifest::open(&directory)
+                    .map(|_| (false, directory))
+                    .map_err(|error| error.describe())
+            }),
+        });
+    let outcome = match built {
+        Ok((true, path)) => {
+            checks.push(Check::new(
+                "gguf header",
+                CheckStatus::Pass,
+                format!(
+                    "{} selects the NemoChonk GGUF set this family reads; all declared shards load together",
+                    path.display()
+                ),
+            ));
+            Check::new(
+                "tokenizer files",
+                CheckStatus::Pass,
+                format!(
+                    "the Mistral v15 tokenizer is embedded in {} and its protocol markers validate",
+                    path.display()
+                ),
+            )
+        }
+        Ok((false, directory)) => {
+            checks.push(Check::new(
+                "checkpoint header",
+                CheckStatus::Pass,
+                format!(
+                    "{} is the consolidated safetensors checkpoint; params.json, the index, and every declared shard header validate",
+                    directory.display()
+                ),
+            ));
+            Check::new(
+                "tokenizer files",
+                CheckStatus::Pass,
+                format!(
+                    "the official Tekken v15 tokenizer of {} and its protocol markers validate",
+                    directory.display()
+                ),
             )
         }
         Err(error) => Check::new("weights and tokenizer", CheckStatus::Fail, error),

@@ -23,15 +23,15 @@ Wait for `curl --fail http://127.0.0.1:18791/ready` to return ready before sendi
 | `org/repo` or `org/repo:QUANT` | A GGUF repository on Hugging Face. Downloads one quantization into the hub cache and serves it; without `:QUANT`, picks the largest quantization that fits the GPU at the default context (otherwise the smallest) and logs the reason. |
 | Omitted (`fifisrv serve`) | The most recently modified local model that this build can serve, logging which model was chosen and any newer ones skipped. |
 
-GGUF auto-detection maps `qwen35moe` to `qwen3_6_35b_a3b`, `gemma4` to `gemma4` (Bolt E4B), `raon1` to `raon1`, `flint` to `flint`, `minicpm5_moe` to `minicpm5`, and Inkling text GGUFs (`inkling2` / `inkling2_loop`) to `inkling2_mini` on Apple Silicon. `qwen4exp` (Flash-Next GGUF) refuses standalone detection because its quantized kernels are missing. SenseNova-Loop requires `--family sensenova`. Families that require multi-field configuration (`inkling2_loop`, `mellum2_1`, `nemotron35`, `qwen3_8_flash_next`) use `--config`; see [Models](../reference/models.md).
+GGUF auto-detection maps `qwen35moe` to `qwen3_6_35b_a3b`, `gemma4` to `gemma4` (Bolt E4B), `raon1` to `raon1`, `flint` to `flint`, `minicpm5_moe` to `minicpm5`, `nemochonk` to `nemochonk`, and Inkling text GGUFs (`inkling2` / `inkling2_loop`) to `inkling2_mini` on Apple Silicon. `qwen4exp` (Flash-Next GGUF) refuses standalone detection because its quantized kernels are missing. SenseNova-Loop requires `--family sensenova`. `nemochonk` serves only on the host CPU from either the pinned split GGUF set or the official consolidated safetensors checkpoint directory (`params.json` + `consolidated.safetensors.index.json`); its canonical Mistral v15 template is bound from the engine, GGUF mode reads the embedded vocabulary and checkpoint mode reads the official Tekken v15 assets in that directory through the shared HF tokenizer adapter, so an external `--tokenizer-dir` is refused. Families that require multi-field configuration (`inkling2_loop`, `mellum2_1`, `nemotron35`, `qwen3_8_flash_next`) use `--config`; see [Models](../reference/models.md).
 
 ## Options
 
 | Option | Meaning |
 | --- | --- |
 | `--tokenizer-dir <dir>` | Read tokenizer files from `<dir>` instead of the model path or embedded GGUF header. |
-| `--family <name>` | Override family detection (`qwen3_6_35b_a3b`, `qwen3_8_27b_dense`, `inkling2_mini`, `sensenova`, `gemma4`, `raon1`, `flint`, `minicpm5`; multi-field families use `--config`). |
-| `--context <n>` | Context limit in tokens (supported on `qwen3_6_35b_a3b`, `qwen3_8_27b_dense`, `inkling2_mini`, `raon1`, `minicpm5`, `sensenova`, and `flint`; rejected on `gemma4`). |
+| `--family <name>` | Override family detection (`qwen3_6_35b_a3b`, `qwen3_8_27b_dense`, `inkling2_mini`, `sensenova`, `gemma4`, `raon1`, `flint`, `minicpm5`, `nemochonk`; multi-field families use `--config`). |
+| `--context <n>` | Context limit in tokens (supported on `qwen3_6_35b_a3b`, `qwen3_8_27b_dense`, `inkling2_mini`, `raon1`, `minicpm5`, `nemochonk`, `sensenova`, and `flint`; rejected on `gemma4`). |
 | `--kv f32\|q8\|bf16` | KV cache format (`qwen3_6_35b_a3b` and `qwen3_8_27b_dense` only). |
 | `--listen <addr>` | Loopback listen address (`127.0.0.1:<port>` or `[::1]:<port>`). |
 | `--web` | Serve the built web UI from `web/dist` at `/` (auto-discovered relative to the binary or working directory). See [Use the web UI](web-ui.md). |

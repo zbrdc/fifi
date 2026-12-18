@@ -121,6 +121,12 @@ test("explicitly saved legacy sampling numbers (e.g. temperature 0.7, topP 1) ar
   strictEqual(saved.drawer.topK, null);
 });
 
+test("an explicit null maxTokens is preserved as the unset context default", () => {
+  const saved = coerceSettings({ drawer: { ...baseDrawer, maxTokens: null } });
+  strictEqual(saved.drawer.maxTokens, null);
+  strictEqual(defaultSettings.drawer.maxTokens, null);
+});
+
 test("a wrong-typed field falls back to its default", () => {
   const out = coerceSettings({
     theme: "blue",

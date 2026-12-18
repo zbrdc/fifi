@@ -327,6 +327,67 @@ pub const MELLUM_PROTOCOL: ChatProtocol = ChatProtocol {
     },
 };
 
+/// Canonical Mistral v15 chat template for NemoChonk (the GGUF header's stub is refused in favor
+/// of this renderer, which mirrors `mistral_common` v15 and the pinned checkpoint's
+/// `tekken.json` `model_settings_builder`: `reasoning_effort` `low`/`high`/`max`, default
+/// `high`, `accepts_none` for an omitted setting, corroborated by the official checkpoint
+/// README table `Low / High / Max (default: High)`. The vLLM fork README's default-`low`
+/// note and a local `none`/`high` template are not authoritative and are not used).
+pub const NEMOCHONK_TEMPLATE: &str = include_str!("nemochonk/chat_template.jinja");
+
+const NEMOCHONK_PRESERVED_TOKENS: &[&str] = &["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"];
+
+const NEMOCHONK_REQUIRED_TOKENS: &[&str] = &[
+    "[INST]",
+    "[/INST]",
+    "[SYSTEM_PROMPT]",
+    "[/SYSTEM_PROMPT]",
+    "[AVAILABLE_TOOLS]",
+    "[/AVAILABLE_TOOLS]",
+    "[TOOL_RESULTS]",
+    "[/TOOL_RESULTS]",
+    "[TOOL_CALLS]",
+    "[ARGS]",
+    "[THINK]",
+    "[/THINK]",
+    "[MODEL_SETTINGS]",
+    "[/MODEL_SETTINGS]",
+];
+
+/// NemoChonk Nano (`reasoning_effort` `low`/`high`/`max`, default `high`, always reasoning,
+/// pinned to the official checkpoint `tekken.json` `model_settings_builder`; Mistral v15
+/// tool syntax `[TOOL_CALLS]name[ARGS]{...}` with no call ids in history).
+pub const NEMOCHONK_PROTOCOL: ChatProtocol = ChatProtocol {
+    name: "nemochonk",
+    thinking: ThinkingSchema::EffortOnly {
+        default: "high",
+        efforts: &["low", "high", "max"],
+    },
+    framing: ReasoningFraming::Delimited {
+        open: "[THINK]",
+        close: "[/THINK]",
+        generation_open_suffix: None,
+    },
+    calls: CallGrammar::MistralArgs,
+    history: HistoryPolicy {
+        developer_as_system: true,
+        escape_chatml: false,
+        strip_reasoning_unless_replay: false,
+        allow_tools: true,
+        openai_tool_call_shape: true,
+        data_ordinary: false,
+    },
+    preserved_markers: NEMOCHONK_PRESERVED_TOKENS,
+    verification: LoadVerification {
+        enabled: true,
+        required_tokens: NEMOCHONK_REQUIRED_TOKENS,
+        require_special_markers: true,
+        expected_generation_suffix: None,
+        thinking_on_marker: Some("[MODEL_SETTINGS]"),
+        thinking_off_marker: None,
+    },
+};
+
 /// Resolves the authoritative [`ChatProtocol`] for any canonical `fifisrv` family identifier.
 /// For a starter that serves more than one model of its lineage this is the first of
 /// [`protocols_for_family`]; the starter binds the checkpoint's own.
@@ -349,6 +410,7 @@ pub fn protocols_for_family(family: &str) -> &'static [ChatProtocol] {
         "inkling2_mini" => &[INKLING_MINI_PROTOCOL],
         "inkling2_loop" => &[INKLING_LOOP_PROTOCOL],
         "mellum2_1" => &[MELLUM_PROTOCOL],
+        "nemochonk" => &[NEMOCHONK_PROTOCOL],
         "fake" => &[ChatProtocol::GENERIC],
         _ => &[],
     }

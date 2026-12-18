@@ -13,7 +13,7 @@ pub const GROUP_SIZE: usize = 16;
 const NIBBLE_SHIFTS: [u32; 2] = [0, 4];
 
 // E2M1: magnitudes for codes 0..7 are 0, 0.5, 1, 1.5, 2, 3, 4, 6; bit 3 supplies the sign.
-const E2M1_VALUES: [f32; 16] = [
+pub(crate) const E2M1_VALUES: [f32; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 ];
 

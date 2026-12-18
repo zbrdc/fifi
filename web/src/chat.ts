@@ -373,9 +373,9 @@ export class ChatView {
     }
     bar.append(
       chip(
-        "Max: " + d.maxTokens,
-        d.maxTokens !== 2048,
-        "Max output tokens — click to edit in inspector",
+        d.maxTokens === null ? "Max: context" : "Max: " + d.maxTokens,
+        d.maxTokens !== null,
+        "Max output tokens (unset uses the remaining context) — click to edit in inspector",
         () => this.hooks.onOpenInspector?.("maxTokens")
       )
     );

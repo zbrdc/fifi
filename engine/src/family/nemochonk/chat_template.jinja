@@ -1,0 +1,136 @@
+{#- Mistral v15 chat template for NemoChonk. The reasoning-effort vocabulary and
+    default come from the pinned checkpoint's official tekken.json
+    model_settings_builder (low|high|max, default high); the GGUF header template
+    is not authoritative. -#}
+{%- set default_system_message = '' -%}
+{{- '<s>' -}}
+{%- set loop_messages = messages -%}
+{%- if messages[0]['role'] != 'system' and default_system_message != '' -%}
+    {{- '[SYSTEM_PROMPT]' + default_system_message + '[/SYSTEM_PROMPT]' -}}
+{%- endif -%}
+{%- set ns_tools = namespace(available='') -%}
+{%- if tools is defined and tools is not none and tools|length > 0 -%}
+    {%- set ns_tools.available = '[AVAILABLE_TOOLS]' + (tools | tojson) + '[/AVAILABLE_TOOLS]' -%}
+{%- endif -%}
+{%- set effort = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 'high' -%}
+{%- if effort not in ['low', 'high', 'max'] -%}
+    {{- raise_exception('reasoning_effort must be low, high, or max') -}}
+{%- endif -%}
+{%- set model_settings = '[MODEL_SETTINGS]{"reasoning_effort": "' + effort + '"}[/MODEL_SETTINGS]' -%}
+{#- Merge consecutive messages of the same role except system and tool. -#}
+{%- set ns_agg = namespace(messages=[], current_group=[], current_role=none) -%}
+{%- for message in loop_messages + [{'role': '__sentinel__'}] -%}
+    {%- if message['role'] != ns_agg.current_role or message['role'] == 'system' or message['role'] == 'tool' -%}
+        {%- if ns_agg.current_role == 'tool' -%}
+            {%- set ns_agg.messages = ns_agg.messages + ns_agg.current_group -%}
+        {%- elif ns_agg.current_role is not none -%}
+            {%- set ns_c = namespace(out_parts=[], text_parts=[], tool_calls=[]) -%}
+            {%- for msg in ns_agg.current_group -%}
+                {%- set reasoning = none -%}
+                {%- if 'reasoning_content' in msg -%}
+                    {%- set reasoning = msg['reasoning_content'] -%}
+                {%- elif 'reasoning' in msg -%}
+                    {%- set reasoning = msg['reasoning'] -%}
+                {%- endif -%}
+                {%- if reasoning is not none and reasoning != '' -%}
+                    {%- if ns_c.text_parts | length > 0 -%}
+                        {%- set ns_c.out_parts = ns_c.out_parts + [ns_c.text_parts | join('\n\n')] -%}
+                        {%- set ns_c.text_parts = [] -%}
+                    {%- endif -%}
+                    {%- set ns_c.out_parts = ns_c.out_parts + ['[THINK]' + reasoning + '[/THINK]'] -%}
+                {%- endif -%}
+                {%- if msg['content'] is string -%}
+                    {%- if msg['content'] != '' -%}
+                        {%- set ns_c.text_parts = ns_c.text_parts + [msg['content']] -%}
+                    {%- endif -%}
+                {%- elif msg['content'] is not none -%}
+                    {{- raise_exception('Only text message content is supported.') -}}
+                {%- endif -%}
+                {%- if msg['tool_calls'] is defined and msg['tool_calls'] is not none -%}
+                    {%- set ns_c.tool_calls = ns_c.tool_calls + (msg['tool_calls'] | list) -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- if ns_c.text_parts | length > 0 -%}
+                {%- set ns_c.out_parts = ns_c.out_parts + [ns_c.text_parts | join('\n\n')] -%}
+            {%- endif -%}
+            {%- set merged_content = ns_c.out_parts | join('') -%}
+            {%- if ns_c.tool_calls | length > 0 -%}
+                {%- set ns_agg.messages = ns_agg.messages + [{'role': ns_agg.current_role, 'content': merged_content, 'tool_calls': ns_c.tool_calls}] -%}
+            {%- else -%}
+                {%- set ns_agg.messages = ns_agg.messages + [{'role': ns_agg.current_role, 'content': merged_content}] -%}
+            {%- endif -%}
+        {%- endif -%}
+        {%- if message['role'] != '__sentinel__' -%}
+            {%- set ns_agg.current_group = [message] -%}
+            {%- set ns_agg.current_role = message['role'] -%}
+        {%- endif -%}
+    {%- else -%}
+        {%- set ns_agg.current_group = ns_agg.current_group + [message] -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- set loop_messages = ns_agg.messages -%}
+{%- if loop_messages | length > 0 and loop_messages[0]['role'] not in ['user', 'system'] -%}
+    {{- raise_exception('Conversation must start with a user or system message.') -}}
+{%- endif -%}
+{%- set ns_order = namespace(previous_role=none) -%}
+{%- for message in loop_messages -%}
+    {%- set current_role = message['role'] -%}
+    {%- if ns_order.previous_role is not none -%}
+        {%- if ns_order.previous_role == 'system' and current_role not in ['user', 'assistant', 'system'] -%}
+            {{- raise_exception('Unexpected role after system message.') -}}
+        {%- elif ns_order.previous_role == 'user' and current_role not in ['assistant', 'system', 'user'] -%}
+            {{- raise_exception('Unexpected role after user message.') -}}
+        {%- elif ns_order.previous_role == 'assistant' and current_role not in ['assistant', 'user', 'tool'] -%}
+            {{- raise_exception('Unexpected role after assistant message.') -}}
+        {%- elif ns_order.previous_role == 'tool' and current_role not in ['assistant', 'tool', 'user'] -%}
+            {{- raise_exception('Unexpected role after tool message.') -}}
+        {%- endif -%}
+    {%- endif -%}
+    {%- set ns_order.previous_role = current_role -%}
+{%- endfor -%}
+{%- set ns = namespace(emitted=false) -%}
+{%- for message in loop_messages -%}
+    {%- if message['role'] == 'user' -%}
+        {%- if not ns.emitted -%}
+            {{- ns_tools.available -}}
+            {{- model_settings -}}
+            {%- set ns.emitted = true -%}
+        {%- endif -%}
+        {%- if message['content'] is not string -%}
+            {{- raise_exception('User message must have string content.') -}}
+        {%- endif -%}
+        {{- '[INST]' -}}{{- message['content'] -}}{{- '[/INST]' -}}
+    {%- elif message['role'] == 'assistant' -%}
+        {%- if (message['content'] is none or message['content'] == '') and (message['tool_calls'] is not defined or message['tool_calls'] is none or message['tool_calls']|length == 0) -%}
+            {{- raise_exception('Assistant message must have content or tool calls.') -}}
+        {%- endif -%}
+        {%- if message['content'] is string -%}
+            {{- message['content'] -}}
+        {%- endif -%}
+        {%- if message['tool_calls'] is defined and message['tool_calls'] is not none -%}
+            {%- for tool in message['tool_calls'] -%}
+                {%- set name = tool['function']['name'] -%}
+                {%- set arguments = tool['function']['arguments'] -%}
+                {%- if arguments is not string -%}
+                    {%- set arguments = arguments | tojson -%}
+                {%- elif arguments == '' -%}
+                    {%- set arguments = '{}' -%}
+                {%- endif -%}
+                {{- '[TOOL_CALLS]' + name + '[ARGS]' + arguments -}}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- '</s>' -}}
+    {%- elif message['role'] == 'tool' -%}
+        {%- if message['content'] is not string -%}
+            {{- raise_exception('Tool message must have string content.') -}}
+        {%- endif -%}
+        {{- '[TOOL_RESULTS]' -}}{{- message['content'] -}}{{- '[/TOOL_RESULTS]' -}}
+    {%- elif message['role'] == 'system' -%}
+        {%- if message['content'] is not string -%}
+            {{- raise_exception('System message must have string content.') -}}
+        {%- endif -%}
+        {{- '[SYSTEM_PROMPT]' -}}{{- message['content'] -}}{{- '[/SYSTEM_PROMPT]' -}}
+    {%- else -%}
+        {{- raise_exception('Only user, assistant, system and tool roles are supported.') -}}
+    {%- endif -%}
+{%- endfor -%}

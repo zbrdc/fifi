@@ -1,5 +1,5 @@
 {
- "x-source-sha256": "5eacd2a682a862b8b7d85367939ff3cce5b676f1591f62b9149ed3ce03990bba",
+ "x-source-sha256": "5fc7ab0a5455899b0867759cac2852c768a82c7ebe7066ee57df8fd17e6c6f89",
  "components": {
   "securitySchemes": {
    "apiKey": {
@@ -974,9 +974,8 @@
      },
      "max_tokens": {
       "type": "integer",
-      "default": 2048,
       "minimum": 1,
-      "description": "The server lowers it when the prompt plus max_tokens would pass the context limit of the engine. With the experimental `FIFI_RAON_SELF_CORRECT` switch enabled for a `raon1` model, a non-streaming reply that failed an observable check is rerun on the same conversation: the response is the rerun's reply and `usage.completion_tokens` can reach max_tokens plus min(4096, max_tokens)."
+      "description": "Omitted means the reply is bounded only by the engine's remaining context. An explicit cap is lowered when the prompt plus max_tokens would pass the context limit of the engine. With the experimental `FIFI_RAON_SELF_CORRECT` switch enabled for a `raon1` model, a non-streaming reply that failed an observable check is rerun on the same conversation: the response is the rerun's reply and `usage.completion_tokens` can reach max_tokens plus min(4096, max_tokens)."
      },
      "min_tokens": {
       "type": "integer",
@@ -1900,7 +1899,7 @@
        "null"
       ],
       "minimum": 1,
-      "default": 2048
+      "description": "Omitted or null means the reply is bounded only by the engine's remaining context. An explicit cap is lowered when the input plus max_output_tokens would pass the context limit of the engine."
      },
      "min_tokens": {
       "type": [
@@ -2754,9 +2753,8 @@
      },
      "max_tokens": {
       "type": "integer",
-      "default": 2048,
       "minimum": 1,
-      "description": "The server lowers it when the prompt plus max_tokens would pass the context limit of the engine. This route does not read max_completion_tokens; the OpenAI reference defines that field only for chat completions."
+      "description": "Omitted means the reply is bounded only by the engine's remaining context. An explicit cap is lowered when the prompt plus max_tokens would pass the context limit of the engine. This route does not read max_completion_tokens; the OpenAI reference defines that field only for chat completions."
      },
      "min_tokens": {
       "type": "integer",

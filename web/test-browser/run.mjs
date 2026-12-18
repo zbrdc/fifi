@@ -844,7 +844,7 @@ try {
   await send("Fetch.enable", { patterns: [{ urlPattern: BASE + "/v1/*" }, { urlPattern: BASE + "/health" }, { urlPattern: BASE + "/ready" }, { urlPattern: BASE + "/metrics" }] });
   await send("Page.addScriptToEvaluateOnNewDocument", {
     // The saved status-bar choice survives a reload, as it does in a real browser.
-    source: "(() => { const prev = JSON.parse(localStorage.getItem('fifi-settings') || '{}'); localStorage.setItem('fifi-settings', JSON.stringify({theme:'system', model:'fake', inspectorOpen:false, statusBar: prev.statusBar === true, drawer:{temperature:null,topP:null,topK:null,maxTokens:2048,thinking:'default',systemMessage:'',recordTrace:false}})); })();",
+    source: "(() => { const prev = JSON.parse(localStorage.getItem('fifi-settings') || '{}'); localStorage.setItem('fifi-settings', JSON.stringify({theme:'system', model:'fake', inspectorOpen:false, statusBar: prev.statusBar === true, drawer:{temperature:null,topP:null,topK:null,maxTokens:null,thinking:'default',systemMessage:'',recordTrace:false}})); })();",
   });
   await send("Page.addScriptToEvaluateOnNewDocument", {
     // Test-only: while window.__fakeChat is set, the chat stream is a body the test feeds by

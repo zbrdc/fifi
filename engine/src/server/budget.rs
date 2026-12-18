@@ -89,6 +89,9 @@ pub(crate) struct BudgetPlan {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) policy_fallback_reason: Option<&'static str>,
     pub(crate) expansion_eligibility: ExpansionEligibility,
+    /// The request omitted an output cap, so the remaining context is the only limit.
+    #[serde(skip)]
+    context_bound_default: bool,
 }
 
 /// The plan and what the request made of it.
@@ -158,6 +161,45 @@ impl BudgetPlan {
                 eligible: blocked_by.is_empty(),
                 blocked_by,
             },
+            context_bound_default: false,
+        }
+    }
+
+    /// A request that omitted an output cap: the remaining context is the only
+    /// limit, so exhausting it is [`Termination::ContextExhausted`].
+    pub(crate) fn new_open_ended(
+        effective: u32,
+        context_limit: u32,
+        prompt_tokens: u32,
+        thinking_enabled: bool,
+    ) -> Self {
+        let available_context = context_limit.saturating_sub(prompt_tokens);
+        let effective = effective.min(available_context);
+        let (reasoning_capacity, capacity_policy) = if thinking_enabled {
+            (effective, "shared")
+        } else {
+            (0, "answer_only")
+        };
+        Self {
+            requested_budget: effective,
+            effective_budget: effective,
+            constraining_resources: vec![ConstrainedBy {
+                limit: Limit::Context,
+                value: available_context,
+            }],
+            context_limit,
+            prompt_tokens,
+            available_context,
+            reasoning_capacity,
+            reserved_answer_tokens: 0,
+            answer_capacity: effective,
+            capacity_policy,
+            policy_fallback_reason: None,
+            expansion_eligibility: ExpansionEligibility {
+                eligible: false,
+                blocked_by: vec![Limit::Context],
+            },
+            context_bound_default: true,
         }
     }
 
@@ -235,9 +277,10 @@ impl BudgetPlan {
         self
     }
 
-    /// The context limit set the effective cap below the requested one.
+    /// The context limit set the effective cap below the requested one, or was
+    /// the only limit because the request omitted an output cap.
     fn clamped_by_context(&self) -> bool {
-        self.effective_budget < self.requested_budget
+        self.context_bound_default || self.effective_budget < self.requested_budget
     }
 
     /// The receipt when the line is written. `outcome` is the request log's (`ok`, `error`
@@ -416,6 +459,28 @@ mod tests {
         let receipt = plan.receipt(3, "ok", None, Some(FinishReason::Length));
         assert_eq!(receipt.termination, Termination::BudgetExhausted);
         assert_eq!(receipt.remaining_context, 4_096 - 5 - 3);
+    }
+
+    #[test]
+    fn an_omitted_cap_is_context_limited_and_ends_at_the_context() {
+        let plan = BudgetPlan::new_open_ended(4, 16, 12, true);
+        assert_eq!(plan.requested_budget, 4);
+        assert_eq!(plan.effective_budget, 4);
+        assert_eq!(resources(&plan), [(Limit::Context, 4)]);
+        assert_eq!(plan.capacity_policy, "shared");
+        assert_eq!((plan.reasoning_capacity, plan.answer_capacity), (4, 4));
+        let receipt = plan.receipt(4, "ok", None, Some(FinishReason::Length));
+        assert_eq!(receipt.termination, Termination::ContextExhausted);
+        let clamped = BudgetPlan::new_open_ended(99, 16, 12, false);
+        assert_eq!(clamped.requested_budget, 4);
+        assert_eq!(clamped.effective_budget, 4);
+        assert_eq!(
+            clamped.expansion_eligibility,
+            ExpansionEligibility {
+                eligible: false,
+                blocked_by: vec![Limit::Context],
+            }
+        );
     }
 
     #[test]

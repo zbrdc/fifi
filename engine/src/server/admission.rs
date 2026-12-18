@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use crate::EngError;
 use crate::family::cell_pool::INITIAL_CELLS;
+use crate::family::engine_announce::bounded_context;
 use crate::family::host_shape::HostShape;
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::mem::moe_evict::{HARD_MAX_EVICT_PCT, MoeEvictConfig};
@@ -49,8 +50,9 @@ use crate::family::step::layout::{QsaIndexFormat, QsaIndexerSpec};
 use crate::family::step::prefill_geometry::DEFAULT_CHUNK_ROWS;
 use crate::family::step::step_q8_kv_enabled_with_default;
 use crate::family::{
-    flint, gemma::gemma4, gguf_model, gguf_select, inkling2, inkling2_mini, nemotron::nemotron35,
-    qwen::flash_next, qwen::qwen36, qwen::sensenova, raon::raon1, step::metal_serve,
+    flint, gemma::gemma4, gguf_model, gguf_select, inkling2, inkling2_mini, nemochonk,
+    nemotron::nemotron35, qwen::flash_next, qwen::qwen36, qwen::sensenova, raon::raon1,
+    step::metal_serve,
 };
 use crate::weights::{
     GgufHeader, GgufLimits, IndexedSafetensorsPlan, ResolvedFileSet, gguf_q8_0_encoded_bytes,
@@ -352,6 +354,7 @@ pub(crate) fn plan_runtime_memory_demand_for_budget(
         f if f == inkling2_mini::FAMILY => plan_inkling2_mini_demand(engine),
         f if f == minicpm5::serve::FAMILY => plan_minicpm5_demand(engine),
         f if f == sensenova::FAMILY => plan_sensenova_demand(engine, budget),
+        f if f == nemochonk::FAMILY => plan_nemochonk_demand(engine, budget),
         f if f == metal_serve::MELLUM_FAMILY => plan_mellum_demand(engine),
         other => Err(refuse_plan(
             engine,
@@ -1659,6 +1662,123 @@ fn plan_minicpm5_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, St
         .map_err(|e| map_eng_err(engine, e))?;
     require_nonempty_files(engine, &resolved)?;
     plan_minicpm5_from_parts(engine, model.header(), model.spec(), resolved)
+}
+
+fn plan_nemochonk_demand(
+    engine: &EngineConfig,
+    budget: PhysicalAdmissionBudget,
+) -> Result<RuntimeMemoryDemand, String> {
+    if nemochonk::serve::has_checkpoint(&engine.model_dir) {
+        return plan_nemochonk_checkpoint_demand(engine, budget);
+    }
+    let path =
+        nemochonk::serve::select_gguf(&engine.model_dir).map_err(|e| map_eng_err(engine, e))?;
+    let (weights, files) = resolve_single_or_split_gguf_any_type(&path, nemochonk::weights::LIMITS)
+        .map_err(|e| map_eng_err(engine, e))?;
+    require_nonempty_files(engine, &files)?;
+    let header = weights.header();
+    // The host path keeps dense matrices in their stored GGUF representation;
+    // do not apply the GPU planner's Q8_0 promotion estimate.
+    let no_promotion: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let (dense_bytes, expert_bytes, expansion, _, _) =
+        account_gguf_split_tensors(header, Some(&no_promotion), &[], false)
+            .map_err(|e| map_eng_err(engine, e))?;
+    let total_weight_bytes = dense_bytes.saturating_add(expert_bytes);
+    // Validate the header metadata, support bounds and preview plan without
+    // building typed weights or reading small vectors; the engine builds the
+    // typed weights once when the worker starts.
+    let geometry =
+        nemochonk::weights::validate_metadata(&weights).map_err(|e| map_eng_err(engine, e))?;
+    let trained_context = u32::try_from(geometry.context).map_err(|_| {
+        refuse_plan(
+            engine,
+            format!(
+                "NemoChonk context length {} exceeds the serving limit",
+                geometry.context
+            ),
+        )
+    })?;
+    let limit = bounded_context(nemochonk::FAMILY, engine.context_limit, trained_context)
+        .map_err(|e| map_eng_err(engine, e))?;
+    let state_bytes = nemochonk::step::state_bytes_at(&geometry, limit as usize);
+    let host_demand = total_weight_bytes
+        .saturating_add(expansion)
+        .saturating_add(state_bytes);
+    if let Some(host_avail) = budget.host_available_bytes
+        && host_avail < host_demand
+    {
+        return Err(refuse_plan(
+            engine,
+            format!("CPU NemoChonk host RAM demand {host_demand} B exceeds {host_avail} B"),
+        ));
+    }
+    Ok(RuntimeMemoryDemand {
+        family: engine.family.clone(),
+        referenced_files: files.unique_files.clone(),
+        unique_file_bytes: files.unique_bytes,
+        deduplicated_links: files.deduplicated_links,
+        weights_device_bytes: 0,
+        expansion_and_repack_bytes: 0,
+        inference_state_bytes: 0,
+        workspace_and_peak_bytes: 0,
+        persistent_and_staging_bytes: 0,
+        host_pinned_and_staging_bytes: 0,
+        host_persistent_bytes: host_demand,
+        headroom_bytes: 0,
+    })
+}
+
+fn plan_nemochonk_checkpoint_demand(
+    engine: &EngineConfig,
+    budget: PhysicalAdmissionBudget,
+) -> Result<RuntimeMemoryDemand, String> {
+    let manifest = nemochonk::CheckpointManifest::open(&engine.model_dir)
+        .map_err(|e| map_eng_err(engine, e))?;
+    let mut paths = vec![
+        engine.model_dir.join("params.json"),
+        engine.model_dir.join("consolidated.safetensors.index.json"),
+    ];
+    paths.extend(manifest.shard_paths());
+    let files = resolve_referenced_files(&paths).map_err(|e| map_eng_err(engine, e))?;
+    require_nonempty_files(engine, &files)?;
+    let payload_bytes = manifest.payload_bytes;
+    let geometry = crate::weights::nemochonk_checkpoint_weights::geometry_from_manifest(&manifest)
+        .map_err(|e| map_eng_err(engine, e))?;
+    let trained_context = u32::try_from(geometry.context).map_err(|_| {
+        refuse_plan(
+            engine,
+            format!(
+                "NemoChonk context length {} exceeds the serving limit",
+                geometry.context
+            ),
+        )
+    })?;
+    let limit = bounded_context(nemochonk::FAMILY, engine.context_limit, trained_context)
+        .map_err(|e| map_eng_err(engine, e))?;
+    let state_bytes = nemochonk::step::state_bytes_at(&geometry, limit as usize);
+    let host_demand = payload_bytes.saturating_add(state_bytes);
+    if let Some(host_avail) = budget.host_available_bytes
+        && host_avail < host_demand
+    {
+        return Err(refuse_plan(
+            engine,
+            format!("CPU NemoChonk host RAM demand {host_demand} B exceeds {host_avail} B"),
+        ));
+    }
+    Ok(RuntimeMemoryDemand {
+        family: engine.family.clone(),
+        referenced_files: files.unique_files,
+        unique_file_bytes: files.unique_bytes,
+        deduplicated_links: files.deduplicated_links,
+        weights_device_bytes: 0,
+        expansion_and_repack_bytes: 0,
+        inference_state_bytes: 0,
+        workspace_and_peak_bytes: 0,
+        persistent_and_staging_bytes: 0,
+        host_pinned_and_staging_bytes: 0,
+        host_persistent_bytes: host_demand,
+        headroom_bytes: 0,
+    })
 }
 
 fn plan_sensenova_demand(

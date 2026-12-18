@@ -781,11 +781,11 @@ components:
             - type: "null"
         max_tokens:
           type: integer
-          default: 2048
           minimum: 1
           description: >-
-            The server lowers it when the prompt plus max_tokens would pass
-            the context limit of the engine. With the experimental
+            Omitted means the reply is bounded only by the engine's remaining
+            context. An explicit cap is lowered when the prompt plus max_tokens
+            would pass the context limit of the engine. With the experimental
             `FIFI_RAON_SELF_CORRECT` switch enabled for a `raon1` model, a
             non-streaming reply that failed an observable check is rerun on the
             same conversation: the response is the rerun's reply and
@@ -1385,7 +1385,10 @@ components:
         max_output_tokens:
           type: [integer, "null"]
           minimum: 1
-          default: 2048
+          description: >-
+            Omitted or null means the reply is bounded only by the engine's
+            remaining context. An explicit cap is lowered when the input plus
+            max_output_tokens would pass the context limit of the engine.
         min_tokens:
           type: [integer, "null"]
           minimum: 0
@@ -1910,11 +1913,11 @@ components:
           default: false
         max_tokens:
           type: integer
-          default: 2048
           minimum: 1
           description: >-
-            The server lowers it when the prompt plus max_tokens would
-            pass the context limit of the engine. This route does not read
+            Omitted means the reply is bounded only by the engine's remaining
+            context. An explicit cap is lowered when the prompt plus max_tokens
+            would pass the context limit of the engine. This route does not read
             max_completion_tokens; the OpenAI reference defines that field
             only for chat completions.
         min_tokens:

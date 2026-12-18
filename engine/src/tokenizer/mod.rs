@@ -10,6 +10,7 @@ pub mod protocol;
 mod pyjson;
 mod pystr;
 mod stop;
+pub(crate) mod tekken;
 mod template;
 pub mod toolcall;
 

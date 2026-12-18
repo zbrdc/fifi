@@ -797,7 +797,10 @@ impl GgufWeights {
     /// `(shard, file offset, buffer)`. Every range must lie inside its shard's length when
     /// opened (`EngError::BadRequest` before any read otherwise). Each distinct shard's length
     /// is checked once, after the reads, so a file changed since open fails the whole call.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no caller outside the tests"))]
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "shared by tests and host GGUF expert slicing")
+    )]
     pub(crate) fn read_file_ranges(
         &self,
         reads: &mut [(usize, u64, &mut [u8])],

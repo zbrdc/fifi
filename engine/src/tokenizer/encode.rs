@@ -307,13 +307,21 @@ impl Tokenizer {
     }
 
     pub fn decode(&self, ids: &[u32]) -> Result<String, EngError> {
+        self.decode_with_skip(ids, true)
+    }
+
+    pub(crate) fn decode_with_skip(
+        &self,
+        ids: &[u32],
+        skip_special_tokens: bool,
+    ) -> Result<String, EngError> {
         if ids.iter().any(|&id| id >= self.vocab_size) {
             return Err(EngError::Checkpoint(
                 "token id outside tokenizer vocab".to_string(),
             ));
         }
         self.inner
-            .decode(ids, true)
+            .decode(ids, skip_special_tokens)
             .map_err(|error| EngError::Checkpoint(format!("token decode failed: {error}")))
     }
 

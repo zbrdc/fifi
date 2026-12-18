@@ -101,7 +101,6 @@ test("the request body uses the contract keys and omits unset model-default samp
   const body = buildChatBody(settings, buildMessages("", [msg("user", "hi")]));
   const sent = JSON.parse(JSON.stringify(body)) as Record<string, unknown>;
   deepStrictEqual(Object.keys(sent).sort(), [
-    "max_tokens",
     "messages",
     "model",
     "x-thinking",
@@ -111,7 +110,6 @@ test("the request body uses the contract keys and omits unset model-default samp
   const unset: Settings = { ...defaultSettings, model: "", drawer: { ...defaultSettings.drawer } };
   const bare = JSON.parse(JSON.stringify(buildChatBody(unset, []))) as Record<string, unknown>;
   deepStrictEqual(Object.keys(bare).sort(), [
-    "max_tokens",
     "messages",
   ]);
 
@@ -166,6 +164,18 @@ test("the body carries the drawer and model values exactly", () => {
   strictEqual(body.top_p, 0.75);
   strictEqual(body.top_k, 40);
   strictEqual(body.max_tokens, 777);
+
+  // Clearing the field omits max_tokens, leaving only the engine's context as the bound.
+  const uncapped: Settings = {
+    ...defaultSettings,
+    model: "fifi-8b",
+    drawer: { ...defaultSettings.drawer, maxTokens: null },
+  };
+  strictEqual(buildChatBody(uncapped, []).max_tokens, undefined);
+  deepStrictEqual(
+    Object.keys(JSON.parse(JSON.stringify(buildChatBody(uncapped, []))) as Record<string, unknown>),
+    ["model", "messages"]
+  );
 });
 
 test("the serialized body carries x-thinking and never x_thinking", () => {

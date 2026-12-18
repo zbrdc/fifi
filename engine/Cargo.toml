@@ -11,6 +11,8 @@ memmap2 = "=0.9.11"
 minijinja = { version = "=2.24.0", features = ["json", "preserve_order", "fuel"] }
 safetensors = { version = "=0.8.0", path = "vendor/safetensors", default-features = false, features = ["alloc"] }
 sha2 = "=0.10.9"
+base64 = "=0.23.1"
+fancy-regex = "=0.19.1"
 
 tokenizers = { version = "=0.23.2", default-features = false, features = ["onig"] }
 # Pure-Rust Hunspell-compatible spell check reporting for POST /v1/spell-check (opt-in per engine).

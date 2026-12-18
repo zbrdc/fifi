@@ -299,6 +299,7 @@ pub(super) async fn submit_many_for_tenant(
             | ThinkingSchema::FlagAndNamedEfforts { default_on, .. }
             | ThinkingSchema::FlagAndMediumBool { default_on } => default_on,
             ThinkingSchema::EffortSpectrum { default_off } => !default_off,
+            ThinkingSchema::EffortOnly { .. } => true,
             ThinkingSchema::ModelControlled => start == Start::Reasoning,
         },
     };
@@ -459,14 +460,23 @@ pub(super) fn admit_many_for_tenant(
     }
     let max_tokens = requested_tokens.min(entry.context_limit - prompt_tokens);
     let min_tokens = min_tokens.min(max_tokens);
-    let mut budget = BudgetPlan::new(
-        requested_tokens,
-        max_tokens,
-        cap_source,
-        entry.context_limit,
-        prompt_tokens,
-        thinking_enabled,
-    );
+    let mut budget = if cap_source == "default" {
+        BudgetPlan::new_open_ended(
+            max_tokens,
+            entry.context_limit,
+            prompt_tokens,
+            thinking_enabled,
+        )
+    } else {
+        BudgetPlan::new(
+            requested_tokens,
+            max_tokens,
+            cap_source,
+            entry.context_limit,
+            prompt_tokens,
+            thinking_enabled,
+        )
+    };
     let r2_reserve = super::budget::r2_answer_reserve();
     let r2_adaptive = r2_reserve > 0 && super::budget::r2_adaptive_early();
     let r2_exhaust = if r2_reserve == 0 {
@@ -1110,6 +1120,23 @@ mod tests {
         assert_eq!(
             capped["expansion_eligibility"],
             serde_json::json!({"eligible": true, "blocked_by": []})
+        );
+    }
+
+    #[tokio::test]
+    async fn an_omitted_cap_uses_the_remaining_context_not_a_fixed_default() {
+        let plan = budget_of(&KeptLog(Arc::default()), 24, json!({})).await;
+        assert_eq!(plan["requested_budget"], 3);
+        assert_eq!(plan["effective_budget"], 3);
+        assert_eq!(plan["available_context"], 3);
+        assert_eq!(
+            plan["constraining_resources"],
+            serde_json::json!([{"limit": "context", "value": 3}])
+        );
+        assert_eq!(plan["termination"], "context_exhausted");
+        assert_eq!(
+            plan["expansion_eligibility"],
+            serde_json::json!({"eligible": false, "blocked_by": ["context"]})
         );
     }
 

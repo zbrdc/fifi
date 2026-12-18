@@ -12,7 +12,8 @@ export interface DrawerSettings {
   topP: number | null;
   /** Null omits top_k so the engine applies its generation_config.json default. */
   topK: number | null;
-  maxTokens: number;
+  /** Null omits max_tokens so the engine's remaining context is the only output bound. */
+  maxTokens: number | null;
   thinking: ThinkingMode;
   /** Null omits reasoning_effort so x-thinking or the model default governs. */
   reasoningEffort: ReasoningEffort | null;
@@ -50,7 +51,7 @@ export const defaultSettings: Settings = {
     temperature: null,
     topP: null,
     topK: null,
-    maxTokens: 2048,
+    maxTokens: null,
     thinking: "default",
     reasoningEffort: null,
     systemMessage: "",
@@ -95,12 +96,7 @@ export function coerceSettings(raw: unknown): Settings {
       temperature: optionalBoundedNumberOf(drawer["temperature"], 0, 2),
       topP: optionalBoundedNumberOf(drawer["topP"], 0, 1),
       topK: optionalTopKOf(drawer["topK"]),
-      maxTokens: boundedIntegerOf(
-        drawer["maxTokens"],
-        defaultSettings.drawer.maxTokens,
-        1,
-        Number.POSITIVE_INFINITY
-      ),
+      maxTokens: optionalMaxTokensOf(drawer["maxTokens"]),
       thinking: thinkingOf(drawer["thinking"]),
       reasoningEffort: reasoningEffortOf(drawer["reasoningEffort"]),
       systemMessage: stringOf(drawer["systemMessage"], defaultSettings.drawer.systemMessage),
@@ -125,6 +121,11 @@ function optionalBoundedNumberOf(value: unknown, min: number, max: number): numb
 }
 
 function optionalTopKOf(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) return null;
+  return value;
+}
+
+function optionalMaxTokensOf(value: unknown): number | null {
   if (typeof value !== "number" || !Number.isInteger(value) || value < 1) return null;
   return value;
 }

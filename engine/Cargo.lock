@@ -480,7 +480,9 @@ name = "fifi"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "cc",
+ "fancy-regex",
  "futures",
  "half",
  "http-body-util",

@@ -238,6 +238,10 @@ struct PreTokenizer {
 /// - `flint`: digits isolated in groups of up to three counted from the left, CJK/kana runs
 ///   isolated, letter/contraction runs, punctuation/symbol runs, and whitespace runs; no
 ///   normalization.
+/// - `tekken-num3`: the Tekken v15 pattern: script/case-aware letter pieces, digit groups of
+///   up to three counted from the right (with a two-digit alternative), punctuation runs with
+///   trailing newlines or slashes, and whitespace runs; no normalization; a pre-token that is a
+///   whole vocabulary entry is emitted without merging, as llama.cpp's `tekken-num3` does.
 fn pre_tokenizer(pre: &str) -> Option<PreTokenizer> {
     let (patterns, nfc, ignore_merges) = match pre {
         "raon" => {
@@ -295,6 +299,13 @@ fn pre_tokenizer(pre: &str) -> Option<PreTokenizer> {
             ],
             false,
             false,
+        ),
+        "tekken-num3" => (
+            vec![
+                "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+".to_owned(),
+            ],
+            false,
+            true,
         ),
         _ => return None,
     };
@@ -555,7 +566,7 @@ impl GgufTokenizer {
     fn byte_level_json(&self) -> Result<serde_json::Value, EngError> {
         let pre = pre_tokenizer(&self.pre).ok_or_else(|| {
             reject(format!(
-                "tokenizer.ggml.pre {} has no known split pattern (known: raon, qwen2, qwen35, qwen4, pixtral, mellum2, minicpm5, flint)",
+                "tokenizer.ggml.pre {} has no known split pattern (known: raon, qwen2, qwen35, qwen4, pixtral, mellum2, minicpm5, flint, tekken-num3)",
                 self.pre
             ))
         })?;
@@ -682,10 +693,28 @@ pub(crate) fn bundle_from_lone_gguf_for(
     bundle_of(GgufTokenizer::read_alone(path)?, path, protocol)
 }
 
+pub(crate) fn bundle_from_lone_gguf_with_template(
+    path: &Path,
+    protocol: super::protocol::ChatProtocol,
+    template: &str,
+) -> Result<TokenizerBundle, EngError> {
+    let tokenizer = GgufTokenizer::read_alone(path)?;
+    bundle_of_with_template(tokenizer, path, protocol, Some(template))
+}
+
 fn bundle_of(
     tokenizer: GgufTokenizer,
     path: &Path,
     protocol: super::protocol::ChatProtocol,
+) -> Result<TokenizerBundle, EngError> {
+    bundle_of_with_template(tokenizer, path, protocol, None)
+}
+
+fn bundle_of_with_template(
+    tokenizer: GgufTokenizer,
+    path: &Path,
+    protocol: super::protocol::ChatProtocol,
+    template: Option<&str>,
 ) -> Result<TokenizerBundle, EngError> {
     let note = format!(
         "tokenizer: built from the metadata of {} (pre-tokenizer {}, {} tokens, {} merges)",
@@ -695,8 +724,17 @@ fn bundle_of(
         tokenizer.merges.len()
     );
     let mut notes = vec![note];
-    notes.extend(tokenizer.template_note.clone());
-    TokenizerBundle::from_parts_for(tokenizer.parts()?, None, notes, protocol)
+    let mut parts = tokenizer.parts()?;
+    if let Some(template) = template {
+        parts.chat_template = template.as_bytes().to_vec();
+        notes.push(format!(
+            "chat template: using the canonical {} protocol template",
+            protocol.name
+        ));
+    } else {
+        notes.extend(tokenizer.template_note.clone());
+    }
+    TokenizerBundle::from_parts_for(parts, None, notes, protocol)
 }
 
 /// The first GGUF file of `dir`, by name, whose header carries a vocabulary and a chat template (or
@@ -976,6 +1014,81 @@ pub(crate) mod tests {
         ));
         std::fs::write(&path, bytes).expect("write the file");
         path
+    }
+
+    #[test]
+    fn malformed_tokenizer_metadata_arrays_are_refused() {
+        let tokens = ["a", "b", "<eos>"];
+        let types = [1, 1, 3];
+        let merges = ["a b"];
+        let pre = || vec![kv_string("tokenizer.ggml.pre", "qwen35")];
+        let replace = |key: &str, replacement: Vec<u8>| {
+            let mut kvs = vocabulary_kvs("gpt2", &tokens, &types, &merges, TEMPLATE, 2, pre());
+            kvs.retain(|entry| !entry.starts_with(&string(key)));
+            kvs.push(replacement);
+            let path = write_temp(&gguf_file(&kvs));
+            let error = GgufTokenizer::read(&path)
+                .err()
+                .expect("malformed array is refused")
+                .describe();
+            let _ = std::fs::remove_file(path);
+            error
+        };
+        let wrong_tokens = replace(
+            "tokenizer.ggml.tokens",
+            kv_array("tokenizer.ggml.tokens", 5, &[1i32.to_le_bytes().to_vec()]),
+        );
+        assert!(
+            wrong_tokens.contains("not an array of strings"),
+            "{wrong_tokens}"
+        );
+        let missing = {
+            let mut kvs = vocabulary_kvs("gpt2", &tokens, &types, &merges, TEMPLATE, 2, pre());
+            kvs.retain(|entry| !entry.starts_with(&string("tokenizer.ggml.tokens")));
+            let path = write_temp(&gguf_file(&kvs));
+            let error = GgufTokenizer::read(&path)
+                .err()
+                .expect("missing vocabulary is refused")
+                .describe();
+            let _ = std::fs::remove_file(path);
+            error
+        };
+        assert!(missing.contains("missing or not an array"), "{missing}");
+        let mut bad_utf8 = 1u64.to_le_bytes().to_vec();
+        bad_utf8.push(0xff);
+        let bad_utf8 = replace(
+            "tokenizer.ggml.tokens",
+            kv_array("tokenizer.ggml.tokens", 8, &[bad_utf8]),
+        );
+        assert!(bad_utf8.contains("UTF-8"), "{bad_utf8}");
+        let bad_types = replace(
+            "tokenizer.ggml.token_type",
+            kv_array(
+                "tokenizer.ggml.token_type",
+                5,
+                &[1i32.to_le_bytes().to_vec()],
+            ),
+        );
+        assert!(bad_types.contains("entries for 3 tokens"), "{bad_types}");
+        let wrong_types = replace(
+            "tokenizer.ggml.token_type",
+            kv_array(
+                "tokenizer.ggml.token_type",
+                4,
+                &(0..3)
+                    .map(|_| 1u32.to_le_bytes().to_vec())
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        assert!(wrong_types.contains("not an array of i32"), "{wrong_types}");
+        let bad_merges = replace(
+            "tokenizer.ggml.merges",
+            kv_array("tokenizer.ggml.merges", 5, &[1i32.to_le_bytes().to_vec()]),
+        );
+        assert!(
+            bad_merges.contains("not an array of strings"),
+            "{bad_merges}"
+        );
     }
 
     #[test]
@@ -1620,6 +1733,7 @@ pub(crate) mod tests {
             ("mellum2", false, false),
             ("minicpm5", false, false),
             ("flint", false, false),
+            ("tekken-num3", false, true),
         ] {
             let path = tiny_file("gpt2", pre);
             let parts = GgufTokenizer::read(&path)

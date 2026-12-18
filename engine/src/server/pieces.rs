@@ -169,6 +169,9 @@ fn call_text(call: &ToolCall, calls: CallGrammar) -> String {
                 call.arguments
             )
         }
+        CallGrammar::MistralArgs => {
+            format!("[TOOL_CALLS]{}[ARGS]{}", call.name, call.arguments)
+        }
     }
 }
 

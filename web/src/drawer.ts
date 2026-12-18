@@ -220,15 +220,21 @@ export class SamplingForm {
     input.min = String(min);
     input.placeholder = placeholder;
     input.addEventListener("change", () => {
+      if (input.value.trim() === "") {
+        this.update({ [key]: null } as Partial<DrawerSettings>);
+        return;
+      }
       const parsed = Number(input.value);
       if (Number.isFinite(parsed) && parsed >= min) {
         this.update({ [key]: Math.floor(parsed) } as Partial<DrawerSettings>);
       } else {
-        input.value = String(loadSettings().drawer[key]);
+        const cur = loadSettings().drawer[key];
+        input.value = cur === null ? "" : String(cur);
       }
     });
     const sync = () => {
-      input.value = String(loadSettings().drawer[key]);
+      const cur = loadSettings().drawer[key];
+      input.value = cur === null ? "" : String(cur);
     };
     this.syncOnOpen.set(key, sync);
     this.fieldFocus.set(key, input);
@@ -411,7 +417,7 @@ export class SamplingForm {
       this.optionalRange("Temperature", "temperature", 0, 2, 0.1, 0.7),
       this.optionalRange("Top p", "topP", 0, 1, 0.01, 1),
       this.optionalInt("Top k", "topK", 1),
-      this.number("Max tokens", "maxTokens", 1, "2048"),
+      this.number("Max tokens", "maxTokens", 1, "Remaining context"),
       thinkingRow,
       effortRow,
       traceWrap,

@@ -4,8 +4,8 @@
 
 use super::{
     ChatProtocol, ChatTemplate, HistoryPolicy, IncrementalDecoder, PromptMessage, ReasoningEffort,
-    Role, Thinking, ThinkingControl, TokenizerBundle, TokenizerParts, ToolCallSpec, ToolSpec,
-    WarmTurnCache,
+    Role, Thinking, ThinkingControl, ThinkingMode, ThinkingSchema, TokenizerBundle, TokenizerParts,
+    ToolCallSpec, ToolSpec, WarmTurnCache,
     toolcall::{
         MalformedCall, ParsedOutput, Start, ToolCall, ToolCallError, ToolCallParser, ToolSchemas,
         parse_complete_for_protocol,
@@ -15,8 +15,8 @@ use crate::{
     EngError,
     family::{
         FLASH_NEXT_PROTOCOL, FLINT_PROTOCOL, GEMMA4_PROTOCOL, INKLING_LOOP_PROTOCOL,
-        INKLING_MINI_PROTOCOL, MINICPM5_PROTOCOL, NEMOTRON_35_PROTOCOL, QWEN_PROTOCOL,
-        QWEN4_PROTOCOL, RAON1_PROTOCOL,
+        INKLING_MINI_PROTOCOL, MINICPM5_PROTOCOL, NEMOCHONK_PROTOCOL, NEMOCHONK_TEMPLATE,
+        NEMOTRON_35_PROTOCOL, QWEN_PROTOCOL, QWEN4_PROTOCOL, RAON1_PROTOCOL,
         chat_protocols::{load_inkling_tokenizer, load_nemotron35_tokenizer},
         protocol_for_family,
     },
@@ -1449,6 +1449,44 @@ fn protocol_real_inkling_loop_and_mini_unification() {
 }
 
 #[test]
+fn nemochonk_reasoning_schema_is_pinned_to_the_official_tekken_metadata() {
+    let Some(root) = crate::test_paths::or_skip("NEMOCHONK_REFERENCE_DIR") else {
+        return;
+    };
+    let Some(bytes) = crate::family::nemochonk::pinned_bytes(&root.join("tekken.json")) else {
+        return;
+    };
+    let tekken = crate::tokenizer::tekken::TekkenTokenizer::from_json(&bytes)
+        .expect("official Tekken v15 document");
+    let ThinkingSchema::EffortOnly { default, efforts } = NEMOCHONK_PROTOCOL.thinking else {
+        panic!("NemoChonk must always reason with an effort vocabulary");
+    };
+    assert_eq!(default, tekken.reasoning_default());
+    assert_eq!(default, "high");
+    assert_eq!(efforts, &["low", "high", "max"][..]);
+    for effort in efforts {
+        assert!(
+            tekken.supports_reasoning_effort(effort),
+            "official Tekken metadata must accept advertised effort {effort}"
+        );
+    }
+    for unsupported in ["none", "minimal", "medium", "xhigh"] {
+        assert!(
+            !tekken.supports_reasoning_effort(unsupported),
+            "official Tekken metadata must reject {unsupported}"
+        );
+    }
+    let template = ChatTemplate::for_protocol(NEMOCHONK_TEMPLATE, NEMOCHONK_PROTOCOL)
+        .expect("NemoChonk template parses");
+    let rendered = template
+        .render(&[msg(Role::User, "Hello")], &[], ThinkingControl::DEFAULT)
+        .unwrap();
+    assert!(rendered.contains(&format!(
+        "[MODEL_SETTINGS]{{\"reasoning_effort\": \"{default}\"}}[/MODEL_SETTINGS]"
+    )));
+}
+
+#[test]
 fn validation_matches_advertised_capabilities_one_to_one_and_honors_rollback_flag() {
     let protocols = [
         ChatProtocol::GENERIC,
@@ -1461,6 +1499,7 @@ fn validation_matches_advertised_capabilities_one_to_one_and_honors_rollback_fla
         GEMMA4_PROTOCOL,
         INKLING_MINI_PROTOCOL,
         INKLING_LOOP_PROTOCOL,
+        NEMOCHONK_PROTOCOL,
     ];
     let efforts = [
         ReasoningEffort::None,
@@ -1469,6 +1508,7 @@ fn validation_matches_advertised_capabilities_one_to_one_and_honors_rollback_fla
         ReasoningEffort::Medium,
         ReasoningEffort::High,
         ReasoningEffort::XHigh,
+        ReasoningEffort::Max,
     ];
 
     for proto in protocols {
@@ -1485,9 +1525,14 @@ fn validation_matches_advertised_capabilities_one_to_one_and_honors_rollback_fla
             let res = proto
                 .thinking
                 .apply_with_strictness(proto.name, binary, true, &mut ctx);
+            let expected = match (proto.thinking, binary.mode) {
+                (ThinkingSchema::EffortOnly { .. }, ThinkingMode::On) => true,
+                (ThinkingSchema::EffortOnly { .. }, ThinkingMode::Off) => false,
+                _ => cap.toggleable,
+            };
             assert_eq!(
                 res.is_ok(),
-                cap.toggleable,
+                expected,
                 "{} toggleable={} vs {binary:?}: {res:?}",
                 proto.name,
                 cap.toggleable
@@ -1988,5 +2033,266 @@ fn ordinary_data_reaches_the_model_as_text_and_only_scaffolding_as_control_token
         plain
             .encode_prompt(&turns, &[], ThinkingControl::DEFAULT)
             .unwrap()
+    );
+}
+
+#[test]
+fn nemochonk_v15_template_matches_the_reference_transcripts() {
+    let template = ChatTemplate::for_protocol(NEMOCHONK_TEMPLATE, NEMOCHONK_PROTOCOL)
+        .expect("NemoChonk template parses");
+    let simple = template
+        .render(&[msg(Role::User, "Hello")], &[], ThinkingControl::DEFAULT)
+        .unwrap();
+    assert_eq!(
+        simple,
+        "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello[/INST]"
+    );
+    let low = template
+        .render(
+            &[msg(Role::User, "Hello")],
+            &[],
+            ThinkingControl::with_effort(ReasoningEffort::Low),
+        )
+        .unwrap();
+    assert_eq!(
+        low,
+        "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Hello[/INST]"
+    );
+    let max = template
+        .render(
+            &[msg(Role::User, "Hello")],
+            &[],
+            ThinkingControl::with_effort(ReasoningEffort::Max),
+        )
+        .unwrap();
+    assert_eq!(
+        max,
+        "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]Hello[/INST]"
+    );
+    let with_system = template
+        .render(
+            &[msg(Role::System, "sys"), msg(Role::User, "Hi")],
+            &[],
+            ThinkingControl::DEFAULT,
+        )
+        .unwrap();
+    assert_eq!(
+        with_system,
+        "<s>[SYSTEM_PROMPT]sys[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST]"
+    );
+    let think_history = [
+        msg(Role::User, "Q"),
+        PromptMessage {
+            role: Role::Assistant,
+            content: Some("answer".into()),
+            reasoning_content: Some("reason".into()),
+            name: None,
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        },
+        msg(Role::User, "Next"),
+    ];
+    assert_eq!(
+        template
+            .render(&think_history, &[], ThinkingControl::DEFAULT)
+            .unwrap(),
+        "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Q[/INST][THINK]reason[/THINK]answer</s>[INST]Next[/INST]"
+    );
+    let tools = vec![ToolSpec(json!({
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Get weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+        }
+    }))];
+    let developer_history = [
+        PromptMessage {
+            role: Role::Developer,
+            content: Some("be exact".into()),
+            reasoning_content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        },
+        msg(Role::User, "Find it"),
+        PromptMessage {
+            role: Role::Assistant,
+            content: None,
+            reasoning_content: Some("plan".into()),
+            name: None,
+            tool_call_id: None,
+            tool_calls: vec![ToolCallSpec {
+                id: "call_0".into(),
+                name: "search".into(),
+                arguments: r#"{"query":"a { b }","filters":{"limit":3,"state":"new"}}"#.into(),
+            }],
+        },
+        msg(Role::Tool, r#"{"hits":1}"#),
+        msg(Role::User, "Done?"),
+    ];
+    let search_tools = vec![ToolSpec(json!({
+        "type": "function",
+        "function": {
+            "name": "search",
+            "description": "Find records",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "filters": {"type": "object"}
+                }
+            }
+        }
+    }))];
+    let rendered_structured = template
+        .render(&developer_history, &search_tools, ThinkingControl::DEFAULT)
+        .unwrap();
+    assert!(
+        rendered_structured.contains("<s>[SYSTEM_PROMPT]be exact[/SYSTEM_PROMPT][AVAILABLE_TOOLS]")
+    );
+    assert!(rendered_structured.contains("[THINK]plan[/THINK]"));
+    let marker = "[TOOL_CALLS]search[ARGS]";
+    let at = rendered_structured.find(marker).expect("tool call marker");
+    let after = &rendered_structured[at + marker.len()..];
+    assert!(
+        after.starts_with('{'),
+        "no whitespace between [ARGS] and its arguments: {rendered_structured}"
+    );
+    let end = after.find("</s>").expect("assistant turn end");
+    let arguments: serde_json::Value =
+        serde_json::from_str(&after[..end]).expect("structured arguments JSON");
+    assert_eq!(
+        arguments,
+        json!({"query": "a { b }", "filters": {"limit": 3, "state": "new"}})
+    );
+    assert!(
+        rendered_structured.contains("[TOOL_RESULTS]{\"hits\":1}[/TOOL_RESULTS][INST]Done?[/INST]")
+    );
+
+    let tool_loop = [
+        msg(Role::User, "Q"),
+        PromptMessage {
+            role: Role::Assistant,
+            content: None,
+            reasoning_content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: vec![ToolCallSpec {
+                id: "call_0".into(),
+                name: "get_weather".into(),
+                arguments: "{\"city\":\"Paris\"}".into(),
+            }],
+        },
+        msg(Role::Tool, "{\"temp\":22}"),
+        msg(Role::User, "Summarize"),
+    ];
+    assert_eq!(
+        template
+            .render(&tool_loop, &tools, ThinkingControl::DEFAULT)
+            .unwrap(),
+        "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Q[/INST][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}</s>[TOOL_RESULTS]{\"temp\":22}[/TOOL_RESULTS][INST]Summarize[/INST]"
+    );
+}
+
+#[test]
+fn nemochonk_mistral_malformed_and_truncated_calls_are_reported() {
+    let tools = vec![ToolSpec(json!({"type": "function", "function": {
+        "name": "add",
+        "parameters": {"type": "object", "properties": {"a": {"type": "integer"}}}
+    }}))];
+    let schemas = ToolSchemas::from_tools(&tools);
+    let malformed_json = "[THINK]plan[/THINK][TOOL_CALLS]add[ARGS]{\"a\":}";
+    let parsed = parse_complete_for_protocol(
+        malformed_json,
+        Start::Content,
+        schemas.clone(),
+        "call_",
+        NEMOCHONK_PROTOCOL,
+    );
+    assert_eq!(parsed.reasoning, "plan");
+    assert!(parsed.tool_calls.is_empty());
+    assert_eq!(parsed.malformed.len(), 1);
+    assert_eq!(parsed.malformed[0].error, ToolCallError::UnexpectedText);
+    assert_eq!(parsed.malformed[0].raw, "add[ARGS]{\"a\":}");
+
+    let truncated = "[TOOL_CALLS]add[ARGS]{\"a\":1";
+    let parsed = parse_complete_for_protocol(
+        truncated,
+        Start::Content,
+        schemas,
+        "call_",
+        NEMOCHONK_PROTOCOL,
+    );
+    assert!(parsed.tool_calls.is_empty());
+    assert_eq!(parsed.malformed.len(), 1);
+    assert_eq!(parsed.malformed[0].error, ToolCallError::Unterminated);
+    assert_eq!(parsed.malformed[0].raw, "add[ARGS]{\"a\":1");
+}
+
+#[test]
+fn nemochonk_mistral_tool_calls_parse_without_a_close_marker() {
+    let tools = vec![
+        ToolSpec(json!({"type": "function", "function": {
+            "name": "get_weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+        }})),
+        ToolSpec(json!({"type": "function", "function": {
+            "name": "add",
+            "parameters": {"type": "object", "properties": {"a": {"type": "integer"}}}
+        }})),
+    ];
+    let input = "[THINK]plan[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\":\"Pa}ris\"}[TOOL_CALLS]add[ARGS]{\"a\":1}";
+    let parsed = parse_complete_for_protocol(
+        input,
+        Start::Content,
+        ToolSchemas::from_tools(&tools),
+        "call_",
+        NEMOCHONK_PROTOCOL,
+    );
+    assert_eq!(parsed.reasoning, "plan");
+    assert_eq!(parsed.content, "");
+    assert!(parsed.malformed.is_empty(), "{:?}", parsed.malformed);
+    assert_eq!(
+        parsed.tool_calls,
+        vec![
+            ToolCall {
+                id: "call_0".into(),
+                name: "get_weather".into(),
+                arguments: "{\"city\":\"Pa}ris\"}".into(),
+            },
+            ToolCall {
+                id: "call_1".into(),
+                name: "add".into(),
+                arguments: "{\"a\":1}".into(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn nemochonk_mistral_tool_calls_accept_spaced_nested_arguments() {
+    let tools = vec![ToolSpec(json!({"type": "function", "function": {
+        "name": "add",
+        "parameters": {"type": "object", "properties": {"a": {"type": "integer"}}}
+    }}))];
+    let input = "[THINK]plan[/THINK][TOOL_CALLS]add[ARGS] \n {\"a\": 1, \"meta\": {\"tags\": [\"x\", \"y\"], \"note\": \"a}b\"}}";
+    let parsed = parse_complete_for_protocol(
+        input,
+        Start::Content,
+        ToolSchemas::from_tools(&tools),
+        "call_",
+        NEMOCHONK_PROTOCOL,
+    );
+    assert_eq!(parsed.reasoning, "plan");
+    assert_eq!(parsed.content, "");
+    assert!(parsed.malformed.is_empty(), "{:?}", parsed.malformed);
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.tool_calls[0].name, "add");
+    let arguments: serde_json::Value =
+        serde_json::from_str(&parsed.tool_calls[0].arguments).expect("arguments JSON");
+    assert_eq!(
+        arguments,
+        json!({"a": 1, "meta": {"tags": ["x", "y"], "note": "a}b"}})
     );
 }

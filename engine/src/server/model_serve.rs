@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use crate::capability::probe::{CompiledBackends, HardwareFacts};
 use crate::capability::{Probe, describe_error, inspect, preflight};
 use crate::family::inkling2_mini;
+use crate::family::nemochonk;
 use crate::family::qwen::qwen36::{
     factory::{DENSE_FAMILY, FAMILY as Q36_FAMILY},
     settings::Q36Options,
@@ -29,7 +30,7 @@ use crate::family::qwen::qwen36::{
 use crate::family::qwen::sensenova;
 use crate::server::config::{
     Config, EngineConfig, MINICPM5_FAMILY, RAON1_FAMILY, StartupError,
-    check_sensenova_tokenizer_path, default_tokenizer_dir,
+    check_nemochonk_tokenizer_path, check_sensenova_tokenizer_path, default_tokenizer_dir,
 };
 
 /// Families detected from `config.json` model types. GGUF-only families are
@@ -58,6 +59,7 @@ pub(crate) fn supports_runtime_context_limit(family: &str) -> bool {
             RAON1_FAMILY
                 | MINICPM5_FAMILY
                 | sensenova::FAMILY
+                | nemochonk::FAMILY
                 | crate::family::inkling2::FAMILY
                 | crate::family::flint::FAMILY
                 | crate::family::muse_glimmer::FAMILY
@@ -84,6 +86,9 @@ pub(crate) fn runtime_launch_families() -> Vec<(&'static str, bool, &'static [&'
     }
     if !names.contains(&sensenova::FAMILY) {
         names.push(sensenova::FAMILY);
+    }
+    if !names.contains(&nemochonk::FAMILY) {
+        names.push(nemochonk::FAMILY);
     }
     for (_, name) in ARCHITECTURE_FAMILIES {
         if !names.contains(name) {
@@ -407,6 +412,23 @@ fn discover(args: &ModelServeArgs) -> Result<Discovered, StartupError> {
             )));
         }
     }
+    let has_nemochonk_gguf = inspection
+        .gguf_files
+        .iter()
+        .any(|file| file.architecture.as_deref() == Some(nemochonk::ARCHITECTURE));
+    if family == nemochonk::FAMILY {
+        if let Some(tokenizer) = args.tokenizer_dir.as_deref() {
+            check_nemochonk_tokenizer_path(&args.model_dir, tokenizer).map_err(|error| {
+                StartupError(format!("serve --model: --tokenizer-dir: {error}"))
+            })?;
+        }
+        if !has_nemochonk_gguf && !inspection.has_nemochonk_checkpoint() {
+            return Err(StartupError(format!(
+                "serve --model: {} has no GGUF weights with architecture nemochonk and no consolidated safetensors checkpoint",
+                args.model_dir.display()
+            )));
+        }
+    }
     refuse_non_qwen36_flags(&family, args)?;
     let weight_format = if family == inkling2_mini::FAMILY {
         if !inspection.has_inkling_safetensors() && inspection.inkling_ggufs().next().is_some() {
@@ -416,6 +438,12 @@ fn discover(args: &ModelServeArgs) -> Result<Discovered, StartupError> {
         }
     } else if family == sensenova::FAMILY {
         "gguf"
+    } else if family == nemochonk::FAMILY {
+        if has_nemochonk_gguf {
+            "gguf"
+        } else {
+            "safetensors"
+        }
     } else {
         select_weight_format(has_gguf, has_safetensors)
     };
@@ -565,7 +593,10 @@ fn resolve_hub_name(
     // refusal here costs one ranged header read, not a whole quantization.
     let accepts = |stub: &Path| {
         let mut stub_args = args_for_path(stub);
-        if args.family.as_deref() == Some(sensenova::FAMILY) {
+        if matches!(
+            args.family.as_deref(),
+            Some(sensenova::FAMILY | nemochonk::FAMILY)
+        ) {
             stub_args.family.clone_from(&args.family);
         }
         let discovered = discover(&stub_args)?;
@@ -699,6 +730,12 @@ fn vet(args: &ModelServeArgs) -> Result<Vetted, StartupError> {
             sensenova::serve::select_gguf(&args.model_dir)
                 .map_err(|error| StartupError(describe_error(&error)))?,
         )
+    } else if discovered.family == nemochonk::FAMILY {
+        match nemochonk::serve::select_gguf(&args.model_dir) {
+            Ok(file) => Some(file),
+            Err(_) if nemochonk::serve::has_checkpoint(&args.model_dir) => None,
+            Err(error) => return Err(StartupError(describe_error(&error))),
+        }
     } else {
         None
     };
@@ -722,8 +759,10 @@ pub(crate) fn build_config(args: &ModelServeArgs) -> Result<Config, StartupError
     // Resolve `--web` / `--web-dir` up front so a missing frontend build fails before any download.
     let web_dir = resolve_web_dir(args)?;
     // Refused before the resolution: a hub name would download the whole quant first.
-    if args.family.as_deref() == Some(sensenova::FAMILY) {
-        refuse_non_qwen36_flags(sensenova::FAMILY, args)?;
+    if let Some(family) = args.family.as_deref()
+        && matches!(family, sensenova::FAMILY | nemochonk::FAMILY)
+    {
+        refuse_non_qwen36_flags(family, args)?;
     }
     // An `org/repo` id names a hub-cache download (the GUI's model
     // page, or `hf download`); a literal existing path always wins.
@@ -745,7 +784,7 @@ pub(crate) fn build_config(args: &ModelServeArgs) -> Result<Config, StartupError
         _ => eprint!("{}", warned_checks(&report)),
     }
 
-    let backend = if embedded.is_some() {
+    let backend = if embedded.is_some() || discovered.family == nemochonk::FAMILY {
         "cpu"
     } else {
         backend_name(crate::family::qwen::qwen36::factory::backend_of_build())
@@ -759,6 +798,10 @@ pub(crate) fn build_config(args: &ModelServeArgs) -> Result<Config, StartupError
     if embedded.is_some() {
         eprintln!(
             "settings: embedded GGUF tokenizer; context and KV settings are set by the family"
+        );
+    } else if discovered.family == nemochonk::FAMILY {
+        eprintln!(
+            "settings: official Tekken tokenizer assets from the checkpoint directory; context and KV settings are set by the family"
         );
     } else if discovered.qwen36.is_some() {
         eprintln!(
@@ -1052,7 +1095,7 @@ fn refuse_non_qwen36_flags(family: &str, args: &ModelServeArgs) -> Result<(), St
         ),
     ] {
         if given {
-            let hint = if family == sensenova::FAMILY {
+            let hint = if matches!(family, sensenova::FAMILY | nemochonk::FAMILY) {
                 ""
             } else {
                 "; write a --config file"
@@ -1072,6 +1115,7 @@ fn select_family(
     if let Some(family) = &args.family {
         if DETECTABLE_FAMILIES.iter().any(|(name, _)| name == family)
             || family == sensenova::FAMILY
+            || family == nemochonk::FAMILY
             || ARCHITECTURE_FAMILIES.iter().any(|(_, name)| name == family)
         {
             return Ok(family.clone());
@@ -1109,6 +1153,9 @@ fn select_family(
             })
             .map(|(_, family)| *family)
             .collect();
+    }
+    if matches.is_empty() && inspection.has_nemochonk_checkpoint() {
+        matches.push(nemochonk::FAMILY);
     }
     match matches.pop() {
         Some(name) if matches.is_empty() => Ok(name.to_string()),
@@ -1183,6 +1230,7 @@ fn detectable_names() -> String {
         .iter()
         .map(|(name, _)| *name)
         .chain(std::iter::once(sensenova::FAMILY))
+        .chain(std::iter::once(nemochonk::FAMILY))
         .chain(ARCHITECTURE_FAMILIES.iter().map(|(_, name)| *name))
         .collect::<Vec<_>>()
         .join(", ")
@@ -1895,6 +1943,7 @@ mod tests {
                 super::RAON1_FAMILY
                     | super::MINICPM5_FAMILY
                     | crate::family::qwen::sensenova::FAMILY
+                    | crate::family::nemochonk::FAMILY
                     | crate::family::inkling2::FAMILY
                     | crate::family::flint::FAMILY
                     | crate::family::muse_glimmer::FAMILY

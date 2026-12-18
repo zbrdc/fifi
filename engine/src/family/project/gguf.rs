@@ -36,7 +36,17 @@ impl GgufMatrix {
             .tensor(name)
             .ok_or_else(|| bad(format!("tensor {name} is missing")))?;
         let dims = tensor.dims();
-        if dims != [cols as u64, rows as u64] || rows == 0 || cols == 0 {
+        // AtomicChat GGUF stores a fixed four-dimensional record with trailing
+        // unit extents even for vectors and matrices (`ggml_n_dims`-style
+        // callers trim them; the raw header reader keeps them).  Accept only
+        // those unit extensions so a genuinely higher-rank tensor still fails.
+        if rows == 0
+            || cols == 0
+            || dims.is_empty()
+            || dims[0] != cols as u64
+            || dims.get(1).copied().unwrap_or(1) != rows as u64
+            || dims.iter().skip(2).any(|&dim| dim != 1)
+        {
             return Err(bad(format!(
                 "tensor {name} must be {rows}x{cols}, found {dims:?}"
             )));
@@ -213,6 +223,65 @@ impl GgufProjector {
             first as u64 * weight.row_bytes as u64,
             &mut self.raw,
         )
+    }
+}
+
+impl GgufProjector {
+    /// Projects one expert slice of a stacked GGUF tensor against `x`.
+    ///
+    /// `slice` carries the validated shard and byte range from the shared
+    /// [`crate::weights::GgufExpertIndex`]; `rows` and `cols` are the view's
+    /// projection shape (`y = x . W^T`). The bytes are read directly from the
+    /// slice and dequantized row by row through the shared GGUF dequantizer.
+    pub(crate) fn expert_slice_linear(
+        &mut self,
+        slice: &crate::weights::ExpertSlice<'_>,
+        rows: usize,
+        cols: usize,
+        x: &[f32],
+    ) -> Result<Vec<f32>, EngError> {
+        if x.len() != cols || rows == 0 || cols == 0 {
+            return Err(bad(format!(
+                "tensor {}: expert projection takes {cols} inputs for {rows} rows, got {}",
+                slice.name,
+                x.len()
+            )));
+        }
+        let block = slice.ty.block_elems() as usize;
+        if !cols.is_multiple_of(block) {
+            return Err(bad(format!(
+                "tensor {}: ragged expert rows for {}",
+                slice.name,
+                slice.ty.name()
+            )));
+        }
+        let row_bytes = (cols / block)
+            .checked_mul(slice.ty.block_bytes() as usize)
+            .ok_or_else(|| bad(format!("tensor {}: row size overflows", slice.name)))?;
+        let len = usize::try_from(slice.file_range.end - slice.file_range.start)
+            .map_err(|_| bad(format!("tensor {}: slice size overflows", slice.name)))?;
+        if row_bytes > CHUNK_BYTES || row_bytes.checked_mul(rows).is_none_or(|want| want != len) {
+            return Err(bad(format!(
+                "tensor {}: expert slice of {len} bytes does not match {rows}x{cols}",
+                slice.name
+            )));
+        }
+        self.raw.resize(len, 0);
+        self.weights.read_file_ranges(&mut [(
+            slice.shard,
+            slice.file_range.start,
+            &mut self.raw,
+        )])?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(rows)
+            .map_err(|error| EngError::MemoryPlan(error.to_string()))?;
+        out.resize(rows, 0.0);
+        self.row.resize(cols, 0.0);
+        for (bytes, value) in self.raw.chunks_exact(row_bytes).zip(&mut out) {
+            dequantize_into(slice.ty, bytes, &mut self.row)?;
+            *value = dot(x, &self.row)?;
+        }
+        Ok(out)
     }
 }
 

@@ -13,8 +13,8 @@ use super::pieces::Piece;
 use super::reply::{RunningJob, Step, collect_pieces};
 use super::state::AppState;
 use super::validate::{
-    ChatInput, RequestedSampling, build_tool_constraint, json_object, logit_bias_field,
-    penalty_field, seed_field,
+    ChatInput, RequestedSampling, UNBOUNDED_TOKENS, build_tool_constraint, json_object,
+    logit_bias_field, penalty_field, seed_field,
 };
 use super::wire::{FinishReason, ReplyHead, Usage, cache_fields_on};
 use crate::EngError;
@@ -34,9 +34,6 @@ use serde_json::{Map, Value, json};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
-
-/// Default output cap when `max_output_tokens` is omitted.
-const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 2_048;
 
 pub(crate) async fn responses(
     State(state): State<Arc<AppState>>,
@@ -152,7 +149,7 @@ pub(crate) fn parse_responses(body: &[u8]) -> Result<ChatInput, ServerError> {
             u32::try_from(limit).unwrap_or(u32::MAX),
             "max_output_tokens",
         ),
-        None => (DEFAULT_MAX_OUTPUT_TOKENS, "default"),
+        None => (UNBOUNDED_TOKENS, "default"),
     };
 
     let stream = nullable_flag(object, "stream")?;
@@ -266,7 +263,7 @@ fn parse_reasoning(value: Option<&Value>) -> Result<ThinkingControl, ServerError
         Some(raw) => ReasoningEffort::parse(raw)
             .map(ThinkingControl::with_effort)
             .ok_or_else(|| {
-                bad("reasoning.effort must be none, minimal, low, medium, high, or xhigh")
+                bad("reasoning.effort must be none, minimal, low, medium, high, xhigh, or max")
             }),
     }
 }
@@ -1336,6 +1333,7 @@ mod tests {
     use crate::server::router::router;
     use crate::server::state::AppState;
     use crate::server::testkit;
+    use crate::server::validate::UNBOUNDED_TOKENS;
     use crate::tokenizer::{ReasoningEffort, Role, ThinkingControl};
     use axum::Router;
     use axum::http::{StatusCode, header};
@@ -1516,6 +1514,13 @@ mod tests {
         expected.push(257);
         expected.extend(testkit::ids("assistant\n"));
         assert_eq!(*seen.lock().expect("prompt lock"), expected);
+    }
+
+    #[test]
+    fn an_omitted_max_output_tokens_uses_the_unbounded_context_default() {
+        let parsed = parse_responses(br#"{"model":"model-a","input":"hi"}"#).expect("valid");
+        assert_eq!(parsed.max_tokens, UNBOUNDED_TOKENS);
+        assert_eq!(parsed.max_tokens_source, "default");
     }
 
     #[tokio::test]

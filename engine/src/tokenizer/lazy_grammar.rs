@@ -3205,6 +3205,12 @@ enum ColonObjStage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ToolCallThread {
     Preamble(PreambleStage),
+    /// Reasoning wait for a Mistral call envelope. `[TOOL_CALLS]` ends reasoning
+    /// directly, just as `[/THINK]` does, so both markers advance side by side.
+    MistralWait {
+        close_matched: usize,
+        call_matched: usize,
+    },
     BeforeOpenWs {
         allow_ws: bool,
         matched: usize,
@@ -3284,6 +3290,13 @@ enum ToolCallThread {
     ColonClose {
         pos: usize,
     },
+    MistralName {
+        name_buf: Vec<u8>,
+    },
+    MistralArgs {
+        engine: JsonEngineState,
+        next_open_matched: usize,
+    },
     Complete,
 }
 
@@ -3321,6 +3334,19 @@ struct ToolCallEngine {
 }
 
 const COLON_QUOTE: &[u8] = b"<|\"|>";
+
+/// Enters the reasoning wait state. Mistral emits `[TOOL_CALLS]` without a
+/// closing marker, and its marker ends reasoning as `[/THINK]` does.
+fn wait_close_thread(grammar: CallGrammar) -> ToolCallThread {
+    if matches!(grammar, CallGrammar::MistralArgs) {
+        ToolCallThread::MistralWait {
+            close_matched: 0,
+            call_matched: 0,
+        }
+    } else {
+        ToolCallThread::Preamble(PreambleStage::WaitClose { matched: 0 })
+    }
+}
 
 impl ToolCallEngine {
     fn new(
@@ -3403,9 +3429,7 @@ impl ToolCallEngine {
 
         let mut threads = Vec::new();
         if preamble.start_in_reasoning {
-            threads.push(ToolCallThread::Preamble(PreambleStage::WaitClose {
-                matched: 0,
-            }));
+            threads.push(wait_close_thread(grammar));
         } else {
             if preamble.allow_optional_open {
                 threads.push(ToolCallThread::Preamble(PreambleStage::OptionalOpen {
@@ -3428,15 +3452,34 @@ impl ToolCallEngine {
     }
 
     fn is_complete(&self) -> bool {
-        self.threads
-            .iter()
-            .any(|t| matches!(t, ToolCallThread::Complete))
+        self.threads.iter().any(|t| {
+            matches!(t, ToolCallThread::Complete)
+                || matches!(
+                    t,
+                    ToolCallThread::MistralArgs {
+                        engine,
+                        next_open_matched: 0
+                    } if engine.is_complete()
+                )
+        })
     }
 
     fn allows_reasoning_special(&self) -> bool {
-        self.threads
-            .iter()
-            .any(|t| matches!(t, ToolCallThread::Preamble(PreambleStage::WaitClose { .. })))
+        self.threads.iter().any(|t| {
+            matches!(
+                t,
+                ToolCallThread::Preamble(PreambleStage::WaitClose { .. })
+                    | ToolCallThread::MistralWait { .. }
+            )
+        })
+    }
+
+    /// Whether a completed constraint must stop generation now. Mistral calls
+    /// have no closing marker: a balanced argument object is a valid stopping
+    /// point, but whitespace or another `[TOOL_CALLS]` call may still follow
+    /// until EOS.
+    fn is_terminal(&self) -> bool {
+        !matches!(self.grammar, CallGrammar::MistralArgs) && self.is_complete()
     }
 
     fn call_open_bytes(&self) -> &'static [u8] {
@@ -3444,6 +3487,7 @@ impl ToolCallEngine {
             CallGrammar::XmlFunction | CallGrammar::XmlArgPairs => b"<tool_call>",
             CallGrammar::ColonBrace => b"<|tool_call>call:",
             CallGrammar::JsonEnvelope { open, .. } => open.as_bytes(),
+            CallGrammar::MistralArgs => b"[TOOL_CALLS]",
             CallGrammar::Disabled => b"",
         }
     }
@@ -3519,6 +3563,9 @@ impl ToolCallEngine {
             CallGrammar::ColonBrace => ToolCallThread::ColonPickName {
                 name_buf: Vec::new(),
             },
+            CallGrammar::MistralArgs => ToolCallThread::MistralName {
+                name_buf: Vec::new(),
+            },
             CallGrammar::Disabled => ToolCallThread::Complete,
         }
     }
@@ -3552,6 +3599,97 @@ impl ToolCallEngine {
 
     fn step_thread(&mut self, thread: ToolCallThread, b: u8, out: &mut Vec<ToolCallThread>) {
         match thread {
+            ToolCallThread::MistralWait {
+                close_matched,
+                call_matched,
+            } => {
+                let close = self.preamble.close_marker.as_slice();
+                let next_close = kmp_advance_byte(close, close_matched, b);
+                if !close.is_empty() && next_close == close.len() {
+                    out.push(ToolCallThread::BeforeOpenWs {
+                        allow_ws: true,
+                        matched: 0,
+                    });
+                    return;
+                }
+                let open = self.call_open_bytes();
+                let next_call = kmp_advance_byte(open, call_matched, b);
+                if !open.is_empty() && next_call == open.len() {
+                    out.push(ToolCallThread::MistralName {
+                        name_buf: Vec::new(),
+                    });
+                    return;
+                }
+                out.push(ToolCallThread::MistralWait {
+                    close_matched: next_close,
+                    call_matched: next_call,
+                });
+            }
+            ToolCallThread::MistralName { mut name_buf } => {
+                name_buf.push(b);
+                const ARGS: &[u8] = b"[ARGS]";
+                let mut still_a_name = false;
+                for tool in &self.tools {
+                    let name = tool.name.as_bytes();
+                    if name_buf.len() <= name.len() {
+                        if name.starts_with(&name_buf) {
+                            still_a_name = true;
+                        }
+                        continue;
+                    }
+                    let Some(rest) = name_buf.strip_prefix(name) else {
+                        continue;
+                    };
+                    if rest == ARGS {
+                        out.push(ToolCallThread::MistralArgs {
+                            engine: JsonEngineState::new(
+                                Arc::clone(&tool.params_program),
+                                ReasoningPreamble::default(),
+                            ),
+                            next_open_matched: 0,
+                        });
+                    } else if ARGS.starts_with(rest) {
+                        still_a_name = true;
+                    }
+                }
+                if still_a_name {
+                    out.push(ToolCallThread::MistralName { name_buf });
+                }
+            }
+            ToolCallThread::MistralArgs {
+                mut engine,
+                next_open_matched,
+            } => {
+                if engine.is_complete() {
+                    if is_json_ws(b) && next_open_matched == 0 {
+                        out.push(ToolCallThread::MistralArgs {
+                            engine,
+                            next_open_matched: 0,
+                        });
+                        return;
+                    }
+                    const OPEN: &[u8] = b"[TOOL_CALLS]";
+                    if next_open_matched < OPEN.len() && b == OPEN[next_open_matched] {
+                        if next_open_matched + 1 == OPEN.len() {
+                            out.push(ToolCallThread::MistralName {
+                                name_buf: Vec::new(),
+                            });
+                        } else {
+                            out.push(ToolCallThread::MistralArgs {
+                                engine,
+                                next_open_matched: next_open_matched + 1,
+                            });
+                        }
+                    }
+                    return;
+                }
+                if engine.step_one_byte(b) {
+                    out.push(ToolCallThread::MistralArgs {
+                        engine,
+                        next_open_matched: 0,
+                    });
+                }
+            }
             ToolCallThread::Complete => {
                 if is_json_ws(b) {
                     out.push(ToolCallThread::Complete);
@@ -3575,9 +3713,7 @@ impl ToolCallEngine {
                 let open = &self.preamble.open_marker;
                 if pos < open.len() && b == open[pos] {
                     if pos + 1 == open.len() {
-                        out.push(ToolCallThread::Preamble(PreambleStage::WaitClose {
-                            matched: 0,
-                        }));
+                        out.push(wait_close_thread(self.grammar));
                     } else {
                         out.push(ToolCallThread::Preamble(PreambleStage::OptionalOpen {
                             pos: pos + 1,
@@ -5726,7 +5862,7 @@ impl ConstraintMatcher for ToolCallConstraintMatcher {
             {
                 if let Some(next) = self.engine.step_bytes(content) {
                     self.engine = next;
-                    return Ok(self.engine.is_complete());
+                    return Ok(self.engine.is_terminal());
                 }
                 if self.engine.allows_reasoning_special() && !self.eos_tokens.contains(&token_id) {
                     return Ok(false);
@@ -5744,7 +5880,7 @@ impl ConstraintMatcher for ToolCallConstraintMatcher {
             )));
         };
         self.engine = next;
-        Ok(self.engine.is_complete())
+        Ok(self.engine.is_terminal())
     }
 
     fn checkpoint(&mut self) -> Result<(), ConstraintError> {
@@ -6088,6 +6224,10 @@ mod tests {
             b"</arg_key>",   // 143
             b"<arg_value>",  // 144
             b"</arg_value>", // 145
+            b"[THINK]",      // 146
+            b"[/THINK]",     // 147
+            b"[TOOL_CALLS]", // 148
+            b"[ARGS]",       // 149
         ];
         for e in extras {
             owned.push(e.to_vec());
@@ -6102,6 +6242,10 @@ mod tests {
                 (133, b"<|tool_call>"),
                 (134, b"<tool_call|>"),
                 (135, b"<|\"|>"),
+                (146, b"[THINK]"),
+                (147, b"[/THINK]"),
+                (148, b"[TOOL_CALLS]"),
+                (149, b"[ARGS]"),
             ],
         )
     }
@@ -6279,6 +6423,58 @@ mod tests {
     }
 
     #[test]
+    fn nemochonk_json_schema_constraint_accepts_think_preamble() {
+        let vocab = ascii_vocab();
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "a": { "type": "integer" }, "b": { "const": "ok" } },
+            "required": ["a", "b"],
+            "additionalProperties": false
+        });
+        let preamble = ReasoningPreamble::from_protocol(
+            crate::family::NEMOCHONK_PROTOCOL,
+            Start::Content,
+            true,
+        );
+        let eos = 128;
+        let matcher = JsonSchemaMatcher::new_with_preamble(
+            &schema,
+            Arc::clone(&vocab),
+            eos,
+            HashSet::from([eos]),
+            preamble,
+        )
+        .unwrap();
+        let mut ctrl = LazyGrammarController::new(
+            LazyGrammarConfig::new(vocab.bytes.len(), eos, vec![]).with_reenter(false),
+            Box::new(matcher) as Box<dyn ConstraintMatcher>,
+        );
+        // NemoChonk always reasons: generation opens [THINK], closes with [/THINK],
+        // and then emits the schema-constrained JSON body.
+        let mask = ctrl.next_bitmask().unwrap().unwrap();
+        assert!(mask.is_allowed(146), "[THINK] opens reasoning");
+        assert!(!mask.is_allowed(eos), "EOS before reasoning is masked");
+        ctrl.accept_token(146).unwrap();
+        for &b in b"plan" {
+            let mask = ctrl.next_bitmask().unwrap().unwrap();
+            assert!(mask.is_allowed(147), "[/THINK] is allowed during reasoning");
+            assert!(mask.is_allowed(u32::from(b)), "reasoning byte {b}");
+            assert!(!mask.is_allowed(eos), "EOS inside reasoning is masked");
+            ctrl.accept_token(u32::from(b)).unwrap();
+        }
+        let mask = ctrl.next_bitmask().unwrap().unwrap();
+        assert!(mask.is_allowed(147), "[/THINK] closes reasoning");
+        ctrl.accept_token(147).unwrap();
+        let mask = ctrl.next_bitmask().unwrap().unwrap();
+        assert!(
+            !mask.is_allowed(eos),
+            "EOS stays masked before the JSON body"
+        );
+        step_str(&mut ctrl, r#"{"a":7,"b":"ok"}"#, eos).expect("schema-constrained content");
+        assert_eq!(ctrl.phase(), &GrammarPhase::Finished);
+    }
+
+    #[test]
     fn tool_call_constraint_matcher_covers_all_protocols_and_rollback() {
         let vocab = ascii_vocab();
         let tools = vec![
@@ -6433,5 +6629,273 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn feed_constrained_bytes<M: ConstraintMatcher>(
+        ctrl: &mut LazyGrammarController<M>,
+        bytes: &[u8],
+    ) {
+        for &b in bytes {
+            let mask = ctrl.next_bitmask().unwrap().expect("constrained bitmask");
+            assert!(
+                mask.is_allowed(u32::from(b)),
+                "byte {:?} rejected by bitmask",
+                char::from(b)
+            );
+            ctrl.accept_token(u32::from(b)).unwrap();
+        }
+    }
+
+    fn mistral_tool_ctrl(
+        tools: &[ToolSpec],
+        vocab: Arc<VocabPieces>,
+        preamble: ReasoningPreamble,
+    ) -> LazyGrammarController<ToolCallConstraintMatcher> {
+        let mut eos = HashSet::new();
+        eos.insert(128);
+        let matcher = ToolCallConstraintMatcher::new(
+            tools,
+            None,
+            CallGrammar::MistralArgs,
+            Arc::clone(&vocab),
+            128,
+            eos,
+            preamble,
+        )
+        .unwrap();
+        LazyGrammarController::new(
+            LazyGrammarConfig::new(vocab.bytes.len(), 128, vec![]).with_reenter(false),
+            matcher,
+        )
+    }
+
+    #[test]
+    fn mistral_tool_constraint_ends_reasoning_on_call_or_close_marker() {
+        let vocab = ascii_vocab();
+        let tools = vec![ToolSpec(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "add",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "a": { "type": "integer" },
+                        "label": { "type": "string" }
+                    },
+                    "required": ["a", "label"],
+                    "additionalProperties": false
+                }
+            }
+        }))];
+        let preamble = ReasoningPreamble {
+            start_in_reasoning: true,
+            allow_optional_open: false,
+            open_marker: b"[THINK]".to_vec(),
+            close_marker: b"[/THINK]".to_vec(),
+        };
+
+        // `[TOOL_CALLS]` itself ends reasoning and opens a Mistral call.
+        let mut ctrl = mistral_tool_ctrl(&tools, Arc::clone(&vocab), preamble.clone());
+        let mask = ctrl.next_bitmask().unwrap().unwrap();
+        assert!(!mask.is_allowed(128), "EOS inside reasoning must be masked");
+        assert!(
+            mask.is_allowed(147),
+            "close marker must be allowed in reasoning"
+        );
+        assert!(
+            mask.is_allowed(148),
+            "call marker must be allowed in reasoning"
+        );
+        ctrl.accept_token(148).unwrap(); // [TOOL_CALLS]
+        feed_constrained_bytes(&mut ctrl, b"add");
+        let mask = ctrl.next_bitmask().unwrap().unwrap();
+        assert!(mask.is_allowed(149)); // [ARGS]
+        assert!(
+            !mask.is_allowed(148),
+            "call marker cannot repeat before args"
+        );
+        ctrl.accept_token(149).unwrap(); // [ARGS]
+        feed_constrained_bytes(&mut ctrl, br#"{"a":1,"label":"hi"}"#);
+        assert_eq!(ctrl.phase(), &GrammarPhase::Constrained);
+        assert!(ctrl.matcher().is_complete(), "first call is complete");
+        let mask = ctrl.next_bitmask().unwrap().unwrap();
+        assert!(mask.is_allowed(128), "EOS allowed after a complete call");
+        assert!(
+            mask.is_allowed(u32::from(b' ')),
+            "trailing whitespace allowed"
+        );
+        assert!(mask.is_allowed(148), "parallel call marker allowed");
+        assert!(
+            !mask.is_allowed(u32::from(b'x')),
+            "stray text after call rejected"
+        );
+
+        // Parallel calls concatenate; whitespace between calls is accepted.
+        ctrl.accept_token(u32::from(b' ')).unwrap();
+        ctrl.accept_token(148).unwrap();
+        feed_constrained_bytes(&mut ctrl, b"add");
+        ctrl.accept_token(149).unwrap();
+        feed_constrained_bytes(&mut ctrl, br#"{"a":2,"label":"ok"}"#);
+        assert_eq!(ctrl.phase(), &GrammarPhase::Constrained);
+        let mask = ctrl.next_bitmask().unwrap().unwrap();
+        assert!(mask.is_allowed(128));
+        ctrl.accept_token(128).unwrap();
+        assert_eq!(ctrl.phase(), &GrammarPhase::Finished);
+
+        // `[/THINK]` closes reasoning, then the call marker starts the call.
+        let mut ctrl = mistral_tool_ctrl(&tools, Arc::clone(&vocab), preamble.clone());
+        ctrl.accept_token(147).unwrap(); // [/THINK]
+        let mask = ctrl.next_bitmask().unwrap().unwrap();
+        assert!(mask.is_allowed(148));
+        assert!(
+            !mask.is_allowed(147),
+            "close marker cannot repeat after closing"
+        );
+        ctrl.accept_token(148).unwrap();
+        feed_constrained_bytes(&mut ctrl, b"add");
+        ctrl.accept_token(149).unwrap();
+        feed_constrained_bytes(&mut ctrl, br#"{"a":3,"label":"ok"}"#);
+        assert_eq!(ctrl.phase(), &GrammarPhase::Constrained);
+        ctrl.accept_token(128).unwrap();
+        assert_eq!(ctrl.phase(), &GrammarPhase::Finished);
+
+        // Byte-by-byte markers must not let overlapping `[` prefixes cross over.
+        let mut ctrl = mistral_tool_ctrl(&tools, Arc::clone(&vocab), preamble.clone());
+        feed_constrained_bytes(&mut ctrl, b"[TOOL_C");
+        assert_eq!(ctrl.phase(), &GrammarPhase::Constrained);
+        feed_constrained_bytes(&mut ctrl, b"ALLS]");
+        feed_constrained_bytes(&mut ctrl, b"add");
+        ctrl.accept_token(149).unwrap();
+        feed_constrained_bytes(&mut ctrl, br#"{"a":4,"label":"ok"}"#);
+        assert!(ctrl.matcher().is_complete());
+
+        let mut ctrl = mistral_tool_ctrl(&tools, Arc::clone(&vocab), preamble);
+        feed_constrained_bytes(&mut ctrl, b"[/TH");
+        let mask = ctrl.next_bitmask().unwrap().unwrap();
+        assert!(
+            mask.is_allowed(148),
+            "partial close must not swallow call marker"
+        );
+        feed_constrained_bytes(&mut ctrl, b"INK]");
+        let mask = ctrl.next_bitmask().unwrap().unwrap();
+        assert!(mask.is_allowed(148));
+    }
+
+    #[test]
+    fn mistral_tool_constraint_starts_content_and_enters_reasoning_on_think() {
+        let vocab = ascii_vocab();
+        let tools = vec![ToolSpec(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "add",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "a": { "type": "integer" } },
+                    "required": ["a"],
+                    "additionalProperties": false
+                }
+            }
+        }))];
+        // NemoChonk's prompt ends at `[/INST]`: generation opens `[THINK]` itself and may also
+        // emit a call marker directly.
+        let preamble = ReasoningPreamble {
+            start_in_reasoning: false,
+            allow_optional_open: true,
+            open_marker: b"[THINK]".to_vec(),
+            close_marker: b"[/THINK]".to_vec(),
+        };
+        let mut ctrl = mistral_tool_ctrl(&tools, Arc::clone(&vocab), preamble.clone());
+        let mask = ctrl.next_bitmask().unwrap().unwrap();
+        assert!(mask.is_allowed(146), "[THINK] opens reasoning");
+        assert!(mask.is_allowed(148), "a direct call marker is accepted");
+        assert!(!mask.is_allowed(128), "EOS before any output is masked");
+        assert!(
+            !mask.is_allowed(u32::from(b'x')),
+            "content cannot precede reasoning"
+        );
+
+        ctrl.accept_token(146).unwrap(); // [THINK]
+        let mask = ctrl.next_bitmask().unwrap().unwrap();
+        assert!(
+            mask.is_allowed(u32::from(b'x')),
+            "reasoning bytes are accepted"
+        );
+        assert!(!mask.is_allowed(128), "EOS inside reasoning is masked");
+        assert!(mask.is_allowed(147));
+        assert!(mask.is_allowed(148));
+        feed_constrained_bytes(&mut ctrl, b"plan");
+        ctrl.accept_token(148).unwrap(); // [TOOL_CALLS] ends reasoning
+        feed_constrained_bytes(&mut ctrl, b"add");
+        ctrl.accept_token(149).unwrap(); // [ARGS]
+        feed_constrained_bytes(&mut ctrl, br#"{"a":5}"#);
+        assert_eq!(ctrl.phase(), &GrammarPhase::Constrained);
+        assert!(ctrl.matcher().is_complete());
+        ctrl.accept_token(128).unwrap();
+        assert_eq!(ctrl.phase(), &GrammarPhase::Finished);
+
+        // A partial follow-up call marker is not a completion point: EOS must
+        // stay masked until the marker is either completed or abandoned.
+        let mut ctrl = mistral_tool_ctrl(&tools, vocab, preamble.clone());
+        feed_constrained_bytes(&mut ctrl, b"[TOOL_CALLS]add[ARGS]{\"a\":6}");
+        assert!(ctrl.matcher().is_complete());
+        feed_constrained_bytes(&mut ctrl, b"[TOOL_C");
+        assert!(!ctrl.matcher().is_complete());
+        let mask = ctrl.next_bitmask().unwrap().unwrap();
+        assert!(
+            !mask.is_allowed(128),
+            "EOS masked midway through a call marker"
+        );
+        assert_eq!(ctrl.phase(), &GrammarPhase::Constrained);
+    }
+
+    #[test]
+    fn mistral_tool_constraint_rejects_unknown_names_and_malformed_json() {
+        let vocab = ascii_vocab();
+        let tools = vec![ToolSpec(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "add",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "a": { "type": "integer" } },
+                    "required": ["a"],
+                    "additionalProperties": false
+                }
+            }
+        }))];
+        let preamble = ReasoningPreamble {
+            start_in_reasoning: true,
+            allow_optional_open: false,
+            open_marker: b"[THINK]".to_vec(),
+            close_marker: b"[/THINK]".to_vec(),
+        };
+
+        // A byte that cannot prefix any tool name plus `[ARGS]` is masked.
+        let mut ctrl = mistral_tool_ctrl(&tools, Arc::clone(&vocab), preamble.clone());
+        ctrl.accept_token(148).unwrap();
+        let mask = ctrl.next_bitmask().unwrap().unwrap();
+        assert!(!mask.is_allowed(u32::from(b'z')));
+        assert!(mask.is_allowed(u32::from(b'a')));
+
+        // Missing required argument cannot close the object.
+        let mut ctrl = mistral_tool_ctrl(&tools, Arc::clone(&vocab), preamble.clone());
+        ctrl.accept_token(148).unwrap();
+        feed_constrained_bytes(&mut ctrl, b"add");
+        ctrl.accept_token(149).unwrap();
+        feed_constrained_bytes(&mut ctrl, br#"{"#);
+        let mask = ctrl.next_bitmask().unwrap().unwrap();
+        assert!(
+            !mask.is_allowed(u32::from(b'}')),
+            "open object cannot close yet"
+        );
+
+        // Malformed JSON is rejected by the bitmask.
+        let mut ctrl = mistral_tool_ctrl(&tools, Arc::clone(&vocab), preamble);
+        ctrl.accept_token(148).unwrap();
+        feed_constrained_bytes(&mut ctrl, b"add");
+        ctrl.accept_token(149).unwrap();
+        let mask = ctrl.next_bitmask().unwrap().unwrap();
+        assert!(!mask.is_allowed(u32::from(b'x')));
+        assert!(mask.is_allowed(u32::from(b'{')));
     }
 }

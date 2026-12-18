@@ -1,0 +1,679 @@
+use std::{
+    fs::File,
+    io::{Seek, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use crate::{
+    family::{
+        nemochonk::weights::{LIMITS, Weights},
+        session::TokenStepper,
+    },
+    weights::{GgufType, GgufWeights},
+};
+
+use super::*;
+
+const ALIGN: usize = 32;
+
+struct Tensor {
+    name: String,
+    dims: Vec<u64>,
+    ty: GgufType,
+    data: Vec<u8>,
+}
+
+fn align(value: usize) -> usize {
+    value.div_ceil(ALIGN) * ALIGN
+}
+
+fn push_string(out: &mut Vec<u8>, value: &str) {
+    out.extend_from_slice(&(value.len() as u64).to_le_bytes());
+    out.extend_from_slice(value.as_bytes());
+}
+
+fn kv_u32(metadata: &mut Vec<(String, Vec<u8>)>, key: &str, value: u32) {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&4u32.to_le_bytes());
+    bytes.extend_from_slice(&value.to_le_bytes());
+    metadata.push((key.into(), bytes));
+}
+
+fn kv_f32(metadata: &mut Vec<(String, Vec<u8>)>, key: &str, value: f32) {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&6u32.to_le_bytes());
+    bytes.extend_from_slice(&value.to_le_bytes());
+    metadata.push((key.into(), bytes));
+}
+
+fn kv_bool(metadata: &mut Vec<(String, Vec<u8>)>, key: &str, value: bool) {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&7u32.to_le_bytes());
+    bytes.push(u8::from(value));
+    metadata.push((key.into(), bytes));
+}
+
+fn kv_str(metadata: &mut Vec<(String, Vec<u8>)>, key: &str, value: &str) {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&8u32.to_le_bytes());
+    push_string(&mut bytes, value);
+    metadata.push((key.into(), bytes));
+}
+
+fn kv_i32s(metadata: &mut Vec<(String, Vec<u8>)>, key: &str, values: &[i32]) {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&9u32.to_le_bytes());
+    bytes.extend_from_slice(&5u32.to_le_bytes());
+    bytes.extend_from_slice(&(values.len() as u64).to_le_bytes());
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    metadata.push((key.into(), bytes));
+}
+
+fn values(seed: u64, len: usize, scale: f32, bias: f32) -> Vec<f32> {
+    (0..len)
+        .map(|index| {
+            let raw = ((index as u64 * 37 + seed * 101 + 11) % 19) as f32;
+            bias + scale * (raw - 9.0) / 9.0
+        })
+        .collect()
+}
+
+fn f32_tensor(name: &str, dims: &[u64], data: &[f32]) -> Tensor {
+    let mut bytes = Vec::with_capacity(data.len() * 4);
+    for value in data {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    let count: u64 = dims.iter().product();
+    assert_eq!(count as usize, data.len(), "{name}");
+    Tensor {
+        name: name.into(),
+        dims: dims.to_vec(),
+        ty: GgufType::F32,
+        data: bytes,
+    }
+}
+
+fn matrix(name: &str, rows: usize, cols: usize, seed: u64, scale: f32) -> Tensor {
+    f32_tensor(
+        name,
+        &[cols as u64, rows as u64],
+        &values(seed, rows * cols, scale, 0.0),
+    )
+}
+
+fn vector(name: &str, len: usize, seed: u64, scale: f32, bias: f32) -> Tensor {
+    f32_tensor(name, &[len as u64], &values(seed, len, scale, bias))
+}
+
+fn norm(name: &str, len: usize, seed: u64) -> Tensor {
+    vector(name, len, seed, 0.1, 1.0)
+}
+
+fn connection(tensors: &mut Vec<Tensor>, prefix: &str, seed: u64) {
+    tensors.push(f32_tensor(
+        &format!("{prefix}.hc_attn_mix.weight"),
+        &[3, 3],
+        &[0.9, 0.0, 0.0, 0.0, 0.85, 0.0, 0.0, 0.0, 0.95],
+    ));
+    tensors.push(f32_tensor(
+        &format!("{prefix}.hc_attn_read.weight"),
+        &[3],
+        &[0.4, 0.3, 0.3],
+    ));
+    tensors.push(f32_tensor(
+        &format!("{prefix}.hc_attn_write.weight"),
+        &[3],
+        &[0.8, 1.0, 0.9],
+    ));
+    if seed == 0 {
+        return;
+    }
+    tensors.push(f32_tensor(
+        &format!("{prefix}.hc_ffn_mix.weight"),
+        &[3, 3],
+        &[0.88, 0.0, 0.0, 0.0, 0.84, 0.0, 0.0, 0.0, 0.93],
+    ));
+    tensors.push(f32_tensor(
+        &format!("{prefix}.hc_ffn_read.weight"),
+        &[3],
+        &[0.35, 0.35, 0.3],
+    ));
+    tensors.push(f32_tensor(
+        &format!("{prefix}.hc_ffn_write.weight"),
+        &[3],
+        &[0.9, 0.85, 1.0],
+    ));
+}
+
+fn mxfp4_stack(
+    name: &str,
+    experts: usize,
+    rows: usize,
+    cols: usize,
+    code: impl Fn(usize, usize, usize) -> u8,
+) -> Tensor {
+    assert_eq!(cols % 32, 0);
+    let blocks = cols / 32;
+    let mut data = Vec::new();
+    for expert in 0..experts {
+        for row in 0..rows {
+            for block in 0..blocks {
+                data.push(128u8); // E8M0 exponent giving scale 1.0
+                let mut packed = [0u8; 16];
+                for (j, slot) in packed.iter_mut().enumerate() {
+                    let col = block * 32 + j;
+                    let low = code(expert, row, col);
+                    let high = code(expert, row, col + 16);
+                    *slot = low | (high << 4);
+                }
+                data.extend_from_slice(&packed);
+            }
+        }
+    }
+    Tensor {
+        name: name.into(),
+        dims: vec![cols as u64, rows as u64, experts as u64],
+        ty: GgufType::Mxfp4,
+        data,
+    }
+}
+
+fn model_metadata() -> Vec<(String, Vec<u8>)> {
+    let mut metadata = Vec::new();
+    kv_str(&mut metadata, "general.architecture", "nemochonk");
+    kv_u32(&mut metadata, "nemochonk.block_count", 2);
+    kv_u32(&mut metadata, "nemochonk.context_length", 8);
+    kv_u32(&mut metadata, "nemochonk.embedding_length", 8);
+    kv_u32(&mut metadata, "nemochonk.vocab_size", 8);
+    kv_u32(&mut metadata, "nemochonk.attention.head_count", 2);
+    kv_u32(&mut metadata, "nemochonk.attention.key_length", 4);
+    kv_u32(&mut metadata, "nemochonk.attention.value_length", 4);
+    kv_f32(
+        &mut metadata,
+        "nemochonk.attention.layer_norm_rms_epsilon",
+        1e-5,
+    );
+    kv_f32(
+        &mut metadata,
+        "nemochonk.attention.layer_norm_epsilon",
+        1e-6,
+    );
+    kv_u32(&mut metadata, "nemochonk.attention.indexer.head_count", 2);
+    kv_u32(&mut metadata, "nemochonk.attention.indexer.key_length", 4);
+    kv_u32(&mut metadata, "nemochonk.attention.indexer.top_k", 2);
+    kv_u32(&mut metadata, "nemochonk.expert_count", 4);
+    kv_u32(&mut metadata, "nemochonk.expert_used_count", 2);
+    kv_u32(&mut metadata, "nemochonk.expert_shared_count", 1);
+    kv_f32(&mut metadata, "nemochonk.expert_weights_scale", 2.0);
+    kv_bool(&mut metadata, "nemochonk.expert_weights_norm", true);
+    kv_u32(&mut metadata, "nemochonk.expert_gating_func", 2);
+    kv_str(&mut metadata, "nemochonk.router_bias_space", "score");
+    kv_u32(&mut metadata, "nemochonk.moe_latent_size", 32);
+    kv_u32(&mut metadata, "nemochonk.ssm.group_count", 2);
+    kv_u32(&mut metadata, "nemochonk.ssm.state_size", 4);
+    kv_u32(&mut metadata, "nemochonk.ssm.time_step_rank", 2);
+    kv_u32(&mut metadata, "nemochonk.ssm.inner_size", 4);
+    kv_u32(&mut metadata, "nemochonk.ssm.conv_kernel", 4);
+    kv_u32(&mut metadata, "nemochonk.hyper_connection.count", 3);
+    kv_f32(&mut metadata, "nemochonk.rope.freq_base", 10_000.0);
+    kv_i32s(&mut metadata, "nemochonk.feed_forward_length", &[0, 6]);
+    kv_i32s(
+        &mut metadata,
+        "nemochonk.expert_feed_forward_length",
+        &[32, 0],
+    );
+    kv_i32s(&mut metadata, "nemochonk.attention.head_count_kv", &[1, 0]);
+    metadata
+}
+
+fn model_tensors() -> Vec<Tensor> {
+    let mut tensors = vec![
+        matrix("token_embd.weight", 8, 8, 1, 0.2),
+        matrix("output.weight", 8, 8, 2, 0.2),
+        norm("output_norm.weight", 8, 3),
+        f32_tensor("hc_head_read.weight", &[3], &[0.5, 0.3, 0.2]),
+    ];
+
+    // Block 0: sparse MQA + full DSA indexer + latent MoE.
+    tensors.push(norm("blk.0.attn_norm.weight", 8, 4));
+    connection(&mut tensors, "blk.0", 8);
+    tensors.push(matrix("blk.0.attn_q.weight", 8, 8, 5, 0.08));
+    tensors.push(matrix("blk.0.attn_k.weight", 4, 8, 6, 0.08));
+    tensors.push(matrix("blk.0.attn_v.weight", 4, 8, 7, 0.08));
+    tensors.push(matrix("blk.0.attn_output.weight", 8, 8, 8, 0.08));
+    tensors.push(matrix("blk.0.indexer.attn_k.weight", 4, 8, 9, 0.08));
+    tensors.push(matrix("blk.0.indexer.attn_q_b.weight", 8, 8, 10, 0.08));
+    tensors.push(matrix("blk.0.indexer.proj.weight", 2, 8, 11, 0.08));
+    tensors.push(norm("blk.0.indexer.q_norm.weight", 8, 12));
+    tensors.push(vector("blk.0.indexer.q_norm.bias", 8, 13, 0.02, 0.0));
+    tensors.push(norm("blk.0.indexer.k_norm.weight", 4, 14));
+    tensors.push(vector("blk.0.indexer.k_norm.bias", 4, 15, 0.02, 0.0));
+    tensors.push(norm("blk.0.ffn_norm.weight", 8, 16));
+    tensors.push(norm("blk.0.ffn_pre_exp_norm.weight", 8, 17));
+    tensors.push(f32_tensor(
+        "blk.0.hc_moe_read.weight",
+        &[3],
+        &[0.35, 0.35, 0.3],
+    ));
+    tensors.push(matrix("blk.0.ffn_gate_inp.weight", 4, 8, 18, 0.08));
+    tensors.push(vector("blk.0.exp_probs_b.bias", 4, 19, 0.02, 0.0));
+    tensors.push(matrix("blk.0.ffn_latent_down.weight", 32, 8, 20, 0.05));
+    tensors.push(matrix("blk.0.ffn_latent_up.weight", 8, 32, 21, 0.05));
+    tensors.push(norm("blk.0.ffn_routed_norm.weight", 32, 22));
+    tensors.push(matrix("blk.0.ffn_up_shexp.weight", 32, 8, 23, 0.05));
+    tensors.push(matrix("blk.0.ffn_down_shexp.weight", 8, 32, 24, 0.05));
+    tensors.push(mxfp4_stack(
+        "blk.0.ffn_up_exps.weight",
+        4,
+        32,
+        32,
+        |expert, _row, col| match expert {
+            1 => 2,
+            2 => 9,
+            3 => u8::from(col % 2 == 0),
+            _ => u8::from(col % 3 == 0),
+        },
+    ));
+    tensors.push(mxfp4_stack(
+        "blk.0.ffn_down_exps.weight",
+        4,
+        32,
+        32,
+        |expert, row, col| {
+            if (expert + row + col) % 5 == 0 {
+                2
+            } else if expert == 0 && row == 0 {
+                0
+            } else {
+                1
+            }
+        },
+    ));
+
+    // Block 1: GDP + dense clamped-relu2 FFN.
+    tensors.push(norm("blk.1.attn_norm.weight", 8, 25));
+    connection(&mut tensors, "blk.1", 8);
+    tensors.push(matrix("blk.1.attn_q.weight", 8, 8, 26, 0.06));
+    tensors.push(matrix("blk.1.attn_k.weight", 24, 8, 27, 0.06));
+    tensors.push(matrix("blk.1.attn_v.weight", 12, 8, 28, 0.06));
+    tensors.push(matrix("blk.1.attn_output.weight", 8, 4, 29, 0.06));
+    tensors.push(matrix("blk.1.attn_gate.weight", 4, 8, 30, 0.06));
+    tensors.push(matrix("blk.1.ssm_alpha.weight", 2, 8, 31, 0.05));
+    tensors.push(matrix("blk.1.ssm_beta.weight", 6, 8, 32, 0.05));
+    tensors.push(f32_tensor("blk.1.ssm_a.weight", &[2], &[-0.6, -0.8]));
+    tensors.push(f32_tensor("blk.1.ssm_dt.bias", &[2], &[0.1, -0.1]));
+    tensors.push(norm("blk.1.ssm_norm.weight", 4, 33));
+    tensors.push(f32_tensor(
+        "blk.1.ssm_conv1d.weight",
+        &[4, 44],
+        &values(34, 4 * 44, 0.03, 0.0),
+    ));
+    tensors.push(norm("blk.1.ffn_norm.weight", 8, 35));
+    tensors.push(matrix("blk.1.ffn_up.weight", 6, 8, 36, 0.05));
+    tensors.push(matrix("blk.1.ffn_down.weight", 8, 6, 37, 0.05));
+    tensors
+}
+
+fn write_model(path: &Path, tensors: &[Tensor]) {
+    let metadata = model_metadata();
+    let mut head = b"GGUF".to_vec();
+    head.extend_from_slice(&3u32.to_le_bytes());
+    head.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    head.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
+    for (key, value) in &metadata {
+        push_string(&mut head, key);
+        head.extend_from_slice(value);
+    }
+    let mut offset = 0usize;
+    let mut offsets = Vec::with_capacity(tensors.len());
+    for tensor in tensors {
+        push_string(&mut head, &tensor.name);
+        head.extend_from_slice(&(tensor.dims.len() as u32).to_le_bytes());
+        for dim in &tensor.dims {
+            head.extend_from_slice(&dim.to_le_bytes());
+        }
+        head.extend_from_slice(&tensor.ty.id().to_le_bytes());
+        head.extend_from_slice(&(offset as u64).to_le_bytes());
+        offsets.push(offset);
+        offset = align(offset + tensor.data.len());
+    }
+    let data_start = align(head.len());
+    head.resize(data_start, 0);
+    let mut file = File::create(path).expect("create fixture");
+    file.write_all(&head).expect("write header");
+    for (tensor, offset) in tensors.iter().zip(offsets) {
+        file.seek(std::io::SeekFrom::Start((data_start + offset) as u64))
+            .expect("seek payload");
+        file.write_all(&tensor.data).expect("write payload");
+    }
+}
+
+fn fixture() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("tiny-nemochonk.gguf");
+    write_model(&path, &model_tensors());
+    (dir, path)
+}
+
+fn open_step(path: &Path) -> Step {
+    let gguf = Arc::new(
+        GgufWeights::open_any_type(path, LIMITS, None).expect("open strict fixture header"),
+    );
+    Step::open(Weights::open(gguf).expect("typed NemoChonk weights"))
+}
+
+#[test]
+fn header_only_validation_matches_typed_loader_geometry() {
+    let (_dir, path) = fixture();
+    let gguf = GgufWeights::open_any_type(&path, LIMITS, None).unwrap();
+    let validated = super::super::weights::validate_metadata(&gguf).unwrap();
+    let typed = Weights::open(Arc::new(gguf)).unwrap();
+    let geometry = typed.geometry();
+    assert_eq!(
+        (
+            validated.dim,
+            validated.vocab,
+            validated.experts,
+            validated.top_k,
+            validated.blocks.len()
+        ),
+        (
+            geometry.dim,
+            geometry.vocab,
+            geometry.experts,
+            geometry.top_k,
+            geometry.blocks.len()
+        )
+    );
+}
+
+#[test]
+fn typed_loader_accepts_exact_inventory_and_rejects_extras() {
+    let (_dir, path) = fixture();
+    let gguf = Arc::new(GgufWeights::open_any_type(&path, LIMITS, None).unwrap());
+    let weights = Weights::open(gguf).unwrap();
+    let geometry = weights.geometry();
+    assert_eq!(
+        (
+            geometry.dim,
+            geometry.vocab,
+            geometry.experts,
+            geometry.top_k
+        ),
+        (8, 8, 4, 2)
+    );
+    assert_eq!(
+        (geometry.hyper, geometry.qk_heads, geometry.v_heads),
+        (3, 2, 2)
+    );
+    assert_eq!(
+        (geometry.qk_head_dim, geometry.v_head_dim, geometry.inner()),
+        (4, 2, 4)
+    );
+    assert_eq!(geometry.kv_heads, 1);
+    assert_eq!(geometry.dsa_topk, 2);
+    assert_eq!(geometry.blocks.len(), 2);
+    assert_eq!(
+        geometry.blocks[0].mixer,
+        crate::family::nemochonk::MixerKind::SparseAttention
+    );
+    assert_eq!(
+        geometry.blocks[0].ffn,
+        crate::family::nemochonk::FfnKind::Moe
+    );
+    assert_eq!(
+        geometry.blocks[1].mixer,
+        crate::family::nemochonk::MixerKind::Gdp
+    );
+    assert_eq!(
+        geometry.blocks[1].ffn,
+        crate::family::nemochonk::FfnKind::Dense
+    );
+    assert_eq!(weights.moe_blocks(), &[0]);
+
+    let mut tensors = model_tensors();
+    tensors.push(vector("blk.0.unexpected.weight", 4, 99, 0.1, 0.0));
+    let dir = tempfile::tempdir().unwrap();
+    let extra = dir.path().join("extra.gguf");
+    write_model(&extra, &tensors);
+    let gguf = Arc::new(GgufWeights::open_any_type(&extra, LIMITS, None).unwrap());
+    let error = Weights::open(gguf)
+        .err()
+        .expect("extra tensor must be refused");
+    assert!(
+        error.describe().contains("not in the NemoChonk inventory"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn prefill_decode_and_snapshot_restore_are_exact() {
+    let (_dir, path) = fixture();
+    let mut step = open_step(&path);
+    let a = step.logits(1).unwrap();
+    assert_eq!(a.len(), 8);
+    assert!(a.iter().all(|value| value.is_finite()));
+    let b = step.logits(2).unwrap();
+    assert_eq!(step.fed(), 2);
+    let kept = step.keep().unwrap();
+    assert_eq!(kept.rows, 2);
+    assert_eq!(kept.parts.len(), 1);
+    assert!(step.kept_bytes().unwrap() > 0);
+
+    let c = step.logits(3).unwrap();
+    step.put_back(&kept).unwrap();
+    assert_eq!(step.fed(), 2);
+    assert_eq!(step.logits(3).unwrap(), c);
+
+    let generation = step.kept_generation();
+    step.reset().unwrap();
+    assert_eq!(step.fed(), 0);
+    assert_eq!(step.kept_generation(), generation);
+    assert_eq!(step.logits(1).unwrap(), a);
+    assert_eq!(step.logits(2).unwrap(), b);
+}
+
+#[test]
+fn serial_decode_prefill_save_and_restore_keep_step_state() {
+    use crate::family::{
+        executor::{ExecutorOps, SerialDecode},
+        session::{DecodeSession, SaveKind},
+    };
+
+    let (_dir, path) = fixture();
+    let prompt = [1u32, 0, 1, 2, 3, 4];
+    let mut expected = open_step(&path);
+    for &token in &prompt[..3] {
+        expected.feed(token).unwrap();
+    }
+    let next = expected.logits(prompt[3]).unwrap();
+
+    let mut exec =
+        SerialDecode::new(open_step(&path), vec![2], 8, 8).with_reuse(2, None, |_| Ok(()));
+    let mut session = DecodeSession::default();
+    exec.reset(&mut session).unwrap();
+    exec.prefill(&mut session, &prompt[..4]).unwrap();
+    assert_eq!(exec.step().fed(), 3);
+    assert!(
+        exec.save_prefix(&session, &prompt[..4], SaveKind::Tip)
+            .unwrap()
+    );
+
+    exec.reset(&mut session).unwrap();
+    assert_eq!(
+        exec.restore_prefix_under(&mut session, &prompt, prompt.len())
+            .unwrap(),
+        4
+    );
+    assert_eq!(exec.step().fed(), 3);
+    assert_eq!(exec.step_mut().logits(prompt[3]).unwrap(), next);
+}
+
+#[test]
+fn feed_evolves_the_same_state_as_logits() {
+    let (_dir, path) = fixture();
+    let mut logged = open_step(&path);
+    logged.logits(1).unwrap();
+    logged.logits(2).unwrap();
+    let direct = logged.logits(3).unwrap();
+
+    let mut fed = open_step(&path);
+    fed.feed(1).unwrap();
+    fed.feed(2).unwrap();
+    assert_eq!(fed.fed(), 2);
+    assert_eq!(fed.logits(3).unwrap(), direct);
+}
+
+#[test]
+fn sparse_and_recurrent_state_advance_and_snapshot_complete() {
+    let (_dir, path) = fixture();
+    let mut step = open_step(&path);
+    for token in 0..4u32 {
+        step.feed(token).unwrap();
+    }
+    assert_eq!(step.fed(), 4);
+    match &step.state.blocks[0] {
+        BlockState::Sparse(state) => {
+            assert_eq!(state.keys.len(), 4 * 4);
+            assert_eq!(state.values.len(), 4 * 4);
+            assert_eq!(state.indexer_keys.len(), 4 * 4);
+        }
+        other => panic!("expected sparse state, got {other:?}"),
+    }
+    match &step.state.blocks[1] {
+        BlockState::Gdp(state) => {
+            assert_eq!(state.conv.len(), 44 * 3);
+            assert_eq!(state.recurrent.len(), 4 * 4);
+            assert!(state.recurrent.iter().any(|value| *value != 0.0));
+        }
+        other => panic!("expected GDP state, got {other:?}"),
+    }
+    let kept = step.keep().unwrap();
+    let expected = step.logits(5).unwrap();
+    step.put_back(&kept).unwrap();
+    assert_eq!(step.logits(5).unwrap(), expected);
+}
+
+#[test]
+fn state_bytes_charge_fixed_recurrent_and_per_position_sparse_state() {
+    let (_dir, path) = fixture();
+    let mut step = open_step(&path);
+    let geometry = step.weights.geometry();
+    // Fixture: block 0 sparse (kv_heads 1, head_dim 4, dsa_head_dim 4), block 1 GDP.
+    let fixed = ((44 * 3) + (4 * 4)) as u64 * 4;
+    let sparse_row = (2 * 4 + 4) as u64 * 4;
+    assert_eq!(super::state_bytes_at(geometry, 0), fixed);
+    assert_eq!(super::state_bytes_at(geometry, 3), fixed + 3 * sparse_row);
+    assert_eq!(
+        super::state_bytes_at(geometry, geometry.context),
+        fixed + geometry.context as u64 * sparse_row
+    );
+    assert_eq!(step.state_bytes(), fixed);
+    step.feed(1).unwrap();
+    assert_eq!(step.state_bytes(), fixed + sparse_row);
+    assert_eq!(step.kept_bytes().unwrap(), fixed + sparse_row);
+}
+
+#[test]
+fn out_of_vocabulary_token_is_refused_without_advancing() {
+    let (_dir, path) = fixture();
+    let mut step = open_step(&path);
+    let error = step.logits(8).unwrap_err();
+    assert!(
+        error.describe().contains("outside the vocabulary"),
+        "{error:?}"
+    );
+    assert_eq!(step.fed(), 0);
+}
+
+#[test]
+fn clamped_relu2_propagates_nan_and_clamps_positive_values() {
+    let mut values = [f32::NAN, -1.0, 0.0, 1.0];
+    clamped_relu2(&mut values);
+    assert!(values[0].is_nan());
+    assert_eq!(values[1], 0.0);
+    assert_eq!(values[2], 0.0);
+    let clamped = ACTIVATION_CLAMP * (1.0f32 / ACTIVATION_CLAMP).tanh();
+    assert_eq!(values[3], clamped * clamped);
+}
+
+#[test]
+fn expert_routing_follows_bias_space_nan_and_tie_order() {
+    let logits = [0.0f32; 4];
+    let bias = [0.0, 0.1, 0.2, 0.3];
+    let selected = select_experts(&logits, &bias, 2, 2.0, false);
+    assert_eq!(
+        selected.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+        vec![3, 2]
+    );
+    assert!(
+        selected
+            .iter()
+            .all(|&(_, weight)| (weight - 1.0).abs() < 1e-6)
+    );
+
+    let selected = select_experts(&logits, &[0.0, 1.0, 0.0, 2.0], 2, 2.0, true);
+    assert_eq!(
+        selected.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+        vec![3, 1]
+    );
+    assert!(
+        selected
+            .iter()
+            .all(|&(_, weight)| (weight - 1.0).abs() < 1e-6)
+    );
+
+    // A NaN logit makes a NaN key, which the reference raises to +inf so it
+    // wins selection; the raw sigmoid score then stays NaN and poisons the
+    // plain normalization sum.
+    let logits = [f32::from_bits(0xffc0_0000), 1.0, 0.0, 0.0];
+    let selected = select_experts(&logits, &[0.0; 4], 1, 3.16, false);
+    assert_eq!(selected[0].0, 0);
+    assert!(selected[0].1.is_nan());
+
+    // A NaN bias raises the key to +inf too, but the weight comes from the
+    // finite raw logit and normalizes to routed_scale.
+    let logits = [1.0, 0.0, 0.0, 0.0];
+    let bias = [0.0, f32::NAN, 0.0, 0.0];
+    let selected = select_experts(&logits, &bias, 1, 3.16, false);
+    assert_eq!(selected[0].0, 1);
+    assert!((selected[0].1 - 3.16).abs() < 1e-5);
+
+    let logits = [0.0, 0.0, 0.0];
+    let selected = select_experts(&logits, &[0.0; 3], 3, 1.0, false);
+    assert_eq!(
+        selected.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+
+    // The radix key orders +0 above -0, while equal keys tie to lower ids.
+    let logits = [-0.0f32, -0.0];
+    let selected = select_experts(&logits, &[-0.0, 0.0], 1, 1.0, true);
+    assert_eq!(selected[0].0, 1);
+
+    // Plain normalization has no zero-sum guard: an underflowed zero sum
+    // propagates NaN, as in the reference.
+    let logits = [f32::NEG_INFINITY; 3];
+    let selected = select_experts(&logits, &[0.0, 1.0, 2.0], 2, 1.0, false);
+    assert_eq!(
+        selected.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+        vec![2, 1]
+    );
+    assert!(selected.iter().all(|&(_, weight)| weight.is_nan()));
+
+    // Both bias spaces normalize tiny sigmoid scores by their plain sum (no
+    // +1e-20 epsilon).
+    let logits = [-46.0f32; 2];
+    for bias_on_logits in [false, true] {
+        let selected = select_experts(&logits, &[0.0; 2], 2, 1.0, bias_on_logits);
+        assert!(
+            selected
+                .iter()
+                .all(|&(_, weight)| (weight - 0.5).abs() < 1e-4),
+            "{bias_on_logits}: {selected:?}"
+        );
+    }
+}

@@ -328,13 +328,18 @@ impl GgufExpertIndex {
             });
         }
         let dims = tensor.dims();
-        if dims.len() != 3 {
-            return Err(LocatorError::BadTensor {
-                name: name.to_owned(),
-                why: format!("expected 3 dimensions, found {}", dims.len()),
-            });
-        }
-        let got = [dims[0], dims[1], dims[2]];
+        // Some converters emit the fixed four-dimensional GGML record with a
+        // trailing unit extent; accept that exact padding and nothing wider.
+        let got = match dims {
+            [a, b, c] => [*a, *b, *c],
+            [a, b, c, 1] => [*a, *b, *c],
+            _ => {
+                return Err(LocatorError::BadTensor {
+                    name: name.to_owned(),
+                    why: format!("expected 3 dimensions, found {}", dims.len()),
+                });
+            }
+        };
         if got != want {
             return Err(LocatorError::ShapeMismatch(format!(
                 "tensor {name} has dims {got:?}, expected {want:?} \
