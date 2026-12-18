@@ -2043,6 +2043,38 @@ mod device {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// MiniCPM5's geometry (head_dim=128, GQA=16) is outside the head_dim==256 batched-window
+    /// class (`step_can_batch_window_caps`, `step/cow_kv.rs`), so `CardDevice::batched()` is false
+    /// and every decode takes the solo path. The pooled-window numerical divergence therefore
+    /// cannot apply to this family. Pins the capability boundary; extending the batched window to
+    /// head_dim=128 (Phase C) must update this ratchet and add a pooled parity arm.
+    #[test]
+    fn minicpm5_geometry_stays_outside_the_batched_window_class() {
+        use crate::family::step::card_device::CardDevice;
+        use crate::family::step::pooled_host::PooledDeviceStep;
+        use std::sync::Arc;
+
+        let Some(ctx) = context() else {
+            return;
+        };
+        let spec = device_spec();
+        let (vocab, hidden) = (spec.vocab as usize, spec.hidden as usize);
+        let path = temp_path("minicpm5-batched-window-class");
+        std::fs::write(&path, mild_file(spec)).unwrap();
+        let gguf = Arc::new(GgufWeights::open(&path, LIMITS, None).expect("the file opens"));
+        let weights = load_device_weights(&ctx, &gguf, spec);
+        let weights: &'static CudaWeights = Box::leak(Box::new(weights));
+        let step = open_minicpm5_model(Rc::clone(&ctx), weights, spec, 64, false, 64)
+            .expect("the step admits the member");
+        let card =
+            CardDevice::new_for_shape(step, &gguf, vocab, hidden, 0).expect("the card device");
+        assert!(
+            !card.batched(),
+            "MiniCPM5 head_dim=128/GQA=16 must stay outside the batched-window class"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// Full-130,560-vocab F16 vs Int8G32 logit parity on the real `MiniCPM5-15B-A2.5B-Q4_K_M`
     /// checkpoint across both short (`512` tok) and multi-chunk (`2048` tok) prompts + `16`
     /// teacher-forced decode steps per span (`34` scored positions total). Requires `MINICPM5_Q4_KM`.
