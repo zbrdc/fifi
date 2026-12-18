@@ -457,12 +457,14 @@ fn spec_totals(output: &str) -> Option<SpecTotals> {
     })
 }
 
-/// The JSON after the sentinel in one leg's output, without the leg's name.
+/// The JSON after the sentinel in one leg's output, without the leg's name. Under `--nocapture`
+/// the harness prints the test's name before the test's first output line, so the sentinel is
+/// looked for anywhere in a line (measured on the admitted CUDA device, 2026-12-18).
 fn leg_result(output: &str) -> Value {
-    let line = output
-        .lines()
-        .find(|line| line.starts_with(TWIN_SENTINEL))
+    let at = output
+        .find(TWIN_SENTINEL)
         .unwrap_or_else(|| panic!("no sentinel in the leg's output: {output}"));
+    let line = output[at..].lines().next().unwrap_or_default();
     let mut value: Value = serde_json::from_str(line.trim_start_matches(TWIN_SENTINEL).trim())
         .expect("the sentinel's JSON");
     value
@@ -655,9 +657,10 @@ fn spec_totals_reads_the_drafter_summary_line() {
 
 #[test]
 fn a_leg_result_is_the_sentinel_json_without_the_leg_name() {
-    let output = "noise\nsensenova dflash2 twin leg: {\"leg\":\"on\",\"chat\":{\"completion_tokens\":9}}\ntest ... ok\n";
+    let output = "running 1 test\ntest server::gguf_smoke_tests::sensenova_dflash2_http_seeded_twin_matches_plain ... sensenova dflash2 twin leg: {\"leg\":\"off\",\"chat\":{\"completion_tokens\":9}}\nok\ntest result: ok. 1 passed\n";
     assert_eq!(
         leg_result(output),
         json!({"chat": {"completion_tokens": 9}})
     );
+    assert!(std::panic::catch_unwind(|| leg_result("no sentinel here\n")).is_err());
 }
