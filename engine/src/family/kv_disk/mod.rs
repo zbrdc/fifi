@@ -1030,15 +1030,6 @@ pub(crate) const ASYNC_DISK_ADAPTIVE_RINGS_VAR: &str = "FIFI_ASYNC_DISK_ADAPTIVE
 /// Optional explicit upper bound (`1..=READ_WORKERS`) on `ODirectRing`s checked out per async read.
 pub(crate) const ASYNC_DISK_MAX_RINGS_PER_READ_VAR: &str = "FIFI_ASYNC_DISK_MAX_RINGS_PER_READ";
 
-pub(crate) fn adaptive_rings_env_override() -> Option<bool> {
-    let raw = std::env::var(ASYNC_DISK_ADAPTIVE_RINGS_VAR).ok()?;
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "0" | "false" | "off" | "no" => Some(false),
-        "1" | "true" | "on" | "yes" => Some(true),
-        _ => None,
-    }
-}
-
 pub(crate) fn adaptive_rings_enabled() -> bool {
     // Unset keeps the qualified default on; a malformed or non-UTF-8 value fails closed
     // to single-ring checkout and warns once instead of silently enabling adaptive rings.

@@ -63,16 +63,6 @@ pub(crate) struct AdaptivePumpInputs {
     pub(crate) adaptive_enabled: bool,
 }
 
-/// Tri-state parser for `FIFI_KV_DISK_ADAPTIVE_PUMP` (`None` when unset or unrecognized).
-pub(crate) fn adaptive_pump_env_override() -> Option<bool> {
-    let raw = std::env::var(KV_DISK_ADAPTIVE_PUMP_VAR).ok()?;
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "0" | "false" | "off" | "no" => Some(false),
-        "1" | "true" | "on" | "yes" => Some(true),
-        _ => None,
-    }
-}
-
 /// Whether adaptive phase-aware spill draining is enabled. An unset variable keeps the
 /// qualified default on; an unrecognized or non-UTF-8 value fails closed to disabled and
 /// warns once, so a typo can never silently enable the adaptive pump.
