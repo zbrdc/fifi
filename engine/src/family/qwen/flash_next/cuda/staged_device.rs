@@ -31,6 +31,8 @@ use crate::{
         decode_step::draw::{DrawBuffers, route},
         expert_bank::BankStats,
         sampler::Sampler,
+        scoring::CompactRow,
+        step::stepper::compact_row_from_device_range,
         tensor_bytes::f32_le_bytes,
     },
     kernels::cuda::resident::{shortlist::WIDE_K, step_params::StepParams},
@@ -331,6 +333,27 @@ impl TokenDevice for GgufCardDevice<'_> {
     fn read_logits(&mut self) -> Result<Vec<f32>, EngError> {
         let step = self.step.step();
         step.read_f32(step.slot(Slot::Logits)?, self.logits_width)
+    }
+
+    fn compact_vocab(&self) -> Option<usize> {
+        Some(self.logits_width)
+    }
+
+    fn compact_row(
+        &mut self,
+        selected: u32,
+        sampler_vocab: usize,
+    ) -> Result<Option<CompactRow>, EngError> {
+        let step = self.step.step();
+        let score = compact_row_from_device_range(
+            &step.ctx,
+            &step.stream,
+            step.slot(Slot::Logits)?,
+            self.logits_width,
+            sampler_vocab,
+            selected,
+        )?;
+        Ok(Some(score))
     }
 
     /// Drains the token's work and refuses a nonzero status word or arithmetic flag (the step

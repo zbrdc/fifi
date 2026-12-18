@@ -946,4 +946,42 @@ mod feed_tests {
             count
         );
     }
+
+    #[test]
+    #[ignore = "needs a GPU (about 2 GiB)"]
+    fn the_pooled_gguf_executor_scores_compact_rows_identically_to_logits() {
+        use crate::family::scoring::ScoreRequest;
+        let small = write_small(7);
+        let index_format = QsaIndexFormat::from_env().expect("index format");
+        let open = || {
+            GgufModel::open(&small.first)
+                .expect("small model opens")
+                .expect("a GGUF model")
+        };
+        let prompt = vec![0u32, 1, 2, 3];
+        let continuation = vec![4u32, 5, 6];
+        let req = ScoreRequest {
+            prompt: prompt.clone(),
+            continuation: continuation.clone(),
+            top_n: 5,
+            include_prompt_logprobs: false,
+        };
+        let (mut exec, mut sess) = build_unhinted_at(open(), index_format, POSITIONS, 1);
+        let compact = exec
+            .score(&mut sess, &req, &std::sync::atomic::AtomicBool::new(false))
+            .expect("compact score");
+        let full_prompt_req = ScoreRequest {
+            include_prompt_logprobs: true,
+            ..req
+        };
+        let mut full_sess = exec.new_session().expect("second session");
+        let reference = exec
+            .score(
+                &mut full_sess,
+                &full_prompt_req,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .expect("full logits score");
+        assert_eq!(compact.continuation, reference.continuation);
+    }
 }

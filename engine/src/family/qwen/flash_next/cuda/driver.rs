@@ -939,6 +939,17 @@ where
         TokenStepper::logits(&mut self.driver, token)
     }
 
+    fn compact_row(
+        &mut self,
+        token: u32,
+        selected: u32,
+        pos: usize,
+        sampler_vocab: usize,
+    ) -> Result<Option<CompactRow>> {
+        self.at_position(pos);
+        TokenStepper::compact_row(&mut self.driver, token, selected, sampler_vocab)
+    }
+
     fn takes_tokens(&self) -> bool {
         false
     }
