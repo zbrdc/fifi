@@ -1029,6 +1029,17 @@ fn prefix_reuse_origin_of(
     }
 }
 
+/// Origin for a family whose prefix reuse is gated behind a FIFI_* switch
+/// (flint's fail-closed rollback, inkling2_mini Metal's opt-in / hardware
+/// envelope): an explicit request the served decision turns off is
+/// IgnoredOnThisBackend, not ConfigFile. `resolved` is the served decision.
+fn gated_reuse_origin(
+    config: &EngineConfig,
+    resolved: bool,
+) -> crate::capability::effective::Origin {
+    prefix_reuse_origin_of(config, config.prefix_reuse == Some(true) && !resolved)
+}
+
 fn context_origin_of(config: &EngineConfig) -> crate::capability::effective::Origin {
     if config.context_limit.is_some() {
         crate::capability::effective::Origin::ConfigFile
@@ -1068,7 +1079,7 @@ fn start_flint(
                 context_limit,
                 context_origin_of(config),
                 prefix_reuse,
-                prefix_reuse_origin_of(config, false),
+                gated_reuse_origin(config, prefix_reuse),
                 kv_disk,
                 None,
             );
@@ -1122,7 +1133,7 @@ fn start_flint(
                 context_limit,
                 context_origin_of(config),
                 prefix_reuse,
-                prefix_reuse_origin_of(config, false),
+                gated_reuse_origin(config, prefix_reuse),
                 kv_disk,
                 None,
             );
@@ -1226,7 +1237,7 @@ fn start_inkling(
         context_limit,
         context_origin_of(config),
         prefix_reuse,
-        prefix_reuse_origin_of(config, false),
+        gated_reuse_origin(config, prefix_reuse),
         kv_disk && backend != "mlx",
         None,
     );
@@ -2549,6 +2560,35 @@ mod tests {
         // Non-GGUF (Flint MLX safetensors directory) remains default-off.
         let non_gguf = engine_of(crate::family::flint::FAMILY, None);
         assert!(!super::default_prefix_reuse_with(&non_gguf, None));
+    }
+
+    #[test]
+    fn gated_reuse_origin_reports_a_request_the_served_decision_turns_off() {
+        use crate::capability::effective::Origin;
+        let mut requested = engine_of(crate::family::flint::FAMILY, None);
+        requested.prefix_reuse = Some(true);
+        // A request the family gate forces off (rollback / opt-in / envelope) is
+        // IgnoredOnThisBackend, not ConfigFile.
+        assert_eq!(
+            super::gated_reuse_origin(&requested, false),
+            Origin::IgnoredOnThisBackend
+        );
+        // A request the gate honors stays ConfigFile.
+        assert_eq!(
+            super::gated_reuse_origin(&requested, true),
+            Origin::ConfigFile
+        );
+        // An explicit opt-out is the request itself, not an ignored one.
+        let mut opted_out = engine_of(crate::family::flint::FAMILY, None);
+        opted_out.prefix_reuse = Some(false);
+        assert_eq!(
+            super::gated_reuse_origin(&opted_out, false),
+            Origin::ConfigFile
+        );
+        // An unset key is Default whether the gate resolves on or off.
+        let unset = engine_of(crate::family::flint::FAMILY, None);
+        assert_eq!(super::gated_reuse_origin(&unset, false), Origin::Default);
+        assert_eq!(super::gated_reuse_origin(&unset, true), Origin::Default);
     }
 
     #[test]
