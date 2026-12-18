@@ -840,10 +840,15 @@ mod feed_tests {
     #[test]
     #[ignore = "needs a GPU (about 3 GiB) and two CUDA adapter leases"]
     fn batched_decode_window_chunks_ten_sessions_and_matches_solo() {
+        use super::super::resume;
         use crate::family::executor::ExecutorOps;
 
         let small = write_small(7);
         let index_format = QsaIndexFormat::from_env().expect("the index format");
+        assert!(
+            resume::on(),
+            "fresh-state parity execution requires default-on prefix resume"
+        );
         let tok = Tokenizer::from_bytes(TOKENIZER_JSON.as_bytes()).expect("tokenizer");
         let open = || {
             GgufModel::open(&small.first)
@@ -866,9 +871,24 @@ mod feed_tests {
             GenerationState::with_sampler(IncrementalDecoder::new(&tok), Sampler::greedy())
                 .with_max_tokens(max_tokens)
         };
+        // QSA writes pooled index keys only for completed ratio blocks, while the canonical
+        // snapshot also includes the open block. Default-on reset preserves position planes, so
+        // reusing one serial arena can compare a previous row's bytes in that open block. Start
+        // both references with the existing full-zero reset, then restore default-on resume for
+        // all execution. This changes no production path and masks no snapshot bytes.
+        let reset_fresh = |exec: &mut GgufExecutor, st: &mut GgufSession| {
+            resume::set_off_for_tests(true);
+            let result = exec.reset(st);
+            resume::set_off_for_tests(false);
+            result.expect("full-zero fresh reset");
+            assert!(
+                resume::on(),
+                "default-on prefix resume must be restored after fresh reset"
+            );
+        };
         let run_solo =
             |exec: &mut GgufExecutor, st: &mut GgufSession, prompt: &[u32]| -> Vec<u32> {
-                exec.reset(st).expect("reset");
+                reset_fresh(exec, st);
                 exec.prefill(st, prompt).expect("prefill");
                 let mut g = mk_gen();
                 let mut out = Vec::new();
@@ -913,7 +933,7 @@ mod feed_tests {
             sessions.push(pooled_exec.new_session().expect("another pooled session"));
         }
         for (session, prompt) in sessions.iter_mut().zip(&prompts) {
-            pooled_exec.reset(session).expect("reset");
+            reset_fresh(&mut pooled_exec, session);
             pooled_exec.prefill(session, prompt).expect("prefill");
         }
         let mut gens: Vec<GenerationState> = (0..count).map(|_| mk_gen()).collect();

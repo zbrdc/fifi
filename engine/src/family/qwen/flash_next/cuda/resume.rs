@@ -36,6 +36,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 static TEST_ON: AtomicBool = AtomicBool::new(false);
 
+/// Forces the existing full-zero reset for an independent fresh-state parity reference.
+/// This test-only override takes precedence over `arm_for_tests` and must be cleared immediately
+/// after the reset; it does not change the environment-derived production default.
+#[cfg(test)]
+static TEST_OFF: AtomicBool = AtomicBool::new(false);
+
 #[cfg(test)]
 fn test_on() -> bool {
     TEST_ON.load(Ordering::Relaxed)
@@ -46,7 +52,20 @@ fn test_on() -> bool {
     false
 }
 
+#[cfg(test)]
+fn test_off() -> bool {
+    TEST_OFF.load(Ordering::Relaxed)
+}
+
+#[cfg(not(test))]
+fn test_off() -> bool {
+    false
+}
+
 pub(in super::super) fn on() -> bool {
+    if test_off() {
+        return false;
+    }
     if test_on() {
         return true;
     }
@@ -88,6 +107,12 @@ pub(in super::super) fn set_for_tests(on: bool) {
 #[cfg(test)]
 pub(in super::super) fn arm_for_tests() {
     set_for_tests(true);
+}
+
+/// Selects the full-zero reset only while an independent parity reference is initialized.
+#[cfg(test)]
+pub(in super::super) fn set_off_for_tests(off: bool) {
+    TEST_OFF.store(off, Ordering::Relaxed);
 }
 
 /// The host bytes the resume store may hold across its entries: the budget a save charges
