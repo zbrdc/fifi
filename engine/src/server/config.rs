@@ -485,6 +485,8 @@ impl EngineConfig {
             Some((self.kv_cache.as_ref(), "flint"))
         } else if self.family == MUSE_GLIMMER_FAMILY {
             Some((self.kv_cache.as_ref(), "muse_glimmer"))
+        } else if self.family == FLASH_FAMILY {
+            Some((self.kv_cache.as_ref(), "flash_next"))
         } else {
             None
         }
@@ -661,6 +663,7 @@ impl Config {
                 || engine.family == MELLUM_FAMILY
                 || engine.family == FLINT_FAMILY
                 || engine.family == MUSE_GLIMMER_FAMILY
+                || engine.family == FLASH_FAMILY
             {
                 if let Err(err) = cache.checked() {
                     errors.push(format!("engines[{index}].{err}"));
@@ -2100,6 +2103,13 @@ mod tests {
         );
         let flint_cfg = load(&flint).expect("flint accepts context_limit and kv_cache");
         assert_eq!(flint_cfg.engines[0].context_limit, Some(32_768));
+        // Flash-Next accepts on-disk `kv_cache` for GGUF CUDA persistence and maps to `flash_next`.
+        let flash_cfg =
+            load(&at_engine("qwen3_8_flash_next", "")).expect("flash_next accepts kv_cache");
+        assert_eq!(
+            flash_cfg.engines[0].kv_cache_options(),
+            Some((Some(&want), "flash_next"))
+        );
     }
 
     #[test]

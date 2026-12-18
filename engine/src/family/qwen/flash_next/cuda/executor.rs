@@ -251,7 +251,19 @@ impl<S: ResumesState> FlashCudaExecutor<S> {
         identity: PrefixIdentity,
         kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
     ) -> Result<(Self, DecodeSession)> {
-        let armed = resume::on();
+        Self::open_with_server_disk(driver, rules, identity, true, kv_cache)
+    }
+
+    /// Server-aware variant honoring configured `prefix_reuse` alongside
+    /// `INFERENCE_FLASH_NEXT_PREFIX_RESUME`.
+    pub(in super::super) fn open_with_server_disk(
+        driver: S,
+        rules: CudaRules,
+        identity: PrefixIdentity,
+        prefix_reuse: bool,
+        kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
+    ) -> Result<(Self, DecodeSession)> {
+        let armed = prefix_reuse && resume::on();
         let disk_tier = match driver.snapshot_shape().filter(|_| armed) {
             Some(shape_res) => {
                 let shape = shape_res?;

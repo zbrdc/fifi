@@ -42,6 +42,7 @@ fn start_small(
         Some(&options),
         &env,
         false,
+        None,
         ready,
     )
     .expect("the engine starts")

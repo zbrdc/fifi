@@ -28,6 +28,7 @@ use crate::{
     EngError,
     family::{
         executor::ExecutorOps,
+        kv_disk::{HostStoreDisk, KvCacheSettings},
         mem::{ResourceLedger, moe_context::LoadPlan},
         pooled_sessions::{PartHost, PooledSession, PooledSessions},
         project::cuda::CudaProjector,
@@ -38,13 +39,19 @@ use crate::{
             step::ModelShape,
         },
         session::{PrefixIdentity, StoreLimits},
-        step::pooled_host::{
-            PooledDeviceStep, PooledStepHost, finish_pooled_step_host_with_ledger,
+        step::{
+            layout::PositionEncoding,
+            pooled_host::{
+                POOLED_PREFIX_LIMITS, PooledDeviceStep, PooledStepHost,
+                finish_pooled_step_host_with_ledger,
+            },
+            snapshot::SnapshotShape,
+            state_disk::open_host_store_disk,
         },
     },
     kernels::cuda::{CudaContext, DeviceStream},
     sched::worker::{Engine, ReadyNote, spawn_engine_noted},
-    tokenizer::TokenizerBundle,
+    tokenizer::{TokenizerBundle, TokenizerIdentity},
 };
 
 /// The shared-device adapter over the Flash-Next token driver.
@@ -70,8 +77,47 @@ pub(in super::super) struct PlannedStart {
     pub(in super::super) positions: usize,
     pub(in super::super) rules: CudaRules,
     pub(in super::super) identity: PrefixIdentity,
+    pub(in super::super) weights_hex: String,
+    pub(in super::super) text_identity: TokenizerIdentity,
     pub(in super::super) load: LoadPlan,
     pub(in super::super) max_seqs: usize,
+    pub(in super::super) prefix_reuse: bool,
+    pub(in super::super) kv_cache: Option<KvCacheSettings>,
+}
+
+fn staged_disk_config(
+    prefix_reuse: bool,
+    resume_on: bool,
+    kv_cache: Option<&KvCacheSettings>,
+    weights_hex: String,
+    text_identity: &TokenizerIdentity,
+    shape: &SnapshotShape,
+) -> Result<(StoreLimits, Option<HostStoreDisk>, bool), EngError> {
+    let armed = prefix_reuse && resume_on;
+    if !armed {
+        return Ok((StoreLimits::NONE, None, false));
+    }
+    let pos_enc = shape
+        .position_encoding
+        .clone()
+        .unwrap_or(PositionEncoding::None);
+    let slots = POOLED_PREFIX_LIMITS.roots + POOLED_PREFIX_LIMITS.entries;
+    let disk = open_host_store_disk(
+        "flash-next",
+        "flash_next",
+        "step.flash_next",
+        "cuda.single-card",
+        kv_cache,
+        true,
+        weights_hex,
+        text_identity,
+        shape,
+        &pos_enc,
+        "flash-next-cuda-qsa".to_string(),
+        slots,
+        false,
+    )?;
+    Ok((POOLED_PREFIX_LIMITS, disk, true))
 }
 
 /// The sizes the driver checks and splits the layers by, for the GGUF step (the pack's rule:
@@ -126,8 +172,12 @@ fn make(
         positions,
         rules,
         identity: _identity,
+        weights_hex,
+        text_identity,
         load,
         max_seqs,
+        prefix_reuse,
+        kv_cache,
     } = planned;
     let planned_slots = load.context.plan.slots_per_layer();
     let index_format = load.context.index_format;
@@ -191,6 +241,15 @@ fn make(
     let ledger = ResourceLedger::adopt_cuda_load(ctx, &adopted, dev, host)?;
     let device = FlashDeviceStep::new(driver)?;
     let shape = device.snapshot_shape();
+    let (prefix_limits, disk, armed) = staged_disk_config(
+        prefix_reuse,
+        super::resume::on(),
+        kv_cache.as_ref(),
+        weights_hex,
+        &text_identity,
+        &shape,
+    )?;
+    let has_disk = disk.is_some();
     let (executor, session) = finish_pooled_step_host_with_ledger(
         device,
         rules.eos.to_vec(),
@@ -199,15 +258,17 @@ fn make(
         max_seqs,
         true,
         shape,
-        StoreLimits::NONE,
-        None,
+        prefix_limits,
+        disk,
         None,
         ledger,
     )?;
     eprintln!(
         "flash-next gguf cuda: ready in {:.1} s, {positions} positions, {max_seqs} named \
-         session(s), prefix resume off (store limits {:?})",
+         session(s), prefix reuse {} (disk {}, store limits {:?})",
         began.elapsed().as_secs_f64(),
+        if armed { "on" } else { "off" },
+        if has_disk { "on" } else { "off" },
         executor.prefix_limits()
     );
     Ok((executor, session))
@@ -278,8 +339,17 @@ mod tests {
                     sampler_vocab: 8,
                 },
                 identity: PrefixIdentity::default(),
+                weights_hex: String::new(),
+                text_identity: TokenizerIdentity {
+                    tokenizer_json: [0; 32],
+                    tokenizer_config_json: [0; 32],
+                    chat_template_jinja: [0; 32],
+                    generation_config_json: [0; 32],
+                },
                 load,
                 max_seqs: 1,
+                prefix_reuse: false,
+                kv_cache: None,
             },
             guard,
         )
@@ -361,6 +431,79 @@ mod feed_tests {
 
     fn identity() -> PrefixIdentity {
         PrefixIdentity::pinned("gguf-start-weights", "gguf-start-tok", "gguf-start-tmpl")
+    }
+
+    fn zero_text_identity() -> TokenizerIdentity {
+        TokenizerIdentity {
+            tokenizer_json: [0; 32],
+            tokenizer_config_json: [0; 32],
+            chat_template_jinja: [0; 32],
+            generation_config_json: [0; 32],
+        }
+    }
+
+    #[test]
+    fn staged_disk_config_respects_prefix_reuse_and_opens_host_store_with_kv_cache() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let shape = SnapshotShape {
+            rows: 128,
+            kv_stride: 64,
+            kv_layers: 1,
+            recurrent_layers: 0,
+            recurrent_bytes: 0,
+            recurrent_kinds: Vec::new(),
+            kv_formats: Vec::new(),
+            indexer_rows_stride: 0,
+            extra_fixed_bytes: 0,
+            position_encoding: None,
+        };
+        let kv = KvCacheSettings {
+            enabled: Some(true),
+            dir: Some(dir.path().to_path_buf()),
+            quota_bytes: Some(256 << 20),
+        };
+        let text_id = zero_text_identity();
+        let (limits_off, disk_off, armed_off) = staged_disk_config(
+            false,
+            true,
+            Some(&kv),
+            "weights-a".to_string(),
+            &text_id,
+            &shape,
+        )
+        .expect("disabled prefix_reuse");
+        assert_eq!(limits_off, StoreLimits::NONE);
+        assert!(disk_off.is_none());
+        assert!(!armed_off);
+
+        let (limits_switch_off, disk_switch_off, armed_switch_off) = staged_disk_config(
+            true,
+            false,
+            Some(&kv),
+            "weights-a".to_string(),
+            &text_id,
+            &shape,
+        )
+        .expect("disabled resume switch");
+        assert_eq!(limits_switch_off, StoreLimits::NONE);
+        assert!(disk_switch_off.is_none());
+        assert!(!armed_switch_off);
+
+        let (limits_on, disk_on, armed_on) = staged_disk_config(
+            true,
+            true,
+            Some(&kv),
+            "weights-a".to_string(),
+            &text_id,
+            &shape,
+        )
+        .expect("armed with kv_cache");
+        assert_eq!(limits_on, POOLED_PREFIX_LIMITS);
+        assert!(
+            disk_on.is_some(),
+            "expected HostStoreDisk under kv_cache.dir"
+        );
+        assert!(armed_on);
     }
 
     /// The settled memory plan the start hands [`make`], as the ledger test above builds one.
@@ -474,8 +617,12 @@ mod feed_tests {
                 positions,
                 rules: rules(),
                 identity: identity(),
+                weights_hex: "gguf-start-weights".to_string(),
+                text_identity: zero_text_identity(),
                 load: load_plan(&open(), positions),
                 max_seqs: 1,
+                prefix_reuse: false,
+                kv_cache: None,
             },
             BuildGuard::acquire().expect("the build guard"),
         )

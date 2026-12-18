@@ -1415,15 +1415,20 @@ fn start_flash(
     use crate::family::qwen::flash_next::settings::{FlashEnv, FlashOptions};
 
     let env = FlashEnv::capture();
-    // Flash-Next takes no `kv_cache` config key (the config gate refuses it), so the start takes
-    // none; U-06 removed the dead carry/drop plumbing. The env opt-in disk tier (FIFI_KV_CACHE=1)
-    // is unaffected.
+    let kv_cache = config
+        .kv_cache
+        .as_ref()
+        .map(crate::family::kv_disk::KvCacheOptions::checked)
+        .transpose()
+        .map_err(EngError::BadRequest)?;
+    let kv_disk = kv_cache.is_some();
     let (started, settings) = factory::start_engine_resolved(
         &config.model_dir,
         &config.tokenizer_dir,
         config.flash_next.as_ref(),
         &env,
         prefix_reuse,
+        kv_cache.as_ref(),
         ready_note,
     )?;
     let effective = match settings.as_ref().filter(|settings| settings.cuda.is_none()) {
@@ -1455,7 +1460,7 @@ fn start_flash(
                 context_origin,
                 prefix_reuse,
                 prefix_reuse_origin_of(config, false),
-                false,
+                kv_disk,
                 None,
             )
         }

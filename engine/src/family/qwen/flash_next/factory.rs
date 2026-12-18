@@ -43,6 +43,7 @@ pub(crate) fn start_engine(
         options,
         &FlashEnv::capture(),
         prefix_reuse,
+        None,
         ready_note,
     )
     .map(|(engine, _)| engine)
@@ -57,6 +58,7 @@ pub(crate) fn start_engine_resolved(
     options: Option<&FlashOptions>,
     env: &FlashEnv,
     prefix_reuse: bool,
+    kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
     ready_note: ReadyNote,
 ) -> Result<(StartedEngine, Option<FlashSettings>), EngError> {
     // A directory that starts from a pack keeps the pack's start, whatever GGUF lies beside it,
@@ -85,6 +87,8 @@ pub(crate) fn start_engine_resolved(
                     tokenizer_dir,
                     options,
                     env,
+                    prefix_reuse,
+                    kv_cache,
                     ready_note,
                 },
             )?
@@ -94,6 +98,8 @@ pub(crate) fn start_engine_resolved(
                 options,
                 env.gguf_opt_in(),
                 tokenizer_dir,
+                prefix_reuse,
+                kv_cache,
                 ready_note,
             )?
         };
@@ -107,6 +113,11 @@ pub(crate) fn start_engine_resolved(
         ));
     }
     let settings = FlashSettings::new(model_dir, tokenizer_dir, options, env)?;
+    if kv_cache.is_some() && settings.cuda.is_none() {
+        return Err(EngError::BadRequest(
+            "engine config: Flash-Next MLX packs do not yet wire an on-disk kv_cache".to_string(),
+        ));
+    }
     if settings.manifest_found_in_pack {
         eprintln!(
             "flash-next: using the pack's own manifest {}",
@@ -200,8 +211,16 @@ mod tests {
     }
 
     fn start(options: Option<&FlashOptions>, env: &FlashEnv) -> Result<(), EngError> {
-        start_engine_resolved(Path::new("/a"), Path::new("/a"), options, env, false, None)
-            .map(|_| ())
+        start_engine_resolved(
+            Path::new("/a"),
+            Path::new("/a"),
+            options,
+            env,
+            false,
+            None,
+            None,
+        )
+        .map(|_| ())
     }
 
     #[test]
@@ -246,7 +265,7 @@ mod tests {
         assert!(pack_start(None, &env, dir, dir), "a pack beside the GGUF");
         // Through the factory the pack's start answers (on this build its backend refusal);
         // the GGUF start's own refusal is not what an operator sees.
-        let Err(error) = start_engine_resolved(dir, dir, None, &env, false, None) else {
+        let Err(error) = start_engine_resolved(dir, dir, None, &env, false, None, None) else {
             panic!("no backend serves the pack here");
         };
         let text = format!("{error:?}");

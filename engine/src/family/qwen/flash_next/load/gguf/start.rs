@@ -33,6 +33,7 @@ use crate::{
     family::{
         decode_step::flash_runtime::{BuildGuard, ple_threads},
         expert_bank::bank_tier::TierChoice,
+        kv_disk::KvCacheSettings,
         mem::Facts,
         project::cuda::CudaProjector,
         qwen::flash_next::{
@@ -67,6 +68,8 @@ pub(in crate::family::qwen::flash_next) struct StartInput<'a> {
     pub(in crate::family::qwen::flash_next) options: Option<&'a FlashOptions>,
     /// The captured environment: the switch and the manifest fallback are read here.
     pub(in crate::family::qwen::flash_next) env: &'a FlashEnv,
+    pub(in crate::family::qwen::flash_next) prefix_reuse: bool,
+    pub(in crate::family::qwen::flash_next) kv_cache: Option<&'a KvCacheSettings>,
     pub(in crate::family::qwen::flash_next) ready_note: ReadyNote,
 }
 
@@ -183,6 +186,8 @@ fn serve_gguf(
     let head_vocab = model.config().model_shape()?.vocab;
     let rules = gguf_start::cuda_rules(&bundle, head_vocab)?;
     let identity = gguf_identity(&model, &pin)?;
+    let weights_hex = gguf_weights_hex(&model)?;
+    let text_identity = *bundle.identity();
     let prefill_chunk = usize::try_from(settings.prefill_chunk)
         .map_err(|_| EngError::BadRequest("engine config: prefill_chunk exceeds usize".into()))?;
     let positions = usize::try_from(context)
@@ -196,8 +201,12 @@ fn serve_gguf(
             positions,
             rules,
             identity,
+            weights_hex,
+            text_identity,
             load,
             max_seqs: settings.max_seqs,
+            prefix_reuse: input.prefix_reuse,
+            kv_cache: input.kv_cache.cloned(),
         },
         prefill_chunk,
         input.ready_note,
@@ -226,14 +235,18 @@ fn load_pin(manifest: &Path, vocab_size: u32) -> Result<TokenizerPin, EngError> 
 /// file length and its modification time; this family pins no full-file digest), folded into
 /// one, plus the pinned tokenizer and chat-template digests of the artifact manifest. Constant
 /// for one loaded checkpoint, as the pack's identity is for one pack.
-fn gguf_identity(model: &GgufModel, pin: &TokenizerPin) -> Result<PrefixIdentity, EngError> {
+fn gguf_weights_hex(model: &GgufModel) -> Result<String, EngError> {
     let mut hasher = Sha256::new();
     for path in model.weights.paths() {
         hasher.update(shard_identity(path)?);
     }
     let weights: [u8; 32] = hasher.finalize().into();
+    Ok(sha256_hex(&weights))
+}
+
+fn gguf_identity(model: &GgufModel, pin: &TokenizerPin) -> Result<PrefixIdentity, EngError> {
     Ok(PrefixIdentity::pinned(
-        sha256_hex(&weights),
+        gguf_weights_hex(model)?,
         sha256_hex(&pin.tokenizer_json),
         sha256_hex(&pin.chat_template_jinja),
     ))
@@ -284,6 +297,8 @@ pub(in crate::family::qwen::flash_next) fn start(
     options: Option<&FlashOptions>,
     opt_in: bool,
     tokenizer_dir: &Path,
+    prefix_reuse: bool,
+    kv_cache: Option<&KvCacheSettings>,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     let model = &owned;
@@ -407,6 +422,7 @@ pub(in crate::family::qwen::flash_next) fn start(
         tokenizer: crate::weights::sha256_hex(&tokenizer_digest).into(),
         ..PrefixIdentity::default()
     };
+    let kv_cache = kv_cache.cloned();
     let prefill_chunk = options.prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK) as usize;
     let engine = spawn_engine_noted(prefill_chunk, ready_note, move |stages| {
         stages.begin("initializing CUDA");
@@ -422,7 +438,13 @@ pub(in crate::family::qwen::flash_next) fn start(
             load.context.index_format,
         )?;
         let ledger = Arc::clone(&driver.device().ledger);
-        let (exec, sess) = FlashCudaExecutor::open_with_disk(driver, rules, identity, None)?;
+        let (exec, sess) = FlashCudaExecutor::open_with_server_disk(
+            driver,
+            rules,
+            identity,
+            prefix_reuse,
+            kv_cache.as_ref(),
+        )?;
         Ok((exec.with_resource_ledger(ledger), sess))
     })?;
     Ok((engine, bundle, context))
@@ -473,6 +495,7 @@ mod tests {
             &env,
             false,
             None,
+            None,
         ) {
             Err(error) => error,
             Ok(_) => panic!("a mis-set switch must refuse the start"),
@@ -508,6 +531,7 @@ mod tests {
             Some(&options),
             &env,
             false,
+            None,
             None,
         ) {
             Err(error) => error,
@@ -602,6 +626,8 @@ mod tests {
                 tokenizer_dir: missing_dir.path(),
                 options: None,
                 env: &env,
+                prefix_reuse: true,
+                kv_cache: None,
                 ready_note: None,
             },
         );
@@ -723,8 +749,17 @@ mod profile_tests {
                 "gguf-profile-tok",
                 "gguf-profile-tmpl",
             ),
+            weights_hex: "gguf-profile-weights".to_string(),
+            text_identity: crate::tokenizer::TokenizerIdentity {
+                tokenizer_json: [0; 32],
+                tokenizer_config_json: [0; 32],
+                chat_template_jinja: [0; 32],
+                generation_config_json: [0; 32],
+            },
             load,
             max_seqs: 1,
+            prefix_reuse: false,
+            kv_cache: None,
         })
         .expect("the start builds the executor");
         let switch = std::env::var("INFERENCE_FLASH_NEXT_PROFILE").unwrap_or_default();

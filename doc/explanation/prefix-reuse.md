@@ -41,7 +41,7 @@ Reuse requires the new prompt's token IDs to match a saved prefix.
 | Raon-1-mini, CUDA | **Qualified, default-on** on CUDA (auto-pooled session parking on `>= 20 GiB` Ampere+) | **Qualified** (opt-in `kv_cache`, `step-state-v2`) |
 | Bolt (`gemma4`), CUDA | **Qualified, default-on** (host copies funded from free RAM) | **Qualified, default-on** (`~/.cache/fifi/kv`) |
 | Mellum 2.1, Apple Silicon (Metal) | **Qualified** (opt-in `"prefix_reuse": true`, zero recurrent overhead) | Planned |
-| Qwen3.8-Flash-Next, CUDA | **Qualified, default-on** on CUDA | **Qualified** (`step-state-v2`, opt-in via `FIFI_KV_CACHE*` environment) |
+| Qwen3.8-Flash-Next, CUDA | **Qualified, default-on** on CUDA | **Qualified** (`step-state-v2`, opt-in via `kv_cache` config or `FIFI_KV_CACHE*` environment across non-staged and staged GGUF starts) |
 | Qwen3.8-Flash-Next, Apple Silicon (MLX) | Implemented (opt-in `"prefix_reuse": true`) | Planned |
 | SenseNova-Loop-9B, CUDA | Implemented (opt-in `"prefix_reuse": true`) | Not supported |
 | Flint GGUF, CUDA & Apple Silicon (Metal) | **Qualified, default-on** (rollback `FIFI_FLINT_PREFIX_REUSE=0` or `"prefix_reuse": false`) | **Qualified** (`step-state-v2`, opt-in `kv_cache`) |
