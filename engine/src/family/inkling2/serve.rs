@@ -44,7 +44,7 @@ pub(crate) fn start_engine(
     let text_identity = *bundle.identity();
     let model_dir = model_dir.to_path_buf();
     let explicit_rows = if backend == TextBackend::Cuda {
-        planned::env_positive_usize("FIFI_INKLING_CUDA_PREFILL_ROWS")?
+        explicit_cuda_prefill_rows()?
     } else {
         None
     };
@@ -429,11 +429,26 @@ pub(super) const CUDA_PREFILL_ROWS: usize = 512;
 const CUDA_PREFILL_ROWS_MAX: usize = 2048;
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+fn clamp_cuda_prefill_rows(rows: usize) -> usize {
+    rows.min(crate::kernels::cuda::resident::embed::EMBED_MAX_TOKENS)
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+fn explicit_cuda_prefill_rows() -> Result<Option<usize>, EngError> {
+    Ok(planned::env_positive_usize("FIFI_INKLING_CUDA_PREFILL_ROWS")?.map(clamp_cuda_prefill_rows))
+}
+
+#[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+fn explicit_cuda_prefill_rows() -> Result<Option<usize>, EngError> {
+    Ok(None)
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(super) fn prefill_rows(backend: TextBackend) -> Result<usize, EngError> {
     if backend != TextBackend::Cuda {
         return Ok(1);
     }
-    Ok(planned::env_positive_usize("FIFI_INKLING_CUDA_PREFILL_ROWS")?.unwrap_or(CUDA_PREFILL_ROWS))
+    Ok(explicit_cuda_prefill_rows()?.unwrap_or(CUDA_PREFILL_ROWS))
 }
 
 fn supports_grouped_prefill(forward: &CpuForward) -> bool {
@@ -1344,5 +1359,15 @@ mod disk_identity_tests {
         {
             assert_eq!((hc_copies, hc_extra), (0, honeycomb.total_host_bytes));
         }
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    #[test]
+    fn cuda_prefill_rows_clamps_to_embed_max_tokens() {
+        let max = crate::kernels::cuda::resident::embed::EMBED_MAX_TOKENS;
+        assert_eq!(super::clamp_cuda_prefill_rows(512), 512);
+        assert_eq!(super::clamp_cuda_prefill_rows(max), max);
+        assert_eq!(super::clamp_cuda_prefill_rows(max + 1), max);
+        assert_eq!(super::clamp_cuda_prefill_rows(8192), max);
     }
 }
