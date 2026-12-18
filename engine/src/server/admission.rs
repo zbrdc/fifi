@@ -1164,14 +1164,16 @@ fn plan_flash_next_demand(
         let host_avail = budget.host_available_bytes.unwrap_or(u64::MAX / 2);
         let host = HostMemory::with_floor(host_avail, host_avail, 0);
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        let requested_rows = engine
-            .flash_next
-            .as_ref()
-            .and_then(|options| options.max_seqs)
-            .unwrap_or(1);
-        let decode_rows = crate::family::step::qualified_direct_rows(
-            usize::try_from(requested_rows).unwrap_or(usize::MAX),
-        );
+        let decode_rows = {
+            let requested_rows = engine
+                .flash_next
+                .as_ref()
+                .and_then(|options| options.max_seqs)
+                .unwrap_or(1);
+            crate::family::step::qualified_direct_rows(
+                usize::try_from(requested_rows).unwrap_or(usize::MAX),
+            )
+        };
 
         let resolve_for = |free_vram: u64| -> Result<
             (flash_next::moe::load_plan::FlashLoadPlan, u64),

@@ -404,6 +404,16 @@ pub(crate) const EXACT_BATCH_ROWS: usize = 8;
 /// Resolve a runtime caller/plan request to the direct width currently qualified for exact
 /// composed execution. This is deliberately a clamp, not a scheduler window limit: callers may
 /// request more rows and chunk them, while an unqualified direct launch can never grow implicitly.
+#[cfg_attr(
+    not(any(
+        feature = "native-cuda",
+        all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(
+        dead_code,
+        reason = "called by native CUDA and MLX step owners and their feature-gated unit tests"
+    )
+)]
 pub(crate) fn qualified_direct_rows(requested: usize) -> usize {
     requested.clamp(1, EXACT_BATCH_ROWS)
 }
