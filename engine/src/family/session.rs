@@ -452,6 +452,38 @@ impl DecodeSession {
         Ok(())
     }
 
+    /// Clears only the token-side session tracking (used by multi-session executors whose model
+    /// state resets separately).
+    pub(crate) fn clear_tokens(&mut self) {
+        self.history.clear();
+        self.prompt_len = 0;
+        self.pending = None;
+        self.finished = false;
+        self.restored_prefix = None;
+    }
+
+    /// Takes and clears the unfed trailing prompt token, if one is held.
+    pub(crate) fn take_pending(&mut self) -> Option<u32> {
+        self.pending.take()
+    }
+
+    /// Records `toks` when the backing stack already consumed all of them eagerly (`pending = None`).
+    pub(crate) fn push_eager_prompt(&mut self, toks: &[u32]) {
+        self.history.extend_from_slice(toks);
+        self.prompt_len = self.history.len();
+    }
+
+    /// Records a sampled output token when the backing stack already consumed it into its live state.
+    pub(crate) fn finish_eager_token(&mut self, token: u32, finished: bool) {
+        self.history.push(token);
+        self.finished = finished;
+    }
+
+    /// Marks this token session finished without pushing another token.
+    pub(crate) fn mark_finished(&mut self) {
+        self.finished = true;
+    }
+
     /// The entry this session restored. The eviction callers pass it as the denied job's protected
     /// lineage: the store-global marker names whichever session restored last, which is another
     /// conversation in an interleaved batch.
@@ -1137,8 +1169,8 @@ impl StoreLimits {
     };
 }
 
-/// Default prefix-store limits for pooled step hosts: one pinned root plus three LRU entries
-/// (four slots total, matching `HostStoreDisk` spill accounting).
+/// Default prefix-store limits for pooled and host-snapshot step hosts: one pinned root plus three
+/// LRU entries (four slots total, matching `HostStoreDisk` spill accounting).
 pub(crate) const POOLED_PREFIX_LIMITS: StoreLimits = StoreLimits {
     roots: 1,
     entries: 3,

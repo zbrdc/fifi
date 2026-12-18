@@ -80,27 +80,25 @@ impl NemotronState {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn sync_mamba_into(
-        &self,
-        host: &mut crate::family::step::host_state::HostStepState,
-    ) -> Result<(), EngError> {
-        let mut slot = 0usize;
+    /// Borrows each Mamba block's little-endian F32 conv ring and SSM state byte slices in visit order.
+    pub(super) fn mamba_byte_slices(&self) -> Result<(Vec<&[u8]>, Vec<&[u8]>), EngError> {
+        let mut rings = Vec::new();
+        let mut records = Vec::new();
         for block in &self.blocks {
             if let BlockState::Mamba { conv, ssm } = block {
-                let (ring, rec) = host
-                    .recurrent_slot_mut(slot)
-                    .ok_or_else(|| invalid("missing Mamba recurrent slot"))?;
-                copy_tensor_f32(conv, ring)?;
-                copy_tensor_f32(ssm, rec)?;
-                slot += 1;
+                rings.push(
+                    conv.host_bytes()
+                        .ok_or_else(|| invalid("Mamba conv state is not host-backed"))?,
+                );
+                records.push(
+                    ssm.host_bytes()
+                        .ok_or_else(|| invalid("Mamba ssm state is not host-backed"))?,
+                );
             }
         }
-        host.set_fed(self.position as usize)
-            .map_err(|e| invalid(&format!("{e:?}")))
+        Ok((rings, records))
     }
 
-    #[cfg(test)]
     pub(super) fn load_mamba_from(
         &mut self,
         host: &crate::family::step::host_state::HostStepState,
@@ -121,20 +119,6 @@ impl NemotronState {
         self.position = u32::try_from(host.fed()).map_err(|_| invalid("position overflow"))?;
         Ok(())
     }
-}
-
-#[cfg(test)]
-fn copy_tensor_f32(tensor: &Tensor, dst: &mut [f32]) -> Result<(), EngError> {
-    let bytes = tensor
-        .host_bytes()
-        .ok_or_else(|| invalid("Mamba state tensor is not host-backed"))?;
-    if bytes.len() != dst.len() * 4 {
-        return Err(invalid("Mamba state tensor byte count mismatch"));
-    }
-    for (slot, chunk) in dst.iter_mut().zip(bytes.as_chunks::<4>().0) {
-        *slot = f32::from_le_bytes(*chunk);
-    }
-    Ok(())
 }
 
 fn zeros(shape: &[u32]) -> Result<Tensor, EngError> {

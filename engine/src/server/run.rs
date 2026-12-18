@@ -1507,13 +1507,21 @@ fn start_q36(
 
 fn start_nemotron(
     config: &EngineConfig,
-    _prefix_reuse: bool,
+    prefix_reuse: bool,
     ready_note: ReadyNote,
 ) -> Result<StartedEngine, EngError> {
-    let started = nemotron_factory::start_engine(
+    let kv_cache = config
+        .kv_cache
+        .as_ref()
+        .map(crate::family::kv_disk::KvCacheOptions::checked)
+        .transpose()
+        .map_err(EngError::BadRequest)?;
+    let (started, kv_disk) = nemotron_factory::start_engine(
         &config.model_dir,
         &config.tokenizer_dir,
         config.nemotron.as_ref(),
+        prefix_reuse,
+        kv_cache.as_ref(),
         ready_note,
     )?;
     let backend = match config.nemotron.as_ref().map(|opts| opts.backend.as_str()) {
@@ -1527,9 +1535,9 @@ fn start_nemotron(
         &config.model_dir,
         started.context_limit,
         crate::capability::effective::Origin::ConfigFile,
-        false,
-        prefix_reuse_origin_of(config, true),
-        false,
+        prefix_reuse,
+        prefix_reuse_origin_of(config, false),
+        kv_disk,
         None,
     );
     Ok(StartedEngine {

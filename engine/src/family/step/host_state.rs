@@ -177,6 +177,29 @@ fn append_f32_le(dst: &mut Vec<u8>, values: &[f32], what: &str) -> Result<(), En
     Ok(())
 }
 
+fn append_f32_bytes_le(
+    dst: &mut Vec<u8>,
+    src_bytes: &[u8],
+    expected_bytes: usize,
+    what: &str,
+) -> Result<(), EngError> {
+    if src_bytes.len() != expected_bytes {
+        return Err(EngError::Checkpoint(format!(
+            "host step state: {what} holds {} B, expected {expected_bytes} B",
+            src_bytes.len()
+        )));
+    }
+    for chunk in src_bytes.as_chunks::<4>().0 {
+        if !f32::from_le_bytes(*chunk).is_finite() {
+            return Err(EngError::Checkpoint(format!(
+                "host step state: non-finite float encountered while exporting {what}"
+            )));
+        }
+    }
+    dst.extend_from_slice(src_bytes);
+    Ok(())
+}
+
 fn read_f32_le_into(
     src: &[u8],
     cursor: &mut usize,
@@ -585,7 +608,19 @@ impl HostStepState {
 
     /// Exports a canonical `step-state-v2` [`StateSnapshot`] at [`Self::fed`].
     pub(crate) fn export_snapshot(&self) -> Result<StateSnapshot, EngError> {
-        let total = self.shape.bytes(self.fed)?;
+        self.export_snapshot_at(self.fed, None, None)
+    }
+
+    /// Exports a canonical `step-state-v2` [`StateSnapshot`] at `fed`, optionally sourcing
+    /// little-endian F32 recurrent ring and record bytes directly from caller slices without an
+    /// intermediate copy into `self.rings` / `self.records`.
+    pub(crate) fn export_snapshot_at(
+        &self,
+        fed: usize,
+        rings_override: Option<&[&[u8]]>,
+        records_override: Option<&[&[u8]]>,
+    ) -> Result<StateSnapshot, EngError> {
+        let total = self.shape.bytes(fed)?;
         let mut data = Vec::new();
         data.try_reserve_exact(total).map_err(|_| {
             EngError::MemoryPlan(format!(
@@ -593,14 +628,45 @@ impl HostStepState {
             ))
         })?;
 
-        if self.shape.ring.is_some() {
-            for ring in &self.rings {
-                append_f32_le(&mut data, ring, "recurrent ring")?;
+        if let Some(ring_shape) = self.shape.ring {
+            if let Some(slices) = rings_override {
+                if slices.len() != ring_shape.slots {
+                    return Err(EngError::Checkpoint(format!(
+                        "host step state: recurrent ring slot count {} != {}",
+                        slices.len(),
+                        ring_shape.slots
+                    )));
+                }
+                for ring in slices {
+                    append_f32_bytes_le(&mut data, ring, ring_shape.slot_bytes, "recurrent ring")?;
+                }
+            } else {
+                for ring in &self.rings {
+                    append_f32_le(&mut data, ring, "recurrent ring")?;
+                }
             }
         }
-        if self.shape.record.is_some() {
-            for record in &self.records {
-                append_f32_le(&mut data, record, "recurrent record")?;
+        if let Some(record_shape) = self.shape.record {
+            if let Some(slices) = records_override {
+                if slices.len() != record_shape.slots {
+                    return Err(EngError::Checkpoint(format!(
+                        "host step state: recurrent record slot count {} != {}",
+                        slices.len(),
+                        record_shape.slots
+                    )));
+                }
+                for record in slices {
+                    append_f32_bytes_le(
+                        &mut data,
+                        record,
+                        record_shape.slot_bytes,
+                        "recurrent record",
+                    )?;
+                }
+            } else {
+                for record in &self.records {
+                    append_f32_le(&mut data, record, "recurrent record")?;
+                }
             }
         }
 
@@ -608,12 +674,12 @@ impl HostStepState {
             self.layout.attention().iter().zip(&self.visits).enumerate()
         {
             let runs = match visit_layout.sliding {
-                Some(sw) => sw.cell_runs(self.fed),
+                Some(sw) => sw.cell_runs(fed),
                 None => {
-                    if self.fed == 0 {
+                    if fed == 0 {
                         Vec::new()
                     } else {
-                        vec![(0, self.fed)]
+                        vec![(0, fed)]
                     }
                 }
             };
@@ -636,7 +702,7 @@ impl HostStepState {
             }
         }
 
-        StateSnapshot::from_parts(self.shape.clone(), self.fed, data)
+        StateSnapshot::from_parts(self.shape.clone(), fed, data)
     }
 
     /// Atomically imports a canonical `step-state-v2` [`StateSnapshot`], failing closed without

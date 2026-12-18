@@ -489,6 +489,8 @@ impl EngineConfig {
             Some((self.kv_cache.as_ref(), "flash_next"))
         } else if self.family == SENSENOVA_FAMILY {
             Some((self.kv_cache.as_ref(), "sensenova"))
+        } else if self.family == NEMOTRON_FAMILY {
+            Some((self.kv_cache.as_ref(), "nemotron35"))
         } else {
             None
         }
@@ -667,6 +669,7 @@ impl Config {
                 || engine.family == MUSE_GLIMMER_FAMILY
                 || engine.family == FLASH_FAMILY
                 || engine.family == SENSENOVA_FAMILY
+                || engine.family == NEMOTRON_FAMILY
             {
                 if let Err(err) = cache.checked() {
                     errors.push(format!("engines[{index}].{err}"));
@@ -2132,6 +2135,16 @@ mod tests {
                 .engines[0]
                 .kv_cache_options()
                 .is_some_and(|(kv, family)| kv.is_some() && family == "sensenova")
+        );
+        // Nemotron 3.5 accepts `kv_cache` for shared `step-state-v2` persistence.
+        let nemotron = VALID.replace(
+            r#""family": "fake""#,
+            r#""family": "nemotron35", "nemotron": {"backend": "cpu_reference", "context_limit": 64, "prefill_chunk": 1}, "kv_cache": {"dir": "/c"}"#,
+        );
+        assert!(
+            load(&nemotron).expect("nemotron accepts kv_cache").engines[0]
+                .kv_cache_options()
+                .is_some_and(|(kv, family)| kv.is_some() && family == "nemotron35")
         );
     }
 

@@ -99,17 +99,27 @@ pub(crate) fn start_engine(
     model_dir: &Path,
     tokenizer_dir: &Path,
     options: Option<&NemotronOptions>,
+    prefix_reuse: bool,
+    kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
     ready_note: ReadyNote,
-) -> Result<StartedEngine, EngError> {
+) -> Result<(StartedEngine, bool), EngError> {
     let options = options.ok_or_else(|| config_error("this entry needs options"))?;
     options.check()?;
     let bundle = crate::family::chat_protocols::load_nemotron35_tokenizer(tokenizer_dir)?;
     let eos = bundle.eos_token_ids().to_vec();
     let bundle_vocab = bundle.vocab_size();
+    let text_identity = *bundle.identity();
     let piece = usize::try_from(options.prefill_chunk)
         .map_err(|_| config_error("prefill_chunk exceeds host limits"))?;
     let context_limit = options.context_limit;
     let owned = options.clone();
+    let kv_cache_owned = kv_cache.cloned();
+    let kv_disk_armed = if prefix_reuse {
+        crate::family::kv_disk::plan_tier_explicit(kv_cache_owned.as_ref(), FAMILY, "nemotron35")?
+            .is_some()
+    } else {
+        false
+    };
     let model = model_dir.to_path_buf();
     let engine = spawn_engine_noted(piece, ready_note, move |_| {
         let config = fs::read(model.join("config.json"))
@@ -172,13 +182,44 @@ pub(crate) fn start_engine(
         let stack = build_stack(admitted, spec, source, state)?;
         let max_seqs = usize::try_from(owned.max_seqs.unwrap_or(1))
             .map_err(|_| config_error("max_seqs exceeds host limits"))?;
-        NemotronExecutor::new_with_max_seqs(stack, eos, max_seqs)
+        let reuse = if prefix_reuse {
+            let weights_hex = crate::weights::sha256_hex(&crate::weights::pack_digest(
+                &model,
+                crate::weights::Hidden::Skipped,
+            )?);
+            let backend_tag = if owned.backend == "cuda" {
+                "cuda.single-card"
+            } else {
+                "cpu.reference"
+            };
+            Some(
+                crate::family::step::state_disk::HostSnapshotReuse::open_explicit(
+                    "nemotron35",
+                    FAMILY,
+                    "step.nemotron35",
+                    backend_tag,
+                    kv_cache_owned.as_ref(),
+                    true,
+                    weights_hex,
+                    &text_identity,
+                    stack.state_layout(),
+                    stack.numeric_path(),
+                    crate::family::session::POOLED_PREFIX_LIMITS,
+                )?,
+            )
+        } else {
+            None
+        };
+        NemotronExecutor::new_with_reuse(stack, eos, max_seqs, reuse)
     })?;
-    Ok(StartedEngine {
-        engine,
-        bundle,
-        context_limit,
-    })
+    Ok((
+        StartedEngine {
+            engine,
+            bundle,
+            context_limit,
+        },
+        kv_disk_armed,
+    ))
 }
 
 fn build_stack(
@@ -308,7 +349,7 @@ mod tests {
     fn missing_options_and_bad_options_stop_before_any_file_read() {
         let absent = Path::new("/nonexistent/model");
         let tokenizer = Path::new("/nonexistent/tokenizer");
-        let error = match start_engine(absent, tokenizer, None, None) {
+        let error = match start_engine(absent, tokenizer, None, false, None, None) {
             Err(error) => error,
             Ok(_) => panic!("options are required"),
         };
@@ -316,7 +357,7 @@ mod tests {
         let json =
             r#"{"backend":"cpu_reference","context_limit":0,"cache_entries":1,"prefill_chunk":1}"#;
         let parsed = options(json);
-        let error = match start_engine(absent, tokenizer, Some(&parsed), None) {
+        let error = match start_engine(absent, tokenizer, Some(&parsed), false, None, None) {
             Err(error) => error,
             Ok(_) => panic!("bounds are checked first"),
         };

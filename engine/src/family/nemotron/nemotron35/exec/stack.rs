@@ -680,7 +680,16 @@ impl<S: WeightSource> NemotronStack<S> {
         self.next_id
     }
 
+    /// Feeds every token through the trunk without computing the tail LM head projection.
+    pub(crate) fn prefill_prefix(&mut self, tokens: &[u32]) -> Result<(), EngError> {
+        self.prefill_with_head(tokens, false)
+    }
+
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<(), EngError> {
+        self.prefill_with_head(tokens, true)
+    }
+
+    fn prefill_with_head(&mut self, tokens: &[u32], last_head: bool) -> Result<(), EngError> {
         if tokens.len() > (self.state().capacity - self.state().position) as usize {
             return Err(invalid("context capacity exceeded"));
         }
@@ -705,7 +714,7 @@ impl<S: WeightSource> NemotronStack<S> {
             return Ok(());
         };
         for (index, &token) in tokens.iter().enumerate() {
-            let mode = if index == last {
+            let mode = if last_head && index == last {
                 HeadMode::Greedy
             } else {
                 HeadMode::Skip
@@ -1501,20 +1510,36 @@ impl<S: WeightSource> NemotronStack<S> {
         self.kv_state.visit_keys(visit)
     }
 
+    /// Returns the canonical [`StepStateLayout`] backing this stack's host state.
+    pub(crate) fn state_layout(&self) -> &crate::family::step::layout::StepStateLayout {
+        self.kv_state.layout()
+    }
+
+    /// Returns the numerical execution identity bound to saved prefix entries for this stack.
+    pub(crate) fn numeric_path(&self) -> String {
+        match &*self.shared.projector.borrow() {
+            StackProjector::Host => "nemotron35-host-f32".into(),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            StackProjector::Cuda(_) => format!(
+                "nemotron35-cuda-f32; {}",
+                crate::kernels::cuda::numeric_switches()
+            ),
+        }
+    }
+
     /// Exports the live Mamba recurrent tensors and attention K/V planes as a canonical
     /// `step-state-v2` [`crate::family::step::snapshot::StateSnapshot`].
-    #[cfg(test)]
     pub(crate) fn export_state_snapshot(
-        &mut self,
+        &self,
     ) -> Result<crate::family::step::snapshot::StateSnapshot, EngError> {
         let active = self.working.as_ref().unwrap_or(&self.pristine);
-        active.sync_mamba_into(&mut self.kv_state)?;
-        self.kv_state.export_snapshot()
+        let (rings, records) = active.mamba_byte_slices()?;
+        self.kv_state
+            .export_snapshot_at(active.position as usize, Some(&rings), Some(&records))
     }
 
     /// Imports a canonical `step-state-v2` [`crate::family::step::snapshot::StateSnapshot`] into
     /// both the stack's attention K/V planes and its live [`NemotronState`].
-    #[cfg(test)]
     pub(crate) fn import_state_snapshot(
         &mut self,
         snap: &crate::family::step::snapshot::StateSnapshot,

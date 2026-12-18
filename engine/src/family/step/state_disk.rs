@@ -22,15 +22,19 @@ use crate::{
     EngError,
     family::{
         kv_disk::{
-            Capture, DEFAULT_FRAME_ROWS, DiskTier, FamilyContract, HostFamily, HostStoreDisk,
-            IndexConsistencyReport, LoadIdentity, MIN_POSITIONS, ObjectRole, PUMP_EMIT_BYTES, Plan,
-            Reason, Resolved, Run, SlabLayout, SlotBytes, SnapshotView, drain_bound,
+            AsyncDiskOwner, Capture, DEFAULT_FRAME_ROWS, DiskOwner, DiskParts, DiskTier,
+            FamilyContract, HostFamily, HostStoreDisk, IndexConsistencyReport, LoadIdentity,
+            MIN_POSITIONS, ObjectRole, PUMP_EMIT_BYTES, Plan, PumpPhase, Reason, Resolved, Run,
+            SharedDiskBudget, SlabLayout, SlotBytes, SnapshotView, drain_bound,
             effective_frame_rows, held_of, hurry_flag, place_in_vec, restore_tier, vec_landing,
         },
         kv_format::{KvFormat, KvRowShape},
-        session::{Kept, PrefixIdentity, PrefixStore, SaveKind, StoreLimits},
+        session::{
+            DecodeSession, Kept, PrefixIdentity, PrefixStore, SaveKind, StoreLimits,
+            shadow_block_lcp_enabled,
+        },
     },
-    sched::job::PrefixTier,
+    sched::job::{PrefixCatalogEntry, PrefixReport, PrefixTier},
 };
 
 /// What the shared tier calls the card step in its log lines.
@@ -2862,6 +2866,423 @@ pub(crate) fn admit_host_entry_for(
         )))
     }
 }
+
+/// Shared host-memory `PrefixStore<StateSnapshot, ()>` plus opt-in [`HostStoreDisk`] reuse
+/// controller implementing [`DiskOwner`] (and blanket [`AsyncDiskOwner`]) for executors whose
+/// per-session state exports and imports canonical `step-state-v2` [`StateSnapshot`] payloads.
+pub(crate) struct HostSnapshotReuse {
+    prefix: PrefixStore<StateSnapshot, ()>,
+    disk: Option<HostStoreDisk>,
+    shape: SnapshotShape,
+    longest: usize,
+    prefix_lookup: PrefixReport,
+    prefix_tier: PrefixTier,
+}
+
+impl HostSnapshotReuse {
+    /// Constructs a host-snapshot reuse controller from explicit limits, optional opened
+    /// [`HostStoreDisk`], snapshot shape, and maximum logical context positions.
+    pub(crate) fn new(
+        limits: StoreLimits,
+        disk: Option<HostStoreDisk>,
+        shape: SnapshotShape,
+        longest: usize,
+    ) -> Self {
+        Self {
+            prefix: PrefixStore::with_limits(limits),
+            disk,
+            shape,
+            longest,
+            prefix_lookup: PrefixReport::default(),
+            prefix_tier: PrefixTier::default(),
+        }
+    }
+
+    /// Opens an explicit-opt-in [`HostSnapshotReuse`] for `layout` and checkpoint identity when
+    /// `prefix_reuse` is enabled; opens persistent [`HostStoreDisk`] only when explicitly requested
+    /// by `kv_cache` or `FIFI_KV_CACHE*`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_explicit(
+        label: &'static str,
+        family_dir: &'static str,
+        adapter: &'static str,
+        backend_tag: &'static str,
+        kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
+        prefix_reuse: bool,
+        weights_hex: String,
+        text_identity: &crate::tokenizer::TokenizerIdentity,
+        layout: &StepStateLayout,
+        numeric_path: String,
+        limits: StoreLimits,
+    ) -> Result<Self, EngError> {
+        let shape = SnapshotShape::from_layout(layout, 0)?;
+        let longest = layout.rows();
+        let effective_limits = if prefix_reuse {
+            limits
+        } else {
+            StoreLimits::NONE
+        };
+        let slots = effective_limits.roots + effective_limits.entries;
+        let pos_enc = shape
+            .position_encoding
+            .clone()
+            .unwrap_or(PositionEncoding::None);
+        let disk = open_host_store_disk(
+            label,
+            family_dir,
+            adapter,
+            backend_tag,
+            kv_cache,
+            prefix_reuse,
+            weights_hex,
+            text_identity,
+            &shape,
+            &pos_enc,
+            numeric_path,
+            slots,
+            false,
+        )?;
+        let mut reuse = Self::new(effective_limits, disk, shape, longest);
+        reuse.log_host_budget();
+        Ok(reuse)
+    }
+
+    pub(crate) fn has_prefix(&self) -> bool {
+        let limits = self.prefix.limits();
+        limits.roots > 0 || limits.entries > 0
+    }
+
+    pub(crate) fn prefix_limits(&self) -> StoreLimits {
+        self.prefix.limits()
+    }
+
+    pub(crate) fn has_disk_tier(&self) -> bool {
+        self.disk.is_some()
+    }
+
+    pub(crate) fn shared_disk_budget(&self) -> Option<std::sync::Arc<SharedDiskBudget>> {
+        self.disk
+            .as_ref()
+            .and_then(|disk| disk.shared_budget().cloned())
+    }
+
+    pub(crate) fn set_tenant_scope(&mut self, scope: Option<&str>) {
+        bind_step_tenant_scope(&mut self.prefix, self.disk.as_mut(), None, scope);
+    }
+
+    pub(crate) fn prefix_report(&self) -> Option<PrefixReport> {
+        self.has_prefix().then(|| PrefixReport {
+            entries: u32::try_from(self.prefix.entries_len() + self.prefix.roots_len())
+                .unwrap_or(u32::MAX),
+            bytes: self
+                .prefix
+                .snapshots()
+                .map(StateSnapshot::payload_bytes)
+                .sum(),
+            tier: self.prefix_tier,
+            ..self.prefix_lookup
+        })
+    }
+
+    pub(crate) fn prefix_catalog(&self) -> Vec<PrefixCatalogEntry> {
+        if !self.has_prefix() {
+            return Vec::new();
+        }
+        let mut out = self
+            .prefix
+            .catalog_for_path_with_bytes(&(), |snap| (None, snap.payload_bytes()));
+        if let Some(disk) = &self.disk {
+            for (key, bytes) in disk.verified_catalog_entries(self.longest) {
+                if out.iter().any(|ram| ram.key.as_ref() == key.as_ref()) {
+                    continue;
+                }
+                let nvme_ms = disk.estimate_read_ms(bytes);
+                out.push(PrefixCatalogEntry {
+                    key,
+                    pinned: false,
+                    restore_ms_hint: Some(nvme_ms),
+                    restore_bytes: bytes,
+                });
+            }
+        }
+        out
+    }
+
+    /// Saves `key` into RAM [`PrefixStore`] under the live snapshot budget and spills to the
+    /// opt-in disk tier past watermarks.
+    pub(crate) fn save(
+        &mut self,
+        session: &DecodeSession,
+        fed: usize,
+        key: &[u32],
+        kind: SaveKind,
+        label: &'static str,
+        export: impl FnOnce() -> Result<StateSnapshot, EngError>,
+    ) -> Result<bool, EngError> {
+        if !self.has_prefix() {
+            return Ok(false);
+        }
+        let bytes = self.shape.bytes(fed)?;
+        let mut slot = std::mem::take(&mut self.prefix);
+        let held_bytes: u64 = slot.snapshots().map(StateSnapshot::payload_bytes).sum();
+        let (live_budget, live_spare) =
+            crate::family::host_store::live_snapshot_budget("a kept step state", held_bytes);
+        let budget = crate::family::session::SnapshotBudget {
+            limit: live_budget,
+            incoming: u64::try_from(bytes).unwrap_or(u64::MAX),
+            size: &StateSnapshot::payload_bytes,
+        };
+        let mut logged_refusal = false;
+        let saved = session.save_prefix_budgeted(&mut slot, key, (), fed, kind, budget, || {
+            if let Err(err) = admit_host_entry_for("a kept step state", label, bytes) {
+                logged_refusal = true;
+                eprintln!(
+                    "{label}: prefix save skipped ({fed} positions, {bytes} B): {}",
+                    err.describe()
+                );
+                return Err(err);
+            }
+            export()
+        });
+        if matches!(saved, Ok(false))
+            && !logged_refusal
+            && let Some(spare) = live_spare
+        {
+            let why = if u64::try_from(bytes).unwrap_or(u64::MAX) > live_budget {
+                ""
+            } else {
+                "; the entries it may retire cannot make room"
+            };
+            eprintln!(
+                "{label}: prefix save skipped ({fed} positions, {bytes} B): live budget {live_budget} B ({held_bytes} B held + {spare} B spare){why}"
+            );
+        }
+        self.prefix = slot;
+        if matches!(saved, Ok(true)) {
+            self.spill_after_save();
+        }
+        saved
+    }
+
+    /// Promotes any longer disk entry if needed and restores the longest stored prefix strictly
+    /// shorter than `prompt`.
+    pub(crate) fn restore(
+        &mut self,
+        session: &mut DecodeSession,
+        prompt: &[u32],
+        mut import: impl FnMut(&StateSnapshot) -> Result<(), EngError>,
+    ) -> Result<usize, EngError> {
+        if !self.has_prefix() {
+            return Ok(0);
+        }
+        self.prefix.set_shadow_enabled(shadow_block_lcp_enabled());
+        self.promote_from_disk((), prompt);
+        let mut slot = std::mem::take(&mut self.prefix);
+        let covered = session.restore_prefix(&mut slot, prompt, (), &mut import);
+        self.prefix = slot;
+        let covered = covered?;
+        self.prefix_lookup =
+            crate::family::decode_step::run_report::prefix_lookup(&self.prefix, prompt, covered);
+        if self.disk.is_some() {
+            self.prefix_tier = restore_tier(self.disk.as_mut(), covered, None);
+        }
+        Ok(covered)
+    }
+
+    pub(crate) fn after_emit(&mut self) {
+        self.pump_disk_phase(PumpPhase::Decode);
+    }
+
+    pub(crate) fn background_pending(&self) -> bool {
+        DiskOwner::disk_pending(self)
+    }
+
+    pub(crate) fn background_step(&mut self) {
+        self.pump_disk_phase(PumpPhase::Idle);
+    }
+
+    pub(crate) fn background_step_phase(
+        &mut self,
+        phase: crate::family::executor::BackgroundPhase,
+    ) {
+        self.background_step_disk_phase(phase);
+    }
+
+    pub(crate) fn background_drain(&mut self) {
+        if let Some(disk) = self.disk.as_mut() {
+            disk.cancel_async_promote();
+        }
+        self.drain_disk();
+    }
+
+    pub(crate) fn start_async_disk_promote(
+        &mut self,
+        prompt: &[u32],
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> crate::family::executor::AsyncDiskPromoteStart {
+        if !self.has_prefix() {
+            return crate::family::executor::AsyncDiskPromoteStart::NotNeeded;
+        }
+        self.start_async_disk_promote_owner((), prompt, cancel)
+    }
+
+    pub(crate) fn poll_async_disk_promotes(&mut self) -> Vec<(u64, bool)> {
+        self.poll_async_disk_promotes_owner(())
+    }
+
+    pub(crate) fn cancel_async_disk_promote_id(&mut self, id: u64) {
+        self.cancel_async_disk_promote_owner(Some(id));
+    }
+
+    pub(crate) fn cancel_async_disk_promote(&mut self) {
+        self.cancel_async_disk_promote_owner(None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spill_entry_now(&mut self, key: &[u32], kind: SaveKind) {
+        self.spill_after_save_or_now(true, key, kind);
+    }
+}
+
+impl DiskOwner for HostSnapshotReuse {
+    type Snapshot = StateSnapshot;
+    type Path = ();
+    type Family<'a>
+        = StateFamily<'a, ()>
+    where
+        Self: 'a;
+    type Restore = ();
+
+    fn disk_ref(&self) -> Option<&HostStoreDisk> {
+        self.disk.as_ref()
+    }
+
+    fn disk_mut(&mut self) -> Option<&mut HostStoreDisk> {
+        self.disk.as_mut()
+    }
+
+    fn disk_parts(&mut self, _restore: Option<()>) -> Option<DiskParts<'_, StateFamily<'_, ()>>> {
+        let disk = self.disk.as_mut()?;
+        Some(DiskParts {
+            disk,
+            family: StateFamily::new(&self.shape, self.longest),
+            store: &mut self.prefix,
+        })
+    }
+
+    fn restore_path(&self) {}
+}
+
+/// Implements the shared [`HostSnapshotReuse`] [`crate::family::executor::ExecutorOps`] prefix,
+/// disk-tier, tenant-scope, background-maintenance, and async-promote delegation methods for an
+/// executor storing `Option<HostSnapshotReuse>` in `$field`.
+macro_rules! impl_host_snapshot_reuse_ops {
+    ($field:ident) => {
+        fn set_tenant_scope(&mut self, scope: Option<&str>) {
+            if let Some(reuse) = self.$field.as_mut() {
+                reuse.set_tenant_scope(scope);
+            }
+        }
+
+        fn prefix_limits(&self) -> $crate::family::session::StoreLimits {
+            self.$field.as_ref().map_or(
+                $crate::family::session::StoreLimits::NONE,
+                $crate::family::step::state_disk::HostSnapshotReuse::prefix_limits,
+            )
+        }
+
+        fn has_disk_tier(&self) -> bool {
+            self.$field
+                .as_ref()
+                .is_some_and($crate::family::step::state_disk::HostSnapshotReuse::has_disk_tier)
+        }
+
+        fn shared_disk_budget(
+            &self,
+        ) -> Option<std::sync::Arc<$crate::family::kv_disk::SharedDiskBudget>> {
+            self.$field
+                .as_ref()
+                .and_then($crate::family::step::state_disk::HostSnapshotReuse::shared_disk_budget)
+        }
+
+        fn prefix_report(&self) -> Option<$crate::sched::job::PrefixReport> {
+            self.$field
+                .as_ref()
+                .and_then($crate::family::step::state_disk::HostSnapshotReuse::prefix_report)
+        }
+
+        fn prefix_catalog(&self) -> Vec<$crate::sched::job::PrefixCatalogEntry> {
+            self.$field.as_ref().map_or_else(
+                Vec::new,
+                $crate::family::step::state_disk::HostSnapshotReuse::prefix_catalog,
+            )
+        }
+
+        fn after_emit(&mut self) -> Result<(), $crate::EngError> {
+            if let Some(reuse) = self.$field.as_mut() {
+                reuse.after_emit();
+            }
+            Ok(())
+        }
+
+        fn background_pending(&self) -> bool {
+            self.$field.as_ref().is_some_and(
+                $crate::family::step::state_disk::HostSnapshotReuse::background_pending,
+            )
+        }
+
+        fn background_step(&mut self) {
+            if let Some(reuse) = self.$field.as_mut() {
+                reuse.background_step();
+            }
+        }
+
+        fn background_step_phase(&mut self, phase: $crate::family::executor::BackgroundPhase) {
+            if let Some(reuse) = self.$field.as_mut() {
+                reuse.background_step_phase(phase);
+            }
+        }
+
+        fn background_drain(&mut self) {
+            if let Some(reuse) = self.$field.as_mut() {
+                reuse.background_drain();
+            }
+        }
+
+        fn start_async_disk_promote(
+            &mut self,
+            prompt: &[u32],
+            _tip: Option<usize>,
+            cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ) -> $crate::family::executor::AsyncDiskPromoteStart {
+            self.$field.as_mut().map_or(
+                $crate::family::executor::AsyncDiskPromoteStart::NotNeeded,
+                |reuse| reuse.start_async_disk_promote(prompt, cancel),
+            )
+        }
+
+        fn poll_async_disk_promotes(&mut self) -> Vec<(u64, bool)> {
+            self.$field.as_mut().map_or_else(
+                Vec::new,
+                $crate::family::step::state_disk::HostSnapshotReuse::poll_async_disk_promotes,
+            )
+        }
+
+        fn cancel_async_disk_promote_id(&mut self, id: u64) {
+            if let Some(reuse) = self.$field.as_mut() {
+                reuse.cancel_async_disk_promote_id(id);
+            }
+        }
+
+        fn cancel_async_disk_promote(&mut self) {
+            if let Some(reuse) = self.$field.as_mut() {
+                reuse.cancel_async_disk_promote();
+            }
+        }
+    };
+}
+
+pub(crate) use impl_host_snapshot_reuse_ops;
 
 #[cfg(test)]
 mod tests {

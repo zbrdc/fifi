@@ -8,7 +8,11 @@ use std::{marker::PhantomData, sync::atomic::Ordering};
 use super::exec::{NemotronFork, NemotronStack, WeightSource};
 use crate::{
     EngError,
-    family::executor::{ExecutorOps, GenerationState},
+    family::{
+        executor::{ExecutorOps, GenerationState},
+        session::{DecodeSession, POOLED_PREFIX_LIMITS, SaveKind},
+        step::state_disk::HostSnapshotReuse,
+    },
     tokenizer::{DecodeBatch, DecodeFinish},
 };
 
@@ -22,15 +26,13 @@ struct PendingDecode {
 
 pub(crate) struct NemotronSession<S> {
     stack: NemotronStack<S>,
-    history: Vec<u32>,
-    finished: bool,
+    tokens: DecodeSession,
 }
 
 impl<S: WeightSource> NemotronSession<S> {
     fn clear(&mut self) {
         self.stack.reset();
-        self.history.clear();
-        self.finished = false;
+        self.tokens.clear_tokens();
     }
 
     #[cfg(test)]
@@ -51,6 +53,7 @@ pub(crate) struct NemotronExecutor<S> {
     max_seqs: usize,
     ledger: std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
     fork: NemotronFork<S>,
+    reuse: Option<HostSnapshotReuse>,
     source: PhantomData<fn() -> S>,
 }
 
@@ -66,6 +69,15 @@ impl<S: WeightSource> NemotronExecutor<S> {
         stack: NemotronStack<S>,
         eos: Vec<u32>,
         max_seqs: usize,
+    ) -> Result<(Self, NemotronSession<S>), EngError> {
+        Self::new_with_reuse(stack, eos, max_seqs, None)
+    }
+
+    pub(crate) fn new_with_reuse(
+        stack: NemotronStack<S>,
+        eos: Vec<u32>,
+        max_seqs: usize,
+        reuse: Option<HostSnapshotReuse>,
     ) -> Result<(Self, NemotronSession<S>), EngError> {
         if max_seqs == 0 {
             return Err(bad("max_seqs must be positive"));
@@ -93,14 +105,23 @@ impl<S: WeightSource> NemotronExecutor<S> {
                 max_seqs,
                 ledger,
                 fork,
+                reuse,
                 source: PhantomData,
             },
             NemotronSession {
                 stack,
-                history: Vec::new(),
-                finished: false,
+                tokens: DecodeSession::default(),
             },
         ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_prefix_reuse(mut self, prefix_reuse: bool) -> Result<Self, EngError> {
+        let layout = self.fork.new_stack()?.state_layout().clone();
+        let shape = crate::family::step::snapshot::SnapshotShape::from_layout(&layout, 0)?;
+        self.reuse = prefix_reuse
+            .then(|| HostSnapshotReuse::new(POOLED_PREFIX_LIMITS, None, shape, layout.rows()));
+        Ok(self)
     }
 
     fn cancel(
@@ -116,8 +137,13 @@ impl<S: WeightSource> NemotronExecutor<S> {
         })
     }
 
-    fn prefill_inner(&self, st: &mut NemotronSession<S>, toks: &[u32]) -> Result<(), EngError> {
-        if st.finished || toks.is_empty() {
+    fn prefill_inner(
+        &self,
+        st: &mut NemotronSession<S>,
+        toks: &[u32],
+        for_decode: bool,
+    ) -> Result<(), EngError> {
+        if st.tokens.is_finished() || toks.is_empty() {
             return Err(bad(
                 "prefill requires an unfinished session and non-empty tokens",
             ));
@@ -126,7 +152,8 @@ impl<S: WeightSource> NemotronExecutor<S> {
             return Err(bad("prompt token exceeds vocabulary"));
         }
         let length = st
-            .history
+            .tokens
+            .history()
             .len()
             .checked_add(toks.len())
             .ok_or_else(|| bad("prompt history length overflow"))?;
@@ -135,9 +162,26 @@ impl<S: WeightSource> NemotronExecutor<S> {
                 "Nemotron prompt must be shorter than context_limit".into(),
             ));
         }
-        st.history.try_reserve(toks.len()).map_err(|_| memory())?;
-        st.stack.prefill(toks)?;
-        st.history.extend_from_slice(toks);
+        if self.reuse.is_none() {
+            st.stack.prefill(toks)?;
+            st.tokens.push_eager_prompt(toks);
+        } else if for_decode {
+            if let Some(pending) = st.tokens.pending() {
+                let mut rows = Vec::with_capacity(toks.len() + 1);
+                rows.push(pending);
+                rows.extend_from_slice(toks);
+                st.stack.prefill(&rows)?;
+                let _ = st.tokens.take_pending();
+            } else {
+                st.stack.prefill(toks)?;
+            }
+            st.tokens.push_eager_prompt(toks);
+        } else {
+            st.tokens.prefill_with(toks, self.context_limit, |rows| {
+                st.stack.prefill_prefix(rows)?;
+                Ok(std::ops::ControlFlow::Continue(()))
+            })?;
+        }
         Ok(())
     }
 
@@ -146,6 +190,10 @@ impl<S: WeightSource> NemotronExecutor<S> {
         st: &mut NemotronSession<S>,
         generation: &mut GenerationState,
     ) -> Result<PendingDecode, EngError> {
+        if let Some(pending) = st.tokens.pending() {
+            st.stack.prefill(&[pending])?;
+            let _ = st.tokens.take_pending();
+        }
         let banned = generation.min_tokens_remaining() > 0;
         if banned {
             generation.sampler.set_banned_tokens(&self.eos);
@@ -178,14 +226,13 @@ impl<S: WeightSource> NemotronExecutor<S> {
                 ),
             });
         }
-        st.history.try_reserve(1).map_err(|_| memory())?;
         let mut tokens = Vec::new();
         tokens.try_reserve_exact(1).map_err(|_| memory())?;
         let eos = self.eos.contains(&token);
         let finish = if eos {
             Some(DecodeFinish::Stop)
         } else if generation.remaining_tokens() == Some(1)
-            || st.history.len() == self.context_limit - 1
+            || st.tokens.history().len() == self.context_limit - 1
         {
             Some(DecodeFinish::Length)
         } else {
@@ -222,11 +269,10 @@ impl<S: WeightSource> NemotronExecutor<S> {
         if finish.is_some() {
             text.push_str(&generation.decoder.finish()?);
         }
-        st.history.push(token);
+        st.tokens.finish_eager_token(token, finish.is_some());
         if !eos {
             generation.record_generated(1);
         }
-        st.finished = finish.is_some();
         tokens.push(token);
         Ok(DecodeBatch {
             tokens,
@@ -240,15 +286,17 @@ impl<S: WeightSource> NemotronExecutor<S> {
         st: &mut NemotronSession<S>,
         generation: &mut GenerationState,
     ) -> Result<DecodeBatch, EngError> {
-        if st.finished || st.history.is_empty() {
+        if st.tokens.is_finished() || st.tokens.history().is_empty() {
             return Err(bad("decode requires prefill and an unfinished session"));
         }
         if generation.cancel.load(Ordering::SeqCst) {
             return Self::cancel(st, generation);
         }
-        if generation.remaining_tokens() == Some(0) || st.history.len() >= self.context_limit {
+        if generation.remaining_tokens() == Some(0)
+            || st.tokens.history().len() >= self.context_limit
+        {
             let text = generation.decoder.finish()?;
-            st.finished = true;
+            st.tokens.mark_finished();
             return Ok(DecodeBatch {
                 tokens: Vec::new(),
                 text,
@@ -275,9 +323,9 @@ impl<S: WeightSource> NemotronExecutor<S> {
     ) -> bool {
         sessions.len() >= 2
             && sessions.iter().all(|st| {
-                !st.finished
-                    && !st.history.is_empty()
-                    && st.history.len() < self.context_limit
+                !st.tokens.is_finished()
+                    && !st.tokens.history().is_empty()
+                    && st.tokens.history().len() < self.context_limit
                     && st.stack.supports_exact_batch()
             })
             && generations.iter().all(|generation| {
@@ -317,8 +365,7 @@ impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
         stack.bind_resource_ledger(&self.ledger);
         Ok(NemotronSession {
             stack,
-            history: Vec::new(),
-            finished: false,
+            tokens: DecodeSession::default(),
         })
     }
 
@@ -413,7 +460,7 @@ impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
     }
 
     fn history<'s>(&self, st: &'s Self::Session) -> &'s [u32] {
-        &st.history
+        st.tokens.history()
     }
 
     fn reset(&mut self, st: &mut Self::Session) -> Result<(), EngError> {
@@ -422,7 +469,11 @@ impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
     }
 
     fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<(), EngError> {
-        Self::clear_on_error(self.prefill_inner(st, toks), st)
+        Self::clear_on_error(self.prefill_inner(st, toks, false), st)
+    }
+
+    fn prefill_for_decode(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<(), EngError> {
+        Self::clear_on_error(self.prefill_inner(st, toks, true), st)
     }
 
     fn decode(
@@ -435,8 +486,34 @@ impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
 
     fn boundary(&mut self, _st: &mut Self::Session) {}
 
-    fn prefix_limits(&self) -> crate::family::session::StoreLimits {
-        crate::family::session::StoreLimits::NONE
+    crate::family::step::state_disk::impl_host_snapshot_reuse_ops!(reuse);
+
+    fn save_prefix(
+        &mut self,
+        st: &Self::Session,
+        key: &[u32],
+        kind: SaveKind,
+    ) -> Result<bool, EngError> {
+        let Some(reuse) = &mut self.reuse else {
+            return Ok(false);
+        };
+        let fed = st.stack.state().position as usize;
+        reuse.save(&st.tokens, fed, key, kind, "nemotron35", || {
+            st.stack.export_state_snapshot()
+        })
+    }
+
+    fn restore_prefix(
+        &mut self,
+        st: &mut Self::Session,
+        prompt: &[u32],
+    ) -> Result<usize, EngError> {
+        let Some(reuse) = &mut self.reuse else {
+            return Ok(0);
+        };
+        reuse.restore(&mut st.tokens, prompt, |snap| {
+            st.stack.import_state_snapshot(snap)
+        })
     }
 
     fn resource_ledger_arc(
@@ -1509,5 +1586,321 @@ mod tests {
         assert_eq!(dev_tokens, host_tokens);
         assert_eq!(dev_text, host_text);
         assert_eq!(dev_usage.first_token_margin, host_usage.first_token_margin);
+    }
+
+    #[test]
+    fn nemotron35_prefix_reuse_disk_persistence_batched_decode_and_tenant_isolation() {
+        use crate::family::{
+            executor::ExecutorOps as _,
+            kv_disk::{KvCacheSettings, MIN_POSITIONS},
+            session::{POOLED_PREFIX_LIMITS, SaveKind, StoreLimits},
+        };
+        use crate::tokenizer::TokenizerIdentity;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+        static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+        struct TempDir(PathBuf);
+        impl TempDir {
+            fn new(prefix: &str) -> Self {
+                let seq = NEXT_DIR.fetch_add(1, AtomicOrdering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "fifi_{prefix}_{}_{}",
+                    std::process::id(),
+                    seq
+                ));
+                std::fs::create_dir_all(&path).unwrap();
+                Self(path)
+            }
+        }
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn pattern(len: usize, mul: usize, modulo: usize, offset: f32, scale: f32) -> Vec<f32> {
+            (0..len)
+                .map(|i| (((i * mul) % modulo) as f32 - offset) * scale)
+                .collect()
+        }
+
+        #[derive(Clone, Copy)]
+        struct HybridPersistSource;
+
+        impl WeightSource for HybridPersistSource {
+            fn dense(&mut self, name: &str) -> Result<Tensor, EngError> {
+                let suffix = name.strip_prefix("language_model.backbone.");
+                Ok(match suffix {
+                    Some("embeddings.weight") => tensor(&[4, 8], &pattern(32, 3, 7, 3.0, 0.05)),
+                    Some(
+                        "norm_f.weight"
+                        | "layers.0.norm.weight"
+                        | "layers.0.mixer.norm.weight"
+                        | "layers.1.norm.weight",
+                    ) => tensor(&[8], &[1.0; 8]),
+                    Some("layers.0.mixer.in_proj.weight") => {
+                        tensor(&[20, 8], &pattern(160, 5, 11, 5.0, 0.02))
+                    }
+                    Some("layers.0.mixer.out_proj.weight") => {
+                        tensor(&[8, 8], &pattern(64, 3, 9, 4.0, 0.02))
+                    }
+                    Some("layers.0.mixer.conv1d.weight") => {
+                        tensor(&[10, 1, 2], &pattern(20, 1, 5, 2.0, 0.05))
+                    }
+                    Some("layers.0.mixer.conv1d.bias") => {
+                        tensor(&[10], &pattern(10, 1, 3, 1.0, 0.02))
+                    }
+                    Some("layers.0.mixer.dt_bias") => tensor(&[2], &[0.05, 0.1]),
+                    Some("layers.0.mixer.A_log") => tensor(&[2], &[-1.0, -0.5]),
+                    Some("layers.0.mixer.D") => tensor(&[2], &[0.5, 0.25]),
+                    Some("layers.1.mixer.q_proj.weight") => {
+                        tensor(&[8, 8], &pattern(64, 7, 11, 5.0, 0.03))
+                    }
+                    Some("layers.1.mixer.k_proj.weight") => {
+                        tensor(&[4, 8], &pattern(32, 3, 7, 3.0, 0.04))
+                    }
+                    Some("layers.1.mixer.v_proj.weight") => {
+                        tensor(&[4, 8], &pattern(32, 5, 7, 3.0, 0.04))
+                    }
+                    Some("layers.1.mixer.o_proj.weight") => {
+                        tensor(&[8, 8], &pattern(64, 2, 9, 4.0, 0.03))
+                    }
+                    None if name == "language_model.lm_head.weight" => {
+                        // Keep row 3 strongly negative so token 3 (EOS) never fires early.
+                        let mut head = pattern(24, 3, 7, 2.0, 0.12);
+                        head.extend_from_slice(&[-10.0; 8]);
+                        tensor(&[4, 8], &head)
+                    }
+                    _ => {
+                        return Err(EngError::Checkpoint(format!(
+                            "unknown hybrid fixture weight {name}"
+                        )));
+                    }
+                })
+            }
+
+            fn expert(
+                &mut self,
+                _layer: u32,
+                _index: ExpertIndex,
+                _projection: ExpertProjection,
+            ) -> Result<Tensor, EngError> {
+                Err(EngError::Checkpoint(
+                    "hybrid fixture has no MoE layers".into(),
+                ))
+            }
+        }
+
+        let make_spec = || {
+            NemotronExecSpec::new(
+                NemotronGeometry {
+                    hidden_size: 8,
+                    vocab_size: 4,
+                    num_attention_heads: 2,
+                    num_key_value_heads: 1,
+                    head_dim: 4,
+                    max_position_embeddings: 1050,
+                    layer_norm_epsilon: 1e-5,
+                },
+                NemotronMambaGeometry {
+                    groups: 1,
+                    state_size: 1,
+                    conv_kernel: 2,
+                    heads: 2,
+                    head_dim: 4,
+                    expand: 1,
+                    inner_size: 8,
+                    chunk_size: 1,
+                },
+                NemotronMoeGeometry {
+                    intermediate_size: 1,
+                    moe_intermediate_size: 1,
+                    latent_size: 2,
+                    shared_expert_intermediate_size: 1,
+                    routed_experts: 4,
+                    shared_experts: 1,
+                    experts_per_token: 1,
+                    n_group: 1,
+                    n_groups: 1,
+                    topk_group: 1,
+                    norm_topk_prob: true,
+                    routed_scaling_factor: 1.0,
+                },
+                vec![NemotronBlockKind::Mamba, NemotronBlockKind::Attention],
+            )
+            .unwrap()
+        };
+
+        let build_stack = || {
+            let spec = make_spec();
+            let state = NemotronState::new(&spec, 1040).unwrap();
+            NemotronStack::new(spec, HybridPersistSource, state).unwrap()
+        };
+
+        let text_id = TokenizerIdentity {
+            tokenizer_json: [1u8; 32],
+            tokenizer_config_json: [2u8; 32],
+            chat_template_jinja: [3u8; 32],
+            generation_config_json: [4u8; 32],
+        };
+
+        let open_disk_exec = |dir: &std::path::Path| {
+            let stack = build_stack();
+            let kv = KvCacheSettings {
+                enabled: Some(true),
+                dir: Some(dir.to_path_buf()),
+                quota_bytes: Some(128 * 1024 * 1024),
+            };
+            let reuse = HostSnapshotReuse::open_explicit(
+                "nemotron35",
+                "nemotron35",
+                "step.nemotron35",
+                "cpu.reference",
+                Some(&kv),
+                true,
+                "hybrid-test-weights".to_string(),
+                &text_id,
+                stack.state_layout(),
+                stack.numeric_path(),
+                POOLED_PREFIX_LIMITS,
+            )
+            .unwrap();
+            NemotronExecutor::new_with_reuse(stack, vec![3], 2, Some(reuse)).unwrap()
+        };
+
+        // 1. Default executor keeps prefix/disk reuse disabled.
+        let (plain_exec, _plain_st) = NemotronExecutor::new(build_stack(), vec![3]).unwrap();
+        assert_eq!(plain_exec.prefix_limits(), StoreLimits::NONE);
+        assert!(!plain_exec.has_disk_tier());
+        assert!(plain_exec.prefix_report().is_none());
+        assert!(plain_exec.prefix_catalog().is_empty());
+        assert!(plain_exec.shared_disk_budget().is_none());
+
+        // 2. Persist Root + Tip (>= MIN_POSITIONS) to HostStoreDisk, then drop and reopen cold.
+        let cache_dir = TempDir::new("nemotron35_kv_disk");
+        let prompt: Vec<u32> = (0..(MIN_POSITIONS + 3)).map(|i| (i % 3) as u32).collect();
+        let root_key = &prompt[..32];
+        let tip_key = &prompt[..MIN_POSITIONS + 1];
+        {
+            let (mut exec1, mut s1) = open_disk_exec(&cache_dir.0);
+            assert_eq!(exec1.prefix_limits(), POOLED_PREFIX_LIMITS);
+            assert!(exec1.has_disk_tier());
+            assert!(exec1.shared_disk_budget().is_some());
+
+            exec1.prefill(&mut s1, root_key).unwrap();
+            assert!(exec1.save_prefix(&s1, root_key, SaveKind::Root).unwrap());
+            assert_eq!(exec1.prefix_report().unwrap().entries, 1);
+
+            exec1.reset(&mut s1).unwrap();
+            exec1.prefill(&mut s1, tip_key).unwrap();
+            assert!(exec1.save_prefix(&s1, tip_key, SaveKind::Tip).unwrap());
+            assert_eq!(exec1.prefix_report().unwrap().entries, 2);
+
+            exec1
+                .reuse
+                .as_mut()
+                .unwrap()
+                .spill_entry_now(tip_key, SaveKind::Tip);
+            exec1.background_drain();
+        }
+        assert!(std::fs::read_dir(&cache_dir.0).unwrap().next().is_some());
+
+        // Cold reopen verifies disk catalog discovery + bit-exact KV/Mamba restore & decode.
+        let (mut oracle_exec, mut oracle_st) =
+            NemotronExecutor::new(build_stack(), vec![3]).unwrap();
+        oracle_exec
+            .prefill_for_decode(&mut oracle_st, &prompt)
+            .unwrap();
+        let mut oracle_job = generation().with_max_tokens(3);
+        let o1 = oracle_exec.decode(&mut oracle_st, &mut oracle_job).unwrap();
+        let o2 = oracle_exec.decode(&mut oracle_st, &mut oracle_job).unwrap();
+        let oracle_logits = oracle_st.stack.logits().unwrap().to_vec();
+        let oracle_snap = oracle_st.stack.export_state_snapshot().unwrap();
+
+        let (mut exec2, mut s2) = open_disk_exec(&cache_dir.0);
+        let catalog = exec2.prefix_catalog();
+        let disk_entry = catalog
+            .iter()
+            .find(|entry| entry.key.as_ref() == tip_key)
+            .expect("disk-backed Tip entry must appear in cold catalog");
+        assert!(disk_entry.restore_bytes > 0);
+        assert!(disk_entry.restore_ms_hint.is_some());
+
+        let covered = exec2.restore_prefix(&mut s2, &prompt).unwrap();
+        assert_eq!(covered, MIN_POSITIONS);
+        assert_eq!(s2.stack.state().position(), MIN_POSITIONS as u32);
+        exec2
+            .prefill_for_decode(&mut s2, &prompt[covered..])
+            .unwrap();
+        let mut job2 = generation().with_max_tokens(3);
+        let b1 = exec2.decode(&mut s2, &mut job2).unwrap();
+        let b2 = exec2.decode(&mut s2, &mut job2).unwrap();
+        assert_eq!(b1, o1);
+        assert_eq!(b2, o2);
+        assert_eq!(s2.stack.logits().unwrap(), oracle_logits.as_slice());
+        let cold_snap = s2.stack.export_state_snapshot().unwrap();
+        assert_eq!(cold_snap.fed, oracle_snap.fed);
+        assert_eq!(cold_snap.shape, oracle_snap.shape);
+        assert_eq!(cold_snap.data.as_slice(), oracle_snap.data.as_slice());
+
+        // 3. Multi-session decode_window over restored prefix + independent session matches oracles.
+        let other_prompt = vec![2u32, 1, 0, 2];
+        let (mut solo_b_exec, mut solo_b) = NemotronExecutor::new(build_stack(), vec![3]).unwrap();
+        solo_b_exec
+            .prefill_for_decode(&mut solo_b, &other_prompt)
+            .unwrap();
+        let mut solo_b_job = generation().with_max_tokens(3);
+        let ob1 = solo_b_exec.decode(&mut solo_b, &mut solo_b_job).unwrap();
+        let ob2 = solo_b_exec.decode(&mut solo_b, &mut solo_b_job).unwrap();
+
+        exec2.reset(&mut s2).unwrap();
+        let mut s2_other = exec2.new_session().unwrap();
+        let covered_w = exec2
+            .restore_prefix_under(&mut s2, &prompt, prompt.len())
+            .unwrap();
+        assert_eq!(covered_w, MIN_POSITIONS);
+        exec2
+            .prefill_for_decode(&mut s2, &prompt[covered_w..])
+            .unwrap();
+        exec2
+            .prefill_for_decode(&mut s2_other, &other_prompt)
+            .unwrap();
+        let mut j_a = generation().with_max_tokens(3);
+        let mut j_b = generation().with_max_tokens(3);
+        let step1 = exec2
+            .decode_window(&mut [&mut s2, &mut s2_other], &mut [&mut j_a, &mut j_b])
+            .unwrap();
+        assert_eq!(step1[0].as_ref().unwrap(), &o1);
+        assert_eq!(step1[1].as_ref().unwrap(), &ob1);
+        let step2 = exec2
+            .decode_window(&mut [&mut s2, &mut s2_other], &mut [&mut j_a, &mut j_b])
+            .unwrap();
+        assert_eq!(step2[0].as_ref().unwrap(), &o2);
+        assert_eq!(step2[1].as_ref().unwrap(), &ob2);
+
+        // 4. Tenant namespace isolation across both live RAM and reopened disk persistence.
+        let tenant_dir = TempDir::new("nemotron35_kv_tenant");
+        {
+            let (mut t_exec, mut t_st) = open_disk_exec(&tenant_dir.0);
+            t_exec.set_tenant_scope(Some("tenant-a"));
+            t_exec.prefill(&mut t_st, tip_key).unwrap();
+            assert!(t_exec.save_prefix(&t_st, tip_key, SaveKind::Tip).unwrap());
+            t_exec
+                .reuse
+                .as_mut()
+                .unwrap()
+                .spill_entry_now(tip_key, SaveKind::Tip);
+            t_exec.background_drain();
+        }
+        let (mut t_reopen, mut t_st2) = open_disk_exec(&tenant_dir.0);
+        assert_eq!(t_reopen.restore_prefix(&mut t_st2, &prompt).unwrap(), 0);
+        t_reopen.set_tenant_scope(Some("tenant-b"));
+        assert_eq!(t_reopen.restore_prefix(&mut t_st2, &prompt).unwrap(), 0);
+        t_reopen.set_tenant_scope(Some("tenant-a"));
+        assert_eq!(
+            t_reopen.restore_prefix(&mut t_st2, &prompt).unwrap(),
+            MIN_POSITIONS
+        );
     }
 }

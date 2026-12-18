@@ -46,7 +46,7 @@ Reuse requires the new prompt's token IDs to match a saved prefix.
 | SenseNova-Loop-9B, CUDA | Implemented (opt-in `"prefix_reuse": true`, `FIFI_SENSENOVA_CUDA=1`) | Implemented (`step-state-v2`, opt-in `kv_cache` or `FIFI_KV_CACHE*`) |
 | Flint GGUF, CUDA & Apple Silicon (Metal) | **Qualified, default-on** (rollback `FIFI_FLINT_PREFIX_REUSE=0` or `"prefix_reuse": false`) | **Qualified** (`step-state-v2`, opt-in `kv_cache`) |
 | Flint, Apple Silicon (MLX safetensors) | Experimental (`"prefix_reuse": true` + `FIFI_FLINT_PREFIX_REUSE=1`) | Implemented (`step-state-v2` incremental `PageChunk` when reuse is on; environment `FIFI_KV_CACHE*`, not the `kv_cache` config key) |
-| Nemotron 3.5 Super, CUDA / CPU | Not supported | Not supported |
+| Nemotron 3.5 Super, CUDA / CPU | Implemented (opt-in `"prefix_reuse": true`) | Implemented (`step-state-v2`, opt-in `kv_cache` or `FIFI_KV_CACHE*` with `"prefix_reuse": true`) |
 
 ## Observing reuse in API responses and logs
 
