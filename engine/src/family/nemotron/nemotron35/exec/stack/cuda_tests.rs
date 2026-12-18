@@ -1119,3 +1119,49 @@ fn cuda_worker_production_path_enforces_constraints_and_sampling() {
     assert_eq!(cuda_txt, cpu_txt);
     assert!(cuda_usage.first_token_margin.is_some());
 }
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[test]
+fn cuda_stack_score_step_compact_row_matches_logits_and_preserves_state() {
+    use crate::family::{
+        session::TokenStepper, stack_score::StackScoreStep, step::stepper::compact_row_from_logits,
+    };
+
+    let _gpu = super::gpu_test_lock();
+    if !cuda_device_present() {
+        return;
+    }
+
+    let mut cpu_stack = cpu_stack();
+    let mut cpu_stepper = StackScoreStep(&mut cpu_stack);
+    assert!(!cpu_stepper.supports_compact_scoring());
+    assert!(cpu_stepper.compact_row(0, 1, 3).unwrap().is_none());
+
+    let mut ref_cuda = cuda_stack();
+    let mut compact_cuda = cuda_stack();
+    ref_cuda.prefill(&[0]).unwrap();
+    compact_cuda.prefill(&[0]).unwrap();
+
+    let mut ref_stepper = StackScoreStep(&mut ref_cuda);
+    let mut compact_stepper = StackScoreStep(&mut compact_cuda);
+    assert!(compact_stepper.supports_compact_scoring());
+    assert_eq!(compact_stepper.fed(), 1);
+    assert!(matches!(
+        compact_stepper.compact_row(1, 3, 3),
+        Err(EngError::BadRequest(_))
+    ));
+    assert_eq!(compact_stepper.fed(), 1);
+
+    let full_logits = ref_stepper.logits(1).unwrap();
+    let want = compact_row_from_logits(&full_logits, 3, 3, 2).unwrap();
+    let got = compact_stepper
+        .compact_row(1, 2, 3)
+        .unwrap()
+        .expect("CUDA StackScoreStep produces compact row");
+    assert_eq!(got, want);
+    assert_eq!(compact_stepper.fed(), 2);
+    assert!(compact_cuda.logits().is_none());
+    assert!(compact_cuda.has_head_hidden());
+    let materialized = compact_cuda.ensure_logits().unwrap().to_vec();
+    assert_eq!(materialized, full_logits);
+}

@@ -2929,6 +2929,85 @@ mod f32_projection_tests {
         assert_eq!(ctx.workspace_bytes(), bytes);
     }
 
+    #[test]
+    fn workspace_row_score_f32_bf16_and_f8_match_full_logits() {
+        if !super::super::device_present("workspace_row_score_f32_bf16_and_f8_match_full_logits") {
+            return;
+        }
+        use crate::family::step::stepper::{compact_row_from_logits, compact_row_from_score};
+
+        let ctx = CudaContext::with_workspace(Activations { x: 4, xf: 4, y: 4 })
+            .expect("small workspace");
+        let x = [0.75_f32, -0.5, 1.25, 0.25];
+
+        // 1. F32 row score with sampler_vocab < rows.
+        let f32_weights: Vec<f32> = vec![
+            0.5, -1.0, 0.25, 2.0, //
+            -0.5, 0.75, 1.5, -0.25, //
+            1.0, 0.5, -0.75, 0.5, //
+            -1.25, -0.5, 0.25, 1.5, //
+            9.0, 9.0, 9.0, 9.0, // excluded above sampler_vocab=4
+        ];
+        let w_f32 = upload_floats(&ctx, &f32_weights);
+        let full_f32 = ctx.linear_f32(&w_f32, [5, 4], &x).unwrap();
+        let want_f32 = compact_row_from_logits(&full_f32, 5, 4, 2).unwrap();
+        let got_f32 =
+            compact_row_from_score(ctx.linear_row_score_f32(&w_f32, [5, 4], &x, 2, 4).unwrap());
+        assert_eq!(got_f32, want_f32);
+        assert!(ctx.linear_row_score_f32(&w_f32, [5, 4], &x, 4, 4).is_err());
+
+        // 2. BF16 row score + non-finite code xf check.
+        let bf16_codes: Vec<u16> = f32_weights[..16]
+            .iter()
+            .map(|&v| half::bf16::from_f32(v).to_bits())
+            .collect();
+        let bf16_bytes: Vec<u8> = bf16_codes.iter().flat_map(|c| c.to_le_bytes()).collect();
+        let w_bf16 = ctx.upload(&bf16_bytes).unwrap();
+        let full_bf16 = ctx.bf16_matvec(&w_bf16, [4, 4], &x).unwrap();
+        let want_bf16 = compact_row_from_logits(&full_bf16, 4, 3, 1).unwrap();
+        let got_bf16 = compact_row_from_score(
+            ctx.bf16_matvec_row_score(&w_bf16, [4, 4], &x, 1, 3)
+                .unwrap(),
+        );
+        assert_eq!(got_bf16, want_bf16);
+
+        let mut bad_bf16_codes = bf16_codes;
+        bad_bf16_codes[5] = 0x7fc0; // quiet NaN in bf16
+        let bad_bf16 = ctx
+            .upload(
+                &bad_bf16_codes
+                    .iter()
+                    .flat_map(|c| c.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        assert!(matches!(
+            ctx.bf16_matvec_row_score(&bad_bf16, [4, 4], &x, 1, 4),
+            Err(EngError::BadRequest(_))
+        ));
+        ctx.ensure_usable().unwrap();
+
+        // 3. F8_E4M3 row score with positive scale.
+        let f8_codes: Vec<u8> = vec![
+            0x38, 0xb8, 0x30, 0x40, //
+            0xb0, 0x3c, 0x44, 0x80, //
+            0x34, 0x3a, 0xbc, 0x3e, //
+            0x42, 0xaa, 0x32, 0x36, //
+        ];
+        let w_f8 = ctx.upload(&f8_codes).unwrap();
+        let full_f8 = ctx.f8_matvec(&w_f8, 0.5, [4, 4], &x).unwrap();
+        let want_f8 = compact_row_from_logits(&full_f8, 4, 4, 3).unwrap();
+        let got_f8 = compact_row_from_score(
+            ctx.f8_matvec_row_score(&w_f8, 0.5, [4, 4], &x, 3, 4)
+                .unwrap(),
+        );
+        assert_eq!(got_f8, want_f8);
+        assert!(
+            ctx.f8_matvec_row_score(&w_f8, 0.0, [4, 4], &x, 3, 4)
+                .is_err()
+        );
+        ctx.ensure_usable().unwrap();
+    }
 }
 
 #[cfg(test)]
