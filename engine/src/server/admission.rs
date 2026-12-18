@@ -26,7 +26,7 @@ use crate::family::mem::{DEVICE, hybrid_kv};
 use crate::family::minicpm::minicpm5::{self, MiniCPM5Spec};
 use crate::family::qwen::qwen36::settings::{
     Activation, KvDtype, ROTARY_DIM, SlotRequest, cache_growth_per_position, check_weight_format,
-    delta_state_bytes,
+    delta_state_bytes, parse_kv_dtype,
 };
 use crate::family::spec::{NEMOTRON_BOLT_E4B, QWEN3_6_35B_A3B};
 #[cfg(any(
@@ -740,9 +740,14 @@ fn plan_q36_demand(
         account_gguf_split_tensors(header, Some(&dense_set), &[], false)
             .map_err(|e| map_eng_err(engine, e))?;
 
+    // The one reader of the `kv_dtype` member is the executor's `parse_kv_dtype`, so admission
+    // plans the bytes `cache_growth_per_position` assigns to the parsed form. The arm's own form
+    // gate (`cuda/start.rs::kv_mode_of`) can still refuse a parsed form at start (`bf16` is an
+    // MLX-arm form). An unset member keeps the Q8 plan: the start picks the form from the free
+    // card (`Q36Settings::kv_auto`).
     let kv_mode = match engine.qwen36.as_ref().and_then(|q| q.kv_dtype.as_deref()) {
-        Some("f32" | "fp16") => KvDtype::F32,
-        _ => KvDtype::Q8,
+        Some(text) => parse_kv_dtype(text).map_err(|e| map_eng_err(engine, e))?,
+        None => KvDtype::Q8,
     };
     let kv_per_pos = cache_growth_per_position(&QWEN3_6_35B_A3B, kv_mode, Activation::Bf16)
         .map_err(|e| map_eng_err(engine, e))?;
@@ -2621,6 +2626,103 @@ mod tests {
             .slots = Some(SlotRequest::Exactly(257));
         let bad_slots = plan_runtime_memory_demand(&engine).expect_err("257 slots must refuse");
         assert!(bad_slots.starts_with("memory_plan: "), "{bad_slots}");
+    }
+
+    /// Plans the Q36 GGUF engine in `dir`, which holds `write_sparse_q36_gguf`'s checkpoint, naming
+    /// `kv_dtype` at a 2,048 context.
+    fn q36_kv_demand(dir: &Path, kv_dtype: Option<&str>) -> Result<RuntimeMemoryDemand, String> {
+        use crate::family::qwen::qwen36::settings::Q36Options;
+
+        let mut engine = test_engine("q36", "qwen3_6_35b_a3b", dir.to_path_buf());
+        engine.qwen36 = Some(Q36Options {
+            kv_dtype: kv_dtype.map(str::to_string),
+            context_limit: Some(2048),
+            ..Q36Options::default()
+        });
+        plan_runtime_memory_demand(&engine)
+    }
+
+    /// The KV bytes per position of a planned Q36 demand. The demand carries
+    /// `delta_state + kv_per_pos * ctx`, and a form other than Q8 carries no dormant plan, so the
+    /// growth reads straight off it.
+    fn q36_planned_kv_bytes_per_position(demand: &RuntimeMemoryDemand) -> u64 {
+        demand
+            .inference_state_bytes
+            .saturating_sub(delta_state_bytes(&QWEN3_6_35B_A3B).unwrap())
+            / 2048
+    }
+
+    /// The KV growth per position the executor reserves for `kv_dtype`: the typed reader the CUDA
+    /// load calls, feeding the one growth authority.
+    fn executor_kv_bytes_per_position(kv_dtype: &str) -> u64 {
+        use crate::family::qwen::qwen36::settings::{Backend, kv_dtype_of};
+
+        let kv = kv_dtype_of(Some(kv_dtype), Backend::Cuda).expect("the executor accepts the form");
+        cache_growth_per_position(&QWEN3_6_35B_A3B, kv, Activation::Bf16).unwrap()
+    }
+
+    #[test]
+    fn q36_bf16_kv_dtype_plans_the_executor_bf16_bytes_per_position() {
+        let dir = tempfile::tempdir().unwrap();
+        write_sparse_q36_gguf(&dir.path().join("q36.gguf"));
+
+        let planned = q36_planned_kv_bytes_per_position(
+            &q36_kv_demand(dir.path(), Some("bf16")).expect("bf16 plans"),
+        );
+        assert_eq!(
+            planned,
+            executor_kv_bytes_per_position("bf16"),
+            "admission plans the form the executor reserves"
+        );
+        // bf16 sits strictly between Q8 and F32, so the retired `bf16 -> Q8` plan fails the
+        // equality above.
+        let (q8_bytes, f32_bytes) = (
+            executor_kv_bytes_per_position("q8"),
+            executor_kv_bytes_per_position("f32"),
+        );
+        assert!(
+            q8_bytes < planned && planned < f32_bytes,
+            "q8 {q8_bytes} < bf16 {planned} < f32 {f32_bytes}"
+        );
+    }
+
+    #[test]
+    fn q36_fp16_and_unknown_kv_dtype_are_refused_by_admission_and_executor_alike() {
+        use crate::family::qwen::qwen36::settings::{Backend, kv_dtype_of};
+
+        let dir = tempfile::tempdir().unwrap();
+        write_sparse_q36_gguf(&dir.path().join("q36.gguf"));
+        for text in ["f16", "fp16", "Q8", "int8", ""] {
+            let executor =
+                kv_dtype_of(Some(text), Backend::Cuda).expect_err("the executor refuses the value");
+            let refused = q36_kv_demand(dir.path(), Some(text))
+                .expect_err("admission refuses the value the executor refuses");
+            assert!(refused.starts_with("memory_plan: "), "{text:?}: {refused}");
+            assert!(
+                refused.contains(&executor.describe()),
+                "{text:?}: admission must name the parser's refusal; got {refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn q36_f32_q8_and_unset_kv_dtype_keep_their_plans() {
+        let dir = tempfile::tempdir().unwrap();
+        write_sparse_q36_gguf(&dir.path().join("q36.gguf"));
+
+        let f32_demand = q36_kv_demand(dir.path(), Some("f32")).expect("f32 plans");
+        assert_eq!(
+            q36_planned_kv_bytes_per_position(&f32_demand),
+            executor_kv_bytes_per_position("f32"),
+            "f32 keeps planning the F32 form"
+        );
+        // `q8` and an unset member take the same plan: Q8, the dormant one where the build has it.
+        let q8_demand = q36_kv_demand(dir.path(), Some("q8")).expect("q8 plans");
+        let unset_demand = q36_kv_demand(dir.path(), None).expect("an unset member plans");
+        assert_eq!(
+            q8_demand, unset_demand,
+            "an unset kv_dtype keeps the Q8 plan"
+        );
     }
 
     #[test]
