@@ -54,10 +54,7 @@ use crate::{
 
 /// Default prefix-store limits for pooled step hosts: one pinned root plus three LRU entries
 /// (four slots total, matching `HostStoreDisk` spill accounting).
-pub(crate) const POOLED_PREFIX_LIMITS: StoreLimits = StoreLimits {
-    roots: 1,
-    entries: 3,
-};
+pub(crate) use crate::family::session::POOLED_PREFIX_LIMITS;
 
 /// Device-side contract a resident [`DeviceStep`] implements to host multiple pooled sessions
 /// through [`PooledStepHost`] and [`PooledSessions`].

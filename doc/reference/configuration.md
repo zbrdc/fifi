@@ -102,9 +102,9 @@ MLX ignores `capture` and refuses `tiered` and `gguf_sha256`.
 
 ### Prefix cache on disk
 
-`kv_cache` persists saved prefixes to local disk for Qwen3.6/Qwen3.8, Flash-Next GGUF CUDA (`qwen3_8_flash_next`), Bolt (`gemma4`), Raon-1, MiniCPM5, Inkling 2 Loop, Inkling 2 Mini, Mellum 2.1, Flint GGUF, and Muse Glimmer. Set `kv_cache` on the engine entry (or `qwen36.kv_cache` / `gemma4.kv_cache`, never both).
+`kv_cache` persists saved prefixes to local disk for Qwen3.6/Qwen3.8, Flash-Next GGUF CUDA (`qwen3_8_flash_next`), Bolt (`gemma4`), Raon-1, MiniCPM5, Inkling 2 Loop, Inkling 2 Mini, Mellum 2.1, SenseNova (`FIFI_SENSENOVA_CUDA=1` with `prefix_reuse`), Flint GGUF, and Muse Glimmer. Set `kv_cache` on the engine entry (or `qwen36.kv_cache` / `gemma4.kv_cache`, never both).
 
-Flash-Next MLX and Flint MLX refuse the `kv_cache` configuration key. Flint MLX arms its opt-in disk tier through `FIFI_KV_CACHE=1` or `FIFI_KV_CACHE_DIR` with `FIFI_FLINT_PREFIX_REUSE=1`, and canonical MLX snapshots default on (`FIFI_MLX_CANONICAL_SNAPSHOT=0` rolls back). SenseNova keeps no on-disk prefix cache.
+Flash-Next MLX and Flint MLX refuse the `kv_cache` configuration key. Flint MLX arms its opt-in disk tier through `FIFI_KV_CACHE=1` or `FIFI_KV_CACHE_DIR` with `FIFI_FLINT_PREFIX_REUSE=1`, and canonical MLX snapshots default on (`FIFI_MLX_CANONICAL_SNAPSHOT=0` rolls back). SenseNova CPU (`FIFI_SENSENOVA_CUDA` unset) refuses `kv_cache`.
 
 ```json
 "kv_cache": { "dir": "/var/cache/fifi/kv", "quota_bytes": 21474836480 }

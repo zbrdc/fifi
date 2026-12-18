@@ -279,9 +279,10 @@ pub(crate) fn load_card_step(
     Ok((ctx, gguf, model, step, dense_blocks))
 }
 
-/// Starts the card engine of one GGUF file and returns it with the context it serves: the
-/// model's `trained` context (or explicit `context_limit`), cut to the positions the device
-/// admits once the weights and the step's scratch are on it.
+/// Starts the card engine of one GGUF file and returns it with the context it serves and whether
+/// an opt-in on-disk prefix cache is armed: the model's `trained` context (or explicit
+/// `context_limit`), cut to the positions the device admits once the weights and the step's scratch
+/// are on it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start(
     file: PathBuf,
@@ -292,9 +293,26 @@ pub(crate) fn start(
     trained: u32,
     context_limit: Option<u32>,
     prefix_reuse: bool,
-) -> Result<(Engine, u32), EngError> {
-    let (prefix_limits, plain_reuse) = reuse_limits(prefix_reuse);
-    start_with_sessions(
+    kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
+    text_identity: &crate::tokenizer::TokenizerIdentity,
+    family_dir: &'static str,
+) -> Result<(Engine, u32, bool), EngError> {
+    let pooled = pools_sessions(
+        Some(crate::family::seq_plan::GLOBAL_SESSION_TARGET),
+        crate::family::step::spec_host::Dflash2ServeOptions::from_env()?.is_some(),
+    );
+    let reuse = crate::family::step::state_disk::select_explicit_gguf_card_reuse(
+        family_dir,
+        family_dir,
+        kv_cache,
+        prefix_reuse,
+        pooled,
+        &file,
+        limits.max_header_bytes,
+        text_identity,
+    )?;
+    let kv_disk_armed = reuse.disk.is_some();
+    let (engine, admitted) = start_with_sessions(
         file,
         limits,
         ready_note,
@@ -304,22 +322,12 @@ pub(crate) fn start(
         context_limit,
         Some(crate::family::seq_plan::GLOBAL_SESSION_TARGET),
         true,
-        prefix_limits,
-        plain_reuse,
-        None,
+        reuse.prefix_limits,
+        reuse.plain_reuse,
+        reuse.disk,
         PrefillGeometry::default(),
-    )
-}
-
-/// The prefix-store admission the resolved `prefix_reuse` decision selects for both session
-/// paths: the kept limits when reuse is on, and no store at all when it is off (audit U-05).
-fn reuse_limits(prefix_reuse: bool) -> (StoreLimits, Option<StoreLimits>) {
-    let kept = crate::family::executor::KEPT_LIMITS;
-    if prefix_reuse {
-        (kept, Some(kept))
-    } else {
-        (StoreLimits::NONE, None)
-    }
+    )?;
+    Ok((engine, admitted, kv_disk_armed))
 }
 
 /// Whether a card start of `max_seqs` sessions hosts them in [`PooledSessions`]: more than one
@@ -1019,19 +1027,6 @@ impl CardStep {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn reuse_limits_honor_the_prefix_reuse_decision() {
-        use super::reuse_limits;
-        use crate::family::executor::KEPT_LIMITS;
-        use crate::family::session::StoreLimits;
-        let (limits, plain) = reuse_limits(true);
-        assert_eq!(limits, KEPT_LIMITS);
-        assert_eq!(plain, Some(KEPT_LIMITS));
-        let (limits, plain) = reuse_limits(false);
-        assert_eq!(limits, StoreLimits::NONE);
-        assert_eq!(plain, None);
-    }
-
     /// N1 regression: on a qualified checkpoint and device, the served card-step startup plans
     /// and opens the compact KV form an explicit `FIFI_STEP_KV_FORMAT=q8` asks for.
     ///

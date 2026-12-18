@@ -1731,6 +1731,113 @@ pub(crate) fn open_host_store_disk(
     ))
 }
 
+fn pinned_prefix_identity(
+    weights_hex: String,
+    text_identity: &crate::tokenizer::TokenizerIdentity,
+) -> PrefixIdentity {
+    PrefixIdentity::pinned(
+        weights_hex,
+        crate::weights::sha256_hex(&text_identity.tokenizer_json),
+        crate::weights::sha256_hex(&text_identity.chat_template_jinja),
+    )
+}
+
+#[cfg_attr(
+    all(not(feature = "native-cuda"), not(test)),
+    expect(dead_code, reason = "called by CUDA pooled-card starts and tests")
+)]
+pub(crate) struct CardReuseSelection {
+    pub(crate) prefix_limits: StoreLimits,
+    pub(crate) plain_reuse: Option<StoreLimits>,
+    pub(crate) disk: Option<DiskPlan>,
+}
+
+/// Resolves pooled/single-session reuse limits and an opt-in GGUF [`DiskPlan`] for shared CUDA
+/// card starts (`family/qwen/cuda/serve.rs`), keeping persistent disk storage gated on both
+/// `prefix_reuse` and pooled-session execution.
+#[cfg_attr(
+    all(not(feature = "native-cuda"), not(test)),
+    expect(dead_code, reason = "called by CUDA pooled-card starts and tests")
+)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_explicit_gguf_card_reuse(
+    label: &str,
+    family_dir: &'static str,
+    kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
+    prefix_reuse: bool,
+    pooled: bool,
+    gguf_path: &std::path::Path,
+    max_header_bytes: usize,
+    text_identity: &crate::tokenizer::TokenizerIdentity,
+) -> Result<CardReuseSelection, EngError> {
+    let prefix_limits = if prefix_reuse {
+        crate::family::session::POOLED_PREFIX_LIMITS
+    } else {
+        StoreLimits::default()
+    };
+    let plain_reuse = prefix_reuse.then_some(crate::family::executor::KEPT_LIMITS);
+    let disk = if pooled {
+        let header = crate::weights::shared_header(gguf_path, max_header_bytes)?;
+        explicit_gguf_disk_plan(
+            label,
+            family_dir,
+            kv_cache,
+            prefix_reuse,
+            gguf_path,
+            &header,
+            text_identity,
+        )?
+    } else {
+        if kv_cache.is_some() {
+            eprintln!(
+                "{label}: kv disk tier off: the single-session card step keeps its prompt states in host memory only"
+            );
+        }
+        None
+    };
+    Ok(CardReuseSelection {
+        prefix_limits,
+        plain_reuse,
+        disk,
+    })
+}
+
+/// Plans an opt-in [`DiskPlan`] for any GGUF-backed CUDA pooled-card start without duplicating
+/// [`crate::family::kv_disk::plan_tier_explicit`], [`crate::weights::gguf_identity_digest`],
+/// and [`PrefixIdentity::pinned`] wiring.
+#[cfg_attr(
+    all(not(feature = "native-cuda"), not(test)),
+    expect(dead_code, reason = "called by CUDA pooled-card starts and tests")
+)]
+pub(crate) fn explicit_gguf_disk_plan(
+    label: &str,
+    family_dir: &'static str,
+    kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
+    prefix_reuse: bool,
+    gguf_path: &std::path::Path,
+    header: &crate::weights::GgufHeader,
+    text_identity: &crate::tokenizer::TokenizerIdentity,
+) -> Result<Option<DiskPlan>, EngError> {
+    if !prefix_reuse {
+        eprintln!("{label}: kv disk tier off: prefix reuse is off");
+        return Ok(None);
+    }
+    let Some((resolved, origin)) =
+        crate::family::kv_disk::plan_tier_explicit(kv_cache, family_dir, label)?
+    else {
+        return Ok(None);
+    };
+    let weights_hex = crate::weights::sha256_hex(
+        &crate::weights::gguf_identity_digest(header, gguf_path, None)
+            .map_err(|error| EngError::Checkpoint(format!("{label} prefix identity: {error}")))?,
+    );
+    Ok(Some(DiskPlan {
+        resolved,
+        origin,
+        identity: pinned_prefix_identity(weights_hex, text_identity),
+    }))
+}
+
 /// Opens a [`HostStoreDisk`] directly from an already-resolved [`crate::family::kv_disk::Resolved`]
 /// directory and quota (for callers that share a partitioned physical storage budget with
 /// Honeycomb NVMe spill).
@@ -1748,11 +1855,7 @@ pub(crate) fn open_host_store_disk_resolved(
     numeric_path: String,
     slots: usize,
 ) -> Option<HostStoreDisk> {
-    let identity = PrefixIdentity::pinned(
-        weights_hex,
-        crate::weights::sha256_hex(&text_identity.tokenizer_json),
-        crate::weights::sha256_hex(&text_identity.chat_template_jinja),
-    );
+    let identity = pinned_prefix_identity(weights_hex, text_identity);
     let contract = family_contract(adapter, backend_tag, shape, position_encoding, "chat");
     let load = load_identity(&identity, shape, contract, numeric_path);
     HostStoreDisk::open(label, resolved, origin, &load, slots.max(1))
@@ -5318,5 +5421,88 @@ mod tests {
             assert_eq!(restored.fed(), fed);
             assert_eq!(restored.buffer(), expected.as_slice());
         }
+    }
+
+    #[test]
+    fn select_explicit_gguf_card_reuse_gates_prefix_reuse_and_pooled_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let gguf = dir.path().join("model.gguf");
+        let mut raw = b"GGUF".to_vec();
+        raw.extend_from_slice(&3u32.to_le_bytes());
+        raw.extend_from_slice(&0u64.to_le_bytes());
+        raw.extend_from_slice(&0u64.to_le_bytes());
+        std::fs::write(&gguf, raw).unwrap();
+
+        let cache_dir = dir.path().join("kv-cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let kv = crate::family::kv_disk::KvCacheSettings {
+            enabled: Some(true),
+            dir: Some(cache_dir.clone()),
+            quota_bytes: Some(1 << 30),
+        };
+        let text_id = crate::tokenizer::TokenizerIdentity {
+            tokenizer_json: [1u8; 32],
+            tokenizer_config_json: [3u8; 32],
+            chat_template_jinja: [2u8; 32],
+            generation_config_json: [4u8; 32],
+        };
+
+        let off = select_explicit_gguf_card_reuse(
+            "sensenova",
+            "sensenova",
+            Some(&kv),
+            false,
+            true,
+            &gguf,
+            1 << 20,
+            &text_id,
+        )
+        .expect("reuse off succeeds");
+        assert_eq!(off.prefix_limits, StoreLimits::default());
+        assert_eq!(off.plain_reuse, None);
+        assert!(off.disk.is_none());
+
+        let single = select_explicit_gguf_card_reuse(
+            "sensenova",
+            "sensenova",
+            Some(&kv),
+            true,
+            false,
+            &gguf,
+            1 << 20,
+            &text_id,
+        )
+        .expect("single session succeeds");
+        assert_eq!(
+            single.prefix_limits,
+            crate::family::session::POOLED_PREFIX_LIMITS
+        );
+        assert_eq!(
+            single.plain_reuse,
+            Some(crate::family::executor::KEPT_LIMITS)
+        );
+        assert!(single.disk.is_none());
+
+        let pooled = select_explicit_gguf_card_reuse(
+            "sensenova",
+            "sensenova",
+            Some(&kv),
+            true,
+            true,
+            &gguf,
+            1 << 20,
+            &text_id,
+        )
+        .expect("pooled reuse succeeds");
+        assert_eq!(
+            pooled.prefix_limits,
+            crate::family::session::POOLED_PREFIX_LIMITS
+        );
+        assert_eq!(
+            pooled.plain_reuse,
+            Some(crate::family::executor::KEPT_LIMITS)
+        );
+        let plan = pooled.disk.expect("pooled disk plan armed");
+        assert_eq!(plan.resolved.dir, cache_dir);
     }
 }

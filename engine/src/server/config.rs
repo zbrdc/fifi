@@ -487,6 +487,8 @@ impl EngineConfig {
             Some((self.kv_cache.as_ref(), "muse_glimmer"))
         } else if self.family == FLASH_FAMILY {
             Some((self.kv_cache.as_ref(), "flash_next"))
+        } else if self.family == SENSENOVA_FAMILY {
+            Some((self.kv_cache.as_ref(), "sensenova"))
         } else {
             None
         }
@@ -664,6 +666,7 @@ impl Config {
                 || engine.family == FLINT_FAMILY
                 || engine.family == MUSE_GLIMMER_FAMILY
                 || engine.family == FLASH_FAMILY
+                || engine.family == SENSENOVA_FAMILY
             {
                 if let Err(err) = cache.checked() {
                     errors.push(format!("engines[{index}].{err}"));
@@ -1677,11 +1680,17 @@ mod tests {
                 .context_limit,
             Some(2048)
         );
+        let with_kv = text.replace(
+            r#""family": "sensenova""#,
+            r#""family": "sensenova", "kv_cache": {}"#,
+        );
+        assert!(
+            load(&with_kv).expect("sensenova takes kv_cache").engines[0]
+                .kv_cache_options()
+                .is_some_and(|(kv, family)| kv.is_some() && family == "sensenova")
+        );
         for (member, refusal) in [
-            (
-                r#""kv_cache": {}"#,
-                "sensenova family does not keep an on-disk prefix cache",
-            ),
+            (r#""kv_cache": { "quota_bytes": 1 }"#, "quota_bytes"),
             (r#""qwen36": {}"#, "sets qwen36"),
         ] {
             let with_option = text.replace(
@@ -2109,6 +2118,20 @@ mod tests {
         assert_eq!(
             flash_cfg.engines[0].kv_cache_options(),
             Some((Some(&want), "flash_next"))
+        );
+        // SenseNova accepts on-disk `kv_cache` for CUDA pooled `StepDiskTier` (`FIFI_SENSENOVA_CUDA=1`).
+        let sensenova = VALID
+            .replace(r#""tokenizer_dir": "t""#, r#""tokenizer_dir": "m""#)
+            .replace(
+                r#""family": "fake""#,
+                r#""family": "sensenova", "kv_cache": {"dir": "/c"}"#,
+            );
+        assert!(
+            load(&sensenova)
+                .expect("sensenova accepts kv_cache")
+                .engines[0]
+                .kv_cache_options()
+                .is_some_and(|(kv, family)| kv.is_some() && family == "sensenova")
         );
     }
 

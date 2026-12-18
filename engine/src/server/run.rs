@@ -1642,16 +1642,26 @@ fn start_sensenova(
     prefix_reuse: bool,
     ready_note: ReadyNote,
 ) -> Result<StartedEngine, EngError> {
-    let (started, cuda) = sensenova::serve::start_engine(
-        &config.model_dir,
-        config.context_limit,
-        ready_note,
-        prefix_reuse,
-    )?;
-    let (backend, backend_origin) = if cuda {
-        ("cuda", crate::capability::effective::Origin::Environment)
-    } else {
-        ("cpu", crate::capability::effective::Origin::Default)
+    let kv_cache = config
+        .kv_cache
+        .as_ref()
+        .map(crate::family::kv_disk::KvCacheOptions::checked)
+        .transpose()
+        .map_err(EngError::BadRequest)?;
+    let ((started, cuda, kv_disk), backend, backend_origin) = {
+        let out = sensenova::serve::start_engine(
+            &config.model_dir,
+            config.context_limit,
+            prefix_reuse,
+            kv_cache.as_ref(),
+            ready_note,
+        )?;
+        let (backend, backend_origin) = if out.1 {
+            ("cuda", crate::capability::effective::Origin::Environment)
+        } else {
+            ("cpu", crate::capability::effective::Origin::Default)
+        };
+        (out, backend, backend_origin)
     };
     let effective = shared_served_effective(
         backend,
@@ -1662,7 +1672,7 @@ fn start_sensenova(
         context_origin_of(config),
         cuda && prefix_reuse,
         prefix_reuse_origin_of(config, !cuda),
-        false,
+        kv_disk,
         None,
     );
     Ok(StartedEngine {
@@ -2570,6 +2580,27 @@ mod tests {
             nemotron: None,
             gemma4: None,
         }
+    }
+
+    #[test]
+    fn sensenova_cpu_refuses_explicit_kv_cache() {
+        if std::env::var("FIFI_SENSENOVA_CUDA").as_deref() == Ok("1") {
+            return;
+        }
+        let mut engine = engine_of(crate::family::qwen::sensenova::FAMILY, None);
+        engine.kv_cache = Some(crate::family::kv_disk::KvCacheOptions {
+            dir: Some(std::env::temp_dir().join("sensenova-cpu-kv-test")),
+            quota_bytes: Some(1 << 30),
+            enabled: Some(true),
+        });
+        let err = super::start_sensenova(&engine, false, None)
+            .err()
+            .expect("CPU SenseNova must refuse explicit kv_cache");
+        assert!(
+            err.describe().contains("SenseNova CPU serving"),
+            "{}",
+            err.describe()
+        );
     }
 
     /// The pinned unset-key table, by build: on the CUDA build only the three

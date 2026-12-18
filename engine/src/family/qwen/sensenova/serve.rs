@@ -81,9 +81,16 @@ fn trained_context(file: &Path) -> Result<u32, EngError> {
 pub(crate) fn start_engine(
     model: &Path,
     requested_context: Option<u32>,
-    ready_note: ReadyNote,
     prefix_reuse: bool,
-) -> Result<(StartedEngine, bool), EngError> {
+    kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
+    ready_note: ReadyNote,
+) -> Result<(StartedEngine, bool, bool), EngError> {
+    let cuda = std::env::var("FIFI_SENSENOVA_CUDA").is_ok_and(|v| v == "1");
+    if !cuda && kv_cache.is_some() {
+        return Err(EngError::BadRequest(
+            "engine config: SenseNova CPU serving keeps no on-disk kv_cache (set FIFI_SENSENOVA_CUDA=1)".into(),
+        ));
+    }
     let file = select_gguf(model)?;
     let bundle = bundle_from_lone_gguf_for(&file, crate::family::QWEN_PROTOCOL)?;
     let (sampler_vocab, eos, trained) = (
@@ -91,8 +98,7 @@ pub(crate) fn start_engine(
         bundle.eos_token_ids().to_vec(),
         trained_context(&file)?,
     );
-    let cuda = std::env::var("FIFI_SENSENOVA_CUDA").is_ok_and(|v| v == "1");
-    let (engine, context_limit) = if cuda {
+    let (engine, context_limit, kv_disk) = if cuda {
         #[cfg(feature = "native-cuda")]
         {
             crate::family::qwen::cuda::serve::start(
@@ -104,6 +110,9 @@ pub(crate) fn start_engine(
                 trained,
                 requested_context,
                 prefix_reuse,
+                kv_cache,
+                bundle.identity(),
+                super::FAMILY,
             )?
         }
         #[cfg(not(feature = "native-cuda"))]
@@ -116,6 +125,7 @@ pub(crate) fn start_engine(
                 trained,
                 requested_context,
                 prefix_reuse,
+                kv_cache,
             );
             return Err(EngError::BadRequest(
                 "engine config: FIFI_SENSENOVA_CUDA=1 needs a build with the native-cuda feature"
@@ -129,14 +139,14 @@ pub(crate) fn start_engine(
                 SerialDecode::new(LoopStep::open(&file)?, eos, sampler_vocab, limit as usize);
             Ok((exec, DecodeSession::default()))
         })?;
-        (engine, limit)
+        (engine, limit, false)
     };
     let started = StartedEngine {
         engine,
         bundle,
         context_limit,
     };
-    Ok((started, cuda))
+    Ok((started, cuda, kv_disk))
 }
 
 pub(super) struct LoopStep {

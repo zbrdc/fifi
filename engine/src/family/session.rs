@@ -1137,6 +1137,13 @@ impl StoreLimits {
     };
 }
 
+/// Default prefix-store limits for pooled step hosts: one pinned root plus three LRU entries
+/// (four slots total, matching `HostStoreDisk` spill accounting).
+pub(crate) const POOLED_PREFIX_LIMITS: StoreLimits = StoreLimits {
+    roots: 1,
+    entries: 3,
+};
+
 impl Default for StoreLimits {
     fn default() -> Self {
         Self {
