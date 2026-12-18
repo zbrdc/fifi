@@ -1994,6 +1994,55 @@ mod device {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// The shared solo-start window-parity arm on the served MiniCPM5 step
+    /// (`family::step::window_parity`): the same hashed stream one row at a time to `start`, then
+    /// windows of `k` through the multi-row trunk and each row's decode head. With
+    /// `FIFI_WINDOW_PARITY_OUT` set, writes `<prefix>.k{k}` and `.ids` for the cross-family
+    /// matched-seed comparison; `FIFI_WINDOW_PARITY_SOLO_K` / `_SOLO_START` select the window.
+    #[test]
+    fn the_minicpm5_step_windows_from_a_solo_start() {
+        use crate::family::step::card_device::CardDevice;
+        use crate::family::step::window_parity;
+        use std::sync::Arc;
+
+        let Some(ctx) = context() else {
+            return;
+        };
+        let k: usize = std::env::var("FIFI_WINDOW_PARITY_SOLO_K").map_or(2, |v| v.parse().unwrap());
+        let start: usize =
+            std::env::var("FIFI_WINDOW_PARITY_SOLO_START").map_or(8, |v| v.parse().unwrap());
+        let spec = device_spec();
+        let (vocab, hidden) = (spec.vocab as usize, spec.hidden as usize);
+        let path = temp_path("minicpm5-window-parity");
+        std::fs::write(&path, mild_file(spec)).unwrap();
+        let gguf = Arc::new(GgufWeights::open(&path, LIMITS, None).expect("the file opens"));
+        let weights = load_device_weights(&ctx, &gguf, spec);
+        // The card owns a 'static step; leak the weights as the production starter does.
+        let weights: &'static CudaWeights = Box::leak(Box::new(weights));
+        let step = open_minicpm5_model(Rc::clone(&ctx), weights, spec, 64, false, 64)
+            .expect("the step admits the member");
+        let mut card =
+            CardDevice::new_for_shape(step, &gguf, vocab, hidden, 0).expect("the card device");
+        let ids = window_parity::hashed_ids(48, vocab, 16);
+        let rows = window_parity::arm_from(&mut card, &mut CardDevice::window_rows, &ids, k, start)
+            .expect("the solo-start arm");
+        eprintln!(
+            "minicpm5 window parity k={k} from {start}: {} rows",
+            rows.len()
+        );
+        if let Ok(prefix) = std::env::var("FIFI_WINDOW_PARITY_OUT") {
+            let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+            std::fs::write(format!("{prefix}.ids"), bytes).expect("the ids");
+            let bytes: Vec<u8> = rows
+                .iter()
+                .flatten()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            std::fs::write(format!("{prefix}.k{k}"), bytes).expect("the rows");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// Full-130,560-vocab F16 vs Int8G32 logit parity on the real `MiniCPM5-15B-A2.5B-Q4_K_M`
     /// checkpoint across both short (`512` tok) and multi-chunk (`2048` tok) prompts + `16`
     /// teacher-forced decode steps per span (`34` scored positions total). Requires `MINICPM5_Q4_KM`.
