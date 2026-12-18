@@ -1405,6 +1405,12 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
         self.stepper.device_mut().new_part(cells)
     }
 
+    #[cfg(all(test, feature = "native-cuda"))]
+    fn export_active_part_snapshot(&mut self) -> Result<Option<StateSnapshot>, EngError> {
+        let fed = self.stepper.fed();
+        self.stepper.device_mut().export_snapshot_mut(fed)
+    }
+
     fn swap_part(&mut self, part: &mut Self::Part) {
         let (fed, failed) = D::part_cursor_mut(part);
         self.stepper.swap_part_cursor(fed, failed);

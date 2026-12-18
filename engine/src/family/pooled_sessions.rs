@@ -516,6 +516,15 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     }
     /// A zeroed part holding `cells` positions.
     fn new_part(&mut self, cells: usize) -> Result<Self::Part>;
+    /// Exports the activated part through the host's real device snapshot path. Test-only: the
+    /// generic TokenStepper default returns None and is not a full-state conformance seam.
+    #[cfg(all(test, feature = "native-cuda"))]
+    fn export_active_part_snapshot(
+        &mut self,
+    ) -> Result<Option<crate::family::step::snapshot::StateSnapshot>> {
+        Ok(None)
+    }
+
     /// Exchanges the part the step runs with `part`.
     fn swap_part(&mut self, part: &mut Self::Part);
     /// Gives `part` room for `cells` positions, keeping everything it holds: the sequence goes
@@ -1177,6 +1186,17 @@ impl<E: PartHost> PooledSessions<E> {
             None => self.idle = Some(part),
         }
         Ok(())
+    }
+
+    /// Exports the complete state of one session after making its part resident. Test-only: the
+    /// serving API does not expose host snapshot reads on the decode path.
+    #[cfg(all(test, feature = "native-cuda"))]
+    pub(crate) fn export_session_snapshot(
+        &mut self,
+        session: &mut PooledSession<E::Part>,
+    ) -> Result<Option<crate::family::step::snapshot::StateSnapshot>> {
+        self.activate(&session.slot)?;
+        self.step.export_active_part_snapshot()
     }
 
     /// Whether the session whose part runs in the step was dropped: the executor's own handle is

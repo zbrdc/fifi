@@ -884,9 +884,18 @@ mod feed_tests {
 
         let (mut serial_exec, mut serial_st) =
             build_unhinted_at(open(), index_format, positions, 1);
+        let mut serial_states = Vec::with_capacity(count);
         let serial: Vec<Vec<u32>> = prompts
             .iter()
-            .map(|prompt| run_solo(&mut serial_exec, &mut serial_st, prompt))
+            .map(|prompt| {
+                let out = run_solo(&mut serial_exec, &mut serial_st, prompt);
+                let state = serial_exec
+                    .export_session_snapshot(&mut serial_st)
+                    .expect("export serial state")
+                    .expect("Flash-Next supports full snapshots");
+                serial_states.push(state);
+                out
+            })
             .collect();
 
         let (mut pooled_exec, first) = build_unhinted_at(open(), index_format, positions, count);
@@ -935,14 +944,43 @@ mod feed_tests {
             }
             active.retain(|index| !finished.contains(index));
         }
-        for (index, (got, want)) in pooled.iter().zip(&serial).enumerate() {
+        for (index, ((got, want), session)) in pooled
+            .iter()
+            .zip(&serial)
+            .zip(sessions.iter_mut())
+            .enumerate()
+        {
             assert_eq!(
                 got, want,
                 "batched window row {index} diverged from its solo run"
             );
+            let got_state = pooled_exec
+                .export_session_snapshot(session)
+                .expect("export pooled state")
+                .expect("Flash-Next supports full snapshots");
+            let want_state = &serial_states[index];
+            assert_eq!(
+                got_state.fed(),
+                want_state.fed(),
+                "row {index} fed position"
+            );
+            assert_eq!(
+                got_state.first_stored_rows(),
+                want_state.first_stored_rows(),
+                "row {index} attention-row metadata"
+            );
+            assert!(
+                got_state.shape().same_layout(want_state.shape()),
+                "row {index} snapshot layout differs"
+            );
+            assert!(
+                got_state.buffer() == want_state.buffer(),
+                "row {index} complete state payload differs ({} bytes)",
+                got_state.payload_bytes()
+            );
         }
         eprintln!(
-            "flash-next gguf exact window: {} rows (chunked at the runtime direct width) match solo",
+            "flash-next gguf exact window: {} rows (chunked at the runtime direct width) match solo tokens and complete state",
             count
         );
     }
