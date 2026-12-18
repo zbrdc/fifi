@@ -893,6 +893,15 @@ mod feed_tests {
                     .export_session_snapshot(&mut serial_st)
                     .expect("export serial state")
                     .expect("Flash-Next supports full snapshots");
+                let repeat = serial_exec
+                    .export_session_snapshot(&mut serial_st)
+                    .expect("repeat serial state export")
+                    .expect("Flash-Next supports full snapshots");
+                assert!(
+                    repeat.buffer() == state.buffer(),
+                    "serial row {} complete snapshot export changed bytes",
+                    serial_states.len()
+                );
                 serial_states.push(state);
                 out
             })
@@ -944,20 +953,25 @@ mod feed_tests {
             }
             active.retain(|index| !finished.contains(index));
         }
-        for (index, ((got, want), session)) in pooled
-            .iter()
-            .zip(&serial)
-            .zip(sessions.iter_mut())
-            .enumerate()
-        {
+        for (index, (got, want)) in pooled.iter().zip(&serial).enumerate() {
             assert_eq!(
                 got, want,
                 "batched window row {index} diverged from its solo run"
             );
+        }
+        for (index, session) in sessions.iter_mut().enumerate() {
             let got_state = pooled_exec
                 .export_session_snapshot(session)
                 .expect("export pooled state")
                 .expect("Flash-Next supports full snapshots");
+            let repeat = pooled_exec
+                .export_session_snapshot(session)
+                .expect("repeat pooled state export")
+                .expect("Flash-Next supports full snapshots");
+            assert!(
+                repeat.buffer() == got_state.buffer(),
+                "pooled row {index} complete snapshot export changed bytes"
+            );
             let want_state = &serial_states[index];
             assert_eq!(
                 got_state.fed(),
@@ -973,6 +987,51 @@ mod feed_tests {
                 got_state.shape().same_layout(want_state.shape()),
                 "row {index} snapshot layout differs"
             );
+            if got_state.buffer() != want_state.buffer() {
+                assert_eq!(
+                    got_state.buffer().len(),
+                    want_state.buffer().len(),
+                    "row {index} snapshot byte length"
+                );
+                let offset = got_state
+                    .buffer()
+                    .iter()
+                    .zip(want_state.buffer())
+                    .position(|(got, want)| got != want)
+                    .expect("different snapshot bytes have a first difference");
+                let mut start = 0usize;
+                let mut region = None;
+                for part in got_state
+                    .shape()
+                    .parts(got_state.fed())
+                    .expect("snapshot region layout")
+                {
+                    let end = start + part.bytes;
+                    if (start..end).contains(&offset) {
+                        region = Some((part.kind, start, end));
+                        break;
+                    }
+                    start = end;
+                }
+                let stem = std::env::temp_dir().join(format!(
+                    "flash-next-full-state-row{index}-pid{}",
+                    std::process::id()
+                ));
+                std::fs::write(stem.with_extension("got.bin"), got_state.buffer())
+                    .expect("write got snapshot diagnostic");
+                std::fs::write(stem.with_extension("want.bin"), want_state.buffer())
+                    .expect("write want snapshot diagnostic");
+                std::fs::write(
+                    stem.with_extension("shape.txt"),
+                    format!("{:#?}", got_state.shape()),
+                )
+                .expect("write snapshot shape diagnostic");
+                eprintln!(
+                    "row {index} complete-state first difference: offset={offset} region={region:?} got={:02x} want={:02x} dumps={stem:?}",
+                    got_state.buffer()[offset],
+                    want_state.buffer()[offset]
+                );
+            }
             assert!(
                 got_state.buffer() == want_state.buffer(),
                 "row {index} complete state payload differs ({} bytes)",
