@@ -528,7 +528,7 @@ fn real_gguf_composed_serial_pooled_complete_state_parity() {
                 .expect("another real pooled session"),
         );
     }
-    let pooled_built_bytes = pooled.ctx.live_bytes();
+    let composed_built_bytes = pooled.ctx.live_bytes();
     let card_free_built = pooled
         .ctx
         .memory_info()
@@ -608,14 +608,12 @@ fn real_gguf_composed_serial_pooled_complete_state_parity() {
         boundaries.push(serde_json::json!({"boundary": boundary, "rows": row_reports}));
     }
     assert_eq!(comparisons, count * (steps + 1));
-    let serial_final_bytes = serial.ctx.live_bytes();
-    let pooled_final_bytes = pooled.ctx.live_bytes();
-    let composed_final_bytes = serial_final_bytes
-        .checked_add(pooled_final_bytes)
-        .expect("composed memory sum");
+    // CudaContext::live_bytes is one process-wide counter, so a single read already covers both
+    // executors; the per-executor split is not observable and is not reported.
+    let composed_final_bytes = pooled.ctx.live_bytes();
     assert!(
         composed_final_bytes <= 21 * 1024 * 1024 * 1024,
-        "composed allocations exceed 21 GiB"
+        "composed allocations exceed 21 GiB: {composed_final_bytes} bytes live"
     );
     let card_free_final = pooled.ctx.memory_info().expect("final card memory").free;
     let tokenizer_bytes = std::fs::read(&tokenizer_path).expect("read tokenizer identity shard");
@@ -647,9 +645,7 @@ fn real_gguf_composed_serial_pooled_complete_state_parity() {
         "host_tail_bytes": serial.host_tail_bytes,
         "memory": {
             "serial_built_bytes": serial_built_bytes,
-            "pooled_built_bytes": pooled_built_bytes,
-            "serial_final_bytes": serial_final_bytes,
-            "pooled_final_bytes": pooled_final_bytes,
+            "composed_built_bytes": composed_built_bytes,
             "composed_final_bytes": composed_final_bytes,
             "admission_bytes": 21 * 1024 * 1024 * 1024u64,
             "card_free_built_bytes": card_free_built,
