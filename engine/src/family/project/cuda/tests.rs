@@ -4934,3 +4934,31 @@ fn a_query_and_its_gate_load_as_one_matrix_in_head_order() {
         "a whole number of 3-row heads",
     );
 }
+
+#[test]
+fn uninterleave_qk_row_restores_half_split_order_per_head() {
+    let head_dim = 8;
+    let half = head_dim / 2;
+    let mut through_source = Vec::new();
+    for local in 0..head_dim {
+        let source = if local < half {
+            2 * local
+        } else {
+            2 * (local - half) + 1
+        };
+        through_source.push(source);
+    }
+    for row in 0..(2 * head_dim) {
+        let head = row / head_dim;
+        let local = row % head_dim;
+        assert_eq!(
+            uninterleave_qk_row(row, head_dim),
+            head * head_dim + through_source[local]
+        );
+    }
+    // HF row 0..7 reads source rows [0, 2, 4, 6, 1, 3, 5, 7] from an interleaved GGUF head.
+    let mapped: Vec<usize> = (0..head_dim)
+        .map(|local| uninterleave_qk_row(local, head_dim))
+        .collect();
+    assert_eq!(mapped, vec![0, 2, 4, 6, 1, 3, 5, 7]);
+}

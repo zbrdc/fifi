@@ -139,14 +139,18 @@ impl CardDevice {
         extra_reserve: u64,
     ) -> Result<Self, EngError> {
         // With the table on the device a greedy step picks its token there and the host reads
-        // eight bytes; without it the host gathers the row and reads the logits.
-        if let Some(table) = crate::family::step::tail::device_table_with_reserve(
-            step.context(),
-            file,
-            "token_embd.weight",
-            (vocab, hidden),
-            extra_reserve,
-        )? {
+        // eight bytes; without it the host gathers the row and reads the logits. A model whose
+        // lookup carries a parameter-free RMSNorm (`NormedEmbedding`) keeps the host-gather
+        // path so the norm runs on every lookup; the device table would bypass it.
+        if step.embed_norm_eps().is_none()
+            && let Some(table) = crate::family::step::tail::device_table_with_reserve(
+                step.context(),
+                file,
+                "token_embd.weight",
+                (vocab, hidden),
+                extra_reserve,
+            )?
+        {
             step.set_embedding(table)?;
         }
         Ok(Self {
@@ -168,6 +172,17 @@ impl CardDevice {
         self
     }
 
+    /// Gathers the embedding rows of `tokens` on the host, applying the model's parameter-free
+    /// embedding RMSNorm when the step has one.
+    fn embed_rows(&mut self, tokens: &[u32]) -> Result<Vec<f32>, EngError> {
+        let mut rows = self.projector.rows(&self.embd, tokens)?;
+        if let Some(eps) = self.step.embed_norm_eps() {
+            let hidden = rows.len() / tokens.len().max(1);
+            super::embed_norm::norm_embed_rows(&mut rows, hidden, eps);
+        }
+        Ok(rows)
+    }
+
     /// The rows of a window: every token through one multi-row trunk pass (`prefill`, the
     /// production pooled trunk), each row's head read through the decode head
     /// (`head_of_row`), not the batched heads a production pooled window draws
@@ -183,7 +198,7 @@ impl CardDevice {
             return Ok(vec![self.logits(tokens[0], pos)?]);
         }
         self.after_decode_sync()?;
-        let rows = self.projector.rows(&self.embd, tokens)?;
+        let rows = self.embed_rows(tokens)?;
         self.step.note_dormant_tokens(pos, tokens)?;
         self.step.prefill(&rows, pos)?;
         let io = self.step.shortlist_io();
@@ -538,7 +553,7 @@ impl DeviceStep for CardDevice {
     fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
         let mut cursor = pos;
         for chunk in tokens.chunks(self.step.prefill_rows()) {
-            let rows = self.projector.rows(&self.embd, chunk)?;
+            let rows = self.embed_rows(chunk)?;
             self.step.note_dormant_tokens(cursor, chunk)?;
             self.step.prefill(&rows, cursor)?;
             cursor = cursor.saturating_add(chunk.len());
@@ -547,7 +562,7 @@ impl DeviceStep for CardDevice {
     }
 
     fn decode_to_logits(&mut self, token: u32, pos: usize) -> Result<(), EngError> {
-        let row = self.projector.rows(&self.embd, &[token])?;
+        let row = self.embed_rows(&[token])?;
         self.step.note_dormant_tokens(pos, &[token])?;
         self.step.decode(&row, pos)
     }
@@ -582,7 +597,7 @@ impl DeviceStep for CardDevice {
                     sel_chunk[0],
                 )?);
             } else {
-                let rows = self.projector.rows(&self.embd, in_chunk)?;
+                let rows = self.embed_rows(in_chunk)?;
                 self.step.note_dormant_tokens(cursor, in_chunk)?;
                 out.extend(self.step.prefill_compact_rows(
                     &rows,
@@ -926,6 +941,7 @@ fn minicpm5_step_spec(
         attn_slot_window: Vec::new(),
         inv_freq: rope_policy.inv_freqs_f32(),
         softcap: None,
+        embed_norm_eps: None,
         plan_spec,
     })
 }

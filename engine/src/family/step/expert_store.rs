@@ -1548,6 +1548,77 @@ pub(crate) fn load_planned_native_dense(
     ),
     EngError,
 > {
+    load_planned_native_dense_with(
+        label,
+        ctx,
+        gguf,
+        model_layers,
+        names,
+        dense,
+        fuses,
+        device_reserve_bytes,
+        override_env_vars,
+        None,
+    )
+}
+
+/// Like [`load_planned_native_dense`], with `qk_head_dim` set when the GGUF stores attention
+/// query and key rows in interleaved-RoPE order (`muse-glimmer`): the uploader reorders each
+/// head's rows to the model's half-split layout.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_planned_native_dense_uninterleave_qk(
+    label: &'static str,
+    ctx: &std::rc::Rc<CudaContext>,
+    gguf: &GgufWeights,
+    model_layers: &[Layer],
+    names: &[String],
+    dense: &[String],
+    fuses: &[crate::weights::query_gate::GateFuse],
+    device_reserve_bytes: u64,
+    override_env_vars: &[&str],
+    qk_head_dim: usize,
+) -> Result<
+    (
+        crate::family::project::cuda::CudaWeights,
+        HostExpertSpillPlan,
+    ),
+    EngError,
+> {
+    load_planned_native_dense_with(
+        label,
+        ctx,
+        gguf,
+        model_layers,
+        names,
+        dense,
+        fuses,
+        device_reserve_bytes,
+        override_env_vars,
+        Some(qk_head_dim),
+    )
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+fn load_planned_native_dense_with(
+    label: &'static str,
+    ctx: &std::rc::Rc<CudaContext>,
+    gguf: &GgufWeights,
+    model_layers: &[Layer],
+    names: &[String],
+    dense: &[String],
+    fuses: &[crate::weights::query_gate::GateFuse],
+    device_reserve_bytes: u64,
+    override_env_vars: &[&str],
+    uninterleave_qk: Option<usize>,
+) -> Result<
+    (
+        crate::family::project::cuda::CudaWeights,
+        HostExpertSpillPlan,
+    ),
+    EngError,
+> {
     let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let dense_refs: Vec<&str> = dense.iter().map(String::as_str).collect();
     let plan = plan_device_routed_spill(
@@ -1562,14 +1633,29 @@ pub(crate) fn load_planned_native_dense(
         override_env_vars,
     )?;
     let integrated = crate::kernels::cuda::device_is_integrated_on(ctx.device())?;
-    let loaded = crate::family::project::cuda::BorrowedLoader::load_native_dense_with_host_experts(
-        ctx,
-        gguf,
-        names,
-        dense,
-        fuses,
-        plan.planned_host_bytes,
-    )?;
+    let loaded = match uninterleave_qk {
+        Some(head_dim) => {
+            crate::family::project::cuda::BorrowedLoader::load_native_dense_with_host_experts_uninterleave_qk(
+                ctx,
+                gguf,
+                names,
+                dense,
+                fuses,
+                plan.planned_host_bytes,
+                head_dim,
+            )?
+        }
+        None => {
+            crate::family::project::cuda::BorrowedLoader::load_native_dense_with_host_experts(
+                ctx,
+                gguf,
+                names,
+                dense,
+                fuses,
+                plan.planned_host_bytes,
+            )?
+        }
+    };
     let backing = loaded.physical_metrics(label, integrated)?;
     if backing.host_mapped_bytes != plan.planned_host_bytes {
         return Err(EngError::MemoryPlan(format!(

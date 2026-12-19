@@ -121,6 +121,7 @@ impl ChatTemplate {
         env.set_trim_blocks(true);
         env.set_lstrip_blocks(true);
         env.add_global("raise_exception", Value::from_function(raise_exception));
+        env.add_global("strftime_now", Value::from_function(strftime_now));
         env.add_filter("tojson", pyjson::tojson_filter);
         env.add_filter("trim", pystr::trim_filter);
         env.set_unknown_method_callback(unknown_method);
@@ -454,6 +455,60 @@ fn raise_exception(message: String) -> Result<Value, Error> {
     Err(Error::new(ErrorKind::InvalidOperation, message).with_source(TemplateRaised))
 }
 
+/// The `strftime_now` template global reference chat templates call (for example Muse
+/// Glimmer's `Current date:` line): formats the current UTC time with the common directives.
+fn strftime_now(format: String) -> Result<String, Error> {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    Ok(format_strftime(&format, secs))
+}
+
+fn format_strftime(format: &str, secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let time = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let (hour, minute, second) = (time / 3600, (time % 3600) / 60, time % 60);
+    let mut out = String::with_capacity(format.len() + 8);
+    let mut chars = format.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('Y') => out.push_str(&format!("{year:04}")),
+            Some('m') => out.push_str(&format!("{month:02}")),
+            Some('d') => out.push_str(&format!("{day:02}")),
+            Some('H') => out.push_str(&format!("{hour:02}")),
+            Some('M') => out.push_str(&format!("{minute:02}")),
+            Some('S') => out.push_str(&format!("{second:02}")),
+            Some('%') => out.push('%'),
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month, day)
+}
+
 fn is_template_raise(error: &Error) -> bool {
     let mut source = std::error::Error::source(error);
     while let Some(cause) = source {
@@ -782,5 +837,20 @@ mod inkling_tests {
             .render(minijinja::context!(value => "answer"))
             .unwrap();
         assert_eq!(text, "aanswerb");
+    }
+}
+
+#[cfg(test)]
+mod strftime_tests {
+    use super::format_strftime;
+
+    #[test]
+    fn strftime_now_formats_common_directives() {
+        assert_eq!(format_strftime("%Y-%m-%d", 0), "1970-01-01");
+        assert_eq!(format_strftime("%Y-%m-%d", 1_700_000_000), "2023-11-14");
+        assert_eq!(
+            format_strftime("%Y-%m-%d %H:%M:%S %%", 1_700_000_000),
+            "2023-11-14 22:13:20 %"
+        );
     }
 }

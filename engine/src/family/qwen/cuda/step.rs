@@ -159,6 +159,7 @@ pub(crate) struct LoopStep<'a> {
     head: &'a NativeWeight,
     output_norm: &'a DeviceBuffer,
     softcap: Option<f32>,
+    embed_norm_eps: Option<f32>,
     shape: LoopShape,
     family: &'static str,
     routing: Routing,
@@ -356,6 +357,9 @@ pub(crate) struct StepSpec {
     pub(crate) attn_slot_window: Vec<Option<usize>>,
     pub(crate) inv_freq: Vec<f32>,
     pub(crate) softcap: Option<f32>,
+    /// Parameter-free embedding RMSNorm epsilon (`NormedEmbedding`), `None` when the model
+    /// embeds directly.
+    pub(crate) embed_norm_eps: Option<f32>,
     pub(crate) plan_spec: StepPlanSpec,
 }
 
@@ -403,6 +407,7 @@ impl StepSpec {
             attn_slot_window: Vec::new(),
             inv_freq: yarn_inv_freq(rope),
             softcap: None,
+            embed_norm_eps: None,
             plan_spec,
         })
     }
@@ -474,6 +479,7 @@ impl StepSpec {
             attn_slot_window,
             inv_freq: rope_policy.inv_freqs_f32(),
             softcap: None,
+            embed_norm_eps: None,
             plan_spec,
         })
     }
@@ -545,6 +551,7 @@ impl StepSpec {
             attn_slot_window,
             inv_freq: rope_policy.inv_freqs_f32(),
             softcap: spec.final_logit_softcapping,
+            embed_norm_eps: Some(spec.eps),
             plan_spec,
         })
     }
@@ -1311,6 +1318,12 @@ impl<'a> LoopStep<'a> {
         dormant_exec::step_pooled_session_reserve_for_cuda(&self.spec, self.q8_kv, sessions)
     }
 
+    /// Parameter-free embedding RMSNorm epsilon (`NormedEmbedding`), `None` when embeddings
+    /// enter the trunk as looked up.
+    pub(crate) fn embed_norm_eps(&self) -> Option<f32> {
+        self.embed_norm_eps
+    }
+
     /// The positions the step's cache holds.
     pub(crate) fn cache_rows(&self) -> usize {
         self.cache_rows
@@ -1619,6 +1632,7 @@ impl<'a> LoopStep<'a> {
             attn_slot_window,
             inv_freq: inv_freq_host,
             softcap,
+            embed_norm_eps,
             plan_spec: mut spec,
         } = desc;
         let h = shape.hidden;
@@ -1815,6 +1829,7 @@ impl<'a> LoopStep<'a> {
             head,
             output_norm,
             softcap,
+            embed_norm_eps,
             state,
             params,
             ones_router,

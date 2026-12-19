@@ -794,17 +794,19 @@ pub(crate) fn start_muse_glimmer(
             kv_per_cell,
             u64::try_from(target_kv).unwrap_or(u64::MAX),
         )?;
-        let (mut loaded, _plan) = crate::family::step::expert_store::load_planned_native_dense(
-            MUSE_GLIMMER_ARCH,
-            &ctx,
-            &gguf,
-            &model_layers,
-            &all_names,
-            &dense,
-            &fuses,
-            reserve_bytes,
-            &["FIFI_HOST_EXPERT_BYTES"],
-        )?;
+        let (mut loaded, _plan) =
+            crate::family::step::expert_store::load_planned_native_dense_uninterleave_qk(
+                MUSE_GLIMMER_ARCH,
+                &ctx,
+                &gguf,
+                &model_layers,
+                &all_names,
+                &dense,
+                &fuses,
+                reserve_bytes,
+                &["FIFI_HOST_EXPERT_BYTES"],
+                spec.head_dim,
+            )?;
         if let Some(scale) = spec.logit_scale
             && (scale - 1.0).abs() > f32::EPSILON
         {

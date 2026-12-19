@@ -694,6 +694,7 @@ impl<'a> BorrowedLoader<'a> {
             options,
             slices,
             host_expert_bytes,
+            None,
         )
     }
 
@@ -721,6 +722,7 @@ impl<'a> BorrowedLoader<'a> {
             options,
             slices,
             host_expert_bytes,
+            None,
         )
     }
 
@@ -756,6 +758,40 @@ impl<'a> BorrowedLoader<'a> {
             opts,
             &[],
             host_expert_bytes,
+        )
+    }
+
+    /// Like [`Self::load_native_dense_with_host_experts`], for a GGUF whose attention query and
+    /// key rows are stored in interleaved-RoPE rowwise order (`muse-glimmer`'s GGUF): each head's
+    /// query and key rows are reordered to the model's half-split order as they upload, matching
+    /// the shared half-split rotary attention and the unpermuted output gate, value and output
+    /// projections.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_native_dense_with_host_experts_uninterleave_qk(
+        ctx: &'a std::rc::Rc<CudaContext>,
+        weights: &GgufWeights,
+        names: &[String],
+        dense: &[String],
+        fuses: &[GateFuse],
+        host_expert_bytes: u64,
+        head_dim: usize,
+    ) -> Result<CudaWeights, EngError> {
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let drefs: Vec<&str> = dense.iter().map(String::as_str).collect();
+        let opts = LoadOptions {
+            layout: WeightLayout::Native,
+            ..LoadOptions::default()
+        };
+        load_inner(
+            &Self::new(ctx)?.knobs(),
+            weights,
+            &refs,
+            &drefs,
+            fuses,
+            opts,
+            &[],
+            host_expert_bytes,
+            Some(head_dim),
         )
     }
 }
@@ -894,7 +930,7 @@ impl CudaProjector {
     /// The transfer of one planned load, for the load-policy tests.
     #[cfg(test)]
     fn transfer(&self, weights: &GgufWeights, plan: LoadPlan<'_>) -> Result<CudaWeights, EngError> {
-        transfer(&self.knobs(), weights, plan, false)
+        transfer(&self.knobs(), weights, plan, false, None)
     }
 
     pub(crate) fn load(
@@ -903,7 +939,17 @@ impl CudaProjector {
         names: &[&str],
         options: LoadOptions<'_>,
     ) -> Result<CudaWeights, EngError> {
-        load_inner(&self.knobs(), weights, names, &[], &[], options, &[], 0)
+        load_inner(
+            &self.knobs(),
+            weights,
+            names,
+            &[],
+            &[],
+            options,
+            &[],
+            0,
+            None,
+        )
     }
 
     /// Like [`Self::load_sliced`], with explicit `dense` tensor names for plain-float `Q8_0`
@@ -927,6 +973,7 @@ impl CudaProjector {
             options,
             slices,
             0,
+            None,
         )
     }
 
@@ -952,7 +999,17 @@ impl CudaProjector {
         options: LoadOptions<'_>,
         slices: &[(&str, SliceSpec)],
     ) -> Result<CudaWeights, EngError> {
-        load_inner(&self.knobs(), weights, names, &[], &[], options, slices, 0)
+        load_inner(
+            &self.knobs(),
+            weights,
+            names,
+            &[],
+            &[],
+            options,
+            slices,
+            0,
+            None,
+        )
     }
 
     /// Loads every tensor of `model` onto the device: the tiled tensors as
@@ -1664,6 +1721,21 @@ fn role_suffix(name: &str) -> &str {
         .map_or(name, |(_, role)| role)
 }
 
+/// A query/key tensor row index in the model's half-split order, mapped to its source row in a
+/// GGUF stored in interleaved-RoPE order (even source rows hold the first half, odd source rows
+/// the second half).
+fn uninterleave_qk_row(row: usize, head_dim: usize) -> usize {
+    let head = row / head_dim;
+    let local = row % head_dim;
+    let half = head_dim / 2;
+    let source = if local < half {
+        2 * local
+    } else {
+        2 * (local - half) + 1
+    };
+    head * head_dim + source
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_inner(
     knobs: &LoadKnobs<'_>,
@@ -1674,6 +1746,7 @@ fn load_inner(
     options: LoadOptions<'_>,
     slices: &[(&str, SliceSpec)],
     host_expert_bytes: u64,
+    uninterleave_qk: Option<usize>,
 ) -> Result<CudaWeights, EngError> {
     let worker = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(knobs.context))?;
     let mut plan = prepare_load(
@@ -1738,7 +1811,7 @@ fn load_inner(
     };
     plan.host_backing_class = host_backing_class;
     plan.host_backing_fallback = host_backing_fallback;
-    transfer(knobs, weights, plan, false)
+    transfer(knobs, weights, plan, false, uninterleave_qk)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2078,7 +2151,7 @@ fn transfer_workers(
             slots.recycle_upload_slots()?;
         }
         let (loaded, retired) = knobs.context.with_worker_upload(slots, slot, || {
-            let mut loaded = transfer(knobs, weights, plan, true)?;
+            let mut loaded = transfer(knobs, weights, plan, true, None)?;
             let mut charges = funding.iter_mut();
             for (i, total) in totals.into_iter().enumerate() {
                 if total != 0 {
@@ -2145,11 +2218,13 @@ fn gate_fuses(
 /// nothing and leaves the live byte count unchanged, so a retry starts from the same
 /// state. No retry runs after a terminal latch, because the attempt then returns
 /// `Backend` `execute`, which is never retried.
+#[allow(clippy::too_many_arguments)]
 fn transfer(
     knobs: &LoadKnobs<'_>,
     weights: &GgufWeights,
     plan: LoadPlan<'_>,
     worker: bool,
+    uninterleave_qk: Option<usize>,
 ) -> Result<CudaWeights, EngError> {
     let LoadPlan {
         tensors,
@@ -2247,7 +2322,17 @@ fn transfer(
             let weight = retry_on_oom(
                 &policy,
                 knobs.oom_retries,
-                || upload_fused_gate(knobs, weights, tensor, gate, head_dim, layout),
+                || {
+                    upload_fused_gate(
+                        knobs,
+                        weights,
+                        tensor,
+                        gate,
+                        head_dim,
+                        layout,
+                        uninterleave_qk,
+                    )
+                },
                 || {
                     let _ = knobs.context.drain_upload_ring();
                     recover_files(weights.files(), policy.retry_pause)
@@ -2273,6 +2358,12 @@ fn transfer(
                     if worker && !tensor.ggml_type().has_native_kernel() {
                         return upload_worker_raw(knobs, weights, planned_tensor);
                     }
+                    let qk_permute = uninterleave_qk.filter(|_| {
+                        matches!(
+                            role_suffix(tensor.name()),
+                            "attn_q.weight" | "attn_k.weight"
+                        )
+                    });
                     upload(
                         knobs,
                         weights,
@@ -2286,6 +2377,7 @@ fn transfer(
                         planned_tensor.slice.as_ref(),
                         planned_tensor.mapped,
                         planned_tensor.encode,
+                        qk_permute,
                     )
                 },
                 || {
@@ -2450,6 +2542,7 @@ fn upload_fused_inproj(
 /// chunk at a time, so no fused matrix exists in host memory. The sources must be one quantized
 /// type with a native kernel; a plain-float pair would need the Q8_0 encoding the merged stream
 /// does not have.
+#[allow(clippy::too_many_arguments)]
 fn upload_fused_gate(
     knobs: &LoadKnobs<'_>,
     weights: &GgufWeights,
@@ -2457,6 +2550,7 @@ fn upload_fused_gate(
     gate: &GgufTensor,
     head_dim: usize,
     layout: WeightLayout,
+    uninterleave_qk: Option<usize>,
 ) -> Result<CudaWeight, EngError> {
     if layout != WeightLayout::Native {
         return Err(EngError::Checkpoint(format!(
@@ -2500,22 +2594,38 @@ fn upload_fused_gate(
         k,
         source_len: usize::try_from(head_bytes * heads).map_err(|_| too_big())?,
     };
+    let permute = uninterleave_qk.is_some();
     let weight = knobs
         .context
         .upload_native(quant, knobs.chunk_limit, &mut |at, buf| {
-            // The merged stream alternates each head's query rows and gate rows; one chunk can
-            // span several segments.
-            let mut filled = 0;
+            // The merged stream alternates each head's query rows and gate rows; a chunk may
+            // split a row or span several rows. The query rows are read from the source in
+            // interleaved-RoPE order when the checkpoint stores them so.
+            let mut filled = 0usize;
             let mut at64 = at as u64;
+            let row_bytes_u64 = row_bytes;
             while filled < buf.len() {
-                let (head, within) = (at64 / (2 * head_bytes), at64 % (2 * head_bytes));
-                let (source, offset, remaining) = if within < head_bytes {
-                    (query, head * head_bytes + within, head_bytes - within)
+                let out_row = (at64 / row_bytes_u64) as usize;
+                let within = (at64 % row_bytes_u64) as usize;
+                let head = out_row / (2 * head_dim);
+                let local = out_row % (2 * head_dim);
+                let (source, source_row) = if local < head_dim {
+                    let source_local = if permute {
+                        let half = head_dim / 2;
+                        if local < half {
+                            2 * local
+                        } else {
+                            2 * (local - half) + 1
+                        }
+                    } else {
+                        local
+                    };
+                    (query, head * head_dim + source_local)
                 } else {
-                    let inside = within - head_bytes;
-                    (gate, head * head_bytes + inside, head_bytes - inside)
+                    (gate, head * head_dim + local - head_dim)
                 };
-                let take = (buf.len() - filled).min(remaining as usize);
+                let take = (buf.len() - filled).min(row_bytes as usize - within);
+                let offset = source_row as u64 * row_bytes_u64 + within as u64;
                 weights.read_range_parallel(
                     source.name(),
                     offset,
@@ -2557,6 +2667,7 @@ fn upload_worker_raw(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn upload(
     knobs: &LoadKnobs<'_>,
     weights: &GgufWeights,
@@ -2565,10 +2676,16 @@ fn upload(
     slice: Option<&plan::TensorSlice>,
     mapped: bool,
     encode: bool,
+    uninterleave_qk: Option<usize>,
 ) -> Result<CudaWeight, EngError> {
     let name = tensor.name();
     match (tensor.ggml_type(), layout) {
         (ty, layout) if ty.has_native_kernel() => {
+            if let Some(head_dim) = uninterleave_qk {
+                return upload_quant_uninterleaved(
+                    knobs, weights, tensor, ty, layout, slice, mapped, head_dim,
+                );
+            }
             upload_quant(knobs, weights, tensor, ty, layout, slice, mapped)
         }
         (GgufType::F16 | GgufType::Bf16, _) if tensor.is_small_half_vector() => {
@@ -2606,6 +2723,94 @@ fn upload(
             "tensor {name} has type {other:?}, which the CUDA backend does not load"
         ))),
     }
+}
+
+/// Native upload of one quantized tensor whose output rows per `head_dim` head are stored in
+/// interleaved-RoPE rowwise order: each whole source row is read for the row it corresponds to
+/// in the model's half-split order, so the device holds the model's row layout without any
+/// dequantization or copy of the whole matrix.
+#[allow(clippy::too_many_arguments)]
+fn upload_quant_uninterleaved(
+    knobs: &LoadKnobs<'_>,
+    weights: &GgufWeights,
+    tensor: &GgufTensor,
+    ty: GgufType,
+    layout: WeightLayout,
+    slice: Option<&plan::TensorSlice>,
+    mapped: bool,
+    head_dim: usize,
+) -> Result<CudaWeight, EngError> {
+    let name = tensor.name();
+    if layout != WeightLayout::Native || slice.is_some() {
+        return Err(EngError::Checkpoint(format!(
+            "tensor {name}: the query/key row reorder needs the native layout"
+        )));
+    }
+    if head_dim == 0 || !head_dim.is_multiple_of(2) {
+        return Err(EngError::Checkpoint(format!(
+            "tensor {name}: query/key head dimension {head_dim} must be a positive even number"
+        )));
+    }
+    let (n_rows, k) = matrix_shape(tensor)?;
+    let experts = stack_depth(tensor)?;
+    if !n_rows.is_multiple_of(head_dim) {
+        return Err(EngError::Checkpoint(format!(
+            "tensor {name}: {n_rows} rows do not hold whole {head_dim}-row query/key heads"
+        )));
+    }
+    let source_len = usize::try_from(tensor.byte_len())
+        .map_err(|_| EngError::MemoryPlan(format!("cuda allocate: tensor {name} does not fit")))?;
+    let row_bytes = source_len / n_rows;
+    if row_bytes == 0 || row_bytes * n_rows != source_len {
+        return Err(EngError::Checkpoint(format!(
+            "tensor {name} has an unusable row length for a query/key row reorder"
+        )));
+    }
+    let quant = QuantTensor {
+        name,
+        ty,
+        n_rows,
+        k,
+        source_len,
+    };
+    let mut read = |at: usize, buf: &mut [u8]| -> Result<(), EngError> {
+        let mut filled = 0usize;
+        let mut cursor = at as u64;
+        while filled < buf.len() {
+            let row = (cursor / row_bytes as u64) as usize;
+            let within = (cursor % row_bytes as u64) as usize;
+            if row >= n_rows {
+                return Err(EngError::Checkpoint(format!(
+                    "tensor {name}: row reorder read past {n_rows} rows"
+                )));
+            }
+            let source_row = uninterleave_qk_row(row, head_dim);
+            let take = (buf.len() - filled).min(row_bytes - within);
+            weights.read_range_parallel(
+                name,
+                source_row as u64 * row_bytes as u64 + within as u64,
+                &mut buf[filled..filled + take],
+                knobs.read_threads,
+            )?;
+            filled += take;
+            cursor += take as u64;
+        }
+        Ok(())
+    };
+    let weight = if mapped {
+        knobs
+            .context
+            .upload_native_mapped(quant, knobs.chunk_limit, &mut read)?
+    } else {
+        knobs
+            .context
+            .upload_native(quant, knobs.chunk_limit, &mut read)?
+    }
+    .with_experts(experts);
+    Ok(CudaWeight::Native {
+        name: name.to_owned(),
+        weight,
+    })
 }
 
 /// Uploads one quantized tensor in `layout`: the repacked tiles through `upload_tiled`

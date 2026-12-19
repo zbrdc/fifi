@@ -730,7 +730,7 @@ mod tests {
         ] {
             assert_eq!(tok.token_id(token), Some(id), "{token}");
         }
-        assert_eq!(bundle.eos_token_ids(), &[200_001]);
+        assert_eq!(bundle.eos_token_ids(), &[200_001, 200_008]);
         let msgs = [PromptMessage {
             role: Role::User,
             content: Some("Say hi".to_string()),
@@ -761,7 +761,9 @@ mod cuda_tests {
     use crate::family::qwen::cuda::step::LoopStep;
     use crate::family::qwen::recipe::tensors;
     use crate::family::step::card_device::{CardDevice, embed_table_keep_free};
-    use crate::family::step::expert_store::{load_planned_native_dense, swa_kv_device_reserve};
+    use crate::family::step::expert_store::{
+        load_planned_native_dense_uninterleave_qk, swa_kv_device_reserve,
+    };
     use crate::family::step::recipe::{dense_tensors, gate_fuses};
     use crate::family::step::stepper::DeviceStep;
     use crate::kernels::cuda::CudaContext;
@@ -849,7 +851,7 @@ mod cuda_tests {
             4096,
         )
         .expect("reserve");
-        let (mut loaded, plan) = load_planned_native_dense(
+        let (mut loaded, plan) = load_planned_native_dense_uninterleave_qk(
             ARCH,
             &ctx,
             &gguf,
@@ -859,6 +861,7 @@ mod cuda_tests {
             &fuses,
             reserve_bytes,
             &["FIFI_HOST_EXPERT_BYTES"],
+            spec.head_dim,
         )
         .expect("load weights");
         let scale = spec.logit_scale.expect("logit_scale");
@@ -938,6 +941,125 @@ mod cuda_tests {
         assert!(
             max_pd < 0.25,
             "prefill vs decode diverged: max_abs_diff={max_pd}"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs MUSE_GLIMMER_GGUF_FILE, MUSE_GLIMMER_TOKENIZER_DIR and a CUDA GPU"]
+    fn real_gguf_generates_chat_reply_framing() {
+        use crate::tokenizer::{
+            IncrementalDecoder, PromptMessage, Role, ThinkingControl, TokenizerBundle,
+        };
+        let path = PathBuf::from(
+            std::env::var("MUSE_GLIMMER_GGUF_FILE")
+                .expect("set MUSE_GLIMMER_GGUF_FILE to Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"),
+        );
+        let tok_dir = PathBuf::from(
+            std::env::var("MUSE_GLIMMER_TOKENIZER_DIR")
+                .expect("set MUSE_GLIMMER_TOKENIZER_DIR to the HF tokenizer files"),
+        );
+        let bundle = TokenizerBundle::load_observed(&tok_dir).expect("load tokenizer");
+        let limits = GgufLimits {
+            max_header_bytes: 128 << 20,
+            max_tensor_bytes: 8 << 30,
+        };
+        let gguf = Arc::new(GgufWeights::open_any_type(&path, limits, None).expect("open gguf"));
+        let spec = MuseGlimmerGgufSpec::from_weights(&gguf).expect("parse muse-glimmer spec");
+        let ctx = Rc::new(CudaContext::with_admission(&served_admission()).expect("cuda ctx"));
+        let model_layers = spec.layers();
+        let all_names = tensors(&model_layers);
+        let dense = dense_tensors(&model_layers, Some("output.weight"));
+        let fuses = gate_fuses(&model_layers, spec.head_dim);
+        let (keep_free, _) = embed_table_keep_free(&gguf, true);
+        let kv_per_cell = LoopStep::swa_kv_bytes_per_cell_for(
+            &spec.is_swa,
+            spec.heads_q,
+            spec.heads_kv,
+            spec.head_dim,
+        )
+        .expect("kv_per_cell");
+        let piece = 256usize;
+        let slack = piece.max(16);
+        let requested = Some(4096usize);
+        let swa_layers = spec.is_swa.iter().filter(|&&swa| swa).count();
+        let reserve_bytes = swa_kv_device_reserve(
+            ARCH,
+            keep_free,
+            swa_layers,
+            spec.sliding_window,
+            slack,
+            spec.heads_kv,
+            spec.head_dim,
+            kv_per_cell,
+            4096,
+        )
+        .expect("reserve");
+        let (mut loaded, _plan) = load_planned_native_dense_uninterleave_qk(
+            ARCH,
+            &ctx,
+            &gguf,
+            &model_layers,
+            &all_names,
+            &dense,
+            &fuses,
+            reserve_bytes,
+            &["FIFI_HOST_EXPERT_BYTES"],
+            spec.head_dim,
+        )
+        .expect("load weights");
+        let scale = spec.logit_scale.expect("logit_scale");
+        loaded
+            .scale_raw_f32(&ctx, "output_norm.weight", scale)
+            .expect("scale output_norm");
+        let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+        let mut step = LoopStep::open_muse_glimmer_planned(
+            Rc::clone(&ctx),
+            loaded,
+            &spec,
+            spec.context,
+            requested,
+            keep_free,
+            piece,
+        )
+        .expect("open LoopStep");
+        step.configure_dormant_identity(gguf.header(), true)
+            .expect("dormant identity");
+        let mut card =
+            CardDevice::new_for_shape(step, &gguf, spec.vocab, spec.hidden, 0).expect("CardDevice");
+
+        let msgs = [PromptMessage {
+            role: Role::User,
+            content: Some("Reply with one short sentence: hello.".to_string()),
+            reasoning_content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        }];
+        let prompt_ids = bundle
+            .encode_prompt(&msgs, &[], ThinkingControl::DEFAULT)
+            .expect("encode prompt");
+        let last_prompt = prompt_ids[prompt_ids.len() - 1];
+        card.feed_rows(&prompt_ids[..prompt_ids.len() - 1], 0)
+            .expect("feed prompt");
+        let mut logits = card
+            .logits(last_prompt, prompt_ids.len() - 1)
+            .expect("prompt logits");
+        let mut decoder = IncrementalDecoder::including_special_tokens(bundle.tokenizer());
+        let mut text = String::new();
+        for pos in (prompt_ids.len()..).take(32) {
+            let tok = top5(&logits)[0].0 as u32;
+            let chunk = decoder.push(tok).expect("decode chunk");
+            text.push_str(&chunk);
+            if matches!(tok, 200_001 | 200_008) {
+                break;
+            }
+            logits = card.logits(tok, pos).expect("decode step");
+        }
+        let _ = decoder.finish();
+        eprintln!("generated chat text={text:?}");
+        assert!(
+            text.starts_with(" to=self<|message|>"),
+            "Muse Glimmer greedy chat framing mismatch: {text:?}"
         );
     }
 }
