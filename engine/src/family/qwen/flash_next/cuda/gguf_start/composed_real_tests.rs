@@ -59,6 +59,10 @@ fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 fn token_sha256(tokens: &[u32]) -> String {
     let mut hash = Sha256::new();
     for token in tokens {
@@ -492,11 +496,14 @@ fn real_gguf_composed_serial_pooled_complete_state_parity() {
     let protocol = crate::family::qwen::identity::protocol_of_dims(&metadata.config().dims)
         .expect("real chat protocol");
     drop(metadata);
-    let tokenizer_path = crate::tokenizer::gguf::vocabulary_gguf(&model_path)
-        .expect("read real tokenizer shard")
-        .expect("real GGUF tokenizer metadata");
-    let bundle = crate::tokenizer::gguf::bundle_from_gguf_for(&tokenizer_path, protocol)
-        .expect("real model tokenizer bundle");
+    // The model's official tokenizer assets (unsloth/Qwen3.8-Flash-Next) through the shared HF
+    // loader, the one tokenizer path production serves. The GGUF's metadata only supplies the
+    // head width the sampler is checked against; it is never a tokenizer here.
+    let tokenizer_dir = PathBuf::from(
+        std::env::var_os("FIFI_FLASH_TOKENIZER_DIR").expect("FIFI_FLASH_TOKENIZER_DIR"),
+    );
+    let bundle = crate::tokenizer::TokenizerBundle::load_observed_for(&tokenizer_dir, protocol)
+        .expect("the official tokenizer assets through the shared HF loader");
     // Every row must step through all four windows. Synthetic prompts can make the real model emit
     // EOS on the first greedy step, which finishes that row and refuses it to later windows
     // (`decode after finish`). Serial and pooled share these rules, so the comparison stays exact;
@@ -616,15 +623,19 @@ fn real_gguf_composed_serial_pooled_complete_state_parity() {
         "composed allocations exceed 21 GiB: {composed_final_bytes} bytes live"
     );
     let card_free_final = pooled.ctx.memory_info().expect("final card memory").free;
-    let tokenizer_bytes = std::fs::read(&tokenizer_path).expect("read tokenizer identity shard");
+    let identity = bundle.identity();
     let report = serde_json::json!({
         "status": "ok",
         "workload": workload.name.clone(),
         "workload_path": workload_path.clone(),
         "workload_sha256": sha256(&workload_bytes),
         "model_path": model_path.clone(),
-        "tokenizer_path": tokenizer_path.clone(),
-        "tokenizer_sha256": sha256(&tokenizer_bytes),
+        "tokenizer_dir": tokenizer_dir.clone(),
+        "tokenizer_loader": "TokenizerBundle::load_observed_for",
+        "tokenizer_json_sha256": hex(&identity.tokenizer_json),
+        "tokenizer_config_json_sha256": hex(&identity.tokenizer_config_json),
+        "chat_template_jinja_sha256": hex(&identity.chat_template_jinja),
+        "generation_config_json_sha256": hex(&identity.generation_config_json),
         "index_format": format!("{index_format:?}"),
         "fifi_qsa_index_int8": precision,
         "gguf_serve_opt_in": "1",
@@ -663,5 +674,97 @@ fn real_gguf_composed_serial_pooled_complete_state_parity() {
             .as_u64()
             .unwrap_or(0),
         sha256(&report_bytes),
+    );
+}
+
+/// The GGUF's reconstructed tokenizer against the model's official tokenizer assets, as an
+/// explicit compatibility check: the shared HF loader serves the official assets, and the GGUF
+/// metadata is compared with them here only. Prints one JSON record of every compared item.
+#[test]
+#[ignore = "requires the pinned Flash-Next GGUF and its official tokenizer directory"]
+fn gguf_metadata_against_the_official_tokenizer_assets() {
+    let model_path = PathBuf::from(std::env::var_os("FIFI_FLASH_GGUF").expect("FIFI_FLASH_GGUF"));
+    let tokenizer_dir = PathBuf::from(
+        std::env::var_os("FIFI_FLASH_TOKENIZER_DIR").expect("FIFI_FLASH_TOKENIZER_DIR"),
+    );
+    let metadata = GgufModel::open(&model_path)
+        .expect("open pinned real GGUF")
+        .expect("a Flash-Next GGUF model");
+    let head_vocab = metadata.config().model_shape().expect("real shape").vocab;
+    let protocol = crate::family::qwen::identity::protocol_of_dims(&metadata.config().dims)
+        .expect("real chat protocol");
+    drop(metadata);
+    let vocabulary = crate::tokenizer::gguf::vocabulary_gguf(&model_path)
+        .expect("read the GGUF's tokenizer metadata")
+        .expect("a GGUF carrying a vocabulary");
+    let gguf = crate::tokenizer::gguf::bundle_from_gguf_for(&vocabulary, protocol)
+        .expect("the GGUF-reconstructed tokenizer, for this comparison only");
+    let official = crate::tokenizer::TokenizerBundle::load_observed_for(&tokenizer_dir, protocol)
+        .expect("the official tokenizer assets through the shared HF loader");
+    let sampler_vocab = official.vocab_size() as usize;
+    assert!(
+        sampler_vocab > 0 && sampler_vocab <= head_vocab,
+        "the official vocabulary {sampler_vocab} against the head width {head_vocab}"
+    );
+    let samples = [
+        "The capital of France is",
+        "<|im_start|>user\nHello, world!<|im_end|>\n<|im_start|>assistant\n",
+        "  leading,  double  spaces\tand a\ttab\n\nnewline  ",
+        "日本語のテキストと emoji 🚀🧠 and accents café naïve",
+        "def f(x):\n    return x**2  # comment\n",
+    ];
+    let mut encode_parity = true;
+    let encodes: Vec<_> = samples
+        .iter()
+        .map(|text| {
+            let gguf_ids = gguf
+                .tokenizer()
+                .encode(text)
+                .expect("the GGUF reconstruction encodes");
+            let official_ids = official
+                .tokenizer()
+                .encode(text)
+                .expect("the official assets encode");
+            let round_trip = official
+                .tokenizer()
+                .decode(&official_ids)
+                .expect("the official assets decode");
+            encode_parity &= gguf_ids == official_ids && round_trip == *text;
+            serde_json::json!({
+                "text": text,
+                "gguf_ids": gguf_ids.len(),
+                "official_ids": official_ids.len(),
+                "same": gguf_ids == official_ids,
+                "official_round_trips": round_trip == *text,
+            })
+        })
+        .collect();
+    let identity = official.identity();
+    let record = serde_json::json!({
+        "official_source": "huggingface.co/unsloth/Qwen3.8-Flash-Next",
+        "official_tokenizer_json_sha256": hex(&identity.tokenizer_json),
+        "official_chat_template_jinja_sha256": hex(&identity.chat_template_jinja),
+        "gguf_shard": model_path,
+        "head_vocab": head_vocab,
+        "official_vocab_size": official.vocab_size(),
+        "gguf_vocab_size": gguf.vocab_size(),
+        "vocab_equal": official.vocab_size() == gguf.vocab_size(),
+        "official_eos_token_ids": official.eos_token_ids(),
+        "gguf_eos_token_ids": gguf.eos_token_ids(),
+        "encodes": encodes,
+        "encode_parity": encode_parity,
+    });
+    println!(
+        "FLASH_NEXT_TOKENIZER_DISCREPANCY {}",
+        serde_json::to_string(&record).expect("the record serializes")
+    );
+    assert_eq!(
+        official.eos_token_ids(),
+        gguf.eos_token_ids(),
+        "the end-of-sequence ids the sampler rules depend on"
+    );
+    assert!(
+        encode_parity,
+        "the GGUF reconstruction encodes or round-trips differently"
     );
 }
