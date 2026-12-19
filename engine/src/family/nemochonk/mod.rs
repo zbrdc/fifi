@@ -34,8 +34,11 @@ const MAX_SUBLAYERS: usize = 4_096;
 
 /// The consolidated preview's hybrid sublayer pattern.
 pub(crate) const PREVIEW_PATTERN: &str = concat!(
-    "M-M-",
-    "M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+    "M",
+    "-",
+    "M-",
+    "M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM",
+    "-M-"
 );
 /// DSA ownership for each consolidated preview sublayer.
 pub(crate) const PREVIEW_SHARING: &str = "off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,off,off,full,off,off,off,off,off,off,full,off,off,off,off,off,off,off";
