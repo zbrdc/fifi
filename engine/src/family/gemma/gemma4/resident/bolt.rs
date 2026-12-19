@@ -45,6 +45,7 @@ use crate::EngError;
 use crate::family::card_fit::CellFigures;
 use crate::family::cell_pool::{CellLease, CellPool, fit_planes, fund_growth};
 use crate::family::gemma::gemma4::gguf::ple_rows_from_merged;
+use crate::family::kv_format::{KvFormat, KvTransformMeta};
 use crate::family::kv_ring::KvRing;
 use crate::family::spec::{AttentionKind, NEMOTRON_BOLT_E4B};
 use crate::family::step::chunk_identity::{
@@ -1134,6 +1135,8 @@ fn load_choosing_inner(
                 fp_tc: crate::kernels::cuda::resident::dense_gemv::fp_tc_enabled(),
                 codebook_prefill: crate::kernels::cuda::prefill::gemm_q::codebook_prefill_enabled(),
                 sub256_prefill: crate::kernels::cuda::prefill::gemm_q::sub256_prefill_enabled(&ctx),
+                kv_format: KvFormat::INT8_G32,
+                kv_transform: KvTransformMeta::NONE,
             },
             None,
         );

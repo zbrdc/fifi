@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use super::dormant_stage::ChunkId;
 use crate::EngError;
-use crate::family::kv_format::KvFormat;
+use crate::family::kv_format::{KvFormat, KvTransformMeta};
 use crate::weights::{GgufHeader, MetaValue};
 
 const NS_DOMAIN: &[u8] = b"fifi-causal-kv-ns-v1";
@@ -100,6 +100,8 @@ pub(crate) struct GpuCowLayoutTerms {
     pub(crate) fp_tc: bool,
     pub(crate) codebook_prefill: bool,
     pub(crate) sub256_prefill: bool,
+    pub(crate) kv_format: KvFormat,
+    pub(crate) kv_transform: KvTransformMeta,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -121,6 +123,9 @@ impl GpuCowLayoutTerms {
             u8::from(self.codebook_prefill),
             u8::from(self.sub256_prefill),
         ]);
+        // Pools projected at two KV precisions on one weights identity, or shared pools, must not alias.
+        h.update(encode_kv_format_tag(self.kv_format));
+        h.update(encode_kv_transform_tag(self.kv_transform));
         h.finalize().into()
     }
 }
@@ -1147,6 +1152,8 @@ mod tests {
             fp_tc: true,
             codebook_prefill: true,
             sub256_prefill: false,
+            kv_format: KvFormat::INT8_G32,
+            kv_transform: KvTransformMeta::NONE,
         };
         let tok_a = crate::tokenizer::TokenizerIdentity {
             tokenizer_json: [1u8; 32],
@@ -1224,5 +1231,48 @@ mod tests {
         let other_family =
             gpu_cow_scoped_namespace("step.qwen36", "weights-a", Some(&tok_a), base_terms, None);
         assert_ne!(bolt_compat.digest(), other_family.digest());
+    }
+
+    fn gpu_cow_terms() -> GpuCowLayoutTerms {
+        GpuCowLayoutTerms {
+            global_layers: 4,
+            kv_heads: 4,
+            head_dim: 256,
+            block_tokens: 128,
+            attn_split: true,
+            attn_splits: 32,
+            wide_prefill: false,
+            fp_tc: true,
+            codebook_prefill: true,
+            sub256_prefill: false,
+            kv_format: KvFormat::INT8_G32,
+            kv_transform: KvTransformMeta::NONE,
+        }
+    }
+
+    #[test]
+    fn gpu_cow_layout_digest_separates_kv_format() {
+        let base = gpu_cow_terms();
+        let mut alt = base;
+        alt.kv_format = KvFormat::F16;
+        assert_ne!(base.digest(), alt.digest());
+        alt.kv_format = KvFormat::Int8 {
+            group: 64,
+            scale_bytes: 2,
+        };
+        assert_ne!(base.digest(), alt.digest());
+    }
+
+    #[test]
+    fn gpu_cow_layout_digest_separates_kv_transform() {
+        let base = gpu_cow_terms();
+        let mut alt = base;
+        alt.kv_transform = KvTransformMeta::FWHT_Q8_D256;
+        assert_ne!(base.digest(), alt.digest());
+    }
+
+    #[test]
+    fn gpu_cow_layout_digest_stable_for_identical_terms() {
+        assert_eq!(gpu_cow_terms().digest(), gpu_cow_terms().digest());
     }
 }

@@ -408,7 +408,7 @@ mod cuda {
     use crate::family::decode_step::draw::route;
     use crate::family::decode_step::hadamard;
     use crate::family::decode_step::window::WindowScratch;
-    use crate::family::kv_format::KvTransformMeta;
+    use crate::family::kv_format::{KvFormat, KvTransformMeta};
     use crate::family::mem::resource_ledger::{
         PooledKvVmmTelemetryInput, ResourceCategory, ResourceLedger, ResourceOwnerKind,
     };
@@ -730,6 +730,8 @@ mod cuda {
                     fp_tc: false,
                     codebook_prefill: false,
                     sub256_prefill: false,
+                    kv_format: KvFormat::INT8_G32,
+                    kv_transform: geom.kv_transform,
                 },
                 None,
             );
@@ -960,6 +962,8 @@ mod cuda {
                     fp_tc: !dq,
                     codebook_prefill: !exact_chunks,
                     sub256_prefill: false,
+                    kv_format: KvFormat::INT8_G32,
+                    kv_transform: self.geom.kv_transform,
                 },
                 tenant_scope,
             );
@@ -1162,6 +1166,8 @@ mod cuda {
                     fp_tc: true,
                     codebook_prefill: true,
                     sub256_prefill: false,
+                    kv_format: KvFormat::INT8_G32,
+                    kv_transform: geom.kv_transform,
                 },
                 None,
             );
