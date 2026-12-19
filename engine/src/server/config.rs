@@ -2533,6 +2533,154 @@ mod tests {
         assert_eq!(slo.ttft_slo_ms, Some(2_000.0));
     }
 
+    /// The `Option<…Options>` fields of `EngineConfig`, pinned so a new family option cannot
+    /// slip past the refusal coverage below. Update procedure: add the field here and to
+    /// `FAMILY_OPTION_REFUSALS` with a family that does not own it and the gate's refusal, or
+    /// record it as cross-family like `slo` (every starter reads it through `slo_config`).
+    const ENGINE_OPTIONS_FIELDS: &[&str] = &[
+        "fake",
+        "flash_next",
+        "qwen36",
+        "nemotron",
+        "gemma4",
+        "kv_cache",
+        "slo",
+    ];
+
+    /// Family-owned options (and the scalar `context_limit`, under the same ownership rule):
+    /// the option's value, a family that does not own it, and the gate's refusal text.
+    const FAMILY_OPTION_REFUSALS: &[(&str, &str, &str, &str)] = &[
+        (
+            "fake",
+            "{}",
+            "qwen3_8_flash_next",
+            "sets fake, which only the fake family takes",
+        ),
+        (
+            "context_limit",
+            "2048",
+            "qwen3_8_flash_next",
+            "sets context_limit, which only the",
+        ),
+        (
+            "flash_next",
+            "{}",
+            "fake",
+            "sets flash_next, which only the qwen3_8_flash_next family takes",
+        ),
+        ("qwen36", "{}", "fake", "sets qwen36, which only the"),
+        (
+            "gemma4",
+            "{}",
+            "fake",
+            "sets gemma4, which only the gemma4 family takes",
+        ),
+        (
+            "nemotron",
+            r#"{"backend": "cpu_reference", "context_limit": 2048, "prefill_chunk": 4}"#,
+            "fake",
+            "sets nemotron, which only the nemotron35 family takes",
+        ),
+        (
+            "kv_cache",
+            "{}",
+            "fake",
+            "the fake family does not keep an on-disk prefix cache",
+        ),
+    ];
+
+    /// The `Option<…Options>` field names of `EngineConfig`, scanned from this file's source
+    /// (test-only; no production enumeration exists) so the pinned list cannot drift silently.
+    fn engine_config_options_fields() -> Vec<String> {
+        let source = include_str!("config.rs");
+        let open = "struct EngineConfig {";
+        let start = source.find(open).expect("EngineConfig declaration") + open.len();
+        let mut depth = 1;
+        let mut end = start;
+        for (offset, ch) in source[start..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = start + offset;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut names = Vec::new();
+        for line in source[start..end].lines() {
+            let Some(rest) = line.trim().strip_prefix("pub(crate) ") else {
+                continue;
+            };
+            let Some((name, ty)) = rest.split_once(':') else {
+                continue;
+            };
+            let ty = ty.trim().trim_end_matches(',');
+            let Some(inner) = ty.strip_prefix("Option<").and_then(|t| t.strip_suffix('>')) else {
+                continue;
+            };
+            if inner
+                .rsplit("::")
+                .next()
+                .unwrap_or(inner)
+                .ends_with("Options")
+            {
+                names.push(name.trim().to_string());
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn every_family_option_is_refused_for_a_foreign_family() {
+        let mut found = engine_config_options_fields();
+        found.sort();
+        let mut pinned: Vec<String> = ENGINE_OPTIONS_FIELDS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        pinned.sort();
+        assert_eq!(
+            found, pinned,
+            "EngineConfig's Option<…Options> fields changed: update ENGINE_OPTIONS_FIELDS and \
+             FAMILY_OPTION_REFUSALS (see the update procedure on ENGINE_OPTIONS_FIELDS)"
+        );
+
+        for (field, value, foreign, refusal) in FAMILY_OPTION_REFUSALS {
+            let text = VALID.replace(
+                r#""family": "fake""#,
+                &format!(r#""family": "{foreign}", "{field}": {value}"#),
+            );
+            let error = message(load(&text));
+            assert!(error.contains(refusal), "{field} on {foreign}: {error}");
+        }
+
+        // `slo` is cross-family: every starter reads it through `slo_config`, so no family
+        // owns it exclusively and no ownership refusal exists. The gate validates its content
+        // for every family instead; pin that on two representative families.
+        for family in ["fake", "qwen3_8_flash_next"] {
+            let valid = VALID.replace(
+                r#""family": "fake""#,
+                &format!(
+                    r#""family": "{family}", "slo": {{"mode": "observe", "ttft_ms": 2000.0}}"#
+                ),
+            );
+            assert!(load(&valid).is_ok(), "valid slo on {family}");
+            let invalid = VALID.replace(
+                r#""family": "fake""#,
+                &format!(r#""family": "{family}", "slo": {{"mode": "enforce"}}"#),
+            );
+            assert!(
+                message(load(&invalid))
+                    .contains("slo.mode='enforce' requires slo.ttft_ms or slo.tpot_ms"),
+                "invalid slo on {family}"
+            );
+        }
+    }
+
     #[test]
     fn omitted_tokenizer_dir_resolves_for_embedded_gguf_and_refuses_non_gguf() {
         use crate::tokenizer::gguf::tests::{gguf_file, tiny_gguf};
