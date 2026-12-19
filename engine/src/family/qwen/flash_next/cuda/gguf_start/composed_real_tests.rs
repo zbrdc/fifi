@@ -1,5 +1,14 @@
 //! Real-checkpoint composed serial-versus-pooled parity. Test-only: no serving default,
 //! arithmetic, dispatcher, precision, tolerance, or qualified width is changed here.
+//!
+//! "Complete" means every byte of the canonical session snapshot, compared whole and reported
+//! per region, at every boundary from the end of prefill through the last decode step, for each
+//! row of a ten-row pooled window against the same prompt run alone.
+//!
+//! Three limits of the claim. The prompts are synthetic token ids: the official tokenizer
+//! supplies the sampler's vocabulary width and never tokenizes. Logits are not compared; greedy
+//! token ids and state are. The shape is fixed at ten rows, four decode steps and context 64,
+//! with no eviction, pool growth, reclaim, cancellation or early finish.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,6 +24,7 @@ use super::super::{
     staged_moe::{GgufMoeOwner, GgufStep},
 };
 use super::{GgufExecutor, GgufSession, cuda_rules, driver_shape};
+use crate::eval::corpus::sha256_hex;
 use crate::family::{
     executor::{ExecutorOps, GenerationState},
     project::cuda::CudaProjector,
@@ -55,10 +65,6 @@ struct RealExecutor {
     host_tail_bytes: usize,
 }
 
-fn sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -71,6 +77,9 @@ fn token_sha256(tokens: &[u32]) -> String {
     format!("{:x}", hash.finalize())
 }
 
+/// The production assembly (`gguf_start::make`) without its phase clock, with token feeds built
+/// without read-ahead, and without a resource ledger. Both sides are built here, so the
+/// comparison is like for like; none of those three is exercised.
 fn build_real(
     model: GgufModel,
     index_format: QsaIndexFormat,
@@ -132,9 +141,13 @@ fn build_real(
     }
 }
 
+/// Never reached: every row decodes exactly the workload's four steps. The ceiling only stops a
+/// runaway loop from generating on its own.
+const RUNAWAY_TOKEN_CEILING: u32 = 64;
+
 fn generation(tokenizer: &crate::tokenizer::Tokenizer) -> GenerationState {
     GenerationState::with_sampler(IncrementalDecoder::new(tokenizer), Sampler::greedy())
-        .with_max_tokens(64)
+        .with_max_tokens(RUNAWAY_TOKEN_CEILING)
 }
 
 fn run_serial(
@@ -293,7 +306,7 @@ fn region_report(snapshot: &StateSnapshot, host_tail_bytes: usize) -> serde_json
     assert!(tail.iter().any(|&byte| byte != 0), "host PLE tail is zero");
     assert!(host_tail_bytes >= HOST_PLE_HEADER_BYTES);
     assert_eq!((host_tail_bytes - HOST_PLE_HEADER_BYTES) % 4, 0);
-    let ring_len = (host_tail_bytes - HOST_PLE_HEADER_BYTES) / 4;
+    let ring_len = (host_tail_bytes - HOST_PLE_HEADER_BYTES) / std::mem::size_of::<f32>();
     let (history, ring) = unpack_host_ple_tail(tail, ring_len).expect("valid real host PLE tail");
     assert!(
         !history.is_empty(),
@@ -309,7 +322,7 @@ fn region_report(snapshot: &StateSnapshot, host_tail_bytes: usize) -> serde_json
             "offset": extra_start,
             "bytes": device_extra.len(),
             "nonzero_bytes": device_extra.iter().filter(|&&byte| byte != 0).count(),
-            "sha256": sha256(device_extra),
+            "sha256": sha256_hex(device_extra),
         },
         "host_ple_tail": {
             "offset": tail_start,
@@ -317,23 +330,38 @@ fn region_report(snapshot: &StateSnapshot, host_tail_bytes: usize) -> serde_json
             "nonzero_bytes": tail.iter().filter(|&&byte| byte != 0).count(),
             "history_tokens": history,
             "ring_nonzero_values": ring.iter().filter(|value| value.to_bits() != 0).count(),
-            "sha256": sha256(tail),
+            "sha256": sha256_hex(tail),
         },
     })
 }
 
-#[expect(clippy::too_many_arguments)]
-fn compare_boundary(
+/// One row's evidence at one boundary, serial against pooled.
+struct Boundary<'a> {
     row: usize,
     boundary: usize,
     expected_fed: usize,
-    serial_tokens: &[u32],
-    pooled_tokens: &[u32],
-    serial: &StateSnapshot,
-    pooled: &StateSnapshot,
+    serial_tokens: &'a [u32],
+    pooled_tokens: &'a [u32],
+    serial: &'a StateSnapshot,
+    pooled: &'a StateSnapshot,
     host_tail_bytes: usize,
-    diagnostic_dir: &Path,
-) -> serde_json::Value {
+    diagnostic_dir: &'a Path,
+}
+
+/// Compares one boundary. The `*_equal` fields are the external audit's contract: each is
+/// `true` because the assertions above it have already held.
+fn compare_boundary(b: Boundary<'_>) -> serde_json::Value {
+    let Boundary {
+        row,
+        boundary,
+        expected_fed,
+        serial_tokens,
+        pooled_tokens,
+        serial,
+        pooled,
+        host_tail_bytes,
+        diagnostic_dir,
+    } = b;
     assert_eq!(
         serial_tokens, pooled_tokens,
         "row {row} boundary {boundary} tokens"
@@ -381,16 +409,9 @@ fn compare_boundary(
             "row {row} boundary {boundary} complete snapshot mismatch: offset={offset:?} dumps={stem:?}"
         );
     }
-    assert_eq!(serial.buffer().len(), pooled.buffer().len());
-    let serial_regions = region_report(serial, host_tail_bytes);
     let pooled_regions = region_report(pooled, host_tail_bytes);
-    assert_eq!(
-        serial_regions, pooled_regions,
-        "row {row} boundary {boundary} region coverage"
-    );
-    let serial_hash = sha256(serial.buffer());
-    let pooled_hash = sha256(pooled.buffer());
-    assert_eq!(serial_hash, pooled_hash);
+    let serial_hash = sha256_hex(serial.buffer());
+    let pooled_hash = sha256_hex(pooled.buffer());
     eprintln!(
         "FLASH_NEXT_COMPOSED_ROW_OK row={row} boundary={boundary} fed={expected_fed} tokens={} snapshot_bytes={} snapshot_sha256={serial_hash}",
         serial_tokens.len(),
@@ -414,6 +435,35 @@ fn compare_boundary(
         "regions": pooled_regions,
     })
 }
+
+/// One pooled decode window over every live session. Each row must still be running and must
+/// yield exactly one token.
+fn decode_window(
+    exec: &mut GgufExecutor,
+    sessions: &mut [GgufSession],
+    gens: &mut [GenerationState],
+    tokens: &mut [Vec<u32>],
+    plan: &str,
+) {
+    let count = sessions.len();
+    let mut row_sessions: Vec<&mut GgufSession> = sessions.iter_mut().collect();
+    let mut row_gens: Vec<&mut GenerationState> = gens.iter_mut().collect();
+    let rows = exec
+        .decode_window(&mut row_sessions, &mut row_gens)
+        .expect("ten-row real decode window");
+    assert_eq!(rows.len(), count);
+    eprintln!("FLASH_NEXT_COMPOSED_CHUNK_PLAN {plan}");
+    for (index, row) in rows.into_iter().enumerate() {
+        let batch = row.expect("real pooled row decode");
+        assert!(batch.finish.is_none(), "pooled row {index} finished early");
+        assert_eq!(batch.tokens.len(), 1, "pooled row {index} token count");
+        tokens[index].extend(batch.tokens);
+    }
+}
+
+/// The VRAM the GPU lease declares for this run: both executors of the pinned GGUF and ten
+/// sessions.
+const ADMISSION_BYTES: usize = 21 * 1024 * 1024 * 1024;
 
 #[test]
 #[ignore = "requires pinned Flash-Next GGUF, explicit opt-ins, 21 GiB and two CUDA adapter leases"]
@@ -489,8 +539,10 @@ fn real_gguf_composed_serial_pooled_complete_state_parity() {
         .expect("real chat protocol");
     drop(metadata);
     // The model's official tokenizer assets (unsloth/Qwen3.8-Flash-Next) through the shared HF
-    // loader, the one tokenizer path production serves. The GGUF's metadata only supplies the
-    // head width the sampler is checked against; it is never a tokenizer here.
+    // loader, `load_observed_for`: the loader production serves (`load_for`) with the manifest
+    // pin check skipped, because the pin is not this test's to assert. The report records the
+    // four asset digests. The GGUF's metadata only supplies the head width the sampler is
+    // checked against; it is never a tokenizer here.
     let tokenizer_dir = PathBuf::from(
         std::env::var_os("FIFI_FLASH_TOKENIZER_DIR").expect("FIFI_FLASH_TOKENIZER_DIR"),
     );
@@ -543,43 +595,18 @@ fn real_gguf_composed_serial_pooled_complete_state_parity() {
     let mut gens: Vec<GenerationState> = (0..count).map(|_| generation(tokenizer)).collect();
     let mut pooled_tokens: Vec<Vec<u32>> = vec![Vec::new(); count];
     let mut boundaries = Vec::new();
-    let mut comparisons = 0usize;
 
     for boundary in 0..=steps {
         if boundary > 0 {
-            let mut taken_sessions: Vec<Option<&mut GgufSession>> =
-                sessions.iter_mut().map(Some).collect();
-            let mut taken_gens: Vec<Option<&mut GenerationState>> =
-                gens.iter_mut().map(Some).collect();
-            let mut row_sessions = Vec::with_capacity(count);
-            let mut row_gens = Vec::with_capacity(count);
-            for index in 0..count {
-                row_sessions.push(taken_sessions[index].take().expect("active real session"));
-                row_gens.push(taken_gens[index].take().expect("active real generation"));
-            }
-            drop(taken_sessions);
-            drop(taken_gens);
-            let rows = pooled
-                .exec
-                .decode_window(&mut row_sessions, &mut row_gens)
-                .expect("ten-row real decode window");
-            assert_eq!(rows.len(), count);
-            eprintln!(
-                "FLASH_NEXT_COMPOSED_CHUNK_PLAN step={boundary} caller_rows={count} direct_rows={direct} ranges={chunk_ranges:?}"
+            decode_window(
+                &mut pooled.exec,
+                &mut sessions,
+                &mut gens,
+                &mut pooled_tokens,
+                &format!(
+                    "step={boundary} caller_rows={count} direct_rows={direct} ranges={chunk_ranges:?}"
+                ),
             );
-            for (index, row) in rows.into_iter().enumerate() {
-                let batch = row.expect("real pooled row decode");
-                assert!(
-                    batch.finish.is_none(),
-                    "pooled row {index} finished early at step {boundary}"
-                );
-                assert_eq!(
-                    batch.tokens.len(),
-                    1,
-                    "pooled row {index} step {boundary} token count"
-                );
-                pooled_tokens[index].extend(batch.tokens);
-            }
         }
         let mut row_reports = Vec::with_capacity(count);
         for (index, row) in workload.rows.iter().enumerate() {
@@ -591,36 +618,37 @@ fn real_gguf_composed_serial_pooled_complete_state_parity() {
                 boundary,
             );
             let pooled_snapshot = export_pooled(&mut pooled.exec, &mut sessions[index]);
-            row_reports.push(compare_boundary(
-                index,
+            row_reports.push(compare_boundary(Boundary {
+                row: index,
                 boundary,
-                row.prompt_ids.len() + boundary - 1,
-                &serial_tokens,
-                &pooled_tokens[index],
-                &serial_snapshot,
-                &pooled_snapshot,
-                serial.host_tail_bytes,
-                &diagnostic_dir,
-            ));
-            comparisons += 1;
+                expected_fed: row.prompt_ids.len() + boundary - 1,
+                serial_tokens: &serial_tokens,
+                pooled_tokens: &pooled_tokens[index],
+                serial: &serial_snapshot,
+                pooled: &pooled_snapshot,
+                host_tail_bytes: serial.host_tail_bytes,
+                diagnostic_dir: &diagnostic_dir,
+            }));
         }
         boundaries.push(serde_json::json!({"boundary": boundary, "rows": row_reports}));
     }
-    assert_eq!(comparisons, count * (steps + 1));
+    let comparisons = count * (steps + 1);
     // CudaContext::live_bytes is one process-wide counter, so a single read already covers both
     // executors; the per-executor split is not observable and is not reported.
     let composed_final_bytes = pooled.ctx.live_bytes();
     assert!(
-        composed_final_bytes <= 21 * 1024 * 1024 * 1024,
+        composed_final_bytes <= ADMISSION_BYTES,
         "composed allocations exceed 21 GiB: {composed_final_bytes} bytes live"
     );
     let card_free_final = pooled.ctx.memory_info().expect("final card memory").free;
     let identity = bundle.identity();
+    // `prefix_resume_default_on` is read here, at report time: every reference reset took the
+    // full-zero path (`resume::reset_full_zero`) and restored the default before any execution.
     let report = serde_json::json!({
         "status": "ok",
         "workload": workload.name.clone(),
         "workload_path": workload_path.clone(),
-        "workload_sha256": sha256(&workload_bytes),
+        "workload_sha256": sha256_hex(&workload_bytes),
         "model_path": model_path.clone(),
         "tokenizer_dir": tokenizer_dir.clone(),
         "tokenizer_loader": "TokenizerBundle::load_observed_for",
@@ -632,7 +660,8 @@ fn real_gguf_composed_serial_pooled_complete_state_parity() {
         "fifi_qsa_index_int8": precision,
         "gguf_serve_opt_in": "1",
         "pooled_sessions_opt_in": "1",
-        "prefix_resume_default_on": true,
+        "prefix_resume_default_on": resume::on(),
+        "reference_reset": "full_zero_forced",
         "context": workload.context,
         "rows": count,
         "decode_steps": steps,
@@ -650,7 +679,7 @@ fn real_gguf_composed_serial_pooled_complete_state_parity() {
             "serial_built_bytes": serial_built_bytes,
             "composed_built_bytes": composed_built_bytes,
             "composed_final_bytes": composed_final_bytes,
-            "admission_bytes": 21 * 1024 * 1024 * 1024u64,
+            "admission_bytes": ADMISSION_BYTES as u64,
             "card_free_built_bytes": card_free_built,
             "card_free_final_bytes": card_free_final,
         },
@@ -664,8 +693,8 @@ fn real_gguf_composed_serial_pooled_complete_state_parity() {
         steps + 1,
         report["boundaries"][0]["rows"][0]["snapshot_bytes"]
             .as_u64()
-            .unwrap_or(0),
-        sha256(&report_bytes),
+            .expect("row 0 snapshot bytes are recorded"),
+        sha256_hex(&report_bytes),
     );
 }
 

@@ -158,6 +158,21 @@ fn greedy(values: &[f32]) -> (usize, f32, f32) {
     (best, best_v, second_v)
 }
 
+/// Appends one position's logits to the optional dump and records the position.
+fn dump_logits(
+    out: &mut Option<std::io::BufWriter<std::fs::File>>,
+    dumped: &mut Vec<usize>,
+    position: usize,
+    logits: &[f32],
+) {
+    if let Some(out) = out.as_mut() {
+        for value in logits {
+            out.write_all(&value.to_le_bytes()).expect("write logit");
+        }
+        dumped.push(position);
+    }
+}
+
 fn logsumexp(values: &[f32]) -> f64 {
     let m = values.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
     let s: f64 = values.iter().map(|&v| ((v as f64) - m).exp()).sum();
@@ -477,13 +492,8 @@ fn real_flash_next_gguf_paired_ab_run() {
         )
         .expect("prefill step")
         {
-            if dump_set.contains(&pos)
-                && let Some(w) = logits_bin.as_mut()
-            {
-                for &v in &row {
-                    w.write_all(&v.to_le_bytes()).expect("write logit");
-                }
-                dumped_positions.push(pos);
+            if dump_set.contains(&pos) {
+                dump_logits(&mut logits_bin, &mut dumped_positions, pos, &row);
             }
             if pos + 1 == prompt_len {
                 let (top_id, top_v, sec_v) = greedy(&row);
@@ -526,13 +536,8 @@ fn real_flash_next_gguf_paired_ab_run() {
         .expect("teacher-forced step")
         .expect("logits");
         decode_latencies_ms.push(t_tok.elapsed().as_secs_f64() * 1e3);
-        if dump_set.contains(&cur_pos)
-            && let Some(w) = logits_bin.as_mut()
-        {
-            for &v in &row {
-                w.write_all(&v.to_le_bytes()).expect("write logit");
-            }
-            dumped_positions.push(cur_pos);
+        if dump_set.contains(&cur_pos) {
+            dump_logits(&mut logits_bin, &mut dumped_positions, cur_pos, &row);
         }
         let (top_id, top_v, sec_v) = greedy(&row);
         let lse = logsumexp(&row);
@@ -572,13 +577,8 @@ fn real_flash_next_gguf_paired_ab_run() {
             )
             .expect("greedy step")
             .expect("logits");
-            if dump_set.contains(&cur_pos)
-                && let Some(w) = logits_bin.as_mut()
-            {
-                for &v in &row {
-                    w.write_all(&v.to_le_bytes()).expect("write logit");
-                }
-                dumped_positions.push(cur_pos);
+            if dump_set.contains(&cur_pos) {
+                dump_logits(&mut logits_bin, &mut dumped_positions, cur_pos, &row);
             }
             decode_latencies_ms.push(t_tok.elapsed().as_secs_f64() * 1e3);
             let (top_id, top_v, sec_v) = greedy(&row);
