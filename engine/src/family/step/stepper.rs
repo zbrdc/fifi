@@ -58,6 +58,46 @@ pub(crate) fn serial_reuse_gguf_disk<D: DeviceStep>(
     position_encoding: &crate::family::step::layout::PositionEncoding,
     numeric_path: String,
 ) -> Result<(SerialDecode<DeviceStepper<D>>, DecodeSession), EngError> {
+    serial_reuse_gguf_disk_with_lattice(
+        device,
+        eos,
+        vocab,
+        context,
+        chunk,
+        chunk,
+        family_dir,
+        adapter,
+        kv_cache,
+        prefix_reuse,
+        gguf_path,
+        header,
+        text_identity,
+        position_encoding,
+        numeric_path,
+    )
+}
+
+/// Like [`serial_reuse_gguf_disk`], with an explicit in-memory reuse lattice (token granularity)
+/// separate from the prefill/disk chunk rows. `1` saves and restores short prompt boundaries that
+/// do not land on the prefill chunk lattice.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn serial_reuse_gguf_disk_with_lattice<D: DeviceStep>(
+    device: D,
+    eos: Vec<u32>,
+    vocab: usize,
+    context: usize,
+    chunk: usize,
+    reuse_lattice: usize,
+    family_dir: &'static str,
+    adapter: &'static str,
+    kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
+    prefix_reuse: bool,
+    gguf_path: &std::path::Path,
+    header: &crate::weights::GgufHeader,
+    text_identity: &crate::tokenizer::TokenizerIdentity,
+    position_encoding: &crate::family::step::layout::PositionEncoding,
+    numeric_path: String,
+) -> Result<(SerialDecode<DeviceStepper<D>>, DecodeSession), EngError> {
     let tier = if let Some((state, _)) = device.step_state() {
         let shape = state.snapshot_shape();
         crate::family::step::state_disk::open_serial_gguf_disk_tier(
@@ -84,8 +124,13 @@ pub(crate) fn serial_reuse_gguf_disk<D: DeviceStep>(
             DecodeSession::default(),
         ));
     }
-    let (mut exec, session) =
-        serial_reuse(DeviceStepper::over(device)?, eos, vocab, context, chunk);
+    let (mut exec, session) = serial_reuse(
+        DeviceStepper::over(device)?,
+        eos,
+        vocab,
+        context,
+        reuse_lattice,
+    );
     if let Some(tier) = tier {
         exec = exec.with_disk_tier(tier);
     }

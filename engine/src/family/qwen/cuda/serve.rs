@@ -748,7 +748,9 @@ pub(crate) fn start_muse_glimmer(
     eos: Vec<u32>,
     sampler_vocab: usize,
     text_identity: crate::tokenizer::TokenizerIdentity,
+    kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
     context_limit: Option<u32>,
+    prefix_reuse: bool,
     geometry: PrefillGeometry,
 ) -> Result<(Engine, u32), EngError> {
     let header = crate::weights::shared_header(&file, limits.max_header_bytes)?;
@@ -765,8 +767,16 @@ pub(crate) fn start_muse_glimmer(
     let pos_enc = spec.position_encoding();
     let vocab = spec.vocab;
     let hidden = spec.hidden;
+    let dflash2 = crate::family::step::spec_host::Dflash2ServeOptions::from_env()?;
+    let pooled_requested = super::step::step_pooled_sessions_from_env() && dflash2.is_none();
+    let sessions_target = if pooled_requested {
+        crate::family::seq_plan::GLOBAL_SESSION_TARGET
+    } else {
+        1
+    };
+    let exact_sessions = !pooled_requested;
 
-    spawn_planned_engine(piece, ready_note, "the card", move |stages, announce| {
+    spawn_planned_either(piece, ready_note, "the card", move |stages, announce| {
         let began = Instant::now();
         let ctx = Rc::new(CudaContext::with_admission(&served_admission())?);
         let gguf = Arc::new(GgufWeights::open_any_type(&file, limits, None)?);
@@ -774,7 +784,8 @@ pub(crate) fn start_muse_glimmer(
         let all_names = tensors(&model_layers);
         let dense = dense_tensors(&model_layers, Some("output.weight"));
         let fuses = gate_fuses(&model_layers, spec.head_dim);
-        let (keep_free, _) = embed_table_keep_free(&gguf, true);
+        let (keep_base, _) = embed_table_keep_free(&gguf, !dflash2.is_some());
+        let keep_free = keep_base.saturating_add(if dflash2.is_some() { 2 << 30 } else { 0 });
         let kv_per_cell = LoopStep::swa_kv_bytes_per_cell_for(
             &spec.is_swa,
             spec.heads_q,
@@ -821,6 +832,8 @@ pub(crate) fn start_muse_glimmer(
             spec.context,
             requested,
             keep_free,
+            sessions_target,
+            exact_sessions,
             piece,
         )?;
         step.configure_dormant_identity(gguf.header(), true)?;
@@ -831,18 +844,104 @@ pub(crate) fn start_muse_glimmer(
         stages.publish_kv_identity(kv_pair, kv_tx_id);
         let gqa_group = spec.heads_q / spec.heads_kv.max(1);
         let head_dim = spec.head_dim;
+        if let Some(opts) = &dflash2 {
+            let max_drafts = opts.max_drafts.unwrap_or(4).clamp(1, 7);
+            let mut effective_opts = opts.clone();
+            effective_opts.max_drafts = Some(max_drafts);
+            step.enable_verify_spec(max_drafts)?;
+            let (head, visits) = (step.head_weight(), step.visit_count());
+            let (mut dflash_exec, active_k) =
+                crate::family::step::spec_host::open_dflash2_executor(
+                    step,
+                    Rc::clone(&ctx),
+                    head,
+                    &gguf,
+                    vocab,
+                    hidden,
+                    visits,
+                    eos,
+                    sampler_vocab,
+                    rows,
+                    &effective_opts,
+                )?;
+            let prefix_line = if prefix_reuse {
+                let budget = crate::family::mem::host_store_budget(
+                    crate::family::mem::process_resident_bytes(),
+                );
+                dflash_exec = dflash_exec.with_reuse_limits(
+                    1,
+                    budget,
+                    crate::family::step::keep::admit,
+                    crate::family::executor::KEPT_LIMITS,
+                );
+                format!(
+                    ", prefix_store={}/{}",
+                    crate::family::executor::KEPT_LIMITS.roots,
+                    crate::family::executor::KEPT_LIMITS.entries
+                )
+            } else {
+                String::new()
+            };
+            announce(u32::try_from(rows).unwrap_or(u32::MAX));
+            eprintln!(
+                "{MUSE_GLIMMER_ARCH} cuda: ready in {:.1} s; kv={kv_fmt} gqa_group={gqa_group} head_dim={head_dim} softcap={:?} logit_scale={:?}; DFlash2 opt-in (k={active_k}, adaptive={}, tap={:?}{prefix_line}) serves {rows} positions",
+                began.elapsed().as_secs_f64(),
+                spec.final_logit_softcapping,
+                spec.logit_scale,
+                opts.adaptive,
+                opts.tap_mode,
+            );
+            return Ok(crate::sched::worker::BuiltExecutor::First(
+                EitherExecutor::Spec(dflash_exec),
+                DecodeSession::default(),
+            ));
+        }
+        let pooled_ok = pooled_requested && step.check_sessions().is_ok();
+        if pooled_ok {
+            let funded = step
+                .funded_sessions()
+                .unwrap_or(crate::family::seq_plan::GLOBAL_SESSION_TARGET);
+            let session_reserve = step.pooled_session_reserve(funded)?;
+            let card = CardDevice::new_for_shape(step, &gguf, vocab, hidden, session_reserve)?;
+            announce(u32::try_from(rows).unwrap_or(u32::MAX));
+            let (pooled, session) = pooled_reuse_gguf_disk(
+                card,
+                eos,
+                sampler_vocab,
+                piece,
+                funded,
+                true,
+                crate::family::muse_glimmer::FAMILY,
+                "step.muse_glimmer",
+                kv_cache.as_ref(),
+                prefix_reuse,
+                &file,
+                &header,
+                &text_identity,
+                &pos_enc,
+                numeric_path,
+            )?;
+            eprintln!(
+                "{MUSE_GLIMMER_ARCH} cuda: ready in {:.1} s; kv={kv_fmt} gqa_group={gqa_group} head_dim={head_dim} softcap={:?} logit_scale={:?} pooled card step (up to {funded} sessions, prefix_reuse={prefix_reuse}) serves {rows} positions",
+                began.elapsed().as_secs_f64(),
+                spec.final_logit_softcapping,
+                spec.logit_scale,
+            );
+            return Ok(crate::sched::worker::BuiltExecutor::Second(pooled, session));
+        }
         let device = CardDevice::new_for_shape(step, &gguf, vocab, hidden, 0)?;
         announce(u32::try_from(rows).unwrap_or(u32::MAX));
-        let (plain, session) = crate::family::step::stepper::serial_reuse_gguf_disk(
+        let (plain, session) = crate::family::step::stepper::serial_reuse_gguf_disk_with_lattice(
             device,
             eos,
             sampler_vocab,
             rows,
             piece,
+            1,
             crate::family::muse_glimmer::FAMILY,
             "step.muse_glimmer",
-            None,
-            false,
+            kv_cache.as_ref(),
+            prefix_reuse,
             &file,
             &header,
             &text_identity,
@@ -850,12 +949,15 @@ pub(crate) fn start_muse_glimmer(
             numeric_path,
         )?;
         eprintln!(
-            "{MUSE_GLIMMER_ARCH} cuda: ready in {:.1} s; kv={kv_fmt} gqa_group={gqa_group} head_dim={head_dim} softcap={:?} logit_scale={:?} serves {rows} positions",
+            "{MUSE_GLIMMER_ARCH} cuda: ready in {:.1} s; kv={kv_fmt} gqa_group={gqa_group} head_dim={head_dim} softcap={:?} logit_scale={:?} (serial, prefix_reuse={prefix_reuse}) serves {rows} positions",
             began.elapsed().as_secs_f64(),
             spec.final_logit_softcapping,
             spec.logit_scale,
         );
-        Ok((plain, session))
+        Ok(crate::sched::worker::BuiltExecutor::First(
+            EitherExecutor::Plain(plain),
+            session,
+        ))
     })
 }
 

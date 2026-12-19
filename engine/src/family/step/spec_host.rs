@@ -1211,6 +1211,12 @@ pub(crate) fn resolve_tap_spec(
 pub(crate) trait TappedStep {
     const OPERATION: &'static str;
 
+    /// Parameter-free embedding RMSNorm epsilon for target inputs (`NormedEmbedding`); the
+    /// drafter's own token lookup stays raw.
+    fn target_embed_norm_eps(&self) -> Option<f32> {
+        None
+    }
+
     /// Feeds prompt/replay embedding rows starting at `pos`, recording and committing all feature
     /// taps into `taps`.
     fn feed_tapped(
@@ -1579,7 +1585,12 @@ impl<S: TappedStep, E: TargetEmbedding> StepVerifyBackend for TappedSpecBackend<
             if let Some((ctx, stream, state, d)) = self.step.dormant_parts_mut() {
                 d.commit_verify_window(ctx, stream, state, base_pos, kept_rows, window_len)?;
             }
-            if self.step.has_verify_checkpoints() || kept_rows == window_len {
+            if self.step.has_verify_checkpoints()
+                || kept_rows == window_len
+                || self.step.kept_bytes() == 0
+            {
+                // A stateless step (no recurrent buffers to snapshot or replay) still stages
+                // its accepted tap rows here; commit only the accepted prefix.
                 self.taps.finish_chunk(kept_rows)?;
             } else {
                 // Non-checkpointed fallback already replayed accepted rows via `feed_rows`.
@@ -1696,7 +1707,8 @@ pub(crate) fn open_dflash2_executor<S: TappedStep>(
     )?;
     let retain_tail = cfg.sliding_window.saturating_add(64);
     let taps = FeatureTapBuffer::with_retain_tail(tap_spec, retain_tail);
-    let output = CudaHeadOutput::new(ctx, head, file, vocab, hidden, max_drafts)?;
+    let embed_norm_eps = step.target_embed_norm_eps();
+    let output = CudaHeadOutput::new(ctx, head, file, vocab, hidden, max_drafts, embed_norm_eps)?;
     output.pin_embedding(cfg.mask_token_id)?;
     let backend = TappedSpecBackend::new(step, file, taps, output)?;
     let model = StepWindowModel::over(backend);

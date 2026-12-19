@@ -906,6 +906,8 @@ mod cuda_tests {
             spec.context,
             requested,
             keep_free,
+            1,
+            true,
             piece,
         )
         .expect("open LoopStep");
@@ -1049,6 +1051,8 @@ mod cuda_tests {
             spec.context,
             requested,
             keep_free,
+            1,
+            true,
             piece,
         )
         .expect("open LoopStep");

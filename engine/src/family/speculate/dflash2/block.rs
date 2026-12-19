@@ -158,7 +158,12 @@ impl Drafter for Dflash2Drafter {
         }
         let c = &self.config;
         if anchor as usize >= c.vocab_size || committed.len() != ctx.features.len() {
-            return Err(bad("target conditioning mismatch"));
+            return Err(bad(format!(
+                "target conditioning mismatch (anchor={anchor}, vocab={}, committed={}, features={})",
+                c.vocab_size,
+                committed.len(),
+                ctx.features.len()
+            )));
         }
         let max_ctx = c.sliding_window.saturating_sub(1);
         let start = committed.len().saturating_sub(max_ctx);

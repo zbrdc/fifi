@@ -6,6 +6,7 @@ use crate::family::flint::FAMILY as FLINT_FAMILY;
 use crate::family::gemma::gemma4::{FAMILY as GEMMA4_FAMILY, Gemma4Options};
 use crate::family::inkling2::FAMILY as INKLING2_FAMILY;
 use crate::family::inkling2_mini::FAMILY as INKLING_FAMILY;
+use crate::family::muse_glimmer::FAMILY as MUSE_GLIMMER_FAMILY;
 use crate::family::nemochonk::{ARCHITECTURE as NEMOCHONK_ARCH, FAMILY as NEMOCHONK_FAMILY};
 use crate::family::qwen::flash_next::{factory::FAMILY as FLASH_FAMILY, settings::FlashOptions};
 use crate::family::qwen::sensenova::{ARCHITECTURE as SENSENOVA_ARCH, FAMILY as SENSENOVA_FAMILY};
@@ -482,6 +483,8 @@ impl EngineConfig {
             Some((self.kv_cache.as_ref(), "mellum2_1"))
         } else if self.family == FLINT_FAMILY {
             Some((self.kv_cache.as_ref(), "flint"))
+        } else if self.family == MUSE_GLIMMER_FAMILY {
+            Some((self.kv_cache.as_ref(), "muse_glimmer"))
         } else {
             None
         }
@@ -657,6 +660,7 @@ impl Config {
                 || engine.family == INKLING_FAMILY
                 || engine.family == MELLUM_FAMILY
                 || engine.family == FLINT_FAMILY
+                || engine.family == MUSE_GLIMMER_FAMILY
             {
                 if let Err(err) = cache.checked() {
                     errors.push(format!("engines[{index}].{err}"));

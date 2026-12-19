@@ -1084,7 +1084,6 @@ fn start_muse_glimmer(
     prefix_reuse: bool,
     ready_note: ReadyNote,
 ) -> Result<StartedEngine, EngError> {
-    let _ = prefix_reuse;
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     {
         let files =
@@ -1098,6 +1097,12 @@ fn start_muse_glimmer(
         let sampler_vocab = usize::try_from(bundle.vocab_size())
             .map_err(|_| EngError::Checkpoint("tokenizer vocabulary exceeds usize".into()))?;
         let text_identity = *bundle.identity();
+        let kv_cache = config
+            .kv_cache
+            .as_ref()
+            .map(|opts| opts.checked().map_err(EngError::BadRequest))
+            .transpose()?;
+        let kv_disk = kv_cache.is_some();
         let limits = crate::weights::GgufLimits {
             max_header_bytes: 128 << 20,
             max_tensor_bytes: 8 << 30,
@@ -1110,7 +1115,9 @@ fn start_muse_glimmer(
             eos,
             sampler_vocab,
             text_identity,
+            kv_cache,
             config.context_limit,
+            prefix_reuse,
             // 512 rows * hidden 6656 = 3,407,872 values, within row_add's 4,194,304-value launch.
             crate::family::step::prefill_geometry::PrefillGeometry {
                 piece_rows: 512,
@@ -1124,9 +1131,9 @@ fn start_muse_glimmer(
             &checkpoint_path,
             context_limit,
             context_origin_of(config),
-            false,
-            gated_reuse_origin(config, false),
-            false,
+            prefix_reuse,
+            gated_reuse_origin(config, prefix_reuse),
+            kv_disk,
             None,
         );
         Ok(StartedEngine {
@@ -1991,6 +1998,10 @@ pub(crate) fn default_prefix_reuse_reason(
         ),
         // Raon-1 CUDA combines scoped auto-pooled MLA parking with qualified prefix reuse.
         raon1::serve::FAMILY => (true, "the Raon-1 CUDA serve is qualified".to_string()),
+        muse_glimmer::FAMILY => (
+            true,
+            "the Muse Glimmer CUDA serve is qualified for prefix reuse".to_string(),
+        ),
         // Flint GGUF CUDA uses the shared LoopStep / StepDiskTier prefix store with host admission.
         flint::FAMILY => {
             if flint_is_gguf_checkpoint(&engine.model_dir) {
@@ -2568,6 +2579,7 @@ mod tests {
                 factory::FAMILY
                 | crate::family::gemma::gemma4::FAMILY
                 | crate::family::inkling2::FAMILY
+                | crate::family::muse_glimmer::FAMILY
                 | crate::family::raon::raon1::serve::FAMILY => true,
                 q36_factory::FAMILY => {
                     let tiered = q36.as_ref().is_some_and(|o| o.tiered.is_some());

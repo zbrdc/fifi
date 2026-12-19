@@ -392,7 +392,7 @@ fn validate_tensors(weights: &GgufWeights, c: &Dflash2Config) -> Result<(), EngE
             t.dims() == dims
                 && if matrix {
                     let ty = t.ggml_type();
-                    crate::weights::is_plain_float(ty) || ty == GgufType::Q80
+                    crate::weights::is_plain_float(ty) || ty == GgufType::Q80 || ty == GgufType::Q4K
                 } else {
                     t.ggml_type() == GgufType::F32
                 }

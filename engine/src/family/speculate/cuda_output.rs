@@ -79,6 +79,7 @@ pub(crate) struct CudaHeadOutput {
     stream: DeviceStream,
     head: &'static NativeWeight,
     embedding: GgufEmbedding,
+    embed_norm_eps: Option<f32>,
     vocab: usize,
     hidden: usize,
     max_m: usize,
@@ -95,6 +96,7 @@ impl CudaHeadOutput {
         vocab: usize,
         hidden: usize,
         max_m: usize,
+        embed_norm_eps: Option<f32>,
     ) -> Result<Self, EngError> {
         let max_m = max_m.clamp(1, MAX_BATCH_ROWS);
         if head.n_rows() != vocab || head.k() != hidden {
@@ -118,6 +120,7 @@ impl CudaHeadOutput {
             stream,
             head,
             embedding,
+            embed_norm_eps,
             vocab,
             hidden,
             max_m,
@@ -129,7 +132,11 @@ impl CudaHeadOutput {
 
     /// Looks up one or more embedding rows through the shared bounded host cache (`0 B` VRAM).
     pub(crate) fn embed_rows(&self, tokens: &[u32]) -> Result<Vec<f32>, EngError> {
-        self.embedding.rows(tokens)
+        let mut rows = self.embedding.rows(tokens)?;
+        if let Some(eps) = self.embed_norm_eps {
+            crate::family::step::embed_norm::norm_embed_rows(&mut rows, self.hidden, eps);
+        }
+        Ok(rows)
     }
     fn pin_row(&self, token: u32) -> Result<(), EngError> {
         self.embedding.pin_row(token)

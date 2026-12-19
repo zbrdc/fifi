@@ -755,6 +755,10 @@ impl LoopStep<'static> {
 impl TappedStep for LoopStep<'static> {
     const OPERATION: &'static str = "lineage_spec_logits";
 
+    fn target_embed_norm_eps(&self) -> Option<f32> {
+        LoopStep::embed_norm_eps(self)
+    }
+
     fn feed_tapped(
         &mut self,
         embed_rows: &[f32],

@@ -1159,6 +1159,8 @@ impl<'a> LoopStep<'a> {
         trained: usize,
         requested: Option<usize>,
         keep_free: u64,
+        sessions: usize,
+        exact_sessions: bool,
         prefill_rows: usize,
     ) -> Result<Self, EngError> {
         let slack = prefill_rows.max(16);
@@ -1171,8 +1173,8 @@ impl<'a> LoopStep<'a> {
             trained,
             requested,
             keep_free,
-            1,
-            true,
+            sessions,
+            exact_sessions,
             &mut no_experts,
             prefill_rows,
             |q8| StepSpec::from_muse_glimmer(spec, slack, q8),
