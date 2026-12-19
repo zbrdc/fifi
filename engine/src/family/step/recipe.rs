@@ -68,11 +68,17 @@ pub(crate) enum Site {
     )]
     Gated { halves: [[String; 4]; 2] },
     /// One stream whose branch rows are RMS-normed before they join it. `post` names the norm
-    /// weight of each half's branch rows and `scale` the layer's output scale, a raw tensor of
-    /// one value the model reads by name ([`Model::scalar`]). The feed-forward half scales its
-    /// rows and writes the other plane.
+    /// weight of each half's branch rows, `scale` an optional layer output scale (a raw tensor of
+    /// one value read by [`Model::scalar`]), and `eps` an optional RMSNorm epsilon overriding
+    /// [`Model::eps`] (e.g. sandwich post-norm checkpoints with distinct pre/post epsilons).
+    /// When `scale` is `Some`, the feed-forward half scales its summed rows and writes the other
+    /// plane; when `None`, it adds the normed branch rows directly.
     #[cfg(feature = "native-cuda")]
-    PostNorm { post: [String; 2], scale: String },
+    PostNorm {
+        post: [String; 2],
+        scale: Option<String>,
+        eps: Option<f32>,
+    },
     /// Attention residuals over depth: one current row and an append-only list of sealed,
     /// RMS-normed block rows. Each half reads a softmax mix of the sealed rows and the normed
     /// current row under its learned query; a `None` query means that half reads the current
@@ -406,9 +412,9 @@ impl Layer {
             Site::Mixed { halves } => names.extend(halves.iter().flatten().cloned()),
             Site::Gated { halves } => names.extend(halves.iter().flatten().cloned()),
             #[cfg(feature = "native-cuda")]
-            Site::PostNorm { post, scale } => {
+            Site::PostNorm { post, scale, .. } => {
                 names.extend(post.iter().cloned());
-                names.push(scale.clone());
+                names.extend(scale.iter().cloned());
             }
             Site::DepthAttention { queries, .. } => {
                 names.extend(queries.iter().flatten().cloned());
@@ -503,7 +509,7 @@ impl Layer {
                     .try_for_each(|matrix| map.native(matrix).map(drop))?;
                 halves.iter().map(|half| &half[0]).collect()
             }
-            Site::PostNorm { post, scale } => post.iter().chain(std::iter::once(scale)).collect(),
+            Site::PostNorm { post, scale, .. } => post.iter().chain(scale.iter()).collect(),
             Site::DepthAttention {
                 queries: [None, None],
                 seal: false,
@@ -1264,12 +1270,12 @@ impl<M: Model> Visits for Walk<'_, M> {
                 // The apply adds under the gate in place, so the residual stays in `cur`.
                 gated.apply(&io, &core.resid[cur], branch, n)?;
             }
-            Site::PostNorm { post, scale } => {
+            Site::PostNorm { post, scale, eps } => {
                 let len = n * h;
                 let normed = core.normed.range(0, len * 4)?;
                 let norm = Norm {
                     d: h,
-                    eps: m.eps(),
+                    eps: eps.unwrap_or_else(|| m.eps()),
                     x: branch.range(0, len * 4)?,
                     delta: None,
                     weight: io.raw(&post[half as usize])?.slice(0, h * 4)?,
@@ -1277,9 +1283,9 @@ impl<M: Model> Visits for Walk<'_, M> {
                 io.norm_f32(n, norm, normed, core.normed_q8.range(0, q8(h, n))?)?;
                 let x = core.resid[cur].range(0, len * 4)?;
                 let out = core.resid[next].range(0, len * 4)?;
-                if half == Half::Mixer {
-                    site::add(&io, out, x, normed, len)?;
-                } else {
+                if half == Half::Forward
+                    && let Some(scale) = scale
+                {
                     // The branch rows are spent: they take the sum the scale reads.
                     let sum = branch.range(0, len * 4)?;
                     site::add(&io, sum, x, normed, len)?;
@@ -1293,6 +1299,8 @@ impl<M: Model> Visits for Walk<'_, M> {
                             n: h,
                         },
                     )?;
+                } else {
+                    site::add(&io, out, x, normed, len)?;
                 }
                 core.cur.set(next);
             }

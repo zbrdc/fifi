@@ -285,7 +285,7 @@ impl LoopStep<'_> {
                             .fixup
                             .range(0, self.rows.core.fixup.bytes())?,
                     ),
-                    softcap: None,
+                    softcap: self.softcap,
                     selected,
                     sampler_vocab,
                 },
@@ -314,6 +314,7 @@ impl LoopStep<'_> {
             self.output_norm,
             self.shape.eps,
             self.head,
+            self.softcap,
             &self.rows.core,
             row,
             self.shape.hidden,

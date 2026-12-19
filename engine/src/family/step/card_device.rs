@@ -923,6 +923,7 @@ fn minicpm5_step_spec(
         attn_slot_dims: Vec::new(),
         attn_slot_window: Vec::new(),
         inv_freq: rope_policy.inv_freqs_f32(),
+        softcap: None,
         plan_spec,
     })
 }

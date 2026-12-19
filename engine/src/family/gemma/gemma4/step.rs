@@ -102,7 +102,8 @@ impl Geometry {
                     norms: [Some(blk("attn_norm")), Some(blk("ffn_norm"))],
                     site: Site::PostNorm {
                         post: [blk("post_attention_norm"), blk("post_ffw_norm")],
-                        scale: blk("layer_output_scale"),
+                        scale: Some(blk("layer_output_scale")),
+                        eps: None,
                     },
                     mixer: Mixer::Attend {
                         scoring: Scoring::QkNorm {

@@ -885,9 +885,9 @@ fn partition_layer_tensors(layer: &Layer) -> (Vec<String>, Vec<String>) {
         Site::Routed { routers, .. } => dense.extend(routers.iter().flatten().cloned()),
         Site::Mixed { halves } => dense.extend(halves.iter().flatten().cloned()),
         Site::Gated { halves } => dense.extend(halves.iter().flatten().cloned()),
-        Site::PostNorm { post, scale } => {
+        Site::PostNorm { post, scale, .. } => {
             dense.extend(post.iter().cloned());
-            dense.push(scale.clone());
+            dense.extend(scale.iter().cloned());
         }
         Site::DepthAttention { queries, .. } => {
             dense.extend(queries.iter().flatten().cloned());

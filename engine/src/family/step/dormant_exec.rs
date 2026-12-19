@@ -8393,6 +8393,7 @@ pub(crate) fn step_native_head_row(
     output_norm: &DeviceBuffer,
     eps: f32,
     head_weight: &crate::kernels::cuda::NativeWeight,
+    softcap: Option<f32>,
     core: &Core,
     row: usize,
     hidden: usize,
@@ -8401,7 +8402,7 @@ pub(crate) fn step_native_head_row(
         norm: Some(StepIo::whole(output_norm)?),
         eps,
         weight: super::head::HeadWeight::Native(head_weight),
-        softcap: None,
+        softcap,
         normed: core.normed_rows(),
         logits: &core.logits,
     };

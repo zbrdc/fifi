@@ -153,6 +153,7 @@ pub(crate) struct LoopStep<'a> {
     has_gate: bool,
     head: &'a NativeWeight,
     output_norm: &'a DeviceBuffer,
+    softcap: Option<f32>,
     shape: LoopShape,
     family: &'static str,
     routing: Routing,
@@ -343,6 +344,7 @@ pub(crate) struct StepSpec {
     pub(crate) attn_slot_dims: Vec<attend::Dims>,
     pub(crate) attn_slot_window: Vec<Option<usize>>,
     pub(crate) inv_freq: Vec<f32>,
+    pub(crate) softcap: Option<f32>,
     pub(crate) plan_spec: StepPlanSpec,
 }
 
@@ -389,6 +391,7 @@ impl StepSpec {
             attn_slot_dims: Vec::new(),
             attn_slot_window: Vec::new(),
             inv_freq: yarn_inv_freq(rope),
+            softcap: None,
             plan_spec,
         })
     }
@@ -459,6 +462,7 @@ impl StepSpec {
             attn_slot_dims,
             attn_slot_window,
             inv_freq: rope_policy.inv_freqs_f32(),
+            softcap: None,
             plan_spec,
         })
     }
@@ -1487,6 +1491,7 @@ impl<'a> LoopStep<'a> {
             attn_slot_dims,
             attn_slot_window,
             inv_freq: inv_freq_host,
+            softcap,
             plan_spec: mut spec,
         } = desc;
         let h = shape.hidden;
@@ -1658,6 +1663,7 @@ impl<'a> LoopStep<'a> {
             has_gate,
             head,
             output_norm,
+            softcap,
             state,
             params,
             ones_router,
