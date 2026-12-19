@@ -8706,6 +8706,9 @@ mod tests {
             fixup: &fixup,
             exact: false,
         };
+        // f32-dequant accuracy reference (no q8_1 step); forces the GPU f32 path and
+        // bypasses the mailbox CPU-cold routing (`!io.exact` gate in forward_routed).
+        let io_exact = StepIo { exact: true, ..io };
 
         let make_x_host = |row_cols: &[usize]| -> Vec<f32> {
             let n = row_cols.len();
@@ -8732,59 +8735,62 @@ mod tests {
                 .collect()
         };
 
-        let run_case =
-            |store: &CompactedExpertStore, row_cols: &[usize], use_mailbox: bool| -> Vec<f32> {
-                let n = row_cols.len();
-                let x_host = make_x_host(row_cols);
-                let x_f32 = ctx.upload(&encode_f32s(&x_host)).expect("x_f32");
-                let x_q8 = alloc.zeroed(q8(hidden, n)).expect("x_q8");
-                CudaDev::quantize_q8_1_rows(
-                    &io,
-                    x_f32.range(0, n * hidden * 4).unwrap(),
-                    &x_q8,
-                    hidden,
-                    n,
-                )
-                .expect("quantize x");
-                let out_buf = alloc.floats(n * hidden).expect("out");
-                let shared_sc = ffn::Scratch {
-                    gate: Out {
-                        dst: shared_gu.range(0, n * 2 * inter * 4).unwrap(),
-                        ld: 2 * inter,
-                        col_off: 0,
-                    },
-                    up: Out {
-                        dst: shared_gu.range(0, n * 2 * inter * 4).unwrap(),
-                        ld: 2 * inter,
-                        col_off: inter,
-                    },
-                    act: Rows::both(&shared_act_q8, &shared_act),
-                };
-                if use_mailbox {
-                    store.prepare_decode_step();
-                }
-                store
-                    .forward_routed(
-                        &io,
-                        0,
-                        &moe_names,
-                        (dims, ffn::Join::Swiglu),
-                        &sc,
-                        Some(shared_sc),
-                        Rows::both(&x_q8, &x_f32),
-                        n,
-                        &out_buf,
-                        use_mailbox,
-                    )
-                    .expect("forward_routed");
-                stream.synchronize().expect("sync");
-                if use_mailbox {
-                    store
-                        .finish_decode_after_sync(&stream)
-                        .expect("finish mailbox");
-                }
-                read_f32s(&out_buf, n * hidden)
+        let run_case_io = |store: &CompactedExpertStore,
+                           row_cols: &[usize],
+                           use_mailbox: bool,
+                           io: &StepIo|
+         -> Vec<f32> {
+            let n = row_cols.len();
+            let x_host = make_x_host(row_cols);
+            let x_f32 = ctx.upload(&encode_f32s(&x_host)).expect("x_f32");
+            let x_q8 = alloc.zeroed(q8(hidden, n)).expect("x_q8");
+            CudaDev::quantize_q8_1_rows(
+                io,
+                x_f32.range(0, n * hidden * 4).unwrap(),
+                &x_q8,
+                hidden,
+                n,
+            )
+            .expect("quantize x");
+            let out_buf = alloc.floats(n * hidden).expect("out");
+            let shared_sc = ffn::Scratch {
+                gate: Out {
+                    dst: shared_gu.range(0, n * 2 * inter * 4).unwrap(),
+                    ld: 2 * inter,
+                    col_off: 0,
+                },
+                up: Out {
+                    dst: shared_gu.range(0, n * 2 * inter * 4).unwrap(),
+                    ld: 2 * inter,
+                    col_off: inter,
+                },
+                act: Rows::both(&shared_act_q8, &shared_act),
             };
+            if use_mailbox {
+                store.prepare_decode_step();
+            }
+            store
+                .forward_routed(
+                    io,
+                    0,
+                    &moe_names,
+                    (dims, ffn::Join::Swiglu),
+                    &sc,
+                    Some(shared_sc),
+                    Rows::both(&x_q8, &x_f32),
+                    n,
+                    &out_buf,
+                    use_mailbox,
+                )
+                .expect("forward_routed");
+            stream.synchronize().expect("sync");
+            if use_mailbox {
+                store
+                    .finish_decode_after_sync(&stream)
+                    .expect("finish mailbox");
+            }
+            read_f32s(&out_buf, n * hidden)
+        };
 
         let assert_bit_exact = |label: &str, expected: &[f32], actual: &[f32]| {
             crate::test_parity::assert_bits_eq_finite(
@@ -8792,6 +8798,9 @@ mod tests {
                 actual,
                 expected,
             );
+        };
+        let run_case = |store: &CompactedExpertStore, row_cols: &[usize], use_mailbox: bool| {
+            run_case_io(store, row_cols, use_mailbox, &io)
         };
 
         // Row routing schedules covering every compacted edge case:
@@ -9122,6 +9131,30 @@ mod tests {
             "4_DEFAULT_n1_allow_mailbox_flag_true",
             &ref_n1,
             &cmp_n1_mailbox,
+        );
+
+        // io.exact = f32-dequant accuracy reference (no q8_1 step). It forces the GPU
+        // f32 path and bypasses the mailbox CPU-cold routing (`!io.exact` gate), so the
+        // compacted-exact path is compared against Full-exact; q8-vs-f32 records the
+        // quantization error of the route. Characterization only (stats, no hard gate).
+        let ref_n1_exact = run_case_io(&store, &mixed_1, false, &io_exact);
+        let cmp_n1_mailbox_exact = run_case_io(&store, &mixed_1, true, &io_exact);
+        let cmp_n1_staged_exact = run_case_io(&store, &mixed_1, false, &io_exact);
+        stats("9a_EXACT_f32_Full_n1_vs_q8_Full", &ref_n1, &ref_n1_exact);
+        stats(
+            "9b_EXACT_n1_mailbox_vs_Full_exact",
+            &ref_n1_exact,
+            &cmp_n1_mailbox_exact,
+        );
+        stats(
+            "9c_EXACT_n1_staged_vs_Full_exact",
+            &ref_n1_exact,
+            &cmp_n1_staged_exact,
+        );
+        stats(
+            "9d_EXACT_n1_mailbox_vs_q8_mailbox",
+            &cmp_n1_mailbox,
+            &cmp_n1_mailbox_exact,
         );
 
         // Scenario A: mixed interleaved hot/cold -> 0-ULP bit-exact across n=1, n=4, n=12.
