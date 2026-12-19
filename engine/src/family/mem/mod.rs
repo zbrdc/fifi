@@ -202,15 +202,15 @@ const MAX_OS_FLOOR_SHARE: u64 = 4;
 ///
 /// `floor` is what a plan that carries its own process terms (heap, margin, staging) keeps back:
 /// the OS floor while the host is the binding limit, nothing while a cgroup is (the cgroup
-/// already fences the process off from the host). `payload_floor` is what a plan that charges only
-/// a payload keeps back: the same, plus the host margin when a cgroup binds. Both are
-/// read from one [`HostFacts`], so a plan and the guard that checks it agree.
+/// already fences the process off from the host). `payload_spare` is what a plan that charges only
+/// a payload may spend: the same budget less its floor, plus the host margin when a cgroup binds.
+/// Both are read from one [`HostFacts`], so a plan and the guard that checks it agree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HostMemory {
     pub(crate) total: u64,
     pub(crate) available: u64,
     floor: u64,
-    payload_floor: u64,
+    payload_spare: u64,
 }
 
 impl HostMemory {
@@ -220,17 +220,18 @@ impl HostMemory {
             total: host.total(),
             available: host.budget(),
             floor: host.kept_back(),
-            payload_floor: host.payload_kept_back(),
+            payload_spare: host.payload_spare_unreserved(),
         }
     }
 
     /// A memory with a floor read elsewhere (the report path carries it from the host facts).
     pub(crate) fn with_floor(total: u64, available: u64, floor: u64) -> Self {
+        let payload_spare = available.saturating_sub(floor);
         Self {
             total,
             available,
             floor,
-            payload_floor: floor,
+            payload_spare,
         }
     }
 
@@ -245,9 +246,9 @@ impl HostMemory {
         self.floor
     }
 
-    /// The bytes a payload-only admission may spend: the budget less what it keeps back.
+    /// The bytes a payload-only admission may spend.
     pub(crate) fn payload_spare(&self) -> u64 {
-        self.available.saturating_sub(self.payload_floor)
+        self.payload_spare
     }
 }
 

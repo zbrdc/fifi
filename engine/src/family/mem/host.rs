@@ -340,7 +340,7 @@ impl HostFacts {
     }
 
     /// [`HostFacts::payload_spare`] before the other processes' promises are subtracted.
-    fn payload_spare_unreserved(&self) -> u64 {
+    pub(super) fn payload_spare_unreserved(&self) -> u64 {
         let above_floor = self.mem_available.saturating_sub(self.os_floor());
         self.cgroup_payload_room()
             .map_or(above_floor, |room| above_floor.min(room))
@@ -352,11 +352,6 @@ impl HostFacts {
     pub(crate) fn cgroup_payload_room(&self) -> Option<u64> {
         self.cgroup_room
             .map(|room| room.saturating_sub(super::HOST_MARGIN_BYTES))
-    }
-
-    /// The bytes of the budget a payload-only admission keeps back.
-    pub(crate) fn payload_kept_back(&self) -> u64 {
-        self.budget() - self.payload_spare_unreserved()
     }
 
     /// `MemTotal` paired with [`HostFacts::budget`], for host plans that carry
@@ -2086,6 +2081,10 @@ mod tests {
         // 8 GiB of that current is reclaimable cache: 10 GiB of room less the 2 GiB margin.
         let cached = room_with(Some(8 * GIB));
         assert_eq!(cached.cgroup_payload_room(), Some(8 * GIB));
+        // The planner carries the payload headroom whole even when it exceeds the budget.
+        let memory = crate::family::mem::HostMemory::of(&cached);
+        assert_eq!(memory.available, 2 * GIB);
+        assert_eq!(memory.payload_spare(), 8 * GIB);
         // More cache never shrinks the budget.
         let more = room_with(Some(9 * GIB));
         assert!(more.cgroup_payload_room() >= cached.cgroup_payload_room());
