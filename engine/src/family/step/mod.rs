@@ -137,6 +137,10 @@ pub(crate) mod dormant_exec;
     reason = "host builds compile and test dormant recall layout and adaptive top-k policy; CUDA families adopt DormantRecallStage incrementally"
 )]
 pub(crate) mod dormant_stage;
+#[allow(
+    dead_code,
+    reason = "host builds compile and test the normed-embedding RMSNorm; CUDA card_device adopts it as the only production caller"
+)]
 pub(crate) mod embed_norm;
 #[allow(
     dead_code,
