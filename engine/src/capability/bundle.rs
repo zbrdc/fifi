@@ -774,8 +774,16 @@ mod tests {
         assert!(!text.contains("canary_user"), "the username leaked: {text}");
         assert!(!text.contains(HOME), "the home path leaked: {text}");
         assert_eq!(bundle["engines"][0]["model_dir"], "~/models/qwen");
+        // Locate the hostile check by name: the shared report also carries the verdict-neutral
+        // "window conformance" Info check, so its position is not fixed.
+        let hostile = bundle["engines"][0]["preflight"]["checks"]
+            .as_array()
+            .expect("checks")
+            .iter()
+            .find(|check| check["name"] == "hostile")
+            .expect("the hostile check survives sanitization");
         assert!(
-            bundle["engines"][0]["preflight"]["checks"][4]["detail"]
+            hostile["detail"]
                 .as_str()
                 .expect("detail")
                 .starts_with("refused under ~/models/qwen at the file ~/x.gguf")

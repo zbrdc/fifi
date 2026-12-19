@@ -478,13 +478,20 @@ fn finish_report(
     model_dir: &Path,
     tokenizer_dir: &Path,
     family: Option<String>,
-    checks: Vec<Check>,
+    mut checks: Vec<Check>,
     estimate: Option<&Estimate>,
     fit_estimate: Option<&Estimate>,
     decisions: Vec<PlanDecision>,
     qualification: Qualification,
 ) -> PreflightReport {
     let fit = fit_estimate.or(estimate);
+    // The window conformance record is informational: the verdict and dimensions read only
+    // Fail/Warn, so appending it here changes no decision on any family arm.
+    checks.push(Check::new(
+        "window conformance",
+        CheckStatus::Info,
+        crate::family::step::window_conformance::window_conformance_summary(),
+    ));
     let dimensions = q36_dimensions(&checks, fit, qualification);
     let (verdict, next_step) = q36_verdict(&checks, fit, qualification);
     PreflightReport {
@@ -2120,6 +2127,43 @@ mod tests {
             .0,
             Verdict::Unsupported
         );
+    }
+
+    #[test]
+    fn the_window_conformance_record_is_info_and_verdict_neutral() {
+        let report = super::finish_report(
+            Path::new("model"),
+            Path::new("tokenizer"),
+            None,
+            vec![Check::new("x", CheckStatus::Pass, String::new())],
+            None,
+            None,
+            Vec::new(),
+            Qualification::Qualified,
+        );
+        let record = report
+            .checks
+            .iter()
+            .find(|c| c.name == "window conformance")
+            .expect("the shared report carries the window conformance record");
+        assert_eq!(record.status, CheckStatus::Info);
+        assert_eq!(
+            record.detail,
+            crate::family::step::window_conformance::window_conformance_summary()
+        );
+        // The verdict and dimensions the same checks reach without the Info record.
+        let without: Vec<Check> = report
+            .checks
+            .iter()
+            .filter(|c| c.name != "window conformance")
+            .cloned()
+            .collect();
+        assert_eq!(report.verdict, Verdict::Ready);
+        assert_eq!(
+            q36_verdict(&without, None, Qualification::Qualified).0,
+            report.verdict
+        );
+        assert_eq!(report.dimensions.compatibility, Compatibility::Supported);
     }
 
     // ----- the rows arm -----

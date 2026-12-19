@@ -410,6 +410,9 @@ pub(crate) mod verify;
     )
 )]
 pub(crate) mod walk;
+/// Window-level decode conformance record per executor path; static host data the preflight
+/// surfaces as an Info check, with the evidence pointers in its module doc.
+pub(crate) mod window_conformance;
 /// Serial-versus-window parity sweep over any [`DeviceStep`]; the families' device tests
 /// call it with their steps.
 #[cfg(all(test, feature = "native-cuda"))]
