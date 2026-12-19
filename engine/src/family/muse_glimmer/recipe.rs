@@ -770,6 +770,18 @@ mod tests {
             "Muse Glimmer always reasons and rejects thinking off"
         );
     }
+
+    #[test]
+    fn serve_prefill_piece_fits_muse_hidden() {
+        use crate::family::step::prefill_geometry::PrefillGeometry;
+        let geometry = PrefillGeometry {
+            piece_rows: 512,
+            flag: "",
+        };
+        geometry
+            .check_capacity(6656)
+            .expect("Muse Glimmer prefill piece must fit hidden 6656");
+    }
 }
 
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]

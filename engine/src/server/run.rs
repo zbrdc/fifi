@@ -1111,7 +1111,11 @@ fn start_muse_glimmer(
             sampler_vocab,
             text_identity,
             config.context_limit,
-            crate::family::step::prefill_geometry::PrefillGeometry::default(),
+            // 512 rows * hidden 6656 = 3,407,872 values, within row_add's 4,194,304-value launch.
+            crate::family::step::prefill_geometry::PrefillGeometry {
+                piece_rows: 512,
+                flag: "",
+            },
         )?;
         let effective = shared_served_effective(
             "cuda",
