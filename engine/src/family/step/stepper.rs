@@ -2250,9 +2250,10 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     use super::*;
+    use crate::family::mem::resource_ledger::ResourceCategory;
     use crate::family::sampler::{Sampler, SamplingParams};
 
     #[derive(Default)]
@@ -2273,6 +2274,10 @@ mod tests {
         shortlist_decodes: usize,
         whole_stack_host_mapped_experts: Option<WholeStackExpertResidency>,
         accounting: crate::family::mem::accounting_report::AccountingSlot,
+        /// The ledger the stepper bound, and the rows this owner states for its device.
+        bound_ledger: RefCell<Option<Arc<ResourceLedger>>>,
+        device_rows: Vec<(ResourceCategory, u64)>,
+        owner_generation: u64,
     }
 
     impl DeviceStep for FakeDevice {
@@ -2318,6 +2323,23 @@ mod tests {
 
         fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
             Some(self.accounting.clone())
+        }
+
+        fn bind_accounting_ledger(&self, ledger: &Arc<ResourceLedger>) {
+            *self.bound_ledger.borrow_mut() = Some(Arc::clone(ledger));
+        }
+
+        /// Publishes the way a production owner does: this device's rows plus the owner-stated
+        /// non-device rows of the ledger the stepper bound.
+        fn publish_accounting(&self) -> bool {
+            let Some(ledger) = self.bound_ledger.borrow().clone() else {
+                return false;
+            };
+            self.accounting.publish_backing_rows_with_ledger(
+                self.owner_generation,
+                &self.device_rows,
+                Some(&ledger),
+            )
         }
 
         fn decode_token(
@@ -3184,6 +3206,118 @@ mod tests {
                 )
                 .backed_bytes,
             0
+        );
+    }
+
+    #[test]
+    fn on_turn_end_publishes_the_host_ram_expert_row_across_rebind_and_drop() {
+        use crate::family::mem::resource_ledger::PhysicalMemoryDomain;
+        const GIB: u64 = 1 << 30;
+        let experts = ResourceCategory::ExpertWeights;
+        let (device_domain, host_domain) = (
+            PhysicalMemoryDomain::DiscreteDevice,
+            PhysicalMemoryDomain::HostRam,
+        );
+        let ledger = Arc::new(ResourceLedger::discrete(10 * GIB, 16 * GIB));
+        let device = FakeDevice {
+            whole_stack_host_mapped_experts: Some(WholeStackExpertResidency {
+                logical_bytes: 3 * GIB,
+                resident_device_bytes: GIB,
+                host_mapped_bytes: 2 * GIB,
+            }),
+            device_rows: vec![(ResourceCategory::ExpertWeights, GIB)],
+            owner_generation: 7,
+            ..Default::default()
+        };
+        let slot = device.accounting.clone();
+        let mut step =
+            DeviceStepper::over_with_ledger_opt(device, Some(Arc::clone(&ledger))).unwrap();
+        TokenStepper::on_turn_end(&mut step, false);
+        assert!(
+            slot.latest().is_none(),
+            "an unnamed worker publishes nothing"
+        );
+        slot.set_worker_instance("whole-stack-test");
+        TokenStepper::on_turn_end(&mut step, false);
+        let first = slot
+            .latest()
+            .expect("the turn boundary publishes the owner path");
+        let device_row = first
+            .row(device_domain, experts)
+            .expect("the device occupancy row");
+        let host_row = first
+            .row(host_domain, experts)
+            .expect("the same-generation HostRam row");
+        assert_eq!(
+            device_row.backed_bytes,
+            ledger
+                .snapshot()
+                .category(device_domain, experts)
+                .occupied_bytes,
+            "the published device row matches the ledger's device occupancy"
+        );
+        assert_eq!(
+            (
+                host_row.backed_bytes,
+                host_row.occupied_bytes,
+                host_row.live_bytes
+            ),
+            (2 * GIB, Some(2 * GIB), Some(2 * GIB))
+        );
+        assert_eq!(
+            first
+                .categories
+                .iter()
+                .filter(|row| row.category == experts)
+                .count(),
+            2,
+            "one device row and one host row"
+        );
+        assert_eq!(slot.published_generation(), Some(7));
+        TokenStepper::on_turn_end(&mut step, false);
+        assert_eq!(
+            slot.latest().expect("published").snapshot_sequence,
+            first.snapshot_sequence,
+            "an unchanged owner does not republish"
+        );
+        let rebound = Arc::new(ResourceLedger::discrete(10 * GIB, 16 * GIB));
+        TokenStepper::bind_resource_ledger(&mut step, &rebound);
+        TokenStepper::on_turn_end(&mut step, false);
+        let republished = slot.latest().expect("a rebind republishes");
+        assert_eq!(
+            republished.snapshot_sequence,
+            first.snapshot_sequence + 1,
+            "at the same device generation"
+        );
+        assert_eq!(
+            republished
+                .row(host_domain, experts)
+                .expect("the host row follows the ledger now bound")
+                .backed_bytes,
+            2 * GIB
+        );
+        assert_eq!(
+            republished
+                .row(device_domain, experts)
+                .expect("the device row")
+                .backed_bytes,
+            GIB
+        );
+        // The stepper owned the device, so the next boundary is stated the way its publisher
+        // would state it.
+        drop(step);
+        slot.mark_dirty();
+        assert!(slot.publish_backing_rows_with_ledger(
+            7,
+            &[(ResourceCategory::ExpertWeights, GIB)],
+            Some(&rebound)
+        ));
+        assert!(
+            slot.latest()
+                .expect("published")
+                .row(host_domain, experts)
+                .is_none(),
+            "a boundary after the owner drops does not restate the released overlay"
         );
     }
 
