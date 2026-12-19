@@ -729,14 +729,20 @@ fn gguf_metadata_against_the_official_tokenizer_assets() {
                 .tokenizer()
                 .decode(&official_ids)
                 .expect("the official assets decode");
-            encode_parity &= gguf_ids == official_ids && round_trip == *text;
-            serde_json::json!({
+            encode_parity &= gguf_ids == official_ids;
+            let mut row = serde_json::json!({
                 "text": text,
                 "gguf_ids": gguf_ids.len(),
                 "official_ids": official_ids.len(),
                 "same": gguf_ids == official_ids,
                 "official_round_trips": round_trip == *text,
-            })
+            });
+            if round_trip != *text {
+                // A property of the shared engine's decode, identical on both sources since the ids
+                // agree; recorded so the row explains itself.
+                row["official_decoded"] = serde_json::Value::String(round_trip);
+            }
+            row
         })
         .collect();
     let identity = official.identity();
@@ -748,6 +754,9 @@ fn gguf_metadata_against_the_official_tokenizer_assets() {
         "head_vocab": head_vocab,
         "official_vocab_size": official.vocab_size(),
         "gguf_vocab_size": gguf.vocab_size(),
+        // The reconstruction pads the vocabulary to the head width; the padding ids are not tokens
+        // of the official tokenizer, and a sampler given them may choose one.
+        "gguf_padding_ids": gguf.vocab_size().saturating_sub(official.vocab_size()),
         "vocab_equal": official.vocab_size() == gguf.vocab_size(),
         "official_eos_token_ids": official.eos_token_ids(),
         "gguf_eos_token_ids": gguf.eos_token_ids(),
@@ -765,6 +774,6 @@ fn gguf_metadata_against_the_official_tokenizer_assets() {
     );
     assert!(
         encode_parity,
-        "the GGUF reconstruction encodes or round-trips differently"
+        "the GGUF reconstruction encodes differently from the official assets"
     );
 }
