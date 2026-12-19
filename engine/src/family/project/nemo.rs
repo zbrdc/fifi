@@ -324,23 +324,44 @@ mod cuda_state {
             ExpertPayloadView, GpuExpertStore, GpuLayerPlan, Placement, Residency, StreamBankPlan,
             place_gpu_layers, vram_headroom_for_total,
         },
+        family::expert_bank::pinned_region::read_pinned_buf,
+        family::mem::{
+            HostFacts, HostMemory,
+            layer_rung::{
+                self, Home as RungHome, Placement as RungPlacement, RungBudget, RungModel,
+            },
+        },
         family::project::Projector,
         family::project::cuda::{CudaProjector, CudaWeight, CudaWeights, LoadOptions, Reserve},
         kernels::cuda::{
-            CudaContext, DeviceBuffer, DeviceStream,
+            CudaContext, DeviceBuffer, DeviceStream, PinnedBuf,
             resident::dense_gemv::{DenseDtype, DenseGemvCall, DenseGemvShape},
         },
         weights::{GgufType, page_cache},
     };
+
+    /// Bytes read per pinned-layer allocation step, matching the shared pinned readers.
+    const PINNED_FILL_CHUNK: usize = 64 << 20;
+    /// Host bytes kept free beside the pinned layers for the temporary prefetch buffer and
+    /// allocator overhead.
+    const HOST_STAGING_RESERVE: u64 = 256 << 20;
 
     struct PrefetchedPart {
         key: (ExpertId, usize),
         range: std::ops::Range<usize>,
     }
 
+    /// One non-resident MoE layer whose two expert stacks are page-locked in host RAM. A
+    /// staging refill copies the picked slices out of these buffers instead of reading the
+    /// model file.
+    struct PinnedLayer {
+        parts: [PinnedBuf; 2],
+    }
+
     /// The GGUF expert source of the shared CUDA stream transport. A staging refill asks for
-    /// all picked experts, which reads their slices in file order into one bounded host buffer
-    /// before the shared transport packs them into its pinned bank.
+    /// all picked experts, which copies them from the host-pinned layer when the host budget
+    /// holds it, or reads their slices in file order into one bounded host buffer before the
+    /// shared transport packs them into its pinned bank.
     struct GgufNemoSource {
         gguf: Arc<GgufWeights>,
         index: GgufExpertIndex,
@@ -348,6 +369,7 @@ mod cuda_state {
         part_bytes: [usize; 2],
         prefetched: Vec<PrefetchedPart>,
         prefetch_buf: Vec<u8>,
+        pinned_layers: BTreeMap<u32, PinnedLayer>,
     }
 
     impl GgufNemoSource {
@@ -377,7 +399,59 @@ mod cuda_state {
                 ],
                 prefetched: Vec::new(),
                 prefetch_buf: Vec::new(),
+                pinned_layers: BTreeMap::new(),
             })
+        }
+
+        /// Pins the two whole expert stacks of `layer` in host RAM through the shared pinned
+        /// reader, then drops the layer's page cache so it is resident only once.
+        fn pin_layer(&mut self, ctx: &CudaContext, layer: u32) -> Result<PinnedLayer, EngError> {
+            let first = ExpertId { layer, expert: 0 };
+            let (up_name, down_name) = {
+                let up = self.slice(first, 0)?;
+                let down = self.slice(first, 1)?;
+                (up.name.to_owned(), down.name.to_owned())
+            };
+            let experts = self.index.experts();
+            let stack_bytes = |part: usize| -> Result<usize, EngError> {
+                self.part_bytes[part].checked_mul(experts).ok_or_else(|| {
+                    EngError::MemoryPlan("nemochonk cuda: pinned layer size overflow".into())
+                })
+            };
+            let up_bytes = stack_bytes(0)?;
+            let down_bytes = stack_bytes(1)?;
+            let label = "NemoChonk CUDA pinned experts";
+            let up = read_pinned_buf(ctx, up_bytes, PINNED_FILL_CHUNK, label, |offset, data| {
+                self.gguf.read_range(&up_name, offset, data)
+            })?;
+            let down =
+                read_pinned_buf(ctx, down_bytes, PINNED_FILL_CHUNK, label, |offset, data| {
+                    self.gguf.read_range(&down_name, offset, data)
+                })?;
+            self.release_layer(layer)?;
+            Ok(PinnedLayer { parts: [up, down] })
+        }
+
+        /// Places the non-resident layers in host RAM or on disk through the shared layer
+        /// planner, largest layers first against the admitted host budget, and pins the
+        /// selected layers.
+        fn pin_layers(
+            &mut self,
+            ctx: &CudaContext,
+            cold_layers: &[u32],
+            layer_bytes: u64,
+            host_spare: u64,
+        ) -> Result<(usize, u64), EngError> {
+            let pinned = choose_host_pinned_layers(cold_layers, layer_bytes, host_spare)?;
+            let mut pinned_bytes = 0u64;
+            for &layer in &pinned {
+                let host = self.pin_layer(ctx, layer)?;
+                pinned_bytes = pinned_bytes.checked_add(layer_bytes).ok_or_else(|| {
+                    EngError::MemoryPlan("nemochonk cuda: pinned bytes overflow".into())
+                })?;
+                self.pinned_layers.insert(layer, host);
+            }
+            Ok((pinned.len(), pinned_bytes))
         }
 
         fn slice(&self, id: ExpertId, part: usize) -> Result<ExpertSlice<'_>, EngError> {
@@ -475,6 +549,7 @@ mod cuda_state {
             struct Entry {
                 shard: usize,
                 start: u64,
+                tensor_offset: u64,
                 id: ExpertId,
                 part: usize,
                 len: usize,
@@ -491,6 +566,7 @@ mod cuda_state {
                     entries.push(Entry {
                         shard: slice.shard,
                         start: slice.file_range.start,
+                        tensor_offset: slice.tensor_offset,
                         id,
                         part,
                         len,
@@ -508,13 +584,30 @@ mod cuda_state {
                 EngError::MemoryPlan(format!("nemochonk cuda: expert prefetch buffer: {error}"))
             })?;
             buffer.resize(total, 0);
-            let mut reads = Vec::with_capacity(entries.len());
+            let mut reads: Vec<(usize, u64, &mut [u8])> = Vec::with_capacity(entries.len());
             let mut ranges = Vec::with_capacity(entries.len());
             let mut rest = buffer.as_mut_slice();
             let mut offset = 0usize;
+            let mut pinned_error: Option<EngError> = None;
             for entry in &entries {
                 let (head, tail) = rest.split_at_mut(entry.len);
-                reads.push((entry.shard, entry.start, head));
+                if let Some(pinned) = self.pinned_layers.get(&entry.id.layer) {
+                    let at = match usize::try_from(entry.tensor_offset) {
+                        Ok(at) => at,
+                        Err(_) => {
+                            pinned_error = Some(EngError::MemoryPlan(
+                                "nemochonk cuda: pinned expert offset overflow".into(),
+                            ));
+                            break;
+                        }
+                    };
+                    if let Err(error) = pinned.parts[entry.part].read(at, head) {
+                        pinned_error = Some(error);
+                        break;
+                    }
+                } else {
+                    reads.push((entry.shard, entry.start, head));
+                }
                 let end = offset + entry.len;
                 ranges.push(PrefetchedPart {
                     key: (entry.id, entry.part),
@@ -523,13 +616,19 @@ mod cuda_state {
                 offset = end;
                 rest = tail;
             }
-            if let Err(error) = self.gguf.read_file_ranges(&mut reads) {
+            if let Some(error) = pinned_error {
                 drop(reads);
                 self.prefetch_buf = buffer;
                 return Err(error);
             }
+            let read_result = if reads.is_empty() {
+                Ok(())
+            } else {
+                self.gguf.read_file_ranges(&mut reads)
+            };
             drop(reads);
             self.prefetch_buf = buffer;
+            read_result?;
             self.prefetched = ranges;
             Ok(())
         }
@@ -570,8 +669,8 @@ mod cuda_state {
         }
 
         fn release_experts(&mut self, _ids: &[ExpertId]) -> Result<(), EngError> {
-            // The prefetched bytes were copied into the shared pinned bank; keep only the
-            // buffer's capacity, never a second copy of the experts.
+            // The prefetched bytes were copied into the shared pinned bank. Clear the
+            // temporary copy; host-pinned layer buffers remain in their own tier.
             self.prefetched.clear();
             self.prefetch_buf.clear();
             Ok(())
@@ -771,11 +870,33 @@ mod cuda_state {
                 &mut store,
                 &mut source,
             )?;
+            let cold_layers: Vec<u32> = moe_layers
+                .iter()
+                .copied()
+                .filter(|layer| !resident.contains_key(layer))
+                .collect();
+            let host_spare = match HostFacts::read("NemoChonk CUDA expert tier", "NemoChonk") {
+                Ok(facts) => HostMemory::of(&facts)
+                    .payload_spare()
+                    .saturating_sub(plan.host_bytes())
+                    .saturating_sub(HOST_STAGING_RESERVE),
+                Err(error) => {
+                    eprintln!(
+                        "nemochonk cuda: host memory is unreadable ({error:?}); non-resident layers are read from disk"
+                    );
+                    0
+                }
+            };
+            let (pinned, pinned_bytes) =
+                source.pin_layers(context, &cold_layers, layer_bytes, host_spare)?;
             eprintln!(
-                "nemochonk cuda: {} of {} MoE layers resident in VRAM; {} layers stream through shared banks",
+                "nemochonk cuda: {} of {} MoE layers resident in VRAM; {} non-resident layers stream through shared banks ({} pinned in host RAM, {} read from disk per token, {} MiB pinned)",
                 resident.len(),
                 moe_layers.len(),
-                moe_layers.len().saturating_sub(resident.len())
+                cold_layers.len(),
+                pinned,
+                cold_layers.len().saturating_sub(pinned),
+                pinned_bytes >> 20
             );
             Ok(Self {
                 dense,
@@ -1012,6 +1133,54 @@ mod cuda_state {
         }
     }
 
+    /// Chooses which non-resident MoE layers fit the admitted host budget as pinned layers.
+    ///
+    /// Resident MoE layers were already placed by `place_gpu_layers`. A virtual one-layer card
+    /// room leaves every remaining layer to the shared layer rung: its `Streamed` answer assigns
+    /// the largest layers that fit `host_spare` to pinned host RAM and the rest to disk.
+    pub(super) fn choose_host_pinned_layers(
+        cold_layers: &[u32],
+        layer_bytes: u64,
+        host_spare: u64,
+    ) -> Result<Vec<u32>, EngError> {
+        if cold_layers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let model = RungModel {
+            layers: vec![layer_bytes; cold_layers.len()],
+            card_fixed_bytes: 0,
+            host_table_bytes: 0,
+        };
+        let budget = RungBudget {
+            card_free: layer_bytes,
+            state_bytes: 0,
+            reserve_bytes: 0,
+            host_spare,
+        };
+        let placement = layer_rung::place(&model, &budget).map_err(|refusal| {
+            EngError::MemoryPlan(format!(
+                "nemochonk cuda: host layer rung refused {}: needs {} bytes, has {}",
+                refusal.what, refusal.needed, refusal.have
+            ))
+        })?;
+        Ok(match placement {
+            RungPlacement::Resident => {
+                let room = host_spare.saturating_sub(layer_rung::STAGE_CHUNK_RING_BYTES);
+                if layer_bytes <= room {
+                    cold_layers.to_vec()
+                } else {
+                    Vec::new()
+                }
+            }
+            RungPlacement::Streamed(rung) => cold_layers
+                .iter()
+                .copied()
+                .zip(rung.homes)
+                .filter_map(|(layer, home)| (home == RungHome::Pinned).then_some(layer))
+                .collect(),
+        })
+    }
+
     /// Bytes of one MXFP4 expert slice in the GGUF block layout: 32 values pack into 16
     /// bytes plus one UE8M0 scale byte (17 bytes per 32-value block).
     pub(super) fn mxfp4_slice_bytes(
@@ -1044,7 +1213,45 @@ fn backend_missing(name: &str) -> EngError {
 
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod tests {
-    use super::cuda_state::mxfp4_slice_bytes;
+    use super::cuda_state::{choose_host_pinned_layers, mxfp4_slice_bytes};
+
+    #[test]
+    fn host_pinned_layers_follow_the_shared_rung_and_host_budget() {
+        let ring = 64 << 20;
+        let layer = 1000u64;
+        let cold: Vec<u32> = (0..19).collect();
+        let pinned = choose_host_pinned_layers(&cold, layer, ring + 3 * layer).unwrap();
+        assert_eq!(pinned, vec![0, 1, 2]);
+        assert!(
+            choose_host_pinned_layers(&cold, layer, ring)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            choose_host_pinned_layers(&cold, layer, ring + 19 * layer).unwrap(),
+            cold
+        );
+        // Two cold layers with room for one: only one is pinned, never both.
+        assert_eq!(
+            choose_host_pinned_layers(&[4, 7], layer, ring + layer).unwrap(),
+            vec![4]
+        );
+        // One cold layer and one host with room.
+        assert_eq!(
+            choose_host_pinned_layers(&[9], layer, ring + layer).unwrap(),
+            vec![9]
+        );
+        assert!(
+            choose_host_pinned_layers(&[9], layer, ring + layer - 1)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            choose_host_pinned_layers(&[], layer, u64::MAX)
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     fn error<T>(result: Result<T, crate::EngError>) -> String {
         format!("{:?}", result.err().expect("expected an error"))
