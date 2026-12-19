@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
@@ -496,7 +497,16 @@ fn real_gguf_composed_serial_pooled_complete_state_parity() {
         .expect("real GGUF tokenizer metadata");
     let bundle = crate::tokenizer::gguf::bundle_from_gguf_for(&tokenizer_path, protocol)
         .expect("real model tokenizer bundle");
-    let rules = cuda_rules(&bundle, head_vocab).expect("real sampler rules");
+    // Every row must step through all four windows. Synthetic prompts can make the real model emit
+    // EOS on the first greedy step, which finishes that row and refuses it to later windows
+    // (`decode after finish`). Serial and pooled share these rules, so the comparison stays exact;
+    // early-finish handling is covered by the host window tests.
+    let rules = CudaRules {
+        eos: Arc::from(&[][..]),
+        sampler_vocab: cuda_rules(&bundle, head_vocab)
+            .expect("real sampler rules")
+            .sampler_vocab,
+    };
     let tokenizer = bundle.tokenizer();
 
     // PooledSessions clamps max_seqs to `ceiling / INITIAL_CELLS` (CELL_GRANULE = 1024), so size
@@ -632,6 +642,7 @@ fn real_gguf_composed_serial_pooled_complete_state_parity() {
         "direct_rows": direct,
         "chunk_ranges": chunk_ranges.clone(),
         "sampler_vocab": rules.sampler_vocab,
+        "sampler_eos_count": rules.eos.len(),
         "head_vocab": head_vocab,
         "host_tail_bytes": serial.host_tail_bytes,
         "memory": {
