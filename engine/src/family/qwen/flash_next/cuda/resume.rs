@@ -31,18 +31,24 @@ use super::driver::chunk::prof;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+// The full-zero reset override exists only where its callers do: without the CUDA feature the
+// fresh-state parity tests are not compiled, and an override nothing calls fails the host lint.
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+use super::gguf_start::{GgufExecutor, GgufSession};
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+use crate::{EngError, family::executor::ExecutorOps};
+
 /// Forces the switch on for a test (the env value is read once and cannot be flipped in a
 /// process; only the save/restore overrides read this).
 #[cfg(test)]
 static TEST_ON: AtomicBool = AtomicBool::new(false);
 
-/// Forces the existing full-zero reset for an independent fresh-state parity reference.
-/// This test-only override takes precedence over `arm_for_tests` and must be cleared immediately
-/// after the reset; it does not change the environment-derived production default.
-#[cfg(test)]
+/// Forces the existing full-zero reset for one session reset of an independent fresh-state
+/// parity reference; `reset_full_zero` is its only entry point.
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 static TEST_OFF: AtomicBool = AtomicBool::new(false);
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 fn test_off() -> bool {
     TEST_OFF.load(Ordering::Relaxed)
 }
@@ -58,7 +64,7 @@ fn test_on() -> bool {
 }
 
 pub(in super::super) fn on() -> bool {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
     if test_off() {
         return false;
     }
@@ -105,10 +111,29 @@ pub(in super::super) fn arm_for_tests() {
     set_for_tests(true);
 }
 
-/// Selects the full-zero reset only while an independent parity reference is initialized.
-#[cfg(test)]
-pub(in super::super) fn set_off_for_tests(off: bool) {
-    TEST_OFF.store(off, Ordering::Relaxed);
+/// One session reset through the existing full-zero path, for an independent fresh-state
+/// parity reference. QSA writes pooled index keys only for completed ratio blocks while the
+/// canonical snapshot also includes the open block, and the default-on reset preserves position
+/// planes, so a reference reset on a reused arena can compare a previous row's bytes in that
+/// open block. The override covers this one reset and is cleared on every exit, a panic
+/// included; no production path reads it.
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+pub(in super::super) fn reset_full_zero(
+    exec: &mut GgufExecutor,
+    session: &mut GgufSession,
+) -> std::result::Result<(), EngError> {
+    struct ClearOnExit;
+    impl Drop for ClearOnExit {
+        fn drop(&mut self) {
+            TEST_OFF.store(false, Ordering::Relaxed);
+        }
+    }
+    TEST_OFF.store(true, Ordering::Relaxed);
+    let _clear = ClearOnExit;
+    let reset = exec.reset(session);
+    TEST_OFF.store(false, Ordering::Relaxed);
+    debug_assert!(on(), "the full-zero override ends with the reset");
+    reset
 }
 
 /// The host bytes the resume store may hold across its entries: the budget a save charges

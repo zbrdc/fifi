@@ -132,14 +132,6 @@ fn build_real(
     }
 }
 
-fn fresh_reset(exec: &mut GgufExecutor, session: &mut GgufSession) {
-    resume::set_off_for_tests(true);
-    let result = exec.reset(session);
-    resume::set_off_for_tests(false);
-    result.expect("full-zero fresh reset");
-    assert!(resume::on(), "default-on prefix resume must be restored");
-}
-
 fn generation(tokenizer: &crate::tokenizer::Tokenizer) -> GenerationState {
     GenerationState::with_sampler(IncrementalDecoder::new(tokenizer), Sampler::greedy())
         .with_max_tokens(64)
@@ -152,7 +144,7 @@ fn run_serial(
     prompt: &[u32],
     steps: usize,
 ) -> (Vec<u32>, StateSnapshot) {
-    fresh_reset(exec, session);
+    resume::reset_full_zero(exec, session).expect("full-zero fresh reset");
     exec.prefill(session, prompt).expect("serial real prefill");
     let mut generation_state = generation(tokenizer);
     let mut tokens = Vec::with_capacity(steps);
@@ -542,7 +534,7 @@ fn real_gguf_composed_serial_pooled_complete_state_parity() {
         .expect("card memory after build")
         .free;
     for (session, row) in sessions.iter_mut().zip(&workload.rows) {
-        fresh_reset(&mut pooled.exec, session);
+        resume::reset_full_zero(&mut pooled.exec, session).expect("full-zero fresh reset");
         pooled
             .exec
             .prefill(session, &row.prompt_ids)

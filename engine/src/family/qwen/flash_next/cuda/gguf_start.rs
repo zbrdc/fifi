@@ -871,20 +871,10 @@ mod feed_tests {
             GenerationState::with_sampler(IncrementalDecoder::new(&tok), Sampler::greedy())
                 .with_max_tokens(max_tokens)
         };
-        // QSA writes pooled index keys only for completed ratio blocks, while the canonical
-        // snapshot also includes the open block. Default-on reset preserves position planes, so
-        // reusing one serial arena can compare a previous row's bytes in that open block. Start
-        // both references with the existing full-zero reset, then restore default-on resume for
-        // all execution. This changes no production path and masks no snapshot bytes.
+        // Both references start from the full-zero reset; the reason is on
+        // `resume::reset_full_zero`, and default-on resume is restored before any execution.
         let reset_fresh = |exec: &mut GgufExecutor, st: &mut GgufSession| {
-            resume::set_off_for_tests(true);
-            let result = exec.reset(st);
-            resume::set_off_for_tests(false);
-            result.expect("full-zero fresh reset");
-            assert!(
-                resume::on(),
-                "default-on prefix resume must be restored after fresh reset"
-            );
+            resume::reset_full_zero(exec, st).expect("full-zero fresh reset");
         };
         let run_solo =
             |exec: &mut GgufExecutor, st: &mut GgufSession, prompt: &[u32]| -> Vec<u32> {
