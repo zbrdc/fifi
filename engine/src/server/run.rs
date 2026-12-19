@@ -757,6 +757,8 @@ pub(crate) fn start_one(
             bundle.protocol().name,
         )));
     }
+    // TODO(wfix-q2): resolve this above the weight load so a caller that skips the startup
+    // gate fails before any file is read.
     let slo = config.slo_config().map_err(|reason| {
         StartupError(format!("engine {} failed to start: {reason}", config.id))
     })?;

@@ -2606,6 +2606,8 @@ mod tests {
                 _ => {}
             }
         }
+        // TODO(wfix-q3): this scan and the refusal table are linked by hand; match over a
+        // whitespace-normalized body and assert the pinned list against the table.
         let mut names = Vec::new();
         for line in source[start..end].lines() {
             let Some(rest) = line.trim().strip_prefix("pub(crate) ") else {
