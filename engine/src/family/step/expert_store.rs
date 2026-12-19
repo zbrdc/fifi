@@ -8052,6 +8052,10 @@ mod tests {
             rep.physical_reload_bytes_total > 0,
             "n=4 and n=12 GPU staging must record real PCIe H2D reload bytes"
         );
+        // Device pass receipt: the cuda-device qualification surface reads it as GPU evidence.
+        crate::kernels::cuda::record_device_test_passed(
+            "compacted_forward_matches_full_resident_with_live_cold_misses",
+        );
 
         let _ = std::fs::remove_file(&tmp);
     }
@@ -9556,6 +9560,8 @@ mod tests {
         assert_bit_exact("post_restore n=1", &ref_n1, &post_n1);
         assert_bit_exact("post_restore n=4", &ref_n4, &post_n4);
         assert_bit_exact("post_restore n=12", &ref_n12, &post_n12);
+        // Device pass receipt: the cuda-device qualification surface reads it as GPU evidence.
+        crate::kernels::cuda::record_device_test_passed("isolate_compacted_expert_parity_factors");
 
         let _ = std::fs::remove_file(&tmp);
     }
