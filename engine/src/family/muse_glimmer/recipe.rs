@@ -708,3 +708,191 @@ mod tests {
         assert!(parse(&moe).is_err());
     }
 }
+
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+mod cuda_tests {
+    use super::*;
+    use crate::family::project::cuda::{CudaWeights, served_admission};
+    use crate::family::qwen::cuda::step::LoopStep;
+    use crate::family::qwen::recipe::tensors;
+    use crate::family::step::card_device::{CardDevice, embed_table_keep_free};
+    use crate::family::step::expert_store::{load_planned_native_dense, swa_kv_device_reserve};
+    use crate::family::step::recipe::{dense_tensors, gate_fuses};
+    use crate::family::step::stepper::DeviceStep;
+    use crate::kernels::cuda::CudaContext;
+    use crate::weights::GgufLimits;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    fn top5(logits: &[f32]) -> Vec<(usize, f32)> {
+        let mut idx: Vec<usize> = (0..logits.len()).collect();
+        idx.select_nth_unstable_by(4, |&a, &b| logits[b].total_cmp(&logits[a]));
+        idx.truncate(5);
+        idx.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+        idx.into_iter().map(|i| (i, logits[i])).collect()
+    }
+
+    fn check_logits(label: &str, logits: &[f32], vocab: usize, softcap: Option<f32>) -> usize {
+        assert_eq!(logits.len(), vocab, "{label}: logits len mismatch");
+        let (mut min_v, mut max_v) = (f32::INFINITY, f32::NEG_INFINITY);
+        for (i, &v) in logits.iter().enumerate() {
+            assert!(v.is_finite(), "{label}: non-finite logit at {i}: {v}");
+            if let Some(cap) = softcap {
+                assert!(
+                    v.abs() <= cap + 1e-3,
+                    "{label}: logit {v} at {i} exceeded softcap {cap}"
+                );
+            }
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+        assert!(
+            max_v - min_v > 0.1,
+            "{label}: collapsed logits [{min_v}, {max_v}]"
+        );
+        let t5 = top5(logits);
+        eprintln!("{label}: range=[{min_v:.4}, {max_v:.4}] top5={t5:?}");
+        t5[0].0
+    }
+
+    #[test]
+    #[ignore = "needs MUSE_GLIMMER_GGUF_FILE and a CUDA GPU"]
+    fn real_gguf_loads_and_matches_prefill_vs_decode() {
+        let path = PathBuf::from(
+            std::env::var("MUSE_GLIMMER_GGUF_FILE")
+                .expect("set MUSE_GLIMMER_GGUF_FILE to Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"),
+        );
+        let limits = GgufLimits {
+            max_header_bytes: 128 << 20,
+            max_tensor_bytes: 8 << 30,
+        };
+        let gguf = Arc::new(GgufWeights::open_any_type(&path, limits, None).expect("open gguf"));
+        let spec = MuseGlimmerGgufSpec::from_weights(&gguf).expect("parse muse-glimmer spec");
+        assert_eq!(spec.block_count, 52);
+        assert_eq!(spec.heads_q, 32);
+        assert_eq!(spec.heads_kv, 2);
+        assert_eq!(spec.final_logit_softcapping, Some(20.0));
+        assert!(spec.logit_scale.is_some());
+
+        let ctx = Rc::new(CudaContext::with_admission(&served_admission()).expect("cuda ctx"));
+        let model_layers = spec.layers();
+        let all_names = tensors(&model_layers);
+        let dense = dense_tensors(&model_layers, Some("output.weight"));
+        let fuses = gate_fuses(&model_layers, spec.head_dim);
+        let (keep_free, _) = embed_table_keep_free(&gguf, true);
+        let kv_per_cell = LoopStep::swa_kv_bytes_per_cell_for(
+            &spec.is_swa,
+            spec.heads_q,
+            spec.heads_kv,
+            spec.head_dim,
+        )
+        .expect("kv_per_cell");
+        let piece = 16usize;
+        let slack = 16usize;
+        let requested = Some(4096usize);
+        let swa_layers = spec.is_swa.iter().filter(|&&swa| swa).count();
+        let reserve_bytes = swa_kv_device_reserve(
+            ARCH,
+            keep_free,
+            swa_layers,
+            spec.sliding_window,
+            slack,
+            spec.heads_kv,
+            spec.head_dim,
+            kv_per_cell,
+            4096,
+        )
+        .expect("reserve");
+        let (mut loaded, plan) = load_planned_native_dense(
+            ARCH,
+            &ctx,
+            &gguf,
+            &model_layers,
+            &all_names,
+            &dense,
+            &fuses,
+            reserve_bytes,
+            &["FIFI_HOST_EXPERT_BYTES"],
+        )
+        .expect("load weights");
+        let scale = spec.logit_scale.expect("logit_scale");
+        loaded
+            .scale_raw_f32(&ctx, "output_norm.weight", scale)
+            .expect("scale output_norm");
+        let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+        let mut step = LoopStep::open_muse_glimmer_planned(
+            Rc::clone(&ctx),
+            loaded,
+            &spec,
+            spec.context,
+            requested,
+            keep_free,
+            piece,
+        )
+        .expect("open LoopStep");
+        let mem = ctx.memory_info().expect("memory_info");
+        eprintln!(
+            "muse-glimmer loaded: cache_rows={} kv={} host_mapped={} free_mib={:.0} total_mib={:.0}",
+            step.cache_rows(),
+            step.kv_format_label(),
+            plan.planned_host_bytes,
+            mem.free as f64 / (1024.0 * 1024.0),
+            mem.total as f64 / (1024.0 * 1024.0),
+        );
+        step.configure_dormant_identity(gguf.header(), true)
+            .expect("dormant identity");
+        let mut card =
+            CardDevice::new_for_shape(step, &gguf, spec.vocab, spec.hidden, 0).expect("CardDevice");
+
+        let bos = 200_000u32;
+        let l0 = card.window_rows(&[bos], 0).expect("decode pos 0");
+        let t0 = check_logits(
+            "decode[pos=0]",
+            &l0[0],
+            spec.vocab,
+            spec.final_logit_softcapping,
+        );
+        let l1 = card.window_rows(&[t0 as u32], 1).expect("decode pos 1");
+        let _t1 = check_logits(
+            "decode[pos=1]",
+            &l1[0],
+            spec.vocab,
+            spec.final_logit_softcapping,
+        );
+        let diff_01: f32 = l0[0]
+            .iter()
+            .zip(&l1[0])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff_01 > 0.1,
+            "KV state did not advance: max diff={diff_01}"
+        );
+
+        card.reset().expect("reset");
+        let p = card
+            .window_rows(&[bos, t0 as u32], 0)
+            .expect("prefill [bos, t0]");
+        let _p1 = check_logits(
+            "prefill[pos=1]",
+            &p[1],
+            spec.vocab,
+            spec.final_logit_softcapping,
+        );
+        let max_pd = p[1]
+            .iter()
+            .zip(&l1[0])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let p1_top = top5(&p[1])[0].0;
+        let l1_top = top5(&l1[0])[0].0;
+        eprintln!(
+            "prefill-vs-decode pos=1: max_abs_diff={max_pd:.5} top1 prefill={p1_top} decode={l1_top}"
+        );
+        assert!(
+            max_pd < 0.25,
+            "prefill vs decode diverged: max_abs_diff={max_pd}"
+        );
+    }
+}
