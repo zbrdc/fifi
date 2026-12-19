@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>fifi async queue</title>
+    <style>
+      body { font: 14px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 16px; background: #101318; color: #e6ebf2; }
+      header { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-bottom: 16px; }
+      input, button { font: inherit; padding: 4px 8px; border: 1px solid #394456; background: #171c24; color: #e6ebf2; }
+      button { cursor: pointer; }
+      button.danger { border-color: #9e3d3d; color: #ffb3b3; }
+      table { width: 100%; border-collapse: collapse; margin: 8px 0 16px; }
+      th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #263041; vertical-align: top; }
+      pre { background: #171c24; border: 1px solid #263041; padding: 8px; max-height: 280px; overflow: auto; white-space: pre-wrap; }
+      .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+      .muted { color: #8c9bb3; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <strong>fifi async queue</strong>
+      <label>API base <input id="api-base" value="http://127.0.0.1:8791" size="26" /></label>
+      <label>Bearer token <input id="api-token" type="password" size="26" autocomplete="off" /></label>
+      <button id="connect-btn" type="button">Connect</button>
+      <span id="status-line" class="muted">Disconnected (token stays in memory only)</span>
+    </header>
+    <section>
+      <h2>Runners</h2>
+      <div id="runners" class="muted">Not loaded</div>
+    </section>
+    <section>
+      <h2>Jobs</h2>
+      <table>
+        <thead>
+          <tr><th>Job</th><th>State</th><th>Profile</th><th>Priority</th><th>Deps</th><th>Reason</th><th>Actions</th></tr>
+        </thead>
+        <tbody id="jobs-body"></tbody>
+      </table>
+    </section>
+    <section class="grid">
+      <div>
+        <h2>Selected job &amp; receipt</h2>
+        <pre id="job-detail" class="muted">Select a job</pre>
+      </div>
+      <div>
+        <h2>Logs (redacted)</h2>
+        <pre id="job-logs" class="muted">Select a job</pre>
+      </div>
+    </section>
+    <section>
+      <h2>Recent events (SSE)</h2>
+      <pre id="events-log" class="muted">Not connected</pre>
+    </section>
+    <script type="module" src="/src/queue.ts"></script>
+  </body>
+</html>
