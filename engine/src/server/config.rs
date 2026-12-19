@@ -350,10 +350,6 @@ impl SloOptions {
         cfg.validate()?;
         Ok(cfg)
     }
-
-    pub(crate) fn to_slo_config(&self) -> Result<crate::sched::slo::SloConfig, String> {
-        self.try_to_slo_config()
-    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -445,7 +441,7 @@ impl EngineConfig {
     pub(crate) fn slo_config(&self) -> Result<crate::sched::slo::SloConfig, String> {
         match self.slo.as_ref() {
             None => Ok(crate::sched::slo::SloConfig::disabled()),
-            Some(options) => options.to_slo_config(),
+            Some(options) => options.try_to_slo_config(),
         }
     }
 
@@ -2623,9 +2619,8 @@ mod tests {
                 continue;
             };
             if inner
-                .rsplit("::")
-                .next()
-                .unwrap_or(inner)
+                .rsplit_once("::")
+                .map_or(inner, |(_, last)| last)
                 .ends_with("Options")
             {
                 names.push(name.trim().to_string());
