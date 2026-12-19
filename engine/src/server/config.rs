@@ -351,9 +351,8 @@ impl SloOptions {
         Ok(cfg)
     }
 
-    pub(crate) fn to_slo_config(&self) -> crate::sched::slo::SloConfig {
+    pub(crate) fn to_slo_config(&self) -> Result<crate::sched::slo::SloConfig, String> {
         self.try_to_slo_config()
-            .unwrap_or_else(|_| crate::sched::slo::SloConfig::disabled())
     }
 }
 
@@ -441,11 +440,13 @@ pub(crate) fn check_nemochonk_tokenizer_path(
 
 impl EngineConfig {
     /// Returns the resolved [`crate::sched::slo::SloConfig`] (disabled when `slo` is omitted).
-    pub(crate) fn slo_config(&self) -> crate::sched::slo::SloConfig {
-        self.slo.as_ref().map_or_else(
-            crate::sched::slo::SloConfig::disabled,
-            SloOptions::to_slo_config,
-        )
+    /// An invalid `slo` block is an error, never a silent disable: a caller that skips the
+    /// startup gate must not serve without the configured admission contract.
+    pub(crate) fn slo_config(&self) -> Result<crate::sched::slo::SloConfig, String> {
+        match self.slo.as_ref() {
+            None => Ok(crate::sched::slo::SloConfig::disabled()),
+            Some(options) => options.to_slo_config(),
+        }
     }
 
     /// The on-disk prefix cache object of this engine, whichever family's options carry it, and
@@ -2495,6 +2496,41 @@ mod tests {
             .try_to_slo_config()
             .is_err()
         );
+    }
+
+    #[test]
+    fn slo_config_returns_the_parser_error_instead_of_disabling() {
+        // A caller that skips `Config::check` must still refuse an invalid SLO block: the
+        // former silent disable served without the configured admission contract.
+        let invalid = VALID.replace(
+            r#""family": "fake""#,
+            r#""family": "fake", "slo": {"mode": "enforce"}"#,
+        );
+        let config: Config = serde_json::from_str(&invalid).expect("schema parses");
+        let error = config.engines[0]
+            .slo_config()
+            .expect_err("enforce without a deadline is invalid");
+        assert_eq!(
+            error,
+            "slo.mode='enforce' requires slo.ttft_ms or slo.tpot_ms to be set"
+        );
+        // The startup gate refuses the same block with the same parser message.
+        assert!(message(load(&invalid)).contains(&error));
+
+        // Omitted slo stays disabled; a valid block resolves unchanged.
+        let omitted: Config = serde_json::from_str(VALID).expect("valid");
+        assert_eq!(
+            omitted.engines[0].slo_config().expect("omitted slo"),
+            crate::sched::slo::SloConfig::disabled()
+        );
+        let valid = VALID.replace(
+            r#""family": "fake""#,
+            r#""family": "fake", "slo": {"mode": "observe", "ttft_ms": 2000.0}"#,
+        );
+        let config: Config = serde_json::from_str(&valid).expect("schema parses");
+        let slo = config.engines[0].slo_config().expect("valid slo");
+        assert_eq!(slo.mode, crate::sched::slo::SloMode::Observe);
+        assert_eq!(slo.ttft_slo_ms, Some(2_000.0));
     }
 
     #[test]

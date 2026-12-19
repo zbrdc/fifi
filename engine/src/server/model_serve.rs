@@ -2420,7 +2420,9 @@ mod tests {
         let path = dir.path().join("printed-slo.json");
         std::fs::write(&path, &printed).expect("write");
         let reloaded = Config::from_file(&path).expect("printed SLO config reloads cleanly");
-        let slo = reloaded.engines[0].slo_config();
+        let slo = reloaded.engines[0]
+            .slo_config()
+            .expect("the reloaded config passed the startup gate");
         assert_eq!(slo.mode, crate::sched::slo::SloMode::Observe);
         assert!(slo.adaptive_chunk);
         assert_eq!(slo.ttft_slo_ms, Some(2_000.0));

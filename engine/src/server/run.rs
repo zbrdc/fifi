@@ -757,7 +757,9 @@ pub(crate) fn start_one(
             bundle.protocol().name,
         )));
     }
-    let slo = config.slo_config();
+    let slo = config.slo_config().map_err(|reason| {
+        StartupError(format!("engine {} failed to start: {reason}", config.id))
+    })?;
     if slo.any_enabled() {
         engine.configure_slo(slo);
         eprintln!(
