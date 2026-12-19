@@ -707,6 +707,51 @@ mod tests {
         let moe = synthetic_gguf(&[true], None, None, Some(8));
         assert!(parse(&moe).is_err());
     }
+
+    #[test]
+    #[ignore = "needs MUSE_GLIMMER_TOKENIZER_DIR with the pinned HF tokenizer files"]
+    fn loads_pinned_hf_tokenizer_and_renders_chat_prompt() {
+        use crate::tokenizer::{PromptMessage, Role, ThinkingControl, TokenizerBundle};
+        let dir = std::path::PathBuf::from(
+            std::env::var("MUSE_GLIMMER_TOKENIZER_DIR")
+                .expect("set MUSE_GLIMMER_TOKENIZER_DIR to the HF tokenizer files"),
+        );
+        let bundle = TokenizerBundle::load_observed(&dir).expect("load Muse Glimmer HF tokenizer");
+        assert_eq!(bundle.vocab_size(), 202_048);
+        let tok = bundle.tokenizer();
+        for (token, id) in [
+            ("<|begin_of_text|>", 200_000u32),
+            ("<|end_of_text|>", 200_001),
+            ("<|eot|>", 200_008),
+            ("<|eom|>", 200_007),
+            ("<|start|>", 200_022),
+            ("<|message|>", 200_023),
+            ("<|finetune_right_pad|>", 200_018),
+        ] {
+            assert_eq!(tok.token_id(token), Some(id), "{token}");
+        }
+        assert_eq!(bundle.eos_token_ids(), &[200_001]);
+        let msgs = [PromptMessage {
+            role: Role::User,
+            content: Some("Say hi".to_string()),
+            reasoning_content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        }];
+        let rendered = bundle
+            .render_prompt(&msgs, &[], ThinkingControl::DEFAULT)
+            .expect("render Muse Glimmer template");
+        eprintln!("rendered prompt:\n{rendered}");
+        assert!(
+            rendered.contains("<|start|>user<|message|>Say hi<|eot|>"),
+            "missing user turn in rendered prompt"
+        );
+        assert!(
+            rendered.ends_with("<|start|>assistant"),
+            "generation prompt must end with the assistant header"
+        );
+    }
 }
 
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
