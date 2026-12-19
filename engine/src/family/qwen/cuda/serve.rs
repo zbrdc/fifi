@@ -22,6 +22,7 @@ use crate::family::{
     executor::{EitherExecutor, SerialDecode},
     flint::recipe::{ARCH as FLINT_ARCH, FlintGgufSpec},
     mem::moe_evict::{MoeEvictQualificationEnvelope, MoeEvictStructuralProfile},
+    muse_glimmer::{ARCH as MUSE_GLIMMER_ARCH, MuseGlimmerGgufSpec},
     project::cuda::{CudaWeights, served_admission},
     qwen::recipe::{Model, ROUTED_EXPERTS, layers, routed_experts, tensors},
     session::{DecodeSession, StoreLimits},
@@ -733,6 +734,126 @@ pub(crate) fn start_flint(
             began.elapsed().as_secs_f64(),
         );
         Ok(crate::sched::worker::BuiltExecutor::First(plain, session))
+    })
+}
+
+/// Starts a dense Muse Glimmer 1.5 GGUF engine on CUDA through the shared [`LoopStep`] and
+/// [`CardDevice`] path: gated rotary/NoPE attention with QK-norm, unscaled sandwich post-norms,
+/// `logit_scale` folded into `output_norm.weight`, and `final_logit_softcapping`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_muse_glimmer(
+    file: PathBuf,
+    limits: GgufLimits,
+    ready_note: ReadyNote,
+    eos: Vec<u32>,
+    sampler_vocab: usize,
+    text_identity: crate::tokenizer::TokenizerIdentity,
+    context_limit: Option<u32>,
+    geometry: PrefillGeometry,
+) -> Result<(Engine, u32), EngError> {
+    let header = crate::weights::shared_header(&file, limits.max_header_bytes)?;
+    let gguf_preview = crate::weights::GgufWeights::open_any_type(&file, limits, None)?;
+    let spec = MuseGlimmerGgufSpec::from_weights(&gguf_preview)?;
+    drop(gguf_preview);
+    let trained = u32::try_from(spec.context).unwrap_or(u32::MAX);
+    bounded_context("card", context_limit, trained)?;
+    geometry.check_capacity(spec.hidden)?;
+    let mut guard = acquire_card_guard()?;
+    let requested = context_limit.map(|v| v as usize);
+    let piece = geometry.piece_rows;
+    let slack = piece.max(16);
+    let pos_enc = spec.position_encoding();
+    let vocab = spec.vocab;
+    let hidden = spec.hidden;
+
+    spawn_planned_engine(piece, ready_note, "the card", move |stages, announce| {
+        let began = Instant::now();
+        let ctx = Rc::new(CudaContext::with_admission(&served_admission())?);
+        let gguf = Arc::new(GgufWeights::open_any_type(&file, limits, None)?);
+        let model_layers = spec.layers();
+        let all_names = tensors(&model_layers);
+        let dense = dense_tensors(&model_layers, Some("output.weight"));
+        let fuses = gate_fuses(&model_layers, spec.head_dim);
+        let (keep_free, _) = embed_table_keep_free(&gguf, true);
+        let kv_per_cell = LoopStep::swa_kv_bytes_per_cell_for(
+            &spec.is_swa,
+            spec.heads_q,
+            spec.heads_kv,
+            spec.head_dim,
+        )?;
+        let target_kv = requested.unwrap_or_else(|| spec.context.min(32_768));
+        let swa_layers = spec.is_swa.iter().filter(|&&swa| swa).count();
+        let reserve_bytes = crate::family::step::expert_store::swa_kv_device_reserve(
+            MUSE_GLIMMER_ARCH,
+            keep_free,
+            swa_layers,
+            spec.sliding_window,
+            slack,
+            spec.heads_kv,
+            spec.head_dim,
+            kv_per_cell,
+            u64::try_from(target_kv).unwrap_or(u64::MAX),
+        )?;
+        let (mut loaded, _plan) = crate::family::step::expert_store::load_planned_native_dense(
+            MUSE_GLIMMER_ARCH,
+            &ctx,
+            &gguf,
+            &model_layers,
+            &all_names,
+            &dense,
+            &fuses,
+            reserve_bytes,
+            &["FIFI_HOST_EXPERT_BYTES"],
+        )?;
+        if let Some(scale) = spec.logit_scale
+            && (scale - 1.0).abs() > f32::EPSILON
+        {
+            loaded.scale_raw_f32(&ctx, "output_norm.weight", scale)?;
+        }
+        guard.commit();
+        let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+        let mut step = LoopStep::open_muse_glimmer_planned(
+            Rc::clone(&ctx),
+            loaded,
+            &spec,
+            spec.context,
+            requested,
+            keep_free,
+            piece,
+        )?;
+        step.configure_dormant_identity(gguf.header(), true)?;
+        let numeric_path = step.numeric_path();
+        let rows = step.cache_rows();
+        let kv_fmt = step.kv_format_label();
+        let (kv_pair, kv_tx_id) = step.resolved_kv_identity();
+        stages.publish_kv_identity(kv_pair, kv_tx_id);
+        let gqa_group = spec.heads_q / spec.heads_kv.max(1);
+        let head_dim = spec.head_dim;
+        let device = CardDevice::new_for_shape(step, &gguf, vocab, hidden, 0)?;
+        announce(u32::try_from(rows).unwrap_or(u32::MAX));
+        let (plain, session) = crate::family::step::stepper::serial_reuse_gguf_disk(
+            device,
+            eos,
+            sampler_vocab,
+            rows,
+            piece,
+            crate::family::muse_glimmer::FAMILY,
+            "step.muse_glimmer",
+            None,
+            false,
+            &file,
+            &header,
+            &text_identity,
+            &pos_enc,
+            numeric_path,
+        )?;
+        eprintln!(
+            "{MUSE_GLIMMER_ARCH} cuda: ready in {:.1} s; kv={kv_fmt} gqa_group={gqa_group} head_dim={head_dim} softcap={:?} logit_scale={:?} serves {rows} positions",
+            began.elapsed().as_secs_f64(),
+            spec.final_logit_softcapping,
+            spec.logit_scale,
+        );
+        Ok((plain, session))
     })
 }
 

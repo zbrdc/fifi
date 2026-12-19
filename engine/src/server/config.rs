@@ -34,7 +34,7 @@ impl std::fmt::Display for StartupError {
 impl std::error::Error for StartupError {}
 
 /// The family names that this build recognizes, including staged backends.
-pub(crate) const FAMILIES: [&str; 14] = [
+pub(crate) const FAMILIES: [&str; 15] = [
     FAKE_FAMILY,
     FLASH_FAMILY,
     Q36_FAMILY,
@@ -49,6 +49,7 @@ pub(crate) const FAMILIES: [&str; 14] = [
     INKLING2_FAMILY,
     MELLUM_FAMILY,
     MINICPM5_FAMILY,
+    crate::family::muse_glimmer::FAMILY,
 ];
 
 const FAKE_FAMILY: &str = super::fake::FAMILY;
@@ -72,6 +73,10 @@ pub(crate) const GGUF_ARCHITECTURE_FAMILIES: &[(&str, &str)] = &[
     (RAON1_ARCHITECTURE, RAON1_FAMILY),
     (MINICPM5_ARCHITECTURE, MINICPM5_FAMILY),
     ("flint", crate::family::flint::FAMILY),
+    (
+        crate::family::muse_glimmer::ARCH,
+        crate::family::muse_glimmer::FAMILY,
+    ),
 ];
 
 /// Why a GGUF architecture that is not in [`GGUF_ARCHITECTURE_FAMILIES`] is not served, for the
@@ -804,10 +809,12 @@ impl Config {
                         | SENSENOVA_FAMILY
                         | MELLUM_FAMILY
                         | FLINT_FAMILY
+                        | crate::family::muse_glimmer::FAMILY
                 )
             {
                 errors.push(format!(
-                    "engines[{index}] sets context_limit, which only the {FAKE_FAMILY} family and the {INKLING_FAMILY}, {INKLING2_FAMILY}, {RAON1_FAMILY}, {MINICPM5_FAMILY}, {SENSENOVA_FAMILY}, {MELLUM_FAMILY}, and {FLINT_FAMILY} families take"
+                    "engines[{index}] sets context_limit, which only the {FAKE_FAMILY} family and the {INKLING_FAMILY}, {INKLING2_FAMILY}, {RAON1_FAMILY}, {MINICPM5_FAMILY}, {SENSENOVA_FAMILY}, {MELLUM_FAMILY}, {FLINT_FAMILY}, and {} families take",
+                    crate::family::muse_glimmer::FAMILY
                 ));
             }
             if engine.family == INKLING_FAMILY

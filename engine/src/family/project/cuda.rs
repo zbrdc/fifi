@@ -294,6 +294,39 @@ impl CudaWeights {
         self.index.get(name).map(|&slot| &self.weights[slot])
     }
 
+    /// Multiplies an uploaded raw F32 tensor by `scale` once on the host and re-uploads it
+    /// (e.g. folding `logit_scale` into `output_norm.weight` with zero extra kernel launches).
+    pub(crate) fn scale_raw_f32(
+        &mut self,
+        ctx: &CudaContext,
+        name: &str,
+        scale: f32,
+    ) -> Result<(), EngError> {
+        let Some(&slot) = self.index.get(name) else {
+            return Err(EngError::Checkpoint(format!(
+                "missing raw F32 tensor {name}"
+            )));
+        };
+        let CudaWeight::Raw { ty, buffer, .. } = &mut self.weights[slot] else {
+            return Err(EngError::Checkpoint(format!(
+                "tensor {name} is not a raw buffer"
+            )));
+        };
+        if *ty != GgufType::F32 || !buffer.bytes().is_multiple_of(4) {
+            return Err(EngError::Checkpoint(format!(
+                "tensor {name} must be raw F32 to apply scalar multiplier"
+            )));
+        }
+        let mut bytes = vec![0u8; buffer.bytes()];
+        ctx.download(buffer, &mut bytes)?;
+        for chunk in bytes.chunks_exact_mut(4) {
+            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) * scale;
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+        *buffer = ctx.upload(&bytes)?;
+        Ok(())
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.weights.len()
     }

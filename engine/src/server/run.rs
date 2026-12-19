@@ -22,6 +22,7 @@ use crate::family::flint;
 use crate::family::gemma::gemma4;
 use crate::family::inkling2_mini;
 use crate::family::minicpm::minicpm5;
+use crate::family::muse_glimmer;
 use crate::family::nemotron::nemotron35::factory as nemotron_factory;
 use crate::family::qwen::flash_next::factory;
 use crate::family::qwen::qwen36::factory as q36_factory;
@@ -872,6 +873,21 @@ fn defaults_line(
 
 fn check_family_backend(config: &EngineConfig) -> Result<(), EngError> {
     match config.family.as_str() {
+        muse_glimmer::FAMILY => {
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            {
+                let _ = config;
+                Ok(())
+            }
+            #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+            {
+                let _ = config;
+                Err(EngError::BadRequest(
+                    "engine config: Muse Glimmer 1.5 requires --features native-cuda on Linux"
+                        .into(),
+                ))
+            }
+        }
         flint::FAMILY => {
             if flint_is_gguf_checkpoint(&config.model_dir) {
                 check_flint_gguf_backend(config)
@@ -1058,6 +1074,64 @@ fn context_origin_of(config: &EngineConfig) -> crate::capability::effective::Ori
         crate::capability::effective::Origin::ConfigFile
     } else {
         crate::capability::effective::Origin::Derived
+    }
+}
+
+fn start_muse_glimmer(
+    config: &EngineConfig,
+    prefix_reuse: bool,
+    ready_note: ReadyNote,
+) -> Result<StartedEngine, EngError> {
+    let _ = prefix_reuse;
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    {
+        let files =
+            crate::family::gguf_select::of_architecture(&config.model_dir, muse_glimmer::ARCH)?;
+        let file = files[0].path.clone();
+        let bundle = TokenizerBundle::load_observed(&config.tokenizer_dir)?;
+        let eos = bundle.eos_token_ids().to_vec();
+        let sampler_vocab = usize::try_from(bundle.vocab_size())
+            .map_err(|_| EngError::Checkpoint("tokenizer vocabulary exceeds usize".into()))?;
+        let text_identity = *bundle.identity();
+        let limits = crate::weights::GgufLimits {
+            max_header_bytes: 128 << 20,
+            max_tensor_bytes: 8 << 30,
+        };
+        let checkpoint_path = file.clone();
+        let (engine, context_limit) = crate::family::qwen::cuda::serve::start_muse_glimmer(
+            file,
+            limits,
+            ready_note,
+            eos,
+            sampler_vocab,
+            text_identity,
+            config.context_limit,
+            crate::family::step::prefill_geometry::PrefillGeometry::default(),
+        )?;
+        let effective = shared_served_effective(
+            "cuda",
+            crate::capability::effective::Origin::Derived,
+            "gguf",
+            &checkpoint_path,
+            context_limit,
+            context_origin_of(config),
+            false,
+            gated_reuse_origin(config, false),
+            false,
+            None,
+        );
+        return Ok(StartedEngine {
+            engine,
+            bundle: Arc::new(bundle),
+            context_limit,
+            effective,
+        });
+    }
+    #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+    {
+        let _ = ready_note;
+        check_family_backend(config)?;
+        unreachable!("muse_glimmer backend check must reject unsupported builds");
     }
 }
 
@@ -1740,6 +1814,7 @@ fn start_mellum(
 // set it counts can never drift from this dispatch table.
 const FAMILY_STARTERS: &[(&str, Starter, bool)] = &[
     (flint::FAMILY, start_flint, true),
+    (muse_glimmer::FAMILY, start_muse_glimmer, false),
     (inkling2_mini::FAMILY, start_inkling, true),
     (factory::FAMILY, start_flash, true),
     (q36_factory::FAMILY, start_q36, true),

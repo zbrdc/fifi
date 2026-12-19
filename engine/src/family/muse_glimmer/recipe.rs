@@ -14,14 +14,23 @@
 //!   1.0 in `attn_k_norm.weight`) and emits plain RMSNorm weights (not `1 + w`), so attention
 //!   uses the standard `1 / sqrt(head_dim)` scale.
 
-#![cfg_attr(not(test), allow(dead_code))]
+#![cfg_attr(
+    not(any(
+        test,
+        all(feature = "native-cuda", target_os = "linux"),
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
 
+pub(crate) use super::ARCH;
 use crate::EngError;
 use crate::family::step::layout::{PositionEncoding, SlidingWindow};
 use crate::weights::{ArrayMeta, GgufHeader, GgufWeights, MetaValue};
 
-/// GGUF `general.architecture` identifier for Muse Glimmer 1.5 checkpoints.
-pub(crate) const ARCH: &str = "muse-glimmer";
+/// Default post-norm RMS epsilon from the pinned Muse Glimmer 1.5 HF config (the GGUF export
+/// currently omits a separate key for post-attention / post-FFW norms).
+pub(crate) const DEFAULT_POST_NORM_EPS: f32 = 1e-8;
 
 /// Authoritative geometry, attention topology, and output-head scalars parsed from a
 /// Muse Glimmer 1.5 GGUF checkpoint.
@@ -37,6 +46,8 @@ pub(crate) struct MuseGlimmerGgufSpec {
     pub(crate) freq_base: f32,
     pub(crate) freq_base_swa: f32,
     pub(crate) eps: f32,
+    /// RMSNorm epsilon for `post_attention_norm` and `post_ffw_norm`.
+    pub(crate) post_norm_eps: f32,
     pub(crate) context: usize,
     pub(crate) vocab: usize,
     pub(crate) sliding_window: usize,
@@ -116,7 +127,10 @@ fn require_tensor(header: &GgufHeader, name: &str) -> Result<(), EngError> {
 
 impl MuseGlimmerGgufSpec {
     /// Parses from an already-opened [`GgufWeights`] without mapping tensor payloads.
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(all(feature = "native-cuda", target_os = "linux")),
+        allow(dead_code)
+    )]
     pub(crate) fn from_weights(weights: &GgufWeights) -> Result<Self, EngError> {
         Self::parse_with(weights.header(), &mut |arr, buf| {
             weights.read_header_range(arr.byte_range.start, buf)
@@ -182,6 +196,8 @@ impl MuseGlimmerGgufSpec {
             return Err(reject("attention key and value lengths differ"));
         }
         let eps = meta_f32(header, "attention.layer_norm_rms_epsilon")?;
+        let post_norm_eps = meta_opt_f32(header, "attention.post_norm_rms_epsilon")?
+            .unwrap_or(DEFAULT_POST_NORM_EPS);
         let freq_base = meta_opt_f32(header, "rope.freq_base")?.unwrap_or(500_000.0);
         let freq_base_swa = meta_opt_f32(header, "rope.freq_base_swa")?.unwrap_or(freq_base);
         let rot_dims = header
@@ -258,6 +274,7 @@ impl MuseGlimmerGgufSpec {
             freq_base,
             freq_base_swa,
             eps,
+            post_norm_eps,
             context,
             vocab,
             sliding_window,
@@ -308,6 +325,30 @@ impl MuseGlimmerGgufSpec {
             None,
         )
     }
+
+    /// Converts geometry into a [`crate::family::qwen::sensenova::weights::LoopShape`] for shared
+    /// `LoopStep` scratch planning.
+    #[cfg_attr(
+        not(all(feature = "native-cuda", target_os = "linux")),
+        allow(dead_code)
+    )]
+    pub(crate) fn to_loop_shape(&self) -> crate::family::qwen::sensenova::weights::LoopShape {
+        crate::family::qwen::sensenova::weights::LoopShape {
+            hidden: self.hidden,
+            feed_forward: self.ffn,
+            heads_q: self.heads_q,
+            heads_kv: self.heads_kv,
+            head_dim: self.head_dim,
+            delta_key_heads: 0,
+            delta_key_dim: 0,
+            delta_value_heads: 0,
+            delta_value_dim: 0,
+            conv_kernel: 1,
+            vocab: self.vocab,
+            context: self.context,
+            eps: self.eps,
+        }
+    }
 }
 
 #[cfg(any(
@@ -339,6 +380,40 @@ mod native_recipe {
                         self.freq_base
                     },
                     row_splits,
+                })
+                .collect()
+        }
+
+        /// Shared `LoopStep` layer list: gated rotary/NoPE attention with QK-norm, unscaled
+        /// sandwich post-norms (`post_norm_eps`), and dense SwiGLU FFN.
+        #[cfg(feature = "native-cuda")]
+        pub(crate) fn layers(&self) -> Vec<crate::family::step::recipe::Layer> {
+            use crate::family::step::{
+                attend::Scoring,
+                recipe::{Forward, Layer, Mixer, Site},
+            };
+            (0..self.block_count)
+                .map(|i| {
+                    let stem = format!("blk.{i}");
+                    let blk = |name: &str| format!("blk.{i}.{name}.weight");
+                    Layer {
+                        norms: [Some(blk("attn_norm")), Some(blk("ffn_norm"))],
+                        site: Site::PostNorm {
+                            post: [blk("post_attention_norm"), blk("post_ffw_norm")],
+                            scale: None,
+                            eps: Some(self.post_norm_eps),
+                        },
+                        mixer: Mixer::Attend {
+                            scoring: Scoring::Rotary {
+                                stem,
+                                gate: Some(blk("attn_gate")),
+                                norms: true,
+                                sinks: None,
+                            },
+                            slot: i,
+                        },
+                        forward: Forward::Dense([blk("ffn_gate"), blk("ffn_up"), blk("ffn_down")]),
+                    }
                 })
                 .collect()
         }
@@ -577,6 +652,10 @@ mod tests {
         assert_eq!(spec.rot_dims, 128);
         assert_eq!(spec.freq_base, 500_000.0);
         assert!((spec.eps - 1e-5).abs() < 1e-9);
+        assert!((spec.post_norm_eps - DEFAULT_POST_NORM_EPS).abs() < 1e-12);
+        let shape = spec.to_loop_shape();
+        assert_eq!(shape.hidden, 6656);
+        assert_eq!(shape.feed_forward, 19968);
         assert_eq!(spec.context, 1_048_576);
         assert_eq!(spec.vocab, 2);
         assert_eq!(spec.final_logit_softcapping, Some(20.0));

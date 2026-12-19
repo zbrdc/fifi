@@ -54,6 +54,7 @@ use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream,
 use crate::kernels::vmm_core::VmmSwitchConfig;
 
 use crate::family::flint::recipe::{ARCH as FLINT_ARCH, FlintGgufSpec};
+use crate::family::muse_glimmer::{ARCH as MUSE_GLIMMER_ARCH, MuseGlimmerGgufSpec};
 use crate::family::qwen::recipe::{Blocks, Model};
 use crate::family::qwen::sensenova::step::yarn_inv_freq;
 use crate::family::qwen::sensenova::weights::LoopShape;
@@ -463,6 +464,77 @@ impl StepSpec {
             attn_slot_window,
             inv_freq: rope_policy.inv_freqs_f32(),
             softcap: None,
+            plan_spec,
+        })
+    }
+
+    fn from_muse_glimmer(
+        spec: &MuseGlimmerGgufSpec,
+        sliding_slack: usize,
+        q8_kv: bool,
+    ) -> Result<Self, EngError> {
+        let shape = spec.to_loop_shape();
+        let layers = spec.layers();
+        let row_splits = if q8_kv {
+            crate::kernels::cuda::resident::attn_decode::AttnSplit::Q8.max_splits
+        } else {
+            MAX_SPLITS
+        };
+        let attn_slot_dims = spec.slot_dims(row_splits);
+        let attn_dims = attn_slot_dims.first().copied().ok_or_else(|| {
+            EngError::Checkpoint(format!("{MUSE_GLIMMER_ARCH}: block_count must be positive"))
+        })?;
+        let attn_slot_window = spec.slot_windows();
+        let delta_dims = delta::Dims {
+            key_heads: 0,
+            key_dim: 0,
+            value_heads: 0,
+            value_dim: 0,
+            conv_kernel: 1,
+            conv_dim: 0,
+        };
+        let rope_policy = YarnPolicy::unscaled(
+            MUSE_GLIMMER_ARCH,
+            spec.rot_dims,
+            f64::from(spec.freq_base_swa),
+            spec.context,
+        )?;
+        let sliding = spec.sliding_per_slot(sliding_slack)?;
+        let plan_spec = StepPlanSpec::from_parts(
+            MUSE_GLIMMER_ARCH,
+            [0, 0, 0, spec.block_count],
+            [spec.heads_q, spec.heads_kv, spec.head_dim],
+            false,
+            (
+                spec.rot_dims,
+                [0, 0, 0, 0],
+                spec.freq_base_swa,
+                1.0,
+                spec.context,
+            ),
+        )
+        .with_layers_of(&layers)?
+        .with_sliding_per_slot(sliding)?;
+        Ok(Self {
+            family: MUSE_GLIMMER_ARCH,
+            shape,
+            routing: Routing {
+                pre_scale: 1.0,
+                iterations: 1,
+                fixed_identity: true,
+            },
+            layers,
+            experts: None,
+            gated_shared: false,
+            dense_ff: spec.ffn,
+            shared_ff: 0,
+            has_gate: true,
+            delta_dims,
+            attn_dims,
+            attn_slot_dims,
+            attn_slot_window,
+            inv_freq: rope_policy.inv_freqs_f32(),
+            softcap: spec.final_logit_softcapping,
             plan_spec,
         })
     }
@@ -893,21 +965,30 @@ impl<'a> LoopStep<'a> {
         (pair, self.kv_transform)
     }
 
+    /// KV bytes per full-attention cell for a mixed sliding/full GGUF spec.
+    pub(crate) fn swa_kv_bytes_per_cell_for(
+        is_swa: &[bool],
+        heads_q: usize,
+        heads_kv: usize,
+        head_dim: usize,
+    ) -> Result<u64, EngError> {
+        let full_slots = is_swa.iter().filter(|&&swa| !swa).count();
+        let pair = crate::family::step::step_kv_plane_pair_with_default(
+            heads_q, heads_kv, head_dim, false,
+        )?;
+        Ok(attend::kv_pair_bytes_per_cell(full_slots, heads_kv, head_dim, pair)?.max(1))
+    }
+
     pub(crate) fn flint_kv_bytes_per_cell_for(
         flint: &FlintGgufSpec,
         sliding_slack: usize,
     ) -> Result<u64, EngError> {
         let _ = sliding_slack;
-        let full_slots = flint.is_swa.iter().filter(|&&swa| !swa).count();
-        let pair = crate::family::step::step_kv_plane_pair_with_default(
+        Self::swa_kv_bytes_per_cell_for(
+            &flint.is_swa,
             flint.heads_q,
             flint.heads_kv,
             flint.head_dim,
-            false,
-        )?;
-        Ok(
-            attend::kv_pair_bytes_per_cell(full_slots, flint.heads_kv, flint.head_dim, pair)?
-                .max(1),
         )
     }
 
@@ -1042,6 +1123,35 @@ impl<'a> LoopStep<'a> {
             expert_store,
             prefill_rows,
             |q8| StepSpec::from_qwen(model, routing, q8),
+        )
+    }
+
+    /// Opens a planned resident CUDA `LoopStep` for a Muse Glimmer 1.5 GGUF specification.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_muse_glimmer_planned(
+        ctx: Rc<CudaContext>,
+        weights: &'a CudaWeights,
+        spec: &MuseGlimmerGgufSpec,
+        trained: usize,
+        requested: Option<usize>,
+        keep_free: u64,
+        prefill_rows: usize,
+    ) -> Result<Self, EngError> {
+        let slack = prefill_rows.max(16);
+        let init = StepSpec::from_muse_glimmer(spec, slack, false)?;
+        let mut no_experts = None;
+        Self::open_spec_planned(
+            ctx,
+            weights,
+            init.plan_spec,
+            trained,
+            requested,
+            keep_free,
+            1,
+            true,
+            &mut no_experts,
+            prefill_rows,
+            |q8| StepSpec::from_muse_glimmer(spec, slack, q8),
         )
     }
 
@@ -1693,7 +1803,8 @@ impl<'a> LoopStep<'a> {
             vmm_switch_cfg,
             q8_kv,
             kv_transform,
-            batched_window: sessions::step_batched_window_from_env(),
+            // Window draw (`finish_window_draw_and_status`) does not apply final logit softcap yet.
+            batched_window: softcap.is_none() && sessions::step_batched_window_from_env(),
             window: None,
             window_kv_scratch: None,
             stage_owner: AsyncStageOwner::new(sessions::step_pinned_stage_from_env()),

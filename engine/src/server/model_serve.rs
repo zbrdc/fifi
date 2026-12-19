@@ -60,6 +60,7 @@ pub(crate) fn supports_runtime_context_limit(family: &str) -> bool {
                 | sensenova::FAMILY
                 | crate::family::inkling2::FAMILY
                 | crate::family::flint::FAMILY
+                | crate::family::muse_glimmer::FAMILY
         )
 }
 
@@ -1896,6 +1897,7 @@ mod tests {
                     | crate::family::qwen::sensenova::FAMILY
                     | crate::family::inkling2::FAMILY
                     | crate::family::flint::FAMILY
+                    | crate::family::muse_glimmer::FAMILY
             );
             assert_eq!(
                 accepts_context,
