@@ -1079,6 +1079,11 @@ fn context_origin_of(config: &EngineConfig) -> crate::capability::effective::Ori
     }
 }
 
+// `prefix_reuse` is read only on the CUDA Linux build; the host and macOS builds never touch it.
+#[cfg_attr(
+    not(all(feature = "native-cuda", target_os = "linux")),
+    allow(unused_variables)
+)]
 fn start_muse_glimmer(
     config: &EngineConfig,
     prefix_reuse: bool,
