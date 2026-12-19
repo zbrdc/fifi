@@ -719,6 +719,9 @@ impl StepModelHost for LoopStep<'static> {
     fn host_row_head(&self, row: usize) -> Result<(), EngError> {
         self.head(row, self.dq)
     }
+    fn host_softcap(&self) -> Option<f32> {
+        self.softcap
+    }
     fn host_verify_spec(&self) -> Option<&VerifySpecState> {
         self.verify_spec.as_ref()
     }

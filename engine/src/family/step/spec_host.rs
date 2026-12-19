@@ -256,6 +256,7 @@ impl VerifySpecState {
         head: &NativeWeight,
         m: usize,
         greedy_vocab: usize,
+        softcap: Option<f32>,
     ) -> Result<(), EngError> {
         let norm = Norm {
             d: self.hidden,
@@ -275,6 +276,15 @@ impl VerifySpecState {
         let y_range = self.logits.range(0, m * self.vocab * F32)?;
         io.ctx
             .matvec_native_invariant(io.stream, head, q8_range, y_range, m)?;
+        if let Some(cap) = softcap {
+            crate::family::step::stepper::apply_softcap_batched(
+                io.ctx,
+                io.stream,
+                y_range,
+                m * self.vocab,
+                cap,
+            )?;
+        }
         if greedy_vocab > 0 {
             io.ctx.argmax_rows(
                 io.stream,
@@ -473,6 +483,9 @@ pub(crate) trait StepModelHost: crate::family::step::recipe::Model {
     fn host_prepare_walk(&mut self);
     fn host_feed(&self, embed_rows: &[f32], m: usize, pos: usize) -> Result<(), EngError>;
     fn host_row_head(&self, row: usize) -> Result<(), EngError>;
+    fn host_softcap(&self) -> Option<f32> {
+        None
+    }
     fn host_verify_spec(&self) -> Option<&VerifySpecState>;
     fn host_verify_spec_mut(&mut self) -> Option<&mut VerifySpecState>;
     fn host_set_verify_active(&self, active: bool);
@@ -794,6 +807,7 @@ fn run_verify_spec_host<M: StepModelHost>(
                     model_ref.host_head(),
                     m,
                     greedy_vocab,
+                    model_ref.host_softcap(),
                 )?;
             #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
             test_stages::record(

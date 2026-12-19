@@ -551,7 +551,7 @@ pub(crate) fn score_arena_native_head_rows(
 }
 
 #[cfg(feature = "native-cuda")]
-fn apply_softcap_batched(
+pub(crate) fn apply_softcap_batched(
     ctx: &CudaContext,
     stream: &DeviceStream,
     logits: DeviceRange<'_>,
