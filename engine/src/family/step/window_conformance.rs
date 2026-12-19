@@ -15,14 +15,20 @@ pub(crate) enum WindowPath {
     FlashNextPooled,
     /// `NemotronStack::step_parts`.
     Nemotron35ExactBatch,
+    /// `BoltServe` -> `step_rows_drawn` -> `decode_rows_draw` -> `step_window` (Gemma4 CUDA).
+    Gemma4BoltWindow,
+    /// `Q36Executor` -> `step_rows` -> `decode_rows` -> `run_rows` (Qwen3.6 MLX resident).
+    Q36MlxWindow,
 }
 
 impl WindowPath {
-    pub(crate) const ALL: [WindowPath; 4] = [
+    pub(crate) const ALL: [WindowPath; 6] = [
         WindowPath::LoopStepCard,
         WindowPath::Q36ResidentWindow,
         WindowPath::FlashNextPooled,
         WindowPath::Nemotron35ExactBatch,
+        WindowPath::Gemma4BoltWindow,
+        WindowPath::Q36MlxWindow,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -31,6 +37,8 @@ impl WindowPath {
             WindowPath::Q36ResidentWindow => "q36_resident_window",
             WindowPath::FlashNextPooled => "flash_next_pooled",
             WindowPath::Nemotron35ExactBatch => "nemotron35_exact_batch",
+            WindowPath::Gemma4BoltWindow => "gemma4_bolt_window",
+            WindowPath::Q36MlxWindow => "q36_mlx_window",
         }
     }
 }
@@ -62,15 +70,15 @@ pub(crate) enum WindowConformance {
 /// path's class is the weakest class proven across its known geometries and checkpoints, so a
 /// dense-fixture `Exact` never upgrades the served pooled window.
 ///
-/// Width 1 is the one-row decode every parity probe compares against, hence `Exact` on all
-/// four paths. Widths 2..=8 are `Unverified` everywhere: the landed pooled measurement on the
+/// Width 1 is the one-row decode, the parity reference every probe compares against, hence
+/// `Exact` on all six paths. Widths 2..=8 are `Unverified` everywhere: the landed pooled measurement on the
 /// routed Qwen3.6-35B-A3B-Q4_K_M checkpoint (RTX 3090, 2026-12-17;
 /// `doc/reference/window-parity-sweep.md` pooled section and the `EXACT_BATCH_ROWS` doc in
 /// `step/mod.rs`) found 5 to 8 of 8 rows differing per session, max absolute logit difference
 /// 0.164 to 1.025, and 4 of 160 greedy flips, while the dense synthetic per-operation proof
-/// stays exact for 1..=8. The resident `run_window_body`, Flash-Next and Nemotron35 pooled
-/// routes have no landed receipt at all.
-const TABLE: [(WindowPath, [WindowConformance; EXACT_BATCH_ROWS]); 4] = [
+/// stays exact for 1..=8. The resident `run_window_body`, Flash-Next, Nemotron35, Gemma4 Bolt
+/// and Qwen3.6 MLX pooled routes have no landed receipt at all.
+const TABLE: [(WindowPath, [WindowConformance; EXACT_BATCH_ROWS]); 6] = [
     (
         WindowPath::LoopStepCard,
         unverified_above_one_row("pooled measured non-exact on routed Qwen3.6; no qualified bound"),
@@ -86,6 +94,14 @@ const TABLE: [(WindowPath, [WindowConformance; EXACT_BATCH_ROWS]); 4] = [
     (
         WindowPath::Nemotron35ExactBatch,
         unverified_above_one_row("no pooled receipt"),
+    ),
+    (
+        WindowPath::Gemma4BoltWindow,
+        unverified_above_one_row("no pooled receipt for the Gemma4 Bolt window"),
+    ),
+    (
+        WindowPath::Q36MlxWindow,
+        unverified_above_one_row("no pooled receipt for the Qwen3.6 MLX resident window"),
     ),
 ];
 
@@ -107,18 +123,6 @@ pub(crate) fn window_conformance(path: WindowPath, width: usize) -> WindowConfor
     TABLE[path as usize].1[width - 1]
 }
 
-/// Closed string lookup; an unknown name fails closed to `None`.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the string form of the closed path set for report consumers; host tests exercise it until a report parser lands"
-    )
-)]
-pub(crate) fn window_path_by_name(name: &str) -> Option<WindowPath> {
-    WindowPath::ALL.into_iter().find(|path| path.name() == name)
-}
-
 fn class_word(conformance: WindowConformance) -> &'static str {
     match conformance {
         WindowConformance::Exact => "exact",
@@ -133,7 +137,7 @@ fn class_word(conformance: WindowConformance) -> &'static str {
 pub(crate) fn window_conformance_summary() -> String {
     let mut lines = Vec::new();
     for path in WindowPath::ALL {
-        // (start, end, class word, first Unverified note) per run of equal classes.
+        // (start, end, class word, Unverified note) per run of equal class and note.
         let mut runs: Vec<(usize, usize, &'static str, Option<&'static str>)> = Vec::new();
         for width in 1..=EXACT_BATCH_ROWS {
             let conformance = window_conformance(path, width);
@@ -143,7 +147,9 @@ pub(crate) fn window_conformance_summary() -> String {
                 _ => None,
             };
             match runs.last_mut() {
-                Some((_, end, run_word, _)) if *run_word == word => *end = width,
+                Some((_, end, run_word, run_note)) if *run_word == word && *run_note == note => {
+                    *end = width
+                }
                 _ => runs.push((width, width, word, note)),
             }
         }
@@ -188,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn widths_outside_the_contract_and_unknown_names_fail_closed() {
+    fn widths_outside_the_contract_fail_closed() {
         for path in WindowPath::ALL {
             for width in [0, EXACT_BATCH_ROWS + 1, usize::MAX] {
                 assert_eq!(
@@ -198,11 +204,6 @@ mod tests {
                     }
                 );
             }
-        }
-        assert_eq!(window_path_by_name("not-a-path"), None);
-        assert_eq!(window_path_by_name(""), None);
-        for path in WindowPath::ALL {
-            assert_eq!(window_path_by_name(path.name()), Some(path));
         }
     }
 
@@ -231,6 +232,9 @@ mod tests {
     fn the_table_matches_exact_batch_rows() {
         assert_eq!(EXACT_BATCH_ROWS, 8);
         assert_eq!(TABLE.len(), WindowPath::ALL.len());
+        for (index, path) in WindowPath::ALL.into_iter().enumerate() {
+            assert_eq!(path as usize, index);
+        }
         for (index, (path, row)) in TABLE.iter().enumerate() {
             assert_eq!(*path, WindowPath::ALL[index]);
             assert_eq!(row.len(), EXACT_BATCH_ROWS);
@@ -248,7 +252,9 @@ mod tests {
             "loop_step_card: w1 exact; w2..=8 unverified (pooled measured non-exact on routed Qwen3.6; no qualified bound)\n\
              q36_resident_window: w1 exact; w2..=8 unverified (no landed receipt for run_window_body)\n\
              flash_next_pooled: w1 exact; w2..=8 unverified (no pooled receipt)\n\
-             nemotron35_exact_batch: w1 exact; w2..=8 unverified (no pooled receipt)"
+             nemotron35_exact_batch: w1 exact; w2..=8 unverified (no pooled receipt)\n\
+             gemma4_bolt_window: w1 exact; w2..=8 unverified (no pooled receipt for the Gemma4 Bolt window)\n\
+             q36_mlx_window: w1 exact; w2..=8 unverified (no pooled receipt for the Qwen3.6 MLX resident window)"
         );
     }
 }
