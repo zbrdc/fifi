@@ -18,6 +18,9 @@ use crate::{EngError, checkpoint_json::UniqueValue};
 
 const TEKKEN_JSON_MAX_BYTES: u64 = 64 << 20;
 
+/// The GGUF `tokenizer.ggml.pre` name the official Tekken v15 pattern corresponds to.
+pub(crate) const GGUF_PRE: &str = "tekken-num3";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpecialMode<'a> {
     /// Recognize every declared special token in the input.
@@ -36,6 +39,11 @@ pub struct TekkenTokenizer {
     vocab_size: u32,
     special_count: u32,
     special: BTreeMap<String, u32>,
+    /// Token texts in id order, used only to compare a GGUF's embedded metadata with the
+    /// official asset; the shared HF tokenizer remains the encoding engine.
+    expected_tokens: Vec<String>,
+    /// Derived byte-BPE merges, used only for the same compatibility comparison.
+    expected_merges: Vec<String>,
     reasoning_default: String,
     reasoning_values: BTreeSet<String>,
     tokenizer_json: Vec<u8>,
@@ -138,6 +146,12 @@ impl TekkenTokenizer {
         }
         let special_count_u32 =
             u32::try_from(special_count).map_err(|_| bad("special vocabulary exceeds u32"))?;
+        let token_count =
+            usize::try_from(declared).map_err(|_| bad("Tekken vocabulary exceeds host limits"))?;
+        let mut expected_tokens = vec![String::new(); token_count];
+        for (id, text) in &special_by_id {
+            expected_tokens[*id as usize] = text.clone();
+        }
         let builder = object(root.get("model_settings_builder"), "model_settings_builder")?;
         let reasoning = object(builder.get("reasoning_effort"), "reasoning_effort")?;
         let reasoning_default =
@@ -175,6 +189,7 @@ impl TekkenTokenizer {
             let id = special_count_u32
                 .checked_add(u32::try_from(rank).map_err(|_| bad("regular token ID exceeds u32"))?)
                 .ok_or_else(|| bad("regular token ID overflows u32"))?;
+            expected_tokens[special_count_u32 as usize + rank] = key.clone();
             if vocab_json.insert(key, Value::from(id)).is_some() {
                 return Err(bad(format!(
                     "duplicate tokenizer vocabulary key at rank {rank}"
@@ -182,6 +197,7 @@ impl TekkenTokenizer {
             }
         }
         let merges = build_merges(&vocab, &ranks, &table)?;
+        let expected_merges = merges.clone();
         let added: Vec<Value> = special_by_id
             .iter()
             .map(|(id, text)| {
@@ -265,6 +281,8 @@ impl TekkenTokenizer {
                 .map_err(|_| bad("Tekken vocabulary exceeds u32"))?,
             special_count: special_count_u32,
             special,
+            expected_tokens,
+            expected_merges,
             reasoning_default,
             reasoning_values,
             tokenizer_json,
@@ -290,6 +308,12 @@ impl TekkenTokenizer {
     }
     pub fn special_count(&self) -> u32 {
         self.special_count
+    }
+    pub(crate) fn expected_tokens(&self) -> &[String] {
+        &self.expected_tokens
+    }
+    pub(crate) fn expected_merges(&self) -> &[String] {
+        &self.expected_merges
     }
 
     /// The shared HF tokenizer parsed from the generated standard JSON.
@@ -449,17 +473,21 @@ fn serialize(value: &Value) -> Result<Vec<u8>, EngError> {
     serde_json::to_vec(value).map_err(|e| bad(format!("Tekken JSON serialization: {e}")))
 }
 
-/// Loads the official Tekken assets in `dir` into the shared tokenizer bundle
-/// with the canonical Mistral v15 template and protocol validation.
-pub(crate) fn bundle_from_tekken_dir_with_template(
-    dir: &Path,
-    protocol: ChatProtocol,
-    template: &str,
-) -> Result<TokenizerBundle, EngError> {
+/// Reads and validates the official Tekken v15 `tekken.json` in `dir`.
+fn load_official_tekken(dir: &Path) -> Result<(std::path::PathBuf, TekkenTokenizer), EngError> {
+    let dir = if dir.is_file() {
+        dir.parent().unwrap_or(dir)
+    } else {
+        dir
+    };
     crate::storage_guard::require_local(dir, "model tokenizer")?;
     let path = dir.join("tekken.json");
-    let metadata =
-        std::fs::metadata(&path).map_err(|e| bad(format!("read tekken.json metadata: {e}")))?;
+    let metadata = std::fs::metadata(&path).map_err(|e| {
+        bad(format!(
+            "official tekken.json is required in {} (pass its directory as tokenizer_dir; GGUF tokenizer metadata is compatibility metadata only): {e}",
+            dir.display()
+        ))
+    })?;
     if metadata.len() > TEKKEN_JSON_MAX_BYTES {
         return Err(EngError::MemoryPlan(format!(
             "tekken.json is {} bytes, limit is {TEKKEN_JSON_MAX_BYTES}",
@@ -468,6 +496,17 @@ pub(crate) fn bundle_from_tekken_dir_with_template(
     }
     let bytes = std::fs::read(&path).map_err(|e| bad(format!("read tekken.json: {e}")))?;
     let tekken = TekkenTokenizer::from_json(&bytes)?;
+    Ok((path, tekken))
+}
+
+/// Loads the official Tekken assets in `dir` into the shared tokenizer bundle
+/// with the canonical Mistral v15 template and protocol validation.
+pub(crate) fn bundle_from_tekken_dir_with_template(
+    dir: &Path,
+    protocol: ChatProtocol,
+    template: &str,
+) -> Result<TokenizerBundle, EngError> {
+    let (path, tekken) = load_official_tekken(dir)?;
     let note = format!(
         "tokenizer: built from the official Tekken v15 assets of {} ({} tokens)",
         path.display(),
@@ -477,6 +516,37 @@ pub(crate) fn bundle_from_tekken_dir_with_template(
         tekken.parts(template),
         Some(tekken.vocab_size()),
         vec![note],
+        protocol,
+    )
+}
+
+/// Builds the shared tokenizer bundle from the official Tekken v15 asset for a
+/// GGUF checkpoint: the embedded GGUF tokenizer metadata is compared with the
+/// official asset and any discrepancy is refused, never silently preferred.
+pub(crate) fn bundle_from_tekken_for_gguf(
+    gguf: &Path,
+    tokenizer_dir: &Path,
+    protocol: ChatProtocol,
+    template: &str,
+) -> Result<TokenizerBundle, EngError> {
+    let (path, tekken) = load_official_tekken(tokenizer_dir)?;
+    let gguf_tokenizer = crate::tokenizer::gguf::GgufTokenizer::read_alone(gguf)?;
+    let comparison = gguf_tokenizer.check_against_tekken(&tekken)?;
+    let notes = vec![
+        format!(
+            "tokenizer: built from the official Tekken v15 assets of {} ({} tokens); {comparison}",
+            path.display(),
+            tekken.vocab_size()
+        ),
+        format!(
+            "chat template: using the canonical {} protocol template",
+            protocol.name
+        ),
+    ];
+    TokenizerBundle::from_parts_for(
+        tekken.parts(template),
+        Some(tekken.vocab_size()),
+        notes,
         protocol,
     )
 }
@@ -688,5 +758,165 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bundle.vocab_size(), 262_144);
+    }
+
+    fn kv_string(key: &str, value: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        out.extend_from_slice(key.as_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        out.extend_from_slice(value.as_bytes());
+        out
+    }
+
+    fn kv_u32(key: &str, value: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        out.extend_from_slice(key.as_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&value.to_le_bytes());
+        out
+    }
+
+    fn kv_string_array(key: &str, values: &[String]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        out.extend_from_slice(key.as_bytes());
+        out.extend_from_slice(&9u32.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&(values.len() as u64).to_le_bytes());
+        for value in values {
+            out.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            out.extend_from_slice(value.as_bytes());
+        }
+        out
+    }
+
+    fn tekken_gguf(tokens: &[String], merges: &[String], eos: u32, pre: &str) -> Vec<u8> {
+        let kvs = vec![
+            kv_string("general.architecture", "nemochonk"),
+            kv_string("tokenizer.ggml.model", "gpt2"),
+            kv_string("tokenizer.ggml.pre", pre),
+            kv_string_array("tokenizer.ggml.tokens", tokens),
+            kv_string_array("tokenizer.ggml.merges", merges),
+            kv_u32("tokenizer.ggml.eos_token_id", eos),
+            kv_string("tokenizer.chat_template", "{{ messages[0]['content'] }}"),
+        ];
+        crate::tokenizer::gguf::tests::gguf_file(&kvs)
+    }
+
+    fn bundle_error(gguf: &Path, dir: &Path) -> String {
+        match bundle_from_tekken_for_gguf(
+            gguf,
+            dir,
+            super::super::protocol::ChatProtocol::GENERIC,
+            "{{ messages[0]['content'] }}",
+        ) {
+            Ok(_) => panic!("must refuse"),
+            Err(error) => error.describe(),
+        }
+    }
+
+    #[test]
+    fn gguf_serving_requires_the_official_tekken_asset_and_refuses_discrepancies() {
+        let tekken = TekkenTokenizer::from_json(&tiny_tekken()).unwrap();
+        let tokens = tekken.expected_tokens().to_vec();
+        let merges = tekken.expected_merges().to_vec();
+        let eos = tekken.special_id("</s>").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let write_gguf = |name: &str, bytes: Vec<u8>| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        std::fs::write(dir.path().join("tekken.json"), tiny_tekken()).unwrap();
+        let good = write_gguf("good.gguf", tekken_gguf(&tokens, &merges, eos, GGUF_PRE));
+        let bundle = bundle_from_tekken_for_gguf(
+            &good,
+            dir.path(),
+            super::super::protocol::ChatProtocol::GENERIC,
+            "{{ messages[0]['content'] }}",
+        )
+        .unwrap();
+        assert_eq!(bundle.vocab_size(), 262);
+        assert!(
+            bundle
+                .load_notes()
+                .iter()
+                .any(|note| note.contains("matches GGUF tokenizer metadata"))
+        );
+        // A GGUF file path as tokenizer_dir resolves to its directory.
+        assert!(
+            bundle_from_tekken_for_gguf(
+                &good,
+                &good,
+                super::super::protocol::ChatProtocol::GENERIC,
+                "{{ messages[0]['content'] }}",
+            )
+            .is_ok()
+        );
+
+        let empty = tempfile::tempdir().unwrap();
+        let missing = bundle_error(&good, empty.path());
+        assert!(
+            missing.contains("official tekken.json is required"),
+            "{missing}"
+        );
+        assert!(missing.contains("compatibility metadata only"), "{missing}");
+
+        let mut changed = tokens.clone();
+        changed[3] = "not-the-official-token".to_string();
+        let bad_tokens = write_gguf(
+            "bad-tokens.gguf",
+            tekken_gguf(&changed, &merges, eos, GGUF_PRE),
+        );
+        let error = bundle_error(&bad_tokens, dir.path());
+        assert!(
+            error.contains("tokenizer.ggml.tokens differs from the official tekken.json"),
+            "{error}"
+        );
+        assert!(error.contains("first difference at index 3"), "{error}");
+
+        let mut changed = tokens.clone();
+        changed.pop();
+        let short_tokens = write_gguf(
+            "short-tokens.gguf",
+            tekken_gguf(&changed, &merges, eos, GGUF_PRE),
+        );
+        let error = bundle_error(&short_tokens, dir.path());
+        assert!(
+            error.contains("GGUF has 261 entries, official has 262"),
+            "{error}"
+        );
+
+        let mut changed = merges.clone();
+        changed[0] = "not the official merge".to_string();
+        let bad_merges = write_gguf(
+            "bad-merges.gguf",
+            tekken_gguf(&tokens, &changed, eos, GGUF_PRE),
+        );
+        let error = bundle_error(&bad_merges, dir.path());
+        assert!(
+            error.contains("tokenizer.ggml.merges differs from the official tekken.json"),
+            "{error}"
+        );
+        assert!(error.contains("first difference at index 0"), "{error}");
+
+        let bad_eos = write_gguf(
+            "bad-eos.gguf",
+            tekken_gguf(&tokens, &merges, eos + 1, GGUF_PRE),
+        );
+        let error = bundle_error(&bad_eos, dir.path());
+        assert!(error.contains("tokenizer.ggml.eos_token_id="), "{error}");
+        assert!(error.contains("official tekken.json"), "{error}");
+
+        let bad_pre = write_gguf(
+            "bad-pre.gguf",
+            tekken_gguf(&tokens, &merges, eos, "tekken-num2"),
+        );
+        let error = bundle_error(&bad_pre, dir.path());
+        assert!(error.contains("not the official Tekken v15"), "{error}");
+        assert!(error.contains("tekken-num3"), "{error}");
     }
 }

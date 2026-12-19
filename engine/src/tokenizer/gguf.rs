@@ -199,6 +199,31 @@ fn template_tool_response_opener(tokens: &[String], types: &[i32], template: &st
         .map(|(_, id)| id)
 }
 
+fn compare_strings(label: &str, actual: &[String], expected: &[String]) -> Result<(), EngError> {
+    if actual == expected {
+        return Ok(());
+    }
+    let detail = match actual
+        .iter()
+        .zip(expected.iter())
+        .position(|(left, right)| left != right)
+    {
+        Some(at) => format!(
+            "first difference at index {at}: GGUF {:?} vs official {:?}",
+            actual.get(at),
+            expected.get(at)
+        ),
+        None => format!(
+            "GGUF has {} entries, official has {}",
+            actual.len(),
+            expected.len()
+        ),
+    };
+    Err(reject(format!(
+        "tokenizer.ggml.{label} differs from the official tekken.json: {detail}"
+    )))
+}
+
 fn reject(message: impl Into<String>) -> EngError {
     EngError::Checkpoint(format!("gguf tokenizer: {}", message.into()))
 }
@@ -485,6 +510,43 @@ impl GgufTokenizer {
         })
     }
 
+    /// Compares the GGUF tokenizer metadata with the official Tekken v15
+    /// asset. The official asset is authoritative; GGUF tokenizer metadata is
+    /// compatibility metadata and a discrepancy is refused by field.
+    pub(crate) fn check_against_tekken(
+        &self,
+        tekken: &crate::tokenizer::tekken::TekkenTokenizer,
+    ) -> Result<String, EngError> {
+        if self.kind != Kind::ByteLevel || self.pre != crate::tokenizer::tekken::GGUF_PRE {
+            return Err(reject(format!(
+                "tokenizer.ggml.model/pre is {:?}/{:?}, not the official Tekken v15 gpt2/{:?} layout",
+                self.kind,
+                self.pre,
+                crate::tokenizer::tekken::GGUF_PRE
+            )));
+        }
+        compare_strings("tokens", &self.tokens, tekken.expected_tokens())?;
+        compare_strings("merges", &self.merges, tekken.expected_merges())?;
+        for (key, actual, official_name) in [
+            ("bos_token_id", self.bos_id, "<s>"),
+            ("eos_token_id", Some(self.eos_id), "</s>"),
+            ("unknown_token_id", self.unk_id, "<unk>"),
+            ("padding_token_id", self.pad_id, "<pad>"),
+        ] {
+            let expected = tekken.special_id(official_name);
+            if actual != expected {
+                return Err(reject(format!(
+                    "GGUF tokenizer.ggml.{key}={actual:?} differs from the official tekken.json {official_name:?} id {expected:?}"
+                )));
+            }
+        }
+        Ok(format!(
+            "official Tekken v15 asset matches GGUF tokenizer metadata ({} tokens, {} merges, special ids agree)",
+            self.tokens.len(),
+            self.merges.len()
+        ))
+    }
+
     /// The ids that end generation when no `generation_config.json` names them.
     pub(crate) fn stop_ids(&self) -> Vec<u32> {
         stop_ids(
@@ -691,15 +753,6 @@ pub(crate) fn bundle_from_lone_gguf_for(
     protocol: super::protocol::ChatProtocol,
 ) -> Result<TokenizerBundle, EngError> {
     bundle_of(GgufTokenizer::read_alone(path)?, path, protocol)
-}
-
-pub(crate) fn bundle_from_lone_gguf_with_template(
-    path: &Path,
-    protocol: super::protocol::ChatProtocol,
-    template: &str,
-) -> Result<TokenizerBundle, EngError> {
-    let tokenizer = GgufTokenizer::read_alone(path)?;
-    bundle_of_with_template(tokenizer, path, protocol, Some(template))
 }
 
 fn bundle_of(

@@ -456,11 +456,18 @@ fn discover(args: &ModelServeArgs) -> Result<Discovered, StartupError> {
         kv_dtype: args.kv_dtype.clone(),
         ..Q36Options::default()
     });
+    let tokenizer_dir = args.tokenizer_dir.clone().unwrap_or_else(|| {
+        if family == nemochonk::FAMILY {
+            crate::family::gguf_select::directory_of(&args.model_dir)
+        } else {
+            default_tokenizer
+        }
+    });
     Ok(Discovered {
         family,
         weight_format,
         qwen36,
-        tokenizer_dir: args.tokenizer_dir.clone().unwrap_or(default_tokenizer),
+        tokenizer_dir,
     })
 }
 
@@ -740,7 +747,11 @@ fn vet(args: &ModelServeArgs) -> Result<Vetted, StartupError> {
         None
     };
     let model_path = embedded.as_deref().unwrap_or(&args.model_dir);
-    let tokenizer_path = embedded.as_deref().unwrap_or(&discovered.tokenizer_dir);
+    let tokenizer_path = if discovered.family == nemochonk::FAMILY {
+        &discovered.tokenizer_dir
+    } else {
+        embedded.as_deref().unwrap_or(&discovered.tokenizer_dir)
+    };
     let report = preflight_report(model_path, tokenizer_path, args, &discovered.family)?;
     refuse_unsupported(&args.model_dir, &report)?;
     Ok(Vetted {
@@ -795,13 +806,14 @@ pub(crate) fn build_config(args: &ModelServeArgs) -> Result<Config, StartupError
         discovered.family,
         discovered.weight_format,
     );
-    if embedded.is_some() {
+    if embedded.is_some() && discovered.family != nemochonk::FAMILY {
         eprintln!(
             "settings: embedded GGUF tokenizer; context and KV settings are set by the family"
         );
     } else if discovered.family == nemochonk::FAMILY {
         eprintln!(
-            "settings: official Tekken tokenizer assets from the checkpoint directory; context and KV settings are set by the family"
+            "settings: official Tekken tokenizer asset {}; context and KV settings are set by the family",
+            discovered.tokenizer_dir.join("tekken.json").display()
         );
     } else if discovered.qwen36.is_some() {
         eprintln!(
@@ -813,7 +825,9 @@ pub(crate) fn build_config(args: &ModelServeArgs) -> Result<Config, StartupError
     let mut config = config_from(&discovered, &args);
     if let Some(file) = embedded {
         config.engines[0].model_dir = file.clone();
-        config.engines[0].tokenizer_dir = file;
+        if discovered.family != nemochonk::FAMILY {
+            config.engines[0].tokenizer_dir = file;
+        }
     }
     Ok(config)
 }
@@ -1842,6 +1856,9 @@ mod tests {
             crate::tokenizer::gguf::tests::tiny_gguf(architecture, "gpt2", "raon"),
         )
         .expect("write");
+        if architecture == crate::family::nemochonk::ARCHITECTURE {
+            std::fs::write(dir.path().join("tekken.json"), "{}").expect("write tekken asset");
+        }
         dir
     }
 
@@ -1854,6 +1871,27 @@ mod tests {
             assert_eq!(discovered.family, *family, "{architecture}");
             assert_eq!(discovered.weight_format, "gguf");
         }
+    }
+
+    #[test]
+    fn nemochonk_resolves_the_official_tekken_asset_directory_for_both_model_forms() {
+        let dir = directory_of_architecture("nemochonk");
+        let file = dir.path().join("model.gguf");
+        let from_dir = discover(&args_for(dir.path())).expect("directory model");
+        assert_eq!(from_dir.tokenizer_dir, dir.path());
+        let from_file = discover(&args_for(&file)).expect("file model");
+        assert_eq!(from_file.tokenizer_dir, dir.path());
+        let external = tempfile::tempdir().expect("external tokenizer dir");
+        std::fs::write(external.path().join("tekken.json"), "{}").expect("write asset");
+        let args = ModelServeArgs {
+            tokenizer_dir: Some(external.path().to_path_buf()),
+            ..args_for(&file)
+        };
+        let discovered = discover(&args).expect("explicit official tokenizer dir");
+        assert_eq!(discovered.tokenizer_dir, external.path());
+        let config = super::config_from(&discovered, &args);
+        assert_eq!(config.engines[0].model_dir, file);
+        assert_eq!(config.engines[0].tokenizer_dir, external.path());
     }
 
     #[test]

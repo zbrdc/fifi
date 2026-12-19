@@ -11,9 +11,7 @@ use crate::{
         executor::SerialDecode, session::DecodeSession,
     },
     sched::worker::{ReadyNote, spawn_engine_noted},
-    tokenizer::{
-        gguf::bundle_from_lone_gguf_with_template, tekken::bundle_from_tekken_dir_with_template,
-    },
+    tokenizer::tekken::{bundle_from_tekken_dir_with_template, bundle_from_tekken_for_gguf},
     weights::{GgufWeights, MetaValue, shared_header},
 };
 
@@ -45,18 +43,24 @@ fn trained_context(file: &Path) -> Result<u32, EngError> {
 
 pub(crate) fn start_engine(
     model: &Path,
+    tokenizer_dir: &Path,
     requested_context: Option<u32>,
     ready_note: ReadyNote,
 ) -> Result<(StartedEngine, bool), EngError> {
     let backend = select_backend(model)?;
     let (bundle, trained) = match &backend {
         Backend::Gguf(file) => (
-            bundle_from_lone_gguf_with_template(file, NEMOCHONK_PROTOCOL, NEMOCHONK_TEMPLATE)?,
+            bundle_from_tekken_for_gguf(
+                file,
+                tokenizer_dir,
+                NEMOCHONK_PROTOCOL,
+                NEMOCHONK_TEMPLATE,
+            )?,
             trained_context(file)?,
         ),
         Backend::Checkpoint(directory) => (
             bundle_from_tekken_dir_with_template(
-                directory,
+                tokenizer_dir,
                 NEMOCHONK_PROTOCOL,
                 NEMOCHONK_TEMPLATE,
             )?,

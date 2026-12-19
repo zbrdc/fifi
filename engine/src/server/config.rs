@@ -412,25 +412,30 @@ pub(crate) fn check_sensenova_tokenizer_path(
     )))
 }
 
-/// NemoChonk always builds the tokenizer from the GGUF it loads. Accept the model path itself
-/// (the normal config convention), or the first shard for a file in a split set.
+/// NemoChonk reads the official Tekken v15 `tekken.json` for both backends. A model path, its
+/// first shard, or a GGUF path resolves to its directory; any other tokenizer path must be a
+/// directory holding `tekken.json`. GGUF tokenizer metadata is compatibility metadata only.
 pub(crate) fn check_nemochonk_tokenizer_path(
     model: &Path,
     tokenizer: &Path,
 ) -> Result<(), StartupError> {
-    if model == tokenizer || crate::family::gguf_select::first_shard(model) == tokenizer {
-        return Ok(());
-    }
-    if crate::family::nemochonk::serve::has_checkpoint(model) {
+    let dir = if tokenizer == model
+        || tokenizer == crate::family::gguf_select::first_shard(model)
+        || crate::family::gguf_select::is_gguf_file(tokenizer)
+        || crate::family::gguf_select::is_gguf(tokenizer)
+    {
+        crate::family::gguf_select::directory_of(tokenizer)
+    } else {
+        tokenizer.to_path_buf()
+    };
+    let asset = dir.join("tekken.json");
+    if !asset.is_file() {
         return Err(StartupError(format!(
-            "the {NEMOCHONK_FAMILY} family reads the official Tekken tokenizer assets from its checkpoint directory; use the model path instead of {}",
-            tokenizer.display()
+            "the {NEMOCHONK_FAMILY} family requires the official Tekken v15 asset {} (pass its directory as tokenizer_dir; embedded GGUF tokenizer metadata is compatibility metadata only)",
+            asset.display()
         )));
     }
-    Err(StartupError(format!(
-        "the {NEMOCHONK_FAMILY} family uses the embedded GGUF tokenizer; use the model path (or the first shard of the model) instead of {}",
-        tokenizer.display()
-    )))
+    Ok(())
 }
 
 impl EngineConfig {
@@ -559,6 +564,10 @@ impl Config {
                 ));
                 continue;
             }
+            if engine.family == NEMOCHONK_FAMILY {
+                engine.tokenizer_dir = crate::family::gguf_select::directory_of(&engine.model_dir);
+                continue;
+            }
             let gguf_path = crate::family::gguf_select::is_gguf_file(&engine.model_dir)
                 || crate::family::gguf_select::is_gguf(&engine.model_dir);
             if gguf_path {
@@ -582,10 +591,6 @@ impl Config {
                 } else {
                     engine.tokenizer_dir = resolved;
                 }
-                continue;
-            }
-            if crate::family::nemochonk::serve::has_checkpoint(&engine.model_dir) {
-                engine.tokenizer_dir = engine.model_dir.clone();
                 continue;
             }
             if engine.model_dir.is_dir() {
@@ -1678,6 +1683,53 @@ mod tests {
             );
             assert!(message(load(&with_option)).contains(refusal), "{member}");
         }
+    }
+
+    #[test]
+    fn a_nemochonk_entry_requires_the_official_tekken_asset_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model_dir = dir.path().join("model");
+        std::fs::create_dir(&model_dir).expect("mkdir model");
+        let file = model_dir.join("model.gguf");
+        std::fs::write(
+            &file,
+            crate::tokenizer::gguf::tests::tiny_gguf("nemochonk", "gpt2", "tekken-num3"),
+        )
+        .expect("write gguf");
+        let config = |tokenizer_dir: Option<PathBuf>| {
+            let mut engine = serde_json::json!({
+                "id": "nemochonk",
+                "family": "nemochonk",
+                "model_dir": file.clone(),
+            });
+            if let Some(tokenizer_dir) = tokenizer_dir {
+                engine["tokenizer_dir"] = serde_json::json!(tokenizer_dir);
+            }
+            serde_json::json!({
+                "listen": "127.0.0.1:8100",
+                "api_key_env": "ENGINESRV_KEY",
+                "engines": [engine],
+            })
+            .to_string()
+        };
+        let missing = message(load(&config(None)));
+        assert!(missing.contains("official Tekken v15 asset"), "{missing}");
+        assert!(missing.contains("tekken.json"), "{missing}");
+        assert!(missing.contains("compatibility metadata only"), "{missing}");
+        std::fs::write(model_dir.join("tekken.json"), "{}").expect("write asset");
+        let parsed = load(&config(None)).expect("model directory holds tekken.json");
+        assert_eq!(parsed.engines[0].tokenizer_dir, model_dir);
+        let external = tempfile::tempdir().expect("external tokenizer dir");
+        std::fs::write(external.path().join("tekken.json"), "{}").expect("write asset");
+        let parsed =
+            load(&config(Some(external.path().to_path_buf()))).expect("explicit tokenizer dir");
+        assert_eq!(parsed.engines[0].tokenizer_dir, external.path());
+        let wrong_file = dir.path().join("other.gguf");
+        let error = message(load(&config(Some(wrong_file))));
+        assert!(
+            error.contains("requires the official Tekken v15 asset"),
+            "{error}"
+        );
     }
 
     #[test]

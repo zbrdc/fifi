@@ -823,8 +823,9 @@ fn nemochonk_checks(
     use crate::family::NEMOCHONK_TEMPLATE;
     use crate::family::nemochonk::serve::{Backend, select_backend};
     use crate::server::config::check_nemochonk_tokenizer_path;
-    use crate::tokenizer::gguf::bundle_from_lone_gguf_with_template;
-    use crate::tokenizer::tekken::bundle_from_tekken_dir_with_template;
+    use crate::tokenizer::tekken::{
+        bundle_from_tekken_dir_with_template, bundle_from_tekken_for_gguf,
+    };
     use crate::weights::nemochonk_checkpoint::CheckpointManifest;
 
     checks.retain(|check| check.name != "tokenizer files");
@@ -839,13 +840,16 @@ fn nemochonk_checks(
         .map_err(|error| error.0)
         .and_then(|()| select_backend(model).map_err(|error| error.describe()))
         .and_then(|backend| match backend {
-            Backend::Gguf(path) => {
-                bundle_from_lone_gguf_with_template(&path, NEMOCHONK_PROTOCOL, NEMOCHONK_TEMPLATE)
-                    .map(|_| (true, path))
-                    .map_err(|error| error.describe())
-            }
+            Backend::Gguf(path) => bundle_from_tekken_for_gguf(
+                &path,
+                tokenizer,
+                NEMOCHONK_PROTOCOL,
+                NEMOCHONK_TEMPLATE,
+            )
+            .map(|_| (true, path))
+            .map_err(|error| error.describe()),
             Backend::Checkpoint(directory) => bundle_from_tekken_dir_with_template(
-                &directory,
+                tokenizer,
                 NEMOCHONK_PROTOCOL,
                 NEMOCHONK_TEMPLATE,
             )
@@ -870,7 +874,8 @@ fn nemochonk_checks(
                 "tokenizer files",
                 CheckStatus::Pass,
                 format!(
-                    "the Mistral v15 tokenizer is embedded in {} and its protocol markers validate",
+                    "the official Tekken v15 asset in {} matches the tokenizer metadata of {} and its protocol markers validate",
+                    tokenizer.display(),
                     path.display()
                 ),
             )
@@ -889,7 +894,7 @@ fn nemochonk_checks(
                 CheckStatus::Pass,
                 format!(
                     "the official Tekken v15 tokenizer of {} and its protocol markers validate",
-                    directory.display()
+                    tokenizer.display()
                 ),
             )
         }

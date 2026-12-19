@@ -1537,8 +1537,12 @@ fn start_nemochonk(
     _prefix_reuse: bool,
     ready_note: ReadyNote,
 ) -> Result<StartedEngine, EngError> {
-    let (started, _cuda) =
-        nemochonk::serve::start_engine(&config.model_dir, config.context_limit, ready_note)?;
+    let (started, _cuda) = nemochonk::serve::start_engine(
+        &config.model_dir,
+        &config.tokenizer_dir,
+        config.context_limit,
+        ready_note,
+    )?;
     let effective = shared_served_effective(
         "cpu",
         crate::capability::effective::Origin::Default,
