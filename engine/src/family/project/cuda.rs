@@ -319,9 +319,10 @@ impl CudaWeights {
         }
         let mut bytes = vec![0u8; buffer.bytes()];
         ctx.download(buffer, &mut bytes)?;
-        for chunk in bytes.chunks_exact_mut(4) {
-            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) * scale;
-            chunk.copy_from_slice(&v.to_le_bytes());
+        let (chunks, _) = bytes.as_chunks_mut::<4>();
+        for chunk in chunks {
+            let v = f32::from_le_bytes(*chunk) * scale;
+            *chunk = v.to_le_bytes();
         }
         *buffer = ctx.upload(&bytes)?;
         Ok(())

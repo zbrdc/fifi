@@ -1120,12 +1120,12 @@ fn start_muse_glimmer(
             false,
             None,
         );
-        return Ok(StartedEngine {
+        Ok(StartedEngine {
             engine,
             bundle: Arc::new(bundle),
             context_limit,
             effective,
-        });
+        })
     }
     #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
     {

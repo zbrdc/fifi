@@ -8388,6 +8388,7 @@ pub(crate) fn open_step_state_and_dormant_with_plan(
     Ok((state, Some(exec)))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn step_native_head_row(
     io: &StepIo<'_, Cuda>,
     output_norm: &DeviceBuffer,
