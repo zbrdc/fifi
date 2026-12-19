@@ -76,46 +76,54 @@ pub(super) fn require_single_process(cmd: &mut Command) -> Result<(), String> {
 
 #[cfg(all(test, target_arch = "x86_64", target_pointer_width = "64"))]
 #[test]
+#[allow(unsafe_code, reason = "probe fork refusal in the filtered child")]
 fn worker_set_contains_processes_but_allows_threads() {
-    // TODO(pr30-containment-probe): the qualification container has no python3,
-    // so this test returns without asserting the process filter. Replace the
-    // external probe with a re-exec/self-probe or another in-image child.
-    // Owner: supervisor/containment owner (standing lane).
-    if !Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_ok_and(|out| out.status.success())
-    {
-        eprintln!("SKIPPED worker_set_contains_processes_but_allows_threads: no python3 in PATH");
+    const CHILD: &str = "FIFI_CONTAINMENT_PROBE_CHILD";
+    const SENTINEL: &str = "CONTAINMENT_PROBE_OK";
+    if std::env::var_os(CHILD).is_some() {
+        // Runs inside the filtered child: fork and process spawn are refused,
+        // while creating a thread is allowed.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            unsafe { libc::_exit(1) };
+        }
+        assert_eq!(pid, -1, "fork must be refused by the process filter");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM),
+            "fork must fail with EPERM"
+        );
+        let spawn_error = Command::new("/bin/true")
+            .status()
+            .expect_err("process spawn must be refused by the process filter");
+        assert_eq!(
+            spawn_error.raw_os_error(),
+            Some(libc::EPERM),
+            "process spawn must fail with EPERM"
+        );
+        let joined = std::thread::spawn(|| 42u32).join().expect("thread join");
+        assert_eq!(joined, 42);
+        println!("{SENTINEL}");
         return;
     }
-    // Run the probes in the exec'd child, never in this test runner.
-    let mut cmd = Command::new("python3");
-    cmd.args([
-        "-c",
-        r#"
-import errno, os, threading
-results = []
-def probe():
-    for spawn in (os.fork, lambda: os.posix_spawn('/bin/true', ['true'], {})):
-        try:
-            pid = spawn()
-        except OSError as e:
-            results.append(e.errno)
-        else:
-            if not pid:
-                os._exit(0)
-            os.waitpid(pid, 0)
-            results.append(0)
-probe()
-t = threading.Thread(target=probe)
-t.start()
-t.join()
-if results != [errno.EPERM] * 4:
-    raise RuntimeError(results)
-"#,
-    ]);
+    // Re-exec this test in a filtered child, never in the test runner.
+    let selector =
+        "server::supervisor::containment::worker_set_contains_processes_but_allows_threads";
+    let mut cmd = Command::new(std::env::current_exe().expect("current test binary"));
+    cmd.args(["--exact", selector, "--nocapture"])
+        .env(CHILD, "1");
     require_single_process(&mut cmd).unwrap();
-    assert!(cmd.status().unwrap().success());
+    let output = cmd.output().expect("filtered child test run");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "filtered child failed: {text}");
+    assert!(text.contains(SENTINEL), "sentinel missing: {text}");
+    assert!(
+        text.contains("1 passed"),
+        "filtered child ran zero tests: {text}"
+    );
     assert!(Command::new("/bin/true").status().unwrap().success());
 }
