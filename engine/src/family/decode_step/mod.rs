@@ -30,7 +30,6 @@ pub(crate) enum ChunkVerdict {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::family::prompt_feed::{FeedPiece, PrefillPath, feed_prompt_rows};
 
     #[test]
