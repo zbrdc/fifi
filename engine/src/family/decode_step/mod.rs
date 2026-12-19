@@ -3,7 +3,6 @@
 //! cache form, the chunk-gate verdict). A child supplies its kernels and its state; what the host
 //! does around a graph launch is here, once.
 
-use crate::EngError;
 pub(crate) use crate::family::step_dims::KvMode;
 
 /// The typed verdict of the chunk gate: whether `feed_rows` may run the chunk path for this
@@ -29,80 +28,10 @@ pub(crate) enum ChunkVerdict {
     NoArena,
 }
 
-/// The numeric path of a chunked prefill. A saved prefix restores only under the path that built
-/// it: a restore under `Chunked(n)` matches a full recompute only within the chunk-parity
-/// tolerance, and only the `Steps` path is bitwise.
-#[allow(
-    dead_code,
-    reason = "shared resident prefill path used by MLX resident executors and host tests"
-)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PrefillPath {
-    /// One-token steps (the default).
-    Steps,
-    /// Chunks of this many rows (`plan_prefill`).
-    Chunked(u32),
-}
-
-#[allow(
-    dead_code,
-    reason = "shared resident prefill path used by MLX resident executors and host tests"
-)]
-impl PrefillPath {
-    /// The path of a planned chunk size. A size of one is a one-token step, so it gives `Steps`.
-    /// This is the one place that decides the path: `feed_rows` and `prefill_path` both use it.
-    pub(crate) fn of(chunk: Option<u32>) -> Self {
-        chunk
-            .filter(|&size| size > 1)
-            .map_or(Self::Steps, Self::Chunked)
-    }
-}
-
-/// One prompt-feed unit produced by [`feed_prompt_rows`].
-#[allow(
-    dead_code,
-    reason = "shared resident prompt-feed unit consumed by MLX resident executors and host tests"
-)]
-pub(crate) enum FeedPiece<'a> {
-    /// One row on the per-token prompt path.
-    Single(u32),
-    /// A multi-row chunk with the planned chunk width.
-    Chunk { rows: &'a [u32], width: u32 },
-}
-
-/// Feeds `tokens` under the planned chunk path. A single-row piece takes the per-token prompt
-/// path; a multi-row piece goes to the family's chunk path with the planned width. The family
-/// owns its decoder call, recurrent/attention state, position handling, page-set lifecycle and
-/// test observation through `visit`.
-#[allow(
-    dead_code,
-    reason = "shared resident prompt feeder used by MLX resident executors and host tests"
-)]
-pub(crate) fn feed_prompt_rows(
-    tokens: &[u32],
-    chunk: Option<u32>,
-    mut visit: impl FnMut(FeedPiece<'_>) -> Result<(), EngError>,
-) -> Result<(), EngError> {
-    let PrefillPath::Chunked(size) = PrefillPath::of(chunk) else {
-        for &token in tokens {
-            visit(FeedPiece::Single(token))?;
-        }
-        return Ok(());
-    };
-    let width = usize::try_from(size)
-        .map_err(|_| EngError::MemoryPlan("the chunk size exceeds the platform size".into()))?;
-    for rows in tokens.chunks(width) {
-        match rows {
-            &[token] => visit(FeedPiece::Single(token))?,
-            _ => visit(FeedPiece::Chunk { rows, width: size })?,
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::family::prompt_feed::{FeedPiece, PrefillPath, feed_prompt_rows};
 
     #[test]
     fn prefill_path_treats_one_and_none_as_single_steps() {

@@ -9,11 +9,11 @@ use super::{Q36Executor, Result};
 use crate::{
     EngError,
     family::{
-        decode_step::PrefillPath,
         kv_disk::{
             DiskOwner, DiskParts, FamilyContract, HostStoreDisk, LoadIdentity, SlabLayout,
             SlotBytes, SnapshotView, VecFamily, bounded_by_cap, default_host_budget, plan_tier,
         },
+        prompt_feed::PrefillPath,
         qwen::qwen36::{
             resident::{
                 state::{

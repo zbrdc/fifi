@@ -80,10 +80,10 @@ use crate::family::prefill::mlx::PREFILL_CANDIDATES;
 use crate::{
     EngError,
     family::{
-        decode_step::{FeedPiece, PrefillPath, feed_prompt_rows},
         executor::{ExecutorOps, GenerationState, impl_serial_score},
         mlx_budget::DeviceBudget,
         mlx_report::{MlxExecutionPlan, MlxPrefillMemory, PrefillReason},
+        prompt_feed::{FeedPiece, PrefillPath, feed_prompt_rows},
         qwen::qwen36::{
             host::HostShape,
             host_load::HostWeights,
@@ -213,7 +213,7 @@ pub(crate) struct Q36Session {
 
 /// The model side of one call: the decoder, the native state of the session, and the chunk size
 /// of the batched prefill. `Q36Executor::split` builds one value per call.
-struct Q36Step<'a> {
+pub(crate) struct Q36Step<'a> {
     decoder: &'a mut ResidentDecoder<'static>,
     state: &'a mut ResidentState,
     first_logits: Option<Vec<f32>>,
@@ -861,7 +861,7 @@ fn context_cache_bytes(shape: &HostShape, rules: &Q36Rules) -> Result<u64> {
 
 /// Resolves the global automatic session target to the count the aggregate session cap funds:
 /// one full context stays available and each extra session costs its fixed recurrent state.
-fn mlx_funded_session_count(shape: &HostShape, rules: &Q36Rules) -> Result<usize, EngError> {
+fn mlx_funded_session_count(shape: &HostShape, rules: &Q36Rules) -> Result<usize> {
     if shape.dense_inter.is_some() || !rules.compile {
         return Ok(1);
     }

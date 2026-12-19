@@ -78,10 +78,10 @@ use super::{
 use crate::{
     EngError,
     family::{
-        decode_step::{FeedPiece, PrefillPath, feed_prompt_rows},
         executor::{ExecutorOps, GenerationState, impl_serial_score},
         mlx_budget::{DeviceBudget, PRESSURE_MARGIN},
         mlx_report::{MlxExecutionPlan, MlxPrefillMemory, PrefillReason},
+        prompt_feed::{FeedPiece, PrefillPath, feed_prompt_rows},
         session::{
             DecodeSession, Limits, PrefixSlot, SaveKind, SnapshotBudget, StoreLimits, TokenStepper,
             check_prompt,
