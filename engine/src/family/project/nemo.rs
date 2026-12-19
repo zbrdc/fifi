@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::{
     EngError,
+    family::nemochonk::{FfnKind, MixerKind, weights::Geometry},
     weights::{
-        ExpertSlice, GgufExpertIndex, GgufHeader, GgufWeights, LocatorError,
+        ExpertSlice, GgufExpertIndex, GgufHeader, GgufType, GgufWeights, LocatorError,
         nemochonk_checkpoint::CheckpointManifest,
     },
 };
@@ -16,6 +17,212 @@ use super::{
     checkpoint::{CheckpointMatrix, CheckpointProjector, MatrixKind, RowPermutation},
     gguf::{GgufMatrix, GgufProjector},
 };
+
+/// Host bytes kept free beside the CUDA stream banks for the temporary prefetch
+/// buffer and allocator overhead.
+pub(crate) const CUDA_HOST_STAGING_RESERVE: u64 = 256 << 20;
+
+/// Bytes of one MXFP4 expert slice in the GGUF block layout: 32 values pack into 16
+/// bytes plus one UE8M0 scale byte (17 bytes per 32-value block).
+pub(crate) fn mxfp4_slice_bytes(
+    rows: usize,
+    cols: usize,
+    x_len: usize,
+    name: &str,
+) -> Result<usize, EngError> {
+    if rows == 0 || cols == 0 || !cols.is_multiple_of(32) || x_len != cols {
+        return Err(EngError::BadRequest(format!(
+            "nemochonk cuda: expert tensor {name} slice {rows}x{cols} needs {cols} inputs, got {x_len}"
+        )));
+    }
+    let row_bytes = (cols / 32)
+        .checked_mul(17)
+        .ok_or_else(|| EngError::MemoryPlan("nemochonk cuda: row overflow".into()))?;
+    rows.checked_mul(row_bytes)
+        .ok_or_else(|| EngError::MemoryPlan("nemochonk cuda: slice overflow".into()))
+}
+
+/// Device-budget arithmetic of the NemoChonk CUDA expert tier, shared by the loader
+/// and the header-only admission planner so both size the same tiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CudaDemandGeometry {
+    pub(crate) moe_layers: usize,
+    pub(crate) layer_bytes: u64,
+    pub(crate) scratch_bytes: u64,
+    pub(crate) bank_plan: crate::expert_tier::StreamBankPlan,
+    pub(crate) part_bytes: [usize; 2],
+}
+
+pub(crate) fn cuda_demand_geometry(
+    moe_layers: usize,
+    expert_ff: usize,
+    latent: usize,
+    experts: usize,
+    top_k: usize,
+) -> Result<CudaDemandGeometry, EngError> {
+    if moe_layers == 0
+        || expert_ff == 0
+        || latent == 0
+        || experts == 0
+        || top_k == 0
+        || top_k > experts
+    {
+        return Err(EngError::BadRequest(
+            "nemochonk cuda: invalid dense or expert geometry".into(),
+        ));
+    }
+    let up_bytes = mxfp4_slice_bytes(expert_ff, latent, latent, "ffn_up_exps")?;
+    let down_bytes = mxfp4_slice_bytes(latent, expert_ff, expert_ff, "ffn_down_exps")?;
+    let part_bytes = [up_bytes, down_bytes];
+    let max_dim = expert_ff.max(latent);
+    let scratch_values = top_k
+        .checked_mul(max_dim)
+        .ok_or_else(|| EngError::MemoryPlan("nemochonk cuda: scratch geometry overflow".into()))?;
+    let scratch_bytes = scratch_values
+        .checked_mul(4)
+        .ok_or_else(|| EngError::MemoryPlan("nemochonk cuda: scratch byte overflow".into()))?;
+    let align = crate::expert_tier::STREAM_PAYLOAD_ALIGNMENT;
+    let aligned_up = up_bytes
+        .checked_next_multiple_of(align)
+        .ok_or_else(|| EngError::MemoryPlan("nemochonk cuda: stream alignment overflow".into()))?;
+    let aligned_down = down_bytes
+        .checked_next_multiple_of(align)
+        .ok_or_else(|| EngError::MemoryPlan("nemochonk cuda: stream alignment overflow".into()))?;
+    let bank_bytes =
+        top_k
+            .checked_mul(aligned_up.checked_add(aligned_down).ok_or_else(|| {
+                EngError::MemoryPlan("nemochonk cuda: stream bank overflow".into())
+            })?)
+            .ok_or_else(|| EngError::MemoryPlan("nemochonk cuda: stream bank overflow".into()))?;
+    let bank_bytes_u64 = u64::try_from(bank_bytes)
+        .map_err(|_| EngError::MemoryPlan("nemochonk cuda: stream bank overflow".into()))?;
+    // The shared bank plan reserves metadata plus one temporary payload per slot;
+    // twice the bank plus a MiB keeps both the metadata and payload checks clear.
+    let bank_scratch = bank_bytes
+        .checked_add(1 << 20)
+        .and_then(|bytes| bytes.checked_mul(2))
+        .ok_or_else(|| EngError::MemoryPlan("nemochonk cuda: stream scratch overflow".into()))?;
+    let bank_plan = crate::expert_tier::StreamBankPlan::new(
+        bank_bytes_u64,
+        0,
+        u64::try_from(bank_scratch)
+            .map_err(|_| EngError::MemoryPlan("nemochonk cuda: stream scratch overflow".into()))?,
+    )?;
+    let layer_bytes = part_bytes
+        .iter()
+        .try_fold(0u64, |sum, &bytes| sum.checked_add(bytes as u64))
+        .and_then(|one| one.checked_mul(experts as u64))
+        .ok_or_else(|| {
+            EngError::MemoryPlan("nemochonk cuda: resident layer size overflow".into())
+        })?;
+    Ok(CudaDemandGeometry {
+        moe_layers,
+        layer_bytes,
+        scratch_bytes: u64::try_from(scratch_bytes)
+            .map_err(|_| EngError::MemoryPlan("nemochonk cuda: scratch byte overflow".into()))?,
+        bank_plan,
+        part_bytes,
+    })
+}
+
+/// Dense GGUF tensors the CUDA projector uploads: the loader and the admission
+/// planner read this same role list from the header and geometry.
+pub(crate) fn cuda_dense_names_for(header: &GgufHeader, geometry: &Geometry) -> Vec<String> {
+    fn push(header: &GgufHeader, name: &str, names: &mut Vec<String>) {
+        let Some(tensor) = header.tensor(name) else {
+            return;
+        };
+        let dims = tensor.dims();
+        let cols = dims.first().copied().unwrap_or(0);
+        let rows = dims.get(1).copied().unwrap_or(1);
+        // Shared tiled Q8_0 projection needs 8-row groups and 256-value k tiles;
+        // off-grid or unsupported dense tensors stay on the host projector.
+        let eligible = match tensor.ggml_type() {
+            GgufType::F32 => true,
+            GgufType::Q80 => rows.is_multiple_of(8) && cols.is_multiple_of(256) && cols <= 32_768,
+            _ => false,
+        };
+        if eligible {
+            names.push(name.to_owned());
+        }
+    }
+    let mut names = Vec::new();
+    push(header, "output.weight", &mut names);
+    for (block, plan) in geometry.blocks.iter().enumerate() {
+        let prefix = format!("blk.{block}.");
+        let suffix = |name: &str| format!("{prefix}{name}");
+        match plan.mixer {
+            MixerKind::Gdp => {
+                for name in [
+                    "attn_q.weight",
+                    "attn_k.weight",
+                    "attn_v.weight",
+                    "attn_output.weight",
+                    "attn_gate.weight",
+                    "ssm_alpha.weight",
+                    "ssm_beta.weight",
+                ] {
+                    push(header, &suffix(name), &mut names);
+                }
+            }
+            MixerKind::SparseAttention => {
+                for name in [
+                    "attn_q.weight",
+                    "attn_k.weight",
+                    "attn_v.weight",
+                    "attn_output.weight",
+                    "indexer.attn_k.weight",
+                    "indexer.attn_q_b.weight",
+                    "indexer.proj.weight",
+                ] {
+                    push(header, &suffix(name), &mut names);
+                }
+            }
+        }
+        match plan.ffn {
+            FfnKind::None => {}
+            FfnKind::Dense => {
+                push(header, &suffix("ffn_up.weight"), &mut names);
+                push(header, &suffix("ffn_down.weight"), &mut names);
+            }
+            FfnKind::Moe => {
+                for name in [
+                    "ffn_gate_inp.weight",
+                    "ffn_latent_down.weight",
+                    "ffn_latent_up.weight",
+                    "ffn_up_shexp.weight",
+                    "ffn_down_shexp.weight",
+                ] {
+                    push(header, &suffix(name), &mut names);
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Device bytes of the dense tensors the CUDA projector uploads. Every eligible
+/// tensor is F32 or a tile-aligned Q8_0, whose tiled device bytes equal its stored
+/// bytes (the projector's default Tiled layout performs no promotion).
+pub(crate) fn cuda_dense_device_bytes(
+    header: &GgufHeader,
+    geometry: &Geometry,
+) -> Result<u64, EngError> {
+    let mut total = 0u64;
+    for name in cuda_dense_names_for(header, geometry) {
+        let tensor = header.tensor(&name).ok_or_else(|| {
+            EngError::Checkpoint(format!(
+                "nemochonk cuda: tensor {name} is in the header roles"
+            ))
+        })?;
+        let bytes =
+            crate::weights::gguf_tensor_native_bytes(&name, tensor.ggml_type(), tensor.dims())?;
+        total = total.checked_add(bytes).ok_or_else(|| {
+            EngError::MemoryPlan("nemochonk cuda: dense bytes overflow u64".into())
+        })?;
+    }
+    Ok(total)
+}
 
 #[derive(Debug, Clone)]
 pub(crate) enum NemoMatrix {
@@ -318,10 +525,11 @@ mod cuda_state {
     use std::collections::BTreeMap;
 
     use super::*;
+    use super::{CUDA_HOST_STAGING_RESERVE, cuda_demand_geometry};
     use crate::{
         expert_tier::{
             CudaBankLease, CudaStreamBanks, ExpertId, ExpertPayload, ExpertPayloadSource,
-            ExpertPayloadView, GpuExpertStore, GpuLayerPlan, Placement, Residency, StreamBankPlan,
+            ExpertPayloadView, GpuExpertStore, GpuLayerPlan, Placement, Residency,
             place_gpu_layers, vram_headroom_for_total,
         },
         family::expert_bank::pinned_region::read_pinned_buf,
@@ -342,9 +550,6 @@ mod cuda_state {
 
     /// Bytes read per pinned-layer allocation step, matching the shared pinned readers.
     const PINNED_FILL_CHUNK: usize = 64 << 20;
-    /// Host bytes kept free beside the pinned layers for the temporary prefetch buffer and
-    /// allocator overhead.
-    const HOST_STAGING_RESERVE: u64 = 256 << 20;
 
     struct PrefetchedPart {
         key: (ExpertId, usize),
@@ -787,47 +992,13 @@ mod cuda_state {
                     "nemochonk cuda: invalid dense or expert geometry".into(),
                 ));
             }
-            let up_bytes = mxfp4_slice_bytes(expert_ff, latent, latent, "ffn_up_exps")?;
-            let down_bytes = mxfp4_slice_bytes(latent, expert_ff, expert_ff, "ffn_down_exps")?;
-            let part_bytes = [up_bytes, down_bytes];
-            let max_dim = expert_ff.max(latent);
-            let scratch_values = top_k.checked_mul(max_dim).ok_or_else(|| {
-                EngError::MemoryPlan("nemochonk cuda: scratch geometry overflow".into())
-            })?;
-            let scratch_bytes = scratch_values.checked_mul(4).ok_or_else(|| {
+            let cuda = cuda_demand_geometry(index.layers(), expert_ff, latent, experts, top_k)?;
+            let part_bytes = cuda.part_bytes;
+            let scratch_bytes = usize::try_from(cuda.scratch_bytes).map_err(|_| {
                 EngError::MemoryPlan("nemochonk cuda: scratch byte overflow".into())
             })?;
-            let align = CudaStreamBanks::PAYLOAD_ALIGNMENT;
-            let aligned_up = up_bytes.checked_next_multiple_of(align).ok_or_else(|| {
-                EngError::MemoryPlan("nemochonk cuda: stream alignment overflow".into())
-            })?;
-            let aligned_down = down_bytes.checked_next_multiple_of(align).ok_or_else(|| {
-                EngError::MemoryPlan("nemochonk cuda: stream alignment overflow".into())
-            })?;
-            let bank_bytes = top_k
-                .checked_mul(aligned_up.checked_add(aligned_down).ok_or_else(|| {
-                    EngError::MemoryPlan("nemochonk cuda: stream bank overflow".into())
-                })?)
-                .ok_or_else(|| {
-                    EngError::MemoryPlan("nemochonk cuda: stream bank overflow".into())
-                })?;
-            let bank_bytes_u64 = u64::try_from(bank_bytes)
-                .map_err(|_| EngError::MemoryPlan("nemochonk cuda: stream bank overflow".into()))?;
-            // The shared bank plan reserves metadata plus one temporary payload per slot;
-            // twice the bank plus a MiB keeps both the metadata and payload checks clear.
-            let bank_scratch = bank_bytes
-                .checked_add(1 << 20)
-                .and_then(|bytes| bytes.checked_mul(2))
-                .ok_or_else(|| {
-                    EngError::MemoryPlan("nemochonk cuda: stream scratch overflow".into())
-                })?;
-            let plan = StreamBankPlan::new(
-                bank_bytes_u64,
-                0,
-                u64::try_from(bank_scratch).map_err(|_| {
-                    EngError::MemoryPlan("nemochonk cuda: stream scratch overflow".into())
-                })?,
-            )?;
+            let plan = cuda.bank_plan;
+            let layer_bytes = cuda.layer_bytes;
             let dense = CudaProjector::new()?;
             let names: Vec<&str> = dense_names.iter().map(String::as_str).collect();
             let options = LoadOptions {
@@ -852,14 +1023,10 @@ mod cuda_state {
                 part_bytes,
                 banks: &mut resident,
             };
-            let moe_layers: Vec<u32> = (0..source.index.layers() as u32).collect();
-            let layer_bytes = part_bytes
-                .iter()
-                .try_fold(0u64, |sum, &bytes| sum.checked_add(bytes as u64))
-                .and_then(|one| one.checked_mul(experts as u64))
-                .ok_or_else(|| {
-                    EngError::MemoryPlan("nemochonk cuda: resident layer size overflow".into())
-                })?;
+            let moe_layers: Vec<u32> = (0..u32::try_from(cuda.moe_layers).map_err(|_| {
+                EngError::BadRequest("nemochonk cuda: MoE layer count overflow".into())
+            })?)
+                .collect();
             let residency = place_gpu_layers(
                 GpuLayerPlan::Auto,
                 &moe_layers,
@@ -879,7 +1046,7 @@ mod cuda_state {
                 Ok(facts) => HostMemory::of(&facts)
                     .payload_spare()
                     .saturating_sub(plan.host_bytes())
-                    .saturating_sub(HOST_STAGING_RESERVE),
+                    .saturating_sub(CUDA_HOST_STAGING_RESERVE),
                 Err(error) => {
                     eprintln!(
                         "nemochonk cuda: host memory is unreadable ({error:?}); non-resident layers are read from disk"
@@ -1180,26 +1347,6 @@ mod cuda_state {
                 .collect(),
         })
     }
-
-    /// Bytes of one MXFP4 expert slice in the GGUF block layout: 32 values pack into 16
-    /// bytes plus one UE8M0 scale byte (17 bytes per 32-value block).
-    pub(super) fn mxfp4_slice_bytes(
-        rows: usize,
-        cols: usize,
-        x_len: usize,
-        name: &str,
-    ) -> Result<usize, EngError> {
-        if rows == 0 || cols == 0 || !cols.is_multiple_of(32) || x_len != cols {
-            return Err(EngError::BadRequest(format!(
-                "nemochonk cuda: expert tensor {name} slice {rows}x{cols} needs {cols} inputs, got {x_len}"
-            )));
-        }
-        let row_bytes = (cols / 32)
-            .checked_mul(17)
-            .ok_or_else(|| EngError::MemoryPlan("nemochonk cuda: row overflow".into()))?;
-        rows.checked_mul(row_bytes)
-            .ok_or_else(|| EngError::MemoryPlan("nemochonk cuda: slice overflow".into()))
-    }
 }
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -1213,7 +1360,7 @@ fn backend_missing(name: &str) -> EngError {
 
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod tests {
-    use super::cuda_state::{choose_host_pinned_layers, mxfp4_slice_bytes};
+    use super::{cuda_state::choose_host_pinned_layers, mxfp4_slice_bytes};
 
     #[test]
     fn host_pinned_layers_follow_the_shared_rung_and_host_budget() {

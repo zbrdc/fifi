@@ -25,6 +25,9 @@ use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::mem::moe_evict::{HARD_MAX_EVICT_PCT, MoeEvictConfig};
 use crate::family::mem::{DEVICE, hybrid_kv};
 use crate::family::minicpm::minicpm5::{self, MiniCPM5Spec};
+use crate::family::project::nemo::{
+    CUDA_HOST_STAGING_RESERVE, cuda_demand_geometry, cuda_dense_device_bytes,
+};
 use crate::family::qwen::qwen36::settings::{
     Activation, KvDtype, ROTARY_DIM, SlotRequest, cache_growth_per_position, check_weight_format,
     delta_state_bytes, parse_kv_dtype,
@@ -1828,29 +1831,41 @@ fn plan_minicpm5_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, St
     plan_minicpm5_from_parts(engine, model.header(), model.spec(), resolved)
 }
 
+fn nemochonk_cuda_enabled() -> bool {
+    cfg!(all(feature = "native-cuda", target_os = "linux"))
+}
+
 fn plan_nemochonk_demand(
     engine: &EngineConfig,
     budget: PhysicalAdmissionBudget,
 ) -> Result<RuntimeMemoryDemand, String> {
-    if nemochonk::serve::has_checkpoint(&engine.model_dir) {
-        return plan_nemochonk_checkpoint_demand(engine, budget);
+    plan_nemochonk_demand_with_cuda(engine, budget, nemochonk_cuda_enabled())
+}
+
+fn plan_nemochonk_demand_with_cuda(
+    engine: &EngineConfig,
+    budget: PhysicalAdmissionBudget,
+    cuda_enabled: bool,
+) -> Result<RuntimeMemoryDemand, String> {
+    match nemochonk::serve::select_backend(&engine.model_dir).map_err(|e| map_eng_err(engine, e))? {
+        nemochonk::serve::Backend::Gguf(path) => {
+            plan_nemochonk_gguf_demand(engine, &path, budget, cuda_enabled)
+        }
+        nemochonk::serve::Backend::Checkpoint(directory) => {
+            plan_nemochonk_checkpoint_demand_at(engine, &directory, budget)
+        }
     }
-    let path =
-        nemochonk::serve::select_gguf(&engine.model_dir).map_err(|e| map_eng_err(engine, e))?;
-    let (weights, files) = resolve_single_or_split_gguf_any_type(&path, nemochonk::weights::LIMITS)
+}
+
+fn plan_nemochonk_gguf_demand(
+    engine: &EngineConfig,
+    path: &Path,
+    budget: PhysicalAdmissionBudget,
+    cuda_enabled: bool,
+) -> Result<RuntimeMemoryDemand, String> {
+    let (weights, files) = resolve_single_or_split_gguf_any_type(path, nemochonk::weights::LIMITS)
         .map_err(|e| map_eng_err(engine, e))?;
     require_nonempty_files(engine, &files)?;
-    let header = weights.header();
-    // The host path keeps dense matrices in their stored GGUF representation;
-    // do not apply the GPU planner's Q8_0 promotion estimate.
-    let no_promotion: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    let (dense_bytes, expert_bytes, expansion, _, _) =
-        account_gguf_split_tensors(header, Some(&no_promotion), &[], false)
-            .map_err(|e| map_eng_err(engine, e))?;
-    let total_weight_bytes = dense_bytes.saturating_add(expert_bytes);
-    // Validate the header metadata, support bounds and preview plan without
-    // building typed weights or reading small vectors; the engine builds the
-    // typed weights once when the worker starts.
     let geometry =
         nemochonk::weights::validate_metadata(&weights).map_err(|e| map_eng_err(engine, e))?;
     let trained_context = u32::try_from(geometry.context).map_err(|_| {
@@ -1865,42 +1880,174 @@ fn plan_nemochonk_demand(
     let limit = bounded_context(nemochonk::FAMILY, engine.context_limit, trained_context)
         .map_err(|e| map_eng_err(engine, e))?;
     let state_bytes = nemochonk::step::state_bytes_at(&geometry, limit as usize);
-    let host_demand = total_weight_bytes
-        .saturating_add(expansion)
-        .saturating_add(state_bytes);
-    if let Some(host_avail) = budget.host_available_bytes
-        && host_avail < host_demand
+    plan_nemochonk_gguf_parts(
+        engine,
+        weights.header(),
+        &geometry,
+        state_bytes,
+        files,
+        budget,
+        cuda_enabled,
+    )
+}
+
+fn plan_nemochonk_gguf_parts(
+    engine: &EngineConfig,
+    header: &GgufHeader,
+    geometry: &nemochonk::weights::Geometry,
+    state_bytes: u64,
+    files: ResolvedFileSet,
+    budget: PhysicalAdmissionBudget,
+    cuda_enabled: bool,
+) -> Result<RuntimeMemoryDemand, String> {
+    let no_promotion: HashSet<&str> = HashSet::new();
+    if !cuda_enabled {
+        let (dense_bytes, expert_bytes, expansion, _, _) =
+            account_gguf_split_tensors(header, Some(&no_promotion), &[], false)
+                .map_err(|e| map_eng_err(engine, e))?;
+        let total_weight_bytes = dense_bytes.saturating_add(expert_bytes);
+        let host_demand = total_weight_bytes
+            .saturating_add(expansion)
+            .saturating_add(state_bytes);
+        if let Some(host_avail) = budget.host_available_bytes
+            && host_avail < host_demand
+        {
+            return Err(refuse_plan(
+                engine,
+                format!("CPU NemoChonk host RAM demand {host_demand} B exceeds {host_avail} B"),
+            ));
+        }
+        return Ok(RuntimeMemoryDemand {
+            family: engine.family.clone(),
+            referenced_files: files.unique_files,
+            unique_file_bytes: files.unique_bytes,
+            deduplicated_links: files.deduplicated_links,
+            weights_device_bytes: 0,
+            expansion_and_repack_bytes: 0,
+            inference_state_bytes: 0,
+            workspace_and_peak_bytes: 0,
+            persistent_and_staging_bytes: 0,
+            host_pinned_and_staging_bytes: 0,
+            host_persistent_bytes: host_demand,
+            headroom_bytes: 0,
+        });
+    }
+
+    let moe_layers = geometry
+        .blocks
+        .iter()
+        .filter(|block| matches!(block.ffn, nemochonk::FfnKind::Moe))
+        .count();
+    let cuda = cuda_demand_geometry(
+        moe_layers,
+        geometry.expert_ff,
+        geometry.latent,
+        geometry.experts,
+        geometry.top_k,
+    )
+    .map_err(|e| map_eng_err(engine, e))?;
+    let dense_bytes =
+        cuda_dense_device_bytes(header, geometry).map_err(|e| map_eng_err(engine, e))?;
+    let overflow = |what: &str| {
+        refuse_plan(
+            engine,
+            format!("CUDA NemoChonk {what} byte count overflows u64"),
+        )
+    };
+    let scratch_device = cuda
+        .scratch_bytes
+        .checked_mul(2)
+        .ok_or_else(|| overflow("scratch"))?;
+    let headroom = DEVICE.expert_tier_headroom;
+    let fixed_device = dense_bytes
+        .checked_add(scratch_device)
+        .and_then(|bytes| bytes.checked_add(cuda.bank_plan.device_bytes()))
+        .and_then(|bytes| bytes.checked_add(headroom))
+        .ok_or_else(|| overflow("device demand"))?;
+    let free_avail = budget
+        .free_device_bytes
+        .map(|free| free.saturating_sub(budget.outstanding_device_reservations_bytes));
+    if let Some(avail) = free_avail
+        && avail < fixed_device
     {
         return Err(refuse_plan(
             engine,
-            format!("CPU NemoChonk host RAM demand {host_demand} B exceeds {host_avail} B"),
+            format!(
+                "CUDA NemoChonk device demand {fixed_device} B exceeds available device budget {avail} B"
+            ),
         ));
     }
+    let resident_layers = match free_avail {
+        Some(avail) => {
+            let spare = avail - fixed_device;
+            usize::try_from(spare / cuda.layer_bytes)
+                .unwrap_or(usize::MAX)
+                .min(cuda.moe_layers)
+        }
+        None => 0,
+    };
+    let resident_bytes = (resident_layers as u64)
+        .checked_mul(cuda.layer_bytes)
+        .ok_or_else(|| overflow("resident layers"))?;
+    let weights_device_bytes = dense_bytes
+        .checked_add(resident_bytes)
+        .ok_or_else(|| overflow("weights"))?;
+
+    let fixed_host = state_bytes
+        .checked_add(cuda.bank_plan.host_bytes())
+        .and_then(|bytes| bytes.checked_add(CUDA_HOST_STAGING_RESERVE))
+        .ok_or_else(|| overflow("host demand"))?;
+    let cold_layers = cuda.moe_layers.saturating_sub(resident_layers);
+    let pinned_layers = match budget.host_available_bytes {
+        Some(avail) => {
+            if avail < fixed_host {
+                return Err(refuse_plan(
+                    engine,
+                    format!("CUDA NemoChonk host RAM demand {fixed_host} B exceeds {avail} B"),
+                ));
+            }
+            usize::try_from((avail - fixed_host) / cuda.layer_bytes)
+                .unwrap_or(usize::MAX)
+                .min(cold_layers)
+        }
+        None => 0,
+    };
+    let pinned_bytes = (pinned_layers as u64)
+        .checked_mul(cuda.layer_bytes)
+        .ok_or_else(|| overflow("pinned layers"))?;
+    let host_persistent_bytes = state_bytes
+        .checked_add(pinned_bytes)
+        .ok_or_else(|| overflow("host persistent"))?;
+    let host_pinned_and_staging_bytes = fixed_host
+        .checked_add(pinned_bytes)
+        .ok_or_else(|| overflow("host staging"))?;
+
     Ok(RuntimeMemoryDemand {
         family: engine.family.clone(),
-        referenced_files: files.unique_files.clone(),
+        referenced_files: files.unique_files,
         unique_file_bytes: files.unique_bytes,
         deduplicated_links: files.deduplicated_links,
-        weights_device_bytes: 0,
+        weights_device_bytes,
         expansion_and_repack_bytes: 0,
         inference_state_bytes: 0,
-        workspace_and_peak_bytes: 0,
-        persistent_and_staging_bytes: 0,
-        host_pinned_and_staging_bytes: 0,
-        host_persistent_bytes: host_demand,
-        headroom_bytes: 0,
+        workspace_and_peak_bytes: scratch_device,
+        persistent_and_staging_bytes: cuda.bank_plan.device_bytes(),
+        host_pinned_and_staging_bytes,
+        host_persistent_bytes,
+        headroom_bytes: headroom,
     })
 }
 
-fn plan_nemochonk_checkpoint_demand(
+fn plan_nemochonk_checkpoint_demand_at(
     engine: &EngineConfig,
+    directory: &Path,
     budget: PhysicalAdmissionBudget,
 ) -> Result<RuntimeMemoryDemand, String> {
-    let manifest = nemochonk::CheckpointManifest::open(&engine.model_dir)
-        .map_err(|e| map_eng_err(engine, e))?;
+    let manifest =
+        nemochonk::CheckpointManifest::open(directory).map_err(|e| map_eng_err(engine, e))?;
     let mut paths = vec![
-        engine.model_dir.join("params.json"),
-        engine.model_dir.join("consolidated.safetensors.index.json"),
+        directory.join("params.json"),
+        directory.join("consolidated.safetensors.index.json"),
     ];
     paths.extend(manifest.shard_paths());
     let files = resolve_referenced_files(&paths).map_err(|e| map_eng_err(engine, e))?;
@@ -3239,5 +3386,163 @@ mod tests {
         .expect("flint sinks fallback");
         assert!(!bounded_sinks);
         assert_eq!((kv_sinks, pin_sinks, park_sinks), (654_321, 0, 0));
+    }
+
+    fn nemochonk_fixture_engine(dir: &Path) -> EngineConfig {
+        let mut engine = test_engine("nemo", "nemochonk", dir.to_path_buf());
+        engine.context_limit = Some(32);
+        engine
+    }
+
+    #[test]
+    fn nemochonk_cuda_plan_charges_shared_device_host_and_resident_tiers() {
+        let dir = tempfile::tempdir().unwrap();
+        let gguf = crate::weights::nemochonk_gguf::tests::write_admission_fixture(dir.path());
+        let engine = nemochonk_fixture_engine(dir.path());
+        let no_budget =
+            plan_nemochonk_demand_with_cuda(&engine, PhysicalAdmissionBudget::default(), true)
+                .expect("NemoChonk CUDA plan without budget");
+        assert!(no_budget.weights_device_bytes > 0);
+        assert!(no_budget.total_device_bytes() > no_budget.weights_device_bytes);
+        let fixed_device = no_budget.total_device_bytes();
+        let geometry = cuda_demand_geometry(1, 32, 32, 32, 2).unwrap();
+        let layer_bytes = geometry.layer_bytes;
+
+        // One resident MoE layer is charged only when the device budget holds it.
+        let with_layer = plan_nemochonk_demand_with_cuda(
+            &engine,
+            PhysicalAdmissionBudget {
+                free_device_bytes: Some(fixed_device + layer_bytes),
+                ..Default::default()
+            },
+            true,
+        )
+        .expect("budget for one resident layer");
+        assert_eq!(
+            with_layer.weights_device_bytes,
+            no_budget.weights_device_bytes + layer_bytes
+        );
+        assert!(with_layer.total_device_bytes() <= fixed_device + layer_bytes);
+        let tight = plan_nemochonk_demand_with_cuda(
+            &engine,
+            PhysicalAdmissionBudget {
+                free_device_bytes: Some(fixed_device - 1),
+                ..Default::default()
+            },
+            true,
+        )
+        .expect_err("one byte below fixed device demand refuses");
+        assert!(tight.starts_with("memory_plan: "), "{tight}");
+
+        // Host budget caps the pinned layers; a budget below fixed host need refuses.
+        let fixed_host = no_budget.host_pinned_and_staging_bytes;
+        let accepted = plan_nemochonk_demand_with_cuda(
+            &engine,
+            PhysicalAdmissionBudget {
+                host_available_bytes: Some(fixed_host + layer_bytes),
+                ..Default::default()
+            },
+            true,
+        )
+        .expect("host budget for one pinned layer");
+        assert_eq!(
+            accepted.host_persistent_bytes,
+            no_budget.host_persistent_bytes + layer_bytes
+        );
+        assert!(accepted.total_host_bytes() <= fixed_host + layer_bytes);
+        let refused_host = plan_nemochonk_demand_with_cuda(
+            &engine,
+            PhysicalAdmissionBudget {
+                host_available_bytes: Some(fixed_host - 1),
+                ..Default::default()
+            },
+            true,
+        )
+        .expect_err("host budget below fixed host demand refuses");
+        assert!(refused_host.starts_with("memory_plan: "), "{refused_host}");
+
+        // A large artifact is not charged as host persistent memory; the CUDA plan
+        // stays bounded by its bank, staging reserve, state, and pinned subset.
+        let (weights, _) =
+            resolve_single_or_split_gguf_any_type(&gguf, nemochonk::weights::LIMITS).unwrap();
+        let geometry = nemochonk::weights::validate_metadata(&weights).unwrap();
+        let state = nemochonk::step::state_bytes_at(&geometry, 64);
+        let huge = 53u64 << 30;
+        let files = ResolvedFileSet {
+            unique_files: vec![gguf.clone()],
+            unique_bytes: huge,
+            deduplicated_links: 0,
+        };
+        let bounded = plan_nemochonk_gguf_parts(
+            &engine,
+            weights.header(),
+            &geometry,
+            state,
+            files,
+            PhysicalAdmissionBudget {
+                free_device_bytes: Some(8 * 1024 * MIB),
+                host_available_bytes: Some(1024 * MIB),
+                ..Default::default()
+            },
+            true,
+        )
+        .expect("bounded host demand");
+        assert!(bounded.total_host_bytes() < huge / 16);
+        assert!(bounded.total_device_bytes() > 0);
+    }
+
+    #[test]
+    fn nemochonk_cuda_plan_is_not_applied_without_native_cuda() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::weights::nemochonk_gguf::tests::write_admission_fixture(dir.path());
+        let engine = nemochonk_fixture_engine(dir.path());
+        let cpu = plan_nemochonk_demand_with_cuda(
+            &engine,
+            PhysicalAdmissionBudget {
+                free_device_bytes: Some(8 * 1024 * MIB),
+                host_available_bytes: Some(8 * 1024 * MIB),
+                ..Default::default()
+            },
+            false,
+        )
+        .expect("host-only NemoChonk plan");
+        assert_eq!(cpu.weights_device_bytes, 0);
+        assert_eq!(cpu.total_device_bytes(), 0);
+        assert!(cpu.host_persistent_bytes > 0);
+    }
+
+    #[test]
+    fn nemochonk_checkpoint_stays_host_only_and_mixed_selects_gguf() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::weights::nemochonk_checkpoint::tests::write_admission_fixture(dir.path());
+        let engine = nemochonk_fixture_engine(dir.path());
+        let checkpoint = plan_nemochonk_demand_with_cuda(
+            &engine,
+            PhysicalAdmissionBudget {
+                free_device_bytes: Some(8 * 1024 * MIB),
+                host_available_bytes: Some(8 * 1024 * MIB),
+                ..Default::default()
+            },
+            true,
+        )
+        .expect("checkpoint plan");
+        assert_eq!(checkpoint.weights_device_bytes, 0);
+        assert_eq!(checkpoint.total_device_bytes(), 0);
+        assert!(checkpoint.host_persistent_bytes > 0);
+
+        // A directory with both a GGUF set and checkpoint files selects GGUF, as start_engine does.
+        crate::weights::nemochonk_gguf::tests::write_admission_fixture(dir.path());
+        let mixed = plan_nemochonk_demand_with_cuda(
+            &engine,
+            PhysicalAdmissionBudget {
+                free_device_bytes: Some(8 * 1024 * MIB),
+                host_available_bytes: Some(1024 * MIB),
+                ..Default::default()
+            },
+            true,
+        )
+        .expect("mixed model selects GGUF");
+        assert!(mixed.weights_device_bytes > 0);
+        assert!(mixed.total_device_bytes() > 0);
     }
 }

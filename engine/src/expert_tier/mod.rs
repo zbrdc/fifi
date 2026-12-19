@@ -66,7 +66,7 @@ pub use residency::{
 pub(crate) use residency::{
     copy_coalesced_d2d_buffers, copy_coalesced_pinned_slots, upload_coalesced_host_buffers,
 };
-pub use stream::StreamBankPlan;
+pub use stream::{STREAM_PAYLOAD_ALIGNMENT, StreamBankPlan};
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) use stream_cuda::{CudaBankLease, CudaStreamBanks};
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]

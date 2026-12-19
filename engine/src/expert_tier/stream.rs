@@ -3,6 +3,9 @@
 use super::{ExpertId, ExpertPayload, GpuExpertStore};
 use crate::EngError;
 
+/// Alignment every packed/scales subrange of a streamed expert payload keeps.
+pub const STREAM_PAYLOAD_ALIGNMENT: usize = 256;
+
 /// Two pinned banks, two device banks and the caller's bounded auxiliary storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamBankPlan {

@@ -1008,4 +1008,4 @@ fn reject(message: impl Into<String>) -> EngError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

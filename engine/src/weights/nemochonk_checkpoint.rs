@@ -728,7 +728,7 @@ pub(crate) fn expected_for_tests(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::io::Write;
@@ -821,6 +821,22 @@ mod tests {
         mutate: impl FnOnce(&mut BTreeMap<String, ExpectedTensor>),
     ) {
         write_checkpoint(directory, &tiny_config(), mutate);
+    }
+
+    /// Writes a tiny valid consolidated checkpoint for admission planner tests.
+    pub(crate) fn write_admission_fixture(directory: &Path) {
+        let mut config = tiny_config();
+        config["n_layers"] = json!(5);
+        config["hybrid_layer_pattern"] = json!(concat!("M", "-M*E"));
+        config["dsa"]["sharing"] = json!("off,off,off,full,off");
+        config["head_dim"] = json!(32);
+        config["n_heads"] = json!(1);
+        config["n_kv_heads"] = json!(1);
+        config["gdp"]["n_qk_heads"] = json!(2);
+        config["gdp"]["n_v_heads"] = json!(2);
+        config["gdp"]["qk_head_dim"] = json!(16);
+        config["gdp"]["v_head_dim"] = json!(16);
+        write_checkpoint(directory, &config, |_| {});
     }
 
     fn write_checkpoint(

@@ -63,7 +63,7 @@ fn capacity() -> EngError {
 
 impl CudaStreamBanks {
     // Preserve CUDA allocation alignment for every packed/scales subrange.
-    pub(crate) const PAYLOAD_ALIGNMENT: usize = 256;
+    pub(crate) const PAYLOAD_ALIGNMENT: usize = super::STREAM_PAYLOAD_ALIGNMENT;
 
     /// Use the plan's reservation for hot placement first; allocate after releasing that wrapper.
     /// Host scratch covers demand ids, part metadata and one temporary payload per slot.

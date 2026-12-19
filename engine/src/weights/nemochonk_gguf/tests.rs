@@ -283,6 +283,18 @@ fn write_gguf(path: &Path, metadata: &[(String, Value)], tensors: &[FixtureTenso
     assert_eq!(offsets.len(), tensors.len());
 }
 
+/// Writes a tiny valid NemoChonk GGUF for admission planner tests.
+pub(crate) fn write_admission_fixture(dir: &Path) -> PathBuf {
+    let geometry = tiny_geometry();
+    let path = dir.join("tiny.gguf");
+    write_gguf(
+        &path,
+        &fixture_metadata(&geometry),
+        &fixture_tensors(&geometry),
+    );
+    path
+}
+
 fn write_single_with(
     dir: &Path,
     metadata: &[(String, Value)],
