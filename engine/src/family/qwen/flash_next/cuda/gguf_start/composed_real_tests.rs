@@ -9,6 +9,9 @@
 //! supplies the sampler's vocabulary width and never tokenizes. Logits are not compared; greedy
 //! token ids and state are. The shape is fixed at ten rows, four decode steps and context 64,
 //! with no eviction, pool growth, reclaim, cancellation or early finish.
+//!
+//! One comparison holds by construction: every reference reset takes the full-zero path
+//! (`resume::reset_full_zero`), so the open indexer block is zero on both sides.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -63,10 +66,6 @@ struct RealExecutor {
     first: GgufSession,
     ctx: &'static CudaContext,
     host_tail_bytes: usize,
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn token_sha256(tokens: &[u32]) -> String {
@@ -652,10 +651,10 @@ fn real_gguf_composed_serial_pooled_complete_state_parity() {
         "model_path": model_path.clone(),
         "tokenizer_dir": tokenizer_dir.clone(),
         "tokenizer_loader": "TokenizerBundle::load_observed_for",
-        "tokenizer_json_sha256": hex(&identity.tokenizer_json),
-        "tokenizer_config_json_sha256": hex(&identity.tokenizer_config_json),
-        "chat_template_jinja_sha256": hex(&identity.chat_template_jinja),
-        "generation_config_json_sha256": hex(&identity.generation_config_json),
+        "tokenizer_json_sha256": sha256_hex(&identity.tokenizer_json),
+        "tokenizer_config_json_sha256": sha256_hex(&identity.tokenizer_config_json),
+        "chat_template_jinja_sha256": sha256_hex(&identity.chat_template_jinja),
+        "generation_config_json_sha256": sha256_hex(&identity.generation_config_json),
         "index_format": format!("{index_format:?}"),
         "fifi_qsa_index_int8": precision,
         "gguf_serve_opt_in": "1",
@@ -769,8 +768,8 @@ fn gguf_metadata_against_the_official_tokenizer_assets() {
     let identity = official.identity();
     let record = serde_json::json!({
         "official_source": "huggingface.co/unsloth/Qwen3.8-Flash-Next",
-        "official_tokenizer_json_sha256": hex(&identity.tokenizer_json),
-        "official_chat_template_jinja_sha256": hex(&identity.chat_template_jinja),
+        "official_tokenizer_json_sha256": sha256_hex(&identity.tokenizer_json),
+        "official_chat_template_jinja_sha256": sha256_hex(&identity.chat_template_jinja),
         "gguf_shard": model_path,
         "head_vocab": head_vocab,
         "official_vocab_size": official.vocab_size(),

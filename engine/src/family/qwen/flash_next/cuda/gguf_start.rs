@@ -1023,7 +1023,11 @@ mod feed_tests {
                     }
                     start = end;
                 }
-                let stem = std::env::temp_dir().join(format!(
+                let diag_dir = std::env::var_os("FIFI_FLASH_COMPOSED_DIAG_DIR")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(std::env::temp_dir);
+                std::fs::create_dir_all(&diag_dir).expect("create snapshot diagnostic directory");
+                let stem = diag_dir.join(format!(
                     "flash-next-full-state-row{index}-pid{}",
                     std::process::id()
                 ));
