@@ -15,8 +15,8 @@ use crate::{
     EngError,
     family::{
         FLASH_NEXT_PROTOCOL, FLINT_PROTOCOL, GEMMA4_PROTOCOL, INKLING_LOOP_PROTOCOL,
-        INKLING_MINI_PROTOCOL, MINICPM5_PROTOCOL, NEMOCHONK_PROTOCOL, NEMOCHONK_TEMPLATE,
-        NEMOTRON_35_PROTOCOL, QWEN_PROTOCOL, QWEN4_PROTOCOL, RAON1_PROTOCOL,
+        INKLING_MINI_PROTOCOL, MINICPM5_PROTOCOL, MUSE_GLIMMER_PROTOCOL, NEMOCHONK_PROTOCOL,
+        NEMOCHONK_TEMPLATE, NEMOTRON_35_PROTOCOL, QWEN_PROTOCOL, QWEN4_PROTOCOL, RAON1_PROTOCOL,
         chat_protocols::{load_inkling_tokenizer, load_nemotron35_tokenizer},
         protocol_for_family,
     },
@@ -189,6 +189,7 @@ fn tokenizer_production_modules_are_model_agnostic_and_every_family_binds_a_prot
         "inkling2_mini",
         "inkling2_loop",
         "mellum2_1",
+        "muse_glimmer",
         "fake",
         "minicpm5",
     ] {
@@ -2295,4 +2296,45 @@ fn nemochonk_mistral_tool_calls_accept_spaced_nested_arguments() {
         arguments,
         json!({"a": 1, "meta": {"tags": ["x", "y"], "note": "a}b"}})
     );
+}
+
+#[test]
+fn muse_glimmer_recipient_sections_and_atem_calls_parse() {
+    let tools = vec![ToolSpec(json!({"type": "function", "function": {
+        "name": "weather",
+        "parameters": {"type": "object", "properties": {
+            "city": {"type": "string"},
+            "days": {"type": "integer"}
+        }}
+    }}))];
+    let schemas = ToolSchemas::from_tools(&tools);
+    let text = " to=self<|message|>need weather<|eom|><|start|>assistant to=user<|message|>checking<|eot|>";
+    let parsed = parse_complete_for_protocol(
+        text,
+        Start::Content,
+        schemas.clone(),
+        "call_",
+        MUSE_GLIMMER_PROTOCOL,
+    );
+    assert_eq!(parsed.reasoning, "need weather");
+    assert_eq!(parsed.content, "checking");
+    assert!(parsed.tool_calls.is_empty());
+    assert!(parsed.malformed.is_empty(), "{:?}", parsed.malformed);
+
+    let call = " to=weather<|message|><atem:function_calls>\n<atem:invoke name=\"weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:parameter name=\"days\">2</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>";
+    let parsed = parse_complete_for_protocol(
+        call,
+        Start::Content,
+        schemas,
+        "call_",
+        MUSE_GLIMMER_PROTOCOL,
+    );
+    assert_eq!(parsed.reasoning, "");
+    assert_eq!(parsed.content, "");
+    assert!(parsed.malformed.is_empty(), "{:?}", parsed.malformed);
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.tool_calls[0].name, "weather");
+    let arguments: serde_json::Value =
+        serde_json::from_str(&parsed.tool_calls[0].arguments).expect("arguments JSON");
+    assert_eq!(arguments, json!({"city": "Paris", "days": 2}));
 }

@@ -711,12 +711,17 @@ mod tests {
     #[test]
     #[ignore = "needs MUSE_GLIMMER_TOKENIZER_DIR with the pinned HF tokenizer files"]
     fn loads_pinned_hf_tokenizer_and_renders_chat_prompt() {
-        use crate::tokenizer::{PromptMessage, Role, ThinkingControl, TokenizerBundle};
+        use crate::family::MUSE_GLIMMER_PROTOCOL;
+        use crate::tokenizer::{
+            PromptMessage, ReasoningEffort, Role, ThinkingControl, TokenizerBundle,
+        };
         let dir = std::path::PathBuf::from(
             std::env::var("MUSE_GLIMMER_TOKENIZER_DIR")
                 .expect("set MUSE_GLIMMER_TOKENIZER_DIR to the HF tokenizer files"),
         );
-        let bundle = TokenizerBundle::load_observed(&dir).expect("load Muse Glimmer HF tokenizer");
+        let bundle = TokenizerBundle::load_observed_for(&dir, MUSE_GLIMMER_PROTOCOL)
+            .expect("load Muse Glimmer HF tokenizer with protocol");
+        assert_eq!(bundle.protocol().name, "muse_glimmer");
         assert_eq!(bundle.vocab_size(), 202_048);
         let tok = bundle.tokenizer();
         for (token, id) in [
@@ -750,6 +755,19 @@ mod tests {
         assert!(
             rendered.ends_with("<|start|>assistant"),
             "generation prompt must end with the assistant header"
+        );
+        let low = bundle
+            .render_prompt(
+                &msgs,
+                &[],
+                ThinkingControl::with_effort(ReasoningEffort::Low),
+            )
+            .expect("render Muse Glimmer template at low effort");
+        assert_ne!(low, rendered, "reasoning_effort must reach the template");
+        let rejected = bundle.render_prompt(&msgs, &[], ThinkingControl::OFF);
+        assert!(
+            rejected.is_err(),
+            "Muse Glimmer always reasons and rejects thinking off"
         );
     }
 }

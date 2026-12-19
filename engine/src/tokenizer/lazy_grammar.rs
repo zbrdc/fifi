@@ -887,6 +887,14 @@ impl ReasoningPreamble {
                 open_marker: thinking.as_bytes().to_vec(),
                 close_marker: content.as_bytes().to_vec(),
             },
+            ReasoningFraming::RecipientTagged {
+                thinking, content, ..
+            } => Self {
+                start_in_reasoning: false,
+                allow_optional_open: false,
+                open_marker: thinking.as_bytes().to_vec(),
+                close_marker: content.as_bytes().to_vec(),
+            },
         }
     }
 }
@@ -968,6 +976,11 @@ pub fn compile_output_constraint(
     let eos_token_id = eos_tokens.first().copied().ok_or_else(|| {
         ConstraintError("tokenizer has no EOS token ID for constrained decoding".to_string())
     })?;
+    if matches!(protocol.framing, ReasoningFraming::RecipientTagged { .. }) {
+        return Err(ConstraintError(
+            "constrained decoding is not qualified for this model protocol".to_string(),
+        ));
+    }
     let pieces = tokenizer.vocab_pieces();
     let preamble = ReasoningPreamble::from_protocol(protocol, start, thinking_enabled);
     let eos_set: HashSet<u32> = eos_tokens.iter().copied().collect();
@@ -3361,6 +3374,11 @@ impl ToolCallEngine {
                     .to_string(),
             ));
         }
+        if matches!(grammar, CallGrammar::AtemFunction) {
+            return Err(ConstraintError(
+                "tool_choice constraints are not supported for the ATEM tool protocol".to_string(),
+            ));
+        }
         if tools_spec.is_empty() {
             return Err(ConstraintError(
                 "tool_choice requires non-empty tools list".to_string(),
@@ -3488,6 +3506,7 @@ impl ToolCallEngine {
             CallGrammar::ColonBrace => b"<|tool_call>call:",
             CallGrammar::JsonEnvelope { open, .. } => open.as_bytes(),
             CallGrammar::MistralArgs => b"[TOOL_CALLS]",
+            CallGrammar::AtemFunction => b"<atem:function_calls>",
             CallGrammar::Disabled => b"",
         }
     }
@@ -3566,6 +3585,7 @@ impl ToolCallEngine {
             CallGrammar::MistralArgs => ToolCallThread::MistralName {
                 name_buf: Vec::new(),
             },
+            CallGrammar::AtemFunction => ToolCallThread::Complete,
             CallGrammar::Disabled => ToolCallThread::Complete,
         }
     }

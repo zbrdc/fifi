@@ -388,6 +388,53 @@ pub const NEMOCHONK_PROTOCOL: ChatProtocol = ChatProtocol {
     },
 };
 
+const MUSE_GLIMMER_PRESERVED_TOKENS: &[&str] = &[
+    "<|begin_of_text|>",
+    "<|end_of_text|>",
+    "<|start|>",
+    "<|message|>",
+    "<|eom|>",
+    "<|eot|>",
+];
+
+const MUSE_GLIMMER_REQUIRED_TOKENS: &[&str] = MUSE_GLIMMER_PRESERVED_TOKENS;
+
+/// Muse Glimmer 1.5 (`muse_glimmer`: Harmony/ATEM recipient-tagged messages and ATEM tool calls).
+/// The chat template always reasons and takes `reasoning_effort` in low/medium/high/xhigh with
+/// default xhigh, so thinking-off is refused by the schema.
+pub const MUSE_GLIMMER_PROTOCOL: ChatProtocol = ChatProtocol {
+    name: "muse_glimmer",
+    thinking: ThinkingSchema::EffortOnly {
+        default: "xhigh",
+        efforts: &["low", "medium", "high", "xhigh"],
+    },
+    framing: ReasoningFraming::RecipientTagged {
+        turn_header: "<|start|>assistant",
+        thinking: "to=self<|message|>",
+        content: "to=user<|message|>",
+        end_of_message: "<|eom|>",
+        end_of_turn: "<|eot|>",
+    },
+    calls: CallGrammar::AtemFunction,
+    history: HistoryPolicy {
+        developer_as_system: true,
+        escape_chatml: false,
+        strip_reasoning_unless_replay: false,
+        allow_tools: true,
+        openai_tool_call_shape: true,
+        data_ordinary: false,
+    },
+    preserved_markers: MUSE_GLIMMER_PRESERVED_TOKENS,
+    verification: LoadVerification {
+        enabled: true,
+        required_tokens: MUSE_GLIMMER_REQUIRED_TOKENS,
+        require_special_markers: true,
+        expected_generation_suffix: Some("<|start|>assistant"),
+        thinking_on_marker: None,
+        thinking_off_marker: None,
+    },
+};
+
 /// Resolves the authoritative [`ChatProtocol`] for any canonical `fifisrv` family identifier.
 /// For a starter that serves more than one model of its lineage this is the first of
 /// [`protocols_for_family`]; the starter binds the checkpoint's own.
@@ -411,6 +458,7 @@ pub fn protocols_for_family(family: &str) -> &'static [ChatProtocol] {
         "inkling2_loop" => &[INKLING_LOOP_PROTOCOL],
         "mellum2_1" => &[MELLUM_PROTOCOL],
         "nemochonk" => &[NEMOCHONK_PROTOCOL],
+        "muse_glimmer" => &[MUSE_GLIMMER_PROTOCOL],
         "fake" => &[ChatProtocol::GENERIC],
         _ => &[],
     }

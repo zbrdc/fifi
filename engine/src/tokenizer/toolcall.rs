@@ -47,6 +47,10 @@ const FUNCTION_OPEN: &str = "<function=";
 const FUNCTION_CLOSE: &str = "</function>";
 const PARAMETER_OPEN: &str = "<parameter=";
 const PARAMETER_CLOSE: &str = "</parameter>";
+const ATEM_INVOKE_OPEN: &str = "<atem:invoke";
+const ATEM_INVOKE_CLOSE: &str = "</atem:invoke>";
+const ATEM_PARAMETER_OPEN: &str = "<atem:parameter";
+const ATEM_PARAMETER_CLOSE: &str = "</atem:parameter>";
 const MAX_COLON_BRACE_NESTING: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,6 +187,7 @@ impl ToolCallParser {
         framing: ReasoningFraming,
         calls_grammar: CallGrammar,
     ) -> Self {
+        let in_turn_header = matches!(framing, ReasoningFraming::RecipientTagged { .. });
         Self {
             framing,
             calls_grammar,
@@ -191,7 +196,7 @@ impl ToolCallParser {
             calls: 0,
             reasoning: start == Start::Reasoning,
             in_call: false,
-            in_turn_header: false,
+            in_turn_header,
             buffer: String::new(),
             leading: true,
             held: String::new(),
@@ -313,6 +318,24 @@ impl ToolCallParser {
                         self.reasoning = false;
                     }
                 }
+                ReasoningFraming::RecipientTagged {
+                    turn_header,
+                    thinking,
+                    content,
+                    end_of_message,
+                    end_of_turn,
+                } => {
+                    if marker == turn_header || marker == end_of_message || marker == end_of_turn {
+                        self.in_turn_header = true;
+                        self.reasoning = false;
+                    } else if marker == thinking {
+                        self.in_turn_header = false;
+                        self.reasoning = true;
+                    } else if marker == content {
+                        self.in_turn_header = false;
+                        self.reasoning = false;
+                    }
+                }
             }
         }
     }
@@ -350,6 +373,7 @@ impl ToolCallParser {
             CallGrammar::ColonBrace => parse_colon_brace_body(&body, &self.schemas),
             CallGrammar::JsonEnvelope { .. } => parse_json_envelope_body(&body, &self.schemas),
             CallGrammar::MistralArgs => parse_mistral_args_body(&body),
+            CallGrammar::AtemFunction => parse_atem_function_body(&body, &self.schemas),
             CallGrammar::Disabled => Err(ToolCallError::MissingFunction),
         };
         match parsed {
@@ -424,6 +448,22 @@ fn active_markers(framing: ReasoningFraming, calls: CallGrammar, reasoning: bool
             out.push(thinking);
             out.push(content);
             out.push(end);
+            if let Some(call_open) = calls.open_marker() {
+                out.push(call_open);
+            }
+        }
+        ReasoningFraming::RecipientTagged {
+            turn_header,
+            thinking,
+            content,
+            end_of_message,
+            end_of_turn,
+        } => {
+            out.push(turn_header);
+            out.push(thinking);
+            out.push(content);
+            out.push(end_of_message);
+            out.push(end_of_turn);
             if let Some(call_open) = calls.open_marker() {
                 out.push(call_open);
             }
@@ -516,6 +556,59 @@ fn check_name(name: &str) -> Result<(), ToolCallError> {
         return Err(ToolCallError::InvalidName);
     }
     Ok(())
+}
+
+fn atem_attribute<'a>(attrs: &'a str, key: &str) -> Result<&'a str, ToolCallError> {
+    for quote in ['"', '\''] {
+        let needle = format!("{key}={quote}");
+        if let Some(pos) = attrs.find(&needle) {
+            let rest = &attrs[pos + needle.len()..];
+            let end = rest.find(quote).ok_or(ToolCallError::UnclosedTag)?;
+            return Ok(&rest[..end]);
+        }
+    }
+    Err(ToolCallError::InvalidName)
+}
+
+fn parse_atem_function_body(
+    body: &str,
+    schemas: &ToolSchemas,
+) -> Result<(String, Map<String, Value>), ToolCallError> {
+    let rest = body
+        .trim_start()
+        .strip_prefix(ATEM_INVOKE_OPEN)
+        .ok_or(ToolCallError::MissingFunction)?;
+    let (attrs, mut rest) = rest.split_once('>').ok_or(ToolCallError::UnclosedTag)?;
+    let name = atem_attribute(attrs, "name")?;
+    check_name(name)?;
+    let mut arguments = Map::new();
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix(ATEM_INVOKE_CLOSE) {
+            if after.trim().is_empty() {
+                return Ok((name.to_string(), arguments));
+            }
+            return Err(ToolCallError::UnexpectedText);
+        }
+        let Some(after) = rest.strip_prefix(ATEM_PARAMETER_OPEN) else {
+            return Err(if rest.is_empty() {
+                ToolCallError::MissingFunctionClose
+            } else {
+                ToolCallError::UnexpectedText
+            });
+        };
+        let (attrs, after) = after.split_once('>').ok_or(ToolCallError::UnclosedTag)?;
+        let key = atem_attribute(attrs, "name")?;
+        check_name(key)?;
+        let (value, after) = after
+            .split_once(ATEM_PARAMETER_CLOSE)
+            .ok_or(ToolCallError::UnclosedParameter)?;
+        if arguments.contains_key(key) {
+            return Err(ToolCallError::DuplicateParameter(key.to_string()));
+        }
+        arguments.insert(key.to_string(), argument_value(schemas, name, key, value));
+        rest = after;
+    }
 }
 
 fn parse_xml_function_body(

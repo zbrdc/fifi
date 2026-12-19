@@ -1090,7 +1090,10 @@ fn start_muse_glimmer(
         let files =
             crate::family::gguf_select::of_architecture(&config.model_dir, muse_glimmer::ARCH)?;
         let file = files[0].path.clone();
-        let bundle = TokenizerBundle::load_observed(&config.tokenizer_dir)?;
+        let bundle = TokenizerBundle::load_observed_for(
+            &config.tokenizer_dir,
+            crate::family::MUSE_GLIMMER_PROTOCOL,
+        )?;
         let eos = bundle.eos_token_ids().to_vec();
         let sampler_vocab = usize::try_from(bundle.vocab_size())
             .map_err(|_| EngError::Checkpoint("tokenizer vocabulary exceeds usize".into()))?;

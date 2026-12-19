@@ -449,6 +449,16 @@ pub enum ReasoningFraming {
         content: &'static str,
         end: &'static str,
     },
+    /// Harmony/ATEM recipient-tagged assistant messages (`<|start|>assistant to=self<|message|>`,
+    /// `to=user<|message|>`, `<|eom|>`, `<|eot|>`). Recipient headers up to the next marker are
+    /// harness text and are never emitted; generation starts inside a recipient header.
+    RecipientTagged {
+        turn_header: &'static str,
+        thinking: &'static str,
+        content: &'static str,
+        end_of_message: &'static str,
+        end_of_turn: &'static str,
+    },
 }
 
 impl ReasoningFraming {
@@ -468,7 +478,7 @@ impl ReasoningFraming {
                 generation_open_suffix,
                 ..
             } => generation_open_suffix,
-            Self::SectionTagged { .. } => None,
+            Self::SectionTagged { .. } | Self::RecipientTagged { .. } => None,
         }
     }
 
@@ -476,7 +486,7 @@ impl ReasoningFraming {
     pub const fn transition_close_text(self) -> &'static str {
         match self {
             Self::Delimited { close, .. } => close,
-            Self::SectionTagged { content, .. } => content,
+            Self::SectionTagged { content, .. } | Self::RecipientTagged { content, .. } => content,
         }
     }
 
@@ -501,6 +511,12 @@ impl ReasoningFraming {
                 end,
                 ..
             } => format!("{end}{content}"),
+            Self::RecipientTagged {
+                turn_header,
+                content,
+                end_of_message,
+                ..
+            } => format!("{end_of_message}{turn_header} {content}"),
         }
     }
 }
@@ -522,6 +538,8 @@ pub enum CallGrammar {
     /// `[TOOL_CALLS]NAME[ARGS]{...}` with no closing marker; parallel calls concatenate and
     /// the final call ends at end of generation.
     MistralArgs,
+    /// `<atem:function_calls><atem:invoke name="NAME"><atem:parameter name="K">V</atem:parameter></atem:invoke></atem:function_calls>`
+    AtemFunction,
     /// Tool-call parsing disabled.
     Disabled,
 }
@@ -533,6 +551,7 @@ impl CallGrammar {
             Self::ColonBrace => Some("<|tool_call>"),
             Self::JsonEnvelope { open, .. } => Some(open),
             Self::MistralArgs => Some("[TOOL_CALLS]"),
+            Self::AtemFunction => Some("<atem:function_calls>"),
             Self::Disabled => None,
         }
     }
@@ -542,6 +561,7 @@ impl CallGrammar {
             Self::XmlFunction | Self::XmlArgPairs => Some("</tool_call>"),
             Self::ColonBrace => Some("<tool_call|>"),
             Self::JsonEnvelope { close, .. } => Some(close),
+            Self::AtemFunction => Some("</atem:function_calls>"),
             Self::MistralArgs | Self::Disabled => None,
         }
     }

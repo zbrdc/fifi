@@ -172,6 +172,25 @@ fn call_text(call: &ToolCall, calls: CallGrammar) -> String {
         CallGrammar::MistralArgs => {
             format!("[TOOL_CALLS]{}[ARGS]{}", call.name, call.arguments)
         }
+        CallGrammar::AtemFunction => {
+            let mut text = format!(
+                "<atem:function_calls>\n<atem:invoke name=\"{}\">\n",
+                call.name
+            );
+            if let Ok(Value::Object(arguments)) = serde_json::from_str::<Value>(&call.arguments) {
+                for (key, value) in arguments {
+                    let value = match value {
+                        Value::String(value) => value,
+                        other => other.to_string(),
+                    };
+                    text.push_str(&format!(
+                        "<atem:parameter name=\"{key}\">{value}</atem:parameter>\n"
+                    ));
+                }
+            }
+            text.push_str("</atem:invoke>\n</atem:function_calls>");
+            text
+        }
     }
 }
 
