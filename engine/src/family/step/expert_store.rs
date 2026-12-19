@@ -1763,6 +1763,21 @@ pub(crate) fn open_evict_store_without_routed(
     Ok((loaded, store))
 }
 
+// C3 test probe: the execution-path tags this thread emitted, in call order (the
+// `moe::take_dispatch_notes` pattern), so a device test can check each tag against the path
+// the store's counters prove ran.
+#[cfg(test)]
+thread_local! {
+    static PATH_NOTES: std::cell::RefCell<Vec<(moe::ExpertExecPath, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Takes the execution-path tags this thread recorded since the last take, in call order.
+#[cfg(test)]
+pub(crate) fn take_path_notes() -> Vec<(moe::ExpertExecPath, usize)> {
+    PATH_NOTES.with_borrow_mut(std::mem::take)
+}
+
 impl CompactedExpertStore {
     /// Uploads all routed expert stacks from `gguf` into [`LayerResidency::Full`] and arms the
     /// cost-bounded [`MoeEvictController`]. Allocates zero cold-staging banks and spawns zero
@@ -6096,6 +6111,32 @@ impl CompactedExpertStore {
         Ok(())
     }
 
+    /// C3 observability: one bounded trace line naming the execution path this dispatch takes
+    /// and the active quantization policy. Off unless `FIFI_TRACE` installs a subscriber (one
+    /// atomic load per callsite when off; field values are evaluated only when enabled). It
+    /// touches no buffer and reads no device state, so it cannot change numerical results,
+    /// placement, scheduling, quantization, or routing. Enable with `FIFI_TRACE=1
+    /// FIFI_TRACE_LEVEL=trace FIFI_TRACE_TARGET=engine::family::step::expert_store`.
+    fn trace_expert_path(path: moe::ExpertExecPath, io: &StepIo<'_>, layer: usize, rows: usize) {
+        #[cfg(test)]
+        PATH_NOTES.with_borrow_mut(|notes| notes.push((path, layer)));
+        tracing::trace!(
+            operation = "moe_expert_path",
+            mode = path.as_str(),
+            strategy = if io.exact {
+                "exact_f32"
+            } else {
+                match crate::kernels::cuda::q8_quant_policy() {
+                    crate::kernels::expert_cpu_q8g::Q8QuantPolicy::RoundedFp16Scale => "q8_rounded",
+                    crate::kernels::expert_cpu_q8g::Q8QuantPolicy::LegacyFp32Scale => "q8_legacy",
+                }
+            },
+            layer,
+            rows,
+            "routed expert execution path"
+        );
+    }
+
     /// Runs the full routed-MoE block for physical routed layer `routed_idx` over `n` rows.
     ///
     /// Leaves `sc.ids` unmodified (true expert IDs `0..n_experts`) so `StepMoeHeat` observes exact
@@ -6133,6 +6174,7 @@ impl CompactedExpertStore {
 
         match &layer.residency {
             LayerResidency::Full(stacks) => {
+                Self::trace_expert_path(moe::ExpertExecPath::FullGpu, io, routed_idx, n);
                 run_shared_cuda(io, names, join, sc, shared, x, n)?;
                 run_stacks_cuda(
                     io,
@@ -6153,14 +6195,20 @@ impl CompactedExpertStore {
                 slot_row_dev,
                 block_table,
             } => {
-                // Fast captured-CUDA-Graph path for single-token decode (`n == 1`) via Mailbox!
-                // Gated on `self.mailbox_armed.get()` so non-armed single-token calls (e.g., 1-token
-                // prefill chunks) never deadlock waiting for a disarmed `LayerServer`.
-                if n == 1
-                    && allow_mailbox_graph
-                    && !io.exact
-                    && !self.slot_row_sync_failed.get()
-                    && self.mailbox_armed.get()
+                // C3: the path tag and the dispatch branch share one decision, so the tag
+                // always names the path actually taken. The mailbox fast path is single-token
+                // decode (`n == 1`) gated on `mailbox_armed` so non-armed single-token calls
+                // (e.g. 1-token prefill chunks) never deadlock on a disarmed `LayerServer`.
+                let path = moe::ExpertExecPath::compacted(
+                    n,
+                    allow_mailbox_graph,
+                    io.exact,
+                    self.slot_row_sync_failed.get(),
+                    self.mailbox_armed.get(),
+                    self.mailbox.is_some(),
+                );
+                Self::trace_expert_path(path, io, routed_idx, n);
+                if path == moe::ExpertExecPath::MailboxCpuCold
                     && let Some(mailbox) = self.mailbox.as_ref()
                 {
                     run_shared_cuda(io, names, join, sc, shared, x, n)?;
@@ -7807,67 +7855,103 @@ mod tests {
         };
 
         // Helper to run `forward_routed` on `n` deterministic positive rows and read back `out`.
-        let run_case = |store: &CompactedExpertStore, n: usize, use_mailbox: bool| -> Vec<f32> {
-            let mut x_host = vec![0.0f32; n * hidden];
-            for r in 0..n {
-                for j in 0..hidden {
-                    x_host[r * hidden + j] = 0.05 + 0.002 * ((r * 13 + j * 7) % 17) as f32;
+        // `exact` forces the f32 reference path even when the mailbox is armed, so the tag must
+        // follow the dispatch rather than the arm state.
+        let run_case_io =
+            |store: &CompactedExpertStore, n: usize, use_mailbox: bool, exact: bool| -> Vec<f32> {
+                let step_io = StepIo { exact, ..io };
+                let expected_path = if !store.any_compacted() {
+                    moe::ExpertExecPath::FullGpu
+                } else if use_mailbox && !exact {
+                    moe::ExpertExecPath::MailboxCpuCold
+                } else {
+                    moe::ExpertExecPath::StagedGpu
+                };
+                let _ = take_path_notes();
+                let before = store.report();
+                let mut x_host = vec![0.0f32; n * hidden];
+                for r in 0..n {
+                    for j in 0..hidden {
+                        x_host[r * hidden + j] = 0.05 + 0.002 * ((r * 13 + j * 7) % 17) as f32;
+                    }
                 }
-            }
-            let x_f32 = ctx.upload(&encode_f32s(&x_host)).expect("x_f32");
-            let x_q8 = alloc.zeroed(q8(hidden, n)).expect("x_q8");
-            CudaDev::quantize_q8_1_rows(
-                &io,
-                x_f32.range(0, n * hidden * 4).unwrap(),
-                &x_q8,
-                hidden,
-                n,
-            )
-            .expect("quantize x");
-            let out_buf = alloc.floats(n * hidden).expect("out");
-            let shared_sc = ffn::Scratch {
-                gate: Out {
-                    dst: shared_gu.range(0, n * 2 * inter * 4).unwrap(),
-                    ld: 2 * inter,
-                    col_off: 0,
-                },
-                up: Out {
-                    dst: shared_gu.range(0, n * 2 * inter * 4).unwrap(),
-                    ld: 2 * inter,
-                    col_off: inter,
-                },
-                act: Rows::both(&shared_act_q8, &shared_act),
-            };
-            if use_mailbox {
-                store.prepare_decode_step();
-            }
-            store
-                .forward_routed(
+                let x_f32 = ctx.upload(&encode_f32s(&x_host)).expect("x_f32");
+                let x_q8 = alloc.zeroed(q8(hidden, n)).expect("x_q8");
+                CudaDev::quantize_q8_1_rows(
                     &io,
-                    0,
-                    &moe_names,
-                    (dims, ffn::Join::Swiglu),
-                    &sc,
-                    Some(shared_sc),
-                    Rows::both(&x_q8, &x_f32),
+                    x_f32.range(0, n * hidden * 4).unwrap(),
+                    &x_q8,
+                    hidden,
                     n,
-                    &out_buf,
-                    use_mailbox,
                 )
-                .expect("forward_routed");
-            stream.synchronize().expect("sync");
-            if use_mailbox {
+                .expect("quantize x");
+                let out_buf = alloc.floats(n * hidden).expect("out");
+                let shared_sc = ffn::Scratch {
+                    gate: Out {
+                        dst: shared_gu.range(0, n * 2 * inter * 4).unwrap(),
+                        ld: 2 * inter,
+                        col_off: 0,
+                    },
+                    up: Out {
+                        dst: shared_gu.range(0, n * 2 * inter * 4).unwrap(),
+                        ld: 2 * inter,
+                        col_off: inter,
+                    },
+                    act: Rows::both(&shared_act_q8, &shared_act),
+                };
+                if use_mailbox {
+                    store.prepare_decode_step();
+                }
                 store
-                    .finish_decode_after_sync(&stream)
-                    .expect("finish mailbox");
-            }
-            let mut raw = vec![0u8; n * hidden * 4];
-            out_buf.read_at(&stream, 0, &mut raw).expect("read out");
-            raw.as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect()
+                    .forward_routed(
+                        &step_io,
+                        0,
+                        &moe_names,
+                        (dims, ffn::Join::Swiglu),
+                        &sc,
+                        Some(shared_sc),
+                        Rows::both(&x_q8, &x_f32),
+                        n,
+                        &out_buf,
+                        use_mailbox,
+                    )
+                    .expect("forward_routed");
+                stream.synchronize().expect("sync");
+                if use_mailbox {
+                    store
+                        .finish_decode_after_sync(&stream)
+                        .expect("finish mailbox");
+                }
+                // C3: the tag must name the path that ran. The store's own counters are the
+                // independent witness: only the mailbox path answers cold experts on the CPU pool,
+                // and only the staged path reloads cold experts over PCIe.
+                assert_eq!(
+                    take_path_notes(),
+                    vec![(expected_path, 0)],
+                    "execution-path tag must name the path that ran"
+                );
+                let after = store.report();
+                match expected_path {
+                    moe::ExpertExecPath::MailboxCpuCold => assert!(
+                        after.mailbox_decode_misses_total > before.mailbox_decode_misses_total,
+                        "mailbox tag without a CPU-pool cold answer"
+                    ),
+                    moe::ExpertExecPath::StagedGpu => assert!(
+                        after.physical_reload_bytes_total > before.physical_reload_bytes_total,
+                        "staged tag without a PCIe cold reload"
+                    ),
+                    moe::ExpertExecPath::FullGpu => {}
+                }
+                let mut raw = vec![0u8; n * hidden * 4];
+                out_buf.read_at(&stream, 0, &mut raw).expect("read out");
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect()
+            };
+        let run_case = |store: &CompactedExpertStore, n: usize, use_mailbox: bool| -> Vec<f32> {
+            run_case_io(store, n, use_mailbox, false)
         };
 
         // 1. Capture Full-resident reference outputs for n=1, n=4 (small-n), n=12 (grouped).
@@ -7919,6 +8003,12 @@ mod tests {
         crate::test_parity::assert_non_trivial_finite("compacted_forward ref_n4", &ref_n4, 1e-3);
         crate::test_parity::assert_non_trivial_finite("compacted_forward ref_n12", &ref_n12, 1e-3);
         crate::test_parity::assert_all_finite("compacted_forward cmp_n1_mailbox", &cmp_n1_mailbox);
+        // Armed mailbox + `io.exact`: the dispatch must take the staged f32 path, not the mailbox.
+        let cmp_n1_armed_exact = run_case_io(&store, 1, true, true);
+        crate::test_parity::assert_all_finite(
+            "compacted_forward cmp_n1_armed_exact",
+            &cmp_n1_armed_exact,
+        );
 
         let err_n1 = crate::test_parity::strict_max_rel_err(&ref_n1, &cmp_n1_mailbox, 1e-3);
         let err_n4 = crate::test_parity::strict_max_rel_err(&ref_n4, &cmp_n4_staged, 1e-3);

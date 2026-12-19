@@ -254,6 +254,58 @@ impl MoeDispatchReason {
     }
 }
 
+/// The execution path one routed-expert dispatch actually takes, named for the C3
+/// observability tag. The dispatch branch in `expert_store::forward_routed` matches on this
+/// same decision, so a trace tag cannot name a path the dispatch did not take. Pure and
+/// host-testable: it reads no device state and changes no routing, placement, or precision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExpertExecPath {
+    /// Every layer full-resident: shared + expert CUDA kernels, no cold staging.
+    FullGpu,
+    /// Compacted single-token decode through the armed mailbox: GPU resident experts plus
+    /// CPU-pool cold experts added on device (`tiered_wait_add`).
+    MailboxCpuCold,
+    /// Compacted host-classified GPU staging (prefill, batched decode, exact f32, or a
+    /// disarmed/failed mailbox): cold experts staged over PCIe and run on the GPU.
+    StagedGpu,
+}
+
+impl ExpertExecPath {
+    /// Stable machine-readable identifier for the trace tag (same convention as
+    /// [`MoeDispatchReason::as_str`]).
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::FullGpu => "full_gpu",
+            Self::MailboxCpuCold => "mailbox_cpu_cold",
+            Self::StagedGpu => "staged_gpu",
+        }
+    }
+
+    /// The compacted-layer path decision: the exact predicate the dispatch branch matches on.
+    /// `FullGpu` is chosen by the residency match, not here.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) const fn compacted(
+        n: usize,
+        allow_mailbox_graph: bool,
+        exact: bool,
+        slot_row_sync_failed: bool,
+        mailbox_armed: bool,
+        mailbox_present: bool,
+    ) -> Self {
+        if n == 1
+            && allow_mailbox_graph
+            && !exact
+            && !slot_row_sync_failed
+            && mailbox_armed
+            && mailbox_present
+        {
+            Self::MailboxCpuCold
+        } else {
+            Self::StagedGpu
+        }
+    }
+}
+
 /// Grouped-vs-loop dispatch outcome and analytical diagnostics for one MoE block evaluation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct MoeDispatchDecision {
@@ -2216,6 +2268,81 @@ pub(crate) fn stacked_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// C3: the path tag is the exact dispatch predicate. Exhaustive over the five boolean
+    /// gates and the row counts that select mailbox (n==1) vs staged (n!=1), so the tag a
+    /// dispatch emits cannot name a path the branch did not take.
+    #[test]
+    fn expert_exec_path_compacted_matches_the_dispatch_predicate() {
+        for n in [0usize, 1, 2, 8, 16] {
+            for allow in [false, true] {
+                for exact in [false, true] {
+                    for sync_failed in [false, true] {
+                        for armed in [false, true] {
+                            for present in [false, true] {
+                                let want_mailbox =
+                                    n == 1 && allow && !exact && !sync_failed && armed && present;
+                                let got = ExpertExecPath::compacted(
+                                    n,
+                                    allow,
+                                    exact,
+                                    sync_failed,
+                                    armed,
+                                    present,
+                                );
+                                let want = if want_mailbox {
+                                    ExpertExecPath::MailboxCpuCold
+                                } else {
+                                    ExpertExecPath::StagedGpu
+                                };
+                                assert_eq!(
+                                    got, want,
+                                    "n={n} allow={allow} exact={exact} sync_failed={sync_failed} armed={armed} present={present}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Stable identifiers the trace allowlist and receipts depend on.
+        assert_eq!(ExpertExecPath::FullGpu.as_str(), "full_gpu");
+        assert_eq!(ExpertExecPath::MailboxCpuCold.as_str(), "mailbox_cpu_cold");
+        assert_eq!(ExpertExecPath::StagedGpu.as_str(), "staged_gpu");
+    }
+
+    /// C3: with no subscriber (the `FIFI_TRACE` off path) one tag costs the six-input
+    /// classifier plus one disabled callsite check, and evaluates no field value. The bound is
+    /// generous on purpose (a routed layer's own dispatch is tens of microseconds); what it
+    /// rules out is a readback, a sync or an allocation sneaking into the tag.
+    #[test]
+    fn expert_exec_path_tag_off_path_overhead_is_bounded() {
+        const ITERS: u64 = 1_000_000;
+        let mut checksum = 0usize;
+        let elapsed =
+            tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+                let start = std::time::Instant::now();
+                for i in 0..ITERS {
+                    let path = ExpertExecPath::compacted(1, true, false, false, true, true);
+                    tracing::trace!(
+                        operation = "moe_expert_path",
+                        mode = path.as_str(),
+                        rows = i as usize,
+                        "routed expert execution path"
+                    );
+                    checksum += path.as_str().len();
+                }
+                start.elapsed()
+            });
+        let per_iter_ns = elapsed.as_nanos() / ITERS as u128;
+        eprintln!(
+            "expert path tag off path: {per_iter_ns} ns/iter over {ITERS} iters (checksum {checksum})"
+        );
+        assert!(
+            per_iter_ns < 1_000,
+            "off-path tag cost {per_iter_ns} ns/iter exceeds the 1 us bound"
+        );
+    }
 
     fn profile_for(ty: GgufType) -> StackDispatchProfile {
         match ty.moe_quant_class() {
