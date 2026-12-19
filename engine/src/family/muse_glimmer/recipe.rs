@@ -1,0 +1,631 @@
+//! Shared Muse Glimmer 1.5 GGUF metadata and geometry specification for CUDA and Metal.
+//!
+//! Translates a `general.architecture == "muse-glimmer"` GGUF header into checked model
+//! geometry, per-visit [`attend::Dims`] (mixed Full-NoPE and SWA RoPE), per-visit
+//! [`SlidingWindow`] rings, and the canonical [`PositionEncoding`].
+//!
+//! Verified against `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (llama.cpp PR #27149 export):
+//! - Dense SwiGLU text model (52 blocks, hidden 6656, ffn 19968, 32 Q / 2 KV heads, head_dim 128).
+//! - Alternating `[sliding, sliding, sliding, full]` attention (`sliding_window == 2048`):
+//!   sliding layers apply RoPE (`rope.freq_base_swa`), full layers are NoPE (`rot_dims == 0`).
+//! - Every block carries `attn_gate.weight`, `attn_q_norm.weight`, `attn_k_norm.weight`,
+//!   `post_attention_norm.weight`, and `post_ffw_norm.weight`.
+//! - The exporter folds `qk_scale_factor` (3.87) into `attn_q_norm.weight` (constant 3.87 vs.
+//!   1.0 in `attn_k_norm.weight`) and emits plain RMSNorm weights (not `1 + w`), so attention
+//!   uses the standard `1 / sqrt(head_dim)` scale.
+
+#![cfg_attr(not(test), allow(dead_code))]
+
+use crate::EngError;
+use crate::family::step::layout::{PositionEncoding, SlidingWindow};
+use crate::weights::{ArrayMeta, GgufHeader, GgufWeights, MetaValue};
+
+/// GGUF `general.architecture` identifier for Muse Glimmer 1.5 checkpoints.
+pub(crate) const ARCH: &str = "muse-glimmer";
+
+/// Authoritative geometry, attention topology, and output-head scalars parsed from a
+/// Muse Glimmer 1.5 GGUF checkpoint.
+#[derive(Debug, Clone)]
+pub(crate) struct MuseGlimmerGgufSpec {
+    pub(crate) block_count: usize,
+    pub(crate) hidden: usize,
+    pub(crate) ffn: usize,
+    pub(crate) heads_q: usize,
+    pub(crate) heads_kv: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) rot_dims: usize,
+    pub(crate) freq_base: f32,
+    pub(crate) freq_base_swa: f32,
+    pub(crate) eps: f32,
+    pub(crate) context: usize,
+    pub(crate) vocab: usize,
+    pub(crate) sliding_window: usize,
+    pub(crate) is_swa: Vec<bool>,
+    /// Optional hidden-state multiplier applied before `output.weight` (GGUF `logit_scale`).
+    pub(crate) logit_scale: Option<f32>,
+    /// Optional final logit softcap (GGUF `final_logit_softcapping`).
+    pub(crate) final_logit_softcapping: Option<f32>,
+}
+
+fn reject(what: impl AsRef<str>) -> EngError {
+    EngError::Checkpoint(format!("{ARCH}: {}", what.as_ref()))
+}
+
+fn meta_usize(header: &GgufHeader, key: &str) -> Result<usize, EngError> {
+    header
+        .meta_u32(&format!("{ARCH}.{key}"))
+        .map(|v| v as usize)
+        .filter(|v| *v > 0)
+        .ok_or_else(|| reject(format!("{key} is missing, zero or not a u32")))
+}
+
+fn meta_usize_or(header: &GgufHeader, key: &str, default: usize) -> usize {
+    header
+        .meta_u32(&format!("{ARCH}.{key}"))
+        .map_or(default, |v| v as usize)
+}
+
+fn meta_f32(header: &GgufHeader, key: &str) -> Result<f32, EngError> {
+    match header.meta(&format!("{ARCH}.{key}")) {
+        Some(MetaValue::F32(v)) if v.is_finite() && *v > 0.0 => Ok(*v),
+        _ => Err(reject(format!("{key} is missing or not a positive f32"))),
+    }
+}
+
+fn meta_opt_f32(header: &GgufHeader, key: &str) -> Result<Option<f32>, EngError> {
+    match header.meta(&format!("{ARCH}.{key}")) {
+        None => Ok(None),
+        Some(MetaValue::F32(v)) if v.is_finite() && *v > 0.0 => Ok(Some(*v)),
+        Some(_) => Err(reject(format!("{key} is not a positive finite f32"))),
+    }
+}
+
+fn decode_bool_array(
+    header: &GgufHeader,
+    key: &str,
+    expected_len: usize,
+    read_array: &mut impl FnMut(&ArrayMeta, &mut [u8]) -> Result<(), EngError>,
+) -> Result<Vec<bool>, EngError> {
+    let Some(MetaValue::Array(arr)) = header.meta(key) else {
+        return Err(reject(format!("{key} is missing or not a GGUF array")));
+    };
+    if arr.elem_type != 7 || arr.len as usize != expected_len {
+        return Err(reject(format!(
+            "{key} must be a bool[{expected_len}] array (got elem_type={}, len={})",
+            arr.elem_type, arr.len
+        )));
+    }
+    let len = usize::try_from(arr.byte_range.end.saturating_sub(arr.byte_range.start))
+        .map_err(|_| reject(format!("{key} byte range overflows usize")))?;
+    if len != expected_len {
+        return Err(reject(format!(
+            "{key} encoded byte length {len} differs from {expected_len}"
+        )));
+    }
+    let mut bytes = vec![0u8; len];
+    read_array(arr, &mut bytes)?;
+    Ok(bytes.into_iter().map(|b| b != 0).collect())
+}
+
+fn require_tensor(header: &GgufHeader, name: &str) -> Result<(), EngError> {
+    if header.tensor(name).is_none() {
+        return Err(reject(format!("required tensor {name} is missing")));
+    }
+    Ok(())
+}
+
+impl MuseGlimmerGgufSpec {
+    /// Parses from an already-opened [`GgufWeights`] without mapping tensor payloads.
+    #[allow(dead_code)]
+    pub(crate) fn from_weights(weights: &GgufWeights) -> Result<Self, EngError> {
+        Self::parse_with(weights.header(), &mut |arr, buf| {
+            weights.read_header_range(arr.byte_range.start, buf)
+        })
+    }
+
+    /// Parses from a full-file mapped buffer (e.g. Metal `WeightMap` or unit tests).
+    #[cfg(any(
+        test,
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
+    pub(crate) fn from_mapped_bytes(
+        header: &GgufHeader,
+        file_bytes: &[u8],
+    ) -> Result<Self, EngError> {
+        Self::parse_with(header, &mut |arr, buf| {
+            let start = usize::try_from(arr.byte_range.start)
+                .map_err(|_| reject("array start offset overflows usize"))?;
+            let end = start
+                .checked_add(buf.len())
+                .ok_or_else(|| reject("array end offset overflows usize"))?;
+            let slice = file_bytes
+                .get(start..end)
+                .ok_or_else(|| reject("metadata array falls outside mapped GGUF bytes"))?;
+            buf.copy_from_slice(slice);
+            Ok(())
+        })
+    }
+
+    fn parse_with(
+        header: &GgufHeader,
+        read_array: &mut impl FnMut(&ArrayMeta, &mut [u8]) -> Result<(), EngError>,
+    ) -> Result<Self, EngError> {
+        if header.meta("general.architecture") != Some(&MetaValue::String(ARCH.to_owned())) {
+            return Err(reject("general.architecture is not muse-glimmer"));
+        }
+        if matches!(
+            header.meta(&format!("{ARCH}.rope.scaling.type")),
+            Some(MetaValue::String(kind)) if !kind.eq_ignore_ascii_case("none")
+        ) {
+            return Err(reject(
+                "rope.scaling.type is not supported by Muse Glimmer step execution",
+            ));
+        }
+        if meta_usize_or(header, "expert_count", 0) > 0 {
+            return Err(reject(
+                "expert_count is non-zero; expected dense Muse Glimmer text model",
+            ));
+        }
+
+        let block_count = meta_usize(header, "block_count")?;
+        let hidden = meta_usize(header, "embedding_length")?;
+        let ffn = meta_usize(header, "feed_forward_length")?;
+        let heads_q = meta_usize(header, "attention.head_count")?;
+        let heads_kv = meta_usize(header, "attention.head_count_kv")?;
+        if !heads_q.is_multiple_of(heads_kv) {
+            return Err(reject(format!(
+                "attention.head_count {heads_q} is not divisible by head_count_kv {heads_kv}"
+            )));
+        }
+        let head_dim = meta_usize(header, "attention.key_length")?;
+        if head_dim != meta_usize(header, "attention.value_length")? {
+            return Err(reject("attention key and value lengths differ"));
+        }
+        let eps = meta_f32(header, "attention.layer_norm_rms_epsilon")?;
+        let freq_base = meta_opt_f32(header, "rope.freq_base")?.unwrap_or(500_000.0);
+        let freq_base_swa = meta_opt_f32(header, "rope.freq_base_swa")?.unwrap_or(freq_base);
+        let rot_dims = header
+            .meta_u32(&format!("{ARCH}.rope.dimension_count"))
+            .map(|v| v as usize)
+            .filter(|&v| v > 0)
+            .unwrap_or(head_dim);
+        if rot_dims > head_dim || !rot_dims.is_power_of_two() || rot_dims < 2 {
+            return Err(reject(format!(
+                "invalid rope.dimension_count {rot_dims} for head_dim {head_dim}"
+            )));
+        }
+        let context = meta_usize(header, "context_length")?;
+        let vocab = match header.meta("tokenizer.ggml.tokens") {
+            Some(MetaValue::Array(meta)) => usize::try_from(meta.len)
+                .map_err(|_| reject("tokenizer vocabulary size overflows usize"))?,
+            _ => return Err(reject("tokenizer.ggml.tokens is missing")),
+        };
+        if let Some(meta_vocab) = header.meta_u32(&format!("{ARCH}.vocab_size"))
+            && meta_vocab as usize != vocab
+        {
+            return Err(reject(format!(
+                "vocab_size {meta_vocab} differs from tokenizer.ggml.tokens length {vocab}"
+            )));
+        }
+        let logit_scale = meta_opt_f32(header, "logit_scale")?;
+        let final_logit_softcapping = meta_opt_f32(header, "final_logit_softcapping")?;
+
+        let is_swa = decode_bool_array(
+            header,
+            &format!("{ARCH}.attention.sliding_window_pattern"),
+            block_count,
+            read_array,
+        )?;
+        let sliding_window = if is_swa.iter().any(|&v| v) {
+            meta_usize(header, "attention.sliding_window")?
+        } else {
+            meta_usize_or(header, "attention.sliding_window", 0)
+        };
+
+        for name in ["token_embd.weight", "output_norm.weight", "output.weight"] {
+            require_tensor(header, name)?;
+        }
+        for i in 0..block_count {
+            let stem = format!("blk.{i}");
+            for suffix in [
+                "attn_norm.weight",
+                "attn_q.weight",
+                "attn_k.weight",
+                "attn_v.weight",
+                "attn_gate.weight",
+                "attn_output.weight",
+                "attn_q_norm.weight",
+                "attn_k_norm.weight",
+                "post_attention_norm.weight",
+                "ffn_norm.weight",
+                "ffn_gate.weight",
+                "ffn_up.weight",
+                "ffn_down.weight",
+                "post_ffw_norm.weight",
+            ] {
+                require_tensor(header, &format!("{stem}.{suffix}"))?;
+            }
+        }
+
+        Ok(Self {
+            block_count,
+            hidden,
+            ffn,
+            heads_q,
+            heads_kv,
+            head_dim,
+            rot_dims,
+            freq_base,
+            freq_base_swa,
+            eps,
+            context,
+            vocab,
+            sliding_window,
+            is_swa,
+            logit_scale,
+            final_logit_softcapping,
+        })
+    }
+
+    /// Per-attention-slot logical sliding window (`None` on full-attention NoPE layers).
+    pub(crate) fn slot_windows(&self) -> Vec<Option<usize>> {
+        self.is_swa
+            .iter()
+            .map(|&swa| swa.then_some(self.sliding_window))
+            .collect()
+    }
+
+    /// Per-attention-slot [`SlidingWindow`] bounds with write/rollback `slack`, for building a
+    /// ring-backed [`crate::family::step::layout::StepStateLayout`].
+    pub(crate) fn sliding_per_slot(
+        &self,
+        slack: usize,
+    ) -> Result<Vec<Option<SlidingWindow>>, EngError> {
+        let mut windows = Vec::with_capacity(self.block_count);
+        for &swa in &self.is_swa {
+            let entry = if swa {
+                let ring = self
+                    .sliding_window
+                    .checked_add(slack)
+                    .ok_or_else(|| reject("sliding window plus slack overflows usize"))?;
+                Some(SlidingWindow::new(self.sliding_window, slack, ring)?)
+            } else {
+                None
+            };
+            windows.push(entry);
+        }
+        Ok(windows)
+    }
+
+    /// Canonical positional encoding descriptor for state snapshot and disk tier identity checks.
+    pub(crate) fn position_encoding(&self) -> PositionEncoding {
+        PositionEncoding::rotary(
+            self.rot_dims,
+            self.freq_base_swa,
+            1.0,
+            self.context,
+            [0, 0, 0],
+            None,
+        )
+    }
+}
+
+#[cfg(any(
+    all(feature = "native-cuda", target_os = "linux"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+mod native_recipe {
+    use super::MuseGlimmerGgufSpec;
+    use crate::family::step::attend;
+
+    impl MuseGlimmerGgufSpec {
+        /// Per-slot attention dimensions: sliding layers apply RoPE (`freq_base_swa`); full layers
+        /// are NoPE (`rot_dims == 0`). Uses `1 / sqrt(head_dim)` because the GGUF exporter folds
+        /// `qk_scale_factor` into `attn_q_norm.weight`.
+        pub(crate) fn slot_dims(&self, row_splits: usize) -> Vec<attend::Dims> {
+            let scale = (self.head_dim as f32).sqrt().recip();
+            self.is_swa
+                .iter()
+                .map(|&swa| attend::Dims {
+                    heads: self.heads_q,
+                    kv_heads: self.heads_kv,
+                    head_dim: self.head_dim,
+                    scale,
+                    eps: self.eps,
+                    rot_dims: if swa { self.rot_dims } else { 0 },
+                    freq_base: if swa {
+                        self.freq_base_swa
+                    } else {
+                        self.freq_base
+                    },
+                    row_splits,
+                })
+                .collect()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn write_kv_str(buf: &mut Vec<u8>, k: &str, v: &str) {
+        write_str(buf, k);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        write_str(buf, v);
+    }
+
+    fn write_kv_u32(buf: &mut Vec<u8>, k: &str, v: u32) {
+        write_str(buf, k);
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_kv_f32(buf: &mut Vec<u8>, k: &str, v: f32) {
+        write_str(buf, k);
+        buf.extend_from_slice(&6u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_kv_bool_arr(buf: &mut Vec<u8>, k: &str, vals: &[bool]) {
+        write_str(buf, k);
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&7u32.to_le_bytes());
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &b in vals {
+            buf.push(u8::from(b));
+        }
+    }
+
+    fn write_kv_str_arr(buf: &mut Vec<u8>, k: &str, vals: &[&str]) {
+        write_str(buf, k);
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &s in vals {
+            write_str(buf, s);
+        }
+    }
+
+    fn write_tensor_info(buf: &mut Vec<u8>, name: &str, dims: &[u64], ty: u32, off: u64) {
+        write_str(buf, name);
+        buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in dims {
+            buf.extend_from_slice(&d.to_le_bytes());
+        }
+        buf.extend_from_slice(&ty.to_le_bytes());
+        buf.extend_from_slice(&off.to_le_bytes());
+    }
+
+    fn synthetic_gguf(
+        swa_pattern: &[bool],
+        omit_tensor: Option<&str>,
+        vocab_override: Option<u32>,
+        expert_count: Option<u32>,
+    ) -> Vec<u8> {
+        let mut tensors: Vec<(String, Vec<u64>, u32)> = vec![
+            ("token_embd.weight".into(), vec![6656, 2], 12),
+            ("output.weight".into(), vec![6656, 2], 12),
+            ("output_norm.weight".into(), vec![6656], 0),
+        ];
+        for i in 0..swa_pattern.len() {
+            let s = format!("blk.{i}");
+            for (tail, dims, ty) in [
+                ("attn_norm.weight", vec![6656], 0),
+                ("attn_q.weight", vec![6656, 4096], 12),
+                ("attn_k.weight", vec![6656, 256], 12),
+                ("attn_v.weight", vec![6656, 256], 12),
+                ("attn_gate.weight", vec![6656, 4096], 12),
+                ("attn_output.weight", vec![4096, 6656], 12),
+                ("attn_q_norm.weight", vec![128], 0),
+                ("attn_k_norm.weight", vec![128], 0),
+                ("post_attention_norm.weight", vec![6656], 0),
+                ("ffn_norm.weight", vec![6656], 0),
+                ("ffn_gate.weight", vec![6656, 19968], 12),
+                ("ffn_up.weight", vec![6656, 19968], 12),
+                ("ffn_down.weight", vec![19968, 6656], 12),
+                ("post_ffw_norm.weight", vec![6656], 0),
+            ] {
+                let name = format!("{s}.{tail}");
+                if omit_tensor != Some(name.as_str()) {
+                    tensors.push((name, dims, ty));
+                }
+            }
+        }
+        let mut data = Vec::new();
+        data.extend_from_slice(b"GGUF");
+        data.extend_from_slice(&3u32.to_le_bytes());
+        data.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        let kv_count_at = data.len();
+        data.extend_from_slice(&0u64.to_le_bytes());
+        let mut kv_count = 0u64;
+        macro_rules! kv {
+            ($e:expr) => {{
+                $e;
+                kv_count += 1;
+            }};
+        }
+        kv!(write_kv_str(&mut data, "general.architecture", ARCH));
+        kv!(write_kv_u32(
+            &mut data,
+            "muse-glimmer.block_count",
+            swa_pattern.len() as u32
+        ));
+        kv!(write_kv_u32(
+            &mut data,
+            "muse-glimmer.context_length",
+            1_048_576
+        ));
+        kv!(write_kv_u32(
+            &mut data,
+            "muse-glimmer.embedding_length",
+            6656
+        ));
+        kv!(write_kv_u32(
+            &mut data,
+            "muse-glimmer.feed_forward_length",
+            19968
+        ));
+        kv!(write_kv_u32(
+            &mut data,
+            "muse-glimmer.attention.head_count",
+            32
+        ));
+        kv!(write_kv_u32(
+            &mut data,
+            "muse-glimmer.attention.head_count_kv",
+            2
+        ));
+        kv!(write_kv_u32(
+            &mut data,
+            "muse-glimmer.attention.key_length",
+            128
+        ));
+        kv!(write_kv_u32(
+            &mut data,
+            "muse-glimmer.attention.value_length",
+            128
+        ));
+        kv!(write_kv_f32(
+            &mut data,
+            "muse-glimmer.attention.layer_norm_rms_epsilon",
+            1e-5
+        ));
+        kv!(write_kv_u32(
+            &mut data,
+            "muse-glimmer.attention.sliding_window",
+            2048
+        ));
+        kv!(write_kv_bool_arr(
+            &mut data,
+            "muse-glimmer.attention.sliding_window_pattern",
+            swa_pattern
+        ));
+        kv!(write_kv_f32(
+            &mut data,
+            "muse-glimmer.rope.freq_base",
+            500_000.0
+        ));
+        kv!(write_kv_f32(
+            &mut data,
+            "muse-glimmer.rope.freq_base_swa",
+            500_000.0
+        ));
+        kv!(write_kv_u32(
+            &mut data,
+            "muse-glimmer.rope.dimension_count",
+            128
+        ));
+        kv!(write_kv_f32(
+            &mut data,
+            "muse-glimmer.final_logit_softcapping",
+            20.0
+        ));
+        kv!(write_kv_f32(
+            &mut data,
+            "muse-glimmer.logit_scale",
+            0.196_116_13
+        ));
+        kv!(write_kv_u32(
+            &mut data,
+            "muse-glimmer.vocab_size",
+            vocab_override.unwrap_or(2)
+        ));
+        if let Some(n) = expert_count {
+            kv!(write_kv_u32(&mut data, "muse-glimmer.expert_count", n));
+        }
+        kv!(write_kv_str_arr(
+            &mut data,
+            "tokenizer.ggml.tokens",
+            &["a", "b"]
+        ));
+        data[kv_count_at..kv_count_at + 8].copy_from_slice(&kv_count.to_le_bytes());
+
+        let mut off = 0u64;
+        for (name, dims, ty) in &tensors {
+            write_tensor_info(&mut data, name, dims, *ty, off);
+            off += 1 << 28;
+        }
+        while !data.len().is_multiple_of(32) {
+            data.push(0);
+        }
+        data
+    }
+
+    fn parse(data: &[u8]) -> Result<MuseGlimmerGgufSpec, EngError> {
+        let mut cursor = std::io::Cursor::new(data);
+        let header = GgufHeader::parse(&mut cursor, u64::MAX, u64::MAX).expect("parse header");
+        MuseGlimmerGgufSpec::from_mapped_bytes(&header, data)
+    }
+
+    #[test]
+    fn parses_mixed_swa_rope_and_full_nope_spec() {
+        let data = synthetic_gguf(&[true, true, true, false], None, None, None);
+        let spec = parse(&data).expect("spec");
+        assert_eq!(crate::family::muse_glimmer::FAMILY, "muse_glimmer");
+        assert_eq!(spec.block_count, 4);
+        assert_eq!(spec.hidden, 6656);
+        assert_eq!(spec.ffn, 19968);
+        assert_eq!(spec.heads_q, 32);
+        assert_eq!(spec.heads_kv, 2);
+        assert_eq!(spec.head_dim, 128);
+        assert_eq!(spec.rot_dims, 128);
+        assert_eq!(spec.freq_base, 500_000.0);
+        assert!((spec.eps - 1e-5).abs() < 1e-9);
+        assert_eq!(spec.context, 1_048_576);
+        assert_eq!(spec.vocab, 2);
+        assert_eq!(spec.final_logit_softcapping, Some(20.0));
+        assert!((spec.logit_scale.unwrap() - 0.196_116_13).abs() < 1e-7);
+
+        #[cfg(any(
+            all(feature = "native-cuda", target_os = "linux"),
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        ))]
+        {
+            let dims = spec.slot_dims(16);
+            assert_eq!(dims[0].rot_dims, 128);
+            assert_eq!(dims[2].rot_dims, 128);
+            assert_eq!(dims[3].rot_dims, 0);
+            assert!((dims[0].scale - (128.0f32).sqrt().recip()).abs() < 1e-7);
+        }
+
+        assert_eq!(
+            spec.slot_windows(),
+            vec![Some(2048), Some(2048), Some(2048), None]
+        );
+        let sliding = spec.sliding_per_slot(15).expect("sliding");
+        assert_eq!(sliding[0].unwrap().ring_capacity, 2063);
+        assert!(sliding[3].is_none());
+        let _pos = spec.position_encoding();
+    }
+
+    #[test]
+    fn rejects_missing_gated_or_post_norm_tensors() {
+        for missing in [
+            "blk.0.attn_gate.weight",
+            "blk.3.post_attention_norm.weight",
+            "blk.3.post_ffw_norm.weight",
+        ] {
+            let data = synthetic_gguf(&[true, true, true, false], Some(missing), None, None);
+            let err = parse(&data).expect_err("missing tensor must fail");
+            assert!(
+                format!("{err:?}").contains(missing),
+                "expected {missing} in error: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_vocab_mismatch_and_moe_headers() {
+        let mismatch = synthetic_gguf(&[true], None, Some(99), None);
+        assert!(parse(&mismatch).is_err());
+
+        let moe = synthetic_gguf(&[true], None, None, Some(8));
+        assert!(parse(&moe).is_err());
+    }
+}

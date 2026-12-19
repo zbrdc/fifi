@@ -100,6 +100,7 @@ pub(crate) mod kv_ring;
 )]
 pub(crate) mod kvq_codec;
 pub mod minicpm;
+pub(crate) mod muse_glimmer;
 pub mod nemotron;
 pub mod qwen;
 pub mod raon;
