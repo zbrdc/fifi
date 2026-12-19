@@ -548,6 +548,110 @@ impl Weights {
     pub(crate) fn projector(&self) -> NemoProjector {
         NemoProjector::new(self.gguf.clone(), self.checkpoint.clone())
     }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn cuda_projector(&self) -> Result<NemoProjector, EngError> {
+        let gguf = self.gguf.clone().ok_or_else(|| {
+            EngError::Checkpoint("nemochonk cuda: a checkpoint backend has no CUDA path".into())
+        })?;
+        let NemoExpertIndex::Gguf(expert_index) = &self.expert_index else {
+            return Err(EngError::Checkpoint(
+                "nemochonk cuda: a checkpoint backend has no CUDA path".into(),
+            ));
+        };
+        let mut dense_names = self.cuda_dense_names();
+        dense_names.sort();
+        dense_names.dedup();
+        NemoProjector::new_cuda(
+            gguf,
+            expert_index.clone(),
+            dense_names,
+            self.geometry.expert_ff,
+            self.geometry.latent,
+            self.geometry.experts,
+            self.geometry.top_k,
+        )
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn cuda_dense_names(&self) -> Vec<String> {
+        fn push(matrix: &TensorRef, gguf: &GgufWeights, names: &mut Vec<String>) {
+            let Some(name) = matrix.gguf_name() else {
+                return;
+            };
+            let Some(tensor) = gguf.header().tensor(name) else {
+                return;
+            };
+            let dims = tensor.dims();
+            let cols = dims.first().copied().unwrap_or(0);
+            let rows = dims.get(1).copied().unwrap_or(1);
+            // Shared tiled Q8_0 projection needs 8-row groups and 256-value k tiles;
+            // off-grid or unsupported dense tensors stay on the host projector.
+            let eligible = match tensor.ggml_type() {
+                GgufType::F32 => true,
+                GgufType::Q80 => {
+                    rows.is_multiple_of(8) && cols.is_multiple_of(256) && cols <= 32_768
+                }
+                _ => false,
+            };
+            if eligible {
+                names.push(name.to_owned());
+            }
+        }
+        let Some(gguf) = self.gguf.as_ref() else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        push(&self.output, gguf, &mut names);
+        for layer in &self.layers {
+            match &layer.mixer {
+                MixerWeights::Gdp(gdp) => {
+                    for matrix in [
+                        &gdp.q,
+                        &gdp.k,
+                        &gdp.v,
+                        &gdp.output,
+                        &gdp.gate,
+                        &gdp.alpha,
+                        &gdp.beta,
+                    ] {
+                        push(matrix, gguf, &mut names);
+                    }
+                }
+                MixerWeights::Sparse(sparse) => {
+                    for matrix in [&sparse.q, &sparse.k, &sparse.v, &sparse.output] {
+                        push(matrix, gguf, &mut names);
+                    }
+                    for matrix in [
+                        &sparse.indexer.attn_k,
+                        &sparse.indexer.attn_q_b,
+                        &sparse.indexer.proj,
+                    ] {
+                        push(matrix, gguf, &mut names);
+                    }
+                }
+            }
+            match &layer.ffn {
+                FfnWeights::None => {}
+                FfnWeights::Dense(dense) => {
+                    push(&dense.up, gguf, &mut names);
+                    push(&dense.down, gguf, &mut names);
+                }
+                FfnWeights::Moe(moe) => {
+                    for matrix in [
+                        &moe.gate,
+                        &moe.latent_down,
+                        &moe.latent_up,
+                        &moe.shared_up,
+                        &moe.shared_down,
+                    ] {
+                        push(matrix, gguf, &mut names);
+                    }
+                }
+            }
+        }
+        names
+    }
 }
 
 /// Validates everything admission needs without reading tensor payloads or

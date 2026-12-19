@@ -26,6 +26,11 @@ pub(crate) struct GgufMatrix {
 }
 
 impl GgufMatrix {
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
     pub(crate) fn new(
         header: &GgufHeader,
         name: &str,

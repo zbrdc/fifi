@@ -795,7 +795,15 @@ pub(crate) fn build_config(args: &ModelServeArgs) -> Result<Config, StartupError
         _ => eprint!("{}", warned_checks(&report)),
     }
 
-    let backend = if embedded.is_some() || discovered.family == nemochonk::FAMILY {
+    let backend = if discovered.family == nemochonk::FAMILY {
+        if discovered.weight_format == "gguf"
+            && cfg!(all(feature = "native-cuda", target_os = "linux"))
+        {
+            "cuda"
+        } else {
+            "cpu"
+        }
+    } else if embedded.is_some() {
         "cpu"
     } else {
         backend_name(crate::family::qwen::qwen36::factory::backend_of_build())

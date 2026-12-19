@@ -1201,6 +1201,54 @@ impl CudaProjector {
     }
 }
 
+impl CudaProjector {
+    /// Projects a raw F32 matrix already uploaded through this projector. The
+    /// shared `Projector::linear` contract keeps rejecting raw tensors; this
+    /// entry exists for a family that stores small routing matrices as F32 and
+    /// executes them with the same CUDA context.
+    pub(crate) fn linear_f32_raw(
+        &mut self,
+        weight: &CudaWeight,
+        x: &[f32],
+    ) -> Result<Vec<f32>, EngError> {
+        self.context.ensure_usable()?;
+        let CudaWeight::Raw {
+            name,
+            ty: GgufType::F32,
+            buffer,
+        } = weight
+        else {
+            return Err(EngError::Checkpoint(format!(
+                "tensor {} is not a raw F32 matrix",
+                weight.name()
+            )));
+        };
+        if x.is_empty() {
+            return Err(EngError::BadRequest(format!(
+                "cuda linear input for tensor {name} is empty"
+            )));
+        }
+        let row_bytes = x
+            .len()
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| EngError::MemoryPlan(format!("tensor {name} input overflows")))?;
+        if !buffer.bytes().is_multiple_of(row_bytes) {
+            return Err(EngError::Checkpoint(format!(
+                "tensor {name} has {} raw F32 bytes, not a whole number of {}-value rows",
+                buffer.bytes(),
+                x.len()
+            )));
+        }
+        let rows = buffer.bytes() / row_bytes;
+        if rows == 0 {
+            return Err(EngError::Checkpoint(format!(
+                "tensor {name} has no raw F32 rows"
+            )));
+        }
+        self.context.linear_f32(buffer, [rows, x.len()], x)
+    }
+}
+
 impl Projector for CudaProjector {
     type Weight = CudaWeight;
 

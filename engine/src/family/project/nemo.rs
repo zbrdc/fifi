@@ -44,6 +44,14 @@ impl NemoMatrix {
             manifest, name, rows, cols, permute,
         )?))
     }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn gguf_name(&self) -> Option<&str> {
+        match self {
+            Self::Gguf(matrix) => Some(matrix.name()),
+            Self::Checkpoint(_) => None,
+        }
+    }
 }
 
 pub(crate) enum NemoExpertTensor<'a> {
@@ -158,6 +166,8 @@ impl NemoExpertIndex {
 pub(crate) struct NemoProjector {
     gguf: Option<GgufProjector>,
     checkpoint: Option<CheckpointProjector>,
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    cuda: Option<NemoCuda>,
 }
 
 impl NemoProjector {
@@ -168,7 +178,35 @@ impl NemoProjector {
         Self {
             gguf: gguf.map(GgufProjector::new),
             checkpoint: checkpoint.map(CheckpointProjector::new),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            cuda: None,
         }
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn new_cuda(
+        gguf: Arc<GgufWeights>,
+        expert_index: GgufExpertIndex,
+        dense_names: Vec<String>,
+        expert_ff: usize,
+        latent: usize,
+        experts: usize,
+        top_k: usize,
+    ) -> Result<Self, EngError> {
+        let cuda = NemoCuda::new(
+            Arc::clone(&gguf),
+            expert_index,
+            dense_names,
+            expert_ff,
+            latent,
+            experts,
+            top_k,
+        )?;
+        Ok(Self {
+            gguf: Some(GgufProjector::new(gguf)),
+            checkpoint: None,
+            cuda: Some(cuda),
+        })
     }
 
     pub(crate) fn expert_slice_linear(
@@ -200,6 +238,27 @@ impl NemoProjector {
             }
         }
     }
+    /// Runs one MoE layer's routed experts on the CUDA backend when one is attached.
+    /// Returns `None` when the projector has no CUDA expert path, so the caller runs
+    /// the host expert loop unchanged.
+    #[cfg_attr(
+        not(all(feature = "native-cuda", target_os = "linux")),
+        allow(dead_code, reason = "host fallbacks never call the CUDA layer entry")
+    )]
+    pub(crate) fn moe_routed<F: FnMut(&mut [f32])>(
+        &mut self,
+        slot: usize,
+        selected: &[(usize, f32)],
+        latent: &[f32],
+        activate: F,
+    ) -> Result<Option<Vec<f32>>, EngError> {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if let Some(cuda) = self.cuda.as_mut() {
+            return cuda.moe_routed(slot, selected, latent, activate).map(Some);
+        }
+        let _ = (slot, selected, latent, activate);
+        Ok(None)
+    }
 }
 
 impl Projector for NemoProjector {
@@ -207,11 +266,18 @@ impl Projector for NemoProjector {
 
     fn linear(&mut self, weight: &NemoMatrix, x: &[f32]) -> Result<Vec<f32>, EngError> {
         match weight {
-            NemoMatrix::Gguf(weight) => self
-                .gguf
-                .as_mut()
-                .ok_or_else(|| backend_missing("GGUF"))?
-                .linear(weight, x),
+            NemoMatrix::Gguf(weight) => {
+                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                if let Some(cuda) = self.cuda.as_mut()
+                    && cuda.contains(weight.name())
+                {
+                    return cuda.linear(weight, x);
+                }
+                self.gguf
+                    .as_mut()
+                    .ok_or_else(|| backend_missing("GGUF"))?
+                    .linear(weight, x)
+            }
             NemoMatrix::Checkpoint(weight) => self
                 .checkpoint
                 .as_mut()
@@ -247,8 +313,771 @@ impl Projector for NemoProjector {
     }
 }
 
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+mod cuda_state {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::{
+        expert_tier::{
+            CudaBankLease, CudaStreamBanks, ExpertId, ExpertPayload, ExpertPayloadSource,
+            ExpertPayloadView, GpuExpertStore, GpuLayerPlan, Placement, Residency, StreamBankPlan,
+            place_gpu_layers, vram_headroom_for_total,
+        },
+        family::project::Projector,
+        family::project::cuda::{CudaProjector, CudaWeight, CudaWeights, LoadOptions, Reserve},
+        kernels::cuda::{
+            CudaContext, DeviceBuffer, DeviceStream,
+            resident::dense_gemv::{DenseDtype, DenseGemvCall, DenseGemvShape},
+        },
+        weights::{GgufType, page_cache},
+    };
+
+    struct PrefetchedPart {
+        key: (ExpertId, usize),
+        range: std::ops::Range<usize>,
+    }
+
+    /// The GGUF expert source of the shared CUDA stream transport. A staging refill asks for
+    /// all picked experts, which reads their slices in file order into one bounded host buffer
+    /// before the shared transport packs them into its pinned bank.
+    struct GgufNemoSource {
+        gguf: Arc<GgufWeights>,
+        index: GgufExpertIndex,
+        shapes: [[u32; 2]; 2],
+        part_bytes: [usize; 2],
+        prefetched: Vec<PrefetchedPart>,
+        prefetch_buf: Vec<u8>,
+    }
+
+    impl GgufNemoSource {
+        fn new(
+            gguf: Arc<GgufWeights>,
+            index: GgufExpertIndex,
+            expert_ff: usize,
+            latent: usize,
+        ) -> Result<Self, EngError> {
+            let shape = |rows: usize, cols: usize| -> Result<[u32; 2], EngError> {
+                Ok([
+                    u32::try_from(rows).map_err(|_| {
+                        EngError::MemoryPlan("nemochonk cuda: expert shape overflow".into())
+                    })?,
+                    u32::try_from(cols).map_err(|_| {
+                        EngError::MemoryPlan("nemochonk cuda: expert shape overflow".into())
+                    })?,
+                ])
+            };
+            Ok(Self {
+                gguf,
+                index,
+                shapes: [shape(expert_ff, latent)?, shape(latent, expert_ff)?],
+                part_bytes: [
+                    mxfp4_slice_bytes(expert_ff, latent, latent, "ffn_up_exps")?,
+                    mxfp4_slice_bytes(latent, expert_ff, expert_ff, "ffn_down_exps")?,
+                ],
+                prefetched: Vec::new(),
+                prefetch_buf: Vec::new(),
+            })
+        }
+
+        fn slice(&self, id: ExpertId, part: usize) -> Result<ExpertSlice<'_>, EngError> {
+            if part >= 2 {
+                return Err(EngError::BadRequest(format!(
+                    "nemochonk expert source: part {part} is not up or down"
+                )));
+            }
+            let slices = self
+                .index
+                .slices(id.layer as usize, id.expert as usize)
+                .map_err(|error| {
+                    EngError::BadRequest(format!("nemochonk expert source: {error}"))
+                })?;
+            let slice = if part == 0 { slices.up } else { slices.down };
+            if slice.ty != GgufType::Mxfp4 {
+                return Err(EngError::Checkpoint(format!(
+                    "nemochonk expert source: tensor {} is {}, expected MXFP4",
+                    slice.name,
+                    slice.ty.name()
+                )));
+            }
+            let expected = u64::try_from(self.part_bytes[part])
+                .map_err(|_| EngError::MemoryPlan("nemochonk cuda: slice overflow".into()))?;
+            let found = slice
+                .file_range
+                .end
+                .checked_sub(slice.file_range.start)
+                .ok_or_else(|| {
+                    EngError::Checkpoint(format!(
+                        "nemochonk expert source: tensor {} slice range is reversed",
+                        slice.name
+                    ))
+                })?;
+            if found != expected {
+                return Err(EngError::Checkpoint(format!(
+                    "nemochonk expert source: tensor {} slice is {found} bytes, expected {expected}",
+                    slice.name
+                )));
+            }
+            Ok(slice)
+        }
+    }
+
+    impl ExpertPayloadSource for GgufNemoSource {
+        fn parts(&self) -> usize {
+            2
+        }
+
+        fn payload(&mut self, id: ExpertId, part: usize) -> Result<ExpertPayload, EngError> {
+            let slice = self.slice(id, part)?;
+            let len = self.part_bytes[part];
+            let mut data = Vec::new();
+            data.try_reserve_exact(len).map_err(|error| {
+                EngError::MemoryPlan(format!(
+                    "nemochonk cuda: expert payload of {len} bytes: {error}"
+                ))
+            })?;
+            data.resize(len, 0);
+            self.gguf
+                .read_file_ranges(&mut [(slice.shard, slice.file_range.start, &mut data)])?;
+            Ok(ExpertPayload {
+                data,
+                scales: Vec::new(),
+                tensor_scale: 1.0,
+                shape: self.shapes[part],
+            })
+        }
+
+        fn with_payload<R>(
+            &mut self,
+            id: ExpertId,
+            part: usize,
+            consume: impl FnOnce(ExpertPayloadView<'_>) -> Result<R, EngError>,
+        ) -> Result<R, EngError> {
+            if let Some(entry) = self.prefetched.iter().find(|entry| entry.key == (id, part)) {
+                let view = ExpertPayloadView {
+                    data: &self.prefetch_buf[entry.range.clone()],
+                    scales: &[],
+                    tensor_scale: 1.0,
+                    shape: self.shapes[part],
+                };
+                return consume(view);
+            }
+            let payload = self.payload(id, part)?;
+            consume(payload.as_view())
+        }
+
+        fn prefetch_experts(&mut self, ids: &[ExpertId]) -> Result<(), EngError> {
+            self.prefetched.clear();
+            if ids.is_empty() {
+                self.prefetch_buf.clear();
+                return Ok(());
+            }
+            struct Entry {
+                shard: usize,
+                start: u64,
+                id: ExpertId,
+                part: usize,
+                len: usize,
+            }
+            let mut entries = Vec::new();
+            entries
+                .try_reserve_exact(ids.len().saturating_mul(2))
+                .map_err(|error| {
+                    EngError::MemoryPlan(format!("nemochonk cuda: expert prefetch: {error}"))
+                })?;
+            for &id in ids {
+                for (part, len) in self.part_bytes.into_iter().enumerate() {
+                    let slice = self.slice(id, part)?;
+                    entries.push(Entry {
+                        shard: slice.shard,
+                        start: slice.file_range.start,
+                        id,
+                        part,
+                        len,
+                    });
+                }
+            }
+            entries.sort_unstable_by_key(|entry| (entry.shard, entry.start));
+            let total = entries
+                .iter()
+                .try_fold(0usize, |sum, entry| sum.checked_add(entry.len))
+                .ok_or_else(|| EngError::MemoryPlan("nemochonk cuda: prefetch overflow".into()))?;
+            let mut buffer = std::mem::take(&mut self.prefetch_buf);
+            buffer.clear();
+            buffer.try_reserve_exact(total).map_err(|error| {
+                EngError::MemoryPlan(format!("nemochonk cuda: expert prefetch buffer: {error}"))
+            })?;
+            buffer.resize(total, 0);
+            let mut reads = Vec::with_capacity(entries.len());
+            let mut ranges = Vec::with_capacity(entries.len());
+            let mut rest = buffer.as_mut_slice();
+            let mut offset = 0usize;
+            for entry in &entries {
+                let (head, tail) = rest.split_at_mut(entry.len);
+                reads.push((entry.shard, entry.start, head));
+                let end = offset + entry.len;
+                ranges.push(PrefetchedPart {
+                    key: (entry.id, entry.part),
+                    range: offset..end,
+                });
+                offset = end;
+                rest = tail;
+            }
+            if let Err(error) = self.gguf.read_file_ranges(&mut reads) {
+                drop(reads);
+                self.prefetch_buf = buffer;
+                return Err(error);
+            }
+            drop(reads);
+            self.prefetch_buf = buffer;
+            self.prefetched = ranges;
+            Ok(())
+        }
+
+        fn release_layer(&mut self, layer: u32) -> Result<(), EngError> {
+            let experts = self.index.experts();
+            if experts == 0 {
+                return Ok(());
+            }
+            let first = self.index.slices(layer as usize, 0).map_err(|error| {
+                EngError::Checkpoint(format!("nemochonk expert release: {error}"))
+            })?;
+            let last = self
+                .index
+                .slices(layer as usize, experts - 1)
+                .map_err(|error| {
+                    EngError::Checkpoint(format!("nemochonk expert release: {error}"))
+                })?;
+            let files = self.gguf.files();
+            for (first, last) in [(&first.up, &last.up), (&first.down, &last.down)] {
+                if first.shard == last.shard && last.file_range.end > first.file_range.start {
+                    let len = last.file_range.end.saturating_sub(first.file_range.start);
+                    if len > 0 {
+                        page_cache::drop_file_range(
+                            &files[first.shard],
+                            first.file_range.start,
+                            len,
+                        )
+                        .map_err(|error| {
+                            EngError::Checkpoint(format!(
+                                "nemochonk expert page-cache release: {error}"
+                            ))
+                        })?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn release_experts(&mut self, _ids: &[ExpertId]) -> Result<(), EngError> {
+            // The prefetched bytes were copied into the shared pinned bank; keep only the
+            // buffer's capacity, never a second copy of the experts.
+            self.prefetched.clear();
+            self.prefetch_buf.clear();
+            Ok(())
+        }
+    }
+
+    struct ResidentStore<'a> {
+        ctx: &'a CudaContext,
+        experts: usize,
+        part_bytes: [usize; 2],
+        banks: &'a mut BTreeMap<u32, [Option<DeviceBuffer>; 2]>,
+    }
+
+    impl GpuExpertStore for ResidentStore<'_> {
+        fn upload(
+            &mut self,
+            id: ExpertId,
+            part: usize,
+            payload: &ExpertPayload,
+        ) -> Result<(), EngError> {
+            let expected = self.part_bytes.get(part).copied().ok_or_else(|| {
+                EngError::BadRequest("nemochonk resident store: unknown expert part".into())
+            })?;
+            if payload.data.len() != expected || !payload.scales.is_empty() {
+                return Err(EngError::Checkpoint(format!(
+                    "nemochonk resident store: expert {} part {part} is {} bytes with {} scale bytes, \
+                     expected {expected} MXFP4 bytes",
+                    id.expert,
+                    payload.data.len(),
+                    payload.scales.len()
+                )));
+            }
+            if id.expert as usize >= self.experts {
+                return Err(EngError::BadRequest(format!(
+                    "nemochonk resident store: expert {} is outside 0..{}",
+                    id.expert, self.experts
+                )));
+            }
+            let slot = self
+                .banks
+                .entry(id.layer)
+                .or_default()
+                .get_mut(part)
+                .ok_or_else(|| {
+                    EngError::BadRequest("nemochonk resident store: unknown expert part".into())
+                })?;
+            if slot.is_none() {
+                let bytes = expected.checked_mul(self.experts).ok_or_else(|| {
+                    EngError::MemoryPlan("nemochonk resident store: bank size overflow".into())
+                })?;
+                *slot = Some(self.ctx.allocate(bytes)?);
+            }
+            let bank = slot.as_ref().expect("allocated resident bank");
+            self.ctx
+                .upload_at(bank, id.expert as usize * expected, &payload.data)
+        }
+
+        fn free_bytes(&self) -> Result<u64, EngError> {
+            Ok(self.ctx.memory_info()?.free as u64)
+        }
+
+        fn headroom_bytes(&self) -> Result<u64, EngError> {
+            Ok(vram_headroom_for_total(
+                self.ctx.memory_info()?.total as u64,
+            ))
+        }
+
+        fn reserved_bytes(&self) -> u64 {
+            0
+        }
+
+        fn finish_placement(&mut self, _free_bytes: u64) -> Result<(), EngError> {
+            Ok(())
+        }
+    }
+
+    pub(super) struct NemoCuda {
+        dense: CudaProjector,
+        weights: CudaWeights,
+        source: GgufNemoSource,
+        stream: DeviceStream,
+        x_buf: DeviceBuffer,
+        y_buf: DeviceBuffer,
+        part_bytes: [usize; 2],
+        expert_ff: usize,
+        latent: usize,
+        top_k: usize,
+        residency: Residency,
+        resident: BTreeMap<u32, [Option<DeviceBuffer>; 2]>,
+        banks: CudaStreamBanks,
+    }
+
+    impl NemoCuda {
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn new(
+            gguf: Arc<GgufWeights>,
+            index: GgufExpertIndex,
+            dense_names: Vec<String>,
+            expert_ff: usize,
+            latent: usize,
+            experts: usize,
+            top_k: usize,
+        ) -> Result<Self, EngError> {
+            if dense_names.is_empty()
+                || expert_ff == 0
+                || latent == 0
+                || experts == 0
+                || top_k == 0
+                || top_k > experts
+                || index.layers() == 0
+                || index.experts() != experts
+            {
+                return Err(EngError::BadRequest(
+                    "nemochonk cuda: invalid dense or expert geometry".into(),
+                ));
+            }
+            let up_bytes = mxfp4_slice_bytes(expert_ff, latent, latent, "ffn_up_exps")?;
+            let down_bytes = mxfp4_slice_bytes(latent, expert_ff, expert_ff, "ffn_down_exps")?;
+            let part_bytes = [up_bytes, down_bytes];
+            let max_dim = expert_ff.max(latent);
+            let scratch_values = top_k.checked_mul(max_dim).ok_or_else(|| {
+                EngError::MemoryPlan("nemochonk cuda: scratch geometry overflow".into())
+            })?;
+            let scratch_bytes = scratch_values.checked_mul(4).ok_or_else(|| {
+                EngError::MemoryPlan("nemochonk cuda: scratch byte overflow".into())
+            })?;
+            let align = CudaStreamBanks::PAYLOAD_ALIGNMENT;
+            let aligned_up = up_bytes.checked_next_multiple_of(align).ok_or_else(|| {
+                EngError::MemoryPlan("nemochonk cuda: stream alignment overflow".into())
+            })?;
+            let aligned_down = down_bytes.checked_next_multiple_of(align).ok_or_else(|| {
+                EngError::MemoryPlan("nemochonk cuda: stream alignment overflow".into())
+            })?;
+            let bank_bytes = top_k
+                .checked_mul(aligned_up.checked_add(aligned_down).ok_or_else(|| {
+                    EngError::MemoryPlan("nemochonk cuda: stream bank overflow".into())
+                })?)
+                .ok_or_else(|| {
+                    EngError::MemoryPlan("nemochonk cuda: stream bank overflow".into())
+                })?;
+            let bank_bytes_u64 = u64::try_from(bank_bytes)
+                .map_err(|_| EngError::MemoryPlan("nemochonk cuda: stream bank overflow".into()))?;
+            // The shared bank plan reserves metadata plus one temporary payload per slot;
+            // twice the bank plus a MiB keeps both the metadata and payload checks clear.
+            let bank_scratch = bank_bytes
+                .checked_add(1 << 20)
+                .and_then(|bytes| bytes.checked_mul(2))
+                .ok_or_else(|| {
+                    EngError::MemoryPlan("nemochonk cuda: stream scratch overflow".into())
+                })?;
+            let plan = StreamBankPlan::new(
+                bank_bytes_u64,
+                0,
+                u64::try_from(bank_scratch).map_err(|_| {
+                    EngError::MemoryPlan("nemochonk cuda: stream scratch overflow".into())
+                })?,
+            )?;
+            let dense = CudaProjector::new()?;
+            let names: Vec<&str> = dense_names.iter().map(String::as_str).collect();
+            let options = LoadOptions {
+                reserve: Reserve {
+                    kv_cache: 0,
+                    work: 0,
+                    headroom: 1 << 30,
+                },
+                ..LoadOptions::default()
+            };
+            let weights = dense.load(&gguf, &names, options)?;
+            let context = dense.context();
+            let stream = context.stream()?;
+            let x_buf = context.allocate(scratch_bytes)?;
+            let y_buf = context.allocate(scratch_bytes)?;
+            let banks = CudaStreamBanks::new(context, plan)?;
+            let mut source = GgufNemoSource::new(gguf, index, expert_ff, latent)?;
+            let mut resident: BTreeMap<u32, [Option<DeviceBuffer>; 2]> = BTreeMap::new();
+            let mut store = ResidentStore {
+                ctx: context,
+                experts,
+                part_bytes,
+                banks: &mut resident,
+            };
+            let moe_layers: Vec<u32> = (0..source.index.layers() as u32).collect();
+            let layer_bytes = part_bytes
+                .iter()
+                .try_fold(0u64, |sum, &bytes| sum.checked_add(bytes as u64))
+                .and_then(|one| one.checked_mul(experts as u64))
+                .ok_or_else(|| {
+                    EngError::MemoryPlan("nemochonk cuda: resident layer size overflow".into())
+                })?;
+            let residency = place_gpu_layers(
+                GpuLayerPlan::Auto,
+                &moe_layers,
+                u32::try_from(experts).map_err(|_| {
+                    EngError::BadRequest("nemochonk cuda: expert count overflow".into())
+                })?,
+                layer_bytes,
+                &mut store,
+                &mut source,
+            )?;
+            eprintln!(
+                "nemochonk cuda: {} of {} MoE layers resident in VRAM; {} layers stream through shared banks",
+                resident.len(),
+                moe_layers.len(),
+                moe_layers.len().saturating_sub(resident.len())
+            );
+            Ok(Self {
+                dense,
+                weights,
+                source,
+                stream,
+                x_buf,
+                y_buf,
+                part_bytes,
+                expert_ff,
+                latent,
+                top_k,
+                residency,
+                resident,
+                banks,
+            })
+        }
+
+        pub(super) fn contains(&self, name: &str) -> bool {
+            self.weights.get(name).is_some()
+        }
+
+        pub(super) fn linear(
+            &mut self,
+            matrix: &GgufMatrix,
+            x: &[f32],
+        ) -> Result<Vec<f32>, EngError> {
+            let Self { dense, weights, .. } = self;
+            let Some(weight) = weights.get(matrix.name()) else {
+                return Err(EngError::Checkpoint(format!(
+                    "nemochonk cuda: tensor {} was not uploaded as a dense matrix",
+                    matrix.name()
+                )));
+            };
+            match weight {
+                CudaWeight::Raw {
+                    ty: GgufType::F32, ..
+                } => dense.linear_f32_raw(weight, x),
+                _ => Projector::linear(dense, weight, x),
+            }
+        }
+
+        pub(super) fn moe_routed<F: FnMut(&mut [f32])>(
+            &mut self,
+            slot: usize,
+            selected: &[(usize, f32)],
+            latent: &[f32],
+            mut activate: F,
+        ) -> Result<Vec<f32>, EngError> {
+            let experts = self.source.index.experts();
+            if slot >= self.source.index.layers() {
+                return Err(EngError::BadRequest(format!(
+                    "nemochonk cuda: MoE slot {slot} is outside {}",
+                    self.source.index.layers()
+                )));
+            }
+            if latent.len() != self.latent {
+                return Err(EngError::BadRequest(format!(
+                    "nemochonk cuda: routed MOE takes {} latent values, got {}",
+                    self.latent,
+                    latent.len()
+                )));
+            }
+            let count = selected.len();
+            if count > self.top_k {
+                return Err(EngError::BadRequest(format!(
+                    "nemochonk cuda: routed MOE takes at most {} experts, got {count}",
+                    self.top_k
+                )));
+            }
+            for &(expert, weight) in selected {
+                if expert >= experts {
+                    return Err(EngError::BadRequest(format!(
+                        "nemochonk cuda: selected expert {expert} is outside 0..{experts}"
+                    )));
+                }
+                if !weight.is_finite() {
+                    return Err(EngError::BadRequest(
+                        "nemochonk cuda: routed expert weight is not finite".into(),
+                    ));
+                }
+            }
+            if count == 0 {
+                return Ok(vec![0.0; self.latent]);
+            }
+            let cold_ids: Vec<ExpertId> = selected
+                .iter()
+                .filter_map(|&(expert, _)| {
+                    let id = ExpertId {
+                        layer: slot as u32,
+                        expert: expert as u32,
+                    };
+                    (self.residency.placement(id) != Placement::Gpu).then_some(id)
+                })
+                .collect();
+            let Self {
+                dense,
+                source,
+                stream,
+                x_buf,
+                y_buf,
+                part_bytes,
+                expert_ff,
+                latent: latent_dim,
+                residency,
+                resident,
+                banks,
+                ..
+            } = self;
+            let context = dense.context();
+            let lease = if cold_ids.is_empty() {
+                None
+            } else {
+                let (bank, _) = banks.slots_mut();
+                bank.stage_demand(context, source, &cold_ids)?
+            };
+            let mut up_host = vec![0u8; count * *expert_ff * 4];
+            let mut down_host = vec![0u8; count * *latent_dim * 4];
+            {
+                let compute = lease
+                    .as_ref()
+                    .map(CudaBankLease::stream)
+                    .unwrap_or(&*stream);
+                let mut latent_bytes = Vec::with_capacity(latent.len() * 4);
+                for &value in latent {
+                    latent_bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                context.upload_at(x_buf, 0, &latent_bytes)?;
+                for (row, &(expert, _)) in selected.iter().enumerate() {
+                    let id = ExpertId {
+                        layer: slot as u32,
+                        expert: expert as u32,
+                    };
+                    let weight = if residency.placement(id) == Placement::Gpu {
+                        let bank = resident
+                            .get(&(slot as u32))
+                            .and_then(|parts| parts[0].as_ref())
+                            .ok_or_else(|| {
+                                EngError::Checkpoint(format!(
+                                    "nemochonk cuda: resident expert {expert} of slot {slot} has no up bank"
+                                ))
+                            })?;
+                        bank.range(expert * part_bytes[0], part_bytes[0])?
+                    } else {
+                        let lease = lease.as_ref().ok_or_else(|| {
+                            EngError::Checkpoint(
+                                "nemochonk cuda: cold expert had no stream lease".into(),
+                            )
+                        })?;
+                        lease.part(id, 0)?.data
+                    };
+                    context.dense_gemv(
+                        compute,
+                        DenseGemvCall {
+                            shape: DenseGemvShape::packed(1, *expert_ff, *latent_dim),
+                            dtype: DenseDtype::PackedGguf(GgufType::Mxfp4),
+                            w: weight,
+                            x: x_buf.range(0, *latent_dim * 4)?,
+                            y: y_buf.range(row * *expert_ff * 4, *expert_ff * 4)?,
+                        },
+                    )?;
+                }
+                compute.synchronize()?;
+                context.download_range(y_buf.range(0, up_host.len())?, &mut up_host)?;
+                let mut activated = Vec::with_capacity(count * *expert_ff * 4);
+                for row in 0..count {
+                    let start = row * *expert_ff * 4;
+                    let chunk = &up_host[start..start + *expert_ff * 4];
+                    let mut values: Vec<f32> = chunk
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|word| f32::from_le_bytes(*word))
+                        .collect();
+                    activate(&mut values);
+                    for value in values {
+                        activated.extend_from_slice(&value.to_le_bytes());
+                    }
+                }
+                context.upload_at(x_buf, 0, &activated)?;
+                for (row, &(expert, _)) in selected.iter().enumerate() {
+                    let id = ExpertId {
+                        layer: slot as u32,
+                        expert: expert as u32,
+                    };
+                    let weight = if residency.placement(id) == Placement::Gpu {
+                        let bank = resident
+                            .get(&(slot as u32))
+                            .and_then(|parts| parts[1].as_ref())
+                            .ok_or_else(|| {
+                                EngError::Checkpoint(format!(
+                                    "nemochonk cuda: resident expert {expert} of slot {slot} has no down bank"
+                                ))
+                            })?;
+                        bank.range(expert * part_bytes[1], part_bytes[1])?
+                    } else {
+                        let lease = lease.as_ref().ok_or_else(|| {
+                            EngError::Checkpoint(
+                                "nemochonk cuda: cold expert had no stream lease".into(),
+                            )
+                        })?;
+                        lease.part(id, 1)?.data
+                    };
+                    context.dense_gemv(
+                        compute,
+                        DenseGemvCall {
+                            shape: DenseGemvShape::packed(1, *latent_dim, *expert_ff),
+                            dtype: DenseDtype::PackedGguf(GgufType::Mxfp4),
+                            w: weight,
+                            x: x_buf.range(row * *expert_ff * 4, *expert_ff * 4)?,
+                            y: y_buf.range(row * *latent_dim * 4, *latent_dim * 4)?,
+                        },
+                    )?;
+                }
+                compute.synchronize()?;
+                context.download_range(y_buf.range(0, down_host.len())?, &mut down_host)?;
+            }
+            if let Some(lease) = lease {
+                lease.finish()?;
+            }
+            let mut routed = vec![0.0f32; *latent_dim];
+            for (row, &(_, weight)) in selected.iter().enumerate() {
+                let start = row * *latent_dim * 4;
+                for (index, word) in down_host[start..start + *latent_dim * 4]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
+                    routed[index] += weight * f32::from_le_bytes(*word);
+                }
+            }
+            Ok(routed)
+        }
+    }
+
+    /// Bytes of one MXFP4 expert slice in the GGUF block layout: 32 values pack into 16
+    /// bytes plus one UE8M0 scale byte (17 bytes per 32-value block).
+    pub(super) fn mxfp4_slice_bytes(
+        rows: usize,
+        cols: usize,
+        x_len: usize,
+        name: &str,
+    ) -> Result<usize, EngError> {
+        if rows == 0 || cols == 0 || !cols.is_multiple_of(32) || x_len != cols {
+            return Err(EngError::BadRequest(format!(
+                "nemochonk cuda: expert tensor {name} slice {rows}x{cols} needs {cols} inputs, got {x_len}"
+            )));
+        }
+        let row_bytes = (cols / 32)
+            .checked_mul(17)
+            .ok_or_else(|| EngError::MemoryPlan("nemochonk cuda: row overflow".into()))?;
+        rows.checked_mul(row_bytes)
+            .ok_or_else(|| EngError::MemoryPlan("nemochonk cuda: slice overflow".into()))
+    }
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+use cuda_state::NemoCuda;
+
 fn backend_missing(name: &str) -> EngError {
     EngError::Checkpoint(format!(
         "nemochonk: {name} matrix used with a projector of another backend"
     ))
+}
+
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+mod tests {
+    use super::cuda_state::mxfp4_slice_bytes;
+
+    fn error<T>(result: Result<T, crate::EngError>) -> String {
+        format!("{:?}", result.err().expect("expected an error"))
+    }
+
+    #[test]
+    fn mxfp4_slice_bytes_checks_geometry_and_overflow() {
+        assert_eq!(
+            mxfp4_slice_bytes(4096, 768, 768, "up").unwrap(),
+            4096 * 24 * 17
+        );
+        assert_eq!(
+            mxfp4_slice_bytes(768, 4096, 4096, "down").unwrap(),
+            768 * 128 * 17
+        );
+        let bad = error(mxfp4_slice_bytes(8, 30, 30, "bad"));
+        assert!(
+            bad.starts_with("BadRequest") && bad.contains("needs 30 inputs"),
+            "{bad}"
+        );
+        let mismatch = error(mxfp4_slice_bytes(8, 64, 32, "mismatch"));
+        assert!(
+            mismatch.starts_with("BadRequest") && mismatch.contains("got 32"),
+            "{mismatch}"
+        );
+        let overflow = error(mxfp4_slice_bytes(usize::MAX, 64, 64, "overflow"));
+        assert!(
+            overflow.starts_with("MemoryPlan") && overflow.contains("slice overflow"),
+            "{overflow}"
+        );
+        let empty = error(mxfp4_slice_bytes(0, 64, 64, "empty"));
+        assert!(empty.starts_with("BadRequest"), "{empty}");
+        let zero_cols = error(mxfp4_slice_bytes(8, 0, 0, "zero"));
+        assert!(zero_cols.starts_with("BadRequest"), "{zero_cols}");
+    }
 }

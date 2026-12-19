@@ -72,6 +72,8 @@ pub(crate) fn start_engine(
         bundle.eos_token_ids().to_vec(),
     );
     let limit = bounded_context(FAMILY, requested_context, trained)?;
+    let cuda = cfg!(all(feature = "native-cuda", target_os = "linux"))
+        && matches!(&backend, Backend::Gguf(_));
     let engine = spawn_engine_noted(PREFILL_PIECE, ready_note, move |_| {
         let weights = match &backend {
             Backend::Gguf(file) => {
@@ -82,7 +84,8 @@ pub(crate) fn start_engine(
                 Weights::open_checkpoint(CheckpointManifest::open(directory)?)?
             }
         };
-        let exec = SerialDecode::new(Step::open(weights), eos, sampler_vocab, limit as usize);
+        let step = Step::open_for_serve(weights, cuda)?;
+        let exec = SerialDecode::new(step, eos, sampler_vocab, limit as usize);
         Ok((exec, DecodeSession::default()))
     })?;
     let started = StartedEngine {
@@ -90,5 +93,5 @@ pub(crate) fn start_engine(
         bundle,
         context_limit: limit,
     };
-    Ok((started, false))
+    Ok((started, cuda))
 }

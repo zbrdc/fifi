@@ -1143,6 +1143,52 @@ fn raw_tensors_load_as_raw_and_linear_rejects_them_without_breaking_the_backend(
 }
 
 #[test]
+fn linear_f32_raw_projects_raw_f32_and_checks_input_geometry() {
+    const NAME: &str = "linear_f32_raw_projects_raw_f32_and_checks_input_geometry";
+    if !device_present(NAME) {
+        return;
+    }
+    let mut rng = Rng(SEED);
+    let payload = norm_bytes();
+    let values: Vec<f32> = payload
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect();
+    let dense = DenseWeight::matrix(N_ROWS, K, values);
+    let q4k = q4k_blocks(&mut rng, N_ROWS * BLOCKS_PER_ROW);
+    let (_dir, weights) = open_fixture(&[
+        weight_entry("w", GgufType::F32, (N_ROWS, K), payload),
+        weight_entry("q", GgufType::Q4K, (N_ROWS, K), q4k),
+    ]);
+    let mut projector = CudaProjector::new().expect("create the CUDA projector");
+    let loaded = projector
+        .load(&weights, &["w", "q"], LoadOptions::default())
+        .expect("load raw F32 and tiled Q4_K weights");
+    let x: Vec<f32> = (0..K).map(|_| rng.unit()).collect();
+    let device = projector
+        .linear_f32_raw(weight_of(&loaded, "w"), &x)
+        .expect("raw F32 linear");
+    assert_tokens_match("raw F32", &device, &dense_reference(&dense, &x));
+    assert_error(
+        projector.linear_f32_raw(weight_of(&loaded, "q"), &x),
+        "Checkpoint",
+        "tensor q is not a raw F32 matrix",
+    );
+    assert_error(
+        projector.linear_f32_raw(weight_of(&loaded, "w"), &[]),
+        "BadRequest",
+        "input for tensor w is empty",
+    );
+    assert_error(
+        projector.linear_f32_raw(weight_of(&loaded, "w"), &[0.0f32; 7]),
+        "Checkpoint",
+        "not a whole number of 7-value rows",
+    );
+}
+
+#[test]
 fn expert_linear_on_a_matrix_and_rows_are_bad_requests_naming_the_op() {
     const NAME: &str = "expert_linear_on_a_matrix_and_rows_are_bad_requests_naming_the_op";
     if !device_present(NAME) {
