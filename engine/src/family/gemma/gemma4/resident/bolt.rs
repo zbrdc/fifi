@@ -689,7 +689,7 @@ pub(crate) fn load(path: &std::path::Path) -> Result<Bolt, EngError> {
             bytes,
         }],
         super::super::config::MaxSeqs::Count(1),
-        &|_| {},
+        &mut |_| {},
     )
 }
 
@@ -705,7 +705,7 @@ pub(crate) fn load_with_gpu_cow(path: &std::path::Path, gpu_cow: bool) -> Result
         }],
         super::super::config::MaxSeqs::Count(1),
         Some(gpu_cow),
-        &|_| {},
+        &mut |_| {},
     )
 }
 
@@ -715,7 +715,7 @@ pub(crate) fn load_with_gpu_cow(path: &std::path::Path, gpu_cow: bool) -> Result
 pub(crate) fn load_choosing(
     files: &[crate::family::gguf_select::GgufFile],
     seqs: super::super::config::MaxSeqs,
-    planned: &dyn Fn(usize),
+    planned: &mut dyn FnMut(usize),
 ) -> Result<Bolt, EngError> {
     load_choosing_inner(files, seqs, None, planned)
 }
@@ -724,7 +724,7 @@ fn load_choosing_inner(
     files: &[crate::family::gguf_select::GgufFile],
     seqs: super::super::config::MaxSeqs,
     gpu_cow_override: Option<bool>,
-    planned: &dyn Fn(usize),
+    planned: &mut dyn FnMut(usize),
 ) -> Result<Bolt, EngError> {
     let ctx = CudaContext::with_admission(&crate::family::project::cuda::served_admission())?;
     let stream = ctx.stream()?;
@@ -4026,7 +4026,7 @@ mod tests {
         let mut model = load_choosing(
             &[crate::family::gguf_select::GgufFile { path, bytes }],
             crate::family::gemma::gemma4::config::MaxSeqs::Auto,
-            &|_| {},
+            &mut |_| {},
         )
         .expect("load");
         let pool = model.pool().total();
@@ -4107,7 +4107,7 @@ mod tests {
         let mut model = load_choosing(
             &[crate::family::gguf_select::GgufFile { path, bytes }],
             crate::family::gemma::gemma4::config::MaxSeqs::Auto,
-            &|_| {},
+            &mut |_| {},
         )
         .expect("load");
         // A run under a sanitizer is slow: BOLT_GROW_STEPS shortens it (it must pass one granule).
@@ -4146,7 +4146,7 @@ mod tests {
         load_choosing(
             &[crate::family::gguf_select::GgufFile { path, bytes }],
             crate::family::gemma::gemma4::config::MaxSeqs::Auto,
-            &|_| {},
+            &mut |_| {},
         )
         .expect("load")
     }

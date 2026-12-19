@@ -497,7 +497,7 @@ fn a_window_of_sessions_equals_the_solo_runs() {
     let mut model = super::bolt::load_choosing(
         &[file],
         crate::family::gemma::gemma4::config::MaxSeqs::Count(Bolt::WINDOW_ROWS),
-        &|_| {},
+        &mut |_| {},
     )
     .expect("load");
     model
@@ -612,7 +612,7 @@ fn a_sequence_grown_inside_a_window_leaves_every_row_as_its_solo_run() {
     let mut model = super::bolt::load_choosing(
         &[file],
         crate::family::gemma::gemma4::config::MaxSeqs::Count(Bolt::WINDOW_ROWS),
-        &|_| {},
+        &mut |_| {},
     )
     .expect("load");
     model.reserve_window(3).expect("window buffers");
@@ -696,7 +696,7 @@ fn a_window_past_the_ring_equals_the_linear_control_window() {
     let mut model = super::bolt::load_choosing(
         &[file],
         crate::family::gemma::gemma4::config::MaxSeqs::Count(4),
-        &|_| {},
+        &mut |_| {},
     )
     .expect("load");
     model.reserve_window(4).expect("window buffers");

@@ -119,7 +119,7 @@ mod device {
                 CellRequest, CellRoom, INITIAL_CELLS, admission_room, even_share,
                 session_cells_or_queue,
             },
-            engine_announce::{Announcement, announce_failure, await_announced},
+            engine_announce::spawn_planned_engine,
             executor::{ExecutorOps, GenerationState, SessionCapacityBounds, StartedEngine},
             host_store::{HostStorePlan, largest_entry_bytes},
             kv_disk::{
@@ -135,7 +135,7 @@ mod device {
         },
         sched::{
             job::{PrefixHit, PrefixReport, PrefixTier},
-            worker::{ReadyNote, spawn_engine_noted},
+            worker::ReadyNote,
         },
         tokenizer::DecodeBatch,
     };
@@ -929,16 +929,14 @@ mod device {
         // The engine thread plans the KV cells from the free card and announces them before the
         // weights are uploaded; the server's request bound needs the figure before the engine is
         // ready.
-        let (announce, resolved) = std::sync::mpsc::sync_channel::<Announcement<usize>>(1);
-        let engine = spawn_engine_noted(
+        let (engine, context_limit) = spawn_planned_engine::<BoltServe, _>(
             hybrid_kv::WINDOW_PREFILL_LADDER_64_TO_8[0],
             ready_note,
-            move |_| {
-                let loaded = bolt::load_choosing(&files, seqs, &|cells| {
-                    let _ = announce.try_send(Ok(cells));
-                });
-                announce_failure(&loaded, Some(&announce));
-                let mut model = loaded?;
+            "Bolt",
+            move |_, announce| {
+                let mut model = bolt::load_choosing(&files, seqs, &mut |cells| {
+                    announce(u32::try_from(cells).unwrap_or(u32::MAX));
+                })?;
                 model.bind_cow_text_identity(&text_identity);
                 let first = model.new_seq_cells(INITIAL_CELLS)?;
                 let ask = hybrid_kv::resolve_decode_graph_sessions(
@@ -1040,12 +1038,10 @@ mod device {
                 ))
             },
         )?;
-        let cells = await_announced(&resolved, "Bolt", || engine.handle().failure())?;
         Ok(StartedEngine {
             engine,
             bundle,
-            context_limit: u32::try_from(cells)
-                .map_err(|_| EngError::MemoryPlan("the Bolt cell count exceeds u32".into()))?,
+            context_limit,
         })
     }
 
@@ -1110,7 +1106,7 @@ mod device {
             let model = bolt::load_choosing(
                 &[crate::family::gguf_select::GgufFile { path, bytes }],
                 MaxSeqs::Count(1),
-                &|_| {},
+                &mut |_| {},
             )
             .expect("load Bolt");
             let mut serve = serve_of(model);
@@ -1506,7 +1502,7 @@ mod device {
             let model = bolt::load_choosing(
                 &[crate::family::gguf_select::GgufFile { path, bytes }],
                 MaxSeqs::Auto,
-                &|_| {},
+                &mut |_| {},
             )
             .expect("load");
             let (pool, ceiling) = (model.pool().total(), model.cells());
