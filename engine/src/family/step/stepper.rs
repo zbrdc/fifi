@@ -2274,10 +2274,10 @@ mod tests {
         shortlist_decodes: usize,
         whole_stack_host_mapped_experts: Option<WholeStackExpertResidency>,
         accounting: crate::family::mem::accounting_report::AccountingSlot,
-        /// The ledger the stepper bound, and the rows this owner states for its device.
         bound_ledger: RefCell<Option<Arc<ResourceLedger>>>,
+        /// The rows this owner states for its device, and the backing generation it states them at.
         device_rows: Vec<(ResourceCategory, u64)>,
-        owner_generation: u64,
+        backing_generation: u64,
     }
 
     impl DeviceStep for FakeDevice {
@@ -2336,7 +2336,7 @@ mod tests {
                 return false;
             };
             self.accounting.publish_backing_rows_with_ledger(
-                self.owner_generation,
+                self.backing_generation,
                 &self.device_rows,
                 Some(&ledger),
             )
@@ -3226,7 +3226,7 @@ mod tests {
                 host_mapped_bytes: 2 * GIB,
             }),
             device_rows: vec![(ResourceCategory::ExpertWeights, GIB)],
-            owner_generation: 7,
+            backing_generation: 7,
             ..Default::default()
         };
         let slot = device.accounting.clone();
@@ -3254,7 +3254,7 @@ mod tests {
                 .snapshot()
                 .category(device_domain, experts)
                 .occupied_bytes,
-            "the published device row matches the ledger's device occupancy"
+            "the fixture's device row agrees with the ledger's device occupancy"
         );
         assert_eq!(
             (
@@ -3282,13 +3282,26 @@ mod tests {
         );
         let rebound = Arc::new(ResourceLedger::discrete(10 * GIB, 16 * GIB));
         TokenStepper::bind_resource_ledger(&mut step, &rebound);
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(host_domain, experts)
+                .backed_bytes,
+            0,
+            "the ledger bound before the rebind no longer carries the overlay"
+        );
         TokenStepper::on_turn_end(&mut step, false);
         let republished = slot.latest().expect("a rebind republishes");
         assert_eq!(
             republished.snapshot_sequence,
             first.snapshot_sequence + 1,
+            "a rebind republishes once"
+        );
+        assert_eq!(
+            republished.allocation_generation, first.allocation_generation,
             "at the same device generation"
         );
+        assert_eq!(slot.published_generation(), Some(7));
         assert_eq!(
             republished
                 .row(host_domain, experts)
@@ -3303,8 +3316,9 @@ mod tests {
                 .backed_bytes,
             GIB
         );
-        // The stepper owned the device, so the next boundary is stated the way its publisher
-        // would state it.
+        // No owner states this boundary: the stepper is gone, and production withdraws its slot
+        // at lifecycle end. The boundary is stated by hand to show that a publisher reading the
+        // ledger alone finds no overlay to restate.
         drop(step);
         slot.mark_dirty();
         assert!(slot.publish_backing_rows_with_ledger(
@@ -3317,7 +3331,7 @@ mod tests {
                 .expect("published")
                 .row(host_domain, experts)
                 .is_none(),
-            "a boundary after the owner drops does not restate the released overlay"
+            "a boundary stated without the owner carries no host row"
         );
     }
 
