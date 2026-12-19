@@ -208,10 +208,16 @@ pub(super) async fn submit_many_for_tenant(
     // queued and before any stream header is written. The workers repeat the check for a job that
     // reaches them another way; both answer with the same sentence. An engine that has not reported
     // yet is not refused here: its request is queued and the load's own outcome answers it.
-    if input.constraint.is_some() && entry.handle.published_output_constraints() == Some(false) {
-        return Err(ServerError::Eng(EngError::BadRequest(
-            crate::sched::worker::UNENFORCED_CONSTRAINT.to_owned(),
-        )));
+    if input.constraint.is_some()
+        && (entry.handle.published_output_constraints() == Some(false)
+            || !entry.bundle.protocol().supports_output_constraints())
+    {
+        let message = if entry.bundle.protocol().supports_output_constraints() {
+            crate::sched::worker::UNENFORCED_CONSTRAINT
+        } else {
+            "constrained decoding is not qualified for this model protocol"
+        };
+        return Err(ServerError::Eng(EngError::BadRequest(message.to_owned())));
     }
     let sampling = input.sampling.resolve(&entry.defaults)?;
     let bundle = Arc::clone(&entry.bundle);

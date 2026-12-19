@@ -411,6 +411,7 @@ pub const MUSE_GLIMMER_PROTOCOL: ChatProtocol = ChatProtocol {
     framing: ReasoningFraming::RecipientTagged {
         turn_header: "<|start|>assistant",
         thinking: "to=self<|message|>",
+        commentary: "to=commentary<|message|>",
         content: "to=user<|message|>",
         end_of_message: "<|eom|>",
         end_of_turn: "<|eot|>",

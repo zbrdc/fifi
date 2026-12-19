@@ -976,7 +976,7 @@ pub fn compile_output_constraint(
     let eos_token_id = eos_tokens.first().copied().ok_or_else(|| {
         ConstraintError("tokenizer has no EOS token ID for constrained decoding".to_string())
     })?;
-    if matches!(protocol.framing, ReasoningFraming::RecipientTagged { .. }) {
+    if !protocol.supports_output_constraints() {
         return Err(ConstraintError(
             "constrained decoding is not qualified for this model protocol".to_string(),
         ));

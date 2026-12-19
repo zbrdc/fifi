@@ -448,10 +448,10 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     }
     // True only when every engine enforces a request's output constraint; a loading engine or an
     // executor that does not draw through the sampler makes the process-level answer false.
-    let grammar_constrained = state
-        .entries()
-        .iter()
-        .all(|entry| entry.handle.enforces_output_constraints());
+    let grammar_constrained = state.entries().iter().all(|entry| {
+        entry.bundle.protocol().supports_output_constraints()
+            && entry.handle.enforces_output_constraints()
+    });
     let engines: Vec<serde_json::Value> = state
         .entries()
         .iter()
@@ -498,7 +498,8 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
                     "prefix_reuse_reason": entry.prefix_reuse_reason,
                     "route_trace": engine_route_trace,
                     "token_scoring": entry.handle.supports_score(),
-                    "grammar_constrained": entry.handle.enforces_output_constraints(),
+                    "grammar_constrained": entry.bundle.protocol().supports_output_constraints()
+                        && entry.handle.enforces_output_constraints(),
                     "context_limit_override": super::model_serve::supports_runtime_context_limit(&entry.family),
                     "kv_dtypes": super::model_serve::supported_runtime_kv_dtypes(&entry.family),
                     "thinking": entry.bundle.protocol().capability(),

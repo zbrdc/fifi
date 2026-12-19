@@ -450,11 +450,13 @@ pub enum ReasoningFraming {
         end: &'static str,
     },
     /// Harmony/ATEM recipient-tagged assistant messages (`<|start|>assistant to=self<|message|>`,
-    /// `to=user<|message|>`, `<|eom|>`, `<|eot|>`). Recipient headers up to the next marker are
-    /// harness text and are never emitted; generation starts inside a recipient header.
+    /// `to=commentary<|message|>`, `to=user<|message|>`, `<|eom|>`, `<|eot|>`). Recipient headers
+    /// up to the next marker are harness text and are never emitted; generation starts inside a
+    /// recipient header.
     RecipientTagged {
         turn_header: &'static str,
         thinking: &'static str,
+        commentary: &'static str,
         content: &'static str,
         end_of_message: &'static str,
         end_of_turn: &'static str,
@@ -731,6 +733,14 @@ impl ChatProtocol {
         } else {
             Start::Content
         }
+    }
+
+    /// Whether this protocol's framing and tool-call grammar can enforce output constraints.
+    /// Recipient-tagged Harmony framing and ATEM call syntax are refused by the constraint
+    /// compiler until qualified, so the engine capability reports the refusal.
+    pub const fn supports_output_constraints(self) -> bool {
+        !matches!(self.framing, ReasoningFraming::RecipientTagged { .. })
+            && !matches!(self.calls, CallGrammar::AtemFunction)
     }
 
     pub fn validate_thinking(self, control: ThinkingControl) -> Result<(), EngError> {

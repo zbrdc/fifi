@@ -321,6 +321,7 @@ impl ToolCallParser {
                 ReasoningFraming::RecipientTagged {
                     turn_header,
                     thinking,
+                    commentary,
                     content,
                     end_of_message,
                     end_of_turn,
@@ -331,7 +332,7 @@ impl ToolCallParser {
                     } else if marker == thinking {
                         self.in_turn_header = false;
                         self.reasoning = true;
-                    } else if marker == content {
+                    } else if marker == content || marker == commentary {
                         self.in_turn_header = false;
                         self.reasoning = false;
                     }
@@ -392,14 +393,14 @@ impl ToolCallParser {
 }
 
 struct ActiveMarkers {
-    items: [&'static str; 6],
+    items: [&'static str; 7],
     len: usize,
 }
 
 impl ActiveMarkers {
     fn new() -> Self {
         Self {
-            items: [""; 6],
+            items: [""; 7],
             len: 0,
         }
     }
@@ -455,12 +456,14 @@ fn active_markers(framing: ReasoningFraming, calls: CallGrammar, reasoning: bool
         ReasoningFraming::RecipientTagged {
             turn_header,
             thinking,
+            commentary,
             content,
             end_of_message,
             end_of_turn,
         } => {
             out.push(turn_header);
             out.push(thinking);
+            out.push(commentary);
             out.push(content);
             out.push(end_of_message);
             out.push(end_of_turn);

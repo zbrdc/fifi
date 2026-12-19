@@ -2321,11 +2321,25 @@ fn muse_glimmer_recipient_sections_and_atem_calls_parse() {
     assert!(parsed.tool_calls.is_empty());
     assert!(parsed.malformed.is_empty(), "{:?}", parsed.malformed);
 
+    let commentary =
+        " to=commentary<|message|>checking<|eom|><|start|>assistant to=user<|message|>done<|eot|>";
+    let parsed = parse_complete_for_protocol(
+        commentary,
+        Start::Content,
+        schemas.clone(),
+        "call_",
+        MUSE_GLIMMER_PROTOCOL,
+    );
+    assert_eq!(parsed.reasoning, "");
+    assert_eq!(parsed.content, "checkingdone");
+    assert!(parsed.tool_calls.is_empty());
+    assert!(parsed.malformed.is_empty(), "{:?}", parsed.malformed);
+
     let call = " to=weather<|message|><atem:function_calls>\n<atem:invoke name=\"weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:parameter name=\"days\">2</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>";
     let parsed = parse_complete_for_protocol(
         call,
         Start::Content,
-        schemas,
+        schemas.clone(),
         "call_",
         MUSE_GLIMMER_PROTOCOL,
     );
@@ -2337,4 +2351,25 @@ fn muse_glimmer_recipient_sections_and_atem_calls_parse() {
     let arguments: serde_json::Value =
         serde_json::from_str(&parsed.tool_calls[0].arguments).expect("arguments JSON");
     assert_eq!(arguments, json!({"city": "Paris", "days": 2}));
+
+    let commentary_call = " to=commentary<|message|>fetching weather<|eom|><|start|>assistant to=weather<|message|><atem:function_calls>\n<atem:invoke name=\"weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>";
+    let parsed = parse_complete_for_protocol(
+        commentary_call,
+        Start::Content,
+        schemas,
+        "call_",
+        MUSE_GLIMMER_PROTOCOL,
+    );
+    assert_eq!(parsed.content, "fetching weather");
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.tool_calls[0].name, "weather");
+    assert!(parsed.malformed.is_empty(), "{:?}", parsed.malformed);
+}
+
+#[test]
+fn muse_glimmer_protocol_reports_no_output_constraints() {
+    assert!(!MUSE_GLIMMER_PROTOCOL.supports_output_constraints());
+    assert!(ChatProtocol::XML_THINK_DEFAULT.supports_output_constraints());
+    assert!(QWEN_PROTOCOL.supports_output_constraints());
+    assert!(NEMOCHONK_PROTOCOL.supports_output_constraints());
 }
