@@ -445,21 +445,23 @@ mod feed_tests {
     #[test]
     fn staged_disk_config_respects_prefix_reuse_and_opens_host_store_with_kv_cache() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let shape = SnapshotShape {
-            rows: 128,
-            kv_stride: 64,
-            kv_layers: 1,
-            recurrent_layers: 0,
-            recurrent_bytes: 0,
-            recurrent_kinds: Vec::new(),
-            kv_formats: Vec::new(),
-            indexer_rows_stride: 0,
-            extra_fixed_bytes: 0,
-            position_encoding: None,
-        };
+        let shape = SnapshotShape::from_visits(
+            None,
+            None,
+            vec![crate::family::step::snapshot::VisitSnapshotShape {
+                row_shape: crate::family::kv_format::KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 64,
+                },
+                k_format: crate::family::kv_format::KvFormat::F16,
+                v_format: Some(crate::family::kv_format::KvFormat::F16),
+                window: None,
+                indexer: None,
+            }],
+        );
         let kv = KvCacheSettings {
             enabled: Some(true),
-            dir: Some(dir.path().to_path_buf()),
+            dir: Some(dir.path().join("kv")),
             quota_bytes: Some(256 << 20),
         };
         let text_id = zero_text_identity();
