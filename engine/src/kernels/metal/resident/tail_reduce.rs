@@ -448,6 +448,17 @@ pub(crate) struct TailScratch {
 
 impl TailScratch {
     pub(crate) fn new(ctx: &MetalContext) -> Result<Self, EngError> {
+        // Pre-compile every pipeline `TailScratch` encodes so the first decode avoids JIT stutter.
+        for entry in [
+            "argmax_stage1_f32",
+            "argmax_stage2_f32",
+            "shortlist_stage1_f32",
+            "shortlist_stage2_f32",
+            "shortlist_mass_f32",
+            "row_score_batch_f32",
+        ] {
+            ctx.kernel(entry, SOURCE)?;
+        }
         Ok(Self {
             argmax_parts: ctx.allocate(ARGMAX_PARTS_BYTES)?,
             argmax_out: ctx.allocate(ARGMAX_RESULT_BYTES)?,
