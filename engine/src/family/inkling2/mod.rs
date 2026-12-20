@@ -1,4 +1,6 @@
-//! The fixed-loop Inkling 2 Mini text checkpoint and its independent per-visit state.
+//! The fixed-loop Inkling 2 execution path (CUDA and 64-bit host reference, plus Metal projection
+//! hooks) and its independent per-visit state. Checkpoint geometry and the MLX path live in
+//! `family::inkling2_mini`.
 
 #[cfg(all(test, target_pointer_width = "64"))]
 mod attention_capture;
