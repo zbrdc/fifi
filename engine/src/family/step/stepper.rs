@@ -3542,6 +3542,9 @@ mod tests {
             fn reset(&mut self) -> Result<(), EngError> {
                 self.0.reset()
             }
+            fn reset_running(&mut self) -> Result<(), EngError> {
+                self.0.reset_running()
+            }
             fn kept_bytes(&self) -> u64 {
                 0
             }
@@ -3555,10 +3558,12 @@ mod tests {
 
         assert!(
             !DeviceStepper::over(OverrideCompactFake(FakeDevice::default(), false))
+                .unwrap()
                 .supports_compact_scoring()
         );
         assert!(
             DeviceStepper::over(OverrideCompactFake(FakeDevice::default(), true))
+                .unwrap()
                 .supports_compact_scoring()
         );
     }
@@ -3614,6 +3619,9 @@ mod tests {
             fn reset(&mut self) -> Result<(), EngError> {
                 self.0.reset()
             }
+            fn reset_running(&mut self) -> Result<(), EngError> {
+                self.0.reset_running()
+            }
             fn kept_bytes(&self) -> u64 {
                 0
             }
@@ -3625,7 +3633,7 @@ mod tests {
             }
         }
 
-        let mut stepper = DeviceStepper::over(CompactVocabFake(FakeDevice::default()));
+        let mut stepper = DeviceStepper::over(CompactVocabFake(FakeDevice::default())).unwrap();
         assert!(stepper.supports_compact_scoring());
         assert_eq!(stepper.resume_generation(), 0);
         assert!(stepper.compact_row(0, 1, 1).is_err());
