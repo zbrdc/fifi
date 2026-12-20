@@ -380,6 +380,7 @@ mod tests {
         let id = test_identity();
 
         use crate::family::executor::ExecutorOps;
+        use crate::family::kv_disk::MIN_POSITIONS;
         use crate::family::session::SaveKind;
         use crate::sched::job::PrefixHit;
 
@@ -390,19 +391,22 @@ mod tests {
             .unwrap();
         assert!(exec.has_disk_tier());
 
+        // HostStoreDisk only persists entries with at least MIN_POSITIONS fed rows (`len >= MIN_POSITIONS + 1`).
+        let vocab = super::super::executor::tests::VOCAB as u32;
+        let prompt: Vec<u32> = (0..=MIN_POSITIONS).map(|i| (i as u32) % vocab).collect();
+        let mut extended = prompt.clone();
+        extended.push(0);
+
         // Tenant A saves a tip and flushes it durably onto the shared HostStoreDisk.
         exec.set_tenant_scope(Some("tenant-a"));
-        exec.prefill(&mut session, &[1, 2, 3]).unwrap();
-        assert!(
-            exec.save_prefix(&session, &[1, 2, 3], SaveKind::Tip)
-                .unwrap()
-        );
+        exec.prefill(&mut session, &prompt).unwrap();
+        assert!(exec.save_prefix(&session, &prompt, SaveKind::Tip).unwrap());
         let report_a = exec.prefix_report().expect("prefix report");
         assert_eq!(report_a.entries, 1);
         assert!(report_a.bytes > 0);
         let catalog_a = exec.prefix_catalog();
         assert_eq!(catalog_a.len(), 1);
-        assert_eq!(catalog_a[0].key.as_ref(), &[1, 2, 3]);
+        assert_eq!(catalog_a[0].key.as_ref(), prompt.as_slice());
         assert!(catalog_a[0].restore_bytes > 0);
 
         exec.spill_now();
@@ -416,18 +420,21 @@ mod tests {
         exec.set_tenant_scope(Some("tenant-b"));
         assert!(exec.prefix_catalog().is_empty());
         exec.reset(&mut session).unwrap();
-        assert_eq!(exec.restore_prefix(&mut session, &[1, 2, 3, 4]).unwrap(), 0);
+        assert_eq!(exec.restore_prefix(&mut session, &extended).unwrap(), 0);
         assert_eq!(exec.prefix_report().unwrap().hit, PrefixHit::Miss);
 
         // Tenant A still sees the catalog entry on disk and restores it verbatim.
         exec.set_tenant_scope(Some("tenant-a"));
         let disk_catalog = exec.prefix_catalog();
         assert_eq!(disk_catalog.len(), 1);
-        assert_eq!(disk_catalog[0].key.as_ref(), &[1, 2, 3]);
+        assert_eq!(disk_catalog[0].key.as_ref(), prompt.as_slice());
         assert!(disk_catalog[0].restore_ms_hint.is_some());
         exec.reset(&mut session).unwrap();
-        assert_eq!(exec.restore_prefix(&mut session, &[1, 2, 3, 4]).unwrap(), 3);
+        assert_eq!(
+            exec.restore_prefix(&mut session, &extended).unwrap(),
+            prompt.len()
+        );
         assert_eq!(exec.prefix_report().unwrap().hit, PrefixHit::Tip);
-        assert_eq!(session.state.pos(), 2);
+        assert_eq!(session.state.pos() as usize, MIN_POSITIONS);
     }
 }

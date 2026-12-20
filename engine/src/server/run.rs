@@ -1441,13 +1441,28 @@ fn start_flash(
                 &env,
                 settings,
             );
-            let mlx_kv_disk = prefix_reuse
-                && kv_cache.is_some()
-                && crate::family::step::state_disk::mlx_canonical_snapshot_flagged();
-            let mlx_kv_disk_origin = if mlx_kv_disk {
-                crate::capability::effective::Origin::ConfigFile
+            let (mlx_kv_disk, mlx_kv_disk_origin) = if prefix_reuse
+                && crate::family::step::state_disk::mlx_canonical_snapshot_flagged()
+            {
+                let kv_env = crate::family::kv_disk::KvEnv::from_process().for_family("flash_next");
+                match crate::family::kv_disk::plan(
+                    kv_cache.as_ref(),
+                    &kv_env,
+                    false,
+                    crate::family::kv_disk::free_bytes,
+                ) {
+                    Ok(crate::family::kv_disk::Plan::On { origin, .. }) => {
+                        let source = match origin {
+                            "config" => crate::capability::effective::Origin::ConfigFile,
+                            "environment" => crate::capability::effective::Origin::Environment,
+                            _ => crate::capability::effective::Origin::Default,
+                        };
+                        (true, source)
+                    }
+                    _ => (false, crate::capability::effective::Origin::Default),
+                }
             } else {
-                crate::capability::effective::Origin::Default
+                (false, crate::capability::effective::Origin::Default)
             };
             crate::capability::effective::append_prefix_and_disk_rows(
                 &mut rows,
