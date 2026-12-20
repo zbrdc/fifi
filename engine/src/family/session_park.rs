@@ -15,7 +15,7 @@
     )
 )]
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -4011,6 +4011,166 @@ pub(crate) fn execute_coalesced_slab_reads(
     })
 }
 
+struct ChunkLruNode {
+    id: ChunkId,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Intrusive doubly-linked LRU keyed by `ChunkId` (`O(1)` push/touch/remove, `O(M)` batch touch,
+/// zero `VecDeque` scans or `memmove` shifts).
+#[derive(Default)]
+struct ChunkLru {
+    nodes: Vec<Option<ChunkLruNode>>,
+    free: Vec<usize>,
+    by_id: HashMap<ChunkId, usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl std::fmt::Debug for ChunkLru {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl PartialEq for ChunkLru {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().eq(other.iter())
+    }
+}
+
+struct ChunkLruIter<'a> {
+    nodes: &'a [Option<ChunkLruNode>],
+    cur: Option<usize>,
+}
+
+impl<'a> Iterator for ChunkLruIter<'a> {
+    type Item = &'a ChunkId;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let idx = self.cur?;
+        let node = self.nodes[idx].as_ref().expect("live ChunkLru node");
+        self.cur = node.next;
+        Some(&node.id)
+    }
+}
+
+impl ChunkLru {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+
+    #[cfg(test)]
+    fn front(&self) -> Option<&ChunkId> {
+        self.head
+            .and_then(|idx| self.nodes[idx].as_ref())
+            .map(|n| &n.id)
+    }
+
+    #[cfg(test)]
+    fn back(&self) -> Option<&ChunkId> {
+        self.tail
+            .and_then(|idx| self.nodes[idx].as_ref())
+            .map(|n| &n.id)
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = {
+            let node = self.nodes[idx].as_mut().expect("live ChunkLru node");
+            (node.prev.take(), node.next.take())
+        };
+        match prev {
+            Some(p) => self.nodes[p].as_mut().expect("prev ChunkLru node").next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.nodes[n].as_mut().expect("next ChunkLru node").prev = prev,
+            None => self.tail = prev,
+        }
+    }
+
+    fn link_tail(&mut self, idx: usize) {
+        let old_tail = self.tail;
+        {
+            let node = self.nodes[idx].as_mut().expect("live ChunkLru node");
+            node.prev = old_tail;
+            node.next = None;
+        }
+        match old_tail {
+            Some(t) => self.nodes[t].as_mut().expect("tail ChunkLru node").next = Some(idx),
+            None => self.head = Some(idx),
+        }
+        self.tail = Some(idx);
+    }
+
+    fn move_to_tail(&mut self, idx: usize) {
+        if self.tail == Some(idx) {
+            return;
+        }
+        self.unlink(idx);
+        self.link_tail(idx);
+    }
+
+    fn touch_if_present(&mut self, id: &ChunkId) -> bool {
+        let Some(&idx) = self.by_id.get(id) else {
+            return false;
+        };
+        self.move_to_tail(idx);
+        true
+    }
+
+    fn push_back(&mut self, id: ChunkId) {
+        if let Some(&idx) = self.by_id.get(&id) {
+            self.move_to_tail(idx);
+            return;
+        }
+        let node = ChunkLruNode {
+            id,
+            prev: None,
+            next: None,
+        };
+        let idx = match self.free.pop() {
+            Some(slot) => {
+                self.nodes[slot] = Some(node);
+                slot
+            }
+            None => {
+                let slot = self.nodes.len();
+                self.nodes.push(Some(node));
+                slot
+            }
+        };
+        self.by_id.insert(id, idx);
+        self.link_tail(idx);
+    }
+
+    fn remove(&mut self, id: &ChunkId) -> bool {
+        let Some(idx) = self.by_id.remove(id) else {
+            return false;
+        };
+        self.unlink(idx);
+        self.nodes[idx] = None;
+        self.free.push(idx);
+        true
+    }
+
+    fn iter(&self) -> ChunkLruIter<'_> {
+        ChunkLruIter {
+            nodes: &self.nodes,
+            cur: self.head,
+        }
+    }
+}
+
 /// Bounded reusable freelist NVMe spill file for cold 128-token KV blocks with digest verification
 /// and optional direct-I/O aligned extents.
 pub(crate) struct FreelistSpillStore {
@@ -4041,7 +4201,7 @@ pub(crate) struct FreelistSpillStore {
     high_water_slots: usize,
     next_op_seq: u64,
     slots: HashMap<ChunkId, SpillSlotMeta>,
-    lru: VecDeque<ChunkId>,
+    lru: ChunkLru,
     written_entries: u32,
     written_bytes: u64,
     evicted_entries: u32,
@@ -4274,7 +4434,7 @@ impl FreelistSpillStore {
             high_water_slots: 0,
             next_op_seq: 1,
             slots: HashMap::new(),
-            lru: VecDeque::new(),
+            lru: ChunkLru::new(),
             written_entries: 0,
             written_bytes: 0,
             evicted_entries: 0,
@@ -4617,14 +4777,8 @@ impl FreelistSpillStore {
                 removed_cids.push(cid);
             }
         }
-        if !removed_cids.is_empty() {
-            if removed_cids.len() > 8 {
-                let removed_set: std::collections::HashSet<ChunkId> =
-                    removed_cids.into_iter().collect();
-                self.lru.retain(|id| !removed_set.contains(id));
-            } else {
-                self.lru.retain(|id| !removed_cids.contains(id));
-            }
+        for cid in &removed_cids {
+            self.lru.remove(cid);
         }
         self.finish_slot_reclaim(0);
     }
@@ -4704,36 +4858,27 @@ impl FreelistSpillStore {
     }
 
     pub(crate) fn touch(&mut self, chunk_id: &ChunkId) -> bool {
+        if self.lru.touch_if_present(chunk_id) {
+            return true;
+        }
         if !self.slots.contains_key(chunk_id) {
             return false;
-        }
-        if let Some(pos) = self.lru.iter().position(|id| id == chunk_id) {
-            self.lru.remove(pos);
         }
         self.lru.push_back(*chunk_id);
         true
     }
 
-    /// Moves all present `cids` to the MRU tail in one `O(N)` pass, preserving exact sequential
+    /// Moves all present `cids` to the MRU tail in `O(cids.len())`, preserving exact sequential
     /// `touch()` eviction ordering (including repeated touches and duplicate block identities).
     pub(crate) fn touch_batch(&mut self, cids: &[ChunkId]) {
-        if cids.is_empty() || self.lru.is_empty() {
+        if cids.is_empty() || self.slots.is_empty() {
             return;
         }
-        let mut seen = std::collections::HashSet::with_capacity(cids.len());
-        let mut moved = Vec::with_capacity(cids.len());
-        // Walk in reverse so the last occurrence of any duplicate wins, matching repeated `touch()`.
-        for &cid in cids.iter().rev() {
-            if self.slots.contains_key(&cid) && seen.insert(cid) {
-                moved.push(cid);
+        for cid in cids {
+            if !self.lru.touch_if_present(cid) && self.slots.contains_key(cid) {
+                self.lru.push_back(*cid);
             }
         }
-        if moved.is_empty() {
-            return;
-        }
-        moved.reverse();
-        self.lru.retain(|id| !seen.contains(id));
-        self.lru.extend(moved);
     }
 
     fn alloc_slot(&mut self) -> Result<(usize, bool), EngError> {
@@ -5141,9 +5286,7 @@ impl FreelistSpillStore {
             self.slots.remove(chunk_id);
             Self::return_or_defer_slot(&mut self.free_slots, &mut guard, meta.slot_idx);
         }
-        if let Some(pos) = self.lru.iter().position(|id| id == chunk_id) {
-            self.lru.remove(pos);
-        }
+        self.lru.remove(chunk_id);
         // Wait until the worker stops referencing `meta.slot_idx` and reclaims/truncates cleanly.
         self.flush();
         self.finish_slot_reclaim(0);
@@ -5572,9 +5715,7 @@ impl FreelistSpillStore {
         if !self.remove_without_reclaim(chunk_id) {
             return false;
         }
-        if let Some(pos) = self.lru.iter().position(|id| id == chunk_id) {
-            self.lru.remove(pos);
-        }
+        self.lru.remove(chunk_id);
         self.finish_slot_reclaim(0);
         true
     }
@@ -5585,24 +5726,26 @@ impl FreelistSpillStore {
     ) -> Option<ChunkId> {
         self.reclaim_deferred_state();
         self.sync_completed_budget_states();
-        let pos = {
+        let victim = {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            self.lru.iter().position(|id| {
-                if is_pinned(id) || guard.active_readers.contains_key(id) {
-                    return false;
-                }
-                if let Some(meta) = self.slots.get(id)
-                    && guard.fenced_slots.contains_key(&meta.slot_idx)
-                {
-                    return false;
-                }
-                !self
-                    .budget
-                    .as_ref()
-                    .is_some_and(|b| b.is_reader_fenced(&SharedDiskResource::HoneycombChunk(*id)))
-            })?
+            self.lru
+                .iter()
+                .find(|&id| {
+                    if is_pinned(id) || guard.active_readers.contains_key(id) {
+                        return false;
+                    }
+                    if let Some(meta) = self.slots.get(id)
+                        && guard.fenced_slots.contains_key(&meta.slot_idx)
+                    {
+                        return false;
+                    }
+                    !self.budget.as_ref().is_some_and(|b| {
+                        b.is_reader_fenced(&SharedDiskResource::HoneycombChunk(*id))
+                    })
+                })
+                .copied()?
         };
-        let victim = self.lru.remove(pos)?;
+        self.lru.remove(&victim);
         if let Some(meta) = self.slots.remove(&victim) {
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             Self::release_or_defer_old_slot(&mut self.free_slots, &mut guard, &meta);
@@ -13747,7 +13890,7 @@ impl SessionParkStore {
         visits: &[DeviceRingVisit<'_>],
         key: &[u32],
         kind: AnchorKind,
-        conv_histories: &[[&VecDeque<Vec<f32>>; 4]],
+        conv_histories: &[[&std::collections::VecDeque<Vec<f32>>; 4]],
         cancel: &AtomicBool,
     ) -> Result<bool, EngError> {
         let conv_bytes = encode_conv_histories(conv_histories)?;
@@ -13775,7 +13918,8 @@ impl SessionParkStore {
         prompt: &[u32],
         tip: usize,
         visit_count: usize,
-    ) -> Result<Option<(usize, usize, Vec<[VecDeque<Vec<f32>>; 4]>)>, EngError> {
+    ) -> Result<Option<(usize, usize, Vec<[std::collections::VecDeque<Vec<f32>>; 4]>)>, EngError>
+    {
         let Some((restored_len, conv_bytes)) =
             self.restore_mixed_device_anchor(ctx, stream, visits, prompt, tip)?
         else {
