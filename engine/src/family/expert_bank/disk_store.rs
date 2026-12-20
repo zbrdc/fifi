@@ -1128,8 +1128,20 @@ pub(crate) fn write_entry_unaccounted(
         ));
     }
     // Stage and fsync per object, then one objects/ sync after all installs.
+    // Index by content digest for large saves so lookup stays O(D + O).
+    let object_map = (objects.len() > 8).then(|| {
+        let mut map = std::collections::HashMap::with_capacity(objects.len());
+        for obj in objects {
+            map.entry(obj.id.0).or_insert(obj);
+        }
+        map
+    });
     for dep in &manifest.dependencies {
-        let Some(obj) = objects.iter().find(|o| o.id == dep.id) else {
+        let obj = match &object_map {
+            Some(map) => map.get(&dep.id.0).copied(),
+            None => objects.iter().find(|o| o.id == dep.id),
+        };
+        let Some(obj) = obj else {
             return Err(corrupt(format!(
                 "payload for dependency {} is missing from the save",
                 dep.id
@@ -1370,8 +1382,9 @@ fn owned_dir(path: &Path, owner_uid: u32) -> Result<(), DiskMiss> {
     Ok(())
 }
 
-/// Full-identity validation of an installed object: its exact bytes must
-/// hash to its name and match the recorded length and CRC32C.
+/// Full-identity validation of an installed object: streams its bytes through a
+/// fixed 64 KiB stack buffer (zero heap allocation regardless of object size)
+/// and checks exact length, SHA-256, and CRC32C in one pass.
 fn verify_object_bytes(
     path: &Path,
     id: &H64,
@@ -1390,14 +1403,32 @@ fn verify_object_bytes(
             meta.len()
         )));
     }
-    let mut bytes = Vec::with_capacity(file_bytes as usize);
-    (&file)
-        .take(file_bytes + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| DiskMiss::Refused(format!("object read: {e}")))?;
-    if bytes.len() as u64 != file_bytes
-        || sha256(&bytes) != id.0
-        || H8::from_digest(crc32c(&bytes).to_be_bytes()) != crc
+    let mut reader = (&file).take(file_bytes.saturating_add(1));
+    let mut buf = [0u8; 64 * 1024];
+    let mut hasher = crate::digest::FastSha256::new();
+    let mut crc_state = 0xffff_ffff;
+    let mut seen: u64 = 0;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(DiskMiss::Refused(format!("object read: {e}"))),
+        };
+        seen = seen.saturating_add(n as u64);
+        if seen > file_bytes {
+            return Err(corrupt(format!(
+                "installed object {} fails its length, hash or CRC",
+                id
+            )));
+        }
+        let chunk = &buf[..n];
+        hasher.update(chunk);
+        crc_state = crc32c_resume(crc_state, chunk);
+    }
+    if seen != file_bytes
+        || hasher.finalize() != id.0
+        || H8::from_digest((crc32c_resume(crc_state, &[]) ^ 0xffff_ffff).to_be_bytes()) != crc
     {
         return Err(corrupt(format!(
             "installed object {} fails its length, hash or CRC",
@@ -2813,6 +2844,42 @@ mod tests {
             other => panic!("expected a refusal, got {other:?}"),
         }
         ring.abandon(slot).unwrap();
+    }
+
+    #[test]
+    fn verify_object_bytes_streams_exact_short_long_and_corrupt() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("obj");
+        let len = 64 * 1024 * 2 + 1234;
+        let mut data: Vec<u8> = (0..len).map(|i| ((i * 53 + 11) & 0xff) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let id = H64::from_digest(sha256(&data));
+        let crc = H8::from_digest(crc32c(&data).to_be_bytes());
+        let uid = std::fs::metadata(&path).unwrap().uid();
+        verify_object_bytes(&path, &id, len as u64, crc, uid).unwrap();
+
+        data[64 * 1024 * 2 + 7] ^= 0x01;
+        std::fs::write(&path, &data).unwrap();
+        assert!(matches!(
+            verify_object_bytes(&path, &id, len as u64, crc, uid),
+            Err(DiskMiss::Corrupt(_))
+        ));
+
+        data[64 * 1024 * 2 + 7] ^= 0x01;
+        std::fs::write(&path, &data[..len - 1]).unwrap();
+        assert!(matches!(
+            verify_object_bytes(&path, &id, len as u64, crc, uid),
+            Err(DiskMiss::Corrupt(_))
+        ));
+
+        data.push(0x42);
+        std::fs::write(&path, &data).unwrap();
+        assert!(matches!(
+            verify_object_bytes(&path, &id, len as u64, crc, uid),
+            Err(DiskMiss::Corrupt(_))
+        ));
     }
 
     #[test]
