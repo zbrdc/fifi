@@ -2367,8 +2367,8 @@ fn muse_glimmer_recipient_sections_and_atem_calls_parse() {
 }
 
 #[test]
-fn muse_glimmer_protocol_reports_no_output_constraints() {
-    assert!(!MUSE_GLIMMER_PROTOCOL.supports_output_constraints());
+fn muse_glimmer_protocol_reports_output_constraints() {
+    assert!(MUSE_GLIMMER_PROTOCOL.supports_output_constraints());
     assert!(ChatProtocol::XML_THINK_DEFAULT.supports_output_constraints());
     assert!(QWEN_PROTOCOL.supports_output_constraints());
     assert!(NEMOCHONK_PROTOCOL.supports_output_constraints());

@@ -21,6 +21,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
+mod harmony;
+
 /// Error returned by a [`ConstraintMatcher`] or controller invariant check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConstraintError(pub String);
@@ -982,8 +984,13 @@ pub fn compile_output_constraint(
         ));
     }
     let pieces = tokenizer.vocab_pieces();
-    let preamble = ReasoningPreamble::from_protocol(protocol, start, thinking_enabled);
     let eos_set: HashSet<u32> = eos_tokens.iter().copied().collect();
+    if matches!(protocol.framing, ReasoningFraming::RecipientTagged { .. }) {
+        let matcher = harmony::compile(kind, protocol, pieces, eos_set)?;
+        let config = LazyGrammarConfig::new(vocab, eos_token_id, Vec::new()).with_reenter(false);
+        return Ok(LazyGrammarController::new(config, matcher));
+    }
+    let preamble = ReasoningPreamble::from_protocol(protocol, start, thinking_enabled);
 
     let matcher: Box<dyn ConstraintMatcher> = match kind {
         OutputConstraintKind::JsonObject => {
@@ -3361,6 +3368,76 @@ fn wait_close_thread(grammar: CallGrammar) -> ToolCallThread {
     }
 }
 
+fn compile_tools(
+    tools_spec: &[ToolSpec],
+    named: Option<&str>,
+) -> Result<Vec<CompiledTool>, ConstraintError> {
+    if tools_spec.is_empty() {
+        return Err(ConstraintError(
+            "tool_choice requires non-empty tools list".to_string(),
+        ));
+    }
+    let schemas_helper = ToolSchemas::from_tools(tools_spec);
+    let mut selected = Vec::new();
+    for tool in tools_spec {
+        let def = tool.0.get("function").unwrap_or(&tool.0);
+        let Some(name) = def.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(target) = named
+            && name != target
+        {
+            continue;
+        }
+        let params_val = def
+            .get("parameters")
+            .or_else(|| def.get("input_schema"))
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({"type": "object"}));
+        let program = Arc::new(SchemaProgram::compile(&params_val)?);
+        let (properties, required, additional) = match program.node(program.root_node()) {
+            SchemaNode::Object {
+                properties,
+                required,
+                additional,
+            } => (properties.clone(), required.clone(), additional.clone()),
+            SchemaNode::Any => (Vec::new(), Vec::new(), AdditionalProps::AllowAny),
+            _ => {
+                return Err(ConstraintError(format!(
+                    "tool `{name}` parameters schema must describe an object"
+                )));
+            }
+        };
+        let mut prop_index = BTreeMap::new();
+        let mut param_is_string = Vec::with_capacity(properties.len());
+        for (i, (k, _)) in properties.iter().enumerate() {
+            prop_index.insert(k.clone(), i);
+            param_is_string.push(schemas_helper.is_string(name, k));
+        }
+        selected.push(CompiledTool {
+            name: name.to_string(),
+            params_program: program,
+            param_is_string,
+            prop_index,
+            required,
+            additional,
+        });
+    }
+    if let Some(target) = named
+        && selected.is_empty()
+    {
+        return Err(ConstraintError(format!(
+            "tool_choice references unknown function `{target}`"
+        )));
+    }
+    if selected.is_empty() {
+        return Err(ConstraintError(
+            "tools must define at least one valid function".to_string(),
+        ));
+    }
+    Ok(selected)
+}
+
 impl ToolCallEngine {
     fn new(
         tools_spec: &[ToolSpec],
@@ -3379,71 +3456,7 @@ impl ToolCallEngine {
                 "tool_choice constraints are not supported for the ATEM tool protocol".to_string(),
             ));
         }
-        if tools_spec.is_empty() {
-            return Err(ConstraintError(
-                "tool_choice requires non-empty tools list".to_string(),
-            ));
-        }
-
-        let schemas_helper = ToolSchemas::from_tools(tools_spec);
-        let mut selected = Vec::new();
-        for tool in tools_spec {
-            let def = tool.0.get("function").unwrap_or(&tool.0);
-            let Some(name) = def.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            if let Some(target) = named
-                && name != target
-            {
-                continue;
-            }
-            let params_val = def
-                .get("parameters")
-                .or_else(|| def.get("input_schema"))
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!({"type": "object"}));
-            let program = Arc::new(SchemaProgram::compile(&params_val)?);
-            let (properties, required, additional) = match program.node(program.root_node()) {
-                SchemaNode::Object {
-                    properties,
-                    required,
-                    additional,
-                } => (properties.clone(), required.clone(), additional.clone()),
-                SchemaNode::Any => (Vec::new(), Vec::new(), AdditionalProps::AllowAny),
-                _ => {
-                    return Err(ConstraintError(format!(
-                        "tool `{name}` parameters schema must describe an object"
-                    )));
-                }
-            };
-            let mut prop_index = BTreeMap::new();
-            let mut param_is_string = Vec::with_capacity(properties.len());
-            for (i, (k, _)) in properties.iter().enumerate() {
-                prop_index.insert(k.clone(), i);
-                param_is_string.push(schemas_helper.is_string(name, k));
-            }
-            selected.push(CompiledTool {
-                name: name.to_string(),
-                params_program: program,
-                param_is_string,
-                prop_index,
-                required,
-                additional,
-            });
-        }
-
-        if let Some(target) = named
-            && selected.is_empty()
-        {
-            return Err(ConstraintError(format!(
-                "tool_choice references unknown function `{target}`"
-            )));
-        }
-        if selected.is_empty() {
-            return Err(ConstraintError(
-                "tools must define at least one valid function".to_string(),
-            ));
-        }
+        let selected = compile_tools(tools_spec, named)?;
 
         let mut threads = Vec::new();
         if preamble.start_in_reasoning {

@@ -736,11 +736,15 @@ impl ChatProtocol {
     }
 
     /// Whether this protocol's framing and tool-call grammar can enforce output constraints.
-    /// Recipient-tagged Harmony framing and ATEM call syntax are refused by the constraint
-    /// compiler until qualified, so the engine capability reports the refusal.
+    /// Recipient-tagged Harmony framing is qualified with the ATEM tool grammar; either alone
+    /// remains refused so the engine capability reports the actual support.
     pub const fn supports_output_constraints(self) -> bool {
-        !matches!(self.framing, ReasoningFraming::RecipientTagged { .. })
-            && !matches!(self.calls, CallGrammar::AtemFunction)
+        match (self.framing, self.calls) {
+            (ReasoningFraming::RecipientTagged { .. }, CallGrammar::AtemFunction) => true,
+            (ReasoningFraming::RecipientTagged { .. }, _) => false,
+            (_, CallGrammar::AtemFunction) => false,
+            _ => true,
+        }
     }
 
     pub fn validate_thinking(self, control: ThinkingControl) -> Result<(), EngError> {
