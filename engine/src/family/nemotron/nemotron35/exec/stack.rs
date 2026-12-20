@@ -1518,7 +1518,7 @@ impl<S: WeightSource> NemotronStack<S> {
     /// Returns the numerical execution identity bound to saved prefix entries for this stack.
     pub(crate) fn numeric_path(&self) -> String {
         match &*self.shared.projector.borrow() {
-            StackProjector::Host => "nemotron35-host-f32".into(),
+            StackProjector::Host(_) => "nemotron35-host-f32".into(),
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             StackProjector::Cuda(_) => format!(
                 "nemotron35-cuda-f32; {}",

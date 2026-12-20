@@ -34,7 +34,10 @@ use crate::{
             shadow_block_lcp_enabled,
         },
     },
-    sched::job::{PrefixCatalogEntry, PrefixReport, PrefixTier},
+    sched::{
+        job::{PrefixReport, PrefixTier},
+        slo::PrefixCatalogEntry,
+    },
 };
 
 /// What the shared tier calls the card step in its log lines.
@@ -2960,10 +2963,8 @@ impl HostSnapshotReuse {
         self.disk.is_some()
     }
 
-    pub(crate) fn shared_disk_budget(&self) -> Option<std::sync::Arc<SharedDiskBudget>> {
-        self.disk
-            .as_ref()
-            .and_then(|disk| disk.shared_budget().cloned())
+    pub(crate) fn shared_disk_budget(&mut self) -> Option<std::sync::Arc<SharedDiskBudget>> {
+        self.disk.as_mut().map(HostStoreDisk::ensure_shared_budget)
     }
 
     /// Binds `ledger` onto the attached [`HostStoreDisk`] (when present) so persistent disk
@@ -3036,8 +3037,19 @@ impl HostSnapshotReuse {
         let bytes = self.shape.bytes(fed)?;
         let mut slot = std::mem::take(&mut self.prefix);
         let held_bytes: u64 = slot.snapshots().map(StateSnapshot::payload_bytes).sum();
+        #[cfg(any(
+            test,
+            all(feature = "native-cuda", target_os = "linux"),
+            all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+        ))]
         let (live_budget, live_spare) =
             crate::family::host_store::live_snapshot_budget("a kept step state", held_bytes);
+        #[cfg(not(any(
+            test,
+            all(feature = "native-cuda", target_os = "linux"),
+            all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+        )))]
+        let (live_budget, live_spare): (u64, Option<u64>) = (u64::MAX, None);
         let budget = crate::family::session::SnapshotBudget {
             limit: live_budget,
             incoming: u64::try_from(bytes).unwrap_or(u64::MAX),
@@ -3092,8 +3104,13 @@ impl HostSnapshotReuse {
         let covered = session.restore_prefix(&mut slot, prompt, (), &mut import);
         self.prefix = slot;
         let covered = covered?;
-        self.prefix_lookup =
-            crate::family::decode_step::run_report::prefix_lookup(&self.prefix, prompt, covered);
+        self.prefix_lookup = PrefixReport {
+            hit: self.prefix.restored_kind().into(),
+            uncached_shared: self.prefix.uncached_shared(prompt, covered),
+            shadow: self.prefix.shadow_report(),
+            save_side: self.prefix.save_side_totals(),
+            ..PrefixReport::default()
+        };
         if self.disk.is_some() {
             self.prefix_tier = restore_tier(self.disk.as_mut(), covered, None);
         }
@@ -3209,10 +3226,10 @@ macro_rules! impl_host_snapshot_reuse_ops {
         }
 
         fn shared_disk_budget(
-            &self,
+            &mut self,
         ) -> Option<std::sync::Arc<$crate::family::kv_disk::SharedDiskBudget>> {
             self.$field
-                .as_ref()
+                .as_mut()
                 .and_then($crate::family::step::state_disk::HostSnapshotReuse::shared_disk_budget)
         }
 
@@ -3222,7 +3239,7 @@ macro_rules! impl_host_snapshot_reuse_ops {
                 .and_then($crate::family::step::state_disk::HostSnapshotReuse::prefix_report)
         }
 
-        fn prefix_catalog(&self) -> Vec<$crate::sched::job::PrefixCatalogEntry> {
+        fn prefix_catalog(&self) -> Vec<$crate::sched::slo::PrefixCatalogEntry> {
             self.$field.as_ref().map_or_else(
                 Vec::new,
                 $crate::family::step::state_disk::HostSnapshotReuse::prefix_catalog,

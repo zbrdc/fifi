@@ -10,7 +10,7 @@ use crate::{
     EngError,
     family::{
         executor::{ExecutorOps, GenerationState},
-        session::{DecodeSession, POOLED_PREFIX_LIMITS, SaveKind},
+        session::{DecodeSession, SaveKind},
         step::state_disk::HostSnapshotReuse,
     },
     tokenizer::{DecodeBatch, DecodeFinish},
@@ -500,7 +500,7 @@ impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
         let Some(reuse) = &mut self.reuse else {
             return Ok(false);
         };
-        let fed = st.stack.state().position as usize;
+        let fed = st.stack.state().position() as usize;
         reuse.save(&st.tokens, fed, key, kind, "nemotron35", || {
             st.stack.export_state_snapshot()
         })

@@ -628,17 +628,22 @@ impl HostStepState {
             ))
         })?;
 
-        if let Some(ring_shape) = self.shape.ring {
+        if self.shape.ring.is_some() {
             if let Some(slices) = rings_override {
-                if slices.len() != ring_shape.slots {
+                if slices.len() != self.rings.len() {
                     return Err(EngError::Checkpoint(format!(
                         "host step state: recurrent ring slot count {} != {}",
                         slices.len(),
-                        ring_shape.slots
+                        self.rings.len()
                     )));
                 }
-                for ring in slices {
-                    append_f32_bytes_le(&mut data, ring, ring_shape.slot_bytes, "recurrent ring")?;
+                for (ring, target) in slices.iter().zip(&self.rings) {
+                    append_f32_bytes_le(
+                        &mut data,
+                        ring,
+                        target.len() * std::mem::size_of::<f32>(),
+                        "recurrent ring",
+                    )?;
                 }
             } else {
                 for ring in &self.rings {
@@ -646,20 +651,20 @@ impl HostStepState {
                 }
             }
         }
-        if let Some(record_shape) = self.shape.record {
+        if self.shape.record.is_some() {
             if let Some(slices) = records_override {
-                if slices.len() != record_shape.slots {
+                if slices.len() != self.records.len() {
                     return Err(EngError::Checkpoint(format!(
                         "host step state: recurrent record slot count {} != {}",
                         slices.len(),
-                        record_shape.slots
+                        self.records.len()
                     )));
                 }
-                for record in slices {
+                for (record, target) in slices.iter().zip(&self.records) {
                     append_f32_bytes_le(
                         &mut data,
                         record,
-                        record_shape.slot_bytes,
+                        target.len() * std::mem::size_of::<f32>(),
                         "recurrent record",
                     )?;
                 }
