@@ -178,6 +178,10 @@ const MIN_OS_FLOOR_BYTES: u64 = 8 * GIB;
 /// ride the line (the expert caches kept 2 GiB before there was one rule).
 pub(crate) const HOST_MARGIN_BYTES: u64 = 2 * GIB;
 
+/// Host bytes kept free beside the CUDA stream banks for the temporary prefetch buffer
+/// and allocator overhead.
+pub(crate) const CUDA_HOST_STAGING_RESERVE: u64 = 256 << 20;
+
 /// The flat headroom an admission of one host object (a mapped expert set, a saved prefix, the
 /// tiered path's scratch and heap) keeps free beside it. These admissions keep no OS floor yet;
 /// moving them under [`os_floor_of`] changes what they admit, so it is its own change.

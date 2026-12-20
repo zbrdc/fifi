@@ -23,9 +23,7 @@ use super::{
     gguf::{GgufMatrix, GgufProjector},
 };
 
-/// Host bytes kept free beside the CUDA stream banks for the temporary prefetch
-/// buffer and allocator overhead.
-pub(crate) const CUDA_HOST_STAGING_RESERVE: u64 = 256 << 20;
+pub(crate) use crate::family::mem::CUDA_HOST_STAGING_RESERVE;
 
 /// Bytes of one MXFP4 expert slice in the GGUF block layout: 32 values pack into 16
 /// bytes plus one UE8M0 scale byte (17 bytes per 32-value block).
