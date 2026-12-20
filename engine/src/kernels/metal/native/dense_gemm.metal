@@ -227,7 +227,7 @@ DENSE_GEMM_KERNEL(bf16_m16_r4, ushort, 16, 4)
 // Shared Hardware simdgroup_float8x8 FP32 MMA Dense GEMM (F16 / BF16)
 // Three-tier architecture matching `gguf_matvec.metal`:
 //   - 32x32x32: 4 SGs (128 threads),  9.25 KiB TG SRAM (3 TGs/core on M4 Max)
-//   - 64x32x32: 4 SGs (128 threads), 13.63 KiB TG SRAM (2 TGs/core on M4 Max)
+//   - 64x32x32: 8 SGs (256 threads), 13.50 KiB TG SRAM (4x2 grid, 16x16/SG)
 //   - 64x64x32: 8 SGs (256 threads), 18.25 KiB TG SRAM (4x2 accumulators/SG)
 // Supports arbitrary m >= 2 in a single dispatch, exact non-multiple-of-32 column tails,
 // arbitrary ld_x/ld_y strides, and per-row nonfinite weight detection (bad rows unwritten).
@@ -248,7 +248,7 @@ static inline void mma_load_x8(device const float *x_row, uint k_off, uint cols,
 
 static inline void mma_widen8(device const ushort *w_row, uint k_off, uint cols,
                               threadgroup float *wdst, thread bool &bad) {
-  if (k_off + 8u <= cols) {
+  if (k_off + 8u <= cols && (cols & 1u) == 0u) {
     const uint4 packed = *reinterpret_cast<device const packed_uint4 *>(w_row + k_off);
     const float4 f0 = float4(as_type<float>(packed.x << 16u), as_type<float>(packed.x & 0xffff0000u),
                              as_type<float>(packed.y << 16u), as_type<float>(packed.y & 0xffff0000u));
@@ -272,7 +272,7 @@ static inline void mma_widen8(device const ushort *w_row, uint k_off, uint cols,
 
 static inline void mma_widen8(device const half *w_row, uint k_off, uint cols,
                               threadgroup float *wdst, thread bool &bad) {
-  if (k_off + 8u <= cols) {
+  if (k_off + 8u <= cols && (cols & 1u) == 0u) {
     const uint4 packed = *reinterpret_cast<device const packed_uint4 *>(w_row + k_off);
     const float4 f0 = float4(as_type<half4>(uint2(packed.x, packed.y)));
     const float4 f1 = float4(as_type<half4>(uint2(packed.z, packed.w)));

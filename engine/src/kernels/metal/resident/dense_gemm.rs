@@ -56,7 +56,7 @@ pub(crate) fn dense_gemm_mma_enabled() -> bool {
 pub(crate) enum MmaTiling {
     /// BM=32, BN=32, BK=32, 4 SGs (128 threads), 9.25 KiB TG SRAM (3 TGs/core on M4 Max).
     Mma32x32,
-    /// BM=64, BN=32, BK=32, 4 SGs (128 threads), 13.63 KiB TG SRAM (2 TGs/core on M4 Max).
+    /// BM=64, BN=32, BK=32, 8 SGs (256 threads), 13.50 KiB TG SRAM (4x2 grid, 16x16/SG).
     Mma64x32,
     /// BM=64, BN=64, BK=32, 8 SGs (256 threads), 18.25 KiB TG SRAM (4x2 accumulators/SG).
     Mma64x64,
@@ -71,7 +71,7 @@ impl MmaTiling {
     /// - `Mma64x64` wins on large grids where 256-thread TGs still saturate all 32 GPU cores
     ///   (e.g. LM head `rows >= 4096, m >= 43` at 9.0 TFLOPS, or `rows >= 3072, m >= 96`).
     /// - `Mma64x32` wins in the `m = 33..=47` window on `2048..4096`-row projections by
-    ///   avoiding a partially filled second `BM=32` wave (`[2304x3072] m=43`: 192 vs 283 us).
+    ///   avoiding a partially filled second `BM=32` wave while keeping `16x16`/SG register pressure.
     /// - `Mma32x32` wins across all other MMA-admitted shapes due to 3 TGs/core occupancy
     ///   (9.25 KiB TG SRAM; `[3072x2304] m=64`: 129.8 us / 4.17x, `[2304x3072] m=64`: 147.6 us / 4.33x).
     pub(crate) const fn for_shape(m: usize, rows: usize) -> Self {

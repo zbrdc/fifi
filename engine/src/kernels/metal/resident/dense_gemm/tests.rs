@@ -472,6 +472,8 @@ fn dense_gemm_mma_matches_one_row_product_across_shapes_and_dtypes() {
         DenseGemvShape::packed(43, 2304, 3072),
         DenseGemvShape::packed(64, 64, 4608),
         DenseGemvShape::packed(71, 37, 100),
+        // Odd `cols >= 9` exercises the 2-byte-aligned scalar fallback in `mma_widen8`.
+        DenseGemvShape::packed(19, 37, 13),
         DenseGemvShape {
             m: 51,
             rows: 100,
