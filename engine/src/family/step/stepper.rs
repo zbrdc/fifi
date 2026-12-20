@@ -2011,14 +2011,20 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
                 "score: sampler vocabulary {sampler_vocab} must be at least 2"
             )));
         }
-        if usize::try_from(selected).is_none_or(|token_idx| token_idx >= sampler_vocab) {
+        if usize::try_from(selected)
+            .ok()
+            .is_none_or(|token_idx| token_idx >= sampler_vocab)
+        {
             return Err(EngError::BadRequest(format!(
                 "score: selected token {selected} is outside sampler_vocab {sampler_vocab}"
             )));
         }
         if let Some(vocab) = self.device.compact_vocab() {
             crate::family::scoring::check_compact_row_token(vocab, sampler_vocab, selected)?;
-            if usize::try_from(token).is_none_or(|token_idx| token_idx >= vocab) {
+            if usize::try_from(token)
+                .ok()
+                .is_none_or(|token_idx| token_idx >= vocab)
+            {
                 return Err(EngError::BadRequest(format!(
                     "score: input token {token} is outside the {vocab}-id vocabulary"
                 )));
@@ -3635,16 +3641,16 @@ mod tests {
 
         let mut stepper = DeviceStepper::over(CompactVocabFake(FakeDevice::default())).unwrap();
         assert!(stepper.supports_compact_scoring());
-        assert_eq!(stepper.resume_generation(), 0);
+        assert_eq!(stepper.kept_generation(), 0);
         assert!(stepper.compact_row(0, 1, 1).is_err());
         assert!(stepper.compact_row(0, 8, 8).is_err());
         assert!(stepper.compact_row(0, 0, 9).is_err());
         assert!(stepper.compact_row(8, 0, 8).is_err());
-        assert_eq!(stepper.resume_generation(), 0);
+        assert_eq!(stepper.kept_generation(), 0);
         assert!(!stepper.failed);
         assert_eq!(stepper.fed(), 0);
         let row = stepper.compact_row(0, 2, 8).unwrap().expect("compact row");
-        assert_eq!(stepper.resume_generation(), 1);
+        assert_eq!(stepper.kept_generation(), 1);
         assert_eq!(stepper.fed(), 1);
         assert!(row.selected_logprob.is_finite());
     }

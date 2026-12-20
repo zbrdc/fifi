@@ -793,7 +793,7 @@ impl CudaProjector {
         input: &[f32],
         selected: u32,
         sampler_vocab: usize,
-    ) -> Result<crate::kernels::cuda::RowScore, EngError> {
+    ) -> Result<crate::kernels::cuda::resident::top_logits::RowScore, EngError> {
         let _timer = CallTimer::start(&self.clock);
         if let Some(name) = self.f8_name_for(weight) {
             return self.resident_f8_dispatch(

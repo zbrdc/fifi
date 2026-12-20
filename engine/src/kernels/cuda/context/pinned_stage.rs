@@ -194,7 +194,7 @@ impl CudaContext {
         input: &[f32],
         selected: u32,
         sampler_vocab: usize,
-    ) -> Result<super::resident::top_logits::RowScore, EngError> {
+    ) -> Result<crate::kernels::cuda::resident::top_logits::RowScore, EngError> {
         self.ensure_usable()?;
         graph::ensure_closed("a pinned projection")?;
         check_pinned_projection(weight, shape, input)?;

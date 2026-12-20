@@ -1533,7 +1533,7 @@ impl CudaContext {
             native::Work<'_>,
             &native::resident::RawStream,
         ) -> Result<(), native::DeviceFailure>,
-    ) -> Result<resident::top_logits::RowScore, EngError> {
+    ) -> Result<super::resident::top_logits::RowScore, EngError> {
         self.ensure_usable()?;
         graph::ensure_closed("a compact row score")?;
         if !(2..=4_194_304).contains(&sampler_vocab) || sampler_vocab > shape[0] {
@@ -1542,7 +1542,10 @@ impl CudaContext {
                 shape[0]
             )));
         }
-        if usize::try_from(selected).is_none_or(|token| token >= sampler_vocab) {
+        if usize::try_from(selected)
+            .ok()
+            .is_none_or(|token| token >= sampler_vocab)
+        {
             return Err(EngError::BadRequest(format!(
                 "cuda compact head: selected token {selected} outside sampler_vocab {sampler_vocab}"
             )));
@@ -1636,7 +1639,7 @@ impl CudaContext {
         x: &[f32],
         selected: u32,
         sampler_vocab: usize,
-    ) -> Result<resident::top_logits::RowScore, EngError> {
+    ) -> Result<super::resident::top_logits::RowScore, EngError> {
         let raw = self.owned(weight)?;
         let (weight_bytes, need) = native::f32_projection_bytes(shape).ok_or_else(|| {
             EngError::BadRequest(
@@ -1668,7 +1671,7 @@ impl CudaContext {
         x: &[f32],
         selected: u32,
         sampler_vocab: usize,
-    ) -> Result<resident::top_logits::RowScore, EngError> {
+    ) -> Result<super::resident::top_logits::RowScore, EngError> {
         let raw = self.owned(codes)?;
         let (codes_bytes, need) = native::bf16_matvec_bytes(shape).ok_or_else(|| {
             EngError::BadRequest("cuda bf16 compact head: invalid matrix shape".to_owned())
@@ -1699,7 +1702,7 @@ impl CudaContext {
         x: &[f32],
         selected: u32,
         sampler_vocab: usize,
-    ) -> Result<resident::top_logits::RowScore, EngError> {
+    ) -> Result<super::resident::top_logits::RowScore, EngError> {
         let raw = self.owned(codes)?;
         let (codes_bytes, need) = native::f8_matvec_bytes(shape).ok_or_else(|| {
             EngError::BadRequest("cuda f8 compact head: invalid matrix shape".to_owned())
