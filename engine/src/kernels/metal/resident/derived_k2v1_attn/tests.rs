@@ -527,7 +527,7 @@ fn bench_metal_derived_k2v1_8192() {
     let vp_buf = rig.ctx.upload(&u32_bytes(vp.packed_rows())).expect("vp");
     let vi_buf = rig.ctx.upload(&i8_bytes(v_inv8)).expect("vi");
     let va_buf = rig.ctx.upload(&f32_bytes(v_aux)).expect("va");
-    let max_splits = 64usize;
+    let max_splits = 256usize;
     let om_buf = rig.ctx.allocate(max_splits * 4).expect("om");
     let ol_buf = rig.ctx.allocate(max_splits * 4).expect("ol");
     let ov_buf = rig.ctx.allocate(max_splits * hd * 4).expect("ov");
@@ -541,7 +541,7 @@ fn bench_metal_derived_k2v1_8192() {
     let row_bytes = (kp.row_words() + vp.row_words()) * 4;
     let table_bytes = ki_buf.bytes() + vi_buf.bytes() + ka_buf.bytes() + va_buf.bytes();
 
-    for splits in [1usize, 2, 4, 8, 16, 32, 64] {
+    for splits in [1usize, 8, 32, 64, 128, 256] {
         let call = DerivedK2v1Call {
             q: q_buf.range(0, q_buf.bytes()).expect("qr"),
             k_packed: kp_buf.range(0, kp_buf.bytes()).expect("kpr"),

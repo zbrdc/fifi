@@ -26,7 +26,7 @@ const KERNEL: &str = "derived_k2v1_attn";
 
 pub(crate) const MIN_HEAD_DIM: usize = 32;
 pub(crate) const MAX_HEAD_DIM: usize = 256;
-pub(crate) const MAX_SPLITS: usize = 64;
+pub(crate) const MAX_SPLITS: usize = 256;
 const THREADS: usize = 256;
 
 #[derive(Debug, Clone, Copy)]

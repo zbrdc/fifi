@@ -1,19 +1,11 @@
 // Code-domain linear-attention kernel for fitted KVQ DerivedPages (K2V1 and general
 // non-increasing 0..=8-bit component allocations) on Apple Silicon Metal.
-// Mirrors CUDA's native/resident/derived_k2v1_attn.cu contract:
-//
-//   sum_r p_r * x_r[i] = (sum_r p_r) * mu_v[i]
-//     + sum_c ((u_acc[c] + off_v[c] * pg_sum) * aux_v[c]) * inv8_v[c * head_dim + i]
-//
-// so the D x D inverse V transform executes once per split instead of once per row
-// (8192/33 = 248.2424x fewer V-transform MACs at D=256, R=8192).
-//
-// Output layout per split s in 0..n_splits:
-//   out_m[s], out_l[s], out_v[s * head_dim .. (s + 1) * head_dim] (weighted sum).
-//   Any non-finite input/intermediate or bad aux bit layout ORs mask 4 into *status.
-//
-// Static threadgroup footprint at kMaxDim=256, kWarps=8: 13,948 B + 32 B bad_lanes = 13,980 B
-// (~13.7 KiB, well within Metal's 32 KiB threadgroup memory limit).
+// Optimized v2:
+// - Parallel aux validation + prefix-sum bit offsets (zero tid==0 256-iter serial loop).
+// - Cached threadgroup q_s[D] + parallel warp-reduced q_bias (zero tid==0 512-iter loop).
+// - 8-warp-parallelized char4-vectorized Phase 0 (k_inv8) and Phase 2 (v_inv8) matvecs
+//   (4x fewer loads, 8x higher MLP hiding L1/L2 latency; D is multiple of 32 and RANGE_ALIGN=4).
+// - Supports up to MAX_SPLITS=256 so short-row-per-split parallelism saturates Apple GPU cores.
 
 #include <metal_stdlib>
 using namespace metal;
@@ -80,8 +72,10 @@ kernel void derived_k2v1_attn(device const float *q [[buffer(0)]],
   const uint warp = tid >> 5u;
   const uint lane = tid & 31u;
   const uint D = p.head_dim;
+  const uint D4 = D >> 2u;  // D is a multiple of 32 -> D4 >= 8
   const uint steps = D >> 5u;
 
+  threadgroup float q_s[kMaxDim];
   threadgroup float w_k[kMaxDim];
   threadgroup float off_k[kMaxDim];
   threadgroup float off_v[kMaxDim];
@@ -89,11 +83,16 @@ kernel void derived_k2v1_attn(device const float *q [[buffer(0)]],
   threadgroup ushort bit_off_v[kMaxDim];
   threadgroup uchar bits_k[kMaxDim];
   threadgroup uchar bits_v[kMaxDim];
+  threadgroup uint k_warp_sum[kWarps];
+  threadgroup uint v_warp_sum[kWarps];
+  threadgroup uint k_warp_base[kWarps];
+  threadgroup uint v_warp_base[kWarps];
+  threadgroup float q_bias_warp[kWarps];
   threadgroup float q_bias_s;
-  threadgroup uint k_active_s;
-  threadgroup uint v_active_s;
-  threadgroup uint k_all_b2_s;
-  threadgroup uint v_all_b1_s;
+  threadgroup atomic_uint k_active_s;
+  threadgroup atomic_uint v_active_s;
+  threadgroup atomic_uint k_all_b2_s;
+  threadgroup atomic_uint v_all_b1_s;
   threadgroup float wm[kWarps];
   threadgroup float wl[kWarps];
   threadgroup float wpg[kWarps];
@@ -102,63 +101,36 @@ kernel void derived_k2v1_attn(device const float *q [[buffer(0)]],
   threadgroup float m_blk_s;
   threadgroup float l_blk_s;
   threadgroup uint bad_lanes[kWarps];
+  // Shared accumulator tile for warp-parallel Phase 0 (k_inv8) & Phase 2 (v_inv8).
+  // Reuses u_warp[kWarps][kMaxDim] (8 KiB) before Phase 1 writes it and after Phase 2 reads it.
 
   int bad = 0;
-  if (tid == 0u) {
-    uint cur_k = 0u;
-    uint cur_v = 0u;
-    uint act_k = 0u;
-    uint act_v = 0u;
-    uint seen_zk = 0u;
-    uint seen_zv = 0u;
-    uint all_b2 = 1u;
-    uint all_b1 = 1u;
-    for (uint c = 0u; c < D; ++c) {
-      const float bkf = k_aux[2u * D + c];
-      const float bvf = v_aux[2u * D + c];
-      if (!isfinite(bkf) || bkf < 0.0f || bkf > 8.0f || floor(bkf) != bkf ||
-          !isfinite(bvf) || bvf < 0.0f || bvf > 8.0f || floor(bvf) != bvf) {
-        bad = 1;
-        break;
-      }
-      const uchar bk = uchar(bkf);
-      const uchar bv = uchar(bvf);
-      if (bk == 0u) {
-        seen_zk = 1u;
-      } else {
-        if (seen_zk != 0u) {
-          bad = 1;
-          break;
-        }
-        act_k = c + 1u;
-        if (bk != 2u) all_b2 = 0u;
-      }
-      if (bv == 0u) {
-        seen_zv = 1u;
-      } else {
-        if (seen_zv != 0u) {
-          bad = 1;
-          break;
-        }
-        act_v = c + 1u;
-        if (bv != 1u) all_b1 = 0u;
-      }
-      bits_k[c] = bk;
-      bits_v[c] = bv;
-      bit_off_k[c] = ushort(cur_k);
-      bit_off_v[c] = ushort(cur_v);
-      off_k[c] = (bk == 0u) ? 0.0f : (0.5f - float(1u << (uint(bk) - 1u)));
-      off_v[c] = (bv == 0u) ? 0.0f : (0.5f - float(1u << (uint(bv) - 1u)));
-      cur_k += uint(bk);
-      cur_v += uint(bv);
-    }
-    if ((cur_k + 31u) / 32u > p.k_row_words || (cur_v + 31u) / 32u + 1u > p.v_row_words) {
+  // Parallel aux parse, validation, prefix-sum bit offsets, and q_s cache.
+  uint bk_my = 0u;
+  uint bv_my = 0u;
+  if (tid < D) {
+    q_s[tid] = q[tid];
+    const float bkf = k_aux[2u * D + tid];
+    const float bvf = v_aux[2u * D + tid];
+    if (!isfinite(bkf) || bkf < 0.0f || bkf > 8.0f || floor(bkf) != bkf ||
+        !isfinite(bvf) || bvf < 0.0f || bvf > 8.0f || floor(bvf) != bvf) {
       bad = 1;
+    } else {
+      bk_my = uint(bkf);
+      bv_my = uint(bvf);
+      bits_k[tid] = uchar(bk_my);
+      bits_v[tid] = uchar(bv_my);
+      off_k[tid] = (bk_my == 0u) ? 0.0f : (0.5f - float(1u << (bk_my - 1u)));
+      off_v[tid] = (bv_my == 0u) ? 0.0f : (0.5f - float(1u << (bv_my - 1u)));
     }
-    k_active_s = act_k;
-    v_active_s = act_v;
-    k_all_b2_s = all_b2;
-    v_all_b1_s = all_b1;
+  }
+  const uint bk_ex = simd_prefix_exclusive_sum(bk_my);
+  const uint bv_ex = simd_prefix_exclusive_sum(bv_my);
+  const uint bk_ws = simd_sum(bk_my);
+  const uint bv_ws = simd_sum(bv_my);
+  if (lane == 0u) {
+    k_warp_sum[warp] = bk_ws;
+    v_warp_sum[warp] = bv_ws;
   }
   if (tg_any_bad(bad, warp, lane, bad_lanes)) {
     if (tid == 0u) {
@@ -167,24 +139,109 @@ kernel void derived_k2v1_attn(device const float *q [[buffer(0)]],
     return;
   }
 
-  const uint k_active = k_active_s;
-  const uint v_active = v_active_s;
-  const uint k_all_b2 = k_all_b2_s;
-  const uint v_all_b1 = v_all_b1_s;
-
-  // Phase 0: transform query into key code domain once per split.
-  for (uint c = tid; c < D; c += kThreads) {
-    if (c < k_active) {
-      float acc = 0.0f;
-      for (uint i = 0u; i < D; ++i) {
-        acc = fma(float(k_inv8[size_t(i) * size_t(D) + size_t(c)]), q[i], acc);
+  // Compute warp base offsets, active counts, and all-2/all-1 flags on tid 0 (8-item loop).
+  if (tid == 0u) {
+    uint ck = 0u;
+    uint cv = 0u;
+    for (uint w = 0u; w < kWarps; ++w) {
+      k_warp_base[w] = ck;
+      v_warp_base[w] = cv;
+      if (w < steps) {
+        ck += k_warp_sum[w];
+        cv += v_warp_sum[w];
       }
-      const float wc = acc * k_aux[c];
-      if (!isfinite(wc)) bad = 1;
-      w_k[c] = wc;
-    } else {
-      w_k[c] = 0.0f;
     }
+    if ((ck + 31u) / 32u > p.k_row_words || (cv + 31u) / 32u + 1u > p.v_row_words) {
+      bad = 1;
+    }
+    atomic_store_explicit(&k_active_s, 0u, memory_order_relaxed);
+    atomic_store_explicit(&v_active_s, 0u, memory_order_relaxed);
+    atomic_store_explicit(&k_all_b2_s, 1u, memory_order_relaxed);
+    atomic_store_explicit(&v_all_b1_s, 1u, memory_order_relaxed);
+  }
+  if (tg_any_bad(bad, warp, lane, bad_lanes)) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+    }
+    return;
+  }
+
+  if (tid < D) {
+    bit_off_k[tid] = ushort(k_warp_base[warp] + bk_ex);
+    bit_off_v[tid] = ushort(v_warp_base[warp] + bv_ex);
+    if (tid > 0u) {
+      if (bk_my > 0u && bits_k[tid - 1u] == 0u) bad = 1;
+      if (bv_my > 0u && bits_v[tid - 1u] == 0u) bad = 1;
+    }
+    if (bk_my > 0u) {
+      atomic_fetch_max_explicit(&k_active_s, tid + 1u, memory_order_relaxed);
+      if (bk_my != 2u) atomic_store_explicit(&k_all_b2_s, 0u, memory_order_relaxed);
+    }
+    if (bv_my > 0u) {
+      atomic_fetch_max_explicit(&v_active_s, tid + 1u, memory_order_relaxed);
+      if (bv_my != 1u) atomic_store_explicit(&v_all_b1_s, 0u, memory_order_relaxed);
+    }
+  }
+  if (tg_any_bad(bad, warp, lane, bad_lanes)) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+    }
+    return;
+  }
+
+  const uint k_active = atomic_load_explicit(&k_active_s, memory_order_relaxed);
+  const uint v_active = atomic_load_explicit(&v_active_s, memory_order_relaxed);
+  const uint k_all_b2 = atomic_load_explicit(&k_all_b2_s, memory_order_relaxed);
+  const uint v_all_b1 = atomic_load_explicit(&v_all_b1_s, memory_order_relaxed);
+
+  // Phase 0: warp-parallel char4-coalesced k_inv8^T * q matvec.
+  // Each warp handles a slice of i in 0..D and accumulates all D4 char4 columns.
+  // Wait: reuse u_warp[warp][c] across the 8 warps so D<=256, k_inv8 read coalesced in 4-byte units.
+  const uint i_lo = (warp * D) / kWarps;
+  const uint i_hi = ((warp + 1u) * D) / kWarps;
+  device const char4 *k_inv4 = (device const char4 *)k_inv8;
+  for (uint c4 = lane; c4 < D4; c4 += kWarp) {
+    const uint c0 = c4 << 2u;
+    if (c0 < k_active) {
+      float4 acc = float4(0.0f);
+      for (uint i = i_lo; i < i_hi; ++i) {
+        const char4 v = k_inv4[size_t(i) * size_t(D4) + size_t(c4)];
+        acc = fma(float4(v), float4(q_s[i]), acc);
+      }
+      u_warp[warp][c0 + 0u] = acc.x;
+      u_warp[warp][c0 + 1u] = acc.y;
+      u_warp[warp][c0 + 2u] = acc.z;
+      u_warp[warp][c0 + 3u] = acc.w;
+    } else {
+      u_warp[warp][c0 + 0u] = 0.0f;
+      u_warp[warp][c0 + 1u] = 0.0f;
+      u_warp[warp][c0 + 2u] = 0.0f;
+      u_warp[warp][c0 + 3u] = 0.0f;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Reduce 8 warp partials -> w_k[c] and compute q_bias in parallel across warps.
+  float qb_lane = 0.0f;
+  if (tid < D) {
+    const float qt = q_s[tid];
+    qb_lane = qt * k_aux[D + tid];
+    if (tid < k_active) {
+      float sum = 0.0f;
+      for (uint w = 0u; w < kWarps; ++w) {
+        sum += u_warp[w][tid];
+      }
+      const float wc = sum * k_aux[tid];
+      if (!isfinite(wc)) bad = 1;
+      w_k[tid] = wc;
+      qb_lane = fma(off_k[tid], wc, qb_lane);
+    } else {
+      w_k[tid] = 0.0f;
+    }
+  }
+  const float qb_w = warp_sum(qb_lane);
+  if (lane == 0u) {
+    q_bias_warp[warp] = qb_w;
   }
   if (tg_any_bad(bad, warp, lane, bad_lanes)) {
     if (tid == 0u) {
@@ -194,11 +251,8 @@ kernel void derived_k2v1_attn(device const float *q [[buffer(0)]],
   }
   if (tid == 0u) {
     float qb = 0.0f;
-    for (uint i = 0u; i < D; ++i) {
-      qb = fma(q[i], k_aux[D + i], qb);
-    }
-    for (uint c = 0u; c < k_active; ++c) {
-      qb = fma(off_k[c], w_k[c], qb);
+    for (uint w = 0u; w < kWarps; ++w) {
+      qb += q_bias_warp[w];
     }
     if (!isfinite(qb)) bad = 1;
     q_bias_s = qb;
@@ -310,7 +364,7 @@ kernel void derived_k2v1_attn(device const float *q [[buffer(0)]],
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Phase 2: merge the 8 warps and run ONE inverse V transform per split.
+  // Phase 2: merge the 8 warps and run warp-parallel char4-coalesced inverse V transform.
   if (tid == 0u) {
     float mb = -INFINITY;
     for (uint w = 0u; w < kWarps; ++w) {
@@ -356,10 +410,28 @@ kernel void derived_k2v1_attn(device const float *q [[buffer(0)]],
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
+  // Warp-parallel char4-coalesced v_inv8^T * shifted_v (reuses u_warp after shifted_v is ready).
+  const uint c_lo = (warp * v_active) / kWarps;
+  const uint c_hi = ((warp + 1u) * v_active) / kWarps;
+  device const char4 *v_inv4 = (device const char4 *)v_inv8;
+  for (uint i4 = lane; i4 < D4; i4 += kWarp) {
+    const uint i0 = i4 << 2u;
+    float4 acc = float4(0.0f);
+    for (uint c = c_lo; c < c_hi; ++c) {
+      const char4 v = v_inv4[size_t(c) * size_t(D4) + size_t(i4)];
+      acc = fma(float4(shifted_v[c]), float4(v), acc);
+    }
+    u_warp[warp][i0 + 0u] = acc.x;
+    u_warp[warp][i0 + 1u] = acc.y;
+    u_warp[warp][i0 + 2u] = acc.z;
+    u_warp[warp][i0 + 3u] = acc.w;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
   for (uint i = tid; i < D; i += kThreads) {
     float acc = lb * v_aux[D + i];
-    for (uint c = 0u; c < v_active; ++c) {
-      acc = fma(shifted_v[c], float(v_inv8[size_t(c) * size_t(D) + size_t(i)]), acc);
+    for (uint w = 0u; w < kWarps; ++w) {
+      acc += u_warp[w][i];
     }
     if (!isfinite(acc)) bad = 1;
     out_v[size_t(split) * size_t(D) + size_t(i)] = acc;
