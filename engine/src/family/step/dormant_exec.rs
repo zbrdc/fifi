@@ -2823,7 +2823,8 @@ impl StepDormantExecutor {
         bounded.stage_copy_stream.wait(&bounded.stage_append_done)?;
 
         #[cfg(unix)]
-        let mut committed_nvme_stats: Vec<super::dormant_stage::NvmeBatchReadStats> = Vec::new();
+        let mut committed_nvme_stats: Vec<crate::family::session_park::SlabBatchMetrics> =
+            Vec::new();
         #[cfg(unix)]
         let mut failed_nvme: Option<(
             super::dormant_stage::ColdWaveReadPlan,
@@ -2863,52 +2864,51 @@ impl StepDormantExecutor {
                     _Phantom(std::marker::PhantomData<&'scope ()>),
                 }
 
-                let stage_cold =
-                    |plan: &super::dormant_stage::ColdWaveReadPlan,
-                     dst_blks: &[usize],
-                     #[cfg(unix)] nvme_summary: Option<
-                        crate::family::session_park::CoalescedSlabReadSummary,
-                    >,
-                     buf_idx: usize,
-                     ping_pong: &mut PinnedPingPong,
-                     t0: Instant,
-                     #[cfg(unix)] stats_out: &mut Vec<super::dormant_stage::NvmeBatchReadStats>|
-                     -> Result<(), EngError> {
+                let stage_cold = |plan: &super::dormant_stage::ColdWaveReadPlan,
+                                  dst_blks: &[usize],
+                                  #[cfg(unix)] nvme_summary: Option<
+                    crate::family::session_park::CoalescedSlabReadSummary,
+                >,
+                                  buf_idx: usize,
+                                  ping_pong: &mut PinnedPingPong,
+                                  t0: Instant,
+                                  #[cfg(unix)] stats_out: &mut Vec<
+                    crate::family::session_park::SlabBatchMetrics,
+                >|
+                 -> Result<(), EngError> {
+                    #[cfg(unix)]
+                    if let Some(summary) = nvme_summary.as_ref() {
+                        stats_out.push(summary.metrics());
+                    }
+                    let stage_planes = kv_planes_with_bases(
+                        &bounded.stage_k[buf_idx],
+                        &bounded.stage_v[buf_idx],
+                        bounded.stage_scales_offset,
+                    );
+                    let (staged, _bytes, _tokens) = stage.stage_prepared_cold_wave_at_async(
+                        io.ctx,
+                        &bounded.stage_copy_stream,
+                        ping_pong,
+                        buf_idx,
+                        None,
+                        &stage_planes,
+                        page_cells,
+                        plan,
+                        dst_blks,
                         #[cfg(unix)]
-                        if let Some(summary) = nvme_summary.as_ref() {
-                            stats_out.push(super::dormant_stage::NvmeBatchReadStats::from_summary(
-                                summary,
-                            ));
-                        }
-                        let stage_planes = kv_planes_with_bases(
-                            &bounded.stage_k[buf_idx],
-                            &bounded.stage_v[buf_idx],
-                            bounded.stage_scales_offset,
-                        );
-                        let (staged, _bytes, _tokens) = stage.stage_prepared_cold_wave_at_async(
-                            io.ctx,
-                            &bounded.stage_copy_stream,
-                            ping_pong,
-                            buf_idx,
-                            None,
-                            &stage_planes,
-                            page_cells,
-                            plan,
-                            dst_blks,
-                            #[cfg(unix)]
-                            nvme_summary,
-                        )?;
-                        let us = t0.elapsed().as_secs_f64() * 1e6;
-                        self.telemetry.borrow_mut().record_visit(staged, 0, 0, us);
-                        Ok(())
-                    };
+                        nvme_summary,
+                    )?;
+                    let us = t0.elapsed().as_secs_f64() * 1e6;
+                    self.telemetry.borrow_mut().record_visit(staged, 0, 0, us);
+                    Ok(())
+                };
 
                 let prepare_wave = |wave_start: usize,
                                     wave_end: usize,
                                     buf_idx: usize,
                                     ping_pong: &mut PinnedPingPong,
                                     #[cfg(unix)] stats_out: &mut Vec<
-                    super::dormant_stage::NvmeBatchReadStats,
+                    crate::family::session_park::SlabBatchMetrics,
                 >|
                  -> Result<WavePrefetch<'_>, EngError> {
                     let in_use = bounded.stage_in_use.get();
