@@ -548,7 +548,7 @@ impl ParkStore {
         self.push_tail(idx, tier);
     }
 
-    fn set_flags_logged(
+    pub(crate) fn set_flags_logged(
         &mut self,
         key: &ParkKey,
         update: impl FnOnce(bool, bool, bool) -> (bool, bool, bool),

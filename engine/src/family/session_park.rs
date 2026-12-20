@@ -7724,26 +7724,20 @@ impl SessionParkStore {
                 t.refcount_undo.push((cid, prev_count));
             }
             self.fill_lookup_key(&cid);
-            self.ram.set_clean_shadow_logged(
+            self.ram.set_flags_logged(
                 &self.lookup_key,
-                false,
+                |_, shared, pinned| {
+                    if has_nvme {
+                        // Keep shared prefix blocks (refcount >= 2) above single-anchor live
+                        // blocks while leaving dead unreferenced shadows (`clean_shadow == true`)
+                        // lowest.
+                        (false, count >= 2, pinned)
+                    } else {
+                        (false, shared, true)
+                    }
+                },
                 tx.as_deref_mut().map(|t| &mut t.ram_undo),
             );
-            if has_nvme {
-                // Keep shared prefix blocks (refcount >= 2) above single-anchor live blocks
-                // while leaving dead unreferenced shadows (`clean_shadow == true`) lowest.
-                self.ram.set_shared_hot_logged(
-                    &self.lookup_key,
-                    count >= 2,
-                    tx.as_deref_mut().map(|t| &mut t.ram_undo),
-                );
-            } else {
-                self.ram.set_pinned_logged(
-                    &self.lookup_key,
-                    true,
-                    tx.as_deref_mut().map(|t| &mut t.ram_undo),
-                );
-            }
         }
     }
 
@@ -7772,30 +7766,15 @@ impl SessionParkStore {
                 self.fill_lookup_key(&cid);
                 if count == 0 {
                     self.chunk_refcount.remove(&cid);
-                    self.ram.set_pinned_logged(
+                    self.ram.set_flags_logged(
                         &self.lookup_key,
-                        false,
-                        tx.as_deref_mut().map(|t| &mut t.ram_undo),
-                    );
-                    self.ram.set_shared_hot_logged(
-                        &self.lookup_key,
-                        false,
-                        tx.as_deref_mut().map(|t| &mut t.ram_undo),
-                    );
-                    self.ram.set_clean_shadow_logged(
-                        &self.lookup_key,
-                        true,
+                        |_, _, _| (true, false, false),
                         tx.as_deref_mut().map(|t| &mut t.ram_undo),
                     );
                 } else if has_nvme {
-                    self.ram.set_pinned_logged(
+                    self.ram.set_flags_logged(
                         &self.lookup_key,
-                        false,
-                        tx.as_deref_mut().map(|t| &mut t.ram_undo),
-                    );
-                    self.ram.set_shared_hot_logged(
-                        &self.lookup_key,
-                        count >= 2,
+                        |clean, _, _| (clean, count >= 2, false),
                         tx.as_deref_mut().map(|t| &mut t.ram_undo),
                     );
                 }
