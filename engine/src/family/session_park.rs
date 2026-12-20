@@ -126,7 +126,7 @@ fn push_d2h_block_buf(
     None
 }
 
-fn push_read_recycle_buf(pool: &mut Vec<Vec<u8>>, buf: Vec<u8>) -> Option<Vec<u8>> {
+pub(crate) fn push_read_recycle_buf(pool: &mut Vec<Vec<u8>>, buf: Vec<u8>) -> Option<Vec<u8>> {
     if buf.is_empty() || pool.len() >= MAX_RECYCLED_READ_RUN_BUFS {
         return Some(buf);
     }
@@ -3499,15 +3499,19 @@ impl std::fmt::Debug for SlabRunBuffer {
 impl Drop for SlabRunBuffer {
     fn drop(&mut self) {
         if let Some(buf) = self.buf.take()
-            && !self
-                .disabled
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Acquire))
             && let Some(pool) = &self.recycle
         {
             let dropped = {
                 let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
-                push_read_recycle_buf(&mut guard, buf)
+                if self
+                    .disabled
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    Some(buf)
+                } else {
+                    push_read_recycle_buf(&mut guard, buf)
+                }
             };
             drop(dropped);
         }

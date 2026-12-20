@@ -2583,16 +2583,21 @@ impl NvmeSpillFile {
         &self,
         runs: Vec<crate::family::session_park::VerifiedDiskRun>,
     ) {
-        const MAX_RECYCLED_RUN_BUFS: usize = 8;
-        let mut pool = self
-            .read_recycle_pool
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for run in runs {
-            if pool.len() < MAX_RECYCLED_RUN_BUFS {
-                pool.push(run.buf);
+        let mut rejected = Vec::new();
+        {
+            let mut pool = self
+                .read_recycle_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for run in runs {
+                if let Some(buf) =
+                    crate::family::session_park::push_read_recycle_buf(&mut pool, run.buf)
+                {
+                    rejected.push(buf);
+                }
             }
         }
+        drop(rejected);
     }
 
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
