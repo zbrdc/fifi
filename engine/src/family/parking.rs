@@ -737,7 +737,7 @@ impl ParkStore {
 
     /// O(1) exact-key read-only lookup returning a shared handle to the immutable parked payload
     /// without cloning its bytes or mutating LRU ordering.
-    #[cfg(feature = "native-cuda")]
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn peek_exact(&self, key: &ParkKey) -> Option<Arc<ParkedPayload>> {
         let &idx = self.by_key.get(key)?;
         let node = self.nodes[idx].as_ref()?;

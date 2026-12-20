@@ -4558,6 +4558,27 @@ impl FreelistSpillStore {
         self.slots.contains_key(chunk_id)
     }
 
+    /// Returns `true` only when `chunk_id` has a finished, verified NVMe digest and is neither
+    /// pending deferred removal nor marked failed by the background writer.
+    pub(crate) fn has_committed_slot(&self, chunk_id: &ChunkId) -> bool {
+        let Some(meta) = self.slots.get(chunk_id) else {
+            return false;
+        };
+        if meta.digest.is_none() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.deferred_chunk_removals.contains(chunk_id)
+                || guard.failed_op_seqs.contains(&meta.op_seq)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(crate) fn touch(&mut self, chunk_id: &ChunkId) -> bool {
         if !self.slots.contains_key(chunk_id) {
             return false;
@@ -7298,8 +7319,8 @@ impl SessionParkStore {
     }
 
     /// Promotes already-verified shared (`refcount >= 2`) NVMe blocks into `self.ram` under
-    /// `O_DIRECT` when free room or non-shared (`refcount <= 1`) victims allow, rolling back
-    /// `self.ram` transactionally on spill failure without evicting other shared prefix blocks.
+    /// `O_DIRECT` when free room or already-NVMe-backed non-shared victims allow, without
+    /// issuing new NVMe writes (zero write amplification) or evicting other shared prefix blocks.
     fn promote_shared_nvme_blocks_to_ram(&mut self, items: Vec<(ChunkId, Vec<u8>)>) {
         if items.is_empty()
             || !self
@@ -7337,96 +7358,32 @@ impl SessionParkStore {
             else {
                 continue;
             };
-            self.ram.set_shared_hot(&key, true);
-            let mut spilled = Vec::new();
-            let mut nvme_dropped = Vec::new();
-            let mut ram_dropped = Vec::new();
+            let mut already_nvme = Vec::new();
             let mut spill_failed = false;
-            for (ev_key, ev_payload, _was_clean) in evicted {
+            for (ev_key, _ev_payload, _was_clean) in evicted {
                 let Some(ev_cid) = tokens_to_chunk_id(&ev_key.tokens) else {
                     continue;
                 };
-                let ev_pinned = self.is_chunk_pinned(&ev_cid);
-                let Some(nvme) = self.nvme.as_mut() else {
-                    spill_failed = true;
-                    break;
-                };
-                let ev_bytes = ev_payload.kv_rows;
-                let res = match nvme.enqueue_spill(ev_cid, ev_bytes.clone()) {
-                    Err(EngError::MemoryPlan(_)) => {
-                        let refcounts = &self.chunk_refcount;
-                        let mut last_err = None;
-                        while let Some(dropped) =
-                            nvme.pop_lru_unpinned(|id| refcounts.get(id).copied().unwrap_or(0) > 0)
-                        {
-                            nvme_dropped.push(dropped);
-                            match nvme.enqueue_spill(ev_cid, ev_bytes.clone()) {
-                                Ok(()) => {
-                                    last_err = None;
-                                    break;
-                                }
-                                Err(EngError::MemoryPlan(_)) => {}
-                                Err(err) => {
-                                    last_err = Some(err);
-                                    break;
-                                }
-                            }
-                            nvme.flush();
-                            match nvme.enqueue_spill(ev_cid, ev_bytes.clone()) {
-                                Ok(()) => {
-                                    last_err = None;
-                                    break;
-                                }
-                                Err(EngError::MemoryPlan(_)) => {}
-                                Err(err) => {
-                                    last_err = Some(err);
-                                    break;
-                                }
-                            }
-                        }
-                        if let Some(err) = last_err {
-                            Err(err)
-                        } else if nvme.contains(&ev_cid) {
-                            Ok(())
-                        } else {
-                            Err(EngError::MemoryPlan(
-                                "session_park: NVMe spill full of pinned blocks".to_owned(),
-                            ))
-                        }
-                    }
-                    other => other,
-                };
-                if res.is_ok() {
-                    spilled.push(ev_cid);
-                } else if ev_pinned {
-                    spill_failed = true;
-                    break;
+                if self
+                    .nvme
+                    .as_ref()
+                    .is_some_and(|n| n.has_committed_slot(&ev_cid))
+                {
+                    already_nvme.push(ev_cid);
                 } else {
-                    ram_dropped.push(ev_cid);
-                }
-            }
-            for dropped in &nvme_dropped {
-                if self.block_tier.get(dropped) == Some(&BlockTier::Nvme) {
-                    self.block_tier.remove(dropped);
+                    spill_failed = true;
+                    break;
                 }
             }
             if spill_failed {
                 if let Some(snap) = ram_snap {
                     self.ram.restore_snapshot(snap);
                 }
-                if let Some(nvme) = self.nvme.as_mut() {
-                    for ev_cid in &spilled {
-                        nvme.remove(ev_cid);
-                    }
-                }
-                any_tier_change = true;
                 break;
             }
-            for ev_cid in &spilled {
+            self.ram.set_shared_hot(&key, true);
+            for ev_cid in &already_nvme {
                 self.block_tier.insert(*ev_cid, BlockTier::Nvme);
-            }
-            for dropped in &ram_dropped {
-                self.block_tier.remove(dropped);
             }
             self.block_tier.insert(cid, BlockTier::HostRam);
             any_tier_change = true;
@@ -13815,15 +13772,54 @@ mod tests {
             store.block_tier.insert(shared_cid, BlockTier::Nvme);
             assert_eq!(store.block_tier.get(&shared_cid), Some(&BlockTier::Nvme));
 
+            // Fill the vacated slot with an un-backed MRU block so `store.ram` is full
+            // (`need_evict == true`) and `u3_cid` remains the LRU victim for both checks below.
+            let u4_cid = [0x44u8; 32];
+            let u4_key = store.park_key_for(&u4_cid);
+            let u4_evicted = store
+                .ram
+                .park_with_evictions_shadow(
+                    u4_key,
+                    ParkedPayload {
+                        state: Vec::new(),
+                        kv_rows: vec![0x44; full_block_bytes],
+                    },
+                    false,
+                )
+                .unwrap();
+            assert!(u4_evicted.is_empty());
+            store.block_tier.insert(u4_cid, BlockTier::HostRam);
+            assert_eq!(store.ram.used_bytes(), single_charge * 2);
+
             let anchor_snap = store.anchors[0].clone();
+            let u3_cid = store.anchors[2].block_chunks[1];
+            // Un-backed live victim must NOT trigger a new NVMe write during read-side promotion.
+            let loaded_no_amp = store.load_verified_blocks(&anchor_snap, 0).unwrap();
+            assert_eq!(loaded_no_amp[0].0, BlockTier::Nvme);
+            assert_eq!(store.block_tier.get(&shared_cid), Some(&BlockTier::Nvme));
+            assert!(!store.nvme.as_ref().unwrap().has_committed_slot(&u3_cid));
+
+            // Once the victim is already committed on NVMe, promotion succeeds with zero NVMe writes.
+            let u3_key = store.park_key_for(&u3_cid);
+            let u3_payload = store.ram.peek_exact(&u3_key).expect("u3 in RAM");
+            store
+                .nvme
+                .as_mut()
+                .unwrap()
+                .enqueue_spill(u3_cid, u3_payload.kv_rows.clone())
+                .unwrap();
+            store.nvme.as_mut().unwrap().flush();
+            assert!(store.nvme.as_ref().unwrap().has_committed_slot(&u3_cid));
             let loaded = store.load_verified_blocks(&anchor_snap, 0).unwrap();
             assert_eq!(loaded[0].0, BlockTier::Nvme);
             assert_eq!(
                 store.block_tier.get(&shared_cid),
                 Some(&BlockTier::HostRam),
-                "shared refcount>=2 NVMe block must promote into HostRam on O_DIRECT restore"
+                "shared refcount>=2 NVMe block must promote over NVMe-backed victim on O_DIRECT"
             );
             assert_eq!(store.block_tier.get(&u1_cid), Some(&BlockTier::Nvme));
+            assert_eq!(store.block_tier.get(&u3_cid), Some(&BlockTier::Nvme));
+            assert_eq!(store.block_tier.get(&u4_cid), Some(&BlockTier::HostRam));
             assert_eq!(
                 store.ram.used_bytes(),
                 single_charge * 2,
