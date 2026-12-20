@@ -436,6 +436,11 @@ impl SparseExec {
         self.status.range(0, 4)
     }
 
+    /// Underlying status word buffer for host readback checks.
+    pub(crate) fn status_buffer(&self) -> &DeviceBuffer {
+        &self.status
+    }
+
     pub(crate) fn cfg(&self) -> &SparseConfig {
         &self.cfg
     }

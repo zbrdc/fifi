@@ -56,7 +56,7 @@ On smaller GPUs where weights plus a full long-context KV allocation cannot fit 
 
 ### Host-RAM cold KV attention (experimental, opt-in)
 
-For long-context bounded exact decode with dormant KV recall enabled (`FIFI_KV_DORMANT_RECALL=1`), an opt-in path (`FIFI_KV_DORMANT_HOST_ATTN=1`) computes exact FP32 online-softmax partials over host-RAM-resident cold `Int8G32` KV blocks directly on host CPU cores and uploads only the small per-layer partial slot instead of streaming cold KV across PCIe. The standalone engine and GPU parity checks are implemented; end-to-end RTX 3090 qualification is pending and the switch stays off by default.
+For long-context bounded exact decode with dormant KV recall enabled (`FIFI_KV_DORMANT_RECALL=1`), an opt-in path (`FIFI_KV_DORMANT_HOST_ATTN=1`) computes exact FP32 online-softmax partials over host-RAM-resident cold `Int8G32` KV blocks directly on host CPU cores and uploads only the small per-layer partial slot instead of streaming cold KV across PCIe. SM86 parity, sanitizer (`0/0/0/0`), and matched `Qwen3.6`/`SenseNova-Loop-9B` serving receipts are landed; SM89 and CoW wiring remain open, so the switch stays off by default. An opt-in sparse prefill path (`FIFI_KV_DORMANT_SPARSE_PREFILL=1`, default off) selects mandatory (`sink`, `recent`), hot, and top `FIFI_KV_DORMANT_PREFILL_COLD_BLOCKS` cold past KV blocks per chunk via existing VRAM sketch reductions to avoid `O(N^2)` cold-KV prefill read amplification.
 
 ### On NVIDIA Jetson / Tegra unified memory (`nvmap_page_pool`)
 

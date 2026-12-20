@@ -95,6 +95,8 @@ const STALL_THRESHOLD_DEFAULT: f32 = 0.10;
 const BOUNDED_WAVE_Q_BATCH: usize = 1;
 const BOUNDED_DEFAULT_PAGE_BLOCKS: usize = 32;
 const BOUNDED_MAX_PAGE_BLOCKS: usize = 64;
+const PREFILL_COLD_BLOCKS_DEFAULT: usize = 64;
+const PREFILL_SPARSE_SAMPLES: usize = 8;
 const NVME_ALIGN_BYTES: u64 = 4096;
 
 fn bad_request(detail: impl Into<String>) -> EngError {
@@ -167,6 +169,8 @@ pub(crate) struct DormantExecConfig {
     pub(crate) zero_evicted: bool,
     pub(crate) compact_vram: bool,
     pub(crate) host_attn: bool,
+    pub(crate) sparse_prefill: bool,
+    pub(crate) prefill_cold_blocks: usize,
     pub(crate) park_budget_bytes: u64,
     pub(crate) nvme_dir: Option<PathBuf>,
     pub(crate) nvme_max_bytes: Option<u64>,
@@ -227,6 +231,11 @@ impl DormantExecConfig {
         let zero_evicted = parse_bool_env("FIFI_KV_DORMANT_ZERO_EVICTED", true)?;
         let compact_vram = parse_bool_env("FIFI_KV_DORMANT_COMPACT_VRAM", true)?;
         let host_attn = parse_bool_env("FIFI_KV_DORMANT_HOST_ATTN", false)?;
+        let sparse_prefill = parse_bool_env("FIFI_KV_DORMANT_SPARSE_PREFILL", false)?;
+        let prefill_cold_blocks = parse_usize_env(
+            "FIFI_KV_DORMANT_PREFILL_COLD_BLOCKS",
+            PREFILL_COLD_BLOCKS_DEFAULT,
+        )?;
         let storage = HoneycombStorageConfig::from_env(bt)?;
 
         let cfg = Self {
@@ -249,6 +258,8 @@ impl DormantExecConfig {
             zero_evicted,
             compact_vram,
             host_attn,
+            sparse_prefill,
+            prefill_cold_blocks,
             park_budget_bytes: storage.park_budget_bytes,
             nvme_dir: storage.nvme_dir,
             nvme_max_bytes: storage.nvme_max_bytes,
@@ -289,6 +300,16 @@ impl DormantExecConfig {
                 "top_k ({}) must lie in [min_top_k={}, max_top_k={}]",
                 self.top_k, self.min_top_k, self.max_top_k
             )));
+        }
+        if self.prefill_cold_blocks == 0 {
+            return Err(bad_request(
+                "FIFI_KV_DORMANT_PREFILL_COLD_BLOCKS must be >= 1",
+            ));
+        }
+        if self.sparse_prefill && self.mode != DormantMode::Sparse {
+            return Err(bad_request(
+                "FIFI_KV_DORMANT_SPARSE_PREFILL=1 requires FIFI_KV_DORMANT_MODE=sparse",
+            ));
         }
         self.storage_config().validate()?;
         Ok(())
@@ -551,6 +572,23 @@ impl HostColdAttnState {
     }
 }
 
+/// One prefill attention wave: either packed strictly-past full blocks (`key_origin = 0`)
+/// or a contiguous logical range (`key_origin = start`, preserving exact causal masking).
+#[derive(Clone, Copy)]
+enum WaveSpec<'a> {
+    PackedPast(&'a [usize]),
+    Contiguous { start: usize, end: usize },
+}
+
+impl WaveSpec<'_> {
+    fn segment(self, block_tokens: usize) -> (usize, usize) {
+        match self {
+            Self::PackedPast(blks) => (0, blks.len() * block_tokens),
+            Self::Contiguous { start, end } => (start, end - start),
+        }
+    }
+}
+
 struct BoundedHotExec {
     hot_pool_blocks: usize,
     hot_pool_rows: usize,
@@ -642,6 +680,8 @@ pub(crate) struct StepDormantExecutor {
     explicit_token_range: Cell<(usize, usize)>,
     pending_running_reset: Cell<bool>,
     force_adaptive_next: Cell<bool>,
+    #[cfg(test)]
+    last_sparse_prefill_selected: RefCell<Vec<usize>>,
     telemetry: RefCell<DormantTelemetry>,
     expand_hot_blocks: usize,
     select_every: usize,
@@ -1035,6 +1075,12 @@ impl StepDormantExecutor {
                     .ok_or_else(|| bad_request("cold ping-pong byte size overflow"))?
                     .max(1);
                 let cold_ping_pong = PinnedPingPong::new(ctx, cold_slot_bytes)?;
+                if config.sparse_prefill {
+                    eprintln!(
+                        "dormant_exec: FIFI_KV_DORMANT_SPARSE_PREFILL=1 active (prefill_cold_blocks={}, samples={PREFILL_SPARSE_SAMPLES})",
+                        config.prefill_cold_blocks,
+                    );
+                }
                 let host_attn = if config.host_attn {
                     let state = HostColdAttnState::new(ctx, heads_q, heads_kv, head_dim)?;
                     eprintln!(
@@ -1142,6 +1188,8 @@ impl StepDormantExecutor {
             explicit_token_range: Cell::new((0, 0)),
             pending_running_reset: Cell::new(false),
             force_adaptive_next: Cell::new(true),
+            #[cfg(test)]
+            last_sparse_prefill_selected: RefCell::new(Vec::new()),
             telemetry: RefCell::new(DormantTelemetry::default()),
             expand_hot_blocks,
             select_every,
@@ -2788,7 +2836,9 @@ impl StepDormantExecutor {
         let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
         let page_cells = bounded.page_cells;
         let max_groups = (p0 + n).div_ceil(page_cells).max(1);
-        let slot_cap = max_groups.min(2);
+        let slot_cap = max_groups
+            .max(if self.config.sparse_prefill { 2 } else { 1 })
+            .min(2);
         let part_cap = part.bytes().min(CPF_ATTN_PART_CAP);
         let tile_part_bytes = cpf_attn_part_bytes(
             CpfAttnGeometry {
@@ -2912,8 +2962,7 @@ impl StepDormantExecutor {
                     Ok(())
                 };
 
-                let prepare_wave = |wave_start: usize,
-                                    wave_end: usize,
+                let prepare_wave = |wave: WaveSpec<'_>,
                                     buf_idx: usize,
                                     ping_pong: &mut PinnedPingPong,
                                     #[cfg(unix)] stats_out: &mut Vec<
@@ -2926,14 +2975,13 @@ impl StepDormantExecutor {
                             .stage_copy_stream
                             .wait(&bounded.stage_compute_done[buf_idx])?;
                     }
-                    let cold_blocks = self.stage_hot_collect_cold(
+                    let cold_blocks = self.stage_hot_collect_cold_spec(
                         io.ctx,
                         &bounded.stage_copy_stream,
                         bounded,
                         buf_idx,
                         source,
-                        wave_start,
-                        wave_end,
+                        wave,
                     )?;
                     if cold_blocks.is_empty() {
                         self.telemetry.borrow_mut().zero_fault_visits += 1;
@@ -2984,8 +3032,50 @@ impl StepDormantExecutor {
                     let batch_len = r1 - r0;
                     let batch_p0 = p0 + r0;
                     let batch_end = p0 + r1;
-                    let batch_groups = batch_end.div_ceil(page_cells).max(1);
-                    let batch_splits = batch_groups.min(2);
+                    let q_sub = query.slice(r0 * q_row_bytes, batch_len * q_row_bytes)?;
+                    let out_sub = attended.slice(r0 * q_row_bytes, batch_len * q_row_bytes)?;
+                    let proj_sub = has_gate
+                        .then(|| {
+                            proj.slice(
+                                r0 * proj_row_bytes,
+                                (batch_len - 1) * proj_row_bytes + proj_gate_bytes,
+                            )
+                        })
+                        .transpose()?;
+                    let bt = self.config.block_tokens;
+                    let page_blocks = (page_cells / bt).max(1);
+                    let selected_past = self.sparse_prefill_select_past(
+                        io,
+                        dims,
+                        bounded,
+                        source,
+                        q_sub,
+                        q_row_bytes,
+                        batch_p0,
+                        batch_len,
+                    )?;
+                    let mut wave_plan: Vec<WaveSpec<'_>> = Vec::new();
+                    if let Some(ref past) = selected_past {
+                        for chunk in past.chunks(page_blocks) {
+                            wave_plan.push(WaveSpec::PackedPast(chunk));
+                        }
+                        let tail_start = (batch_p0 / bt) * bt;
+                        let mut ws = tail_start;
+                        while ws < batch_end {
+                            let we = (ws + page_cells).min(batch_end);
+                            wave_plan.push(WaveSpec::Contiguous { start: ws, end: we });
+                            ws = we;
+                        }
+                    } else {
+                        let batch_groups = batch_end.div_ceil(page_cells).max(1);
+                        for group in 0..batch_groups {
+                            let ws = group * page_cells;
+                            let we = ((group + 1) * page_cells).min(batch_end);
+                            wave_plan.push(WaveSpec::Contiguous { start: ws, end: we });
+                        }
+                    }
+                    let num_waves = wave_plan.len();
+                    let batch_splits = num_waves.min(2);
                     let split = CpfAttnSplit {
                         max_splits: batch_splits,
                         min_keys: CPF_ATTN_MIN_KEYS,
@@ -3003,16 +3093,6 @@ impl StepDormantExecutor {
                             min_keys: CPF_ATTN_MIN_KEYS,
                         },
                     )?;
-                    let q_sub = query.slice(r0 * q_row_bytes, batch_len * q_row_bytes)?;
-                    let out_sub = attended.slice(r0 * q_row_bytes, batch_len * q_row_bytes)?;
-                    let proj_sub = has_gate
-                        .then(|| {
-                            proj.slice(
-                                r0 * proj_row_bytes,
-                                (batch_len - 1) * proj_row_bytes + proj_gate_bytes,
-                            )
-                        })
-                        .transpose()?;
                     let part_sub = part.range(0, part_bytes)?;
                     let shape = AttnPrefillShape {
                         m: batch_len,
@@ -3053,17 +3133,15 @@ impl StepDormantExecutor {
                     };
 
                     let mut cur_prefetch = prepare_wave(
-                        0,
-                        page_cells.min(batch_end),
+                        wave_plan[0],
                         0,
                         &mut ping_pong,
                         #[cfg(unix)]
                         &mut committed_nvme_stats,
                     )?;
-                    for group in 0..batch_groups {
+                    for (group, &wave) in wave_plan.iter().enumerate() {
                         let cur = group & 1;
-                        let wave_start = group * page_cells;
-                        let wave_end = ((group + 1) * page_cells).min(batch_end);
+                        let (wave_origin, wave_rows) = wave.segment(bt);
                         #[cfg(unix)]
                         if let WavePrefetch::PendingNvme {
                             t0,
@@ -3100,17 +3178,16 @@ impl StepDormantExecutor {
                         }
 
                         io.stream.wait(&bounded.stage_copy_done[cur])?;
-                        let next_prefetch = if group + 1 < batch_groups {
+                        let next_prefetch = if group + 1 < num_waves {
                             let nxt = (group + 1) & 1;
-                            let nxt_start = (group + 1) * page_cells;
-                            let nxt_end = ((group + 2) * page_cells).min(batch_end);
+                            let nxt_wave = wave_plan[group + 1];
                             // Enqueue GPU wave `group` first so wave `group + 1` CPU pack + H2D/NVMe runs concurrently.
                             io.ctx.attn_prefill_part(
                                 io.stream,
                                 make_call(cur)?,
                                 AttnPrefillSegment {
-                                    key_origin: wave_start,
-                                    key_rows: wave_end - wave_start,
+                                    key_origin: wave_origin,
+                                    key_rows: wave_rows,
                                     part_index: usize::from(group > 0),
                                 },
                             )?;
@@ -3123,8 +3200,7 @@ impl StepDormantExecutor {
                             in_use[cur] = true;
                             bounded.stage_in_use.set(in_use);
                             prepare_wave(
-                                nxt_start,
-                                nxt_end,
+                                nxt_wave,
                                 nxt,
                                 &mut ping_pong,
                                 #[cfg(unix)]
@@ -3135,8 +3211,8 @@ impl StepDormantExecutor {
                                 io.stream,
                                 make_call(cur)?,
                                 AttnPrefillSegment {
-                                    key_origin: wave_start,
-                                    key_rows: wave_end - wave_start,
+                                    key_origin: wave_origin,
+                                    key_rows: wave_rows,
                                     part_index: usize::from(group > 0),
                                 },
                             )?;
@@ -3148,7 +3224,7 @@ impl StepDormantExecutor {
                         };
                         cur_prefetch = next_prefetch;
                     }
-                    let last_cur = (batch_groups - 1) & 1;
+                    let last_cur = (num_waves - 1) & 1;
                     io.ctx
                         .attn_prefill_combine(io.stream, make_call(last_cur)?)?;
                     r0 = r1;
@@ -3250,6 +3326,305 @@ impl StepDormantExecutor {
         }
         let num_blocks = visible_end.div_ceil(bt);
         (0..num_blocks).all(|b| cs.phys_of(b) == Some(b))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sparse_prefill_select_past(
+        &self,
+        io: &StepIo<'_, Cuda>,
+        dims: Dims,
+        bounded: &BoundedHotExec,
+        source: WaveStagingSource<'_>,
+        q_sub: DeviceRange<'_>,
+        q_row_bytes: usize,
+        batch_p0: usize,
+        batch_len: usize,
+    ) -> Result<Option<Vec<usize>>, EngError> {
+        if !self.config.sparse_prefill {
+            return Ok(None);
+        }
+        let bt = self.config.block_tokens;
+        let tail_blk = batch_p0 / bt;
+        if tail_blk == 0 {
+            return Ok(None);
+        }
+        let sparse = self.sparse.as_ref().ok_or_else(|| {
+            bad_request("FIFI_KV_DORMANT_SPARSE_PREFILL=1 requires sparse executor state")
+        })?;
+        let plane_idx = sparse
+            .plane_of(source.stage_slot())
+            .ok_or_else(|| bad_request("sparse prefill attention slot out of range"))?;
+
+        let mut selected = Vec::new();
+        let mut cold_candidates = Vec::new();
+        let recent_lo = tail_blk.saturating_sub(self.config.recent_blocks);
+        match source {
+            WaveStagingSource::Bounded { cache } => {
+                let compact = self.compact.borrow();
+                let cs = &compact
+                    .as_ref()
+                    .ok_or_else(|| bad_request("bounded hot pool missing compact slot table"))?
+                    [cache.slot];
+                for b in 0..tail_blk {
+                    let mandatory = b < self.config.sink_blocks || b >= recent_lo;
+                    if mandatory || cs.phys_of(b).is_some() {
+                        selected.push(b);
+                    } else {
+                        cold_candidates.push(b);
+                    }
+                }
+            }
+            WaveStagingSource::Cow { handle, .. } => {
+                let host_blocks = handle.host_blocks();
+                for b in 0..tail_blk {
+                    let mandatory = b < self.config.sink_blocks || b >= recent_lo;
+                    let hot = host_blocks.get(b).copied().unwrap_or(NULL_BLOCK) != NULL_BLOCK;
+                    if mandatory || hot {
+                        selected.push(b);
+                    } else {
+                        cold_candidates.push(b);
+                    }
+                }
+            }
+        }
+        if cold_candidates.len() <= self.config.prefill_cold_blocks {
+            return Ok(None);
+        }
+
+        let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
+        let past_end = tail_blk * bt;
+        let past_pos = (past_end - 1) as i32;
+        bounded
+            .phys_pos_buf
+            .write_at_enqueue(io.stream, 0, &past_pos.to_le_bytes())?;
+        let pos_word = bounded.phys_pos_buf.range(0, 4)?;
+        let status_word = sparse.status_range()?;
+        let scores_range = sparse.scores_range()?;
+        let basis_range = sparse.basis_range()?;
+        let sketch_range = sparse.sketch_plane(plane_idx)?;
+        let block_sums_range = sparse.block_sums_range()?;
+        let score_scale = dims.scale * ((hd as f32) / (self.config.rank as f32)).sqrt();
+        let stride_blocks = sparse.blocks();
+        let need_span_bytes = ((hkv - 1) * stride_blocks + tail_blk) * 4;
+        let n_samples = PREFILL_SPARSE_SAMPLES.min(batch_len).max(1);
+        let mut max_mass = vec![0.0_f64; tail_blk];
+
+        {
+            let mut raw = self.host_scores_raw.borrow_mut();
+            if raw.len() < need_span_bytes {
+                raw.resize(need_span_bytes, 0);
+            }
+            for s in 0..n_samples {
+                let row_s = if n_samples == 1 {
+                    batch_len - 1
+                } else {
+                    (s * (batch_len - 1)) / (n_samples - 1)
+                };
+                let q_row = q_sub.slice(row_s * q_row_bytes, q_row_bytes)?;
+                io.ctx.sparse_score(
+                    io.stream,
+                    SparseScoreShape {
+                        n_q_head: hq,
+                        n_kv_head: hkv,
+                        head_dim: hd,
+                        rank: self.config.rank,
+                        cells: self.full_cache_rows,
+                        sink: 0,
+                        recent: 0,
+                        scale: score_scale,
+                    },
+                    SparseScoreData {
+                        q: q_row,
+                        basis: basis_range,
+                        sketch: sketch_range,
+                        scores: scores_range,
+                    },
+                    pos_word,
+                    status_word,
+                )?;
+                io.ctx.sparse_block_mass(
+                    io.stream,
+                    SparseBlockMassShape {
+                        n_kv_head: hkv,
+                        cells: self.full_cache_rows,
+                        block_tokens: bt,
+                        sink: 0,
+                        recent: 0,
+                    },
+                    SparseBlockMassData {
+                        scores: scores_range,
+                        block_sums: block_sums_range,
+                    },
+                    pos_word,
+                    status_word,
+                )?;
+                sparse
+                    .block_sums_buffer()?
+                    .read_at(io.stream, 0, &mut raw[..need_span_bytes])?;
+                for &b in &cold_candidates {
+                    let mut sum = 0.0_f64;
+                    for kvh in 0..hkv {
+                        let off = (kvh * stride_blocks + b) * 4;
+                        let v = f32::from_le_bytes(
+                            raw[off..off + 4].try_into().expect("4-byte f32 slice"),
+                        );
+                        if !v.is_finite() || v < 0.0 {
+                            return Err(bad_request(format!(
+                                "sparse prefill received invalid block mass {v} at head={kvh} block={b}"
+                            )));
+                        }
+                        sum += f64::from(v);
+                    }
+                    if sum > max_mass[b] {
+                        max_mass[b] = sum;
+                    }
+                }
+            }
+        }
+        let mut status_bytes = [0u8; 4];
+        sparse
+            .status_buffer()
+            .read_at(io.stream, 0, &mut status_bytes)?;
+        let status = u32::from_le_bytes(status_bytes);
+        if status != 0 {
+            return Err(bad_request(format!(
+                "sparse prefill scoring raised status mask {status:#x}"
+            )));
+        }
+
+        cold_candidates
+            .sort_by(|&a, &b| max_mass[b].total_cmp(&max_mass[a]).then_with(|| a.cmp(&b)));
+        cold_candidates.truncate(self.config.prefill_cold_blocks);
+        selected.extend_from_slice(&cold_candidates);
+        selected.sort_unstable();
+        #[cfg(test)]
+        {
+            *self.last_sparse_prefill_selected.borrow_mut() = selected.clone();
+        }
+        Ok(Some(selected))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_hot_collect_cold_spec(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        bounded: &BoundedHotExec,
+        buf_idx: usize,
+        source: WaveStagingSource<'_>,
+        wave: WaveSpec<'_>,
+    ) -> Result<Vec<(usize, ChunkId, usize)>, EngError> {
+        let blks = match wave {
+            WaveSpec::Contiguous { start, end } => {
+                return self
+                    .stage_hot_collect_cold(ctx, stream, bounded, buf_idx, source, start, end);
+            }
+            WaveSpec::PackedPast(blks) => blks,
+        };
+        let bt = self.config.block_tokens;
+        let stage_planes = kv_planes_with_bases(
+            &bounded.stage_k[buf_idx],
+            &bounded.stage_v[buf_idx],
+            bounded.stage_scales_offset,
+        );
+        let mut cold_blocks = Vec::new();
+        let stage_slot = source.stage_slot();
+        match source {
+            WaveStagingSource::Bounded { cache } => {
+                let compact = self.compact.borrow();
+                let cs = &compact
+                    .as_ref()
+                    .ok_or_else(|| bad_request("bounded hot pool missing compact slot table"))?
+                    [cache.slot];
+                let hot_planes = kv_planes_with_bases(cache.k, cache.v, cs.scales_offset);
+                let chain = self.prefix_chain.borrow();
+                let mut hot_run: Option<(usize, usize, usize)> = None;
+                let flush_hot_run =
+                    |run: &mut Option<(usize, usize, usize)>| -> Result<(), EngError> {
+                        if let Some((src_phys, dst_blk, tokens)) = run.take() {
+                            copy_block_d2d(
+                                ctx,
+                                stream,
+                                &hot_planes,
+                                cs.hot_cells,
+                                src_phys,
+                                &stage_planes,
+                                bounded.page_cells,
+                                dst_blk,
+                                tokens,
+                                bt,
+                                self.heads_kv,
+                                self.head_dim,
+                            )?;
+                        }
+                        Ok(())
+                    };
+                for (dst_blk, &b) in blks.iter().enumerate() {
+                    if let Some(phys) = cs.phys_of(b) {
+                        let can_extend = match hot_run {
+                            Some((src0, dst0, toks)) => {
+                                toks.is_multiple_of(bt)
+                                    && src0 + (toks / bt) == phys
+                                    && dst0 + (toks / bt) == dst_blk
+                            }
+                            None => false,
+                        };
+                        if can_extend {
+                            if let Some((_, _, toks)) = hot_run.as_mut() {
+                                *toks += bt;
+                            }
+                        } else {
+                            flush_hot_run(&mut hot_run)?;
+                            hot_run = Some((phys, dst_blk, bt));
+                        }
+                    } else {
+                        flush_hot_run(&mut hot_run)?;
+                        let (chunk_id, _version) =
+                            chain.id_and_version(b, stage_slot).ok_or_else(|| {
+                                bad_request(format!(
+                                    "sparse prefill wave missing causal chain identity for cold block {b}"
+                                ))
+                            })?;
+                        cold_blocks.push((b, chunk_id, dst_blk));
+                    }
+                }
+                flush_hot_run(&mut hot_run)?;
+            }
+            WaveStagingSource::Cow {
+                cache_slot,
+                pool,
+                handle,
+            } => {
+                let host_blocks = handle.host_blocks();
+                let chain = self.prefix_chain.borrow();
+                for (dst_blk, &b) in blks.iter().enumerate() {
+                    let phys = host_blocks.get(b).copied().unwrap_or(NULL_BLOCK);
+                    if phys != NULL_BLOCK {
+                        pool.copy_phys_block_to_linear_stage(
+                            ctx,
+                            stream,
+                            cache_slot,
+                            phys,
+                            &bounded.stage_k[buf_idx],
+                            &bounded.stage_v[buf_idx],
+                            bounded.stage_scales_offset,
+                            bounded.stage_scales_offset,
+                            bounded.page_cells,
+                            dst_blk,
+                        )?;
+                    } else {
+                        let (chunk_id, _version) =
+                            chain.id_and_version(b, stage_slot).ok_or_else(|| {
+                                bad_request(format!(
+                                    "sparse prefill cow wave missing causal chain identity for cold block {b}"
+                                ))
+                            })?;
+                        cold_blocks.push((b, chunk_id, dst_blk));
+                    }
+                }
+            }
+        }
+        Ok(cold_blocks)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9098,6 +9473,8 @@ impl DormantExecConfig {
             zero_evicted: false,
             compact_vram: false,
             host_attn: false,
+            sparse_prefill: false,
+            prefill_cold_blocks: PREFILL_COLD_BLOCKS_DEFAULT,
             park_budget_bytes: 16 * 1024 * 1024,
             nvme_dir: None,
             nvme_max_bytes: None,
@@ -12781,6 +13158,327 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn sparse_prefill_config_validation_rules() {
+        let mut cfg = DormantExecConfig::for_test();
+        cfg.mode = DormantMode::Exact;
+        cfg.sparse_prefill = true;
+        let err = cfg
+            .validate()
+            .expect_err("sparse_prefill must reject exact mode");
+        assert!(
+            err.to_string().contains("FIFI_KV_DORMANT_MODE=sparse"),
+            "unexpected error: {err}"
+        );
+
+        cfg.mode = DormantMode::Sparse;
+        cfg.prefill_cold_blocks = 0;
+        let err = cfg
+            .validate()
+            .expect_err("zero prefill_cold_blocks must fail closed");
+        assert!(
+            err.to_string()
+                .contains("FIFI_KV_DORMANT_PREFILL_COLD_BLOCKS"),
+            "unexpected error: {err}"
+        );
+
+        cfg.prefill_cold_blocks = 64;
+        cfg.validate()
+            .expect("sparse_prefill with sparse mode and positive cold blocks must validate");
+    }
+
+    #[test]
+    fn sparse_prefill_selects_planted_cold_blocks_and_cuts_nvme_reads() {
+        if !crate::kernels::cuda::device_present(
+            "dormant_exec::sparse_prefill_selects_planted_cold_blocks_and_cuts_nvme_reads",
+        ) {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+
+        let ctx = CudaContext::new().expect("primary context");
+        let stream = ctx.stream().expect("stream");
+        let sm_count = ctx.sm_count().expect("sm_count");
+        let bt = 128usize;
+        let hot_blocks = 6usize;
+        let hot_rows = hot_blocks * bt;
+        let total_blocks = 14usize;
+        let cap = total_blocks * bt;
+        let prefill_chunk = 128usize;
+        let cold_budget = 2usize;
+        let planted_block = 3usize;
+        let query_row_in_final_chunk = 64usize;
+
+        let run_arm = |hq: usize,
+                       hkv: usize,
+                       hd: usize,
+                       has_gate: bool,
+                       sparse_prefill: bool,
+                       hybrid_nvme: bool,
+                       tag: u8|
+         -> (Vec<f32>, Vec<usize>, u64, u64, u64, u64) {
+            let block_bytes = bt * 2 * hkv * (hd + (hd / 32) * 2);
+            let nvme_tmp = hybrid_nvme.then(|| {
+                let d = tempfile::tempdir().expect("tempdir");
+                std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700))
+                    .expect("chmod 0700");
+                d
+            });
+            let cfg = DormantExecConfig {
+                mode: DormantMode::Sparse,
+                block_tokens: bt,
+                sink_blocks: 1,
+                recent_blocks: 1,
+                low_watermark_blocks: 4,
+                high_watermark_blocks: 6,
+                top_k: 64,
+                min_top_k: 64,
+                max_top_k: 128,
+                adaptive_every: 1,
+                sink: bt,
+                recent: bt,
+                compact_vram: true,
+                sparse_prefill,
+                prefill_cold_blocks: cold_budget,
+                park_budget_bytes: if hybrid_nvme {
+                    2 * block_bytes as u64
+                } else {
+                    64 * 1024 * 1024
+                },
+                nvme_dir: nvme_tmp.as_ref().map(|d| d.path().to_path_buf()),
+                nvme_max_bytes: hybrid_nvme.then_some(32 << 20),
+                ..DormantExecConfig::for_test()
+            };
+            let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+                model_digest: [tag; 32],
+                tokenizer_digest: [0x62; 32],
+                adapter_digest: [0x63; 32],
+                rope_and_layout_digest: [0x64; 32],
+                tenant_scope: [0; 32],
+            });
+            let dp = DormantPhysicalPlan {
+                logical_rows: cap,
+                logical_blocks: total_blocks,
+                logical_kv_bytes: 0,
+                backing: DormantGpuBackingMode::BoundedHotPool {
+                    hot_pool_blocks: hot_blocks,
+                    hot_pool_rows: hot_rows,
+                    page_cells: bt,
+                    wave_q_batch: 1,
+                },
+                gpu_kv_bytes: 0,
+                gpu_recall_working_set_bytes: 0,
+                gpu_simultaneous_bytes: 0,
+                gpu_sparse_bytes: 0,
+                gpu_total_bytes: 0,
+                host_pinned_staging_bytes: 0,
+                host_park_commitment_bytes: 0,
+                required_cold_bytes: 0,
+                effective_ram_cold_bytes: 0,
+                effective_nvme_cold_bytes: 0,
+                effective_nvme_disk_ceiling_bytes: 0,
+                ram_only_hot_blocks: hot_blocks,
+                recommended_hot_blocks: hot_blocks,
+                needs_nvme: hybrid_nvme,
+                requires_nvme_direct_io: false,
+            };
+            let exec = StepDormantExecutor::new_with_plan(
+                &ctx,
+                1,
+                hq,
+                hkv,
+                hd,
+                cap,
+                0,
+                cfg,
+                ns,
+                None,
+                Some(dp),
+            )
+            .expect("sparse prefill executor");
+            let pb = plane_bytes(hot_rows, hkv, hd, true);
+            let k_plane = ctx.allocate(pb).expect("k_plane");
+            let v_plane = ctx.allocate(pb).expect("v_plane");
+            k_plane.zero_at(&stream, 0, pb).expect("zk");
+            v_plane.zero_at(&stream, 0, pb).expect("zv");
+
+            let ld = (if has_gate { 2 * hq } else { hq } + 2 * hkv) * hd;
+            let k_off_base = (if has_gate { 2 * hq } else { hq }) * hd;
+            let v_off_base = k_off_base + hkv * hd;
+            let mut all_proj = vec![0.0f32; cap * ld];
+            // Distinct unit-scaled orthogonal-ish directions per block so planted_block matches
+            // the mid-chunk needle query row strongly while distractors remain weakly aligned.
+            for pos in 0..cap {
+                let b = pos / bt;
+                let base = pos * ld;
+                for h in 0..hkv {
+                    let sign = if b == planted_block {
+                        1.0_f32
+                    } else {
+                        -1.0_f32
+                    };
+                    let k_off = base + k_off_base + h * hd;
+                    let v_off = base + v_off_base + h * hd;
+                    for d in 0..hd {
+                        let pat = ((d + b * 7 + h * 13) % 16) as f32 / 16.0 - 0.5;
+                        all_proj[k_off + d] = if d < 8 { sign * 3.0 } else { pat * 0.1 };
+                        all_proj[v_off + d] = if b == planted_block { 1.0 } else { -0.25 };
+                    }
+                }
+                let is_needle_q = b == total_blocks - 1 && (pos % bt) == query_row_in_final_chunk;
+                for h in 0..hq {
+                    for d in 0..hd {
+                        all_proj[base + h * hd + d] = if is_needle_q {
+                            if d < 8 { 4.0 } else { 0.0 }
+                        } else if d < 8 {
+                            -0.25
+                        } else {
+                            0.05 * ((pos + h + d) % 7) as f32
+                        };
+                        if has_gate {
+                            all_proj[base + (hq + h) * hd + d] = 1.0;
+                        }
+                    }
+                }
+            }
+            let all_tokens: Vec<u32> = (0..cap).map(|i| (i as u32) + 7).collect();
+            exec.note_prompt_tokens(&all_tokens, 0);
+
+            let proj_buf = ctx.allocate(prefill_chunk * ld * 4).expect("proj_buf");
+            let k_rows = ctx.allocate(prefill_chunk * hkv * hd * 4).expect("k_rows");
+            let v_rows = ctx.allocate(prefill_chunk * hkv * hd * 4).expect("v_rows");
+            let q_buf = ctx.allocate(prefill_chunk * hq * hd * 4).expect("q_buf");
+            let out_buf = ctx.allocate(prefill_chunk * hq * hd * 4).expect("out_buf");
+            let part_buf = ctx.allocate(CPF_ATTN_PART_CAP).expect("part_buf");
+            let dims = Dims {
+                heads: hq,
+                kv_heads: hkv,
+                head_dim: hd,
+                scale: 1.0 / (hd as f32).sqrt(),
+                eps: 1e-6,
+                rot_dims: 0,
+                freq_base: 10_000.0,
+                row_splits: 1,
+            };
+            let io = StepIo::new(&ctx, &stream);
+            let cache = Cache {
+                slot: 0,
+                k: &k_plane,
+                v: &v_plane,
+                rows: hot_rows,
+                ring: 0,
+                window: None,
+            };
+            let q8 = Q8Attend {
+                k_rows: &k_rows,
+                v_rows: &v_rows,
+                k_format: KvFormat::INT8_G32,
+                v_format: KvFormat::INT8_G32,
+                k_hi_offset: 0,
+                scales_offset: plane_scales_offset(hot_rows, hkv, hd),
+                k_sink_offset: 0,
+                v_hi_offset: 0,
+                v_scales_offset: plane_scales_offset(hot_rows, hkv, hd),
+                v_sink_offset: 0,
+                kv_transform: KvTransformMeta::NONE,
+                dormant: Some((&exec, 0)),
+                cow: None,
+            };
+            let mut last_out = vec![0u8; prefill_chunk * hq * hd * 4];
+            for p0 in (0..cap).step_by(prefill_chunk) {
+                let mut bytes = Vec::with_capacity(prefill_chunk * ld * 4);
+                for &v in &all_proj[p0 * ld..(p0 + prefill_chunk) * ld] {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                proj_buf.write_at(&stream, 0, &bytes).expect("write proj");
+                exec.rotary_chunk_bounded(
+                    &io,
+                    dims,
+                    cache,
+                    q8,
+                    ld,
+                    prefill_chunk,
+                    p0,
+                    has_gate,
+                    proj_buf.range(0, prefill_chunk * ld * 4).expect("pr"),
+                    None,
+                    None,
+                    q_buf.range(0, prefill_chunk * hq * hd * 4).expect("qr"),
+                    &part_buf,
+                    out_buf.range(0, prefill_chunk * hq * hd * 4).expect("or"),
+                    sm_count,
+                )
+                .expect("rotary_chunk_bounded");
+                exec.note_prefill_chunk(0, prefill_chunk);
+            }
+            out_buf
+                .read_at(&stream, 0, &mut last_out)
+                .expect("read last out");
+            let floats: Vec<f32> = last_out
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect();
+            let sel = exec.last_sparse_prefill_selected.borrow().clone();
+            let tel = exec.telemetry.borrow();
+            let stages = exec.stages.borrow();
+            let nvme_r = stages[0].nvme_read_bytes();
+            let nvme_w = stages[0].nvme_write_bytes();
+            (
+                floats,
+                sel,
+                tel.blocks_promoted,
+                tel.fault_visits,
+                nvme_w,
+                nvme_r,
+            )
+        };
+
+        let cases = [
+            // (hq, hkv, hd, has_gate, hybrid_nvme, tag)
+            (16usize, 2usize, 256usize, true, true, 0xb1u8),
+            (32, 2, 128, false, false, 0xb2),
+        ];
+        for (hq, hkv, hd, has_gate, hybrid_nvme, tag) in cases {
+            let (dense_out, _dense_sel, dense_prom, dense_visits, _dw, dense_nr) =
+                run_arm(hq, hkv, hd, has_gate, false, hybrid_nvme, tag);
+            let (sparse_out, sparse_sel, sparse_prom, sparse_visits, sw, sparse_nr) =
+                run_arm(hq, hkv, hd, has_gate, true, hybrid_nvme, tag);
+            assert!(
+                sparse_sel.contains(&planted_block),
+                "mid-chunk needle block {planted_block} missing from selected past {sparse_sel:?} (tag={tag:#x})"
+            );
+            assert!(
+                sparse_sel.len() <= 1 + 1 + hot_blocks + cold_budget,
+                "selected past exceeded O(1) bound: {:?} (tag={tag:#x})",
+                sparse_sel
+            );
+            assert!(
+                sparse_prom < dense_prom && sparse_visits < dense_visits,
+                "expected sparse prefill cold reduction tag={tag:#x}: prom {sparse_prom} vs {dense_prom}, visits {sparse_visits} vs {dense_visits}"
+            );
+            if hybrid_nvme {
+                assert!(
+                    sw > 0 && sparse_nr < dense_nr,
+                    "expected NVMe read reduction tag={tag:#x}: sparse_r={sparse_nr} dense_r={dense_nr} w={sw}"
+                );
+            }
+            for &v in sparse_out.iter().chain(&dense_out) {
+                assert!(v.is_finite(), "non-finite output tag={tag:#x}");
+            }
+            let row_off = query_row_in_final_chunk * hq * hd;
+            let mut max_diff = 0.0_f32;
+            for i in 0..hq * hd {
+                max_diff = max_diff.max((dense_out[row_off + i] - sparse_out[row_off + i]).abs());
+            }
+            assert!(
+                max_diff < 0.25,
+                "needle query row drifted too far tag={tag:#x}: max_diff={max_diff}"
+            );
         }
     }
 }
