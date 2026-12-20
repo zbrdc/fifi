@@ -108,13 +108,6 @@ pub(super) fn step_state_layout(
 /// Derives the canonical [`SnapshotShape`] for a Flash-Next MLX model from [`step_state_layout`],
 /// extending `extra_fixed` by [`HOST_PLE_HEADER_BYTES`] so the host PLE `(history, ring)` trailer
 /// uses [`pack_host_ple_tail`] / [`unpack_host_ple_tail`] verbatim.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "canonical MLX snapshot path pending default promotion"
-    )
-)]
 pub(super) fn canonical_snapshot_shape(
     weights: &ResidentWeights,
 ) -> Result<SnapshotShape, EngError> {
@@ -292,13 +285,6 @@ impl ResidentSnapshot {
     /// by [`SnapshotShape`] (`[all DeltaNet rings, all DeltaNet records, host PLE (history, ring)
     /// trailer, per-QSA-visit K/V/IndexKeys]`). Reads arrays back on demand without retaining a
     /// permanent duplicate host copy.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "canonical MLX snapshot path pending default promotion"
-        )
-    )]
     pub(super) fn to_canonical_snapshot(
         &self,
         kernels: &mut MlxKernels,
@@ -438,13 +424,6 @@ impl ResidentSnapshot {
 
     /// Imports a canonical [`StateSnapshot`] into a device-authoritative MLX [`ResidentSnapshot`],
     /// rejecting any incompatible layout, format, indexer ratio, or position encoding fail-closed.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "canonical MLX snapshot path pending default promotion"
-        )
-    )]
     pub(super) fn from_canonical_snapshot(
         kernels: &mut MlxKernels,
         weights: &ResidentWeights,

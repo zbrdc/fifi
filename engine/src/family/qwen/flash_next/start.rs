@@ -21,6 +21,7 @@ use crate::{
 pub(crate) fn start(
     settings: &FlashSettings,
     prefix_reuse: bool,
+    kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle), EngError> {
     let manifest = std::fs::read(&settings.manifest).map_err(|error| {
@@ -35,6 +36,8 @@ pub(crate) fn start(
     let prefill_chunk = usize::try_from(settings.prefill_chunk)
         .map_err(|_| EngError::BadRequest("engine config: prefill_chunk exceeds usize".into()))?;
     let settings = settings.clone();
+    let kv_cache_owned = kv_cache.cloned();
+    let text_identity = *bundle.identity();
     let rules = FlashRules {
         eos,
         sampler_vocab,
@@ -59,6 +62,12 @@ pub(crate) fn start(
         if let Some(line) = executor.configure_prefill(&session, &settings, prefix_reuse, device)? {
             eprintln!("{line}");
         }
+        executor.enable_canonical_disk_tier(
+            &settings.artifact,
+            kv_cache_owned.as_ref(),
+            prefix_reuse,
+            &text_identity,
+        )?;
         Ok((executor, session))
     })?;
     Ok((engine, bundle))

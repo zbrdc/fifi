@@ -79,6 +79,7 @@ use crate::{
     EngError,
     family::{
         executor::{ExecutorOps, GenerationState, impl_serial_score},
+        kv_disk::{AsyncDiskOwner, DiskOwner, HostStoreDisk, PumpPhase, SharedDiskBudget},
         mlx_budget::{DeviceBudget, PRESSURE_MARGIN},
         mlx_report::{MlxExecutionPlan, MlxPrefillMemory, PrefillReason},
         prompt_feed::{FeedPiece, PrefillPath, feed_prompt_rows},
@@ -111,12 +112,15 @@ pub(crate) struct FlashRules {
 /// The executor of one Flash-Next model. It lives on the engine thread.
 pub(crate) struct FlashExecutor {
     /// The saved prefix. It is declared first, so its arrays drop before the decoder does.
-    prefix: PrefixSlot<ResidentSnapshot, PrefillPath>,
-    prefix_budget: Option<u64>,
-    decoder: ResidentDecoder<'static>,
+    pub(super) prefix: PrefixSlot<ResidentSnapshot, PrefillPath>,
+    /// Opt-in canonical `step-state-v2` disk tier, dropped before the decoder.
+    pub(super) disk: Option<HostStoreDisk>,
+    pub(super) prefix_budget: Option<u64>,
+    pub(super) tier_cap: Option<u64>,
+    pub(super) decoder: ResidentDecoder<'static>,
     rules: FlashRules,
     /// The number of positions that the decoder accepts, `qsa::MAX_POSITIONS`.
-    context_limit: usize,
+    pub(super) context_limit: usize,
     /// The chunk size of the batched prefill, set by `plan_prefill`. `None` means one-token steps.
     chunk: Option<u32>,
     prefill_wave_cap: u32,
@@ -349,6 +353,7 @@ impl FlashExecutor {
         let (mut executor, session) = Self::from_parts(kernels, ckpt, &flash, rules)?;
         executor.prefill_wave_cap = wave_cap;
         executor.prefix_budget = prefix_budget;
+        executor.tier_cap = device.map(DeviceBudget::bytes);
         if decode_cache_slots > 0 {
             executor.decoder.decode_cache = Some(DecodeCache::plan(
                 ckpt,
@@ -384,7 +389,9 @@ impl FlashExecutor {
         };
         let executor = Self {
             prefix: PrefixSlot::default(),
+            disk: None,
             prefix_budget: None,
+            tier_cap: None,
             decoder,
             rules,
             context_limit,
@@ -640,7 +647,7 @@ impl FlashExecutor {
         })
     }
 
-    fn prefill_path(&self) -> PrefillPath {
+    pub(super) fn prefill_path(&self) -> PrefillPath {
         PrefillPath::of(self.chunk)
     }
 
@@ -730,7 +737,7 @@ impl ExecutorOps for FlashExecutor {
         let path = self.prefill_path();
         let decoder = &mut self.decoder;
         let fed = fed_positions(&st.state);
-        if let Some(limit) = self.prefix_budget {
+        let saved = if let Some(limit) = self.prefix_budget {
             let incoming = st.state.snapshot_bytes()?;
             let budget = SnapshotBudget {
                 limit,
@@ -750,17 +757,22 @@ impl ExecutorOps for FlashExecutor {
             if !saved && incoming > limit {
                 super::stream_timing::record_prefix_budget_refusal(st.state.pos(), incoming, limit);
             }
-            Ok(saved)
+            saved
         } else {
             st.core
                 .save_prefix(&mut self.prefix, key, path, fed, kind, || {
                     decoder.snapshot(&st.state)
-                })
+                })?
+        };
+        if saved {
+            self.spill_after_save();
         }
+        Ok(saved)
     }
 
     fn restore_prefix(&mut self, st: &mut FlashSession, prompt: &[u32]) -> Result<usize> {
         let path = self.prefill_path();
+        self.promote_from_disk((), prompt);
         let decoder = &mut self.decoder;
         let FlashSession { state, core } = st;
         core.restore_prefix(&mut self.prefix, prompt, path, |snapshot| {
@@ -771,13 +783,71 @@ impl ExecutorOps for FlashExecutor {
         })
     }
 
+    fn after_emit(&mut self) -> Result<()> {
+        self.pump_disk_phase(PumpPhase::Decode);
+        Ok(())
+    }
+
+    fn background_pending(&self) -> bool {
+        self.disk_pending()
+    }
+
+    fn background_step(&mut self) {
+        self.pump_disk_phase(PumpPhase::Idle);
+    }
+
+    fn background_step_phase(&mut self, phase: crate::family::executor::BackgroundPhase) {
+        self.background_step_disk_phase(phase);
+    }
+
+    fn background_drain(&mut self) {
+        self.cancel_async_disk_promote_owner(None);
+        self.drain_disk();
+    }
+
+    fn has_disk_tier(&self) -> bool {
+        self.disk.is_some()
+    }
+
+    fn start_async_disk_promote(
+        &mut self,
+        prompt: &[u32],
+        _tip: Option<usize>,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> crate::family::executor::AsyncDiskPromoteStart {
+        self.start_async_disk_promote_owner((), prompt, cancel)
+    }
+
+    fn poll_async_disk_promotes(&mut self) -> Vec<(u64, bool)> {
+        self.poll_async_disk_promotes_owner(())
+    }
+
+    fn cancel_async_disk_promote_id(&mut self, id: u64) {
+        self.cancel_async_disk_promote_owner(Some(id));
+    }
+
+    fn cancel_async_disk_promote(&mut self) {
+        self.cancel_async_disk_promote_owner(None);
+    }
+
+    fn shared_disk_budget(
+        &mut self,
+    ) -> Option<std::sync::Arc<crate::family::kv_disk::SharedDiskBudget>> {
+        self.disk.as_mut().map(HostStoreDisk::ensure_shared_budget)
+    }
+
     fn set_tenant_scope(&mut self, scope: Option<&str>) {
-        self.prefix.set_tenant_scope(scope);
+        crate::family::step::state_disk::bind_step_tenant_scope(
+            &mut self.prefix,
+            self.disk.as_mut(),
+            None,
+            scope,
+        );
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::fixtures::{self, Embedding};
     use super::super::prefill::assert_parity;
     use super::*;
@@ -791,11 +861,11 @@ mod tests {
 
     /// The synthetic model: vocabulary 8. `LIMIT` is a lowered executor limit that the finish
     /// tests set, because the decoder accepts 32,768 positions.
-    const VOCAB: usize = 8;
+    pub(super) const VOCAB: usize = 8;
     const LIMIT: usize = 19;
     const PROMPT: [u32; 3] = [1, 2, 3];
 
-    fn rules(eos: Vec<u32>, sampler_vocab: usize) -> FlashRules {
+    pub(super) fn rules(eos: Vec<u32>, sampler_vocab: usize) -> FlashRules {
         FlashRules {
             eos,
             sampler_vocab,
@@ -817,7 +887,7 @@ mod tests {
     }
 
     /// Builds the executor on the synthetic checkpoint. The checkpoint is leaked, as in `open`.
-    fn build(rules: FlashRules) -> (FlashExecutor, FlashSession) {
+    pub(super) fn build(rules: FlashRules) -> (FlashExecutor, FlashSession) {
         build_with(Embedding::Flat, rules)
     }
 

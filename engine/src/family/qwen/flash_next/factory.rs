@@ -113,11 +113,6 @@ pub(crate) fn start_engine_resolved(
         ));
     }
     let settings = FlashSettings::new(model_dir, tokenizer_dir, options, env)?;
-    if kv_cache.is_some() && settings.cuda.is_none() {
-        return Err(EngError::BadRequest(
-            "engine config: Flash-Next MLX packs do not yet wire an on-disk kv_cache".to_string(),
-        ));
-    }
     if settings.manifest_found_in_pack {
         eprintln!(
             "flash-next: using the pack's own manifest {}",
@@ -126,7 +121,7 @@ pub(crate) fn start_engine_resolved(
     }
     // The CUDA decoder serves the positions its caches hold (the memory plan's choice when the
     // config sets none); the MLX one a fixed limit.
-    let (engine, bundle, context_limit) = launch(&settings, prefix_reuse, ready_note)?;
+    let (engine, bundle, context_limit) = launch(&settings, prefix_reuse, kv_cache, ready_note)?;
     Ok((
         StartedEngine {
             engine,
@@ -151,10 +146,11 @@ pub(crate) fn check_mlx_settings(settings: &FlashSettings) -> Result<(), EngErro
 fn launch(
     settings: &FlashSettings,
     prefix_reuse: bool,
+    kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     check_mlx_settings(settings)?;
-    let (engine, bundle) = super::start::start(settings, prefix_reuse, ready_note)?;
+    let (engine, bundle) = super::start::start(settings, prefix_reuse, kv_cache, ready_note)?;
     Ok((engine, bundle, CONTEXT_LIMIT))
 }
 
@@ -168,6 +164,7 @@ fn launch(
 fn launch(
     settings: &FlashSettings,
     _prefix_reuse: bool,
+    _kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
     _ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     if settings.cuda.is_none() {
@@ -188,6 +185,7 @@ fn launch(
 fn launch(
     _settings: &FlashSettings,
     _prefix_reuse: bool,
+    _kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
     _ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     Err(EngError::BadRequest(

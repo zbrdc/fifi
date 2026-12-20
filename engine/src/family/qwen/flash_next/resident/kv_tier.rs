@@ -1,0 +1,335 @@
+//! Opt-in canonical `step-state-v2` disk tier for Flash-Next MLX (`kv_cache` config or
+//! `FIFI_KV_CACHE=1` / `FIFI_KV_CACHE_DIR`, with `prefix_reuse` enabled and
+//! `FIFI_MLX_CANONICAL_SNAPSHOT` not set to `0`).
+//!
+//! Keeps hot in-memory prefixes device-authoritative (`ResidentSnapshot`, zero permanent
+//! duplicate host copies). On spill or graceful stop, exports canonical chronological
+//! `StateSnapshot` bytes (DeltaNet rings/records, host PLE trailer, and QSA K/V/IndexKeys)
+//! through shared `kv_disk::HostStoreDisk` and `state_disk::open_host_store_disk`; on restart or
+//! cache miss, verifies and reimports device planes via
+//! `ResidentSnapshot::from_canonical_snapshot`.
+
+use super::{
+    executor::FlashExecutor,
+    state::{ResidentSnapshot, canonical_snapshot_shape, state_bytes_at_context},
+    weights::{RAttn, ResidentWeights},
+};
+use crate::{
+    EngError,
+    family::{
+        kv_disk::{
+            DiskOwner, DiskParts, HostStoreDisk, KvCacheSettings, SlabLayout, SlotBytes,
+            SnapshotView, VecFamily, bounded_by_cap, default_host_budget,
+        },
+        prompt_feed::PrefillPath,
+        step::{
+            layout::PositionEncoding,
+            snapshot::StateSnapshot,
+            state_disk::{self, mlx_canonical_snapshot_flagged},
+        },
+    },
+    kernels::MlxKernels,
+    sched::SessionBudget,
+    tokenizer::TokenizerIdentity,
+    weights::{Hidden, pack_digest, sha256_hex},
+};
+use std::{cell::RefCell, path::Path, rc::Rc};
+
+const TIER_LABEL: &str = "flash-next mlx";
+
+pub(super) struct FlashDiskFamily<'a> {
+    pub(super) kernels: RefCell<&'a mut MlxKernels>,
+    pub(super) weights: &'a ResidentWeights,
+    pub(super) budget: &'a mut SessionBudget,
+    pub(super) context_limit: usize,
+    pub(super) prefix_budget: Option<u64>,
+    pub(super) cap: Option<u64>,
+}
+
+impl VecFamily for FlashDiskFamily<'_> {
+    type Snapshot = ResidentSnapshot;
+    type Path = PrefillPath;
+    const LABEL: &'static str = TIER_LABEL;
+
+    fn longest_entry(&self) -> usize {
+        self.context_limit.saturating_sub(1)
+    }
+
+    fn part_bytes(&self, positions: usize) -> Result<Vec<usize>, EngError> {
+        let shape = canonical_snapshot_shape(self.weights)?;
+        Ok(shape
+            .parts(positions)?
+            .into_iter()
+            .filter(|p| p.bytes > 0)
+            .map(|p| p.bytes)
+            .collect())
+    }
+
+    fn slab_layout(&self, positions: usize) -> Result<SlabLayout, EngError> {
+        let shape = canonical_snapshot_shape(self.weights)?;
+        state_disk::entry_layout(&shape, positions)
+    }
+
+    fn prepare_slot(
+        &self,
+        snapshot: &ResidentSnapshot,
+    ) -> Result<Option<Rc<dyn SlotBytes>>, EngError> {
+        let mut kernels = self.kernels.borrow_mut();
+        let canonical = snapshot.to_canonical_snapshot(&mut kernels, self.weights)?;
+        Ok(Some(canonical.data))
+    }
+
+    fn serializes_device_prepare(&self) -> bool {
+        true
+    }
+
+    fn view_of(&self, snapshot: &ResidentSnapshot) -> Option<SnapshotView> {
+        let positions = snapshot.pos() as usize;
+        let shape = canonical_snapshot_shape(self.weights).ok()?;
+        let bytes = shape.bytes(positions).ok()? as u64;
+        Some(SnapshotView {
+            positions,
+            bytes,
+            slot: Rc::new(Vec::new()),
+        })
+    }
+
+    fn available_bytes(&self) -> Option<u64> {
+        let system = crate::family::mem::entry_room_bytes(Self::LABEL);
+        let Some(cap) = self.cap else {
+            return system;
+        };
+        let active = self.kernels.borrow().memory_stats().ok()?.active;
+        bounded_by_cap(system, cap, active)
+    }
+
+    fn budget_bytes(&self) -> Option<u64> {
+        self.prefix_budget
+            .or_else(|| default_host_budget(self.resident()))
+    }
+
+    fn resident(&self) -> u64 {
+        self.kernels
+            .borrow()
+            .memory_stats()
+            .map_or(0, |stats| stats.active)
+    }
+
+    fn room_for(&self, positions: usize) -> Result<(), EngError> {
+        let Some(limit) = self.prefix_budget else {
+            return Ok(());
+        };
+        let pos = u32::try_from(positions).map_err(|_| {
+            EngError::ContextLimit("Flash-Next MLX disk restore position overflows u32".into())
+        })?;
+        let kinds: Vec<bool> = self
+            .weights
+            .layers
+            .iter()
+            .map(|l| matches!(l.attn, RAttn::Qsa(_)))
+            .collect();
+        let need = state_bytes_at_context(&self.weights.shape, &kinds, pos)?;
+        if need > limit {
+            return Err(EngError::MemoryPlan(format!(
+                "flash-next mlx disk restore requires {need} B over prefix budget {limit}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, landing: Vec<u8>, positions: usize) -> Result<ResidentSnapshot, EngError> {
+        let shape = canonical_snapshot_shape(self.weights)?;
+        let snapshot = StateSnapshot::from_parts(shape, positions, landing)?;
+        ResidentSnapshot::from_canonical_snapshot(
+            &mut self.kernels.borrow_mut(),
+            self.weights,
+            self.budget,
+            &snapshot,
+        )
+    }
+}
+
+impl FlashExecutor {
+    /// Opens the opt-in canonical `step-state-v2` disk tier when `prefix_reuse` is on,
+    /// `FIFI_MLX_CANONICAL_SNAPSHOT` is not `0`, and `kv_cache` or `FIFI_KV_CACHE*` opts in.
+    pub(in super::super) fn enable_canonical_disk_tier(
+        &mut self,
+        artifact: &Path,
+        kv_cache: Option<&KvCacheSettings>,
+        prefix_reuse: bool,
+        text_identity: &TokenizerIdentity,
+    ) -> Result<(), EngError> {
+        if !prefix_reuse || !mlx_canonical_snapshot_flagged() {
+            return Ok(());
+        }
+        let shape = canonical_snapshot_shape(&self.decoder.weights)?;
+        let pos_enc = shape
+            .position_encoding
+            .as_ref()
+            .unwrap_or(&PositionEncoding::None);
+        let weights_hex = sha256_hex(&pack_digest(artifact, Hidden::Counted)?);
+        let limits = self.prefix.limits();
+        let slots = limits.roots + limits.entries;
+        let path = self.prefill_path();
+        self.disk = state_disk::open_host_store_disk(
+            TIER_LABEL,
+            "flash_next",
+            "flash_next.mlx",
+            "mlx.apple-silicon",
+            kv_cache,
+            prefix_reuse,
+            weights_hex,
+            text_identity,
+            &shape,
+            pos_enc,
+            format!("mlx {path:?}"),
+            slots,
+            false,
+        )?;
+        if let Some(disk) = self.disk.as_mut() {
+            crate::family::mlx_budget::init_single_session_disk_mode(disk);
+            crate::family::mlx_budget::log_snapshot_format(TIER_LABEL, None);
+            self.log_host_budget();
+        }
+        Ok(())
+    }
+}
+
+impl DiskOwner for FlashExecutor {
+    type Snapshot = ResidentSnapshot;
+    type Path = PrefillPath;
+    type Family<'a> = FlashDiskFamily<'a>;
+    type Restore = ();
+
+    fn disk_ref(&self) -> Option<&HostStoreDisk> {
+        self.disk.as_ref()
+    }
+
+    fn disk_mut(&mut self) -> Option<&mut HostStoreDisk> {
+        self.disk.as_mut()
+    }
+
+    fn disk_parts(&mut self, _restore: Option<()>) -> Option<DiskParts<'_, FlashDiskFamily<'_>>> {
+        let disk = self.disk.as_mut()?;
+        Some(DiskParts {
+            disk,
+            family: FlashDiskFamily {
+                kernels: RefCell::new(&mut self.decoder.kernels),
+                weights: &self.decoder.weights,
+                budget: &mut self.decoder.budget,
+                context_limit: self.context_limit,
+                prefix_budget: self.prefix_budget,
+                cap: self.tier_cap,
+            },
+            store: &mut self.prefix,
+        })
+    }
+
+    fn restore_path(&self) -> PrefillPath {
+        self.prefill_path()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::family::kv_disk::AsyncDiskOwner;
+    use crate::family::session::StoreLimits;
+
+    fn test_kv(dir: &Path) -> KvCacheSettings {
+        KvCacheSettings {
+            enabled: Some(true),
+            dir: Some(dir.to_path_buf()),
+            quota_bytes: Some(256 << 20),
+        }
+    }
+
+    fn test_identity() -> TokenizerIdentity {
+        TokenizerIdentity {
+            tokenizer_json: [1u8; 32],
+            tokenizer_config_json: [2u8; 32],
+            chat_template_jinja: [3u8; 32],
+            generation_config_json: [4u8; 32],
+        }
+    }
+
+    fn test_pack_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), b"{}").unwrap();
+        std::fs::write(dir.path().join("model.safetensors.index.json"), b"{}").unwrap();
+        dir
+    }
+
+    #[test]
+    fn flash_next_mlx_disk_tier_gates_roundtrips_and_enforces_budget() {
+        let _serial = crate::native_test_lock();
+        let pack = test_pack_dir();
+        let kv_root = tempfile::tempdir().unwrap();
+        let kv_dir = kv_root.path().join("kv");
+        let kv = test_kv(&kv_dir);
+        let id = test_identity();
+
+        use crate::family::executor::ExecutorOps;
+        let (mut exec, mut session) = super::super::executor::tests::build(
+            super::super::executor::tests::rules(vec![], super::super::executor::tests::VOCAB),
+        );
+
+        // Default-off with no config leaves disk unarmed.
+        exec.enable_canonical_disk_tier(pack.path(), None, true, &id)
+            .unwrap();
+        assert!(exec.disk_ref().is_none());
+
+        // Disabled prefix_reuse refuses to arm disk even with explicit kv_cache.
+        exec.enable_canonical_disk_tier(pack.path(), Some(&kv), false, &id)
+            .unwrap();
+        assert!(exec.disk_ref().is_none());
+
+        // Explicit kv_cache with prefix_reuse opens owner-only step-state-v2 HostStoreDisk.
+        exec.enable_canonical_disk_tier(pack.path(), Some(&kv), true, &id)
+            .unwrap();
+        assert!(exec.disk_ref().is_some());
+        assert_eq!(exec.prefix.limits(), StoreLimits::default());
+
+        // Canonical prepare_slot -> slab_layout -> finish round-trip and budget refusal.
+        exec.prefill(&mut session, &[1, 2, 3]).unwrap();
+        let saved = exec.decoder.snapshot(&session.state).unwrap();
+        let parts = exec.disk_parts(None).expect("disk armed");
+        let prepared = parts
+            .family
+            .prepare_slot(&saved)
+            .unwrap()
+            .expect("canonical bytes");
+        let layout = parts.family.slab_layout(3).unwrap();
+        let total = usize::try_from(layout.object_bytes().into_iter().sum::<u64>()).unwrap();
+        let mut raw = vec![0u8; total];
+        prepared.read(0, &mut raw).unwrap();
+        let first_bytes = raw.clone();
+        drop(parts);
+
+        let mut parts = exec.disk_parts(None).expect("disk armed");
+        let restored = parts.family.finish(raw, 3).unwrap();
+        assert_eq!(restored.pos(), 3);
+        let reexported = parts
+            .family
+            .prepare_slot(&restored)
+            .unwrap()
+            .expect("reexported bytes");
+        let mut second_bytes = vec![0u8; total];
+        reexported.read(0, &mut second_bytes).unwrap();
+        assert_eq!(second_bytes, first_bytes);
+        drop(parts);
+
+        // Tenant scope propagates to both store and disk tier.
+        exec.set_tenant_scope(Some("tenant-a"));
+        exec.set_tenant_scope(Some("tenant-b"));
+
+        // Over-budget restore fails closed.
+        exec.prefix_budget = Some(1);
+        let parts = exec.disk_parts(None).expect("disk armed");
+        assert!(parts.family.room_for(3).is_err());
+        drop(parts);
+
+        // Explicit cancel handles empty async promote queue cleanly.
+        exec.cancel_async_disk_promote_owner(None);
+    }
+}
