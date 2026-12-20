@@ -1827,7 +1827,7 @@ mod tests {
         oracle_exec
             .prefill_for_decode(&mut oracle_st, &prompt)
             .unwrap();
-        let mut oracle_job = generation().with_max_tokens(3);
+        let mut oracle_job = generation().with_min_tokens(3).with_max_tokens(3);
         let o1 = oracle_exec.decode(&mut oracle_st, &mut oracle_job).unwrap();
         let o2 = oracle_exec.decode(&mut oracle_st, &mut oracle_job).unwrap();
         let oracle_logits = oracle_st.stack.logits().unwrap().to_vec();
@@ -1848,7 +1848,7 @@ mod tests {
         exec2
             .prefill_for_decode(&mut s2, &prompt[covered..])
             .unwrap();
-        let mut job2 = generation().with_max_tokens(3);
+        let mut job2 = generation().with_min_tokens(3).with_max_tokens(3);
         let b1 = exec2.decode(&mut s2, &mut job2).unwrap();
         let b2 = exec2.decode(&mut s2, &mut job2).unwrap();
         assert_eq!(b1, o1);
@@ -1865,7 +1865,7 @@ mod tests {
         solo_b_exec
             .prefill_for_decode(&mut solo_b, &other_prompt)
             .unwrap();
-        let mut solo_b_job = generation().with_max_tokens(3);
+        let mut solo_b_job = generation().with_min_tokens(3).with_max_tokens(3);
         let ob1 = solo_b_exec.decode(&mut solo_b, &mut solo_b_job).unwrap();
         let ob2 = solo_b_exec.decode(&mut solo_b, &mut solo_b_job).unwrap();
 
@@ -1881,8 +1881,8 @@ mod tests {
         exec2
             .prefill_for_decode(&mut s2_other, &other_prompt)
             .unwrap();
-        let mut j_a = generation().with_max_tokens(3);
-        let mut j_b = generation().with_max_tokens(3);
+        let mut j_a = generation().with_min_tokens(3).with_max_tokens(3);
+        let mut j_b = generation().with_min_tokens(3).with_max_tokens(3);
         let step1 = exec2
             .decode_window(&mut [&mut s2, &mut s2_other], &mut [&mut j_a, &mut j_b])
             .unwrap();
