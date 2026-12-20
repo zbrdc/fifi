@@ -427,10 +427,7 @@ pub(crate) struct Raon1Device {
     /// True when hardware and actual post-weight VRAM admission qualify Raon-1 for scoped
     /// automatic `Pooled + Auto + R5` defaults without reducing the single-session ceiling.
     auto_park_qualified: bool,
-    #[allow(
-        dead_code,
-        reason = "startup StepKvTierPlan receipt retained for inspection pending multi-tier Raon-1 KV reporting"
-    )]
+    #[allow(dead_code, reason = "pending multi-tier Raon-1 KV reporting")]
     planned_tier_plan: Option<crate::family::step::dormant_exec::StepKvTierPlan>,
 }
 
