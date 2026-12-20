@@ -5828,6 +5828,14 @@ fn compute_block_chunks(
 }
 
 #[cfg(feature = "native-cuda")]
+pub(crate) struct ContiguousD2hSpan<'a> {
+    pub(crate) buf: &'a DeviceBuffer,
+    pub(crate) start_offset: usize,
+    pub(crate) block_bytes: usize,
+    pub(crate) slice_off: usize,
+}
+
+#[cfg(feature = "native-cuda")]
 pub(crate) struct PingPongStaging {
     slots: [PinnedBuf; 2],
     events: [DeviceEvent; 2],
@@ -6189,6 +6197,219 @@ impl PingPongStaging {
             }
         }
         drop(vmm_lease);
+        Ok(true)
+    }
+
+    /// Reads multiple contiguous multi-block device spans into
+    /// `blocks[b][span.slice_off..span.slice_off + span.block_bytes]` using one continuous
+    /// ping-pong DMA pipeline across all spans with sub-slot packing and no per-slice drains.
+    ///
+    /// Spans whose `block_bytes > slot_bytes` fall back cleanly to [`Self::read_into_chunked`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_contiguous_spans_pipelined(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        spans: &[ContiguousD2hSpan<'_>],
+        block_count: usize,
+        blocks: &mut [Vec<u8>],
+        cancel: &AtomicBool,
+    ) -> Result<bool, EngError> {
+        if block_count == 0 || spans.is_empty() {
+            return Ok(true);
+        }
+        if blocks.len() != block_count {
+            return Err(bad_request("pipelined contiguous D2H block count mismatch"));
+        }
+        let mut max_slice_end = 0usize;
+        for span in spans {
+            if span.block_bytes == 0 {
+                continue;
+            }
+            let span_bytes = block_count.checked_mul(span.block_bytes).ok_or_else(|| {
+                bad_request("pipelined contiguous D2H span byte length overflows usize")
+            })?;
+            span.start_offset.checked_add(span_bytes).ok_or_else(|| {
+                bad_request("pipelined contiguous D2H span offset + length overflows usize")
+            })?;
+            let slice_end = span
+                .slice_off
+                .checked_add(span.block_bytes)
+                .ok_or_else(|| {
+                    bad_request("pipelined contiguous D2H destination slice overflows usize")
+                })?;
+            max_slice_end = max_slice_end.max(slice_end);
+        }
+        if max_slice_end > 0 && blocks.iter().any(|blk| blk.len() < max_slice_end) {
+            return Err(bad_request(
+                "pipelined contiguous D2H destination block too short",
+            ));
+        }
+
+        // (slice_off, block_bytes, start_blk, count, pin_off)
+        type PendingSpanChunk = (usize, usize, usize, usize, usize);
+        type PendingSpanSlot = (
+            Vec<PendingSpanChunk>,
+            Vec<crate::kernels::vmm_core::VmmBackingLease>,
+        );
+        let mut pending: [Option<PendingSpanSlot>; 2] = [None, None];
+        let drain_slot = |staging: &mut Self,
+                          slot_idx: usize,
+                          blocks: &mut [Vec<u8>],
+                          pending: &mut [Option<PendingSpanSlot>; 2]|
+         -> Result<(), EngError> {
+            if let Some((entries, leases)) = pending[slot_idx].take() {
+                if let Err(e) = staging.slots[slot_idx].wait(&staging.events[slot_idx]) {
+                    let _ = staging.drain_all(stream);
+                    drop(leases);
+                    return Err(e);
+                }
+                for (slice_off, block_bytes, start_blk, count, pin_off) in entries {
+                    for i in 0..count {
+                        let dst = &mut blocks[start_blk + i][slice_off..slice_off + block_bytes];
+                        if let Err(e) = staging.slots[slot_idx].read(pin_off + i * block_bytes, dst)
+                        {
+                            let _ = staging.drain_all(stream);
+                            drop(leases);
+                            return Err(e);
+                        }
+                    }
+                }
+                drop(leases);
+            }
+            Ok(())
+        };
+
+        let mut span_idx = 0usize;
+        let mut blk_idx = 0usize;
+        while span_idx < spans.len() {
+            if spans[span_idx].block_bytes == 0 {
+                span_idx += 1;
+                blk_idx = 0;
+                continue;
+            }
+            if cancel.load(Ordering::SeqCst) {
+                let _ = self.drain_all(stream);
+                drop(pending);
+                return Ok(false);
+            }
+            if spans[span_idx].block_bytes > self.slot_bytes {
+                drain_slot(self, self.next, blocks, &mut pending)?;
+                drain_slot(self, 1 - self.next, blocks, &mut pending)?;
+                let span = &spans[span_idx];
+                for (i, blk) in blocks
+                    .iter_mut()
+                    .enumerate()
+                    .take(block_count)
+                    .skip(blk_idx)
+                {
+                    let dst = &mut blk[span.slice_off..span.slice_off + span.block_bytes];
+                    if !self.read_into_chunked(
+                        ctx,
+                        stream,
+                        span.buf,
+                        span.start_offset + i * span.block_bytes,
+                        dst,
+                        cancel,
+                    )? {
+                        return Ok(false);
+                    }
+                }
+                span_idx += 1;
+                blk_idx = 0;
+                continue;
+            }
+
+            let slot_idx = self.next;
+            self.next = 1 - self.next;
+            drain_slot(self, slot_idx, blocks, &mut pending)?;
+            if cancel.load(Ordering::SeqCst) {
+                let _ = self.drain_all(stream);
+                drop(pending);
+                return Ok(false);
+            }
+
+            let mut pin_off = 0usize;
+            let mut entries = Vec::new();
+            let mut leases = Vec::new();
+            let mut slot_err: Option<EngError> = None;
+            while span_idx < spans.len() {
+                let span = &spans[span_idx];
+                if span.block_bytes == 0 {
+                    span_idx += 1;
+                    blk_idx = 0;
+                    continue;
+                }
+                if span.block_bytes > self.slot_bytes {
+                    break;
+                }
+                let max_fit = (self.slot_bytes - pin_off) / span.block_bytes;
+                if max_fit == 0 {
+                    break;
+                }
+                let batch_count = max_fit.min(block_count - blk_idx);
+                let byte_len = batch_count * span.block_bytes;
+                let dev_off = span.start_offset + blk_idx * span.block_bytes;
+                let lease = if let Some(vmm) = span.buf.vmm() {
+                    match vmm.acquire_lease(dev_off..dev_off + byte_len, vmm.backing_generation()) {
+                        Ok(l) => Some(l),
+                        Err(e) => {
+                            slot_err = Some(e);
+                            break;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let range = match span.buf.range_or_leased(lease.as_ref(), dev_off, byte_len) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        drop(lease);
+                        slot_err = Some(e);
+                        break;
+                    }
+                };
+                if let Err(e) =
+                    ctx.copy_to_pinned(stream, range, &mut self.slots[slot_idx], pin_off)
+                {
+                    drop(lease);
+                    slot_err = Some(e);
+                    break;
+                }
+                if let Some(l) = lease {
+                    leases.push(l);
+                }
+                entries.push((
+                    span.slice_off,
+                    span.block_bytes,
+                    blk_idx,
+                    batch_count,
+                    pin_off,
+                ));
+                pin_off += byte_len;
+                blk_idx += batch_count;
+                if blk_idx == block_count {
+                    span_idx += 1;
+                    blk_idx = 0;
+                }
+            }
+            if slot_err.is_none() && !entries.is_empty() {
+                if let Err(e) = stream.record(&self.events[slot_idx]) {
+                    slot_err = Some(e);
+                } else {
+                    pending[slot_idx] = Some((entries, leases));
+                    continue;
+                }
+            }
+            if let Some(e) = slot_err {
+                let _ = self.drain_all(stream);
+                drop(leases);
+                drop(pending);
+                return Err(e);
+            }
+        }
+        drain_slot(self, self.next, blocks, &mut pending)?;
+        drain_slot(self, 1 - self.next, blocks, &mut pending)?;
         Ok(true)
     }
 
@@ -8429,26 +8650,35 @@ fn read_q8_cow_block_run_coalesced(
         let sub_len = run_end - run_pos;
         if sub_len >= 2 && (0..first_slices.len()).all(|si| head_major_contiguous(si, p0)) {
             let mut slice_off = 0usize;
+            let mut spans = Vec::with_capacity(first_slices.len());
             for slice in &first_slices {
                 let buf = planes[slice.plane_idx];
                 let is_scale = slice.plane_idx == 1 || slice.plane_idx == 3;
                 let base_off = shape.plane_block_byte_offset(is_scale, slice.head_idx, p0);
-                let mut dsts: Vec<&mut [u8]> = out_blocks[run_pos..run_end]
-                    .iter_mut()
-                    .map(|b| &mut b[slice_off..slice_off + slice.byte_len])
-                    .collect();
-                if !staging.read_contiguous_blocks(
-                    ctx,
-                    stream,
+                spans.push(ContiguousD2hSpan {
                     buf,
-                    base_off,
-                    slice.byte_len,
-                    &mut dsts,
-                    cancel,
-                )? {
-                    return Ok(None);
-                }
-                slice_off += slice.byte_len;
+                    start_offset: base_off,
+                    block_bytes: slice.byte_len,
+                    slice_off,
+                });
+                slice_off = slice_off
+                    .checked_add(slice.byte_len)
+                    .ok_or_else(|| bad_request("q8 cow coalesced D2H slice offset overflows"))?;
+            }
+            if slice_off != total {
+                return Err(bad_request(format!(
+                    "q8 cow coalesced D2H slice span {slice_off} != block payload {total}"
+                )));
+            }
+            if !staging.read_contiguous_spans_pipelined(
+                ctx,
+                stream,
+                &spans,
+                sub_len,
+                &mut out_blocks[run_pos..run_end],
+                cancel,
+            )? {
+                return Ok(None);
             }
             run_pos = run_end;
         } else {
@@ -8554,6 +8784,40 @@ fn read_q8_block_run_coalesced(
     block_tokens: usize,
     cancel: &AtomicBool,
 ) -> Result<Option<Vec<Vec<u8>>>, EngError> {
+    read_q8_block_run_coalesced_into(
+        ctx,
+        stream,
+        staging,
+        layout,
+        planes,
+        start_block,
+        run_len,
+        block_tokens,
+        cancel,
+        None,
+    )
+}
+
+/// Reads a contiguous Q8 block run, optionally reusing single-tenant pre-faulted buffers from
+/// `recycle`.
+///
+/// The pool owner must scope `recycle` to one tenant (or zeroize buffers before cross-tenant
+/// reuse) because spare capacity past `total` and buffers dropped on cancel/error are not
+/// zeroized here.
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn read_q8_block_run_coalesced_into(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    staging: &mut PingPongStaging,
+    layout: &BlockPlaneLayout,
+    planes: &[(&DeviceBuffer, usize)],
+    start_block: usize,
+    run_len: usize,
+    block_tokens: usize,
+    cancel: &AtomicBool,
+    recycle: Option<&mut Vec<Vec<u8>>>,
+) -> Result<Option<Vec<Vec<u8>>>, EngError> {
     if run_len == 0 {
         return Ok(Some(Vec::new()));
     }
@@ -8603,31 +8867,64 @@ fn read_q8_block_run_coalesced(
         return Ok(Some(out));
     }
     let total = layout.block_payload_bytes(block_tokens)?;
-    let mut out_blocks = Vec::with_capacity(run_len);
-    for _ in 0..run_len {
-        out_blocks.push(host_zeroed(total)?);
-    }
     let mut slice_off = 0usize;
+    let mut spans = Vec::with_capacity(s0.len());
     for slice in &s0 {
         let (buf, base) = planes[slice.plane_idx];
-        let mut dsts: Vec<&mut [u8]> = out_blocks
-            .iter_mut()
-            .map(|blk| &mut blk[slice_off..slice_off + slice.byte_len])
-            .collect();
-        if !staging.read_contiguous_blocks(
-            ctx,
-            stream,
+        let start_offset = base
+            .checked_add(slice.byte_offset)
+            .ok_or_else(|| bad_request("q8 coalesced D2H plane offset overflows"))?;
+        spans.push(ContiguousD2hSpan {
             buf,
-            base + slice.byte_offset,
-            slice.byte_len,
-            &mut dsts,
-            cancel,
-        )? {
-            return Ok(None);
-        }
-        slice_off += slice.byte_len;
+            start_offset,
+            block_bytes: slice.byte_len,
+            slice_off,
+        });
+        slice_off = slice_off
+            .checked_add(slice.byte_len)
+            .ok_or_else(|| bad_request("q8 coalesced D2H slice offset overflows"))?;
+    }
+    if slice_off != total {
+        return Err(bad_request(format!(
+            "q8 coalesced D2H slice span {slice_off} != block payload {total}"
+        )));
+    }
+    let mut out_blocks = take_or_alloc_block_bufs(run_len, total, recycle)?;
+    if !staging.read_contiguous_spans_pipelined(
+        ctx,
+        stream,
+        &spans,
+        run_len,
+        &mut out_blocks,
+        cancel,
+    )? {
+        return Ok(None);
     }
     Ok(Some(out_blocks))
+}
+
+#[cfg(feature = "native-cuda")]
+fn take_or_alloc_block_bufs(
+    run_len: usize,
+    total: usize,
+    recycle: Option<&mut Vec<Vec<u8>>>,
+) -> Result<Vec<Vec<u8>>, EngError> {
+    let mut out = Vec::with_capacity(run_len);
+    if let Some(pool) = recycle {
+        while out.len() < run_len {
+            let Some(mut buf) = pool.pop() else { break };
+            if buf.capacity() >= total {
+                if buf.len() != total {
+                    buf.resize(total, 0);
+                }
+                out.push(buf);
+            }
+        }
+    }
+    while out.len() < run_len {
+        out.push(host_zeroed(total)?);
+    }
+    Ok(out)
 }
 
 #[cfg(feature = "native-cuda")]
@@ -8794,41 +9091,50 @@ fn read_f16_block_run_coalesced(
     if run_len == 0 {
         return Ok(Some(Vec::new()));
     }
-    let plane_len = block_tokens * row_bytes;
+    let plane_len = block_tokens
+        .checked_mul(row_bytes)
+        .ok_or_else(|| bad_request("f16 coalesced D2H plane length overflows"))?;
+    let block_bytes = plane_len
+        .checked_mul(2)
+        .ok_or_else(|| bad_request("f16 coalesced D2H block payload overflows"))?;
     let mut out_blocks = Vec::with_capacity(run_len);
     for _ in 0..run_len {
-        out_blocks.push(host_zeroed(plane_len * 2)?);
+        out_blocks.push(host_zeroed(block_bytes)?);
     }
-    let off = start_block * plane_len;
-    {
-        let mut k_dsts: Vec<&mut [u8]> =
-            out_blocks.iter_mut().map(|b| &mut b[..plane_len]).collect();
-        if !staging.read_contiguous_blocks(
-            ctx,
-            stream,
-            k_buf.0,
-            k_buf.1 + off,
-            plane_len,
-            &mut k_dsts,
-            cancel,
-        )? {
-            return Ok(None);
-        }
-    }
-    {
-        let mut v_dsts: Vec<&mut [u8]> =
-            out_blocks.iter_mut().map(|b| &mut b[plane_len..]).collect();
-        if !staging.read_contiguous_blocks(
-            ctx,
-            stream,
-            v_buf.0,
-            v_buf.1 + off,
-            plane_len,
-            &mut v_dsts,
-            cancel,
-        )? {
-            return Ok(None);
-        }
+    let off = start_block
+        .checked_mul(plane_len)
+        .ok_or_else(|| bad_request("f16 coalesced D2H block offset overflows"))?;
+    let k_off = k_buf
+        .1
+        .checked_add(off)
+        .ok_or_else(|| bad_request("f16 coalesced D2H K offset overflows"))?;
+    let v_off = v_buf
+        .1
+        .checked_add(off)
+        .ok_or_else(|| bad_request("f16 coalesced D2H V offset overflows"))?;
+    let spans = [
+        ContiguousD2hSpan {
+            buf: k_buf.0,
+            start_offset: k_off,
+            block_bytes: plane_len,
+            slice_off: 0,
+        },
+        ContiguousD2hSpan {
+            buf: v_buf.0,
+            start_offset: v_off,
+            block_bytes: plane_len,
+            slice_off: plane_len,
+        },
+    ];
+    if !staging.read_contiguous_spans_pipelined(
+        ctx,
+        stream,
+        &spans,
+        run_len,
+        &mut out_blocks,
+        cancel,
+    )? {
+        return Ok(None);
     }
     Ok(Some(out_blocks))
 }
@@ -21170,6 +21476,34 @@ mod tests {
         }
         let coal_d2h_ms = t_coal_d2h.elapsed().as_secs_f64() * 1e3;
 
+        // Warm pre-faulted poison-filled recycle pool (isolates host_zeroed mmap/fault cost from
+        // DMA and strictly proves full 0..total overwrite rather than matching periodic fill bytes).
+        let block_bytes = q8_dual.block_payload_bytes(block_tokens).unwrap();
+        let mut warm_pool: Vec<Vec<u8>> = (0..bench_blocks)
+            .map(|_| vec![0xA5u8; block_bytes])
+            .collect();
+        let t_warm_d2h = Instant::now();
+        let mut warm_all = Vec::with_capacity(bench_blocks);
+        for w in (0..bench_blocks).step_by(32) {
+            let v = read_q8_block_run_coalesced_into(
+                &ctx,
+                &stream,
+                &mut staging,
+                &q8_dual,
+                &planes_dual,
+                w,
+                32,
+                block_tokens,
+                &cancel,
+                Some(&mut warm_pool),
+            )
+            .unwrap()
+            .unwrap();
+            warm_all.extend(v);
+        }
+        let warm_d2h_ms = t_warm_d2h.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(warm_all, coal_all, "warm recycled D2H mismatch");
+
         let t_base_h2d = Instant::now();
         for (b, blk) in coal_all.iter().enumerate() {
             write_q8_slices_chunked_async(
@@ -21211,13 +21545,123 @@ mod tests {
         println!(
             "COALESCED_DMA_BENCH q8_dual blocks={bench_blocks} mib={mib:.2} \
              d2h_base_ms={base_d2h_ms:.2} d2h_coal_ms={coal_d2h_ms:.2} d2h_speedup={:.2}x \
-             d2h_coal_gbps={:.2} h2d_base_ms={base_h2d_ms:.2} h2d_coal_ms={coal_h2d_ms:.2} \
+             d2h_coal_gbps={:.2} d2h_warm_ms={warm_d2h_ms:.2} d2h_warm_gbps={:.2} \
+             h2d_base_ms={base_h2d_ms:.2} h2d_coal_ms={coal_h2d_ms:.2} \
              h2d_speedup={:.2}x h2d_coal_gbps={:.2}",
             base_d2h_ms / coal_d2h_ms.max(1e-6),
             (total_bytes as f64 / 1e9) / (coal_d2h_ms / 1e3).max(1e-9),
+            (total_bytes as f64 / 1e9) / (warm_d2h_ms / 1e3).max(1e-9),
             base_h2d_ms / coal_h2d_ms.max(1e-6),
             (total_bytes as f64 / 1e9) / (coal_h2d_ms / 1e3).max(1e-9),
         );
+
+        // 6) Edge cases: take_or_alloc_block_bufs, zero-byte spans, >slot_bytes fallback, and
+        // read_f16_block_run_coalesced parity.
+        let mut edge_pool = vec![
+            vec![0x11u8; 4],  // capacity < total (dropped)
+            vec![0x22u8; 10], // len > total (resized down)
+            Vec::with_capacity(32),
+        ];
+        edge_pool[2].extend_from_slice(&[0x33u8; 3]); // len < total, cap >= total
+        let edge_bufs = take_or_alloc_block_bufs(3, 8, Some(&mut edge_pool)).unwrap();
+        assert_eq!(edge_bufs.len(), 3);
+        assert!(edge_bufs.iter().all(|b| b.len() == 8));
+        assert_eq!(&edge_bufs[0][..3], &[0x33u8; 3]);
+        assert_eq!(&edge_bufs[0][3..], &[0u8; 5]);
+        assert_eq!(edge_bufs[1], vec![0x22u8; 8]);
+        assert_eq!(edge_bufs[2], vec![0u8; 8]);
+
+        // Zero-byte solo span.
+        let mut z_out = vec![vec![0x99u8; 16]; 2];
+        assert!(
+            staging
+                .read_contiguous_spans_pipelined(
+                    &ctx,
+                    &stream,
+                    &[ContiguousD2hSpan {
+                        buf: &d_k,
+                        start_offset: 0,
+                        block_bytes: 0,
+                        slice_off: 0,
+                    }],
+                    2,
+                    &mut z_out,
+                    &cancel,
+                )
+                .unwrap()
+        );
+        // Mixed zero-byte + >slot_bytes fallback (64 KiB slot vs 80 KiB huge span).
+        let mut tiny_stg = PingPongStaging::new(&ctx, 64 << 10).expect("staging 64KiB x2");
+        let small_len = 4096usize;
+        let huge_len = 80 << 10;
+        let mut fb_out = vec![vec![0xAAu8; small_len * 2 + huge_len]; 3];
+        let fb_spans = [
+            ContiguousD2hSpan {
+                buf: &d_k,
+                start_offset: 0,
+                block_bytes: small_len,
+                slice_off: 0,
+            },
+            ContiguousD2hSpan {
+                buf: &d_k,
+                start_offset: 0,
+                block_bytes: 0,
+                slice_off: small_len,
+            },
+            ContiguousD2hSpan {
+                buf: &d_v,
+                start_offset: 16 << 10,
+                block_bytes: huge_len,
+                slice_off: small_len,
+            },
+            ContiguousD2hSpan {
+                buf: &d_k,
+                start_offset: 128 << 10,
+                block_bytes: small_len,
+                slice_off: small_len + huge_len,
+            },
+        ];
+        assert!(
+            tiny_stg
+                .read_contiguous_spans_pipelined(&ctx, &stream, &fb_spans, 3, &mut fb_out, &cancel)
+                .unwrap()
+        );
+        for (i, blk) in fb_out.iter().enumerate() {
+            assert_eq!(
+                &blk[..small_len],
+                &host_k[i * small_len..(i + 1) * small_len]
+            );
+            assert_eq!(
+                &blk[small_len..small_len + huge_len],
+                &host_v[(16 << 10) + i * huge_len..(16 << 10) + (i + 1) * huge_len]
+            );
+            assert_eq!(
+                &blk[small_len + huge_len..],
+                &host_k[(128 << 10) + i * small_len..(128 << 10) + (i + 1) * small_len]
+            );
+        }
+        // read_f16_block_run_coalesced parity (two planes packed continuously).
+        let f16_row_bytes = 512usize;
+        let f16_plane = block_tokens * f16_row_bytes;
+        let f16_got = read_f16_block_run_coalesced(
+            &ctx,
+            &stream,
+            &mut staging,
+            (&d_k, 0),
+            (&d_v, 0),
+            2,
+            4,
+            block_tokens,
+            f16_row_bytes,
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        for (i, blk) in f16_got.iter().enumerate() {
+            let off = (2 + i) * f16_plane;
+            assert_eq!(&blk[..f16_plane], &host_k[off..off + f16_plane]);
+            assert_eq!(&blk[f16_plane..], &host_v[off..off + f16_plane]);
+        }
     }
 
     #[test]
