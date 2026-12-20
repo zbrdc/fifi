@@ -26,8 +26,10 @@ fn read_u16s(
 ) -> Vec<u16> {
     let mut raw = vec![0u8; n * 2];
     buf.read_at(stream, 0, &mut raw).expect("read u16s");
-    raw.chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+    raw.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .collect()
 }
 
@@ -38,8 +40,10 @@ fn read_f32s(
 ) -> Vec<f32> {
     let mut raw = vec![0u8; n * 4];
     buf.read_at(stream, 0, &mut raw).expect("read f32s");
-    raw.chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+    raw.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect()
 }
 
