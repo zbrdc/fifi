@@ -644,7 +644,7 @@ impl<S: WeightSource> NemotronStack<S> {
     }
 
     fn with_lm_head<R>(
-        &self,
+        &mut self,
         f: impl FnOnce(&mut StackProjector, &Tensor, u32, u32) -> Result<R, EngError>,
     ) -> Result<R, EngError> {
         let g = self.spec.geometry;
@@ -1446,12 +1446,9 @@ impl<S: WeightSource> NemotronStack<S> {
         head_mode: HeadMode,
     ) -> Result<Option<u32>, EngError> {
         let g = self.spec.geometry;
-        let mut best = None;
-        let mut logits = None;
-        let mut compact = None;
-        let mut head_hidden = None;
+        let (mut best, mut logits, mut head_hidden) = (None, None, None);
         self.compact_row = None;
-        if !matches!(head_mode, HeadMode::Skip) {
+        let compact = if !matches!(head_mode, HeadMode::Skip) {
             let final_norm =
                 self.dense_weight(&format!("{ROOT}norm_f.weight"), &[g.hidden_size])?;
             let hidden =
@@ -1471,6 +1468,7 @@ impl<S: WeightSource> NemotronStack<S> {
                         head_hidden = Some(hidden_row);
                     }
                     logits = row;
+                    None
                 }
                 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
                 HeadMode::Compact {
@@ -1484,11 +1482,13 @@ impl<S: WeightSource> NemotronStack<S> {
                         StackProjector::Host(_) => unreachable!("checked before HeadMode::Compact"),
                     })?;
                     best = Some(score.argmax);
-                    compact = Some(crate::family::step::stepper::compact_row_from_score(score));
                     head_hidden = Some(hidden_row);
+                    Some(crate::family::step::stepper::compact_row_from_score(score))
                 }
             }
-        }
+        } else {
+            None
+        };
         next_state.position = next_state
             .position
             .checked_add(consumed)
