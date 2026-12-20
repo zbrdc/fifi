@@ -7,7 +7,9 @@ use super::{DerivedK2v1Data, DerivedK2v1Shape};
 use crate::family::mem::quota::Quota;
 use crate::family::step::derived_attention::Bias;
 use crate::family::step::derived_attention::Query;
-use crate::family::step::derived_attention::fast_linear::linear_page_partial;
+use crate::family::step::derived_attention::fast_linear::{
+    linear_page_partial, linear_page_partial_raw,
+};
 use crate::family::step::derived_state::{CodecConfig, DerivedStore, PageKey, Plane, PlaneView};
 use crate::kernels::cuda::testkit;
 use crate::kernels::cuda::{CudaContext, DeviceBuffer};
@@ -287,6 +289,178 @@ fn derived_k2v1_attn_matches_fast_linear_oracle_and_refuses_bad_shapes() {
         .expect("nan launch");
         assert_eq!(read_u32(&st_dev, &stream), 4);
     }
+}
+
+#[test]
+fn derived_k2v1_attn_handles_empty_splits_word_crossings_and_bad_aux() {
+    if !testkit::device_present("derived_k2v1_attn edge cases") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("cuda ctx");
+    let stream = ctx.stream().expect("stream");
+    // hd=32, rows=5, n_splits=4 -> rows_per_split=2 -> split 3 is empty [5,5).
+    // Mixed non-uniform bit widths force both read_code word crossings (s + bits > 32)
+    // and trailing zero-bit components.
+    let (hd, rows, splits) = (32usize, 5usize, 4usize);
+    let mut k_bits = [0u8; 32];
+    let mut v_bits = [0u8; 32];
+    let k_active = [6u8, 5, 6, 5, 6, 5, 6, 5, 3, 2]; // sum=49 -> 2 words; c=5 crosses bit 32
+    let v_active = [5u8, 6, 5, 6, 5, 6, 3]; // sum=36 -> 2 words + 1 gain word; c=5 crosses bit 32
+    k_bits[..k_active.len()].copy_from_slice(&k_active);
+    v_bits[..v_active.len()].copy_from_slice(&v_active);
+    let k_row_words = 2usize;
+    let v_row_words = 3usize;
+    let mut k_packed = vec![0u32; rows * k_row_words];
+    let mut v_packed = vec![0u32; rows * v_row_words];
+    let gains = [0.5f32, 1.0, 1.5, 0.75, 1.25];
+    let pack = |dst: &mut [u32], bits: &[u8], seed: u32| {
+        let mut s = seed | 1;
+        let mut off = 0usize;
+        for &b in bits {
+            if b == 0 {
+                continue;
+            }
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let u = (s >> 16) & ((1u32 << b) - 1);
+            let w = off >> 5;
+            let sh = off & 31;
+            dst[w] |= u << sh;
+            if sh + usize::from(b) > 32 {
+                dst[w + 1] |= u >> (32 - sh);
+            }
+            off += usize::from(b);
+        }
+    };
+    for r in 0..rows {
+        pack(
+            &mut k_packed[r * k_row_words..(r + 1) * k_row_words],
+            &k_bits,
+            0x100 + r as u32,
+        );
+        let vr = &mut v_packed[r * v_row_words..(r + 1) * v_row_words];
+        pack(&mut vr[..v_row_words - 1], &v_bits, 0x200 + r as u32);
+        vr[v_row_words - 1] = u32::from(half::f16::from_f32(gains[r]).to_bits());
+    }
+    let k_inv8: Vec<i8> = (0..hd * hd).map(|i| ((i * 7 + 3) % 19) as i8 - 9).collect();
+    let v_inv8: Vec<i8> = (0..hd * hd).map(|i| ((i * 5 + 1) % 17) as i8 - 8).collect();
+    let mut k_aux = vec![0.0f32; 3 * hd];
+    let mut v_aux = vec![0.0f32; 3 * hd];
+    for c in 0..hd {
+        k_aux[c] = 0.015;
+        k_aux[hd + c] = (c as f32 - 16.0) * 0.01;
+        k_aux[2 * hd + c] = f32::from(k_bits[c]);
+        v_aux[c] = 0.02;
+        v_aux[hd + c] = (c as f32 - 12.0) * 0.01;
+        v_aux[2 * hd + c] = f32::from(v_bits[c]);
+    }
+    let q_vec = synth(hd, 0x99);
+    let scale = 1.0 / (hd as f32).sqrt();
+
+    let q_dev = ctx.upload(&f32s(&q_vec)).expect("q");
+    let kp_dev = ctx.upload(&u32s(&k_packed)).expect("kp");
+    let ki_dev = ctx.upload(&i8s(&k_inv8)).expect("ki");
+    let ka_dev = ctx.upload(&f32s(&k_aux)).expect("ka");
+    let vp_dev = ctx.upload(&u32s(&v_packed)).expect("vp");
+    let vi_dev = ctx.upload(&i8s(&v_inv8)).expect("vi");
+    let va_dev = ctx.upload(&f32s(&v_aux)).expect("va");
+    let om_dev = ctx.allocate(splits * 4).expect("om");
+    let ol_dev = ctx.allocate(splits * 4).expect("ol");
+    let ov_dev = ctx.allocate(splits * hd * 4).expect("ov");
+    let st_dev = ctx.upload(&0u32.to_le_bytes()).expect("st");
+    let shape = DerivedK2v1Shape {
+        head_dim: hd,
+        rows,
+        k_row_words,
+        v_row_words,
+        n_splits: splits,
+        scale,
+    };
+    ctx.derived_k2v1_attn(
+        &stream,
+        shape,
+        DerivedK2v1Data {
+            q: q_dev.range(0, q_dev.bytes()).expect("qr"),
+            k_packed: kp_dev.range(0, kp_dev.bytes()).expect("kpr"),
+            k_inv8: ki_dev.range(0, ki_dev.bytes()).expect("kir"),
+            k_aux: ka_dev.range(0, ka_dev.bytes()).expect("kar"),
+            v_packed: vp_dev.range(0, vp_dev.bytes()).expect("vpr"),
+            v_inv8: vi_dev.range(0, vi_dev.bytes()).expect("vir"),
+            v_aux: va_dev.range(0, va_dev.bytes()).expect("var"),
+            out_m: om_dev.range(0, om_dev.bytes()).expect("omr"),
+            out_l: ol_dev.range(0, ol_dev.bytes()).expect("olr"),
+            out_v: ov_dev.range(0, ov_dev.bytes()).expect("ovr"),
+            status: st_dev.range(0, 4).expect("str"),
+        },
+    )
+    .expect("edge launch");
+    assert_eq!(read_u32(&st_dev, &stream), 0);
+    let ms = read_f32s(&om_dev, &stream, splits);
+    let ls = read_f32s(&ol_dev, &stream, splits);
+    let vs = read_f32s(&ov_dev, &stream, splits * hd);
+    assert_eq!(ms[3], f32::NEG_INFINITY, "split 3 must be empty");
+    assert_eq!(ls[3], 0.0, "empty split 3 must have zero weight");
+    let got = merge_splits(&ms, &ls, &vs, hd);
+    let want = linear_page_partial_raw(
+        &k_packed,
+        k_row_words,
+        &k_inv8,
+        &k_aux,
+        &v_packed,
+        v_row_words,
+        &v_inv8,
+        &v_aux,
+        rows,
+        0,
+        &Query {
+            vector: &q_vec,
+            scale: f64::from(scale),
+            bias: Bias {
+                table: &[],
+                extent: 0,
+                relative: &[],
+            },
+            position: rows as u64,
+        },
+        &[],
+    )
+    .expect("raw oracle")
+    .finish(f64::NEG_INFINITY)
+    .expect("finish");
+    let max_diff = got
+        .iter()
+        .zip(&want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f64, f64::max);
+    assert!(
+        max_diff < 1e-4,
+        "mixed-bit empty-split parity drift: max_diff={max_diff}"
+    );
+
+    // Non-increasing bit-width violation in k_aux must OR mask 4 into status.
+    let mut bad_aux = k_aux.clone();
+    bad_aux[2 * hd] = 2.0;
+    bad_aux[2 * hd + 1] = 0.0;
+    bad_aux[2 * hd + 2] = 1.0;
+    let ka_bad = ctx.upload(&f32s(&bad_aux)).expect("ka_bad");
+    ctx.derived_k2v1_attn(
+        &stream,
+        shape,
+        DerivedK2v1Data {
+            q: q_dev.range(0, q_dev.bytes()).expect("qr"),
+            k_packed: kp_dev.range(0, kp_dev.bytes()).expect("kpr"),
+            k_inv8: ki_dev.range(0, ki_dev.bytes()).expect("kir"),
+            k_aux: ka_bad.range(0, ka_bad.bytes()).expect("kar"),
+            v_packed: vp_dev.range(0, vp_dev.bytes()).expect("vpr"),
+            v_inv8: vi_dev.range(0, vi_dev.bytes()).expect("vir"),
+            v_aux: va_dev.range(0, va_dev.bytes()).expect("var"),
+            out_m: om_dev.range(0, om_dev.bytes()).expect("omr"),
+            out_l: ol_dev.range(0, ol_dev.bytes()).expect("olr"),
+            out_v: ov_dev.range(0, ov_dev.bytes()).expect("ovr"),
+            status: st_dev.range(0, 4).expect("str"),
+        },
+    )
+    .expect("bad aux launch");
+    assert_eq!(read_u32(&st_dev, &stream), 4);
 }
 
 #[test]

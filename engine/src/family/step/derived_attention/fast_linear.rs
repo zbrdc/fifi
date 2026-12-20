@@ -85,6 +85,9 @@ impl PackedLayout {
 
 /// Evaluates one fitted `(K, V)` page strictly from `(packed_rows, inv8, aux)` into an
 /// unnormalized online-softmax [`AttentionPartial`] using the `V`-transform linearity identity.
+///
+/// Requires `k_row_words >= 1` and `v_row_words >= 2` (all-zero-bit allocations carry one padding
+/// word so device slices remain non-empty).
 pub(crate) fn linear_page_partial_raw(
     k_packed: &[u32],
     k_row_words: usize,
@@ -264,11 +267,8 @@ pub(crate) fn linear_page_partial(
     query: &Query<'_>,
     resident: &[u64],
 ) -> Result<AttentionPartial, EngError> {
+    page_pair_ends(key, value, query.vector.len())?;
     let ki = key.inputs();
-    let vi = value.inputs();
-    if ki.key.plane != Plane::Key || vi.key.plane != Plane::Value {
-        return Err(bad("expected a (Key, Value) DerivedPage pair"));
-    }
     let (k_inv8, k_aux) = key.table_words();
     let (v_inv8, v_aux) = value.table_words();
     linear_page_partial_raw(

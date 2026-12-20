@@ -53,6 +53,7 @@ __global__ void derived_k2v1_attn_k(Args a) {
     const int D = a.head_dim;
     const int steps = D >> 5;
 
+    // Static shared footprint at kMaxDim=256, kWarps=8: 13,948 B (~13.6 KiB, < 48 KiB default).
     __shared__ float w_k[kMaxDim];
     __shared__ float off_k[kMaxDim];
     __shared__ float off_v[kMaxDim];
@@ -160,9 +161,10 @@ __global__ void derived_k2v1_attn_k(Args a) {
         return;
     }
 
-    const int rows_per_split = (a.rows + a.n_splits - 1) / a.n_splits;
-    const int row_lo = split * rows_per_split;
-    const int row_hi = min(row_lo + rows_per_split, a.rows);
+    const int rows_per_split = (int)(((long long)a.rows + a.n_splits - 1) / a.n_splits);
+    const long long row_lo_ll = (long long)split * rows_per_split;
+    const int row_lo = (int)min(row_lo_ll, (long long)a.rows);
+    const int row_hi = (int)min(row_lo_ll + rows_per_split, (long long)a.rows);
     const float q_bias = q_bias_s;
     const int v_gain_word = a.v_row_words - 1;
 
