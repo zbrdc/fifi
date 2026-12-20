@@ -437,16 +437,18 @@ impl LoopStep<'_> {
                 ));
             }
         }
-        if !self.has_gate || self.attn_slot_window.iter().any(Option::is_some) {
+        if !self.has_gate {
             return Err(EngError::BadRequest(
-                "engine config: max_seqs above 1 requires rotary gated attention and per-head DeltaNet"
-                    .into(),
+                "engine config: max_seqs above 1 requires rotary gated attention".into(),
             ));
         }
         for layer in &self.layers {
-            if !matches!(layer.site, Site::Plain | Site::Routed { .. }) {
+            if !matches!(
+                layer.site,
+                Site::Plain | Site::PostNorm { .. } | Site::Routed { .. }
+            ) {
                 return Err(EngError::BadRequest(
-                    "engine config: max_seqs above 1 requires plain or routed residual sites"
+                    "engine config: max_seqs above 1 requires plain, post-norm, or routed residual sites"
                         .into(),
                 ));
             }
