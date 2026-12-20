@@ -1843,7 +1843,7 @@ mod tests {
         assert!(disk_entry.restore_ms_hint.is_some());
 
         let covered = exec2.restore_prefix(&mut s2, &prompt).unwrap();
-        assert_eq!(covered, MIN_POSITIONS);
+        assert_eq!(covered, tip_key.len());
         assert_eq!(s2.stack.state().position(), MIN_POSITIONS as u32);
         exec2
             .prefill_for_decode(&mut s2, &prompt[covered..])
@@ -1874,7 +1874,7 @@ mod tests {
         let covered_w = exec2
             .restore_prefix_under(&mut s2, &prompt, prompt.len())
             .unwrap();
-        assert_eq!(covered_w, MIN_POSITIONS);
+        assert_eq!(covered_w, tip_key.len());
         exec2
             .prefill_for_decode(&mut s2, &prompt[covered_w..])
             .unwrap();
@@ -1915,7 +1915,7 @@ mod tests {
         t_reopen.set_tenant_scope(Some("tenant-a"));
         assert_eq!(
             t_reopen.restore_prefix(&mut t_st2, &prompt).unwrap(),
-            MIN_POSITIONS
+            tip_key.len()
         );
     }
 }
