@@ -896,18 +896,7 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
                 } else {
                     self.stepper.device().ceiling_cells()
                 };
-                for (key, bytes) in disk.verified_catalog_entries(max_positions) {
-                    if out.iter().any(|ram| ram.key.as_ref() == key.as_ref()) {
-                        continue;
-                    }
-                    let nvme_ms = disk.estimate_read_ms(bytes);
-                    out.push(PrefixCatalogEntry {
-                        key,
-                        pinned: false,
-                        restore_ms_hint: Some(nvme_ms),
-                        restore_bytes: bytes,
-                    });
-                }
+                disk.append_catalog_entries(&mut out, max_positions);
             }
             out
         } else {

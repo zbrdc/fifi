@@ -615,6 +615,32 @@ pub(crate) fn zero_cow_retained_bytes<S, P>(
     }
 }
 
+/// Host/unified memory available for a disk-tier snapshot after applying an optional device cap.
+#[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn mlx_disk_available_bytes(
+    label: &'static str,
+    cap: Option<u64>,
+    kernels: &std::cell::RefCell<&mut crate::kernels::MlxKernels>,
+) -> Option<u64> {
+    let system = crate::family::mem::entry_room_bytes(label);
+    let Some(cap) = cap else {
+        return system;
+    };
+    let active = kernels.borrow().memory_stats().ok()?.active;
+    crate::family::kv_disk::bounded_by_cap(system, cap, active)
+}
+
+/// Active MLX device bytes charged against the disk tier's resident footprint.
+#[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn mlx_disk_resident_bytes(
+    kernels: &std::cell::RefCell<&mut crate::kernels::MlxKernels>,
+) -> u64 {
+    kernels
+        .borrow()
+        .memory_stats()
+        .map_or(0, |stats| stats.active)
+}
+
 /// Enables single-session disk mode only when `disk` is not coordinated through a shared budget.
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn init_single_session_disk_mode(disk: &mut crate::family::kv_disk::HostStoreDisk) {

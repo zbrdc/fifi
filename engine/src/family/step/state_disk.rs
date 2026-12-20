@@ -223,6 +223,55 @@ impl<P: PartialEq + Clone> HostFamily for StateFamily<'_, P> {
     }
 }
 
+/// Non-empty part byte lengths for a canonical [`SnapshotShape`] at `positions`.
+#[cfg_attr(
+    not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")),
+    allow(dead_code)
+)]
+pub(crate) fn canonical_part_bytes(
+    shape: &SnapshotShape,
+    positions: usize,
+) -> Result<Vec<usize>, EngError> {
+    Ok(shape
+        .parts(positions)?
+        .into_iter()
+        .filter(|part| part.bytes > 0)
+        .map(|part| part.bytes)
+        .collect())
+}
+
+/// Framed or whole-layer [`SlabLayout`] for a canonical [`SnapshotShape`] at `positions`.
+#[cfg_attr(
+    not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")),
+    allow(dead_code)
+)]
+pub(crate) fn canonical_slab_layout(
+    shape: &SnapshotShape,
+    positions: usize,
+    frame_rows: Option<usize>,
+) -> Result<SlabLayout, EngError> {
+    match frame_rows {
+        Some(rows) => entry_layout_framed(shape, positions, rows),
+        None => entry_layout(shape, positions),
+    }
+}
+
+/// Load-identity layout description for a canonical [`SnapshotShape`], including frame size when
+/// incremental `PageChunk` persistence is active.
+#[cfg_attr(
+    not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")),
+    allow(dead_code)
+)]
+pub(crate) fn canonical_layout_tag(shape: &SnapshotShape, frame_rows: Option<usize>) -> String {
+    match frame_rows {
+        Some(rows) => format!(
+            "{LAYOUT_TAG}; {}; frame_rows={rows}",
+            shape.describe_canonical()
+        ),
+        None => format!("{LAYOUT_TAG}; {}", shape.describe_canonical()),
+    }
+}
+
 /// The layout of an entry of `positions`: one object per part of the snapshot's buffer, back to
 /// back in its order. The recurrent ring and record are fixed state tagged by their mixer kind
 /// (`convolution`, `deltanet`, `mamba`); full and sliding-window attention planes are pages. A

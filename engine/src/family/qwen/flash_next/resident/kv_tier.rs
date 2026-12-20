@@ -19,7 +19,7 @@ use crate::{
     family::{
         kv_disk::{
             DiskOwner, DiskParts, HostStoreDisk, KvCacheSettings, SlabLayout, SlotBytes,
-            SnapshotView, VecFamily, bounded_by_cap, default_host_budget,
+            SnapshotView, VecFamily, default_host_budget,
         },
         prompt_feed::PrefillPath,
         step::{
@@ -56,18 +56,11 @@ impl VecFamily for FlashDiskFamily<'_> {
     }
 
     fn part_bytes(&self, positions: usize) -> Result<Vec<usize>, EngError> {
-        let shape = canonical_snapshot_shape(self.weights)?;
-        Ok(shape
-            .parts(positions)?
-            .into_iter()
-            .filter(|p| p.bytes > 0)
-            .map(|p| p.bytes)
-            .collect())
+        state_disk::canonical_part_bytes(&canonical_snapshot_shape(self.weights)?, positions)
     }
 
     fn slab_layout(&self, positions: usize) -> Result<SlabLayout, EngError> {
-        let shape = canonical_snapshot_shape(self.weights)?;
-        state_disk::entry_layout(&shape, positions)
+        state_disk::canonical_slab_layout(&canonical_snapshot_shape(self.weights)?, positions, None)
     }
 
     fn prepare_slot(
@@ -95,12 +88,7 @@ impl VecFamily for FlashDiskFamily<'_> {
     }
 
     fn available_bytes(&self) -> Option<u64> {
-        let system = crate::family::mem::entry_room_bytes(Self::LABEL);
-        let Some(cap) = self.cap else {
-            return system;
-        };
-        let active = self.kernels.borrow().memory_stats().ok()?.active;
-        bounded_by_cap(system, cap, active)
+        crate::family::mlx_budget::mlx_disk_available_bytes(Self::LABEL, self.cap, &self.kernels)
     }
 
     fn budget_bytes(&self) -> Option<u64> {
@@ -109,10 +97,7 @@ impl VecFamily for FlashDiskFamily<'_> {
     }
 
     fn resident(&self) -> u64 {
-        self.kernels
-            .borrow()
-            .memory_stats()
-            .map_or(0, |stats| stats.active)
+        crate::family::mlx_budget::mlx_disk_resident_bytes(&self.kernels)
     }
 
     fn room_for(&self, positions: usize) -> Result<(), EngError> {

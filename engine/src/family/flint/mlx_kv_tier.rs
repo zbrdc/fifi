@@ -53,21 +53,15 @@ impl VecFamily for FlintDiskFamily<'_> {
     }
 
     fn part_bytes(&self, positions: usize) -> Result<Vec<usize>, EngError> {
-        let shape = mlx_canonical_snapshot_shape()?;
-        Ok(shape
-            .parts(positions)?
-            .into_iter()
-            .filter(|p| p.bytes > 0)
-            .map(|p| p.bytes)
-            .collect())
+        state_disk::canonical_part_bytes(&mlx_canonical_snapshot_shape()?, positions)
     }
 
     fn slab_layout(&self, positions: usize) -> Result<SlabLayout, EngError> {
-        let shape = mlx_canonical_snapshot_shape()?;
-        if let Some(frame_rows) = self.frame_rows {
-            return state_disk::entry_layout_framed(&shape, positions, frame_rows);
-        }
-        state_disk::entry_layout(&shape, positions)
+        state_disk::canonical_slab_layout(
+            &mlx_canonical_snapshot_shape()?,
+            positions,
+            self.frame_rows,
+        )
     }
 
     fn legacy_slab_layout(&self, positions: usize) -> Result<SlabLayout, EngError> {
@@ -115,10 +109,7 @@ impl VecFamily for FlintDiskFamily<'_> {
     }
 
     fn resident(&self) -> u64 {
-        self.kernels
-            .borrow()
-            .memory_stats()
-            .map_or(0, |stats| stats.active)
+        crate::family::mlx_budget::mlx_disk_resident_bytes(&self.kernels)
     }
 
     fn room_for(&self, positions: usize) -> Result<(), EngError> {
@@ -188,14 +179,7 @@ pub(super) fn load_identity(
         state_disk::family_contract("flint.mlx", "mlx.apple-silicon", &shape, pos_enc, "chat");
     let weights_sha = sha256_hex(&pack_fingerprint(root)?);
     let pin = tokenizer_pin();
-    let layout = match frame_rows {
-        Some(rows) => format!(
-            "{}; {}; frame_rows={rows}",
-            state_disk::LAYOUT_TAG,
-            shape.describe_canonical()
-        ),
-        None => format!("{}; {}", state_disk::LAYOUT_TAG, shape.describe_canonical()),
-    };
+    let layout = state_disk::canonical_layout_tag(&shape, frame_rows);
     Ok(LoadIdentity::unscoped(
         weights_sha,
         sha256_hex(&pin.tokenizer_json),
