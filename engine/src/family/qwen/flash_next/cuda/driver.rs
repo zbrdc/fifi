@@ -938,9 +938,8 @@ impl<D: TokenDevice, F: TokenFeeds> TokenStepper for TokenDriver<D, F> {
             && sampler_vocab <= self.shape.start.sampler_vocab
         {
             if !sampler.is_grammar_mask_active()
-                && sampler.can_take_device_shortlist(
-                    crate::kernels::cuda::resident::shortlist::K as u32,
-                )
+                && sampler
+                    .can_take_device_shortlist(crate::kernels::cuda::resident::shortlist::K as u32)
             {
                 let constrained = sampler.is_constrained();
                 let picked = match self.run_token(
