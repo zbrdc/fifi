@@ -651,8 +651,8 @@ pub(crate) fn start_one(
     } else {
         config.family == flint::FAMILY && flint::prefix_reuse_entry_enabled()
     };
-    let inkling_metal_prefix_allowed = if config.family == inkling2_mini::FAMILY {
-        inkling2_mini::factory::prefix_reuse_metal_enabled(&config.model_dir, config.context_limit)
+    let inkling_prefix_allowed = if config.family == inkling2_mini::FAMILY {
+        inkling2_mini::factory::prefix_reuse_allowed(&config.model_dir, config.context_limit)
             .map_err(|error| StartupError(format!("engine {}: {}", config.id, describe(&error))))?
     } else {
         false
@@ -661,7 +661,7 @@ pub(crate) fn start_one(
         config,
         file_prefix_reuse,
         flint_opt_in,
-        inkling_metal_prefix_allowed,
+        inkling_prefix_allowed,
     );
     // One structured note when neither key is set: what was decided, why, and how to roll it
     // back. A key that is set is the operator's own decision and is not explained here.
@@ -671,7 +671,7 @@ pub(crate) fn start_one(
         if config.family == flint::FAMILY && !flint_opt_in {
             reason = "Flint keeps prefix reuse opt-in: set FIFI_FLINT_PREFIX_REUSE=1 to enable it"
                 .to_string();
-        } else if config.family == inkling2_mini::FAMILY && !inkling_metal_prefix_allowed {
+        } else if config.family == inkling2_mini::FAMILY && !inkling_prefix_allowed {
             reason =
                 "the Inkling Metal prefix envelope is not qualified for this model".to_string();
         }
@@ -1335,19 +1335,6 @@ fn start_flint(
     })
 }
 
-/// MLX inkling2_mini keeps no on-disk kv_cache: a configured one is refused before the engine
-/// starts, matching the flint MLX refusal. The metal backend keeps it. Pure so the decision is
-/// host-testable without an MLX device.
-fn inkling_mlx_kv_cache_refusal(backend: &str, kv_cache_configured: bool) -> Option<EngError> {
-    if backend == "mlx" && kv_cache_configured {
-        Some(EngError::BadRequest(
-            "engine config: MLX inkling2_mini checkpoints do not keep an on-disk kv_cache".into(),
-        ))
-    } else {
-        None
-    }
-}
-
 fn start_inkling(
     config: &EngineConfig,
     prefix_reuse: bool,
@@ -1359,7 +1346,6 @@ fn start_inkling(
         .map(crate::family::kv_disk::KvCacheOptions::checked)
         .transpose()
         .map_err(EngError::BadRequest)?;
-    let kv_disk = kv_cache.is_some();
     #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
     let backend =
         if inkling2_mini::factory::uses_mlx_backend(&config.model_dir, config.context_limit) {
@@ -1369,10 +1355,7 @@ fn start_inkling(
         };
     #[cfg(not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")))]
     let backend = "metal";
-    if let Some(refusal) = inkling_mlx_kv_cache_refusal(backend, kv_disk) {
-        return Err(refusal);
-    }
-    let (engine, bundle, context_limit) = inkling2_mini::factory::start_engine(
+    let (engine, bundle, context_limit, kv_disk_armed) = inkling2_mini::factory::start_engine(
         &config.model_dir,
         &config.tokenizer_dir,
         config.context_limit,
@@ -1397,7 +1380,7 @@ fn start_inkling(
         context_origin_of(config),
         prefix_reuse,
         gated_reuse_origin(config, prefix_reuse),
-        kv_disk && backend != "mlx",
+        kv_disk_armed,
         None,
     );
     Ok(StartedEngine {
@@ -2395,13 +2378,19 @@ mod tests {
     }
 
     #[test]
-    fn inkling_mlx_refuses_a_configured_kv_cache_but_metal_keeps_it() {
-        use super::inkling_mlx_kv_cache_refusal;
-        let refused = inkling_mlx_kv_cache_refusal("mlx", true);
-        assert!(matches!(refused, Some(crate::EngError::BadRequest(_))));
-        assert!(inkling_mlx_kv_cache_refusal("mlx", false).is_none());
-        assert!(inkling_mlx_kv_cache_refusal("metal", true).is_none());
-        assert!(inkling_mlx_kv_cache_refusal("metal", false).is_none());
+    fn inkling_mlx_prefix_reuse_remains_default_off_and_accepts_explicit_opt_in() {
+        let mut mini = engine_of(crate::family::inkling2_mini::FAMILY, None);
+        assert!(!super::default_prefix_reuse_with(&mini, None));
+        assert!(!super::entry_prefix_reuse_with(&mini, None, false, true));
+        mini.prefix_reuse = Some(true);
+        assert!(super::entry_prefix_reuse_with(&mini, None, false, true));
+        mini.prefix_reuse = Some(false);
+        assert!(!super::entry_prefix_reuse_with(
+            &mini,
+            Some(true),
+            false,
+            true
+        ));
     }
 
     #[test]

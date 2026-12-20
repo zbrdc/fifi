@@ -86,6 +86,17 @@ pub(crate) fn prefix_reuse_metal_enabled(
     crate::family::step::metal_serve::inkling2_mini_metal_prefix_reuse_allowed(model_dir, context)
 }
 
+pub(crate) fn prefix_reuse_allowed(
+    model_dir: &Path,
+    context: Option<u32>,
+) -> Result<bool, EngError> {
+    #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+    if uses_mlx_backend(model_dir, context) {
+        return Ok(true);
+    }
+    prefix_reuse_metal_enabled(model_dir, context)
+}
+
 pub(crate) fn start_engine(
     model_dir: &Path,
     tokenizer_dir: &Path,
@@ -93,21 +104,24 @@ pub(crate) fn start_engine(
     prefix_reuse: bool,
     kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
     ready_note: ReadyNote,
-) -> Result<(Engine, TokenizerBundle, u32), EngError> {
+) -> Result<(Engine, TokenizerBundle, u32, bool), EngError> {
     let selection =
         crate::family::step::metal_serve::inkling2_mini_metal_selection(model_dir, context)?;
     if selection.use_metal() {
         crate::family::step::metal_serve::check_inkling2_mini_metal_backend()?;
         let context = context_limit(context)?;
-        return crate::family::step::metal_serve::start_inkling2_mini_entry(
-            model_dir,
-            tokenizer_dir,
-            context,
-            prefix_reuse,
-            kv_cache,
-            selection,
-            ready_note,
-        );
+        let kv_disk_armed = kv_cache.is_some();
+        let (engine, bundle, context) =
+            crate::family::step::metal_serve::start_inkling2_mini_entry(
+                model_dir,
+                tokenizer_dir,
+                context,
+                prefix_reuse,
+                kv_cache,
+                selection,
+                ready_note,
+            )?;
+        return Ok((engine, bundle, context, kv_disk_armed));
     }
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
     eprintln!(
@@ -116,7 +130,14 @@ pub(crate) fn start_engine(
     );
     check_backend_with(NATIVE_MLX, std::env::var_os(ENABLE_MLX).as_deref())?;
     let context = context_limit(context)?;
-    launch(model_dir, tokenizer_dir, context, ready_note)
+    launch(
+        model_dir,
+        tokenizer_dir,
+        context,
+        prefix_reuse,
+        kv_cache,
+        ready_note,
+    )
 }
 
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
@@ -124,8 +145,10 @@ fn launch(
     model_dir: &Path,
     tokenizer_dir: &Path,
     context: u32,
+    prefix_reuse: bool,
+    kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
     ready_note: ReadyNote,
-) -> Result<(Engine, TokenizerBundle, u32), EngError> {
+) -> Result<(Engine, TokenizerBundle, u32, bool), EngError> {
     let load_start = executor::Phase::start_if_enabled();
     let root = model_dir.to_owned();
     let inspection = crate::capability::inspect::inspect(model_dir, tokenizer_dir)?;
@@ -145,21 +168,89 @@ fn launch(
     }
     let bundle = load_tokenizer(tokenizer_dir)?;
     let eos = bundle.eos_token_ids().to_vec();
+    let text_identity = *bundle.identity();
+    let canonical_ok = crate::family::step::state_disk::mlx_canonical_snapshot_flagged();
+    let kv_disk_armed = if prefix_reuse && canonical_ok {
+        crate::family::kv_disk::plan_explicit_origin(kv_cache.as_ref(), super::FAMILY)?.is_some()
+    } else {
+        if !canonical_ok
+            && (kv_cache.is_some()
+                || crate::family::kv_disk::plan_explicit_origin(None, super::FAMILY)?.is_some())
+        {
+            eprintln!(
+                "Inkling 2 Mini MLX: FIFI_MLX_CANONICAL_SNAPSHOT=0 disables the on-disk kv_cache"
+            );
+        } else if !prefix_reuse && kv_cache.is_some() {
+            eprintln!("Inkling 2 Mini MLX: prefix_reuse is off; on-disk kv_cache stays inactive");
+        }
+        false
+    };
     eprintln!("Inkling 2 Mini: experimental single-sequence text serving, context_limit={context}");
     let engine = crate::sched::worker::spawn_engine_noted(1, ready_note, move |_| {
-        let decoder = match gguf {
-            Some(path) => super::text::Decoder::open_gguf_native(&path, context)?,
+        let decoder = match &gguf {
+            Some(path) => super::text::Decoder::open_gguf_native(path, context)?,
             None => super::text::Decoder::open(&root, context)?,
+        };
+        let (reuse, shape) = if prefix_reuse {
+            let layout = super::text::Decoder::state_layout(context)?;
+            let shape = crate::family::step::snapshot::SnapshotShape::from_layout(&layout, 0)?;
+            let reuse = if canonical_ok {
+                let (backend_tag, numeric_path, weights_hex) = match &gguf {
+                    Some(path) => {
+                        let header = crate::weights::shared_header(path, super::HEADER_LIMIT)?;
+                        let digest = crate::weights::gguf_identity_digest(&header, path, None)
+                            .map_err(|e| {
+                                EngError::Checkpoint(format!("inkling2_mini gguf digest: {e}"))
+                            })?;
+                        (
+                            "mlx.gguf",
+                            "inkling2_mini-mlx-gguf-v1".to_owned(),
+                            crate::weights::sha256_hex(&digest),
+                        )
+                    }
+                    None => (
+                        "mlx.safetensors",
+                        "inkling2_mini-mlx-safetensors-v1".to_owned(),
+                        crate::weights::sha256_hex(&crate::weights::pack_digest(
+                            &root,
+                            crate::weights::Hidden::Skipped,
+                        )?),
+                    ),
+                };
+                crate::family::step::state_disk::HostSnapshotReuse::open_explicit(
+                    "inkling2_mini mlx",
+                    super::FAMILY,
+                    "inkling2_mini.mlx",
+                    backend_tag,
+                    kv_cache.as_ref(),
+                    true,
+                    weights_hex,
+                    &text_identity,
+                    &layout,
+                    numeric_path,
+                    crate::family::session::POOLED_PREFIX_LIMITS,
+                )?
+            } else {
+                crate::family::step::state_disk::HostSnapshotReuse::new(
+                    crate::family::session::POOLED_PREFIX_LIMITS,
+                    None,
+                    shape.clone(),
+                    layout.rows(),
+                )
+            };
+            (Some(reuse), Some(shape))
+        } else {
+            (None, None)
         };
         if let Some(start) = load_start {
             start.report("load", decoder.expert_cache_stats(), &decoder);
         }
         Ok((
-            executor::Executor::new(decoder, eos, context as usize),
+            executor::Executor::new(decoder, eos, context as usize, reuse, shape),
             crate::family::session::DecodeSession::default(),
         ))
     })?;
-    Ok((engine, bundle, context))
+    Ok((engine, bundle, context, kv_disk_armed))
 }
 
 #[cfg(not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")))]
@@ -167,8 +258,10 @@ fn launch(
     _model_dir: &Path,
     _tokenizer_dir: &Path,
     _context: u32,
+    _prefix_reuse: bool,
+    _kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
     _ready_note: ReadyNote,
-) -> Result<(Engine, TokenizerBundle, u32), EngError> {
+) -> Result<(Engine, TokenizerBundle, u32, bool), EngError> {
     check_backend()?;
     unreachable!("portable Inkling startup is rejected by check_backend")
 }
@@ -238,6 +331,8 @@ mod executor {
     pub(super) struct Executor {
         stepper: Stepper,
         resource_ledger: std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+        reuse: Option<crate::family::step::state_disk::HostSnapshotReuse>,
+        snapshot_shape: Option<crate::family::step::snapshot::SnapshotShape>,
         eos: Vec<u32>,
         context: usize,
         trace_cache: bool,
@@ -247,7 +342,13 @@ mod executor {
     }
 
     impl Executor {
-        pub(super) fn new(decoder: Decoder, eos: Vec<u32>, context: usize) -> Self {
+        pub(super) fn new(
+            decoder: Decoder,
+            eos: Vec<u32>,
+            context: usize,
+            mut reuse: Option<crate::family::step::state_disk::HostSnapshotReuse>,
+            snapshot_shape: Option<crate::family::step::snapshot::SnapshotShape>,
+        ) -> Self {
             let resource_ledger =
                 crate::family::mem::resource_ledger::ResourceLedger::from_current_mac(
                     None,
@@ -257,9 +358,14 @@ mod executor {
                     0,
                     0,
                 );
+            if let Some(reuse) = reuse.as_mut() {
+                reuse.attach_resource_ledger(&resource_ledger);
+            }
             Self {
                 stepper: Stepper { decoder, fed: 0 },
                 resource_ledger,
+                reuse,
+                snapshot_shape,
                 eos,
                 context,
                 trace_cache: timing::phase_enabled(),
@@ -429,6 +535,44 @@ mod executor {
                 self.phase = Some(Phase::new(cache, self.stepper.decoder.dense_io_snapshot()));
                 self.first_sample = false;
             }
+        }
+
+        crate::family::step::state_disk::impl_host_snapshot_reuse_ops!(reuse);
+
+        fn save_prefix(
+            &mut self,
+            session: &Self::Session,
+            key: &[u32],
+            kind: crate::family::session::SaveKind,
+        ) -> Result<bool, EngError> {
+            let (Some(reuse), Some(shape)) = (self.reuse.as_mut(), self.snapshot_shape.as_ref())
+            else {
+                return Ok(false);
+            };
+            reuse.save(
+                session,
+                self.stepper.fed,
+                key,
+                kind,
+                "inkling2_mini",
+                || self.stepper.decoder.export_state_snapshot(shape),
+            )
+        }
+
+        fn restore_prefix(
+            &mut self,
+            session: &mut Self::Session,
+            prompt: &[u32],
+        ) -> Result<usize, EngError> {
+            let (Some(reuse), Some(shape)) = (self.reuse.as_mut(), self.snapshot_shape.as_ref())
+            else {
+                return Ok(0);
+            };
+            reuse.restore(session, prompt, |snap| {
+                self.stepper.decoder.import_state_snapshot(snap, shape)?;
+                self.stepper.fed = snap.fed();
+                Ok(())
+            })
         }
     }
 }

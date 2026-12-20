@@ -337,6 +337,76 @@ impl Decoder {
         self.position = 0;
         self.failed = false;
     }
+
+    pub(crate) fn state_layout(
+        context: u32,
+    ) -> Result<crate::family::step::layout::StepStateLayout, EngError> {
+        use crate::family::{
+            kv_format::{KvFormat, KvRowShape},
+            step::layout::{AttentionSpec, PositionEncoding, SlidingWindow, StepStateLayout},
+        };
+        let mut builder = StepStateLayout::builder(context as usize)
+            .extra_fixed_bytes(InklingConvState::STATE_BYTES)
+            .position_encoding(PositionEncoding::Relative);
+        let row_shape = KvRowShape {
+            heads_kv: super::KV_HEADS,
+            head_dim: super::HEAD_DIM,
+        };
+        for visit in visits() {
+            let sliding = is_local(visit.weight_layer)
+                .then(|| SlidingWindow::new(super::WINDOW as usize, 0, super::WINDOW as usize))
+                .transpose()?;
+            builder =
+                builder.push_attention(AttentionSpec::uniform(KvFormat::Bf16, row_shape, sliding));
+        }
+        builder.finalize()
+    }
+
+    pub(crate) fn export_state_snapshot(
+        &self,
+        shape: &crate::family::step::snapshot::SnapshotShape,
+    ) -> Result<crate::family::step::snapshot::StateSnapshot, EngError> {
+        if self.failed {
+            return Err(EngError::BadRequest(
+                "Inkling snapshot requires reset after a failed step".into(),
+            ));
+        }
+        let fed = self.position as usize;
+        let expected_bytes = shape.bytes(fed)?;
+        let mut data = Vec::with_capacity(expected_bytes);
+        self.conv.export_bytes(&mut data);
+        self.attention.export_into(fed, &mut data)?;
+        crate::family::step::snapshot::StateSnapshot::from_parts(shape.clone(), fed, data)
+    }
+
+    pub(crate) fn import_state_snapshot(
+        &mut self,
+        snap: &crate::family::step::snapshot::StateSnapshot,
+        expected: &crate::family::step::snapshot::SnapshotShape,
+    ) -> Result<(), EngError> {
+        snap.check_shape(expected)?;
+        let fed = snap.fed();
+        if fed >= self.context as usize {
+            return Err(EngError::ContextLimit(
+                "Inkling snapshot position exceeds context limit".into(),
+            ));
+        }
+        if snap.data.len() < InklingConvState::STATE_BYTES {
+            return Err(EngError::BadRequest(
+                "Inkling snapshot truncated before convolution state".into(),
+            ));
+        }
+        let (conv_bytes, kv_bytes) = snap.data.split_at(InklingConvState::STATE_BYTES);
+        let mut next_conv = InklingConvState::default();
+        next_conv.import_bytes(conv_bytes)?;
+        let mut next_attn = InklingAttentionState::default();
+        next_attn.import_from(fed, kv_bytes)?;
+        self.conv = next_conv;
+        self.attention = next_attn;
+        self.position = fed as u32;
+        self.failed = false;
+        Ok(())
+    }
     pub fn advance(&mut self, token: u32) -> Result<(), EngError> {
         self.consume(token, false).map(|_| ())
     }
@@ -907,6 +977,275 @@ mod tests {
         assert!(
             batched,
             "checkpoint parity must exercise a multi-row expert visit"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the full released Inkling 2 Mini checkpoint and native Metal"]
+    fn checkpoint_host_snapshot_disk_roundtrip_matches_serial_logits() {
+        use crate::family::{
+            kv_disk::KvCacheOptions,
+            session::{DecodeSession, POOLED_PREFIX_LIMITS, SaveKind},
+            step::{snapshot::SnapshotShape, state_disk::HostSnapshotReuse},
+        };
+        let path = std::env::var_os("FIFI_TEST_INKLING_CHECKPOINT")
+            .expect("set FIFI_TEST_INKLING_CHECKPOINT to the native checkpoint directory");
+        let model_dir = Path::new(&path);
+        let _lock = crate::native_test_lock();
+        let context = 32u32;
+        let tokens = [42u32, 1147, 2034, 11, 150, 2582];
+        let split = 4usize;
+
+        let mut decoder =
+            Decoder::open_with_prefill_rows(model_dir, context, Some(OsStr::new("1"))).unwrap();
+        let t_prefill = std::time::Instant::now();
+        let reference: Vec<_> = tokens.iter().map(|&t| decoder.step(t).unwrap()).collect();
+        let full_serial_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
+
+        let layout = Decoder::state_layout(context).unwrap();
+        let shape = SnapshotShape::from_layout(&layout, 0).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let kv_cfg = KvCacheOptions {
+            // Leave `kv` uncreated so `HostStoreDisk` creates it owner-only (0700).
+            dir: Some(dir.path().join("kv")),
+            quota_bytes: Some(1 << 30),
+            enabled: Some(true),
+        }
+        .checked()
+        .unwrap();
+        let weights_hex = crate::weights::sha256_hex(
+            &crate::weights::pack_digest(model_dir, crate::weights::Hidden::Skipped).unwrap(),
+        );
+        let text_id = crate::tokenizer::TokenizerIdentity {
+            tokenizer_json: [1u8; 32],
+            tokenizer_config_json: [3u8; 32],
+            chat_template_jinja: [2u8; 32],
+            generation_config_json: [4u8; 32],
+        };
+        let open_reuse = |scope: &str| {
+            let mut r = HostSnapshotReuse::open_explicit(
+                "inkling2_mini mlx test",
+                super::super::FAMILY,
+                "inkling2_mini.mlx",
+                "mlx.safetensors",
+                Some(&kv_cfg),
+                true,
+                weights_hex.clone(),
+                &text_id,
+                &layout,
+                "inkling2_mini-mlx-safetensors-v1".into(),
+                POOLED_PREFIX_LIMITS,
+            )
+            .unwrap();
+            assert!(r.has_disk_tier(), "expected HostStoreDisk to open");
+            r.set_tenant_scope(Some(scope));
+            r
+        };
+
+        // Save prefix[..split] on decoder, spill to disk, drop `reuse` to simulate process restart.
+        decoder.reset();
+        let mut session = DecodeSession::default();
+        struct StepWrap<'a> {
+            decoder: &'a mut Decoder,
+            fed: usize,
+        }
+        impl crate::family::session::TokenStepper for StepWrap<'_> {
+            const OPERATION: &'static str = "inkling test";
+            fn feed(&mut self, token: u32) -> Result<(), EngError> {
+                self.decoder.advance(token)?;
+                self.fed += 1;
+                Ok(())
+            }
+            fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
+                let l = self.decoder.step(token)?;
+                self.fed += 1;
+                Ok(l)
+            }
+            fn fed(&self) -> usize {
+                self.fed
+            }
+            fn reset(&mut self) -> Result<(), EngError> {
+                self.decoder.reset();
+                self.fed = 0;
+                Ok(())
+            }
+        }
+        let mut wrap = StepWrap {
+            decoder: &mut decoder,
+            fed: 0,
+        };
+        session
+            .prefill(&mut wrap, &tokens[..split], context as usize)
+            .unwrap();
+        let mut reuse = open_reuse("tenant-a");
+        assert!(
+            reuse
+                .save(
+                    &session,
+                    wrap.fed,
+                    &tokens[..split],
+                    SaveKind::Tip,
+                    "inkling2_mini",
+                    || wrap.decoder.export_state_snapshot(&shape),
+                )
+                .unwrap()
+        );
+
+        // In-RAM tenant isolation on the live `18G` checkpoint: tenant-b sees zero tokens.
+        reuse.set_tenant_scope(Some("tenant-b"));
+        let mut sess_b = DecodeSession::default();
+        assert_eq!(
+            reuse
+                .restore(&mut sess_b, &tokens, |snap| {
+                    decoder.import_state_snapshot(snap, &shape)
+                })
+                .unwrap(),
+            0
+        );
+
+        // Live `18G` checkpoint restore under tenant-a: bit-exact logits match across pending + tail.
+        decoder.reset();
+        reuse.set_tenant_scope(Some("tenant-a"));
+        let mut sess_a = DecodeSession::default();
+        let t_restore = std::time::Instant::now();
+        let covered = reuse
+            .restore(&mut sess_a, &tokens, |snap| {
+                decoder.import_state_snapshot(snap, &shape)
+            })
+            .unwrap();
+        let ram_restore_ms = t_restore.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(covered, split);
+        assert_eq!(decoder.position(), split - 1);
+        let t_tail = std::time::Instant::now();
+        for (i, expected) in reference.iter().enumerate().skip(decoder.position()) {
+            let actual = decoder.step(tokens[i]).unwrap();
+            assert_eq!(actual.len(), VOCAB);
+            let mismatch = actual
+                .iter()
+                .zip(expected)
+                .position(|(a, b)| a.to_bits() != b.to_bits());
+            assert_eq!(mismatch, None, "restored logit mismatch at pos {i}");
+        }
+        let tail_ms = t_tail.elapsed().as_secs_f64() * 1e3;
+        let ram_report = reuse.prefix_report().unwrap();
+        assert!(ram_report.entries >= 1);
+        assert!(reuse.has_disk_tier());
+        drop(reuse);
+
+        // Real disk spill/restart/isolation at `fed = MIN_POSITIONS + 1` (crossing `WINDOW = 1024`).
+        let fed_long = crate::family::kv_disk::MIN_POSITIONS + 1;
+        let long_ctx = (fed_long + 4) as u32;
+        let long_layout = Decoder::state_layout(long_ctx).unwrap();
+        let long_shape = SnapshotShape::from_layout(&long_layout, 0).unwrap();
+        let long_bytes = long_shape.bytes(fed_long).unwrap();
+        let raw_long: Vec<u8> = (0..long_bytes)
+            .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+            .collect();
+        let long_key: Vec<u32> = (0..(fed_long + 1) as u32).map(|i| (i % 1000) + 1).collect();
+        let mut long_prompt = long_key.clone();
+        long_prompt.push(42);
+        struct NoopStepper(usize);
+        impl crate::family::session::TokenStepper for NoopStepper {
+            const OPERATION: &'static str = "inkling noop";
+            fn feed(&mut self, _token: u32) -> Result<(), EngError> {
+                self.0 += 1;
+                Ok(())
+            }
+            fn logits(&mut self, _token: u32) -> Result<Vec<f32>, EngError> {
+                self.0 += 1;
+                Ok(Vec::new())
+            }
+            fn fed(&self) -> usize {
+                self.0
+            }
+            fn reset(&mut self) -> Result<(), EngError> {
+                self.0 = 0;
+                Ok(())
+            }
+        }
+        let mut long_sess = DecodeSession::default();
+        let mut noop = NoopStepper(0);
+        long_sess
+            .prefill(&mut noop, &long_key, long_ctx as usize)
+            .unwrap();
+        let open_long = |scope: &str| {
+            let mut r = HostSnapshotReuse::open_explicit(
+                "inkling2_mini mlx disk test",
+                super::super::FAMILY,
+                "inkling2_mini.mlx",
+                "mlx.safetensors",
+                Some(&kv_cfg),
+                true,
+                weights_hex.clone(),
+                &text_id,
+                &long_layout,
+                "inkling2_mini-mlx-safetensors-v1".into(),
+                POOLED_PREFIX_LIMITS,
+            )
+            .unwrap();
+            assert!(r.has_disk_tier(), "expected HostStoreDisk to open");
+            r.set_tenant_scope(Some(scope));
+            r
+        };
+        let t_spill = std::time::Instant::now();
+        {
+            let mut r1 = open_long("tenant-a");
+            assert!(
+                r1.save(
+                    &long_sess,
+                    fed_long,
+                    &long_key,
+                    SaveKind::Tip,
+                    "inkling2_mini",
+                    || {
+                        crate::family::step::snapshot::StateSnapshot::from_parts(
+                            long_shape.clone(),
+                            fed_long,
+                            raw_long.clone(),
+                        )
+                    },
+                )
+                .unwrap()
+            );
+            r1.spill_entry_now(&long_key, SaveKind::Tip);
+            r1.background_drain();
+        }
+        let disk_spill_ms = t_spill.elapsed().as_secs_f64() * 1e3;
+
+        // Reopen as tenant-b: zero restored tokens.
+        let mut r_b = open_long("tenant-b");
+        let mut sess_lb = DecodeSession::default();
+        assert_eq!(
+            r_b.restore(&mut sess_lb, &long_prompt, |_| {
+                panic!("tenant-b must not restore tenant-a disk entry")
+            })
+            .unwrap(),
+            0
+        );
+        drop(r_b);
+
+        // Reopen as tenant-a: exact byte-for-byte restart restore across `WINDOW = 1024`.
+        let mut r_a = open_long("tenant-a");
+        let mut sess_la = DecodeSession::default();
+        let mut got_bytes = Vec::new();
+        let t_drestore = std::time::Instant::now();
+        let long_covered = r_a
+            .restore(&mut sess_la, &long_prompt, |snap| {
+                got_bytes = snap.data.as_ref().clone();
+                let (conv_b, kv_b) = snap.data.split_at(InklingConvState::STATE_BYTES);
+                let mut conv = InklingConvState::default();
+                conv.import_bytes(conv_b)?;
+                let mut attn = InklingAttentionState::default();
+                attn.import_from(snap.fed(), kv_b)
+            })
+            .unwrap();
+        let disk_restore_ms = t_drestore.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(long_covered, long_key.len());
+        assert_eq!(got_bytes, raw_long);
+        let disk_report = r_a.prefix_report().unwrap();
+        eprintln!(
+            "INKLING2_MINI_MLX_DISK_SMOKE full_serial_ms={full_serial_ms:.3} ram_restore_ms={ram_restore_ms:.3} tail_ms={tail_ms:.3} disk_bytes={long_bytes} disk_spill_ms={disk_spill_ms:.3} disk_restore_ms={disk_restore_ms:.3} ram_entries={} disk_entries={} disk_tier={:?}",
+            ram_report.entries, disk_report.entries, disk_report.tier
         );
     }
 

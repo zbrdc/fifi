@@ -68,6 +68,102 @@ impl Default for InklingAttentionState {
 }
 
 impl InklingAttentionState {
+    /// Appends every visit's K/V planes in logical row order matching `SnapshotShape`.
+    #[cfg_attr(
+        not(any(
+            test,
+            all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn export_into(&self, fed: usize, out: &mut Vec<u8>) -> Result<(), EngError> {
+        let schedule = visits();
+        for (slot, cache) in self.cache.iter().enumerate() {
+            let local = is_local(schedule[slot].weight_layer);
+            let expected_rows = if local { fed.min(REL_EXTENT) } else { fed };
+            if cache.position != fed || cache.rows.len() != expected_rows {
+                return Err(EngError::BadRequest(format!(
+                    "Inkling attention visit {slot} state mismatch (pos={}, rows={}, expected fed={fed}, rows={expected_rows})",
+                    cache.position,
+                    cache.rows.len()
+                )));
+            }
+            for row in &cache.rows {
+                for &val in &row.key {
+                    out.extend_from_slice(&val.to_bits().to_le_bytes());
+                }
+            }
+            for row in &cache.rows {
+                for &val in &row.value {
+                    out.extend_from_slice(&val.to_bits().to_le_bytes());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates and stages K/V planes for `fed` positions, leaving `self` unchanged on error.
+    #[cfg_attr(
+        not(any(
+            test,
+            all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn import_from(&mut self, fed: usize, src: &[u8]) -> Result<(), EngError> {
+        if fed > MAX_CONTEXT as usize {
+            return Err(EngError::BadRequest(format!(
+                "Inkling attention snapshot position {fed} exceeds {MAX_CONTEXT}"
+            )));
+        }
+        let schedule = visits();
+        let row_bytes = KV_WIDTH * std::mem::size_of::<bf16>();
+        let mut cursor = 0usize;
+        let mut next = Self::default();
+        for (slot, cache) in next.cache.iter_mut().enumerate() {
+            let local = is_local(schedule[slot].weight_layer);
+            let rows = if local { fed.min(REL_EXTENT) } else { fed };
+            let plane_bytes = rows.checked_mul(row_bytes).ok_or_else(|| {
+                EngError::BadRequest("Inkling attention snapshot overflows".into())
+            })?;
+            let need = plane_bytes.checked_mul(2).ok_or_else(|| {
+                EngError::BadRequest("Inkling attention snapshot overflows".into())
+            })?;
+            let end = cursor
+                .checked_add(need)
+                .filter(|&e| e <= src.len())
+                .ok_or_else(|| {
+                    EngError::BadRequest(format!(
+                        "Inkling attention snapshot truncated at visit {slot} (need {need} B at {cursor}, len={})",
+                        src.len()
+                    ))
+                })?;
+            let (k_bytes, v_bytes) = src[cursor..end].split_at(plane_bytes);
+            cursor = end;
+            cache.position = fed;
+            cache.rows = VecDeque::with_capacity(rows);
+            for r in 0..rows {
+                let off = r * row_bytes;
+                let mut key = [bf16::ZERO; KV_WIDTH];
+                let mut value = [bf16::ZERO; KV_WIDTH];
+                for c in 0..KV_WIDTH {
+                    let b = off + c * 2;
+                    key[c] = bf16::from_bits(u16::from_le_bytes([k_bytes[b], k_bytes[b + 1]]));
+                    value[c] = bf16::from_bits(u16::from_le_bytes([v_bytes[b], v_bytes[b + 1]]));
+                }
+                cache.rows.push_back(Box::new(KvRow { key, value }));
+            }
+        }
+        if cursor != src.len() {
+            return Err(EngError::BadRequest(format!(
+                "Inkling attention snapshot has trailing bytes ({} vs {cursor})",
+                src.len()
+            )));
+        }
+        *self = next;
+        Ok(())
+    }
+
     /// Project query, key and value input rows, attend to this visit's cached tokens,
     /// and return the BF16 output projection before the attention-output convolution.
     /// The caller supplies the full-attention log-position scale as `tau`.
@@ -415,5 +511,59 @@ mod tests {
             cache.previous(true).next().unwrap().value[0],
             bf16::from_f32(2.0)
         );
+    }
+
+    #[test]
+    fn attention_snapshot_roundtrips_local_and_full_visits_and_rejects_bad_len() {
+        let schedule = visits();
+        let fed = REL_EXTENT + 2;
+        let mut state = InklingAttentionState::default();
+        for (slot, cache) in state.cache.iter_mut().enumerate() {
+            let local = is_local(schedule[slot].weight_layer);
+            for pos in 0..fed {
+                let mut key = [bf16::ZERO; KV_WIDTH];
+                let mut value = [bf16::ZERO; KV_WIDTH];
+                key[0] = bf16::from_bits(((slot as u16) << 8) ^ (pos as u16));
+                value[KV_WIDTH - 1] = bf16::from_f32(pos as f32);
+                cache.append(local, KvRow { key, value });
+            }
+        }
+        let mut bytes = Vec::new();
+        state.export_into(fed, &mut bytes).unwrap();
+        let local_visits = schedule.iter().filter(|v| is_local(v.weight_layer)).count();
+        let full_visits = VISITS - local_visits;
+        let expected_rows = local_visits * REL_EXTENT + full_visits * fed;
+        assert_eq!(bytes.len(), expected_rows * 2 * KV_WIDTH * 2);
+
+        let mut restored = InklingAttentionState::default();
+        let mut empty = Vec::new();
+        restored.export_into(0, &mut empty).unwrap();
+        assert!(empty.is_empty());
+        restored.import_from(0, &empty).unwrap();
+        assert_eq!(restored.cache[0].position, 0);
+
+        restored.import_from(fed, &bytes).unwrap();
+        for (slot, (orig, copy)) in state.cache.iter().zip(&restored.cache).enumerate() {
+            assert_eq!(copy.position, fed);
+            assert_eq!(copy.rows.len(), orig.rows.len(), "visit {slot}");
+            for (r, (o, c)) in orig.rows.iter().zip(&copy.rows).enumerate() {
+                assert_eq!(
+                    o.key.map(bf16::to_bits),
+                    c.key.map(bf16::to_bits),
+                    "visit {slot} row {r} key"
+                );
+                assert_eq!(
+                    o.value.map(bf16::to_bits),
+                    c.value.map(bf16::to_bits),
+                    "visit {slot} row {r} value"
+                );
+            }
+        }
+        assert!(
+            restored
+                .import_from(fed, &bytes[..bytes.len() - 2])
+                .is_err()
+        );
+        assert_eq!(restored.cache[0].position, fed);
     }
 }

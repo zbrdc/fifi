@@ -66,6 +66,65 @@ impl Default for InklingConvState {
 }
 
 impl InklingConvState {
+    #[cfg_attr(
+        not(any(
+            test,
+            all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) const STATE_BYTES: usize =
+        VISITS * (2 * HISTORY * KV_WIDTH + 2 * HISTORY * HIDDEN) * std::mem::size_of::<bf16>();
+
+    /// Appends every visit's short-convolution history in canonical LE BF16 order.
+    #[cfg_attr(
+        not(any(
+            test,
+            all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn export_bytes(&self, out: &mut Vec<u8>) {
+        out.reserve(Self::STATE_BYTES);
+        for visit in &self.history {
+            for stream in visit {
+                for &val in stream {
+                    out.extend_from_slice(&val.to_bits().to_le_bytes());
+                }
+            }
+        }
+    }
+
+    /// Validates and stages a serialized history buffer, leaving `self` unchanged on error.
+    #[cfg_attr(
+        not(any(
+            test,
+            all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn import_bytes(&mut self, bytes: &[u8]) -> Result<(), EngError> {
+        if bytes.len() != Self::STATE_BYTES {
+            return Err(EngError::BadRequest(format!(
+                "Inkling convolution snapshot holds {} B, expected {}",
+                bytes.len(),
+                Self::STATE_BYTES
+            )));
+        }
+        let mut next = Self::default();
+        let mut cursor = 0usize;
+        for visit in &mut next.history {
+            for stream in visit {
+                for slot in stream {
+                    *slot = bf16::from_bits(u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]));
+                    cursor += 2;
+                }
+            }
+        }
+        *self = next;
+        Ok(())
+    }
+
     /// Process the next token of one stream at a schedule visit, starting with zero padding.
     /// Inputs and outputs are contiguous BF16 channel rows. The caller advances each
     /// stream in sequence order and owns any surrounding projection, clipping and normalization.
@@ -251,5 +310,25 @@ mod tests {
             assert_eq!(output[HEAD_DIM as usize], bf16::from_f32(head1));
             assert_eq!(output[2 * HEAD_DIM as usize], bf16::from_f32(head0));
         }
+    }
+
+    #[test]
+    fn conv_snapshot_roundtrips_bit_exact_and_rejects_short_input_atomically() {
+        let mut state = InklingConvState::default();
+        state.history[0][0][0] = bf16::from_bits(0x8000);
+        state.history[VISITS - 1][3][HISTORY * HIDDEN - 1] = bf16::from_f32(-3.25);
+        let mut bytes = Vec::new();
+        state.export_bytes(&mut bytes);
+        assert_eq!(bytes.len(), InklingConvState::STATE_BYTES);
+
+        let mut restored = InklingConvState::default();
+        restored.import_bytes(&bytes).unwrap();
+        assert_eq!(restored.history[0][0][0].to_bits(), 0x8000);
+        assert_eq!(
+            restored.history[VISITS - 1][3][HISTORY * HIDDEN - 1].to_bits(),
+            bf16::from_f32(-3.25).to_bits()
+        );
+        assert!(restored.import_bytes(&bytes[..bytes.len() - 2]).is_err());
+        assert_eq!(restored.history[0][0][0].to_bits(), 0x8000);
     }
 }
