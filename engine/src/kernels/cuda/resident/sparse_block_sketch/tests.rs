@@ -197,12 +197,19 @@ fn sparse_block_sketch_parity_and_multi_query_score() {
             blocks,
         );
         for i in 0..bounds_elems {
-            let diff = (f16_to_f32(got_bounds[i]) - f16_to_f32(ref_bounds[i])).abs();
+            let g = f16_to_f32(got_bounds[i]);
+            let r = f16_to_f32(ref_bounds[i]);
+            let mag = g.abs().max(r.abs());
+            let ulp = if mag == 0.0 || !mag.is_finite() {
+                2.0f32.powi(-24)
+            } else {
+                2.0f32.powi(mag.log2().floor().max(-14.0) as i32 - 10)
+            };
+            let diff = (g - r).abs();
+            // Shuffle-tree vs serial f32 accumulation can cross one directed fp16 rounding boundary.
             assert!(
-                diff <= 2e-3,
-                "hd={hd} rank={rank} bound[{i}] gpu={} ref={} diff={diff}",
-                f16_to_f32(got_bounds[i]),
-                f16_to_f32(ref_bounds[i])
+                diff <= ulp,
+                "hd={hd} rank={rank} bound[{i}] gpu={g} ref={r} diff={diff} ulp={ulp}"
             );
         }
 
