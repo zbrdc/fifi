@@ -1549,8 +1549,8 @@ fn flash_step_shortlist_and_masked_match_host_sampler() {
         let mut s_dev = Sampler::new(params, 777);
         let mut s_cpu = Sampler::new(params, 777);
         let dev = step.shortlist_token(&mut s_dev, sampler_vocab).unwrap();
-        let cpu = sample_logits("cpu ref", &host[..sampler_vocab], &mut s_cpu, sampler_vocab)
-            .unwrap();
+        let cpu =
+            sample_logits("cpu ref", &host[..sampler_vocab], &mut s_cpu, sampler_vocab).unwrap();
         assert_eq!(dev, cpu, "unconstrained params={params:?}");
         assert_eq!(s_dev.rng_state(), s_cpu.rng_state());
         assert_eq!(s_dev.first_top2_margin(), s_cpu.first_top2_margin());
@@ -1565,9 +1565,8 @@ fn flash_step_shortlist_and_masked_match_host_sampler() {
     }
     let mk_grammar = |params| {
         let cfg = LazyGrammarConfig::new(sampler_vocab, (sampler_vocab - 1) as u32, vec![]);
-        let ctrl =
-            LazyGrammarController::new(cfg, AllowedTokenSet::new(allowed.clone(), vec![]))
-                .into_boxed();
+        let ctrl = LazyGrammarController::new(cfg, AllowedTokenSet::new(allowed.clone(), vec![]))
+            .into_boxed();
         Sampler::new(params, 999).with_lazy_grammar(ctrl)
     };
     for params in [
@@ -1580,8 +1579,8 @@ fn flash_step_shortlist_and_masked_match_host_sampler() {
         let dev = step
             .shortlist_token_masked(&mut s_dev, &mask, sampler_vocab)
             .unwrap();
-        let cpu = sample_logits("cpu ref", &host[..sampler_vocab], &mut s_cpu, sampler_vocab)
-            .unwrap();
+        let cpu =
+            sample_logits("cpu ref", &host[..sampler_vocab], &mut s_cpu, sampler_vocab).unwrap();
         assert_eq!(dev, cpu, "constrained params={params:?}");
         assert_eq!(s_dev.rng_state(), s_cpu.rng_state());
         assert!(!step.is_poisoned());
