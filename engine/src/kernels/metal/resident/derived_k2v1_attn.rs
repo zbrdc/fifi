@@ -153,10 +153,10 @@ fn plan_call(shared: &Shared, call: &DerivedK2v1Call<'_>) -> Result<Plan, EngErr
 
     require_range(shared, "q", &call.q, q_bytes, RANGE_ALIGN)?;
     require_range(shared, "k_packed", &call.k_packed, kp_bytes, RANGE_ALIGN)?;
-    require_range(shared, "k_inv8", &call.k_inv8, inv_bytes, 1)?;
+    require_range(shared, "k_inv8", &call.k_inv8, inv_bytes, RANGE_ALIGN)?;
     require_range(shared, "k_aux", &call.k_aux, aux_bytes, RANGE_ALIGN)?;
     require_range(shared, "v_packed", &call.v_packed, vp_bytes, RANGE_ALIGN)?;
-    require_range(shared, "v_inv8", &call.v_inv8, inv_bytes, 1)?;
+    require_range(shared, "v_inv8", &call.v_inv8, inv_bytes, RANGE_ALIGN)?;
     require_range(shared, "v_aux", &call.v_aux, aux_bytes, RANGE_ALIGN)?;
     require_range(shared, "out_m", &call.out_m, sp_bytes, RANGE_ALIGN)?;
     require_range(shared, "out_l", &call.out_l, sp_bytes, RANGE_ALIGN)?;

@@ -1,6 +1,6 @@
 //! Device tests (Apple Silicon Metal) for `derived_k2v1_attn`: parity against `fast_linear`,
 //! empty splits, 32-bit word-boundary bit crossings, trailing zero-bit components, fail-closed
-//! status `4` checks, wrapper refusals, sentinel protection, and an `#[ignore]` GPU microbench.
+//! status `4` checks, wrapper refusals, sentinel protection, and an ignored GPU microbench.
 
 use std::sync::Arc;
 
@@ -224,7 +224,47 @@ fn metal_derived_k2v1_attn_matches_fast_linear_oracle_and_refuses_bad_shapes() {
                 .is_err()
         );
 
-        // Non-finite query must OR mask 4 into status.
+        // Unaligned k_inv8 offset (bridge requires 4-byte offset alignment) must fail with
+        // BadRequest before dispatch without poisoning TERMINAL.
+        let ki_unaligned = Padded::new(&rig.ctx, &i8_bytes(k_inv8), 1);
+        assert!(matches!(
+            rig.ctx.derived_k2v1_attn(DerivedK2v1Call {
+                q: q_buf.all(),
+                k_packed: kp_buf.all(),
+                k_inv8: ki_unaligned.all(),
+                k_aux: ka_buf.all(),
+                v_packed: vp_buf.all(),
+                v_inv8: vi_buf.all(),
+                v_aux: va_buf.all(),
+                out_m: om_buf.all(),
+                out_l: ol_buf.all(),
+                out_v: ov_buf.all(),
+                status: st_buf.all(),
+                shape,
+            }),
+            Err(crate::EngError::BadRequest(_))
+        ));
+
+        // Overlapping output and input ranges must also fail with BadRequest before dispatch.
+        assert!(matches!(
+            rig.ctx.derived_k2v1_attn(DerivedK2v1Call {
+                q: q_buf.all(),
+                k_packed: kp_buf.all(),
+                k_inv8: ki_buf.all(),
+                k_aux: ka_buf.all(),
+                v_packed: vp_buf.all(),
+                v_inv8: vi_buf.all(),
+                v_aux: va_buf.all(),
+                out_m: q_buf.range(0, splits * 4),
+                out_l: ol_buf.all(),
+                out_v: ov_buf.all(),
+                status: st_buf.all(),
+                shape,
+            }),
+            Err(crate::EngError::BadRequest(_))
+        ));
+
+        // Non-finite query must OR mask 4 into status (also proves refusals left context usable).
         let mut q_nan = q_vec.clone();
         q_nan[0] = f32::NAN;
         let qn_buf = Padded::new(&rig.ctx, &f32_bytes(&q_nan), 0);

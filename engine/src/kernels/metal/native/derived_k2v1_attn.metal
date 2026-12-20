@@ -65,10 +65,10 @@ static inline bool tg_any_bad(int bad, uint warp, uint lane, threadgroup uint *b
 
 kernel void derived_k2v1_attn(device const float *q [[buffer(0)]],
                               device const uint *k_packed [[buffer(1)]],
-                              device const char *k_inv8 [[buffer(2)]],
+                              device const int8_t *k_inv8 [[buffer(2)]],
                               device const float *k_aux [[buffer(3)]],
                               device const uint *v_packed [[buffer(4)]],
-                              device const char *v_inv8 [[buffer(5)]],
+                              device const int8_t *v_inv8 [[buffer(5)]],
                               device const float *v_aux [[buffer(6)]],
                               device float *out_m [[buffer(7)]],
                               device float *out_l [[buffer(8)]],
