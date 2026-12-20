@@ -1232,14 +1232,11 @@ impl VisitState {
         conv_bytes: &[u8],
         ring_only: bool,
     ) -> Result<Self, EngError> {
-        let mut state =
+        let state =
             Self::from_snapshot_parts(position, past, kv_width, hidden, 0, conv_bytes, &[], &[])?;
-        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        {
-            state.ring_only = ring_only;
-        }
-        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
         let _ = ring_only;
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        let state = Self { ring_only, ..state };
         Ok(state)
     }
 

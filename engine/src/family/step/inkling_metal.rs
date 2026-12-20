@@ -2807,7 +2807,7 @@ fn unpack_f32_ring_newest_first(
     rows
 }
 
-fn pack_ring_newest_first(
+fn pack_encoded_ring_newest_first(
     rows_newest_first: &std::collections::VecDeque<std::sync::Arc<Vec<f32>>>,
     position: usize,
     capacity: usize,
@@ -2842,7 +2842,7 @@ fn pack_f32_ring_newest_first(
     capacity: usize,
     kv_width: usize,
 ) -> Result<Vec<u8>, EngError> {
-    pack_ring_newest_first(
+    pack_encoded_ring_newest_first(
         rows_newest_first,
         position,
         capacity,
@@ -2987,7 +2987,7 @@ fn pack_f16_ring_newest_first(
     capacity: usize,
     kv_width: usize,
 ) -> Result<Vec<u8>, EngError> {
-    pack_ring_newest_first(
+    pack_encoded_ring_newest_first(
         rows_newest_first,
         position,
         capacity,

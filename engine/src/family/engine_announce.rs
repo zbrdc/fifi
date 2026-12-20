@@ -10,6 +10,7 @@
 use crate::EngError;
 use crate::family::executor::ExecutorOps;
 #[cfg(any(feature = "native-cuda", feature = "native-metal", test))]
+#[cfg(any(feature = "native-cuda", test))]
 use crate::sched::worker::spawn_engine_noted;
 use crate::sched::worker::{Engine, ReadyNote, Stages};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -981,7 +982,7 @@ where
 /// announces that `u32` context via the provided callback, and builds `(executor, session)`.
 /// On any startup error or worker panic before the context is announced, joins the worker cleanly
 /// via `Engine::shutdown` and returns the cause.
-#[cfg(any(feature = "native-cuda", feature = "native-metal", test))]
+#[cfg(any(feature = "native-cuda", test))]
 pub(crate) fn spawn_planned_engine<E, F>(
     prefill_chunk: usize,
     ready_note: ReadyNote,

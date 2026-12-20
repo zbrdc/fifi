@@ -1136,7 +1136,10 @@ impl<D: Device> Clone for Q8Attend<'_, D> {
 
 impl<D: Device> Copy for Q8Attend<'_, D> {}
 
+#[cfg(feature = "native-cuda")]
 pub(crate) use super::q8_kv_geometry_ok;
+#[cfg(all(test, not(feature = "native-cuda")))]
+use super::q8_kv_geometry_ok;
 #[cfg(test)]
 use super::{parse_step_kv_format_override, resolve_step_kv_plane_pair};
 

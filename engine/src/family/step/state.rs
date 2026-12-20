@@ -9,12 +9,10 @@ use super::delta::{Delta, DeltaState};
 use super::layout::standalone_plane_layout;
 use super::layout::{
     AttentionVisitLayout, PositionEncoding, QsaIndexerSpec, RecurrentKind, SlidingWindow,
-    StepStateLayout,
+    StepStateLayout, standalone_plane_subregions, visit_kv_bytes_per_position,
 };
 #[cfg(feature = "native-cuda")]
-use super::layout::{
-    CheckpointPlan, ring_cell_runs, standalone_plane_subregions, visit_kv_bytes_per_position,
-};
+use super::layout::{CheckpointPlan, ring_cell_runs};
 use super::rows::{DefaultBuffer, DefaultDevice, Device};
 use super::scratch::Alloc;
 #[cfg(all(test, feature = "native-cuda"))]

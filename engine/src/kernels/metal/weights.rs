@@ -445,9 +445,9 @@ impl MetalWeights {
                 "{family}: raw tensor {name} is not F32-sized"
             )));
         }
-        for chunk in bytes.chunks_exact_mut(4) {
-            let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) * scale;
-            chunk.copy_from_slice(&value.to_le_bytes());
+        for chunk in bytes.as_chunks_mut::<4>().0 {
+            let value = f32::from_le_bytes(*chunk) * scale;
+            *chunk = value.to_le_bytes();
         }
         let buffer = ctx.upload(&bytes)?;
         self.raw.insert(name.to_string(), buffer);

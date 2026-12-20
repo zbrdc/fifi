@@ -1679,7 +1679,7 @@ pub(super) fn run_stacks_down_cuda_with_policy(
 
 /// One resolved dispatch as the window-parity device tests read it: the row count, the kernels
 /// the pass took and the policy's reason.
-#[cfg(test)]
+#[cfg(all(test, feature = "native-cuda"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DispatchNote {
     pub(crate) rows: usize,
@@ -1688,19 +1688,19 @@ pub(crate) struct DispatchNote {
     pub(crate) reason: MoeDispatchReason,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native-cuda"))]
 thread_local! {
     static DISPATCH_NOTES: std::cell::RefCell<Vec<DispatchNote>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Takes the dispatch decisions this thread recorded since the last take, in call order.
-#[cfg(test)]
+#[cfg(all(test, feature = "native-cuda"))]
 pub(crate) fn take_dispatch_notes() -> Vec<DispatchNote> {
     DISPATCH_NOTES.with_borrow_mut(std::mem::take)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native-cuda"))]
 fn note_dispatch(rows: usize, gate_up: bool, down: bool, reason: MoeDispatchReason) {
     DISPATCH_NOTES.with_borrow_mut(|notes| {
         notes.push(DispatchNote {

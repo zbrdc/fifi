@@ -345,7 +345,7 @@ impl FlintGgufSpec {
     ) -> Result<Vec<Option<SlidingWindow>>, EngError> {
         let mut windows = Vec::with_capacity(self.block_count);
         for &swa in &self.is_swa {
-            let entry = if swa {
+            windows.push(if swa {
                 let ring = self
                     .sliding_window
                     .checked_add(slack)
@@ -353,8 +353,7 @@ impl FlintGgufSpec {
                 Some(SlidingWindow::new(self.sliding_window, slack, ring)?)
             } else {
                 None
-            };
-            windows.push(entry);
+            });
         }
         Ok(windows)
     }
@@ -373,6 +372,7 @@ impl FlintGgufSpec {
 
     /// Converts geometry into a [`crate::family::qwen::sensenova::weights::LoopShape`] for shared
     /// `LoopStep` scratch planning.
+    #[cfg(feature = "native-cuda")]
     pub(crate) fn to_loop_shape(&self) -> crate::family::qwen::sensenova::weights::LoopShape {
         crate::family::qwen::sensenova::weights::LoopShape {
             hidden: self.hidden,
