@@ -2,7 +2,7 @@
 //!
 //! Safety invariants:
 //! - Called only through `CudaContext::launch_on` on the owning thread under the dispatch guard.
-//! - Sizes, 4-byte alignment (byte alignment for `i8` tables), and disjointness of written ranges
+//! - Sizes, 4-byte alignment (including `i8` tables for `char4` vector loads), and disjointness of written ranges
 //!   (`out_m`, `out_l`, `out_v`, `status`) from every read/other range are proved before calling C.
 //! - Allocations outlive queued work because `inference_cuda_free` synchronizes before `cudaFree`.
 //! - All `extern "C"` declarations and `repr(C)` structs stay private to this module.

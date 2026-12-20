@@ -96,7 +96,11 @@ fn derived_k2v1_attn_matches_fast_linear_oracle_and_refuses_bad_shapes() {
     }
     let ctx = CudaContext::new().expect("cuda ctx");
     let stream = ctx.stream().expect("stream");
-    for (hd, rows, splits, seed) in [(128usize, 256usize, 8usize, 0x11u32), (256, 256, 16, 0x22)] {
+    for (hd, rows, splits, seed) in [
+        (128usize, 256usize, 8usize, 0x11u32),
+        (256, 256, 16, 0x22),
+        (256, 256, 256, 0x29),
+    ] {
         let tenant = [5u8; 32];
         let k_data = synth(rows * hd, seed);
         let v_data = synth(rows * hd, seed ^ 0x44);
@@ -258,6 +262,38 @@ fn derived_k2v1_attn_matches_fast_linear_oracle_and_refuses_bad_shapes() {
             )
             .is_err()
         );
+
+        // Unaligned k_inv8 offset (char4 loads require 4-byte alignment) must be rejected.
+        let mut ki_pad = vec![0u8; 1];
+        ki_pad.extend_from_slice(&i8s(k_inv8));
+        let ki_unaligned = ctx.upload(&ki_pad).expect("ki_unaligned");
+        assert!(matches!(
+            ctx.derived_k2v1_attn(
+                &stream,
+                DerivedK2v1Shape {
+                    head_dim: hd,
+                    rows,
+                    k_row_words: kp.row_words(),
+                    v_row_words: vp.row_words(),
+                    n_splits: splits,
+                    scale,
+                },
+                DerivedK2v1Data {
+                    q: q_dev.range(0, q_dev.bytes()).expect("qr"),
+                    k_packed: kp_dev.range(0, kp_dev.bytes()).expect("kpr"),
+                    k_inv8: ki_unaligned.range(1, ki_dev.bytes()).expect("kiu"),
+                    k_aux: ka_dev.range(0, ka_dev.bytes()).expect("kar"),
+                    v_packed: vp_dev.range(0, vp_dev.bytes()).expect("vpr"),
+                    v_inv8: vi_dev.range(0, vi_dev.bytes()).expect("vir"),
+                    v_aux: va_dev.range(0, va_dev.bytes()).expect("var"),
+                    out_m: om_dev.range(0, om_dev.bytes()).expect("omr"),
+                    out_l: ol_dev.range(0, ol_dev.bytes()).expect("olr"),
+                    out_v: ov_dev.range(0, ov_dev.bytes()).expect("ovr"),
+                    status: st_dev.range(0, 4).expect("str"),
+                },
+            ),
+            Err(crate::EngError::BadRequest(_))
+        ));
 
         // Non-finite query must OR mask 4 into status.
         let mut q_nan = q_vec.clone();
