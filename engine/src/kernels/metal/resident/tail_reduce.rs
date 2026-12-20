@@ -9,7 +9,7 @@ use crate::family::scoring::{CompactRow, TopLogprob};
 
 use super::super::context::Grid;
 use super::super::frame::Frame;
-use super::super::{DeviceRange, MetalContext};
+use super::super::{DeviceBuffer, DeviceRange, MetalContext};
 use super::{RANGE_ALIGN, overlaps, require_range};
 
 #[cfg(test)]
@@ -429,6 +429,160 @@ impl Frame {
             [SCORE_THREADS, 1, 1],
             1,
         )
+    }
+}
+
+/// Reusable device scratch buffers for single-row Metal tail reductions (`12,604 B` total),
+/// allowing step runners to chain `argmax`, `shortlist`, `shortlist_mass`, and `row_score_batch`
+/// into the same command buffer as the output head.
+pub(crate) struct TailScratch {
+    argmax_parts: DeviceBuffer,
+    argmax_out: DeviceBuffer,
+    shortlist_parts: DeviceBuffer,
+    shortlist_out: DeviceBuffer,
+    mass_out: DeviceBuffer,
+    dummy_mask: DeviceBuffer,
+    score_sel: DeviceBuffer,
+    score_out: DeviceBuffer,
+}
+
+impl TailScratch {
+    pub(crate) fn new(ctx: &MetalContext) -> Result<Self, EngError> {
+        Ok(Self {
+            argmax_parts: ctx.allocate(ARGMAX_PARTS_BYTES)?,
+            argmax_out: ctx.allocate(ARGMAX_RESULT_BYTES)?,
+            shortlist_parts: ctx.allocate(SHORTLIST_PARTS_BYTES)?,
+            shortlist_out: ctx.allocate(SHORTLIST_RESULT_BYTES)?,
+            mass_out: ctx.allocate(MASS_BYTES)?,
+            dummy_mask: ctx.allocate(4)?,
+            score_sel: ctx.allocate(4)?,
+            score_out: ctx.allocate(ROW_SCORE_BYTES)?,
+        })
+    }
+
+    pub(crate) fn encode_argmax(
+        &self,
+        frame: &mut Frame,
+        logits: DeviceRange<'_>,
+        n: usize,
+    ) -> Result<(), EngError> {
+        frame.argmax_f32(
+            logits,
+            self.argmax_parts.range(0, ARGMAX_PARTS_BYTES)?,
+            self.argmax_out.range(0, ARGMAX_RESULT_BYTES)?,
+            n,
+        )
+    }
+
+    pub(crate) fn read_argmax(&self, n: usize) -> Result<u32, EngError> {
+        let bytes: [u8; ARGMAX_RESULT_BYTES] = self
+            .argmax_out
+            .read(0, ARGMAX_RESULT_BYTES)?
+            .try_into()
+            .expect("argmax result size");
+        decode_argmax_pair(&bytes, n)
+    }
+
+    pub(crate) fn encode_shortlist(
+        &self,
+        frame: &mut Frame,
+        logits: DeviceRange<'_>,
+        n: usize,
+        with_mass: bool,
+        inv_temp: f32,
+    ) -> Result<(), EngError> {
+        let _ = check_vocab(n)?;
+        if with_mass && (!inv_temp.is_finite() || inv_temp <= 0.0) {
+            return Err(EngError::BadRequest(format!(
+                "metal shortlist mass inv_temp must be finite and > 0, got {inv_temp}"
+            )));
+        }
+        let mask_range = self.dummy_mask.range(0, 4)?;
+        let out_range = self.shortlist_out.range(0, SHORTLIST_RESULT_BYTES)?;
+        frame.shortlist_f32(
+            logits,
+            mask_range,
+            self.shortlist_parts.range(0, SHORTLIST_PARTS_BYTES)?,
+            out_range,
+            n,
+            false,
+        )?;
+        if with_mass {
+            frame.shortlist_mass_f32(
+                logits,
+                mask_range,
+                out_range,
+                self.mass_out.range(0, MASS_BYTES)?,
+                n,
+                false,
+                inv_temp,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_shortlist(&self, n: usize) -> Result<Vec<(u32, f32)>, EngError> {
+        let bytes: [u8; SHORTLIST_RESULT_BYTES] = self
+            .shortlist_out
+            .read(0, SHORTLIST_RESULT_BYTES)?
+            .try_into()
+            .expect("shortlist result size");
+        decode_shortlist(&bytes, n)
+    }
+
+    pub(crate) fn read_shortlist_with_mass(
+        &self,
+        n: usize,
+    ) -> Result<(Vec<(u32, f32)>, f64), EngError> {
+        let out_bytes: [u8; SHORTLIST_RESULT_BYTES] = self
+            .shortlist_out
+            .read(0, SHORTLIST_RESULT_BYTES)?
+            .try_into()
+            .expect("shortlist result size");
+        let mass_bytes: [u8; MASS_BYTES] = self
+            .mass_out
+            .read(0, MASS_BYTES)?
+            .try_into()
+            .expect("mass result size");
+        Ok((
+            decode_shortlist(&out_bytes, n)?,
+            decode_mass_ds(&mass_bytes),
+        ))
+    }
+
+    pub(crate) fn encode_row_score(
+        &self,
+        frame: &mut Frame,
+        logits: DeviceRange<'_>,
+        selected: u32,
+        n: usize,
+    ) -> Result<(), EngError> {
+        let _ = check_vocab(n)?;
+        if n < 2 || selected as usize >= n {
+            return Err(EngError::BadRequest(format!(
+                "metal row score needs n >= 2 and selected ({selected}) < n ({n})"
+            )));
+        }
+        // Host write requires no in-flight command buffer referencing `score_sel`; callers invoke
+        // this only after the previous frame has drained.
+        self.score_sel.write(0, &selected.to_le_bytes())?;
+        frame.row_score_batch_f32(
+            logits,
+            self.score_sel.range(0, 4)?,
+            self.score_out.range(0, ROW_SCORE_BYTES)?,
+            n,
+            n,
+            1,
+        )
+    }
+
+    pub(crate) fn read_row_score(&self, n: usize) -> Result<CompactRow, EngError> {
+        let bytes: [u8; ROW_SCORE_BYTES] = self
+            .score_out
+            .read(0, ROW_SCORE_BYTES)?
+            .try_into()
+            .expect("row score result size");
+        decode_row_score(&bytes, n)
     }
 }
 

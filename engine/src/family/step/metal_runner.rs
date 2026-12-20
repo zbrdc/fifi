@@ -26,8 +26,11 @@ use crate::family::flint::recipe::{ARCH as FLINT_ARCH, FlintGgufSpec};
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::muse_glimmer::{ARCH as MUSE_GLIMMER_ARCH, MuseGlimmerGgufSpec};
 use crate::family::qwen::recipe as qwen_recipe;
-use crate::family::session::{Kept, TokenStepper};
+use crate::family::sampler::Sampler;
+use crate::family::scoring::CompactRow;
+use crate::family::session::{Kept, TokenStepper, sample_logits};
 use crate::family::yarn_policy::{self, YarnPolicy};
+use crate::kernels::metal::resident::tail_reduce::{SHORTLIST_K, TailScratch};
 use crate::kernels::metal::{
     DeviceBuffer as MetalBuffer, MetalContext, MetalFrame, MetalWeights, WeightMap,
 };
@@ -70,6 +73,7 @@ fn read_u32_word(buffer: &MetalBuffer) -> Result<u32, EngError> {
 pub(crate) struct MetalStepRunner {
     ctx: MetalContext,
     frame: MetalFrame,
+    tail: TailScratch,
     weights: MetalWeights,
     layers: Vec<Layer>,
     delta_dims: Option<delta::Dims>,
@@ -297,9 +301,11 @@ impl MetalStepRunner {
         let state = State::from_layout(&alloc, &state_layout)?;
 
         let frame = MetalFrame::new(ctx.frame());
+        let tail = TailScratch::new(&ctx)?;
         let runner = Self {
             ctx,
             frame,
+            tail,
             weights,
             layers,
             delta_dims: Some(delta_dims),
@@ -470,9 +476,11 @@ impl MetalStepRunner {
         let state = State::from_layout(&alloc, &state_layout)?;
 
         let frame = MetalFrame::new(ctx.frame());
+        let tail = TailScratch::new(&ctx)?;
         let runner = Self {
             ctx,
             frame,
+            tail,
             weights,
             layers,
             delta_dims: None,
@@ -630,9 +638,11 @@ impl MetalStepRunner {
         let state = State::from_layout(&alloc, &state_layout)?;
 
         let frame = MetalFrame::new(ctx.frame());
+        let tail = TailScratch::new(&ctx)?;
         let runner = Self {
             ctx,
             frame,
+            tail,
             weights,
             layers,
             delta_dims: None,
@@ -967,9 +977,11 @@ impl MetalStepRunner {
         let state = State::from_layout(&alloc, &state_layout)?;
 
         let frame = MetalFrame::new(ctx.frame());
+        let tail = TailScratch::new(&ctx)?;
         let runner = Self {
             ctx,
             frame,
+            tail,
             weights,
             layers,
             delta_dims: None,
@@ -1516,8 +1528,9 @@ impl MetalStepRunner {
         Ok(())
     }
 
-    /// Runs one token at `pos` through the trunk and output head, returning the full logits row.
-    pub(crate) fn decode_logits(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, EngError> {
+    /// Enqueues one token at `pos` through the trunk and output head into `self.frame`,
+    /// leaving the resulting row in `self.core.logits` without draining the command buffer.
+    fn enqueue_decode_to_logits(&mut self, token: u32, pos: usize) -> Result<(), EngError> {
         if pos >= self.cache_rows {
             return Err(EngError::BadRequest(format!(
                 "{}: decode position {pos} exceeds cache_rows {}",
@@ -1533,22 +1546,29 @@ impl MetalStepRunner {
             .write(0, &((pos + 1) as i32).to_le_bytes())?;
         self.core.resid[0].write(0, &f32_bytes(&row))?;
         walk::visits(&mut Walk(self), 1, pos, |_, _| Ok(()))?;
-        {
-            let io = self.io(false);
-            let cur = self.core.cur.get();
-            let x = self.core.resid[cur].range(0, self.hidden * 4)?;
-            let head = Head {
-                norm: Some(io.raw("output_norm.weight")?),
-                eps: self.eps,
-                weight: HeadWeight::Native(io.native("output.weight")?),
-                softcap: self.final_softcap,
-                normed: self.core.normed_rows(),
-                logits: &self.core.logits,
-            };
-            head.logits(&io, x)?;
-        }
+        let io = self.io(false);
+        let cur = self.core.cur.get();
+        let x = self.core.resid[cur].range(0, self.hidden * 4)?;
+        let head = Head {
+            norm: Some(io.raw("output_norm.weight")?),
+            eps: self.eps,
+            weight: HeadWeight::Native(io.native("output.weight")?),
+            softcap: self.final_softcap,
+            normed: self.core.normed_rows(),
+            logits: &self.core.logits,
+        };
+        head.logits(&io, x)
+    }
+
+    fn drain_and_check(&self) -> Result<(), EngError> {
         self.frame.drain()?;
-        self.check_status_words()?;
+        self.check_status_words()
+    }
+
+    /// Runs one token at `pos` through the trunk and output head, returning the full logits row.
+    pub(crate) fn decode_logits(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, EngError> {
+        self.enqueue_decode_to_logits(token, pos)?;
+        self.drain_and_check()?;
         let logits = read_f32(&self.core.logits, self.vocab)?;
         if let Some((idx, &val)) = logits.iter().enumerate().find(|(_, v)| !v.is_finite()) {
             return Err(EngError::Backend {
@@ -1559,19 +1579,93 @@ impl MetalStepRunner {
         Ok(logits)
     }
 
-    /// Runs one decode step at `pos` and returns `(argmax_id, max_logit)` with lowest-id
-    /// tie-breaking.
-    pub(crate) fn decode_greedy(&mut self, token: u32, pos: usize) -> Result<(u32, f32), EngError> {
-        let logits = self.decode_logits(token, pos)?;
-        let mut best_id = 0usize;
-        let mut best_val = f32::NEG_INFINITY;
-        for (idx, &val) in logits.iter().enumerate() {
-            if val > best_val {
-                best_val = val;
-                best_id = idx;
-            }
+    /// Runs one decode step at `pos` and chains resident `argmax_f32` into the same Metal frame,
+    /// reading back only the 8-byte `(best_id, status)` pair.
+    pub(crate) fn decode_greedy_id(
+        &mut self,
+        token: u32,
+        pos: usize,
+        vocab: usize,
+    ) -> Result<u32, EngError> {
+        self.run_greedy_id_device(token, pos, vocab)?;
+        self.tail.read_argmax(vocab)
+    }
+
+    fn run_tail_device(
+        &mut self,
+        token: u32,
+        pos: usize,
+        vocab: usize,
+        encode: impl FnOnce(
+            &TailScratch,
+            &mut crate::kernels::metal::Frame,
+            crate::kernels::metal::DeviceRange<'_>,
+        ) -> Result<(), EngError>,
+    ) -> Result<(), EngError> {
+        if vocab == 0 || vocab > self.vocab {
+            return Err(EngError::BadRequest(format!(
+                "{}: tail reduction vocabulary {vocab} is outside 1..={}",
+                self.family, self.vocab
+            )));
         }
-        Ok((best_id as u32, best_val))
+        let step = (|| {
+            self.enqueue_decode_to_logits(token, pos)?;
+            let logits = self.core.logits.range(0, vocab * 4)?;
+            encode(&self.tail, &mut self.frame.borrow_mut(), logits)
+        })();
+        if let Err(err) = step {
+            let _ = self.frame.drain();
+            return Err(err);
+        }
+        self.drain_and_check()
+    }
+
+    fn run_greedy_id_device(
+        &mut self,
+        token: u32,
+        pos: usize,
+        vocab: usize,
+    ) -> Result<(), EngError> {
+        self.run_tail_device(token, pos, vocab, |tail, frame, logits| {
+            tail.encode_argmax(frame, logits, vocab)
+        })
+    }
+
+    /// Runs one decode step at `pos` and returns `(argmax_id, max_logit)` with lowest-id
+    /// tie-breaking using resident `argmax_f32` (8 B pair + 4 B winning logit = 12 B readback).
+    pub(crate) fn decode_greedy(&mut self, token: u32, pos: usize) -> Result<(u32, f32), EngError> {
+        let best_id = self.decode_greedy_id(token, pos, self.vocab)?;
+        let raw = self.core.logits.read(best_id as usize * 4, 4)?;
+        let best_val = f32::from_le_bytes(raw[..4].try_into().map_err(|_| EngError::Backend {
+            operation: "metal decode greedy",
+            message: "short winning-logit read".to_owned(),
+        })?);
+        Ok((best_id, best_val))
+    }
+
+    fn run_compact_row_device(
+        &mut self,
+        token: u32,
+        pos: usize,
+        selected: u32,
+        vocab: usize,
+    ) -> Result<(), EngError> {
+        self.run_tail_device(token, pos, vocab, |tail, frame, logits| {
+            tail.encode_row_score(frame, logits, selected, vocab)
+        })
+    }
+
+    fn run_shortlist_device(
+        &mut self,
+        token: u32,
+        pos: usize,
+        vocab: usize,
+        with_mass: bool,
+        inv_temp: f32,
+    ) -> Result<(), EngError> {
+        self.run_tail_device(token, pos, vocab, |tail, frame, logits| {
+            tail.encode_shortlist(frame, logits, vocab, with_mass, inv_temp)
+        })
     }
 }
 
@@ -1768,6 +1862,109 @@ impl TokenStepper for MetalTokenStepper {
         let out = self.checked(res)?;
         self.fed += 1;
         Ok(out)
+    }
+
+    fn supports_compact_scoring(&self) -> bool {
+        self.runner.vocab >= 2
+    }
+
+    fn compact_row(
+        &mut self,
+        token: u32,
+        selected: u32,
+        sampler_vocab: usize,
+    ) -> Result<Option<CompactRow>, EngError> {
+        crate::family::scoring::check_compact_row_token(
+            self.runner.vocab,
+            sampler_vocab,
+            selected,
+        )?;
+        if usize::try_from(token)
+            .ok()
+            .is_none_or(|token_idx| token_idx >= self.runner.vocab)
+        {
+            return Err(EngError::BadRequest(format!(
+                "score: input token {token} is outside the {}-id vocabulary",
+                self.runner.vocab
+            )));
+        }
+        if self.fed >= self.runner.cache_rows {
+            return Err(EngError::BadRequest(format!(
+                "{}: decode position {} exceeds cache_rows {}",
+                self.runner.family, self.fed, self.runner.cache_rows
+            )));
+        }
+        self.begin();
+        let stepped = self
+            .runner
+            .run_compact_row_device(token, self.fed, selected, sampler_vocab);
+        self.checked(stepped)?;
+        self.fed += 1;
+        let row = self.runner.tail.read_row_score(sampler_vocab);
+        self.checked(row).map(Some)
+    }
+
+    fn next_token(
+        &mut self,
+        token: u32,
+        sampler: &mut Sampler,
+        sampler_vocab: usize,
+    ) -> Result<u32, EngError> {
+        if (1..=self.runner.vocab).contains(&sampler_vocab)
+            && self.fed < self.runner.cache_rows
+            && (token as usize) < self.runner.vocab
+        {
+            if sampler.can_take_device_greedy(true, false) {
+                self.begin();
+                let stepped = self
+                    .runner
+                    .run_greedy_id_device(token, self.fed, sampler_vocab);
+                self.checked(stepped)?;
+                self.fed += 1;
+                let picked = self.runner.tail.read_argmax(sampler_vocab);
+                let picked = self.checked(picked)?;
+                let accepted = sampler.accept_device_greedy(picked);
+                self.checked(accepted)?;
+                return Ok(picked);
+            }
+            if !sampler.is_grammar_mask_active()
+                && sampler.can_take_device_shortlist(SHORTLIST_K as u32)
+            {
+                let open_draw = sampler.open_draw_on_device();
+                let inv_temp = (1.0 / sampler.params().temperature()) as f32;
+                self.begin();
+                let stepped = self.runner.run_shortlist_device(
+                    token,
+                    self.fed,
+                    sampler_vocab,
+                    open_draw,
+                    inv_temp,
+                );
+                self.checked(stepped)?;
+                self.fed += 1;
+                let picked = if open_draw {
+                    let read = self.runner.tail.read_shortlist_with_mass(sampler_vocab);
+                    let (candidates, mass) = self.checked(read)?;
+                    let logits_buf = &self.runner.core.logits;
+                    sampler.sample_open_shortlist(&candidates, sampler_vocab, mass, || {
+                        read_f32(logits_buf, sampler_vocab)
+                    })
+                } else {
+                    let read = self.runner.tail.read_shortlist(sampler_vocab);
+                    let candidates = self.checked(read)?;
+                    sampler.sample_shortlist(&candidates, sampler_vocab)
+                };
+                let picked = self.checked(picked)?;
+                if sampler.is_constrained() {
+                    let observed = sampler.observe_external_token(picked);
+                    self.checked(observed)?;
+                }
+                return Ok(picked);
+            }
+        }
+        let logits = self.logits(token)?;
+        let drawn = sample_logits(Self::OPERATION, &logits, sampler, sampler_vocab);
+        self.checked(drawn)
     }
 
     fn fed(&self) -> usize {
@@ -2214,9 +2411,10 @@ mod tests {
 
         let tokens: Vec<String> = (0..vocab).map(|i| format!("tok_{i}")).collect();
         let mut kv = Vec::new();
-        let kv_count = 20u64;
+        let kv_count = 21u64;
         write_kv_str(&mut kv, "general.architecture", "qwen35moe");
         write_kv_u32(&mut kv, "general.alignment", 32);
+        write_kv_u32(&mut kv, "general.file_type", 7);
         write_kv_u32(&mut kv, "qwen35moe.block_count", 2);
         write_kv_u32(&mut kv, "qwen35moe.full_attention_interval", 2);
         write_kv_u32(&mut kv, "qwen35moe.context_length", 1024);
@@ -2323,6 +2521,102 @@ mod tests {
         );
         stepper.reset().expect("stepper reset");
         assert_eq!(stepper.fed(), 0);
+
+        // Resident tail-reduction parity on MetalTokenStepper: decode_greedy (8+4 B), compact_row
+        // (60 B), greedy next_token (8 B after margin latch), bounded top_k=5 (176 B), and open
+        // top_k=0 (240 B with mass certificate) must match host references on identical inputs.
+        use crate::family::sampler::SamplingParams;
+        use crate::family::scoring::{float_within, score_row};
+
+        let vocab = stepper.runner.vocab();
+        let host_logits = stepper.logits(prompt[0]).expect("host ref logits");
+        let (host_best_id, host_best_val) = host_logits
+            .iter()
+            .enumerate()
+            .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
+                if v > bv { (i, v) } else { (bi, bv) }
+            });
+        stepper.reset().expect("reset greedy");
+        let (gpu_best_id, gpu_best_val) = stepper
+            .runner
+            .decode_greedy(prompt[0], 0)
+            .expect("decode_greedy");
+        assert_eq!(gpu_best_id, host_best_id as u32);
+        assert_eq!(gpu_best_val.to_bits(), host_best_val.to_bits());
+
+        // compact_row (60 B) matches host score_row (and enables include_prompt_logprobs).
+        assert!(stepper.supports_compact_scoring());
+        stepper.reset().expect("reset compact");
+        assert!(matches!(
+            stepper.compact_row(prompt[0], vocab as u32, vocab),
+            Err(EngError::BadRequest(_))
+        ));
+        assert_eq!(stepper.fed(), 0, "pre-step refusal must not advance fed");
+        let got_score = stepper
+            .compact_row(prompt[0], 7, vocab)
+            .expect("compact_row ok")
+            .expect("compact_row Some")
+            .into_token_score(0, 7, 5)
+            .expect("into_token_score");
+        let want_score = score_row(0, &host_logits, vocab, 7, 5).expect("host score_row");
+        assert_eq!(got_score.argmax, want_score.argmax);
+        assert_eq!(got_score.runner_up, want_score.runner_up);
+        assert!(float_within(got_score.logprob, want_score.logprob, 1e-5));
+        assert!(float_within(got_score.entropy, want_score.entropy, 1e-5));
+        assert!(float_within(got_score.margin, want_score.margin, 1e-5));
+        assert_eq!(got_score.top_logprobs.len(), want_score.top_logprobs.len());
+        for (g, w) in got_score.top_logprobs.iter().zip(&want_score.top_logprobs) {
+            assert_eq!(g.token, w.token);
+            assert!(float_within(g.logprob, w.logprob, 1e-5));
+        }
+
+        // Greedy next_token latches margin on token 0, then runs 8 B device argmax on tokens 1..=2.
+        let mut s_ref = Sampler::new(SamplingParams::greedy(), 17);
+        let mut ref_seq = Vec::new();
+        stepper.reset().expect("reset greedy ref");
+        let mut ref_tok = prompt[0];
+        for _ in 0..3 {
+            let row = stepper.logits(ref_tok).expect("ref logits");
+            ref_tok = sample_logits("cpu ref", &row, &mut s_ref, vocab).expect("ref greedy draw");
+            ref_seq.push(ref_tok);
+        }
+        let mut s_gpu = Sampler::new(SamplingParams::greedy(), 17);
+        let mut gpu_seq = Vec::new();
+        stepper.reset().expect("reset greedy stepper");
+        let mut gpu_tok = prompt[0];
+        for _ in 0..3 {
+            gpu_tok = stepper
+                .next_token(gpu_tok, &mut s_gpu, vocab)
+                .expect("gpu greedy next_token");
+            gpu_seq.push(gpu_tok);
+        }
+        assert_eq!(gpu_seq, ref_seq);
+        assert_eq!(s_gpu.first_top2_margin(), s_ref.first_top2_margin());
+
+        // Verify exact parity for bounded top_k=5 (176 B), open top_k=0 (240 B), and top_k=21
+        // host fallthrough (including RNG state equality and open_draws counter increment).
+        for (top_k, expect_open_draw) in [(5, false), (0, true), (21, false)] {
+            let params = SamplingParams::new(0.8, 1.0, top_k).expect("sampling params");
+            stepper.reset().expect("reset sampled stepper");
+            let mut s_dev = Sampler::new(params, 1234);
+            let mut s_cpu = Sampler::new(params, 1234);
+            let draws_before = crate::family::sampler::open_draws::counts().0;
+            let dev_tok = stepper
+                .next_token(prompt[0], &mut s_dev, vocab)
+                .expect("device shortlist next_token");
+            let draws_after = crate::family::sampler::open_draws::counts().0;
+            if expect_open_draw {
+                assert!(
+                    draws_after > draws_before,
+                    "top_k=0 must route through open_draws device shortlist"
+                );
+            }
+            let cpu_tok =
+                sample_logits("cpu ref", &host_logits, &mut s_cpu, vocab).expect("host ref draw");
+            assert_eq!(dev_tok, cpu_tok, "params={params:?}");
+            assert_eq!(s_dev.rng_state(), s_cpu.rng_state(), "rng params={params:?}");
+            assert_eq!(s_dev.first_top2_margin(), s_cpu.first_top2_margin());
+        }
     }
 
     fn write_synthetic_mellum_gguf(path: &Path) {

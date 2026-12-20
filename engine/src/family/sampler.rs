@@ -1306,8 +1306,12 @@ impl Sampler {
     /// Draws from the complete stable top-20 of a device-validated finite vocabulary.
     /// The original f64 weight and SplitMix64 walk keep the full-row sampler's token stream.
     #[cfg_attr(
-        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
-        expect(dead_code, reason = "used by the CUDA device shortlist")
+        not(any(
+            test,
+            all(feature = "native-cuda", target_os = "linux"),
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        expect(dead_code, reason = "used by the CUDA and Metal device shortlist")
     )]
     pub(crate) fn sample_shortlist(
         &mut self,
@@ -1342,6 +1346,28 @@ impl Sampler {
         }));
         self.capture = Some(std::sync::Arc::clone(&handle));
         handle
+    }
+
+    /// Whether an accelerator shortlist path may draw directly from the top-`max_k` logits on
+    /// device (or top-`max_k` plus softmax-mass certificate for open-vocabulary `top_k == 0` with
+    /// a finite positive `f32` inverse temperature).
+    pub(crate) fn can_take_device_shortlist(&self, max_k: u32) -> bool {
+        if self.capture_armed()
+            || self.is_greedy()
+            || self.has_logits_modifiers()
+            || self.wants_logprobs()
+        {
+            return false;
+        }
+        let params = self.params();
+        if (1..=max_k).contains(&params.top_k()) {
+            return true;
+        }
+        if self.open_draw_on_device() {
+            let inv_temp = (1.0 / params.temperature()) as f32;
+            return inv_temp.is_finite() && inv_temp > 0.0;
+        }
+        false
     }
 
     /// Whether an accelerator greedy path may select the next token directly on the device
@@ -1438,8 +1464,12 @@ impl Sampler {
     /// The validation, weights, and generator use are identical, so the compact token
     /// stream is unchanged.
     #[cfg_attr(
-        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
-        expect(dead_code, reason = "used by the CUDA device shortlist")
+        not(any(
+            test,
+            all(feature = "native-cuda", target_os = "linux"),
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        expect(dead_code, reason = "used by the CUDA and Metal device shortlist")
     )]
     pub(crate) fn sample_shortlist_observed(
         &mut self,
@@ -1498,21 +1528,17 @@ impl Sampler {
         not(any(test, all(feature = "native-cuda", target_os = "linux"))),
         allow(
             dead_code,
-            reason = "used by the CUDA device samplers and shared step verify adapter"
+            reason = "used by the CUDA and Metal device samplers and shared step verify adapter"
         )
     )]
     pub(crate) fn capture_armed(&self) -> bool {
         self.capture.is_some()
     }
 
-    /// Whether a CUDA step may answer this sampler's draw from the device shortlist and the
+    /// Whether a device step may answer this sampler's draw from the device shortlist and the
     /// softmax mass of the row ([`Sampler::sample_open_shortlist`]): an open-vocabulary draw
     /// (`top_k` 0) at a positive temperature, with no capture armed (an armed sampler records the
     /// full candidate list, which only the host walk has).
-    #[cfg_attr(
-        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
-        expect(dead_code, reason = "used by the CUDA device sampler")
-    )]
     pub(crate) fn open_draw_on_device(&self) -> bool {
         self.capture.is_none()
             && !self.is_grammar_mask_active()
@@ -1530,8 +1556,12 @@ impl Sampler {
     /// the host walk answers with the same unit, so the token stream equals the host sampler's
     /// for every seed. `mass` is the device sum of `exp((logit - top) / temperature)`.
     #[cfg_attr(
-        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
-        expect(dead_code, reason = "used by the CUDA device sampler")
+        not(any(
+            test,
+            all(feature = "native-cuda", target_os = "linux"),
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        expect(dead_code, reason = "used by the CUDA and Metal device sampler")
     )]
     pub(crate) fn sample_open_shortlist(
         &mut self,
@@ -1649,8 +1679,12 @@ fn open_pick(params: SamplingParams, ranked: &[(u32, f32)], mass: f64, unit: f64
 /// Process-wide counts of open-vocabulary draws answered from the device shortlist and of those
 /// that read the full row, logged once per 4,096 draws.
 #[cfg_attr(
-    not(any(test, all(feature = "native-cuda", target_os = "linux"))),
-    expect(dead_code, reason = "used by the CUDA device sampler")
+    not(any(
+        test,
+        all(feature = "native-cuda", target_os = "linux"),
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    expect(dead_code, reason = "used by the CUDA and Metal device samplers")
 )]
 pub(crate) mod open_draws {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2079,8 +2113,12 @@ fn keep_min_p(keep: &mut [bool], weights: &[f64], min_p: f64) {
 /// [`Sampler::sample_shortlist`] applies before it draws, so that the K-row window can apply it to a
 /// record when it reads the report instead of when a draw meets a corrupt entry.
 #[cfg_attr(
-    not(any(test, all(feature = "native-cuda", target_os = "linux"))),
-    expect(dead_code, reason = "used by the CUDA device shortlist")
+    not(any(
+        test,
+        all(feature = "native-cuda", target_os = "linux"),
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    expect(dead_code, reason = "used by the CUDA and Metal device shortlist")
 )]
 pub(crate) fn check_shortlist(ranked: &[(u32, f32)], vocab: usize) -> Result<(), EngError> {
     if vocab == 0 || u32::try_from(vocab).is_err() || ranked.len() != vocab.min(20) {

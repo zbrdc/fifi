@@ -343,22 +343,7 @@ impl Tail {
 /// `1..=20`) or the top-20 shortlist with softmax-mass certificate (for open-vocabulary `top_k == 0`
 /// with a finite positive f32 inverse temperature).
 pub(crate) fn can_shortlist_sample(sampler: &Sampler) -> bool {
-    if sampler.capture_armed()
-        || sampler.is_greedy()
-        || sampler.has_logits_modifiers()
-        || sampler.wants_logprobs()
-    {
-        return false;
-    }
-    let params = sampler.params();
-    if (1..=shortlist::K as u32).contains(&params.top_k()) {
-        return true;
-    }
-    if sampler.open_draw_on_device() {
-        let inv_temp = (1.0 / params.temperature()) as f32;
-        return inv_temp.is_finite() && inv_temp > 0.0;
-    }
-    false
+    sampler.can_take_device_shortlist(shortlist::K as u32)
 }
 
 /// Encodes f32 values as little-endian bytes.

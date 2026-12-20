@@ -30,10 +30,6 @@ pub(crate) mod row_add;
 pub(crate) mod short_conv;
 pub(crate) mod softcap;
 pub(crate) mod swiglu_rows;
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "staged for MetalStepRunner tail-reduction wiring")
-)]
 pub(crate) mod tail_reduce;
 
 /// The alignment Metal requires of a bound buffer range.
