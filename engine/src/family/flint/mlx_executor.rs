@@ -43,6 +43,7 @@ pub(super) struct FlintExecutor {
     pub(super) prefix: PrefixStore<PrefixSnapshot, FlintPath>,
     pub(super) disk: Option<HostStoreDisk>,
     pub(super) disk_frame_rows: Option<usize>,
+    pub(super) resource_ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
     prefix_tier: PrefixTier,
     pub(super) model: Model,
     pub(super) prefill_piece: usize,
@@ -231,6 +232,14 @@ impl FlintExecutor {
             prefill_piece,
             memory,
         );
+        let streaming = model.streamed_expert_bytes != 0;
+        let resource_ledger =
+            crate::family::mem::resource_ledger::ResourceLedger::from_current_mac_split(
+                model.source.mlx_weight_bytes(streaming),
+                model.source.mlx_weight_bytes(false),
+                model.cached_expert_bytes,
+                streaming,
+            );
         let mut executor = Self {
             model,
             prefill_piece,
@@ -249,6 +258,7 @@ impl FlintExecutor {
             prefix: PrefixStore::with_limits(PREFIX_STORE_LIMITS),
             disk: None,
             disk_frame_rows: None,
+            resource_ledger,
             prefix_tier: PrefixTier::default(),
             prefix_hit: PrefixHit::Miss,
             prefix_uncached_shared: 0,
@@ -879,6 +889,12 @@ impl ExecutorOps for FlintExecutor {
             None,
             scope,
         );
+    }
+
+    fn resource_ledger_arc(
+        &self,
+    ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
+        Some(Arc::clone(&self.resource_ledger))
     }
 
     fn shared_disk_budget(&mut self) -> Option<Arc<SharedDiskBudget>> {

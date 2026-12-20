@@ -233,6 +233,7 @@ impl FlintExecutor {
             PREFIX_STORE_LIMITS.roots + PREFIX_STORE_LIMITS.entries,
         );
         if let Some(disk) = self.disk.as_mut() {
+            disk.attach_resource_ledger(&self.resource_ledger);
             crate::family::mlx_budget::init_single_session_disk_mode(disk);
             crate::family::mlx_budget::log_snapshot_format(TIER_LABEL, frame_rows);
         }

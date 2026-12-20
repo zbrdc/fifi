@@ -380,6 +380,7 @@ impl Q36Executor {
             limits.roots + limits.entries,
         );
         if let Some(disk) = self.disk.as_mut() {
+            disk.attach_resource_ledger(&self.resource_ledger);
             disk.set_single_session_mode(self.max_seqs <= 1);
             let format_desc = match (canonical, frame_rows) {
                 (true, Some(rows)) => format!(

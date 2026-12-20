@@ -5864,6 +5864,88 @@ impl ResourceLedger {
         ledger
     }
 
+    /// Builds a unified-memory [`ResourceLedger`] from [`crate::family::mem::mac_memory`] without
+    /// double-counting shared RAM across host and Metal working-set views.
+    ///
+    /// Uses `metal_bytes_override` when a caller (such as a `native-metal` runner built without
+    /// `native-mlx`) already queried Metal's recommended working set. Falls back to
+    /// [`Self::host_arc`] when `mac_memory()` returns `None`.
+    #[cfg(all(
+        target_os = "macos",
+        target_arch = "aarch64",
+        any(feature = "native-metal", feature = "native-mlx")
+    ))]
+    pub(crate) fn from_current_mac(
+        metal_bytes_override: Option<u64>,
+        dense_weight_bytes: u64,
+        experts: Option<ExpertBytes>,
+        streaming_experts: bool,
+        kv_backed_bytes: u64,
+        workspace_bytes: u64,
+    ) -> Arc<Self> {
+        Self::from_mac_option(
+            crate::family::mem::mac_memory(),
+            metal_bytes_override,
+            dense_weight_bytes,
+            experts,
+            streaming_experts,
+            kv_backed_bytes,
+            workspace_bytes,
+        )
+    }
+
+    /// Builds a unified-memory [`ResourceLedger`] from a `(dense_bytes, total_weight_bytes, stage_bytes)`
+    /// split when routed experts stream from disk.
+    #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn from_current_mac_split(
+        dense_bytes: u64,
+        total_weight_bytes: u64,
+        cached_expert_bytes: u64,
+        streaming: bool,
+    ) -> Arc<Self> {
+        let experts = streaming.then(|| ExpertBytes {
+            total_bytes: total_weight_bytes.saturating_sub(dense_bytes),
+            stage_bytes: cached_expert_bytes,
+        });
+        Self::from_current_mac(None, dense_bytes, experts, streaming, 0, 0)
+    }
+
+    #[cfg(any(
+        test,
+        all(
+            target_os = "macos",
+            target_arch = "aarch64",
+            any(feature = "native-metal", feature = "native-mlx")
+        )
+    ))]
+    fn from_mac_option(
+        memory: Option<MacMemory>,
+        metal_bytes_override: Option<u64>,
+        dense_weight_bytes: u64,
+        experts: Option<ExpertBytes>,
+        streaming_experts: bool,
+        kv_backed_bytes: u64,
+        workspace_bytes: u64,
+    ) -> Arc<Self> {
+        let Some(mut mac) = memory else {
+            return Self::host_arc();
+        };
+        if let Some(bytes) = metal_bytes_override.filter(|&b| b > 0) {
+            mac.metal_bytes = Some(bytes);
+        }
+        Arc::new(Self::from_mac_memory(MacUnifiedLedgerInput {
+            mac,
+            dense_weight_bytes,
+            experts,
+            streaming_experts,
+            kv_logical_bytes: kv_backed_bytes,
+            kv_backed_bytes,
+            kv_occupied_bytes: kv_backed_bytes,
+            workspace_bytes,
+            available_bytes: None,
+        }))
+    }
+
     /// Constructs a discrete-GPU [`ResourceLedger`] from a startup [`TierReceipt`].
     #[allow(
         dead_code,
@@ -8142,6 +8224,50 @@ mod tests {
         );
         assert_eq!(tegra_snap.effective_physical.static_reserve_bytes, 2 * GIB);
         assert_eq!(tegra_snap.effective_physical.external_usage_bytes, GIB);
+    }
+
+    #[test]
+    fn from_mac_option_applies_metal_override_and_falls_back_to_host_arc() {
+        let mac = MacMemory {
+            physical_bytes: 36 * GIB,
+            metal_bytes: None,
+            ceiling_bytes: None,
+        };
+        let ledger = ResourceLedger::from_mac_option(
+            Some(mac),
+            Some(28 * GIB),
+            2 * GIB,
+            Some(ExpertBytes {
+                total_bytes: 18 * GIB,
+                stage_bytes: 512 * MIB,
+            }),
+            true,
+            256 * MIB,
+            128 * MIB,
+        );
+        let snap = ledger.snapshot();
+        assert_eq!(snap.topology.total_physical_capacity_bytes(), 36 * GIB);
+        assert_eq!(snap.topology.accelerator_budget_bytes(), 28 * GIB);
+        assert_eq!(
+            snap.domain(PhysicalMemoryDomain::DiscreteDevice),
+            ResourceMetrics::default()
+        );
+        assert_eq!(
+            snap.domain(PhysicalMemoryDomain::HostRam),
+            ResourceMetrics::default()
+        );
+        assert_eq!(
+            snap.effective_physical.backed_bytes,
+            2 * GIB + 512 * MIB + 256 * MIB + 128 * MIB
+        );
+
+        let fallback = ResourceLedger::from_mac_option(None, Some(28 * GIB), 0, None, false, 0, 0);
+        assert_eq!(
+            fallback
+                .snapshot()
+                .domain(PhysicalMemoryDomain::UnifiedMemory),
+            ResourceMetrics::default()
+        );
     }
 
     #[test]

@@ -160,6 +160,7 @@ pub(crate) struct Q36Executor {
     canonical_disk: bool,
     /// Load-constant `PageChunk` frame height when incremental persistence is active.
     framed_disk_rows: Option<usize>,
+    resource_ledger: std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
     /// The tier facts of the last restore, for `prefix_report`.
     prefix_tier: PrefixTier,
     decoder: ResidentDecoder<'static>,
@@ -1133,11 +1134,21 @@ impl Q36Executor {
             first_logits: None,
             _fixed_state: fixed_state,
         };
+        let resource_ledger =
+            crate::family::mem::resource_ledger::ResourceLedger::from_current_mac(
+                None,
+                decoder.weights.byte_len()?,
+                None,
+                false,
+                fixed_state_bytes,
+                0,
+            );
         let mut executor = Self {
             prefix: PrefixSlot::with_limits(rules.prefix_store),
             disk: None,
             canonical_disk: false,
             framed_disk_rows: None,
+            resource_ledger,
             prefix_tier: PrefixTier::default(),
             decoder,
             eos: rules.eos,
@@ -1558,6 +1569,12 @@ impl ExecutorOps for Q36Executor {
             None,
             scope,
         );
+    }
+
+    fn resource_ledger_arc(
+        &self,
+    ) -> Option<std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
+        Some(std::sync::Arc::clone(&self.resource_ledger))
     }
 
     fn shared_disk_budget(&mut self) -> Option<std::sync::Arc<SharedDiskBudget>> {

@@ -440,13 +440,23 @@ fn warm_and_build_metal_step_executor(
 
     let live_bytes = runner.live_bytes();
     let working_set = runner.recommended_max_working_set_size().unwrap_or(0);
-    let kept_mib = runner.kept_bytes() as f64 / (1024.0 * 1024.0);
+    let kept_bytes = runner.kept_bytes();
+    let kept_mib = kept_bytes as f64 / (1024.0 * 1024.0);
+    let ledger = crate::family::mem::resource_ledger::ResourceLedger::from_current_mac(
+        (working_set > 0).then_some(working_set as u64),
+        (live_bytes as u64).saturating_sub(kept_bytes),
+        None,
+        false,
+        kept_bytes,
+        0,
+    );
     let mut exec = SerialDecode::new(
         MetalTokenStepper::new(runner),
         eos,
         sampler_vocab,
         context_limit as usize,
-    );
+    )
+    .with_resource_ledger(ledger);
     let prefix_note = match reuse_limits {
         Some(mut limits) => {
             let budget = metal_prefix_reuse_budget(working_set, live_bytes);
@@ -1744,7 +1754,16 @@ pub(crate) fn start_inkling2_mini_entry(
         let load_s = t0.elapsed().as_secs_f64();
         let (live_bytes, live_buffers) = forward.metal_stats();
         let sampler_vocab = forward.vocab_size() as usize;
-        let mut exec = SerialDecode::new(forward, eos, sampler_vocab, context as usize);
+        let ledger = crate::family::mem::resource_ledger::ResourceLedger::from_current_mac(
+            (working_set_bytes > 0).then_some(working_set_bytes as u64),
+            live_bytes as u64,
+            None,
+            false,
+            0,
+            0,
+        );
+        let mut exec = SerialDecode::new(forward, eos, sampler_vocab, context as usize)
+            .with_resource_ledger(ledger);
         let prefix_note = match max_kept_bytes {
             Some(max_kept) => {
                 let budget = metal_prefix_reuse_budget(working_set_bytes, live_bytes);
