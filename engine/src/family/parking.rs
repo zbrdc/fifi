@@ -289,6 +289,7 @@ struct ParkNode {
     payload: Arc<ParkedPayload>,
     charge: u64,
     clean_shadow: bool,
+    shared_hot: bool,
     pinned: bool,
     prev: Option<usize>,
     next: Option<usize>,
@@ -309,6 +310,7 @@ pub(crate) struct ParkStoreSnapshot {
     used: u64,
     pinned_bytes: u64,
     clean_unpinned_bytes: u64,
+    shared_unpinned_bytes: u64,
 }
 
 /// The host-tier park store: LRU entries under one absolute byte budget
@@ -329,6 +331,7 @@ pub(crate) struct ParkStore {
     used: u64,
     pinned_bytes: u64,
     clean_unpinned_bytes: u64,
+    shared_unpinned_bytes: u64,
 }
 
 impl ParkStore {
@@ -343,6 +346,7 @@ impl ParkStore {
             used: 0,
             pinned_bytes: 0,
             clean_unpinned_bytes: 0,
+            shared_unpinned_bytes: 0,
         }
     }
 
@@ -411,26 +415,35 @@ impl ParkStore {
             self.pinned_bytes -= node.charge;
         } else if node.clean_shadow {
             self.clean_unpinned_bytes -= node.charge;
+        } else if node.shared_hot {
+            self.shared_unpinned_bytes -= node.charge;
         }
         node
     }
 
     fn find_lru_victim(&self) -> Option<usize> {
-        let mut fallback = None;
+        // Eviction priority: Tier 0 (dead clean shadows) -> Tier 1 (single-anchor live) ->
+        // Tier 2 (shared_hot refcount >= 2).
+        let mut live_fallback = None;
+        let mut shared_fallback = None;
         let mut cur = self.head;
         while let Some(idx) = cur {
             let node = self.nodes[idx].as_ref().expect("live park node");
             if !node.pinned {
-                if node.clean_shadow || self.clean_unpinned_bytes == 0 {
+                if node.clean_shadow {
                     return Some(idx);
                 }
-                if fallback.is_none() {
-                    fallback = Some(idx);
+                if !node.shared_hot {
+                    if live_fallback.is_none() {
+                        live_fallback = Some(idx);
+                    }
+                } else if shared_fallback.is_none() {
+                    shared_fallback = Some(idx);
                 }
             }
             cur = node.next;
         }
-        fallback
+        live_fallback.or(shared_fallback)
     }
 
     /// Updates `clean_shadow` on the entry matching `key`; returns `false` if absent.
@@ -443,14 +456,48 @@ impl ParkStore {
         if node.clean_shadow != clean {
             if !node.pinned {
                 if clean {
+                    if node.shared_hot {
+                        self.shared_unpinned_bytes -= node.charge;
+                    }
                     self.clean_unpinned_bytes += node.charge;
                 } else {
                     self.clean_unpinned_bytes -= node.charge;
+                    if node.shared_hot {
+                        self.shared_unpinned_bytes += node.charge;
+                    }
                 }
             }
             node.clean_shadow = clean;
         }
         true
+    }
+
+    /// Marks an entry as shared across multiple live anchors (`shared_hot`) so LRU eviction
+    /// spills single-anchor entries before shared prefix blocks.
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn set_shared_hot(&mut self, key: &ParkKey, shared: bool) -> bool {
+        let Some(&idx) = self.by_key.get(key) else {
+            return false;
+        };
+        let node = self.nodes[idx].as_mut().expect("live park node");
+        if node.shared_hot != shared {
+            if !node.pinned && !node.clean_shadow {
+                if shared {
+                    self.shared_unpinned_bytes += node.charge;
+                } else {
+                    self.shared_unpinned_bytes -= node.charge;
+                }
+            }
+            node.shared_hot = shared;
+        }
+        true
+    }
+
+    /// Free budget bytes plus unpinned non-shared entries (Tier 0 dead shadows and Tier 1
+    /// single-anchor blocks), excluding `pinned` and `shared_hot` entries.
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn evictable_non_shared_plus_free_bytes(&self) -> u64 {
+        self.budget - self.pinned_bytes - self.shared_unpinned_bytes
     }
 
     /// Pins or unpins an entry against eviction (used to protect same-step promotions).
@@ -465,11 +512,15 @@ impl ParkStore {
                 self.pinned_bytes += node.charge;
                 if node.clean_shadow {
                     self.clean_unpinned_bytes -= node.charge;
+                } else if node.shared_hot {
+                    self.shared_unpinned_bytes -= node.charge;
                 }
             } else {
                 self.pinned_bytes -= node.charge;
                 if node.clean_shadow {
                     self.clean_unpinned_bytes += node.charge;
+                } else if node.shared_hot {
+                    self.shared_unpinned_bytes += node.charge;
                 }
             }
             node.pinned = pinned;
@@ -489,6 +540,7 @@ impl ParkStore {
             used: self.used,
             pinned_bytes: self.pinned_bytes,
             clean_unpinned_bytes: self.clean_unpinned_bytes,
+            shared_unpinned_bytes: self.shared_unpinned_bytes,
         }
     }
 
@@ -503,6 +555,7 @@ impl ParkStore {
         self.used = snap.used;
         self.pinned_bytes = snap.pinned_bytes;
         self.clean_unpinned_bytes = snap.clean_unpinned_bytes;
+        self.shared_unpinned_bytes = snap.shared_unpinned_bytes;
     }
 
     /// Returns `Some(clean_shadow)` if `key` is resident in the store.
@@ -621,6 +674,7 @@ impl ParkStore {
             payload: payload_arc,
             charge,
             clean_shadow,
+            shared_hot: false,
             pinned: false,
             prev: None,
             next: None,
