@@ -101,6 +101,8 @@ const MAX_STAGING_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RECYCLED_GDN_BUFFERS: usize = 8;
 const MAX_D2H_RECYCLE_BLOCKS: usize = 64;
 const MAX_D2H_RECYCLE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RECYCLED_READ_RUN_BUFS: usize = 16;
+const MAX_READ_RECYCLE_BYTES: usize = 32 * 1024 * 1024;
 #[cfg(unix)]
 const SPILL_WRITER_QUEUE_CAP: usize = 256;
 
@@ -124,6 +126,42 @@ fn push_d2h_block_buf(
     None
 }
 
+fn push_read_recycle_buf(pool: &mut Vec<Vec<u8>>, buf: Vec<u8>) -> Option<Vec<u8>> {
+    if buf.is_empty() || pool.len() >= MAX_RECYCLED_READ_RUN_BUFS {
+        return Some(buf);
+    }
+    let used: usize = pool
+        .iter()
+        .fold(0usize, |acc, b| acc.saturating_add(b.capacity()));
+    let Some(next) = used.checked_add(buf.capacity()) else {
+        return Some(buf);
+    };
+    if next > MAX_READ_RECYCLE_BYTES {
+        return Some(buf);
+    }
+    pool.push(buf);
+    None
+}
+
+#[cfg(unix)]
+fn pop_best_fit_read_buf(pool: &mut Vec<Vec<u8>>, need_len: usize) -> Option<Vec<u8>> {
+    if pool.is_empty() {
+        return None;
+    }
+    let best_fit = pool
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.len() >= need_len)
+        .min_by_key(|(_, b)| b.len())
+        .map(|(i, _)| i);
+    let idx = best_fit.or_else(|| {
+        pool.iter()
+            .enumerate()
+            .max_by_key(|(_, b)| b.capacity())
+            .map(|(i, _)| i)
+    })?;
+    Some(pool.swap_remove(idx))
+}
 const DEFAULT_PEER_BPS: f64 = 20.0e9;
 const DEFAULT_HOST_RAM_BPS: f64 = 18.0e9;
 const DEFAULT_NVME_BPS: f64 = 3.0e9;
@@ -3424,14 +3462,24 @@ type VerifiedBatch = (Vec<(usize, VerifiedBlockBytes)>, usize);
 pub(crate) struct SlabRunBuffer {
     buf: Option<Vec<u8>>,
     recycle: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
+    disabled: Option<Arc<AtomicBool>>,
 }
 
 impl SlabRunBuffer {
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn new(buf: Vec<u8>, recycle: Option<Arc<Mutex<Vec<Vec<u8>>>>>) -> Self {
+        Self::new_with_disable(buf, recycle, None)
+    }
+
+    pub(crate) fn new_with_disable(
+        buf: Vec<u8>,
+        recycle: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
+        disabled: Option<Arc<AtomicBool>>,
+    ) -> Self {
         Self {
             buf: Some(buf),
             recycle,
+            disabled,
         }
     }
 
@@ -3451,13 +3499,17 @@ impl std::fmt::Debug for SlabRunBuffer {
 impl Drop for SlabRunBuffer {
     fn drop(&mut self) {
         if let Some(buf) = self.buf.take()
+            && !self
+                .disabled
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
             && let Some(pool) = &self.recycle
         {
-            const MAX_RECYCLED_RUN_BUFS: usize = 8;
-            let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.len() < MAX_RECYCLED_RUN_BUFS {
-                guard.push(buf);
-            }
+            let dropped = {
+                let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+                push_read_recycle_buf(&mut guard, buf)
+            };
+            drop(dropped);
         }
     }
 }
@@ -3792,13 +3844,14 @@ pub(crate) fn execute_coalesced_slab_reads(
             read_bytes
         };
         let mut buf = recycle_pool
-            .and_then(|pool| pool.lock().unwrap_or_else(|e| e.into_inner()).pop())
+            .and_then(|pool| {
+                let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+                pop_best_fit_read_buf(&mut guard, need_buf_len)
+            })
             .unwrap_or_default();
         if buf.len() < need_buf_len {
             buf.reserve_exact(need_buf_len - buf.len());
             buf.resize(need_buf_len, 0);
-        } else if !use_direct && buf.len() != need_buf_len {
-            buf.truncate(need_buf_len);
         }
         let head = if use_direct && mem_align > 1 {
             let addr = buf.as_ptr() as usize;
@@ -3997,6 +4050,7 @@ pub(crate) struct FreelistSpillStore {
     read_verify_ns: u64,
     last_read_metrics: SlabBatchMetrics,
     read_recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
+    read_pool_disabled: Arc<AtomicBool>,
     #[cfg(unix)]
     d2h_pool_gen: u64,
     #[cfg(test)]
@@ -4229,6 +4283,7 @@ impl FreelistSpillStore {
             read_verify_ns: 0,
             last_read_metrics: SlabBatchMetrics::default(),
             read_recycle_pool: Arc::new(Mutex::new(Vec::new())),
+            read_pool_disabled: Arc::new(AtomicBool::new(false)),
             #[cfg(unix)]
             d2h_pool_gen: 0,
             #[cfg(test)]
@@ -4806,6 +4861,15 @@ impl FreelistSpillStore {
     }
 
     pub(crate) fn disable_d2h_block_buf_pool(&mut self) {
+        self.read_pool_disabled.store(true, Ordering::Release);
+        let dropped_read = {
+            let mut guard = self
+                .read_recycle_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        drop(dropped_read);
         #[cfg(unix)]
         {
             self.d2h_pool_gen = self.d2h_pool_gen.wrapping_add(1);
@@ -5439,7 +5503,8 @@ impl FreelistSpillStore {
         let (mut ready, disk_items) = self.prepare_disk_read_items(requests)?;
         let summary = match self.execute_disk_read_items_summary_with_pool(
             &disk_items,
-            Some(self.read_recycle_pool.as_ref()),
+            (!self.read_pool_disabled.load(Ordering::Acquire))
+                .then_some(self.read_recycle_pool.as_ref()),
         ) {
             Ok(ok) => ok,
             Err((bad, err)) => {
@@ -5455,9 +5520,11 @@ impl FreelistSpillStore {
         let cids: Vec<ChunkId> = requests.iter().map(|&(_, cid)| cid).collect();
         self.touch_batch(&cids);
         for run in summary.runs {
-            let shared_run = Arc::new(SlabRunBuffer::new(
+            let shared_run = Arc::new(SlabRunBuffer::new_with_disable(
                 run.buf,
-                Some(Arc::clone(&self.read_recycle_pool)),
+                (!self.read_pool_disabled.load(Ordering::Acquire))
+                    .then(|| Arc::clone(&self.read_recycle_pool)),
+                Some(Arc::clone(&self.read_pool_disabled)),
             ));
             for (out_idx, off, len) in run.items {
                 ready.push((
@@ -10453,7 +10520,7 @@ impl SessionParkStore {
         prompt: &[u32],
         limit: usize,
     ) -> Result<usize, EngError> {
-        const RESTORE_WAVE_BLOCKS: usize = 64;
+        const RESTORE_WAVE_BLOCKS: usize = 32;
         let total_t0 = Instant::now();
         if !self.config.any_armed() || prompt.len() < 2 {
             let _ = self.telemetry.take_restore_skip_blocks();
@@ -10730,11 +10797,12 @@ impl SessionParkStore {
             if !waves.is_empty() {
                 let wave_loop_t0 = Instant::now();
                 let nvme_ref = self.nvme.as_ref();
-                let recycle_pool: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+                let pool_ref = nvme_ref
+                    .filter(|nv| !nv.read_pool_disabled.load(Ordering::Acquire))
+                    .map(|nv| nv.read_recycle_pool.as_ref());
                 std::thread::scope(|scope| {
                     let (tx, rx) =
                         mpsc::sync_channel::<Result<WavePayload, (Vec<ChunkId>, EngError)>>(1);
-                    let pool_ref = &recycle_pool;
                     scope.spawn(move || {
                         for wp in waves {
                             let w_t0 = Instant::now();
@@ -10752,7 +10820,7 @@ impl SessionParkStore {
                                 };
                                 match nv.execute_disk_read_items_summary_with_pool(
                                     &wp.disk_items,
-                                    Some(pool_ref),
+                                    pool_ref,
                                 ) {
                                     Ok(ok) => ok,
                                     Err(err_pair) => {
@@ -10930,10 +10998,11 @@ impl SessionParkStore {
                             total_blocks = total_blocks.saturating_add(1);
                             timings.push((tier, blen, per_chunk_ns));
                         }
-                        // Return pre-faulted run buffers to the bounded wave pool (<= 16 x 4 MiB =
-                        // 64 MiB cap; dropped automatically when restore exits -> zero RSS retention).
+                        // Return pre-faulted run buffers to `nv.read_recycle_pool` (bounded by
+                        // `MAX_RECYCLED_READ_RUN_BUFS = 16` and `MAX_READ_RECYCLE_BYTES = 32 MiB`,
+                        // retained across restores to avoid cold mmap/zero-fill overhead).
                         // Copy eligible shared NVMe blocks off the H2D enqueue critical path
-                        // before releasing `slice_map` and returning run buffers to the wave pool.
+                        // before releasing `slice_map` and returning run buffers to the pool.
                         drop(slice_map);
                         if direct_active && promo_budget_left > 0 {
                             for run in &wave.summary.runs {
@@ -10958,15 +11027,22 @@ impl SessionParkStore {
                                 }
                             }
                         }
-                        if !wave.summary.runs.is_empty() {
-                            let mut pool = recycle_pool.lock().unwrap_or_else(|e| e.into_inner());
-                            for run in wave.summary.runs {
-                                if pool.len() < 16 {
-                                    pool.push(run.buf);
+                        if !wave.summary.runs.is_empty()
+                            && let Some(pool) = pool_ref
+                        {
+                            let mut dropped = Vec::new();
+                            {
+                                let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+                                for run in wave.summary.runs {
+                                    if let Some(rej) = push_read_recycle_buf(&mut guard, run.buf) {
+                                        dropped.push(rej);
+                                    }
                                 }
                             }
+                            drop(dropped);
                         }
                     }
+                    drop(rx);
                 });
                 wave_wall_ns = u64::try_from(wave_loop_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
             }
@@ -15351,6 +15427,86 @@ mod tests {
         let _ = std::fs::remove_dir_all(&park_dir_b);
         let _ = std::fs::remove_dir_all(&park_dir);
         let _ = std::fs::remove_dir_all(&big_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_recycle_pool_best_fit_and_byte_cap() {
+        let mut pool = Vec::new();
+        let small = vec![0u8; 512];
+        let small_ptr = small.as_ptr() as usize;
+        let large = vec![0u8; 4 * 1024 * 1024];
+        let large_ptr = large.as_ptr() as usize;
+        assert!(push_read_recycle_buf(&mut pool, small).is_none());
+        assert!(push_read_recycle_buf(&mut pool, large).is_none());
+        assert!(push_read_recycle_buf(&mut pool, Vec::new()).is_some());
+
+        // Best-fit selects the smaller fitting buffer and preserves the large one.
+        let picked_small = pop_best_fit_read_buf(&mut pool, 256).unwrap();
+        assert_eq!(picked_small.as_ptr() as usize, small_ptr);
+        assert_eq!(pool.len(), 1);
+        assert!(push_read_recycle_buf(&mut pool, picked_small).is_none());
+
+        // Larger request picks the large buffer; fallback picks largest capacity when none fits.
+        let picked_large = pop_best_fit_read_buf(&mut pool, 1024 * 1024).unwrap();
+        assert_eq!(picked_large.as_ptr() as usize, large_ptr);
+        assert!(push_read_recycle_buf(&mut pool, picked_large).is_none());
+        let picked_fallback = pop_best_fit_read_buf(&mut pool, 8 * 1024 * 1024).unwrap();
+        assert_eq!(picked_fallback.as_ptr() as usize, large_ptr);
+        drop(picked_fallback);
+
+        // Count cap and byte cap reject excess buffers cleanly.
+        pool.clear();
+        for _ in 0..MAX_RECYCLED_READ_RUN_BUFS {
+            assert!(push_read_recycle_buf(&mut pool, vec![0u8; 1024]).is_none());
+        }
+        assert!(push_read_recycle_buf(&mut pool, vec![0u8; 1024]).is_some());
+        pool.clear();
+        let big_bytes = 8 * 1024 * 1024;
+        for _ in 0..(MAX_READ_RECYCLE_BYTES / big_bytes) {
+            assert!(push_read_recycle_buf(&mut pool, vec![0u8; big_bytes]).is_none());
+        }
+        assert!(push_read_recycle_buf(&mut pool, vec![0u8; big_bytes]).is_some());
+        // Byte cap tracks capacity(), not len(): a truncated oversized buffer is still rejected.
+        let mut oversized_cap = vec![0u8; big_bytes];
+        oversized_cap.truncate(16);
+        assert!(push_read_recycle_buf(&mut pool, oversized_cap).is_some());
+
+        // Cross-tenant disable clears read_recycle_pool and stops further recycling.
+        let dir = temp_nvme_dir("read_pool_cross_tenant");
+        let mut store = FreelistSpillStore::open(&dir, 4_096, None).unwrap();
+        let c0 = [0xD1u8; 32];
+        store.enqueue_spill(c0, vec![0x42u8; 4_096]).unwrap();
+        store.flush();
+        let (batch, _) = store.read_verified_batch(&[(0, c0)]).unwrap();
+        store.disable_d2h_block_buf_pool();
+        assert!(
+            store
+                .read_recycle_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+        // Dropping an older SlabSlice after disable must not re-populate the cleared pool.
+        drop(batch);
+        assert!(
+            store
+                .read_recycle_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+        let (batch2, _) = store.read_verified_batch(&[(0, c0)]).unwrap();
+        drop(batch2);
+        assert!(
+            store
+                .read_recycle_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
