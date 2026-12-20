@@ -937,6 +937,8 @@ impl<D: TokenDevice, F: TokenFeeds> TokenStepper for TokenDriver<D, F> {
             && sampler_vocab > 0
             && sampler_vocab <= self.shape.start.sampler_vocab
         {
+            // `kernels::cuda` exists only in native-cuda builds on Linux.
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             if !sampler.is_grammar_mask_active()
                 && sampler
                     .can_take_device_shortlist(crate::kernels::cuda::resident::shortlist::K as u32)
