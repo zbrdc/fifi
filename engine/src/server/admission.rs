@@ -1960,7 +1960,9 @@ fn plan_nemochonk_gguf_parts(
         });
     }
 
-    if matches!(budget.topology, PlacementTopology::Unified { .. }) {
+    if matches!(budget.topology, PlacementTopology::Unified { .. })
+        || crate::family::mem::is_integrated_uma_host()
+    {
         return Err(refuse_plan(
             engine,
             "CUDA NemoChonk requires discrete device and host memory; unified topology is refused",
@@ -3655,6 +3657,19 @@ mod tests {
             demand.host_persistent_bytes,
             state + loader_pinned.len() as u64 * layer_bytes
         );
+    }
+
+    #[test]
+    fn nemochonk_cuda_start_refuses_integrated_uma_host() {
+        let denied = crate::family::project::nemo::require_discrete_cuda_host(true)
+            .expect_err("integrated UMA host must refuse the CUDA start boundary");
+        assert!(
+            denied.describe().contains("unified/integrated UMA"),
+            "{}",
+            denied.describe()
+        );
+        crate::family::project::nemo::require_discrete_cuda_host(false)
+            .expect("discrete host passes the CUDA start boundary");
     }
 
     #[test]

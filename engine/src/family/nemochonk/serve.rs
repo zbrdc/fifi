@@ -74,6 +74,11 @@ pub(crate) fn start_engine(
     let limit = bounded_context(FAMILY, requested_context, trained)?;
     let cuda = cfg!(all(feature = "native-cuda", target_os = "linux"))
         && matches!(&backend, Backend::Gguf(_));
+    if cuda {
+        crate::family::project::nemo::require_discrete_cuda_host(
+            crate::family::mem::is_integrated_uma_host(),
+        )?;
+    }
     let engine = spawn_engine_noted(PREFILL_PIECE, ready_note, move |_| {
         let weights = match &backend {
             Backend::Gguf(file) => {

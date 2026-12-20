@@ -375,6 +375,18 @@ impl NemoExpertIndex {
     }
 }
 
+/// NemoChonk CUDA plans device and host tiers from separate budgets, so an integrated
+/// unified-memory host must refuse the CUDA path at every start boundary.
+pub(crate) fn require_discrete_cuda_host(integrated_uma: bool) -> Result<(), EngError> {
+    if integrated_uma {
+        return Err(EngError::MemoryPlan(
+            "NemoChonk CUDA requires discrete device and host memory; unified/integrated UMA hosts are refused"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Chooses which non-resident MoE layers fit the admitted host budget as pinned layers.
 ///
 /// Resident MoE layers were already placed by `place_gpu_layers`. A virtual one-layer card
@@ -1031,6 +1043,7 @@ mod cuda_state {
             top_k: usize,
             state_bytes: u64,
         ) -> Result<Self, EngError> {
+            require_discrete_cuda_host(crate::family::mem::is_integrated_uma_host())?;
             if dense_names.is_empty()
                 || expert_ff == 0
                 || latent == 0
