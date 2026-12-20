@@ -179,7 +179,9 @@ fn start_prints_the_rows_render_at_load() {
     // after it builds the plan, never a second hand-written summary.
     let source = include_str!("../../load/gguf/start.rs");
     let build = &source[source.find("fn plan(").expect("plan builder")..];
-    let plan = build.find("plan.at_context(").expect("the plan at context");
+    let plan = build
+        .find("plan.at_context_with_facts(")
+        .expect("the plan at context");
     let eprint = build.find("eprintln!(").expect("load eprintln");
     let print = build[eprint..]
         .find("\"{load}")
