@@ -2477,6 +2477,8 @@ mod tests {
             recall_us_p95: 450,
             recall_us_p99: 910,
             recall_us_mean: 200,
+            prefill_select_us: 0,
+            prefill_waves_us: 0,
             peer: PeerTierReport::default(),
         };
         let mut snap_exact = base_snap;

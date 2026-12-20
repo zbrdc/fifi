@@ -130,6 +130,18 @@ pub(crate) fn plane_bytes_with_block_tokens(
     cfg: &SparseConfig,
     block_tokens: Option<usize>,
 ) -> u64 {
+    plane_bytes_with_options(geom, cfg, block_tokens, false)
+}
+
+/// Exact device bytes of persistent sparse planes, optionally including per-block score-mass
+/// reductions and Quest-style `[layers][n_kv_head][blocks][2][rank]` fp16 min/max block bounds
+/// plus `[n_kv_head][blocks]` f32 block scores.
+pub(crate) fn plane_bytes_with_options(
+    geom: &SparseGeometry,
+    cfg: &SparseConfig,
+    block_tokens: Option<usize>,
+    block_sketch: bool,
+) -> u64 {
     let (n_kv_head, layers, capacity) = (geom.n_kv_head, geom.layers, geom.capacity);
     let sketch = layers as u64 * n_kv_head as u64 * capacity as u64 * cfg.rank as u64 * 2;
     let basis = n_kv_head as u64 * cfg.rank as u64 * geom.head_dim as u64 * 4;
@@ -137,10 +149,19 @@ pub(crate) fn plane_bytes_with_block_tokens(
     let row = cfg.row();
     let indices = n_kv_head as u64 * row as u64 * 4;
     let counts = n_kv_head as u64 * 4;
-    let block_sums = block_tokens
+    let blocks = block_tokens
         .filter(|&bt| bt > 0)
-        .map_or(0, |bt| n_kv_head as u64 * capacity.div_ceil(bt) as u64 * 4);
-    sketch + basis + scores + block_sums + indices + counts + 4
+        .map_or(0, |bt| capacity.div_ceil(bt) as u64);
+    let block_sums = n_kv_head as u64 * blocks * 4;
+    let (bounds, block_scores) = if block_sketch && blocks > 0 {
+        (
+            layers as u64 * n_kv_head as u64 * blocks * 2 * cfg.rank as u64 * 2,
+            n_kv_head as u64 * blocks * 4,
+        )
+    } else {
+        (0, 0)
+    };
+    sketch + basis + scores + block_sums + bounds + block_scores + indices + counts + 4
 }
 
 impl SparseConfig {
@@ -253,6 +274,9 @@ pub(crate) struct SparseExec {
     sketch: DeviceBuffer,
     scores: DeviceBuffer,
     block_sums: Option<DeviceBuffer>,
+    block_bounds: Option<DeviceBuffer>,
+    block_scores: Option<DeviceBuffer>,
+    bounds_reset_from: Vec<std::cell::Cell<usize>>,
     block_tokens: Option<usize>,
     indices: DeviceBuffer,
     counts: DeviceBuffer,
@@ -276,11 +300,18 @@ impl SparseExec {
         cfg: SparseConfig,
         headroom: u64,
     ) -> Result<Self, EngError> {
-        Self::new_inner(context, geom, cfg, headroom, None)
+        Self::new_inner(context, geom, cfg, headroom, None, false)
     }
 
     /// Allocates sparse planes plus per-block score-mass reduction buffer for `block_tokens`
     /// (`>= 1`), enabling `sparse_block_mass` D2H readback (`1` float per block per KV head).
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "retained for callers without block-summary sketch options"
+        )
+    )]
     pub(crate) fn new_with_block_tokens(
         context: &CudaContext,
         geom: SparseGeometry,
@@ -288,13 +319,45 @@ impl SparseExec {
         headroom: u64,
         block_tokens: usize,
     ) -> Result<Self, EngError> {
+        Self::new_with_options(context, geom, cfg, headroom, block_tokens, false)
+    }
+
+    /// Allocates sparse planes with per-block score-mass reductions and optional Level-2
+    /// Quest-style `[layers][n_kv_head][blocks][2][rank]` fp16 min/max block-summary bounds.
+    pub(crate) fn new_with_options(
+        context: &CudaContext,
+        geom: SparseGeometry,
+        cfg: SparseConfig,
+        headroom: u64,
+        block_tokens: usize,
+        block_sketch: bool,
+    ) -> Result<Self, EngError> {
         if block_tokens == 0 || block_tokens > geom.capacity {
             return Err(rule(format!(
                 "block_tokens {block_tokens} must lie in 1..={}",
                 geom.capacity
             )));
         }
-        Self::new_inner(context, geom, cfg, headroom, Some(block_tokens))
+        if block_sketch {
+            super::block_sketch::BlockSketchGeometry {
+                n_q_head: geom.n_q_head,
+                n_kv_head: geom.n_kv_head,
+                head_dim: geom.head_dim,
+                layers: geom.layers,
+                capacity: geom.capacity,
+                rank: cfg.rank,
+                block_tokens,
+            }
+            .check()?;
+        }
+        Self::new_inner(
+            context,
+            geom,
+            cfg,
+            headroom,
+            Some(block_tokens),
+            block_sketch,
+        )
     }
 
     fn new_inner(
@@ -303,9 +366,10 @@ impl SparseExec {
         cfg: SparseConfig,
         headroom: u64,
         block_tokens: Option<usize>,
+        block_sketch: bool,
     ) -> Result<Self, EngError> {
         geom.check(&cfg)?;
-        let bytes = plane_bytes_with_block_tokens(&geom, &cfg, block_tokens);
+        let bytes = plane_bytes_with_options(&geom, &cfg, block_tokens, block_sketch);
         let info = context.memory_info()?;
         if (info.free as u64) < bytes.saturating_add(headroom) {
             return Err(rule(format!(
@@ -336,6 +400,31 @@ impl SparseExec {
         } else {
             None
         };
+        let (block_bounds, block_scores, bounds_reset_from) = if block_sketch {
+            let bt = block_tokens.expect("validated block_tokens for block_sketch");
+            let blocks = geom.capacity.div_ceil(bt) as u64;
+            let bounds_bytes = (geom.layers as u64)
+                .checked_mul(geom.n_kv_head as u64)
+                .and_then(|v| v.checked_mul(blocks))
+                .and_then(|v| v.checked_mul(2))
+                .and_then(|v| v.checked_mul(cfg.rank as u64))
+                .and_then(|v| v.checked_mul(2))
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| rule("block_bounds above usize".into()))?;
+            let score_bytes = (geom.n_kv_head as u64)
+                .checked_mul(blocks)
+                .and_then(|v| v.checked_mul(4))
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| rule("block_scores above usize".into()))?;
+            let reset = (0..geom.layers).map(|_| std::cell::Cell::new(0)).collect();
+            (
+                Some(context.allocate(bounds_bytes)?),
+                Some(context.allocate(score_bytes)?),
+                reset,
+            )
+        } else {
+            (None, None, Vec::new())
+        };
         let row = cfg.row() as u64;
         let indices = context.allocate(
             usize::try_from(geom.n_kv_head as u64 * row * 4)
@@ -348,6 +437,9 @@ impl SparseExec {
             sketch,
             scores,
             block_sums,
+            block_bounds,
+            block_scores,
+            bounds_reset_from,
             block_tokens,
             indices,
             counts,
@@ -406,6 +498,85 @@ impl SparseExec {
         self.block_sums
             .as_ref()
             .ok_or_else(|| rule("block_sums buffer not allocated".into()))
+    }
+
+    pub(crate) fn block_sketch_enabled(&self) -> bool {
+        self.block_bounds.is_some()
+    }
+
+    pub(crate) fn block_bounds_bytes(&self) -> u64 {
+        self.block_bounds.as_ref().map_or(0, |b| b.bytes() as u64)
+    }
+
+    pub(crate) fn block_scores_bytes(&self) -> u64 {
+        self.block_scores.as_ref().map_or(0, |b| b.bytes() as u64)
+    }
+
+    pub(crate) fn block_bounds_plane(&self, layer: usize) -> Result<DeviceRange<'_>, EngError> {
+        let buf = self
+            .block_bounds
+            .as_ref()
+            .ok_or_else(|| rule("block_bounds buffer not allocated".into()))?;
+        if layer >= self.geom.layers {
+            return Err(rule(format!(
+                "layer {layer} is not one of 0..{}",
+                self.geom.layers
+            )));
+        }
+        let stride = self.geom.n_kv_head * self.blocks() * 2 * self.cfg.rank * 2;
+        buf.range(layer * stride, stride)
+    }
+
+    pub(crate) fn block_scores_range(&self) -> Result<DeviceRange<'_>, EngError> {
+        let buf = self
+            .block_scores
+            .as_ref()
+            .ok_or_else(|| rule("block_scores buffer not allocated".into()))?;
+        let bytes = self.geom.n_kv_head * self.blocks() * 4;
+        buf.range(0, bytes)
+    }
+
+    pub(crate) fn block_scores_buffer(&self) -> Result<&DeviceBuffer, EngError> {
+        self.block_scores
+            .as_ref()
+            .ok_or_else(|| rule("block_scores buffer not allocated".into()))
+    }
+
+    /// Lazily resets `[bounds_reset_from[layer] .. ceil(end_pos / block_tokens))` to `(+inf, -inf)`
+    /// before folding rows covering `..end_pos` into `block_bounds`.
+    pub(crate) fn ensure_bounds_ready(
+        &self,
+        ctx: &CudaContext,
+        stream: &crate::kernels::cuda::DeviceStream,
+        layer: usize,
+        end_pos: usize,
+    ) -> Result<(), EngError> {
+        let (Some(bt), Some(cell)) = (self.block_tokens, self.bounds_reset_from.get(layer)) else {
+            return Ok(());
+        };
+        let end_blk = end_pos.div_ceil(bt).min(self.blocks());
+        let lo = cell.get();
+        if lo < end_blk {
+            ctx.sparse_block_sketch_reset(
+                stream,
+                self.block_bounds_plane(layer)?,
+                self.geom.n_kv_head,
+                self.blocks(),
+                self.cfg.rank,
+                lo,
+                end_blk,
+            )?;
+            cell.set(end_blk);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bounds_covers(&self, layer: usize, past_blocks: usize) -> bool {
+        self.block_bounds.is_some()
+            && self
+                .bounds_reset_from
+                .get(layer)
+                .is_some_and(|c| c.get() >= past_blocks)
     }
 
     /// Selection row output: `u32 [n_kv_head][top_k + sink + recent]`.
@@ -538,6 +709,12 @@ impl SparseExec {
     /// Clamps the sketch-valid prefix to `tokens` on checkpoint restore or reset.
     pub(crate) fn note_restore(&self, tokens: usize) {
         self.sketch_prefix.note_restore(tokens);
+        if let Some(bt) = self.block_tokens {
+            let keep = tokens.div_ceil(bt);
+            for cell in &self.bounds_reset_from {
+                cell.set(cell.get().min(keep));
+            }
+        }
     }
 
     /// True when `[0..visible_keys)` is covered by this session's sketch prefix.

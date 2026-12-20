@@ -60,6 +60,9 @@ use crate::kernels::cuda::resident::attn_prep::{
 use crate::kernels::cuda::resident::gpu_kv_pool::{GpuKvBlockPool, GpuKvSequenceHandle};
 use crate::kernels::cuda::resident::kv8_append::{Kv8CodeScale, Kv8Data, Kv8Shape};
 use crate::kernels::cuda::resident::kv8_block_table::KV8_BT_BLOCK_TOKENS;
+use crate::kernels::cuda::resident::sparse_block_sketch::{
+    BlockSketchAppendData, BlockSketchAppendShape, BlockSketchScoreData, BlockSketchScoreShape,
+};
 use crate::kernels::cuda::resident::sparse_decode::{
     SPARSE_DECODE_MAX_SPLITS, SparseDecodeData, SparseDecodeShape, sparse_decode_part_bytes,
 };
@@ -170,6 +173,7 @@ pub(crate) struct DormantExecConfig {
     pub(crate) compact_vram: bool,
     pub(crate) host_attn: bool,
     pub(crate) sparse_prefill: bool,
+    pub(crate) block_sketch: bool,
     pub(crate) prefill_cold_blocks: usize,
     pub(crate) park_budget_bytes: u64,
     pub(crate) nvme_dir: Option<PathBuf>,
@@ -232,6 +236,7 @@ impl DormantExecConfig {
         let compact_vram = parse_bool_env("FIFI_KV_DORMANT_COMPACT_VRAM", true)?;
         let host_attn = parse_bool_env("FIFI_KV_DORMANT_HOST_ATTN", false)?;
         let sparse_prefill = parse_bool_env("FIFI_KV_DORMANT_SPARSE_PREFILL", false)?;
+        let block_sketch = parse_bool_env("FIFI_KV_DORMANT_BLOCK_SKETCH", false)?;
         let prefill_cold_blocks = parse_usize_env(
             "FIFI_KV_DORMANT_PREFILL_COLD_BLOCKS",
             PREFILL_COLD_BLOCKS_DEFAULT,
@@ -259,6 +264,7 @@ impl DormantExecConfig {
             compact_vram,
             host_attn,
             sparse_prefill,
+            block_sketch,
             prefill_cold_blocks,
             park_budget_bytes: storage.park_budget_bytes,
             nvme_dir: storage.nvme_dir,
@@ -311,6 +317,19 @@ impl DormantExecConfig {
                 "FIFI_KV_DORMANT_SPARSE_PREFILL=1 requires FIFI_KV_DORMANT_MODE=sparse",
             ));
         }
+        if self.block_sketch {
+            if !self.sparse_prefill || self.mode != DormantMode::Sparse {
+                return Err(bad_request(
+                    "FIFI_KV_DORMANT_BLOCK_SKETCH=1 requires FIFI_KV_DORMANT_MODE=sparse and FIFI_KV_DORMANT_SPARSE_PREFILL=1",
+                ));
+            }
+            if !self.rank.is_multiple_of(2) {
+                return Err(bad_request(format!(
+                    "FIFI_KV_DORMANT_BLOCK_SKETCH=1 requires even FIFI_KV_DORMANT_RANK (got {})",
+                    self.rank
+                )));
+            }
+        }
         self.storage_config().validate()?;
         Ok(())
     }
@@ -344,6 +363,8 @@ pub(crate) struct DormantStepReport {
     pub(crate) recall_us_p95: f64,
     pub(crate) recall_us_p99: f64,
     pub(crate) recall_us_mean: f64,
+    pub(crate) prefill_select_us: u64,
+    pub(crate) prefill_waves_us: u64,
     pub(crate) fallbacks: u64,
 }
 
@@ -375,6 +396,8 @@ impl DormantStepReport {
             "recall_us_p95": self.recall_us_p95,
             "recall_us_p99": self.recall_us_p99,
             "recall_us_mean": self.recall_us_mean,
+            "prefill_select_us": self.prefill_select_us,
+            "prefill_waves_us": self.prefill_waves_us,
             "fallbacks": self.fallbacks,
         })
     }
@@ -395,12 +418,22 @@ struct DormantTelemetry {
     chosen_topk_sum: u64,
     chosen_topk_samples: u64,
     recall_us: VecDeque<f64>,
+    prefill_select_ns: u64,
+    prefill_waves_ns: u64,
     decode_steps: u64,
 }
 
 impl DormantTelemetry {
     fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    fn record_prefill_select(&mut self, ns: u64) {
+        self.prefill_select_ns = self.prefill_select_ns.saturating_add(ns);
+    }
+
+    fn record_prefill_waves(&mut self, ns: u64) {
+        self.prefill_waves_ns = self.prefill_waves_ns.saturating_add(ns);
     }
 
     fn record_visit(
@@ -915,12 +948,13 @@ impl StepDormantExecutor {
                 sink: config.sink,
                 recent: config.recent,
             };
-            Some(SparseExec::new_with_block_tokens(
+            Some(SparseExec::new_with_options(
                 ctx,
                 geom,
                 sparse_cfg,
                 0,
                 config.block_tokens,
+                config.block_sketch,
             )?)
         } else {
             None
@@ -1079,6 +1113,16 @@ impl StepDormantExecutor {
                     eprintln!(
                         "dormant_exec: FIFI_KV_DORMANT_SPARSE_PREFILL=1 active (prefill_cold_blocks={}, samples={PREFILL_SPARSE_SAMPLES})",
                         config.prefill_cold_blocks,
+                    );
+                }
+                if config.block_sketch
+                    && let Some(sp) = &sparse
+                {
+                    let ratio = (config.block_tokens as f64) / 2.0;
+                    eprintln!(
+                        "dormant_exec: FIFI_KV_DORMANT_BLOCK_SKETCH=1 active (bounds_bytes={}, block_scores_bytes={}, compression={ratio:.1}x; decode per-token sketch retained)",
+                        sp.block_bounds_bytes(),
+                        sp.block_scores_bytes(),
                     );
                 }
                 let host_attn = if config.host_attn {
@@ -2025,7 +2069,29 @@ impl StepDormantExecutor {
                 sketch: sparse.sketch_plane(plane_idx)?,
             },
             p0,
-        )
+        )?;
+        if sparse.block_sketch_enabled() {
+            sparse.ensure_bounds_ready(ctx, stream, plane_idx, p0 + n)?;
+            ctx.sparse_block_sketch_append_chunk(
+                stream,
+                BlockSketchAppendShape {
+                    rows: n,
+                    n_kv_head: self.heads_kv,
+                    head_dim: self.head_dim,
+                    rank: self.config.rank,
+                    cells: self.full_cache_rows,
+                    block_tokens: self.config.block_tokens,
+                    blocks: sparse.blocks(),
+                },
+                BlockSketchAppendData {
+                    k: k_rows,
+                    basis: sparse.basis_range()?,
+                    bounds: sparse.block_bounds_plane(plane_idx)?,
+                },
+                p0,
+            )?;
+        }
+        Ok(())
     }
 
     /// Restores any `CappedStub` blocks overlapping `[0..p0 + n)` before `attn_prefill` runs.
@@ -2337,6 +2403,28 @@ impl StepDormantExecutor {
                     pos_word,
                     status_word,
                 )?;
+                if sparse.block_sketch_enabled() {
+                    sparse.ensure_bounds_ready(io.ctx, io.stream, plane_idx, p0 + n)?;
+                    io.ctx.sparse_block_sketch_append(
+                        io.stream,
+                        BlockSketchAppendShape {
+                            rows: n,
+                            n_kv_head: hkv,
+                            head_dim: hd,
+                            rank: self.config.rank,
+                            cells: self.full_cache_rows,
+                            block_tokens: self.config.block_tokens,
+                            blocks: sparse.blocks(),
+                        },
+                        BlockSketchAppendData {
+                            k: k_rows,
+                            basis: sparse.basis_range()?,
+                            bounds: sparse.block_bounds_plane(plane_idx)?,
+                        },
+                        pos_word,
+                        status_word,
+                    )?;
+                }
             }
             let visible_end = p0 + n;
             if self.is_linear_hot_prefix(cache.slot, visible_end) {
@@ -2447,6 +2535,28 @@ impl StepDormantExecutor {
                 pos_word,
                 status_word,
             )?;
+            if sparse.block_sketch_enabled() {
+                sparse.ensure_bounds_ready(io.ctx, io.stream, plane_idx, p0 + n)?;
+                io.ctx.sparse_block_sketch_append(
+                    io.stream,
+                    BlockSketchAppendShape {
+                        rows: n,
+                        n_kv_head: hkv,
+                        head_dim: hd,
+                        rank: self.config.rank,
+                        cells: self.full_cache_rows,
+                        block_tokens: self.config.block_tokens,
+                        blocks: sparse.blocks(),
+                    },
+                    BlockSketchAppendData {
+                        k: k_rows,
+                        basis: sparse.basis_range()?,
+                        bounds: sparse.block_bounds_plane(plane_idx)?,
+                    },
+                    pos_word,
+                    status_word,
+                )?;
+            }
         }
 
         if n > 1 {
@@ -3044,6 +3154,7 @@ impl StepDormantExecutor {
                         .transpose()?;
                     let bt = self.config.block_tokens;
                     let page_blocks = (page_cells / bt).max(1);
+                    let t_sel = Instant::now();
                     let selected_past = self.sparse_prefill_select_past(
                         io,
                         dims,
@@ -3054,6 +3165,10 @@ impl StepDormantExecutor {
                         batch_p0,
                         batch_len,
                     )?;
+                    self.telemetry
+                        .borrow_mut()
+                        .record_prefill_select(t_sel.elapsed().as_nanos() as u64);
+                    let t_waves = Instant::now();
                     let mut wave_plan: Vec<WaveSpec<'_>> = Vec::new();
                     if let Some(ref past) = selected_past {
                         for chunk in past.chunks(page_blocks) {
@@ -3227,6 +3342,9 @@ impl StepDormantExecutor {
                     let last_cur = (num_waves - 1) & 1;
                     io.ctx
                         .attn_prefill_combine(io.stream, make_call(last_cur)?)?;
+                    self.telemetry
+                        .borrow_mut()
+                        .record_prefill_waves(t_waves.elapsed().as_nanos() as u64);
                     r0 = r1;
                 }
                 Ok(())
@@ -3396,17 +3514,9 @@ impl StepDormantExecutor {
         if !sparse.sketch_covers(past_end) {
             return Ok(None);
         }
-        let past_pos = (past_end - 1) as i32;
         sparse.clear_status(io.stream)?;
-        bounded
-            .phys_pos_buf
-            .write_at_enqueue(io.stream, 0, &past_pos.to_le_bytes())?;
-        let pos_word = bounded.phys_pos_buf.range(0, 4)?;
         let status_word = sparse.status_range()?;
-        let scores_range = sparse.scores_range()?;
         let basis_range = sparse.basis_range()?;
-        let sketch_range = sparse.sketch_plane(plane_idx)?;
-        let block_sums_range = sparse.block_sums_range()?;
         let score_scale = dims.scale * ((hd as f32) / (self.config.rank as f32)).sqrt();
         let stride_blocks = sparse.blocks();
         let need_span_bytes = ((hkv - 1) * stride_blocks + tail_blk) * 4;
@@ -3418,52 +3528,39 @@ impl StepDormantExecutor {
             if raw.len() < need_span_bytes {
                 raw.resize(need_span_bytes, 0);
             }
-            for s in 0..n_samples {
-                let row_s = if n_samples == 1 {
-                    batch_len - 1
+            if self.config.block_sketch {
+                if !sparse.bounds_covers(plane_idx, tail_blk) {
+                    return Ok(None);
+                }
+                let (q_range, q_stride_floats) = if n_samples == 1 {
+                    (q_sub.slice((batch_len - 1) * q_row_bytes, q_row_bytes)?, 0)
                 } else {
-                    (s * (batch_len - 1)) / (n_samples - 1)
+                    let step_rows = (batch_len - 1) / (n_samples - 1);
+                    (q_sub, step_rows * hq * hd)
                 };
-                let q_row = q_sub.slice(row_s * q_row_bytes, q_row_bytes)?;
-                io.ctx.sparse_score(
+                io.ctx.sparse_block_sketch_score(
                     io.stream,
-                    SparseScoreShape {
+                    BlockSketchScoreShape {
+                        n_samples,
+                        q_stride_floats,
                         n_q_head: hq,
                         n_kv_head: hkv,
                         head_dim: hd,
                         rank: self.config.rank,
-                        cells: self.full_cache_rows,
-                        sink: 0,
-                        recent: 0,
+                        blocks: stride_blocks,
+                        past_blocks: tail_blk,
                         scale: score_scale,
                     },
-                    SparseScoreData {
-                        q: q_row,
+                    BlockSketchScoreData {
+                        q: q_range,
                         basis: basis_range,
-                        sketch: sketch_range,
-                        scores: scores_range,
+                        bounds: sparse.block_bounds_plane(plane_idx)?,
+                        block_scores: sparse.block_scores_range()?,
+                        status: status_word,
                     },
-                    pos_word,
-                    status_word,
-                )?;
-                io.ctx.sparse_block_mass(
-                    io.stream,
-                    SparseBlockMassShape {
-                        n_kv_head: hkv,
-                        cells: self.full_cache_rows,
-                        block_tokens: bt,
-                        sink: 0,
-                        recent: 0,
-                    },
-                    SparseBlockMassData {
-                        scores: scores_range,
-                        block_sums: block_sums_range,
-                    },
-                    pos_word,
-                    status_word,
                 )?;
                 sparse
-                    .block_sums_buffer()?
+                    .block_scores_buffer()?
                     .read_at(io.stream, 0, &mut raw[..need_span_bytes])?;
                 for &b in &cold_candidates {
                     let mut sum = 0.0_f64;
@@ -3474,13 +3571,88 @@ impl StepDormantExecutor {
                         );
                         if !v.is_finite() || v < 0.0 {
                             return Err(bad_request(format!(
-                                "sparse prefill received invalid block mass {v} at head={kvh} block={b}"
+                                "sparse block sketch received invalid block score {v} at head={kvh} block={b}"
                             )));
                         }
                         sum += f64::from(v);
                     }
-                    if sum > max_mass[b] {
-                        max_mass[b] = sum;
+                    max_mass[b] = sum;
+                }
+            } else {
+                let past_pos = (past_end - 1) as i32;
+                bounded
+                    .phys_pos_buf
+                    .write_at_enqueue(io.stream, 0, &past_pos.to_le_bytes())?;
+                let pos_word = bounded.phys_pos_buf.range(0, 4)?;
+                let scores_range = sparse.scores_range()?;
+                let sketch_range = sparse.sketch_plane(plane_idx)?;
+                let block_sums_range = sparse.block_sums_range()?;
+                for s in 0..n_samples {
+                    let row_s = if n_samples == 1 {
+                        batch_len - 1
+                    } else {
+                        (s * (batch_len - 1)) / (n_samples - 1)
+                    };
+                    let q_row = q_sub.slice(row_s * q_row_bytes, q_row_bytes)?;
+                    io.ctx.sparse_score(
+                        io.stream,
+                        SparseScoreShape {
+                            n_q_head: hq,
+                            n_kv_head: hkv,
+                            head_dim: hd,
+                            rank: self.config.rank,
+                            cells: self.full_cache_rows,
+                            sink: 0,
+                            recent: 0,
+                            scale: score_scale,
+                        },
+                        SparseScoreData {
+                            q: q_row,
+                            basis: basis_range,
+                            sketch: sketch_range,
+                            scores: scores_range,
+                        },
+                        pos_word,
+                        status_word,
+                    )?;
+                    io.ctx.sparse_block_mass(
+                        io.stream,
+                        SparseBlockMassShape {
+                            n_kv_head: hkv,
+                            cells: self.full_cache_rows,
+                            block_tokens: bt,
+                            sink: 0,
+                            recent: 0,
+                        },
+                        SparseBlockMassData {
+                            scores: scores_range,
+                            block_sums: block_sums_range,
+                        },
+                        pos_word,
+                        status_word,
+                    )?;
+                    sparse.block_sums_buffer()?.read_at(
+                        io.stream,
+                        0,
+                        &mut raw[..need_span_bytes],
+                    )?;
+                    for &b in &cold_candidates {
+                        let mut sum = 0.0_f64;
+                        for kvh in 0..hkv {
+                            let off = (kvh * stride_blocks + b) * 4;
+                            let v = f32::from_le_bytes(
+                                raw[off..off + 4].try_into().expect("4-byte f32 slice"),
+                            );
+                            if !v.is_finite() || v < 0.0 {
+                                return Err(bad_request(format!(
+                                    "sparse prefill received invalid block mass {v} at head={kvh} block={b}"
+                                )));
+                            }
+                            sum += f64::from(v);
+                        }
+                        if sum > max_mass[b] {
+                            max_mass[b] = sum;
+                        }
                     }
                 }
             }
@@ -6642,6 +6814,8 @@ impl StepDormantExecutor {
             recall_us_p95: percentile(&sorted, 0.95).round().max(0.0) as u64,
             recall_us_p99: percentile(&sorted, 0.99).round().max(0.0) as u64,
             recall_us_mean: recall_us_mean.round().max(0.0) as u64,
+            prefill_select_us: tel.prefill_select_ns / 1_000,
+            prefill_waves_us: tel.prefill_waves_ns / 1_000,
             peer,
         }
     }
@@ -6762,6 +6936,8 @@ impl StepDormantExecutor {
             recall_us_p95: percentile(&sorted, 0.95),
             recall_us_p99: percentile(&sorted, 0.99),
             recall_us_mean,
+            prefill_select_us: tel.prefill_select_ns / 1_000,
+            prefill_waves_us: tel.prefill_waves_ns / 1_000,
             fallbacks: self.sparse.as_ref().map_or(0, SparseExec::fallbacks),
         }
     }
@@ -9478,6 +9654,7 @@ impl DormantExecConfig {
             compact_vram: false,
             host_attn: false,
             sparse_prefill: false,
+            block_sketch: false,
             prefill_cold_blocks: PREFILL_COLD_BLOCKS_DEFAULT,
             park_budget_bytes: 16 * 1024 * 1024,
             nvme_dir: None,
@@ -13191,6 +13368,16 @@ mod tests {
         cfg.prefill_cold_blocks = 64;
         cfg.validate()
             .expect("sparse_prefill with sparse mode and positive cold blocks must validate");
+        cfg.block_sketch = true;
+        cfg.validate()
+            .expect("block_sketch with sparse_prefill and even rank must validate");
+        cfg.rank = 15;
+        cfg.validate()
+            .expect_err("block_sketch must reject odd rank");
+        cfg.rank = 16;
+        cfg.sparse_prefill = false;
+        cfg.validate()
+            .expect_err("block_sketch must reject disabled sparse_prefill");
     }
 
     #[test]
@@ -13234,9 +13421,10 @@ mod tests {
                        hd: usize,
                        has_gate: bool,
                        sparse_prefill: bool,
+                       block_sketch: bool,
                        hybrid_nvme: bool,
                        tag: u8|
-         -> (Vec<f32>, Vec<usize>, u64, u64, u64, u64) {
+         -> (Vec<f32>, Vec<usize>, u64, u64, u64, u64, u64, u64) {
             let block_bytes = bt * 2 * hkv * (hd + (hd / 32) * 2);
             let nvme_tmp = hybrid_nvme.then(|| {
                 let d = tempfile::tempdir().expect("tempdir");
@@ -13259,6 +13447,7 @@ mod tests {
                 recent: bt,
                 compact_vram: true,
                 sparse_prefill,
+                block_sketch,
                 prefill_cold_blocks: cold_budget,
                 park_budget_bytes: if hybrid_nvme {
                     2 * block_bytes as u64
@@ -13452,6 +13641,8 @@ mod tests {
                 tel.fault_visits,
                 nvme_w,
                 nvme_r,
+                tel.prefill_select_ns,
+                tel.prefill_waves_ns,
             )
         };
 
@@ -13461,41 +13652,69 @@ mod tests {
             (32, 2, 128, false, false, 0xb2),
         ];
         for (hq, hkv, hd, has_gate, hybrid_nvme, tag) in cases {
-            let (dense_out, _dense_sel, dense_prom, dense_visits, _dw, dense_nr) =
-                run_arm(hq, hkv, hd, has_gate, false, hybrid_nvme, tag);
-            let (sparse_out, sparse_sel, sparse_prom, sparse_visits, sw, sparse_nr) =
-                run_arm(hq, hkv, hd, has_gate, true, hybrid_nvme, tag);
-            assert!(
-                sparse_sel.contains(&planted_block),
-                "mid-chunk needle block {planted_block} missing from selected past {sparse_sel:?} (tag={tag:#x})"
-            );
-            assert!(
-                sparse_sel.len() <= 1 + 1 + hot_blocks + cold_budget,
-                "selected past exceeded O(1) bound: {:?} (tag={tag:#x})",
-                sparse_sel
-            );
-            assert!(
-                sparse_prom < dense_prom && sparse_visits < dense_visits,
-                "expected sparse prefill cold reduction tag={tag:#x}: prom {sparse_prom} vs {dense_prom}, visits {sparse_visits} vs {dense_visits}"
-            );
-            if hybrid_nvme {
+            let (dense_out, _dense_sel, dense_prom, dense_visits, _dw, dense_nr, _ds, dense_wv) =
+                run_arm(hq, hkv, hd, has_gate, false, false, hybrid_nvme, tag);
+            assert!(dense_wv > 0, "expected prefill_waves_ns > 0 tag={tag:#x}");
+            for use_block_sketch in [false, true] {
+                let (
+                    sparse_out,
+                    sparse_sel,
+                    sparse_prom,
+                    sparse_visits,
+                    sw,
+                    sparse_nr,
+                    sparse_sel_ns,
+                    sparse_wv_ns,
+                ) = run_arm(
+                    hq,
+                    hkv,
+                    hd,
+                    has_gate,
+                    true,
+                    use_block_sketch,
+                    hybrid_nvme,
+                    tag,
+                );
                 assert!(
-                    sw > 0 && sparse_nr < dense_nr,
-                    "expected NVMe read reduction tag={tag:#x}: sparse_r={sparse_nr} dense_r={dense_nr} w={sw}"
+                    sparse_sel_ns > 0 && sparse_wv_ns > 0,
+                    "expected non-zero prefill timers tag={tag:#x} bs={use_block_sketch}: sel={sparse_sel_ns} wv={sparse_wv_ns}"
+                );
+                assert!(
+                    sparse_sel.contains(&planted_block),
+                    "mid-chunk needle block {planted_block} missing from selected past {sparse_sel:?} (tag={tag:#x} bs={use_block_sketch})"
+                );
+                assert!(
+                    sparse_sel.len() <= 1 + 1 + hot_blocks + cold_budget,
+                    "selected past exceeded O(1) bound: {:?} (tag={tag:#x} bs={use_block_sketch})",
+                    sparse_sel
+                );
+                assert!(
+                    sparse_prom < dense_prom && sparse_visits < dense_visits,
+                    "expected sparse prefill cold reduction tag={tag:#x} bs={use_block_sketch}: prom {sparse_prom} vs {dense_prom}, visits {sparse_visits} vs {dense_visits}"
+                );
+                if hybrid_nvme {
+                    assert!(
+                        sw > 0 && sparse_nr < dense_nr,
+                        "expected NVMe read reduction tag={tag:#x} bs={use_block_sketch}: sparse_r={sparse_nr} dense_r={dense_nr} w={sw}"
+                    );
+                }
+                for &v in sparse_out.iter().chain(&dense_out) {
+                    assert!(
+                        v.is_finite(),
+                        "non-finite output tag={tag:#x} bs={use_block_sketch}"
+                    );
+                }
+                let row_off = query_row_in_final_chunk * hq * hd;
+                let mut max_diff = 0.0_f32;
+                for i in 0..hq * hd {
+                    max_diff =
+                        max_diff.max((dense_out[row_off + i] - sparse_out[row_off + i]).abs());
+                }
+                assert!(
+                    max_diff < 0.25,
+                    "needle query row drifted too far tag={tag:#x} bs={use_block_sketch}: max_diff={max_diff}"
                 );
             }
-            for &v in sparse_out.iter().chain(&dense_out) {
-                assert!(v.is_finite(), "non-finite output tag={tag:#x}");
-            }
-            let row_off = query_row_in_final_chunk * hq * hd;
-            let mut max_diff = 0.0_f32;
-            for i in 0..hq * hd {
-                max_diff = max_diff.max((dense_out[row_off + i] - sparse_out[row_off + i]).abs());
-            }
-            assert!(
-                max_diff < 0.25,
-                "needle query row drifted too far tag={tag:#x}: max_diff={max_diff}"
-            );
         }
     }
 }

@@ -54,6 +54,14 @@ pub(crate) mod async_pipe;
     )
 )]
 pub(crate) mod attend;
+#[cfg_attr(
+    not(any(feature = "native-cuda", test)),
+    allow(
+        dead_code,
+        reason = "backend-agnostic Quest-style min/max block-summary sketch geometry and host oracle"
+    )
+)]
+pub(crate) mod block_sketch;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod card_device;
 #[allow(

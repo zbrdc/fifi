@@ -145,6 +145,7 @@ pub(crate) mod sample;
 pub(crate) mod short_conv;
 pub(crate) mod shortlist;
 pub(crate) mod softcap;
+pub(crate) mod sparse_block_sketch;
 pub(crate) mod sparse_decode;
 pub(crate) mod sparse_score;
 pub(crate) mod sparse_sketch;

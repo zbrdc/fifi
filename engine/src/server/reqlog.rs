@@ -394,6 +394,14 @@ fn render(entry: &Entry<'_>) -> String {
             "dormant_recall_us_mean".to_string(),
             json!(dormant.recall_us_mean),
         );
+        object.insert(
+            "dormant_prefill_select_us".to_string(),
+            json!(dormant.prefill_select_us),
+        );
+        object.insert(
+            "dormant_prefill_waves_us".to_string(),
+            json!(dormant.prefill_waves_us),
+        );
         if dormant.peer.is_active() {
             object.insert(
                 "dormant_peer_blocks_parked".to_string(),
@@ -1972,6 +1980,8 @@ mod tests {
             recall_us_p95: 450,
             recall_us_p99: 910,
             recall_us_mean: 200,
+            prefill_select_us: 0,
+            prefill_waves_us: 0,
             peer: PeerTierReport::default(),
         };
         entry.dormant = Some(report);

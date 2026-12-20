@@ -172,6 +172,8 @@ pub(crate) struct DormantReport {
     pub(crate) recall_us_p95: u64,
     pub(crate) recall_us_p99: u64,
     pub(crate) recall_us_mean: u64,
+    pub(crate) prefill_select_us: u64,
+    pub(crate) prefill_waves_us: u64,
     pub(crate) peer: PeerTierReport,
 }
 

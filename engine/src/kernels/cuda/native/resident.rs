@@ -141,6 +141,7 @@ pub(in crate::kernels::cuda) mod sample;
 pub(in crate::kernels::cuda) mod short_conv;
 pub(in crate::kernels::cuda) mod shortlist;
 pub(in crate::kernels::cuda) mod softcap;
+pub(in crate::kernels::cuda) mod sparse_block_sketch;
 pub(in crate::kernels::cuda) mod sparse_decode;
 pub(in crate::kernels::cuda) mod sparse_score;
 pub(in crate::kernels::cuda) mod sparse_sketch;

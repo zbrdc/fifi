@@ -313,6 +313,7 @@ const CUDA_SOURCES: &[&str] = &[
     "src/kernels/cuda/native/resident/kv8_block_table.cu",
     "src/kernels/cuda/native/resident/relative_attention_h128.cu",
     "src/kernels/cuda/native/vmm.cu",
+    "src/kernels/cuda/native/resident/sparse_block_sketch.cu",
 ];
 
 /// Sparse decode kernels compiled with `-use_fast_math --extended-lambda` and warnings as errors.
@@ -418,6 +419,7 @@ const CUDA_HEADERS: &[&str] = &[
     "src/kernels/cuda/native/resident/router.h",
     "src/kernels/cuda/native/resident/shortlist.h",
     "src/kernels/cuda/native/resident/softcap.h",
+    "src/kernels/cuda/native/resident/sparse_block_sketch.h",
     "src/kernels/cuda/native/resident/sparse_score.h",
     "src/kernels/cuda/native/resident/sparse_sketch.h",
     "src/kernels/cuda/native/resident/sparse_topk.h",
