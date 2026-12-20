@@ -217,6 +217,98 @@ kernel void relative_attention_commit_int8(
 // from the same load. The grid counts threadgroups of `kSimds` SIMD groups: a K/V head's
 // strips in a row, then its next slice, then the next head. The F32, F16 and Int8 entry points
 // share the body.
+template <bool Biased, int Unroll, typename Ring>
+inline void partials_segment(
+    const device Ring *keys,
+    const device Ring *values,
+    const device float *table,
+    uint relative_dims,
+    uint relative_extent,
+    size_t cell_step,
+    int dist_begin,
+    int dist_end,
+    size_t src,
+    int heads,
+    thread const float4 *query,
+    thread const float *rel,
+    thread float *peak,
+    thread float *sum,
+    thread float4 *acc,
+    uint lane) {
+    int distance = dist_begin;
+    if (!Biased && Unroll > 1) {
+        for (; distance + Unroll <= dist_end; distance += Unroll) {
+            float4 key[Unroll], value[Unroll];
+            float k_sc[Unroll], v_sc[Unroll];
+ #pragma unroll
+            for (int u = 0; u < Unroll; ++u) {
+                const size_t s = src - size_t(u) * cell_step;
+                key[u] = load4_raw(keys + s, lane);
+                k_sc[u] = load_scale(keys + s, lane);
+                value[u] = load4_raw(values + s, lane);
+                v_sc[u] = load_scale(values + s, lane);
+            }
+ #pragma unroll
+            for (int u = 0; u < Unroll; ++u) {
+ #pragma unroll
+                for (int h = 0; h < kSlice; ++h) {
+                    if (h >= heads) continue;
+                    const float score = simd_sum((query[h].x * key[u].x + query[h].y * key[u].y
+                                                  + query[h].z * key[u].z + query[h].w * key[u].w)
+                                                 * k_sc[u]);
+                    float mass;
+                    if (score > peak[h]) {
+                        const float correction = exp2(peak[h] - score);
+                        sum[h] *= correction;
+                        acc[h] *= correction;
+                        peak[h] = score;
+                        mass = 1.f;
+                    } else {
+                        mass = exp2(score - peak[h]);
+                    }
+                    sum[h] += mass;
+                    acc[h] = fma(mass * v_sc[u], value[u], acc[h]);
+                }
+            }
+            src -= size_t(Unroll) * cell_step;
+        }
+    }
+    for (; distance < dist_end; ++distance) {
+        const float4 key = load4_raw(keys + src, lane);
+        const float k_sc = load_scale(keys + src, lane);
+        const float4 value = load4_raw(values + src, lane);
+        const float v_sc = load_scale(values + src, lane);
+        float column = 0.f;
+        float bias0 = 0.f;
+        if (Biased) {
+            if (lane < relative_dims) {
+                column = table[size_t(lane) * relative_extent + uint(distance)];
+            }
+            bias0 = simd_sum(rel[0] * column);
+        }
+ #pragma unroll
+        for (int h = 0; h < kSlice; ++h) {
+            if (h >= heads) continue;
+            const float dot = simd_sum((query[h].x * key.x + query[h].y * key.y
+                                        + query[h].z * key.z + query[h].w * key.w) * k_sc);
+            const float score = Biased ? (dot + ((h == 0) ? bias0 : simd_sum(rel[h] * column))) : dot;
+            float mass;
+            if (score > peak[h]) {
+                const float correction = exp2(peak[h] - score);
+                sum[h] *= correction;
+                acc[h] *= correction;
+                peak[h] = score;
+                mass = 1.f;
+            } else {
+                mass = exp2(score - peak[h]);
+            }
+            sum[h] += mass;
+            acc[h] = fma(mass * v_sc, value, acc[h]);
+        }
+        src -= cell_step;
+    }
+}
+
 template <typename Ring>
 inline void partials_body(
     constant Params &p,
@@ -273,41 +365,31 @@ inline void partials_body(
     int cell = (slot - first) % int(p.capacity);
     if (cell < 0) cell += int(p.capacity);
     size_t src = size_t(cell) * cell_step + head_off;
-    for (int distance = first; distance < last; ++distance) {
-        const float4 key = load4_raw(keys + src, lane);
-        const float k_sc = load_scale(keys + src, lane);
-        const float4 value = load4_raw(values + src, lane);
-        const float v_sc = load_scale(values + src, lane);
-        // The bias's column at this distance: zero beyond the extent, zero in a lane past the
-        // dimensions; the same in every head.
-        const bool biased = distance < int(p.relative_extent);
-        const float column = biased && lane < p.relative_dims
-            ? table[size_t(lane) * p.relative_extent + uint(distance)]
-            : 0.f;
-        const float bias0 = biased ? simd_sum(rel[0] * column) : 0.f;
- #pragma unroll
-        for (int h = 0; h < kSlice; ++h) {
-            if (h >= heads) continue;
-            const float dot = simd_sum((query[h].x * key.x + query[h].y * key.y
-                                        + query[h].z * key.z + query[h].w * key.w) * k_sc);
-            const float bias = (h == 0) ? bias0 : (biased ? simd_sum(rel[h] * column) : 0.f);
-            const float score = dot + bias;
-            // One rescaling a row at the most, when a score raises the partial's peak.
-            if (score > peak[h]) {
-                const float correction = exp2(peak[h] - score);
-                sum[h] *= correction;
-                acc[h] *= correction;
-                peak[h] = score;
-            }
-            const float mass = exp2(score - peak[h]);
-            sum[h] += mass;
-            acc[h] = fma(mass * v_sc, value, acc[h]);
+    int distance = first;
+    while (distance < last) {
+        const int seg_end = min(last, distance + cell + 1);
+        const int seg_len = seg_end - distance;
+        if (distance < int(p.relative_extent)) {
+            const int b_end = min(seg_end, int(p.relative_extent));
+            const int b_len = b_end - distance;
+            partials_segment<true, 1>(
+                keys, values, table, p.relative_dims, p.relative_extent, cell_step,
+                distance, b_end, src, heads, query, rel, peak, sum, acc, lane);
+            src -= size_t(b_len) * cell_step;
+            distance = b_end;
         }
-        if (--cell < 0) {
+        if (distance < seg_end) {
+            const int u_len = seg_end - distance;
+            partials_segment<false, 1>(
+                keys, values, table, p.relative_dims, p.relative_extent, cell_step,
+                distance, seg_end, src, heads, query, rel, peak, sum, acc, lane);
+            src -= size_t(u_len) * cell_step;
+            distance = seg_end;
+        }
+        cell -= seg_len;
+        if (cell < 0) {
             cell = int(p.capacity) - 1;
             src = size_t(cell) * cell_step + head_off;
-        } else {
-            src -= cell_step;
         }
     }
 
