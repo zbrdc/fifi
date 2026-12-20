@@ -442,3 +442,517 @@ kernel void derived_k2v1_attn(device const float *q [[buffer(0)]],
     }
   }
 }
+
+struct DerivedK2v1GqaParams {
+  uint head_dim;
+  uint rows;
+  uint k_row_words;
+  uint v_row_words;
+  uint n_splits;
+  uint gqa_group;
+  float scale;
+};
+
+template <uint kTileG>
+struct GqaSmem {
+  float w_k[kTileG][kMaxDim];
+  float u_warp[kWarps][kMaxDim];
+  float off_k[kMaxDim];
+  float off_v[kMaxDim];
+  ushort bit_off_k[kMaxDim];
+  ushort bit_off_v[kMaxDim];
+  uchar bits_k[kMaxDim];
+  uchar bits_v[kMaxDim];
+  uint k_warp_sum[kWarps];
+  uint v_warp_sum[kWarps];
+  uint k_warp_base[kWarps];
+  uint v_warp_base[kWarps];
+  float q_bias_warp[kWarps];
+  float q_bias_s[kTileG];
+  atomic_uint k_active_s;
+  atomic_uint v_active_s;
+  atomic_uint k_all_b2_s;
+  atomic_uint v_all_b1_s;
+  float wm[kWarps];
+  float wl[kWarps];
+  float wpg[kWarps];
+  float m_blk_s[kTileG];
+  float l_blk_s[kTileG];
+  uint bad_lanes[kWarps];
+};
+
+template <uint kTileG>
+static inline void derived_k2v1_attn_gqa_impl(
+    device const float *q,
+    device const uint *k_packed,
+    device const int8_t *k_inv8,
+    device const float *k_aux,
+    device const uint *v_packed,
+    device const int8_t *v_inv8,
+    device const float *v_aux,
+    device float *out_m,
+    device float *out_l,
+    device float *out_v,
+    device atomic_uint *status,
+    constant DerivedK2v1GqaParams &p,
+    threadgroup GqaSmem<kTileG> &sm,
+    uint2 tg_id,
+    uint tid) {
+  const uint split = tg_id.x;
+  const uint g_base = tg_id.y * kTileG;
+  const uint g_cnt = min(p.gqa_group - g_base, kTileG);
+  const uint warp = tid >> 5u;
+  const uint lane = tid & 31u;
+  const uint D = p.head_dim;
+  const uint D4 = D >> 2u;
+  const uint steps = D >> 5u;
+
+  // w_k is dead once Phase 1 completes and is reused as shifted_v in Phase 2 (zero extra bytes).
+  threadgroup float (&w_k)[kTileG][kMaxDim] = sm.w_k;
+  threadgroup float (&u_warp)[kWarps][kMaxDim] = sm.u_warp;
+  threadgroup float (&off_k)[kMaxDim] = sm.off_k;
+  threadgroup float (&off_v)[kMaxDim] = sm.off_v;
+  threadgroup ushort (&bit_off_k)[kMaxDim] = sm.bit_off_k;
+  threadgroup ushort (&bit_off_v)[kMaxDim] = sm.bit_off_v;
+  threadgroup uchar (&bits_k)[kMaxDim] = sm.bits_k;
+  threadgroup uchar (&bits_v)[kMaxDim] = sm.bits_v;
+  threadgroup uint (&k_warp_sum)[kWarps] = sm.k_warp_sum;
+  threadgroup uint (&v_warp_sum)[kWarps] = sm.v_warp_sum;
+  threadgroup uint (&k_warp_base)[kWarps] = sm.k_warp_base;
+  threadgroup uint (&v_warp_base)[kWarps] = sm.v_warp_base;
+  threadgroup float (&q_bias_warp)[kWarps] = sm.q_bias_warp;
+  threadgroup float (&q_bias_s)[kTileG] = sm.q_bias_s;
+  threadgroup atomic_uint &k_active_s = sm.k_active_s;
+  threadgroup atomic_uint &v_active_s = sm.v_active_s;
+  threadgroup atomic_uint &k_all_b2_s = sm.k_all_b2_s;
+  threadgroup atomic_uint &v_all_b1_s = sm.v_all_b1_s;
+  threadgroup float (&wm)[kWarps] = sm.wm;
+  threadgroup float (&wl)[kWarps] = sm.wl;
+  threadgroup float (&wpg)[kWarps] = sm.wpg;
+  threadgroup float (&m_blk_s)[kTileG] = sm.m_blk_s;
+  threadgroup float (&l_blk_s)[kTileG] = sm.l_blk_s;
+  threadgroup uint (&bad_lanes)[kWarps] = sm.bad_lanes;
+
+  int bad = 0;
+  uint bk_my = 0u;
+  uint bv_my = 0u;
+  if (tid < D) {
+    const float bkf = k_aux[2u * D + tid];
+    const float bvf = v_aux[2u * D + tid];
+    if (!isfinite(bkf) || bkf < 0.0f || bkf > 8.0f || floor(bkf) != bkf ||
+        !isfinite(bvf) || bvf < 0.0f || bvf > 8.0f || floor(bvf) != bvf) {
+      bad = 1;
+    } else {
+      bk_my = uint(bkf);
+      bv_my = uint(bvf);
+      bits_k[tid] = uchar(bk_my);
+      bits_v[tid] = uchar(bv_my);
+      off_k[tid] = (bk_my == 0u) ? 0.0f : (0.5f - float(1u << (bk_my - 1u)));
+      off_v[tid] = (bv_my == 0u) ? 0.0f : (0.5f - float(1u << (bv_my - 1u)));
+    }
+  }
+  const uint bk_ex = simd_prefix_exclusive_sum(bk_my);
+  const uint bv_ex = simd_prefix_exclusive_sum(bv_my);
+  const uint bk_ws = simd_sum(bk_my);
+  const uint bv_ws = simd_sum(bv_my);
+  if (lane == 0u) {
+    k_warp_sum[warp] = bk_ws;
+    v_warp_sum[warp] = bv_ws;
+  }
+  if (tg_any_bad(bad, warp, lane, bad_lanes)) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+    }
+    return;
+  }
+
+  if (tid == 0u) {
+    uint ck = 0u;
+    uint cv = 0u;
+    for (uint w = 0u; w < kWarps; ++w) {
+      k_warp_base[w] = ck;
+      v_warp_base[w] = cv;
+      if (w < steps) {
+        ck += k_warp_sum[w];
+        cv += v_warp_sum[w];
+      }
+    }
+    if ((ck + 31u) / 32u > p.k_row_words || (cv + 31u) / 32u + 1u > p.v_row_words) {
+      bad = 1;
+    }
+    atomic_store_explicit(&k_active_s, 0u, memory_order_relaxed);
+    atomic_store_explicit(&v_active_s, 0u, memory_order_relaxed);
+    atomic_store_explicit(&k_all_b2_s, 1u, memory_order_relaxed);
+    atomic_store_explicit(&v_all_b1_s, 1u, memory_order_relaxed);
+  }
+  if (tg_any_bad(bad, warp, lane, bad_lanes)) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+    }
+    return;
+  }
+
+  if (tid < D) {
+    bit_off_k[tid] = ushort(k_warp_base[warp] + bk_ex);
+    bit_off_v[tid] = ushort(v_warp_base[warp] + bv_ex);
+    if (tid > 0u) {
+      if (bk_my > 0u && bits_k[tid - 1u] == 0u) bad = 1;
+      if (bv_my > 0u && bits_v[tid - 1u] == 0u) bad = 1;
+    }
+    if (bk_my > 0u) {
+      atomic_fetch_max_explicit(&k_active_s, tid + 1u, memory_order_relaxed);
+      if (bk_my != 2u) atomic_store_explicit(&k_all_b2_s, 0u, memory_order_relaxed);
+    }
+    if (bv_my > 0u) {
+      atomic_fetch_max_explicit(&v_active_s, tid + 1u, memory_order_relaxed);
+      if (bv_my != 1u) atomic_store_explicit(&v_all_b1_s, 0u, memory_order_relaxed);
+    }
+  }
+  if (tg_any_bad(bad, warp, lane, bad_lanes)) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+    }
+    return;
+  }
+
+  const uint k_active = atomic_load_explicit(&k_active_s, memory_order_relaxed);
+  const uint v_active = atomic_load_explicit(&v_active_s, memory_order_relaxed);
+  const uint k_all_b2 = atomic_load_explicit(&k_all_b2_s, memory_order_relaxed);
+  const uint v_all_b1 = atomic_load_explicit(&v_all_b1_s, memory_order_relaxed);
+
+  // Phase 0: read k_inv8 once across all g_cnt query heads in this tile, one 128-col pass at a time
+  // so every threadgroup reduction covers all columns of D <= 256.
+  const uint i_lo = (warp * D) / kWarps;
+  const uint i_hi = ((warp + 1u) * D) / kWarps;
+  const uint n_passes = (D4 + kWarp - 1u) / kWarp;
+  device const char4 *k_inv4 = (device const char4 *)k_inv8;
+  for (uint pass = 0u; pass < n_passes; ++pass) {
+    const uint c4 = pass * kWarp + lane;
+    const uint c0 = c4 << 2u;
+    const uint col_lo = pass * 128u;
+    const uint col_hi = min(col_lo + 128u, D);
+    float4 acc[kTileG];
+    for (uint g = 0u; g < kTileG; ++g) {
+      acc[g] = float4(0.0f);
+    }
+    if (c4 < D4 && c0 < k_active) {
+      for (uint i = i_lo; i < i_hi; ++i) {
+        const float4 v = float4(k_inv4[size_t(i) * size_t(D4) + size_t(c4)]);
+        for (uint g = 0u; g < g_cnt; ++g) {
+          acc[g] = fma(v, float4(q[size_t(g_base + g) * size_t(D) + size_t(i)]), acc[g]);
+        }
+      }
+    }
+    for (uint g = 0u; g < g_cnt; ++g) {
+      if (c4 < D4) {
+        u_warp[warp][c0 + 0u] = acc[g].x;
+        u_warp[warp][c0 + 1u] = acc[g].y;
+        u_warp[warp][c0 + 2u] = acc[g].z;
+        u_warp[warp][c0 + 3u] = acc[g].w;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const uint col = col_lo + tid;
+      if (col < col_hi) {
+        if (col < k_active) {
+          float sum = 0.0f;
+          for (uint w = 0u; w < kWarps; ++w) {
+            sum += u_warp[w][col];
+          }
+          const float wc = sum * k_aux[col];
+          if (!isfinite(wc)) bad = 1;
+          w_k[g][col] = wc;
+        } else {
+          w_k[g][col] = 0.0f;
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+  for (uint g = 0u; g < g_cnt; ++g) {
+    float qb_lane = 0.0f;
+    if (tid < D) {
+      const float qt = q[size_t(g_base + g) * size_t(D) + size_t(tid)];
+      qb_lane = qt * k_aux[D + tid];
+      if (tid < k_active) {
+        qb_lane = fma(off_k[tid], w_k[g][tid], qb_lane);
+      }
+    }
+    const float qb_w = warp_sum(qb_lane);
+    if (lane == 0u) {
+      q_bias_warp[warp] = qb_w;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+      float qb = 0.0f;
+      for (uint w = 0u; w < kWarps; ++w) {
+        qb += q_bias_warp[w];
+      }
+      if (!isfinite(qb)) bad = 1;
+      q_bias_s[g] = qb;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (tg_any_bad(bad, warp, lane, bad_lanes)) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+    }
+    return;
+  }
+
+  const ulong rows_per_split = (ulong(p.rows) + ulong(p.n_splits) - 1ul) / ulong(p.n_splits);
+  const ulong row_lo_ul = ulong(split) * rows_per_split;
+  const uint row_lo = uint(min(row_lo_ul, ulong(p.rows)));
+  const uint row_hi = uint(min(row_lo_ul + rows_per_split, ulong(p.rows)));
+  const uint v_gain_word = p.v_row_words - 1u;
+
+  float m_cur[kTileG];
+  float l_cur[kTileG];
+  float pg_sum[kTileG];
+  float u_acc[kTileG][kMaxSteps];
+  for (uint g = 0u; g < kTileG; ++g) {
+    m_cur[g] = -INFINITY;
+    l_cur[g] = 0.0f;
+    pg_sum[g] = 0.0f;
+    for (uint s = 0u; s < kMaxSteps; ++s) {
+      u_acc[g][s] = 0.0f;
+    }
+  }
+
+  // Phase 1: stream k_packed, v_packed, and gain ONCE across all g_cnt query heads.
+  for (uint r = row_lo + warp; r < row_hi; r += kWarps) {
+    device const uint *kr = k_packed + size_t(r) * size_t(p.k_row_words);
+    float dot_lane[kTileG];
+    for (uint g = 0u; g < kTileG; ++g) {
+      dot_lane[g] = 0.0f;
+    }
+    if (k_all_b2 != 0u && k_active == D) {
+      for (uint s = 0u; s < steps; ++s) {
+        const uint c = s * kWarp + lane;
+        const float uf = float((kr[c >> 4u] >> ((c & 15u) * 2u)) & 3u);
+        for (uint g = 0u; g < g_cnt; ++g) {
+          dot_lane[g] = fma(uf, w_k[g][c], dot_lane[g]);
+        }
+      }
+    } else {
+      for (uint s = 0u; s < steps; ++s) {
+        const uint c = s * kWarp + lane;
+        if (c < k_active) {
+          const float uf = float(read_code(kr, uint(bit_off_k[c]), uint(bits_k[c])));
+          for (uint g = 0u; g < g_cnt; ++g) {
+            dot_lane[g] = fma(uf, w_k[g][c], dot_lane[g]);
+          }
+        }
+      }
+    }
+
+    device const uint *vr = v_packed + size_t(r) * size_t(p.v_row_words);
+    const float gain = float(as_type<half>(ushort(vr[v_gain_word] & 0xffffu)));
+    if (!isfinite(gain)) {
+      bad = 1;
+      break;
+    }
+
+    float pg[kTileG];
+    for (uint g = 0u; g < g_cnt; ++g) {
+      const float dot_all = warp_sum(dot_lane[g]);
+      const float logit = (q_bias_s[g] + dot_all) * p.scale;
+      if (!isfinite(logit)) {
+        bad = 1;
+        pg[g] = 0.0f;
+        continue;
+      }
+      float weight;
+      if (logit > m_cur[g]) {
+        const float alpha = (m_cur[g] == -INFINITY) ? 0.0f : precise::exp(m_cur[g] - logit);
+        l_cur[g] *= alpha;
+        pg_sum[g] *= alpha;
+        for (uint s = 0u; s < kMaxSteps; ++s) {
+          u_acc[g][s] *= alpha;
+        }
+        m_cur[g] = logit;
+        weight = 1.0f;
+      } else {
+        weight = precise::exp(logit - m_cur[g]);
+      }
+      l_cur[g] += weight;
+      const float pg_g = weight * gain;
+      pg_sum[g] += pg_g;
+      pg[g] = pg_g;
+    }
+    if (bad != 0) break;
+
+    if (v_all_b1 != 0u && v_active == D) {
+      for (uint s = 0u; s < steps; ++s) {
+        const uint c = s * kWarp + lane;
+        if (((vr[c >> 5u] >> (c & 31u)) & 1u) != 0u) {
+          for (uint g = 0u; g < g_cnt; ++g) {
+            u_acc[g][s] += pg[g];
+          }
+        }
+      }
+    } else {
+      for (uint s = 0u; s < steps; ++s) {
+        const uint c = s * kWarp + lane;
+        if (c < v_active) {
+          const float uf = float(read_code(vr, uint(bit_off_v[c]), uint(bits_v[c])));
+          for (uint g = 0u; g < g_cnt; ++g) {
+            u_acc[g][s] = fma(pg[g], uf, u_acc[g][s]);
+          }
+        }
+      }
+    }
+  }
+  if (tg_any_bad(bad, warp, lane, bad_lanes)) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+    }
+    return;
+  }
+
+  // Phase 2a: merge the 8 warps per head into shifted_v (reusing w_k storage).
+  for (uint g = 0u; g < g_cnt; ++g) {
+    if (lane == 0u) {
+      wm[warp] = m_cur[g];
+      wl[warp] = l_cur[g];
+      wpg[warp] = pg_sum[g];
+    }
+    for (uint s = 0u; s < steps; ++s) {
+      u_warp[warp][s * kWarp + lane] = u_acc[g][s];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+      float mb = -INFINITY;
+      for (uint w = 0u; w < kWarps; ++w) {
+        mb = fmax(mb, wm[w]);
+      }
+      float lb = 0.0f;
+      for (uint w = 0u; w < kWarps; ++w) {
+        if (wm[w] != -INFINITY) {
+          lb += wl[w] * precise::exp(wm[w] - mb);
+        }
+      }
+      m_blk_s[g] = mb;
+      l_blk_s[g] = lb;
+      const size_t ml_off = size_t(g_base + g) * size_t(p.n_splits) + size_t(split);
+      out_m[ml_off] = mb;
+      out_l[ml_off] = lb;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float mb = m_blk_s[g];
+    const float lb = l_blk_s[g];
+    if (lb <= 0.0f || !isfinite(lb)) {
+      const size_t v_off =
+          (size_t(g_base + g) * size_t(p.n_splits) + size_t(split)) * size_t(D);
+      for (uint i = tid; i < D; i += kThreads) {
+        out_v[v_off + size_t(i)] = 0.0f;
+        w_k[g][i] = 0.0f;
+      }
+    } else {
+      for (uint c = tid; c < D; c += kThreads) {
+        if (c < v_active) {
+          float ut = 0.0f;
+          float pgt = 0.0f;
+          for (uint w = 0u; w < kWarps; ++w) {
+            if (wm[w] != -INFINITY) {
+              const float sc = precise::exp(wm[w] - mb);
+              ut = fma(u_warp[w][c], sc, ut);
+              pgt = fma(wpg[w], sc, pgt);
+            }
+          }
+          w_k[g][c] = (ut + off_v[c] * pgt) * v_aux[c];
+        } else {
+          w_k[g][c] = 0.0f;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // Phase 2b: read v_inv8 once across all g_cnt heads in this tile, one 128-col pass at a time.
+  const uint c_lo = (warp * v_active) / kWarps;
+  const uint c_hi = ((warp + 1u) * v_active) / kWarps;
+  device const char4 *v_inv4 = (device const char4 *)v_inv8;
+  for (uint pass = 0u; pass < n_passes; ++pass) {
+    const uint i4 = pass * kWarp + lane;
+    const uint i0 = i4 << 2u;
+    const uint col_lo = pass * 128u;
+    const uint col_hi = min(col_lo + 128u, D);
+    float4 acc[kTileG];
+    for (uint g = 0u; g < kTileG; ++g) {
+      acc[g] = float4(0.0f);
+    }
+    if (i4 < D4) {
+      for (uint c = c_lo; c < c_hi; ++c) {
+        const float4 v = float4(v_inv4[size_t(c) * size_t(D4) + size_t(i4)]);
+        for (uint g = 0u; g < g_cnt; ++g) {
+          acc[g] = fma(float4(w_k[g][c]), v, acc[g]);
+        }
+      }
+    }
+    for (uint g = 0u; g < g_cnt; ++g) {
+      if (i4 < D4) {
+        u_warp[warp][i0 + 0u] = acc[g].x;
+        u_warp[warp][i0 + 1u] = acc[g].y;
+        u_warp[warp][i0 + 2u] = acc[g].z;
+        u_warp[warp][i0 + 3u] = acc[g].w;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const float lb = l_blk_s[g];
+      const uint col = col_lo + tid;
+      if (lb > 0.0f && isfinite(lb) && col < col_hi) {
+        const size_t v_off =
+            (size_t(g_base + g) * size_t(p.n_splits) + size_t(split)) * size_t(D);
+        float res = lb * v_aux[D + col];
+        for (uint w = 0u; w < kWarps; ++w) {
+          res += u_warp[w][col];
+        }
+        if (!isfinite(res)) bad = 1;
+        out_v[v_off + size_t(col)] = res;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+  if (tg_any_bad(bad, warp, lane, bad_lanes)) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+    }
+  }
+}
+
+kernel void derived_k2v1_attn_gqa4(device const float *q [[buffer(0)]],
+                                   device const uint *k_packed [[buffer(1)]],
+                                   device const int8_t *k_inv8 [[buffer(2)]],
+                                   device const float *k_aux [[buffer(3)]],
+                                   device const uint *v_packed [[buffer(4)]],
+                                   device const int8_t *v_inv8 [[buffer(5)]],
+                                   device const float *v_aux [[buffer(6)]],
+                                   device float *out_m [[buffer(7)]],
+                                   device float *out_l [[buffer(8)]],
+                                   device float *out_v [[buffer(9)]],
+                                   device atomic_uint *status [[buffer(10)]],
+                                   constant DerivedK2v1GqaParams &p [[buffer(11)]],
+                                   uint2 tg_id [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup GqaSmem<4u> sm;
+  derived_k2v1_attn_gqa_impl<4u>(q, k_packed, k_inv8, k_aux, v_packed, v_inv8, v_aux, out_m, out_l,
+                                 out_v, status, p, sm, tg_id, tid);
+}
+
+kernel void derived_k2v1_attn_gqa8(device const float *q [[buffer(0)]],
+                                   device const uint *k_packed [[buffer(1)]],
+                                   device const int8_t *k_inv8 [[buffer(2)]],
+                                   device const float *k_aux [[buffer(3)]],
+                                   device const uint *v_packed [[buffer(4)]],
+                                   device const int8_t *v_inv8 [[buffer(5)]],
+                                   device const float *v_aux [[buffer(6)]],
+                                   device float *out_m [[buffer(7)]],
+                                   device float *out_l [[buffer(8)]],
+                                   device float *out_v [[buffer(9)]],
+                                   device atomic_uint *status [[buffer(10)]],
+                                   constant DerivedK2v1GqaParams &p [[buffer(11)]],
+                                   uint2 tg_id [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup GqaSmem<8u> sm;
+  derived_k2v1_attn_gqa_impl<8u>(q, k_packed, k_inv8, k_aux, v_packed, v_inv8, v_aux, out_m, out_l,
+                                 out_v, status, p, sm, tg_id, tid);
+}

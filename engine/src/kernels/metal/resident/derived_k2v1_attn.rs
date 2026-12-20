@@ -23,11 +23,54 @@ mod tests;
 
 const SOURCE: &str = include_str!("../native/derived_k2v1_attn.metal");
 const KERNEL: &str = "derived_k2v1_attn";
+const KERNEL_GQA4: &str = "derived_k2v1_attn_gqa4";
+const KERNEL_GQA8: &str = "derived_k2v1_attn_gqa8";
 
 pub(crate) const MIN_HEAD_DIM: usize = 32;
 pub(crate) const MAX_HEAD_DIM: usize = 256;
 pub(crate) const MAX_SPLITS: usize = 256;
+pub(crate) const MAX_GQA_GROUP: usize = 16;
 const THREADS: usize = 256;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DerivedK2v1GqaShape {
+    pub(crate) head_dim: usize,
+    pub(crate) rows: usize,
+    pub(crate) k_row_words: usize,
+    pub(crate) v_row_words: usize,
+    pub(crate) n_splits: usize,
+    pub(crate) gqa_group: usize,
+    pub(crate) scale: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DerivedK2v1GqaCall<'b> {
+    pub(crate) q: DeviceRange<'b>,
+    pub(crate) k_packed: DeviceRange<'b>,
+    pub(crate) k_inv8: DeviceRange<'b>,
+    pub(crate) k_aux: DeviceRange<'b>,
+    pub(crate) v_packed: DeviceRange<'b>,
+    pub(crate) v_inv8: DeviceRange<'b>,
+    pub(crate) v_aux: DeviceRange<'b>,
+    pub(crate) out_m: DeviceRange<'b>,
+    pub(crate) out_l: DeviceRange<'b>,
+    pub(crate) out_v: DeviceRange<'b>,
+    pub(crate) status: DeviceRange<'b>,
+    pub(crate) shape: DerivedK2v1GqaShape,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DerivedK2v1GqaParams {
+    head_dim: u32,
+    rows: u32,
+    k_row_words: u32,
+    v_row_words: u32,
+    n_splits: u32,
+    gqa_group: u32,
+    scale: f32,
+}
+const _: () = assert!(std::mem::size_of::<DerivedK2v1GqaParams>() == 28);
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DerivedK2v1Shape {
@@ -101,6 +144,32 @@ impl MetalContext {
         }
         frame.drain()
     }
+
+    /// Evaluates `gqa_group` (`1..=16`) query heads sharing one fitted `(K, V)` `DerivedPage`.
+    pub(crate) fn derived_k2v1_attn_gqa(
+        &self,
+        call: DerivedK2v1GqaCall<'_>,
+        tile_g: usize,
+    ) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.derived_k2v1_attn_gqa(call, tile_g)?;
+        frame.drain().map(|_| ())
+    }
+
+    /// Runs `repeats` back-to-back GQA dispatches inside one command buffer and returns GPU ns.
+    #[cfg(test)]
+    pub(crate) fn derived_k2v1_attn_gqa_timed(
+        &self,
+        call: DerivedK2v1GqaCall<'_>,
+        tile_g: usize,
+        repeats: usize,
+    ) -> Result<u64, EngError> {
+        let mut frame = self.frame_of(repeats);
+        for _ in 0..repeats {
+            frame.derived_k2v1_attn_gqa(call, tile_g)?;
+        }
+        frame.drain()
+    }
 }
 
 impl Frame {
@@ -120,6 +189,137 @@ impl Frame {
         let grid: Grid = [p.n_splits as usize * THREADS, 1, 1];
         self.encode(&kernel, &plan.bindings, &bytes, grid, [THREADS, 1, 1], 1)
     }
+
+    /// Encodes one GQA-batched code-domain `DerivedPage` dispatch (`tile_g` must be `4` or `8`).
+    pub(crate) fn derived_k2v1_attn_gqa(
+        &mut self,
+        call: DerivedK2v1GqaCall<'_>,
+        tile_g: usize,
+    ) -> Result<(), EngError> {
+        let kname = match tile_g {
+            4 => KERNEL_GQA4,
+            8 => KERNEL_GQA8,
+            _ => return Err(rule("tile_g must be 4 or 8")),
+        };
+        let shared = self.shared();
+        let (bindings, p) = plan_gqa_call(shared, &call)?;
+        let kernel = shared.kernel(kname, SOURCE)?;
+        let mut bytes = [0u8; 28];
+        bytes[0..4].copy_from_slice(&p.head_dim.to_le_bytes());
+        bytes[4..8].copy_from_slice(&p.rows.to_le_bytes());
+        bytes[8..12].copy_from_slice(&p.k_row_words.to_le_bytes());
+        bytes[12..16].copy_from_slice(&p.v_row_words.to_le_bytes());
+        bytes[16..20].copy_from_slice(&p.n_splits.to_le_bytes());
+        bytes[20..24].copy_from_slice(&p.gqa_group.to_le_bytes());
+        bytes[24..28].copy_from_slice(&p.scale.to_le_bytes());
+        let g_tiles = (p.gqa_group as usize).div_ceil(tile_g);
+        let grid: Grid = [p.n_splits as usize * THREADS, g_tiles, 1];
+        self.encode(&kernel, &bindings, &bytes, grid, [THREADS, 1, 1], 1)
+    }
+}
+
+fn plan_gqa_call(
+    shared: &Shared,
+    call: &DerivedK2v1GqaCall<'_>,
+) -> Result<([Binding; 11], DerivedK2v1GqaParams), EngError> {
+    let s = call.shape;
+    if !s.head_dim.is_multiple_of(MIN_HEAD_DIM)
+        || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&s.head_dim)
+        || s.rows == 0
+        || s.k_row_words == 0
+        || s.v_row_words < 2
+        || !(1..=MAX_SPLITS.min(s.rows)).contains(&s.n_splits)
+        || !(1..=MAX_GQA_GROUP).contains(&s.gqa_group)
+        || !s.scale.is_finite()
+        || s.scale <= 0.0
+    {
+        return Err(rule("invalid derived_k2v1_attn_gqa shape"));
+    }
+    let q_bytes = s
+        .gqa_group
+        .checked_mul(s.head_dim)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| rule("q span overflow"))?;
+    let kp_bytes = s
+        .rows
+        .checked_mul(s.k_row_words)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| rule("k_packed span overflow"))?;
+    let vp_bytes = s
+        .rows
+        .checked_mul(s.v_row_words)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| rule("v_packed span overflow"))?;
+    let inv_bytes = s.head_dim * s.head_dim;
+    let aux_bytes = 3 * s.head_dim * 4;
+    let sp_bytes = s
+        .gqa_group
+        .checked_mul(s.n_splits)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| rule("split span overflow"))?;
+    let out_v_bytes = sp_bytes
+        .checked_mul(s.head_dim)
+        .ok_or_else(|| rule("out_v span overflow"))?;
+
+    require_range(shared, "q", &call.q, q_bytes, RANGE_ALIGN)?;
+    require_range(shared, "k_packed", &call.k_packed, kp_bytes, RANGE_ALIGN)?;
+    require_range(shared, "k_inv8", &call.k_inv8, inv_bytes, RANGE_ALIGN)?;
+    require_range(shared, "k_aux", &call.k_aux, aux_bytes, RANGE_ALIGN)?;
+    require_range(shared, "v_packed", &call.v_packed, vp_bytes, RANGE_ALIGN)?;
+    require_range(shared, "v_inv8", &call.v_inv8, inv_bytes, RANGE_ALIGN)?;
+    require_range(shared, "v_aux", &call.v_aux, aux_bytes, RANGE_ALIGN)?;
+    require_range(shared, "out_m", &call.out_m, sp_bytes, RANGE_ALIGN)?;
+    require_range(shared, "out_l", &call.out_l, sp_bytes, RANGE_ALIGN)?;
+    require_range(shared, "out_v", &call.out_v, out_v_bytes, RANGE_ALIGN)?;
+    require_range(shared, "status", &call.status, 4, RANGE_ALIGN)?;
+
+    let writes = [call.out_m, call.out_l, call.out_v, call.status];
+    let reads = [
+        call.q,
+        call.k_packed,
+        call.k_inv8,
+        call.k_aux,
+        call.v_packed,
+        call.v_inv8,
+        call.v_aux,
+    ];
+    for (wi, w) in writes.iter().enumerate() {
+        for r in &reads {
+            if overlaps(w, r) {
+                return Err(rule("written range overlaps an input range"));
+            }
+        }
+        for w2 in &writes[wi + 1..] {
+            if overlaps(w, w2) {
+                return Err(rule("written ranges overlap"));
+            }
+        }
+    }
+
+    Ok((
+        [
+            call.q.binding(),
+            call.k_packed.binding(),
+            call.k_inv8.binding(),
+            call.k_aux.binding(),
+            call.v_packed.binding(),
+            call.v_inv8.binding(),
+            call.v_aux.binding(),
+            call.out_m.binding(),
+            call.out_l.binding(),
+            call.out_v.binding(),
+            call.status.binding(),
+        ],
+        DerivedK2v1GqaParams {
+            head_dim: to_u32(s.head_dim)?,
+            rows: to_u32(s.rows)?,
+            k_row_words: to_u32(s.k_row_words)?,
+            v_row_words: to_u32(s.v_row_words)?,
+            n_splits: to_u32(s.n_splits)?,
+            gqa_group: to_u32(s.gqa_group)?,
+            scale: s.scale,
+        },
+    ))
 }
 
 fn plan_call(shared: &Shared, call: &DerivedK2v1Call<'_>) -> Result<Plan, EngError> {

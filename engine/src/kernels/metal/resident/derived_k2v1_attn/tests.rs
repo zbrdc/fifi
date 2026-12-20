@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use super::{DerivedK2v1Call, DerivedK2v1Shape};
+use super::{DerivedK2v1Call, DerivedK2v1GqaCall, DerivedK2v1GqaShape, DerivedK2v1Shape};
 use crate::family::mem::quota::Quota;
 use crate::family::step::derived_attention::fast_linear::{
     linear_page_partial, linear_page_partial_raw,
@@ -658,6 +658,423 @@ fn bench_metal_derived_k2v1_8192() {
         let eff_gbps = (u_bytes as f64 / 1e9) / (us / 1e6);
         eprintln!(
             "METAL_SWEEP mode=uniform_k2v1 splits={splits:3} rows={rows} us={us:7.2} eff_gbps={eff_gbps:6.2}"
+        );
+    }
+}
+
+#[test]
+fn metal_derived_k2v1_attn_gqa_matches_fast_linear_and_refuses_bad_shapes() {
+    let rig = Rig::new();
+    let (hd, rows, splits, gqa, seed) = (256usize, 256usize, 16usize, 8usize, 0x7711u32);
+    let tenant = [7u8; 32];
+    let k_data = synth(rows * hd, seed);
+    let v_data = synth(rows * hd, seed ^ 0x55);
+    let mk = mixed_metric(hd, seed ^ 0x99);
+    let mv = mixed_metric(hd, seed ^ 0xdd);
+    let mut store = DerivedStore::new(
+        Arc::new(Quota::new(0, 256 << 20)),
+        tenant,
+        CodecConfig {
+            chunk_rows: rows,
+            ..CodecConfig::k2v1()
+        },
+    );
+    let k_id = store
+        .fit(
+            PageKey {
+                tenant,
+                slot: 0,
+                visit: 0,
+                kv_head: 0,
+                plane: Plane::Key,
+                first_row: 0,
+                rows,
+            },
+            PlaneView {
+                floats: &k_data,
+                stride: hd,
+                row_width: hd,
+            },
+            rows,
+            &mk,
+        )
+        .expect("fit k");
+    let v_id = store
+        .fit(
+            PageKey {
+                tenant,
+                slot: 0,
+                visit: 0,
+                kv_head: 0,
+                plane: Plane::Value,
+                first_row: 0,
+                rows,
+            },
+            PlaneView {
+                floats: &v_data,
+                stride: hd,
+                row_width: hd,
+            },
+            rows,
+            &mv,
+        )
+        .expect("fit v");
+    let kp = store.get(&k_id).unwrap();
+    let vp = store.get(&v_id).unwrap();
+    let (k_inv8, k_aux) = kp.table_words();
+    let (v_inv8, v_aux) = vp.table_words();
+    let q_all = synth(gqa * hd, seed ^ 0xf3);
+    let scale = 1.0 / (hd as f32).sqrt();
+    let q_buf = Padded::new(&rig.ctx, &f32_bytes(&q_all), 0);
+    let kp_buf = Padded::new(&rig.ctx, &u32_bytes(kp.packed_rows()), 0);
+    let ki_buf = Padded::new(&rig.ctx, &i8_bytes(k_inv8), 0);
+    let ka_buf = Padded::new(&rig.ctx, &f32_bytes(k_aux), 0);
+    let vp_buf = Padded::new(&rig.ctx, &u32_bytes(vp.packed_rows()), 0);
+    let vi_buf = Padded::new(&rig.ctx, &i8_bytes(v_inv8), 0);
+    let va_buf = Padded::new(&rig.ctx, &f32_bytes(v_aux), 0);
+    let om_buf = Padded::new(&rig.ctx, &vec![0u8; gqa * splits * 4], 0);
+    let ol_buf = Padded::new(&rig.ctx, &vec![0u8; gqa * splits * 4], 0);
+    let ov_buf = Padded::new(&rig.ctx, &vec![0u8; gqa * splits * hd * 4], 0);
+    let st_buf = Padded::new(&rig.ctx, &0u32.to_le_bytes(), 0);
+    let shape = DerivedK2v1GqaShape {
+        head_dim: hd,
+        rows,
+        k_row_words: kp.row_words(),
+        v_row_words: vp.row_words(),
+        n_splits: splits,
+        gqa_group: gqa,
+        scale,
+    };
+    let call = DerivedK2v1GqaCall {
+        q: q_buf.all(),
+        k_packed: kp_buf.all(),
+        k_inv8: ki_buf.all(),
+        k_aux: ka_buf.all(),
+        v_packed: vp_buf.all(),
+        v_inv8: vi_buf.all(),
+        v_aux: va_buf.all(),
+        out_m: om_buf.all(),
+        out_l: ol_buf.all(),
+        out_v: ov_buf.all(),
+        status: st_buf.all(),
+        shape,
+    };
+    for tile_g in [4usize, 8] {
+        rig.ctx
+            .derived_k2v1_attn_gqa(call, tile_g)
+            .expect("gqa launch");
+        assert_eq!(read_u32(&st_buf, "status"), 0);
+        let ms = floats(&om_buf.read("out_m"));
+        let ls = floats(&ol_buf.read("out_l"));
+        let vs = floats(&ov_buf.read("out_v"));
+        let sink = 0.25f64;
+        for g in 0..gqa {
+            let got = merge_splits(
+                &ms[g * splits..(g + 1) * splits],
+                &ls[g * splits..(g + 1) * splits],
+                &vs[g * splits * hd..(g + 1) * splits * hd],
+                hd,
+                sink,
+            );
+            let want = linear_page_partial(
+                kp,
+                vp,
+                &Query {
+                    vector: &q_all[g * hd..(g + 1) * hd],
+                    scale: f64::from(scale),
+                    bias: Bias {
+                        table: &[],
+                        extent: 0,
+                        relative: &[],
+                    },
+                    position: rows as u64,
+                },
+                &[],
+            )
+            .expect("oracle")
+            .finish(sink)
+            .expect("finish");
+            let max_diff = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f64, f64::max);
+            assert!(
+                max_diff < 1e-4,
+                "tile_g={tile_g} head={g}: max_diff={max_diff}"
+            );
+        }
+    }
+    // Check invalid gqa_group == 0, bad tile_g, alignment/overlap refusal, partial-tile
+    // gqa_group = 5, empty split (rows = 5, n_splits = 4), and NaN q status |= 4.
+    let mut bad = call;
+    bad.shape.gqa_group = 0;
+    assert!(rig.ctx.derived_k2v1_attn_gqa(bad, 8).is_err());
+    assert!(rig.ctx.derived_k2v1_attn_gqa(call, 6).is_err());
+    let ki_unaligned = Padded::new(&rig.ctx, &i8_bytes(k_inv8), 1);
+    let mut unaligned = call;
+    unaligned.k_inv8 = ki_unaligned.all();
+    assert!(matches!(
+        rig.ctx.derived_k2v1_attn_gqa(unaligned, 8),
+        Err(crate::EngError::BadRequest(_))
+    ));
+    let mut overlapped = call;
+    overlapped.out_m = q_buf.range(0, gqa * splits * 4);
+    assert!(matches!(
+        rig.ctx.derived_k2v1_attn_gqa(overlapped, 8),
+        Err(crate::EngError::BadRequest(_))
+    ));
+
+    let gqa5 = 5usize;
+    let gqa5_splits = 4usize;
+    let gqa5_rows = 5usize;
+    let gqa5_call = DerivedK2v1GqaCall {
+        q: q_buf.range(0, gqa5 * hd * 4),
+        k_packed: kp_buf.range(0, gqa5_rows * kp.row_words() * 4),
+        k_inv8: ki_buf.all(),
+        k_aux: ka_buf.all(),
+        v_packed: vp_buf.range(0, gqa5_rows * vp.row_words() * 4),
+        v_inv8: vi_buf.all(),
+        v_aux: va_buf.all(),
+        out_m: om_buf.range(0, gqa5 * gqa5_splits * 4),
+        out_l: ol_buf.range(0, gqa5 * gqa5_splits * 4),
+        out_v: ov_buf.range(0, gqa5 * gqa5_splits * hd * 4),
+        status: st_buf.all(),
+        shape: DerivedK2v1GqaShape {
+            head_dim: hd,
+            rows: gqa5_rows,
+            k_row_words: kp.row_words(),
+            v_row_words: vp.row_words(),
+            n_splits: gqa5_splits,
+            gqa_group: gqa5,
+            scale,
+        },
+    };
+    for tile_g in [4usize, 8] {
+        rig.ctx
+            .derived_k2v1_attn_gqa(gqa5_call, tile_g)
+            .expect("gqa5 empty-split launch");
+        assert_eq!(read_u32(&st_buf, "gqa5 status"), 0);
+        let ms = floats(&om_buf.read("out_m"));
+        let ls = floats(&ol_buf.read("out_l"));
+        let vs = floats(&ov_buf.read("out_v"));
+        for g in 0..gqa5 {
+            assert_eq!(ms[g * gqa5_splits + 3], f32::NEG_INFINITY);
+            assert_eq!(ls[g * gqa5_splits + 3], 0.0);
+            let got = merge_splits(
+                &ms[g * gqa5_splits..(g + 1) * gqa5_splits],
+                &ls[g * gqa5_splits..(g + 1) * gqa5_splits],
+                &vs[g * gqa5_splits * hd..(g + 1) * gqa5_splits * hd],
+                hd,
+                0.25,
+            );
+            let want = linear_page_partial_raw(
+                &kp.packed_rows()[..gqa5_rows * kp.row_words()],
+                kp.row_words(),
+                k_inv8,
+                k_aux,
+                &vp.packed_rows()[..gqa5_rows * vp.row_words()],
+                vp.row_words(),
+                v_inv8,
+                v_aux,
+                gqa5_rows,
+                0,
+                &Query {
+                    vector: &q_all[g * hd..(g + 1) * hd],
+                    scale: f64::from(scale),
+                    bias: Bias {
+                        table: &[],
+                        extent: 0,
+                        relative: &[],
+                    },
+                    position: gqa5_rows as u64,
+                },
+                &[],
+            )
+            .expect("gqa5 oracle")
+            .finish(0.25)
+            .expect("gqa5 finish");
+            let max_diff = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f64, f64::max);
+            assert!(
+                max_diff < 1e-4,
+                "gqa5 tile_g={tile_g} head={g}: max_diff={max_diff}"
+            );
+        }
+    }
+
+    let mut q_nan = q_all;
+    q_nan[3 * hd] = f32::NAN;
+    let qn_buf = Padded::new(&rig.ctx, &f32_bytes(&q_nan), 0);
+    let mut nan_call = call;
+    nan_call.q = qn_buf.all();
+    rig.ctx
+        .derived_k2v1_attn_gqa(nan_call, 8)
+        .expect("gqa nan launch");
+    assert_eq!(read_u32(&st_buf, "gqa nan status"), 4);
+}
+
+#[test]
+#[ignore = "Metal GPU roofline sweep comparing 8x single-head vs 4-head and 8-head grouped tiles"]
+fn bench_metal_derived_k2v1_gqa_8192() {
+    let rig = Rig::new();
+    let (hd, rows, gqa, seed) = (256usize, 8192usize, 8usize, 0x9922u32);
+    let tenant = [9u8; 32];
+    let k_data = synth(rows * hd, seed);
+    let v_data = synth(rows * hd, seed ^ 0x33);
+    let mk = mixed_metric(hd, seed ^ 0x66);
+    let mv = mixed_metric(hd, seed ^ 0xaa);
+    let mut store = DerivedStore::new(
+        Arc::new(Quota::new(0, 256 << 20)),
+        tenant,
+        CodecConfig {
+            chunk_rows: rows,
+            ..CodecConfig::k2v1()
+        },
+    );
+    let k_id = store
+        .fit(
+            PageKey {
+                tenant,
+                slot: 0,
+                visit: 0,
+                kv_head: 0,
+                plane: Plane::Key,
+                first_row: 0,
+                rows,
+            },
+            PlaneView {
+                floats: &k_data,
+                stride: hd,
+                row_width: hd,
+            },
+            rows,
+            &mk,
+        )
+        .expect("fit k");
+    let v_id = store
+        .fit(
+            PageKey {
+                tenant,
+                slot: 0,
+                visit: 0,
+                kv_head: 0,
+                plane: Plane::Value,
+                first_row: 0,
+                rows,
+            },
+            PlaneView {
+                floats: &v_data,
+                stride: hd,
+                row_width: hd,
+            },
+            rows,
+            &mv,
+        )
+        .expect("fit v");
+    let kp = store.get(&k_id).unwrap();
+    let vp = store.get(&v_id).unwrap();
+    let (k_inv8, k_aux) = kp.table_words();
+    let (v_inv8, v_aux) = vp.table_words();
+    let q_buf = rig
+        .ctx
+        .upload(&f32_bytes(&synth(gqa * hd, 0x77)))
+        .expect("q");
+    let kp_buf = rig.ctx.upload(&u32_bytes(kp.packed_rows())).expect("kp");
+    let ki_buf = rig.ctx.upload(&i8_bytes(k_inv8)).expect("ki");
+    let ka_buf = rig.ctx.upload(&f32_bytes(k_aux)).expect("ka");
+    let vp_buf = rig.ctx.upload(&u32_bytes(vp.packed_rows())).expect("vp");
+    let vi_buf = rig.ctx.upload(&i8_bytes(v_inv8)).expect("vi");
+    let va_buf = rig.ctx.upload(&f32_bytes(v_aux)).expect("va");
+    let max_splits = 256usize;
+    let om_buf = rig.ctx.allocate(gqa * max_splits * 4).expect("om");
+    let ol_buf = rig.ctx.allocate(gqa * max_splits * 4).expect("ol");
+    let ov_buf = rig.ctx.allocate(gqa * max_splits * hd * 4).expect("ov");
+    let st_buf = rig.ctx.upload(&0u32.to_le_bytes()).expect("st");
+    let page_bytes = kp_buf.bytes()
+        + ki_buf.bytes()
+        + ka_buf.bytes()
+        + vp_buf.bytes()
+        + vi_buf.bytes()
+        + va_buf.bytes();
+    let f16_eq_bytes = gqa * rows * hd * 2 * 2;
+    let scale = 1.0 / (hd as f32).sqrt();
+    for splits in [32usize, 64, 128, 256] {
+        let one = DerivedK2v1Call {
+            q: q_buf.range(0, hd * 4).expect("qr"),
+            k_packed: kp_buf.range(0, kp_buf.bytes()).expect("kp"),
+            k_inv8: ki_buf.range(0, ki_buf.bytes()).expect("ki"),
+            k_aux: ka_buf.range(0, ka_buf.bytes()).expect("ka"),
+            v_packed: vp_buf.range(0, vp_buf.bytes()).expect("vp"),
+            v_inv8: vi_buf.range(0, vi_buf.bytes()).expect("vi"),
+            v_aux: va_buf.range(0, va_buf.bytes()).expect("va"),
+            out_m: om_buf.range(0, splits * 4).expect("om"),
+            out_l: ol_buf.range(0, splits * 4).expect("ol"),
+            out_v: ov_buf.range(0, splits * hd * 4).expect("ov"),
+            status: st_buf.range(0, 4).expect("st"),
+            shape: DerivedK2v1Shape {
+                head_dim: hd,
+                rows,
+                k_row_words: kp.row_words(),
+                v_row_words: vp.row_words(),
+                n_splits: splits,
+                scale,
+            },
+        };
+        let _ = rig.ctx.derived_k2v1_attn_timed(one, 4).expect("w1");
+        let one_us = (rig.ctx.derived_k2v1_attn_timed(one, 32).expect("t1") as f64 / 1e3) / 32.0;
+        let gqa_call = DerivedK2v1GqaCall {
+            q: q_buf.range(0, gqa * hd * 4).expect("qg"),
+            k_packed: kp_buf.range(0, kp_buf.bytes()).expect("kp"),
+            k_inv8: ki_buf.range(0, ki_buf.bytes()).expect("ki"),
+            k_aux: ka_buf.range(0, ka_buf.bytes()).expect("ka"),
+            v_packed: vp_buf.range(0, vp_buf.bytes()).expect("vp"),
+            v_inv8: vi_buf.range(0, vi_buf.bytes()).expect("vi"),
+            v_aux: va_buf.range(0, va_buf.bytes()).expect("va"),
+            out_m: om_buf.range(0, gqa * splits * 4).expect("om"),
+            out_l: ol_buf.range(0, gqa * splits * 4).expect("ol"),
+            out_v: ov_buf.range(0, gqa * splits * hd * 4).expect("ov"),
+            status: st_buf.range(0, 4).expect("st"),
+            shape: DerivedK2v1GqaShape {
+                head_dim: hd,
+                rows,
+                k_row_words: kp.row_words(),
+                v_row_words: vp.row_words(),
+                n_splits: splits,
+                gqa_group: gqa,
+                scale,
+            },
+        };
+        let _ = rig
+            .ctx
+            .derived_k2v1_attn_gqa_timed(gqa_call, 4, 4)
+            .expect("w4");
+        let g4_us = (rig
+            .ctx
+            .derived_k2v1_attn_gqa_timed(gqa_call, 4, 32)
+            .expect("t4") as f64
+            / 1e3)
+            / 32.0;
+        let _ = rig
+            .ctx
+            .derived_k2v1_attn_gqa_timed(gqa_call, 8, 4)
+            .expect("w8");
+        let g8_us = (rig
+            .ctx
+            .derived_k2v1_attn_gqa_timed(gqa_call, 8, 32)
+            .expect("t8") as f64
+            / 1e3)
+            / 32.0;
+        let s8_us = one_us * gqa as f64;
+        let g8_f16 = (f16_eq_bytes as f64 / 1e9) / (g8_us / 1e6);
+        let g4_f16 = (f16_eq_bytes as f64 / 1e9) / (g4_us / 1e6);
+        eprintln!(
+            "METAL_GQA_SWEEP gqa={gqa} splits={splits:3} page_bytes={page_bytes} 1head={one_us:6.2}us 8x1={s8_us:6.2}us gqa4={g4_us:6.2}us({g4_f16:7.2}GB/s_F16eq,{:.2}x) gqa8={g8_us:6.2}us({g8_f16:7.2}GB/s_F16eq,{:.2}x)",
+            s8_us / g4_us,
+            s8_us / g8_us
         );
     }
 }
