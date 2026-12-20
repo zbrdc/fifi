@@ -1585,6 +1585,9 @@ impl StepDormantExecutor {
             if pos + 1 >= bounded.hot_pool_rows || self.has_any_cold_blocks() {
                 return false;
             }
+            if self.sparse.as_ref().is_some_and(|s| !s.bounds_all_ready()) {
+                return false;
+            }
             if self.config.mode == DormantMode::Sparse
                 && pos >= self.config.sink + self.config.recent
             {
@@ -1943,6 +1946,7 @@ impl StepDormantExecutor {
         self.invalidate_all_reuse();
         if let Some(sparse) = &self.sparse {
             sparse.note_restore(0);
+            sparse.reset_bounds_from(ctx, stream, 0)?;
         }
         self.explicit_token_range.set((0, 0));
         *self.initial_recurrent_basis.borrow_mut() = gdn_zero_basis();
@@ -2071,7 +2075,6 @@ impl StepDormantExecutor {
             p0,
         )?;
         if sparse.block_sketch_enabled() {
-            sparse.ensure_bounds_ready(ctx, stream, plane_idx, p0 + n)?;
             ctx.sparse_block_sketch_append_chunk(
                 stream,
                 BlockSketchAppendShape {
@@ -2404,7 +2407,6 @@ impl StepDormantExecutor {
                     status_word,
                 )?;
                 if sparse.block_sketch_enabled() {
-                    sparse.ensure_bounds_ready(io.ctx, io.stream, plane_idx, p0 + n)?;
                     io.ctx.sparse_block_sketch_append(
                         io.stream,
                         BlockSketchAppendShape {
@@ -2536,7 +2538,6 @@ impl StepDormantExecutor {
                 status_word,
             )?;
             if sparse.block_sketch_enabled() {
-                sparse.ensure_bounds_ready(io.ctx, io.stream, plane_idx, p0 + n)?;
                 io.ctx.sparse_block_sketch_append(
                     io.stream,
                     BlockSketchAppendShape {
@@ -3532,11 +3533,14 @@ impl StepDormantExecutor {
                 if !sparse.bounds_covers(plane_idx, tail_blk) {
                     return Ok(None);
                 }
-                let (q_range, q_stride_floats) = if n_samples == 1 {
-                    (q_sub.slice((batch_len - 1) * q_row_bytes, q_row_bytes)?, 0)
+                let (q_range, q_stride_floats, q_total_rows) = if n_samples == 1 {
+                    (
+                        q_sub.slice((batch_len - 1) * q_row_bytes, q_row_bytes)?,
+                        0,
+                        0,
+                    )
                 } else {
-                    let step_rows = (batch_len - 1) / (n_samples - 1);
-                    (q_sub, step_rows * hq * hd)
+                    (q_sub, hq * hd, batch_len)
                 };
                 io.ctx.sparse_block_sketch_score(
                     io.stream,
@@ -3550,6 +3554,7 @@ impl StepDormantExecutor {
                         blocks: stride_blocks,
                         past_blocks: tail_blk,
                         scale: score_scale,
+                        q_total_rows,
                     },
                     BlockSketchScoreData {
                         q: q_range,
@@ -6370,6 +6375,7 @@ impl StepDormantExecutor {
         self.invalidate_all_reuse();
         if let Some(sparse) = &self.sparse {
             sparse.note_restore(0);
+            sparse.reset_bounds_from(ctx, stream, 0)?;
         }
         *self.current_top_k.borrow_mut() = self.config.top_k;
         *self.initial_recurrent_basis.borrow_mut() = gdn_zero_basis();
@@ -6436,6 +6442,7 @@ impl StepDormantExecutor {
         self.invalidate_all_reuse();
         if let Some(sparse) = &self.sparse {
             sparse.note_restore(fed);
+            sparse.reset_bounds_from(ctx, stream, fed)?;
         }
         *self.initial_recurrent_basis.borrow_mut() = gdn_zero_basis();
         self.prefix_chain.borrow_mut().reset();
@@ -6660,6 +6667,7 @@ impl StepDormantExecutor {
                 .rewind_to(kept_rows, |b, prev| self.basis_for_block(b, prev));
             if let Some(sparse) = &self.sparse {
                 sparse.note_restore(kept_rows);
+                sparse.reset_bounds_from(ctx, stream, kept_rows)?;
             }
             self.sync_nvme_resource_ledger();
             return Ok(());
@@ -6742,6 +6750,7 @@ impl StepDormantExecutor {
         }
         if let Some(sparse) = &self.sparse {
             sparse.note_restore(kept_rows);
+            sparse.reset_bounds_from(ctx, stream, kept_rows)?;
         }
         self.demote_and_maybe_compact(ctx, stream, state, kept_rows)
     }
@@ -8183,10 +8192,27 @@ pub(crate) fn plan_dormant_physical_backing(
                 .checked_mul(hkv as u64)
                 .and_then(|v| v.checked_mul(4))
                 .ok_or_else(|| EngError::MemoryPlan("dormant block_sums bytes overflow".into()))?;
+            let block_sketch_extra = if cfg.block_sketch {
+                let bounds = (global_slots as u64)
+                    .checked_mul(hkv as u64)
+                    .and_then(|v| v.checked_mul(logical_blocks as u64))
+                    .and_then(|v| v.checked_mul(2))
+                    .and_then(|v| v.checked_mul(cfg.rank as u64))
+                    .and_then(|v| v.checked_mul(2))
+                    .ok_or_else(|| {
+                        EngError::MemoryPlan("dormant block_bounds bytes overflow".into())
+                    })?;
+                bounds.checked_add(block_sums).ok_or_else(|| {
+                    EngError::MemoryPlan("dormant block_sketch bytes overflow".into())
+                })?
+            } else {
+                0
+            };
             (logical_rows as u64)
                 .checked_mul(per_pos)
                 .and_then(|v| v.checked_add(fixed))
                 .and_then(|v| v.checked_add(block_sums))
+                .and_then(|v| v.checked_add(block_sketch_extra))
                 .ok_or_else(|| EngError::MemoryPlan("dormant sparse bytes overflow".into()))?
         } else {
             0
@@ -8212,10 +8238,27 @@ pub(crate) fn plan_dormant_physical_backing(
                 .checked_mul(hkv as u64)
                 .and_then(|v| v.checked_mul(4))
                 .ok_or_else(|| EngError::MemoryPlan("dormant block_sums bytes overflow".into()))?;
+            let block_sketch_extra = if cfg.block_sketch {
+                let bounds = (global_slots as u64)
+                    .checked_mul(hkv as u64)
+                    .and_then(|v| v.checked_mul(logical_blocks as u64))
+                    .and_then(|v| v.checked_mul(2))
+                    .and_then(|v| v.checked_mul(cfg.rank as u64))
+                    .and_then(|v| v.checked_mul(2))
+                    .ok_or_else(|| {
+                        EngError::MemoryPlan("dormant block_bounds bytes overflow".into())
+                    })?;
+                bounds.checked_add(block_sums).ok_or_else(|| {
+                    EngError::MemoryPlan("dormant block_sketch bytes overflow".into())
+                })?
+            } else {
+                0
+            };
             (logical_rows as u64)
                 .checked_mul(per_pos)
                 .and_then(|v| v.checked_add(fixed))
                 .and_then(|v| v.checked_add(block_sums))
+                .and_then(|v| v.checked_add(block_sketch_extra))
                 .ok_or_else(|| EngError::MemoryPlan("dormant sparse bytes overflow".into()))?
         } else {
             0
@@ -9139,15 +9182,27 @@ pub(crate) fn plan_step_rows_for_free_with_tiers(
                             spec.heads_kv,
                             spec.head_dim,
                         )?;
+                        let block_sketch_per_block = if cfg.block_sketch {
+                            (global_slots as u64)
+                                .saturating_mul(spec.heads_kv as u64)
+                                .saturating_mul(2)
+                                .saturating_mul(cfg.rank as u64)
+                                .saturating_mul(2)
+                                .saturating_add((spec.heads_kv as u64).saturating_mul(4))
+                        } else {
+                            0
+                        };
                         let fixed = base_fixed
                             .saturating_add(dormant_fixed)
                             .saturating_add(hot_kv)
-                            .saturating_add(working);
+                            .saturating_add(working)
+                            .saturating_add(block_sketch_per_block);
                         let sparse_per_pos = StepDormantExecutor::per_position_bytes(
                             global_slots,
                             spec.heads_kv,
                             cfg.rank,
                         )
+                        .saturating_add(block_sketch_per_block.div_ceil(bt as u64))
                         .max(1);
                         usize::try_from(device_budget.saturating_sub(fixed) / sparse_per_pos)
                             .unwrap_or(usize::MAX)

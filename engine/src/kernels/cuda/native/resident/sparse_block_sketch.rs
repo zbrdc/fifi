@@ -70,6 +70,7 @@ struct ScoreArgsRaw {
     blocks: c_int,
     past_blocks: c_int,
     scale: c_float,
+    q_total_rows: c_int,
 }
 
 const _: () = assert!(
@@ -98,6 +99,7 @@ const _: () = assert!(
         && offset_of!(ScoreArgsRaw, n_samples) == 40
         && offset_of!(ScoreArgsRaw, past_blocks) == 68
         && offset_of!(ScoreArgsRaw, scale) == 72
+        && offset_of!(ScoreArgsRaw, q_total_rows) == 76
 );
 
 unsafe extern "C" {
@@ -170,6 +172,7 @@ pub(in crate::kernels::cuda) struct BlockSketchScoreInts {
     pub(in crate::kernels::cuda) blocks: c_int,
     pub(in crate::kernels::cuda) past_blocks: c_int,
     pub(in crate::kernels::cuda) scale: c_float,
+    pub(in crate::kernels::cuda) q_total_rows: c_int,
 }
 
 pub(in crate::kernels::cuda) struct BlockSketchScoreDataRaw<'a> {
@@ -332,13 +335,25 @@ pub(in crate::kernels::cuda) fn sparse_block_sketch_score_launch(
     );
     let q_row = product(&[hq, hd])?;
     let q_floats = if ns == 1 {
+        if i.q_total_rows != 0 {
+            return Err(invalid_argument());
+        }
         q_row
     } else {
         let stride = size(i.q_stride_floats)?;
+        let span_rows = if i.q_total_rows == 0 {
+            ns
+        } else {
+            let tr = size(i.q_total_rows)?;
+            if tr < ns {
+                return Err(invalid_argument());
+            }
+            tr
+        };
         if stride < q_row {
             return Err(invalid_argument());
         }
-        (ns - 1)
+        (span_rows - 1)
             .checked_mul(stride)
             .and_then(|v| v.checked_add(q_row))
             .ok_or_else(invalid_argument)?
@@ -384,6 +399,7 @@ pub(in crate::kernels::cuda) fn sparse_block_sketch_score_launch(
         blocks: i.blocks,
         past_blocks: i.past_blocks,
         scale: i.scale,
+        q_total_rows: i.q_total_rows,
     };
     let mut stage = STAGE_NONE;
     // SAFETY: sizes, 4-alignment, and pairwise disjointness of `block_scores`/`status` from all

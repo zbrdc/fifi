@@ -416,12 +416,39 @@ impl SparseExec {
                 .and_then(|v| v.checked_mul(4))
                 .and_then(|v| usize::try_from(v).ok())
                 .ok_or_else(|| rule("block_scores above usize".into()))?;
-            let reset = (0..geom.layers).map(|_| std::cell::Cell::new(0)).collect();
-            (
-                Some(context.allocate(bounds_bytes)?),
-                Some(context.allocate(score_bytes)?),
-                reset,
-            )
+            let blocks_usize = usize::try_from(blocks)
+                .map_err(|_| rule("block_bounds blocks above usize".into()))?;
+            let bounds_buf = context.allocate(bounds_bytes)?;
+            let scores_buf = context.allocate(score_bytes)?;
+            // Eagerly initialize all layers to (+inf, -inf) at construction so graph-capturable
+            // decode steps never enqueue conditional reset nodes.
+            let init_stream = context.stream()?;
+            let plane_stride = geom.n_kv_head * blocks_usize * 2 * cfg.rank * 2;
+            let pairs = cfg.rank / 2;
+            let max_blk_chunk = ((65_535usize * 256) / pairs.max(1)).max(1);
+            for layer in 0..geom.layers {
+                let mut cur = 0usize;
+                while cur < blocks_usize {
+                    let end = (cur + max_blk_chunk).min(blocks_usize);
+                    context.sparse_block_sketch_reset(
+                        &init_stream,
+                        bounds_buf.range(layer * plane_stride, plane_stride)?,
+                        crate::kernels::cuda::resident::sparse_block_sketch::BlockSketchResetShape {
+                            n_kv_head: geom.n_kv_head,
+                            blocks: blocks_usize,
+                            rank: cfg.rank,
+                            blk_begin: cur,
+                            blk_end: end,
+                        },
+                    )?;
+                    cur = end;
+                }
+            }
+            init_stream.synchronize()?;
+            let reset = (0..geom.layers)
+                .map(|_| std::cell::Cell::new(blocks_usize))
+                .collect();
+            (Some(bounds_buf), Some(scores_buf), reset)
         } else {
             (None, None, Vec::new())
         };
@@ -542,35 +569,56 @@ impl SparseExec {
             .ok_or_else(|| rule("block_scores buffer not allocated".into()))
     }
 
-    /// Lazily resets `[bounds_reset_from[layer] .. ceil(end_pos / block_tokens))` to `(+inf, -inf)`
-    /// before folding rows covering `..end_pos` into `block_bounds`.
-    pub(crate) fn ensure_bounds_ready(
+    /// Eagerly resets blocks `[ceil(tokens / block_tokens) .. blocks)` across every layer on
+    /// `stream` so graph-capturable decode steps never issue conditional reset launches.
+    pub(crate) fn reset_bounds_from(
         &self,
         ctx: &CudaContext,
         stream: &crate::kernels::cuda::DeviceStream,
-        layer: usize,
-        end_pos: usize,
+        tokens: usize,
     ) -> Result<(), EngError> {
-        let (Some(bt), Some(cell)) = (self.block_tokens, self.bounds_reset_from.get(layer)) else {
+        let Some(bt) = self.block_tokens else {
             return Ok(());
         };
-        let end_blk = end_pos.div_ceil(bt).min(self.blocks());
-        let lo = cell.get();
-        if lo < end_blk {
-            ctx.sparse_block_sketch_reset(
-                stream,
-                self.block_bounds_plane(layer)?,
-                crate::kernels::cuda::resident::sparse_block_sketch::BlockSketchResetShape {
-                    n_kv_head: self.geom.n_kv_head,
-                    blocks: self.blocks(),
-                    rank: self.cfg.rank,
-                    blk_begin: lo,
-                    blk_end: end_blk,
-                },
-            )?;
-            cell.set(end_blk);
+        if self.block_bounds.is_none() {
+            return Ok(());
+        }
+        let blocks = self.blocks();
+        let keep = tokens.div_ceil(bt).min(blocks);
+        if keep < blocks {
+            let pairs = self.cfg.rank / 2;
+            let max_blk_chunk = ((65_535usize * 256) / pairs.max(1)).max(1);
+            for layer in 0..self.geom.layers {
+                let mut cur = keep;
+                while cur < blocks {
+                    let end = (cur + max_blk_chunk).min(blocks);
+                    ctx.sparse_block_sketch_reset(
+                        stream,
+                        self.block_bounds_plane(layer)?,
+                        crate::kernels::cuda::resident::sparse_block_sketch::BlockSketchResetShape {
+                            n_kv_head: self.geom.n_kv_head,
+                            blocks,
+                            rank: self.cfg.rank,
+                            blk_begin: cur,
+                            blk_end: end,
+                        },
+                    )?;
+                    cur = end;
+                }
+            }
+        }
+        for cell in &self.bounds_reset_from {
+            cell.set(blocks);
         }
         Ok(())
+    }
+
+    pub(crate) fn bounds_all_ready(&self) -> bool {
+        self.block_bounds.is_none()
+            || self
+                .bounds_reset_from
+                .iter()
+                .all(|c| c.get() >= self.blocks())
     }
 
     pub(crate) fn bounds_covers(&self, layer: usize, past_blocks: usize) -> bool {

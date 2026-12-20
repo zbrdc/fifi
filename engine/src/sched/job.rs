@@ -173,6 +173,7 @@ pub(crate) struct DormantReport {
     pub(crate) recall_us_p99: u64,
     pub(crate) recall_us_mean: u64,
     pub(crate) prefill_select_us: u64,
+    /// Host staging, NVMe wait, and kernel submission time for prefill waves (excludes async tail GPU drain).
     pub(crate) prefill_waves_us: u64,
     pub(crate) peer: PeerTierReport,
 }

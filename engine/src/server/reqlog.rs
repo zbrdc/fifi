@@ -1980,8 +1980,8 @@ mod tests {
             recall_us_p95: 450,
             recall_us_p99: 910,
             recall_us_mean: 200,
-            prefill_select_us: 0,
-            prefill_waves_us: 0,
+            prefill_select_us: 1_234,
+            prefill_waves_us: 5_678,
             peer: PeerTierReport::default(),
         };
         entry.dormant = Some(report);
@@ -1996,6 +1996,8 @@ mod tests {
         assert_eq!(line["dormant_blocks_promoted"], 7);
         assert_eq!(line["dormant_recall_us_p50"], 125);
         assert_eq!(line["dormant_recall_us_p95"], 450);
+        assert_eq!(line["dormant_prefill_select_us"], 1_234);
+        assert_eq!(line["dormant_prefill_waves_us"], 5_678);
         assert!(line.get("dormant_peer_blocks_parked").is_none());
 
         report.peer = PeerTierReport {

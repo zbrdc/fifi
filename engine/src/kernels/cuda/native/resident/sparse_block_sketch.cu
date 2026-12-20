@@ -208,13 +208,18 @@ struct ScoreArgs {
     int *status;
     int n_samples, q_stride_floats, n_q_head, n_kv_head, head_dim, rank, blocks, past_blocks;
     float scale;
+    int q_total_rows;
 };
 
 __global__ void sparse_block_sketch_score_k(ScoreArgs a) {
     const int kvh = blockIdx.x, s = blockIdx.y, tid = threadIdx.x;
     const int group = a.n_q_head / a.n_kv_head;
+    const int row_s = (a.n_samples > 1 && a.q_total_rows > 0)
+                          ? (int)(((long long)s * (long long)(a.q_total_rows - 1)) /
+                                  (long long)(a.n_samples - 1))
+                          : s;
     const float *q_base =
-        a.q + (a.n_samples > 1 ? (size_t)s * (size_t)a.q_stride_floats : (size_t)0);
+        a.q + (a.n_samples > 1 ? (size_t)row_s * (size_t)a.q_stride_floats : (size_t)0);
     extern __shared__ float smem[];
     float *qz = smem;
     float *red = smem + group * a.rank;
@@ -357,7 +362,7 @@ __global__ void sparse_block_sketch_score_k(ScoreArgs a) {
             if (!isfinite(score)) {
                 atomicOr(a.status, kStatusInvalidStepState);
             } else {
-                const float clamped = score < 0.f ? 0.f : score;
+                const float clamped = score <= 0.f ? 0.f : score;
                 atomicMax(out_u32 + b, __float_as_uint(clamped));
             }
         }
@@ -379,7 +384,7 @@ __global__ void sparse_block_sketch_score_k(ScoreArgs a) {
             if (!isfinite(score)) {
                 atomicOr(a.status, kStatusInvalidStepState);
             } else {
-                const float clamped = score < 0.f ? 0.f : score;
+                const float clamped = score <= 0.f ? 0.f : score;
                 atomicMax(out_u32 + b, __float_as_uint(clamped));
             }
         }
@@ -525,8 +530,10 @@ extern "C" int inference_cuda_sparse_block_sketch_score_launch(
             in->rank > kMaxRank || in->rank > in->head_dim || (in->rank & 1) != 0 ||
             group * in->rank > kMaxProjection || in->blocks < 1 || in->blocks > kMaxBlocks ||
             in->past_blocks < 1 || in->past_blocks > in->blocks ||
-            (in->n_samples > 1 && in->q_stride_floats < q_row) || !isfinite(in->scale) ||
-            !(in->scale > 0.f)) {
+            (in->n_samples > 1 && in->q_stride_floats < q_row) ||
+            (in->q_total_rows != 0 &&
+             (in->n_samples <= 1 || in->q_total_rows < in->n_samples)) ||
+            !isfinite(in->scale) || !(in->scale > 0.f)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         Failure failure;
@@ -552,6 +559,7 @@ extern "C" int inference_cuda_sparse_block_sketch_score_launch(
         a.blocks = in->blocks;
         a.past_blocks = in->past_blocks;
         a.scale = in->scale;
+        a.q_total_rows = in->q_total_rows;
         const int shared = group * a.rank * 4 + kScoreThreads * 4 + group * 8;
         const dim3 grid(a.n_kv_head, a.n_samples);
         sparse_block_sketch_score_k<<<grid, kScoreThreads, shared, (cudaStream_t)stream>>>(a);

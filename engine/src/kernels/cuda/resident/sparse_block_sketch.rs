@@ -91,6 +91,7 @@ pub(crate) struct BlockSketchScoreShape {
     pub(crate) blocks: usize,
     pub(crate) past_blocks: usize,
     pub(crate) scale: f32,
+    pub(crate) q_total_rows: usize,
 }
 
 pub(crate) struct BlockSketchScoreData<'a> {
@@ -351,6 +352,9 @@ impl CudaContext {
             .checked_mul(shape.head_dim)
             .ok_or_else(|| rule(TAG, "q_row overflow"))?;
         let q_floats = if shape.n_samples == 1 {
+            if shape.q_total_rows != 0 {
+                return Err(rule(TAG, "q_total_rows must be 0 when n_samples == 1"));
+            }
             q_row
         } else {
             if shape.q_stride_floats < q_row {
@@ -359,7 +363,21 @@ impl CudaContext {
                     &format!("q_stride_floats {} < q_row {q_row}", shape.q_stride_floats),
                 ));
             }
-            (shape.n_samples - 1)
+            let span_rows = if shape.q_total_rows == 0 {
+                shape.n_samples
+            } else {
+                if shape.q_total_rows < shape.n_samples {
+                    return Err(rule(
+                        TAG,
+                        &format!(
+                            "q_total_rows {} < n_samples {}",
+                            shape.q_total_rows, shape.n_samples
+                        ),
+                    ));
+                }
+                shape.q_total_rows
+            };
+            (span_rows - 1)
                 .checked_mul(shape.q_stride_floats)
                 .and_then(|v| v.checked_add(q_row))
                 .ok_or_else(|| rule(TAG, "q span overflow"))?
@@ -402,6 +420,7 @@ impl CudaContext {
                 blocks: to_int(TAG, shape.blocks)?,
                 past_blocks: to_int(TAG, shape.past_blocks)?,
                 scale: shape.scale,
+                q_total_rows: to_int(TAG, shape.q_total_rows)?,
             },
         };
         self.launch_on(stream, move |raw_stream| {

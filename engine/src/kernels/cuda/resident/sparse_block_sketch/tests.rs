@@ -164,6 +164,7 @@ fn sparse_block_sketch_parity_and_multi_query_score() {
                 blocks,
                 past_blocks: blocks,
                 scale,
+                q_total_rows: 0,
             },
             BlockSketchScoreData {
                 q: q_dev.range(0, q.len() * 4).expect("qr"),
@@ -234,6 +235,89 @@ fn sparse_block_sketch_parity_and_multi_query_score() {
             "planted needle block 3 must dominate: {got_scores:?}"
         );
     }
+
+    // Regression test for remainder chunk lengths: batch_len=14, n_samples=8 must sample row 13
+    // via (s * 13) / 7 instead of truncating at row 7.
+    let (hq, hkv, hd, rank, bt, blocks) = (4usize, 2usize, 64usize, 8usize, 4usize, 6usize);
+    let rows = bt * blocks;
+    let basis = projection_basis(hkv, hd, rank);
+    let mut k = vec![0.0f32; rows * hkv * hd];
+    for d in 0..hd {
+        k[((4 * bt + 2) * hkv) * hd + d] = 8.0 * basis[d];
+    }
+    let q_total_rows = 14usize;
+    let mut q = vec![0.0f32; q_total_rows * hq * hd];
+    q[13 * hq * hd..13 * hq * hd + hd].copy_from_slice(&basis[..hd]);
+    let k_dev = ctx.upload(&f32s_to_bytes(&k)).expect("k rem");
+    let basis_dev = ctx.upload(&f32s_to_bytes(&basis)).expect("basis rem");
+    let q_dev = ctx.upload(&f32s_to_bytes(&q)).expect("q rem");
+    let bounds_elems = hkv * blocks * 2 * rank;
+    let bounds_dev = ctx.allocate(bounds_elems * 2).expect("bounds rem");
+    let scores_dev = ctx.allocate(hkv * blocks * 4).expect("scores rem");
+    let status_dev = ctx.upload(&0u32.to_le_bytes()).expect("status rem");
+    ctx.sparse_block_sketch_reset(
+        &stream,
+        bounds_dev.range(0, bounds_elems * 2).expect("br"),
+        BlockSketchResetShape {
+            n_kv_head: hkv,
+            blocks,
+            rank,
+            blk_begin: 0,
+            blk_end: blocks,
+        },
+    )
+    .expect("reset rem");
+    ctx.sparse_block_sketch_append_chunk(
+        &stream,
+        BlockSketchAppendShape {
+            rows,
+            n_kv_head: hkv,
+            head_dim: hd,
+            rank,
+            cells: rows,
+            block_tokens: bt,
+            blocks,
+        },
+        BlockSketchAppendData {
+            k: k_dev.range(0, k.len() * 4).expect("kr"),
+            basis: basis_dev.range(0, basis.len() * 4).expect("basr"),
+            bounds: bounds_dev.range(0, bounds_elems * 2).expect("b"),
+        },
+        0,
+    )
+    .expect("append rem");
+    ctx.sparse_block_sketch_score(
+        &stream,
+        BlockSketchScoreShape {
+            n_samples: 8,
+            q_stride_floats: hq * hd,
+            n_q_head: hq,
+            n_kv_head: hkv,
+            head_dim: hd,
+            rank,
+            blocks,
+            past_blocks: blocks,
+            scale: 1.0 / (hd as f32).sqrt(),
+            q_total_rows,
+        },
+        BlockSketchScoreData {
+            q: q_dev.range(0, q.len() * 4).expect("qr"),
+            basis: basis_dev.range(0, basis.len() * 4).expect("basr"),
+            bounds: bounds_dev.range(0, bounds_elems * 2).expect("b"),
+            block_scores: scores_dev.range(0, hkv * blocks * 4).expect("scr"),
+            status: status_dev.range(0, 4).expect("str"),
+        },
+    )
+    .expect("score rem");
+    assert_eq!(read_u32(&status_dev, &stream), 0);
+    let rem_scores = read_f32s(&scores_dev, &stream, hkv * blocks);
+    let best_rem = (0..blocks)
+        .max_by(|&a, &b| rem_scores[a].total_cmp(&rem_scores[b]))
+        .unwrap();
+    assert_eq!(
+        best_rem, 4,
+        "remainder tail row 13 must hit planted block 4: {rem_scores:?}"
+    );
 }
 
 #[test]
@@ -347,6 +431,7 @@ fn sparse_block_sketch_refusals_and_nan_poison() {
             blocks,
             past_blocks: 1,
             scale: 1.0,
+            q_total_rows: 0,
         },
         BlockSketchScoreData {
             q: q_dev.range(0, hq * hd * 4).expect("qr"),
