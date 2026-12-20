@@ -1,0 +1,519 @@
+//! Device tests (Apple Silicon Metal) for `derived_k2v1_attn`: parity against `fast_linear`,
+//! empty splits, 32-bit word-boundary bit crossings, trailing zero-bit components, fail-closed
+//! status `4` checks, wrapper refusals, sentinel protection, and an `#[ignore]` GPU microbench.
+
+use std::sync::Arc;
+
+use super::{DerivedK2v1Call, DerivedK2v1Shape};
+use crate::family::mem::quota::Quota;
+use crate::family::step::derived_attention::fast_linear::{
+    linear_page_partial, linear_page_partial_raw,
+};
+use crate::family::step::derived_attention::{Bias, Query};
+use crate::family::step::derived_state::{CodecConfig, DerivedStore, PageKey, Plane, PlaneView};
+use crate::kernels::metal::testkit::{Padded, Rig, f32_bytes, floats};
+
+fn u32_bytes(v: &[u32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn i8_bytes(v: &[i8]) -> Vec<u8> {
+    v.iter().map(|&x| x as u8).collect()
+}
+
+fn read_u32(p: &Padded, what: &str) -> u32 {
+    u32::from_le_bytes(p.read(what).try_into().expect("4 bytes"))
+}
+
+fn synth(count: usize, seed: u32) -> Vec<f32> {
+    let mut s = seed | 1;
+    (0..count)
+        .map(|_| {
+            let mut sum = 0.0;
+            for _ in 0..3 {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                sum += (s >> 8) as f32 / 16_777_216.0;
+            }
+            sum - 1.5
+        })
+        .collect()
+}
+
+fn mixed_metric(n: usize, seed: u32) -> Vec<f64> {
+    let a = synth(n * n, seed);
+    let mut m = vec![0.0; n * n];
+    for i in 0..n {
+        for j in 0..n {
+            let s: f32 = (0..n).map(|k| a[k * n + i] * a[k * n + j]).sum();
+            m[i * n + j] = f64::from(s) / n as f64 + if i == j { 0.5 } else { 0.0 };
+        }
+    }
+    m
+}
+
+fn merge_splits(ms: &[f32], ls: &[f32], vs: &[f32], hd: usize) -> Vec<f64> {
+    let mb = ms.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut l_tot = 0.0f64;
+    let mut acc = vec![0.0f64; hd];
+    for (s, (&m, &l)) in ms.iter().zip(ls).enumerate() {
+        if m == f32::NEG_INFINITY || l <= 0.0 {
+            continue;
+        }
+        let sc = (f64::from(m) - f64::from(mb)).exp();
+        l_tot += f64::from(l) * sc;
+        for i in 0..hd {
+            acc[i] += f64::from(vs[s * hd + i]) * sc;
+        }
+    }
+    acc.into_iter().map(|v| v / l_tot).collect()
+}
+
+#[test]
+fn metal_derived_k2v1_attn_matches_fast_linear_oracle_and_refuses_bad_shapes() {
+    let rig = Rig::new();
+    for (hd, rows, splits, seed) in [(128usize, 256usize, 8usize, 0x11u32), (256, 256, 16, 0x22)] {
+        let tenant = [5u8; 32];
+        let k_data = synth(rows * hd, seed);
+        let v_data = synth(rows * hd, seed ^ 0x44);
+        let mk = mixed_metric(hd, seed ^ 0x88);
+        let mv = mixed_metric(hd, seed ^ 0xcc);
+        let mut store = DerivedStore::new(
+            Arc::new(Quota::new(0, 256 << 20)),
+            tenant,
+            CodecConfig {
+                chunk_rows: rows,
+                ..CodecConfig::k2v1()
+            },
+        );
+        let k_id = store
+            .fit(
+                PageKey {
+                    tenant,
+                    slot: 0,
+                    visit: 0,
+                    kv_head: 0,
+                    plane: Plane::Key,
+                    first_row: 0,
+                    rows,
+                },
+                PlaneView {
+                    floats: &k_data,
+                    stride: hd,
+                    row_width: hd,
+                },
+                rows,
+                &mk,
+            )
+            .expect("fit k");
+        let v_id = store
+            .fit(
+                PageKey {
+                    tenant,
+                    slot: 0,
+                    visit: 0,
+                    kv_head: 0,
+                    plane: Plane::Value,
+                    first_row: 0,
+                    rows,
+                },
+                PlaneView {
+                    floats: &v_data,
+                    stride: hd,
+                    row_width: hd,
+                },
+                rows,
+                &mv,
+            )
+            .expect("fit v");
+        let kp = store.get(&k_id).unwrap();
+        let vp = store.get(&v_id).unwrap();
+        let (k_inv8, k_aux) = kp.table_words();
+        let (v_inv8, v_aux) = vp.table_words();
+        let q_vec = synth(hd, seed ^ 0xf1);
+        let scale = 1.0 / (hd as f32).sqrt();
+
+        let q_buf = Padded::new(&rig.ctx, &f32_bytes(&q_vec), 0);
+        let kp_buf = Padded::new(&rig.ctx, &u32_bytes(kp.packed_rows()), 0);
+        let ki_buf = Padded::new(&rig.ctx, &i8_bytes(k_inv8), 0);
+        let ka_buf = Padded::new(&rig.ctx, &f32_bytes(k_aux), 0);
+        let vp_buf = Padded::new(&rig.ctx, &u32_bytes(vp.packed_rows()), 0);
+        let vi_buf = Padded::new(&rig.ctx, &i8_bytes(v_inv8), 0);
+        let va_buf = Padded::new(&rig.ctx, &f32_bytes(v_aux), 0);
+        let om_buf = Padded::new(&rig.ctx, &vec![0u8; splits * 4], 0);
+        let ol_buf = Padded::new(&rig.ctx, &vec![0u8; splits * 4], 0);
+        let ov_buf = Padded::new(&rig.ctx, &vec![0u8; splits * hd * 4], 0);
+        let st_buf = Padded::new(&rig.ctx, &0u32.to_le_bytes(), 0);
+
+        let shape = DerivedK2v1Shape {
+            head_dim: hd,
+            rows,
+            k_row_words: kp.row_words(),
+            v_row_words: vp.row_words(),
+            n_splits: splits,
+            scale,
+        };
+        rig.ctx
+            .derived_k2v1_attn(DerivedK2v1Call {
+                q: q_buf.all(),
+                k_packed: kp_buf.all(),
+                k_inv8: ki_buf.all(),
+                k_aux: ka_buf.all(),
+                v_packed: vp_buf.all(),
+                v_inv8: vi_buf.all(),
+                v_aux: va_buf.all(),
+                out_m: om_buf.all(),
+                out_l: ol_buf.all(),
+                out_v: ov_buf.all(),
+                status: st_buf.all(),
+                shape,
+            })
+            .expect("metal launch");
+        assert_eq!(read_u32(&st_buf, "status"), 0);
+        let ms = floats(&om_buf.read("out_m"));
+        let ls = floats(&ol_buf.read("out_l"));
+        let vs = floats(&ov_buf.read("out_v"));
+        let got = merge_splits(&ms, &ls, &vs, hd);
+
+        let want = linear_page_partial(
+            kp,
+            vp,
+            &Query {
+                vector: &q_vec,
+                scale: f64::from(scale),
+                bias: Bias {
+                    table: &[],
+                    extent: 0,
+                    relative: &[],
+                },
+                position: rows as u64,
+            },
+            &[],
+        )
+        .expect("oracle")
+        .finish(f64::NEG_INFINITY)
+        .expect("finish");
+        let max_diff = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_diff < 1e-4,
+            "hd={hd}: Metal derived_k2v1_attn drifted from fast_linear oracle: max_diff={max_diff}"
+        );
+
+        // Bad shape (n_splits > rows) must be rejected before dispatch.
+        let mut bad_shape = shape;
+        bad_shape.rows = 4;
+        assert!(
+            rig.ctx
+                .derived_k2v1_attn(DerivedK2v1Call {
+                    q: q_buf.all(),
+                    k_packed: kp_buf.all(),
+                    k_inv8: ki_buf.all(),
+                    k_aux: ka_buf.all(),
+                    v_packed: vp_buf.all(),
+                    v_inv8: vi_buf.all(),
+                    v_aux: va_buf.all(),
+                    out_m: om_buf.all(),
+                    out_l: ol_buf.all(),
+                    out_v: ov_buf.all(),
+                    status: st_buf.all(),
+                    shape: bad_shape,
+                })
+                .is_err()
+        );
+
+        // Non-finite query must OR mask 4 into status.
+        let mut q_nan = q_vec.clone();
+        q_nan[0] = f32::NAN;
+        let qn_buf = Padded::new(&rig.ctx, &f32_bytes(&q_nan), 0);
+        rig.ctx
+            .derived_k2v1_attn(DerivedK2v1Call {
+                q: qn_buf.all(),
+                k_packed: kp_buf.all(),
+                k_inv8: ki_buf.all(),
+                k_aux: ka_buf.all(),
+                v_packed: vp_buf.all(),
+                v_inv8: vi_buf.all(),
+                v_aux: va_buf.all(),
+                out_m: om_buf.all(),
+                out_l: ol_buf.all(),
+                out_v: ov_buf.all(),
+                status: st_buf.all(),
+                shape,
+            })
+            .expect("nan launch");
+        assert_eq!(read_u32(&st_buf, "nan status"), 4);
+    }
+}
+
+#[test]
+fn metal_derived_k2v1_attn_handles_empty_splits_word_crossings_and_bad_aux() {
+    let rig = Rig::new();
+    let (hd, rows, splits) = (32usize, 5usize, 4usize);
+    let mut k_bits = [0u8; 32];
+    let mut v_bits = [0u8; 32];
+    let k_active = [6u8, 5, 6, 5, 6, 5, 6, 5, 3, 2];
+    let v_active = [5u8, 6, 5, 6, 5, 6, 3];
+    k_bits[..k_active.len()].copy_from_slice(&k_active);
+    v_bits[..v_active.len()].copy_from_slice(&v_active);
+    let k_row_words = 2usize;
+    let v_row_words = 3usize;
+    let mut k_packed = vec![0u32; rows * k_row_words];
+    let mut v_packed = vec![0u32; rows * v_row_words];
+    let gains = [0.5f32, 1.0, 1.5, 0.75, 1.25];
+    let pack = |dst: &mut [u32], bits: &[u8], seed: u32| {
+        let mut s = seed | 1;
+        let mut off = 0usize;
+        for &b in bits {
+            if b == 0 {
+                continue;
+            }
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let u = (s >> 16) & ((1u32 << b) - 1);
+            let w = off >> 5;
+            let sh = off & 31;
+            dst[w] |= u << sh;
+            if sh + usize::from(b) > 32 {
+                dst[w + 1] |= u >> (32 - sh);
+            }
+            off += usize::from(b);
+        }
+    };
+    for r in 0..rows {
+        pack(
+            &mut k_packed[r * k_row_words..(r + 1) * k_row_words],
+            &k_bits,
+            0x100 + r as u32,
+        );
+        let vr = &mut v_packed[r * v_row_words..(r + 1) * v_row_words];
+        pack(&mut vr[..v_row_words - 1], &v_bits, 0x200 + r as u32);
+        vr[v_row_words - 1] = u32::from(half::f16::from_f32(gains[r]).to_bits());
+    }
+    let k_inv8: Vec<i8> = (0..hd * hd).map(|i| ((i * 7 + 3) % 19) as i8 - 9).collect();
+    let v_inv8: Vec<i8> = (0..hd * hd).map(|i| ((i * 5 + 1) % 17) as i8 - 8).collect();
+    let mut k_aux = vec![0.0f32; 3 * hd];
+    let mut v_aux = vec![0.0f32; 3 * hd];
+    for c in 0..hd {
+        k_aux[c] = 0.015;
+        k_aux[hd + c] = (c as f32 - 16.0) * 0.01;
+        k_aux[2 * hd + c] = f32::from(k_bits[c]);
+        v_aux[c] = 0.02;
+        v_aux[hd + c] = (c as f32 - 12.0) * 0.01;
+        v_aux[2 * hd + c] = f32::from(v_bits[c]);
+    }
+    let q_vec = synth(hd, 0x99);
+    let scale = 1.0 / (hd as f32).sqrt();
+
+    let q_buf = Padded::new(&rig.ctx, &f32_bytes(&q_vec), 0);
+    let kp_buf = Padded::new(&rig.ctx, &u32_bytes(&k_packed), 0);
+    let ki_buf = Padded::new(&rig.ctx, &i8_bytes(&k_inv8), 0);
+    let ka_buf = Padded::new(&rig.ctx, &f32_bytes(&k_aux), 0);
+    let vp_buf = Padded::new(&rig.ctx, &u32_bytes(&v_packed), 0);
+    let vi_buf = Padded::new(&rig.ctx, &i8_bytes(&v_inv8), 0);
+    let va_buf = Padded::new(&rig.ctx, &f32_bytes(&v_aux), 0);
+    let om_buf = Padded::new(&rig.ctx, &vec![0u8; splits * 4], 0);
+    let ol_buf = Padded::new(&rig.ctx, &vec![0u8; splits * 4], 0);
+    let ov_buf = Padded::new(&rig.ctx, &vec![0u8; splits * hd * 4], 0);
+    let st_buf = Padded::new(&rig.ctx, &0u32.to_le_bytes(), 0);
+    let shape = DerivedK2v1Shape {
+        head_dim: hd,
+        rows,
+        k_row_words,
+        v_row_words,
+        n_splits: splits,
+        scale,
+    };
+    rig.ctx
+        .derived_k2v1_attn(DerivedK2v1Call {
+            q: q_buf.all(),
+            k_packed: kp_buf.all(),
+            k_inv8: ki_buf.all(),
+            k_aux: ka_buf.all(),
+            v_packed: vp_buf.all(),
+            v_inv8: vi_buf.all(),
+            v_aux: va_buf.all(),
+            out_m: om_buf.all(),
+            out_l: ol_buf.all(),
+            out_v: ov_buf.all(),
+            status: st_buf.all(),
+            shape,
+        })
+        .expect("edge launch");
+    assert_eq!(read_u32(&st_buf, "edge status"), 0);
+    let ms = floats(&om_buf.read("out_m"));
+    let ls = floats(&ol_buf.read("out_l"));
+    let vs = floats(&ov_buf.read("out_v"));
+    assert_eq!(ms[3], f32::NEG_INFINITY, "split 3 must be empty");
+    assert_eq!(ls[3], 0.0, "empty split 3 must have zero weight");
+    let got = merge_splits(&ms, &ls, &vs, hd);
+    let want = linear_page_partial_raw(
+        &k_packed,
+        k_row_words,
+        &k_inv8,
+        &k_aux,
+        &v_packed,
+        v_row_words,
+        &v_inv8,
+        &v_aux,
+        rows,
+        0,
+        &Query {
+            vector: &q_vec,
+            scale: f64::from(scale),
+            bias: Bias {
+                table: &[],
+                extent: 0,
+                relative: &[],
+            },
+            position: rows as u64,
+        },
+        &[],
+    )
+    .expect("raw oracle")
+    .finish(f64::NEG_INFINITY)
+    .expect("finish");
+    let max_diff = got
+        .iter()
+        .zip(&want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f64, f64::max);
+    assert!(
+        max_diff < 1e-4,
+        "Metal mixed-bit empty-split parity drift: max_diff={max_diff}"
+    );
+
+    let mut bad_aux = k_aux;
+    bad_aux[2 * hd] = 2.0;
+    bad_aux[2 * hd + 1] = 0.0;
+    bad_aux[2 * hd + 2] = 1.0;
+    let ka_bad = Padded::new(&rig.ctx, &f32_bytes(&bad_aux), 0);
+    rig.ctx
+        .derived_k2v1_attn(DerivedK2v1Call {
+            q: q_buf.all(),
+            k_packed: kp_buf.all(),
+            k_inv8: ki_buf.all(),
+            k_aux: ka_bad.all(),
+            v_packed: vp_buf.all(),
+            v_inv8: vi_buf.all(),
+            v_aux: va_buf.all(),
+            out_m: om_buf.all(),
+            out_l: ol_buf.all(),
+            out_v: ov_buf.all(),
+            status: st_buf.all(),
+            shape,
+        })
+        .expect("bad aux launch");
+    assert_eq!(read_u32(&st_buf, "bad aux status"), 4);
+}
+
+#[test]
+#[ignore = "Metal GPU bandwidth microbenchmark for 8192-row K2V1 DerivedPage"]
+fn bench_metal_derived_k2v1_8192() {
+    let rig = Rig::new();
+    let (hd, rows, splits) = (256usize, 8192usize, 32usize);
+    let tenant = [7u8; 32];
+    let k_data = synth(rows * hd, 0x33);
+    let v_data = synth(rows * hd, 0x44);
+    let mk = mixed_metric(hd, 0x55);
+    let mv = mixed_metric(hd, 0x66);
+    let mut store = DerivedStore::new(
+        Arc::new(Quota::new(0, 256 << 20)),
+        tenant,
+        CodecConfig::k2v1(),
+    );
+    let k_id = store
+        .fit(
+            PageKey {
+                tenant,
+                slot: 0,
+                visit: 0,
+                kv_head: 0,
+                plane: Plane::Key,
+                first_row: 0,
+                rows,
+            },
+            PlaneView {
+                floats: &k_data,
+                stride: hd,
+                row_width: hd,
+            },
+            rows,
+            &mk,
+        )
+        .expect("fit k");
+    let v_id = store
+        .fit(
+            PageKey {
+                tenant,
+                slot: 0,
+                visit: 0,
+                kv_head: 0,
+                plane: Plane::Value,
+                first_row: 0,
+                rows,
+            },
+            PlaneView {
+                floats: &v_data,
+                stride: hd,
+                row_width: hd,
+            },
+            rows,
+            &mv,
+        )
+        .expect("fit v");
+    let kp = store.get(&k_id).unwrap();
+    let vp = store.get(&v_id).unwrap();
+    let (k_inv8, k_aux) = kp.table_words();
+    let (v_inv8, v_aux) = vp.table_words();
+    let q_buf = rig.ctx.upload(&f32_bytes(&synth(hd, 0x77))).expect("q");
+    let kp_buf = rig.ctx.upload(&u32_bytes(kp.packed_rows())).expect("kp");
+    let ki_buf = rig.ctx.upload(&i8_bytes(k_inv8)).expect("ki");
+    let ka_buf = rig.ctx.upload(&f32_bytes(k_aux)).expect("ka");
+    let vp_buf = rig.ctx.upload(&u32_bytes(vp.packed_rows())).expect("vp");
+    let vi_buf = rig.ctx.upload(&i8_bytes(v_inv8)).expect("vi");
+    let va_buf = rig.ctx.upload(&f32_bytes(v_aux)).expect("va");
+    let om_buf = rig.ctx.allocate(splits * 4).expect("om");
+    let ol_buf = rig.ctx.allocate(splits * 4).expect("ol");
+    let ov_buf = rig.ctx.allocate(splits * hd * 4).expect("ov");
+    let st_buf = rig.ctx.upload(&0u32.to_le_bytes()).expect("st");
+    let call = DerivedK2v1Call {
+        q: q_buf.range(0, q_buf.bytes()).expect("qr"),
+        k_packed: kp_buf.range(0, kp_buf.bytes()).expect("kpr"),
+        k_inv8: ki_buf.range(0, ki_buf.bytes()).expect("kir"),
+        k_aux: ka_buf.range(0, ka_buf.bytes()).expect("kar"),
+        v_packed: vp_buf.range(0, vp_buf.bytes()).expect("vpr"),
+        v_inv8: vi_buf.range(0, vi_buf.bytes()).expect("vir"),
+        v_aux: va_buf.range(0, va_buf.bytes()).expect("var"),
+        out_m: om_buf.range(0, om_buf.bytes()).expect("omr"),
+        out_l: ol_buf.range(0, ol_buf.bytes()).expect("olr"),
+        out_v: ov_buf.range(0, ov_buf.bytes()).expect("ovr"),
+        status: st_buf.range(0, 4).expect("str"),
+        shape: DerivedK2v1Shape {
+            head_dim: hd,
+            rows,
+            k_row_words: kp.row_words(),
+            v_row_words: vp.row_words(),
+            n_splits: splits,
+            scale: 1.0 / (hd as f32).sqrt(),
+        },
+    };
+    let _ = rig.ctx.derived_k2v1_attn_timed(call, 8).expect("warmup");
+    let repeats = 64usize;
+    let total_ns = rig
+        .ctx
+        .derived_k2v1_attn_timed(call, repeats)
+        .expect("timed");
+    let us_per_page = (total_ns as f64 / 1e3) / repeats as f64;
+    let page_bytes = kp_buf.bytes()
+        + ki_buf.bytes()
+        + ka_buf.bytes()
+        + vp_buf.bytes()
+        + vi_buf.bytes()
+        + va_buf.bytes();
+    let eff_gbps = (page_bytes as f64 / 1e9) / (us_per_page / 1e6);
+    eprintln!(
+        "METAL_BENCH_K2V1 D={hd} R={rows} splits={splits} page_bytes={page_bytes} us_per_page={us_per_page:.2} eff_gbps={eff_gbps:.2}"
+    );
+}

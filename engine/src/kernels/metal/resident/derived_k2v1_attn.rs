@@ -1,0 +1,212 @@
+//! Safe Metal launch wrapper for the code-domain `DerivedStore` `K2V1` attention reader
+//! (`native/derived_k2v1_attn.metal`), matching the CUDA kernel contract bit-for-bit in layout
+//! and fail-closed `status |= 4` semantics.
+
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "staged Metal code-domain DerivedStore K2V1 reader pending serving integration"
+    )
+)]
+
+use crate::EngError;
+
+use super::super::context::{Grid, Shared};
+use super::super::frame::Frame;
+use super::super::native::Binding;
+use super::super::{DeviceRange, MetalContext};
+use super::{RANGE_ALIGN, overlaps, require_range};
+
+#[cfg(test)]
+mod tests;
+
+const SOURCE: &str = include_str!("../native/derived_k2v1_attn.metal");
+const KERNEL: &str = "derived_k2v1_attn";
+
+pub(crate) const MIN_HEAD_DIM: usize = 32;
+pub(crate) const MAX_HEAD_DIM: usize = 256;
+pub(crate) const MAX_SPLITS: usize = 64;
+const THREADS: usize = 256;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DerivedK2v1Shape {
+    pub(crate) head_dim: usize,
+    pub(crate) rows: usize,
+    pub(crate) k_row_words: usize,
+    pub(crate) v_row_words: usize,
+    pub(crate) n_splits: usize,
+    pub(crate) scale: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DerivedK2v1Call<'b> {
+    pub(crate) q: DeviceRange<'b>,
+    pub(crate) k_packed: DeviceRange<'b>,
+    pub(crate) k_inv8: DeviceRange<'b>,
+    pub(crate) k_aux: DeviceRange<'b>,
+    pub(crate) v_packed: DeviceRange<'b>,
+    pub(crate) v_inv8: DeviceRange<'b>,
+    pub(crate) v_aux: DeviceRange<'b>,
+    pub(crate) out_m: DeviceRange<'b>,
+    pub(crate) out_l: DeviceRange<'b>,
+    pub(crate) out_v: DeviceRange<'b>,
+    pub(crate) status: DeviceRange<'b>,
+    pub(crate) shape: DerivedK2v1Shape,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DerivedK2v1Params {
+    head_dim: u32,
+    rows: u32,
+    k_row_words: u32,
+    v_row_words: u32,
+    n_splits: u32,
+    scale: f32,
+}
+const _: () = assert!(std::mem::size_of::<DerivedK2v1Params>() == 24);
+
+struct Plan {
+    bindings: [Binding; 11],
+    params: DerivedK2v1Params,
+}
+
+fn rule(detail: &str) -> EngError {
+    EngError::BadRequest(format!("metal derived_k2v1_attn: {detail}"))
+}
+
+fn to_u32(v: usize) -> Result<u32, EngError> {
+    u32::try_from(v).map_err(|_| rule("integer argument exceeds u32::MAX"))
+}
+
+impl MetalContext {
+    /// Evaluates one fitted `(K, V)` `DerivedPage` pair strictly in code domain on Metal.
+    pub(crate) fn derived_k2v1_attn(&self, call: DerivedK2v1Call<'_>) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.derived_k2v1_attn(call)?;
+        frame.drain().map(|_| ())
+    }
+
+    /// Runs `repeats` back-to-back dispatches inside one command buffer and returns GPU ns.
+    #[cfg(test)]
+    pub(crate) fn derived_k2v1_attn_timed(
+        &self,
+        call: DerivedK2v1Call<'_>,
+        repeats: usize,
+    ) -> Result<u64, EngError> {
+        let mut frame = self.frame_of(repeats);
+        for _ in 0..repeats {
+            frame.derived_k2v1_attn(call)?;
+        }
+        frame.drain()
+    }
+}
+
+impl Frame {
+    /// Encodes one code-domain `DerivedPage` attention dispatch into the frame.
+    pub(crate) fn derived_k2v1_attn(&mut self, call: DerivedK2v1Call<'_>) -> Result<(), EngError> {
+        let shared = self.shared();
+        let plan = plan_call(shared, &call)?;
+        let kernel = shared.kernel(KERNEL, SOURCE)?;
+        let p = plan.params;
+        let mut bytes = [0u8; 24];
+        bytes[0..4].copy_from_slice(&p.head_dim.to_le_bytes());
+        bytes[4..8].copy_from_slice(&p.rows.to_le_bytes());
+        bytes[8..12].copy_from_slice(&p.k_row_words.to_le_bytes());
+        bytes[12..16].copy_from_slice(&p.v_row_words.to_le_bytes());
+        bytes[16..20].copy_from_slice(&p.n_splits.to_le_bytes());
+        bytes[20..24].copy_from_slice(&p.scale.to_le_bytes());
+        let grid: Grid = [p.n_splits as usize * THREADS, 1, 1];
+        self.encode(&kernel, &plan.bindings, &bytes, grid, [THREADS, 1, 1], 1)
+    }
+}
+
+fn plan_call(shared: &Shared, call: &DerivedK2v1Call<'_>) -> Result<Plan, EngError> {
+    let s = call.shape;
+    if !s.head_dim.is_multiple_of(MIN_HEAD_DIM)
+        || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&s.head_dim)
+        || s.rows == 0
+        || s.k_row_words == 0
+        || s.v_row_words < 2
+        || !(1..=MAX_SPLITS.min(s.rows)).contains(&s.n_splits)
+        || !s.scale.is_finite()
+        || s.scale <= 0.0
+    {
+        return Err(rule("invalid derived_k2v1_attn shape"));
+    }
+    let q_bytes = s.head_dim * 4;
+    let kp_bytes = s
+        .rows
+        .checked_mul(s.k_row_words)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| rule("k_packed span overflow"))?;
+    let vp_bytes = s
+        .rows
+        .checked_mul(s.v_row_words)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| rule("v_packed span overflow"))?;
+    let inv_bytes = s.head_dim * s.head_dim;
+    let aux_bytes = 3 * s.head_dim * 4;
+    let sp_bytes = s.n_splits * 4;
+    let out_v_bytes = s.n_splits * s.head_dim * 4;
+
+    require_range(shared, "q", &call.q, q_bytes, RANGE_ALIGN)?;
+    require_range(shared, "k_packed", &call.k_packed, kp_bytes, RANGE_ALIGN)?;
+    require_range(shared, "k_inv8", &call.k_inv8, inv_bytes, 1)?;
+    require_range(shared, "k_aux", &call.k_aux, aux_bytes, RANGE_ALIGN)?;
+    require_range(shared, "v_packed", &call.v_packed, vp_bytes, RANGE_ALIGN)?;
+    require_range(shared, "v_inv8", &call.v_inv8, inv_bytes, 1)?;
+    require_range(shared, "v_aux", &call.v_aux, aux_bytes, RANGE_ALIGN)?;
+    require_range(shared, "out_m", &call.out_m, sp_bytes, RANGE_ALIGN)?;
+    require_range(shared, "out_l", &call.out_l, sp_bytes, RANGE_ALIGN)?;
+    require_range(shared, "out_v", &call.out_v, out_v_bytes, RANGE_ALIGN)?;
+    require_range(shared, "status", &call.status, 4, RANGE_ALIGN)?;
+
+    let writes = [call.out_m, call.out_l, call.out_v, call.status];
+    let reads = [
+        call.q,
+        call.k_packed,
+        call.k_inv8,
+        call.k_aux,
+        call.v_packed,
+        call.v_inv8,
+        call.v_aux,
+    ];
+    for (wi, w) in writes.iter().enumerate() {
+        for r in &reads {
+            if overlaps(w, r) {
+                return Err(rule("written range overlaps an input range"));
+            }
+        }
+        for w2 in &writes[wi + 1..] {
+            if overlaps(w, w2) {
+                return Err(rule("written ranges overlap"));
+            }
+        }
+    }
+
+    Ok(Plan {
+        bindings: [
+            call.q.binding(),
+            call.k_packed.binding(),
+            call.k_inv8.binding(),
+            call.k_aux.binding(),
+            call.v_packed.binding(),
+            call.v_inv8.binding(),
+            call.v_aux.binding(),
+            call.out_m.binding(),
+            call.out_l.binding(),
+            call.out_v.binding(),
+            call.status.binding(),
+        ],
+        params: DerivedK2v1Params {
+            head_dim: to_u32(s.head_dim)?,
+            rows: to_u32(s.rows)?,
+            k_row_words: to_u32(s.k_row_words)?,
+            v_row_words: to_u32(s.v_row_words)?,
+            n_splits: to_u32(s.n_splits)?,
+            scale: s.scale,
+        },
+    })
+}
