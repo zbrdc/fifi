@@ -1773,11 +1773,14 @@ pub(crate) fn select_explicit_gguf_card_reuse(
     let prefix_limits = if prefix_reuse {
         crate::family::session::POOLED_PREFIX_LIMITS
     } else {
-        StoreLimits::default()
+        StoreLimits::NONE
     };
     let plain_reuse = prefix_reuse.then_some(crate::family::executor::KEPT_LIMITS);
-    let disk = if pooled {
-        let header = crate::weights::shared_header(gguf_path, max_header_bytes)?;
+    let disk = if pooled && prefix_reuse {
+        let header = crate::weights::shared_header(
+            gguf_path,
+            u64::try_from(max_header_bytes).unwrap_or(u64::MAX),
+        )?;
         explicit_gguf_disk_plan(
             label,
             family_dir,
@@ -1787,6 +1790,11 @@ pub(crate) fn select_explicit_gguf_card_reuse(
             &header,
             text_identity,
         )?
+    } else if !prefix_reuse {
+        if kv_cache.is_some() {
+            eprintln!("{label}: kv disk tier off: prefix_reuse is disabled");
+        }
+        None
     } else {
         if kv_cache.is_some() {
             eprintln!(
@@ -5458,7 +5466,7 @@ mod tests {
             &text_id,
         )
         .expect("reuse off succeeds");
-        assert_eq!(off.prefix_limits, StoreLimits::default());
+        assert_eq!(off.prefix_limits, StoreLimits::NONE);
         assert_eq!(off.plain_reuse, None);
         assert!(off.disk.is_none());
 
