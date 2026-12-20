@@ -1134,15 +1134,14 @@ impl Q36Executor {
             first_logits: None,
             _fixed_state: fixed_state,
         };
-        let resource_ledger =
-            crate::family::mem::resource_ledger::ResourceLedger::from_current_mac(
-                None,
-                decoder.weights.byte_len()?,
-                None,
-                false,
-                fixed_state_bytes,
-                0,
-            );
+        let resource_ledger = crate::family::mem::resource_ledger::ResourceLedger::from_current_mac(
+            None,
+            decoder.weights.byte_len()?,
+            None,
+            false,
+            fixed_state_bytes,
+            0,
+        );
         let mut executor = Self {
             prefix: PrefixSlot::with_limits(rules.prefix_store),
             disk: None,
