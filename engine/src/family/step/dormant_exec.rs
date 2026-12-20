@@ -3393,7 +3393,11 @@ impl StepDormantExecutor {
 
         let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
         let past_end = tail_blk * bt;
+        if !sparse.sketch_covers(past_end) {
+            return Ok(None);
+        }
         let past_pos = (past_end - 1) as i32;
+        sparse.clear_status(io.stream)?;
         bounded
             .phys_pos_buf
             .write_at_enqueue(io.stream, 0, &past_pos.to_le_bytes())?;
@@ -13210,7 +13214,8 @@ mod tests {
         let prefill_chunk = 128usize;
         let cold_budget = 2usize;
         let planted_block = 3usize;
-        let query_row_in_final_chunk = 64usize;
+        // Exact mid-chunk row sampled by `(s * 127) / 7` at `s = 3` (`PREFILL_SPARSE_SAMPLES = 8`).
+        let query_row_in_final_chunk = 54usize;
 
         let run_arm = |hq: usize,
                        hkv: usize,
