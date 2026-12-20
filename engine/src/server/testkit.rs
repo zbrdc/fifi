@@ -250,6 +250,7 @@ fn entry_with(
         handle: engine.handle(),
         bundle: bundle(),
         warm: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        chat_cache: std::sync::Arc::new(super::chat_cache::ChatResponseCache::default()),
         context_limit,
         prefix_reuse: false,
         prefix_reuse_reason: "test entry: prefix reuse is off".to_string(),

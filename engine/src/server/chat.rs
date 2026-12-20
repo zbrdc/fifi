@@ -112,6 +112,27 @@ async fn reply(state: &AppState, tenant: TenantId, body: Body) -> Result<Respons
     let stream = input.stream;
     // Read before the first pass: the Raon self-correction switch resolves the serving engine.
     let correct = super::self_correct::armed(state, &input).then(|| input.clone());
+    let cache_eligible = super::chat_cache::enabled()
+        && super::chat_cache::eligible_input(&input)
+        && correct.is_none();
+    let mut cache_slot: Option<(Arc<EngineEntry>, [u8; 32])> = None;
+    if cache_eligible
+        && let Ok(entry) = state.resolve(None, input.engine.as_deref(), input.model.as_deref())
+        && let Ok(sampling) = input.sampling.resolve(&entry.defaults)
+        && sampling.is_greedy()
+    {
+        let key = super::chat_cache::key(&tenant, &bytes);
+        if let Some(cached) = entry.chat_cache.lookup(&key) {
+            let (body, budget) = cached.reissue(state.next_completion_id(), unix_seconds());
+            let mut response =
+                with_budget(with_execution_identity(Json(body).into_response()), &budget);
+            response
+                .headers_mut()
+                .insert("x-fifi-chat-cache", HeaderValue::from_static("hit"));
+            return Ok(response);
+        }
+        cache_slot = Some((entry, key));
+    }
     let mut submitted =
         submit_many_for_tenant(state, input, "POST", "/v1/chat/completions", &tenant).await?;
     if stream {
@@ -169,6 +190,22 @@ async fn reply(state: &AppState, tenant: TenantId, body: Body) -> Result<Respons
         })
         .collect();
     let completion = ChatCompletion::from_choices(&submitted.head, choices, usage);
+    if let Some((entry, key)) = cache_slot
+        && let Ok(body) = serde_json::to_value(&completion)
+        && super::chat_cache::cacheable(&body)
+    {
+        entry.chat_cache.insert(
+            key,
+            super::chat_cache::CachedResponse {
+                body: body.clone(),
+                budget: submitted.budget.clone(),
+            },
+        );
+        return Ok(with_budget(
+            with_execution_identity(Json(body).into_response()),
+            &submitted.budget,
+        ));
+    }
     Ok(with_budget(
         with_execution_identity(Json(completion).into_response()),
         &submitted.budget,
@@ -980,6 +1017,64 @@ mod tests {
         assert_eq!(first["object"], "chat.completion");
         assert_ne!(first["id"], second["id"]);
         assert!(first["created"].as_u64().expect("created") > 1_700_000_000);
+    }
+
+    struct CacheEnabled;
+
+    impl CacheEnabled {
+        fn new() -> Self {
+            super::super::chat_cache::set_test_enabled(true);
+            Self
+        }
+    }
+
+    impl Drop for CacheEnabled {
+        fn drop(&mut self) {
+            super::super::chat_cache::set_test_enabled(false);
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_greedy_chat_reply_is_reissued_from_the_cache_with_a_fresh_id() {
+        let _enabled = CacheEnabled::new();
+        let engine = testkit::engine(testkit::script("Hello!"));
+        let app = app(&engine, 4_096);
+        let body = request(json!({"temperature": 0, "max_tokens": 8}));
+        let (status, first_headers, first_bytes) =
+            testkit::send(&app, testkit::post_json("/v1/chat/completions", &body)).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, second_headers, second_bytes) =
+            testkit::send(&app, testkit::post_json("/v1/chat/completions", &body)).await;
+        assert_eq!(status, StatusCode::OK);
+        let first = testkit::json_of(&first_bytes);
+        let second = testkit::json_of(&second_bytes);
+        assert_eq!(
+            first["choices"][0]["message"],
+            second["choices"][0]["message"]
+        );
+        assert_eq!(first["usage"], second["usage"]);
+        assert_ne!(first["id"], second["id"]);
+        assert!(first_headers.get("x-fifi-chat-cache").is_none());
+        assert_eq!(
+            second_headers
+                .get("x-fifi-chat-cache")
+                .and_then(|value| value.to_str().ok()),
+            Some("hit")
+        );
+    }
+
+    #[tokio::test]
+    async fn sampled_chat_requests_are_never_served_from_the_greedy_cache() {
+        let _enabled = CacheEnabled::new();
+        let engine = testkit::engine([testkit::script("ab"), testkit::script("cd")].concat());
+        let app = app(&engine, 4_096);
+        let body = request(json!({"temperature": 1.0, "max_tokens": 2}));
+        for _ in 0..2 {
+            let (status, headers, _) =
+                testkit::send(&app, testkit::post_json("/v1/chat/completions", &body)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(headers.get("x-fifi-chat-cache").is_none());
+        }
     }
 
     #[tokio::test]

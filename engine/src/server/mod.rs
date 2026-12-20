@@ -8,6 +8,7 @@ mod budget;
 #[cfg(test)]
 mod cancel_tests;
 mod chat;
+mod chat_cache;
 mod completions;
 pub(crate) mod config;
 #[cfg(test)]

@@ -62,6 +62,9 @@ pub(crate) struct EngineEntry {
     /// one active slot plus one displaced slot. The first eligible
     /// request initializes this cache.
     pub(crate) warm: std::sync::Arc<std::sync::Mutex<Option<crate::tokenizer::WarmTurnCache>>>,
+    /// Bounded exact deterministic chat response cache for this engine entry. Dropped when the
+    /// entry is replaced, so engine restarts never reuse stale responses.
+    pub(crate) chat_cache: std::sync::Arc<super::chat_cache::ChatResponseCache>,
     /// The sampling defaults of this engine: the `temperature`, `top_p`, `top_k` and
     /// `repetition_penalty` that its `model_dir/generation_config.json` sets, with the contract
     /// default for an absent file or key. The chat handler applies them to every field that a

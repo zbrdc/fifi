@@ -830,6 +830,7 @@ pub(crate) fn start_one(
         prefix_reuse,
         prefix_reuse_reason,
         warm: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        chat_cache: std::sync::Arc::new(super::chat_cache::ChatResponseCache::default()),
         defaults: loaded.values,
         defaults_file_extensions: loaded.file_extensions,
         effective,
