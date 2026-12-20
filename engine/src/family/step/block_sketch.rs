@@ -673,7 +673,18 @@ mod tests {
 
         // NaN key poisons its block bound and makes scoring fail closed.
         k[0] = f32::NAN;
-        append_block_minmax_cpu(&k, &basis, &mut bounds, 0, 1, hkv, hd, rank, bt, blocks);
+        append_block_minmax_cpu(
+            &k[..hkv * hd],
+            &basis,
+            &mut bounds,
+            0,
+            1,
+            hkv,
+            hd,
+            rank,
+            bt,
+            blocks,
+        );
         assert!(is_nan_f16(bounds[0]), "NaN must poison block 0 lo bound");
         assert!(is_nan_f16(bounds[rank]), "NaN must poison block 0 hi bound");
         assert!(

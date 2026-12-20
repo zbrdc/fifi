@@ -31,6 +31,15 @@ pub(crate) const MAX_CELLS: usize = (1 << 30) - 1;
 pub(crate) const MAX_BLOCKS: usize = 1 << 24;
 
 #[derive(Debug, Clone, Copy)]
+pub(crate) struct BlockSketchResetShape {
+    pub(crate) n_kv_head: usize,
+    pub(crate) blocks: usize,
+    pub(crate) rank: usize,
+    pub(crate) blk_begin: usize,
+    pub(crate) blk_end: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct BlockSketchAppendShape {
     pub(crate) rows: usize,
     pub(crate) n_kv_head: usize,
@@ -189,14 +198,17 @@ impl CudaContext {
         &self,
         stream: &DeviceStream,
         bounds: DeviceRange<'_>,
-        n_kv_head: usize,
-        blocks: usize,
-        rank: usize,
-        blk_begin: usize,
-        blk_end: usize,
+        shape: BlockSketchResetShape,
     ) -> Result<(), EngError> {
         const TAG: &str = "sparse_block_sketch_reset";
         self.ensure_usable()?;
+        let BlockSketchResetShape {
+            n_kv_head,
+            blocks,
+            rank,
+            blk_begin,
+            blk_end,
+        } = shape;
         if !(1..=MAX_N_KV_HEAD).contains(&n_kv_head)
             || !(1..=MAX_BLOCKS).contains(&blocks)
             || !(MIN_RANK..=MAX_RANK).contains(&rank)
@@ -330,7 +342,7 @@ impl CudaContext {
             || !(1..=MAX_BLOCKS).contains(&shape.blocks)
             || !(1..=shape.blocks).contains(&shape.past_blocks)
             || !shape.scale.is_finite()
-            || !(shape.scale > 0.0)
+            || shape.scale <= 0.0
         {
             return Err(rule(TAG, "invalid block-sketch score shape"));
         }

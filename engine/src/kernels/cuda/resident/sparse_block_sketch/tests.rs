@@ -1,13 +1,14 @@
 //! Device parity and fail-closed tests for `sparse_block_sketch`.
 
 use super::{
-    BlockSketchAppendData, BlockSketchAppendShape, BlockSketchScoreData, BlockSketchScoreShape,
+    BlockSketchAppendData, BlockSketchAppendShape, BlockSketchResetShape, BlockSketchScoreData,
+    BlockSketchScoreShape,
 };
 use crate::family::step::block_sketch::{
     F16_QNAN, append_block_minmax_cpu, f16_to_f32, init_bounds_plane, score_blocks_minmax_cpu,
 };
 use crate::family::step::sparse_exec::projection_basis;
-use crate::kernels::cuda::resident::testkit::{self, Rng};
+use crate::kernels::cuda::testkit::{self, Rng};
 use crate::kernels::cuda::{CudaContext, DeviceBuffer};
 
 fn f32s_to_bytes(v: &[f32]) -> Vec<u8> {
@@ -93,11 +94,13 @@ fn sparse_block_sketch_parity_and_multi_query_score() {
         ctx.sparse_block_sketch_reset(
             &stream,
             bounds_dev.range(0, bounds_elems * 2).expect("br"),
-            hkv,
-            blocks,
-            rank,
-            0,
-            blocks,
+            BlockSketchResetShape {
+                n_kv_head: hkv,
+                blocks,
+                rank,
+                blk_begin: 0,
+                blk_end: blocks,
+            },
         )
         .expect("reset");
 
@@ -259,11 +262,13 @@ fn sparse_block_sketch_refusals_and_nan_poison() {
     ctx.sparse_block_sketch_reset(
         &stream,
         bounds_dev.range(0, bounds_elems * 2).expect("br"),
-        hkv,
-        blocks,
-        rank,
-        0,
-        blocks,
+        BlockSketchResetShape {
+            n_kv_head: hkv,
+            blocks,
+            rank,
+            blk_begin: 0,
+            blk_end: blocks,
+        },
     )
     .expect("reset");
     // Bad device position triggers status mask 4 and writes nothing.
@@ -294,11 +299,13 @@ fn sparse_block_sketch_refusals_and_nan_poison() {
         ctx.sparse_block_sketch_reset(
             &stream,
             bounds_dev.range(0, bounds_elems * 2).expect("br"),
-            hkv,
-            blocks,
-            7,
-            0,
-            blocks,
+            BlockSketchResetShape {
+                n_kv_head: hkv,
+                blocks,
+                rank: 7,
+                blk_begin: 0,
+                blk_end: blocks,
+            },
         )
         .is_err()
     );

@@ -29,8 +29,6 @@ constexpr int kMaxCells = (1 << 30) - 1;
 constexpr int kMaxBlocks = 1 << 24;
 constexpr int kStatusInvalidStepState = 4;
 
-constexpr unsigned short kF16PosInf = 0x7c00u;
-constexpr unsigned short kF16NegInf = 0xfc00u;
 constexpr unsigned short kF16QNaN = 0x7e00u;
 constexpr unsigned int kPairPosInf = 0x7c007c00u;
 constexpr unsigned int kPairNegInf = 0xfc00fc00u;

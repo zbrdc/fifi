@@ -560,11 +560,13 @@ impl SparseExec {
             ctx.sparse_block_sketch_reset(
                 stream,
                 self.block_bounds_plane(layer)?,
-                self.geom.n_kv_head,
-                self.blocks(),
-                self.cfg.rank,
-                lo,
-                end_blk,
+                crate::kernels::cuda::resident::sparse_block_sketch::BlockSketchResetShape {
+                    n_kv_head: self.geom.n_kv_head,
+                    blocks: self.blocks(),
+                    rank: self.cfg.rank,
+                    blk_begin: lo,
+                    blk_end: end_blk,
+                },
             )?;
             cell.set(end_blk);
         }
