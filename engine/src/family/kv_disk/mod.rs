@@ -598,6 +598,14 @@ struct State {
     /// concurrent reader or writer still held a reference. Retried as soon as any reader or writer
     /// releases its hold so cancelled concurrent readers never leave poisoned entries indexed.
     deferred_corrupt_objects: Vec<H64>,
+    /// Total manifest bytes across all live entries in `records` (matches `State::used()`).
+    manifest_bytes_total: u64,
+    /// Total bytes across distinct object IDs referenced by `records` (matches `State::used()`).
+    unique_object_bytes: u64,
+    /// Reference counts and first-seen byte sizes of object IDs named by live `records`.
+    object_refs: std::collections::HashMap<[u8; 32], (usize, u64)>,
+    /// Reference counts of manifest SHAs present in live `records`.
+    record_shas: std::collections::HashMap<[u8; 32], usize>,
     /// Optional shared physical storage budget coordinated with Honeycomb NVMe spill.
     shared_budget: Option<Arc<SharedDiskBudget>>,
     /// Live byte footprint currently reconciled into `shared_budget`.
@@ -607,33 +615,92 @@ struct State {
 }
 
 impl State {
-    /// Bytes on disk: every manifest and each distinct object once.
-    fn used(&self) -> u64 {
-        let mut seen = HashSet::new();
-        let mut bytes = 0u64;
-        for record in &self.records {
-            bytes += record.manifest_bytes;
-            for &(id, size) in &record.objects {
-                if seen.insert(id.0) {
-                    bytes += size;
+    fn index_record_fields(
+        manifest_bytes_total: &mut u64,
+        unique_object_bytes: &mut u64,
+        object_refs: &mut std::collections::HashMap<[u8; 32], (usize, u64)>,
+        record_shas: &mut std::collections::HashMap<[u8; 32], usize>,
+        record: &Record,
+    ) {
+        *manifest_bytes_total = manifest_bytes_total.saturating_add(record.manifest_bytes);
+        *record_shas.entry(record.sha.0).or_insert(0) += 1;
+        for &(id, size) in &record.objects {
+            match object_refs.entry(id.0) {
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    debug_assert_eq!(e.get().1, size);
+                    e.get_mut().0 += 1;
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert((1, size));
+                    *unique_object_bytes = unique_object_bytes.saturating_add(size);
                 }
             }
         }
+    }
+
+    fn push_record(&mut self, record: Record) {
+        Self::index_record_fields(
+            &mut self.manifest_bytes_total,
+            &mut self.unique_object_bytes,
+            &mut self.object_refs,
+            &mut self.record_shas,
+            &record,
+        );
+        self.records.push(record);
+    }
+
+    fn unindex_record(&mut self, record: &Record) {
+        self.manifest_bytes_total = self
+            .manifest_bytes_total
+            .saturating_sub(record.manifest_bytes);
+        if let std::collections::hash_map::Entry::Occupied(mut e) =
+            self.record_shas.entry(record.sha.0)
+        {
+            if *e.get() <= 1 {
+                e.remove();
+            } else {
+                *e.get_mut() -= 1;
+            }
+        }
+        for &(id, _) in &record.objects {
+            if let std::collections::hash_map::Entry::Occupied(mut e) = self.object_refs.entry(id.0)
+            {
+                if e.get().0 <= 1 {
+                    let (_, size) = e.remove();
+                    self.unique_object_bytes = self.unique_object_bytes.saturating_sub(size);
+                } else {
+                    e.get_mut().0 -= 1;
+                }
+            }
+        }
+    }
+
+    fn has_live_object(&self, id: &[u8; 32]) -> bool {
+        self.object_refs.contains_key(id)
+    }
+
+    /// Bytes on disk: every manifest and each distinct object once (`O(pinned_retained + unreclaimed)`).
+    fn used(&self) -> u64 {
+        let mut bytes = self
+            .manifest_bytes_total
+            .saturating_add(self.unique_object_bytes);
         for (&id, &size) in &self.pinned_retained {
-            if seen.insert(id) {
-                bytes += size;
+            if !self.object_refs.contains_key(&id) {
+                bytes = bytes.saturating_add(size);
             }
         }
         for (&(kind, id), &size) in &self.unreclaimed_files {
             match kind {
                 UnreclaimedKind::Entry => {
-                    if !self.records.iter().any(|r| r.sha.0 == id) {
-                        bytes += size;
+                    if !self.record_shas.contains_key(&id) {
+                        bytes = bytes.saturating_add(size);
                     }
                 }
                 UnreclaimedKind::Object => {
-                    if seen.insert(id) {
-                        bytes += size;
+                    if !self.object_refs.contains_key(&id)
+                        && !self.pinned_retained.contains_key(&id)
+                    {
+                        bytes = bytes.saturating_add(size);
                     }
                 }
             }
@@ -804,7 +871,7 @@ impl Shared {
         for ((kind, id), size) in pending {
             match kind {
                 UnreclaimedKind::Entry => {
-                    if state.records.iter().any(|r| r.sha.0 == id) {
+                    if state.record_shas.contains_key(&id) {
                         continue;
                     }
                     if Self::is_reader_fenced(state, &id)
@@ -814,11 +881,7 @@ impl Shared {
                     }
                 }
                 UnreclaimedKind::Object => {
-                    let live = state
-                        .records
-                        .iter()
-                        .any(|r| r.objects.iter().any(|(obj_id, _)| obj_id.0 == id))
-                        || state.pinned.contains_key(&id);
+                    let live = state.has_live_object(&id) || state.pinned.contains_key(&id);
                     if live {
                         continue;
                     }
@@ -833,13 +896,10 @@ impl Shared {
     /// Removes one entry and every object no other entry names.
     fn remove_record(&self, state: &mut State, at: usize) {
         let record = state.records.remove(at);
+        state.unindex_record(&record);
         self.remove_entry_file(state, &record.sha, record.manifest_bytes);
         for &(id, size) in &record.objects {
-            let named = state
-                .records
-                .iter()
-                .any(|other| other.objects.iter().any(|(other_id, _)| other_id == &id));
-            if named {
+            if state.has_live_object(&id.0) {
                 continue;
             }
             if state.pinned.contains_key(&id.0) {
@@ -863,11 +923,7 @@ impl Shared {
                     size_hint = state.pinned_bytes.remove(&id.0).unwrap_or(0);
                 }
             }
-            let still_held = state
-                .records
-                .iter()
-                .any(|record| record.objects.iter().any(|(other, _)| other == id))
-                || state.pinned.contains_key(&id.0);
+            let still_held = state.has_live_object(&id.0) || state.pinned.contains_key(&id.0);
             if !still_held {
                 let retained = state.pinned_retained.remove(&id.0).unwrap_or(size_hint);
                 self.remove_object_file(state, id, retained);
@@ -880,22 +936,21 @@ impl Shared {
     /// concurrent reader or writer still holds a reference, records `corrupt_id` in
     /// `state.deferred_corrupt_objects` so the purge completes as soon as that hold releases.
     fn purge_corrupt_object(&self, state: &mut State, corrupt_id: &H64) {
-        let mut idx = state.records.len();
-        while idx > 0 {
-            idx -= 1;
-            let depends = state.records[idx]
-                .objects
-                .iter()
-                .any(|(id, _)| id == corrupt_id);
-            if depends && !Self::is_reader_fenced(state, &state.records[idx].sha.0) {
-                self.remove_record(state, idx);
+        if state.has_live_object(&corrupt_id.0) {
+            let mut idx = state.records.len();
+            while idx > 0 {
+                idx -= 1;
+                let depends = state.records[idx]
+                    .objects
+                    .iter()
+                    .any(|(id, _)| id == corrupt_id);
+                if depends && !Self::is_reader_fenced(state, &state.records[idx].sha.0) {
+                    self.remove_record(state, idx);
+                }
             }
         }
-        let still_held = state
-            .records
-            .iter()
-            .any(|other| other.objects.iter().any(|(id, _)| id == corrupt_id))
-            || state.pinned.contains_key(&corrupt_id.0);
+        let still_held =
+            state.has_live_object(&corrupt_id.0) || state.pinned.contains_key(&corrupt_id.0);
         if !still_held {
             let hint = state
                 .pinned_retained
@@ -913,11 +968,21 @@ impl Shared {
     fn drain_deferred_corrupt_purges(&self, state: &mut State) {
         if !state.deferred_corrupt_entries.is_empty() {
             let entries = std::mem::take(&mut state.deferred_corrupt_entries);
+            let mut to_remove = HashSet::new();
             for sha in entries {
                 if Self::is_reader_fenced(state, &sha.0) {
                     state.deferred_corrupt_entries.push(sha);
-                } else if let Some(at) = state.records.iter().position(|r| r.sha == sha) {
-                    self.remove_record(state, at);
+                } else if state.record_shas.contains_key(&sha.0) {
+                    to_remove.insert(sha.0);
+                }
+            }
+            if !to_remove.is_empty() {
+                let mut idx = state.records.len();
+                while idx > 0 {
+                    idx -= 1;
+                    if to_remove.contains(&state.records[idx].sha.0) {
+                        self.remove_record(state, idx);
+                    }
                 }
             }
         }
@@ -2264,6 +2329,19 @@ impl KvDisk {
         let staging_unreclaimed_bytes = root.unreclaimed_staging_bytes();
         let root_key = root.root_key();
         let clock = records.len() as u64;
+        let mut manifest_bytes_total = 0u64;
+        let mut unique_object_bytes = 0u64;
+        let mut object_refs = std::collections::HashMap::new();
+        let mut record_shas = std::collections::HashMap::new();
+        for record in &records {
+            State::index_record_fields(
+                &mut manifest_bytes_total,
+                &mut unique_object_bytes,
+                &mut object_refs,
+                &mut record_shas,
+                record,
+            );
+        }
         let state = State {
             aborted: HashSet::new(),
             records,
@@ -2285,6 +2363,10 @@ impl KvDisk {
             root_key,
             deferred_corrupt_entries: Vec::new(),
             deferred_corrupt_objects: Vec::new(),
+            manifest_bytes_total,
+            unique_object_bytes,
+            object_refs,
+            record_shas,
             shared_budget: None,
             tracked_committed_bytes: 0,
             tracked_evictions: 0,
@@ -3071,13 +3153,8 @@ impl KvDisk {
             report.dropped_stale_entries += 1;
         }
         self.shared.sync_budget_usage(&mut state);
-        let named: HashSet<[u8; 32]> = state
-            .records
-            .iter()
-            .flat_map(|record| record.objects.iter().map(|(id, _)| id.0))
-            .collect();
         for (id, _, _) in &objects {
-            if !named.contains(&id.0) && !state.pinned.contains_key(&id.0) {
+            if !state.has_live_object(&id.0) && !state.pinned.contains_key(&id.0) {
                 self.shared.root.remove_object(id);
                 report.removed_orphan_objects += 1;
             }
@@ -3594,25 +3671,34 @@ impl KvDisk {
         let (namespace, found) = {
             let state = self.shared.lock();
             let (namespace, _) = self.shared.scope_pair(&state, tenant_scope);
-            let found = state
-                .records
-                .iter()
-                .filter(|record| record.namespace == namespace && record.tokens.len() >= 2)
-                .filter_map(|record| {
-                    let record_positions = record.tokens.len() - 1;
-                    let lcp = tokens
-                        .iter()
-                        .zip(record.tokens.iter())
-                        .take_while(|(a, b)| a == b)
-                        .count();
-                    let shared_positions = lcp.min(target_positions).min(record_positions);
-                    (shared_positions >= BLOCK_ROWS as usize).then_some((
-                        shared_positions,
-                        record.tokens.len(),
-                        record.sha,
-                    ))
-                })
-                .max_by_key(|&(shared_positions, key_len, _)| (shared_positions, key_len));
+            let mut found: Option<(usize, usize, H64)> = None;
+            for record in &state.records {
+                if record.namespace != namespace || record.tokens.len() < 2 {
+                    continue;
+                }
+                let record_positions = record.tokens.len() - 1;
+                let max_shared = target_positions.min(record_positions);
+                if max_shared < BLOCK_ROWS as usize
+                    || found.is_some_and(|(best_sp, best_kl, _)| {
+                        (max_shared, record.tokens.len()) < (best_sp, best_kl)
+                    })
+                {
+                    continue;
+                }
+                let lcp = tokens
+                    .iter()
+                    .zip(record.tokens.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let shared_positions = lcp.min(max_shared);
+                if shared_positions >= BLOCK_ROWS as usize
+                    && found.is_none_or(|(best_sp, best_kl, _)| {
+                        (shared_positions, record.tokens.len()) >= (best_sp, best_kl)
+                    })
+                {
+                    found = Some((shared_positions, record.tokens.len(), record.sha));
+                }
+            }
             (namespace, found)
         };
         let Some((shared_positions, _, sha)) = found else {
@@ -3627,13 +3713,19 @@ impl KvDisk {
             return out;
         }
         let max_positions = shared_positions as u64;
+        let mut checked_deps: std::collections::HashMap<[u8; 32], Option<u64>> =
+            std::collections::HashMap::new();
         let dep_by_id: std::collections::HashMap<[u8; 32], Dependency> = manifest
             .dependencies
             .into_iter()
             .filter(|dep| {
-                std::fs::metadata(self.shared.root.object_path(&dep.id))
-                    .map(|m| m.is_file() && m.len() == dep.file_bytes)
-                    .unwrap_or(false)
+                let actual = *checked_deps.entry(dep.id.0).or_insert_with(|| {
+                    std::fs::metadata(self.shared.root.object_path(&dep.id))
+                        .ok()
+                        .filter(|m| m.is_file())
+                        .map(|m| m.len())
+                });
+                actual == Some(dep.file_bytes)
             })
             .map(|dep| (dep.id.0, dep))
             .collect();
@@ -4247,7 +4339,7 @@ fn feed(
             .map(|(at, _)| at)
             .collect();
         // Records are indexed before removal shifts them: remove from the back.
-        state.records.push(Record {
+        state.push_record(Record {
             sha,
             namespace: job.namespace,
             tokens: job.spec.tokens.clone().into(),
@@ -4260,7 +4352,7 @@ fn feed(
             shared.remove_record(&mut state, at);
         }
     } else {
-        state.records.push(Record {
+        state.push_record(Record {
             sha,
             namespace: job.namespace,
             tokens: job.spec.tokens.clone().into(),
@@ -7819,6 +7911,136 @@ mod frame_dedup_tests {
         let snap = budget.snapshot();
         assert_eq!(snap.kv_disk_used_bytes, 0);
         assert_eq!(snap.kv_disk_in_flight_bytes, 0);
+    }
+
+    #[test]
+    fn indexed_accounting_matches_naive_scan_across_lifecycle() {
+        fn naive_used(state: &State) -> u64 {
+            let mut seen = HashSet::new();
+            let mut bytes = 0u64;
+            for record in &state.records {
+                bytes = bytes.saturating_add(record.manifest_bytes);
+                for &(id, size) in &record.objects {
+                    if seen.insert(id.0) {
+                        bytes = bytes.saturating_add(size);
+                    }
+                }
+            }
+            for (&id, &size) in &state.pinned_retained {
+                if seen.insert(id) {
+                    bytes = bytes.saturating_add(size);
+                }
+            }
+            for (&(kind, id), &size) in &state.unreclaimed_files {
+                match kind {
+                    UnreclaimedKind::Entry => {
+                        if !state.records.iter().any(|r| r.sha.0 == id) {
+                            bytes = bytes.saturating_add(size);
+                        }
+                    }
+                    UnreclaimedKind::Object => {
+                        if seen.insert(id) {
+                            bytes = bytes.saturating_add(size);
+                        }
+                    }
+                }
+            }
+            bytes
+                .saturating_add(state.retained_foreign_bytes)
+                .saturating_add(state.staging_unreclaimed_bytes)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("c");
+        let (cache, _) = KvDisk::open(&cache_dir, 1024 * 1024, &test_load()).unwrap();
+        let sha_a = H64::from_digest([1u8; 32]);
+        let sha_b = H64::from_digest([2u8; 32]);
+        let sha_c = H64::from_digest([3u8; 32]);
+        let obj_shared = H64::from_digest([10u8; 32]);
+        let obj_dup = H64::from_digest([11u8; 32]);
+        let obj_only_b = H64::from_digest([12u8; 32]);
+        let obj_orphan = H64::from_digest([13u8; 32]);
+
+        let mut state = cache.shared.lock();
+        let ns = state.namespace;
+        state.push_record(Record {
+            sha: sha_a,
+            namespace: ns,
+            tokens: vec![1, 2, 3].into(),
+            capture: Capture::Tip,
+            objects: vec![(obj_shared, 100), (obj_dup, 250), (obj_dup, 250)],
+            manifest_bytes: 40,
+            last_use: 1,
+        });
+        assert_eq!(state.used(), naive_used(&state));
+        assert_eq!(state.used(), 390);
+
+        state.push_record(Record {
+            sha: sha_b,
+            namespace: ns,
+            tokens: vec![1, 2, 4].into(),
+            capture: Capture::Periodic,
+            objects: vec![(obj_shared, 100), (obj_only_b, 300)],
+            manifest_bytes: 50,
+            last_use: 2,
+        });
+        state.push_record(Record {
+            sha: sha_c,
+            namespace: ns,
+            tokens: vec![1, 2, 5].into(),
+            capture: Capture::Periodic,
+            objects: vec![(obj_only_b, 300)],
+            manifest_bytes: 60,
+            last_use: 3,
+        });
+        // Overlapping pinned_retained + unreclaimed_files entries must each count once.
+        state.pinned_retained.insert(obj_shared.0, 100);
+        state.pinned_retained.insert(obj_orphan.0, 77);
+        state
+            .unreclaimed_files
+            .insert((UnreclaimedKind::Entry, sha_a.0), 40);
+        state
+            .unreclaimed_files
+            .insert((UnreclaimedKind::Entry, [9u8; 32]), 33);
+        state
+            .unreclaimed_files
+            .insert((UnreclaimedKind::Object, obj_shared.0), 100);
+        state
+            .unreclaimed_files
+            .insert((UnreclaimedKind::Object, obj_orphan.0), 77);
+        state
+            .unreclaimed_files
+            .insert((UnreclaimedKind::Object, [8u8; 32]), 19);
+        assert_eq!(state.used(), naive_used(&state));
+
+        // Removing sha_a drops obj_dup (refcount 2 -> 0) while keeping obj_shared (2 -> 1).
+        cache.shared.remove_record(&mut state, 0);
+        assert!(!state.has_live_object(&obj_dup.0));
+        assert!(state.has_live_object(&obj_shared.0));
+        assert!(!state.record_shas.contains_key(&sha_a.0));
+        assert_eq!(state.used(), naive_used(&state));
+
+        // Deferred corrupt purge keeps fenced sha_b and removes unfenced sha_c in one sweep.
+        state.reading.insert(sha_b.0, 1);
+        state.deferred_corrupt_entries.push(sha_b);
+        state.deferred_corrupt_entries.push(sha_c);
+        cache.shared.drain_deferred_corrupt_purges(&mut state);
+        assert!(state.record_shas.contains_key(&sha_b.0));
+        assert!(!state.record_shas.contains_key(&sha_c.0));
+        assert_eq!(state.deferred_corrupt_entries, vec![sha_b]);
+        assert_eq!(state.used(), naive_used(&state));
+
+        // Dropping reader fence lets purge_corrupt_object clear sha_b and obj_shared refcount.
+        state.reading.remove(&sha_b.0);
+        cache.shared.purge_corrupt_object(&mut state, &obj_shared);
+        assert!(!state.has_live_object(&obj_shared.0));
+        assert!(!state.has_live_object(&obj_only_b.0));
+        assert!(state.records.is_empty());
+        assert_eq!(state.manifest_bytes_total, 0);
+        assert_eq!(state.unique_object_bytes, 0);
+        assert!(state.object_refs.is_empty());
+        assert!(state.record_shas.is_empty());
+        assert_eq!(state.used(), naive_used(&state));
     }
 }
 
