@@ -978,10 +978,9 @@ mod feed_tests {
             include_prompt_logprobs: true,
             ..req
         };
-        let mut full_sess = exec.new_session().expect("second session");
         let reference = exec
             .score(
-                &mut full_sess,
+                &mut sess,
                 &full_prompt_req,
                 &std::sync::atomic::AtomicBool::new(false),
             )
