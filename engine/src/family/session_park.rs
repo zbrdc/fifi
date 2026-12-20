@@ -1801,7 +1801,7 @@ impl SessionParkConfig {
             honeycomb_host_budget_bytes(),
             cfg.nvme_dir.is_some(),
             cfg.nvme_max_bytes,
-            false,
+            current_device_is_integrated(),
         )?;
         cfg.nvme_direct_io = nvme_direct_io;
         if let Some(raw) = low_wm_raw.as_deref() {
@@ -3942,6 +3942,8 @@ pub(crate) struct FreelistSpillStore {
     inject_truncate_failure: bool,
     #[cfg(test)]
     inject_unlink_failure: bool,
+    #[cfg(test)]
+    reclaim_sync_count: usize,
 }
 
 impl FreelistSpillStore {
@@ -4170,6 +4172,8 @@ impl FreelistSpillStore {
             inject_truncate_failure: false,
             #[cfg(test)]
             inject_unlink_failure: false,
+            #[cfg(test)]
+            reclaim_sync_count: 0,
         })
     }
 
@@ -4409,6 +4413,10 @@ impl FreelistSpillStore {
     }
 
     fn finish_slot_reclaim(&mut self, eviction_delta: u64) {
+        #[cfg(test)]
+        {
+            self.reclaim_sync_count += 1;
+        }
         self.shrink_trailing_free_slots();
         self.compact_if_empty();
         if let Some(ref budget) = self.budget {
@@ -4466,6 +4474,7 @@ impl FreelistSpillStore {
         for slot_idx in reclaimed_slots {
             self.free_slots.push(slot_idx);
         }
+        let mut removed_cids = Vec::new();
         if !failed_seqs.is_empty() {
             let failed_cids: Vec<ChunkId> = self
                 .slots
@@ -4474,11 +4483,24 @@ impl FreelistSpillStore {
                 .map(|(cid, _)| *cid)
                 .collect();
             for cid in failed_cids {
-                self.remove(&cid);
+                if self.remove_without_reclaim(&cid) {
+                    removed_cids.push(cid);
+                }
             }
         }
         for cid in ready_removals {
-            self.remove(&cid);
+            if self.remove_without_reclaim(&cid) {
+                removed_cids.push(cid);
+            }
+        }
+        if !removed_cids.is_empty() {
+            if removed_cids.len() > 8 {
+                let removed_set: std::collections::HashSet<ChunkId> =
+                    removed_cids.into_iter().collect();
+                self.lru.retain(|id| !removed_set.contains(id));
+            } else {
+                self.lru.retain(|id| !removed_cids.contains(id));
+            }
         }
         self.finish_slot_reclaim(0);
     }
@@ -5289,7 +5311,7 @@ impl FreelistSpillStore {
         Ok((ready, coalesced))
     }
 
-    pub(crate) fn remove(&mut self, chunk_id: &ChunkId) -> bool {
+    fn remove_without_reclaim(&mut self, chunk_id: &ChunkId) -> bool {
         if self.is_reader_fenced(chunk_id) {
             self.shared
                 .lock()
@@ -5301,10 +5323,15 @@ impl FreelistSpillStore {
         let Some(meta) = self.slots.remove(chunk_id) else {
             return false;
         };
-        {
-            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            guard.deferred_chunk_removals.remove(chunk_id);
-            Self::release_or_defer_old_slot(&mut self.free_slots, &mut guard, &meta);
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        guard.deferred_chunk_removals.remove(chunk_id);
+        Self::release_or_defer_old_slot(&mut self.free_slots, &mut guard, &meta);
+        true
+    }
+
+    pub(crate) fn remove(&mut self, chunk_id: &ChunkId) -> bool {
+        if !self.remove_without_reclaim(chunk_id) {
+            return false;
         }
         if let Some(pos) = self.lru.iter().position(|id| id == chunk_id) {
             self.lru.remove(pos);
@@ -19508,6 +19535,57 @@ mod tests {
     }
 
     #[test]
+    fn freelist_spill_reclaim_deferred_batches_lru_and_syncs_once() {
+        let dir = temp_nvme_dir("deferred_batch_reclaim");
+        let stride = 1024usize;
+        let budget = SharedDiskBudget::partition(16 * 1024, Some(16 * 1024), true);
+        let mut spill = FreelistSpillStore::open(&dir, stride, Some(16 * 1024)).unwrap();
+        spill.attach_shared_budget(Arc::clone(&budget));
+        let cid = |b: u8| -> ChunkId { [b; 32] };
+        for b in 0u8..12 {
+            spill.enqueue_spill(cid(b), vec![b; 512]).unwrap();
+        }
+        spill.flush();
+        assert_eq!(spill.physical_bytes(), 12 * 1024);
+        assert_eq!(budget.snapshot().honeycomb_used_bytes, 12 * 1024);
+
+        // Fence and defer removal of 10 chunks (> 8 HashSet path), keeping cid(2) and cid(9) live.
+        let remove_ids: Vec<ChunkId> = (0u8..12).filter(|&b| b != 2 && b != 9).map(cid).collect();
+        let fence = spill.acquire_reader_fences(&remove_ids);
+        for id in &remove_ids {
+            assert!(!spill.remove(id));
+        }
+        drop(fence);
+
+        let syncs_before = spill.reclaim_sync_count;
+        spill.reclaim_deferred_state();
+        assert_eq!(
+            spill.reclaim_sync_count - syncs_before,
+            1,
+            "batched deferred reclaim must sync trailing truncation and budget once"
+        );
+        assert_eq!(
+            spill.lru.iter().copied().collect::<Vec<_>>(),
+            vec![cid(2), cid(9)]
+        );
+        assert_eq!(spill.slots.len(), 2);
+        assert_eq!(spill.free_slots.len(), 8);
+        assert_eq!(spill.physical_bytes(), 10 * 1024);
+        assert_eq!(budget.snapshot().honeycomb_used_bytes, 10 * 1024);
+
+        // Trailing cid(9) truncates to slot 2 (3072 B), then cid(2) truncates to 0 B.
+        assert!(spill.remove(&cid(9)));
+        assert_eq!(spill.physical_bytes(), 3 * 1024);
+        assert_eq!(budget.snapshot().honeycomb_used_bytes, 3 * 1024);
+        assert!(spill.remove(&cid(2)));
+        assert_eq!(spill.physical_bytes(), 0);
+        assert_eq!(budget.snapshot().honeycomb_used_bytes, 0);
+        assert!(spill.lru.is_empty());
+        drop(spill);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn heterogeneous_mixed_visit_sizing_and_park_template_identity() {
         // 1. Order-independent spill stride and exact heterogeneous per-visit accounting.
         let mla_small = AttentionVisitMeta {
@@ -20260,6 +20338,27 @@ mod tests {
         assert_eq!(req_opt_in, DirectIoRequest::OptIn);
         assert_eq!(d_dio_opt_in.source, PlanSource::Env);
         assert!(d_dio_opt_in.chosen.contains("pressured=true"));
+
+        let (req_integrated, d_dio_integrated) =
+            resolve_honeycomb_direct_io_decision_from_override(
+                DirectIoEnvOverride::Auto,
+                Some(3 * 1024 * 1024 * 1024),
+                true,
+                Some(4 * 1024 * 1024 * 1024),
+                true,
+            )
+            .expect("integrated direct-io policy decision");
+        assert_eq!(req_integrated, DirectIoRequest::DefaultOff);
+        assert!(
+            d_dio_integrated.alternatives[0]
+                .reason
+                .contains("hardware_qualified=false")
+        );
+        assert!(
+            d_dio_spacious.alternatives[0]
+                .reason
+                .contains("hardware_qualified=true")
+        );
     }
 
     #[test]
