@@ -13200,6 +13200,7 @@ mod tests {
         ) {
             return;
         }
+        use crate::family::project::cuda::CudaWeights;
         use std::os::unix::fs::PermissionsExt;
 
         let ctx = CudaContext::new().expect("primary context");
