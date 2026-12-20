@@ -13174,8 +13174,8 @@ mod tests {
             .validate()
             .expect_err("sparse_prefill must reject exact mode");
         assert!(
-            err.to_string().contains("FIFI_KV_DORMANT_MODE=sparse"),
-            "unexpected error: {err}"
+            format!("{err:?}").contains("FIFI_KV_DORMANT_MODE=sparse"),
+            "unexpected error: {err:?}"
         );
 
         cfg.mode = DormantMode::Sparse;
@@ -13184,9 +13184,8 @@ mod tests {
             .validate()
             .expect_err("zero prefill_cold_blocks must fail closed");
         assert!(
-            err.to_string()
-                .contains("FIFI_KV_DORMANT_PREFILL_COLD_BLOCKS"),
-            "unexpected error: {err}"
+            format!("{err:?}").contains("FIFI_KV_DORMANT_PREFILL_COLD_BLOCKS"),
+            "unexpected error: {err:?}"
         );
 
         cfg.prefill_cold_blocks = 64;
@@ -13205,7 +13204,19 @@ mod tests {
 
         let ctx = CudaContext::new().expect("primary context");
         let stream = ctx.stream().expect("stream");
-        let sm_count = ctx.sm_count().expect("sm_count");
+        let empty_weights = CudaWeights::from_weights(Vec::new()).expect("empty weights");
+        let dummy = ctx.allocate(4096).expect("dummy");
+        let io: StepIo<'_, Cuda> = StepIo {
+            family: "qwen",
+            ctx: &ctx,
+            stream: &stream,
+            weights: &empty_weights,
+            derived: None,
+            product_q8: &dummy,
+            fixup: &dummy,
+            exact: false,
+        };
+        let sm_count = 82usize;
         let bt = 128usize;
         let hot_blocks = 6usize;
         let hot_rows = hot_blocks * bt;
@@ -13283,14 +13294,10 @@ mod tests {
                 host_park_commitment_bytes: 0,
                 required_cold_bytes: 0,
                 effective_ram_cold_bytes: 0,
-                effective_nvme_cold_bytes: 0,
-                effective_nvme_disk_ceiling_bytes: 0,
-                ram_only_hot_blocks: hot_blocks,
-                recommended_hot_blocks: hot_blocks,
-                needs_nvme: hybrid_nvme,
-                requires_nvme_direct_io: false,
+                nvme_required_bytes: 0,
+                nvme_usable_bytes: 0,
             };
-            let exec = StepDormantExecutor::new_with_plan(
+            let exec = StepDormantExecutor::new_with_peer_pool_and_plan(
                 &ctx,
                 1,
                 hq,
@@ -13310,9 +13317,11 @@ mod tests {
             k_plane.zero_at(&stream, 0, pb).expect("zk");
             v_plane.zero_at(&stream, 0, pb).expect("zv");
 
-            let ld = (if has_gate { 2 * hq } else { hq } + 2 * hkv) * hd;
-            let k_off_base = (if has_gate { 2 * hq } else { hq }) * hd;
-            let v_off_base = k_off_base + hkv * hd;
+            let q_cols = (if has_gate { 2 * hq } else { hq }) * hd;
+            let h_stride = if has_gate { 2 * hd } else { hd };
+            let ld = q_cols + 2 * hkv * hd;
+            let k_off_base = q_cols;
+            let v_off_base = q_cols + hkv * hd;
             let mut all_proj = vec![0.0f32; cap * ld];
             // Distinct unit-scaled orthogonal-ish directions per block so planted_block matches
             // the mid-chunk needle query row strongly while distractors remain weakly aligned.
@@ -13335,8 +13344,9 @@ mod tests {
                 }
                 let is_needle_q = b == total_blocks - 1 && (pos % bt) == query_row_in_final_chunk;
                 for h in 0..hq {
+                    let q_off = base + h * h_stride;
                     for d in 0..hd {
-                        all_proj[base + h * hd + d] = if is_needle_q {
+                        all_proj[q_off + d] = if is_needle_q {
                             if d < 8 { 4.0 } else { 0.0 }
                         } else if d < 8 {
                             -0.25
@@ -13344,13 +13354,15 @@ mod tests {
                             0.05 * ((pos + h + d) % 7) as f32
                         };
                         if has_gate {
-                            all_proj[base + (hq + h) * hd + d] = 1.0;
+                            all_proj[q_off + hd + d] = 1.0;
                         }
                     }
                 }
             }
-            let all_tokens: Vec<u32> = (0..cap).map(|i| (i as u32) + 7).collect();
-            exec.note_prompt_tokens(&all_tokens, 0);
+            let atoms: Vec<SequenceAtom> = (0..cap as u32)
+                .map(|i| SequenceAtom::TokenId(i + 7))
+                .collect();
+            exec.write_chain_atoms(0, &atoms).expect("atoms");
 
             let proj_buf = ctx.allocate(prefill_chunk * ld * 4).expect("proj_buf");
             let k_rows = ctx.allocate(prefill_chunk * hkv * hd * 4).expect("k_rows");
@@ -13368,7 +13380,6 @@ mod tests {
                 freq_base: 10_000.0,
                 row_splits: 1,
             };
-            let io = StepIo::new(&ctx, &stream);
             let cache = Cache {
                 slot: 0,
                 k: &k_plane,
