@@ -1654,10 +1654,14 @@ impl ObjectWriter {
         Ok(())
     }
 
-    /// Syncs the staged bytes, names the object by their SHA256 and links it into `objects/`
-    /// without replacing anything. An object that already holds this name is verified against
-    /// the bytes' own length, hash and CRC32C and reused. `billing_engine` is the root's.
-    pub(crate) fn finish(mut self, root: &DiskRoot) -> Result<Dependency, DiskMiss> {
+    /// Syncs the staged bytes when installing or repairing, names the object by their SHA256 and
+    /// links it into `objects/` without replacing anything. When an identical verified object
+    /// already exists on disk, skips `sync_all()` and discards the staging file.
+    pub(crate) fn finish(self, root: &DiskRoot) -> Result<Dependency, DiskMiss> {
+        self.finish_inner(root).map(|(dep, _)| dep)
+    }
+
+    fn finish_inner(mut self, root: &DiskRoot) -> Result<(Dependency, bool), DiskMiss> {
         let staged = self.path.clone();
         let byte_hint = self.attempted_len.max(self.len);
         let valid_len = self.len;
@@ -1670,9 +1674,6 @@ impl ObjectWriter {
             }
             let file =
                 file.ok_or_else(|| DiskMiss::Refused("the object writer is finished".into()))?;
-            file.sync_all()
-                .map_err(|e| DiskMiss::Refused(format!("staging sync: {e}")))?;
-            drop(file);
             let digest: [u8; 32] = self.hasher.clone().finalize();
             let dep = Dependency {
                 id: H64::from_digest(digest),
@@ -1689,20 +1690,33 @@ impl ObjectWriter {
                     dep.crc32c,
                     root.owner_uid,
                 ) {
-                    Ok(()) => return Ok(dep),
+                    // Already durable and verified on disk: drop staging without fsync.
+                    Ok(()) => {
+                        drop(file);
+                        return Ok((dep, false));
+                    }
                     Err(DiskMiss::Corrupt(_)) => {
                         // The existing file on disk is corrupt (e.g. unread bit-flip or
-                        // interrupted repair); atomically replace it with our freshly fsynced,
+                        // interrupted repair); sync and atomically replace it with our
                         // digest-verified staged object.
+                        file.sync_all()
+                            .map_err(|e| DiskMiss::Refused(format!("staging sync: {e}")))?;
+                        drop(file);
                         std::fs::rename(&staged, &installed)
                             .map_err(|e| DiskMiss::Refused(format!("object repair rename: {e}")))?;
-                        return Ok(dep);
+                        return Ok((dep, true));
                     }
-                    Err(other) => return Err(other),
+                    Err(other) => {
+                        drop(file);
+                        return Err(other);
+                    }
                 }
             }
+            file.sync_all()
+                .map_err(|e| DiskMiss::Refused(format!("staging sync: {e}")))?;
+            drop(file);
             match std::fs::hard_link(&staged, &installed) {
-                Ok(()) => Ok(dep),
+                Ok(()) => Ok((dep, true)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     match verify_object_bytes(
                         &installed,
@@ -1711,12 +1725,12 @@ impl ObjectWriter {
                         dep.crc32c,
                         root.owner_uid,
                     ) {
-                        Ok(()) => Ok(dep),
+                        Ok(()) => Ok((dep, false)),
                         Err(DiskMiss::Corrupt(_)) => {
                             std::fs::rename(&staged, &installed).map_err(|re| {
                                 DiskMiss::Refused(format!("object repair rename: {re}"))
                             })?;
-                            Ok(dep)
+                            Ok((dep, true))
                         }
                         Err(other) => Err(other),
                     }
@@ -2865,6 +2879,53 @@ mod tests {
             other => panic!("expected a refusal, got {other:?}"),
         }
         ring.abandon(slot).unwrap();
+    }
+
+    #[test]
+    fn object_writer_skips_sync_on_dedup_hit_and_repairs_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = DiskRoot::open_or_create(&dir.path().join("kv"), scope(), engine()).unwrap();
+        let data: Vec<u8> = (0..128 * 1024)
+            .map(|i| ((i * 29 + 7) & 0xff) as u8)
+            .collect();
+
+        let mut w1 = root.begin_object().unwrap();
+        w1.write(&data).unwrap();
+        let (dep1, installed1) = w1.finish_inner(&root).unwrap();
+        assert!(installed1);
+
+        let mut w2 = root.begin_object().unwrap();
+        w2.write(&data).unwrap();
+        let (dep2, installed2) = w2.finish_inner(&root).unwrap();
+        assert_eq!(dep2, dep1);
+        assert!(!installed2);
+        assert!(
+            root.path
+                .join("staging")
+                .read_dir()
+                .unwrap()
+                .next()
+                .is_none()
+        );
+
+        let mut corrupt_data = data.clone();
+        corrupt_data[42] ^= 0xff;
+        std::fs::write(root.object_path(&dep1.id), &corrupt_data).unwrap();
+
+        let mut w3 = root.begin_object().unwrap();
+        w3.write(&data).unwrap();
+        let (dep3, installed3) = w3.finish_inner(&root).unwrap();
+        assert_eq!(dep3, dep1);
+        assert!(installed3);
+        assert_eq!(std::fs::read(root.object_path(&dep1.id)).unwrap(), data);
+        assert!(
+            root.path
+                .join("staging")
+                .read_dir()
+                .unwrap()
+                .next()
+                .is_none()
+        );
     }
 
     #[test]
