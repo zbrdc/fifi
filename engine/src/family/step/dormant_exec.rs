@@ -12908,6 +12908,8 @@ mod tests {
                 .backed_bytes,
             0
         );
+    }
+
     #[test]
     fn step_tier_budget_and_plan_validate_discrete_and_unified_resource_ledgers() {
         use crate::family::mem::{
