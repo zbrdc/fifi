@@ -13429,7 +13429,7 @@ mod tests {
                     sm_count,
                 )
                 .expect("rotary_chunk_bounded");
-                exec.note_prefill_chunk(0, prefill_chunk);
+                exec.note_prefill_chunk(p0, prefill_chunk);
             }
             out_buf
                 .read_at(&stream, 0, &mut last_out)
