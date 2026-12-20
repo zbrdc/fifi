@@ -1,9 +1,11 @@
-//! Shared SHA-256 helpers using macOS `libSystem` CommonCrypto on Apple Silicon.
+//! Shared digest and checksum helpers with hardware dispatch where available.
 //!
-//! `sha2` 0.10.9 dispatches to x86 hardware SHA instructions automatically on `x86`/`x86_64`, but uses its
-//! pure-Rust software backend on `aarch64` without the `sha2-asm` crate. Calling macOS's built-in
-//! `CommonCrypto` `CC_SHA256*` symbols enables `ARMv8 FEAT_SHA256` with zero extra dependencies
-//! and bit-identical FIPS 180-4 output.
+//! - SHA-256: `sha2` 0.10.9 dispatches to x86 hardware SHA instructions automatically on
+//!   `x86`/`x86_64`, while using its pure-Rust software backend on `aarch64` without the
+//!   `sha2-asm` crate. Calling macOS `libSystem` `CommonCrypto` `CC_SHA256*` enables ARMv8
+//!   `FEAT_SHA256` with zero extra dependencies and bit-identical FIPS 180-4 output.
+//! - CRC32C (Castagnoli `0x82f6_3b78`): dispatches to runtime-detected ARMv8 CRC instructions on
+//!   `aarch64` and SSE4.2 on `x86_64`, falling back to the slice-by-8 software table elsewhere.
 
 /// Computes the SHA-256 digest of `bytes`.
 pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -123,10 +125,133 @@ mod macos_cc {
     }
 }
 
+/// CRC32C (reflected Castagnoli `0x82f6_3b78`, initial and final XOR `0xffff_ffff`).
+pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
+    crc32c_resume(0xffff_ffff, bytes) ^ 0xffff_ffff
+}
+
+/// Resumes a running CRC32C computation over `bytes`.
+pub(crate) fn crc32c_resume(state: u32, bytes: &[u8]) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("crc") {
+            // SAFETY: guarded by runtime detection of the `crc` feature.
+            #[allow(unsafe_code, reason = "runtime-detected ARMv8 CRC32C intrinsics")]
+            return unsafe { crc32c_aarch64_resume(state, bytes) };
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            // SAFETY: guarded by runtime detection of the `sse4.2` feature.
+            #[allow(
+                unsafe_code,
+                reason = "runtime-detected x86_64 SSE4.2 CRC32C intrinsics"
+            )]
+            return unsafe { crc32c_x86_64_resume(state, bytes) };
+        }
+    }
+    crc32c_sw_resume(state, bytes)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+#[allow(unsafe_code, reason = "runtime-detected ARMv8 CRC32C intrinsics")]
+unsafe fn crc32c_aarch64_resume(mut crc: u32, bytes: &[u8]) -> u32 {
+    use std::arch::aarch64::{__crc32cb, __crc32cd};
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        crc = __crc32cd(crc, u64::from_le_bytes(*chunk));
+    }
+    for &byte in remainder {
+        crc = __crc32cb(crc, byte);
+    }
+    crc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+#[allow(
+    unsafe_code,
+    reason = "runtime-detected x86_64 SSE4.2 CRC32C intrinsics"
+)]
+unsafe fn crc32c_x86_64_resume(mut crc: u32, bytes: &[u8]) -> u32 {
+    use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        crc = _mm_crc32_u64(u64::from(crc), u64::from_le_bytes(*chunk)) as u32;
+    }
+    for &byte in remainder {
+        crc = _mm_crc32_u8(crc, byte);
+    }
+    crc
+}
+
+fn crc32c_sw_resume(state: u32, bytes: &[u8]) -> u32 {
+    // Eight tables: table 0 is the byte-at-a-time table, table k advances a byte that sits k
+    // positions earlier in the stream, so eight input bytes fold in one step.
+    static TABLES: std::sync::OnceLock<[[u32; 256]; 8]> = std::sync::OnceLock::new();
+    let tables = TABLES.get_or_init(|| {
+        let mut tables = [[0u32; 256]; 8];
+        for (i, slot) in tables[0].iter_mut().enumerate() {
+            let mut crc = i as u32;
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0x82f6_3b78 & ((crc & 1).wrapping_neg()));
+            }
+            *slot = crc;
+        }
+        for i in 0..256 {
+            for k in 1..8 {
+                let prev = tables[k - 1][i];
+                tables[k][i] = tables[0][(prev & 0xff) as usize] ^ (prev >> 8);
+            }
+        }
+        tables
+    });
+    let mut crc = state;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let low = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
+        let high = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = tables[7][(low & 0xff) as usize]
+            ^ tables[6][((low >> 8) & 0xff) as usize]
+            ^ tables[5][((low >> 16) & 0xff) as usize]
+            ^ tables[4][(low >> 24) as usize]
+            ^ tables[3][(high & 0xff) as usize]
+            ^ tables[2][((high >> 8) & 0xff) as usize]
+            ^ tables[1][((high >> 16) & 0xff) as usize]
+            ^ tables[0][(high >> 24) as usize];
+    }
+    for &byte in remainder {
+        crc = tables[0][((crc ^ byte as u32) & 0xff) as usize] ^ (crc >> 8);
+    }
+    crc
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{FastSha256, sha256_bytes};
+    use super::{FastSha256, crc32c, crc32c_resume, crc32c_sw_resume, sha256_bytes};
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn crc32c_matches_software_and_vectors_across_boundaries_and_resume() {
+        assert_eq!(crc32c(&[]), 0);
+        assert_eq!(crc32c(&[0, 0, 0, 0]), 0x4867_4bc7);
+        assert_eq!(crc32c(b"123456789"), 0xe306_9283);
+        let sizes = [0usize, 1, 7, 8, 9, 15, 16, 63, 64, 1025, 139_264];
+        for size in sizes {
+            let data: Vec<u8> = (0..size).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+            let expected = crc32c_sw_resume(0xffff_ffff, &data);
+            assert_eq!(
+                crc32c_resume(0xffff_ffff, &data),
+                expected,
+                "oneshot crc32c mismatch at {size}"
+            );
+            let split = size / 3;
+            let resumed = crc32c_resume(crc32c_resume(0xffff_ffff, &data[..split]), &data[split..]);
+            assert_eq!(resumed, expected, "split resume mismatch at {size}");
+        }
+    }
 
     #[test]
     fn fast_sha256_matches_reference_across_boundaries_and_clone() {

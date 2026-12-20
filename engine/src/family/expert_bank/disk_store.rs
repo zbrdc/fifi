@@ -157,51 +157,13 @@ hex_digest!(H64, 64, 32);
 hex_digest!(H8, 8, 4);
 
 /// CRC32C, reflected Castagnoli 0x82f63b78 with initial and final xor
-/// 0xffffffff, printed as eight lowercase hex digits. Table over
-/// the low byte keeps the loop cheap without a new dependency.
+/// 0xffffffff, printed as eight lowercase hex digits.
 pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
-    crc32c_resume(0xffff_ffff, bytes) ^ 0xffff_ffff
+    crate::digest::crc32c(bytes)
 }
 
 fn crc32c_resume(state: u32, bytes: &[u8]) -> u32 {
-    // Eight tables: table 0 is the byte-at-a-time table, table k advances a byte that sits k
-    // positions earlier in the stream, so eight input bytes fold in one step.
-    static TABLES: std::sync::OnceLock<[[u32; 256]; 8]> = std::sync::OnceLock::new();
-    let tables = TABLES.get_or_init(|| {
-        let mut tables = [[0u32; 256]; 8];
-        for (i, slot) in tables[0].iter_mut().enumerate() {
-            let mut crc = i as u32;
-            for _ in 0..8 {
-                crc = (crc >> 1) ^ (0x82f6_3b78 & ((crc & 1).wrapping_neg()));
-            }
-            *slot = crc;
-        }
-        for i in 0..256 {
-            for k in 1..8 {
-                let prev = tables[k - 1][i];
-                tables[k][i] = tables[0][(prev & 0xff) as usize] ^ (prev >> 8);
-            }
-        }
-        tables
-    });
-    let mut crc = state;
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        let low = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
-        let high = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        crc = tables[7][(low & 0xff) as usize]
-            ^ tables[6][((low >> 8) & 0xff) as usize]
-            ^ tables[5][((low >> 16) & 0xff) as usize]
-            ^ tables[4][(low >> 24) as usize]
-            ^ tables[3][(high & 0xff) as usize]
-            ^ tables[2][((high >> 8) & 0xff) as usize]
-            ^ tables[1][((high >> 16) & 0xff) as usize]
-            ^ tables[0][(high >> 24) as usize];
-    }
-    for &byte in remainder {
-        crc = tables[0][((crc ^ byte as u32) & 0xff) as usize] ^ (crc >> 8);
-    }
-    crc
+    crate::digest::crc32c_resume(state, bytes)
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
