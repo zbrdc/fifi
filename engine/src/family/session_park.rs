@@ -3525,7 +3525,6 @@ pub(crate) enum VerifiedBlockBytes {
     #[default]
     Empty,
     Owned(Vec<u8>),
-    Shared(Arc<Vec<u8>>),
     Ram(Arc<ParkedPayload>),
     SlabSlice {
         run: Arc<SlabRunBuffer>,
@@ -3539,7 +3538,6 @@ impl VerifiedBlockBytes {
         match self {
             Self::Empty => &[],
             Self::Owned(v) => v.as_slice(),
-            Self::Shared(v) => v.as_slice(),
             Self::Ram(p) => p.kv_rows.as_slice(),
             Self::SlabSlice { run, off, len } => &run.as_slice()[*off..*off + *len],
         }
@@ -4065,6 +4063,7 @@ impl ChunkLru {
         self.by_id.len()
     }
 
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.by_id.is_empty()
     }
@@ -7706,10 +7705,6 @@ impl SessionParkStore {
     fn temp_pin(&mut self, tx: &mut SaveTransaction, chunk_id: ChunkId) {
         tx.temp_pinned.push(chunk_id);
         self.pin_anchor_chunks_logged(&[chunk_id], Some(tx));
-    }
-
-    fn pin_anchor_chunks(&mut self, block_chunks: &[ChunkId]) {
-        self.pin_anchor_chunks_logged(block_chunks, None);
     }
 
     fn pin_anchor_chunks_logged(
