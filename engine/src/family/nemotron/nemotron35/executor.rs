@@ -77,7 +77,7 @@ impl<S: WeightSource> NemotronExecutor<S> {
         stack: NemotronStack<S>,
         eos: Vec<u32>,
         max_seqs: usize,
-        reuse: Option<HostSnapshotReuse>,
+        mut reuse: Option<HostSnapshotReuse>,
     ) -> Result<(Self, NemotronSession<S>), EngError> {
         if max_seqs == 0 {
             return Err(bad("max_seqs must be positive"));
@@ -96,6 +96,9 @@ impl<S: WeightSource> NemotronExecutor<S> {
         }
         let ledger = crate::family::mem::resource_ledger::ResourceLedger::host_arc();
         stack.bind_resource_ledger(&ledger);
+        if let Some(reuse) = reuse.as_mut() {
+            reuse.attach_resource_ledger(&ledger);
+        }
         let fork = stack.fork_handle();
         Ok((
             Self {

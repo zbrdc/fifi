@@ -2966,6 +2966,17 @@ impl HostSnapshotReuse {
             .and_then(|disk| disk.shared_budget().cloned())
     }
 
+    /// Binds `ledger` onto the attached [`HostStoreDisk`] (when present) so persistent disk
+    /// allocations publish into the executor's [`crate::family::mem::resource_ledger::ResourceLedger`].
+    pub(crate) fn attach_resource_ledger(
+        &mut self,
+        ledger: &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    ) {
+        if let Some(disk) = self.disk.as_mut() {
+            disk.attach_resource_ledger(ledger);
+        }
+    }
+
     pub(crate) fn set_tenant_scope(&mut self, scope: Option<&str>) {
         bind_step_tenant_scope(&mut self.prefix, self.disk.as_mut(), None, scope);
     }
