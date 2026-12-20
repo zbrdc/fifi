@@ -28,6 +28,7 @@
 @interface FifiMetalRuntime : NSObject
 @property(readonly, nonatomic) id<MTLDevice> device;
 @property(readonly, nonatomic) id<MTLCommandQueue> queue;
+@property(readonly, nonatomic) NSMutableDictionary<NSString *, id<MTLLibrary>> *libraries;
 - (instancetype)initWithDevice:(id<MTLDevice>)device queue:(id<MTLCommandQueue>)queue;
 @end
 
@@ -37,6 +38,7 @@
     if (self) {
         _device = device;
         _queue = queue;
+        _libraries = [NSMutableDictionary dictionary];
     }
     return self;
 }
@@ -373,6 +375,7 @@ uint8_t *inference_metal_buffer_contents(void *buffer) noexcept {
 int inference_metal_kernel_new(void *runtime, const char *source, const char *name, void **out,
                                size_t *max_threads) noexcept {
     return guarded("kernel_new", [&]() -> int {
+        FifiMetalRuntime *rt = (__bridge FifiMetalRuntime *)runtime;
         id<MTLDevice> device = device_of(runtime);
         if (device == nil || source == nullptr || name == nullptr || out == nullptr ||
             max_threads == nullptr) {
@@ -381,26 +384,48 @@ int inference_metal_kernel_new(void *runtime, const char *source, const char *na
         *out = nullptr;
         *max_threads = 0;
         NSError *error = nil;
-        // Safe math, as the CUDA adapter's resident kernels compile without fast math, and the
-        // default math mode follows the SDK's language version. The math mode exists from
-        // macOS 15; the Boolean before it carries the same switch.
-        MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-        if (@available(macOS 15.0, *)) {
-            options.mathMode = MTLMathModeSafe;
-        } else {
-            options.fastMathEnabled = NO;
+        NSString *source_ns = [NSString stringWithUTF8String:source];
+        if (source_ns == nil) {
+            set_error("kernel_new", "shader source is not valid UTF-8");
+            return kStatusInvalid;
         }
-        id<MTLLibrary> library = [device newLibraryWithSource:[NSString stringWithUTF8String:source]
-                                                      options:options
-                                                        error:&error];
+        // Cache compiled MTLLibrary per runtime keyed by full UTF-8 source text so multi-entry
+        // .metal files parse and compile once per context instead of once per kernel entry point.
+        id<MTLLibrary> library = nil;
+        @synchronized(rt) {
+            library = rt.libraries[source_ns];
+        }
         if (library == nil) {
-            // The compile log names the line and column of each error; the description alone
-            // says only that the build failed. The SDK declares no constant for the log's key,
-            // so its documented name stands here.
-            NSString *logs = error.userInfo[@"compileLogs"];
-            set_error_ns("kernel_new: the shader did not compile",
-                         logs.length > 0 ? logs : error.localizedDescription);
-            return kStatusFailed;
+            // Safe math, as the CUDA adapter's resident kernels compile without fast math, and the
+            // default math mode follows the SDK's language version. The math mode exists from
+            // macOS 15; the Boolean before it carries the same switch.
+            MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
+            if (@available(macOS 15.0, *)) {
+                options.mathMode = MTLMathModeSafe;
+            } else {
+                options.fastMathEnabled = NO;
+            }
+            id<MTLLibrary> compiled = [device newLibraryWithSource:source_ns
+                                                           options:options
+                                                             error:&error];
+            if (compiled == nil) {
+                // The compile log names the line and column of each error; the description alone
+                // says only that the build failed. The SDK declares no constant for the log's key,
+                // so its documented name stands here.
+                NSString *logs = error.userInfo[@"compileLogs"];
+                set_error_ns("kernel_new: the shader did not compile",
+                             logs.length > 0 ? logs : error.localizedDescription);
+                return kStatusFailed;
+            }
+            @synchronized(rt) {
+                id<MTLLibrary> existing = rt.libraries[source_ns];
+                if (existing != nil) {
+                    library = existing;
+                } else {
+                    rt.libraries[source_ns] = compiled;
+                    library = compiled;
+                }
+            }
         }
         id<MTLFunction> function =
             [library newFunctionWithName:[NSString stringWithUTF8String:name]];
