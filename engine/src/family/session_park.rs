@@ -61,7 +61,7 @@ use crate::family::step::chunk_identity::{
 use crate::family::step::chunk_identity::{
     RopeAndLayoutSpec, opaque_model_digest, park_template_digest, step_text_digests,
 };
-use crate::family::step::dormant_stage::{BlockPlaneLayout, ChunkId};
+use crate::family::step::dormant_stage::{BlockPlaneLayout, ChunkId, FreeSlotPool};
 use crate::family::step::layout::RecurrentKind as StepRecurrentKind;
 use crate::family::step::peer_tier::PeerTierConfig;
 use crate::family::step::snapshot::SnapshotShape;
@@ -4197,7 +4197,7 @@ pub(crate) struct FreelistSpillStore {
     slot_stride_bytes: usize,
     aligned_slot_stride_bytes: usize,
     max_slots: Option<usize>,
-    free_slots: Vec<usize>,
+    free_slots: FreeSlotPool,
     high_water_slots: usize,
     next_op_seq: u64,
     slots: HashMap<ChunkId, SpillSlotMeta>,
@@ -4430,7 +4430,7 @@ impl FreelistSpillStore {
             slot_stride_bytes,
             aligned_slot_stride_bytes,
             max_slots,
-            free_slots: Vec::new(),
+            free_slots: FreeSlotPool::new(),
             high_water_slots: 0,
             next_op_seq: 1,
             slots: HashMap::new(),
@@ -4515,18 +4515,12 @@ impl FreelistSpillStore {
             (fallback_apparent, fallback_apparent);
         let in_flight_reservation_bytes =
             (guard.pending_reservations.len() as u64).saturating_mul(stride);
-        let mut reclaim_high = self.high_water_slots;
-        while reclaim_high > 0 {
-            let top = reclaim_high - 1;
-            if self.free_slots.contains(&top)
-                && !guard.fenced_slots.contains_key(&top)
-                && !guard.writer_active_slots.contains_key(&top)
-            {
-                reclaim_high -= 1;
-            } else {
-                break;
-            }
-        }
+        let reclaim_high = self
+            .free_slots
+            .trailing_high_water(self.high_water_slots, |top| {
+                !guard.fenced_slots.contains_key(&top)
+                    && !guard.writer_active_slots.contains_key(&top)
+            });
         drop(guard);
         let reclaimable_bytes = self
             .high_water_slots
@@ -4655,7 +4649,11 @@ impl FreelistSpillStore {
             .unwrap_or(0)
     }
 
-    fn return_or_defer_slot(free_slots: &mut Vec<usize>, guard: &mut SpillShared, slot_idx: usize) {
+    fn return_or_defer_slot(
+        free_slots: &mut FreeSlotPool,
+        guard: &mut SpillShared,
+        slot_idx: usize,
+    ) {
         if guard.fenced_slots.contains_key(&slot_idx)
             || guard.writer_active_slots.contains_key(&slot_idx)
         {
@@ -4663,12 +4661,12 @@ impl FreelistSpillStore {
                 guard.deferred_slot_reclaims.push(slot_idx);
             }
         } else {
-            free_slots.push(slot_idx);
+            free_slots.insert(slot_idx);
         }
     }
 
     fn release_or_defer_old_slot(
-        free_slots: &mut Vec<usize>,
+        free_slots: &mut FreeSlotPool,
         guard: &mut SpillShared,
         old: &SpillSlotMeta,
     ) {
@@ -4756,7 +4754,7 @@ impl FreelistSpillStore {
             (freed, ready_rem, failed_seqs)
         };
         for slot_idx in reclaimed_slots {
-            self.free_slots.push(slot_idx);
+            self.free_slots.insert(slot_idx);
         }
         let mut removed_cids = Vec::new();
         if !failed_seqs.is_empty() {
@@ -4882,7 +4880,7 @@ impl FreelistSpillStore {
     }
 
     fn alloc_slot(&mut self) -> Result<(usize, bool), EngError> {
-        if let Some(slot_idx) = self.free_slots.pop() {
+        if let Some(slot_idx) = self.free_slots.pop_lowest() {
             return Ok((slot_idx, true));
         }
         if let Some(max) = self.max_slots
@@ -4899,26 +4897,20 @@ impl FreelistSpillStore {
 
     fn release_slot_alloc(&mut self, slot_idx: usize, from_free: bool) {
         if from_free {
-            self.free_slots.push(slot_idx);
+            self.free_slots.insert(slot_idx);
         } else if self.high_water_slots == slot_idx + 1 {
             self.high_water_slots -= 1;
         } else {
-            self.free_slots.push(slot_idx);
+            self.free_slots.insert(slot_idx);
         }
     }
 
     /// Reclaims trailing free slots above the highest allocated/fenced slot only when `.slab`
     /// truncation succeeds, keeping physical charges in place if truncation fails.
     fn shrink_trailing_free_slots(&mut self) {
-        let mut target_high = self.high_water_slots;
-        while target_high > 0 {
-            let top = target_high - 1;
-            if self.free_slots.contains(&top) {
-                target_high -= 1;
-            } else {
-                break;
-            }
-        }
+        let target_high = self
+            .free_slots
+            .trailing_high_water(self.high_water_slots, |_| true);
         if target_high < self.high_water_slots {
             let target_bytes =
                 (target_high as u64).saturating_mul(self.aligned_slot_stride_bytes as u64);
@@ -4955,7 +4947,7 @@ impl FreelistSpillStore {
             };
             if truncated_ok {
                 self.high_water_slots = target_high;
-                self.free_slots.retain(|&s| s < target_high);
+                self.free_slots.truncate_to(target_high);
             }
         }
     }

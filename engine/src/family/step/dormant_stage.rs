@@ -806,6 +806,61 @@ struct NvmeSpillSlot {
     digest: [u8; 32],
 }
 
+/// Ordered free-slot pool shared by `NvmeSpillFile` and `FreelistSpillStore` (`O(log F)`
+/// lowest-first alloc/free to pack live slots toward offset 0, `O(trailing)` high-water shrink
+/// instead of `O(F^2)` `Vec::contains` loops).
+#[derive(Default)]
+pub(crate) struct FreeSlotPool {
+    slots: std::collections::BTreeSet<usize>,
+}
+
+impl FreeSlotPool {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.slots.clear();
+    }
+
+    pub(crate) fn insert(&mut self, slot: usize) {
+        self.slots.insert(slot);
+    }
+
+    pub(crate) fn pop_lowest(&mut self) -> Option<usize> {
+        self.slots.pop_first()
+    }
+
+    pub(crate) fn trailing_high_water(
+        &self,
+        mut high_water: usize,
+        mut can_reclaim: impl FnMut(usize) -> bool,
+    ) -> usize {
+        for &slot in self.slots.iter().rev() {
+            debug_assert!(slot < high_water);
+            if high_water == 0 || slot != high_water - 1 || !can_reclaim(slot) {
+                break;
+            }
+            high_water -= 1;
+        }
+        high_water
+    }
+
+    pub(crate) fn truncate_to(&mut self, target_high: usize) {
+        while self.slots.last().copied().is_some_and(|s| s >= target_high) {
+            self.slots.pop_last();
+        }
+    }
+}
+
 /// Local-NVMe spill backing file for KV blocks evicted past `ParkStore` RAM capacity.
 ///
 /// Uses fixed-size slab slots (`slot_stride_bytes` logical payload max, rounded up to
@@ -822,7 +877,7 @@ pub(crate) struct NvmeSpillFile {
     slot_stride_bytes: usize,
     aligned_slot_stride_bytes: usize,
     max_slots: Option<usize>,
-    free_slots: Vec<usize>,
+    free_slots: FreeSlotPool,
     deferred_fenced_slots: Vec<(ChunkId, usize)>,
     high_water_slots: usize,
     slots: std::collections::BTreeMap<(usize, ChunkId), NvmeSpillSlot>,
@@ -1829,7 +1884,7 @@ impl NvmeSpillFile {
             slot_stride_bytes,
             aligned_slot_stride_bytes,
             max_slots,
-            free_slots: Vec::new(),
+            free_slots: FreeSlotPool::new(),
             deferred_fenced_slots: Vec::new(),
             high_water_slots: 0,
             slots: std::collections::BTreeMap::new(),
@@ -1920,10 +1975,9 @@ impl NvmeSpillFile {
             .map_or((fallback_apparent, fallback_apparent), |f| {
                 query_file_footprint(f, fallback_apparent)
             });
-        let mut reclaim_high = self.high_water_slots;
-        while reclaim_high > 0 && self.free_slots.contains(&(reclaim_high - 1)) {
-            reclaim_high -= 1;
-        }
+        let reclaim_high = self
+            .free_slots
+            .trailing_high_water(self.high_water_slots, |_| true);
         let reclaimable_bytes = self
             .high_water_slots
             .saturating_sub(reclaim_high)
@@ -1989,7 +2043,7 @@ impl NvmeSpillFile {
         if self.chunk_reader_fenced(chunk_id) {
             self.deferred_fenced_slots.push((chunk_id, slot_idx));
         } else {
-            self.free_slots.push(slot_idx);
+            self.free_slots.insert(slot_idx);
         }
     }
 
@@ -2001,7 +2055,7 @@ impl NvmeSpillFile {
             let (cid, slot_idx) = self.deferred_fenced_slots[idx];
             if !self.chunk_reader_fenced(cid) {
                 self.deferred_fenced_slots.swap_remove(idx);
-                self.free_slots.push(slot_idx);
+                self.free_slots.insert(slot_idx);
                 reclaimed = true;
             }
         }
@@ -2022,7 +2076,7 @@ impl NvmeSpillFile {
     }
 
     fn alloc_slot(&mut self) -> Result<(usize, bool), EngError> {
-        if let Some(slot_idx) = self.free_slots.pop() {
+        if let Some(slot_idx) = self.free_slots.pop_lowest() {
             return Ok((slot_idx, true));
         }
         if let Some(max) = self.max_slots
@@ -2040,19 +2094,18 @@ impl NvmeSpillFile {
 
     fn release_slot_alloc(&mut self, slot_idx: usize, from_free_list: bool) {
         if from_free_list {
-            self.free_slots.push(slot_idx);
+            self.free_slots.insert(slot_idx);
         } else if self.high_water_slots == slot_idx + 1 {
             self.high_water_slots -= 1;
         } else {
-            self.free_slots.push(slot_idx);
+            self.free_slots.insert(slot_idx);
         }
     }
 
     fn shrink_trailing_free_slots(&mut self) {
-        let mut target_high = self.high_water_slots;
-        while target_high > 0 && self.free_slots.contains(&(target_high - 1)) {
-            target_high -= 1;
-        }
+        let target_high = self
+            .free_slots
+            .trailing_high_water(self.high_water_slots, |_| true);
         if target_high < self.high_water_slots {
             let target_bytes =
                 (target_high as u64).saturating_mul(self.aligned_slot_stride_bytes as u64);
@@ -2067,7 +2120,7 @@ impl NvmeSpillFile {
                     .is_some_and(|f| f.set_len(target_bytes).is_ok());
             if truncated_ok {
                 self.high_water_slots = target_high;
-                self.free_slots.retain(|&s| s < target_high);
+                self.free_slots.truncate_to(target_high);
             }
         }
     }
@@ -2374,7 +2427,7 @@ impl NvmeSpillFile {
                             .tracked_committed_bytes
                             .saturating_add(slot_budget_bytes);
                         res.commit(slot_budget_bytes);
-                        self.free_slots.push(slot_idx);
+                        self.free_slots.insert(slot_idx);
                         self.reconcile_shrink(0);
                     } else {
                         self.release_slot_alloc(slot_idx, from_free);
