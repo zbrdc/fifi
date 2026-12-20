@@ -5,7 +5,12 @@ use std::sync::{Arc, Mutex};
 
 use crate::{
     EngError,
-    family::nemochonk::{FfnKind, MixerKind, weights::Geometry},
+    family::{
+        mem::layer_rung::{
+            self, Home as RungHome, Placement as RungPlacement, RungBudget, RungModel,
+        },
+        nemochonk::{FfnKind, MixerKind, weights::Geometry},
+    },
     weights::{
         ExpertSlice, GgufExpertIndex, GgufHeader, GgufType, GgufWeights, LocatorError,
         nemochonk_checkpoint::CheckpointManifest,
@@ -370,6 +375,54 @@ impl NemoExpertIndex {
     }
 }
 
+/// Chooses which non-resident MoE layers fit the admitted host budget as pinned layers.
+///
+/// Resident MoE layers were already placed by `place_gpu_layers`. A virtual one-layer card
+/// room leaves every remaining layer to the shared layer rung: its `Streamed` answer assigns
+/// the largest layers that fit `host_spare` to pinned host RAM and the rest to disk.
+pub(crate) fn choose_host_pinned_layers(
+    cold_layers: &[u32],
+    layer_bytes: u64,
+    host_spare: u64,
+) -> Result<Vec<u32>, EngError> {
+    if cold_layers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let model = RungModel {
+        layers: vec![layer_bytes; cold_layers.len()],
+        card_fixed_bytes: 0,
+        host_table_bytes: 0,
+    };
+    let budget = RungBudget {
+        card_free: layer_bytes,
+        state_bytes: 0,
+        reserve_bytes: 0,
+        host_spare,
+    };
+    let placement = layer_rung::place(&model, &budget).map_err(|refusal| {
+        EngError::MemoryPlan(format!(
+            "nemochonk cuda: host layer rung refused {}: needs {} bytes, has {}",
+            refusal.what, refusal.needed, refusal.have
+        ))
+    })?;
+    Ok(match placement {
+        RungPlacement::Resident => {
+            let room = host_spare.saturating_sub(layer_rung::STAGE_CHUNK_RING_BYTES);
+            if layer_bytes <= room {
+                cold_layers.to_vec()
+            } else {
+                Vec::new()
+            }
+        }
+        RungPlacement::Streamed(rung) => cold_layers
+            .iter()
+            .copied()
+            .zip(rung.homes)
+            .filter_map(|(layer, home)| (home == RungHome::Pinned).then_some(layer))
+            .collect(),
+    })
+}
+
 pub(crate) struct NemoProjector {
     gguf: Option<GgufProjector>,
     checkpoint: Option<CheckpointProjector>,
@@ -391,6 +444,7 @@ impl NemoProjector {
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_cuda(
         gguf: Arc<GgufWeights>,
         expert_index: GgufExpertIndex,
@@ -399,6 +453,7 @@ impl NemoProjector {
         latent: usize,
         experts: usize,
         top_k: usize,
+        state_bytes: u64,
     ) -> Result<Self, EngError> {
         let cuda = NemoCuda::new(
             Arc::clone(&gguf),
@@ -408,6 +463,7 @@ impl NemoProjector {
             latent,
             experts,
             top_k,
+            state_bytes,
         )?;
         Ok(Self {
             gguf: Some(GgufProjector::new(gguf)),
@@ -533,12 +589,7 @@ mod cuda_state {
             place_gpu_layers, vram_headroom_for_total,
         },
         family::expert_bank::pinned_region::read_pinned_buf,
-        family::mem::{
-            HostFacts, HostMemory,
-            layer_rung::{
-                self, Home as RungHome, Placement as RungPlacement, RungBudget, RungModel,
-            },
-        },
+        family::mem::{HostFacts, HostMemory},
         family::project::Projector,
         family::project::cuda::{CudaProjector, CudaWeight, CudaWeights, LoadOptions, Reserve},
         kernels::cuda::{
@@ -978,6 +1029,7 @@ mod cuda_state {
             latent: usize,
             experts: usize,
             top_k: usize,
+            state_bytes: u64,
         ) -> Result<Self, EngError> {
             if dense_names.is_empty()
                 || expert_ff == 0
@@ -1045,6 +1097,7 @@ mod cuda_state {
             let host_spare = match HostFacts::read("NemoChonk CUDA expert tier", "NemoChonk") {
                 Ok(facts) => HostMemory::of(&facts)
                     .payload_spare()
+                    .saturating_sub(state_bytes)
                     .saturating_sub(plan.host_bytes())
                     .saturating_sub(CUDA_HOST_STAGING_RESERVE),
                 Err(error) => {
@@ -1299,54 +1352,6 @@ mod cuda_state {
             Ok(routed)
         }
     }
-
-    /// Chooses which non-resident MoE layers fit the admitted host budget as pinned layers.
-    ///
-    /// Resident MoE layers were already placed by `place_gpu_layers`. A virtual one-layer card
-    /// room leaves every remaining layer to the shared layer rung: its `Streamed` answer assigns
-    /// the largest layers that fit `host_spare` to pinned host RAM and the rest to disk.
-    pub(super) fn choose_host_pinned_layers(
-        cold_layers: &[u32],
-        layer_bytes: u64,
-        host_spare: u64,
-    ) -> Result<Vec<u32>, EngError> {
-        if cold_layers.is_empty() {
-            return Ok(Vec::new());
-        }
-        let model = RungModel {
-            layers: vec![layer_bytes; cold_layers.len()],
-            card_fixed_bytes: 0,
-            host_table_bytes: 0,
-        };
-        let budget = RungBudget {
-            card_free: layer_bytes,
-            state_bytes: 0,
-            reserve_bytes: 0,
-            host_spare,
-        };
-        let placement = layer_rung::place(&model, &budget).map_err(|refusal| {
-            EngError::MemoryPlan(format!(
-                "nemochonk cuda: host layer rung refused {}: needs {} bytes, has {}",
-                refusal.what, refusal.needed, refusal.have
-            ))
-        })?;
-        Ok(match placement {
-            RungPlacement::Resident => {
-                let room = host_spare.saturating_sub(layer_rung::STAGE_CHUNK_RING_BYTES);
-                if layer_bytes <= room {
-                    cold_layers.to_vec()
-                } else {
-                    Vec::new()
-                }
-            }
-            RungPlacement::Streamed(rung) => cold_layers
-                .iter()
-                .copied()
-                .zip(rung.homes)
-                .filter_map(|(layer, home)| (home == RungHome::Pinned).then_some(layer))
-                .collect(),
-        })
-    }
 }
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -1360,7 +1365,7 @@ fn backend_missing(name: &str) -> EngError {
 
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod tests {
-    use super::{cuda_state::choose_host_pinned_layers, mxfp4_slice_bytes};
+    use super::{choose_host_pinned_layers, mxfp4_slice_bytes};
 
     #[test]
     fn host_pinned_layers_follow_the_shared_rung_and_host_budget() {

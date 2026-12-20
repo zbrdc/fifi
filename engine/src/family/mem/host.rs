@@ -340,7 +340,7 @@ impl HostFacts {
     }
 
     /// [`HostFacts::payload_spare`] before the other processes' promises are subtracted.
-    pub(super) fn payload_spare_unreserved(&self) -> u64 {
+    pub(crate) fn payload_spare_unreserved(&self) -> u64 {
         let above_floor = self.mem_available.saturating_sub(self.os_floor());
         self.cgroup_payload_room()
             .map_or(above_floor, |room| above_floor.min(room))

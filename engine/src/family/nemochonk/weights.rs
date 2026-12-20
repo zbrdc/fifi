@@ -550,7 +550,7 @@ impl Weights {
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    pub(crate) fn cuda_projector(&self) -> Result<NemoProjector, EngError> {
+    pub(crate) fn cuda_projector(&self, state_bytes: u64) -> Result<NemoProjector, EngError> {
         let gguf = self.gguf.clone().ok_or_else(|| {
             EngError::Checkpoint("nemochonk cuda: a checkpoint backend has no CUDA path".into())
         })?;
@@ -570,6 +570,7 @@ impl Weights {
             self.geometry.latent,
             self.geometry.experts,
             self.geometry.top_k,
+            state_bytes,
         )
     }
 

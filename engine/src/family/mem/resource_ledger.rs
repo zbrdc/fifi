@@ -6042,17 +6042,28 @@ impl ResourceLedger {
                 let rss = facts.process_resident();
                 let others_promised = facts.others_promised();
                 let ledger = Self::discrete(device_capacity_bytes, facts.total());
-                let host_external = facts
+                let host_headroom = facts.payload_spare_unreserved();
+                let host_budget = facts.budget();
+                let host_external_base = facts
                     .total()
-                    .saturating_sub(facts.budget())
+                    .saturating_sub(host_budget)
                     .saturating_sub(rss);
+                // The host domain keeps the same payload headroom the loader reads: under a
+                // binding cgroup that is the cgroup room less the host margin (including
+                // reclaimable file cache), not the host OS floor deducted a second time.
+                let (host_static_reserve, host_external) = if host_budget >= host_headroom {
+                    (host_budget - host_headroom, host_external_base)
+                } else {
+                    let credit = (host_headroom - host_budget).min(host_external_base);
+                    (0, host_external_base - credit)
+                };
                 {
                     let mut book = ledger.lock_book();
                     let _pub = ledger.publish_guard(&book);
                     ledger.set_domain_overhead_locked(
                         &book,
                         PhysicalMemoryDomain::HostRam,
-                        facts.os_floor(),
+                        host_static_reserve,
                         host_external,
                     );
                     ledger.record_host_ledger_promises_locked(&book, others_promised);

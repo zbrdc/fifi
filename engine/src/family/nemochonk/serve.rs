@@ -84,7 +84,7 @@ pub(crate) fn start_engine(
                 Weights::open_checkpoint(CheckpointManifest::open(directory)?)?
             }
         };
-        let step = Step::open_for_serve(weights, cuda)?;
+        let step = Step::open_for_serve(weights, cuda, limit)?;
         let exec = SerialDecode::new(step, eos, sampler_vocab, limit as usize);
         Ok((exec, DecodeSession::default()))
     })?;

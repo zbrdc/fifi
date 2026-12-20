@@ -104,10 +104,15 @@ impl Step {
         }
     }
 
-    pub(crate) fn open_for_serve(weights: Weights, cuda: bool) -> Result<Self, EngError> {
+    pub(crate) fn open_for_serve(
+        weights: Weights,
+        cuda: bool,
+        limit: u32,
+    ) -> Result<Self, EngError> {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         if cuda {
-            let projector = weights.cuda_projector()?;
+            let state_bytes = state_bytes_at(weights.geometry(), limit as usize);
+            let projector = weights.cuda_projector(state_bytes)?;
             let state = ModelState::new(weights.geometry());
             return Ok(Self {
                 weights,
@@ -115,7 +120,7 @@ impl Step {
                 state,
             });
         }
-        let _ = cuda;
+        let _ = (cuda, limit);
         Ok(Self::open(weights))
     }
 

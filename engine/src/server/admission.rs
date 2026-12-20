@@ -1960,6 +1960,12 @@ fn plan_nemochonk_gguf_parts(
         });
     }
 
+    if matches!(budget.topology, PlacementTopology::Unified { .. }) {
+        return Err(refuse_plan(
+            engine,
+            "CUDA NemoChonk requires discrete device and host memory; unified topology is refused",
+        ));
+    }
     let moe_layers = geometry
         .blocks
         .iter()
@@ -2035,7 +2041,10 @@ fn plan_nemochonk_gguf_parts(
                     format!("CUDA NemoChonk host RAM demand {fixed_host} B exceeds {avail} B"),
                 ));
             }
-            usize::try_from((avail - fixed_host) / cuda.layer_bytes)
+            let room = avail
+                .saturating_sub(fixed_host)
+                .saturating_sub(crate::family::mem::layer_rung::STAGE_CHUNK_RING_BYTES);
+            usize::try_from(room / cuda.layer_bytes)
                 .unwrap_or(usize::MAX)
                 .min(cold_layers)
         }
@@ -3475,12 +3484,13 @@ mod tests {
         assert!(tight.starts_with("memory_plan: "), "{tight}");
 
         // Host budget caps the pinned layers; a budget below fixed host need refuses.
+        let ring = crate::family::mem::layer_rung::STAGE_CHUNK_RING_BYTES;
         let fixed_host = zero_resident.host_pinned_and_staging_bytes;
         let accepted = plan_nemochonk_demand_with_cuda(
             &engine,
             PhysicalAdmissionBudget {
                 free_device_bytes: Some(fixed_device),
-                host_available_bytes: Some(fixed_host + layer_bytes),
+                host_available_bytes: Some(fixed_host + ring + layer_bytes),
                 ..Default::default()
             },
             true,
@@ -3490,7 +3500,7 @@ mod tests {
             accepted.host_persistent_bytes,
             zero_resident.host_persistent_bytes + layer_bytes
         );
-        assert!(accepted.total_host_bytes() <= fixed_host + layer_bytes);
+        assert!(accepted.total_host_bytes() <= fixed_host + ring + layer_bytes);
         let refused_host = plan_nemochonk_demand_with_cuda(
             &engine,
             PhysicalAdmissionBudget {
@@ -3531,6 +3541,21 @@ mod tests {
         .expect("bounded host demand");
         assert!(bounded.total_host_bytes() < huge / 16);
         assert!(bounded.total_device_bytes() > 0);
+
+        let unified = plan_nemochonk_demand_with_cuda(
+            &engine,
+            PhysicalAdmissionBudget {
+                free_device_bytes: Some(8 * 1024 * MIB),
+                host_available_bytes: Some(8 * 1024 * MIB),
+                topology: PlacementTopology::Unified {
+                    working_set_ceiling_bytes: None,
+                },
+                ..Default::default()
+            },
+            true,
+        )
+        .expect_err("unified topology must be refused");
+        assert!(unified.starts_with("memory_plan: "), "{unified}");
     }
 
     #[test]
@@ -3546,12 +3571,17 @@ mod tests {
                 .expect("unconstrained two-MoE plan");
         assert!(all.weights_device_bytes > 2 * layer_bytes);
         let fixed_device = all.total_device_bytes() - 2 * layer_bytes;
+        let ring = crate::family::mem::layer_rung::STAGE_CHUNK_RING_BYTES;
         let fixed_host = all.host_pinned_and_staging_bytes;
         // Ledger headroom funds one resident layer on device and one cold pinned layer on host.
-        let ledger = ResourceLedger::discrete(fixed_device + layer_bytes, fixed_host + layer_bytes);
+        let ledger =
+            ResourceLedger::discrete(fixed_device + layer_bytes, fixed_host + ring + layer_bytes);
         let budget = admission_budget_from_ledger(&ledger, PhysicalBackendDomain::DiscreteGpu);
         assert_eq!(budget.free_device_bytes, Some(fixed_device + layer_bytes));
-        assert_eq!(budget.host_available_bytes, Some(fixed_host + layer_bytes));
+        assert_eq!(
+            budget.host_available_bytes,
+            Some(fixed_host + ring + layer_bytes)
+        );
         let demand =
             plan_nemochonk_demand_with_cuda(&engine, budget, true).expect("supervised plan");
         assert_eq!(
@@ -3574,6 +3604,57 @@ mod tests {
         let (persistent, transient) = demand.split_host_bytes();
         assert_eq!(persistent, demand.host_persistent_bytes);
         assert!(transient >= CUDA_HOST_STAGING_RESERVE);
+    }
+
+    #[test]
+    fn nemochonk_supervisor_cgroup_budget_matches_loader_pin_budget() {
+        use crate::family::mem::{HostFacts, HostMemory};
+
+        let dir = tempfile::tempdir().unwrap();
+        crate::weights::nemochonk_gguf::tests::write_admission_two_moe_fixture(dir.path());
+        let engine = nemochonk_fixture_engine(dir.path());
+        let plan_geometry = cuda_demand_geometry(2, 32, 32, 32, 2).unwrap();
+        let layer_bytes = plan_geometry.layer_bytes;
+        let ring = crate::family::mem::layer_rung::STAGE_CHUNK_RING_BYTES;
+        let all =
+            plan_nemochonk_demand_with_cuda(&engine, PhysicalAdmissionBudget::default(), true)
+                .expect("unconstrained two-MoE plan");
+        let fixed_device = all.total_device_bytes() - 2 * layer_bytes;
+        let state = all.host_persistent_bytes;
+        let fixed_host = all.host_pinned_and_staging_bytes;
+        // A cgroup whose payload room leaves exactly one pinned layer after the ring.
+        let cgroup_remaining = 2 * (1u64 << 30) + fixed_host + ring + layer_bytes + 1;
+        let facts = HostFacts::from_meminfo(
+            "supervisor cgroup test",
+            "MemTotal: 67108864 kB\nMemAvailable: 52428800 kB\n",
+            Some(cgroup_remaining),
+        )
+        .unwrap();
+        let loader_payload_spare = HostMemory::of(&facts).payload_spare();
+        assert_eq!(loader_payload_spare, fixed_host + ring + layer_bytes + 1);
+        let ledger = ResourceLedger::from_host_facts(&facts, 24 * (1u64 << 30), fixed_device, 0);
+        let budget = admission_budget_from_ledger(&ledger, PhysicalBackendDomain::DiscreteGpu);
+        assert_eq!(budget.free_device_bytes, Some(fixed_device));
+        assert_eq!(budget.host_available_bytes, Some(loader_payload_spare));
+        let demand =
+            plan_nemochonk_demand_with_cuda(&engine, budget, true).expect("cgroup ledger plan");
+        let planned_pinned = (demand.host_persistent_bytes - state) / layer_bytes;
+        assert_eq!(planned_pinned, 1);
+        let loader_spare = loader_payload_spare
+            .saturating_sub(state)
+            .saturating_sub(plan_geometry.bank_plan.host_bytes())
+            .saturating_sub(CUDA_HOST_STAGING_RESERVE);
+        let loader_pinned = crate::family::project::nemo::choose_host_pinned_layers(
+            &[0, 1],
+            layer_bytes,
+            loader_spare,
+        )
+        .unwrap();
+        assert_eq!(loader_pinned.len() as u64, planned_pinned);
+        assert_eq!(
+            demand.host_persistent_bytes,
+            state + loader_pinned.len() as u64 * layer_bytes
+        );
     }
 
     #[test]
