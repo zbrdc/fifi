@@ -701,6 +701,12 @@ impl<D: PooledDeviceStep> TokenStepper for PooledStepHost<D> {
         self.stepper.feed_rows(tokens)
     }
 
+    fn stepper_prefill_piece(&self) -> Option<usize> {
+        self.stepper
+            .stepper_prefill_piece()
+            .or(Some(self.prefill_piece))
+    }
+
     fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
         self.stepper.logits(token)
     }

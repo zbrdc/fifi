@@ -384,6 +384,10 @@ impl HostPrefillPlan {
 }
 
 /// Parses an optional positive `usize` environment override, returning `BadRequest` on invalid text.
+#[cfg_attr(
+    not(all(feature = "native-cuda", target_os = "linux")),
+    allow(dead_code, reason = "read by CUDA prefill row overrides")
+)]
 pub(crate) fn env_positive_usize(name: &str) -> Result<Option<usize>, EngError> {
     let Some(value) = std::env::var_os(name) else {
         return Ok(None);

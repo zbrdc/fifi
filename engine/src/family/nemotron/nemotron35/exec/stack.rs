@@ -395,6 +395,10 @@ pub struct NemotronStack<S> {
         not(all(feature = "native-cuda", target_os = "linux")),
         allow(dead_code, reason = "populated by CUDA compact scoring")
     )]
+    #[cfg_attr(
+        not(all(feature = "native-cuda", target_os = "linux")),
+        allow(dead_code, reason = "populated only by CUDA compact scoring")
+    )]
     compact_row: Option<crate::family::scoring::CompactRow>,
     /// Post-`norm_f` hidden row saved when CUDA greedy argmax runs without downloading logits,
     /// allowing exact on-demand `lm_head` projection if the job transitions to host sampling or
@@ -1023,49 +1027,36 @@ impl<S: WeightSource> NemotronStack<S> {
     }
 
     /// True when this stack can score tokens on CUDA without transferring full logits rows.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(crate) fn supports_compact_scoring(&self) -> bool {
-        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        {
-            matches!(&*self.shared.projector.borrow(), StackProjector::Cuda(_))
-        }
-        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
-        {
-            false
-        }
+        matches!(&*self.shared.projector.borrow(), StackProjector::Cuda(_))
     }
 
     /// Consume one token and score `selected` on CUDA without transferring full vocabulary logits.
     /// Returns `Ok(None)` without mutating state when compact CUDA scoring is unsupported.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(crate) fn step_for_compact(
         &mut self,
         token: u32,
         selected: u32,
         sampler_vocab: usize,
     ) -> Result<Option<crate::family::scoring::CompactRow>, EngError> {
-        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        {
-            if !self.supports_compact_scoring() {
-                return Ok(None);
-            }
-            crate::family::scoring::check_compact_row_token(
-                self.spec.geometry.vocab_size as usize,
-                sampler_vocab,
+        if !self.supports_compact_scoring() {
+            return Ok(None);
+        }
+        crate::family::scoring::check_compact_row_token(
+            self.spec.geometry.vocab_size as usize,
+            sampler_vocab,
+            selected,
+        )?;
+        let _ = self.step_inner(
+            token,
+            HeadMode::Compact {
                 selected,
-            )?;
-            let _ = self.step_inner(
-                token,
-                HeadMode::Compact {
-                    selected,
-                    sampler_vocab,
-                },
-            )?;
-            Ok(self.compact_row.take())
-        }
-        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
-        {
-            let _ = (token, selected, sampler_vocab);
-            Ok(None)
-        }
+                sampler_vocab,
+            },
+        )?;
+        Ok(self.compact_row.take())
     }
 
     /// Consume one input token for serving decode, selecting device argmax (`need_logits = false`)
