@@ -53,6 +53,34 @@ static_assert(sizeof(inference_cuda_row_score_batch_args) == 32 + 4 * INFERENCE_
 #endif
 int inference_cuda_row_score_batch_launch(const inference_cuda_row_score_batch_args *args,
                                           void *stream, int *out_stage);
+
+#define INFERENCE_CUDA_ROW_SCORE_ACCUM_BYTES 80
+#define INFERENCE_CUDA_ROW_SCORE_TILE_FIRST 1u
+#define INFERENCE_CUDA_ROW_SCORE_TILE_LAST 2u
+
+/* Vocab-tiled online batched compact row score: reduces one `[count, tile_n]` vocabulary slice at
+ * global column `vocab_offset` into `count * 80` bytes of FP64 running statistics (`accum`), and
+ * writes the final `count * 60`-byte `RowScore` records to `out` when `TILE_LAST` is set. */
+typedef struct inference_cuda_row_score_batch_tile_args {
+    void *out;
+    void *accum;
+    const void *x;
+    int tile_n;
+    int row_stride;
+    int count;
+    int vocab_offset;
+    int total_vocab;
+    unsigned flags;
+    unsigned selected[INFERENCE_CUDA_ROW_SCORE_BATCH_MAX];
+} inference_cuda_row_score_batch_tile_args;
+#ifdef __cplusplus
+static_assert(sizeof(inference_cuda_row_score_batch_tile_args) ==
+                      48 + 4 * INFERENCE_CUDA_ROW_SCORE_BATCH_MAX &&
+                  offsetof(inference_cuda_row_score_batch_tile_args, selected) == 48,
+              "row score batch tile layout");
+#endif
+int inference_cuda_row_score_batch_tile_launch(
+    const inference_cuda_row_score_batch_tile_args *args, void *stream, int *out_stage);
 #ifdef __cplusplus
 }
 #endif

@@ -279,6 +279,99 @@ pub(crate) fn fit_max_tile_rows(max_b: usize, fits: impl Fn(usize) -> bool) -> u
     lo
 }
 
+/// Inputs to [`plan_vocab_tiled_score_batch`].
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VocabTiledScoreInputs {
+    pub(crate) m: usize,
+    pub(crate) max_b: usize,
+    pub(crate) b_untiled: usize,
+    pub(crate) sampler_vocab: usize,
+    pub(crate) row_bytes: usize,
+    pub(crate) compact_span: usize,
+    pub(crate) fixup_span: usize,
+    pub(crate) avail: usize,
+}
+
+/// Chosen batch width and vocabulary tile width for scratch-bounded Tensor Core scoring.
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VocabTiledScorePlan {
+    pub(crate) batch_rows: usize,
+    pub(crate) vocab_tile: usize,
+}
+
+/// Plans a vocab-tiled `(batch_rows, vocab_tile)` schedule that upgrades a scratch-constrained
+/// batched LM-head projection from narrow untiled execution (`b_untiled < min(m, 32)`, e.g.
+/// `b_untiled <= 8` matvec) to wide Tensor Core batches (`batch_rows > max(b_untiled, 8)`) with
+/// zero extra VRAM.
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+pub(crate) fn plan_vocab_tiled_score_batch(
+    inp: VocabTiledScoreInputs,
+    q8_cap_for: impl Fn(usize) -> Option<usize>,
+) -> Option<VocabTiledScorePlan> {
+    const ALIGN: usize = 256;
+    const ACCUM_BYTES: usize = 80;
+    const MATVEC_ROWS: usize = 8;
+    const VOCAB_TILE_ALIGN: usize = 256;
+    const MIN_VOCAB_TILE: usize = 4096;
+    const TIGHT_MIN_VOCAB_TILE: usize = 2048;
+
+    let align_up = |n: usize| n.checked_next_multiple_of(ALIGN);
+    let min_b = inp.b_untiled.max(MATVEC_ROWS).saturating_add(1);
+    if inp.m <= MATVEC_ROWS || inp.max_b < min_b || inp.sampler_vocab < 2 {
+        return None;
+    }
+    let min_tile = if inp.b_untiled <= MATVEC_ROWS {
+        TIGHT_MIN_VOCAB_TILE.min(inp.sampler_vocab)
+    } else {
+        MIN_VOCAB_TILE.min(inp.sampler_vocab)
+    };
+    let try_cand = |cand: usize, tile_floor: usize| -> Option<VocabTiledScorePlan> {
+        let accum_span = align_up(cand.checked_mul(ACCUM_BYTES)?)?;
+        let norm_span = align_up(cand.checked_mul(inp.row_bytes)?)?;
+        let q8_span = align_up(q8_cap_for(cand)?)?;
+        let overhead = inp
+            .compact_span
+            .checked_add(inp.fixup_span)?
+            .checked_add(accum_span)?
+            .checked_add(norm_span)?
+            .checked_add(q8_span)?;
+        if overhead >= inp.avail {
+            return None;
+        }
+        let rem = inp.avail - overhead;
+        let per_col = cand.checked_mul(4)?;
+        let raw_cols = rem / per_col;
+        let vocab_tile = if raw_cols >= inp.sampler_vocab {
+            inp.sampler_vocab
+        } else {
+            (raw_cols / VOCAB_TILE_ALIGN) * VOCAB_TILE_ALIGN
+        };
+        (vocab_tile >= tile_floor && vocab_tile > 0).then_some(VocabTiledScorePlan {
+            batch_rows: cand,
+            vocab_tile,
+        })
+    };
+    // Prefer the widest Tensor Core batch that sustains >= MIN_VOCAB_TILE (4096) columns per
+    // launch (high SM wave occupancy and maximum weight reuse across rows); if the untiled path
+    // was trapped on matvec (<= 8 rows), allow down to TIGHT_MIN_VOCAB_TILE (2048).
+    let preferred_floor = MIN_VOCAB_TILE.min(inp.sampler_vocab);
+    for cand in (min_b..=inp.max_b).rev() {
+        if let Some(plan) = try_cand(cand, preferred_floor) {
+            return Some(plan);
+        }
+    }
+    if min_tile < preferred_floor {
+        for cand in (min_b..=inp.max_b).rev() {
+            if let Some(plan) = try_cand(cand, min_tile) {
+                return Some(plan);
+            }
+        }
+    }
+    None
+}
+
 /// Validates context span and input vocabulary bounds for a batched compact-scoring request
 /// before advancing device state.
 #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
@@ -670,9 +763,6 @@ pub(crate) fn score_native_head_rows_batched_mode<
         fit_max_tile_rows(max_b, fits)
     };
     let b_plain = fit_batch(0);
-    if b_plain == 0 {
-        return Ok(None);
-    }
     let (b, internal_fixup_span) = if use_gemm_q && args.fixup.is_none() && b_plain > MATVEC_ROWS {
         if let Some(need) = args.ctx.gemm_q_fixup_bytes().ok().and_then(align_up) {
             let b_with = fit_batch(need);
@@ -687,6 +777,181 @@ pub(crate) fn score_native_head_rows_batched_mode<
     } else {
         (b_plain, 0)
     };
+
+    // When tight scratch traps untiled execution below Tensor Core width (`b < min(m, 32)`),
+    // tile across vocabulary columns using exact FP64 online log-sum-exp/top-5 accumulation so
+    // scratch-constrained callers (e.g. Bolt's 2.6 MiB `ple_all` at 262K vocab) still execute
+    // wide `GemmQ` / `GemmDq` batches with zero extra VRAM.
+    let fixup_for_tiled = if use_gemm_q && args.fixup.is_none() {
+        args.ctx.gemm_q_fixup_bytes().ok().and_then(align_up)
+    } else {
+        Some(0)
+    };
+    let tiled_plan = if (use_gemm_q || use_gemm_dq) && m > MATVEC_ROWS && b < m.min(32) {
+        fixup_for_tiled.and_then(|fixup_need| {
+            let w_row_bytes = args.head.quant().weight_bytes(1, args.d)?;
+            if !(args.head.offset().is_multiple_of(16) && w_row_bytes > 0) {
+                return None;
+            }
+            plan_vocab_tiled_score_batch(
+                VocabTiledScoreInputs {
+                    m,
+                    max_b,
+                    b_untiled: b,
+                    sampler_vocab: args.sampler_vocab,
+                    row_bytes,
+                    compact_span,
+                    fixup_span: fixup_need,
+                    avail,
+                },
+                q8_cap_for,
+            )
+            .map(|plan| (plan, fixup_need, w_row_bytes))
+        })
+    } else {
+        None
+    };
+
+    if let Some((plan, tiled_fixup_span, w_row_bytes)) = tiled_plan {
+        let compact_out = args.scratch.slice(0, m * 60)?;
+        let fixup_off = compact_span;
+        let fixup_range = if !use_gemm_q {
+            None
+        } else if let Some(ext) = args.fixup {
+            Some(ext)
+        } else if tiled_fixup_span > 0 {
+            Some(args.scratch.slice(fixup_off, tiled_fixup_span)?)
+        } else {
+            None
+        };
+        let accum_off = fixup_off + tiled_fixup_span;
+        let accum_span = align_up(plan.batch_rows * CudaContext::ROW_SCORE_ACCUM_BYTES)
+            .expect("checked accum span");
+        let norm_off = accum_off + accum_span;
+        let norm_span = align_up(plan.batch_rows * row_bytes).expect("checked norm span");
+        let q8_off = norm_off + norm_span;
+        let q8_span = align_up(q8_cap_for(plan.batch_rows).expect("checked q8")).expect("checked");
+        let logits_off = q8_off + q8_span;
+        let will_gemm_q = use_gemm_q && fixup_range.is_some();
+
+        for off in (0..m).step_by(plan.batch_rows) {
+            let take = plan.batch_rows.min(m - off);
+            let h_slice = args.hidden.slice(off * row_bytes, take * row_bytes)?;
+            let norm_slice = args.scratch.slice(norm_off, take * row_bytes)?;
+            let q8_bytes = q8_1_bytes(args.d, take)
+                .ok_or_else(|| EngError::BadRequest("score: q8 batch overflows bytes".into()))?;
+            let q8_slice = args.scratch.slice(q8_off, q8_bytes)?;
+            let accum_slice = args
+                .scratch
+                .slice(accum_off, take * CudaContext::ROW_SCORE_ACCUM_BYTES)?;
+            let compact_slice = compact_out.slice(off * 60, take * 60)?;
+            args.ctx.add_rmsnorm_maybe_q8(
+                args.stream,
+                AddNormQ8Call {
+                    n: args.d,
+                    eps: args.eps,
+                    h: h_slice,
+                    delta: None,
+                    weight: args.output_norm,
+                    norm_out: norm_slice,
+                    q8: q8_slice,
+                    rows: take,
+                },
+                true,
+            )?;
+            let mmq_q8 = if will_gemm_q {
+                let mmq = args
+                    .scratch
+                    .slice(q8_off, gemm_q_act_bytes(args.d, take)?)?;
+                args.ctx.gemm_q_quantize(
+                    args.stream,
+                    GemmQQuantizeCall {
+                        k: args.d,
+                        row_stride: args.d,
+                        m: take,
+                        x: norm_slice,
+                        y: mmq,
+                    },
+                )?;
+                Some(mmq)
+            } else {
+                None
+            };
+            let mut v0 = 0usize;
+            while v0 < args.sampler_vocab {
+                let v_take = plan.vocab_tile.min(args.sampler_vocab - v0);
+                let tile_logits = args.scratch.slice(logits_off, take * v_take * 4)?;
+                if let (Some(mmq), Some(fixup)) = (mmq_q8, fixup_range) {
+                    args.ctx.gemm_q_dense_native(
+                        args.stream,
+                        GemmQDenseNativeCall {
+                            weight: args.head,
+                            w_seg: Some((v0, v_take)),
+                            m: take,
+                            q8_1: mmq,
+                            dst: tile_logits,
+                            ld: v_take,
+                            col_off: 0,
+                            fixup,
+                        },
+                    )?;
+                } else {
+                    let w_off = args
+                        .head
+                        .offset()
+                        .checked_add(v0.checked_mul(w_row_bytes).ok_or_else(|| {
+                            EngError::BadRequest("score: vocab tile weight offset overflows".into())
+                        })?)
+                        .ok_or_else(|| {
+                            EngError::BadRequest("score: vocab tile weight offset overflows".into())
+                        })?;
+                    args.ctx.gemm_dq(
+                        args.stream,
+                        args.head.quant(),
+                        GemmDqTypedCall {
+                            w: args.head.buffer().range(w_off, v_take * w_row_bytes)?,
+                            x: norm_slice,
+                            y: tile_logits,
+                            k: args.d,
+                            rows: v_take,
+                            ncols: take,
+                            x_col_stride: args.d,
+                            y_col_stride: v_take,
+                            x_f32: true,
+                        },
+                    )?;
+                }
+                if let Some(cap) = args.softcap {
+                    apply_softcap_batched(args.ctx, args.stream, tile_logits, take * v_take, cap)?;
+                }
+                args.ctx.row_score_batch_tile_launch(
+                    args.stream,
+                    tile_logits,
+                    v_take,
+                    v_take,
+                    v0,
+                    args.sampler_vocab,
+                    v0 == 0,
+                    v0 + v_take == args.sampler_vocab,
+                    &args.selected[off..off + take],
+                    accum_slice,
+                    compact_slice,
+                )?;
+                v0 += v_take;
+            }
+        }
+        return Ok(Some(
+            args.ctx
+                .row_score_batch_readback_range(args.stream, compact_out, m, args.sampler_vocab)?
+                .into_iter()
+                .map(compact_row_from_score)
+                .collect(),
+        ));
+    }
+
+    if b == 0 {
+        return Ok(None);
+    }
     let compact_out = args.scratch.slice(0, m * 60)?;
     let fixup_off = compact_span;
     let fixup_range = if !use_gemm_q {
@@ -4484,6 +4749,222 @@ mod compact_device_tests {
             assert_eq!(batch[row].runner_up, single.runner_up);
             assert_eq!(batch[row].margin.to_bits(), single.margin.to_bits());
             assert_eq!(batch[row].top, single.top);
+        }
+    }
+
+    #[test]
+    fn plan_vocab_tiled_score_batch_upgrades_bolt_scratch_to_64_rows() {
+        // Exact Bolt E4B single-session scratch geometry: ple_all = 64 * 42 * 256 * 4 = 2_752_512 B,
+        // vocab = 262_144, d = 2560, external fixup (fixup_span = 0). Untiled fits only b = 2.
+        let plan = plan_vocab_tiled_score_batch(
+            VocabTiledScoreInputs {
+                m: 64,
+                max_b: 64,
+                b_untiled: 2,
+                sampler_vocab: 262_144,
+                row_bytes: 2560 * 4,
+                compact_span: 4096,
+                fixup_span: 0,
+                avail: 2_752_512,
+            },
+            |rows| Some(rows * (2560 / 32) * 36),
+        )
+        .expect("Bolt 2.625 MiB scratch must upgrade to vocab-tiled Tensor Core batch");
+        assert_eq!(plan.batch_rows, 64);
+        assert_eq!(plan.vocab_tile, 7424);
+        assert!(plan.vocab_tile.is_multiple_of(256));
+
+        // Bolt with 8 MiB window.logits (8 * 262_144 * 4 = 8_388_608 B): untiled fits b = 7.
+        let plan_win = plan_vocab_tiled_score_batch(
+            VocabTiledScoreInputs {
+                m: 64,
+                max_b: 64,
+                b_untiled: 7,
+                sampler_vocab: 262_144,
+                row_bytes: 2560 * 4,
+                compact_span: 4096,
+                fixup_span: 0,
+                avail: 8_388_608,
+            },
+            |rows| Some(rows * (2560 / 32) * 36),
+        )
+        .expect("Bolt 8 MiB window scratch must upgrade to vocab-tiled Tensor Core batch");
+        assert_eq!(plan_win.batch_rows, 64);
+        assert!(plan_win.vocab_tile >= 28_672);
+        assert!(plan_win.vocab_tile.is_multiple_of(256));
+
+        // Tiny scratch below even 9 rows x 2048 cols refuses cleanly.
+        assert!(
+            plan_vocab_tiled_score_batch(
+                VocabTiledScoreInputs {
+                    m: 64,
+                    max_b: 64,
+                    b_untiled: 0,
+                    sampler_vocab: 262_144,
+                    row_bytes: 2560 * 4,
+                    compact_span: 4096,
+                    fixup_span: 0,
+                    avail: 64 * 1024,
+                },
+                |rows| Some(rows * (2560 / 32) * 36),
+            )
+            .is_none()
+        );
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn score_native_head_vocab_tiled_matches_untiled_for_gemm_q_and_gemm_dq() {
+        use crate::kernels::cuda::resident::matvec_q::QuantType;
+        if !crate::kernels::cuda::device_present("vocab-tiled score_native_head parity") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda context");
+        let stream = ctx.stream().expect("cuda stream");
+        let (d, vocab, sampler_vocab, m) = (256usize, 4096usize, 3917usize, 24usize);
+        // Synthetic Q8_0 head (4096 rows x 256 cols = 4096 * 8 * 34 B) with non-trivial weights.
+        let blocks_per_row = d / 32;
+        let mut w_bytes = Vec::with_capacity(vocab * blocks_per_row * 34);
+        for row in 0..vocab {
+            for blk in 0..blocks_per_row {
+                let scale = half::f16::from_f32(0.02 + ((row + blk) % 7) as f32 * 0.005);
+                w_bytes.extend_from_slice(&scale.to_le_bytes());
+                for q in 0..32 {
+                    let v = ((((row * 13 + blk * 7 + q * 3) % 19) as i32) - 9) as i8;
+                    w_bytes.push(v as u8);
+                }
+            }
+        }
+        let head_buf = ctx.upload(&w_bytes).expect("upload Q8_0 head");
+        struct SyntheticQ8Head {
+            buf: DeviceBuffer,
+            rows: usize,
+            k: usize,
+        }
+        impl crate::kernels::cuda::NativeBlocks for SyntheticQ8Head {
+            fn quant(&self) -> QuantType {
+                QuantType::Q80
+            }
+            fn k(&self) -> usize {
+                self.k
+            }
+            fn n_rows(&self) -> usize {
+                self.rows
+            }
+            fn buffer(&self) -> &DeviceBuffer {
+                &self.buf
+            }
+        }
+        let head = SyntheticQ8Head {
+            buf: head_buf,
+            rows: vocab,
+            k: d,
+        };
+        let norm_w: Vec<f32> = (0..d)
+            .map(|i| 0.8 + ((i as f32) * 0.11).sin() * 0.25)
+            .collect();
+        let norm_buf = ctx
+            .upload(
+                &norm_w
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            )
+            .expect("upload norm");
+        let hidden_f32: Vec<f32> = (0..m * d)
+            .map(|i| ((i as f32) * 0.19).cos() * 1.4 + ((i % 11) as f32 - 5.0) * 0.1)
+            .collect();
+        let hidden_buf = ctx
+            .upload(
+                &hidden_f32
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            )
+            .expect("upload hidden");
+        let selected: Vec<u32> = (0..m)
+            .map(|r| match r {
+                0 => 0,
+                1 => (sampler_vocab - 1) as u32,
+                _ => ((r * 173 + 29) % sampler_vocab) as u32,
+            })
+            .collect();
+        let fixup_bytes = ctx.gemm_q_fixup_bytes().expect("fixup bytes");
+        let fixup_buf = ctx.upload(&vec![0u8; fixup_bytes]).expect("fixup");
+        // Wide scratch fits all m=24 untiled rows (24 * 4096 * 4 = 384 KiB + overhead -> 2 MiB).
+        let wide_scratch = ctx.upload(&vec![0u8; 2 * 1024 * 1024]).expect("wide");
+        // Tight scratch fits b_untiled <= 8 (e.g. 24 * 2048 * 4 = 192 KiB + 40 KiB overhead -> 260 KiB)
+        // so untiled sees b_untiled <= 8 and vocab-tiling activates at b=24, v_tile=2048!
+        let tight_scratch = ctx.upload(&vec![0u8; 260 * 1024]).expect("tight");
+
+        for mode in [ScoreHeadPrecision::GemmQ, ScoreHeadPrecision::GemmDq] {
+            for softcap in [None, Some(30.0f32)] {
+                let want = score_native_head_rows_batched_mode(
+                    BatchedNativeHead {
+                        ctx: &ctx,
+                        stream: &stream,
+                        hidden: hidden_buf.range(0, hidden_buf.bytes()).unwrap(),
+                        d,
+                        eps: 1e-6,
+                        output_norm: norm_buf.range(0, norm_buf.bytes()).unwrap(),
+                        head: &head,
+                        scratch: wide_scratch.range(0, wide_scratch.bytes()).unwrap(),
+                        fixup: Some(fixup_buf.range(0, fixup_buf.bytes()).unwrap()),
+                        softcap,
+                        selected: &selected,
+                        sampler_vocab,
+                    },
+                    mode,
+                )
+                .expect("untiled")
+                .expect("untiled Some");
+
+                let got = score_native_head_rows_batched_mode(
+                    BatchedNativeHead {
+                        ctx: &ctx,
+                        stream: &stream,
+                        hidden: hidden_buf.range(0, hidden_buf.bytes()).unwrap(),
+                        d,
+                        eps: 1e-6,
+                        output_norm: norm_buf.range(0, norm_buf.bytes()).unwrap(),
+                        head: &head,
+                        scratch: tight_scratch.range(0, tight_scratch.bytes()).unwrap(),
+                        fixup: Some(fixup_buf.range(0, fixup_buf.bytes()).unwrap()),
+                        softcap,
+                        selected: &selected,
+                        sampler_vocab,
+                    },
+                    mode,
+                )
+                .expect("tiled")
+                .expect("tiled Some");
+
+                assert_eq!(got.len(), want.len());
+                for r in 0..m {
+                    assert_eq!(
+                        got[r].argmax, want[r].argmax,
+                        "{mode:?} cap={softcap:?} row={r}"
+                    );
+                    assert_eq!(got[r].runner_up, want[r].runner_up);
+                    assert_eq!(got[r].top.len(), want[r].top.len());
+                    for k in 0..want[r].top.len() {
+                        assert_eq!(got[r].top[k].token, want[r].top[k].token);
+                        assert!((got[r].top[k].logprob - want[r].top[k].logprob).abs() < 1e-5);
+                    }
+                    assert!(
+                        (got[r].selected_logprob - want[r].selected_logprob).abs() < 1e-5,
+                        "{mode:?} cap={softcap:?} row={r}: lp {} vs {}",
+                        got[r].selected_logprob,
+                        want[r].selected_logprob
+                    );
+                    assert!(
+                        (got[r].entropy - want[r].entropy).abs() < 1e-5,
+                        "{mode:?} cap={softcap:?} row={r}: ent {} vs {}",
+                        got[r].entropy,
+                        want[r].entropy
+                    );
+                }
+            }
         }
     }
 }

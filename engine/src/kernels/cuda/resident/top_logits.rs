@@ -302,6 +302,98 @@ impl CudaContext {
         })
     }
 
+    /// Bytes required per row in the vocab-tiled online row-score accumulator buffer.
+    pub(crate) const ROW_SCORE_ACCUM_BYTES: usize = top_logits::ROW_SCORE_ACCUM_BYTES;
+
+    /// Queues one vocab-tiled online compact score reduction over `[selected.len(), tile_n]`
+    /// starting at global vocabulary column `vocab_offset`. Pass `is_first` on tile 0 and
+    /// `is_last` on the final tile to write the finalized 60-byte `RowScore` records to `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn row_score_batch_tile_launch(
+        &self,
+        stream: &DeviceStream,
+        rows: DeviceRange<'_>,
+        row_stride: usize,
+        tile_n: usize,
+        vocab_offset: usize,
+        total_vocab: usize,
+        is_first: bool,
+        is_last: bool,
+        selected: &[u32],
+        accum: DeviceRange<'_>,
+        out: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let count = selected.len();
+        if !(2..=4_194_304).contains(&total_vocab)
+            || !(1..=total_vocab).contains(&tile_n)
+            || !(tile_n..=4_194_304).contains(&row_stride)
+            || !(1..=Self::ROW_SCORE_BATCH_MAX).contains(&count)
+            || vocab_offset
+                .checked_add(tile_n)
+                .is_none_or(|end| end > total_vocab)
+        {
+            return Err(EngError::BadRequest(
+                "row score tile parameters are out of range".to_owned(),
+            ));
+        }
+        for &token in selected {
+            if usize::try_from(token).ok().is_none_or(|t| t >= total_vocab) {
+                return Err(EngError::BadRequest(
+                    "row score selected token is outside total_vocab".to_owned(),
+                ));
+            }
+        }
+        let in_bytes = (count - 1)
+            .checked_mul(row_stride)
+            .and_then(|s| s.checked_add(tile_n))
+            .and_then(|e| e.checked_mul(4))
+            .ok_or_else(|| {
+                EngError::BadRequest("row score batch tile input overflows bytes".to_owned())
+            })?;
+        let accum_bytes = count
+            .checked_mul(Self::ROW_SCORE_ACCUM_BYTES)
+            .ok_or_else(|| {
+                EngError::BadRequest("row score batch tile accum overflows bytes".to_owned())
+            })?;
+        let out_bytes = count
+            .checked_mul(60)
+            .ok_or_else(|| EngError::BadRequest("row score batch overflows bytes".to_owned()))?;
+        require_fit("logits", &rows, in_bytes, 4)?;
+        require_fit("row score accum", &accum, accum_bytes, 8)?;
+        require_fit("row score output", &out, out_bytes, 4)?;
+        let c_in = Claim::of("logits", &rows, in_bytes);
+        let c_acc = Claim::of("row score accum", &accum, accum_bytes);
+        let c_out = Claim::of("row score output", &out, out_bytes);
+        require_apart(&c_in, &c_acc)?;
+        require_apart(&c_in, &c_out)?;
+        require_apart(&c_acc, &c_out)?;
+        let x = self.raw_range(&rows)?;
+        let raw_acc = self.raw_range(&accum)?;
+        let raw_out = self.raw_range(&out)?;
+        let mut flags = 0u32;
+        if is_first {
+            flags |= top_logits::ROW_SCORE_TILE_FIRST;
+        }
+        if is_last {
+            flags |= top_logits::ROW_SCORE_TILE_LAST;
+        }
+        self.launch_on(stream, |s| {
+            top_logits::launch_score_batch_tile(
+                s,
+                raw_out,
+                raw_acc,
+                x,
+                tile_n,
+                row_stride,
+                vocab_offset,
+                total_vocab,
+                flags,
+                selected,
+            )
+        })
+    }
+
     /// Synchronizes `stream` once and downloads `count` contiguous 60-byte [`RowScore`] records
     /// from `out` without allocating device memory.
     pub(crate) fn row_score_batch_readback_range(
@@ -1143,6 +1235,152 @@ mod tests {
         assert!(
             err.describe().contains("NaN"),
             "middle-row NaN must surface error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn row_score_batch_tile_matches_untiled_across_splits_and_surfaces_errors() {
+        if !testkit::device_present("vocab-tiled compact row score kernel qualification") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("context");
+        let stream = ctx.stream().expect("stream");
+        let vocab = 523usize; // intentionally not a power of two or multiple of tile size
+        let count = 12usize;
+        let mut flat = Vec::with_capacity(count * vocab);
+        let mut selected = Vec::with_capacity(count);
+        for r in 0..count {
+            for c in 0..vocab {
+                let mut v =
+                    ((r as f32) * 0.43 + (c as f32) * 0.17).sin() * 5.0 - ((c % 19) as f32) * 0.2;
+                if r == 2 && (c == 10 || c == 310) {
+                    v = 9.25; // cross-tile tie: lower global id 10 must win
+                }
+                if r == 5 && c % 3 == 0 {
+                    v = f32::NEG_INFINITY;
+                }
+                flat.push(v);
+            }
+            let sel = match r {
+                0 => 0u32,
+                1 => (vocab - 1) as u32,
+                2 => 310u32,
+                5 => 1u32,
+                _ => ((r * 47 + 13) % vocab) as u32,
+            };
+            selected.push(sel);
+        }
+        let full_in = testkit::upload_f32(&ctx, &flat);
+        let ref_out = testkit::upload_filled(&ctx, 0, count * 60);
+        ctx.row_score_batch_launch(
+            &stream,
+            full_in.range(0, flat.len() * 4).expect("full in"),
+            vocab,
+            vocab,
+            &selected,
+            ref_out.range(0, count * 60).expect("ref out"),
+        )
+        .expect("untiled launch");
+        let want = ctx
+            .row_score_batch_readback_range(
+                &stream,
+                ref_out.range(0, count * 60).unwrap(),
+                count,
+                vocab,
+            )
+            .expect("untiled readback");
+
+        for tile_w in [vocab, 256usize, 64usize, 37usize] {
+            let accum_buf =
+                testkit::upload_filled(&ctx, 0xAA, count * CudaContext::ROW_SCORE_ACCUM_BYTES);
+            let out_buf = testkit::upload_filled(&ctx, 0xFF, count * 60);
+            let accum_range = accum_buf
+                .range(0, count * CudaContext::ROW_SCORE_ACCUM_BYTES)
+                .unwrap();
+            let out_range = out_buf.range(0, count * 60).unwrap();
+            let mut v0 = 0usize;
+            while v0 < vocab {
+                let v_take = tile_w.min(vocab - v0);
+                let mut tile_vals = Vec::with_capacity(count * v_take);
+                for r in 0..count {
+                    tile_vals.extend_from_slice(&flat[r * vocab + v0..r * vocab + v0 + v_take]);
+                }
+                let tile_in = testkit::upload_f32(&ctx, &tile_vals);
+                ctx.row_score_batch_tile_launch(
+                    &stream,
+                    tile_in.range(0, tile_vals.len() * 4).unwrap(),
+                    v_take,
+                    v_take,
+                    v0,
+                    vocab,
+                    v0 == 0,
+                    v0 + v_take == vocab,
+                    &selected,
+                    accum_range,
+                    out_range,
+                )
+                .expect("tile launch");
+                v0 += v_take;
+            }
+            let got = ctx
+                .row_score_batch_readback_range(&stream, out_range, count, vocab)
+                .expect("tiled readback");
+            for r in 0..count {
+                assert_eq!(
+                    got[r].argmax, want[r].argmax,
+                    "tile_w={tile_w} row={r} argmax"
+                );
+                assert_eq!(
+                    got[r].runner_up, want[r].runner_up,
+                    "tile_w={tile_w} row={r} runner_up"
+                );
+                assert_eq!(got[r].top_len, want[r].top_len);
+                for k in 0..want[r].top_len {
+                    assert_eq!(
+                        got[r].top[k].0, want[r].top[k].0,
+                        "tile_w={tile_w} row={r} top[{k}] id"
+                    );
+                    assert!(
+                        (got[r].top[k].1 - want[r].top[k].1).abs() < 1e-6,
+                        "tile_w={tile_w} row={r} top[{k}] lp"
+                    );
+                }
+                assert!((got[r].selected_logprob - want[r].selected_logprob).abs() < 1e-6);
+                assert!((got[r].entropy - want[r].entropy).abs() < 1e-6);
+                assert!((got[r].margin - want[r].margin).abs() < 1e-6);
+            }
+        }
+
+        // NaN in a middle tile must stick across subsequent clean tiles and surface on readback.
+        let accum_buf = testkit::upload_filled(&ctx, 0, 2 * CudaContext::ROW_SCORE_ACCUM_BYTES);
+        let out_buf = testkit::upload_filled(&ctx, 0, 2 * 60);
+        let t0 = testkit::upload_f32(&ctx, &[1.0, 2.0, 3.0, 4.0]);
+        let t1 = testkit::upload_f32(&ctx, &[1.0, 2.0, f32::NAN, 4.0]);
+        let t2 = testkit::upload_f32(&ctx, &[0.5, 1.5, 2.5, 3.5]);
+        for (idx, buf) in [t0, t1, t2].iter().enumerate() {
+            ctx.row_score_batch_tile_launch(
+                &stream,
+                buf.range(0, 16).unwrap(),
+                2,
+                2,
+                idx * 2,
+                6,
+                idx == 0,
+                idx == 2,
+                &[0, 5],
+                accum_buf
+                    .range(0, 2 * CudaContext::ROW_SCORE_ACCUM_BYTES)
+                    .unwrap(),
+                out_buf.range(0, 120).unwrap(),
+            )
+            .expect("nan tile launch");
+        }
+        let err = ctx
+            .row_score_batch_readback_range(&stream, out_buf.range(0, 120).unwrap(), 2, 6)
+            .unwrap_err();
+        assert!(
+            err.describe().contains("NaN"),
+            "expected NaN error: {err:?}"
         );
     }
 }

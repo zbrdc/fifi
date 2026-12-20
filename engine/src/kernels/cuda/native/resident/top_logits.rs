@@ -170,3 +170,108 @@ pub(in crate::kernels::cuda) fn launch_score_batch(
         unsafe { inference_cuda_row_score_batch_launch(&args, stream.0.as_ptr(), &mut stage) };
     checked(status, stage)
 }
+
+pub(in crate::kernels::cuda) const ROW_SCORE_ACCUM_BYTES: usize = 80;
+pub(in crate::kernels::cuda) const ROW_SCORE_TILE_FIRST: u32 = 1;
+pub(in crate::kernels::cuda) const ROW_SCORE_TILE_LAST: u32 = 2;
+
+#[repr(C)]
+struct ScoreBatchTileArgs {
+    out: *mut c_void,
+    accum: *mut c_void,
+    x: *const c_void,
+    tile_n: c_int,
+    row_stride: c_int,
+    count: c_int,
+    vocab_offset: c_int,
+    total_vocab: c_int,
+    flags: u32,
+    selected: [u32; ROW_SCORE_BATCH_MAX],
+}
+const _: () = assert!(
+    size_of::<ScoreBatchTileArgs>() == 48 + 4 * ROW_SCORE_BATCH_MAX
+        && std::mem::offset_of!(ScoreBatchTileArgs, selected) == 48
+);
+unsafe extern "C" {
+    fn inference_cuda_row_score_batch_tile_launch(
+        a: *const ScoreBatchTileArgs,
+        stream: *mut c_void,
+        stage: *mut c_int,
+    ) -> c_int;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::kernels::cuda) fn launch_score_batch_tile(
+    stream: &RawStream,
+    out: RawRange<'_>,
+    accum: RawRange<'_>,
+    x: RawRange<'_>,
+    tile_n: usize,
+    row_stride: usize,
+    vocab_offset: usize,
+    total_vocab: usize,
+    flags: u32,
+    selected: &[u32],
+) -> Result<(), DeviceFailure> {
+    let count = selected.len();
+    if !(2..=4_194_304).contains(&total_vocab)
+        || !(1..=total_vocab).contains(&tile_n)
+        || !(tile_n..=4_194_304).contains(&row_stride)
+        || !(1..=ROW_SCORE_BATCH_MAX).contains(&count)
+        || vocab_offset
+            .checked_add(tile_n)
+            .is_none_or(|end| end > total_vocab)
+        || (flags & !(ROW_SCORE_TILE_FIRST | ROW_SCORE_TILE_LAST)) != 0
+    {
+        return Err(invalid_argument());
+    }
+    let out_bytes = count.checked_mul(60).ok_or_else(invalid_argument)?;
+    let accum_bytes = count
+        .checked_mul(ROW_SCORE_ACCUM_BYTES)
+        .ok_or_else(invalid_argument)?;
+    let in_bytes = (count - 1)
+        .checked_mul(row_stride)
+        .and_then(|s| s.checked_add(tile_n))
+        .and_then(|e| e.checked_mul(4))
+        .ok_or_else(invalid_argument)?;
+    if out.bytes < out_bytes
+        || accum.bytes < accum_bytes
+        || x.bytes < in_bytes
+        || !out.offset.is_multiple_of(4)
+        || !accum.offset.is_multiple_of(8)
+        || !x.offset.is_multiple_of(4)
+    {
+        return Err(invalid_argument());
+    }
+    let out_span = Span::of(&out, out_bytes);
+    let accum_span = Span::of(&accum, accum_bytes);
+    let x_span = Span::of(&x, in_bytes);
+    if !out_span.apart(&x_span) || !out_span.apart(&accum_span) || !accum_span.apart(&x_span) {
+        return Err(invalid_argument());
+    }
+    let mut ids = [0u32; ROW_SCORE_BATCH_MAX];
+    for (dst, &token) in ids.iter_mut().zip(selected.iter()) {
+        if usize::try_from(token).ok().is_none_or(|t| t >= total_vocab) {
+            return Err(invalid_argument());
+        }
+        *dst = token;
+    }
+    let args = ScoreBatchTileArgs {
+        out: out.address(),
+        accum: accum.address(),
+        x: x.address().cast_const(),
+        tile_n: tile_n as c_int,
+        row_stride: row_stride as c_int,
+        count: count as c_int,
+        vocab_offset: vocab_offset as c_int,
+        total_vocab: total_vocab as c_int,
+        flags,
+        selected: ids,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: The checks above prove live, aligned, pairwise-disjoint output, accumulator, and
+    // input extents plus valid token bounds. The adapter repeats them.
+    let status =
+        unsafe { inference_cuda_row_score_batch_tile_launch(&args, stream.0.as_ptr(), &mut stage) };
+    checked(status, stage)
+}

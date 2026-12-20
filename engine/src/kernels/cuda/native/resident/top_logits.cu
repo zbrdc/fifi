@@ -294,6 +294,214 @@ __global__ void row_score_batch_kernel(const float *x, int n, int row_stride,
                         (float *)row_out + 5, (float *)row_out + 10, (unsigned *)row_out + 13,
                         (unsigned *)row_out + 14);
 }
+
+struct alignas(8) RowScoreAccum {
+    float top_v[kRowScoreTop];
+    unsigned top_i[kRowScoreTop];
+    int unmasked;
+    unsigned status;
+    float max_seen;
+    float selected_logit;
+    double z;
+    double s;
+    unsigned selected_seen;
+    unsigned pad;
+};
+static_assert(sizeof(RowScoreAccum) == INFERENCE_CUDA_ROW_SCORE_ACCUM_BYTES, "accum size");
+
+__global__ void row_score_batch_tile_kernel(const float *x, int tile_n, int row_stride,
+                                            int vocab_offset, int total_vocab, unsigned flags,
+                                            RowScoreSelectedBatch selected, RowScoreAccum *accum,
+                                            unsigned char *out) {
+    __shared__ float warp_best[kMaxWarps][kRowScoreTop];
+    __shared__ unsigned warp_id[kMaxWarps][kRowScoreTop];
+    __shared__ int warp_unmasked[kMaxWarps];
+    __shared__ float warp_max[kMaxWarps];
+    __shared__ double warp_z[kMaxWarps];
+    __shared__ double warp_s[kMaxWarps];
+    __shared__ int block_status;
+    const int row = blockIdx.x;
+    const float *row_x = x + (size_t)row * (size_t)row_stride;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int stride = blockDim.x;
+    if (tid == 0) block_status = 0;
+    __syncthreads();
+
+    TopFive best = top_empty();
+    int unmasked = 0;
+    bool bad = false;
+    float max_seen = -INFINITY;
+    double z = 0.0;
+    double s = 0.0;
+    for (int i = tid; i < tile_n; i += stride) {
+        const float value = row_x[i];
+        if (isnan(value) || value == INFINITY) { bad = true; break; }
+        if (!isfinite(value)) continue;
+        ++unmasked;
+        top_insert(best, value, (unsigned)(vocab_offset + i));
+        if (value > max_seen) {
+            if (z == 0.0) {
+                max_seen = value;
+                z = 1.0;
+                s = 0.0;
+            } else {
+                const double delta = (double)max_seen - (double)value;
+                const double scale = exp(delta);
+                s = scale * (s + delta * z);
+                z = scale * z + 1.0;
+                max_seen = value;
+            }
+        } else {
+            const double delta = (double)value - (double)max_seen;
+            const double weight = exp(delta);
+            z += weight;
+            s += weight * delta;
+        }
+    }
+    if (bad) atomicExch(&block_status, 1);
+
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const TopFive other{
+            __shfl_down_sync(0xffffffffu, best.v0, offset),
+            __shfl_down_sync(0xffffffffu, best.v1, offset),
+            __shfl_down_sync(0xffffffffu, best.v2, offset),
+            __shfl_down_sync(0xffffffffu, best.v3, offset),
+            __shfl_down_sync(0xffffffffu, best.v4, offset),
+            __shfl_down_sync(0xffffffffu, best.i0, offset),
+            __shfl_down_sync(0xffffffffu, best.i1, offset),
+            __shfl_down_sync(0xffffffffu, best.i2, offset),
+            __shfl_down_sync(0xffffffffu, best.i3, offset),
+            __shfl_down_sync(0xffffffffu, best.i4, offset)};
+        const float other_max = __shfl_down_sync(0xffffffffu, max_seen, offset);
+        const double other_z = __shfl_down_sync(0xffffffffu, z, offset);
+        const double other_s = __shfl_down_sync(0xffffffffu, s, offset);
+        const int other_unmasked = __shfl_down_sync(0xffffffffu, unmasked, offset);
+        if (lane + offset < 32) {
+            best = merge_five(best, other);
+            combine_stats(max_seen, z, s, other_max, other_z, other_s);
+            unmasked += other_unmasked;
+        }
+    }
+    if (lane == 0) {
+#pragma unroll
+        warp_best[warp][0] = best.v0; warp_id[warp][0] = best.i0;
+        warp_best[warp][1] = best.v1; warp_id[warp][1] = best.i1;
+        warp_best[warp][2] = best.v2; warp_id[warp][2] = best.i2;
+        warp_best[warp][3] = best.v3; warp_id[warp][3] = best.i3;
+        warp_best[warp][4] = best.v4; warp_id[warp][4] = best.i4;
+        warp_unmasked[warp] = unmasked;
+        warp_max[warp] = max_seen;
+        warp_z[warp] = z;
+        warp_s[warp] = s;
+    }
+    __syncthreads();
+    if (tid != 0) return;
+
+    TopFive merged = top_empty();
+    int total = 0;
+    float block_max = -INFINITY;
+    double block_z = 0.0;
+    double block_s = 0.0;
+    const int warps = blockDim.x >> 5;
+    for (int w = 0; w < warps; ++w) {
+        total += warp_unmasked[w];
+        combine_stats(block_max, block_z, block_s, warp_max[w], warp_z[w], warp_s[w]);
+#pragma unroll
+        for (int k = 0; k < kRowScoreTop; ++k)
+            top_insert(merged, warp_best[w][k], warp_id[w][k]);
+    }
+    const unsigned sel = selected.ids[row];
+    unsigned sel_seen = 0u;
+    float sel_logit = -INFINITY;
+    if (sel >= (unsigned)vocab_offset && sel < (unsigned)vocab_offset + (unsigned)tile_n) {
+        sel_seen = 1u;
+        sel_logit = row_x[sel - (unsigned)vocab_offset];
+    }
+    unsigned cur_status = block_status != 0 ? 1u : 0u;
+
+    if ((flags & INFERENCE_CUDA_ROW_SCORE_TILE_FIRST) == 0u) {
+        const RowScoreAccum prev = accum[row];
+        const TopFive prev_top{prev.top_v[0], prev.top_v[1], prev.top_v[2], prev.top_v[3],
+                               prev.top_v[4], prev.top_i[0], prev.top_i[1], prev.top_i[2],
+                               prev.top_i[3], prev.top_i[4]};
+        float m_acc = prev.max_seen;
+        double z_acc = prev.z;
+        double s_acc = prev.s;
+        combine_stats(m_acc, z_acc, s_acc, block_max, block_z, block_s);
+        merged = merge_five(prev_top, merged);
+        total += prev.unmasked;
+        cur_status = (prev.status != 0u || cur_status != 0u) ? 1u : 0u;
+        block_max = m_acc;
+        block_z = z_acc;
+        block_s = s_acc;
+        if (sel_seen == 0u && prev.selected_seen != 0u) {
+            sel_seen = 1u;
+            sel_logit = prev.selected_logit;
+        }
+    }
+
+    if ((flags & INFERENCE_CUDA_ROW_SCORE_TILE_LAST) == 0u) {
+        RowScoreAccum next{};
+        next.top_v[0] = merged.v0; next.top_i[0] = merged.i0;
+        next.top_v[1] = merged.v1; next.top_i[1] = merged.i1;
+        next.top_v[2] = merged.v2; next.top_i[2] = merged.i2;
+        next.top_v[3] = merged.v3; next.top_i[3] = merged.i3;
+        next.top_v[4] = merged.v4; next.top_i[4] = merged.i4;
+        next.unmasked = total;
+        next.status = cur_status;
+        next.max_seen = block_max;
+        next.selected_logit = sel_logit;
+        next.z = block_z;
+        next.s = block_s;
+        next.selected_seen = sel_seen;
+        next.pad = 0u;
+        accum[row] = next;
+        return;
+    }
+
+    unsigned char *row_out = out + (size_t)row * 60u;
+    unsigned *ids = (unsigned *)row_out;
+    float *lp = (float *)row_out + 5;
+    float *summary = (float *)row_out + 10;
+    unsigned *count_out = (unsigned *)row_out + 13;
+    unsigned *status_out = (unsigned *)row_out + 14;
+    if (cur_status != 0u) {
+        *status_out = 1u;
+    } else if (total < 2) {
+        *status_out = 2u;
+    } else if (sel_seen == 0u || sel >= (unsigned)total_vocab) {
+        *status_out = 3u;
+    } else if (!isfinite(sel_logit)) {
+        *status_out = 4u;
+    } else {
+        *status_out = 0u;
+    }
+    if (*status_out != 0u) return;
+
+    const double normalizer = log(block_z);
+    const double entropy = normalizer - block_s / block_z;
+    const int top_count = total < kRowScoreTop ? total : kRowScoreTop;
+    *count_out = (unsigned)top_count;
+    summary[0] = (float)((double)sel_logit - (double)block_max - normalizer);
+    summary[1] = (float)entropy;
+    summary[2] = (float)((double)block_max - (double)sel_logit);
+#define WRITE_TILED_TOP(K, V, I) do { \
+    if ((K) < top_count) { \
+        ids[K] = (I); \
+        lp[K] = (float)((double)(V) - (double)block_max - normalizer); \
+    } else { \
+        ids[K] = 0u; lp[K] = 0.0f; \
+    } \
+} while (0)
+    WRITE_TILED_TOP(0, merged.v0, merged.i0);
+    WRITE_TILED_TOP(1, merged.v1, merged.i1);
+    WRITE_TILED_TOP(2, merged.v2, merged.i2);
+    WRITE_TILED_TOP(3, merged.v3, merged.i3);
+    WRITE_TILED_TOP(4, merged.v4, merged.i4);
+#undef WRITE_TILED_TOP
+}
 }
 
 extern "C" int inference_cuda_row_score_launch(const inference_cuda_row_score_args *a,
@@ -346,6 +554,48 @@ extern "C" int inference_cuda_row_score_batch_launch(const inference_cuda_row_sc
         row_score_batch_kernel<<<(unsigned)a->count, kWarpRowScoreThreads, 0,
                                  (cudaStream_t)stream>>>(
             (const float *)a->x, a->n, a->row_stride, selected, (unsigned char *)a->out);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) { return INFERENCE_CUDA_NATIVE_EXCEPTION; }
+}
+
+extern "C" int inference_cuda_row_score_batch_tile_launch(
+    const inference_cuda_row_score_batch_tile_args *a, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (!a || !stream || !a->out || !a->accum || !a->x || a->total_vocab < 2 ||
+            a->total_vocab > 4194304 || a->tile_n < 1 || a->tile_n > a->total_vocab ||
+            a->row_stride < a->tile_n || a->row_stride > 4194304 || a->count < 1 ||
+            a->count > INFERENCE_CUDA_ROW_SCORE_BATCH_MAX || a->vocab_offset < 0 ||
+            a->vocab_offset > a->total_vocab - a->tile_n ||
+            (a->flags & ~(INFERENCE_CUDA_ROW_SCORE_TILE_FIRST |
+                          INFERENCE_CUDA_ROW_SCORE_TILE_LAST)) != 0u)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const uintptr_t out = (uintptr_t)a->out;
+        const uintptr_t acc = (uintptr_t)a->accum;
+        const uintptr_t x = (uintptr_t)a->x;
+        if (out % 4 || acc % 8 || x % 4) return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const size_t out_bytes = (size_t)a->count * 60u;
+        const size_t acc_bytes = (size_t)a->count * (size_t)INFERENCE_CUDA_ROW_SCORE_ACCUM_BYTES;
+        const size_t in_bytes =
+            ((size_t)(a->count - 1) * (size_t)a->row_stride + (size_t)a->tile_n) * 4u;
+        auto apart = [](uintptr_t p, size_t pb, uintptr_t q, size_t qb) {
+            return p <= q ? pb <= q - p : qb <= p - q;
+        };
+        if (!apart(out, out_bytes, x, in_bytes) || !apart(out, out_bytes, acc, acc_bytes) ||
+            !apart(acc, acc_bytes, x, in_bytes))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        RowScoreSelectedBatch selected{};
+        for (int i = 0; i < a->count; ++i) {
+            if (a->selected[i] >= (unsigned)a->total_vocab) return INFERENCE_CUDA_INVALID_ARGUMENT;
+            selected.ids[i] = a->selected[i];
+        }
+        Failure failure;
+        row_score_batch_tile_kernel<<<(unsigned)a->count, kWarpRowScoreThreads, 0,
+                                      (cudaStream_t)stream>>>(
+            (const float *)a->x, a->tile_n, a->row_stride, a->vocab_offset, a->total_vocab,
+            a->flags, selected, (RowScoreAccum *)a->accum, (unsigned char *)a->out);
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
