@@ -7,13 +7,13 @@ use crate::family::executor::StartedEngine;
 use crate::{
     EngError,
     family::{
-        engine_announce::bounded_context,
+        engine_announce::{bounded_context, spawn_planned_engine},
         executor::SerialDecode,
         gguf_select,
         project::gguf::GgufProjector,
         session::{DecodeSession, TokenStepper},
     },
-    sched::worker::{ReadyNote, spawn_engine_noted},
+    sched::worker::ReadyNote,
     tokenizer::gguf::bundle_from_lone_gguf_for,
     weights::{GgufLimits, GgufWeights, MetaValue, shared_header},
 };
@@ -134,11 +134,17 @@ pub(crate) fn start_engine(
         }
     } else {
         let limit = bounded_context("sensenova", requested_context, trained.min(CONTEXT_LIMIT))?;
-        let engine = spawn_engine_noted(PREFILL_PIECE, ready_note, move |_| {
-            let exec =
-                SerialDecode::new(LoopStep::open(&file)?, eos, sampler_vocab, limit as usize);
-            Ok((exec, DecodeSession::default()))
-        })?;
+        let (engine, limit) = spawn_planned_engine::<SerialDecode<LoopStep>, _>(
+            PREFILL_PIECE,
+            ready_note,
+            "sensenova",
+            move |_, announce| {
+                let exec =
+                    SerialDecode::new(LoopStep::open(&file)?, eos, sampler_vocab, limit as usize);
+                announce(limit);
+                Ok((exec, DecodeSession::default()))
+            },
+        )?;
         (engine, limit, false)
     };
     let started = StartedEngine {

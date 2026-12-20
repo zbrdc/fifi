@@ -18,9 +18,9 @@ use super::{
 };
 use crate::{
     EngError,
-    family::executor::StartedEngine,
+    family::{engine_announce::spawn_planned_engine, executor::StartedEngine},
     memory::MemoryPolicy,
-    sched::worker::{ReadyNote, spawn_engine_noted},
+    sched::worker::ReadyNote,
 };
 use serde::Deserialize;
 use std::{fs, path::Path};
@@ -111,7 +111,6 @@ pub(crate) fn start_engine(
     let text_identity = *bundle.identity();
     let piece = usize::try_from(options.prefill_chunk)
         .map_err(|_| config_error("prefill_chunk exceeds host limits"))?;
-    let context_limit = options.context_limit;
     let owned = options.clone();
     let kv_cache_owned = kv_cache.cloned();
     let kv_disk_armed = if prefix_reuse {
@@ -120,97 +119,106 @@ pub(crate) fn start_engine(
         false
     };
     let model = model_dir.to_path_buf();
-    let engine = spawn_engine_noted(piece, ready_note, move |_| {
-        let config = fs::read(model.join("config.json"))
-            .map_err(|error| EngError::Checkpoint(format!("nemotron35 config.json: {error}")))?;
-        let descriptor = NemotronTextSpec::from_config(&config)?;
-        if descriptor.geometry().vocab_size != bundle_vocab {
-            return Err(config_error(
-                "the tokenizer vocabulary differs from the checkpoint vocabulary",
-            ));
-        }
-        let spec = NemotronExecSpec::from_descriptor(&descriptor)?;
-        let available = admission::host_available_bytes().ok_or_else(|| {
-            EngError::MemoryPlan(
-                "nemotron35 admission: available host memory is unavailable".to_string(),
-            )
-        })?;
-        let auto_cache;
-        let cache_entries;
-        let admitted = match owned.backend.as_str() {
-            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-            "cuda" => {
-                let (mut ticket, entries) = admission::cuda::admit_cuda_serving(
-                    &model,
-                    &descriptor,
-                    &spec,
-                    owned.context_limit,
-                    owned.cache_entries,
-                    MemoryPolicy::default_share(),
-                    available,
-                )?;
-                auto_cache = owned.cache_entries.is_none();
-                if auto_cache {
-                    ticket.enable_auto_cache();
+    let (engine, context_limit) = spawn_planned_engine::<NemotronExecutor<LoaderWeightSource>, _>(
+        piece,
+        ready_note,
+        "nemotron35",
+        move |_, announce| {
+            let config = fs::read(model.join("config.json")).map_err(|error| {
+                EngError::Checkpoint(format!("nemotron35 config.json: {error}"))
+            })?;
+            let descriptor = NemotronTextSpec::from_config(&config)?;
+            if descriptor.geometry().vocab_size != bundle_vocab {
+                return Err(config_error(
+                    "the tokenizer vocabulary differs from the checkpoint vocabulary",
+                ));
+            }
+            let spec = NemotronExecSpec::from_descriptor(&descriptor)?;
+            let available = admission::host_available_bytes().ok_or_else(|| {
+                EngError::MemoryPlan(
+                    "nemotron35 admission: available host memory is unavailable".to_string(),
+                )
+            })?;
+            let auto_cache;
+            let cache_entries;
+            let admitted = match owned.backend.as_str() {
+                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                "cuda" => {
+                    let (mut ticket, entries) = admission::cuda::admit_cuda_serving(
+                        &model,
+                        &descriptor,
+                        &spec,
+                        owned.context_limit,
+                        owned.cache_entries,
+                        MemoryPolicy::default_share(),
+                        available,
+                    )?;
+                    auto_cache = owned.cache_entries.is_none();
+                    if auto_cache {
+                        ticket.enable_auto_cache();
+                    }
+                    cache_entries = entries;
+                    StackAdmission::Cuda(ticket)
                 }
-                cache_entries = entries;
-                StackAdmission::Cuda(ticket)
-            }
-            _ => {
-                cache_entries = admission::admit_serving(
-                    &model,
-                    &descriptor,
-                    &spec,
-                    owned.context_limit,
-                    owned.cache_entries,
-                    MemoryPolicy::default_share(),
-                    available,
-                )?;
-                auto_cache = owned.cache_entries.is_none();
-                StackAdmission::Cpu
-            }
-        };
-        if auto_cache {
-            eprintln!(
-                "nemotron35: admitted {cache_entries} host expert cache entries at context {}",
-                owned.context_limit
-            );
-        }
-        let state = NemotronState::new(&spec, owned.context_limit)?;
-        let source = LoaderWeightSource::open(&model, cache_entries)?;
-        let stack = build_stack(admitted, spec, source, state)?;
-        let max_seqs = usize::try_from(owned.max_seqs.unwrap_or(1))
-            .map_err(|_| config_error("max_seqs exceeds host limits"))?;
-        let reuse = if prefix_reuse {
-            let weights_hex = crate::weights::sha256_hex(&crate::weights::pack_digest(
-                &model,
-                crate::weights::Hidden::Skipped,
-            )?);
-            let backend_tag = if owned.backend == "cuda" {
-                "cuda.single-card"
-            } else {
-                "cpu.reference"
+                _ => {
+                    cache_entries = admission::admit_serving(
+                        &model,
+                        &descriptor,
+                        &spec,
+                        owned.context_limit,
+                        owned.cache_entries,
+                        MemoryPolicy::default_share(),
+                        available,
+                    )?;
+                    auto_cache = owned.cache_entries.is_none();
+                    StackAdmission::Cpu
+                }
             };
-            Some(
-                crate::family::step::state_disk::HostSnapshotReuse::open_explicit(
-                    "nemotron35",
-                    FAMILY,
-                    "step.nemotron35",
-                    backend_tag,
-                    kv_cache_owned.as_ref(),
-                    true,
-                    weights_hex,
-                    &text_identity,
-                    stack.state_layout(),
-                    stack.numeric_path(),
-                    crate::family::session::POOLED_PREFIX_LIMITS,
-                )?,
-            )
-        } else {
-            None
-        };
-        NemotronExecutor::new_with_reuse(stack, eos, max_seqs, reuse)
-    })?;
+            if auto_cache {
+                eprintln!(
+                    "nemotron35: admitted {cache_entries} host expert cache entries at context {}",
+                    owned.context_limit
+                );
+            }
+            let state = NemotronState::new(&spec, owned.context_limit)?;
+            let source = LoaderWeightSource::open(&model, cache_entries)?;
+            let stack = build_stack(admitted, spec, source, state)?;
+            let max_seqs = usize::try_from(owned.max_seqs.unwrap_or(1))
+                .map_err(|_| config_error("max_seqs exceeds host limits"))?;
+            let reuse = if prefix_reuse {
+                let weights_hex = crate::weights::sha256_hex(&crate::weights::pack_digest(
+                    &model,
+                    crate::weights::Hidden::Skipped,
+                )?);
+                let backend_tag = if owned.backend == "cuda" {
+                    "cuda.single-card"
+                } else {
+                    "cpu.reference"
+                };
+                Some(
+                    crate::family::step::state_disk::HostSnapshotReuse::open_explicit(
+                        "nemotron35",
+                        FAMILY,
+                        "step.nemotron35",
+                        backend_tag,
+                        kv_cache_owned.as_ref(),
+                        true,
+                        weights_hex,
+                        &text_identity,
+                        stack.state_layout(),
+                        stack.numeric_path(),
+                        crate::family::session::POOLED_PREFIX_LIMITS,
+                    )?,
+                )
+            } else {
+                None
+            };
+            let (executor, session) =
+                NemotronExecutor::new_with_reuse(stack, eos, max_seqs, reuse)?;
+            announce(owned.context_limit);
+            Ok((executor, session))
+        },
+    )?;
     Ok((
         StartedEngine {
             engine,
