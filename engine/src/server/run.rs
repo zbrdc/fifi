@@ -1441,9 +1441,11 @@ fn start_flash(
                 &env,
                 settings,
             );
-            let (mlx_kv_disk, mlx_kv_disk_origin) = if prefix_reuse
-                && crate::family::step::state_disk::mlx_canonical_snapshot_flagged()
-            {
+            #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+            let canonical_on = crate::family::step::state_disk::mlx_canonical_snapshot_flagged();
+            #[cfg(not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")))]
+            let canonical_on = false;
+            let (mlx_kv_disk, mlx_kv_disk_origin) = if prefix_reuse && canonical_on {
                 let kv_env = crate::family::kv_disk::KvEnv::from_process().for_family("flash_next");
                 match crate::family::kv_disk::plan(
                     kv_cache.as_ref(),
