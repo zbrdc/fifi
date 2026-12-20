@@ -672,6 +672,7 @@ struct DormantReserveSpec {
     exact_sessions: bool,
     piece_rows: usize,
     sliding: bool,
+    has_sinks: bool,
 }
 
 #[cfg(feature = "native-cuda")]
@@ -682,7 +683,7 @@ fn resolve_dormant_kv_bytes_with_cfg(
     dense_kv: u64,
     cfg: Option<&crate::family::step::dormant_exec::DormantExecConfig>,
 ) -> Result<(bool, u64, u64, u64), String> {
-    if !eligible || desc.sliding {
+    if !eligible || desc.sliding || desc.has_sinks {
         return Ok((false, dense_kv, 0, 0));
     }
     let spec = crate::family::step::dormant_exec::StepPlanSpec::from_parts(
@@ -881,6 +882,7 @@ fn plan_q36_demand(
                 exact_sessions: max_seqs_opt.is_some(),
                 piece_rows: 256,
                 sliding: false,
+                has_sinks: false,
             },
             kv_per_pos.saturating_mul(u64::from(ctx)),
         )?;
@@ -1598,6 +1600,7 @@ fn plan_flint_demand(
                         exact_sessions: false,
                         piece_rows: slack,
                         sliding: swa_layers > 0,
+                        has_sinks: flint.has_sinks.iter().any(|&s| s),
                     },
                     dense_full_kv,
                 )?;
@@ -1783,6 +1786,7 @@ fn plan_minicpm5_from_parts(
             exact_sessions: false,
             piece_rows: 256,
             sliding: false,
+            has_sinks: false,
         },
         dense_kv,
     )?;
@@ -2078,6 +2082,7 @@ fn sensenova_cuda_from_loop(
             exact_sessions: false,
             piece_rows: 256,
             sliding: false,
+            has_sinks: false,
         },
         dense_kv,
     )?;
@@ -3141,6 +3146,7 @@ mod tests {
                     exact_sessions: false,
                     piece_rows: 256,
                     sliding: false,
+                    has_sinks: false,
                 },
                 // 40 layers * 514 hot blocks * 69,632 B + 6,586,368 B working set = 1,438,220,288 B
                 // (vs 2,852,126,720 B full dense 131K KV).
@@ -3159,6 +3165,7 @@ mod tests {
                     exact_sessions: false,
                     piece_rows: 256,
                     sliding: false,
+                    has_sinks: false,
                 },
                 2u64 << 30,
             ),
@@ -3175,6 +3182,7 @@ mod tests {
                     exact_sessions: false,
                     piece_rows: 256,
                     sliding: false,
+                    has_sinks: false,
                 },
                 1u64 << 30,
             ),
@@ -3200,6 +3208,7 @@ mod tests {
                 exact_sessions: false,
                 piece_rows: 256,
                 sliding: true,
+                has_sinks: false,
             },
             123_456,
             Some(&cfg),
@@ -3207,5 +3216,28 @@ mod tests {
         .expect("flint sliding fallback");
         assert!(!bounded_flint);
         assert_eq!((kv_flint, pin_flint, park_flint), (123_456, 0, 0));
+
+        let (bounded_sinks, kv_sinks, pin_sinks, park_sinks) = resolve_dormant_kv_bytes_with_cfg(
+            &engine,
+            true,
+            DormantReserveSpec {
+                family: "flint",
+                counts: [0, 0, 0, 8],
+                heads: [32, 4, 128],
+                q8_kv: true,
+                rope: (64, [0; 4], 10_000.0, 1.0, 131_072),
+                target_kv: 131_072,
+                sessions: 1,
+                exact_sessions: false,
+                piece_rows: 256,
+                sliding: false,
+                has_sinks: true,
+            },
+            654_321,
+            Some(&cfg),
+        )
+        .expect("flint sinks fallback");
+        assert!(!bounded_sinks);
+        assert_eq!((kv_sinks, pin_sinks, park_sinks), (654_321, 0, 0));
     }
 }

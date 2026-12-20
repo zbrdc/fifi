@@ -761,6 +761,14 @@ pub(crate) fn start_muse_glimmer(
     let trained = u32::try_from(spec.context).unwrap_or(u32::MAX);
     bounded_context("card", context_limit, trained)?;
     geometry.check_capacity(spec.hidden)?;
+    if crate::family::step::dormant_exec::DormantExecConfig::from_env()?.is_some() {
+        crate::family::step::dormant_exec::StepPlanSpec::from_muse_glimmer(
+            &spec,
+            geometry.piece_rows.max(16),
+            false,
+        )?
+        .check_dormant_topology_support()?;
+    }
     let mut guard = acquire_card_guard()?;
     let requested = context_limit.map(|v| v as usize);
     let piece = geometry.piece_rows;

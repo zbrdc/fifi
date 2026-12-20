@@ -499,6 +499,8 @@ struct HostColdAttnState {
     q_done_ev: DeviceEvent,
     part_pinned: PinnedBuf,
     part_done_ev: DeviceEvent,
+    #[cfg(test)]
+    visits: u64,
 }
 
 impl HostColdAttnState {
@@ -533,6 +535,8 @@ impl HostColdAttnState {
             q_done_ev: ctx.host_sync_event()?,
             part_pinned: ctx.pinned_buf(part_bytes.max(16))?,
             part_done_ev: ctx.host_sync_event()?,
+            #[cfg(test)]
+            visits: 0,
         })
     }
 
@@ -1432,6 +1436,11 @@ impl StepDormantExecutor {
             .ok_or_else(|| bad_request("cold ping-pong byte size overflow"))?
             .max(1);
         let cold_ping_pong = PinnedPingPong::new(ctx, cold_slot_bytes)?;
+        if exec.config.host_attn {
+            eprintln!(
+                "dormant_exec: FIFI_KV_DORMANT_HOST_ATTN=1 is not yet wired on cow_backed dormant recall; using PCIe-staged cold waves"
+            );
+        }
         exec.bounded = Some(BoundedHotExec {
             hot_pool_blocks: hot_pool_blocks.max(1),
             hot_pool_rows: hot_pool_blocks.max(1).saturating_mul(KV8_BT_BLOCK_TOKENS),
@@ -3744,6 +3753,10 @@ impl StepDormantExecutor {
                         &mut ha.part_pinned,
                         &ha.part_done_ev,
                     )?;
+                    #[cfg(test)]
+                    {
+                        ha.visits += 1;
+                    }
                     let us = t0.elapsed().as_secs_f64() * 1e6;
                     self.telemetry
                         .borrow_mut()
@@ -6598,6 +6611,32 @@ impl StepPlanSpec {
             plan_spec = plan_spec.with_has_sinks(true);
         }
         Ok(plan_spec)
+    }
+
+    /// Builds a [`StepPlanSpec`] for a Muse Glimmer GGUF specification with per-slot sliding
+    /// windows and caller-selected `q8_kv`.
+    pub(crate) fn from_muse_glimmer(
+        spec: &crate::family::muse_glimmer::recipe::MuseGlimmerGgufSpec,
+        sliding_slack: usize,
+        q8_kv: bool,
+    ) -> Result<Self, EngError> {
+        let layers = spec.layers();
+        let sliding = spec.sliding_per_slot(sliding_slack)?;
+        Self::from_parts(
+            crate::family::muse_glimmer::ARCH,
+            [0, 0, 0, spec.block_count],
+            [spec.heads_q, spec.heads_kv, spec.head_dim],
+            q8_kv,
+            (
+                spec.rot_dims,
+                [0, 0, 0, 0],
+                spec.freq_base_swa,
+                1.0,
+                spec.context,
+            ),
+        )
+        .with_layers_of(&layers)?
+        .with_sliding_per_slot(sliding)
     }
 
     /// Attaches an authoritative K/V plane format pair to this plan spec.
@@ -12399,5 +12438,349 @@ mod tests {
             Err(EngError::BadRequest(_))
         ));
         assert!(!bounded_hot_geometry_ok(&sinks_only, true, 128));
+    }
+
+    #[test]
+    fn bounded_hot_exact_host_attn_parity_and_hybrid_nvme() {
+        use crate::family::project::cuda::CudaWeights;
+
+        if !crate::kernels::cuda::device_present(
+            "dormant_exec::bounded_hot_exact_host_attn_parity_and_hybrid_nvme",
+        ) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("cuda stream");
+        let empty_weights = CudaWeights::from_weights(Vec::new()).expect("empty weights");
+        let dummy = ctx.allocate(4096).expect("dummy");
+        let io: StepIo<'_, Cuda> = StepIo {
+            family: "qwen",
+            ctx: &ctx,
+            stream: &stream,
+            weights: &empty_weights,
+            derived: None,
+            product_q8: &dummy,
+            fixup: &dummy,
+            exact: false,
+        };
+        let to_bytes =
+            |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let read_f32 = |buf: &DeviceBuffer, count: usize| -> Vec<f32> {
+            let mut raw = vec![0u8; count * 4];
+            buf.read_at(&stream, 0, &mut raw).expect("read_at");
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect()
+        };
+        let make_proj =
+            |hq: usize, hkv: usize, hd: usize, has_gate: bool, p0: usize, count: usize| {
+                let q_cols = if has_gate { 2 * hq * hd } else { hq * hd };
+                let ld = q_cols + 2 * hkv * hd;
+                let mut proj = vec![0.0f32; count * ld];
+                for t in 0..count {
+                    let pos = p0 + t;
+                    let base = t * ld;
+                    for h in 0..hq {
+                        let h_stride = if has_gate { 2 * hd } else { hd };
+                        let q_off = base + h * h_stride;
+                        for d in 0..hd {
+                            let s = if (d + pos + h).is_multiple_of(3) {
+                                1.0
+                            } else {
+                                -1.0
+                            };
+                            proj[q_off + d] = s * (0.16 + 0.01 * ((d % 7) as f32));
+                        }
+                        if has_gate {
+                            for d in 0..hd {
+                                proj[q_off + hd + d] = 0.20 * (((pos + d) % 5) as f32 - 2.0);
+                            }
+                        }
+                    }
+                    for kvh in 0..hkv {
+                        let k_off = base + q_cols + kvh * hd;
+                        let v_off = base + q_cols + hkv * hd + kvh * hd;
+                        for d in 0..hd {
+                            let angle = ((pos * 7 + kvh * 13 + d * 3) % 29) as f32 * 0.11;
+                            proj[k_off + d] = 0.75 * angle.cos();
+                            proj[v_off + d] =
+                                0.55 * angle.sin() + if pos == 211 { 0.40 } else { 0.0 };
+                        }
+                    }
+                }
+                proj
+            };
+
+        let bt = 128usize;
+        let hot_blocks = 7usize;
+        let hot_rows = hot_blocks * bt;
+        let prefill_tokens = 13 * bt + 37; // 14 blocks -> 10 cold, 4 hot.
+        let decode_steps = 4usize;
+        let cap = (prefill_tokens + decode_steps).div_ceil(bt) * bt;
+
+        let run_arm = |hq: usize,
+                       hkv: usize,
+                       hd: usize,
+                       has_gate: bool,
+                       host_attn: bool,
+                       hybrid_nvme: bool,
+                       tag: u8|
+         -> (Vec<Vec<f32>>, u64, u64, u64, u64, u64) {
+            let block_bytes = bt * 2 * hkv * (hd + (hd / 32) * 2);
+            let nvme_tmp = hybrid_nvme.then(|| {
+                let d = tempfile::tempdir().expect("tempdir");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700))
+                        .expect("chmod 0700");
+                }
+                d
+            });
+            let cfg = DormantExecConfig {
+                mode: DormantMode::Exact,
+                block_tokens: bt,
+                sink_blocks: 1,
+                recent_blocks: 1,
+                low_watermark_blocks: 4,
+                high_watermark_blocks: 6,
+                compact_vram: true,
+                host_attn,
+                park_budget_bytes: if hybrid_nvme {
+                    3 * block_bytes as u64
+                } else {
+                    64 * 1024 * 1024
+                },
+                nvme_dir: nvme_tmp.as_ref().map(|d| d.path().to_path_buf()),
+                nvme_max_bytes: hybrid_nvme.then_some(16 << 20),
+                ..DormantExecConfig::for_test()
+            };
+            let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+                model_digest: [tag; 32],
+                tokenizer_digest: [0x22; 32],
+                adapter_digest: [0x33; 32],
+                rope_and_layout_digest: [0x44; 32],
+                tenant_scope: [0; 32],
+            });
+            let dp = DormantPhysicalPlan {
+                logical_rows: cap,
+                logical_blocks: cap.div_ceil(bt),
+                logical_kv_bytes: 0,
+                backing: DormantGpuBackingMode::BoundedHotPool {
+                    hot_pool_blocks: hot_blocks,
+                    hot_pool_rows: hot_rows,
+                    page_cells: bt,
+                    wave_q_batch: 1,
+                },
+                gpu_kv_bytes: 0,
+                gpu_recall_working_set_bytes: 0,
+                gpu_simultaneous_bytes: 0,
+                gpu_sparse_bytes: 0,
+                gpu_total_bytes: 0,
+                host_pinned_staging_bytes: 0,
+                host_park_commitment_bytes: 0,
+                required_cold_bytes: 0,
+                effective_ram_cold_bytes: 0,
+                nvme_required_bytes: 0,
+                nvme_usable_bytes: 0,
+            };
+            let exec = StepDormantExecutor::new_with_peer_pool_and_plan(
+                &ctx,
+                1,
+                hq,
+                hkv,
+                hd,
+                cap,
+                0,
+                cfg,
+                ns,
+                None,
+                Some(dp),
+            )
+            .expect("bounded exec");
+            let atoms: Vec<SequenceAtom> = (0..(prefill_tokens + decode_steps) as u32)
+                .map(|t| SequenceAtom::TokenId(9000 + t))
+                .collect();
+            exec.write_chain_atoms(0, &atoms).expect("atoms");
+
+            let pb = plane_bytes(hot_rows, hkv, hd, true);
+            let k_buf = ctx.allocate(pb).expect("k");
+            let v_buf = ctx.allocate(pb).expect("v");
+            k_buf.zero_at(&stream, 0, pb).expect("zk");
+            v_buf.zero_at(&stream, 0, pb).expect("zv");
+
+            let max_chunk = 256usize;
+            let ld = (if has_gate { 2 * hq } else { hq } + 2 * hkv) * hd;
+            let k_rows = ctx.allocate(max_chunk * hkv * hd * 4).expect("k_rows");
+            let v_rows = ctx.allocate(max_chunk * hkv * hd * 4).expect("v_rows");
+            let query = ctx.allocate(max_chunk * hq * hd * 4).expect("query");
+            let out = ctx.allocate(max_chunk * hq * hd * 4).expect("out");
+            let part_bytes = attn_q8_part_bytes_for(max_chunk, hq, hd, PAGED_SPLITS)
+                .expect("q8 part")
+                .max(CPF_ATTN_PART_CAP);
+            let part = ctx.allocate(part_bytes).expect("part");
+            let dims = Dims {
+                heads: hq,
+                kv_heads: hkv,
+                head_dim: hd,
+                scale: (hd as f32).sqrt().recip(),
+                eps: 1e-6,
+                rot_dims: 0,
+                freq_base: 10_000.0,
+                row_splits: 1,
+            };
+            let cache = Cache {
+                slot: 0,
+                k: &k_buf,
+                v: &v_buf,
+                rows: hot_rows,
+                window: None,
+                ring: 0,
+            };
+            let q8 = Q8Attend {
+                k_rows: &k_rows,
+                v_rows: &v_rows,
+                k_format: KvFormat::INT8_G32,
+                v_format: KvFormat::INT8_G32,
+                k_hi_offset: 0,
+                scales_offset: plane_scales_offset(hot_rows, hkv, hd),
+                k_sink_offset: 0,
+                v_hi_offset: 0,
+                v_scales_offset: plane_scales_offset(hot_rows, hkv, hd),
+                v_sink_offset: 0,
+                kv_transform: KvTransformMeta::NONE,
+                dormant: Some((&exec, 0)),
+                cow: None,
+            };
+
+            let mut p0 = 0usize;
+            while p0 < prefill_tokens {
+                let n = (prefill_tokens - p0).min(max_chunk);
+                let proj = ctx
+                    .upload(&to_bytes(&make_proj(hq, hkv, hd, has_gate, p0, n)))
+                    .expect("prefill proj");
+                exec.rotary_chunk_bounded(
+                    &io,
+                    dims,
+                    cache,
+                    q8,
+                    ld,
+                    n,
+                    p0,
+                    has_gate,
+                    proj.range(0, n * ld * 4).expect("pr"),
+                    None,
+                    None,
+                    query.range(0, n * hq * hd * 4).expect("qr"),
+                    &part,
+                    out.range(0, n * hq * hd * 4).expect("ob"),
+                    82,
+                )
+                .expect("prefill chunk");
+                exec.note_prefill_chunk(0, n);
+                p0 += n;
+            }
+
+            let status_buf = ctx.upload(&0i32.to_le_bytes()).expect("status");
+            let mut dec_outs = Vec::with_capacity(decode_steps);
+            for step in 0..decode_steps {
+                let pos = prefill_tokens + step;
+                let pos_buf = ctx.upload(&(pos as i32).to_le_bytes()).expect("pos");
+                let kv_len_buf = ctx
+                    .upload(&((pos + 1) as i32).to_le_bytes())
+                    .expect("kv_len");
+                let proj = ctx
+                    .upload(&to_bytes(&make_proj(hq, hkv, hd, has_gate, pos, 1)))
+                    .expect("decode proj");
+                exec.rotary_row(
+                    &io,
+                    dims,
+                    cache,
+                    q8,
+                    ld,
+                    1,
+                    pos,
+                    has_gate,
+                    proj.range(0, ld * 4).expect("pr"),
+                    None,
+                    None,
+                    query.range(0, hq * hd * 4).expect("qr"),
+                    &part,
+                    out.range(0, hq * hd * 4).expect("ob"),
+                    pos_buf.range(0, 4).expect("pos_w"),
+                    kv_len_buf.range(0, 4).expect("kv_w"),
+                    status_buf.range(0, 4).expect("st_w"),
+                )
+                .expect("decode step");
+                exec.note_prefill_chunk(0, 1);
+                stream.synchronize().expect("sync decode");
+                dec_outs.push(read_f32(&out, hq * hd));
+            }
+            let stages = exec.stages.borrow();
+            let peak_park = stages[0].peak_park_bytes();
+            let nvme_w = stages[0].nvme_write_bytes();
+            let nvme_r = stages[0].nvme_read_bytes();
+            let fault_visits = exec.telemetry.borrow().fault_visits;
+            drop(stages);
+            let host_attn_visits = exec
+                .bounded
+                .as_ref()
+                .and_then(|b| b.host_attn.as_ref())
+                .map_or(0, |ha| ha.borrow().visits);
+            (
+                dec_outs,
+                peak_park,
+                nvme_w,
+                nvme_r,
+                fault_visits,
+                host_attn_visits,
+            )
+        };
+
+        for (tag, hq, hkv, hd, has_gate, hybrid_nvme) in [
+            (0xA1, 16, 2, 256, true, false), // Qwen3.6 pure-RAM host_attn
+            (0xA2, 16, 2, 256, true, true),  // Qwen3.6 hybrid RAM+NVMe
+            (0xA3, 16, 4, 256, false, true), // SenseNova ungated hybrid RAM+NVMe
+            (0xA4, 32, 2, 128, true, true),  // MiniCPM5 G=16 D=128 hybrid RAM+NVMe
+        ] {
+            let (base_outs, _, _, base_nvme_r, _, base_ha_visits) =
+                run_arm(hq, hkv, hd, has_gate, false, hybrid_nvme, tag);
+            let (ha_outs, peak_park, nvme_w, ha_nvme_r, fault_visits, ha_visits) =
+                run_arm(hq, hkv, hd, has_gate, true, hybrid_nvme, tag);
+            assert_eq!(base_ha_visits, 0, "base arm must not run host_attn");
+            assert!(
+                ha_visits >= decode_steps as u64,
+                "expected host_attn partial upload on every decode step tag={tag:#x}: ha_visits={ha_visits}"
+            );
+            assert!(peak_park > 0, "expected RAM cold blocks for tag={tag:#x}");
+            assert!(
+                fault_visits > 0,
+                "expected host/cold visit telemetry for tag={tag:#x}"
+            );
+            if hybrid_nvme {
+                assert!(
+                    nvme_w > 0 && ha_nvme_r > 0 && ha_nvme_r == base_nvme_r,
+                    "hybrid NVMe check failed tag={tag:#x}: nvme_w={nvme_w} ha_r={ha_nvme_r} base_r={base_nvme_r}"
+                );
+            } else {
+                assert_eq!(ha_nvme_r, 0, "pure-RAM arm must avoid NVMe reads");
+                assert_eq!(base_nvme_r, 0);
+            }
+            for (step, (b, h)) in base_outs.iter().zip(&ha_outs).enumerate() {
+                for (i, (&vb, &vh)) in b.iter().zip(h).enumerate() {
+                    assert!(
+                        vh.is_finite(),
+                        "non-finite host_attn out tag={tag:#x} s={step} i={i}"
+                    );
+                    let diff = (vb - vh).abs();
+                    assert!(
+                        diff <= 1e-4,
+                        "host_attn mismatch tag={tag:#x} hq={hq} hkv={hkv} hd={hd} gate={has_gate} hybrid={hybrid_nvme} s={step} i={i}: base={vb} host={vh} diff={diff}"
+                    );
+                }
+            }
+        }
     }
 }

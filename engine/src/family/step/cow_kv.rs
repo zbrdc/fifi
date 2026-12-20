@@ -2566,7 +2566,7 @@ mod cuda {
         layers_ok
             && batched_window
             && !dormant.is_some_and(StepDormantExecutor::is_cow_backed)
-            && (!sliding || (cow_pool.is_none() && !packed))
+            && (!sliding || (cow_pool.is_none() && !packed && dormant.is_none()))
             && spec.visit_kv_pairs.is_none()
             && !dq
             && !exact_chunks

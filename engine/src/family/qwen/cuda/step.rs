@@ -501,22 +501,11 @@ impl StepSpec {
             f64::from(spec.freq_base_swa),
             spec.context,
         )?;
-        let sliding = spec.sliding_per_slot(sliding_slack)?;
-        let plan_spec = StepPlanSpec::from_parts(
-            MUSE_GLIMMER_ARCH,
-            [0, 0, 0, spec.block_count],
-            [spec.heads_q, spec.heads_kv, spec.head_dim],
-            false,
-            (
-                spec.rot_dims,
-                [0, 0, 0, 0],
-                spec.freq_base_swa,
-                1.0,
-                spec.context,
-            ),
-        )
-        .with_layers_of(&layers)?
-        .with_sliding_per_slot(sliding)?;
+        let plan_spec = crate::family::step::dormant_exec::StepPlanSpec::from_muse_glimmer(
+            spec,
+            sliding_slack,
+            q8_kv,
+        )?;
         Ok(Self {
             family: MUSE_GLIMMER_ARCH,
             shape,
