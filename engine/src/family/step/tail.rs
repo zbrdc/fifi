@@ -467,9 +467,11 @@ pub(crate) fn sample_shortlist_range(
             assert!(shortlist::RESULT_OFFSET + shortlist::RESULT_BYTES == shortlist::MASS_OFFSET);
         const COMBINED: usize = shortlist::RESULT_BYTES + shortlist::MASS_PARTS * 8;
         let mut buf = [0u8; COMBINED];
-        scratch
-            .buffer()
-            .read_at(stream, scratch.offset() + shortlist::RESULT_OFFSET, &mut buf)?;
+        scratch.buffer().read_at(
+            stream,
+            scratch.offset() + shortlist::RESULT_OFFSET,
+            &mut buf,
+        )?;
         let candidates = decode_shortlist(&buf[..shortlist::RESULT_BYTES], sampler_vocab)?;
         let mass: f64 = buf[shortlist::RESULT_BYTES..]
             .as_chunks::<8>()
@@ -482,9 +484,11 @@ pub(crate) fn sample_shortlist_range(
         });
     }
     let mut buf = [0u8; shortlist::RESULT_BYTES];
-    scratch
-        .buffer()
-        .read_at(stream, scratch.offset() + shortlist::RESULT_OFFSET, &mut buf)?;
+    scratch.buffer().read_at(
+        stream,
+        scratch.offset() + shortlist::RESULT_OFFSET,
+        &mut buf,
+    )?;
     let candidates = decode_shortlist(&buf, sampler_vocab)?;
     sampler.sample_shortlist(&candidates, sampler_vocab)
 }
@@ -604,9 +608,11 @@ pub(crate) fn sample_shortlist_masked_range(
         )?;
         const COMBINED: usize = shortlist::RESULT_BYTES + shortlist::MASS_PARTS * 8;
         let mut buf = [0u8; COMBINED];
-        scratch
-            .buffer()
-            .read_at(stream, scratch.offset() + shortlist::RESULT_OFFSET, &mut buf)?;
+        scratch.buffer().read_at(
+            stream,
+            scratch.offset() + shortlist::RESULT_OFFSET,
+            &mut buf,
+        )?;
         let candidates = decode_shortlist_masked(&buf[..shortlist::RESULT_BYTES], sampler_vocab)?;
         let mass: f64 = buf[shortlist::RESULT_BYTES..]
             .as_chunks::<8>()
@@ -623,9 +629,11 @@ pub(crate) fn sample_shortlist_masked_range(
         );
     }
     let mut buf = [0u8; shortlist::RESULT_BYTES];
-    scratch
-        .buffer()
-        .read_at(stream, scratch.offset() + shortlist::RESULT_OFFSET, &mut buf)?;
+    scratch.buffer().read_at(
+        stream,
+        scratch.offset() + shortlist::RESULT_OFFSET,
+        &mut buf,
+    )?;
     let candidates = decode_shortlist_masked(&buf, sampler_vocab)?;
     sampler.sample_shortlist_masked(&candidates, sampler_vocab)
 }
