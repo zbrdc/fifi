@@ -1550,6 +1550,10 @@ pub(crate) fn read_object_verified(
     let mut hasher = crate::digest::FastSha256::new();
     let mut crc_state = 0xffff_ffff;
     let mut done: u64 = 0;
+    // Overlap SHA-256 against CRC32C and the caller sink on chunks >= 1 MiB
+    // so the object's read verification tracks the single-core SHA-256 ceiling
+    // instead of the serial sum of SHA-256 + CRC32C + sink copy.
+    const PARALLEL_VERIFY_MIN_BYTES: u64 = 1 << 20;
     // An aligned span can be up to SECTOR bytes longer than the wanted
     // bytes (round-down at the front, round-up at the back), so every
     // chunk must leave one sector of headroom inside the slot.
@@ -1568,9 +1572,26 @@ pub(crate) fn read_object_verified(
         let window: &[u8] = ring
             .slot_range(slot, in_slot, want)
             .map_err(|e| corrupt(format!("ring window: {e}")))?;
-        hasher.update(window);
-        crc_state = crc32c_resume(crc_state, window);
-        sink(done, window)?;
+        if dep.file_bytes >= PARALLEL_VERIFY_MIN_BYTES && want >= PARALLEL_VERIFY_MIN_BYTES {
+            let mut sink_err = None;
+            std::thread::scope(|s| {
+                let sha_task = s.spawn(|| hasher.update(window));
+                crc_state = crc32c_resume(crc_state, window);
+                if let Err(err) = sink(done, window) {
+                    sink_err = Some(err);
+                }
+                if let Err(payload) = sha_task.join() {
+                    std::panic::resume_unwind(payload);
+                }
+            });
+            if let Some(err) = sink_err {
+                return Err(err);
+            }
+        } else {
+            hasher.update(window);
+            crc_state = crc32c_resume(crc_state, window);
+            sink(done, window)?;
+        }
         done += want;
     }
     let crc_ok = (crc32c_resume(crc_state, &[]) ^ 0xffff_ffff) == u32::from_be_bytes(dep.crc32c.0);
