@@ -1507,3 +1507,114 @@ fn flash_step_argmax_token_handles_ties_padding_and_nan_poison() {
     assert!(matches!(err, EngError::Backend { .. }), "{err:?}");
     assert!(step.is_poisoned());
 }
+
+#[test]
+#[ignore = "requires an admitted CUDA device"]
+fn flash_step_shortlist_and_masked_match_host_sampler() {
+    use crate::family::sampler::{Sampler, SamplingParams};
+    use crate::family::session::sample_logits;
+    use crate::kernels::cuda::CudaContext;
+    use crate::tokenizer::lazy_grammar::{
+        AllowedTokenSet, LazyGrammarConfig, LazyGrammarController, LogitBitmask,
+    };
+
+    let ctx = CudaContext::new().unwrap();
+    let stream = ctx.stream().unwrap();
+    let weights = CudaWeights::from_weights(vec![]).unwrap();
+    let config = include_bytes!("../../../../../tests/fixtures/qwen3_8_flash_next_config.json");
+    let (model, kinds) = model_shape(config).unwrap();
+    let vocab = model.vocab;
+    let sampler_vocab = vocab - 8;
+    let step =
+        FlashStep::new_gguf_decode(&ctx, &stream, &weights, model, &kinds, 1, 256, 0..1).unwrap();
+
+    // Unconstrained bounded top_k=5 (176 B) and open top_k=0 (240 B) match host sample_logits.
+    let mut host: Vec<f32> = (0..vocab)
+        .map(|i| (((i * 29 + 7) % 101) as f32) * 0.1 - 5.0)
+        .collect();
+    host[17] = 8.25;
+    host[42] = 8.25;
+    host[sampler_vocab + 1] = 100.0; // outside sampler_vocab
+    let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let logits = step.slot(Slot::Logits).unwrap();
+    logits
+        .buffer()
+        .write_at(&stream, logits.offset(), &bytes)
+        .unwrap();
+
+    for params in [
+        SamplingParams::new(0.8, 1.0, 5).unwrap(),
+        SamplingParams::new(0.8, 1.0, 0).unwrap(),
+    ] {
+        let mut s_dev = Sampler::new(params, 777);
+        let mut s_cpu = Sampler::new(params, 777);
+        let dev = step.shortlist_token(&mut s_dev, sampler_vocab).unwrap();
+        let cpu = sample_logits("cpu ref", &host[..sampler_vocab], &mut s_cpu, sampler_vocab)
+            .unwrap();
+        assert_eq!(dev, cpu, "unconstrained params={params:?}");
+        assert_eq!(s_dev.rng_state(), s_cpu.rng_state());
+        assert_eq!(s_dev.first_top2_margin(), s_cpu.first_top2_margin());
+        assert!(!step.is_poisoned());
+    }
+
+    // Constrained masked shortlist (greedy, top_k=10, open top_k=0) matches host sampler.
+    let allowed: Vec<u32> = (0..sampler_vocab as u32).filter(|id| id % 7 == 3).collect();
+    let mut mask = LogitBitmask::empty(sampler_vocab);
+    for &id in &allowed {
+        mask.set(id, true);
+    }
+    let mk_grammar = |params| {
+        let cfg = LazyGrammarConfig::new(sampler_vocab, (sampler_vocab - 1) as u32, vec![]);
+        let ctrl =
+            LazyGrammarController::new(cfg, AllowedTokenSet::new(allowed.clone(), vec![]))
+                .into_boxed();
+        Sampler::new(params, 999).with_lazy_grammar(ctrl)
+    };
+    for params in [
+        SamplingParams::greedy(),
+        SamplingParams::new(0.8, 0.95, 10).unwrap(),
+        SamplingParams::new(0.9, 1.0, 0).unwrap(),
+    ] {
+        let mut s_dev = mk_grammar(params);
+        let mut s_cpu = mk_grammar(params);
+        let dev = step
+            .shortlist_token_masked(&mut s_dev, &mask, sampler_vocab)
+            .unwrap();
+        let cpu = sample_logits("cpu ref", &host[..sampler_vocab], &mut s_cpu, sampler_vocab)
+            .unwrap();
+        assert_eq!(dev, cpu, "constrained params={params:?}");
+        assert_eq!(s_dev.rng_state(), s_cpu.rng_state());
+        assert!(!step.is_poisoned());
+    }
+
+    // Out-of-range vocab and short bitmask refuse without poisoning; masked-out NaN poisons.
+    let mut s_bad = mk_grammar(SamplingParams::greedy());
+    let mut s_unmasked_bad = Sampler::new(SamplingParams::new(0.8, 1.0, 5).unwrap(), 1);
+    for bad in [0, vocab + 1] {
+        assert!(matches!(
+            step.shortlist_token(&mut s_unmasked_bad, bad),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            step.shortlist_token_masked(&mut s_bad, &mask, bad),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(!step.is_poisoned());
+    }
+    let short_mask = LogitBitmask::empty(sampler_vocab - 1);
+    assert!(matches!(
+        step.shortlist_token_masked(&mut s_bad, &short_mask, sampler_vocab),
+        Err(EngError::BadRequest(_))
+    ));
+    assert!(!step.is_poisoned());
+
+    logits
+        .buffer()
+        .write_at(&stream, logits.offset(), &f32::NAN.to_le_bytes()) // id=0 is masked out
+        .unwrap();
+    let err = step
+        .shortlist_token_masked(&mut s_bad, &mask, sampler_vocab)
+        .unwrap_err();
+    assert!(matches!(err, EngError::Backend { .. }), "{err:?}");
+    assert!(step.is_poisoned());
+}

@@ -51,6 +51,7 @@ use crate::{
             hyper::{HyperShape, hyper_read_bytes},
             qsa_attn::QsaAttnShape,
             router::{RouterShape, router_logits_bytes},
+            shortlist,
             step_params::ARGMAX_PART_BYTES,
         },
     },
@@ -168,6 +169,8 @@ pub(super) enum Slot {
     /// f32 `[rows][vocab]`.
     Logits,
     ArgmaxPart,
+    ShortlistScratch,
+    LogitMask,
     /// Routed input/output row lists and the shared prefill job table.
     PrefillPerm,
     /// f32 `[rows][value_heads]`: a plain beta/alpha projection before column scatter.
@@ -502,6 +505,18 @@ fn list_slots(
     list.add(
         Slot::ArgmaxPart,
         product(&[rows, ARGMAX_PART_BYTES]),
+        Phase::Argmax,
+        Phase::Argmax,
+    )?;
+    list.add(
+        Slot::ShortlistScratch,
+        Ok(shortlist::MASS_SCRATCH_BYTES),
+        Phase::Argmax,
+        Phase::Argmax,
+    )?;
+    list.add(
+        Slot::LogitMask,
+        product(&[geometry.vocab.div_ceil(32), size_of::<u32>()]),
         Phase::Argmax,
         Phase::Argmax,
     )?;

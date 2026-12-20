@@ -382,16 +382,27 @@ pub(in super::super) trait ResumesState: StepperPositions + Owner {
 /// What the head of one token should produce. `None` is a plain feed, `Logits` is the host
 /// readback path, `Compact` is the shared device reduction, and `Greedy` reads only the 8-byte
 /// device `ResultPair` (token id + post-OR status word).
-#[derive(Clone, Copy)]
-enum HeadRequest {
+enum HeadRequest<'a> {
     None,
     Logits,
-    Compact { selected: u32, sampler_vocab: usize },
+    Compact {
+        selected: u32,
+        sampler_vocab: usize,
+    },
     Greedy(usize),
+    Shortlist {
+        sampler: &'a mut crate::family::sampler::Sampler,
+        sampler_vocab: usize,
+    },
+    ShortlistMasked {
+        sampler: &'a mut crate::family::sampler::Sampler,
+        bitmask: &'a crate::tokenizer::lazy_grammar::LogitBitmask,
+        sampler_vocab: usize,
+    },
 }
 
-impl HeadRequest {
-    fn runs_head(self) -> bool {
+impl HeadRequest<'_> {
+    fn runs_head(&self) -> bool {
         !matches!(self, Self::None)
     }
 }
@@ -401,7 +412,7 @@ enum HeadResult {
     None,
     Logits(Vec<f32>),
     Compact(CompactRow),
-    Greedy(u32),
+    Token(u32),
 }
 
 /// The device side of a token. It is the sink of the token start.
@@ -443,6 +454,28 @@ pub(in super::super) trait TokenDevice: StartSink + Owner {
     /// Runs device greedy selection after [`Self::head`] over the first `sampler_vocab` logits and
     /// validates the device status word carried in the 8-byte result pair.
     fn greedy_token(&mut self, _sampler_vocab: usize) -> Result<Option<u32>> {
+        Ok(None)
+    }
+    /// Whether [`Self::shortlist_token`] and [`Self::shortlist_token_masked`] can draw directly
+    /// on the device without reading the full logits row back to the host.
+    fn takes_shortlist(&self) -> bool {
+        false
+    }
+    /// Draws from the device logits row via shared `sample_shortlist_range` (176–240 B readback).
+    fn shortlist_token(
+        &mut self,
+        _sampler: &mut crate::family::sampler::Sampler,
+        _sampler_vocab: usize,
+    ) -> Result<Option<u32>> {
+        Ok(None)
+    }
+    /// Draws from the device logits row under `bitmask` via shared `sample_shortlist_masked_range`.
+    fn shortlist_token_masked(
+        &mut self,
+        _sampler: &mut crate::family::sampler::Sampler,
+        _bitmask: &crate::tokenizer::lazy_grammar::LogitBitmask,
+        _sampler_vocab: usize,
+    ) -> Result<Option<u32>> {
         Ok(None)
     }
     /// Reads the status word and the arithmetic flag; refuses a token that set either.
@@ -630,7 +663,7 @@ impl<D: TokenDevice, F: TokenFeeds> TokenDriver<D, F> {
             )));
         }
         match self.run_token(token, HeadRequest::Greedy(sampler_vocab))? {
-            HeadResult::Greedy(id) => Ok(id),
+            HeadResult::Token(id) => Ok(id),
             _ => Err(EngError::BadRequest(
                 "greedy: the Flash-Next device returned no token".to_string(),
             )),
@@ -638,7 +671,7 @@ impl<D: TokenDevice, F: TokenFeeds> TokenDriver<D, F> {
     }
 
     /// One token. `head` selects a plain feed, a full logits readback, compact score, or greedy.
-    fn run_token(&mut self, token: u32, head: HeadRequest) -> Result<HeadResult> {
+    fn run_token(&mut self, token: u32, head: HeadRequest<'_>) -> Result<HeadResult> {
         if self.poisoned {
             return Err(EngError::BadRequest(
                 "Flash-Next driver: the state needs a reset after a failed step".into(),
@@ -686,7 +719,12 @@ impl<D: TokenDevice, F: TokenFeeds> TokenDriver<D, F> {
     }
 
     /// Everything after the first write to the card.
-    fn queue(&mut self, token: u32, start: &StartVectors, head: HeadRequest) -> Result<HeadResult> {
+    fn queue(
+        &mut self,
+        token: u32,
+        start: &StartVectors,
+        head: HeadRequest<'_>,
+    ) -> Result<HeadResult> {
         let pos = self.pos;
         let shape = self.shape;
         self.device.step_kind(head.runs_head());
@@ -732,6 +770,7 @@ impl<D: TokenDevice, F: TokenFeeds> TokenDriver<D, F> {
         self.times.ple_write = lap();
         self.device.layers(shape.ple_layer..shape.layers, pos)?;
         self.times.layers_after = lap();
+        let is_greedy = matches!(head, HeadRequest::Greedy(_));
         let output = match head {
             HeadRequest::None => HeadResult::None,
             HeadRequest::Logits => {
@@ -770,12 +809,50 @@ impl<D: TokenDevice, F: TokenFeeds> TokenDriver<D, F> {
                     )
                 })?;
                 self.times.head = lap();
-                HeadResult::Greedy(id)
+                HeadResult::Token(id)
+            }
+            HeadRequest::Shortlist {
+                sampler,
+                sampler_vocab,
+            } => {
+                self.device.mark(Phases::Head.index())?;
+                self.device.head()?;
+                self.device.mark(Phases::Logits.index())?;
+                let id = self
+                    .device
+                    .shortlist_token(sampler, sampler_vocab)?
+                    .ok_or_else(|| {
+                        EngError::BadRequest(
+                            "sample: the Flash-Next device returned no shortlist token".to_string(),
+                        )
+                    })?;
+                self.times.head = lap();
+                HeadResult::Token(id)
+            }
+            HeadRequest::ShortlistMasked {
+                sampler,
+                bitmask,
+                sampler_vocab,
+            } => {
+                self.device.mark(Phases::Head.index())?;
+                self.device.head()?;
+                self.device.mark(Phases::Logits.index())?;
+                let id = self
+                    .device
+                    .shortlist_token_masked(sampler, bitmask, sampler_vocab)?
+                    .ok_or_else(|| {
+                        EngError::BadRequest(
+                            "sample: the Flash-Next device returned no masked shortlist token"
+                                .to_string(),
+                        )
+                    })?;
+                self.times.head = lap();
+                HeadResult::Token(id)
             }
         };
         // `argmax` is the last kernel writing `params.status`, and its 8-byte `ResultPair`
         // already carried and validated that status on the same stream wait.
-        if !matches!(head, HeadRequest::Greedy(_)) {
+        if !is_greedy {
             self.device.mark(Phases::Health.index())?;
             self.device.check_health()?;
             self.times.health = lap();
@@ -855,6 +932,59 @@ impl<D: TokenDevice, F: TokenFeeds> TokenStepper for TokenDriver<D, F> {
             let picked = self.greedy_token(token, sampler_vocab)?;
             sampler.accept_device_greedy(picked)?;
             return Ok(picked);
+        }
+        if self.device.takes_shortlist()
+            && sampler_vocab > 0
+            && sampler_vocab <= self.shape.start.sampler_vocab
+        {
+            if !sampler.is_grammar_mask_active()
+                && sampler.can_take_device_shortlist(
+                    crate::kernels::cuda::resident::shortlist::K as u32,
+                )
+            {
+                let constrained = sampler.is_constrained();
+                let picked = match self.run_token(
+                    token,
+                    HeadRequest::Shortlist {
+                        sampler,
+                        sampler_vocab,
+                    },
+                )? {
+                    HeadResult::Token(id) => id,
+                    _ => {
+                        return Err(EngError::BadRequest(
+                            "sample: the Flash-Next device returned no shortlist token".to_string(),
+                        ));
+                    }
+                };
+                if constrained {
+                    sampler.observe_external_token(picked)?;
+                }
+                return Ok(picked);
+            }
+            if sampler.can_shortlist_sample_masked(true)
+                && let Some(mask) = sampler.next_grammar_bitmask()?
+                && mask.vocab >= sampler_vocab
+            {
+                let picked = match self.run_token(
+                    token,
+                    HeadRequest::ShortlistMasked {
+                        sampler,
+                        bitmask: &mask,
+                        sampler_vocab,
+                    },
+                )? {
+                    HeadResult::Token(id) => id,
+                    _ => {
+                        return Err(EngError::BadRequest(
+                            "sample: the Flash-Next device returned no masked shortlist token"
+                                .to_string(),
+                        ));
+                    }
+                };
+                sampler.observe_external_token(picked)?;
+                return Ok(picked);
+            }
         }
         let logits = self.logits(token)?;
         crate::family::session::sample_logits(Self::OPERATION, &logits, sampler, sampler_vocab)

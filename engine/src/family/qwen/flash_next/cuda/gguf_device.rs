@@ -344,6 +344,35 @@ impl TokenDevice for GgufDevice {
         token.map(Some)
     }
 
+    fn takes_shortlist(&self) -> bool {
+        true
+    }
+
+    fn shortlist_token(
+        &mut self,
+        sampler: &mut crate::family::sampler::Sampler,
+        sampler_vocab: usize,
+    ) -> Result<Option<u32>, EngError> {
+        self.owner
+            .step()
+            .step
+            .shortlist_token(sampler, sampler_vocab)
+            .map(Some)
+    }
+
+    fn shortlist_token_masked(
+        &mut self,
+        sampler: &mut crate::family::sampler::Sampler,
+        bitmask: &crate::tokenizer::lazy_grammar::LogitBitmask,
+        sampler_vocab: usize,
+    ) -> Result<Option<u32>, EngError> {
+        self.owner
+            .step()
+            .step
+            .shortlist_token_masked(sampler, bitmask, sampler_vocab)
+            .map(Some)
+    }
+
     fn check_health(&mut self) -> Result<(), EngError> {
         let ctx = &self.ctx;
         if let Some(line) = self.marks.sample("decode", std::time::Instant::now(), || {

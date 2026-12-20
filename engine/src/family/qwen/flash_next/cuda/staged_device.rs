@@ -367,6 +367,33 @@ impl TokenDevice for GgufCardDevice<'_> {
         token.map(Some)
     }
 
+    fn takes_shortlist(&self) -> bool {
+        true
+    }
+
+    fn shortlist_token(
+        &mut self,
+        sampler: &mut crate::family::sampler::Sampler,
+        sampler_vocab: usize,
+    ) -> Result<Option<u32>, EngError> {
+        self.step
+            .step()
+            .shortlist_token(sampler, sampler_vocab)
+            .map(Some)
+    }
+
+    fn shortlist_token_masked(
+        &mut self,
+        sampler: &mut crate::family::sampler::Sampler,
+        bitmask: &crate::tokenizer::lazy_grammar::LogitBitmask,
+        sampler_vocab: usize,
+    ) -> Result<Option<u32>, EngError> {
+        self.step
+            .step()
+            .shortlist_token_masked(sampler, bitmask, sampler_vocab)
+            .map(Some)
+    }
+
     /// Drains the token's work and refuses a nonzero status word or arithmetic flag (the step
     /// poisons itself, and the driver poisons with it).
     fn check_health(&mut self) -> Result<(), EngError> {

@@ -251,7 +251,7 @@ fn token_ops(geometry: &FlashGeometry) -> Vec<Op> {
         "argmax",
         Phase::Argmax,
         &[Slot::Logits],
-        &[Slot::ArgmaxPart],
+        &[Slot::ArgmaxPart, Slot::ShortlistScratch, Slot::LogitMask],
     ));
     ops
 }

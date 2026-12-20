@@ -363,10 +363,10 @@ pub(crate) fn f32_values(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// Reads the first `vocab` f32 logits of `logits` from the device on `stream`.
-pub(crate) fn read_logits_row(
+/// Reads `vocab` f32 logits starting at `logits.offset()` on `stream`.
+pub(crate) fn read_logits_range(
     stream: &DeviceStream,
-    logits: &DeviceBuffer,
+    logits: DeviceRange<'_>,
     vocab: usize,
 ) -> Result<Vec<f32>, EngError> {
     let byte_len = vocab
@@ -379,8 +379,19 @@ pub(crate) fn read_logits_row(
         )));
     }
     let mut bytes = vec![0u8; byte_len];
-    logits.read_at(stream, 0, &mut bytes)?;
+    logits
+        .buffer()
+        .read_at(stream, logits.offset(), &mut bytes)?;
     Ok(f32_values(&bytes))
+}
+
+/// Reads the first `vocab` f32 logits of `logits` from the device on `stream`.
+pub(crate) fn read_logits_row(
+    stream: &DeviceStream,
+    logits: &DeviceBuffer,
+    vocab: usize,
+) -> Result<Vec<f32>, EngError> {
+    read_logits_range(stream, logits.range(0, logits.bytes())?, vocab)
 }
 
 fn decode_shortlist(bytes: &[u8], vocab: usize) -> Result<Vec<(u32, f32)>, EngError> {
@@ -409,15 +420,14 @@ fn decode_shortlist(bytes: &[u8], vocab: usize) -> Result<Vec<(u32, f32)>, EngEr
         .collect())
 }
 
-/// Draws one token from the logits row already on the device using the host-equal shortlist
-/// (`top_k` 1..=20, 176-byte readback) or the shortlist plus softmax-mass certificate
-/// (`top_k == 0`, 240-byte readback, reading the full logits row only when the certificate
-/// declines). The token stream equals the host sampler's for every seed.
-pub(crate) fn sample_shortlist(
+/// Draws one token from a device logits range using the host-equal shortlist (`top_k` 1..=20,
+/// 176-byte readback) or shortlist plus softmax-mass certificate (`top_k == 0`, 240-byte readback,
+/// reading the full logits range only when the certificate declines).
+pub(crate) fn sample_shortlist_range(
     ctx: &CudaContext,
     stream: &DeviceStream,
-    logits: &DeviceBuffer,
-    scratch: &DeviceBuffer,
+    logits: DeviceRange<'_>,
+    scratch: DeviceRange<'_>,
     sampler: &mut Sampler,
     sampler_vocab: usize,
 ) -> Result<u32, EngError> {
@@ -430,13 +440,13 @@ pub(crate) fn sample_shortlist(
             logits.bytes() / size_of::<f32>()
         )));
     }
-    let logits_range = logits.range(0, logits_bytes)?;
+    let logits_range = logits.slice(0, logits_bytes)?;
     ctx.shortlist(
         stream,
         ShortlistCall {
             k: shortlist::K,
             logits: logits_range,
-            scratch: scratch.range(0, shortlist::SCRATCH_BYTES)?,
+            scratch: scratch.slice(0, shortlist::SCRATCH_BYTES)?,
             n: sampler_vocab,
         },
     )?;
@@ -447,7 +457,7 @@ pub(crate) fn sample_shortlist(
             ShortlistMassCall {
                 k: shortlist::K,
                 logits: logits_range,
-                scratch: scratch.range(0, shortlist::MASS_SCRATCH_BYTES)?,
+                scratch: scratch.slice(0, shortlist::MASS_SCRATCH_BYTES)?,
                 n: sampler_vocab,
                 inv_temperature,
             },
@@ -457,7 +467,9 @@ pub(crate) fn sample_shortlist(
             assert!(shortlist::RESULT_OFFSET + shortlist::RESULT_BYTES == shortlist::MASS_OFFSET);
         const COMBINED: usize = shortlist::RESULT_BYTES + shortlist::MASS_PARTS * 8;
         let mut buf = [0u8; COMBINED];
-        scratch.read_at(stream, shortlist::RESULT_OFFSET, &mut buf)?;
+        scratch
+            .buffer()
+            .read_at(stream, scratch.offset() + shortlist::RESULT_OFFSET, &mut buf)?;
         let candidates = decode_shortlist(&buf[..shortlist::RESULT_BYTES], sampler_vocab)?;
         let mass: f64 = buf[shortlist::RESULT_BYTES..]
             .as_chunks::<8>()
@@ -466,13 +478,37 @@ pub(crate) fn sample_shortlist(
             .map(|part| f64::from_le_bytes(*part))
             .sum();
         return sampler.sample_open_shortlist(&candidates, sampler_vocab, mass, || {
-            read_logits_row(stream, logits, sampler_vocab)
+            read_logits_range(stream, logits, sampler_vocab)
         });
     }
     let mut buf = [0u8; shortlist::RESULT_BYTES];
-    scratch.read_at(stream, shortlist::RESULT_OFFSET, &mut buf)?;
+    scratch
+        .buffer()
+        .read_at(stream, scratch.offset() + shortlist::RESULT_OFFSET, &mut buf)?;
     let candidates = decode_shortlist(&buf, sampler_vocab)?;
     sampler.sample_shortlist(&candidates, sampler_vocab)
+}
+
+/// Draws one token from the logits row already on the device using the host-equal shortlist
+/// (`top_k` 1..=20, 176-byte readback) or the shortlist plus softmax-mass certificate
+/// (`top_k == 0`, 240-byte readback, reading the full logits row only when the certificate
+/// declines). The token stream equals the host sampler's for every seed.
+pub(crate) fn sample_shortlist(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    logits: &DeviceBuffer,
+    scratch: &DeviceBuffer,
+    sampler: &mut Sampler,
+    sampler_vocab: usize,
+) -> Result<u32, EngError> {
+    sample_shortlist_range(
+        ctx,
+        stream,
+        logits.range(0, logits.bytes())?,
+        scratch.range(0, scratch.bytes())?,
+        sampler,
+        sampler_vocab,
+    )
 }
 
 fn decode_shortlist_masked(bytes: &[u8], vocab: usize) -> Result<Vec<(u32, f32)>, EngError> {
@@ -507,17 +543,17 @@ fn decode_shortlist_masked(bytes: &[u8], vocab: usize) -> Result<Vec<(u32, f32)>
     Ok(out)
 }
 
-/// Draws one token from the logits row already on the device under an active grammar `bitmask`.
-/// Uploads only `ceil(vocab/32) * 4` bytes of bitmask (H2D) and reads back 176 bytes (constrained
-/// greedy or `top_k` 1..=20) or 240 bytes (open-vocabulary `top_k == 0`, reading the full logits
-/// row only when >= 20 tokens are allowed and the certificate declines).
+/// Draws one token from a device logits range under an active grammar `bitmask`. Uploads only
+/// `ceil(vocab/32) * 4` bytes of bitmask (H2D) and reads back 176 bytes (constrained greedy or
+/// `top_k` 1..=20) or 240 bytes (open-vocabulary `top_k == 0`, reading the full logits range only
+/// when >= 20 tokens are allowed and the certificate declines).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn sample_shortlist_masked(
+pub(crate) fn sample_shortlist_masked_range(
     ctx: &CudaContext,
     stream: &DeviceStream,
-    logits: &DeviceBuffer,
-    scratch: &DeviceBuffer,
-    mask_buf: &DeviceBuffer,
+    logits: DeviceRange<'_>,
+    scratch: DeviceRange<'_>,
+    mask_buf: DeviceRange<'_>,
     bitmask: &LogitBitmask,
     sampler: &mut Sampler,
     sampler_vocab: usize,
@@ -537,17 +573,19 @@ pub(crate) fn sample_shortlist_masked(
             logits.bytes() / size_of::<f32>()
         )));
     }
-    let logits_range = logits.range(0, geom.logits_bytes)?;
-    let mask_range = mask_buf.range(0, geom.mask_bytes)?;
+    let logits_range = logits.slice(0, geom.logits_bytes)?;
+    let mask_range = mask_buf.slice(0, geom.mask_bytes)?;
     let mask_bytes = bitmask_word_bytes(&bitmask.as_words()[..geom.mask_words]);
-    mask_buf.write_at(stream, 0, &mask_bytes)?;
+    mask_buf
+        .buffer()
+        .write_at(stream, mask_buf.offset(), &mask_bytes)?;
     ctx.shortlist_masked(
         stream,
         ShortlistMaskedCall {
             k: shortlist::K,
             logits: logits_range,
             bitmask: mask_range,
-            scratch: scratch.range(0, shortlist::SCRATCH_BYTES)?,
+            scratch: scratch.slice(0, shortlist::SCRATCH_BYTES)?,
             n: sampler_vocab,
         },
     )?;
@@ -559,14 +597,16 @@ pub(crate) fn sample_shortlist_masked(
                 k: shortlist::K,
                 logits: logits_range,
                 bitmask: mask_range,
-                scratch: scratch.range(0, shortlist::MASS_SCRATCH_BYTES)?,
+                scratch: scratch.slice(0, shortlist::MASS_SCRATCH_BYTES)?,
                 n: sampler_vocab,
                 inv_temperature,
             },
         )?;
         const COMBINED: usize = shortlist::RESULT_BYTES + shortlist::MASS_PARTS * 8;
         let mut buf = [0u8; COMBINED];
-        scratch.read_at(stream, shortlist::RESULT_OFFSET, &mut buf)?;
+        scratch
+            .buffer()
+            .read_at(stream, scratch.offset() + shortlist::RESULT_OFFSET, &mut buf)?;
         let candidates = decode_shortlist_masked(&buf[..shortlist::RESULT_BYTES], sampler_vocab)?;
         let mass: f64 = buf[shortlist::RESULT_BYTES..]
             .as_chunks::<8>()
@@ -579,13 +619,42 @@ pub(crate) fn sample_shortlist_masked(
             sampler_vocab,
             mass,
             bitmask,
-            || read_logits_row(stream, logits, sampler_vocab),
+            || read_logits_range(stream, logits, sampler_vocab),
         );
     }
     let mut buf = [0u8; shortlist::RESULT_BYTES];
-    scratch.read_at(stream, shortlist::RESULT_OFFSET, &mut buf)?;
+    scratch
+        .buffer()
+        .read_at(stream, scratch.offset() + shortlist::RESULT_OFFSET, &mut buf)?;
     let candidates = decode_shortlist_masked(&buf, sampler_vocab)?;
     sampler.sample_shortlist_masked(&candidates, sampler_vocab)
+}
+
+/// Draws one token from the logits row already on the device under an active grammar `bitmask`.
+/// Uploads only `ceil(vocab/32) * 4` bytes of bitmask (H2D) and reads back 176 bytes (constrained
+/// greedy or `top_k` 1..=20) or 240 bytes (open-vocabulary `top_k == 0`, reading the full logits
+/// row only when >= 20 tokens are allowed and the certificate declines).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sample_shortlist_masked(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    logits: &DeviceBuffer,
+    scratch: &DeviceBuffer,
+    mask_buf: &DeviceBuffer,
+    bitmask: &LogitBitmask,
+    sampler: &mut Sampler,
+    sampler_vocab: usize,
+) -> Result<u32, EngError> {
+    sample_shortlist_masked_range(
+        ctx,
+        stream,
+        logits.range(0, logits.bytes())?,
+        scratch.range(0, scratch.bytes())?,
+        mask_buf.range(0, mask_buf.bytes())?,
+        bitmask,
+        sampler,
+        sampler_vocab,
+    )
 }
 
 /// Serializes packed `u32` logit-mask words as little-endian bytes for device upload.

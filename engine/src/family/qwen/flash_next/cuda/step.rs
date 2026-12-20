@@ -67,6 +67,7 @@ use crate::{
         },
         step::phase_clock::Marks,
         step::rows::NativeRow,
+        step::tail::{sample_shortlist_masked_range, sample_shortlist_range},
     },
     kernels::cuda::{
         CudaContext, DeviceArena, DeviceBuffer, DeviceRange, DeviceStream,
@@ -1754,6 +1755,69 @@ impl<'a> FlashStep<'a> {
             )));
         }
         Ok(id)
+    }
+
+    /// Runs host-equal top-20 shortlist (176 B) or open-draw shortlist+mass (240 B) directly on
+    /// `Slot::Logits` using the `Phase::Argmax`-aliased `Slot::ShortlistScratch`.
+    pub(super) fn shortlist_token(
+        &self,
+        sampler: &mut crate::family::sampler::Sampler,
+        sampler_vocab: usize,
+    ) -> Result<u32, EngError> {
+        self.ensure_usable()?;
+        if sampler_vocab == 0 || sampler_vocab > self.model.vocab {
+            return Err(EngError::BadRequest(format!(
+                "Flash-Next step: shortlist sampler_vocab {sampler_vocab} is outside 1..={}",
+                self.model.vocab
+            )));
+        }
+        self.poison_on((|| {
+            sample_shortlist_range(
+                &self.ctx,
+                &self.stream,
+                self.slot(Slot::Logits)?,
+                self.slot(Slot::ShortlistScratch)?,
+                sampler,
+                sampler_vocab,
+            )
+        })())
+    }
+
+    /// Runs bitmask-fused constrained shortlist (176 B) or masked open draw (240 B) directly on
+    /// `Slot::Logits` using `Phase::Argmax`-aliased `Slot::ShortlistScratch` and `Slot::LogitMask`.
+    pub(super) fn shortlist_token_masked(
+        &self,
+        sampler: &mut crate::family::sampler::Sampler,
+        bitmask: &crate::tokenizer::lazy_grammar::LogitBitmask,
+        sampler_vocab: usize,
+    ) -> Result<u32, EngError> {
+        self.ensure_usable()?;
+        if sampler_vocab == 0 || sampler_vocab > self.model.vocab {
+            return Err(EngError::BadRequest(format!(
+                "Flash-Next step: masked shortlist sampler_vocab {sampler_vocab} is outside 1..={}",
+                self.model.vocab
+            )));
+        }
+        let mask_words = sampler_vocab.div_ceil(32);
+        if bitmask.vocab < sampler_vocab || bitmask.as_words().len() < mask_words {
+            return Err(EngError::BadRequest(format!(
+                "Flash-Next step: logit bitmask covers {} tokens ({} words), but vocab {sampler_vocab} needs {mask_words} words",
+                bitmask.vocab,
+                bitmask.as_words().len()
+            )));
+        }
+        self.poison_on((|| {
+            sample_shortlist_masked_range(
+                &self.ctx,
+                &self.stream,
+                self.slot(Slot::Logits)?,
+                self.slot(Slot::ShortlistScratch)?,
+                self.slot(Slot::LogitMask)?,
+                bitmask,
+                sampler,
+                sampler_vocab,
+            )
+        })())
     }
 
     /// Clears the status word: the first launch of a token.
