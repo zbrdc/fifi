@@ -714,17 +714,35 @@ pub(crate) fn served_effective(input: &ServedEffectiveInput) -> Vec<EffectiveSet
     if let Some((passes, origin)) = input.loop_passes {
         rows.push(row("loop_passes", passes.to_string(), origin));
     }
+    append_prefix_and_disk_rows(
+        &mut rows,
+        input.prefix_reuse,
+        input.prefix_reuse_origin,
+        input.kv_disk,
+        input.kv_disk_origin,
+    );
+    rows
+}
+
+/// Appends the resolved `prefix_reuse` and `kv_disk` capability rows so family-specific and
+/// shared effective views report them identically.
+pub(crate) fn append_prefix_and_disk_rows(
+    rows: &mut Vec<EffectiveSetting>,
+    prefix_reuse: bool,
+    prefix_reuse_origin: Origin,
+    kv_disk: bool,
+    kv_disk_origin: Origin,
+) {
     rows.push(row(
         "prefix_reuse",
-        if input.prefix_reuse { "on" } else { "off" }.to_string(),
-        input.prefix_reuse_origin,
+        if prefix_reuse { "on" } else { "off" }.to_string(),
+        prefix_reuse_origin,
     ));
     rows.push(row(
         "kv_disk",
-        if input.kv_disk { "on" } else { "off" }.to_string(),
-        input.kv_disk_origin,
+        if kv_disk { "on" } else { "off" }.to_string(),
+        kv_disk_origin,
     ));
-    rows
 }
 
 #[cfg(test)]

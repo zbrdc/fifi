@@ -554,6 +554,26 @@ impl HostStoreDisk {
         self.tier.cache.verified_catalog_entries(max_positions)
     }
 
+    /// Appends verified disk-resident catalog entries that are not already present in `out`.
+    pub(crate) fn append_catalog_entries(
+        &self,
+        out: &mut Vec<crate::sched::slo::PrefixCatalogEntry>,
+        max_positions: usize,
+    ) {
+        for (key, bytes) in self.verified_catalog_entries(max_positions) {
+            if out.iter().any(|ram| ram.key.as_ref() == key.as_ref()) {
+                continue;
+            }
+            let nvme_ms = self.estimate_read_ms(bytes);
+            out.push(crate::sched::slo::PrefixCatalogEntry {
+                key,
+                pinned: false,
+                restore_ms_hint: Some(nvme_ms),
+                restore_bytes: bytes,
+            });
+        }
+    }
+
     /// Builds a live [`super::cost_model::StorageDeviceProfile`] combining persisted startup
     /// calibration with live observed read throughput EWMA, deviation, empirical tail quantiles,
     /// payload scale, recovery trend, and learned pipeline overlap.

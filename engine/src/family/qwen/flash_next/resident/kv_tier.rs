@@ -369,4 +369,65 @@ mod tests {
         // Explicit cancel handles empty async promote queue cleanly.
         exec.cancel_async_disk_promote_owner(None);
     }
+
+    #[test]
+    fn flash_next_mlx_disk_cross_tenant_isolation_and_prefix_reporting() {
+        let _serial = crate::native_test_lock();
+        let pack = test_pack_dir();
+        let kv_root = tempfile::tempdir().unwrap();
+        let kv_dir = kv_root.path().join("kv");
+        let kv = test_kv(&kv_dir);
+        let id = test_identity();
+
+        use crate::family::executor::ExecutorOps;
+        use crate::family::session::SaveKind;
+        use crate::sched::job::PrefixHit;
+
+        let (mut exec, mut session) = super::super::executor::tests::build(
+            super::super::executor::tests::rules(vec![], super::super::executor::tests::VOCAB),
+        );
+        exec.enable_canonical_disk_tier(pack.path(), Some(&kv), true, &id)
+            .unwrap();
+        assert!(exec.has_disk_tier());
+
+        // Tenant A saves a tip and flushes it durably onto the shared HostStoreDisk.
+        exec.set_tenant_scope(Some("tenant-a"));
+        exec.prefill(&mut session, &[1, 2, 3]).unwrap();
+        assert!(
+            exec.save_prefix(&session, &[1, 2, 3], SaveKind::Tip)
+                .unwrap()
+        );
+        let report_a = exec.prefix_report().expect("prefix report");
+        assert_eq!(report_a.entries, 1);
+        assert!(report_a.bytes > 0);
+        let catalog_a = exec.prefix_catalog();
+        assert_eq!(catalog_a.len(), 1);
+        assert_eq!(catalog_a[0].key.as_ref(), &[1, 2, 3]);
+        assert!(catalog_a[0].restore_bytes > 0);
+
+        exec.spill_now();
+        exec.drain_disk();
+
+        // Simulate eviction from RAM while keeping the persisted disk tier intact.
+        exec.prefix = crate::family::session::PrefixSlot::default();
+        assert_eq!(exec.prefix_report().unwrap().entries, 0);
+
+        // Tenant B must neither observe nor restore Tenant A's persisted prefix.
+        exec.set_tenant_scope(Some("tenant-b"));
+        assert!(exec.prefix_catalog().is_empty());
+        exec.reset(&mut session).unwrap();
+        assert_eq!(exec.restore_prefix(&mut session, &[1, 2, 3, 4]).unwrap(), 0);
+        assert_eq!(exec.prefix_report().unwrap().hit, PrefixHit::Miss);
+
+        // Tenant A still sees the catalog entry on disk and restores it verbatim.
+        exec.set_tenant_scope(Some("tenant-a"));
+        let disk_catalog = exec.prefix_catalog();
+        assert_eq!(disk_catalog.len(), 1);
+        assert_eq!(disk_catalog[0].key.as_ref(), &[1, 2, 3]);
+        assert!(disk_catalog[0].restore_ms_hint.is_some());
+        exec.reset(&mut session).unwrap();
+        assert_eq!(exec.restore_prefix(&mut session, &[1, 2, 3, 4]).unwrap(), 3);
+        assert_eq!(exec.prefix_report().unwrap().hit, PrefixHit::Tip);
+        assert_eq!(session.state.pos(), 2);
+    }
 }

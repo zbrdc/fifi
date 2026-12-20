@@ -3004,18 +3004,7 @@ impl HostSnapshotReuse {
             .prefix
             .catalog_for_path_with_bytes(&(), |snap| (None, snap.payload_bytes()));
         if let Some(disk) = &self.disk {
-            for (key, bytes) in disk.verified_catalog_entries(self.longest) {
-                if out.iter().any(|ram| ram.key.as_ref() == key.as_ref()) {
-                    continue;
-                }
-                let nvme_ms = disk.estimate_read_ms(bytes);
-                out.push(PrefixCatalogEntry {
-                    key,
-                    pinned: false,
-                    restore_ms_hint: Some(nvme_ms),
-                    restore_bytes: bytes,
-                });
-            }
+            disk.append_catalog_entries(&mut out, self.longest);
         }
         out
     }

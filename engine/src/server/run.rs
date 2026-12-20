@@ -1432,14 +1432,32 @@ fn start_flash(
         ready_note,
     )?;
     let effective = match settings.as_ref().filter(|settings| settings.cuda.is_none()) {
-        Some(settings) => crate::capability::effective::flash_mlx_effective(
-            config
-                .flash_next
-                .as_ref()
-                .unwrap_or(&FlashOptions::default()),
-            &env,
-            settings,
-        ),
+        Some(settings) => {
+            let mut rows = crate::capability::effective::flash_mlx_effective(
+                config
+                    .flash_next
+                    .as_ref()
+                    .unwrap_or(&FlashOptions::default()),
+                &env,
+                settings,
+            );
+            let mlx_kv_disk = prefix_reuse
+                && kv_cache.is_some()
+                && crate::family::step::state_disk::mlx_canonical_snapshot_flagged();
+            let mlx_kv_disk_origin = if mlx_kv_disk {
+                crate::capability::effective::Origin::ConfigFile
+            } else {
+                crate::capability::effective::Origin::Default
+            };
+            crate::capability::effective::append_prefix_and_disk_rows(
+                &mut rows,
+                prefix_reuse,
+                prefix_reuse_origin_of(config, false),
+                mlx_kv_disk,
+                mlx_kv_disk_origin,
+            );
+            rows
+        }
         None => {
             let context_origin = if config
                 .flash_next

@@ -89,6 +89,7 @@ use crate::{
         },
     },
     kernels::{HostPages, MlxKernels},
+    sched::job::{PrefixHit, PrefixReport, PrefixTier},
     tokenizer::DecodeBatch,
     weights::StreamedCheckpoint,
 };
@@ -117,6 +118,9 @@ pub(crate) struct FlashExecutor {
     pub(super) disk: Option<HostStoreDisk>,
     pub(super) prefix_budget: Option<u64>,
     pub(super) tier_cap: Option<u64>,
+    prefix_hit: PrefixHit,
+    prefix_uncached_shared: u32,
+    prefix_tier: PrefixTier,
     pub(super) decoder: ResidentDecoder<'static>,
     rules: FlashRules,
     /// The number of positions that the decoder accepts, `qsa::MAX_POSITIONS`.
@@ -392,6 +396,9 @@ impl FlashExecutor {
             disk: None,
             prefix_budget: None,
             tier_cap: None,
+            prefix_hit: PrefixHit::Miss,
+            prefix_uncached_shared: 0,
+            prefix_tier: PrefixTier::default(),
             decoder,
             rules,
             context_limit,
@@ -692,6 +699,9 @@ impl ExecutorOps for FlashExecutor {
     }
 
     fn reset(&mut self, st: &mut FlashSession) -> Result<()> {
+        self.prefix_hit = PrefixHit::Miss;
+        self.prefix_uncached_shared = 0;
+        self.prefix_tier = PrefixTier::default();
         let FlashSession { state, core } = st;
         let (mut step, _) = self.split(state);
         core.reset(&mut step)
@@ -775,12 +785,52 @@ impl ExecutorOps for FlashExecutor {
         self.promote_from_disk((), prompt);
         let decoder = &mut self.decoder;
         let FlashSession { state, core } = st;
-        core.restore_prefix(&mut self.prefix, prompt, path, |snapshot| {
+        let restored = core.restore_prefix(&mut self.prefix, prompt, path, |snapshot| {
             decoder.restore(state, snapshot)?;
             #[cfg(feature = "native-fault-qualification")]
             super::stream_timing::record_prefix_restore(snapshot.pos(), snapshot.charged_bytes());
             Ok(())
+        });
+        if let Ok(n) = restored {
+            self.prefix_hit = self.prefix.restored_kind().into();
+            self.prefix_uncached_shared = self.prefix.uncached_shared(prompt, n);
+            self.prefix_tier = if self.disk.is_some() {
+                self.restore_tier_of(n, None)
+            } else {
+                PrefixTier::default()
+            };
+        }
+        restored
+    }
+
+    fn prefix_report(&self) -> Option<PrefixReport> {
+        let stored = self.prefix.roots_len() + self.prefix.entries_len();
+        Some(PrefixReport {
+            entries: u32::try_from(stored).unwrap_or(u32::MAX),
+            bytes: self
+                .prefix
+                .snapshots()
+                .map(ResidentSnapshot::charged_bytes)
+                .sum(),
+            hit: self.prefix_hit,
+            uncached_shared: self.prefix_uncached_shared,
+            shadow: None,
+            restore_drops: self.prefix.restore_drop_count(),
+            evictions: self.prefix.eviction_count(),
+            save_side: self.prefix.save_side_totals(),
+            tier: self.prefix_tier,
         })
+    }
+
+    fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
+        let path = self.prefill_path();
+        let mut out = self
+            .prefix
+            .catalog_for_path_with_bytes(&path, |snap| (None, snap.charged_bytes()));
+        if let Some(disk) = &self.disk {
+            disk.append_catalog_entries(&mut out, self.context_limit.saturating_sub(1));
+        }
+        out
     }
 
     fn after_emit(&mut self) -> Result<()> {
