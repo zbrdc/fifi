@@ -206,9 +206,10 @@ fn level_from(value: Option<&OsStr>) -> (LevelFilter, Option<String>) {
     }
 }
 
-/// The targets of the switch: every target when unset, and a list of module paths otherwise.
-/// An entry selects itself and the paths under it at a `::` boundary, so `server` selects
-/// `server` and `server::router` and never `serverless`. An entry that is empty or carries
+/// The targets of the switch: every target when unset, and a list of crate-qualified module
+/// paths otherwise. An entry selects itself and the paths under it at a `::` boundary, so
+/// `fifi::server` selects `fifi::server` and `fifi::server::router` and never
+/// `fifi::serverless`. An entry that is empty or carries
 /// white space is an error: a filter that cannot be read must not widen the trace to
 /// everything.
 fn targets_from(value: Option<&OsStr>) -> Result<Option<Vec<String>>, String> {
@@ -1270,8 +1271,14 @@ mod tests {
             let error = targets_from(Some(OsStr::from_bytes(b"\xff"))).expect_err("non-UTF-8");
             assert!(error.contains("not UTF-8"), "{error}");
         }
-        let list = vec!["server".to_string(), "family::mem".to_string()];
+        let list = vec![
+            "server".to_string(),
+            "family::mem".to_string(),
+            "fifi::family::step::expert_store".to_string(),
+        ];
         for (target, want) in [
+            ("fifi::family::step::expert_store", true),
+            ("engine::family::step::expert_store", false),
             ("server", true),
             ("server::router", true),
             ("serverless", false),
