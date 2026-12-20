@@ -11,7 +11,10 @@
 ))]
 pub(crate) mod recipe;
 
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[cfg(any(
+    all(feature = "native-cuda", target_os = "linux"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
 pub(crate) use recipe::MuseGlimmerGgufSpec;
 
 /// GGUF `general.architecture` identifier for Muse Glimmer 1.5 checkpoints.

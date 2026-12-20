@@ -881,12 +881,18 @@ fn check_family_backend(config: &EngineConfig) -> Result<(), EngError> {
                 let _ = config;
                 Ok(())
             }
-            #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+            #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+            {
+                crate::family::step::metal_serve::check_muse_metal_backend(config.context_limit)
+            }
+            #[cfg(not(any(
+                all(feature = "native-cuda", target_os = "linux"),
+                all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+            )))]
             {
                 let _ = config;
                 Err(EngError::BadRequest(
-                    "engine config: Muse Glimmer 1.5 requires --features native-cuda on Linux"
-                        .into(),
+                    "engine config: Muse Glimmer 1.5 requires --features native-cuda on Linux or --features native-metal on Apple Silicon".into(),
                 ))
             }
         }
@@ -1079,9 +1085,12 @@ fn context_origin_of(config: &EngineConfig) -> crate::capability::effective::Ori
     }
 }
 
-// `prefix_reuse` is read only on the CUDA Linux build; the host and macOS builds never touch it.
+// `prefix_reuse` is read only on the CUDA and Metal builds; host builds never touch it.
 #[cfg_attr(
-    not(all(feature = "native-cuda", target_os = "linux")),
+    not(any(
+        all(feature = "native-cuda", target_os = "linux"),
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
     allow(unused_variables)
 )]
 fn start_muse_glimmer(
@@ -1089,6 +1098,44 @@ fn start_muse_glimmer(
     prefix_reuse: bool,
     ready_note: ReadyNote,
 ) -> Result<StartedEngine, EngError> {
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    {
+        let files =
+            crate::family::gguf_select::of_architecture(&config.model_dir, muse_glimmer::ARCH)?;
+        let checkpoint_path = files[0].path.clone();
+        let kv_cache = config
+            .kv_cache
+            .as_ref()
+            .map(|opts| opts.checked().map_err(EngError::BadRequest))
+            .transpose()?;
+        let kv_disk = kv_cache.is_some();
+        let (engine, bundle, context_limit) = crate::family::step::metal_serve::start_muse_entry(
+            &config.model_dir,
+            &config.tokenizer_dir,
+            config.context_limit,
+            prefix_reuse,
+            kv_cache,
+            ready_note,
+        )?;
+        let effective = shared_served_effective(
+            "metal",
+            crate::capability::effective::Origin::Derived,
+            "gguf",
+            &checkpoint_path,
+            context_limit,
+            context_origin_of(config),
+            prefix_reuse,
+            prefix_reuse_origin_of(config, prefix_reuse),
+            kv_disk,
+            None,
+        );
+        Ok(StartedEngine {
+            engine,
+            bundle: Arc::new(bundle),
+            context_limit,
+            effective,
+        })
+    }
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     {
         let files =
@@ -1148,7 +1195,10 @@ fn start_muse_glimmer(
             effective,
         })
     }
-    #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+    #[cfg(not(any(
+        all(feature = "native-cuda", target_os = "linux"),
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )))]
     {
         let _ = ready_note;
         check_family_backend(config)?;

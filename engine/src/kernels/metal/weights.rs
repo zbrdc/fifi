@@ -24,6 +24,50 @@ fn slice_index_in(slices: &[PageSlice], start: usize, bytes: usize) -> Option<us
         .position(|slice| start >= slice.offset && end <= slice.offset + slice.buffer.bytes())
 }
 
+/// Maps a half-split query/key row to its interleaved-RoPE source row in a GGUF tensor.
+fn uninterleave_qk_row(row: usize, head_dim: usize) -> usize {
+    let head = row / head_dim;
+    let local = row % head_dim;
+    let half = head_dim / 2;
+    let source = if local < half {
+        2 * local
+    } else {
+        2 * (local - half) + 1
+    };
+    head * head_dim + source
+}
+
+fn permute_qk_rows(
+    bytes: &[u8],
+    rows: usize,
+    head_dim: usize,
+    name: &str,
+) -> Result<Vec<u8>, EngError> {
+    if head_dim == 0 || !head_dim.is_multiple_of(2) {
+        return Err(EngError::Checkpoint(format!(
+            "{name}: query/key head dimension {head_dim} must be a positive even number"
+        )));
+    }
+    if rows == 0 || !rows.is_multiple_of(head_dim) {
+        return Err(EngError::Checkpoint(format!(
+            "{name}: {rows} rows do not hold whole {head_dim}-row query/key heads"
+        )));
+    }
+    let row_bytes = bytes.len() / rows;
+    if row_bytes == 0 || row_bytes * rows != bytes.len() {
+        return Err(EngError::Checkpoint(format!(
+            "{name}: unusable row length for a query/key row reorder"
+        )));
+    }
+    let mut out = vec![0u8; bytes.len()];
+    for row in 0..rows {
+        let source = uninterleave_qk_row(row, head_dim);
+        out[row * row_bytes..(row + 1) * row_bytes]
+            .copy_from_slice(&bytes[source * row_bytes..(source + 1) * row_bytes]);
+    }
+    Ok(out)
+}
+
 /// The tensors of one mapped GGUF file. Whole pages are wrapped into one or more zero-copy
 /// page-aligned device buffers bounded by the device's `maxBufferLength`, and each tensor's bytes
 /// are a range of its covering slice. Tensors crossing the tail partial page (or too large for a
@@ -387,6 +431,26 @@ impl MetalWeights {
         ctx: &MetalContext,
         fuses: &[GateFuse],
     ) -> Result<(), EngError> {
+        self.fuse_gates_with_qk_permute(ctx, fuses, false)
+    }
+
+    /// Like [`Self::fuse_gates`] for checkpoints whose query rows are stored in interleaved-RoPE
+    /// order (`muse-glimmer`); each query head's rows are permuted to half-split order before
+    /// the gate rows merge behind them.
+    pub(crate) fn fuse_gates_uninterleave_qk(
+        &mut self,
+        ctx: &MetalContext,
+        fuses: &[GateFuse],
+    ) -> Result<(), EngError> {
+        self.fuse_gates_with_qk_permute(ctx, fuses, true)
+    }
+
+    fn fuse_gates_with_qk_permute(
+        &mut self,
+        ctx: &MetalContext,
+        fuses: &[GateFuse],
+        permute_q: bool,
+    ) -> Result<(), EngError> {
         let map = self.map.as_ref().ok_or_else(|| {
             EngError::Checkpoint("a query/gate merge needs the mapped GGUF file".into())
         })?;
@@ -415,8 +479,30 @@ impl MetalWeights {
                     fuse.query
                 )));
             };
+            let permuted = if permute_q {
+                let q_rows = match query.dims() {
+                    [_, rows] => usize::try_from(*rows).map_err(|_| {
+                        EngError::Checkpoint(format!("tensor {} rows overflow", fuse.query))
+                    })?,
+                    _ => {
+                        return Err(EngError::Checkpoint(format!(
+                            "tensor {} is not a 2-D query",
+                            fuse.query
+                        )));
+                    }
+                };
+                Some(permute_qk_rows(
+                    q_bytes,
+                    q_rows,
+                    fuse.head_dim,
+                    &fuse.query,
+                )?)
+            } else {
+                None
+            };
+            let q_slice = permuted.as_deref().unwrap_or(q_bytes);
             let merged =
-                merge_per_head(q_bytes, g_bytes, q_bytes.len() / (rows / 2), fuse.head_dim)?;
+                merge_per_head(q_slice, g_bytes, q_slice.len() / (rows / 2), fuse.head_dim)?;
             self.dense.remove(&fuse.gate);
             self.dense.insert(
                 fuse.query.clone(),
@@ -425,6 +511,68 @@ impl MetalWeights {
                     cols,
                     encoding,
                     storage: MetalWeightStorage::Owned(ctx.upload(&merged)?),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Replaces named query/key tensors whose rows are stored in interleaved-RoPE order with
+    /// half-split resident copies.
+    pub(crate) fn uninterleave_qk_rows(
+        &mut self,
+        ctx: &MetalContext,
+        names: &[String],
+        head_dim: usize,
+    ) -> Result<(), EngError> {
+        let replacements = {
+            let map = self.map.as_ref().ok_or_else(|| {
+                EngError::Checkpoint("a query/key row reorder needs the mapped GGUF file".into())
+            })?;
+            let mut out = Vec::with_capacity(names.len());
+            for name in names {
+                let tensor = map.header().tensor(name).ok_or_else(|| {
+                    EngError::Checkpoint(format!("tensor {name} is reordered but not in the file"))
+                })?;
+                let rows = match tensor.dims() {
+                    [_, rows] => usize::try_from(*rows).map_err(|_| {
+                        EngError::Checkpoint(format!("tensor {name} rows overflow"))
+                    })?,
+                    _ => {
+                        return Err(EngError::Checkpoint(format!(
+                            "tensor {name} is not a 2-D query/key"
+                        )));
+                    }
+                };
+                let Some(weight) = self.dense.get(name) else {
+                    return Err(EngError::Checkpoint(format!(
+                        "tensor {name} is reordered but is not a resident Metal weight"
+                    )));
+                };
+                let start = tensor.abs_offset() as usize;
+                let end = start + tensor.byte_len() as usize;
+                let bytes = map.file_bytes().get(start..end).ok_or_else(|| {
+                    EngError::Checkpoint(format!("tensor {name} lies outside the mapped file"))
+                })?;
+                let permuted = permute_qk_rows(bytes, rows, head_dim, name)?;
+                out.push((
+                    name.clone(),
+                    rows,
+                    weight.cols,
+                    weight.encoding,
+                    ctx.upload(&permuted)?,
+                ));
+            }
+            out
+        };
+        for (name, rows, cols, encoding, buffer) in replacements {
+            self.dense.insert(
+                name,
+                MetalWeight {
+                    rows,
+                    cols,
+                    encoding,
+                    storage: MetalWeightStorage::Owned(buffer),
                 },
             );
         }
@@ -564,7 +712,7 @@ mod tests {
 
     use half::bf16;
 
-    use super::WeightMap;
+    use super::{WeightMap, permute_qk_rows};
     use crate::EngError;
     use crate::family::mapped_file::MappedFile;
     use crate::kernels::metal::testkit::{Rig, f32_bytes, floats};
@@ -1018,5 +1166,18 @@ mod tests {
                 "MTL_DEBUG_LAYER=1 reported validation diagnostics: {stderr}"
             );
         }
+    }
+
+    #[test]
+    fn permute_qk_rows_restores_half_split_order_per_head() {
+        let rows = 16usize;
+        let head_dim = 8usize;
+        let source: Vec<u8> = (0..rows as u8).collect();
+        let permuted =
+            permute_qk_rows(&source, rows, head_dim, "blk.0.attn_k.weight").expect("permute rows");
+        let head = &permuted[..head_dim];
+        assert_eq!(head, &[0, 2, 4, 6, 1, 3, 5, 7]);
+        assert_eq!(&permuted[head_dim..], &[8, 10, 12, 14, 9, 11, 13, 15]);
+        assert!(permute_qk_rows(&source, 15, head_dim, "x").is_err());
     }
 }

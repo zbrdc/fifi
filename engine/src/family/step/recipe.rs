@@ -73,7 +73,6 @@ pub(crate) enum Site {
     /// [`Model::eps`] (e.g. sandwich post-norm checkpoints with distinct pre/post epsilons).
     /// When `scale` is `Some`, the feed-forward half scales its summed rows and writes the other
     /// plane; when `None`, it adds the normed branch rows directly.
-    #[cfg(feature = "native-cuda")]
     PostNorm {
         post: [String; 2],
         scale: Option<String>,
@@ -411,7 +410,6 @@ impl Layer {
             #[cfg(feature = "native-cuda")]
             Site::Mixed { halves } => names.extend(halves.iter().flatten().cloned()),
             Site::Gated { halves } => names.extend(halves.iter().flatten().cloned()),
-            #[cfg(feature = "native-cuda")]
             Site::PostNorm { post, scale, .. } => {
                 names.extend(post.iter().cloned());
                 names.extend(scale.iter().cloned());
@@ -591,6 +589,7 @@ impl Layer {
                     .try_for_each(|matrix| map.native(matrix).map(drop))?;
                 halves.iter().map(|half| &half[0]).collect()
             }
+            Site::PostNorm { post, scale, .. } => post.iter().chain(scale.iter()).collect(),
             Site::DepthAttention {
                 queries: [None, None],
                 seal: false,
@@ -1353,10 +1352,13 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
         let (core, io, h) = (m.core(), m.io(false), m.hidden());
         let cur = &core.resid[core.cur.get()];
         let (x, delta) = match &layer.site {
-            Site::Plain => {
+            Site::Plain | Site::PostNorm { .. } => {
                 let branch = match half {
                     Half::Mixer => None,
-                    Half::Forward => Some(D::buffer_range(&core.mix_out, 0, n * h * 4)?),
+                    Half::Forward if matches!(layer.site, Site::Plain) => {
+                        Some(D::buffer_range(&core.mix_out, 0, n * h * 4)?)
+                    }
+                    Half::Forward => None,
                 };
                 (D::buffer_range(cur, 0, n * h * 4)?, branch)
             }
@@ -1480,6 +1482,29 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                 let out = D::buffer_range(&core.resid[next], 0, len * 4)?;
                 let x = D::buffer_range(&core.resid[cur], 0, len * 4)?;
                 site::add(&io, out, x, D::buffer_range(branch, 0, len * 4)?, len)?;
+                core.cur.set(next);
+            }
+            Site::PostNorm { post, scale, eps } => {
+                if scale.is_some() {
+                    return unsupported(
+                        m.family(),
+                        "a scaled post-norm residual site on this device",
+                    );
+                }
+                let len = n * h;
+                let normed = D::buffer_range(&core.normed, 0, len * 4)?;
+                let norm = Norm {
+                    d: h,
+                    eps: eps.unwrap_or_else(|| m.eps()),
+                    x: D::buffer_range(branch, 0, len * 4)?,
+                    delta: None,
+                    weight: D::range_slice(io.raw(&post[half as usize])?, 0, h * 4)?,
+                };
+                let q8_out = D::buffer_range(&core.normed_q8, 0, q8(h, n))?;
+                io.norm_f32(n, norm, normed, q8_out)?;
+                let x = D::buffer_range(&core.resid[cur], 0, len * 4)?;
+                let out = D::buffer_range(&core.resid[next], 0, len * 4)?;
+                site::add(&io, out, x, normed, len)?;
                 core.cur.set(next);
             }
             Site::Gated { .. } => {

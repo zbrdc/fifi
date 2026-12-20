@@ -386,7 +386,6 @@ mod native_recipe {
 
         /// Shared `LoopStep` layer list: gated rotary/NoPE attention with QK-norm, unscaled
         /// sandwich post-norms (`post_norm_eps`), and dense SwiGLU FFN.
-        #[cfg(feature = "native-cuda")]
         pub(crate) fn layers(&self) -> Vec<crate::family::step::recipe::Layer> {
             use crate::family::step::{
                 attend::Scoring,

@@ -24,6 +24,7 @@ use super::walk;
 use crate::EngError;
 use crate::family::flint::recipe::{ARCH as FLINT_ARCH, FlintGgufSpec};
 use crate::family::kv_format::{KvFormat, KvRowShape};
+use crate::family::muse_glimmer::{ARCH as MUSE_GLIMMER_ARCH, MuseGlimmerGgufSpec};
 use crate::family::qwen::recipe as qwen_recipe;
 use crate::family::session::{Kept, TokenStepper};
 use crate::family::yarn_policy::{self, YarnPolicy};
@@ -37,6 +38,12 @@ const GGUF_MAX_HEADER_BYTES: u64 = 128 << 20;
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn normalize_embed_row(row: &mut [f32], eps: Option<f32>) {
+    if let Some(eps) = eps {
+        crate::family::step::embed_norm::norm_embed_rows(row, row.len(), eps);
+    }
 }
 
 fn read_f32(buffer: &MetalBuffer, count: usize) -> Result<Vec<f32>, EngError> {
@@ -86,6 +93,9 @@ pub(crate) struct MetalStepRunner {
     hidden: usize,
     vocab: usize,
     eps: f32,
+    embed_norm_eps: Option<f32>,
+    logit_scale: Option<f32>,
+    final_softcap: Option<f32>,
     max_chunk: usize,
     cache_rows: usize,
     family: &'static str,
@@ -314,6 +324,9 @@ impl MetalStepRunner {
             hidden: s.hidden,
             vocab: s.vocab,
             eps: s.eps,
+            embed_norm_eps: None,
+            logit_scale: None,
+            final_softcap: None,
             max_chunk,
             cache_rows,
             family: model.family,
@@ -485,9 +498,168 @@ impl MetalStepRunner {
             hidden: spec.hidden,
             vocab: spec.vocab,
             eps: spec.eps,
+            embed_norm_eps: None,
+            logit_scale: None,
+            final_softcap: None,
             max_chunk,
             cache_rows,
             family: FLINT_ARCH,
+            snapshot_shape,
+            position_encoding,
+            weights_hex,
+            streaming_restore: None,
+        };
+
+        runner.finish_open()
+    }
+
+    /// Opens a Muse Glimmer 1.5 GGUF (`muse-glimmer`) zero-copy on Metal through the shared
+    /// `Layer` recipe: mixed sliding-window/full NoPE attention, gated QK-normed queries, dense
+    /// SwiGLU FFN, sandwich post-norms, NormedEmbedding, and logit scale/softcap.
+    pub(crate) fn open_gguf_muse(
+        path: &Path,
+        cache_rows: usize,
+        max_chunk: usize,
+    ) -> Result<Self, EngError> {
+        if cache_rows == 0 || max_chunk == 0 {
+            return Err(EngError::BadRequest(format!(
+                "MetalStepRunner requires positive cache_rows ({cache_rows}) and max_chunk ({max_chunk})"
+            )));
+        }
+        let ctx = MetalContext::new()?;
+        let map = WeightMap::open(&ctx, path, GGUF_MAX_HEADER_BYTES)?;
+        let weights_bytes = ctx.live_bytes();
+        let spec = MuseGlimmerGgufSpec::from_mapped_bytes(map.header(), map.file_bytes())?;
+        if cache_rows > spec.context.saturating_add(1) {
+            return Err(EngError::BadRequest(format!(
+                "{MUSE_GLIMMER_ARCH}: requested cache_rows {cache_rows} exceeds model context {} + 1",
+                spec.context
+            )));
+        }
+        let row_splits = if cache_rows > 65_536 { 64 } else { 32 };
+        let attn_slot_dims = spec.slot_dims(row_splits);
+        let attn_slot_window = spec.slot_windows();
+        let attn_dims = attn_slot_dims.first().copied().ok_or_else(|| {
+            EngError::Checkpoint(format!("{MUSE_GLIMMER_ARCH}: block_count must be positive"))
+        })?;
+        let layers = spec.layers();
+        let weights_hex = crate::weights::sha256_hex(
+            &crate::weights::gguf_identity_digest(map.header(), path, None).map_err(|error| {
+                EngError::Checkpoint(format!(
+                    "{MUSE_GLIMMER_ARCH} metal prefix identity: {error}"
+                ))
+            })?,
+        );
+
+        let mut weights = MetalWeights::from_map(map);
+        weights.fuse_gates_uninterleave_qk(&ctx, &gate_fuses(&layers, spec.head_dim))?;
+        let k_names: Vec<String> = (0..spec.block_count)
+            .map(|i| format!("blk.{i}.attn_k.weight"))
+            .collect();
+        weights.uninterleave_qk_rows(&ctx, &k_names, spec.head_dim)?;
+
+        let alloc = Zeroed(OnMetal(&ctx));
+        let proj_w = 2 * spec.heads_q * spec.head_dim + 2 * spec.heads_kv * spec.head_dim;
+        let read_w = spec.heads_q * spec.head_dim;
+        let core = Core::new(
+            &alloc,
+            Widths {
+                rows: max_chunk,
+                hidden: spec.hidden,
+                streams: 1,
+                proj: proj_w,
+                conv: 1,
+                read: read_w,
+                product: 0,
+                vocab: spec.vocab,
+                fixup: 4,
+            },
+        )?;
+        let ffn_scratch = Some((
+            ctx.allocate(max_chunk * 2 * spec.ffn * 4)?,
+            ctx.allocate(max_chunk * spec.ffn * 4)?,
+            ctx.allocate(q8(spec.ffn, max_chunk))?,
+        ));
+        let attn_query = ctx.allocate(max_chunk * spec.heads_q * spec.head_dim * 4)?;
+        let attn_part = ctx.allocate(attn_dims.row_part_bytes(max_chunk)?)?;
+        let full_policy = YarnPolicy::unscaled(
+            MUSE_GLIMMER_ARCH,
+            spec.rot_dims,
+            f64::from(spec.freq_base),
+            spec.context,
+        )?;
+        let swa_policy = YarnPolicy::unscaled(
+            MUSE_GLIMMER_ARCH,
+            spec.rot_dims,
+            f64::from(spec.freq_base_swa),
+            spec.context,
+        )?;
+        let inv_freq = ctx.upload(&f32_bytes(&full_policy.inv_freqs_f32()))?;
+        let inv_freq_swa = Some(ctx.upload(&f32_bytes(&swa_policy.inv_freqs_f32()))?);
+        let pos_buf = ctx.upload(&0i32.to_le_bytes())?;
+        let kv_len_buf = ctx.upload(&1i32.to_le_bytes())?;
+        let attn_status = ctx.upload(&0i32.to_le_bytes())?;
+
+        let scratch_bytes = ctx.live_bytes().saturating_sub(weights_bytes);
+        let slack = max_chunk.max(16);
+        let sliding_slots = spec.sliding_per_slot(slack)?;
+        let kv_shape = KvRowShape {
+            heads_kv: spec.heads_kv as u64,
+            head_dim: spec.head_dim as u64,
+        };
+        let position_encoding = spec.position_encoding();
+        let mut layout_builder =
+            StepStateLayout::builder(cache_rows).position_encoding(position_encoding.clone());
+        for sw in sliding_slots {
+            layout_builder =
+                layout_builder.push_attention(AttentionSpec::uniform(KvFormat::F16, kv_shape, sw));
+        }
+        let state_layout = layout_builder.finalize()?;
+        let snapshot_shape = SnapshotShape::from_layout(&state_layout, 0)?;
+        let kv_bytes = state_layout.kv_slab_bytes();
+        super::metal_serve::check_metal_working_set_admission(
+            MUSE_GLIMMER_ARCH,
+            weights_bytes,
+            kv_bytes,
+            scratch_bytes,
+            cache_rows,
+            ctx.recommended_max_working_set_size()?,
+        )?;
+        let state = State::from_layout(&alloc, &state_layout)?;
+
+        let frame = MetalFrame::new(ctx.frame());
+        let runner = Self {
+            ctx,
+            frame,
+            weights,
+            layers,
+            delta_dims: None,
+            attn_dims: Some(attn_dims),
+            attn_slot_dims,
+            attn_slot_window,
+            attn_slot_swa: spec.is_swa,
+            moe: None,
+            dense_ff: Some(spec.ffn),
+            shared_ff: None,
+            ffn_scratch,
+            core,
+            state,
+            attn_query,
+            attn_part,
+            inv_freq,
+            inv_freq_swa,
+            pos_buf,
+            kv_len_buf,
+            attn_status,
+            hidden: spec.hidden,
+            vocab: spec.vocab,
+            eps: spec.eps,
+            embed_norm_eps: Some(spec.eps),
+            logit_scale: spec.logit_scale,
+            final_softcap: spec.final_logit_softcapping,
+            max_chunk,
+            cache_rows,
+            family: MUSE_GLIMMER_ARCH,
             snapshot_shape,
             position_encoding,
             weights_hex,
@@ -820,6 +992,9 @@ impl MetalStepRunner {
             hidden,
             vocab,
             eps,
+            embed_norm_eps: None,
+            logit_scale: None,
+            final_softcap: None,
             max_chunk,
             cache_rows,
             family: "mellum",
@@ -1321,9 +1496,10 @@ impl MetalStepRunner {
             let n = chunk.len();
             let mut host_rows = Vec::with_capacity(n * self.hidden);
             for &tok in chunk {
-                let row =
+                let mut row =
                     self.weights
                         .dequantize_row(self.family, "token_embd.weight", tok as usize)?;
+                normalize_embed_row(&mut row, self.embed_norm_eps);
                 host_rows.extend_from_slice(&row);
             }
             if n == 1 {
@@ -1348,9 +1524,10 @@ impl MetalStepRunner {
                 self.family, self.cache_rows
             )));
         }
-        let row = self
-            .weights
-            .dequantize_row(self.family, "token_embd.weight", token as usize)?;
+        let mut row =
+            self.weights
+                .dequantize_row(self.family, "token_embd.weight", token as usize)?;
+        normalize_embed_row(&mut row, self.embed_norm_eps);
         self.pos_buf.write(0, &(pos as i32).to_le_bytes())?;
         self.kv_len_buf
             .write(0, &((pos + 1) as i32).to_le_bytes())?;
@@ -1372,7 +1549,17 @@ impl MetalStepRunner {
         }
         self.frame.drain()?;
         self.check_status_words()?;
-        let logits = read_f32(&self.core.logits, self.vocab)?;
+        let mut logits = read_f32(&self.core.logits, self.vocab)?;
+        if let Some(scale) = self.logit_scale {
+            for logit in &mut logits {
+                *logit *= scale;
+            }
+        }
+        if let Some(cap) = self.final_softcap {
+            for logit in &mut logits {
+                *logit = cap * (*logit / cap).tanh();
+            }
+        }
         if let Some((idx, &val)) = logits.iter().enumerate().find(|(_, v)| !v.is_finite()) {
             return Err(EngError::Backend {
                 operation: "metal decode logits",
@@ -3173,5 +3360,248 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert_eq!(diff, 0.0, "fallback logits must match cold bit-for-bit");
+    }
+
+    fn write_synthetic_muse_gguf(path: &Path) {
+        let hidden = 128usize;
+        let ffn = 128usize;
+        let vocab = 32usize;
+        let head_dim = 128usize;
+        let hq = 2usize;
+        let hkv = 1usize;
+
+        struct Tensor {
+            name: String,
+            dims: Vec<u64>,
+            ggml_type: u32,
+            data: Vec<u8>,
+        }
+        let tensors = std::cell::RefCell::new(Vec::new());
+        let add_f32 = |name: String, dims: Vec<u64>, vals: &[f32]| {
+            tensors.borrow_mut().push(Tensor {
+                name,
+                dims,
+                ggml_type: 0,
+                data: f32_bytes(vals),
+            });
+        };
+        let add_q8 = |name: String, dims: Vec<u64>, seed: u64| {
+            let cols = dims[0] as usize;
+            let rows: usize = dims[1..].iter().map(|&d| d as usize).product();
+            tensors.borrow_mut().push(Tensor {
+                name,
+                dims,
+                ggml_type: 8,
+                data: make_quant_bytes(MetalQuantType::Q80, rows, cols, seed),
+            });
+        };
+        add_q8(
+            "token_embd.weight".into(),
+            vec![hidden as u64, vocab as u64],
+            11,
+        );
+        add_q8(
+            "output.weight".into(),
+            vec![hidden as u64, vocab as u64],
+            12,
+        );
+        let ones_h: Vec<f32> = vec![1.0; hidden];
+        let ones_d: Vec<f32> = vec![1.0; head_dim];
+        add_f32("output_norm.weight".into(), vec![hidden as u64], &ones_h);
+        for idx in 0..2usize {
+            let stem = format!("blk.{idx}");
+            let base = 100 + idx as u64 * 20;
+            add_f32(
+                format!("{stem}.attn_norm.weight"),
+                vec![hidden as u64],
+                &ones_h,
+            );
+            add_f32(
+                format!("{stem}.ffn_norm.weight"),
+                vec![hidden as u64],
+                &ones_h,
+            );
+            add_f32(
+                format!("{stem}.post_attention_norm.weight"),
+                vec![hidden as u64],
+                &ones_h,
+            );
+            add_f32(
+                format!("{stem}.post_ffw_norm.weight"),
+                vec![hidden as u64],
+                &ones_h,
+            );
+            add_q8(
+                format!("{stem}.attn_q.weight"),
+                vec![hidden as u64, (hq * head_dim) as u64],
+                base + 1,
+            );
+            add_q8(
+                format!("{stem}.attn_k.weight"),
+                vec![hidden as u64, (hkv * head_dim) as u64],
+                base + 2,
+            );
+            add_q8(
+                format!("{stem}.attn_v.weight"),
+                vec![hidden as u64, (hkv * head_dim) as u64],
+                base + 3,
+            );
+            add_q8(
+                format!("{stem}.attn_gate.weight"),
+                vec![hidden as u64, (hq * head_dim) as u64],
+                base + 4,
+            );
+            add_q8(
+                format!("{stem}.attn_output.weight"),
+                vec![(hq * head_dim) as u64, hidden as u64],
+                base + 5,
+            );
+            add_f32(
+                format!("{stem}.attn_q_norm.weight"),
+                vec![head_dim as u64],
+                &ones_d,
+            );
+            add_f32(
+                format!("{stem}.attn_k_norm.weight"),
+                vec![head_dim as u64],
+                &ones_d,
+            );
+            add_q8(
+                format!("{stem}.ffn_gate.weight"),
+                vec![hidden as u64, ffn as u64],
+                base + 6,
+            );
+            add_q8(
+                format!("{stem}.ffn_up.weight"),
+                vec![hidden as u64, ffn as u64],
+                base + 7,
+            );
+            add_q8(
+                format!("{stem}.ffn_down.weight"),
+                vec![ffn as u64, hidden as u64],
+                base + 8,
+            );
+        }
+
+        let mut kv = Vec::new();
+        let mut nkv = 0usize;
+        macro_rules! kv_str {
+            ($key:expr, $value:expr) => {{
+                write_kv_str(&mut kv, $key, $value);
+                nkv += 1;
+            }};
+        }
+        macro_rules! kv_u32 {
+            ($key:expr, $value:expr) => {{
+                write_kv_u32(&mut kv, $key, $value);
+                nkv += 1;
+            }};
+        }
+        macro_rules! kv_f32 {
+            ($key:expr, $value:expr) => {{
+                write_kv_f32(&mut kv, $key, $value);
+                nkv += 1;
+            }};
+        }
+        kv_str!("general.architecture", "muse-glimmer");
+        kv_u32!("muse-glimmer.block_count", 2);
+        kv_u32!("muse-glimmer.embedding_length", hidden as u32);
+        kv_u32!("muse-glimmer.feed_forward_length", ffn as u32);
+        kv_u32!("muse-glimmer.attention.head_count", hq as u32);
+        kv_u32!("muse-glimmer.attention.head_count_kv", hkv as u32);
+        kv_u32!("muse-glimmer.attention.key_length", head_dim as u32);
+        kv_u32!("muse-glimmer.attention.value_length", head_dim as u32);
+        kv_f32!("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5);
+        kv_f32!("muse-glimmer.attention.post_norm_rms_epsilon", 1e-8);
+        kv_f32!("muse-glimmer.rope.freq_base", 500_000.0);
+        kv_f32!("muse-glimmer.rope.freq_base_swa", 500_000.0);
+        kv_u32!("muse-glimmer.rope.dimension_count", head_dim as u32);
+        kv_u32!("muse-glimmer.context_length", 64);
+        kv_u32!("muse-glimmer.attention.sliding_window", 8);
+        write_gguf_str(&mut kv, "muse-glimmer.attention.sliding_window_pattern");
+        kv.extend_from_slice(&9u32.to_le_bytes());
+        kv.extend_from_slice(&7u32.to_le_bytes());
+        kv.extend_from_slice(&2u64.to_le_bytes());
+        kv.extend_from_slice(&[1u8, 0u8]);
+        nkv += 1;
+        kv_f32!("muse-glimmer.logit_scale", 4.0);
+        kv_f32!("muse-glimmer.final_logit_softcapping", 1.0);
+        let tokens: Vec<String> = (0..vocab).map(|i| format!("t{i}")).collect();
+        write_kv_str_array(&mut kv, "tokenizer.ggml.tokens", &tokens);
+        nkv += 1;
+
+        let tensors = tensors.into_inner();
+        let mut header = Vec::new();
+        header.extend_from_slice(b"GGUF");
+        header.extend_from_slice(&3u32.to_le_bytes());
+        header.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        header.extend_from_slice(&(nkv as u64).to_le_bytes());
+        header.extend_from_slice(&kv);
+        let mut data_off = 0u64;
+        for t in &tensors {
+            write_gguf_str(&mut header, &t.name);
+            header.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
+            for &d in &t.dims {
+                header.extend_from_slice(&d.to_le_bytes());
+            }
+            header.extend_from_slice(&t.ggml_type.to_le_bytes());
+            header.extend_from_slice(&data_off.to_le_bytes());
+            data_off += (t.data.len() as u64).next_multiple_of(32);
+        }
+        let header_padded = header.len().next_multiple_of(32);
+        header.resize(header_padded, 0);
+        let mut file = std::fs::File::create(path).expect("create synthetic Muse gguf");
+        file.write_all(&header).expect("write header");
+        for t in &tensors {
+            file.write_all(&t.data).expect("write tensor");
+            let pad = t.data.len().next_multiple_of(32) - t.data.len();
+            if pad > 0 {
+                file.write_all(&vec![0u8; pad]).expect("write pad");
+            }
+        }
+        let cur_len = header.len() + data_off as usize;
+        if cur_len < 131_072 {
+            file.write_all(&vec![0u8; 131_072 - cur_len])
+                .expect("write page pad");
+        }
+        file.flush().expect("flush synthetic Muse gguf");
+    }
+
+    #[test]
+    fn metal_runner_opens_synthetic_muse_gguf_and_matches_decode_prefill() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tiny-muse.gguf");
+        write_synthetic_muse_gguf(&path);
+
+        let mut runner = MetalStepRunner::open_gguf_muse(&path, 64, 4).expect("open_gguf_muse");
+        assert_eq!(runner.vocab(), 32);
+        assert_eq!(runner.hidden(), 128);
+        assert_eq!(runner.cache_rows(), 64);
+
+        let prompt = [3u32, 17, 2, 9];
+        let mut seq_last = Vec::new();
+        for (pos, &tok) in prompt.iter().enumerate() {
+            seq_last = runner.decode_logits(tok, pos).expect("seq decode");
+        }
+        assert_eq!(seq_last.len(), 32);
+        for &logit in &seq_last {
+            assert!(logit.is_finite(), "non-finite logit {logit}");
+            assert!(logit.abs() <= 1.0 + 1e-4, "softcap missed: {logit}");
+        }
+
+        runner.reset().expect("reset");
+        let mut stepper = MetalTokenStepper::new(runner);
+        stepper.feed_rows(&prompt[..3]).expect("stepper feed_rows");
+        let prefill_last = stepper.logits(prompt[3]).expect("stepper logits");
+        let max_diff = prefill_last
+            .iter()
+            .zip(&seq_last)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff <= 1e-3,
+            "prefill+decode vs sequential decode max_diff={max_diff}"
+        );
+        stepper.reset().expect("stepper reset");
     }
 }
