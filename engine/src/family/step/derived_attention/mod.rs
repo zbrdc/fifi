@@ -7,6 +7,7 @@
 //! rows come from the caller, so the reference owns no state geometry and assumes nothing about
 //! placement or logical visits.
 
+pub(crate) mod fast_linear;
 #[cfg(test)]
 mod tests;
 

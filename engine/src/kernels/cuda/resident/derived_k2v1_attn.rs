@@ -1,0 +1,156 @@
+//! Safe launch wrapper for the native CUDA code-domain `DerivedStore` `K2V1` attention reader.
+
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "staged code-domain DerivedStore K2V1 reader pending serving integration"
+    )
+)]
+
+use std::ffi::c_int;
+
+use crate::EngError;
+use crate::kernels::cuda::context::{
+    Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
+};
+use crate::kernels::cuda::native::resident::derived_k2v1_attn::{
+    DerivedK2v1DataRaw, DerivedK2v1Ints, derived_k2v1_attn_launch,
+};
+
+pub(crate) const MIN_HEAD_DIM: usize = 32;
+pub(crate) const MAX_HEAD_DIM: usize = 256;
+pub(crate) const MAX_SPLITS: usize = 64;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DerivedK2v1Shape {
+    pub(crate) head_dim: usize,
+    pub(crate) rows: usize,
+    pub(crate) k_row_words: usize,
+    pub(crate) v_row_words: usize,
+    pub(crate) n_splits: usize,
+    pub(crate) scale: f32,
+}
+
+pub(crate) struct DerivedK2v1Data<'a> {
+    pub(crate) q: DeviceRange<'a>,
+    pub(crate) k_packed: DeviceRange<'a>,
+    pub(crate) k_inv8: DeviceRange<'a>,
+    pub(crate) k_aux: DeviceRange<'a>,
+    pub(crate) v_packed: DeviceRange<'a>,
+    pub(crate) v_inv8: DeviceRange<'a>,
+    pub(crate) v_aux: DeviceRange<'a>,
+    pub(crate) out_m: DeviceRange<'a>,
+    pub(crate) out_l: DeviceRange<'a>,
+    pub(crate) out_v: DeviceRange<'a>,
+    pub(crate) status: DeviceRange<'a>,
+}
+
+fn rule(detail: &str) -> EngError {
+    EngError::BadRequest(format!("derived_k2v1_attn: {detail}"))
+}
+
+fn to_int(v: usize) -> Result<c_int, EngError> {
+    c_int::try_from(v).map_err(|_| rule("integer argument exceeds i32::MAX"))
+}
+
+impl CudaContext {
+    /// Launches `shape.n_splits` blocks evaluating one fitted `(K, V)` `DerivedPage` pair strictly
+    /// in the packed code domain using the `V`-transform linearity identity.
+    pub(crate) fn derived_k2v1_attn(
+        &self,
+        stream: &DeviceStream,
+        shape: DerivedK2v1Shape,
+        data: DerivedK2v1Data<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        if !shape.head_dim.is_multiple_of(MIN_HEAD_DIM)
+            || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&shape.head_dim)
+            || shape.rows == 0
+            || shape.k_row_words == 0
+            || shape.v_row_words < 2
+            || !(1..=MAX_SPLITS.min(shape.rows)).contains(&shape.n_splits)
+            || !shape.scale.is_finite()
+            || shape.scale <= 0.0
+        {
+            return Err(rule("invalid derived_k2v1_attn shape"));
+        }
+        let q_bytes = shape.head_dim * 4;
+        let kp_bytes = shape
+            .rows
+            .checked_mul(shape.k_row_words)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| rule("k_packed span overflow"))?;
+        let vp_bytes = shape
+            .rows
+            .checked_mul(shape.v_row_words)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| rule("v_packed span overflow"))?;
+        let inv_bytes = shape.head_dim * shape.head_dim;
+        let aux_bytes = 3 * shape.head_dim * 4;
+        let sp_bytes = shape.n_splits * 4;
+        let out_v_bytes = shape.n_splits * shape.head_dim * 4;
+        require_fit("q", &data.q, q_bytes, 4)?;
+        require_fit("k_packed", &data.k_packed, kp_bytes, 4)?;
+        require_fit("k_inv8", &data.k_inv8, inv_bytes, 1)?;
+        require_fit("k_aux", &data.k_aux, aux_bytes, 4)?;
+        require_fit("v_packed", &data.v_packed, vp_bytes, 4)?;
+        require_fit("v_inv8", &data.v_inv8, inv_bytes, 1)?;
+        require_fit("v_aux", &data.v_aux, aux_bytes, 4)?;
+        require_fit("out_m", &data.out_m, sp_bytes, 4)?;
+        require_fit("out_l", &data.out_l, sp_bytes, 4)?;
+        require_fit("out_v", &data.out_v, out_v_bytes, 4)?;
+        require_fit("status", &data.status, 4, 4)?;
+
+        let writes = [
+            Claim::of("out_m", &data.out_m, sp_bytes),
+            Claim::of("out_l", &data.out_l, sp_bytes),
+            Claim::of("out_v", &data.out_v, out_v_bytes),
+            Claim::of("status", &data.status, 4),
+        ];
+        let reads = [
+            Claim::of("q", &data.q, q_bytes),
+            Claim::of("k_packed", &data.k_packed, kp_bytes),
+            Claim::of("k_inv8", &data.k_inv8, inv_bytes),
+            Claim::of("k_aux", &data.k_aux, aux_bytes),
+            Claim::of("v_packed", &data.v_packed, vp_bytes),
+            Claim::of("v_inv8", &data.v_inv8, inv_bytes),
+            Claim::of("v_aux", &data.v_aux, aux_bytes),
+        ];
+        for (wi, w) in writes.iter().enumerate() {
+            for r in &reads {
+                require_apart(w, r)?;
+            }
+            for w2 in &writes[wi + 1..] {
+                require_apart(w, w2)?;
+            }
+        }
+        let raw = DerivedK2v1DataRaw {
+            q: self.raw_range(&data.q)?,
+            k_packed: self.raw_range(&data.k_packed)?,
+            k_inv8: self.raw_range(&data.k_inv8)?,
+            k_aux: self.raw_range(&data.k_aux)?,
+            v_packed: self.raw_range(&data.v_packed)?,
+            v_inv8: self.raw_range(&data.v_inv8)?,
+            v_aux: self.raw_range(&data.v_aux)?,
+            out_m: self.raw_range(&data.out_m)?,
+            out_l: self.raw_range(&data.out_l)?,
+            out_v: self.raw_range(&data.out_v)?,
+            status: self.raw_range(&data.status)?,
+            ints: DerivedK2v1Ints {
+                head_dim: to_int(shape.head_dim)?,
+                rows: to_int(shape.rows)?,
+                k_row_words: to_int(shape.k_row_words)?,
+                v_row_words: to_int(shape.v_row_words)?,
+                n_splits: to_int(shape.n_splits)?,
+                scale: shape.scale,
+            },
+        };
+        self.launch_on(stream, move |raw_stream| {
+            derived_k2v1_attn_launch(raw_stream, raw)
+        })
+    }
+}
+
+#[cfg(all(test, feature = "native-cuda"))]
+mod tests;
