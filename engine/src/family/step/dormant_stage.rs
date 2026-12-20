@@ -5617,8 +5617,8 @@ fn profile_for(k_format: KvFormat, v_format: Option<KvFormat>) -> ParkProfile {
 #[cfg(feature = "native-cuda")]
 fn park_key_cache_config_digest(layout: &BlockPlaneLayout) -> [u8; 32] {
     let mut cfg_hasher = crate::digest::FastSha256::new();
-    cfg_hasher.update(encode_kv_format_tag(layout.k_format()));
-    cfg_hasher.update(encode_optional_kv_format_tag(layout.v_format()));
+    cfg_hasher.update(&encode_kv_format_tag(layout.k_format()));
+    cfg_hasher.update(&encode_optional_kv_format_tag(layout.v_format()));
     cfg_hasher.update(&layout.shape().heads_kv.to_le_bytes());
     cfg_hasher.update(&layout.shape().head_dim.to_le_bytes());
     cfg_hasher.update(&(layout.capacity() as u64).to_le_bytes());
@@ -9629,7 +9629,10 @@ mod cuda_tests {
         )
         .expect("open layer1");
         let payload = vec![0x5Au8; stride];
-        let digest: [u8; 32] = Sha256::digest(&payload).into();
+        let digest: [u8; 32] = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(&payload).into()
+        };
         layer0
             .write_block(0, [1u8; 32], 128, &payload, &digest)
             .expect("write layer0");
