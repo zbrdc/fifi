@@ -119,10 +119,10 @@ pub(in crate::kernels::cuda) fn derived_k2v1_attn_launch(
     let out_v_need = product(&[splits, hd, 4])?;
     if !(fits_aligned(&io.q, q_need, 4)
         && fits_aligned(&io.k_packed, kp_need, 4)
-        && fits_aligned(&io.k_inv8, inv_need, 1)
+        && fits_aligned(&io.k_inv8, inv_need, 4)
         && fits_aligned(&io.k_aux, aux_need, 4)
         && fits_aligned(&io.v_packed, vp_need, 4)
-        && fits_aligned(&io.v_inv8, inv_need, 1)
+        && fits_aligned(&io.v_inv8, inv_need, 4)
         && fits_aligned(&io.v_aux, aux_need, 4)
         && fits_aligned(&io.out_m, sp_need, 4)
         && fits_aligned(&io.out_l, sp_need, 4)

@@ -20,7 +20,7 @@ use crate::kernels::cuda::native::resident::derived_k2v1_attn::{
 
 pub(crate) const MIN_HEAD_DIM: usize = 32;
 pub(crate) const MAX_HEAD_DIM: usize = 256;
-pub(crate) const MAX_SPLITS: usize = 64;
+pub(crate) const MAX_SPLITS: usize = 256;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DerivedK2v1Shape {
@@ -92,10 +92,10 @@ impl CudaContext {
         let out_v_bytes = shape.n_splits * shape.head_dim * 4;
         require_fit("q", &data.q, q_bytes, 4)?;
         require_fit("k_packed", &data.k_packed, kp_bytes, 4)?;
-        require_fit("k_inv8", &data.k_inv8, inv_bytes, 1)?;
+        require_fit("k_inv8", &data.k_inv8, inv_bytes, 4)?;
         require_fit("k_aux", &data.k_aux, aux_bytes, 4)?;
         require_fit("v_packed", &data.v_packed, vp_bytes, 4)?;
-        require_fit("v_inv8", &data.v_inv8, inv_bytes, 1)?;
+        require_fit("v_inv8", &data.v_inv8, inv_bytes, 4)?;
         require_fit("v_aux", &data.v_aux, aux_bytes, 4)?;
         require_fit("out_m", &data.out_m, sp_bytes, 4)?;
         require_fit("out_l", &data.out_l, sp_bytes, 4)?;

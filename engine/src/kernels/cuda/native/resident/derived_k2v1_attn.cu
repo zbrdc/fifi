@@ -1,5 +1,12 @@
 /* Native CUDA code-domain attention kernel for KVQ DerivedPages (K2V1 and general 0..=8-bit
  * non-increasing component allocations). Compiled in regular CUDA_SOURCES (NO `-use_fast_math`).
+ *
+ * Optimized v2 (mirrors the measured 5.39x M4 Max Metal win):
+ * - Parallel aux validation + warp-scan bit offsets (zero tid==0 256-iter serial loop).
+ * - Shared q_s[D] cache + parallel warp-reduced q_bias (zero tid==0 512-iter loop).
+ * - 8-warp char4-vectorized Phase 0 (k_inv8) and Phase 2 (v_inv8) matvecs reusing u_warp
+ *   (4-byte aligned k_inv8/v_inv8, D multiple of 32).
+ * - Supports n_splits in 1..=256.
  */
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -18,7 +25,7 @@ constexpr int kWarps = 8;
 constexpr int kThreads = kWarp * kWarps;  // 256
 constexpr int kMaxDim = 256;
 constexpr int kMaxSteps = kMaxDim / kWarp;  // 8
-constexpr int kMaxSplits = 64;
+constexpr int kMaxSplits = 256;
 constexpr int kStatusInvalidStepState = 4;
 
 struct Args {
@@ -45,15 +52,32 @@ __device__ inline uint32_t read_code(const uint32_t *row, int bit_off, int bits)
     return u & ((1u << bits) - 1u);
 }
 
+__device__ inline unsigned int warp_inclusive_sum(unsigned int v, int lane) {
+#pragma unroll
+    for (int off = 1; off < kWarp; off <<= 1) {
+        const unsigned int n = __shfl_up_sync(0xffffffffu, v, off);
+        if (lane >= off) v += n;
+    }
+    return v;
+}
+
+__device__ inline float warp_sum(float v) {
+#pragma unroll
+    for (int off = kWarp / 2; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    return v;
+}
+
 __global__ void derived_k2v1_attn_k(Args a) {
     const int split = blockIdx.x;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int D = a.head_dim;
+    const int D4 = D >> 2;
     const int steps = D >> 5;
 
-    // Static shared footprint at kMaxDim=256, kWarps=8: 13,948 B (~13.6 KiB, < 48 KiB default).
+    // Static shared footprint at kMaxDim=256, kWarps=8: 15,132 B (~14.8 KiB, < 48 KiB default).
+    __shared__ float q_s[kMaxDim];
     __shared__ float w_k[kMaxDim];
     __shared__ float off_k[kMaxDim];
     __shared__ float off_v[kMaxDim];
@@ -61,98 +85,155 @@ __global__ void derived_k2v1_attn_k(Args a) {
     __shared__ uint16_t bit_off_v[kMaxDim];
     __shared__ uint8_t bits_k[kMaxDim];
     __shared__ uint8_t bits_v[kMaxDim];
+    __shared__ unsigned int k_warp_sum[kWarps];
+    __shared__ unsigned int v_warp_sum[kWarps];
+    __shared__ unsigned int k_warp_base[kWarps];
+    __shared__ unsigned int v_warp_base[kWarps];
+    __shared__ float q_bias_warp[kWarps];
     __shared__ float q_bias_s;
-    __shared__ int k_active_s, v_active_s, k_all_b2_s, v_all_b1_s;
+    __shared__ unsigned int k_active_s, v_active_s, k_all_b2_s, v_all_b1_s;
     __shared__ float wm[kWarps], wl[kWarps], wpg[kWarps];
     __shared__ float u_warp[kWarps][kMaxDim];
     __shared__ float shifted_v[kMaxDim];
     __shared__ float m_blk_s, l_blk_s;
 
     int bad = 0;
-    if (tid == 0) {
-        int cur_k = 0, cur_v = 0;
-        int act_k = 0, act_v = 0;
-        int seen_zk = 0, seen_zv = 0;
-        int all_b2 = 1, all_b1 = 1;
-        for (int c = 0; c < D; ++c) {
-            const float bkf = a.k_aux[2 * D + c];
-            const float bvf = a.v_aux[2 * D + c];
-            if (!isfinite(bkf) || bkf < 0.f || bkf > 8.f || floorf(bkf) != bkf ||
-                !isfinite(bvf) || bvf < 0.f || bvf > 8.f || floorf(bvf) != bvf) {
-                bad = 1;
-                break;
-            }
-            const uint8_t bk = (uint8_t)bkf;
-            const uint8_t bv = (uint8_t)bvf;
-            if (bk == 0) {
-                seen_zk = 1;
-            } else {
-                if (seen_zk) {
-                    bad = 1;
-                    break;
-                }
-                act_k = c + 1;
-                if (bk != 2) all_b2 = 0;
-            }
-            if (bv == 0) {
-                seen_zv = 1;
-            } else {
-                if (seen_zv) {
-                    bad = 1;
-                    break;
-                }
-                act_v = c + 1;
-                if (bv != 1) all_b1 = 0;
-            }
-            bits_k[c] = bk;
-            bits_v[c] = bv;
-            bit_off_k[c] = (uint16_t)cur_k;
-            bit_off_v[c] = (uint16_t)cur_v;
-            off_k[c] = bk == 0 ? 0.f : (0.5f - (float)(1u << (bk - 1)));
-            off_v[c] = bv == 0 ? 0.f : (0.5f - (float)(1u << (bv - 1)));
-            cur_k += bk;
-            cur_v += bv;
+    unsigned int bk_my = 0u;
+    unsigned int bv_my = 0u;
+    if (tid < D) {
+        q_s[tid] = a.q[tid];
+        const float bkf = a.k_aux[2 * D + tid];
+        const float bvf = a.v_aux[2 * D + tid];
+        if (!isfinite(bkf) || bkf < 0.f || bkf > 8.f || floorf(bkf) != bkf ||
+            !isfinite(bvf) || bvf < 0.f || bvf > 8.f || floorf(bvf) != bvf) {
+            bad = 1;
+        } else {
+            bk_my = (unsigned int)bkf;
+            bv_my = (unsigned int)bvf;
+            bits_k[tid] = (uint8_t)bk_my;
+            bits_v[tid] = (uint8_t)bv_my;
+            off_k[tid] = bk_my == 0u ? 0.f : (0.5f - (float)(1u << (bk_my - 1u)));
+            off_v[tid] = bv_my == 0u ? 0.f : (0.5f - (float)(1u << (bv_my - 1u)));
         }
-        if ((cur_k + 31) / 32 > a.k_row_words || (cur_v + 31) / 32 + 1 > a.v_row_words) bad = 1;
-        k_active_s = act_k;
-        v_active_s = act_v;
-        k_all_b2_s = all_b2;
-        v_all_b1_s = all_b1;
+    }
+    const unsigned int bk_inc = warp_inclusive_sum(bk_my, lane);
+    const unsigned int bv_inc = warp_inclusive_sum(bv_my, lane);
+    const unsigned int bk_ex = bk_inc - bk_my;
+    const unsigned int bv_ex = bv_inc - bv_my;
+    if (lane == kWarp - 1) {
+        k_warp_sum[warp] = bk_inc;
+        v_warp_sum[warp] = bv_inc;
     }
     if (__syncthreads_or(bad)) {
         if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
         return;
     }
 
-    const int k_active = k_active_s;
-    const int v_active = v_active_s;
-    const int k_all_b2 = k_all_b2_s;
-    const int v_all_b1 = v_all_b1_s;
-
-    // Phase 0: compute w_k[c] = aux_k[c] * sum_i inv8_k[i * D + c] * q[i] and q_bias.
-    for (int c = tid; c < D; c += kThreads) {
-        if (c < k_active) {
-            float acc = 0.f;
-#pragma unroll 4
-            for (int i = 0; i < D; ++i) {
-                const float qi = a.q[i];
-                acc = __fmaf_rn((float)a.k_inv8[(size_t)i * D + c], qi, acc);
+    if (tid == 0) {
+        unsigned int ck = 0u, cv = 0u;
+        for (int w = 0; w < kWarps; ++w) {
+            k_warp_base[w] = ck;
+            v_warp_base[w] = cv;
+            if (w < steps) {
+                ck += k_warp_sum[w];
+                cv += v_warp_sum[w];
             }
-            const float wc = acc * a.k_aux[c];
-            if (!isfinite(wc)) bad = 1;
-            w_k[c] = wc;
-        } else {
-            w_k[c] = 0.f;
+        }
+        if ((ck + 31u) / 32u > (unsigned int)a.k_row_words ||
+            (cv + 31u) / 32u + 1u > (unsigned int)a.v_row_words) {
+            bad = 1;
+        }
+        k_active_s = 0u;
+        v_active_s = 0u;
+        k_all_b2_s = 1u;
+        v_all_b1_s = 1u;
+    }
+    if (__syncthreads_or(bad)) {
+        if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+
+    if (tid < D) {
+        bit_off_k[tid] = (uint16_t)(k_warp_base[warp] + bk_ex);
+        bit_off_v[tid] = (uint16_t)(v_warp_base[warp] + bv_ex);
+        if (tid > 0) {
+            if (bk_my > 0u && bits_k[tid - 1] == 0u) bad = 1;
+            if (bv_my > 0u && bits_v[tid - 1] == 0u) bad = 1;
+        }
+        if (bk_my > 0u) {
+            atomicMax(&k_active_s, (unsigned int)(tid + 1));
+            if (bk_my != 2u) atomicExch(&k_all_b2_s, 0u);
+        }
+        if (bv_my > 0u) {
+            atomicMax(&v_active_s, (unsigned int)(tid + 1));
+            if (bv_my != 1u) atomicExch(&v_all_b1_s, 0u);
         }
     }
+    if (__syncthreads_or(bad)) {
+        if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+
+    const int k_active = (int)k_active_s;
+    const int v_active = (int)v_active_s;
+    const int k_all_b2 = (int)k_all_b2_s;
+    const int v_all_b1 = (int)v_all_b1_s;
+
+    // Phase 0: 8-warp char4-coalesced k_inv8^T * q matvec reusing u_warp.
+    const int i_lo = (warp * D) / kWarps;
+    const int i_hi = ((warp + 1) * D) / kWarps;
+    const char4 *k_inv4 = reinterpret_cast<const char4 *>(a.k_inv8);
+    for (int c4 = lane; c4 < D4; c4 += kWarp) {
+        const int c0 = c4 << 2;
+        if (c0 < k_active) {
+            float ax = 0.f, ay = 0.f, az = 0.f, aw = 0.f;
+#pragma unroll 4
+            for (int i = i_lo; i < i_hi; ++i) {
+                const float qi = q_s[i];
+                const char4 v = k_inv4[(size_t)i * D4 + c4];
+                ax = __fmaf_rn((float)v.x, qi, ax);
+                ay = __fmaf_rn((float)v.y, qi, ay);
+                az = __fmaf_rn((float)v.z, qi, az);
+                aw = __fmaf_rn((float)v.w, qi, aw);
+            }
+            u_warp[warp][c0 + 0] = ax;
+            u_warp[warp][c0 + 1] = ay;
+            u_warp[warp][c0 + 2] = az;
+            u_warp[warp][c0 + 3] = aw;
+        } else {
+            u_warp[warp][c0 + 0] = 0.f;
+            u_warp[warp][c0 + 1] = 0.f;
+            u_warp[warp][c0 + 2] = 0.f;
+            u_warp[warp][c0 + 3] = 0.f;
+        }
+    }
+    __syncthreads();
+
+    float qb_lane = 0.f;
+    if (tid < D) {
+        qb_lane = q_s[tid] * a.k_aux[D + tid];
+        if (tid < k_active) {
+            float sum = 0.f;
+#pragma unroll
+            for (int w = 0; w < kWarps; ++w) sum += u_warp[w][tid];
+            const float wc = sum * a.k_aux[tid];
+            if (!isfinite(wc)) bad = 1;
+            w_k[tid] = wc;
+            qb_lane = __fmaf_rn(off_k[tid], wc, qb_lane);
+        } else {
+            w_k[tid] = 0.f;
+        }
+    }
+    const float qb_w = warp_sum(qb_lane);
+    if (lane == 0) q_bias_warp[warp] = qb_w;
     if (__syncthreads_or(bad)) {
         if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
         return;
     }
     if (tid == 0) {
         float qb = 0.f;
-        for (int i = 0; i < D; ++i) qb = __fmaf_rn(a.q[i], a.k_aux[D + i], qb);
-        for (int c = 0; c < k_active; ++c) qb = __fmaf_rn(off_k[c], w_k[c], qb);
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) qb += q_bias_warp[w];
         if (!isfinite(qb)) bad = 1;
         q_bias_s = qb;
     }
@@ -194,10 +275,7 @@ __global__ void derived_k2v1_attn_k(Args a) {
                 }
             }
         }
-#pragma unroll
-        for (int o = kWarp / 2; o > 0; o >>= 1)
-            dot_lane += __shfl_xor_sync(0xffffffffu, dot_lane, o);
-        const float logit = (q_bias + dot_lane) * a.scale;
+        const float logit = (q_bias + warp_sum(dot_lane)) * a.scale;
         if (!isfinite(logit)) {
             bad = 1;
             break;
@@ -252,12 +330,11 @@ __global__ void derived_k2v1_attn_k(Args a) {
         wpg[warp] = pg_sum;
     }
     for (int s = 0; s < steps; ++s) {
-        const int c = s * kWarp + lane;
-        u_warp[warp][c] = u_acc[s];
+        u_warp[warp][s * kWarp + lane] = u_acc[s];
     }
     __syncthreads();
 
-    // Phase 2: merge the 8 warps and run ONE inverse V transform per split.
+    // Phase 2: merge 8 warps and run 8-warp char4-coalesced inverse V transform.
     if (tid == 0) {
         float mb = -INFINITY;
         for (int w = 0; w < kWarps; ++w) mb = fmaxf(mb, wm[w]);
@@ -297,13 +374,34 @@ __global__ void derived_k2v1_attn_k(Args a) {
     }
     __syncthreads();
 
-    for (int i = tid; i < D; i += kThreads) {
-        float acc = lb * a.v_aux[D + i];
-        for (int c = 0; c < v_active; ++c) {
-            acc = __fmaf_rn(shifted_v[c], (float)a.v_inv8[(size_t)c * D + i], acc);
+    const int c_lo = (warp * v_active) / kWarps;
+    const int c_hi = ((warp + 1) * v_active) / kWarps;
+    const char4 *v_inv4 = reinterpret_cast<const char4 *>(a.v_inv8);
+    for (int i4 = lane; i4 < D4; i4 += kWarp) {
+        const int i0 = i4 << 2;
+        float ax = 0.f, ay = 0.f, az = 0.f, aw = 0.f;
+#pragma unroll 4
+        for (int c = c_lo; c < c_hi; ++c) {
+            const float sc = shifted_v[c];
+            const char4 v = v_inv4[(size_t)c * D4 + i4];
+            ax = __fmaf_rn(sc, (float)v.x, ax);
+            ay = __fmaf_rn(sc, (float)v.y, ay);
+            az = __fmaf_rn(sc, (float)v.z, az);
+            aw = __fmaf_rn(sc, (float)v.w, aw);
         }
+        u_warp[warp][i0 + 0] = ax;
+        u_warp[warp][i0 + 1] = ay;
+        u_warp[warp][i0 + 2] = az;
+        u_warp[warp][i0 + 3] = aw;
+    }
+    __syncthreads();
+
+    if (tid < D) {
+        float acc = lb * a.v_aux[D + tid];
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) acc += u_warp[w][tid];
         if (!isfinite(acc)) bad = 1;
-        a.out_v[(size_t)split * D + i] = acc;
+        a.out_v[(size_t)split * D + tid] = acc;
     }
     if (__syncthreads_or(bad)) {
         if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
@@ -321,8 +419,9 @@ extern "C" int inference_cuda_derived_k2v1_attn_launch(
         if (in == NULL || in->q == NULL || in->k_packed == NULL || in->k_inv8 == NULL ||
             in->k_aux == NULL || in->v_packed == NULL || in->v_inv8 == NULL || in->v_aux == NULL ||
             in->out_m == NULL || in->out_l == NULL || in->out_v == NULL || in->status == NULL ||
-            !aligned_to(in->q, 4) || !aligned_to(in->k_packed, 4) || !aligned_to(in->k_aux, 4) ||
-            !aligned_to(in->v_packed, 4) || !aligned_to(in->v_aux, 4) || !aligned_to(in->out_m, 4) ||
+            !aligned_to(in->q, 4) || !aligned_to(in->k_packed, 4) || !aligned_to(in->k_inv8, 4) ||
+            !aligned_to(in->k_aux, 4) || !aligned_to(in->v_packed, 4) ||
+            !aligned_to(in->v_inv8, 4) || !aligned_to(in->v_aux, 4) || !aligned_to(in->out_m, 4) ||
             !aligned_to(in->out_l, 4) || !aligned_to(in->out_v, 4) || !aligned_to(in->status, 4)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }

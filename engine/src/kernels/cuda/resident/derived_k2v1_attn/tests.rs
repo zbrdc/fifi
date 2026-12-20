@@ -473,7 +473,7 @@ fn bench_cuda_derived_k2v1_8192() {
     }
     let ctx = CudaContext::new().expect("cuda ctx");
     let stream = ctx.stream().expect("stream");
-    let (hd, rows, splits) = (256usize, 8192usize, 32usize);
+    let (hd, rows) = (256usize, 8192usize);
     let tenant = [7u8; 32];
     let k_data = synth(rows * hd, 0x33);
     let v_data = synth(rows * hd, 0x44);
@@ -535,57 +535,101 @@ fn bench_cuda_derived_k2v1_8192() {
     let vp_dev = ctx.upload(&u32s(vp.packed_rows())).expect("vp");
     let vi_dev = ctx.upload(&i8s(v_inv8)).expect("vi");
     let va_dev = ctx.upload(&f32s(v_aux)).expect("va");
-    let om_dev = ctx.allocate(splits * 4).expect("om");
-    let ol_dev = ctx.allocate(splits * 4).expect("ol");
-    let ov_dev = ctx.allocate(splits * hd * 4).expect("ov");
+    let max_splits = 256usize;
+    let om_dev = ctx.allocate(max_splits * 4).expect("om");
+    let ol_dev = ctx.allocate(max_splits * 4).expect("ol");
+    let ov_dev = ctx.allocate(max_splits * hd * 4).expect("ov");
     let st_dev = ctx.upload(&0u32.to_le_bytes()).expect("st");
-    let shape = DerivedK2v1Shape {
-        head_dim: hd,
-        rows,
-        k_row_words: kp.row_words(),
-        v_row_words: vp.row_words(),
-        n_splits: splits,
-        scale: 1.0 / (hd as f32).sqrt(),
-    };
-    let launch = || {
-        ctx.derived_k2v1_attn(
-            &stream,
-            shape,
-            DerivedK2v1Data {
-                q: q_dev.range(0, q_dev.bytes()).expect("qr"),
-                k_packed: kp_dev.range(0, kp_dev.bytes()).expect("kpr"),
-                k_inv8: ki_dev.range(0, ki_dev.bytes()).expect("kir"),
-                k_aux: ka_dev.range(0, ka_dev.bytes()).expect("kar"),
-                v_packed: vp_dev.range(0, vp_dev.bytes()).expect("vpr"),
-                v_inv8: vi_dev.range(0, vi_dev.bytes()).expect("vir"),
-                v_aux: va_dev.range(0, va_dev.bytes()).expect("var"),
-                out_m: om_dev.range(0, om_dev.bytes()).expect("omr"),
-                out_l: ol_dev.range(0, ol_dev.bytes()).expect("olr"),
-                out_v: ov_dev.range(0, ov_dev.bytes()).expect("ovr"),
-                status: st_dev.range(0, 4).expect("str"),
-            },
-        )
-        .expect("launch");
-    };
-    for _ in 0..5 {
-        launch();
-    }
-    stream.synchronize().expect("warmup");
-    let iters = 100usize;
-    let t0 = Instant::now();
-    for _ in 0..iters {
-        launch();
-    }
-    stream.synchronize().expect("bench sync");
-    let us_per_page = (t0.elapsed().as_secs_f64() * 1e6) / (iters as f64);
     let page_bytes = kp_dev.bytes()
         + ki_dev.bytes()
         + ka_dev.bytes()
         + vp_dev.bytes()
         + vi_dev.bytes()
         + va_dev.bytes();
-    let eff_gbps = (page_bytes as f64 / 1e9) / (us_per_page / 1e6);
-    eprintln!(
-        "CUDA_BENCH_K2V1 D={hd} R={rows} splits={splits} page_bytes={page_bytes} us_per_page={us_per_page:.2} eff_gbps={eff_gbps:.2}"
-    );
+    for splits in [1usize, 8, 32, 64, 128, 256] {
+        let shape = DerivedK2v1Shape {
+            head_dim: hd,
+            rows,
+            k_row_words: kp.row_words(),
+            v_row_words: vp.row_words(),
+            n_splits: splits,
+            scale: 1.0 / (hd as f32).sqrt(),
+        };
+        let launch = || {
+            ctx.derived_k2v1_attn(
+                &stream,
+                shape,
+                DerivedK2v1Data {
+                    q: q_dev.range(0, q_dev.bytes()).expect("qr"),
+                    k_packed: kp_dev.range(0, kp_dev.bytes()).expect("kpr"),
+                    k_inv8: ki_dev.range(0, ki_dev.bytes()).expect("kir"),
+                    k_aux: ka_dev.range(0, ka_dev.bytes()).expect("kar"),
+                    v_packed: vp_dev.range(0, vp_dev.bytes()).expect("vpr"),
+                    v_inv8: vi_dev.range(0, vi_dev.bytes()).expect("vir"),
+                    v_aux: va_dev.range(0, va_dev.bytes()).expect("var"),
+                    out_m: om_dev.range(0, splits * 4).expect("omr"),
+                    out_l: ol_dev.range(0, splits * 4).expect("olr"),
+                    out_v: ov_dev.range(0, splits * hd * 4).expect("ovr"),
+                    status: st_dev.range(0, 4).expect("str"),
+                },
+            )
+            .expect("launch");
+        };
+        for _ in 0..5 {
+            launch();
+        }
+        stream.synchronize().expect("warmup");
+        let iters = 100usize;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            launch();
+        }
+        stream.synchronize().expect("bench sync");
+        let us_per_page = (t0.elapsed().as_secs_f64() * 1e6) / (iters as f64);
+        let eff_gbps = (page_bytes as f64 / 1e9) / (us_per_page / 1e6);
+        eprintln!(
+            "CUDA_SWEEP_K2V1 mode=mixed splits={splits:3} rows={rows} page_bytes={page_bytes} us_per_page={us_per_page:.2} eff_gbps={eff_gbps:.2}"
+        );
+    }
+    for splits in [1usize, 8, 32] {
+        let shape = DerivedK2v1Shape {
+            head_dim: hd,
+            rows: splits,
+            k_row_words: kp.row_words(),
+            v_row_words: vp.row_words(),
+            n_splits: splits,
+            scale: 1.0 / (hd as f32).sqrt(),
+        };
+        let launch = || {
+            ctx.derived_k2v1_attn(
+                &stream,
+                shape,
+                DerivedK2v1Data {
+                    q: q_dev.range(0, q_dev.bytes()).expect("qr"),
+                    k_packed: kp_dev.range(0, splits * kp.row_words() * 4).expect("kpr"),
+                    k_inv8: ki_dev.range(0, ki_dev.bytes()).expect("kir"),
+                    k_aux: ka_dev.range(0, ka_dev.bytes()).expect("kar"),
+                    v_packed: vp_dev.range(0, splits * vp.row_words() * 4).expect("vpr"),
+                    v_inv8: vi_dev.range(0, vi_dev.bytes()).expect("vir"),
+                    v_aux: va_dev.range(0, va_dev.bytes()).expect("var"),
+                    out_m: om_dev.range(0, splits * 4).expect("omr"),
+                    out_l: ol_dev.range(0, splits * 4).expect("olr"),
+                    out_v: ov_dev.range(0, splits * hd * 4).expect("ovr"),
+                    status: st_dev.range(0, 4).expect("str"),
+                },
+            )
+            .expect("launch");
+        };
+        for _ in 0..5 {
+            launch();
+        }
+        stream.synchronize().expect("warmup");
+        let t0 = Instant::now();
+        for _ in 0..100 {
+            launch();
+        }
+        stream.synchronize().expect("bench sync");
+        let us = (t0.elapsed().as_secs_f64() * 1e6) / 100.0;
+        eprintln!("CUDA_SWEEP_K2V1 mode=phase02_only splits={splits:2} rows={splits:2} us={us:.2}");
+    }
 }

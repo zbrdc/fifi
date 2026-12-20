@@ -41,7 +41,7 @@ typedef struct inference_cuda_derived_k2v1_attn_args {
     int rows;              /* >= 1 */
     int k_row_words;       /* >= ceil(sum(k_bits)/32), >= 1 (one pad word if all zero-bit) */
     int v_row_words;       /* >= ceil(sum(v_bits)/32) + 1, >= 2 (one pad word if all zero-bit) */
-    int n_splits;          /* 1..64, <= rows */
+    int n_splits;          /* 1..256, <= rows */
     float scale;           /* finite, > 0 */
 } inference_cuda_derived_k2v1_attn_args;
 
