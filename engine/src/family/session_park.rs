@@ -141,8 +141,7 @@ pub(crate) fn push_read_recycle_buf(pool: &mut Vec<Vec<u8>>, buf: Vec<u8>) -> Op
     None
 }
 
-#[cfg(unix)]
-fn pop_best_fit_read_buf(pool: &mut Vec<Vec<u8>>, need_len: usize) -> Option<Vec<u8>> {
+pub(crate) fn pop_best_fit_read_buf(pool: &mut Vec<Vec<u8>>, need_len: usize) -> Option<Vec<u8>> {
     if pool.is_empty() {
         return None;
     }

@@ -3589,13 +3589,15 @@ fn read_inner_on(
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let (tx, rx) = mpsc::sync_channel::<Piece>(2 * READ_WORKERS + 4);
+    // Scoped to this single read_entry call so recycled buffers never cross tenants or linger.
+    let recycle: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
     let root = &shared.root;
     let mut failure: Option<DiskMiss> = None;
     std::thread::scope(|scope| {
         for ring in rings.iter_mut().take(workers) {
             let tx = tx.clone();
-            let (next, stop) = (&next, &stop);
-            scope.spawn(move || read_objects(root, deps, ring, next, stop, cancel, &tx));
+            let (next, stop, recycle) = (&next, &stop, &recycle);
+            scope.spawn(move || read_objects(root, deps, ring, next, stop, cancel, &tx, recycle));
         }
         drop(tx);
         for piece in rx {
@@ -3606,6 +3608,7 @@ fn read_inner_on(
                             DiskMiss::Refused("the read was cancelled".into())
                         });
                         stop.store(true, Ordering::Relaxed);
+                        recycle_chunk_buf(&recycle, bytes);
                         continue;
                     }
                     if failure.is_none() {
@@ -3628,6 +3631,7 @@ fn read_inner_on(
                             }
                         }
                     }
+                    recycle_chunk_buf(&recycle, bytes);
                 }
                 Piece::Done(dep_idx, Err(miss)) => {
                     if matches!(miss, DiskMiss::Corrupt(_) | DiskMiss::Absent) {
@@ -4068,8 +4072,23 @@ enum Piece {
     Done(usize, Result<(), DiskMiss>),
 }
 
+const MIN_RECYCLED_CHUNK_BYTES: usize = 64 * 1024;
+
+fn recycle_chunk_buf(pool: &std::sync::Mutex<Vec<Vec<u8>>>, buf: Vec<u8>) {
+    if buf.capacity() < MIN_RECYCLED_CHUNK_BYTES {
+        return;
+    }
+    let rejected = {
+        let mut guard = pool.lock().unwrap_or_else(|poison| poison.into_inner());
+        crate::family::session_park::push_read_recycle_buf(&mut guard, buf)
+    };
+    drop(rejected);
+}
+
 /// Reads objects `next` hands out, one at a time, verifying each against its manifest entry and
-/// sending its chunks on. Stops at once when `stop` or `cancel` is set.
+/// sending its chunks on using recycled buffers from `recycle`. Stops at once when `stop` or
+/// `cancel` is set.
+#[allow(clippy::too_many_arguments)]
 fn read_objects(
     root: &DiskRoot,
     deps: &[disk_store::Dependency],
@@ -4078,6 +4097,7 @@ fn read_objects(
     stop: &AtomicBool,
     cancel: Option<&AtomicBool>,
     tx: &SyncSender<Piece>,
+    recycle: &std::sync::Mutex<Vec<Vec<u8>>>,
 ) {
     loop {
         let index = next.fetch_add(1, Ordering::Relaxed);
@@ -4101,7 +4121,22 @@ fn read_objects(
                         {
                             return Err(DiskMiss::Refused("the read was stopped".into()));
                         }
-                        tx.send(Piece::Chunk(index, offset, bytes.to_vec()))
+                        let mut buf = if bytes.len() >= MIN_RECYCLED_CHUNK_BYTES {
+                            let reused = {
+                                let mut guard =
+                                    recycle.lock().unwrap_or_else(|poison| poison.into_inner());
+                                crate::family::session_park::pop_best_fit_read_buf(
+                                    &mut guard,
+                                    bytes.len(),
+                                )
+                            };
+                            reused.unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        buf.clear();
+                        buf.extend_from_slice(bytes);
+                        tx.send(Piece::Chunk(index, offset, buf))
                             .map_err(|_| DiskMiss::Refused("the reader's consumer is gone".into()))
                     },
                 );
