@@ -422,6 +422,38 @@ impl MetalWeights {
         self.raw.insert(name.into(), buffer);
     }
 
+    /// Multiplies an F32 raw tensor by `scale` on the host and uploads the scaled copy, matching
+    /// CUDA's `scale_raw_f32` fold of `logit_scale` into `output_norm.weight`.
+    pub(crate) fn scale_raw_f32(
+        &mut self,
+        ctx: &MetalContext,
+        family: &str,
+        name: &str,
+        scale: f32,
+    ) -> Result<(), EngError> {
+        let mut bytes = if let Some(buffer) = self.raw.get(name) {
+            buffer.read(0, buffer.bytes())?
+        } else if let Some(map) = &self.map {
+            map.range(name)?.read()?
+        } else {
+            return Err(EngError::Checkpoint(format!(
+                "{family}: tensor {name} is not resident as a raw tensor"
+            )));
+        };
+        if !bytes.len().is_multiple_of(4) {
+            return Err(EngError::Checkpoint(format!(
+                "{family}: raw tensor {name} is not F32-sized"
+            )));
+        }
+        for chunk in bytes.chunks_exact_mut(4) {
+            let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) * scale;
+            chunk.copy_from_slice(&value.to_le_bytes());
+        }
+        let buffer = ctx.upload(&bytes)?;
+        self.raw.insert(name.to_string(), buffer);
+        Ok(())
+    }
+
     /// Merges the gate of each pair into its query per head, as
     /// [`crate::weights::query_gate`] defines it: ONE resident matrix under the query name, and
     /// the gate never becomes resident. The sources are read from the mapped file; the merged

@@ -94,7 +94,6 @@ pub(crate) struct MetalStepRunner {
     vocab: usize,
     eps: f32,
     embed_norm_eps: Option<f32>,
-    logit_scale: Option<f32>,
     final_softcap: Option<f32>,
     max_chunk: usize,
     cache_rows: usize,
@@ -325,7 +324,6 @@ impl MetalStepRunner {
             vocab: s.vocab,
             eps: s.eps,
             embed_norm_eps: None,
-            logit_scale: None,
             final_softcap: None,
             max_chunk,
             cache_rows,
@@ -499,7 +497,6 @@ impl MetalStepRunner {
             vocab: spec.vocab,
             eps: spec.eps,
             embed_norm_eps: None,
-            logit_scale: None,
             final_softcap: None,
             max_chunk,
             cache_rows,
@@ -552,6 +549,11 @@ impl MetalStepRunner {
         );
 
         let mut weights = MetalWeights::from_map(map);
+        if let Some(scale) = spec.logit_scale
+            && (scale - 1.0).abs() > f32::EPSILON
+        {
+            weights.scale_raw_f32(&ctx, MUSE_GLIMMER_ARCH, "output_norm.weight", scale)?;
+        }
         weights.fuse_gates_uninterleave_qk(&ctx, &gate_fuses(&layers, spec.head_dim))?;
         let k_names: Vec<String> = (0..spec.block_count)
             .map(|i| format!("blk.{i}.attn_k.weight"))
@@ -655,7 +657,6 @@ impl MetalStepRunner {
             vocab: spec.vocab,
             eps: spec.eps,
             embed_norm_eps: Some(spec.eps),
-            logit_scale: spec.logit_scale,
             final_softcap: spec.final_logit_softcapping,
             max_chunk,
             cache_rows,
@@ -993,7 +994,6 @@ impl MetalStepRunner {
             vocab,
             eps,
             embed_norm_eps: None,
-            logit_scale: None,
             final_softcap: None,
             max_chunk,
             cache_rows,
@@ -1541,7 +1541,7 @@ impl MetalStepRunner {
                 norm: Some(io.raw("output_norm.weight")?),
                 eps: self.eps,
                 weight: HeadWeight::Native(io.native("output.weight")?),
-                softcap: None,
+                softcap: self.final_softcap,
                 normed: self.core.normed_rows(),
                 logits: &self.core.logits,
             };
@@ -1549,17 +1549,7 @@ impl MetalStepRunner {
         }
         self.frame.drain()?;
         self.check_status_words()?;
-        let mut logits = read_f32(&self.core.logits, self.vocab)?;
-        if let Some(scale) = self.logit_scale {
-            for logit in &mut logits {
-                *logit *= scale;
-            }
-        }
-        if let Some(cap) = self.final_softcap {
-            for logit in &mut logits {
-                *logit = cap * (*logit / cap).tanh();
-            }
-        }
+        let logits = read_f32(&self.core.logits, self.vocab)?;
         if let Some((idx, &val)) = logits.iter().enumerate().find(|(_, v)| !v.is_finite()) {
             return Err(EngError::Backend {
                 operation: "metal decode logits",
