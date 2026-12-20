@@ -17,7 +17,9 @@ use crate::family::sampler::Sampler;
 use crate::kernels::cuda::resident::block_ops::BlockOp;
 use crate::kernels::cuda::resident::embed::{EmbedTable, check_host_ids};
 use crate::kernels::cuda::resident::logit_mask::{LogitMaskCall, plan_geometry};
-use crate::kernels::cuda::resident::shortlist::{self, ShortlistCall, ShortlistMassCall};
+use crate::kernels::cuda::resident::shortlist::{
+    self, ShortlistCall, ShortlistMaskedCall, ShortlistMassCall, ShortlistMassMaskedCall,
+};
 use crate::kernels::cuda::resident::step_params::{
     ARGMAX_PART_BYTES, ArgmaxCall, OFFSET_STATUS, OFFSET_TOKEN_ID, RESULT_PAIR_BYTES, ResultPair,
     STEP_PARAMS_BYTES,
@@ -473,11 +475,120 @@ pub(crate) fn sample_shortlist(
     sampler.sample_shortlist(&candidates, sampler_vocab)
 }
 
+fn decode_shortlist_masked(bytes: &[u8], vocab: usize) -> Result<Vec<(u32, f32)>, EngError> {
+    if bytes.len() < shortlist::RESULT_BYTES {
+        return Err(EngError::Backend {
+            operation: "sample",
+            message: "masked shortlist readback buffer is truncated".to_owned(),
+        });
+    }
+    if bytes[160..164] != [0; 4] {
+        return Err(EngError::Backend {
+            operation: "sample",
+            message: "device shortlist found non-finite logits".to_owned(),
+        });
+    }
+    let mut out = Vec::with_capacity(vocab.min(shortlist::K));
+    let mut ended = false;
+    for entry in bytes[..vocab.min(shortlist::K) * 8].as_chunks::<8>().0 {
+        let id = u32::from_le_bytes(entry[4..8].try_into().expect("candidate id word"));
+        let logit = f32::from_le_bytes(entry[..4].try_into().expect("candidate logit word"));
+        if id == u32::MAX {
+            ended = true;
+        } else if ended {
+            return Err(EngError::Backend {
+                operation: "sample",
+                message: "masked shortlist had a candidate after an empty slot".to_owned(),
+            });
+        } else {
+            out.push((id, logit));
+        }
+    }
+    Ok(out)
+}
+
+/// Draws one token from the logits row already on the device under an active grammar `bitmask`.
+/// Uploads only `ceil(vocab/32) * 4` bytes of bitmask (H2D) and reads back 176 bytes (constrained
+/// greedy or `top_k` 1..=20) or 240 bytes (open-vocabulary `top_k == 0`, reading the full logits
+/// row only when >= 20 tokens are allowed and the certificate declines).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sample_shortlist_masked(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    logits: &DeviceBuffer,
+    scratch: &DeviceBuffer,
+    mask_buf: &DeviceBuffer,
+    bitmask: &LogitBitmask,
+    sampler: &mut Sampler,
+    sampler_vocab: usize,
+) -> Result<u32, EngError> {
+    let geom = plan_geometry(1, sampler_vocab)?;
+    if bitmask.vocab < sampler_vocab || bitmask.as_words().len() < geom.mask_words {
+        return Err(EngError::BadRequest(format!(
+            "logit bitmask covers {} tokens ({} words), but vocab {sampler_vocab} needs {} words",
+            bitmask.vocab,
+            bitmask.as_words().len(),
+            geom.mask_words
+        )));
+    }
+    if geom.logits_bytes > logits.bytes() {
+        return Err(EngError::BadRequest(format!(
+            "device masked shortlist vocabulary {sampler_vocab} exceeds buffer of {} values",
+            logits.bytes() / size_of::<f32>()
+        )));
+    }
+    let logits_range = logits.range(0, geom.logits_bytes)?;
+    let mask_range = mask_buf.range(0, geom.mask_bytes)?;
+    let mask_bytes = bitmask_word_bytes(&bitmask.as_words()[..geom.mask_words]);
+    mask_buf.write_at(stream, 0, &mask_bytes)?;
+    ctx.shortlist_masked(
+        stream,
+        ShortlistMaskedCall {
+            k: shortlist::K,
+            logits: logits_range,
+            bitmask: mask_range,
+            scratch: scratch.range(0, shortlist::SCRATCH_BYTES)?,
+            n: sampler_vocab,
+        },
+    )?;
+    if !sampler.is_greedy() && sampler.params().top_k() == 0 {
+        let inv_temperature = (1.0 / sampler.params().temperature()) as f32;
+        ctx.shortlist_mass_masked(
+            stream,
+            ShortlistMassMaskedCall {
+                k: shortlist::K,
+                logits: logits_range,
+                bitmask: mask_range,
+                scratch: scratch.range(0, shortlist::MASS_SCRATCH_BYTES)?,
+                n: sampler_vocab,
+                inv_temperature,
+            },
+        )?;
+        const COMBINED: usize = shortlist::RESULT_BYTES + shortlist::MASS_PARTS * 8;
+        let mut buf = [0u8; COMBINED];
+        scratch.read_at(stream, shortlist::RESULT_OFFSET, &mut buf)?;
+        let candidates = decode_shortlist_masked(&buf[..shortlist::RESULT_BYTES], sampler_vocab)?;
+        let mass: f64 = buf[shortlist::RESULT_BYTES..]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|part| f64::from_le_bytes(*part))
+            .sum();
+        return sampler.sample_open_shortlist_masked(
+            &candidates,
+            sampler_vocab,
+            mass,
+            bitmask,
+            || read_logits_row(stream, logits, sampler_vocab),
+        );
+    }
+    let mut buf = [0u8; shortlist::RESULT_BYTES];
+    scratch.read_at(stream, shortlist::RESULT_OFFSET, &mut buf)?;
+    let candidates = decode_shortlist_masked(&buf, sampler_vocab)?;
+    sampler.sample_shortlist_masked(&candidates, sampler_vocab)
+}
+
 /// Serializes packed `u32` logit-mask words as little-endian bytes for device upload.
-#[allow(
-    dead_code,
-    reason = "staged for CUDA step families adopting on-device grammar masking"
-)]
 pub(crate) fn bitmask_word_bytes(words: &[u32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(std::mem::size_of_val(words));
     for &word in words {

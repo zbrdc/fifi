@@ -75,6 +75,21 @@ struct Args {
 }
 const _: () =
     assert!(size_of::<Args>() == 24 && offset_of!(Args, n) == 16 && offset_of!(Args, k) == 20);
+#[repr(C)]
+struct MaskedArgs {
+    logits: *const c_void,
+    bitmask: *const u32,
+    scratch: *mut c_void,
+    n: c_int,
+    k: c_int,
+}
+const _: () = assert!(
+    size_of::<MaskedArgs>() == 32
+        && offset_of!(MaskedArgs, bitmask) == 8
+        && offset_of!(MaskedArgs, scratch) == 16
+        && offset_of!(MaskedArgs, n) == 24
+        && offset_of!(MaskedArgs, k) == 28
+);
 /// Mirror of `inference_cuda_shortlist_mass_args`.
 #[repr(C)]
 struct MassArgs {
@@ -90,6 +105,24 @@ const _: () = assert!(
         && offset_of!(MassArgs, n) == 16
         && offset_of!(MassArgs, inv_temperature) == 20
         && offset_of!(MassArgs, k) == 24
+);
+#[repr(C)]
+struct MassMaskedArgs {
+    logits: *const c_void,
+    bitmask: *const u32,
+    scratch: *mut c_void,
+    n: c_int,
+    inv_temperature: f32,
+    k: c_int,
+    reserved: c_int,
+}
+const _: () = assert!(
+    size_of::<MassMaskedArgs>() == 40
+        && offset_of!(MassMaskedArgs, bitmask) == 8
+        && offset_of!(MassMaskedArgs, scratch) == 16
+        && offset_of!(MassMaskedArgs, n) == 24
+        && offset_of!(MassMaskedArgs, inv_temperature) == 28
+        && offset_of!(MassMaskedArgs, k) == 32
 );
 const _: () = assert!(MASS_OFFSET + MASS_PARTS * 8 == MASS_SCRATCH_BYTES);
 const _: () = assert!(SCRATCH_BYTES <= MASS_OFFSET);
@@ -122,8 +155,16 @@ const _: () = assert!(
 unsafe extern "C" {
     #[link_name = "inference_cuda_shortlist_launch"]
     fn launch_raw(args: *const Args, stream: *mut c_void, stage: *mut c_int) -> c_int;
+    #[link_name = "inference_cuda_shortlist_masked_launch"]
+    fn launch_masked_raw(args: *const MaskedArgs, stream: *mut c_void, stage: *mut c_int) -> c_int;
     #[link_name = "inference_cuda_shortlist_mass_launch"]
     fn launch_mass_raw(args: *const MassArgs, stream: *mut c_void, stage: *mut c_int) -> c_int;
+    #[link_name = "inference_cuda_shortlist_mass_masked_launch"]
+    fn launch_mass_masked_raw(
+        args: *const MassMaskedArgs,
+        stream: *mut c_void,
+        stage: *mut c_int,
+    ) -> c_int;
     #[link_name = "inference_cuda_shortlist_rows_launch"]
     fn launch_rows_raw(args: *const RowsArgs, stream: *mut c_void, stage: *mut c_int) -> c_int;
 }
@@ -274,5 +315,102 @@ pub(in crate::kernels::cuda) fn launch_mass(
     // The live ranges and the argument struct outlive this launch-only call; native free drains
     // the queued work.
     let status = unsafe { launch_mass_raw(&raw const args, stream.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
+pub(in crate::kernels::cuda) struct ShortlistMaskedRaw<'a> {
+    pub(in crate::kernels::cuda) logits: RawRange<'a>,
+    pub(in crate::kernels::cuda) bitmask: RawRange<'a>,
+    pub(in crate::kernels::cuda) scratch: RawRange<'a>,
+    pub(in crate::kernels::cuda) n: usize,
+    pub(in crate::kernels::cuda) k: usize,
+}
+
+pub(in crate::kernels::cuda) fn launch_masked(
+    stream: &RawStream,
+    io: ShortlistMaskedRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let bytes = io.n.checked_mul(4).ok_or_else(invalid_argument)?;
+    let mask_bytes =
+        io.n.div_ceil(32)
+            .checked_mul(4)
+            .ok_or_else(invalid_argument)?;
+    let shape = Shape::of(io.k).ok_or_else(invalid_argument)?;
+    let scratch_span = Span::of(&io.scratch, shape.scratch_bytes);
+    if !(1..=MAX_LOGITS).contains(&io.n)
+        || io.logits.bytes < bytes
+        || !io.logits.offset.is_multiple_of(4)
+        || io.bitmask.bytes < mask_bytes
+        || !io.bitmask.offset.is_multiple_of(4)
+        || io.scratch.bytes < shape.scratch_bytes
+        || !io.scratch.offset.is_multiple_of(16)
+        || !Span::of(&io.logits, bytes).apart(&scratch_span)
+        || !Span::of(&io.bitmask, mask_bytes).apart(&scratch_span)
+    {
+        return Err(invalid_argument());
+    }
+    let args = MaskedArgs {
+        logits: io.logits.address().cast_const(),
+        bitmask: io.bitmask.address().cast_const().cast::<u32>(),
+        scratch: io.scratch.address(),
+        n: io.n as c_int,
+        k: io.k as c_int,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: live ranges above hold the checked extents, alignments, and disjoint spans against
+    // writable `scratch`. The live stream and argument struct outlive this launch-only call;
+    // native free drains queued work.
+    let status = unsafe { launch_masked_raw(&raw const args, stream.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
+pub(in crate::kernels::cuda) struct MassMaskedRaw<'a> {
+    pub(in crate::kernels::cuda) logits: RawRange<'a>,
+    pub(in crate::kernels::cuda) bitmask: RawRange<'a>,
+    pub(in crate::kernels::cuda) scratch: RawRange<'a>,
+    pub(in crate::kernels::cuda) n: usize,
+    pub(in crate::kernels::cuda) inv_temperature: f32,
+    pub(in crate::kernels::cuda) k: usize,
+}
+
+pub(in crate::kernels::cuda) fn launch_mass_masked(
+    stream: &RawStream,
+    io: MassMaskedRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let bytes = io.n.checked_mul(4).ok_or_else(invalid_argument)?;
+    let mask_bytes =
+        io.n.div_ceil(32)
+            .checked_mul(4)
+            .ok_or_else(invalid_argument)?;
+    let shape = Shape::of(io.k).ok_or_else(invalid_argument)?;
+    let scratch_span = Span::of(&io.scratch, shape.mass_scratch_bytes);
+    if !(1..=MAX_LOGITS).contains(&io.n)
+        || !io.inv_temperature.is_finite()
+        || io.inv_temperature <= 0.0
+        || io.logits.bytes < bytes
+        || !io.logits.offset.is_multiple_of(4)
+        || io.bitmask.bytes < mask_bytes
+        || !io.bitmask.offset.is_multiple_of(4)
+        || io.scratch.bytes < shape.mass_scratch_bytes
+        || !io.scratch.offset.is_multiple_of(16)
+        || !Span::of(&io.logits, bytes).apart(&scratch_span)
+        || !Span::of(&io.bitmask, mask_bytes).apart(&scratch_span)
+    {
+        return Err(invalid_argument());
+    }
+    let args = MassMaskedArgs {
+        logits: io.logits.address().cast_const(),
+        bitmask: io.bitmask.address().cast_const().cast::<u32>(),
+        scratch: io.scratch.address(),
+        n: io.n as c_int,
+        inv_temperature: io.inv_temperature,
+        k: io.k as c_int,
+        reserved: 0,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: live ranges above hold the checked extents, alignments, and disjoint spans against
+    // writable `scratch`. The live stream and argument struct outlive this launch-only call;
+    // native free drains queued work.
+    let status = unsafe { launch_mass_masked_raw(&raw const args, stream.as_ptr(), &mut stage) };
     checked(status, stage)
 }

@@ -16,7 +16,9 @@ use crate::family::mem::resource_ledger::{
 use crate::family::sampler::Sampler;
 use crate::family::scoring::{CompactRow, TopLogprob};
 use crate::family::session::{DecodeSession, Kept, StoreLimits, TokenStepper, sample_logits};
-use crate::family::step::tail::{can_shortlist_sample, read_logits_row, sample_shortlist};
+use crate::family::step::tail::{
+    can_shortlist_sample, read_logits_row, sample_shortlist, sample_shortlist_masked,
+};
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
 use std::sync::Arc;
 
@@ -163,6 +165,9 @@ pub(crate) struct ShortlistIo<'a> {
     pub(crate) stream: &'a DeviceStream,
     pub(crate) logits: &'a DeviceBuffer,
     pub(crate) scratch: &'a DeviceBuffer,
+    /// Optional packed `u32` grammar bitmask staging buffer (`ceil(vocab/32) * 4` bytes) for
+    /// bitmask-fused on-device constrained decoding.
+    pub(crate) logit_mask: Option<&'a DeviceBuffer>,
     pub(crate) vocab: usize,
 }
 
@@ -1846,6 +1851,59 @@ pub(crate) trait DeviceStep {
         Ok(picked)
     }
 
+    /// Whether [`Self::sample_from_logits_masked`] can draw grammar-constrained requests on the
+    /// device without reading back the full logits row.
+    fn takes_masked_shortlist(&self) -> bool {
+        self.shortlist_io()
+            .is_some_and(|io| io.logit_mask.is_some())
+    }
+
+    /// Draws one token from the logits row left on the device by [`Self::decode_to_logits`] under
+    /// an active grammar `bitmask`, uploading only the packed bitmask and reading back 176–240 B.
+    fn sample_from_logits_masked(
+        &self,
+        sampler: &mut Sampler,
+        bitmask: &crate::tokenizer::lazy_grammar::LogitBitmask,
+        sampler_vocab: usize,
+    ) -> Result<u32, EngError> {
+        let Some(io) = self.shortlist_io() else {
+            let _ = self.after_decode_sync();
+            return Err(EngError::BadRequest(
+                "this device step has no shortlist scratch".into(),
+            ));
+        };
+        let Some(mask_buf) = io.logit_mask else {
+            let _ = self.after_decode_sync();
+            return Err(EngError::BadRequest(
+                "this device step has no logit bitmask staging buffer".into(),
+            ));
+        };
+        if sampler_vocab == 0 || sampler_vocab > io.vocab {
+            let _ = self.after_decode_sync();
+            return Err(EngError::Backend {
+                operation: Self::OPERATION,
+                message: format!(
+                    "logits row has {} entries, need at least {sampler_vocab}",
+                    io.vocab
+                ),
+            });
+        }
+        let res = sample_shortlist_masked(
+            io.ctx,
+            io.stream,
+            io.logits,
+            io.scratch,
+            mask_buf,
+            bitmask,
+            sampler,
+            sampler_vocab,
+        );
+        let post = self.after_decode_sync();
+        let picked = res?;
+        post?;
+        Ok(picked)
+    }
+
     /// Full clear after a failed step: zeroes both running state and position-addressed cache.
     fn reset(&mut self) -> Result<(), EngError>;
 
@@ -2428,6 +2486,28 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
             }
             return Ok(picked);
         }
+        if self.device.takes_masked_shortlist() && sampler.can_shortlist_sample_masked(true) {
+            let bitmask = sampler.next_grammar_bitmask();
+            let bitmask = self.checked(bitmask)?;
+            if let Some(mask) = bitmask
+                && mask.vocab >= sampler_vocab
+            {
+                self.begin();
+                let decoded = self.device.decode_to_logits(token, self.pos);
+                if decoded.is_err() {
+                    let _ = self.device.after_decode_sync();
+                }
+                self.checked(decoded)?;
+                self.pos += 1;
+                let picked = self
+                    .device
+                    .sample_from_logits_masked(sampler, &mask, sampler_vocab);
+                let picked = self.checked(picked)?;
+                let observed = sampler.observe_external_token(picked);
+                self.checked(observed)?;
+                return Ok(picked);
+            }
+        }
         let logits = self.logits(token)?;
         let drawn = sample_logits(Self::OPERATION, &logits, sampler, sampler_vocab);
         self.checked(drawn)
@@ -2566,6 +2646,7 @@ mod tests {
     struct FakeDevice {
         takes_tokens: bool,
         takes_shortlist: bool,
+        takes_masked_shortlist: bool,
         disable_output_constraints: bool,
         full_resets: usize,
         running_resets: usize,
@@ -2660,6 +2741,39 @@ mod tests {
 
         fn takes_shortlist(&self) -> bool {
             self.takes_shortlist
+        }
+
+        fn takes_masked_shortlist(&self) -> bool {
+            self.takes_masked_shortlist
+        }
+
+        fn sample_from_logits_masked(
+            &self,
+            sampler: &mut Sampler,
+            bitmask: &crate::tokenizer::lazy_grammar::LogitBitmask,
+            sampler_vocab: usize,
+        ) -> Result<u32, EngError> {
+            let logits = [0.0_f32, 2.0, 1.0];
+            let mut ranked: Vec<(u32, f32)> = logits
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| bitmask.is_allowed(i as u32))
+                .map(|(i, &v)| (i as u32, v))
+                .collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            if !sampler.is_greedy() && sampler.params().top_k() == 0 {
+                let top = ranked.first().map(|&(_, v)| f64::from(v)).unwrap_or(0.0);
+                let t = sampler.params().temperature();
+                let mass: f64 = ranked
+                    .iter()
+                    .map(|&(_, l)| ((f64::from(l) - top) / t).exp())
+                    .sum();
+                sampler.sample_open_shortlist_masked(&ranked, sampler_vocab, mass, bitmask, || {
+                    Ok(logits.to_vec())
+                })
+            } else {
+                sampler.sample_shortlist_masked(&ranked, sampler_vocab)
+            }
         }
 
         fn sample_from_logits(
@@ -2962,6 +3076,72 @@ mod tests {
         assert_eq!(step.next_token(1, &mut bounded, 3).unwrap(), 0);
         assert_eq!(step.device().shortlist_decodes, 1);
         assert_eq!(step.device().host_logits, 3);
+    }
+
+    #[test]
+    fn next_token_routes_active_grammar_through_masked_device_shortlist_after_first_margin() {
+        use crate::tokenizer::{
+            AllowedTokenSet, GrammarPhase, LazyGrammarConfig, LazyGrammarController,
+        };
+
+        let mut step = DeviceStepper::over(FakeDevice {
+            takes_tokens: true,
+            takes_shortlist: true,
+            takes_masked_shortlist: true,
+            ..FakeDevice::default()
+        })
+        .unwrap();
+
+        // Always-constrained greedy: token 0 runs on host to latch unmasked first_top2_margin,
+        // token 1+ routes through masked device shortlist (zero extra host_logits) and advances
+        // grammar state via observe_external_token (emitting close token 0 -> Finished -> EOS 2).
+        let cfg = LazyGrammarConfig::new(3, 2, vec![]);
+        let ctrl =
+            LazyGrammarController::new(cfg, AllowedTokenSet::new(vec![0], vec![0])).into_boxed();
+        let mut greedy = Sampler::greedy().with_lazy_grammar(ctrl);
+
+        // Token 0: margin unlatched -> host logits picks 0 (only allowed), latches margin, transitions to Finished.
+        assert_eq!(step.next_token(0, &mut greedy, 3).unwrap(), 0);
+        assert_eq!(step.device().host_logits, 1);
+        assert_eq!(step.device().shortlist_decodes, 0);
+        assert_eq!(greedy.grammar_phase(), Some(&GrammarPhase::Finished));
+
+        // Token 1: margin latched & grammar active (Finished forces EOS=2) -> masked device shortlist!
+        assert_eq!(step.next_token(0, &mut greedy, 3).unwrap(), 2);
+        assert_eq!(step.device().host_logits, 1);
+        assert_eq!(step.device().shortlist_decodes, 1);
+
+        // Pre-trigger -> active transition with non-greedy top_k = 0 (open draw):
+        let open_cfg = LazyGrammarConfig::new(3, 2, vec![1]);
+        let open_ctrl = LazyGrammarController::new(open_cfg, AllowedTokenSet::new(vec![0], vec![]))
+            .into_boxed();
+        let mut open = Sampler::new(SamplingParams::new(0.8, 0.95, 0).unwrap(), 9)
+            .with_lazy_grammar(open_ctrl);
+        // Trigger fires on host/shortlist token 0; force margin latch first by stepping once.
+        let tok0 = step.next_token(0, &mut open, 3).unwrap();
+        let host_before = step.device().host_logits;
+        let short_before = step.device().shortlist_decodes;
+        if tok0 == 1 {
+            assert!(open.is_grammar_mask_active());
+            assert_eq!(step.next_token(1, &mut open, 3).unwrap(), 0);
+            assert_eq!(step.device().host_logits, host_before);
+            assert_eq!(step.device().shortlist_decodes, short_before + 1);
+        }
+
+        // Narrower grammar bitmask (mask.vocab = 2 < sampler_vocab = 3) must fall back cleanly to host.
+        let narrow_cfg = LazyGrammarConfig::new(2, 1, vec![]);
+        let narrow_ctrl =
+            LazyGrammarController::new(narrow_cfg, AllowedTokenSet::new(vec![0], vec![]))
+                .into_boxed();
+        let mut narrow = Sampler::greedy().with_lazy_grammar(narrow_ctrl);
+        // Latch margin on token 0 via host.
+        assert_eq!(step.next_token(0, &mut narrow, 3).unwrap(), 0);
+        let host_after_0 = step.device().host_logits;
+        let short_after_0 = step.device().shortlist_decodes;
+        // Token 1 has mask.vocab = 2 < sampler_vocab = 3 -> must fall back to host, never error.
+        assert_eq!(step.next_token(0, &mut narrow, 3).unwrap(), 0);
+        assert_eq!(step.device().host_logits, host_after_0 + 1);
+        assert_eq!(step.device().shortlist_decodes, short_after_0);
     }
 
     struct KeyedFakeDevice {
@@ -3984,6 +4164,7 @@ mod compact_device_tests {
                 stream: &self.stream,
                 logits: &self.logits,
                 scratch: &self.scratch,
+                logit_mask: None,
                 vocab: self.vocab,
             })
         }

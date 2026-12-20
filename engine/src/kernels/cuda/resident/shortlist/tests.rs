@@ -626,3 +626,221 @@ fn shortlist_tri_state_policy_rollback_rows_and_graph_replay_are_bit_exact() {
         "captured shortlist graph replay mismatch"
     );
 }
+
+#[test]
+fn device_shortlist_masked_matches_host_sampler_and_catches_masked_non_finite() {
+    if !testkit::device_present("device masked shortlist parity") {
+        return;
+    }
+    use crate::family::step::tail::{bitmask_word_bytes, sample_shortlist_masked};
+    use crate::tokenizer::{
+        AllowedTokenSet, LazyGrammarConfig, LazyGrammarController, LogitBitmask,
+    };
+
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+
+    for &n in &[1usize, 3, 19, 33, 257, 4099] {
+        let mut row: Vec<f32> = (0..n)
+            .map(|i| ((i * 53 + 17) % 1009) as f32 / 32.0 - 15.75)
+            .collect();
+        if n == 3 {
+            row = vec![-0.0, 0.0, -0.0];
+        }
+        let raw_logits: Vec<u8> = row.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let d_logits = ctx.upload(&raw_logits).expect("upload logits");
+        let d_scratch = ctx
+            .upload(&[0u8; MASS_SCRATCH_BYTES])
+            .expect("upload scratch");
+
+        // Build representative masks: single token, sparse (<20), dense (>=20 when n >= 40), all.
+        let mut allowed_sets: Vec<Vec<u32>> = vec![vec![(n - 1) as u32]];
+        if n >= 5 {
+            allowed_sets.push(vec![0, 1, (n / 2) as u32, (n - 1) as u32]);
+        }
+        if n >= 33 {
+            let dense: Vec<u32> = (0..n as u32).filter(|id| id % 2 == 1).collect();
+            allowed_sets.push(dense);
+        }
+        allowed_sets.push((0..n as u32).collect());
+
+        for allowed in allowed_sets {
+            let mut mask = LogitBitmask::empty(n);
+            for &id in &allowed {
+                mask.set(id, true);
+            }
+            let mask_bytes = bitmask_word_bytes(mask.as_words());
+            let d_mask = ctx.upload(&mask_bytes).expect("upload mask");
+
+            for &params in &[
+                SamplingParams::greedy(),
+                SamplingParams::new(0.8, 0.9, 20).unwrap(),
+                SamplingParams::new(0.9, 0.95, 0).unwrap(),
+            ] {
+                for &seed in &[0u64, 42] {
+                    let mk_sampler = || {
+                        let cfg = LazyGrammarConfig::new(n, (n - 1) as u32, vec![]);
+                        let matcher = AllowedTokenSet::new(allowed.clone(), vec![]);
+                        let ctrl = LazyGrammarController::new(cfg, matcher).into_boxed();
+                        Sampler::new(params, seed).with_lazy_grammar(ctrl)
+                    };
+                    let mut host = mk_sampler();
+                    let mut dev = mk_sampler();
+                    let want = host.sample(&row).expect("host masked sample");
+                    let got = sample_shortlist_masked(
+                        &ctx, &stream, &d_logits, &d_scratch, &d_mask, &mask, &mut dev, n,
+                    )
+                    .expect("device masked sample");
+                    dev.observe_external_token(got).expect("observe");
+                    assert_eq!(got, want, "n={n} params={params:?} seed={seed}");
+                    assert_eq!(dev.rng_state(), host.rng_state(), "rng mismatch n={n}");
+                }
+            }
+        }
+
+        // Empty mask (0 allowed tokens) must return the exact BadRequest error.
+        let empty = LogitBitmask::empty(n);
+        let d_empty = ctx
+            .upload(&bitmask_word_bytes(empty.as_words()))
+            .expect("upload empty mask");
+        for &params in &[
+            SamplingParams::greedy(),
+            SamplingParams::new(0.9, 0.95, 0).unwrap(),
+        ] {
+            let cfg = LazyGrammarConfig::new(n, 0, vec![]);
+            let ctrl =
+                LazyGrammarController::new(cfg, AllowedTokenSet::new(vec![], vec![])).into_boxed();
+            let mut dev = Sampler::new(params, 1).with_lazy_grammar(ctrl);
+            let err = sample_shortlist_masked(
+                &ctx, &stream, &d_logits, &d_scratch, &d_empty, &empty, &mut dev, n,
+            )
+            .expect_err("empty mask must fail");
+            assert!(
+                matches!(err, EngError::BadRequest(ref m) if m.contains("removed every vocabulary token")),
+                "unexpected empty-mask error: {err:?}"
+            );
+        }
+    }
+
+    // Raw NaN, +inf, and -inf on a masked-out token index must still be rejected (matching
+    // host Sampler::sample's check_logits-before-masking invariant).
+    let n = 257usize;
+    let allowed_mask = LogitBitmask::single(n, 0);
+    let d_mask = ctx
+        .upload(&bitmask_word_bytes(allowed_mask.as_words()))
+        .expect("upload single mask");
+    let d_scratch = ctx
+        .upload(&[0u8; MASS_SCRATCH_BYTES])
+        .expect("upload scratch");
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut row = vec![1.0_f32; n];
+        row[200] = bad; // index 200 is masked out (bit == 0)
+        let raw: Vec<u8> = row.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let d_logits = ctx.upload(&raw).expect("upload bad logits");
+        let cfg = LazyGrammarConfig::new(n, 0, vec![]);
+        let ctrl =
+            LazyGrammarController::new(cfg, AllowedTokenSet::new(vec![0], vec![])).into_boxed();
+        let mut dev = Sampler::greedy().with_lazy_grammar(ctrl);
+        let err = sample_shortlist_masked(
+            &ctx,
+            &stream,
+            &d_logits,
+            &d_scratch,
+            &d_mask,
+            &allowed_mask,
+            &mut dev,
+            n,
+        )
+        .expect_err("non-finite masked-out logit must fail");
+        assert!(
+            matches!(err, EngError::Backend { ref message, .. } if message.contains("non-finite")),
+            "expected non-finite Backend error for {bad:?}, got {err:?}"
+        );
+    }
+
+    // Verify WIDE_K = 64 masked shortlist + masked mass and a masked 32K tie storm (every
+    // allowed entry shares the same logit, exercising the level-2 tie-storm fallback).
+    let tie_n = 32_768usize;
+    let tie_row = vec![1.25_f32; tie_n];
+    let mut tie_mask = LogitBitmask::empty(tie_n);
+    let mut expected_ids = Vec::new();
+    for id in (17..tie_n as u32).step_by(3) {
+        tie_mask.set(id, true);
+        if expected_ids.len() < WIDE_K {
+            expected_ids.push(id);
+        }
+    }
+    let d_tie_logits = ctx
+        .upload(
+            &tie_row
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )
+        .expect("upload tie logits");
+    let d_tie_mask = ctx
+        .upload(&bitmask_word_bytes(tie_mask.as_words()))
+        .expect("upload tie mask");
+    let wide = shape(WIDE_K).expect("wide shape");
+    let d_wide_scratch = ctx
+        .upload(&vec![0u8; wide.mass_scratch_bytes])
+        .expect("upload wide scratch");
+    ctx.shortlist_masked(
+        &stream,
+        ShortlistMaskedCall {
+            k: WIDE_K,
+            logits: d_tie_logits.range(0, tie_n * 4).expect("tie logits range"),
+            bitmask: d_tie_mask
+                .range(0, tie_n.div_ceil(32) * 4)
+                .expect("tie mask range"),
+            scratch: d_wide_scratch
+                .range(0, wide.scratch_bytes)
+                .expect("wide scratch"),
+            n: tie_n,
+        },
+    )
+    .expect("wide masked shortlist");
+    ctx.shortlist_mass_masked(
+        &stream,
+        ShortlistMassMaskedCall {
+            k: WIDE_K,
+            logits: d_tie_logits.range(0, tie_n * 4).expect("tie logits range"),
+            bitmask: d_tie_mask
+                .range(0, tie_n.div_ceil(32) * 4)
+                .expect("tie mask range"),
+            scratch: d_wide_scratch
+                .range(0, wide.mass_scratch_bytes)
+                .expect("wide mass scratch"),
+            n: tie_n,
+            inv_temperature: 1.0,
+        },
+    )
+    .expect("wide masked mass");
+    let mut wide_buf = vec![0u8; wide.part_bytes + MASS_PARTS * 8];
+    d_wide_scratch
+        .read_at(&stream, wide.result_offset, &mut wide_buf)
+        .expect("read wide");
+    assert_eq!(&wide_buf[WIDE_K * 8..WIDE_K * 8 + 4], &[0u8; 4]);
+    for (rank, &want_id) in expected_ids.iter().enumerate() {
+        let o = rank * 8;
+        let got_id = u32::from_le_bytes(wide_buf[o + 4..o + 8].try_into().unwrap());
+        let got_val = f32::from_le_bytes(wide_buf[o..o + 4].try_into().unwrap());
+        assert_eq!(got_id, want_id, "wide tie rank {rank} id");
+        assert_eq!(
+            got_val.to_bits(),
+            1.25_f32.to_bits(),
+            "wide tie rank {rank}"
+        );
+    }
+    let got_mass: f64 = wide_buf[wide.part_bytes..]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|p| f64::from_le_bytes(*p))
+        .sum();
+    let want_allowed = (tie_n - 17).div_ceil(3) as f64;
+    assert!(
+        (got_mass - want_allowed).abs() <= 1e-2 * want_allowed,
+        "wide masked mass {got_mass} vs expected {want_allowed}"
+    );
+}

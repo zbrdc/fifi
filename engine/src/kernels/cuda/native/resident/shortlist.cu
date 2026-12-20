@@ -181,8 +181,13 @@ __device__ void find_hist_threshold(const uint32_t *s_hist,
     __syncthreads();
 }
 
-template <int K>
-__device__ void shortlist_parts_fast_impl(const float *row_logits, int n, PartK<K> *parts) {
+__device__ __forceinline__ bool mask_allows(const uint32_t *bitmask, size_t index) {
+    return ((bitmask[index >> 5] >> (index & 31u)) & 1u) != 0u;
+}
+
+template <int K, bool Masked>
+__device__ void shortlist_parts_fast_impl(const float *row_logits, const uint32_t *bitmask, int n,
+                                          PartK<K> *parts) {
     __shared__ uint32_t s_hist[kHistBins];
     __shared__ uint32_t s_grp[256];
     __shared__ uint32_t s_warp_tot[kWarps];
@@ -208,13 +213,13 @@ __device__ void shortlist_parts_fast_impl(const float *row_logits, int n, PartK<
     __syncthreads();
 
     // Pass 1: single coalesced read of [first, end) to build the coarse 11-bit order-preserving
-    // histogram and check finiteness.
+    // histogram and check finiteness on every raw logit before applying any bitmask.
     bool bad = false;
     for (size_t index = first + tid; index < end; index += kThreads) {
         const float v = row_logits[index];
         if (!isfinite(v)) {
             bad = true;
-        } else {
+        } else if (!Masked || mask_allows(bitmask, index)) {
             atomicAdd(&s_hist[float_to_ordered_key(v) >> 21], 1u);
         }
     }
@@ -243,7 +248,7 @@ __device__ void shortlist_parts_fast_impl(const float *row_logits, int n, PartK<
 
         for (size_t index = first + tid; index < end; index += kThreads) {
             const float v = row_logits[index];
-            if (isfinite(v)) {
+            if (isfinite(v) && (!Masked || mask_allows(bitmask, index))) {
                 const uint32_t key = float_to_ordered_key(v);
                 if ((key >> 21) == thr_bin) {
                     atomicAdd(&s_hist[(key >> 10) & 2047u], 1u);
@@ -267,7 +272,8 @@ __device__ void shortlist_parts_fast_impl(const float *row_logits, int n, PartK<
         // so tie-breaking by smallest token id is bit-identical to the baseline K-pass scan.
         for (size_t index = first + tid; index < end; index += kThreads) {
             const float v = row_logits[index];
-            if (isfinite(v) && (float_to_ordered_key(v) >> 10) >= thr_key22) {
+            if (isfinite(v) && (!Masked || mask_allows(bitmask, index)) &&
+                (float_to_ordered_key(v) >> 10) >= thr_key22) {
                 const uint32_t pos = atomicAdd(&s_cand_n, 1u);
                 s_cand[pos] = Candidate{v, unsigned(index)};
             }
@@ -296,7 +302,8 @@ __device__ void shortlist_parts_fast_impl(const float *row_logits, int n, PartK<
             Candidate best = empty_candidate();
             for (size_t index = first + tid; index < end; index += kThreads) {
                 const Candidate value{row_logits[index], unsigned(index)};
-                if (isfinite(value.logit) && better(cutoff, value) && better(value, best)) {
+                if (isfinite(value.logit) && (!Masked || mask_allows(bitmask, index)) &&
+                    better(cutoff, value) && better(value, best)) {
                     best = value;
                 }
             }
@@ -316,7 +323,13 @@ __device__ void shortlist_parts_fast_impl(const float *row_logits, int n, PartK<
 
 template <int K>
 __global__ void shortlist_parts_fast_k(const float *logits, int n, PartK<K> *parts) {
-    shortlist_parts_fast_impl<K>(logits, n, parts);
+    shortlist_parts_fast_impl<K, false>(logits, nullptr, n, parts);
+}
+
+template <int K>
+__global__ void shortlist_parts_masked_fast_k(const float *logits, const uint32_t *bitmask, int n,
+                                              PartK<K> *parts) {
+    shortlist_parts_fast_impl<K, true>(logits, bitmask, n, parts);
 }
 
 template <int K>
@@ -324,7 +337,7 @@ __global__ void shortlist_parts_rows_fast_k(const float *logits, long long ld, i
                                             char *scratch, long long stride) {
     const float *row_logits = logits + (size_t)blockIdx.y * (size_t)ld;
     PartK<K> *parts = reinterpret_cast<PartK<K> *>(scratch + (size_t)blockIdx.y * (size_t)stride);
-    shortlist_parts_fast_impl<K>(row_logits, n, parts);
+    shortlist_parts_fast_impl<K, false>(row_logits, nullptr, n, parts);
 }
 
 /* Register-resident final merge: kTiles * K <= 1024, so each of the 256 threads holds at most
@@ -381,8 +394,9 @@ __global__ void shortlist_final_rows_fast_k(const char *scratch, long long strid
     shortlist_final_fast_impl<K>(parts, out + blockIdx.x);
 }
 
-template <int K>
-__global__ void shortlist_parts_k(const float *logits, int n, PartK<K> *parts) {
+template <int K, bool Masked>
+__device__ void shortlist_parts_baseline_impl(const float *logits, const uint32_t *bitmask, int n,
+                                              PartK<K> *parts) {
     __shared__ Candidate warps[kWarps], chosen;
     __shared__ unsigned warp_bad[kWarps];
     const size_t first = size_t(n) * blockIdx.x / kTiles;
@@ -397,7 +411,8 @@ __global__ void shortlist_parts_k(const float *logits, int n, PartK<K> *parts) {
             const Candidate value{logits[index], unsigned(index)};
             if (!isfinite(value.logit)) {
                 bad = true;
-            } else if (better(cutoff, value) && better(value, best)) {
+            } else if ((!Masked || mask_allows(bitmask, index)) && better(cutoff, value) &&
+                       better(value, best)) {
                 best = value;
             }
         }
@@ -415,6 +430,17 @@ __global__ void shortlist_parts_k(const float *logits, int n, PartK<K> *parts) {
         parts[blockIdx.x].non_finite = any_bad;
         for (int i = 0; i < 3; ++i) parts[blockIdx.x].pad[i] = 0;
     }
+}
+
+template <int K>
+__global__ void shortlist_parts_k(const float *logits, int n, PartK<K> *parts) {
+    shortlist_parts_baseline_impl<K, false>(logits, nullptr, n, parts);
+}
+
+template <int K>
+__global__ void shortlist_parts_masked_k(const float *logits, const uint32_t *bitmask, int n,
+                                         PartK<K> *parts) {
+    shortlist_parts_baseline_impl<K, true>(logits, bitmask, n, parts);
 }
 
 template <int K>
@@ -516,15 +542,26 @@ constexpr int kMassBlocks = INFERENCE_CUDA_SHORTLIST_MASS_PARTS;
 /* One block's share of the softmax mass: thread t adds the terms index = block * kThreads + t,
  * stepping by kMassBlocks * kThreads, in f32; the f32 sums are then added in f64, warp by warp and
  * block by block in a fixed order, so a launch is deterministic. */
-__global__ void shortlist_mass_k(const float *logits, int n, char *scratch, float inv_temperature,
-                                 size_t record_at, size_t partials_at) {
+template <bool Masked>
+__device__ void shortlist_mass_impl(const float *logits, const uint32_t *bitmask, int n,
+                                    char *scratch, float inv_temperature, size_t record_at,
+                                    size_t partials_at) {
     __shared__ double warps[kWarps];
     const float top = reinterpret_cast<const Candidate *>(scratch + record_at)->logit;
+    if (Masked && !isfinite(top)) {
+        if (threadIdx.x == 0) {
+            reinterpret_cast<double *>(scratch + partials_at)[blockIdx.x] = 0.0;
+        }
+        return;
+    }
     float acc = 0.0f;
     const size_t stride = size_t(kMassBlocks) * kThreads;
 #pragma unroll 4
-    for (size_t index = size_t(blockIdx.x) * kThreads + threadIdx.x; index < size_t(n); index += stride) {
-        acc += expf((logits[index] - top) * inv_temperature);
+    for (size_t index = size_t(blockIdx.x) * kThreads + threadIdx.x; index < size_t(n);
+         index += stride) {
+        if (!Masked || mask_allows(bitmask, index)) {
+            acc += expf((logits[index] - top) * inv_temperature);
+        }
     }
     double sum = double(acc);
 #pragma unroll
@@ -540,6 +577,24 @@ __global__ void shortlist_mass_k(const float *logits, int n, char *scratch, floa
     }
 }
 
+__global__ void shortlist_mass_k(const float *logits, int n, char *scratch, float inv_temperature,
+                                 size_t record_at, size_t partials_at) {
+    shortlist_mass_impl<false>(logits, nullptr, n, scratch, inv_temperature, record_at,
+                               partials_at);
+}
+
+__global__ void shortlist_mass_masked_k(const float *logits, const uint32_t *bitmask, int n,
+                                        char *scratch, float inv_temperature, size_t record_at,
+                                        size_t partials_at) {
+    shortlist_mass_impl<true>(logits, bitmask, n, scratch, inv_temperature, record_at, partials_at);
+}
+
+bool apart_spans(uintptr_t a, size_t ab, uintptr_t b, size_t bb) {
+    return a <= b ? ab <= b - a : bb <= a - b;
+}
+
+size_t bitmask_bytes(int n) { return (size_t(n - 1) / 32 + 1) * sizeof(uint32_t); }
+
 bool valid_mass(const inference_cuda_shortlist_mass_args *a, void *stream) {
     if (!a || !stream || !width_ok(a->k) || !a->logits || !a->scratch || a->n < 1 || a->n > (1 << 30) ||
         !isfinite(a->inv_temperature) || !(a->inv_temperature > 0.0f)) {
@@ -547,16 +602,37 @@ bool valid_mass(const inference_cuda_shortlist_mass_args *a, void *stream) {
     }
     const uintptr_t x = uintptr_t(a->logits), s = uintptr_t(a->scratch);
     if (x % 4 || s % 16) return false;
-    const size_t bytes = size_t(a->n) * 4;
-    return s <= x ? mass_scratch_bytes(a->k) <= x - s : bytes <= s - x;
+    return apart_spans(x, size_t(a->n) * 4, s, mass_scratch_bytes(a->k));
+}
+
+bool valid_mass_masked(const inference_cuda_shortlist_mass_masked_args *a, void *stream) {
+    if (!a || !stream || !width_ok(a->k) || !a->logits || !a->bitmask || !a->scratch ||
+        a->n < 1 || a->n > (1 << 30) || !isfinite(a->inv_temperature) ||
+        !(a->inv_temperature > 0.0f)) {
+        return false;
+    }
+    const uintptr_t x = uintptr_t(a->logits), m = uintptr_t(a->bitmask), s = uintptr_t(a->scratch);
+    if (x % 4 || m % 4 || s % 16) return false;
+    const size_t sb = mass_scratch_bytes(a->k);
+    return apart_spans(x, size_t(a->n) * 4, s, sb) && apart_spans(m, bitmask_bytes(a->n), s, sb);
 }
 
 bool valid(const inference_cuda_shortlist_args *a, void *stream) {
     if (!a || !stream || !width_ok(a->k) || !a->logits || !a->scratch || a->n < 1 || a->n > (1 << 30)) return false;
     const uintptr_t x = uintptr_t(a->logits), s = uintptr_t(a->scratch);
     if (x % 4 || s % 16) return false;
-    const size_t bytes = size_t(a->n) * 4;
-    return s <= x ? scratch_bytes(a->k) <= x - s : bytes <= s - x;
+    return apart_spans(x, size_t(a->n) * 4, s, scratch_bytes(a->k));
+}
+
+bool valid_masked(const inference_cuda_shortlist_masked_args *a, void *stream) {
+    if (!a || !stream || !width_ok(a->k) || !a->logits || !a->bitmask || !a->scratch ||
+        a->n < 1 || a->n > (1 << 30)) {
+        return false;
+    }
+    const uintptr_t x = uintptr_t(a->logits), m = uintptr_t(a->bitmask), s = uintptr_t(a->scratch);
+    if (x % 4 || m % 4 || s % 16) return false;
+    const size_t sb = scratch_bytes(a->k);
+    return apart_spans(x, size_t(a->n) * 4, s, sb) && apart_spans(m, bitmask_bytes(a->n), s, sb);
 }
 
 bool valid_rows(const inference_cuda_shortlist_rows_args *a, void *stream) {
@@ -671,6 +747,43 @@ extern "C" int inference_cuda_shortlist_rows_launch(const inference_cuda_shortli
     }
 }
 
+extern "C" int inference_cuda_shortlist_masked_launch(
+    const inference_cuda_shortlist_masked_args *a, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (!valid_masked(a, stream)) return INFERENCE_CUDA_INVALID_ARGUMENT;
+        Failure failure;
+        const cudaStream_t s = static_cast<cudaStream_t>(stream);
+        const bool fast = shortlist_fast_enabled();
+        auto run = [&](auto width) {
+            constexpr int K = decltype(width)::value;
+            auto parts = static_cast<PartK<K> *>(a->scratch);
+            if (fast) {
+                shortlist_parts_masked_fast_k<K><<<kTiles, kThreads, 0, s>>>(
+                    static_cast<const float *>(a->logits), a->bitmask, a->n, parts);
+            } else {
+                shortlist_parts_masked_k<K><<<kTiles, kThreads, 0, s>>>(
+                    static_cast<const float *>(a->logits), a->bitmask, a->n, parts);
+            }
+            failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+            if (failure.ok()) {
+                if (fast) {
+                    shortlist_final_fast_k<K><<<1, kThreads, 0, s>>>(parts);
+                } else {
+                    shortlist_final_k<K><<<1, kThreads, 0, s>>>(parts);
+                }
+                failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+            }
+        };
+        if (a->k == kWidthA) run(std::integral_constant<int, kWidthA>{});
+        else run(std::integral_constant<int, kWidthB>{});
+        report_stage(out_stage, failure.stage);
+        return int(failure.err);
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
 extern "C" int inference_cuda_shortlist_mass_launch(const inference_cuda_shortlist_mass_args *a,
                                                     void *stream, int *out_stage) {
     try {
@@ -680,6 +793,24 @@ extern "C" int inference_cuda_shortlist_mass_launch(const inference_cuda_shortli
         shortlist_mass_k<<<kMassBlocks, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
             static_cast<const float *>(a->logits), a->n, static_cast<char *>(a->scratch),
             a->inv_temperature, result_offset(a->k), mass_offset(a->k));
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return int(failure.err);
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_shortlist_mass_masked_launch(
+    const inference_cuda_shortlist_mass_masked_args *a, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (!valid_mass_masked(a, stream)) return INFERENCE_CUDA_INVALID_ARGUMENT;
+        Failure failure;
+        shortlist_mass_masked_k<<<kMassBlocks, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+            static_cast<const float *>(a->logits), a->bitmask, a->n,
+            static_cast<char *>(a->scratch), a->inv_temperature, result_offset(a->k),
+            mass_offset(a->k));
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);
         return int(failure.err);

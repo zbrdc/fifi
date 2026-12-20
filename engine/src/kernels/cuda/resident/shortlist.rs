@@ -3,7 +3,7 @@
 use crate::EngError;
 use crate::kernels::cuda::context::{Claim, require_apart, require_fit};
 use crate::kernels::cuda::native::resident::shortlist::{
-    self as raw, MassRaw, ShortlistRaw, ShortlistRowsRaw,
+    self as raw, MassMaskedRaw, MassRaw, ShortlistMaskedRaw, ShortlistRaw, ShortlistRowsRaw,
 };
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
 pub(crate) const K: usize = raw::K;
@@ -81,6 +81,27 @@ pub(crate) struct ShortlistCall<'a> {
     /// The ranked width: [`K`] or [`WIDE_K`].
     pub(crate) k: usize,
 }
+
+pub(crate) struct ShortlistMaskedCall<'a> {
+    pub(crate) logits: DeviceRange<'a>,
+    pub(crate) bitmask: DeviceRange<'a>,
+    pub(crate) scratch: DeviceRange<'a>,
+    pub(crate) n: usize,
+    /// The ranked width: [`K`] or [`WIDE_K`].
+    pub(crate) k: usize,
+}
+
+pub(crate) struct ShortlistMassMaskedCall<'a> {
+    pub(crate) logits: DeviceRange<'a>,
+    pub(crate) bitmask: DeviceRange<'a>,
+    /// The shortlist scratch extended to [`MASS_SCRATCH_BYTES`].
+    pub(crate) scratch: DeviceRange<'a>,
+    pub(crate) n: usize,
+    /// One over the sampling temperature: finite and positive.
+    pub(crate) inv_temperature: f32,
+    /// The width of the record the shortlist launch wrote.
+    pub(crate) k: usize,
+}
 impl CudaContext {
     /// The caller orders the finite-input certificate/result read after this stream work.
     pub(crate) fn shortlist(
@@ -112,6 +133,57 @@ impl CudaContext {
                 s,
                 ShortlistRaw {
                     logits,
+                    scratch,
+                    n: call.n,
+                    k: call.k,
+                },
+            )
+        })
+    }
+
+    /// Bitmask-fused stable top-K shortlist: checks raw logit finiteness on all `n` entries before
+    /// filtering by `bitmask`, so non-finite logits on masked-out tokens are still flagged.
+    pub(crate) fn shortlist_masked(
+        &self,
+        stream: &DeviceStream,
+        call: ShortlistMaskedCall<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let logits = self.raw_range(&call.logits)?;
+        let bitmask = self.raw_range(&call.bitmask)?;
+        let scratch = self.raw_range(&call.scratch)?;
+        if !(1..=raw::MAX_LOGITS).contains(&call.n) {
+            return Err(EngError::BadRequest(
+                "device shortlist vocabulary must be in 1..=2^30".to_owned(),
+            ));
+        }
+        let bytes = call
+            .n
+            .checked_mul(4)
+            .ok_or_else(|| EngError::BadRequest("device shortlist size overflows".to_owned()))?;
+        let mask_bytes =
+            call.n.div_ceil(32).checked_mul(4).ok_or_else(|| {
+                EngError::BadRequest("device shortlist bitmask overflows".to_owned())
+            })?;
+        require_fit("shortlist logits", &call.logits, bytes, 4)?;
+        require_fit("shortlist bitmask", &call.bitmask, mask_bytes, 4)?;
+        let layout = shape(call.k)?;
+        require_fit("shortlist scratch", &call.scratch, layout.scratch_bytes, 16)?;
+        let scratch_claim = Claim::of("shortlist scratch", &call.scratch, layout.scratch_bytes);
+        require_apart(
+            &scratch_claim,
+            &Claim::of("shortlist logits", &call.logits, bytes),
+        )?;
+        require_apart(
+            &scratch_claim,
+            &Claim::of("shortlist bitmask", &call.bitmask, mask_bytes),
+        )?;
+        self.launch_on(stream, move |s| {
+            raw::launch_masked(
+                s,
+                ShortlistMaskedRaw {
+                    logits,
+                    bitmask,
                     scratch,
                     n: call.n,
                     k: call.k,
@@ -167,6 +239,69 @@ impl CudaContext {
                 s,
                 MassRaw {
                     logits,
+                    scratch,
+                    n: call.n,
+                    inv_temperature: call.inv_temperature,
+                    k: call.k,
+                },
+            )
+        })
+    }
+
+    /// Bitmask-fused softmax mass over allowed tokens only after [`Self::shortlist_masked`].
+    pub(crate) fn shortlist_mass_masked(
+        &self,
+        stream: &DeviceStream,
+        call: ShortlistMassMaskedCall<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let logits = self.raw_range(&call.logits)?;
+        let bitmask = self.raw_range(&call.bitmask)?;
+        let scratch = self.raw_range(&call.scratch)?;
+        if !(1..=raw::MAX_LOGITS).contains(&call.n) {
+            return Err(EngError::BadRequest(
+                "device shortlist mass vocabulary must be in 1..=2^30".to_owned(),
+            ));
+        }
+        if !call.inv_temperature.is_finite() || call.inv_temperature <= 0.0 {
+            return Err(EngError::BadRequest(
+                "device shortlist mass needs a finite positive inverse temperature".to_owned(),
+            ));
+        }
+        let bytes = call.n.checked_mul(4).ok_or_else(|| {
+            EngError::BadRequest("device shortlist mass size overflows".to_owned())
+        })?;
+        let mask_bytes = call.n.div_ceil(32).checked_mul(4).ok_or_else(|| {
+            EngError::BadRequest("device shortlist mass bitmask overflows".to_owned())
+        })?;
+        require_fit("shortlist mass logits", &call.logits, bytes, 4)?;
+        require_fit("shortlist mass bitmask", &call.bitmask, mask_bytes, 4)?;
+        let layout = shape(call.k)?;
+        require_fit(
+            "shortlist mass scratch",
+            &call.scratch,
+            layout.mass_scratch_bytes,
+            16,
+        )?;
+        let scratch_claim = Claim::of(
+            "shortlist mass scratch",
+            &call.scratch,
+            layout.mass_scratch_bytes,
+        );
+        require_apart(
+            &scratch_claim,
+            &Claim::of("shortlist mass logits", &call.logits, bytes),
+        )?;
+        require_apart(
+            &scratch_claim,
+            &Claim::of("shortlist mass bitmask", &call.bitmask, mask_bytes),
+        )?;
+        self.launch_on(stream, move |s| {
+            raw::launch_mass_masked(
+                s,
+                MassMaskedRaw {
+                    logits,
+                    bitmask,
                     scratch,
                     n: call.n,
                     inv_temperature: call.inv_temperature,

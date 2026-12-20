@@ -38,6 +38,20 @@ typedef struct inference_cuda_shortlist_args {
  * No allocation,copy,synchronizationorstep-statuswrite. Explicitnon-nullstreamrequired. */
 int inference_cuda_shortlist_launch(const inference_cuda_shortlist_args *args,
                                     void *stream, int *out_stage);
+typedef struct inference_cuda_shortlist_masked_args {
+    const void *logits;
+    const uint32_t *bitmask;
+    void *scratch;
+    int n;
+    int k; /* ranked width of the record: 20 or 64 */
+} inference_cuda_shortlist_masked_args;
+/* Bitmask-fused stable top-K: checks finiteness on every raw logit in [0, n) before masking
+ * (matching Sampler::sample's check_logits invariant so raw NaN/+inf/-inf on masked tokens still
+ * sets non_finite=1), and ranks only indices whose packed u32 bit is 1. When fewer than k tokens
+ * are allowed, trailing entries hold id=UINT32_MAX, logit=-INFINITY. bitmask holds ceil(n/32)
+ * u32 words, 4-byte aligned, disjoint from scratch. */
+int inference_cuda_shortlist_masked_launch(const inference_cuda_shortlist_masked_args *args,
+                                           void *stream, int *out_stage);
 typedef struct inference_cuda_shortlist_mass_args {
     const void *logits;
     void *scratch;
@@ -58,6 +72,19 @@ typedef struct inference_cuda_shortlist_mass_args {
  * inv_temperature is finite and positive. */
 int inference_cuda_shortlist_mass_launch(const inference_cuda_shortlist_mass_args *args,
                                          void *stream, int *out_stage);
+typedef struct inference_cuda_shortlist_mass_masked_args {
+    const void *logits;
+    const uint32_t *bitmask;
+    void *scratch;
+    int n;
+    float inv_temperature;
+    int k; /* the width of the record the shortlist launch wrote: 20 or 64 */
+    int reserved;
+} inference_cuda_shortlist_mass_masked_args;
+/* Bitmask-fused softmax mass over allowed indices only. When all indices are masked out (top is
+ * -INFINITY), writes 0.0 partials without producing NaN. */
+int inference_cuda_shortlist_mass_masked_launch(
+    const inference_cuda_shortlist_mass_masked_args *args, void *stream, int *out_stage);
 typedef struct inference_cuda_shortlist_rows_args {
     const void *logits;
     void *scratch;
@@ -90,6 +117,17 @@ static_assert(sizeof(inference_cuda_shortlist_mass_args)==32 &&
 static_assert(sizeof(inference_cuda_shortlist_args)==24 &&
               offsetof(inference_cuda_shortlist_args,n)==16 &&
               offsetof(inference_cuda_shortlist_args,k)==20,"argument layout");
+static_assert(sizeof(inference_cuda_shortlist_masked_args)==32 &&
+              offsetof(inference_cuda_shortlist_masked_args,bitmask)==8 &&
+              offsetof(inference_cuda_shortlist_masked_args,scratch)==16 &&
+              offsetof(inference_cuda_shortlist_masked_args,n)==24 &&
+              offsetof(inference_cuda_shortlist_masked_args,k)==28,"masked argument layout");
+static_assert(sizeof(inference_cuda_shortlist_mass_masked_args)==40 &&
+              offsetof(inference_cuda_shortlist_mass_masked_args,bitmask)==8 &&
+              offsetof(inference_cuda_shortlist_mass_masked_args,scratch)==16 &&
+              offsetof(inference_cuda_shortlist_mass_masked_args,n)==24 &&
+              offsetof(inference_cuda_shortlist_mass_masked_args,inv_temperature)==28 &&
+              offsetof(inference_cuda_shortlist_mass_masked_args,k)==32,"mass masked argument layout");
 static_assert(sizeof(inference_cuda_shortlist_rows_args)==56 &&
               offsetof(inference_cuda_shortlist_rows_args,logits)==0 &&
               offsetof(inference_cuda_shortlist_rows_args,scratch)==8 &&

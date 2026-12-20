@@ -485,6 +485,13 @@ pub(crate) struct Core<B = DefaultBuffer> {
     pub(crate) fixup: B,
     pub(crate) logits: B,
     pub(crate) shortlist: B,
+    /// Packed `u32` grammar bitmask staging buffer (`ceil(vocab/32) * 4` bytes, aliased with
+    /// mixer scratch in phased arenas so it adds 0 bytes of persistent VRAM).
+    pub(crate) logit_mask: B,
+}
+
+fn logit_mask_bytes(vocab: usize) -> usize {
+    vocab.max(1).div_ceil(32) * size_of::<u32>()
 }
 
 impl<B> Core<B> {
@@ -509,12 +516,13 @@ impl<B> Core<B> {
             fixup: a.bytes(w.fixup)?,
             logits: a.floats(w.vocab)?,
             shortlist: a.bytes(SHORTLIST_SCRATCH_BYTES)?,
+            logit_mask: a.bytes(logit_mask_bytes(w.vocab))?,
         })
     }
 
     /// Like [`Self::new`], tagging persistent core buffers with `phases[0]`, mixer-only buffers
-    /// (`proj`, `conv_out`, `read`) with `phases[1]`, and `read_q8` with `phases[2]` so disjoint
-    /// execution phases can alias inside a shared [`ArenaOnDevice`].
+    /// (`proj`, `conv_out`, `read`, `logit_mask`) with `phases[1]`, and `read_q8` with `phases[2]`
+    /// so disjoint execution phases can alias inside a shared [`ArenaOnDevice`].
     #[cfg(feature = "native-cuda")]
     pub(crate) fn new_phased<A: PhasedAlloc<Buf = B>>(
         a: &A,
@@ -538,11 +546,15 @@ impl<B> Core<B> {
                     a.bytes(SHORTLIST_SCRATCH_BYTES)?,
                 ))
             })?;
-        let (proj, conv_out, read) = a.in_phase(mixer.0, mixer.1, |a| {
+        // `logit_mask` is only uploaded/read after `decode_to_logits` finishes all layers, so
+        // placing it in `mixer` keeps it strictly disjoint from persistent `logits` and
+        // `shortlist` while aliasing with FFN/MLA scratch at zero extra arena bytes.
+        let (proj, conv_out, read, logit_mask) = a.in_phase(mixer.0, mixer.1, |a| {
             Ok((
                 a.floats(n * w.proj)?,
                 a.floats(n * w.conv)?,
                 a.floats(n * w.read)?,
+                a.bytes(logit_mask_bytes(w.vocab))?,
             ))
         })?;
         let read_q8 = a.in_phase(read_q8_phase.0, read_q8_phase.1, |a| a.bytes(read_q8_bytes))?;
@@ -562,6 +574,7 @@ impl<B> Core<B> {
             fixup,
             logits,
             shortlist,
+            logit_mask,
         })
     }
 
@@ -592,6 +605,7 @@ impl<B> Core<B> {
             fixup: a.bytes(word)?,
             logits: a.bytes(word)?,
             shortlist: a.bytes(word)?,
+            logit_mask: a.bytes(word)?,
         })
     }
 
@@ -639,6 +653,7 @@ impl Core<DeviceBuffer> {
             stream,
             logits: &self.logits,
             scratch: &self.shortlist,
+            logit_mask: Some(&self.logit_mask),
             vocab,
         }
     }

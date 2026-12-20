@@ -40,7 +40,7 @@
 
 use crate::EngError;
 use crate::checkpoint_json::UniqueValue;
-use crate::tokenizer::{ConstraintError, GrammarPhase, LazyGrammarController};
+use crate::tokenizer::{ConstraintError, GrammarPhase, LazyGrammarController, LogitBitmask};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::fs;
@@ -1535,6 +1535,171 @@ impl Sampler {
         self.capture.is_some()
     }
 
+    /// Produces the active grammar bitmask for the next decode step (`Ok(None)` when unconstrained).
+    #[cfg_attr(
+        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+        allow(dead_code, reason = "used by the CUDA constrained shortlist path")
+    )]
+    pub(crate) fn next_grammar_bitmask(&mut self) -> Result<Option<LogitBitmask>, EngError> {
+        match self.grammar.as_mut() {
+            Some(ctrl) => ctrl.next_bitmask().map_err(grammar_err),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether a CUDA step may answer this constrained sampler's draw on the device via the
+    /// bitmask-fused shortlist (+ softmax-mass certificate for open-vocabulary `top_k == 0`).
+    /// Requires an active grammar mask, no capture/modifiers/logprobs, and (when requested) a
+    /// latched first-token unmasked margin so first-decode margin telemetry matches host `sample`.
+    #[cfg_attr(
+        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+        allow(dead_code, reason = "used by the CUDA constrained shortlist path")
+    )]
+    pub(crate) fn can_shortlist_sample_masked(&self, require_latched_margin: bool) -> bool {
+        if !self.is_grammar_mask_active()
+            || self.capture_armed()
+            || self.has_logits_modifiers()
+            || self.wants_logprobs()
+            || (require_latched_margin && self.first_top2_margin().is_none())
+        {
+            return false;
+        }
+        if self.params.is_greedy() || (1..=20).contains(&self.params.top_k) {
+            return true;
+        }
+        if self.params.top_k == 0 && !self.params.has_distribution_truncation() {
+            let inv_temp = (1.0 / self.params.temperature) as f32;
+            return inv_temp.is_finite() && inv_temp > 0.0;
+        }
+        false
+    }
+
+    /// Draws one token from a device-ranked bitmask-filtered shortlist (`0..=20` finite allowed
+    /// candidates) for constrained greedy or constrained `top_k` in `1..=20` sampling.
+    #[cfg_attr(
+        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+        allow(dead_code, reason = "used by the CUDA constrained shortlist path")
+    )]
+    pub(crate) fn sample_shortlist_masked(
+        &mut self,
+        ranked: &[(u32, f32)],
+        vocab: usize,
+    ) -> Result<u32, EngError> {
+        if !self.is_grammar_mask_active()
+            || self.capture_armed()
+            || self.has_logits_modifiers()
+            || self.wants_logprobs()
+        {
+            return Err(EngError::BadRequest(
+                "masked device shortlist requires an active grammar mask without capture, modifiers, or logprobs"
+                    .to_owned(),
+            ));
+        }
+        if !self.params.is_greedy() && !(1..=20).contains(&self.params.top_k) {
+            return Err(EngError::BadRequest(
+                "masked device shortlist requires greedy or top_k 1 through 20".to_owned(),
+            ));
+        }
+        check_shortlist_masked(ranked, vocab)?;
+        if ranked.is_empty() {
+            return Err(EngError::BadRequest(
+                "the active mask removed every vocabulary token".to_owned(),
+            ));
+        }
+        if self.params.is_greedy() {
+            return Ok(ranked[0].0);
+        }
+        let ranked = &ranked[..ranked.len().min(self.params.top_k as usize)];
+        let top = f64::from(ranked[0].1);
+        let (weights, total) = ranked_weights(ranked, top, self.params.temperature);
+        let rng = &mut self.rng;
+        Ok(draw_kept(
+            self.params,
+            ranked,
+            &weights,
+            total,
+            || rng.next_unit(),
+            None,
+        )?
+        .0)
+    }
+
+    /// Draws one token of a constrained open-vocabulary (`top_k == 0`) row from its bitmask-fused
+    /// device top-20 and masked softmax mass. When fewer than 20 allowed tokens exist, `ranked`
+    /// already contains the complete allowed set and answers directly with zero host fallback;
+    /// otherwise `open_pick` certifies the draw or falls back to reading the logits row and
+    /// masking on host using the exact same random unit.
+    #[cfg_attr(
+        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+        allow(dead_code, reason = "used by the CUDA constrained shortlist path")
+    )]
+    pub(crate) fn sample_open_shortlist_masked(
+        &mut self,
+        ranked: &[(u32, f32)],
+        vocab: usize,
+        mass: f64,
+        mask: &LogitBitmask,
+        row: impl FnOnce() -> Result<Vec<f32>, EngError>,
+    ) -> Result<u32, EngError> {
+        if !self.is_grammar_mask_active()
+            || self.capture_armed()
+            || self.has_logits_modifiers()
+            || self.wants_logprobs()
+            || self.params.is_greedy()
+            || self.params.top_k != 0
+            || self.params.has_distribution_truncation()
+        {
+            return Err(EngError::BadRequest(
+                "masked device open draw requires active grammar, non-greedy top_k 0, and no capture"
+                    .to_owned(),
+            ));
+        }
+        check_shortlist_masked(ranked, vocab)?;
+        if ranked.is_empty() {
+            return Err(EngError::BadRequest(
+                "the active mask removed every vocabulary token".to_owned(),
+            ));
+        }
+        if ranked.len() < 20 {
+            open_draws::note(false);
+            let top = f64::from(ranked[0].1);
+            let (weights, total) = ranked_weights(ranked, top, self.params.temperature);
+            let rng = &mut self.rng;
+            return Ok(draw_kept(
+                self.params,
+                ranked,
+                &weights,
+                total,
+                || rng.next_unit(),
+                None,
+            )?
+            .0);
+        }
+        if !mass.is_finite() || mass <= 0.0 {
+            return Err(invalid_logits(
+                "device masked softmax mass is not a positive finite sum",
+            ));
+        }
+        let unit = self.rng.next_unit();
+        if let Some(token) = open_pick(self.params, ranked, mass, unit) {
+            open_draws::note(false);
+            return Ok(token);
+        }
+        open_draws::note(true);
+        let mut logits = row()?;
+        if logits.len() != vocab {
+            return Err(invalid_logits(
+                "device masked open draw fallback row has the wrong width",
+            ));
+        }
+        check_logits(&logits)?;
+        mask.apply_to_logits(&mut logits);
+        if logits.len() > mask.vocab {
+            logits[mask.vocab..].fill(f32::NEG_INFINITY);
+        }
+        pick_row_masked(self.params, &logits, || unit, None).map(|(token, _)| token)
+    }
+
     /// Whether a device step may answer this sampler's draw from the device shortlist and the
     /// softmax mass of the row ([`Sampler::sample_open_shortlist`]): an open-vocabulary draw
     /// (`top_k` 0) at a positive temperature, with no capture armed (an armed sampler records the
@@ -2124,6 +2289,23 @@ pub(crate) fn check_shortlist(ranked: &[(u32, f32)], vocab: usize) -> Result<(),
     if vocab == 0 || u32::try_from(vocab).is_err() || ranked.len() != vocab.min(20) {
         return Err(invalid_logits("device shortlist has the wrong length"));
     }
+    check_shortlist_entries(ranked, vocab)
+}
+
+#[cfg_attr(
+    not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+    allow(dead_code, reason = "used by the CUDA constrained shortlist path")
+)]
+pub(crate) fn check_shortlist_masked(ranked: &[(u32, f32)], vocab: usize) -> Result<(), EngError> {
+    if vocab == 0 || u32::try_from(vocab).is_err() || ranked.len() > vocab.min(20) {
+        return Err(invalid_logits(
+            "masked device shortlist has the wrong length",
+        ));
+    }
+    check_shortlist_entries(ranked, vocab)
+}
+
+fn check_shortlist_entries(ranked: &[(u32, f32)], vocab: usize) -> Result<(), EngError> {
     for (index, &(id, value)) in ranked.iter().enumerate() {
         if id as usize >= vocab
             || !value.is_finite()
@@ -5938,5 +6120,68 @@ mod open_draw_tests {
             super::truncation_keep(typical, &weights),
             vec![true, true, true, false]
         );
+    }
+
+    #[test]
+    fn masked_shortlist_and_open_draw_match_host_sample() {
+        let vocab = 64usize;
+        let logits: Vec<f32> = (0..vocab)
+            .map(|i| ((i * 29 + 7) % 53) as f32 * 0.1 - 2.0)
+            .collect();
+        let allowed_sets = [
+            vec![5u32, 17, 42],
+            (0..vocab as u32).filter(|id| id % 2 == 0).collect(),
+        ];
+        for allowed in allowed_sets {
+            let mut mask = crate::tokenizer::LogitBitmask::empty(vocab);
+            for &id in &allowed {
+                mask.set(id, true);
+            }
+            let mut ranked: Vec<(u32, f32)> = allowed
+                .iter()
+                .map(|&id| (id, logits[id as usize]))
+                .collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let top = f64::from(ranked[0].1);
+            let ranked20: Vec<(u32, f32)> = ranked.iter().copied().take(20).collect();
+
+            for &params in &[
+                SamplingParams::greedy(),
+                SamplingParams::new(0.8, 0.9, 10).unwrap(),
+                SamplingParams::new(0.9, 0.95, 0).unwrap(),
+            ] {
+                let mk = || {
+                    let cfg = LazyGrammarConfig::new(vocab, (vocab - 1) as u32, vec![]);
+                    let ctrl = LazyGrammarController::new(
+                        cfg,
+                        AllowedTokenSet::new(allowed.clone(), vec![]),
+                    )
+                    .into_boxed();
+                    Sampler::new(params, 123).with_lazy_grammar(ctrl)
+                };
+                let mut host = mk();
+                let mut dev = mk();
+                assert!(!dev.can_shortlist_sample_masked(true));
+                assert!(dev.can_shortlist_sample_masked(false));
+                let want = host.sample(&logits).expect("host");
+                let got = if !params.is_greedy() && params.top_k() == 0 {
+                    let inv_t = (1.0 / params.temperature()) as f32;
+                    let mass: f64 = ranked
+                        .iter()
+                        .map(|&(_, v)| f64::from(((v - top as f32) * inv_t).exp()))
+                        .sum();
+                    dev.sample_open_shortlist_masked(&ranked20, vocab, mass, &mask, || {
+                        Ok(logits.clone())
+                    })
+                    .expect("open masked")
+                } else {
+                    dev.sample_shortlist_masked(&ranked20, vocab)
+                        .expect("masked")
+                };
+                dev.observe_external_token(got).expect("observe");
+                assert_eq!(got, want, "params={params:?}");
+                assert_eq!(dev.rng_state(), host.rng_state());
+            }
+        }
     }
 }
