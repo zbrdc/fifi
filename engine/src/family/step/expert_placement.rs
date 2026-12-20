@@ -791,10 +791,14 @@ pub(crate) fn kv_device_reserve(
 
 /// Base non-full-KV startup reserve (keep_free + device headroom + sliding-window rings).
 #[cfg_attr(
-    not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+    not(any(
+        test,
+        all(feature = "native-cuda", target_os = "linux"),
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
     allow(
         dead_code,
-        reason = "Flint SWA+full KV base reserve shared by CUDA loader and host admission tests"
+        reason = "SWA+full KV base reserve shared by CUDA/Metal loaders and host admission tests"
     )
 )]
 pub(crate) fn swa_kv_base_reserve(
@@ -810,6 +814,41 @@ pub(crate) fn swa_kv_base_reserve(
         .saturating_mul(sliding_window.saturating_add(slack) as u64)
         .saturating_mul((2 * heads_kv * head_dim * 2) as u64);
     keep_free + dev.load_headroom + dev.load_unplanned + dev.uncertainty_band + swa_bytes
+}
+
+/// Full startup device KV reserve for sliding-window + global-attention models (e.g. Muse Glimmer).
+#[cfg_attr(
+    not(any(
+        test,
+        all(feature = "native-cuda", target_os = "linux"),
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(
+        dead_code,
+        reason = "SWA+full KV reserve shared by CUDA/Metal loaders and host tests"
+    )
+)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn swa_kv_device_reserve(
+    label: &str,
+    keep_free: u64,
+    swa_layers: usize,
+    sliding_window: usize,
+    slack: usize,
+    heads_kv: usize,
+    head_dim: usize,
+    kv_per_cell: u64,
+    target_cells: u64,
+) -> Result<u64, EngError> {
+    let base = swa_kv_base_reserve(
+        keep_free,
+        swa_layers,
+        sliding_window,
+        slack,
+        heads_kv,
+        head_dim,
+    );
+    kv_device_reserve(label, base, kv_per_cell, target_cells)
 }
 
 #[cfg(test)]
