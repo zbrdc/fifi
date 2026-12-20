@@ -158,7 +158,10 @@ pub(crate) fn object_per_part(part_bytes: &[usize]) -> SlabLayout {
 
 /// A landing in a vector of host memory, for a family whose snapshot is one: the layout is
 /// checked against the `available` host memory the family reads (the bound its own budget puts on
-/// it included) and the allocation is fallible. Unknown availability counts as room.
+/// it included) and the allocation is fallible. Uses OS `alloc_zeroed` so large buffers skip
+/// eager user-space zero-fill before restore overwrites them, keeping gaps safely zeroed and
+/// leaving untouched pages unfaulted on early failure or cancellation. Unknown availability counts
+/// as room.
 pub(crate) fn vec_landing(
     label: &str,
     layout: &SlabLayout,
@@ -170,11 +173,30 @@ pub(crate) fn vec_landing(
             "{label}: an entry of {total} B is over the {room} B of room the host has for one"
         )));
     }
-    let mut data = Vec::new();
-    data.try_reserve_exact(total).map_err(|_| {
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let alloc_layout = std::alloc::Layout::array::<u8>(total).map_err(|_| {
         EngError::MemoryPlan(format!("{label}: {total} B do not fit in host memory"))
     })?;
-    data.resize(total, 0u8);
+    // SAFETY: `total > 0`, `alloc_layout` matches `Vec<u8>`'s exact global allocator layout
+    // (`align == 1, size == total`), and null is checked before calling `Vec::from_raw_parts`.
+    #[allow(
+        unsafe_code,
+        reason = "fallible OS alloc_zeroed avoids eager user-space zero-fill before restore"
+    )]
+    let ptr = unsafe { std::alloc::alloc_zeroed(alloc_layout) };
+    if ptr.is_null() {
+        return Err(EngError::MemoryPlan(format!(
+            "{label}: {total} B do not fit in host memory"
+        )));
+    }
+    // SAFETY: `ptr` was returned non-null by `alloc_zeroed(alloc_layout)` with `total` zeroed bytes.
+    #[allow(
+        unsafe_code,
+        reason = "fallible OS alloc_zeroed avoids eager user-space zero-fill before restore"
+    )]
+    let data = unsafe { Vec::from_raw_parts(ptr, total, total) };
     Ok(data)
 }
 

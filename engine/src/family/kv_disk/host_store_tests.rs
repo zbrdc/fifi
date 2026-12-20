@@ -1500,3 +1500,17 @@ fn async_promote_and_retry_preserve_job_tenant_scope_across_tenant_switch() {
         alpha_short_snap.data.as_slice()
     );
 }
+
+#[test]
+fn vec_landing_handles_zero_zeroed_pages_and_budget_refusal() {
+    let empty = object_per_part(&[]);
+    assert!(vec_landing("test", &empty, Some(0)).unwrap().is_empty());
+
+    let layout = object_per_part(&[256 * 1024]);
+    let buf = vec_landing("test", &layout, Some(256 * 1024)).unwrap();
+    assert_eq!(buf.len(), 256 * 1024);
+    assert!(buf.iter().all(|&b| b == 0));
+
+    let err = vec_landing("test", &layout, Some(256 * 1024 - 1)).unwrap_err();
+    assert!(matches!(err, EngError::MemoryPlan(_)), "{err:?}");
+}
