@@ -1767,7 +1767,7 @@ pub(crate) fn select_explicit_gguf_card_reuse(
     prefix_reuse: bool,
     pooled: bool,
     gguf_path: &std::path::Path,
-    max_header_bytes: usize,
+    max_header_bytes: u64,
     text_identity: &crate::tokenizer::TokenizerIdentity,
 ) -> Result<CardReuseSelection, EngError> {
     let prefix_limits = if prefix_reuse {
@@ -1777,10 +1777,7 @@ pub(crate) fn select_explicit_gguf_card_reuse(
     };
     let plain_reuse = prefix_reuse.then_some(crate::family::executor::KEPT_LIMITS);
     let disk = if pooled && prefix_reuse {
-        let header = crate::weights::shared_header(
-            gguf_path,
-            u64::try_from(max_header_bytes).unwrap_or(u64::MAX),
-        )?;
+        let header = crate::weights::shared_header(gguf_path, max_header_bytes)?;
         explicit_gguf_disk_plan(
             label,
             family_dir,
