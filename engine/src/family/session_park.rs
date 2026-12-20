@@ -3126,7 +3126,7 @@ struct SpillJob {
     op_seq: u64,
     slot_idx: usize,
     offset: u64,
-    bytes: Arc<Vec<u8>>,
+    bytes: Arc<ParkedPayload>,
     reservation_bytes: u64,
     pool_gen: u64,
 }
@@ -3143,7 +3143,7 @@ type WritePauseHook = Arc<(Mutex<(bool, bool)>, std::sync::Condvar)>;
 #[derive(Default)]
 struct SpillShared {
     #[cfg(unix)]
-    inflight: HashMap<u64, Arc<Vec<u8>>>,
+    inflight: HashMap<u64, Arc<ParkedPayload>>,
     #[cfg(unix)]
     completed_digests: HashMap<u64, [u8; 32]>,
     #[cfg(unix)]
@@ -3225,9 +3225,9 @@ fn try_set_nocow(path: &Path) {
 fn recycle_writer_job_buf(
     guard: &mut SpillShared,
     job_pool_gen: u64,
-    bytes: Arc<Vec<u8>>,
+    bytes: Arc<ParkedPayload>,
 ) -> Option<Vec<u8>> {
-    let buf = Arc::try_unwrap(bytes).ok()?;
+    let buf = Arc::try_unwrap(bytes).ok()?.kv_rows;
     if guard.d2h_pool_disabled || guard.d2h_pool_gen != job_pool_gen {
         return Some(buf);
     }
@@ -3375,18 +3375,18 @@ fn run_spill_writer(
                         st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
                     }
                 }
-                let digest: [u8; 32] = Sha256::digest(job.bytes.as_slice()).into();
+                let digest: [u8; 32] = Sha256::digest(job.bytes.kv_rows.as_slice()).into();
                 #[cfg(test)]
                 let res = if partial_fail {
                     // Simulate partial write that extended the slab before returning I/O error.
-                    let prefix_len = job.bytes.len().clamp(1, 16);
+                    let prefix_len = job.bytes.kv_rows.len().clamp(1, 16);
                     let _ = write_spill_direct_or_buffered(
                         &worker_file,
                         direct_worker_file.as_ref(),
                         &mut aligned_buf,
                         &direct_report,
                         job.offset,
-                        &job.bytes[..prefix_len],
+                        &job.bytes.kv_rows.as_slice()[..prefix_len],
                     );
                     Err(std::io::Error::other("injected partial NVMe write failure"))
                 } else {
@@ -3396,7 +3396,7 @@ fn run_spill_writer(
                         &mut aligned_buf,
                         &direct_report,
                         job.offset,
-                        job.bytes.as_slice(),
+                        job.bytes.kv_rows.as_slice(),
                     )
                 };
                 #[cfg(not(test))]
@@ -3406,7 +3406,7 @@ fn run_spill_writer(
                     &mut aligned_buf,
                     &direct_report,
                     job.offset,
-                    job.bytes.as_slice(),
+                    job.bytes.kv_rows.as_slice(),
                 );
 
                 let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -4946,15 +4946,21 @@ impl FreelistSpillStore {
         chunk_id: ChunkId,
         bytes: Vec<u8>,
     ) -> Result<(), EngError> {
-        self.enqueue_spill_arc(chunk_id, Arc::new(bytes))
+        self.enqueue_spill_parked(
+            chunk_id,
+            Arc::new(ParkedPayload {
+                state: Vec::new(),
+                kv_rows: bytes,
+            }),
+        )
     }
 
-    pub(crate) fn enqueue_spill_arc(
+    pub(crate) fn enqueue_spill_parked(
         &mut self,
         chunk_id: ChunkId,
-        bytes: Arc<Vec<u8>>,
+        bytes: Arc<ParkedPayload>,
     ) -> Result<(), EngError> {
-        let byte_len = bytes.len();
+        let byte_len = bytes.kv_rows.len();
         if byte_len > self.slot_stride_bytes {
             return Err(bad_request(format!(
                 "NVMe spill block ({byte_len} B) exceeds slot_stride_bytes ({})",
@@ -5044,7 +5050,7 @@ impl FreelistSpillStore {
             };
             {
                 let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-                guard.inflight.insert(op_seq, Arc::clone(&bytes));
+                guard.inflight.insert(op_seq, bytes.clone());
                 *guard.writer_active_slots.entry(slot_idx).or_insert(0) += 1;
                 if let Some(res) = write_reservation {
                     guard.pending_reservations.insert(op_seq, res);
@@ -5076,12 +5082,12 @@ impl FreelistSpillStore {
         };
         #[cfg(not(unix))]
         let (digest_opt, initial_budget_state) = {
-            let d: [u8; 32] = Sha256::digest(&bytes).into();
+            let d: [u8; 32] = Sha256::digest(bytes.kv_rows.as_slice()).into();
             if slot_idx >= self.mem_slots.len() {
                 self.mem_slots
                     .resize_with(slot_idx + 1, || vec![0u8; self.slot_stride_bytes]);
             }
-            self.mem_slots[slot_idx][..byte_len].copy_from_slice(&bytes);
+            self.mem_slots[slot_idx][..byte_len].copy_from_slice(bytes.kv_rows.as_slice());
             let tag = if let Some(res) = write_reservation {
                 let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
                 guard.tracked_committed_bytes = guard
@@ -5163,7 +5169,7 @@ impl FreelistSpillStore {
             };
             if let Some(arc_bytes) = inflight_hit {
                 self.touch(chunk_id);
-                return Ok(Some((*arc_bytes).clone()));
+                return Ok(Some(arc_bytes.kv_rows.clone()));
             }
             match meta.digest {
                 Some(d) => d,
@@ -5293,7 +5299,7 @@ impl FreelistSpillStore {
                 };
                 match state {
                     Ok(Err(arc_bytes)) => {
-                        ready.push((out_idx, VerifiedBlockBytes::Shared(arc_bytes)));
+                        ready.push((out_idx, VerifiedBlockBytes::Ram(arc_bytes)));
                         continue;
                     }
                     Ok(Ok(d)) => {
@@ -6815,9 +6821,9 @@ impl PingPongStaging {
 }
 
 struct SaveTransaction {
-    ram_snap: crate::family::parking::ParkStoreSnapshot,
-    prev_block_tier: HashMap<ChunkId, BlockTier>,
-    prev_refcount: HashMap<ChunkId, usize>,
+    ram_undo: crate::family::parking::ParkUndoLog,
+    tier_undo: Vec<(ChunkId, Option<BlockTier>)>,
+    refcount_undo: Vec<(ChunkId, Option<usize>)>,
     spilled_to_nvme: Vec<ChunkId>,
     nvme_evicted: Vec<ChunkId>,
     temp_pinned: Vec<ChunkId>,
@@ -7460,6 +7466,14 @@ impl SessionParkStore {
     }
 
     fn touch_blocks_batch(&mut self, cids: &[ChunkId]) {
+        self.touch_blocks_batch_logged(cids, None);
+    }
+
+    fn touch_blocks_batch_logged(
+        &mut self,
+        cids: &[ChunkId],
+        mut tx: Option<&mut SaveTransaction>,
+    ) {
         if cids.is_empty() {
             return;
         }
@@ -7468,7 +7482,8 @@ impl SessionParkStore {
             match self.block_tier.get(&cid).copied() {
                 Some(BlockTier::HostRam) => {
                     let key = self.park_key_for(&cid);
-                    let _ = self.ram.touch_exact(&key);
+                    let undo = tx.as_deref_mut().map(|t| &mut t.ram_undo);
+                    let _ = self.ram.touch_exact_logged(&key, undo);
                 }
                 Some(BlockTier::Nvme) => nvme_cids.push(cid),
                 _ => {}
@@ -7481,11 +7496,24 @@ impl SessionParkStore {
         }
     }
 
+    fn tx_set_block_tier(&mut self, tx: &mut SaveTransaction, cid: ChunkId, tier: BlockTier) {
+        let prev = self.block_tier.insert(cid, tier);
+        if prev != Some(tier) {
+            tx.tier_undo.push((cid, prev));
+        }
+    }
+
+    fn tx_remove_block_tier(&mut self, tx: &mut SaveTransaction, cid: &ChunkId) {
+        if let Some(prev) = self.block_tier.remove(cid) {
+            tx.tier_undo.push((*cid, Some(prev)));
+        }
+    }
+
     fn begin_tx(&self) -> SaveTransaction {
         SaveTransaction {
-            ram_snap: self.ram.snapshot(),
-            prev_block_tier: self.block_tier.clone(),
-            prev_refcount: self.chunk_refcount.clone(),
+            ram_undo: crate::family::parking::ParkUndoLog::new(),
+            tier_undo: Vec::new(),
+            refcount_undo: Vec::new(),
             spilled_to_nvme: Vec::new(),
             nvme_evicted: Vec::new(),
             temp_pinned: Vec::new(),
@@ -7494,32 +7522,62 @@ impl SessionParkStore {
 
     fn temp_pin(&mut self, tx: &mut SaveTransaction, chunk_id: ChunkId) {
         tx.temp_pinned.push(chunk_id);
-        self.pin_anchor_chunks(&[chunk_id]);
+        self.pin_anchor_chunks_logged(&[chunk_id], Some(tx));
     }
 
     fn pin_anchor_chunks(&mut self, block_chunks: &[ChunkId]) {
+        self.pin_anchor_chunks_logged(block_chunks, None);
+    }
+
+    fn pin_anchor_chunks_logged(
+        &mut self,
+        block_chunks: &[ChunkId],
+        mut tx: Option<&mut SaveTransaction>,
+    ) {
         let has_nvme = self.nvme.is_some();
         for &cid in block_chunks {
+            let prev_count = self.chunk_refcount.get(&cid).copied();
             let count = {
                 let entry = self.chunk_refcount.entry(cid).or_insert(0);
                 *entry += 1;
                 *entry
             };
+            if let Some(t) = tx.as_deref_mut() {
+                t.refcount_undo.push((cid, prev_count));
+            }
             let key = self.park_key_for(&cid);
-            self.ram.set_clean_shadow(&key, false);
+            self.ram.set_clean_shadow_logged(
+                &key,
+                false,
+                tx.as_deref_mut().map(|t| &mut t.ram_undo),
+            );
             if has_nvme {
                 // Keep shared prefix blocks (refcount >= 2) above single-anchor live blocks
                 // while leaving dead unreferenced shadows (`clean_shadow == true`) lowest.
-                self.ram.set_shared_hot(&key, count >= 2);
+                self.ram.set_shared_hot_logged(
+                    &key,
+                    count >= 2,
+                    tx.as_deref_mut().map(|t| &mut t.ram_undo),
+                );
             } else {
-                self.ram.set_pinned(&key, true);
+                self.ram
+                    .set_pinned_logged(&key, true, tx.as_deref_mut().map(|t| &mut t.ram_undo));
             }
         }
     }
 
     fn release_anchor_chunks(&mut self, block_chunks: &[ChunkId]) {
+        self.release_anchor_chunks_logged(block_chunks, None);
+    }
+
+    fn release_anchor_chunks_logged(
+        &mut self,
+        block_chunks: &[ChunkId],
+        mut tx: Option<&mut SaveTransaction>,
+    ) {
         let has_nvme = self.nvme.is_some();
         for &cid in block_chunks {
+            let prev_count = self.chunk_refcount.get(&cid).copied();
             let next = if let Some(count) = self.chunk_refcount.get_mut(&cid) {
                 *count = count.saturating_sub(1);
                 Some(*count)
@@ -7527,15 +7585,38 @@ impl SessionParkStore {
                 None
             };
             if let Some(count) = next {
+                if let Some(t) = tx.as_deref_mut() {
+                    t.refcount_undo.push((cid, prev_count));
+                }
                 let key = self.park_key_for(&cid);
                 if count == 0 {
                     self.chunk_refcount.remove(&cid);
-                    self.ram.set_pinned(&key, false);
-                    self.ram.set_shared_hot(&key, false);
-                    self.ram.set_clean_shadow(&key, true);
+                    self.ram.set_pinned_logged(
+                        &key,
+                        false,
+                        tx.as_deref_mut().map(|t| &mut t.ram_undo),
+                    );
+                    self.ram.set_shared_hot_logged(
+                        &key,
+                        false,
+                        tx.as_deref_mut().map(|t| &mut t.ram_undo),
+                    );
+                    self.ram.set_clean_shadow_logged(
+                        &key,
+                        true,
+                        tx.as_deref_mut().map(|t| &mut t.ram_undo),
+                    );
                 } else if has_nvme {
-                    self.ram.set_pinned(&key, false);
-                    self.ram.set_shared_hot(&key, count >= 2);
+                    self.ram.set_pinned_logged(
+                        &key,
+                        false,
+                        tx.as_deref_mut().map(|t| &mut t.ram_undo),
+                    );
+                    self.ram.set_shared_hot_logged(
+                        &key,
+                        count >= 2,
+                        tx.as_deref_mut().map(|t| &mut t.ram_undo),
+                    );
                 }
             }
         }
@@ -7570,44 +7651,29 @@ impl SessionParkStore {
             if charge > self.ram.evictable_non_shared_plus_free_bytes() {
                 continue;
             }
-            let need_evict = charge
-                > self
-                    .ram
-                    .budget_bytes()
-                    .saturating_sub(self.ram.used_bytes());
-            let ram_snap = need_evict.then(|| self.ram.snapshot());
-            let Ok(evicted) = self
+            let nvme_ref = self.nvme.as_ref();
+            if !self
                 .ram
-                .park_with_evictions_shadow(key.clone(), payload, false)
+                .can_evict_to_fit_matching(&key, charge, false, |ev_key| {
+                    let Some(ev_cid) = tokens_to_chunk_id(&ev_key.tokens) else {
+                        return true;
+                    };
+                    nvme_ref.is_some_and(|n| n.has_committed_slot(&ev_cid))
+                })
+            {
+                break;
+            }
+            let Ok(evicted) =
+                self.ram
+                    .park_with_evictions_shadow_arc_logged(key.clone(), payload, false, None)
             else {
                 continue;
             };
-            let mut already_nvme = Vec::new();
-            let mut spill_failed = false;
-            for (ev_key, _ev_payload, _was_clean) in evicted {
-                let Some(ev_cid) = tokens_to_chunk_id(&ev_key.tokens) else {
-                    continue;
-                };
-                if self
-                    .nvme
-                    .as_ref()
-                    .is_some_and(|n| n.has_committed_slot(&ev_cid))
-                {
-                    already_nvme.push(ev_cid);
-                } else {
-                    spill_failed = true;
-                    break;
-                }
-            }
-            if spill_failed {
-                if let Some(snap) = ram_snap {
-                    self.ram.restore_snapshot(snap);
-                }
-                break;
-            }
             self.ram.set_shared_hot(&key, true);
-            for ev_cid in &already_nvme {
-                self.block_tier.insert(*ev_cid, BlockTier::Nvme);
+            for (ev_key, _ev_payload, _was_clean) in evicted {
+                if let Some(ev_cid) = tokens_to_chunk_id(&ev_key.tokens) {
+                    self.block_tier.insert(ev_cid, BlockTier::Nvme);
+                }
             }
             self.block_tier.insert(cid, BlockTier::HostRam);
             any_tier_change = true;
@@ -7703,10 +7769,12 @@ impl SessionParkStore {
         // SHA-256 hashing and `pwrite` execute off-thread in `FreelistSpillStore` only when cold
         // blocks spill from `HostRam` to NVMe.
         let clean_shadow = !self.is_chunk_pinned(&chunk_id);
-        let evicted = match self
-            .ram
-            .park_with_evictions_shadow(key.clone(), payload, clean_shadow)
-        {
+        let evicted = match self.ram.park_with_evictions_shadow_arc_logged(
+            key.clone(),
+            payload,
+            clean_shadow,
+            Some(&mut tx.ram_undo),
+        ) {
             Ok(ev) => ev,
             Err(_) => {
                 return Err(EngError::MemoryPlan(
@@ -7715,11 +7783,13 @@ impl SessionParkStore {
             }
         };
         if self.nvme.is_none() && self.is_chunk_pinned(&chunk_id) {
-            self.ram.set_pinned(&key, true);
+            self.ram
+                .set_pinned_logged(&key, true, Some(&mut tx.ram_undo));
         } else if self.nvme.is_some()
             && self.chunk_refcount.get(&chunk_id).copied().unwrap_or(0) >= 2
         {
-            self.ram.set_shared_hot(&key, true);
+            self.ram
+                .set_shared_hot_logged(&key, true, Some(&mut tx.ram_undo));
         }
 
         let mut spilled_to_nvme = Vec::new();
@@ -7731,8 +7801,7 @@ impl SessionParkStore {
             };
             let ev_pinned = self.is_chunk_pinned(&ev_cid);
             if let Some(nvme) = &mut self.nvme {
-                let spill_bytes = Arc::new(ev_payload.kv_rows);
-                let res = match nvme.enqueue_spill_arc(ev_cid, Arc::clone(&spill_bytes)) {
+                let res = match nvme.enqueue_spill_parked(ev_cid, Arc::clone(&ev_payload)) {
                     Err(EngError::MemoryPlan(_)) => {
                         let refcounts = &self.chunk_refcount;
                         while let Some(dropped_nvme) =
@@ -7740,7 +7809,7 @@ impl SessionParkStore {
                         {
                             nvme_dropped.push(dropped_nvme);
                             if nvme
-                                .enqueue_spill_arc(ev_cid, Arc::clone(&spill_bytes))
+                                .enqueue_spill_parked(ev_cid, Arc::clone(&ev_payload))
                                 .is_ok()
                             {
                                 break;
@@ -7749,7 +7818,7 @@ impl SessionParkStore {
                             // slot was deferred until the writer clears `writer_active_slots`.
                             nvme.flush();
                             if nvme
-                                .enqueue_spill_arc(ev_cid, Arc::clone(&spill_bytes))
+                                .enqueue_spill_parked(ev_cid, Arc::clone(&ev_payload))
                                 .is_ok()
                             {
                                 break;
@@ -7773,12 +7842,12 @@ impl SessionParkStore {
                     } else {
                         if !self.d2h_pool_cross_tenant
                             && self.d2h_pool_namespace == Some(self.namespace)
-                            && let Ok(buf) = Arc::try_unwrap(spill_bytes)
+                            && let Ok(payload) = Arc::try_unwrap(ev_payload)
                         {
                             drop(push_d2h_block_buf(
                                 &mut self.d2h_block_buf_pool,
                                 &mut self.d2h_block_buf_bytes,
-                                buf,
+                                payload.kv_rows,
                             ));
                         }
                         ram_dropped.push(ev_cid);
@@ -7792,37 +7861,44 @@ impl SessionParkStore {
                         "session_park: cannot evict pinned block without NVMe spill".to_owned(),
                     ));
                 }
-                if !self.d2h_pool_cross_tenant && self.d2h_pool_namespace == Some(self.namespace) {
+                if !self.d2h_pool_cross_tenant
+                    && self.d2h_pool_namespace == Some(self.namespace)
+                    && let Ok(payload) = Arc::try_unwrap(ev_payload)
+                {
                     drop(push_d2h_block_buf(
                         &mut self.d2h_block_buf_pool,
                         &mut self.d2h_block_buf_bytes,
-                        ev_payload.kv_rows,
+                        payload.kv_rows,
                     ));
                 }
                 ram_dropped.push(ev_cid);
             }
         }
         for ev_cid in &spilled_to_nvme {
-            self.block_tier.insert(*ev_cid, BlockTier::Nvme);
+            self.tx_set_block_tier(tx, *ev_cid, BlockTier::Nvme);
         }
         for dropped in &nvme_dropped {
             if self.block_tier.get(dropped) == Some(&BlockTier::Nvme) {
-                self.block_tier.remove(dropped);
+                self.tx_remove_block_tier(tx, dropped);
             }
         }
         for dropped in &ram_dropped {
-            self.block_tier.remove(dropped);
+            self.tx_remove_block_tier(tx, dropped);
         }
         tx.spilled_to_nvme.extend(spilled_to_nvme);
         tx.nvme_evicted.extend(nvme_dropped);
-        self.block_tier.insert(chunk_id, BlockTier::HostRam);
+        self.tx_set_block_tier(tx, chunk_id, BlockTier::HostRam);
         Ok(())
     }
 
     fn evict_anchor_at(&mut self, index: usize) {
+        self.evict_anchor_at_logged(index, None);
+    }
+
+    fn evict_anchor_at_logged(&mut self, index: usize, tx: Option<&mut SaveTransaction>) {
         let evicted = self.anchors.remove(index);
         self.telemetry.inc_anchors_evicted(1);
-        self.release_anchor_chunks(&evicted.block_chunks);
+        self.release_anchor_chunks_logged(&evicted.block_chunks, tx);
         recycle_gdn_snapshot_arc(&mut self.gdn_buf_pool, evicted.gdn);
     }
 
@@ -7944,7 +8020,11 @@ impl SessionParkStore {
         }
     }
 
-    fn commit_anchor(&mut self, mut anchor: SemanticGdnAnchor) -> Result<bool, EngError> {
+    fn commit_anchor(
+        &mut self,
+        mut anchor: SemanticGdnAnchor,
+        mut tx: Option<&mut SaveTransaction>,
+    ) -> Result<bool, EngError> {
         let new_bytes = anchor.gdn_plus_tail_bytes();
         if new_bytes > self.config.gdn_budget_bytes {
             recycle_gdn_snapshot_arc(&mut self.gdn_buf_pool, anchor.gdn);
@@ -7966,7 +8046,7 @@ impl SessionParkStore {
                 anchor.kind = AnchorKind::Fork;
             }
             let old = self.anchors.remove(pos);
-            self.release_anchor_chunks(&old.block_chunks);
+            self.release_anchor_chunks_logged(&old.block_chunks, tx.as_deref_mut());
             recycle_gdn_snapshot_arc(&mut self.gdn_buf_pool, old.gdn);
         }
 
@@ -7981,7 +8061,7 @@ impl SessionParkStore {
                     && self.anchors[idx].kind == AnchorKind::PostDecode
                     && anchor.key.starts_with(&self.anchors[idx].key)
                 {
-                    self.evict_anchor_at(idx);
+                    self.evict_anchor_at_logged(idx, tx.as_deref_mut());
                 } else {
                     idx += 1;
                 }
@@ -7996,10 +8076,10 @@ impl SessionParkStore {
                 recycle_gdn_snapshot_arc(&mut self.gdn_buf_pool, anchor.gdn);
                 return Ok(false);
             };
-            self.evict_anchor_at(victim);
+            self.evict_anchor_at_logged(victim, tx.as_deref_mut());
         }
 
-        self.pin_anchor_chunks(&anchor.block_chunks);
+        self.pin_anchor_chunks_logged(&anchor.block_chunks, tx);
         self.anchors.push(anchor);
         self.clear_satisfied_vram_owners();
         self.sync_tier_gauges();
@@ -8304,7 +8384,7 @@ impl SessionParkStore {
             wave_start = wave_end;
         }
 
-        self.touch_blocks_batch(&reused_cids);
+        self.touch_blocks_batch_logged(&reused_cids, Some(&mut tx));
         if let SaveHint::MaterializeBlocksOnly { slot_id, .. } = effective_hint {
             for anchor in &mut self.anchors {
                 if anchor.vram_owner_slot == Some(slot_id)
@@ -8364,7 +8444,7 @@ impl SessionParkStore {
             last_used_seq: 0,
             vram_owner_slot: deferred_owner,
         };
-        match self.commit_anchor(anchor) {
+        match self.commit_anchor(anchor, Some(&mut tx)) {
             Ok(true) => {}
             Ok(false) => {
                 self.rollback_save(tx);
@@ -8383,14 +8463,32 @@ impl SessionParkStore {
     }
 
     fn rollback_save(&mut self, tx: SaveTransaction) {
-        self.ram.restore_snapshot(tx.ram_snap);
+        self.ram.rollback_undo(tx.ram_undo);
         if let Some(nvme) = &mut self.nvme {
             for cid in &tx.spilled_to_nvme {
                 nvme.remove(cid);
             }
         }
-        self.block_tier = tx.prev_block_tier;
-        self.chunk_refcount = tx.prev_refcount;
+        for (cid, prev) in tx.tier_undo.into_iter().rev() {
+            match prev {
+                Some(tier) => {
+                    self.block_tier.insert(cid, tier);
+                }
+                None => {
+                    self.block_tier.remove(&cid);
+                }
+            }
+        }
+        for (cid, prev) in tx.refcount_undo.into_iter().rev() {
+            match prev {
+                Some(count) => {
+                    self.chunk_refcount.insert(cid, count);
+                }
+                None => {
+                    self.chunk_refcount.remove(&cid);
+                }
+            }
+        }
         for dropped in &tx.nvme_evicted {
             if self.block_tier.get(dropped) == Some(&BlockTier::Nvme) {
                 self.block_tier.remove(dropped);

@@ -102,6 +102,9 @@ impl ParkKey {
 /// A `(ParkKey, ParkedPayload)` pair returned on eviction or refusal.
 pub(crate) type ParkedEntryPair = (ParkKey, ParkedPayload);
 
+/// Shared eviction entry `(key, payload, clean_shadow)` returned without copying payloads.
+pub(crate) type EvictedArcEntry = (Arc<ParkKey>, Arc<ParkedPayload>, bool);
+
 /// The serialized state of a parked conversation: the checkpoint payload
 /// (recurrent/conv/PLE and QSA-ring state) and the K/V rows, both in the
 /// profile's own encoding. `encode`/`decode` round-trip exactly; there is
@@ -313,6 +316,49 @@ pub(crate) struct ParkStoreSnapshot {
     shared_unpinned_bytes: u64,
 }
 
+enum ParkUndoOp {
+    Removed {
+        idx: usize,
+        key: Arc<ParkKey>,
+        payload: Arc<ParkedPayload>,
+        charge: u64,
+        clean_shadow: bool,
+        shared_hot: bool,
+        pinned: bool,
+        prev: Option<usize>,
+        next: Option<usize>,
+    },
+    Inserted {
+        idx: usize,
+        pushed_new_slot: bool,
+    },
+    MovedToTail {
+        idx: usize,
+        old_prev: Option<usize>,
+        old_next: Option<usize>,
+    },
+    FlagsChanged {
+        idx: usize,
+        clean_shadow: bool,
+        shared_hot: bool,
+        pinned: bool,
+    },
+}
+
+/// Delta-sized LIFO undo log for [`ParkStore`] transactions (`O(1)` begin, `O(delta)` rollback).
+///
+/// Avoids cloning `nodes`, `by_key`, or bumping payload `Arc` counts on untouched entries.
+#[derive(Default)]
+pub(crate) struct ParkUndoLog {
+    ops: Vec<ParkUndoOp>,
+}
+
+impl ParkUndoLog {
+    pub(crate) fn new() -> Self {
+        Self { ops: Vec::new() }
+    }
+}
+
 /// The host-tier park store: LRU entries under one absolute byte budget
 /// (`conversation_cache_bytes`; 0 = parking off). The store refuses the
 /// park, never the process: when the payload cannot fit even after
@@ -405,40 +451,206 @@ impl ParkStore {
         self.push_tail(idx);
     }
 
+    fn splice_between(&mut self, idx: usize, prev: Option<usize>, next: Option<usize>) {
+        {
+            let node = self.nodes[idx].as_mut().expect("live park node");
+            node.prev = prev;
+            node.next = next;
+        }
+        match prev {
+            Some(p) => self.nodes[p].as_mut().expect("prev park node").next = Some(idx),
+            None => self.head = Some(idx),
+        }
+        match next {
+            Some(n) => self.nodes[n].as_mut().expect("next park node").prev = Some(idx),
+            None => self.tail = Some(idx),
+        }
+    }
+
+    fn adjust_tier_bytes(
+        &mut self,
+        charge: u64,
+        pinned: bool,
+        clean_shadow: bool,
+        shared_hot: bool,
+        add: bool,
+    ) {
+        let target = if pinned {
+            &mut self.pinned_bytes
+        } else if clean_shadow {
+            &mut self.clean_unpinned_bytes
+        } else if shared_hot {
+            &mut self.shared_unpinned_bytes
+        } else {
+            return;
+        };
+        if add {
+            *target += charge;
+        } else {
+            *target -= charge;
+        }
+    }
+
+    fn move_to_tail_logged(&mut self, idx: usize, undo: Option<&mut ParkUndoLog>) {
+        if self.tail == Some(idx) {
+            return;
+        }
+        if let Some(log) = undo {
+            let node = self.nodes[idx].as_ref().expect("live park node");
+            log.ops.push(ParkUndoOp::MovedToTail {
+                idx,
+                old_prev: node.prev,
+                old_next: node.next,
+            });
+        }
+        self.unlink(idx);
+        self.push_tail(idx);
+    }
+
+    fn remove_idx_logged(&mut self, idx: usize, undo: Option<&mut ParkUndoLog>) -> ParkNode {
+        if let Some(log) = undo {
+            let node = self.nodes[idx].as_ref().expect("live park node");
+            log.ops.push(ParkUndoOp::Removed {
+                idx,
+                key: Arc::clone(&node.key),
+                payload: Arc::clone(&node.payload),
+                charge: node.charge,
+                clean_shadow: node.clean_shadow,
+                shared_hot: node.shared_hot,
+                pinned: node.pinned,
+                prev: node.prev,
+                next: node.next,
+            });
+        }
+        self.remove_idx(idx)
+    }
+
     fn remove_idx(&mut self, idx: usize) -> ParkNode {
         self.unlink(idx);
         let node = self.nodes[idx].take().expect("live park node");
         self.free.push(idx);
         self.by_key.remove(&node.key);
         self.used -= node.charge;
-        if node.pinned {
-            self.pinned_bytes -= node.charge;
-        } else if node.clean_shadow {
-            self.clean_unpinned_bytes -= node.charge;
-        } else if node.shared_hot {
-            self.shared_unpinned_bytes -= node.charge;
-        }
+        self.adjust_tier_bytes(
+            node.charge,
+            node.pinned,
+            node.clean_shadow,
+            node.shared_hot,
+            false,
+        );
         node
+    }
+
+    /// Replays a [`ParkUndoLog`] in strict LIFO order, restoring exact entries, flags, byte
+    /// counters, freelist state, and doubly-linked LRU order in `O(delta)`.
+    pub(crate) fn rollback_undo(&mut self, mut undo: ParkUndoLog) {
+        while let Some(op) = undo.ops.pop() {
+            match op {
+                ParkUndoOp::Inserted {
+                    idx,
+                    pushed_new_slot,
+                } => {
+                    debug_assert_eq!(self.tail, Some(idx));
+                    let _ = self.remove_idx(idx);
+                    if pushed_new_slot {
+                        let popped_free = self.free.pop();
+                        debug_assert_eq!(popped_free, Some(idx));
+                        let popped_node = self.nodes.pop();
+                        debug_assert!(matches!(popped_node, Some(None)));
+                    }
+                }
+                ParkUndoOp::Removed {
+                    idx,
+                    key,
+                    payload,
+                    charge,
+                    clean_shadow,
+                    shared_hot,
+                    pinned,
+                    prev,
+                    next,
+                } => {
+                    debug_assert!(self.nodes[idx].is_none());
+                    let popped = self.free.pop();
+                    debug_assert_eq!(popped, Some(idx));
+                    self.nodes[idx] = Some(ParkNode {
+                        key: Arc::clone(&key),
+                        payload,
+                        charge,
+                        clean_shadow,
+                        shared_hot,
+                        pinned,
+                        prev: None,
+                        next: None,
+                    });
+                    self.splice_between(idx, prev, next);
+                    self.by_key.insert(key, idx);
+                    self.used += charge;
+                    self.adjust_tier_bytes(charge, pinned, clean_shadow, shared_hot, true);
+                }
+                ParkUndoOp::MovedToTail {
+                    idx,
+                    old_prev,
+                    old_next,
+                } => {
+                    self.unlink(idx);
+                    self.splice_between(idx, old_prev, old_next);
+                }
+                ParkUndoOp::FlagsChanged {
+                    idx,
+                    clean_shadow,
+                    shared_hot,
+                    pinned,
+                } => {
+                    let (charge, cur_p, cur_c, cur_s) = {
+                        let node = self.nodes[idx].as_ref().expect("live park node");
+                        (node.charge, node.pinned, node.clean_shadow, node.shared_hot)
+                    };
+                    self.adjust_tier_bytes(charge, cur_p, cur_c, cur_s, false);
+                    let node = self.nodes[idx].as_mut().expect("live park node");
+                    node.clean_shadow = clean_shadow;
+                    node.shared_hot = shared_hot;
+                    node.pinned = pinned;
+                    self.adjust_tier_bytes(charge, pinned, clean_shadow, shared_hot, true);
+                }
+            }
+        }
     }
 
     fn find_lru_victim(&self) -> Option<usize> {
         // Eviction priority: Tier 0 (dead clean shadows) -> Tier 1 (single-anchor live) ->
-        // Tier 2 (shared_hot refcount >= 2).
+        // Tier 2 (shared_hot refcount >= 2). Every live key charges > 0 bytes, so zero
+        // `clean_unpinned_bytes` lets Tier 1 return immediately on its oldest entry.
+        let no_clean = self.clean_unpinned_bytes == 0;
+        let no_tier1 = self
+            .used
+            .saturating_sub(self.pinned_bytes)
+            .saturating_sub(self.clean_unpinned_bytes)
+            == self.shared_unpinned_bytes;
         let mut live_fallback = None;
         let mut shared_fallback = None;
         let mut cur = self.head;
         while let Some(idx) = cur {
             let node = self.nodes[idx].as_ref().expect("live park node");
+            debug_assert!(node.charge > 0);
             if !node.pinned {
                 if node.clean_shadow {
                     return Some(idx);
                 }
                 if !node.shared_hot {
+                    if no_clean {
+                        return Some(idx);
+                    }
                     if live_fallback.is_none() {
                         live_fallback = Some(idx);
                     }
-                } else if shared_fallback.is_none() {
-                    shared_fallback = Some(idx);
+                } else {
+                    if no_clean && no_tier1 {
+                        return Some(idx);
+                    }
+                    if shared_fallback.is_none() {
+                        shared_fallback = Some(idx);
+                    }
                 }
             }
             cur = node.next;
@@ -446,28 +658,177 @@ impl ParkStore {
         live_fallback.or(shared_fallback)
     }
 
-    /// Updates `clean_shadow` on the entry matching `key`; returns `false` if absent.
-    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
-    pub(crate) fn set_clean_shadow(&mut self, key: &ParkKey, clean: bool) -> bool {
-        let Some(&idx) = self.by_key.get(key) else {
+    /// Read-only admissibility check mirroring [`Self::park_with_evictions_shadow_arc`] eviction
+    /// order (Tier 0 `clean_shadow` -> Tier 1 single-anchor -> Tier 2 `shared_hot`) without
+    /// cloning the store or bumping payload `Arc` counts.
+    ///
+    /// Returns `true` iff `key` with `charge` fits while every evicted victim satisfies `pred`.
+    /// Runs in `O(1)` when free space suffices and `O(victims)` when `clean_unpinned_bytes == 0`.
+    pub(crate) fn can_evict_to_fit_matching(
+        &self,
+        key: &ParkKey,
+        charge: u64,
+        allow_shared_hot: bool,
+        mut pred: impl FnMut(&ParkKey) -> bool,
+    ) -> bool {
+        if charge > self.budget {
             return false;
-        };
-        let node = self.nodes[idx].as_mut().expect("live park node");
-        if node.clean_shadow != clean {
-            if !node.pinned {
-                if clean {
-                    if node.shared_hot {
-                        self.shared_unpinned_bytes -= node.charge;
+        }
+        let existing_idx = self.by_key.get(key).copied();
+        let (existing_charge, existing_pinned, existing_clean, existing_shared) = existing_idx
+            .and_then(|idx| self.nodes[idx].as_ref())
+            .map_or((0, false, false, false), |node| {
+                (node.charge, node.pinned, node.clean_shadow, node.shared_hot)
+            });
+        let pinned_other_bytes =
+            self.pinned_bytes - if existing_pinned { existing_charge } else { 0 };
+        if self.budget - pinned_other_bytes < charge {
+            return false;
+        }
+        let available = (self.budget - self.used).saturating_add(existing_charge);
+        let need = charge.saturating_sub(available);
+        if need == 0 {
+            return true;
+        }
+        let mut remaining_clean = self.clean_unpinned_bytes
+            - if !existing_pinned && existing_clean {
+                existing_charge
+            } else {
+                0
+            };
+        let mut remaining_tier1 = self
+            .used
+            .saturating_sub(self.pinned_bytes)
+            .saturating_sub(self.clean_unpinned_bytes)
+            .saturating_sub(self.shared_unpinned_bytes)
+            - if !existing_pinned && !existing_clean && !existing_shared {
+                existing_charge
+            } else {
+                0
+            };
+        let max_evictable = remaining_clean
+            .saturating_add(remaining_tier1)
+            .saturating_add(if allow_shared_hot {
+                self.shared_unpinned_bytes
+                    - if !existing_pinned && !existing_clean && existing_shared {
+                        existing_charge
+                    } else {
+                        0
                     }
-                    self.clean_unpinned_bytes += node.charge;
+            } else {
+                0
+            });
+        if need > max_evictable {
+            return false;
+        }
+        let mut tier0_freed = 0u64;
+        let mut tier1_prefix_freed = 0u64;
+        let mut tier1_blocked = false;
+        let mut tier2_prefix_freed = 0u64;
+        let mut tier2_blocked = false;
+        let mut cur = self.head;
+        while let Some(idx) = cur {
+            let node = self.nodes[idx].as_ref().expect("live park node");
+            debug_assert!(node.charge > 0);
+            cur = node.next;
+            if Some(idx) == existing_idx || node.pinned {
+                continue;
+            }
+            if node.clean_shadow {
+                remaining_clean -= node.charge;
+                if !pred(&node.key) {
+                    return false;
+                }
+                tier0_freed = tier0_freed.saturating_add(node.charge);
+                if tier0_freed >= need {
+                    return true;
+                }
+            } else if !node.shared_hot {
+                remaining_tier1 -= node.charge;
+                if !tier1_blocked {
+                    if !pred(&node.key) {
+                        tier1_blocked = true;
+                    } else {
+                        tier1_prefix_freed = tier1_prefix_freed.saturating_add(node.charge);
+                    }
+                }
+            } else if allow_shared_hot && !tier1_blocked && !tier2_blocked {
+                if !pred(&node.key) {
+                    tier2_blocked = true;
                 } else {
-                    self.clean_unpinned_bytes -= node.charge;
-                    if node.shared_hot {
-                        self.shared_unpinned_bytes += node.charge;
+                    tier2_prefix_freed = tier2_prefix_freed.saturating_add(node.charge);
+                }
+            }
+            if remaining_clean == 0 {
+                if tier0_freed.saturating_add(tier1_prefix_freed) >= need {
+                    return true;
+                }
+                if tier1_blocked {
+                    return false;
+                }
+                if remaining_tier1 == 0 {
+                    if !allow_shared_hot {
+                        return false;
+                    }
+                    if tier0_freed
+                        .saturating_add(tier1_prefix_freed)
+                        .saturating_add(tier2_prefix_freed)
+                        >= need
+                    {
+                        return true;
+                    }
+                    if tier2_blocked {
+                        return false;
                     }
                 }
             }
-            node.clean_shadow = clean;
+        }
+        if tier0_freed.saturating_add(tier1_prefix_freed) >= need {
+            return true;
+        }
+        if tier1_blocked || !allow_shared_hot {
+            return false;
+        }
+        tier0_freed
+            .saturating_add(tier1_prefix_freed)
+            .saturating_add(tier2_prefix_freed)
+            >= need
+    }
+
+    /// Updates `clean_shadow` on the entry matching `key`; returns `false` if absent.
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn set_clean_shadow(&mut self, key: &ParkKey, clean: bool) -> bool {
+        self.set_clean_shadow_logged(key, clean, None)
+    }
+
+    pub(crate) fn set_clean_shadow_logged(
+        &mut self,
+        key: &ParkKey,
+        clean: bool,
+        undo: Option<&mut ParkUndoLog>,
+    ) -> bool {
+        let Some(&idx) = self.by_key.get(key) else {
+            return false;
+        };
+        let (charge, prev_clean, shared_hot, pinned) = {
+            let node = self.nodes[idx].as_ref().expect("live park node");
+            (node.charge, node.clean_shadow, node.shared_hot, node.pinned)
+        };
+        if prev_clean != clean {
+            if let Some(log) = undo {
+                log.ops.push(ParkUndoOp::FlagsChanged {
+                    idx,
+                    clean_shadow: prev_clean,
+                    shared_hot,
+                    pinned,
+                });
+            }
+            self.adjust_tier_bytes(charge, pinned, prev_clean, shared_hot, false);
+            self.nodes[idx]
+                .as_mut()
+                .expect("live park node")
+                .clean_shadow = clean;
+            self.adjust_tier_bytes(charge, pinned, clean, shared_hot, true);
         }
         true
     }
@@ -476,19 +837,34 @@ impl ParkStore {
     /// spills single-anchor entries before shared prefix blocks.
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn set_shared_hot(&mut self, key: &ParkKey, shared: bool) -> bool {
+        self.set_shared_hot_logged(key, shared, None)
+    }
+
+    pub(crate) fn set_shared_hot_logged(
+        &mut self,
+        key: &ParkKey,
+        shared: bool,
+        undo: Option<&mut ParkUndoLog>,
+    ) -> bool {
         let Some(&idx) = self.by_key.get(key) else {
             return false;
         };
-        let node = self.nodes[idx].as_mut().expect("live park node");
-        if node.shared_hot != shared {
-            if !node.pinned && !node.clean_shadow {
-                if shared {
-                    self.shared_unpinned_bytes += node.charge;
-                } else {
-                    self.shared_unpinned_bytes -= node.charge;
-                }
+        let (charge, clean_shadow, prev_shared, pinned) = {
+            let node = self.nodes[idx].as_ref().expect("live park node");
+            (node.charge, node.clean_shadow, node.shared_hot, node.pinned)
+        };
+        if prev_shared != shared {
+            if let Some(log) = undo {
+                log.ops.push(ParkUndoOp::FlagsChanged {
+                    idx,
+                    clean_shadow,
+                    shared_hot: prev_shared,
+                    pinned,
+                });
             }
-            node.shared_hot = shared;
+            self.adjust_tier_bytes(charge, pinned, clean_shadow, prev_shared, false);
+            self.nodes[idx].as_mut().expect("live park node").shared_hot = shared;
+            self.adjust_tier_bytes(charge, pinned, clean_shadow, shared, true);
         }
         true
     }
@@ -503,27 +879,34 @@ impl ParkStore {
     /// Pins or unpins an entry against eviction (used to protect same-step promotions).
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn set_pinned(&mut self, key: &ParkKey, pinned: bool) -> bool {
+        self.set_pinned_logged(key, pinned, None)
+    }
+
+    pub(crate) fn set_pinned_logged(
+        &mut self,
+        key: &ParkKey,
+        pinned: bool,
+        undo: Option<&mut ParkUndoLog>,
+    ) -> bool {
         let Some(&idx) = self.by_key.get(key) else {
             return false;
         };
-        let node = self.nodes[idx].as_mut().expect("live park node");
-        if node.pinned != pinned {
-            if pinned {
-                self.pinned_bytes += node.charge;
-                if node.clean_shadow {
-                    self.clean_unpinned_bytes -= node.charge;
-                } else if node.shared_hot {
-                    self.shared_unpinned_bytes -= node.charge;
-                }
-            } else {
-                self.pinned_bytes -= node.charge;
-                if node.clean_shadow {
-                    self.clean_unpinned_bytes += node.charge;
-                } else if node.shared_hot {
-                    self.shared_unpinned_bytes += node.charge;
-                }
+        let (charge, clean_shadow, shared_hot, prev_pinned) = {
+            let node = self.nodes[idx].as_ref().expect("live park node");
+            (node.charge, node.clean_shadow, node.shared_hot, node.pinned)
+        };
+        if prev_pinned != pinned {
+            if let Some(log) = undo {
+                log.ops.push(ParkUndoOp::FlagsChanged {
+                    idx,
+                    clean_shadow,
+                    shared_hot,
+                    pinned: prev_pinned,
+                });
             }
-            node.pinned = pinned;
+            self.adjust_tier_bytes(charge, prev_pinned, clean_shadow, shared_hot, false);
+            self.nodes[idx].as_mut().expect("live park node").pinned = pinned;
+            self.adjust_tier_bytes(charge, pinned, clean_shadow, shared_hot, true);
         }
         true
     }
@@ -573,10 +956,18 @@ impl ParkStore {
     /// Touches an exact key in O(1), moving it to the MRU end without copying its payload.
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn touch_exact(&mut self, key: &ParkKey) -> bool {
+        self.touch_exact_logged(key, None)
+    }
+
+    pub(crate) fn touch_exact_logged(
+        &mut self,
+        key: &ParkKey,
+        undo: Option<&mut ParkUndoLog>,
+    ) -> bool {
         let Some(&idx) = self.by_key.get(key) else {
             return false;
         };
-        self.move_to_tail(idx);
+        self.move_to_tail_logged(idx, undo);
         true
     }
 
@@ -637,6 +1028,24 @@ impl ParkStore {
         payload: ParkedPayload,
         clean_shadow: bool,
     ) -> Result<Vec<(ParkKey, ParkedPayload, bool)>, Box<ParkedEntryPair>> {
+        self.park_with_evictions_shadow_arc_logged(key, payload, clean_shadow, None)
+            .map(|evicted| {
+                evicted
+                    .into_iter()
+                    .map(|(k, p, c)| (Arc::unwrap_or_clone(k), Arc::unwrap_or_clone(p), c))
+                    .collect()
+            })
+    }
+
+    /// Zero-copy variant of [`Self::park_with_evictions_shadow`] returning shared `Arc` handles
+    /// for evicted entries and optionally recording delta rollback ops in `undo`.
+    pub(crate) fn park_with_evictions_shadow_arc_logged(
+        &mut self,
+        key: ParkKey,
+        payload: ParkedPayload,
+        clean_shadow: bool,
+        mut undo: Option<&mut ParkUndoLog>,
+    ) -> Result<Vec<EvictedArcEntry>, Box<ParkedEntryPair>> {
         let charge = key.byte_len() + payload.byte_len();
         if charge > self.budget {
             return Err(Box::new((key, payload)));
@@ -651,7 +1060,7 @@ impl ParkStore {
             return Err(Box::new((key, payload)));
         }
         if let Some(idx) = existing_idx {
-            let _ = self.remove_idx(idx);
+            let _ = self.remove_idx_logged(idx, undo.as_deref_mut());
         }
         // Overflow-safe room check: `used <= budget` always holds, so the
         // subtraction cannot underflow and no `used + charge` is computed.
@@ -660,12 +1069,8 @@ impl ParkStore {
             let Some(victim_idx) = self.find_lru_victim() else {
                 return Err(Box::new((key, payload)));
             };
-            let evicted = self.remove_idx(victim_idx);
-            evicted_out.push((
-                Arc::unwrap_or_clone(evicted.key),
-                Arc::unwrap_or_clone(evicted.payload),
-                evicted.clean_shadow,
-            ));
+            let evicted = self.remove_idx_logged(victim_idx, undo.as_deref_mut());
+            evicted_out.push((evicted.key, evicted.payload, evicted.clean_shadow));
         }
         let key_arc = Arc::new(key);
         let payload_arc = Arc::new(payload);
@@ -679,17 +1084,23 @@ impl ParkStore {
             prev: None,
             next: None,
         };
-        let idx = match self.free.pop() {
+        let (idx, pushed_new_slot) = match self.free.pop() {
             Some(slot) => {
                 self.nodes[slot] = Some(node);
-                slot
+                (slot, false)
             }
             None => {
                 let slot = self.nodes.len();
                 self.nodes.push(Some(node));
-                slot
+                (slot, true)
             }
         };
+        if let Some(log) = undo {
+            log.ops.push(ParkUndoOp::Inserted {
+                idx,
+                pushed_new_slot,
+            });
+        }
         self.by_key.insert(key_arc, idx);
         self.push_tail(idx);
         self.used += charge;
@@ -1446,5 +1857,217 @@ mod tests {
         assert!(store.restore(&[11, 22, 33, 44], &plain).is_none());
         assert!(store.restore(&[11, 22, 33, 44], &alt_salt).is_none());
         assert!(store.restore(&[11, 22, 33, 44], &q4_carrier).is_none());
+    }
+
+    #[test]
+    fn can_evict_to_fit_matching_matches_tier_order_and_short_circuits() {
+        // Each key charges 105 B (fixed 101 + 1 token * 4); payload 95 B => 200 B/entry.
+        let mut store = ParkStore::new(800);
+        let k = |t: u32| key(&[t], ParkProfile::F16);
+        let (k1, k2, k3, k4, k5) = (k(1), k(2), k(3), k(4), k(5));
+
+        assert!(store.park(k1.clone(), payload(0, 95)));
+        assert!(store.park(k2.clone(), payload(0, 95)));
+        assert!(store.park(k3.clone(), payload(0, 95)));
+        // Free space fits k4 without inspecting any victim.
+        let mut calls = 0usize;
+        assert!(store.can_evict_to_fit_matching(&k4, 200, false, |_| {
+            calls += 1;
+            false
+        }));
+        assert_eq!(calls, 0);
+
+        assert!(store.park(k4.clone(), payload(0, 95)));
+        // clean_unpinned_bytes == 0: checks only oldest Tier 1 victim (k1), never scans k2..k4.
+        calls = 0;
+        assert!(store.can_evict_to_fit_matching(&k5, 200, false, |ek| {
+            calls += 1;
+            ek == &k1
+        }));
+        assert_eq!(calls, 1);
+        calls = 0;
+        assert!(!store.can_evict_to_fit_matching(&k5, 200, false, |_| {
+            calls += 1;
+            false
+        }));
+        assert_eq!(calls, 1);
+
+        // Tier 0 clean_shadow at tail (k4) beats Tier 1 at head (k1), even when k1 fails pred.
+        assert!(store.set_clean_shadow(&k4, true));
+        assert!(store.can_evict_to_fit_matching(&k5, 200, false, |ek| ek == &k4));
+        // Failing Tier 0 victim blocks eviction even if Tier 1 passes.
+        assert!(!store.can_evict_to_fit_matching(&k5, 200, false, |ek| ek != &k4));
+        // Passing Tier 0 (k4) before a failing Tier 0 (k3) succeeds when k4 alone covers need.
+        assert!(store.set_clean_shadow(&k3, true));
+        assert!(store.touch_exact(&k4));
+        assert!(!store.can_evict_to_fit_matching(&k5, 200, false, |ek| ek == &k4));
+        assert!(store.can_evict_to_fit_matching(&k5, 200, false, |ek| ek == &k3));
+
+        // allow_shared_hot == false refuses Tier 2 when Tier 0+1 are insufficient.
+        assert!(store.set_clean_shadow(&k3, false));
+        assert!(store.set_clean_shadow(&k4, false));
+        for sk in [&k1, &k2, &k3, &k4] {
+            assert!(store.set_shared_hot(sk, true));
+        }
+        assert!(!store.can_evict_to_fit_matching(&k5, 200, false, |_| true));
+        assert!(store.can_evict_to_fit_matching(&k5, 200, true, |ek| ek == &k1));
+        assert!(!store.can_evict_to_fit_matching(&k5, 200, true, |ek| ek != &k1));
+
+        // Replacing an existing entry credits its own charge before checking victims.
+        assert!(store.can_evict_to_fit_matching(&k2, 200, false, |_| false));
+        assert!(store.set_pinned(&k2, true));
+        assert!(store.can_evict_to_fit_matching(&k2, 200, false, |_| false));
+
+        // Tier 1 prefix covers remainder even if a later Tier 1 node fails `pred` before Tier 0.
+        // Layout (LRU -> MRU): k1(T1, ok), k2(T1, fail), k3(T0, ok), k4(T2, fail). need = 400.
+        let mut s_t1 = ParkStore::new(800);
+        for sk in [&k1, &k2, &k3, &k4] {
+            assert!(s_t1.park(sk.clone(), payload(0, 95)));
+        }
+        assert!(s_t1.set_clean_shadow(&k3, true));
+        assert!(s_t1.set_shared_hot(&k4, true));
+        assert!(s_t1.can_evict_to_fit_matching(&k5, 400, false, |ek| ek == &k1 || ek == &k3));
+
+        // Tier 2 prefix covers remainder even if a later Tier 2 node fails `pred` before Tier 1.
+        // Layout (LRU -> MRU): k1(T2, ok), k2(T2, fail), k3(T1, ok), k4(T2, ok). need = 400.
+        let mut s_t2 = ParkStore::new(800);
+        for sk in [&k1, &k2, &k3, &k4] {
+            assert!(s_t2.park(sk.clone(), payload(0, 95)));
+        }
+        assert!(s_t2.set_shared_hot(&k1, true));
+        assert!(s_t2.set_shared_hot(&k2, true));
+        assert!(s_t2.set_shared_hot(&k4, true));
+        assert!(s_t2.can_evict_to_fit_matching(&k5, 400, true, |ek| ek == &k1 || ek == &k3));
+    }
+
+    #[test]
+    fn undo_log_restores_exact_state_lru_order_freelist_and_shares_evicted_arc() {
+        let mut store = ParkStore::new(600);
+        let k = |t: u32| key(&[t], ParkProfile::Q8);
+        let (k1, k2, k3, k4, k5) = (k(1), k(2), k(3), k(4), k(5));
+        assert!(store.park(k1.clone(), payload(0, 95)));
+        assert!(store.park(k2.clone(), payload(0, 95)));
+        assert!(store.park(k3.clone(), payload(0, 95)));
+        assert!(store.set_shared_hot(&k2, true));
+        assert!(store.set_pinned(&k3, true));
+
+        let snap = store.snapshot();
+        let order_of = |s: &ParkStore| {
+            let mut out = Vec::new();
+            let mut cur = s.head;
+            while let Some(idx) = cur {
+                let n = s.nodes[idx].as_ref().expect("live");
+                out.push((
+                    idx,
+                    n.key.tokens.clone(),
+                    n.payload.kv_rows.clone(),
+                    n.clean_shadow,
+                    n.shared_hot,
+                    n.pinned,
+                ));
+                cur = n.next;
+            }
+            out
+        };
+        let snap_order = {
+            let mut out = Vec::new();
+            let mut cur = snap.head;
+            while let Some(idx) = cur {
+                let n = snap.nodes[idx].as_ref().expect("live");
+                out.push((
+                    idx,
+                    n.key.tokens.clone(),
+                    n.payload.kv_rows.clone(),
+                    n.clean_shadow,
+                    n.shared_hot,
+                    n.pinned,
+                ));
+                cur = n.next;
+            }
+            out
+        };
+        let p2_orig = store.peek_exact(&k2).expect("k2");
+        let p3_orig = store.peek_exact(&k3).expect("k3");
+        assert_eq!(Arc::strong_count(&p2_orig), 3); // store + snap + p2_orig
+
+        let mut undo = ParkUndoLog::new();
+        // Untouched entries do not gain an extra strong reference from ParkUndoLog.
+        assert!(store.set_clean_shadow_logged(&k1, true, Some(&mut undo)));
+        assert!(store.set_clean_shadow_logged(&k1, false, Some(&mut undo)));
+        assert!(store.set_shared_hot_logged(&k2, false, Some(&mut undo)));
+        assert!(store.set_pinned_logged(&k3, false, Some(&mut undo)));
+        assert!(store.touch_exact_logged(&k1, Some(&mut undo)));
+        assert_eq!(Arc::strong_count(&p2_orig), 3);
+
+        // Overwrite k2 (records Removed, reuses slot 1). LRU order becomes k3, k1, k2.
+        let ev_k2 = store
+            .park_with_evictions_shadow_arc_logged(
+                k2.clone(),
+                payload(0, 95),
+                false,
+                Some(&mut undo),
+            )
+            .expect("replace k2");
+        assert!(ev_k2.is_empty());
+        // Insert k4 (clean_shadow = true): evicts oldest Tier 1 (k3) with zero payload copy.
+        let ev_k4 = store
+            .park_with_evictions_shadow_arc_logged(
+                k4.clone(),
+                payload(0, 95),
+                true,
+                Some(&mut undo),
+            )
+            .expect("insert k4 evicting k3");
+        assert_eq!(ev_k4.len(), 1);
+        assert_eq!(ev_k4[0].0.tokens, vec![3]);
+        assert!(Arc::ptr_eq(&ev_k4[0].1, &p3_orig));
+        // Insert k5: Tier 0 (k4) beats Tier 1 (k1).
+        let ev_k5 = store
+            .park_with_evictions_shadow_arc_logged(
+                k5.clone(),
+                payload(0, 95),
+                false,
+                Some(&mut undo),
+            )
+            .expect("insert k5 evicting k4");
+        assert_eq!(ev_k5.len(), 1);
+        assert_eq!(ev_k5[0].0.tokens, vec![4]);
+        drop(ev_k4);
+        drop(ev_k5);
+        drop(p2_orig);
+        drop(p3_orig);
+
+        store.rollback_undo(undo);
+        assert_eq!(order_of(&store), snap_order);
+        assert_eq!(store.free, snap.free);
+        assert_eq!(store.nodes.len(), snap.nodes.len());
+        assert_eq!(store.head, snap.head);
+        assert_eq!(store.tail, snap.tail);
+        assert_eq!(store.used, snap.used);
+        assert_eq!(store.pinned_bytes, snap.pinned_bytes);
+        assert_eq!(store.clean_unpinned_bytes, snap.clean_unpinned_bytes);
+        assert_eq!(store.shared_unpinned_bytes, snap.shared_unpinned_bytes);
+        assert_eq!(store.len(), snap.by_key.len());
+
+        // Also exercise pushed_new_slot rollback (growing `nodes` past its prior high water).
+        let mut growing = ParkStore::new(400);
+        assert!(growing.park(k1.clone(), payload(0, 95)));
+        let mut grow_undo = ParkUndoLog::new();
+        assert!(
+            growing
+                .park_with_evictions_shadow_arc_logged(
+                    k2.clone(),
+                    payload(0, 95),
+                    false,
+                    Some(&mut grow_undo),
+                )
+                .is_ok()
+        );
+        assert_eq!(growing.nodes.len(), 2);
+        growing.rollback_undo(grow_undo);
+        assert_eq!(growing.nodes.len(), 1);
+        assert!(growing.free.is_empty());
+        assert_eq!(growing.len(), 1);
+        assert_eq!(growing.used_bytes(), 200);
     }
 }
