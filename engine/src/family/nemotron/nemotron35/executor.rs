@@ -122,8 +122,14 @@ impl<S: WeightSource> NemotronExecutor<S> {
     pub(crate) fn with_prefix_reuse(mut self, prefix_reuse: bool) -> Result<Self, EngError> {
         let layout = self.fork.new_stack()?.state_layout().clone();
         let shape = crate::family::step::snapshot::SnapshotShape::from_layout(&layout, 0)?;
-        self.reuse = prefix_reuse
-            .then(|| HostSnapshotReuse::new(POOLED_PREFIX_LIMITS, None, shape, layout.rows()));
+        self.reuse = prefix_reuse.then(|| {
+            HostSnapshotReuse::new(
+                crate::family::session::POOLED_PREFIX_LIMITS,
+                None,
+                shape,
+                layout.rows(),
+            )
+        });
         Ok(self)
     }
 
@@ -1773,7 +1779,7 @@ mod tests {
         };
 
         // 1. Default executor keeps prefix/disk reuse disabled.
-        let (plain_exec, _plain_st) = NemotronExecutor::new(build_stack(), vec![3]).unwrap();
+        let (mut plain_exec, _plain_st) = NemotronExecutor::new(build_stack(), vec![3]).unwrap();
         assert_eq!(plain_exec.prefix_limits(), StoreLimits::NONE);
         assert!(!plain_exec.has_disk_tier());
         assert!(plain_exec.prefix_report().is_none());
