@@ -66,8 +66,10 @@ inline float4 load4(const device float *row, uint lane) {
 // The same four columns of an F16 row, widened exactly. Four scalar loads: a row starts at any
 // multiple of four bytes, which is not one of eight.
 inline float4 load4(const device half *row, uint lane) {
-    const size_t i = size_t(lane) * 4;
-    return float4(float(row[i]), float(row[i + 1]), float(row[i + 2]), float(row[i + 3]));
+    const device uint *p = reinterpret_cast<const device uint *>(row + size_t(lane) * 4);
+    const half2 lo = as_type<half2>(p[0]);
+    const half2 hi = as_type<half2>(p[1]);
+    return float4(float(lo.x), float(lo.y), float(hi.x), float(hi.y));
 }
 
 // The same four columns of an Int8 row: the lane's four codes over its group's scale, a product
@@ -75,9 +77,15 @@ inline float4 load4(const device half *row, uint lane) {
 // `char`, the element of `char4`, is the compiler's choice.
 inline float4 load4(const device int8_t *row, uint lane) {
     const size_t i = size_t(lane) * 4;
+    const uint w = *reinterpret_cast<const device uint *>(row + i);
     const device half *scales = reinterpret_cast<const device half *>(row + kHeadDim);
-    return float4(float(row[i]), float(row[i + 1]), float(row[i + 2]), float(row[i + 3])) *
-           float(scales[i / kInt8Group]);
+    const float scale = float(scales[lane >> 3]);
+    return float4(
+        float(int8_t(w & 0xffu)),
+        float(int8_t((w >> 8) & 0xffu)),
+        float(int8_t((w >> 16) & 0xffu)),
+        float(int8_t(w >> 24))
+    ) * scale;
 }
 
 // The elements a row of a ring takes: an F32 or F16 row its 128 values, an Int8 row its 136 bytes.
@@ -250,11 +258,13 @@ inline void partials_body(
         }
     }
 
+    const size_t stride = ring_stride(keys);
+    const size_t cell_step = size_t(p.kv_heads) * stride;
+    const size_t head_off = size_t(kv_head) * stride;
+    int cell = (slot - first) % int(p.capacity);
+    if (cell < 0) cell += int(p.capacity);
+    size_t src = size_t(cell) * cell_step + head_off;
     for (int distance = first; distance < last; ++distance) {
-        // A modulo, then one addition: a distance of several capacities is the ring's.
-        int cell = (slot - distance) % int(p.capacity);
-        if (cell < 0) cell += int(p.capacity);
-        const size_t src = (size_t(cell) * p.kv_heads + uint(kv_head)) * ring_stride(keys);
         const float4 key = load4(keys + src, lane);
         const float4 value = load4(values + src, lane);
         // The bias's column at this distance: zero beyond the extent, zero in a lane past the
@@ -280,6 +290,12 @@ inline void partials_body(
             const float mass = exp(score - peak[h]);
             sum[h] += mass;
             acc[h] = fma(mass, value, acc[h]);
+        }
+        if (--cell < 0) {
+            cell = int(p.capacity) - 1;
+            src = size_t(cell) * cell_step + head_off;
+        } else {
+            src -= cell_step;
         }
     }
 
@@ -444,9 +460,15 @@ inline half4 load_half4(const device half *row, uint d) {
 }
 
 inline half4 load_half4(const device int8_t *row, uint d) {
+    const uint w = *reinterpret_cast<const device uint *>(row + d);
     const device half *scales = reinterpret_cast<const device half *>(row + kHeadDim);
-    return half4(float4(float(row[d]), float(row[d + 1u]), float(row[d + 2u]), float(row[d + 3u])) *
-                 float(scales[d / uint(kInt8Group)]));
+    const float scale = float(scales[d >> 5]);
+    return half4(float4(
+        float(int8_t(w & 0xffu)),
+        float(int8_t((w >> 8) & 0xffu)),
+        float(int8_t((w >> 16) & 0xffu)),
+        float(int8_t(w >> 24))
+    ) * scale);
 }
 
 template <typename Ring>
