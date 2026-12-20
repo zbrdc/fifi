@@ -733,7 +733,7 @@ fn run_verify_spec_host<M: StepModelHost>(
     greedy_vocab: usize,
 ) -> Result<Option<usize>, EngError> {
     let m = check_embed_rows(embed_rows, model.hidden())?;
-    if model.host_dq() || !model.host_can_graph(pos) {
+    if !can_run_verify_spec_host(model, m, pos) {
         return Ok(None);
     }
     model.host_ensure_rows(pos, m)?;
@@ -741,9 +741,6 @@ fn run_verify_spec_host<M: StepModelHost>(
     let Some(spec) = model.host_verify_spec_mut() else {
         return Ok(None);
     };
-    if m == 0 || m > 8 || m > spec.max_rows() {
-        return Ok(None);
-    }
     spec.ensure_taps(&ctx, &taps.spec().visits)?;
     let graphs_enabled = spec.graphs_enabled();
     let mut replay = spec.take_replay();
@@ -1003,6 +1000,35 @@ pub(crate) fn verify_onehot_chain_from_spec(
         base_pos,
     )?;
     Ok(assemble_onehot_chain(&rows, drafts, eos, limit))
+}
+
+fn exact_verify_params_supported(params: SamplingParams) -> bool {
+    !params.is_greedy()
+        && params.top_k() == 0
+        && params.top_p() >= 1.0
+        && !params.has_distribution_truncation()
+}
+
+pub(crate) fn can_run_verify_spec_host<M: StepModelHost>(model: &M, m: usize, pos: usize) -> bool {
+    !model.host_dq()
+        && model.host_can_graph(pos)
+        && model
+            .host_verify_spec()
+            .is_some_and(|spec| m > 0 && m <= 8 && m <= spec.max_rows())
+}
+
+pub(crate) fn verify_rows_device_only_model<M: StepModelHost>(
+    model: &mut M,
+    embed_rows: &[f32],
+    pos: usize,
+    taps: &mut FeatureTapBuffer,
+) -> Result<bool, EngError> {
+    let m = check_embed_rows(embed_rows, model.hidden())?;
+    if !can_run_verify_spec_host(model, m, pos) {
+        return Ok(false);
+    }
+    prepare_dormant_verify_window(model, embed_rows, m, pos)?;
+    Ok(run_verify_spec_host(model, embed_rows, pos, taps, 0)?.is_some())
 }
 
 pub(crate) fn verify_rows_tapped_model<M: StepModelHost>(
@@ -1283,6 +1309,24 @@ pub(crate) trait TappedStep {
         Ok(None)
     }
 
+    /// Whether a verify window of `rows` inputs starting at `pos` over `sampler_vocab` can run
+    /// device-only via [`Self::verify_rows_device_only_tapped`] for exact OneHot verification.
+    fn can_verify_rows_exact(&self, _rows: usize, _pos: usize, _sampler_vocab: usize) -> bool {
+        false
+    }
+
+    /// Evaluates a multi-row verify window (`m` rows starting at `pos`) on device without
+    /// downloading `[m][vocab]` logits or staging taps to host yet. Returning `Ok(false)` leaves
+    /// state untouched for fallback to [`Self::verify_rows_tapped`].
+    fn verify_rows_device_only_tapped(
+        &mut self,
+        _embed_rows: &[f32],
+        _pos: usize,
+        _taps: &mut FeatureTapBuffer,
+    ) -> Result<bool, EngError> {
+        Ok(false)
+    }
+
     /// Evaluates a multi-row verify window with the opt-in device-side OneHot verifier and
     /// returns the exact chain verdict. Returning `Ok(None)` keeps the host FP64 reference path.
     #[allow(clippy::too_many_arguments)]
@@ -1545,6 +1589,50 @@ impl<S: TappedStep, E: TargetEmbedding> StepVerifyBackend for TappedSpecBackend<
         Ok(Some(picked))
     }
 
+    fn can_verify_rows_exact(
+        &self,
+        rows: usize,
+        pos: usize,
+        sampler_vocab: usize,
+        params: SamplingParams,
+    ) -> bool {
+        let enabled = self
+            .device_exact_verify_override
+            .unwrap_or_else(device_exact_verification_enabled);
+        rows >= 2
+            && enabled
+            && exact_verify_params_supported(params)
+            && self.step.can_verify_rows_exact(rows, pos, sampler_vocab)
+    }
+
+    fn verify_rows_device_only(
+        &mut self,
+        tokens: &[u32],
+        pos: usize,
+        sampler_vocab: usize,
+        params: SamplingParams,
+    ) -> Result<bool, EngError> {
+        self.pending_window = None;
+        if !self.can_verify_rows_exact(tokens.len(), pos, sampler_vocab, params) {
+            return Ok(false);
+        }
+        if pos < self.taps.len() {
+            self.taps.truncate(pos);
+        }
+        let rows = self.output.embed_rows(tokens)?;
+        if let Some((ctx, stream, state, d)) = self.step.dormant_parts_mut() {
+            d.note_tokens(ctx, stream, state, pos, tokens)?;
+        }
+        if !self
+            .step
+            .verify_rows_device_only_tapped(&rows, pos, &mut self.taps)?
+        {
+            return Ok(false);
+        }
+        self.pending_window = Some((pos, tokens.len()));
+        Ok(true)
+    }
+
     fn verify_rows_exact(
         &mut self,
         tokens: &[u32],
@@ -1558,18 +1646,12 @@ impl<S: TappedStep, E: TargetEmbedding> StepVerifyBackend for TappedSpecBackend<
         let enabled = self
             .device_exact_verify_override
             .unwrap_or_else(device_exact_verification_enabled);
-        if tokens.len() < 2 || !enabled {
-            return Ok(None);
-        }
-        if params.is_greedy()
-            || params.top_k() != 0
-            || params.top_p() < 1.0
-            || params.has_distribution_truncation()
-        {
+        if tokens.len() < 2 || !enabled || !exact_verify_params_supported(params) {
             return Ok(None);
         }
         // The verifier consumes the device logits left by the immediately preceding
-        // `verify_rows_logits` window; without that exact window it keeps the host FP64 path.
+        // `verify_rows_device_only` or `verify_rows_logits` window; without that exact window
+        // it keeps the host FP64 path.
         if self.pending_window != Some((pos, tokens.len())) {
             return Ok(None);
         }

@@ -8824,6 +8824,25 @@ impl<E: TargetEmbedding> WindowModel for D1OnStep<E> {
         self.rows.clear();
         self.model.run_window_greedy(inputs, sampler_vocab)
     }
+    fn can_verify_rows_exact(
+        &self,
+        rows: usize,
+        sampler_vocab: usize,
+        params: SamplingParams,
+    ) -> bool {
+        self.model
+            .can_verify_rows_exact(rows, sampler_vocab, params)
+    }
+    fn run_window_exact(
+        &mut self,
+        inputs: &[u32],
+        sampler_vocab: usize,
+        params: SamplingParams,
+    ) -> D1Result<()> {
+        self.armed()?;
+        self.rows.clear();
+        self.model.run_window_exact(inputs, sampler_vocab, params)
+    }
     fn draw(&mut self, row: usize, sampler: &mut Sampler, sampler_vocab: usize) -> D1Result<u32> {
         self.model.draw(row, sampler, sampler_vocab)
     }
@@ -9110,6 +9129,113 @@ fn d1_real_device_onehot_verifier_matches_the_host_chain_on_a_window() {
     assert_eq!(got.tokens, expected.tokens);
     assert_eq!(got.stopped, expected.stopped);
     subject.restore(&base).expect("restore");
+}
+
+#[test]
+fn d1_real_device_exact_verify_skips_logits_d2h() {
+    use crate::family::sampler::SamplingParams;
+    use crate::family::speculate::exact_sample::{
+        DraftProb, probs_from_logits, verify_speculative_chain,
+    };
+    use crate::family::speculate::taps::{
+        FINAL_NORM_TAP_SENTINEL, FeatureTapBuffer, TargetTapSpec,
+    };
+    use crate::family::speculate::window::Commit;
+    if !device_present("d1_real_device_exact_verify_skips_logits_d2h") {
+        eprintln!("skipped: no CUDA device");
+        return;
+    }
+    let f: &'static SynthG4Fixture = Box::leak(Box::new(SynthG4Fixture::open()));
+    let mut step = LoopStep::open_model_with_kv(
+        f.ctx.clone(),
+        &f.loaded,
+        &f.model,
+        f.routing,
+        SYNTH_CEILING_ROWS,
+        false,
+    )
+    .expect("open synth step");
+    let taps = FeatureTapBuffer::new(
+        TargetTapSpec::new(
+            vec![FINAL_NORM_TAP_SENTINEL],
+            SYNTH_HIDDEN,
+            step.visit_count(),
+        )
+        .expect("tap spec"),
+    );
+    step.enable_verify_spec(7)
+        .expect("verify spec for device-only exact verify");
+    let mut backend = TappedSpecBackend::over(step, taps, FixtureEmbedding(f));
+    backend.set_device_exact_verify_for_tests(true);
+    let mut subject = D1OnStep::new(StepWindowModel::over(backend), SYNTH_VOCAB);
+    let prompt: Vec<u32> = (0..36u32)
+        .map(|i| (i * 13 + 7) % SYNTH_VOCAB as u32)
+        .collect();
+    subject
+        .feed_rows(&prompt)
+        .expect("prefill through the window model");
+    let inputs = [3u32, 1, 4, 1, 5, 2, 6, 0];
+    let pos = subject.fed();
+    let params = SamplingParams::new(0.8, 1.0, 0).expect("plain temperature");
+    let base = subject.snapshot().expect("snapshot");
+
+    // Reference verdict from host FP64 path on full logits.
+    subject
+        .run_window(&inputs)
+        .expect("reference logits window");
+    let rows = subject.window_rows().expect("window rows");
+    let target = rows
+        .iter()
+        .map(|row| probs_from_logits(row, params).expect("finite logits"))
+        .collect::<Vec<_>>();
+    let target_refs: Vec<&[f64]> = target.iter().map(Vec::as_slice).collect();
+    let draft_probs = vec![DraftProb::OneHot; inputs.len() - 1];
+    let expected = verify_speculative_chain(
+        &inputs[1..],
+        &target_refs,
+        &draft_probs,
+        0xfeed_face,
+        pos as u64,
+        8,
+        |_| false,
+    )
+    .expect("host chain");
+    subject
+        .restore(&base)
+        .expect("restore before device-only run");
+
+    assert!(subject.can_verify_rows_exact(inputs.len(), SYNTH_VOCAB, params));
+    subject
+        .run_window_exact(&inputs, SYNTH_VOCAB, params)
+        .expect("device-only exact window");
+    let err = subject
+        .row_logits(0, SYNTH_VOCAB)
+        .expect_err("device-only exact window must not populate host logits");
+    assert!(
+        format!("{err:?}").contains("device-only exact verify"),
+        "{err:?}"
+    );
+    let got = subject
+        .verify_rows_exact(&inputs, pos, SYNTH_VOCAB, 0xfeed_face, params, &[], 8)
+        .expect("device exact verify")
+        .expect("device-only verifier must answer");
+    assert_eq!(got.accepted_drafts, expected.accepted_drafts);
+    assert_eq!(got.tokens, expected.tokens);
+    assert_eq!(got.stopped, expected.stopped);
+    let kept = got.accepted_drafts + 1;
+    subject
+        .commit_window(&Commit {
+            committed_rows: pos + kept,
+            kept_rows: kept,
+            discarded_rows: inputs.len() - kept,
+            state_slot: kept - 1,
+        })
+        .expect("commit device-only exact window");
+    assert_eq!(subject.fed(), pos + kept);
+    assert_eq!(
+        subject.snapshot_taps().expect("taps").total_rows(),
+        pos + kept
+    );
 }
 
 /// The map above feeds token 0 as the last input of its full window, so a difference in that row

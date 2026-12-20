@@ -21,8 +21,9 @@ use crate::family::step::scratch::{
     open_loop_step_scratch,
 };
 use crate::family::step::spec_host::{
-    StepModelHost, TappedStep, VerifySpecState, decode_greedy_tapped_model, decode_tapped_model,
-    feed_tapped_model, verify_onehot_chain_from_spec, verify_rows_greedy_tapped_model,
+    StepModelHost, TappedStep, VerifySpecState, can_run_verify_spec_host,
+    decode_greedy_tapped_model, decode_tapped_model, feed_tapped_model,
+    verify_onehot_chain_from_spec, verify_rows_device_only_model, verify_rows_greedy_tapped_model,
     verify_rows_tapped_model,
 };
 use crate::family::step::state::{DeltaCheckpoints, State};
@@ -819,6 +820,25 @@ impl TappedStep for LoopStep<'static> {
         let out = self.with_decode_heat(|s| verify_rows_tapped_model(s, embed_rows, pos, taps))?;
         self.finish_moe_heat_step(false)?;
         Ok(out)
+    }
+    fn can_verify_rows_exact(&self, rows: usize, pos: usize, sampler_vocab: usize) -> bool {
+        can_run_verify_spec_host(self, rows, pos)
+            && self
+                .host_verify_spec()
+                .is_some_and(|spec| sampler_vocab > 0 && sampler_vocab <= spec.vocab())
+    }
+    fn verify_rows_device_only_tapped(
+        &mut self,
+        embed_rows: &[f32],
+        pos: usize,
+        taps: &mut FeatureTapBuffer,
+    ) -> Result<bool, EngError> {
+        let ran =
+            self.with_decode_heat(|s| verify_rows_device_only_model(s, embed_rows, pos, taps))?;
+        if ran {
+            self.finish_moe_heat_step(false)?;
+        }
+        Ok(ran)
     }
     fn verify_rows_exact_tapped(
         &mut self,

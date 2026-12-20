@@ -77,6 +77,31 @@ pub(crate) trait StepVerifyBackend {
         Ok(None)
     }
 
+    /// Whether a verify window of `rows` inputs starting at `pos` can run device-only for
+    /// [`Self::verify_rows_exact`] without downloading full-vocabulary logits.
+    fn can_verify_rows_exact(
+        &self,
+        _rows: usize,
+        _pos: usize,
+        _sampler_vocab: usize,
+        _params: SamplingParams,
+    ) -> bool {
+        false
+    }
+
+    /// Optional device-only forward pass for exact OneHot verification, keeping `[rows][vocab]`
+    /// logits on device for [`Self::verify_rows_exact`]. Returning `Ok(false)` leaves state clean
+    /// for fallback to [`Self::verify_rows_logits`].
+    fn verify_rows_device_only(
+        &mut self,
+        _tokens: &[u32],
+        _pos: usize,
+        _sampler_vocab: usize,
+        _params: SamplingParams,
+    ) -> Result<bool, EngError> {
+        Ok(false)
+    }
+
     /// Optional device-side exact OneHot speculative verification. `tokens` holds the pending
     /// token followed by the drafts. Returning `Ok(None)` keeps the host FP64 reference path.
     #[allow(clippy::too_many_arguments)]
@@ -182,8 +207,18 @@ struct ActiveWindow {
     pending_inputs: Vec<u32>,
     window_logits: Vec<Vec<f32>>,
     window_greedy: Option<Vec<u32>>,
+    window_device_only: bool,
     pre_window_kept: Option<Kept>,
     ring_opened: bool,
+}
+
+enum WindowMode {
+    Logits,
+    Greedy(usize),
+    DeviceExact {
+        sampler_vocab: usize,
+        params: SamplingParams,
+    },
 }
 
 /// Shared [`TokenStepper`] and [`WindowModel`] adapter over any [`StepVerifyBackend`].
@@ -439,11 +474,14 @@ impl<B: StepVerifyBackend> TokenStepper for StepWindowModel<B> {
 }
 
 impl<B: StepVerifyBackend> StepWindowModel<B> {
-    fn run_window_inner(
-        &mut self,
-        inputs: &[u32],
-        greedy_vocab: Option<usize>,
-    ) -> Result<(), EngError> {
+    fn abort_and_latch(&mut self, ring_opened: bool) {
+        if ring_opened && let Some(ring) = &mut self.rollback_ring {
+            ring.abort_verify();
+        }
+        self.latch_failure();
+    }
+
+    fn run_window_inner(&mut self, inputs: &[u32], mode: WindowMode) -> Result<(), EngError> {
         if inputs.is_empty() {
             return Err(EngError::BadRequest(
                 "step verify adapter: verify window requires at least one input token".to_owned(),
@@ -489,53 +527,60 @@ impl<B: StepVerifyBackend> StepWindowModel<B> {
         self.begin();
         let start = Instant::now();
         let mut window_greedy = None;
+        let mut window_device_only = false;
         let mut window_logits = Vec::new();
-        if let Some(vocab) = greedy_vocab {
-            match self.backend.verify_rows_greedy(inputs, self.pos, vocab) {
-                Ok(Some(tokens)) => {
-                    if tokens.len() != inputs.len() || tokens.iter().any(|&t| (t as usize) >= vocab)
-                    {
-                        if ring_opened && let Some(ring) = &mut self.rollback_ring {
-                            ring.abort_verify();
+        match mode {
+            WindowMode::Greedy(vocab) => {
+                match self.backend.verify_rows_greedy(inputs, self.pos, vocab) {
+                    Ok(Some(tokens)) => {
+                        if tokens.len() != inputs.len()
+                            || tokens.iter().any(|&t| (t as usize) >= vocab)
+                        {
+                            self.abort_and_latch(ring_opened);
+                            return Err(EngError::Backend {
+                                operation: B::OPERATION,
+                                message: format!(
+                                    "verify_rows_greedy returned invalid tokens (len={}, expected={}, vocab={vocab})",
+                                    tokens.len(),
+                                    inputs.len()
+                                ),
+                            });
                         }
-                        self.latch_failure();
-                        return Err(EngError::Backend {
-                            operation: B::OPERATION,
-                            message: format!(
-                                "verify_rows_greedy returned invalid tokens (len={}, expected={}, vocab={vocab})",
-                                tokens.len(),
-                                inputs.len()
-                            ),
-                        });
+                        window_greedy = Some(tokens);
                     }
-                    window_greedy = Some(tokens);
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    if ring_opened && let Some(ring) = &mut self.rollback_ring {
-                        ring.abort_verify();
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.abort_and_latch(ring_opened);
+                        return Err(err);
                     }
-                    self.latch_failure();
-                    return Err(err);
                 }
             }
+            WindowMode::DeviceExact {
+                sampler_vocab,
+                params,
+            } => match self
+                .backend
+                .verify_rows_device_only(inputs, self.pos, sampler_vocab, params)
+            {
+                Ok(true) => window_device_only = true,
+                Ok(false) => {}
+                Err(err) => {
+                    self.abort_and_latch(ring_opened);
+                    return Err(err);
+                }
+            },
+            WindowMode::Logits => {}
         }
-        if window_greedy.is_none() {
+        if window_greedy.is_none() && !window_device_only {
             window_logits = match self.backend.verify_rows_logits(inputs, self.pos) {
                 Ok(rows) => rows,
                 Err(err) => {
-                    if ring_opened && let Some(ring) = &mut self.rollback_ring {
-                        ring.abort_verify();
-                    }
-                    self.latch_failure();
+                    self.abort_and_latch(ring_opened);
                     return Err(err);
                 }
             };
             if window_logits.len() != inputs.len() {
-                if ring_opened && let Some(ring) = &mut self.rollback_ring {
-                    ring.abort_verify();
-                }
-                self.latch_failure();
+                self.abort_and_latch(ring_opened);
                 return Err(EngError::Backend {
                     operation: B::OPERATION,
                     message: format!(
@@ -546,6 +591,8 @@ impl<B: StepVerifyBackend> StepWindowModel<B> {
                 });
             }
         }
+        // On `WindowMode::DeviceExact`, this records the forward pass only; `driver.rs` records
+        // the full `run_and_commit` span including `verify_onehot_rows` and tap readback.
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         if elapsed_ms > 0.0 {
             self.cost_model.record_step(inputs.len(), elapsed_ms);
@@ -556,6 +603,7 @@ impl<B: StepVerifyBackend> StepWindowModel<B> {
             pending_inputs: inputs.to_vec(),
             window_logits,
             window_greedy,
+            window_device_only,
             pre_window_kept,
             ring_opened,
         });
@@ -569,11 +617,36 @@ impl<B: StepVerifyBackend> WindowModel for StepWindowModel<B> {
     }
 
     fn run_window(&mut self, inputs: &[u32]) -> Result<(), EngError> {
-        self.run_window_inner(inputs, None)
+        self.run_window_inner(inputs, WindowMode::Logits)
     }
 
     fn run_window_greedy(&mut self, inputs: &[u32], sampler_vocab: usize) -> Result<(), EngError> {
-        self.run_window_inner(inputs, Some(sampler_vocab))
+        self.run_window_inner(inputs, WindowMode::Greedy(sampler_vocab))
+    }
+
+    fn can_verify_rows_exact(
+        &self,
+        rows: usize,
+        sampler_vocab: usize,
+        params: SamplingParams,
+    ) -> bool {
+        self.backend
+            .can_verify_rows_exact(rows, self.pos, sampler_vocab, params)
+    }
+
+    fn run_window_exact(
+        &mut self,
+        inputs: &[u32],
+        sampler_vocab: usize,
+        params: SamplingParams,
+    ) -> Result<(), EngError> {
+        self.run_window_inner(
+            inputs,
+            WindowMode::DeviceExact {
+                sampler_vocab,
+                params,
+            },
+        )
     }
 
     fn draw(
@@ -613,16 +686,19 @@ impl<B: StepVerifyBackend> WindowModel for StepWindowModel<B> {
             }
         }
 
-        let Some(logits) = self
+        let active = self
             .active_window
             .as_ref()
-            .expect("active window checked above")
-            .window_logits
-            .get(row)
-        else {
+            .expect("active window checked above");
+        let Some(logits) = active.window_logits.get(row) else {
+            let mode = if active.window_device_only {
+                "device-only exact"
+            } else {
+                "greedy-only"
+            };
             return Err(EngError::Backend {
                 operation: B::OPERATION,
-                message: format!("row {row} logits unavailable on greedy-only verify window"),
+                message: format!("row {row} logits unavailable on {mode} verify window"),
             });
         };
         let drawn = sample_logits(Self::OPERATION, logits, sampler, sampler_vocab);
@@ -640,6 +716,14 @@ impl<B: StepVerifyBackend> WindowModel for StepWindowModel<B> {
             ));
         };
         let Some(logits) = active.window_logits.get(row) else {
+            if active.window_device_only {
+                return Err(EngError::Backend {
+                    operation: B::OPERATION,
+                    message: format!(
+                        "row {row} logits unavailable on device-only exact verify window"
+                    ),
+                });
+            }
             return Err(EngError::BadRequest(format!(
                 "step verify adapter: row_logits row {row} is outside {} window rows",
                 active.window_logits.len()
@@ -1839,5 +1923,185 @@ mod tests {
         assert_eq!(model.fed(), 4);
         assert_eq!(model.backend().put_back_calls, 0);
         assert_eq!(model.backend().committed_rows_seen, vec![4]);
+    }
+
+    #[test]
+    fn device_only_exact_verify_skips_logits_and_falls_back_cleanly() {
+        struct ExactBackend {
+            inner: FakeVerifyBackend,
+            can_exact: bool,
+            run_exact_ok: bool,
+            fail_exact: bool,
+            logits_calls: usize,
+            device_only_calls: usize,
+            exact_verdict: Option<ChainVerdict>,
+        }
+        impl StepVerifyBackend for ExactBackend {
+            const OPERATION: &'static str = "fake_exact_backend";
+            fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
+                self.inner.feed_rows(tokens, pos)
+            }
+            fn decode_row_logits(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, EngError> {
+                self.inner.decode_row_logits(token, pos)
+            }
+            fn verify_rows_logits(
+                &mut self,
+                tokens: &[u32],
+                pos: usize,
+            ) -> Result<Vec<Vec<f32>>, EngError> {
+                self.logits_calls += 1;
+                self.inner.verify_rows_logits(tokens, pos)
+            }
+            fn can_verify_rows_exact(
+                &self,
+                rows: usize,
+                _pos: usize,
+                _sampler_vocab: usize,
+                params: SamplingParams,
+            ) -> bool {
+                self.can_exact && rows >= 2 && !params.is_greedy()
+            }
+            fn verify_rows_device_only(
+                &mut self,
+                tokens: &[u32],
+                pos: usize,
+                _sampler_vocab: usize,
+                _params: SamplingParams,
+            ) -> Result<bool, EngError> {
+                self.device_only_calls += 1;
+                if self.fail_exact {
+                    return Err(EngError::Backend {
+                        operation: Self::OPERATION,
+                        message: "injected exact verify failure".to_owned(),
+                    });
+                }
+                if !self.run_exact_ok {
+                    return Ok(false);
+                }
+                let _ = self.inner.verify_rows_logits(tokens, pos)?;
+                Ok(true)
+            }
+            fn verify_rows_exact(
+                &mut self,
+                _tokens: &[u32],
+                _pos: usize,
+                _sampler_vocab: usize,
+                _seed: u64,
+                _params: SamplingParams,
+                _eos: &[u32],
+                _limit: usize,
+            ) -> Result<Option<ChainVerdict>, EngError> {
+                Ok(self.exact_verdict.clone())
+            }
+            fn reset(&mut self) -> Result<(), EngError> {
+                self.inner.reset()
+            }
+            fn reset_running(&mut self) -> Result<(), EngError> {
+                self.inner.reset_running()
+            }
+            fn kept_bytes(&self) -> u64 {
+                self.inner.kept_bytes()
+            }
+            fn keep(&self, rows: usize) -> Result<Kept, EngError> {
+                self.inner.keep(rows)
+            }
+            fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+                self.inner.put_back(kept)
+            }
+        }
+
+        let params = SamplingParams::new(0.8, 1.0, 0).expect("plain temperature");
+        let make = |run_exact_ok, fail_exact| {
+            let backend = ExactBackend {
+                inner: FakeVerifyBackend::new(11, VOCAB, DIM),
+                can_exact: true,
+                run_exact_ok,
+                fail_exact,
+                logits_calls: 0,
+                device_only_calls: 0,
+                exact_verdict: Some(ChainVerdict {
+                    tokens: vec![2, 3],
+                    accepted_drafts: 1,
+                    stopped: false,
+                    row_overlaps: vec![0.0; 2],
+                }),
+            };
+            StepWindowModel::over(backend)
+                .with_rollback_ring(RecurrentRollbackRing::new(3).expect("ring"))
+        };
+
+        // 1. Device-only path skips verify_rows_logits and forbids host row_logits reads.
+        let mut model = make(true, false);
+        model.feed_rows(&[1, 2]).unwrap();
+        assert!(model.can_verify_rows_exact(3, VOCAB, params));
+        model.run_window_exact(&[3, 4, 5], VOCAB, params).unwrap();
+        assert_eq!(model.backend().device_only_calls, 1);
+        assert_eq!(model.backend().logits_calls, 0);
+        let err = model.row_logits(0, VOCAB).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("device-only exact verify"),
+            "{err:?}"
+        );
+        let verdict = model
+            .verify_rows_exact(&[3, 4, 5], 2, VOCAB, 42, params, &[], 8)
+            .unwrap()
+            .unwrap();
+        assert_eq!(verdict.accepted_drafts, 1);
+        model
+            .commit_window(&Commit {
+                committed_rows: 4,
+                kept_rows: 2,
+                discarded_rows: 1,
+                state_slot: 0,
+            })
+            .unwrap();
+        assert_eq!(model.fed(), 4);
+
+        // 2. Ok(false) falls back seamlessly to verify_rows_logits.
+        let mut fallback = make(false, false);
+        fallback.feed_rows(&[1, 2]).unwrap();
+        fallback
+            .run_window_exact(&[3, 4, 5], VOCAB, params)
+            .unwrap();
+        assert_eq!(fallback.backend().device_only_calls, 1);
+        assert_eq!(fallback.backend().logits_calls, 1);
+        assert!(fallback.row_logits(0, VOCAB).unwrap().is_some());
+
+        // 3. Err latches failure and aborts the rollback ring cleanly.
+        let mut failing = make(true, true);
+        failing.feed_rows(&[1, 2]).unwrap();
+        assert!(matches!(
+            failing.run_window_exact(&[3, 4, 5], VOCAB, params),
+            Err(EngError::Backend { .. })
+        ));
+        assert!(failing.is_failed());
+        assert!(!failing.has_pending_window());
+        assert!(!failing.rollback_ring().unwrap().has_in_flight());
+
+        // 4. Ok(None) from verify_rows_exact on a device-only window yields typed Err, no panic.
+        let mut declined_exact = make(true, false);
+        declined_exact.backend_mut().exact_verdict = None;
+        declined_exact.feed_rows(&[1, 2]).unwrap();
+        declined_exact
+            .run_window_exact(&[3, 4, 5], VOCAB, params)
+            .unwrap();
+        assert!(
+            declined_exact
+                .verify_rows_exact(&[3, 4, 5], 2, VOCAB, 42, params, &[], 8)
+                .unwrap()
+                .is_none()
+        );
+        let draw_err = declined_exact
+            .draw(0, &mut Sampler::greedy(), VOCAB)
+            .unwrap_err();
+        assert!(
+            format!("{draw_err:?}").contains("device-only exact"),
+            "{draw_err:?}"
+        );
+        let row_err = declined_exact.row_logits(0, VOCAB).unwrap_err();
+        assert!(
+            format!("{row_err:?}").contains("device-only exact"),
+            "{row_err:?}"
+        );
     }
 }

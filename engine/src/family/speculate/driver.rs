@@ -129,6 +129,30 @@ pub(crate) trait WindowModel: TokenStepper {
         self.run_window(inputs)
     }
 
+    /// Whether a verify window of `rows` inputs with `params` over `sampler_vocab` can run
+    /// device-only and be finalized directly by [`Self::verify_rows_exact`] without downloading
+    /// full-vocabulary logits.
+    fn can_verify_rows_exact(
+        &self,
+        _rows: usize,
+        _sampler_vocab: usize,
+        _params: SamplingParams,
+    ) -> bool {
+        false
+    }
+
+    /// Optional fast path for device-side exact OneHot verification that keeps logits on device
+    /// so [`Self::verify_rows_exact`] reads only `8 * rows` verdict bytes instead of full
+    /// `[rows][vocab]` logits. Defaults to [`Self::run_window`].
+    fn run_window_exact(
+        &mut self,
+        inputs: &[u32],
+        _sampler_vocab: usize,
+        _params: SamplingParams,
+    ) -> Result<()> {
+        self.run_window(inputs)
+    }
+
     /// Draws the token of window row `row` with `sampler`, from the first `sampler_vocab` logits.
     fn draw(&mut self, row: usize, sampler: &mut Sampler, sampler_vocab: usize) -> Result<u32>;
 
@@ -592,9 +616,22 @@ impl<D: Drafter> Speculator<D> {
         }
         let verify_start = Instant::now();
         let greedy_fast = generation.sampler.allows_device_greedy() && !self.exact_rejection;
+        let exact_fast = self.exact_rejection
+            && !generation.sampler.blocks_device_draw()
+            && model.can_verify_rows_exact(
+                inputs.len(),
+                limits.sampler_vocab,
+                generation.sampler.params(),
+            );
         let mut run_and_commit = || -> Result<(VerifyStepKind, Accepted)> {
             if greedy_fast {
                 model.run_window_greedy(&inputs, limits.sampler_vocab)?;
+            } else if exact_fast {
+                model.run_window_exact(
+                    &inputs,
+                    limits.sampler_vocab,
+                    generation.sampler.params(),
+                )?;
             } else {
                 model.run_window(&inputs)?;
             }
@@ -1499,6 +1536,166 @@ mod tests {
         assert_eq!(spec.standdown_streak, 0);
         assert!(spec.pos_reach_ema[0] > 0.7);
         assert!(spec.cost_model().unwrap().has_bucket(1));
+    }
+
+    #[test]
+    fn exact_rejection_uses_run_window_exact_and_falls_back_when_ineligible() {
+        use crate::family::speculate::exact_sample::{
+            DraftProb, probs_from_logits, verify_speculative_chain,
+        };
+
+        struct CountingExactLm {
+            inner: Lm,
+            can_exact: bool,
+            exact_windows: usize,
+            exact_verdicts: usize,
+            logits_windows: usize,
+            row_logits_calls: usize,
+        }
+        impl TokenStepper for CountingExactLm {
+            const OPERATION: &'static str = "counting_exact_lm";
+            fn feed(&mut self, token: u32) -> Result<()> {
+                self.inner.feed(token)
+            }
+            fn logits(&mut self, token: u32) -> Result<Vec<f32>> {
+                self.inner.logits(token)
+            }
+            fn fed(&self) -> usize {
+                self.inner.fed()
+            }
+            fn reset(&mut self) -> Result<()> {
+                self.inner.reset()
+            }
+        }
+        impl WindowModel for CountingExactLm {
+            fn run_window(&mut self, inputs: &[u32]) -> Result<()> {
+                self.logits_windows += 1;
+                self.inner.run_window(inputs)
+            }
+            fn can_verify_rows_exact(
+                &self,
+                rows: usize,
+                _sampler_vocab: usize,
+                params: SamplingParams,
+            ) -> bool {
+                self.can_exact
+                    && rows >= 2
+                    && !params.is_greedy()
+                    && params.top_k() == 0
+                    && params.top_p() >= 1.0
+                    && !params.has_distribution_truncation()
+            }
+            fn run_window_exact(
+                &mut self,
+                inputs: &[u32],
+                _sampler_vocab: usize,
+                _params: SamplingParams,
+            ) -> Result<()> {
+                self.exact_windows += 1;
+                self.inner.run_window(inputs)
+            }
+            fn draw(&mut self, row: usize, sampler: &mut Sampler, vocab: usize) -> Result<u32> {
+                self.inner.draw(row, sampler, vocab)
+            }
+            fn row_logits(&mut self, row: usize, vocab: usize) -> Result<Option<Vec<f32>>> {
+                self.row_logits_calls += 1;
+                self.inner.row_logits(row, vocab)
+            }
+            fn verify_rows_exact(
+                &mut self,
+                tokens: &[u32],
+                pos: usize,
+                sampler_vocab: usize,
+                seed: u64,
+                params: SamplingParams,
+                eos: &[u32],
+                limit: usize,
+            ) -> Result<Option<ChainVerdict>> {
+                self.exact_verdicts += 1;
+                let mut target = Vec::with_capacity(tokens.len());
+                for row in 0..tokens.len() {
+                    let logits = self.inner.row_logits(row, sampler_vocab)?.expect("logits");
+                    target.push(probs_from_logits(&logits, params)?);
+                }
+                let refs: Vec<&[f64]> = target.iter().map(Vec::as_slice).collect();
+                let drafts = vec![DraftProb::OneHot; tokens.len() - 1];
+                let verdict = verify_speculative_chain(
+                    &tokens[1..],
+                    &refs,
+                    &drafts,
+                    seed,
+                    pos as u64,
+                    limit,
+                    |t| eos.contains(&t),
+                )?;
+                Ok(Some(verdict))
+            }
+            fn commit_window(&mut self, commit: &Commit) -> Result<()> {
+                self.inner.commit_window(commit)
+            }
+        }
+
+        let run = |can_exact, params| {
+            let mut lm = CountingExactLm {
+                inner: Lm::new(Shape::Sharp),
+                can_exact,
+                exact_windows: 0,
+                exact_verdicts: 0,
+                logits_windows: 0,
+                row_logits_calls: 0,
+            };
+            let mut session = DecodeSession::default();
+            session.prefill(&mut lm, &PROMPT, CONTEXT).expect("prefill");
+            let mut state = generation(Sampler::new(params, 7), 12);
+            let limits = Limits {
+                eos: &[],
+                sampler_vocab: VOCAB,
+                context_limit: CONTEXT,
+            };
+            let mut spec = Speculator::new(ScriptedDraft::new([3, 3, 3, 3]), 4)
+                .with_exact_rejection()
+                .with_cost_model(VerifyCostModel::new(10.0, 0.0, 0.0));
+            let mut emitted = Vec::new();
+            while emitted.len() < 12 {
+                let batch = spec
+                    .decode(&mut session, &mut lm, &mut state, &limits)
+                    .expect("decode");
+                emitted.extend(batch.tokens);
+                if batch.finish.is_some() {
+                    break;
+                }
+            }
+            (
+                lm.exact_windows,
+                lm.exact_verdicts,
+                lm.logits_windows,
+                lm.row_logits_calls,
+                emitted,
+            )
+        };
+
+        let plain = SamplingParams::new(0.8, 1.0, 0).expect("plain temp");
+        let (ex_w, ex_v, lg_w, rl_calls, tokens) = run(true, plain);
+        assert!(ex_w > 0, "expected run_window_exact calls");
+        assert_eq!(ex_v, ex_w);
+        assert_eq!(lg_w, 0, "eligible exact verify must skip run_window");
+        assert_eq!(rl_calls, 0, "eligible exact verify must skip row_logits");
+        assert_eq!(tokens.len(), 12);
+
+        let top_k = SamplingParams::new(0.8, 1.0, 4).expect("top_k");
+        let (ex_w, _, lg_w, _, _) = run(true, top_k);
+        assert_eq!(ex_w, 0);
+        assert!(lg_w > 0);
+
+        let top_p = SamplingParams::new(0.8, 0.9, 0).expect("top_p");
+        let (ex_w, _, lg_w, _, _) = run(true, top_p);
+        assert_eq!(ex_w, 0);
+        assert!(lg_w > 0);
+
+        let (ex_w, _, lg_w, _, tokens_fb) = run(false, plain);
+        assert_eq!(ex_w, 0);
+        assert!(lg_w > 0);
+        assert_eq!(tokens, tokens_fb);
     }
 
     #[test]
