@@ -3368,7 +3368,7 @@ mod tests {
 
     fn write_synthetic_muse_gguf(path: &Path) {
         let hidden = 128usize;
-        let ffn = 128usize;
+        let ffn = 19_968usize;
         let vocab = 32usize;
         let head_dim = 128usize;
         let hq = 2usize;

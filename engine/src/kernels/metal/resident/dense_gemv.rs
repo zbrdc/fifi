@@ -27,7 +27,8 @@ const BF16_KERNEL: &str = "dense_gemv_bf16";
 
 pub(crate) const GEMV_MAX_M: usize = 32768;
 pub(crate) const GEMV_MAX_ROWS: usize = 1 << 20;
-pub(crate) const GEMV_MAX_COLS: usize = 12288;
+// The Metal kernels tile columns; 32,768 admits Muse Glimmer's 19,968-column FFN down projection.
+pub(crate) const GEMV_MAX_COLS: usize = 32768;
 pub(crate) const GEMV_MAX_LD: usize = 1 << 20;
 
 /// Weight rows a threadgroup covers: eight SIMD groups of a row each.
