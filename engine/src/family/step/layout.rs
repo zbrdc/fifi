@@ -1721,7 +1721,23 @@ impl StepStateLayout {
         recurrent: Option<(RecurrentKind, usize, usize)>,
         attend_spec: impl FnMut(usize, &super::recipe::Scoring) -> Result<AttentionSpec, EngError>,
     ) -> Result<Self, EngError> {
-        Self::from_visits(rows, layers, recurrent, attend_spec, true)
+        Self::from_visits(rows, layers, recurrent, attend_spec, true, false)
+    }
+
+    /// Builds a validated state layout from a layer recipe that allows later attention visits to
+    /// reuse an earlier physical attention slot (`slot < attend_slots`, for cross-layer shared KV
+    /// such as Bolt / Gemma 4). Forward references and gaps are still refused.
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
+    pub(crate) fn from_step_layers_shared(
+        rows: usize,
+        layers: &[super::recipe::Layer],
+        recurrent: Option<(RecurrentKind, usize, usize)>,
+        attend_spec: impl FnMut(usize, &super::recipe::Scoring) -> Result<AttentionSpec, EngError>,
+    ) -> Result<Self, EngError> {
+        Self::from_visits(rows, layers, recurrent, attend_spec, true, true)
     }
 
     /// Builds the state layout of a slice of a walk whose slots are numbered within the whole
@@ -1737,7 +1753,7 @@ impl StepStateLayout {
         recurrent: Option<(RecurrentKind, usize, usize)>,
         attend_spec: impl FnMut(usize, &super::recipe::Scoring) -> Result<AttentionSpec, EngError>,
     ) -> Result<Self, EngError> {
-        Self::from_visits(rows, layers, recurrent, attend_spec, false)
+        Self::from_visits(rows, layers, recurrent, attend_spec, false, false)
     }
 
     #[cfg(any(
@@ -1750,10 +1766,12 @@ impl StepStateLayout {
         recurrent: Option<(RecurrentKind, usize, usize)>,
         mut attend_spec: impl FnMut(usize, &super::recipe::Scoring) -> Result<AttentionSpec, EngError>,
         declared_slots: bool,
+        allow_shared_attend: bool,
     ) -> Result<Self, EngError> {
         let mut builder = Self::builder(rows);
         let mut delta_slots = 0usize;
         let mut attend_slots = 0usize;
+        let mut attend_kinds: Vec<std::mem::Discriminant<super::recipe::Scoring>> = Vec::new();
         for (visit, layer) in layers.iter().enumerate() {
             match &layer.mixer {
                 super::recipe::Mixer::Delta { slot, .. } => {
@@ -1765,6 +1783,26 @@ impl StepStateLayout {
                     delta_slots += 1;
                 }
                 super::recipe::Mixer::Attend { scoring, slot } => {
+                    if declared_slots && allow_shared_attend && *slot < attend_slots {
+                        if attend_kinds[*slot] != std::mem::discriminant(scoring) {
+                            return Err(EngError::BadRequest(format!(
+                                "step state layout: visit {visit} shares attention slot {slot} with a different scoring kind"
+                            )));
+                        }
+                        #[cfg(feature = "native-cuda")]
+                        if matches!(
+                            scoring,
+                            super::recipe::Scoring::QkNorm {
+                                shared_kv: false,
+                                ..
+                            }
+                        ) {
+                            return Err(EngError::BadRequest(format!(
+                                "step state layout: visit {visit} reuses attention slot {slot} without shared_kv=true"
+                            )));
+                        }
+                        continue;
+                    }
                     if declared_slots && *slot != attend_slots {
                         return Err(EngError::BadRequest(format!(
                             "step state layout: visit {visit} declares attention slot {slot}, expected {attend_slots}"
@@ -1772,6 +1810,7 @@ impl StepStateLayout {
                     }
                     let spec = attend_spec(attend_slots, scoring)?;
                     builder = builder.push_attention(spec);
+                    attend_kinds.push(std::mem::discriminant(scoring));
                     attend_slots += 1;
                 }
             }
@@ -3746,5 +3785,97 @@ mod tests {
                 .describe_canonical()
                 .contains(",qsa(r=4,d=128,fmt=int8g32)")
         );
+    }
+
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn from_step_layers_shared_reuses_earlier_attention_slots_only() {
+        use crate::family::step::recipe::{Forward, Layer, Mixer, Scoring, Site};
+        let mk = |slot: usize, scoring: Scoring| Layer {
+            norms: [None, None],
+            site: Site::Plain,
+            mixer: Mixer::Attend { scoring, slot },
+            forward: Forward::Dense(["g".into(), "u".into(), "d".into()]),
+        };
+        let spec = |_slot: usize, _: &Scoring| {
+            Ok(AttentionSpec::uniform(
+                KvFormat::F16,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 64,
+                },
+                None,
+            ))
+        };
+        let shared = [
+            mk(0, Scoring::Relative),
+            mk(1, Scoring::Relative),
+            mk(0, Scoring::Relative),
+            mk(1, Scoring::Relative),
+        ];
+        let mut allocated = 0usize;
+        let layout = StepStateLayout::from_step_layers_shared(128, &shared, None, |s, sc| {
+            allocated += 1;
+            spec(s, sc)
+        })
+        .unwrap();
+        assert_eq!(allocated, 2);
+        assert_eq!(layout.attention().len(), 2);
+        // Non-shared constructor keeps rejecting duplicate slots.
+        assert!(
+            StepStateLayout::from_step_layers(128, &shared, None, spec).is_err(),
+            "from_step_layers must remain strict"
+        );
+        // Forward reference is refused even in shared mode.
+        let forward_ref = [
+            mk(0, Scoring::Relative),
+            mk(2, Scoring::Relative),
+            mk(1, Scoring::Relative),
+        ];
+        assert!(StepStateLayout::from_step_layers_shared(128, &forward_ref, None, spec).is_err());
+        // Mismatched scoring kind on a reused slot is refused.
+        let mismatched = [
+            mk(0, Scoring::Relative),
+            mk(
+                0,
+                Scoring::Rotary {
+                    stem: "blk.1".into(),
+                    gate: None,
+                    norms: false,
+                    sinks: None,
+                },
+            ),
+        ];
+        assert!(StepStateLayout::from_step_layers_shared(128, &mismatched, None, spec).is_err());
+        // Reusing a QkNorm slot without shared_kv=true is refused on CUDA builds.
+        #[cfg(feature = "native-cuda")]
+        {
+            let non_shared_qk = [
+                mk(
+                    0,
+                    Scoring::QkNorm {
+                        stem: "blk.0".into(),
+                        rope_table: None,
+                        shared_values: false,
+                        shared_kv: false,
+                    },
+                ),
+                mk(
+                    0,
+                    Scoring::QkNorm {
+                        stem: "blk.1".into(),
+                        rope_table: None,
+                        shared_values: false,
+                        shared_kv: false,
+                    },
+                ),
+            ];
+            assert!(
+                StepStateLayout::from_step_layers_shared(128, &non_shared_qk, None, spec).is_err()
+            );
+        }
     }
 }

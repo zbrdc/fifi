@@ -64,6 +64,9 @@ pub(crate) struct Attention {
     /// The positions a query reaches. `None`: a global layer, which keeps every position and
     /// reads its values off the raw key projection (it has no `attn_v` tensor).
     pub(crate) window: Option<usize>,
+    /// Earlier physical layer whose KV cache this layer attends into (e.g. Bolt E4B's
+    /// `kv_shared_layers`), or `None` when this layer owns its own KV plane.
+    pub(crate) kv_source: Option<usize>,
 }
 
 impl Attention {
@@ -85,13 +88,64 @@ pub(crate) struct Geometry {
     pub(crate) eps: f32,
     /// `cap * tanh(logit / cap)` on every logit.
     pub(crate) logit_softcap: Option<f32>,
-    /// One entry per layer. Every layer attends, so attention slot `i` is layer `i`.
+    /// One entry per layer. Physical layers allocate attention slots in order; layers with
+    /// `kv_source` set reuse their source layer's physical slot.
     pub(crate) layers: Vec<Attention>,
 }
 
 impl Geometry {
-    /// The recipe of this geometry: one visit per layer, attention slots in layer order.
+    /// Maps each layer to its physical attention KV slot (`0..physical_count`) in layer order,
+    /// assigning shared-KV layers to their source layer's slot.
+    fn physical_slots(&self) -> Result<(Vec<usize>, Vec<&Attention>), EngError> {
+        let mut slots = Vec::with_capacity(self.layers.len());
+        let mut physical = Vec::new();
+        for (layer, attn) in self.layers.iter().enumerate() {
+            match attn.kv_source {
+                None => {
+                    slots.push(physical.len());
+                    physical.push(attn);
+                }
+                Some(src) => {
+                    if src >= layer {
+                        return Err(Self::refuse(&format!(
+                            "layer {layer} cannot share KV with non-earlier layer {src}"
+                        )));
+                    }
+                    let source = &self.layers[src];
+                    if source.kv_source.is_some() {
+                        return Err(Self::refuse(&format!(
+                            "layer {layer} cannot chain shared KV through layer {src}"
+                        )));
+                    }
+                    if source.kv_heads != attn.kv_heads
+                        || source.head_dim != attn.head_dim
+                        || source.window != attn.window
+                    {
+                        return Err(Self::refuse(&format!(
+                            "layer {layer} KV geometry ({}, {}, {:?}) does not match source layer {src} ({}, {}, {:?})",
+                            attn.kv_heads,
+                            attn.head_dim,
+                            attn.window,
+                            source.kv_heads,
+                            source.head_dim,
+                            source.window
+                        )));
+                    }
+                    slots.push(slots[src]);
+                }
+            }
+        }
+        Ok((slots, physical))
+    }
+
+    /// The recipe of this geometry: one visit per layer, sharing physical attention slots when
+    /// `kv_source` is set. Invalid `kv_source` topologies keep sequential placeholder slots here
+    /// and are rejected by `check()` and `layout_with_format()` via `physical_slots()`.
     pub(crate) fn recipe(&self) -> Vec<Layer> {
+        let slots = self
+            .physical_slots()
+            .map(|(s, _)| s)
+            .unwrap_or_else(|_| (0..self.layers.len()).collect());
         self.layers
             .iter()
             .enumerate()
@@ -110,8 +164,9 @@ impl Geometry {
                             stem: format!("blk.{layer}"),
                             rope_table: global.then(|| "rope_freqs.weight".to_owned()),
                             shared_values: global,
+                            shared_kv: attn.kv_source.is_some(),
                         },
-                        slot: layer,
+                        slot: slots[layer],
                     },
                     forward: Forward::Dense([blk("ffn_gate"), blk("ffn_up"), blk("ffn_down")]),
                 }
@@ -141,8 +196,14 @@ impl Geometry {
         cells: usize,
         kv_format: KvFormat,
     ) -> Result<StepStateLayout, EngError> {
-        StepStateLayout::from_step_layers(cells, recipe, None, |slot, _| {
-            let attn = self.layer(slot)?;
+        let (_, physical) = self.physical_slots()?;
+        StepStateLayout::from_step_layers_shared(cells, recipe, None, |slot, _| {
+            let attn = physical.get(slot).copied().ok_or_else(|| {
+                Self::refuse(&format!(
+                    "attention slot {slot} is outside the {} physical layers",
+                    physical.len()
+                ))
+            })?;
             let sliding = match attn.window {
                 Some(window) => {
                     let ring = ring_cells(window, CHUNK)
@@ -158,15 +219,6 @@ impl Geometry {
                     head_dim: attn.head_dim as u64,
                 },
                 sliding,
-            ))
-        })
-    }
-
-    fn layer(&self, slot: usize) -> Result<&Attention, EngError> {
-        self.layers.get(slot).ok_or_else(|| {
-            Self::refuse(&format!(
-                "attention slot {slot} is outside the {} layers",
-                self.layers.len()
             ))
         })
     }
@@ -198,7 +250,7 @@ impl Geometry {
         EngError::BadRequest(format!("{FAMILY}: {what}"))
     }
 
-    fn check(&self, cells: usize) -> Result<(), EngError> {
+    pub(super) fn check(&self, cells: usize) -> Result<(), EngError> {
         let [hidden, ffn, vocab, cells] = [self.hidden, self.ffn, self.vocab, cells];
         if self.layers.is_empty() || hidden == 0 || ffn == 0 || vocab == 0 || cells == 0 {
             return Err(Self::refuse(
@@ -216,6 +268,7 @@ impl Geometry {
                 )));
             }
         }
+        self.physical_slots()?;
         Ok(())
     }
 }
@@ -335,18 +388,29 @@ impl GemmaStep {
                 fixup: ctx.gemm_q_fixup_bytes()?,
             },
         )?;
+        let (_, physical) = geometry.physical_slots()?;
         let state = State::from_layout(&a, &layout)?;
-        // The KV8 kernels take their plane from the ring rule; the layout sizes it.
+        // The KV8 kernels take their plane from the ring rule; the layout sizes each physical slot.
         for (slot, visit) in layout.attention().iter().enumerate() {
-            let kernel = geometry.layer(slot)?.ring().cells(cells);
+            let kernel = physical
+                .get(slot)
+                .ok_or_else(|| {
+                    Geometry::refuse(&format!(
+                        "attention slot {slot} is outside the {} physical layers",
+                        physical.len()
+                    ))
+                })?
+                .ring()
+                .cells(cells);
             if visit.physical_rows != kernel {
                 return Err(EngError::BadRequest(format!(
-                    "{FAMILY}: layer {slot} holds {} cells in the layout and {kernel} in the KV8 \
-                     kernels",
+                    "{FAMILY}: physical attention slot {slot} holds {} cells in the layout and \
+                     {kernel} in the KV8 kernels",
                     visit.physical_rows
                 )));
             }
         }
+        let rings = physical.iter().map(|attn| attn.ring()).collect();
         let floats = |count: usize| a.zeroed(count * 4);
         // An allocation is zeroed; the unweighted value norm needs real ones.
         let ones = floats(head_dim)?;
@@ -362,7 +426,6 @@ impl GemmaStep {
             io.raw(&name)?.buffer().read_at(&stream, 0, &mut bytes)?;
             scales.insert(name, f32::from_le_bytes(bytes));
         }
-        let rings = geometry.layers.iter().map(|attn| attn.ring()).collect();
         // `a` borrows `ctx` for the scratch in the literal.
         let ctx_copy = Rc::clone(&ctx);
         Ok(Self {
@@ -465,20 +528,24 @@ impl GemmaStep {
         )
     }
 
-    /// The mixer of attention slot `slot`: `n` rows whose first sits at `p0`.
-    fn attend(&self, slot: usize, n: usize, p0: usize) -> Result<(), EngError> {
+    /// The mixer of layer `visit` (reading/writing physical attention slot `slot`): `n` rows whose
+    /// first sits at `p0`. Shared-KV layers skip key/value projections, norms, and cache writes.
+    fn attend(&self, visit: usize, slot: usize, n: usize, p0: usize) -> Result<(), EngError> {
         let io = self.step_io(self.exact.get());
-        let attn = &self.geometry.layers[slot];
+        let attn = &self.geometry.layers[visit];
         let (heads, hkv, d) = (attn.heads, attn.kv_heads, attn.head_dim);
         let (q_width, kv_width) = (heads * d, hkv * d);
         let (global, local) = (attn.window.is_none(), attn.window.is_some());
-        let blk = format!("blk.{slot}.");
+        let shared = attn.kv_source.is_some();
+        let blk = format!("blk.{visit}.");
 
         let x = self.core.normed_rows();
         io.mv_role("attn_q", &format!("{blk}attn_q.weight"), x, &self.q, n)?;
-        io.mv_role("attn_k", &format!("{blk}attn_k.weight"), x, &self.k, n)?;
-        if local {
-            io.mv_role("attn_v", &format!("{blk}attn_v.weight"), x, &self.v, n)?;
+        if !shared {
+            io.mv_role("attn_k", &format!("{blk}attn_k.weight"), x, &self.k, n)?;
+            if local {
+                io.mv_role("attn_v", &format!("{blk}attn_v.weight"), x, &self.v, n)?;
+            }
         }
         io.norm_f32(
             n * heads,
@@ -492,37 +559,41 @@ impl GemmaStep {
             f32s(&self.qn, n * q_width)?,
             q8s(&self.norm_q8, d, n * heads)?,
         )?;
-        io.norm_f32(
-            n * hkv,
-            Norm {
-                d,
-                eps: self.geometry.eps,
-                x: f32s(&self.k, n * kv_width)?,
-                delta: None,
-                weight: head_weight(&io, &format!("{blk}attn_k_norm.weight"), d)?,
-            },
-            f32s(&self.kn, n * kv_width)?,
-            q8s(&self.norm_q8, d, n * hkv)?,
-        )?;
-        // The value norm has no weight. A global layer reads the raw key projection.
-        io.norm_f32(
-            n * hkv,
-            Norm {
-                d,
-                eps: self.geometry.eps,
-                x: f32s(if global { &self.k } else { &self.v }, n * kv_width)?,
-                delta: None,
-                weight: self.ones.range(0, d * 4)?,
-            },
-            f32s(&self.vn, n * kv_width)?,
-            q8s(&self.norm_q8, d, n * hkv)?,
-        )?;
+        if !shared {
+            io.norm_f32(
+                n * hkv,
+                Norm {
+                    d,
+                    eps: self.geometry.eps,
+                    x: f32s(&self.k, n * kv_width)?,
+                    delta: None,
+                    weight: head_weight(&io, &format!("{blk}attn_k_norm.weight"), d)?,
+                },
+                f32s(&self.kn, n * kv_width)?,
+                q8s(&self.norm_q8, d, n * hkv)?,
+            )?;
+            // The value norm has no weight. A global layer reads the raw key projection.
+            io.norm_f32(
+                n * hkv,
+                Norm {
+                    d,
+                    eps: self.geometry.eps,
+                    x: f32s(if global { &self.k } else { &self.v }, n * kv_width)?,
+                    delta: None,
+                    weight: self.ones.range(0, d * 4)?,
+                },
+                f32s(&self.vn, n * kv_width)?,
+                q8s(&self.norm_q8, d, n * hkv)?,
+            )?;
+        }
 
+        // A shared-KV layer rotates its query only; the rope kernel requires at least one k row,
+        // so it rotates one scratch row that no later launch reads.
         io.ctx.rope_gemma(
             io.stream,
             RopeGemmaCall {
                 q: f32s(&self.qn, n * q_width)?,
-                k: f32s(&self.kn, n * kv_width)?,
+                k: f32s(&self.kn, if shared { kv_width } else { n * kv_width })?,
                 pos: self.params.range(OFFSET_POS, 4)?,
                 factors: if global {
                     Some(io.raw("rope_freqs.weight")?)
@@ -530,7 +601,7 @@ impl GemmaStep {
                     None
                 },
                 rows_q: n,
-                rows_k: n,
+                rows_k: if shared { 1 } else { n },
                 n_q_head: heads,
                 n_kv_head: hkv,
                 head_dim: d,
@@ -556,24 +627,26 @@ impl GemmaStep {
                 operation: "gemma4 step",
                 message: format!("{FAMILY}: attention slot {slot} has no value plane"),
             })?;
-        let data = Kv8Data {
-            k: f32s(&self.kn, n * kv_width)?,
-            v: f32s(&self.vn, n * kv_width)?,
-            k_codes: key.range(0, codes)?,
-            k_scales: key.range(spec.k_scales_offset, scales)?,
-            v_codes: value.range(0, codes)?,
-            v_scales: value.range(spec.v_scales_offset, scales)?,
-        };
-        if n <= MAX_DECODE_ROWS {
-            io.ctx.kv8_append(
-                io.stream,
-                shape,
-                data,
-                self.params.range(OFFSET_POS, 4)?,
-                self.params.range(OFFSET_STATUS, 4)?,
-            )?;
-        } else {
-            io.ctx.kv8_chunk(io.stream, shape, data, p0)?;
+        if !shared {
+            let data = Kv8Data {
+                k: f32s(&self.kn, n * kv_width)?,
+                v: f32s(&self.vn, n * kv_width)?,
+                k_codes: key.range(0, codes)?,
+                k_scales: key.range(spec.k_scales_offset, scales)?,
+                v_codes: value.range(0, codes)?,
+                v_scales: value.range(spec.v_scales_offset, scales)?,
+            };
+            if n <= MAX_DECODE_ROWS {
+                io.ctx.kv8_append(
+                    io.stream,
+                    shape,
+                    data,
+                    self.params.range(OFFSET_POS, 4)?,
+                    self.params.range(OFFSET_STATUS, 4)?,
+                )?;
+            } else {
+                io.ctx.kv8_chunk(io.stream, shape, data, p0)?;
+            }
         }
 
         io.ctx.attn_decode_gemma(
@@ -637,6 +710,28 @@ impl GemmaStep {
         self.attended.read_at(&self.stream, 0, &mut bytes)?;
         Ok(f32_values(&bytes))
     }
+
+    #[cfg(test)]
+    pub(crate) fn physical_attention_count(&self) -> usize {
+        self.rings.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot_kv_bytes(&self, slot: usize) -> Result<(Vec<u8>, Vec<u8>), EngError> {
+        let key = self.state.key_buffer(slot)?;
+        let value = self
+            .state
+            .value_buffer(slot)?
+            .ok_or_else(|| EngError::Backend {
+                operation: "gemma4 step",
+                message: format!("{FAMILY}: attention slot {slot} has no value plane"),
+            })?;
+        let mut kb = vec![0_u8; key.bytes()];
+        let mut vb = vec![0_u8; value.bytes()];
+        key.read_at(&self.stream, 0, &mut kb)?;
+        value.read_at(&self.stream, 0, &mut vb)?;
+        Ok((kb, vb))
+    }
 }
 
 impl Model for GemmaStep {
@@ -699,8 +794,8 @@ impl Model for GemmaStep {
         ))
     }
 
-    fn qknorm(&self, _visit: usize, slot: usize, n: usize, p0: usize) -> Result<(), EngError> {
-        self.attend(slot, n, p0)
+    fn qknorm(&self, visit: usize, slot: usize, n: usize, p0: usize) -> Result<(), EngError> {
+        self.attend(visit, slot, n, p0)
     }
 
     fn tap(&self, _visit: usize, half: Half, stage: Stage) -> Result<(), EngError> {

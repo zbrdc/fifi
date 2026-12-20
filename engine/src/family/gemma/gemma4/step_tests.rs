@@ -36,6 +36,7 @@ fn local(heads: usize, kv_heads: usize, head_dim: usize, window: usize) -> Atten
         kv_heads,
         head_dim,
         window: Some(window),
+        kv_source: None,
     }
 }
 
@@ -45,6 +46,14 @@ fn global(heads: usize, kv_heads: usize, head_dim: usize) -> Attention {
         kv_heads,
         head_dim,
         window: None,
+        kv_source: None,
+    }
+}
+
+fn shared_of(source: &Attention, src_layer: usize) -> Attention {
+    Attention {
+        kv_source: Some(src_layer),
+        ..*source
     }
 }
 
@@ -168,12 +177,16 @@ struct Fixture {
 
 impl Fixture {
     fn new(seed: u64) -> Self {
+        Self::new_for(seed, &geometry())
+    }
+
+    fn new_for(seed: u64, geom: &Geometry) -> Self {
         let mut rng = Rng::new(seed);
         let mut fixture = Self {
             dense: Vec::new(),
             raw: Vec::new(),
         };
-        for (layer, attn) in geometry().layers.iter().enumerate() {
+        for (layer, attn) in geom.layers.iter().enumerate() {
             let blk = format!("blk.{layer}.");
             let (q, kv) = (attn.heads * attn.head_dim, attn.kv_heads * attn.head_dim);
             push_norm(
@@ -197,28 +210,30 @@ impl Fixture {
                 attn.head_dim,
                 0.125,
             );
-            push_dense(
-                &mut fixture.dense,
-                &mut rng,
-                blk.clone() + "attn_k.weight",
-                kv,
-                HIDDEN,
-            );
-            push_norm(
-                &mut fixture.raw,
-                &mut rng,
-                blk.clone() + "attn_k_norm.weight",
-                attn.head_dim,
-                0.125,
-            );
-            if attn.window.is_some() {
+            if attn.kv_source.is_none() {
                 push_dense(
                     &mut fixture.dense,
                     &mut rng,
-                    blk.clone() + "attn_v.weight",
+                    blk.clone() + "attn_k.weight",
                     kv,
                     HIDDEN,
                 );
+                push_norm(
+                    &mut fixture.raw,
+                    &mut rng,
+                    blk.clone() + "attn_k_norm.weight",
+                    attn.head_dim,
+                    0.125,
+                );
+                if attn.window.is_some() {
+                    push_dense(
+                        &mut fixture.dense,
+                        &mut rng,
+                        blk.clone() + "attn_v.weight",
+                        kv,
+                        HIDDEN,
+                    );
+                }
             }
             push_dense(
                 &mut fixture.dense,
@@ -497,7 +512,11 @@ struct Reference {
 
 impl Reference {
     fn new(fixture: Fixture) -> Self {
-        let layers = geometry().layers;
+        Self::new_for(fixture, &geometry())
+    }
+
+    fn new_for(fixture: Fixture, geom: &Geometry) -> Self {
+        let layers = geom.layers.clone();
         let plane = |attn: &Attention| vec![vec![0.0; attn.kv_heads * attn.head_dim]; CELLS];
         Self {
             keys: layers.iter().map(plane).collect(),
@@ -552,24 +571,29 @@ impl Reference {
         let d = attn.head_dim;
         let xn = rmsnorm(&x, Some(f.raw(&name("attn_norm.weight"))));
         let q = matvec(f.dense(&name("attn_q.weight")), &xn);
-        let k = matvec(f.dense(&name("attn_k.weight")), &xn);
-        let v = match attn.window {
-            Some(_) => matvec(f.dense(&name("attn_v.weight")), &xn),
-            None => k.clone(),
-        };
         let mut qh = heads_norm(&q, Some(f.raw(&name("attn_q_norm.weight"))), d);
-        let mut kh = heads_norm(&k, Some(f.raw(&name("attn_k_norm.weight"))), d);
-        let vh = heads_norm(&v, None, d);
         let inv = inv_freq(d, attn.window.is_none());
         for hq in 0..attn.heads {
             rope(&mut qh[hq * d..hq * d + d], pos, &inv);
         }
-        for hk in 0..attn.kv_heads {
-            rope(&mut kh[hk * d..hk * d + d], pos, &inv);
-        }
-        self.keys[layer][pos] = kv8(&kh);
-        self.values[layer][pos] = kv8(&vh);
-        let attended = attend(&qh, &self.keys[layer], &self.values[layer], pos, attn);
+        let kv_layer = if let Some(src) = attn.kv_source {
+            src
+        } else {
+            let k = matvec(f.dense(&name("attn_k.weight")), &xn);
+            let v = match attn.window {
+                Some(_) => matvec(f.dense(&name("attn_v.weight")), &xn),
+                None => k.clone(),
+            };
+            let mut kh = heads_norm(&k, Some(f.raw(&name("attn_k_norm.weight"))), d);
+            let vh = heads_norm(&v, None, d);
+            for hk in 0..attn.kv_heads {
+                rope(&mut kh[hk * d..hk * d + d], pos, &inv);
+            }
+            self.keys[layer][pos] = kv8(&kh);
+            self.values[layer][pos] = kv8(&vh);
+            layer
+        };
+        let attended = attend(&qh, &self.keys[kv_layer], &self.values[kv_layer], pos, attn);
         self.attended[layer].clone_from(&attended);
         let a = matvec(f.dense(&name("attn_output.weight")), &attended);
         let post_a = rmsnorm(&a, Some(f.raw(&name("post_attention_norm.weight"))));
@@ -1079,4 +1103,155 @@ fn the_gemma_step_windows_from_a_solo_start() {
             .collect();
         std::fs::write(format!("{prefix}.k{k}"), bytes).expect("the rows");
     }
+}
+
+#[test]
+fn shared_kv_geometry_validates_sources_and_omits_k_v_tensors() {
+    use crate::family::step::recipe::Mixer;
+    let l0 = local(32, 16, 256, WINDOW);
+    let g1 = global(32, 4, 512);
+    let geom = Geometry {
+        hidden: HIDDEN,
+        ffn: FFN,
+        vocab: VOCAB,
+        eps: EPS,
+        logit_softcap: Some(SOFTCAP),
+        layers: vec![l0, g1, shared_of(&l0, 0), shared_of(&g1, 1)],
+    };
+    let recipe = geom.recipe();
+    let slots: Vec<usize> = recipe
+        .iter()
+        .map(|l| match l.mixer {
+            Mixer::Attend { slot, .. } => slot,
+            _ => panic!("expected attention"),
+        })
+        .collect();
+    assert_eq!(slots, [0, 1, 0, 1]);
+    let shared_tensors = recipe[2].tensors();
+    assert!(!shared_tensors.iter().any(|t| t.ends_with(".attn_k.weight")));
+    assert!(
+        !shared_tensors
+            .iter()
+            .any(|t| t.ends_with(".attn_k_norm.weight"))
+    );
+    assert!(!shared_tensors.iter().any(|t| t.ends_with(".attn_v.weight")));
+    let shared_dense = recipe[2].dense_tensors();
+    assert!(!shared_dense.iter().any(|t| t.ends_with(".attn_k.weight")));
+    assert!(!shared_dense.iter().any(|t| t.ends_with(".attn_v.weight")));
+    let layout = geom.layout(&recipe, CELLS).expect("shared layout");
+    assert_eq!(layout.attention().len(), 2);
+
+    // Self/forward reference, chained sharing, and mismatched KV geometry are refused.
+    for bad_layers in [
+        vec![shared_of(&l0, 0)],
+        vec![l0, shared_of(&l0, 2), g1],
+        vec![l0, shared_of(&l0, 0), shared_of(&l0, 1)],
+        vec![l0, shared_of(&g1, 0)],
+    ] {
+        let bad = Geometry {
+            layers: bad_layers,
+            ..geom.clone()
+        };
+        assert!(bad.check(CELLS).is_err());
+        assert!(bad.layout(&bad.recipe(), CELLS).is_err());
+    }
+}
+
+#[test]
+fn shared_kv_layers_reuse_physical_planes_and_match_reference() {
+    let Some(ctx) = context() else {
+        return;
+    };
+    let l0 = local(32, 16, 256, WINDOW);
+    let g1 = global(32, 4, 512);
+    let geom = Geometry {
+        hidden: HIDDEN,
+        ffn: FFN,
+        vocab: VOCAB,
+        eps: EPS,
+        logit_softcap: Some(SOFTCAP),
+        layers: vec![l0, g1, shared_of(&l0, 0), shared_of(&g1, 1)],
+    };
+    let phys_geom = Geometry {
+        layers: vec![l0, g1],
+        ..geom.clone()
+    };
+    let fixture = Fixture::new_for(13, &geom);
+    let phys_fixture = Fixture {
+        dense: fixture
+            .dense
+            .iter()
+            .filter(|(n, _)| !n.starts_with("blk.2.") && !n.starts_with("blk.3."))
+            .cloned()
+            .collect(),
+        raw: fixture
+            .raw
+            .iter()
+            .filter(|(n, _)| !n.starts_with("blk.2.") && !n.starts_with("blk.3."))
+            .cloned()
+            .collect(),
+    };
+    let mut reference = Reference::new_for(fixture.clone(), &geom);
+    let mut step = GemmaStep::new(FAMILY, Rc::clone(&ctx), fixture.weights(&ctx), geom, CELLS)
+        .expect("shared-kv step");
+    let mut phys_step = GemmaStep::new(
+        FAMILY,
+        Rc::clone(&ctx),
+        phys_fixture.weights(&ctx),
+        phys_geom,
+        CELLS,
+    )
+    .expect("physical-only step");
+    step.set_exact(true);
+    phys_step.set_exact(true);
+    assert_eq!(step.physical_attention_count(), 2);
+
+    // 20-row chunk exercises `kv8_chunk` (n > MAX_DECODE_ROWS = 16); 1-row decode exercises `kv8_append`.
+    let table = fixture.table();
+    let ids = tokens(21);
+    let mut rows = Vec::new();
+    table.extend_rows(&ids[..20], &mut rows).unwrap();
+    step.trace_next(20);
+    step.run(&rows, 0).expect("prefill chunk");
+    phys_step.run(&rows, 0).expect("phys prefill chunk");
+    assert_eq!(step.status_word().unwrap(), 0);
+    let dev_prefill = step.take_trace().expect("prefill traces");
+    let ref_prefill = reference.feed(&rows);
+    close_all("shared-kv prefill", &dev_prefill, &ref_prefill, 2e-2, 1e-3);
+    assert_eq!(
+        step.slot_kv_bytes(0).unwrap(),
+        phys_step.slot_kv_bytes(0).unwrap()
+    );
+    assert_eq!(
+        step.slot_kv_bytes(1).unwrap(),
+        phys_step.slot_kv_bytes(1).unwrap()
+    );
+
+    let mut dec_row = Vec::new();
+    table.extend_rows(&ids[20..21], &mut dec_row).unwrap();
+    step.trace_next(1);
+    step.run(&dec_row, 20).expect("decode step");
+    phys_step.run(&dec_row, 20).expect("phys decode step");
+    assert_eq!(step.status_word().unwrap(), 0);
+    let dev_dec = step.take_trace().expect("decode traces");
+    let ref_dec = reference.feed(&dec_row);
+    close_all("shared-kv decode", &dev_dec, &ref_dec, 2e-2, 1e-3);
+    assert_eq!(
+        step.slot_kv_bytes(0).unwrap(),
+        phys_step.slot_kv_bytes(0).unwrap()
+    );
+    assert_eq!(
+        step.slot_kv_bytes(1).unwrap(),
+        phys_step.slot_kv_bytes(1).unwrap()
+    );
+    step.head_row(0).expect("head");
+    let want_logits = reference.logits(last_residual(&ref_dec));
+    let device = GemmaDeviceStep::new(step, table).expect("device step");
+    close(
+        "shared-kv logits",
+        &logits(&device),
+        &want_logits,
+        1e-2,
+        1e-3,
+    );
 }

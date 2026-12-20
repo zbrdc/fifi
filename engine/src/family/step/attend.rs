@@ -54,11 +54,15 @@ impl Scoring {
                     stem,
                     rope_table,
                     shared_values,
+                    shared_kv,
                     ..
                 },
                 _,
             ) => {
-                for name in without_value(tensors(stem, true), *shared_values) {
+                for name in without_shared_kv(
+                    without_value(tensors(stem, true), *shared_values),
+                    *shared_kv,
+                ) {
                     if name.ends_with("_norm.weight") {
                         map.raw(&name)?;
                     } else {
@@ -544,6 +548,20 @@ pub(crate) fn without_value<'a>(
     shared_values: bool,
 ) -> impl Iterator<Item = String> + 'a {
     names.filter(move |name| !(shared_values && name.ends_with(".attn_v.weight")))
+}
+
+/// `names` without the key/value projections or key norm, for a layer that attends into an
+/// earlier layer's physical KV plane (`shared_kv`).
+pub(crate) fn without_shared_kv<'a>(
+    names: impl Iterator<Item = String> + 'a,
+    shared_kv: bool,
+) -> impl Iterator<Item = String> + 'a {
+    names.filter(move |name| {
+        !(shared_kv
+            && (name.ends_with(".attn_k.weight")
+                || name.ends_with(".attn_k_norm.weight")
+                || name.ends_with(".attn_v.weight")))
+    })
 }
 
 /// The layer of block `stem` over the tensors of `map` on [`DefaultDevice`], under the names a
@@ -2812,6 +2830,24 @@ mod tests {
         assert!(
             resolve_step_kv_transform(Some("invalid_mode"), true, true, 16, 2, 256, false, false)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn without_shared_kv_omits_k_v_and_k_norm_only_when_enabled() {
+        let kept: Vec<String> = without_shared_kv(tensors("blk.7", true), false).collect();
+        assert!(kept.contains(&"blk.7.attn_k.weight".to_owned()));
+        assert!(kept.contains(&"blk.7.attn_k_norm.weight".to_owned()));
+        assert!(kept.contains(&"blk.7.attn_v.weight".to_owned()));
+
+        let shared: Vec<String> = without_shared_kv(tensors("blk.7", true), true).collect();
+        assert_eq!(
+            shared,
+            vec![
+                "blk.7.attn_q.weight",
+                "blk.7.attn_output.weight",
+                "blk.7.attn_q_norm.weight",
+            ]
         );
     }
 }

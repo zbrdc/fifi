@@ -245,12 +245,15 @@ pub(crate) enum Scoring {
     /// Full attention under per-head query and key norms and a model's own rotary rule: the
     /// projections and the head norms of block `stem`, an optional divisor mask of the rotary
     /// frequencies (`rope_table`). `shared_values`: the layer has no value projection and reads
-    /// its values off the raw key projection. [`Model::qknorm`] runs it.
+    /// its values off the raw key projection. `shared_kv`: the layer has no key/value projections
+    /// or key norm and attends into an earlier layer's physical KV plane. [`Model::qknorm`] runs
+    /// it.
     #[cfg(feature = "native-cuda")]
     QkNorm {
         stem: String,
         rope_table: Option<String>,
         shared_values: bool,
+        shared_kv: bool,
     },
 }
 
@@ -291,10 +294,14 @@ impl Scoring {
                 stem,
                 rope_table,
                 shared_values,
+                shared_kv,
                 ..
-            } => attend::without_value(attend::tensors(stem, true), *shared_values)
-                .chain(rope_table.iter().cloned())
-                .collect(),
+            } => attend::without_shared_kv(
+                attend::without_value(attend::tensors(stem, true), *shared_values),
+                *shared_kv,
+            )
+            .chain(rope_table.iter().cloned())
+            .collect(),
         }
     }
 
@@ -321,8 +328,13 @@ impl Scoring {
             Self::QkNorm {
                 stem,
                 shared_values,
+                shared_kv,
                 ..
-            } => attend::without_value(attend::dense_tensors(stem), *shared_values).collect(),
+            } => attend::without_shared_kv(
+                attend::without_value(attend::dense_tensors(stem), *shared_values),
+                *shared_kv,
+            )
+            .collect(),
         }
     }
 
