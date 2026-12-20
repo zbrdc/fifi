@@ -356,6 +356,17 @@ impl TokenDevice for GgufCardDevice<'_> {
         Ok(Some(score))
     }
 
+    fn takes_tokens(&self) -> bool {
+        true
+    }
+
+    fn greedy_token(&mut self, sampler_vocab: usize) -> Result<Option<u32>, EngError> {
+        let step = self.step.step();
+        let token = step.argmax_token(sampler_vocab);
+        let _ = step.clock.close(&step.stream, Phases::End.index(), 0);
+        token.map(Some)
+    }
+
     /// Drains the token's work and refuses a nonzero status word or arithmetic flag (the step
     /// poisons itself, and the driver poisons with it).
     fn check_health(&mut self) -> Result<(), EngError> {

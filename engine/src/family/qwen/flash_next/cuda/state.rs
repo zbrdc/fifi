@@ -4,12 +4,10 @@
 pub(super) use super::driver::StateSlot;
 pub(in super::super) use crate::family::decode_step::arena_state::QsaCacheStorage;
 pub(super) use crate::family::decode_step::arena_state::{
-    ArenaStateBytes as StateBytes, QsaGeometry, WORD_STEP_PARAMS,
+    ArenaStateBytes as StateBytes, QsaGeometry, WORD_RESULT_PAIR, WORD_STEP_PARAMS,
 };
 #[cfg(test)]
-pub(super) use crate::family::decode_step::arena_state::{
-    WORD_PREFILL_STATUS, WORD_RESULT_PAIR, WORDS_BYTES,
-};
+pub(super) use crate::family::decode_step::arena_state::{WORD_PREFILL_STATUS, WORDS_BYTES};
 use crate::{
     EngError,
     family::{

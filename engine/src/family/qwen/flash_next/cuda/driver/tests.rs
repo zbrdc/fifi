@@ -261,6 +261,51 @@ fn a_compact_token_refuses_the_vocabulary_before_any_device_write() {
 }
 
 #[test]
+fn greedy_device_path_skips_logits_and_second_health_read_after_first_margin() {
+    let mut driver = driver();
+    driver.device.takes_tokens = true;
+    driver.device.greedy_id = 4;
+    let mut sampler = Sampler::greedy();
+
+    // First greedy token still reads logits to latch the first-token top-2 margin.
+    let first = driver.next_token(1, &mut sampler, SAMPLER_VOCAB).unwrap();
+    assert_eq!(first as usize, SAMPLER_VOCAB - 1);
+    assert!(driver.device().log.iter().any(|line| line == "read_logits"));
+    assert!(driver.device().greedy_calls.is_empty());
+
+    // Subsequent unconstrained greedy tokens take the 8-byte device greedy path once.
+    let mark = driver.device().log.len();
+    let second = driver
+        .next_token(first, &mut sampler, SAMPLER_VOCAB)
+        .unwrap();
+    assert_eq!(second, 4);
+    assert_eq!(driver.device().greedy_calls, [SAMPLER_VOCAB]);
+    let tail = &driver.device().log[mark..];
+    assert_eq!(
+        &tail[tail.len() - 2..],
+        ["head", "greedy_token 6"].map(String::from)
+    );
+    assert!(!tail.iter().any(|line| line == "read_logits"), "{tail:?}");
+    assert!(!tail.iter().any(|line| line == "health"), "{tail:?}");
+    assert_eq!(driver.fed(), 2);
+}
+
+#[test]
+fn greedy_device_path_validates_vocab_before_mutating_state_or_poisoning() {
+    let mut driver = driver();
+    driver.device.takes_tokens = true;
+    driver.device.greedy_id = 2;
+    for bad in [0, SAMPLER_VOCAB + 1] {
+        let err = driver.greedy_token(1, bad).unwrap_err();
+        assert!(matches!(err, EngError::BadRequest(_)), "{err:?}");
+        assert!(driver.device().log.is_empty());
+        assert_eq!(driver.fed(), 0);
+    }
+    assert_eq!(driver.greedy_token(1, SAMPLER_VOCAB).unwrap(), 2);
+    assert_eq!(driver.fed(), 1);
+}
+
+#[test]
 fn a_device_without_the_compact_capability_returns_none() {
     let mut driver = driver();
     assert!(!driver.supports_compact_scoring());

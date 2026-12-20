@@ -1461,3 +1461,49 @@ fn native_decode_projection_uses_supplied_scratch() {
     assert_eq!(got, expected);
     assert_eq!(got.as_chunks::<4>().0, &[256.0f32.to_ne_bytes(); 4]);
 }
+
+#[test]
+#[ignore = "requires an admitted CUDA device"]
+fn flash_step_argmax_token_handles_ties_padding_and_nan_poison() {
+    use crate::kernels::cuda::CudaContext;
+    let ctx = CudaContext::new().unwrap();
+    let stream = ctx.stream().unwrap();
+    let weights = CudaWeights::from_weights(vec![]).unwrap();
+    let config = include_bytes!("../../../../../tests/fixtures/qwen3_8_flash_next_config.json");
+    let (model, kinds) = model_shape(config).unwrap();
+    let vocab = model.vocab;
+    let sampler_vocab = vocab - 8;
+    let step =
+        FlashStep::new_gguf_decode(&ctx, &stream, &weights, model, &kinds, 1, 256, 0..1).unwrap();
+
+    // Out-of-range vocab widths refuse before launching or poisoning device state.
+    for bad in [0, vocab + 1] {
+        let err = step.argmax_token(bad).unwrap_err();
+        assert!(matches!(err, EngError::BadRequest(_)), "{err:?}");
+        assert!(!step.is_poisoned());
+    }
+
+    let mut host = vec![0.0f32; vocab];
+    host[17] = 9.5;
+    host[42] = 9.5;
+    host[sampler_vocab + 1] = 100.0;
+    let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let logits = step.slot(Slot::Logits).unwrap();
+    logits
+        .buffer()
+        .write_at(&stream, logits.offset(), &bytes)
+        .unwrap();
+    step.begin_token().unwrap();
+    assert_eq!(step.argmax_token(sampler_vocab).unwrap(), 17);
+    assert!(!step.is_poisoned());
+
+    // Any non-finite value inside 0..sampler_vocab fails closed and poisons the step.
+    step.begin_token().unwrap();
+    logits
+        .buffer()
+        .write_at(&stream, logits.offset() + 9 * 4, &f32::NAN.to_le_bytes())
+        .unwrap();
+    let err = step.argmax_token(sampler_vocab).unwrap_err();
+    assert!(matches!(err, EngError::Backend { .. }), "{err:?}");
+    assert!(step.is_poisoned());
+}

@@ -327,6 +327,23 @@ impl TokenDevice for GgufDevice {
         Ok(Some(score))
     }
 
+    fn takes_tokens(&self) -> bool {
+        true
+    }
+
+    fn greedy_token(&mut self, sampler_vocab: usize) -> Result<Option<u32>, EngError> {
+        let ctx = &self.ctx;
+        if let Some(line) = self.marks.sample("decode", std::time::Instant::now(), || {
+            ctx.memory_info().ok().map(|info| info.free as u64)
+        }) {
+            eprintln!("flash-next gguf: {line}");
+        }
+        let step = &self.owner.step().step;
+        let token = step.argmax_token(sampler_vocab);
+        let _ = self.clock.close(&step.stream, Phases::End.index(), 0);
+        token.map(Some)
+    }
+
     fn check_health(&mut self) -> Result<(), EngError> {
         let ctx = &self.ctx;
         if let Some(line) = self.marks.sample("decode", std::time::Instant::now(), || {

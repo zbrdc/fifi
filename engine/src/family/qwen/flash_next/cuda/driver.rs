@@ -23,9 +23,11 @@
 //! token. A failure anywhere after the first write to the card poisons the driver: every later
 //! feed is refused until `reset`, as the host reference does after a failed step.
 //!
-//! Sampling is the shared one: [`TokenStepper::next_token`] reads the logits row and
+//! Sampling is the shared one: [`TokenStepper::next_token`] takes the 8-byte device greedy argmax
+//! path when the device advertises [`TokenDevice::takes_tokens`] and the sampler permits it (after
+//! the first token latches its top-2 margin); otherwise it reads the logits row and
 //! `sample_logits` draws from the first `sampler_vocab` values, so the padded ids of the head
-//! (above the tokenizer's vocabulary) are never drawn and a greedy request is argmax.
+//! (above the tokenizer's vocabulary) are never drawn.
 
 use std::{
     ops::Range,
@@ -378,12 +380,14 @@ pub(in super::super) trait ResumesState: StepperPositions + Owner {
 }
 
 /// What the head of one token should produce. `None` is a plain feed, `Logits` is the host
-/// readback path, and `Compact` is the shared device reduction.
+/// readback path, `Compact` is the shared device reduction, and `Greedy` reads only the 8-byte
+/// device `ResultPair` (token id + post-OR status word).
 #[derive(Clone, Copy)]
 enum HeadRequest {
     None,
     Logits,
     Compact { selected: u32, sampler_vocab: usize },
+    Greedy(usize),
 }
 
 impl HeadRequest {
@@ -397,6 +401,7 @@ enum HeadResult {
     None,
     Logits(Vec<f32>),
     Compact(CompactRow),
+    Greedy(u32),
 }
 
 /// The device side of a token. It is the sink of the token start.
@@ -428,6 +433,16 @@ pub(in super::super) trait TokenDevice: StartSink + Owner {
     /// `sampler_vocab` ids. The default is `None`; a caller chooses this path only after
     /// [`Self::supports_compact_scoring`] says yes.
     fn compact_row(&mut self, _selected: u32, _sampler_vocab: usize) -> Result<Option<CompactRow>> {
+        Ok(None)
+    }
+    /// Whether [`Self::greedy_token`] can select a greedy token on the device without reading the
+    /// full logits row back to the host.
+    fn takes_tokens(&self) -> bool {
+        false
+    }
+    /// Runs device greedy selection after [`Self::head`] over the first `sampler_vocab` logits and
+    /// validates the device status word carried in the 8-byte result pair.
+    fn greedy_token(&mut self, _sampler_vocab: usize) -> Result<Option<u32>> {
         Ok(None)
     }
     /// Reads the status word and the arithmetic flag; refuses a token that set either.
@@ -606,7 +621,23 @@ impl<D: TokenDevice, F: TokenFeeds> TokenDriver<D, F> {
         &self.feeds
     }
 
-    /// One token. `head` selects a plain feed, a full logits readback, or the device reduction.
+    /// Runs one token and selects the greedy next token on the device (8-byte result pair readback).
+    pub(super) fn greedy_token(&mut self, token: u32, sampler_vocab: usize) -> Result<u32> {
+        if sampler_vocab == 0 || sampler_vocab > self.shape.start.sampler_vocab {
+            return Err(EngError::BadRequest(format!(
+                "greedy: sampler_vocab {sampler_vocab} is outside 1..={}",
+                self.shape.start.sampler_vocab
+            )));
+        }
+        match self.run_token(token, HeadRequest::Greedy(sampler_vocab))? {
+            HeadResult::Greedy(id) => Ok(id),
+            _ => Err(EngError::BadRequest(
+                "greedy: the Flash-Next device returned no token".to_string(),
+            )),
+        }
+    }
+
+    /// One token. `head` selects a plain feed, a full logits readback, compact score, or greedy.
     fn run_token(&mut self, token: u32, head: HeadRequest) -> Result<HeadResult> {
         if self.poisoned {
             return Err(EngError::BadRequest(
@@ -729,10 +760,26 @@ impl<D: TokenDevice, F: TokenFeeds> TokenDriver<D, F> {
                 self.times.head = lap();
                 HeadResult::Compact(row)
             }
+            HeadRequest::Greedy(sampler_vocab) => {
+                self.device.mark(Phases::Head.index())?;
+                self.device.head()?;
+                self.device.mark(Phases::Logits.index())?;
+                let id = self.device.greedy_token(sampler_vocab)?.ok_or_else(|| {
+                    EngError::BadRequest(
+                        "greedy: the Flash-Next device returned no token".to_string(),
+                    )
+                })?;
+                self.times.head = lap();
+                HeadResult::Greedy(id)
+            }
         };
-        self.device.mark(Phases::Health.index())?;
-        self.device.check_health()?;
-        self.times.health = lap();
+        // `argmax` is the last kernel writing `params.status`, and its 8-byte `ResultPair`
+        // already carried and validated that status on the same stream wait.
+        if !matches!(head, HeadRequest::Greedy(_)) {
+            self.device.mark(Phases::Health.index())?;
+            self.device.check_health()?;
+            self.times.health = lap();
+        }
         Ok(output)
     }
 }
@@ -792,6 +839,25 @@ impl<D: TokenDevice, F: TokenFeeds> TokenStepper for TokenDriver<D, F> {
                 "score: the Flash-Next device returned no compact row".to_string(),
             )),
         }
+    }
+
+    fn next_token(
+        &mut self,
+        token: u32,
+        sampler: &mut crate::family::sampler::Sampler,
+        sampler_vocab: usize,
+    ) -> Result<u32> {
+        if self.device.takes_tokens()
+            && sampler_vocab > 0
+            && sampler_vocab <= self.shape.start.sampler_vocab
+            && sampler.can_take_device_greedy(true, false)
+        {
+            let picked = self.greedy_token(token, sampler_vocab)?;
+            sampler.accept_device_greedy(picked)?;
+            return Ok(picked);
+        }
+        let logits = self.logits(token)?;
+        crate::family::session::sample_logits(Self::OPERATION, &logits, sampler, sampler_vocab)
     }
 
     fn fed(&self) -> usize {
@@ -959,13 +1025,12 @@ where
     }
 
     fn takes_tokens(&self) -> bool {
-        false
+        self.driver.device.takes_tokens()
     }
 
-    fn decode_token(&mut self, _token: u32, _pos: usize, _sampler_vocab: usize) -> Result<u32> {
-        Err(EngError::BadRequest(
-            "Flash-Next pooled step uses the host sampler".into(),
-        ))
+    fn decode_token(&mut self, token: u32, pos: usize, sampler_vocab: usize) -> Result<u32> {
+        self.at_position(pos);
+        self.driver.greedy_token(token, sampler_vocab)
     }
 
     fn reset(&mut self) -> Result<()> {

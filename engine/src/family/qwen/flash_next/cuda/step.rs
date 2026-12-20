@@ -55,7 +55,10 @@ use crate::{
         project::cuda::{CudaWeight, CudaWeights},
         qwen::flash_next::{
             cuda::{
-                state::{FlashGeometry, QsaCacheStorage, StatePlan, StateSlot, WORD_STEP_PARAMS},
+                state::{
+                    FlashGeometry, QsaCacheStorage, StatePlan, StateSlot, WORD_RESULT_PAIR,
+                    WORD_STEP_PARAMS,
+                },
                 step_plan::{Site, Slot, StepOptions, StepPlan},
             },
             load::model_shape,
@@ -75,7 +78,10 @@ use crate::{
             },
             matvec_q::MatvecCall,
             quantize_q8_1::{QuantizeCall, q8_1_bytes},
-            step_params::{OFFSET_POS, OFFSET_STATUS},
+            step_params::{
+                ARGMAX_PART_BYTES, ArgmaxCall, OFFSET_POS, OFFSET_STATUS, RESULT_PAIR_BYTES,
+                ResultPair,
+            },
         },
     },
     weights::GgufType,
@@ -1683,6 +1689,71 @@ impl<'a> FlashStep<'a> {
             )
         })();
         self.poison_on(result)
+    }
+
+    /// Runs device greedy argmax over the first `sampler_vocab` logits in `Slot::Logits`,
+    /// reading only the 8-byte [`ResultPair`] (token id + post-OR status word) back to the host.
+    /// Rejects an out-of-range `sampler_vocab` before launching or poisoning device state.
+    pub(super) fn argmax_token(&self, sampler_vocab: usize) -> Result<u32, EngError> {
+        self.ensure_usable()?;
+        if sampler_vocab == 0 || sampler_vocab > self.model.vocab {
+            return Err(EngError::BadRequest(format!(
+                "Flash-Next step: greedy sampler_vocab {sampler_vocab} is outside 1..={}",
+                self.model.vocab
+            )));
+        }
+        let logits_bytes = sampler_vocab.checked_mul(F32).ok_or_else(|| {
+            EngError::BadRequest("Flash-Next step: greedy vocabulary overflows bytes".to_owned())
+        })?;
+        let pair_bytes = self.poison_on((|| {
+            let words = self.state_slot(StateSlot::Words)?;
+            let result = words
+                .buffer()
+                .range(words.offset() + WORD_RESULT_PAIR, RESULT_PAIR_BYTES)?;
+            let logits = self.slot(Slot::Logits)?.slice(0, logits_bytes)?;
+            let part = self.slot(Slot::ArgmaxPart)?.slice(0, ARGMAX_PART_BYTES)?;
+            self.ctx.argmax(
+                &self.stream,
+                ArgmaxCall {
+                    n: sampler_vocab,
+                    logits,
+                    part,
+                    params: self.params()?,
+                    result: Some(result),
+                },
+            )?;
+            let mut bytes = [0u8; RESULT_PAIR_BYTES];
+            result
+                .buffer()
+                .read_at(&self.stream, result.offset(), &mut bytes)?;
+            Ok(bytes)
+        })())?;
+        let pair = ResultPair::from_bytes(pair_bytes);
+        if pair.status.unknown_bits() != 0 {
+            self.poisoned.set(true);
+            return Err(EngError::ModelOutput(format!(
+                "Flash-Next step: the token finished with status word {}",
+                pair.status.0
+            )));
+        }
+        let token = match pair.into_token() {
+            Ok(token) => token,
+            Err(err) => {
+                self.poisoned.set(true);
+                return Err(err);
+            }
+        };
+        let id = u32::try_from(token).map_err(|_| {
+            self.poisoned.set(true);
+            EngError::ModelOutput(format!("Flash-Next step: invalid greedy token id {token}"))
+        })?;
+        if (id as usize) >= sampler_vocab {
+            self.poisoned.set(true);
+            return Err(EngError::ModelOutput(format!(
+                "Flash-Next step: greedy token id {id} is outside 0..{sampler_vocab}"
+            )));
+        }
+        Ok(id)
     }
 
     /// Clears the status word: the first launch of a token.

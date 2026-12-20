@@ -57,6 +57,14 @@ pub(in super::super) struct FakeDevice {
     pub(in super::super) compact_none: bool,
     /// Compact reductions requested, in order.
     pub(in super::super) compact_calls: Vec<(u32, usize)>,
+    /// Whether the fake advertises and answers device greedy argmax.
+    pub(in super::super) takes_tokens: bool,
+    /// Return `None` from `greedy_token` despite advertising `takes_tokens`.
+    pub(in super::super) greedy_none: bool,
+    /// Token id returned by `greedy_token`.
+    pub(in super::super) greedy_id: u32,
+    /// Greedy vocab widths requested, in order.
+    pub(in super::super) greedy_calls: Vec<usize>,
     /// The rung's decode miss counter. When set, `layers` observes the
     /// card device's pattern — one count per layer, misses equal to the
     /// layer index — so driver-level tests see the turn line.
@@ -162,6 +170,19 @@ impl TokenDevice for FakeDevice {
                 },
             ],
         }))
+    }
+
+    fn takes_tokens(&self) -> bool {
+        self.takes_tokens
+    }
+
+    fn greedy_token(&mut self, sampler_vocab: usize) -> Result<Option<u32>, EngError> {
+        self.greedy_calls.push(sampler_vocab);
+        self.step("greedy_token", format!("{sampler_vocab}"))?;
+        if self.greedy_none {
+            return Ok(None);
+        }
+        Ok(Some(self.greedy_id))
     }
 
     fn check_health(&mut self) -> Result<(), EngError> {
