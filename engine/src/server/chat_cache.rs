@@ -8,10 +8,13 @@
 
 use super::auth::TenantId;
 use super::budget::BudgetPlan;
+use super::reqlog::PromptDigest;
 use super::validate::ChatInput;
+use super::wire::{FinishReason, Usage};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -37,6 +40,11 @@ pub(crate) fn enabled() -> bool {
     if TEST_ENABLED.with(std::cell::Cell::get) {
         return true;
     }
+    // Supervised/residency workers authenticate every caller as their single worker tenant; the
+    // cache key cannot isolate callers there, so keep it off until tenant identity is propagated.
+    if std::env::var_os(super::supervisor::SUPERVISED_ENV).is_some() {
+        return false;
+    }
     std::env::var(VAR).is_ok_and(|value| {
         matches!(
             value.trim().to_ascii_lowercase().as_str(),
@@ -49,8 +57,8 @@ pub(crate) fn enabled() -> bool {
 pub(crate) fn key(tenant: &TenantId, body: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"fifi-chat-response-cache-v1\0");
+    hash.update((tenant.as_str().len() as u64).to_le_bytes());
     hash.update(tenant.as_str().as_bytes());
-    hash.update(b"\0");
     hash.update(body);
     let digest = hash.finalize();
     let mut key = [0u8; 32];
@@ -58,19 +66,44 @@ pub(crate) fn key(tenant: &TenantId, body: &[u8]) -> [u8; 32] {
     key
 }
 
-/// The cached JSON completion and the admission budget headers of the original response.
+/// The cached serialized JSON completion and the response metadata of the original response.
 #[derive(Clone)]
 pub(crate) struct CachedResponse {
-    pub(crate) body: Value,
+    pub(crate) body: Arc<[u8]>,
     pub(crate) budget: BudgetPlan,
+    pub(crate) usage: Usage,
+    pub(crate) finish: FinishReason,
+    pub(crate) prompt_digests: PromptDigest,
 }
 
 impl CachedResponse {
     /// Re-issues the cached completion with a fresh id and timestamp.
-    pub(crate) fn reissue(mut self, id: String, created: u64) -> (Value, BudgetPlan) {
-        self.body["id"] = Value::String(id);
-        self.body["created"] = Value::Number(created.into());
-        (self.body, self.budget)
+    pub(crate) fn reissue(
+        self,
+        id: String,
+        created: u64,
+    ) -> (Value, BudgetPlan, Usage, FinishReason) {
+        let mut body: Value =
+            serde_json::from_slice(&self.body).expect("cached chat completion JSON stays valid");
+        body["id"] = Value::String(id);
+        body["created"] = Value::Number(created.into());
+        // A cache hit runs no prefix reuse or prefill on the engine; report zero reused tokens
+        // rather than replaying the original request's engine-side prefix accounting.
+        if let Some(usage) = body.get_mut("usage").and_then(Value::as_object_mut) {
+            usage.insert("reused_tokens".to_string(), Value::from(0));
+            if let Some(details) = usage
+                .get_mut("prompt_tokens_details")
+                .and_then(Value::as_object_mut)
+            {
+                details.insert("cached_tokens".to_string(), Value::from(0));
+            }
+        }
+        let usage = Usage::new(
+            self.usage.prompt_tokens(),
+            self.usage.completion_tokens(),
+            0,
+        );
+        (body, self.budget, usage, self.finish)
     }
 }
 
@@ -86,9 +119,10 @@ pub(crate) fn cacheable(body: &Value) -> bool {
     body["choices"].as_array().is_some_and(|choices| {
         !choices.is_empty()
             && choices.iter().all(|choice| {
-                choice["message"]["tool_calls"]
-                    .as_array()
-                    .is_none_or(Vec::is_empty)
+                choice["finish_reason"] != "tool_calls"
+                    && choice["message"]["tool_calls"]
+                        .as_array()
+                        .is_none_or(Vec::is_empty)
             })
     })
 }
@@ -141,7 +175,10 @@ impl ChatResponseCache {
     }
 
     pub(crate) fn insert(&self, key: [u8; 32], response: CachedResponse) {
-        let bytes = serde_json::to_vec(&response.body).map_or(usize::MAX, |body| body.len());
+        let bytes = response
+            .body
+            .len()
+            .saturating_add(response.prompt_digests.retained_bytes());
         if bytes > MAX_BYTES {
             return;
         }
@@ -193,17 +230,21 @@ mod tests {
     }
 
     fn cached(id: &str) -> CachedResponse {
+        let body = json!({
+            "id": id,
+            "object": "chat.completion",
+            "created": 1,
+            "model": "m",
+            "engine": "e",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+        });
         CachedResponse {
-            body: json!({
-                "id": id,
-                "object": "chat.completion",
-                "created": 1,
-                "model": "m",
-                "engine": "e",
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}}],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
-            }),
+            body: serde_json::to_vec(&body).expect("json").into(),
             budget: budget(),
+            usage: Usage::new(1, 1, 0),
+            finish: FinishReason::Stop,
+            prompt_digests: PromptDigest::default(),
         }
     }
 
@@ -223,11 +264,44 @@ mod tests {
         let k2 = [2u8; 32];
         cache.insert(k1, cached("a"));
         cache.insert(k2, cached("b"));
-        assert_eq!(cache.lookup(&k1).unwrap().body["id"], "a");
-        assert_eq!(cache.lookup(&k2).unwrap().body["id"], "b");
+        let (body, _, _, _) = cache.lookup(&k1).unwrap().reissue("a2".into(), 2);
+        assert_eq!(body["id"], "a2");
+        let (body, _, _, _) = cache.lookup(&k2).unwrap().reissue("b2".into(), 2);
+        assert_eq!(body["id"], "b2");
         assert_eq!(cache.stats(), (2, 0, 2, 2, cache.stats().4));
         assert!(cache.lookup(&[3u8; 32]).is_none());
         assert_eq!(cache.stats().1, 1);
+    }
+
+    #[test]
+    fn inserts_evict_at_entry_cap_and_reject_oversized_bodies() {
+        let cache = ChatResponseCache::default();
+        for i in 0..=MAX_ENTRIES {
+            let mut key = [0u8; 32];
+            key[0] = i as u8;
+            key[1] = (i >> 8) as u8;
+            cache.insert(key, cached("x"));
+        }
+        let (_, _, inserts, entries, bytes) = cache.stats();
+        assert_eq!(inserts, (MAX_ENTRIES + 1) as u64);
+        assert_eq!(entries, MAX_ENTRIES);
+        assert!(bytes <= MAX_BYTES);
+        assert!(cache.lookup(&[0u8; 32]).is_none());
+        let mut newest = [0u8; 32];
+        newest[0] = MAX_ENTRIES as u8;
+        newest[1] = (MAX_ENTRIES >> 8) as u8;
+        assert!(cache.lookup(&newest).is_some());
+        let old = cache.stats().2;
+        let oversized = CachedResponse {
+            body: vec![b'x'; MAX_BYTES + 1].into(),
+            budget: budget(),
+            usage: Usage::new(1, 1, 0),
+            finish: FinishReason::Stop,
+            prompt_digests: PromptDigest::default(),
+        };
+        cache.insert([9u8; 32], oversized);
+        assert_eq!(cache.stats().2, old);
+        assert!(cache.lookup(&[9u8; 32]).is_none());
     }
 
     #[test]
@@ -239,5 +313,15 @@ mod tests {
         assert!(!cacheable(
             &json!({"choices": [{"message": {"tool_calls": [{"id": "x"}]}}]})
         ));
+        assert!(!cacheable(
+            &json!({"choices": [{"finish_reason": "tool_calls", "message": {}}]})
+        ));
+    }
+
+    #[test]
+    fn tenant_length_prefix_keeps_boundaries_distinct() {
+        let a = TenantId::new("a\0b");
+        let b = TenantId::new("a");
+        assert_ne!(key(&a, b"c"), key(&b, b"\0c"));
     }
 }

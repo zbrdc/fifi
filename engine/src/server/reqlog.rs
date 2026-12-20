@@ -679,6 +679,15 @@ pub(crate) struct PromptDigest {
 }
 
 impl PromptDigest {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.first_1024.len()
+            + self.first_4096.len()
+            + self.full.len()
+            + self.anchors.iter().map(String::len).sum::<usize>()
+            + self.anchors.capacity() * std::mem::size_of::<String>()
+            + 64
+    }
+
     pub(crate) fn of(ids: &[u32], lcp_prev_request: u32) -> Self {
         // One walk: the rolling state mixes each token exactly once and
         // every boundary finalizes only a copy of it, so the anchors stay
@@ -837,7 +846,11 @@ impl RequestLog {
     }
 
     pub(crate) fn set_prompt_digests(&mut self, ids: &[u32], lcp_prev_request: u32) {
-        self.digests = Some(PromptDigest::of(ids, lcp_prev_request));
+        self.set_precomputed_digests(PromptDigest::of(ids, lcp_prev_request));
+    }
+
+    pub(crate) fn set_precomputed_digests(&mut self, digests: PromptDigest) {
+        self.digests = Some(digests);
     }
 
     pub(crate) fn set_id(&mut self, id: &str) {

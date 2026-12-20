@@ -9,11 +9,13 @@ use super::error::ServerError;
 use super::messages::bad;
 use super::pieces::ReplyParser;
 use super::reply::{RunningJob, collect_with_logprobs};
-use super::reqlog::{RequestLog, default_clock};
+use super::reqlog::{PromptDigest, RequestLog, default_clock};
 use super::sse::{self, SseStreamOptions};
 use super::state::{AppState, EngineEntry, unix_seconds};
 use super::validate::{ChatInput, parse_chat};
-use super::wire::{ChatChoiceSpec, ChatCompletion, ReplyHead, Usage, format_chat_logprobs};
+use super::wire::{
+    ChatChoiceSpec, ChatCompletion, FinishReason, ReplyHead, Usage, format_chat_logprobs,
+};
 use crate::EngError;
 use crate::family::executor::GenerationState;
 use crate::family::sampler::{Sampler, SamplingParams};
@@ -49,6 +51,8 @@ pub(crate) struct SubmittedBatch {
     pub(crate) stream_include_usage: bool,
     /// The budget every choice of the request runs with (E2).
     pub(crate) budget: BudgetPlan,
+    /// The rendered prompt digests that the request log carries.
+    pub(crate) prompt_digests: PromptDigest,
 }
 
 pub(crate) async fn chat(
@@ -112,18 +116,57 @@ async fn reply(state: &AppState, tenant: TenantId, body: Body) -> Result<Respons
     let stream = input.stream;
     // Read before the first pass: the Raon self-correction switch resolves the serving engine.
     let correct = super::self_correct::armed(state, &input).then(|| input.clone());
+    let cap_source = input.max_tokens_source;
     let cache_eligible = super::chat_cache::enabled()
         && super::chat_cache::eligible_input(&input)
         && correct.is_none();
-    let mut cache_slot: Option<(Arc<EngineEntry>, [u8; 32])> = None;
+    let mut cache_slot: Option<(Arc<EngineEntry>, [u8; 32], &'static str)> = None;
     if cache_eligible
         && let Ok(entry) = state.resolve(None, input.engine.as_deref(), input.model.as_deref())
         && let Ok(sampling) = input.sampling.resolve(&entry.defaults)
         && sampling.is_greedy()
+        && entry.handle.state() == crate::sched::worker::EngineState::Ready
     {
         let key = super::chat_cache::key(&tenant, &bytes);
         if let Some(cached) = entry.chat_cache.lookup(&key) {
-            let (body, budget) = cached.reissue(state.next_completion_id(), unix_seconds());
+            let id = state.next_completion_id();
+            let cached_digests = cached.prompt_digests.clone();
+            let (body, budget, cached_usage, cached_finish) =
+                cached.reissue(id.clone(), unix_seconds());
+            let mut log = RequestLog::new(
+                state.request_log(),
+                default_clock(),
+                &entry.model,
+                false,
+                cached_usage.prompt_tokens(),
+                "POST",
+                "/v1/chat/completions",
+            );
+            log.set_ring(state.recent_ring());
+            log.set_active(state.active_board());
+            if state.nvml_telemetry().is_some() {
+                log.set_serving_counters(
+                    state.serving_counters(),
+                    Some(entry.handle.slo_inspect().config),
+                );
+            }
+            log.set_engine(&entry.id);
+            log.set_kv_transform(entry.handle.kv_transform());
+            log.set_cap_source(cap_source);
+            log.set_precomputed_digests(cached_digests);
+            log.set_budget(budget.clone());
+            log.set_id(&id);
+            log.admit();
+            log.started();
+            log.batch(cached_usage.completion_tokens());
+            log.done(
+                cached_finish,
+                &cached_usage,
+                None,
+                None,
+                Default::default(),
+                None,
+            );
             let mut response =
                 with_budget(with_execution_identity(Json(body).into_response()), &budget);
             response
@@ -131,7 +174,7 @@ async fn reply(state: &AppState, tenant: TenantId, body: Body) -> Result<Respons
                 .insert("x-fifi-chat-cache", HeaderValue::from_static("hit"));
             return Ok(response);
         }
-        cache_slot = Some((entry, key));
+        cache_slot = Some((entry, key, cap_source));
     }
     let mut submitted =
         submit_many_for_tenant(state, input, "POST", "/v1/chat/completions", &tenant).await?;
@@ -175,6 +218,9 @@ async fn reply(state: &AppState, tenant: TenantId, body: Body) -> Result<Respons
         acc.saturating_add(u.completion_tokens())
     });
     let usage = Usage::new(prompt_tokens, total_completion, reused_tokens);
+    let cache_finish = results
+        .first()
+        .map_or(FinishReason::Stop, |(_, finish, _, _)| *finish);
     let eos = submitted.bundle.eos_token_ids();
     let tok = submitted.bundle.tokenizer();
     let choices = results
@@ -190,15 +236,19 @@ async fn reply(state: &AppState, tenant: TenantId, body: Body) -> Result<Respons
         })
         .collect();
     let completion = ChatCompletion::from_choices(&submitted.head, choices, usage);
-    if let Some((entry, key)) = cache_slot
+    if let Some((entry, key, _)) = cache_slot
         && let Ok(body) = serde_json::to_value(&completion)
         && super::chat_cache::cacheable(&body)
     {
+        let bytes = serde_json::to_vec(&body).unwrap_or_default();
         entry.chat_cache.insert(
             key,
             super::chat_cache::CachedResponse {
-                body: body.clone(),
+                body: bytes.into(),
                 budget: submitted.budget.clone(),
+                usage,
+                finish: cache_finish,
+                prompt_digests: submitted.prompt_digests.clone(),
             },
         );
         return Ok(with_budget(
@@ -480,7 +530,8 @@ pub(super) fn admit_many_for_tenant(
     // The prompt digests and the LCP with this tenant/model's previous request: the
     // server's own view of render stability, independent of the engine store.
     let lcp = state.note_prompt_for_tenant(tenant, &entry.model, &prompt);
-    log.set_prompt_digests(&prompt, lcp);
+    let prompt_digests = PromptDigest::of(&prompt, lcp);
+    log.set_precomputed_digests(prompt_digests.clone());
     if prompt_tokens >= entry.context_limit {
         return Err(failed(
             &mut log,
@@ -799,6 +850,7 @@ pub(super) fn admit_many_for_tenant(
         logprobs_enabled: logprobs_top_k.is_some(),
         stream_include_usage,
         budget,
+        prompt_digests,
     })
 }
 
@@ -1057,6 +1109,145 @@ mod tests {
         assert!(first_headers.get("x-fifi-chat-cache").is_none());
         assert_eq!(
             second_headers
+                .get("x-fifi-chat-cache")
+                .and_then(|value| value.to_str().ok()),
+            Some("hit")
+        );
+    }
+
+    #[tokio::test]
+    async fn greedy_cache_is_disabled_by_default() {
+        let engine = testkit::engine([testkit::script("a"), testkit::script("b")].concat());
+        let app = app(&engine, 4_096);
+        let body = request(json!({"temperature": 0, "max_tokens": 8}));
+        for _ in 0..2 {
+            let (status, headers, _) =
+                testkit::send(&app, testkit::post_json("/v1/chat/completions", &body)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(headers.get("x-fifi-chat-cache").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn greedy_cache_isolates_tenants_at_the_route() {
+        let _enabled = CacheEnabled::new();
+        let engine = testkit::engine(
+            [
+                testkit::script("a"),
+                testkit::script("b"),
+                testkit::script("c"),
+            ]
+            .concat(),
+        );
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
+        let entry = testkit::entry("e1", "model-a", &engine, 4_096);
+        let state = Arc::new(
+            AppState::new(testkit::API_KEY, vec![entry]).with_tenant_keys(vec![
+                ("alpha".into(), "sk-alpha".into()),
+                ("beta".into(), "sk-beta".into()),
+            ]),
+        );
+        let app = router(state);
+        let body = request(json!({"temperature": 0, "max_tokens": 8}));
+        let mut last_header = None;
+        let mut first_body = None;
+        let mut last_body = None;
+        for key in ["sk-alpha", "sk-beta", "sk-alpha"] {
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(axum::http::header::AUTHORIZATION, format!("Bearer {key}"))
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .expect("request");
+            let (status, headers, bytes) = testkit::send(&app, req).await;
+            assert_eq!(status, StatusCode::OK);
+            let reply = testkit::json_of(&bytes);
+            first_body.get_or_insert_with(|| reply.clone());
+            last_header = headers
+                .get("x-fifi-chat-cache")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            if key == "sk-beta" {
+                assert!(last_header.is_none(), "beta must not see alpha's entry");
+                assert_ne!(
+                    first_body.as_ref().map(|body| &body["choices"]),
+                    Some(&reply["choices"]),
+                    "beta must get its own execution"
+                );
+            }
+            last_body = Some(reply);
+        }
+        assert_eq!(last_header.as_deref(), Some("hit"));
+        let first = first_body.expect("alpha reply");
+        let last = last_body.expect("alpha hit reply");
+        assert_eq!(last["choices"], first["choices"]);
+        assert_eq!(last["usage"], first["usage"]);
+        assert_ne!(last["id"], first["id"]);
+    }
+
+    #[tokio::test]
+    async fn replacing_the_engine_entry_drops_the_cached_reply() {
+        let _enabled = CacheEnabled::new();
+        let engine = testkit::engine(
+            [
+                testkit::script("a"),
+                testkit::script("b"),
+                testkit::script("c"),
+            ]
+            .concat(),
+        );
+        let body = request(json!({"temperature": 0, "max_tokens": 8}));
+        let first_app = app(&engine, 4_096);
+        let (_, headers, _) = testkit::send(
+            &first_app,
+            testkit::post_json("/v1/chat/completions", &body),
+        )
+        .await;
+        assert!(headers.get("x-fifi-chat-cache").is_none());
+        let (_, headers, _) = testkit::send(
+            &first_app,
+            testkit::post_json("/v1/chat/completions", &body),
+        )
+        .await;
+        assert_eq!(
+            headers
+                .get("x-fifi-chat-cache")
+                .and_then(|value| value.to_str().ok()),
+            Some("hit")
+        );
+        let replacement = app(&engine, 4_096);
+        let (status, headers, _) = testkit::send(
+            &replacement,
+            testkit::post_json("/v1/chat/completions", &body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.get("x-fifi-chat-cache").is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_identical_misses_both_execute_then_cache() {
+        let _enabled = CacheEnabled::new();
+        let probes = testkit::probes(std::time::Duration::from_millis(50));
+        let app = app(&probes.engine, 4_096);
+        let body = request(json!({"temperature": 0, "max_tokens": 1}));
+        let first = testkit::post_json("/v1/chat/completions", &body);
+        let second = testkit::post_json("/v1/chat/completions", &body);
+        let (a, b) = tokio::join!(testkit::send(&app, first), testkit::send(&app, second));
+        for (status, headers, _) in [a, b] {
+            assert_eq!(status, StatusCode::OK);
+            assert!(headers.get("x-fifi-chat-cache").is_none());
+        }
+        assert!(
+            probes.decodes.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "both concurrent misses run on the engine"
+        );
+        let (status, headers, _) =
+            testkit::send(&app, testkit::post_json("/v1/chat/completions", &body)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers
                 .get("x-fifi-chat-cache")
                 .and_then(|value| value.to_str().ok()),
             Some("hit")
