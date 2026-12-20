@@ -1446,22 +1446,16 @@ fn start_flash(
             #[cfg(not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")))]
             let canonical_on = false;
             let (mlx_kv_disk, mlx_kv_disk_origin) = if prefix_reuse && canonical_on {
-                let kv_env = crate::family::kv_disk::KvEnv::from_process().for_family("flash_next");
-                match crate::family::kv_disk::plan(
-                    kv_cache.as_ref(),
-                    &kv_env,
-                    false,
-                    crate::family::kv_disk::free_bytes,
-                ) {
-                    Ok(crate::family::kv_disk::Plan::On { origin, .. }) => {
-                        let source = match origin {
-                            "config" => crate::capability::effective::Origin::ConfigFile,
-                            "environment" => crate::capability::effective::Origin::Environment,
-                            _ => crate::capability::effective::Origin::Default,
-                        };
-                        (true, source)
+                match crate::family::kv_disk::plan_explicit_origin(kv_cache.as_ref(), "flash_next")
+                    .ok()
+                    .flatten()
+                {
+                    Some("config") => (true, crate::capability::effective::Origin::ConfigFile),
+                    Some("environment") => {
+                        (true, crate::capability::effective::Origin::Environment)
                     }
-                    _ => (false, crate::capability::effective::Origin::Default),
+                    Some(_) => (true, crate::capability::effective::Origin::Default),
+                    None => (false, crate::capability::effective::Origin::Default),
                 }
             } else {
                 (false, crate::capability::effective::Origin::Default)

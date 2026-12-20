@@ -115,8 +115,7 @@ pub(crate) fn start_engine(
     let owned = options.clone();
     let kv_cache_owned = kv_cache.cloned();
     let kv_disk_armed = if prefix_reuse {
-        crate::family::kv_disk::plan_tier_explicit(kv_cache_owned.as_ref(), FAMILY, "nemotron35")?
-            .is_some()
+        crate::family::kv_disk::plan_explicit_origin(kv_cache_owned.as_ref(), FAMILY)?.is_some()
     } else {
         false
     };

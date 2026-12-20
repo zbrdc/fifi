@@ -292,6 +292,25 @@ pub(crate) fn plan_tier_explicit(
     }
 }
 
+/// Silently checks whether [`plan_tier_explicit`] would arm the disk tier for `family_key`,
+/// returning its origin (`"config"` or `"environment"`) without emitting a duplicate off-log.
+pub(crate) fn plan_explicit_origin(
+    settings: Option<&KvCacheSettings>,
+    family_key: &'static str,
+) -> Result<Option<&'static str>, EngError> {
+    let env = crate::family::kv_disk::KvEnv::from_process().for_family(family_key);
+    match crate::family::kv_disk::start_plan_with(
+        settings,
+        None,
+        &env,
+        false,
+        crate::family::kv_disk::free_bytes,
+    )? {
+        Plan::Off(_) => Ok(None),
+        Plan::On { origin, .. } => Ok(Some(origin)),
+    }
+}
+
 /// Conservative NVMe read throughput fallback (bytes/ms = 400 MB/s) before the first observed
 /// verified disk restore completes, plus fixed manifest/open/verification overhead (ms).
 const WARMUP_DISK_READ_BYTES_PER_MS: f64 = 400_000.0;

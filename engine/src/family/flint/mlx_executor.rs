@@ -186,7 +186,7 @@ impl FlintExecutor {
         }
         let disk_backed = super::prefix_reuse_opt_in()
             && crate::family::step::state_disk::mlx_canonical_snapshot_flagged()
-            && crate::family::kv_disk::plan_tier_explicit(None, "flint", "flint mlx")?.is_some();
+            && crate::family::kv_disk::plan_explicit_origin(None, "flint")?.is_some();
         let (admitted_limit, reserve) = crate::family::mlx_budget::admit_unified_for_session(
             "Flint MLX",
             "FIFI_FLINT_MLX_CONTEXT_LIMIT",

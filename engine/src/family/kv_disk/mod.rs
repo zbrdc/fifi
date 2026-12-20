@@ -45,7 +45,8 @@ pub(crate) use host_store::default_host_budget;
 pub(crate) use host_store::object_per_part;
 pub(crate) use host_store::{
     AsyncDiskOwner, DiskOwner, DiskParts, HostFamily, HostStoreDisk, SnapshotView, VecFamily,
-    held_of, place_in_vec, plan_tier, plan_tier_explicit, restore_tier, vec_landing,
+    held_of, place_in_vec, plan_explicit_origin, plan_tier, plan_tier_explicit, restore_tier,
+    vec_landing,
 };
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use rows::{cut_rows, pad_rows};
