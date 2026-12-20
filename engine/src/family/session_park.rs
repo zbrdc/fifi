@@ -6011,12 +6011,17 @@ pub(crate) fn f32_to_le(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
+fn write_chunk_id_to_tokens(dst: &mut [u32], id: &ChunkId) {
+    debug_assert_eq!(dst.len(), 8);
+    for (slot, chunk) in dst.iter_mut().zip(id.as_chunks::<4>().0) {
+        *slot = u32::from_le_bytes(*chunk);
+    }
+}
+
 fn chunk_id_to_tokens(id: &ChunkId) -> Vec<u32> {
-    id.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes(*c))
-        .collect()
+    let mut out = vec![0u32; 8];
+    write_chunk_id_to_tokens(&mut out, id);
+    out
 }
 
 fn tokens_to_chunk_id(tokens: &[u32]) -> Option<ChunkId> {
@@ -6870,6 +6875,9 @@ pub(crate) struct SessionParkStore {
     base_spec: Option<CausalNamespaceSpec>,
     namespace: CausalChunkNamespace,
     park_identity: ParkIdentity,
+    /// Pre-allocated lookup key mutated in-place per `ChunkId` so hot `ParkStore` lookups avoid
+    /// cloning `park_identity` or allocating an 8-token `Vec<u32>` on every block operation.
+    lookup_key: ParkKey,
     attend_slots: usize,
     delta_slots: usize,
     visit_meta: Vec<AttentionVisitMeta>,
@@ -6899,6 +6907,7 @@ pub(crate) struct SessionParkStore {
     d2h_pool_namespace: Option<CausalChunkNamespace>,
     d2h_pool_cross_tenant: bool,
     anchors: Vec<SemanticGdnAnchor>,
+    anchor_meta_dirty: AtomicBool,
     anchor_seq: u64,
     throughput: TierThroughputEstimator,
     last_loaded_nvme_metrics: SlabBatchMetrics,
@@ -7053,6 +7062,10 @@ impl SessionParkStore {
             base_namespace: namespace,
             base_spec: None,
             namespace,
+            lookup_key: ParkKey {
+                identity: park_identity.clone(),
+                tokens: vec![0u32; 8],
+            },
             park_identity,
             attend_slots,
             delta_slots,
@@ -7083,6 +7096,7 @@ impl SessionParkStore {
             d2h_pool_namespace: None,
             d2h_pool_cross_tenant: false,
             anchors: Vec::new(),
+            anchor_meta_dirty: AtomicBool::new(true),
             anchor_seq: 0,
             throughput: TierThroughputEstimator::default(),
             last_loaded_nvme_metrics: SlabBatchMetrics::default(),
@@ -7275,6 +7289,7 @@ impl SessionParkStore {
     pub(crate) fn set_identity(&mut self, namespace: CausalChunkNamespace, identity: ParkIdentity) {
         self.base_namespace = namespace;
         self.namespace = namespace;
+        self.lookup_key.identity = identity.clone();
         self.park_identity = identity;
         self.sync_d2h_pool_namespace();
         self.telemetry.set_active_namespace(Some(self.namespace));
@@ -7413,6 +7428,10 @@ impl SessionParkStore {
             .is_some_and(|nv| nv.corrupt_slot_for_test(&cid))
     }
 
+    fn fill_lookup_key(&mut self, chunk_id: &ChunkId) {
+        write_chunk_id_to_tokens(&mut self.lookup_key.tokens, chunk_id);
+    }
+
     fn park_key_for(&self, chunk_id: &ChunkId) -> ParkKey {
         ParkKey {
             identity: self.park_identity.clone(),
@@ -7479,17 +7498,19 @@ impl SessionParkStore {
             self.telemetry
                 .set_shared_disk_honeycomb_state(phys, u64::from(ev));
         }
-        let meta = self
-            .anchors
-            .iter()
-            .map(|a| AnchorSlotMeta {
-                key: Arc::clone(&a.key),
-                full_blocks: a.full_blocks,
-                vram_owner_slot: a.vram_owner_slot,
-                namespace: a.namespace,
-            })
-            .collect();
-        self.telemetry.set_anchor_meta(meta);
+        if self.anchor_meta_dirty.swap(false, Ordering::Relaxed) {
+            let meta = self
+                .anchors
+                .iter()
+                .map(|a| AnchorSlotMeta {
+                    key: Arc::clone(&a.key),
+                    full_blocks: a.full_blocks,
+                    vram_owner_slot: a.vram_owner_slot,
+                    namespace: a.namespace,
+                })
+                .collect();
+            self.telemetry.set_anchor_meta(meta);
+        }
     }
 
     fn touch_blocks_batch(&mut self, cids: &[ChunkId]) {
@@ -7508,9 +7529,9 @@ impl SessionParkStore {
         for &cid in cids {
             match self.block_tier.get(&cid).copied() {
                 Some(BlockTier::HostRam) => {
-                    let key = self.park_key_for(&cid);
+                    self.fill_lookup_key(&cid);
                     let undo = tx.as_deref_mut().map(|t| &mut t.ram_undo);
-                    let _ = self.ram.touch_exact_logged(&key, undo);
+                    let _ = self.ram.touch_exact_logged(&self.lookup_key, undo);
                 }
                 Some(BlockTier::Nvme) => nvme_cids.push(cid),
                 _ => {}
@@ -7572,9 +7593,9 @@ impl SessionParkStore {
             if let Some(t) = tx.as_deref_mut() {
                 t.refcount_undo.push((cid, prev_count));
             }
-            let key = self.park_key_for(&cid);
+            self.fill_lookup_key(&cid);
             self.ram.set_clean_shadow_logged(
-                &key,
+                &self.lookup_key,
                 false,
                 tx.as_deref_mut().map(|t| &mut t.ram_undo),
             );
@@ -7582,13 +7603,16 @@ impl SessionParkStore {
                 // Keep shared prefix blocks (refcount >= 2) above single-anchor live blocks
                 // while leaving dead unreferenced shadows (`clean_shadow == true`) lowest.
                 self.ram.set_shared_hot_logged(
-                    &key,
+                    &self.lookup_key,
                     count >= 2,
                     tx.as_deref_mut().map(|t| &mut t.ram_undo),
                 );
             } else {
-                self.ram
-                    .set_pinned_logged(&key, true, tx.as_deref_mut().map(|t| &mut t.ram_undo));
+                self.ram.set_pinned_logged(
+                    &self.lookup_key,
+                    true,
+                    tx.as_deref_mut().map(|t| &mut t.ram_undo),
+                );
             }
         }
     }
@@ -7615,32 +7639,32 @@ impl SessionParkStore {
                 if let Some(t) = tx.as_deref_mut() {
                     t.refcount_undo.push((cid, prev_count));
                 }
-                let key = self.park_key_for(&cid);
+                self.fill_lookup_key(&cid);
                 if count == 0 {
                     self.chunk_refcount.remove(&cid);
                     self.ram.set_pinned_logged(
-                        &key,
+                        &self.lookup_key,
                         false,
                         tx.as_deref_mut().map(|t| &mut t.ram_undo),
                     );
                     self.ram.set_shared_hot_logged(
-                        &key,
+                        &self.lookup_key,
                         false,
                         tx.as_deref_mut().map(|t| &mut t.ram_undo),
                     );
                     self.ram.set_clean_shadow_logged(
-                        &key,
+                        &self.lookup_key,
                         true,
                         tx.as_deref_mut().map(|t| &mut t.ram_undo),
                     );
                 } else if has_nvme {
                     self.ram.set_pinned_logged(
-                        &key,
+                        &self.lookup_key,
                         false,
                         tx.as_deref_mut().map(|t| &mut t.ram_undo),
                     );
                     self.ram.set_shared_hot_logged(
-                        &key,
+                        &self.lookup_key,
                         count >= 2,
                         tx.as_deref_mut().map(|t| &mut t.ram_undo),
                     );
@@ -7924,6 +7948,7 @@ impl SessionParkStore {
 
     fn evict_anchor_at_logged(&mut self, index: usize, tx: Option<&mut SaveTransaction>) {
         let evicted = self.anchors.remove(index);
+        self.anchor_meta_dirty.store(true, Ordering::Relaxed);
         self.telemetry.inc_anchors_evicted(1);
         self.release_anchor_chunks_logged(&evicted.block_chunks, tx);
         recycle_gdn_snapshot_arc(&mut self.gdn_buf_pool, evicted.gdn);
@@ -8049,6 +8074,7 @@ impl SessionParkStore {
                     .all(|cid| block_tier.contains_key(cid))
             {
                 anchor.vram_owner_slot = None;
+                self.anchor_meta_dirty.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -8079,6 +8105,7 @@ impl SessionParkStore {
                 anchor.kind = AnchorKind::Fork;
             }
             let old = self.anchors.remove(pos);
+            self.anchor_meta_dirty.store(true, Ordering::Relaxed);
             self.release_anchor_chunks_logged(&old.block_chunks, tx.as_deref_mut());
             recycle_gdn_snapshot_arc(&mut self.gdn_buf_pool, old.gdn);
         }
@@ -8114,6 +8141,7 @@ impl SessionParkStore {
 
         self.pin_anchor_chunks_logged(&anchor.block_chunks, tx);
         self.anchors.push(anchor);
+        self.anchor_meta_dirty.store(true, Ordering::Relaxed);
         self.clear_satisfied_vram_owners();
         Ok(true)
     }
@@ -8426,6 +8454,7 @@ impl SessionParkStore {
                         .all(|cid| self.block_tier.contains_key(cid))
                 {
                     anchor.vram_owner_slot = None;
+                    self.anchor_meta_dirty.store(true, Ordering::Relaxed);
                 }
             }
             self.release_anchor_chunks(&tx.temp_pinned);
@@ -8554,8 +8583,8 @@ impl SessionParkStore {
             match tier {
                 BlockTier::HostRam => {
                     let began = Instant::now();
-                    let key = self.park_key_for(&cid);
-                    let Some(payload) = self.ram.restore_exact(&key) else {
+                    self.fill_lookup_key(&cid);
+                    let Some(payload) = self.ram.restore_exact(&self.lookup_key) else {
                         self.remove_block_tier(&cid);
                         return Err(EngError::Checkpoint(
                             "session_park: HostRam block missing".into(),
@@ -10797,8 +10826,8 @@ impl SessionParkStore {
                         };
                         match tier {
                             BlockTier::HostRam => {
-                                let key = self.park_key_for(&cid);
-                                let Some(payload) = self.ram.restore_exact(&key) else {
+                                self.fill_lookup_key(&cid);
+                                let Some(payload) = self.ram.restore_exact(&self.lookup_key) else {
                                     self.remove_block_tier(&cid);
                                     plan_failed = true;
                                     break;
@@ -22998,5 +23027,70 @@ mod tests {
         store.remove_block_tier(&b);
         assert_eq!(store.tier_counts, [1, 0, 1]);
         assert_eq!(store.tier_counts, tally(&store));
+    }
+
+    #[test]
+    fn lookup_key_tracks_identity_and_anchor_meta_dirty_gates_sync() {
+        let (ns, ident) = test_ns_and_ident();
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 8,
+            gdn_budget_bytes: 8 * 1024,
+            park_budget_bytes: 16 * 1024,
+            block_tokens: 128,
+            ..SessionParkConfig::default()
+        };
+        let mut store =
+            SessionParkStore::new_host(cfg, ns, ident.clone(), 1, 1, 2, 32, true).expect("store");
+        let cid = [0xABu8; 32];
+        store.fill_lookup_key(&cid);
+        assert_eq!(store.lookup_key, store.park_key_for(&cid));
+
+        let mut ident2 = ident;
+        ident2.model = [0x77u8; 32];
+        store.set_identity(ns, ident2);
+        store.fill_lookup_key(&cid);
+        assert_eq!(store.lookup_key, store.park_key_for(&cid));
+
+        // Initial sync publishes anchor_meta and clears dirty bit; repeated sync skips rebuild.
+        assert!(store.anchor_meta_dirty.load(Ordering::Relaxed));
+        store.sync_tier_gauges();
+        assert!(!store.anchor_meta_dirty.load(Ordering::Relaxed));
+
+        let anchor = SemanticGdnAnchor {
+            namespace: ns,
+            key: Arc::from(vec![1u32, 2, 3, 4]),
+            kind: AnchorKind::PostDecode,
+            full_blocks: 0,
+            block_chunks: Arc::from(Vec::new()),
+            tail_rows: 0,
+            tail_kv: Arc::from(Vec::new()),
+            local_window_kv: Arc::from(Vec::new()),
+            gdn: Arc::new(GdnSnapshot {
+                buffers: Vec::new(),
+            }),
+            last_used_seq: 0,
+            vram_owner_slot: Some(7),
+        };
+        assert!(store.commit_anchor(anchor, None).unwrap());
+        assert!(store.anchor_meta_dirty.load(Ordering::Relaxed));
+        store.sync_tier_gauges();
+        assert!(!store.anchor_meta_dirty.load(Ordering::Relaxed));
+        assert!(
+            store
+                .telemetry_arc()
+                .best_anchor_meta(&[1, 2, 3, 4, 5], 5)
+                .is_some()
+        );
+        store.evict_anchor_at(0);
+        assert!(store.anchor_meta_dirty.load(Ordering::Relaxed));
+        store.sync_tier_gauges();
+        assert!(
+            store
+                .telemetry_arc()
+                .best_anchor_meta(&[1, 2, 3, 4, 5], 5)
+                .is_none()
+        );
     }
 }
