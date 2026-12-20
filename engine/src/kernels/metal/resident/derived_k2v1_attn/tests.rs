@@ -71,7 +71,11 @@ fn merge_splits(ms: &[f32], ls: &[f32], vs: &[f32], hd: usize, sink: f64) -> Vec
 #[test]
 fn metal_derived_k2v1_attn_matches_fast_linear_oracle_and_refuses_bad_shapes() {
     let rig = Rig::new();
-    for (hd, rows, splits, seed) in [(128usize, 256usize, 8usize, 0x11u32), (256, 256, 16, 0x22)] {
+    for (hd, rows, splits, seed) in [
+        (128usize, 256usize, 8usize, 0x11u32),
+        (256, 256, 16, 0x22),
+        (256, 256, 256, 0x33),
+    ] {
         let tenant = [5u8; 32];
         let k_data = synth(rows * hd, seed);
         let v_data = synth(rows * hd, seed ^ 0x44);
@@ -574,7 +578,7 @@ fn bench_metal_derived_k2v1_8192() {
         let logical_bytes = rows * row_bytes + splits * table_bytes;
         let log_gbps = (logical_bytes as f64 / 1e9) / (us / 1e6);
         eprintln!(
-            "METAL_SWEEP mode=mixed splits={splits:2} rows={rows} us={us:7.2} eff_gbps={eff_gbps:6.2} log_gbps={log_gbps:6.2}"
+            "METAL_SWEEP mode=mixed splits={splits:3} rows={rows} us={us:7.2} eff_gbps={eff_gbps:6.2} log_gbps={log_gbps:6.2}"
         );
     }
 
@@ -653,7 +657,7 @@ fn bench_metal_derived_k2v1_8192() {
         let u_bytes = rows * (kw_u + vw_u) * 4 + table_bytes;
         let eff_gbps = (u_bytes as f64 / 1e9) / (us / 1e6);
         eprintln!(
-            "METAL_SWEEP mode=uniform_k2v1 splits={splits:2} rows={rows} us={us:7.2} eff_gbps={eff_gbps:6.2}"
+            "METAL_SWEEP mode=uniform_k2v1 splits={splits:3} rows={rows} us={us:7.2} eff_gbps={eff_gbps:6.2}"
         );
     }
 }

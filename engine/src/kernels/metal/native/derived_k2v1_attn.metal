@@ -195,8 +195,8 @@ kernel void derived_k2v1_attn(device const float *q [[buffer(0)]],
   const uint v_all_b1 = atomic_load_explicit(&v_all_b1_s, memory_order_relaxed);
 
   // Phase 0: warp-parallel char4-coalesced k_inv8^T * q matvec.
-  // Each warp handles a slice of i in 0..D and accumulates all D4 char4 columns.
-  // Wait: reuse u_warp[warp][c] across the 8 warps so D<=256, k_inv8 read coalesced in 4-byte units.
+  // Each warp handles a slice of i in 0..D and stores partials in u_warp[warp][c] across
+  // D <= 256 so k_inv8 reads coalesce in 4-byte units.
   const uint i_lo = (warp * D) / kWarps;
   const uint i_hi = ((warp + 1u) * D) / kWarps;
   device const char4 *k_inv4 = (device const char4 *)k_inv8;
