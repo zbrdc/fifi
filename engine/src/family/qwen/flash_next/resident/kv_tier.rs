@@ -340,7 +340,6 @@ mod tests {
         let mut raw = vec![0u8; total];
         prepared.read(0, &mut raw).unwrap();
         let first_bytes = raw.clone();
-        drop(parts);
 
         let mut parts = exec.disk_parts(None).expect("disk armed");
         let restored = parts.family.finish(raw, 3).unwrap();
@@ -353,7 +352,6 @@ mod tests {
         let mut second_bytes = vec![0u8; total];
         reexported.read(0, &mut second_bytes).unwrap();
         assert_eq!(second_bytes, first_bytes);
-        drop(parts);
 
         // Tenant scope propagates to both store and disk tier.
         exec.set_tenant_scope(Some("tenant-a"));
@@ -365,7 +363,6 @@ mod tests {
         exec.prefix_budget = Some(1);
         let parts = exec.disk_parts(None).expect("disk armed");
         assert!(parts.family.room_for(3).is_err());
-        drop(parts);
 
         // Explicit cancel handles empty async promote queue cleanly.
         exec.cancel_async_disk_promote_owner(None);
