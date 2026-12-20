@@ -268,6 +268,10 @@ mod cuda {
             <CpuForward as TokenStepper>::feed_rows(&mut self.forward, tokens)
         }
 
+        fn prefill_rows(&self) -> Option<usize> {
+            <CpuForward as TokenStepper>::stepper_prefill_piece(&self.forward)
+        }
+
         fn logits(&mut self, token: u32, _pos: usize) -> Result<Vec<f32>, EngError> {
             <CpuForward as TokenStepper>::logits(&mut self.forward, token)
         }

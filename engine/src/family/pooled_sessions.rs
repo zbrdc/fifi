@@ -5512,6 +5512,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         ExecutorOps::score_prefix_fed_align(&self.step)
     }
 
+    fn prefix_store_active(&self) -> bool {
+        ExecutorOps::prefix_store_active(&self.step)
+    }
+
     fn dormant_report(&self) -> Option<crate::sched::job::DormantReport> {
         ExecutorOps::dormant_report(&self.step)
     }
@@ -5892,6 +5896,10 @@ impl<E: PartHost> TokenStepper for RowStep<'_, E> {
 
     fn feed_rows(&mut self, tokens: &[u32]) -> Result<()> {
         TokenStepper::feed_rows(self.0, tokens)
+    }
+
+    fn stepper_prefill_piece(&self) -> Option<usize> {
+        TokenStepper::stepper_prefill_piece(self.0)
     }
 
     fn logits(&mut self, token: u32) -> Result<Vec<f32>> {
@@ -6330,6 +6338,8 @@ mod tests {
         expert_budget_enforcements: Vec<u64>,
         expert_budget_protected: Vec<u64>,
         fail_progressive_growth: bool,
+        stepper_prefill_piece_override: Option<usize>,
+        prefix_store_active_override: Option<bool>,
     }
 
     impl Fake {
@@ -6407,6 +6417,8 @@ mod tests {
                 expert_budget_enforcements: Vec::new(),
                 expert_budget_protected: Vec::new(),
                 fail_progressive_growth: false,
+                stepper_prefill_piece_override: None,
+                prefix_store_active_override: None,
             }
         }
 
@@ -6459,6 +6471,10 @@ mod tests {
             Ok(())
         }
 
+        fn stepper_prefill_piece(&self) -> Option<usize> {
+            self.stepper_prefill_piece_override
+        }
+
         fn logits(&mut self, token: u32) -> Result<Vec<f32>> {
             self.running.fed += 1;
             let mut row = vec![0.0; VOCAB];
@@ -6485,6 +6501,11 @@ mod tests {
 
         fn enforces_output_constraints(&self) -> bool {
             self.enforces
+        }
+
+        fn prefix_store_active(&self) -> bool {
+            self.prefix_store_active_override
+                .unwrap_or_else(|| self.prefix_limits().entries > 0)
         }
 
         fn history<'s>(&self, st: &'s DecodeSession) -> &'s [u32] {
@@ -12643,5 +12664,19 @@ mod tests {
             "CoW-only reclaim must not over-evict warm_idle due to logical pool.free()==0 or pressure_gate"
         );
         drop(active_lease);
+    }
+
+    #[test]
+    fn pooled_sessions_and_row_step_forward_prefill_piece_and_prefix_store_active() {
+        let mut fake = Fake::new(false);
+        fake.stepper_prefill_piece_override = Some(1024);
+        fake.prefix_store_active_override = Some(false);
+        assert_eq!(RowStep(&mut fake).stepper_prefill_piece(), Some(1024));
+        let (mut eng, _s0) =
+            PooledSessions::new(fake, DecodeSession::default(), 2, false).expect("engine");
+        assert!(!eng.prefix_store_active());
+        eng.step.prefix_store_active_override = Some(true);
+        assert!(eng.prefix_store_active());
+        assert_eq!(RowStep(&mut eng.step).stepper_prefill_piece(), Some(1024));
     }
 }
