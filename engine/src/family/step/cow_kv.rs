@@ -2269,6 +2269,8 @@ mod cuda {
         cascade_shared_prefix: usize,
         tx: KvTransformMeta,
         slot: usize,
+        window: usize,
+        ring: usize,
         n: usize,
         row_splits: usize,
         scale: f32,
@@ -2277,6 +2279,11 @@ mod cuda {
         part: &DeviceBuffer,
         kv_table: &KvRows<'_>,
     ) -> Result<(), EngError> {
+        if window != 0 && (packed_slots.is_some() || cow_pool.is_some()) {
+            return Err(EngError::BadRequest(
+                "batched window sliding attention requires the conventional cache".into(),
+            ));
+        }
         if let (Some(pair), Some(tables)) = (
             kv_pair.filter(|&p| crate::family::step::is_packed_kv_pair(p)),
             packed_slots,
@@ -2306,7 +2313,8 @@ mod cuda {
             )
         } else {
             hadamard::multi_row_attend(
-                ctx, stream, q8_kv, tx, slot, n, row_splits, scale, dims, bufs, part, kv_table,
+                ctx, stream, q8_kv, tx, slot, window, ring, n, row_splits, scale, dims, bufs, part,
+                kv_table,
             )
         }
     }
@@ -2531,35 +2539,38 @@ mod cuda {
         use crate::family::step::attend;
         use crate::family::step::recipe::{Mixer, Site};
         let layers_ok = layers.iter().all(|l| {
-            matches!(l.site, Site::Plain)
-                && !matches!(
-                    &l.mixer,
+            matches!(l.site, Site::Plain | Site::PostNorm { .. })
+                && match &l.mixer {
                     Mixer::Attend {
-                        scoring: attend::Scoring::Rotary { norms: false, .. },
+                        scoring: attend::Scoring::Rotary { norms, sinks, .. },
                         ..
-                    }
-                )
+                    } => *norms && sinks.is_none(),
+                    _ => true,
+                }
         });
         let [heads, kv_heads, head_dim, delta_k_dim, delta_v_dim] = dims;
         let [q8_kv, batched_window, dq, exact_chunks] = flags;
         let packed = spec
             .kv_pair
             .is_some_and(crate::family::step::is_packed_kv_pair);
-        let gqa_ok = heads == kv_heads * 8 || ((q8_kv || packed) && heads == kv_heads * 4);
+        let gqa_ok = heads == kv_heads * 8
+            || (heads == kv_heads * 16 && head_dim == 128)
+            || ((q8_kv || packed) && heads == kv_heads * 4);
         let tx_ok = if packed {
             cow_pool.is_none() && dormant.is_none()
         } else {
             kv_transform.is_none() || kv_transform.uses_fused_kv8()
         };
+        let sliding = spec.sliding_per_slot.is_some();
         layers_ok
             && batched_window
             && !dormant.is_some_and(StepDormantExecutor::is_cow_backed)
-            && spec.sliding_per_slot.is_none()
+            && (!sliding || (cow_pool.is_none() && !packed))
             && spec.visit_kv_pairs.is_none()
             && !dq
             && !exact_chunks
             && tx_ok
-            && head_dim == 256
+            && (head_dim == 128 || head_dim == 256)
             && gqa_ok
             && (spec.delta_slots == 0 || (delta_k_dim == 128 && delta_v_dim == 128))
     }
@@ -3273,6 +3284,7 @@ mod cuda {
         normed_q8: &DeviceBuffer,
         h: usize,
         eps: f32,
+        softcap: Option<f32>,
         positions: &[usize],
         samplers: &[&Sampler],
         sampler_vocab: usize,
@@ -3297,6 +3309,15 @@ mod cuda {
         )?;
         let logits_range = window.logits.range(0, m * window.head_rows * 4)?;
         ctx.matvec_native_invariant(stream, head, normed_q8.range(0, q8_bytes)?, logits_range, m)?;
+        if let Some(cap) = softcap {
+            crate::family::step::stepper::apply_softcap_batched(
+                ctx,
+                stream,
+                window.logits.range(0, m * window.head_rows * 4)?,
+                m * window.head_rows,
+                cap,
+            )?;
+        }
         let routes: Vec<_> = positions
             .iter()
             .zip(samplers)

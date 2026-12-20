@@ -473,6 +473,7 @@ fn chain_case(rig: &Rig, positions: &[i32], seed: u64) {
             PrepMultiCall {
                 n_head: N_HEAD,
                 n_kv_head: N_KV,
+                head_dim: D,
                 n_rot: 64,
                 ld: ATTN_LD,
                 rope: ROPE,
@@ -1397,6 +1398,7 @@ fn rows_of_different_cells_on_the_qwen_entries_are_the_bytes_of_single_row_launc
             PrepMultiCall {
                 n_head: N_HEAD,
                 n_kv_head: N_KV,
+                head_dim: D,
                 n_rot: 64,
                 ld: ATTN_LD,
                 rope: ROPE,
@@ -1573,6 +1575,7 @@ fn rows_of_different_cells_on_the_qwen_entries_are_the_bytes_of_single_row_launc
                 k: k16.range(0, n * kv_row_bytes).unwrap(),
                 v: v16.range(0, n * kv_row_bytes).unwrap(),
                 rows: &table16,
+                ring: 0,
             },
         )
         .expect("append16 many");
@@ -2334,6 +2337,7 @@ fn the_fp16_append_writes_each_rows_rounded_cell_and_refuses_a_bad_row_alone() {
                 k: k_b.range(0, n * row_floats * 4).unwrap(),
                 v: v_b.range(0, n * row_floats * 4).unwrap(),
                 rows: &table,
+                ring: 0,
             },
         )
         .expect("append");
@@ -2527,6 +2531,7 @@ fn the_fp16_decode_refuses_a_plane_that_is_not_16_byte_aligned() {
                 k: k.range(0, N_KV * D * 4).unwrap(),
                 v: v.range(0, N_KV * D * 4).unwrap(),
                 rows: &table,
+                ring: 0,
             },
         )
         .expect("the append takes a 4-byte plane");
@@ -2611,6 +2616,7 @@ fn attn_prep_multi_with_yarn_inv_freq_matches_single_row_at_300k() {
                 PrepMultiCall {
                     n_head: N_HEAD,
                     n_kv_head: N_KV,
+                    head_dim: D,
                     n_rot: 64,
                     ld: ATTN_LD,
                     rope: ROPE,
@@ -2632,6 +2638,7 @@ fn attn_prep_multi_with_yarn_inv_freq_matches_single_row_at_300k() {
             PrepMultiCall {
                 n_head: N_HEAD,
                 n_kv_head: N_KV,
+                head_dim: D,
                 n_rot: 64,
                 ld: ATTN_LD,
                 rope: ROPE,
@@ -2651,6 +2658,7 @@ fn attn_prep_multi_with_yarn_inv_freq_matches_single_row_at_300k() {
             PrepMultiCall {
                 n_head: N_HEAD,
                 n_kv_head: N_KV,
+                head_dim: D,
                 n_rot: 64,
                 ld: ATTN_LD,
                 rope: ROPE,
@@ -2768,6 +2776,7 @@ fn attn_prep_without_norms_matches_single_row_and_the_host_rotation() {
             PrepMultiCall {
                 n_head: N_HEAD,
                 n_kv_head: N_KV,
+                head_dim: D,
                 n_rot: 64,
                 ld: ATTN_LD,
                 rope: ROPE,

@@ -14,7 +14,7 @@ use crate::family::step::dormant_exec::bytes_range;
 use crate::kernels::cuda::prefill::attn_prep_chunk::AttnPrepChunkCall;
 use crate::kernels::cuda::resident::attn_decode::{AttnDecodeCall, AttnShape, AttnSpan, AttnSplit};
 use crate::kernels::cuda::resident::attn_decode_q8::{
-    AttnDecodeQ8Call, AttnQ8Shape, attn_q8_part_bytes, attn_q8_part_bytes_for,
+    AttnDecodeQ8Call, AttnQ8Shape, attn_q8_part_bytes_for,
 };
 use crate::kernels::cuda::resident::attn_prep::{AttnPrepCall, AttnPrepRowsCall};
 use crate::kernels::cuda::resident::hadamard_kv::{HadamardRowsCall, KvAsym4Fp16Call};
@@ -474,6 +474,8 @@ pub(crate) fn multi_row_attend(
     q8_kv: bool,
     tx: KvTransformMeta,
     slot: usize,
+    window: usize,
+    ring: usize,
     n: usize,
     row_splits: usize,
     scale: f32,
@@ -500,15 +502,22 @@ pub(crate) fn multi_row_attend(
         )?;
     }
     if q8_kv {
+        let mut shape = Kv8Shape::linear(1, heads_kv, head_dim, 1, Kv8CodeScale::StoredHalf);
+        shape.ring = ring;
+        shape.window = window;
         ctx.kv8_append_multi(
             stream,
             AppendMultiCall {
-                shape: Kv8Shape::linear(1, heads_kv, head_dim, 1, Kv8CodeScale::StoredHalf),
+                shape,
                 k: k_rows,
                 v: v_rows,
                 rows: kv_table,
             },
-        )?;
+        )
+        .map_err(|error| EngError::Backend {
+            operation: "batched window",
+            message: format!("kv8_append_multi: {}", error.describe()),
+        })?;
     } else {
         ctx.kv16_append_multi(
             stream,
@@ -518,18 +527,19 @@ pub(crate) fn multi_row_attend(
                 k: k_rows,
                 v: v_rows,
                 rows: kv_table,
+                ring,
             },
-        )?;
+        )
+        .map_err(|error| EngError::Backend {
+            operation: "batched window",
+            message: format!("kv16_append_multi: {}", error.describe()),
+        })?;
     }
     let split = AttnSplit {
         max_splits: row_splits,
         min_keys: AttnSplit::Q8.min_keys,
     };
-    let part_bytes = if q8_kv {
-        attn_q8_part_bytes_for(n, heads_q, head_dim, split.max_splits)?
-    } else {
-        attn_q8_part_bytes(n, heads_kv, head_dim, split.max_splits)?
-    };
+    let part_bytes = attn_q8_part_bytes_for(n, heads_q, head_dim, split.max_splits)?;
     let call = DecodeMultiCall {
         shape: AttnQ8Shape {
             m: n,
@@ -539,7 +549,10 @@ pub(crate) fn multi_row_attend(
             cells: 1,
             ld,
         },
-        span: AttnSpan::FULL,
+        span: AttnSpan {
+            window: window as i64,
+            ring: ring as i64,
+        },
         split,
         scale,
         q,
@@ -549,12 +562,20 @@ pub(crate) fn multi_row_attend(
         out: attended,
     };
     if q8_kv {
-        ctx.attn_decode_q8_multi(stream, call)?;
+        ctx.attn_decode_q8_multi(stream, call)
+            .map_err(|error| EngError::Backend {
+                operation: "batched window",
+                message: format!("attn_decode_q8_multi: {}", error.describe()),
+            })?;
         finish_attn_out(
             ctx, stream, tx, slot, n, heads_q, head_dim, ld, attended, proj,
         )
     } else {
         ctx.attn_decode_multi(stream, call)
+            .map_err(|error| EngError::Backend {
+                operation: "batched window",
+                message: format!("attn_decode_multi: {}", error.describe()),
+            })
     }
 }
 

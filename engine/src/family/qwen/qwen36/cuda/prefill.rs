@@ -3764,6 +3764,7 @@ pub(super) fn run_window_body(
                         PrepMultiCall {
                             n_head: a.heads_q,
                             n_kv_head: a.heads_kv,
+                            head_dim: a.head_dim,
                             n_rot: a.n_rot,
                             ld: a.ld,
                             rope: RopeParams {
@@ -3802,6 +3803,7 @@ pub(super) fn run_window_body(
                                 k: k_rows,
                                 v: v_rows,
                                 rows: kv_rows,
+                                ring: 0,
                             },
                         )?,
                     }

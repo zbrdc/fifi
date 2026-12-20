@@ -166,11 +166,13 @@ struct Append16ArgsRaw {
     n_kv_head: c_int,
     head_dim: c_int,
     cells: c_int,
+    ring: c_int,
 }
 
 const _: () = assert!(
-    size_of::<Append16ArgsRaw>() == 40
+    size_of::<Append16ArgsRaw>() == 48
         && offset_of!(Append16ArgsRaw, n) == 24
+        && offset_of!(Append16ArgsRaw, ring) == 40
         && size_of::<ConvArgsRaw>() == 48
         && offset_of!(ConvArgsRaw, n) == 32
         && size_of::<DeltaArgsRaw>() == 96
@@ -411,6 +413,7 @@ pub(in crate::kernels::cuda) struct PrepMultiRaw<'a> {
     pub(in crate::kernels::cuda) n: usize,
     pub(in crate::kernels::cuda) ld: usize,
     pub(in crate::kernels::cuda) heads: [usize; 2],
+    pub(in crate::kernels::cuda) head_dim: usize,
     pub(in crate::kernels::cuda) n_rot: usize,
     pub(in crate::kernels::cuda) cells: usize,
     pub(in crate::kernels::cuda) eps: f32,
@@ -421,21 +424,24 @@ pub(in crate::kernels::cuda) fn attn_prep_multi_launch(
     stream: &RawStream,
     call: PrepMultiRaw<'_>,
 ) -> Result<(), DeviceFailure> {
-    const D: usize = 256;
+    let d = call.head_dim;
     let f = size_of::<f32>();
     let [n_head, n_kv_head] = call.heads;
-    let row_width = (n_head * 2 + n_kv_head * 2) * D;
+    let rot_ok = call.n_rot == 0 || ((2..=d).contains(&call.n_rot) && call.n_rot.is_power_of_two());
+    let row_width = (n_head * 2 + n_kv_head * 2) * d;
     let rows = call.n.checked_sub(1).ok_or_else(invalid_argument)?;
     let proj_need = (rows * call.ld + row_width) * f;
-    let q_need = call.n * n_head * D * f;
-    let kv_need = call.n * n_kv_head * D * f;
+    let q_need = call.n * n_head * d * f;
+    let kv_need = call.n * n_kv_head * d * f;
     let inv_freq_need = (call.n_rot / 2) * f;
-    let sized = table_ok(&call.table, call.n, KV_ROW_BYTES)
+    let sized = (d == 128 || d == 256)
+        && rot_ok
+        && table_ok(&call.table, call.n, KV_ROW_BYTES)
         && fits(&call.proj, proj_need, 4)
         && call
             .norms
             .as_ref()
-            .is_none_or(|(q_norm, k_norm)| fits(q_norm, D * f, 4) && fits(k_norm, D * f, 4))
+            .is_none_or(|(q_norm, k_norm)| fits(q_norm, d * f, 4) && fits(k_norm, d * f, 4))
         && fits(&call.q, q_need, 16)
         && fits(&call.k_rows, kv_need, 16)
         && fits(&call.v_rows, kv_need, 16)
@@ -454,8 +460,8 @@ pub(in crate::kernels::cuda) fn attn_prep_multi_launch(
         Span::of(&call.table, call.n * KV_ROW_BYTES),
     ];
     if let Some((q_norm, k_norm)) = &call.norms {
-        reads.push(Span::of(q_norm, D * f));
-        reads.push(Span::of(k_norm, D * f));
+        reads.push(Span::of(q_norm, d * f));
+        reads.push(Span::of(k_norm, d * f));
     }
     if let Some(inv_freq) = &call.inv_freq {
         reads.push(Span::of(inv_freq, inv_freq_need));
@@ -483,7 +489,7 @@ pub(in crate::kernels::cuda) fn attn_prep_multi_launch(
         ld: int(call.ld)?,
         n_head: int(n_head)?,
         n_kv_head: int(n_kv_head)?,
-        head_dim: int(D)?,
+        head_dim: int(d)?,
         n_rot: int(call.n_rot)?,
         cells: int(call.cells)?,
         eps: call.eps,
@@ -549,6 +555,7 @@ pub(in crate::kernels::cuda) struct Append16MultiRaw<'a> {
     pub(in crate::kernels::cuda) n_kv_head: usize,
     pub(in crate::kernels::cuda) head_dim: usize,
     pub(in crate::kernels::cuda) cells: usize,
+    pub(in crate::kernels::cuda) ring: usize,
 }
 
 pub(in crate::kernels::cuda) fn kv16_append_multi_launch(
@@ -570,6 +577,7 @@ pub(in crate::kernels::cuda) fn kv16_append_multi_launch(
         n_kv_head: int(call.n_kv_head)?,
         head_dim: int(call.head_dim)?,
         cells: int(call.cells)?,
+        ring: int(call.ring)?,
     };
     let mut stage = STAGE_NONE;
     // SAFETY: the `k` and `v` rows and the table are proved live, sized and aligned above (rows to

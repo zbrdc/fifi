@@ -177,7 +177,7 @@ impl CudaContext {
             spans.push((at, ranges.len() * STATE_ENTRY_BYTES));
         }
         if bytes.is_empty() {
-            return Err(rule("rows", "no layer has a state row"));
+            return Ok(Vec::new());
         }
         table.write_at_enqueue(stream, 0, &bytes)?;
         layers
@@ -427,12 +427,13 @@ pub(crate) struct DeltaMultiCall<'b> {
 pub(crate) struct PrepMultiCall<'b> {
     pub(crate) n_head: usize,
     pub(crate) n_kv_head: usize,
+    pub(crate) head_dim: usize,
     pub(crate) n_rot: usize,
     pub(crate) ld: usize,
     pub(crate) rope: RopeParams,
     pub(crate) proj: DeviceRange<'b>,
-    /// The per-head RMSNorm weights of the query and key heads, f32 256 each, or `None` for a
-    /// layer whose heads are not normalized.
+    /// The per-head RMSNorm weights of the query and key heads, f32 `head_dim` each, or `None`
+    /// for a layer whose heads are not normalized.
     pub(crate) norms: Option<(DeviceRange<'b>, DeviceRange<'b>)>,
     pub(crate) k_rows: DeviceRange<'b>,
     pub(crate) v_rows: DeviceRange<'b>,
@@ -607,9 +608,13 @@ impl CudaContext {
         self.ensure_usable()?;
         let n = call.rows.len();
         check_rope(&call.rope)?;
-        let heads_ok = (1..=256).contains(&call.n_head) && (1..=64).contains(&call.n_kv_head);
-        let rot_ok = (2..=HEAD_DIM).contains(&call.n_rot) && call.n_rot.is_power_of_two();
-        let row_w = (call.n_head * 2 + call.n_kv_head * 2) * HEAD_DIM;
+        let d = call.head_dim;
+        let heads_ok = (1..=256).contains(&call.n_head)
+            && (1..=64).contains(&call.n_kv_head)
+            && (d == 128 || d == HEAD_DIM);
+        let rot_ok =
+            call.n_rot == 0 || ((2..=d).contains(&call.n_rot) && call.n_rot.is_power_of_two());
+        let row_w = (call.n_head * 2 + call.n_kv_head * 2) * d;
         let cells = call.rows.min_cells();
         if !(heads_ok && rot_ok && call.ld >= row_w && (1..(1 << 30)).contains(&cells)) {
             return Err(rule(
@@ -620,11 +625,11 @@ impl CudaContext {
         let f = size_of::<f32>();
         require_fit("proj", &call.proj, ((n - 1) * call.ld + row_w) * f, 4)?;
         if let Some((q_norm, k_norm)) = &call.norms {
-            require_fit("q_norm", q_norm, HEAD_DIM * f, 4)?;
-            require_fit("k_norm", k_norm, HEAD_DIM * f, 4)?;
+            require_fit("q_norm", q_norm, d * f, 4)?;
+            require_fit("k_norm", k_norm, d * f, 4)?;
         }
-        let q_bytes = n * call.n_head * HEAD_DIM * f;
-        let kv_bytes = n * call.n_kv_head * HEAD_DIM * f;
+        let q_bytes = n * call.n_head * d * f;
+        let kv_bytes = n * call.n_kv_head * d * f;
         require_fit("q", &call.q, q_bytes, 16)?;
         require_fit("k_rows", &call.k_rows, kv_bytes, 16)?;
         require_fit("v_rows", &call.v_rows, kv_bytes, 16)?;
@@ -643,8 +648,8 @@ impl CudaContext {
             ((n - 1) * call.ld + row_w) * f,
         )];
         if let Some((q_norm, k_norm)) = &call.norms {
-            reads.push(Claim::of("q_norm", q_norm, HEAD_DIM * f));
-            reads.push(Claim::of("k_norm", k_norm, HEAD_DIM * f));
+            reads.push(Claim::of("q_norm", q_norm, d * f));
+            reads.push(Claim::of("k_norm", k_norm, d * f));
         }
         if let Some(inv_freq) = &call.inv_freq {
             reads.push(Claim::of("inv_freq", inv_freq, inv_freq_bytes));
@@ -657,10 +662,7 @@ impl CudaContext {
                 require_apart(write, other)?;
             }
         }
-        let per_cell = (
-            call.n_kv_head * HEAD_DIM,
-            call.n_kv_head * (HEAD_DIM / QUANT_GROUP) * 2,
-        );
+        let per_cell = (call.n_kv_head * d, call.n_kv_head * (d / QUANT_GROUP) * 2);
         for (name, range, bytes) in [
             ("q", &call.q, q_bytes),
             ("k_rows", &call.k_rows, kv_bytes),
@@ -676,8 +678,8 @@ impl CudaContext {
             None,
         )?;
         if let Some((q_norm, k_norm)) = &call.norms {
-            apart_from_rows(call.rows, "q_norm", q_norm, HEAD_DIM * f, None)?;
-            apart_from_rows(call.rows, "k_norm", k_norm, HEAD_DIM * f, None)?;
+            apart_from_rows(call.rows, "q_norm", q_norm, d * f, None)?;
+            apart_from_rows(call.rows, "k_norm", k_norm, d * f, None)?;
         }
         if let Some(inv_freq) = &call.inv_freq {
             apart_from_rows(call.rows, "inv_freq", inv_freq, inv_freq_bytes, None)?;
@@ -700,6 +702,7 @@ impl CudaContext {
             n,
             ld: call.ld,
             heads: [call.n_head, call.n_kv_head],
+            head_dim: d,
             n_rot: call.n_rot,
             cells,
             eps: call.rope.eps,
@@ -962,6 +965,8 @@ pub(crate) struct Append16MultiCall<'b> {
     pub(crate) k: DeviceRange<'b>,
     pub(crate) v: DeviceRange<'b>,
     pub(crate) rows: &'b KvRows<'b>,
+    /// 0: cell = position; R > 0: cell = position % R, the cache of a sliding layer.
+    pub(crate) ring: usize,
 }
 
 /// Bytes of one cell of an fp16 plane: `[n_kv_head][head_dim]` halves.
@@ -1018,7 +1023,8 @@ impl CudaContext {
         let geometry_ok = (1..=64).contains(&call.n_kv_head)
             && (32..=1024).contains(&call.head_dim)
             && call.head_dim.is_multiple_of(32)
-            && (1..(1 << 30)).contains(&cells);
+            && (1..(1 << 30)).contains(&cells)
+            && (call.ring == 0 || (1..=cells).contains(&call.ring));
         if !geometry_ok {
             return Err(rule(
                 "shape",
@@ -1040,6 +1046,7 @@ impl CudaContext {
             n_kv_head: call.n_kv_head,
             head_dim: call.head_dim,
             cells,
+            ring: call.ring,
         };
         self.launch_on(stream, move |raw_stream| {
             kv16_append_multi_launch(raw_stream, raw)
@@ -1059,7 +1066,8 @@ impl CudaContext {
         let shape = &call.shape;
         same_rows("decode", shape.m, n)?;
         let cells = call.rows.min_cells();
-        let shape_ok = shape.n_head == shape.n_kv_head * GROUP
+        let shape_ok = (shape.n_head == shape.n_kv_head * GROUP
+            || shape.n_head == shape.n_kv_head * 16)
             && (1..=64).contains(&shape.n_kv_head)
             && (shape.head_dim == 128 || shape.head_dim == 256)
             && (1..(1 << 30)).contains(&cells)

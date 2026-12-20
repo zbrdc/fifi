@@ -97,20 +97,20 @@ int inference_cuda_gdn_delta_multi_ieee_launch(const inference_cuda_gdn_delta_mu
 /* attn_prep_rows for n rows of n sequences: row r takes the position word of rows[r].step. */
 typedef struct inference_cuda_attn_prep_multi_args {
     const void *proj;     /* f32 [n][ld] */
-    const void *q_norm;   /* 256 floats, or NULL together with k_norm for a layer whose query
-                           * and key heads are not normalized; one NULL alone is refused */
+    const void *q_norm;   /* head_dim floats, or NULL together with k_norm for a layer whose
+                           * query and key heads are not normalized; one NULL alone is refused */
     const void *k_norm;
-    void *k_rows;         /* f32 [n][n_kv_head][256] */
+    void *k_rows;         /* f32 [n][n_kv_head][head_dim] */
     void *v_rows;
-    void *q;              /* f32 [n][n_head][256] */
+    void *q;              /* f32 [n][n_head][head_dim] */
     const inference_cuda_kv_row *rows;
     const void *inv_freq; /* NULL (derive from rope_base) or f32 [n_rot / 2], 4-aligned */
     int n;
     int ld;
     int n_head;           /* 1..256 */
     int n_kv_head;        /* 1..64 */
-    int head_dim;         /* 256 */
-    int n_rot;            /* a power of two, 2..256 */
+    int head_dim;         /* 128 or 256 */
+    int n_rot;            /* 0 (NoPE) or a power of two, 2..head_dim */
     int cells;            /* plane cells per head of every row, 1..2^30 - 1 */
     float eps;
     float rope_base;
@@ -195,6 +195,7 @@ typedef struct inference_cuda_kv16_append_multi_args {
     int n_kv_head;
     int head_dim;         /* 32..1024 */
     int cells;
+    int ring;             /* 0: cell = position; R > 0: cell = position % R, R <= cells */
 } inference_cuda_kv16_append_multi_args;
 int inference_cuda_kv16_append_multi_launch(const inference_cuda_kv16_append_multi_args *args,
                                             void *stream, int *out_stage);

@@ -1863,8 +1863,7 @@ impl<'a> LoopStep<'a> {
             vmm_switch_cfg,
             q8_kv,
             kv_transform,
-            // Window draw (`finish_window_draw_and_status`) does not apply final logit softcap yet.
-            batched_window: softcap.is_none() && sessions::step_batched_window_from_env(),
+            batched_window: sessions::step_batched_window_from_env(),
             window: None,
             window_kv_scratch: None,
             stage_owner: AsyncStageOwner::new(sessions::step_pinned_stage_from_env()),

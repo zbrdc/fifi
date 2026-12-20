@@ -531,10 +531,16 @@ impl PooledDeviceStep for CardDevice {
         samplers: &[&Sampler],
         sampler_vocab: usize,
     ) -> Result<Vec<u32>, EngError> {
+        let embed_norm_eps = self.step.embed_norm_eps();
         let (embd, proj) = (&self.embd, &mut self.projector);
         self.step
             .step_parts_drawn(parts, tokens, samplers, sampler_vocab, |toks| {
-                proj.rows(embd, toks)
+                let mut rows = proj.rows(embd, toks)?;
+                if let Some(eps) = embed_norm_eps {
+                    let hidden = rows.len() / toks.len().max(1);
+                    super::embed_norm::norm_embed_rows(&mut rows, hidden, eps);
+                }
+                Ok(rows)
             })
     }
 }

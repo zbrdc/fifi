@@ -270,18 +270,21 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
         n: usize,
     ) -> Result<(), EngError> {
         let step = self.0;
-        if !gated
-            || !norms
-            || sinks.is_some()
-            || step.attn_slot_window.get(slot).copied().flatten().is_some()
-        {
+        if !gated || !norms || sinks.is_some() {
             return Err(EngError::BadRequest(format!(
                 "{}: batched multi-sequence decode requires rotary gated attention without sinks",
                 step.family
             )));
         }
+        let cache = step.state.cache(slot)?;
+        let (window, ring) = (cache.window.unwrap_or(0), cache.ring);
         let io = step.io(false);
-        let resolved = attend::resolve(&io.map(), stem, step.attn_dims, gated, norms, sinks)?;
+        let dims = step
+            .attn_slot_dims
+            .get(slot)
+            .copied()
+            .unwrap_or(step.attn_dims);
+        let resolved = attend::resolve(&io.map(), stem, dims, gated, norms, sinks)?;
         let core = &step.rows.core;
         let (hq, hkv, hd) = (resolved.heads, resolved.kv_heads, resolved.head_dim);
         let (q_rows, kv_rows) = (
@@ -306,33 +309,43 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
             EngError::BadRequest(format!("{}: missing kv table for slot {slot}", step.family))
         })?;
         let query = bytes_range(&step.rows.q_out, n * width * F32)?;
-        let inv_freq = bytes_range(&step.inv_freq, (resolved.rot_dims / 2) * F32)?;
+        let inv_freq = if resolved.rot_dims == 0 {
+            None
+        } else {
+            Some(bytes_range(&step.inv_freq, (resolved.rot_dims / 2) * F32)?)
+        };
         let norms = match resolved.norms {
             Some((q_norm, k_norm)) => {
                 Some((q_norm.slice(0, hd * F32)?, k_norm.slice(0, hd * F32)?))
             }
             None => None,
         };
-        step.ctx.attn_prep_multi(
-            &step.stream,
-            PrepMultiCall {
-                n_head: hq,
-                n_kv_head: hkv,
-                n_rot: resolved.rot_dims,
-                ld,
-                rope: RopeParams {
-                    eps: resolved.eps,
-                    rope_base: resolved.freq_base,
+        step.ctx
+            .attn_prep_multi(
+                &step.stream,
+                PrepMultiCall {
+                    n_head: hq,
+                    n_kv_head: hkv,
+                    head_dim: hd,
+                    n_rot: resolved.rot_dims,
+                    ld,
+                    rope: RopeParams {
+                        eps: resolved.eps,
+                        rope_base: resolved.freq_base,
+                    },
+                    proj,
+                    norms,
+                    k_rows: self.1.k_rows,
+                    v_rows: self.1.v_rows,
+                    q: query,
+                    rows: kv_table,
+                    inv_freq,
                 },
-                proj,
-                norms,
-                k_rows: self.1.k_rows,
-                v_rows: self.1.v_rows,
-                q: query,
-                rows: kv_table,
-                inv_freq: Some(inv_freq),
-            },
-        )?;
+            )
+            .map_err(|error| EngError::Backend {
+                operation: "batched window",
+                message: format!("attn_prep_multi: {}", error.describe()),
+            })?;
         let attended_buf = step.rows.attn_out();
         let attended_f32 = bytes_range(attended_buf, n * width * F32)?;
         multi_row_attend_dispatch(
@@ -346,6 +359,8 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
             self.1.cascade_shared_prefix,
             step.kv_transform,
             slot,
+            window,
+            ring,
             n,
             resolved.row_splits,
             resolved.scale,
@@ -1291,6 +1306,7 @@ impl LoopStep<'_> {
             &self.rows.core.normed_q8,
             h,
             self.shape.eps,
+            self.softcap,
             positions,
             samplers,
             sampler_vocab,

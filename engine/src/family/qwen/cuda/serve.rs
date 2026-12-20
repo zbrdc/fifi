@@ -902,6 +902,7 @@ pub(crate) fn start_muse_glimmer(
                 .funded_sessions()
                 .unwrap_or(crate::family::seq_plan::GLOBAL_SESSION_TARGET);
             let session_reserve = step.pooled_session_reserve(funded)?;
+            let batched_window = step.can_batch_window();
             let card = CardDevice::new_for_shape(step, &gguf, vocab, hidden, session_reserve)?;
             announce(u32::try_from(rows).unwrap_or(u32::MAX));
             let (pooled, session) = pooled_reuse_gguf_disk(
@@ -922,7 +923,7 @@ pub(crate) fn start_muse_glimmer(
                 numeric_path,
             )?;
             eprintln!(
-                "{MUSE_GLIMMER_ARCH} cuda: ready in {:.1} s; kv={kv_fmt} gqa_group={gqa_group} head_dim={head_dim} softcap={:?} logit_scale={:?} pooled card step (up to {funded} sessions, prefix_reuse={prefix_reuse}) serves {rows} positions",
+                "{MUSE_GLIMMER_ARCH} cuda: ready in {:.1} s; kv={kv_fmt} gqa_group={gqa_group} head_dim={head_dim} softcap={:?} logit_scale={:?} pooled card step (up to {funded} sessions, batched_window={batched_window}, prefix_reuse={prefix_reuse}) serves {rows} positions",
                 began.elapsed().as_secs_f64(),
                 spec.final_logit_softcapping,
                 spec.logit_scale,

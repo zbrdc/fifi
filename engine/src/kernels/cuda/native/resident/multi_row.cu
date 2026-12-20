@@ -14,10 +14,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "abi.h"
-#include "device.h"
-#include "resident/gdn_delta_ieee.cuh"
-#include "resident/multi_row.h"
+#include "../abi.h"
+#include "../device.h"
+#include "gdn_delta_ieee.cuh"
+#include "../resident/multi_row.h"
 
 namespace {
 
@@ -172,14 +172,13 @@ struct PrepMulti {
 // dimension. The position word and the status word are the row's own. kNorm = false is the same
 // kernel for a layer whose query and key heads are not normalized: the rope turns the projection
 // as it is. The kNorm = true instance is the kernel above unchanged.
-template <bool kNorm>
+template <int D, bool kNorm>
 __global__ void attn_prep_multi_k(PrepMulti a) {
-    constexpr int D = kHeadDim;
     __shared__ float x[D];
     const int head = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
     const char *step = (const char *)a.rows[t].step;
     const long long first = *(const int *)(step + INFERENCE_CUDA_STEP_POS_OFFSET);
-    if (first < 0 || first + 1 > a.rows[t].cells) {
+    if (first < 0 || first + 1 > kMaxCells) {
         if (blockIdx.x == 0 && threadIdx.x == 0)
             atomicOr((int *)(step + INFERENCE_CUDA_STEP_STATUS_OFFSET), kStatusInvalidStepState);
         if (head < a.n_head) a.q[((size_t)t * a.n_head + head) * D + d] = __int_as_float(0x7fc00000);
@@ -313,11 +312,15 @@ extern "C" int inference_cuda_attn_prep_multi_launch(const inference_cuda_attn_p
         if (a == NULL || stream == NULL || a->proj == NULL ||
             (a->q_norm == NULL) != (a->k_norm == NULL) ||
             a->k_rows == NULL || a->v_rows == NULL || a->q == NULL || a->rows == NULL ||
-            !rows_ok(a->n) || a->head_dim != kHeadDim || a->n_head < 1 || a->n_head > kMaxHeads ||
-            a->n_kv_head < 1 || a->n_kv_head > kMaxKvHeads || a->n_rot < 2 || a->n_rot > kHeadDim ||
-            (a->n_rot & (a->n_rot - 1)) != 0 || a->cells < 1 || a->cells > kMaxCells ||
+            !rows_ok(a->n) || (a->head_dim != 128 && a->head_dim != kHeadDim) ||
+            a->n_head < 1 || a->n_head > kMaxHeads || a->n_kv_head < 1 ||
+            a->n_kv_head > kMaxKvHeads ||
+            (a->n_rot != 0 &&
+             (a->n_rot < 2 || a->n_rot > a->head_dim || (a->n_rot & (a->n_rot - 1)) != 0)) ||
+            a->cells < 1 || a->cells > kMaxCells ||
             !isfinite(a->eps) || !(a->eps > 0.0f) || !isfinite(a->rope_base) || !(a->rope_base > 1.0f) ||
-            (long long)a->ld < ((long long)a->n_head * 2 + (long long)a->n_kv_head * 2) * kHeadDim ||
+            (long long)a->ld <
+                ((long long)a->n_head * 2 + (long long)a->n_kv_head * 2) * a->head_dim ||
             !aligned(a->proj, 4) || (a->q_norm != NULL && !aligned(a->q_norm, 4)) ||
             (a->k_norm != NULL && !aligned(a->k_norm, 4)) ||
             !aligned(a->q, 16) || !aligned(a->k_rows, 16) || !aligned(a->v_rows, 16) ||
@@ -330,12 +333,17 @@ extern "C" int inference_cuda_attn_prep_multi_launch(const inference_cuda_attn_p
                        (const float *)a->inv_freq};
         /* A null norm pair selects the instance without the per-head RMS norm. The branch is on
          * the host, so each instance is compiled as the kernel it is. */
-        if (a->q_norm)
-            attn_prep_multi_k<true>
-                <<<dim3(a->n_head + 2 * a->n_kv_head, a->n), kHeadDim, 0, (cudaStream_t)stream>>>(k);
-        else
-            attn_prep_multi_k<false>
-                <<<dim3(a->n_head + 2 * a->n_kv_head, a->n), kHeadDim, 0, (cudaStream_t)stream>>>(k);
+        const dim3 grid(a->n_head + 2 * a->n_kv_head, a->n);
+        if (a->head_dim == 128) {
+            if (a->q_norm)
+                attn_prep_multi_k<128, true><<<grid, 128, 0, (cudaStream_t)stream>>>(k);
+            else
+                attn_prep_multi_k<128, false><<<grid, 128, 0, (cudaStream_t)stream>>>(k);
+        } else if (a->q_norm) {
+            attn_prep_multi_k<256, true><<<grid, 256, 0, (cudaStream_t)stream>>>(k);
+        } else {
+            attn_prep_multi_k<256, false><<<grid, 256, 0, (cudaStream_t)stream>>>(k);
+        }
         Failure failure;
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);
@@ -351,16 +359,17 @@ namespace {
 // the position word and the status word are the row's own; the value is rounded to nearest even,
 // as the single-sequence attn_prep rounds the rows it appends to an fp16 cache.
 __global__ void kv16_append_multi_k(const float *k, const float *v, const inference_cuda_kv_row *rows,
-                                    int n_kv_head, int head_dim) {
+                                    int n_kv_head, int head_dim, int ring) {
     const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
     const char *step = (const char *)rows[t].step;
     const long long pos = *(const int *)(step + INFERENCE_CUDA_STEP_POS_OFFSET);
-    if (pos < 0 || pos >= rows[t].cells) {
+    if (pos < 0 || (ring == 0 && pos >= rows[t].cells)) {
         if (h == 0 && d == 0) atomicOr((int *)(step + INFERENCE_CUDA_STEP_STATUS_OFFSET), kStatusInvalidStepState);
         return;
     }
+    const size_t cell = ring > 0 ? (size_t)(pos % ring) : (size_t)pos;
     const size_t src = ((size_t)t * n_kv_head + h) * head_dim + d;
-    const size_t dst = ((size_t)pos * n_kv_head + h) * head_dim + d;
+    const size_t dst = ((cell * n_kv_head + h) * head_dim + d);
     ((__half *)rows[t].k_codes)[dst] = __float2half_rn(k[src]);
     ((__half *)rows[t].v_codes)[dst] = __float2half_rn(v[src]);
 }
@@ -374,11 +383,12 @@ extern "C" int inference_cuda_kv16_append_multi_launch(const inference_cuda_kv16
         if (a == NULL || stream == NULL || a->k == NULL || a->v == NULL || a->rows == NULL ||
             !rows_ok(a->n) || a->n_kv_head < 1 || a->n_kv_head > kMaxKvHeads || a->head_dim < 32 ||
             a->head_dim > 1024 || a->head_dim % 32 != 0 || a->cells < 1 || a->cells > kMaxCells ||
+            a->ring < 0 || a->ring > a->cells ||
             !aligned(a->k, 4) || !aligned(a->v, 4) || !aligned(a->rows, 8)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         kv16_append_multi_k<<<dim3(a->n_kv_head, a->n), a->head_dim, 0, (cudaStream_t)stream>>>(
-            (const float *)a->k, (const float *)a->v, a->rows, a->n_kv_head, a->head_dim);
+            (const float *)a->k, (const float *)a->v, a->rows, a->n_kv_head, a->head_dim, a->ring);
         Failure failure;
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);
