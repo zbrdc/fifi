@@ -270,6 +270,15 @@ pub(crate) mod moe_heat_gpu;
 )]
 pub(crate) mod peer_tier;
 #[cfg(feature = "native-cuda")]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "shared Gemma-family PLE execution block consumed by GemmaStep toward Bolt E4B migration"
+    )
+)]
+pub(crate) mod ple_gemma;
+#[cfg(feature = "native-cuda")]
 pub(crate) mod pooled_host;
 /// Prefill geometry flags: the strict value parsers and the fixed-geometry route check that
 /// the routes of a family share.

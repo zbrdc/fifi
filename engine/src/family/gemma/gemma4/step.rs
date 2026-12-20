@@ -36,6 +36,7 @@ use crate::family::step::device_step::RowsDeviceStep;
 use crate::family::step::ffn;
 use crate::family::step::head::{Head, HeadWeight};
 use crate::family::step::layout::{AttentionSpec, KV_INT8_G32, SlidingWindow, StepStateLayout};
+use crate::family::step::ple_gemma::{GemmaPle, GemmaPleConfig};
 use crate::family::step::recipe::{Forward, Layer, Mixer, Model, Site, Stage, Walk};
 use crate::family::step::rows::{Cuda, Norm, Out, Rows, StepIo, q8};
 use crate::family::step::scratch::{Alloc, Core, OnDevice, Widths};
@@ -88,6 +89,8 @@ pub(crate) struct Geometry {
     pub(crate) eps: f32,
     /// `cap * tanh(logit / cap)` on every logit.
     pub(crate) logit_softcap: Option<f32>,
+    /// Per-layer input width (e.g. `256` on Bolt E4B), or `None` when layers omit PLE.
+    pub(crate) ple_dim: Option<usize>,
     /// One entry per layer. Physical layers allocate attention slots in order; layers with
     /// `kv_source` set reuse their source layer's physical slot.
     pub(crate) layers: Vec<Attention>,
@@ -141,6 +144,9 @@ impl Geometry {
     /// The recipe of this geometry: one visit per layer, sharing physical attention slots when
     /// `kv_source` is set. Invalid `kv_source` topologies keep sequential placeholder slots here
     /// and are rejected by `check()` and `layout_with_format()` via `physical_slots()`.
+    /// When `ple_dim` is `Some`, `Site::PostNorm` sets `scale: None` so `GemmaStep::input_rows`
+    /// applies `blk.{layer}.layer_output_scale.weight` after the PLE residual add; `GemmaStep::new`
+    /// loads those scales and validates the PLE tensors via `GemmaPle::new`.
     pub(crate) fn recipe(&self) -> Vec<Layer> {
         let slots = self
             .physical_slots()
@@ -156,7 +162,7 @@ impl Geometry {
                     norms: [Some(blk("attn_norm")), Some(blk("ffn_norm"))],
                     site: Site::PostNorm {
                         post: [blk("post_attention_norm"), blk("post_ffw_norm")],
-                        scale: Some(blk("layer_output_scale")),
+                        scale: self.ple_dim.is_none().then(|| blk("layer_output_scale")),
                         eps: None,
                     },
                     mixer: Mixer::Attend {
@@ -268,6 +274,10 @@ impl Geometry {
                 )));
             }
         }
+        if let Some(dim) = self.ple_dim {
+            GemmaPleConfig::canonical(self.layers.len(), hidden, dim, vocab, CHUNK, self.eps)
+                .check(FAMILY)?;
+        }
         self.physical_slots()?;
         Ok(())
     }
@@ -311,6 +321,8 @@ pub(crate) struct GemmaStep {
     up: DeviceBuffer,
     act: DeviceBuffer,
     act_q8: DeviceBuffer,
+    /// Optional per-layer input block (Bolt E4B) executed inside `Model::enter` / `input_rows`.
+    ple: Option<GemmaPle>,
     /// Whether the projections take their f32 routes.
     exact: Cell<bool>,
     /// The rows of every chunk whose residual a tap records, and those residuals.
@@ -383,7 +395,10 @@ impl GemmaStep {
                 proj: hidden,
                 conv: hidden,
                 read: hidden,
-                product: [hidden, ffn, q_width].into_iter().max().unwrap_or(0),
+                product: [hidden, ffn, q_width, geometry.ple_dim.unwrap_or(0)]
+                    .into_iter()
+                    .max()
+                    .unwrap_or(0),
                 vocab: geometry.vocab,
                 fixup: ctx.gemm_q_fixup_bytes()?,
             },
@@ -416,16 +431,40 @@ impl GemmaStep {
         let ones = floats(head_dim)?;
         ones.write_at(&stream, 0, &f32_bytes(&vec![1.0; head_dim]))?;
         let io = io_of(family, &ctx, &stream, &weights, &core, false);
+        let scale_names: Vec<String> = if geometry.ple_dim.is_some() {
+            (0..geometry.layers.len())
+                .map(|layer| format!("blk.{layer}.layer_output_scale.weight"))
+                .collect()
+        } else {
+            recipe
+                .iter()
+                .flat_map(Layer::tensors)
+                .filter(|name| name.ends_with("layer_output_scale.weight"))
+                .collect()
+        };
         let mut scales = HashMap::new();
-        for name in recipe
-            .iter()
-            .flat_map(Layer::tensors)
-            .filter(|name| name.ends_with("layer_output_scale.weight"))
-        {
+        for name in scale_names {
             let mut bytes = [0_u8; 4];
-            io.raw(&name)?.buffer().read_at(&stream, 0, &mut bytes)?;
+            let range = io.raw(&name)?;
+            range
+                .buffer()
+                .read_at(&stream, range.offset(), &mut bytes)?;
             scales.insert(name, f32::from_le_bytes(bytes));
         }
+        let ple = geometry
+            .ple_dim
+            .map(|dim| {
+                let cfg = GemmaPleConfig::canonical(
+                    geometry.layers.len(),
+                    hidden,
+                    dim,
+                    geometry.vocab,
+                    CHUNK,
+                    geometry.eps,
+                );
+                GemmaPle::new(family, &io, cfg)
+            })
+            .transpose()?;
         // `a` borrows `ctx` for the scratch in the literal.
         let ctx_copy = Rc::clone(&ctx);
         Ok(Self {
@@ -455,6 +494,7 @@ impl GemmaStep {
             up: floats(CHUNK * ffn)?,
             act: floats(CHUNK * ffn)?,
             act_q8: a.zeroed(q8(ffn, CHUNK))?,
+            ple,
             exact: Cell::new(false),
             trace: RefCell::new(None),
         })
@@ -476,8 +516,40 @@ impl GemmaStep {
     }
 
     /// Runs the f32 embedding rows of one chunk, whose first row sits at `pos0`, through every
-    /// layer.
+    /// layer. Refuses steps with per-layer inputs, which require [`Self::run_tokens`].
     pub(crate) fn run(&mut self, rows: &[f32], pos0: usize) -> Result<(), EngError> {
+        if self.ple.is_some() {
+            return Err(EngError::BadRequest(format!(
+                "{}: per-layer inputs require token ids via run_tokens",
+                self.family
+            )));
+        }
+        let n = self.check_chunk_bounds(rows, pos0)?;
+        self.run_checked(rows, n, pos0)
+    }
+
+    /// Runs `tokens` and their f32 embedding rows starting at `pos0` through every layer.
+    pub(crate) fn run_tokens(
+        &mut self,
+        tokens: &[u32],
+        rows: &[f32],
+        pos0: usize,
+    ) -> Result<(), EngError> {
+        let n = self.check_chunk_bounds(rows, pos0)?;
+        if let Some(ple) = &self.ple {
+            if tokens.len() != n {
+                return Err(EngError::BadRequest(format!(
+                    "{}: got {} token ids for {n} embedding rows",
+                    self.family,
+                    tokens.len()
+                )));
+            }
+            ple.upload_tokens(&self.stream, tokens)?;
+        }
+        self.run_checked(rows, n, pos0)
+    }
+
+    fn check_chunk_bounds(&self, rows: &[f32], pos0: usize) -> Result<usize, EngError> {
         let hidden = self.geometry.hidden;
         if rows.is_empty() || !rows.len().is_multiple_of(hidden) || rows.len() / hidden > CHUNK {
             return Err(EngError::BadRequest(format!(
@@ -486,12 +558,16 @@ impl GemmaStep {
             )));
         }
         let n = rows.len() / hidden;
-        if pos0 + n > self.cells {
+        if pos0.checked_add(n).is_none_or(|end| end > self.cells) {
             return Err(EngError::ContextLimit(format!(
                 "{}: {n} rows at position {pos0} exceed the {} cached positions",
                 self.family, self.cells
             )));
         }
+        Ok(n)
+    }
+
+    fn run_checked(&mut self, rows: &[f32], n: usize, pos0: usize) -> Result<(), EngError> {
         // The block must stay valid for `step_begin` (`kv_len == pos + 1`); the attention kernel's
         // row `t` then sees `kv_len + t` keys, its own at `pos0 + t` included.
         let params = StepParams::new(0, pos0 as i32)?;
@@ -716,6 +792,17 @@ impl GemmaStep {
         self.rings.len()
     }
 
+    fn record_trace(&self) -> Result<(), EngError> {
+        let mut trace = self.trace.borrow_mut();
+        let Some((rows, outputs)) = trace.as_mut() else {
+            return Ok(());
+        };
+        let mut bytes = vec![0_u8; *rows * self.geometry.hidden * 4];
+        self.core.resid[self.core.cur.get()].read_at(&self.stream, 0, &mut bytes)?;
+        outputs.push(f32_values(&bytes));
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn slot_kv_bytes(&self, slot: usize) -> Result<(Vec<u8>, Vec<u8>), EngError> {
         let key = self.state.key_buffer(slot)?;
@@ -798,17 +885,42 @@ impl Model for GemmaStep {
         self.attend(visit, slot, n, p0)
     }
 
-    fn tap(&self, _visit: usize, half: Half, stage: Stage) -> Result<(), EngError> {
-        let mut trace = self.trace.borrow_mut();
-        if half != Half::Forward || stage != Stage::Apply {
-            return Ok(());
+    fn enter(&self, visit: usize, n: usize, _p0: usize) -> Result<(), EngError> {
+        if visit == 0
+            && let Some(ple) = &self.ple
+        {
+            let io = self.step_io(self.exact.get());
+            ple.begin_chunk(
+                &io,
+                &self.core.resid[self.core.cur.get()],
+                &self.core.normed_q8,
+                n,
+            )?;
         }
-        let Some((rows, outputs)) = trace.as_mut() else {
+        Ok(())
+    }
+
+    fn input_rows(&self, visit: usize, n: usize, _p0: usize) -> Result<(), EngError> {
+        let Some(ple) = &self.ple else {
             return Ok(());
         };
-        let mut bytes = vec![0_u8; *rows * self.geometry.hidden * 4];
-        self.core.resid[self.core.cur.get()].read_at(&self.stream, 0, &mut bytes)?;
-        outputs.push(f32_values(&bytes));
+        let io = self.step_io(self.exact.get());
+        let output_scale = self.scalar(&format!("blk.{visit}.layer_output_scale.weight"))?;
+        ple.apply_layer(
+            &io,
+            visit,
+            n,
+            &self.core,
+            self.params.range(OFFSET_STATUS, 4)?,
+            output_scale,
+        )?;
+        self.record_trace()
+    }
+
+    fn tap(&self, _visit: usize, half: Half, stage: Stage) -> Result<(), EngError> {
+        if self.ple.is_none() && half == Half::Forward && stage == Stage::Apply {
+            self.record_trace()?;
+        }
         Ok(())
     }
 }
@@ -838,6 +950,10 @@ impl crate::family::step::device_step::RowsStep for GemmaStep {
 
     fn run(&mut self, rows: &[f32], pos0: usize) -> Result<(), EngError> {
         GemmaStep::run(self, rows, pos0)
+    }
+
+    fn run_tokens(&mut self, tokens: &[u32], rows: &[f32], pos0: usize) -> Result<(), EngError> {
+        GemmaStep::run_tokens(self, tokens, rows, pos0)
     }
 
     fn head_row(&self, row: usize) -> Result<(), EngError> {

@@ -66,6 +66,7 @@ fn geometry() -> Geometry {
         vocab: VOCAB,
         eps: EPS,
         logit_softcap: Some(SOFTCAP),
+        ple_dim: None,
         layers: vec![local(32, 16, 256, WINDOW), global(32, 4, 512)],
     }
 }
@@ -86,6 +87,7 @@ fn google_31b() -> Geometry {
         vocab: 262_144,
         eps: 1e-6,
         logit_softcap: Some(30.0),
+        ple_dim: None,
         layers,
     }
 }
@@ -289,6 +291,52 @@ impl Fixture {
                 &mut rng,
                 blk.clone() + "layer_output_scale.weight",
                 1,
+                1.0,
+            );
+            if let Some(dim) = geom.ple_dim {
+                push_dense(
+                    &mut fixture.dense,
+                    &mut rng,
+                    blk.clone() + "inp_gate.weight",
+                    dim,
+                    HIDDEN,
+                );
+                push_dense(
+                    &mut fixture.dense,
+                    &mut rng,
+                    blk.clone() + "proj.weight",
+                    HIDDEN,
+                    dim,
+                );
+                push_norm(
+                    &mut fixture.raw,
+                    &mut rng,
+                    blk.clone() + "post_norm.weight",
+                    HIDDEN,
+                    1.0,
+                );
+                push_dense(
+                    &mut fixture.dense,
+                    &mut rng,
+                    blk.clone() + "ple_token_embd.weight",
+                    VOCAB,
+                    dim,
+                );
+            }
+        }
+        if let Some(dim) = geom.ple_dim {
+            push_dense(
+                &mut fixture.dense,
+                &mut rng,
+                "per_layer_model_proj.weight".to_owned(),
+                geom.layers.len() * dim,
+                HIDDEN,
+            );
+            push_norm(
+                &mut fixture.raw,
+                &mut rng,
+                "per_layer_proj_norm.weight".to_owned(),
+                dim,
                 1.0,
             );
         }
@@ -1116,6 +1164,7 @@ fn shared_kv_geometry_validates_sources_and_omits_k_v_tensors() {
         vocab: VOCAB,
         eps: EPS,
         logit_softcap: Some(SOFTCAP),
+        ple_dim: None,
         layers: vec![l0, g1, shared_of(&l0, 0), shared_of(&g1, 1)],
     };
     let recipe = geom.recipe();
@@ -1170,6 +1219,7 @@ fn shared_kv_layers_reuse_physical_planes_and_match_reference() {
         vocab: VOCAB,
         eps: EPS,
         logit_softcap: Some(SOFTCAP),
+        ple_dim: None,
         layers: vec![l0, g1, shared_of(&l0, 0), shared_of(&g1, 1)],
     };
     let phys_geom = Geometry {
@@ -1253,5 +1303,257 @@ fn shared_kv_layers_reuse_physical_planes_and_match_reference() {
         &want_logits,
         1e-2,
         1e-3,
+    );
+}
+
+#[test]
+fn ple_geometry_validates_dim_and_omits_postnorm_scale() {
+    use crate::family::step::recipe::Site;
+    let l0 = local(32, 16, 256, WINDOW);
+    let g1 = global(32, 4, 512);
+    let geom = Geometry {
+        hidden: HIDDEN,
+        ffn: FFN,
+        vocab: VOCAB,
+        eps: EPS,
+        logit_softcap: Some(SOFTCAP),
+        ple_dim: Some(256),
+        layers: vec![l0, g1, shared_of(&l0, 0), shared_of(&g1, 1)],
+    };
+    geom.check(CELLS).expect("valid PLE geometry");
+    let recipe = geom.recipe();
+    for layer in &recipe {
+        assert!(matches!(
+            layer.site,
+            Site::PostNorm {
+                scale: None,
+                eps: None,
+                ..
+            }
+        ));
+    }
+    for bad_dim in [0, 16, 48, 32_800, 65_568] {
+        let bad = Geometry {
+            ple_dim: Some(bad_dim),
+            ..geom.clone()
+        };
+        assert!(bad.check(CELLS).is_err(), "expected refusal for {bad_dim}");
+    }
+}
+
+fn ple_reference_feed(
+    reference: &mut Reference,
+    geom: &Geometry,
+    token_ids: &[u32],
+    rows: &[f32],
+) -> Vec<Vec<f32>> {
+    let ple_dim = geom.ple_dim.expect("ple_dim");
+    let f = &reference.fixture;
+    let n = token_ids.len();
+    let hidden = geom.hidden;
+    let embed_scale = (hidden as f64).sqrt();
+    let ple_scale = (hidden as f64).recip().sqrt();
+    let id_scale = (ple_dim as f64).sqrt();
+    let combined_scale = std::f64::consts::SQRT_2.recip();
+    let mut xs: Vec<Vec<f64>> = rows
+        .chunks_exact(hidden)
+        .map(|row| row.iter().map(|v| f64::from(*v) * embed_scale).collect())
+        .collect();
+    let ple_planes: Vec<Vec<f64>> = xs
+        .iter()
+        .map(|h1| {
+            matvec(f.dense("per_layer_model_proj.weight"), h1)
+                .into_iter()
+                .map(|v| v * ple_scale)
+                .collect()
+        })
+        .collect();
+    let mut traces = Vec::with_capacity(geom.layers.len());
+    for layer in 0..geom.layers.len() {
+        let attn = &reference.layers[layer];
+        let blk = format!("blk.{layer}.");
+        let name = |suffix: &str| format!("{blk}{suffix}");
+        let d = attn.head_dim;
+        let inv = inv_freq(d, attn.window.is_none());
+        let mut out_rows = Vec::with_capacity(n * hidden);
+        for (t, x) in xs.iter_mut().enumerate() {
+            let pos = reference.fed + t;
+            let xn = rmsnorm(x, Some(f.raw(&name("attn_norm.weight"))));
+            let q = matvec(f.dense(&name("attn_q.weight")), &xn);
+            let mut qh = heads_norm(&q, Some(f.raw(&name("attn_q_norm.weight"))), d);
+            for hq in 0..attn.heads {
+                rope(&mut qh[hq * d..hq * d + d], pos, &inv);
+            }
+            let kv_layer = if let Some(src) = attn.kv_source {
+                src
+            } else {
+                let k = matvec(f.dense(&name("attn_k.weight")), &xn);
+                let v = match attn.window {
+                    Some(_) => matvec(f.dense(&name("attn_v.weight")), &xn),
+                    None => k.clone(),
+                };
+                let mut kh = heads_norm(&k, Some(f.raw(&name("attn_k_norm.weight"))), d);
+                let vh = heads_norm(&v, None, d);
+                for hk in 0..attn.kv_heads {
+                    rope(&mut kh[hk * d..hk * d + d], pos, &inv);
+                }
+                reference.keys[layer][pos] = kv8(&kh);
+                reference.values[layer][pos] = kv8(&vh);
+                layer
+            };
+            let attended = attend(
+                &qh,
+                &reference.keys[kv_layer],
+                &reference.values[kv_layer],
+                pos,
+                attn,
+            );
+            let a = matvec(f.dense(&name("attn_output.weight")), &attended);
+            let post_a = rmsnorm(&a, Some(f.raw(&name("post_attention_norm.weight"))));
+            let x1: Vec<f64> = x.iter().zip(post_a).map(|(v, p)| v + p).collect();
+            let x2n = rmsnorm(&x1, Some(f.raw(&name("ffn_norm.weight"))));
+            let gate = matvec(f.dense(&name("ffn_gate.weight")), &x2n);
+            let up = matvec(f.dense(&name("ffn_up.weight")), &x2n);
+            let act: Vec<f64> = gate
+                .iter()
+                .zip(&up)
+                .map(|(g, u)| gelu_tanh(*g) * u)
+                .collect();
+            let ff = matvec(f.dense(&name("ffn_down.weight")), &act);
+            let post_ff = rmsnorm(&ff, Some(f.raw(&name("post_ffw_norm.weight"))));
+            let r2: Vec<f64> = x1.iter().zip(post_ff).map(|(v, p)| v + p).collect();
+            let ple_slice = &ple_planes[t][layer * ple_dim..(layer + 1) * ple_dim];
+            let ple_nrm = rmsnorm(ple_slice, Some(f.raw("per_layer_proj_norm.weight")));
+            let tbl = f.dense(&name("ple_token_embd.weight"));
+            let tok = token_ids[t] as usize;
+            let ple_mixed: Vec<f64> = ple_nrm
+                .iter()
+                .enumerate()
+                .map(|(c, v)| (v + tbl.value(tok, c) * id_scale) * combined_scale)
+                .collect();
+            let ple_gate = matvec(f.dense(&name("inp_gate.weight")), &r2);
+            let gated: Vec<f64> = ple_gate
+                .iter()
+                .zip(&ple_mixed)
+                .map(|(g, u)| gelu_tanh(*g) * u)
+                .collect();
+            let proj = matvec(f.dense(&name("proj.weight")), &gated);
+            let post_ple = rmsnorm(&proj, Some(f.raw(&name("post_norm.weight"))));
+            let scale = f64::from(f.raw(&name("layer_output_scale.weight"))[0]);
+            *x = r2
+                .iter()
+                .zip(post_ple)
+                .map(|(v, p)| (v + p) * scale)
+                .collect();
+            out_rows.extend(x.iter().map(|v| *v as f32));
+        }
+        traces.push(out_rows);
+    }
+    reference.fed += n;
+    traces
+}
+
+#[test]
+fn ple_and_shared_kv_match_reference() {
+    let Some(ctx) = context() else {
+        return;
+    };
+    let l0 = local(32, 16, 256, WINDOW);
+    let g1 = global(32, 4, 512);
+    let geom = Geometry {
+        hidden: HIDDEN,
+        ffn: FFN,
+        vocab: VOCAB,
+        eps: EPS,
+        logit_softcap: Some(SOFTCAP),
+        ple_dim: Some(256),
+        layers: vec![l0, g1, shared_of(&l0, 0), shared_of(&g1, 1)],
+    };
+    let fixture = Fixture::new_for(23, &geom);
+    let table = fixture.table();
+    let ids = tokens(21);
+    let mut prefill_rows = Vec::new();
+    table.extend_rows(&ids[..20], &mut prefill_rows).unwrap();
+    let mut dec_row = Vec::new();
+    table.extend_rows(&ids[20..21], &mut dec_row).unwrap();
+
+    let mut exact_step = GemmaStep::new(
+        FAMILY,
+        Rc::clone(&ctx),
+        fixture.weights(&ctx),
+        geom.clone(),
+        CELLS,
+    )
+    .expect("exact PLE step");
+    exact_step.set_exact(true);
+    assert!(matches!(
+        exact_step.run(&prefill_rows, 0),
+        Err(EngError::BadRequest(_))
+    ));
+    assert!(matches!(
+        exact_step.run_tokens(&ids[..19], &prefill_rows, 0),
+        Err(EngError::BadRequest(_))
+    ));
+    assert!(matches!(
+        exact_step.run_tokens(&[VOCAB as u32], &dec_row, 0),
+        Err(EngError::BadRequest(_))
+    ));
+    assert!(matches!(
+        exact_step.run_tokens(&[i32::MAX as u32 + 1], &dec_row, 0),
+        Err(EngError::BadRequest(_))
+    ));
+    assert!(matches!(
+        exact_step.run_tokens(&ids[..20], &prefill_rows, CELLS),
+        Err(EngError::ContextLimit(_))
+    ));
+    let mut reference = Reference::new_for(fixture.clone(), &geom);
+    exact_step.trace_next(20);
+    exact_step
+        .run_tokens(&ids[..20], &prefill_rows, 0)
+        .expect("exact prefill");
+    assert_eq!(exact_step.status_word().unwrap(), 0);
+    let dev_prefill = exact_step.take_trace().expect("prefill traces");
+    let ref_prefill = ple_reference_feed(&mut reference, &geom, &ids[..20], &prefill_rows);
+    close_all(
+        "ple shared-kv prefill",
+        &dev_prefill,
+        &ref_prefill,
+        2e-2,
+        1e-3,
+    );
+
+    exact_step.trace_next(1);
+    exact_step
+        .run_tokens(&ids[20..21], &dec_row, 20)
+        .expect("exact decode");
+    assert_eq!(exact_step.status_word().unwrap(), 0);
+    let dev_dec = exact_step.take_trace().expect("decode traces");
+    let ref_dec = ple_reference_feed(&mut reference, &geom, &ids[20..21], &dec_row);
+    close_all("ple shared-kv decode", &dev_dec, &ref_dec, 2e-2, 1e-3);
+    exact_step.head_row(0).expect("head");
+    let want_logits = reference.logits(last_residual(&ref_dec));
+    let exact_dev = GemmaDeviceStep::new(exact_step, fixture.table()).expect("exact device");
+    let exact_logits = logits(&exact_dev);
+    close(
+        "ple shared-kv exact logits",
+        &exact_logits,
+        &want_logits,
+        2e-2,
+        2e-3,
+    );
+
+    // Quantized path (fused gelu_ffn_q8) via RowsDeviceStep::feed_rows / decode_to_logits.
+    let q_step = GemmaStep::new(FAMILY, Rc::clone(&ctx), fixture.weights(&ctx), geom, CELLS)
+        .expect("quantized PLE step");
+    let mut q_dev = GemmaDeviceStep::new(q_step, table).expect("quantized device");
+    q_dev.feed_rows(&ids[..20], 0).expect("device feed_rows");
+    q_dev.decode_to_logits(ids[20], 20).expect("device decode");
+    assert_eq!(q_dev.step.status_word().unwrap(), 0);
+    close(
+        "ple shared-kv quantized logits",
+        &logits(&q_dev),
+        &want_logits,
+        0.1,
+        2e-2,
     );
 }

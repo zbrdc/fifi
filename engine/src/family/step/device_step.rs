@@ -42,6 +42,11 @@ pub(crate) trait RowsStep {
     /// every layer without the output head. The step refuses a span past `state().rows()`: a
     /// decoded row reaches it without the walk's check.
     fn run(&mut self, rows: &[f32], pos0: usize) -> Result<(), EngError>;
+    /// Runs 1..=`chunk_rows` token ids alongside their embedding rows starting at `pos0`.
+    /// Steps with token-conditioned per-layer inputs override this to capture `tokens`.
+    fn run_tokens(&mut self, _tokens: &[u32], rows: &[f32], pos0: usize) -> Result<(), EngError> {
+        self.run(rows, pos0)
+    }
     /// Launches the output head of the chunk just run; the logits of its row `row` land in
     /// `core().logits`.
     fn head_row(&self, row: usize) -> Result<(), EngError>;
@@ -121,7 +126,7 @@ impl<S: RowsStep, E: Embedding> ChunkStep for RowsDeviceStep<S, E> {
     fn run_chunk(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError> {
         let rows = self.embedding_rows(tokens)?;
         self.rows.set(tokens.len());
-        self.step.run(&rows, pos0)
+        self.step.run_tokens(tokens, &rows, pos0)
     }
 
     fn check_status(&self) -> Result<(), EngError> {
