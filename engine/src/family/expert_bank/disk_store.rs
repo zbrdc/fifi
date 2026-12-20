@@ -205,10 +205,7 @@ fn crc32c_resume(state: u32, bytes: &[u8]) -> u32 {
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(bytes);
-    h.finalize().into()
+    crate::digest::sha256_bytes(bytes)
 }
 
 /// The twelve identity fields in the fixed namespace order.
@@ -1537,7 +1534,6 @@ pub(crate) fn read_object_verified(
     slot: Slot,
     sink: &mut ChunkSink<'_>,
 ) -> Result<(), DiskMiss> {
-    use sha2::Digest;
     // Same re-assertion as read_unverified_span: the parser's cap does
     // not bind a hand-built Dependency.
     if dep.file_bytes == 0 || dep.file_bytes > OBJECT_BYTE_MAX {
@@ -1558,7 +1554,7 @@ pub(crate) fn read_object_verified(
             dep.id, dep.file_bytes
         )));
     }
-    let mut hasher = sha2::Sha256::new();
+    let mut hasher = crate::digest::FastSha256::new();
     let mut crc_state = 0xffff_ffff;
     let mut done: u64 = 0;
     // An aligned span can be up to SECTOR bytes longer than the wanted
@@ -1600,7 +1596,7 @@ pub(crate) fn read_object_verified(
 pub(crate) struct ObjectWriter {
     file: Option<std::fs::File>,
     path: PathBuf,
-    hasher: sha2::Sha256,
+    hasher: crate::digest::FastSha256,
     crc: u32,
     len: u64,
     attempted_len: u64,
@@ -1619,7 +1615,6 @@ impl Drop for ObjectWriter {
 
 impl ObjectWriter {
     pub(crate) fn write(&mut self, bytes: &[u8]) -> Result<(), DiskMiss> {
-        use sha2::Digest;
         self.attempted_len = self.attempted_len.saturating_add(bytes.len() as u64);
         let file = self
             .file
@@ -1649,7 +1644,6 @@ impl ObjectWriter {
     /// without replacing anything. An object that already holds this name is verified against
     /// the bytes' own length, hash and CRC32C and reused. `billing_engine` is the root's.
     pub(crate) fn finish(mut self, root: &DiskRoot) -> Result<Dependency, DiskMiss> {
-        use sha2::Digest;
         let staged = self.path.clone();
         let byte_hint = self.attempted_len.max(self.len);
         let valid_len = self.len;
@@ -1665,7 +1659,7 @@ impl ObjectWriter {
             file.sync_all()
                 .map_err(|e| DiskMiss::Refused(format!("staging sync: {e}")))?;
             drop(file);
-            let digest: [u8; 32] = self.hasher.clone().finalize().into();
+            let digest: [u8; 32] = self.hasher.clone().finalize();
             let dep = Dependency {
                 id: H64::from_digest(digest),
                 file_bytes: self.len,
@@ -1753,7 +1747,7 @@ impl DiskRoot {
         Ok(ObjectWriter {
             file: Some(file),
             path,
-            hasher: <sha2::Sha256 as sha2::Digest>::new(),
+            hasher: crate::digest::FastSha256::new(),
             crc: 0xffff_ffff,
             len: 0,
             attempted_len: 0,
@@ -1960,11 +1954,10 @@ impl DiskRoot {
     }
 
     pub(crate) fn root_key(&self) -> [u8; 32] {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
+        let mut h = crate::digest::FastSha256::new();
         h.update(b"fifi-kv-root-key-v1\0");
         h.update(self.path.to_string_lossy().as_bytes());
-        h.finalize().into()
+        h.finalize()
     }
 
     fn unlink_or_absent(&self, path: &Path) -> bool {

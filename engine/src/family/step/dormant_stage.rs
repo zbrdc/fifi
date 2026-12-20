@@ -2525,7 +2525,7 @@ impl NvmeSpillFile {
         self.read_requests = self.read_requests.saturating_add(1);
         self.read_amplification_bytes = self.read_amplification_bytes.saturating_add(read_amp);
         let verify_t0 = Instant::now();
-        let actual = Sha256::digest(&buf);
+        let actual = crate::digest::sha256_bytes(&buf);
         self.verify_ns = self
             .verify_ns
             .saturating_add(u64::try_from(verify_t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
@@ -5533,7 +5533,7 @@ fn zero_block_slices_at(
 
 #[cfg(feature = "native-cuda")]
 fn build_verified_payload(kv_rows: Vec<u8>) -> Result<ParkedPayload, EngError> {
-    let digest = Sha256::digest(&kv_rows);
+    let digest = crate::digest::sha256_bytes(&kv_rows);
     let candidate = ParkedPayload {
         state: digest.to_vec(),
         kv_rows,
@@ -5555,7 +5555,7 @@ fn build_verified_payload(kv_rows: Vec<u8>) -> Result<ParkedPayload, EngError> {
 
 #[cfg(feature = "native-cuda")]
 fn verify_payload_digest(payload: &ParkedPayload) -> Result<(), EngError> {
-    let expected = Sha256::digest(&payload.kv_rows);
+    let expected = crate::digest::sha256_bytes(&payload.kv_rows);
     if payload.state.as_slice() != expected.as_slice() {
         return Err(EngError::Checkpoint(
             "dormant_stage: restored block payload failed sha256 verification".to_owned(),

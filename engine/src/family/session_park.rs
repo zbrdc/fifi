@@ -3375,7 +3375,7 @@ fn run_spill_writer(
                         st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
                     }
                 }
-                let digest: [u8; 32] = Sha256::digest(job.bytes.kv_rows.as_slice()).into();
+                let digest: [u8; 32] = crate::digest::sha256_bytes(job.bytes.kv_rows.as_slice());
                 #[cfg(test)]
                 let res = if partial_fail {
                     // Simulate partial write that extended the slab before returning I/O error.
@@ -3690,10 +3690,17 @@ fn verify_run_digests(
     if !parallel_intra_run || slice.len() < 4 || avail < 2 {
         let mut bad_cids = Vec::new();
         let mut locs = Vec::with_capacity(slice.len());
+        let mut prev: Option<(usize, usize, [u8; 32])> = None;
         for item in slice {
             let off = head + (item.slot_idx - first_slot).saturating_mul(stride);
-            let payload = &buf[off..off + item.len];
-            let actual: [u8; 32] = Sha256::digest(payload).into();
+            let actual = match prev {
+                Some((s, l, d)) if s == item.slot_idx && l == item.len => d,
+                _ => {
+                    let d = crate::digest::sha256_bytes(&buf[off..off + item.len]);
+                    prev = Some((item.slot_idx, item.len, d));
+                    d
+                }
+            };
             if actual != item.expected_digest {
                 bad_cids.push(item.chunk_id);
             } else {
@@ -3712,10 +3719,17 @@ fn verify_run_digests(
             handles.push(scope.spawn(move || {
                 let mut locs = Vec::with_capacity(chunk.len());
                 let mut bad = Vec::new();
+                let mut prev: Option<(usize, usize, [u8; 32])> = None;
                 for item in chunk {
                     let off = head + (item.slot_idx - first_slot).saturating_mul(stride);
-                    let payload = &buf[off..off + item.len];
-                    let actual: [u8; 32] = Sha256::digest(payload).into();
+                    let actual = match prev {
+                        Some((s, l, d)) if s == item.slot_idx && l == item.len => d,
+                        _ => {
+                            let d = crate::digest::sha256_bytes(&buf[off..off + item.len]);
+                            prev = Some((item.slot_idx, item.len, d));
+                            d
+                        }
+                    };
                     if actual != item.expected_digest {
                         bad.push(item.chunk_id);
                     } else {
@@ -5218,7 +5232,7 @@ impl FreelistSpillStore {
         };
         #[cfg(not(unix))]
         let (digest_opt, initial_budget_state) = {
-            let d: [u8; 32] = Sha256::digest(bytes.kv_rows.as_slice()).into();
+            let d: [u8; 32] = crate::digest::sha256_bytes(bytes.kv_rows.as_slice());
             if slot_idx >= self.mem_slots.len() {
                 self.mem_slots
                     .resize_with(slot_idx + 1, || vec![0u8; self.slot_stride_bytes]);
@@ -5374,7 +5388,7 @@ impl FreelistSpillStore {
         {
             buf.copy_from_slice(&self.mem_slots[meta.slot_idx][..meta.len]);
         }
-        let actual: [u8; 32] = Sha256::digest(&buf).into();
+        let actual: [u8; 32] = crate::digest::sha256_bytes(&buf);
         if actual != expected_digest {
             drop(_reader_fence);
             self.remove(chunk_id);
@@ -5568,7 +5582,7 @@ impl FreelistSpillStore {
                     let off = (item.slot_idx - first_slot).saturating_mul(stride);
                     let payload = &buf[off..off + item.len];
                     logical_read_bytes = logical_read_bytes.saturating_add(item.len as u64);
-                    let actual: [u8; 32] = Sha256::digest(payload).into();
+                    let actual: [u8; 32] = crate::digest::sha256_bytes(payload);
                     if actual != item.expected_digest {
                         all_bad.push(item.chunk_id);
                     } else {

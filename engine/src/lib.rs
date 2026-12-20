@@ -1,5 +1,6 @@
 pub mod capability;
 mod checkpoint_json;
+pub(crate) mod digest;
 
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub mod cache;
