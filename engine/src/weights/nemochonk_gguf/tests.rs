@@ -285,12 +285,32 @@ fn write_gguf(path: &Path, metadata: &[(String, Value)], tensors: &[FixtureTenso
 
 /// Writes a tiny valid NemoChonk GGUF for admission planner tests.
 pub(crate) fn write_admission_fixture(dir: &Path) -> PathBuf {
-    let geometry = tiny_geometry();
+    write_admission_fixture_with(dir, &tiny_geometry())
+}
+
+/// Writes a tiny GGUF with two MoE blocks so placement can select both resident
+/// and cold layers.
+pub(crate) fn write_admission_two_moe_fixture(dir: &Path) -> PathBuf {
+    let mut geometry = tiny_geometry();
+    geometry.blocks = vec![
+        tiny_block(
+            0,
+            MixerKind::SparseAttention,
+            FfnKind::Moe,
+            DsaSharing::Full,
+        ),
+        tiny_block(1, MixerKind::Gdp, FfnKind::Dense, DsaSharing::Off),
+        tiny_block(2, MixerKind::Gdp, FfnKind::Moe, DsaSharing::Off),
+    ];
+    write_admission_fixture_with(dir, &geometry)
+}
+
+fn write_admission_fixture_with(dir: &Path, geometry: &GgufGeometry) -> PathBuf {
     let path = dir.join("tiny.gguf");
     write_gguf(
         &path,
-        &fixture_metadata(&geometry),
-        &fixture_tensors(&geometry),
+        &fixture_metadata(geometry),
+        &fixture_tensors(geometry),
     );
     path
 }

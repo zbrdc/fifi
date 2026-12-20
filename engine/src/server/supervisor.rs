@@ -497,7 +497,11 @@ impl WorkerSupervisor {
         if let Some((ledger, backend)) = self.resolve_ledger()?
             && ledger.has_cross_process_ledger()
         {
-            let demand = super::admission::plan_runtime_memory_demand(&config.engines[0])?;
+            let budget = super::admission::admission_budget_from_ledger(&ledger, backend);
+            let demand = super::admission::plan_runtime_memory_demand_for_budget(
+                &config.engines[0],
+                budget,
+            )?;
             let dev_domain = ledger.canonical_device_domain();
             let host_domain = ledger.canonical_host_domain();
             let mut requests = Vec::new();
