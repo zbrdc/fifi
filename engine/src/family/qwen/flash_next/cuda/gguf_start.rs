@@ -974,17 +974,50 @@ mod feed_tests {
         let compact = exec
             .score(&mut sess, &req, &std::sync::atomic::AtomicBool::new(false))
             .expect("compact score");
+        let compact_prompt_req = ScoreRequest {
+            include_prompt_logprobs: true,
+            ..req.clone()
+        };
+        let compact_prompt = exec
+            .score(
+                &mut sess,
+                &compact_prompt_req,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .expect("compact prompt score");
+        // `top_n: 6` forces the full-logits reference path (outside compact `top_n <= 5`).
         let full_prompt_req = ScoreRequest {
+            top_n: 6,
             include_prompt_logprobs: true,
             ..req
         };
-        let reference = exec
+        let mut reference = exec
             .score(
                 &mut sess,
                 &full_prompt_req,
                 &std::sync::atomic::AtomicBool::new(false),
             )
             .expect("full logits score");
+        for row in reference.prompt.iter_mut().flatten() {
+            row.top_logprobs.truncate(req.top_n);
+        }
+        for row in &mut reference.continuation {
+            row.top_logprobs.truncate(req.top_n);
+        }
+        assert!(compact_prompt.prompt[0].is_none());
+        let got_prompt: Vec<_> = compact_prompt.prompt[1..]
+            .iter()
+            .map(|r| r.clone().expect("compact prompt row"))
+            .collect();
+        let ref_prompt: Vec<_> = reference.prompt[1..]
+            .iter()
+            .map(|r| r.clone().expect("full prompt row"))
+            .collect();
+        crate::family::scoring::assert_token_scores_close(&got_prompt, &ref_prompt);
+        crate::family::scoring::assert_token_scores_close(
+            &compact_prompt.continuation,
+            &reference.continuation,
+        );
         crate::family::scoring::assert_token_scores_close(
             &compact.continuation,
             &reference.continuation,

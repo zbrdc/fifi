@@ -581,7 +581,8 @@ pub(crate) struct CompactRow {
 
 impl CompactRow {
     /// Turns the compact report into the same per-token record the host reduction builds. The
-    /// caller has already restricted this path to `top_n <= 5` and no prompt logprobs.
+    /// caller has already restricted this path to `top_n <= 5` (including
+    /// `include_prompt_logprobs` from a fresh `fed == 0` cursor).
     pub(crate) fn into_token_score(
         self,
         position: usize,

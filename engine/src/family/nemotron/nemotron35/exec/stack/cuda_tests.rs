@@ -1187,16 +1187,42 @@ fn cuda_executor_compact_score_matches_full_logits() {
     };
     let (mut exec, mut sess) = NemotronExecutor::new(cuda_stack(), vec![2]).unwrap();
     let compact = exec.score(&mut sess, &req, &cancel).expect("compact score");
-    let full_req = ScoreRequest {
+    let mut ref_stack = cuda_stack();
+    let mut ref_stepper = crate::family::stack_score::StackScoreStep(&mut ref_stack);
+    let mut logits =
+        crate::family::session::TokenStepper::logits(&mut ref_stepper, req.prompt[0]).unwrap();
+    let mut ref_prompt = Vec::with_capacity(req.prompt.len() - 1);
+    for (position, &token) in req.prompt.iter().enumerate().skip(1) {
+        ref_prompt.push(
+            crate::family::scoring::score_row(position, &logits, 3, token, req.top_n).unwrap(),
+        );
+        logits = crate::family::session::TokenStepper::logits(&mut ref_stepper, token).unwrap();
+    }
+    let mut reference = Vec::with_capacity(req.continuation.len());
+    for (position, &token) in req.continuation.iter().enumerate() {
+        reference.push(
+            crate::family::scoring::score_row(position, &logits, 3, token, req.top_n).unwrap(),
+        );
+        if position + 1 < req.continuation.len() {
+            logits = crate::family::session::TokenStepper::logits(&mut ref_stepper, token).unwrap();
+        }
+    }
+    assert_eq!(compact.continuation.len(), 2);
+    crate::family::scoring::assert_token_scores_close(&compact.continuation, &reference);
+
+    let with_prompt = ScoreRequest {
         include_prompt_logprobs: true,
         ..req
     };
-    let reference = exec
-        .score(&mut sess, &full_req, &cancel)
-        .expect("full score");
-    assert_eq!(compact.continuation.len(), 2);
-    crate::family::scoring::assert_token_scores_close(
-        &compact.continuation,
-        &reference.continuation,
-    );
+    let scored_prompt = exec
+        .score(&mut sess, &with_prompt, &cancel)
+        .expect("compact prompt score");
+    assert_eq!(scored_prompt.prompt.len(), with_prompt.prompt.len());
+    assert!(scored_prompt.prompt[0].is_none());
+    let got_prompt: Vec<_> = scored_prompt.prompt[1..]
+        .iter()
+        .map(|row| row.clone().expect("prompt row"))
+        .collect();
+    crate::family::scoring::assert_token_scores_close(&got_prompt, &ref_prompt);
+    crate::family::scoring::assert_token_scores_close(&scored_prompt.continuation, &reference);
 }

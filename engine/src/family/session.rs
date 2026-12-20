@@ -93,16 +93,18 @@ pub(crate) trait TokenStepper {
     /// - **Side-effect-free fallback**: returning `Ok(None)` must leave stepper and device state
     ///   completely untouched so the caller can fall back cleanly to [`Self::compact_row`].
     /// - **Teacher-forcing & implicit position metadata**: position is implicit in feed order;
-    ///   `inputs[0]` is the last prompt token (after any prefix fed via `feed_rows`), `inputs[i]`
-    ///   precedes `selected[i]`, and row `i` scores `selected[i]`.
+    ///   `inputs[0]` is `prompt[0]` when scoring `include_prompt_logprobs` from `fed == 0`, or the
+    ///   last prompt token (after any prefix fed via `feed_rows`) for continuation-only scoring;
+    ///   `inputs[i]` precedes `selected[i]`, and row `i` scores `selected[i]`.
     /// - **Causal masking & recurrent-state order**: row `i` may attend only to positions `<= i`
     ///   (never future tokens in the batch), and recurrent/GDN state must evolve in the exact
     ///   order of `inputs.len()` serial steps.
     /// - **Cancellation & session ownership**: on `Err` or cancellation, callers treat the
     ///   session as dirty and invoke the owning reset path rather than returning uncleared state.
     /// - **Path separation & resource backing**: reserved for compact 60-byte scoring
-    ///   (`!include_prompt_logprobs && top_n <= 5`), never conflated with full-row `logits`, with
-    ///   batch scratch governed by shared execution, `TierPlan`, and `ResourceLedger` contracts.
+    ///   (`top_n <= 5`, including `include_prompt_logprobs` from a fresh `fed == 0` cursor), never
+    ///   conflated with full-row `logits`, with batch scratch governed by shared execution,
+    ///   `TierPlan`, and `ResourceLedger` contracts.
     fn compact_rows_batch(
         &mut self,
         _inputs: &[u32],

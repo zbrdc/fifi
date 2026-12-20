@@ -1441,6 +1441,33 @@ macro_rules! impl_serial_score {
 #[allow(unused_imports)]
 pub(crate) use impl_serial_score;
 
+fn compact_score_pairs<'a>(
+    request: &'a ScoreRequest,
+    prompt_scored: usize,
+) -> (Vec<u32>, std::borrow::Cow<'a, [u32]>) {
+    let total_scored = prompt_scored + request.continuation.len();
+    if request.include_prompt_logprobs {
+        let mut ins = Vec::with_capacity(total_scored);
+        let mut sels = Vec::with_capacity(total_scored);
+        if request.continuation.is_empty() {
+            ins.extend_from_slice(&request.prompt[..prompt_scored]);
+        } else {
+            ins.extend_from_slice(&request.prompt);
+            ins.extend_from_slice(&request.continuation[..request.continuation.len() - 1]);
+        }
+        sels.extend_from_slice(&request.prompt[1..]);
+        sels.extend_from_slice(&request.continuation);
+        (ins, std::borrow::Cow::Owned(sels))
+    } else if !request.continuation.is_empty() {
+        let mut ins = Vec::with_capacity(request.continuation.len());
+        ins.push(request.prompt[request.prompt.len() - 1]);
+        ins.extend_from_slice(&request.continuation[..request.continuation.len() - 1]);
+        (ins, std::borrow::Cow::Borrowed(&request.continuation))
+    } else {
+        (Vec::new(), std::borrow::Cow::Borrowed(&[]))
+    }
+}
+
 /// Scores one prepared serial session through its existing [`TokenStepper`]. Validates the
 /// request length, sets the request budget, checks cancellation before feeding any prompt token,
 /// and runs the prompt/continuation row walk so every serial executor shares one scoring contract.
@@ -1467,52 +1494,59 @@ pub(crate) fn score_serial_rows(
     if cancel.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(EngError::BadRequest("score: cancelled".into()));
     }
-    if !request.include_prompt_logprobs && request.top_n <= 5 && step.supports_compact_scoring() {
+    if request.top_n <= 5 && step.supports_compact_scoring() {
         let request_started = std::time::Instant::now();
         let prompt_started = std::time::Instant::now();
-        let prefix_len = request.prompt.len() - 1;
-        let fed = step.fed();
-        if fed > prefix_len {
-            return Err(EngError::BadRequest(format!(
-                "score: session cursor ({fed}) exceeds prompt prefix ({prefix_len})"
-            )));
-        }
-        if fed < prefix_len {
-            step.feed_rows(&request.prompt[fed..prefix_len])?;
-        }
+        let prompt_scored = if request.include_prompt_logprobs {
+            let fed = step.fed();
+            if fed != 0 {
+                return Err(EngError::BadRequest(format!(
+                    "score: include_prompt_logprobs requires fresh session cursor 0, got {fed}"
+                )));
+            }
+            request.prompt.len() - 1
+        } else {
+            let prefix_len = request.prompt.len() - 1;
+            let fed = step.fed();
+            if fed > prefix_len {
+                return Err(EngError::BadRequest(format!(
+                    "score: session cursor ({fed}) exceeds prompt prefix ({prefix_len})"
+                )));
+            }
+            if fed < prefix_len {
+                step.feed_rows(&request.prompt[fed..prefix_len])?;
+            }
+            0
+        };
         let prompt_elapsed = prompt_started.elapsed();
         let prefill_ns = prompt_elapsed.as_nanos() as u64;
         let prompt_ms = prompt_elapsed.as_secs_f64() * 1e3;
         let cont_started = std::time::Instant::now();
-        let mut compact_rows = Vec::with_capacity(request.continuation.len());
+        let total_scored = prompt_scored + request.continuation.len();
+        let mut compact_rows = Vec::with_capacity(total_scored);
         let mut batches = 0usize;
         let mut synchronizations = 0usize;
         let mut readback_bytes = 0usize;
-        if request.continuation.len() > 1 && step.compact_batch_size() > 1 {
-            // Teacher-forcing alignment: position `i` scores `continuation[i]` from the row that
-            // follows `inputs[i]`, where `inputs[0]` is the last prompt token.
-            let mut inputs = Vec::with_capacity(request.continuation.len());
-            inputs.push(request.prompt[request.prompt.len() - 1]);
-            inputs.extend_from_slice(&request.continuation[..request.continuation.len() - 1]);
-            if inputs.len() != request.continuation.len() {
-                return Err(EngError::BadRequest(
-                    "score: compact batch input/continuation length mismatch".into(),
-                ));
-            }
+        // Teacher-forcing alignment: position `i` scores `selected[i]` from the row following
+        // `inputs[i]`. When `include_prompt_logprobs` is set, score prompt positions `1..P` and
+        // continuation positions `0..C` in one contiguous compact pass (`60 B/tok` instead of
+        // full-vocabulary logits rows, reusing `compact_rows_batch` across the prompt too).
+        let (inputs, selected) = compact_score_pairs(request, prompt_scored);
+        if inputs.len() != selected.len() || selected.len() != total_scored {
+            return Err(EngError::BadRequest(
+                "score: compact input/selected length mismatch".into(),
+            ));
+        }
+        if total_scored > 1 && step.compact_batch_size() > 1 {
             let mut off = 0usize;
-            while off < request.continuation.len() {
+            while off < total_scored {
                 if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                     return Err(EngError::BadRequest("score: cancelled".into()));
                 }
-                let rem = request.continuation.len() - off;
+                let rem = total_scored - off;
                 let chunk_len = step.compact_batch_size().clamp(1, rem);
                 let in_chunk = &inputs[off..off + chunk_len];
-                let sel_chunk = &request.continuation[off..off + chunk_len];
-                if in_chunk.len() != sel_chunk.len() {
-                    return Err(EngError::BadRequest(
-                        "score: compact batch input/selected chunk length mismatch".into(),
-                    ));
-                }
+                let sel_chunk = &selected[off..off + chunk_len];
                 if chunk_len >= 2
                     && let Some(rows) =
                         step.compact_rows_batch(in_chunk, sel_chunk, sampler_vocab)?
@@ -1528,12 +1562,12 @@ pub(crate) fn score_serial_rows(
                     readback_bytes =
                         readback_bytes.saturating_add(sel_chunk.len().saturating_mul(60));
                 } else {
-                    for (&input, &selected) in in_chunk.iter().zip(sel_chunk.iter()) {
+                    for (&input, &sel) in in_chunk.iter().zip(sel_chunk.iter()) {
                         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
                             return Err(EngError::BadRequest("score: cancelled".into()));
                         }
                         compact_rows.push(
-                            step.compact_row(input, selected, sampler_vocab)?
+                            step.compact_row(input, sel, sampler_vocab)?
                                 .ok_or_else(|| {
                                     EngError::BadRequest(
                                         "score: compact scoring is unavailable after its capability was reported"
@@ -1547,52 +1581,40 @@ pub(crate) fn score_serial_rows(
                 }
                 off += chunk_len;
             }
-        } else if let Some(&first) = request.continuation.first() {
-            let mut row = Some(
-                step.compact_row(
-                    request.prompt[request.prompt.len() - 1],
-                    first,
-                    sampler_vocab,
-                )?
-                .ok_or_else(|| {
-                    EngError::BadRequest(
+        } else {
+            for (&input, &sel) in inputs.iter().zip(selected.iter()) {
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(EngError::BadRequest("score: cancelled".into()));
+                }
+                compact_rows.push(step.compact_row(input, sel, sampler_vocab)?.ok_or_else(
+                    || {
+                        EngError::BadRequest(
                         "score: compact scoring is unavailable after its capability was reported"
                             .into(),
                     )
-                })?,
-            );
-            synchronizations += 1;
-            readback_bytes = readback_bytes.saturating_add(60);
-            for (position, &token) in request.continuation.iter().enumerate() {
-                let current = row.take().ok_or_else(|| {
-                    EngError::BadRequest("score: compact row went missing".into())
-                })?;
-                compact_rows.push(current);
-                if let Some(&next) = request.continuation.get(position + 1) {
-                    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                        return Err(EngError::BadRequest("score: cancelled".into()));
-                    }
-                    row = Some(step.compact_row(token, next, sampler_vocab)?.ok_or_else(|| {
-                        EngError::BadRequest(
-                            "score: compact scoring is unavailable after its capability was reported"
-                                .into(),
-                        )
-                    })?);
-                    synchronizations += 1;
-                    readback_bytes = readback_bytes.saturating_add(60);
-                }
+                    },
+                )?);
+                synchronizations += 1;
+                readback_bytes = readback_bytes.saturating_add(60);
             }
         }
         let cont_elapsed = cont_started.elapsed();
         let row_ns = cont_elapsed.as_nanos() as u64;
         let continuation_ms = cont_elapsed.as_secs_f64() * 1e3;
         let post_started = std::time::Instant::now();
-        let mut continuation = Vec::with_capacity(compact_rows.len());
-        for (position, (current, &token)) in compact_rows
-            .into_iter()
-            .zip(request.continuation.iter())
-            .enumerate()
-        {
+        let mut iter = compact_rows.into_iter();
+        let mut prompt = vec![None; request.prompt.len()];
+        for (idx, &token) in request.prompt[1..].iter().enumerate().take(prompt_scored) {
+            let current = iter.next().ok_or_else(|| {
+                EngError::BadRequest("score: compact prompt row went missing".into())
+            })?;
+            prompt[idx + 1] = Some(current.into_token_score(idx + 1, token, request.top_n)?);
+        }
+        let mut continuation = Vec::with_capacity(request.continuation.len());
+        for (position, &token) in request.continuation.iter().enumerate() {
+            let current = iter.next().ok_or_else(|| {
+                EngError::BadRequest("score: compact continuation row went missing".into())
+            })?;
             continuation.push(current.into_token_score(position, token, request.top_n)?);
         }
         let post_elapsed = post_started.elapsed();
@@ -1600,7 +1622,7 @@ pub(crate) fn score_serial_rows(
         let host_post_ms = post_elapsed.as_secs_f64() * 1e3;
         let profile = crate::family::scoring::take_score_profile();
         tracing::info!(
-            rows = request.continuation.len().max(profile.rows as usize),
+            rows = total_scored.max(profile.rows as usize),
             batches,
             readback_bytes,
             synchronizations,
@@ -1623,13 +1645,19 @@ pub(crate) fn score_serial_rows(
         return ScoreOutput::from_records(
             request.prompt.len(),
             request.continuation.len(),
-            vec![None; request.prompt.len()],
+            prompt,
             continuation,
         );
     }
     let top_n = request.top_n;
     let mut prompt = vec![None; request.prompt.len()];
     let mut row = if request.include_prompt_logprobs {
+        let fed = step.fed();
+        if fed != 0 {
+            return Err(EngError::BadRequest(format!(
+                "score: include_prompt_logprobs requires fresh session cursor 0, got {fed}"
+            )));
+        }
         let mut row = step.logits(request.prompt[0])?;
         for position in 1..request.prompt.len() {
             prompt[position] = Some(score_row(
@@ -6070,11 +6098,22 @@ mod tests {
             enabled: true,
         };
         let out = score_serial_rows(&mut prompt, &request(2, true), &cancel, 4).unwrap();
-        assert!(
-            prompt.host_calls > 0,
-            "prompt logprobs must use the full row"
+        assert_eq!(
+            prompt.host_calls, 0,
+            "prompt logprobs within top_n <= 5 must reuse compact scoring"
         );
         assert!(out.prompt[0].is_none());
+        assert!(out.prompt[1].is_some());
+        assert_eq!(out.continuation.len(), 2);
+
+        let mut prompt_fresh_err = CompactStep {
+            fed: vec![0],
+            host_calls: 0,
+            enabled: true,
+        };
+        let err =
+            score_serial_rows(&mut prompt_fresh_err, &request(2, true), &cancel, 4).unwrap_err();
+        assert!(format!("{err:?}").contains("cursor 0"), "{err:?}");
     }
 
     #[test]
@@ -6241,6 +6280,106 @@ mod tests {
         assert!(format!("{err:?}").contains("cancelled"), "{err:?}");
         assert_eq!(cancelled.batched_calls.len(), 1);
         assert!(cancelled.single_calls.is_empty());
+
+        let prompt_req = ScoreRequest {
+            prompt: vec![7, 8, 9],
+            continuation: vec![1, 2],
+            top_n: 2,
+            include_prompt_logprobs: true,
+        };
+        let mut p_batched = BatchStep {
+            fed: Vec::new(),
+            batched_calls: Vec::new(),
+            single_calls: Vec::new(),
+            batch_size: 3,
+            allow_batch: true,
+            cancel_after_first_batch: None,
+        };
+        let got_p_batched = score_serial_rows(&mut p_batched, &prompt_req, &cancel, 4).unwrap();
+        assert_eq!(
+            p_batched.batched_calls,
+            vec![(vec![7, 8, 9], vec![8, 9, 1])]
+        );
+        assert_eq!(p_batched.single_calls, vec![(1, 2)]);
+        assert_eq!(p_batched.fed, vec![7, 8, 9, 1]);
+        assert!(got_p_batched.prompt[0].is_none());
+        assert_eq!(got_p_batched.prompt[1].as_ref().unwrap().position, 1);
+        assert_eq!(got_p_batched.prompt[1].as_ref().unwrap().token, 8);
+        assert_eq!(got_p_batched.prompt[2].as_ref().unwrap().position, 2);
+        assert_eq!(got_p_batched.prompt[2].as_ref().unwrap().token, 9);
+        assert_eq!(got_p_batched.continuation[0].position, 0);
+        assert_eq!(got_p_batched.continuation[1].position, 1);
+
+        let mut p_serial = BatchStep {
+            fed: Vec::new(),
+            batched_calls: Vec::new(),
+            single_calls: Vec::new(),
+            batch_size: 1,
+            allow_batch: false,
+            cancel_after_first_batch: None,
+        };
+        let got_p_serial = score_serial_rows(&mut p_serial, &prompt_req, &cancel, 4).unwrap();
+        assert_eq!(got_p_batched, got_p_serial);
+
+        let prompt_only_req = ScoreRequest {
+            prompt: vec![7, 8, 9],
+            continuation: Vec::new(),
+            top_n: 2,
+            include_prompt_logprobs: true,
+        };
+        let mut p_only = BatchStep {
+            fed: Vec::new(),
+            batched_calls: Vec::new(),
+            single_calls: Vec::new(),
+            batch_size: 3,
+            allow_batch: true,
+            cancel_after_first_batch: None,
+        };
+        let got_p_only = score_serial_rows(&mut p_only, &prompt_only_req, &cancel, 4).unwrap();
+        assert_eq!(p_only.batched_calls, vec![(vec![7, 8], vec![8, 9])]);
+        assert!(p_only.single_calls.is_empty());
+        assert!(got_p_only.continuation.is_empty());
+        assert!(got_p_only.nll.is_none());
+
+        let one_prompt_req = ScoreRequest {
+            prompt: vec![7],
+            continuation: vec![1, 2],
+            top_n: 2,
+            include_prompt_logprobs: true,
+        };
+        let mut p_one = BatchStep {
+            fed: Vec::new(),
+            batched_calls: Vec::new(),
+            single_calls: Vec::new(),
+            batch_size: 3,
+            allow_batch: true,
+            cancel_after_first_batch: None,
+        };
+        let got_p_one = score_serial_rows(&mut p_one, &one_prompt_req, &cancel, 4).unwrap();
+        assert_eq!(p_one.batched_calls, vec![(vec![7, 1], vec![1, 2])]);
+        assert_eq!(got_p_one.prompt, vec![None]);
+        assert_eq!(got_p_one.continuation.len(), 2);
+
+        let empty_both_req = ScoreRequest {
+            prompt: vec![7],
+            continuation: Vec::new(),
+            top_n: 2,
+            include_prompt_logprobs: true,
+        };
+        let mut p_empty = BatchStep {
+            fed: Vec::new(),
+            batched_calls: Vec::new(),
+            single_calls: Vec::new(),
+            batch_size: 3,
+            allow_batch: true,
+            cancel_after_first_batch: None,
+        };
+        let got_p_empty = score_serial_rows(&mut p_empty, &empty_both_req, &cancel, 4).unwrap();
+        assert!(p_empty.batched_calls.is_empty());
+        assert!(p_empty.single_calls.is_empty());
+        assert!(p_empty.fed.is_empty());
+        assert_eq!(got_p_empty.prompt, vec![None]);
+        assert!(got_p_empty.continuation.is_empty());
     }
 
     #[test]
