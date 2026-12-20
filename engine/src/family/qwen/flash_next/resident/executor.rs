@@ -355,6 +355,9 @@ impl FlashExecutor {
         kernels.set_cache_limit(cache_limit)?;
         let ckpt = Box::leak(Box::new(ckpt));
         let (mut executor, session) = Self::from_parts(kernels, ckpt, &flash, rules)?;
+        if !prefix_reuse {
+            executor.prefix = PrefixSlot::with_limits(StoreLimits::NONE);
+        }
         executor.prefill_wave_cap = wave_cap;
         executor.prefix_budget = prefix_budget;
         executor.tier_cap = device.map(DeviceBudget::bytes);
@@ -414,6 +417,11 @@ impl FlashExecutor {
 
     pub(crate) fn context_limit(&self) -> usize {
         self.context_limit
+    }
+
+    fn has_prefix(&self) -> bool {
+        let limits = self.prefix.limits();
+        limits.roots > 0 || limits.entries > 0
     }
 
     /// Splits the executor into the model side of one call and the limits of the engine. The two
@@ -803,26 +811,35 @@ impl ExecutorOps for FlashExecutor {
         restored
     }
 
+    fn prefix_limits(&self) -> StoreLimits {
+        self.prefix.limits()
+    }
+
     fn prefix_report(&self) -> Option<PrefixReport> {
-        let stored = self.prefix.roots_len() + self.prefix.entries_len();
-        Some(PrefixReport {
-            entries: u32::try_from(stored).unwrap_or(u32::MAX),
-            bytes: self
-                .prefix
-                .snapshots()
-                .map(ResidentSnapshot::charged_bytes)
-                .sum(),
-            hit: self.prefix_hit,
-            uncached_shared: self.prefix_uncached_shared,
-            shadow: None,
-            restore_drops: self.prefix.restore_drop_count(),
-            evictions: self.prefix.eviction_count(),
-            save_side: self.prefix.save_side_totals(),
-            tier: self.prefix_tier,
+        self.has_prefix().then(|| {
+            let stored = self.prefix.roots_len() + self.prefix.entries_len();
+            PrefixReport {
+                entries: u32::try_from(stored).unwrap_or(u32::MAX),
+                bytes: self
+                    .prefix
+                    .snapshots()
+                    .map(ResidentSnapshot::charged_bytes)
+                    .sum(),
+                hit: self.prefix_hit,
+                uncached_shared: self.prefix_uncached_shared,
+                shadow: None,
+                restore_drops: self.prefix.restore_drop_count(),
+                evictions: self.prefix.eviction_count(),
+                save_side: self.prefix.save_side_totals(),
+                tier: self.prefix_tier,
+            }
         })
     }
 
     fn prefix_catalog(&self) -> Vec<crate::sched::slo::PrefixCatalogEntry> {
+        if !self.has_prefix() {
+            return Vec::new();
+        }
         let path = self.prefill_path();
         let mut out = self
             .prefix

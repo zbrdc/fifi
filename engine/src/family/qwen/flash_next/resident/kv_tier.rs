@@ -353,6 +353,13 @@ mod tests {
 
         // Explicit cancel handles empty async promote queue cleanly.
         exec.cancel_async_disk_promote_owner(None);
+
+        // When prefix reuse is disabled (StoreLimits::NONE), reporting and catalog stay empty.
+        exec.prefix = crate::family::session::PrefixSlot::with_limits(StoreLimits::NONE);
+        assert_eq!(exec.prefix_limits(), StoreLimits::NONE);
+        assert!(!exec.prefix_store_active());
+        assert!(exec.prefix_report().is_none());
+        assert!(exec.prefix_catalog().is_empty());
     }
 
     #[test]
