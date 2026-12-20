@@ -249,12 +249,11 @@ static inline void mma_load_x8(device const float *x_row, uint k_off, uint cols,
 static inline void mma_widen8(device const ushort *w_row, uint k_off, uint cols,
                               threadgroup float *wdst, thread bool &bad) {
   if (k_off + 8u <= cols) {
-    const ushort4 lo = ushort4(*(device const packed_ushort4 *)(w_row + k_off));
-    const ushort4 hi = ushort4(*(device const packed_ushort4 *)(w_row + k_off + 4u));
-    const float4 f0 = float4(as_type<float>(uint(lo.x) << 16u), as_type<float>(uint(lo.y) << 16u),
-                             as_type<float>(uint(lo.z) << 16u), as_type<float>(uint(lo.w) << 16u));
-    const float4 f1 = float4(as_type<float>(uint(hi.x) << 16u), as_type<float>(uint(hi.y) << 16u),
-                             as_type<float>(uint(hi.z) << 16u), as_type<float>(uint(hi.w) << 16u));
+    const uint4 packed = *reinterpret_cast<device const packed_uint4 *>(w_row + k_off);
+    const float4 f0 = float4(as_type<float>(packed.x << 16u), as_type<float>(packed.x & 0xffff0000u),
+                             as_type<float>(packed.y << 16u), as_type<float>(packed.y & 0xffff0000u));
+    const float4 f1 = float4(as_type<float>(packed.z << 16u), as_type<float>(packed.z & 0xffff0000u),
+                             as_type<float>(packed.w << 16u), as_type<float>(packed.w & 0xffff0000u));
     bad |= !all(isfinite(f0)) || !all(isfinite(f1));
     *(threadgroup float4 *)(wdst + 0u) = f0;
     *(threadgroup float4 *)(wdst + 4u) = f1;
@@ -274,8 +273,9 @@ static inline void mma_widen8(device const ushort *w_row, uint k_off, uint cols,
 static inline void mma_widen8(device const half *w_row, uint k_off, uint cols,
                               threadgroup float *wdst, thread bool &bad) {
   if (k_off + 8u <= cols) {
-    const float4 f0 = float4(half4(*(device const packed_half4 *)(w_row + k_off)));
-    const float4 f1 = float4(half4(*(device const packed_half4 *)(w_row + k_off + 4u)));
+    const uint4 packed = *reinterpret_cast<device const packed_uint4 *>(w_row + k_off);
+    const float4 f0 = float4(as_type<half4>(uint2(packed.x, packed.y)));
+    const float4 f1 = float4(as_type<half4>(uint2(packed.z, packed.w)));
     bad |= !all(isfinite(f0)) || !all(isfinite(f1));
     *(threadgroup float4 *)(wdst + 0u) = f0;
     *(threadgroup float4 *)(wdst + 4u) = f1;
@@ -390,7 +390,7 @@ static void dense_gemm_mma32x32_body(device const Code *w, device const float *x
   }
 }
 
-// 64x32x32 FP32 MMA: 4 SGs (128 threads), 2x2 grid, each SG owns 32x16 (8 accumulators).
+// 64x32x32 FP32 MMA: 8 SGs (256 threads), 4x2 grid, each SG owns 16x16 (4 accumulators).
 template <typename Code>
 static void dense_gemm_mma64x32_body(device const Code *w, device const float *x, device float *y,
                                      device atomic_uint *nonfinite, constant GemmParams &p,
@@ -403,76 +403,60 @@ static void dense_gemm_mma64x32_body(device const Code *w, device const float *x
   threadgroup float *x_tile = smem;              // 64 * 36 = 2304 floats
   threadgroup float *w_tile = smem + 64u * 36u;  // 32 * 36 = 1152 floats
 
-  const uint sg_m = sg & 1u;
-  const uint sg_n = sg >> 1u;
-  const uint m0 = sg_m * 32u;
+  const uint sg_m = sg & 3u;   // 0..3 -> 16 tokens each
+  const uint sg_n = sg >> 2u;  // 0..1 -> 16 rows each
+  const uint m0 = sg_m * 16u;
   const uint n0 = sg_n * 16u;
 
   simdgroup_float8x8 C00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   simdgroup_float8x8 C01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   simdgroup_float8x8 C10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   simdgroup_float8x8 C11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-  simdgroup_float8x8 C20 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-  simdgroup_float8x8 C21 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-  simdgroup_float8x8 C30 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-  simdgroup_float8x8 C31 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
-  const uint row_local = tid >> 2u;  // 0..31
+  const uint row_local = tid >> 2u;  // 0..63
   const uint sub = tid & 3u;         // 0..3 -> 8 cols
-  const uint t_idx0 = t_base + row_local;
-  const uint t_idx1 = t_base + 32u + row_local;
+  const uint t_idx = t_base + row_local;
+  const bool t_valid = (t_idx < p.m);
+  device const float *x_row = t_valid ? (x + size_t(t_idx) * size_t(p.ld_x)) : x;
+
+  const bool w_load = (row_local < 32u);
   const uint r_idx = r_base + row_local;
-  const bool t_valid0 = (t_idx0 < p.m);
-  const bool t_valid1 = (t_idx1 < p.m);
-  const bool r_valid = (r_idx < p.rows);
-  device const float *x_row0 = t_valid0 ? (x + size_t(t_idx0) * size_t(p.ld_x)) : x;
-  device const float *x_row1 = t_valid1 ? (x + size_t(t_idx1) * size_t(p.ld_x)) : x;
+  const bool r_valid = w_load && (r_idx < p.rows);
   device const Code *w_row = r_valid ? (w + size_t(r_idx) * size_t(p.cols)) : w;
   bool bad = false;
 
   for (uint k_base = 0u; k_base < p.cols; k_base += 32u) {
     const uint k_off = k_base + (sub << 3u);
-    threadgroup float *xdst0 = x_tile + row_local * 36u + (sub << 3u);
-    if (t_valid0) {
-      mma_load_x8(x_row0, k_off, p.cols, xdst0);
+    threadgroup float *xdst = x_tile + row_local * 36u + (sub << 3u);
+    if (t_valid) {
+      mma_load_x8(x_row, k_off, p.cols, xdst);
     } else {
-      *(threadgroup float4 *)(xdst0 + 0u) = float4(0.0f);
-      *(threadgroup float4 *)(xdst0 + 4u) = float4(0.0f);
-    }
-    threadgroup float *xdst1 = x_tile + (32u + row_local) * 36u + (sub << 3u);
-    if (t_valid1) {
-      mma_load_x8(x_row1, k_off, p.cols, xdst1);
-    } else {
-      *(threadgroup float4 *)(xdst1 + 0u) = float4(0.0f);
-      *(threadgroup float4 *)(xdst1 + 4u) = float4(0.0f);
+      *(threadgroup float4 *)(xdst + 0u) = float4(0.0f);
+      *(threadgroup float4 *)(xdst + 4u) = float4(0.0f);
     }
 
-    threadgroup float *wdst = w_tile + row_local * 36u + (sub << 3u);
-    if (r_valid) {
-      mma_widen8(w_row, k_off, p.cols, wdst, bad);
-    } else {
-      *(threadgroup float4 *)(wdst + 0u) = float4(0.0f);
-      *(threadgroup float4 *)(wdst + 4u) = float4(0.0f);
+    if (w_load) {
+      threadgroup float *wdst = w_tile + row_local * 36u + (sub << 3u);
+      if (r_valid) {
+        mma_widen8(w_row, k_off, p.cols, wdst, bad);
+      } else {
+        *(threadgroup float4 *)(wdst + 0u) = float4(0.0f);
+        *(threadgroup float4 *)(wdst + 4u) = float4(0.0f);
+      }
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint kk = 0u; kk < 32u; kk += 8u) {
-      simdgroup_float8x8 A0, A1, A2, A3, B0, B1;
+      simdgroup_float8x8 A0, A1, B0, B1;
       simdgroup_load(A0, x_tile + (m0 + 0u) * 36u + kk, 36u, ulong2(0, 0), false);
       simdgroup_load(A1, x_tile + (m0 + 8u) * 36u + kk, 36u, ulong2(0, 0), false);
-      simdgroup_load(A2, x_tile + (m0 + 16u) * 36u + kk, 36u, ulong2(0, 0), false);
-      simdgroup_load(A3, x_tile + (m0 + 24u) * 36u + kk, 36u, ulong2(0, 0), false);
       simdgroup_load(B0, w_tile + (n0 + 0u) * 36u + kk, 36u, ulong2(0, 0), true);
       simdgroup_load(B1, w_tile + (n0 + 8u) * 36u + kk, 36u, ulong2(0, 0), true);
       simdgroup_multiply_accumulate(C00, A0, B0, C00);
       simdgroup_multiply_accumulate(C01, A0, B1, C01);
       simdgroup_multiply_accumulate(C10, A1, B0, C10);
       simdgroup_multiply_accumulate(C11, A1, B1, C11);
-      simdgroup_multiply_accumulate(C20, A2, B0, C20);
-      simdgroup_multiply_accumulate(C21, A2, B1, C21);
-      simdgroup_multiply_accumulate(C30, A3, B0, C30);
-      simdgroup_multiply_accumulate(C31, A3, B1, C31);
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -481,7 +465,7 @@ static void dense_gemm_mma64x32_body(device const Code *w, device const float *x
   uint rbad = (r_valid && bad) ? 1u : 0u;
   rbad |= simd_shuffle_xor(rbad, ushort(2));
   rbad |= simd_shuffle_xor(rbad, ushort(1));
-  if (sub == 0u) {
+  if (w_load && sub == 0u) {
     row_bad[row_local] = rbad;
     if (rbad != 0u) {
       atomic_fetch_or_explicit(nonfinite, 1u, memory_order_relaxed);
@@ -493,25 +477,12 @@ static void dense_gemm_mma64x32_body(device const Code *w, device const float *x
   simdgroup_store(C01, smem + (m0 + 0u) * 32u + (n0 + 8u), 32u);
   simdgroup_store(C10, smem + (m0 + 8u) * 32u + (n0 + 0u), 32u);
   simdgroup_store(C11, smem + (m0 + 8u) * 32u + (n0 + 8u), 32u);
-  simdgroup_store(C20, smem + (m0 + 16u) * 32u + (n0 + 0u), 32u);
-  simdgroup_store(C21, smem + (m0 + 16u) * 32u + (n0 + 8u), 32u);
-  simdgroup_store(C30, smem + (m0 + 24u) * 32u + (n0 + 0u), 32u);
-  simdgroup_store(C31, smem + (m0 + 24u) * 32u + (n0 + 8u), 32u);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const uint rn0 = sub * 8u;
-  if (t_valid0) {
-    device float *y_row = y + size_t(t_idx0) * size_t(p.ld_y) + size_t(r_base + rn0);
+  if (t_valid) {
+    const uint rn0 = sub * 8u;
+    device float *y_row = y + size_t(t_idx) * size_t(p.ld_y) + size_t(r_base + rn0);
     threadgroup const float *src = smem + row_local * 32u + rn0;
-    for (uint i = 0u; i < 8u; ++i) {
-      if (r_base + rn0 + i < p.rows && row_bad[rn0 + i] == 0u) {
-        y_row[i] = src[i];
-      }
-    }
-  }
-  if (t_valid1) {
-    device float *y_row = y + size_t(t_idx1) * size_t(p.ld_y) + size_t(r_base + rn0);
-    threadgroup const float *src = smem + (32u + row_local) * 32u + rn0;
     for (uint i = 0u; i < 8u; ++i) {
       if (r_base + rn0 + i < p.rows && row_bad[rn0 + i] == 0u) {
         y_row[i] = src[i];

@@ -116,8 +116,8 @@ impl MmaTiling {
 
     const fn threads(self) -> usize {
         match self {
-            Self::Mma32x32 | Self::Mma64x32 => 128,
-            Self::Mma64x64 => 256,
+            Self::Mma32x32 => 128,
+            Self::Mma64x32 | Self::Mma64x64 => 256,
         }
     }
 
