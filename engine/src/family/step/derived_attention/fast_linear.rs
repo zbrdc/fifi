@@ -87,6 +87,7 @@ impl PackedLayout {
 ///
 /// Requires `k_row_words >= 1` and `v_row_words >= 2` (all-zero-bit allocations carry one padding
 /// word so device slices remain non-empty).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn linear_page_partial_raw(
     k_packed: &[u32],
     k_row_words: usize,
