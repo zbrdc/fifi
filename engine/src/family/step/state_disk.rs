@@ -3056,6 +3056,7 @@ impl HostSnapshotReuse {
             size: &StateSnapshot::payload_bytes,
         };
         let mut logged_refusal = false;
+        let mut export = Some(export);
         let saved = session.save_prefix_budgeted(&mut slot, key, (), fed, kind, budget, || {
             if let Err(err) = admit_host_entry_for("a kept step state", label, bytes) {
                 logged_refusal = true;
@@ -3065,7 +3066,11 @@ impl HostSnapshotReuse {
                 );
                 return Err(err);
             }
-            export()
+            export.take().ok_or_else(|| {
+                EngError::Checkpoint(format!(
+                    "{label}: snapshot export closure invoked more than once"
+                ))
+            })?()
         });
         if matches!(saved, Ok(false))
             && !logged_refusal
