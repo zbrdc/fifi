@@ -548,6 +548,8 @@ impl ParkStore {
         self.push_tail(idx, tier);
     }
 
+    /// Applies `update` to `(clean_shadow, shared_hot, pinned)` for `key`, moving it between tier
+    /// lists on tier change and recording the prior state in `undo` when supplied.
     pub(crate) fn set_flags_logged(
         &mut self,
         key: &ParkKey,
@@ -858,6 +860,35 @@ impl ParkStore {
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn evictable_non_shared_plus_free_bytes(&self) -> u64 {
         self.budget - self.pinned_bytes - self.shared_unpinned_bytes
+    }
+
+    /// Free budget bytes plus the charge of the contiguous LRU victim prefix satisfying `pred`
+    /// across Tier 0, Tier 1 (and Tier 2 when `allow_shared_hot`), stopping at the first mismatch.
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn evictable_matching_prefix_bytes(
+        &self,
+        allow_shared_hot: bool,
+        mut pred: impl FnMut(&ParkKey) -> bool,
+    ) -> u64 {
+        let mut freed = 0u64;
+        let tiers: &[usize] = if allow_shared_hot {
+            &[TIER_CLEAN, TIER_LIVE, TIER_SHARED]
+        } else {
+            &[TIER_CLEAN, TIER_LIVE]
+        };
+        'outer: for &tier in tiers {
+            let mut cur = self.tier_head[tier];
+            while let Some(idx) = cur {
+                let node = self.nodes[idx].as_ref().expect("live park node");
+                debug_assert!(node.charge > 0);
+                cur = node.next;
+                if !pred(&node.key) {
+                    break 'outer;
+                }
+                freed = freed.saturating_add(node.charge);
+            }
+        }
+        (self.budget - self.used).saturating_add(freed)
     }
 
     /// Pins or unpins an entry against eviction (used to protect same-step promotions).
