@@ -1126,12 +1126,13 @@ impl ParkStore {
         let mut cur = self.head;
         while let Some(idx) = cur {
             let node = self.nodes[idx].as_ref().expect("live park node");
+            let len = node.key.tokens.len();
             if node.key.identity == *identity
-                && node.key.tokens.len() <= prompt.len()
+                && len <= prompt.len()
+                && best.is_none_or(|(_, best_len)| len >= best_len)
                 && node.key.tokens.iter().zip(prompt).all(|(k, p)| k == p)
-                && best.is_none_or(|(_, best_len)| node.key.tokens.len() >= best_len)
             {
-                best = Some((idx, node.key.tokens.len()));
+                best = Some((idx, len));
             }
             cur = node.next;
         }
@@ -1170,17 +1171,15 @@ impl ParkStore {
         let mut cur = self.head;
         while let Some(idx) = cur {
             let node = self.nodes[idx].as_ref().expect("live park node");
+            let len = node.key.tokens.len();
             if node.key.identity == *identity
-                && node
-                    .key
-                    .tokens
-                    .len()
+                && len
                     .checked_add(leave_tail)
                     .is_some_and(|limit| limit <= prompt.len())
+                && best.is_none_or(|(_, best_len)| len >= best_len)
                 && node.key.tokens.iter().zip(prompt).all(|(k, p)| k == p)
-                && best.is_none_or(|(_, best_len)| node.key.tokens.len() >= best_len)
             {
-                best = Some((idx, node.key.tokens.len()));
+                best = Some((idx, len));
             }
             cur = node.next;
         }

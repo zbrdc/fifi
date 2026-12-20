@@ -2940,8 +2940,30 @@ impl KvDisk {
         legacy_namespace: Option<[u8; 32]>,
         prompt: &[u32],
     ) -> Option<Candidate> {
-        Self::matching_candidates(state, namespace, legacy_namespace, prompt)
-            .max_by_key(|candidate| (candidate.key_len, !candidate.legacy))
+        let mut best: Option<Candidate> = None;
+        for record in &state.records {
+            if record.namespace != namespace && legacy_namespace != Some(record.namespace) {
+                continue;
+            }
+            let key_len = record.tokens.len();
+            let legacy = record.namespace != namespace;
+            if key_len >= prompt.len()
+                || best
+                    .as_ref()
+                    .is_some_and(|b| (key_len, !legacy) < (b.key_len, !b.legacy))
+                || !prompt.starts_with(&record.tokens)
+            {
+                continue;
+            }
+            best = Some(Candidate {
+                sha: record.sha,
+                key_len,
+                capture: record.capture,
+                legacy,
+                namespace: record.namespace,
+            });
+        }
+        best
     }
 
     /// Every stored key of this load (or configured legacy migration namespace) that is a strict
@@ -2981,6 +3003,8 @@ impl KvDisk {
         let state = self.shared.lock();
         let namespace = state.namespace;
         let mut entries = Vec::new();
+        let mut checked_objects: std::collections::HashMap<[u8; 32], Option<u64>> =
+            std::collections::HashMap::new();
         for record in &state.records {
             if record.namespace != namespace {
                 continue;
@@ -2994,10 +3018,13 @@ impl KvDisk {
             let mut total_bytes = 0u64;
             let mut valid = true;
             for (obj_id, expected_bytes) in &record.objects {
-                let ok = std::fs::metadata(self.shared.root.object_path(obj_id))
-                    .map(|m| m.is_file() && m.len() == *expected_bytes)
-                    .unwrap_or(false);
-                if !ok {
+                let actual_size = *checked_objects.entry(obj_id.0).or_insert_with(|| {
+                    std::fs::metadata(self.shared.root.object_path(obj_id))
+                        .ok()
+                        .filter(|m| m.is_file())
+                        .map(|m| m.len())
+                });
+                if actual_size != Some(*expected_bytes) {
                     valid = false;
                     break;
                 }

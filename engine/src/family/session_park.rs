@@ -6884,6 +6884,7 @@ pub(crate) struct SessionParkStore {
     full_block_bytes: usize,
     ram: ParkStore,
     block_tier: HashMap<ChunkId, BlockTier>,
+    tier_counts: [u64; 3],
     chunk_refcount: HashMap<ChunkId, usize>,
     nvme: Option<FreelistSpillStore>,
     #[cfg(feature = "native-cuda")]
@@ -7067,6 +7068,7 @@ impl SessionParkStore {
             full_block_bytes,
             ram: ParkStore::new(ram_budget),
             block_tier: HashMap::new(),
+            tier_counts: [0; 3],
             chunk_refcount: HashMap::new(),
             nvme,
             #[cfg(feature = "native-cuda")]
@@ -7341,16 +7343,18 @@ impl SessionParkStore {
             return 0;
         }
         let max_len = limit.min(prompt.len() - 1);
-        self.anchors
-            .iter()
-            .filter(|a| {
-                a.namespace == self.namespace
-                    && a.key.len() <= max_len
-                    && prompt.starts_with(&a.key)
-            })
-            .map(|a| a.key.len())
-            .max()
-            .unwrap_or(0)
+        let mut best_len = 0usize;
+        for a in &self.anchors {
+            let len = a.key.len();
+            if a.namespace == self.namespace
+                && len <= max_len
+                && len > best_len
+                && prompt.starts_with(&a.key)
+            {
+                best_len = len;
+            }
+        }
+        best_len
     }
 
     #[cfg(test)]
@@ -7420,15 +7424,38 @@ impl SessionParkStore {
         self.chunk_refcount.get(chunk_id).copied().unwrap_or(0) > 0
     }
 
-    fn sync_tier_gauges(&self) {
-        let (mut peer, mut ram, mut nvme) = (0u64, 0u64, 0u64);
-        for &tier in self.block_tier.values() {
-            match tier {
-                BlockTier::Peer => peer += 1,
-                BlockTier::HostRam => ram += 1,
-                BlockTier::Nvme => nvme += 1,
-            }
+    fn tier_idx(tier: BlockTier) -> usize {
+        match tier {
+            BlockTier::Peer => 0,
+            BlockTier::HostRam => 1,
+            BlockTier::Nvme => 2,
         }
+    }
+
+    fn set_block_tier(&mut self, cid: ChunkId, tier: BlockTier) -> Option<BlockTier> {
+        let prev = self.block_tier.insert(cid, tier);
+        if prev != Some(tier) {
+            if let Some(old) = prev {
+                self.tier_counts[Self::tier_idx(old)] -= 1;
+            }
+            self.tier_counts[Self::tier_idx(tier)] += 1;
+        }
+        prev
+    }
+
+    fn remove_block_tier(&mut self, cid: &ChunkId) -> Option<BlockTier> {
+        let prev = self.block_tier.remove(cid)?;
+        self.tier_counts[Self::tier_idx(prev)] -= 1;
+        Some(prev)
+    }
+
+    fn sync_tier_gauges(&self) {
+        let [peer, ram, nvme] = self.tier_counts;
+        debug_assert_eq!(
+            peer + ram + nvme,
+            self.block_tier.len() as u64,
+            "incremental tier_counts diverged from block_tier"
+        );
         self.telemetry.set_tier_counts(peer, ram, nvme);
         self.telemetry
             .set_anchor_gauges(self.anchors.len() as u64, self.total_gdn_bytes());
@@ -7497,14 +7524,14 @@ impl SessionParkStore {
     }
 
     fn tx_set_block_tier(&mut self, tx: &mut SaveTransaction, cid: ChunkId, tier: BlockTier) {
-        let prev = self.block_tier.insert(cid, tier);
+        let prev = self.set_block_tier(cid, tier);
         if prev != Some(tier) {
             tx.tier_undo.push((cid, prev));
         }
     }
 
     fn tx_remove_block_tier(&mut self, tx: &mut SaveTransaction, cid: &ChunkId) {
-        if let Some(prev) = self.block_tier.remove(cid) {
+        if let Some(prev) = self.remove_block_tier(cid) {
             tx.tier_undo.push((*cid, Some(prev)));
         }
     }
@@ -7672,10 +7699,10 @@ impl SessionParkStore {
             self.ram.set_shared_hot(&key, true);
             for (ev_key, _ev_payload, _was_clean) in evicted {
                 if let Some(ev_cid) = tokens_to_chunk_id(&ev_key.tokens) {
-                    self.block_tier.insert(ev_cid, BlockTier::Nvme);
+                    self.set_block_tier(ev_cid, BlockTier::Nvme);
                 }
             }
-            self.block_tier.insert(cid, BlockTier::HostRam);
+            self.set_block_tier(cid, BlockTier::HostRam);
             any_tier_change = true;
         }
         if any_tier_change {
@@ -7929,33 +7956,39 @@ impl SessionParkStore {
     /// anchor) to [`AnchorKind::Fork`]. Sequential `<think>`-stripped turns never false-trigger
     /// promotion because their `TurnPreThink` anchors remain on a single prefix chain.
     fn promote_fork_ancestor_for_key(&mut self, incoming_key: &[u32]) -> bool {
+        // Precompute namespace-local prefix anchors once (O(A * L)) and sort by (len, idx)
+        // so each diverging anchor resolves its deepest shared ancestor in O(log A) instead
+        // of rescanning all anchors and prefixes in O(A^2 * L).
+        let mut prefixes: Vec<(usize, usize)> = self
+            .anchors
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.namespace == self.namespace && incoming_key.starts_with(&a.key))
+            .map(|(idx, a)| (a.key.len(), idx))
+            .collect();
+        if prefixes.is_empty() {
+            return false;
+        }
+        prefixes.sort_unstable();
         let mut promote_indices = Vec::new();
         for other in &self.anchors {
             if other.namespace != self.namespace
                 || !matches!(other.kind, AnchorKind::TurnPreThink | AnchorKind::Fork)
-                || same_conversation_chain(&other.key, incoming_key)
             {
                 continue;
             }
             let lcp = common_prefix_len(&other.key, incoming_key);
-            if lcp < 2 {
+            if lcp < 2 || lcp == other.key.len() || lcp == incoming_key.len() {
                 continue;
             }
-            let best_ancestor = self
-                .anchors
-                .iter()
-                .enumerate()
-                .filter(|(_, a)| {
-                    a.namespace == self.namespace
-                        && a.key.len() <= lcp
-                        && incoming_key.starts_with(&a.key)
-                })
-                .max_by_key(|(_, a)| a.key.len());
-            if let Some((idx, anc)) = best_ancestor
-                && anc.kind == AnchorKind::TurnPreThink
-                && !promote_indices.contains(&idx)
-            {
-                promote_indices.push(idx);
+            let pos = prefixes.partition_point(|&(len, _)| len <= lcp);
+            if pos > 0 {
+                let idx = prefixes[pos - 1].1;
+                if self.anchors[idx].kind == AnchorKind::TurnPreThink
+                    && !promote_indices.contains(&idx)
+                {
+                    promote_indices.push(idx);
+                }
             }
         }
         let promoted = !promote_indices.is_empty();
@@ -8082,7 +8115,6 @@ impl SessionParkStore {
         self.pin_anchor_chunks_logged(&anchor.block_chunks, tx);
         self.anchors.push(anchor);
         self.clear_satisfied_vram_owners();
-        self.sync_tier_gauges();
         Ok(true)
     }
 
@@ -8472,10 +8504,10 @@ impl SessionParkStore {
         for (cid, prev) in tx.tier_undo.into_iter().rev() {
             match prev {
                 Some(tier) => {
-                    self.block_tier.insert(cid, tier);
+                    self.set_block_tier(cid, tier);
                 }
                 None => {
-                    self.block_tier.remove(&cid);
+                    self.remove_block_tier(&cid);
                 }
             }
         }
@@ -8491,7 +8523,7 @@ impl SessionParkStore {
         }
         for dropped in &tx.nvme_evicted {
             if self.block_tier.get(dropped) == Some(&BlockTier::Nvme) {
-                self.block_tier.remove(dropped);
+                self.remove_block_tier(dropped);
             }
         }
         self.sync_tier_gauges();
@@ -8524,7 +8556,7 @@ impl SessionParkStore {
                     let began = Instant::now();
                     let key = self.park_key_for(&cid);
                     let Some(payload) = self.ram.restore_exact(&key) else {
-                        self.block_tier.remove(&cid);
+                        self.remove_block_tier(&cid);
                         return Err(EngError::Checkpoint(
                             "session_park: HostRam block missing".into(),
                         ));
@@ -8559,7 +8591,7 @@ impl SessionParkStore {
             let mut promo_seen = std::collections::HashSet::new();
             let Some(nvme) = self.nvme.as_mut() else {
                 for &(_, cid) in &nvme_reqs {
-                    self.block_tier.remove(&cid);
+                    self.remove_block_tier(&cid);
                 }
                 return Err(EngError::Checkpoint(
                     "session_park: NVMe store absent".into(),
@@ -8569,7 +8601,7 @@ impl SessionParkStore {
                 Ok(ok) => ok,
                 Err((bad_cids, err)) => {
                     for cid in &bad_cids {
-                        self.block_tier.remove(cid);
+                        self.remove_block_tier(cid);
                     }
                     return Err(err);
                 }
@@ -8605,12 +8637,13 @@ impl SessionParkStore {
     fn find_best_matching_anchor_idx(&self, prompt: &[u32], max_len: usize) -> Option<usize> {
         let mut best: Option<(usize, usize)> = None;
         for (idx, anchor) in self.anchors.iter().enumerate() {
+            let len = anchor.key.len();
             if anchor.namespace == self.namespace
-                && anchor.key.len() <= max_len
+                && len <= max_len
+                && best.is_none_or(|(_, best_len)| len > best_len)
                 && prompt.starts_with(&anchor.key)
-                && best.is_none_or(|(_, best_len)| anchor.key.len() > best_len)
             {
-                best = Some((idx, anchor.key.len()));
+                best = Some((idx, len));
             }
         }
         best.map(|(idx, _)| idx)
@@ -10766,7 +10799,7 @@ impl SessionParkStore {
                             BlockTier::HostRam => {
                                 let key = self.park_key_for(&cid);
                                 let Some(payload) = self.ram.restore_exact(&key) else {
-                                    self.block_tier.remove(&cid);
+                                    self.remove_block_tier(&cid);
                                     plan_failed = true;
                                     break;
                                 };
@@ -10796,7 +10829,7 @@ impl SessionParkStore {
                 } else {
                     let Some(nvme) = self.nvme.as_mut() else {
                         for &(_, cid) in &nvme_reqs {
-                            self.block_tier.remove(&cid);
+                            self.remove_block_tier(&cid);
                         }
                         plan_failed = true;
                         break;
@@ -10805,7 +10838,7 @@ impl SessionParkStore {
                         Ok(pair) => pair,
                         Err((bad_cids, _)) => {
                             for cid in &bad_cids {
-                                self.block_tier.remove(cid);
+                                self.remove_block_tier(cid);
                             }
                             plan_failed = true;
                             break;
@@ -11156,7 +11189,7 @@ impl SessionParkStore {
                     if let Some(nvme) = self.nvme.as_mut() {
                         nvme.remove(cid);
                     }
-                    self.block_tier.remove(cid);
+                    self.remove_block_tier(cid);
                 }
                 allow_skip = 0;
                 self.evict_anchor_at(idx);
@@ -14205,7 +14238,7 @@ mod tests {
                 .enqueue_spill(shared_cid, shared_payload.kv_rows)
                 .unwrap();
             store.nvme.as_mut().unwrap().flush();
-            store.block_tier.insert(shared_cid, BlockTier::Nvme);
+            store.set_block_tier(shared_cid, BlockTier::Nvme);
             assert_eq!(store.block_tier.get(&shared_cid), Some(&BlockTier::Nvme));
 
             // Fill the vacated slot with an un-backed MRU block so `store.ram` is full
@@ -14224,7 +14257,7 @@ mod tests {
                 )
                 .unwrap();
             assert!(u4_evicted.is_empty());
-            store.block_tier.insert(u4_cid, BlockTier::HostRam);
+            store.set_block_tier(u4_cid, BlockTier::HostRam);
             assert_eq!(store.ram.used_bytes(), single_charge * 2);
 
             let anchor_snap = store.anchors[0].clone();
@@ -22872,5 +22905,98 @@ mod tests {
             dir_m.io_ns as f64 / 1e6,
             dir_m.verify_ns as f64 / 1e6,
         );
+    }
+
+    #[test]
+    fn promote_fork_matches_multi_branch_and_tier_counts_stay_exact() {
+        let (ns, ident) = test_ns_and_ident();
+        let other_ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+            model_digest: [9u8; 32],
+            tokenizer_digest: [2u8; 32],
+            adapter_digest: [3u8; 32],
+            rope_and_layout_digest: ident.cache_config,
+            tenant_scope: [0u8; 32],
+        });
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 16,
+            gdn_budget_bytes: 8 * 1024,
+            park_budget_bytes: 16 * 1024,
+            block_tokens: 128,
+            ..SessionParkConfig::default()
+        };
+        let mut store =
+            SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 32, true).expect("store");
+        let mk_anchor = |namespace, key: Vec<u32>, kind| SemanticGdnAnchor {
+            namespace,
+            key: Arc::from(key),
+            kind,
+            full_blocks: 0,
+            block_chunks: Arc::from(Vec::new()),
+            tail_rows: 0,
+            tail_kv: Arc::from(Vec::new()),
+            local_window_kv: Arc::from(Vec::new()),
+            gdn: Arc::new(GdnSnapshot {
+                buffers: Vec::new(),
+            }),
+            last_used_seq: 0,
+            vram_owner_slot: None,
+        };
+        // Two prefix ancestors at lengths 4 and 8, plus diverging siblings matching lengths 5 and 9.
+        store
+            .anchors
+            .push(mk_anchor(ns, vec![1, 2, 3, 4], AnchorKind::TurnPreThink));
+        store.anchors.push(mk_anchor(
+            ns,
+            vec![1, 2, 3, 4, 5, 6, 7, 8],
+            AnchorKind::TurnPreThink,
+        ));
+        store.anchors.push(mk_anchor(
+            ns,
+            vec![1, 2, 3, 4, 5, 99],
+            AnchorKind::TurnPreThink,
+        ));
+        store.anchors.push(mk_anchor(
+            ns,
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 88],
+            AnchorKind::TurnPreThink,
+        ));
+        store.anchors.push(mk_anchor(
+            other_ns,
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 77],
+            AnchorKind::TurnPreThink,
+        ));
+        // Incoming key shares len 5 with anchor[2] (deepest ancestor len 4 -> idx 0) and len 9 with anchor[3] (len 8 -> idx 1).
+        assert!(store.promote_fork_ancestor_for_key(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]));
+        assert_eq!(store.anchors[0].kind, AnchorKind::Fork);
+        assert_eq!(store.anchors[1].kind, AnchorKind::Fork);
+        assert_eq!(store.anchors[2].kind, AnchorKind::TurnPreThink);
+        assert_eq!(store.anchors[3].kind, AnchorKind::TurnPreThink);
+        assert_eq!(store.anchors[4].kind, AnchorKind::TurnPreThink);
+        // Repeating is a no-op.
+        assert!(!store.promote_fork_ancestor_for_key(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]));
+
+        // Verify incremental tier_counts match full block_tier scan across insert/overwrite/remove.
+        let tally = |s: &SessionParkStore| {
+            let mut c = [0u64; 3];
+            for &t in s.block_tier.values() {
+                c[SessionParkStore::tier_idx(t)] += 1;
+            }
+            c
+        };
+        let (a, b, c) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        store.set_block_tier(a, BlockTier::HostRam);
+        store.set_block_tier(b, BlockTier::Nvme);
+        store.set_block_tier(c, BlockTier::Peer);
+        assert_eq!(store.tier_counts, [1, 1, 1]);
+        assert_eq!(store.tier_counts, tally(&store));
+        store.set_block_tier(a, BlockTier::Nvme);
+        assert_eq!(store.tier_counts, [1, 0, 2]);
+        assert_eq!(store.tier_counts, tally(&store));
+        store.remove_block_tier(&b);
+        store.remove_block_tier(&b);
+        assert_eq!(store.tier_counts, [1, 0, 1]);
+        assert_eq!(store.tier_counts, tally(&store));
     }
 }
