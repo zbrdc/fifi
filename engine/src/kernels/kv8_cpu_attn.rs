@@ -422,7 +422,7 @@ fn accumulate_kv_head_scalar(
         }
         for g in 0..gqa {
             scores[g * valid_tokens + t] = dots[g];
-            if dots[g] > m_blk[g] {
+            if dots[g] > m_blk[g] || dots[g].is_nan() {
                 m_blk[g] = dots[g];
             }
         }
@@ -796,6 +796,13 @@ mod tests {
                 payload: p.as_slice(),
             })
             .collect();
+        let p_nan_scalar = scalar_1t
+            .attend_cold_blocks(n_head, n_kv_head, head_dim, scale, &q, &refs_nan)
+            .expect("nan scalar");
+        assert!(
+            p_nan_scalar.m[0].is_nan(),
+            "scalar NaN k_scale must propagate NaN"
+        );
         let p_nan = fast_4t
             .attend_cold_blocks(n_head, n_kv_head, head_dim, scale, &q, &refs_nan)
             .expect("nan");
