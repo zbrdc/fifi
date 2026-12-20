@@ -837,6 +837,16 @@ pub(crate) fn start_muse_glimmer(
             piece,
         )?;
         step.configure_dormant_identity(gguf.header(), true)?;
+        let explicit_batched =
+            std::env::var("FIFI_STEP_BATCHED_WINDOW")
+                .ok()
+                .is_some_and(|value| {
+                    matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "on" | "yes"
+                    )
+                });
+        step.set_batched_window(explicit_batched);
         let numeric_path = step.numeric_path();
         let rows = step.cache_rows();
         let kv_fmt = step.kv_format_label();
