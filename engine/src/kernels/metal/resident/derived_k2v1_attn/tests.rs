@@ -51,15 +51,15 @@ fn mixed_metric(n: usize, seed: u32) -> Vec<f64> {
     m
 }
 
-fn merge_splits(ms: &[f32], ls: &[f32], vs: &[f32], hd: usize) -> Vec<f64> {
-    let mb = ms.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut l_tot = 0.0f64;
+fn merge_splits(ms: &[f32], ls: &[f32], vs: &[f32], hd: usize, sink: f64) -> Vec<f64> {
+    let mb = ms.iter().copied().map(f64::from).fold(sink, f64::max);
+    let mut l_tot = (sink - mb).exp();
     let mut acc = vec![0.0f64; hd];
     for (s, (&m, &l)) in ms.iter().zip(ls).enumerate() {
         if m == f32::NEG_INFINITY || l <= 0.0 {
             continue;
         }
-        let sc = (f64::from(m) - f64::from(mb)).exp();
+        let sc = (f64::from(m) - mb).exp();
         l_tot += f64::from(l) * sc;
         for i in 0..hd {
             acc[i] += f64::from(vs[s * hd + i]) * sc;
@@ -172,7 +172,8 @@ fn metal_derived_k2v1_attn_matches_fast_linear_oracle_and_refuses_bad_shapes() {
         let ms = floats(&om_buf.read("out_m"));
         let ls = floats(&ol_buf.read("out_l"));
         let vs = floats(&ov_buf.read("out_v"));
-        let got = merge_splits(&ms, &ls, &vs, hd);
+        let sink = 0.25f64;
+        let got = merge_splits(&ms, &ls, &vs, hd, sink);
 
         let want = linear_page_partial(
             kp,
@@ -190,7 +191,7 @@ fn metal_derived_k2v1_attn_matches_fast_linear_oracle_and_refuses_bad_shapes() {
             &[],
         )
         .expect("oracle")
-        .finish(f64::NEG_INFINITY)
+        .finish(sink)
         .expect("finish");
         let max_diff = got
             .iter()
@@ -387,7 +388,8 @@ fn metal_derived_k2v1_attn_handles_empty_splits_word_crossings_and_bad_aux() {
     let vs = floats(&ov_buf.read("out_v"));
     assert_eq!(ms[3], f32::NEG_INFINITY, "split 3 must be empty");
     assert_eq!(ls[3], 0.0, "empty split 3 must have zero weight");
-    let got = merge_splits(&ms, &ls, &vs, hd);
+    let sink = 0.25f64;
+    let got = merge_splits(&ms, &ls, &vs, hd, sink);
     let want = linear_page_partial_raw(
         &k_packed,
         k_row_words,
@@ -412,7 +414,7 @@ fn metal_derived_k2v1_attn_handles_empty_splits_word_crossings_and_bad_aux() {
         &[],
     )
     .expect("raw oracle")
-    .finish(f64::NEG_INFINITY)
+    .finish(sink)
     .expect("finish");
     let max_diff = got
         .iter()
