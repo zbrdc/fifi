@@ -2660,15 +2660,29 @@ pub(super) mod tests {
             }
             assert_eq!(error, None, "round {round}: error");
             assert_eq!(&tokens, want, "round {round}: tokens");
+            let usage = usage.expect("usage");
+            let prefix = usage.prefix.expect("round prefix report");
+            assert_eq!(prefix.entries, 1, "round {round}: prefix entries");
+            assert!(prefix.bytes > 0, "round {round}: prefix bytes");
             assert_eq!(
-                usage,
-                Some(JobUsage {
+                prefix.hit,
+                if reused > 0 {
+                    PrefixHit::Tip
+                } else {
+                    PrefixHit::Miss
+                },
+                "round {round}: prefix hit"
+            );
+            assert_eq!(prefix.tier, PrefixTier::default(), "round {round}: tier");
+            assert_eq!(
+                JobUsage {
+                    prefix: None,
+                    ..usage
+                },
+                JobUsage {
                     prompt_tokens: u32::try_from(prompt.len()).unwrap(),
                     completion_tokens: 4,
                     reused_tokens: reused,
-                    // The Flash-Next executor keeps the default `prefix_report` (`None`): although
-                    // it saves and restores tips, it reports no store facts, so its request lines
-                    // omit the four `prefix_*` keys.
                     prefix: None,
                     prefill_bank: None,
                     dormant: None,
@@ -2679,7 +2693,7 @@ pub(super) mod tests {
                     first_token_margin: top2_margin(&logits_alone_with(table, prompt)[..VOCAB]),
                     session_park: None,
                     layer_visits: None,
-                }),
+                },
                 "round {round}: usage"
             );
         }
@@ -3121,7 +3135,17 @@ pub(super) mod tests {
                     prompt_tokens,
                     completion_tokens: 8,
                     reused_tokens: 0,
-                    prefix: None,
+                    prefix: Some(PrefixReport {
+                        entries: 0,
+                        bytes: 0,
+                        hit: PrefixHit::Miss,
+                        uncached_shared: 0,
+                        shadow: None,
+                        restore_drops: 0,
+                        evictions: 0,
+                        save_side: crate::family::session::SaveSideTotals::default(),
+                        tier: PrefixTier::default(),
+                    }),
                     prefill_bank: None,
                     dormant: None,
                     prefill_pieces: fed_pieces(prompt_tokens as usize, worker_chunk),
