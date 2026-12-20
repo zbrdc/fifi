@@ -1763,7 +1763,7 @@ pub(crate) fn open_evict_store_without_routed(
     Ok((loaded, store))
 }
 
-// C3 test probe: the execution-path tags this thread emitted, in call order (the
+// Test probe: the execution-path tags this thread emitted, in call order (the
 // `moe::take_dispatch_notes` pattern), so a device test can check each tag against the path
 // the store's counters prove ran.
 #[cfg(test)]
@@ -6111,17 +6111,18 @@ impl CompactedExpertStore {
         Ok(())
     }
 
-    /// C3 observability: one bounded trace line naming the execution path this dispatch takes
+    /// Tracing: one bounded trace line naming the execution path this dispatch takes
     /// and the active quantization policy. Off unless `FIFI_TRACE` installs a subscriber (one
     /// atomic load per callsite when off; field values are evaluated only when enabled). It
     /// touches no buffer and reads no device state, so it cannot change numerical results,
     /// placement, scheduling, quantization, or routing. Enable with `FIFI_TRACE=1
-    /// FIFI_TRACE_LEVEL=trace FIFI_TRACE_TARGET=engine::family::step::expert_store`.
+    /// FIFI_TRACE_LEVEL=trace FIFI_TRACE_TARGET=fifi::family::step::expert_store`.
     fn trace_expert_path(path: moe::ExpertExecPath, io: &StepIo<'_>, layer: usize, rows: usize) {
         #[cfg(test)]
         PATH_NOTES.with_borrow_mut(|notes| notes.push((path, layer)));
         tracing::trace!(
             operation = "moe_expert_path",
+            resource = "moe_ffn",
             mode = path.as_str(),
             strategy = if io.exact {
                 "exact_f32"
@@ -6195,7 +6196,7 @@ impl CompactedExpertStore {
                 slot_row_dev,
                 block_table,
             } => {
-                // C3: the path tag and the dispatch branch share one decision, so the tag
+                // The path tag and the dispatch branch share one decision, so the tag
                 // always names the path actually taken. The mailbox fast path is single-token
                 // decode (`n == 1`) gated on `mailbox_armed` so non-armed single-token calls
                 // (e.g. 1-token prefill chunks) never deadlock on a disarmed `LayerServer`.
@@ -7922,7 +7923,7 @@ mod tests {
                         .finish_decode_after_sync(&stream)
                         .expect("finish mailbox");
                 }
-                // C3: the tag must name the path that ran. The store's own counters are the
+                // The tag must name the path that ran. The store's own counters are the
                 // independent witness: only the mailbox path answers cold experts on the CPU pool,
                 // and only the staged path reloads cold experts over PCIe.
                 assert_eq!(

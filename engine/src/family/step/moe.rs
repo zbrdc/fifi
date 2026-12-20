@@ -254,13 +254,13 @@ impl MoeDispatchReason {
     }
 }
 
-/// The execution path one routed-expert dispatch actually takes, named for the C3
-/// observability tag. The dispatch branch in `expert_store::forward_routed` matches on this
+/// The execution path one routed-expert dispatch actually takes, named for the
+/// execution-path trace tag. The dispatch branch in `expert_store::forward_routed` matches on this
 /// same decision, so a trace tag cannot name a path the dispatch did not take. Pure and
 /// host-testable: it reads no device state and changes no routing, placement, or precision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExpertExecPath {
-    /// Every layer full-resident: shared + expert CUDA kernels, no cold staging.
+    /// This layer is full-resident: shared + expert CUDA kernels, no cold staging.
     FullGpu,
     /// Compacted single-token decode through the armed mailbox: GPU resident experts plus
     /// CPU-pool cold experts added on device (`tiered_wait_add`).
@@ -283,8 +283,7 @@ impl ExpertExecPath {
 
     /// The compacted-layer path decision: the exact predicate the dispatch branch matches on.
     /// `FullGpu` is chosen by the residency match, not here.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) const fn compacted(
+    pub(crate) fn compacted(
         n: usize,
         allow_mailbox_graph: bool,
         exact: bool,
@@ -2269,7 +2268,7 @@ pub(crate) fn stacked_row(
 mod tests {
     use super::*;
 
-    /// C3: the path tag is the exact dispatch predicate. Exhaustive over the five boolean
+    /// The path tag is the exact dispatch predicate. Exhaustive over the five boolean
     /// gates and the row counts that select mailbox (n==1) vs staged (n!=1), so the tag a
     /// dispatch emits cannot name a path the branch did not take.
     #[test]
@@ -2305,16 +2304,16 @@ mod tests {
                 }
             }
         }
-        // Stable identifiers the trace allowlist and receipts depend on.
+        // Stable identifiers the documented `mode` values name.
         assert_eq!(ExpertExecPath::FullGpu.as_str(), "full_gpu");
         assert_eq!(ExpertExecPath::MailboxCpuCold.as_str(), "mailbox_cpu_cold");
         assert_eq!(ExpertExecPath::StagedGpu.as_str(), "staged_gpu");
     }
 
-    /// C3: with no subscriber (the `FIFI_TRACE` off path) one tag costs the six-input
-    /// classifier plus one disabled callsite check, and evaluates no field value. The bound is
-    /// generous on purpose (a routed layer's own dispatch is tens of microseconds); what it
-    /// rules out is a readback, a sync or an allocation sneaking into the tag.
+    /// With no subscriber (the `FIFI_TRACE` off path) one tag costs the six-input classifier
+    /// plus one disabled callsite check, and evaluates no field value. The 1 us bound is
+    /// generous on purpose; what it rules out is a readback, a sync or an allocation sneaking
+    /// into the tag.
     #[test]
     fn expert_exec_path_tag_off_path_overhead_is_bounded() {
         const ITERS: u64 = 1_000_000;
@@ -2334,9 +2333,11 @@ mod tests {
                 }
                 start.elapsed()
             });
-        let per_iter_ns = elapsed.as_nanos() / ITERS as u128;
+        let per_iter_ps = elapsed.as_nanos() * 1_000 / ITERS as u128;
+        let per_iter_ns = per_iter_ps / 1_000;
         eprintln!(
-            "expert path tag off path: {per_iter_ns} ns/iter over {ITERS} iters (checksum {checksum})"
+            "expert path tag off path: {per_iter_ps} ps/iter over {ITERS} iters, \
+             bound 1000000 ps/iter (checksum {checksum})"
         );
         assert!(
             per_iter_ns < 1_000,

@@ -89,7 +89,7 @@ const FIELD_ALLOWLIST: &[&str] = &[
     "model",
     "session",
     "stream",
-    // The routed-expert layer index a C3 execution-path tag names (engine-authored count).
+    // The routed-expert layer index an execution-path tag names (engine-authored count).
     "layer",
     // Outcomes.
     "status",
