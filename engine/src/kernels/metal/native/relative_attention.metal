@@ -30,6 +30,7 @@ constant constexpr int kPartial = 2 + kHeadDim;
 constant constexpr int kFold = 8;
 // 1 / sqrt(128): the scale of every score, as the CUDA step's shader applies it.
 constant constexpr float kScale = 0.08838834764831844f;
+constant constexpr float kLog2e = 1.4426950408889634f;
 // An Int8 ring row: groups of 32 values, a code a value over a half scale a group.
 constant constexpr int kInt8Group = 32;
 constant constexpr int kInt8HeadBytes = kHeadDim + (kHeadDim / kInt8Group) * 2;
@@ -75,18 +76,26 @@ inline float4 load4(const device half *row, uint lane) {
 // The same four columns of an Int8 row: the lane's four codes over its group's scale, a product
 // that is exact. Four scalar loads through `int8_t`: it is signed, and the signedness of a plain
 // `char`, the element of `char4`, is the compiler's choice.
-inline float4 load4(const device int8_t *row, uint lane) {
-    const size_t i = size_t(lane) * 4;
-    const uint w = *reinterpret_cast<const device uint *>(row + i);
-    const device half *scales = reinterpret_cast<const device half *>(row + kHeadDim);
-    const float scale = float(scales[lane >> 3]);
-    return float4(
-        float(int8_t(w & 0xffu)),
-        float(int8_t((w >> 8) & 0xffu)),
-        float(int8_t((w >> 16) & 0xffu)),
-        float(int8_t(w >> 24))
-    ) * scale;
+static_assert(int(char(-1)) == -1, "Metal plain char must be signed for as_type<char4>");
+
+inline float4 load4_raw(const device int8_t *row, uint lane) {
+    const uint w = *reinterpret_cast<const device uint *>(row + size_t(lane) * 4);
+    return float4(as_type<char4>(w));
 }
+
+inline float load_scale(const device int8_t *row, uint lane) {
+    const device half *scales = reinterpret_cast<const device half *>(row + kHeadDim);
+    return float(scales[lane >> 3]);
+}
+
+inline float4 load4(const device int8_t *row, uint lane) {
+    return load4_raw(row, lane) * load_scale(row, lane);
+}
+
+inline float4 load4_raw(const device float *row, uint lane) { return load4(row, lane); }
+inline float4 load4_raw(const device half *row, uint lane) { return load4(row, lane); }
+inline float load_scale(const device float *, uint) { return 1.0f; }
+inline float load_scale(const device half *, uint) { return 1.0f; }
 
 // The elements a row of a ring takes: an F32 or F16 row its 128 values, an Int8 row its 136 bytes.
 inline size_t ring_stride(const device float *) { return kHeadDim; }
@@ -251,9 +260,9 @@ inline void partials_body(
         peak[h] = -INFINITY;
         sum[h] = 0.f;
         if (h < heads) {
-            query[h] = load4(q + size_t(head0 + h) * kHeadDim, lane);
+            query[h] = load4(q + size_t(head0 + h) * kHeadDim, lane) * (kScale * kLog2e);
             if (lane < p.relative_dims) {
-                rel[h] = relative[size_t(head0 + h) * p.relative_dims + lane];
+                rel[h] = relative[size_t(head0 + h) * p.relative_dims + lane] * kLog2e;
             }
         }
     }
@@ -265,31 +274,34 @@ inline void partials_body(
     if (cell < 0) cell += int(p.capacity);
     size_t src = size_t(cell) * cell_step + head_off;
     for (int distance = first; distance < last; ++distance) {
-        const float4 key = load4(keys + src, lane);
-        const float4 value = load4(values + src, lane);
+        const float4 key = load4_raw(keys + src, lane);
+        const float k_sc = load_scale(keys + src, lane);
+        const float4 value = load4_raw(values + src, lane);
+        const float v_sc = load_scale(values + src, lane);
         // The bias's column at this distance: zero beyond the extent, zero in a lane past the
         // dimensions; the same in every head.
         const bool biased = distance < int(p.relative_extent);
         const float column = biased && lane < p.relative_dims
             ? table[size_t(lane) * p.relative_extent + uint(distance)]
             : 0.f;
+        const float bias0 = biased ? simd_sum(rel[0] * column) : 0.f;
  #pragma unroll
         for (int h = 0; h < kSlice; ++h) {
             if (h >= heads) continue;
-            const float dot = simd_sum(query[h].x * key.x + query[h].y * key.y
-                                       + query[h].z * key.z + query[h].w * key.w);
-            const float bias = biased ? simd_sum(rel[h] * column) : 0.f;
-            const float score = kScale * dot + bias;
+            const float dot = simd_sum((query[h].x * key.x + query[h].y * key.y
+                                        + query[h].z * key.z + query[h].w * key.w) * k_sc);
+            const float bias = (h == 0) ? bias0 : (biased ? simd_sum(rel[h] * column) : 0.f);
+            const float score = dot + bias;
             // One rescaling a row at the most, when a score raises the partial's peak.
             if (score > peak[h]) {
-                const float correction = exp(peak[h] - score);
+                const float correction = exp2(peak[h] - score);
                 sum[h] *= correction;
                 acc[h] *= correction;
                 peak[h] = score;
             }
-            const float mass = exp(score - peak[h]);
+            const float mass = exp2(score - peak[h]);
             sum[h] += mass;
-            acc[h] = fma(mass, value, acc[h]);
+            acc[h] = fma(mass * v_sc, value, acc[h]);
         }
         if (--cell < 0) {
             cell = int(p.capacity) - 1;
@@ -304,7 +316,7 @@ inline void partials_body(
         if (h >= heads) continue;
         const size_t cell = (size_t(head0 + h) * p.max_splits + uint(strip)) * kPartial;
         if (lane == 0) {
-            part[cell] = peak[h];
+            part[cell] = peak[h] * 0.6931471805599453f;
             part[cell + 1] = sum[h];
         }
         // A lane's four components are the four columns after its own.
