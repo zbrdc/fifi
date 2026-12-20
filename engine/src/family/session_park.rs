@@ -99,8 +99,30 @@ pub(crate) const DEFAULT_MAX_ANCHORS_PER_LINEAGE: usize = 3;
 const DEFAULT_ENV_PARK_MODE: SessionParkMode = SessionParkMode::Off;
 const MAX_STAGING_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RECYCLED_GDN_BUFFERS: usize = 8;
+const MAX_D2H_RECYCLE_BLOCKS: usize = 64;
+const MAX_D2H_RECYCLE_BYTES: usize = 16 * 1024 * 1024;
 #[cfg(unix)]
 const SPILL_WRITER_QUEUE_CAP: usize = 256;
+
+fn push_d2h_block_buf(
+    pool: &mut Vec<Vec<u8>>,
+    pool_bytes: &mut usize,
+    buf: Vec<u8>,
+) -> Option<Vec<u8>> {
+    let cap = buf.capacity();
+    if cap == 0 || buf.is_empty() || pool.len() >= MAX_D2H_RECYCLE_BLOCKS {
+        return Some(buf);
+    }
+    let Some(next) = pool_bytes.checked_add(cap) else {
+        return Some(buf);
+    };
+    if next > MAX_D2H_RECYCLE_BYTES {
+        return Some(buf);
+    }
+    *pool_bytes = next;
+    pool.push(buf);
+    None
+}
 
 const DEFAULT_PEER_BPS: f64 = 20.0e9;
 const DEFAULT_HOST_RAM_BPS: f64 = 18.0e9;
@@ -3068,6 +3090,7 @@ struct SpillJob {
     offset: u64,
     bytes: Arc<Vec<u8>>,
     reservation_bytes: u64,
+    pool_gen: u64,
 }
 
 #[cfg(unix)]
@@ -3101,6 +3124,14 @@ struct SpillShared {
     deferred_slot_reclaims: Vec<usize>,
     deferred_chunk_removals: HashSet<ChunkId>,
     tracked_committed_bytes: u64,
+    #[cfg(unix)]
+    d2h_block_buf_pool: Vec<Vec<u8>>,
+    #[cfg(unix)]
+    d2h_block_buf_bytes: usize,
+    #[cfg(unix)]
+    d2h_pool_gen: u64,
+    #[cfg(unix)]
+    d2h_pool_disabled: bool,
     #[cfg(all(test, unix))]
     write_pause_hook: Option<WritePauseHook>,
     #[cfg(all(test, unix))]
@@ -3150,6 +3181,23 @@ fn try_set_nocow(path: &Path) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
+}
+
+#[cfg(unix)]
+fn recycle_writer_job_buf(
+    guard: &mut SpillShared,
+    job_pool_gen: u64,
+    bytes: Arc<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let buf = Arc::try_unwrap(bytes).ok()?;
+    if guard.d2h_pool_disabled || guard.d2h_pool_gen != job_pool_gen {
+        return Some(buf);
+    }
+    push_d2h_block_buf(
+        &mut guard.d2h_block_buf_pool,
+        &mut guard.d2h_block_buf_bytes,
+        buf,
+    )
 }
 
 #[cfg(unix)]
@@ -3249,6 +3297,10 @@ fn run_spill_writer(
                         );
                         guard.inflight.remove(&job.op_seq);
                         release_writer_slot(&mut guard, job.slot_idx);
+                        let drop_after_lock =
+                            recycle_writer_job_buf(&mut guard, job.pool_gen, job.bytes);
+                        drop(guard);
+                        drop(drop_after_lock);
                         continue;
                     }
                     (
@@ -3268,6 +3320,10 @@ fn run_spill_writer(
                         );
                         guard.inflight.remove(&job.op_seq);
                         release_writer_slot(&mut guard, job.slot_idx);
+                        let drop_after_lock =
+                            recycle_writer_job_buf(&mut guard, job.pool_gen, job.bytes);
+                        drop(guard);
+                        drop(drop_after_lock);
                         continue;
                     }
                 }
@@ -3327,7 +3383,10 @@ fn run_spill_writer(
                     job.reservation_bytes,
                 );
                 let was_cancelled = guard.cancelled_ops.remove(&job.op_seq);
+                let drop_after_lock = recycle_writer_job_buf(&mut guard, job.pool_gen, job.bytes);
                 if was_cancelled {
+                    drop(guard);
+                    drop(drop_after_lock);
                     continue;
                 }
                 match res {
@@ -3346,6 +3405,8 @@ fn run_spill_writer(
                         }
                     }
                 }
+                drop(guard);
+                drop(drop_after_lock);
             }
             SpillMsg::Flush(ack) => {
                 let _ = ack.send(());
@@ -3936,6 +3997,8 @@ pub(crate) struct FreelistSpillStore {
     read_verify_ns: u64,
     last_read_metrics: SlabBatchMetrics,
     read_recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
+    #[cfg(unix)]
+    d2h_pool_gen: u64,
     #[cfg(test)]
     inject_write_failure: bool,
     #[cfg(test)]
@@ -4166,6 +4229,8 @@ impl FreelistSpillStore {
             read_verify_ns: 0,
             last_read_metrics: SlabBatchMetrics::default(),
             read_recycle_pool: Arc::new(Mutex::new(Vec::new())),
+            #[cfg(unix)]
+            d2h_pool_gen: 0,
             #[cfg(test)]
             inject_write_failure: false,
             #[cfg(test)]
@@ -4740,10 +4805,86 @@ impl FreelistSpillStore {
         }
     }
 
+    pub(crate) fn disable_d2h_block_buf_pool(&mut self) {
+        #[cfg(unix)]
+        {
+            self.d2h_pool_gen = self.d2h_pool_gen.wrapping_add(1);
+            let dropped = {
+                let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                guard.d2h_pool_disabled = true;
+                guard.d2h_pool_gen = self.d2h_pool_gen;
+                guard.d2h_block_buf_bytes = 0;
+                std::mem::take(&mut guard.d2h_block_buf_pool)
+            };
+            drop(dropped);
+        }
+    }
+
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn take_d2h_block_bufs(&self, out: &mut Vec<Vec<u8>>, out_bytes: &mut usize) {
+        #[cfg(unix)]
+        {
+            let drained = {
+                let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.d2h_pool_disabled {
+                    Vec::new()
+                } else {
+                    guard.d2h_block_buf_bytes = 0;
+                    std::mem::take(&mut guard.d2h_block_buf_pool)
+                }
+            };
+            for buf in drained {
+                drop(push_d2h_block_buf(out, out_bytes, buf));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (out, out_bytes);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn d2h_block_buf_pool_len(&self) -> usize {
+        #[cfg(unix)]
+        {
+            self.shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .d2h_block_buf_pool
+                .len()
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn d2h_block_buf_pool_bytes(&self) -> usize {
+        #[cfg(unix)]
+        {
+            self.shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .d2h_block_buf_bytes
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn enqueue_spill(
         &mut self,
         chunk_id: ChunkId,
         bytes: Vec<u8>,
+    ) -> Result<(), EngError> {
+        self.enqueue_spill_arc(chunk_id, Arc::new(bytes))
+    }
+
+    pub(crate) fn enqueue_spill_arc(
+        &mut self,
+        chunk_id: ChunkId,
+        bytes: Arc<Vec<u8>>,
     ) -> Result<(), EngError> {
         let byte_len = bytes.len();
         if byte_len > self.slot_stride_bytes {
@@ -4826,7 +4967,6 @@ impl FreelistSpillStore {
                 )));
             }
             let offset = (slot_idx as u64).saturating_mul(self.aligned_slot_stride_bytes as u64);
-            let arc_bytes = Arc::new(bytes);
             let state_tag = if write_reservation.is_some() {
                 SlotBudgetState::InFlight
             } else if self.budget.is_some() {
@@ -4836,7 +4976,7 @@ impl FreelistSpillStore {
             };
             {
                 let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-                guard.inflight.insert(op_seq, Arc::clone(&arc_bytes));
+                guard.inflight.insert(op_seq, Arc::clone(&bytes));
                 *guard.writer_active_slots.entry(slot_idx).or_insert(0) += 1;
                 if let Some(res) = write_reservation {
                     guard.pending_reservations.insert(op_seq, res);
@@ -4847,8 +4987,9 @@ impl FreelistSpillStore {
                     op_seq,
                     slot_idx,
                     offset,
-                    bytes: arc_bytes,
+                    bytes,
                     reservation_bytes: slot_budget_bytes,
+                    pool_gen: self.d2h_pool_gen,
                 }))
                 .is_ok()
             });
@@ -6675,6 +6816,10 @@ pub(crate) struct SessionParkStore {
     #[cfg(feature = "native-cuda")]
     copy_fence: Option<DeviceEvent>,
     gdn_buf_pool: Vec<Vec<u8>>,
+    d2h_block_buf_pool: Vec<Vec<u8>>,
+    d2h_block_buf_bytes: usize,
+    d2h_pool_namespace: Option<CausalChunkNamespace>,
+    d2h_pool_cross_tenant: bool,
     anchors: Vec<SemanticGdnAnchor>,
     anchor_seq: u64,
     throughput: TierThroughputEstimator,
@@ -6854,6 +6999,10 @@ impl SessionParkStore {
             #[cfg(feature = "native-cuda")]
             copy_fence: None,
             gdn_buf_pool: Vec::new(),
+            d2h_block_buf_pool: Vec::new(),
+            d2h_block_buf_bytes: 0,
+            d2h_pool_namespace: None,
+            d2h_pool_cross_tenant: false,
             anchors: Vec::new(),
             anchor_seq: 0,
             throughput: TierThroughputEstimator::default(),
@@ -7048,6 +7197,7 @@ impl SessionParkStore {
         self.base_namespace = namespace;
         self.namespace = namespace;
         self.park_identity = identity;
+        self.sync_d2h_pool_namespace();
         self.telemetry.set_active_namespace(Some(self.namespace));
     }
 
@@ -7057,6 +7207,7 @@ impl SessionParkStore {
         self.base_spec = Some(spec);
         self.base_namespace = ns;
         self.namespace = ns;
+        self.sync_d2h_pool_namespace();
         self.telemetry.set_active_namespace(Some(ns));
         self
     }
@@ -7078,6 +7229,7 @@ impl SessionParkStore {
             },
             None => self.base_namespace,
         };
+        self.sync_d2h_pool_namespace();
         self.telemetry.set_active_namespace(Some(self.namespace));
     }
 
@@ -7330,6 +7482,7 @@ impl SessionParkStore {
         {
             return;
         }
+        let _ = self.latch_d2h_pool_namespace();
         let mut any_tier_change = false;
         for (cid, bytes) in items {
             if self.block_tier.get(&cid).copied() != Some(BlockTier::Nvme)
@@ -7393,12 +7546,76 @@ impl SessionParkStore {
         }
     }
 
+    fn disable_d2h_buf_pool(&mut self) {
+        self.d2h_pool_cross_tenant = true;
+        self.d2h_block_buf_pool.clear();
+        self.d2h_block_buf_bytes = 0;
+        if let Some(nv) = &mut self.nvme {
+            nv.disable_d2h_block_buf_pool();
+        }
+    }
+
+    fn sync_d2h_pool_namespace(&mut self) {
+        if self
+            .d2h_pool_namespace
+            .is_some_and(|ns| ns != self.namespace)
+        {
+            self.disable_d2h_buf_pool();
+        }
+    }
+
+    fn latch_d2h_pool_namespace(&mut self) -> bool {
+        if self.d2h_pool_cross_tenant {
+            return false;
+        }
+        match self.d2h_pool_namespace {
+            None => {
+                self.d2h_pool_namespace = Some(self.namespace);
+                true
+            }
+            Some(ns) if ns == self.namespace => true,
+            Some(_) => {
+                self.disable_d2h_buf_pool();
+                false
+            }
+        }
+    }
+
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    fn prepare_d2h_buf_pool(&mut self) -> Option<Vec<Vec<u8>>> {
+        if !self.latch_d2h_pool_namespace() {
+            return None;
+        }
+        let mut pool = std::mem::take(&mut self.d2h_block_buf_pool);
+        let mut pool_bytes = self.d2h_block_buf_bytes;
+        self.d2h_block_buf_bytes = 0;
+        if let Some(nv) = &self.nvme {
+            nv.take_d2h_block_bufs(&mut pool, &mut pool_bytes);
+        }
+        Some(pool)
+    }
+
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    fn return_d2h_buf_pool(&mut self, bufs: Vec<Vec<u8>>) {
+        if self.d2h_pool_cross_tenant || self.d2h_pool_namespace != Some(self.namespace) {
+            return;
+        }
+        for buf in bufs {
+            drop(push_d2h_block_buf(
+                &mut self.d2h_block_buf_pool,
+                &mut self.d2h_block_buf_bytes,
+                buf,
+            ));
+        }
+    }
+
     fn insert_ram_block_in_tx(
         &mut self,
         tx: &mut SaveTransaction,
         chunk_id: ChunkId,
         bytes: Vec<u8>,
     ) -> Result<(), EngError> {
+        let _ = self.latch_d2h_pool_namespace();
         let key = self.park_key_for(&chunk_id);
         let payload = ParkedPayload {
             state: Vec::new(),
@@ -7443,21 +7660,27 @@ impl SessionParkStore {
             };
             let ev_pinned = self.is_chunk_pinned(&ev_cid);
             if let Some(nvme) = &mut self.nvme {
-                let spill_bytes = ev_payload.kv_rows;
-                let res = match nvme.enqueue_spill(ev_cid, spill_bytes.clone()) {
+                let spill_bytes = Arc::new(ev_payload.kv_rows);
+                let res = match nvme.enqueue_spill_arc(ev_cid, Arc::clone(&spill_bytes)) {
                     Err(EngError::MemoryPlan(_)) => {
                         let refcounts = &self.chunk_refcount;
                         while let Some(dropped_nvme) =
                             nvme.pop_lru_unpinned(|id| refcounts.get(id).copied().unwrap_or(0) > 0)
                         {
                             nvme_dropped.push(dropped_nvme);
-                            if nvme.enqueue_spill(ev_cid, spill_bytes.clone()).is_ok() {
+                            if nvme
+                                .enqueue_spill_arc(ev_cid, Arc::clone(&spill_bytes))
+                                .is_ok()
+                            {
                                 break;
                             }
                             // If the evicted victim's async spill write was still in-flight, its
                             // slot was deferred until the writer clears `writer_active_slots`.
                             nvme.flush();
-                            if nvme.enqueue_spill(ev_cid, spill_bytes.clone()).is_ok() {
+                            if nvme
+                                .enqueue_spill_arc(ev_cid, Arc::clone(&spill_bytes))
+                                .is_ok()
+                            {
                                 break;
                             }
                         }
@@ -7477,6 +7700,16 @@ impl SessionParkStore {
                         tx.nvme_evicted.extend(nvme_dropped);
                         return Err(err);
                     } else {
+                        if !self.d2h_pool_cross_tenant
+                            && self.d2h_pool_namespace == Some(self.namespace)
+                            && let Ok(buf) = Arc::try_unwrap(spill_bytes)
+                        {
+                            drop(push_d2h_block_buf(
+                                &mut self.d2h_block_buf_pool,
+                                &mut self.d2h_block_buf_bytes,
+                                buf,
+                            ));
+                        }
                         ram_dropped.push(ev_cid);
                     }
                 } else {
@@ -7486,6 +7719,13 @@ impl SessionParkStore {
                 if ev_pinned {
                     return Err(EngError::MemoryPlan(
                         "session_park: cannot evict pinned block without NVMe spill".to_owned(),
+                    ));
+                }
+                if !self.d2h_pool_cross_tenant && self.d2h_pool_namespace == Some(self.namespace) {
+                    drop(push_d2h_block_buf(
+                        &mut self.d2h_block_buf_pool,
+                        &mut self.d2h_block_buf_bytes,
+                        ev_payload.kv_rows,
                     ));
                 }
                 ram_dropped.push(ev_cid);
@@ -8644,12 +8884,16 @@ impl SessionParkStore {
             if let Some(nvme) = self.nvme.as_mut() {
                 nvme.cap_max_bytes(budget.honeycomb_quota_bytes())?;
             } else if let Some(dir) = &self.config.nvme_dir {
-                self.nvme = Some(FreelistSpillStore::open_with_direct_io(
+                let mut opened = FreelistSpillStore::open_with_direct_io(
                     dir,
                     self.full_block_bytes.max(1),
                     self.config.nvme_max_bytes,
                     self.config.nvme_direct_io,
-                )?);
+                )?;
+                if self.d2h_pool_cross_tenant {
+                    opened.disable_d2h_block_buf_pool();
+                }
+                self.nvme = Some(opened);
             }
             self.attach_shared_disk_budget(Arc::clone(budget));
         }
@@ -8920,7 +9164,7 @@ fn read_q8_slices_chunked(
     Ok(Some(out))
 }
 
-#[cfg(feature = "native-cuda")]
+#[cfg(all(test, feature = "native-cuda"))]
 #[allow(clippy::too_many_arguments)]
 fn read_q8_block_run_coalesced(
     ctx: &CudaContext,
@@ -9981,6 +10225,7 @@ impl SessionParkStore {
             stream
         };
         let buf_pool = std::cell::RefCell::new(std::mem::take(&mut self.gdn_buf_pool));
+        let d2h_pool = std::cell::RefCell::new(self.prepare_d2h_buf_pool());
         let row_bytes = hkv * hd * 2;
         let tail_start_block = full_blocks;
 
@@ -9997,7 +10242,8 @@ impl SessionParkStore {
                     (true, None) => {
                         if let Some(layout) = &layout {
                             let planes = [(k, 0), (k, spec.k_scales_offset)];
-                            read_q8_block_run_coalesced(
+                            let mut d2h_guard = d2h_pool.borrow_mut();
+                            read_q8_block_run_coalesced_into(
                                 ctx,
                                 d2h_stream,
                                 &mut stg,
@@ -10007,6 +10253,7 @@ impl SessionParkStore {
                                 run_len,
                                 block_tokens,
                                 cancel,
+                                d2h_guard.as_mut(),
                             )
                         } else {
                             read_f16_single_block_run_coalesced(
@@ -10030,7 +10277,8 @@ impl SessionParkStore {
                                 (v, 0),
                                 (v, spec.v_scales_offset),
                             ];
-                            read_q8_block_run_coalesced(
+                            let mut d2h_guard = d2h_pool.borrow_mut();
+                            read_q8_block_run_coalesced_into(
                                 ctx,
                                 d2h_stream,
                                 &mut stg,
@@ -10040,6 +10288,7 @@ impl SessionParkStore {
                                 run_len,
                                 block_tokens,
                                 cancel,
+                                d2h_guard.as_mut(),
                             )
                         } else {
                             read_f16_block_run_coalesced(
@@ -10176,6 +10425,9 @@ impl SessionParkStore {
             if self.gdn_buf_pool.len() < MAX_RECYCLED_GDN_BUFFERS {
                 self.gdn_buf_pool.push(buf);
             }
+        }
+        if let Some(rem) = d2h_pool.into_inner() {
+            self.return_d2h_buf_pool(rem);
         }
         if !matches!(res, Ok(true))
             && let Some(cs) = &copy_stream
@@ -11588,6 +11840,7 @@ impl SessionParkStore {
             stream
         };
         let buf_pool = std::cell::RefCell::new(std::mem::take(&mut self.gdn_buf_pool));
+        let d2h_pool = std::cell::RefCell::new(self.prepare_d2h_buf_pool());
         let row_bytes = self.heads_kv * self.head_dim * 2;
         let attend_slots = layout.kv.layers;
         let pool = layout.delta;
@@ -11606,7 +11859,8 @@ impl SessionParkStore {
                         (kv_buf, planes[2]),
                         (kv_buf, planes[3]),
                     ];
-                    read_q8_block_run_coalesced(
+                    let mut d2h_guard = d2h_pool.borrow_mut();
+                    read_q8_block_run_coalesced_into(
                         ctx,
                         d2h_stream,
                         &mut stg,
@@ -11616,6 +11870,7 @@ impl SessionParkStore {
                         run_len,
                         block_tokens,
                         cancel,
+                        d2h_guard.as_mut(),
                     )
                 } else {
                     read_f16_block_run_coalesced(
@@ -11715,6 +11970,9 @@ impl SessionParkStore {
             if self.gdn_buf_pool.len() < MAX_RECYCLED_GDN_BUFFERS {
                 self.gdn_buf_pool.push(buf);
             }
+        }
+        if let Some(rem) = d2h_pool.into_inner() {
+            self.return_d2h_buf_pool(rem);
         }
         if !matches!(res, Ok(true))
             && let Some(cs) = &copy_stream
@@ -14914,6 +15172,185 @@ mod tests {
 
         drop(pool);
         drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn freelist_spill_recycles_d2h_buffers_within_caps_and_disables_on_cross_tenant() {
+        let dir = temp_nvme_dir("d2h_buf_pool_recycle");
+        let mut store = FreelistSpillStore::open(&dir, 4_096, None).unwrap();
+        let total = MAX_D2H_RECYCLE_BLOCKS + 4;
+        for i in 0..total {
+            store
+                .enqueue_spill([i as u8; 32], vec![0x3Cu8; 4_096])
+                .unwrap();
+        }
+        store.flush();
+        assert_eq!(store.d2h_block_buf_pool_len(), MAX_D2H_RECYCLE_BLOCKS);
+        assert!(store.d2h_block_buf_pool_bytes() <= MAX_D2H_RECYCLE_BYTES);
+
+        let mut taken = Vec::new();
+        let mut taken_bytes = 0usize;
+        store.take_d2h_block_bufs(&mut taken, &mut taken_bytes);
+        assert_eq!(taken.len(), MAX_D2H_RECYCLE_BLOCKS);
+        assert_eq!(store.d2h_block_buf_pool_len(), 0);
+        assert_eq!(store.d2h_block_buf_pool_bytes(), 0);
+        let popped = taken.pop().unwrap();
+        let recycled_ptr = popped.as_ptr() as usize;
+        store.enqueue_spill([0xFEu8; 32], popped).unwrap();
+        store.flush();
+        let mut taken_again = Vec::new();
+        let mut taken_again_bytes = 0usize;
+        store.take_d2h_block_bufs(&mut taken_again, &mut taken_again_bytes);
+        assert_eq!(taken_again.len(), 1);
+        assert_eq!(taken_again[0].as_ptr() as usize, recycled_ptr);
+
+        // Cancelled in-flight write also recycles its buffer after the writer releases it.
+        // Mark cancellation directly (without flushing under the pause hook) to avoid deadlock.
+        let hook: WritePauseHook =
+            Arc::new((Mutex::new((false, false)), std::sync::Condvar::new()));
+        store.set_write_pause_hook(Some(Arc::clone(&hook)));
+        store
+            .enqueue_spill([0xF1u8; 32], vec![0x55u8; 4_096])
+            .unwrap();
+        store
+            .enqueue_spill([0xF2u8; 32], vec![0x66u8; 4_096])
+            .unwrap();
+        {
+            let (lk, cv) = &*hook;
+            let mut st = lk.lock().unwrap_or_else(|e| e.into_inner());
+            while !st.0 {
+                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            let f2_meta = store.slots.remove(&[0xF2u8; 32]).unwrap();
+            {
+                let mut guard = store.shared.lock().unwrap_or_else(|e| e.into_inner());
+                guard.cancelled_ops.insert(f2_meta.op_seq);
+            }
+            st.1 = true;
+            cv.notify_all();
+        }
+        store.flush();
+        store.set_write_pause_hook(None);
+        assert_eq!(store.d2h_block_buf_pool_len(), 2);
+
+        // Cross-tenant switch clears pooled buffers and rejects both stale in-flight and later jobs.
+        let hook2: WritePauseHook =
+            Arc::new((Mutex::new((false, false)), std::sync::Condvar::new()));
+        store.set_write_pause_hook(Some(Arc::clone(&hook2)));
+        store
+            .enqueue_spill([0xF4u8; 32], vec![0x88u8; 4_096])
+            .unwrap();
+        store
+            .enqueue_spill([0xF5u8; 32], vec![0x99u8; 4_096])
+            .unwrap();
+        {
+            let (lk, cv) = &*hook2;
+            let mut st = lk.lock().unwrap_or_else(|e| e.into_inner());
+            while !st.0 {
+                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            store.disable_d2h_block_buf_pool();
+            assert_eq!(store.d2h_block_buf_pool_len(), 0);
+            st.1 = true;
+            cv.notify_all();
+        }
+        store.flush();
+        store.set_write_pause_hook(None);
+        assert_eq!(store.d2h_block_buf_pool_len(), 0);
+        store
+            .enqueue_spill([0xF3u8; 32], vec![0x77u8; 4_096])
+            .unwrap();
+        store.flush();
+        assert_eq!(store.d2h_block_buf_pool_len(), 0);
+
+        // Byte cap prevents exceeding MAX_D2H_RECYCLE_BYTES even when block count is small.
+        let big_dir = temp_nvme_dir("d2h_buf_pool_bytes_cap");
+        let block_bytes = 2 * 1024 * 1024;
+        let mut big = FreelistSpillStore::open(&big_dir, block_bytes, None).unwrap();
+        for i in 0..9u8 {
+            big.enqueue_spill([i; 32], vec![0x11u8; block_bytes])
+                .unwrap();
+        }
+        big.flush();
+        let expected_blocks = MAX_D2H_RECYCLE_BYTES / block_bytes;
+        assert_eq!(big.d2h_block_buf_pool_len(), expected_blocks);
+        assert!(big.d2h_block_buf_pool_bytes() <= MAX_D2H_RECYCLE_BYTES);
+
+        // SessionParkStore namespace transitions (A -> B -> A and non-prepare A -> B) fail closed.
+        let park_dir = temp_nvme_dir("d2h_buf_pool_park_ns");
+        let cfg = SessionParkConfig {
+            session_park: true,
+            nvme_dir: Some(park_dir.clone()),
+            ..SessionParkConfig::default()
+        };
+        let ns_a = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+            model_digest: [0xA1u8; 32],
+            tokenizer_digest: [0u8; 32],
+            adapter_digest: [0u8; 32],
+            rope_and_layout_digest: [0u8; 32],
+            tenant_scope: [0u8; 32],
+        });
+        let ns_b = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+            model_digest: [0xB2u8; 32],
+            tokenizer_digest: [0u8; 32],
+            adapter_digest: [0u8; 32],
+            rope_and_layout_digest: [0u8; 32],
+            tenant_scope: [0u8; 32],
+        });
+        let (_, ident) = test_ns_and_ident();
+        let mut park =
+            SessionParkStore::new_host(cfg.clone(), ns_a, ident.clone(), 1, 0, 2, 64, false)
+                .unwrap();
+        {
+            let nv = park.nvme.as_mut().expect("armed park opens nvme");
+            nv.enqueue_spill([0xA1u8; 32], vec![0x44u8; 4_096]).unwrap();
+            nv.flush();
+            assert_eq!(nv.d2h_block_buf_pool_len(), 1);
+        }
+        let pulled = park.prepare_d2h_buf_pool().unwrap();
+        assert_eq!(pulled.len(), 1);
+        park.return_d2h_buf_pool(pulled);
+        {
+            let nv = park.nvme.as_mut().unwrap();
+            nv.enqueue_spill([0xA2u8; 32], vec![0x45u8; 4_096]).unwrap();
+            nv.flush();
+            assert_eq!(nv.d2h_block_buf_pool_len(), 1);
+        }
+        // A -> B -> A must stay permanently disabled even when switching back to A.
+        park.set_identity(ns_b, ident.clone());
+        assert!(park.d2h_pool_cross_tenant);
+        assert_eq!(park.nvme.as_ref().unwrap().d2h_block_buf_pool_len(), 0);
+        assert!(park.d2h_block_buf_pool.is_empty());
+        park.set_identity(ns_a, ident.clone());
+        assert!(park.prepare_d2h_buf_pool().is_none());
+
+        // Non-prepare insert_ram_block_in_tx on A latches ns_a so switching to B fails closed.
+        let park_dir_b = temp_nvme_dir("d2h_buf_pool_park_ns_b");
+        let cfg_b = SessionParkConfig {
+            session_park: true,
+            nvme_dir: Some(park_dir_b.clone()),
+            ..cfg
+        };
+        let mut park_b =
+            SessionParkStore::new_host(cfg_b, ns_a, ident, 1, 0, 2, 64, false).unwrap();
+        let mut tx = park_b.begin_tx();
+        park_b
+            .insert_ram_block_in_tx(&mut tx, [0xC1u8; 32], vec![0x22u8; 128])
+            .unwrap();
+        assert_eq!(park_b.d2h_pool_namespace, Some(ns_a));
+        park_b.set_tenant_scope(Some("tenant-b"));
+        assert!(park_b.d2h_pool_cross_tenant);
+        assert!(park_b.prepare_d2h_buf_pool().is_none());
+
+        drop(park_b);
+        drop(park);
+        drop(big);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&park_dir_b);
+        let _ = std::fs::remove_dir_all(&park_dir);
+        let _ = std::fs::remove_dir_all(&big_dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
