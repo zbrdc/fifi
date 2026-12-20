@@ -1336,7 +1336,13 @@ mod lock_retry_tests {
             err.starts_with("another process holds the cache directory: "),
             "{err}"
         );
-        assert!(err.ends_with("(os error 11)"), "{err}");
+        assert!(
+            err.ends_with(&format!(
+                "(os error {})",
+                rustix::io::Errno::WOULDBLOCK.raw_os_error()
+            )),
+            "{err}"
+        );
     }
 }
 
