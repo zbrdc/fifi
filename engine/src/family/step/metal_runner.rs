@@ -2530,12 +2530,12 @@ mod tests {
 
         let vocab = stepper.runner.vocab();
         let host_logits = stepper.logits(prompt[0]).expect("host ref logits");
-        let (host_best_id, host_best_val) = host_logits
-            .iter()
-            .enumerate()
-            .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
+        let (host_best_id, host_best_val) = host_logits.iter().enumerate().fold(
+            (0usize, f32::NEG_INFINITY),
+            |(bi, bv), (i, &v)| {
                 if v > bv { (i, v) } else { (bi, bv) }
-            });
+            },
+        );
         stepper.reset().expect("reset greedy");
         let (gpu_best_id, gpu_best_val) = stepper
             .runner
@@ -2614,7 +2614,11 @@ mod tests {
             let cpu_tok =
                 sample_logits("cpu ref", &host_logits, &mut s_cpu, vocab).expect("host ref draw");
             assert_eq!(dev_tok, cpu_tok, "params={params:?}");
-            assert_eq!(s_dev.rng_state(), s_cpu.rng_state(), "rng params={params:?}");
+            assert_eq!(
+                s_dev.rng_state(),
+                s_cpu.rng_state(),
+                "rng params={params:?}"
+            );
             assert_eq!(s_dev.first_top2_margin(), s_cpu.first_top2_margin());
         }
     }
