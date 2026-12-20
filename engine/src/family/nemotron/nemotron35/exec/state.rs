@@ -16,6 +16,8 @@ pub(super) enum BlockState {
     Moe,
 }
 
+pub(super) type MambaByteSlices<'a> = (Vec<&'a [u8]>, Vec<&'a [u8]>);
+
 /// One session's zero-initialized, independently owned recurrent and attention storage.
 #[derive(Clone)]
 pub struct NemotronState {
@@ -81,7 +83,7 @@ impl NemotronState {
     }
 
     /// Borrows each Mamba block's little-endian F32 conv ring and SSM state byte slices in visit order.
-    pub(super) fn mamba_byte_slices(&self) -> Result<(Vec<&[u8]>, Vec<&[u8]>), EngError> {
+    pub(super) fn mamba_byte_slices(&self) -> Result<MambaByteSlices<'_>, EngError> {
         let mut rings = Vec::new();
         let mut records = Vec::new();
         for block in &self.blocks {

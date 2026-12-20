@@ -180,7 +180,7 @@ impl<S: WeightSource> NemotronExecutor<S> {
             }
             st.tokens.push_eager_prompt(toks);
         } else {
-            st.tokens.prefill_with(toks, self.context_limit, |rows| {
+            let _ = st.tokens.prefill_with(toks, self.context_limit, |rows| {
                 st.stack.prefill_prefix(rows)?;
                 Ok(std::ops::ControlFlow::Continue(()))
             })?;
