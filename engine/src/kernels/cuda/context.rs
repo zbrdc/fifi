@@ -1519,6 +1519,7 @@ impl CudaContext {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn workspace_row_score(
         &self,
         weight: &DeviceBuffer,
