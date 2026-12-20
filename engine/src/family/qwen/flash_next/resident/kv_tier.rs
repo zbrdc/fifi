@@ -326,24 +326,26 @@ mod tests {
         assert!(exec.disk_ref().is_some());
         assert_eq!(exec.prefix.limits(), StoreLimits::default());
 
-        // Canonical prepare_slot -> slab_layout -> finish round-trip and budget refusal.
+        // `prefill` holds the trailing prompt token pending, so `[1, 2, 3]` feeds `pos == 2`.
         exec.prefill(&mut session, &[1, 2, 3]).unwrap();
         let saved = exec.decoder.snapshot(&session.state).unwrap();
+        let pos = saved.pos() as usize;
+        assert_eq!(pos, 2);
         let parts = exec.disk_parts(None).expect("disk armed");
         let prepared = parts
             .family
             .prepare_slot(&saved)
             .unwrap()
             .expect("canonical bytes");
-        let layout = parts.family.slab_layout(3).unwrap();
+        let layout = parts.family.slab_layout(pos).unwrap();
         let total = usize::try_from(layout.object_bytes().into_iter().sum::<u64>()).unwrap();
         let mut raw = vec![0u8; total];
         prepared.read(0, &mut raw).unwrap();
         let first_bytes = raw.clone();
 
         let mut parts = exec.disk_parts(None).expect("disk armed");
-        let restored = parts.family.finish(raw, 3).unwrap();
-        assert_eq!(restored.pos(), 3);
+        let restored = parts.family.finish(raw, pos).unwrap();
+        assert_eq!(restored.pos() as usize, pos);
         let reexported = parts
             .family
             .prepare_slot(&restored)
@@ -362,7 +364,7 @@ mod tests {
         // Over-budget restore fails closed.
         exec.prefix_budget = Some(1);
         let parts = exec.disk_parts(None).expect("disk armed");
-        assert!(parts.family.room_for(3).is_err());
+        assert!(parts.family.room_for(pos).is_err());
 
         // Explicit cancel handles empty async promote queue cleanly.
         exec.cancel_async_disk_promote_owner(None);
