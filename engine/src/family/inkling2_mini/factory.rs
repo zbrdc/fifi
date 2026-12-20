@@ -350,6 +350,15 @@ mod executor {
             session.reset(&mut self.stepper)
         }
 
+        crate::family::executor::impl_serial_score!(DecodeSession, |this, _st, req, cancel| {
+            crate::family::executor::score_serial_rows(
+                &mut this.stepper,
+                req,
+                cancel,
+                UNPADDED_VOCAB,
+            )
+        });
+
         fn prefill_piece(&self) -> Option<usize> {
             Some(self.stepper.decoder.prefill_rows())
         }
