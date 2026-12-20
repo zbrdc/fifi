@@ -11,11 +11,10 @@
 //! code-domain kernel contract bit-for-bit in algebra and keeping `FIFI_KVQ_DERIVED_STATE`
 //! independent of any full-precision `Table` copy.
 
-use super::{Bias, Partitions, Query, bad, dot, page_pair_ends};
+use super::{Partitions, Query, bad, dot, page_pair_ends};
 use crate::EngError;
 use crate::family::flint::reference::AttentionPartial;
-use crate::family::kvq_codec;
-use crate::family::step::derived_state::{DerivedPage, Plane};
+use crate::family::step::derived_state::DerivedPage;
 use half::f16;
 
 /// Precomputed bit offsets (`off[c]`) and integer bit widths (`bits[c]`) for packed-order
@@ -339,6 +338,13 @@ where
     precise.merge(&coarse)?;
     precise.finish(sink)
 }
+
+#[cfg(test)]
+use super::Bias;
+#[cfg(test)]
+use crate::family::kvq_codec;
+#[cfg(test)]
+use crate::family::step::derived_state::Plane;
 
 /// Independent oracle decoding `V` explicitly via `inv8_v` (no linearity optimization) to verify
 /// `linear_page_partial` to machine precision.
