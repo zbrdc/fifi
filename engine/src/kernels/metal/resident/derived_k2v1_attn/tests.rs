@@ -451,10 +451,10 @@ fn metal_derived_k2v1_attn_handles_empty_splits_word_crossings_and_bad_aux() {
 }
 
 #[test]
-#[ignore = "Metal GPU bandwidth microbenchmark for 8192-row K2V1 DerivedPage"]
+#[ignore = "Metal GPU roofline sweep for 8192-row K2V1 DerivedPage"]
 fn bench_metal_derived_k2v1_8192() {
     let rig = Rig::new();
-    let (hd, rows, splits) = (256usize, 8192usize, 32usize);
+    let (hd, rows) = (256usize, 8192usize);
     let tenant = [7u8; 32];
     let k_data = synth(rows * hd, 0x33);
     let v_data = synth(rows * hd, 0x44);
@@ -509,6 +509,17 @@ fn bench_metal_derived_k2v1_8192() {
     let vp = store.get(&v_id).unwrap();
     let (k_inv8, k_aux) = kp.table_words();
     let (v_inv8, v_aux) = vp.table_words();
+    let k_bits = &k_aux[2 * hd..3 * hd];
+    let v_bits = &v_aux[2 * hd..3 * hd];
+    let k_active = k_bits.iter().filter(|&&b| b > 0.0).count();
+    let v_active = v_bits.iter().filter(|&&b| b > 0.0).count();
+    let k_all_b2 = k_bits.iter().all(|&b| b == 2.0);
+    let v_all_b1 = v_bits.iter().all(|&b| b == 1.0);
+    eprintln!(
+        "METAL_PAGE_META D={hd} R={rows} kw={} vw={} k_active={k_active} v_active={v_active} k_all_b2={k_all_b2} v_all_b1={v_all_b1}",
+        kp.row_words(),
+        vp.row_words()
+    );
     let q_buf = rig.ctx.upload(&f32_bytes(&synth(hd, 0x77))).expect("q");
     let kp_buf = rig.ctx.upload(&u32_bytes(kp.packed_rows())).expect("kp");
     let ki_buf = rig.ctx.upload(&i8_bytes(k_inv8)).expect("ki");
@@ -516,46 +527,133 @@ fn bench_metal_derived_k2v1_8192() {
     let vp_buf = rig.ctx.upload(&u32_bytes(vp.packed_rows())).expect("vp");
     let vi_buf = rig.ctx.upload(&i8_bytes(v_inv8)).expect("vi");
     let va_buf = rig.ctx.upload(&f32_bytes(v_aux)).expect("va");
-    let om_buf = rig.ctx.allocate(splits * 4).expect("om");
-    let ol_buf = rig.ctx.allocate(splits * 4).expect("ol");
-    let ov_buf = rig.ctx.allocate(splits * hd * 4).expect("ov");
+    let max_splits = 64usize;
+    let om_buf = rig.ctx.allocate(max_splits * 4).expect("om");
+    let ol_buf = rig.ctx.allocate(max_splits * 4).expect("ol");
+    let ov_buf = rig.ctx.allocate(max_splits * hd * 4).expect("ov");
     let st_buf = rig.ctx.upload(&0u32.to_le_bytes()).expect("st");
-    let call = DerivedK2v1Call {
-        q: q_buf.range(0, q_buf.bytes()).expect("qr"),
-        k_packed: kp_buf.range(0, kp_buf.bytes()).expect("kpr"),
-        k_inv8: ki_buf.range(0, ki_buf.bytes()).expect("kir"),
-        k_aux: ka_buf.range(0, ka_buf.bytes()).expect("kar"),
-        v_packed: vp_buf.range(0, vp_buf.bytes()).expect("vpr"),
-        v_inv8: vi_buf.range(0, vi_buf.bytes()).expect("vir"),
-        v_aux: va_buf.range(0, va_buf.bytes()).expect("var"),
-        out_m: om_buf.range(0, om_buf.bytes()).expect("omr"),
-        out_l: ol_buf.range(0, ol_buf.bytes()).expect("olr"),
-        out_v: ov_buf.range(0, ov_buf.bytes()).expect("ovr"),
-        status: st_buf.range(0, 4).expect("str"),
-        shape: DerivedK2v1Shape {
-            head_dim: hd,
-            rows,
-            k_row_words: kp.row_words(),
-            v_row_words: vp.row_words(),
-            n_splits: splits,
-            scale: 1.0 / (hd as f32).sqrt(),
-        },
-    };
-    let _ = rig.ctx.derived_k2v1_attn_timed(call, 8).expect("warmup");
-    let repeats = 64usize;
-    let total_ns = rig
-        .ctx
-        .derived_k2v1_attn_timed(call, repeats)
-        .expect("timed");
-    let us_per_page = (total_ns as f64 / 1e3) / repeats as f64;
     let page_bytes = kp_buf.bytes()
         + ki_buf.bytes()
         + ka_buf.bytes()
         + vp_buf.bytes()
         + vi_buf.bytes()
         + va_buf.bytes();
-    let eff_gbps = (page_bytes as f64 / 1e9) / (us_per_page / 1e6);
-    eprintln!(
-        "METAL_BENCH_K2V1 D={hd} R={rows} splits={splits} page_bytes={page_bytes} us_per_page={us_per_page:.2} eff_gbps={eff_gbps:.2}"
-    );
+    let row_bytes = (kp.row_words() + vp.row_words()) * 4;
+    let table_bytes = ki_buf.bytes() + vi_buf.bytes() + ka_buf.bytes() + va_buf.bytes();
+
+    for splits in [1usize, 2, 4, 8, 16, 32, 64] {
+        let call = DerivedK2v1Call {
+            q: q_buf.range(0, q_buf.bytes()).expect("qr"),
+            k_packed: kp_buf.range(0, kp_buf.bytes()).expect("kpr"),
+            k_inv8: ki_buf.range(0, ki_buf.bytes()).expect("kir"),
+            k_aux: ka_buf.range(0, ka_buf.bytes()).expect("kar"),
+            v_packed: vp_buf.range(0, vp_buf.bytes()).expect("vpr"),
+            v_inv8: vi_buf.range(0, vi_buf.bytes()).expect("vir"),
+            v_aux: va_buf.range(0, va_buf.bytes()).expect("var"),
+            out_m: om_buf.range(0, splits * 4).expect("omr"),
+            out_l: ol_buf.range(0, splits * 4).expect("olr"),
+            out_v: ov_buf.range(0, splits * hd * 4).expect("ovr"),
+            status: st_buf.range(0, 4).expect("str"),
+            shape: DerivedK2v1Shape {
+                head_dim: hd,
+                rows,
+                k_row_words: kp.row_words(),
+                v_row_words: vp.row_words(),
+                n_splits: splits,
+                scale: 1.0 / (hd as f32).sqrt(),
+            },
+        };
+        let _ = rig.ctx.derived_k2v1_attn_timed(call, 4).expect("warmup");
+        let repeats = 32usize;
+        let total_ns = rig
+            .ctx
+            .derived_k2v1_attn_timed(call, repeats)
+            .expect("timed");
+        let us = (total_ns as f64 / 1e3) / repeats as f64;
+        let eff_gbps = (page_bytes as f64 / 1e9) / (us / 1e6);
+        let logical_bytes = rows * row_bytes + splits * table_bytes;
+        let log_gbps = (logical_bytes as f64 / 1e9) / (us / 1e6);
+        eprintln!(
+            "METAL_SWEEP mode=mixed splits={splits:2} rows={rows} us={us:7.2} eff_gbps={eff_gbps:6.2} log_gbps={log_gbps:6.2}"
+        );
+    }
+
+    for splits in [1usize, 8, 32] {
+        let r_probe = splits;
+        let call = DerivedK2v1Call {
+            q: q_buf.range(0, q_buf.bytes()).expect("qr"),
+            k_packed: kp_buf.range(0, r_probe * kp.row_words() * 4).expect("kpr"),
+            k_inv8: ki_buf.range(0, ki_buf.bytes()).expect("kir"),
+            k_aux: ka_buf.range(0, ka_buf.bytes()).expect("kar"),
+            v_packed: vp_buf.range(0, r_probe * vp.row_words() * 4).expect("vpr"),
+            v_inv8: vi_buf.range(0, vi_buf.bytes()).expect("vir"),
+            v_aux: va_buf.range(0, va_buf.bytes()).expect("var"),
+            out_m: om_buf.range(0, splits * 4).expect("omr"),
+            out_l: ol_buf.range(0, splits * 4).expect("olr"),
+            out_v: ov_buf.range(0, splits * hd * 4).expect("ovr"),
+            status: st_buf.range(0, 4).expect("str"),
+            shape: DerivedK2v1Shape {
+                head_dim: hd,
+                rows: r_probe,
+                k_row_words: kp.row_words(),
+                v_row_words: vp.row_words(),
+                n_splits: splits,
+                scale: 1.0 / (hd as f32).sqrt(),
+            },
+        };
+        let _ = rig.ctx.derived_k2v1_attn_timed(call, 4).expect("warmup");
+        let total_ns = rig.ctx.derived_k2v1_attn_timed(call, 32).expect("timed");
+        let us = (total_ns as f64 / 1e3) / 32.0;
+        eprintln!("METAL_SWEEP mode=phase02_only splits={splits:2} rows={r_probe:2} us={us:7.2}");
+    }
+
+    let mut ka_u = k_aux.to_vec();
+    let mut va_u = v_aux.to_vec();
+    for c in 0..hd {
+        ka_u[2 * hd + c] = 2.0;
+        va_u[2 * hd + c] = 1.0;
+    }
+    let kau_buf = rig.ctx.upload(&f32_bytes(&ka_u)).expect("kau");
+    let vau_buf = rig.ctx.upload(&f32_bytes(&va_u)).expect("vau");
+    let kw_u = (2 * hd) / 32;
+    let vw_u = hd / 32 + 1;
+    let kpu_buf = rig
+        .ctx
+        .upload(&u32_bytes(&vec![0x5555_aaaa_u32; rows * kw_u]))
+        .expect("kpu");
+    let vpu_buf = rig
+        .ctx
+        .upload(&u32_bytes(&vec![0x3c00_u32; rows * vw_u]))
+        .expect("vpu");
+    for splits in [1usize, 8, 32, 64] {
+        let call = DerivedK2v1Call {
+            q: q_buf.range(0, q_buf.bytes()).expect("qr"),
+            k_packed: kpu_buf.range(0, kpu_buf.bytes()).expect("kpr"),
+            k_inv8: ki_buf.range(0, ki_buf.bytes()).expect("kir"),
+            k_aux: kau_buf.range(0, kau_buf.bytes()).expect("kar"),
+            v_packed: vpu_buf.range(0, vpu_buf.bytes()).expect("vpr"),
+            v_inv8: vi_buf.range(0, vi_buf.bytes()).expect("vir"),
+            v_aux: vau_buf.range(0, vau_buf.bytes()).expect("var"),
+            out_m: om_buf.range(0, splits * 4).expect("omr"),
+            out_l: ol_buf.range(0, splits * 4).expect("olr"),
+            out_v: ov_buf.range(0, splits * hd * 4).expect("ovr"),
+            status: st_buf.range(0, 4).expect("str"),
+            shape: DerivedK2v1Shape {
+                head_dim: hd,
+                rows,
+                k_row_words: kw_u,
+                v_row_words: vw_u,
+                n_splits: splits,
+                scale: 1.0 / (hd as f32).sqrt(),
+            },
+        };
+        let _ = rig.ctx.derived_k2v1_attn_timed(call, 4).expect("warmup");
+        let total_ns = rig.ctx.derived_k2v1_attn_timed(call, 32).expect("timed");
+        let us = (total_ns as f64 / 1e3) / 32.0;
+        let u_bytes = rows * (kw_u + vw_u) * 4 + table_bytes;
+        let eff_gbps = (u_bytes as f64 / 1e9) / (us / 1e6);
+        eprintln!(
+            "METAL_SWEEP mode=uniform_k2v1 splits={splits:2} rows={rows} us={us:7.2} eff_gbps={eff_gbps:6.2}"
+        );
+    }
 }
