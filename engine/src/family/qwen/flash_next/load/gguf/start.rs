@@ -32,6 +32,7 @@ use crate::{
     EngError,
     family::{
         decode_step::flash_runtime::{BuildGuard, ple_threads},
+        engine_announce::spawn_planned_engine,
         expert_bank::bank_tier::TierChoice,
         kv_disk::KvCacheSettings,
         mem::Facts,
@@ -52,7 +53,7 @@ use crate::{
         },
         session::PrefixIdentity,
     },
-    sched::worker::{Engine, ReadyNote, spawn_engine_noted},
+    sched::worker::{Engine, ReadyNote},
     tokenizer::{TokenizerBundle, TokenizerPin},
     weights::{GgufHeader, gguf_identity_digest, sha256_hex},
 };
@@ -167,7 +168,7 @@ fn plan(
 /// The serving half, the pack's `start` (`cuda/start.rs`) over the GGUF modules: the tokenizer
 /// pin, the bundle, the rules and the identity on the calling thread, then the engine thread
 /// builds everything CUDA inside `gguf_start::make`. The plan chose the context before the
-/// spawn, so it is returned directly: there is nothing to announce.
+/// spawn, so the shared planned-start helper announces that value once the executor is built.
 fn serve_gguf(
     model: GgufModel,
     context: u32,
@@ -195,7 +196,7 @@ fn serve_gguf(
     let guard = BuildGuard::acquire()?;
     let began = Instant::now();
     // The engine thread builds the executor inside `cuda`, so no executor type leaves that module.
-    let engine = gguf_start::spawn(
+    let (engine, context_limit) = gguf_start::spawn(
         gguf_start::PlannedStart {
             model,
             positions,
@@ -216,7 +217,7 @@ fn serve_gguf(
         "flash-next gguf cuda: engine thread started at {:.1} s",
         began.elapsed().as_secs_f64()
     );
-    Ok((engine, bundle, context))
+    Ok((engine, bundle, context_limit))
 }
 
 /// The tokenizer pin of the artifact manifest, as the pack's start reads it.
@@ -424,30 +425,36 @@ pub(in crate::family::qwen::flash_next) fn start(
     };
     let kv_cache = kv_cache.cloned();
     let prefill_chunk = options.prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK) as usize;
-    let engine = spawn_engine_noted(prefill_chunk, ready_note, move |stages| {
-        stages.begin("initializing CUDA");
-        let projector = CudaProjector::new()?;
-        stages.begin("uploading the weights and building the decode step");
-        let driver = gguf_driver_with_index(
-            owned,
-            projector,
-            UPLOAD_CHUNK_BYTES,
-            context as usize,
-            ple_threads(),
-            setup,
-            load.context.index_format,
-        )?;
-        let ledger = Arc::clone(&driver.device().ledger);
-        let (exec, sess) = FlashCudaExecutor::open_with_server_disk(
-            driver,
-            rules,
-            identity,
-            prefix_reuse,
-            kv_cache.as_ref(),
-        )?;
-        Ok((exec.with_resource_ledger(ledger), sess))
-    })?;
-    Ok((engine, bundle, context))
+    let (engine, context_limit) = spawn_planned_engine(
+        prefill_chunk,
+        ready_note,
+        "the card",
+        move |stages, announce| {
+            stages.begin("initializing CUDA");
+            let projector = CudaProjector::new()?;
+            stages.begin("uploading the weights and building the decode step");
+            let driver = gguf_driver_with_index(
+                owned,
+                projector,
+                UPLOAD_CHUNK_BYTES,
+                context as usize,
+                ple_threads(),
+                setup,
+                load.context.index_format,
+            )?;
+            let ledger = Arc::clone(&driver.device().ledger);
+            let (exec, sess) = FlashCudaExecutor::open_with_server_disk(
+                driver,
+                rules,
+                identity,
+                prefix_reuse,
+                kv_cache.as_ref(),
+            )?;
+            announce(context);
+            Ok((exec.with_resource_ledger(ledger), sess))
+        },
+    )?;
+    Ok((engine, bundle, context_limit))
 }
 
 fn refuse(detail: impl AsRef<str>) -> EngError {

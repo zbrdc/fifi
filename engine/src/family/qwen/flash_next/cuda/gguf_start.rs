@@ -27,6 +27,7 @@ use crate::family::decode_step::flash_runtime::{BuildGuard, ple_threads};
 use crate::{
     EngError,
     family::{
+        engine_announce::spawn_planned_engine,
         executor::ExecutorOps,
         kv_disk::{HostStoreDisk, KvCacheSettings},
         mem::{ResourceLedger, moe_context::LoadPlan},
@@ -50,7 +51,7 @@ use crate::{
         },
     },
     kernels::cuda::{CudaContext, DeviceStream},
-    sched::worker::{Engine, ReadyNote, spawn_engine_noted},
+    sched::worker::{Engine, ReadyNote},
     tokenizer::{TokenizerBundle, TokenizerIdentity},
 };
 
@@ -297,10 +298,19 @@ pub(in super::super) fn spawn(
     prefill_chunk: usize,
     ready_note: ReadyNote,
     guard: BuildGuard,
-) -> Result<Engine, EngError> {
-    spawn_engine_noted(prefill_chunk, ready_note, move |stages| {
-        make(&|name| stages.begin(name), planned, guard)
-    })
+) -> Result<(Engine, u32), EngError> {
+    let positions = planned.positions;
+    let (engine, context_limit) = spawn_planned_engine::<GgufExecutor, _>(
+        prefill_chunk,
+        ready_note,
+        "the card",
+        move |stages, announce| {
+            let (executor, session) = make(&|name| stages.begin(name), planned, guard)?;
+            announce(u32::try_from(positions).unwrap_or(u32::MAX));
+            Ok((executor, session))
+        },
+    )?;
+    Ok((engine, context_limit))
 }
 
 #[cfg(test)]
