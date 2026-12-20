@@ -1619,6 +1619,12 @@ mod tests {
                     seq
                 ));
                 std::fs::create_dir_all(&path).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+                        .unwrap();
+                }
                 Self(path)
             }
         }
