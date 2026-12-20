@@ -24,8 +24,6 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use sha2::{Digest, Sha256};
-
 use crate::EngError;
 #[cfg(unix)]
 use crate::family::expert_bank::host_tier::{
@@ -12709,10 +12707,10 @@ fn namespace_for_step_state(
     let (model_digest, gguf_tok_digest) = gguf_model_and_tokenizer_digests(header);
     let (tokenizer_digest, adapter_digest) = step_text_digests(gguf_tok_digest, text_identity);
 
-    let mut scope_h = Sha256::new();
+    let mut scope_h = crate::digest::FastSha256::new();
     scope_h.update(b"fifi-step-state-tenant-v1");
-    scope_h.update(instance_id.to_le_bytes());
-    let tenant_scope: [u8; 32] = scope_h.finalize().into();
+    scope_h.update(&instance_id.to_le_bytes());
+    let tenant_scope = scope_h.finalize();
 
     let spec = CausalNamespaceSpec {
         model_digest,
@@ -12827,14 +12825,14 @@ fn namespace_for_qwen36(
     }
     .digest_with_transform(true, kv_transform);
     let tenant_scope: [u8; 32] = if identity.tenant.is_empty() {
-        let mut scope_hasher = Sha256::new();
+        let mut scope_hasher = crate::digest::FastSha256::new();
         scope_hasher.update(b"fifi-qwen36-tenant-v1");
-        scope_hasher.update(instance_id.to_le_bytes());
-        scope_hasher.finalize().into()
+        scope_hasher.update(&instance_id.to_le_bytes());
+        scope_hasher.finalize()
     } else {
         crate::family::step::chunk_identity::tenant_scope_digest(&identity.tenant)
     };
-    let hash_str = |s: &str| -> [u8; 32] { Sha256::digest(s.as_bytes()).into() };
+    let hash_str = |s: &str| -> [u8; 32] { crate::digest::sha256_bytes(s.as_bytes()) };
     let weights_digest = hash_str(&identity.weights);
     let tokenizer_digest = hash_str(&identity.tokenizer);
     let template_digest = hash_str(&identity.template);
@@ -13591,48 +13589,48 @@ fn namespace_for_mixed_device(
     block_tokens: usize,
     instance_id: u64,
 ) -> (CausalChunkNamespace, ParkIdentity, CausalNamespaceSpec) {
-    let mut layout_hasher = Sha256::new();
+    let mut layout_hasher = crate::digest::FastSha256::new();
     layout_hasher.update(b"fifi-mixed-device-layout-v2:");
-    layout_hasher.update((family.len() as u64).to_le_bytes());
+    layout_hasher.update(&(family.len() as u64).to_le_bytes());
     layout_hasher.update(family.as_bytes());
-    layout_hasher.update((kv_format_tag.len() as u64).to_le_bytes());
+    layout_hasher.update(&(kv_format_tag.len() as u64).to_le_bytes());
     layout_hasher.update(kv_format_tag.as_bytes());
-    layout_hasher.update((numeric_path.len() as u64).to_le_bytes());
+    layout_hasher.update(&(numeric_path.len() as u64).to_le_bytes());
     layout_hasher.update(numeric_path.as_bytes());
-    layout_hasher.update((block_tokens as u64).to_le_bytes());
+    layout_hasher.update(&(block_tokens as u64).to_le_bytes());
     let rec_tag: u8 = match recurrent_kind {
         RecurrentKind::None => 0,
         RecurrentKind::DeltaNet => 1,
         RecurrentKind::ConvOnly => 2,
     };
-    layout_hasher.update([rec_tag]);
+    layout_hasher.update(&[rec_tag]);
     for v in visit_meta {
         match v.kind {
             AttentionVisitKind::Global => {
-                layout_hasher.update([0u8]);
-                layout_hasher.update(0u64.to_le_bytes());
+                layout_hasher.update(&[0u8]);
+                layout_hasher.update(&0u64.to_le_bytes());
             }
             AttentionVisitKind::LocalWindow { window_rows } => {
-                layout_hasher.update([1u8]);
-                layout_hasher.update((window_rows as u64).to_le_bytes());
+                layout_hasher.update(&[1u8]);
+                layout_hasher.update(&(window_rows as u64).to_le_bytes());
             }
             AttentionVisitKind::MlaLatent => {
-                layout_hasher.update([2u8]);
-                layout_hasher.update(0u64.to_le_bytes());
+                layout_hasher.update(&[2u8]);
+                layout_hasher.update(&0u64.to_le_bytes());
             }
         }
-        layout_hasher.update((v.row_bytes as u64).to_le_bytes());
+        layout_hasher.update(&(v.row_bytes as u64).to_le_bytes());
     }
-    let layout_digest: [u8; 32] = layout_hasher.finalize().into();
+    let layout_digest = layout_hasher.finalize();
 
     let (tokenizer_digest, adapter_digest) = step_text_digests([0u8; 32], text_identity);
 
-    let mut scope_hasher = Sha256::new();
+    let mut scope_hasher = crate::digest::FastSha256::new();
     scope_hasher.update(b"fifi-mixed-device-tenant-v1:");
-    scope_hasher.update((family.len() as u64).to_le_bytes());
+    scope_hasher.update(&(family.len() as u64).to_le_bytes());
     scope_hasher.update(family.as_bytes());
-    scope_hasher.update(instance_id.to_le_bytes());
-    let tenant_scope: [u8; 32] = scope_hasher.finalize().into();
+    scope_hasher.update(&instance_id.to_le_bytes());
+    let tenant_scope = scope_hasher.finalize();
 
     let model_digest = opaque_model_digest(family, weights_digest_hex);
     let spec = CausalNamespaceSpec {

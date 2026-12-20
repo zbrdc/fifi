@@ -20,8 +20,6 @@ use std::sync::{Arc, OnceLock};
 #[cfg(unix)]
 use std::time::Instant;
 
-use sha2::{Digest, Sha256};
-
 #[cfg(feature = "native-cuda")]
 use super::chunk_identity::{encode_kv_format_tag, encode_optional_kv_format_tag};
 use super::peer_tier::PeerTierConfig;
@@ -5618,14 +5616,14 @@ fn profile_for(k_format: KvFormat, v_format: Option<KvFormat>) -> ParkProfile {
 
 #[cfg(feature = "native-cuda")]
 fn park_key_cache_config_digest(layout: &BlockPlaneLayout) -> [u8; 32] {
-    let mut cfg_hasher = Sha256::new();
+    let mut cfg_hasher = crate::digest::FastSha256::new();
     cfg_hasher.update(encode_kv_format_tag(layout.k_format()));
     cfg_hasher.update(encode_optional_kv_format_tag(layout.v_format()));
-    cfg_hasher.update(layout.shape().heads_kv.to_le_bytes());
-    cfg_hasher.update(layout.shape().head_dim.to_le_bytes());
-    cfg_hasher.update((layout.capacity() as u64).to_le_bytes());
-    cfg_hasher.update((layout.block_tokens() as u64).to_le_bytes());
-    cfg_hasher.finalize().into()
+    cfg_hasher.update(&layout.shape().heads_kv.to_le_bytes());
+    cfg_hasher.update(&layout.shape().head_dim.to_le_bytes());
+    cfg_hasher.update(&(layout.capacity() as u64).to_le_bytes());
+    cfg_hasher.update(&(layout.block_tokens() as u64).to_le_bytes());
+    cfg_hasher.finalize()
 }
 
 #[cfg(feature = "native-cuda")]
@@ -5638,12 +5636,12 @@ fn block_park_key_with_config(
     valid_tokens: usize,
 ) -> Result<ParkKey, EngError> {
     let block_u32 = u32::try_from(block_idx).map_err(|_| bad_request("block_idx overflows u32"))?;
-    let mut tmpl_hasher = Sha256::new();
+    let mut tmpl_hasher = crate::digest::FastSha256::new();
     tmpl_hasher.update(b"fifi-dormant-block-v1");
-    tmpl_hasher.update(entry_id.to_le_bytes());
-    tmpl_hasher.update((block_idx as u64).to_le_bytes());
-    tmpl_hasher.update((valid_tokens as u64).to_le_bytes());
-    let template: [u8; 32] = tmpl_hasher.finalize().into();
+    tmpl_hasher.update(&entry_id.to_le_bytes());
+    tmpl_hasher.update(&(block_idx as u64).to_le_bytes());
+    tmpl_hasher.update(&(valid_tokens as u64).to_le_bytes());
+    let template = tmpl_hasher.finalize();
 
     Ok(ParkKey {
         identity: ParkIdentity {
@@ -5679,6 +5677,7 @@ fn block_park_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     fn shape() -> KvRowShape {
         KvRowShape {
@@ -7471,8 +7470,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn nvme_spill_reader_fenced_slots_defer_overwrite_remove_truncate_and_reset() {
-        use sha2::{Digest, Sha256};
-
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("spill");
         let ledger = Arc::new(
@@ -7571,8 +7568,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn nvme_spill_zero_copy_batch_shares_run_buffer_and_auto_recycles() {
-        use sha2::{Digest, Sha256};
-
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("spill");
         let budget = SharedDiskBudget::shared_for_test(64 << 20);

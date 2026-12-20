@@ -13,6 +13,7 @@ pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
             let mut out = [0u8; 32];
             // SAFETY: `bytes.as_ptr()` is valid for `len` bytes (0 is allowed by CommonCrypto)
             // and `out` holds 32 writable bytes (`CC_SHA256_DIGEST_LENGTH`).
+            #[allow(unsafe_code, reason = "macOS libSystem CommonCrypto CC_SHA256 FFI")]
             unsafe {
                 macos_cc::CC_SHA256(bytes.as_ptr(), len, out.as_mut_ptr());
             }
@@ -44,6 +45,7 @@ impl FastSha256 {
         {
             let mut ctx = macos_cc::CcSha256Ctx::zeroed();
             // SAFETY: `ctx` matches macOS SDK `CC_SHA256_CTX` (`size=104, align=4`).
+            #[allow(unsafe_code, reason = "macOS libSystem CommonCrypto CC_SHA256 FFI")]
             let rc = unsafe { macos_cc::CC_SHA256_Init(&mut ctx) };
             debug_assert_eq!(rc, 1);
             Self { ctx }
@@ -62,6 +64,7 @@ impl FastSha256 {
         {
             for chunk in bytes.chunks(u32::MAX as usize) {
                 // SAFETY: `ctx` is initialized and `chunk` is valid for `chunk.len() <= u32::MAX`.
+                #[allow(unsafe_code, reason = "macOS libSystem CommonCrypto CC_SHA256 FFI")]
                 let rc = unsafe {
                     macos_cc::CC_SHA256_Update(&mut self.ctx, chunk.as_ptr(), chunk.len() as u32)
                 };
@@ -75,13 +78,17 @@ impl FastSha256 {
         }
     }
 
-    pub(crate) fn finalize(self) -> [u8; 32] {
+    #[cfg_attr(
+        not(all(target_os = "macos", target_arch = "aarch64")),
+        allow(unused_mut)
+    )]
+    pub(crate) fn finalize(mut self) -> [u8; 32] {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            let mut ctx = self.ctx;
             let mut out = [0u8; 32];
-            // SAFETY: `ctx` is initialized and `out` holds 32 writable bytes.
-            let rc = unsafe { macos_cc::CC_SHA256_Final(out.as_mut_ptr(), &mut ctx) };
+            // SAFETY: `self.ctx` is initialized and `out` holds 32 writable bytes.
+            #[allow(unsafe_code, reason = "macOS libSystem CommonCrypto CC_SHA256 FFI")]
+            let rc = unsafe { macos_cc::CC_SHA256_Final(out.as_mut_ptr(), &mut self.ctx) };
             debug_assert_eq!(rc, 1);
             out
         }
@@ -107,6 +114,7 @@ mod macos_cc {
     }
 
     #[link(name = "System")]
+    #[allow(unsafe_code, reason = "macOS libSystem CommonCrypto CC_SHA256 FFI")]
     unsafe extern "C" {
         pub(super) fn CC_SHA256(data: *const u8, len: u32, md: *mut u8) -> *mut u8;
         pub(super) fn CC_SHA256_Init(c: *mut CcSha256Ctx) -> i32;
