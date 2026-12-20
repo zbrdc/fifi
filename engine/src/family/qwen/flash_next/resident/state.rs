@@ -263,7 +263,7 @@ fn fixed_bytes(layers: &[LayerState], ple_ring: &ExecutionTensor) -> Result<u64,
 /// A committed `ResidentState` held by shared handles. Its arrays are immutable while shared.
 /// One growth permit charges all allocated bytes to the
 /// session budget and releases them when the snapshot drops.
-pub(super) struct ResidentSnapshot {
+pub(crate) struct ResidentSnapshot {
     layers: Vec<LayerState>,
     ple_ring: ExecutionTensor,
     history: Vec<u32>,

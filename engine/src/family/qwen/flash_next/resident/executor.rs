@@ -79,7 +79,7 @@ use crate::{
     EngError,
     family::{
         executor::{ExecutorOps, GenerationState, impl_serial_score},
-        kv_disk::{AsyncDiskOwner, DiskOwner, HostStoreDisk, PumpPhase, SharedDiskBudget},
+        kv_disk::{AsyncDiskOwner, DiskOwner, HostStoreDisk, PumpPhase},
         mlx_budget::{DeviceBudget, PRESSURE_MARGIN},
         mlx_report::{MlxExecutionPlan, MlxPrefillMemory, PrefillReason},
         prompt_feed::{FeedPiece, PrefillPath, feed_prompt_rows},
@@ -141,7 +141,7 @@ struct ChunkLog {
 }
 
 pub(crate) struct FlashSession {
-    state: ResidentState,
+    pub(super) state: ResidentState,
     core: DecodeSession,
 }
 
@@ -861,11 +861,14 @@ pub(super) mod tests {
 
     /// The synthetic model: vocabulary 8. `LIMIT` is a lowered executor limit that the finish
     /// tests set, because the decoder accepts 32,768 positions.
-    pub(super) const VOCAB: usize = 8;
+    pub(in crate::family::qwen::flash_next::resident) const VOCAB: usize = 8;
     const LIMIT: usize = 19;
     const PROMPT: [u32; 3] = [1, 2, 3];
 
-    pub(super) fn rules(eos: Vec<u32>, sampler_vocab: usize) -> FlashRules {
+    pub(in crate::family::qwen::flash_next::resident) fn rules(
+        eos: Vec<u32>,
+        sampler_vocab: usize,
+    ) -> FlashRules {
         FlashRules {
             eos,
             sampler_vocab,
@@ -887,7 +890,9 @@ pub(super) mod tests {
     }
 
     /// Builds the executor on the synthetic checkpoint. The checkpoint is leaked, as in `open`.
-    pub(super) fn build(rules: FlashRules) -> (FlashExecutor, FlashSession) {
+    pub(in crate::family::qwen::flash_next::resident) fn build(
+        rules: FlashRules,
+    ) -> (FlashExecutor, FlashSession) {
         build_with(Embedding::Flat, rules)
     }
 

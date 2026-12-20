@@ -37,7 +37,7 @@ use std::{cell::RefCell, path::Path, rc::Rc};
 
 const TIER_LABEL: &str = "flash-next mlx";
 
-pub(super) struct FlashDiskFamily<'a> {
+pub(crate) struct FlashDiskFamily<'a> {
     pub(super) kernels: RefCell<&'a mut MlxKernels>,
     pub(super) weights: &'a ResidentWeights,
     pub(super) budget: &'a mut SessionBudget,
@@ -159,7 +159,33 @@ impl FlashExecutor {
         prefix_reuse: bool,
         text_identity: &TokenizerIdentity,
     ) -> Result<(), EngError> {
-        if !prefix_reuse || !mlx_canonical_snapshot_flagged() {
+        self.enable_canonical_disk_tier_with_flag(
+            artifact,
+            kv_cache,
+            prefix_reuse,
+            text_identity,
+            mlx_canonical_snapshot_flagged(),
+        )
+    }
+
+    fn enable_canonical_disk_tier_with_flag(
+        &mut self,
+        artifact: &Path,
+        kv_cache: Option<&KvCacheSettings>,
+        prefix_reuse: bool,
+        text_identity: &TokenizerIdentity,
+        canonical_enabled: bool,
+    ) -> Result<(), EngError> {
+        if !prefix_reuse {
+            if kv_cache.is_some() {
+                eprintln!("{TIER_LABEL}: kv disk tier off: prefix_reuse is disabled");
+            }
+            return Ok(());
+        }
+        if !canonical_enabled {
+            if kv_cache.is_some() {
+                eprintln!("{TIER_LABEL}: kv disk tier off: FIFI_MLX_CANONICAL_SNAPSHOT=0");
+            }
             return Ok(());
         }
         let shape = canonical_snapshot_shape(&self.decoder.weights)?;
@@ -257,6 +283,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.json"), b"{}").unwrap();
         std::fs::write(dir.path().join("model.safetensors.index.json"), b"{}").unwrap();
+        std::fs::write(
+            dir.path().join("model-00001-of-00001.safetensors"),
+            b"synthetic-flash-next-mlx-shard",
+        )
+        .unwrap();
         dir
     }
 
@@ -281,6 +312,11 @@ mod tests {
 
         // Disabled prefix_reuse refuses to arm disk even with explicit kv_cache.
         exec.enable_canonical_disk_tier(pack.path(), Some(&kv), false, &id)
+            .unwrap();
+        assert!(exec.disk_ref().is_none());
+
+        // Rollback flag (FIFI_MLX_CANONICAL_SNAPSHOT=0) refuses to arm disk even with kv_cache.
+        exec.enable_canonical_disk_tier_with_flag(pack.path(), Some(&kv), true, &id, false)
             .unwrap();
         assert!(exec.disk_ref().is_none());
 
@@ -321,7 +357,9 @@ mod tests {
 
         // Tenant scope propagates to both store and disk tier.
         exec.set_tenant_scope(Some("tenant-a"));
+        assert_eq!(exec.prefix.tenant_scope(), Some("tenant-a"));
         exec.set_tenant_scope(Some("tenant-b"));
+        assert_eq!(exec.prefix.tenant_scope(), Some("tenant-b"));
 
         // Over-budget restore fails closed.
         exec.prefix_budget = Some(1);
