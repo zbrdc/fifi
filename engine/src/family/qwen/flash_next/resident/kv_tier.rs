@@ -198,6 +198,7 @@ impl FlashExecutor {
             false,
         )?;
         if let Some(disk) = self.disk.as_mut() {
+            disk.attach_resource_ledger(&self.resource_ledger);
             crate::family::mlx_budget::init_single_session_disk_mode(disk);
             crate::family::mlx_budget::log_snapshot_format(TIER_LABEL, None);
             self.log_host_budget();
@@ -382,6 +383,14 @@ mod tests {
         exec.enable_canonical_disk_tier(pack.path(), Some(&kv), true, &id)
             .unwrap();
         assert!(exec.has_disk_tier());
+        let ledger = exec.resource_ledger_arc().expect("resource ledger");
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let snap = ledger.snapshot();
+            assert!(snap.topology.total_physical_capacity_bytes() > 0);
+            assert!(snap.effective_physical.backed_bytes > 0);
+        }
+        let _ = ledger;
 
         // HostStoreDisk only persists entries with at least MIN_POSITIONS fed rows (`len >= MIN_POSITIONS + 1`).
         let vocab = super::super::executor::tests::VOCAB as u32;

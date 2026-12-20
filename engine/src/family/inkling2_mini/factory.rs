@@ -237,6 +237,7 @@ mod executor {
 
     pub(super) struct Executor {
         stepper: Stepper,
+        resource_ledger: std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
         eos: Vec<u32>,
         context: usize,
         trace_cache: bool,
@@ -247,8 +248,18 @@ mod executor {
 
     impl Executor {
         pub(super) fn new(decoder: Decoder, eos: Vec<u32>, context: usize) -> Self {
+            let resource_ledger =
+                crate::family::mem::resource_ledger::ResourceLedger::from_current_mac(
+                    None,
+                    decoder.mlx_active_bytes(),
+                    None,
+                    false,
+                    0,
+                    0,
+                );
             Self {
                 stepper: Stepper { decoder, fed: 0 },
+                resource_ledger,
                 eos,
                 context,
                 trace_cache: timing::phase_enabled(),
@@ -335,6 +346,12 @@ mod executor {
         /// Apple MLX output-constraint qualification awaits verified Mac runtime coverage.
         fn enforces_output_constraints(&self) -> bool {
             false
+        }
+
+        fn resource_ledger_arc(
+            &self,
+        ) -> Option<std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
+            Some(std::sync::Arc::clone(&self.resource_ledger))
         }
 
         fn check_prompt(&self, prompt_tokens: usize) -> Result<(), EngError> {

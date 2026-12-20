@@ -297,6 +297,15 @@ impl Decoder {
         }
     }
 
+    #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn mlx_active_bytes(&self) -> u64 {
+        match &self.experts {
+            Experts::Mlx { metal, .. } => metal.memory_stats().ok().map_or(0, |s| s.active),
+            Experts::GgufMlx(cache) => cache.memory_stats().map_or(0, |s| s.active),
+            Experts::GgufReference(_) => 0,
+        }
+    }
+
     pub(super) fn report_component_timings(&mut self, phase: &str) {
         let Some(cpu) = &mut self.timing else {
             return;

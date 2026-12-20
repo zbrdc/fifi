@@ -116,6 +116,7 @@ pub(crate) struct FlashExecutor {
     pub(super) prefix: PrefixSlot<ResidentSnapshot, PrefillPath>,
     /// Opt-in canonical `step-state-v2` disk tier, dropped before the decoder.
     pub(super) disk: Option<HostStoreDisk>,
+    pub(super) resource_ledger: std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
     pub(super) prefix_budget: Option<u64>,
     pub(super) tier_cap: Option<u64>,
     prefix_hit: PrefixHit,
@@ -390,6 +391,14 @@ impl FlashExecutor {
         let mut decoder = ResidentDecoder::new(kernels, ckpt, flash)?;
         decoder.set_expert_prefetch(rules.expert_prefetch);
         let state = decoder.zero_state()?;
+        let resource_ledger = crate::family::mem::resource_ledger::ResourceLedger::from_current_mac(
+            None,
+            decoder.weights.byte_len()?,
+            None,
+            false,
+            state.byte_len()?,
+            0,
+        );
         let session = FlashSession {
             state,
             core: DecodeSession::default(),
@@ -397,6 +406,7 @@ impl FlashExecutor {
         let executor = Self {
             prefix: PrefixSlot::default(),
             disk: None,
+            resource_ledger,
             prefix_budget: None,
             tier_cap: None,
             prefix_hit: PrefixHit::Miss,
@@ -895,6 +905,12 @@ impl ExecutorOps for FlashExecutor {
 
     fn cancel_async_disk_promote(&mut self) {
         self.cancel_async_disk_promote_owner(None);
+    }
+
+    fn resource_ledger_arc(
+        &self,
+    ) -> Option<std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
+        Some(std::sync::Arc::clone(&self.resource_ledger))
     }
 
     fn shared_disk_budget(
