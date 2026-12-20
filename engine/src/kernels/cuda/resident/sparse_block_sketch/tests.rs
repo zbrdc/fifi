@@ -1,13 +1,14 @@
 //! Device parity and fail-closed tests for `sparse_block_sketch`.
 
 use super::{
-    BlockSketchAppendData, BlockSketchAppendShape, BlockSketchResetShape, BlockSketchScoreData,
-    BlockSketchScoreShape,
+    BlockSketchAppendData, BlockSketchAppendFusedData, BlockSketchAppendShape,
+    BlockSketchResetShape, BlockSketchScoreData, BlockSketchScoreShape,
 };
 use crate::family::step::block_sketch::{
     F16_QNAN, append_block_minmax_cpu, f16_to_f32, init_bounds_plane, score_blocks_minmax_cpu,
 };
 use crate::family::step::sparse_exec::projection_basis;
+use crate::kernels::cuda::resident::sparse_sketch::{SparseSketchData, SparseSketchShape};
 use crate::kernels::cuda::testkit::{self, Rng};
 use crate::kernels::cuda::{CudaContext, DeviceBuffer};
 
@@ -454,4 +455,451 @@ fn sparse_block_sketch_refusals_and_nan_poison() {
     )
     .expect("poisoned score launch");
     assert_eq!(read_u32(&status_dev, &stream), 4);
+}
+
+#[test]
+fn sparse_block_sketch_fused_bit_exact_and_refusals() {
+    if !testkit::device_present("sparse_block_sketch fused parity") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("cuda ctx");
+    let stream = ctx.stream().expect("stream");
+    // Exercise fixed-k (64, 128, 256) and general (96) head_dim, unaligned pos0 across block
+    // boundaries, partial tail blocks, small and large chunks (4-warp vs 8-warp), and
+    // non-power-of-2 even ranks.
+    for (hkv, hd, rank, bt, cells, pos0, chunk_rows, dec_rows) in [
+        (
+            2usize, 64usize, 16usize, 16usize, 96usize, 7usize, 43usize, 3usize,
+        ),
+        (2, 96, 20, 12, 84, 5, 31, 2),
+        (4, 128, 72, 128, 512, 100, 290, 4),
+        (2, 256, 16, 128, 512, 120, 270, 1),
+    ] {
+        let blocks = cells.div_ceil(bt);
+        let total_rows = chunk_rows + dec_rows;
+        let mut rng = Rng::new(0x0f05_ed01 ^ ((hd as u64) << 8) ^ (pos0 as u64));
+        let basis = projection_basis(hkv, hd, rank);
+        let mut k = vec![0.0f32; total_rows * hkv * hd];
+        for v in &mut k {
+            *v = ((rng.next_u64() % 4001) as f32 - 2000.0) * 0.003;
+        }
+        // Plant pure -0.0 and +0.0 token rows to exercise signed-zero projection tie breaking.
+        for x in &mut k[..hkv * hd] {
+            *x = -0.0;
+        }
+        for x in &mut k[hkv * hd..2 * hkv * hd] {
+            *x = 0.0;
+        }
+
+        let k_dev = ctx.upload(&f32s_to_bytes(&k)).expect("k");
+        let basis_dev = ctx.upload(&f32s_to_bytes(&basis)).expect("basis");
+        let sketch_elems = hkv * cells * rank;
+        let bounds_elems = hkv * blocks * 2 * rank;
+        let sketch_sep = ctx
+            .upload(
+                &vec![0xaa55u16; sketch_elems]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .expect("sketch sep");
+        let sketch_fus = ctx
+            .upload(
+                &vec![0xaa55u16; sketch_elems]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .expect("sketch fus");
+        let bounds_sep = ctx.allocate(bounds_elems * 2).expect("bounds sep");
+        let bounds_fus = ctx.allocate(bounds_elems * 2).expect("bounds fus");
+        let pos_dev = ctx.allocate(4).expect("pos");
+        let status_sep = ctx.upload(&0u32.to_le_bytes()).expect("status sep");
+        let status_fus = ctx.upload(&0u32.to_le_bytes()).expect("status fus");
+
+        for bdev in [&bounds_sep, &bounds_fus] {
+            ctx.sparse_block_sketch_reset(
+                &stream,
+                bdev.range(0, bounds_elems * 2).expect("br"),
+                BlockSketchResetShape {
+                    n_kv_head: hkv,
+                    blocks,
+                    rank,
+                    blk_begin: 0,
+                    blk_end: blocks,
+                },
+            )
+            .expect("reset");
+        }
+
+        let k_chunk_bytes = chunk_rows * hkv * hd * 4;
+        let append_shape_c = BlockSketchAppendShape {
+            rows: chunk_rows,
+            n_kv_head: hkv,
+            head_dim: hd,
+            rank,
+            cells,
+            block_tokens: bt,
+            blocks,
+        };
+        ctx.sparse_sketch_chunk(
+            &stream,
+            SparseSketchShape {
+                rows: chunk_rows,
+                n_kv_head: hkv,
+                head_dim: hd,
+                rank,
+                cells,
+            },
+            SparseSketchData {
+                k: k_dev.range(0, k_chunk_bytes).expect("kc"),
+                basis: basis_dev.range(0, basis.len() * 4).expect("bas"),
+                sketch: sketch_sep.range(0, sketch_elems * 2).expect("sks"),
+            },
+            pos0,
+        )
+        .expect("sep sketch chunk");
+        ctx.sparse_block_sketch_append_chunk(
+            &stream,
+            append_shape_c,
+            BlockSketchAppendData {
+                k: k_dev.range(0, k_chunk_bytes).expect("kc"),
+                basis: basis_dev.range(0, basis.len() * 4).expect("bas"),
+                bounds: bounds_sep.range(0, bounds_elems * 2).expect("bs"),
+            },
+            pos0,
+        )
+        .expect("sep bounds chunk");
+        ctx.sparse_block_sketch_append_chunk_fused(
+            &stream,
+            append_shape_c,
+            BlockSketchAppendFusedData {
+                k: k_dev.range(0, k_chunk_bytes).expect("kc"),
+                basis: basis_dev.range(0, basis.len() * 4).expect("bas"),
+                sketch: sketch_fus.range(0, sketch_elems * 2).expect("skf"),
+                bounds: bounds_fus.range(0, bounds_elems * 2).expect("bf"),
+            },
+            pos0,
+        )
+        .expect("fused chunk");
+
+        let dec_pos = (pos0 + chunk_rows) as i32;
+        pos_dev
+            .write_at_enqueue(&stream, 0, &dec_pos.to_le_bytes())
+            .expect("write dec pos");
+        let append_shape_d = BlockSketchAppendShape {
+            rows: dec_rows,
+            n_kv_head: hkv,
+            head_dim: hd,
+            rank,
+            cells,
+            block_tokens: bt,
+            blocks,
+        };
+        ctx.sparse_sketch(
+            &stream,
+            SparseSketchShape {
+                rows: dec_rows,
+                n_kv_head: hkv,
+                head_dim: hd,
+                rank,
+                cells,
+            },
+            SparseSketchData {
+                k: k_dev
+                    .range(k_chunk_bytes, dec_rows * hkv * hd * 4)
+                    .expect("kd"),
+                basis: basis_dev.range(0, basis.len() * 4).expect("bas"),
+                sketch: sketch_sep.range(0, sketch_elems * 2).expect("sks"),
+            },
+            pos_dev.range(0, 4).expect("pos"),
+            status_sep.range(0, 4).expect("sts"),
+        )
+        .expect("sep sketch decode");
+        ctx.sparse_block_sketch_append(
+            &stream,
+            append_shape_d,
+            BlockSketchAppendData {
+                k: k_dev
+                    .range(k_chunk_bytes, dec_rows * hkv * hd * 4)
+                    .expect("kd"),
+                basis: basis_dev.range(0, basis.len() * 4).expect("bas"),
+                bounds: bounds_sep.range(0, bounds_elems * 2).expect("bs"),
+            },
+            pos_dev.range(0, 4).expect("pos"),
+            status_sep.range(0, 4).expect("sts"),
+        )
+        .expect("sep bounds decode");
+        ctx.sparse_block_sketch_append_fused(
+            &stream,
+            append_shape_d,
+            BlockSketchAppendFusedData {
+                k: k_dev
+                    .range(k_chunk_bytes, dec_rows * hkv * hd * 4)
+                    .expect("kd"),
+                basis: basis_dev.range(0, basis.len() * 4).expect("bas"),
+                sketch: sketch_fus.range(0, sketch_elems * 2).expect("skf"),
+                bounds: bounds_fus.range(0, bounds_elems * 2).expect("bf"),
+            },
+            pos_dev.range(0, 4).expect("pos"),
+            status_fus.range(0, 4).expect("stf"),
+        )
+        .expect("fused decode");
+
+        assert_eq!(read_u32(&status_sep, &stream), 0);
+        assert_eq!(read_u32(&status_fus, &stream), 0);
+        assert_eq!(
+            read_u16s(&sketch_fus, &stream, sketch_elems),
+            read_u16s(&sketch_sep, &stream, sketch_elems),
+            "fused sketch bits must match separate for hd={hd} rank={rank} pos0={pos0}"
+        );
+        assert_eq!(
+            read_u16s(&bounds_fus, &stream, bounds_elems),
+            read_u16s(&bounds_sep, &stream, bounds_elems),
+            "fused bounds bits must match separate for hd={hd} rank={rank} pos0={pos0}"
+        );
+    }
+
+    // Exercise status == 4 out-of-range refusal, NaN poisoning, and overlapping range rejection on
+    // the fused entry points.
+    let (hkv, hd, rank, bt, blocks) = (2usize, 64usize, 8usize, 4usize, 4usize);
+    let cells = bt * blocks;
+    let basis = projection_basis(hkv, hd, rank);
+    let mut k = vec![0.0f32; hkv * hd];
+    k[0] = f32::NAN;
+    let k_dev = ctx.upload(&f32s_to_bytes(&k)).expect("k nan");
+    let basis_dev = ctx.upload(&f32s_to_bytes(&basis)).expect("basis nan");
+    let sketch_elems = hkv * cells * rank;
+    let bounds_elems = hkv * blocks * 2 * rank;
+    let sketch_dev = ctx
+        .upload(
+            &vec![0xaa55u16; sketch_elems]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .expect("sketch nan");
+    let bounds_dev = ctx.allocate(bounds_elems * 2).expect("bounds nan");
+    let pos_dev = ctx.upload(&(cells as i32).to_le_bytes()).expect("bad pos");
+    let status_dev = ctx.upload(&0u32.to_le_bytes()).expect("status");
+    ctx.sparse_block_sketch_reset(
+        &stream,
+        bounds_dev.range(0, bounds_elems * 2).expect("br"),
+        BlockSketchResetShape {
+            n_kv_head: hkv,
+            blocks,
+            rank,
+            blk_begin: 0,
+            blk_end: blocks,
+        },
+    )
+    .expect("reset nan");
+    let shape1 = BlockSketchAppendShape {
+        rows: 1,
+        n_kv_head: hkv,
+        head_dim: hd,
+        rank,
+        cells,
+        block_tokens: bt,
+        blocks,
+    };
+    ctx.sparse_block_sketch_append_fused(
+        &stream,
+        shape1,
+        BlockSketchAppendFusedData {
+            k: k_dev.range(0, k.len() * 4).expect("kr"),
+            basis: basis_dev.range(0, basis.len() * 4).expect("bas"),
+            sketch: sketch_dev.range(0, sketch_elems * 2).expect("sk"),
+            bounds: bounds_dev.range(0, bounds_elems * 2).expect("b"),
+        },
+        pos_dev.range(0, 4).expect("pos"),
+        status_dev.range(0, 4).expect("st"),
+    )
+    .expect("refused fused decode");
+    assert_eq!(read_u32(&status_dev, &stream), 4);
+    assert_eq!(read_u16s(&bounds_dev, &stream, bounds_elems)[0], 0x7c00);
+    assert_eq!(read_u16s(&sketch_dev, &stream, sketch_elems)[0], 0xaa55);
+
+    // NaN chunk fused write propagates canonical 0x7e00 into both sketch and bounds.
+    ctx.sparse_block_sketch_append_chunk_fused(
+        &stream,
+        shape1,
+        BlockSketchAppendFusedData {
+            k: k_dev.range(0, k.len() * 4).expect("kr"),
+            basis: basis_dev.range(0, basis.len() * 4).expect("bas"),
+            sketch: sketch_dev.range(0, sketch_elems * 2).expect("sk"),
+            bounds: bounds_dev.range(0, bounds_elems * 2).expect("b"),
+        },
+        0,
+    )
+    .expect("nan chunk fused");
+    assert_eq!(read_u16s(&bounds_dev, &stream, bounds_elems)[0], F16_QNAN);
+    assert_eq!(read_u16s(&sketch_dev, &stream, sketch_elems)[0], F16_QNAN);
+
+    // Overlapping sketch and bounds must be rejected before launch.
+    let shared = ctx
+        .allocate(sketch_elems.max(bounds_elems) * 2)
+        .expect("shared");
+    assert!(
+        ctx.sparse_block_sketch_append_chunk_fused(
+            &stream,
+            shape1,
+            BlockSketchAppendFusedData {
+                k: k_dev.range(0, k.len() * 4).expect("kr"),
+                basis: basis_dev.range(0, basis.len() * 4).expect("bas"),
+                sketch: shared.range(0, sketch_elems * 2).expect("sk"),
+                bounds: shared.range(0, bounds_elems * 2).expect("b"),
+            },
+            0,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+#[ignore = "GPU timing microbench: compare separate 2-kernel vs fused 1-kernel chunk append"]
+fn bench_sparse_block_sketch_fused_chunk() {
+    if !testkit::device_present("bench sparse_block_sketch fused") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("cuda ctx");
+    let stream = ctx.stream().expect("stream");
+    let (hkv, hd, rank, bt, cells, rows) =
+        (2usize, 256usize, 16usize, 128usize, 262_144usize, 4096usize);
+    let blocks = cells.div_ceil(bt);
+    let basis = projection_basis(hkv, hd, rank);
+    let mut rng = Rng::new(0xbe4c_f05e);
+    let k: Vec<f32> = (0..(rows * hkv * hd))
+        .map(|_| ((rng.next_u64() % 2001) as f32 - 1000.0) * 0.002)
+        .collect();
+    let k_dev = ctx.upload(&f32s_to_bytes(&k)).expect("k");
+    let basis_dev = ctx.upload(&f32s_to_bytes(&basis)).expect("basis");
+    let sketch_dev = ctx.allocate(hkv * cells * rank * 2).expect("sketch");
+    let bounds_dev = ctx.allocate(hkv * blocks * 2 * rank * 2).expect("bounds");
+    ctx.sparse_block_sketch_reset(
+        &stream,
+        bounds_dev
+            .range(0, hkv * blocks * 2 * rank * 2)
+            .expect("br"),
+        BlockSketchResetShape {
+            n_kv_head: hkv,
+            blocks,
+            rank,
+            blk_begin: 0,
+            blk_end: blocks,
+        },
+    )
+    .expect("reset");
+    let shape = BlockSketchAppendShape {
+        rows,
+        n_kv_head: hkv,
+        head_dim: hd,
+        rank,
+        cells,
+        block_tokens: bt,
+        blocks,
+    };
+    let s_shape = SparseSketchShape {
+        rows,
+        n_kv_head: hkv,
+        head_dim: hd,
+        rank,
+        cells,
+    };
+    for _ in 0..5 {
+        ctx.sparse_sketch_chunk(
+            &stream,
+            s_shape,
+            SparseSketchData {
+                k: k_dev.range(0, k.len() * 4).expect("k"),
+                basis: basis_dev.range(0, basis.len() * 4).expect("b"),
+                sketch: sketch_dev.range(0, hkv * cells * rank * 2).expect("s"),
+            },
+            0,
+        )
+        .expect("warm s");
+        ctx.sparse_block_sketch_append_chunk(
+            &stream,
+            shape,
+            BlockSketchAppendData {
+                k: k_dev.range(0, k.len() * 4).expect("k"),
+                basis: basis_dev.range(0, basis.len() * 4).expect("b"),
+                bounds: bounds_dev
+                    .range(0, hkv * blocks * 2 * rank * 2)
+                    .expect("bd"),
+            },
+            0,
+        )
+        .expect("warm b");
+        ctx.sparse_block_sketch_append_chunk_fused(
+            &stream,
+            shape,
+            BlockSketchAppendFusedData {
+                k: k_dev.range(0, k.len() * 4).expect("k"),
+                basis: basis_dev.range(0, basis.len() * 4).expect("b"),
+                sketch: sketch_dev.range(0, hkv * cells * rank * 2).expect("s"),
+                bounds: bounds_dev
+                    .range(0, hkv * blocks * 2 * rank * 2)
+                    .expect("bd"),
+            },
+            0,
+        )
+        .expect("warm f");
+    }
+    stream.synchronize().expect("sync warm");
+    let iters = 50usize;
+    let t0 = std::time::Instant::now();
+    for i in 0..iters {
+        let p0 = (i % (cells / rows)) * rows;
+        ctx.sparse_sketch_chunk(
+            &stream,
+            s_shape,
+            SparseSketchData {
+                k: k_dev.range(0, k.len() * 4).expect("k"),
+                basis: basis_dev.range(0, basis.len() * 4).expect("b"),
+                sketch: sketch_dev.range(0, hkv * cells * rank * 2).expect("s"),
+            },
+            p0,
+        )
+        .expect("sep s");
+        ctx.sparse_block_sketch_append_chunk(
+            &stream,
+            shape,
+            BlockSketchAppendData {
+                k: k_dev.range(0, k.len() * 4).expect("k"),
+                basis: basis_dev.range(0, basis.len() * 4).expect("b"),
+                bounds: bounds_dev
+                    .range(0, hkv * blocks * 2 * rank * 2)
+                    .expect("bd"),
+            },
+            p0,
+        )
+        .expect("sep b");
+    }
+    stream.synchronize().expect("sync sep");
+    let sep_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    let t1 = std::time::Instant::now();
+    for i in 0..iters {
+        let p0 = (i % (cells / rows)) * rows;
+        ctx.sparse_block_sketch_append_chunk_fused(
+            &stream,
+            shape,
+            BlockSketchAppendFusedData {
+                k: k_dev.range(0, k.len() * 4).expect("k"),
+                basis: basis_dev.range(0, basis.len() * 4).expect("b"),
+                sketch: sketch_dev.range(0, hkv * cells * rank * 2).expect("s"),
+                bounds: bounds_dev
+                    .range(0, hkv * blocks * 2 * rank * 2)
+                    .expect("bd"),
+            },
+            p0,
+        )
+        .expect("fus");
+    }
+    stream.synchronize().expect("sync fus");
+    let fus_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    println!(
+        "bench_sparse_block_sketch_fused_chunk(hkv={hkv},hd={hd},rank={rank},bt={bt},rows={rows}): sep={sep_us:.2}us fus={fus_us:.2}us speedup={:.4}x",
+        sep_us / fus_us
+    );
 }

@@ -9,11 +9,14 @@
  *   `rank` is even (`2..=min(head_dim, 1024)`), ensuring 4-byte alignment of every packed 2xf16
  *   pair for bit-deterministic 32-bit `atomicCAS` updates.
  *
- * Three entries:
+ * Three logical operations (with fused dual-output variants for `append` and `append_chunk`):
  *   1. `reset`: initializes blocks `[blk_begin, blk_end)` of `bounds` to `lo=+inf, hi=-inf`.
- *   2. `append` / `append_chunk`: projects `k` onto `basis` with the exact warp shuffle tree of
- *      `sparse_sketch.cu`, applies directed rounding, and folds into `[lo, hi]` with 32-bit
- *      monotonic `atomicCAS` (propagating canonical `0x7e00` NaN).
+ *   2. `append` / `append_chunk` (and `*_fused`): projects `k` onto `basis` with the exact warp
+ *      shuffle tree of `sparse_sketch.cu`, applies directed rounding, and folds into `[lo, hi]`
+ *      with 32-bit monotonic `atomicCAS` (propagating canonical `0x7e00` NaN). The `*_fused`
+ *      entries also write `sketch` (`fp16 [n_kv_head][cells][rank]`, bit-identical to
+ *      `sparse_sketch`) in the same projection pass, reducing chunk `atomicCAS` traffic to one
+ *      per `(kvh, blk, pair)`.
  *   3. `score`: clears `block_scores` on `stream`, then launches one block of 256 threads per
  *      `(n_kv_head, n_samples)` to compute exact Quest upper-bound softmax mass over
  *      `0..past_blocks`, folding across query samples via `atomicMax` on non-negative finite
@@ -68,6 +71,37 @@ typedef struct inference_cuda_sparse_block_sketch_append_chunk_args {
     int blocks;         /* ceil(cells / block_tokens) */
 } inference_cuda_sparse_block_sketch_append_chunk_args;
 
+typedef struct inference_cuda_sparse_block_sketch_append_fused_args {
+    const void *k;      /* f32 [m][n_kv_head][head_dim] */
+    const void *basis;  /* f32 [n_kv_head][rank][head_dim] */
+    void *sketch;       /* fp16 [n_kv_head][cells][rank] */
+    void *bounds;       /* fp16 [n_kv_head][blocks][2][rank] */
+    const void *pos;    /* one device i32: position of token 0 */
+    void *status;       /* one device i32: receives mask 4 on refused position */
+    int m;              /* tokens, 1..16 */
+    int n_kv_head;      /* 1..64 */
+    int head_dim;       /* multiple of 32, 32..1024 */
+    int rank;           /* even, 2..head_dim */
+    int cells;          /* KV capacity, m..2^30-1 */
+    int block_tokens;   /* >= 1 */
+    int blocks;         /* ceil(cells / block_tokens) */
+} inference_cuda_sparse_block_sketch_append_fused_args;
+
+typedef struct inference_cuda_sparse_block_sketch_append_chunk_fused_args {
+    const void *k;      /* f32 [t][n_kv_head][head_dim] */
+    const void *basis;  /* f32 [n_kv_head][rank][head_dim] */
+    void *sketch;       /* fp16 [n_kv_head][cells][rank] */
+    void *bounds;       /* fp16 [n_kv_head][blocks][2][rank] */
+    int pos0;           /* 0..cells - t */
+    int t;              /* rows, 1..65535 */
+    int n_kv_head;      /* 1..64 */
+    int head_dim;       /* multiple of 32, 32..1024 */
+    int rank;           /* even, 2..head_dim */
+    int cells;          /* KV capacity, t..2^30-1 */
+    int block_tokens;   /* >= 1 */
+    int blocks;         /* ceil(cells / block_tokens) */
+} inference_cuda_sparse_block_sketch_append_chunk_fused_args;
+
 typedef struct inference_cuda_sparse_block_sketch_score_args {
     const void *q;        /* f32 [n_samples][q_stride_floats], first n_q_head*head_dim read */
     const void *basis;    /* f32 [n_kv_head][rank][head_dim] */
@@ -93,6 +127,10 @@ static_assert(alignof(inference_cuda_sparse_block_sketch_append_args) == 8 && si
               "inference_cuda_sparse_block_sketch_append_args layout");
 static_assert(alignof(inference_cuda_sparse_block_sketch_append_chunk_args) == 8 && sizeof(inference_cuda_sparse_block_sketch_append_chunk_args) == 56 && offsetof(inference_cuda_sparse_block_sketch_append_chunk_args, pos0) == 24 && offsetof(inference_cuda_sparse_block_sketch_append_chunk_args, block_tokens) == 48 && offsetof(inference_cuda_sparse_block_sketch_append_chunk_args, blocks) == 52,
               "inference_cuda_sparse_block_sketch_append_chunk_args layout");
+static_assert(alignof(inference_cuda_sparse_block_sketch_append_fused_args) == 8 && sizeof(inference_cuda_sparse_block_sketch_append_fused_args) == 80 && offsetof(inference_cuda_sparse_block_sketch_append_fused_args, sketch) == 16 && offsetof(inference_cuda_sparse_block_sketch_append_fused_args, bounds) == 24 && offsetof(inference_cuda_sparse_block_sketch_append_fused_args, m) == 48 && offsetof(inference_cuda_sparse_block_sketch_append_fused_args, blocks) == 72,
+              "inference_cuda_sparse_block_sketch_append_fused_args layout");
+static_assert(alignof(inference_cuda_sparse_block_sketch_append_chunk_fused_args) == 8 && sizeof(inference_cuda_sparse_block_sketch_append_chunk_fused_args) == 64 && offsetof(inference_cuda_sparse_block_sketch_append_chunk_fused_args, sketch) == 16 && offsetof(inference_cuda_sparse_block_sketch_append_chunk_fused_args, bounds) == 24 && offsetof(inference_cuda_sparse_block_sketch_append_chunk_fused_args, pos0) == 32 && offsetof(inference_cuda_sparse_block_sketch_append_chunk_fused_args, blocks) == 60,
+              "inference_cuda_sparse_block_sketch_append_chunk_fused_args layout");
 static_assert(alignof(inference_cuda_sparse_block_sketch_score_args) == 8 && sizeof(inference_cuda_sparse_block_sketch_score_args) == 80 && offsetof(inference_cuda_sparse_block_sketch_score_args, n_samples) == 40 && offsetof(inference_cuda_sparse_block_sketch_score_args, past_blocks) == 68 && offsetof(inference_cuda_sparse_block_sketch_score_args, scale) == 72 && offsetof(inference_cuda_sparse_block_sketch_score_args, q_total_rows) == 76,
               "inference_cuda_sparse_block_sketch_score_args layout");
 #else
@@ -102,6 +140,10 @@ _Static_assert(_Alignof(inference_cuda_sparse_block_sketch_append_args) == 8 && 
                "inference_cuda_sparse_block_sketch_append_args layout");
 _Static_assert(_Alignof(inference_cuda_sparse_block_sketch_append_chunk_args) == 8 && sizeof(inference_cuda_sparse_block_sketch_append_chunk_args) == 56 && offsetof(inference_cuda_sparse_block_sketch_append_chunk_args, pos0) == 24 && offsetof(inference_cuda_sparse_block_sketch_append_chunk_args, block_tokens) == 48 && offsetof(inference_cuda_sparse_block_sketch_append_chunk_args, blocks) == 52,
                "inference_cuda_sparse_block_sketch_append_chunk_args layout");
+_Static_assert(_Alignof(inference_cuda_sparse_block_sketch_append_fused_args) == 8 && sizeof(inference_cuda_sparse_block_sketch_append_fused_args) == 80 && offsetof(inference_cuda_sparse_block_sketch_append_fused_args, sketch) == 16 && offsetof(inference_cuda_sparse_block_sketch_append_fused_args, bounds) == 24 && offsetof(inference_cuda_sparse_block_sketch_append_fused_args, m) == 48 && offsetof(inference_cuda_sparse_block_sketch_append_fused_args, blocks) == 72,
+               "inference_cuda_sparse_block_sketch_append_fused_args layout");
+_Static_assert(_Alignof(inference_cuda_sparse_block_sketch_append_chunk_fused_args) == 8 && sizeof(inference_cuda_sparse_block_sketch_append_chunk_fused_args) == 64 && offsetof(inference_cuda_sparse_block_sketch_append_chunk_fused_args, sketch) == 16 && offsetof(inference_cuda_sparse_block_sketch_append_chunk_fused_args, bounds) == 24 && offsetof(inference_cuda_sparse_block_sketch_append_chunk_fused_args, pos0) == 32 && offsetof(inference_cuda_sparse_block_sketch_append_chunk_fused_args, blocks) == 60,
+               "inference_cuda_sparse_block_sketch_append_chunk_fused_args layout");
 _Static_assert(_Alignof(inference_cuda_sparse_block_sketch_score_args) == 8 && sizeof(inference_cuda_sparse_block_sketch_score_args) == 80 && offsetof(inference_cuda_sparse_block_sketch_score_args, n_samples) == 40 && offsetof(inference_cuda_sparse_block_sketch_score_args, past_blocks) == 68 && offsetof(inference_cuda_sparse_block_sketch_score_args, scale) == 72 && offsetof(inference_cuda_sparse_block_sketch_score_args, q_total_rows) == 76,
                "inference_cuda_sparse_block_sketch_score_args layout");
 #endif
@@ -112,6 +154,11 @@ int inference_cuda_sparse_block_sketch_append_launch(
     const inference_cuda_sparse_block_sketch_append_args *args, void *stream, int *out_stage);
 int inference_cuda_sparse_block_sketch_append_chunk_launch(
     const inference_cuda_sparse_block_sketch_append_chunk_args *args, void *stream, int *out_stage);
+int inference_cuda_sparse_block_sketch_append_fused_launch(
+    const inference_cuda_sparse_block_sketch_append_fused_args *args, void *stream, int *out_stage);
+int inference_cuda_sparse_block_sketch_append_chunk_fused_launch(
+    const inference_cuda_sparse_block_sketch_append_chunk_fused_args *args, void *stream,
+    int *out_stage);
 int inference_cuda_sparse_block_sketch_score_launch(
     const inference_cuda_sparse_block_sketch_score_args *args, void *stream, int *out_stage);
 

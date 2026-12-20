@@ -10,11 +10,16 @@ use crate::EngError;
 use crate::kernels::cuda::context::{
     Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
 };
+#[cfg(test)]
 use crate::kernels::cuda::native::resident::sparse_block_sketch::{
-    BlockSketchAppendDataRaw, BlockSketchAppendInts, BlockSketchResetInts, BlockSketchScoreDataRaw,
-    BlockSketchScoreInts, BlockSketchWordsRaw, sparse_block_sketch_append_chunk_launch,
-    sparse_block_sketch_append_launch, sparse_block_sketch_reset_launch,
-    sparse_block_sketch_score_launch,
+    BlockSketchAppendDataRaw, sparse_block_sketch_append_chunk_launch,
+    sparse_block_sketch_append_launch,
+};
+use crate::kernels::cuda::native::resident::sparse_block_sketch::{
+    BlockSketchAppendFusedDataRaw, BlockSketchAppendInts, BlockSketchResetInts,
+    BlockSketchScoreDataRaw, BlockSketchScoreInts, BlockSketchWordsRaw,
+    sparse_block_sketch_append_chunk_fused_launch, sparse_block_sketch_append_fused_launch,
+    sparse_block_sketch_reset_launch, sparse_block_sketch_score_launch,
 };
 
 pub(crate) const MIN_HEAD_DIM: usize = 32;
@@ -72,11 +77,26 @@ impl BlockSketchAppendShape {
             .saturating_mul(self.rank)
             .saturating_mul(2)
     }
+
+    fn sketch_bytes(&self) -> usize {
+        self.n_kv_head
+            .saturating_mul(self.cells)
+            .saturating_mul(self.rank)
+            .saturating_mul(2)
+    }
 }
 
+#[cfg(test)]
 pub(crate) struct BlockSketchAppendData<'a> {
     pub(crate) k: DeviceRange<'a>,
     pub(crate) basis: DeviceRange<'a>,
+    pub(crate) bounds: DeviceRange<'a>,
+}
+
+pub(crate) struct BlockSketchAppendFusedData<'a> {
+    pub(crate) k: DeviceRange<'a>,
+    pub(crate) basis: DeviceRange<'a>,
+    pub(crate) sketch: DeviceRange<'a>,
     pub(crate) bounds: DeviceRange<'a>,
 }
 
@@ -177,6 +197,7 @@ fn check_append_shape(
     })
 }
 
+#[cfg(test)]
 fn check_append_ranges(
     data: &BlockSketchAppendData<'_>,
     shape: &BlockSketchAppendShape,
@@ -190,6 +211,25 @@ fn check_append_ranges(
         &bounds,
         &Claim::of("basis", &data.basis, shape.basis_bytes()),
     )
+}
+
+fn check_append_fused_ranges(
+    data: &BlockSketchAppendFusedData<'_>,
+    shape: &BlockSketchAppendShape,
+) -> Result<(), EngError> {
+    require_fit("k", &data.k, shape.k_bytes(), 4)?;
+    require_fit("basis", &data.basis, shape.basis_bytes(), 4)?;
+    require_fit("sketch", &data.sketch, shape.sketch_bytes(), 4)?;
+    require_fit("bounds", &data.bounds, shape.bounds_bytes(), 4)?;
+    let sketch = Claim::of("sketch", &data.sketch, shape.sketch_bytes());
+    let bounds = Claim::of("bounds", &data.bounds, shape.bounds_bytes());
+    let k = Claim::of("k", &data.k, shape.k_bytes());
+    let basis = Claim::of("basis", &data.basis, shape.basis_bytes());
+    require_apart(&sketch, &bounds)?;
+    require_apart(&sketch, &k)?;
+    require_apart(&sketch, &basis)?;
+    require_apart(&bounds, &k)?;
+    require_apart(&bounds, &basis)
 }
 
 impl CudaContext {
@@ -247,6 +287,7 @@ impl CudaContext {
     }
 
     /// Folds `shape.rows` decode tokens at device word `*pos` into one layer's block bounds.
+    #[cfg(test)]
     pub(crate) fn sparse_block_sketch_append(
         &self,
         stream: &DeviceStream,
@@ -285,6 +326,7 @@ impl CudaContext {
     }
 
     /// Folds `shape.rows` prefill tokens at host base position `pos0` into one layer's block bounds.
+    #[cfg(test)]
     pub(crate) fn sparse_block_sketch_append_chunk(
         &self,
         stream: &DeviceStream,
@@ -317,6 +359,86 @@ impl CudaContext {
         };
         self.launch_on(stream, move |raw_stream| {
             sparse_block_sketch_append_chunk_launch(raw_stream, raw, pos0)
+        })
+    }
+
+    /// Writes `shape.rows` decode tokens at device word `*pos` into both `sketch` and `bounds` in
+    /// one projection pass.
+    pub(crate) fn sparse_block_sketch_append_fused(
+        &self,
+        stream: &DeviceStream,
+        shape: BlockSketchAppendShape,
+        data: BlockSketchAppendFusedData<'_>,
+        pos: DeviceRange<'_>,
+        status: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let ints = check_append_shape("sparse_block_sketch_append_fused", &shape, MAX_DECODE_ROWS)?;
+        check_append_fused_ranges(&data, &shape)?;
+        require_fit("pos", &pos, 4, 4)?;
+        require_fit("status", &status, 4, 4)?;
+        let status_claim = Claim::of("status", &status, 4);
+        for other in [
+            Claim::of("k", &data.k, shape.k_bytes()),
+            Claim::of("basis", &data.basis, shape.basis_bytes()),
+            Claim::of("sketch", &data.sketch, shape.sketch_bytes()),
+            Claim::of("bounds", &data.bounds, shape.bounds_bytes()),
+            Claim::of("pos", &pos, 4),
+        ] {
+            require_apart(&status_claim, &other)?;
+        }
+        let raw = BlockSketchAppendFusedDataRaw {
+            k: self.raw_range(&data.k)?,
+            basis: self.raw_range(&data.basis)?,
+            sketch: self.raw_range(&data.sketch)?,
+            bounds: self.raw_range(&data.bounds)?,
+            ints,
+        };
+        let words = BlockSketchWordsRaw {
+            pos: self.raw_range(&pos)?,
+            status: self.raw_range(&status)?,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            sparse_block_sketch_append_fused_launch(raw_stream, raw, words)
+        })
+    }
+
+    /// Writes `shape.rows` prefill tokens at host base position `pos0` into both `sketch` and
+    /// `bounds` in one projection pass, reducing bounds updates to at most one `atomicCAS` pair
+    /// per `(kvh, blk, pair)`.
+    pub(crate) fn sparse_block_sketch_append_chunk_fused(
+        &self,
+        stream: &DeviceStream,
+        shape: BlockSketchAppendShape,
+        data: BlockSketchAppendFusedData<'_>,
+        pos0: usize,
+    ) -> Result<(), EngError> {
+        const TAG: &str = "sparse_block_sketch_append_chunk_fused";
+        self.ensure_usable()?;
+        let ints = check_append_shape(TAG, &shape, MAX_CHUNK_ROWS)?;
+        if pos0
+            .checked_add(shape.rows)
+            .is_none_or(|end| end > shape.cells)
+        {
+            return Err(rule(
+                TAG,
+                &format!(
+                    "pos0 {pos0} + rows {} exceeds cells {}",
+                    shape.rows, shape.cells
+                ),
+            ));
+        }
+        let pos0 = to_int(TAG, pos0)?;
+        check_append_fused_ranges(&data, &shape)?;
+        let raw = BlockSketchAppendFusedDataRaw {
+            k: self.raw_range(&data.k)?,
+            basis: self.raw_range(&data.basis)?,
+            sketch: self.raw_range(&data.sketch)?,
+            bounds: self.raw_range(&data.bounds)?,
+            ints,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            sparse_block_sketch_append_chunk_fused_launch(raw_stream, raw, pos0)
         })
     }
 

@@ -55,6 +55,39 @@ struct AppendChunkArgsRaw {
 }
 
 #[repr(C)]
+struct AppendFusedArgsRaw {
+    k: *const c_void,
+    basis: *const c_void,
+    sketch: *mut c_void,
+    bounds: *mut c_void,
+    pos: *const c_void,
+    status: *mut c_void,
+    m: c_int,
+    n_kv_head: c_int,
+    head_dim: c_int,
+    rank: c_int,
+    cells: c_int,
+    block_tokens: c_int,
+    blocks: c_int,
+}
+
+#[repr(C)]
+struct AppendChunkFusedArgsRaw {
+    k: *const c_void,
+    basis: *const c_void,
+    sketch: *mut c_void,
+    bounds: *mut c_void,
+    pos0: c_int,
+    t: c_int,
+    n_kv_head: c_int,
+    head_dim: c_int,
+    rank: c_int,
+    cells: c_int,
+    block_tokens: c_int,
+    blocks: c_int,
+}
+
+#[repr(C)]
 struct ScoreArgsRaw {
     q: *const c_void,
     basis: *const c_void,
@@ -94,6 +127,22 @@ const _: () = assert!(
         && offset_of!(AppendChunkArgsRaw, blocks) == 52
 );
 const _: () = assert!(
+    size_of::<AppendFusedArgsRaw>() == 80
+        && align_of::<AppendFusedArgsRaw>() == 8
+        && offset_of!(AppendFusedArgsRaw, sketch) == 16
+        && offset_of!(AppendFusedArgsRaw, bounds) == 24
+        && offset_of!(AppendFusedArgsRaw, m) == 48
+        && offset_of!(AppendFusedArgsRaw, blocks) == 72
+);
+const _: () = assert!(
+    size_of::<AppendChunkFusedArgsRaw>() == 64
+        && align_of::<AppendChunkFusedArgsRaw>() == 8
+        && offset_of!(AppendChunkFusedArgsRaw, sketch) == 16
+        && offset_of!(AppendChunkFusedArgsRaw, bounds) == 24
+        && offset_of!(AppendChunkFusedArgsRaw, pos0) == 32
+        && offset_of!(AppendChunkFusedArgsRaw, blocks) == 60
+);
+const _: () = assert!(
     size_of::<ScoreArgsRaw>() == 80
         && align_of::<ScoreArgsRaw>() == 8
         && offset_of!(ScoreArgsRaw, n_samples) == 40
@@ -118,6 +167,18 @@ unsafe extern "C" {
     #[link_name = "inference_cuda_sparse_block_sketch_append_chunk_launch"]
     fn append_chunk_launch_raw(
         args: *const AppendChunkArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    #[link_name = "inference_cuda_sparse_block_sketch_append_fused_launch"]
+    fn append_fused_launch_raw(
+        args: *const AppendFusedArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    #[link_name = "inference_cuda_sparse_block_sketch_append_chunk_fused_launch"]
+    fn append_chunk_fused_launch_raw(
+        args: *const AppendChunkFusedArgsRaw,
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
@@ -152,6 +213,14 @@ pub(in crate::kernels::cuda) struct BlockSketchAppendInts {
 pub(in crate::kernels::cuda) struct BlockSketchAppendDataRaw<'a> {
     pub(in crate::kernels::cuda) k: RawRange<'a>,
     pub(in crate::kernels::cuda) basis: RawRange<'a>,
+    pub(in crate::kernels::cuda) bounds: RawRange<'a>,
+    pub(in crate::kernels::cuda) ints: BlockSketchAppendInts,
+}
+
+pub(in crate::kernels::cuda) struct BlockSketchAppendFusedDataRaw<'a> {
+    pub(in crate::kernels::cuda) k: RawRange<'a>,
+    pub(in crate::kernels::cuda) basis: RawRange<'a>,
+    pub(in crate::kernels::cuda) sketch: RawRange<'a>,
     pub(in crate::kernels::cuda) bounds: RawRange<'a>,
     pub(in crate::kernels::cuda) ints: BlockSketchAppendInts,
 }
@@ -317,6 +386,115 @@ pub(in crate::kernels::cuda) fn sparse_block_sketch_append_chunk_launch(
     let mut stage = STAGE_NONE;
     // SAFETY: `check_append_data` proved sizes, 4-alignment, and disjointness; C rechecks `pos0+t<=cells`.
     let status = unsafe { append_chunk_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
+fn check_append_fused_data(
+    io: &BlockSketchAppendFusedDataRaw<'_>,
+) -> Result<(usize, usize, usize, usize), DeviceFailure> {
+    let (rows, hkv, hd, rank, cells, blocks) = (
+        size(io.ints.rows)?,
+        size(io.ints.n_kv_head)?,
+        size(io.ints.head_dim)?,
+        size(io.ints.rank)?,
+        size(io.ints.cells)?,
+        size(io.ints.blocks)?,
+    );
+    let k_need = product(&[rows, hkv, hd, 4])?;
+    let b_need = product(&[hkv, rank, hd, 4])?;
+    let sketch_need = product(&[hkv, cells, rank, 2])?;
+    let bounds_need = product(&[hkv, blocks, 2, rank, 2])?;
+    if !(fits(&io.k, k_need)
+        && fits(&io.basis, b_need)
+        && fits(&io.sketch, sketch_need)
+        && fits(&io.bounds, bounds_need))
+    {
+        return Err(invalid_argument());
+    }
+    let sketch_span = Span::of(&io.sketch, sketch_need);
+    let bounds_span = Span::of(&io.bounds, bounds_need);
+    let k_span = Span::of(&io.k, k_need);
+    let b_span = Span::of(&io.basis, b_need);
+    if !sketch_span.apart(&bounds_span)
+        || !sketch_span.apart(&k_span)
+        || !sketch_span.apart(&b_span)
+        || !bounds_span.apart(&k_span)
+        || !bounds_span.apart(&b_span)
+    {
+        return Err(invalid_argument());
+    }
+    Ok((k_need, b_need, sketch_need, bounds_need))
+}
+
+pub(in crate::kernels::cuda) fn sparse_block_sketch_append_fused_launch(
+    stream: &RawStream,
+    io: BlockSketchAppendFusedDataRaw<'_>,
+    words: BlockSketchWordsRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let (k_need, b_need, sketch_need, bounds_need) = check_append_fused_data(&io)?;
+    if !(fits(&words.pos, 4) && fits(&words.status, 4)) {
+        return Err(invalid_argument());
+    }
+    let status_span = Span::of(&words.status, 4);
+    if ![
+        Span::of(&io.k, k_need),
+        Span::of(&io.basis, b_need),
+        Span::of(&io.sketch, sketch_need),
+        Span::of(&io.bounds, bounds_need),
+        Span::of(&words.pos, 4),
+    ]
+    .iter()
+    .all(|s| status_span.apart(s))
+    {
+        return Err(invalid_argument());
+    }
+    let i = io.ints;
+    let args = AppendFusedArgsRaw {
+        k: io.k.address().cast_const(),
+        basis: io.basis.address().cast_const(),
+        sketch: io.sketch.address(),
+        bounds: io.bounds.address(),
+        pos: words.pos.address().cast_const(),
+        status: words.status.address(),
+        m: i.rows,
+        n_kv_head: i.n_kv_head,
+        head_dim: i.head_dim,
+        rank: i.rank,
+        cells: i.cells,
+        block_tokens: i.block_tokens,
+        blocks: i.blocks,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: `check_append_fused_data` and status checks proved sizes, 4-alignment, and disjointness.
+    let status = unsafe { append_fused_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
+pub(in crate::kernels::cuda) fn sparse_block_sketch_append_chunk_fused_launch(
+    stream: &RawStream,
+    io: BlockSketchAppendFusedDataRaw<'_>,
+    pos0: c_int,
+) -> Result<(), DeviceFailure> {
+    let _ = check_append_fused_data(&io)?;
+    let i = io.ints;
+    let args = AppendChunkFusedArgsRaw {
+        k: io.k.address().cast_const(),
+        basis: io.basis.address().cast_const(),
+        sketch: io.sketch.address(),
+        bounds: io.bounds.address(),
+        pos0,
+        t: i.rows,
+        n_kv_head: i.n_kv_head,
+        head_dim: i.head_dim,
+        rank: i.rank,
+        cells: i.cells,
+        block_tokens: i.block_tokens,
+        blocks: i.blocks,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: `check_append_fused_data` proved sizes, 4-alignment, and disjointness; C rechecks `pos0+t<=cells`.
+    let status =
+        unsafe { append_chunk_fused_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
     checked(status, stage)
 }
 

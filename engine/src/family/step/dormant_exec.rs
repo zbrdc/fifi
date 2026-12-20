@@ -61,7 +61,7 @@ use crate::kernels::cuda::resident::gpu_kv_pool::{GpuKvBlockPool, GpuKvSequenceH
 use crate::kernels::cuda::resident::kv8_append::{Kv8CodeScale, Kv8Data, Kv8Shape};
 use crate::kernels::cuda::resident::kv8_block_table::KV8_BT_BLOCK_TOKENS;
 use crate::kernels::cuda::resident::sparse_block_sketch::{
-    BlockSketchAppendData, BlockSketchAppendShape, BlockSketchScoreData, BlockSketchScoreShape,
+    BlockSketchAppendFusedData, BlockSketchAppendShape, BlockSketchScoreData, BlockSketchScoreShape,
 };
 use crate::kernels::cuda::resident::sparse_decode::{
     SPARSE_DECODE_MAX_SPLITS, SparseDecodeData, SparseDecodeShape, sparse_decode_part_bytes,
@@ -2042,7 +2042,8 @@ impl StepDormantExecutor {
         }
     }
 
-    /// Runs `sparse_sketch_chunk` for `cache.slot` when `SparseExec` is allocated (`Sparse` mode).
+    /// Runs `sparse_block_sketch_append_chunk_fused` when block sketches are enabled, or
+    /// `sparse_sketch_chunk` otherwise, for `cache.slot` when `SparseExec` is allocated.
     pub(crate) fn sketch_chunk(
         &self,
         ctx: &CudaContext,
@@ -2058,24 +2059,8 @@ impl StepDormantExecutor {
         let Some(plane_idx) = sparse.plane_of(slot) else {
             return Err(bad_request(format!("attention slot {slot} out of range")));
         };
-        ctx.sparse_sketch_chunk(
-            stream,
-            SparseSketchShape {
-                rows: n,
-                n_kv_head: self.heads_kv,
-                head_dim: self.head_dim,
-                rank: self.config.rank,
-                cells: self.full_cache_rows,
-            },
-            SparseSketchData {
-                k: k_rows,
-                basis: sparse.basis_range()?,
-                sketch: sparse.sketch_plane(plane_idx)?,
-            },
-            p0,
-        )?;
         if sparse.block_sketch_enabled() {
-            ctx.sparse_block_sketch_append_chunk(
+            ctx.sparse_block_sketch_append_chunk_fused(
                 stream,
                 BlockSketchAppendShape {
                     rows: n,
@@ -2086,10 +2071,28 @@ impl StepDormantExecutor {
                     block_tokens: self.config.block_tokens,
                     blocks: sparse.blocks(),
                 },
-                BlockSketchAppendData {
+                BlockSketchAppendFusedData {
                     k: k_rows,
                     basis: sparse.basis_range()?,
+                    sketch: sparse.sketch_plane(plane_idx)?,
                     bounds: sparse.block_bounds_plane(plane_idx)?,
+                },
+                p0,
+            )?;
+        } else {
+            ctx.sparse_sketch_chunk(
+                stream,
+                SparseSketchShape {
+                    rows: n,
+                    n_kv_head: self.heads_kv,
+                    head_dim: self.head_dim,
+                    rank: self.config.rank,
+                    cells: self.full_cache_rows,
+                },
+                SparseSketchData {
+                    k: k_rows,
+                    basis: sparse.basis_range()?,
+                    sketch: sparse.sketch_plane(plane_idx)?,
                 },
                 p0,
             )?;
@@ -2389,25 +2392,8 @@ impl StepDormantExecutor {
                 let plane_idx = sparse.plane_of(cache.slot).ok_or_else(|| {
                     bad_request(format!("attention slot {} out of range", cache.slot))
                 })?;
-                io.ctx.sparse_sketch(
-                    io.stream,
-                    SparseSketchShape {
-                        rows: n,
-                        n_kv_head: hkv,
-                        head_dim: hd,
-                        rank: self.config.rank,
-                        cells: self.full_cache_rows,
-                    },
-                    SparseSketchData {
-                        k: k_rows,
-                        basis: sparse.basis_range()?,
-                        sketch: sparse.sketch_plane(plane_idx)?,
-                    },
-                    pos_word,
-                    status_word,
-                )?;
                 if sparse.block_sketch_enabled() {
-                    io.ctx.sparse_block_sketch_append(
+                    io.ctx.sparse_block_sketch_append_fused(
                         io.stream,
                         BlockSketchAppendShape {
                             rows: n,
@@ -2418,10 +2404,29 @@ impl StepDormantExecutor {
                             block_tokens: self.config.block_tokens,
                             blocks: sparse.blocks(),
                         },
-                        BlockSketchAppendData {
+                        BlockSketchAppendFusedData {
                             k: k_rows,
                             basis: sparse.basis_range()?,
+                            sketch: sparse.sketch_plane(plane_idx)?,
                             bounds: sparse.block_bounds_plane(plane_idx)?,
+                        },
+                        pos_word,
+                        status_word,
+                    )?;
+                } else {
+                    io.ctx.sparse_sketch(
+                        io.stream,
+                        SparseSketchShape {
+                            rows: n,
+                            n_kv_head: hkv,
+                            head_dim: hd,
+                            rank: self.config.rank,
+                            cells: self.full_cache_rows,
+                        },
+                        SparseSketchData {
+                            k: k_rows,
+                            basis: sparse.basis_range()?,
+                            sketch: sparse.sketch_plane(plane_idx)?,
                         },
                         pos_word,
                         status_word,
@@ -2520,25 +2525,8 @@ impl StepDormantExecutor {
             let plane_idx = sparse.plane_of(cache.slot).ok_or_else(|| {
                 bad_request(format!("attention slot {} out of range", cache.slot))
             })?;
-            io.ctx.sparse_sketch(
-                io.stream,
-                SparseSketchShape {
-                    rows: n,
-                    n_kv_head: hkv,
-                    head_dim: hd,
-                    rank: self.config.rank,
-                    cells: self.full_cache_rows,
-                },
-                SparseSketchData {
-                    k: k_rows,
-                    basis: sparse.basis_range()?,
-                    sketch: sparse.sketch_plane(plane_idx)?,
-                },
-                pos_word,
-                status_word,
-            )?;
             if sparse.block_sketch_enabled() {
-                io.ctx.sparse_block_sketch_append(
+                io.ctx.sparse_block_sketch_append_fused(
                     io.stream,
                     BlockSketchAppendShape {
                         rows: n,
@@ -2549,10 +2537,29 @@ impl StepDormantExecutor {
                         block_tokens: self.config.block_tokens,
                         blocks: sparse.blocks(),
                     },
-                    BlockSketchAppendData {
+                    BlockSketchAppendFusedData {
                         k: k_rows,
                         basis: sparse.basis_range()?,
+                        sketch: sparse.sketch_plane(plane_idx)?,
                         bounds: sparse.block_bounds_plane(plane_idx)?,
+                    },
+                    pos_word,
+                    status_word,
+                )?;
+            } else {
+                io.ctx.sparse_sketch(
+                    io.stream,
+                    SparseSketchShape {
+                        rows: n,
+                        n_kv_head: hkv,
+                        head_dim: hd,
+                        rank: self.config.rank,
+                        cells: self.full_cache_rows,
+                    },
+                    SparseSketchData {
+                        k: k_rows,
+                        basis: sparse.basis_range()?,
+                        sketch: sparse.sketch_plane(plane_idx)?,
                     },
                     pos_word,
                     status_word,

@@ -183,6 +183,264 @@ __global__ void sparse_block_sketch_append_k(AppendArgs a) {
     }
 }
 
+struct AppendFusedArgs {
+    const float *k;
+    const float *basis;
+    __half *sketch;
+    unsigned int *bounds_u32;
+    const int *pos_dev;
+    int *status;
+    int pos0;
+    int blk_first;
+    int m, n_kv_head, head_dim, rank, cells, block_tokens, blocks;
+};
+
+__device__ inline void store_sketch_pair(__half *cell_out, int p, float acc0, float acc1) {
+    reinterpret_cast<__half2 *>(cell_out)[p] =
+        __halves2half2(__float2half_rn(acc0), __float2half_rn(acc1));
+}
+
+template <int kSteps>
+__global__ void sparse_block_sketch_append_fused_fixed_k(AppendFusedArgs a) {
+    const int kvh = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
+    const long long base = a.pos_dev ? (long long)*a.pos_dev : (long long)a.pos0;
+    if (base < 0 || base + a.m > a.cells) {
+        if (a.status && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0)
+            atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+    const size_t pos = (size_t)(base + t);
+    const size_t blk = pos / (size_t)a.block_tokens;
+    const size_t in_at = ((size_t)t * a.n_kv_head + kvh) * a.head_dim + d;
+    float row[kSteps];
+#pragma unroll
+    for (int i = 0; i < kSteps; ++i) row[i] = a.k[in_at + (size_t)i * kWarp];
+    const int pairs = a.rank / 2;
+    const float *b0 = a.basis + (size_t)kvh * a.rank * a.head_dim;
+    __half *cell_out = a.sketch + (size_t)kvh * a.cells * a.rank + pos * a.rank;
+    unsigned int *lo_ptr = a.bounds_u32 + (((size_t)kvh * a.blocks + blk) * 2) * pairs;
+    unsigned int *hi_ptr = lo_ptr + pairs;
+    for (int p = 0; p < pairs; ++p, b0 += 2 * a.head_dim) {
+        const float *b1 = b0 + a.head_dim;
+        float acc0 = 0.f, acc1 = 0.f;
+#pragma unroll
+        for (int i = 0; i < kSteps; ++i) {
+            const float x = row[i];
+            const size_t col = (size_t)i * kWarp + d;
+            acc0 = __fmaf_rn(x, b0[col], acc0);
+            acc1 = __fmaf_rn(x, b1[col], acc1);
+        }
+#pragma unroll
+        for (int o = kWarp / 2; o > 0; o >>= 1) {
+            acc0 += __shfl_xor_sync(0xffffffffu, acc0, o);
+            acc1 += __shfl_xor_sync(0xffffffffu, acc1, o);
+        }
+        if (d == 0) {
+            store_sketch_pair(cell_out, p, acc0, acc1);
+            atomic_update_pair(lo_ptr + p, f2h_down(acc0), f2h_down(acc1), false);
+            atomic_update_pair(hi_ptr + p, f2h_up(acc0), f2h_up(acc1), true);
+        }
+    }
+}
+
+__global__ void sparse_block_sketch_append_fused_k(AppendFusedArgs a) {
+    const int kvh = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
+    const long long base = a.pos_dev ? (long long)*a.pos_dev : (long long)a.pos0;
+    if (base < 0 || base + a.m > a.cells) {
+        if (a.status && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0)
+            atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+    const int steps = a.head_dim / kWarp;
+    const size_t pos = (size_t)(base + t);
+    const size_t blk = pos / (size_t)a.block_tokens;
+    const size_t in_at = ((size_t)t * a.n_kv_head + kvh) * a.head_dim + d;
+    float row[32];
+#pragma unroll 4
+    for (int i = 0; i < steps; ++i) row[i] = a.k[in_at + (size_t)i * kWarp];
+    const int pairs = a.rank / 2;
+    const float *b0 = a.basis + (size_t)kvh * a.rank * a.head_dim;
+    __half *cell_out = a.sketch + (size_t)kvh * a.cells * a.rank + pos * a.rank;
+    unsigned int *lo_ptr = a.bounds_u32 + (((size_t)kvh * a.blocks + blk) * 2) * pairs;
+    unsigned int *hi_ptr = lo_ptr + pairs;
+    for (int p = 0; p < pairs; ++p, b0 += 2 * a.head_dim) {
+        const float *b1 = b0 + a.head_dim;
+        float acc0 = 0.f, acc1 = 0.f;
+#pragma unroll 4
+        for (int i = 0; i < steps; ++i) {
+            const float x = row[i];
+            const size_t col = (size_t)i * kWarp + d;
+            acc0 = __fmaf_rn(x, b0[col], acc0);
+            acc1 = __fmaf_rn(x, b1[col], acc1);
+        }
+#pragma unroll
+        for (int o = kWarp / 2; o > 0; o >>= 1) {
+            acc0 += __shfl_xor_sync(0xffffffffu, acc0, o);
+            acc1 += __shfl_xor_sync(0xffffffffu, acc1, o);
+        }
+        if (d == 0) {
+            store_sketch_pair(cell_out, p, acc0, acc1);
+            atomic_update_pair(lo_ptr + p, f2h_down(acc0), f2h_down(acc1), false);
+            atomic_update_pair(hi_ptr + p, f2h_up(acc0), f2h_up(acc1), true);
+        }
+    }
+}
+
+__device__ inline void reduce_block_bounds_shared(unsigned short *s_lo, unsigned short *s_hi,
+                                                  unsigned int *lo_ptr, unsigned int *hi_ptr,
+                                                  int n_warps, int rank) {
+    const int pairs = rank / 2;
+    for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
+        const int r0 = 2 * p, r1 = r0 + 1;
+        unsigned short l0 = 0x7c00u, l1 = 0x7c00u, h0 = 0xfc00u, h1 = 0xfc00u;
+        for (int w = 0; w < n_warps; ++w) {
+            const int off = w * rank;
+            l0 = min_h(l0, s_lo[off + r0]);
+            l1 = min_h(l1, s_lo[off + r1]);
+            h0 = max_h(h0, s_hi[off + r0]);
+            h1 = max_h(h1, s_hi[off + r1]);
+        }
+        if (l0 != 0x7c00u || l1 != 0x7c00u) atomic_update_pair(lo_ptr + p, l0, l1, false);
+        if (h0 != 0xfc00u || h1 != 0xfc00u) atomic_update_pair(hi_ptr + p, h0, h1, true);
+    }
+}
+
+/* Cooperative CTA per `(kvh, blk)`: warps stripe over tokens belonging to `blk`, write exact
+ * fp16 `sketch` cells once, reduce per-block bounds in shared memory, and emit at most one pair
+ * of monotonic 32-bit `atomicCAS` updates per `(kvh, blk, pair)`.
+ */
+template <int kSteps>
+__global__ void sparse_block_sketch_append_chunk_fused_fixed_k(AppendFusedArgs a) {
+    const int kvh = blockIdx.x;
+    const int warp_id = threadIdx.x / kWarp;
+    const int d = threadIdx.x % kWarp;
+    const int n_warps = blockDim.x / kWarp;
+    const long long blk = (long long)a.blk_first + (long long)blockIdx.y;
+    const long long blk_start = blk * (long long)a.block_tokens;
+    const long long blk_end = blk_start + (long long)a.block_tokens;
+    const long long pos_end = (long long)a.pos0 + (long long)a.m;
+    const int t_lo = (int)(((blk_start > (long long)a.pos0) ? blk_start : (long long)a.pos0) -
+                           (long long)a.pos0);
+    const int t_hi = (int)(((blk_end < pos_end) ? blk_end : pos_end) - (long long)a.pos0);
+
+    extern __shared__ unsigned short smem_h[];
+    unsigned short *s_lo = smem_h;
+    unsigned short *s_hi = smem_h + n_warps * a.rank;
+    unsigned short *w_lo = s_lo + warp_id * a.rank;
+    unsigned short *w_hi = s_hi + warp_id * a.rank;
+    for (int r = d; r < a.rank; r += kWarp) {
+        w_lo[r] = 0x7c00u;
+        w_hi[r] = 0xfc00u;
+    }
+    __syncwarp();
+
+    const int pairs = a.rank / 2;
+    const float *b_head = a.basis + (size_t)kvh * a.rank * a.head_dim;
+    __half *sketch_head = a.sketch + (size_t)kvh * a.cells * a.rank;
+    for (int t_idx = t_lo + warp_id; t_idx < t_hi; t_idx += n_warps) {
+        const size_t pos = (size_t)a.pos0 + (size_t)t_idx;
+        const size_t in_at = ((size_t)t_idx * a.n_kv_head + kvh) * a.head_dim + d;
+        float row[kSteps];
+#pragma unroll
+        for (int i = 0; i < kSteps; ++i) row[i] = a.k[in_at + (size_t)i * kWarp];
+        __half *cell_out = sketch_head + pos * a.rank;
+        const float *b0 = b_head;
+        for (int p = 0; p < pairs; ++p, b0 += 2 * a.head_dim) {
+            const float *b1 = b0 + a.head_dim;
+            float acc0 = 0.f, acc1 = 0.f;
+#pragma unroll
+            for (int i = 0; i < kSteps; ++i) {
+                const float x = row[i];
+                const size_t col = (size_t)i * kWarp + d;
+                acc0 = __fmaf_rn(x, b0[col], acc0);
+                acc1 = __fmaf_rn(x, b1[col], acc1);
+            }
+#pragma unroll
+            for (int o = kWarp / 2; o > 0; o >>= 1) {
+                acc0 += __shfl_xor_sync(0xffffffffu, acc0, o);
+                acc1 += __shfl_xor_sync(0xffffffffu, acc1, o);
+            }
+            if (d == 0) {
+                store_sketch_pair(cell_out, p, acc0, acc1);
+                const int r0 = 2 * p, r1 = r0 + 1;
+                w_lo[r0] = min_h(w_lo[r0], f2h_down(acc0));
+                w_lo[r1] = min_h(w_lo[r1], f2h_down(acc1));
+                w_hi[r0] = max_h(w_hi[r0], f2h_up(acc0));
+                w_hi[r1] = max_h(w_hi[r1], f2h_up(acc1));
+            }
+        }
+    }
+    __syncthreads();
+    unsigned int *lo_ptr = a.bounds_u32 + (((size_t)kvh * a.blocks + (size_t)blk) * 2) * pairs;
+    reduce_block_bounds_shared(s_lo, s_hi, lo_ptr, lo_ptr + pairs, n_warps, a.rank);
+}
+
+__global__ void sparse_block_sketch_append_chunk_fused_k(AppendFusedArgs a) {
+    const int kvh = blockIdx.x;
+    const int warp_id = threadIdx.x / kWarp;
+    const int d = threadIdx.x % kWarp;
+    const int n_warps = blockDim.x / kWarp;
+    const long long blk = (long long)a.blk_first + (long long)blockIdx.y;
+    const long long blk_start = blk * (long long)a.block_tokens;
+    const long long blk_end = blk_start + (long long)a.block_tokens;
+    const long long pos_end = (long long)a.pos0 + (long long)a.m;
+    const int t_lo = (int)(((blk_start > (long long)a.pos0) ? blk_start : (long long)a.pos0) -
+                           (long long)a.pos0);
+    const int t_hi = (int)(((blk_end < pos_end) ? blk_end : pos_end) - (long long)a.pos0);
+
+    extern __shared__ unsigned short smem_h[];
+    unsigned short *s_lo = smem_h;
+    unsigned short *s_hi = smem_h + n_warps * a.rank;
+    unsigned short *w_lo = s_lo + warp_id * a.rank;
+    unsigned short *w_hi = s_hi + warp_id * a.rank;
+    for (int r = d; r < a.rank; r += kWarp) {
+        w_lo[r] = 0x7c00u;
+        w_hi[r] = 0xfc00u;
+    }
+    __syncwarp();
+
+    const int steps = a.head_dim / kWarp;
+    const int pairs = a.rank / 2;
+    const float *b_head = a.basis + (size_t)kvh * a.rank * a.head_dim;
+    __half *sketch_head = a.sketch + (size_t)kvh * a.cells * a.rank;
+    for (int t_idx = t_lo + warp_id; t_idx < t_hi; t_idx += n_warps) {
+        const size_t pos = (size_t)a.pos0 + (size_t)t_idx;
+        const size_t in_at = ((size_t)t_idx * a.n_kv_head + kvh) * a.head_dim + d;
+        float row[32];
+#pragma unroll 4
+        for (int i = 0; i < steps; ++i) row[i] = a.k[in_at + (size_t)i * kWarp];
+        __half *cell_out = sketch_head + pos * a.rank;
+        const float *b0 = b_head;
+        for (int p = 0; p < pairs; ++p, b0 += 2 * a.head_dim) {
+            const float *b1 = b0 + a.head_dim;
+            float acc0 = 0.f, acc1 = 0.f;
+#pragma unroll 4
+            for (int i = 0; i < steps; ++i) {
+                const float x = row[i];
+                const size_t col = (size_t)i * kWarp + d;
+                acc0 = __fmaf_rn(x, b0[col], acc0);
+                acc1 = __fmaf_rn(x, b1[col], acc1);
+            }
+#pragma unroll
+            for (int o = kWarp / 2; o > 0; o >>= 1) {
+                acc0 += __shfl_xor_sync(0xffffffffu, acc0, o);
+                acc1 += __shfl_xor_sync(0xffffffffu, acc1, o);
+            }
+            if (d == 0) {
+                store_sketch_pair(cell_out, p, acc0, acc1);
+                const int r0 = 2 * p, r1 = r0 + 1;
+                w_lo[r0] = min_h(w_lo[r0], f2h_down(acc0));
+                w_lo[r1] = min_h(w_lo[r1], f2h_down(acc1));
+                w_hi[r0] = max_h(w_hi[r0], f2h_up(acc0));
+                w_hi[r1] = max_h(w_hi[r1], f2h_up(acc1));
+            }
+        }
+    }
+    __syncthreads();
+    unsigned int *lo_ptr = a.bounds_u32 + (((size_t)kvh * a.blocks + (size_t)blk) * 2) * pairs;
+    reduce_block_bounds_shared(s_lo, s_hi, lo_ptr, lo_ptr + pairs, n_warps, a.rank);
+}
+
 __device__ inline void tree_max(float *s) {
 #pragma unroll
     for (int o = kScoreThreads / 2; o > 0; o >>= 1) {
@@ -418,6 +676,43 @@ Failure launch_append(const AppendArgs &a, cudaStream_t s) {
     return failure;
 }
 
+Failure launch_append_fused(const AppendFusedArgs &a, cudaStream_t s) {
+    Failure failure;
+    const dim3 grid(a.n_kv_head, a.m);
+    if (a.head_dim == 64) {
+        sparse_block_sketch_append_fused_fixed_k<2><<<grid, kWarp, 0, s>>>(a);
+    } else if (a.head_dim == 128) {
+        sparse_block_sketch_append_fused_fixed_k<4><<<grid, kWarp, 0, s>>>(a);
+    } else if (a.head_dim == 256) {
+        sparse_block_sketch_append_fused_fixed_k<8><<<grid, kWarp, 0, s>>>(a);
+    } else {
+        sparse_block_sketch_append_fused_k<<<grid, kWarp, 0, s>>>(a);
+    }
+    failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    return failure;
+}
+
+Failure launch_append_chunk_fused(const AppendFusedArgs &a, cudaStream_t s) {
+    Failure failure;
+    const int blk_last = (int)(((long long)a.pos0 + (long long)a.m - 1) / a.block_tokens);
+    const int n_blks = blk_last - a.blk_first + 1;
+    const int n_warps = (a.block_tokens >= 64 && a.m >= 64) ? 8 : 4;
+    const int threads = n_warps * kWarp;
+    const int shared = n_warps * 2 * a.rank * (int)sizeof(unsigned short);
+    const dim3 grid(a.n_kv_head, n_blks);
+    if (a.head_dim == 64) {
+        sparse_block_sketch_append_chunk_fused_fixed_k<2><<<grid, threads, shared, s>>>(a);
+    } else if (a.head_dim == 128) {
+        sparse_block_sketch_append_chunk_fused_fixed_k<4><<<grid, threads, shared, s>>>(a);
+    } else if (a.head_dim == 256) {
+        sparse_block_sketch_append_chunk_fused_fixed_k<8><<<grid, threads, shared, s>>>(a);
+    } else {
+        sparse_block_sketch_append_chunk_fused_k<<<grid, threads, shared, s>>>(a);
+    }
+    failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    return failure;
+}
+
 }  // namespace
 
 extern "C" int inference_cuda_sparse_block_sketch_reset_launch(
@@ -504,6 +799,75 @@ extern "C" int inference_cuda_sparse_block_sketch_append_chunk_launch(
         a.block_tokens = in->block_tokens;
         a.blocks = in->blocks;
         const Failure failure = launch_append(a, (cudaStream_t)stream);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_sparse_block_sketch_append_fused_launch(
+    const inference_cuda_sparse_block_sketch_append_fused_args *in, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (in == NULL || in->k == NULL || in->basis == NULL || in->sketch == NULL ||
+            in->bounds == NULL || in->pos == NULL || in->status == NULL || !aligned_to(in->k, 4) ||
+            !aligned_to(in->basis, 4) || !aligned_to(in->sketch, 4) || !aligned_to(in->bounds, 4) ||
+            !aligned_to(in->pos, 4) || !aligned_to(in->status, 4) || in->m > kMaxM ||
+            !valid_append_geom(in->m, in->n_kv_head, in->head_dim, in->rank, in->cells,
+                               in->block_tokens, in->blocks)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        AppendFusedArgs a = {};
+        a.k = (const float *)in->k;
+        a.basis = (const float *)in->basis;
+        a.sketch = (__half *)in->sketch;
+        a.bounds_u32 = (unsigned int *)in->bounds;
+        a.pos_dev = (const int *)in->pos;
+        a.status = (int *)in->status;
+        a.m = in->m;
+        a.n_kv_head = in->n_kv_head;
+        a.head_dim = in->head_dim;
+        a.rank = in->rank;
+        a.cells = in->cells;
+        a.block_tokens = in->block_tokens;
+        a.blocks = in->blocks;
+        const Failure failure = launch_append_fused(a, (cudaStream_t)stream);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_sparse_block_sketch_append_chunk_fused_launch(
+    const inference_cuda_sparse_block_sketch_append_chunk_fused_args *in, void *stream,
+    int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (in == NULL || in->k == NULL || in->basis == NULL || in->sketch == NULL ||
+            in->bounds == NULL || !aligned_to(in->k, 4) || !aligned_to(in->basis, 4) ||
+            !aligned_to(in->sketch, 4) || !aligned_to(in->bounds, 4) || in->t > kMaxChunk ||
+            in->pos0 < 0 || (long long)in->pos0 + in->t > in->cells ||
+            !valid_append_geom(in->t, in->n_kv_head, in->head_dim, in->rank, in->cells,
+                               in->block_tokens, in->blocks)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        AppendFusedArgs a = {};
+        a.k = (const float *)in->k;
+        a.basis = (const float *)in->basis;
+        a.sketch = (__half *)in->sketch;
+        a.bounds_u32 = (unsigned int *)in->bounds;
+        a.pos0 = in->pos0;
+        a.blk_first = in->pos0 / in->block_tokens;
+        a.m = in->t;
+        a.n_kv_head = in->n_kv_head;
+        a.head_dim = in->head_dim;
+        a.rank = in->rank;
+        a.cells = in->cells;
+        a.block_tokens = in->block_tokens;
+        a.blocks = in->blocks;
+        const Failure failure = launch_append_chunk_fused(a, (cudaStream_t)stream);
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
     } catch (...) {
