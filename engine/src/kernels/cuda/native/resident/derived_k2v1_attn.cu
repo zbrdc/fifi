@@ -408,6 +408,452 @@ __global__ void derived_k2v1_attn_k(Args a) {
     }
 }
 
+struct GqaArgs {
+    const float *q;
+    const uint32_t *k_packed;
+    const int8_t *k_inv8;
+    const float *k_aux;
+    const uint32_t *v_packed;
+    const int8_t *v_inv8;
+    const float *v_aux;
+    float *out_m;
+    float *out_l;
+    float *out_v;
+    int *status;
+    int head_dim, rows, k_row_words, v_row_words, n_splits, gqa_group;
+    float scale;
+};
+
+template <int kTileG>
+__global__ void derived_k2v1_attn_gqa_k(GqaArgs a) {
+    const int split = blockIdx.x;
+    const int g_base = blockIdx.y * kTileG;
+    const int g_cnt = min(a.gqa_group - g_base, kTileG);
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int D = a.head_dim;
+    const int D4 = D >> 2;
+    const int steps = D >> 5;
+
+    // Static shared memory: 16,192 B (kTileG=4) / 20,336 B (kTileG=8); w_k is reused as shifted_v
+    // after the double-barrier __syncthreads_or(bad) at the end of Phase 1.
+    __shared__ float w_k[kTileG][kMaxDim];
+    __shared__ float u_warp[kWarps][kMaxDim];
+    __shared__ float off_k[kMaxDim];
+    __shared__ float off_v[kMaxDim];
+    __shared__ uint16_t bit_off_k[kMaxDim];
+    __shared__ uint16_t bit_off_v[kMaxDim];
+    __shared__ uint8_t bits_k[kMaxDim];
+    __shared__ uint8_t bits_v[kMaxDim];
+    __shared__ unsigned int k_warp_sum[kWarps];
+    __shared__ unsigned int v_warp_sum[kWarps];
+    __shared__ unsigned int k_warp_base[kWarps];
+    __shared__ unsigned int v_warp_base[kWarps];
+    __shared__ float q_bias_warp[kWarps];
+    __shared__ float q_bias_s[kTileG];
+    __shared__ unsigned int k_active_s, v_active_s, k_all_b2_s, v_all_b1_s;
+    __shared__ float wm[kWarps], wl[kWarps], wpg[kWarps];
+    __shared__ float m_blk_s[kTileG], l_blk_s[kTileG];
+
+    int bad = 0;
+    unsigned int bk_my = 0u, bv_my = 0u;
+    if (tid < D) {
+        const float bkf = a.k_aux[2 * D + tid];
+        const float bvf = a.v_aux[2 * D + tid];
+        if (!isfinite(bkf) || bkf < 0.f || bkf > 8.f || floorf(bkf) != bkf ||
+            !isfinite(bvf) || bvf < 0.f || bvf > 8.f || floorf(bvf) != bvf) {
+            bad = 1;
+        } else {
+            bk_my = (unsigned int)bkf;
+            bv_my = (unsigned int)bvf;
+            bits_k[tid] = (uint8_t)bk_my;
+            bits_v[tid] = (uint8_t)bv_my;
+            off_k[tid] = bk_my == 0u ? 0.f : (0.5f - (float)(1u << (bk_my - 1u)));
+            off_v[tid] = bv_my == 0u ? 0.f : (0.5f - (float)(1u << (bv_my - 1u)));
+        }
+    }
+    const unsigned int bk_inc = warp_inclusive_sum(bk_my, lane);
+    const unsigned int bv_inc = warp_inclusive_sum(bv_my, lane);
+    const unsigned int bk_ex = bk_inc - bk_my;
+    const unsigned int bv_ex = bv_inc - bv_my;
+    if (lane == kWarp - 1) {
+        k_warp_sum[warp] = bk_inc;
+        v_warp_sum[warp] = bv_inc;
+    }
+    if (__syncthreads_or(bad)) {
+        if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+
+    if (tid == 0) {
+        unsigned int ck = 0u, cv = 0u;
+        for (int w = 0; w < kWarps; ++w) {
+            k_warp_base[w] = ck;
+            v_warp_base[w] = cv;
+            if (w < steps) {
+                ck += k_warp_sum[w];
+                cv += v_warp_sum[w];
+            }
+        }
+        if ((ck + 31u) / 32u > (unsigned int)a.k_row_words ||
+            (cv + 31u) / 32u + 1u > (unsigned int)a.v_row_words) {
+            bad = 1;
+        }
+        k_active_s = 0u;
+        v_active_s = 0u;
+        k_all_b2_s = 1u;
+        v_all_b1_s = 1u;
+    }
+    if (__syncthreads_or(bad)) {
+        if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+
+    if (tid < D) {
+        bit_off_k[tid] = (uint16_t)(k_warp_base[warp] + bk_ex);
+        bit_off_v[tid] = (uint16_t)(v_warp_base[warp] + bv_ex);
+        if (tid > 0) {
+            if (bk_my > 0u && bits_k[tid - 1] == 0u) bad = 1;
+            if (bv_my > 0u && bits_v[tid - 1] == 0u) bad = 1;
+        }
+        if (bk_my > 0u) {
+            atomicMax(&k_active_s, (unsigned int)(tid + 1));
+            if (bk_my != 2u) atomicExch(&k_all_b2_s, 0u);
+        }
+        if (bv_my > 0u) {
+            atomicMax(&v_active_s, (unsigned int)(tid + 1));
+            if (bv_my != 1u) atomicExch(&v_all_b1_s, 0u);
+        }
+    }
+    if (__syncthreads_or(bad)) {
+        if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+
+    const int k_active = (int)k_active_s;
+    const int v_active = (int)v_active_s;
+    const int k_all_b2 = (int)k_all_b2_s;
+    const int v_all_b1 = (int)v_all_b1_s;
+
+    // Phase 0: read k_inv8 once across all g_cnt heads in 128-column passes.
+    const int i_lo = (warp * D) / kWarps;
+    const int i_hi = ((warp + 1) * D) / kWarps;
+    const int n_passes = (D4 + kWarp - 1) / kWarp;
+    const char4 *k_inv4 = reinterpret_cast<const char4 *>(a.k_inv8);
+    for (int pass = 0; pass < n_passes; ++pass) {
+        const int c4 = pass * kWarp + lane;
+        const int c0 = c4 << 2;
+        const int col_lo = pass * 128;
+        const int col_hi = min(col_lo + 128, D);
+        float ax[kTileG], ay[kTileG], az[kTileG], aw[kTileG];
+#pragma unroll
+        for (int g = 0; g < kTileG; ++g) {
+            ax[g] = 0.f;
+            ay[g] = 0.f;
+            az[g] = 0.f;
+            aw[g] = 0.f;
+        }
+        if (c4 < D4 && c0 < k_active) {
+#pragma unroll 4
+            for (int i = i_lo; i < i_hi; ++i) {
+                const char4 v = k_inv4[(size_t)i * D4 + c4];
+                const float vx = (float)v.x, vy = (float)v.y, vz = (float)v.z, vw = (float)v.w;
+#pragma unroll
+                for (int g = 0; g < kTileG; ++g) {
+                    const int g_idx = min(g_base + g, a.gqa_group - 1);
+                    const float qi = a.q[(size_t)g_idx * D + i];
+                    ax[g] = __fmaf_rn(vx, qi, ax[g]);
+                    ay[g] = __fmaf_rn(vy, qi, ay[g]);
+                    az[g] = __fmaf_rn(vz, qi, az[g]);
+                    aw[g] = __fmaf_rn(vw, qi, aw[g]);
+                }
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < kTileG; ++g) {
+            if (g < g_cnt) {
+                if (c4 < D4) {
+                    u_warp[warp][c0 + 0] = ax[g];
+                    u_warp[warp][c0 + 1] = ay[g];
+                    u_warp[warp][c0 + 2] = az[g];
+                    u_warp[warp][c0 + 3] = aw[g];
+                }
+                __syncthreads();
+                const int col = col_lo + tid;
+                if (col < col_hi) {
+                    if (col < k_active) {
+                        float sum = 0.f;
+#pragma unroll
+                        for (int w = 0; w < kWarps; ++w) sum += u_warp[w][col];
+                        const float wc = sum * a.k_aux[col];
+                        if (!isfinite(wc)) bad = 1;
+                        w_k[g][col] = wc;
+                    } else {
+                        w_k[g][col] = 0.f;
+                    }
+                }
+                __syncthreads();
+            } else {
+                const int col = col_lo + tid;
+                if (col < col_hi) w_k[g][col] = 0.f;
+            }
+        }
+    }
+    for (int g = 0; g < g_cnt; ++g) {
+        float qb_lane = 0.f;
+        if (tid < D) {
+            qb_lane = a.q[(size_t)(g_base + g) * D + tid] * a.k_aux[D + tid];
+            if (tid < k_active) qb_lane = __fmaf_rn(off_k[tid], w_k[g][tid], qb_lane);
+        }
+        const float qb_w = warp_sum(qb_lane);
+        if (lane == 0) q_bias_warp[warp] = qb_w;
+        __syncthreads();
+        if (tid == 0) {
+            float qb = 0.f;
+#pragma unroll
+            for (int w = 0; w < kWarps; ++w) qb += q_bias_warp[w];
+            if (!isfinite(qb)) bad = 1;
+            q_bias_s[g] = qb;
+        }
+        __syncthreads();
+    }
+    if (__syncthreads_or(bad)) {
+        if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+
+    const int rows_per_split = (int)(((long long)a.rows + a.n_splits - 1) / a.n_splits);
+    const long long row_lo_ll = (long long)split * rows_per_split;
+    const int row_lo = (int)min(row_lo_ll, (long long)a.rows);
+    const int row_hi = (int)min(row_lo_ll + rows_per_split, (long long)a.rows);
+    const int v_gain_word = a.v_row_words - 1;
+
+    float m_cur[kTileG], l_cur[kTileG], pg_sum[kTileG], u_acc[kTileG][kMaxSteps];
+#pragma unroll
+    for (int g = 0; g < kTileG; ++g) {
+        m_cur[g] = -INFINITY;
+        l_cur[g] = 0.f;
+        pg_sum[g] = 0.f;
+#pragma unroll
+        for (int s = 0; s < kMaxSteps; ++s) u_acc[g][s] = 0.f;
+    }
+
+    // Phase 1: stream k_packed, v_packed, and gain once across all g_cnt heads.
+    for (int r = row_lo + warp; r < row_hi; r += kWarps) {
+        const uint32_t *kr = a.k_packed + (size_t)r * a.k_row_words;
+        float dot_lane[kTileG];
+#pragma unroll
+        for (int g = 0; g < kTileG; ++g) dot_lane[g] = 0.f;
+        if (k_all_b2 && k_active == D) {
+            for (int s = 0; s < steps; ++s) {
+                const int c = s * kWarp + lane;
+                const float uf = (float)((kr[c >> 4] >> ((c & 15) * 2)) & 3u);
+#pragma unroll
+                for (int g = 0; g < kTileG; ++g) {
+                    dot_lane[g] = __fmaf_rn(uf, w_k[g][c], dot_lane[g]);
+                }
+            }
+        } else {
+            for (int s = 0; s < steps; ++s) {
+                const int c = s * kWarp + lane;
+                if (c < k_active) {
+                    const float uf = (float)read_code(kr, bit_off_k[c], bits_k[c]);
+#pragma unroll
+                    for (int g = 0; g < kTileG; ++g) {
+                        dot_lane[g] = __fmaf_rn(uf, w_k[g][c], dot_lane[g]);
+                    }
+                }
+            }
+        }
+
+        const uint32_t *vr = a.v_packed + (size_t)r * a.v_row_words;
+        const float gain = __half2float(__ushort_as_half((unsigned short)(vr[v_gain_word] & 0xffffu)));
+        if (!isfinite(gain)) {
+            bad = 1;
+            break;
+        }
+
+        float pg[kTileG];
+#pragma unroll
+        for (int g = 0; g < kTileG; ++g) {
+            if (g < g_cnt) {
+                const float logit = (q_bias_s[g] + warp_sum(dot_lane[g])) * a.scale;
+                if (!isfinite(logit)) {
+                    bad = 1;
+                    pg[g] = 0.f;
+                } else {
+                    float p;
+                    if (logit > m_cur[g]) {
+                        const float alpha = (m_cur[g] == -INFINITY) ? 0.f : expf(m_cur[g] - logit);
+                        l_cur[g] *= alpha;
+                        pg_sum[g] *= alpha;
+#pragma unroll
+                        for (int s = 0; s < kMaxSteps; ++s) u_acc[g][s] *= alpha;
+                        m_cur[g] = logit;
+                        p = 1.f;
+                    } else {
+                        p = expf(logit - m_cur[g]);
+                    }
+                    l_cur[g] += p;
+                    const float pg_g = p * gain;
+                    pg_sum[g] += pg_g;
+                    pg[g] = pg_g;
+                }
+            } else {
+                pg[g] = 0.f;
+            }
+        }
+        if (bad) break;
+
+        if (v_all_b1 && v_active == D) {
+            for (int s = 0; s < kMaxSteps; ++s) {
+                if (s < steps) {
+                    const int c = s * kWarp + lane;
+                    if (((vr[c >> 5] >> (c & 31)) & 1u) != 0u) {
+#pragma unroll
+                        for (int g = 0; g < kTileG; ++g) u_acc[g][s] += pg[g];
+                    }
+                }
+            }
+        } else {
+            for (int s = 0; s < kMaxSteps; ++s) {
+                if (s < steps) {
+                    const int c = s * kWarp + lane;
+                    if (c < v_active) {
+                        const float uf = (float)read_code(vr, bit_off_v[c], bits_v[c]);
+#pragma unroll
+                        for (int g = 0; g < kTileG; ++g) {
+                            u_acc[g][s] = __fmaf_rn(pg[g], uf, u_acc[g][s]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (__syncthreads_or(bad)) {
+        if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+
+    // Phase 2a: merge 8 warps per head into shifted_v (reusing w_k).
+#pragma unroll
+    for (int g = 0; g < kTileG; ++g) {
+        if (g < g_cnt) {
+            if (lane == 0) {
+                wm[warp] = m_cur[g];
+                wl[warp] = l_cur[g];
+                wpg[warp] = pg_sum[g];
+            }
+#pragma unroll
+            for (int s = 0; s < kMaxSteps; ++s) {
+                if (s < steps) u_warp[warp][s * kWarp + lane] = u_acc[g][s];
+            }
+            __syncthreads();
+            if (tid == 0) {
+                float mb = -INFINITY;
+                for (int w = 0; w < kWarps; ++w) mb = fmaxf(mb, wm[w]);
+                float lb = 0.f;
+                for (int w = 0; w < kWarps; ++w) {
+                    if (wm[w] != -INFINITY) lb += wl[w] * expf(wm[w] - mb);
+                }
+                m_blk_s[g] = mb;
+                l_blk_s[g] = lb;
+                const size_t ml_off = (size_t)(g_base + g) * a.n_splits + split;
+                a.out_m[ml_off] = mb;
+                a.out_l[ml_off] = lb;
+            }
+            __syncthreads();
+            const float mb = m_blk_s[g];
+            const float lb = l_blk_s[g];
+            if (lb <= 0.f || !isfinite(lb)) {
+                const size_t v_off = ((size_t)(g_base + g) * a.n_splits + split) * D;
+                for (int i = tid; i < D; i += kThreads) {
+                    a.out_v[v_off + i] = 0.f;
+                    w_k[g][i] = 0.f;
+                }
+            } else {
+                for (int c = tid; c < D; c += kThreads) {
+                    if (c < v_active) {
+                        float ut = 0.f, pgt = 0.f;
+                        for (int w = 0; w < kWarps; ++w) {
+                            if (wm[w] != -INFINITY) {
+                                const float sc = expf(wm[w] - mb);
+                                ut = __fmaf_rn(u_warp[w][c], sc, ut);
+                                pgt = __fmaf_rn(wpg[w], sc, pgt);
+                            }
+                        }
+                        w_k[g][c] = (ut + off_v[c] * pgt) * a.v_aux[c];
+                    } else {
+                        w_k[g][c] = 0.f;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // Phase 2b: read v_inv8 once across all g_cnt heads in 128-column passes.
+    const int c_lo = (warp * v_active) / kWarps;
+    const int c_hi = ((warp + 1) * v_active) / kWarps;
+    const char4 *v_inv4 = reinterpret_cast<const char4 *>(a.v_inv8);
+    for (int pass = 0; pass < n_passes; ++pass) {
+        const int i4 = pass * kWarp + lane;
+        const int i0 = i4 << 2;
+        const int col_lo = pass * 128;
+        const int col_hi = min(col_lo + 128, D);
+        float ax[kTileG], ay[kTileG], az[kTileG], aw[kTileG];
+#pragma unroll
+        for (int g = 0; g < kTileG; ++g) {
+            ax[g] = 0.f;
+            ay[g] = 0.f;
+            az[g] = 0.f;
+            aw[g] = 0.f;
+        }
+        if (i4 < D4) {
+#pragma unroll 4
+            for (int c = c_lo; c < c_hi; ++c) {
+                const char4 v = v_inv4[(size_t)c * D4 + i4];
+                const float vx = (float)v.x, vy = (float)v.y, vz = (float)v.z, vw = (float)v.w;
+#pragma unroll
+                for (int g = 0; g < kTileG; ++g) {
+                    const float sc = (g < g_cnt) ? w_k[g][c] : 0.f;
+                    ax[g] = __fmaf_rn(sc, vx, ax[g]);
+                    ay[g] = __fmaf_rn(sc, vy, ay[g]);
+                    az[g] = __fmaf_rn(sc, vz, az[g]);
+                    aw[g] = __fmaf_rn(sc, vw, aw[g]);
+                }
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < kTileG; ++g) {
+            if (g < g_cnt) {
+                if (i4 < D4) {
+                    u_warp[warp][i0 + 0] = ax[g];
+                    u_warp[warp][i0 + 1] = ay[g];
+                    u_warp[warp][i0 + 2] = az[g];
+                    u_warp[warp][i0 + 3] = aw[g];
+                }
+                __syncthreads();
+                const float lb = l_blk_s[g];
+                const int col = col_lo + tid;
+                if (lb > 0.f && isfinite(lb) && col < col_hi) {
+                    const size_t v_off = ((size_t)(g_base + g) * a.n_splits + split) * D;
+                    float res = lb * a.v_aux[D + col];
+#pragma unroll
+                    for (int w = 0; w < kWarps; ++w) res += u_warp[w][col];
+                    if (!isfinite(res)) bad = 1;
+                    a.out_v[v_off + col] = res;
+                }
+                __syncthreads();
+            }
+        }
+    }
+    if (__syncthreads_or(bad)) {
+        if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+    }
+}
+
 bool aligned_to(const void *p, uintptr_t n) { return ((uintptr_t)p & (n - 1)) == 0; }
 
 }  // namespace
@@ -451,6 +897,61 @@ extern "C" int inference_cuda_derived_k2v1_attn_launch(
         a.scale = in->scale;
         Failure failure;
         derived_k2v1_attn_k<<<in->n_splits, kThreads, 0, (cudaStream_t)stream>>>(a);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_derived_k2v1_attn_gqa_launch(
+    const inference_cuda_derived_k2v1_attn_gqa_args *in, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (in == NULL || in->q == NULL || in->k_packed == NULL || in->k_inv8 == NULL ||
+            in->k_aux == NULL || in->v_packed == NULL || in->v_inv8 == NULL || in->v_aux == NULL ||
+            in->out_m == NULL || in->out_l == NULL || in->out_v == NULL || in->status == NULL ||
+            !aligned_to(in->q, 4) || !aligned_to(in->k_packed, 4) || !aligned_to(in->k_inv8, 4) ||
+            !aligned_to(in->k_aux, 4) || !aligned_to(in->v_packed, 4) ||
+            !aligned_to(in->v_inv8, 4) || !aligned_to(in->v_aux, 4) || !aligned_to(in->out_m, 4) ||
+            !aligned_to(in->out_l, 4) || !aligned_to(in->out_v, 4) || !aligned_to(in->status, 4)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        if (in->head_dim < kWarp || in->head_dim > kMaxDim || (in->head_dim % kWarp) != 0 ||
+            in->rows < 1 || in->k_row_words < 1 || in->v_row_words < 2 || in->n_splits < 1 ||
+            in->n_splits > kMaxSplits || in->n_splits > in->rows || in->gqa_group < 1 ||
+            in->gqa_group > 16 || (in->tile_g != 4 && in->tile_g != 8) || !isfinite(in->scale) ||
+            !(in->scale > 0.f)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        GqaArgs a = {};
+        a.q = (const float *)in->q;
+        a.k_packed = (const uint32_t *)in->k_packed;
+        a.k_inv8 = (const int8_t *)in->k_inv8;
+        a.k_aux = (const float *)in->k_aux;
+        a.v_packed = (const uint32_t *)in->v_packed;
+        a.v_inv8 = (const int8_t *)in->v_inv8;
+        a.v_aux = (const float *)in->v_aux;
+        a.out_m = (float *)in->out_m;
+        a.out_l = (float *)in->out_l;
+        a.out_v = (float *)in->out_v;
+        a.status = (int *)in->status;
+        a.head_dim = in->head_dim;
+        a.rows = in->rows;
+        a.k_row_words = in->k_row_words;
+        a.v_row_words = in->v_row_words;
+        a.n_splits = in->n_splits;
+        a.gqa_group = in->gqa_group;
+        a.scale = in->scale;
+        const int g_tiles = (in->gqa_group + in->tile_g - 1) / in->tile_g;
+        const dim3 grid(in->n_splits, g_tiles);
+        Failure failure;
+        if (in->tile_g == 4) {
+            derived_k2v1_attn_gqa_k<4><<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
+        } else {
+            derived_k2v1_attn_gqa_k<8><<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
+        }
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);
         return (int)failure.err;

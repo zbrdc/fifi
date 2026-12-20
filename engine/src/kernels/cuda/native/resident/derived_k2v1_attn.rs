@@ -41,12 +41,44 @@ struct DerivedK2v1ArgsRaw {
     scale: c_float,
 }
 
+#[repr(C)]
+struct DerivedK2v1GqaArgsRaw {
+    q: *const c_void,
+    k_packed: *const c_void,
+    k_inv8: *const c_void,
+    k_aux: *const c_void,
+    v_packed: *const c_void,
+    v_inv8: *const c_void,
+    v_aux: *const c_void,
+    out_m: *mut c_void,
+    out_l: *mut c_void,
+    out_v: *mut c_void,
+    status: *mut c_void,
+    head_dim: c_int,
+    rows: c_int,
+    k_row_words: c_int,
+    v_row_words: c_int,
+    n_splits: c_int,
+    gqa_group: c_int,
+    tile_g: c_int,
+    scale: c_float,
+}
+
 const _: () = assert!(
     size_of::<DerivedK2v1ArgsRaw>() == 112
         && align_of::<DerivedK2v1ArgsRaw>() == 8
         && offset_of!(DerivedK2v1ArgsRaw, status) == 80
         && offset_of!(DerivedK2v1ArgsRaw, head_dim) == 88
         && offset_of!(DerivedK2v1ArgsRaw, scale) == 108
+);
+const _: () = assert!(
+    size_of::<DerivedK2v1GqaArgsRaw>() == 120
+        && align_of::<DerivedK2v1GqaArgsRaw>() == 8
+        && offset_of!(DerivedK2v1GqaArgsRaw, status) == 80
+        && offset_of!(DerivedK2v1GqaArgsRaw, head_dim) == 88
+        && offset_of!(DerivedK2v1GqaArgsRaw, gqa_group) == 108
+        && offset_of!(DerivedK2v1GqaArgsRaw, tile_g) == 112
+        && offset_of!(DerivedK2v1GqaArgsRaw, scale) == 116
 );
 
 unsafe extern "C" {
@@ -56,6 +88,39 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[link_name = "inference_cuda_derived_k2v1_attn_gqa_launch"]
+    fn derived_k2v1_attn_gqa_launch_raw(
+        args: *const DerivedK2v1GqaArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::kernels::cuda) struct DerivedK2v1GqaInts {
+    pub(in crate::kernels::cuda) head_dim: c_int,
+    pub(in crate::kernels::cuda) rows: c_int,
+    pub(in crate::kernels::cuda) k_row_words: c_int,
+    pub(in crate::kernels::cuda) v_row_words: c_int,
+    pub(in crate::kernels::cuda) n_splits: c_int,
+    pub(in crate::kernels::cuda) gqa_group: c_int,
+    pub(in crate::kernels::cuda) tile_g: c_int,
+    pub(in crate::kernels::cuda) scale: c_float,
+}
+
+pub(in crate::kernels::cuda) struct DerivedK2v1GqaDataRaw<'a> {
+    pub(in crate::kernels::cuda) q: RawRange<'a>,
+    pub(in crate::kernels::cuda) k_packed: RawRange<'a>,
+    pub(in crate::kernels::cuda) k_inv8: RawRange<'a>,
+    pub(in crate::kernels::cuda) k_aux: RawRange<'a>,
+    pub(in crate::kernels::cuda) v_packed: RawRange<'a>,
+    pub(in crate::kernels::cuda) v_inv8: RawRange<'a>,
+    pub(in crate::kernels::cuda) v_aux: RawRange<'a>,
+    pub(in crate::kernels::cuda) out_m: RawRange<'a>,
+    pub(in crate::kernels::cuda) out_l: RawRange<'a>,
+    pub(in crate::kernels::cuda) out_v: RawRange<'a>,
+    pub(in crate::kernels::cuda) status: RawRange<'a>,
+    pub(in crate::kernels::cuda) ints: DerivedK2v1GqaInts,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -181,5 +246,93 @@ pub(in crate::kernels::cuda) fn derived_k2v1_attn_launch(
     // dispatch guard.
     let status =
         unsafe { derived_k2v1_attn_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
+pub(in crate::kernels::cuda) fn derived_k2v1_attn_gqa_launch(
+    stream: &RawStream,
+    io: DerivedK2v1GqaDataRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let i = io.ints;
+    let (hd, rows, kw, vw, splits, gqa) = (
+        size(i.head_dim)?,
+        size(i.rows)?,
+        size(i.k_row_words)?,
+        size(i.v_row_words)?,
+        size(i.n_splits)?,
+        size(i.gqa_group)?,
+    );
+    let q_need = product(&[gqa, hd, 4])?;
+    let kp_need = product(&[rows, kw, 4])?;
+    let vp_need = product(&[rows, vw, 4])?;
+    let inv_need = product(&[hd, hd])?;
+    let aux_need = product(&[3, hd, 4])?;
+    let sp_need = product(&[gqa, splits, 4])?;
+    let out_v_need = product(&[gqa, splits, hd, 4])?;
+    if !(fits_aligned(&io.q, q_need, 4)
+        && fits_aligned(&io.k_packed, kp_need, 4)
+        && fits_aligned(&io.k_inv8, inv_need, 4)
+        && fits_aligned(&io.k_aux, aux_need, 4)
+        && fits_aligned(&io.v_packed, vp_need, 4)
+        && fits_aligned(&io.v_inv8, inv_need, 4)
+        && fits_aligned(&io.v_aux, aux_need, 4)
+        && fits_aligned(&io.out_m, sp_need, 4)
+        && fits_aligned(&io.out_l, sp_need, 4)
+        && fits_aligned(&io.out_v, out_v_need, 4)
+        && fits_aligned(&io.status, 4, 4))
+    {
+        return Err(invalid_argument());
+    }
+    let writes = [
+        Span::of(&io.out_m, sp_need),
+        Span::of(&io.out_l, sp_need),
+        Span::of(&io.out_v, out_v_need),
+        Span::of(&io.status, 4),
+    ];
+    let reads = [
+        Span::of(&io.q, q_need),
+        Span::of(&io.k_packed, kp_need),
+        Span::of(&io.k_inv8, inv_need),
+        Span::of(&io.k_aux, aux_need),
+        Span::of(&io.v_packed, vp_need),
+        Span::of(&io.v_inv8, inv_need),
+        Span::of(&io.v_aux, aux_need),
+    ];
+    for (wi, w) in writes.iter().enumerate() {
+        if !reads.iter().all(|r| w.apart(r)) {
+            return Err(invalid_argument());
+        }
+        for w2 in &writes[wi + 1..] {
+            if !w.apart(w2) {
+                return Err(invalid_argument());
+            }
+        }
+    }
+    let args = DerivedK2v1GqaArgsRaw {
+        q: io.q.address().cast_const(),
+        k_packed: io.k_packed.address().cast_const(),
+        k_inv8: io.k_inv8.address().cast_const(),
+        k_aux: io.k_aux.address().cast_const(),
+        v_packed: io.v_packed.address().cast_const(),
+        v_inv8: io.v_inv8.address().cast_const(),
+        v_aux: io.v_aux.address().cast_const(),
+        out_m: io.out_m.address(),
+        out_l: io.out_l.address(),
+        out_v: io.out_v.address(),
+        status: io.status.address(),
+        head_dim: i.head_dim,
+        rows: i.rows,
+        k_row_words: i.k_row_words,
+        v_row_words: i.v_row_words,
+        n_splits: i.n_splits,
+        gqa_group: i.gqa_group,
+        tile_g: i.tile_g,
+        scale: i.scale,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: sizes, 4-byte alignment, and pairwise disjointness of all written ranges were
+    // proved above and are rechecked by the C entry.
+    let status =
+        unsafe { derived_k2v1_attn_gqa_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
     checked(status, stage)
 }

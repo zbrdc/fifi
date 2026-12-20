@@ -45,16 +45,44 @@ typedef struct inference_cuda_derived_k2v1_attn_args {
     float scale;           /* finite, > 0 */
 } inference_cuda_derived_k2v1_attn_args;
 
+typedef struct inference_cuda_derived_k2v1_attn_gqa_args {
+    const void *q;         /* f32 [gqa_group][head_dim] */
+    const void *k_packed;  /* u32 [rows][k_row_words] */
+    const void *k_inv8;    /* i8  [head_dim][head_dim] */
+    const void *k_aux;     /* f32 [3 * head_dim] */
+    const void *v_packed;  /* u32 [rows][v_row_words] (gain fp16 in last u32) */
+    const void *v_inv8;    /* i8  [head_dim][head_dim] */
+    const void *v_aux;     /* f32 [3 * head_dim] */
+    void *out_m;           /* f32 [gqa_group][n_splits] */
+    void *out_l;           /* f32 [gqa_group][n_splits] */
+    void *out_v;           /* f32 [gqa_group][n_splits][head_dim] */
+    void *status;          /* one device i32: ORs mask 4 on non-finite or bad bit layout */
+    int head_dim;          /* multiple of 32 in 32..256 */
+    int rows;              /* >= 1 */
+    int k_row_words;       /* >= ceil(sum(k_bits)/32), >= 1 */
+    int v_row_words;       /* >= ceil(sum(v_bits)/32) + 1, >= 2 */
+    int n_splits;          /* 1..256, <= rows */
+    int gqa_group;         /* 1..16 */
+    int tile_g;            /* 4 or 8 */
+    float scale;           /* finite, > 0 */
+} inference_cuda_derived_k2v1_attn_gqa_args;
+
 #ifdef __cplusplus
 static_assert(alignof(inference_cuda_derived_k2v1_attn_args) == 8 && sizeof(inference_cuda_derived_k2v1_attn_args) == 112 && offsetof(inference_cuda_derived_k2v1_attn_args, status) == 80 && offsetof(inference_cuda_derived_k2v1_attn_args, head_dim) == 88 && offsetof(inference_cuda_derived_k2v1_attn_args, scale) == 108,
               "inference_cuda_derived_k2v1_attn_args layout");
+static_assert(alignof(inference_cuda_derived_k2v1_attn_gqa_args) == 8 && sizeof(inference_cuda_derived_k2v1_attn_gqa_args) == 120 && offsetof(inference_cuda_derived_k2v1_attn_gqa_args, status) == 80 && offsetof(inference_cuda_derived_k2v1_attn_gqa_args, head_dim) == 88 && offsetof(inference_cuda_derived_k2v1_attn_gqa_args, gqa_group) == 108 && offsetof(inference_cuda_derived_k2v1_attn_gqa_args, tile_g) == 112 && offsetof(inference_cuda_derived_k2v1_attn_gqa_args, scale) == 116,
+              "inference_cuda_derived_k2v1_attn_gqa_args layout");
 #else
 _Static_assert(_Alignof(inference_cuda_derived_k2v1_attn_args) == 8 && sizeof(inference_cuda_derived_k2v1_attn_args) == 112 && offsetof(inference_cuda_derived_k2v1_attn_args, status) == 80 && offsetof(inference_cuda_derived_k2v1_attn_args, head_dim) == 88 && offsetof(inference_cuda_derived_k2v1_attn_args, scale) == 108,
                "inference_cuda_derived_k2v1_attn_args layout");
+_Static_assert(_Alignof(inference_cuda_derived_k2v1_attn_gqa_args) == 8 && sizeof(inference_cuda_derived_k2v1_attn_gqa_args) == 120 && offsetof(inference_cuda_derived_k2v1_attn_gqa_args, status) == 80 && offsetof(inference_cuda_derived_k2v1_attn_gqa_args, head_dim) == 88 && offsetof(inference_cuda_derived_k2v1_attn_gqa_args, gqa_group) == 108 && offsetof(inference_cuda_derived_k2v1_attn_gqa_args, tile_g) == 112 && offsetof(inference_cuda_derived_k2v1_attn_gqa_args, scale) == 116,
+               "inference_cuda_derived_k2v1_attn_gqa_args layout");
 #endif
 
 int inference_cuda_derived_k2v1_attn_launch(
     const inference_cuda_derived_k2v1_attn_args *args, void *stream, int *out_stage);
+int inference_cuda_derived_k2v1_attn_gqa_launch(
+    const inference_cuda_derived_k2v1_attn_gqa_args *args, void *stream, int *out_stage);
 
 #ifdef __cplusplus
 }
