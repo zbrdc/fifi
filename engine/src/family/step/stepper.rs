@@ -3460,6 +3460,9 @@ mod tests {
             fn reset(&mut self) -> Result<(), EngError> {
                 self.0.reset()
             }
+            fn reset_running(&mut self) -> Result<(), EngError> {
+                self.0.reset_running()
+            }
             fn kept_bytes(&self) -> u64 {
                 0
             }
@@ -3471,11 +3474,11 @@ mod tests {
             }
         }
 
-        let default_stepper = DeviceStepper::over(FakeDevice::default());
+        let default_stepper = DeviceStepper::over(FakeDevice::default()).unwrap();
         assert_eq!(default_stepper.stepper_prefill_piece(), None);
 
         let chunked = SerialDecode::new(
-            DeviceStepper::over(ChunkedFake(FakeDevice::default(), Some(1024))),
+            DeviceStepper::over(ChunkedFake(FakeDevice::default(), Some(1024))).unwrap(),
             vec![0],
             8,
             4096,
