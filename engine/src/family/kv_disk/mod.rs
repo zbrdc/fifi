@@ -747,6 +747,8 @@ struct Shared {
     base_load: LoadIdentity,
     /// Optional compatible legacy schema load identity admitted for lossless read-time migration.
     legacy_base_load: Option<LoadIdentity>,
+    /// Filesystem- and core-bounded concurrent `ObjectWriter::finish_batched` limit for saves.
+    finish_max_workers: usize,
     state: Mutex<State>,
     /// Lazy bounded extra read rings for solo full-pool Apple Silicon restores (`<= 64.03 MiB`).
     #[cfg(target_vendor = "apple")]
@@ -2470,10 +2472,15 @@ impl KvDisk {
             tracked_committed_bytes: 0,
             tracked_evictions: 0,
         };
+        let finish_max_workers = finish_worker_limit(
+            path_is_btrfs(&dir),
+            std::thread::available_parallelism().map_or(FINISH_WORKERS, NonZeroUsize::get),
+        );
         let shared = Arc::new(Shared {
             root,
             base_load: load.clone(),
             legacy_base_load: legacy.cloned(),
+            finish_max_workers,
             state: Mutex::new(state),
             #[cfg(target_vendor = "apple")]
             extra_read_rings: Mutex::new(ExtraReadRingPool::default()),
@@ -4334,18 +4341,51 @@ impl WriteJob {
 
 /// Maximum concurrent `ObjectWriter::finish` workers per multi-object save.
 /// Apple APFS saturates at `w=2-4` once `finish_batched` moves `F_FULLFSYNC` to `sync_objects`;
-/// Linux `ext4` group-commits `jbd2` barriers and scales to `w=12-16` for `<= 8 MiB` objects.
+/// Linux `ext4` group-commits `jbd2` barriers and peaks around `w=12` for `<= 8 MiB` objects.
 #[cfg(target_vendor = "apple")]
 const FINISH_WORKERS: usize = 4;
 #[cfg(not(target_vendor = "apple"))]
 const FINISH_WORKERS: usize = 12;
+
+/// Measured Linux `btrfs` finish-worker knee on NVMe (`120x560 KiB`: `1.59x-2.04x`,
+/// `49x4 MiB`: `1.39x-1.40x` vs `w=12`). Non-`btrfs` stays bounded at `FINISH_WORKERS`.
+const BTRFS_FINISH_WORKERS: usize = 24;
+#[cfg(target_os = "linux")]
+const BTRFS_SUPER_MAGIC: rustix::fs::FsWord = 0x9123_683e_u32 as rustix::fs::FsWord;
+
+#[cfg(target_os = "linux")]
+fn path_is_btrfs(path: &Path) -> bool {
+    rustix::fs::statfs(path).is_ok_and(|stat| stat.f_type == BTRFS_SUPER_MAGIC)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn path_is_btrfs(_path: &Path) -> bool {
+    false
+}
+
+fn finish_worker_limit(is_btrfs: bool, cores: usize) -> usize {
+    if is_btrfs {
+        cores.clamp(FINISH_WORKERS, BTRFS_FINISH_WORKERS)
+    } else {
+        FINISH_WORKERS
+    }
+}
 
 /// Soft staging-byte ceiling per active `FinishPool` worker wave (up to 2x including the
 /// bounded `sync_channel` queue) so large objects (`OBJECT_BYTE_MAX = 1 GiB`) never multiply into
 /// multi-GiB concurrent staging files.
 const FINISH_STAGING_CAP_BYTES: u64 = 128 << 20;
 
+#[cfg(test)]
 fn finish_worker_count(object_bytes: &[u64], reused: &[Option<disk_store::Dependency>]) -> usize {
+    finish_worker_count_for(object_bytes, reused, FINISH_WORKERS)
+}
+
+fn finish_worker_count_for(
+    object_bytes: &[u64],
+    reused: &[Option<disk_store::Dependency>],
+    max_workers: usize,
+) -> usize {
     let mut unreused = 0usize;
     let mut max_bytes = 0u64;
     for (i, &sz) in object_bytes.iter().enumerate() {
@@ -4354,12 +4394,13 @@ fn finish_worker_count(object_bytes: &[u64], reused: &[Option<disk_store::Depend
             max_bytes = max_bytes.max(sz);
         }
     }
+    let max_workers = max_workers.max(1);
     let byte_cap = FINISH_STAGING_CAP_BYTES
         .checked_div(max_bytes)
-        .map_or(FINISH_WORKERS, |n| {
-            usize::try_from(n.max(1)).unwrap_or(FINISH_WORKERS)
+        .map_or(max_workers, |n| {
+            usize::try_from(n.max(1)).unwrap_or(max_workers)
         });
-    FINISH_WORKERS.min(byte_cap).min(unreused)
+    max_workers.min(byte_cap).min(unreused)
 }
 
 type FinishMsg = (usize, Result<disk_store::Dependency, String>);
@@ -4709,7 +4750,11 @@ fn feed(
         }
     };
     advance_reused(job);
-    let pool_workers = finish_worker_count(&job.spec.object_bytes, &job.spec.reused_objects);
+    let pool_workers = finish_worker_count_for(
+        &job.spec.object_bytes,
+        &job.spec.reused_objects,
+        shared.finish_max_workers,
+    );
     while !bytes.is_empty() {
         let index = job.next_obj;
         let Some(&size) = job.spec.object_bytes.get(index) else {

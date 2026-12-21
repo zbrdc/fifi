@@ -4044,6 +4044,39 @@ fn finish_worker_count_respects_platform_reuse_and_staging_cap() {
 }
 
 #[test]
+fn finish_worker_limit_scales_btrfs_within_staging_cap() {
+    assert_eq!(finish_worker_limit(false, 64), FINISH_WORKERS);
+    assert_eq!(finish_worker_limit(true, 1), FINISH_WORKERS);
+    assert_eq!(finish_worker_limit(true, 16), 16.max(FINISH_WORKERS));
+    assert_eq!(finish_worker_limit(true, 24), BTRFS_FINISH_WORKERS);
+    assert_eq!(finish_worker_limit(true, 64), BTRFS_FINISH_WORKERS);
+
+    let none30 = vec![None; 30];
+    assert_eq!(finish_worker_count_for(&[], &[], BTRFS_FINISH_WORKERS), 0);
+    assert_eq!(
+        finish_worker_count_for(&[560 * 1024; 30], &none30, BTRFS_FINISH_WORKERS),
+        BTRFS_FINISH_WORKERS
+    );
+    assert_eq!(
+        finish_worker_count_for(&[4 << 20; 30], &none30, BTRFS_FINISH_WORKERS),
+        BTRFS_FINISH_WORKERS
+    );
+    assert_eq!(
+        finish_worker_count_for(&[8 << 20; 30], &none30, BTRFS_FINISH_WORKERS),
+        16
+    );
+    assert_eq!(
+        finish_worker_count_for(&[64 << 20; 30], &none30, BTRFS_FINISH_WORKERS),
+        2
+    );
+    assert_eq!(
+        finish_worker_count_for(&[1 << 30; 30], &none30, BTRFS_FINISH_WORKERS),
+        1
+    );
+    assert_eq!(finish_worker_count_for(&[560 * 1024], &[None], 0), 1);
+}
+
+#[test]
 fn read_worker_target_respects_platform_override_size_and_contention() {
     assert_eq!(read_worker_target(4, 0, 200 << 20, None, 14, true), 0);
     // Non-Apple stays bounded to base_rings (measured O_DIRECT saturation at w=2-4).
