@@ -1,11 +1,12 @@
 use std::process::ExitCode;
 
-/// The failure line every exit shares; now and then a cat keeps it company.
+/// The failure line every exit shares. Only a terminal ever gets a cat, and the
+/// cause stays the last line: a worker's stderr tail is quoted as the cause.
 fn fail(error: impl std::fmt::Display) -> ExitCode {
-    eprintln!("fifisrv: {error}");
-    if let Some(cat) = fifi::cats::rare() {
+    if let Some(cat) = fifi::cats::failure(std::io::IsTerminal::is_terminal(&std::io::stderr())) {
         eprintln!("{cat}");
     }
+    eprintln!("fifisrv: {error}");
     ExitCode::FAILURE
 }
 

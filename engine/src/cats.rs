@@ -1,7 +1,8 @@
-//! Cats: small, rare, and never on a wire.
+//! Cats for an operator's terminal, and for nowhere else.
 //!
-//! A cat reaches an operator's terminal only. No response body, header or
-//! event carries one, so no client and no contract can see it.
+//! No response body, header or event carries a cat. A captured standard error
+//! never carries one either: a worker's last stderr line is quoted into
+//! responses as the cause of a failure, so only a terminal gets a cat.
 
 /// One-line cats. A clock reading picks one.
 const CATS: [&str; 6] = [
@@ -26,13 +27,14 @@ fn pick(nanos: u32) -> &'static str {
     CATS[nanos as usize % CATS.len()]
 }
 
-fn rare_at(nanos: u32) -> Option<&'static str> {
-    nanos.is_multiple_of(8).then(|| pick(nanos / 8))
+fn rare_at(terminal: bool, nanos: u32) -> Option<&'static str> {
+    (terminal && nanos.is_multiple_of(8)).then(|| pick(nanos / 8))
 }
 
-/// A cat for a message that deserves one: about one time in eight.
-pub fn rare() -> Option<&'static str> {
-    rare_at(now_nanos())
+/// The cat that precedes a failure an operator reads on a terminal: about one
+/// time in eight, and never on a captured standard error.
+pub fn failure(terminal: bool) -> Option<&'static str> {
+    rare_at(terminal, now_nanos())
 }
 
 /// A cat on demand.
@@ -46,10 +48,15 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn every_cat_is_ascii_the_clock_reaches_each_one_and_rare_is_one_in_eight() {
+    fn captured_stderr_never_gets_a_cat() {
+        assert!((0..64u32).all(|nanos| rare_at(false, nanos).is_none()));
+    }
+
+    #[test]
+    fn a_terminal_gets_an_ascii_cat_about_one_time_in_eight() {
         assert!(CATS.iter().all(|cat| !cat.is_empty() && cat.is_ascii()));
         let reached: BTreeSet<&str> = (0..CATS.len() as u32).map(pick).collect();
         assert_eq!(reached.len(), CATS.len());
-        assert_eq!((0..16u32).filter_map(rare_at).count(), 2);
+        assert_eq!((0..16u32).filter_map(|nanos| rare_at(true, nanos)).count(), 2);
     }
 }

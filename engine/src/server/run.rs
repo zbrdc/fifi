@@ -320,7 +320,8 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
             eprintln!("seeded retries: {seed_state} (ENGINESRV_SEED_RESENDS is not valid UTF-8)");
         }
     }
-    // A cat for the human at a terminal; a supervisor's log stays clean.
+    // A cat for the human at a terminal; a piped or redirected log never sees one
+    // (a launcher that allocates a pty still captures it).
     if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
         eprintln!("{}", crate::cats::AWAKE);
     }
