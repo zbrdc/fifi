@@ -1889,28 +1889,29 @@ pub(crate) fn select_explicit_gguf_card_reuse(
         StoreLimits::NONE
     };
     let plain_reuse = prefix_reuse.then_some(crate::family::executor::KEPT_LIMITS);
-    let disk = if pooled && prefix_reuse {
-        let header = crate::weights::shared_identity_header(gguf_path, max_header_bytes)?;
-        explicit_gguf_disk_plan(
-            label,
-            family_dir,
-            kv_cache,
-            prefix_reuse,
-            gguf_path,
-            &header,
-            text_identity,
-        )?
-    } else if !prefix_reuse {
+    let disk = if !prefix_reuse {
         if kv_cache.is_some() {
             eprintln!("{label}: kv disk tier off: prefix_reuse is disabled");
         }
         None
-    } else {
+    } else if !pooled {
         if kv_cache.is_some() {
             eprintln!(
                 "{label}: kv disk tier off: the single-session card step keeps its prompt states in host memory only"
             );
         }
+        None
+    } else if let Some((resolved, origin)) =
+        crate::family::kv_disk::plan_tier_explicit(kv_cache, family_dir, label)?
+    {
+        let header = crate::weights::shared_identity_header(gguf_path, max_header_bytes)?;
+        let weights_hex = gguf_weights_hex(label, gguf_path, &header)?;
+        Some(DiskPlan {
+            resolved,
+            origin,
+            identity: pinned_prefix_identity(weights_hex, text_identity),
+        })
+    } else {
         None
     };
     Ok(CardReuseSelection {
@@ -1920,40 +1921,19 @@ pub(crate) fn select_explicit_gguf_card_reuse(
     })
 }
 
-/// Plans an opt-in [`DiskPlan`] for any GGUF-backed CUDA pooled-card start without duplicating
-/// [`crate::family::kv_disk::plan_tier_explicit`], [`crate::weights::gguf_identity_digest`],
-/// and [`PrefixIdentity::pinned`] wiring.
+/// The disk identity samples every tensor; compute it only after admitting persistence.
 #[cfg_attr(
     all(not(feature = "native-cuda"), not(test)),
-    expect(dead_code, reason = "called by CUDA pooled-card starts and tests")
+    expect(dead_code, reason = "called by CUDA card starts and tests")
 )]
-pub(crate) fn explicit_gguf_disk_plan(
+fn gguf_weights_hex(
     label: &str,
-    family_dir: &'static str,
-    kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
-    prefix_reuse: bool,
     gguf_path: &std::path::Path,
     header: &crate::weights::GgufHeader,
-    text_identity: &crate::tokenizer::TokenizerIdentity,
-) -> Result<Option<DiskPlan>, EngError> {
-    if !prefix_reuse {
-        eprintln!("{label}: kv disk tier off: prefix reuse is off");
-        return Ok(None);
-    }
-    let Some((resolved, origin)) =
-        crate::family::kv_disk::plan_tier_explicit(kv_cache, family_dir, label)?
-    else {
-        return Ok(None);
-    };
-    let weights_hex = crate::weights::sha256_hex(
-        &crate::weights::gguf_identity_digest(header, gguf_path, None)
-            .map_err(|error| EngError::Checkpoint(format!("{label} prefix identity: {error}")))?,
-    );
-    Ok(Some(DiskPlan {
-        resolved,
-        origin,
-        identity: pinned_prefix_identity(weights_hex, text_identity),
-    }))
+) -> Result<String, EngError> {
+    let digest = crate::weights::gguf_identity_digest(header, gguf_path, None)
+        .map_err(|error| EngError::Checkpoint(format!("{label} prefix identity: {error}")))?;
+    Ok(crate::weights::sha256_hex(&digest))
 }
 
 /// Opens a [`HostStoreDisk`] directly from an already-resolved [`crate::family::kv_disk::Resolved`]
@@ -1981,7 +1961,7 @@ pub(crate) fn open_host_store_disk_resolved(
 
 /// Resolves the GGUF checkpoint identity digest once and opens [`HostStoreDisk`] against an
 /// already-resolved [`crate::family::kv_disk::Resolved`] tier directory and quota.
-#[cfg(feature = "native-cuda")]
+#[cfg(any(feature = "native-cuda", test))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_gguf_host_store_disk_resolved(
     label: &'static str,
@@ -1996,10 +1976,7 @@ pub(crate) fn open_gguf_host_store_disk_resolved(
     numeric_path: String,
     slots: usize,
 ) -> Result<Option<HostStoreDisk>, EngError> {
-    let weights_hex = crate::weights::sha256_hex(
-        &crate::weights::gguf_identity_digest(header, gguf_path, None)
-            .map_err(|error| EngError::Checkpoint(format!("{label} prefix identity: {error}")))?,
-    );
+    let weights_hex = gguf_weights_hex(label, gguf_path, header)?;
     Ok(open_host_store_disk_resolved(
         label,
         adapter,
@@ -2019,7 +1996,7 @@ pub(crate) fn open_gguf_host_store_disk_resolved(
 /// `step-state-v2` load identity. Requires an explicit `kv_cache` configuration or environment
 /// opt-in (`FIFI_KV_CACHE=1` / `FIFI_KV_CACHE_DIR`); enabling in-memory `prefix_reuse` alone never
 /// opens a default cache directory or writes conversation-derived state to disk.
-#[cfg(feature = "native-cuda")]
+#[cfg(any(feature = "native-cuda", test))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_gguf_host_store_disk(
     label: &'static str,
@@ -2039,24 +2016,23 @@ pub(crate) fn open_gguf_host_store_disk(
         eprintln!("{label}: kv disk tier off: prefix reuse is off");
         return Ok(None);
     }
-    let weights_hex = crate::weights::sha256_hex(
-        &crate::weights::gguf_identity_digest(header, gguf_path, None)
-            .map_err(|error| EngError::Checkpoint(format!("{label} prefix identity: {error}")))?,
-    );
-    open_host_store_disk(
+    let Some((resolved, origin)) =
+        crate::family::kv_disk::plan_tier_explicit(kv_cache, family_dir, label)?
+    else {
+        return Ok(None);
+    };
+    open_gguf_host_store_disk_resolved(
         label,
-        family_dir,
         adapter,
-        "cuda.single-card",
-        kv_cache,
-        prefix_reuse,
-        weights_hex,
+        &resolved,
+        origin,
+        gguf_path,
+        header,
         text_identity,
         shape,
         position_encoding,
         numeric_path,
         slots,
-        false,
     )
 }
 
@@ -6526,6 +6502,45 @@ mod tests {
         );
         let plan = pooled.disk.expect("pooled disk plan armed");
         assert_eq!(plan.resolved.dir, cache_dir);
+
+        // A RAM-only cache must not reopen a checkpoint just to name disk entries.
+        let header = crate::weights::shared_header(&gguf, 1 << 20).unwrap();
+        std::fs::remove_file(&gguf).unwrap();
+        let disabled = crate::family::kv_disk::KvCacheSettings {
+            enabled: Some(false),
+            ..kv.clone()
+        };
+        let open = |settings| {
+            open_gguf_host_store_disk(
+                "test",
+                "test",
+                "step.test",
+                Some(settings),
+                true,
+                &gguf,
+                &header,
+                &text_id,
+                &shape(false),
+                &PositionEncoding::None,
+                NUMERIC.into(),
+                1,
+            )
+        };
+        assert!(matches!(open(&kv), Err(EngError::Checkpoint(_))));
+        assert!(open(&disabled).unwrap().is_none());
+        let ram = select_explicit_gguf_card_reuse(
+            "test",
+            "test",
+            Some(&disabled),
+            true,
+            true,
+            &gguf,
+            1 << 20,
+            &text_id,
+        )
+        .unwrap();
+        assert!(ram.disk.is_none());
+        assert_eq!(ram.prefix_limits, pooled.prefix_limits);
     }
 
     #[cfg(unix)]
