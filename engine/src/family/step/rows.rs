@@ -1564,6 +1564,18 @@ impl Device for Cuda {
                     .ctx
                     .matvec_dq_native(io.stream, weight, f32_rows.range(0, k * 4)?, y);
             }
+            if n <= MATVEC_ROWS {
+                // Multi-column exact dq matvec is bit-identical to `matvec_dq_native` per column
+                // and avoids diverging into the tiled prefill GEMM on 2..=8-row windows.
+                return io.ctx.matvec_dq_cols_native(
+                    io.stream,
+                    weight,
+                    f32_rows.range(0, n * k * 4)?,
+                    y,
+                    n,
+                    out.ld,
+                );
+            }
             if matches!(weight.quant(), QuantType::Q4K | QuantType::Q6K) {
                 let row_bytes = weight.quant().weight_bytes(1, k).ok_or_else(|| {
                     EngError::MemoryPlan("the dense projection size overflows".to_owned())
