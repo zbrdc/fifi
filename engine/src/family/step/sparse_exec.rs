@@ -785,6 +785,10 @@ impl SparseExec {
     /// `sketch_score_split_count > 1` fits the preallocated partials buffer) and copies both
     /// `block_scores[0..need_span_bytes]` and the 4-byte `status` word back into a reused pinned
     /// host buffer with a single stream synchronization.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "forwards preallocated device ranges, score shape, and pinned host readback buffer without extra wrapper allocation"
+    )]
     pub(crate) fn score_blocks_and_read(
         &self,
         ctx: &CudaContext,

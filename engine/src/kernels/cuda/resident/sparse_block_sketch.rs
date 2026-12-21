@@ -63,7 +63,7 @@ pub(crate) fn sketch_score_split_count(
     }
     let base = n_kv_head.saturating_mul(n_samples).max(1);
     let by_ctas = 128usize.div_ceil(base);
-    let cap = (past_blocks / 512).min(32).max(1);
+    let cap = (past_blocks / 512).clamp(1, 32);
     by_ctas.clamp(1, cap)
 }
 
