@@ -2502,8 +2502,17 @@ pub(crate) fn export_sparse_snapshot_slot(
         if read_rows == 0 {
             continue;
         }
-        let mut k_seg = vec![0u8; read_rows * k_row_bytes];
-        let mut v_seg = v_info.map(|(_, rb)| vec![0u8; read_rows * rb]);
+        let mut k_seg = crate::family::kv_disk::alloc_zeroed_bytes(
+            "sparse export K segment",
+            read_rows * k_row_bytes,
+        )?;
+        let mut v_seg = match v_info {
+            Some((_, rb)) => Some(crate::family::kv_disk::alloc_zeroed_bytes(
+                "sparse export V segment",
+                read_rows * rb,
+            )?),
+            None => None,
+        };
         read_visit(
             slot,
             read_start,
