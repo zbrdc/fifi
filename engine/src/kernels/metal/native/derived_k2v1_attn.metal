@@ -747,9 +747,7 @@ static inline void derived_k2v1_attn_gqa_impl(
         const float uf = float((kr[c >> 4u] >> ((c & 15u) * 2u)) & 3u);
 #pragma unroll
         for (uint g = 0u; g < kTileG; ++g) {
-          if (g < g_cnt) {
-            dot_lane[g] = fma(uf, w_k[g][c], dot_lane[g]);
-          }
+          dot_lane[g] = fma(uf, w_k[g][c], dot_lane[g]);
         }
       }
     } else {
@@ -759,9 +757,7 @@ static inline void derived_k2v1_attn_gqa_impl(
           const float uf = float(read_code(kr, uint(bit_off_k[c]), uint(bits_k[c])));
 #pragma unroll
           for (uint g = 0u; g < kTileG; ++g) {
-            if (g < g_cnt) {
-              dot_lane[g] = fma(uf, w_k[g][c], dot_lane[g]);
-            }
+            dot_lane[g] = fma(uf, w_k[g][c], dot_lane[g]);
           }
         }
       }
@@ -809,8 +805,9 @@ static inline void derived_k2v1_attn_gqa_impl(
     }
     if (bad != 0) break;
 
+    // Keep outer s loop rolled to match the empirically faster v1 instruction footprint
+    // (135.48 us / 495.35 GB/s F16-eq vs 155.43 us / 431.75 GB/s with s unrolled).
     if (v_all_b1 != 0u && v_active == D) {
-#pragma unroll
       for (uint s = 0u; s < kMaxSteps; ++s) {
         if (s < steps) {
           const uint c = s * kWarp + lane;
@@ -823,7 +820,6 @@ static inline void derived_k2v1_attn_gqa_impl(
         }
       }
     } else {
-#pragma unroll
       for (uint s = 0u; s < kMaxSteps; ++s) {
         if (s < steps) {
           const uint c = s * kWarp + lane;
