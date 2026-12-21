@@ -14,12 +14,13 @@ use crate::{
         serving_components_from_payloads,
     },
     memory::MemoryPolicy,
-    weights::{nemotron_index::NemotronIndex, nemotron_shards::NemotronShardReader},
+    weights::nemotron_shards::NemotronShardReader,
 };
 
 use super::{
     NemotronTextSpec,
     exec::{NemotronExecSpec, NemotronState},
+    index::NemotronIndex,
     keys::{NemotronKeyClass, NemotronTensorPart},
 };
 

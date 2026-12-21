@@ -1,6 +1,6 @@
 use fifi::{
     EngError,
-    weights::nemotron_index::{NemotronComponent, NemotronIndex},
+    family::nemotron::nemotron35::index::{NemotronComponent, NemotronIndex},
 };
 use serde_json::Value;
 

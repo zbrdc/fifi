@@ -7,15 +7,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{NemotronTextSpec, exec::StoredWeight};
+use super::{NemotronTextSpec, exec::StoredWeight, index::NemotronIndex};
 use crate::{
     EngError,
     kernels::{f8, nvfp4},
     tensor::{Dtype, Tensor},
-    weights::{
-        nemotron_index::NemotronIndex,
-        nemotron_shards::{NemotronShardReader, NemotronShardTensor},
-    },
+    weights::nemotron_shards::{NemotronShardReader, NemotronShardTensor},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

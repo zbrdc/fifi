@@ -36,7 +36,7 @@ All three block types use `language_model.backbone.layers.{i}.mixer`.
 The plan does not accept guessed `embed_tokens`, `self_attn`, or `moe` namespace aliases.
 
 The real-index test checks 164,989 text keys, including the three `lm_head` tensors.
-The index classifier (`NemotronIndex::component_counts` in `engine/src/weights/nemotron_index.rs`) counts only `language_model.backbone.` names as text and marks the three `lm_head` tensors as ambiguous, so its text count is 164,986.
+The index classifier (`NemotronIndex::component_counts` in `engine/src/family/nemotron/nemotron35/index.rs`) counts only `language_model.backbone.` names as text and marks the three `lm_head` tensors as ambiguous, so its text count is 164,986.
 Each Mamba and attention block has 13 keys. Each MoE block has 4,109 keys.
 The test checks every block's classes and all 512 routed expert indices per MoE block.
 

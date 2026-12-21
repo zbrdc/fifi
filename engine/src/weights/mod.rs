@@ -45,7 +45,6 @@ pub(crate) mod nemochonk_backend;
 pub(crate) mod nemochonk_checkpoint;
 pub(crate) mod nemochonk_checkpoint_weights;
 pub(crate) mod nemochonk_gguf;
-pub mod nemotron_index;
 pub mod nemotron_shards;
 mod pack_digest;
 pub(crate) use pack_digest::{Hidden, pack_digest, pack_digest_with_manifests};

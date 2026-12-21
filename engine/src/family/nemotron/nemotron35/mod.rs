@@ -11,6 +11,7 @@ pub mod exec;
 pub(crate) mod executor;
 pub(crate) mod factory;
 pub mod forward;
+pub mod index;
 mod keys;
 pub mod loader;
 pub(crate) mod projection;
