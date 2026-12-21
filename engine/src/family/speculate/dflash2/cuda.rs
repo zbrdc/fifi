@@ -161,6 +161,14 @@ pub(crate) struct Dflash2Cuda {
     resident_bytes: usize,
 }
 
+/// Output of [`Dflash2Cuda::project_draft_top_k_and_read_selector`]: compact top-`k` rows on the
+/// fast path, or host `draft_hidden` for full-logits fallback, alongside `selector_proj`.
+pub(crate) struct DraftProjection {
+    pub(crate) top_k: Option<Vec<TopKRow>>,
+    pub(crate) draft_hidden: Option<Rows>,
+    pub(crate) selector_proj: Rows,
+}
+
 impl Dflash2Cuda {
     /// Validates geometry and VRAM headroom against `reserve_floor`, then uploads all DFlash2
     /// projection matrices, F32 norms/conv bases, and allocates device KV & scratch buffers.
@@ -1005,10 +1013,14 @@ impl Dflash2Cuda {
         output: &dyn DraftOutput,
         record_head_ms: impl Fn(f64),
         profile: bool,
-    ) -> Result<(Option<Vec<TopKRow>>, Option<Rows>, Rows), EngError> {
+    ) -> Result<DraftProjection, EngError> {
         if count == 0 {
             self.stream.synchronize()?;
-            return Ok((Some(Vec::new()), None, Vec::new()));
+            return Ok(DraftProjection {
+                top_k: Some(Vec::new()),
+                draft_hidden: None,
+                selector_proj: Vec::new(),
+            });
         }
         let hidden = config.hidden;
         let hidden_range = match self.ws.x.range(hidden * F32, count * hidden * F32) {
@@ -1037,7 +1049,11 @@ impl Dflash2Cuda {
             None
         };
         let selector_proj = self.read_rows(&self.ws.sel, count, config.selector_rank)?;
-        Ok((top_k, draft_hidden, selector_proj))
+        Ok(DraftProjection {
+            top_k,
+            draft_hidden,
+            selector_proj,
+        })
     }
 
     #[cfg(test)]

@@ -191,15 +191,14 @@ impl Drafter for Dflash2Drafter {
                 .ok_or_else(|| bad("CUDA DFlash2 requires the target CUDA context"))?;
             let head_ms = std::cell::Cell::new(0.0f64);
             device.enqueue_hidden_and_selector(cuda, c, &ctx, &noise, start, count)?;
-            let (device_top_k, draft_rows, selector_proj) = device
-                .project_draft_top_k_and_read_selector(
-                    c,
-                    count,
-                    c.selector_top_k,
-                    ctx.output,
-                    |ms| head_ms.set(head_ms.get() + ms),
-                    profile,
-                )?;
+            let projected = device.project_draft_top_k_and_read_selector(
+                c,
+                count,
+                c.selector_top_k,
+                ctx.output,
+                |ms| head_ms.set(head_ms.get() + ms),
+                profile,
+            )?;
             let t_after_hidden = profile.then(std::time::Instant::now);
             let block = Block {
                 weights: &self.weights,
@@ -209,16 +208,19 @@ impl Drafter for Dflash2Drafter {
                 linear_ms: 0.0,
                 linear_calls: 0,
             };
-            let used_device_top_k = device_top_k.is_some();
-            let selected = match device_top_k {
-                Some(candidates) => {
-                    block.select_from_candidates(candidates, &selector_proj, anchor as usize)?
-                }
+            let used_device_top_k = projected.top_k.is_some();
+            let selected = match projected.top_k {
+                Some(candidates) => block.select_from_candidates(
+                    candidates,
+                    &projected.selector_proj,
+                    anchor as usize,
+                )?,
                 None => block.select_with_full_logits(
-                    draft_rows
+                    projected
+                        .draft_hidden
                         .as_deref()
                         .expect("draft hidden read when device top-k returns None"),
-                    &selector_proj,
+                    &projected.selector_proj,
                     anchor as usize,
                     ctx.output,
                     |ms| head_ms.set(head_ms.get() + ms),
