@@ -2289,8 +2289,8 @@ fn derived_exact_tail_and_merge_combine_parity_and_refusals() {
                 4,
                 0,
                 scale,
-                use_sinks.then_some(&sinks),
-                use_gate.then_some(&proj),
+                use_sinks.then_some(sinks.as_slice()),
+                use_gate.then_some(proj.as_slice()),
             );
             let max_err = got[kvh * gqa * hd..(kvh + 1) * gqa * hd]
                 .iter()
@@ -2333,7 +2333,7 @@ fn derived_exact_tail_and_merge_combine_parity_and_refusals() {
         k_f32[i] = k_f16[i].to_f32();
         v_f32[i] = v_f16[i].to_f32();
     }
-    let store = DerivedStore::new(
+    let mut store = DerivedStore::new(
         Arc::new(Quota::new(0, 64 << 20)),
         [0x5A; 32],
         CodecConfig {
@@ -2346,22 +2346,18 @@ fn derived_exact_tail_and_merge_combine_parity_and_refusals() {
         .map(|i| if i / hd == i % hd { 1.0 } else { 0.0 })
         .collect();
     let mut ids = Vec::new();
+    let k_view = PlaneView {
+        floats: &k_f32[kvh * hd..],
+        stride: hkv * hd,
+        row_width: hd,
+    };
+    let v_view = PlaneView {
+        floats: &v_f32[kvh * hd..],
+        stride: hkv * hd,
+        row_width: hd,
+    };
     for p in 0..n_pages {
         let first = sink_exact + p * chunk;
-        let k_view = PlaneView {
-            rows: &k_f32,
-            stride: hkv * hd,
-            offset: kvh * hd,
-            width: hd,
-            row_count: cache_rows,
-        };
-        let v_view = PlaneView {
-            rows: &v_f32,
-            stride: hkv * hd,
-            offset: kvh * hd,
-            width: hd,
-            row_count: cache_rows,
-        };
         let kid = store
             .fit(
                 PageKey {
@@ -2374,7 +2370,7 @@ fn derived_exact_tail_and_merge_combine_parity_and_refusals() {
                     rows: chunk,
                 },
                 k_view,
-                kv_len as u64,
+                kv_len,
                 &metric,
             )
             .expect("fit k");
@@ -2390,7 +2386,7 @@ fn derived_exact_tail_and_merge_combine_parity_and_refusals() {
                     rows: chunk,
                 },
                 v_view,
-                kv_len as u64,
+                kv_len,
                 &metric,
             )
             .expect("fit v");
@@ -2523,8 +2519,8 @@ fn derived_exact_tail_and_merge_combine_parity_and_refusals() {
         sink_exact,
         sealed_rows,
         scale,
-        Some(&sinks),
-        Some(&proj),
+        Some(sinks.as_slice()),
+        Some(proj.as_slice()),
     );
     let max_err = got
         .iter()
