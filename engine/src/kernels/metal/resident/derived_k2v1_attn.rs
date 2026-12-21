@@ -236,6 +236,28 @@ impl MetalContext {
         }
         frame.drain()
     }
+
+    /// Runs `repeats` sequences of `attns.len()` GQA page dispatches followed by one `merge`.
+    #[cfg(test)]
+    pub(crate) fn derived_k2v1_attn_gqa_multipage_merged_timed(
+        &self,
+        attns: &[DerivedK2v1GqaCall<'_>],
+        tile_g: usize,
+        merge: Option<DerivedK2v1MergeCall<'_>>,
+        repeats: usize,
+    ) -> Result<u64, EngError> {
+        let ops_per = attns.len() + usize::from(merge.is_some());
+        let mut frame = self.frame_of(repeats * ops_per);
+        for _ in 0..repeats {
+            for &call in attns {
+                frame.derived_k2v1_attn_gqa(call, tile_g)?;
+            }
+            if let Some(m) = merge {
+                frame.derived_k2v1_merge(m)?;
+            }
+        }
+        frame.drain()
+    }
 }
 
 impl Frame {
