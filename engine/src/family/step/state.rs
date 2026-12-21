@@ -2363,6 +2363,87 @@ impl SnapshotStage {
         })
     }
 
+    /// Copies `spans`, in order, into `data` through the two page-locked slots: a slot fills
+    /// chunk by chunk behind the work queued on `stream`, records its completion event when it
+    /// is full or at the end, and its bytes move into `data` while the other slot fills.
+    pub(crate) fn export_spans(
+        &mut self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        stream: &crate::kernels::cuda::DeviceStream,
+        spans: &[SnapshotSpan<'_>],
+        mut data: &mut [u8],
+    ) -> Result<(), EngError> {
+        let chunk_cap = self.chunk_bytes;
+        let mut pending: [Vec<(usize, usize, usize)>; 2] = [Vec::new(), Vec::new()];
+        let mut cur = 0usize;
+        let mut chunk_off = 0usize;
+
+        let res = (|| -> Result<(), EngError> {
+            let drain_slot = |slot_idx: usize,
+                              stage: &mut SnapshotStage,
+                              pending: &mut [Vec<(usize, usize, usize)>; 2],
+                              data: &mut [u8]|
+             -> Result<(), EngError> {
+                if pending[slot_idx].is_empty() {
+                    return Ok(());
+                }
+                stage.slots[slot_idx].wait(&stage.done[slot_idx])?;
+                for &(st_off, h_off, len) in &pending[slot_idx] {
+                    stage.slots[slot_idx].read(st_off, &mut data[h_off..h_off + len])?;
+                }
+                pending[slot_idx].clear();
+                Ok(())
+            };
+
+            for span in spans.iter() {
+                let mut pos = 0usize;
+                while pos < span.len {
+                    if chunk_off == chunk_cap {
+                        stream.record(&self.done[cur])?;
+                        cur ^= 1;
+                        chunk_off = 0;
+                        drain_slot(cur, self, &mut pending, &mut data)?;
+                    }
+                    let take = (span.len - pos).min(chunk_cap - chunk_off);
+                    let dev_off = span.dev_off + pos;
+                    let vmm_lease = span
+                        .buf
+                        .vmm()
+                        .map(|vmm| {
+                            vmm.acquire_lease(dev_off..dev_off + take, vmm.backing_generation())
+                        })
+                        .transpose()?;
+                    let range = span
+                        .buf
+                        .range_or_leased(vmm_lease.as_ref(), dev_off, take)?;
+                    let copy_res =
+                        ctx.copy_to_pinned(stream, range, &mut self.slots[cur], chunk_off);
+                    let fence_res = match (span.buf.vmm(), vmm_lease.as_ref()) {
+                        (Some(vmm), Some(l)) => vmm.record_lease_fence(ctx, l, stream).map(|_| ()),
+                        _ => Ok(()),
+                    };
+                    drop(vmm_lease);
+                    copy_res?;
+                    fence_res?;
+                    pending[cur].push((chunk_off, span.host_off + pos, take));
+                    chunk_off += take;
+                    pos += take;
+                }
+            }
+            if !pending[cur].is_empty() {
+                stream.record(&self.done[cur])?;
+            }
+            drain_slot(cur ^ 1, self, &mut pending, &mut data)?;
+            drain_slot(cur, self, &mut pending, &mut data)?;
+            Ok(())
+        })();
+
+        if res.is_err() {
+            self.drain_on_error(stream);
+        }
+        res
+    }
+
     fn drain_on_error(&mut self, stream: &crate::kernels::cuda::DeviceStream) {
         for slot in &mut self.slots {
             if slot.pending_stream().is_some() {
@@ -2569,75 +2650,7 @@ impl State {
             return StateSnapshot::from_parts(shape, fed, data);
         }
 
-        let chunk_cap = stage.chunk_bytes;
-        let mut pending: [Vec<(usize, usize, usize)>; 2] = [Vec::new(), Vec::new()];
-        let mut cur = 0usize;
-        let mut chunk_off = 0usize;
-
-        let res = (|| -> Result<(), EngError> {
-            let drain_slot = |slot_idx: usize,
-                              stage: &mut SnapshotStage,
-                              pending: &mut [Vec<(usize, usize, usize)>; 2],
-                              data: &mut [u8]|
-             -> Result<(), EngError> {
-                if pending[slot_idx].is_empty() {
-                    return Ok(());
-                }
-                stage.slots[slot_idx].wait(&stage.done[slot_idx])?;
-                for &(st_off, h_off, len) in &pending[slot_idx] {
-                    stage.slots[slot_idx].read(st_off, &mut data[h_off..h_off + len])?;
-                }
-                pending[slot_idx].clear();
-                Ok(())
-            };
-
-            for span in &spans {
-                let mut pos = 0usize;
-                while pos < span.len {
-                    if chunk_off == chunk_cap {
-                        stream.record(&stage.done[cur])?;
-                        cur ^= 1;
-                        chunk_off = 0;
-                        drain_slot(cur, stage, &mut pending, &mut data)?;
-                    }
-                    let take = (span.len - pos).min(chunk_cap - chunk_off);
-                    let dev_off = span.dev_off + pos;
-                    let vmm_lease = span
-                        .buf
-                        .vmm()
-                        .map(|vmm| {
-                            vmm.acquire_lease(dev_off..dev_off + take, vmm.backing_generation())
-                        })
-                        .transpose()?;
-                    let range = span
-                        .buf
-                        .range_or_leased(vmm_lease.as_ref(), dev_off, take)?;
-                    let copy_res =
-                        ctx.copy_to_pinned(stream, range, &mut stage.slots[cur], chunk_off);
-                    let fence_res = match (span.buf.vmm(), vmm_lease.as_ref()) {
-                        (Some(vmm), Some(l)) => vmm.record_lease_fence(ctx, l, stream).map(|_| ()),
-                        _ => Ok(()),
-                    };
-                    drop(vmm_lease);
-                    copy_res?;
-                    fence_res?;
-                    pending[cur].push((chunk_off, span.host_off + pos, take));
-                    chunk_off += take;
-                    pos += take;
-                }
-            }
-            if !pending[cur].is_empty() {
-                stream.record(&stage.done[cur])?;
-            }
-            drain_slot(cur ^ 1, stage, &mut pending, &mut data)?;
-            drain_slot(cur, stage, &mut pending, &mut data)?;
-            Ok(())
-        })();
-
-        if res.is_err() {
-            stage.drain_on_error(stream);
-        }
-        res?;
+        stage.export_spans(ctx, stream, &spans, &mut data)?;
         StateSnapshot::from_parts(shape, fed, data)
     }
 
