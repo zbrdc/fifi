@@ -1641,6 +1641,26 @@ impl CudaContext {
     /// as on a Xavier build, or an opt-in below 80 KB of shared memory per block), before any
     /// device write: the kernel would otherwise trap and latch the context. A failed query
     /// is not latched either.
+    /// Queries whether the calling context's device can run the paged Q8 `head_dim = 128` FA2
+    /// prefill kernel for GQA `group` (`2`, `4`, `8`, or `16`) and `fast_signed_f16` without
+    /// launching or latching `TERMINAL`.
+    pub(crate) fn attn_prefill_d128_paged_supported(
+        &self,
+        group: usize,
+        fast_signed_f16: bool,
+    ) -> Result<bool, EngError> {
+        let Ok(group_i32) = i32::try_from(group) else {
+            return Ok(false);
+        };
+        let _dispatch = self.enter()?;
+        attn_prefill_d128_paged_supported(group_i32, fast_signed_f16).map_err(|status| {
+            crate::kernels::cuda::diagnostic_backend_error(
+                "attn_prefill paged head_dim 128 device query",
+                status,
+            )
+        })
+    }
+
     fn check_d128_paged_device(&self, group: i32, fast_signed_f16: bool) -> Result<(), EngError> {
         let supported = {
             let _dispatch = self.enter()?;

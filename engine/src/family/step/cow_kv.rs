@@ -246,17 +246,19 @@ pub(crate) struct CowKvGeometry {
 
 impl CowKvGeometry {
     /// Returns `true` iff this geometry maps directly onto `kv8_block_table.cu`
-    /// (`G in {4, 8}, D = 256, Int8G32`, untransformed or `FWHT_Q8_D256`).
+    /// (`G in {4, 8}, D in {128, 256}, Int8G32`, untransformed or `FWHT_Q8_D256` at `D = 256`).
     pub(crate) fn is_supported(&self) -> bool {
+        let tx_ok = match self.kv_transform {
+            KvTransformMeta::NONE => true,
+            KvTransformMeta::FWHT_Q8_D256 => self.head_dim == 256,
+            _ => false,
+        };
         self.q8_kv
             && self.attend_slots > 0
             && self.heads_kv > 0
-            && self.head_dim == 256
+            && (self.head_dim == 128 || self.head_dim == 256)
             && (self.heads_q == 8 * self.heads_kv || self.heads_q == 4 * self.heads_kv)
-            && matches!(
-                self.kv_transform,
-                KvTransformMeta::NONE | KvTransformMeta::FWHT_Q8_D256
-            )
+            && tx_ok
     }
 
     /// Authoritative [`KvBlockReprDesc`] derived from [`KvFormat`] and this pool's geometry
@@ -555,8 +557,8 @@ mod cuda {
             }
             if !geom.is_supported() {
                 return Err(EngError::BadRequest(format!(
-                    "{family}: {GPU_COW_VAR}=1 requires Int8G32 KV with G in {{4,8}}, D=256, \
-                     and transform NONE or FWHT_Q8_D256 (got q8={}, slots={}, hq={}, hkv={}, d={}, tx={})",
+                    "{family}: {GPU_COW_VAR}=1 requires Int8G32 KV with G in {{4,8}}, D in {{128,256}}, \
+                     and transform NONE (or FWHT_Q8_D256 at D=256) (got q8={}, slots={}, hq={}, hkv={}, d={}, tx={})",
                     geom.q8_kv,
                     geom.attend_slots,
                     geom.heads_q,
@@ -1992,9 +1994,14 @@ mod cuda {
                 && slab.shape.layout == Kv8BtSlabLayout::HeadMajor
                 && slab.shape.code_stride_blocks == slab.shape.total_blocks
                 && slab.shape.scale_stride_blocks == slab.shape.total_blocks
-                && hd == 256
+                && (hd == 128 || hd == 256)
                 && (hq == 4 * hkv || hq == 8 * hkv)
-                && n >= 1;
+                && n >= 1
+                && (hd != 128
+                    || io
+                        .ctx
+                        .attn_prefill_d128_paged_supported(hq / hkv, true)
+                        .unwrap_or(false));
             if paged_tc_eligible {
                 let geom = CpfAttnGeometry {
                     m: n,
@@ -3673,7 +3680,22 @@ mod tests {
         };
         assert!(sensenova.is_supported());
 
-        // FP16 KV and unsupported head_dim / GQA ratio are refused cleanly.
+        let d128_g8 = CowKvGeometry {
+            head_dim: 128,
+            ..qwen36
+        };
+        assert!(d128_g8.is_supported());
+        // 10 layers * 2 kv_heads * 128 tokens * 2 (K+V) * (128 codes + 8 scale bytes) = 696,320 B.
+        assert_eq!(d128_g8.bytes_per_block(), 696_320);
+
+        let d128_g4 = CowKvGeometry {
+            heads_q: 8,
+            head_dim: 128,
+            ..qwen36
+        };
+        assert!(d128_g4.is_supported());
+
+        // FP16 KV, D=128 FWHT_Q8_D256, and unsupported head_dim / GQA ratios are refused cleanly.
         assert!(
             !CowKvGeometry {
                 q8_kv: false,
@@ -3683,7 +3705,21 @@ mod tests {
         );
         assert!(
             !CowKvGeometry {
-                head_dim: 128,
+                kv_transform: KvTransformMeta::FWHT_Q8_D256,
+                ..d128_g8
+            }
+            .is_supported()
+        );
+        assert!(
+            !CowKvGeometry {
+                heads_q: 32,
+                ..d128_g8
+            }
+            .is_supported()
+        );
+        assert!(
+            !CowKvGeometry {
+                head_dim: 64,
                 ..qwen36
             }
             .is_supported()
@@ -5568,6 +5604,148 @@ mod tests {
             assert!(
                 row_diff < 5e-3,
                 "{label}: rotary_row paged TC vs exact fallback max_diff={row_diff} exceeds 5e-3"
+            );
+        }
+
+        // Also exercise D=128 G=8 and G=4 through StepCowAttend (both paged FA2 and fallback).
+        for (label, g_hq) in [("d128_g8_none", 16usize), ("d128_g4_none", 8usize)] {
+            let d_hd = 128usize;
+            let d_hkv = 2usize;
+            let d_rot = 64usize;
+            let d_ld = 2 * g_hq * d_hd + 2 * d_hkv * d_hd;
+            let d_dims = Dims {
+                heads: g_hq,
+                kv_heads: d_hkv,
+                head_dim: d_hd,
+                scale: (d_hd as f32).sqrt().recip(),
+                eps: 1e-6,
+                rot_dims: d_rot,
+                freq_base: 10_000.0,
+                row_splits: 16,
+            };
+            let d_proj_pref = ctx
+                .upload(&to_bytes(&det_f32(3003 + g_hq as u64, p0 * d_ld, 0.75)))
+                .expect("d128 proj prefix");
+            let d_proj_chunk = ctx
+                .upload(&to_bytes(&det_f32(4004 + g_hq as u64, n * d_ld, 0.75)))
+                .expect("d128 proj chunk");
+            let d_q_norm = ctx.upload(&to_bytes(&vec![1.0f32; d_hd])).expect("d128 qn");
+            let d_k_norm = ctx.upload(&to_bytes(&vec![1.0f32; d_hd])).expect("d128 kn");
+            let d_q_pref = ctx.allocate(p0 * g_hq * d_hd * 4).expect("d128 q pref");
+            let d_q_chunk = ctx.allocate(n * g_hq * d_hd * 4).expect("d128 q chunk");
+            let d_k_rows = ctx
+                .allocate(p0.max(n) * d_hkv * d_hd * 4)
+                .expect("d128 k_rows");
+            let d_v_rows = ctx
+                .allocate(p0.max(n) * d_hkv * d_hd * 4)
+                .expect("d128 v_rows");
+            let d_out_pref = ctx.allocate(p0 * g_hq * d_hd * 4).expect("d128 out pref");
+            let d_out_fast = ctx.allocate(n * g_hq * d_hd * 4).expect("d128 out fast");
+            let d_out_fb = ctx.allocate(n * g_hq * d_hd * 4).expect("d128 out fb");
+            let geom = CowKvGeometry {
+                attend_slots: 1,
+                heads_q: g_hq,
+                heads_kv: d_hkv,
+                head_dim: d_hd,
+                q8_kv: true,
+                kv_transform: KvTransformMeta::NONE,
+            };
+            let pool = StepCowPool::open_for_test(&ctx, geom, total_blocks, max_blocks)
+                .expect("d128 pool");
+            let params = ctx.upload(&[0u8; STEP_PARAMS_BYTES]).expect("d128 params");
+            let mut cow = pool.new_part(&ctx, &stream, &params).expect("d128 cow");
+            cow.ensure_writable(&ctx, &stream, 0, total, pool.active_namespace())
+                .expect("d128 ensure writable");
+            let view = StepCowAttend {
+                pool: cow.pool(),
+                handle: cow.handle(),
+                row_buf: cow.row_buf(),
+                params: &params,
+                p0: 0,
+            };
+            let make_cfg = || Q8Attend {
+                k_rows: &d_k_rows,
+                v_rows: &d_v_rows,
+                k_format: KvFormat::INT8_G32,
+                v_format: KvFormat::INT8_G32,
+                k_hi_offset: 0,
+                scales_offset: 0,
+                k_sink_offset: 0,
+                v_hi_offset: 0,
+                v_scales_offset: 0,
+                v_sink_offset: 0,
+                kv_transform: KvTransformMeta::NONE,
+                dormant: None,
+                cow: Some(view),
+            };
+            let d_norms = Some((
+                d_q_norm.range(0, d_hd * 4).unwrap(),
+                d_k_norm.range(0, d_hd * 4).unwrap(),
+            ));
+            view.rotary_chunk(
+                &io,
+                d_dims,
+                0,
+                cache_rows,
+                make_cfg(),
+                d_ld,
+                p0,
+                0,
+                d_proj_pref.range(0, p0 * d_ld * 4).unwrap(),
+                d_norms,
+                None,
+                d_q_pref.range(0, p0 * g_hq * d_hd * 4).unwrap(),
+                &part_full,
+                d_out_pref.range(0, p0 * g_hq * d_hd * 4).unwrap(),
+                sm_count,
+            )
+            .expect("d128 prefix rotary_chunk");
+            view.rotary_chunk(
+                &io,
+                d_dims,
+                0,
+                cache_rows,
+                make_cfg(),
+                d_ld,
+                n,
+                p0,
+                d_proj_chunk.range(0, n * d_ld * 4).unwrap(),
+                d_norms,
+                None,
+                d_q_chunk.range(0, n * g_hq * d_hd * 4).unwrap(),
+                &part_full,
+                d_out_fast.range(0, n * g_hq * d_hd * 4).unwrap(),
+                sm_count,
+            )
+            .expect("d128 fast rotary_chunk");
+            view.rotary_chunk(
+                &io,
+                d_dims,
+                0,
+                cache_rows,
+                make_cfg(),
+                d_ld,
+                n,
+                p0,
+                d_proj_chunk.range(0, n * d_ld * 4).unwrap(),
+                d_norms,
+                None,
+                d_q_chunk.range(0, n * g_hq * d_hd * 4).unwrap(),
+                &part_small,
+                d_out_fb.range(0, n * g_hq * d_hd * 4).unwrap(),
+                sm_count,
+            )
+            .expect("d128 fallback rotary_chunk");
+            let df = read_f32(&d_out_fast, n * g_hq * d_hd);
+            let db = read_f32(&d_out_fb, n * g_hq * d_hd);
+            let mut d_diff = 0.0f32;
+            for (&a, &b) in df.iter().zip(db.iter()) {
+                assert!(a.is_finite() && b.is_finite(), "{label}: non-finite output");
+                d_diff = d_diff.max((a - b).abs());
+            }
+            assert!(
+                d_diff < 5e-3,
+                "{label}: rotary_chunk paged FA2 vs kv8_bt_prefill max_diff={d_diff} exceeds 5e-3"
             );
         }
     }
