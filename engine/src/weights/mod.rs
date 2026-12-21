@@ -48,7 +48,7 @@ pub(crate) mod nemochonk_gguf;
 pub mod nemotron_index;
 pub mod nemotron_shards;
 mod pack_digest;
-pub(crate) use pack_digest::{Hidden, pack_digest};
+pub(crate) use pack_digest::{Hidden, pack_digest, pack_digest_with_manifests};
 pub mod page_cache;
 mod resolve;
 // The CUDA projector and the Metal weights are the only callers, and a host-only build has

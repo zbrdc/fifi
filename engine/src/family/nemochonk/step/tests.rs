@@ -707,7 +707,7 @@ fn snapshot_shape_matches_state_bytes_and_multipart_put_back_preserves_logits() 
     let kept = step.keep().unwrap();
     let expected = step.logits(5).unwrap();
     let snapshot = StateSnapshot::from_kept(shape.clone(), &kept).expect("from_kept");
-    let multipart = snapshot
+    let mut multipart = snapshot
         .into_kept_with_lengths(&[])
         .expect("into_kept_with_lengths");
     assert!(multipart.parts.len() > 1, "canonical split yields >1 part");
@@ -715,9 +715,8 @@ fn snapshot_shape_matches_state_bytes_and_multipart_put_back_preserves_logits() 
     assert_eq!(step.logits(5).unwrap(), expected);
 
     // A truncated buffer must fail cleanly without mutating step state.
-    let mut bad = multipart.clone();
-    bad.parts.last_mut().unwrap().pop();
-    assert!(step.put_back(&bad).is_err());
+    multipart.parts.last_mut().unwrap().pop();
+    assert!(step.put_back(&multipart).is_err());
 }
 
 #[test]
@@ -792,7 +791,7 @@ fn nemochonk_serial_disk_tier_restarts_with_parity_and_isolates_tenants() {
     exec.prefill(&mut sess, &key).unwrap();
     assert!(exec.save_prefix(&sess, &key, SaveKind::Tip).unwrap());
     let expected = exec.step_mut().logits(next_tok).unwrap();
-    exec.drain_pending();
+    exec.disk_tier_mut().unwrap().drain_pending();
     drop(exec);
     assert!(kv_dir.exists());
 
