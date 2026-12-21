@@ -934,6 +934,17 @@ inline int choose_split_k(int64_t ntiles, int n_k_steps, int nsm, int max_split)
     return best_s;
 }
 
+/* Decide whether persistent 1-hop Stream-K across `slots` resident CTAs fills the GPU better
+ * than data-parallel Split-K for small-to-medium M (`16 <= m <= 64`). Leaves shapes that already
+ * fill >= 90% of a resident wave on zero-fixup DP. */
+inline bool should_use_small_m_streamk(int64_t ntiles, int n_k_steps, int slots) {
+    if (slots <= 0 || ntiles <= 0 || n_k_steps <= 0) return false;
+    const int64_t slots64 = static_cast<int64_t>(slots);
+    const int64_t waves = ceil_div_i64(ntiles, slots64);
+    const int64_t eff_pct = (100LL * ntiles) / (slots64 * waves);
+    return eff_pct < 90LL && (ntiles * static_cast<int64_t>(n_k_steps)) >= (slots64 * 2LL);
+}
+
 inline cudaError_t launch_splitk_reduce(const float *scratch, float *dst, const float *y_scale,
                                         int rows, int m, int ld, int split_k, int device,
                                         cudaStream_t stream) {

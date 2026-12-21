@@ -1756,6 +1756,13 @@ inline cudaError_t launch_typed_single_tile_streamk(
 }
 
 template <WeightType WTYPE>
+constexpr int typed_small_m_streamk_min_m() {
+    /* On SM86, Q8_0 64x16/64x32 DP already hits ~658-678 GB/s when ntiles <= slots, so
+     * Stream-K fixup overhead outweighs wave-fill until m >= 64 (or ntiles > slots). */
+    return (WTYPE == WeightType::Q8_0) ? 64 : 16;
+}
+
+template <WeightType WTYPE>
 inline cudaError_t typed_required_fixup_bytes(int rows, int k, int m, int nsm, int device,
                                               size_t *out_bytes) {
     const int n_k256 = typed_k_iters<WTYPE>(k);
@@ -1767,10 +1774,8 @@ inline cudaError_t typed_required_fixup_bytes(int rows, int k, int m, int nsm, i
         cudaError_t err = typed_single_tile_streamk_slots<WTYPE, 64, 16, 4, 2, 2>(k, nsm, device, &slots);
         if (err != cudaSuccess) return err;
         const int64_t slots64 = static_cast<int64_t>(slots);
-        const int64_t waves = ceil_div_i64(ntiles, slots64);
-        const int64_t eff_pct = (100LL * ntiles) / (slots64 * waves);
-        if (ntiles > slots64 && eff_pct < 90LL &&
-            ntiles * static_cast<int64_t>(n_k256) >= slots64 * 2LL) {
+        if ((m >= typed_small_m_streamk_min_m<WTYPE>() || ntiles > slots64) &&
+            should_use_small_m_streamk(ntiles, n_k256, slots)) {
             *out_bytes = align256(static_cast<size_t>(slots) * sizeof(uint32_t)) +
                          static_cast<size_t>(slots) * 64u * 16u * sizeof(float);
             return cudaSuccess;
@@ -1781,6 +1786,16 @@ inline cudaError_t typed_required_fixup_bytes(int rows, int k, int m, int nsm, i
         return cudaSuccess;
     } else if (m <= 32) {
         const int64_t ntiles = ceil_div_i64(rows, 64) * ceil_div_i64(m, 32);
+        int slots = 0;
+        cudaError_t err = typed_single_tile_streamk_slots<WTYPE, 64, 32, 4, 2, 2>(k, nsm, device, &slots);
+        if (err != cudaSuccess) return err;
+        const int64_t slots64 = static_cast<int64_t>(slots);
+        if ((m >= typed_small_m_streamk_min_m<WTYPE>() || ntiles > slots64) &&
+            should_use_small_m_streamk(ntiles, n_k256, slots)) {
+            *out_bytes = align256(static_cast<size_t>(slots) * sizeof(uint32_t)) +
+                         static_cast<size_t>(slots) * 64u * 32u * sizeof(float);
+            return cudaSuccess;
+        }
         const int sk = choose_split_k(ntiles, n_k256, nsm, 4);
         *out_bytes = (sk > 1) ? (static_cast<size_t>(sk) * static_cast<size_t>(m) *
                                  static_cast<size_t>(rows) * sizeof(float)) : 0u;
@@ -1790,11 +1805,7 @@ inline cudaError_t typed_required_fixup_bytes(int rows, int k, int m, int nsm, i
         int slots = 0;
         cudaError_t err = typed_single_tile_streamk_slots<WTYPE, 64, 64, 4, 2, 2>(k, nsm, device, &slots);
         if (err != cudaSuccess) return err;
-        const int64_t slots64 = static_cast<int64_t>(slots);
-        const int64_t waves = ceil_div_i64(ntiles, slots64);
-        const int64_t eff_pct = (100LL * ntiles) / (slots64 * waves);
-        if (ntiles > slots64 && eff_pct < 90LL &&
-            ntiles * static_cast<int64_t>(n_k256) >= slots64 * 2LL) {
+        if (should_use_small_m_streamk(ntiles, n_k256, slots)) {
             *out_bytes = align256(static_cast<size_t>(slots) * sizeof(uint32_t)) +
                          static_cast<size_t>(slots) * 64u * 64u * sizeof(float);
             return cudaSuccess;
@@ -1858,10 +1869,8 @@ inline cudaError_t launch_typed_dense(const void *w, const int8_t *x_qs, const f
         cudaError_t err = typed_single_tile_streamk_slots<WTYPE, BM, BN, 4, 2, 2>(k, nsm, device, &slots);
         if (err != cudaSuccess) return err;
         const int64_t slots64 = static_cast<int64_t>(slots);
-        const int64_t waves = ceil_div_i64(ntiles, slots64);
-        const int64_t eff_pct = (100LL * ntiles) / (slots64 * waves);
-        if (ntiles > slots64 && eff_pct < 90LL &&
-            ntiles * static_cast<int64_t>(n_k256) >= slots64 * 2LL) {
+        if ((m >= typed_small_m_streamk_min_m<WTYPE>() || ntiles > slots64) &&
+            should_use_small_m_streamk(ntiles, n_k256, slots)) {
             return launch_typed_single_tile_streamk<WTYPE, BM, BN, 4, 2, 2>(
                 wb, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, slots, device, stream);
         } else {
@@ -1872,6 +1881,15 @@ inline cudaError_t launch_typed_dense(const void *w, const int8_t *x_qs, const f
     } else if (m <= 32) {
         constexpr int BM = 64, BN = 32;
         const int64_t ntiles = ceil_div_i64(rows, BM) * ceil_div_i64(m, BN);
+        int slots = 0;
+        cudaError_t err = typed_single_tile_streamk_slots<WTYPE, BM, BN, 4, 2, 2>(k, nsm, device, &slots);
+        if (err != cudaSuccess) return err;
+        const int64_t slots64 = static_cast<int64_t>(slots);
+        if ((m >= typed_small_m_streamk_min_m<WTYPE>() || ntiles > slots64) &&
+            should_use_small_m_streamk(ntiles, n_k256, slots)) {
+            return launch_typed_single_tile_streamk<WTYPE, BM, BN, 4, 2, 2>(
+                wb, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, slots, device, stream);
+        }
         const int sk = choose_split_k(ntiles, n_k256, nsm, 4);
         return launch_typed_single_tile_dp<WTYPE, BM, BN, 4, 2, 2>(
             wb, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, sk, device, stream);
@@ -1881,11 +1899,7 @@ inline cudaError_t launch_typed_dense(const void *w, const int8_t *x_qs, const f
         int slots = 0;
         cudaError_t err = typed_single_tile_streamk_slots<WTYPE, BM, BN, 4, 2, 2>(k, nsm, device, &slots);
         if (err != cudaSuccess) return err;
-        const int64_t slots64 = static_cast<int64_t>(slots);
-        const int64_t waves = ceil_div_i64(ntiles, slots64);
-        const int64_t eff_pct = (100LL * ntiles) / (slots64 * waves);
-        if (ntiles > slots64 && eff_pct < 90LL &&
-            ntiles * static_cast<int64_t>(n_k256) >= slots64 * 2LL) {
+        if (should_use_small_m_streamk(ntiles, n_k256, slots)) {
             return launch_typed_single_tile_streamk<WTYPE, BM, BN, 4, 2, 2>(
                 wb, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, slots, device, stream);
         } else {

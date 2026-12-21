@@ -251,7 +251,9 @@ extern "C" int inference_cuda_gemm_q_dense(const inference_cuda_gemm_q_dense_arg
             switch (args->type) {
             case INFERENCE_CUDA_TYPE_Q4_K:
             case INFERENCE_CUDA_TYPE_Q5_K:
-                required = gemm_q_ampere::q4k_required_fixup_bytes(args->n, args->k, args->m, dev.nsm);
+                req_err = gemm_q_ampere::q4k_required_fixup_bytes(
+                    args->n, args->k, args->m, dev.nsm, dev.device,
+                    args->type == INFERENCE_CUDA_TYPE_Q5_K, &required);
                 break;
             case INFERENCE_CUDA_TYPE_Q8_0:
                 req_err = gemm_q_ampere::typed_required_fixup_bytes<gemm_q_ampere::WeightType::Q8_0>(
