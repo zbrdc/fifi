@@ -843,4 +843,125 @@ mod tests {
             "wide prefill KL drifted: kl={kl} max_abs={max_abs}"
         );
     }
+
+    #[test]
+    #[ignore = "requires leased CUDA and Nemotron Bolt E4B GGUF"]
+    fn bolt_gemma_step_decode_graph_speedup_sm86() {
+        use std::time::Instant;
+
+        let path = std::env::var_os("FIFI_BOLT_GGUF").expect("set FIFI_BOLT_GGUF");
+        let path = Path::new(&path);
+        let cells: usize = match std::env::var("FIFI_BOLT_CELLS") {
+            Ok(v) => v.parse().expect("FIFI_BOLT_CELLS must be a usize"),
+            Err(std::env::VarError::NotPresent) => 8192,
+            Err(err) => panic!("invalid FIFI_BOLT_CELLS: {err}"),
+        };
+        assert!(cells >= 512, "FIFI_BOLT_CELLS must be >= 512");
+        let prompt_len = (cells / 2).clamp(256, 4096);
+        let prompt: Vec<u32> = (0..prompt_len)
+            .map(|i| 2 + ((i * 37) % 1000) as u32)
+            .collect();
+        let probe_tok = 2 + ((prompt_len * 37) % 1000) as u32;
+        let iters = 32usize;
+
+        let ctx = Rc::new(CudaContext::new().expect("CUDA context"));
+        let mut step = open_bolt_step(path, cells, ctx).expect("open BoltGemmaStep");
+        step.feed_rows(&prompt, 0).expect("prefill prompt");
+        let read = |s: &BoltGemmaStep| {
+            read_logits_row(s.step.stream(), &s.step.core().logits, s.step.vocab())
+                .expect("read logits")
+        };
+
+        // Warm eager and capture the graph at prompt_len (> ATTN_SPLIT_MIN_KEYS) before timing.
+        step.step.set_decode_graph(false);
+        step.decode_to_logits(probe_tok, prompt_len)
+            .expect("warm eager");
+        let eager_ref = read(&step);
+        step.step.set_decode_graph(true);
+        let warm_replays = step.step.decode_graph_replays();
+        step.decode_to_logits(probe_tok, prompt_len)
+            .expect("warm graph");
+        step.decode_to_logits(probe_tok, prompt_len)
+            .expect("capture graph");
+        assert_eq!(
+            step.step.decode_graph_replays(),
+            warm_replays,
+            "warm+capture must not yet report a replay"
+        );
+        assert_eq!(
+            step.step.decode_graph_recorded(),
+            1,
+            "expected exactly one captured decode graph"
+        );
+        // Execute one replay launch and validate parity against the actual replay output.
+        step.decode_to_logits(probe_tok, prompt_len)
+            .expect("replay verify");
+        assert_eq!(
+            step.step.decode_graph_replays(),
+            warm_replays + 1,
+            "expected one replay launch"
+        );
+        let graph_ref = read(&step);
+
+        let mut max_abs = 0.0f64;
+        for (&x, &y) in eager_ref.iter().zip(&graph_ref) {
+            assert!(x.is_finite() && y.is_finite(), "non-finite logit");
+            max_abs = max_abs.max((f64::from(x) - f64::from(y)).abs());
+        }
+        let kl = kl_div(&eager_ref, &graph_ref);
+        let (ta, va) = argmax(&eager_ref);
+        let (tb, vb) = argmax(&graph_ref);
+
+        let mut run_leg = |graphed: bool| -> f64 {
+            let before = step.step.decode_graph_replays();
+            step.step.set_decode_graph(graphed);
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                step.decode_to_logits(probe_tok, prompt_len)
+                    .expect("timed decode");
+            }
+            step.step.stream().synchronize().expect("sync timed decode");
+            let ms_tok = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            let got_replays = step.step.decode_graph_replays() - before;
+            let want_replays = if graphed { iters as u64 } else { 0 };
+            assert_eq!(
+                got_replays, want_replays,
+                "graphed={graphed} replay count mismatch"
+            );
+            ms_tok
+        };
+
+        let mut eager_samples = Vec::with_capacity(3);
+        let mut graph_samples = Vec::with_capacity(3);
+        for (pair, eager_first) in [true, false, true].into_iter().enumerate() {
+            let (e_ms, g_ms) = if eager_first {
+                let e = run_leg(false);
+                let g = run_leg(true);
+                (e, g)
+            } else {
+                let g = run_leg(true);
+                let e = run_leg(false);
+                (e, g)
+            };
+            println!("pair={pair} eager_ms_tok={e_ms:.2} graph_ms_tok={g_ms:.2}");
+            eager_samples.push(e_ms);
+            graph_samples.push(g_ms);
+        }
+        eager_samples.sort_by(f64::total_cmp);
+        graph_samples.sort_by(f64::total_cmp);
+        let eager_ms = eager_samples[1];
+        let graph_ms = graph_samples[1];
+
+        println!(
+            "BOLT_GRAPH_BENCH path={} cells={cells} prompt={prompt_len} iters={iters} \
+             eager_ms_tok={eager_ms:.2} graph_ms_tok={graph_ms:.2} \
+             eager_tok_s={:.2} graph_tok_s={:.2} top={ta}({va:.4})/{tb}({vb:.4}) \
+             kl={kl:.4e} max_abs={max_abs:.4e} \
+             note=median_of_3_interleaved_pairs_no_logits_d2h_includes_head_row_and_4b_check_status",
+            path.display(),
+            1000.0 / eager_ms,
+            1000.0 / graph_ms,
+        );
+        assert_eq!(max_abs, 0.0, "decode graph logits must be bit-exact");
+    }
 }

@@ -1763,3 +1763,196 @@ fn wide_prefill_matches_row_attention_across_packed_shared_and_bypass_paths() {
         1e-2,
     );
 }
+
+#[test]
+fn decode_graph_replays_and_matches_eager_across_split_boundary() {
+    let Some(ctx) = context() else {
+        return;
+    };
+    let geom = geometry();
+    let fixture = Fixture::new_for(31, &geom);
+    let table = fixture.table();
+    let ids = tokens(132);
+    let embed_rows = |slice: &[u32]| -> Vec<f32> {
+        let mut out = Vec::with_capacity(slice.len() * HIDDEN);
+        table.extend_rows(slice, &mut out).expect("embed rows");
+        out
+    };
+    let run_mode = |graphed: bool| -> (Vec<Vec<f32>>, u64, usize) {
+        let mut step = GemmaStep::new(
+            FAMILY,
+            Rc::clone(&ctx),
+            fixture.weights(&ctx),
+            geom.clone(),
+            160,
+        )
+        .expect("step");
+        if step.attn_splits() <= 1 {
+            return (Vec::new(), 0, 0);
+        }
+        step.set_decode_graph(graphed);
+        // Feed 125 rows (64 + 61) eagerly so pos=125..=127 cross into split-KV at pos=128.
+        step.run(&embed_rows(&ids[..64]), 0).expect("chunk 64");
+        step.run(&embed_rows(&ids[64..125]), 64).expect("chunk 61");
+        let mut all = Vec::new();
+        for pos in 125..132 {
+            step.run(&embed_rows(&ids[pos..pos + 1]), pos)
+                .expect("decode row");
+            step.head_row(0).expect("head");
+            assert_eq!(step.status_word().expect("status"), 0);
+            all.push(
+                crate::family::step::tail::read_logits_row(
+                    step.stream(),
+                    &step.core().logits,
+                    step.vocab(),
+                )
+                .expect("logits"),
+            );
+        }
+        (
+            all,
+            step.decode_graph_replays(),
+            step.decode_graph_recorded(),
+        )
+    };
+    let (eager, eager_replays, eager_recorded) = run_mode(false);
+    let (graphed, graph_replays, graph_recorded) = run_mode(true);
+    if eager.is_empty() {
+        return;
+    }
+    assert_eq!((eager_replays, eager_recorded), (0, 0));
+    // pos=125 warms (false,false), 126 captures, 127 replays; 128 warms (false,true),
+    // 129 captures, 130 and 131 replay.
+    assert_eq!(graph_recorded, 2);
+    assert_eq!(graph_replays, 3);
+    for (idx, (got, want)) in graphed.iter().zip(&eager).enumerate() {
+        assert_eq!(
+            max_gap(got, want),
+            0.0,
+            "decode graph logits drifted from eager at step {idx}"
+        );
+    }
+
+    // Bypass paths (exact, trace, no-logits, n > 1) never record or replay.
+    let mut bypass =
+        GemmaStep::new(FAMILY, Rc::clone(&ctx), fixture.weights(&ctx), geom, 160).expect("bypass");
+    bypass.set_decode_graph(true);
+    bypass.run(&embed_rows(&ids[..4]), 0).expect("n>1");
+    bypass.set_exact(true);
+    bypass.run(&embed_rows(&ids[4..5]), 4).expect("exact");
+    bypass.run(&embed_rows(&ids[5..6]), 5).expect("exact 2");
+    bypass.set_exact(false);
+    bypass.trace_next(1);
+    bypass.run(&embed_rows(&ids[6..7]), 6).expect("trace");
+    let _ = bypass.take_trace();
+    bypass.trace_next(1);
+    bypass.run(&embed_rows(&ids[7..8]), 7).expect("trace 2");
+    let _ = bypass.take_trace();
+    assert_eq!(
+        (
+            bypass.decode_graph_recorded(),
+            bypass.decode_graph_replays()
+        ),
+        (0, 0)
+    );
+}
+
+#[test]
+fn decode_graph_replays_from_ids_and_matches_eager() {
+    let Some(ctx) = context() else {
+        return;
+    };
+    let l0 = local(32, 16, 256, WINDOW);
+    let geom = Geometry {
+        hidden: HIDDEN,
+        ffn: FFN,
+        vocab: VOCAB,
+        eps: EPS,
+        logit_softcap: Some(SOFTCAP),
+        ple_dim: Some(256),
+        layers: vec![l0, shared_of(&l0, 0)],
+    };
+    let fixture = Fixture::new_for(37, &geom);
+    let ids = tokens(6);
+    let run_mode = |graphed: bool| -> (Vec<Vec<f32>>, u64, usize) {
+        let mut step = GemmaStep::new(
+            FAMILY,
+            Rc::clone(&ctx),
+            fixture.weights(&ctx),
+            geom.clone(),
+            64,
+        )
+        .expect("ple step");
+        step.set_decode_graph(graphed);
+        // No-logits single-token call must bypass graph recording.
+        step.run_token_ids_no_logits(&ids[..1], 0)
+            .expect("no-logits");
+        assert_eq!(
+            (step.decode_graph_recorded(), step.decode_graph_replays()),
+            (0, 0)
+        );
+        let mut all = Vec::new();
+        for pos in 0..5 {
+            step.run_token_ids(&ids[pos..pos + 1], pos)
+                .expect("from_ids");
+            step.head_row(0).expect("head");
+            assert_eq!(step.status_word().expect("status"), 0);
+            all.push(
+                crate::family::step::tail::read_logits_row(
+                    step.stream(),
+                    &step.core().logits,
+                    step.vocab(),
+                )
+                .expect("logits"),
+            );
+        }
+        (
+            all,
+            step.decode_graph_replays(),
+            step.decode_graph_recorded(),
+        )
+    };
+    let (eager, eager_replays, eager_recorded) = run_mode(false);
+    let (graphed, graph_replays, graph_recorded) = run_mode(true);
+    assert_eq!((eager_replays, eager_recorded), (0, 0));
+    // pos=0 warms (true,false), pos=1 captures, pos=2..=4 replay.
+    assert_eq!((graph_recorded, graph_replays), (1, 3));
+    for (idx, (got, want)) in graphed.iter().zip(&eager).enumerate() {
+        assert_eq!(
+            max_gap(got, want),
+            0.0,
+            "from_ids decode graph logits drifted at pos {idx}"
+        );
+    }
+}
+
+#[test]
+fn the_decode_graph_field_precedes_every_buffer_it_bakes_in() {
+    let src = include_str!("step.rs");
+    let start = src
+        .find("pub(crate) struct GemmaStep {")
+        .expect("GemmaStep struct");
+    let end = src[start..].find("\n}").expect("GemmaStep struct end");
+    let body = &src[start..start + end];
+    let graph_pos = body.find("decode_graph:").expect("decode_graph field");
+    for field in [
+        "ctx:",
+        "stream:",
+        "weights:",
+        "core:",
+        "state:",
+        "params:",
+        "ones:",
+        "ple:",
+        "attn_part:",
+        "wide_prefill:",
+    ] {
+        let pos = body
+            .find(field)
+            .unwrap_or_else(|| panic!("missing {field}"));
+        assert!(
+            graph_pos < pos,
+            "decode_graph must be declared before {field} so GraphExec drops first"
+        );
+    }
+}

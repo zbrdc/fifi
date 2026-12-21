@@ -29,11 +29,13 @@ use super::FAMILY;
 use super::resident::bolt::{
     ATTN_SPLIT_MAX, ATTN_SPLIT_MIN_KEYS, ATTN_SPLITS_VAR, attn_split_wanted,
 };
+use super::resident::bolt_graph::{DECODE_GRAPH_VAR, decode_graph_gate};
 use crate::EngError;
 use crate::capability::tuning::attention_splits_or_env;
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::kv_ring::{KvRing, ring_cells};
 use crate::family::project::cuda::CudaWeights;
+use crate::family::speculate::planner::VerifyStepKind;
 use crate::family::step::attend::Scoring;
 #[cfg(test)]
 pub(crate) use crate::family::step::device_step::Embedding;
@@ -45,6 +47,7 @@ use crate::family::step::ple_gemma::{GemmaPle, GemmaPleConfig};
 use crate::family::step::recipe::{
     Forward, Layer, Mixer, Model, Site, Stage, Walk, state_writing_prefix,
 };
+use crate::family::step::replay::ReplayTable;
 use crate::family::step::rows::{Cuda, Norm, Out, Rows, StepIo, q8};
 use crate::family::step::scratch::{Alloc, Core, OnDevice, Widths};
 use crate::family::step::state::State;
@@ -303,8 +306,16 @@ impl Geometry {
     }
 }
 
+/// Session budget cap for captured single-token decode graphs (no upfront VRAM allocation).
+const DECODE_GRAPH_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+type DecodeGraphTable = ReplayTable<(bool, bool), (usize, bool)>;
+
 /// The Gemma 4 step: its weights, scratch and position-addressed cache on one CUDA stream.
 pub(crate) struct GemmaStep {
+    /// Captured single-token CUDA graphs keyed by `(from_ids, split_active)`. Declared first so
+    /// every `GraphExec` drops before the device buffers, weights, and stream it references.
+    decode_graph: Cell<Option<DecodeGraphTable>>,
     family: &'static str,
     geometry: Geometry,
     recipe: Vec<Layer>,
@@ -356,6 +367,12 @@ pub(crate) struct GemmaStep {
     /// Shared head_dim=512 MMA prefill attention for global linear layers when geometry and
     /// device qualify (`FIFI_WIDE_PREFILL` controls opt-out rollback).
     wide_prefill: Option<WideAttention>,
+    /// Runtime gate for single-token CUDA graph replay (`FIFI_BOLT_DECODE_GRAPH` via shared
+    /// `resolve_graph_device_gate_env`: auto-enabled on `sm_86` for Bolt PLE geometry, `=1` opts
+    /// in on non-PLE geometries, `=0` rolls back to eager).
+    decode_graph_on: Cell<bool>,
+    /// Cumulative number of replayed single-token CUDA graph launches.
+    decode_graph_replays: Cell<u64>,
     /// Whether the projections take their f32 routes.
     exact: Cell<bool>,
     /// The rows of every chunk whose residual a tap records, and those residuals.
@@ -580,9 +597,35 @@ impl GemmaStep {
             }
             None => None,
         };
+        let graph_gate = decode_graph_gate(
+            ctx.device_attributes()
+                .map(|attrs| attrs.compute_capability)
+                .map_err(|err| err.describe()),
+        )?;
+        let decode_graph_on = if geometry.ple_dim.is_some() {
+            eprintln!(
+                "{family}: decode graph: {}",
+                graph_gate.describe(DECODE_GRAPH_VAR)
+            );
+            graph_gate.is_on()
+        } else {
+            let explicit = graph_gate.is_explicit_on();
+            let note = if explicit {
+                format!("on (explicit {DECODE_GRAPH_VAR})")
+            } else if graph_gate.is_on() {
+                format!(
+                    "off (auto-enable scoped to Bolt PLE geometry; set {DECODE_GRAPH_VAR}=1 to opt in)"
+                )
+            } else {
+                graph_gate.describe(DECODE_GRAPH_VAR)
+            };
+            eprintln!("{family}: decode graph: {note}");
+            explicit
+        };
         // `a` borrows `ctx` for the scratch in the literal.
         let ctx_copy = Rc::clone(&ctx);
         Ok(Self {
+            decode_graph: Cell::new(Some(ReplayTable::new(DECODE_GRAPH_BUDGET_BYTES))),
             family,
             geometry,
             recipe,
@@ -615,6 +658,8 @@ impl GemmaStep {
             attn_part,
             attn_splits,
             wide_prefill,
+            decode_graph_on: Cell::new(decode_graph_on),
+            decode_graph_replays: Cell::new(0),
             exact: Cell::new(false),
             trace: RefCell::new(None),
         })
@@ -690,6 +735,13 @@ impl GemmaStep {
         self.run_checked(rows, n, pos0, logits)
     }
 
+    fn attn_split_active(&self, pos0: usize, n: usize) -> bool {
+        !self.exact.get()
+            && self.attn_split_on.get()
+            && self.attn_part.is_some()
+            && pos0.saturating_add(n) > ATTN_SPLIT_MIN_KEYS
+    }
+
     fn visit_end(&self, logits: bool) -> usize {
         if logits || self.trace.borrow().is_some() {
             self.recipe.len()
@@ -729,9 +781,46 @@ impl GemmaStep {
         self.params.write_at(&self.stream, 0, &params.to_bytes())?;
         self.core.resid[0].write_at(&self.stream, 0, &f32_bytes(rows))?;
         let end = self.visit_end(logits);
-        let mut walk = Walk(&*self);
-        walk.begin(n)?;
-        walk::visits_in(&mut walk, 0..end, n, pos0, |_, _| Ok(()))
+        self.run_maybe_graphed(false, n, pos0, logits, || {
+            let mut walk = Walk(&*self);
+            walk.begin(n)?;
+            walk::visits_in(&mut walk, 0..end, n, pos0, |_, _| Ok(()))?;
+            Ok((self.core.cur.get(), self.core.pending_forward_delta.get()))
+        })
+    }
+
+    fn run_maybe_graphed(
+        &self,
+        from_ids: bool,
+        n: usize,
+        pos0: usize,
+        logits: bool,
+        mut body: impl FnMut() -> Result<(usize, bool), EngError>,
+    ) -> Result<(), EngError> {
+        let use_graph = logits
+            && n == 1
+            && !self.exact.get()
+            && self.trace.borrow().is_none()
+            && self.decode_graph_on.get();
+        if !use_graph {
+            let _ = body()?;
+            return Ok(());
+        }
+        let split_key = self.attn_split_active(pos0, 1);
+        let Some(mut table) = self.decode_graph.take() else {
+            let _ = body()?;
+            return Ok(());
+        };
+        let outcome = table.run_with_kind((from_ids, split_key), &self.ctx, &self.stream, body);
+        self.decode_graph.set(Some(table));
+        let ((cur, pending), kind) = outcome?;
+        self.core.cur.set(cur);
+        self.core.pending_forward_delta.set(pending);
+        if kind == VerifyStepKind::Replay {
+            self.decode_graph_replays
+                .set(self.decode_graph_replays.get().saturating_add(1));
+        }
+        Ok(())
     }
 
     /// Runs `tokens` directly via on-device `embed_native` into `core.resid[0]` and walks every
@@ -781,41 +870,50 @@ impl GemmaStep {
         ple.upload_tokens(&self.stream, tokens)?;
         let params = StepParams::new(0, pos_i32)?;
         self.params.write_at(&self.stream, 0, &params.to_bytes())?;
-        // Run `step_begin` before `embed_native` so `step_begin_k` initializes `OFFSET_STATUS`
-        // once and cannot wipe any bit flagged by the embedding gather.
-        self.ctx
-            .step_begin(&self.stream, self.params.range(0, STEP_PARAMS_BYTES)?)?;
-        let hidden = self.geometry.hidden;
-        let io = self.step_io(self.exact.get());
-        io.ctx.embed_native(
-            io.stream,
-            EmbedNativeCall {
-                weight: io.native("token_embd.weight")?,
-                ids: ple.ids_range(n)?,
-                x: self.core.resid[0].range(0, n * hidden * 4)?,
-                status: self.params.range(OFFSET_STATUS, 4)?,
-                m: n,
-            },
-        )?;
-        let scale = self.embed_scale();
-        if scale == 1.0 {
-            self.core.cur.set(0);
-        } else {
-            io.ctx.row_scale(
+        let end = self.visit_end(logits);
+        self.run_maybe_graphed(true, n, pos0, logits, || {
+            // Run `step_begin` before `embed_native` so `step_begin_k` initializes `OFFSET_STATUS`
+            // once and cannot wipe any bit flagged by the embedding gather.
+            self.ctx
+                .step_begin(&self.stream, self.params.range(0, STEP_PARAMS_BYTES)?)?;
+            let hidden = self.geometry.hidden;
+            let io = self.step_io(self.exact.get());
+            let ple = self.ple.as_ref().ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "{}: on-device token embedding requires PLE id buffer",
+                    self.family
+                ))
+            })?;
+            io.ctx.embed_native(
                 io.stream,
-                RowScaleCall {
-                    out: self.core.resid[1].range(0, n * hidden * 4)?,
+                EmbedNativeCall {
+                    weight: io.native("token_embd.weight")?,
+                    ids: ple.ids_range(n)?,
                     x: self.core.resid[0].range(0, n * hidden * 4)?,
-                    scale,
+                    status: self.params.range(OFFSET_STATUS, 4)?,
                     m: n,
-                    n: hidden,
                 },
             )?;
-            self.core.cur.set(1);
-        }
-        self.core.pending_forward_delta.set(false);
-        let end = self.visit_end(logits);
-        walk::visits_in(&mut Walk(&*self), 0..end, n, pos0, |_, _| Ok(()))
+            let scale = self.embed_scale();
+            if scale == 1.0 {
+                self.core.cur.set(0);
+            } else {
+                io.ctx.row_scale(
+                    io.stream,
+                    RowScaleCall {
+                        out: self.core.resid[1].range(0, n * hidden * 4)?,
+                        x: self.core.resid[0].range(0, n * hidden * 4)?,
+                        scale,
+                        m: n,
+                        n: hidden,
+                    },
+                )?;
+                self.core.cur.set(1);
+            }
+            self.core.pending_forward_delta.set(false);
+            walk::visits_in(&mut Walk(&*self), 0..end, n, pos0, |_, _| Ok(()))?;
+            Ok((self.core.cur.get(), self.core.pending_forward_delta.get()))
+        })
     }
 
     /// Reads the device status word of the last chunk and returns any latched error.
@@ -1019,9 +1117,7 @@ impl GemmaStep {
             false
         };
         if !used_wide {
-            let split = if !self.exact.get()
-                && self.attn_split_on.get()
-                && p0.saturating_add(n) > ATTN_SPLIT_MIN_KEYS
+            let split = if self.attn_split_active(p0, n)
                 && let Some(part) = &self.attn_part
             {
                 let bytes = attn_part_bytes_for(n, heads, self.attn_splits, d)?;
@@ -1130,6 +1226,24 @@ impl GemmaStep {
     #[cfg(test)]
     pub(crate) fn wide_prefill_launches(&self) -> u64 {
         self.wide_prefill.as_ref().map_or(0, |w| w.launches())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_decode_graph(&self, on: bool) {
+        self.decode_graph_on.set(on);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decode_graph_replays(&self) -> u64 {
+        self.decode_graph_replays.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decode_graph_recorded(&self) -> usize {
+        let table = self.decode_graph.take();
+        let count = table.as_ref().map_or(0, ReplayTable::recorded_count);
+        self.decode_graph.set(table);
+        count
     }
 
     fn record_trace(&self) -> Result<(), EngError> {
