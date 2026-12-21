@@ -85,10 +85,10 @@ pub(crate) mod grouped_moe_stats {
         CALLS.store(0, Ordering::Relaxed);
     }
 
-    pub(in crate::family::inkling) fn record(assignments: usize, unique_experts: usize, tiled_groups: usize) {
-        ASSIGNMENTS.fetch_add(assignments as u64, Ordering::Relaxed);
-        UNIQUE_EXPERTS.fetch_add(unique_experts as u64, Ordering::Relaxed);
-        TILED_GROUPS.fetch_add(tiled_groups as u64, Ordering::Relaxed);
+    pub(in crate::family::inkling) fn record(assigned: usize, unique: usize, tiled: usize) {
+        ASSIGNMENTS.fetch_add(assigned as u64, Ordering::Relaxed);
+        UNIQUE_EXPERTS.fetch_add(unique as u64, Ordering::Relaxed);
+        TILED_GROUPS.fetch_add(tiled as u64, Ordering::Relaxed);
         CALLS.fetch_add(1, Ordering::Relaxed);
     }
 

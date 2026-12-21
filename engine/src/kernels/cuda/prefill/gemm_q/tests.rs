@@ -2741,7 +2741,10 @@ fn gemm_q_sub256_policy_enables_sm86_by_default_and_preserves_rollback() {
     assert!(!sub256_prefill_enabled_for((8, 6), Some(OsStr::new(""))));
     assert!(sub256_prefill_enabled_for((8, 6), Some(OsStr::new("1"))));
     assert!(!sub256_prefill_enabled_for((8, 6), Some(OsStr::new("0"))));
-    assert!(!sub256_prefill_enabled_for((8, 6), Some(OsStr::new("maybe"))));
+    assert!(!sub256_prefill_enabled_for(
+        (8, 6),
+        Some(OsStr::new("maybe"))
+    ));
 
     assert!(!sub256_prefill_enabled_for((8, 9), None));
     assert!(sub256_prefill_enabled_for((8, 9), Some(OsStr::new("1"))));

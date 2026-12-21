@@ -269,10 +269,7 @@ pub(crate) fn q5k_prefill_enabled() -> bool {
 /// - Unset enables automatically on qualified `sm_86` hardware; other architectures stay on the
 ///   legacy `K=256` gate until qualified on hardware.
 /// Malformed or non-UTF-8 overrides warn and fail closed to `false`.
-pub(crate) fn sub256_prefill_enabled_for(
-    cc: (u32, u32),
-    env: Option<&std::ffi::OsStr>,
-) -> bool {
+pub(crate) fn sub256_prefill_enabled_for(cc: (u32, u32), env: Option<&std::ffi::OsStr>) -> bool {
     let enabled =
         crate::env_switch::eval_scoped_switch("FIFI_CUDA_GEMM_Q_SUB256", env, cc == (8, 6));
     enabled && cc >= MIN_AMPERE_CC
