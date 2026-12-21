@@ -2392,7 +2392,7 @@ impl SnapshotStage {
         ctx: &crate::kernels::cuda::CudaContext,
         stream: &crate::kernels::cuda::DeviceStream,
         spans: &[SnapshotSpan<'_>],
-        mut data: &mut [u8],
+        data: &mut [u8],
     ) -> Result<(), EngError> {
         for span in spans.iter() {
             let end = span.host_off.checked_add(span.len).ok_or_else(|| {
