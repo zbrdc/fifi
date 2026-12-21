@@ -2735,33 +2735,39 @@ fn gemm_q_nvfp4_mmid_large_chunk_and_tail_match_fp64() {
 #[test]
 fn gemm_q_sub256_policy_enables_sm86_by_default_and_preserves_rollback() {
     use super::sub256_prefill_enabled_for;
+    use std::ffi::OsStr;
 
     assert!(sub256_prefill_enabled_for((8, 6), None));
-    assert!(sub256_prefill_enabled_for((8, 6), Some("")));
-    assert!(sub256_prefill_enabled_for((8, 6), Some("1")));
-    assert!(!sub256_prefill_enabled_for((8, 6), Some("0")));
+    assert!(!sub256_prefill_enabled_for((8, 6), Some(OsStr::new(""))));
+    assert!(sub256_prefill_enabled_for((8, 6), Some(OsStr::new("1"))));
+    assert!(!sub256_prefill_enabled_for((8, 6), Some(OsStr::new("0"))));
+    assert!(!sub256_prefill_enabled_for((8, 6), Some(OsStr::new("maybe"))));
 
     assert!(!sub256_prefill_enabled_for((8, 9), None));
-    assert!(sub256_prefill_enabled_for((8, 9), Some("1")));
-    assert!(!sub256_prefill_enabled_for((8, 9), Some("0")));
+    assert!(sub256_prefill_enabled_for((8, 9), Some(OsStr::new("1"))));
+    assert!(!sub256_prefill_enabled_for((8, 9), Some(OsStr::new("0"))));
 
     assert!(!sub256_prefill_enabled_for((8, 0), None));
-    assert!(sub256_prefill_enabled_for((8, 0), Some("1")));
-    assert!(!sub256_prefill_enabled_for((8, 0), Some("0")));
+    assert!(sub256_prefill_enabled_for((8, 0), Some(OsStr::new("1"))));
+    assert!(!sub256_prefill_enabled_for((8, 0), Some(OsStr::new("0"))));
 
     assert!(!sub256_prefill_enabled_for((7, 5), None));
-    assert!(!sub256_prefill_enabled_for((7, 5), Some("1")));
-    assert!(!sub256_prefill_enabled_for((7, 5), Some("0")));
+    assert!(!sub256_prefill_enabled_for((7, 5), Some(OsStr::new("1"))));
+    assert!(!sub256_prefill_enabled_for((7, 5), Some(OsStr::new("0"))));
 }
 
 #[test]
 fn gemm_q_q5k_policy_defaults_on_and_preserves_rollback() {
-    use super::q5k_prefill_enabled_for;
+    use std::ffi::OsStr;
+    let q5k_prefill_enabled_for = |env: Option<&OsStr>| {
+        crate::env_switch::eval_rollback_default_on("FIFI_CUDA_GEMM_Q_Q5K", env).0
+    };
 
     assert!(q5k_prefill_enabled_for(None));
-    assert!(q5k_prefill_enabled_for(Some("")));
-    assert!(q5k_prefill_enabled_for(Some("1")));
-    assert!(!q5k_prefill_enabled_for(Some("0")));
+    assert!(!q5k_prefill_enabled_for(Some(OsStr::new(""))));
+    assert!(q5k_prefill_enabled_for(Some(OsStr::new("1"))));
+    assert!(!q5k_prefill_enabled_for(Some(OsStr::new("0"))));
+    assert!(!q5k_prefill_enabled_for(Some(OsStr::new("maybe"))));
 }
 
 fn pack_q5k_block(

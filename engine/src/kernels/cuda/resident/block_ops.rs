@@ -24,9 +24,7 @@ use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
 /// Default on; set `FIFI_CUDA_MLA_UNABSORBED_FAST=0` to roll back to the legacy kernels.
 fn mla_unabsorbed_fast_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var_os("FIFI_CUDA_MLA_UNABSORBED_FAST").is_none_or(|v| v.to_str() != Some("0"))
-    })
+    *ENABLED.get_or_init(|| crate::env_switch::rollback_default_on("FIFI_CUDA_MLA_UNABSORBED_FAST"))
 }
 
 /// Slots of the generic argument block, named in refusal text.

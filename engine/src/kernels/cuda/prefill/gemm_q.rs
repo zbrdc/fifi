@@ -254,19 +254,13 @@ pub(crate) struct GemmQDenseNeeds {
 /// Whether codebook weight formats take the `gemm_q` prefill path: default on Ampere+, and
 /// `FIFI_CUDA_GEMM_Q_CODEBOOK=0` rolls back to `gemm_dq`.
 pub(crate) fn codebook_prefill_enabled() -> bool {
-    std::env::var_os("FIFI_CUDA_GEMM_Q_CODEBOOK").is_none_or(|v| v.to_str() != Some("0"))
-}
-
-/// Policy for `Q5_K` prefill dispatch: default on Ampere+, `FIFI_CUDA_GEMM_Q_Q5K=0` rolls back.
-pub(crate) fn q5k_prefill_enabled_for(env: Option<&str>) -> bool {
-    env != Some("0")
+    crate::env_switch::rollback_default_on("FIFI_CUDA_GEMM_Q_CODEBOOK")
 }
 
 /// Whether `Q5_K` takes the Ampere INT8 `gemm_q` prefill path: default on Ampere+, and
 /// `FIFI_CUDA_GEMM_Q_Q5K=0` rolls back to `gemm_dq`.
 pub(crate) fn q5k_prefill_enabled() -> bool {
-    let env = std::env::var_os("FIFI_CUDA_GEMM_Q_Q5K");
-    q5k_prefill_enabled_for(env.as_deref().and_then(|v| v.to_str()))
+    crate::env_switch::rollback_default_on("FIFI_CUDA_GEMM_Q_Q5K")
 }
 
 /// Policy for sub-256 reduction grids (`K=64` for `Q8_0`/`Q5_0` and `K=128` for `NVFP4`):
@@ -274,12 +268,14 @@ pub(crate) fn q5k_prefill_enabled() -> bool {
 /// - `FIFI_CUDA_GEMM_Q_SUB256=1` opts in on any Ampere+ card (`sm_80+`).
 /// - Unset enables automatically on qualified `sm_86` hardware; other architectures stay on the
 ///   legacy `K=256` gate until qualified on hardware.
-pub(crate) fn sub256_prefill_enabled_for(cc: (u32, u32), env: Option<&str>) -> bool {
-    match env {
-        Some("0") => false,
-        Some("1") => cc >= MIN_AMPERE_CC,
-        _ => cc == (8, 6),
-    }
+/// Malformed or non-UTF-8 overrides warn and fail closed to `false`.
+pub(crate) fn sub256_prefill_enabled_for(
+    cc: (u32, u32),
+    env: Option<&std::ffi::OsStr>,
+) -> bool {
+    let enabled =
+        crate::env_switch::eval_scoped_switch("FIFI_CUDA_GEMM_Q_SUB256", env, cc == (8, 6));
+    enabled && cc >= MIN_AMPERE_CC
 }
 
 /// Whether sub-256 reduction grids take the `gemm_q` prefill path on `ctx`.
@@ -288,10 +284,7 @@ pub(crate) fn sub256_prefill_enabled(ctx: &CudaContext) -> bool {
         return false;
     };
     let env = std::env::var_os("FIFI_CUDA_GEMM_Q_SUB256");
-    sub256_prefill_enabled_for(
-        attrs.compute_capability,
-        env.as_deref().and_then(|v| v.to_str()),
-    )
+    sub256_prefill_enabled_for(attrs.compute_capability, env.as_deref())
 }
 
 fn rule(tag: &str, detail: &str) -> EngError {
