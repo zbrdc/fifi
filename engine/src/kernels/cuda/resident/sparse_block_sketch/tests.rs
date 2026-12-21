@@ -754,7 +754,7 @@ fn sparse_block_sketch_fused_bit_exact_and_refusals() {
     .expect("nan chunk fused");
     assert_eq!(read_u16s(&bounds_dev, &stream, bounds_elems)[0], F16_QNAN);
     let got_nan_sketch = read_u16s(&sketch_dev, &stream, sketch_elems)[0];
-    let ref_nan_bits = read_u16s(&ref_nan_sketch, &stream, sketch_elems)[0];
+    let ref_nan_bits = read_u16s(&ref_nan_sketch, &stream, 1)[0];
     assert_eq!(got_nan_sketch, ref_nan_bits);
     assert!((got_nan_sketch & 0x7c00) == 0x7c00 && (got_nan_sketch & 0x03ff) != 0);
 
