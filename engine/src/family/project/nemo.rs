@@ -1633,10 +1633,12 @@ mod cuda_state {
                     }
                     Ok(())
                 })();
-                if let Some(lease) = lease {
-                    lease.finish()?;
-                }
+                let finish_result = match lease {
+                    Some(lease) => lease.finish(),
+                    None => Ok(()),
+                };
                 run_result?;
+                finish_result?;
             }
 
             let mut outputs = Vec::with_capacity(num_rows);
