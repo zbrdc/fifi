@@ -211,4 +211,100 @@ fn real_attention_is_reproduced_and_the_fitted_pages_score() {
     // fitted pages: a wiring guard; the quality margin is registered before the device slice
     assert!(worst_pages <= 0.5, "fitted pages: {worst_pages:.3e}");
     assert!(worst_kernel <= 0.5, "kernel table: {worst_kernel:.3e}");
+
+    // Precision Pareto sweep on the exact same captured real layer (K/V average bits per element).
+    // Note: at CHUNK = 32 (rank <= 31) with BIT_CAP = 8, avg_bits >= 2.0 (256 > 248) saturates
+    // every nonzero mode at 8 bits; separating >= 2-bit allocations requires CHUNK >= 256.
+    for (kb, vb) in [(2u8, 2u8), (3, 2), (4, 2), (4, 4)] {
+        let (mut wp, mut wk, mut total_bytes) = (0.0f64, 0.0f64, 0usize);
+        for kv_head in 0..heads.kv {
+            let mut store = DerivedStore::new(
+                Arc::new(Quota::new(0, ROOM)),
+                [7; 32],
+                CodecConfig {
+                    chunk_rows: CHUNK,
+                    key_bits: kb,
+                    value_bits: vb,
+                },
+            );
+            let mut ids_p = Vec::new();
+            for first in (0..sealed).step_by(CHUNK) {
+                for (plane, plane_rows) in [(Plane::Key, &keys), (Plane::Value, &values)] {
+                    ids_p.push(
+                        store
+                            .fit(
+                                PageKey {
+                                    tenant: [7; 32],
+                                    slot: 0,
+                                    visit: captured.visit.state_slot,
+                                    kv_head,
+                                    plane,
+                                    first_row: first as u64,
+                                    rows: CHUNK,
+                                },
+                                PlaneView {
+                                    floats: plane_rows.as_slice(),
+                                    stride,
+                                    row_width: width,
+                                },
+                                rows,
+                                &metric,
+                            )
+                            .expect("fit sweep page"),
+                    );
+                }
+            }
+            total_bytes += store.bytes();
+            let pages_p: Vec<_> = ids_p
+                .chunks(2)
+                .map(|pair| {
+                    (
+                        store.get(&pair[0]).expect("key page"),
+                        store.get(&pair[1]).expect("value page"),
+                    )
+                })
+                .collect();
+            let exact = |at: u64| {
+                let start = at as usize * stride + kv_head * width;
+                Ok::<_, EngError>((
+                    keys[start..][..width].to_vec(),
+                    values[start..][..width].to_vec(),
+                ))
+            };
+            for head in kv_head * group..(kv_head + 1) * group {
+                let bias = Bias {
+                    table: &captured.table,
+                    extent: captured.rel_extent,
+                    relative: &captured.relative[head * captured.d_rel..][..captured.d_rel],
+                };
+                let query = Query {
+                    vector: &captured.q[head * width..][..width],
+                    scale,
+                    bias,
+                    position,
+                };
+                let sink = f64::from(captured.sinks[head]);
+                let truth = &captured.exact[head * width..][..width];
+                let tiered = || Partitions {
+                    pages: &pages_p,
+                    resident: &[],
+                    tail: sealed as u64..rows as u64,
+                    exact,
+                };
+                wp = wp.max(relative_error(
+                    &attend(&query, sink, tiered()).expect("sweep attend"),
+                    truth,
+                ));
+                wk = wk.max(relative_error(
+                    &attend_kernel(&query, sink, tiered()).expect("sweep attend_kernel"),
+                    truth,
+                ));
+            }
+        }
+        let fp16_bytes = heads.kv * sealed * width * 4;
+        eprintln!(
+            "KVQ_PARETO kb={kb} vb={vb} worst_pages={wp:.3e} worst_kernel={wk:.3e} bytes={total_bytes} ratio_vs_fp16={:.4}x",
+            fp16_bytes as f64 / total_bytes as f64,
+        );
+    }
 }
