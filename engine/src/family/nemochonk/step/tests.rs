@@ -797,14 +797,17 @@ fn nemochonk_serial_disk_tier_restarts_with_parity_and_isolates_tenants() {
     drop(exec);
     assert!(kv_dir.exists());
 
+    let mut longer = key.clone();
+    longer.push(next_tok);
+
     let mut reopened = make_exec();
     reopened.set_tenant_scope(Some("tenant-b"));
     let mut sess_b = DecodeSession::default();
-    assert_eq!(reopened.restore_prefix(&mut sess_b, &key).unwrap(), 0);
+    assert_eq!(reopened.restore_prefix(&mut sess_b, &longer).unwrap(), 0);
 
     reopened.set_tenant_scope(Some("tenant-a"));
     let mut sess_a = DecodeSession::default();
-    let restored = reopened.restore_prefix(&mut sess_a, &key).unwrap();
+    let restored = reopened.restore_prefix(&mut sess_a, &longer).unwrap();
     assert_eq!(restored, key.len());
     assert_eq!(
         reopened.prefix_report().unwrap().tier.source,
