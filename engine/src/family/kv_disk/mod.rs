@@ -4179,9 +4179,34 @@ impl WriteJob {
     }
 }
 
-/// Maximum concurrent `ObjectWriter::finish` workers per multi-object save, matching
-/// `READ_WORKERS` so `fsync` + `hard_link` latency overlaps without unbounded staging pressure.
+/// Maximum concurrent `ObjectWriter::finish` workers per multi-object save.
+/// Apple APFS saturates at `w=2-4` once `finish_batched` moves `F_FULLFSYNC` to `sync_objects`;
+/// Linux `ext4` group-commits `jbd2` barriers and scales to `w=12-16` for `<= 8 MiB` objects.
+#[cfg(target_vendor = "apple")]
 const FINISH_WORKERS: usize = 4;
+#[cfg(not(target_vendor = "apple"))]
+const FINISH_WORKERS: usize = 12;
+
+/// Soft staging-byte ceiling across concurrent `FinishPool` writers so large objects
+/// (`OBJECT_BYTE_MAX = 1 GiB`) never multiply into multi-GiB concurrent staging files.
+const FINISH_STAGING_CAP_BYTES: u64 = 128 << 20;
+
+fn finish_worker_count(object_bytes: &[u64], reused: &[Option<disk_store::Dependency>]) -> usize {
+    let mut unreused = 0usize;
+    let mut max_bytes = 0u64;
+    for (i, &sz) in object_bytes.iter().enumerate() {
+        if !matches!(reused.get(i), Some(Some(_))) {
+            unreused += 1;
+            max_bytes = max_bytes.max(sz);
+        }
+    }
+    let byte_cap = if max_bytes == 0 {
+        FINISH_WORKERS
+    } else {
+        usize::try_from((FINISH_STAGING_CAP_BYTES / max_bytes).max(1)).unwrap_or(FINISH_WORKERS)
+    };
+    FINISH_WORKERS.min(byte_cap).min(unreused)
+}
 
 type FinishMsg = (usize, Result<disk_store::Dependency, String>);
 
@@ -4530,10 +4555,7 @@ fn feed(
         }
     };
     advance_reused(job);
-    let unreused_count = (0..job.spec.object_bytes.len())
-        .filter(|&i| !matches!(job.spec.reused_objects.get(i), Some(Some(_))))
-        .count();
-    let pool_workers = FINISH_WORKERS.min(unreused_count);
+    let pool_workers = finish_worker_count(&job.spec.object_bytes, &job.spec.reused_objects);
     while !bytes.is_empty() {
         let index = job.next_obj;
         let Some(&size) = job.spec.object_bytes.get(index) else {

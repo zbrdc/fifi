@@ -3955,7 +3955,7 @@ fn multi_object_parallel_finish_preserves_order_bytes_and_cleans_staging_on_abor
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("c");
     let (mut cache, _) = KvDisk::open(&root, 64 << 20, &load("w")).unwrap();
-    let parts: Vec<Vec<u8>> = (0..10u8)
+    let parts: Vec<Vec<u8>> = (0..14u8)
         .map(|i| vec![i.wrapping_mul(29).wrapping_add(7); 32 * 1024 + (i as usize) * 13])
         .collect();
     let key = tokens(1_500, 1);
@@ -3995,7 +3995,7 @@ fn multi_object_parallel_finish_preserves_order_bytes_and_cleans_staging_on_abor
         })
         .unwrap();
     let mut joined = Vec::new();
-    for p in &parts[..6] {
+    for p in &parts[..13] {
         joined.extend_from_slice(p);
     }
     assert!(matches!(cache.push(&job, joined), Push::Sent));
@@ -4003,4 +4003,40 @@ fn multi_object_parallel_finish_preserves_order_bytes_and_cleans_staging_on_abor
     assert!(cache.wait_idle(Duration::from_secs(30)));
     assert!(root.join("staging").read_dir().unwrap().next().is_none());
     assert!(cache.shared.lock().pinned.is_empty());
+}
+
+#[test]
+fn finish_worker_count_respects_platform_reuse_and_staging_cap() {
+    let dep = |id: u8, bytes: u64| {
+        Some(disk_store::Dependency {
+            id: H64::from_digest([id; 32]),
+            file_bytes: bytes,
+            crc32c: disk_store::H8::from_digest([0; 4]),
+            billing_engine: H64::from_digest([0; 32]),
+        })
+    };
+    let none20 = vec![None; 20];
+    assert_eq!(finish_worker_count(&[], &[]), 0);
+    assert_eq!(finish_worker_count(&[4096], &[dep(1, 4096)]), 0);
+    assert_eq!(finish_worker_count(&[4096], &[None]), 1);
+    assert_eq!(
+        finish_worker_count(&[560 * 1024; 20], &none20),
+        FINISH_WORKERS
+    );
+    assert_eq!(finish_worker_count(&[8 << 20; 20], &none20), FINISH_WORKERS);
+    assert_eq!(finish_worker_count(&[64 << 20; 20], &none20), 2);
+    assert_eq!(finish_worker_count(&[1 << 30; 20], &none20), 1);
+
+    let mut mixed_reused = vec![None; 10];
+    mixed_reused.extend((0..10u8).map(|i| dep(i, 1 << 30)));
+    let mut mixed_sizes = vec![64 * 1024; 10];
+    mixed_sizes.extend(vec![1 << 30; 10]);
+    assert_eq!(
+        finish_worker_count(&mixed_sizes, &mixed_reused),
+        FINISH_WORKERS.min(10)
+    );
+    assert_eq!(
+        finish_worker_count(&[560 * 1024, 64 << 20], &[None, None]),
+        2
+    );
 }
