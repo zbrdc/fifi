@@ -47,6 +47,16 @@ pub(crate) trait RowsStep {
     fn run_tokens(&mut self, _tokens: &[u32], rows: &[f32], pos0: usize) -> Result<(), EngError> {
         self.run(rows, pos0)
     }
+    /// Runs 1..=`chunk_rows` token ids and embedding rows when no logits row will be read.
+    /// Defaults to [`Self::run_tokens`].
+    fn run_tokens_no_logits(
+        &mut self,
+        tokens: &[u32],
+        rows: &[f32],
+        pos0: usize,
+    ) -> Result<(), EngError> {
+        self.run_tokens(tokens, rows, pos0)
+    }
     /// Runs 1..=`chunk_rows` token ids directly via on-device embedding lookup starting at `pos0`.
     /// Defaults to refusing; steps with device-resident embedding tables override this.
     #[cfg_attr(
@@ -61,6 +71,18 @@ pub(crate) trait RowsStep {
             "{}: on-device token embedding is not supported",
             self.family()
         )))
+    }
+    /// Runs 1..=`chunk_rows` token ids on device when no logits row will be read.
+    /// Defaults to [`Self::run_ids`].
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "called by IdsDeviceStep when Bolt E4B serves via GemmaStep"
+        )
+    )]
+    fn run_ids_no_logits(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError> {
+        self.run_ids(tokens, pos0)
     }
     /// Launches the output head of the chunk just run; the logits of its row `row` land in
     /// `core().logits`.
@@ -142,6 +164,13 @@ impl<S: RowsStep, E: Embedding> ChunkStep for RowsDeviceStep<S, E> {
         let rows = self.embedding_rows(tokens)?;
         self.rows.set(tokens.len());
         self.step.run_tokens(tokens, &rows, pos0)
+    }
+
+    fn run_chunk_no_logits(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError> {
+        let rows = self.embedding_rows(tokens)?;
+        // Reject any `head_row` call after a chunk whose trailing non-state layers may have skipped.
+        self.rows.set(0);
+        self.step.run_tokens_no_logits(tokens, &rows, pos0)
     }
 
     fn check_status(&self) -> Result<(), EngError> {
@@ -278,6 +307,12 @@ impl<S: RowsStep> ChunkStep for IdsDeviceStep<S> {
     fn run_chunk(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError> {
         self.rows.set(tokens.len());
         self.step.run_ids(tokens, pos0)
+    }
+
+    fn run_chunk_no_logits(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError> {
+        // Reject any `head_row` call after a chunk whose trailing non-state layers may have skipped.
+        self.rows.set(0);
+        self.step.run_ids_no_logits(tokens, pos0)
     }
 
     fn check_status(&self) -> Result<(), EngError> {

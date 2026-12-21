@@ -381,7 +381,7 @@ pub(crate) fn open_bolt_step(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::family::step::recipe::Mixer;
+    use crate::family::step::recipe::{Mixer, state_writing_prefix};
     use crate::family::step::stepper::DeviceStep;
     use crate::family::step::tail::read_logits_row;
 
@@ -409,6 +409,7 @@ mod tests {
         }
         geom.check(2048).expect("valid Bolt geometry");
         let recipe = geom.recipe();
+        assert_eq!(state_writing_prefix(&recipe), 24);
         let layout = geom.layout(&recipe, 2048).expect("Bolt shared-KV layout");
         assert_eq!(layout.attention().len(), 24);
         assert_eq!(layout.attention()[0].physical_rows, 575);

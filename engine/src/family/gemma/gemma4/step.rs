@@ -38,12 +38,14 @@ use crate::family::step::ffn;
 use crate::family::step::head::{Head, HeadWeight};
 use crate::family::step::layout::{AttentionSpec, KV_INT8_G32, SlidingWindow, StepStateLayout};
 use crate::family::step::ple_gemma::{GemmaPle, GemmaPleConfig};
-use crate::family::step::recipe::{Forward, Layer, Mixer, Model, Site, Stage, Walk};
+use crate::family::step::recipe::{
+    Forward, Layer, Mixer, Model, Site, Stage, Walk, state_writing_prefix,
+};
 use crate::family::step::rows::{Cuda, Norm, Out, Rows, StepIo, q8};
 use crate::family::step::scratch::{Alloc, Core, OnDevice, Widths};
 use crate::family::step::state::State;
 use crate::family::step::tail::{f32_bytes, f32_values};
-use crate::family::step::walk::{self, Half};
+use crate::family::step::walk::{self, Half, Visits};
 use crate::kernels::cuda::resident::attn_decode_gemma::{AttnDecodeGemmaCall, admit_gemma_heads};
 use crate::kernels::cuda::resident::embed::EmbedNativeCall;
 use crate::kernels::cuda::resident::kv8_append::{
@@ -297,6 +299,8 @@ pub(crate) struct GemmaStep {
     family: &'static str,
     geometry: Geometry,
     recipe: Vec<Layer>,
+    /// Leading layer prefix covering every layer that writes persistent KV state.
+    kv_prefix: usize,
     /// The cache geometry of every attention slot, as the KV8 kernels take it.
     rings: Vec<KvRing>,
     cells: usize,
@@ -390,6 +394,7 @@ impl GemmaStep {
     ) -> Result<Self, EngError> {
         geometry.check(cells)?;
         let recipe = geometry.recipe();
+        let kv_prefix = state_writing_prefix(&recipe);
         let layout = geometry.layout(&recipe, cells)?;
         let stream = ctx.stream()?;
         let a = OnDevice(&ctx);
@@ -490,6 +495,7 @@ impl GemmaStep {
             family,
             geometry,
             recipe,
+            kv_prefix,
             rings,
             cells,
             ctx: ctx_copy,
@@ -544,7 +550,7 @@ impl GemmaStep {
             )));
         }
         let n = self.check_chunk_bounds(rows, pos0)?;
-        self.run_checked(rows, n, pos0)
+        self.run_checked(rows, n, pos0, true)
     }
 
     /// Runs `tokens` and their f32 embedding rows starting at `pos0` through every layer.
@@ -553,6 +559,27 @@ impl GemmaStep {
         tokens: &[u32],
         rows: &[f32],
         pos0: usize,
+    ) -> Result<(), EngError> {
+        self.run_tokens_mode(tokens, rows, pos0, true)
+    }
+
+    /// Runs `tokens` and their f32 embedding rows without emitting logits, skipping trailing
+    /// non-state-writing layers unless tracing is armed.
+    pub(crate) fn run_tokens_no_logits(
+        &mut self,
+        tokens: &[u32],
+        rows: &[f32],
+        pos0: usize,
+    ) -> Result<(), EngError> {
+        self.run_tokens_mode(tokens, rows, pos0, false)
+    }
+
+    fn run_tokens_mode(
+        &mut self,
+        tokens: &[u32],
+        rows: &[f32],
+        pos0: usize,
+        logits: bool,
     ) -> Result<(), EngError> {
         let n = self.check_chunk_bounds(rows, pos0)?;
         if let Some(ple) = &self.ple {
@@ -565,7 +592,15 @@ impl GemmaStep {
             }
             ple.upload_tokens(&self.stream, tokens)?;
         }
-        self.run_checked(rows, n, pos0)
+        self.run_checked(rows, n, pos0, logits)
+    }
+
+    fn visit_end(&self, logits: bool) -> usize {
+        if logits || self.trace.borrow().is_some() {
+            self.recipe.len()
+        } else {
+            self.kv_prefix
+        }
     }
 
     fn check_chunk_bounds(&self, rows: &[f32], pos0: usize) -> Result<usize, EngError> {
@@ -586,18 +621,46 @@ impl GemmaStep {
         Ok(n)
     }
 
-    fn run_checked(&mut self, rows: &[f32], n: usize, pos0: usize) -> Result<(), EngError> {
+    fn run_checked(
+        &mut self,
+        rows: &[f32],
+        n: usize,
+        pos0: usize,
+        logits: bool,
+    ) -> Result<(), EngError> {
         // The block must stay valid for `step_begin` (`kv_len == pos + 1`); the attention kernel's
         // row `t` then sees `kv_len + t` keys, its own at `pos0 + t` included.
         let params = StepParams::new(0, pos0 as i32)?;
         self.params.write_at(&self.stream, 0, &params.to_bytes())?;
         self.core.resid[0].write_at(&self.stream, 0, &f32_bytes(rows))?;
-        walk::visits(&mut Walk(&*self), n, pos0, |_, _| Ok(()))
+        let end = self.visit_end(logits);
+        let mut walk = Walk(&*self);
+        walk.begin(n)?;
+        walk::visits_in(&mut walk, 0..end, n, pos0, |_, _| Ok(()))
     }
 
     /// Runs `tokens` directly via on-device `embed_native` into `core.resid[0]` and walks every
     /// layer starting at `pos0`. Requires a PLE step so the shared `ids` buffer is present.
     pub(crate) fn run_token_ids(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError> {
+        self.run_token_ids_mode(tokens, pos0, true)
+    }
+
+    /// Runs `tokens` on device without emitting logits, skipping trailing non-state-writing
+    /// layers unless tracing is armed.
+    pub(crate) fn run_token_ids_no_logits(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+    ) -> Result<(), EngError> {
+        self.run_token_ids_mode(tokens, pos0, false)
+    }
+
+    fn run_token_ids_mode(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        logits: bool,
+    ) -> Result<(), EngError> {
         let n = tokens.len();
         if n == 0 || n > CHUNK {
             return Err(EngError::BadRequest(format!(
@@ -656,9 +719,8 @@ impl GemmaStep {
             self.core.cur.set(1);
         }
         self.core.pending_forward_delta.set(false);
-        walk::visits_in(&mut Walk(&*self), 0..self.recipe.len(), n, pos0, |_, _| {
-            Ok(())
-        })
+        let end = self.visit_end(logits);
+        walk::visits_in(&mut Walk(&*self), 0..end, n, pos0, |_, _| Ok(()))
     }
 
     /// Reads the device status word of the last chunk and returns any latched error.
@@ -684,7 +746,10 @@ impl GemmaStep {
         &self.core
     }
 
-    /// The logits of residual row `row` of the last chunk (row 0: the decoded token).
+    /// The logits of residual row `row` of the last full chunk (row 0: the decoded token).
+    /// Direct callers must only invoke this after a full chunk (`run`, `run_tokens`, or
+    /// `run_token_ids`), never after `run_*_no_logits`; `RowsDeviceStep` and `IdsDeviceStep`
+    /// enforce this by clearing `rows` to zero on no-logits chunks.
     pub(crate) fn head_row(&self, row: usize) -> Result<(), EngError> {
         let io = self.step_io(self.exact.get());
         let h = self.geometry.hidden;
@@ -900,6 +965,11 @@ impl GemmaStep {
         self.rings.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn kv_prefix(&self) -> usize {
+        self.kv_prefix
+    }
+
     fn record_trace(&self) -> Result<(), EngError> {
         let mut trace = self.trace.borrow_mut();
         let Some((rows, outputs)) = trace.as_mut() else {
@@ -1064,8 +1134,21 @@ impl crate::family::step::device_step::RowsStep for GemmaStep {
         GemmaStep::run_tokens(self, tokens, rows, pos0)
     }
 
+    fn run_tokens_no_logits(
+        &mut self,
+        tokens: &[u32],
+        rows: &[f32],
+        pos0: usize,
+    ) -> Result<(), EngError> {
+        GemmaStep::run_tokens_no_logits(self, tokens, rows, pos0)
+    }
+
     fn run_ids(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError> {
         GemmaStep::run_token_ids(self, tokens, pos0)
+    }
+
+    fn run_ids_no_logits(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError> {
+        GemmaStep::run_token_ids_no_logits(self, tokens, pos0)
     }
 
     fn head_row(&self, row: usize) -> Result<(), EngError> {

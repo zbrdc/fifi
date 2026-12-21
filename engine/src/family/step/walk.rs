@@ -37,6 +37,12 @@ pub(crate) trait ChunkStep {
     fn vocab(&self) -> usize;
     /// Runs `tokens` (at most [`Self::chunk_rows`]) at positions `pos0..` through every layer.
     fn run_chunk(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError>;
+    /// Runs `tokens` when no logits row will be read from this chunk. Steps whose trailing layers
+    /// write no persistent cross-token state override this to skip them; the default runs all
+    /// layers.
+    fn run_chunk_no_logits(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError> {
+        self.run_chunk(tokens, pos0)
+    }
     /// Reads the device status word of the chunk just run, once its kernels finished. A fault the
     /// kernels recorded is the error of the feed; the walk asks after every chunk. A step without
     /// a status word keeps the default.
@@ -103,7 +109,11 @@ pub(crate) fn feed<S: ChunkStep>(
     while done < tokens.len() {
         let piece = &tokens[done..(done + chunk).min(tokens.len())];
         let last_piece = done + piece.len() == tokens.len();
-        step.run_chunk(piece, pos0 + done)?;
+        if head == HeadRows::None || (head == HeadRows::Last && !last_piece) {
+            step.run_chunk_no_logits(piece, pos0 + done)?;
+        } else {
+            step.run_chunk(piece, pos0 + done)?;
+        }
         step.check_status()?;
         match head {
             HeadRows::None => {}

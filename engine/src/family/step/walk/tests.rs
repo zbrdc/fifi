@@ -231,3 +231,69 @@ fn a_span_past_the_cells_and_a_head_row_past_the_chunk_are_refused() {
     ));
     assert!(step.calls().is_empty(), "nothing runs for a refused span");
 }
+
+struct NoLogitsSteps(Steps);
+
+impl ChunkStep for NoLogitsSteps {
+    fn family(&self) -> &'static str {
+        self.0.family()
+    }
+    fn chunk_rows(&self) -> usize {
+        self.0.chunk_rows()
+    }
+    fn cells(&self) -> usize {
+        self.0.cells()
+    }
+    fn vocab(&self) -> usize {
+        self.0.vocab()
+    }
+    fn run_chunk(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError> {
+        self.0.run_chunk(tokens, pos0)
+    }
+    fn run_chunk_no_logits(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError> {
+        self.0.log(&format!("run_kv {} @ {pos0}", tokens.len()));
+        self.0.runs.set(self.0.runs.get() + 1);
+        Ok(())
+    }
+    fn check_status(&self) -> Result<(), EngError> {
+        self.0.check_status()
+    }
+    fn head_row(&self, row: usize) -> Result<Vec<f32>, EngError> {
+        self.0.head_row(row)
+    }
+    fn drain(&self) -> Result<(), EngError> {
+        self.0.drain()
+    }
+}
+
+#[test]
+fn no_logits_chunks_route_through_run_chunk_no_logits() {
+    let mut step = NoLogitsSteps(Steps::new(2, 16, usize::MAX));
+    feed(&mut step, &[1, 2, 3], 0, HeadRows::None).unwrap();
+    assert_eq!(
+        step.0.calls(),
+        ["run_kv 2 @ 0", "status", "run_kv 1 @ 2", "status", "drain"]
+    );
+
+    let mut step = NoLogitsSteps(Steps::new(2, 16, usize::MAX));
+    feed(&mut step, &[1, 2, 3], 4, HeadRows::Last).unwrap();
+    assert_eq!(
+        step.0.calls(),
+        ["run_kv 2 @ 4", "status", "run 1 @ 6", "status", "head 0"]
+    );
+
+    let mut step = NoLogitsSteps(Steps::new(2, 16, usize::MAX));
+    feed(&mut step, &[1, 2, 3], 4, HeadRows::All).unwrap();
+    assert_eq!(
+        step.0.calls(),
+        [
+            "run 2 @ 4",
+            "status",
+            "head 0",
+            "head 1",
+            "run 1 @ 6",
+            "status",
+            "head 0"
+        ]
+    );
+}

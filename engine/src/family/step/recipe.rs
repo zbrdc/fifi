@@ -412,6 +412,34 @@ pub(crate) enum Stage {
 }
 
 impl Layer {
+    /// Whether this layer writes persistent cross-token state (KV cache, recurrent state, or depth
+    /// residuals). Trailing layers returning `false` can be skipped when a chunk emits no logits.
+    #[cfg(any(test, feature = "native-cuda"))]
+    pub(crate) fn writes_persistent_state(&self) -> bool {
+        if !matches!(self.site, Site::Plain | Site::PostNorm { .. })
+            || !matches!(self.forward, Forward::Dense(_))
+        {
+            return true;
+        }
+        #[cfg(feature = "native-cuda")]
+        {
+            !matches!(
+                &self.mixer,
+                Mixer::Attend {
+                    scoring: Scoring::QkNorm {
+                        shared_kv: true,
+                        ..
+                    },
+                    ..
+                }
+            )
+        }
+        #[cfg(not(feature = "native-cuda"))]
+        {
+            true
+        }
+    }
+
     /// Every tensor the layer names, in the order a load takes them. Relative attention and
     /// stacked routed experts name none here.
     pub(crate) fn tensors(&self) -> Vec<String> {
@@ -1598,6 +1626,19 @@ pub(crate) fn tensors(layers: &[Layer]) -> Vec<String> {
     names
 }
 
+/// Shortest leading layer prefix covering every layer that writes persistent cross-token state.
+/// Trailing layers after this prefix can be skipped during no-logits prefill chunks without
+/// affecting cached state or subsequent tokens. Models with stateful hooks (`enter`, `input_rows`,
+/// `tap`) must bypass this prefix skip whenever those hooks must observe trailing layers (as
+/// `GemmaStep` does while tracing).
+#[cfg(any(test, feature = "native-cuda"))]
+pub(crate) fn state_writing_prefix(layers: &[Layer]) -> usize {
+    layers
+        .iter()
+        .rposition(Layer::writes_persistent_state)
+        .map_or(0, |last| last + 1)
+}
+
 #[cfg(test)]
 mod dense_tensor_tests {
     use super::*;
@@ -1907,5 +1948,86 @@ mod gate_fuse_tests {
                 .collect::<Vec<_>>(),
             [("blk.3.attn_q.weight", "blk.3.attn_gate.weight")]
         );
+    }
+
+    #[test]
+    fn state_writing_prefix_keeps_stateful_sites_without_cuda() {
+        let plain = Layer {
+            norms: [Some("a".into()), Some("b".into())],
+            site: Site::Plain,
+            mixer: Mixer::relative(0),
+            forward: Forward::Dense(["g".into(), "u".into(), "d".into()]),
+        };
+        let depth = Layer {
+            site: Site::DepthAttention {
+                queries: [None, None],
+                seal: true,
+                repeat: Repeat::Step,
+            },
+            ..Layer {
+                norms: [Some("a".into()), Some("b".into())],
+                site: Site::Plain,
+                mixer: Mixer::relative(0),
+                forward: Forward::Dense(["g".into(), "u".into(), "d".into()]),
+            }
+        };
+        assert_eq!(state_writing_prefix(&[]), 0);
+        assert_eq!(state_writing_prefix(&[plain, depth]), 2);
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn state_writing_prefix_trims_only_trailing_shared_kv_layers() {
+        let qk = |shared_kv| Scoring::QkNorm {
+            stem: "blk.0".into(),
+            rope_table: None,
+            shared_values: false,
+            shared_kv,
+        };
+        let post_norm = |scoring| Layer {
+            norms: [Some("a".into()), Some("b".into())],
+            site: Site::PostNorm {
+                post: ["p0".into(), "p1".into()],
+                scale: None,
+                eps: None,
+            },
+            mixer: Mixer::Attend { scoring, slot: 0 },
+            forward: Forward::Dense(["g".into(), "u".into(), "d".into()]),
+        };
+        let depth_shared = Layer {
+            site: Site::DepthAttention {
+                queries: [None, None],
+                seal: true,
+                repeat: Repeat::Step,
+            },
+            ..post_norm(qk(true))
+        };
+        let routed_shared = Layer {
+            forward: Forward::StackedRouted,
+            ..post_norm(qk(true))
+        };
+        // Empty and all-shared return 0.
+        assert_eq!(state_writing_prefix(&[]), 0);
+        assert_eq!(state_writing_prefix(&[post_norm(qk(true))]), 0);
+        // Trailing shared-KV tail trims cleanly, matching Bolt E4B (24 physical + 18 shared).
+        let layers = [
+            post_norm(qk(false)),
+            post_norm(qk(false)),
+            post_norm(qk(true)),
+            post_norm(qk(true)),
+        ];
+        assert_eq!(state_writing_prefix(&layers), 2);
+        // Non-trailing shared-KV, DepthAttention, or non-dense forward keeps through last writer.
+        let interleaved = [
+            post_norm(qk(false)),
+            post_norm(qk(true)),
+            post_norm(qk(false)),
+            post_norm(qk(true)),
+        ];
+        assert_eq!(state_writing_prefix(&interleaved), 3);
+        let depth = [post_norm(qk(false)), depth_shared];
+        assert_eq!(state_writing_prefix(&depth), 2);
+        let routed = [post_norm(qk(false)), routed_shared];
+        assert_eq!(state_writing_prefix(&routed), 2);
     }
 }

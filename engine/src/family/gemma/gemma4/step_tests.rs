@@ -1560,10 +1560,56 @@ fn ple_and_shared_kv_match_reference() {
     );
 
     // Quantized path (fused gelu_ffn_q8) via RowsDeviceStep::feed_rows / decode_to_logits.
-    let q_step = GemmaStep::new(FAMILY, Rc::clone(&ctx), fixture.weights(&ctx), geom, CELLS)
-        .expect("quantized PLE step");
+    let q_step = GemmaStep::new(
+        FAMILY,
+        Rc::clone(&ctx),
+        fixture.weights(&ctx),
+        geom.clone(),
+        CELLS,
+    )
+    .expect("quantized PLE step");
+    assert_eq!(q_step.kv_prefix(), 2);
     let mut q_dev = GemmaDeviceStep::new(q_step, table).expect("quantized device");
+    // Prime `rows = 1` with a full chunk so the refusal check proves `run_chunk_no_logits`
+    // actively clears `rows` back to 0 rather than relying on the initial default; then overwrite
+    // `0..20` as one chunk so KV bytes match `full_q` chunk-for-chunk.
+    crate::family::step::walk::ChunkStep::run_chunk(&mut q_dev, &ids[..1], 0).expect("prime");
     q_dev.feed_rows(&ids[..20], 0).expect("device feed_rows");
+    assert!(matches!(
+        crate::family::step::walk::ChunkStep::head_row(&q_dev, 0),
+        Err(EngError::BadRequest(_))
+    ));
+    // Tracing bypasses the prefix skip and still records all 4 layers.
+    let mut traced_q = GemmaStep::new(
+        FAMILY,
+        Rc::clone(&ctx),
+        fixture.weights(&ctx),
+        geom.clone(),
+        CELLS,
+    )
+    .expect("traced quantized PLE step");
+    traced_q.trace_next(20);
+    traced_q
+        .run_tokens_no_logits(&ids[..20], &prefill_rows, 0)
+        .expect("traced no-logits prefill");
+    assert_eq!(traced_q.take_trace().expect("trace").len(), 4);
+    let mut full_q = GemmaStep::new(FAMILY, Rc::clone(&ctx), fixture.weights(&ctx), geom, CELLS)
+        .expect("full quantized PLE step");
+    full_q
+        .run_tokens(&ids[..20], &prefill_rows, 0)
+        .expect("full quantized prefill");
+    for slot in 0..q_dev.step.physical_attention_count() {
+        assert_eq!(
+            q_dev.step.slot_kv_bytes(slot).unwrap(),
+            full_q.slot_kv_bytes(slot).unwrap(),
+            "kv_prefix skip must write bit-identical KV bytes in slot {slot}"
+        );
+        assert_eq!(
+            traced_q.slot_kv_bytes(slot).unwrap(),
+            full_q.slot_kv_bytes(slot).unwrap(),
+            "traced no-logits prefill must write bit-identical KV bytes in slot {slot}"
+        );
+    }
     q_dev.decode_to_logits(ids[20], 20).expect("device decode");
     assert_eq!(q_dev.step.status_word().unwrap(), 0);
     close(
