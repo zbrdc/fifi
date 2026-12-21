@@ -456,6 +456,106 @@ impl<K: Eq + Hash + Copy, T: Copy> ReplayTable<K, T> {
     }
 }
 
+/// Interior-mutable owner of a [`ReplayTable`] for `&self` step walkers.
+///
+/// Always holds a table outside [`Self::with_mut`]: `RestoreSlot` restores the table on normal
+/// return, error, or panic, and re-entrant borrows fail closed instead of dropping or overwriting
+/// cached graphs.
+#[cfg(feature = "native-cuda")]
+pub(crate) struct ReplaySlot<K, T> {
+    table: std::cell::Cell<Option<ReplayTable<K, T>>>,
+}
+
+#[cfg(feature = "native-cuda")]
+struct RestoreSlot<'a, K, T> {
+    slot: &'a std::cell::Cell<Option<ReplayTable<K, T>>>,
+    table: Option<ReplayTable<K, T>>,
+}
+
+#[cfg(feature = "native-cuda")]
+impl<K, T> Drop for RestoreSlot<'_, K, T> {
+    fn drop(&mut self) {
+        if let Some(table) = self.table.take() {
+            self.slot.set(Some(table));
+        }
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+impl<K: Eq + Hash + Copy, T: Copy> ReplaySlot<K, T> {
+    /// Creates a slot holding a replay table bounded by `budget_bytes`.
+    pub(crate) fn new(budget_bytes: usize) -> Self {
+        Self {
+            table: std::cell::Cell::new(Some(ReplayTable::new(budget_bytes))),
+        }
+    }
+
+    /// Runs `f` with exclusive access to the resident table, restoring it even if `f` panics.
+    pub(crate) fn with_mut<R>(
+        &self,
+        f: impl FnOnce(&mut ReplayTable<K, T>) -> R,
+    ) -> Result<R, EngError> {
+        let mut guard = RestoreSlot {
+            slot: &self.table,
+            table: self.table.take(),
+        };
+        let table = guard
+            .table
+            .as_mut()
+            .ok_or_else(|| EngError::BadRequest("replay slot is already borrowed".to_owned()))?;
+        Ok(f(table))
+    }
+
+    /// Number of captured graphs currently resident in the slot (fails closed if borrowed).
+    #[allow(
+        dead_code,
+        reason = "queried by GemmaStep and upcoming shared-step replay migrations"
+    )]
+    pub(crate) fn recorded_count(&self) -> Result<usize, EngError> {
+        self.with_mut(|table| table.recorded_count())
+    }
+
+    /// Drops all captured graphs under exclusive `&mut self` ownership (infallible because no
+    /// `&self` borrow can be active).
+    pub(crate) fn clear_mut(&mut self) {
+        if let Some(table) = self.table.get_mut() {
+            table.clear();
+        }
+    }
+
+    /// Drops all captured graphs and resets slot states without changing the generation, failing
+    /// closed if the slot is currently borrowed.
+    #[allow(
+        dead_code,
+        reason = "used by &self replay owners adopting ReplaySlot in subsequent slices"
+    )]
+    pub(crate) fn clear(&self) -> Result<(), EngError> {
+        self.with_mut(ReplayTable::clear)
+    }
+
+    /// Drops every captured graph when `generation` changes, returning the count evicted or
+    /// failing closed if the slot is currently borrowed.
+    #[allow(
+        dead_code,
+        reason = "used by &self replay owners adopting ReplaySlot in subsequent slices"
+    )]
+    pub(crate) fn invalidate_if_key_changed(&self, generation: u64) -> Result<usize, EngError> {
+        self.with_mut(|table| table.invalidate_if_key_changed(generation))
+    }
+
+    /// Runs `body` under layout `key` via [`ReplayTable::run_with_kind`], restoring the table on
+    /// exit, error, or panic.
+    pub(crate) fn run_with_kind(
+        &self,
+        key: K,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        body: impl FnMut() -> Result<T, EngError>,
+    ) -> Result<(T, VerifyStepKind), EngError> {
+        self.with_mut(|table| table.run_with_kind(key, ctx, stream, body))?
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -654,5 +754,42 @@ mod tests {
         assert!(panicked.is_err());
         assert_eq!(HostSyncGuard::depth(), 0);
         assert!(check_host_sync("cuda.stream.after_panic").is_ok());
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn replay_slot_restores_on_panic_and_rejects_reentrant_borrow() {
+        let budget = DEFAULT_BYTES_PER_NODE * 4;
+        let slot: ReplaySlot<(bool, bool), usize> = ReplaySlot::new(budget);
+        assert_eq!(slot.recorded_count().unwrap(), 0);
+        slot.with_mut(|table| {
+            assert_eq!(table.policy().budget_bytes(), budget);
+            // Re-entrant operations while the table is taken fail closed instead of silently skipping.
+            for err in [
+                slot.with_mut(|_| ()).unwrap_err(),
+                slot.recorded_count().unwrap_err(),
+                slot.clear().unwrap_err(),
+                slot.invalidate_if_key_changed(1).unwrap_err(),
+            ] {
+                assert!(err.describe().contains("already borrowed"));
+            }
+        })
+        .unwrap();
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = slot.with_mut(|_| -> () {
+                panic!("simulated borrow panic");
+            });
+        }));
+        assert!(panicked.is_err());
+        // Original table was restored by RestoreSlot::drop and remains usable.
+        assert_eq!(
+            slot.with_mut(|table| table.policy().budget_bytes())
+                .unwrap(),
+            budget
+        );
+        assert_eq!(slot.invalidate_if_key_changed(1).unwrap(), 0);
+        slot.clear().unwrap();
+        assert_eq!(slot.recorded_count().unwrap(), 0);
     }
 }

@@ -20,7 +20,7 @@ use crate::family::speculate::exact_sample::{ChainVerdict, assemble_onehot_chain
 use crate::family::speculate::planner::{VerifyCostModel, VerifyStepKind};
 use crate::family::speculate::taps::{FINAL_NORM_TAP_SENTINEL, FeatureTapBuffer, TargetTapSpec};
 use crate::family::step::dormant_exec::{DormantParts, StepDormantExecutor};
-use crate::family::step::replay::ReplayTable;
+use crate::family::step::replay::ReplaySlot;
 use crate::family::step::rows::{Norm, StepIo, q8};
 use crate::family::step::state::{DeltaCheckpoints, State};
 use crate::family::step::verify::{StepVerifyBackend, StepWindowModel};
@@ -103,7 +103,7 @@ pub(crate) fn take_verify_graph_counts() -> (usize, usize) {
 
 /// Reusable per-step GPU state for CUDA-graph-captured speculative verification (`m = 1..=max_rows`):
 ///
-/// - Multi-layout CUDA graph cache (`ReplayTable<(usize, usize), usize>`) keyed by `(m, greedy_vocab)`
+/// - Multi-layout CUDA graph cache (`ReplaySlot<(usize, usize), usize>`) keyed by `(m, greedy_vocab)`
 ///   where `greedy_vocab == 0` denotes full-logits output; placed first so `GraphExec` handles drop
 ///   before any device buffers they reference.
 /// - On-device per-row recurrent checkpoints ([`DeltaCheckpoints`]).
@@ -112,7 +112,7 @@ pub(crate) fn take_verify_graph_counts() -> (usize, usize) {
 /// - Multi-row logits buffer and `argmax_rows` scratch/result buffers so greedy verification
 ///   downloads only `8 * m` bytes instead of `m * vocab * 4` bytes of pageable logits.
 pub(crate) struct VerifySpecState {
-    replay: ReplayTable<(usize, usize), usize>,
+    replay: ReplaySlot<(usize, usize), usize>,
     tap_visits: Vec<usize>,
     max_rows: usize,
     hidden: usize,
@@ -140,7 +140,7 @@ impl VerifySpecState {
         let argmax_part = ctx.allocate(argmax_rows_part_bytes(max_rows))?;
         let argmax_res = ctx.allocate(window_result_bytes(max_rows))?;
         Ok(Self {
-            replay: ReplayTable::new(VERIFY_GRAPH_BUDGET_BYTES),
+            replay: ReplaySlot::new(VERIFY_GRAPH_BUDGET_BYTES),
             tap_visits: Vec::new(),
             max_rows,
             hidden,
@@ -171,7 +171,7 @@ impl VerifySpecState {
         if self.graphs_enabled != enabled {
             self.graphs_enabled = enabled;
             if !enabled {
-                self.replay.clear();
+                self.replay.clear_mut();
             }
         }
     }
@@ -189,15 +189,7 @@ impl VerifySpecState {
     }
 
     pub(crate) fn clear_graphs(&mut self) {
-        self.replay.clear();
-    }
-
-    pub(crate) fn take_replay(&mut self) -> ReplayTable<(usize, usize), usize> {
-        std::mem::replace(&mut self.replay, ReplayTable::new(0))
-    }
-
-    pub(crate) fn put_replay(&mut self, replay: ReplayTable<(usize, usize), usize>) {
-        self.replay = replay;
+        self.replay.clear_mut();
     }
 
     /// Ensures the contiguous device tap-staging buffer matches `visits`, invalidating cached
@@ -210,7 +202,7 @@ impl VerifySpecState {
         if self.taps_dev.is_some() && self.tap_visits == visits {
             return Ok(());
         }
-        self.replay.clear();
+        self.replay.clear_mut();
         let bytes = visits.len().max(1) * self.max_rows * self.hidden * F32;
         self.taps_dev = Some(ctx.allocate(bytes)?);
         self.tap_visits = visits.to_vec();
@@ -743,7 +735,6 @@ fn run_verify_spec_host<M: StepModelHost>(
     };
     spec.ensure_taps(&ctx, &taps.spec().visits)?;
     let graphs_enabled = spec.graphs_enabled();
-    let mut replay = spec.take_replay();
     model.host_set_verify_active(true);
     let run_res = (|| -> Result<(usize, VerifyStepKind), EngError> {
         let model_ref: &M = &*model;
@@ -817,14 +808,17 @@ fn run_verify_spec_host<M: StepModelHost>(
             Ok(cur)
         };
         if graphs_enabled {
-            replay.run_with_kind((m, greedy_vocab), &ctx, stream, body)
+            model_ref
+                .host_verify_spec()
+                .expect("verify_spec present")
+                .replay
+                .run_with_kind((m, greedy_vocab), &ctx, stream, body)
         } else {
             Ok((body()?, VerifyStepKind::EagerWarm))
         }
     })();
     model.host_set_verify_active(false);
     let spec_mut = model.host_verify_spec_mut().expect("verify_spec present");
-    spec_mut.put_replay(replay);
     let (cur, kind) = run_res?;
     spec_mut.set_last_step_kind(kind);
     if matches!(kind, VerifyStepKind::Capture | VerifyStepKind::Replay) {

@@ -410,6 +410,36 @@ impl CudaGraphDeviceGate {
             Self::QueryFailed(why) => format!("off (the device query failed: {why})"),
         }
     }
+
+    /// Applies a model- or workload-level auto-enable scope on top of the hardware gate.
+    ///
+    /// When `auto_eligible` is `true`, delegates directly to `is_on()` and `describe(env_var)`.
+    /// When `auto_eligible` is `false`, requires an explicit environment enable on a qualified
+    /// device and explains the scope restriction in the returned log line.
+    #[allow(
+        dead_code,
+        reason = "adopted by shared step graph callers in subsequent slices"
+    )]
+    pub(crate) fn resolve_scoped(
+        &self,
+        env_var: &str,
+        auto_eligible: bool,
+        scope_label: &str,
+    ) -> (bool, String) {
+        if auto_eligible {
+            return (self.is_on(), self.describe(env_var));
+        }
+        if self.is_explicit_on() {
+            (true, format!("on (explicit {env_var})"))
+        } else if self.is_on() {
+            (
+                false,
+                format!("off (auto-enable scoped to {scope_label}; set {env_var}=1 to opt in)"),
+            )
+        } else {
+            (false, self.describe(env_var))
+        }
+    }
 }
 
 /// Parses a strict tri-state graph override: `None` when unset, `Some(true)` for `1`/`true`/`on`,
@@ -601,5 +631,58 @@ mod graph_device_gate_tests {
         );
         assert_eq!(qfail_off, CudaGraphDeviceGate::EnvOff);
         assert!(!qfail_off.is_on());
+    }
+
+    #[test]
+    fn resolve_scoped_requires_explicit_enable_outside_auto_scope() {
+        let var = "FIFI_BOLT_DECODE_GRAPH";
+        let scope = "Bolt PLE geometry";
+        let auto_on = CudaGraphDeviceGate::On(8, 6);
+        assert_eq!(
+            auto_on.resolve_scoped(var, true, scope),
+            (true, auto_on.describe(var))
+        );
+        let (scoped_on, scoped_msg) = auto_on.resolve_scoped(var, false, scope);
+        assert!(!scoped_on);
+        assert!(scoped_msg.contains(scope));
+        assert!(scoped_msg.contains(var));
+
+        let env_on = CudaGraphDeviceGate::EnvOn;
+        assert_eq!(
+            env_on.resolve_scoped(var, true, scope),
+            (true, env_on.describe(var))
+        );
+        let (explicit_on, explicit_msg) = env_on.resolve_scoped(var, false, scope);
+        assert!(explicit_on);
+        assert!(explicit_msg.contains(var));
+
+        let off = CudaGraphDeviceGate::EnvOff;
+        for eligible in [false, true] {
+            assert_eq!(
+                off.resolve_scoped(var, eligible, scope),
+                (false, off.describe(var))
+            );
+        }
+
+        for gate in [
+            CudaGraphDeviceGate::DeviceCannot {
+                actual: (8, 9),
+                qualified: (8, 6),
+                explicit_request: false,
+            },
+            CudaGraphDeviceGate::DeviceCannot {
+                actual: (8, 9),
+                qualified: (8, 6),
+                explicit_request: true,
+            },
+            CudaGraphDeviceGate::QueryFailed("query failed".to_owned()),
+        ] {
+            for eligible in [false, true] {
+                let (on, msg) = gate.resolve_scoped(var, eligible, scope);
+                assert!(!on);
+                assert_eq!(msg, gate.describe(var));
+                assert!(!msg.contains("opt in"));
+            }
+        }
     }
 }
