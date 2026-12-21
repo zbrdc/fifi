@@ -27,7 +27,8 @@ use crate::family::step::derived_state::{
 };
 use crate::kernels::cuda::resident::derived_k2v1_attn::{
     DerivedExactTailData, DerivedExactTailShape, DerivedK2v1Data, DerivedK2v1GqaShape,
-    DerivedK2v1MergeCombineData, DerivedK2v1MergeCombineShape, MAX_EXACT_SPLITS, MAX_SPLITS,
+    DerivedK2v1MergeCombineData, DerivedK2v1MergeCombineShape, DerivedQGramData, DerivedQGramShape,
+    MAX_EXACT_SPLITS, MAX_SPLITS,
 };
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
 
@@ -145,17 +146,6 @@ impl HeadState {
         self.q_gram.fill(0.0);
         self.q_rows_seen = 0;
         self.gpu = None;
-    }
-
-    fn accumulate_q(&mut self, q_head: &[f32], hd: usize) {
-        for i in 0..hd {
-            let qi = f64::from(q_head[i]);
-            let row = &mut self.q_gram[i * hd..];
-            for j in i..hd {
-                row[j] += qi * f64::from(q_head[j]);
-            }
-        }
-        self.q_rows_seen += 1;
     }
 
     fn metric_matrix(&self, hd: usize) -> Vec<f64> {
@@ -290,11 +280,33 @@ impl ExactScratch {
     }
 }
 
+struct QGramScratch {
+    buf: DeviceBuffer,
+    status: DeviceBuffer,
+}
+
+impl QGramScratch {
+    fn new(ctx: &CudaContext, hkv: usize, hd: usize) -> Result<Self, EngError> {
+        let tri_len = hd * (hd + 1) / 2;
+        let bytes = hkv
+            .checked_mul(tri_len)
+            .and_then(|v| v.checked_mul(8))
+            .ok_or_else(|| bad("q_gram scratch overflow"))?;
+        Ok(Self {
+            buf: ctx.allocate(bytes)?,
+            status: ctx.allocate(4)?,
+        })
+    }
+}
+
 struct SlotState {
     hkv: usize,
     hd: usize,
     heads: Vec<HeadState>,
     exact: Option<ExactScratch>,
+    q_gram_dev: Option<QGramScratch>,
+    q_rows_seen: u64,
+    q_gram_dirty: bool,
 }
 
 impl SlotState {
@@ -313,6 +325,9 @@ impl SlotState {
             hd,
             heads,
             exact: None,
+            q_gram_dev: None,
+            q_rows_seen: 0,
+            q_gram_dirty: false,
         }
     }
 
@@ -320,6 +335,55 @@ impl SlotState {
         for h in &mut self.heads {
             h.reset();
         }
+        self.q_rows_seen = 0;
+        self.q_gram_dirty = false;
+    }
+
+    fn ensure_q_gram(&mut self, ctx: &CudaContext) -> Result<&QGramScratch, EngError> {
+        if self.q_gram_dev.is_none() {
+            self.q_gram_dev = Some(QGramScratch::new(ctx, self.hkv, self.hd)?);
+        }
+        Ok(self
+            .q_gram_dev
+            .as_ref()
+            .expect("q_gram scratch initialized"))
+    }
+
+    /// Reads accumulated symmetric `f64` `Q^T Q` triangles once at a seal boundary (zero D2H
+    /// syncs during prefill chunks).
+    fn sync_q_gram(&mut self, stream: &DeviceStream) -> Result<(), EngError> {
+        if !self.q_gram_dirty {
+            return Ok(());
+        }
+        let Some(dev) = self.q_gram_dev.as_ref() else {
+            return Ok(());
+        };
+        let mut st_bytes = [0u8; 4];
+        dev.status.read_at(stream, 0, &mut st_bytes)?;
+        let st = i32::from_le_bytes(st_bytes);
+        if st != 0 {
+            return Err(bad(&format!(
+                "derived_q_gram raised non-finite status {st:#x}"
+            )));
+        }
+        let tri_len = self.hd * (self.hd + 1) / 2;
+        let mut raw = vec![0u8; self.hkv * tri_len * 8];
+        dev.buf.read_at(stream, 0, &mut raw)?;
+        let chunks = raw.as_chunks::<8>().0;
+        for kvh in 0..self.hkv {
+            let src = &chunks[kvh * tri_len..(kvh + 1) * tri_len];
+            let head = &mut self.heads[kvh];
+            let mut off = 0usize;
+            for i in 0..self.hd {
+                for j in i..self.hd {
+                    head.q_gram[i * self.hd + j] = f64::from_le_bytes(src[off]);
+                    off += 1;
+                }
+            }
+            head.q_rows_seen = self.q_rows_seen;
+        }
+        self.q_gram_dirty = false;
+        Ok(())
     }
 
     fn sealed_pages(&self) -> usize {
@@ -361,6 +425,7 @@ impl SlotState {
         if have_pages >= want_pages {
             return Ok(false);
         }
+        self.sync_q_gram(stream)?;
         let row_elems = self.hkv * self.hd;
         let chunk_elems = cfg.chunk_rows * row_elems;
         let chunk_bytes = chunk_elems * 2;
@@ -579,27 +644,32 @@ impl DerivedRuntime {
         if slot.hkv != hkv || slot.hd != hd {
             return Err(bad("slot geometry changed mid-session"));
         }
-        // Sample up to MAX_Q_SAMPLES_PER_CHUNK rows for bounded causal Q^T Q accumulation.
+        // Accumulate causal Q^T Q entirely on device (zero D2H syncs per prefill chunk).
         let samples = n.min(MAX_Q_SAMPLES_PER_CHUNK);
-        let row_bytes = hq * hd * 4;
-        let mut qb = vec![0u8; row_bytes];
-        for s in 0..samples {
-            let r = if samples == 1 {
-                n - 1
-            } else {
-                (s * (n - 1)) / (samples - 1)
-            };
-            query
-                .buffer()
-                .read_at(stream, query.offset() + r * row_bytes, &mut qb)?;
-            let qf = bytes_to_f32(&qb);
-            for kvh in 0..hkv {
-                for g in 0..gqa {
-                    let h = kvh * gqa + g;
-                    slot.heads[kvh].accumulate_q(&qf[h * hd..(h + 1) * hd], hd);
-                }
-            }
+        let zero_first = slot.q_rows_seen == 0;
+        let qg = slot.ensure_q_gram(ctx)?;
+        if zero_first {
+            qg.status.write_at_enqueue(stream, 0, &[0u8; 4])?;
         }
+        let q_bytes = n * hq * hd * 4;
+        ctx.derived_q_gram(
+            stream,
+            DerivedQGramShape {
+                n_rows: n,
+                sample_cap: MAX_Q_SAMPLES_PER_CHUNK,
+                n_kv_head: hkv,
+                gqa_group: gqa,
+                head_dim: hd,
+                zero_first,
+            },
+            DerivedQGramData {
+                q: query.slice(0, q_bytes)?,
+                q_gram: qg.buf.range(0, qg.buf.bytes())?,
+                status: qg.status.range(0, 4)?,
+            },
+        )?;
+        slot.q_rows_seen = slot.q_rows_seen.saturating_add((samples * gqa) as u64);
+        slot.q_gram_dirty = true;
         let sealed = slot.seal_missing_pages(
             ctx,
             stream,
@@ -798,6 +868,7 @@ fn f32_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
+#[cfg(test)]
 fn bytes_to_f32(b: &[u8]) -> Vec<f32> {
     b.as_chunks::<4>()
         .0

@@ -2130,3 +2130,126 @@ extern "C" int inference_cuda_derived_k2v1_merge_combine_launch(
         return INFERENCE_CUDA_NATIVE_EXCEPTION;
     }
 }
+
+namespace {
+
+struct QGramArgs {
+    const float *q;
+    double *q_gram;
+    int *status;
+    int n_rows, sample_cap, n_kv_head, gqa_group, head_dim, zero_first;
+};
+
+/* Deterministic tiled f64 symmetric upper-triangle accumulator for causal Q^T Q.
+ * Zero atomics on q_gram; one 16x16 CTA per (upper-tri tile, kv_head). */
+__global__ void derived_q_gram_accum_k(QGramArgs a) {
+    const int kvh = (int)blockIdx.y;
+    const int hd = a.head_dim;
+    const int n_tiles = hd / 16;
+    int rem = (int)blockIdx.x;
+    int ti = 0;
+    while (ti < n_tiles && rem >= n_tiles - ti) {
+        rem -= (n_tiles - ti);
+        ++ti;
+    }
+    const int tj = ti + rem;
+    const int tid = (int)threadIdx.x;
+    const int ty = tid >> 4;
+    const int tx = tid & 15;
+    const int i = ti * 16 + ty;
+    const int j = tj * 16 + tx;
+    const int samples =
+        (a.sample_cap == 0) ? a.n_rows : (a.n_rows < a.sample_cap ? a.n_rows : a.sample_cap);
+    const long long total_pairs = (long long)samples * (long long)a.gqa_group;
+    const size_t hq = (size_t)a.n_kv_head * (size_t)a.gqa_group;
+
+    __shared__ float si[8][16];
+    __shared__ float sj[8][16];
+    double acc = 0.0;
+    int bad = 0;
+
+    const int is_j = tid >> 7;
+    const int p = (tid >> 4) & 7;
+    const int col = tid & 15;
+    const int load_dim = (is_j ? tj : ti) * 16 + col;
+
+    for (long long base = 0; base < total_pairs; base += 8) {
+        const int cnt = (int)((total_pairs - base) < 8 ? (total_pairs - base) : 8);
+        if (p < cnt) {
+            const long long idx = base + p;
+            const long long s = idx / a.gqa_group;
+            const int g = (int)(idx - s * a.gqa_group);
+            const int r = (samples == 1)
+                              ? (a.n_rows - 1)
+                              : (int)((s * (long long)(a.n_rows - 1)) / (long long)(samples - 1));
+            const size_t q_off =
+                ((size_t)r * hq + (size_t)kvh * (size_t)a.gqa_group + (size_t)g) * (size_t)hd +
+                (size_t)load_dim;
+            const float v = a.q[q_off];
+            if (!isfinite(v)) bad = 1;
+            if (is_j)
+                sj[p][col] = v;
+            else
+                si[p][col] = v;
+        }
+        __syncthreads();
+        for (int k = 0; k < cnt; ++k) {
+            acc += (double)si[k][ty] * (double)sj[k][tx];
+        }
+        __syncthreads();
+    }
+    if (__syncthreads_or(bad)) {
+        if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+    if (i <= j) {
+        const size_t tri_len = (size_t)hd * (size_t)(hd + 1) / 2;
+        const size_t tri_idx =
+            (size_t)i * (size_t)(2 * hd - i + 1) / 2 + (size_t)(j - i);
+        const size_t out_off = (size_t)kvh * tri_len + tri_idx;
+        if (a.zero_first) {
+            a.q_gram[out_off] = acc;
+        } else {
+            a.q_gram[out_off] += acc;
+        }
+    }
+}
+
+}  // namespace
+
+extern "C" int inference_cuda_derived_q_gram_launch(
+    const inference_cuda_derived_q_gram_args *in, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (in == NULL || in->q == NULL || in->q_gram == NULL || in->status == NULL ||
+            !aligned_to(in->q, 4) || !aligned_to(in->q_gram, 8) || !aligned_to(in->status, 4)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        if (in->n_rows < 1 || in->sample_cap < 0 || in->sample_cap > 256 || in->n_kv_head < 1 ||
+            in->n_kv_head > 65535 || in->gqa_group < 1 || in->gqa_group > 16 ||
+            in->head_dim < kWarp || in->head_dim > kMaxDim || (in->head_dim % kWarp) != 0 ||
+            (in->zero_first != 0 && in->zero_first != 1)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        const int n_tiles = in->head_dim / 16;
+        const int total_tiles = n_tiles * (n_tiles + 1) / 2;
+        QGramArgs a = {};
+        a.q = (const float *)in->q;
+        a.q_gram = (double *)in->q_gram;
+        a.status = (int *)in->status;
+        a.n_rows = in->n_rows;
+        a.sample_cap = in->sample_cap;
+        a.n_kv_head = in->n_kv_head;
+        a.gqa_group = in->gqa_group;
+        a.head_dim = in->head_dim;
+        a.zero_first = in->zero_first;
+        const dim3 grid(total_tiles, in->n_kv_head);
+        Failure failure;
+        derived_q_gram_accum_k<<<grid, 256, 0, (cudaStream_t)stream>>>(a);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}

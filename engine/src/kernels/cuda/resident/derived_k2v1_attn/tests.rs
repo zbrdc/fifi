@@ -2880,3 +2880,229 @@ fn derived_exact_tail_and_merge_combine_parity_and_refusals() {
         .is_err()
     );
 }
+
+#[test]
+fn derived_q_gram_parity_accumulate_and_refusals() {
+    if !device_present() {
+        return;
+    }
+    let ctx = CudaContext::open_default().expect("open cuda");
+    let stream = ctx.create_stream().expect("create stream");
+    let (hkv, gqa, hd) = (2usize, 4usize, 64usize);
+    let hq = hkv * gqa;
+    let tri_len = hd * (hd + 1) / 2;
+
+    let make_q = |n_rows: usize, seed: u64| -> Vec<f32> {
+        let mut s = seed;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (((s >> 33) as i32) as f32) / 1_073_741_824.0
+        };
+        (0..n_rows * hq * hd).map(|_| next()).collect()
+    };
+
+    let cpu_accum = |dst: &mut [f64], q: &[f32], n_rows: usize, sample_cap: usize| {
+        let samples = if sample_cap == 0 {
+            n_rows
+        } else {
+            n_rows.min(sample_cap)
+        };
+        for s in 0..samples {
+            let r = if samples == 1 {
+                n_rows - 1
+            } else {
+                (s * (n_rows - 1)) / (samples - 1)
+            };
+            for kvh in 0..hkv {
+                for g in 0..gqa {
+                    let base = (r * hq + kvh * gqa + g) * hd;
+                    let qh = &q[base..base + hd];
+                    let tri = &mut dst[kvh * tri_len..(kvh + 1) * tri_len];
+                    let mut off = 0usize;
+                    for i in 0..hd {
+                        for j in i..hd {
+                            tri[off] += f64::from(qh[i]) * f64::from(qh[j]);
+                            off += 1;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    let read_f64s = |buf: &crate::kernels::cuda::DeviceBuffer, n: usize| -> Vec<f64> {
+        let mut raw = vec![0u8; n * 8];
+        buf.read_at(&stream, 0, &mut raw).expect("read f64");
+        raw.as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_le_bytes(*c))
+            .collect()
+    };
+
+    // Start from poisoned NaN bytes to prove zero_first=true overwrites without memset.
+    let nan_bytes: Vec<u8> = std::iter::repeat_n(f64::NAN.to_le_bytes(), hkv * tri_len)
+        .flatten()
+        .collect();
+    let gram_dev = ctx.upload(&nan_bytes).expect("gram");
+    let st_dev = ctx.upload(&0u32.to_le_bytes()).expect("st");
+    let mut want = vec![0.0f64; hkv * tri_len];
+
+    // Chunk 1: n_rows=11, sample_cap=3, zero_first=true.
+    let q1 = make_q(11, 0x1234_5678);
+    let q1_dev = ctx.upload(&f32s(&q1)).expect("q1");
+    ctx.derived_q_gram(
+        &stream,
+        DerivedQGramShape {
+            n_rows: 11,
+            sample_cap: 3,
+            n_kv_head: hkv,
+            gqa_group: gqa,
+            head_dim: hd,
+            zero_first: true,
+        },
+        DerivedQGramData {
+            q: q1_dev.range(0, q1_dev.bytes()).expect("q1"),
+            q_gram: gram_dev.range(0, gram_dev.bytes()).expect("g"),
+            status: st_dev.range(0, 4).expect("st"),
+        },
+    )
+    .expect("chunk1");
+    cpu_accum(&mut want, &q1, 11, 3);
+
+    // Chunk 2: n_rows=1, sample_cap=256, zero_first=false (accumulate).
+    let q2 = make_q(1, 0x9ABC_DEF0);
+    let q2_dev = ctx.upload(&f32s(&q2)).expect("q2");
+    ctx.derived_q_gram(
+        &stream,
+        DerivedQGramShape {
+            n_rows: 1,
+            sample_cap: 256,
+            n_kv_head: hkv,
+            gqa_group: gqa,
+            head_dim: hd,
+            zero_first: false,
+        },
+        DerivedQGramData {
+            q: q2_dev.range(0, q2_dev.bytes()).expect("q2"),
+            q_gram: gram_dev.range(0, gram_dev.bytes()).expect("g"),
+            status: st_dev.range(0, 4).expect("st"),
+        },
+    )
+    .expect("chunk2");
+    cpu_accum(&mut want, &q2, 1, 256);
+
+    // Chunk 3: n_rows=5, sample_cap=0 (all rows), zero_first=false.
+    let q3 = make_q(5, 0xCAFE_BABE);
+    let q3_dev = ctx.upload(&f32s(&q3)).expect("q3");
+    ctx.derived_q_gram(
+        &stream,
+        DerivedQGramShape {
+            n_rows: 5,
+            sample_cap: 0,
+            n_kv_head: hkv,
+            gqa_group: gqa,
+            head_dim: hd,
+            zero_first: false,
+        },
+        DerivedQGramData {
+            q: q3_dev.range(0, q3_dev.bytes()).expect("q3"),
+            q_gram: gram_dev.range(0, gram_dev.bytes()).expect("g"),
+            status: st_dev.range(0, 4).expect("st"),
+        },
+    )
+    .expect("chunk3");
+    cpu_accum(&mut want, &q3, 5, 0);
+
+    assert_eq!(read_u32(&st_dev, &stream), 0);
+    let got = read_f64s(&gram_dev, hkv * tri_len);
+    let max_err = got
+        .iter()
+        .zip(&want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f64, f64::max);
+    assert!(max_err < 1e-10, "derived_q_gram max_err={max_err}");
+
+    // Non-finite input poisons status (bit 4) without corrupting q_gram.
+    let mut q_nan = q3;
+    q_nan[hq * hd + hd - 1] = f32::NAN;
+    let q_nan_dev = ctx.upload(&f32s(&q_nan)).expect("q_nan");
+    ctx.derived_q_gram(
+        &stream,
+        DerivedQGramShape {
+            n_rows: 5,
+            sample_cap: 0,
+            n_kv_head: hkv,
+            gqa_group: gqa,
+            head_dim: hd,
+            zero_first: false,
+        },
+        DerivedQGramData {
+            q: q_nan_dev.range(0, q_nan_dev.bytes()).expect("qn"),
+            q_gram: gram_dev.range(0, gram_dev.bytes()).expect("g"),
+            status: st_dev.range(0, 4).expect("st"),
+        },
+    )
+    .expect("nan launch");
+    assert_eq!(read_u32(&st_dev, &stream) & 4, 4);
+
+    // Invalid shape / alignment refusals.
+    assert!(
+        ctx.derived_q_gram(
+            &stream,
+            DerivedQGramShape {
+                n_rows: 5,
+                sample_cap: 257,
+                n_kv_head: hkv,
+                gqa_group: gqa,
+                head_dim: hd,
+                zero_first: true,
+            },
+            DerivedQGramData {
+                q: q3_dev.range(0, q3_dev.bytes()).expect("q"),
+                q_gram: gram_dev.range(0, gram_dev.bytes()).expect("g"),
+                status: st_dev.range(0, 4).expect("st"),
+            },
+        )
+        .is_err()
+    );
+    assert!(
+        ctx.derived_q_gram(
+            &stream,
+            DerivedQGramShape {
+                n_rows: 5,
+                sample_cap: 0,
+                n_kv_head: hkv,
+                gqa_group: gqa,
+                head_dim: 48,
+                zero_first: true,
+            },
+            DerivedQGramData {
+                q: q3_dev.range(0, q3_dev.bytes()).expect("q"),
+                q_gram: gram_dev.range(0, gram_dev.bytes()).expect("g"),
+                status: st_dev.range(0, 4).expect("st"),
+            },
+        )
+        .is_err()
+    );
+    let unaligned_g = ctx.allocate(hkv * tri_len * 8 + 4).expect("ug");
+    assert!(
+        ctx.derived_q_gram(
+            &stream,
+            DerivedQGramShape {
+                n_rows: 5,
+                sample_cap: 0,
+                n_kv_head: hkv,
+                gqa_group: gqa,
+                head_dim: hd,
+                zero_first: true,
+            },
+            DerivedQGramData {
+                q: q3_dev.range(0, q3_dev.bytes()).expect("q"),
+                q_gram: unaligned_g.range(4, hkv * tri_len * 8).expect("ug4"),
+                status: st_dev.range(0, 4).expect("st"),
+            },
+        )
+        .is_err()
+    );
+}

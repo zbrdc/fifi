@@ -10,8 +10,9 @@ use crate::kernels::cuda::native::resident::derived_k2v1_attn::{
     DerivedExactTailDataRaw, DerivedExactTailInts, DerivedK2v1DataRaw, DerivedK2v1GqaDataRaw,
     DerivedK2v1GqaInts, DerivedK2v1Ints, DerivedK2v1MergeCombineDataRaw,
     DerivedK2v1MergeCombineInts, DerivedK2v1MergeDataRaw, DerivedK2v1MergeInts,
-    derived_exact_tail_launch, derived_k2v1_attn_gqa_launch, derived_k2v1_attn_launch,
-    derived_k2v1_merge_combine_launch, derived_k2v1_merge_launch,
+    DerivedQGramDataRaw, DerivedQGramInts, derived_exact_tail_launch, derived_k2v1_attn_gqa_launch,
+    derived_k2v1_attn_launch, derived_k2v1_merge_combine_launch, derived_k2v1_merge_launch,
+    derived_q_gram_launch,
 };
 
 pub(crate) const MIN_HEAD_DIM: usize = 32;
@@ -20,6 +21,22 @@ pub(crate) const MAX_SPLITS: usize = 256;
 pub(crate) const MAX_EXACT_SPLITS: usize = 64;
 pub(crate) const MAX_GQA_GROUP: usize = 16;
 pub(crate) const MAX_GQA_PAGES: usize = 65_535;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DerivedQGramShape {
+    pub(crate) n_rows: usize,
+    pub(crate) sample_cap: usize,
+    pub(crate) n_kv_head: usize,
+    pub(crate) gqa_group: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) zero_first: bool,
+}
+
+pub(crate) struct DerivedQGramData<'a> {
+    pub(crate) q: DeviceRange<'a>,
+    pub(crate) q_gram: DeviceRange<'a>,
+    pub(crate) status: DeviceRange<'a>,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DerivedExactTailShape {
@@ -753,6 +770,65 @@ impl CudaContext {
         };
         self.launch_on(stream, move |raw_stream| {
             derived_k2v1_merge_combine_launch(raw_stream, raw)
+        })
+    }
+
+    /// Accumulates per-KV-head causal `Q^T Q` symmetric upper triangles (`[n_kv_head][D*(D+1)/2]`
+    /// in `f64`) strictly on device without host readback during prefill.
+    pub(crate) fn derived_q_gram(
+        &self,
+        stream: &DeviceStream,
+        shape: DerivedQGramShape,
+        data: DerivedQGramData<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        if shape.n_rows == 0
+            || shape.sample_cap > 256
+            || shape.n_kv_head == 0
+            || shape.n_kv_head > MAX_GQA_PAGES
+            || !(1..=MAX_GQA_GROUP).contains(&shape.gqa_group)
+            || !shape.head_dim.is_multiple_of(MIN_HEAD_DIM)
+            || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&shape.head_dim)
+        {
+            return Err(rule("invalid derived_q_gram shape"));
+        }
+        let tri_len = shape.head_dim * (shape.head_dim + 1) / 2;
+        let q_bytes = shape
+            .n_rows
+            .checked_mul(shape.n_kv_head)
+            .and_then(|v| v.checked_mul(shape.gqa_group))
+            .and_then(|v| v.checked_mul(shape.head_dim))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| rule("derived_q_gram q span overflow"))?;
+        let gram_bytes = shape
+            .n_kv_head
+            .checked_mul(tri_len)
+            .and_then(|v| v.checked_mul(8))
+            .ok_or_else(|| rule("derived_q_gram q_gram span overflow"))?;
+        require_fit("q", &data.q, q_bytes, 4)?;
+        require_fit("q_gram", &data.q_gram, gram_bytes, 8)?;
+        require_fit("status", &data.status, 4, 4)?;
+        let cq = Claim::of("q", &data.q, q_bytes);
+        let cg = Claim::of("q_gram", &data.q_gram, gram_bytes);
+        let cs = Claim::of("status", &data.status, 4);
+        require_apart(&cg, &cq)?;
+        require_apart(&cs, &cq)?;
+        require_apart(&cg, &cs)?;
+        let raw = DerivedQGramDataRaw {
+            q: self.raw_range(&data.q)?,
+            q_gram: self.raw_range(&data.q_gram)?,
+            status: self.raw_range(&data.status)?,
+            ints: DerivedQGramInts {
+                n_rows: to_int(shape.n_rows)?,
+                sample_cap: to_int(shape.sample_cap)?,
+                n_kv_head: to_int(shape.n_kv_head)?,
+                gqa_group: to_int(shape.gqa_group)?,
+                head_dim: to_int(shape.head_dim)?,
+                zero_first: c_int::from(shape.zero_first),
+            },
+        };
+        self.launch_on(stream, move |raw_stream| {
+            derived_q_gram_launch(raw_stream, raw)
         })
     }
 }

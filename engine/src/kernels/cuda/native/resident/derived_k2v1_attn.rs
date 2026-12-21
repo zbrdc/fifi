@@ -107,6 +107,28 @@ struct DerivedExactTailArgsRaw {
 }
 
 #[repr(C)]
+struct DerivedQGramArgsRaw {
+    q: *const c_void,
+    q_gram: *mut c_void,
+    status: *mut c_void,
+    n_rows: c_int,
+    sample_cap: c_int,
+    n_kv_head: c_int,
+    gqa_group: c_int,
+    head_dim: c_int,
+    zero_first: c_int,
+}
+
+const _: () = assert!(
+    size_of::<DerivedQGramArgsRaw>() == 48
+        && align_of::<DerivedQGramArgsRaw>() == 8
+        && offset_of!(DerivedQGramArgsRaw, q_gram) == 8
+        && offset_of!(DerivedQGramArgsRaw, status) == 16
+        && offset_of!(DerivedQGramArgsRaw, n_rows) == 24
+        && offset_of!(DerivedQGramArgsRaw, zero_first) == 44
+);
+
+#[repr(C)]
 struct DerivedK2v1MergeCombineArgsRaw {
     drv_m: *const c_void,
     drv_l: *const c_void,
@@ -221,6 +243,29 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[link_name = "inference_cuda_derived_q_gram_launch"]
+    fn derived_q_gram_launch_raw(
+        args: *const DerivedQGramArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::kernels::cuda) struct DerivedQGramInts {
+    pub(in crate::kernels::cuda) n_rows: c_int,
+    pub(in crate::kernels::cuda) sample_cap: c_int,
+    pub(in crate::kernels::cuda) n_kv_head: c_int,
+    pub(in crate::kernels::cuda) gqa_group: c_int,
+    pub(in crate::kernels::cuda) head_dim: c_int,
+    pub(in crate::kernels::cuda) zero_first: c_int,
+}
+
+pub(in crate::kernels::cuda) struct DerivedQGramDataRaw<'a> {
+    pub(in crate::kernels::cuda) q: RawRange<'a>,
+    pub(in crate::kernels::cuda) q_gram: RawRange<'a>,
+    pub(in crate::kernels::cuda) status: RawRange<'a>,
+    pub(in crate::kernels::cuda) ints: DerivedQGramInts,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -853,5 +898,59 @@ pub(in crate::kernels::cuda) fn derived_k2v1_merge_combine_launch(
     let status = unsafe {
         derived_k2v1_merge_combine_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage)
     };
+    checked(status, stage)
+}
+
+pub(in crate::kernels::cuda) fn derived_q_gram_launch(
+    stream: &RawStream,
+    io: DerivedQGramDataRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let i = io.ints;
+    let (n_rows, hkv, gqa, hd) = (
+        size(i.n_rows)?,
+        size(i.n_kv_head)?,
+        size(i.gqa_group)?,
+        size(i.head_dim)?,
+    );
+    if !(0..=256).contains(&i.sample_cap)
+        || !(0..=1).contains(&i.zero_first)
+        || hkv > 65_535
+        || !(1..=16).contains(&gqa)
+        || !(32..=256).contains(&hd)
+        || !hd.is_multiple_of(32)
+    {
+        return Err(invalid_argument());
+    }
+    let tri_len = hd * (hd + 1) / 2;
+    let q_need = product(&[n_rows, hkv, gqa, hd, 4])?;
+    let gram_need = product(&[hkv, tri_len, 8])?;
+    if !(fits_aligned(&io.q, q_need, 4)
+        && fits_aligned(&io.q_gram, gram_need, 8)
+        && fits_aligned(&io.status, 4, 4))
+    {
+        return Err(invalid_argument());
+    }
+    let q_span = Span::of(&io.q, q_need);
+    let g_span = Span::of(&io.q_gram, gram_need);
+    let s_span = Span::of(&io.status, 4);
+    if !(g_span.apart(&q_span) && s_span.apart(&q_span) && g_span.apart(&s_span)) {
+        return Err(invalid_argument());
+    }
+    let args = DerivedQGramArgsRaw {
+        q: io.q.address().cast_const(),
+        q_gram: io.q_gram.address(),
+        status: io.status.address(),
+        n_rows: i.n_rows,
+        sample_cap: i.sample_cap,
+        n_kv_head: i.n_kv_head,
+        gqa_group: i.gqa_group,
+        head_dim: i.head_dim,
+        zero_first: i.zero_first,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: sizes, alignments (q_gram 8-byte for double*), and pairwise disjointness were proved
+    // above and are rechecked by the C entry.
+    let status =
+        unsafe { derived_q_gram_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
     checked(status, stage)
 }

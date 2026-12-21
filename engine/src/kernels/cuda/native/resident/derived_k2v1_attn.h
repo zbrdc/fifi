@@ -119,6 +119,18 @@ typedef struct inference_cuda_derived_k2v1_merge_combine_args {
     int pad;               /* must be 0 */
 } inference_cuda_derived_k2v1_merge_combine_args;
 
+typedef struct inference_cuda_derived_q_gram_args {
+    const void *q;         /* f32 [n_rows][n_kv_head * gqa_group * head_dim] */
+    void *q_gram;          /* f64 [n_kv_head][head_dim * (head_dim + 1) / 2] (upper tri) */
+    void *status;          /* one device i32: ORs mask 4 on non-finite input or invalid args */
+    int n_rows;            /* >= 1 */
+    int sample_cap;        /* 0 = all rows, 1..256 = evenly spaced sample */
+    int n_kv_head;         /* 1..65535 */
+    int gqa_group;         /* 1..16 */
+    int head_dim;          /* multiple of 32 in 32..256 */
+    int zero_first;        /* 1 = overwrite q_gram instead of accumulate */
+} inference_cuda_derived_q_gram_args;
+
 #ifdef __cplusplus
 static_assert(alignof(inference_cuda_derived_k2v1_attn_args) == 8 && sizeof(inference_cuda_derived_k2v1_attn_args) == 112 && offsetof(inference_cuda_derived_k2v1_attn_args, status) == 80 && offsetof(inference_cuda_derived_k2v1_attn_args, head_dim) == 88 && offsetof(inference_cuda_derived_k2v1_attn_args, scale) == 108,
               "inference_cuda_derived_k2v1_attn_args layout");
@@ -130,6 +142,8 @@ static_assert(alignof(inference_cuda_derived_exact_tail_args) == 8 && sizeof(inf
               "inference_cuda_derived_exact_tail_args layout");
 static_assert(alignof(inference_cuda_derived_k2v1_merge_combine_args) == 8 && sizeof(inference_cuda_derived_k2v1_merge_combine_args) == 112 && offsetof(inference_cuda_derived_k2v1_merge_combine_args, status) == 72 && offsetof(inference_cuda_derived_k2v1_merge_combine_args, head_dim) == 80 && offsetof(inference_cuda_derived_k2v1_merge_combine_args, exact_splits) == 96 && offsetof(inference_cuda_derived_k2v1_merge_combine_args, pad) == 108,
               "inference_cuda_derived_k2v1_merge_combine_args layout");
+static_assert(alignof(inference_cuda_derived_q_gram_args) == 8 && sizeof(inference_cuda_derived_q_gram_args) == 48 && offsetof(inference_cuda_derived_q_gram_args, q_gram) == 8 && offsetof(inference_cuda_derived_q_gram_args, status) == 16 && offsetof(inference_cuda_derived_q_gram_args, n_rows) == 24 && offsetof(inference_cuda_derived_q_gram_args, zero_first) == 44,
+              "inference_cuda_derived_q_gram_args layout");
 #else
 _Static_assert(_Alignof(inference_cuda_derived_k2v1_attn_args) == 8 && sizeof(inference_cuda_derived_k2v1_attn_args) == 112 && offsetof(inference_cuda_derived_k2v1_attn_args, status) == 80 && offsetof(inference_cuda_derived_k2v1_attn_args, head_dim) == 88 && offsetof(inference_cuda_derived_k2v1_attn_args, scale) == 108,
                "inference_cuda_derived_k2v1_attn_args layout");
@@ -141,6 +155,8 @@ _Static_assert(_Alignof(inference_cuda_derived_exact_tail_args) == 8 && sizeof(i
                "inference_cuda_derived_exact_tail_args layout");
 _Static_assert(_Alignof(inference_cuda_derived_k2v1_merge_combine_args) == 8 && sizeof(inference_cuda_derived_k2v1_merge_combine_args) == 112 && offsetof(inference_cuda_derived_k2v1_merge_combine_args, status) == 72 && offsetof(inference_cuda_derived_k2v1_merge_combine_args, head_dim) == 80 && offsetof(inference_cuda_derived_k2v1_merge_combine_args, exact_splits) == 96 && offsetof(inference_cuda_derived_k2v1_merge_combine_args, pad) == 108,
                "inference_cuda_derived_k2v1_merge_combine_args layout");
+_Static_assert(_Alignof(inference_cuda_derived_q_gram_args) == 8 && sizeof(inference_cuda_derived_q_gram_args) == 48 && offsetof(inference_cuda_derived_q_gram_args, q_gram) == 8 && offsetof(inference_cuda_derived_q_gram_args, status) == 16 && offsetof(inference_cuda_derived_q_gram_args, n_rows) == 24 && offsetof(inference_cuda_derived_q_gram_args, zero_first) == 44,
+               "inference_cuda_derived_q_gram_args layout");
 #endif
 
 int inference_cuda_derived_k2v1_attn_launch(
@@ -155,6 +171,8 @@ int inference_cuda_derived_exact_tail_launch(
     const inference_cuda_derived_exact_tail_args *args, void *stream, int *out_stage);
 int inference_cuda_derived_k2v1_merge_combine_launch(
     const inference_cuda_derived_k2v1_merge_combine_args *args, void *stream, int *out_stage);
+int inference_cuda_derived_q_gram_launch(
+    const inference_cuda_derived_q_gram_args *args, void *stream, int *out_stage);
 
 #ifdef __cplusplus
 }
