@@ -4187,8 +4187,9 @@ const FINISH_WORKERS: usize = 4;
 #[cfg(not(target_vendor = "apple"))]
 const FINISH_WORKERS: usize = 12;
 
-/// Soft staging-byte ceiling across concurrent `FinishPool` writers so large objects
-/// (`OBJECT_BYTE_MAX = 1 GiB`) never multiply into multi-GiB concurrent staging files.
+/// Soft staging-byte ceiling per active `FinishPool` worker wave (up to 2x including the
+/// bounded `sync_channel` queue) so large objects (`OBJECT_BYTE_MAX = 1 GiB`) never multiply into
+/// multi-GiB concurrent staging files.
 const FINISH_STAGING_CAP_BYTES: u64 = 128 << 20;
 
 fn finish_worker_count(object_bytes: &[u64], reused: &[Option<disk_store::Dependency>]) -> usize {
@@ -4200,11 +4201,11 @@ fn finish_worker_count(object_bytes: &[u64], reused: &[Option<disk_store::Depend
             max_bytes = max_bytes.max(sz);
         }
     }
-    let byte_cap = if max_bytes == 0 {
-        FINISH_WORKERS
-    } else {
-        usize::try_from((FINISH_STAGING_CAP_BYTES / max_bytes).max(1)).unwrap_or(FINISH_WORKERS)
-    };
+    let byte_cap = FINISH_STAGING_CAP_BYTES
+        .checked_div(max_bytes)
+        .map_or(FINISH_WORKERS, |n| {
+            usize::try_from(n.max(1)).unwrap_or(FINISH_WORKERS)
+        });
     FINISH_WORKERS.min(byte_cap).min(unreused)
 }
 

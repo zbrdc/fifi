@@ -4019,6 +4019,8 @@ fn finish_worker_count_respects_platform_reuse_and_staging_cap() {
     assert_eq!(finish_worker_count(&[], &[]), 0);
     assert_eq!(finish_worker_count(&[4096], &[dep(1, 4096)]), 0);
     assert_eq!(finish_worker_count(&[4096], &[None]), 1);
+    assert_eq!(finish_worker_count(&[0], &[None]), 1);
+    assert_eq!(finish_worker_count(&[0; 20], &none20), FINISH_WORKERS);
     assert_eq!(
         finish_worker_count(&[560 * 1024; 20], &none20),
         FINISH_WORKERS
