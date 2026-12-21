@@ -5511,7 +5511,7 @@ fn sensenova_dflash2_multiturn_coding_bench() {
         "family/speculate/driver.rs",
         "family/speculate/planner.rs",
         "family/project/gguf.rs",
-        "family/qwen/cuda/serve.rs",
+        "family/step/loop_step/serve.rs",
         "kernels/cuda/native/resident/attn_decode_loop.cu",
         "kernels/cuda/native/resident/dflash2_ops.cu",
         "family/session.rs",

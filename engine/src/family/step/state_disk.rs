@@ -1812,7 +1812,7 @@ pub(crate) struct CardReuseSelection {
 }
 
 /// Resolves pooled/single-session reuse limits and an opt-in GGUF [`DiskPlan`] for shared CUDA
-/// card starts (`family/qwen/cuda/serve.rs`), keeping persistent disk storage gated on both
+/// card starts (`family/step/loop_step/serve.rs`), keeping persistent disk storage gated on both
 /// `prefix_reuse` and pooled-session execution.
 #[cfg_attr(
     all(not(feature = "native-cuda"), not(test)),

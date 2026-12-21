@@ -819,7 +819,7 @@ fn runtime_modes(settings: &Q36Settings) -> Result<RuntimeModes, EngError> {
 }
 
 /// Environment switch controlling whether Qwen3.6 CUDA serving routes to the shared `LoopStep`
-/// executor (`family/qwen/cuda/serve.rs`) or the specialist `QwenResidentStep`.
+/// executor (`family/step/loop_step/serve.rs`) or the specialist `QwenResidentStep`.
 pub(crate) const SHARED_STEP_VAR: &str = "FIFI_Q36_SHARED_STEP";
 
 /// The two backends of a Qwen3.6 CUDA start, as [`route::choose`] picks between them.
@@ -1037,7 +1037,7 @@ fn shared_step_flags(
     )
 }
 
-/// Starts the shared `LoopStep` card executor (`family/qwen/cuda/serve.rs`) for a Qwen3.6 GGUF
+/// Starts the shared `LoopStep` card executor (`family/step/loop_step/serve.rs`) for a Qwen3.6 GGUF
 /// checkpoint (default on for eligible single-card configs; `FIFI_Q36_SHARED_STEP=0` opts out).
 pub(crate) fn start_shared_step(
     settings: &Q36Settings,
