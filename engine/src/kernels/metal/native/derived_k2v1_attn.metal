@@ -507,6 +507,8 @@ struct GqaSmem {
   atomic_uint v_active_s;
   atomic_uint k_all_b2_s;
   atomic_uint v_all_b1_s;
+  atomic_uint k_all_b4_s;
+  atomic_uint v_all_b4_s;
   float wm[kWarps];
   float wl[kWarps];
   float wpg[kWarps];
@@ -581,6 +583,8 @@ static inline void derived_k2v1_attn_gqa_impl(
   threadgroup atomic_uint &v_active_s = sm.v_active_s;
   threadgroup atomic_uint &k_all_b2_s = sm.k_all_b2_s;
   threadgroup atomic_uint &v_all_b1_s = sm.v_all_b1_s;
+  threadgroup atomic_uint &k_all_b4_s = sm.k_all_b4_s;
+  threadgroup atomic_uint &v_all_b4_s = sm.v_all_b4_s;
   threadgroup float (&wm)[kWarps] = sm.wm;
   threadgroup float (&wl)[kWarps] = sm.wl;
   threadgroup float (&wpg)[kWarps] = sm.wpg;
@@ -639,6 +643,8 @@ static inline void derived_k2v1_attn_gqa_impl(
     atomic_store_explicit(&v_active_s, 0u, memory_order_relaxed);
     atomic_store_explicit(&k_all_b2_s, 1u, memory_order_relaxed);
     atomic_store_explicit(&v_all_b1_s, 1u, memory_order_relaxed);
+    atomic_store_explicit(&k_all_b4_s, 1u, memory_order_relaxed);
+    atomic_store_explicit(&v_all_b4_s, 1u, memory_order_relaxed);
   }
   if (tg_any_bad(bad, warp, lane, bad_lanes)) {
     if (tid == 0u) {
@@ -657,10 +663,12 @@ static inline void derived_k2v1_attn_gqa_impl(
     if (bk_my > 0u) {
       atomic_fetch_max_explicit(&k_active_s, tid + 1u, memory_order_relaxed);
       if (bk_my != 2u) atomic_store_explicit(&k_all_b2_s, 0u, memory_order_relaxed);
+      if (bk_my != 4u) atomic_store_explicit(&k_all_b4_s, 0u, memory_order_relaxed);
     }
     if (bv_my > 0u) {
       atomic_fetch_max_explicit(&v_active_s, tid + 1u, memory_order_relaxed);
       if (bv_my != 1u) atomic_store_explicit(&v_all_b1_s, 0u, memory_order_relaxed);
+      if (bv_my != 4u) atomic_store_explicit(&v_all_b4_s, 0u, memory_order_relaxed);
     }
   }
   if (tg_any_bad(bad, warp, lane, bad_lanes)) {
@@ -674,6 +682,8 @@ static inline void derived_k2v1_attn_gqa_impl(
   const uint v_active = atomic_load_explicit(&v_active_s, memory_order_relaxed);
   const uint k_all_b2 = atomic_load_explicit(&k_all_b2_s, memory_order_relaxed);
   const uint v_all_b1 = atomic_load_explicit(&v_all_b1_s, memory_order_relaxed);
+  const uint k_all_b4 = atomic_load_explicit(&k_all_b4_s, memory_order_relaxed);
+  const uint v_all_b4 = atomic_load_explicit(&v_all_b4_s, memory_order_relaxed);
   if (kExactK2V1 &&
       (k_all_b2 == 0u || k_active != D || v_all_b1 == 0u || v_active != D)) {
     if (tid == 0u) {
@@ -821,8 +831,12 @@ static inline void derived_k2v1_attn_gqa_impl(
     uint r = row_lo + warp;
     const bool k_fast2 = kExactK2V1 || (k_all_b2 != 0u && k_active == D);
     const bool v_fast1 = kExactK2V1 || (v_all_b1 != 0u && v_active == D);
+    const bool k_fast4 = !k_fast2 && (k_all_b4 != 0u && k_active == D);
+    const bool v_fast4 = !v_fast1 && (v_all_b4 != 0u && v_active == D);
     const uint lane_hi = lane >> 4u;
     const uint k_shift = (lane & 15u) << 1u;
+    const uint lane_div8 = lane >> 3u;
+    const uint shift4 = (lane & 7u) << 2u;
     const uint v_bit = 1u << lane;
     // Optional 4-row ILP loop for compile-time exact K2V1 with 4 contiguous rows per warp
     // (row_lo + warp*4 + 32*j): keeps all 4 K/V rows in adjacent DRAM cache lines while
@@ -984,6 +998,19 @@ static inline void derived_k2v1_attn_gqa_impl(
             dot1[g] = fma(uf1, wk, dot1[g]);
           }
         }
+      } else if (k_fast4) {
+        for (uint s = 0u; s < steps; ++s) {
+          const uint c = s * kWarp + lane;
+          const uint kidx4 = (s << 2u) + lane_div8;
+          const float uf0 = float((kr[kidx4] >> shift4) & 0xfu);
+          const float uf1 = float((kr1[kidx4] >> shift4) & 0xfu);
+#pragma unroll
+          for (uint g = 0u; g < kTileG; ++g) {
+            const float wk = w_k[g][c];
+            dot0[g] = fma(uf0, wk, dot0[g]);
+            dot1[g] = fma(uf1, wk, dot1[g]);
+          }
+        }
       } else if (k_warp) {
         const uint kw0 = (lane < p.k_row_words) ? kr[lane] : 0u;
         const uint kw1 = (lane < p.k_row_words) ? kr1[lane] : 0u;
@@ -1072,6 +1099,18 @@ static inline void derived_k2v1_attn_gqa_impl(
             }
           }
         }
+      } else if (v_fast4) {
+        for (uint s = 0u; s < kMaxSteps; ++s) {
+          if (s < steps) {
+            const uint vidx4 = (s << 2u) + lane_div8;
+            const float uf0 = float((vr[vidx4] >> shift4) & 0xfu);
+            const float uf1 = float((vr1[vidx4] >> shift4) & 0xfu);
+#pragma unroll
+            for (uint g = 0u; g < kTileG; ++g) {
+              u_acc[g][s] = fma(pg0[g], uf0, fma(pg1[g], uf1, u_acc[g][s]));
+            }
+          }
+        }
       } else if (v_warp) {
         const uint vw0 = (lane < v_gain_word) ? vr[lane] : 0u;
         const uint vw1 = (lane < v_gain_word) ? vr1[lane] : 0u;
@@ -1112,6 +1151,15 @@ static inline void derived_k2v1_attn_gqa_impl(
         for (uint s = 0u; s < steps; ++s) {
           const uint c = s * kWarp + lane;
           const float uf = float((kr[(s << 1u) + lane_hi] >> k_shift) & 3u);
+#pragma unroll
+          for (uint g = 0u; g < kTileG; ++g) {
+            dot_lane[g] = fma(uf, w_k[g][c], dot_lane[g]);
+          }
+        }
+      } else if (k_fast4) {
+        for (uint s = 0u; s < steps; ++s) {
+          const uint c = s * kWarp + lane;
+          const float uf = float((kr[(s << 2u) + lane_div8] >> shift4) & 0xfu);
 #pragma unroll
           for (uint g = 0u; g < kTileG; ++g) {
             dot_lane[g] = fma(uf, w_k[g][c], dot_lane[g]);
@@ -1172,6 +1220,16 @@ static inline void derived_k2v1_attn_gqa_impl(
 #pragma unroll
                 for (uint g = 0u; g < kTileG; ++g) {
                   u_acc[g][s] += select(0.0f, pg[g], on);
+                }
+              }
+            }
+          } else if (v_fast4) {
+            for (uint s = 0u; s < kMaxSteps; ++s) {
+              if (s < steps) {
+                const float uf = float((vr[(s << 2u) + lane_div8] >> shift4) & 0xfu);
+#pragma unroll
+                for (uint g = 0u; g < kTileG; ++g) {
+                  u_acc[g][s] = fma(pg[g], uf, u_acc[g][s]);
                 }
               }
             }
