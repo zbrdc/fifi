@@ -590,6 +590,12 @@ fn cuda_session_parking_exact_resume_think_strip_vram_reclaim_dedup_and_nvme_fal
     if !device_present(NAME) {
         return;
     }
+    for spill_live_only in [false, true] {
+        check_session_parking(spill_live_only);
+    }
+}
+
+fn check_session_parking(spill_live_only: bool) {
     const CACHE_ROWS: usize = 4096;
     let ctx = Rc::new(CudaContext::new().unwrap());
     let (model, routing, loaded, embeds) = build_synthetic_model(&ctx, CACHE_ROWS);
@@ -626,6 +632,7 @@ fn cuda_session_parking_exact_resume_think_strip_vram_reclaim_dedup_and_nvme_fal
         park_budget_bytes: 4 * (blk_bytes as u64 + 512),
         nvme_dir: Some(spill_dir.path().join("spill")),
         nvme_max_bytes: Some(32 * 1024 * 1024),
+        spill_live_only,
         ..SessionParkConfig::default()
     };
 

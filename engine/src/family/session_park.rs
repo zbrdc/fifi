@@ -789,6 +789,7 @@ pub(crate) struct SessionParkConfig {
     pub(crate) nvme_dir: Option<PathBuf>,
     pub(crate) nvme_max_bytes: Option<u64>,
     pub(crate) nvme_direct_io: DirectIoRequest,
+    pub(crate) spill_live_only: bool,
     pub(crate) peer: Option<PeerTierConfig>,
     pub(crate) block_tokens: usize,
     pub(crate) staging_slot_bytes: usize,
@@ -811,6 +812,7 @@ impl Default for SessionParkConfig {
             nvme_dir: None,
             nvme_max_bytes: None,
             nvme_direct_io: DirectIoRequest::DefaultOff,
+            spill_live_only: false,
             peer: None,
             block_tokens: BLOCK_TOKENS,
             staging_slot_bytes: DEFAULT_STAGING_SLOT_BYTES,
@@ -1854,6 +1856,14 @@ impl SessionParkConfig {
             current_device_is_integrated(),
         )?;
         cfg.nvme_direct_io = nvme_direct_io;
+        const SPILL_LIVE_ONLY: &str = "FIFI_HONEYCOMB_SPILL_LIVE_ONLY";
+        cfg.spill_live_only = crate::env_switch::parse_tri_state_bool(
+            SPILL_LIVE_ONLY,
+            parse_env_opt(SPILL_LIVE_ONLY)?.as_deref(),
+            false,
+        )
+        .map_err(bad_request)?
+        .unwrap_or(false);
         if let Some(raw) = low_wm_raw.as_deref() {
             cfg.low_watermark_pct = raw.trim().parse::<u8>().map_err(|e| {
                 bad_request(format!("invalid FIFI_HONEYCOMB_LOW_WM_PCT={raw:?}: {e}"))
@@ -2016,6 +2026,7 @@ impl SessionParkConfig {
             nvme_dir,
             nvme_max_bytes,
             nvme_direct_io: DirectIoRequest::DefaultOff,
+            spill_live_only: false,
             peer,
             block_tokens: BLOCK_TOKENS,
             staging_slot_bytes: DEFAULT_STAGING_SLOT_BYTES,
@@ -8474,12 +8485,26 @@ impl SessionParkStore {
         let mut spilled_to_nvme = Vec::new();
         let mut nvme_dropped = Vec::new();
         let mut ram_dropped = Vec::new();
-        for (ev_key, ev_payload, _was_clean) in evicted {
+        for (ev_key, ev_payload, was_clean) in evicted {
             let Some(ev_cid) = tokens_to_chunk_id(&ev_key.tokens) else {
                 continue;
             };
             let ev_pinned = self.is_chunk_pinned(&ev_cid);
             if let Some(nvme) = &mut self.nvme {
+                if self.config.spill_live_only {
+                    if nvme.has_committed_slot(&ev_cid)
+                        && nvme.slots[&ev_cid].len == ev_payload.kv_rows.len()
+                    {
+                        // The slot predates this transaction: rollback must not remove it.
+                        nvme.touch(&ev_cid);
+                        self.tx_set_block_tier(tx, ev_cid, BlockTier::Nvme);
+                        continue;
+                    }
+                    if was_clean && !ev_pinned {
+                        ram_dropped.push(ev_cid);
+                        continue;
+                    }
+                }
                 let res = Self::spill_evicted_block_to_nvme(
                     nvme,
                     &self.chunk_refcount,
@@ -9037,6 +9062,16 @@ impl SessionParkStore {
         let mut deferred_owner: Option<u64> = None;
         let wave_blocks = max_run_blocks.max(1);
 
+        // An early miss can evict a later hit whose device copy is no longer readable.
+        let pin_reuse_first = self.config.spill_live_only && self.nvme.is_some();
+        if pin_reuse_first {
+            for &cid in &block_chunks {
+                if self.has_block(&cid) {
+                    self.temp_pin(&mut tx, cid);
+                }
+            }
+        }
+
         let mut wave_start = 0usize;
         while wave_start < export_blocks {
             let wave_end = (wave_start + wave_blocks).min(export_blocks);
@@ -9051,7 +9086,9 @@ impl SessionParkStore {
                     let cid = block_chunks[b * global_slots + global_ord];
                     if self.has_block(&cid) {
                         reused_cids.push(cid);
-                        self.temp_pin(&mut tx, cid);
+                        if !pin_reuse_first {
+                            self.temp_pin(&mut tx, cid);
+                        }
                         reused += 1;
                         b += 1;
                         continue;
@@ -16758,6 +16795,12 @@ mod tests {
 
     #[test]
     fn rollback_preserves_unpinned_host_ram_block_evicted_before_cancel() {
+        check_clean_shadow_eviction(None);
+        let dir = tempfile::tempdir().unwrap();
+        check_clean_shadow_eviction(Some(dir.path().join("spill")));
+    }
+
+    fn check_clean_shadow_eviction(nvme_dir: Option<PathBuf>) {
         let (ns, ident) = test_ns_and_ident();
         let blk_bytes = 256usize;
         let cfg = SessionParkConfig {
@@ -16767,7 +16810,8 @@ mod tests {
             gdn_budget_bytes: 512,
             // Holds exactly 1 encoded block (389 B) so a 2nd evicts the unpinned HostRam shadow.
             park_budget_bytes: (blk_bytes * 2) as u64,
-            nvme_dir: None,
+            spill_live_only: nvme_dir.is_some(),
+            nvme_dir,
             block_tokens: 128,
             ..SessionParkConfig::default()
         };
@@ -16821,6 +16865,87 @@ mod tests {
         assert!(store.has_block(&c1));
         assert_eq!(store.block_tier(&c1), Some(BlockTier::HostRam));
         assert_eq!(store.ram_used_bytes(), ram_before);
+
+        // Committing the same replacement discards c1. Neither attempt needs a spill.
+        cancel.store(false, Ordering::SeqCst);
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &k2,
+                    AnchorKind::PostDecode,
+                    &cancel,
+                    |_, _| Ok(Some(vec![2u8; blk_bytes])),
+                    || Ok(Some((Vec::new(), GdnSnapshot { buffers: vec![] }))),
+                )
+                .unwrap()
+        );
+        if let Some(nvme) = store.nvme_mut() {
+            nvme.flush();
+            assert_eq!(nvme.written_bytes, 0);
+            assert_eq!(nvme.physical_bytes(), 0);
+        }
+        assert!(!store.has_block(&c1));
+        assert_eq!(store.anchors()[0].key.as_ref(), k2.as_slice());
+        assert_eq!(store.ram_used_bytes(), ram_before);
+    }
+
+    #[test]
+    fn live_spill_protects_later_hits_and_keeps_existing_backing_on_rollback() {
+        assert!(!SessionParkConfig::default().spill_live_only);
+        let dir = tempfile::tempdir().unwrap();
+        let (ns, ident) = test_ns_and_ident();
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            park_budget_bytes: 512,
+            spill_live_only: true,
+            nvme_dir: Some(dir.path().join("spill")),
+            block_tokens: 128,
+            ..SessionParkConfig::default()
+        };
+        let mut store = SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 32, true).unwrap();
+        let key: Vec<u32> = (0..257).collect();
+        let ids = compute_block_chunks(ns, 128, 1, 1, &key[..256]).unwrap();
+        // Only the second block survives as a clean shadow. There is room for one block.
+        let mut seed = store.begin_tx();
+        store
+            .insert_ram_block_in_tx(&mut seed, ids[1], vec![2; 256])
+            .unwrap();
+        drop(seed);
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &key,
+                    AnchorKind::PostDecode,
+                    &AtomicBool::new(false),
+                    |b, _| {
+                        assert_eq!(b, 0, "the later block cannot be exported again");
+                        Ok(Some(vec![1; 256]))
+                    },
+                    || Ok(Some((Vec::new(), GdnSnapshot { buffers: vec![] }))),
+                )
+                .unwrap()
+        );
+        assert_eq!(store.block_tier(&ids[1]), Some(BlockTier::Nvme));
+        assert_eq!(store.chunk_refcount[&ids[1]], 1);
+        let nvme = store.nvme_mut().unwrap();
+        nvme.flush();
+        assert_eq!(nvme.read_verified(&ids[1]).unwrap().unwrap(), vec![2; 256]);
+
+        // Simulate a previously promoted block with its original committed slot.
+        nvme.enqueue_spill(ids[0], vec![1; 256]).unwrap();
+        nvme.flush();
+        let written = nvme.written_bytes;
+        let mut tx = store.begin_tx();
+        store
+            .insert_ram_block_in_tx(&mut tx, [37; 32], vec![3; 256])
+            .unwrap();
+        assert_eq!(store.block_tier(&ids[0]), Some(BlockTier::Nvme));
+        store.rollback_save(tx);
+        assert_eq!(store.block_tier(&ids[0]), Some(BlockTier::HostRam));
+        let nvme = store.nvme_mut().unwrap();
+        assert_eq!(nvme.written_bytes, written);
+        assert_eq!(nvme.read_verified(&ids[0]).unwrap().unwrap(), vec![1; 256]);
     }
 
     #[test]
