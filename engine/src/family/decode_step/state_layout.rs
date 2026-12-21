@@ -488,7 +488,8 @@ impl StateLayout {
     /// Persistence [`SlabLayout`] of `positions` committed rows in a pinned specialist slab
     /// (`[slot 0 of DeltaPool | KvPool]`).
     ///
-    /// Object 0 is [`ObjectRole::FixedState`] (`"deltanet"`), followed by one [`ObjectRole::Pages`]
+    /// Leading object(s) are [`ObjectRole::FixedState`] (`"deltanet"`), striped when larger than
+    /// `FIXED_STATE_STRIPE_BYTES` (8 MiB), followed by one [`ObjectRole::Pages`]
     /// object per attention layer derived directly from canonical [`StepStateLayout::slab_layout`]
     /// so object byte lengths are independent of the process KV capacity.
     pub(crate) fn entry_slab(&self, positions: usize) -> Result<SlabLayout, EngError> {
@@ -522,7 +523,9 @@ impl StateLayout {
             objects.push(runs);
             roles.push(role);
         }
-        Ok(SlabLayout { objects, roles })
+        let mut layout = SlabLayout { objects, roles };
+        layout.stripe_large_fixed_state();
+        Ok(layout)
     }
 
     pub(crate) fn new(dims: &StepDims, options: &StepOptions) -> Result<Self, EngError> {
@@ -648,14 +651,30 @@ mod tests {
                 }
                 let last = runs.last().unwrap();
                 assert!(last.slab + last.bytes <= slab, "{mode:?} escapes the slab");
-                assert_eq!(shape.objects.len(), 1 + layout.kv.layers);
-                assert_eq!(
-                    shape.roles[0],
-                    ObjectRole::FixedState {
-                        kind: FIXED_STATE_KIND
+                let fixed_count = shape
+                    .roles
+                    .iter()
+                    .take_while(|r| {
+                        **r == ObjectRole::FixedState {
+                            kind: FIXED_STATE_KIND,
+                        }
+                    })
+                    .count();
+                assert!(fixed_count >= 1);
+                assert_eq!(shape.objects.len(), fixed_count + layout.kv.layers);
+                let mut fixed_at = 0usize;
+                for obj in &shape.objects[..fixed_count] {
+                    for run in obj {
+                        assert_eq!(run.slab, fixed_at, "{mode:?} fixed stripe gap");
+                        fixed_at += run.bytes;
                     }
+                }
+                assert_eq!(fixed_at, delta_bytes, "{mode:?} fixed stripes cover delta");
+                assert!(
+                    shape.roles[fixed_count..]
+                        .iter()
+                        .all(|&r| r == ObjectRole::Pages)
                 );
-                assert!(shape.roles[1..].iter().all(|&r| r == ObjectRole::Pages));
                 for layer in 0..layout.kv.layers {
                     let expected: Vec<(usize, usize)> = layout
                         .kv
@@ -665,7 +684,7 @@ mod tests {
                         .filter(|r| r.bytes > 0)
                         .map(|r| (delta_bytes + r.device_offset, r.bytes))
                         .collect();
-                    let actual: Vec<(usize, usize)> = shape.objects[1 + layer]
+                    let actual: Vec<(usize, usize)> = shape.objects[fixed_count + layer]
                         .iter()
                         .map(|r| (r.slab, r.bytes))
                         .collect();

@@ -1364,11 +1364,24 @@ mod tests {
             let pending = pool.begin(&ctx, &stream, &state, None).unwrap();
             let saved = pool.finish(&ctx, &stream, &state, pending).unwrap();
             let shape = entry_slab(&state.layout, positions).unwrap();
-            // The device's bytes of the entry, object by object: the Delta state, then each layer.
+            // The device's bytes of the entry, object by object: the Delta state stripe(s), then each layer.
             let objects_of = |state: &ResidentState| -> Vec<Vec<u8>> {
                 let mut delta = vec![0; delta_len];
                 state.delta.read_at(&stream, 0, &mut delta).unwrap();
-                let mut objects = vec![delta];
+                let mut objects = Vec::with_capacity(shape.objects.len());
+                let mut delta_off = 0usize;
+                for role_idx in 0..shape.roles.len() {
+                    if !matches!(
+                        shape.roles[role_idx],
+                        crate::family::kv_disk::ObjectRole::FixedState { .. }
+                    ) {
+                        break;
+                    }
+                    let len: usize = shape.objects[role_idx].iter().map(|r| r.bytes).sum();
+                    objects.push(delta[delta_off..delta_off + len].to_vec());
+                    delta_off += len;
+                }
+                assert_eq!(delta_off, delta_len);
                 for layer in 0..state.layout.kv.layers {
                     let mut object = Vec::new();
                     for range in state.layout.kv.prefix_ranges(layer, positions).unwrap() {

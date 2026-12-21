@@ -2216,9 +2216,10 @@ impl StepStateLayout {
     }
 
     /// Converts `committed_rows` of this layout into a [`SlabLayout`] for `kv_disk::DiskTier`:
-    /// object 0 is `ObjectRole::FixedState` for recurrent and auxiliary fixed buffers (when
-    /// present), followed by one `ObjectRole::Pages` object per attention visit covering its K, V,
-    /// and optional QSA indexer key byte spans.
+    /// Leading object(s) are `ObjectRole::FixedState` for recurrent and auxiliary fixed buffers
+    /// (when present, striped when larger than `FIXED_STATE_STRIPE_BYTES`), followed by one
+    /// `ObjectRole::Pages` object per attention visit covering its K, V, and optional QSA indexer
+    /// key byte spans.
     pub(crate) fn slab_layout(&self, committed_rows: usize) -> Result<SlabLayout, EngError> {
         if committed_rows > self.rows {
             return Err(EngError::ContextLimit(format!(
@@ -2262,7 +2263,9 @@ impl StepStateLayout {
             roles.push(ObjectRole::Pages);
         }
 
-        Ok(SlabLayout { objects, roles })
+        let mut layout = SlabLayout { objects, roles };
+        layout.stripe_large_fixed_state();
+        Ok(layout)
     }
 }
 
