@@ -166,7 +166,7 @@ pub(crate) fn prefill_chunk_rows(setting: Option<&str>) -> usize {
     }
 }
 
-pub(crate) use crate::family::executor::StartedEngine;
+use crate::family::executor::StartedEngine;
 
 /// Unsupported builds refuse before sampling defaults, tokenizer, or weight reads.
 pub(crate) fn check_backend() -> Result<(), EngError> {

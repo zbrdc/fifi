@@ -22,14 +22,17 @@ use std::path::PathBuf;
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 use std::time::Instant;
 
+#[cfg(test)]
+use super::metal_profile::METAL_QUALIFIED_M4_MAX_MIN_WORKING_SET_BYTES;
+use super::metal_profile::{is_qualified_m4_max_profile, probe_metal_device_profile};
+use crate::family::mellum::check_mellum_backend;
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-pub(crate) use crate::family::mellum::{
+use crate::family::mellum::{
     DEFAULT_CONTEXT_LIMIT as METAL_MELLUM_DEFAULT_CONTEXT_LIMIT,
     MAX_CONTEXT_LIMIT as METAL_MELLUM_MAX_CONTEXT_LIMIT,
 };
-pub(crate) use crate::family::mellum::{FAMILY as MELLUM_FAMILY, check_mellum_backend};
 #[cfg(test)]
-pub(crate) use crate::family::mellum::{
+use crate::family::mellum::{
     MellumMetalSelection, check_mellum_selection, resolve_mellum_metal_selection,
 };
 
@@ -208,38 +211,6 @@ pub(crate) fn resolve_metal_prefill_chunk(
         )));
     }
     Ok((chunk, source))
-}
-
-/// Minimum Metal `recommendedMaxWorkingSetSize` (28 GiB) for the qualified 36 GiB+ M4 Max
-/// default-on native Metal profile across Qwen3.6, Mellum 2.1, and Inkling 2 Mini
-/// (M4 Max 36 GiB reports 31.0 GiB).
-pub(crate) const METAL_QUALIFIED_M4_MAX_MIN_WORKING_SET_BYTES: usize = 28usize << 30;
-
-/// Returns `true` when `(device_name, working_set_bytes)` matches the qualified Apple M4 Max
-/// (`>= 28 GiB` working set) default-on Metal profile shared across Qwen3.6, Mellum 2.1, and
-/// Inkling 2 Mini.
-pub(crate) fn is_qualified_m4_max_profile(device_name: &str, working_set_bytes: usize) -> bool {
-    device_name.contains("M4 Max")
-        && working_set_bytes >= METAL_QUALIFIED_M4_MAX_MIN_WORKING_SET_BYTES
-}
-
-/// Probes the active Metal device name and `recommendedMaxWorkingSetSize` on Apple Silicon
-/// `native-metal` builds, returning `None` on non-Metal builds or if Metal is unavailable.
-pub(crate) fn probe_metal_device_profile() -> Option<(String, usize)> {
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    {
-        crate::kernels::metal::MetalContext::new()
-            .ok()
-            .and_then(|ctx| {
-                let name = ctx.device_name().ok()?;
-                let working_set = ctx.recommended_max_working_set_size().ok()?;
-                Some((name, working_set))
-            })
-    }
-    #[cfg(not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")))]
-    {
-        None
-    }
 }
 
 /// Global-visit KV cache format selection for Inkling 2 Mini native Metal serving.

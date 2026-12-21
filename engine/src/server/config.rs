@@ -6,11 +6,11 @@ use crate::family::flint::FAMILY as FLINT_FAMILY;
 use crate::family::gemma::gemma4::{FAMILY as GEMMA4_FAMILY, Gemma4Options};
 use crate::family::inkling2::FAMILY as INKLING2_FAMILY;
 use crate::family::inkling2_mini::FAMILY as INKLING_FAMILY;
+use crate::family::mellum::FAMILY as MELLUM_FAMILY;
 use crate::family::muse_glimmer::FAMILY as MUSE_GLIMMER_FAMILY;
 use crate::family::nemochonk::{ARCHITECTURE as NEMOCHONK_ARCH, FAMILY as NEMOCHONK_FAMILY};
 use crate::family::qwen::flash_next::{factory::FAMILY as FLASH_FAMILY, settings::FlashOptions};
 use crate::family::qwen::sensenova::{ARCHITECTURE as SENSENOVA_ARCH, FAMILY as SENSENOVA_FAMILY};
-use crate::family::step::metal_serve::MELLUM_FAMILY;
 use crate::family::{
     nemotron::nemotron35::factory::{FAMILY as NEMOTRON_FAMILY, NemotronOptions},
     qwen::qwen36::{

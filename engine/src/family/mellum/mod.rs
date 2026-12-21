@@ -6,7 +6,7 @@
 //! shared step infrastructure.
 
 use crate::EngError;
-use crate::family::step::metal_serve::{is_qualified_m4_max_profile, probe_metal_device_profile};
+use crate::family::step::metal_profile::{is_qualified_m4_max_profile, probe_metal_device_profile};
 
 /// Registered family name for Mellum 2.1 native Metal serving.
 pub(crate) const FAMILY: &str = "mellum2_1";

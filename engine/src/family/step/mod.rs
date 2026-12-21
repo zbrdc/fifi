@@ -224,6 +224,7 @@ pub(crate) mod loop_shape;
     target_arch = "aarch64"
 ))]
 pub(crate) mod metal_ane;
+pub(crate) mod metal_profile;
 #[cfg(all(
     test,
     feature = "native-metal",

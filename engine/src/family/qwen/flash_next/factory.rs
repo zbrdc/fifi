@@ -22,7 +22,7 @@ pub(crate) const FAMILY: &str = QWEN3_8_FLASH_NEXT.name;
 /// misleading the 409 check.
 pub(crate) const CONTEXT_LIMIT: u32 = 262_144;
 
-pub(crate) use crate::family::executor::StartedEngine;
+use crate::family::executor::StartedEngine;
 
 /// The engine state is `Loading` until the weights are resident.
 pub(crate) fn start_engine(

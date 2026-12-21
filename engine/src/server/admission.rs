@@ -57,7 +57,6 @@ use crate::family::step::step_q8_kv_enabled_with_default;
 use crate::family::{
     flint, gemma::gemma4, gguf_model, gguf_select, inkling2, inkling2_mini, nemochonk,
     nemotron::nemotron35, qwen::flash_next, qwen::qwen36, qwen::sensenova, raon::raon1,
-    step::metal_serve,
 };
 use crate::weights::{
     GgufHeader, GgufLimits, IndexedSafetensorsPlan, ResolvedFileSet, gguf_q8_0_encoded_bytes,
@@ -403,7 +402,7 @@ pub(crate) fn plan_runtime_memory_demand_for_budget(
         f if f == minicpm5::serve::FAMILY => plan_minicpm5_demand(engine),
         f if f == sensenova::FAMILY => plan_sensenova_demand(engine, budget),
         f if f == nemochonk::FAMILY => plan_nemochonk_demand(engine, budget),
-        f if f == metal_serve::MELLUM_FAMILY => plan_mellum_demand(engine),
+        f if f == crate::family::mellum::FAMILY => plan_mellum_demand(engine),
         other => Err(refuse_plan(
             engine,
             format!("unrecognized family {other:?}"),

@@ -909,8 +909,8 @@ fn check_family_backend(config: &EngineConfig) -> Result<(), EngError> {
         inkling2_mini::FAMILY => {
             inkling2_mini::factory::check_backend_for_entry(&config.model_dir, config.context_limit)
         }
-        crate::family::step::metal_serve::MELLUM_FAMILY => {
-            crate::family::step::metal_serve::check_mellum_backend(config.context_limit).map(|_| ())
+        crate::family::mellum::FAMILY => {
+            crate::family::mellum::check_mellum_backend(config.context_limit).map(|_| ())
         }
         _ => Ok(()),
     }
@@ -1969,10 +1969,7 @@ const FAMILY_STARTERS: &[(&str, Starter)] = &[
     (raon1::serve::FAMILY, start_raon1),
     (minicpm5::serve::FAMILY, start_minicpm5),
     (crate::family::inkling2::FAMILY, start_inkling2),
-    (
-        crate::family::step::metal_serve::MELLUM_FAMILY,
-        start_mellum,
-    ),
+    (crate::family::mellum::FAMILY, start_mellum),
     (fake::FAMILY, start_fake),
 ];
 
