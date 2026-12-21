@@ -26,6 +26,9 @@ const KERNEL: &str = "derived_k2v1_attn";
 const KERNEL_GQA2: &str = "derived_k2v1_attn_gqa2";
 const KERNEL_GQA4: &str = "derived_k2v1_attn_gqa4";
 const KERNEL_GQA8: &str = "derived_k2v1_attn_gqa8";
+const KERNEL_GQA2_EXACT: &str = "derived_k2v1_attn_gqa2_exact";
+const KERNEL_GQA4_EXACT: &str = "derived_k2v1_attn_gqa4_exact";
+const KERNEL_GQA8_EXACT: &str = "derived_k2v1_attn_gqa8_exact";
 const KERNEL_MERGE: &str = "derived_k2v1_merge";
 
 pub(crate) const MIN_HEAD_DIM: usize = 32;
@@ -284,8 +287,27 @@ impl MetalContext {
         n_pages: usize,
         table_shared: bool,
     ) -> Result<(), EngError> {
+        self.derived_k2v1_attn_gqa_pages_with_mode(call, tile_g, n_pages, table_shared, false)
+    }
+
+    /// Dispatches `n_pages` contiguous `DerivedPage`s, selecting the specialized exact-`K2V1`
+    /// kernel when `exact_k2v1` is `true` (fails closed with `status |= 4` on non-exact pages).
+    pub(crate) fn derived_k2v1_attn_gqa_pages_with_mode(
+        &self,
+        call: DerivedK2v1GqaCall<'_>,
+        tile_g: usize,
+        n_pages: usize,
+        table_shared: bool,
+        exact_k2v1: bool,
+    ) -> Result<(), EngError> {
         let mut frame = self.frame_of(1);
-        frame.derived_k2v1_attn_gqa_pages(call, tile_g, n_pages, table_shared)?;
+        frame.derived_k2v1_attn_gqa_pages_with_mode(
+            call,
+            tile_g,
+            n_pages,
+            table_shared,
+            exact_k2v1,
+        )?;
         frame.drain().map(|_| ())
     }
 
@@ -301,10 +323,40 @@ impl MetalContext {
         merge: Option<DerivedK2v1MergeCall<'_>>,
         repeats: usize,
     ) -> Result<u64, EngError> {
+        self.derived_k2v1_attn_gqa_pages_mode_merged_timed(
+            attn,
+            tile_g,
+            n_pages,
+            table_shared,
+            false,
+            merge,
+            repeats,
+        )
+    }
+
+    /// Runs `repeats` back-to-back `gqa_pages_with_mode` (+ optional `merge`) pairs and returns GPU ns.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn derived_k2v1_attn_gqa_pages_mode_merged_timed(
+        &self,
+        attn: DerivedK2v1GqaCall<'_>,
+        tile_g: usize,
+        n_pages: usize,
+        table_shared: bool,
+        exact_k2v1: bool,
+        merge: Option<DerivedK2v1MergeCall<'_>>,
+        repeats: usize,
+    ) -> Result<u64, EngError> {
         let ops_per = 1 + usize::from(merge.is_some());
         let mut frame = self.frame_of(repeats * ops_per);
         for _ in 0..repeats {
-            frame.derived_k2v1_attn_gqa_pages(attn, tile_g, n_pages, table_shared)?;
+            frame.derived_k2v1_attn_gqa_pages_with_mode(
+                attn,
+                tile_g,
+                n_pages,
+                table_shared,
+                exact_k2v1,
+            )?;
             if let Some(m) = merge {
                 frame.derived_k2v1_merge(m)?;
             }
@@ -370,10 +422,26 @@ impl Frame {
         n_pages: usize,
         table_shared: bool,
     ) -> Result<(), EngError> {
-        let kname = match tile_g {
-            2 => KERNEL_GQA2,
-            4 => KERNEL_GQA4,
-            8 => KERNEL_GQA8,
+        self.derived_k2v1_attn_gqa_pages_with_mode(call, tile_g, n_pages, table_shared, false)
+    }
+
+    /// Encodes `n_pages` contiguous `DerivedPage`s using either the generic kernel or the
+    /// compile-time specialized exact-`K2V1` kernel (fail-closed `status |= 4` on mismatch).
+    pub(crate) fn derived_k2v1_attn_gqa_pages_with_mode(
+        &mut self,
+        call: DerivedK2v1GqaCall<'_>,
+        tile_g: usize,
+        n_pages: usize,
+        table_shared: bool,
+        exact_k2v1: bool,
+    ) -> Result<(), EngError> {
+        let kname = match (tile_g, exact_k2v1) {
+            (2, false) => KERNEL_GQA2,
+            (4, false) => KERNEL_GQA4,
+            (8, false) => KERNEL_GQA8,
+            (2, true) => KERNEL_GQA2_EXACT,
+            (4, true) => KERNEL_GQA4_EXACT,
+            (8, true) => KERNEL_GQA8_EXACT,
             _ => return Err(rule("tile_g must be 2, 4, or 8")),
         };
         let shared = self.shared();

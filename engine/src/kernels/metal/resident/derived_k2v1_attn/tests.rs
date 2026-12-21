@@ -2041,6 +2041,115 @@ fn metal_derived_k2v1_attn_gqa_multipage_3d_matches_per_page_and_refuses_bad_sha
         .derived_k2v1_attn_gqa_pages(base_call, tile_g, 2, false)
         .expect("post-refusal launch");
     assert_eq!(read_u32(&st_buf, "post-refusal st"), 0);
+
+    // Passing exact_k2v1=true on a non-uniform bit allocation must fail closed with status |= 4.
+    let mut ka_nonuniform = p0.5.clone();
+    let bits_off = 2 * hd * 4;
+    ka_nonuniform[bits_off..bits_off + 4].copy_from_slice(&3.0f32.to_le_bytes());
+    ka_nonuniform[bits_off + 4..bits_off + 8].copy_from_slice(&1.0f32.to_le_bytes());
+    let ka_nu_buf = Padded::new(&rig.ctx, &ka_nonuniform, 0);
+    let st_nu = Padded::new(&rig.ctx, &u32_bytes(&[0]), 0);
+    rig.ctx
+        .derived_k2v1_attn_gqa_pages_with_mode(
+            DerivedK2v1GqaCall {
+                k_aux: ka_nu_buf.all(),
+                status: st_nu.all(),
+                ..base_call
+            },
+            tile_g,
+            1,
+            true,
+            true,
+        )
+        .expect("exact-mode nonuniform launch");
+    assert_eq!(read_u32(&st_nu, "exact-mode nonuniform st"), 4);
+
+    // Synthetic exact K2V1 page (all K=2b, all V=1b): exact_k2v1=true must match exact_k2v1=false
+    // bitwise with status == 0.
+    let k_row_words = (hd * 2) / 32;
+    let v_row_words = (hd / 32) + 1;
+    let ek_packed: Vec<u32> = (0..rows * k_row_words)
+        .map(|i| 0x1b4e_2d93u32.wrapping_mul(i as u32 + 1))
+        .collect();
+    let mut ev_packed = vec![0u32; rows * v_row_words];
+    for r in 0..rows {
+        for w in 0..(v_row_words - 1) {
+            ev_packed[r * v_row_words + w] = 0xa53c_91f7u32.wrapping_mul((r * 7 + w + 1) as u32);
+        }
+        // Finite f16 gain = 1.0 (0x3c00) in low 16 bits of the trailing word.
+        ev_packed[r * v_row_words + (v_row_words - 1)] = 0x3c00;
+    }
+    let ek_inv8: Vec<i8> = (0..hd * hd)
+        .map(|i| ((i * 13 + 7) % 15) as i8 - 7)
+        .collect();
+    let ev_inv8: Vec<i8> = (0..hd * hd)
+        .map(|i| ((i * 11 + 3) % 15) as i8 - 7)
+        .collect();
+    let mut ek_aux = vec![0.0f32; 3 * hd];
+    let mut ev_aux = vec![0.0f32; 3 * hd];
+    for c in 0..hd {
+        ek_aux[c] = 0.0625;
+        ek_aux[hd + c] = 0.01 * ((c % 7) as f32 - 3.0);
+        ek_aux[2 * hd + c] = 2.0;
+        ev_aux[c] = 0.125;
+        ev_aux[hd + c] = 0.02 * ((c % 5) as f32 - 2.0);
+        ev_aux[2 * hd + c] = 1.0;
+    }
+    let ek_pb = Padded::new(&rig.ctx, &u32_bytes(&ek_packed), 0);
+    let ek_ib = Padded::new(&rig.ctx, &i8_bytes(&ek_inv8), 0);
+    let ek_ab = Padded::new(&rig.ctx, &f32_bytes(&ek_aux), 0);
+    let ev_pb = Padded::new(&rig.ctx, &u32_bytes(&ev_packed), 0);
+    let ev_ib = Padded::new(&rig.ctx, &i8_bytes(&ev_inv8), 0);
+    let ev_ab = Padded::new(&rig.ctx, &f32_bytes(&ev_aux), 0);
+    let ex_m0 = Padded::new(&rig.ctx, &vec![0u8; gqa * splits * 4], 0);
+    let ex_l0 = Padded::new(&rig.ctx, &vec![0u8; gqa * splits * 4], 0);
+    let ex_v0 = Padded::new(&rig.ctx, &vec![0u8; gqa * splits * hd * 4], 0);
+    let ex_m1 = Padded::new(&rig.ctx, &vec![0u8; gqa * splits * 4], 0);
+    let ex_l1 = Padded::new(&rig.ctx, &vec![0u8; gqa * splits * 4], 0);
+    let ex_v1 = Padded::new(&rig.ctx, &vec![0u8; gqa * splits * hd * 4], 0);
+    let ex_st0 = Padded::new(&rig.ctx, &u32_bytes(&[0]), 0);
+    let ex_st1 = Padded::new(&rig.ctx, &u32_bytes(&[0]), 0);
+    let ex_shape = DerivedK2v1GqaShape {
+        head_dim: hd,
+        rows,
+        k_row_words,
+        v_row_words,
+        n_splits: splits,
+        gqa_group: gqa,
+        scale,
+    };
+    let ex_c0 = DerivedK2v1GqaCall {
+        k_packed: ek_pb.all(),
+        k_inv8: ek_ib.all(),
+        k_aux: ek_ab.all(),
+        v_packed: ev_pb.all(),
+        v_inv8: ev_ib.all(),
+        v_aux: ev_ab.all(),
+        out_m: ex_m0.all(),
+        out_l: ex_l0.all(),
+        out_v: ex_v0.all(),
+        status: ex_st0.all(),
+        shape: ex_shape,
+        ..base_call
+    };
+    let ex_c1 = DerivedK2v1GqaCall {
+        out_m: ex_m1.all(),
+        out_l: ex_l1.all(),
+        out_v: ex_v1.all(),
+        status: ex_st1.all(),
+        ..ex_c0
+    };
+    rig.ctx
+        .derived_k2v1_attn_gqa_pages_with_mode(ex_c0, tile_g, 1, true, false)
+        .expect("exact page generic launch");
+    rig.ctx
+        .derived_k2v1_attn_gqa_pages_with_mode(ex_c1, tile_g, 1, true, true)
+        .expect("exact page exact launch");
+    assert_eq!(read_u32(&ex_st0, "ex generic st"), 0);
+    assert_eq!(read_u32(&ex_st1, "ex exact st"), 0);
+    assert_eq!(ex_m0.read("ex m0"), ex_m1.read("ex m1"));
+    assert_eq!(ex_l0.read("ex l0"), ex_l1.read("ex l1"));
+    assert_eq!(ex_v0.read("ex v0"), ex_v1.read("ex v1"));
 }
 
 #[test]
@@ -2372,6 +2481,8 @@ fn bench_metal_derived_k2v1_tg_budgets_32k_256k() {
         let vp = store.get(&v_id).expect("get v");
         let (k_inv8, k_aux) = kp.table_words();
         let (v_inv8, v_aux) = vp.table_words();
+        let exact_k2v1 = k_aux[2 * hd..3 * hd].iter().all(|&b| b == 2.0)
+            && v_aux[2 * hd..3 * hd].iter().all(|&b| b == 1.0);
         let kp_one = u32_bytes(kp.packed_rows());
         let vp_one = u32_bytes(vp.packed_rows());
         let mut kp_all = Vec::with_capacity(max_pages * kp_one.len());
@@ -2437,17 +2548,26 @@ fn bench_metal_derived_k2v1_tg_budgets_32k_256k() {
                 let reps = if n_pages >= 16 { 4usize } else { 8 };
                 let _ = rig
                     .ctx
-                    .derived_k2v1_attn_gqa_pages_merged_timed(c, 4, n_pages, true, Some(merge), 2)
+                    .derived_k2v1_attn_gqa_pages_mode_merged_timed(
+                        c,
+                        4,
+                        n_pages,
+                        true,
+                        exact_k2v1,
+                        Some(merge),
+                        2,
+                    )
                     .expect("wb");
                 let mut tr = [0.0f64; 3];
                 for slot in &mut tr {
                     *slot = (rig
                         .ctx
-                        .derived_k2v1_attn_gqa_pages_merged_timed(
+                        .derived_k2v1_attn_gqa_pages_mode_merged_timed(
                             c,
                             4,
                             n_pages,
                             true,
+                            exact_k2v1,
                             Some(merge),
                             reps,
                         )
@@ -2459,7 +2579,7 @@ fn bench_metal_derived_k2v1_tg_budgets_32k_256k() {
                 let us = tr[1];
                 assert_eq!(read_u32(&st_buf, "budget st"), 0);
                 eprintln!(
-                    "METAL_BUDGET hd={hd:3} gqa={gqa:2} ctx={:6} budget={budget:3} s={sp:2} total={us:7.2}us f16eq={:7.2}GB/s",
+                    "METAL_BUDGET hd={hd:3} gqa={gqa:2} exact={exact_k2v1:5} ctx={:6} budget={budget:3} s={sp:2} total={us:7.2}us f16eq={:7.2}GB/s",
                     n_pages * rows,
                     (n_pages * f16_page) as f64 / 1e9 / (us / 1e6),
                 );
