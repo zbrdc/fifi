@@ -32,6 +32,7 @@ use crate::family::mem::moe_heat::MoeHeatReport;
 use crate::family::mem::resource_ledger::{PooledKvVmmTelemetryInput, ResourceLedger};
 use crate::family::project::cuda::CudaWeights;
 use crate::family::session::Kept;
+use crate::family::step::derived_attention::cuda_runtime as drv_rt;
 use crate::family::step::expert_store::CompactedExpertStore;
 use crate::family::step::moe_heat_gpu::{StepMoeHeat, routed_visit_map_and_expert_bytes};
 use crate::family::step::progressive_kv::{self as prog_kv, StepProgressiveKvCoordinator};
@@ -220,6 +221,7 @@ pub(crate) struct LoopStep<'a> {
     /// async snapshot DMA (`FIFI_STEP_PINNED_STAGE`, default ON).
     stage_owner: AsyncStageOwner,
     dormant: Option<Rc<StepDormantExecutor>>,
+    derived: drv_rt::StepDerived,
     active_dormant_session: Option<DormantSessionGuard>,
     cow_pool: Option<StepCowPool>,
     active_cow: Option<StepCowPart>,
@@ -974,6 +976,7 @@ impl<'a> LoopStep<'a> {
         if let Some(cow) = &self.cow_pool {
             cow.set_tenant_scope(scope);
         }
+        self.derived.set_tenant_scope(scope);
     }
 
     pub(crate) fn publish_cow_prefix(&self, tokens: &[u32]) {
@@ -1256,6 +1259,7 @@ impl<'a> LoopStep<'a> {
             cache_rows,
             q8_kv,
             dormant,
+            derived,
             &mut none_store,
             false,
             cache_rows,
@@ -1342,6 +1346,7 @@ impl<'a> LoopStep<'a> {
             cache_rows,
             q8_kv,
             dormant,
+            derived,
             &mut none_store,
             false,
             cache_rows,
@@ -1630,6 +1635,17 @@ impl<'a> LoopStep<'a> {
             moe_dims,
         )?;
         let kv_transform = spec.kv_transform;
+        let eligible =
+            !q8_kv && !state.has_quantized_visit() && dormant.is_none() && active_cow.is_none();
+        let derived = drv_rt::StepDerived::open(
+            &ctx,
+            &layers,
+            &attn_slot_window,
+            spec.heads_kv,
+            spec.head_dim,
+            cache_rows,
+            eligible,
+        )?;
         let _ = ctx.is_integrated();
         let _ = ctx.device_attributes_cached();
         ctx.ensure_aux_lane()?;
@@ -1690,6 +1706,7 @@ impl<'a> LoopStep<'a> {
             window_kv_scratch: None,
             stage_owner: AsyncStageOwner::new(sessions::step_pinned_stage_from_env()),
             dormant,
+            derived,
             active_dormant_session,
             cow_pool,
             active_cow,
@@ -1881,7 +1898,12 @@ impl<'a> LoopStep<'a> {
         let eval_active = crate::family::step::derived_attention::cuda_eval::is_active();
         #[cfg(not(all(test, feature = "native-cuda")))]
         let eval_active = false;
+        let (drv_seal, drv_forget, _drv_scope) = self.derived.decode_prepare(eval_active, pos);
+        if drv_forget {
+            self.forget_records();
+        }
         let use_graph = !eval_active
+            && !drv_seal
             && !self.moe_heat_disables_graph()
             && step_can_capture_graph(self.dormant.as_deref(), self.active_cow.as_ref(), pos);
         if use_graph {
@@ -1924,6 +1946,8 @@ impl<'a> LoopStep<'a> {
             self.decode_pos_override.set(None);
             res?;
         }
+        self.derived.sync();
+        drop(_drv_scope);
         self.finish_moe_heat_step(false)?;
         let (c, d) = (self.active_cow.as_mut(), self.dormant.as_deref());
         if after_decode_cow_dormant_opt(c, d, &self.ctx, &self.stream, &mut self.state, pos)? {
@@ -1948,8 +1972,10 @@ impl<'a> LoopStep<'a> {
         self.ensure_cow_writable(pos, pos + 1)?;
         self.record_tok(pos, None, embed_row)?;
         if trace.is_some() {
+            let _drv = self.derived.scope(true, Some(pos + 1));
             self.walk(&le_f32(embed_row), 1, pos, trace)?;
             self.head(0, self.dq)?;
+            self.derived.sync();
             if let Some(d) = &self.dormant {
                 d.after_decode_step(&self.ctx, &self.stream, &mut self.state, pos)?;
             }
@@ -2452,6 +2478,9 @@ impl<'a> LoopStep<'a> {
     /// stream, behind a step that is still in flight.
     pub(crate) fn reset(&mut self) -> Result<(), EngError> {
         self.finish_moe_evict_mailbox_if_armed()?;
+        if self.derived.reset() {
+            self.forget_records();
+        }
         if let Some(d) = &self.dormant {
             d.reset(&self.ctx, &self.stream, &mut self.state)?;
             self.forget_records();
@@ -2470,6 +2499,9 @@ impl<'a> LoopStep<'a> {
     /// returns to a kept state finds its rows below that position.
     pub(crate) fn reset_running(&mut self) -> Result<(), EngError> {
         self.finish_moe_evict_mailbox_if_armed()?;
+        if self.derived.reset() {
+            self.forget_records();
+        }
         if let Some(d) = &self.dormant {
             d.reset_running()?;
             self.forget_records();

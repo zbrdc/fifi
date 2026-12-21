@@ -219,6 +219,7 @@ impl LoopStep<'_> {
             m = (rows - cur).min(piece);
             let chunk_p0 = p0 + cur;
             ensure_rows(chunk_p0, m, self.cache_rows)?;
+            let _drv = self.derived.scope(true, Some(chunk_p0 + m));
             if by_tok {
                 self.ensure_cow_writable(chunk_p0, chunk_p0 + m)?;
                 let dst = self.rows.core.resid[0].range(0, m * h * F32)?;
@@ -230,9 +231,13 @@ impl LoopStep<'_> {
                         .write_at_enqueue(&self.stream, 0, &params.to_bytes())?;
                 }
                 self.visits(m, chunk_p0, None)?;
+                drop(_drv);
+                self.derived.sync();
             } else {
                 let slice = &embed_rows[cur * h..(cur + m) * h];
                 self.walk(&le_f32(slice), m, chunk_p0, None)?;
+                drop(_drv);
+                self.derived.sync();
                 if let Some(d) = &self.dormant {
                     d.note_prefill_chunk(chunk_p0, m);
                 }
@@ -302,7 +307,10 @@ impl LoopStep<'_> {
             d.expand_for_prefill(&self.ctx, &self.stream, &mut self.state, p0, embed_rows, h)?;
         }
         ensure_rows(p0, m, self.cache_rows)?;
+        let _drv = self.derived.scope(true, Some(p0 + m));
         self.walk(&le_f32(embed_rows), m, p0, None)?;
+        drop(_drv);
+        self.derived.sync();
         if let Some(d) = &self.dormant {
             d.note_prefill_chunk(p0, m);
             d.seal_prefill(&self.ctx, &self.stream, &mut self.state, p0, m)?;

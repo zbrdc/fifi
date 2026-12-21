@@ -9,6 +9,8 @@
 
 #[cfg(all(test, feature = "native-cuda"))]
 pub(crate) mod cuda_eval;
+#[cfg(feature = "native-cuda")]
+pub(crate) mod cuda_runtime;
 pub(crate) mod fast_linear;
 #[cfg(feature = "native-metal")]
 pub(crate) mod metal_runtime;

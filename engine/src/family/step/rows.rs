@@ -3344,6 +3344,33 @@ impl Device for Cuda {
                             return Ok(());
                         }
                     }
+                    #[cfg(feature = "native-cuda")]
+                    if n == 1
+                        && cache.ring == 0
+                        && cache.window.is_none()
+                        && super::derived_attention::cuda_runtime::decode_attend_one_if_active(
+                            io.ctx,
+                            io.stream,
+                            cache.slot,
+                            hq,
+                            hkv,
+                            hd,
+                            cache_rows,
+                            ld,
+                            dims.scale,
+                            has_gate,
+                            k_cache,
+                            v_cache,
+                            query,
+                            has_gate.then_some(proj),
+                            sinks,
+                            kv_len,
+                            status,
+                            attended,
+                        )?
+                    {
+                        return Ok(());
+                    }
                     // The kernel is chosen by the query heads that share a kv head.
                     let split = AttnSplit {
                         max_splits: dims.row_splits,
@@ -3865,15 +3892,28 @@ impl Device for Cuda {
                         io.ctx, io.stream, chunk_tx, cache.slot, n, hq, hd, ld, attended, proj,
                     )?;
                     #[cfg(all(test, feature = "native-cuda"))]
-                    if q8.is_none() && super::derived_attention::cuda_eval::is_active() {
-                        if cache.ring > 0 || cache.window.is_some() {
-                            return Err(EngError::BadRequest(format!(
-                                "{}: derived eval requires linear prefill caches",
-                                io.family
-                            )));
-                        }
-                        super::derived_attention::cuda_eval::after_prefill_chunk_if_active(
-                            io.stream, cache.slot, hq, hkv, hd, p0, n, k_cache, v_cache, query,
+                    let eval_handled =
+                        if q8.is_none() && super::derived_attention::cuda_eval::is_active() {
+                            if cache.ring > 0 || cache.window.is_some() {
+                                return Err(EngError::BadRequest(format!(
+                                    "{}: derived eval requires linear prefill caches",
+                                    io.family
+                                )));
+                            }
+                            super::derived_attention::cuda_eval::after_prefill_chunk_if_active(
+                                io.stream, cache.slot, hq, hkv, hd, p0, n, k_cache, v_cache, query,
+                            )?;
+                            true
+                        } else {
+                            false
+                        };
+                    #[cfg(not(all(test, feature = "native-cuda")))]
+                    let eval_handled = false;
+                    #[cfg(feature = "native-cuda")]
+                    if !eval_handled && q8.is_none() && cache.ring == 0 && cache.window.is_none() {
+                        super::derived_attention::cuda_runtime::after_prefill_chunk_if_active(
+                            io.ctx, io.stream, cache.slot, hq, hkv, hd, p0, n, k_cache, v_cache,
+                            query,
                         )?;
                     }
                     Ok(())

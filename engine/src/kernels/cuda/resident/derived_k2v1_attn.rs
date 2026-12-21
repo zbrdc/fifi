@@ -1,13 +1,5 @@
 //! Safe launch wrapper for the native CUDA code-domain `DerivedStore` `K2V1` attention reader.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "staged code-domain DerivedStore K2V1 reader pending serving integration"
-    )
-)]
-
 use std::ffi::c_int;
 
 use crate::EngError;

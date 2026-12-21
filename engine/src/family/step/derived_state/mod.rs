@@ -417,7 +417,20 @@ impl DerivedStore {
         committed: usize,
         metric: &[f64],
     ) -> Result<DerivedIdentity, DerivedError> {
-        match self.fit_inner(key, plane, committed, metric) {
+        self.fit_window(key, plane, 0, committed, metric)
+    }
+
+    /// Like [`Self::fit`], where `plane` begins at canonical row `plane_first_row` (so callers
+    /// need not mirror rows before `key.first_row` while preserving canonical `DerivedIdentity`).
+    pub(crate) fn fit_window(
+        &mut self,
+        key: PageKey,
+        plane: PlaneView<'_>,
+        plane_first_row: u64,
+        committed: usize,
+        metric: &[f64],
+    ) -> Result<DerivedIdentity, DerivedError> {
+        match self.fit_inner(key, plane, plane_first_row, committed, metric) {
             Ok(identity) => Ok(identity),
             Err(e) => {
                 self.failures += 1;
@@ -430,6 +443,7 @@ impl DerivedStore {
         &mut self,
         key: PageKey,
         plane: PlaneView<'_>,
+        plane_first_row: u64,
         committed: usize,
         metric: &[f64],
     ) -> Result<DerivedIdentity, DerivedError> {
@@ -450,7 +464,14 @@ impl DerivedStore {
             });
         };
         let (n, stride) = (plane.row_width, plane.stride);
-        let need = stride.saturating_mul(end as usize);
+        let Some(local_start) = key.first_row.checked_sub(plane_first_row) else {
+            return Err(DerivedError::Shape {
+                expected: key.first_row as usize,
+                got: plane_first_row as usize,
+            });
+        };
+        let local_end = local_start.saturating_add(key.rows as u64);
+        let need = stride.saturating_mul(local_end as usize);
         if key.rows == 0 || n == 0 || need > plane.floats.len() {
             return Err(DerivedError::Shape {
                 expected: need,
@@ -465,7 +486,8 @@ impl DerivedStore {
         }
         let head = key.kv_head * n;
         let mut rows = Vec::with_capacity(key.rows * n);
-        for r in key.first_row as usize..end as usize {
+        let _ = end;
+        for r in local_start as usize..local_end as usize {
             let row = &plane.floats[r * stride + head..r * stride + head + n];
             rows.extend_from_slice(row);
         }

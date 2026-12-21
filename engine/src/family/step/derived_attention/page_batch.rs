@@ -3,10 +3,10 @@
 //! device kernel contracts.
 
 #![cfg_attr(
-    not(test),
+    all(not(test), not(feature = "native-cuda")),
     expect(
         dead_code,
-        reason = "shared DerivedPage batch packer pending serving backend dispatch integration"
+        reason = "production caller is the CUDA LoopStep derived runtime"
     )
 )]
 

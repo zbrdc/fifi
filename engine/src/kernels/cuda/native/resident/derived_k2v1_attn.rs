@@ -7,14 +7,6 @@
 //! - Allocations outlive queued work because `inference_cuda_free` synchronizes before `cudaFree`.
 //! - All `extern "C"` declarations and `repr(C)` structs stay private to this module.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "staged code-domain DerivedStore K2V1 reader pending serving integration"
-    )
-)]
-
 use std::ffi::{c_float, c_int, c_void};
 use std::mem::{align_of, offset_of, size_of};
 
