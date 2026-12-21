@@ -543,6 +543,9 @@ mod tests {
 
         let ctx = Rc::new(CudaContext::new().expect("CUDA context"));
         let mut step = open_bolt_step(path, cells, Rc::clone(&ctx)).expect("open BoltGemmaStep");
+        if single_row {
+            step.step.set_attn_split(false);
+        }
         let t0 = Instant::now();
         if single_row {
             for (pos, &tok) in prompt[..prompt.len() - 1].iter().enumerate() {
@@ -635,5 +638,106 @@ mod tests {
             worst_kl < kl_limit,
             "BoltGemmaStep KL drifted from Bolt (single_row={single_row}): worst_kl={worst_kl} worst_abs={worst_abs} worst_rel={worst_rel}"
         );
+    }
+
+    #[test]
+    #[ignore = "requires leased CUDA and Nemotron Bolt E4B GGUF"]
+    fn bolt_gemma_step_attn_splits_speedup_sm86() {
+        use std::time::Instant;
+
+        let path = std::env::var_os("FIFI_BOLT_GGUF").expect("set FIFI_BOLT_GGUF");
+        let path = Path::new(&path);
+        let cells: usize = match std::env::var("FIFI_BOLT_CELLS") {
+            Ok(v) => v.parse().expect("FIFI_BOLT_CELLS must be a usize"),
+            Err(std::env::VarError::NotPresent) => 8192,
+            Err(err) => panic!("invalid FIFI_BOLT_CELLS: {err}"),
+        };
+        assert!(cells >= 512, "FIFI_BOLT_CELLS must be >= 512");
+        let prompt_len = (cells / 2).clamp(256, 4096);
+        let prompt: Vec<u32> = (0..prompt_len)
+            .map(|i| 2 + ((i * 37) % 1000) as u32)
+            .collect();
+        let probe_tok = 2 + ((prompt_len * 37) % 1000) as u32;
+        let iters = 16usize;
+
+        let ctx = Rc::new(CudaContext::new().expect("CUDA context"));
+        let mut step = open_bolt_step(path, cells, ctx).expect("open BoltGemmaStep");
+        let splits = step.step.attn_splits();
+        assert!(
+            splits > 1,
+            "expected split-KV active at cells={cells}, got splits={splits}"
+        );
+        step.feed_rows(&prompt, 0).expect("prefill prompt");
+        let read = |s: &BoltGemmaStep| {
+            read_logits_row(s.step.stream(), &s.step.core().logits, s.step.vocab())
+                .expect("read logits")
+        };
+        let argmax = |xs: &[f32]| -> (usize, f32) {
+            xs.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, &v)| (i, v))
+                .expect("non-empty logits")
+        };
+        let kl_div = |a: &[f32], b: &[f32]| -> f64 {
+            let softmax = |xs: &[f32]| -> Vec<f64> {
+                let top = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f64> = xs.iter().map(|&x| f64::from(x - top).exp()).collect();
+                let sum: f64 = exps.iter().sum();
+                exps.into_iter().map(|e| e / sum).collect()
+            };
+            let (p, q) = (softmax(a), softmax(b));
+            p.iter()
+                .zip(&q)
+                .filter(|(p, _)| **p > 0.0)
+                .map(|(p, q)| p * (p / q.max(1e-300)).ln())
+                .sum()
+        };
+
+        // Warm both kernel routes and compare logits at the exact same KV position.
+        step.step.set_attn_split(false);
+        step.decode_to_logits(probe_tok, prompt_len)
+            .expect("warmup unsplit");
+        let unsplit = read(&step);
+        step.step.set_attn_split(true);
+        step.decode_to_logits(probe_tok, prompt_len)
+            .expect("warmup split");
+        let split = read(&step);
+
+        let mut max_abs = 0.0f64;
+        for (&x, &y) in unsplit.iter().zip(&split) {
+            assert!(x.is_finite() && y.is_finite(), "non-finite logit");
+            max_abs = max_abs.max((f64::from(x) - f64::from(y)).abs());
+        }
+        let kl = kl_div(&unsplit, &split);
+        let (ta, va) = argmax(&unsplit);
+        let (tb, vb) = argmax(&split);
+
+        step.step.set_attn_split(false);
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            step.decode_to_logits(probe_tok, prompt_len)
+                .expect("timed unsplit");
+        }
+        step.step.stream().synchronize().expect("sync unsplit");
+        let unsplit_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        step.step.set_attn_split(true);
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            step.decode_to_logits(probe_tok, prompt_len)
+                .expect("timed split");
+        }
+        step.step.stream().synchronize().expect("sync split");
+        let split_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        println!(
+            "BOLT_SPLIT_BENCH path={} cells={cells} prompt={prompt_len} splits={splits} \
+             unsplit_ms_tok={unsplit_ms:.2} split_ms_tok={split_ms:.2} \
+             top={ta}({va:.4})/{tb}({vb:.4}) kl={kl:.4e} max_abs={max_abs:.4e} \
+             note=on_device_logits_no_d2h_includes_check_status",
+            path.display()
+        );
+        assert!(kl < 1e-2, "split-KV KL drifted: kl={kl} max_abs={max_abs}");
     }
 }

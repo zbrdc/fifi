@@ -1620,3 +1620,26 @@ fn ple_and_shared_kv_match_reference() {
         2e-2,
     );
 }
+
+#[test]
+fn attn_split_tuning_and_part_budget_scale_by_head_count() {
+    use super::step::{attn_part_bytes_for, attn_split_tuned_for_heads};
+    use crate::capability::tuning::attention_splits;
+    // Bolt E4B (8 q heads) and Gemma 4 31B-it (32 q heads) both target 256 blocks / 32.1 MiB on 82 SMs.
+    let bolt_tuned = attn_split_tuned_for_heads(8);
+    let g31b_tuned = attn_split_tuned_for_heads(32);
+    assert_eq!(bolt_tuned, 32);
+    assert_eq!(g31b_tuned, 8);
+    assert_eq!(attention_splits(bolt_tuned, 82), 32);
+    assert_eq!(attention_splits(g31b_tuned, 82), 8);
+    assert_eq!(attention_splits(bolt_tuned, 32), 13);
+    assert_eq!(
+        attn_part_bytes_for(CHUNK, 8, bolt_tuned, 512).unwrap(),
+        33_685_504
+    );
+    assert_eq!(
+        attn_part_bytes_for(CHUNK, 32, g31b_tuned, 512).unwrap(),
+        33_685_504
+    );
+    assert!(attn_part_bytes_for(usize::MAX, 8, 32, 512).is_err());
+}

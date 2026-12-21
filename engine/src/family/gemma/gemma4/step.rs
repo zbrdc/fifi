@@ -26,7 +26,11 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::FAMILY;
+use super::resident::bolt::{
+    ATTN_SPLIT_MAX, ATTN_SPLIT_MIN_KEYS, ATTN_SPLITS_VAR, attn_split_wanted,
+};
 use crate::EngError;
+use crate::capability::tuning::attention_splits_or_env;
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::kv_ring::{KvRing, ring_cells};
 use crate::family::project::cuda::CudaWeights;
@@ -46,7 +50,9 @@ use crate::family::step::scratch::{Alloc, Core, OnDevice, Widths};
 use crate::family::step::state::State;
 use crate::family::step::tail::{f32_bytes, f32_values};
 use crate::family::step::walk::{self, Half, Visits};
-use crate::kernels::cuda::resident::attn_decode_gemma::{AttnDecodeGemmaCall, admit_gemma_heads};
+use crate::kernels::cuda::resident::attn_decode_gemma::{
+    AttnDecodeGemmaCall, AttnDecodeGemmaSplit, admit_gemma_heads,
+};
 use crate::kernels::cuda::resident::embed::EmbedNativeCall;
 use crate::kernels::cuda::resident::kv8_append::{
     GROUP, Kv8CodeScale, Kv8Data, Kv8Shape, MAX_DECODE_ROWS,
@@ -336,10 +342,41 @@ pub(crate) struct GemmaStep {
     act_q8: DeviceBuffer,
     /// Optional per-layer input block (Bolt E4B) executed inside `Model::enter` / `input_rows`.
     ple: Option<GemmaPle>,
+    /// Split-KV partial buffer sized for `CHUNK * max_heads * attn_splits * (2 + max_head_dim)`,
+    /// allocated only when `cells > ATTN_SPLIT_MIN_KEYS` and splits are enabled.
+    attn_part: Option<DeviceBuffer>,
+    /// Active maximum split count per query head (scaled by device multiprocessor count).
+    attn_splits: usize,
+    /// Runtime gate for split-KV attention (defaults true when `attn_part` is allocated; disabled
+    /// automatically when `exact` is true or in matched-route parity checks).
+    attn_split_on: Cell<bool>,
     /// Whether the projections take their f32 routes.
     exact: Cell<bool>,
     /// The rows of every chunk whose residual a tap records, and those residuals.
     trace: RefCell<Option<(usize, Vec<Vec<f32>>)>>,
+}
+
+/// Target split-KV blocks across query heads (matching Bolt's 8 heads x 32 splits = 256 on 82 SMs),
+/// capped at [`ATTN_SPLIT_MAX`] per head so wide-head models (e.g. 32 heads) keep 32.1 MiB scratch
+/// on 82 SMs (`head_dim = 512`, `CHUNK = 64`).
+pub(super) const ATTN_SPLIT_TARGET_BLOCKS: usize = 256;
+
+pub(super) fn attn_split_tuned_for_heads(max_heads: usize) -> usize {
+    (ATTN_SPLIT_TARGET_BLOCKS / max_heads.max(1)).clamp(1, ATTN_SPLIT_MAX)
+}
+
+/// Byte size of the `attn_decode_gemma` split partial buffer for `(rows, max_heads, max_splits, head_dim)`.
+pub(super) fn attn_part_bytes_for(
+    rows: usize,
+    max_heads: usize,
+    max_splits: usize,
+    head_dim: usize,
+) -> Result<usize, EngError> {
+    rows.checked_mul(max_heads)
+        .and_then(|v| v.checked_mul(max_splits))
+        .and_then(|v| v.checked_mul(2usize.checked_add(head_dim)?))
+        .and_then(|v| v.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| Geometry::refuse("attention split partial buffer overflows"))
 }
 
 /// The step IO of `weights` over the scratch of `core`.
@@ -489,6 +526,21 @@ impl GemmaStep {
                 GemmaPle::new(family, &io, cfg)
             })
             .transpose()?;
+        let max_heads = geometry.layers.iter().map(|a| a.heads).max().unwrap_or(0);
+        let want_split = attn_split_wanted()?;
+        let (attn_part, attn_splits) = if want_split && cells > ATTN_SPLIT_MIN_KEYS {
+            let tuned = attn_split_tuned_for_heads(max_heads);
+            let sms = ctx.device_multiprocessors()?;
+            let splits = attention_splits_or_env(ATTN_SPLITS_VAR, tuned, sms as u32)?;
+            if splits > 1 {
+                let bytes = attn_part_bytes_for(CHUNK, max_heads, splits, head_dim)?;
+                (Some(a.zeroed(bytes)?), splits)
+            } else {
+                (None, 1)
+            }
+        } else {
+            (None, 1)
+        };
         // `a` borrows `ctx` for the scratch in the literal.
         let ctx_copy = Rc::clone(&ctx);
         Ok(Self {
@@ -520,6 +572,9 @@ impl GemmaStep {
             act: floats(CHUNK * ffn)?,
             act_q8: a.zeroed(q8(ffn, CHUNK))?,
             ple,
+            attn_split_on: Cell::new(attn_part.is_some()),
+            attn_part,
+            attn_splits,
             exact: Cell::new(false),
             trace: RefCell::new(None),
         })
@@ -898,6 +953,20 @@ impl GemmaStep {
             }
         }
 
+        let split = if !self.exact.get()
+            && self.attn_split_on.get()
+            && p0.saturating_add(n) > ATTN_SPLIT_MIN_KEYS
+            && let Some(part) = &self.attn_part
+        {
+            let bytes = attn_part_bytes_for(n, heads, self.attn_splits, d)?;
+            Some(AttnDecodeGemmaSplit {
+                part: part.range(0, bytes)?,
+                max_splits: self.attn_splits,
+                min_keys: ATTN_SPLIT_MIN_KEYS,
+            })
+        } else {
+            None
+        };
         io.ctx.attn_decode_gemma(
             io.stream,
             AttnDecodeGemmaCall {
@@ -918,7 +987,7 @@ impl GemmaStep {
                 ring: self.rings[slot].kernel_ring(self.cells),
                 // The model scores `q . k` under no scaling.
                 scale: 1.0,
-                split: None,
+                split,
             },
         )?;
 
@@ -968,6 +1037,20 @@ impl GemmaStep {
     #[cfg(test)]
     pub(crate) fn kv_prefix(&self) -> usize {
         self.kv_prefix
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_attn_split(&self, on: bool) {
+        self.attn_split_on.set(on && self.attn_part.is_some());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attn_splits(&self) -> usize {
+        if self.attn_split_on.get() && !self.exact.get() {
+            self.attn_splits
+        } else {
+            1
+        }
     }
 
     fn record_trace(&self) -> Result<(), EngError> {
