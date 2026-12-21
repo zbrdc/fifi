@@ -39,6 +39,8 @@ use crate::family::engine_announce::{ContextBudget, plan_context};
 use crate::family::kv_disk::SharedDiskBudget;
 use crate::family::kv_format::{KvFormat, KvRowShape, KvTransformMeta};
 use crate::kernels::cuda::PinnedPingPong;
+#[cfg(test)]
+use crate::kernels::cuda::TimingEvent;
 use crate::kernels::cuda::prefill::attn_prefill::{
     AttnKvStorage, AttnPrefillCall, AttnPrefillSegment, AttnPrefillShape, CPF_ATTN_MIN_KEYS,
     CPF_ATTN_PART_CAP, CPF_ATTN_Q_TILE, CpfAttnGeometry, CpfAttnPlan, CpfAttnSplit,
@@ -418,6 +420,158 @@ impl DormantStepReport {
 
 const MAX_RECALL_SAMPLES: usize = 4096;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrefillGpuSpanKind {
+    Prep,
+    Kv8,
+    Sketch,
+    LinearAttn,
+    Select,
+    WaveWait,
+    WavePart,
+    WaveMerge,
+    WaveCombine,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PrefillGpuBreakdown {
+    pub(crate) prep_us: f64,
+    pub(crate) kv8_us: f64,
+    pub(crate) sketch_us: f64,
+    pub(crate) linear_attn_us: f64,
+    pub(crate) select_gpu_us: f64,
+    pub(crate) wave_wait_us: f64,
+    pub(crate) wave_part_us: f64,
+    pub(crate) wave_merge_us: f64,
+    pub(crate) wave_combine_us: f64,
+    pub(crate) kv8_launches: u64,
+    pub(crate) wave_launches: u64,
+    pub(crate) dropped_spans: u64,
+}
+
+#[cfg(test)]
+impl PrefillGpuBreakdown {
+    pub(crate) fn wave_total_gpu_us(&self) -> f64 {
+        self.wave_wait_us + self.wave_part_us + self.wave_merge_us + self.wave_combine_us
+    }
+
+    pub(crate) fn total_gpu_us(&self) -> f64 {
+        self.prep_us
+            + self.kv8_us
+            + self.sketch_us
+            + self.linear_attn_us
+            + self.select_gpu_us
+            + self.wave_total_gpu_us()
+    }
+}
+
+#[cfg(test)]
+struct PrefillGpuSpan {
+    kind: PrefillGpuSpanKind,
+    start_idx: usize,
+    end_idx: Option<usize>,
+}
+
+#[cfg(test)]
+struct PrefillGpuMarks {
+    events: Vec<TimingEvent>,
+    spans: Vec<PrefillGpuSpan>,
+    next_event: usize,
+    kv8_launches: u64,
+    wave_launches: u64,
+    dropped_spans: u64,
+}
+
+#[cfg(test)]
+impl PrefillGpuMarks {
+    fn new(ctx: &CudaContext, max_spans: usize) -> Result<Self, EngError> {
+        let cap = max_spans
+            .checked_mul(2)
+            .ok_or_else(|| bad_request("prefill GPU timing span capacity overflow"))?;
+        let mut events = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            events.push(ctx.event_timing()?);
+        }
+        Ok(Self {
+            events,
+            spans: Vec::with_capacity(max_spans),
+            next_event: 0,
+            kv8_launches: 0,
+            wave_launches: 0,
+            dropped_spans: 0,
+        })
+    }
+
+    fn record_start(
+        &mut self,
+        stream: &DeviceStream,
+        kind: PrefillGpuSpanKind,
+    ) -> Result<Option<usize>, EngError> {
+        if self.next_event + 2 > self.events.len() {
+            self.dropped_spans = self.dropped_spans.saturating_add(1);
+            return Ok(None);
+        }
+        let start_idx = self.next_event;
+        self.next_event += 2;
+        stream.record_timing(&self.events[start_idx])?;
+        let span_idx = self.spans.len();
+        self.spans.push(PrefillGpuSpan {
+            kind,
+            start_idx,
+            end_idx: None,
+        });
+        Ok(Some(span_idx))
+    }
+
+    fn record_end(&mut self, stream: &DeviceStream, span: Option<usize>) -> Result<(), EngError> {
+        let Some(idx) = span else {
+            return Ok(());
+        };
+        let end_idx = self.spans[idx].start_idx + 1;
+        stream.record_timing(&self.events[end_idx])?;
+        self.spans[idx].end_idx = Some(end_idx);
+        Ok(())
+    }
+
+    fn drain(&mut self, stream: &DeviceStream) -> Result<PrefillGpuBreakdown, EngError> {
+        let mut out = PrefillGpuBreakdown {
+            kv8_launches: self.kv8_launches,
+            wave_launches: self.wave_launches,
+            dropped_spans: self.dropped_spans,
+            ..Default::default()
+        };
+        if !self.spans.is_empty() {
+            stream.synchronize()?;
+            for span in &self.spans {
+                let Some(end_idx) = span.end_idx else {
+                    continue;
+                };
+                let us =
+                    f64::from(self.events[span.start_idx].elapsed_ms_since(&self.events[end_idx])?)
+                        * 1_000.0;
+                match span.kind {
+                    PrefillGpuSpanKind::Prep => out.prep_us += us,
+                    PrefillGpuSpanKind::Kv8 => out.kv8_us += us,
+                    PrefillGpuSpanKind::Sketch => out.sketch_us += us,
+                    PrefillGpuSpanKind::LinearAttn => out.linear_attn_us += us,
+                    PrefillGpuSpanKind::Select => out.select_gpu_us += us,
+                    PrefillGpuSpanKind::WaveWait => out.wave_wait_us += us,
+                    PrefillGpuSpanKind::WavePart => out.wave_part_us += us,
+                    PrefillGpuSpanKind::WaveMerge => out.wave_merge_us += us,
+                    PrefillGpuSpanKind::WaveCombine => out.wave_combine_us += us,
+                }
+            }
+        }
+        self.spans.clear();
+        self.next_event = 0;
+        self.kv8_launches = 0;
+        self.wave_launches = 0;
+        self.dropped_spans = 0;
+        Ok(out)
+    }
+}
+
 #[derive(Default)]
 struct DormantTelemetry {
     blocks_demoted: u64,
@@ -724,6 +878,10 @@ pub(crate) struct StepDormantExecutor {
     force_adaptive_next: Cell<bool>,
     #[cfg(test)]
     last_sparse_prefill_selected: RefCell<Vec<usize>>,
+    #[cfg(test)]
+    prefill_timing_armed: Cell<bool>,
+    #[cfg(test)]
+    prefill_gpu_marks: RefCell<Option<PrefillGpuMarks>>,
     telemetry: RefCell<DormantTelemetry>,
     expand_hot_blocks: usize,
     select_every: usize,
@@ -1342,6 +1500,10 @@ impl StepDormantExecutor {
             force_adaptive_next: Cell::new(true),
             #[cfg(test)]
             last_sparse_prefill_selected: RefCell::new(Vec::new()),
+            #[cfg(test)]
+            prefill_timing_armed: Cell::new(false),
+            #[cfg(test)]
+            prefill_gpu_marks: RefCell::new(None),
             telemetry: RefCell::new(DormantTelemetry::default()),
             expand_hot_blocks,
             select_every,
@@ -2964,6 +3126,7 @@ impl StepDormantExecutor {
         };
         let k_rows = q8_cfg.k_rows.range(0, n * hkv * hd * 4)?;
         let v_rows = q8_cfg.v_rows.range(0, n * hkv * hd * 4)?;
+        let s_prep = self.mark_prefill_start(io.stream, PrefillGpuSpanKind::Prep)?;
         io.ctx.attn_prep_chunk(
             io.stream,
             AttnPrepChunkCall {
@@ -2988,6 +3151,7 @@ impl StepDormantExecutor {
                 inv_freq,
             },
         )?;
+        self.mark_prefill_end(io.stream, s_prep)?;
         let (hot_cells, hot_scales_offset) = {
             let compact = self.compact.borrow();
             let cs = &compact
@@ -2996,6 +3160,7 @@ impl StepDormantExecutor {
                 [cache.slot];
             (cs.hot_cells, cs.scales_offset)
         };
+        let s_kv8 = self.mark_prefill_start(io.stream, PrefillGpuSpanKind::Kv8)?;
         self.append_chunk_into_bounded_hot_pool(
             io.ctx,
             io.stream,
@@ -3007,7 +3172,10 @@ impl StepDormantExecutor {
             k_rows,
             v_rows,
         )?;
+        self.mark_prefill_end(io.stream, s_kv8)?;
+        let s_sketch = self.mark_prefill_start(io.stream, PrefillGpuSpanKind::Sketch)?;
         self.sketch_chunk(io.ctx, io.stream, cache.slot, k_rows, p0, n)?;
+        self.mark_prefill_end(io.stream, s_sketch)?;
         let visible_end = p0 + n;
         if self.is_linear_hot_prefix(cache.slot, visible_end) {
             let code_bytes = hot_cells * hkv * hd;
@@ -3027,7 +3195,8 @@ impl StepDormantExecutor {
                 0,
                 sm_count,
             )?;
-            return io.ctx.attn_prefill(
+            let s_lin = self.mark_prefill_start(io.stream, PrefillGpuSpanKind::LinearAttn)?;
+            io.ctx.attn_prefill(
                 io.stream,
                 AttnPrefillCall {
                     storage: AttnKvStorage::Q8Affine {
@@ -3063,7 +3232,9 @@ impl StepDormantExecutor {
                     out: attended,
                     status: None,
                 },
-            );
+            )?;
+            self.mark_prefill_end(io.stream, s_lin)?;
+            return Ok(());
         }
         self.run_bounded_prefill_waves(
             io, dims, cache, bounded, ld, n, p0, has_gate, proj, query, part, attended,
@@ -3330,6 +3501,7 @@ impl StepDormantExecutor {
                     let bt = self.config.block_tokens;
                     let page_blocks = (page_cells / bt).max(1);
                     let t_sel = Instant::now();
+                    let s_sel = self.mark_prefill_start(io.stream, PrefillGpuSpanKind::Select)?;
                     let selected_past = self.sparse_prefill_select_past(
                         io,
                         dims,
@@ -3340,6 +3512,7 @@ impl StepDormantExecutor {
                         batch_p0,
                         batch_len,
                     )?;
+                    self.mark_prefill_end(io.stream, s_sel)?;
                     self.telemetry
                         .borrow_mut()
                         .record_prefill_select(t_sel.elapsed().as_nanos() as u64);
@@ -3467,11 +3640,16 @@ impl StepDormantExecutor {
                             }
                         }
 
+                        let s_wait =
+                            self.mark_prefill_start(io.stream, PrefillGpuSpanKind::WaveWait)?;
                         io.stream.wait(&bounded.stage_copy_done[cur])?;
+                        self.mark_prefill_end(io.stream, s_wait)?;
                         let next_prefetch = if group + 1 < num_waves {
                             let nxt = (group + 1) & 1;
                             let nxt_wave = wave_plan[group + 1];
                             // Enqueue GPU wave `group` first so wave `group + 1` CPU pack + H2D/NVMe runs concurrently.
+                            let s_part =
+                                self.mark_prefill_start(io.stream, PrefillGpuSpanKind::WavePart)?;
                             io.ctx.attn_prefill_part(
                                 io.stream,
                                 make_call(cur)?,
@@ -3481,9 +3659,15 @@ impl StepDormantExecutor {
                                     part_index: usize::from(group > 0),
                                 },
                             )?;
+                            self.mark_prefill_end(io.stream, s_part)?;
+                            self.note_prefill_wave_launch();
                             if group > 0 {
+                                let s_merge = self
+                                    .mark_prefill_start(io.stream, PrefillGpuSpanKind::WaveMerge)?;
                                 io.ctx
                                     .attn_prefill_merge(io.stream, make_call(cur)?, 0, 1)?;
+                                self.mark_prefill_end(io.stream, s_merge)?;
+                                self.note_prefill_wave_launch();
                             }
                             io.stream.record(&bounded.stage_compute_done[cur])?;
                             let mut in_use = bounded.stage_in_use.get();
@@ -3497,6 +3681,8 @@ impl StepDormantExecutor {
                                 &mut committed_nvme_stats,
                             )?
                         } else {
+                            let s_part =
+                                self.mark_prefill_start(io.stream, PrefillGpuSpanKind::WavePart)?;
                             io.ctx.attn_prefill_part(
                                 io.stream,
                                 make_call(cur)?,
@@ -3506,6 +3692,8 @@ impl StepDormantExecutor {
                                     part_index: usize::from(group > 0),
                                 },
                             )?;
+                            self.mark_prefill_end(io.stream, s_part)?;
+                            self.note_prefill_wave_launch();
                             io.stream.record(&bounded.stage_compute_done[cur])?;
                             let mut in_use = bounded.stage_in_use.get();
                             in_use[cur] = true;
@@ -3515,8 +3703,12 @@ impl StepDormantExecutor {
                         cur_prefetch = next_prefetch;
                     }
                     let last_cur = (num_waves - 1) & 1;
+                    let s_comb =
+                        self.mark_prefill_start(io.stream, PrefillGpuSpanKind::WaveCombine)?;
                     io.ctx
                         .attn_prefill_combine(io.stream, make_call(last_cur)?)?;
+                    self.mark_prefill_end(io.stream, s_comb)?;
+                    self.note_prefill_wave_launch();
                     self.telemetry
                         .borrow_mut()
                         .record_prefill_waves(t_waves.elapsed().as_nanos() as u64);
@@ -3603,6 +3795,7 @@ impl StepDormantExecutor {
                 },
                 phys_pos,
             )?;
+            self.note_prefill_kv8_launch();
             cur = run_end;
         }
         Ok(())
@@ -7120,6 +7313,111 @@ impl StepDormantExecutor {
     }
 
     /// Returns aggregate `(direct_nvme_read_bytes, page_cache_read_bytes, read_requests, io_ns, verify_ns, direct_io_active)` across all stages.
+    #[cfg(test)]
+    pub(crate) fn arm_prefill_gpu_timing(
+        &self,
+        ctx: &CudaContext,
+        max_spans: usize,
+    ) -> Result<(), EngError> {
+        if max_spans == 0 {
+            *self.prefill_gpu_marks.borrow_mut() = None;
+            self.prefill_timing_armed.set(false);
+            return Ok(());
+        }
+        let marks = PrefillGpuMarks::new(ctx, max_spans)?;
+        *self.prefill_gpu_marks.borrow_mut() = Some(marks);
+        self.prefill_timing_armed.set(true);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_prefill_gpu_timings(
+        &self,
+        stream: &DeviceStream,
+    ) -> Result<PrefillGpuBreakdown, EngError> {
+        let mut guard = self.prefill_gpu_marks.borrow_mut();
+        match guard.as_mut() {
+            Some(marks) => marks.drain(stream),
+            None => Ok(PrefillGpuBreakdown::default()),
+        }
+    }
+
+    #[cfg(test)]
+    fn mark_prefill_start(
+        &self,
+        stream: &DeviceStream,
+        kind: PrefillGpuSpanKind,
+    ) -> Result<Option<usize>, EngError> {
+        if !self.prefill_timing_armed.get() {
+            return Ok(None);
+        }
+        let mut guard = self.prefill_gpu_marks.borrow_mut();
+        match guard.as_mut() {
+            Some(marks) => marks.record_start(stream, kind),
+            None => Ok(None),
+        }
+    }
+
+    #[cfg(not(test))]
+    #[inline]
+    fn mark_prefill_start(
+        &self,
+        _stream: &DeviceStream,
+        _kind: PrefillGpuSpanKind,
+    ) -> Result<Option<usize>, EngError> {
+        Ok(None)
+    }
+
+    #[cfg(test)]
+    fn mark_prefill_end(&self, stream: &DeviceStream, span: Option<usize>) -> Result<(), EngError> {
+        if span.is_none() {
+            return Ok(());
+        }
+        let mut guard = self.prefill_gpu_marks.borrow_mut();
+        match guard.as_mut() {
+            Some(marks) => marks.record_end(stream, span),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(not(test))]
+    #[inline]
+    fn mark_prefill_end(
+        &self,
+        _stream: &DeviceStream,
+        _span: Option<usize>,
+    ) -> Result<(), EngError> {
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn note_prefill_kv8_launch(&self) {
+        if !self.prefill_timing_armed.get() {
+            return;
+        }
+        if let Some(marks) = self.prefill_gpu_marks.borrow_mut().as_mut() {
+            marks.kv8_launches = marks.kv8_launches.saturating_add(1);
+        }
+    }
+
+    #[cfg(not(test))]
+    #[inline]
+    fn note_prefill_kv8_launch(&self) {}
+
+    #[cfg(test)]
+    fn note_prefill_wave_launch(&self) {
+        if !self.prefill_timing_armed.get() {
+            return;
+        }
+        if let Some(marks) = self.prefill_gpu_marks.borrow_mut().as_mut() {
+            marks.wave_launches = marks.wave_launches.saturating_add(1);
+        }
+    }
+
+    #[cfg(not(test))]
+    #[inline]
+    fn note_prefill_wave_launch(&self) {}
+
     #[cfg(test)]
     pub(crate) fn nvme_read_telemetry(&self) -> (u64, u64, u64, u64, u64, bool) {
         let stages = self.stages.borrow();
@@ -13980,6 +14278,8 @@ mod tests {
                 cow: None,
             };
             let mut last_out = vec![0u8; prefill_chunk * hq * hd * 4];
+            exec.arm_prefill_gpu_timing(&ctx, 1024)
+                .expect("arm prefill gpu timing");
             for p0 in (0..cap).step_by(prefill_chunk) {
                 let mut bytes = Vec::with_capacity(prefill_chunk * ld * 4);
                 for &v in &all_proj[p0 * ld..(p0 + prefill_chunk) * ld] {
@@ -14005,6 +14305,60 @@ mod tests {
                 )
                 .expect("rotary_chunk_bounded");
                 exec.note_prefill_chunk(p0, prefill_chunk);
+            }
+            let gpu_timing = exec
+                .drain_prefill_gpu_timings(&stream)
+                .expect("drain prefill gpu timing");
+            assert_eq!(
+                gpu_timing.dropped_spans, 0,
+                "prefill gpu timing dropped spans tag={tag:#x}"
+            );
+            assert!(
+                gpu_timing.kv8_launches > 0
+                    && gpu_timing.wave_launches > 0
+                    && gpu_timing.prep_us >= 0.0
+                    && gpu_timing.kv8_us >= 0.0
+                    && gpu_timing.wave_total_gpu_us() > 0.0,
+                "expected non-zero GPU timing breakdown tag={tag:#x} sp={sparse_prefill} bs={block_sketch}: {gpu_timing:?}"
+            );
+            eprintln!(
+                "PREFILL_GPU_TIMING tag={tag:#x} sp={sparse_prefill} bs={block_sketch} nvme={hybrid_nvme} prep_us={:.2} kv8_us={:.2} sketch_us={:.2} linear_us={:.2} select_gpu_us={:.2} wait_us={:.2} part_us={:.2} merge_us={:.2} combine_us={:.2} total_gpu_us={:.2} kv8_n={} wave_n={}",
+                gpu_timing.prep_us,
+                gpu_timing.kv8_us,
+                gpu_timing.sketch_us,
+                gpu_timing.linear_attn_us,
+                gpu_timing.select_gpu_us,
+                gpu_timing.wave_wait_us,
+                gpu_timing.wave_part_us,
+                gpu_timing.wave_merge_us,
+                gpu_timing.wave_combine_us,
+                gpu_timing.total_gpu_us(),
+                gpu_timing.kv8_launches,
+                gpu_timing.wave_launches,
+            );
+            if !sparse_prefill && tag == 0xb1 {
+                exec.arm_prefill_gpu_timing(&ctx, 1)
+                    .expect("arm cap=1 prefill gpu timing");
+                let first = exec
+                    .mark_prefill_start(&stream, PrefillGpuSpanKind::Prep)
+                    .expect("mark first span");
+                assert!(first.is_some());
+                exec.mark_prefill_end(&stream, first)
+                    .expect("end first span");
+                let second = exec
+                    .mark_prefill_start(&stream, PrefillGpuSpanKind::Kv8)
+                    .expect("mark overflow span");
+                assert!(second.is_none());
+                let capped = exec
+                    .drain_prefill_gpu_timings(&stream)
+                    .expect("drain capped");
+                assert_eq!(capped.dropped_spans, 1);
+                exec.arm_prefill_gpu_timing(&ctx, 0)
+                    .expect("disarm prefill gpu timing");
+                let disarmed = exec
+                    .drain_prefill_gpu_timings(&stream)
+                    .expect("drain disarmed");
+                assert_eq!(disarmed, PrefillGpuBreakdown::default());
             }
             out_buf
                 .read_at(&stream, 0, &mut last_out)
