@@ -2055,11 +2055,11 @@ fn read_probe_cache(
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-fn write_probe_cache_record(dir: &Path, payload: &DirectProbeCache) {
+fn write_probe_cache_record(dir: &Path, payload: &DirectProbeCache) -> bool {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let Ok(bytes) = serde_json::to_vec(payload) else {
-        return;
+        return false;
     };
     let tmp = dir.join(format!(".direct-probe-cache.tmp-{}", std::process::id()));
     let wrote = (|| -> std::io::Result<()> {
@@ -2072,11 +2072,14 @@ fn write_probe_cache_record(dir: &Path, payload: &DirectProbeCache) {
         file.write_all(&bytes)?;
         drop(file);
         std::fs::rename(&tmp, dir.join(PROBE_CACHE_FILE))?;
+        #[cfg(test)]
+        TEST_PROFILE_PUBLICATIONS.set(TEST_PROFILE_PUBLICATIONS.get() + 1);
         Ok(())
     })();
     if wrote.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
+    wrote.is_ok()
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
@@ -2578,6 +2581,7 @@ type TestProbeFuncs = (ProbeHookFn, ProbeHookFn);
 
 #[cfg(test)]
 thread_local! {
+    static TEST_PROFILE_PUBLICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Optional synthetic `probe_rate` (`bytes/sec`) injected for deterministic `#[cfg(test)]` runs.
     static TEST_PROBE_RATE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
     /// Optional synthetic `(verify_sector, full_probe)` hooks injected for deterministic cache-policy
@@ -3056,7 +3060,8 @@ impl KvDisk {
 
     /// Persists an observed verified read+landing throughput EWMA (`bytes/sec`), deviation EWMA,
     /// and empirical P95 slow-tail rate into the device-scoped profile. Also stores max observed
-    /// payload size and degradation streak. Debounced to avoid write amplification.
+    /// payload size and degradation streak. Debounced to avoid write amplification. Returns true
+    /// on publication.
     pub(crate) fn record_observed_read_bps(
         &self,
         read_bps: f64,
@@ -3064,11 +3069,12 @@ impl KvDisk {
         read_p95_bps: Option<f64>,
         read_max_bytes: u64,
         degraded_streak: u32,
-    ) {
+        invalidate_probe: bool,
+    ) -> bool {
         #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
         {
             if !read_bps.is_finite() || read_bps < WRITE_RATE_FLOOR {
-                return;
+                return false;
             }
             let effective_bps = (!self.is_runtime_degraded()).then_some(read_bps);
             let next_limit = read_worker_limit(
@@ -3080,11 +3086,11 @@ impl KvDisk {
                 .read_max_workers
                 .store(next_limit, Ordering::Relaxed);
             if self.synthetic_probe {
-                return;
+                return false;
             }
             let ttl = probe_cache_ttl_secs();
             if ttl == 0 {
-                return;
+                return false;
             }
             let now_inst = Instant::now();
             {
@@ -3104,7 +3110,7 @@ impl KvDisk {
                     }
                 };
                 if !should_write {
-                    return;
+                    return false;
                 }
                 let prev_write = guard.as_ref().and_then(|p| p.write_bps);
                 *guard = Some(LastProfileWrite {
@@ -3116,7 +3122,7 @@ impl KvDisk {
             }
             let now = now_unix_secs();
             let Some((dev, ino)) = dir_dev_ino(&self.dir) else {
-                return;
+                return false;
             };
             let mut record = read_probe_cache_raw(&self.dir).unwrap_or(DirectProbeCache {
                 v: PROBE_CACHE_VERSION,
@@ -3152,20 +3158,27 @@ impl KvDisk {
             record.read_samples = record.read_samples.saturating_add(1);
             record.read_ts = now;
             record.degraded_streak = degraded_streak;
-            if self.is_runtime_degraded() {
+            if invalidate_probe {
+                record.ts = 0;
+            }
+            if invalidate_probe || self.is_runtime_degraded() {
                 record.healthy = false;
                 record.degraded_ts = now;
             }
-            write_probe_cache_record(&self.dir, &record);
+            write_probe_cache_record(&self.dir, &record)
         }
         #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-        let _ = (
-            read_bps,
-            read_dev_bps,
-            read_p95_bps,
-            read_max_bytes,
-            degraded_streak,
-        );
+        {
+            let _ = (
+                read_bps,
+                read_dev_bps,
+                read_p95_bps,
+                read_max_bytes,
+                degraded_streak,
+                invalidate_probe,
+            );
+            false
+        }
     }
 
     /// Persists an observed sustained KV save throughput sample (`bytes/sec`) into the device

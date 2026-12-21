@@ -2464,7 +2464,9 @@ fn runtime_degradation_updates_running_estimator_and_invalidates_probe_cache() {
     // 2. Second consecutive slow read = sustained degradation: faster EWMA drop,
     //    runtime_degraded=true (concurrency steps down to 1), and persisted healthy seed
     //    invalidated (healthy=false, ts=0) while preserving learned read_bps!
+    TEST_PROFILE_PUBLICATIONS.set(0);
     disk.record_read_sample(sample_bytes, 1_000.0);
+    assert_eq!(TEST_PROFILE_PUBLICATIONS.get(), 1);
     let degraded_est = disk.estimate_read_ms(sample_bytes);
     assert!(
         degraded_est > blip_est * 1.4,
@@ -5154,6 +5156,7 @@ fn striped_read_and_dedup_probe() {
                 None,
                 stats.bytes,
                 0,
+                false,
             );
         }
     }
@@ -5444,6 +5447,7 @@ fn dynamic_read_worker_limit_upgrades_and_degrades_with_observed_read_bps() {
             None,
             256 << 20,
             0,
+            false,
         );
         assert_eq!(
             cache.shared.read_max_workers.load(Ordering::Relaxed),
@@ -5456,6 +5460,7 @@ fn dynamic_read_worker_limit_upgrades_and_degrades_with_observed_read_bps() {
             None,
             256 << 20,
             0,
+            false,
         );
         assert_eq!(
             cache.shared.read_max_workers.load(Ordering::Relaxed),
@@ -5468,6 +5473,7 @@ fn dynamic_read_worker_limit_upgrades_and_degrades_with_observed_read_bps() {
             None,
             256 << 20,
             0,
+            false,
         );
         assert_eq!(
             cache.shared.read_max_workers.load(Ordering::Relaxed),
@@ -5480,6 +5486,7 @@ fn dynamic_read_worker_limit_upgrades_and_degrades_with_observed_read_bps() {
             None,
             256 << 20,
             1,
+            false,
         );
         assert_eq!(
             cache.shared.read_max_workers.load(Ordering::Relaxed),

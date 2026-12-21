@@ -795,14 +795,15 @@ impl HostStoreDisk {
             .record_read(bytes, sample * 1_000.0, prior_rate * 1_000.0);
         self.observed_read_samples = self.observed_read_samples.saturating_add(1);
         let p95_bps = self.read_dist.quantiles().p95_tail_bps;
-        self.tier.cache.record_observed_read_bps(
+        let published = self.tier.cache.record_observed_read_bps(
             updated * 1_000.0,
             Some(updated_dev * 1_000.0),
             p95_bps,
             self.read_dist.max_observed_bytes(),
             self.degraded_read_streak,
+            invalidated,
         );
-        if invalidated {
+        if invalidated && !published {
             self.tier.cache.invalidate_probe_cache();
         }
         self.sync_cost_estimator();
