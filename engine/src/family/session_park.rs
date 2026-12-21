@@ -8619,33 +8619,47 @@ impl SessionParkStore {
     /// turns never false-trigger promotion because their `TurnPreThink` anchors remain on a single
     /// prefix chain.
     fn promote_fork_ancestor_for_key(&mut self, incoming_key: &[u32]) -> bool {
-        // Precompute namespace-local prefix anchors once (O(A * L)) and sort by (len, idx)
-        // so each diverging anchor resolves its deepest shared ancestor in O(log A) instead
-        // of rescanning all anchors and prefixes in O(A^2 * L).
-        let mut prefixes: Vec<(usize, usize)> = self
-            .anchor_index_by_ns
-            .get(&self.namespace)
-            .map(|trie| {
-                trie.collect_prefixes_descending(incoming_key, incoming_key.len())
-                    .into_iter()
-                    .filter_map(|(len, &id)| {
-                        let idx = self.anchor_ids.iter().position(|&aid| aid == id)?;
-                        Some((len, idx))
-                    })
-                    .collect()
+        // A fork needs both a stored ancestor and a distinct, diverging anchor.
+        if self.anchors.len() < 2 {
+            return false;
+        }
+        let Some(trie) = self.anchor_index_by_ns.get(&self.namespace) else {
+            return false;
+        };
+        let matches = trie.collect_prefixes_descending(incoming_key, incoming_key.len());
+        if matches.is_empty() || matches.len() == trie.len() {
+            return false;
+        }
+        let mut prefixes: Vec<(usize, usize)> = matches
+            .into_iter()
+            .filter_map(|(len, &id)| {
+                let idx = self.anchor_ids.iter().position(|&aid| aid == id)?;
+                Some((len, idx))
             })
-            .unwrap_or_default();
-        if prefixes.is_empty() {
+            .collect();
+        // Keep all kinds: a deeper non-promotable ancestor still shadows a shorter one.
+        let mut remaining = prefixes
+            .iter()
+            .filter(|&&(_, idx)| {
+                matches!(
+                    self.anchors[idx].kind,
+                    AnchorKind::TurnPreThink | AnchorKind::Block
+                )
+            })
+            .count();
+        if remaining == 0 {
             return false;
         }
         prefixes.sort_unstable();
-        let mut promote_indices = Vec::new();
-        for other in &self.anchors {
+        let mut promoted = false;
+        for idx in 0..self.anchors.len() {
+            let other = &self.anchors[idx];
             if other.namespace != self.namespace
                 || !matches!(
                     other.kind,
                     AnchorKind::TurnPreThink | AnchorKind::Fork | AnchorKind::Block
                 )
+                || prefixes.binary_search(&(other.key.len(), idx)).is_ok()
             {
                 continue;
             }
@@ -8659,15 +8673,16 @@ impl SessionParkStore {
                 if matches!(
                     self.anchors[idx].kind,
                     AnchorKind::TurnPreThink | AnchorKind::Block
-                ) && !promote_indices.contains(&idx)
-                {
-                    promote_indices.push(idx);
+                ) {
+                    // Both kinds witness divergence, so promotion cannot affect later matches.
+                    self.anchors[idx].kind = AnchorKind::Fork;
+                    promoted = true;
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
                 }
             }
-        }
-        let promoted = !promote_indices.is_empty();
-        for idx in promote_indices {
-            self.anchors[idx].kind = AnchorKind::Fork;
         }
         promoted
     }
@@ -24987,6 +25002,50 @@ mod tests {
             last_used_seq: 0,
             vram_owner_slot: None,
         };
+        // A single anchor, then an entire chain, cannot be a fork. Neither a foreign
+        // sibling nor a post-decode snapshot in this namespace witnesses divergence.
+        let incoming = vec![7; 4096];
+        store.push_anchor(mk_anchor(
+            ns,
+            incoming[..1024].to_vec(),
+            AnchorKind::TurnPreThink,
+        ));
+        assert!(!store.promote_fork_ancestor_for_key(&incoming));
+        let mut sibling = incoming[..2048].to_vec();
+        sibling[1536] = 8;
+        store.push_anchor(mk_anchor(
+            other_ns,
+            sibling.clone(),
+            AnchorKind::TurnPreThink,
+        ));
+        assert!(!store.promote_fork_ancestor_for_key(&incoming));
+        store.push_anchor(mk_anchor(
+            ns,
+            incoming[..2048].to_vec(),
+            AnchorKind::TurnPreThink,
+        ));
+        assert!(!store.promote_fork_ancestor_for_key(&incoming));
+        store.push_anchor(mk_anchor(ns, sibling.clone(), AnchorKind::PostDecode));
+        assert!(!store.promote_fork_ancestor_for_key(&incoming));
+        store.evict_anchor_at(3);
+        // A sibling of the same length as a matching prefix must not be skipped.
+        store.push_anchor(mk_anchor(ns, sibling, AnchorKind::TurnPreThink));
+        // A closer post-decode prefix shadows the older turn until it is evicted.
+        store.push_anchor(mk_anchor(
+            ns,
+            incoming[..1536].to_vec(),
+            AnchorKind::PostDecode,
+        ));
+        assert!(!store.promote_fork_ancestor_for_key(&incoming));
+        store.evict_anchor_at(4);
+        assert!(store.promote_fork_ancestor_for_key(&incoming));
+        assert_eq!(store.anchors[0].kind, AnchorKind::Fork);
+        assert_eq!(store.anchors[2].kind, AnchorKind::TurnPreThink);
+        assert!(!store.promote_fork_ancestor_for_key(&incoming));
+        while !store.anchors.is_empty() {
+            store.evict_anchor_at(0);
+        }
+
         // Two prefix ancestors at lengths 4 and 8, plus diverging siblings matching lengths 5 and 9.
         store.push_anchor(mk_anchor(ns, vec![1, 2, 3, 4], AnchorKind::TurnPreThink));
         store.push_anchor(mk_anchor(
