@@ -123,7 +123,7 @@ fn gemma4_row_refuses_without_a_bolt_model() {
 /// members (flash-next and dense) whatever their literal names.
 #[test]
 fn every_family_the_config_gate_accepts_resolves_through_the_registry() {
-    for family in crate::server::config::FAMILIES {
+    for family in crate::server::family_registry::family_names() {
         if family == crate::family::spec::QWEN_FAMILY {
             // The lineage alias never reaches a starter: `Config::from_file` rewrites it to
             // the shape of the model its directory holds before anything reads the name.
@@ -160,7 +160,7 @@ fn unknown_family_error_text_is_the_config_gate_text() {
     let error = crate::server::config::Config::from_file(&path).expect_err("unknown family");
     let expected = format!(
         "engine e1 has family gemma4-someday, which this build does not support (supported: {})",
-        crate::server::config::FAMILIES.join(", ")
+        crate::server::family_registry::family_names_joined()
     );
     assert_eq!(
         error.to_string(),
@@ -252,39 +252,23 @@ fn mellum2_1_row_accepts_context_limit_and_enforces_metal_gate() {
     }
 }
 
-/// Pins `server::family_registry::FAMILY_METADATA` against `config::FAMILIES`,
-/// `config::GGUF_ARCHITECTURE_FAMILIES`, `model_serve::DETECTABLE_FAMILIES`,
-/// `run::FAMILY_STARTERS`, and `family::chat_protocols::protocols_for_family` so a new
+/// Pins `server::family_registry::FAMILY_METADATA` against `run::FAMILY_STARTERS`,
+/// `family::chat_protocols::protocols_for_family`, and runtime launch capabilities so a new
 /// family cannot drift across tables silently.
 #[test]
 fn family_metadata_matches_all_server_and_protocol_tables() {
-    use super::{config, family_registry, model_serve};
+    use super::family_registry;
     use std::collections::BTreeSet;
 
-    let meta_names: Vec<&str> = family_registry::FAMILY_METADATA
-        .iter()
-        .map(|e| e.name)
-        .collect();
-    assert_eq!(meta_names, config::FAMILIES);
+    let meta_names: Vec<&str> = family_registry::family_names().collect();
 
     let meta_unique: BTreeSet<&str> = meta_names.iter().copied().collect();
     assert_eq!(meta_unique.len(), meta_names.len());
 
-    let meta_gguf: BTreeSet<(&str, &str)> = family_registry::FAMILY_METADATA
-        .iter()
-        .filter_map(|e| e.gguf_architecture.map(|arch| (arch, e.name)))
-        .collect();
-    let config_gguf: BTreeSet<(&str, &str)> =
-        config::GGUF_ARCHITECTURE_FAMILIES.iter().copied().collect();
-    assert_eq!(meta_gguf, config_gguf);
-
-    let meta_detect: BTreeSet<(&str, &[&str])> = family_registry::FAMILY_METADATA
-        .iter()
-        .filter_map(|e| e.model_types.map(|types| (e.name, types)))
-        .collect();
-    let model_serve_detect: BTreeSet<(&str, &[&str])> =
-        model_serve::DETECTABLE_FAMILIES.iter().copied().collect();
-    assert_eq!(meta_detect, model_serve_detect);
+    let meta_gguf: BTreeSet<(&str, &str)> = family_registry::gguf_architecture_families().collect();
+    let meta_gguf_arches: BTreeSet<&str> = meta_gguf.iter().map(|(arch, _)| *arch).collect();
+    assert_eq!(meta_gguf_arches.len(), meta_gguf.len());
+    let meta_detect: BTreeSet<(&str, &[&str])> = family_registry::detectable_families().collect();
 
     let meta_starters: BTreeSet<&str> = meta_names
         .iter()

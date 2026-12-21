@@ -53,10 +53,8 @@ pub(crate) struct FamilyMeta {
     /// Weights live for the process lifetime (one-engine-per-process guard).
     pub(crate) holds_memory_until_restart: bool,
     /// GGUF `general.architecture` that identifies this family with no `config.json`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) gguf_architecture: Option<&'static str>,
     /// `config.json` `model_type` values for auto-detection (`Some(&[])` for the `qwen` alias).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) model_types: Option<&'static [&'static str]>,
     /// Whether `config.rs` accepts `context_limit` in a config file entry.
     pub(crate) accepts_context_limit: bool,
@@ -271,6 +269,35 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
 
 pub(crate) fn find(family: &str) -> Option<&'static FamilyMeta> {
     FAMILY_METADATA.iter().find(|entry| entry.name == family)
+}
+
+pub(crate) fn family_names() -> impl Iterator<Item = &'static str> {
+    FAMILY_METADATA.iter().map(|entry| entry.name)
+}
+
+pub(crate) fn family_names_joined() -> String {
+    family_names().collect::<Vec<_>>().join(", ")
+}
+
+pub(crate) fn is_known_family(family: &str) -> bool {
+    find(family).is_some()
+}
+
+pub(crate) fn gguf_architecture_families() -> impl Iterator<Item = (&'static str, &'static str)> {
+    FAMILY_METADATA
+        .iter()
+        .filter_map(|entry| entry.gguf_architecture.map(|arch| (arch, entry.name)))
+}
+
+pub(crate) fn detectable_families() -> impl Iterator<Item = (&'static str, &'static [&'static str])>
+{
+    FAMILY_METADATA
+        .iter()
+        .filter_map(|entry| entry.model_types.map(|types| (entry.name, types)))
+}
+
+pub(crate) fn is_detectable_family(family: &str) -> bool {
+    find(family).is_some_and(|entry| entry.model_types.is_some())
 }
 
 #[cfg_attr(

@@ -693,18 +693,13 @@ fn inventory_checks(inspection: &ModelInspection, checks: &mut Vec<Check>) {
     }
 }
 
-/// The family names the server config accepts, whether or not the build can serve them.
-fn recognized_families() -> &'static [&'static str] {
-    &crate::server::config::FAMILIES
-}
-
 fn identify_family(
     inspection: &ModelInspection,
     candidate: &Candidate,
     checks: &mut Vec<Check>,
 ) -> Option<String> {
     if let Some(family) = &candidate.family {
-        if recognized_families().contains(&family.as_str()) {
+        if crate::server::family_registry::is_known_family(family) {
             checks.push(Check::new(
                 "family",
                 CheckStatus::Pass,
@@ -717,7 +712,7 @@ fn identify_family(
             CheckStatus::Fail,
             format!(
                 "family {family} is not recognized by this build (supported: {})",
-                recognized_families().join(", ")
+                crate::server::family_registry::family_names_joined()
             ),
         ));
         return None;
@@ -734,10 +729,9 @@ fn identify_family(
         return Some(family.to_string());
     }
     let by_architecture = inspection.gguf_files.iter().find_map(|fact| {
-        crate::server::config::GGUF_ARCHITECTURE_FAMILIES
-            .iter()
+        crate::server::family_registry::gguf_architecture_families()
             .find(|(architecture, _)| fact.architecture.as_deref() == Some(*architecture))
-            .map(|&(architecture, family)| (fact, architecture, family))
+            .map(|(architecture, family)| (fact, architecture, family))
     });
     if let Some((fact, architecture, family)) = by_architecture {
         checks.push(Check::new(
@@ -766,7 +760,7 @@ fn identify_family(
         CheckStatus::Fail,
         format!(
             "the family cannot be identified from this directory; pass --family (supported: {})",
-            recognized_families().join(", ")
+            crate::server::family_registry::family_names_joined()
         ),
     ));
     None

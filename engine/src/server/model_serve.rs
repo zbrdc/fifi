@@ -35,18 +35,6 @@ use crate::server::config::{
 #[cfg(test)]
 use crate::server::config::{MINICPM5_FAMILY, RAON1_FAMILY};
 
-/// Families detected from `config.json` model types. GGUF-only families are
-/// detected separately from their GGUF architecture metadata.
-pub(crate) const DETECTABLE_FAMILIES: &[(&str, &[&str])] = &[
-    (Q36_FAMILY, crate::family::QWEN3_6_35B_A3B.model_types),
-    (DENSE_FAMILY, crate::family::QWEN3_8_27B_DENSE.model_types),
-    // The lineage: an explicit `--family qwen` is accepted and the model is identified from the
-    // directory when the config is read. No model type of its own, so it never matches a
-    // model in auto-detection.
-    (crate::family::QWEN_FAMILY, &[]),
-    (inkling2_mini::FAMILY, &[inkling2_mini::MODEL_TYPE]),
-];
-
 /// Whether a family's engine entry carries the Qwen3.6 options block (the Qwen3.6 families);
 /// every other family starts from a bare entry.
 pub(crate) fn uses_qwen36_options(family: &str) -> bool {
@@ -68,10 +56,6 @@ pub(crate) fn supported_runtime_kv_dtypes(family: &str) -> &'static [&'static st
 pub(crate) fn runtime_launch_families() -> Vec<(&'static str, bool, &'static [&'static str])> {
     super::family_registry::runtime_launch_families()
 }
-
-/// The families that a GGUF `general.architecture` identifies when the directory has no
-/// `config.json`.
-const ARCHITECTURE_FAMILIES: &[(&str, &str)] = crate::server::config::GGUF_ARCHITECTURE_FAMILIES;
 
 /// The listen address of a simplified startup, matching the shipped
 /// configurations (loopback; `listen_address` rejects anything else).
@@ -1095,10 +1079,10 @@ fn select_family(
     inspection: &inspect::ModelInspection,
 ) -> Result<String, StartupError> {
     if let Some(family) = &args.family {
-        if DETECTABLE_FAMILIES.iter().any(|(name, _)| name == family)
+        if super::family_registry::is_detectable_family(family)
             || family == sensenova::FAMILY
             || family == nemochonk::FAMILY
-            || ARCHITECTURE_FAMILIES.iter().any(|(_, name)| name == family)
+            || super::family_registry::gguf_architecture_families().any(|(_, name)| name == family)
         {
             return Ok(family.clone());
         }
@@ -1111,8 +1095,7 @@ fn select_family(
     if args.model_dir.is_file() && inspection.inkling_ggufs().next().is_some() {
         return Ok(inkling2_mini::FAMILY.into());
     }
-    let mut matches: Vec<&str> = DETECTABLE_FAMILIES
-        .iter()
+    let mut matches: Vec<&str> = super::family_registry::detectable_families()
         .filter(|(_, types)| {
             types
                 .iter()
@@ -1120,20 +1103,19 @@ fn select_family(
                 || (types.contains(&inkling2_mini::MODEL_TYPE)
                     && inspection.inkling_ggufs().next().is_some())
         })
-        .map(|(name, _)| *name)
+        .map(|(name, _)| name)
         .collect();
     // A directory with no `config.json` model_type is identified by the architecture its weights
     // file declares.
     if matches.is_empty() {
-        matches = ARCHITECTURE_FAMILIES
-            .iter()
+        matches = super::family_registry::gguf_architecture_families()
             .filter(|(architecture, _)| {
                 inspection
                     .gguf_files
                     .iter()
                     .any(|fact| fact.architecture.as_deref() == Some(*architecture))
             })
-            .map(|(_, family)| *family)
+            .map(|(_, family)| family)
             .collect();
     }
     if matches.is_empty() && inspection.has_nemochonk_checkpoint() {
@@ -1208,12 +1190,11 @@ fn select_weight_format(has_gguf: bool, has_safetensors: bool) -> &'static str {
 }
 
 fn detectable_names() -> String {
-    DETECTABLE_FAMILIES
-        .iter()
-        .map(|(name, _)| *name)
+    super::family_registry::detectable_families()
+        .map(|(name, _)| name)
         .chain(std::iter::once(sensenova::FAMILY))
         .chain(std::iter::once(nemochonk::FAMILY))
-        .chain(ARCHITECTURE_FAMILIES.iter().map(|(_, name)| *name))
+        .chain(super::family_registry::gguf_architecture_families().map(|(_, name)| name))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -1832,11 +1813,11 @@ mod tests {
 
     #[test]
     fn every_architecture_of_the_shared_table_identifies_its_family() {
-        for (architecture, family) in crate::server::config::GGUF_ARCHITECTURE_FAMILIES {
+        for (architecture, family) in crate::server::family_registry::gguf_architecture_families() {
             let dir = directory_of_architecture(architecture);
             let discovered = discover(&args_for(dir.path()))
                 .unwrap_or_else(|error| panic!("{architecture}: {}", error.0));
-            assert_eq!(discovered.family, *family, "{architecture}");
+            assert_eq!(discovered.family, family, "{architecture}");
             assert_eq!(discovered.weight_format, "gguf");
         }
     }
@@ -1924,7 +1905,7 @@ mod tests {
 
     #[test]
     fn a_row_outside_the_qwen_families_starts_from_a_bare_entry_that_prints_as_it_starts() {
-        for (architecture, family) in crate::server::config::GGUF_ARCHITECTURE_FAMILIES {
+        for (architecture, family) in crate::server::family_registry::gguf_architecture_families() {
             if super::uses_qwen36_options(family) {
                 continue;
             }
@@ -1933,19 +1914,19 @@ mod tests {
             let discovered = discover(&args).expect("discovers");
             let config = super::config_from(&discovered, &args);
             let engine = &config.engines[0];
-            assert_eq!(engine.family, *family);
+            assert_eq!(engine.family, family);
             assert!(engine.qwen36.is_none(), "{architecture}: a bare entry");
             let printed = super::config_json(&config);
             let path = dir.path().join("printed.json");
             std::fs::write(&path, &printed).expect("write");
             let again = Config::from_file(&path)
                 .unwrap_or_else(|error| panic!("{architecture}: {}", error.0));
-            assert_eq!(again.engines[0].family, *family);
+            assert_eq!(again.engines[0].family, family);
             let mut with_flag = args_for(dir.path());
             with_flag.context_limit = Some(4096);
             // Families on the shared planned-context start take --context; others refuse it.
             let accepts_context = matches!(
-                *family,
+                family,
                 super::RAON1_FAMILY
                     | super::MINICPM5_FAMILY
                     | crate::family::qwen::sensenova::FAMILY

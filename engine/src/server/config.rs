@@ -7,7 +7,7 @@ use crate::family::gemma::gemma4::{FAMILY as GEMMA4_FAMILY, Gemma4Options};
 use crate::family::inkling::inkling2::FAMILY as INKLING2_FAMILY;
 use crate::family::inkling::inkling2_mini::FAMILY as INKLING_FAMILY;
 use crate::family::mellum::FAMILY as MELLUM_FAMILY;
-use crate::family::nemochonk::{ARCHITECTURE as NEMOCHONK_ARCH, FAMILY as NEMOCHONK_FAMILY};
+use crate::family::nemochonk::FAMILY as NEMOCHONK_FAMILY;
 use crate::family::qwen::flash_next::{factory::FAMILY as FLASH_FAMILY, settings::FlashOptions};
 use crate::family::qwen::sensenova::{ARCHITECTURE as SENSENOVA_ARCH, FAMILY as SENSENOVA_FAMILY};
 use crate::family::{
@@ -34,26 +34,6 @@ impl std::fmt::Display for StartupError {
 
 impl std::error::Error for StartupError {}
 
-/// The family names that this build recognizes, including staged backends.
-pub(crate) const FAMILIES: [&str; 16] = [
-    FAKE_FAMILY,
-    FLASH_FAMILY,
-    Q36_FAMILY,
-    DENSE_FAMILY,
-    crate::family::spec::QWEN_FAMILY,
-    FLINT_FAMILY,
-    NEMOTRON_FAMILY,
-    GEMMA4_FAMILY,
-    INKLING_FAMILY,
-    SENSENOVA_FAMILY,
-    RAON1_FAMILY,
-    INKLING2_FAMILY,
-    MELLUM_FAMILY,
-    MINICPM5_FAMILY,
-    crate::family::muse_glimmer::FAMILY,
-    NEMOCHONK_FAMILY,
-];
-
 const FAKE_FAMILY: &str = super::fake::FAMILY;
 
 /// The `general.architecture` of the Raon-1 weights file.
@@ -65,25 +45,9 @@ pub(crate) const RAON1_ARCHITECTURE: &str = "raon1";
 pub(crate) use crate::family::minicpm::minicpm5::serve::FAMILY as MINICPM5_FAMILY;
 pub(crate) const MINICPM5_ARCHITECTURE: &str = crate::family::minicpm::minicpm5::ARCHITECTURE;
 
-/// The families that a GGUF `general.architecture` identifies, so a model path that holds only
-/// the weights file starts with no `config.json` and no `--family`. One line per architecture: a
-/// family adds its line once a start from a bare GGUF file serves a chat. The architectures that
-/// are left out, and why, are in [`gguf_architecture_note`].
-pub(crate) const GGUF_ARCHITECTURE_FAMILIES: &[(&str, &str)] = &[
-    ("qwen35moe", crate::family::qwen::qwen36::factory::FAMILY),
-    ("gemma4", crate::family::gemma::gemma4::FAMILY),
-    (RAON1_ARCHITECTURE, RAON1_FAMILY),
-    (MINICPM5_ARCHITECTURE, MINICPM5_FAMILY),
-    ("flint", crate::family::flint::FAMILY),
-    (
-        crate::family::muse_glimmer::ARCH,
-        crate::family::muse_glimmer::FAMILY,
-    ),
-    (NEMOCHONK_ARCH, NEMOCHONK_FAMILY),
-];
-
-/// Why a GGUF architecture that is not in [`GGUF_ARCHITECTURE_FAMILIES`] is not served, for the
-/// refusal text; an architecture with no line is simply not a family of this engine.
+/// Why a GGUF architecture not registered with `gguf_architecture: Some(...)` in
+/// [`super::family_registry::FAMILY_METADATA`] is not served, for the refusal text; an
+/// architecture with no line is simply not a family of this engine.
 pub(crate) fn gguf_architecture_note(architecture: &str) -> Option<&'static str> {
     Some(match architecture {
         "qwen4exp" => {
@@ -102,11 +66,10 @@ pub(crate) fn gguf_architecture_note(architecture: &str) -> Option<&'static str>
     })
 }
 
-/// The architectures of [`GGUF_ARCHITECTURE_FAMILIES`], for refusal text.
+/// The GGUF architectures registered in [`super::family_registry::FAMILY_METADATA`], for refusal text.
 pub(crate) fn known_gguf_architectures() -> String {
-    GGUF_ARCHITECTURE_FAMILIES
-        .iter()
-        .map(|(architecture, _)| *architecture)
+    super::family_registry::gguf_architecture_families()
+        .map(|(architecture, _)| architecture)
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -871,12 +834,12 @@ impl Config {
             {
                 errors.push(format!("engines[{index}].tokenizer_dir: {error}"));
             }
-            if !FAMILIES.contains(&engine.family.as_str()) {
+            if !super::family_registry::is_known_family(&engine.family) {
                 errors.push(format!(
                     "engine {} has family {}, which this build does not support (supported: {})",
                     engine.id,
                     engine.family,
-                    FAMILIES.join(", ")
+                    super::family_registry::family_names_joined()
                 ));
             }
         }
