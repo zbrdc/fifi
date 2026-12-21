@@ -769,12 +769,12 @@ struct Shared {
     legacy_base_load: Option<LoadIdentity>,
     /// Filesystem- and core-bounded concurrent `ObjectWriter::finish_batched` limit for saves.
     finish_max_workers: usize,
-    /// Platform- and filesystem-bounded parallel read worker cap (`12` Apple, `8` Linux `btrfs`,
-    /// `4` elsewhere).
+    /// Platform-, filesystem-, and calibration-bounded parallel read worker cap (`12` Apple,
+    /// `8` Linux `btrfs` or healthy measured `>= 2.5 GB/s` NVMe, `4` elsewhere).
     read_max_workers: usize,
     state: Mutex<State>,
     /// Lazy bounded extra read rings for solo full-pool restores (`<= 64.03 MiB` Apple,
-    /// `<= 32.02 MiB` Linux `btrfs`, `0` elsewhere).
+    /// `<= 32.02 MiB` Linux `btrfs` or healthy measured `>= 2.5 GB/s` NVMe, `0` elsewhere).
     extra_read_rings: Mutex<ExtraReadRingPool>,
 }
 
@@ -2497,7 +2497,13 @@ impl KvDisk {
             is_btrfs,
             std::thread::available_parallelism().map_or(FINISH_WORKERS, NonZeroUsize::get),
         );
-        let read_max_workers = read_worker_limit(cfg!(target_vendor = "apple"), is_btrfs);
+        let read_max_workers = read_worker_limit(
+            cfg!(target_vendor = "apple"),
+            is_btrfs,
+            probe_outcome
+                .calibrated_read_bps
+                .filter(|_| probe_outcome.healthy),
+        );
         let shared = Arc::new(Shared {
             root,
             base_load: load.clone(),
@@ -4505,18 +4511,24 @@ const READ_WORKERS: usize = 4;
 /// Upper bound on parallel read workers on Apple Silicon solo full-pool restores (measured peak
 /// at `w=12` across `120x560 KiB`, `49x4 MiB`, and `32x8 MiB` shapes on M4 Max).
 const APPLE_MAX_READ_WORKERS: usize = 12;
-/// Upper bound on parallel verified read workers on Linux `btrfs` solo full-pool restores
-/// (measured `O_DIRECT` + hardware SHA-256 + CRC32C scaling on NVMe: `1.24x-1.48x` vs `w=4`;
-/// `ext4` saturates at `w=4`).
-const BTRFS_MAX_READ_WORKERS: usize = 8;
+/// Upper bound on parallel verified read workers on Linux `btrfs` or fast measured NVMe drives
+/// (`calibrated_read_bps >= FAST_NVME_READ_FLOOR_BPS`). Measured `O_DIRECT` + SHA-256 scaling:
+/// `1.24x-1.48x` on `btrfs` (`6,287 MB/s` bare) and `1.16x-1.26x` on fast `ext4` (`4,426 MB/s`
+/// bare, `4,422.1 MB/s` at `w=8`), while slower `~1,940 MB/s` `ext4` drives stay at `w=4`.
+const FAST_NVME_MAX_READ_WORKERS: usize = 8;
+/// Measured read-rate floor (bytes/s) required to expand non-`btrfs` Linux read workers past `4`.
+/// Sits above single-core x86 SHA-256 (`2.28-2.48 GB/s`) and `~1.94 GB/s` `ext4` drives.
+const FAST_NVME_READ_FLOOR_BPS: f64 = 2_500_000_000.0;
 /// Minimum restore payload before expanding beyond `READ_WORKERS`.
 const EXTRA_READ_MIN_BYTES: u64 = 8 << 20;
 
-fn read_worker_limit(apple: bool, is_btrfs: bool) -> usize {
+fn read_worker_limit(apple: bool, is_btrfs: bool, calibrated_read_bps: Option<f64>) -> usize {
     if apple {
         APPLE_MAX_READ_WORKERS
-    } else if is_btrfs {
-        BTRFS_MAX_READ_WORKERS
+    } else if is_btrfs
+        || calibrated_read_bps.is_some_and(|bps| bps.is_finite() && bps >= FAST_NVME_READ_FLOOR_BPS)
+    {
+        FAST_NVME_MAX_READ_WORKERS
     } else {
         READ_WORKERS
     }

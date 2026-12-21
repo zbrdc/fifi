@@ -4078,15 +4078,42 @@ fn finish_worker_limit_scales_btrfs_within_staging_cap() {
 
 #[test]
 fn read_worker_target_respects_platform_override_size_and_contention() {
-    assert_eq!(read_worker_limit(true, false), APPLE_MAX_READ_WORKERS);
-    assert_eq!(read_worker_limit(false, true), BTRFS_MAX_READ_WORKERS);
-    assert_eq!(read_worker_limit(false, false), READ_WORKERS);
+    assert_eq!(read_worker_limit(true, false, None), APPLE_MAX_READ_WORKERS);
+    assert_eq!(
+        read_worker_limit(false, true, None),
+        FAST_NVME_MAX_READ_WORKERS
+    );
+    assert_eq!(
+        read_worker_limit(false, false, Some(2_500_000_000.0)),
+        FAST_NVME_MAX_READ_WORKERS
+    );
+    assert_eq!(
+        read_worker_limit(false, false, Some(2_499_999_999.0)),
+        READ_WORKERS
+    );
+    assert_eq!(
+        read_worker_limit(false, false, Some(3_500_000_000.0)),
+        FAST_NVME_MAX_READ_WORKERS
+    );
+    assert_eq!(
+        read_worker_limit(false, false, Some(1_940_000_000.0)),
+        READ_WORKERS
+    );
+    assert_eq!(
+        read_worker_limit(false, false, Some(f64::INFINITY)),
+        READ_WORKERS
+    );
+    assert_eq!(
+        read_worker_limit(false, false, Some(f64::NAN)),
+        READ_WORKERS
+    );
+    assert_eq!(read_worker_limit(false, false, None), READ_WORKERS);
 
     assert_eq!(
         read_worker_target(4, 0, 200 << 20, None, 14, APPLE_MAX_READ_WORKERS),
         0
     );
-    // Default non-Apple non-btrfs (`max_workers == READ_WORKERS`) stays bounded to base_rings.
+    // Default non-Apple slow/uncalibrated non-btrfs (`max_workers == READ_WORKERS`) stays bounded to base_rings.
     assert_eq!(
         read_worker_target(4, 49, 200 << 20, None, 24, READ_WORKERS),
         4
@@ -4099,21 +4126,21 @@ fn read_worker_target_respects_platform_override_size_and_contention() {
         read_worker_target(4, 49, 200 << 20, Some(2), 24, READ_WORKERS),
         2
     );
-    // Linux btrfs expands solo full-pool restores up to min(cores, 8); =4 rolls back.
+    // Linux btrfs or fast measured NVMe expands solo full-pool restores up to min(cores, 8); =4 rolls back.
     assert_eq!(
-        read_worker_target(4, 49, 200 << 20, None, 24, BTRFS_MAX_READ_WORKERS),
-        BTRFS_MAX_READ_WORKERS
+        read_worker_target(4, 49, 200 << 20, None, 24, FAST_NVME_MAX_READ_WORKERS),
+        FAST_NVME_MAX_READ_WORKERS
     );
     assert_eq!(
-        read_worker_target(4, 49, 200 << 20, None, 6, BTRFS_MAX_READ_WORKERS),
+        read_worker_target(4, 49, 200 << 20, None, 6, FAST_NVME_MAX_READ_WORKERS),
         6
     );
     assert_eq!(
-        read_worker_target(4, 49, 200 << 20, Some(4), 24, BTRFS_MAX_READ_WORKERS),
+        read_worker_target(4, 49, 200 << 20, Some(4), 24, FAST_NVME_MAX_READ_WORKERS),
         READ_WORKERS
     );
     assert_eq!(
-        read_worker_target(2, 49, 200 << 20, None, 24, BTRFS_MAX_READ_WORKERS),
+        read_worker_target(2, 49, 200 << 20, None, 24, FAST_NVME_MAX_READ_WORKERS),
         2
     );
     // Contended Apple reads (< READ_WORKERS rings) never allocate extra rings.
