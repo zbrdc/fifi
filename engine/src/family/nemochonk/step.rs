@@ -1269,6 +1269,7 @@ struct PartCursor<'a> {
     parts: &'a [Vec<u8>],
     part: usize,
     offset: usize,
+    rem: usize,
 }
 
 impl<'a> PartCursor<'a> {
@@ -1277,21 +1278,19 @@ impl<'a> PartCursor<'a> {
             parts,
             part: 0,
             offset: 0,
+            rem: parts.iter().map(Vec::len).sum(),
         }
     }
 
     fn remaining(&self) -> usize {
-        self.parts[self.part..]
-            .iter()
-            .map(Vec::len)
-            .sum::<usize>()
-            .saturating_sub(self.offset)
+        self.rem
     }
 
     fn next_byte(&mut self) -> Result<u8, EngError> {
-        while self.part < self.parts.len() {
-            if let Some(&b) = self.parts[self.part].get(self.offset) {
+        while let Some(buf) = self.parts.get(self.part) {
+            if let Some(&b) = buf.get(self.offset) {
                 self.offset += 1;
+                self.rem = self.rem.saturating_sub(1);
                 return Ok(b);
             }
             self.part += 1;
@@ -1306,10 +1305,32 @@ impl<'a> PartCursor<'a> {
         let need = count
             .checked_mul(4)
             .ok_or_else(|| EngError::Checkpoint("nemochonk: kept state size overflows".into()))?;
-        if self.remaining() < need {
+        if self.rem < need {
             return Err(EngError::Checkpoint(
                 "nemochonk: kept state is shorter than its geometry".into(),
             ));
+        }
+        while let Some(buf) = self.parts.get(self.part) {
+            if self.offset < buf.len() {
+                break;
+            }
+            self.part += 1;
+            self.offset = 0;
+        }
+        if let Some(end) = self.offset.checked_add(need)
+            && let Some(slice) = self
+                .parts
+                .get(self.part)
+                .and_then(|p| p.get(self.offset..end))
+        {
+            self.offset = end;
+            self.rem -= need;
+            return Ok(slice
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|raw| f32::from_le_bytes(*raw))
+                .collect());
         }
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
