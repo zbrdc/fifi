@@ -10,6 +10,7 @@
 //! adoption as the restored prefix) is not part of this module.
 
 use crate::EngError;
+use crate::family::prefix_index::TokenPrefixIndex;
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::Arc;
@@ -308,6 +309,7 @@ fn tier_of(pinned: bool, clean_shadow: bool, shared_hot: bool) -> usize {
 #[derive(Clone)]
 struct ParkNode {
     key: Arc<ParkKey>,
+    tokens_arc: Arc<[u32]>,
     payload: Arc<ParkedPayload>,
     charge: u64,
     clean_shadow: bool,
@@ -346,6 +348,7 @@ enum ParkUndoOp {
     Removed {
         idx: usize,
         key: Arc<ParkKey>,
+        tokens_arc: Arc<[u32]>,
         payload: Arc<ParkedPayload>,
         charge: u64,
         clean_shadow: bool,
@@ -402,6 +405,7 @@ pub(crate) struct ParkStore {
     nodes: Vec<Option<ParkNode>>,
     free: Vec<usize>,
     by_key: HashMap<Arc<ParkKey>, usize>,
+    prefix_index: HashMap<ParkIdentity, TokenPrefixIndex<usize>>,
     tier_head: [Option<usize>; NUM_TIERS],
     tier_tail: [Option<usize>; NUM_TIERS],
     budget: u64,
@@ -417,6 +421,7 @@ impl ParkStore {
             nodes: Vec::new(),
             free: Vec::new(),
             by_key: HashMap::new(),
+            prefix_index: HashMap::new(),
             tier_head: [None; NUM_TIERS],
             tier_tail: [None; NUM_TIERS],
             budget: budget_bytes,
@@ -606,6 +611,7 @@ impl ParkStore {
             log.ops.push(ParkUndoOp::Removed {
                 idx,
                 key: Arc::clone(&node.key),
+                tokens_arc: Arc::clone(&node.tokens_arc),
                 payload: Arc::clone(&node.payload),
                 charge: node.charge,
                 clean_shadow: node.clean_shadow,
@@ -624,6 +630,13 @@ impl ParkStore {
         let node = self.nodes[idx].take().expect("live park node");
         self.free.push(idx);
         self.by_key.remove(&node.key);
+        if let Some(trie) = self.prefix_index.get_mut(&node.key.identity) {
+            let removed = trie.remove_matching(&node.key.tokens, |&v| v == idx);
+            debug_assert_eq!(removed, Some(idx));
+            if trie.is_empty() {
+                self.prefix_index.remove(&node.key.identity);
+            }
+        }
         self.used -= node.charge;
         self.adjust_tier_bytes(
             node.charge,
@@ -657,6 +670,7 @@ impl ParkStore {
                 ParkUndoOp::Removed {
                     idx,
                     key,
+                    tokens_arc,
                     payload,
                     charge,
                     clean_shadow,
@@ -671,6 +685,7 @@ impl ParkStore {
                     let tier = tier_of(pinned, clean_shadow, shared_hot);
                     self.nodes[idx] = Some(ParkNode {
                         key: Arc::clone(&key),
+                        tokens_arc: Arc::clone(&tokens_arc),
                         payload,
                         charge,
                         clean_shadow,
@@ -680,6 +695,10 @@ impl ParkStore {
                         next: None,
                     });
                     self.splice_between(idx, tier, prev, next);
+                    self.prefix_index
+                        .entry(key.identity.clone())
+                        .or_default()
+                        .insert(tokens_arc, idx);
                     self.by_key.insert(key, idx);
                     self.used += charge;
                     self.adjust_tier_bytes(charge, pinned, clean_shadow, shared_hot, true);
@@ -928,6 +947,15 @@ impl ParkStore {
         self.nodes = snap.nodes;
         self.free = snap.free;
         self.by_key = snap.by_key;
+        self.prefix_index.clear();
+        for (idx, slot) in self.nodes.iter().enumerate() {
+            if let Some(node) = slot {
+                self.prefix_index
+                    .entry(node.key.identity.clone())
+                    .or_default()
+                    .insert(Arc::clone(&node.tokens_arc), idx);
+            }
+        }
         self.tier_head = snap.tier_head;
         self.tier_tail = snap.tier_tail;
         self.used = snap.used;
@@ -1067,10 +1095,12 @@ impl ParkStore {
             let evicted = self.remove_idx_logged(victim_idx, undo.as_deref_mut());
             evicted_out.push((evicted.key, evicted.payload, evicted.clean_shadow));
         }
+        let tokens_arc: Arc<[u32]> = Arc::from(key.tokens.as_slice());
         let key_arc = Arc::new(key);
         let payload_arc = Arc::new(payload);
         let node = ParkNode {
             key: Arc::clone(&key_arc),
+            tokens_arc: Arc::clone(&tokens_arc),
             payload: payload_arc,
             charge,
             clean_shadow,
@@ -1096,6 +1126,10 @@ impl ParkStore {
                 pushed_new_slot,
             });
         }
+        self.prefix_index
+            .entry(key_arc.identity.clone())
+            .or_default()
+            .insert(tokens_arc, idx);
         self.by_key.insert(key_arc, idx);
         self.push_tail(idx, tier_of(false, clean_shadow, false));
         self.used += charge;
@@ -1117,23 +1151,10 @@ impl ParkStore {
         prompt: &[u32],
         identity: &ParkIdentity,
     ) -> Option<(usize, ParkedPayload)> {
-        let mut best: Option<(usize, usize)> = None;
-        for tier in 0..NUM_TIERS {
-            let mut cur = self.tier_head[tier];
-            while let Some(idx) = cur {
-                let node = self.nodes[idx].as_ref().expect("live park node");
-                let len = node.key.tokens.len();
-                if node.key.identity == *identity
-                    && len <= prompt.len()
-                    && best.is_none_or(|(_, best_len)| len >= best_len)
-                    && node.key.tokens.iter().zip(prompt).all(|(k, p)| k == p)
-                {
-                    best = Some((idx, len));
-                }
-                cur = node.next;
-            }
-        }
-        let (best_idx, matched) = best?;
+        let (matched, &best_idx) = self
+            .prefix_index
+            .get(identity)?
+            .longest_prefix(prompt, prompt.len())?;
         self.move_to_tail(best_idx);
         let payload = self.nodes[best_idx]
             .as_ref()
@@ -1164,25 +1185,11 @@ impl ParkStore {
         if leave_tail == 0 {
             return None;
         }
-        let mut best: Option<(usize, usize)> = None;
-        for tier in 0..NUM_TIERS {
-            let mut cur = self.tier_head[tier];
-            while let Some(idx) = cur {
-                let node = self.nodes[idx].as_ref().expect("live park node");
-                let len = node.key.tokens.len();
-                if node.key.identity == *identity
-                    && len
-                        .checked_add(leave_tail)
-                        .is_some_and(|limit| limit <= prompt.len())
-                    && best.is_none_or(|(_, best_len)| len >= best_len)
-                    && node.key.tokens.iter().zip(prompt).all(|(k, p)| k == p)
-                {
-                    best = Some((idx, len));
-                }
-                cur = node.next;
-            }
-        }
-        let (best_idx, matched) = best?;
+        let max_len = prompt.len().checked_sub(leave_tail)?;
+        let (matched, &best_idx) = self
+            .prefix_index
+            .get(identity)?
+            .longest_prefix(prompt, max_len)?;
         self.move_to_tail(best_idx);
         let payload = self.nodes[best_idx]
             .as_ref()
