@@ -3055,17 +3055,21 @@ impl<K: Clone + Eq + Hash> BitmaskCache<K> {
 
     fn insert(&mut self, key: K, mask: &LogitBitmask) {
         let value = (mask.vocab, Arc::<[u32]>::from(mask.words.as_slice()));
-        if self.entries.contains_key(&key) {
-            self.entries.insert(key, value);
-            return;
+        match self.entries.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                e.insert(value);
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let order_key = e.key().clone();
+                e.insert(value);
+                if self.entries.len() > BITMASK_CACHE_CAP
+                    && let Some(oldest) = self.order.pop_front()
+                {
+                    self.entries.remove(&oldest);
+                }
+                self.order.push_back(order_key);
+            }
         }
-        if self.entries.len() >= BITMASK_CACHE_CAP
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.entries.remove(&oldest);
-        }
-        self.order.push_back(key.clone());
-        self.entries.insert(key, value);
     }
 }
 
