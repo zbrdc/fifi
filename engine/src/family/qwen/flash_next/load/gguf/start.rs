@@ -17,7 +17,7 @@
 
 use std::{path::Path, sync::Arc, time::Instant};
 
-use sha2::{Digest, Sha256};
+use crate::digest::FastSha256;
 
 use super::{
     GgufModel, LIMITS,
@@ -236,11 +236,11 @@ fn load_pin(manifest: &Path, vocab_size: u32) -> Result<TokenizerPin, EngError> 
 /// one, plus the pinned tokenizer and chat-template digests of the artifact manifest. Constant
 /// for one loaded checkpoint, as the pack's identity is for one pack.
 fn gguf_weights_hex(model: &GgufModel) -> Result<String, EngError> {
-    let mut hasher = Sha256::new();
+    let mut hasher = FastSha256::new();
     for path in model.weights.paths() {
-        hasher.update(shard_identity(path)?);
+        hasher.update(&shard_identity(path)?);
     }
-    let weights: [u8; 32] = hasher.finalize().into();
+    let weights = hasher.finalize();
     Ok(sha256_hex(&weights))
 }
 

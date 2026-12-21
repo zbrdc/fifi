@@ -29,7 +29,6 @@ use axum::Json;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
-use sha2::Digest;
 
 use super::error::ServerError;
 use super::state::AppState;
@@ -1316,7 +1315,7 @@ impl HfHub {
             job.commit,
             urlencode_path(&file.path)
         );
-        let mut hasher = sha2::Sha256::new();
+        let mut hasher = crate::digest::FastSha256::new();
         let mut offset = 0_u64;
         // Bytes an earlier pass left in a resumable partial are hashed again and kept; a partial
         // longer than the file is not one of its prefixes and starts over.
@@ -1374,7 +1373,7 @@ impl HfHub {
         }
         out.sync_all()
             .map_err(|error| format!("cannot flush {}: {error}", file.path))?;
-        Ok((format!("{:x}", hasher.finalize()), offset))
+        Ok((crate::weights::sha256_hex(&hasher.finalize()), offset))
     }
 
     /// One ranged request on its own thread, so a blocked read never

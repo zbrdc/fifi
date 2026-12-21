@@ -4,9 +4,8 @@
 
 use std::path::Path;
 
-use sha2::{Digest, Sha256};
-
 use crate::EngError;
+use crate::digest::{FastSha256, sha256_bytes};
 
 fn refuse(detail: impl AsRef<str>) -> EngError {
     EngError::Checkpoint(format!("Flash-Next GGUF start: {}", detail.as_ref()))
@@ -17,7 +16,7 @@ fn refuse(detail: impl AsRef<str>) -> EngError {
 /// file and match any other unreadable one.
 fn file_digest(path: &Path) -> Result<[u8; 32], EngError> {
     match std::fs::read(path) {
-        Ok(bytes) => Ok(Sha256::digest(bytes).into()),
+        Ok(bytes) => Ok(sha256_bytes(&bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok([0u8; 32]),
         Err(error) => Err(refuse(format!(
             "{} cannot be read: {error}",
@@ -48,7 +47,7 @@ pub(in crate::family::qwen::flash_next) fn tokenizer_digest(
     dir: &Path,
 ) -> Result<[u8; 32], EngError> {
     std::fs::read(dir.join("tokenizer.json"))
-        .map(|bytes| Sha256::digest(bytes).into())
+        .map(|bytes| sha256_bytes(&bytes))
         .map_err(|error| {
             refuse(format!(
                 "{} cannot be read: {error}",
@@ -69,14 +68,14 @@ pub(in crate::family::qwen::flash_next) fn weights_digest(
 ) -> Result<[u8; 32], EngError> {
     let weights = &*model.weights;
     let header = weights.header();
-    let mut hash = Sha256::new();
-    hash.update(header.header_sha256());
-    hash.update(header.tensors().len().to_le_bytes());
+    let mut hash = FastSha256::new();
+    hash.update(&header.header_sha256());
+    hash.update(&header.tensors().len().to_le_bytes());
     for path in weights.paths() {
         let len = std::fs::metadata(path)
             .map_err(|error| refuse(format!("{} cannot be read: {error}", path.display())))?
             .len();
-        hash.update(len.to_le_bytes());
+        hash.update(&len.to_le_bytes());
     }
     let mut sample = [0u8; SAMPLE as usize];
     for tensor in header.tensors() {
@@ -86,10 +85,10 @@ pub(in crate::family::qwen::flash_next) fn weights_digest(
         hash.update(&sample[..take]);
         if len > SAMPLE {
             weights.read_range(tensor.name(), len - SAMPLE, &mut sample)?;
-            hash.update(sample);
+            hash.update(&sample);
         }
     }
-    Ok(hash.finalize().into())
+    Ok(hash.finalize())
 }
 
 /// A cache with fewer slots per layer than the router picks fails every token: a pick without a

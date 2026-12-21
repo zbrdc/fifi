@@ -11,8 +11,8 @@ use super::budget::BudgetPlan;
 use super::reqlog::PromptDigest;
 use super::validate::ChatInput;
 use super::wire::{FinishReason, Usage};
+use crate::digest::FastSha256;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -55,15 +55,12 @@ pub(crate) fn enabled() -> bool {
 
 /// Exact key over tenant and raw request body for one engine entry's cache.
 pub(crate) fn key(tenant: &TenantId, body: &[u8]) -> [u8; 32] {
-    let mut hash = Sha256::new();
+    let mut hash = FastSha256::new();
     hash.update(b"fifi-chat-response-cache-v1\0");
-    hash.update((tenant.as_str().len() as u64).to_le_bytes());
+    hash.update(&(tenant.as_str().len() as u64).to_le_bytes());
     hash.update(tenant.as_str().as_bytes());
     hash.update(body);
-    let digest = hash.finalize();
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&digest);
-    key
+    hash.finalize()
 }
 
 /// The cached serialized JSON completion and the response metadata of the original response.
