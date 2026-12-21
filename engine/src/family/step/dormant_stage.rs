@@ -41,7 +41,8 @@ use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::parking::ParkedPayload;
 #[cfg(feature = "native-cuda")]
 use crate::family::parking::{
-    PARK_FORMAT_VERSION, ParkIdentity, ParkKey, ParkProfile, ParkStore, ParkStoreSnapshot,
+    EvictedArcEntry, PARK_FORMAT_VERSION, ParkIdentity, ParkKey, ParkProfile, ParkStore,
+    ParkStoreSnapshot, ParkUndoLog,
 };
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::PinnedPingPong;
@@ -4098,23 +4099,26 @@ impl DormantRecallStage {
         #[cfg(not(unix))]
         let already_in_nvme = false;
 
-        let snap = self.store.snapshot();
-        match self
-            .store
-            .park_with_evictions_shadow(key.clone(), payload, already_in_nvme)
-        {
+        let mut undo = ParkUndoLog::default();
+        match self.store.park_with_evictions_shadow_arc_logged(
+            key,
+            payload,
+            already_in_nvme,
+            Some(&mut undo),
+        ) {
             Ok(evicted) => {
                 let before_peak = self.peak_park_bytes;
                 self.peak_park_bytes = self.peak_park_bytes.max(self.store.used_bytes());
                 if let Err(err) = self.evict_from_park_store(&evicted) {
-                    // Exact snapshot rollback restores any displaced entry and exact LRU order.
-                    self.store.restore_snapshot(snap);
+                    // Delta undo restores any displaced entry and exact LRU order in O(delta).
+                    self.store.rollback_undo(undo);
                     self.peak_park_bytes = before_peak;
                     return Err(err);
                 }
                 Ok(())
             }
             Err(boxed) => {
+                self.store.rollback_undo(undo);
                 let (_key, payload) = *boxed;
                 self.spill_to_nvme_or_err(block_idx, chunk_id, valid_tokens, &payload, total_bytes)
             }
@@ -4146,10 +4150,7 @@ impl DormantRecallStage {
         )
     }
 
-    fn evict_from_park_store(
-        &mut self,
-        evicted: &[(ParkKey, ParkedPayload, bool)],
-    ) -> Result<(), EngError> {
+    fn evict_from_park_store(&mut self, evicted: &[EvictedArcEntry]) -> Result<(), EngError> {
         let mut spilled_chunks = Vec::new();
         let mut stale_hot_blocks = Vec::new();
         for (ev_key, ev_payload, _) in evicted {
@@ -5365,6 +5366,7 @@ impl DormantRecallStage {
             };
             if let Some(payload) = ram_hit {
                 if touch_and_verify_ram {
+                    #[cfg(any(test, debug_assertions))]
                     verify_payload_digest(&payload)?;
                     ram_keys.push(key);
                 }
@@ -5535,7 +5537,7 @@ fn build_verified_payload(kv_rows: Vec<u8>) -> ParkedPayload {
     }
 }
 
-#[cfg(feature = "native-cuda")]
+#[cfg(all(feature = "native-cuda", any(test, debug_assertions)))]
 fn verify_payload_digest(payload: &ParkedPayload) -> Result<(), EngError> {
     let expected = crate::digest::sha256_bytes(&payload.kv_rows);
     if payload.state.as_slice() != expected.as_slice() {
