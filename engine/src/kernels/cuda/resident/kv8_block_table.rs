@@ -2,7 +2,7 @@
 //! - [`CudaContext::kv8_bt_chunk`]: prefill chunk append into a shared physical block pool.
 //! - [`CudaContext::kv8_bt_append_multi`]: batched multi-row decode append across sequences.
 //! - [`CudaContext::kv8_bt_decode_multi`]: batched multi-row split-KV decode attention (G=4/8,
-//!   D=128/256 and G=4, D=512).
+//!   D=128/256; G=16, D=128; and G=4, D=512).
 //! - [`CudaContext::kv8_bt_copy_block`]: single-launch D2D block copy for CoW partial-tail forks.
 //!
 //! All multi-row entries read `StepParams` (`pos`/`kv_len`/`status`) and `block_table` entries on
@@ -820,7 +820,7 @@ impl CudaContext {
     }
 
     /// Queues causal multi-row prefill attention over a shared physical block pool via
-    /// `block_table` (`G=4/8, D=128/256` and `G=4, D=512`, zero partial scratch).
+    /// `block_table` (`G=4/8, D=128/256`; `G=16, D=128`; and `G=4, D=512`, zero partial scratch).
     pub(crate) fn kv8_bt_prefill(
         &self,
         stream: &DeviceStream,

@@ -98,9 +98,9 @@ typedef struct inference_cuda_kv8_bt_decode_multi_args {
     void *out;               /* f32 [n][n_head * head_dim], 4-aligned */
     int n;                   /* sequences, 1..256 */
     int ld;                  /* proj row stride (>= n_head * 2 * head_dim when proj != NULL) */
-    int n_head;              /* 4 * n_kv_head or 8 * n_kv_head */
+    int n_head;              /* 4 * n_kv_head, 8 * n_kv_head, or 16 * n_kv_head (D=128) */
     int n_kv_head;           /* 1..64 */
-    int head_dim;            /* 128 or 256 (G=4,8); 512 (G=4) */
+    int head_dim;            /* 128 (G=4,8,16); 256 (G=4,8); 512 (G=4) */
     int total_blocks;        /* mapped physical pool blocks including reserved block 0 (>= 2) */
     int max_splits;          /* 1..128 */
     int min_keys;            /* multiple of 64, 64..2^20 */
@@ -153,9 +153,9 @@ typedef struct inference_cuda_kv8_bt_prefill_args {
     int pos0;                /* logical position of query row 0 (>= 0); row r sees 0..pos0+r+1 */
     int m;                   /* query rows, 1..65535 */
     int ld;                  /* proj row stride (>= n_head * 2 * head_dim when proj != NULL) */
-    int n_head;              /* 4 * n_kv_head or 8 * n_kv_head */
+    int n_head;              /* 4 * n_kv_head, 8 * n_kv_head, or 16 * n_kv_head (D=128) */
     int n_kv_head;           /* 1..64 */
-    int head_dim;            /* 128 or 256 (G=4,8); 512 (G=4) */
+    int head_dim;            /* 128 (G=4,8,16); 256 (G=4,8); 512 (G=4) */
     int total_blocks;        /* mapped physical pool blocks including reserved block 0 (>= 2) */
     int max_blocks;          /* entries in block_table (>= 1) */
     int window;              /* 0 = full causal prefix, >0 = last window keys */

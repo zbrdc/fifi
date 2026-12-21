@@ -230,6 +230,7 @@ struct DecodeMultiArgs {
 
 template <int G>
 __device__ __forceinline__ void kv8_bt_accum_pv_row(const float *p_row, float v, float (&acc)[G]) {
+    static_assert(G == 4 || G == 8 || G == 16, "kv8_bt_accum_pv_row supports G in {4, 8, 16}");
     const float4 pa = *reinterpret_cast<const float4 *>(p_row + 0);
     acc[0] = fmaf(pa.x, v, acc[0]);
     acc[1] = fmaf(pa.y, v, acc[1]);
@@ -544,6 +545,19 @@ bool valid_append_geom(int n_kv_head, int head_dim, int total_blocks, int code_s
            head_dim <= kMaxHead && head_dim % kQuant == 0 && total_blocks >= 2 &&
            total_blocks <= kMaxBlocks &&
            (code_scale == kStoredHalf || code_scale == kUnroundedF32);
+}
+
+bool valid_gqa_head_dim(int n_head, int n_kv_head, int head_dim, bool &g16, bool &g8) {
+    if (n_kv_head < 1 || n_kv_head > kMaxKvHeads) {
+        g16 = false;
+        g8 = false;
+        return false;
+    }
+    g16 = n_head == 16 * n_kv_head;
+    g8 = n_head == 8 * n_kv_head;
+    const bool g4 = n_head == 4 * n_kv_head;
+    return (g16 && head_dim == 128) || (g8 && (head_dim == 128 || head_dim == 256)) ||
+           (g4 && (head_dim == 128 || head_dim == 256 || head_dim == 512));
 }
 
 bool valid_layout_strides(int layout_mode, int total_blocks, int code_stride_blocks,
@@ -1424,21 +1438,15 @@ extern "C" int inference_cuda_kv8_bt_decode_multi_launch(
             !valid_planes(in->k_codes, in->k_scales, in->v_codes, in->v_scales)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
-        const bool g16 = in->n_head == 16 * in->n_kv_head;
-        const bool g8 = in->n_head == 8 * in->n_kv_head;
-        const bool g4 = in->n_head == 4 * in->n_kv_head;
-        const bool dim_ok =
-            (g16 && in->head_dim == 128) ||
-            (g8 && (in->head_dim == 128 || in->head_dim == 256)) ||
-            (g4 && (in->head_dim == 128 || in->head_dim == 256 || in->head_dim == 512));
+        bool g16 = false, g8 = false;
+        const bool dim_ok = valid_gqa_head_dim(in->n_head, in->n_kv_head, in->head_dim, g16, g8);
         const bool gate_ok = in->proj == nullptr || in->ld >= in->n_head * 2 * in->head_dim;
         const bool scale_ok = in->scale > 0.f && in->scale < 1e30f;
         if (!dim_ok || !gate_ok || !scale_ok || in->n < 1 ||
-            in->n > INFERENCE_CUDA_KV8_BT_MAX_ROWS || in->n_kv_head < 1 ||
-            in->n_kv_head > kMaxKvHeads || in->total_blocks < 2 || in->total_blocks > kMaxBlocks ||
-            in->max_splits < 1 || in->max_splits > kMaxSplits || in->min_keys < kTile ||
-            in->min_keys % kTile != 0 || in->min_keys > (1 << 20) || in->window < 0 ||
-            in->reserved != 0 ||
+            in->n > INFERENCE_CUDA_KV8_BT_MAX_ROWS || in->total_blocks < 2 ||
+            in->total_blocks > kMaxBlocks || in->max_splits < 1 || in->max_splits > kMaxSplits ||
+            in->min_keys < kTile || in->min_keys % kTile != 0 || in->min_keys > (1 << 20) ||
+            in->window < 0 || in->reserved != 0 ||
             !valid_layout_strides(in->layout_mode, in->total_blocks, in->code_stride_blocks,
                                   in->scale_stride_blocks)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
@@ -1503,24 +1511,18 @@ extern "C" int inference_cuda_kv8_bt_cascade_decode_multi_launch(
             !aligned_to(in->k_scales, 8) || !aligned_to(in->v_scales, 8)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
-        const bool g16 = in->n_head == 16 * in->n_kv_head;
-        const bool g8 = in->n_head == 8 * in->n_kv_head;
-        const bool g4 = in->n_head == 4 * in->n_kv_head;
-        const bool dim_ok =
-            (g16 && in->head_dim == 128) ||
-            (g8 && (in->head_dim == 128 || in->head_dim == 256)) ||
-            (g4 && (in->head_dim == 128 || in->head_dim == 256 || in->head_dim == 512));
+        bool g16 = false, g8 = false;
+        const bool dim_ok = valid_gqa_head_dim(in->n_head, in->n_kv_head, in->head_dim, g16, g8);
         const bool gate_ok = in->proj == nullptr || in->ld >= in->n_head * 2 * in->head_dim;
         const bool scale_ok = in->scale > 0.f && in->scale < 1e30f;
         const bool prefix_ok = cin->shared_prefix_tokens >= kBlockTokens &&
                                (cin->shared_prefix_tokens % kBlockTokens) == 0 &&
                                (cin->shared_prefix_tokens / kBlockTokens) < in->total_blocks;
         if (!dim_ok || !gate_ok || !scale_ok || !prefix_ok || in->n < 2 ||
-            in->n > INFERENCE_CUDA_KV8_BT_MAX_ROWS || in->n_kv_head < 1 ||
-            in->n_kv_head > kMaxKvHeads || in->total_blocks < 2 || in->total_blocks > kMaxBlocks ||
-            in->max_splits < 2 || in->max_splits > kMaxSplits || in->min_keys < kTile ||
-            in->min_keys % kTile != 0 || in->min_keys > (1 << 20) || in->window != 0 ||
-            in->reserved != 0 ||
+            in->n > INFERENCE_CUDA_KV8_BT_MAX_ROWS || in->total_blocks < 2 ||
+            in->total_blocks > kMaxBlocks || in->max_splits < 2 || in->max_splits > kMaxSplits ||
+            in->min_keys < kTile || in->min_keys % kTile != 0 || in->min_keys > (1 << 20) ||
+            in->window != 0 || in->reserved != 0 ||
             !valid_layout_strides(in->layout_mode, in->total_blocks, in->code_stride_blocks,
                                   in->scale_stride_blocks)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
@@ -1625,19 +1627,13 @@ extern "C" int inference_cuda_kv8_bt_prefill_launch(
             !aligned_to(in->k_scales, 8) || !aligned_to(in->v_scales, 8)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
-        const bool g16 = in->n_head == 16 * in->n_kv_head;
-        const bool g8 = in->n_head == 8 * in->n_kv_head;
-        const bool g4 = in->n_head == 4 * in->n_kv_head;
-        const bool dim_ok =
-            (g16 && in->head_dim == 128) ||
-            (g8 && (in->head_dim == 128 || in->head_dim == 256)) ||
-            (g4 && (in->head_dim == 128 || in->head_dim == 256 || in->head_dim == 512));
+        bool g16 = false, g8 = false;
+        const bool dim_ok = valid_gqa_head_dim(in->n_head, in->n_kv_head, in->head_dim, g16, g8);
         const bool scale_ok = in->scale > 0.f && in->scale < 1e30f;
         const bool gate_ok = in->proj == nullptr || in->ld >= in->n_head * 2 * in->head_dim;
         if (!dim_ok || !scale_ok || !gate_ok || in->pos0 < 0 || in->m < 1 || in->m > kMaxChunk ||
-            in->n_kv_head < 1 || in->n_kv_head > kMaxKvHeads || in->total_blocks < 2 ||
-            in->total_blocks > kMaxBlocks || in->max_blocks < 1 || in->window < 0 ||
-            in->reserved != 0 ||
+            in->total_blocks < 2 || in->total_blocks > kMaxBlocks || in->max_blocks < 1 ||
+            in->window < 0 || in->reserved != 0 ||
             !valid_layout_strides(in->layout_mode, in->total_blocks, in->code_stride_blocks,
                                   in->scale_stride_blocks)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;

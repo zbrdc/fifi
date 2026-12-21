@@ -2,7 +2,7 @@
 //!
 //! Covers:
 //! - Bit-exact (`0` ULP) identity vs scrambled block-table append + decode across Qwen3.6
-//!   `(G=8, D=256)`, `(G=4, D=128)`, and Gemma4 Bolt global `(G=4, D=512)` geometries, plus
+//!   `(G=8, D=256)`, `(G=4, D=128)`, `(G=16, D=128)`, and Gemma4 Bolt global `(G=4, D=512)` geometries, plus
 //!   contiguous `attn_decode_q8_multi` and f64 reference checks (`E3 = 2^-17`).
 //! - 4-way concurrent shared-prefix CoW batching (`8` physical blocks vs `20` logical = `60%`
 //!   VRAM savings) with `0`-ULP parity against independent unshared sequences.
@@ -1716,8 +1716,8 @@ fn kv8_bt_cascade_matches_decode_multi_and_measures_hbm_bandwidth() {
     let rig = Rig::new();
     let mut rng = Rng::new(0xCACC_A5E1_3090_0001);
 
-    // 1. Exact numerical parity across Qwen3.6 (G=8, D=256, ungated + sigmoid-gated) and
-    //    SenseNova (G=4, D=256) with 4 concurrent sequences sharing 16 physical blocks (2048 tok)
+    // 1. Exact numerical parity across (G=8, D=256, ungated + sigmoid-gated),
+    //    (G=4, D=256), and (G=16, D=128, gated) with 4 concurrent sequences sharing 16 physical blocks (2048 tok)
     //    plus distinct per-sequence suffixes (64..224 tokens).
     for (n_head, n_kv_head, head_dim, gated) in [
         (16usize, 2usize, 256usize, false),
