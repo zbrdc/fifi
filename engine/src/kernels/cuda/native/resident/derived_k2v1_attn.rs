@@ -818,6 +818,9 @@ pub(in crate::kernels::cuda) fn derived_k2v1_attn_gqa_launch(
         1 => 1,
         _ => return Err(invalid_argument()),
     };
+    if exact_k2v1 && (kw > 32 || vw > 32) {
+        return Err(invalid_argument());
+    }
     let total_parts = product(&[n_pages, splits])?;
     let _ = product(&[total_parts, gqa])?;
     let q_need = product(&[gqa, hd, 4])?;

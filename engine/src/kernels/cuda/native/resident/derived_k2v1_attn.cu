@@ -605,7 +605,10 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
     const float scale_log2 = a.scale * kLog2E;
     if (tid == 0 && !isfinite(scale_log2)) bad = 1;
     if constexpr (kExactK2V1) {
-        if (tid == 0 && !(k_all_b2 && v_all_b1 && k_active == D && v_active == D)) bad = 1;
+        if (tid == 0 && !(k_all_b2 && v_all_b1 && k_active == D && v_active == D &&
+                          a.k_row_words <= kWarp && a.v_row_words <= kWarp)) {
+            bad = 1;
+        }
     }
     if (__syncthreads_or(bad)) {
         if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
@@ -762,7 +765,8 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
             const uint32_t *vr1 = vr0 + a.v_row_words;
             const uint32_t *vr2 = vr1 + a.v_row_words;
             const uint32_t *vr3 = vr2 + a.v_row_words;
-            // Coalesced load includes the trailing gain word at lane == v_gain_word (<= 8).
+            // Coalesced load includes the trailing gain word at lane == v_gain_word (< kWarp; 8
+            // when unpadded at D=256).
             const uint32_t vw0 = (lane <= v_gain_word) ? vr0[lane] : 0u;
             const uint32_t vw1 = (lane <= v_gain_word) ? vr1[lane] : 0u;
             const uint32_t vw2 = (lane <= v_gain_word) ? vr2[lane] : 0u;
@@ -2008,8 +2012,9 @@ static int launch_gqa_impl(const inference_cuda_derived_k2v1_attn_gqa_args *in, 
             in->n_splits > kMaxSplits || in->n_splits > in->rows || in->gqa_group < 1 ||
             in->gqa_group > 16 || (in->tile_g != 2 && in->tile_g != 4 && in->tile_g != 8) ||
             in->n_pages < 1 || in->n_pages > 65535 ||
-            (in->table_shared != 0 && in->table_shared != 1) || !isfinite(in->scale) ||
-            !(in->scale > 0.f)) {
+            (in->table_shared != 0 && in->table_shared != 1) ||
+            (kExactK2V1 && (in->k_row_words > kWarp || in->v_row_words > kWarp)) ||
+            !isfinite(in->scale) || !(in->scale > 0.f)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         GqaArgs a = {};

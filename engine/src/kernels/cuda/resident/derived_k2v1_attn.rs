@@ -348,6 +348,7 @@ impl CudaContext {
             || !(1..=MAX_GQA_GROUP).contains(&shape.gqa_group)
             || !matches!(shape.tile_g, 2 | 4 | 8)
             || !(1..=MAX_GQA_PAGES).contains(&n_pages)
+            || (exact_k2v1 && (shape.k_row_words > 32 || shape.v_row_words > 32))
             || !shape.scale.is_finite()
             || shape.scale <= 0.0
         {
