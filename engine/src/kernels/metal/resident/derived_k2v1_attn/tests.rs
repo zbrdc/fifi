@@ -7,9 +7,9 @@ use std::sync::Arc;
 use super::{
     DerivedExactTailCall, DerivedExactTailShape, DerivedK2v1Call, DerivedK2v1GqaCall,
     DerivedK2v1GqaShape, DerivedK2v1MergeCall, DerivedK2v1MergeCombineCall,
-    DerivedK2v1MergeCombineShape, DerivedK2v1MergeShape, DerivedK2v1Shape, KERNEL_GQA4,
-    KERNEL_GQA4_D128, KERNEL_GQA4_EXACT, KERNEL_GQA4_EXACT_D128, recommended_multipage_tile_g,
-    recommended_tile_g,
+    DerivedK2v1MergeCombineShape, DerivedK2v1MergeShape, DerivedK2v1Shape, DerivedKvPackCall,
+    DerivedKvPackShape, KERNEL_GQA4, KERNEL_GQA4_D128, KERNEL_GQA4_EXACT, KERNEL_GQA4_EXACT_D128,
+    recommended_multipage_tile_g, recommended_tile_g,
 };
 use crate::family::mem::quota::Quota;
 use crate::family::step::derived_attention::fast_linear::{
@@ -3807,4 +3807,345 @@ fn metal_derived_exact_tail_and_merge_combine_parity_and_refusals() {
         })
         .is_err()
     );
+}
+
+#[test]
+fn metal_derived_kv_encode_pack_matches_kvq_codec_and_refuses_bad_inputs() {
+    use crate::family::kvq_codec;
+    let rig = Rig::new();
+    let ctx = &rig.ctx;
+    for &(hd, ring_mode) in &[(128usize, false), (128usize, true), (256usize, true)] {
+        let (hkv, cache_rows, n_rows) = (2usize, 24usize, 18usize);
+        let first_row = if ring_mode { 14usize } else { 3usize };
+        let kv_f32: Vec<f32> = synth(cache_rows * hkv * hd, 0x4500 + hd as u32)
+            .into_iter()
+            .map(|x| half::f16::from_f32(x).to_f32())
+            .collect();
+        let kv_f16: Vec<u16> = kv_f32
+            .iter()
+            .map(|&x| half::f16::from_f32(x).to_bits())
+            .collect();
+        let kv_b = Padded::new(ctx, &f16_bytes(&kv_f16), 0);
+
+        for &is_v in &[false, true] {
+            let mut tables = Vec::with_capacity(hkv);
+            let mut mu_all = Vec::with_capacity(hkv * hd);
+            let mut fwd_all = Vec::with_capacity(hkv * hd * hd);
+            let mut step_all = Vec::with_capacity(hkv * hd);
+            let mut bits_all = Vec::with_capacity(hkv * hd);
+            let mut perm_all = Vec::with_capacity(hkv * hd);
+            let mut gden_all = Vec::with_capacity(hkv);
+            let mut row_words = 0usize;
+
+            for kvh in 0..hkv {
+                let mut head_rows = Vec::with_capacity(n_rows * hd);
+                for r in 0..n_rows {
+                    let abs_r = if ring_mode {
+                        (first_row + r) % cache_rows
+                    } else {
+                        first_row + r
+                    };
+                    let off = (abs_r * hkv + kvh) * hd;
+                    head_rows.extend_from_slice(&kv_f32[off..off + hd]);
+                }
+                let metric = mixed_metric(hd, 0x9900 + kvh as u32 + hd as u32);
+                let avg_bits = if is_v { 1.0 } else { 2.0 };
+                let mut tbl = kvq_codec::Table::new(hd, is_v);
+                kvq_codec::fit(&mut tbl, &head_rows, &metric, avg_bits, is_v).expect("fit table");
+                let perm = kvq_codec::pack_perm(&tbl);
+                let rw = kvq_codec::pack_words(&tbl) + usize::from(is_v);
+                row_words = row_words.max(rw);
+                mu_all.extend_from_slice(&tbl.mu);
+                fwd_all.extend_from_slice(&tbl.fwd);
+                step_all.extend_from_slice(&tbl.step);
+                bits_all.extend_from_slice(&tbl.bits);
+                perm_all.extend(perm.iter().map(|&p| p as u16));
+                gden_all.push(tbl.gain_den);
+                tables.push((tbl, head_rows, rw));
+            }
+            if is_v {
+                row_words = row_words.max(2);
+            }
+            let mu_b = Padded::new(ctx, &f32_bytes(&mu_all), 0);
+            let fwd_b = Padded::new(ctx, &f32_bytes(&fwd_all), 0);
+            let step_b = Padded::new(ctx, &f32_bytes(&step_all), 0);
+            let bits_b = Padded::new(ctx, &bits_all, 0);
+            let perm_bytes: Vec<u8> = perm_all.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let perm_b = Padded::new(ctx, &perm_bytes, 0);
+            let gd_b = Padded::new(ctx, &f32_bytes(&gden_all), 0);
+            let out_b = Padded::new(ctx, &vec![0u8; hkv * n_rows * row_words * 4], 0);
+            let st_b = Padded::new(ctx, &u32_bytes(&[0]), 0);
+
+            ctx.derived_kv_encode_pack(DerivedKvPackCall {
+                kv_cache: kv_b.all(),
+                mu: mu_b.all(),
+                fwd: fwd_b.all(),
+                step: step_b.all(),
+                bits: bits_b.all(),
+                perm: perm_b.all(),
+                gain_den: is_v.then(|| gd_b.all()),
+                out_packed: out_b.all(),
+                status: st_b.all(),
+                shape: DerivedKvPackShape {
+                    first_row,
+                    n_rows,
+                    cache_rows,
+                    n_kv_head: hkv,
+                    head_dim: hd,
+                    row_words,
+                    ring_mode,
+                    is_v,
+                },
+            })
+            .expect("kv_encode_pack launch");
+            assert_eq!(read_u32(&st_b, "pack st"), 0);
+            let got_raw = out_b.read("out_packed");
+            let got_words: Vec<u32> = got_raw
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+
+            let mut exact_words = 0usize;
+            let mut total_words = 0usize;
+            let mut max_dec_err = 0.0f32;
+            for (kvh, (tbl, head_rows, rw)) in tables.iter().enumerate() {
+                let rw = *rw;
+                let mut codes = vec![0i8; n_rows * hd];
+                let mut gain = vec![0.0f32; if is_v { n_rows } else { 0 }];
+                kvq_codec::encode(tbl, head_rows, &mut codes, &mut gain);
+                let mut want_packed = vec![0u32; n_rows * row_words];
+                for r in 0..n_rows {
+                    let gslice = if is_v { &gain[r..r + 1] } else { &[] };
+                    kvq_codec::pack_rows(
+                        tbl,
+                        &codes[r * hd..(r + 1) * hd],
+                        gslice,
+                        &mut want_packed[r * row_words..r * row_words + rw],
+                    );
+                    if is_v && rw < row_words {
+                        let gword = want_packed[r * row_words + rw - 1];
+                        want_packed[r * row_words + row_words - 1] = gword;
+                        want_packed[r * row_words + rw - 1] = 0;
+                    }
+                }
+                let got_h = &got_words[kvh * n_rows * row_words..(kvh + 1) * n_rows * row_words];
+                for (&gw, &ww) in got_h.iter().zip(&want_packed) {
+                    total_words += 1;
+                    if gw == ww {
+                        exact_words += 1;
+                    }
+                }
+                // Verify decoded values match CPU encode/decode within 1 quantization step.
+                for r in 0..n_rows {
+                    let mut gc = vec![0i8; hd];
+                    let mut gg = vec![0.0f32; usize::from(is_v)];
+                    let mut wc = vec![0i8; hd];
+                    let mut wg = vec![0.0f32; usize::from(is_v)];
+                    let mut grow = got_h[r * row_words..r * row_words + rw].to_vec();
+                    let mut wrow = want_packed[r * row_words..r * row_words + rw].to_vec();
+                    if is_v && rw < row_words {
+                        grow[rw - 1] = got_h[r * row_words + row_words - 1];
+                        wrow[rw - 1] = want_packed[r * row_words + row_words - 1];
+                    }
+                    kvq_codec::unpack_rows(tbl, &grow, &mut gc, &mut gg);
+                    kvq_codec::unpack_rows(tbl, &wrow, &mut wc, &mut wg);
+                    for c in 0..hd {
+                        assert!(
+                            (i16::from(gc[c]) - i16::from(wc[c])).abs() <= 1,
+                            "hd={hd} ring={ring_mode} is_v={is_v} kvh={kvh} r={r} c={c}: got={} want={}",
+                            gc[c],
+                            wc[c]
+                        );
+                    }
+                    let mut gdec = vec![0.0f32; hd];
+                    let mut wdec = vec![0.0f32; hd];
+                    kvq_codec::decode(tbl, &gc, &gg, &mut gdec);
+                    kvq_codec::decode(tbl, &wc, &wg, &mut wdec);
+                    for d in 0..hd {
+                        max_dec_err = max_dec_err.max((gdec[d] - wdec[d]).abs());
+                    }
+                }
+            }
+            eprintln!(
+                "METAL_PACK hd={hd} ring={ring_mode} is_v={is_v} exact_words={exact_words}/{total_words} max_dec_err={max_dec_err:.3e}"
+            );
+            assert!(
+                exact_words == total_words || max_dec_err < 0.25,
+                "hd={hd} ring={ring_mode} is_v={is_v} exact={exact_words}/{total_words} err={max_dec_err}"
+            );
+        }
+    }
+
+    // Refusal checks: host errors before encoding + device status|=4 for bad bits/perm/row_words/NaN.
+    let (hd, hkv, cache_rows, n_rows, rw) = (128usize, 1usize, 8usize, 4usize, 10usize);
+    let ok_f16 = Padded::new(ctx, &vec![0u8; cache_rows * hkv * hd * 2], 0);
+    let ok_mu = Padded::new(ctx, &vec![0u8; hkv * hd * 4], 0);
+    let ok_fwd = Padded::new(ctx, &vec![0u8; hkv * hd * hd * 4], 0);
+    let ok_step = Padded::new(ctx, &f32_bytes(&vec![0.1f32; hkv * hd]), 0);
+    let ok_bits = Padded::new(ctx, &vec![1u8; hkv * hd], 0);
+    let ok_perm: Vec<u8> = (0..hd as u16).flat_map(|x| x.to_le_bytes()).collect();
+    let ok_perm_b = Padded::new(ctx, &ok_perm, 0);
+    let ok_gd = Padded::new(ctx, &f32_bytes(&[1.0f32]), 0);
+    let ok_out = Padded::new(ctx, &vec![0u8; hkv * n_rows * rw * 4], 0);
+    let ok_st = Padded::new(ctx, &u32_bytes(&[0]), 0);
+
+    // Host: is_v=true without gain_den, is_v=false with gain_den, linear overflow, ring overflow
+    assert!(
+        ctx.derived_kv_encode_pack(DerivedKvPackCall {
+            kv_cache: ok_f16.all(),
+            mu: ok_mu.all(),
+            fwd: ok_fwd.all(),
+            step: ok_step.all(),
+            bits: ok_bits.all(),
+            perm: ok_perm_b.all(),
+            gain_den: None,
+            out_packed: ok_out.all(),
+            status: ok_st.all(),
+            shape: DerivedKvPackShape {
+                first_row: 0,
+                n_rows,
+                cache_rows,
+                n_kv_head: hkv,
+                head_dim: hd,
+                row_words: rw,
+                ring_mode: false,
+                is_v: true,
+            },
+        })
+        .is_err()
+    );
+    assert!(
+        ctx.derived_kv_encode_pack(DerivedKvPackCall {
+            kv_cache: ok_f16.all(),
+            mu: ok_mu.all(),
+            fwd: ok_fwd.all(),
+            step: ok_step.all(),
+            bits: ok_bits.all(),
+            perm: ok_perm_b.all(),
+            gain_den: Some(ok_gd.all()),
+            out_packed: ok_out.all(),
+            status: ok_st.all(),
+            shape: DerivedKvPackShape {
+                first_row: 0,
+                n_rows,
+                cache_rows,
+                n_kv_head: hkv,
+                head_dim: hd,
+                row_words: rw,
+                ring_mode: false,
+                is_v: false,
+            },
+        })
+        .is_err()
+    );
+    assert!(
+        ctx.derived_kv_encode_pack(DerivedKvPackCall {
+            kv_cache: ok_f16.all(),
+            mu: ok_mu.all(),
+            fwd: ok_fwd.all(),
+            step: ok_step.all(),
+            bits: ok_bits.all(),
+            perm: ok_perm_b.all(),
+            gain_den: None,
+            out_packed: ok_out.all(),
+            status: ok_st.all(),
+            shape: DerivedKvPackShape {
+                first_row: 6,
+                n_rows: 4,
+                cache_rows,
+                n_kv_head: hkv,
+                head_dim: hd,
+                row_words: rw,
+                ring_mode: false,
+                is_v: false,
+            },
+        })
+        .is_err()
+    );
+    assert!(
+        ctx.derived_kv_encode_pack(DerivedKvPackCall {
+            kv_cache: ok_f16.all(),
+            mu: ok_mu.all(),
+            fwd: ok_fwd.all(),
+            step: ok_step.all(),
+            bits: ok_bits.all(),
+            perm: ok_perm_b.all(),
+            gain_den: None,
+            out_packed: ok_out.all(),
+            status: ok_st.all(),
+            shape: DerivedKvPackShape {
+                first_row: 0,
+                n_rows: 9,
+                cache_rows,
+                n_kv_head: hkv,
+                head_dim: hd,
+                row_words: rw,
+                ring_mode: true,
+                is_v: false,
+            },
+        })
+        .is_err()
+    );
+
+    // Device status|=4: bits > 8, perm >= hd, row_words too small, NaN input
+    let mut bad_bits = vec![1u8; hd];
+    bad_bits[0] = 9;
+    let bad_bits_b = Padded::new(ctx, &bad_bits, 0);
+    let mut bad_perm: Vec<u16> = (0..hd as u16).collect();
+    bad_perm[0] = hd as u16;
+    let bad_perm_b = Padded::new(
+        ctx,
+        &bad_perm
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>(),
+        0,
+    );
+    let mut nan_kv = vec![0u16; cache_rows * hkv * hd];
+    nan_kv[0] = half::f16::NAN.to_bits();
+    let nan_kv_b = Padded::new(ctx, &f16_bytes(&nan_kv), 0);
+
+    for (label, kv, bits, perm, row_w) in [
+        (
+            "bad_bits",
+            ok_f16.all(),
+            bad_bits_b.all(),
+            ok_perm_b.all(),
+            rw,
+        ),
+        (
+            "bad_perm",
+            ok_f16.all(),
+            ok_bits.all(),
+            bad_perm_b.all(),
+            rw,
+        ),
+        ("short_rw", ok_f16.all(), ok_bits.all(), ok_perm_b.all(), 2),
+        ("nan_kv", nan_kv_b.all(), ok_bits.all(), ok_perm_b.all(), rw),
+    ] {
+        let st = Padded::new(ctx, &u32_bytes(&[0]), 0);
+        ctx.derived_kv_encode_pack(DerivedKvPackCall {
+            kv_cache: kv,
+            mu: ok_mu.all(),
+            fwd: ok_fwd.all(),
+            step: ok_step.all(),
+            bits,
+            perm,
+            gain_den: None,
+            out_packed: ok_out.all(),
+            status: st.all(),
+            shape: DerivedKvPackShape {
+                first_row: 0,
+                n_rows,
+                cache_rows,
+                n_kv_head: hkv,
+                head_dim: hd,
+                row_words: row_w,
+                ring_mode: false,
+                is_v: false,
+            },
+        })
+        .expect(label);
+        assert_eq!(read_u32(&st, label), 4, "{label}");
+    }
 }

@@ -2503,3 +2503,255 @@ kernel void derived_k2v1_merge_combine(device const float *drv_m [[buffer(0)]],
     out[hg * D + d] = res;
   }
 }
+
+struct DerivedKvPackParams {
+  uint first_row;
+  uint n_rows;
+  uint cache_rows;
+  uint n_kv_head;
+  uint head_dim;
+  uint row_words;
+  uint ring_mode;
+  uint is_v;
+  uint pad;
+};
+
+static inline float2 df_two_sum(float a, float b) {
+  const float s = a + b;
+  const float bb = s - a;
+  const float e = (a - (s - bb)) + (b - bb);
+  return float2(s, e);
+}
+
+static inline float2 df_add(float2 a, float2 b) {
+  float2 s = df_two_sum(a.x, b.x);
+  const float t = a.y + b.y + s.y;
+  return df_two_sum(s.x, t);
+}
+
+static inline float2 df_sq(float x) {
+  const float p = x * x;
+  const float e = fma(x, x, -p);
+  return float2(p, e);
+}
+
+static inline size_t ring_abs_row_u(uint first_row, uint r, uint cache_rows, uint ring_mode) {
+  const size_t abs_r = (size_t)first_row + (size_t)r;
+  return (ring_mode != 0u) ? (abs_r % (size_t)cache_rows) : abs_r;
+}
+
+// Transforms, quantizes, and bit-packs FP16 K/V rows directly into device u32 code words.
+// Matches kvq_codec::{encode,pack_rows} and CUDA derived_kv_encode_pack_k with fail-closed
+// status |= 4 semantics. Uses compensated float2 (hi, lo) reduction for V gain_den normalization.
+template <uint kDimMax>
+static inline void derived_kv_encode_pack_impl(
+    device const half *kv_cache, device const float *mu, device const float *fwd,
+    device const float *step, device const uchar *bits, device const ushort *perm,
+    device const float *gain_den, device uint *out_packed, device atomic_uint *status,
+    constant DerivedKvPackParams &p, threadgroup float *sm_xc, threadgroup float2 *sm_ss,
+    threadgroup float &sm_g, threadgroup char *sm_code, threadgroup uint *bad_lanes, uint3 tg_id,
+    uint tid) {
+  const uint r = tg_id.x;
+  const uint kvh = tg_id.y;
+  const uint hd = p.head_dim;
+  if (r >= p.n_rows || kvh >= p.n_kv_head) {
+    return;
+  }
+  if (hd > kDimMax || (p.is_v != 0u && p.row_words < 2u) || p.row_words < 1u) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+    }
+    return;
+  }
+  const size_t stride = (size_t)p.n_kv_head * (size_t)hd;
+  const size_t h_off = (size_t)kvh * (size_t)hd;
+  device const float *mu_h = mu + h_off;
+  device const float *fwd_h = fwd + h_off * (size_t)hd;
+  device const float *step_h = step + h_off;
+  device const uchar *bits_h = bits + h_off;
+  device const ushort *perm_h = perm + h_off;
+
+  int bad = 0;
+  if (tid < hd) {
+    const float mu_d = mu_h[tid];
+    const size_t row = ring_abs_row_u(p.first_row, r, p.cache_rows, p.ring_mode);
+    const float xv = float(kv_cache[row * stride + h_off + (size_t)tid]);
+    if (!isfinite(mu_d) || !isfinite(xv)) {
+      bad = 1;
+    }
+    sm_xc[tid] = xv - mu_d;
+  }
+  if (merge_tg_any_bad(bad, bad_lanes, tid) != 0u) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+    }
+    return;
+  }
+
+  float yc = 0.0f;
+  if (tid < hd) {
+    for (uint i = 0u; i < hd; ++i) {
+      yc += sm_xc[i] * fwd_h[(size_t)i * (size_t)hd + (size_t)tid];
+    }
+    if (!isfinite(yc)) {
+      bad = 1;
+    }
+  }
+  if (p.is_v != 0u) {
+    const float gden = gain_den[kvh];
+    if (!(gden > 0.0f) || !isfinite(gden)) {
+      bad = 1;
+    }
+    float2 part = (tid < hd) ? df_sq(yc) : float2(0.0f, 0.0f);
+    const uint lane = tid & 31u;
+    const uint warp = tid >> 5u;
+    for (ushort off = ushort(16); off > ushort(0); off >>= 1u) {
+      const float2 other = float2(simd_shuffle_down(part.x, off), simd_shuffle_down(part.y, off));
+      part = df_add(part, other);
+    }
+    if (lane == 0u) {
+      sm_ss[warp] = part;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+      float2 ss = float2(0.0f, 0.0f);
+      for (uint w = 0u; w < kWarps; ++w) {
+        ss = df_add(ss, sm_ss[w]);
+      }
+      const float total_ss = ss.x + ss.y;
+      const float g =
+          (gden > 0.0f && isfinite(gden) && total_ss >= 0.0f && isfinite(total_ss))
+              ? (sqrt(total_ss / gden) + 1e-8f)
+              : 0.0f;
+      if (!(g > 0.0f) || !isfinite(g)) {
+        bad = 1;
+      }
+      sm_g = g;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < hd && sm_g > 0.0f) {
+      yc /= sm_g;
+    }
+  }
+  if (tid < hd) {
+    const uint b = (uint)bits_h[tid];
+    if (b > 8u) {
+      bad = 1;
+      sm_code[tid] = char(0);
+    } else if (b == 0u) {
+      sm_code[tid] = char(0);
+    } else {
+      const float st = step_h[tid];
+      if (!(st > 0.0f) || !isfinite(st) || !isfinite(yc)) {
+        bad = 1;
+        sm_code[tid] = char(0);
+      } else {
+        const float half_rng = (float)(1u << (b - 1u));
+        float q = floor(yc / st);
+        if (q < -half_rng) {
+          q = -half_rng;
+        }
+        if (q > half_rng - 1.0f) {
+          q = half_rng - 1.0f;
+        }
+        sm_code[tid] = char((int)q);
+      }
+    }
+  }
+  if (tid == 0u) {
+    uint o = 0u;
+    for (uint idx = 0u; idx < hd; ++idx) {
+      const uint pc = (uint)perm_h[idx];
+      if (pc >= hd) {
+        bad = 1;
+        break;
+      }
+      const uint b = (uint)bits_h[pc];
+      if (b > 8u) {
+        bad = 1;
+        break;
+      }
+      o += b;
+    }
+    const uint need_words = (o + 31u) / 32u + ((p.is_v != 0u) ? 1u : 0u);
+    if (need_words > p.row_words) {
+      bad = 1;
+    }
+  }
+  if (merge_tg_any_bad(bad, bad_lanes, tid) != 0u) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+    }
+    return;
+  }
+  device uint *out_row =
+      out_packed + ((size_t)kvh * (size_t)p.n_rows + (size_t)r) * (size_t)p.row_words;
+  for (uint w = tid; w < p.row_words; w += kThreads) {
+    out_row[w] = 0u;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    uint o = 0u;
+    for (uint idx = 0u; idx < hd; ++idx) {
+      const uint pc = (uint)perm_h[idx];
+      const uint b = (uint)bits_h[pc];
+      if (b == 0u) {
+        continue;
+      }
+      const uint u = ((uint)((int)sm_code[pc] + (int)(1u << (b - 1u)))) & ((1u << b) - 1u);
+      const uint word = o >> 5u;
+      const uint shift = o & 31u;
+      out_row[word] |= u << shift;
+      if (shift + b > 32u) {
+        out_row[word + 1u] |= u >> (32u - shift);
+      }
+      o += b;
+    }
+    if (p.is_v != 0u) {
+      out_row[p.row_words - 1u] = (uint)as_type<ushort>(half(sm_g));
+    }
+  }
+}
+
+kernel void derived_kv_encode_pack(device const half *kv_cache [[buffer(0)]],
+                                   device const float *mu [[buffer(1)]],
+                                   device const float *fwd [[buffer(2)]],
+                                   device const float *step [[buffer(3)]],
+                                   device const uchar *bits [[buffer(4)]],
+                                   device const ushort *perm [[buffer(5)]],
+                                   device const float *gain_den [[buffer(6)]],
+                                   device uint *out_packed [[buffer(7)]],
+                                   device atomic_uint *status [[buffer(8)]],
+                                   constant DerivedKvPackParams &p [[buffer(9)]],
+                                   uint3 tg_id [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float sm_xc[kMaxDim];
+  threadgroup float2 sm_ss[kWarps];
+  threadgroup float sm_g;
+  threadgroup char sm_code[kMaxDim];
+  threadgroup uint bad_lanes[kWarps];
+  derived_kv_encode_pack_impl<kMaxDim>(kv_cache, mu, fwd, step, bits, perm, gain_den, out_packed,
+                                       status, p, sm_xc, sm_ss, sm_g, sm_code, bad_lanes, tg_id,
+                                       tid);
+}
+
+kernel void derived_kv_encode_pack_d128(device const half *kv_cache [[buffer(0)]],
+                                        device const float *mu [[buffer(1)]],
+                                        device const float *fwd [[buffer(2)]],
+                                        device const float *step [[buffer(3)]],
+                                        device const uchar *bits [[buffer(4)]],
+                                        device const ushort *perm [[buffer(5)]],
+                                        device const float *gain_den [[buffer(6)]],
+                                        device uint *out_packed [[buffer(7)]],
+                                        device atomic_uint *status [[buffer(8)]],
+                                        constant DerivedKvPackParams &p [[buffer(9)]],
+                                        uint3 tg_id [[threadgroup_position_in_grid]],
+                                        uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float sm_xc[128u];
+  threadgroup float2 sm_ss[kWarps];
+  threadgroup float sm_g;
+  threadgroup char sm_code[128u];
+  threadgroup uint bad_lanes[kWarps];
+  derived_kv_encode_pack_impl<128u>(kv_cache, mu, fwd, step, bits, perm, gain_den, out_packed,
+                                    status, p, sm_xc, sm_ss, sm_g, sm_code, bad_lanes, tg_id, tid);
+}

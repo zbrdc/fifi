@@ -39,6 +39,8 @@ const KERNEL_MERGE: &str = "derived_k2v1_merge";
 const KERNEL_EXACT_TAIL: &str = "derived_exact_tail";
 const KERNEL_EXACT_TAIL_D128: &str = "derived_exact_tail_d128";
 const KERNEL_MERGE_COMBINE: &str = "derived_k2v1_merge_combine";
+const KERNEL_KV_ENCODE_PACK: &str = "derived_kv_encode_pack";
+const KERNEL_KV_ENCODE_PACK_D128: &str = "derived_kv_encode_pack_d128";
 
 pub(crate) const MIN_HEAD_DIM: usize = 32;
 pub(crate) const MAX_HEAD_DIM: usize = 256;
@@ -193,6 +195,47 @@ struct DerivedK2v1MergeCombineParams {
     has_proj: u32,
 }
 const _: () = assert!(std::mem::size_of::<DerivedK2v1MergeCombineParams>() == 48);
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DerivedKvPackShape {
+    pub(crate) first_row: usize,
+    pub(crate) n_rows: usize,
+    pub(crate) cache_rows: usize,
+    pub(crate) n_kv_head: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) row_words: usize,
+    pub(crate) ring_mode: bool,
+    pub(crate) is_v: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DerivedKvPackCall<'b> {
+    pub(crate) kv_cache: DeviceRange<'b>,
+    pub(crate) mu: DeviceRange<'b>,
+    pub(crate) fwd: DeviceRange<'b>,
+    pub(crate) step: DeviceRange<'b>,
+    pub(crate) bits: DeviceRange<'b>,
+    pub(crate) perm: DeviceRange<'b>,
+    pub(crate) gain_den: Option<DeviceRange<'b>>,
+    pub(crate) out_packed: DeviceRange<'b>,
+    pub(crate) status: DeviceRange<'b>,
+    pub(crate) shape: DerivedKvPackShape,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DerivedKvPackParams {
+    first_row: u32,
+    n_rows: u32,
+    cache_rows: u32,
+    n_kv_head: u32,
+    head_dim: u32,
+    row_words: u32,
+    ring_mode: u32,
+    is_v: u32,
+    pad: u32,
+}
+const _: () = assert!(std::mem::size_of::<DerivedKvPackParams>() == 36);
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DerivedK2v1MergeShape {
@@ -395,6 +438,18 @@ impl MetalContext {
     ) -> Result<(), EngError> {
         let mut frame = self.frame();
         frame.derived_k2v1_merge_combine(call)?;
+        frame.drain().map(|_| ())
+    }
+
+    /// Transforms, quantizes, and bit-packs FP16 K or V rows directly into `[n_kv_head][n_rows][row_words]`
+    /// device `u32` code words on Metal (matching `kvq_codec::{encode,pack_rows}` and CUDA
+    /// `derived_kv_encode_pack_k`, with `_d128` specialization for `head_dim <= 128`).
+    pub(crate) fn derived_kv_encode_pack(
+        &self,
+        call: DerivedKvPackCall<'_>,
+    ) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.derived_kv_encode_pack(call)?;
         frame.drain().map(|_| ())
     }
 
@@ -742,6 +797,172 @@ impl Frame {
         }
         self.encode(&kernel, &bindings, &bytes, grid, [THREADS, 1, 1], 1)
     }
+
+    /// Encodes FP16 K/V rows into packed `DerivedPage` `u32` code words (dispatches `_d128` when
+    /// `head_dim <= 128`).
+    pub(crate) fn derived_kv_encode_pack(
+        &mut self,
+        call: DerivedKvPackCall<'_>,
+    ) -> Result<(), EngError> {
+        let shared = self.shared();
+        let (bindings, p) = plan_kv_pack_call(shared, &call)?;
+        let kname = if p.head_dim <= 128 {
+            KERNEL_KV_ENCODE_PACK_D128
+        } else {
+            KERNEL_KV_ENCODE_PACK
+        };
+        let kernel = shared.kernel(kname, SOURCE)?;
+        let mut bytes = [0u8; 36];
+        bytes[0..4].copy_from_slice(&p.first_row.to_le_bytes());
+        bytes[4..8].copy_from_slice(&p.n_rows.to_le_bytes());
+        bytes[8..12].copy_from_slice(&p.cache_rows.to_le_bytes());
+        bytes[12..16].copy_from_slice(&p.n_kv_head.to_le_bytes());
+        bytes[16..20].copy_from_slice(&p.head_dim.to_le_bytes());
+        bytes[20..24].copy_from_slice(&p.row_words.to_le_bytes());
+        bytes[24..28].copy_from_slice(&p.ring_mode.to_le_bytes());
+        bytes[28..32].copy_from_slice(&p.is_v.to_le_bytes());
+        bytes[32..36].copy_from_slice(&p.pad.to_le_bytes());
+        let grid: Grid = [p.n_rows as usize * THREADS, p.n_kv_head as usize, 1];
+        if grid
+            .iter()
+            .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+            .is_none_or(|total| total > u32::MAX as usize)
+        {
+            return Err(rule("kv_encode_pack launch grid exceeds u32::MAX threads"));
+        }
+        self.encode(&kernel, &bindings, &bytes, grid, [THREADS, 1, 1], 1)
+    }
+}
+
+fn plan_kv_pack_call(
+    shared: &Shared,
+    call: &DerivedKvPackCall<'_>,
+) -> Result<([Binding; 9], DerivedKvPackParams), EngError> {
+    let s = call.shape;
+    if !s.head_dim.is_multiple_of(MIN_HEAD_DIM)
+        || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&s.head_dim)
+        || !(1..=MAX_GRID_DIM).contains(&s.n_rows)
+        || !(1..=MAX_GRID_DIM).contains(&s.n_kv_head)
+        || s.cache_rows == 0
+    {
+        return Err(rule("invalid derived_kv_encode_pack shape"));
+    }
+    if s.is_v {
+        if call.gain_den.is_none() || s.row_words < 2 {
+            return Err(rule(
+                "V derived_kv_encode_pack requires gain_den and row_words >= 2",
+            ));
+        }
+    } else if call.gain_den.is_some() || s.row_words < 1 {
+        return Err(rule(
+            "K derived_kv_encode_pack rejects gain_den and requires row_words >= 1",
+        ));
+    }
+    if s.ring_mode {
+        if s.n_rows > s.cache_rows {
+            return Err(rule(
+                "ring derived_kv_encode_pack requires n_rows <= cache_rows",
+            ));
+        }
+    } else if s
+        .first_row
+        .checked_add(s.n_rows)
+        .is_none_or(|end| end > s.cache_rows)
+    {
+        return Err(rule(
+            "linear derived_kv_encode_pack requires first_row + n_rows <= cache_rows",
+        ));
+    }
+    let _ = to_u32(s.first_row)?;
+    let _ = to_u32(s.cache_rows)?;
+    let _ = to_u32(s.row_words)?;
+
+    let kv_bytes = s
+        .cache_rows
+        .checked_mul(s.n_kv_head)
+        .and_then(|v| v.checked_mul(s.head_dim))
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| rule("kv_encode_pack kv_cache byte overflow"))?;
+    let vec_f32_bytes = s
+        .n_kv_head
+        .checked_mul(s.head_dim)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| rule("kv_encode_pack vec byte overflow"))?;
+    let fwd_bytes = vec_f32_bytes
+        .checked_mul(s.head_dim)
+        .ok_or_else(|| rule("kv_encode_pack fwd byte overflow"))?;
+    let bits_bytes = s
+        .n_kv_head
+        .checked_mul(s.head_dim)
+        .ok_or_else(|| rule("kv_encode_pack bits byte overflow"))?;
+    let perm_bytes = bits_bytes
+        .checked_mul(2)
+        .ok_or_else(|| rule("kv_encode_pack perm byte overflow"))?;
+    let out_bytes = s
+        .n_kv_head
+        .checked_mul(s.n_rows)
+        .and_then(|v| v.checked_mul(s.row_words))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| rule("kv_encode_pack out_packed byte overflow"))?;
+
+    require_range(shared, "kv_cache", &call.kv_cache, kv_bytes, RANGE_ALIGN)?;
+    require_range(shared, "mu", &call.mu, vec_f32_bytes, RANGE_ALIGN)?;
+    require_range(shared, "fwd", &call.fwd, fwd_bytes, RANGE_ALIGN)?;
+    require_range(shared, "step", &call.step, vec_f32_bytes, RANGE_ALIGN)?;
+    require_range(shared, "bits", &call.bits, bits_bytes, RANGE_ALIGN)?;
+    require_range(shared, "perm", &call.perm, perm_bytes, RANGE_ALIGN)?;
+    require_range(
+        shared,
+        "out_packed",
+        &call.out_packed,
+        out_bytes,
+        RANGE_ALIGN,
+    )?;
+    require_range(shared, "status", &call.status, 4, RANGE_ALIGN)?;
+
+    let mut reads = vec![
+        call.kv_cache,
+        call.mu,
+        call.fwd,
+        call.step,
+        call.bits,
+        call.perm,
+    ];
+    if let Some(gd) = call.gain_den {
+        let gd_bytes = s
+            .n_kv_head
+            .checked_mul(4)
+            .ok_or_else(|| rule("kv_encode_pack gain_den byte overflow"))?;
+        require_range(shared, "gain_den", &gd, gd_bytes, RANGE_ALIGN)?;
+        reads.push(gd);
+    }
+    let writes = [call.out_packed, call.status];
+    check_rw_overlap(&writes, &reads)?;
+
+    Ok((
+        [
+            call.kv_cache.binding(),
+            call.mu.binding(),
+            call.fwd.binding(),
+            call.step.binding(),
+            call.bits.binding(),
+            call.perm.binding(),
+            call.gain_den.unwrap_or(call.mu).binding(),
+            call.out_packed.binding(),
+            call.status.binding(),
+        ],
+        DerivedKvPackParams {
+            first_row: to_u32(s.first_row)?,
+            n_rows: to_u32(s.n_rows)?,
+            cache_rows: to_u32(s.cache_rows)?,
+            n_kv_head: to_u32(s.n_kv_head)?,
+            head_dim: to_u32(s.head_dim)?,
+            row_words: to_u32(s.row_words)?,
+            ring_mode: u32::from(s.ring_mode),
+            is_v: u32::from(s.is_v),
+            pad: 0,
+        },
+    ))
 }
 
 fn check_rw_overlap(writes: &[DeviceRange<'_>], reads: &[DeviceRange<'_>]) -> Result<(), EngError> {
