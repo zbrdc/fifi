@@ -720,7 +720,26 @@ fn sparse_block_sketch_fused_bit_exact_and_refusals() {
     assert_eq!(read_u16s(&bounds_dev, &stream, bounds_elems)[0], 0x7c00);
     assert_eq!(read_u16s(&sketch_dev, &stream, sketch_elems)[0], 0xaa55);
 
-    // NaN chunk fused write propagates canonical 0x7e00 into both sketch and bounds.
+    // NaN chunk fused write propagates canonical 0x7e00 into bounds and matches sparse_sketch's
+    // `__float2half_rn(NaN)` quiet-NaN bits in sketch.
+    let ref_nan_sketch = ctx.allocate(sketch_elems * 2).expect("ref nan sketch");
+    ctx.sparse_sketch_chunk(
+        &stream,
+        SparseSketchShape {
+            rows: 1,
+            n_kv_head: hkv,
+            head_dim: hd,
+            rank,
+            cells,
+        },
+        SparseSketchData {
+            k: k_dev.range(0, k.len() * 4).expect("kr"),
+            basis: basis_dev.range(0, basis.len() * 4).expect("bas"),
+            sketch: ref_nan_sketch.range(0, sketch_elems * 2).expect("rsk"),
+        },
+        0,
+    )
+    .expect("ref nan chunk");
     ctx.sparse_block_sketch_append_chunk_fused(
         &stream,
         shape1,
@@ -734,7 +753,10 @@ fn sparse_block_sketch_fused_bit_exact_and_refusals() {
     )
     .expect("nan chunk fused");
     assert_eq!(read_u16s(&bounds_dev, &stream, bounds_elems)[0], F16_QNAN);
-    assert_eq!(read_u16s(&sketch_dev, &stream, sketch_elems)[0], F16_QNAN);
+    let got_nan_sketch = read_u16s(&sketch_dev, &stream, sketch_elems)[0];
+    let ref_nan_bits = read_u16s(&ref_nan_sketch, &stream, sketch_elems)[0];
+    assert_eq!(got_nan_sketch, ref_nan_bits);
+    assert!((got_nan_sketch & 0x7c00) == 0x7c00 && (got_nan_sketch & 0x03ff) != 0);
 
     // Overlapping sketch and bounds must be rejected before launch.
     let shared = ctx
