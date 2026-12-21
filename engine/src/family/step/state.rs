@@ -2216,6 +2216,19 @@ impl State<DefaultBuffer> {
         Ok(at)
     }
 
+    /// [`Self::export_cuda_fixed_into`] as spans for [`SnapshotStage::export_spans`]: the
+    /// running buffers in the same order, starting at host offset 0.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn fixed_snapshot_spans(&self) -> Vec<SnapshotSpan<'_>> {
+        let mut at = 0usize;
+        let mut spans = Vec::new();
+        for buf in self.running().filter(|buf| buf.bytes() > 0) {
+            spans.push(SnapshotSpan::new(buf, 0, at, buf.bytes()));
+            at += buf.bytes();
+        }
+        spans
+    }
+
     /// Restores fixed recurrent buffers (`ring`, `record`, `raw_rings`) from `data`, returning
     /// the number of bytes consumed.
     #[cfg(feature = "native-cuda")]
@@ -2455,11 +2468,61 @@ impl SnapshotStage {
 
 /// One contiguous device<->host transfer slice within a [`StateSnapshot`].
 #[cfg(feature = "native-cuda")]
-struct SnapshotSpan<'a> {
+pub(crate) struct SnapshotSpan<'a> {
     buf: &'a DefaultBuffer,
     dev_off: usize,
     host_off: usize,
     len: usize,
+}
+
+#[cfg(feature = "native-cuda")]
+impl<'a> SnapshotSpan<'a> {
+    /// `len` bytes at `dev_off` of `buf`, placed at or read from `host_off` of the snapshot.
+    pub(crate) fn new(buf: &'a DefaultBuffer, dev_off: usize, host_off: usize, len: usize) -> Self {
+        Self {
+            buf,
+            dev_off,
+            host_off,
+            len,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+}
+
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::gpu_kv_pool::{SnapshotSink, run_slice};
+
+/// [`SnapshotSink`] for a staged export: each device run becomes one [`SnapshotSpan`] for
+/// [`SnapshotStage::export_spans`], and bytes already in host memory go straight into `data`.
+#[cfg(feature = "native-cuda")]
+pub(crate) struct SnapshotSpanSink<'a, 'b> {
+    pub(crate) spans: &'a mut Vec<SnapshotSpan<'b>>,
+    pub(crate) data: &'a mut [u8],
+    /// Host offset of the first byte of the run: the reads count their destination from zero.
+    pub(crate) base: usize,
+}
+
+#[cfg(feature = "native-cuda")]
+impl<'b> SnapshotSink<'b> for SnapshotSpanSink<'_, 'b> {
+    fn device_run(
+        &mut self,
+        buf: &'b DefaultBuffer,
+        src_off: usize,
+        dst: usize,
+        bytes: usize,
+    ) -> Result<(), EngError> {
+        self.spans
+            .push(SnapshotSpan::new(buf, src_off, self.base + dst, bytes));
+        Ok(())
+    }
+
+    fn host_run(&mut self, bytes: &[u8], dst: usize) -> Result<(), EngError> {
+        run_slice(self.data, self.base + dst, bytes.len())?.copy_from_slice(bytes);
+        Ok(())
+    }
 }
 
 impl State {
@@ -3347,7 +3410,7 @@ fn push_plane_spans(
 }
 
 #[cfg(feature = "native-cuda")]
-fn try_alloc_zeroed(len: usize) -> Result<Vec<u8>, EngError> {
+pub(crate) fn try_alloc_zeroed(len: usize) -> Result<Vec<u8>, EngError> {
     let mut out = Vec::new();
     out.try_reserve_exact(len).map_err(|_| {
         EngError::MemoryPlan(format!(

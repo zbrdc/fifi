@@ -431,7 +431,9 @@ mod cuda {
     use crate::family::step::rows::{Cuda, StepIo};
     use crate::family::step::scratch::{OnDevice, Zeroed};
     use crate::family::step::snapshot::StateSnapshot;
-    use crate::family::step::state::{AsyncStageOwner, State};
+    use crate::family::step::state::{
+        AsyncStageOwner, SnapshotSpanSink, SnapshotStage, State, try_alloc_zeroed,
+    };
     use crate::kernels::cuda::prefill::attn_prefill::{
         AttnBlockTable, AttnPrefillCall, AttnPrefillShape, CPF_ATTN_Q_TILE, CpfAttnGeometry,
         CpfAttnSpan, CpfAttnSplit, cpf_attn_launch_plan, cpf_attn_part_bytes, kv8_plane_view,
@@ -1458,8 +1460,7 @@ mod cuda {
             fed: usize,
         ) -> Result<StateSnapshot, EngError> {
             let shape = state.snapshot_shape();
-            let total_bytes = shape.bytes(fed)?;
-            let mut data = vec![0u8; total_bytes];
+            let mut data = vec![0u8; shape.bytes(fed)?];
             let mut at = state.export_cuda_fixed_into(stream, &mut data)?;
             let pool = self.pool.borrow();
             for slot in 0..state.attention_slots() {
@@ -1469,23 +1470,73 @@ mod cuda {
                     &self.handle,
                     fed,
                     &mut data[at..],
-                    |block_idx| {
-                        let d = dormant.ok_or_else(|| {
-                            EngError::BadRequest(format!(
-                                "step cow export_snapshot encountered cold block {block_idx} without dormant executor"
-                            ))
-                        })?;
-                        d.read_cow_cold_block(slot, block_idx)
-                    },
+                    |block_idx| Self::cold_block_bytes(dormant, slot, block_idx),
                 )?;
                 at += consumed;
             }
-            if at != total_bytes {
+            Self::check_export_len(&data, at)?;
+            StateSnapshot::from_parts(shape, fed, data)
+        }
+
+        /// [`Self::export_snapshot`] through the page-locked slots of `stage`. The runs are
+        /// queued on `stream` and copied back in chunks while the later runs are queued, so the
+        /// host waits at the end of the export instead of once per run; the bytes are the same.
+        pub(crate) fn export_snapshot_staged(
+            &self,
+            ctx: &CudaContext,
+            stream: &DeviceStream,
+            stage: &mut SnapshotStage,
+            state: &State,
+            dormant: Option<&StepDormantExecutor>,
+            fed: usize,
+        ) -> Result<StateSnapshot, EngError> {
+            let shape = state.snapshot_shape();
+            let mut data = try_alloc_zeroed(shape.bytes(fed)?)?;
+            let mut spans = state.fixed_snapshot_spans();
+            let mut at = spans.iter().map(|span| span.len()).sum::<usize>();
+            let pool = self.pool.borrow();
+            for slot in 0..state.attention_slots() {
+                let mut sink = SnapshotSpanSink {
+                    spans: &mut spans,
+                    data: &mut data,
+                    base: at,
+                };
+                at += pool.read_layer_snapshot_tiered_with(
+                    &mut sink,
+                    slot,
+                    &self.handle,
+                    fed,
+                    |block_idx| Self::cold_block_bytes(dormant, slot, block_idx),
+                )?;
+            }
+            Self::check_export_len(&data, at)?;
+            stage.export_spans(ctx, stream, &spans, &mut data)?;
+            StateSnapshot::from_parts(shape, fed, data)
+        }
+
+        /// The packed bytes of evicted logical block `block_idx` of `slot`, for a snapshot export.
+        fn cold_block_bytes(
+            dormant: Option<&StepDormantExecutor>,
+            slot: usize,
+            block_idx: usize,
+        ) -> Result<Vec<u8>, EngError> {
+            let d = dormant.ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "step cow export_snapshot encountered cold block {block_idx} without dormant executor"
+                ))
+            })?;
+            d.read_cow_cold_block(slot, block_idx)
+        }
+
+        /// Fails unless an export placed bytes in exactly all of `data`.
+        fn check_export_len(data: &[u8], at: usize) -> Result<(), EngError> {
+            if at != data.len() {
                 return Err(EngError::Checkpoint(format!(
-                    "step cow snapshot export byte mismatch: wrote {at} B, expected {total_bytes} B"
+                    "step cow snapshot export byte mismatch: wrote {at} B, expected {} B",
+                    data.len()
                 )));
             }
-            StateSnapshot::from_parts(shape, fed, data)
+            Ok(())
         }
 
         /// Restores a canonical [`StateSnapshot`] into DeltaNet `state` and `GpuKvBlockPool`:
@@ -2368,6 +2419,11 @@ mod cuda {
         fed: usize,
     ) -> Result<StateSnapshot, EngError> {
         if let Some(cow) = active_cow {
+            if let Some(res) = stage_owner.with_stage(ctx, |stage| {
+                cow.export_snapshot_staged(ctx, stream, stage, state, dormant, fed)
+            }) {
+                return res;
+            }
             return cow.export_snapshot(stream, state, dormant, fed);
         }
         if let Some(d) = dormant {
@@ -3958,7 +4014,7 @@ mod tests {
         use crate::family::step::layout::{KV_INT8_G32, StepStateLayout};
         use crate::family::step::scratch::{OnDevice, Zeroed};
         use crate::family::step::snapshot::StateSnapshot;
-        use crate::family::step::state::State;
+        use crate::family::step::state::{AsyncStageOwner, SnapshotStage, State};
         use crate::kernels::cuda::resident::step_params::STEP_PARAMS_BYTES;
         use crate::kernels::cuda::{CudaContext, device_present};
 
@@ -4034,6 +4090,13 @@ mod tests {
             .export_snapshot(&stream, &state, None, fed)
             .expect("export staged snapshot");
         assert_eq!(roundtrip.buffer(), payload.as_slice());
+        // The staged export returns the bytes of the direct export; a 4 KiB stage splits the
+        // block runs across many chunks.
+        let mut stage = SnapshotStage::with_chunk_bytes(&ctx, 4096).expect("snapshot stage");
+        let staged = cow
+            .export_snapshot_staged(&ctx, &stream, &mut stage, &state, None, fed)
+            .expect("staged export");
+        assert_eq!(staged.buffer(), roundtrip.buffer());
         // Re-import a shorter snapshot on the same handle and verify that the full-block staged
         // copy clears stale tail tokens left by the previous longer restore.
         let shorter_fed = 2 * COW_KV_BLOCK_TOKENS + 7;
@@ -4062,10 +4125,31 @@ mod tests {
             .export_snapshot(&stream, &state, None, shorter_fed)
             .expect("export shorter snapshot");
         assert_eq!(shorter_roundtrip.buffer(), shorter_payload.as_slice());
+        // The staged export of the shorter snapshot (a partial tail block) matches too. The step
+        // dispatch through an enabled stage owner takes the staged path.
+        let shorter_staged = cow
+            .export_snapshot_staged(&ctx, &stream, &mut stage, &state, None, shorter_fed)
+            .expect("staged export of the shorter snapshot");
+        assert_eq!(shorter_staged.buffer(), shorter_roundtrip.buffer());
+        let via_step = export_step_snapshot(
+            &ctx,
+            &stream,
+            &state,
+            None,
+            Some(&cow),
+            &AsyncStageOwner::new(true),
+            shorter_fed,
+        )
+        .expect("export through the step dispatch");
+        assert_eq!(via_step.buffer(), shorter_roundtrip.buffer());
         let padded_fed = 3 * COW_KV_BLOCK_TOKENS;
         let padded = cow
             .export_snapshot(&stream, &state, None, padded_fed)
             .expect("export padded snapshot");
+        let padded_staged = cow
+            .export_snapshot_staged(&ctx, &stream, &mut stage, &state, None, padded_fed)
+            .expect("staged export of the padded snapshot");
+        assert_eq!(padded_staged.buffer(), padded.buffer());
         let layer_bytes = staged_layer_snapshot_bytes(padded_fed, 2, 256).expect("layer bytes");
         let layer_total = layer_bytes * 10;
         let at = padded.buffer().len() - layer_total;
@@ -4369,7 +4453,7 @@ mod tests {
         use crate::family::step::layout::{KV_INT8_G32, StepStateLayout};
         use crate::family::step::scratch::{OnDevice, Zeroed};
         use crate::family::step::snapshot::StateSnapshot;
-        use crate::family::step::state::State;
+        use crate::family::step::state::{SnapshotStage, State};
         use crate::kernels::cuda::resident::step_params::STEP_PARAMS_BYTES;
         use crate::kernels::cuda::{CudaContext, device_present};
 
@@ -4542,6 +4626,13 @@ mod tests {
             .export_snapshot(&stream, &state_a, Some(&dormant), fed)
             .expect("tiered export a");
         assert_eq!(rt_a.buffer(), payload.as_slice());
+        // The staged export takes the evicted blocks from host memory and the rest through the
+        // page-locked slots; the bytes are those of the direct tiered export.
+        let mut stage = SnapshotStage::new(&ctx).expect("snapshot stage");
+        let staged_a = cow_a
+            .export_snapshot_staged(&ctx, &stream, &mut stage, &state_a, Some(&dormant), fed)
+            .expect("staged tiered export a");
+        assert_eq!(staged_a.buffer(), rt_a.buffer());
         let rt_b = cow_b
             .export_snapshot(&stream, &state_b, None, fed)
             .expect("hot export b");
