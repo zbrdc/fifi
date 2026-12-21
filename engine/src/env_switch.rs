@@ -172,6 +172,13 @@ pub fn parse_auto_or_bool(name: &str, raw: Option<&str>) -> Result<Option<bool>,
         .ok_or_else(|| format!("{name}={trimmed:?} must be auto, 0|false|off|no, or 1|true|on|yes"))
 }
 
+/// Reads an optional `auto`/boolean environment variable, failing closed on non-UTF-8 values.
+pub fn parse_auto_or_bool_env(name: &str) -> Result<Option<bool>, String> {
+    let raw = std::env::var_os(name);
+    let text = parse_opt_utf8(name, raw.as_deref())?;
+    parse_auto_or_bool(name, text)
+}
+
 /// Evaluates a non-fallible default-on rollback switch from an optional `OsStr`:
 /// - Unset (`None`) preserves the default (`true`).
 /// - Recognized enable words (`1`, `true`, `on`, trimmed & case-folded) keep it enabled (`true`).

@@ -6,6 +6,7 @@
 //! `native-cuda` on Linux when resident attention and pooled execution are armed.
 
 use crate::EngError;
+use crate::env_switch::parse_auto_or_bool_env as read_env;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 use crate::family::plan_decision::{
     PlanAlternative, PlanDecision, PlanFixity, PlanNumerics, PlanScope, PlanSource,
@@ -22,8 +23,7 @@ pub(crate) const DEFAULT_INKLING_POOLED_MAX_SEQS: usize =
 /// - explicit `1|true|on|yes` forces pooled serving.
 /// - explicit `0|false|off|no` rolls back to `SerialDecode`.
 pub(crate) fn inkling_pooled_preference() -> Result<Option<bool>, EngError> {
-    let raw = std::env::var("FIFI_STEP_POOLED_SESSIONS").ok();
-    crate::env_switch::parse_auto_or_bool("FIFI_STEP_POOLED_SESSIONS", raw.as_deref())
+    read_env("FIFI_STEP_POOLED_SESSIONS")
         .map(|preference| preference.or(Some(true)))
         .map_err(EngError::BadRequest)
 }
@@ -137,7 +137,7 @@ mod cuda {
 
     use super::{
         DEFAULT_INKLING_POOLED_MAX_SEQS, compute_inkling_funded_sessions,
-        inkling_pooled_plan_decision,
+        inkling_pooled_plan_decision, read_env,
     };
     use crate::EngError;
     use crate::family::cell_pool::INITIAL_CELLS;
@@ -197,9 +197,8 @@ mod cuda {
                 ));
             }
             let ceiling = attn.pooled_ceiling_cells();
-            let init = INITIAL_CELLS.min(ceiling);
             let local_bytes = attn.kv_part_bytes_at(0);
-            let part_init = attn.kv_part_bytes_at(init);
+            let part_init = attn.kv_part_bytes_at(INITIAL_CELLS.min(ceiling));
             let part_ceil = attn.kv_part_bytes_at(ceiling);
             let global_init = part_init.saturating_sub(local_bytes);
             let global_ceil = part_ceil.saturating_sub(local_bytes);
@@ -212,8 +211,8 @@ mod cuda {
                 DEVICE.load_headroom,
                 max_seqs,
             );
-            let vocab = forward.vocab_size() as usize;
-            let decision = inkling_pooled_plan_decision(Some(true), false, funded, part_init);
+            let env = read_env("FIFI_STEP_POOLED_SESSIONS").map_err(EngError::BadRequest)?;
+            let decision = inkling_pooled_plan_decision(env, true, funded, part_init);
             eprintln!(
                 "inkling2 cuda: {} (free={:.1} MiB, local={:.1} MiB, init={:.1} MiB, ceil={:.1} MiB)",
                 decision.chosen,
@@ -223,11 +222,11 @@ mod cuda {
                 part_ceil as f64 / (1024.0 * 1024.0),
             );
             Ok(Self {
+                vocab: forward.vocab_size() as usize,
                 forward,
                 shape,
                 prefix_path,
                 funded_sessions: funded,
-                vocab,
                 accounting: crate::family::mem::accounting_report::AccountingSlot::new(),
             })
         }
@@ -990,21 +989,27 @@ mod tests {
 
     #[test]
     fn inkling_pooled_plan_decision_records_env_vs_default_provenance() {
-        let d_off = inkling_pooled_plan_decision(None, false, 4, 94 * 1024 * 1024);
-        assert_eq!(d_off.name, "inkling2.pooled_sessions");
-        assert_eq!(d_off.chosen, "serial");
-        assert_eq!(d_off.source, PlanSource::Default);
-        assert_eq!(d_off.env, None);
-        assert_eq!(d_off.vram_bytes, None);
+        let d_default_on = inkling_pooled_plan_decision(None, true, 4, 94 * 1024 * 1024);
+        assert_eq!(d_default_on.name, "inkling2.pooled_sessions");
+        assert!(d_default_on.chosen.starts_with("pooled (funded_sessions=4"));
+        assert_eq!(d_default_on.source, PlanSource::Default);
+        assert_eq!(d_default_on.env, None);
+        assert_eq!(d_default_on.vram_bytes, Some(4 * 94 * 1024 * 1024));
 
-        let d_optin = inkling_pooled_plan_decision(Some(true), false, 4, 94 * 1024 * 1024);
-        assert_eq!(d_optin.source, PlanSource::Env);
-        assert_eq!(d_optin.env.as_deref(), Some("FIFI_STEP_POOLED_SESSIONS"));
-        assert!(d_optin.chosen.starts_with("pooled (funded_sessions=4"));
-        assert_eq!(d_optin.vram_bytes, Some(4 * 94 * 1024 * 1024));
+        let d_env_on = inkling_pooled_plan_decision(Some(true), true, 4, 94 * 1024 * 1024);
+        assert_eq!(d_env_on.source, PlanSource::Env);
+        assert_eq!(d_env_on.env.as_deref(), Some("FIFI_STEP_POOLED_SESSIONS"));
+        assert!(d_env_on.chosen.starts_with("pooled (funded_sessions=4"));
 
-        // Explicit opt-in with tight VRAM still stays serial (funded_sessions = 1).
-        let d_tight = inkling_pooled_plan_decision(Some(true), false, 1, 94 * 1024 * 1024);
+        let d_rollback = inkling_pooled_plan_decision(Some(false), true, 4, 94 * 1024 * 1024);
+        assert_eq!(d_rollback.source, PlanSource::Env);
+        assert_eq!(d_rollback.env.as_deref(), Some("FIFI_STEP_POOLED_SESSIONS"));
+        assert_eq!(d_rollback.chosen, "serial");
+        assert_eq!(d_rollback.vram_bytes, None);
+
+        // Default-on or explicit opt-in with tight VRAM still stays serial (funded_sessions = 1).
+        let d_tight = inkling_pooled_plan_decision(None, true, 1, 94 * 1024 * 1024);
+        assert_eq!(d_tight.source, PlanSource::Default);
         assert_eq!(d_tight.chosen, "serial");
     }
 }

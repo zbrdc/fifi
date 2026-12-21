@@ -80,8 +80,8 @@ For disk prefix-cache variables (`FIFI_KV_CACHE_*`), see [Prefix cache on disk](
 | `FLASH_NEXT_ARTIFACT_MANIFEST` | unset | path | Path of the Flash-Next artifact manifest, read once at engine start. |
 | `FLASH_NEXT_CACHE_LIMIT` | unset | byte count | Flash-Next cache limit in bytes, read once at engine start. |
 | `INFERENCE_FLASH_NEXT_PREFIX_RESUME` | on | switch | Prefix reuse for Flash-Next CUDA (`0`/`false`/`off` opt out). Needs `prefix_reuse` enabled or unset. An unrecognized value turns it off. |
-| `FIFI_BOLT_ATTN_SPLIT` | on | switch | Split decode attention for Bolt (`0` or `off` restores single-pass kernel). |
-| `FIFI_BOLT_ATTN_SPLITS` | device-derived | `1` to `128` | Overrides Bolt decode attention split count. Changes prefix keys. |
+| `FIFI_BOLT_ATTN_SPLIT` | on | switch | Split decode attention for Bolt resident CUDA and `GemmaStep` (`0` or `off` restores single-pass kernel). |
+| `FIFI_BOLT_ATTN_SPLITS` | device-derived | `1` to `128` | Overrides Bolt resident CUDA and `GemmaStep` decode attention split count. Changes prefix keys on Bolt resident CUDA. |
 
 ## Other families
 
