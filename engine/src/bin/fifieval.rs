@@ -2728,8 +2728,8 @@ mod resume_tests {
                     "split": "qualification",
                     "documents": 1
                 },
-                "model": { "name": "raon-1-mini" },
-                "tokenizer": { "vocab_size": 32768 },
+                "model": { "name": "raon-1-mini", "sha256": "0000000000000000000000000000000000000000000000000000000000000001" },
+                "tokenizer": { "vocab_size": 32768, "sha256": "0000000000000000000000000000000000000000000000000000000000000002" },
                 "engine": { "commit": "0bee7cb232" },
                 "hardware": { "host": { "arch": "x86_64" } },
                 "config": { "id": "eng-0", "family": "raon1" },
