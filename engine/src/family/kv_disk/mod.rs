@@ -3814,6 +3814,7 @@ fn read_inner_on(
 ) -> Result<(u64, usize), DiskMiss> {
     let (manifest, _logical, targets_by_dep, total_bytes, target) =
         prepare_read_plan(shared, rings.len(), candidate, prompt, object_bytes, cancel)?;
+    let allow_page_cache = resolve_buffered_read_for_entry(total_bytes)?;
     let deps = &manifest.dependencies;
     let mut extra_guard = ExtraReadRingsGuard::acquire(
         &shared.extra_read_rings,
@@ -3840,7 +3841,18 @@ fn read_inner_on(
             let tx = tx.clone();
             let (next, stop, recycle) = (&next, &stop, &recycle);
             scope.spawn(move || {
-                read_objects(root, deps, ring, prefetch, next, stop, cancel, &tx, recycle)
+                read_objects(
+                    root,
+                    deps,
+                    ring,
+                    prefetch,
+                    allow_page_cache,
+                    next,
+                    stop,
+                    cancel,
+                    &tx,
+                    recycle,
+                )
             });
         }
         drop(tx);
@@ -3921,6 +3933,7 @@ fn read_inner_on_slice(
         &object_bytes,
         cancel,
     )?;
+    let allow_page_cache = resolve_buffered_read_for_entry(total_bytes)?;
     let deps = &manifest.dependencies;
     let mut run_spans: Vec<(usize, usize, usize, u64)> = Vec::new();
     for (obj_idx, &(dep_idx, obj_dep_offset, _)) in logical.iter().enumerate() {
@@ -4000,6 +4013,7 @@ fn read_inner_on_slice(
                     deps,
                     ring,
                     prefetch,
+                    allow_page_cache,
                     next,
                     stop,
                     cancel,
@@ -4030,6 +4044,7 @@ fn read_objects_direct(
     deps: &[disk_store::Dependency],
     ring: &mut ODirectRing,
     mut prefetch_ring: Option<&mut ODirectRing>,
+    allow_page_cache: bool,
     next: &AtomicUsize,
     stop: &AtomicBool,
     cancel: Option<&AtomicBool>,
@@ -4060,12 +4075,13 @@ fn read_objects_direct(
                 } else {
                     None
                 };
-                let outcome = disk_store::read_object_verified_pipelined(
+                let outcome = disk_store::read_object_verified_pipelined_with_mode(
                     root,
                     &deps[index],
                     ring,
                     slot,
                     prefetch_slot.as_mut().map(|(pr, ps)| (&mut **pr, *ps)),
+                    allow_page_cache,
                     &mut |offset, bytes| {
                         if stop.load(Ordering::Relaxed)
                             || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
@@ -4578,6 +4594,49 @@ fn recycle_chunk_buf(pool: &std::sync::Mutex<Vec<Vec<u8>>>, buf: Vec<u8>) {
     drop(rejected);
 }
 
+/// Tri-state page-cache fast-path switch for verified `KvDisk` reads.
+/// - `0`/`false`/`off`/`no`: force pure `O_DIRECT` (Linux) / `F_NOCACHE` (Apple).
+/// - `1`/`true`/`on`/`yes`: enable buffered page-cache reads (Apple) or `preadv2(RWF_NOWAIT)`
+///   warm-hit with `O_DIRECT` fallback (Linux).
+/// - unset/`auto`: enabled on unpressured Apple Silicon APFS (`room >= 2 * total_bytes + 2 GiB`);
+///   stays off on Linux until `btrfs` + `ext4` end-to-end qualification completes.
+pub(crate) const KV_DISK_BUFFERED_READ_VAR: &str = "FIFI_KV_DISK_BUFFERED_READ";
+const BUFFERED_READ_MIN_SPARE_BYTES: u64 = 2 << 30;
+
+fn resolve_buffered_read(
+    apple: bool,
+    total_bytes: u64,
+    available_room_bytes: Option<u64>,
+    env_override: Option<bool>,
+) -> bool {
+    match env_override {
+        Some(explicit) => explicit,
+        None if apple => {
+            let required = total_bytes
+                .checked_mul(2)
+                .and_then(|b| b.checked_add(BUFFERED_READ_MIN_SPARE_BYTES));
+            required
+                .zip(available_room_bytes)
+                .is_some_and(|(need, room)| room >= need)
+        }
+        None => false,
+    }
+}
+
+fn resolve_buffered_read_for_entry(total_bytes: u64) -> Result<bool, DiskMiss> {
+    let env_override = crate::env_switch::parse_auto_or_bool_env(KV_DISK_BUFFERED_READ_VAR)
+        .map_err(DiskMiss::Refused)?;
+    let room = (cfg!(target_vendor = "apple") && env_override.is_none())
+        .then(|| crate::family::mem::entry_room_bytes("kv disk"))
+        .flatten();
+    Ok(resolve_buffered_read(
+        cfg!(target_vendor = "apple"),
+        total_bytes,
+        room,
+        env_override,
+    ))
+}
+
 /// Reads objects `next` hands out, one at a time, verifying each against its manifest entry and
 /// sending its chunks on using recycled buffers from `recycle`. Stops at once when `stop` or
 /// `cancel` is set.
@@ -4587,6 +4646,7 @@ fn read_objects(
     deps: &[disk_store::Dependency],
     ring: &mut ODirectRing,
     mut prefetch_ring: Option<&mut ODirectRing>,
+    allow_page_cache: bool,
     next: &AtomicUsize,
     stop: &AtomicBool,
     cancel: Option<&AtomicBool>,
@@ -4611,12 +4671,13 @@ fn read_objects(
                 } else {
                     None
                 };
-                let outcome = disk_store::read_object_verified_pipelined(
+                let outcome = disk_store::read_object_verified_pipelined_with_mode(
                     root,
                     &deps[index],
                     ring,
                     slot,
                     prefetch_slot.as_mut().map(|(pr, ps)| (&mut **pr, *ps)),
+                    allow_page_cache,
                     &mut |offset, bytes| {
                         if stop.load(Ordering::Relaxed)
                             || cancel.is_some_and(|c| c.load(Ordering::Relaxed))

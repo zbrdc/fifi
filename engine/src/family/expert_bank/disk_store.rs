@@ -1313,23 +1313,69 @@ fn open_owned(path: &Path, owner_uid: u32) -> Result<std::fs::File, DiskMiss> {
     open_owned_with(path, owner_uid, OFlags::NOFOLLOW)
 }
 
+/// `open_owned` with `O_DIRECT` (Linux) or `F_NOCACHE` (Apple when `!allow_page_cache`).
+fn open_owned_read(
+    path: &Path,
+    owner_uid: u32,
+    allow_page_cache: bool,
+) -> Result<std::fs::File, DiskMiss> {
+    #[cfg(target_os = "linux")]
+    let flags = {
+        let _ = allow_page_cache;
+        OFlags::NOFOLLOW | OFlags::DIRECT
+    };
+    #[cfg(not(target_os = "linux"))]
+    let flags = OFlags::NOFOLLOW;
+    let file = open_owned_with(path, owner_uid, flags)?;
+    #[cfg(target_vendor = "apple")]
+    if !allow_page_cache {
+        rustix::fs::fcntl_nocache(&file, true)
+            .map_err(|e| DiskMiss::Refused(format!("turning data caching off: {e}")))?;
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    let _ = allow_page_cache;
+    Ok(file)
+}
+
 /// `open_owned` with `O_DIRECT` added for the ring readers: the same
 /// descriptor rule, and the alignment the ring needs. The flag values come
 /// from rustix, which carries the per-arch Linux tables — the literal values
 /// differ between x86_64 and aarch64.
 fn open_owned_direct(path: &Path, owner_uid: u32) -> Result<std::fs::File, DiskMiss> {
-    // Off Linux there is no `O_DIRECT`: Apple platforms turn data caching off on the descriptor
-    // after the open (`F_NOCACHE`), and any other platform reads through the page cache, so only
-    // `O_NOFOLLOW` applies to it.
-    #[cfg(target_os = "linux")]
-    let flags = OFlags::NOFOLLOW | OFlags::DIRECT;
-    #[cfg(not(target_os = "linux"))]
-    let flags = OFlags::NOFOLLOW;
-    let file = open_owned_with(path, owner_uid, flags)?;
-    #[cfg(target_vendor = "apple")]
-    rustix::fs::fcntl_nocache(&file, true)
-        .map_err(|e| DiskMiss::Refused(format!("turning data caching off: {e}")))?;
-    Ok(file)
+    open_owned_read(path, owner_uid, false)
+}
+
+/// Reads already-resident OS page-cache bytes into `dst` without triggering disk I/O or readahead.
+/// Returns `Ok(n)` where `n < dst.len()` signals a cache miss (`EAGAIN`/`EWOULDBLOCK`/`EOPNOTSUPP`
+/// or `EINVAL`), letting the caller fall back seamlessly to `O_DIRECT` from `offset + n`.
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+fn try_preadv2_nowait_exact(
+    file: &std::fs::File,
+    dst: &mut [u8],
+    offset: u64,
+) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < dst.len() {
+        let mut iov = [std::io::IoSliceMut::new(&mut dst[filled..])];
+        match rustix::io::preadv2(
+            file,
+            &mut iov,
+            offset.saturating_add(filled as u64),
+            rustix::io::ReadWriteFlags::NOWAIT,
+        ) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(
+                rustix::io::Errno::AGAIN
+                | rustix::io::Errno::OPNOTSUPP
+                | rustix::io::Errno::INVAL
+                | rustix::io::Errno::NOSYS,
+            ) => break,
+            Err(err) => return Err(std::io::Error::from(err)),
+        }
+    }
+    Ok(filled)
 }
 
 fn open_owned_with(path: &Path, owner_uid: u32, flags: OFlags) -> Result<std::fs::File, DiskMiss> {
@@ -1555,12 +1601,28 @@ pub(crate) fn read_object_verified(
 
 /// Like [`read_object_verified`], optionally double-buffering `stage_span` across a second
 /// ring slot so the next chunk's `O_DIRECT` read overlaps with SHA-256, CRC32C, and `sink`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn read_object_verified_pipelined(
     root: &DiskRoot,
     dep: &Dependency,
     ring: &mut ODirectRing,
     slot: Slot,
     prefetch: Option<(&mut ODirectRing, Slot)>,
+    sink: &mut ChunkSink<'_>,
+) -> Result<(), DiskMiss> {
+    read_object_verified_pipelined_with_mode(root, dep, ring, slot, prefetch, false, sink)
+}
+
+/// Like [`read_object_verified_pipelined`], optionally reading through the OS page cache when
+/// `allow_page_cache` is true (skipping `F_NOCACHE` on unpressured Apple Silicon, and probing
+/// resident pages via `preadv2(RWF_NOWAIT)` with seamless `O_DIRECT` fallback on Linux).
+pub(crate) fn read_object_verified_pipelined_with_mode(
+    root: &DiskRoot,
+    dep: &Dependency,
+    ring: &mut ODirectRing,
+    slot: Slot,
+    prefetch: Option<(&mut ODirectRing, Slot)>,
+    allow_page_cache: bool,
     sink: &mut ChunkSink<'_>,
 ) -> Result<(), DiskMiss> {
     // Same re-assertion as read_unverified_span: the parser's cap does
@@ -1572,17 +1634,6 @@ pub(crate) fn read_object_verified_pipelined(
         )));
     }
     let path = root.object_path(&dep.id);
-    let file = open_owned_direct(&path, root.owner_uid)?;
-    let len = file
-        .metadata()
-        .map_err(|e| DiskMiss::Refused(format!("object read: {e}")))?
-        .len();
-    if len != dep.file_bytes {
-        return Err(corrupt(format!(
-            "object {} is {len} bytes on disk, the manifest says {} — truncated or padded",
-            dep.id, dep.file_bytes
-        )));
-    }
     let mut hasher = crate::digest::FastSha256::new();
     let mut crc_state = 0xffff_ffff;
     // Overlap SHA-256 against CRC32C and the caller sink on chunks >= 1 MiB
@@ -1602,96 +1653,179 @@ pub(crate) fn read_object_verified_pipelined(
             "the {min_span}-byte slot span cannot stage a sector-aligned read"
         )));
     }
-    if let Some((p_ring, p_slot)) = prefetch
-        && dep.file_bytes >= PARALLEL_VERIFY_MIN_BYTES
-        && dep.file_bytes > chunk
-    {
-        let mut cur = (ring, slot);
-        let mut next = (p_ring, p_slot);
-        let mut done: u64 = 0;
-        let mut cur_want = (dep.file_bytes - done).min(chunk);
-        let mut cur_in_slot = cur
-            .0
-            .stage_span(&file, done, cur_want, cur.1, 0)
-            .map_err(|e| DiskMiss::Refused(format!("ring stage: {e}")))?;
-        loop {
-            let window: &[u8] = cur
-                .0
-                .slot_range(cur.1, cur_in_slot, cur_want)
-                .map_err(|e| corrupt(format!("ring window: {e}")))?;
-            let next_done = done + cur_want;
-            let next_want = (dep.file_bytes - next_done).min(chunk);
+    let verify_and_sink = |hasher: &mut crate::digest::FastSha256,
+                           crc_state: &mut u32,
+                           done: u64,
+                           window: &[u8],
+                           sink: &mut ChunkSink<'_>|
+     -> Result<(), DiskMiss> {
+        if dep.file_bytes >= PARALLEL_VERIFY_MIN_BYTES
+            && window.len() as u64 >= PARALLEL_VERIFY_MIN_BYTES
+        {
             let mut sink_err = None;
-            let pref_res = if cur_want >= PARALLEL_VERIFY_MIN_BYTES || next_want > 0 {
-                let (nr, ns) = (&mut *next.0, next.1);
-                let pref = std::thread::scope(|s| {
-                    let sha_task = s.spawn(|| hasher.update(window));
-                    let pref_task = (next_want > 0)
-                        .then(|| s.spawn(|| nr.stage_span(&file, next_done, next_want, ns, 0)));
-                    crc_state = crc32c_resume(crc_state, window);
-                    if let Err(err) = sink(done, window) {
-                        sink_err = Some(err);
-                    }
-                    let pref_res = pref_task.map(std::thread::ScopedJoinHandle::join);
-                    let sha_res = sha_task.join();
-                    if let Err(payload) = sha_res {
-                        std::panic::resume_unwind(payload);
-                    }
-                    match pref_res {
-                        Some(Ok(res)) => Some(res),
-                        Some(Err(payload)) => std::panic::resume_unwind(payload),
-                        None => None,
-                    }
-                });
-                if let Some(err) = sink_err {
-                    return Err(err);
+            std::thread::scope(|s| {
+                let sha_task = s.spawn(|| hasher.update(window));
+                *crc_state = crc32c_resume(*crc_state, window);
+                if let Err(err) = sink(done, window) {
+                    sink_err = Some(err);
                 }
-                pref
-            } else {
-                hasher.update(window);
-                crc_state = crc32c_resume(crc_state, window);
-                sink(done, window)?;
-                None
-            };
-            let Some(in_slot_res) = pref_res else {
-                break;
-            };
-            cur_in_slot = in_slot_res.map_err(|e| DiskMiss::Refused(format!("ring stage: {e}")))?;
-            done = next_done;
-            cur_want = next_want;
-            std::mem::swap(&mut cur, &mut next);
-        }
-    } else {
-        let mut done: u64 = 0;
-        while done < dep.file_bytes {
-            let want = (dep.file_bytes - done).min(chunk);
-            let in_slot = ring
-                .stage_span(&file, done, want, slot, 0)
-                .map_err(|e| DiskMiss::Refused(format!("ring stage: {e}")))?;
-            let window: &[u8] = ring
-                .slot_range(slot, in_slot, want)
-                .map_err(|e| corrupt(format!("ring window: {e}")))?;
-            if dep.file_bytes >= PARALLEL_VERIFY_MIN_BYTES && want >= PARALLEL_VERIFY_MIN_BYTES {
-                let mut sink_err = None;
-                std::thread::scope(|s| {
-                    let sha_task = s.spawn(|| hasher.update(window));
-                    crc_state = crc32c_resume(crc_state, window);
-                    if let Err(err) = sink(done, window) {
-                        sink_err = Some(err);
-                    }
-                    if let Err(payload) = sha_task.join() {
-                        std::panic::resume_unwind(payload);
-                    }
-                });
-                if let Some(err) = sink_err {
-                    return Err(err);
+                if let Err(payload) = sha_task.join() {
+                    std::panic::resume_unwind(payload);
                 }
-            } else {
-                hasher.update(window);
-                crc_state = crc32c_resume(crc_state, window);
-                sink(done, window)?;
+            });
+            if let Some(err) = sink_err {
+                return Err(err);
             }
-            done += want;
+        } else {
+            hasher.update(window);
+            *crc_state = crc32c_resume(*crc_state, window);
+            sink(done, window)?;
+        }
+        Ok(())
+    };
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    let (start_offset, expected_identity): (u64, Option<(u64, u64)>) = if allow_page_cache {
+        use std::os::unix::fs::MetadataExt;
+        let buf_file = open_owned(&path, root.owner_uid)?;
+        let meta = buf_file
+            .metadata()
+            .map_err(|e| DiskMiss::Refused(format!("object read: {e}")))?;
+        if meta.len() != dep.file_bytes {
+            return Err(corrupt(format!(
+                "object {} is {} bytes on disk, the manifest says {} — truncated or padded",
+                dep.id,
+                meta.len(),
+                dep.file_bytes
+            )));
+        }
+        let span = ring
+            .loan_span(slot)
+            .map_err(|e| DiskMiss::Refused(format!("ring loan: {e}")))?;
+        let nowait_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut done = 0u64;
+            while done < dep.file_bytes {
+                let want = ((dep.file_bytes - done).min(chunk)) as usize;
+                let got = try_preadv2_nowait_exact(&buf_file, &mut span[..want], done)
+                    .map_err(|e| DiskMiss::Refused(format!("object read: {e}")))?;
+                if got > 0 {
+                    verify_and_sink(&mut hasher, &mut crc_state, done, &span[..got], sink)?;
+                    done += got as u64;
+                }
+                if got < want {
+                    break;
+                }
+            }
+            Ok::<u64, DiskMiss>(done)
+        }));
+        let _ = ring.return_span(slot, span);
+        let done = match nowait_res {
+            Ok(res) => res?,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        (done, Some((meta.dev(), meta.ino())))
+    } else {
+        (0, None)
+    };
+    #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+    let (start_offset, expected_identity): (u64, Option<(u64, u64)>) = (0, None);
+
+    if start_offset < dep.file_bytes {
+        let file = open_owned_read(&path, root.owner_uid, allow_page_cache)?;
+        let meta = file
+            .metadata()
+            .map_err(|e| DiskMiss::Refused(format!("object read: {e}")))?;
+        let len = meta.len();
+        if len != dep.file_bytes {
+            return Err(corrupt(format!(
+                "object {} is {len} bytes on disk, the manifest says {} — truncated or padded",
+                dep.id, dep.file_bytes
+            )));
+        }
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        if let Some(prev_id) = expected_identity {
+            use std::os::unix::fs::MetadataExt;
+            if (meta.dev(), meta.ino()) != prev_id {
+                return Err(corrupt(format!(
+                    "object {} changed identity between warm check and direct read",
+                    dep.id
+                )));
+            }
+        }
+        #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+        let _ = expected_identity;
+        if let Some((p_ring, p_slot)) = prefetch
+            && dep.file_bytes >= PARALLEL_VERIFY_MIN_BYTES
+            && dep.file_bytes.saturating_sub(start_offset) > chunk
+        {
+            let mut cur = (ring, slot);
+            let mut next = (p_ring, p_slot);
+            let mut done: u64 = start_offset;
+            let mut cur_want = (dep.file_bytes - done).min(chunk);
+            let mut cur_in_slot = cur
+                .0
+                .stage_span(&file, done, cur_want, cur.1, 0)
+                .map_err(|e| DiskMiss::Refused(format!("ring stage: {e}")))?;
+            loop {
+                let window: &[u8] = cur
+                    .0
+                    .slot_range(cur.1, cur_in_slot, cur_want)
+                    .map_err(|e| corrupt(format!("ring window: {e}")))?;
+                let next_done = done + cur_want;
+                let next_want = (dep.file_bytes - next_done).min(chunk);
+                let mut sink_err = None;
+                let pref_res = if cur_want >= PARALLEL_VERIFY_MIN_BYTES || next_want > 0 {
+                    let (nr, ns) = (&mut *next.0, next.1);
+                    let pref = std::thread::scope(|s| {
+                        let sha_task = s.spawn(|| hasher.update(window));
+                        let pref_task = (next_want > 0)
+                            .then(|| s.spawn(|| nr.stage_span(&file, next_done, next_want, ns, 0)));
+                        crc_state = crc32c_resume(crc_state, window);
+                        if let Err(err) = sink(done, window) {
+                            sink_err = Some(err);
+                        }
+                        let pref_res = pref_task.map(std::thread::ScopedJoinHandle::join);
+                        let sha_res = sha_task.join();
+                        if let Err(payload) = sha_res {
+                            std::panic::resume_unwind(payload);
+                        }
+                        match pref_res {
+                            Some(Ok(res)) => Some(res),
+                            Some(Err(payload)) => std::panic::resume_unwind(payload),
+                            None => None,
+                        }
+                    });
+                    if let Some(err) = sink_err {
+                        return Err(err);
+                    }
+                    pref
+                } else {
+                    hasher.update(window);
+                    crc_state = crc32c_resume(crc_state, window);
+                    sink(done, window)?;
+                    None
+                };
+                let Some(in_slot_res) = pref_res else {
+                    break;
+                };
+                cur_in_slot =
+                    in_slot_res.map_err(|e| DiskMiss::Refused(format!("ring stage: {e}")))?;
+                done = next_done;
+                cur_want = next_want;
+                std::mem::swap(&mut cur, &mut next);
+            }
+        } else {
+            let mut done: u64 = start_offset;
+            while done < dep.file_bytes {
+                let want = (dep.file_bytes - done).min(chunk);
+                let in_slot = ring
+                    .stage_span(&file, done, want, slot, 0)
+                    .map_err(|e| DiskMiss::Refused(format!("ring stage: {e}")))?;
+                let window: &[u8] = ring
+                    .slot_range(slot, in_slot, want)
+                    .map_err(|e| corrupt(format!("ring window: {e}")))?;
+                verify_and_sink(&mut hasher, &mut crc_state, done, window, sink)?;
+                done += want;
+            }
         }
     }
     let crc_ok = (crc32c_resume(crc_state, &[]) ^ 0xffff_ffff) == u32::from_be_bytes(dep.crc32c.0);
@@ -3415,6 +3549,38 @@ mod tests {
             &mut |_, _| Ok(()),
         );
         assert!(matches!(err, Err(DiskMiss::Corrupt(_))));
+
+        // Same corruption is caught on the page-cache fast path too.
+        let err_cached = read_object_verified_pipelined_with_mode(
+            &root,
+            &dep,
+            &mut r1,
+            s1,
+            Some((&mut r2, s2)),
+            true,
+            &mut |_, _| Ok(()),
+        );
+        assert!(matches!(err_cached, Err(DiskMiss::Corrupt(_))));
+
+        // Restoring original bytes matches byte-exact with allow_page_cache = true.
+        data[2 * 1024 * 1024 + 33] ^= 0x80;
+        std::fs::write(root.object_path(&dep.id), &data).unwrap();
+        out.fill(0);
+        read_object_verified_pipelined_with_mode(
+            &root,
+            &dep,
+            &mut r1,
+            s1,
+            Some((&mut r2, s2)),
+            true,
+            &mut |off, bytes| {
+                let start = off as usize;
+                out[start..start + bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(out, data);
 
         let _ = r1.abandon(s1);
         let _ = r2.abandon(s2);

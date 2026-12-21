@@ -4510,3 +4510,23 @@ fn persistent_finish_pool_reuses_workers_across_mixed_object_counts() {
         assert_eq!(state.reserved, 0);
     });
 }
+
+#[test]
+fn resolve_buffered_read_honors_tristate_apple_headroom_and_linux_default() {
+    let entry = 256u64 << 20;
+    let enough = entry * 2 + (2 << 30);
+    // Explicit overrides win on both platforms.
+    assert!(resolve_buffered_read(false, entry, None, Some(true)));
+    assert!(!resolve_buffered_read(
+        true,
+        entry,
+        Some(enough),
+        Some(false)
+    ));
+    // Apple auto enables only when live spare RAM >= 2 * entry + 2 GiB.
+    assert!(resolve_buffered_read(true, entry, Some(enough), None));
+    assert!(!resolve_buffered_read(true, entry, Some(enough - 1), None));
+    assert!(!resolve_buffered_read(true, entry, None, None));
+    // Linux auto stays default-off pending btrfs + ext4 end-to-end qualification.
+    assert!(!resolve_buffered_read(false, entry, Some(enough), None));
+}
