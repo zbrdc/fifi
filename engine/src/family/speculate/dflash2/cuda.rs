@@ -3,9 +3,10 @@
 //! Uploads all `2 + 9 * block_count` projection matrices (`fc.weight`, `selector_hidden.weight`,
 //! and per-layer attention/FFN/conv projections) plus the `2 + 6 * block_count` F32 norm and
 //! `conv_base` tensors, along with per-layer device ring KV caches and reusable scratch buffers.
-//! [`Dflash2Cuda::forward_hidden_and_selector_cached`] runs the full multi-layer DFlash2 forward
-//! pass and `selector_hidden` projection on a single CUDA stream with zero inter-layer host
-//! round-trips, downloading only the final draft hidden states and selector projections.
+//! [`Dflash2Cuda::enqueue_hidden_and_selector`] runs the full multi-layer DFlash2 forward pass
+//! and `selector_hidden` projection on a single CUDA stream with zero inter-layer host
+//! round-trips, signaling `hidden_ready` right after `output_norm` so the target head stream can
+//! consume `self.ws.x` without a D2H/H2D round-trip.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,9 +17,10 @@ use super::{
 };
 use crate::{
     EngError,
-    family::speculate::driver::TargetConditioning,
+    family::speculate::driver::{DraftOutput, TargetConditioning, TopKRow},
     kernels::cuda::{
-        BorrowedNativeWeight, CHUNK_LIMIT, CudaContext, DeviceBuffer, DeviceRange, DeviceStream,
+        BorrowedNativeWeight, CHUNK_LIMIT, CudaContext, DeviceBuffer, DeviceEvent, DeviceRange,
+        DeviceStream,
         prefill::gemm_q::{
             self, GemmQDenseNativeCall, GemmQQuantizeCall, gemm_q_act_bytes,
             gemm_q_fixup_bytes_for_sm,
@@ -155,6 +157,7 @@ pub(crate) struct Dflash2Cuda {
     ampere: bool,
     tile_rows: usize,
     stream: DeviceStream,
+    hidden_ready: DeviceEvent,
     resident_bytes: usize,
 }
 
@@ -378,6 +381,7 @@ impl Dflash2Cuda {
         let fixup = cuda.allocate(fixup_bytes)?;
         let ampere = cuda.is_ampere().unwrap_or(false);
         let stream = cuda.stream()?;
+        let hidden_ready = cuda.event()?;
 
         let free = cuda.memory_info()?.free as u64;
         let charged = before.saturating_sub(free);
@@ -400,6 +404,7 @@ impl Dflash2Cuda {
             ampere,
             tile_rows,
             stream,
+            hidden_ready,
             resident_bytes: total_bytes,
         })
     }
@@ -562,9 +567,10 @@ impl Dflash2Cuda {
     }
 
     /// Runs the full GPU-resident DFlash2 forward pass with incremental device KV caching and
-    /// computes `selector_hidden` for the `count` draft positions (`1..=count`), returning
-    /// `(draft_hidden[1..=count], selector_proj[1..=count])` after a single stream drain.
-    pub(crate) fn forward_hidden_and_selector_cached(
+    /// computes `selector_hidden` for the `count` draft positions (`1..=count`), recording
+    /// `hidden_ready` immediately after `output_norm` so the draft head can consume `self.ws.x`
+    /// on its own stream while `selector_hidden` executes on `self.stream`.
+    pub(crate) fn enqueue_hidden_and_selector(
         &mut self,
         cuda: &CudaContext,
         config: &Dflash2Config,
@@ -572,7 +578,7 @@ impl Dflash2Cuda {
         noise: &Rows,
         start: usize,
         count: usize,
-    ) -> Result<(Rows, Rows), EngError> {
+    ) -> Result<(), EngError> {
         let committed_len = ctx.features.len();
         let m = noise.len();
         if m != config.block_size || count >= m {
@@ -940,7 +946,8 @@ impl Dflash2Cuda {
             )?;
         }
 
-        // 3. Final norm + selector_hidden projection on GPU before the single readback.
+        // 3. Final norm, signal hidden_ready before selector_hidden so the target head stream can
+        // overlap quantize+GEMV+shortlist over the read-only self.ws.x buffer.
         cuda.dflash2_rmsnorm(
             &self.stream,
             Dflash2RmsNormCall {
@@ -953,6 +960,9 @@ impl Dflash2Cuda {
                 eps: config.rms_eps,
             },
         )?;
+        if count > 0 {
+            self.stream.record(&self.hidden_ready)?;
+        }
         self.project_device(cuda, "selector_hidden.weight", &self.ws.x, m, &self.ws.sel)?;
 
         // Update device KV cache metadata now that all work is queued.
@@ -965,41 +975,88 @@ impl Dflash2Cuda {
         } else {
             self.kv_state.invalidate();
         }
+        Ok(())
+    }
 
-        // 4. Single readback of draft rows [1..=count] and their selector projections.
+    fn read_rows(&self, buf: &DeviceBuffer, rows: usize, width: usize) -> Result<Rows, EngError> {
+        let mut raw = vec![0u8; rows * width * F32];
+        buf.read_at(&self.stream, width * F32, &mut raw)?;
+        Ok(raw
+            .chunks_exact(width * F32)
+            .map(|row| {
+                row.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&b| f32::from_le_bytes(b))
+                    .collect()
+            })
+            .collect())
+    }
+
+    /// Consumes `self.ws.x[1..=count]` directly on `output`'s stream via `hidden_ready` when
+    /// supported, avoiding the hidden-state D2H/H2D round-trip. Falls back to reading `self.ws.x`
+    /// only when `project_device_top_k` returns `Ok(None)`. Always drains `self.stream` before
+    /// returning so `self.ws.x` and `self.ws.sel` are quiescent for the next step.
+    pub(crate) fn project_draft_top_k_and_read_selector(
+        &self,
+        config: &Dflash2Config,
+        count: usize,
+        k: usize,
+        output: &dyn DraftOutput,
+        record_head_ms: impl Fn(f64),
+        profile: bool,
+    ) -> Result<(Option<Vec<TopKRow>>, Option<Rows>, Rows), EngError> {
+        if count == 0 {
+            self.stream.synchronize()?;
+            return Ok((Some(Vec::new()), None, Vec::new()));
+        }
+        let hidden = config.hidden;
+        let hidden_range = match self.ws.x.range(hidden * F32, count * hidden * F32) {
+            Ok(range) => range,
+            Err(err) => {
+                let _ = self.stream.synchronize();
+                return Err(err);
+            }
+        };
+        let t_h = profile.then(std::time::Instant::now);
+        let top_k = match output.project_device_top_k(hidden_range, &self.hidden_ready, count, k) {
+            Ok(val) => val,
+            Err(err) => {
+                let _ = self.stream.synchronize();
+                return Err(err);
+            }
+        };
+        if let Some(t) = t_h
+            && top_k.is_some()
+        {
+            record_head_ms(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let draft_hidden = if top_k.is_none() {
+            Some(self.read_rows(&self.ws.x, count, hidden)?)
+        } else {
+            None
+        };
+        let selector_proj = self.read_rows(&self.ws.sel, count, config.selector_rank)?;
+        Ok((top_k, draft_hidden, selector_proj))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forward_hidden_and_selector_cached(
+        &mut self,
+        cuda: &CudaContext,
+        config: &Dflash2Config,
+        ctx: &TargetConditioning<'_>,
+        noise: &Rows,
+        start: usize,
+        count: usize,
+    ) -> Result<(Rows, Rows), EngError> {
+        self.enqueue_hidden_and_selector(cuda, config, ctx, noise, start, count)?;
         if count == 0 {
             self.stream.synchronize()?;
             return Ok((Vec::new(), Vec::new()));
         }
-        let mut raw_hidden = vec![0u8; count * hidden * F32];
-        self.ws
-            .x
-            .read_at(&self.stream, hidden * F32, &mut raw_hidden)?;
-        let mut raw_sel = vec![0u8; count * config.selector_rank * F32];
-        self.ws
-            .sel
-            .read_at(&self.stream, config.selector_rank * F32, &mut raw_sel)?;
-
-        let draft_hidden = raw_hidden
-            .chunks_exact(hidden * F32)
-            .map(|row| {
-                row.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&b| f32::from_le_bytes(b))
-                    .collect()
-            })
-            .collect();
-        let selector_proj = raw_sel
-            .chunks_exact(config.selector_rank * F32)
-            .map(|row| {
-                row.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&b| f32::from_le_bytes(b))
-                    .collect()
-            })
-            .collect();
+        let draft_hidden = self.read_rows(&self.ws.x, count, config.hidden)?;
+        let selector_proj = self.read_rows(&self.ws.sel, count, config.selector_rank)?;
         Ok((draft_hidden, selector_proj))
     }
 

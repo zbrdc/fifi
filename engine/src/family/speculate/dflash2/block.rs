@@ -189,10 +189,18 @@ impl Drafter for Dflash2Drafter {
                 .output
                 .cuda_context()
                 .ok_or_else(|| bad("CUDA DFlash2 requires the target CUDA context"))?;
-            let (draft_rows, selector_proj) =
-                device.forward_hidden_and_selector_cached(cuda, c, &ctx, &noise, start, count)?;
-            let t_after_hidden = profile.then(std::time::Instant::now);
             let head_ms = std::cell::Cell::new(0.0f64);
+            device.enqueue_hidden_and_selector(cuda, c, &ctx, &noise, start, count)?;
+            let (device_top_k, draft_rows, selector_proj) = device
+                .project_draft_top_k_and_read_selector(
+                    c,
+                    count,
+                    c.selector_top_k,
+                    ctx.output,
+                    |ms| head_ms.set(head_ms.get() + ms),
+                    profile,
+                )?;
+            let t_after_hidden = profile.then(std::time::Instant::now);
             let block = Block {
                 weights: &self.weights,
                 config: c,
@@ -201,23 +209,38 @@ impl Drafter for Dflash2Drafter {
                 linear_ms: 0.0,
                 linear_calls: 0,
             };
-            let selected = block.select_with_output(
-                &draft_rows,
-                &selector_proj,
-                anchor as usize,
-                ctx.output,
-                |ms| {
-                    head_ms.set(head_ms.get() + ms);
-                },
-                profile,
-            )?;
+            let used_device_top_k = device_top_k.is_some();
+            let selected = match device_top_k {
+                Some(candidates) => {
+                    block.select_from_candidates(candidates, &selector_proj, anchor as usize)?
+                }
+                None => block.select_with_full_logits(
+                    draft_rows
+                        .as_deref()
+                        .expect("draft hidden read when device top-k returns None"),
+                    &selector_proj,
+                    anchor as usize,
+                    ctx.output,
+                    |ms| head_ms.set(head_ms.get() + ms),
+                    profile,
+                )?,
+            };
             if let (Some(ta), Some(th)) = (t_all, t_after_hidden) {
-                let hidden_ms = th.duration_since(ta).as_secs_f64() * 1000.0;
-                let total_ms = ta.elapsed().as_secs_f64() * 1000.0;
                 let h_ms = head_ms.get();
+                // On the device-handoff path, head_ms runs before th and includes the GPU wait on
+                // hidden_ready; on the Ok(None) fallback, head_ms runs after th.
+                let head_before_th = if used_device_top_k { h_ms } else { 0.0 };
+                let hidden_ms =
+                    (th.duration_since(ta).as_secs_f64() * 1000.0 - head_before_th).max(0.0);
+                let total_ms = ta.elapsed().as_secs_f64() * 1000.0;
                 let select_ms = (total_ms - hidden_ms - h_ms).max(0.0);
+                let mode = if used_device_top_k {
+                    "gpu_resident=1 device_handoff=1; head includes fwd wait"
+                } else {
+                    "gpu_resident=1 device_handoff=0"
+                };
                 eprintln!(
-                    "dflash2_prof: total={total_ms:.2}ms embed={embed_ms:.2}ms hidden={hidden_ms:.2}ms (gpu_resident=1) head={h_ms:.2}ms select={select_ms:.2}ms (ctx={} count={count})",
+                    "dflash2_prof: total={total_ms:.2}ms embed={embed_ms:.2}ms hidden={hidden_ms:.2}ms ({mode}) head={h_ms:.2}ms select={select_ms:.2}ms (ctx={} count={count})",
                     ctx.features.len(),
                 );
             }
@@ -635,6 +658,31 @@ impl<'a> Block<'a> {
         let draft_rows = &x[1..];
         let proj = self.linear(&draft_rows.to_vec(), "selector_hidden.weight")?;
         self.select_with_proj(draft_rows, &proj, anchor, project_batch)
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn select_with_full_logits(
+        &self,
+        draft_rows: &[Vec<f32>],
+        proj: &[Vec<f32>],
+        anchor: usize,
+        output: &dyn DraftOutput,
+        record_head_ms: impl Fn(f64),
+        profile: bool,
+    ) -> Result<Vec<Selection>, EngError> {
+        if draft_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let t_h = profile.then(std::time::Instant::now);
+        let candidates = output
+            .project_batch(draft_rows)?
+            .iter()
+            .map(|logits| top_k_logits(logits, self.config.selector_top_k))
+            .collect();
+        if let Some(t) = t_h {
+            record_head_ms(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        self.select_from_candidates(candidates, proj, anchor)
     }
 
     fn select_with_output(

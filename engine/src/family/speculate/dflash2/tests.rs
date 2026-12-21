@@ -967,3 +967,190 @@ fn dflash2_prefers_project_batch_top_k_and_falls_back_on_none() {
     assert_eq!(fallback.batch_calls.load(Ordering::Relaxed), 1);
     assert_eq!(p_fast.tokens, p_fb.tokens);
 }
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[test]
+fn cuda_dflash2_device_event_handoff_skips_hidden_d2h() {
+    use std::cell::RefCell;
+
+    const NAME: &str =
+        "family::speculate::dflash2::tests::cuda_dflash2_device_event_handoff_skips_hidden_d2h";
+    if !crate::kernels::cuda::device_present(NAME) {
+        return;
+    }
+
+    struct DeviceCaptureOutput<'a> {
+        hidden: usize,
+        vocab: usize,
+        cuda: &'a crate::kernels::cuda::CudaContext,
+        stream: crate::kernels::cuda::DeviceStream,
+        captured: RefCell<Vec<Vec<f32>>>,
+        device_calls: std::sync::atomic::AtomicUsize,
+        batch_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl DraftOutput for DeviceCaptureOutput<'_> {
+        fn embedding(&self, token: u32) -> Result<Vec<f32>, EngError> {
+            Ok((0..self.hidden)
+                .map(|i| ((token as f32 * 0.37 + i as f32 * 0.11).cos()) * 0.2)
+                .collect())
+        }
+
+        fn project(&self, hidden: &[f32]) -> Result<Vec<f32>, EngError> {
+            let sum: f32 = hidden.iter().sum();
+            Ok((0..self.vocab)
+                .map(|v| (v as f32 * 0.19 + sum).sin())
+                .collect())
+        }
+
+        fn project_batch(&self, hidden: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, EngError> {
+            self.batch_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            hidden.iter().map(|r| self.project(r)).collect()
+        }
+
+        fn project_device_top_k(
+            &self,
+            hidden: crate::kernels::cuda::DeviceRange<'_>,
+            ready: &crate::kernels::cuda::DeviceEvent,
+            rows: usize,
+            k: usize,
+        ) -> Result<Option<Vec<TopKRow>>, EngError> {
+            self.device_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.stream.wait(ready)?;
+            let row_bytes = self.hidden * size_of::<f32>();
+            assert_eq!(hidden.bytes(), rows * row_bytes);
+            // Read row-by-row so `ranged_d2h[rows * row_bytes]` strictly measures Dflash2Cuda's
+            // own full-hidden download (must remain 0 on the fast path).
+            let mut decoded = Vec::with_capacity(rows);
+            let mut out = Vec::with_capacity(rows);
+            for r in 0..rows {
+                let mut raw = vec![0u8; row_bytes];
+                hidden
+                    .buffer()
+                    .read_at(&self.stream, hidden.offset() + r * row_bytes, &mut raw)?;
+                let row: Vec<f32> = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&b| f32::from_le_bytes(b))
+                    .collect();
+                let logits = self.project(&row)?;
+                out.push(super::block::top_k_logits(&logits, k));
+                decoded.push(row);
+            }
+            *self.captured.borrow_mut() = decoded;
+            Ok(Some(out))
+        }
+
+        fn cuda_context(&self) -> Option<&crate::kernels::cuda::CudaContext> {
+            Some(self.cuda)
+        }
+    }
+
+    let cuda = crate::kernels::cuda::CudaContext::new().expect("cuda context");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cuda_handoff.gguf");
+    std::fs::write(&path, synthetic_dflash2_gguf("dflash.target_layers")).unwrap();
+
+    let mut gpu = Dflash2Drafter::open(&path).unwrap();
+    gpu.enable_cuda(&cuda, |_| 64 << 20).expect("enable cuda");
+
+    let output = DeviceCaptureOutput {
+        hidden: 16,
+        vocab: 32,
+        cuda: &cuda,
+        stream: cuda.stream().expect("consumer stream"),
+        captured: RefCell::new(Vec::new()),
+        device_calls: std::sync::atomic::AtomicUsize::new(0),
+        batch_calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let lineage = Arc::new(());
+    let features: Vec<Arc<[f32]>> = (0..5)
+        .map(|t| {
+            Arc::<[f32]>::from(
+                (0..32)
+                    .map(|i| ((t * 32 + i) as f32 * 0.07).sin())
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let history = vec![1, 2, 3, 4, 5, 6];
+    let count = 3usize;
+    let hidden_bytes = count * 16 * size_of::<f32>();
+
+    let before = cuda.buffer_requests();
+    let fast = gpu
+        .propose_conditioned(
+            &history,
+            count,
+            Some(TargetConditioning {
+                features: &features,
+                lineage: &lineage,
+                output: &output,
+            }),
+        )
+        .unwrap();
+    let after = cuda.buffer_requests();
+    assert_eq!(
+        output
+            .device_calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        output
+            .batch_calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        after.ranged_d2h.get(&hidden_bytes).copied().unwrap_or(0)
+            - before.ranged_d2h.get(&hidden_bytes).copied().unwrap_or(0),
+        0,
+        "fast path must not download full draft hidden buffer ({hidden_bytes} B)"
+    );
+
+    // Reference direct forward readback must match the cross-stream event handoff bit-for-bit.
+    let noise: Vec<Vec<f32>> = vec![
+        output.embedding(6).unwrap(),
+        output.embedding(30).unwrap(),
+        output.embedding(30).unwrap(),
+        output.embedding(30).unwrap(),
+    ];
+    let (ref_hidden, _) = gpu
+        .device
+        .as_mut()
+        .unwrap()
+        .forward_hidden_and_selector_cached(
+            &cuda,
+            &gpu.config,
+            &TargetConditioning {
+                features: &features,
+                lineage: &lineage,
+                output: &output,
+            },
+            &noise,
+            0,
+            count,
+        )
+        .unwrap();
+    assert_eq!(*output.captured.borrow(), ref_hidden);
+
+    // Same tokens as CPU reference.
+    let mut cpu = Dflash2Drafter::open(&path).unwrap();
+    let want = cpu
+        .propose_conditioned(
+            &history,
+            count,
+            Some(TargetConditioning {
+                features: &features,
+                lineage: &lineage,
+                output: &output,
+            }),
+        )
+        .unwrap();
+    assert_eq!(fast.tokens, want.tokens);
+    crate::kernels::cuda::record_device_test_passed(NAME);
+}

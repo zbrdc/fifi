@@ -16,7 +16,9 @@ use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
 use crate::kernels::cuda::resident::shortlist::{
     self, ShortlistCall, ShortlistMassCall, ShortlistRowsCall,
 };
-use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream, NativeWeight};
+use crate::kernels::cuda::{
+    CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, NativeWeight,
+};
 use crate::weights::GgufWeights;
 
 const F32: usize = size_of::<f32>();
@@ -459,6 +461,92 @@ impl DraftOutput for CudaHeadOutput {
         Ok(Some(out))
     }
 
+    fn project_device_top_k(
+        &self,
+        hidden: DeviceRange<'_>,
+        ready: &DeviceEvent,
+        rows: usize,
+        k: usize,
+    ) -> Result<Option<Vec<TopKRow>>, EngError> {
+        if rows == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let expected_bytes = rows
+            .checked_mul(self.hidden)
+            .and_then(|n| n.checked_mul(F32))
+            .ok_or_else(|| EngError::BadRequest("cuda draft head hidden size overflows".into()))?;
+        if hidden.bytes() != expected_bytes {
+            return Err(EngError::BadRequest(format!(
+                "cuda draft head device hidden bytes {}, expected {}",
+                hidden.bytes(),
+                expected_bytes
+            )));
+        }
+        if !hidden.offset().is_multiple_of(F32) {
+            return Err(EngError::BadRequest(format!(
+                "cuda draft head device hidden offset {} is not {F32}-byte aligned",
+                hidden.offset()
+            )));
+        }
+        if k == 0 {
+            return Ok(Some(vec![Vec::new(); rows]));
+        }
+        if rows > self.max_m
+            || !self.hidden.is_multiple_of(32)
+            || self.vocab == 0
+            || self.vocab > shortlist::MAX_LOGITS
+            || k > shortlist::WIDE_K
+        {
+            return Ok(None);
+        }
+        let layout = shortlist::shape(if k <= shortlist::K {
+            shortlist::K
+        } else {
+            shortlist::WIDE_K
+        })?;
+        let q8_len = q8_1_bytes(self.hidden, rows)
+            .ok_or_else(|| EngError::BadRequest("cuda draft head q8_1 size overflows".into()))?;
+        let y_bytes_len = rows
+            .checked_mul(self.vocab)
+            .and_then(|n| n.checked_mul(F32))
+            .ok_or_else(|| EngError::BadRequest("cuda draft head logits size overflows".into()))?;
+        // Validate scratch and ranges before waiting on `ready` so host errors never leave
+        // `self.stream` reading `hidden` on unwind.
+        self.ensure_shortlist_scratch()?;
+        let q8_range = self.x_q8.range(0, q8_len)?;
+        let y_range = self.y_logits.range(0, y_bytes_len)?;
+        self.stream.wait(ready)?;
+        let run = (|| {
+            self.ctx.quantize_q8_1(
+                &self.stream,
+                QuantizeCall {
+                    x: hidden,
+                    y: q8_range,
+                    k: self.hidden,
+                    ncols: rows,
+                },
+            )?;
+            self.ctx
+                .matvec_native_invariant(&self.stream, self.head, q8_range, y_range, rows)?;
+            let guard = self.shortlist_scratch.borrow();
+            let buf = guard.as_ref().expect("shortlist scratch initialized");
+            read_batch_top_k(
+                &self.ctx,
+                &self.stream,
+                y_range,
+                buf,
+                self.vocab,
+                rows,
+                k,
+                layout,
+            )
+        })();
+        if run.is_err() {
+            let _ = self.stream.synchronize();
+        }
+        run
+    }
+
     fn project_top1_prob(&self, hidden: &[f32]) -> Result<Option<(u32, f32)>, EngError> {
         if self.vocab == 0 || self.vocab > shortlist::MAX_LOGITS {
             return Ok(None);
@@ -661,6 +749,61 @@ mod tests {
             (prob - want_prob).abs() <= 1e-6,
             "prob={prob} want={want_prob}"
         );
+        crate::kernels::cuda::record_device_test_passed(NAME);
+    }
+
+    #[test]
+    fn cuda_device_event_handoff_quantize_matches_host_upload() {
+        const NAME: &str = "family::speculate::cuda_output::tests::cuda_device_event_handoff_quantize_matches_host_upload";
+        if !crate::kernels::cuda::device_present(NAME) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda ctx");
+        let producer = ctx.stream().expect("producer stream");
+        let consumer = ctx.stream().expect("consumer stream");
+        let ready = ctx.event().expect("ready event");
+        let (rows, hidden) = (3usize, 64usize);
+        let total = rows * hidden;
+        let data: Vec<f32> = (0..total)
+            .map(|i| ((i * 29) as f32 * 0.041).sin() * 2.5)
+            .collect();
+        let dev_src = upload_f32(&ctx, &producer, &data);
+        producer.record(&ready).expect("record ready");
+
+        let q8_len = q8_1_bytes(hidden, rows).expect("q8 size");
+        let q8_direct = ctx.allocate(q8_len).expect("q8 direct");
+        let q8_reupload = ctx.allocate(q8_len).expect("q8 reupload");
+
+        // Consumer stream waits on GPU event and quantizes directly from producer's buffer.
+        consumer.wait(&ready).expect("wait ready");
+        ctx.quantize_q8_1(
+            &consumer,
+            QuantizeCall {
+                x: dev_src.range(0, total * F32).unwrap(),
+                y: q8_direct.range(0, q8_len).unwrap(),
+                k: hidden,
+                ncols: rows,
+            },
+        )
+        .expect("direct quantize");
+        let mut got = vec![0u8; q8_len];
+        q8_direct.read_at(&consumer, 0, &mut got).unwrap();
+
+        // Reference: host round-trip upload into a separate buffer then quantize.
+        let dev_reupload = upload_f32(&ctx, &consumer, &data);
+        ctx.quantize_q8_1(
+            &consumer,
+            QuantizeCall {
+                x: dev_reupload.range(0, total * F32).unwrap(),
+                y: q8_reupload.range(0, q8_len).unwrap(),
+                k: hidden,
+                ncols: rows,
+            },
+        )
+        .expect("reupload quantize");
+        let mut want = vec![0u8; q8_len];
+        q8_reupload.read_at(&consumer, 0, &mut want).unwrap();
+        assert_eq!(got, want);
         crate::kernels::cuda::record_device_test_passed(NAME);
     }
 }

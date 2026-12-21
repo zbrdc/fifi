@@ -58,6 +58,21 @@ pub(crate) trait DraftOutput {
         Ok(None)
     }
 
+    /// Optional device-resident compact top-`k` projection reading `[rows, hidden]` F32 directly
+    /// from `hidden` after a GPU-side wait on `ready`, eliminating the hidden-state D2H/H2D
+    /// round-trip. Implementers must finish consuming `hidden` before returning (including on
+    /// error paths). Returns `Ok(None)` when unsupported or when a full-logits fallback is needed.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn project_device_top_k(
+        &self,
+        _hidden: crate::kernels::cuda::DeviceRange<'_>,
+        _ready: &crate::kernels::cuda::DeviceEvent,
+        _rows: usize,
+        _k: usize,
+    ) -> Result<Option<Vec<TopKRow>>> {
+        Ok(None)
+    }
+
     /// Optional compact top-1 token and softmax probability projection for a single hidden row
     /// (`inv_temperature = 1.0`). Returns `Ok(None)` when unsupported or when a fallback is needed.
     fn project_top1_prob(&self, _hidden: &[f32]) -> Result<Option<(u32, f32)>> {
