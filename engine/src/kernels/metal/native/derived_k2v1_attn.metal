@@ -792,10 +792,129 @@ static inline void derived_k2v1_attn_gqa_impl(
     const uint lane_hi = lane >> 4u;
     const uint k_shift = (lane & 15u) << 1u;
     const uint v_bit = 1u << lane;
+    // Optional 4-row ILP loop for compile-time exact K2V1: quarters TG w_k[g][c] loads,
+    // quadruples kr/vr memory-level parallelism, and amortizes online-softmax rescales across 4
+    // rows before falling through to the 2-row loop and 1-row tail.
+    if (kExactK2V1) {
+      for (; row_hi > r && row_hi - r > 3u * kWarps;
+           r += 4u * kWarps, kr += 4u * k_stride, vr += 4u * v_stride) {
+        device const uint *kr1 = kr + k_stride;
+        device const uint *kr2 = kr1 + k_stride;
+        device const uint *kr3 = kr2 + k_stride;
+        device const uint *vr1 = vr + v_stride;
+        device const uint *vr2 = vr1 + v_stride;
+        device const uint *vr3 = vr2 + v_stride;
+        float dot0[kTileG];
+        float dot1[kTileG];
+        float dot2[kTileG];
+        float dot3[kTileG];
+#pragma unroll
+        for (uint g = 0u; g < kTileG; ++g) {
+          dot0[g] = 0.0f;
+          dot1[g] = 0.0f;
+          dot2[g] = 0.0f;
+          dot3[g] = 0.0f;
+        }
+        for (uint s = 0u; s < steps; ++s) {
+          const uint c = s * kWarp + lane;
+          const uint kidx = (s << 1u) + lane_hi;
+          const float uf0 = float((kr[kidx] >> k_shift) & 3u);
+          const float uf1 = float((kr1[kidx] >> k_shift) & 3u);
+          const float uf2 = float((kr2[kidx] >> k_shift) & 3u);
+          const float uf3 = float((kr3[kidx] >> k_shift) & 3u);
+#pragma unroll
+          for (uint g = 0u; g < kTileG; ++g) {
+            const float wk = w_k[g][c];
+            dot0[g] = fma(uf0, wk, dot0[g]);
+            dot1[g] = fma(uf1, wk, dot1[g]);
+            dot2[g] = fma(uf2, wk, dot2[g]);
+            dot3[g] = fma(uf3, wk, dot3[g]);
+          }
+        }
+
+        const float gain0 = float(as_type<half>(ushort(vr[v_gain_word] & 0xffffu)));
+        const float gain1 = float(as_type<half>(ushort(vr1[v_gain_word] & 0xffffu)));
+        const float gain2 = float(as_type<half>(ushort(vr2[v_gain_word] & 0xffffu)));
+        const float gain3 = float(as_type<half>(ushort(vr3[v_gain_word] & 0xffffu)));
+        if (!isfinite(gain0) || !isfinite(gain1) || !isfinite(gain2) || !isfinite(gain3)) {
+          bad = 1;
+          break;
+        }
+
+        float pg0[kTileG];
+        float pg1[kTileG];
+        float pg2[kTileG];
+        float pg3[kTileG];
+#pragma unroll
+        for (uint g = 0u; g < kTileG; ++g) {
+          if (g < g_cnt) {
+            const float l0 = q_bias_r[g] + simd_sum(dot0[g]);
+            const float l1 = q_bias_r[g] + simd_sum(dot1[g]);
+            const float l2 = q_bias_r[g] + simd_sum(dot2[g]);
+            const float l3 = q_bias_r[g] + simd_sum(dot3[g]);
+            if (!isfinite(l0) || !isfinite(l1) || !isfinite(l2) || !isfinite(l3)) {
+              bad = 1;
+              pg0[g] = 0.0f;
+              pg1[g] = 0.0f;
+              pg2[g] = 0.0f;
+              pg3[g] = 0.0f;
+            } else {
+              const float m_quad = fmax(fmax(l0, l1), fmax(l2, l3));
+              if (m_quad > m_cur[g]) {
+                const float alpha =
+                    (m_cur[g] == -INFINITY) ? 0.0f : precise::exp2(m_cur[g] - m_quad);
+                l_cur[g] *= alpha;
+                pg_sum[g] *= alpha;
+#pragma unroll
+                for (uint s = 0u; s < kMaxSteps; ++s) {
+                  u_acc[g][s] *= alpha;
+                }
+                m_cur[g] = m_quad;
+              }
+              const float w0 = precise::exp2(l0 - m_cur[g]);
+              const float w1 = precise::exp2(l1 - m_cur[g]);
+              const float w2 = precise::exp2(l2 - m_cur[g]);
+              const float w3 = precise::exp2(l3 - m_cur[g]);
+              l_cur[g] += (w0 + w1) + (w2 + w3);
+              const float p0 = w0 * gain0;
+              const float p1 = w1 * gain1;
+              const float p2 = w2 * gain2;
+              const float p3 = w3 * gain3;
+              pg_sum[g] += (p0 + p1) + (p2 + p3);
+              pg0[g] = p0;
+              pg1[g] = p1;
+              pg2[g] = p2;
+              pg3[g] = p3;
+            }
+          } else {
+            pg0[g] = 0.0f;
+            pg1[g] = 0.0f;
+            pg2[g] = 0.0f;
+            pg3[g] = 0.0f;
+          }
+        }
+        if (bad != 0) break;
+
+        for (uint s = 0u; s < kMaxSteps; ++s) {
+          if (s < steps) {
+            const bool on0 = (vr[s] & v_bit) != 0u;
+            const bool on1 = (vr1[s] & v_bit) != 0u;
+            const bool on2 = (vr2[s] & v_bit) != 0u;
+            const bool on3 = (vr3[s] & v_bit) != 0u;
+#pragma unroll
+            for (uint g = 0u; g < kTileG; ++g) {
+              u_acc[g][s] += (select(0.0f, pg0[g], on0) + select(0.0f, pg1[g], on1)) +
+                             (select(0.0f, pg2[g], on2) + select(0.0f, pg3[g], on3));
+            }
+          }
+        }
+      }
+    }
     // Unified 2-row ILP loop (exact K2V1 and non-uniform fit_bits allocations): loads w_k and
     // bit_off/bits once across two rows, uses hardware simd_sum + precise::exp2, and merges
     // online-softmax rescales without duplicating the loop body (keeping register pressure low).
-    for (; r + kWarps < row_hi; r += 2u * kWarps, kr += 2u * k_stride, vr += 2u * v_stride) {
+    for (; bad == 0 && r + kWarps < row_hi;
+         r += 2u * kWarps, kr += 2u * k_stride, vr += 2u * v_stride) {
       device const uint *kr1 = kr + k_stride;
       device const uint *vr1 = vr + v_stride;
       float dot0[kTileG];
