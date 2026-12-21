@@ -213,6 +213,7 @@ impl GpuHeadBatch {
         stream: &DeviceStream,
         quota: &Arc<Quota>,
         need_pages: usize,
+        copy_pages: usize,
         max_pages: usize,
         gqa: usize,
         hd: usize,
@@ -272,7 +273,7 @@ impl GpuHeadBatch {
             new_part_cap,
             self.exact_k2v1,
         )?;
-        let old_p = self.uploaded_pages;
+        let old_p = copy_pages.min(self.page_cap);
         if old_p > 0 {
             let kp_b = old_p * self.rows_per_page * self.k_row_words * 4;
             let vp_b = old_p * self.rows_per_page * self.v_row_words * 4;
@@ -308,8 +309,8 @@ impl GpuHeadBatch {
                 self.v_aux.range(0, aux_b)?,
                 next.v_aux.range(0, aux_b)?,
             )?;
-            next.uploaded_pages = old_p;
         }
+        next.uploaded_pages = self.uploaded_pages;
         *self = next;
         Ok(())
     }
@@ -624,7 +625,7 @@ impl SlotState {
                     }
                     gpu.exact_k2v1 = false;
                     gpu.ensure_capacity(
-                        ctx, stream, quota, need_pages, max_pages, gqa, hd, sm_count, cfg,
+                        ctx, stream, quota, need_pages, p, max_pages, gqa, hd, sm_count, cfg,
                     )?;
                 } else {
                     let n_splits =
@@ -1821,5 +1822,52 @@ mod tests {
                 .page_cap,
             5
         );
+
+        // Single-call 0 -> 5 page burst crossing init_cap=4 must preserve pages 0..4 on D2D growth.
+        let rt_burst = DerivedRuntime::new(cfg, Some("tenant-g"), 82);
+        rt_burst
+            .after_prefill_chunk(
+                &ctx,
+                &stream,
+                0,
+                hq,
+                hkv,
+                hd,
+                0,
+                grow_rows,
+                kg_dev.range(0, kg_dev.bytes()).expect("kgb"),
+                vg_dev.range(0, vg_dev.bytes()).expect("vgb"),
+                qg_dev.range(0, grow_rows * hq * hd * 4).expect("qgb"),
+            )
+            .expect("burst seal 0 -> 5 pages");
+        assert_eq!(rt_burst.sealed_pages(0), 5);
+        let aux_bytes_all = 5 * 3 * hd * 4;
+        let mut grow_aux = vec![0u8; aux_bytes_all];
+        let mut burst_aux = vec![0u8; aux_bytes_all];
+        rt_grow.inner.borrow().slots[&0].heads[0]
+            .gpu
+            .as_ref()
+            .expect("grow gpu")
+            .k_aux
+            .read_at(&stream, 0, &mut grow_aux)
+            .expect("read grow aux");
+        rt_burst.inner.borrow().slots[&0].heads[0]
+            .gpu
+            .as_ref()
+            .expect("burst gpu")
+            .k_aux
+            .read_at(&stream, 0, &mut burst_aux)
+            .expect("read burst aux");
+        let g_f = bytes_to_f32(&grow_aux);
+        let b_f = bytes_to_f32(&burst_aux);
+        for p_idx in 0..4 {
+            let mu_slice = &b_f[p_idx * 3 * hd + hd..p_idx * 3 * hd + 2 * hd];
+            let g_mu = &g_f[p_idx * 3 * hd + hd..p_idx * 3 * hd + 2 * hd];
+            assert!(
+                mu_slice.iter().any(|&v| v != 0.0) && mu_slice.iter().all(|v| v.is_finite()),
+                "burst page {p_idx} lost mu on growth"
+            );
+            assert_eq!(mu_slice, g_mu, "burst page {p_idx} mu mismatch vs grow");
+        }
     }
 }
