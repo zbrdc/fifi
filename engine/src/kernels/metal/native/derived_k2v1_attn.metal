@@ -1082,20 +1082,33 @@ kernel void derived_k2v1_merge(device const float *in_m [[buffer(0)]],
   threadgroup float inv_l_s;
   threadgroup uint bad_lanes[kWarps];
 
+  const size_t ml_page_gap = (G - 1u) * S;
+  const size_t v_page_gap = ml_page_gap * D;
+  const size_t v_step = (size_t)kWarps * D;
   const bool has_sink = isfinite(p.sink_logit);
   int bad = (isnan(p.sink_logit) || p.sink_logit == INFINITY) ? 1 : 0;
   float m_loc = -INFINITY;
-  for (size_t idx = (size_t)tid; idx < total_parts; idx += (size_t)kThreads) {
-    const size_t page = idx / S;
-    const size_t s = idx - page * S;
-    const size_t off = (page * G + g) * S + s;
-    const float m = in_m[off];
-    const float l = in_l[off];
-    if (isnan(m) || isnan(l) || m == INFINITY || !isfinite(l) || l < 0.0f ||
-        (m == -INFINITY && l > 0.0f)) {
-      bad = 1;
-    } else if (l > 0.0f) {
-      m_loc = fmax(m_loc, m);
+  if ((size_t)tid < total_parts) {
+    size_t p_cur = (size_t)tid / S;
+    size_t s_cur = (size_t)tid - p_cur * S;
+    size_t off = (p_cur * G + g) * S + s_cur;
+    for (size_t idx = (size_t)tid; idx < total_parts; idx += (size_t)kThreads) {
+      const float m = in_m[off];
+      const float l = in_l[off];
+      if (isnan(m) || isnan(l) || m == INFINITY || !isfinite(l) || l < 0.0f ||
+          (m == -INFINITY && l > 0.0f)) {
+        bad = 1;
+      } else if (l > 0.0f) {
+        m_loc = fmax(m_loc, m);
+      }
+      if (idx + (size_t)kThreads < total_parts) {
+        s_cur += (size_t)kThreads;
+        off += (size_t)kThreads;
+        while (s_cur >= S) {
+          s_cur -= S;
+          off += ml_page_gap;
+        }
+      }
     }
   }
   if (merge_tg_any_bad(bad, bad_lanes, tid) != 0u) {
@@ -1128,13 +1141,23 @@ kernel void derived_k2v1_merge(device const float *in_m [[buffer(0)]],
   }
 
   float l_loc = 0.0f;
-  for (size_t idx = (size_t)tid; idx < total_parts; idx += (size_t)kThreads) {
-    const size_t page = idx / S;
-    const size_t s = idx - page * S;
-    const size_t off = (page * G + g) * S + s;
-    const float l = in_l[off];
-    if (l > 0.0f) {
-      l_loc += l * precise::exp(in_m[off] - m_max);
+  if ((size_t)tid < total_parts) {
+    size_t p_cur = (size_t)tid / S;
+    size_t s_cur = (size_t)tid - p_cur * S;
+    size_t off = (p_cur * G + g) * S + s_cur;
+    for (size_t idx = (size_t)tid; idx < total_parts; idx += (size_t)kThreads) {
+      const float l = in_l[off];
+      if (l > 0.0f) {
+        l_loc += l * precise::exp(in_m[off] - m_max);
+      }
+      if (idx + (size_t)kThreads < total_parts) {
+        s_cur += (size_t)kThreads;
+        off += (size_t)kThreads;
+        while (s_cur >= S) {
+          s_cur -= S;
+          off += ml_page_gap;
+        }
+      }
     }
   }
   float wl = simd_sum(l_loc);
@@ -1160,35 +1183,50 @@ kernel void derived_k2v1_merge(device const float *in_m [[buffer(0)]],
   }
 
   float acc = 0.0f;
+  size_t w_p = (size_t)tid / S;
+  size_t w_s = (size_t)tid - w_p * S;
+  size_t w_off = (w_p * G + g) * S + w_s;
   for (size_t base = 0u; base < total_parts; base += (size_t)kThreads) {
     const size_t idx = base + (size_t)tid;
     float w = 0.0f;
     if (idx < total_parts) {
-      const size_t page = idx / S;
-      const size_t s = idx - page * S;
-      const size_t off = (page * G + g) * S + s;
-      const float l = in_l[off];
+      const float l = in_l[w_off];
       if (l > 0.0f) {
-        w = precise::exp(in_m[off] - m_max);
+        w = precise::exp(in_m[w_off] - m_max);
+      }
+      if (idx + (size_t)kThreads < total_parts) {
+        w_s += (size_t)kThreads;
+        w_off += (size_t)kThreads;
+        while (w_s >= S) {
+          w_s -= S;
+          w_off += ml_page_gap;
+        }
       }
     }
     s_w[tid] = w;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const size_t rem = total_parts - base;
     const uint chunk = (rem < (size_t)kThreads) ? (uint)rem : kThreads;
-    if (d < D) {
+    if (d < D && warp < chunk) {
+      size_t p_cur = (base + (size_t)warp) / S;
+      size_t s_cur = (base + (size_t)warp) - p_cur * S;
+      device const float *v_ptr = in_v + ((p_cur * G + g) * S + s_cur) * D + d;
       for (uint k = warp; k < chunk; k += kWarps) {
         const float w_k = s_w[k];
         if (w_k > 0.0f) {
-          const size_t p_idx = base + (size_t)k;
-          const size_t page = p_idx / S;
-          const size_t s = p_idx - page * S;
-          const size_t v_off = ((page * G + g) * S + s) * D + d;
-          const float v = in_v[v_off];
+          const float v = *v_ptr;
           if (!isfinite(v)) {
             bad = 1;
           } else {
             acc = fma(v, w_k, acc);
+          }
+        }
+        if (k + kWarps < chunk) {
+          s_cur += kWarps;
+          v_ptr += v_step;
+          while (s_cur >= S) {
+            s_cur -= S;
+            v_ptr += v_page_gap;
           }
         }
       }
