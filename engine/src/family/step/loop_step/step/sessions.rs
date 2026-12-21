@@ -90,6 +90,7 @@ pub(crate) struct LoopPart {
     state: State,
     params: DeviceBuffer,
     dormant_session: Option<DormantSessionGuard>,
+    derived: super::drv_rt::StepDerived,
     cow: Option<StepCowPart>,
     expert_generation: u64,
     cow_backing_generation: u64,
@@ -528,6 +529,7 @@ impl LoopStep<'_> {
             state,
             params,
             dormant_session,
+            derived: self.derived.fork_empty(),
             cow,
             expert_generation: self.expert_generation,
             cow_backing_generation,
@@ -557,6 +559,7 @@ impl LoopStep<'_> {
         std::mem::swap(&mut self.state, &mut part.state);
         std::mem::swap(&mut self.params, &mut part.params);
         std::mem::swap(&mut self.active_dormant_session, &mut part.dormant_session);
+        std::mem::swap(&mut self.derived, &mut part.derived);
         std::mem::swap(&mut self.active_cow, &mut part.cow);
         std::mem::swap(&mut self.cache_rows, &mut part.cache_rows);
         std::mem::swap(
@@ -720,6 +723,7 @@ impl LoopStep<'_> {
             .state
             .grow_cuda(&self.ctx, &self.stream, &layout, populated)?;
         self.replays.invalidate();
+        self.derived.reset();
         self.state = shrunk;
         self.state_backing_generation = self.state.backing_generation();
         self.cache_rows = target;
@@ -804,6 +808,7 @@ impl LoopStep<'_> {
             if self.cache_rows > target {
                 self.stream.synchronize()?;
                 let report = self.state.resize_vmm_f16(target, 0, 1, &|| false)?;
+                self.derived.reset();
                 self.forget_records();
                 self.state_backing_generation = self.state.backing_generation();
                 self.cache_rows = target;
@@ -991,6 +996,9 @@ impl LoopStep<'_> {
         snap: &StateSnapshot,
         tokens: Option<&[u32]>,
     ) -> Result<(), EngError> {
+        if self.derived.reset() {
+            self.forget_records();
+        }
         if import_step_snapshot(
             &self.ctx,
             &self.stream,
@@ -1105,6 +1113,9 @@ impl LoopStep<'_> {
         let n =
             park.restore_loop_step_anchor(&self.ctx, &self.stream, &self.state, prompt, limit)?;
         if n > 0 {
+            if self.derived.reset() {
+                self.forget_records();
+            }
             self.rows.core.cur.set(0);
         }
         Ok(n)

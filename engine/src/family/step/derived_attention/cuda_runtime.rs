@@ -368,6 +368,7 @@ impl SlotState {
         let mut vb = vec![0u8; chunk_bytes];
         let mut k_chunk = vec![0.0f32; chunk_elems];
         let mut v_chunk = vec![0.0f32; chunk_elems];
+        let mut fitted = Vec::with_capacity((want_pages - have_pages) * self.hkv);
         for p in have_pages..want_pages {
             let first = cfg.sink_exact + p * cfg.chunk_rows;
             let byte_off = first * row_elems * 2;
@@ -436,8 +437,12 @@ impl SlotState {
                         &metric,
                     )
                     .map_err(|e| bad(&format!("fit value page {p}: {e}")))?;
-                head.page_ids.push((kid, vid));
+                fitted.push((kvh, kid, vid));
             }
+        }
+        // Commit page IDs across all KV heads atomically only after every head fits cleanly.
+        for (kvh, kid, vid) in fitted {
+            self.heads[kvh].page_ids.push((kid, vid));
         }
         for head in &mut self.heads {
             head.upload_batch(ctx, gqa, self.hd, sm_count, cfg)?;
@@ -861,8 +866,43 @@ impl StepDerived {
         decode_prepare(&self.rt, eval_active, pos, self.generation)
     }
 
+    pub(crate) fn fork_empty(&self) -> Self {
+        let Some(d) = &self.rt else {
+            return Self {
+                rt: None,
+                generation: 0,
+            };
+        };
+        let inner = d.inner.borrow();
+        let rt = Arc::new(DerivedRuntime {
+            inner: RefCell::new(RuntimeInner {
+                cfg: inner.cfg,
+                tenant: inner.tenant,
+                quota: Arc::clone(&inner.quota),
+                sm_count: inner.sm_count,
+                slots: BTreeMap::new(),
+                generation: 0,
+                max_sealed_pages: 0,
+            }),
+        });
+        Self {
+            rt: Some(rt),
+            generation: 0,
+        }
+    }
+
     pub(crate) fn sync(&mut self) {
         sync_gen(&self.rt, &mut self.generation);
+    }
+
+    pub(crate) fn sync_changed(&mut self) -> bool {
+        let Some(d) = self.rt.as_ref() else {
+            return false;
+        };
+        let next = d.generation();
+        let changed = next != self.generation;
+        self.generation = next;
+        changed
     }
 
     pub(crate) fn reset(&mut self) -> bool {
@@ -894,11 +934,14 @@ fn open_for_step(
             )
         })
         .count();
+    if full_slots == 0 {
+        return Ok((None, 0));
+    }
     let quota_bytes = cache_rows
         .saturating_mul(heads_kv)
         .saturating_mul(head_dim)
         .saturating_mul(2)
-        .saturating_mul(full_slots.max(1));
+        .saturating_mul(full_slots);
     let cfg = DerivedRuntimeConfig::default_k4v4_qcov(quota_bytes);
     let rt = Arc::new(DerivedRuntime::new(
         cfg,

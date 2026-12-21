@@ -68,6 +68,13 @@ pub(crate) struct DerivedK2v1MergeCombineData<'a> {
     pub(crate) status: DeviceRange<'a>,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "standalone merge retained for parity and benchmark tests"
+    )
+)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DerivedK2v1MergeShape {
     pub(crate) head_dim: usize,
@@ -77,6 +84,13 @@ pub(crate) struct DerivedK2v1MergeShape {
     pub(crate) sink_logit: f32,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "standalone merge retained for parity and benchmark tests"
+    )
+)]
 pub(crate) struct DerivedK2v1MergeData<'a> {
     pub(crate) in_m: DeviceRange<'a>,
     pub(crate) in_l: DeviceRange<'a>,
@@ -97,6 +111,13 @@ pub(crate) struct DerivedK2v1GqaShape {
     pub(crate) scale: f32,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "single-page reader retained for parity and benchmark tests"
+    )
+)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DerivedK2v1Shape {
     pub(crate) head_dim: usize,
@@ -132,6 +153,13 @@ fn to_int(v: usize) -> Result<c_int, EngError> {
 impl CudaContext {
     /// Launches `shape.n_splits` blocks evaluating one fitted `(K, V)` `DerivedPage` pair strictly
     /// in the packed code domain using the `V`-transform linearity identity.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "single-page reader retained for parity and benchmark tests"
+        )
+    )]
     pub(crate) fn derived_k2v1_attn(
         &self,
         stream: &DeviceStream,
@@ -228,6 +256,13 @@ impl CudaContext {
 
     /// Evaluates `shape.gqa_group` (`1..=16`) query heads sharing one fitted `(K, V)` `DerivedPage`
     /// in tiles of `shape.tile_g` (`2`, `4`, or `8`).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "single-page convenience wrapper retained for parity tests"
+        )
+    )]
     pub(crate) fn derived_k2v1_attn_gqa(
         &self,
         stream: &DeviceStream,
@@ -240,6 +275,10 @@ impl CudaContext {
     /// Evaluates `n_pages` contiguous fitted `(K, V)` `DerivedPage`s in one 3-D launch
     /// (`blockIdx.z = page_idx`), sharing transform tables when `table_shared` is `true` or
     /// indexing per-page tables when `false`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "convenience wrapper retained for parity tests")
+    )]
     pub(crate) fn derived_k2v1_attn_gqa_pages(
         &self,
         stream: &DeviceStream,
@@ -391,6 +430,13 @@ impl CudaContext {
 
     /// Reduces `[n_pages][gqa_group][n_splits]` `(in_m, in_l, in_v)` partials into normalized
     /// `[gqa_group][head_dim]` outputs on device via the 2-D 8-warp division-free merge kernel.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "standalone merge retained for parity and benchmark tests"
+        )
+    )]
     pub(crate) fn derived_k2v1_merge(
         &self,
         stream: &DeviceStream,

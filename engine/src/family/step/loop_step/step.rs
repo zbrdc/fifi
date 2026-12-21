@@ -1259,7 +1259,6 @@ impl<'a> LoopStep<'a> {
             cache_rows,
             q8_kv,
             dormant,
-            derived,
             &mut none_store,
             false,
             cache_rows,
@@ -1346,7 +1345,6 @@ impl<'a> LoopStep<'a> {
             cache_rows,
             q8_kv,
             dormant,
-            derived,
             &mut none_store,
             false,
             cache_rows,
@@ -1975,7 +1973,9 @@ impl<'a> LoopStep<'a> {
             let _drv = self.derived.scope(true, Some(pos + 1));
             self.walk(&le_f32(embed_row), 1, pos, trace)?;
             self.head(0, self.dq)?;
-            self.derived.sync();
+            if self.derived.sync_changed() {
+                self.forget_records();
+            }
             if let Some(d) = &self.dormant {
                 d.after_decode_step(&self.ctx, &self.stream, &mut self.state, pos)?;
             }
@@ -2527,6 +2527,9 @@ impl<'a> LoopStep<'a> {
     /// Returns to a kept state. The copies land in the buffers the recorded steps name, so both
     /// records stay valid: the next decode step replays.
     pub(crate) fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+        if self.derived.reset() {
+            self.forget_records();
+        }
         let (c, d) = (self.active_cow.as_mut(), self.dormant.as_deref());
         if put_back_with_cow_dormant(c, d, &self.ctx, &self.stream, &mut self.state, kept.rows)? {
             self.forget_records();
@@ -2766,6 +2769,7 @@ impl<'a> LoopStep<'a> {
             .grow_cuda(&self.ctx, &self.stream, &layout, fed)?;
         self.replays.invalidate();
         self.window_replays.clear_mut();
+        self.derived.reset();
         self.state = grown;
         self.cache_rows = cells;
         Ok(())

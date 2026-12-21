@@ -12,6 +12,13 @@ use std::mem::{align_of, offset_of, size_of};
 
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "single-page reader retained for parity and benchmark tests"
+    )
+)]
 #[repr(C)]
 struct DerivedK2v1ArgsRaw {
     q: *const c_void,
@@ -58,6 +65,13 @@ struct DerivedK2v1GqaArgsRaw {
     scale: c_float,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "standalone merge retained for parity and benchmark tests"
+    )
+)]
 #[repr(C)]
 struct DerivedK2v1MergeArgsRaw {
     in_m: *const c_void,
@@ -157,6 +171,13 @@ const _: () = assert!(
 );
 
 unsafe extern "C" {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "single-page reader retained for parity and benchmark tests"
+        )
+    )]
     #[link_name = "inference_cuda_derived_k2v1_attn_launch"]
     fn derived_k2v1_attn_launch_raw(
         args: *const DerivedK2v1ArgsRaw,
@@ -175,6 +196,13 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "standalone merge retained for parity and benchmark tests"
+        )
+    )]
     #[link_name = "inference_cuda_derived_k2v1_merge_launch"]
     fn derived_k2v1_merge_launch_raw(
         args: *const DerivedK2v1MergeArgsRaw,
@@ -244,6 +272,13 @@ pub(in crate::kernels::cuda) struct DerivedK2v1MergeCombineDataRaw<'a> {
     pub(in crate::kernels::cuda) ints: DerivedK2v1MergeCombineInts,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "standalone merge retained for parity and benchmark tests"
+    )
+)]
 #[derive(Debug, Clone, Copy)]
 pub(in crate::kernels::cuda) struct DerivedK2v1MergeInts {
     pub(in crate::kernels::cuda) head_dim: c_int,
@@ -253,6 +288,13 @@ pub(in crate::kernels::cuda) struct DerivedK2v1MergeInts {
     pub(in crate::kernels::cuda) sink_logit: c_float,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "standalone merge retained for parity and benchmark tests"
+    )
+)]
 pub(in crate::kernels::cuda) struct DerivedK2v1MergeDataRaw<'a> {
     pub(in crate::kernels::cuda) in_m: RawRange<'a>,
     pub(in crate::kernels::cuda) in_l: RawRange<'a>,
@@ -291,6 +333,13 @@ pub(in crate::kernels::cuda) struct DerivedK2v1GqaDataRaw<'a> {
     pub(in crate::kernels::cuda) ints: DerivedK2v1GqaInts,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "single-page reader retained for parity and benchmark tests"
+    )
+)]
 #[derive(Debug, Clone, Copy)]
 pub(in crate::kernels::cuda) struct DerivedK2v1Ints {
     pub(in crate::kernels::cuda) head_dim: c_int,
@@ -301,6 +350,13 @@ pub(in crate::kernels::cuda) struct DerivedK2v1Ints {
     pub(in crate::kernels::cuda) scale: c_float,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "single-page reader retained for parity and benchmark tests"
+    )
+)]
 pub(in crate::kernels::cuda) struct DerivedK2v1DataRaw<'a> {
     pub(in crate::kernels::cuda) q: RawRange<'a>,
     pub(in crate::kernels::cuda) k_packed: RawRange<'a>,
@@ -331,6 +387,13 @@ fn fits_aligned(r: &RawRange<'_>, need: usize, align: usize) -> bool {
     r.bytes >= need && r.offset.is_multiple_of(align)
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "single-page reader retained for parity and benchmark tests"
+    )
+)]
 pub(in crate::kernels::cuda) fn derived_k2v1_attn_launch(
     stream: &RawStream,
     io: DerivedK2v1DataRaw<'_>,
@@ -521,6 +584,13 @@ pub(in crate::kernels::cuda) fn derived_k2v1_attn_gqa_launch(
     checked(status, stage)
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "standalone merge retained for parity and benchmark tests"
+    )
+)]
 pub(in crate::kernels::cuda) fn derived_k2v1_merge_launch(
     stream: &RawStream,
     io: DerivedK2v1MergeDataRaw<'_>,
