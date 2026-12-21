@@ -16,13 +16,32 @@ use crate::kernels::cuda::context::{
 };
 use crate::kernels::cuda::native::resident::derived_k2v1_attn::{
     DerivedK2v1DataRaw, DerivedK2v1GqaDataRaw, DerivedK2v1GqaInts, DerivedK2v1Ints,
-    derived_k2v1_attn_gqa_launch, derived_k2v1_attn_launch,
+    DerivedK2v1MergeDataRaw, DerivedK2v1MergeInts, derived_k2v1_attn_gqa_launch,
+    derived_k2v1_attn_launch, derived_k2v1_merge_launch,
 };
 
 pub(crate) const MIN_HEAD_DIM: usize = 32;
 pub(crate) const MAX_HEAD_DIM: usize = 256;
 pub(crate) const MAX_SPLITS: usize = 256;
 pub(crate) const MAX_GQA_GROUP: usize = 16;
+pub(crate) const MAX_GQA_PAGES: usize = 65_535;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DerivedK2v1MergeShape {
+    pub(crate) head_dim: usize,
+    pub(crate) gqa_group: usize,
+    pub(crate) n_pages: usize,
+    pub(crate) n_splits: usize,
+    pub(crate) sink_logit: f32,
+}
+
+pub(crate) struct DerivedK2v1MergeData<'a> {
+    pub(crate) in_m: DeviceRange<'a>,
+    pub(crate) in_l: DeviceRange<'a>,
+    pub(crate) in_v: DeviceRange<'a>,
+    pub(crate) out: DeviceRange<'a>,
+    pub(crate) status: DeviceRange<'a>,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DerivedK2v1GqaShape {
@@ -166,11 +185,25 @@ impl CudaContext {
     }
 
     /// Evaluates `shape.gqa_group` (`1..=16`) query heads sharing one fitted `(K, V)` `DerivedPage`
-    /// in tiles of `shape.tile_g` (`4` or `8`).
+    /// in tiles of `shape.tile_g` (`2`, `4`, or `8`).
     pub(crate) fn derived_k2v1_attn_gqa(
         &self,
         stream: &DeviceStream,
         shape: DerivedK2v1GqaShape,
+        data: DerivedK2v1Data<'_>,
+    ) -> Result<(), EngError> {
+        self.derived_k2v1_attn_gqa_pages(stream, shape, 1, true, data)
+    }
+
+    /// Evaluates `n_pages` contiguous fitted `(K, V)` `DerivedPage`s in one 3-D launch
+    /// (`blockIdx.z = page_idx`), sharing transform tables when `table_shared` is `true` or
+    /// indexing per-page tables when `false`.
+    pub(crate) fn derived_k2v1_attn_gqa_pages(
+        &self,
+        stream: &DeviceStream,
+        shape: DerivedK2v1GqaShape,
+        n_pages: usize,
+        table_shared: bool,
         data: DerivedK2v1Data<'_>,
     ) -> Result<(), EngError> {
         self.ensure_usable()?;
@@ -181,12 +214,22 @@ impl CudaContext {
             || shape.v_row_words < 2
             || !(1..=MAX_SPLITS.min(shape.rows)).contains(&shape.n_splits)
             || !(1..=MAX_GQA_GROUP).contains(&shape.gqa_group)
-            || !matches!(shape.tile_g, 4 | 8)
+            || !matches!(shape.tile_g, 2 | 4 | 8)
+            || !(1..=MAX_GQA_PAGES).contains(&n_pages)
             || !shape.scale.is_finite()
             || shape.scale <= 0.0
         {
             return Err(rule("invalid derived_k2v1_attn_gqa shape"));
         }
+        let total_parts = n_pages
+            .checked_mul(shape.n_splits)
+            .ok_or_else(|| rule("part count overflow"))?;
+        let _ = to_int(
+            total_parts
+                .checked_mul(shape.gqa_group)
+                .ok_or_else(|| rule("split index overflow"))?,
+        )?;
+        let tbl_pages = if table_shared { 1 } else { n_pages };
         let q_bytes = shape
             .gqa_group
             .checked_mul(shape.head_dim)
@@ -196,17 +239,22 @@ impl CudaContext {
             .rows
             .checked_mul(shape.k_row_words)
             .and_then(|v| v.checked_mul(4))
+            .and_then(|v| v.checked_mul(n_pages))
             .ok_or_else(|| rule("k_packed span overflow"))?;
         let vp_bytes = shape
             .rows
             .checked_mul(shape.v_row_words)
             .and_then(|v| v.checked_mul(4))
+            .and_then(|v| v.checked_mul(n_pages))
             .ok_or_else(|| rule("v_packed span overflow"))?;
-        let inv_bytes = shape.head_dim * shape.head_dim;
-        let aux_bytes = 3 * shape.head_dim * 4;
-        let sp_bytes = shape
-            .gqa_group
-            .checked_mul(shape.n_splits)
+        let inv_bytes = (shape.head_dim * shape.head_dim)
+            .checked_mul(tbl_pages)
+            .ok_or_else(|| rule("inv8 span overflow"))?;
+        let aux_bytes = (3 * shape.head_dim * 4)
+            .checked_mul(tbl_pages)
+            .ok_or_else(|| rule("aux span overflow"))?;
+        let sp_bytes = total_parts
+            .checked_mul(shape.gqa_group)
             .and_then(|v| v.checked_mul(4))
             .ok_or_else(|| rule("split span overflow"))?;
         let out_v_bytes = sp_bytes
@@ -267,11 +315,95 @@ impl CudaContext {
                 n_splits: to_int(shape.n_splits)?,
                 gqa_group: to_int(shape.gqa_group)?,
                 tile_g: to_int(shape.tile_g)?,
+                n_pages: to_int(n_pages)?,
+                table_shared: c_int::from(table_shared),
                 scale: shape.scale,
             },
         };
         self.launch_on(stream, move |raw_stream| {
             derived_k2v1_attn_gqa_launch(raw_stream, raw)
+        })
+    }
+
+    /// Reduces `[n_pages][gqa_group][n_splits]` `(in_m, in_l, in_v)` partials into normalized
+    /// `[gqa_group][head_dim]` outputs on device via the 2-D 8-warp division-free merge kernel.
+    pub(crate) fn derived_k2v1_merge(
+        &self,
+        stream: &DeviceStream,
+        shape: DerivedK2v1MergeShape,
+        data: DerivedK2v1MergeData<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        if !shape.head_dim.is_multiple_of(MIN_HEAD_DIM)
+            || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&shape.head_dim)
+            || !(1..=MAX_GQA_GROUP).contains(&shape.gqa_group)
+            || shape.n_pages == 0
+            || shape.n_splits == 0
+            || shape.sink_logit.is_nan()
+            || shape.sink_logit == f32::INFINITY
+        {
+            return Err(rule("invalid derived_k2v1_merge shape"));
+        }
+        let total_parts = shape
+            .n_pages
+            .checked_mul(shape.n_splits)
+            .ok_or_else(|| rule("merge part count overflow"))?;
+        let _ = to_int(
+            total_parts
+                .checked_mul(shape.gqa_group)
+                .ok_or_else(|| rule("merge index overflow"))?,
+        )?;
+        let m_bytes = total_parts
+            .checked_mul(shape.gqa_group)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| rule("merge in_m span overflow"))?;
+        let v_bytes = m_bytes
+            .checked_mul(shape.head_dim)
+            .ok_or_else(|| rule("merge in_v span overflow"))?;
+        let out_bytes = shape
+            .gqa_group
+            .checked_mul(shape.head_dim)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| rule("merge out span overflow"))?;
+        require_fit("in_m", &data.in_m, m_bytes, 4)?;
+        require_fit("in_l", &data.in_l, m_bytes, 4)?;
+        require_fit("in_v", &data.in_v, v_bytes, 4)?;
+        require_fit("out", &data.out, out_bytes, 4)?;
+        require_fit("status", &data.status, 4, 4)?;
+
+        let writes = [
+            Claim::of("out", &data.out, out_bytes),
+            Claim::of("status", &data.status, 4),
+        ];
+        let reads = [
+            Claim::of("in_m", &data.in_m, m_bytes),
+            Claim::of("in_l", &data.in_l, m_bytes),
+            Claim::of("in_v", &data.in_v, v_bytes),
+        ];
+        for (wi, w) in writes.iter().enumerate() {
+            for r in &reads {
+                require_apart(w, r)?;
+            }
+            for w2 in &writes[wi + 1..] {
+                require_apart(w, w2)?;
+            }
+        }
+        let raw = DerivedK2v1MergeDataRaw {
+            in_m: self.raw_range(&data.in_m)?,
+            in_l: self.raw_range(&data.in_l)?,
+            in_v: self.raw_range(&data.in_v)?,
+            out: self.raw_range(&data.out)?,
+            status: self.raw_range(&data.status)?,
+            ints: DerivedK2v1MergeInts {
+                head_dim: to_int(shape.head_dim)?,
+                gqa_group: to_int(shape.gqa_group)?,
+                n_pages: to_int(shape.n_pages)?,
+                n_splits: to_int(shape.n_splits)?,
+                sink_logit: shape.sink_logit,
+            },
+        };
+        self.launch_on(stream, move |raw_stream| {
+            derived_k2v1_merge_launch(raw_stream, raw)
         })
     }
 }

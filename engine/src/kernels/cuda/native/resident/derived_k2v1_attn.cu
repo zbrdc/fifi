@@ -420,14 +420,24 @@ struct GqaArgs {
     float *out_l;
     float *out_v;
     int *status;
-    int head_dim, rows, k_row_words, v_row_words, n_splits, gqa_group;
+    int head_dim, rows, k_row_words, v_row_words, n_splits, gqa_group, n_pages, table_shared;
     float scale;
 };
+
+__device__ inline float warp_max(float v) {
+#pragma unroll
+    for (int off = kWarp / 2; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+    }
+    return v;
+}
 
 template <int kTileG>
 __global__ void derived_k2v1_attn_gqa_k(GqaArgs a) {
     const int split = blockIdx.x;
     const int g_base = blockIdx.y * kTileG;
+    const int page = blockIdx.z;
+    if (page >= a.n_pages) return;
     const int g_cnt = min(a.gqa_group - g_base, kTileG);
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -436,8 +446,25 @@ __global__ void derived_k2v1_attn_gqa_k(GqaArgs a) {
     const int D4 = D >> 2;
     const int steps = D >> 5;
 
-    // Static shared memory: 16,192 B (kTileG=4) / 20,336 B (kTileG=8); w_k is reused as shifted_v
-    // after the double-barrier __syncthreads_or(bad) at the end of Phase 1.
+    const size_t k_page_words = (size_t)a.rows * (size_t)a.k_row_words;
+    const size_t v_page_words = (size_t)a.rows * (size_t)a.v_row_words;
+    a.k_packed += (size_t)page * k_page_words;
+    a.v_packed += (size_t)page * v_page_words;
+    if (a.table_shared == 0) {
+        const size_t inv_stride = (size_t)D * (size_t)D;
+        const size_t aux_stride = 3u * (size_t)D;
+        a.k_inv8 += (size_t)page * inv_stride;
+        a.v_inv8 += (size_t)page * inv_stride;
+        a.k_aux += (size_t)page * aux_stride;
+        a.v_aux += (size_t)page * aux_stride;
+    }
+    const size_t page_ml_base = (size_t)page * (size_t)a.gqa_group * (size_t)a.n_splits;
+    a.out_m += page_ml_base;
+    a.out_l += page_ml_base;
+    a.out_v += page_ml_base * (size_t)D;
+
+    // Static shared memory: 14,120 B (kTileG=2) / 16,192 B (kTileG=4) / 20,336 B (kTileG=8).
+    // w_k is reused as shifted_v after the double-barrier __syncthreads_or(bad) ending Phase 1.
     __shared__ float w_k[kTileG][kMaxDim];
     __shared__ float u_warp[kWarps][kMaxDim];
     __shared__ float off_k[kMaxDim];
@@ -905,6 +932,190 @@ extern "C" int inference_cuda_derived_k2v1_attn_launch(
     }
 }
 
+struct MergeArgs {
+    const float *in_m;
+    const float *in_l;
+    const float *in_v;
+    float *out;
+    int *status;
+    int head_dim, gqa_group, n_pages, n_splits;
+    float sink_logit;
+};
+
+// 2-D grid `(gqa_group, head_dim / 32)` with 8 warps per block striding `total_parts` in
+// parallel using coalesced 128-byte lane loads over `d` and running `(s_cur, off)` / `v_ptr`
+// increments (zero per-iteration 64-bit integer divisions).
+__global__ void derived_k2v1_merge_k(MergeArgs a) {
+    const size_t g = (size_t)blockIdx.x;
+    const size_t d_tile = (size_t)blockIdx.y;
+    const size_t D = (size_t)a.head_dim;
+    const size_t G = (size_t)a.gqa_group;
+    const size_t S = (size_t)a.n_splits;
+    if (g >= G || d_tile * 32u >= D) return;
+    const size_t total_parts = (size_t)a.n_pages * S;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const size_t d = d_tile * 32u + (size_t)lane;
+
+    __shared__ float warp_m[kWarps];
+    __shared__ float warp_l[kWarps];
+    __shared__ float warp_v[kWarps][32];
+    __shared__ float s_w[kThreads];
+    __shared__ float m_max_s, inv_l_s;
+
+    const size_t ml_page_gap = (G - 1u) * S;
+    const size_t v_page_gap = ml_page_gap * D;
+    const size_t v_step = (size_t)kWarps * D;
+    const bool has_sink = isfinite(a.sink_logit);
+    int bad = (isnan(a.sink_logit) || a.sink_logit == INFINITY) ? 1 : 0;
+
+    float m_loc = -INFINITY;
+    if ((size_t)tid < total_parts) {
+        size_t p_cur = (size_t)tid / S;
+        size_t s_cur = (size_t)tid - p_cur * S;
+        size_t off = (p_cur * G + g) * S + s_cur;
+        for (size_t idx = (size_t)tid; idx < total_parts; idx += (size_t)kThreads) {
+            const float m = a.in_m[off];
+            const float l = a.in_l[off];
+            if (isnan(m) || isnan(l) || m == INFINITY || !isfinite(l) || l < 0.f ||
+                (m == -INFINITY && l > 0.f)) {
+                bad = 1;
+            } else if (l > 0.f) {
+                m_loc = fmaxf(m_loc, m);
+            }
+            if (idx + (size_t)kThreads < total_parts) {
+                s_cur += (size_t)kThreads;
+                off += (size_t)kThreads;
+                while (s_cur >= S) {
+                    s_cur -= S;
+                    off += ml_page_gap;
+                }
+            }
+        }
+    }
+    if (__syncthreads_or(bad)) {
+        if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+
+    const float wm = warp_max(m_loc);
+    if (lane == 0) warp_m[warp] = wm;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < kWarps) ? warp_m[lane] : -INFINITY;
+        v = warp_max(v);
+        if (lane == 0) m_max_s = has_sink ? fmaxf(v, a.sink_logit) : v;
+    }
+    __syncthreads();
+    const float m_max = m_max_s;
+    if (m_max == -INFINITY) {
+        if (warp == 0 && d < D) a.out[g * D + d] = 0.f;
+        return;
+    }
+
+    float l_loc = 0.f;
+    if ((size_t)tid < total_parts) {
+        size_t p_cur = (size_t)tid / S;
+        size_t s_cur = (size_t)tid - p_cur * S;
+        size_t off = (p_cur * G + g) * S + s_cur;
+        for (size_t idx = (size_t)tid; idx < total_parts; idx += (size_t)kThreads) {
+            const float l = a.in_l[off];
+            if (l > 0.f) l_loc += l * expf(a.in_m[off] - m_max);
+            if (idx + (size_t)kThreads < total_parts) {
+                s_cur += (size_t)kThreads;
+                off += (size_t)kThreads;
+                while (s_cur >= S) {
+                    s_cur -= S;
+                    off += ml_page_gap;
+                }
+            }
+        }
+    }
+    const float wl = warp_sum(l_loc);
+    if (lane == 0) warp_l[warp] = wl;
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < kWarps) ? warp_l[lane] : 0.f;
+        v = warp_sum(v);
+        if (lane == 0) {
+            const float tot = has_sink ? (v + expf(a.sink_logit - m_max)) : v;
+            inv_l_s = (isfinite(tot) && tot > 0.f) ? (1.f / tot) : 0.f;
+        }
+    }
+    __syncthreads();
+    const float inv_l = inv_l_s;
+    if (!(inv_l > 0.f) || !isfinite(inv_l)) {
+        if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+
+    float acc = 0.f;
+    size_t w_p = (size_t)tid / S;
+    size_t w_s = (size_t)tid - w_p * S;
+    size_t w_off = (w_p * G + g) * S + w_s;
+    for (size_t base = 0u; base < total_parts; base += (size_t)kThreads) {
+        const size_t idx = base + (size_t)tid;
+        float w = 0.f;
+        if (idx < total_parts) {
+            const float l = a.in_l[w_off];
+            if (l > 0.f) w = expf(a.in_m[w_off] - m_max);
+            if (idx + (size_t)kThreads < total_parts) {
+                w_s += (size_t)kThreads;
+                w_off += (size_t)kThreads;
+                while (w_s >= S) {
+                    w_s -= S;
+                    w_off += ml_page_gap;
+                }
+            }
+        }
+        s_w[tid] = w;
+        __syncthreads();
+        const size_t rem = total_parts - base;
+        const int chunk = (rem < (size_t)kThreads) ? (int)rem : kThreads;
+        if (d < D && warp < chunk) {
+            size_t p_cur = (base + (size_t)warp) / S;
+            size_t s_cur = (base + (size_t)warp) - p_cur * S;
+            const float *v_ptr = a.in_v + ((p_cur * G + g) * S + s_cur) * D + d;
+            for (int k = warp; k < chunk; k += kWarps) {
+                const float w_k = s_w[k];
+                if (w_k > 0.f) {
+                    const float v = *v_ptr;
+                    if (!isfinite(v)) {
+                        bad = 1;
+                    } else {
+                        acc = __fmaf_rn(v, w_k, acc);
+                    }
+                }
+                if (k + kWarps < chunk) {
+                    s_cur += kWarps;
+                    v_ptr += v_step;
+                    while (s_cur >= S) {
+                        s_cur -= S;
+                        v_ptr += v_page_gap;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    warp_v[warp][lane] = acc;
+    __syncthreads();
+    float res = 0.f;
+    if (warp == 0 && d < D) {
+        float sum = 0.f;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) sum += warp_v[w][lane];
+        res = sum * inv_l;
+        if (!isfinite(res)) bad = 1;
+    }
+    if (__syncthreads_or(bad)) {
+        if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+    if (warp == 0 && d < D) a.out[g * D + d] = res;
+}
+
 extern "C" int inference_cuda_derived_k2v1_attn_gqa_launch(
     const inference_cuda_derived_k2v1_attn_gqa_args *in, void *stream, int *out_stage) {
     try {
@@ -921,7 +1132,9 @@ extern "C" int inference_cuda_derived_k2v1_attn_gqa_launch(
         if (in->head_dim < kWarp || in->head_dim > kMaxDim || (in->head_dim % kWarp) != 0 ||
             in->rows < 1 || in->k_row_words < 1 || in->v_row_words < 2 || in->n_splits < 1 ||
             in->n_splits > kMaxSplits || in->n_splits > in->rows || in->gqa_group < 1 ||
-            in->gqa_group > 16 || (in->tile_g != 4 && in->tile_g != 8) || !isfinite(in->scale) ||
+            in->gqa_group > 16 || (in->tile_g != 2 && in->tile_g != 4 && in->tile_g != 8) ||
+            in->n_pages < 1 || in->n_pages > 65535 ||
+            (in->table_shared != 0 && in->table_shared != 1) || !isfinite(in->scale) ||
             !(in->scale > 0.f)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
@@ -943,15 +1156,56 @@ extern "C" int inference_cuda_derived_k2v1_attn_gqa_launch(
         a.v_row_words = in->v_row_words;
         a.n_splits = in->n_splits;
         a.gqa_group = in->gqa_group;
+        a.n_pages = in->n_pages;
+        a.table_shared = in->table_shared;
         a.scale = in->scale;
         const int g_tiles = (in->gqa_group + in->tile_g - 1) / in->tile_g;
-        const dim3 grid(in->n_splits, g_tiles);
+        const dim3 grid(in->n_splits, g_tiles, in->n_pages);
         Failure failure;
-        if (in->tile_g == 4) {
+        if (in->tile_g == 2) {
+            derived_k2v1_attn_gqa_k<2><<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
+        } else if (in->tile_g == 4) {
             derived_k2v1_attn_gqa_k<4><<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
         } else {
             derived_k2v1_attn_gqa_k<8><<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
         }
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_derived_k2v1_merge_launch(
+    const inference_cuda_derived_k2v1_merge_args *in, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (in == NULL || in->in_m == NULL || in->in_l == NULL || in->in_v == NULL ||
+            in->out == NULL || in->status == NULL || !aligned_to(in->in_m, 4) ||
+            !aligned_to(in->in_l, 4) || !aligned_to(in->in_v, 4) || !aligned_to(in->out, 4) ||
+            !aligned_to(in->status, 4)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        if (in->head_dim < kWarp || in->head_dim > kMaxDim || (in->head_dim % kWarp) != 0 ||
+            in->gqa_group < 1 || in->gqa_group > 16 || in->n_pages < 1 || in->n_splits < 1 ||
+            isnan(in->sink_logit) || in->sink_logit == INFINITY) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        MergeArgs a = {};
+        a.in_m = (const float *)in->in_m;
+        a.in_l = (const float *)in->in_l;
+        a.in_v = (const float *)in->in_v;
+        a.out = (float *)in->out;
+        a.status = (int *)in->status;
+        a.head_dim = in->head_dim;
+        a.gqa_group = in->gqa_group;
+        a.n_pages = in->n_pages;
+        a.n_splits = in->n_splits;
+        a.sink_logit = in->sink_logit;
+        const dim3 grid(in->gqa_group, in->head_dim / kWarp);
+        Failure failure;
+        derived_k2v1_merge_k<<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
