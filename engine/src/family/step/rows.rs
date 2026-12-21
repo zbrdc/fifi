@@ -687,6 +687,37 @@ pub(crate) trait Device: Copy + 'static {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn gdn_delta_householder(
+        io: &StepIo<'_, Self>,
+        _dims: (usize, usize, usize, usize),
+        _rule: (usize, usize),
+        _params: (f32, Option<f32>),
+        _inputs: (
+            Self::Range<'_>,
+            Self::Range<'_>,
+            Self::Range<'_>,
+            Self::Range<'_>,
+        ),
+        _weights: (
+            Self::Range<'_>,
+            Self::Range<'_>,
+            Self::Range<'_>,
+            Self::Range<'_>,
+        ),
+        _state_and_out: (
+            Self::Range<'_>,
+            Self::Range<'_>,
+            Self::Range<'_>,
+            Self::Range<'_>,
+        ),
+    ) -> Result<(), EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: this backend does not implement Householder DeltaProduct",
+            io.family
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn rotary_attend(
         io: &StepIo<'_, Self>,
         dims: attend::Dims,
@@ -2607,6 +2638,40 @@ impl Device for Cuda {
                 },
             )
         }
+    }
+
+    fn gdn_delta_householder(
+        io: &StepIo<'_, Cuda>,
+        dims: (usize, usize, usize, usize),
+        rule: (usize, usize),
+        params: (f32, Option<f32>),
+        inputs: (
+            DeviceRange<'_>,
+            DeviceRange<'_>,
+            DeviceRange<'_>,
+            DeviceRange<'_>,
+        ),
+        weights: (
+            DeviceRange<'_>,
+            DeviceRange<'_>,
+            DeviceRange<'_>,
+            DeviceRange<'_>,
+        ),
+        state_and_out: (
+            DeviceRange<'_>,
+            DeviceRange<'_>,
+            DeviceRange<'_>,
+            DeviceRange<'_>,
+        ),
+    ) -> Result<(), EngError> {
+        io.run(BlockOp::gdp_step(
+            dims,
+            rule,
+            params,
+            inputs,
+            weights,
+            state_and_out,
+        )?)
     }
 
     fn gdn_delta_channels(

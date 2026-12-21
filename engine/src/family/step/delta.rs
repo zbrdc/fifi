@@ -85,6 +85,13 @@ pub(crate) enum Rule<'a, D: Device = DefaultDevice> {
     Heads { inputs: [Option<&'a D::Weight>; 4] },
     /// One decay per key channel.
     Channels(Channels<'a, D>),
+    /// Per-head Gated DeltaProduct with `householders` sequential Householder updates per token
+    /// (`q`, `k`, `v`, `gate`, `alpha`, `beta` projected separately and batched across chunk rows).
+    #[allow(
+        dead_code,
+        reason = "shared Householder DeltaProduct rule wired by Slice 2C"
+    )]
+    Householder(Householder<'a, D>),
 }
 
 impl<D: Device> Clone for Rule<'_, D> {
@@ -120,6 +127,31 @@ impl<D: Device> Clone for Channels<'_, D> {
 }
 
 impl<D: Device> Copy for Channels<'_, D> {}
+
+/// The weights of the Householder Gated DeltaProduct rule.
+#[allow(
+    dead_code,
+    reason = "shared Householder DeltaProduct weights wired by Slice 2C"
+)]
+pub(crate) struct Householder<'a, D: Device = DefaultDevice> {
+    pub(crate) q: &'a D::Weight,
+    pub(crate) k: &'a D::Weight,
+    pub(crate) v: &'a D::Weight,
+    pub(crate) gate: &'a D::Weight,
+    pub(crate) alpha: &'a D::Weight,
+    pub(crate) beta: &'a D::Weight,
+    pub(crate) householders: usize,
+    pub(crate) eps: f32,
+    pub(crate) decay_min: Option<f32>,
+}
+
+impl<D: Device> Clone for Householder<'_, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D: Device> Copy for Householder<'_, D> {}
 
 /// The rows the per-channel rule works in beside [`DeltaRows`].
 pub(crate) struct ChannelRows<'a, D: Device = DefaultDevice> {
@@ -179,6 +211,17 @@ pub(crate) enum RuleNames {
         lower_bound: f32,
         norm_eps: f32,
     },
+    #[allow(
+        dead_code,
+        reason = "shared Householder DeltaProduct names wired by Slice 2C"
+    )]
+    Householder {
+        /// The query, key, value, gate, alpha and beta projections.
+        inputs: [String; 6],
+        householders: usize,
+        eps: f32,
+        decay_min: Option<f32>,
+    },
 }
 
 impl DeltaNames {
@@ -226,6 +269,7 @@ impl DeltaNames {
                 .chain([decay_a, decay_b, beta, delta])
                 .map(String::as_str)
                 .collect(),
+            RuleNames::Householder { inputs, .. } => inputs.iter().map(String::as_str).collect(),
         };
         names.extend(
             [&self.out, &self.conv, &self.a, &self.dt_bias, &self.norm].map(String::as_str),
@@ -240,6 +284,7 @@ impl DeltaNames {
         let mut names: Vec<&str> = match &self.rule {
             RuleNames::Heads { inputs } => inputs.iter().map(String::as_str).collect(),
             RuleNames::Channels { inputs, .. } => inputs.iter().map(String::as_str).collect(),
+            RuleNames::Householder { inputs, .. } => inputs.iter().map(String::as_str).collect(),
         };
         names.push(&self.out);
         names
@@ -305,6 +350,39 @@ impl DeltaNames {
                 lower_bound: *lower_bound,
                 norm_eps: *norm_eps,
             }),
+            RuleNames::Householder {
+                inputs: [q, k, v, gate, alpha, beta],
+                householders,
+                eps,
+                decay_min,
+            } => {
+                if !(1..=8).contains(householders)
+                    || !(1..=128).contains(&dims.key_heads)
+                    || dims.value_heads != dims.key_heads
+                    || !(1..=256).contains(&dims.key_dim)
+                    || !(1..=256).contains(&dims.value_dim)
+                    || dims.conv_kernel != 4
+                    || !eps.is_finite()
+                    || *eps <= 0.0
+                    || decay_min.is_some_and(|v| !v.is_finite())
+                {
+                    return Err(EngError::BadRequest(format!(
+                        "{}: Householder DeltaProduct geometry or scalar parameter out of bounds",
+                        map.family
+                    )));
+                }
+                Rule::Householder(Householder {
+                    q: map.native(q)?,
+                    k: map.native(k)?,
+                    v: map.native(v)?,
+                    gate: map.native(gate)?,
+                    alpha: map.native(alpha)?,
+                    beta: map.native(beta)?,
+                    householders: *householders,
+                    eps: *eps,
+                    decay_min: *decay_min,
+                })
+            }
         };
         Ok(Delta {
             rule,
@@ -327,11 +405,15 @@ impl<'a, D: Device> Delta<'a, D> {
     /// The quantized projections of the layer, inputs first and the output last.
     #[cfg(test)]
     pub(crate) fn projections(&self) -> impl Iterator<Item = &'a D::Weight> {
-        let inputs = match self.rule {
-            Rule::Heads { inputs } => inputs,
-            Rule::Channels(c) => [Some(c.q), Some(c.k), Some(c.v), Some(c.gate)],
+        let (inputs, extra) = match self.rule {
+            Rule::Heads { inputs } => (inputs, [None; 2]),
+            Rule::Channels(c) => ([Some(c.q), Some(c.k), Some(c.v), Some(c.gate)], [None; 2]),
+            Rule::Householder(h) => (
+                [Some(h.q), Some(h.k), Some(h.v), Some(h.gate)],
+                [Some(h.alpha), Some(h.beta)],
+            ),
         };
-        inputs.into_iter().flatten().chain([self.out])
+        inputs.into_iter().chain(extra).flatten().chain([self.out])
     }
 
     /// Floats of the convolution ring of one visit.
@@ -388,6 +470,9 @@ pub(crate) fn mix<D: Device>(
     let (vh, vd, conv_dim) = (layer.value_heads, layer.value_dim, layer.conv_dim);
     let (hidden, read_floats) = (D::weight_rows(layer.out), vh * vd);
     let read_f32 = f32_rows(io, rows.read.f32, "what it reads")?;
+    if let Rule::Householder(hh) = layer.rule {
+        return mix_householder(io, layer, hh, rows, read_f32, state, n);
+    }
     // The row the convolution reads: `ld` floats apart, the projections at their columns.
     let (ld, parts) = match layer.rule {
         Rule::Heads { inputs } => (
@@ -395,10 +480,12 @@ pub(crate) fn mix<D: Device>(
             inputs,
         ),
         Rule::Channels(c) => (conv_dim, [Some(c.q), Some(c.k), Some(c.v), None]),
+        Rule::Householder(_) => unreachable!("handled above"),
     };
     let roles = match layer.rule {
         Rule::Heads { .. } => ["attn_qkv", "attn_gate", "ssm_beta", "ssm_alpha"],
         Rule::Channels(_) => ["attn_qkv", "attn_qkv", "attn_qkv", ""],
+        Rule::Householder(_) => unreachable!("handled above"),
     };
     let proj = floats::<D>(rows.proj, n * ld)?;
     let mut col_off = 0;
@@ -491,6 +578,7 @@ pub(crate) fn mix<D: Device>(
                 p0,
             )?;
         }
+        Rule::Householder(_) => unreachable!("handled above"),
     }
     if io.reads_q8(layer.out, rows.read, n) {
         // Each rule keeps the quantizer its rows were first served with: the two round a tie
@@ -500,6 +588,7 @@ pub(crate) fn mix<D: Device>(
             Rule::Channels(_) => {
                 D::quantize_gated_q8(io, n, read_floats, read_f32, rows.read.q8)?;
             }
+            Rule::Householder(_) => unreachable!("handled above"),
         }
     }
     io.project_role_into(
@@ -509,6 +598,157 @@ pub(crate) fn mix<D: Device>(
         n,
         Out::packed(rows.out, n, hidden)?,
     )
+}
+
+/// Batches all Householder DeltaProduct input/output projections across `n` chunk rows, then
+/// steps `BlockOp::gdp_step` on-device per token with zero host round-trips or mid-layer syncs.
+#[cfg_attr(not(feature = "native-cuda"), allow(unused_variables))]
+fn mix_householder<D: Device>(
+    io: &StepIo<'_, D>,
+    layer: &Delta<'_, D>,
+    hh: Householder<'_, D>,
+    rows: &DeltaRows<'_, D>,
+    read_f32: &D::Buffer,
+    state: DeltaState<'_, D>,
+    n: usize,
+) -> Result<(), EngError> {
+    #[cfg(not(feature = "native-cuda"))]
+    {
+        Err(EngError::BadRequest(format!(
+            "{}: the Householder DeltaProduct mixer requires native-cuda",
+            io.family
+        )))
+    }
+    #[cfg(feature = "native-cuda")]
+    {
+        let (vh, vd, qkh, kd, conv_dim) = (
+            layer.value_heads,
+            layer.value_dim,
+            layer.key_heads,
+            layer.key_dim,
+            layer.conv_dim,
+        );
+        let (hidden, inner) = (
+            D::weight_rows(layer.out),
+            vh.checked_mul(vd).ok_or_else(|| {
+                EngError::BadRequest(format!("{}: GDP inner dim overflows", io.family))
+            })?,
+        );
+        let q_dim = qkh.checked_mul(kd).ok_or_else(|| {
+            EngError::BadRequest(format!("{}: GDP query dim overflows", io.family))
+        })?;
+        let k_dim = q_dim
+            .checked_mul(hh.householders)
+            .ok_or_else(|| EngError::BadRequest(format!("{}: GDP key dim overflows", io.family)))?;
+        let v_dim = inner.checked_mul(hh.householders).ok_or_else(|| {
+            EngError::BadRequest(format!("{}: GDP value dim overflows", io.family))
+        })?;
+        let expected_conv = q_dim
+            .checked_add(k_dim)
+            .and_then(|s| s.checked_add(v_dim))
+            .ok_or_else(|| {
+                EngError::BadRequest(format!("{}: GDP conv dim overflows", io.family))
+            })?;
+        let beta_w = qkh.checked_mul(hh.householders).ok_or_else(|| {
+            EngError::BadRequest(format!("{}: GDP beta dim overflows", io.family))
+        })?;
+        if n == 0
+            || !(1..=128).contains(&qkh)
+            || vh != qkh
+            || !(1..=256).contains(&kd)
+            || !(1..=256).contains(&vd)
+            || layer.conv_kernel != 4
+            || !(1..=8).contains(&hh.householders)
+            || !hh.eps.is_finite()
+            || hh.eps <= 0.0
+            || hh.decay_min.is_some_and(|v| !v.is_finite())
+            || conv_dim != expected_conv
+            || D::weight_rows(hh.q) != q_dim
+            || D::weight_rows(hh.k) != k_dim
+            || D::weight_rows(hh.v) != v_dim
+            || D::weight_rows(hh.gate) != inner
+            || D::weight_rows(hh.alpha) != qkh
+            || D::weight_rows(hh.beta) != beta_w
+        {
+            return Err(EngError::BadRequest(format!(
+                "{}: Householder DeltaProduct weight shapes do not match layer geometry",
+                io.family
+            )));
+        }
+        let ld = conv_dim
+            .checked_add(inner)
+            .and_then(|s| s.checked_add(qkh))
+            .and_then(|s| s.checked_add(beta_w))
+            .ok_or_else(|| {
+                EngError::BadRequest(format!("{}: GDP projection stride overflows", io.family))
+            })?;
+        let proj = floats::<D>(
+            rows.proj,
+            n.checked_mul(ld).ok_or_else(|| {
+                EngError::BadRequest(format!("{}: GDP projection rows overflow", io.family))
+            })?,
+        )?;
+        let parts = [
+            ("attn_q", hh.q),
+            ("attn_k", hh.k),
+            ("attn_v", hh.v),
+            ("attn_gate", hh.gate),
+            ("ssm_alpha", hh.alpha),
+            ("ssm_beta", hh.beta),
+        ];
+        let mut col_off = 0usize;
+        for (role, weight) in parts {
+            io.project_role_into(
+                role,
+                weight,
+                rows.input,
+                n,
+                Out {
+                    dst: proj,
+                    ld,
+                    col_off,
+                },
+            )?;
+            col_off += D::weight_rows(weight);
+        }
+        let taps = D::range_slice(layer.conv, 0, conv_dim * layer.conv_kernel * F32)?;
+        let a_w = D::range_slice(layer.a, 0, vh * F32)?;
+        let dt_bias = D::range_slice(layer.dt_bias, 0, vh * F32)?;
+        let norm_w = D::range_slice(layer.norm, 0, inner * F32)?;
+        let ring = D::range_slice(state.ring, 0, conv_dim * 3 * F32)?;
+        let record = D::range_slice(state.record, 0, inner * kd * F32)?;
+        let (gate_off, alpha_off) = (conv_dim, conv_dim + inner);
+        let beta_off = alpha_off + qkh;
+        for r in 0..n {
+            let base = r * ld;
+            let raw = D::buffer_range(rows.proj, base * F32, conv_dim * F32)?;
+            let gate = D::buffer_range(rows.proj, (base + gate_off) * F32, inner * F32)?;
+            let alpha = D::buffer_range(rows.proj, (base + alpha_off) * F32, qkh * F32)?;
+            let beta = D::buffer_range(rows.proj, (base + beta_off) * F32, beta_w * F32)?;
+            let out_row = D::buffer_range(read_f32, r * inner * F32, inner * F32)?;
+            let mixed_row = D::buffer_range(rows.conv_out, r * conv_dim * F32, conv_dim * F32)?;
+            D::gdn_delta_householder(
+                io,
+                (qkh, kd, vh, vd),
+                (layer.conv_kernel, hh.householders),
+                (hh.eps, hh.decay_min),
+                (raw, alpha, beta, gate),
+                (taps, a_w, dt_bias, norm_w),
+                (ring, record, out_row, mixed_row),
+            )?;
+        }
+        let read = floats::<D>(read_f32, n * inner)?;
+        if io.reads_q8(layer.out, rows.read, n) {
+            D::quantize_q8_1_rows(io, read, rows.read.q8, inner, n)?;
+        }
+        io.project_role_into(
+            "ssm_out",
+            layer.out,
+            rows.read,
+            n,
+            Out::packed(rows.out, n, hidden)?,
+        )
+    }
 }
 
 /// CUDA-only variant of [`mix`] for multi-row speculative verify windows (`n > 1`) that runs

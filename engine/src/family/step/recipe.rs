@@ -946,6 +946,17 @@ fn mixer_input_roles(mixer: &Mixer) -> Option<Vec<(&'static str, String)>> {
                 Some(roles.into_iter().zip(inputs.iter().cloned()).collect())
             }
             delta::RuleNames::Channels { .. } => None,
+            delta::RuleNames::Householder { inputs, .. } => {
+                let roles = [
+                    "attn_q",
+                    "attn_k",
+                    "attn_v",
+                    "attn_gate",
+                    "ssm_alpha",
+                    "ssm_beta",
+                ];
+                Some(roles.into_iter().zip(inputs.iter().cloned()).collect())
+            }
         },
         Mixer::Attend {
             scoring: attend::Scoring::Rotary { stem, .. },

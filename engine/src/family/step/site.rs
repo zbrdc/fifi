@@ -400,3 +400,93 @@ impl Gated<'_> {
         )
     }
 }
+
+/// Static multi-stream hyper-connection site for arbitrary `branches` in `1..=16`: collapses
+/// streams with constant `read` weights (optionally applying exact `f64` RMSNorm) via
+/// `BlockOp::hc_static_read`, and returns branch outputs via the existing `hyper_mix_apply` kernel
+/// using row-broadcast transposed `mix_t[src * branches + dst]` and `write` weights.
+#[cfg(feature = "native-cuda")]
+#[allow(
+    dead_code,
+    reason = "shared static-hyper site wired by wide-residual families in Slice 2C"
+)]
+pub(crate) struct StaticHyper<'a> {
+    pub(crate) branches: usize,
+    pub(crate) hidden: usize,
+    pub(crate) eps: f32,
+    /// Branch input rows written by [`Self::read`] (`n * hidden` floats).
+    pub(crate) input: &'a DeviceBuffer,
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(
+    dead_code,
+    reason = "shared static-hyper site wired by wide-residual families in Slice 2C"
+)]
+impl StaticHyper<'_> {
+    /// Collapses `n` stream rows into `self.input` (one launch per row; `norm_w` optional).
+    pub(crate) fn read(
+        &self,
+        io: &StepIo<'_>,
+        read_w: DeviceRange<'_>,
+        norm_w: Option<DeviceRange<'_>>,
+        resid: &DeviceBuffer,
+        n: usize,
+    ) -> Result<(), EngError> {
+        if n == 0 {
+            return Err(EngError::BadRequest(
+                "hc_static_read requires n >= 1".into(),
+            ));
+        }
+        let width = self.branches * self.hidden;
+        let read_s = read_w.slice(0, self.branches * F32)?;
+        let norm_s = match norm_w {
+            Some(w) => Some(w.slice(0, self.hidden * F32)?),
+            None => None,
+        };
+        for row in 0..n {
+            io.run(BlockOp::hc_static_read(
+                self.branches,
+                self.hidden,
+                self.eps,
+                floats(resid, row * width, width)?,
+                read_s,
+                norm_s,
+                floats(self.input, row * self.hidden, self.hidden)?,
+            )?)?;
+        }
+        Ok(())
+    }
+
+    /// Mixes `n` stream rows and adds `write * branch` in one `hyper_mix_apply` launch.
+    /// `mix_t` holds row-broadcast `n * branches * branches` weights (`mix_t[src * branches + dst]`)
+    /// and `write` holds row-broadcast `n * branches` weights; `resid` and `out` must be distinct.
+    pub(crate) fn apply(
+        &self,
+        io: &StepIo<'_>,
+        mix_t: DeviceRange<'_>,
+        write: DeviceRange<'_>,
+        resid: &DeviceBuffer,
+        out: &DeviceBuffer,
+        branch: &DeviceBuffer,
+        n: usize,
+    ) -> Result<(), EngError> {
+        let width = self.branches * self.hidden;
+        io.ctx.hyper_mix_apply(
+            io.stream,
+            HyperMixApplyCall {
+                shape: HyperShape {
+                    m: n,
+                    branches: self.branches,
+                    hidden: self.hidden,
+                    rank: 1,
+                },
+                x: floats(resid, 0, n * width)?,
+                out: floats(out, 0, n * width)?,
+                mix: mix_t.slice(0, n * self.branches * self.branches * F32)?,
+                gate: write.slice(0, n * self.branches * F32)?,
+                block: floats(branch, 0, n * self.hidden)?,
+            },
+        )
+    }
+}
