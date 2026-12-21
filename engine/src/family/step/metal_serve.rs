@@ -22,25 +22,22 @@ use std::path::PathBuf;
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 use std::time::Instant;
 
-/// Registered family name for Mellum 2.1 native Metal serving.
-pub(crate) const MELLUM_FAMILY: &str = "mellum2_1";
-
-/// Default context limit when serving Mellum 2.1 via native Metal without an explicit config value.
-pub(crate) const METAL_MELLUM_DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
-
-/// Maximum context limit qualified for default-on Mellum 2.1 native Metal serving on M4 Max.
-/// Contexts above 32,768 up to [`METAL_MELLUM_MAX_CONTEXT_LIMIT`] remain explicit opt-in via
-/// `FIFI_MELLUM_METAL=1`.
-pub(crate) const METAL_MELLUM_QUALIFIED_DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use crate::family::mellum::{
+    DEFAULT_CONTEXT_LIMIT as METAL_MELLUM_DEFAULT_CONTEXT_LIMIT,
+    MAX_CONTEXT_LIMIT as METAL_MELLUM_MAX_CONTEXT_LIMIT,
+};
+pub(crate) use crate::family::mellum::{FAMILY as MELLUM_FAMILY, check_mellum_backend};
+#[cfg(test)]
+pub(crate) use crate::family::mellum::{
+    MellumMetalSelection, check_mellum_selection, resolve_mellum_metal_selection,
+};
 
 /// Maximum context limit qualified for default-on Inkling 2 Mini native Metal serving on M4 Max
 /// using FP16 KV. Contexts above 262,144 (including 512K Int8 via
 /// `FIFI_METAL_INKLING_KV_FORMAT=int8|auto`) remain explicit opt-in via
 /// `FIFI_INKLING2_MINI_METAL=1`.
 pub(crate) const METAL_INKLING_QUALIFIED_DEFAULT_CONTEXT_LIMIT: u32 = 262_144;
-
-/// Maximum native context limit admitted by the Mellum 2.1 native Metal serving launcher.
-pub(crate) const METAL_MELLUM_MAX_CONTEXT_LIMIT: u32 = 131_072;
 
 /// Default context limit when serving Flint GGUF via native Metal without an explicit config value.
 pub(crate) const METAL_FLINT_DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
@@ -786,127 +783,6 @@ pub(crate) fn start_qwen36_entry(
     ))
 }
 
-/// Backend selection outcome for Mellum 2.1 (`mellum2_1`) native Metal serving.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MellumMetalSelection {
-    /// Explicit `FIFI_MELLUM_METAL=1` opt-in.
-    ExplicitOptIn,
-    /// Automatic default-on for qualified M4 Max configurations through 32K context.
-    QualifiedM4MaxDefault,
-    /// Explicit `FIFI_MELLUM_METAL=0` rollback/disable.
-    ExplicitRollback,
-    /// Native Metal unavailable or outside the qualified M4 Max `<= 32,768` profile.
-    RequiresOptIn(&'static str),
-}
-
-impl MellumMetalSelection {
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    fn label(self) -> &'static str {
-        match self {
-            Self::ExplicitOptIn => "explicit FIFI_MELLUM_METAL=1",
-            Self::QualifiedM4MaxDefault => {
-                "default-on [qualified M4 Max; set FIFI_MELLUM_METAL=0 to disable]"
-            }
-            Self::ExplicitRollback => "disabled FIFI_MELLUM_METAL=0",
-            Self::RequiresOptIn(why) => why,
-        }
-    }
-}
-
-/// Pure backend selection policy for Mellum 2.1 (`mellum2_1`) native Metal serving:
-/// - Non-Metal builds are always refused regardless of `FIFI_MELLUM_METAL`.
-/// - `FIFI_MELLUM_METAL=1`: explicit opt-in on any Apple Silicon `native-metal` build/context.
-/// - `FIFI_MELLUM_METAL=0`: explicit rollback/disable on all hardware and contexts.
-/// - Unset/empty: promote to native Metal automatically when `effective_context_limit <= 32_768`
-///   and the host matches the qualified Apple M4 Max profile (`>= 28 GiB` working set).
-pub(crate) fn resolve_mellum_metal_selection(
-    native_metal: bool,
-    env_flag: Option<&str>,
-    effective_context_limit: u32,
-    device_profile: Option<(&str, usize)>,
-) -> Result<MellumMetalSelection, EngError> {
-    if !native_metal {
-        return Ok(MellumMetalSelection::RequiresOptIn(
-            "mellum2_1 serving requires --features native-metal on Apple Silicon (default-on on qualified M4 Max through 32,768 context, or set FIFI_MELLUM_METAL=1)",
-        ));
-    }
-    match env_flag.map(str::trim) {
-        Some("1") => Ok(MellumMetalSelection::ExplicitOptIn),
-        Some("0") => Ok(MellumMetalSelection::ExplicitRollback),
-        None | Some("") => {
-            if effective_context_limit > METAL_MELLUM_QUALIFIED_DEFAULT_CONTEXT_LIMIT {
-                return Ok(MellumMetalSelection::RequiresOptIn(
-                    "mellum2_1 native Metal serving above 32,768 context requires FIFI_MELLUM_METAL=1",
-                ));
-            }
-            let Some((device_name, working_set_bytes)) = device_profile else {
-                return Ok(MellumMetalSelection::RequiresOptIn(
-                    "mellum2_1 native Metal serving requires FIFI_MELLUM_METAL=1 (Metal device unavailable)",
-                ));
-            };
-            if is_qualified_m4_max_profile(device_name, working_set_bytes) {
-                Ok(MellumMetalSelection::QualifiedM4MaxDefault)
-            } else {
-                Ok(MellumMetalSelection::RequiresOptIn(
-                    "mellum2_1 native Metal serving requires FIFI_MELLUM_METAL=1 outside the qualified M4 Max >= 28 GiB profile",
-                ))
-            }
-        }
-        Some(other) => Err(EngError::BadRequest(format!(
-            "engine config: FIFI_MELLUM_METAL must be 0 or 1, got {other:?}"
-        ))),
-    }
-}
-
-fn check_mellum_selection(
-    selection: MellumMetalSelection,
-) -> Result<MellumMetalSelection, EngError> {
-    match selection {
-        MellumMetalSelection::ExplicitOptIn | MellumMetalSelection::QualifiedM4MaxDefault => {
-            Ok(selection)
-        }
-        MellumMetalSelection::ExplicitRollback => Err(EngError::BadRequest(
-            "mellum2_1 native Metal serving disabled by FIFI_MELLUM_METAL=0; unset FIFI_MELLUM_METAL on qualified M4 Max or set FIFI_MELLUM_METAL=1 to enable".to_owned(),
-        )),
-        MellumMetalSelection::RequiresOptIn(msg) => Err(EngError::BadRequest(msg.to_owned())),
-    }
-}
-
-/// Validates that Mellum 2.1 native Metal serving is available on this build and either opted in
-/// via `FIFI_MELLUM_METAL=1` or automatically promoted on the qualified M4 Max profile (`<= 32K`).
-pub(crate) fn check_mellum_backend(
-    context_limit: Option<u32>,
-) -> Result<MellumMetalSelection, EngError> {
-    let native_metal = cfg!(all(
-        feature = "native-metal",
-        target_os = "macos",
-        target_arch = "aarch64"
-    ));
-    let raw = std::env::var("FIFI_MELLUM_METAL").ok();
-    let effective_context = context_limit.unwrap_or(METAL_MELLUM_DEFAULT_CONTEXT_LIMIT);
-    let trimmed = raw.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    // Fast-path non-Metal builds, explicit env overrides, and contexts above 32K without probing Metal.
-    if !native_metal
-        || trimmed.is_some()
-        || effective_context > METAL_MELLUM_QUALIFIED_DEFAULT_CONTEXT_LIMIT
-    {
-        return check_mellum_selection(resolve_mellum_metal_selection(
-            native_metal,
-            trimmed,
-            effective_context,
-            None,
-        )?);
-    }
-    let profile = probe_metal_device_profile();
-    let selection = resolve_mellum_metal_selection(
-        native_metal,
-        None,
-        effective_context,
-        profile.as_ref().map(|(n, w)| (n.as_str(), *w)),
-    )?;
-    check_mellum_selection(selection)
-}
-
 /// Backend selection result for Inkling 2 Mini (`inkling2_mini`) serving on Apple Silicon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InklingMetalSelection {
@@ -1228,7 +1104,11 @@ pub(crate) fn start_mellum_entry(
 
     let selection = check_mellum_backend(context_limit)?;
     let selection_label = selection.label();
-    let gguf_path = select_gguf_for_arch(model_dir, "mellum", "Mellum 2.1 Metal model")?;
+    let gguf_path = select_gguf_for_arch(
+        model_dir,
+        crate::family::mellum::ARCH,
+        "Mellum 2.1 Metal model",
+    )?;
     let context_limit = context_limit.unwrap_or(METAL_MELLUM_DEFAULT_CONTEXT_LIMIT);
     if !(2..=METAL_MELLUM_MAX_CONTEXT_LIMIT).contains(&context_limit) {
         return Err(EngError::BadRequest(format!(
