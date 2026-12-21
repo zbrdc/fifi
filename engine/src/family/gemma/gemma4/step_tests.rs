@@ -1643,3 +1643,123 @@ fn attn_split_tuning_and_part_budget_scale_by_head_count() {
     );
     assert!(attn_part_bytes_for(usize::MAX, 8, 32, 512).is_err());
 }
+
+#[test]
+fn wide_geometry_selects_uniform_d512_global_layers() {
+    use super::step::wide_geometry_for;
+    let mk_geom = |layers: Vec<Attention>| Geometry {
+        hidden: 256,
+        ffn: 512,
+        vocab: 1024,
+        eps: 1e-6,
+        logit_softcap: Some(30.0),
+        ple_dim: None,
+        layers,
+    };
+    let local = Attention {
+        heads: 8,
+        kv_heads: 2,
+        head_dim: 256,
+        window: Some(512),
+        kv_source: None,
+        k_eq_v: false,
+    };
+    let bolt_global = Attention {
+        heads: 8,
+        kv_heads: 2,
+        head_dim: 512,
+        window: None,
+        kv_source: None,
+        k_eq_v: false,
+    };
+    let g31b_global = Attention {
+        heads: 32,
+        kv_heads: 4,
+        head_dim: 512,
+        window: None,
+        kv_source: None,
+        k_eq_v: true,
+    };
+    let bolt_wide =
+        wide_geometry_for(FAMILY, &mk_geom(vec![local, bolt_global]), 32_767).expect("bolt wide");
+    assert_eq!((bolt_wide.n_head, bolt_wide.n_kv_head), (8, 2));
+    assert_eq!(bolt_wide.part_bytes().expect("bolt part bytes"), 16_842_752);
+
+    // Gemma 4 31B-it has 32q/4kv (group 8): WideLoad::read calls part_bytes(), which errors and
+    // maps to WideGate::Geometry so the step stays on split-KV decode attention.
+    let g31b_wide =
+        wide_geometry_for(FAMILY, &mk_geom(vec![g31b_global]), 32_767).expect("g31b wide");
+    assert!(g31b_wide.part_bytes().is_err());
+
+    assert!(wide_geometry_for(FAMILY, &mk_geom(vec![local]), 32_767).is_none());
+    assert!(wide_geometry_for(FAMILY, &mk_geom(vec![bolt_global, g31b_global]), 32_767).is_none());
+}
+
+#[test]
+fn wide_prefill_matches_row_attention_across_packed_shared_and_bypass_paths() {
+    let Some(ctx) = context() else {
+        return;
+    };
+    let g0 = Attention {
+        k_eq_v: false,
+        ..global(8, 2, 512)
+    };
+    let geom = Geometry {
+        hidden: HIDDEN,
+        ffn: FFN,
+        vocab: VOCAB,
+        eps: EPS,
+        logit_softcap: Some(SOFTCAP),
+        ple_dim: None,
+        layers: vec![g0, shared_of(&g0, 0)],
+    };
+    let fixture = Fixture::new_for(29, &geom);
+    let table = fixture.table();
+    let ids = tokens(88);
+    let embed_rows = |slice: &[u32]| -> Vec<f32> {
+        let mut out = Vec::with_capacity(slice.len() * HIDDEN);
+        table.extend_rows(slice, &mut out).expect("embed rows");
+        out
+    };
+    let run_seq = |wide: bool| -> Vec<f32> {
+        let mut step = GemmaStep::new(
+            FAMILY,
+            Rc::clone(&ctx),
+            fixture.weights(&ctx),
+            geom.clone(),
+            160,
+        )
+        .expect("global d512 step");
+        step.set_wide_prefill(wide);
+        let b0 = step.wide_prefill_launches();
+        // Full 64-row chunk across physical + shared global layers (8 tiles x 2 layers = 16).
+        step.run(&embed_rows(&ids[..64]), 0).expect("chunk 64");
+        assert_eq!(step.wide_prefill_launches() - b0, if wide { 16 } else { 0 });
+        // Non-multiple-of-8 tail at p0 > 0 (ceil(11/8) = 2 tiles x 2 layers = 4).
+        let b1 = step.wide_prefill_launches();
+        step.run(&embed_rows(&ids[64..75]), 64).expect("tail 11");
+        assert_eq!(step.wide_prefill_launches() - b1, if wide { 4 } else { 0 });
+        // Single-row decode bypasses wide prefill.
+        let b2 = step.wide_prefill_launches();
+        step.run(&embed_rows(&ids[75..76]), 75).expect("row 1");
+        assert_eq!(step.wide_prefill_launches() - b2, 0);
+        // Exact mode bypasses wide prefill even for n > 1.
+        step.set_exact(true);
+        let b3 = step.wide_prefill_launches();
+        step.run(&embed_rows(&ids[76..88]), 76).expect("exact 12");
+        assert_eq!(step.wide_prefill_launches() - b3, 0);
+        step.head_row(11).expect("head");
+        assert_eq!(step.status_word().expect("status"), 0);
+        let dev = GemmaDeviceStep::new(step, fixture.table()).expect("device wrapper");
+        logits(&dev)
+    };
+    let row_logits = run_seq(false);
+    let wide_logits = run_seq(true);
+    close(
+        "wide vs row global d512 logits",
+        &wide_logits,
+        &row_logits,
+        5e-2,
+        1e-2,
+    );
+}

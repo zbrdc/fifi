@@ -209,6 +209,9 @@ pub(crate) struct WideBlockTable<'a> {
 pub(crate) struct WideCall<'a> {
     /// K codes, K scales, V codes and V scales.
     pub(crate) planes: [&'a DeviceBuffer; 4],
+    /// Optional sub-ranges overriding full `planes` buffers (e.g. packed `family::step::State`
+    /// planes holding codes and scales in one allocation).
+    plane_ranges: Option<[DeviceRange<'a>; 4]>,
     /// f32 `[rows][n_head][512]`, after norm and rope.
     pub(crate) q: DeviceRange<'a>,
     /// f32 `[rows][n_head * 512]`.
@@ -234,6 +237,33 @@ impl<'a> WideCall<'a> {
     ) -> Self {
         Self {
             planes,
+            plane_ranges: None,
+            q,
+            out,
+            rows,
+            p0,
+            cells: None,
+            paged: None,
+        }
+    }
+
+    /// Constructs a call from explicit device sub-ranges `[k_codes, k_scales, v_codes, v_scales]`,
+    /// preserving non-zero offsets inside packed KV allocations such as `family::step::State`.
+    pub(crate) fn from_ranges(
+        planes: [DeviceRange<'a>; 4],
+        q: DeviceRange<'a>,
+        out: DeviceRange<'a>,
+        rows: usize,
+        p0: usize,
+    ) -> Self {
+        Self {
+            planes: [
+                planes[0].buffer(),
+                planes[1].buffer(),
+                planes[2].buffer(),
+                planes[3].buffer(),
+            ],
+            plane_ranges: Some(planes),
             q,
             out,
             rows,
@@ -374,19 +404,14 @@ impl WideAttention {
         WideLoad::read(ctx, family, geometry)?.build(ctx, geometry)
     }
 
-    fn view<'b>(
+    fn view_range<'b>(
         &self,
-        codes: &'b DeviceBuffer,
-        scales: &'b DeviceBuffer,
+        codes: DeviceRange<'b>,
+        scales: DeviceRange<'b>,
         cells: usize,
     ) -> Result<AttnKvView<'b>, EngError> {
         let g = self.geometry;
-        let mut view = kv8_plane_view(
-            codes.range(0, codes.bytes())?,
-            scales.range(0, scales.bytes())?,
-            cells,
-            CPF_ATTN_WIDE_HEAD_DIM,
-        );
+        let mut view = kv8_plane_view(codes, scales, cells, CPF_ATTN_WIDE_HEAD_DIM);
         if g.n_kv_head != g.virtual_kv()? {
             // One real head read by every virtual head: stride 0 over both planes.
             view.layout.payload_strides.head_stride_bytes = 0;
@@ -396,8 +421,8 @@ impl WideAttention {
             let extents = view
                 .layout
                 .extents(cells, g.virtual_kv()?, CPF_ATTN_WIDE_HEAD_DIM)?;
-            view.payload = codes.range(0, extents.payload_bytes)?;
-            view.scales = Some(scales.range(0, extents.scale_bytes.unwrap_or(0))?);
+            view.payload = codes.slice(0, extents.payload_bytes)?;
+            view.scales = Some(scales.slice(0, extents.scale_bytes.unwrap_or(0))?);
         }
         Ok(view)
     }
@@ -434,6 +459,7 @@ impl WideAttention {
                 stream,
                 WideCall {
                     planes: call.planes,
+                    plane_ranges: call.plane_ranges,
                     q: part(call.q, done * row_bytes, rows * row_bytes)?,
                     out: part(call.out, done * row_bytes, rows * row_bytes)?,
                     rows,
@@ -454,11 +480,22 @@ impl WideAttention {
         call: WideCall<'_>,
     ) -> Result<(), EngError> {
         let g = self.geometry;
-        let [k_codes, k_scales, v_codes, v_scales] = call.planes;
+        let [k_codes, k_scales, v_codes, v_scales] = match call.plane_ranges {
+            Some(ranges) => ranges,
+            None => {
+                let [kc, ks, vc, vs] = call.planes;
+                [
+                    kc.range(0, kc.bytes())?,
+                    ks.range(0, ks.bytes())?,
+                    vc.range(0, vc.bytes())?,
+                    vs.range(0, vs.bytes())?,
+                ]
+            }
+        };
         let cells = call.cells.unwrap_or(g.cells);
         let views = [
-            self.view(k_codes, k_scales, cells)?,
-            self.view(v_codes, v_scales, cells)?,
+            self.view_range(k_codes, k_scales, cells)?,
+            self.view_range(v_codes, v_scales, cells)?,
         ];
         let split = cpf_attn_wide_split(g.cells)?;
         let part_bytes = cpf_attn_part_bytes(

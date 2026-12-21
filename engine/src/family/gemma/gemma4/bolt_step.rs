@@ -444,6 +444,29 @@ mod tests {
         }
     }
 
+    fn argmax(xs: &[f32]) -> (usize, f32) {
+        xs.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, &v)| (i, v))
+            .expect("non-empty logits")
+    }
+
+    fn kl_div(a: &[f32], b: &[f32]) -> f64 {
+        let softmax = |xs: &[f32]| -> Vec<f64> {
+            let top = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f64> = xs.iter().map(|&x| f64::from(x - top).exp()).collect();
+            let sum: f64 = exps.iter().sum();
+            exps.into_iter().map(|e| e / sum).collect()
+        };
+        let (p, q) = (softmax(a), softmax(b));
+        p.iter()
+            .zip(&q)
+            .filter(|(p, _)| **p > 0.0)
+            .map(|(p, q)| p * (p / q.max(1e-300)).ln())
+            .sum()
+    }
+
     #[test]
     #[ignore = "requires leased CUDA and Nemotron Bolt E4B GGUF"]
     fn bolt_gemma_step_matches_bolt_and_benchmarks_sm86() {
@@ -461,28 +484,6 @@ mod tests {
             .map(|i| 2 + ((i * 37) % 1000) as u32)
             .collect();
         let steps = if single_row { 4usize } else { 16usize };
-
-        let argmax = |xs: &[f32]| -> (usize, f32) {
-            xs.iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .map(|(i, &v)| (i, v))
-                .expect("non-empty logits")
-        };
-        let kl_div = |a: &[f32], b: &[f32]| -> f64 {
-            let softmax = |xs: &[f32]| -> Vec<f64> {
-                let top = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let exps: Vec<f64> = xs.iter().map(|&x| f64::from(x - top).exp()).collect();
-                let sum: f64 = exps.iter().sum();
-                exps.into_iter().map(|e| e / sum).collect()
-            };
-            let (p, q) = (softmax(a), softmax(b));
-            p.iter()
-                .zip(&q)
-                .filter(|(p, _)| **p > 0.0)
-                .map(|(p, q)| p * (p / q.max(1e-300)).ln())
-                .sum()
-        };
 
         let (bolt_prefill_ms, bolt_dec_ms, bolt_free_after, bolt_cow, bolt_logits, bolt_picks) = {
             let mut bolt = if single_row {
@@ -672,27 +673,6 @@ mod tests {
             read_logits_row(s.step.stream(), &s.step.core().logits, s.step.vocab())
                 .expect("read logits")
         };
-        let argmax = |xs: &[f32]| -> (usize, f32) {
-            xs.iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .map(|(i, &v)| (i, v))
-                .expect("non-empty logits")
-        };
-        let kl_div = |a: &[f32], b: &[f32]| -> f64 {
-            let softmax = |xs: &[f32]| -> Vec<f64> {
-                let top = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let exps: Vec<f64> = xs.iter().map(|&x| f64::from(x - top).exp()).collect();
-                let sum: f64 = exps.iter().sum();
-                exps.into_iter().map(|e| e / sum).collect()
-            };
-            let (p, q) = (softmax(a), softmax(b));
-            p.iter()
-                .zip(&q)
-                .filter(|(p, _)| **p > 0.0)
-                .map(|(p, q)| p * (p / q.max(1e-300)).ln())
-                .sum()
-        };
 
         // Warm both kernel routes and compare logits at the exact same KV position.
         step.step.set_attn_split(false);
@@ -739,5 +719,128 @@ mod tests {
             path.display()
         );
         assert!(kl < 1e-2, "split-KV KL drifted: kl={kl} max_abs={max_abs}");
+    }
+
+    #[test]
+    #[ignore = "requires leased CUDA and Nemotron Bolt E4B GGUF"]
+    fn bolt_gemma_step_wide_prefill_speedup_sm86() {
+        use std::time::Instant;
+
+        let path = std::env::var_os("FIFI_BOLT_GGUF").expect("set FIFI_BOLT_GGUF");
+        let path = Path::new(&path);
+        let cells: usize = match std::env::var("FIFI_BOLT_CELLS") {
+            Ok(v) => v.parse().expect("FIFI_BOLT_CELLS must be a usize"),
+            Err(std::env::VarError::NotPresent) => 4224,
+            Err(err) => panic!("invalid FIFI_BOLT_CELLS: {err}"),
+        };
+        assert!(cells >= 640, "FIFI_BOLT_CELLS must be >= 640");
+        let prompt_len = (cells - 128).clamp(512, 4096);
+        let prompt: Vec<u32> = (0..prompt_len)
+            .map(|i| 2 + ((i * 37) % 1000) as u32)
+            .collect();
+
+        let ctx = Rc::new(CudaContext::new().expect("CUDA context"));
+        let mut step = open_bolt_step(path, cells, ctx).expect("open BoltGemmaStep");
+        let read = |s: &BoltGemmaStep| {
+            read_logits_row(s.step.stream(), &s.step.core().logits, s.step.vocab())
+                .expect("read logits")
+        };
+        let prefill_len = prompt_len - 1;
+        let physical_global = NEMOTRON_BOLT_E4B.layers_attention[..24]
+            .iter()
+            .filter(|&&k| k == AttentionKind::Full)
+            .count() as u64;
+        let expected_tiles: u64 = (0..prefill_len)
+            .step_by(super::super::step::CHUNK)
+            .map(|start| {
+                (prefill_len - start)
+                    .min(super::super::step::CHUNK)
+                    .div_ceil(8) as u64
+            })
+            .sum();
+        let expected_launches = expected_tiles * physical_global;
+
+        // Warm past ATTN_SPLIT_MIN_KEYS (128) on both routes so split-KV kernels compile/load
+        // before timing begins.
+        step.step.set_wide_prefill(false);
+        step.feed_rows(&prompt[..192], 0).expect("warm row attn");
+        step.step.stream().synchronize().expect("sync warm row");
+        step.step.set_wide_prefill(true);
+        let warm_before = step.step.wide_prefill_launches();
+        step.feed_rows(&prompt[..192], 0).expect("warm wide attn");
+        step.step.stream().synchronize().expect("sync warm wide");
+        assert!(
+            step.step.wide_prefill_launches() > warm_before,
+            "expected wide prefill launches on warm slice"
+        );
+
+        let mut run_leg = |wide: bool| -> (f64, Vec<f32>) {
+            let before = step.step.wide_prefill_launches();
+            step.step.set_wide_prefill(wide);
+            let t0 = Instant::now();
+            step.feed_rows(&prompt[..prefill_len], 0)
+                .expect("prefill prompt");
+            step.decode_to_logits(prompt[prefill_len], prefill_len)
+                .expect("last token");
+            step.step.stream().synchronize().expect("sync prefill");
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let got_launches = step.step.wide_prefill_launches() - before;
+            let want_launches = if wide { expected_launches } else { 0 };
+            assert_eq!(
+                got_launches, want_launches,
+                "wide={wide} launch count mismatch"
+            );
+            (ms, read(&step))
+        };
+
+        // Interleave three A/B pairs (row/wide, wide/row, row/wide) and report medians.
+        let mut row_samples = Vec::with_capacity(3);
+        let mut wide_samples = Vec::with_capacity(3);
+        let mut row_logits = Vec::new();
+        let mut wide_logits = Vec::new();
+        for (pair, row_first) in [true, false, true].into_iter().enumerate() {
+            let (r_ms, w_ms, r_log, w_log) = if row_first {
+                let (r_ms, r_log) = run_leg(false);
+                let (w_ms, w_log) = run_leg(true);
+                (r_ms, w_ms, r_log, w_log)
+            } else {
+                let (w_ms, w_log) = run_leg(true);
+                let (r_ms, r_log) = run_leg(false);
+                (r_ms, w_ms, r_log, w_log)
+            };
+            println!("pair={pair} row_ms={r_ms:.2} wide_ms={w_ms:.2}");
+            row_samples.push(r_ms);
+            wide_samples.push(w_ms);
+            row_logits = r_log;
+            wide_logits = w_log;
+        }
+        row_samples.sort_by(f64::total_cmp);
+        wide_samples.sort_by(f64::total_cmp);
+        let row_ms = row_samples[1];
+        let wide_ms = wide_samples[1];
+
+        let mut max_abs = 0.0f64;
+        for (&x, &y) in row_logits.iter().zip(&wide_logits) {
+            assert!(x.is_finite() && y.is_finite(), "non-finite logit");
+            max_abs = max_abs.max((f64::from(x) - f64::from(y)).abs());
+        }
+        let kl = kl_div(&row_logits, &wide_logits);
+        let (ta, va) = argmax(&row_logits);
+        let (tb, vb) = argmax(&wide_logits);
+
+        println!(
+            "BOLT_WIDE_BENCH path={} cells={cells} prompt={prompt_len} \
+             wide_launches={expected_launches} row_prefill_ms={row_ms:.2} wide_prefill_ms={wide_ms:.2} \
+             row_tok_s={:.2} wide_tok_s={:.2} top={ta}({va:.4})/{tb}({vb:.4}) \
+             kl={kl:.4e} max_abs={max_abs:.4e} \
+             note=median_of_3_interleaved_pairs_whole_prompt_plus_last_token_on_device_logits_no_d2h",
+            path.display(),
+            prompt_len as f64 / (row_ms / 1000.0),
+            prompt_len as f64 / (wide_ms / 1000.0),
+        );
+        assert!(
+            kl < 1e-2,
+            "wide prefill KL drifted: kl={kl} max_abs={max_abs}"
+        );
     }
 }

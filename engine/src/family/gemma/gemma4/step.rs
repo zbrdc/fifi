@@ -50,6 +50,9 @@ use crate::family::step::scratch::{Alloc, Core, OnDevice, Widths};
 use crate::family::step::state::State;
 use crate::family::step::tail::{f32_bytes, f32_values};
 use crate::family::step::walk::{self, Half, Visits};
+use crate::kernels::cuda::prefill::attn_prefill::{
+    CPF_ATTN_WIDE_HEAD_DIM, WideAttention, WideCall, WideGeometry, WideLoad,
+};
 use crate::kernels::cuda::resident::attn_decode_gemma::{
     AttnDecodeGemmaCall, AttnDecodeGemmaSplit, admit_gemma_heads,
 };
@@ -350,6 +353,9 @@ pub(crate) struct GemmaStep {
     /// Runtime gate for split-KV attention (defaults true when `attn_part` is allocated; disabled
     /// automatically when `exact` is true or in matched-route parity checks).
     attn_split_on: Cell<bool>,
+    /// Shared head_dim=512 MMA prefill attention for global linear layers when geometry and
+    /// device qualify (`FIFI_WIDE_PREFILL` controls opt-out rollback).
+    wide_prefill: Option<WideAttention>,
     /// Whether the projections take their f32 routes.
     exact: Cell<bool>,
     /// The rows of every chunk whose residual a tap records, and those residuals.
@@ -363,6 +369,28 @@ pub(super) const ATTN_SPLIT_TARGET_BLOCKS: usize = 256;
 
 pub(super) fn attn_split_tuned_for_heads(max_heads: usize) -> usize {
     (ATTN_SPLIT_TARGET_BLOCKS / max_heads.max(1)).clamp(1, ATTN_SPLIT_MAX)
+}
+
+/// Returns the shared [`WideGeometry`] when all global `head_dim == 512` layers share one
+/// `(heads, kv_heads)` pair, leaving [`WideLoad`] to apply device, override, and group checks
+/// (for example Gemma 4 31B-it `32q/4kv` falls back cleanly to split-KV decode attention).
+pub(super) fn wide_geometry_for(
+    family: &str,
+    geometry: &Geometry,
+    cells: usize,
+) -> Option<WideGeometry> {
+    let mut wide_layers = geometry
+        .layers
+        .iter()
+        .filter(|attn| attn.window.is_none() && attn.head_dim == CPF_ATTN_WIDE_HEAD_DIM);
+    let first = wide_layers.next()?;
+    if wide_layers.any(|attn| attn.heads != first.heads || attn.kv_heads != first.kv_heads) {
+        eprintln!(
+            "{family}: wide prefill attention for the global layers off (mixed global head counts)"
+        );
+        return None;
+    }
+    Some(WideGeometry::unscaled(first.heads, first.kv_heads, cells))
 }
 
 /// Byte size of the `attn_decode_gemma` split partial buffer for `(rows, max_heads, max_splits, head_dim)`.
@@ -541,6 +569,17 @@ impl GemmaStep {
         } else {
             (None, 1)
         };
+        let wide_prefill = match wide_geometry_for(family, &geometry, cells) {
+            Some(wide_geom) => {
+                let load = WideLoad::read(&ctx, family, wide_geom)?;
+                if cells > 1 {
+                    load.build(&ctx, wide_geom)?
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
         // `a` borrows `ctx` for the scratch in the literal.
         let ctx_copy = Rc::clone(&ctx);
         Ok(Self {
@@ -575,6 +614,7 @@ impl GemmaStep {
             attn_split_on: Cell::new(attn_part.is_some()),
             attn_part,
             attn_splits,
+            wide_prefill,
             exact: Cell::new(false),
             trace: RefCell::new(None),
         })
@@ -953,43 +993,70 @@ impl GemmaStep {
             }
         }
 
-        let split = if !self.exact.get()
-            && self.attn_split_on.get()
-            && p0.saturating_add(n) > ATTN_SPLIT_MIN_KEYS
-            && let Some(part) = &self.attn_part
-        {
-            let bytes = attn_part_bytes_for(n, heads, self.attn_splits, d)?;
-            Some(AttnDecodeGemmaSplit {
-                part: part.range(0, bytes)?,
-                max_splits: self.attn_splits,
-                min_keys: ATTN_SPLIT_MIN_KEYS,
-            })
+        let take_wide = !self.exact.get() && n > 1 && global && d == CPF_ATTN_WIDE_HEAD_DIM;
+        let used_wide = if take_wide && self.wide_prefill.is_some() {
+            let wide_call = WideCall::from_ranges(
+                [
+                    key.range(0, codes)?,
+                    key.range(spec.k_scales_offset, scales)?,
+                    value.range(0, codes)?,
+                    value.range(spec.v_scales_offset, scales)?,
+                ],
+                f32s(&self.qn, n * q_width)?,
+                f32s(&self.attended, n * q_width)?,
+                n,
+                p0,
+            )
+            .with_cells(spec.physical_rows);
+            WideAttention::try_attend(
+                self.wide_prefill.as_ref(),
+                true,
+                io.ctx,
+                io.stream,
+                wide_call,
+            )?
         } else {
-            None
+            false
         };
-        io.ctx.attn_decode_gemma(
-            io.stream,
-            AttnDecodeGemmaCall {
-                out: f32s(&self.attended, n * q_width)?,
-                status: Some(self.params.range(OFFSET_STATUS, 4)?),
-                q: f32s(&self.qn, n * q_width)?,
-                k_codes: key.range(0, codes)?,
-                k_scales: key.range(spec.k_scales_offset, scales)?,
-                v_codes: value.range(0, codes)?,
-                v_scales: value.range(spec.v_scales_offset, scales)?,
-                kv_len: self.params.range(OFFSET_KV_LEN, 4)?,
-                m: n,
-                n_q_head: heads,
-                n_kv_head: hkv,
-                head_dim: d,
-                cells: spec.physical_rows,
-                window: attn.window.unwrap_or(0),
-                ring: self.rings[slot].kernel_ring(self.cells),
-                // The model scores `q . k` under no scaling.
-                scale: 1.0,
-                split,
-            },
-        )?;
+        if !used_wide {
+            let split = if !self.exact.get()
+                && self.attn_split_on.get()
+                && p0.saturating_add(n) > ATTN_SPLIT_MIN_KEYS
+                && let Some(part) = &self.attn_part
+            {
+                let bytes = attn_part_bytes_for(n, heads, self.attn_splits, d)?;
+                Some(AttnDecodeGemmaSplit {
+                    part: part.range(0, bytes)?,
+                    max_splits: self.attn_splits,
+                    min_keys: ATTN_SPLIT_MIN_KEYS,
+                })
+            } else {
+                None
+            };
+            io.ctx.attn_decode_gemma(
+                io.stream,
+                AttnDecodeGemmaCall {
+                    out: f32s(&self.attended, n * q_width)?,
+                    status: Some(self.params.range(OFFSET_STATUS, 4)?),
+                    q: f32s(&self.qn, n * q_width)?,
+                    k_codes: key.range(0, codes)?,
+                    k_scales: key.range(spec.k_scales_offset, scales)?,
+                    v_codes: value.range(0, codes)?,
+                    v_scales: value.range(spec.v_scales_offset, scales)?,
+                    kv_len: self.params.range(OFFSET_KV_LEN, 4)?,
+                    m: n,
+                    n_q_head: heads,
+                    n_kv_head: hkv,
+                    head_dim: d,
+                    cells: spec.physical_rows,
+                    window: attn.window.unwrap_or(0),
+                    ring: self.rings[slot].kernel_ring(self.cells),
+                    // The model scores `q . k` under no scaling.
+                    scale: 1.0,
+                    split,
+                },
+            )?;
+        }
 
         let name = format!("{blk}attn_output.weight");
         let out = io.native(&name)?;
@@ -1051,6 +1118,18 @@ impl GemmaStep {
         } else {
             1
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_wide_prefill(&self, on: bool) {
+        if let Some(wide) = &self.wide_prefill {
+            wide.set_on(on);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wide_prefill_launches(&self) -> u64 {
+        self.wide_prefill.as_ref().map_or(0, |w| w.launches())
     }
 
     fn record_trace(&self) -> Result<(), EngError> {
