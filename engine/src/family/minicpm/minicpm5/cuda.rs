@@ -25,7 +25,6 @@ use crate::family::{
         KvTransformMeta,
     },
     project::cuda::{CudaWeights, served_admission},
-    step::loop_step::step::{LoopStep, MAX_SPLITS, Routing, StepSpec, step_pooled_sessions_from_env},
     session::StoreLimits,
     session_park::SingleEngineGuard,
     step::attend,
@@ -34,6 +33,9 @@ use crate::family::{
     step::dormant_exec::StepPlanSpec,
     step::expert_store::CompactedExpertStore,
     step::loop_shape::LoopShape,
+    step::loop_step::step::{
+        LoopStep, MAX_SPLITS, Routing, StepSpec, step_pooled_sessions_from_env,
+    },
     step::pooled_host::{PooledDeviceStep, finish_pooled_step_host},
     step::prefill_geometry::PrefillGeometry,
     step::recipe::{dense_tensors, gate_fuses},

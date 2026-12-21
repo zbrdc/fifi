@@ -8922,8 +8922,8 @@ httpd.serve_forever()
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_served_qwen_engine_publishes_complete_rows_and_reconciles_bounded_excess() {
         use crate::family::executor::KEPT_LIMITS;
-        use crate::family::step::loop_step::serve::start_with_sessions;
         use crate::family::session::StoreLimits;
+        use crate::family::step::loop_step::serve::start_with_sessions;
         use crate::family::step::prefill_geometry::PrefillGeometry;
         use crate::sched::worker::EngineState;
         use crate::server::router::router;

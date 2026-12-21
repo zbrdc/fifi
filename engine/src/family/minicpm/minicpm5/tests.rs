@@ -1568,8 +1568,8 @@ mod device {
     use super::*;
     use crate::family::executor::GenerationState;
     use crate::family::project::cuda::CudaWeights;
-    use crate::family::step::loop_step::step::LoopStep;
     use crate::family::session::{DecodeSession, Limits, TokenStepper};
+    use crate::family::step::loop_step::step::LoopStep;
     use crate::family::step::moe::scratch_word_error;
     use crate::family::step::recipe::Layer;
     use crate::family::step::tail::f32_values;
