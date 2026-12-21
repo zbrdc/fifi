@@ -65,6 +65,33 @@ struct DerivedK2v1GqaArgsRaw {
     scale: c_float,
 }
 
+#[repr(C)]
+struct DerivedK2v1GqaHeadsArgsRaw {
+    q: *const c_void,
+    k_packed: *const c_void,
+    k_inv8: *const c_void,
+    k_aux: *const c_void,
+    v_packed: *const c_void,
+    v_inv8: *const c_void,
+    v_aux: *const c_void,
+    out_m: *mut c_void,
+    out_l: *mut c_void,
+    out_v: *mut c_void,
+    status: *mut c_void,
+    head_dim: c_int,
+    rows: c_int,
+    k_row_words: c_int,
+    v_row_words: c_int,
+    n_splits: c_int,
+    gqa_group: c_int,
+    tile_g: c_int,
+    n_pages: c_int,
+    table_shared: c_int,
+    scale: c_float,
+    n_kv_head: c_int,
+    pad: c_int,
+}
+
 #[cfg_attr(
     not(test),
     expect(
@@ -299,6 +326,30 @@ struct DerivedK2v1MergeCombineArgsRaw {
     pad: c_int,
 }
 
+#[repr(C)]
+struct DerivedK2v1MergeCombineHeadsArgsRaw {
+    drv_m: *const c_void,
+    drv_l: *const c_void,
+    drv_v: *const c_void,
+    ex_m: *const c_void,
+    ex_l: *const c_void,
+    ex_v: *const c_void,
+    sinks: *const c_void,
+    proj: *const c_void,
+    out: *mut c_void,
+    status: *mut c_void,
+    head_dim: c_int,
+    gqa_group: c_int,
+    n_pages: c_int,
+    n_splits: c_int,
+    exact_splits: c_int,
+    head_base: c_int,
+    ld: c_int,
+    n_kv_head: c_int,
+    pad0: c_int,
+    pad1: c_int,
+}
+
 const _: () = assert!(
     size_of::<DerivedK2v1ArgsRaw>() == 112
         && align_of::<DerivedK2v1ArgsRaw>() == 8
@@ -340,6 +391,21 @@ const _: () = assert!(
         && offset_of!(DerivedK2v1MergeCombineArgsRaw, exact_splits) == 96
         && offset_of!(DerivedK2v1MergeCombineArgsRaw, pad) == 108
 );
+const _: () = assert!(
+    size_of::<DerivedK2v1GqaHeadsArgsRaw>() == 136
+        && align_of::<DerivedK2v1GqaHeadsArgsRaw>() == 8
+        && offset_of!(DerivedK2v1GqaHeadsArgsRaw, scale) == 124
+        && offset_of!(DerivedK2v1GqaHeadsArgsRaw, n_kv_head) == 128
+        && offset_of!(DerivedK2v1GqaHeadsArgsRaw, pad) == 132
+);
+const _: () = assert!(
+    size_of::<DerivedK2v1MergeCombineHeadsArgsRaw>() == 120
+        && align_of::<DerivedK2v1MergeCombineHeadsArgsRaw>() == 8
+        && offset_of!(DerivedK2v1MergeCombineHeadsArgsRaw, ld) == 104
+        && offset_of!(DerivedK2v1MergeCombineHeadsArgsRaw, n_kv_head) == 108
+        && offset_of!(DerivedK2v1MergeCombineHeadsArgsRaw, pad0) == 112
+        && offset_of!(DerivedK2v1MergeCombineHeadsArgsRaw, pad1) == 116
+);
 
 unsafe extern "C" {
     #[cfg_attr(
@@ -367,6 +433,18 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[link_name = "inference_cuda_derived_k2v1_attn_gqa_heads_launch"]
+    fn derived_k2v1_attn_gqa_heads_launch_raw(
+        args: *const DerivedK2v1GqaHeadsArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    #[link_name = "inference_cuda_derived_k2v1_attn_gqa_heads_exact_launch"]
+    fn derived_k2v1_attn_gqa_heads_exact_launch_raw(
+        args: *const DerivedK2v1GqaHeadsArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
     #[cfg_attr(
         not(test),
         expect(
@@ -389,6 +467,12 @@ unsafe extern "C" {
     #[link_name = "inference_cuda_derived_k2v1_merge_combine_launch"]
     fn derived_k2v1_merge_combine_launch_raw(
         args: *const DerivedK2v1MergeCombineArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    #[link_name = "inference_cuda_derived_k2v1_merge_combine_heads_launch"]
+    fn derived_k2v1_merge_combine_heads_launch_raw(
+        args: *const DerivedK2v1MergeCombineHeadsArgsRaw,
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
@@ -803,8 +887,17 @@ pub(in crate::kernels::cuda) fn derived_k2v1_attn_gqa_launch(
     io: DerivedK2v1GqaDataRaw<'_>,
     exact_k2v1: bool,
 ) -> Result<(), DeviceFailure> {
+    derived_k2v1_attn_gqa_heads_launch(stream, io, 1, exact_k2v1)
+}
+
+pub(in crate::kernels::cuda) fn derived_k2v1_attn_gqa_heads_launch(
+    stream: &RawStream,
+    io: DerivedK2v1GqaDataRaw<'_>,
+    n_kv_head: c_int,
+    exact_k2v1: bool,
+) -> Result<(), DeviceFailure> {
     let i = io.ints;
-    let (hd, rows, kw, vw, splits, gqa, n_pages) = (
+    let (hd, rows, kw, vw, splits, gqa, n_pages, hkv) = (
         size(i.head_dim)?,
         size(i.rows)?,
         size(i.k_row_words)?,
@@ -812,20 +905,25 @@ pub(in crate::kernels::cuda) fn derived_k2v1_attn_gqa_launch(
         size(i.n_splits)?,
         size(i.gqa_group)?,
         size(i.n_pages)?,
+        size(n_kv_head)?,
     );
+    if hkv > 65_535 || product(&[n_pages, hkv])? > 65_535 || (hkv > 1 && i.table_shared != 0) {
+        return Err(invalid_argument());
+    }
+    let slots = product(&[n_pages, hkv])?;
     let tbl_pages = match i.table_shared {
-        0 => n_pages,
+        0 => slots,
         1 => 1,
         _ => return Err(invalid_argument()),
     };
     if exact_k2v1 && (kw > 32 || vw > 32) {
         return Err(invalid_argument());
     }
-    let total_parts = product(&[n_pages, splits])?;
+    let total_parts = product(&[slots, splits])?;
     let _ = product(&[total_parts, gqa])?;
-    let q_need = product(&[gqa, hd, 4])?;
-    let kp_need = product(&[n_pages, rows, kw, 4])?;
-    let vp_need = product(&[n_pages, rows, vw, 4])?;
+    let q_need = product(&[hkv, gqa, hd, 4])?;
+    let kp_need = product(&[slots, rows, kw, 4])?;
+    let vp_need = product(&[slots, rows, vw, 4])?;
     let inv_need = product(&[tbl_pages, hd, hd])?;
     let aux_need = product(&[tbl_pages, 3, hd, 4])?;
     let sp_need = product(&[total_parts, gqa, 4])?;
@@ -869,37 +967,84 @@ pub(in crate::kernels::cuda) fn derived_k2v1_attn_gqa_launch(
             }
         }
     }
-    let args = DerivedK2v1GqaArgsRaw {
-        q: io.q.address().cast_const(),
-        k_packed: io.k_packed.address().cast_const(),
-        k_inv8: io.k_inv8.address().cast_const(),
-        k_aux: io.k_aux.address().cast_const(),
-        v_packed: io.v_packed.address().cast_const(),
-        v_inv8: io.v_inv8.address().cast_const(),
-        v_aux: io.v_aux.address().cast_const(),
-        out_m: io.out_m.address(),
-        out_l: io.out_l.address(),
-        out_v: io.out_v.address(),
-        status: io.status.address(),
-        head_dim: i.head_dim,
-        rows: i.rows,
-        k_row_words: i.k_row_words,
-        v_row_words: i.v_row_words,
-        n_splits: i.n_splits,
-        gqa_group: i.gqa_group,
-        tile_g: i.tile_g,
-        n_pages: i.n_pages,
-        table_shared: i.table_shared,
-        scale: i.scale,
-    };
     let mut stage = STAGE_NONE;
     // SAFETY: sizes, 4-byte alignment, and pairwise disjointness of all written ranges were
     // proved above and are rechecked by the C entry.
-    let status = unsafe {
-        if exact_k2v1 {
-            derived_k2v1_attn_gqa_exact_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage)
-        } else {
-            derived_k2v1_attn_gqa_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage)
+    let status = if n_kv_head == 1 {
+        let args = DerivedK2v1GqaArgsRaw {
+            q: io.q.address().cast_const(),
+            k_packed: io.k_packed.address().cast_const(),
+            k_inv8: io.k_inv8.address().cast_const(),
+            k_aux: io.k_aux.address().cast_const(),
+            v_packed: io.v_packed.address().cast_const(),
+            v_inv8: io.v_inv8.address().cast_const(),
+            v_aux: io.v_aux.address().cast_const(),
+            out_m: io.out_m.address(),
+            out_l: io.out_l.address(),
+            out_v: io.out_v.address(),
+            status: io.status.address(),
+            head_dim: i.head_dim,
+            rows: i.rows,
+            k_row_words: i.k_row_words,
+            v_row_words: i.v_row_words,
+            n_splits: i.n_splits,
+            gqa_group: i.gqa_group,
+            tile_g: i.tile_g,
+            n_pages: i.n_pages,
+            table_shared: i.table_shared,
+            scale: i.scale,
+        };
+        unsafe {
+            if exact_k2v1 {
+                derived_k2v1_attn_gqa_exact_launch_raw(
+                    &raw const args,
+                    stream.0.as_ptr(),
+                    &mut stage,
+                )
+            } else {
+                derived_k2v1_attn_gqa_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage)
+            }
+        }
+    } else {
+        let args = DerivedK2v1GqaHeadsArgsRaw {
+            q: io.q.address().cast_const(),
+            k_packed: io.k_packed.address().cast_const(),
+            k_inv8: io.k_inv8.address().cast_const(),
+            k_aux: io.k_aux.address().cast_const(),
+            v_packed: io.v_packed.address().cast_const(),
+            v_inv8: io.v_inv8.address().cast_const(),
+            v_aux: io.v_aux.address().cast_const(),
+            out_m: io.out_m.address(),
+            out_l: io.out_l.address(),
+            out_v: io.out_v.address(),
+            status: io.status.address(),
+            head_dim: i.head_dim,
+            rows: i.rows,
+            k_row_words: i.k_row_words,
+            v_row_words: i.v_row_words,
+            n_splits: i.n_splits,
+            gqa_group: i.gqa_group,
+            tile_g: i.tile_g,
+            n_pages: i.n_pages,
+            table_shared: i.table_shared,
+            scale: i.scale,
+            n_kv_head,
+            pad: 0,
+        };
+        unsafe {
+            if exact_k2v1 {
+                derived_k2v1_attn_gqa_heads_exact_launch_raw(
+                    &raw const args,
+                    stream.0.as_ptr(),
+                    &mut stage,
+                )
+            } else {
+                derived_k2v1_attn_gqa_heads_launch_raw(
+                    &raw const args,
+                    stream.0.as_ptr(),
+                    &mut stage,
+                )
+            }
         }
     };
     checked(status, stage)
@@ -1053,14 +1198,28 @@ pub(in crate::kernels::cuda) fn derived_k2v1_merge_combine_launch(
     stream: &RawStream,
     io: DerivedK2v1MergeCombineDataRaw<'_>,
 ) -> Result<(), DeviceFailure> {
+    derived_k2v1_merge_combine_heads_launch(stream, io, 1)
+}
+
+pub(in crate::kernels::cuda) fn derived_k2v1_merge_combine_heads_launch(
+    stream: &RawStream,
+    io: DerivedK2v1MergeCombineDataRaw<'_>,
+    n_kv_head: c_int,
+) -> Result<(), DeviceFailure> {
     let i = io.ints;
-    let (hd, gqa, ex_splits) = (size(i.head_dim)?, size(i.gqa_group)?, size(i.exact_splits)?);
-    if i.n_pages < 0 || i.n_splits < 0 || !(1..=64).contains(&ex_splits) {
+    let (hd, gqa, ex_splits, hkv) = (
+        size(i.head_dim)?,
+        size(i.gqa_group)?,
+        size(i.exact_splits)?,
+        size(n_kv_head)?,
+    );
+    if i.n_pages < 0 || i.n_splits < 0 || !(1..=64).contains(&ex_splits) || hkv > 65_535 {
         return Err(invalid_argument());
     }
-    let ex_m_need = product(&[gqa, ex_splits, 4])?;
+    let hg = product(&[hkv, gqa])?;
+    let ex_m_need = product(&[hg, ex_splits, 4])?;
     let ex_v_need = product(&[ex_m_need, hd])?;
-    let out_need = product(&[gqa, hd, 4])?;
+    let out_need = product(&[hg, hd, 4])?;
     if !(fits_aligned(&io.ex_m, ex_m_need, 4)
         && fits_aligned(&io.ex_l, ex_m_need, 4)
         && fits_aligned(&io.ex_v, ex_v_need, 4)
@@ -1085,7 +1244,7 @@ pub(in crate::kernels::cuda) fn derived_k2v1_merge_combine_launch(
         };
         let n_pages = size(i.n_pages)?;
         let n_splits = size(i.n_splits)?;
-        let drv_m_need = product(&[n_pages, gqa, n_splits, 4])?;
+        let drv_m_need = product(&[n_pages, hg, n_splits, 4])?;
         let drv_v_need = product(&[drv_m_need, hd])?;
         if !(fits_aligned(dm, drv_m_need, 4)
             && fits_aligned(dl, drv_m_need, 4)
@@ -1104,7 +1263,7 @@ pub(in crate::kernels::cuda) fn derived_k2v1_merge_combine_launch(
     };
     let sinks_ptr = match &io.sinks {
         Some(s) => {
-            let need = product(&[gqa, 4])?;
+            let need = product(&[hg, 4])?;
             if !fits_aligned(s, need, 4) {
                 return Err(invalid_argument());
             }
@@ -1121,7 +1280,7 @@ pub(in crate::kernels::cuda) fn derived_k2v1_merge_combine_launch(
             let head_base = usize::try_from(i.head_base).map_err(|_| invalid_argument())?;
             let ld = usize::try_from(i.ld).map_err(|_| invalid_argument())?;
             let need_ld = head_base
-                .checked_add(gqa)
+                .checked_add(hg)
                 .and_then(|v| v.checked_mul(2))
                 .and_then(|v| v.checked_mul(hd))
                 .ok_or_else(invalid_argument)?;
@@ -1148,31 +1307,63 @@ pub(in crate::kernels::cuda) fn derived_k2v1_merge_combine_launch(
             }
         }
     }
-    let args = DerivedK2v1MergeCombineArgsRaw {
-        drv_m: drv_m_ptr,
-        drv_l: drv_l_ptr,
-        drv_v: drv_v_ptr,
-        ex_m: io.ex_m.address().cast_const(),
-        ex_l: io.ex_l.address().cast_const(),
-        ex_v: io.ex_v.address().cast_const(),
-        sinks: sinks_ptr,
-        proj: proj_ptr,
-        out: io.out.address(),
-        status: io.status.address(),
-        head_dim: i.head_dim,
-        gqa_group: i.gqa_group,
-        n_pages: i.n_pages,
-        n_splits: i.n_splits,
-        exact_splits: i.exact_splits,
-        head_base: i.head_base,
-        ld: i.ld,
-        pad: 0,
-    };
     let mut stage = STAGE_NONE;
     // SAFETY: sizes, 4-byte alignment, and pairwise disjointness of all written ranges were
     // proved above and are rechecked by the C entry.
-    let status = unsafe {
-        derived_k2v1_merge_combine_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage)
+    let status = if n_kv_head == 1 {
+        let args = DerivedK2v1MergeCombineArgsRaw {
+            drv_m: drv_m_ptr,
+            drv_l: drv_l_ptr,
+            drv_v: drv_v_ptr,
+            ex_m: io.ex_m.address().cast_const(),
+            ex_l: io.ex_l.address().cast_const(),
+            ex_v: io.ex_v.address().cast_const(),
+            sinks: sinks_ptr,
+            proj: proj_ptr,
+            out: io.out.address(),
+            status: io.status.address(),
+            head_dim: i.head_dim,
+            gqa_group: i.gqa_group,
+            n_pages: i.n_pages,
+            n_splits: i.n_splits,
+            exact_splits: i.exact_splits,
+            head_base: i.head_base,
+            ld: i.ld,
+            pad: 0,
+        };
+        unsafe {
+            derived_k2v1_merge_combine_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage)
+        }
+    } else {
+        let args = DerivedK2v1MergeCombineHeadsArgsRaw {
+            drv_m: drv_m_ptr,
+            drv_l: drv_l_ptr,
+            drv_v: drv_v_ptr,
+            ex_m: io.ex_m.address().cast_const(),
+            ex_l: io.ex_l.address().cast_const(),
+            ex_v: io.ex_v.address().cast_const(),
+            sinks: sinks_ptr,
+            proj: proj_ptr,
+            out: io.out.address(),
+            status: io.status.address(),
+            head_dim: i.head_dim,
+            gqa_group: i.gqa_group,
+            n_pages: i.n_pages,
+            n_splits: i.n_splits,
+            exact_splits: i.exact_splits,
+            head_base: i.head_base,
+            ld: i.ld,
+            n_kv_head,
+            pad0: 0,
+            pad1: 0,
+        };
+        unsafe {
+            derived_k2v1_merge_combine_heads_launch_raw(
+                &raw const args,
+                stream.0.as_ptr(),
+                &mut stage,
+            )
+        }
     };
     checked(status, stage)
 }

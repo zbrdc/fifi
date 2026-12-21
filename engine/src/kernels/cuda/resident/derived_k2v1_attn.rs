@@ -12,8 +12,8 @@ use crate::kernels::cuda::native::resident::derived_k2v1_attn::{
     DerivedK2v1MergeCombineInts, DerivedK2v1MergeDataRaw, DerivedK2v1MergeInts,
     DerivedKvCovDataRaw, DerivedKvFinishTableDataRaw, DerivedKvFitCovDataRaw, DerivedKvMuDataRaw,
     DerivedKvPackDataRaw, DerivedKvWindowInts, DerivedQGramDataRaw, DerivedQGramInts,
-    DerivedVShapeDataRaw, derived_exact_tail_launch, derived_k2v1_attn_gqa_launch,
-    derived_k2v1_attn_launch, derived_k2v1_merge_combine_launch, derived_k2v1_merge_launch,
+    DerivedVShapeDataRaw, derived_exact_tail_launch, derived_k2v1_attn_gqa_heads_launch,
+    derived_k2v1_attn_launch, derived_k2v1_merge_combine_heads_launch, derived_k2v1_merge_launch,
     derived_kv_cov_launch, derived_kv_finish_table_launch, derived_kv_fit_cov_launch,
     derived_kv_mu_launch, derived_kv_pack_launch, derived_q_gram_launch, derived_v_shape_launch,
 };
@@ -338,6 +338,31 @@ impl CudaContext {
         exact_k2v1: bool,
         data: DerivedK2v1Data<'_>,
     ) -> Result<(), EngError> {
+        self.derived_k2v1_attn_gqa_heads_with_mode(
+            stream,
+            shape,
+            n_pages,
+            1,
+            table_shared,
+            exact_k2v1,
+            data,
+        )
+    }
+
+    /// Batches `n_pages * n_kv_head` `[page][kvh]` slices in one 3-D launch
+    /// (`grid.z = n_pages * n_kv_head <= 65_535`). Requires `table_shared == false` when
+    /// `n_kv_head > 1`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn derived_k2v1_attn_gqa_heads_with_mode(
+        &self,
+        stream: &DeviceStream,
+        shape: DerivedK2v1GqaShape,
+        n_pages: usize,
+        n_kv_head: usize,
+        table_shared: bool,
+        exact_k2v1: bool,
+        data: DerivedK2v1Data<'_>,
+    ) -> Result<(), EngError> {
         self.ensure_usable()?;
         if !shape.head_dim.is_multiple_of(MIN_HEAD_DIM)
             || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&shape.head_dim)
@@ -348,13 +373,21 @@ impl CudaContext {
             || !(1..=MAX_GQA_GROUP).contains(&shape.gqa_group)
             || !matches!(shape.tile_g, 2 | 4 | 8)
             || !(1..=MAX_GQA_PAGES).contains(&n_pages)
+            || !(1..=MAX_GQA_PAGES).contains(&n_kv_head)
+            || (n_kv_head > 1 && table_shared)
             || (exact_k2v1 && (shape.k_row_words > 32 || shape.v_row_words > 32))
             || !shape.scale.is_finite()
             || shape.scale <= 0.0
         {
             return Err(rule("invalid derived_k2v1_attn_gqa shape"));
         }
-        let total_parts = n_pages
+        let slots = n_pages
+            .checked_mul(n_kv_head)
+            .ok_or_else(|| rule("slot count overflow"))?;
+        if slots > MAX_GQA_PAGES {
+            return Err(rule("n_pages * n_kv_head exceeds MAX_GQA_PAGES (65535)"));
+        }
+        let total_parts = slots
             .checked_mul(shape.n_splits)
             .ok_or_else(|| rule("part count overflow"))?;
         let _ = to_int(
@@ -362,23 +395,23 @@ impl CudaContext {
                 .checked_mul(shape.gqa_group)
                 .ok_or_else(|| rule("split index overflow"))?,
         )?;
-        let tbl_pages = if table_shared { 1 } else { n_pages };
-        let q_bytes = shape
-            .gqa_group
-            .checked_mul(shape.head_dim)
+        let tbl_pages = if table_shared { 1 } else { slots };
+        let q_bytes = n_kv_head
+            .checked_mul(shape.gqa_group)
+            .and_then(|v| v.checked_mul(shape.head_dim))
             .and_then(|v| v.checked_mul(4))
             .ok_or_else(|| rule("q span overflow"))?;
         let kp_bytes = shape
             .rows
             .checked_mul(shape.k_row_words)
             .and_then(|v| v.checked_mul(4))
-            .and_then(|v| v.checked_mul(n_pages))
+            .and_then(|v| v.checked_mul(slots))
             .ok_or_else(|| rule("k_packed span overflow"))?;
         let vp_bytes = shape
             .rows
             .checked_mul(shape.v_row_words)
             .and_then(|v| v.checked_mul(4))
-            .and_then(|v| v.checked_mul(n_pages))
+            .and_then(|v| v.checked_mul(slots))
             .ok_or_else(|| rule("v_packed span overflow"))?;
         let inv_bytes = (shape.head_dim * shape.head_dim)
             .checked_mul(tbl_pages)
@@ -453,8 +486,9 @@ impl CudaContext {
                 scale: shape.scale,
             },
         };
+        let hkv_i = to_int(n_kv_head)?;
         self.launch_on(stream, move |raw_stream| {
-            derived_k2v1_attn_gqa_launch(raw_stream, raw, exact_k2v1)
+            derived_k2v1_attn_gqa_heads_launch(raw_stream, raw, hkv_i, exact_k2v1)
         })
     }
 
@@ -650,24 +684,38 @@ impl CudaContext {
         shape: DerivedK2v1MergeCombineShape,
         data: DerivedK2v1MergeCombineData<'_>,
     ) -> Result<(), EngError> {
+        self.derived_k2v1_merge_combine_heads(stream, shape, 1, data)
+    }
+
+    /// Merges `[n_pages][n_kv_head][gqa_group][n_splits]` derived partials with
+    /// `[n_kv_head][gqa_group][exact_splits]` exact partials across all KV heads in one launch.
+    pub(crate) fn derived_k2v1_merge_combine_heads(
+        &self,
+        stream: &DeviceStream,
+        shape: DerivedK2v1MergeCombineShape,
+        n_kv_head: usize,
+        data: DerivedK2v1MergeCombineData<'_>,
+    ) -> Result<(), EngError> {
         self.ensure_usable()?;
         if !shape.head_dim.is_multiple_of(MIN_HEAD_DIM)
             || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&shape.head_dim)
             || !(1..=MAX_GQA_GROUP).contains(&shape.gqa_group)
+            || !(1..=MAX_GQA_PAGES).contains(&n_kv_head)
             || !(1..=MAX_EXACT_SPLITS).contains(&shape.exact_splits)
         {
             return Err(rule("invalid derived_k2v1_merge_combine shape"));
         }
-        let ex_m_bytes = shape
-            .gqa_group
+        let hg = n_kv_head
+            .checked_mul(shape.gqa_group)
+            .ok_or_else(|| rule("merge_combine head count overflow"))?;
+        let ex_m_bytes = hg
             .checked_mul(shape.exact_splits)
             .and_then(|v| v.checked_mul(4))
             .ok_or_else(|| rule("merge_combine ex_m span overflow"))?;
         let ex_v_bytes = ex_m_bytes
             .checked_mul(shape.head_dim)
             .ok_or_else(|| rule("merge_combine ex_v span overflow"))?;
-        let out_bytes = shape
-            .gqa_group
+        let out_bytes = hg
             .checked_mul(shape.head_dim)
             .and_then(|v| v.checked_mul(4))
             .ok_or_else(|| rule("merge_combine out span overflow"))?;
@@ -699,7 +747,7 @@ impl CudaContext {
             };
             let drv_m_bytes = shape
                 .n_pages
-                .checked_mul(shape.gqa_group)
+                .checked_mul(hg)
                 .and_then(|v| v.checked_mul(shape.n_splits))
                 .and_then(|v| v.checked_mul(4))
                 .ok_or_else(|| rule("merge_combine drv_m span overflow"))?;
@@ -720,7 +768,9 @@ impl CudaContext {
         };
         let sinks = match data.sinks {
             Some(s) => {
-                let bytes = shape.gqa_group * 4;
+                let bytes = hg
+                    .checked_mul(4)
+                    .ok_or_else(|| rule("merge_combine sinks span overflow"))?;
                 require_fit("sinks", &s, bytes, 4)?;
                 reads.push(Claim::of("sinks", &s, bytes));
                 Some(self.raw_range(&s)?)
@@ -731,7 +781,7 @@ impl CudaContext {
             Some(p) => {
                 let need_ld = shape
                     .head_base
-                    .checked_add(shape.gqa_group)
+                    .checked_add(hg)
                     .and_then(|v| v.checked_mul(2))
                     .and_then(|v| v.checked_mul(shape.head_dim))
                     .ok_or_else(|| rule("merge_combine ld overflow"))?;
@@ -781,8 +831,9 @@ impl CudaContext {
                 ld: to_int(shape.ld)?,
             },
         };
+        let hkv_i = to_int(n_kv_head)?;
         self.launch_on(stream, move |raw_stream| {
-            derived_k2v1_merge_combine_launch(raw_stream, raw)
+            derived_k2v1_merge_combine_heads_launch(raw_stream, raw, hkv_i)
         })
     }
 

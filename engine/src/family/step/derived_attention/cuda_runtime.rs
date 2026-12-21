@@ -7,12 +7,14 @@
 //!   tenant scope digest (`optional_tenant_scope_digest`).
 //! - Accumulates causal `Q^T Q` on device with zero prefill D2H syncs; at each `chunk_rows` seal
 //!   boundary computes moments, Cholesky/Jacobi `fit_cov`, `V` shape reduction, `fit_bits`, table
-//!   packing, and KV encode/pack entirely on device (`0 B` moment/table PCIe round-trip, `1` `4 B`
-//!   status readback per seal call, `O(1)` D2D page growth, zero host KV mirror or `Vec` allocs).
+//!   packing, and KV encode/pack directly into `[page_cap][hkv]` device buffers (`0 B` moment/table
+//!   PCIe round-trip, `0` D2D seal copies, `1` `4 B` status readback per seal call, `O(1)` D2D
+//!   page growth, zero host KV mirror or `Vec` allocs).
 //! - Steady-state decode (`n == 1`) performs zero D2H syncs and zero heap allocations, launching
-//!   `derived_exact_tail` (all KV heads in one device-`kv_len` launch),
-//!   `derived_k2v1_attn_gqa_pages_with_mode`, and `derived_k2v1_merge_combine` directly into
-//!   `attended` (CUDA Graph capturable for `chunk_rows - 1` consecutive tokens between seals).
+//!   `derived_exact_tail`, `derived_k2v1_attn_gqa_heads_with_mode`, and
+//!   `derived_k2v1_merge_combine_heads` once per layer across all KV heads (`3` launches/layer vs
+//!   `1 + 2 * hkv`, `5.67x` fewer at `hkv = 8`) directly into `attended` (CUDA Graph capturable for
+//!   `chunk_rows - 1` consecutive tokens between seals).
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -79,6 +81,34 @@ pub(crate) fn auto_splits(
         .clamp(1, MAX_SPLITS.min(rows_per_page.max(1)))
 }
 
+/// Batched split selector matching `derived_k2v1_attn_gqa_heads_with_mode` (`grid.z = n_pages * hkv`).
+pub(crate) fn auto_splits_batched(
+    sm_count: usize,
+    n_pages: usize,
+    hkv: usize,
+    gqa: usize,
+    rows_per_page: usize,
+    tile_g: usize,
+) -> usize {
+    auto_splits(
+        sm_count,
+        n_pages.saturating_mul(hkv),
+        gqa,
+        rows_per_page,
+        tile_g,
+    )
+}
+
+fn tight_part_cap_batched(
+    sm_count: usize,
+    cap: usize,
+    hkv: usize,
+    gqa: usize,
+    tile_g: usize,
+) -> usize {
+    tight_part_cap(sm_count, cap.saturating_mul(hkv), gqa, tile_g)
+}
+
 /// Hardware-aware split selector for exact `sink + tail` across all `n_kv_head` KV heads.
 pub(crate) fn auto_exact_splits(sm_count: usize, n_kv_head: usize) -> usize {
     let target_ctas = sm_count.max(1).saturating_mul(2);
@@ -110,10 +140,13 @@ impl DerivedRuntimeConfig {
     }
 }
 
-struct GpuHeadBatch {
+/// `[page_cap][hkv]` device backing for one `LoopStep` attention slot (`1` `Charge`, `6` D2D
+/// copies on capacity growth, `0` D2D copies per page seal).
+struct GpuSlotBatch {
     page_cap: usize,
     uploaded_pages: usize,
     n_splits: usize,
+    hkv: usize,
     rows_per_page: usize,
     k_row_words: usize,
     v_row_words: usize,
@@ -130,25 +163,29 @@ struct GpuHeadBatch {
     _charge: Charge,
 }
 
-impl GpuHeadBatch {
+impl GpuSlotBatch {
     fn total_bytes(
         cap: usize,
+        hkv: usize,
         rows: usize,
         kw: usize,
         vw: usize,
         hd: usize,
         part_cap: usize,
     ) -> Result<usize, EngError> {
-        let kp = cap
+        let slots = cap
+            .checked_mul(hkv)
+            .ok_or_else(|| bad("derived GPU slot count overflow"))?;
+        let kp = slots
             .checked_mul(rows)
             .and_then(|v| v.checked_mul(kw))
             .and_then(|v| v.checked_mul(4));
-        let vp = cap
+        let vp = slots
             .checked_mul(rows)
             .and_then(|v| v.checked_mul(vw))
             .and_then(|v| v.checked_mul(4));
-        let inv = cap.checked_mul(hd).and_then(|v| v.checked_mul(hd));
-        let aux = cap
+        let inv = slots.checked_mul(hd).and_then(|v| v.checked_mul(hd));
+        let aux = slots
             .checked_mul(3)
             .and_then(|v| v.checked_mul(hd))
             .and_then(|v| v.checked_mul(4));
@@ -170,6 +207,7 @@ impl GpuHeadBatch {
         ctx: &CudaContext,
         quota: &Arc<Quota>,
         cap: usize,
+        hkv: usize,
         rows: usize,
         kw: usize,
         vw: usize,
@@ -178,27 +216,29 @@ impl GpuHeadBatch {
         part_cap: usize,
         exact_k2v1: bool,
     ) -> Result<Self, EngError> {
-        let bytes = Self::total_bytes(cap, rows, kw, vw, hd, part_cap)?;
+        let bytes = Self::total_bytes(cap, hkv, rows, kw, vw, hd, part_cap)?;
         let charge = Charge::new(quota, bytes).map_err(|_| {
             bad(&format!(
                 "derived GPU page needs {bytes} bytes, quota limit is {}",
                 quota.limit()
             ))
         })?;
+        let slots = cap * hkv;
         Ok(Self {
             page_cap: cap,
             uploaded_pages: 0,
             n_splits,
+            hkv,
             rows_per_page: rows,
             k_row_words: kw,
             v_row_words: vw,
             exact_k2v1,
-            k_packed: ctx.allocate(cap * rows * kw * 4)?,
-            k_inv8: ctx.allocate(cap * hd * hd)?,
-            k_aux: ctx.allocate(cap * 3 * hd * 4)?,
-            v_packed: ctx.allocate(cap * rows * vw * 4)?,
-            v_inv8: ctx.allocate(cap * hd * hd)?,
-            v_aux: ctx.allocate(cap * 3 * hd * 4)?,
+            k_packed: ctx.allocate(slots * rows * kw * 4)?,
+            k_inv8: ctx.allocate(slots * hd * hd)?,
+            k_aux: ctx.allocate(slots * 3 * hd * 4)?,
+            v_packed: ctx.allocate(slots * rows * vw * 4)?,
+            v_inv8: ctx.allocate(slots * hd * hd)?,
+            v_aux: ctx.allocate(slots * 3 * hd * 4)?,
             out_m: ctx.allocate(part_cap * 4)?,
             out_l: ctx.allocate(part_cap * 4)?,
             out_v: ctx.allocate(part_cap * hd * 4)?,
@@ -220,16 +260,29 @@ impl GpuHeadBatch {
         sm_count: usize,
         cfg: DerivedRuntimeConfig,
     ) -> Result<(), EngError> {
-        let n_splits = auto_splits(sm_count, need_pages, gqa, self.rows_per_page, cfg.tile_g);
+        let n_splits = auto_splits_batched(
+            sm_count,
+            need_pages,
+            self.hkv,
+            gqa,
+            self.rows_per_page,
+            cfg.tile_g,
+        );
         let need_parts = need_pages
-            .checked_mul(n_splits)
+            .checked_mul(self.hkv)
+            .and_then(|v| v.checked_mul(n_splits))
             .and_then(|v| v.checked_mul(gqa))
             .ok_or_else(|| bad("derived partial count overflow"))?;
         let have_parts = self.out_m.bytes() / 4;
         if need_pages <= self.page_cap {
             if need_parts > have_parts {
-                let new_part_cap =
-                    need_parts.max(tight_part_cap(sm_count, self.page_cap, gqa, cfg.tile_g));
+                let new_part_cap = need_parts.max(tight_part_cap_batched(
+                    sm_count,
+                    self.page_cap,
+                    self.hkv,
+                    gqa,
+                    cfg.tile_g,
+                ));
                 let per_part = 8usize
                     .checked_add(
                         hd.checked_mul(4)
@@ -258,13 +311,14 @@ impl GpuHeadBatch {
         }
         let upper = max_pages.max(need_pages);
         let new_cap = need_pages.max(self.page_cap.saturating_mul(2)).min(upper);
-        let new_part_cap = need_parts
-            .max(have_parts)
-            .max(tight_part_cap(sm_count, new_cap, gqa, cfg.tile_g));
+        let new_part_cap = need_parts.max(have_parts).max(tight_part_cap_batched(
+            sm_count, new_cap, self.hkv, gqa, cfg.tile_g,
+        ));
         let mut next = Self::alloc(
             ctx,
             quota,
             new_cap,
+            self.hkv,
             self.rows_per_page,
             self.k_row_words,
             self.v_row_words,
@@ -273,12 +327,12 @@ impl GpuHeadBatch {
             new_part_cap,
             self.exact_k2v1,
         )?;
-        let old_p = copy_pages.min(self.page_cap);
-        if old_p > 0 {
-            let kp_b = old_p * self.rows_per_page * self.k_row_words * 4;
-            let vp_b = old_p * self.rows_per_page * self.v_row_words * 4;
-            let inv_b = old_p * hd * hd;
-            let aux_b = old_p * 3 * hd * 4;
+        let old_slots = copy_pages.min(self.page_cap) * self.hkv;
+        if old_slots > 0 {
+            let kp_b = old_slots * self.rows_per_page * self.k_row_words * 4;
+            let vp_b = old_slots * self.rows_per_page * self.v_row_words * 4;
+            let inv_b = old_slots * hd * hd;
+            let aux_b = old_slots * 3 * hd * 4;
             ctx.copy_device(
                 stream,
                 self.k_packed.range(0, kp_b)?,
@@ -316,22 +370,9 @@ impl GpuHeadBatch {
     }
 }
 
-struct HeadState {
-    gpu: Option<GpuHeadBatch>,
-}
-
-impl HeadState {
-    fn new() -> Self {
-        Self { gpu: None }
-    }
-
-    fn reset(&mut self) {
-        self.gpu = None;
-    }
-}
-
 /// Reusable per-slot transient scratch (intentionally outside per-page `Quota`, sized once per
-/// slot rather than scaling with context length).
+/// slot rather than scaling with context length). `finish_table` and `encode_pack` write directly
+/// into `GpuSlotBatch` at page offset `p * hkv`, so no page/inv8/aux staging buffers are held.
 struct SealScratch {
     mu_f64: DeviceBuffer,
     cov_f64: DeviceBuffer,
@@ -345,12 +386,8 @@ struct SealScratch {
     bits_u8: DeviceBuffer,
     perm_u16: DeviceBuffer,
     gden_f32: DeviceBuffer,
-    inv8_tmp: DeviceBuffer,
-    aux_tmp: DeviceBuffer,
     v_splits: usize,
     v_sq_f64: DeviceBuffer,
-    k_page_tmp: Option<(usize, DeviceBuffer)>,
-    v_page_tmp: Option<(usize, DeviceBuffer)>,
 }
 
 impl SealScratch {
@@ -379,31 +416,9 @@ impl SealScratch {
             bits_u8: ctx.allocate(hkv * hd)?,
             perm_u16: ctx.allocate(hkv * hd * 2)?,
             gden_f32: ctx.allocate(hkv * 4)?,
-            inv8_tmp: ctx.allocate(mat_elems)?,
-            aux_tmp: ctx.allocate(hkv * 3 * hd * 4)?,
             v_splits,
             v_sq_f64: ctx.allocate(hkv * v_splits * hd * 8)?,
-            k_page_tmp: None,
-            v_page_tmp: None,
         })
-    }
-
-    fn page_tmp<'a>(
-        slot: &'a mut Option<(usize, DeviceBuffer)>,
-        ctx: &CudaContext,
-        hkv: usize,
-        chunk_rows: usize,
-        row_words: usize,
-    ) -> Result<&'a DeviceBuffer, EngError> {
-        let need = hkv
-            .checked_mul(chunk_rows)
-            .and_then(|v| v.checked_mul(row_words))
-            .and_then(|v| v.checked_mul(4))
-            .ok_or_else(|| bad("seal page tmp overflow"))?;
-        if slot.as_ref().is_none_or(|(rw, _)| *rw != row_words) {
-            *slot = Some((row_words, ctx.allocate(need)?));
-        }
-        Ok(&slot.as_ref().expect("tmp allocated").1)
     }
 }
 
@@ -465,7 +480,7 @@ impl QGramScratch {
 struct SlotState {
     hkv: usize,
     hd: usize,
-    heads: Vec<HeadState>,
+    gpu: Option<GpuSlotBatch>,
     exact: Option<ExactScratch>,
     q_gram_dev: Option<QGramScratch>,
     seal: Option<SealScratch>,
@@ -476,11 +491,10 @@ struct SlotState {
 
 impl SlotState {
     fn new(hkv: usize, hd: usize) -> Self {
-        let heads = (0..hkv).map(|_| HeadState::new()).collect();
         Self {
             hkv,
             hd,
-            heads,
+            gpu: None,
             exact: None,
             q_gram_dev: None,
             seal: None,
@@ -491,18 +505,13 @@ impl SlotState {
     }
 
     fn reset(&mut self) {
-        for h in &mut self.heads {
-            h.reset();
-        }
+        self.gpu = None;
         self.status_needs_zero = true;
         self.q_rows_seen = 0;
     }
 
     fn sealed_pages(&self) -> usize {
-        self.heads
-            .first()
-            .and_then(|h| h.gpu.as_ref())
-            .map_or(0, |g| g.uploaded_pages)
+        self.gpu.as_ref().map_or(0, |g| g.uploaded_pages)
     }
 
     fn ensure_status(
@@ -594,10 +603,10 @@ impl SlotState {
             None
         };
         let seal = self.seal.as_mut().expect("seal ready");
-        let inv_bytes = hd * hd;
-        let aux_bytes = 3 * hd * 4;
-        let k_page_bytes = cfg.chunk_rows * k_rw * 4;
-        let v_page_bytes = cfg.chunk_rows * v_rw * 4;
+        let inv_bytes = hkv * hd * hd;
+        let aux_bytes = hkv * 3 * hd * 4;
+        let k_page_bytes = hkv * cfg.chunk_rows * k_rw * 4;
+        let v_page_bytes = hkv * cfg.chunk_rows * v_rw * 4;
 
         for p in have_pages..want_pages {
             let first = cfg.sink_exact + p * cfg.chunk_rows;
@@ -617,36 +626,35 @@ impl SlotState {
                 head_dim: hd,
             };
             let need_pages = p + 1;
-            for kvh in 0..hkv {
-                let head = &mut self.heads[kvh];
-                if let Some(gpu) = head.gpu.as_mut() {
-                    if gpu.k_row_words != k_rw || gpu.v_row_words != v_rw {
-                        return Err(bad("derived page layout changed across seal boundaries"));
-                    }
-                    gpu.exact_k2v1 = false;
-                    gpu.ensure_capacity(
-                        ctx, stream, quota, need_pages, p, max_pages, gqa, hd, sm_count, cfg,
-                    )?;
-                } else {
-                    let n_splits =
-                        auto_splits(sm_count, need_pages, gqa, cfg.chunk_rows, cfg.tile_g);
-                    let upper = max_pages.max(need_pages);
-                    let init_cap = need_pages.max(4).min(upper);
-                    let part_cap = tight_part_cap(sm_count, init_cap, gqa, cfg.tile_g);
-                    head.gpu = Some(GpuHeadBatch::alloc(
-                        ctx,
-                        quota,
-                        init_cap,
-                        cfg.chunk_rows,
-                        k_rw,
-                        v_rw,
-                        hd,
-                        n_splits,
-                        part_cap,
-                        false,
-                    )?);
+            if let Some(gpu) = self.gpu.as_mut() {
+                if gpu.k_row_words != k_rw || gpu.v_row_words != v_rw {
+                    return Err(bad("derived page layout changed across seal boundaries"));
                 }
+                gpu.exact_k2v1 = false;
+                gpu.ensure_capacity(
+                    ctx, stream, quota, need_pages, p, max_pages, gqa, hd, sm_count, cfg,
+                )?;
+            } else {
+                let n_splits =
+                    auto_splits_batched(sm_count, need_pages, hkv, gqa, cfg.chunk_rows, cfg.tile_g);
+                let upper = max_pages.max(need_pages);
+                let init_cap = need_pages.max(4).min(upper);
+                let part_cap = tight_part_cap_batched(sm_count, init_cap, hkv, gqa, cfg.tile_g);
+                self.gpu = Some(GpuSlotBatch::alloc(
+                    ctx,
+                    quota,
+                    init_cap,
+                    hkv,
+                    cfg.chunk_rows,
+                    k_rw,
+                    v_rw,
+                    hd,
+                    n_splits,
+                    part_cap,
+                    false,
+                )?);
             }
+            let gpu = self.gpu.as_ref().expect("gpu batch ready");
             for (is_v, src_cache, avg_bits, row_words) in [
                 (false, k_cache, f32::from(cfg.key_bits), k_rw),
                 (true, v_cache, f32::from(cfg.value_bits), v_rw),
@@ -701,6 +709,13 @@ impl SlotState {
                         status_buf.range(0, 4)?,
                     )?;
                 }
+                let (dst_packed, dst_inv8, dst_aux, page_bytes) = if is_v {
+                    (&gpu.v_packed, &gpu.v_inv8, &gpu.v_aux, v_page_bytes)
+                } else {
+                    (&gpu.k_packed, &gpu.k_inv8, &gpu.k_aux, k_page_bytes)
+                };
+                // Write directly into uncommitted page `p >= uploaded_pages` (zero D2D copies);
+                // `uploaded_pages` advances only after `status_buf == 0` below.
                 ctx.derived_kv_finish_table(
                     stream,
                     cfg.chunk_rows,
@@ -717,16 +732,10 @@ impl SlotState {
                     seal.step_f32.range(0, seal.step_f32.bytes())?,
                     seal.bits_u8.range(0, seal.bits_u8.bytes())?,
                     seal.perm_u16.range(0, seal.perm_u16.bytes())?,
-                    seal.inv8_tmp.range(0, seal.inv8_tmp.bytes())?,
-                    seal.aux_tmp.range(0, seal.aux_tmp.bytes())?,
+                    dst_inv8.range(p * inv_bytes, inv_bytes)?,
+                    dst_aux.range(p * aux_bytes, aux_bytes)?,
                     status_buf.range(0, 4)?,
                 )?;
-                let tmp_slot = if is_v {
-                    &mut seal.v_page_tmp
-                } else {
-                    &mut seal.k_page_tmp
-                };
-                let tmp = SealScratch::page_tmp(tmp_slot, ctx, hkv, cfg.chunk_rows, row_words)?;
                 ctx.derived_kv_encode_pack(
                     stream,
                     win,
@@ -740,33 +749,9 @@ impl SlotState {
                     seal.perm_u16.range(0, seal.perm_u16.bytes())?,
                     is_v.then(|| seal.gden_f32.range(0, seal.gden_f32.bytes()))
                         .transpose()?,
-                    tmp.range(0, tmp.bytes())?,
+                    dst_packed.range(p * page_bytes, page_bytes)?,
                     status_buf.range(0, 4)?,
                 )?;
-                let page_bytes = if is_v { v_page_bytes } else { k_page_bytes };
-                for kvh in 0..hkv {
-                    let gpu = self.heads[kvh].gpu.as_ref().expect("gpu batch ready");
-                    let (dst_packed, dst_inv8, dst_aux) = if is_v {
-                        (&gpu.v_packed, &gpu.v_inv8, &gpu.v_aux)
-                    } else {
-                        (&gpu.k_packed, &gpu.k_inv8, &gpu.k_aux)
-                    };
-                    ctx.copy_device(
-                        stream,
-                        tmp.range(kvh * page_bytes, page_bytes)?,
-                        dst_packed.range(p * page_bytes, page_bytes)?,
-                    )?;
-                    ctx.copy_device(
-                        stream,
-                        seal.inv8_tmp.range(kvh * inv_bytes, inv_bytes)?,
-                        dst_inv8.range(p * inv_bytes, inv_bytes)?,
-                    )?;
-                    ctx.copy_device(
-                        stream,
-                        seal.aux_tmp.range(kvh * aux_bytes, aux_bytes)?,
-                        dst_aux.range(p * aux_bytes, aux_bytes)?,
-                    )?;
-                }
             }
         }
         // Single 4-byte fail-closed status check BEFORE committing `uploaded_pages`
@@ -780,9 +765,7 @@ impl SlotState {
                 "derived GPU seal raised non-finite/invalid status {st:#x}"
             )));
         }
-        for head in &mut self.heads {
-            head.gpu.as_mut().expect("gpu batch").uploaded_pages = want_pages;
-        }
+        self.gpu.as_mut().expect("gpu batch").uploaded_pages = want_pages;
         Ok(true)
     }
 }
@@ -1053,91 +1036,85 @@ impl DerivedRuntime {
             },
         )?;
 
-        // 2. Evaluate sealed derived pages (when present) and merge entirely on device.
-        let ex_ml_bytes = gqa * ex_splits * 4;
-        let ex_v_bytes = ex_ml_bytes * hd;
-        for kvh in 0..hkv {
-            let q_head = query.slice(kvh * gqa * hd * 4, gqa * hd * 4)?;
-            let out_head = attended.slice(kvh * gqa * hd * 4, gqa * hd * 4)?;
-            let sk_head = match sinks {
-                Some(sr) => Some(sr.slice(kvh * gqa * 4, gqa * 4)?),
-                None => None,
-            };
-            let pj_opt = has_gate.then_some(proj).flatten();
-            let (drv_m, drv_l, drv_v, n_splits) = if n_pages > 0 {
-                let gpu = slot.heads[kvh]
-                    .gpu
-                    .as_ref()
-                    .ok_or_else(|| bad("missing uploaded derived batch"))?;
-                let kp_b = n_pages * gpu.rows_per_page * gpu.k_row_words * 4;
-                let vp_b = n_pages * gpu.rows_per_page * gpu.v_row_words * 4;
-                let inv_b = n_pages * hd * hd;
-                let aux_b = n_pages * 3 * hd * 4;
-                let ml_b = n_pages * gpu.n_splits * gqa * 4;
-                let ov_b = ml_b * hd;
-                ctx.derived_k2v1_attn_gqa_pages_with_mode(
-                    stream,
-                    DerivedK2v1GqaShape {
-                        head_dim: hd,
-                        rows: gpu.rows_per_page,
-                        k_row_words: gpu.k_row_words,
-                        v_row_words: gpu.v_row_words,
-                        n_splits: gpu.n_splits,
-                        gqa_group: gqa,
-                        tile_g: cfg.tile_g,
-                        scale,
-                    },
-                    n_pages,
-                    false,
-                    gpu.exact_k2v1,
-                    DerivedK2v1Data {
-                        q: q_head,
-                        k_packed: gpu.k_packed.range(0, kp_b)?,
-                        k_inv8: gpu.k_inv8.range(0, inv_b)?,
-                        k_aux: gpu.k_aux.range(0, aux_b)?,
-                        v_packed: gpu.v_packed.range(0, vp_b)?,
-                        v_inv8: gpu.v_inv8.range(0, inv_b)?,
-                        v_aux: gpu.v_aux.range(0, aux_b)?,
-                        out_m: gpu.out_m.range(0, ml_b)?,
-                        out_l: gpu.out_l.range(0, ml_b)?,
-                        out_v: gpu.out_v.range(0, ov_b)?,
-                        status,
-                    },
-                )?;
-                (
-                    Some(gpu.out_m.range(0, ml_b)?),
-                    Some(gpu.out_l.range(0, ml_b)?),
-                    Some(gpu.out_v.range(0, ov_b)?),
-                    gpu.n_splits,
-                )
-            } else {
-                (None, None, None, 0)
-            };
-            ctx.derived_k2v1_merge_combine(
+        // 2. Evaluate sealed derived pages and merge all KV heads in 2 batched launches/layer
+        //    (3 launches/layer total vs 1 + 2 * hkv).
+        let pj_opt = has_gate.then_some(proj).flatten();
+        let (drv_m, drv_l, drv_v, n_splits) = if n_pages > 0 {
+            let gpu = slot
+                .gpu
+                .as_ref()
+                .ok_or_else(|| bad("missing uploaded derived batch"))?;
+            let slots = n_pages * hkv;
+            let kp_b = slots * gpu.rows_per_page * gpu.k_row_words * 4;
+            let vp_b = slots * gpu.rows_per_page * gpu.v_row_words * 4;
+            let inv_b = slots * hd * hd;
+            let aux_b = slots * 3 * hd * 4;
+            let ml_b = slots * gpu.n_splits * gqa * 4;
+            let ov_b = ml_b * hd;
+            ctx.derived_k2v1_attn_gqa_heads_with_mode(
                 stream,
-                DerivedK2v1MergeCombineShape {
+                DerivedK2v1GqaShape {
                     head_dim: hd,
+                    rows: gpu.rows_per_page,
+                    k_row_words: gpu.k_row_words,
+                    v_row_words: gpu.v_row_words,
+                    n_splits: gpu.n_splits,
                     gqa_group: gqa,
-                    n_pages,
-                    n_splits,
-                    exact_splits: ex_splits,
-                    head_base: kvh * gqa,
-                    ld: if pj_opt.is_some() { ld } else { 0 },
+                    tile_g: cfg.tile_g,
+                    scale,
                 },
-                DerivedK2v1MergeCombineData {
-                    drv_m,
-                    drv_l,
-                    drv_v,
-                    ex_m: exact.ex_m.range(kvh * ex_ml_bytes, ex_ml_bytes)?,
-                    ex_l: exact.ex_l.range(kvh * ex_ml_bytes, ex_ml_bytes)?,
-                    ex_v: exact.ex_v.range(kvh * ex_v_bytes, ex_v_bytes)?,
-                    sinks: sk_head,
-                    proj: pj_opt,
-                    out: out_head,
+                n_pages,
+                hkv,
+                false,
+                gpu.exact_k2v1,
+                DerivedK2v1Data {
+                    q: query,
+                    k_packed: gpu.k_packed.range(0, kp_b)?,
+                    k_inv8: gpu.k_inv8.range(0, inv_b)?,
+                    k_aux: gpu.k_aux.range(0, aux_b)?,
+                    v_packed: gpu.v_packed.range(0, vp_b)?,
+                    v_inv8: gpu.v_inv8.range(0, inv_b)?,
+                    v_aux: gpu.v_aux.range(0, aux_b)?,
+                    out_m: gpu.out_m.range(0, ml_b)?,
+                    out_l: gpu.out_l.range(0, ml_b)?,
+                    out_v: gpu.out_v.range(0, ov_b)?,
                     status,
                 },
             )?;
-        }
+            (
+                Some(gpu.out_m.range(0, ml_b)?),
+                Some(gpu.out_l.range(0, ml_b)?),
+                Some(gpu.out_v.range(0, ov_b)?),
+                gpu.n_splits,
+            )
+        } else {
+            (None, None, None, 0)
+        };
+        ctx.derived_k2v1_merge_combine_heads(
+            stream,
+            DerivedK2v1MergeCombineShape {
+                head_dim: hd,
+                gqa_group: gqa,
+                n_pages,
+                n_splits,
+                exact_splits: ex_splits,
+                head_base: 0,
+                ld: if pj_opt.is_some() { ld } else { 0 },
+            },
+            hkv,
+            DerivedK2v1MergeCombineData {
+                drv_m,
+                drv_l,
+                drv_v,
+                ex_m: exact.ex_m.range(0, exact.ex_m.bytes())?,
+                ex_l: exact.ex_l.range(0, exact.ex_l.bytes())?,
+                ex_v: exact.ex_v.range(0, exact.ex_v.bytes())?,
+                sinks,
+                proj: pj_opt,
+                out: attended,
+                status,
+            },
+        )?;
         Ok(true)
     }
 }
@@ -1481,9 +1458,334 @@ mod tests {
                         let s = auto_splits(sm, n_pages, gqa, 8192, 4);
                         assert!(n_pages * s * gqa <= bound);
                     }
+                    for hkv in [1usize, 3, 8] {
+                        let b_bound = tight_part_cap_batched(sm, cap, hkv, gqa, 4);
+                        for n_pages in 1..=cap {
+                            let s = auto_splits_batched(sm, n_pages, hkv, gqa, 8192, 4);
+                            assert!(n_pages * hkv * s * gqa <= b_bound);
+                        }
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn hkv_batched_matches_per_head_and_refuses_bad_shapes() {
+        if !device_present() {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda ctx");
+        let stream = ctx.new_stream().expect("stream");
+        let (hkv, gqa, hd, chunk_rows, sink_exact, n_pages) =
+            (3usize, 4usize, 64usize, 64usize, 4usize, 2usize);
+        let hq = hkv * gqa;
+        let prefill_rows = sink_exact + n_pages * chunk_rows;
+        let kv_len = prefill_rows + 5;
+        let cache_rows = kv_len + 8;
+        let ld = hq * 2 * hd;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let cfg = DerivedRuntimeConfig {
+            chunk_rows,
+            key_bits: 4,
+            value_bits: 4,
+            sink_exact,
+            tile_g: 4,
+            quota_bytes: 64 << 20,
+        };
+        let rt = DerivedRuntime::new(cfg, Some("tenant-batched"), 82);
+        let k_f16: Vec<f16> = (0..cache_rows * hkv * hd)
+            .map(|i| f16::from_f32(((i as f32 * 0.13).sin()) * 0.5))
+            .collect();
+        let v_f16: Vec<f16> = (0..cache_rows * hkv * hd)
+            .map(|i| f16::from_f32(((i as f32 * 0.17).cos()) * 0.5))
+            .collect();
+        let q_pre: Vec<f32> = (0..prefill_rows * hq * hd)
+            .map(|i| ((i as f32 * 0.23).sin()) * 0.3)
+            .collect();
+        let q_dec: Vec<f32> = (0..hq * hd)
+            .map(|i| ((i as f32 * 0.31).cos()) * 0.4)
+            .collect();
+        let sinks: Vec<f32> = (0..hq).map(|i| -0.5 + (i as f32) * 0.1).collect();
+        let proj: Vec<f32> = (0..ld).map(|i| ((i as f32 * 0.07).sin()) * 0.8).collect();
+        let k_dev = ctx.upload(&f16_bytes(&k_f16)).expect("k");
+        let v_dev = ctx.upload(&f16_bytes(&v_f16)).expect("v");
+        let qp_dev = ctx.upload(&f32_bytes(&q_pre)).expect("qp");
+        let qd_dev = ctx.upload(&f32_bytes(&q_dec)).expect("qd");
+        let sk_dev = ctx.upload(&f32_bytes(&sinks)).expect("sk");
+        let pj_dev = ctx.upload(&f32_bytes(&proj)).expect("pj");
+        let kv_len_dev = ctx.upload(&(kv_len as i32).to_le_bytes()).expect("kvl");
+        let st_dev = ctx.upload(&0u32.to_le_bytes()).expect("st");
+        let out_batched = ctx.allocate(hq * hd * 4).expect("out_b");
+        let out_per_head = ctx.allocate(hq * hd * 4).expect("out_p");
+        rt.after_prefill_chunk(
+            &ctx,
+            &stream,
+            0,
+            hq,
+            hkv,
+            hd,
+            0,
+            prefill_rows,
+            k_dev.range(0, k_dev.bytes()).expect("kr"),
+            v_dev.range(0, v_dev.bytes()).expect("vr"),
+            qp_dev.range(0, qp_dev.bytes()).expect("qpr"),
+        )
+        .expect("seal");
+        assert!(
+            rt.decode_attend_one(
+                &ctx,
+                &stream,
+                0,
+                hq,
+                hkv,
+                hd,
+                cache_rows,
+                ld,
+                scale,
+                true,
+                false,
+                Some(kv_len),
+                k_dev.range(0, k_dev.bytes()).expect("kr"),
+                v_dev.range(0, v_dev.bytes()).expect("vr"),
+                qd_dev.range(0, qd_dev.bytes()).expect("qdr"),
+                Some(pj_dev.range(0, pj_dev.bytes()).expect("pjr")),
+                Some(sk_dev.range(0, sk_dev.bytes()).expect("skr")),
+                kv_len_dev.range(0, 4).expect("kvlr"),
+                st_dev.range(0, 4).expect("str"),
+                out_batched.range(0, out_batched.bytes()).expect("obr"),
+            )
+            .expect("batched decode")
+        );
+        let mut st_b = [0u8; 4];
+        st_dev.read_at(&stream, 0, &mut st_b).expect("st_b");
+        assert_eq!(u32::from_le_bytes(st_b), 0);
+
+        let inner = rt.inner.borrow();
+        let slot = &inner.slots[&0];
+        let gpu = slot.gpu.as_ref().expect("gpu");
+        let exact = slot.exact.as_ref().expect("exact");
+        let kp_one = chunk_rows * gpu.k_row_words * 4;
+        let vp_one = chunk_rows * gpu.v_row_words * 4;
+        let inv_one = hd * hd;
+        let aux_one = 3 * hd * 4;
+        let ml_one = gpu.n_splits * gqa * 4;
+        let ov_one = ml_one * hd;
+        let ex_ml_one = exact.splits * gqa * 4;
+        let ex_v_one = ex_ml_one * hd;
+        let kp_h = ctx.allocate(n_pages * kp_one).expect("kph");
+        let vp_h = ctx.allocate(n_pages * vp_one).expect("vph");
+        let ki_h = ctx.allocate(n_pages * inv_one).expect("kih");
+        let vi_h = ctx.allocate(n_pages * inv_one).expect("vih");
+        let ka_h = ctx.allocate(n_pages * aux_one).expect("kah");
+        let va_h = ctx.allocate(n_pages * aux_one).expect("vah");
+        let om_h = ctx.allocate(n_pages * ml_one).expect("omh");
+        let ol_h = ctx.allocate(n_pages * ml_one).expect("olh");
+        let ov_h = ctx.allocate(n_pages * ov_one).expect("ovh");
+        let gqa_shape = DerivedK2v1GqaShape {
+            head_dim: hd,
+            rows: chunk_rows,
+            k_row_words: gpu.k_row_words,
+            v_row_words: gpu.v_row_words,
+            n_splits: gpu.n_splits,
+            gqa_group: gqa,
+            tile_g: cfg.tile_g,
+            scale,
+        };
+        for kvh in 0..hkv {
+            for p in 0..n_pages {
+                let s_idx = p * hkv + kvh;
+                ctx.copy_device(
+                    &stream,
+                    gpu.k_packed.range(s_idx * kp_one, kp_one).expect("s"),
+                    kp_h.range(p * kp_one, kp_one).expect("d"),
+                )
+                .expect("ckp");
+                ctx.copy_device(
+                    &stream,
+                    gpu.v_packed.range(s_idx * vp_one, vp_one).expect("s"),
+                    vp_h.range(p * vp_one, vp_one).expect("d"),
+                )
+                .expect("cvp");
+                ctx.copy_device(
+                    &stream,
+                    gpu.k_inv8.range(s_idx * inv_one, inv_one).expect("s"),
+                    ki_h.range(p * inv_one, inv_one).expect("d"),
+                )
+                .expect("cki");
+                ctx.copy_device(
+                    &stream,
+                    gpu.v_inv8.range(s_idx * inv_one, inv_one).expect("s"),
+                    vi_h.range(p * inv_one, inv_one).expect("d"),
+                )
+                .expect("cvi");
+                ctx.copy_device(
+                    &stream,
+                    gpu.k_aux.range(s_idx * aux_one, aux_one).expect("s"),
+                    ka_h.range(p * aux_one, aux_one).expect("d"),
+                )
+                .expect("cka");
+                ctx.copy_device(
+                    &stream,
+                    gpu.v_aux.range(s_idx * aux_one, aux_one).expect("s"),
+                    va_h.range(p * aux_one, aux_one).expect("d"),
+                )
+                .expect("cva");
+            }
+            ctx.derived_k2v1_attn_gqa_pages_with_mode(
+                &stream,
+                gqa_shape,
+                n_pages,
+                false,
+                false,
+                DerivedK2v1Data {
+                    q: qd_dev.range(kvh * gqa * hd * 4, gqa * hd * 4).expect("q"),
+                    k_packed: kp_h.range(0, n_pages * kp_one).expect("kp"),
+                    k_inv8: ki_h.range(0, n_pages * inv_one).expect("ki"),
+                    k_aux: ka_h.range(0, n_pages * aux_one).expect("ka"),
+                    v_packed: vp_h.range(0, n_pages * vp_one).expect("vp"),
+                    v_inv8: vi_h.range(0, n_pages * inv_one).expect("vi"),
+                    v_aux: va_h.range(0, n_pages * aux_one).expect("va"),
+                    out_m: om_h.range(0, n_pages * ml_one).expect("om"),
+                    out_l: ol_h.range(0, n_pages * ml_one).expect("ol"),
+                    out_v: ov_h.range(0, n_pages * ov_one).expect("ov"),
+                    status: st_dev.range(0, 4).expect("st"),
+                },
+            )
+            .expect("per-head gqa");
+            ctx.derived_k2v1_merge_combine(
+                &stream,
+                DerivedK2v1MergeCombineShape {
+                    head_dim: hd,
+                    gqa_group: gqa,
+                    n_pages,
+                    n_splits: gpu.n_splits,
+                    exact_splits: exact.splits,
+                    head_base: kvh * gqa,
+                    ld,
+                },
+                DerivedK2v1MergeCombineData {
+                    drv_m: Some(om_h.range(0, n_pages * ml_one).expect("dm")),
+                    drv_l: Some(ol_h.range(0, n_pages * ml_one).expect("dl")),
+                    drv_v: Some(ov_h.range(0, n_pages * ov_one).expect("dv")),
+                    ex_m: exact.ex_m.range(kvh * ex_ml_one, ex_ml_one).expect("em"),
+                    ex_l: exact.ex_l.range(kvh * ex_ml_one, ex_ml_one).expect("el"),
+                    ex_v: exact.ex_v.range(kvh * ex_v_one, ex_v_one).expect("ev"),
+                    sinks: Some(sk_dev.range(kvh * gqa * 4, gqa * 4).expect("sk")),
+                    proj: Some(pj_dev.range(0, pj_dev.bytes()).expect("pj")),
+                    out: out_per_head
+                        .range(kvh * gqa * hd * 4, gqa * hd * 4)
+                        .expect("op"),
+                    status: st_dev.range(0, 4).expect("st"),
+                },
+            )
+            .expect("per-head merge");
+        }
+        let mut b_bytes = vec![0u8; hq * hd * 4];
+        let mut p_bytes = vec![0u8; hq * hd * 4];
+        out_batched.read_at(&stream, 0, &mut b_bytes).expect("rb");
+        out_per_head.read_at(&stream, 0, &mut p_bytes).expect("rp");
+        assert_eq!(
+            b_bytes, p_bytes,
+            "batched hkv={hkv} must match per-head bit-exact"
+        );
+
+        // Refusal checks (returned as host Err before launch; status remains 0).
+        let dummy_data = || DerivedK2v1Data {
+            q: qd_dev.range(0, qd_dev.bytes()).expect("q"),
+            k_packed: gpu.k_packed.range(0, kp_one).expect("kp"),
+            k_inv8: gpu.k_inv8.range(0, inv_one).expect("ki"),
+            k_aux: gpu.k_aux.range(0, aux_one).expect("ka"),
+            v_packed: gpu.v_packed.range(0, vp_one).expect("vp"),
+            v_inv8: gpu.v_inv8.range(0, inv_one).expect("vi"),
+            v_aux: gpu.v_aux.range(0, aux_one).expect("va"),
+            out_m: gpu.out_m.range(0, ml_one).expect("om"),
+            out_l: gpu.out_l.range(0, ml_one).expect("ol"),
+            out_v: gpu.out_v.range(0, ov_one).expect("ov"),
+            status: st_dev.range(0, 4).expect("st"),
+        };
+        assert!(
+            ctx.derived_k2v1_attn_gqa_heads_with_mode(
+                &stream,
+                gqa_shape,
+                1,
+                2,
+                true,
+                false,
+                dummy_data()
+            )
+            .is_err()
+        );
+        assert!(
+            ctx.derived_k2v1_attn_gqa_heads_with_mode(
+                &stream,
+                gqa_shape,
+                21_846,
+                3,
+                false,
+                false,
+                dummy_data()
+            )
+            .is_err()
+        );
+        assert!(
+            ctx.derived_k2v1_attn_gqa_heads_with_mode(
+                &stream,
+                DerivedK2v1GqaShape {
+                    k_row_words: 33,
+                    ..gqa_shape
+                },
+                1,
+                1,
+                false,
+                true,
+                dummy_data()
+            )
+            .is_err()
+        );
+        assert!(
+            ctx.derived_k2v1_attn_gqa_heads_with_mode(
+                &stream,
+                DerivedK2v1GqaShape {
+                    v_row_words: 33,
+                    ..gqa_shape
+                },
+                1,
+                1,
+                false,
+                true,
+                dummy_data()
+            )
+            .is_err()
+        );
+        assert!(
+            ctx.derived_k2v1_merge_combine_heads(
+                &stream,
+                DerivedK2v1MergeCombineShape {
+                    head_dim: hd,
+                    gqa_group: gqa,
+                    n_pages: 0,
+                    n_splits: 0,
+                    exact_splits: exact.splits,
+                    head_base: 0,
+                    ld: ld - 1
+                },
+                hkv,
+                DerivedK2v1MergeCombineData {
+                    drv_m: None,
+                    drv_l: None,
+                    drv_v: None,
+                    ex_m: exact.ex_m.range(0, exact.ex_m.bytes()).expect("em"),
+                    ex_l: exact.ex_l.range(0, exact.ex_l.bytes()).expect("el"),
+                    ex_v: exact.ex_v.range(0, exact.ex_v.bytes()).expect("ev"),
+                    sinks: None,
+                    proj: Some(pj_dev.range(0, ld * 4).expect("pj")),
+                    out: out_batched.range(0, out_batched.bytes()).expect("ob"),
+                    status: st_dev.range(0, 4).expect("st"),
+                },
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1659,20 +1961,32 @@ mod tests {
             }
             (codes, gain)
         };
+        let gpu = slot.gpu.as_ref().expect("gpu batch");
         for kvh in 0..hkv {
-            let gpu = slot.heads[kvh].gpu.as_ref().expect("gpu batch");
             let mut k_raw = vec![0u8; cfg.chunk_rows * gpu.k_row_words * 4];
             let mut v_raw = vec![0u8; cfg.chunk_rows * gpu.v_row_words * 4];
             let mut k_inv_raw = vec![0u8; hd * hd];
             let mut v_inv_raw = vec![0u8; hd * hd];
             let mut k_aux_raw = vec![0u8; 3 * hd * 4];
             let mut v_aux_raw = vec![0u8; 3 * hd * 4];
-            gpu.k_packed.read_at(&stream, 0, &mut k_raw).expect("kp");
-            gpu.v_packed.read_at(&stream, 0, &mut v_raw).expect("vp");
-            gpu.k_inv8.read_at(&stream, 0, &mut k_inv_raw).expect("ki");
-            gpu.v_inv8.read_at(&stream, 0, &mut v_inv_raw).expect("vi");
-            gpu.k_aux.read_at(&stream, 0, &mut k_aux_raw).expect("ka");
-            gpu.v_aux.read_at(&stream, 0, &mut v_aux_raw).expect("va");
+            gpu.k_packed
+                .read_at(&stream, kvh * k_raw.len(), &mut k_raw)
+                .expect("kp");
+            gpu.v_packed
+                .read_at(&stream, kvh * v_raw.len(), &mut v_raw)
+                .expect("vp");
+            gpu.k_inv8
+                .read_at(&stream, kvh * k_inv_raw.len(), &mut k_inv_raw)
+                .expect("ki");
+            gpu.v_inv8
+                .read_at(&stream, kvh * v_inv_raw.len(), &mut v_inv_raw)
+                .expect("vi");
+            gpu.k_aux
+                .read_at(&stream, kvh * k_aux_raw.len(), &mut k_aux_raw)
+                .expect("ka");
+            gpu.v_aux
+                .read_at(&stream, kvh * v_aux_raw.len(), &mut v_aux_raw)
+                .expect("va");
             let k_inv8: Vec<i8> = k_inv_raw.into_iter().map(|b| b as i8).collect();
             let v_inv8: Vec<i8> = v_inv_raw.into_iter().map(|b| b as i8).collect();
             let k_aux = bytes_to_f32(&k_aux_raw);
@@ -1820,7 +2134,7 @@ mod tests {
             .expect("grow 4 -> 5 pages");
         assert_eq!(rt_grow.sealed_pages(0), 5);
         assert_eq!(
-            rt_grow.inner.borrow().slots[&0].heads[0]
+            rt_grow.inner.borrow().slots[&0]
                 .gpu
                 .as_ref()
                 .expect("gpu")
@@ -1846,17 +2160,17 @@ mod tests {
             )
             .expect("burst seal 0 -> 5 pages");
         assert_eq!(rt_burst.sealed_pages(0), 5);
-        let aux_bytes_all = 5 * 3 * hd * 4;
+        let aux_bytes_all = 5 * hkv * 3 * hd * 4;
         let mut grow_aux = vec![0u8; aux_bytes_all];
         let mut burst_aux = vec![0u8; aux_bytes_all];
-        rt_grow.inner.borrow().slots[&0].heads[0]
+        rt_grow.inner.borrow().slots[&0]
             .gpu
             .as_ref()
             .expect("grow gpu")
             .k_aux
             .read_at(&stream, 0, &mut grow_aux)
             .expect("read grow aux");
-        rt_burst.inner.borrow().slots[&0].heads[0]
+        rt_burst.inner.borrow().slots[&0]
             .gpu
             .as_ref()
             .expect("burst gpu")
@@ -1866,13 +2180,19 @@ mod tests {
         let g_f = bytes_to_f32(&grow_aux);
         let b_f = bytes_to_f32(&burst_aux);
         for p_idx in 0..4 {
-            let mu_slice = &b_f[p_idx * 3 * hd + hd..p_idx * 3 * hd + 2 * hd];
-            let g_mu = &g_f[p_idx * 3 * hd + hd..p_idx * 3 * hd + 2 * hd];
-            assert!(
-                mu_slice.iter().any(|&v| v != 0.0) && mu_slice.iter().all(|v| v.is_finite()),
-                "burst page {p_idx} lost mu on growth"
-            );
-            assert_eq!(mu_slice, g_mu, "burst page {p_idx} mu mismatch vs grow");
+            for kvh in 0..hkv {
+                let off = (p_idx * hkv + kvh) * 3 * hd;
+                let mu_slice = &b_f[off + hd..off + 2 * hd];
+                let g_mu = &g_f[off + hd..off + 2 * hd];
+                assert!(
+                    mu_slice.iter().any(|&v| v != 0.0) && mu_slice.iter().all(|v| v.is_finite()),
+                    "burst page {p_idx} kvh {kvh} lost mu on growth"
+                );
+                assert_eq!(
+                    mu_slice, g_mu,
+                    "burst page {p_idx} kvh {kvh} mu mismatch vs grow"
+                );
+            }
         }
     }
 }

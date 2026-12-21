@@ -448,6 +448,7 @@ struct GqaArgs {
     float *out_v;
     int *status;
     int head_dim, rows, k_row_words, v_row_words, n_splits, gqa_group, n_pages, table_shared;
+    int n_kv_head;
     float scale;
 };
 
@@ -469,8 +470,10 @@ __global__ void __launch_bounds__(kThreads, (kTileG == 2 ? 3 : (kTileG == 4 ? 2 
 derived_k2v1_attn_gqa_k(GqaArgs a) {
     const int split = blockIdx.x;
     const int g_base = blockIdx.y * kTileG;
-    const int page = blockIdx.z;
-    if (page >= a.n_pages) return;
+    const int H = (a.n_kv_head > 1) ? a.n_kv_head : 1;
+    const int slot_idx = blockIdx.z;
+    if ((long long)slot_idx >= (long long)a.n_pages * (long long)H) return;
+    const int kvh = (H > 1) ? (slot_idx % H) : 0;
     const int g_cnt = min(a.gqa_group - g_base, kTileG);
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -479,19 +482,20 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
     const int D4 = D >> 2;
     const int steps = D >> 5;
 
+    a.q += (size_t)kvh * (size_t)a.gqa_group * (size_t)D;
     const size_t k_page_words = (size_t)a.rows * (size_t)a.k_row_words;
     const size_t v_page_words = (size_t)a.rows * (size_t)a.v_row_words;
-    a.k_packed += (size_t)page * k_page_words;
-    a.v_packed += (size_t)page * v_page_words;
+    a.k_packed += (size_t)slot_idx * k_page_words;
+    a.v_packed += (size_t)slot_idx * v_page_words;
     if (a.table_shared == 0) {
         const size_t inv_stride = (size_t)D * (size_t)D;
         const size_t aux_stride = 3u * (size_t)D;
-        a.k_inv8 += (size_t)page * inv_stride;
-        a.v_inv8 += (size_t)page * inv_stride;
-        a.k_aux += (size_t)page * aux_stride;
-        a.v_aux += (size_t)page * aux_stride;
+        a.k_inv8 += (size_t)slot_idx * inv_stride;
+        a.v_inv8 += (size_t)slot_idx * inv_stride;
+        a.k_aux += (size_t)slot_idx * aux_stride;
+        a.v_aux += (size_t)slot_idx * aux_stride;
     }
-    const size_t page_ml_base = (size_t)page * (size_t)a.gqa_group * (size_t)a.n_splits;
+    const size_t page_ml_base = (size_t)slot_idx * (size_t)a.gqa_group * (size_t)a.n_splits;
     a.out_m += page_ml_base;
     a.out_l += page_ml_base;
     a.out_v += page_ml_base * (size_t)D;
@@ -1770,17 +1774,20 @@ struct MergeCombineArgs {
     const float *proj;
     float *out;
     int *status;
-    int head_dim, gqa_group, n_pages, n_splits, exact_splits, head_base, ld;
+    int head_dim, gqa_group, n_pages, n_splits, exact_splits, head_base, ld, n_kv_head;
 };
 
 __global__ void derived_k2v1_merge_combine_k(MergeCombineArgs a) {
     const size_t g = (size_t)blockIdx.x;
     const size_t d_tile = (size_t)blockIdx.y;
+    const size_t kvh = (size_t)blockIdx.z;
     const size_t D = (size_t)a.head_dim;
     const size_t G = (size_t)a.gqa_group;
+    const size_t H = (a.n_kv_head > 1) ? (size_t)a.n_kv_head : 1u;
     const size_t S = (size_t)a.n_splits;
     const size_t E = (size_t)a.exact_splits;
-    if (g >= G || d_tile * 32u >= D) return;
+    if (kvh >= H || g >= G || d_tile * 32u >= D) return;
+    const size_t hg = kvh * G + g;
     const size_t drv_parts = (size_t)a.n_pages * S;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -1793,21 +1800,21 @@ __global__ void derived_k2v1_merge_combine_k(MergeCombineArgs a) {
     __shared__ float s_w[kThreads];
     __shared__ float m_max_s, inv_l_s;
 
-    const float sink_logit = (a.sinks != NULL) ? a.sinks[g] : -INFINITY;
+    const float sink_logit = (a.sinks != NULL) ? a.sinks[hg] : -INFINITY;
     const bool has_sink = isfinite(sink_logit);
     int bad = (isnan(sink_logit) || sink_logit == INFINITY) ? 1 : 0;
 
-    const size_t ml_page_gap = (G - 1u) * S;
+    const size_t ml_page_gap = (H * G - 1u) * S;
     const size_t v_page_gap = ml_page_gap * D;
     const size_t v_step = (size_t)kWarps * D;
-    const size_t ex_ml_base = g * E;
+    const size_t ex_ml_base = hg * E;
     const size_t ex_v_base = ex_ml_base * D;
 
     float m_loc = -INFINITY;
     if (drv_parts > 0u && (size_t)tid < drv_parts) {
         size_t p_cur = (size_t)tid / S;
         size_t s_cur = (size_t)tid - p_cur * S;
-        size_t off = (p_cur * G + g) * S + s_cur;
+        size_t off = ((p_cur * H + kvh) * G + g) * S + s_cur;
         for (size_t idx = (size_t)tid; idx < drv_parts; idx += (size_t)kThreads) {
             const float m = a.drv_m[off];
             const float l = a.drv_l[off];
@@ -1861,7 +1868,7 @@ __global__ void derived_k2v1_merge_combine_k(MergeCombineArgs a) {
     if (drv_parts > 0u && (size_t)tid < drv_parts) {
         size_t p_cur = (size_t)tid / S;
         size_t s_cur = (size_t)tid - p_cur * S;
-        size_t off = (p_cur * G + g) * S + s_cur;
+        size_t off = ((p_cur * H + kvh) * G + g) * S + s_cur;
         for (size_t idx = (size_t)tid; idx < drv_parts; idx += (size_t)kThreads) {
             const float l = a.drv_l[off];
             if (l > 0.f) l_loc += l * expf(a.drv_m[off] - m_max);
@@ -1905,7 +1912,7 @@ __global__ void derived_k2v1_merge_combine_k(MergeCombineArgs a) {
     if (drv_parts > 0u) {
         size_t w_p = (size_t)tid / S;
         size_t w_s = (size_t)tid - w_p * S;
-        size_t w_off = (w_p * G + g) * S + w_s;
+        size_t w_off = ((w_p * H + kvh) * G + g) * S + w_s;
         for (size_t base = 0u; base < drv_parts; base += (size_t)kThreads) {
             const size_t idx = base + (size_t)tid;
             float w = 0.f;
@@ -1928,7 +1935,7 @@ __global__ void derived_k2v1_merge_combine_k(MergeCombineArgs a) {
             if (d < D && warp < chunk) {
                 size_t p_cur = (base + (size_t)warp) / S;
                 size_t s_cur = (base + (size_t)warp) - p_cur * S;
-                const float *v_ptr = a.drv_v + ((p_cur * G + g) * S + s_cur) * D + d;
+                const float *v_ptr = a.drv_v + (((p_cur * H + kvh) * G + g) * S + s_cur) * D + d;
                 for (int k = warp; k < chunk; k += kWarps) {
                     const float w_k = s_w[k];
                     if (w_k > 0.f) {
@@ -1977,7 +1984,7 @@ __global__ void derived_k2v1_merge_combine_k(MergeCombineArgs a) {
         for (int w = 0; w < kWarps; ++w) sum += warp_v[w][lane];
         res = sum * inv_l;
         if (a.proj != NULL) {
-            const float gate = a.proj[(size_t)(a.head_base + (int)g) * (2u * D) + D + d];
+            const float gate = a.proj[(size_t)(a.head_base + (int)hg) * (2u * D) + D + d];
             if (!isfinite(gate)) {
                 bad = 1;
             } else {
@@ -1990,12 +1997,12 @@ __global__ void derived_k2v1_merge_combine_k(MergeCombineArgs a) {
         if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
         return;
     }
-    if (warp == 0 && d < D) a.out[g * D + d] = res;
+    if (warp == 0 && d < D) a.out[hg * D + d] = res;
 }
 
 template <bool kExactK2V1>
-static int launch_gqa_impl(const inference_cuda_derived_k2v1_attn_gqa_args *in, void *stream,
-                           int *out_stage) {
+static int launch_gqa_common(const inference_cuda_derived_k2v1_attn_gqa_args *in, int n_kv_head,
+                             void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         if (in == NULL || in->q == NULL || in->k_packed == NULL || in->k_inv8 == NULL ||
@@ -2011,8 +2018,10 @@ static int launch_gqa_impl(const inference_cuda_derived_k2v1_attn_gqa_args *in, 
             in->rows < 1 || in->k_row_words < 1 || in->v_row_words < 2 || in->n_splits < 1 ||
             in->n_splits > kMaxSplits || in->n_splits > in->rows || in->gqa_group < 1 ||
             in->gqa_group > 16 || (in->tile_g != 2 && in->tile_g != 4 && in->tile_g != 8) ||
-            in->n_pages < 1 || in->n_pages > 65535 ||
+            in->n_pages < 1 || in->n_pages > 65535 || n_kv_head < 1 || n_kv_head > 65535 ||
+            (long long)in->n_pages * (long long)n_kv_head > 65535LL ||
             (in->table_shared != 0 && in->table_shared != 1) ||
+            (n_kv_head > 1 && in->table_shared != 0) ||
             (kExactK2V1 && (in->k_row_words > kWarp || in->v_row_words > kWarp)) ||
             !isfinite(in->scale) || !(in->scale > 0.f)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
@@ -2037,9 +2046,10 @@ static int launch_gqa_impl(const inference_cuda_derived_k2v1_attn_gqa_args *in, 
         a.gqa_group = in->gqa_group;
         a.n_pages = in->n_pages;
         a.table_shared = in->table_shared;
+        a.n_kv_head = n_kv_head;
         a.scale = in->scale;
         const int g_tiles = (in->gqa_group + in->tile_g - 1) / in->tile_g;
-        const dim3 grid(in->n_splits, g_tiles, in->n_pages);
+        const dim3 grid(in->n_splits, g_tiles, in->n_pages * n_kv_head);
         Failure failure;
         if (in->tile_g == 2) {
             derived_k2v1_attn_gqa_k<2, kExactK2V1><<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
@@ -2056,14 +2066,41 @@ static int launch_gqa_impl(const inference_cuda_derived_k2v1_attn_gqa_args *in, 
     }
 }
 
+template <bool kExactK2V1>
+static int launch_gqa_heads_impl(const inference_cuda_derived_k2v1_attn_gqa_heads_args *in,
+                                 void *stream, int *out_stage) {
+    if (in == NULL || in->pad != 0) {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        return INFERENCE_CUDA_INVALID_ARGUMENT;
+    }
+    inference_cuda_derived_k2v1_attn_gqa_args base = {
+        in->q,           in->k_packed,   in->k_inv8, in->k_aux,   in->v_packed,
+        in->v_inv8,      in->v_aux,      in->out_m,  in->out_l,   in->out_v,
+        in->status,      in->head_dim,   in->rows,   in->k_row_words, in->v_row_words,
+        in->n_splits,    in->gqa_group,  in->tile_g, in->n_pages, in->table_shared,
+        in->scale,
+    };
+    return launch_gqa_common<kExactK2V1>(&base, in->n_kv_head, stream, out_stage);
+}
+
 extern "C" int inference_cuda_derived_k2v1_attn_gqa_launch(
     const inference_cuda_derived_k2v1_attn_gqa_args *in, void *stream, int *out_stage) {
-    return launch_gqa_impl<false>(in, stream, out_stage);
+    return launch_gqa_common<false>(in, 1, stream, out_stage);
 }
 
 extern "C" int inference_cuda_derived_k2v1_attn_gqa_exact_launch(
     const inference_cuda_derived_k2v1_attn_gqa_args *in, void *stream, int *out_stage) {
-    return launch_gqa_impl<true>(in, stream, out_stage);
+    return launch_gqa_common<true>(in, 1, stream, out_stage);
+}
+
+extern "C" int inference_cuda_derived_k2v1_attn_gqa_heads_launch(
+    const inference_cuda_derived_k2v1_attn_gqa_heads_args *in, void *stream, int *out_stage) {
+    return launch_gqa_heads_impl<false>(in, stream, out_stage);
+}
+
+extern "C" int inference_cuda_derived_k2v1_attn_gqa_heads_exact_launch(
+    const inference_cuda_derived_k2v1_attn_gqa_heads_args *in, void *stream, int *out_stage) {
+    return launch_gqa_heads_impl<true>(in, stream, out_stage);
 }
 
 extern "C" int inference_cuda_derived_k2v1_merge_launch(
@@ -2151,8 +2188,8 @@ extern "C" int inference_cuda_derived_exact_tail_launch(
     }
 }
 
-extern "C" int inference_cuda_derived_k2v1_merge_combine_launch(
-    const inference_cuda_derived_k2v1_merge_combine_args *in, void *stream, int *out_stage) {
+static int launch_merge_combine_common(const inference_cuda_derived_k2v1_merge_combine_args *in,
+                                       int n_kv_head, void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         if (in == NULL || in->ex_m == NULL || in->ex_l == NULL || in->ex_v == NULL ||
@@ -2162,8 +2199,9 @@ extern "C" int inference_cuda_derived_k2v1_merge_combine_launch(
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         if (in->head_dim < kWarp || in->head_dim > kMaxDim || (in->head_dim % kWarp) != 0 ||
-            in->gqa_group < 1 || in->gqa_group > 16 || in->n_pages < 0 ||
-            in->exact_splits < 1 || in->exact_splits > kMaxExactSplits || in->pad != 0) {
+            in->gqa_group < 1 || in->gqa_group > 16 || n_kv_head < 1 || n_kv_head > 65535 ||
+            in->n_pages < 0 || in->exact_splits < 1 || in->exact_splits > kMaxExactSplits ||
+            in->pad != 0) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         if (in->n_pages == 0) {
@@ -2184,8 +2222,9 @@ extern "C" int inference_cuda_derived_k2v1_merge_combine_launch(
             if (!aligned_to(in->proj, 4) || in->head_base < 0) {
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
             }
-            const long long need_ld = ((long long)in->head_base + (long long)in->gqa_group) * 2LL *
-                                      (long long)in->head_dim;
+            const long long need_ld =
+                ((long long)in->head_base + (long long)n_kv_head * (long long)in->gqa_group) * 2LL *
+                (long long)in->head_dim;
             if ((long long)in->ld < need_ld) {
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
             }
@@ -2208,7 +2247,8 @@ extern "C" int inference_cuda_derived_k2v1_merge_combine_launch(
         a.exact_splits = in->exact_splits;
         a.head_base = in->head_base;
         a.ld = in->ld;
-        const dim3 grid(in->gqa_group, in->head_dim / kWarp);
+        a.n_kv_head = n_kv_head;
+        const dim3 grid(in->gqa_group, in->head_dim / kWarp, n_kv_head);
         Failure failure;
         derived_k2v1_merge_combine_k<<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
@@ -2217,6 +2257,26 @@ extern "C" int inference_cuda_derived_k2v1_merge_combine_launch(
     } catch (...) {
         return INFERENCE_CUDA_NATIVE_EXCEPTION;
     }
+}
+
+extern "C" int inference_cuda_derived_k2v1_merge_combine_launch(
+    const inference_cuda_derived_k2v1_merge_combine_args *in, void *stream, int *out_stage) {
+    return launch_merge_combine_common(in, 1, stream, out_stage);
+}
+
+extern "C" int inference_cuda_derived_k2v1_merge_combine_heads_launch(
+    const inference_cuda_derived_k2v1_merge_combine_heads_args *in, void *stream, int *out_stage) {
+    if (in == NULL || in->pad0 != 0 || in->pad1 != 0) {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        return INFERENCE_CUDA_INVALID_ARGUMENT;
+    }
+    inference_cuda_derived_k2v1_merge_combine_args base = {
+        in->drv_m,        in->drv_l,      in->drv_v,     in->ex_m,   in->ex_l,
+        in->ex_v,         in->sinks,      in->proj,      in->out,    in->status,
+        in->head_dim,     in->gqa_group,  in->n_pages,   in->n_splits,
+        in->exact_splits, in->head_base,  in->ld,        0,
+    };
+    return launch_merge_combine_common(&base, in->n_kv_head, stream, out_stage);
 }
 
 namespace {
