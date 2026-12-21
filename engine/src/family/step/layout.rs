@@ -43,6 +43,9 @@ pub(crate) enum RecurrentKind {
     /// Gated DeltaNet with a short causal convolution ring (`"convolution"`) and per-head
     /// recurrent state matrix (`"deltanet"`).
     DeltaNet,
+    /// Gated DeltaProduct recurrent mixer with a short causal convolution ring (`"convolution"`)
+    /// and per-head Householder recurrent state matrix (`"deltaproduct"`).
+    DeltaProduct,
     /// State-space mixer (e.g. Mamba-2) with a short causal convolution ring (`"convolution"`)
     /// and state-space matrix (`"mamba"`).
     Mamba,
@@ -55,7 +58,7 @@ impl RecurrentKind {
     /// Disk manifest role tag for the convolution ring buffer.
     pub(crate) const fn ring_role_kind(self) -> &'static str {
         match self {
-            Self::DeltaNet | Self::Mamba | Self::Conv => "convolution",
+            Self::DeltaNet | Self::DeltaProduct | Self::Mamba | Self::Conv => "convolution",
         }
     }
 
@@ -63,6 +66,7 @@ impl RecurrentKind {
     pub(crate) const fn record_role_kind(self) -> &'static str {
         match self {
             Self::DeltaNet => FIXED_STATE_KIND,
+            Self::DeltaProduct => "deltaproduct",
             Self::Mamba => "mamba",
             Self::Conv => "convolution",
         }
@@ -72,6 +76,7 @@ impl RecurrentKind {
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::DeltaNet => "deltanet",
+            Self::DeltaProduct => "deltaproduct",
             Self::Mamba => "mamba",
             Self::Conv => "conv",
         }

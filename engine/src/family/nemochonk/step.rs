@@ -10,9 +10,15 @@
 use crate::{
     EngError,
     family::{
+        kv_disk::RecurrenceDescriptor,
+        kv_format::{KvFormat, KvRowShape},
         math::{delta_rule, dot, dot64, rms_plain, sigmoid, silu, softplus},
         project::{Projector, nemo::NemoProjector},
         session::{Kept, TokenStepper},
+        step::{
+            layout::{PositionEncoding, QsaIndexerSpec, RecurrentKind},
+            snapshot::{SnapshotShape, VisitSnapshotShape},
+        },
     },
 };
 
@@ -314,17 +320,23 @@ impl TokenStepper for Step {
         let mut part = Vec::new();
         part.try_reserve_exact(usize::try_from(bytes).unwrap_or(usize::MAX))
             .map_err(|error| EngError::MemoryPlan(error.to_string()))?;
+        // Canonical SnapshotShape order: all GDP conv rings, all GDP recurrent matrices,
+        // then per sparse block (keys, values, indexer_keys).
         for block in &self.state.blocks {
-            match block {
-                BlockState::Gdp(gdp) => {
-                    push_f32s(&mut part, &gdp.conv);
-                    push_f32s(&mut part, &gdp.recurrent);
-                }
-                BlockState::Sparse(sparse) => {
-                    push_f32s(&mut part, &sparse.keys);
-                    push_f32s(&mut part, &sparse.values);
-                    push_f32s(&mut part, &sparse.indexer_keys);
-                }
+            if let BlockState::Gdp(gdp) = block {
+                push_f32s(&mut part, &gdp.conv);
+            }
+        }
+        for block in &self.state.blocks {
+            if let BlockState::Gdp(gdp) = block {
+                push_f32s(&mut part, &gdp.recurrent);
+            }
+        }
+        for block in &self.state.blocks {
+            if let BlockState::Sparse(sparse) = block {
+                push_f32s(&mut part, &sparse.keys);
+                push_f32s(&mut part, &sparse.values);
+                push_f32s(&mut part, &sparse.indexer_keys);
             }
         }
         Ok(Kept {
@@ -335,37 +347,47 @@ impl TokenStepper for Step {
 
     fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
         let geometry = self.weights.geometry();
-        if kept.parts.len() != 1 {
-            return Err(EngError::Checkpoint(format!(
-                "nemochonk: kept state has {} parts, expected 1",
-                kept.parts.len()
-            )));
-        }
         if kept.rows > geometry.context {
             return Err(EngError::Checkpoint(format!(
                 "nemochonk: kept position {} exceeds declared context {}",
                 kept.rows, geometry.context
             )));
         }
-        let bytes = &kept.parts[0];
-        let mut cursor = 0usize;
+        let mut cursor = PartCursor::new(&kept.parts);
+        let conv_len = geometry.conv_dim() * (CONV_KERNEL - 1);
+        let rec_len = geometry.inner() * geometry.qk_head_dim;
+        let gdp_count = self
+            .state
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, BlockState::Gdp(_)))
+            .count();
+        let mut convs = Vec::with_capacity(gdp_count);
+        for _ in 0..gdp_count {
+            convs.push(cursor.take_f32s(conv_len)?);
+        }
+        let mut recs = Vec::with_capacity(gdp_count);
+        for _ in 0..gdp_count {
+            recs.push(cursor.take_f32s(rec_len)?);
+        }
+        let mut convs = convs.into_iter();
+        let mut recs = recs.into_iter();
         let mut blocks = Vec::with_capacity(self.state.blocks.len());
         for block in &self.state.blocks {
             match block {
                 BlockState::Gdp(_) => {
-                    let conv_len = geometry.conv_dim() * (CONV_KERNEL - 1);
-                    let rec_len = geometry.inner() * geometry.qk_head_dim;
-                    let conv = take_f32s(bytes, &mut cursor, conv_len)?;
-                    let recurrent = take_f32s(bytes, &mut cursor, rec_len)?;
-                    blocks.push(BlockState::Gdp(GdpState { conv, recurrent }));
+                    blocks.push(BlockState::Gdp(GdpState {
+                        conv: convs.next().expect("gdp conv count matches"),
+                        recurrent: recs.next().expect("gdp recurrent count matches"),
+                    }));
                 }
                 BlockState::Sparse(_) => {
                     let kv_row = geometry.kv_heads * geometry.head_dim;
                     let len = kept.rows.checked_mul(kv_row).ok_or_else(|| {
                         EngError::Checkpoint("nemochonk: kept KV size overflows".into())
                     })?;
-                    let keys = take_f32s(bytes, &mut cursor, len)?;
-                    let values = take_f32s(bytes, &mut cursor, len)?;
+                    let keys = cursor.take_f32s(len)?;
+                    let values = cursor.take_f32s(len)?;
                     let indexer_len =
                         kept.rows
                             .checked_mul(geometry.dsa_head_dim)
@@ -374,7 +396,7 @@ impl TokenStepper for Step {
                                     "nemochonk: kept indexer size overflows".into(),
                                 )
                             })?;
-                    let indexer_keys = take_f32s(bytes, &mut cursor, indexer_len)?;
+                    let indexer_keys = cursor.take_f32s(indexer_len)?;
                     blocks.push(BlockState::Sparse(SparseState {
                         keys,
                         values,
@@ -383,10 +405,10 @@ impl TokenStepper for Step {
                 }
             }
         }
-        if cursor != bytes.len() {
+        let trailing = cursor.remaining();
+        if trailing != 0 {
             return Err(EngError::Checkpoint(format!(
-                "nemochonk: kept state has {} trailing bytes",
-                bytes.len() - cursor
+                "nemochonk: kept state has {trailing} trailing bytes"
             )));
         }
         self.state.blocks = blocks;
@@ -925,28 +947,126 @@ pub(crate) fn state_bytes_at(geometry: &Geometry, positions: usize) -> u64 {
         .saturating_mul(4)
 }
 
+/// Canonical `step-state-v2` snapshot descriptor matching [`Step::keep`] and [`Step::put_back`].
+pub(crate) fn snapshot_shape(geometry: &Geometry) -> Result<SnapshotShape, EngError> {
+    let gdp_count = geometry
+        .blocks
+        .iter()
+        .filter(|plan| plan.mixer == super::MixerKind::Gdp)
+        .count();
+    let ring_per_block = geometry
+        .conv_dim()
+        .checked_mul(CONV_KERNEL - 1)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| EngError::MemoryPlan("nemochonk: conv ring bytes overflow".into()))?;
+    let rec_per_block = geometry
+        .inner()
+        .checked_mul(geometry.qk_head_dim)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| EngError::MemoryPlan("nemochonk: recurrent bytes overflow".into()))?;
+    let ring_bytes = gdp_count
+        .checked_mul(ring_per_block)
+        .ok_or_else(|| EngError::MemoryPlan("nemochonk: total conv ring bytes overflow".into()))?;
+    let record_bytes = gdp_count
+        .checked_mul(rec_per_block)
+        .ok_or_else(|| EngError::MemoryPlan("nemochonk: total recurrent bytes overflow".into()))?;
+    let ring = (ring_bytes > 0).then_some(ring_bytes);
+    let record = (record_bytes > 0).then_some(record_bytes);
+    let idx_dim = u32::try_from(geometry.dsa_head_dim)
+        .map_err(|_| EngError::Checkpoint("nemochonk: dsa_head_dim exceeds u32::MAX".into()))?;
+    let indexer = QsaIndexerSpec::new(1, idx_dim)?;
+    let row_shape = KvRowShape {
+        heads_kv: geometry.kv_heads as u64,
+        head_dim: geometry.head_dim as u64,
+    };
+    let visits = geometry
+        .blocks
+        .iter()
+        .filter(|plan| plan.mixer == super::MixerKind::SparseAttention)
+        .map(|_| VisitSnapshotShape {
+            row_shape,
+            k_format: KvFormat::F32,
+            v_format: Some(KvFormat::F32),
+            window: None,
+            indexer: Some(indexer),
+        })
+        .collect();
+    Ok(SnapshotShape {
+        recurrent_kind: (ring.is_some() || record.is_some()).then_some(RecurrentKind::DeltaProduct),
+        ring,
+        record,
+        extra_fixed: None,
+        visits,
+        visit_transforms: Vec::new(),
+        position_encoding: Some(PositionEncoding::None),
+        recurrence: RecurrenceDescriptor::stock(),
+    })
+}
+
 fn push_f32s(out: &mut Vec<u8>, values: &[f32]) {
     for value in values {
         out.extend_from_slice(&value.to_le_bytes());
     }
 }
 
-fn take_f32s(bytes: &[u8], cursor: &mut usize, count: usize) -> Result<Vec<f32>, EngError> {
-    let len = count
-        .checked_mul(4)
-        .ok_or_else(|| EngError::Checkpoint("nemochonk: kept state size overflows".into()))?;
-    let end = cursor
-        .checked_add(len)
-        .ok_or_else(|| EngError::Checkpoint("nemochonk: kept state offset overflows".into()))?;
-    let slice = bytes.get(*cursor..end).ok_or_else(|| {
-        EngError::Checkpoint("nemochonk: kept state is shorter than its geometry".into())
-    })?;
-    let mut out = Vec::with_capacity(count);
-    for raw in slice.as_chunks::<4>().0 {
-        out.push(f32::from_le_bytes(*raw));
+struct PartCursor<'a> {
+    parts: &'a [Vec<u8>],
+    part: usize,
+    offset: usize,
+}
+
+impl<'a> PartCursor<'a> {
+    fn new(parts: &'a [Vec<u8>]) -> Self {
+        Self {
+            parts,
+            part: 0,
+            offset: 0,
+        }
     }
-    *cursor = end;
-    Ok(out)
+
+    fn remaining(&self) -> usize {
+        self.parts[self.part..]
+            .iter()
+            .map(Vec::len)
+            .sum::<usize>()
+            .saturating_sub(self.offset)
+    }
+
+    fn next_byte(&mut self) -> Result<u8, EngError> {
+        while self.part < self.parts.len() {
+            if let Some(&b) = self.parts[self.part].get(self.offset) {
+                self.offset += 1;
+                return Ok(b);
+            }
+            self.part += 1;
+            self.offset = 0;
+        }
+        Err(EngError::Checkpoint(
+            "nemochonk: kept state is shorter than its geometry".into(),
+        ))
+    }
+
+    fn take_f32s(&mut self, count: usize) -> Result<Vec<f32>, EngError> {
+        let need = count
+            .checked_mul(4)
+            .ok_or_else(|| EngError::Checkpoint("nemochonk: kept state size overflows".into()))?;
+        if self.remaining() < need {
+            return Err(EngError::Checkpoint(
+                "nemochonk: kept state is shorter than its geometry".into(),
+            ));
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let raw = [
+                self.next_byte()?,
+                self.next_byte()?,
+                self.next_byte()?,
+                self.next_byte()?,
+            ];
+            out.push(f32::from_le_bytes(raw));
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]

@@ -25,11 +25,25 @@ pub(crate) enum Hidden {
 /// changes with a browse of the folder, and the identity must not); `Hidden::Counted` keeps the
 /// digest of every pack already named by it.
 pub(crate) fn pack_digest(pack: &Path, hidden: Hidden) -> Result<[u8; 32], EngError> {
+    pack_digest_with_manifests(
+        pack,
+        hidden,
+        &["config.json", "model.safetensors.index.json"],
+    )
+}
+
+/// Like [`pack_digest`], naming the manifest files required for the pack format (e.g.
+/// `["params.json"]` for consolidated NemoChonk checkpoints).
+pub(crate) fn pack_digest_with_manifests(
+    pack: &Path,
+    hidden: Hidden,
+    manifests: &[&str],
+) -> Result<[u8; 32], EngError> {
     use sha2::{Digest, Sha256};
     let pack_error = |message: String| EngError::Checkpoint(format!("pack identity: {message}"));
     let mut hasher = Sha256::new();
     hasher.update(b"fifi-flash-pack-v1\0");
-    for name in ["config.json", "model.safetensors.index.json"] {
+    for name in manifests {
         let bytes = std::fs::read(pack.join(name))
             .map_err(|error| pack_error(format!("{name}: {error}")))?;
         hasher.update((bytes.len() as u64).to_le_bytes());
@@ -40,7 +54,7 @@ pub(crate) fn pack_digest(pack: &Path, hidden: Hidden) -> Result<[u8; 32], EngEr
     for entry in entries {
         let entry = entry.map_err(|error| pack_error(error.to_string()))?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == "config.json" || name == "model.safetensors.index.json" {
+        if manifests.contains(&name.as_str()) {
             continue;
         }
         if hidden == Hidden::Skipped && name.starts_with('.') {

@@ -1631,13 +1631,21 @@ fn start_gemma4(
 
 fn start_nemochonk(
     config: &EngineConfig,
-    _prefix_reuse: bool,
+    prefix_reuse: bool,
     ready_note: ReadyNote,
 ) -> Result<StartedEngine, EngError> {
-    let (started, cuda) = nemochonk::serve::start_engine(
+    let kv_cache = config
+        .kv_cache
+        .as_ref()
+        .map(crate::family::kv_disk::KvCacheOptions::checked)
+        .transpose()
+        .map_err(EngError::BadRequest)?;
+    let (started, cuda, kv_disk_armed) = nemochonk::serve::start_engine(
         &config.model_dir,
         &config.tokenizer_dir,
         config.context_limit,
+        prefix_reuse,
+        kv_cache,
         ready_note,
     )?;
     let backend = if cuda { "cuda" } else { "cpu" };
@@ -1648,9 +1656,9 @@ fn start_nemochonk(
         &config.model_dir,
         started.context_limit,
         context_origin_of(config),
-        false,
-        prefix_reuse_origin_of(config, true),
-        false,
+        prefix_reuse,
+        gated_reuse_origin(config, prefix_reuse),
+        kv_disk_armed,
         None,
     );
     Ok(StartedEngine {

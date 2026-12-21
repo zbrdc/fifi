@@ -318,12 +318,15 @@ fn model_tensors() -> Vec<Tensor> {
 }
 
 fn write_model(path: &Path, tensors: &[Tensor]) {
-    let metadata = model_metadata();
+    write_model_with_metadata(path, &model_metadata(), tensors);
+}
+
+fn write_model_with_metadata(path: &Path, metadata: &[(String, Vec<u8>)], tensors: &[Tensor]) {
     let mut head = b"GGUF".to_vec();
     head.extend_from_slice(&3u32.to_le_bytes());
     head.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
     head.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
-    for (key, value) in &metadata {
+    for (key, value) in metadata {
         push_string(&mut head, key);
         head.extend_from_slice(value);
     }
@@ -676,4 +679,135 @@ fn expert_routing_follows_bias_space_nan_and_tie_order() {
             "{bias_on_logits}: {selected:?}"
         );
     }
+}
+
+#[test]
+fn snapshot_shape_matches_state_bytes_and_multipart_put_back_preserves_logits() {
+    use crate::family::step::snapshot::StateSnapshot;
+
+    let (_dir, path) = fixture();
+    let mut step = open_step(&path);
+    let geometry = step.weights.geometry().clone();
+    let shape = super::snapshot_shape(&geometry).expect("snapshot_shape");
+    assert_eq!(
+        shape.recurrent_kind,
+        Some(crate::family::step::layout::RecurrentKind::DeltaProduct)
+    );
+    for pos in [0, 1, 5, geometry.context] {
+        assert_eq!(
+            shape.bytes(pos).expect("shape bytes") as u64,
+            super::state_bytes_at(&geometry, pos),
+            "pos={pos}"
+        );
+    }
+
+    for token in [1, 2, 3, 4] {
+        step.feed(token).unwrap();
+    }
+    let kept = step.keep().unwrap();
+    let expected = step.logits(5).unwrap();
+    let snapshot = StateSnapshot::from_kept(shape.clone(), &kept).expect("from_kept");
+    let multipart = snapshot
+        .into_kept_with_lengths(&[])
+        .expect("into_kept_with_lengths");
+    assert!(multipart.parts.len() > 1, "canonical split yields >1 part");
+    step.put_back(&multipart).unwrap();
+    assert_eq!(step.logits(5).unwrap(), expected);
+
+    // A truncated buffer must fail cleanly without mutating step state.
+    let mut bad = multipart.clone();
+    bad.parts.last_mut().unwrap().pop();
+    assert!(step.put_back(&bad).is_err());
+}
+
+#[test]
+fn nemochonk_serial_disk_tier_restarts_with_parity_and_isolates_tenants() {
+    use crate::family::{
+        executor::{ExecutorOps, SerialDecode},
+        kv_disk::{KvCacheSettings, MIN_POSITIONS},
+        session::{DecodeSession, POOLED_PREFIX_LIMITS, SaveKind},
+        step::{layout::PositionEncoding, state_disk::open_serial_disk_tier},
+    };
+    use crate::sched::job::PrefixSource;
+    use crate::tokenizer::TokenizerIdentity;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let model = dir.path().join("nemochonk-long.gguf");
+    let mut metadata = model_metadata();
+    for (key, value) in &mut metadata {
+        if key == "nemochonk.context_length" {
+            value.clear();
+            value.extend_from_slice(&4u32.to_le_bytes());
+            value.extend_from_slice(&((MIN_POSITIONS + 4) as u32).to_le_bytes());
+        }
+    }
+    write_model_with_metadata(&model, &metadata, &model_tensors());
+
+    let kv_dir = dir.path().join("kv");
+    let kv_cfg = KvCacheSettings {
+        enabled: Some(true),
+        dir: Some(kv_dir.clone()),
+        quota_bytes: Some(64 << 20),
+    };
+    let text_id = TokenizerIdentity {
+        tokenizer_json: [1u8; 32],
+        tokenizer_config_json: [2u8; 32],
+        chat_template_jinja: [3u8; 32],
+        generation_config_json: [4u8; 32],
+    };
+    let key: Vec<u32> = (0..=MIN_POSITIONS)
+        .map(|i| ((i * 3 + 1) % 8) as u32)
+        .collect();
+    let next_tok = key[MIN_POSITIONS];
+
+    let make_exec = || {
+        let step = open_step(&model);
+        let shape = super::snapshot_shape(step.weights.geometry()).expect("shape");
+        let tier = open_serial_disk_tier(
+            "nemochonk test",
+            super::super::FAMILY,
+            "nemochonk.cpu",
+            "cpu.host",
+            Some(&kv_cfg),
+            true,
+            "0".repeat(64),
+            &text_id,
+            &shape,
+            MIN_POSITIONS + 4,
+            &PositionEncoding::None,
+            1,
+            "nemochonk-cpu-f32-state-v1".to_owned(),
+            false,
+        )
+        .expect("open_serial_disk_tier")
+        .expect("disk tier armed");
+        SerialDecode::new(step, Vec::new(), 8, MIN_POSITIONS + 4)
+            .with_reuse_limits(1, None, |_| Ok(()), POOLED_PREFIX_LIMITS)
+            .with_disk_tier(tier)
+    };
+
+    let mut exec = make_exec();
+    exec.set_tenant_scope(Some("tenant-a"));
+    let mut sess = DecodeSession::default();
+    exec.prefill(&mut sess, &key).unwrap();
+    assert!(exec.save_prefix(&sess, &key, SaveKind::Tip).unwrap());
+    let expected = exec.step_mut().logits(next_tok).unwrap();
+    exec.drain_pending();
+    drop(exec);
+    assert!(kv_dir.exists());
+
+    let mut reopened = make_exec();
+    reopened.set_tenant_scope(Some("tenant-b"));
+    let mut sess_b = DecodeSession::default();
+    assert_eq!(reopened.restore_prefix(&mut sess_b, &key).unwrap(), 0);
+
+    reopened.set_tenant_scope(Some("tenant-a"));
+    let mut sess_a = DecodeSession::default();
+    let restored = reopened.restore_prefix(&mut sess_a, &key).unwrap();
+    assert_eq!(restored, key.len());
+    assert_eq!(
+        reopened.prefix_report().unwrap().tier.source,
+        PrefixSource::Disk
+    );
+    assert_eq!(reopened.step_mut().logits(next_tok).unwrap(), expected);
 }

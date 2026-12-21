@@ -7,17 +7,27 @@ pub(crate) use crate::family::qwen::flash_next::factory::StartedEngine;
 use crate::{
     EngError,
     family::{
-        NEMOCHONK_PROTOCOL, NEMOCHONK_TEMPLATE, engine_announce::bounded_context,
-        executor::SerialDecode, session::DecodeSession,
+        NEMOCHONK_PROTOCOL, NEMOCHONK_TEMPLATE,
+        engine_announce::bounded_context,
+        executor::SerialDecode,
+        kv_disk::{self, KvCacheSettings},
+        session::{DecodeSession, POOLED_PREFIX_LIMITS},
+        step::{
+            layout::PositionEncoding,
+            state_disk::{admit_host_entry_for, open_serial_disk_tier},
+        },
     },
     sched::worker::{ReadyNote, spawn_engine_noted},
     tokenizer::tekken::{bundle_from_tekken_dir_with_template, bundle_from_tekken_for_gguf},
-    weights::{GgufWeights, MetaValue, shared_header},
+    weights::{
+        GgufWeights, Hidden, MetaValue, gguf_identity_digest, pack_digest_with_manifests,
+        sha256_hex, shared_header,
+    },
 };
 
 use super::{
     FAMILY,
-    step::Step,
+    step::{Step, snapshot_shape},
     weights::{LIMITS, Weights},
 };
 pub(crate) use crate::weights::nemochonk_backend::{
@@ -67,8 +77,10 @@ pub(crate) fn start_engine(
     model: &Path,
     tokenizer_dir: &Path,
     requested_context: Option<u32>,
+    prefix_reuse: bool,
+    kv_cache: Option<KvCacheSettings>,
     ready_note: ReadyNote,
-) -> Result<(StartedEngine, bool), EngError> {
+) -> Result<(StartedEngine, bool, bool), EngError> {
     let backend = select_backend(model)?;
     let (bundle, trained) = match &backend {
         Backend::Gguf(file) => (
@@ -93,6 +105,7 @@ pub(crate) fn start_engine(
         bundle.vocab_size() as usize,
         bundle.eos_token_ids().to_vec(),
     );
+    let text_identity = *bundle.identity();
     let limit = bounded_context(FAMILY, requested_context, trained)?;
     let cuda = cuda_enabled_for_gguf() && matches!(&backend, Backend::Gguf(_));
     if cuda {
@@ -100,7 +113,33 @@ pub(crate) fn start_engine(
             crate::family::mem::is_integrated_uma_host(),
         )?;
     }
+    let kv_disk_armed = if prefix_reuse {
+        kv_disk::plan_explicit_origin(kv_cache.as_ref(), FAMILY)?.is_some()
+    } else {
+        if kv_cache.is_some() {
+            eprintln!("nemochonk: prefix_reuse is off; on-disk kv_cache stays inactive");
+        }
+        false
+    };
     let engine = spawn_engine_noted(PREFILL_PIECE, ready_note, move |_| {
+        let weights_hex =
+            if prefix_reuse {
+                match &backend {
+                    Backend::Gguf(file) => {
+                        let header = shared_header(file, LIMITS.max_header_bytes)?;
+                        sha256_hex(&gguf_identity_digest(&header, file, None).map_err(|e| {
+                            EngError::Checkpoint(format!("nemochonk identity: {e}"))
+                        })?)
+                    }
+                    Backend::Checkpoint(directory) => sha256_hex(&pack_digest_with_manifests(
+                        directory,
+                        Hidden::Skipped,
+                        &["params.json"],
+                    )?),
+                }
+            } else {
+                String::new()
+            };
         let weights = match &backend {
             Backend::Gguf(file) => {
                 let gguf = Arc::new(GgufWeights::open_any_type(file, LIMITS, None)?);
@@ -111,7 +150,50 @@ pub(crate) fn start_engine(
             }
         };
         let step = Step::open_for_serve(weights, cuda, limit)?;
-        let exec = SerialDecode::new(step, eos, sampler_vocab, limit as usize);
+        let disk_tier = if prefix_reuse {
+            let shape = snapshot_shape(step.weights.geometry())?;
+            let (label, adapter, backend_tag, numeric_path) = if cuda {
+                (
+                    "nemochonk cuda",
+                    "nemochonk.cuda",
+                    "cuda.single-card",
+                    "nemochonk-cuda-f32-state-v1".to_owned(),
+                )
+            } else {
+                (
+                    "nemochonk cpu",
+                    "nemochonk.cpu",
+                    "cpu.host",
+                    "nemochonk-cpu-f32-state-v1".to_owned(),
+                )
+            };
+            open_serial_disk_tier(
+                label,
+                FAMILY,
+                adapter,
+                backend_tag,
+                kv_cache.as_ref(),
+                prefix_reuse,
+                weights_hex,
+                &text_identity,
+                &shape,
+                limit as usize,
+                &PositionEncoding::None,
+                PREFILL_PIECE,
+                numeric_path,
+                false,
+            )?
+        } else {
+            None
+        };
+        let mut exec = SerialDecode::new(step, eos, sampler_vocab, limit as usize);
+        if prefix_reuse {
+            let admit = |b| admit_host_entry_for("a NemoChonk prefix state", "NemoChonk", b);
+            exec = exec.with_reuse_limits(1, None, admit, POOLED_PREFIX_LIMITS);
+            if let Some(tier) = disk_tier {
+                exec = exec.with_disk_tier(tier);
+            }
+        }
         Ok((exec, DecodeSession::default()))
     })?;
     let started = StartedEngine {
@@ -119,7 +201,7 @@ pub(crate) fn start_engine(
         bundle,
         context_limit: limit,
     };
-    Ok((started, cuda))
+    Ok((started, cuda, kv_disk_armed))
 }
 
 #[cfg(test)]
