@@ -320,6 +320,10 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
             eprintln!("seeded retries: {seed_state} (ENGINESRV_SEED_RESENDS is not valid UTF-8)");
         }
     }
+    // A cat for the human at a terminal; a supervisor's log stays clean.
+    if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        eprintln!("{}", crate::cats::AWAKE);
+    }
     println!("fifisrv listening on {bound}");
     let served = runtime.block_on(serve(listener, state, shutdown));
     let mut failures = Vec::new();

@@ -1,4 +1,5 @@
 pub mod capability;
+pub mod cats;
 mod checkpoint_json;
 pub(crate) mod digest;
 

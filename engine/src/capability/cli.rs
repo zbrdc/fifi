@@ -73,6 +73,8 @@ config effective
 pub enum Action {
     Help,
     Version,
+    /// Undocumented on purpose: a cat is found, not read about.
+    Meow,
     Doctor {
         config: Option<PathBuf>,
         json: bool,
@@ -95,6 +97,7 @@ pub fn parse(args: &[String]) -> Option<Result<Action, String>> {
     match args.first().map(String::as_str) {
         Some("--help" | "-h" | "help") => Some(Ok(Action::Help)),
         Some("--version" | "-V" | "version") => Some(Ok(Action::Version)),
+        Some("meow") if args.len() == 1 => Some(Ok(Action::Meow)),
         Some("doctor") => Some(parse_doctor(&args[1..])),
         Some("check") => Some(parse_check(&args[1..])),
         Some("config") => Some(match args.get(1).map(String::as_str) {
@@ -219,6 +222,10 @@ pub fn run(action: &Action) -> Result<(), String> {
         }
         Action::Version => {
             println!("fifisrv {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Action::Meow => {
+            println!("{}", crate::cats::any());
             Ok(())
         }
         Action::Doctor {
@@ -956,6 +963,12 @@ mod tests {
     fn help_and_version_are_actions() {
         assert_eq!(parse(&args(&["--help"])), Some(Ok(Action::Help)));
         assert_eq!(parse(&args(&["--version"])), Some(Ok(Action::Version)));
+    }
+
+    #[test]
+    fn a_lone_meow_is_an_action() {
+        assert_eq!(parse(&args(&["meow"])), Some(Ok(Action::Meow)));
+        assert!(parse(&args(&["meow", "--model", "/m"])).is_none());
     }
 
     #[test]
