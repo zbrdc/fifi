@@ -154,11 +154,28 @@ pub(crate) fn plane_bytes_with_full_options(
     block_sketch: bool,
     block_only: bool,
 ) -> u64 {
+    plane_bytes_with_sketch_options(geom, cfg, block_tokens, block_sketch, block_only, None)
+}
+
+/// Like [`plane_bytes_with_full_options`], sizing Level-2 Quest `bounds` and `block_scores`
+/// for `sketch_block_tokens` (defaults to `block_tokens` when `None`).
+pub(crate) fn plane_bytes_with_sketch_options(
+    geom: &SparseGeometry,
+    cfg: &SparseConfig,
+    block_tokens: Option<usize>,
+    block_sketch: bool,
+    block_only: bool,
+    sketch_block_tokens: Option<usize>,
+) -> u64 {
     let (n_kv_head, layers, capacity) = (geom.n_kv_head, geom.layers, geom.capacity);
     let blocks = block_tokens
         .filter(|&bt| bt > 0)
         .map_or(0, |bt| capacity.div_ceil(bt) as u64);
-    let omit_token_planes = block_only && block_sketch && blocks > 0;
+    let sketch_blocks = sketch_block_tokens
+        .or(block_tokens)
+        .filter(|&sbt| sbt > 0)
+        .map_or(0, |sbt| capacity.div_ceil(sbt) as u64);
+    let omit_token_planes = block_only && block_sketch && sketch_blocks > 0;
     let sketch = if omit_token_planes {
         0
     } else {
@@ -174,10 +191,10 @@ pub(crate) fn plane_bytes_with_full_options(
     let indices = n_kv_head as u64 * row as u64 * 4;
     let counts = n_kv_head as u64 * 4;
     let block_sums = n_kv_head as u64 * blocks * 4;
-    let (bounds, block_scores) = if block_sketch && blocks > 0 {
+    let (bounds, block_scores) = if block_sketch && sketch_blocks > 0 {
         (
-            layers as u64 * n_kv_head as u64 * blocks * 2 * cfg.rank as u64 * 2,
-            n_kv_head as u64 * blocks * 4,
+            layers as u64 * n_kv_head as u64 * sketch_blocks * 2 * cfg.rank as u64 * 2,
+            n_kv_head as u64 * sketch_blocks * 4,
         )
     } else {
         (0, 0)
@@ -299,6 +316,7 @@ pub(crate) struct SparseExec {
     block_scores: Option<DeviceBuffer>,
     bounds_reset_from: Vec<std::cell::Cell<usize>>,
     block_tokens: Option<usize>,
+    sketch_block_tokens: Option<usize>,
     block_only: bool,
     indices: DeviceBuffer,
     counts: DeviceBuffer,
@@ -383,6 +401,31 @@ impl SparseExec {
         block_sketch: bool,
         block_only: bool,
     ) -> Result<Self, EngError> {
+        Self::new_with_sketch_options(
+            context,
+            geom,
+            cfg,
+            headroom,
+            block_tokens,
+            block_sketch,
+            block_only,
+            block_tokens,
+        )
+    }
+
+    /// Like [`Self::new_with_full_options`], sizing Level-2 Quest bounds for sub-blocks of
+    /// `sketch_block_tokens` tokens evenly dividing `block_tokens`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_sketch_options(
+        context: &CudaContext,
+        geom: SparseGeometry,
+        cfg: SparseConfig,
+        headroom: u64,
+        block_tokens: usize,
+        block_sketch: bool,
+        block_only: bool,
+        sketch_block_tokens: usize,
+    ) -> Result<Self, EngError> {
         if block_tokens == 0 || block_tokens > geom.capacity {
             return Err(rule(format!(
                 "block_tokens {block_tokens} must lie in 1..={}",
@@ -392,7 +435,15 @@ impl SparseExec {
         if block_only && !block_sketch {
             return Err(rule("block_only requires block_sketch".into()));
         }
-        if block_sketch {
+        let eff_sketch_bt = if block_sketch {
+            if sketch_block_tokens == 0
+                || sketch_block_tokens > block_tokens
+                || !block_tokens.is_multiple_of(sketch_block_tokens)
+            {
+                return Err(rule(format!(
+                    "sketch_block_tokens {sketch_block_tokens} must divide block_tokens {block_tokens}"
+                )));
+            }
             super::block_sketch::BlockSketchGeometry {
                 n_q_head: geom.n_q_head,
                 n_kv_head: geom.n_kv_head,
@@ -400,33 +451,45 @@ impl SparseExec {
                 layers: geom.layers,
                 capacity: geom.capacity,
                 rank: cfg.rank,
-                block_tokens,
+                block_tokens: sketch_block_tokens,
             }
             .check()?;
-        }
+            sketch_block_tokens
+        } else {
+            block_tokens
+        };
         Self::new_inner(
             context,
             geom,
             cfg,
             headroom,
             Some(block_tokens),
+            Some(eff_sketch_bt),
             block_sketch,
             block_only,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_inner(
         context: &CudaContext,
         geom: SparseGeometry,
         cfg: SparseConfig,
         headroom: u64,
         block_tokens: Option<usize>,
+        sketch_block_tokens: Option<usize>,
         block_sketch: bool,
         block_only: bool,
     ) -> Result<Self, EngError> {
         geom.check(&cfg)?;
-        let bytes =
-            plane_bytes_with_full_options(&geom, &cfg, block_tokens, block_sketch, block_only);
+        let bytes = plane_bytes_with_sketch_options(
+            &geom,
+            &cfg,
+            block_tokens,
+            block_sketch,
+            block_only,
+            sketch_block_tokens,
+        );
         let info = context.memory_info()?;
         if (info.free as u64) < bytes.saturating_add(headroom) {
             return Err(rule(format!(
@@ -465,7 +528,9 @@ impl SparseExec {
             None
         };
         let (block_bounds, block_scores, bounds_reset_from) = if block_sketch {
-            let bt = block_tokens.expect("validated block_tokens for block_sketch");
+            let bt = sketch_block_tokens
+                .or(block_tokens)
+                .expect("validated sketch_block_tokens for block_sketch");
             let blocks = geom.capacity.div_ceil(bt) as u64;
             let bounds_bytes = (geom.layers as u64)
                 .checked_mul(geom.n_kv_head as u64)
@@ -532,6 +597,7 @@ impl SparseExec {
             block_scores,
             bounds_reset_from,
             block_tokens,
+            sketch_block_tokens,
             block_only: omit_token_planes,
             indices,
             counts,
@@ -624,6 +690,26 @@ impl SparseExec {
         self.block_scores.as_ref().map_or(0, |b| b.bytes() as u64)
     }
 
+    /// Quest sub-block width in tokens (`== block_tokens` unless sub-block Quest is configured).
+    pub(crate) fn sketch_block_tokens(&self) -> usize {
+        self.sketch_block_tokens.or(self.block_tokens).unwrap_or(0)
+    }
+
+    /// Number of Quest sub-blocks covering `capacity` (`== blocks()` unless sub-block Quest is active).
+    pub(crate) fn sketch_blocks(&self) -> usize {
+        self.sketch_block_tokens
+            .or(self.block_tokens)
+            .map_or(0, |sbt| self.geom.capacity.div_ceil(sbt))
+    }
+
+    /// Number of Quest sub-blocks per logical KV block (`block_tokens / sketch_block_tokens`).
+    pub(crate) fn sketch_sub_blocks_per_block(&self) -> usize {
+        match (self.block_tokens, self.sketch_block_tokens) {
+            (Some(bt), Some(sbt)) if sbt > 0 => (bt / sbt).max(1),
+            _ => 1,
+        }
+    }
+
     pub(crate) fn block_bounds_plane(&self, layer: usize) -> Result<DeviceRange<'_>, EngError> {
         let buf = self
             .block_bounds
@@ -635,7 +721,7 @@ impl SparseExec {
                 self.geom.layers
             )));
         }
-        let stride = self.geom.n_kv_head * self.blocks() * 2 * self.cfg.rank * 2;
+        let stride = self.geom.n_kv_head * self.sketch_blocks() * 2 * self.cfg.rank * 2;
         buf.range(layer * stride, stride)
     }
 
@@ -644,7 +730,7 @@ impl SparseExec {
             .block_scores
             .as_ref()
             .ok_or_else(|| rule("block_scores buffer not allocated".into()))?;
-        let bytes = self.geom.n_kv_head * self.blocks() * 4;
+        let bytes = self.geom.n_kv_head * self.sketch_blocks() * 4;
         buf.range(0, bytes)
     }
 
@@ -654,21 +740,21 @@ impl SparseExec {
             .ok_or_else(|| rule("block_scores buffer not allocated".into()))
     }
 
-    /// Eagerly resets blocks `[ceil(tokens / block_tokens) .. blocks)` across every layer on
-    /// `stream` so graph-capturable decode steps never issue conditional reset launches.
+    /// Eagerly resets sub-blocks `[ceil(tokens / sketch_block_tokens) .. sketch_blocks())` across
+    /// every layer on `stream` so graph-capturable decode steps never issue conditional resets.
     pub(crate) fn reset_bounds_from(
         &self,
         ctx: &CudaContext,
         stream: &crate::kernels::cuda::DeviceStream,
         tokens: usize,
     ) -> Result<(), EngError> {
-        let Some(bt) = self.block_tokens else {
+        let Some(bt) = self.sketch_block_tokens.or(self.block_tokens) else {
             return Ok(());
         };
         if self.block_bounds.is_none() {
             return Ok(());
         }
-        let blocks = self.blocks();
+        let blocks = self.sketch_blocks();
         let keep = tokens.div_ceil(bt).min(blocks);
         if keep < blocks {
             let pairs = self.cfg.rank / 2;
@@ -703,15 +789,19 @@ impl SparseExec {
             || self
                 .bounds_reset_from
                 .iter()
-                .all(|c| c.get() >= self.blocks())
+                .all(|c| c.get() >= self.sketch_blocks())
     }
 
     pub(crate) fn bounds_covers(&self, layer: usize, past_blocks: usize) -> bool {
+        let sub_per_blk = self.sketch_sub_blocks_per_block();
+        let need_sub = past_blocks
+            .saturating_mul(sub_per_blk)
+            .min(self.sketch_blocks());
         self.block_bounds.is_some()
             && self
                 .bounds_reset_from
                 .get(layer)
-                .is_some_and(|c| c.get() >= past_blocks)
+                .is_some_and(|c| c.get() >= need_sub)
     }
 
     /// Selection row output: `u32 [n_kv_head][top_k + sink + recent]`.
@@ -982,6 +1072,13 @@ mod tests {
             939_524_096u64 / bounds,
             64,
             "block bounds must be 64x smaller than per-token sketch at bt=128"
+        );
+        let sub16 = plane_bytes_with_sketch_options(&geom(), &cfg, Some(128), true, true, Some(16));
+        assert_eq!(sub16 - block_only, (bounds + block_scores) * 7);
+        assert_eq!(
+            939_524_096u64 / (bounds * 8),
+            8,
+            "sub-block 16 bounds must be 8x smaller than per-token sketch"
         );
     }
 

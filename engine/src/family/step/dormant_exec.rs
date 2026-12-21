@@ -180,6 +180,8 @@ pub(crate) struct DormantExecConfig {
     pub(crate) sparse_prefill: bool,
     pub(crate) block_sketch: bool,
     pub(crate) block_only: bool,
+    /// Optional Quest sub-block token width (`0` defaults to `block_tokens`).
+    pub(crate) block_sketch_sub_tokens: usize,
     pub(crate) prefill_cold_blocks: usize,
     pub(crate) park_budget_bytes: u64,
     pub(crate) nvme_dir: Option<PathBuf>,
@@ -244,6 +246,8 @@ impl DormantExecConfig {
         let sparse_prefill = parse_bool_env("FIFI_KV_DORMANT_SPARSE_PREFILL", false)?;
         let block_sketch = parse_bool_env("FIFI_KV_DORMANT_BLOCK_SKETCH", false)?;
         let block_only = parse_bool_env("FIFI_KV_DORMANT_BLOCK_ONLY", false)?;
+        let block_sketch_sub_tokens =
+            parse_usize_env("FIFI_KV_DORMANT_BLOCK_SKETCH_SUB_TOKENS", 0)?;
         let prefill_cold_blocks = parse_usize_env(
             "FIFI_KV_DORMANT_PREFILL_COLD_BLOCKS",
             PREFILL_COLD_BLOCKS_DEFAULT,
@@ -273,6 +277,7 @@ impl DormantExecConfig {
             sparse_prefill,
             block_sketch,
             block_only,
+            block_sketch_sub_tokens,
             prefill_cold_blocks,
             park_budget_bytes: storage.park_budget_bytes,
             nvme_dir: storage.nvme_dir,
@@ -343,8 +348,33 @@ impl DormantExecConfig {
                 "FIFI_KV_DORMANT_BLOCK_ONLY=1 requires FIFI_KV_DORMANT_BLOCK_SKETCH=1",
             ));
         }
+        if self.block_sketch_sub_tokens != 0 {
+            if !self.block_sketch {
+                return Err(bad_request(
+                    "FIFI_KV_DORMANT_BLOCK_SKETCH_SUB_TOKENS requires FIFI_KV_DORMANT_BLOCK_SKETCH=1",
+                ));
+            }
+            if self.block_sketch_sub_tokens > self.block_tokens
+                || !self
+                    .block_tokens
+                    .is_multiple_of(self.block_sketch_sub_tokens)
+            {
+                return Err(bad_request(format!(
+                    "FIFI_KV_DORMANT_BLOCK_SKETCH_SUB_TOKENS ({}) must evenly divide block_tokens ({})",
+                    self.block_sketch_sub_tokens, self.block_tokens
+                )));
+            }
+        }
         self.storage_config().validate()?;
         Ok(())
+    }
+
+    pub(crate) fn effective_block_sketch_sub_tokens(&self) -> usize {
+        if self.block_sketch_sub_tokens == 0 {
+            self.block_tokens
+        } else {
+            self.block_sketch_sub_tokens
+        }
     }
 }
 
@@ -966,6 +996,38 @@ fn rank_sparse_candidates(
     ranked
 }
 
+/// Pools Quest sub-block softmax masses into one logical KV block by taking the per-KV-head max
+/// across sub-blocks (preventing filler sub-blocks from diluting single-token needles) and summing
+/// across `hkv` heads.
+fn pool_block_sketch_max(
+    raw: &[u8],
+    hkv: usize,
+    stride_sub_blocks: usize,
+    sub_per_blk: usize,
+    total_sub_blocks: usize,
+    block_idx: usize,
+    tag: &str,
+) -> Result<f64, EngError> {
+    let sb_lo = block_idx * sub_per_blk;
+    let sb_hi = (sb_lo + sub_per_blk).min(total_sub_blocks);
+    let mut sum = 0.0_f64;
+    for kvh in 0..hkv {
+        let mut head_max = 0.0_f64;
+        for sb in sb_lo..sb_hi {
+            let off = (kvh * stride_sub_blocks + sb) * 4;
+            let v = f32::from_le_bytes(raw[off..off + 4].try_into().expect("4-byte f32 slice"));
+            if !v.is_finite() || v < 0.0 {
+                return Err(bad_request(format!(
+                    "{tag} received invalid block score {v} at head={kvh} sub_block={sb}"
+                )));
+            }
+            head_max = head_max.max(f64::from(v));
+        }
+        sum += head_max;
+    }
+    Ok(sum)
+}
+
 /// Builds identical physical-cell index rows for all `hkv` heads in `block_only` mode:
 /// ranked hot candidate blocks clipped to `[sink, cand_hi)` up to `cand_tokens_budget`, then
 /// mandatory sink `[0, sink)`, recording `mid_len`, then mandatory recent `[cand_hi, visible_keys)`.
@@ -1205,7 +1267,7 @@ impl StepDormantExecutor {
                 sink: config.sink,
                 recent: config.recent,
             };
-            Some(SparseExec::new_with_full_options(
+            Some(SparseExec::new_with_sketch_options(
                 ctx,
                 geom,
                 sparse_cfg,
@@ -1213,6 +1275,7 @@ impl StepDormantExecutor {
                 config.block_tokens,
                 config.block_sketch,
                 config.block_only,
+                config.effective_block_sketch_sub_tokens(),
             )?)
         } else {
             None
@@ -1376,10 +1439,11 @@ impl StepDormantExecutor {
                 if config.block_sketch
                     && let Some(sp) = &sparse
                 {
-                    let ratio = (config.block_tokens as f64) / 2.0;
+                    let sub_bt = sp.sketch_block_tokens();
+                    let ratio = (sub_bt as f64) / 2.0;
                     if config.block_only {
                         eprintln!(
-                            "dormant_exec: FIFI_KV_DORMANT_BLOCK_ONLY=1 active (bounds_bytes={}, block_scores_bytes={}, sketch_bytes={}, scores_bytes={}, compression={ratio:.1}x)",
+                            "dormant_exec: FIFI_KV_DORMANT_BLOCK_ONLY=1 active (bounds_bytes={}, block_scores_bytes={}, sketch_bytes={}, scores_bytes={}, sub_block_tokens={sub_bt}, compression={ratio:.1}x)",
                             sp.block_bounds_bytes(),
                             sp.block_scores_bytes(),
                             sp.sketch_bytes(),
@@ -1387,7 +1451,7 @@ impl StepDormantExecutor {
                         );
                     } else {
                         eprintln!(
-                            "dormant_exec: FIFI_KV_DORMANT_BLOCK_SKETCH=1 active (bounds_bytes={}, block_scores_bytes={}, compression={ratio:.1}x; decode per-token sketch retained)",
+                            "dormant_exec: FIFI_KV_DORMANT_BLOCK_SKETCH=1 active (bounds_bytes={}, block_scores_bytes={}, sub_block_tokens={sub_bt}, compression={ratio:.1}x; decode per-token sketch retained)",
                             sp.block_bounds_bytes(),
                             sp.block_scores_bytes(),
                         );
@@ -2340,8 +2404,8 @@ impl StepDormantExecutor {
                     head_dim: self.head_dim,
                     rank: self.config.rank,
                     cells: self.full_cache_rows,
-                    block_tokens: self.config.block_tokens,
-                    blocks: sparse.blocks(),
+                    block_tokens: sparse.sketch_block_tokens(),
+                    blocks: sparse.sketch_blocks(),
                 },
                 BlockSketchAppendData {
                     k: k_rows,
@@ -2359,8 +2423,8 @@ impl StepDormantExecutor {
                     head_dim: self.head_dim,
                     rank: self.config.rank,
                     cells: self.full_cache_rows,
-                    block_tokens: self.config.block_tokens,
-                    blocks: sparse.blocks(),
+                    block_tokens: sparse.sketch_block_tokens(),
+                    blocks: sparse.sketch_blocks(),
                 },
                 BlockSketchAppendFusedData {
                     k: k_rows,
@@ -2692,8 +2756,8 @@ impl StepDormantExecutor {
                             head_dim: hd,
                             rank: self.config.rank,
                             cells: self.full_cache_rows,
-                            block_tokens: self.config.block_tokens,
-                            blocks: sparse.blocks(),
+                            block_tokens: sparse.sketch_block_tokens(),
+                            blocks: sparse.sketch_blocks(),
                         },
                         BlockSketchAppendData {
                             k: k_rows,
@@ -2712,8 +2776,8 @@ impl StepDormantExecutor {
                             head_dim: hd,
                             rank: self.config.rank,
                             cells: self.full_cache_rows,
-                            block_tokens: self.config.block_tokens,
-                            blocks: sparse.blocks(),
+                            block_tokens: sparse.sketch_block_tokens(),
+                            blocks: sparse.sketch_blocks(),
                         },
                         BlockSketchAppendFusedData {
                             k: k_rows,
@@ -2845,8 +2909,8 @@ impl StepDormantExecutor {
                         head_dim: hd,
                         rank: self.config.rank,
                         cells: self.full_cache_rows,
-                        block_tokens: self.config.block_tokens,
-                        blocks: sparse.blocks(),
+                        block_tokens: sparse.sketch_block_tokens(),
+                        blocks: sparse.sketch_blocks(),
                     },
                     BlockSketchAppendData {
                         k: k_rows,
@@ -2865,8 +2929,8 @@ impl StepDormantExecutor {
                         head_dim: hd,
                         rank: self.config.rank,
                         cells: self.full_cache_rows,
-                        block_tokens: self.config.block_tokens,
-                        blocks: sparse.blocks(),
+                        block_tokens: sparse.sketch_block_tokens(),
+                        blocks: sparse.sketch_blocks(),
                     },
                     BlockSketchAppendFusedData {
                         k: k_rows,
@@ -3921,7 +3985,15 @@ impl StepDormantExecutor {
         let basis_range = sparse.basis_range()?;
         let score_scale = dims.scale * ((hd as f32) / (self.config.rank as f32)).sqrt();
         let stride_blocks = sparse.blocks();
-        let need_span_bytes = ((hkv - 1) * stride_blocks + tail_blk) * 4;
+        let stride_sub_blocks = sparse.sketch_blocks();
+        let sub_bt = sparse.sketch_block_tokens();
+        let sub_per_blk = sparse.sketch_sub_blocks_per_block();
+        let past_sub_blocks = past_end.div_ceil(sub_bt).min(stride_sub_blocks);
+        let need_span_bytes = if self.config.block_sketch {
+            ((hkv - 1) * stride_sub_blocks + past_sub_blocks) * 4
+        } else {
+            ((hkv - 1) * stride_blocks + tail_blk) * 4
+        };
         let n_samples = PREFILL_SPARSE_SAMPLES.min(batch_len).max(1);
         let mut max_mass = vec![0.0_f64; tail_blk];
 
@@ -3952,8 +4024,8 @@ impl StepDormantExecutor {
                         n_kv_head: hkv,
                         head_dim: hd,
                         rank: self.config.rank,
-                        blocks: stride_blocks,
-                        past_blocks: tail_blk,
+                        blocks: stride_sub_blocks,
+                        past_blocks: past_sub_blocks,
                         scale: score_scale,
                         q_total_rows,
                     },
@@ -3969,20 +4041,15 @@ impl StepDormantExecutor {
                     .block_scores_buffer()?
                     .read_at(io.stream, 0, &mut raw[..need_span_bytes])?;
                 for &b in &cold_candidates {
-                    let mut sum = 0.0_f64;
-                    for kvh in 0..hkv {
-                        let off = (kvh * stride_blocks + b) * 4;
-                        let v = f32::from_le_bytes(
-                            raw[off..off + 4].try_into().expect("4-byte f32 slice"),
-                        );
-                        if !v.is_finite() || v < 0.0 {
-                            return Err(bad_request(format!(
-                                "sparse block sketch received invalid block score {v} at head={kvh} block={b}"
-                            )));
-                        }
-                        sum += f64::from(v);
-                    }
-                    max_mass[b] = sum;
+                    max_mass[b] = pool_block_sketch_max(
+                        &raw,
+                        hkv,
+                        stride_sub_blocks,
+                        sub_per_blk,
+                        past_sub_blocks,
+                        b,
+                        "sparse block sketch",
+                    )?;
                 }
             } else {
                 let past_pos = (past_end - 1) as i32;
@@ -5668,6 +5735,10 @@ impl StepDormantExecutor {
                 )));
             }
             sparse.clear_status(io.stream)?;
+            let stride_sub_blocks = sparse.sketch_blocks();
+            let sub_bt = sparse.sketch_block_tokens();
+            let sub_per_blk = sparse.sketch_sub_blocks_per_block();
+            let past_sub_blocks = visible_keys.div_ceil(sub_bt).min(stride_sub_blocks);
             io.ctx.sparse_block_sketch_score(
                 io.stream,
                 BlockSketchScoreShape {
@@ -5677,8 +5748,8 @@ impl StepDormantExecutor {
                     n_kv_head: hkv,
                     head_dim: hd,
                     rank: self.config.rank,
-                    blocks: sparse.blocks(),
-                    past_blocks: num_blocks,
+                    blocks: stride_sub_blocks,
+                    past_blocks: past_sub_blocks,
                     scale: score_scale,
                     q_total_rows: 0,
                 },
@@ -5690,8 +5761,7 @@ impl StepDormantExecutor {
                     status: status_word,
                 },
             )?;
-            let stride_blocks = sparse.blocks();
-            let need_span_bytes = ((hkv - 1) * stride_blocks + num_blocks) * 4;
+            let need_span_bytes = ((hkv - 1) * stride_sub_blocks + past_sub_blocks) * 4;
             let mut raw = self.host_scores_raw.borrow_mut();
             if raw.len() < need_span_bytes {
                 raw.resize(need_span_bytes, 0);
@@ -5715,18 +5785,15 @@ impl StepDormantExecutor {
                 if is_block_protected(b, visible_keys, &self.config) {
                     continue;
                 }
-                let mut sum = 0.0_f64;
-                for kvh in 0..hkv {
-                    let off = (kvh * stride_blocks + b) * 4;
-                    let v =
-                        f32::from_le_bytes(raw[off..off + 4].try_into().expect("4-byte f32 slice"));
-                    if !v.is_finite() || v < 0.0 {
-                        return Err(bad_request(format!(
-                            "sparse block_only decode received invalid block score {v} at head={kvh} block={b}"
-                        )));
-                    }
-                    sum += f64::from(v);
-                }
+                let sum = pool_block_sketch_max(
+                    &raw,
+                    hkv,
+                    stride_sub_blocks,
+                    sub_per_blk,
+                    past_sub_blocks,
+                    b,
+                    "sparse block_only decode",
+                )?;
                 *dst = sum;
                 total_mass += sum;
             }
@@ -8819,16 +8886,24 @@ pub(crate) fn plan_dormant_physical_backing(
                 .and_then(|v| v.checked_mul(4))
                 .ok_or_else(|| EngError::MemoryPlan("dormant block_sums bytes overflow".into()))?;
             let block_sketch_extra = if cfg.block_sketch {
+                let sub_blocks =
+                    logical_rows.div_ceil(cfg.effective_block_sketch_sub_tokens()) as u64;
                 let bounds = (global_slots as u64)
                     .checked_mul(hkv as u64)
-                    .and_then(|v| v.checked_mul(logical_blocks as u64))
+                    .and_then(|v| v.checked_mul(sub_blocks))
                     .and_then(|v| v.checked_mul(2))
                     .and_then(|v| v.checked_mul(cfg.rank as u64))
                     .and_then(|v| v.checked_mul(2))
                     .ok_or_else(|| {
                         EngError::MemoryPlan("dormant block_bounds bytes overflow".into())
                     })?;
-                bounds.checked_add(block_sums).ok_or_else(|| {
+                let scores = sub_blocks
+                    .checked_mul(hkv as u64)
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or_else(|| {
+                        EngError::MemoryPlan("dormant block_scores bytes overflow".into())
+                    })?;
+                bounds.checked_add(scores).ok_or_else(|| {
                     EngError::MemoryPlan("dormant block_sketch bytes overflow".into())
                 })?
             } else {
@@ -8869,16 +8944,24 @@ pub(crate) fn plan_dormant_physical_backing(
                 .and_then(|v| v.checked_mul(4))
                 .ok_or_else(|| EngError::MemoryPlan("dormant block_sums bytes overflow".into()))?;
             let block_sketch_extra = if cfg.block_sketch {
+                let sub_blocks =
+                    logical_rows.div_ceil(cfg.effective_block_sketch_sub_tokens()) as u64;
                 let bounds = (global_slots as u64)
                     .checked_mul(hkv as u64)
-                    .and_then(|v| v.checked_mul(logical_blocks as u64))
+                    .and_then(|v| v.checked_mul(sub_blocks))
                     .and_then(|v| v.checked_mul(2))
                     .and_then(|v| v.checked_mul(cfg.rank as u64))
                     .and_then(|v| v.checked_mul(2))
                     .ok_or_else(|| {
                         EngError::MemoryPlan("dormant block_bounds bytes overflow".into())
                     })?;
-                bounds.checked_add(block_sums).ok_or_else(|| {
+                let scores = sub_blocks
+                    .checked_mul(hkv as u64)
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or_else(|| {
+                        EngError::MemoryPlan("dormant block_scores bytes overflow".into())
+                    })?;
+                bounds.checked_add(scores).ok_or_else(|| {
                     EngError::MemoryPlan("dormant block_sketch bytes overflow".into())
                 })?
             } else {
@@ -9813,12 +9896,19 @@ pub(crate) fn plan_step_rows_for_free_with_tiers(
                             spec.head_dim,
                         )?;
                         let block_sketch_per_block = if cfg.block_sketch {
+                            let sub_per_blk =
+                                (bt / cfg.effective_block_sketch_sub_tokens()).max(1) as u64;
                             (global_slots as u64)
                                 .saturating_mul(spec.heads_kv as u64)
+                                .saturating_mul(sub_per_blk)
                                 .saturating_mul(2)
                                 .saturating_mul(cfg.rank as u64)
                                 .saturating_mul(2)
-                                .saturating_add((spec.heads_kv as u64).saturating_mul(4))
+                                .saturating_add(
+                                    (spec.heads_kv as u64)
+                                        .saturating_mul(sub_per_blk)
+                                        .saturating_mul(4),
+                                )
                         } else {
                             0
                         };
@@ -10345,6 +10435,7 @@ impl DormantExecConfig {
             sparse_prefill: false,
             block_sketch: false,
             block_only: false,
+            block_sketch_sub_tokens: 0,
             prefill_cold_blocks: PREFILL_COLD_BLOCKS_DEFAULT,
             park_budget_bytes: 16 * 1024 * 1024,
             nvme_dir: None,
@@ -14084,10 +14175,23 @@ mod tests {
         cfg.block_only = true;
         cfg.validate()
             .expect("block_only with block_sketch must validate");
+        cfg.block_sketch_sub_tokens = 16;
+        cfg.validate()
+            .expect("sub-block 16 dividing block_tokens=128 must validate");
+        cfg.block_sketch_sub_tokens = 24;
+        cfg.validate()
+            .expect_err("sub-block not dividing block_tokens must reject");
+        cfg.block_sketch_sub_tokens = 256;
+        cfg.validate()
+            .expect_err("sub-block exceeding block_tokens must reject");
+        cfg.block_sketch_sub_tokens = 16;
         cfg.block_sketch = false;
         cfg.validate()
             .expect_err("block_only must reject disabled block_sketch");
         cfg.block_only = false;
+        cfg.validate()
+            .expect_err("block_sketch_sub_tokens must reject disabled block_sketch");
+        cfg.block_sketch_sub_tokens = 0;
         cfg.block_sketch = true;
         cfg.rank = 15;
         cfg.validate()
@@ -14096,6 +14200,28 @@ mod tests {
         cfg.sparse_prefill = false;
         cfg.validate()
             .expect_err("block_sketch must reject disabled sparse_prefill");
+    }
+
+    #[test]
+    fn pool_block_sketch_max_preserves_needle_and_rejects_invalid() {
+        // 2 heads, 16 sub-blocks stride (2 logical blocks * 8 sub-blocks), partial last block (10 total).
+        let mut vals = vec![0.01_f32; 2 * 16];
+        vals[3] = 0.75; // head 0 block 0 sub-block 3 holds needle
+        vals[16 + 9] = 0.40; // head 1 partial block 1 sub-block 9
+        let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b0 = pool_block_sketch_max(&raw, 2, 16, 8, 10, 0, "t").expect("b0");
+        assert!(
+            (b0 - 0.76).abs() < 1e-6,
+            "expected 0.75+0.01=0.76, got {b0}"
+        );
+        let b1 = pool_block_sketch_max(&raw, 2, 16, 8, 10, 1, "t").expect("b1");
+        assert!(
+            (b1 - 0.41).abs() < 1e-6,
+            "expected 0.01+0.40=0.41, got {b1}"
+        );
+        vals[1] = f32::NAN;
+        let bad_raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert!(pool_block_sketch_max(&bad_raw, 2, 16, 8, 10, 0, "t").is_err());
     }
 
     #[test]
