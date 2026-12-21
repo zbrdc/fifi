@@ -14697,262 +14697,275 @@ mod tests {
         let planted_pos = planted_block * bt + 37;
         let q_row_in_final_chunk = 127usize;
         let final_q_pos = (total_blocks - 1) * bt + q_row_in_final_chunk;
-        let run_arm = |block_only: bool| -> (u64, u64, u64, Vec<usize>, Vec<f32>) {
-            let block_bytes = bt * 2 * hkv * (hd + (hd / 32) * 2);
-            let nvme_tmp = tempfile::tempdir().expect("tempdir");
-            std::fs::set_permissions(nvme_tmp.path(), std::fs::Permissions::from_mode(0o700))
-                .expect("chmod 0700");
-            let cfg = DormantExecConfig {
-                mode: DormantMode::Sparse,
-                block_tokens: bt,
-                sink_blocks: 1,
-                recent_blocks: 1,
-                low_watermark_blocks: 4,
-                high_watermark_blocks: 6,
-                top_k: 64,
-                min_top_k: 64,
-                max_top_k: 128,
-                adaptive_every: 1,
-                sink: bt,
-                recent: bt,
-                compact_vram: true,
-                sparse_prefill: true,
-                block_sketch: true,
-                block_only,
-                prefill_cold_blocks: 2,
-                park_budget_bytes: 2 * block_bytes as u64,
-                nvme_dir: Some(nvme_tmp.path().to_path_buf()),
-                nvme_max_bytes: Some(32 << 20),
-                ..DormantExecConfig::for_test()
-            };
-            cfg.validate().expect("validate cfg");
-            let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
-                model_digest: [0xc1; 32],
-                tokenizer_digest: [0x22; 32],
-                adapter_digest: [0x33; 32],
-                rope_and_layout_digest: [0x44; 32],
-                tenant_scope: [0; 32],
-            });
-            let dp = DormantPhysicalPlan {
-                logical_rows: cap + 8,
-                logical_blocks: total_blocks + 1,
-                logical_kv_bytes: 0,
-                backing: DormantGpuBackingMode::BoundedHotPool {
-                    hot_pool_blocks: hot_blocks,
-                    hot_pool_rows: hot_rows,
-                    page_cells: bt,
-                    wave_q_batch: 1,
-                },
-                gpu_kv_bytes: 0,
-                gpu_recall_working_set_bytes: 0,
-                gpu_simultaneous_bytes: 0,
-                gpu_sparse_bytes: 0,
-                gpu_total_bytes: 0,
-                host_pinned_staging_bytes: 0,
-                host_park_commitment_bytes: 0,
-                required_cold_bytes: 0,
-                effective_ram_cold_bytes: 0,
-                nvme_required_bytes: 0,
-                nvme_usable_bytes: 0,
-            };
-            let exec = StepDormantExecutor::new_with_peer_pool_and_plan(
-                &ctx,
-                1,
-                hq,
-                hkv,
-                hd,
-                cap + 8,
-                0,
-                cfg,
-                ns,
-                None,
-                Some(dp),
-            )
-            .expect("open exec");
-            let sp = exec.sparse.as_ref().expect("sparse");
-            let (sk_b, sc_b, adm_b) = (sp.sketch_bytes(), sp.scores_bytes(), sp.admitted_bytes);
-            let plane_sz = plane_bytes(hot_rows, hkv, hd, true);
-            let k_plane = ctx.allocate(plane_sz).expect("k_plane");
-            let v_plane = ctx.allocate(plane_sz).expect("v_plane");
-            k_plane.zero_at(&stream, 0, plane_sz).expect("zk");
-            v_plane.zero_at(&stream, 0, plane_sz).expect("zv");
-            let mut all_proj = vec![0.0_f32; (cap + 2) * ld];
-            for pos in 0..(cap + 2) {
-                let is_planted = pos == planted_pos;
-                let base = pos * ld;
-                let q_cols = hq * hd * 2;
-                for kvh in 0..hkv {
-                    let k_off = base + q_cols + kvh * hd;
-                    let v_off = k_off + hkv * hd;
-                    for d in 0..hd {
-                        all_proj[k_off + d] = if is_planted {
-                            if d < 16 { 6.0 } else { 0.0 }
-                        } else {
-                            let s = if (pos * 17 + d * 7 + kvh) % 2 == 0 {
-                                1.0
-                            } else {
-                                -1.0
-                            };
-                            s * (0.05 + 0.01 * ((d % 5) as f32))
-                        };
-                        all_proj[v_off + d] = if is_planted {
-                            if d % 4 == 0 { 3.5 } else { -0.5 }
-                        } else {
-                            0.01 * (((pos + d) % 7) as f32 - 3.0)
-                        };
-                    }
-                }
-                for h in 0..hq {
-                    let q_off = base + h * hd * 2;
-                    for d in 0..hd {
-                        all_proj[q_off + d] = if pos == final_q_pos || pos >= cap {
-                            if d < 16 { 4.0 } else { 0.0 }
-                        } else {
-                            0.05 * (((pos + h + d) % 11) as f32 - 5.0)
-                        };
-                        all_proj[q_off + hd + d] = 1.0;
-                    }
-                }
-            }
-            let atoms: Vec<SequenceAtom> = (0..(cap + 2) as u32)
-                .map(|i| SequenceAtom::TokenId(i + 13))
-                .collect();
-            exec.write_chain_atoms(0, &atoms).expect("atoms");
-            let proj_buf = ctx.allocate(prefill_chunk * ld * 4).expect("proj_buf");
-            let k_rows = ctx.allocate(prefill_chunk * hkv * hd * 4).expect("k_rows");
-            let v_rows = ctx.allocate(prefill_chunk * hkv * hd * 4).expect("v_rows");
-            let q_buf = ctx.allocate(prefill_chunk * hq * hd * 4).expect("q_buf");
-            let out_buf = ctx.allocate(prefill_chunk * hq * hd * 4).expect("out_buf");
-            let part_buf = ctx.allocate(CPF_ATTN_PART_CAP).expect("part_buf");
-            let dims = Dims {
-                heads: hq,
-                kv_heads: hkv,
-                head_dim: hd,
-                scale: 1.0 / (hd as f32).sqrt(),
-                eps: 1e-6,
-                rot_dims: 0,
-                freq_base: 10_000.0,
-                row_splits: 1,
-            };
-            let cache = Cache {
-                slot: 0,
-                k: &k_plane,
-                v: &v_plane,
-                rows: hot_rows,
-                ring: 0,
-                window: None,
-            };
-            let q8 = Q8Attend {
-                k_rows: &k_rows,
-                v_rows: &v_rows,
-                k_format: KvFormat::INT8_G32,
-                v_format: KvFormat::INT8_G32,
-                k_hi_offset: 0,
-                scales_offset: plane_scales_offset(hot_rows, hkv, hd),
-                k_sink_offset: 0,
-                v_hi_offset: 0,
-                v_scales_offset: plane_scales_offset(hot_rows, hkv, hd),
-                v_sink_offset: 0,
-                kv_transform: KvTransformMeta::NONE,
-                dormant: Some((&exec, 0)),
-                cow: None,
-            };
-            for p0 in (0..cap).step_by(prefill_chunk) {
-                let mut bytes = Vec::with_capacity(prefill_chunk * ld * 4);
-                for &v in &all_proj[p0 * ld..(p0 + prefill_chunk) * ld] {
-                    bytes.extend_from_slice(&v.to_le_bytes());
-                }
-                proj_buf.write_at(&stream, 0, &bytes).expect("write proj");
-                exec.rotary_chunk_bounded(
-                    &io,
-                    dims,
-                    cache,
-                    q8,
-                    ld,
-                    prefill_chunk,
-                    p0,
-                    true,
-                    proj_buf.range(0, prefill_chunk * ld * 4).expect("pr"),
-                    None,
-                    None,
-                    q_buf.range(0, prefill_chunk * hq * hd * 4).expect("qr"),
-                    &part_buf,
-                    out_buf.range(0, prefill_chunk * hq * hd * 4).expect("or"),
-                    82,
-                )
-                .expect("rotary_chunk_bounded");
-                exec.note_prefill_chunk(p0, prefill_chunk);
-            }
-            let sel = exec.last_sparse_prefill_selected.borrow().clone();
-            // Exercise two sparse decode steps (fresh block_only score + reuse).
-            let pos_dev = ctx.allocate(4).expect("pos_dev");
-            let kv_len_dev = ctx.allocate(4).expect("kv_len_dev");
-            let status_dev = ctx.allocate(4).expect("status_dev");
-            let mut dec_out = vec![0u8; hq * hd * 4];
-            for p0 in cap..(cap + 2) {
-                let mut bytes = Vec::with_capacity(ld * 4);
-                for &v in &all_proj[p0 * ld..(p0 + 1) * ld] {
-                    bytes.extend_from_slice(&v.to_le_bytes());
-                }
-                proj_buf
-                    .write_at(&stream, 0, &bytes)
-                    .expect("write dec proj");
-                pos_dev
-                    .write_at(&stream, 0, &(p0 as i32).to_le_bytes())
-                    .expect("write pos");
-                kv_len_dev
-                    .write_at(&stream, 0, &((p0 + 1) as i32).to_le_bytes())
-                    .expect("write kv_len");
-                status_dev
-                    .write_at(&stream, 0, &[0u8; 4])
-                    .expect("clear st");
-                exec.rotary_row(
-                    &io,
-                    dims,
-                    cache,
-                    q8,
-                    ld,
+        let run_arm =
+            |block_only: bool, sub_tokens: usize| -> (u64, u64, u64, Vec<usize>, Vec<f32>) {
+                let block_bytes = bt * 2 * hkv * (hd + (hd / 32) * 2);
+                let nvme_tmp = tempfile::tempdir().expect("tempdir");
+                std::fs::set_permissions(nvme_tmp.path(), std::fs::Permissions::from_mode(0o700))
+                    .expect("chmod 0700");
+                let cfg = DormantExecConfig {
+                    mode: DormantMode::Sparse,
+                    block_tokens: bt,
+                    sink_blocks: 1,
+                    recent_blocks: 1,
+                    low_watermark_blocks: 4,
+                    high_watermark_blocks: 6,
+                    top_k: 64,
+                    min_top_k: 64,
+                    max_top_k: 128,
+                    adaptive_every: 1,
+                    sink: bt,
+                    recent: bt,
+                    compact_vram: true,
+                    sparse_prefill: true,
+                    block_sketch: true,
+                    block_only,
+                    block_sketch_sub_tokens: sub_tokens,
+                    prefill_cold_blocks: 2,
+                    park_budget_bytes: 2 * block_bytes as u64,
+                    nvme_dir: Some(nvme_tmp.path().to_path_buf()),
+                    nvme_max_bytes: Some(32 << 20),
+                    ..DormantExecConfig::for_test()
+                };
+                cfg.validate().expect("validate cfg");
+                let ns = CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
+                    model_digest: [0xc1; 32],
+                    tokenizer_digest: [0x22; 32],
+                    adapter_digest: [0x33; 32],
+                    rope_and_layout_digest: [0x44; 32],
+                    tenant_scope: [0; 32],
+                });
+                let dp = DormantPhysicalPlan {
+                    logical_rows: cap + 8,
+                    logical_blocks: total_blocks + 1,
+                    logical_kv_bytes: 0,
+                    backing: DormantGpuBackingMode::BoundedHotPool {
+                        hot_pool_blocks: hot_blocks,
+                        hot_pool_rows: hot_rows,
+                        page_cells: bt,
+                        wave_q_batch: 1,
+                    },
+                    gpu_kv_bytes: 0,
+                    gpu_recall_working_set_bytes: 0,
+                    gpu_simultaneous_bytes: 0,
+                    gpu_sparse_bytes: 0,
+                    gpu_total_bytes: 0,
+                    host_pinned_staging_bytes: 0,
+                    host_park_commitment_bytes: 0,
+                    required_cold_bytes: 0,
+                    effective_ram_cold_bytes: 0,
+                    nvme_required_bytes: 0,
+                    nvme_usable_bytes: 0,
+                };
+                let exec = StepDormantExecutor::new_with_peer_pool_and_plan(
+                    &ctx,
                     1,
-                    p0,
-                    true,
-                    proj_buf.range(0, ld * 4).expect("dpr"),
+                    hq,
+                    hkv,
+                    hd,
+                    cap + 8,
+                    0,
+                    cfg,
+                    ns,
                     None,
-                    None,
-                    q_buf.range(0, hq * hd * 4).expect("dqr"),
-                    &part_buf,
-                    out_buf.range(0, hq * hd * 4).expect("dor"),
-                    pos_dev.range(0, 4).expect("posr"),
-                    kv_len_dev.range(0, 4).expect("kvlr"),
-                    status_dev.range(0, 4).expect("str"),
+                    Some(dp),
                 )
-                .expect("decode");
-                exec.note_prefill_chunk(p0, 1);
-                stream.synchronize().expect("sync dec");
-            }
-            out_buf.read_at(&stream, 0, &mut dec_out).expect("read dec");
-            let floats: Vec<f32> = dec_out
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect();
-            (sk_b, sc_b, adm_b, sel, floats)
-        };
-        let (sk0, sc0, adm0, sel0, out0) = run_arm(false);
-        let (sk1, sc1, adm1, sel1, out1) = run_arm(true);
+                .expect("open exec");
+                let sp = exec.sparse.as_ref().expect("sparse");
+                let (sk_b, sc_b, adm_b) = (sp.sketch_bytes(), sp.scores_bytes(), sp.admitted_bytes);
+                let plane_sz = plane_bytes(hot_rows, hkv, hd, true);
+                let k_plane = ctx.allocate(plane_sz).expect("k_plane");
+                let v_plane = ctx.allocate(plane_sz).expect("v_plane");
+                k_plane.zero_at(&stream, 0, plane_sz).expect("zk");
+                v_plane.zero_at(&stream, 0, plane_sz).expect("zv");
+                let mut all_proj = vec![0.0_f32; (cap + 2) * ld];
+                for pos in 0..(cap + 2) {
+                    let is_planted = pos == planted_pos;
+                    let base = pos * ld;
+                    let q_cols = hq * hd * 2;
+                    for kvh in 0..hkv {
+                        let k_off = base + q_cols + kvh * hd;
+                        let v_off = k_off + hkv * hd;
+                        for d in 0..hd {
+                            all_proj[k_off + d] = if is_planted {
+                                if d < 16 { 6.0 } else { 0.0 }
+                            } else {
+                                let s = if (pos * 17 + d * 7 + kvh) % 2 == 0 {
+                                    1.0
+                                } else {
+                                    -1.0
+                                };
+                                s * (0.05 + 0.01 * ((d % 5) as f32))
+                            };
+                            all_proj[v_off + d] = if is_planted {
+                                if d % 4 == 0 { 3.5 } else { -0.5 }
+                            } else {
+                                0.01 * (((pos + d) % 7) as f32 - 3.0)
+                            };
+                        }
+                    }
+                    for h in 0..hq {
+                        let q_off = base + h * hd * 2;
+                        for d in 0..hd {
+                            all_proj[q_off + d] = if pos == final_q_pos || pos >= cap {
+                                if d < 16 { 4.0 } else { 0.0 }
+                            } else {
+                                0.05 * (((pos + h + d) % 11) as f32 - 5.0)
+                            };
+                            all_proj[q_off + hd + d] = 1.0;
+                        }
+                    }
+                }
+                let atoms: Vec<SequenceAtom> = (0..(cap + 2) as u32)
+                    .map(|i| SequenceAtom::TokenId(i + 13))
+                    .collect();
+                exec.write_chain_atoms(0, &atoms).expect("atoms");
+                let proj_buf = ctx.allocate(prefill_chunk * ld * 4).expect("proj_buf");
+                let k_rows = ctx.allocate(prefill_chunk * hkv * hd * 4).expect("k_rows");
+                let v_rows = ctx.allocate(prefill_chunk * hkv * hd * 4).expect("v_rows");
+                let q_buf = ctx.allocate(prefill_chunk * hq * hd * 4).expect("q_buf");
+                let out_buf = ctx.allocate(prefill_chunk * hq * hd * 4).expect("out_buf");
+                let part_buf = ctx.allocate(CPF_ATTN_PART_CAP).expect("part_buf");
+                let dims = Dims {
+                    heads: hq,
+                    kv_heads: hkv,
+                    head_dim: hd,
+                    scale: 1.0 / (hd as f32).sqrt(),
+                    eps: 1e-6,
+                    rot_dims: 0,
+                    freq_base: 10_000.0,
+                    row_splits: 1,
+                };
+                let cache = Cache {
+                    slot: 0,
+                    k: &k_plane,
+                    v: &v_plane,
+                    rows: hot_rows,
+                    ring: 0,
+                    window: None,
+                };
+                let q8 = Q8Attend {
+                    k_rows: &k_rows,
+                    v_rows: &v_rows,
+                    k_format: KvFormat::INT8_G32,
+                    v_format: KvFormat::INT8_G32,
+                    k_hi_offset: 0,
+                    scales_offset: plane_scales_offset(hot_rows, hkv, hd),
+                    k_sink_offset: 0,
+                    v_hi_offset: 0,
+                    v_scales_offset: plane_scales_offset(hot_rows, hkv, hd),
+                    v_sink_offset: 0,
+                    kv_transform: KvTransformMeta::NONE,
+                    dormant: Some((&exec, 0)),
+                    cow: None,
+                };
+                for p0 in (0..cap).step_by(prefill_chunk) {
+                    let mut bytes = Vec::with_capacity(prefill_chunk * ld * 4);
+                    for &v in &all_proj[p0 * ld..(p0 + prefill_chunk) * ld] {
+                        bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                    proj_buf.write_at(&stream, 0, &bytes).expect("write proj");
+                    exec.rotary_chunk_bounded(
+                        &io,
+                        dims,
+                        cache,
+                        q8,
+                        ld,
+                        prefill_chunk,
+                        p0,
+                        true,
+                        proj_buf.range(0, prefill_chunk * ld * 4).expect("pr"),
+                        None,
+                        None,
+                        q_buf.range(0, prefill_chunk * hq * hd * 4).expect("qr"),
+                        &part_buf,
+                        out_buf.range(0, prefill_chunk * hq * hd * 4).expect("or"),
+                        82,
+                    )
+                    .expect("rotary_chunk_bounded");
+                    exec.note_prefill_chunk(p0, prefill_chunk);
+                }
+                let sel = exec.last_sparse_prefill_selected.borrow().clone();
+                // Exercise two sparse decode steps (fresh block_only score + reuse).
+                let pos_dev = ctx.allocate(4).expect("pos_dev");
+                let kv_len_dev = ctx.allocate(4).expect("kv_len_dev");
+                let status_dev = ctx.allocate(4).expect("status_dev");
+                let mut dec_out = vec![0u8; hq * hd * 4];
+                for p0 in cap..(cap + 2) {
+                    let mut bytes = Vec::with_capacity(ld * 4);
+                    for &v in &all_proj[p0 * ld..(p0 + 1) * ld] {
+                        bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                    proj_buf
+                        .write_at(&stream, 0, &bytes)
+                        .expect("write dec proj");
+                    pos_dev
+                        .write_at(&stream, 0, &(p0 as i32).to_le_bytes())
+                        .expect("write pos");
+                    kv_len_dev
+                        .write_at(&stream, 0, &((p0 + 1) as i32).to_le_bytes())
+                        .expect("write kv_len");
+                    status_dev
+                        .write_at(&stream, 0, &[0u8; 4])
+                        .expect("clear st");
+                    exec.rotary_row(
+                        &io,
+                        dims,
+                        cache,
+                        q8,
+                        ld,
+                        1,
+                        p0,
+                        true,
+                        proj_buf.range(0, ld * 4).expect("dpr"),
+                        None,
+                        None,
+                        q_buf.range(0, hq * hd * 4).expect("dqr"),
+                        &part_buf,
+                        out_buf.range(0, hq * hd * 4).expect("dor"),
+                        pos_dev.range(0, 4).expect("posr"),
+                        kv_len_dev.range(0, 4).expect("kvlr"),
+                        status_dev.range(0, 4).expect("str"),
+                    )
+                    .expect("decode");
+                    exec.note_prefill_chunk(p0, 1);
+                    stream.synchronize().expect("sync dec");
+                }
+                out_buf.read_at(&stream, 0, &mut dec_out).expect("read dec");
+                let floats: Vec<f32> = dec_out
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect();
+                (sk_b, sc_b, adm_b, sel, floats)
+            };
+        let (sk0, sc0, adm0, sel0, out0) = run_arm(false, 0);
+        let (sk1, sc1, adm1, sel1, out1) = run_arm(true, 0);
+        let (sk16, sc16, _adm16, sel16, out16) = run_arm(true, 16);
         assert!(sk0 > 0 && sc0 > 0);
         assert_eq!(sk1, 0, "block_only must allocate zero sketch bytes");
         assert_eq!(sc1, 0, "block_only must allocate zero scores bytes");
+        assert_eq!(sk16, 0, "sub-block 16 block_only must allocate zero sketch");
+        assert_eq!(sc16, 0, "sub-block 16 block_only must allocate zero scores");
         assert_eq!(adm1, adm0 - sk0 - sc0);
         assert!(sel0.contains(&planted_block));
         assert!(sel1.contains(&planted_block));
-        assert!(out0.iter().chain(&out1).all(|v| v.is_finite()));
-        let max_diff = out0
-            .iter()
-            .zip(&out1)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f32, f32::max);
-        assert!(max_diff < 0.25, "block_only decode drifted: {max_diff}");
+        assert!(sel16.contains(&planted_block));
+        assert!(
+            out0.iter()
+                .chain(&out1)
+                .chain(&out16)
+                .all(|v| v.is_finite())
+        );
+        for (label, got) in [("block_only", &out1), ("sub16_block_only", &out16)] {
+            let max_diff = out0
+                .iter()
+                .zip(got)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(max_diff < 0.25, "{label} decode drifted: {max_diff}");
+        }
     }
 
     #[test]

@@ -936,7 +936,7 @@ impl SparseExec {
     /// Clamps the sketch-valid prefix to `tokens` on checkpoint restore or reset.
     pub(crate) fn note_restore(&self, tokens: usize) {
         self.sketch_prefix.note_restore(tokens);
-        if let Some(bt) = self.block_tokens {
+        if let Some(bt) = self.sketch_block_tokens.or(self.block_tokens) {
             let keep = tokens.div_ceil(bt);
             for cell in &self.bounds_reset_from {
                 cell.set(cell.get().min(keep));
@@ -1146,5 +1146,23 @@ mod tests {
         assert_eq!(exec.blocks(), 4096);
         assert_eq!(exec.block_sums_range().expect("range").bytes(), 32_768);
         assert_eq!(exec.block_sums_buffer().expect("buf").bytes(), 32_768);
+        // Sub-block Quest bounds (16 tokens) must keep bounds_reset_from and note_restore in sub-blocks.
+        let sub_g = SparseGeometry {
+            n_q_head: 16,
+            n_kv_head: 2,
+            head_dim: 256,
+            layers: 1,
+            capacity: 1024,
+        };
+        let sub = SparseExec::new_with_sketch_options(&ctx, sub_g, cfg, 0, 128, true, true, 16)
+            .expect("alloc sub16");
+        assert_eq!(sub.blocks(), 8);
+        assert_eq!(sub.sketch_blocks(), 64);
+        assert_eq!(sub.sketch_sub_blocks_per_block(), 8);
+        assert!(sub.bounds_all_ready());
+        sub.note_restore(128);
+        assert!(sub.bounds_covers(0, 1));
+        assert!(!sub.bounds_covers(0, 2));
+        assert!(!sub.bounds_all_ready());
     }
 }
