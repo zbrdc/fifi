@@ -4199,12 +4199,12 @@ impl FinishPool {
         let (tx, work_rx) = mpsc::sync_channel::<(usize, disk_store::ObjectWriter)>(worker_count);
         let work_rx = Arc::new(std::sync::Mutex::new(work_rx));
         let (done_tx, rx) = mpsc::channel();
-        let mut workers = Vec::with_capacity(worker_count);
+        let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::with_capacity(worker_count);
         for i in 0..worker_count {
             let shared = Arc::clone(shared);
             let work_rx = Arc::clone(&work_rx);
             let done_tx = done_tx.clone();
-            let handle = std::thread::Builder::new()
+            let handle = match std::thread::Builder::new()
                 .name(format!("kv-disk-finisher-{i}"))
                 .spawn(move || {
                     loop {
@@ -4213,10 +4213,25 @@ impl FinishPool {
                             break;
                         };
                         let res = writer.finish(&shared.root).map_err(|e| e.to_string());
+                        if let Ok(ref dep) = res {
+                            // Pin immediately under `shared.lock()` so observers polling
+                            // `state.pinned` see completed installs before the next Data chunk.
+                            let mut state = shared.lock();
+                            *state.pinned.entry(dep.id.0).or_insert(0) += 1;
+                            state.pinned_bytes.entry(dep.id.0).or_insert(dep.file_bytes);
+                        }
                         let _ = done_tx.send((index, res));
                     }
-                })
-                .map_err(|e| format!("starting finish worker {i}: {e}"))?;
+                }) {
+                Ok(handle) => handle,
+                Err(e) => {
+                    drop(tx);
+                    for spawned in workers.drain(..) {
+                        let _ = spawned.join();
+                    }
+                    return Err(format!("starting finish worker {i}: {e}"));
+                }
+            };
             workers.push(handle);
         }
         Ok(Self {
@@ -4230,7 +4245,6 @@ impl FinishPool {
 
     fn apply_one(
         &mut self,
-        shared: &Shared,
         installed: &mut [Option<disk_store::Dependency>],
         newly_pinned: &mut Vec<H64>,
         written_bytes: &mut u64,
@@ -4239,7 +4253,12 @@ impl FinishPool {
     ) {
         self.in_flight = self.in_flight.saturating_sub(1);
         match res {
-            Ok(dep) => record_installed(shared, installed, newly_pinned, written_bytes, index, dep),
+            Ok(dep) => {
+                // Worker already inserted the pin under `shared.lock()`.
+                newly_pinned.push(dep.id);
+                *written_bytes = written_bytes.saturating_add(dep.file_bytes);
+                installed[index] = Some(dep);
+            }
             Err(err) => {
                 self.first_err.get_or_insert(err);
             }
@@ -4248,13 +4267,12 @@ impl FinishPool {
 
     fn poll_ready(
         &mut self,
-        shared: &Shared,
         installed: &mut [Option<disk_store::Dependency>],
         newly_pinned: &mut Vec<H64>,
         written_bytes: &mut u64,
     ) -> Result<(), String> {
         while let Ok((index, res)) = self.rx.try_recv() {
-            self.apply_one(shared, installed, newly_pinned, written_bytes, index, res);
+            self.apply_one(installed, newly_pinned, written_bytes, index, res);
         }
         if let Some(err) = self.first_err.clone() {
             return Err(err);
@@ -4271,10 +4289,16 @@ impl FinishPool {
         index: usize,
         writer: disk_store::ObjectWriter,
     ) -> Result<(), String> {
-        self.poll_ready(shared, installed, newly_pinned, written_bytes)?;
+        if let Err(err) = self.poll_ready(installed, newly_pinned, written_bytes) {
+            shared.root.discard_object(writer);
+            return Err(err);
+        }
         let mut pending = (index, writer);
         loop {
-            let tx = self.tx.as_ref().ok_or("the finish pool is closed")?;
+            let Some(tx) = self.tx.as_ref() else {
+                shared.root.discard_object(pending.1);
+                return Err("the finish pool is closed".into());
+            };
             match tx.try_send(pending) {
                 Ok(()) => {
                     self.in_flight += 1;
@@ -4284,24 +4308,20 @@ impl FinishPool {
                     pending = returned;
                     match self.rx.recv() {
                         Ok((idx, res)) => {
-                            self.apply_one(
-                                shared,
-                                installed,
-                                newly_pinned,
-                                written_bytes,
-                                idx,
-                                res,
-                            );
+                            self.apply_one(installed, newly_pinned, written_bytes, idx, res);
                             if let Some(err) = self.first_err.clone() {
+                                shared.root.discard_object(pending.1);
                                 return Err(err);
                             }
                         }
                         Err(_) => {
+                            shared.root.discard_object(pending.1);
                             return Err("the finish worker pool stopped unexpectedly".into());
                         }
                     }
                 }
-                Err(mpsc::TrySendError::Disconnected(_)) => {
+                Err(mpsc::TrySendError::Disconnected(returned)) => {
+                    shared.root.discard_object(returned.1);
                     return Err("the finish worker pool stopped unexpectedly".into());
                 }
             }
@@ -4310,14 +4330,13 @@ impl FinishPool {
 
     fn finish_all(
         mut self,
-        shared: &Shared,
         installed: &mut [Option<disk_store::Dependency>],
         newly_pinned: &mut Vec<H64>,
         written_bytes: &mut u64,
     ) -> Result<(), String> {
         drop(self.tx.take());
         while let Ok((index, res)) = self.rx.recv() {
-            self.apply_one(shared, installed, newly_pinned, written_bytes, index, res);
+            self.apply_one(installed, newly_pinned, written_bytes, index, res);
         }
         for handle in self.workers.drain(..) {
             if handle.join().is_err() {
@@ -4466,7 +4485,6 @@ fn release(shared: &Shared, mut job: Current) {
     }
     if let Some(pool) = job.finisher.take() {
         let _ = pool.finish_all(
-            shared,
             &mut job.installed,
             &mut job.newly_pinned,
             &mut job.written_bytes,
@@ -4536,7 +4554,13 @@ fn feed(
             job.next_obj += 1;
             if pool_workers > 1 {
                 if job.finisher.is_none() {
-                    job.finisher = Some(FinishPool::new(shared, pool_workers)?);
+                    match FinishPool::new(shared, pool_workers) {
+                        Ok(pool) => job.finisher = Some(pool),
+                        Err(err) => {
+                            shared.root.discard_object(writer);
+                            return Err(err);
+                        }
+                    }
                 }
                 let pool = job.finisher.as_mut().expect("the finish pool exists");
                 pool.submit(
@@ -4566,7 +4590,6 @@ fn feed(
     }
     if let Some(pool) = job.finisher.take() {
         pool.finish_all(
-            shared,
             &mut job.installed,
             &mut job.newly_pinned,
             &mut job.written_bytes,

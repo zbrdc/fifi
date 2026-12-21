@@ -702,6 +702,9 @@ pub(crate) struct DiskRoot {
     inject_fsync_dir_target: std::sync::atomic::AtomicU8,
     #[cfg(test)]
     inject_partial_write_failure: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Serializes the short `hard_link` + staging-unlink window so concurrent installers on the
+    /// same `DiskRoot` never observe a transient `nlink == 2` object during `regular_file`.
+    install_lock: std::sync::Mutex<()>,
     unreclaimed_staging: std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>,
 }
 
@@ -966,6 +969,7 @@ impl DiskRoot {
                 inject_partial_write_failure: std::sync::Arc::new(
                     std::sync::atomic::AtomicBool::new(false),
                 ),
+                install_lock: std::sync::Mutex::new(()),
                 unreclaimed_staging: std::sync::Mutex::new(unreclaimed_staging),
             })
         }
@@ -1783,6 +1787,7 @@ impl ObjectWriter {
         let valid_len = self.len;
         let file = self.file.take();
         let failed = self.failed;
+        let mut cleaned = false;
         let outcome = (|| {
             if failed {
                 return Err(DiskMiss::Refused(
@@ -1804,7 +1809,11 @@ impl ObjectWriter {
                 billing_engine: root.marker.billing_engine,
             };
             let installed = root.object_path(&dep.id);
-            if regular_file(&installed, root.owner_uid)?.is_some() {
+            let exists = {
+                let _guard = root.install_lock.lock().unwrap_or_else(|e| e.into_inner());
+                regular_file(&installed, root.owner_uid)?.is_some()
+            };
+            if exists {
                 match verify_object_bytes(
                     &installed,
                     &dep.id,
@@ -1837,7 +1846,16 @@ impl ObjectWriter {
             file.sync_all()
                 .map_err(|e| DiskMiss::Refused(format!("staging sync: {e}")))?;
             drop(file);
-            match std::fs::hard_link(&staged, &installed) {
+            let link_res = {
+                let _guard = root.install_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let res = std::fs::hard_link(&staged, &installed);
+                if res.is_ok() {
+                    let _ = root.record_or_unlink_staging(&staged, byte_hint);
+                    cleaned = true;
+                }
+                res
+            };
+            match link_res {
                 Ok(()) => Ok((dep, true)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     match verify_object_bytes(
@@ -1860,7 +1878,9 @@ impl ObjectWriter {
                 Err(e) => Err(DiskMiss::Refused(format!("object install: {e}"))),
             }
         })();
-        let _ = root.record_or_unlink_staging(&staged, byte_hint);
+        if !cleaned {
+            let _ = root.record_or_unlink_staging(&staged, byte_hint);
+        }
         outcome
     }
 }

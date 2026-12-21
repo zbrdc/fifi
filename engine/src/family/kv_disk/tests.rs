@@ -3970,6 +3970,18 @@ fn multi_object_parallel_finish_preserves_order_bytes_and_cleans_staging_on_abor
         assert_eq!(dep.file_bytes, expected.len() as u64);
     }
 
+    // Duplicate identical objects installed concurrently in one save must never trigger a
+    // transient `nlink == 2` false-positive corruption error.
+    let dup_parts: Vec<Vec<u8>> = vec![vec![0x5a; 32 * 1024]; 8];
+    let dup_key = tokens(1_500, 7);
+    store(&mut cache, &dup_key, Capture::Tip, &dup_parts).unwrap();
+    assert_eq!(
+        fetch(&mut cache, &extended(&dup_key, 3), &shape(&dup_parts))
+            .unwrap()
+            .unwrap(),
+        dup_parts
+    );
+
     // Abort mid-save after queuing more than `FINISH_WORKERS` objects: zero staging leftovers
     // and zero leaked pins in `state.pinned`.
     let abort_key = tokens(1_500, 99);
