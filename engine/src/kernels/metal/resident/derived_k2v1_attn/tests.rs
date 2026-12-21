@@ -2597,3 +2597,202 @@ fn bench_metal_derived_k2v1_tg_budgets_32k_256k() {
         }
     }
 }
+
+#[test]
+fn metal_derived_page_batch_e2e_k2v1_k2v4_k4v4() {
+    use crate::family::step::derived_attention::{
+        Partitions, attend_kernel, page_batch::DerivedPageBatch,
+    };
+    let rig = Rig::new();
+    let (hd, rows, n_pages, gqa, splits) = (128usize, 256usize, 3usize, 4usize, 4usize);
+    let total_rows = rows * n_pages;
+    let keys = synth(total_rows * hd, 0x51a0);
+    let vals = synth(total_rows * hd, 0x62b1);
+    let q = synth(gqa * hd, 0x73c2);
+    let scale = (hd as f32).sqrt().recip();
+    let sink_logit = -0.35_f32;
+    let metrics: Vec<Vec<f64>> = (0..n_pages)
+        .map(|p| mixed_metric(hd, 0x900 + p as u32 * 17))
+        .collect();
+
+    for (kb, vb, expect_exact) in [
+        (2u8, 1u8, true),
+        (2, 2, false),
+        (2, 4, false),
+        (4, 4, false),
+    ] {
+        let mut store = DerivedStore::new(
+            Arc::new(Quota::new(0, 64 << 20)),
+            [3; 32],
+            CodecConfig {
+                chunk_rows: rows,
+                key_bits: kb,
+                value_bits: vb,
+            },
+        );
+        let mut ids = Vec::with_capacity(n_pages);
+        for (p, metric) in metrics.iter().enumerate() {
+            let first = (p * rows) as u64;
+            let kp = store
+                .fit(
+                    PageKey {
+                        tenant: [3; 32],
+                        slot: 0,
+                        visit: 1,
+                        kv_head: 0,
+                        plane: Plane::Key,
+                        first_row: first,
+                        rows,
+                    },
+                    PlaneView {
+                        floats: &keys,
+                        stride: hd,
+                        row_width: hd,
+                    },
+                    total_rows,
+                    metric,
+                )
+                .expect("fit k");
+            let vp = store
+                .fit(
+                    PageKey {
+                        tenant: [3; 32],
+                        slot: 0,
+                        visit: 1,
+                        kv_head: 0,
+                        plane: Plane::Value,
+                        first_row: first,
+                        rows,
+                    },
+                    PlaneView {
+                        floats: &vals,
+                        stride: hd,
+                        row_width: hd,
+                    },
+                    total_rows,
+                    metric,
+                )
+                .expect("fit v");
+            ids.push((kp, vp));
+        }
+        let pairs: Vec<_> = ids
+            .iter()
+            .map(|(k, v)| (store.get(k).expect("k"), store.get(v).expect("v")))
+            .collect();
+        let batch = DerivedPageBatch::pack(&pairs).expect("pack batch");
+        assert_eq!(batch.n_pages, n_pages);
+        assert!(!batch.table_shared, "distinct metrics => per-page tables");
+        assert_eq!(
+            batch.exact_k2v1, expect_exact,
+            "({kb},{vb}) exact_k2v1 flag"
+        );
+
+        let q_buf = Padded::new(&rig.ctx, &f32_bytes(&q), 0);
+        let kp_buf = Padded::new(&rig.ctx, &u32_bytes(&batch.k_packed), 0);
+        let ki_buf = Padded::new(&rig.ctx, &i8_bytes(&batch.k_inv8), 0);
+        let ka_buf = Padded::new(&rig.ctx, &f32_bytes(&batch.k_aux), 0);
+        let vp_buf = Padded::new(&rig.ctx, &u32_bytes(&batch.v_packed), 0);
+        let vi_buf = Padded::new(&rig.ctx, &i8_bytes(&batch.v_inv8), 0);
+        let va_buf = Padded::new(&rig.ctx, &f32_bytes(&batch.v_aux), 0);
+        let total_parts = n_pages * gqa * splits;
+        let om_buf = Padded::new(&rig.ctx, &vec![0u8; total_parts * 4], 0);
+        let ol_buf = Padded::new(&rig.ctx, &vec![0u8; total_parts * 4], 0);
+        let ov_buf = Padded::new(&rig.ctx, &vec![0u8; total_parts * hd * 4], 0);
+        let out_buf = Padded::new(&rig.ctx, &vec![0u8; gqa * hd * 4], 0);
+        let st_buf = Padded::new(&rig.ctx, &u32_bytes(&[0]), 0);
+
+        rig.ctx
+            .derived_k2v1_attn_gqa_pages_with_mode(
+                DerivedK2v1GqaCall {
+                    q: q_buf.all(),
+                    k_packed: kp_buf.all(),
+                    k_inv8: ki_buf.all(),
+                    k_aux: ka_buf.all(),
+                    v_packed: vp_buf.all(),
+                    v_inv8: vi_buf.all(),
+                    v_aux: va_buf.all(),
+                    out_m: om_buf.all(),
+                    out_l: ol_buf.all(),
+                    out_v: ov_buf.all(),
+                    status: st_buf.all(),
+                    shape: DerivedK2v1GqaShape {
+                        head_dim: hd,
+                        rows,
+                        k_row_words: batch.k_row_words,
+                        v_row_words: batch.v_row_words,
+                        n_splits: splits,
+                        gqa_group: gqa,
+                        scale,
+                    },
+                },
+                4,
+                batch.n_pages,
+                batch.table_shared,
+                batch.exact_k2v1,
+            )
+            .expect("gqa_pages");
+        assert_eq!(read_u32(&st_buf, "attn st"), 0, "({kb},{vb}) attn status");
+        rig.ctx
+            .derived_k2v1_merge(DerivedK2v1MergeCall {
+                in_m: om_buf.all(),
+                in_l: ol_buf.all(),
+                in_v: ov_buf.all(),
+                out: out_buf.all(),
+                status: st_buf.all(),
+                shape: DerivedK2v1MergeShape {
+                    head_dim: hd,
+                    gqa_group: gqa,
+                    n_pages: batch.n_pages,
+                    n_splits: splits,
+                    sink_logit,
+                },
+            })
+            .expect("merge");
+        assert_eq!(read_u32(&st_buf, "merge st"), 0, "({kb},{vb}) merge status");
+        let got = floats(&out_buf.read("out"));
+        let mut worst = 0.0f64;
+        for h in 0..gqa {
+            let query = Query {
+                vector: &q[h * hd..(h + 1) * hd],
+                scale: f64::from(scale),
+                bias: Bias {
+                    table: &[],
+                    extent: 0,
+                    relative: &[],
+                },
+                position: total_rows as u64,
+            };
+            let ref_out = attend_kernel(
+                &query,
+                f64::from(sink_logit),
+                Partitions {
+                    pages: &pairs,
+                    resident: &[],
+                    tail: total_rows as u64..total_rows as u64,
+                    exact: |_| Ok((vec![0.0; hd], vec![0.0; hd])),
+                },
+            )
+            .expect("attend_kernel");
+            for d in 0..hd {
+                let err = (f64::from(got[h * hd + d]) - ref_out[d]).abs();
+                worst = worst.max(err);
+            }
+        }
+        let dev_bytes = (batch.k_packed.len() + batch.v_packed.len()) * 4
+            + batch.k_inv8.len()
+            + batch.v_inv8.len()
+            + (batch.k_aux.len() + batch.v_aux.len()) * 4;
+        let fp16_bytes = total_rows * hd * 4;
+        eprintln!(
+            "METAL_BATCH_E2E k={kb} v={vb} exact={} kw={} vw={} dev_B={dev_bytes} ratio={:.4}x worst_err={worst:.3e}",
+            batch.exact_k2v1,
+            batch.k_row_words,
+            batch.v_row_words,
+            fp16_bytes as f64 / dev_bytes as f64
+        );
+        assert!(
+            worst <= 1e-4,
+            "({kb},{vb}) Metal DerivedPageBatch drift vs f64 attend_kernel: {worst:.3e}"
+        );
+    }
+}
