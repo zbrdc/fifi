@@ -189,7 +189,6 @@ pub(crate) mod head;
 )]
 pub(crate) mod host_state;
 pub(crate) mod indexer;
-#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) mod input_rows;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod keep;
