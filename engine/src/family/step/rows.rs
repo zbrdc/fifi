@@ -6043,6 +6043,156 @@ mod swiglu_fusion_tests {
         );
         crate::kernels::cuda::record_device_test_passed(TEST);
     }
+    #[test]
+    fn exact_project_into_multi_row_matches_single_row_bits() {
+        const TEST: &str =
+            "family::step::rows::exact_project_into_multi_row_matches_single_row_bits";
+        if !crate::kernels::cuda::device_present(TEST) {
+            return;
+        }
+        use crate::kernels::cuda::QuantTensor;
+        use crate::weights::GgufType;
+
+        let ctx = CudaContext::new().expect("CUDA context");
+        let stream = ctx.stream().expect("stream");
+        let mut seed: u64 = 0x243f_6a88_85a3_08d3;
+        let mut next_u32 = || -> u32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as u32
+        };
+
+        let (k, rows) = (256usize, 64usize);
+        let col_off = 12usize;
+        let ld = rows + 24;
+        let max_n = MATVEC_ROWS;
+        let x_host: Vec<f32> = (0..max_n * k)
+            .map(|i| (((i * 17 + 5) % 41) as f32 - 20.0) * 0.03)
+            .collect();
+        let x_bytes: Vec<u8> = x_host.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let x_buf = ctx.upload(&x_bytes).expect("x_buf");
+        let dummy_q8 = ctx.upload(&vec![0u8; q8(k, max_n)]).expect("dummy_q8");
+        let empty_weights = CudaWeights::from_weights(Vec::new()).expect("empty weights");
+        let product_q8 = ctx.upload(&vec![0u8; q8(k, max_n)]).expect("product_q8");
+        let fixup = ctx.upload(&vec![0u8; 4096]).expect("fixup");
+        let io = StepIo::<Cuda> {
+            family: "test",
+            ctx: &ctx,
+            stream: &stream,
+            weights: &empty_weights,
+            derived: None,
+            product_q8: &product_q8,
+            fixup: &fixup,
+            exact: true,
+        };
+        let x_rows = Rows::<Cuda> {
+            q8: &dummy_q8,
+            f32: Some(&x_buf),
+        };
+
+        for (ty, block_elems, block_bytes, scale_offsets) in [
+            (GgufType::Q80, 32usize, 34usize, &[0usize][..]),
+            (GgufType::Q4K, 256, 144, &[0, 2][..]),
+            (GgufType::Q5K, 256, 176, &[0, 2][..]),
+            (GgufType::Q6K, 256, 210, &[208][..]),
+        ] {
+            let blocks = rows * (k / block_elems);
+            let mut data = vec![0u8; blocks * block_bytes];
+            for b in 0..blocks {
+                let off = b * block_bytes;
+                for byte in &mut data[off..off + block_bytes] {
+                    *byte = (next_u32() & 0xff) as u8;
+                }
+                for &s_off in scale_offsets {
+                    let scale_bits: u16 = 0x2c00 + ((next_u32() % 0x0600) as u16);
+                    data[off + s_off..off + s_off + 2].copy_from_slice(&scale_bits.to_le_bytes());
+                }
+            }
+            let source_len = data.len();
+            let mut read = |at: usize, dst: &mut [u8]| -> Result<(), EngError> {
+                dst.copy_from_slice(&data[at..at + dst.len()]);
+                Ok(())
+            };
+            let weight = ctx
+                .upload_native(
+                    QuantTensor {
+                        name: "test.exact_dq_cols",
+                        ty,
+                        n_rows: rows,
+                        k,
+                        source_len,
+                    },
+                    1 << 20,
+                    &mut read,
+                )
+                .expect("upload native weight");
+
+            let mut ref_cols = Vec::with_capacity(max_n);
+            for col in 0..max_n {
+                let x_col = ctx
+                    .upload(&x_bytes[col * k * 4..(col + 1) * k * 4])
+                    .expect("x col");
+                let y_buf = ctx.upload(&vec![0u8; rows * 4]).expect("y single");
+                Cuda::project_into(
+                    &io,
+                    &weight,
+                    Rows::<Cuda> {
+                        q8: &dummy_q8,
+                        f32: Some(&x_col),
+                    },
+                    1,
+                    Out {
+                        dst: y_buf.range(0, rows * 4).expect("y range"),
+                        col_off: 0,
+                        ld: rows,
+                    },
+                )
+                .expect("single-row exact project_into");
+                stream.synchronize().expect("sync single");
+                let mut raw = vec![0u8; rows * 4];
+                y_buf.read_at(&stream, 0, &mut raw).expect("read single");
+                ref_cols.push(
+                    raw.chunks_exact(4)
+                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                        .collect::<Vec<_>>(),
+                );
+            }
+
+            for n in [2usize, 4, max_n] {
+                let dst_elems = (n - 1) * ld + col_off + rows;
+                let dst_buf = ctx.upload(&vec![0u8; dst_elems * 4]).expect("y multi");
+                Cuda::project_into(
+                    &io,
+                    &weight,
+                    x_rows,
+                    n,
+                    Out {
+                        dst: dst_buf.range(0, dst_elems * 4).expect("dst range"),
+                        col_off,
+                        ld,
+                    },
+                )
+                .expect("multi-row exact project_into");
+                stream.synchronize().expect("sync multi");
+                let mut raw = vec![0u8; dst_elems * 4];
+                dst_buf.read_at(&stream, 0, &mut raw).expect("read multi");
+                let multi: Vec<f32> = raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                for col in 0..n {
+                    for r in 0..rows {
+                        let got = multi[col * ld + col_off + r];
+                        let want = ref_cols[col][r];
+                        assert_eq!(
+                            got.to_bits(),
+                            want.to_bits(),
+                            "{ty:?} n={n} col={col} row={r}: got={got} want={want}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
