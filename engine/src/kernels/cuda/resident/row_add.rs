@@ -14,6 +14,9 @@ use crate::kernels::cuda::context::{
 };
 use crate::kernels::cuda::native::resident::row_add::{RowAddRaw, row_add_launch};
 
+/// Maximum element count supported by a single [`CudaContext::row_add`] launch.
+pub(crate) const MAX_ROW_ADD_ELEMS: usize = 4_194_304;
+
 /// With `fused` set, `out` holds the published bf16 roundtrip (nonfinite sums become 0 with the
 /// flag's bit0 set) instead of the plain sum; `fused` requires `flag`.
 pub(crate) struct RowAddCall<'b> {
@@ -46,9 +49,9 @@ impl CudaContext {
             .n
             .checked_mul(4)
             .ok_or_else(|| EngError::BadRequest("the row_add size overflows".to_owned()))?;
-        if !(32..=4_194_304).contains(&call.n) || !call.n.is_multiple_of(32) {
+        if !(32..=MAX_ROW_ADD_ELEMS).contains(&call.n) || !call.n.is_multiple_of(32) {
             return Err(EngError::BadRequest(format!(
-                "the row_add needs n as a multiple of 32 up to 4194304, got {}",
+                "the row_add needs n as a multiple of 32 up to {MAX_ROW_ADD_ELEMS}, got {}",
                 call.n
             )));
         }

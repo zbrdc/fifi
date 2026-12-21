@@ -260,12 +260,25 @@ use crate::kernels::cuda::resident::dense_gemv::{DenseDtype, DenseGemvCall, Dens
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::ple_block::{PleConvCall, PleGateCall, PleRowsCall};
 #[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::resident::row_add::RowAddCall;
+use crate::kernels::cuda::resident::row_add::{MAX_ROW_ADD_ELEMS, RowAddCall};
 #[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
+use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
 
 #[cfg(feature = "native-cuda")]
 const F32: usize = size_of::<f32>();
+
+/// Splits `total` elements into `(offset_elems, len_elems)` strips capped at `max_elems`.
+#[cfg(any(test, feature = "native-cuda"))]
+fn row_add_strips(total: usize, max_elems: usize) -> Vec<(usize, usize)> {
+    let mut strips = Vec::new();
+    let mut done = 0usize;
+    while done < total && max_elems > 0 {
+        let take = (total - done).min(max_elems);
+        strips.push((done, take));
+        done += take;
+    }
+    strips
+}
 
 /// The n-gram block of a model on the card: its constants, the six tensors it reads, the scratch
 /// of a chunk and the ring of the session.
@@ -301,43 +314,55 @@ pub(crate) struct NgramBlock<'a> {
     /// `width x conv_kernel`.
     pub(crate) conv: DeviceRange<'a>,
     /// The stored rows of a chunk.
-    pub(crate) raw: &'a DeviceBuffer,
+    pub(crate) raw: DeviceRange<'a>,
     /// The decoded rows of a chunk: `rows x embed`.
-    pub(crate) rows: &'a DeviceBuffer,
+    pub(crate) rows: DeviceRange<'a>,
     /// The keys of a chunk: `rows x width`.
-    pub(crate) keys: &'a DeviceBuffer,
+    pub(crate) keys: DeviceRange<'a>,
     /// The value of a chunk: `rows x hidden`.
-    pub(crate) projected: &'a DeviceBuffer,
+    pub(crate) projected: DeviceRange<'a>,
     /// The gate and the normed gate of the token being folded: `width` each.
-    pub(crate) gated: &'a DeviceBuffer,
-    pub(crate) normed: &'a DeviceBuffer,
+    pub(crate) gated: DeviceRange<'a>,
+    pub(crate) normed: DeviceRange<'a>,
     /// The update of every token of a chunk: `rows x width`.
-    pub(crate) update: &'a DeviceBuffer,
+    pub(crate) update: DeviceRange<'a>,
     /// The ring of the session.
-    pub(crate) ring: &'a DeviceBuffer,
+    pub(crate) ring: DeviceRange<'a>,
 }
 
 #[cfg(feature = "native-cuda")]
 impl NgramBlock<'_> {
-    /// The values of one token's streams.
-    pub(crate) fn width(&self) -> usize {
-        self.branches * self.hidden
+    /// The values of one token's streams, checked against overflow.
+    pub(crate) fn checked_width(&self) -> Result<usize, EngError> {
+        self.branches
+            .checked_mul(self.hidden)
+            .ok_or_else(|| EngError::BadRequest("the n-gram width overflows".to_owned()))
     }
 
     /// The f32 values of the ring.
     pub(crate) fn ring_len(&self) -> Result<usize, EngError> {
-        ring_len(self.width(), self.conv_kernel, self.ngram)
+        ring_len(self.checked_width()?, self.conv_kernel, self.ngram)
     }
 
     /// Refuses a block the shared kernels cannot run. The stream width is added back with the
     /// shared row add, which works in whole groups of 32 values, so a width that is not one is
     /// refused here by name instead of partway through a chunk.
     pub(crate) fn check(&self) -> Result<(), EngError> {
-        let width = self.width();
-        if !width.is_multiple_of(32) {
+        let width = self.checked_width()?;
+        if width == 0 || !width.is_multiple_of(32) {
             return Err(EngError::BadRequest(format!(
-                "an n-gram block folds into streams of {width} values, which is not a multiple of 32"
+                "an n-gram block folds into streams of {width} values, which is not a positive multiple of 32"
             )));
+        }
+        if self.rows_per_token == 0 || self.embed == 0 {
+            return Err(EngError::BadRequest(
+                "an n-gram block requires positive rows_per_token and embed".to_owned(),
+            ));
+        }
+        if self.conv_kernel < 2 {
+            return Err(EngError::BadRequest(
+                "an n-gram block requires conv_kernel >= 2".to_owned(),
+            ));
         }
         self.ring_len().map(drop)
     }
@@ -346,12 +371,13 @@ impl NgramBlock<'_> {
     /// ring: the stored rows, the decoded rows, the keys, the value, the update, and the two
     /// single-token scratch rows. A step charges these to its workspace before it allocates.
     pub(crate) fn workspace_bytes(&self, rows: usize) -> Result<u64, EngError> {
-        let width = self.width();
+        let overflow = || EngError::MemoryPlan("the n-gram workspace overflows".to_owned());
+        let width = self.checked_width().map_err(|_| overflow())?;
         let floats = |count: usize| -> Result<u64, EngError> {
             count
                 .checked_mul(F32)
                 .map(|bytes| bytes as u64)
-                .ok_or_else(|| EngError::MemoryPlan("the n-gram workspace overflows".to_owned()))
+                .ok_or_else(overflow)
         };
         let stored = rows
             .checked_mul(self.rows_per_token)
@@ -359,10 +385,10 @@ impl NgramBlock<'_> {
             .ok_or_else(|| EngError::MemoryPlan("the n-gram rows overflow".to_owned()))?;
         let mut total = stored as u64;
         for count in [
-            rows * self.embed,
-            rows * width,
-            rows * self.hidden,
-            rows * width,
+            rows.checked_mul(self.embed).ok_or_else(overflow)?,
+            rows.checked_mul(width).ok_or_else(overflow)?,
+            rows.checked_mul(self.hidden).ok_or_else(overflow)?,
+            rows.checked_mul(width).ok_or_else(overflow)?,
             width,
             width,
         ] {
@@ -381,30 +407,49 @@ impl NgramBlock<'_> {
         stream: &DeviceStream,
         n: usize,
     ) -> Result<(), EngError> {
+        self.check()?;
+        if n == 0 {
+            return Ok(());
+        }
+        let width = self.checked_width()?;
+        let rows_count = n
+            .checked_mul(self.rows_per_token)
+            .ok_or_else(|| EngError::BadRequest("the n-gram row count overflows".to_owned()))?;
+        let raw_bytes = rows_count
+            .checked_mul(self.row_bytes)
+            .ok_or_else(|| EngError::BadRequest("the n-gram raw bytes overflow".to_owned()))?;
+        let embed_bytes = n
+            .checked_mul(self.embed)
+            .and_then(|elems| elems.checked_mul(F32))
+            .ok_or_else(|| EngError::BadRequest("the n-gram embed bytes overflow".to_owned()))?;
         ctx.ple_rows(
             stream,
             PleRowsCall {
-                out: self.rows.range(0, n * self.embed * F32)?,
-                raw: self
-                    .raw
-                    .range(0, n * self.rows_per_token * self.row_bytes)?,
+                out: self.rows.slice(0, embed_bytes)?,
+                raw: self.raw.slice(0, raw_bytes)?,
                 scale: self.scale,
-                rows: n * self.rows_per_token,
+                rows: rows_count,
                 head_dim: self.row_dim,
             },
         )?;
         for (features, weight, out) in [
-            (self.width(), self.key, self.keys),
+            (width, self.key, self.keys),
             (self.hidden, self.value, self.projected),
         ] {
+            let out_bytes = n
+                .checked_mul(features)
+                .and_then(|elems| elems.checked_mul(F32))
+                .ok_or_else(|| {
+                    EngError::BadRequest("the n-gram projection bytes overflow".to_owned())
+                })?;
             ctx.dense_gemv(
                 stream,
                 DenseGemvCall {
                     shape: DenseGemvShape::packed(n, features, self.embed),
                     dtype: self.dtype,
                     w: weight,
-                    x: self.rows.range(0, n * self.embed * F32)?,
-                    y: out.range(0, n * features * F32)?,
+                    x: self.rows.slice(0, embed_bytes)?,
+                    y: out.slice(0, out_bytes)?,
                 },
             )?;
         }
@@ -413,6 +458,7 @@ impl NgramBlock<'_> {
 
     /// Folds the `n` projected tokens into the residual: `next = cur + update`, so the caller
     /// flips to `next`. Every token gates against its own streams and advances the ring, in order.
+    /// Splits the residual add across `MAX_ROW_ADD_ELEMS`-element strips for wide chunks.
     pub(crate) fn fold(
         &self,
         ctx: &CudaContext,
@@ -422,22 +468,67 @@ impl NgramBlock<'_> {
         n: usize,
     ) -> Result<(), EngError> {
         self.check()?;
-        let width = self.width();
+        if n == 0 {
+            return Ok(());
+        }
+        let width = self.checked_width()?;
+        let width_bytes = width
+            .checked_mul(F32)
+            .ok_or_else(|| EngError::BadRequest("the n-gram width overflows".to_owned()))?;
+        let hidden_bytes = self
+            .hidden
+            .checked_mul(F32)
+            .ok_or_else(|| EngError::BadRequest("the n-gram hidden width overflows".to_owned()))?;
+        let ring_bytes = self
+            .ring_len()?
+            .checked_mul(F32)
+            .ok_or_else(|| EngError::BadRequest("the n-gram ring overflows".to_owned()))?;
+        let total = n
+            .checked_mul(width)
+            .ok_or_else(|| EngError::BadRequest("the n-gram residual add overflows".to_owned()))?;
+        let total_bytes = total.checked_mul(F32).ok_or_else(|| {
+            EngError::BadRequest("the n-gram residual add bytes overflow".to_owned())
+        })?;
+        // Preflight full-chunk bounds, alignment, and cross-strip disjointness before launching
+        // any kernel or mutating `self.ring`.
+        let full_next = next.slice(0, total_bytes)?;
+        let full_cur = cur.slice(0, total_bytes)?;
+        let full_update = self.update.slice(0, total_bytes)?;
+        for (name, range) in [
+            ("next", full_next),
+            ("cur", full_cur),
+            ("update", full_update),
+        ] {
+            if !range.offset().is_multiple_of(F32) {
+                return Err(EngError::BadRequest(format!(
+                    "the n-gram {name} range offset {} is not 4-byte aligned",
+                    range.offset()
+                )));
+            }
+        }
+        if full_next.overlaps(&full_cur) || full_next.overlaps(&full_update) {
+            return Err(EngError::BadRequest(
+                "the n-gram next range overlaps cur or update".to_owned(),
+            ));
+        }
         for token in 0..n {
-            let at = token * width * F32;
+            let at = token.checked_mul(width_bytes).ok_or_else(|| {
+                EngError::BadRequest("the n-gram token offset overflows".to_owned())
+            })?;
+            let value_at = token.checked_mul(hidden_bytes).ok_or_else(|| {
+                EngError::BadRequest("the n-gram value offset overflows".to_owned())
+            })?;
             ctx.ple_gate(
                 stream,
                 PleGateCall {
-                    keys: self.keys.range(at, width * F32)?,
-                    hyper: cur.slice(at, width * F32)?,
-                    value: self
-                        .projected
-                        .range(token * self.hidden * F32, self.hidden * F32)?,
+                    keys: self.keys.slice(at, width_bytes)?,
+                    hyper: cur.slice(at, width_bytes)?,
+                    value: self.projected.slice(value_at, hidden_bytes)?,
                     norm_key: self.norm_key,
                     norm_query: self.norm_query,
                     norm_conv: self.norm_conv,
-                    gated: self.gated.range(0, width * F32)?,
-                    normed: self.normed.range(0, width * F32)?,
+                    gated: self.gated.slice(0, width_bytes)?,
+                    normed: self.normed.slice(0, width_bytes)?,
                     eps: self.eps,
                     branches: self.branches,
                     hidden: self.hidden,
@@ -446,28 +537,37 @@ impl NgramBlock<'_> {
             ctx.ple_conv(
                 stream,
                 PleConvCall {
-                    gated: self.gated.range(0, width * F32)?,
-                    normed: self.normed.range(0, width * F32)?,
+                    gated: self.gated.slice(0, width_bytes)?,
+                    normed: self.normed.slice(0, width_bytes)?,
                     conv: self.conv,
-                    ring: self.ring.range(0, self.ring_len()? * F32)?,
-                    out: self.update.range(at, width * F32)?,
+                    ring: self.ring.slice(0, ring_bytes)?,
+                    out: self.update.slice(at, width_bytes)?,
                     width,
                     conv_kernel: self.conv_kernel,
                     ngram: self.ngram,
                 },
             )?;
         }
-        ctx.row_add(
-            stream,
-            RowAddCall {
-                out: next,
-                x: cur,
-                y: self.update.range(0, n * width * F32)?,
-                n: n * width,
-                flag: None,
-                fused: false,
-            },
-        )
+        for (done, take) in row_add_strips(total, MAX_ROW_ADD_ELEMS) {
+            let off = done.checked_mul(F32).ok_or_else(|| {
+                EngError::BadRequest("the n-gram strip offset overflows".to_owned())
+            })?;
+            let bytes = take.checked_mul(F32).ok_or_else(|| {
+                EngError::BadRequest("the n-gram strip bytes overflow".to_owned())
+            })?;
+            ctx.row_add(
+                stream,
+                RowAddCall {
+                    out: full_next.slice(off, bytes)?,
+                    x: full_cur.slice(off, bytes)?,
+                    y: full_update.slice(off, bytes)?,
+                    n: take,
+                    flag: None,
+                    fused: false,
+                },
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -615,5 +715,20 @@ mod tests {
         assert!(ring_len(8, 0, 3).is_err());
         assert!(ring_len(8, 4, 0).is_err());
         assert!(ring_len(usize::MAX, 4, 3).is_err());
+    }
+
+    #[test]
+    fn row_add_strips_splits_exact_and_partial_tail() {
+        assert_eq!(row_add_strips(0, 4_194_304), vec![]);
+        assert_eq!(row_add_strips(96, 4_194_304), vec![(0, 96)]);
+        assert_eq!(row_add_strips(4_194_304, 4_194_304), vec![(0, 4_194_304)]);
+        assert_eq!(
+            row_add_strips(4_194_304 + 32, 4_194_304),
+            vec![(0, 4_194_304), (4_194_304, 32)]
+        );
+        assert_eq!(
+            row_add_strips(8_388_608, 4_194_304),
+            vec![(0, 4_194_304), (4_194_304, 4_194_304)]
+        );
     }
 }

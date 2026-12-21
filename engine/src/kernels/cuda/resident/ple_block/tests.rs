@@ -411,20 +411,41 @@ mod the_shared_block {
             }
         }
 
+        const GUARD: usize = 256;
+        let guarded = |bytes: &[u8]| {
+            let mut buf = vec![0xaau8; GUARD];
+            buf.extend_from_slice(bytes);
+            buf.resize(buf.len() + GUARD, 0xaa);
+            ctx.upload(&buf).expect("guarded upload")
+        };
+        let guarded_filled = |fill: u8, len: usize| guarded(&vec![fill; len]);
+        let assert_guards = |buf: &crate::kernels::cuda::DeviceBuffer, len: usize, what: &str| {
+            let all = testkit::read_bytes(&ctx, buf, GUARD + len + GUARD);
+            assert!(
+                all[..GUARD].iter().all(|&b| b == 0xaa),
+                "{what} leading guard"
+            );
+            assert!(
+                all[GUARD + len..].iter().all(|&b| b == 0xaa),
+                "{what} trailing guard"
+            );
+            all
+        };
+
         let up = |v: &[f32]| testkit::upload_f32(&ctx, v);
-        let raw_d = ctx.upload(&raw).expect("raw");
+        let raw_d = guarded(&raw);
         let (key_d, value_d) = (up(&key), up(&value_w));
         let (nk_d, nq_d, nc_d, conv_d) =
             (up(&norm_key), up(&norm_query), up(&norm_conv), up(&conv));
         let cur_d = up(&streams);
         let next_d = testkit::upload_filled(&ctx, 0xff, tokens * width * 4);
-        let rows_d = testkit::upload_filled(&ctx, 0xff, tokens * embed * 4);
-        let keys_d = testkit::upload_filled(&ctx, 0xff, tokens * width * 4);
-        let projected_d = testkit::upload_filled(&ctx, 0xff, tokens * hidden * 4);
-        let gated_d = testkit::upload_filled(&ctx, 0xff, width * 4);
-        let normed_d = testkit::upload_filled(&ctx, 0xff, width * 4);
-        let update_d = testkit::upload_filled(&ctx, 0xff, tokens * width * 4);
-        let ring_d = testkit::upload_filled(&ctx, 0, ring_len * 4);
+        let rows_d = guarded_filled(0xff, tokens * embed * 4);
+        let keys_d = guarded_filled(0xff, tokens * width * 4);
+        let projected_d = guarded_filled(0xff, tokens * hidden * 4);
+        let gated_d = guarded_filled(0xff, width * 4);
+        let normed_d = guarded_filled(0xff, width * 4);
+        let update_d = guarded_filled(0xff, tokens * width * 4);
+        let ring_d = guarded_filled(0, ring_len * 4);
 
         let row_bytes = raw.len() / (tokens * rows_per_token);
         let block = NgramBlock {
@@ -445,14 +466,18 @@ mod the_shared_block {
             norm_query: nq_d.range(0, width * 4).expect("norm query"),
             norm_conv: nc_d.range(0, width * 4).expect("norm conv"),
             conv: conv_d.range(0, conv.len() * 4).expect("conv"),
-            raw: &raw_d,
-            rows: &rows_d,
-            keys: &keys_d,
-            projected: &projected_d,
-            gated: &gated_d,
-            normed: &normed_d,
-            update: &update_d,
-            ring: &ring_d,
+            raw: raw_d.range(GUARD, raw.len()).expect("raw range"),
+            rows: rows_d.range(GUARD, tokens * embed * 4).expect("rows range"),
+            keys: keys_d.range(GUARD, tokens * width * 4).expect("keys range"),
+            projected: projected_d
+                .range(GUARD, tokens * hidden * 4)
+                .expect("projected range"),
+            gated: gated_d.range(GUARD, width * 4).expect("gated range"),
+            normed: normed_d.range(GUARD, width * 4).expect("normed range"),
+            update: update_d
+                .range(GUARD, tokens * width * 4)
+                .expect("update range"),
+            ring: ring_d.range(GUARD, ring_len * 4).expect("ring range"),
         };
         assert_eq!(block.ring_len().expect("ring"), ring_len);
         block.check().expect("check");
@@ -486,7 +511,15 @@ mod the_shared_block {
         for (i, (g, w)) in got.iter().zip(&want).enumerate() {
             assert!(close(*g, *w), "stream {i}: {g} against {w}");
         }
-        let got_ring = testkit::floats(&testkit::read_bytes(&ctx, &ring_d, ring_len * 4));
+        let _ = assert_guards(&raw_d, raw.len(), "raw");
+        let _ = assert_guards(&rows_d, tokens * embed * 4, "rows");
+        let _ = assert_guards(&keys_d, tokens * width * 4, "keys");
+        let _ = assert_guards(&projected_d, tokens * hidden * 4, "projected");
+        let _ = assert_guards(&gated_d, width * 4, "gated");
+        let _ = assert_guards(&normed_d, width * 4, "normed");
+        let _ = assert_guards(&update_d, tokens * width * 4, "update");
+        let ring_all = assert_guards(&ring_d, ring_len * 4, "ring");
+        let got_ring = testkit::floats(&ring_all[GUARD..GUARD + ring_len * 4]);
         for (i, (g, w)) in got_ring.iter().zip(&ring).enumerate() {
             assert!(close(*g, *w), "ring {i}: {g} against {w}");
         }
