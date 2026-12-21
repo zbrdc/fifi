@@ -64,6 +64,7 @@ fn sparse_block_sketch_parity_and_multi_query_score() {
     for (hq, hkv, hd, rank, bt, blocks) in [
         (16usize, 2usize, 256usize, 16usize, 16usize, 8usize),
         (8, 2, 128, 72, 16, 6),
+        (4, 2, 64, 6, 8, 6),
     ] {
         let rows = bt * blocks;
         let mut rng = Rng::new(0x51a7_e001 ^ (hd as u64));
@@ -454,6 +455,41 @@ fn sparse_block_sketch_refusals_and_nan_poison() {
         },
     )
     .expect("poisoned score launch");
+    assert_eq!(read_u32(&status_dev, &stream), 4);
+
+    // Inverted finite bounds (lo > hi) must raise status mask 4 in the vec8 fast path.
+    status_dev
+        .write_at(&stream, 0, &0u32.to_le_bytes())
+        .expect("clear status inv");
+    let mut inv_bounds = vec![0u16; bounds_elems];
+    // Encode fp16 +1.0 (0x3c00) in lo and -1.0 (0xbc00) in hi for block 0 head 0.
+    inv_bounds[0] = 0x3c00;
+    inv_bounds[rank] = 0xbc00;
+    let inv_bytes: Vec<u8> = inv_bounds.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let inv_dev = ctx.upload(&inv_bytes).expect("inv bounds");
+    ctx.sparse_block_sketch_score(
+        &stream,
+        BlockSketchScoreShape {
+            n_samples: 1,
+            q_stride_floats: 0,
+            n_q_head: hq,
+            n_kv_head: hkv,
+            head_dim: hd,
+            rank,
+            blocks,
+            past_blocks: 1,
+            scale: 1.0,
+            q_total_rows: 0,
+        },
+        BlockSketchScoreData {
+            q: q_dev.range(0, hq * hd * 4).expect("qr"),
+            basis: basis_dev.range(0, basis.len() * 4).expect("bas"),
+            bounds: inv_dev.range(0, bounds_elems * 2).expect("ib"),
+            block_scores: scores_dev.range(0, hkv * blocks * 4).expect("sc"),
+            status: status_dev.range(0, 4).expect("st"),
+        },
+    )
+    .expect("inverted bounds score launch");
     assert_eq!(read_u32(&status_dev, &stream), 4);
 }
 
@@ -1060,5 +1096,108 @@ fn bench_sparse_block_sketch_fused_chunk() {
         println!(
             "bench_sparse_block_sketch_sweep(hkv={s_hkv},hd={hd},rank={rank},bt={bt},rows={s_rows}): sketch_only={sk_only_us:.2}us fus={s_fus_us:.2}us block_only={s_bo_us:.2}us"
         );
+    }
+}
+
+#[test]
+#[ignore = "GPU timing microbench: sparse_block_sketch_score latency across 32K..1M contexts"]
+fn bench_sparse_block_sketch_score() {
+    if !testkit::device_present("bench_sparse_block_sketch_score") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("cuda ctx");
+    let stream = ctx.stream().expect("stream");
+    let (hkv, gqa, hd, rank) = (2usize, 8usize, 256usize, 16usize);
+    let hq = hkv * gqa;
+    let max_blocks = 65_536usize;
+    let basis = projection_basis(hkv, hd, rank);
+    let basis_dev = ctx.upload(&f32s_to_bytes(&basis)).expect("basis");
+    let bounds_elems = hkv * max_blocks * 2 * rank;
+    let bounds_dev = ctx.allocate(bounds_elems * 2).expect("bounds");
+    ctx.sparse_block_sketch_reset(
+        &stream,
+        bounds_dev.range(0, bounds_elems * 2).expect("br"),
+        BlockSketchResetShape {
+            n_kv_head: hkv,
+            blocks: max_blocks,
+            rank,
+            blk_begin: 0,
+            blk_end: max_blocks,
+        },
+    )
+    .expect("reset");
+    let mut seed_k = vec![0.0f32; 16 * hkv * hd];
+    for (i, v) in seed_k.iter_mut().enumerate() {
+        *v = (((i * 37 + 13) % 97) as f32 - 48.0) * 0.02;
+    }
+    let seed_dev = ctx.upload(&f32s_to_bytes(&seed_k)).expect("seed_k");
+    for p0 in (0..max_blocks).step_by(16) {
+        ctx.sparse_block_sketch_append_chunk(
+            &stream,
+            BlockSketchAppendShape {
+                rows: 16,
+                n_kv_head: hkv,
+                head_dim: hd,
+                rank,
+                cells: max_blocks,
+                block_tokens: 1,
+                blocks: max_blocks,
+            },
+            BlockSketchAppendData {
+                k: seed_dev.range(0, seed_k.len() * 4).expect("k"),
+                basis: basis_dev.range(0, basis.len() * 4).expect("b"),
+                bounds: bounds_dev.range(0, bounds_elems * 2).expect("bd"),
+            },
+            p0,
+        )
+        .expect("fill bounds");
+    }
+    let scores_dev = ctx.allocate(hkv * max_blocks * 4).expect("scores");
+    let status_dev = ctx.upload(&0u32.to_le_bytes()).expect("status");
+    let scale = 1.0 / (rank as f32).sqrt();
+    for n_samples in [1usize, 8usize] {
+        let q = vec![0.05f32; n_samples * hq * hd];
+        let q_dev = ctx.upload(&f32s_to_bytes(&q)).expect("q");
+        for past_blocks in [2048usize, 4096, 8192, 16384, 65536] {
+            let sh = BlockSketchScoreShape {
+                n_samples,
+                q_stride_floats: if n_samples > 1 { hq * hd } else { 0 },
+                n_q_head: hq,
+                n_kv_head: hkv,
+                head_dim: hd,
+                rank,
+                blocks: max_blocks,
+                past_blocks,
+                scale,
+                q_total_rows: 0,
+            };
+            let run_once = || {
+                ctx.sparse_block_sketch_score(
+                    &stream,
+                    sh,
+                    BlockSketchScoreData {
+                        q: q_dev.range(0, q.len() * 4).expect("qr"),
+                        basis: basis_dev.range(0, basis.len() * 4).expect("bas"),
+                        bounds: bounds_dev.range(0, bounds_elems * 2).expect("bd"),
+                        block_scores: scores_dev.range(0, hkv * max_blocks * 4).expect("sc"),
+                        status: status_dev.range(0, 4).expect("st"),
+                    },
+                )
+                .expect("score");
+            };
+            for _ in 0..10 {
+                run_once();
+            }
+            stream.synchronize().expect("warm");
+            let iters = if past_blocks >= 65536 { 100 } else { 400 };
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                run_once();
+            }
+            stream.synchronize().expect("sync");
+            let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            assert_eq!(read_u32(&status_dev, &stream), 0);
+            println!("SKETCH_SCORE samples={n_samples} past_blocks={past_blocks} us={us:.2}");
+        }
     }
 }
