@@ -605,6 +605,10 @@ struct State {
     object_refs: std::collections::HashMap<[u8; 32], (usize, u64)>,
     /// Reference counts of manifest SHAs present in live `records`.
     record_shas: std::collections::HashMap<[u8; 32], usize>,
+    /// Per-namespace compressed radix trie indexing live `Record::tokens` to `(sha, capture)` for
+    /// `O(match_len)` exact, prefix, longest-prefix, and longest-common-prefix lookups.
+    prefix_index:
+        std::collections::HashMap<[u8; 32], super::prefix_index::TokenPrefixIndex<(H64, Capture)>>,
     /// Optional shared physical storage budget coordinated with Honeycomb NVMe spill.
     shared_budget: Option<Arc<SharedDiskBudget>>,
     /// Live byte footprint currently reconciled into `shared_budget`.
@@ -619,10 +623,18 @@ impl State {
         unique_object_bytes: &mut u64,
         object_refs: &mut std::collections::HashMap<[u8; 32], (usize, u64)>,
         record_shas: &mut std::collections::HashMap<[u8; 32], usize>,
+        prefix_index: &mut std::collections::HashMap<
+            [u8; 32],
+            super::prefix_index::TokenPrefixIndex<(H64, Capture)>,
+        >,
         record: &Record,
     ) {
         *manifest_bytes_total = manifest_bytes_total.saturating_add(record.manifest_bytes);
         *record_shas.entry(record.sha.0).or_insert(0) += 1;
+        prefix_index
+            .entry(record.namespace)
+            .or_default()
+            .insert(Arc::clone(&record.tokens), (record.sha, record.capture));
         for &(id, size) in &record.objects {
             match object_refs.entry(id.0) {
                 std::collections::hash_map::Entry::Occupied(mut e) => {
@@ -643,6 +655,7 @@ impl State {
             &mut self.unique_object_bytes,
             &mut self.object_refs,
             &mut self.record_shas,
+            &mut self.prefix_index,
             &record,
         );
         self.records.push(record);
@@ -659,6 +672,13 @@ impl State {
                 e.remove();
             } else {
                 *e.get_mut() -= 1;
+            }
+        }
+        if let Some(trie) = self.prefix_index.get_mut(&record.namespace) {
+            let removed = trie.remove_matching(&record.tokens, |&(sha, _)| sha == record.sha);
+            debug_assert!(removed.is_some());
+            if trie.is_empty() {
+                self.prefix_index.remove(&record.namespace);
             }
         }
         for &(id, _) in &record.objects {
@@ -2431,12 +2451,14 @@ impl KvDisk {
         let mut unique_object_bytes = 0u64;
         let mut object_refs = std::collections::HashMap::new();
         let mut record_shas = std::collections::HashMap::new();
+        let mut prefix_index = std::collections::HashMap::new();
         for record in &records {
             State::index_record_fields(
                 &mut manifest_bytes_total,
                 &mut unique_object_bytes,
                 &mut object_refs,
                 &mut record_shas,
+                &mut prefix_index,
                 record,
             );
         }
@@ -2465,6 +2487,7 @@ impl KvDisk {
             unique_object_bytes,
             object_refs,
             record_shas,
+            prefix_index,
             shared_budget: None,
             tracked_committed_bytes: 0,
             tracked_evictions: 0,
@@ -3036,16 +3059,10 @@ impl KvDisk {
         let state = self.shared.lock();
         let (namespace, _) = self.shared.scope_pair(&state, tenant_scope);
         state
-            .records
-            .iter()
-            .filter(|record| {
-                record.namespace == namespace
-                    && record.tokens.len() <= key.len()
-                    && key.starts_with(&record.tokens)
-            })
-            .map(|record| record.tokens.len())
-            .max()
-            .unwrap_or(0)
+            .prefix_index
+            .get(&namespace)
+            .and_then(|trie| trie.longest_prefix(key, key.len()))
+            .map_or(0, |(len, _)| len)
     }
     /// Entries removed to stay inside the quota since open.
     pub(crate) fn evicted(&self) -> u64 {
@@ -3066,20 +3083,18 @@ impl KvDisk {
         let state = self.shared.lock();
         let (namespace, _) = self.shared.scope_pair(&state, tenant_scope);
         state
-            .records
-            .iter()
-            .any(|record| record.namespace == namespace && record.tokens.as_ref() == tokens)
+            .prefix_index
+            .get(&namespace)
+            .is_some_and(|trie| trie.get(tokens).is_some())
     }
 
     /// Entries of this load.
     pub(crate) fn entry_count(&self) -> usize {
         let state = self.shared.lock();
-        let namespace = state.namespace;
         state
-            .records
-            .iter()
-            .filter(|record| record.namespace == namespace)
-            .count()
+            .prefix_index
+            .get(&state.namespace)
+            .map_or(0, super::prefix_index::TokenPrefixIndex::len)
     }
 
     /// The longest stored key that is a strict prefix of `prompt`. When both canonical and
@@ -3100,27 +3115,43 @@ impl KvDisk {
         Self::lookup_in_namespaces(&state, namespace, legacy_namespace, prompt)
     }
 
-    fn matching_candidates<'a>(
-        state: &'a State,
+    fn matching_candidates(
+        state: &State,
         namespace: [u8; 32],
         legacy_namespace: Option<[u8; 32]>,
-        prompt: &'a [u32],
-    ) -> impl Iterator<Item = Candidate> + 'a {
-        state
-            .records
-            .iter()
-            .filter(move |record| {
-                (record.namespace == namespace || legacy_namespace == Some(record.namespace))
-                    && record.tokens.len() < prompt.len()
-                    && prompt.starts_with(&record.tokens)
-            })
-            .map(move |record| Candidate {
-                sha: record.sha,
-                key_len: record.tokens.len(),
-                capture: record.capture,
-                legacy: record.namespace != namespace,
-                namespace: record.namespace,
-            })
+        prompt: &[u32],
+    ) -> Vec<Candidate> {
+        let Some(max_len) = prompt.len().checked_sub(1) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        if let Some(trie) = state.prefix_index.get(&namespace) {
+            for (key_len, &(sha, capture)) in trie.collect_prefixes_descending(prompt, max_len) {
+                found.push(Candidate {
+                    sha,
+                    key_len,
+                    capture,
+                    legacy: false,
+                    namespace,
+                });
+            }
+        }
+        if let Some(legacy_ns) = legacy_namespace
+            && legacy_ns != namespace
+            && let Some(trie) = state.prefix_index.get(&legacy_ns)
+        {
+            for (key_len, &(sha, capture)) in trie.collect_prefixes_descending(prompt, max_len) {
+                found.push(Candidate {
+                    sha,
+                    key_len,
+                    capture,
+                    legacy: true,
+                    namespace: legacy_ns,
+                });
+            }
+        }
+        found.sort_by_key(|candidate| (std::cmp::Reverse(candidate.key_len), candidate.legacy));
+        found
     }
 
     fn lookup_in_namespaces(
@@ -3129,27 +3160,32 @@ impl KvDisk {
         legacy_namespace: Option<[u8; 32]>,
         prompt: &[u32],
     ) -> Option<Candidate> {
-        let mut best: Option<Candidate> = None;
-        for record in &state.records {
-            if record.namespace != namespace && legacy_namespace != Some(record.namespace) {
-                continue;
-            }
-            let key_len = record.tokens.len();
-            let legacy = record.namespace != namespace;
-            if key_len >= prompt.len()
-                || best
-                    .as_ref()
-                    .is_some_and(|b| (key_len, !legacy) < (b.key_len, !b.legacy))
-                || !prompt.starts_with(&record.tokens)
-            {
-                continue;
-            }
-            best = Some(Candidate {
-                sha: record.sha,
+        let max_len = prompt.len().checked_sub(1)?;
+        let mut best: Option<Candidate> = state
+            .prefix_index
+            .get(&namespace)
+            .and_then(|trie| trie.longest_prefix(prompt, max_len))
+            .map(|(key_len, &(sha, capture))| Candidate {
+                sha,
                 key_len,
-                capture: record.capture,
-                legacy,
-                namespace: record.namespace,
+                capture,
+                legacy: false,
+                namespace,
+            });
+        if let Some(legacy_ns) = legacy_namespace
+            && legacy_ns != namespace
+            && let Some((key_len, &(sha, capture))) = state
+                .prefix_index
+                .get(&legacy_ns)
+                .and_then(|trie| trie.longest_prefix(prompt, max_len))
+            && best.as_ref().is_none_or(|b| key_len > b.key_len)
+        {
+            best = Some(Candidate {
+                sha,
+                key_len,
+                capture,
+                legacy: true,
+                namespace: legacy_ns,
             });
         }
         best
@@ -3160,11 +3196,7 @@ impl KvDisk {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn lookup_all(&self, prompt: &[u32]) -> Vec<Candidate> {
         let state = self.shared.lock();
-        let mut found: Vec<Candidate> =
-            Self::matching_candidates(&state, state.namespace, state.legacy_namespace, prompt)
-                .collect();
-        found.sort_by_key(|candidate| (std::cmp::Reverse(candidate.key_len), candidate.legacy));
-        found
+        Self::matching_candidates(&state, state.namespace, state.legacy_namespace, prompt)
     }
 
     /// Scoped variant of [`Self::lookup_all`]. When `tenant_scope` is `None`, resolves to the
@@ -3176,10 +3208,7 @@ impl KvDisk {
     ) -> Vec<Candidate> {
         let (namespace, legacy_namespace) = self.shared.scoped_namespaces(tenant_scope);
         let state = self.shared.lock();
-        let mut found: Vec<Candidate> =
-            Self::matching_candidates(&state, namespace, legacy_namespace, prompt).collect();
-        found.sort_by_key(|candidate| (std::cmp::Reverse(candidate.key_len), candidate.legacy));
-        found
+        Self::matching_candidates(&state, namespace, legacy_namespace, prompt)
     }
 
     /// Validated disk-resident catalog entries for this load's namespace whose manifest and
@@ -4089,38 +4118,14 @@ impl KvDisk {
         if tokens.len() < 2 {
             return out;
         }
-        let target_positions = tokens.len() - 1;
         let (namespace, found) = {
             let state = self.shared.lock();
             let (namespace, _) = self.shared.scope_pair(&state, tenant_scope);
-            let mut found: Option<(usize, usize, H64)> = None;
-            for record in &state.records {
-                if record.namespace != namespace || record.tokens.len() < 2 {
-                    continue;
-                }
-                let record_positions = record.tokens.len() - 1;
-                let max_shared = target_positions.min(record_positions);
-                if max_shared < BLOCK_ROWS as usize
-                    || found.is_some_and(|(best_sp, best_kl, _)| {
-                        (max_shared, record.tokens.len()) < (best_sp, best_kl)
-                    })
-                {
-                    continue;
-                }
-                let lcp = tokens
-                    .iter()
-                    .zip(record.tokens.iter())
-                    .take_while(|(a, b)| a == b)
-                    .count();
-                let shared_positions = lcp.min(max_shared);
-                if shared_positions >= BLOCK_ROWS as usize
-                    && found.is_none_or(|(best_sp, best_kl, _)| {
-                        (shared_positions, record.tokens.len()) >= (best_sp, best_kl)
-                    })
-                {
-                    found = Some((shared_positions, record.tokens.len(), record.sha));
-                }
-            }
+            let found = state
+                .prefix_index
+                .get(&namespace)
+                .and_then(|trie| trie.best_lcp(tokens, 2, BLOCK_ROWS as usize))
+                .map(|(sp, kl, &(sha, _))| (sp, kl, sha));
             (namespace, found)
         };
         let Some((shared_positions, _, sha)) = found else {
@@ -4251,11 +4256,19 @@ impl KvDisk {
             let mut state = self.shared.lock();
             let (namespace, identity) = self.shared.scope_pair(&state, tenant_scope);
             let stamp = state.tick();
-            if let Some(record) = state.records.iter_mut().find(|record| {
-                record.namespace == namespace && record.tokens.as_ref() == spec.tokens.as_slice()
-            }) {
-                record.last_use = stamp;
-                let sha = record.sha;
+            let existing_sha = state
+                .prefix_index
+                .get(&namespace)
+                .and_then(|trie| trie.get(spec.tokens.as_slice()))
+                .map(|&(sha, _)| sha);
+            if let Some(sha) = existing_sha {
+                if let Some(record) = state
+                    .records
+                    .iter_mut()
+                    .find(|record| record.namespace == namespace && record.sha == sha)
+                {
+                    record.last_use = stamp;
+                }
                 drop(state);
                 self.shared.root.touch_entry(&sha);
                 return Err(WriteSkip::Present);
@@ -5171,19 +5184,39 @@ fn feed(
     // replaced in memory: the next turn of that conversation reads the longer one.
     let published_ids: Vec<[u8; 32]> = objects.iter().map(|(id, _)| id.0).collect();
     if job.spec.capture == Capture::Tip {
-        let stale: Vec<usize> = state
-            .records
-            .iter()
-            .enumerate()
-            .filter(|(_, record)| {
-                record.namespace == job.namespace
-                    && record.capture == Capture::Tip
-                    && record.tokens.len() < job.spec.tokens.len()
-                    && job.spec.tokens.starts_with(&record.tokens)
-                    && !Shared::is_reader_fenced(&state, &record.sha.0)
+        let stale_shas: HashSet<[u8; 32]> = job
+            .spec
+            .tokens
+            .len()
+            .checked_sub(1)
+            .and_then(|max_len| {
+                state.prefix_index.get(&job.namespace).map(|trie| {
+                    trie.collect_prefixes_descending(&job.spec.tokens, max_len)
+                        .into_iter()
+                        .filter_map(|(_, &(rec_sha, capture))| {
+                            (capture == Capture::Tip
+                                && !Shared::is_reader_fenced(&state, &rec_sha.0))
+                            .then_some(rec_sha.0)
+                        })
+                        .collect()
+                })
             })
-            .map(|(at, _)| at)
-            .collect();
+            .unwrap_or_default();
+        let stale: Vec<usize> = if stale_shas.is_empty() {
+            Vec::new()
+        } else {
+            state
+                .records
+                .iter()
+                .enumerate()
+                .filter(|(_, record)| {
+                    record.namespace == job.namespace
+                        && record.capture == Capture::Tip
+                        && stale_shas.contains(&record.sha.0)
+                })
+                .map(|(at, _)| at)
+                .collect()
+        };
         // Records are indexed before removal shifts them: remove from the back.
         state.push_record(Record {
             sha,

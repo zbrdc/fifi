@@ -5,6 +5,7 @@ pub mod chat_protocols;
 mod config;
 pub(crate) mod pooled_sessions;
 pub(in crate::family) mod prefill_rows;
+pub(crate) mod prefix_index;
 pub(crate) mod prompt_feed;
 // Gated with the CUDA families: the step's result pair and kernels are device types.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
