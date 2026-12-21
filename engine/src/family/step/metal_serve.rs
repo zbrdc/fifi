@@ -645,12 +645,12 @@ pub(crate) fn start_qwen36_entry(
     EngError,
 > {
     use super::metal_runner::MetalStepRunner;
+    use crate::family::engine_announce::spawn_planned_engine;
     use crate::family::executor::StartedEngine;
     use crate::family::qwen::qwen36::settings::{
         Backend, Q36Env, Q36Options, Q36Settings, plain_prefix_limits_of, tokenizer_pin,
     };
     use crate::family::session::DecodeSession;
-    use crate::sched::worker::spawn_engine_noted;
     use crate::tokenizer::TokenizerBundle;
 
     let gguf_path = select_gguf_for_arch(model_dir, "qwen35moe", "Qwen3.6 Metal model")?;
@@ -712,37 +712,43 @@ pub(crate) fn start_qwen36_entry(
     let text_identity = *bundle.identity();
     let kv_cache = settings.kv_cache.clone();
     let yarn_factor = yarn_override.map_or(1.0, |ov| ov.factor);
-    let engine = spawn_engine_noted(max_chunk, ready_note, move |stages| {
-        stages.begin("opening Qwen3.6 Metal GGUF");
-        let t0 = Instant::now();
-        let runner = MetalStepRunner::open_gguf_qwen(&gguf_for_worker, cache_rows, max_chunk)?;
-        stages.begin("warming Metal pipelines");
-        let (exec, live_bytes, prefix_note) = warm_and_build_metal_step_executor(
-            runner,
-            eos,
-            sampler_vocab,
-            context_limit,
-            max_chunk,
-            reuse_limits,
-            MetalDiskTierSpec {
-                label: "q36 metal",
-                family_dir: "qwen36",
-                adapter: "qwen36.metal",
-                kv_cache: kv_cache.as_ref(),
-                text_identity: &text_identity,
-                numeric_path: format!("metal;kv=f16;yarn={yarn_factor:.4};prefill={max_chunk}"),
-                default_on: false,
-            },
-        )?;
-        let load_s = t0.elapsed().as_secs_f64();
-        eprintln!(
-            "q36 metal: loaded {} in {load_s:.2}s (selection={}, context_limit={context_limit}, yarn_factor={yarn_factor:.2}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
-            gguf_for_worker.display(),
-            selection.label(),
-            live_bytes as f64 / (1024.0 * 1024.0),
-        );
-        Ok((exec, DecodeSession::default()))
-    })?;
+    let (engine, context_limit) = spawn_planned_engine(
+        max_chunk,
+        ready_note,
+        "q36 metal",
+        move |stages, announce| {
+            stages.begin("opening Qwen3.6 Metal GGUF");
+            let t0 = Instant::now();
+            let runner = MetalStepRunner::open_gguf_qwen(&gguf_for_worker, cache_rows, max_chunk)?;
+            stages.begin("warming Metal pipelines");
+            let (exec, live_bytes, prefix_note) = warm_and_build_metal_step_executor(
+                runner,
+                eos,
+                sampler_vocab,
+                context_limit,
+                max_chunk,
+                reuse_limits,
+                MetalDiskTierSpec {
+                    label: "q36 metal",
+                    family_dir: "qwen36",
+                    adapter: "qwen36.metal",
+                    kv_cache: kv_cache.as_ref(),
+                    text_identity: &text_identity,
+                    numeric_path: format!("metal;kv=f16;yarn={yarn_factor:.4};prefill={max_chunk}"),
+                    default_on: false,
+                },
+            )?;
+            let load_s = t0.elapsed().as_secs_f64();
+            eprintln!(
+                "q36 metal: loaded {} in {load_s:.2}s (selection={}, context_limit={context_limit}, yarn_factor={yarn_factor:.2}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
+                gguf_for_worker.display(),
+                selection.label(),
+                live_bytes as f64 / (1024.0 * 1024.0),
+            );
+            announce(context_limit);
+            Ok((exec, DecodeSession::default()))
+        },
+    )?;
 
     Ok((
         StartedEngine {
@@ -1288,9 +1294,9 @@ pub(crate) fn start_flint_entry(
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     use super::metal_runner::MetalStepRunner;
+    use crate::family::engine_announce::spawn_planned_engine;
     use crate::family::executor::KEPT_LIMITS;
     use crate::family::session::DecodeSession;
-    use crate::sched::worker::spawn_engine_noted;
 
     let selection = check_flint_backend(context_limit)?;
     let selection_label = selection.label();
@@ -1327,36 +1333,42 @@ pub(crate) fn start_flint_entry(
 
     let cache_rows = (context_limit as usize).saturating_add(1);
     let gguf_for_worker = gguf_path.clone();
-    let engine = spawn_engine_noted(max_chunk, ready_note, move |stages| {
-        stages.begin("opening Flint Metal GGUF");
-        let t0 = Instant::now();
-        let runner = MetalStepRunner::open_gguf_flint(&gguf_for_worker, cache_rows, max_chunk)?;
-        stages.begin("warming Metal pipelines");
-        let (exec, live_bytes, prefix_note) = warm_and_build_metal_step_executor(
-            runner,
-            eos,
-            sampler_vocab,
-            context_limit,
-            max_chunk,
-            reuse_limits,
-            MetalDiskTierSpec {
-                label: "flint metal",
-                family_dir: "flint",
-                adapter: "flint.metal",
-                kv_cache: kv_cache.as_ref(),
-                text_identity: &text_identity,
-                numeric_path: format!("metal;kv=f16;prefill={max_chunk}"),
-                default_on: false,
-            },
-        )?;
-        let load_s = t0.elapsed().as_secs_f64();
-        eprintln!(
-            "flint metal: loaded {} in {load_s:.2}s (selection={selection_label}, context_limit={context_limit}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
-            gguf_for_worker.display(),
-            live_bytes as f64 / (1024.0 * 1024.0),
-        );
-        Ok((exec, DecodeSession::default()))
-    })?;
+    let (engine, context_limit) = spawn_planned_engine(
+        max_chunk,
+        ready_note,
+        "flint metal",
+        move |stages, announce| {
+            stages.begin("opening Flint Metal GGUF");
+            let t0 = Instant::now();
+            let runner = MetalStepRunner::open_gguf_flint(&gguf_for_worker, cache_rows, max_chunk)?;
+            stages.begin("warming Metal pipelines");
+            let (exec, live_bytes, prefix_note) = warm_and_build_metal_step_executor(
+                runner,
+                eos,
+                sampler_vocab,
+                context_limit,
+                max_chunk,
+                reuse_limits,
+                MetalDiskTierSpec {
+                    label: "flint metal",
+                    family_dir: "flint",
+                    adapter: "flint.metal",
+                    kv_cache: kv_cache.as_ref(),
+                    text_identity: &text_identity,
+                    numeric_path: format!("metal;kv=f16;prefill={max_chunk}"),
+                    default_on: false,
+                },
+            )?;
+            let load_s = t0.elapsed().as_secs_f64();
+            eprintln!(
+                "flint metal: loaded {} in {load_s:.2}s (selection={selection_label}, context_limit={context_limit}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
+                gguf_for_worker.display(),
+                live_bytes as f64 / (1024.0 * 1024.0),
+            );
+            announce(context_limit);
+            Ok((exec, DecodeSession::default()))
+        },
+    )?;
 
     Ok((engine, bundle, context_limit))
 }
@@ -1500,6 +1512,7 @@ pub(crate) fn start_inkling2_mini_entry(
     selection: InklingMetalSelection,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
+    use crate::family::engine_announce::spawn_planned_engine;
     use crate::family::executor::{KEPT_LIMITS, SerialDecode};
     use crate::family::inkling::inkling2::CpuForward;
     use crate::family::session::{DecodeSession, StoreLimits, TokenStepper};
@@ -1507,7 +1520,6 @@ pub(crate) fn start_inkling2_mini_entry(
     use crate::family::step::state_disk::{
         framed_layout_rows, open_serial_disk_tier_framed_row_major,
     };
-    use crate::sched::worker::spawn_engine_noted;
 
     const INKLING_METAL_PREFILL_CHUNK: usize = 64;
 
@@ -1548,118 +1560,124 @@ pub(crate) fn start_inkling2_mini_entry(
     let root = model_dir.to_path_buf();
     let selection_label = selection.label();
 
-    let engine = spawn_engine_noted(INKLING_METAL_PREFILL_CHUNK, ready_note, move |stages| {
-        stages.begin("opening Inkling 2 Mini Metal weights");
-        let t0 = Instant::now();
-        let mut forward = CpuForward::open(&root, context as usize)?;
-        forward.validate_tokenizer(vocab_size, &eos)?;
-        forward.enable_metal_with_global_kv_format(global_kv.relative_format())?;
-        let max_kept_bytes = if prefix_reuse {
-            Some(forward.arm_metal_prefix_reuse(INKLING_METAL_PREFILL_CHUNK)?)
-        } else {
-            None
-        };
-        let mut disk_tier_note = String::new();
-        let disk_tier = if prefix_reuse {
-            let snapshot_shape = forward.armed_snapshot_shape().cloned().ok_or_else(|| {
-                EngError::BadRequest(
-                    "Inkling Metal prefix reuse armed without snapshot shape".into(),
-                )
-            })?;
-            let frame_rows = framed_layout_rows(&snapshot_shape, context as usize)?;
-            let weights_hex = CpuForward::weights_identity_digest(&root)?;
-            let numeric_path = format!(
-                "metal;kv={};prefill={INKLING_METAL_PREFILL_CHUNK}",
-                global_kv.label()
-            );
-            let opened = open_serial_disk_tier_framed_row_major(
-                "inkling2_mini metal",
-                "inkling2_mini",
-                "inkling2_mini.metal",
-                "metal.apple-silicon",
-                kv_cache.as_ref(),
-                prefix_reuse,
-                weights_hex,
-                &text_identity,
-                &snapshot_shape,
-                context as usize,
-                &PositionEncoding::Relative,
-                INKLING_METAL_PREFILL_CHUNK,
-                numeric_path,
-                frame_rows,
-                disk_tier_default_on,
-            )?;
-            if opened.is_some() {
-                let mode = if disk_tier_default_on && kv_cache.is_none() {
-                    ", auto"
-                } else {
-                    ""
-                };
-                disk_tier_note = format!(", disk_tier=on (frame_rows={frame_rows}{mode})");
-            }
-            opened
-        } else {
-            None
-        };
-        stages.begin("warming Metal pipelines");
-        let _ = forward.logits(0)?;
-        forward.reset()?;
-        let load_s = t0.elapsed().as_secs_f64();
-        let (live_bytes, live_buffers) = forward.metal_stats();
-        let sampler_vocab = forward.vocab_size() as usize;
-        let ledger = crate::family::mem::resource_ledger::ResourceLedger::from_current_mac(
-            (working_set_bytes > 0).then_some(working_set_bytes as u64),
-            live_bytes as u64,
-            None,
-            false,
-            0,
-            0,
-        );
-        let mut exec = SerialDecode::new(forward, eos, sampler_vocab, context as usize)
-            .with_resource_ledger(ledger);
-        let prefix_note = match max_kept_bytes {
-            Some(max_kept) => {
-                let budget = metal_prefix_reuse_budget(working_set_bytes, live_bytes);
-                let max_kept_mib = max_kept as f64 / (1024.0 * 1024.0);
-                let budget_mib = budget.map_or(0.0, |b| b as f64 / (1024.0 * 1024.0));
-                // When the persistent disk tier is active, allow worker.rs to emit all periodic
-                // checkpoints across up to 512K (32 * 16K + block + tip) so long cold prefills
-                // persist incremental PageChunk frames continuously while RAM stays capped by
-                // `budget`.
-                let limits = if disk_tier.is_some() {
-                    StoreLimits {
-                        roots: 0,
-                        entries: 34,
-                    }
-                } else {
-                    KEPT_LIMITS
-                };
-                exec = exec
-                    .with_reuse_limits(
-                        INKLING_METAL_PREFILL_CHUNK,
-                        budget,
-                        admit_metal_kept,
-                        limits,
+    let (engine, context) = spawn_planned_engine(
+        INKLING_METAL_PREFILL_CHUNK,
+        ready_note,
+        "inkling2_mini metal",
+        move |stages, announce| {
+            stages.begin("opening Inkling 2 Mini Metal weights");
+            let t0 = Instant::now();
+            let mut forward = CpuForward::open(&root, context as usize)?;
+            forward.validate_tokenizer(vocab_size, &eos)?;
+            forward.enable_metal_with_global_kv_format(global_kv.relative_format())?;
+            let max_kept_bytes = if prefix_reuse {
+                Some(forward.arm_metal_prefix_reuse(INKLING_METAL_PREFILL_CHUNK)?)
+            } else {
+                None
+            };
+            let mut disk_tier_note = String::new();
+            let disk_tier = if prefix_reuse {
+                let snapshot_shape = forward.armed_snapshot_shape().cloned().ok_or_else(|| {
+                    EngError::BadRequest(
+                        "Inkling Metal prefix reuse armed without snapshot shape".into(),
                     )
-                    .with_blocks_per_lineage();
-                if let Some(tier) = disk_tier {
-                    exec = exec.with_disk_tier(tier);
+                })?;
+                let frame_rows = framed_layout_rows(&snapshot_shape, context as usize)?;
+                let weights_hex = CpuForward::weights_identity_digest(&root)?;
+                let numeric_path = format!(
+                    "metal;kv={};prefill={INKLING_METAL_PREFILL_CHUNK}",
+                    global_kv.label()
+                );
+                let opened = open_serial_disk_tier_framed_row_major(
+                    "inkling2_mini metal",
+                    "inkling2_mini",
+                    "inkling2_mini.metal",
+                    "metal.apple-silicon",
+                    kv_cache.as_ref(),
+                    prefix_reuse,
+                    weights_hex,
+                    &text_identity,
+                    &snapshot_shape,
+                    context as usize,
+                    &PositionEncoding::Relative,
+                    INKLING_METAL_PREFILL_CHUNK,
+                    numeric_path,
+                    frame_rows,
+                    disk_tier_default_on,
+                )?;
+                if opened.is_some() {
+                    let mode = if disk_tier_default_on && kv_cache.is_none() {
+                        ", auto"
+                    } else {
+                        ""
+                    };
+                    disk_tier_note = format!(", disk_tier=on (frame_rows={frame_rows}{mode})");
                 }
-                format!(
-                    ", prefix_reuse=true (entries={}, max_kept_mib={max_kept_mib:.1}, budget_mib={budget_mib:.1}{disk_tier_note})",
-                    limits.entries
-                )
-            }
-            None => ", prefix_reuse=false".to_owned(),
-        };
-        eprintln!(
-            "inkling2_mini metal: loaded {} in {load_s:.2}s (context_limit={context}, kv_format={}, selection={selection_label}, metal_live_mib={:.1}, metal_buffers={live_buffers}{prefix_note})",
-            root.display(),
-            global_kv.label(),
-            live_bytes as f64 / (1024.0 * 1024.0),
-        );
-        Ok((exec, DecodeSession::default()))
-    })?;
+                opened
+            } else {
+                None
+            };
+            stages.begin("warming Metal pipelines");
+            let _ = forward.logits(0)?;
+            forward.reset()?;
+            let load_s = t0.elapsed().as_secs_f64();
+            let (live_bytes, live_buffers) = forward.metal_stats();
+            let sampler_vocab = forward.vocab_size() as usize;
+            let ledger = crate::family::mem::resource_ledger::ResourceLedger::from_current_mac(
+                (working_set_bytes > 0).then_some(working_set_bytes as u64),
+                live_bytes as u64,
+                None,
+                false,
+                0,
+                0,
+            );
+            let mut exec = SerialDecode::new(forward, eos, sampler_vocab, context as usize)
+                .with_resource_ledger(ledger);
+            let prefix_note = match max_kept_bytes {
+                Some(max_kept) => {
+                    let budget = metal_prefix_reuse_budget(working_set_bytes, live_bytes);
+                    let max_kept_mib = max_kept as f64 / (1024.0 * 1024.0);
+                    let budget_mib = budget.map_or(0.0, |b| b as f64 / (1024.0 * 1024.0));
+                    // When the persistent disk tier is active, allow worker.rs to emit all periodic
+                    // checkpoints across up to 512K (32 * 16K + block + tip) so long cold prefills
+                    // persist incremental PageChunk frames continuously while RAM stays capped by
+                    // `budget`.
+                    let limits = if disk_tier.is_some() {
+                        StoreLimits {
+                            roots: 0,
+                            entries: 34,
+                        }
+                    } else {
+                        KEPT_LIMITS
+                    };
+                    exec = exec
+                        .with_reuse_limits(
+                            INKLING_METAL_PREFILL_CHUNK,
+                            budget,
+                            admit_metal_kept,
+                            limits,
+                        )
+                        .with_blocks_per_lineage();
+                    if let Some(tier) = disk_tier {
+                        exec = exec.with_disk_tier(tier);
+                    }
+                    format!(
+                        ", prefix_reuse=true (entries={}, max_kept_mib={max_kept_mib:.1}, budget_mib={budget_mib:.1}{disk_tier_note})",
+                        limits.entries
+                    )
+                }
+                None => ", prefix_reuse=false".to_owned(),
+            };
+            eprintln!(
+                "inkling2_mini metal: loaded {} in {load_s:.2}s (context_limit={context}, kv_format={}, selection={selection_label}, metal_live_mib={:.1}, metal_buffers={live_buffers}{prefix_note})",
+                root.display(),
+                global_kv.label(),
+                live_bytes as f64 / (1024.0 * 1024.0),
+            );
+            announce(context);
+            Ok((exec, DecodeSession::default()))
+        },
+    )?;
 
     Ok((engine, bundle, context))
 }

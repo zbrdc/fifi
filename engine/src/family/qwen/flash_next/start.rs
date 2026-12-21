@@ -11,7 +11,8 @@ use super::resident::executor::{FlashExecutor, FlashRules};
 use super::settings::FlashSettings;
 use crate::{
     EngError,
-    sched::worker::{Engine, ReadyNote, spawn_engine_noted},
+    family::engine_announce::spawn_planned_engine,
+    sched::worker::{Engine, ReadyNote},
     tokenizer::TokenizerBundle,
 };
 
@@ -43,32 +44,40 @@ pub(crate) fn start(
         sampler_vocab,
         expert_prefetch: settings.expert_prefetch,
     };
-    let engine = spawn_engine_noted(prefill_chunk, ready_note, move |_| {
-        let device =
-            crate::family::mlx_budget::DeviceBudget::detect_or_implied(&settings.artifact)?;
-        let (mut executor, session) = FlashExecutor::open_with_admission(
-            &settings.artifact,
-            settings.cache_limit,
-            rules,
-            device,
-            prefix_reuse,
-        )?;
-        if usize::try_from(CONTEXT_LIMIT).ok() != Some(executor.context_limit()) {
-            return Err(EngError::Checkpoint(format!(
-                "the executor accepts {} positions, but the server reports {CONTEXT_LIMIT}",
-                executor.context_limit()
-            )));
-        }
-        if let Some(line) = executor.configure_prefill(&session, &settings, prefix_reuse, device)? {
-            eprintln!("{line}");
-        }
-        executor.enable_canonical_disk_tier(
-            &settings.artifact,
-            kv_cache_owned.as_ref(),
-            prefix_reuse,
-            &text_identity,
-        )?;
-        Ok((executor, session))
-    })?;
+    let (engine, _context_limit) = spawn_planned_engine(
+        prefill_chunk,
+        ready_note,
+        "flash_next mlx",
+        move |_, announce| {
+            let device =
+                crate::family::mlx_budget::DeviceBudget::detect_or_implied(&settings.artifact)?;
+            let (mut executor, session) = FlashExecutor::open_with_admission(
+                &settings.artifact,
+                settings.cache_limit,
+                rules,
+                device,
+                prefix_reuse,
+            )?;
+            if usize::try_from(CONTEXT_LIMIT).ok() != Some(executor.context_limit()) {
+                return Err(EngError::Checkpoint(format!(
+                    "the executor accepts {} positions, but the server reports {CONTEXT_LIMIT}",
+                    executor.context_limit()
+                )));
+            }
+            if let Some(line) =
+                executor.configure_prefill(&session, &settings, prefix_reuse, device)?
+            {
+                eprintln!("{line}");
+            }
+            executor.enable_canonical_disk_tier(
+                &settings.artifact,
+                kv_cache_owned.as_ref(),
+                prefix_reuse,
+                &text_identity,
+            )?;
+            announce(u32::try_from(executor.context_limit()).unwrap_or(u32::MAX));
+            Ok((executor, session))
+        },
+    )?;
     Ok((engine, bundle))
 }

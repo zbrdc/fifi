@@ -26,7 +26,8 @@ use super::settings::{
 use crate::family::{QWEN_PROTOCOL, mlx_budget::DeviceBudget};
 use crate::{
     EngError,
-    sched::worker::{Engine, ReadyNote, Stages, spawn_engine_noted},
+    family::engine_announce::spawn_planned_engine,
+    sched::worker::{Engine, ReadyNote, Stages},
     tokenizer::TokenizerBundle,
 };
 
@@ -98,12 +99,15 @@ pub(crate) fn start(
     if let Some(line) = &settings.host_note {
         eprintln!("{line}");
     }
-    let engine = spawn_engine_noted(fallback, ready_note, move |stages| {
-        open_with_fewer_sessions(&owned, |attempt| {
-            let rules = rules_of(attempt, eos.clone(), sampler_vocab);
-            open_engine(attempt, rules, stages)
-        })
-    })?;
+    let (engine, _context_limit) =
+        spawn_planned_engine(fallback, ready_note, "q36 mlx", move |stages, announce| {
+            let built = open_with_fewer_sessions(&owned, |attempt| {
+                let rules = rules_of(attempt, eos.clone(), sampler_vocab);
+                open_engine(attempt, rules, stages)
+            })?;
+            announce(owned.context_limit);
+            Ok(built)
+        })?;
     Ok((engine, bundle))
 }
 

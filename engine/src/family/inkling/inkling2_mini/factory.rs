@@ -186,71 +186,77 @@ fn launch(
         false
     };
     eprintln!("Inkling 2 Mini: experimental single-sequence text serving, context_limit={context}");
-    let engine = crate::sched::worker::spawn_engine_noted(1, ready_note, move |_| {
-        let decoder = match &gguf {
-            Some(path) => super::text::Decoder::open_gguf_native(path, context)?,
-            None => super::text::Decoder::open(&root, context)?,
-        };
-        let (reuse, shape) = if prefix_reuse {
-            let layout = super::text::Decoder::state_layout(context)?;
-            let shape = crate::family::step::snapshot::SnapshotShape::from_layout(&layout, 0)?;
-            let reuse = if canonical_ok {
-                let (backend_tag, numeric_path, weights_hex) = match &gguf {
-                    Some(path) => {
-                        let header = crate::weights::shared_header(path, super::HEADER_LIMIT)?;
-                        let digest = crate::weights::gguf_identity_digest(&header, path, None)
-                            .map_err(|e| {
-                                EngError::Checkpoint(format!("inkling2_mini gguf digest: {e}"))
-                            })?;
-                        (
-                            "mlx.gguf",
-                            "inkling2_mini-mlx-gguf-v1".to_owned(),
-                            crate::weights::sha256_hex(&digest),
-                        )
-                    }
-                    None => (
-                        "mlx.safetensors",
-                        "inkling2_mini-mlx-safetensors-v1".to_owned(),
-                        crate::weights::sha256_hex(&crate::weights::pack_digest(
-                            &root,
-                            crate::weights::Hidden::Skipped,
-                        )?),
-                    ),
-                };
-                crate::family::step::state_disk::HostSnapshotReuse::open_explicit(
-                    "inkling2_mini mlx",
-                    super::FAMILY,
-                    "inkling2_mini.mlx",
-                    backend_tag,
-                    kv_cache.as_ref(),
-                    true,
-                    weights_hex,
-                    &text_identity,
-                    &layout,
-                    numeric_path,
-                    crate::family::session::POOLED_PREFIX_LIMITS,
-                )?
-            } else {
-                crate::family::step::state_disk::HostSnapshotReuse::new(
-                    crate::family::session::POOLED_PREFIX_LIMITS,
-                    None,
-                    shape.clone(),
-                    layout.rows(),
-                )
+    let (engine, announced_context) = crate::family::engine_announce::spawn_planned_engine(
+        1,
+        ready_note,
+        "inkling2_mini mlx",
+        move |_, announce| {
+            let decoder = match &gguf {
+                Some(path) => super::text::Decoder::open_gguf_native(path, context)?,
+                None => super::text::Decoder::open(&root, context)?,
             };
-            (Some(reuse), Some(shape))
-        } else {
-            (None, None)
-        };
-        if let Some(start) = load_start {
-            start.report("load", decoder.expert_cache_stats(), &decoder);
-        }
-        Ok((
-            executor::Executor::new(decoder, eos, context as usize, reuse, shape),
-            crate::family::session::DecodeSession::default(),
-        ))
-    })?;
-    Ok((engine, bundle, context, kv_disk_armed))
+            let (reuse, shape) = if prefix_reuse {
+                let layout = super::text::Decoder::state_layout(context)?;
+                let shape = crate::family::step::snapshot::SnapshotShape::from_layout(&layout, 0)?;
+                let reuse = if canonical_ok {
+                    let (backend_tag, numeric_path, weights_hex) = match &gguf {
+                        Some(path) => {
+                            let header = crate::weights::shared_header(path, super::HEADER_LIMIT)?;
+                            let digest = crate::weights::gguf_identity_digest(&header, path, None)
+                                .map_err(|e| {
+                                    EngError::Checkpoint(format!("inkling2_mini gguf digest: {e}"))
+                                })?;
+                            (
+                                "mlx.gguf",
+                                "inkling2_mini-mlx-gguf-v1".to_owned(),
+                                crate::weights::sha256_hex(&digest),
+                            )
+                        }
+                        None => (
+                            "mlx.safetensors",
+                            "inkling2_mini-mlx-safetensors-v1".to_owned(),
+                            crate::weights::sha256_hex(&crate::weights::pack_digest(
+                                &root,
+                                crate::weights::Hidden::Skipped,
+                            )?),
+                        ),
+                    };
+                    crate::family::step::state_disk::HostSnapshotReuse::open_explicit(
+                        "inkling2_mini mlx",
+                        super::FAMILY,
+                        "inkling2_mini.mlx",
+                        backend_tag,
+                        kv_cache.as_ref(),
+                        true,
+                        weights_hex,
+                        &text_identity,
+                        &layout,
+                        numeric_path,
+                        crate::family::session::POOLED_PREFIX_LIMITS,
+                    )?
+                } else {
+                    crate::family::step::state_disk::HostSnapshotReuse::new(
+                        crate::family::session::POOLED_PREFIX_LIMITS,
+                        None,
+                        shape.clone(),
+                        layout.rows(),
+                    )
+                };
+                (Some(reuse), Some(shape))
+            } else {
+                (None, None)
+            };
+            if let Some(start) = load_start {
+                start.report("load", decoder.expert_cache_stats(), &decoder);
+            }
+            announce(context);
+            Ok((
+                executor::Executor::new(decoder, eos, context as usize, reuse, shape),
+                crate::family::session::DecodeSession::default(),
+            ))
+        },
+    )?;
+    Ok((engine, bundle, announced_context, kv_disk_armed))
 }
 
 #[cfg(not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")))]

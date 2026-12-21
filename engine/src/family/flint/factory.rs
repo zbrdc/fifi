@@ -198,7 +198,7 @@ fn launch(
     tokenizer_dir: &Path,
     ready_note: ReadyNote,
 ) -> Result<StartedEngine, EngError> {
-    use crate::sched::worker::spawn_engine_noted;
+    use crate::family::engine_announce::spawn_planned_engine;
 
     let _ = crate::family::mlx_budget::parse_context_limit_strict(
         "FIFI_FLINT_MLX_CONTEXT_LIMIT",
@@ -211,13 +211,16 @@ fn launch(
     let vocab = bundle.vocab_size() as usize;
     let root = model_dir.to_owned();
     let template_sha = pinned_template_sha();
-    let engine = spawn_engine_noted(1, ready_note, move |_| {
-        super::mlx_executor::FlintExecutor::open(&root, eos, vocab, template_sha)
-    })?;
+    let (engine, context_limit) =
+        spawn_planned_engine(1, ready_note, "flint mlx", move |_, announce| {
+            let built = super::mlx_executor::FlintExecutor::open(&root, eos, vocab, template_sha)?;
+            announce(built.0.context_limit);
+            Ok(built)
+        })?;
     Ok(StartedEngine {
         engine,
         bundle,
-        context_limit: context_limit(),
+        context_limit,
     })
 }
 
