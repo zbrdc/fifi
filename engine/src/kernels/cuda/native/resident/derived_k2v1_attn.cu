@@ -462,8 +462,11 @@ __device__ inline float warp_max(float v) {
 constexpr float kLog2E = 1.4426950408889634f;
 constexpr float kLn2 = 0.6931471805599453f;
 
+// Cap register use so kTileG=2 keeps 3 CTAs/SM (<=80 regs) and kTileG=4 keeps
+// 2 CTAs/SM (<=128 regs) on SM86/SM89 without local spills.
 template <int kTileG, bool kExactK2V1>
-__global__ void derived_k2v1_attn_gqa_k(GqaArgs a) {
+__global__ void __launch_bounds__(kThreads, (kTileG == 2 ? 3 : (kTileG == 4 ? 2 : 1)))
+derived_k2v1_attn_gqa_k(GqaArgs a) {
     const int split = blockIdx.x;
     const int g_base = blockIdx.y * kTileG;
     const int page = blockIdx.z;
