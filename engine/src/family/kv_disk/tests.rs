@@ -3263,22 +3263,29 @@ fn shared_disk_budget_staging_unlink_failure_retains_credit_across_abort_and_fin
                 .unwrap_or(0)
         };
 
-        // 1) Push half of object 0 (`5000 B`, leaves ObjectWriter open in `staging/*.part`), inject
-        // unlink failure on the root, abort, and verify failed staging unlink retains credit.
-        let half = parts_a[0].len() / 2;
+        // 1) Push 8 KiB of a streaming object (`size > HASH_FIRST_DEDUP_MAX_BYTES`, bypassing RAM
+        // hash-first buffering so `ObjectWriter` opens `staging/*.part`), inject unlink failure,
+        // abort, and verify failed staging unlink retains credit.
+        let abort_dir = dir.path().join("kv-staging-abort");
+        let abort_quota = HASH_FIRST_DEDUP_MAX_BYTES + (4 << 20);
+        let abort_budget = SharedDiskBudget::shared_for_test(abort_quota);
+        let (mut abort_cache, _) =
+            KvDisk::open(&abort_dir, abort_quota, &load("w-staging-abort")).unwrap();
+        abort_cache.attach_shared_budget(Arc::clone(&abort_budget));
+        let half = 8_192usize;
         let abort_spec = WriteSpec {
             tokens: tokens(3_300, 1),
             capture: Capture::Tip,
-            object_bytes: shape(&parts_a),
-            object_roles: roles_of(parts_a.len()),
+            object_bytes: vec![HASH_FIRST_DEDUP_MAX_BYTES + 1],
+            object_roles: roles_of(1),
             reused_objects: Vec::new(),
         };
-        let job = cache.begin_write(abort_spec).unwrap();
+        let job = abort_cache.begin_write(abort_spec).unwrap();
         assert!(matches!(
-            cache.push(&job, parts_a[0][..half].to_vec()),
+            abort_cache.push(&job, vec![0xAB; half]),
             Push::Sent
         ));
-        let staging_dir = root_dir.join("staging");
+        let staging_dir = abort_dir.join("staging");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             if sum_dir_files(&staging_dir) >= half as u64 {
@@ -3290,26 +3297,26 @@ fn shared_disk_budget_staging_unlink_failure_retains_credit_across_abort_and_fin
             );
             std::thread::sleep(Duration::from_millis(2));
         }
-        cache.shared.root.set_inject_unlink_failure(true);
-        cache.abort(&job);
-        assert!(cache.wait_idle(Duration::from_secs(30)));
+        abort_cache.shared.root.set_inject_unlink_failure(true);
+        abort_cache.abort(&job);
+        assert!(abort_cache.wait_idle(Duration::from_secs(30)));
 
-        let snap = budget.snapshot();
+        let snap = abort_budget.snapshot();
         assert_eq!(snap.kv_disk_in_flight_bytes, 0);
         assert!(
             snap.kv_disk_used_bytes >= half as u64,
             "failed staging unlink on abort must retain committed bytes: {snap:?}"
         );
-        let req = quota.saturating_sub(snap.kv_disk_used_bytes) + 1;
+        let req = abort_quota.saturating_sub(snap.kv_disk_used_bytes) + 1;
         assert!(matches!(
-            budget.try_reserve_write(SharedDiskTier::Honeycomb, req),
+            abort_budget.try_reserve_write(SharedDiskTier::Honeycomb, req),
             Err(DiskReservationErr::InsufficientHeadroom { .. })
         ));
-        cache.shared.root.set_inject_unlink_failure(false);
-        cache.sync_shared_budget();
-        assert_eq!(budget.snapshot().kv_disk_used_bytes, 0);
+        abort_cache.shared.root.set_inject_unlink_failure(false);
+        abort_cache.sync_shared_budget();
+        assert_eq!(abort_budget.snapshot().kv_disk_used_bytes, 0);
         assert!(
-            budget
+            abort_budget
                 .try_reserve_write(SharedDiskTier::Honeycomb, req)
                 .is_ok()
         );
@@ -4529,4 +4536,317 @@ fn resolve_buffered_read_honors_tristate_apple_headroom_and_linux_default() {
     assert!(!resolve_buffered_read(true, entry, None, None));
     // Linux auto stays default-off pending btrfs + ext4 end-to-end qualification.
     assert!(!resolve_buffered_read(false, entry, Some(enough), None));
+}
+
+fn store_with_event(
+    cache: &mut KvDisk,
+    key: &[u32],
+    capture: Capture,
+    roles: Vec<ObjectRole>,
+    parts: &[Vec<u8>],
+    chunk_bytes: usize,
+) -> (u64, u64) {
+    let spec = WriteSpec {
+        tokens: key.to_vec(),
+        capture,
+        object_bytes: parts.iter().map(|part| part.len() as u64).collect(),
+        object_roles: roles,
+        reused_objects: Vec::new(),
+    };
+    let job = cache.begin_write(spec).expect("begin_write must succeed");
+    let flat: Vec<u8> = parts.concat();
+    for chunk in flat.chunks(chunk_bytes) {
+        let mut chunk = chunk.to_vec();
+        loop {
+            match cache.push(&job, chunk) {
+                Push::Sent => break,
+                Push::Full(back) => {
+                    chunk = back;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Push::Dead => panic!("the writer stopped"),
+            }
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        for event in cache.poll() {
+            match event {
+                WriteEvent::Done {
+                    id,
+                    bytes,
+                    written_bytes,
+                    ..
+                } if id == job.id() => return (bytes, written_bytes),
+                WriteEvent::Failed { id, reason } if id == job.id() => {
+                    panic!("save failed unexpectedly: {reason}")
+                }
+                _ => {}
+            }
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for save");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn read_parts_back(cache: &mut KvDisk, key: &[u32], lens: &[u64]) -> Vec<Vec<u8>> {
+    let mut prompt = key.to_vec();
+    prompt.push(999_999);
+    let cand = cache.lookup(&prompt).expect("entry must exist");
+    let mut got: Vec<Vec<u8>> = lens.iter().map(|&n| vec![0u8; n as usize]).collect();
+    cache
+        .read(&cand, &prompt, lens, &mut |obj, off, data| {
+            got[obj][off as usize..off as usize + data.len()].copy_from_slice(data);
+            Ok(())
+        })
+        .expect("read must succeed");
+    got
+}
+
+#[test]
+fn verified_live_dedup_skips_disk_write_sync_and_preserves_bytes() {
+    with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("kv");
+        let (mut cache, _) = KvDisk::open(&root_dir, 128 << 20, &load("79")).unwrap();
+        // Object 0 (> 1 MiB) exercises `WriteVerifyPool::hash_and_crc`; object 1 models a striped
+        // `ObjectRole::Pages` payload that callers do not pass through `reused_objects`.
+        let obj0: Vec<u8> = (0..1_200_000usize)
+            .map(|i| (i.wrapping_mul(31) ^ (i >> 9)) as u8)
+            .collect();
+        let obj1: Vec<u8> = (0..16_384usize)
+            .map(|i| (i.wrapping_mul(17) ^ 0x5A) as u8)
+            .collect();
+        let parts = vec![obj0.clone(), obj1.clone()];
+        let lens: Vec<u64> = parts.iter().map(|p| p.len() as u64).collect();
+        let roles = vec![
+            ObjectRole::FixedState { kind: "deltanet" },
+            ObjectRole::Pages,
+        ];
+        let payload_total = (obj0.len() + obj1.len()) as u64;
+
+        let k1 = tokens(9_000, 1);
+        let (bytes1, written1) = store_with_event(
+            &mut cache,
+            &k1,
+            Capture::Periodic,
+            roles.clone(),
+            &parts,
+            payload_total as usize,
+        );
+        assert_eq!(written1, bytes1);
+
+        // Single-chunk zero-copy save with different tokens and identical bytes: 0 B object write,
+        // 0 objects/ sync barriers, and empty staging/.
+        let obj_sync_before = cache.shared.root.objects_sync_count();
+        let k2 = tokens(9_100, 1);
+        let (bytes2, written2) = store_with_event(
+            &mut cache,
+            &k2,
+            Capture::Periodic,
+            roles.clone(),
+            &parts,
+            payload_total as usize,
+        );
+        let manifest2 = bytes2 - payload_total;
+        assert_eq!(written2, manifest2);
+        assert_eq!(cache.shared.root.objects_sync_count(), obj_sync_before);
+        assert_eq!(
+            std::fs::read_dir(root_dir.join("staging")).unwrap().count(),
+            0
+        );
+        assert_eq!(read_parts_back(&mut cache, &k2, &lens), parts);
+
+        // Multi-chunk straddling save (split inside both objects) also dedups with 0 B written.
+        let obj_sync_before = cache.shared.root.objects_sync_count();
+        let k3 = tokens(9_200, 1);
+        let (bytes3, written3) = store_with_event(
+            &mut cache,
+            &k3,
+            Capture::Periodic,
+            roles.clone(),
+            &parts,
+            300_003,
+        );
+        let manifest3 = bytes3 - payload_total;
+        assert_eq!(written3, manifest3);
+        assert_eq!(cache.shared.root.objects_sync_count(), obj_sync_before);
+        assert_eq!(read_parts_back(&mut cache, &k3, &lens), parts);
+
+        // Mixed hit + miss: object 0 dedups while object 1 is new -> only object 1 hits SSD.
+        let obj1_new = vec![0xC3u8; obj1.len()];
+        let mixed = vec![obj0, obj1_new];
+        let obj_sync_before = cache.shared.root.objects_sync_count();
+        let k4 = tokens(9_300, 1);
+        let (bytes4, written4) = store_with_event(
+            &mut cache,
+            &k4,
+            Capture::Periodic,
+            roles,
+            &mixed,
+            payload_total as usize,
+        );
+        let manifest4 = bytes4 - payload_total;
+        assert_eq!(written4, obj1.len() as u64 + manifest4);
+        assert_eq!(cache.shared.root.objects_sync_count() - obj_sync_before, 1);
+        assert_eq!(read_parts_back(&mut cache, &k4, &lens), mixed);
+    });
+}
+
+#[test]
+fn verified_live_miss_after_external_delete_repairs_and_rebuilds() {
+    with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("kv");
+        let (mut cache, _) = KvDisk::open(&root_dir, 64 << 20, &load("80")).unwrap();
+        let parts = vec![vec![0x42u8; 8_192], vec![0x99u8; 4_096]];
+        let lens: Vec<u64> = parts.iter().map(|p| p.len() as u64).collect();
+        let k1 = tokens(9_400, 1);
+        store_with_event(
+            &mut cache,
+            &k1,
+            Capture::Periodic,
+            roles_of(2),
+            &parts,
+            12_288,
+        );
+
+        // Delete object 0 externally while `KvDisk` remains open with `verified_live` populated.
+        let obj0_id = cache.shared.lock().records[0].objects[0].0;
+        std::fs::remove_file(cache.shared.root.object_path(&obj0_id)).unwrap();
+
+        let obj_sync_before = cache.shared.root.objects_sync_count();
+        let k2 = tokens(9_500, 1);
+        let (bytes2, written2) = store_with_event(
+            &mut cache,
+            &k2,
+            Capture::Periodic,
+            roles_of(2),
+            &parts,
+            12_288,
+        );
+        let manifest2 = bytes2 - 12_288;
+        assert_eq!(written2, 8_192 + manifest2);
+        assert_eq!(cache.shared.root.objects_sync_count() - obj_sync_before, 1);
+        assert_eq!(read_parts_back(&mut cache, &k2, &lens), parts);
+    });
+}
+
+#[test]
+fn touch_entry_cooldown_skips_repeated_inode_writes() {
+    with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut cache, _) = KvDisk::open(&dir.path().join("kv"), 64 << 20, &load("81")).unwrap();
+        let parts = vec![vec![0x11u8; 4_096]];
+        let lens = vec![4_096u64];
+        let k1 = tokens(9_600, 1);
+        store_with_event(
+            &mut cache,
+            &k1,
+            Capture::Periodic,
+            roles_of(1),
+            &parts,
+            4_096,
+        );
+
+        let before = cache.shared.root.touch_entry_count();
+        for _ in 0..3 {
+            assert_eq!(read_parts_back(&mut cache, &k1, &lens), parts);
+        }
+        let dup_spec = WriteSpec {
+            tokens: k1.clone(),
+            capture: Capture::Periodic,
+            object_bytes: lens.clone(),
+            object_roles: roles_of(1),
+            reused_objects: Vec::new(),
+        };
+        assert!(matches!(
+            cache.begin_write(dup_spec),
+            Err(WriteSkip::Present)
+        ));
+        assert_eq!(cache.shared.root.touch_entry_count(), before);
+
+        // Once the cooldown expires, the next read refreshes mtime exactly once.
+        {
+            let mut state = cache.shared.lock();
+            state.records[0].last_disk_touch =
+                Instant::now() - TOUCH_COOLDOWN - Duration::from_secs(1);
+        }
+        assert_eq!(read_parts_back(&mut cache, &k1, &lens), parts);
+        assert_eq!(cache.shared.root.touch_entry_count() - before, 1);
+        assert_eq!(read_parts_back(&mut cache, &k1, &lens), parts);
+        assert_eq!(cache.shared.root.touch_entry_count() - before, 1);
+    });
+}
+
+#[test]
+fn aborted_writer_with_sibling_dedup_still_syncs_objects() {
+    with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut cache, _) = KvDisk::open(&dir.path().join("kv"), 64 << 20, &load("82")).unwrap();
+        let parts = vec![vec![0x5Au8; 8_192]];
+        let lens = vec![8_192u64];
+        let enqueue =
+            |cache: &mut KvDisk, tx: &mpsc::SyncSender<Command>, id: u64, toks: Vec<u32>| {
+                let spec = WriteSpec {
+                    tokens: toks,
+                    capture: Capture::Periodic,
+                    object_bytes: lens.clone(),
+                    object_roles: roles_of(1),
+                    reused_objects: Vec::new(),
+                };
+                let need = spec.new_payload_bytes() + 4_096 + 12 * spec.tokens.len() as u64;
+                let (namespace, identity) = {
+                    let mut state = cache.shared.lock();
+                    state.reserved += need;
+                    cache.shared.scope_pair(&state, None)
+                };
+                tx.send(Command::Begin {
+                    id,
+                    spec: Box::new(spec),
+                    need,
+                    namespace,
+                    identity: Box::new(identity),
+                    reused_pinned: Vec::new(),
+                    reservation: None,
+                })
+                .unwrap();
+                tx.send(Command::Data {
+                    id,
+                    bytes: parts[0].clone(),
+                })
+                .unwrap();
+            };
+
+        let (tx, rx) = mpsc::sync_channel::<Command>(16);
+        let (ev_tx, ev_rx) = mpsc::channel::<WriteEvent>();
+        let k2 = tokens(9_800, 1);
+        enqueue(&mut cache, &tx, 1, tokens(9_700, 1));
+        enqueue(&mut cache, &tx, 2, k2.clone());
+        tx.send(Command::Abort { id: 1 }).unwrap();
+        tx.send(Command::Stop).unwrap();
+
+        let obj_sync_before = cache.shared.root.objects_sync_count();
+        writer_loop(&cache.shared, &rx, &ev_tx);
+        assert_eq!(cache.shared.root.objects_sync_count() - obj_sync_before, 1);
+        assert!(!cache.shared.lock().objects_dirty);
+        let events: Vec<WriteEvent> = ev_rx.try_iter().collect();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], WriteEvent::Done { id: 2, .. }));
+        assert_eq!(read_parts_back(&mut cache, &k2, &lens), parts);
+
+        // Once synced, a subsequent pure-dedup save skips `sync_objects()` cleanly.
+        let obj_sync_after = cache.shared.root.objects_sync_count();
+        let k3 = tokens(9_900, 1);
+        let (bytes3, written3) = store_with_event(
+            &mut cache,
+            &k3,
+            Capture::Periodic,
+            roles_of(1),
+            &parts,
+            8_192,
+        );
+        assert_eq!(written3, bytes3 - 8_192);
+        assert_eq!(cache.shared.root.objects_sync_count(), obj_sync_after);
+    });
 }

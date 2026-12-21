@@ -529,6 +529,14 @@ enum Command {
 /// Receives an entry's bytes as `(object, offset, bytes)` while it is read.
 pub(crate) type ObjectSink<'a> = dyn FnMut(usize, u64, &[u8]) -> Result<(), DiskMiss> + 'a;
 
+/// Minimum interval between disk mtime updates (`touch_entry`) per live record so repeated read
+/// hits and duplicate-write checks avoid inode metadata writes while preserving cross-restart LRU.
+const TOUCH_COOLDOWN: Duration = Duration::from_secs(300);
+
+/// Largest object buffered/hashed in RAM prior to `begin_object()` to skip duplicate SSD writes,
+/// `verify_object_bytes` readbacks, staging creates/unlinks, and `objects/` sync barriers.
+const HASH_FIRST_DEDUP_MAX_BYTES: u64 = 16 << 20;
+
 /// One entry of the in-memory index.
 struct Record {
     sha: H64,
@@ -540,6 +548,8 @@ struct Record {
     manifest_bytes: u64,
     /// Use order: larger is more recent.
     last_use: u64,
+    /// Last time `entries/<sha>.json` mtime was refreshed on disk (or loaded/published).
+    last_disk_touch: Instant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -603,6 +613,12 @@ struct State {
     unique_object_bytes: u64,
     /// Reference counts and first-seen byte sizes of object IDs named by live `records`.
     object_refs: std::collections::HashMap<[u8; 32], (usize, u64)>,
+    /// Objects verified byte-for-byte in this live process (via write install or full read).
+    /// Starts empty on [`KvDisk::open`] so unread offline corruption is still repaired on rewrite.
+    verified_live: HashSet<[u8; 32]>,
+    /// True when at least one object was newly installed or corrupt-repaired since the last
+    /// successful [`DiskRoot::sync_objects`] barrier.
+    objects_dirty: bool,
     /// Reference counts of manifest SHAs present in live `records`.
     record_shas: std::collections::HashMap<[u8; 32], usize>,
     /// Per-namespace compressed radix trie indexing live `Record::tokens` to `(sha, capture)` for
@@ -949,6 +965,7 @@ impl Shared {
     }
 
     fn remove_object_file(&self, state: &mut State, id: &H64, byte_hint: u64) -> bool {
+        state.verified_live.remove(&id.0);
         if self.root.remove_object(id) {
             state
                 .unreclaimed_files
@@ -1048,6 +1065,7 @@ impl Shared {
     /// concurrent reader or writer still holds a reference, records `corrupt_id` in
     /// `state.deferred_corrupt_objects` so the purge completes as soon as that hold releases.
     fn purge_corrupt_object(&self, state: &mut State, corrupt_id: &H64) {
+        state.verified_live.remove(&corrupt_id.0);
         if state.has_live_object(&corrupt_id.0) {
             let mut idx = state.records.len();
             while idx > 0 {
@@ -2398,6 +2416,7 @@ impl KvDisk {
                         objects,
                         manifest_bytes: file_bytes,
                         last_use: clock,
+                        last_disk_touch: Instant::now(),
                     });
                 }
                 Err(DiskMiss::Incompatible(_)) => {
@@ -2486,6 +2505,8 @@ impl KvDisk {
             manifest_bytes_total,
             unique_object_bytes,
             object_refs,
+            verified_live: HashSet::new(),
+            objects_dirty: false,
             record_shas,
             prefix_index,
             shared_budget: None,
@@ -3309,6 +3330,7 @@ impl KvDisk {
         self.shared.sync_budget_usage(&mut state);
         for (id, _, _) in &objects {
             if !state.has_live_object(&id.0) && !state.pinned.contains_key(&id.0) {
+                state.verified_live.remove(&id.0);
                 self.shared.root.remove_object(id);
                 report.removed_orphan_objects += 1;
             }
@@ -3606,24 +3628,37 @@ fn finish_read_fence(
     began: Instant,
     mut fence: ActiveKvReadFence,
     outcome: Result<(u64, usize), DiskMiss>,
+    verified_objects: &[H64],
     corrupt_objects: &[H64],
 ) -> Result<ReadStats, DiskMiss> {
     let mut state = shared.lock();
     fence.release_under_lock(&mut state);
     match &outcome {
         Ok(_) => {
+            for id in verified_objects {
+                if state.has_live_object(&id.0) || state.pinned.contains_key(&id.0) {
+                    state.verified_live.insert(id.0);
+                }
+            }
             let stamp = state.tick();
+            let mut should_touch = false;
             if let Some(record) = state
                 .records
                 .iter_mut()
                 .find(|record| record.sha == candidate.sha)
             {
                 record.last_use = stamp;
+                if record.last_disk_touch.elapsed() >= TOUCH_COOLDOWN {
+                    record.last_disk_touch = Instant::now();
+                    should_touch = true;
+                }
             }
             shared.drain_deferred_corrupt_purges(&mut state);
             shared.sync_budget_usage(&mut state);
             drop(state);
-            shared.root.touch_entry(&candidate.sha);
+            if should_touch {
+                shared.root.touch_entry(&candidate.sha);
+            }
         }
         Err(DiskMiss::Corrupt(_) | DiskMiss::Absent) => {
             if Shared::is_reader_fenced(&state, &candidate.sha.0) {
@@ -3669,6 +3704,7 @@ fn read_entry_into(
     let began = Instant::now();
     let fence =
         preacquired_fence.unwrap_or_else(|| ActiveKvReadFence::acquire(shared, candidate.sha.0));
+    let mut verified_objects: Vec<H64> = Vec::new();
     let mut corrupt_objects: Vec<H64> = Vec::new();
     let outcome = read_inner_on(
         shared,
@@ -3678,9 +3714,18 @@ fn read_entry_into(
         object_bytes,
         cancel,
         sink,
+        &mut verified_objects,
         &mut corrupt_objects,
     );
-    finish_read_fence(shared, candidate, began, fence, outcome, &corrupt_objects)
+    finish_read_fence(
+        shared,
+        candidate,
+        began,
+        fence,
+        outcome,
+        &verified_objects,
+        &corrupt_objects,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3697,6 +3742,7 @@ fn read_entry_into_slice(
     let began = Instant::now();
     let fence =
         preacquired_fence.unwrap_or_else(|| ActiveKvReadFence::acquire(shared, candidate.sha.0));
+    let mut verified_objects: Vec<H64> = Vec::new();
     let mut corrupt_objects: Vec<H64> = Vec::new();
     let outcome = read_inner_on_slice(
         shared,
@@ -3706,9 +3752,18 @@ fn read_entry_into_slice(
         shape,
         target,
         cancel,
+        &mut verified_objects,
         &mut corrupt_objects,
     );
-    finish_read_fence(shared, candidate, began, fence, outcome, &corrupt_objects)
+    finish_read_fence(
+        shared,
+        candidate,
+        began,
+        fence,
+        outcome,
+        &verified_objects,
+        &corrupt_objects,
+    )
 }
 
 type PreparedRead = (
@@ -3810,6 +3865,7 @@ fn read_inner_on(
     object_bytes: &[u64],
     cancel: Option<&AtomicBool>,
     sink: &mut ObjectSink<'_>,
+    verified_objects: &mut Vec<H64>,
     corrupt_objects: &mut Vec<H64>,
 ) -> Result<(u64, usize), DiskMiss> {
     let (manifest, _logical, targets_by_dep, total_bytes, target) =
@@ -3905,7 +3961,10 @@ fn read_inner_on(
     });
     match failure {
         Some(miss) => Err(miss),
-        None => Ok((total_bytes, workers)),
+        None => {
+            verified_objects.extend(deps.iter().map(|dep| dep.id));
+            Ok((total_bytes, workers))
+        }
     }
 }
 
@@ -3922,6 +3981,7 @@ fn read_inner_on_slice(
     shape: &SlabLayout,
     target: &mut [u8],
     cancel: Option<&AtomicBool>,
+    verified_objects: &mut Vec<H64>,
     corrupt_objects: &mut Vec<H64>,
 ) -> Result<(u64, usize), DiskMiss> {
     let object_bytes = shape.object_bytes();
@@ -3967,6 +4027,7 @@ fn read_inner_on_slice(
                     })
                     .map_err(|error| DiskMiss::Refused(format!("{error:?}")))
             },
+            verified_objects,
             corrupt_objects,
         );
     }
@@ -4031,7 +4092,10 @@ fn read_inner_on_slice(
     );
     match failure.into_inner().unwrap_or_else(|p| p.into_inner()) {
         Some(miss) => Err(miss),
-        None => Ok((total_bytes, workers)),
+        None => {
+            verified_objects.extend(deps.iter().map(|dep| dep.id));
+            Ok((total_bytes, workers))
+        }
     }
 }
 
@@ -4296,15 +4360,22 @@ impl KvDisk {
                 .and_then(|trie| trie.get(spec.tokens.as_slice()))
                 .map(|&(sha, _)| sha);
             if let Some(sha) = existing_sha {
+                let mut should_touch = false;
                 if let Some(record) = state
                     .records
                     .iter_mut()
                     .find(|record| record.namespace == namespace && record.sha == sha)
                 {
                     record.last_use = stamp;
+                    if record.last_disk_touch.elapsed() >= TOUCH_COOLDOWN {
+                        record.last_disk_touch = Instant::now();
+                        should_touch = true;
+                    }
                 }
                 drop(state);
-                self.shared.root.touch_entry(&sha);
+                if should_touch {
+                    self.shared.root.touch_entry(&sha);
+                }
                 return Err(WriteSkip::Present);
             }
             // Pin reused objects before eviction so LRU cannot remove any shared dependency while
@@ -4797,7 +4868,7 @@ fn finish_worker_count_for(
     max_workers.min(byte_cap).min(unreused)
 }
 
-type FinishMsg = (usize, Result<disk_store::Dependency, String>);
+type FinishMsg = (usize, Result<(disk_store::Dependency, bool), String>);
 
 const GROUP_COMMIT_MAX_ENTRIES: usize = WRITER_QUEUE;
 
@@ -4844,14 +4915,18 @@ impl FinishPool {
                         let res =
                             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 let res = writer
-                                    .finish_batched(&shared.root)
+                                    .finish_batched_status(&shared.root)
                                     .map_err(|e| e.to_string());
-                                if let Ok(ref dep) = res {
-                                    // Pin immediately under `shared.lock()` so observers polling
-                                    // `state.pinned` see completed installs before the next Data chunk.
+                                if let Ok((ref dep, wrote_new)) = res {
+                                    // Pin, mark dirty if newly written, and mark verified under
+                                    // `shared.lock()` before the next Data chunk or dedup check.
                                     let mut state = shared.lock();
                                     *state.pinned.entry(dep.id.0).or_insert(0) += 1;
                                     state.pinned_bytes.entry(dep.id.0).or_insert(dep.file_bytes);
+                                    if wrote_new {
+                                        state.objects_dirty = true;
+                                    }
+                                    state.verified_live.insert(dep.id.0);
                                 }
                                 res
                             })) {
@@ -4897,14 +4972,16 @@ impl FinishPool {
         newly_pinned: &mut Vec<H64>,
         written_bytes: &mut u64,
         index: usize,
-        res: Result<disk_store::Dependency, String>,
+        res: Result<(disk_store::Dependency, bool), String>,
     ) {
         self.in_flight = self.in_flight.saturating_sub(1);
         match res {
-            Ok(dep) => {
-                // Worker already inserted the pin under `shared.lock()`.
+            Ok((dep, wrote_new)) => {
+                // Worker already inserted the pin and `verified_live` entry under `shared.lock()`.
                 newly_pinned.push(dep.id);
-                *written_bytes = written_bytes.saturating_add(dep.file_bytes);
+                if wrote_new {
+                    *written_bytes = written_bytes.saturating_add(dep.file_bytes);
+                }
                 installed[index] = Some(dep);
             }
             Err(err) => {
@@ -5032,14 +5109,152 @@ fn record_installed(
     newly_pinned: &mut Vec<H64>,
     written_bytes: &mut u64,
     index: usize,
-    dep: disk_store::Dependency,
+    (dep, wrote_new): (disk_store::Dependency, bool),
 ) {
     let mut state = shared.lock();
     *state.pinned.entry(dep.id.0).or_insert(0) += 1;
     state.pinned_bytes.entry(dep.id.0).or_insert(dep.file_bytes);
+    if wrote_new {
+        state.objects_dirty = true;
+        *written_bytes = written_bytes.saturating_add(dep.file_bytes);
+    }
+    state.verified_live.insert(dep.id.0);
     newly_pinned.push(dep.id);
-    *written_bytes = written_bytes.saturating_add(dep.file_bytes);
     installed[index] = Some(dep);
+}
+
+fn ensure_verify_pool(
+    verify_pool: &mut Option<disk_store::WriteVerifyPool>,
+    verify_pool_failed: &mut bool,
+    len: usize,
+) {
+    if len >= disk_store::PARALLEL_WRITE_MIN_BYTES && verify_pool.is_none() && !*verify_pool_failed
+    {
+        match disk_store::WriteVerifyPool::new() {
+            Ok(pool) => *verify_pool = Some(pool),
+            Err(_) => *verify_pool_failed = true,
+        }
+    }
+}
+
+fn compute_object_digest(
+    buf: &Arc<Vec<u8>>,
+    range: std::ops::Range<usize>,
+    verify_pool: &mut Option<disk_store::WriteVerifyPool>,
+    verify_pool_failed: &mut bool,
+) -> ([u8; 32], u32) {
+    ensure_verify_pool(verify_pool, verify_pool_failed, range.len());
+    if range.len() >= disk_store::PARALLEL_WRITE_MIN_BYTES
+        && let Some(pool) = verify_pool.as_mut()
+    {
+        if let Ok(pair) = pool.hash_and_crc(buf, range.clone()) {
+            return pair;
+        }
+        *verify_pool = None;
+        *verify_pool_failed = true;
+    }
+    let slice = &buf[range];
+    (
+        crate::digest::sha256_bytes(slice),
+        disk_store::crc32c(slice),
+    )
+}
+
+/// Checks if `sha` is already verified in this live process and intact on disk; if so, pins it
+/// atomically before releasing the lock for `metadata` so eviction cannot unlink it underneath us.
+fn try_dedup_verified_live(
+    shared: &Shared,
+    sha: [u8; 32],
+    crc: u32,
+    size: u64,
+) -> Option<disk_store::Dependency> {
+    if size == 0 {
+        return None;
+    }
+    let id = H64::from_digest(sha);
+    {
+        let mut state = shared.lock();
+        if !state.verified_live.contains(&sha) {
+            return None;
+        }
+        let known_size = state
+            .object_refs
+            .get(&sha)
+            .map(|&(_, sz)| sz)
+            .or_else(|| state.pinned_bytes.get(&sha).copied());
+        if known_size != Some(size) {
+            return None;
+        }
+        *state.pinned.entry(sha).or_insert(0) += 1;
+        state.pinned_bytes.entry(sha).or_insert(size);
+    }
+    let meta_ok = std::fs::metadata(shared.root.object_path(&id))
+        .is_ok_and(|m| m.is_file() && m.len() == size);
+    let mut state = shared.lock();
+    if meta_ok && state.verified_live.contains(&sha) {
+        return Some(disk_store::Dependency {
+            id,
+            file_bytes: size,
+            crc32c: disk_store::H8::from_digest(crc.to_be_bytes()),
+            billing_engine: shared.root.billing_engine(),
+        });
+    }
+    if !meta_ok {
+        state.verified_live.remove(&sha);
+    }
+    shared.release_pinned_objects(&mut state, &[id]);
+    None
+}
+
+fn submit_finished_writer(
+    shared: &Arc<Shared>,
+    job: &mut Current,
+    finisher: &mut Option<FinishPool>,
+    pool_workers: usize,
+    index: usize,
+    writer: disk_store::ObjectWriter,
+) -> Result<(), String> {
+    if pool_workers > 1 {
+        if finisher
+            .as_ref()
+            .is_some_and(|pool| pool.is_broken() || pool.capacity < pool_workers)
+        {
+            *finisher = None;
+        }
+        if finisher.is_none() {
+            match FinishPool::new(shared, pool_workers) {
+                Ok(pool) => *finisher = Some(pool),
+                Err(err) => {
+                    shared.root.discard_object(writer);
+                    return Err(err);
+                }
+            }
+        }
+        job.submitted_to_finisher = true;
+        let pool = finisher.as_mut().expect("the finish pool exists");
+        pool.submit(
+            shared,
+            &mut job.installed,
+            &mut job.newly_pinned,
+            &mut job.written_bytes,
+            pool_workers,
+            index,
+            writer,
+        )
+    } else {
+        let installed = writer
+            .finish_batched_status(&shared.root)
+            .map_err(|e| e.to_string())?;
+        record_installed(
+            shared,
+            &mut job.installed,
+            &mut job.newly_pinned,
+            &mut job.written_bytes,
+            index,
+            installed,
+        );
+        Ok(())
+    }
 }
 
 struct Current {
@@ -5052,11 +5267,13 @@ struct Current {
     next_obj: usize,
     /// Pre-existing dependencies pinned by `begin_write`.
     reused_pinned: Vec<H64>,
-    /// Newly written dependencies pinned during `feed`.
+    /// Newly written (or hash-deduped) dependencies pinned during `feed`.
     newly_pinned: Vec<H64>,
-    /// Physical object bytes newly written to NVMe by this save.
+    /// Physical object bytes newly written or repaired on disk by this save.
     written_bytes: u64,
     writer: Option<disk_store::ObjectWriter>,
+    /// RAM staging buffer for straddling objects `<= HASH_FIRST_DEDUP_MAX_BYTES`.
+    pending_obj_buf: Vec<u8>,
     written_in_object: u64,
     submitted_to_finisher: bool,
     began: Instant,
@@ -5175,6 +5392,7 @@ fn writer_loop(shared: &Arc<Shared>, commands: &Receiver<Command>, events: &Send
                     newly_pinned: Vec::new(),
                     written_bytes: 0,
                     writer: None,
+                    pending_obj_buf: Vec::new(),
                     written_in_object: 0,
                     submitted_to_finisher: false,
                     began: Instant::now(),
@@ -5313,22 +5531,84 @@ fn feed(
         let Some(&size) = job.spec.object_bytes.get(index) else {
             return Err("more bytes than the entry holds".into());
         };
+        let take = usize::try_from(size - job.written_in_object)
+            .unwrap_or(usize::MAX)
+            .min(total_len - offset);
+        // Hash objects <= 16 MiB in RAM before opening a staging file so live verified duplicates
+        // perform zero disk writes, zero readback verification, and zero staging create/unlink.
+        if job.writer.is_none() && size <= HASH_FIRST_DEDUP_MAX_BYTES {
+            let single_chunk = job.pending_obj_buf.is_empty()
+                && job.written_in_object == 0
+                && (take as u64) == size;
+            if single_chunk {
+                let (sha, crc) = compute_object_digest(
+                    buf,
+                    offset..offset + take,
+                    verify_pool,
+                    verify_pool_failed,
+                );
+                if let Some(dep) = try_dedup_verified_live(shared, sha, crc, size) {
+                    job.newly_pinned.push(dep.id);
+                    job.installed[index] = Some(dep);
+                } else {
+                    let mut writer = shared.root.begin_object().map_err(|e| e.to_string())?;
+                    if let Err(err) =
+                        writer.write_whole_prehashed(&buf[offset..offset + take], sha, crc)
+                    {
+                        shared.root.discard_object(writer);
+                        return Err(err.to_string());
+                    }
+                    submit_finished_writer(shared, job, finisher, pool_workers, index, writer)?;
+                }
+                job.next_obj += 1;
+                offset += take;
+                advance_reused(job);
+                continue;
+            }
+            let reserved = if job.pending_obj_buf.is_empty() {
+                usize::try_from(size)
+                    .ok()
+                    .and_then(|cap| job.pending_obj_buf.try_reserve_exact(cap).ok())
+                    .is_some()
+            } else {
+                true
+            };
+            if reserved {
+                job.pending_obj_buf
+                    .extend_from_slice(&buf[offset..offset + take]);
+                job.written_in_object += take as u64;
+                offset += take;
+                if job.written_in_object == size {
+                    let obj_arc = Arc::new(std::mem::take(&mut job.pending_obj_buf));
+                    let (sha, crc) = compute_object_digest(
+                        &obj_arc,
+                        0..obj_arc.len(),
+                        verify_pool,
+                        verify_pool_failed,
+                    );
+                    job.written_in_object = 0;
+                    if let Some(dep) = try_dedup_verified_live(shared, sha, crc, size) {
+                        job.newly_pinned.push(dep.id);
+                        job.installed[index] = Some(dep);
+                    } else {
+                        let mut writer = shared.root.begin_object().map_err(|e| e.to_string())?;
+                        if let Err(err) = writer.write_whole_prehashed(&obj_arc, sha, crc) {
+                            shared.root.discard_object(writer);
+                            return Err(err.to_string());
+                        }
+                        submit_finished_writer(shared, job, finisher, pool_workers, index, writer)?;
+                    }
+                    job.next_obj += 1;
+                    advance_reused(job);
+                }
+                continue;
+            }
+        }
         if job.writer.is_none() {
             job.writer = Some(shared.root.begin_object().map_err(|e| e.to_string())?);
             job.written_in_object = 0;
         }
-        let take = usize::try_from(size - job.written_in_object)
-            .unwrap_or(usize::MAX)
-            .min(total_len - offset);
-        if take >= disk_store::PARALLEL_WRITE_MIN_BYTES
-            && verify_pool.is_none()
-            && !*verify_pool_failed
-        {
-            match disk_store::WriteVerifyPool::new() {
-                Ok(pool) => *verify_pool = Some(pool),
-                Err(_) => *verify_pool_failed = true,
-            }
-        }
+        ensure_verify_pool(verify_pool, verify_pool_failed, take);
         let writer = job.writer.as_mut().expect("the object writer exists");
         let write_res = writer.write_arc(buf, offset..offset + take, verify_pool.as_mut());
         if verify_pool
@@ -5344,46 +5624,7 @@ fn feed(
         if job.written_in_object == size {
             let writer = job.writer.take().expect("the object writer exists");
             job.next_obj += 1;
-            if pool_workers > 1 {
-                if finisher
-                    .as_ref()
-                    .is_some_and(|pool| pool.is_broken() || pool.capacity < pool_workers)
-                {
-                    *finisher = None;
-                }
-                if finisher.is_none() {
-                    match FinishPool::new(shared, pool_workers) {
-                        Ok(pool) => *finisher = Some(pool),
-                        Err(err) => {
-                            shared.root.discard_object(writer);
-                            return Err(err);
-                        }
-                    }
-                }
-                job.submitted_to_finisher = true;
-                let pool = finisher.as_mut().expect("the finish pool exists");
-                pool.submit(
-                    shared,
-                    &mut job.installed,
-                    &mut job.newly_pinned,
-                    &mut job.written_bytes,
-                    pool_workers,
-                    index,
-                    writer,
-                )?;
-            } else {
-                let installed = writer
-                    .finish_batched(&shared.root)
-                    .map_err(|e| e.to_string())?;
-                record_installed(
-                    shared,
-                    &mut job.installed,
-                    &mut job.newly_pinned,
-                    &mut job.written_bytes,
-                    index,
-                    installed,
-                );
-            }
+            submit_finished_writer(shared, job, finisher, pool_workers, index, writer)?;
             advance_reused(job);
         }
     }
@@ -5438,16 +5679,20 @@ fn flush_pending_commits(
     if batch.is_empty() {
         return;
     }
-    if let Err(err) = shared.root.sync_objects() {
-        let reason = err.to_string();
-        for job in batch {
-            let _ = events.send(WriteEvent::Failed {
-                id: job.id,
-                reason: reason.clone(),
-            });
-            release(shared, job, finisher);
+    let need_objects_sync = shared.lock().objects_dirty;
+    if need_objects_sync {
+        if let Err(err) = shared.root.sync_objects() {
+            let reason = err.to_string();
+            for job in batch {
+                let _ = events.send(WriteEvent::Failed {
+                    id: job.id,
+                    reason: reason.clone(),
+                });
+                release(shared, job, finisher);
+            }
+            return;
         }
-        return;
+        shared.lock().objects_dirty = false;
     }
     let mut staged: Vec<(Current, Manifest, H64, u64)> = Vec::with_capacity(batch.len());
     let mut published: Vec<(H64, u64)> = Vec::with_capacity(batch.len());
@@ -5556,6 +5801,7 @@ fn commit_published_job(
             objects,
             manifest_bytes,
             last_use: stamp,
+            last_disk_touch: Instant::now(),
         });
         for at in stale.into_iter().rev() {
             shared.remove_record(&mut state, at);
@@ -5569,6 +5815,7 @@ fn commit_published_job(
             objects,
             manifest_bytes,
             last_use: stamp,
+            last_disk_touch: Instant::now(),
         });
     }
     state
@@ -9184,6 +9431,7 @@ mod frame_dedup_tests {
             objects: vec![(obj_shared, 100), (obj_dup, 250), (obj_dup, 250)],
             manifest_bytes: 40,
             last_use: 1,
+            last_disk_touch: Instant::now(),
         });
         assert_eq!(state.used(), naive_used(&state));
         assert_eq!(state.used(), 390);
@@ -9196,6 +9444,7 @@ mod frame_dedup_tests {
             objects: vec![(obj_shared, 100), (obj_only_b, 300)],
             manifest_bytes: 50,
             last_use: 2,
+            last_disk_touch: Instant::now(),
         });
         state.push_record(Record {
             sha: sha_c,
@@ -9205,6 +9454,7 @@ mod frame_dedup_tests {
             objects: vec![(obj_only_b, 300)],
             manifest_bytes: 60,
             last_use: 3,
+            last_disk_touch: Instant::now(),
         });
         // Overlapping pinned_retained + unreclaimed_files entries must each count once.
         state.pinned_retained.insert(obj_shared.0, 100);

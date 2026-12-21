@@ -706,6 +706,8 @@ pub(crate) struct DiskRoot {
     objects_sync_count: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     entries_sync_count: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    touch_entry_count: std::sync::atomic::AtomicU64,
     /// Serializes the short `hard_link` + staging-unlink window so concurrent installers on the
     /// same `DiskRoot` never observe a transient `nlink == 2` object during `regular_file`.
     install_lock: std::sync::Mutex<()>,
@@ -977,6 +979,8 @@ impl DiskRoot {
                 objects_sync_count: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(test)]
                 entries_sync_count: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(test)]
+                touch_entry_count: std::sync::atomic::AtomicU64::new(0),
                 install_lock: std::sync::Mutex::new(()),
                 unreclaimed_staging: std::sync::Mutex::new(unreclaimed_staging),
             })
@@ -1846,6 +1850,7 @@ pub(crate) struct ObjectWriter {
     path: PathBuf,
     hasher: crate::digest::FastSha256,
     crc: u32,
+    precomputed: Option<([u8; 32], u32)>,
     len: u64,
     attempted_len: u64,
     failed: bool,
@@ -1936,6 +1941,41 @@ impl WriteVerifyPool {
     pub(crate) fn is_failed(&self) -> bool {
         self.failed
     }
+
+    /// Computes SHA-256 and finalized CRC32C of `buf[range]` concurrently using the persistent
+    /// worker threads without copying `buf`.
+    pub(crate) fn hash_and_crc(
+        &mut self,
+        buf: &std::sync::Arc<Vec<u8>>,
+        range: std::ops::Range<usize>,
+    ) -> Result<([u8; 32], u32), DiskMiss> {
+        if self.failed {
+            return Err(DiskMiss::Refused("verification worker failed".into()));
+        }
+        let Some(sha_tx) = self.sha_tx.as_ref() else {
+            return Err(DiskMiss::Refused("sha256 worker closed".into()));
+        };
+        let Some(crc_tx) = self.crc_tx.as_ref() else {
+            return Err(DiskMiss::Refused("crc32c worker closed".into()));
+        };
+        let sha_sent = sha_tx
+            .send((
+                crate::digest::FastSha256::new(),
+                std::sync::Arc::clone(buf),
+                range.clone(),
+            ))
+            .is_ok();
+        let crc_sent = crc_tx
+            .send((0xffff_ffff, std::sync::Arc::clone(buf), range))
+            .is_ok();
+        let sha_res = sha_sent.then(|| self.sha_rx.recv());
+        let crc_res = crc_sent.then(|| self.crc_rx.recv());
+        let (Some(Ok(hasher)), Some(Ok(crc))) = (sha_res, crc_res) else {
+            self.failed = true;
+            return Err(DiskMiss::Refused("verification worker exited".into()));
+        };
+        Ok((hasher.finalize(), crc ^ 0xffff_ffff))
+    }
 }
 
 impl Drop for WriteVerifyPool {
@@ -1980,6 +2020,29 @@ impl ObjectWriter {
         Ok(())
     }
 
+    /// Writes a whole object whose SHA-256 and finalized CRC32C were already computed in RAM.
+    pub(crate) fn write_whole_prehashed(
+        &mut self,
+        bytes: &[u8],
+        sha: [u8; 32],
+        crc: u32,
+    ) -> Result<(), DiskMiss> {
+        if self.len != 0 || self.precomputed.is_some() {
+            return Err(DiskMiss::Refused(
+                "write_whole_prehashed requires an empty object writer".into(),
+            ));
+        }
+        self.prepare_write(bytes)?;
+        let file = self.file.as_mut().expect("checked in prepare_write");
+        if let Err(e) = file.write_all(bytes) {
+            self.failed = true;
+            return Err(DiskMiss::Refused(format!("staging write: {e}")));
+        }
+        self.len = bytes.len() as u64;
+        self.precomputed = Some((sha, crc));
+        Ok(())
+    }
+
     /// Writes `buf[range]` while reusing a persistent [`WriteVerifyPool`] for chunks `>= 1 MiB`
     /// to avoid spawning two OS threads per chunk. Falls back cleanly to serial [`Self::write`]
     /// for smaller chunks or if no healthy pool is supplied.
@@ -1989,6 +2052,11 @@ impl ObjectWriter {
         range: std::ops::Range<usize>,
         pool: Option<&mut WriteVerifyPool>,
     ) -> Result<(), DiskMiss> {
+        if self.precomputed.is_some() {
+            return Err(DiskMiss::Refused(
+                "cannot append after write_whole_prehashed".into(),
+            ));
+        }
         let Some(pool) = pool.filter(|p| !p.failed) else {
             return self.write(&buf[range]);
         };
@@ -2031,6 +2099,11 @@ impl ObjectWriter {
     }
 
     pub(crate) fn write(&mut self, bytes: &[u8]) -> Result<(), DiskMiss> {
+        if self.precomputed.is_some() {
+            return Err(DiskMiss::Refused(
+                "cannot append after write_whole_prehashed".into(),
+            ));
+        }
         self.prepare_write(bytes)?;
         let file = self.file.as_mut().expect("checked in prepare_write");
         // Overlap staging write, SHA-256, and CRC32C on chunks >= 1 MiB so write throughput
@@ -2089,6 +2162,15 @@ impl ObjectWriter {
         self.finish_inner(root, true).map(|(dep, _)| dep)
     }
 
+    /// Like [`Self::finish_batched`], also reporting `true` only when the object was newly
+    /// installed or corrupt-repaired (`false` when an identical verified object already existed).
+    pub(crate) fn finish_batched_status(
+        self,
+        root: &DiskRoot,
+    ) -> Result<(Dependency, bool), DiskMiss> {
+        self.finish_inner(root, true)
+    }
+
     fn finish_inner(
         mut self,
         root: &DiskRoot,
@@ -2113,11 +2195,14 @@ impl ObjectWriter {
             }
             let file =
                 file.ok_or_else(|| DiskMiss::Refused("the object writer is finished".into()))?;
-            let digest: [u8; 32] = self.hasher.clone().finalize();
+            let (digest, crc_final) = match self.precomputed {
+                Some(pair) => pair,
+                None => (self.hasher.clone().finalize(), self.crc ^ 0xffff_ffff),
+            };
             let dep = Dependency {
                 id: H64::from_digest(digest),
                 file_bytes: self.len,
-                crc32c: H8::from_digest((self.crc ^ 0xffff_ffff).to_be_bytes()),
+                crc32c: H8::from_digest(crc_final.to_be_bytes()),
                 billing_engine: root.marker.billing_engine,
             };
             let installed = root.object_path(&dep.id);
@@ -2243,6 +2328,7 @@ impl DiskRoot {
             path,
             hasher: crate::digest::FastSha256::new(),
             crc: 0xffff_ffff,
+            precomputed: None,
             len: 0,
             attempted_len: 0,
             failed: false,
@@ -2510,6 +2596,12 @@ impl DiskRoot {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    #[cfg(test)]
+    pub(crate) fn touch_entry_count(&self) -> u64 {
+        self.touch_entry_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(crate) fn root_key(&self) -> [u8; 32] {
         let mut h = crate::digest::FastSha256::new();
         h.update(b"fifi-kv-root-key-v1\0");
@@ -2608,6 +2700,9 @@ impl DiskRoot {
 
     /// Marks an entry as used now, so a restart keeps the use order.
     pub(crate) fn touch_entry(&self, id: &H64) {
+        #[cfg(test)]
+        self.touch_entry_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Ok(file) = std::fs::File::options()
             .write(true)
             .open(self.entry_path(id))
