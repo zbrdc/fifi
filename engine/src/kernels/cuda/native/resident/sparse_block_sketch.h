@@ -13,10 +13,12 @@
  *   1. `reset`: initializes blocks `[blk_begin, blk_end)` of `bounds` to `lo=+inf, hi=-inf`.
  *   2. `append` / `append_chunk` (and `*_fused`): projects `k` onto `basis` with the exact warp
  *      shuffle tree of `sparse_sketch.cu`, applies directed rounding, and folds into `[lo, hi]`
- *      with 32-bit monotonic `atomicCAS` (propagating canonical `0x7e00` NaN). The `*_fused`
- *      entries also write `sketch` (`fp16 [n_kv_head][cells][rank]`, bit-identical to
- *      `sparse_sketch`) in the same projection pass, reducing chunk `atomicCAS` traffic to one
- *      per `(kvh, blk, pair)`.
+ *      with 32-bit monotonic `atomicCAS` (propagating canonical `0x7e00` NaN). Both
+ *      `append_chunk` (`block_only`) and `append_chunk_fused` run the shared cooperative
+ *      shared-memory block reduction with sub-block `grid.z` splitting, keeping `atomicCAS`
+ *      traffic bounded while saturating SMs on small chunks. The `*_fused` entries also write
+ *      `sketch` (`fp16 [n_kv_head][cells][rank]`, bit-identical to `sparse_sketch`) in the same
+ *      projection pass.
  *   3. `score`: clears `block_scores` on `stream`, then launches one block of 256 threads per
  *      `(n_kv_head, n_samples)` to compute exact Quest upper-bound softmax mass over
  *      `0..past_blocks`, folding across query samples via `atomicMax` on non-negative finite

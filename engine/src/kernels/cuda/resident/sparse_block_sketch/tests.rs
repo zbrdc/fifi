@@ -920,8 +920,145 @@ fn bench_sparse_block_sketch_fused_chunk() {
     }
     stream.synchronize().expect("sync fus");
     let fus_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    let t2 = std::time::Instant::now();
+    for i in 0..iters {
+        let p0 = (i % (cells / rows)) * rows;
+        ctx.sparse_block_sketch_append_chunk(
+            &stream,
+            shape,
+            BlockSketchAppendData {
+                k: k_dev.range(0, k.len() * 4).expect("k"),
+                basis: basis_dev.range(0, basis.len() * 4).expect("b"),
+                bounds: bounds_dev
+                    .range(0, hkv * blocks * 2 * rank * 2)
+                    .expect("bd"),
+            },
+            p0,
+        )
+        .expect("bo");
+    }
+    stream.synchronize().expect("sync bo");
+    let bo_us = t2.elapsed().as_secs_f64() * 1e6 / iters as f64;
     println!(
-        "bench_sparse_block_sketch_fused_chunk(hkv={hkv},hd={hd},rank={rank},bt={bt},rows={rows}): sep={sep_us:.2}us fus={fus_us:.2}us speedup={:.4}x",
-        sep_us / fus_us
+        "bench_sparse_block_sketch_fused_chunk(hkv={hkv},hd={hd},rank={rank},bt={bt},rows={rows}): sep={sep_us:.2}us fus={fus_us:.2}us block_only={bo_us:.2}us speedup_fus={:.4}x speedup_bo={:.4}x",
+        sep_us / fus_us,
+        sep_us / bo_us
     );
+    // Also sweep single-block chunks (e.g., hkv=2, rows=128) where block_sketch previously under-filled SMs.
+    for (s_hkv, s_rows) in [(2usize, 128usize), (8usize, 4096usize)] {
+        let s_basis = projection_basis(s_hkv, hd, rank);
+        let s_k: Vec<f32> = (0..(s_rows * s_hkv * hd))
+            .map(|_| ((rng.next_u64() % 2001) as f32 - 1000.0) * 0.002)
+            .collect();
+        let s_k_dev = ctx.upload(&f32s_to_bytes(&s_k)).expect("sk");
+        let s_basis_dev = ctx.upload(&f32s_to_bytes(&s_basis)).expect("sb");
+        let s_sketch_dev = ctx.allocate(s_hkv * cells * rank * 2).expect("ssk");
+        let s_bounds_dev = ctx.allocate(s_hkv * blocks * 2 * rank * 2).expect("sbd");
+        ctx.sparse_block_sketch_reset(
+            &stream,
+            s_bounds_dev
+                .range(0, s_hkv * blocks * 2 * rank * 2)
+                .expect("sbr"),
+            BlockSketchResetShape {
+                n_kv_head: s_hkv,
+                blocks,
+                rank,
+                blk_begin: 0,
+                blk_end: blocks,
+            },
+        )
+        .expect("s reset");
+        let sh = BlockSketchAppendShape {
+            rows: s_rows,
+            n_kv_head: s_hkv,
+            head_dim: hd,
+            rank,
+            cells,
+            block_tokens: bt,
+            blocks,
+        };
+        let sk_sh = SparseSketchShape {
+            rows: s_rows,
+            n_kv_head: s_hkv,
+            head_dim: hd,
+            rank,
+            cells,
+        };
+        for _ in 0..5 {
+            ctx.sparse_block_sketch_append_chunk_fused(
+                &stream,
+                sh,
+                BlockSketchAppendFusedData {
+                    k: s_k_dev.range(0, s_k.len() * 4).expect("k"),
+                    basis: s_basis_dev.range(0, s_basis.len() * 4).expect("b"),
+                    sketch: s_sketch_dev.range(0, s_hkv * cells * rank * 2).expect("s"),
+                    bounds: s_bounds_dev
+                        .range(0, s_hkv * blocks * 2 * rank * 2)
+                        .expect("bd"),
+                },
+                0,
+            )
+            .expect("warm");
+        }
+        stream.synchronize().expect("warm sync");
+        let tb0 = std::time::Instant::now();
+        for i in 0..iters {
+            let p0 = (i % (cells / s_rows)) * s_rows;
+            ctx.sparse_sketch_chunk(
+                &stream,
+                sk_sh,
+                SparseSketchData {
+                    k: s_k_dev.range(0, s_k.len() * 4).expect("k"),
+                    basis: s_basis_dev.range(0, s_basis.len() * 4).expect("b"),
+                    sketch: s_sketch_dev.range(0, s_hkv * cells * rank * 2).expect("s"),
+                },
+                p0,
+            )
+            .expect("s");
+        }
+        stream.synchronize().expect("s sync");
+        let sk_only_us = tb0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        let tb1 = std::time::Instant::now();
+        for i in 0..iters {
+            let p0 = (i % (cells / s_rows)) * s_rows;
+            ctx.sparse_block_sketch_append_chunk_fused(
+                &stream,
+                sh,
+                BlockSketchAppendFusedData {
+                    k: s_k_dev.range(0, s_k.len() * 4).expect("k"),
+                    basis: s_basis_dev.range(0, s_basis.len() * 4).expect("b"),
+                    sketch: s_sketch_dev.range(0, s_hkv * cells * rank * 2).expect("s"),
+                    bounds: s_bounds_dev
+                        .range(0, s_hkv * blocks * 2 * rank * 2)
+                        .expect("bd"),
+                },
+                p0,
+            )
+            .expect("fus");
+        }
+        stream.synchronize().expect("fus sync");
+        let s_fus_us = tb1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        let tb2 = std::time::Instant::now();
+        for i in 0..iters {
+            let p0 = (i % (cells / s_rows)) * s_rows;
+            ctx.sparse_block_sketch_append_chunk(
+                &stream,
+                sh,
+                BlockSketchAppendData {
+                    k: s_k_dev.range(0, s_k.len() * 4).expect("k"),
+                    basis: s_basis_dev.range(0, s_basis.len() * 4).expect("b"),
+                    bounds: s_bounds_dev
+                        .range(0, s_hkv * blocks * 2 * rank * 2)
+                        .expect("bd"),
+                },
+                p0,
+            )
+            .expect("bo");
+        }
+        stream.synchronize().expect("bo sync");
+        let s_bo_us = tb2.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        println!(
+            "bench_sparse_block_sketch_sweep(hkv={s_hkv},hd={hd},rank={rank},bt={bt},rows={s_rows}): sketch_only={sk_only_us:.2}us fus={s_fus_us:.2}us block_only={s_bo_us:.2}us"
+        );
+    }
 }
