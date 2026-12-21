@@ -695,9 +695,10 @@ export function buildEngineGroups(input: StatusInput): EngineGroup[] {
       }),
       gaugeFact(input, range, {
         id: "dormant-dense-kv",
-        label: "Dense KV",
+        label: "Dense KV budget",
         family: "fifi_dormant_dense_kv_bytes",
         unit: "bytes",
+        note: "byte budget for one ceiling-sized session, not what is resident",
       }),
       gaugeFact(input, range, {
         id: "honeycomb-cells",
@@ -734,6 +735,9 @@ export function buildEngineGroups(input: StatusInput): EngineGroup[] {
         label: "Expert bytes",
         family: "fifi_moe_heat_expert_bytes",
         unit: "bytes",
+        // Bytes of one routed expert, so engines are not added together.
+        reduce: "max",
+        note: "device weight bytes of one routed expert; the largest engine",
       }),
       gaugeFact(input, range, {
         id: "evicted-experts",

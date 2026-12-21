@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import { deepStrictEqual, ok, strictEqual } from "node:assert";
+import { formatBytes } from "../format.js";
 import { parseExposition } from "./parse.js";
 import { gapSparkArea, gapSparkPath, valueRange } from "./sparkline.js";
 import { buildEngineGroups, buildStatusModel, DEFAULT_RANGE, formatAge, RANGES, rangeOf, type StatusInput } from "./status-model.js";
@@ -756,4 +757,23 @@ test("engine groups: a stopped poll shows no figure", () => {
     .find((group) => group.id === "moe")
     ?.facts.find((entry) => entry.id === "expert-bytes");
   strictEqual(fact?.value, "—");
+});
+
+test("engine groups: expert bytes is one expert's size, not the sum over engines", () => {
+  const s = new SeriesStore({ capacity: 732, ttlMs: 3_600_000, maxSeries: 256 });
+  s.watch("fifi_moe_heat_expert_bytes");
+  feed(
+    s,
+    scrape(
+      family("fifi_moe_heat_expert_bytes", "gauge", [
+        sampleLine("fifi_moe_heat_expert_bytes", 2 * 2 ** 30, { engine: "e1" }),
+        sampleLine("fifi_moe_heat_expert_bytes", 8 * 2 ** 30, { engine: "e2" }),
+      ])
+    ),
+    1000
+  );
+  const fact = buildEngineGroups(input(s, 1000))
+    .find((group) => group.id === "moe")
+    ?.facts.find((entry) => entry.id === "expert-bytes");
+  strictEqual(fact?.value, formatBytes(8 * 2 ** 30));
 });
