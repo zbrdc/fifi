@@ -347,7 +347,7 @@ fn step_window_armed<F: WindowRows>(
     let drawn_on_device = family.draws_on_device()
         && !admitted
             .iter()
-            .any(|&slot| generations[slot].sampler.blocks_device_draw());
+            .any(|&slot| generations[slot].sampler.blocks_unmasked_device_draw());
     let mut drawn: Result<Vec<u32>> = Ok(Vec::new());
     let stepped = {
         let mut rows: Vec<&mut F::Session> = sessions
@@ -458,7 +458,7 @@ fn publish_drawn<F: WindowRows>(
             "a row returned a token outside the sampler vocabulary",
         ));
     }
-    generation.sampler.record_device_draw(token);
+    generation.sampler.accept_device_draw(token)?;
     family.activate_row(session)?;
     let (core, mut step, limits) = family.split(session);
     core.finish_decode_token(&mut step, generation, &limits, token)

@@ -933,6 +933,18 @@ impl Sampler {
             || self.params.has_distribution_truncation()
     }
 
+    /// Like [`Self::blocks_device_draw`], except lazy grammars still in
+    /// `GrammarPhase::Unconstrained` may draw on device when the caller commits the picked token
+    /// through [`Self::accept_device_draw`] (or [`Self::accept_device_greedy`]).
+    pub(crate) fn blocks_unmasked_device_draw(&self) -> bool {
+        self.capture.is_some()
+            || self.is_grammar_mask_active()
+            || self.has_logits_modifiers()
+            || !self.banned_tokens.is_empty()
+            || self.wants_logprobs()
+            || self.params.has_distribution_truncation()
+    }
+
     /// Whether greedy device shortcuts without host readback are sound for this sampler.
     pub(crate) fn allows_device_greedy(&self) -> bool {
         self.params.is_greedy() && !self.blocks_device_draw()
@@ -1408,6 +1420,16 @@ impl Sampler {
         Ok(())
     }
 
+    /// Records a token chosen by an accelerator draw path and advances any attached pre-trigger
+    /// lazy grammar controller.
+    pub(crate) fn accept_device_draw(&mut self, token: u32) -> Result<(), EngError> {
+        self.record_device_draw(token);
+        if self.is_constrained() {
+            self.observe_external_token(token)?;
+        }
+        Ok(())
+    }
+
     /// Records an already-selected device argmax without changing the token or RNG state.
     /// Like host greedy sampling, this records one kept token and no probabilities. The
     /// device argmax returns only the selected token, not the runner-up logit, so the
@@ -1712,6 +1734,12 @@ impl Sampler {
             && !self.params.is_greedy()
             && self.params.top_k == 0
             && !self.params.has_distribution_truncation()
+    }
+
+    /// Like [`Self::open_draw_on_device`], also refusing constrained samplers for callers that
+    /// return the sampled token without calling [`Self::observe_external_token`].
+    pub(crate) fn open_unconstrained_draw_on_device(&self) -> bool {
+        self.open_draw_on_device() && !self.is_constrained()
     }
 
     /// Draws one token of an open-vocabulary row from its device top-20 and the softmax mass of
@@ -6183,5 +6211,31 @@ mod open_draw_tests {
                 assert_eq!(dev.rng_state(), host.rng_state());
             }
         }
+    }
+
+    #[test]
+    fn blocks_unmasked_device_draw_allows_pre_trigger_lazy_grammar_and_advances_trigger() {
+        let cfg = LazyGrammarConfig::new(32, 31, vec![10, 11]);
+        let ctrl =
+            LazyGrammarController::new(cfg, AllowedTokenSet::new(vec![20], vec![22])).into_boxed();
+        let draw_params = SamplingParams::new(0.8, 0.95, 8).expect("valid params");
+        let mut sampler = Sampler::new(draw_params, 7).with_lazy_grammar(ctrl);
+
+        assert!(sampler.blocks_device_draw());
+        assert!(!sampler.blocks_unmasked_device_draw());
+
+        // Pre-trigger tokens stay eligible for device draws and advance the trigger on commit.
+        sampler.accept_device_draw(3).expect("prose token");
+        assert!(!sampler.blocks_unmasked_device_draw());
+        sampler.accept_device_draw(10).expect("trigger byte 0");
+        assert!(!sampler.blocks_unmasked_device_draw());
+        sampler.accept_device_draw(11).expect("trigger byte 1");
+        assert!(sampler.is_grammar_mask_active());
+        assert!(sampler.blocks_unmasked_device_draw());
+
+        // Other host-only blockers still refuse unmasked device draw.
+        let mut banned = Sampler::new(draw_params, 7);
+        banned.set_banned_tokens(&[1]);
+        assert!(banned.blocks_unmasked_device_draw());
     }
 }

@@ -243,7 +243,7 @@ mod device {
                     message: "the sampler vocabulary is not the head width".to_owned(),
                 });
             }
-            if sampler.blocks_device_draw() {
+            if sampler.blocks_unmasked_device_draw() {
                 let logits = self.logits(token)?;
                 return crate::family::decode_step::draw::host_draw(
                     Self::OPERATION,
@@ -256,7 +256,7 @@ mod device {
                 .model
                 .decode_draw(self.seq, token, *self.pos, sampler)?;
             *self.pos += 1;
-            sampler.record_device_draw(drawn);
+            sampler.accept_device_draw(drawn)?;
             Ok(drawn)
         }
 

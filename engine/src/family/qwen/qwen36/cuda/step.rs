@@ -2574,13 +2574,13 @@ impl<'a> QwenResidentStep<'a> {
         sampler_vocab: usize,
     ) -> Result<Option<u32>, EngError> {
         let vocab_matches = sampler_vocab == self.widths.verdict;
-        if !self.shortlist_on || sampler.blocks_device_draw() {
+        if !self.shortlist_on || sampler.blocks_unmasked_device_draw() {
             return Ok(None);
         }
         // A zero `top_p` keeps the top token alone, as on the host.
         let kept = crate::family::decode_step::draw::kept_params(sampler.params(), sampler_vocab);
         if !device_sampling_supported(kept, self.sync_each, vocab_matches) {
-            if sampler.open_draw_on_device()
+            if sampler.open_unconstrained_draw_on_device()
                 && device_open_supported(sampler.params(), self.sync_each, vocab_matches)
             {
                 return self
@@ -2608,7 +2608,7 @@ impl<'a> QwenResidentStep<'a> {
         let drawn = self.run_token_output(token, false, true);
         self.draw = None;
         let drawn = drawn?;
-        sampler.record_device_draw(drawn);
+        sampler.accept_device_draw(drawn)?;
         Ok(Some(drawn))
     }
 
