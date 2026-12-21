@@ -7,6 +7,8 @@
 //! rows come from the caller, so the reference owns no state geometry and assumes nothing about
 //! placement or logical visits.
 
+#[cfg(all(test, feature = "native-cuda"))]
+pub(crate) mod cuda_eval;
 pub(crate) mod fast_linear;
 pub(crate) mod page_batch;
 #[cfg(test)]

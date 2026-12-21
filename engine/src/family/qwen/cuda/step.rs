@@ -2031,7 +2031,12 @@ impl<'a> LoopStep<'a> {
         self.sync_vmm_graph_generations();
         let bucket = self.decode_bucket_for(pos);
         self.decode_pos_override.set(Some(pos));
-        let use_graph = !self.moe_heat_disables_graph()
+        #[cfg(all(test, feature = "native-cuda"))]
+        let eval_active = crate::family::step::derived_attention::cuda_eval::is_active();
+        #[cfg(not(all(test, feature = "native-cuda")))]
+        let eval_active = false;
+        let use_graph = !eval_active
+            && !self.moe_heat_disables_graph()
             && step_can_capture_graph(self.dormant.as_deref(), self.active_cow.as_ref(), pos);
         if use_graph {
             let slot = if use_tail {

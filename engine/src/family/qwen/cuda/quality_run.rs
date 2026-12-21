@@ -70,6 +70,13 @@ impl TokenStepper for Stepper<'_> {
         {
             eprintln!("kvq dormant window {}", r.to_json_line());
         }
+        if self.pos > 0
+            && let Some((cfg, stats)) =
+                crate::family::step::derived_attention::cuda_eval::EvalGuard::active_stats()
+        {
+            eprintln!("kvq derived window {}", stats.to_json_line(cfg));
+        }
+        crate::family::step::derived_attention::cuda_eval::reset_active();
         self.step.reset()?;
         self.pos = 0;
         Ok(())
@@ -106,6 +113,10 @@ fn lineage_quality_leg() {
         Err(std::env::VarError::NotPresent) => crate::family::kv_format::KvTransformMeta::NONE,
         Err(std::env::VarError::NotUnicode(_)) => panic!("KVQ_HADAMARD is not valid UTF-8"),
     };
+    let derived_eval = std::env::var("KVQ_DERIVED").ok().map(|raw| {
+        crate::family::step::derived_attention::cuda_eval::DerivedEvalConfig::parse(&raw)
+            .expect("KVQ_DERIVED")
+    });
     let kv_override = match std::env::var("KVQ_KV") {
         Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
             "" => None,
@@ -138,6 +149,16 @@ fn lineage_quality_leg() {
         "KVQ_HADAMARD={} requires q8 KV cache, not F16",
         kv_transform.tag()
     );
+    assert!(
+        derived_eval.is_none() || (!q8_kv && exact.is_none() && kv_transform.is_none()),
+        "KVQ_DERIVED requires F16 non-exact base state without Hadamard transform"
+    );
+    let _derived_guard = derived_eval.map(|cfg| {
+        println!("kvq lineage leg: derived={cfg:?}");
+        let eval = crate::family::step::derived_attention::cuda_eval::DerivedKvEval::new(cfg)
+            .expect("derived eval");
+        crate::family::step::derived_attention::cuda_eval::EvalGuard::install(eval)
+    });
     let mut step = LoopStep::open_model_with_kv_transform(
         ctx.clone(),
         &loaded,
@@ -209,6 +230,12 @@ fn lineage_quality_leg() {
         Err(_) => FEED_ROWS,
     };
     score_windows(&mut stepper, &run, feed, sampler_vocab).expect("score");
+    if stepper.pos > 0
+        && let Some((cfg, stats)) =
+            crate::family::step::derived_attention::cuda_eval::EvalGuard::active_stats()
+    {
+        eprintln!("kvq derived final_window {}", stats.to_json_line(cfg));
+    }
     if let Some(r) = stepper.step.dormant_report() {
         eprintln!("kvq dormant window {}", r.to_json_line());
     }

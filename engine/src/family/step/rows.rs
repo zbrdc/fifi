@@ -3175,6 +3175,38 @@ impl Device for Cuda {
                             inv_freq,
                         },
                     )?;
+                    #[cfg(all(test, feature = "native-cuda"))]
+                    if super::derived_attention::cuda_eval::is_active() {
+                        if cache.ring > 0 || cache.window.is_some() {
+                            return Err(EngError::BadRequest(format!(
+                                "{}: derived eval requires linear caches",
+                                io.family
+                            )));
+                        }
+                        if super::derived_attention::cuda_eval::decode_attend_if_active(
+                            io.ctx,
+                            io.stream,
+                            cache.slot,
+                            n,
+                            hq,
+                            hkv,
+                            hd,
+                            cache_rows,
+                            ld,
+                            dims.scale,
+                            has_gate,
+                            k_cache,
+                            v_cache,
+                            query,
+                            has_gate.then_some(proj),
+                            sinks,
+                            pos,
+                            kv_len,
+                            attended,
+                        )? {
+                            return Ok(());
+                        }
+                    }
                     // The kernel is chosen by the query heads that share a kv head.
                     let split = AttnSplit {
                         max_splits: dims.row_splits,
@@ -3694,7 +3726,20 @@ impl Device for Cuda {
                     )?;
                     crate::family::decode_step::hadamard::finish_attn_out(
                         io.ctx, io.stream, chunk_tx, cache.slot, n, hq, hd, ld, attended, proj,
-                    )
+                    )?;
+                    #[cfg(all(test, feature = "native-cuda"))]
+                    if q8.is_none() && super::derived_attention::cuda_eval::is_active() {
+                        if cache.ring > 0 || cache.window.is_some() {
+                            return Err(EngError::BadRequest(format!(
+                                "{}: derived eval requires linear prefill caches",
+                                io.family
+                            )));
+                        }
+                        super::derived_attention::cuda_eval::after_prefill_chunk_if_active(
+                            io.stream, cache.slot, hq, hkv, hd, p0, n, k_cache, v_cache, query,
+                        )?;
+                    }
+                    Ok(())
                 })();
                 let k_fence = match (cache.k.vmm(), f16_k_lease.as_ref()) {
                     (Some(vmm), Some(l)) => {
