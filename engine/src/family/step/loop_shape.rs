@@ -1,0 +1,214 @@
+//! Shared loop-step model dimensions and YaRN-scaled MRoPE planning.
+//!
+//! Promoted from `family::qwen::sensenova` so shared modules (`step`, `kv_format`, `server`)
+//! and non-Qwen families (`flint`, `muse_glimmer`, `minicpm5`) describe step shapes and rotary
+//! tables without importing from a vendor-specific tree.
+
+use crate::{
+    EngError,
+    weights::{ArrayMeta, GgufHeader, GgufWeights, MetaValue},
+};
+
+/// Model dimensions consumed by the shared `LoopStep` runtime and KV structural keys.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LoopShape {
+    pub(crate) hidden: usize,
+    pub(crate) feed_forward: usize,
+    pub(crate) heads_q: usize,
+    pub(crate) heads_kv: usize,
+    pub(crate) head_dim: usize,
+    /// GDN key heads (`ssm.group_count`); key dim is `ssm.state_size`.
+    pub(crate) delta_key_heads: usize,
+    pub(crate) delta_key_dim: usize,
+    /// GDN value heads (`ssm.time_step_rank`); value dim is `inner / heads`.
+    pub(crate) delta_value_heads: usize,
+    pub(crate) delta_value_dim: usize,
+    pub(crate) conv_kernel: usize,
+    pub(crate) vocab: usize,
+    /// `attention.context_length`: the recurrent state has no trim, so the
+    /// whole committed history must stay under it.
+    pub(crate) context: usize,
+    pub(crate) eps: f32,
+}
+
+impl LoopShape {
+    pub(crate) fn delta_inner(&self) -> usize {
+        self.delta_value_heads * self.delta_value_dim
+    }
+    /// Conv channels `[q | k | v]` of the fused `attn_qkv_gate` projection.
+    pub(crate) fn conv_dim(&self) -> usize {
+        2 * self.delta_key_heads * self.delta_key_dim + self.delta_inner()
+    }
+    /// Output rows of `attn_qkv_gate`: conv channels plus the `z` gate.
+    pub(crate) fn qkvz_dim(&self) -> usize {
+        self.conv_dim() + self.delta_inner()
+    }
+}
+
+/// YaRN-scaled MRoPE geometry of full-attention layers.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RopePlan {
+    /// Rotary dimension count (even), the first dimensions of each head.
+    pub(crate) dims: usize,
+    /// Section sizes in pair units: temporal, height, width, extra.
+    pub(crate) sections: [usize; 4],
+    pub(crate) freq_base: f32,
+    /// YaRN scale factor (`rope.scaling.factor`).
+    pub(crate) factor: f32,
+    /// Context the frequencies were trained at.
+    pub(crate) original_context: usize,
+}
+
+impl RopePlan {
+    pub(crate) fn from_header(
+        weights: &GgufWeights,
+        header: &GgufHeader,
+        arch: &str,
+    ) -> Result<Self, EngError> {
+        let reject = |message: String| EngError::Checkpoint(format!("{arch}: {message}"));
+        let dims = match scalar_meta(header, arch, &format!("{arch}.rope.dimension_count"))? {
+            MetaValue::U32(v) => v as usize,
+            _ => return Err(reject("rope.dimension_count is not a u32".into())),
+        };
+        if dims == 0 || !dims.is_multiple_of(2) {
+            return Err(reject(
+                "rope.dimension_count must be even and positive".into(),
+            ));
+        }
+        if header
+            .meta(&format!("{arch}.rope.scaling.attn_factor"))
+            .is_some_and(|value| value != &MetaValue::F32(1.0))
+        {
+            return Err(reject(
+                "non-default rope attention scaling is unsupported".into(),
+            ));
+        }
+        let scaling = format!("{arch}.rope.scaling.type");
+        match scalar_meta(header, arch, &scaling)? {
+            MetaValue::String(kind) if kind == "yarn" => {}
+            _ => return Err(reject("only yarn rope scaling is supported".into())),
+        }
+        let factor = match scalar_meta(header, arch, &format!("{arch}.rope.scaling.factor"))? {
+            MetaValue::F32(v) => v,
+            _ => return Err(reject("rope.scaling.factor is not an f32".into())),
+        };
+        let original = match scalar_meta(
+            header,
+            arch,
+            &format!("{arch}.rope.scaling.original_context_length"),
+        )? {
+            MetaValue::U32(v) => v as usize,
+            _ => {
+                return Err(reject(
+                    "rope.scaling.original_context_length is not a u32".into(),
+                ));
+            }
+        };
+        let freq_base = match scalar_meta(header, arch, &format!("{arch}.rope.freq_base"))? {
+            MetaValue::F32(v) => v,
+            _ => return Err(reject("rope.freq_base is not an f32".into())),
+        };
+        let meta = match header.meta(&format!("{arch}.rope.dimension_sections")) {
+            Some(MetaValue::Array(meta)) => meta,
+            _ => {
+                return Err(reject(
+                    "rope.dimension_sections is missing or not an array".into(),
+                ));
+            }
+        };
+        if meta.len != 4 || !matches!(meta.elem_type, 4 | 5) {
+            return Err(reject(
+                "rope.dimension_sections must hold four sections".into(),
+            ));
+        }
+        let bytes = meta_array_bytes(weights, meta, 16)?;
+        let mut sections = [0usize; 4];
+        for (i, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            sections[i] = u32::from_le_bytes(*chunk) as usize;
+        }
+        if sections.iter().sum::<usize>() != dims / 2 {
+            return Err(reject(
+                "rope.dimension_sections must sum to half the rotary dimensions".into(),
+            ));
+        }
+        if !(factor.is_finite() && factor > 1.0 && freq_base.is_finite() && freq_base > 1.0) {
+            return Err(reject("rope scaling parameters are out of range".into()));
+        }
+        if original == 0 {
+            return Err(reject("rope original context must be positive".into()));
+        }
+        Ok(Self {
+            dims,
+            sections,
+            freq_base,
+            factor,
+            original_context: original,
+        })
+    }
+}
+
+fn scalar_meta(header: &GgufHeader, arch: &str, key: &str) -> Result<MetaValue, EngError> {
+    header
+        .meta(key)
+        .cloned()
+        .ok_or_else(|| EngError::Checkpoint(format!("{arch}: metadata key {key} is missing")))
+        .and_then(|value| {
+            if matches!(value, MetaValue::Array(_)) {
+                Err(EngError::Checkpoint(format!(
+                    "{arch}: metadata key {key} must be a scalar"
+                )))
+            } else {
+                Ok(value)
+            }
+        })
+}
+
+fn meta_array_bytes(
+    weights: &GgufWeights,
+    meta: &ArrayMeta,
+    len: usize,
+) -> Result<Vec<u8>, EngError> {
+    let mut buf = vec![0u8; len];
+    weights.read_header_range(meta.byte_range.start, &mut buf)?;
+    Ok(buf)
+}
+
+/// The per-pair inverse frequencies of the YaRN rope as a table: the same
+/// progressive powers and the same ramp blend the host reference applies inline,
+/// so a device table built here agrees with the host reference by construction
+/// (the kernel reads `pos * table[i]` where the host applies `theta * blend`).
+#[cfg_attr(
+    all(not(test), not(feature = "native-cuda")),
+    expect(
+        dead_code,
+        reason = "read by the native-cuda steps and the family tests"
+    )
+)]
+pub(crate) fn yarn_inv_freq(rope: &RopePlan) -> Vec<f32> {
+    let dims = rope.dims;
+    let half = dims / 2;
+    let base = rope.freq_base;
+    let freq_scale = 1.0 / rope.factor;
+    let low = corr_dim(dims, rope.original_context as f32, 32.0, base)
+        .floor()
+        .max(0.0);
+    let high = corr_dim(dims, rope.original_context as f32, 1.0, base)
+        .ceil()
+        .min(dims as f32 - 1.0);
+    let mut theta = 1.0f32;
+    let theta_scale = base.powf(-2.0 / dims as f32);
+    let mut table = Vec::with_capacity(half);
+    for i in 0..half {
+        let ramp = ((i as f32 - low) / (high - low).max(0.001)).clamp(0.0, 1.0);
+        table.push(theta * ((1.0 - ramp) + freq_scale * ramp));
+        theta *= theta_scale;
+    }
+    table
+}
+
+/// YaRN correction boundary: `dims * ln(orig / (beta * 2pi)) / (2 ln base)` —
+/// the dim index where a `beta`-wavelength fits the original context.
+/// `low` clamps at 0 and `high` at `dims - 1`, as in `ggml_rope_yarn_corr_dims`.
+pub(in crate::family) fn corr_dim(dims: usize, orig: f32, beta: f32, base: f32) -> f32 {
+    dims as f32 * (orig / (beta * std::f32::consts::TAU)).ln() / (2.0 * base.ln())
+}

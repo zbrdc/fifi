@@ -3318,9 +3318,8 @@ fn dormant_loopstep_arm_d_exactness_cancellation_and_graph_replay() {
     use super::step::LoopStep;
     use crate::family::project::cuda::{CudaWeight, CudaWeights};
     use crate::family::qwen::recipe::{Blocks, Model, Visit, every_nth_attends};
-    use crate::family::qwen::sensenova::RopePlan;
-    use crate::family::qwen::sensenova::weights::LoopShape;
     use crate::family::step::dormant_exec::{DormantExecConfig, DormantMode};
+    use crate::family::step::loop_shape::{LoopShape, RopePlan};
     use crate::kernels::cuda::QuantTensor;
     use crate::weights::GgufType;
 
@@ -4928,10 +4927,9 @@ fn sensenova_dflash2_long_context_sweep() {
 fn loop_step_multi_session_exact_dormant_parity_grow_snapshot_and_drop_cleanup() {
     use crate::family::project::cuda::{CudaWeight, CudaWeights};
     use crate::family::qwen::recipe::{Blocks, Model, Visit, every_nth_attends};
-    use crate::family::qwen::sensenova::RopePlan;
-    use crate::family::qwen::sensenova::weights::LoopShape;
     use crate::family::sampler::{Sampler, SamplingParams};
     use crate::family::step::dormant_exec::{DormantExecConfig, DormantMode};
+    use crate::family::step::loop_shape::{LoopShape, RopePlan};
     use crate::kernels::cuda::QuantTensor;
     use crate::weights::GgufType;
 
@@ -6292,8 +6290,7 @@ impl SynthG4Fixture {
     fn open() -> Self {
         use crate::family::project::cuda::{CudaWeight, CudaWeights};
         use crate::family::qwen::recipe::{Blocks, Model, Visit, every_nth_attends};
-        use crate::family::qwen::sensenova::RopePlan;
-        use crate::family::qwen::sensenova::weights::LoopShape;
+        use crate::family::step::loop_shape::{LoopShape, RopePlan};
         use crate::kernels::cuda::QuantTensor;
         use crate::weights::GgufType;
 

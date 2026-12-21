@@ -60,9 +60,7 @@ use crate::kernels::vmm_core::VmmSwitchConfig;
 use crate::family::flint::recipe::{ARCH as FLINT_ARCH, FlintGgufSpec};
 use crate::family::muse_glimmer::{ARCH as MUSE_GLIMMER_ARCH, MuseGlimmerGgufSpec};
 use crate::family::qwen::recipe::{Blocks, Model};
-use crate::family::qwen::sensenova::step::yarn_inv_freq;
-use crate::family::qwen::sensenova::weights::LoopShape;
-use crate::family::qwen::sensenova::{LoopPlan, RopePlan};
+use crate::family::qwen::sensenova::LoopPlan;
 use crate::family::step::cow_kv::{
     StepCowAttend, StepCowPart, StepCowPool, after_decode_cow_dormant_opt, bind_step_gguf_identity,
     cow_cap_ceiling, ensure_cow_writable_opt, open_step_state_cow_or_dormant,
@@ -74,6 +72,7 @@ use crate::family::step::dormant_exec::{
 };
 #[cfg(test)]
 use crate::family::step::dormant_exec::{DormantStepReport, step_bytes_per_position};
+use crate::family::step::loop_shape::{LoopShape, RopePlan, yarn_inv_freq};
 use crate::family::step::moe;
 use crate::family::yarn_policy::YarnPolicy;
 

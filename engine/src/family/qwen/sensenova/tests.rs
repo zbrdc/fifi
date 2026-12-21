@@ -3,15 +3,14 @@
 
 use super::serve::LoopStep;
 use super::step::{
-    AttnView, DeltaView, LoopState, RouterView, apply_yarn, attn_step, delta_step, merge,
-    mhc_route, yarn_inv_freq,
+    AttnView, DeltaView, LoopState, RouterView, apply_yarn, attn_step, delta_step, merge, mhc_route,
 };
-use super::weights::LoopShape;
-use super::{LoopPlan, PHYSICAL_LAYERS, RopePlan, TRUNK_LAYERS};
+use super::{LoopPlan, PHYSICAL_LAYERS, TRUNK_LAYERS};
 use crate::family::executor::{ExecutorOps, GenerationState, SerialDecode};
 use crate::family::math::sigmoid;
 use crate::family::project::{DenseProjector, DenseWeight};
 use crate::family::session::DecodeSession;
+use crate::family::step::loop_shape::{LoopShape, RopePlan, yarn_inv_freq};
 use crate::tokenizer::{DecodeFinish, IncrementalDecoder};
 use crate::weights::GgufWeights;
 

@@ -725,7 +725,7 @@ pub(crate) fn automatic_int8_kv(
 /// [`automatic_int8_kv`] for a checkpoint its loop shape and expert counts describe.
 pub(crate) fn automatic_int8_kv_for_loop(
     gate: &str,
-    shape: &crate::family::qwen::sensenova::weights::LoopShape,
+    shape: &crate::family::step::loop_shape::LoopShape,
     architecture: &str,
     experts: Option<(usize, usize)>,
     device: Option<&crate::family::execution_identity::DeviceRef>,
@@ -806,7 +806,7 @@ impl KvStepRequest {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step_kv_resolution(
     gate: &str,
-    shape: &crate::family::qwen::sensenova::weights::LoopShape,
+    shape: &crate::family::step::loop_shape::LoopShape,
     identity: &CheckpointIdentity,
     experts: Option<(usize, usize)>,
     device: Option<&crate::family::execution_identity::DeviceRef>,
@@ -909,7 +909,7 @@ pub(crate) fn step_kv_resolution(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step_int8_kv(
     gate: &str,
-    shape: &crate::family::qwen::sensenova::weights::LoopShape,
+    shape: &crate::family::step::loop_shape::LoopShape,
     identity: &CheckpointIdentity,
     experts: Option<(usize, usize)>,
     device: Option<&crate::family::execution_identity::DeviceRef>,
@@ -1166,7 +1166,7 @@ mod receipt_tests {
 #[cfg(test)]
 mod step_resolution_tests {
     use super::*;
-    use crate::family::qwen::sensenova::weights::LoopShape;
+    use crate::family::step::loop_shape::LoopShape;
 
     fn qwen36_shape() -> LoopShape {
         LoopShape {

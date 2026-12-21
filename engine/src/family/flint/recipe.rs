@@ -370,11 +370,11 @@ impl FlintGgufSpec {
         )
     }
 
-    /// Converts geometry into a [`crate::family::qwen::sensenova::weights::LoopShape`] for shared
+    /// Converts geometry into a [`crate::family::step::loop_shape::LoopShape`] for shared
     /// `LoopStep` scratch planning.
     #[cfg(feature = "native-cuda")]
-    pub(crate) fn to_loop_shape(&self) -> crate::family::qwen::sensenova::weights::LoopShape {
-        crate::family::qwen::sensenova::weights::LoopShape {
+    pub(crate) fn to_loop_shape(&self) -> crate::family::step::loop_shape::LoopShape {
+        crate::family::step::loop_shape::LoopShape {
             hidden: self.hidden,
             feed_forward: self.expert_ff,
             heads_q: self.heads_q,

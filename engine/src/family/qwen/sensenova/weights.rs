@@ -14,43 +14,8 @@ use crate::{
     weights::{GgufHeader, GgufWeights, MetaValue, dequantize_into, is_plain_float},
 };
 
-use super::{ARCHITECTURE, LoopPlan, RopePlan};
-
-/// Model dimensions of the SenseNova Loop 9B checkpoint.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct LoopShape {
-    pub(crate) hidden: usize,
-    pub(crate) feed_forward: usize,
-    pub(crate) heads_q: usize,
-    pub(crate) heads_kv: usize,
-    pub(crate) head_dim: usize,
-    /// GDN key heads (`ssm.group_count`); key dim is `ssm.state_size`.
-    pub(crate) delta_key_heads: usize,
-    pub(crate) delta_key_dim: usize,
-    /// GDN value heads (`ssm.time_step_rank`); value dim is `inner / heads`.
-    pub(crate) delta_value_heads: usize,
-    pub(crate) delta_value_dim: usize,
-    pub(crate) conv_kernel: usize,
-    pub(crate) vocab: usize,
-    /// `attention.context_length`: the recurrent state has no trim, so the
-    /// whole committed history must stay under it.
-    pub(crate) context: usize,
-    pub(crate) eps: f32,
-}
-
-impl LoopShape {
-    pub(crate) fn delta_inner(&self) -> usize {
-        self.delta_value_heads * self.delta_value_dim
-    }
-    /// Conv channels `[q | k | v]` of the fused `attn_qkv_gate` projection.
-    pub(crate) fn conv_dim(&self) -> usize {
-        2 * self.delta_key_heads * self.delta_key_dim + self.delta_inner()
-    }
-    /// Output rows of `attn_qkv_gate`: conv channels plus the `z` gate.
-    pub(crate) fn qkvz_dim(&self) -> usize {
-        self.conv_dim() + self.delta_inner()
-    }
-}
+use super::{ARCHITECTURE, LoopPlan};
+use crate::family::step::loop_shape::{LoopShape, RopePlan};
 
 pub(crate) struct LoopWeights {
     gguf: std::sync::Arc<GgufWeights>,

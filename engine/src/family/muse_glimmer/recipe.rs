@@ -326,14 +326,14 @@ impl MuseGlimmerGgufSpec {
         )
     }
 
-    /// Converts geometry into a [`crate::family::qwen::sensenova::weights::LoopShape`] for shared
+    /// Converts geometry into a [`crate::family::step::loop_shape::LoopShape`] for shared
     /// `LoopStep` scratch planning.
     #[cfg_attr(
         not(all(feature = "native-cuda", target_os = "linux")),
         allow(dead_code)
     )]
-    pub(crate) fn to_loop_shape(&self) -> crate::family::qwen::sensenova::weights::LoopShape {
-        crate::family::qwen::sensenova::weights::LoopShape {
+    pub(crate) fn to_loop_shape(&self) -> crate::family::step::loop_shape::LoopShape {
+        crate::family::step::loop_shape::LoopShape {
             hidden: self.hidden,
             feed_forward: self.ffn,
             heads_q: self.heads_q,

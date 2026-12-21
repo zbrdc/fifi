@@ -5,11 +5,11 @@
 //!
 //! Pure host arithmetic, portable across builds.
 
-use super::super::weights::LoopShape;
-use super::super::{LoopPlan, PHYSICAL_LAYERS, RopePlan};
+use super::super::{LoopPlan, PHYSICAL_LAYERS};
 use crate::EngError;
 use crate::family::AttentionKind;
 use crate::family::host_shape::{AttnDims, DeltaDims, HostShape, MoeDims};
+use crate::family::step::loop_shape::{LoopShape, RopePlan};
 
 /// The attention kind of every PHYSICAL layer, in physical order. A revisit carries
 /// the kind of the weight set it shares; the plan constructor already rejects a visit

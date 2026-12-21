@@ -6,7 +6,7 @@
 //! streams. Those differences are data here; no model has a walk of its own.
 
 use crate::EngError;
-use crate::family::qwen::sensenova::{RopePlan, weights::LoopShape};
+use crate::family::step::loop_shape::{LoopShape, RopePlan};
 use crate::family::step::recipe::{Forward, Layer, Mixer, Site};
 use crate::family::step::{attend::Scoring, delta::DeltaNames, moe};
 use crate::weights::{GgufHeader, MetaValue};

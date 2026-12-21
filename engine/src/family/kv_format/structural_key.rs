@@ -14,8 +14,8 @@
 use std::borrow::Cow;
 
 use crate::EngError;
-use crate::family::qwen::sensenova::weights::LoopShape;
 use crate::family::spec::FamilySpec;
+use crate::family::step::loop_shape::LoopShape;
 
 /// The meaning of a key's fields. Persisted qualification evidence carries it, and a key of
 /// another schema is refused rather than reinterpreted.

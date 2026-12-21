@@ -2010,7 +2010,7 @@ fn plan_sensenova_demand_with(
 }
 
 fn sensenova_cuda_kv_and_recurrent(
-    shape: &sensenova::weights::LoopShape,
+    shape: &crate::family::step::loop_shape::LoopShape,
     plan: &sensenova::LoopPlan,
     ctx: u64,
     q8_kv: bool,
@@ -2668,7 +2668,7 @@ mod tests {
 
     #[test]
     fn sensenova_cuda_kv_geometry_sizes_q8_and_recurrent_state() {
-        let shape = sensenova::weights::LoopShape {
+        let shape = crate::family::step::loop_shape::LoopShape {
             hidden: 4096,
             feed_forward: 12288,
             heads_q: 16,

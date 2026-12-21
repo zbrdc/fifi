@@ -216,6 +216,7 @@ pub(crate) mod keep;
     reason = "host builds compile and test the shared step state layout; CUDA families adopt it incrementally"
 )]
 pub(crate) mod layout;
+pub(crate) mod loop_shape;
 #[cfg(all(
     feature = "native-metal",
     feature = "native-ane",
