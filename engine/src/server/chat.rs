@@ -153,7 +153,9 @@ async fn reply(state: &AppState, tenant: TenantId, body: Body) -> Result<Respons
             log.set_engine(&entry.id);
             log.set_kv_transform(entry.handle.kv_transform());
             log.set_cap_source(cap_source);
-            log.set_precomputed_digests(cached_digests);
+            // A cache hit skips tokenization and prompt_memory lookup/update; never emit the
+            // original miss's stale lcp_prev_request_tokens value.
+            log.set_precomputed_digests(cached_digests.with_lcp(0));
             log.set_budget(budget.clone());
             log.set_id(&id);
             log.admit();

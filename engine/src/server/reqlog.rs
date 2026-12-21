@@ -688,6 +688,11 @@ impl PromptDigest {
             + 64
     }
 
+    pub(crate) fn with_lcp(mut self, lcp_prev_request: u32) -> Self {
+        self.lcp_prev_request = lcp_prev_request;
+        self
+    }
+
     pub(crate) fn of(ids: &[u32], lcp_prev_request: u32) -> Self {
         // One walk: the rolling state mixes each token exactly once and
         // every boundary finalizes only a copy of it, so the anchors stay
@@ -1800,8 +1805,15 @@ mod tests {
         let early_digest = PromptDigest::of(&early, 0);
         assert_ne!(early_digest.first_1024, first.first_1024);
         assert_ne!(early_digest.anchors.first(), first.anchors.first());
-        // The LCP is carried verbatim.
-        assert_eq!(PromptDigest::of(&ids, 4242).lcp_prev_request, 4242);
+        // The LCP is carried verbatim; with_lcp overrides only the LCP field.
+        let with_lcp = PromptDigest::of(&ids, 4242);
+        assert_eq!(with_lcp.lcp_prev_request, 4242);
+        let cleared = with_lcp.clone().with_lcp(0);
+        assert_eq!(cleared.lcp_prev_request, 0);
+        assert_eq!(cleared.first_1024, with_lcp.first_1024);
+        assert_eq!(cleared.first_4096, with_lcp.first_4096);
+        assert_eq!(cleared.full, with_lcp.full);
+        assert_eq!(cleared.anchors, with_lcp.anchors);
     }
 
     #[test]
