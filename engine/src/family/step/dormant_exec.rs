@@ -14143,6 +14143,8 @@ mod tests {
         rcfg.block_tokens = 4;
         rcfg.sink_blocks = 1;
         rcfg.recent_blocks = 1;
+        rcfg.sink = 4;
+        rcfg.recent = 4;
         let ranked = rank_sparse_candidates(6, 24, &rcfg, &[0.5, 0.0, 0.25, 0.25, 0.0, 0.9], &[]);
         assert_eq!(ranked, vec![2, 3]);
     }
