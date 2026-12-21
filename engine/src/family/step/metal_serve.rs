@@ -1077,9 +1077,9 @@ pub(crate) fn start_mellum_entry(
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     use super::metal_runner::MetalStepRunner;
+    use crate::family::engine_announce::spawn_planned_engine;
     use crate::family::executor::KEPT_LIMITS;
     use crate::family::session::DecodeSession;
-    use crate::sched::worker::spawn_engine_noted;
 
     let selection = check_mellum_backend(context_limit)?;
     let selection_label = selection.label();
@@ -1113,36 +1113,43 @@ pub(crate) fn start_mellum_entry(
 
     let cache_rows = (context_limit as usize).saturating_add(1);
     let gguf_for_worker = gguf_path.clone();
-    let engine = spawn_engine_noted(max_chunk, ready_note, move |stages| {
-        stages.begin("opening Mellum 2.1 Metal GGUF");
-        let t0 = Instant::now();
-        let runner = MetalStepRunner::open_gguf_mellum(&gguf_for_worker, cache_rows, max_chunk)?;
-        stages.begin("warming Metal pipelines");
-        let (exec, live_bytes, prefix_note) = warm_and_build_metal_step_executor(
-            runner,
-            eos,
-            sampler_vocab,
-            context_limit,
-            max_chunk,
-            reuse_limits,
-            MetalDiskTierSpec {
-                label: "mellum2_1 metal",
-                family_dir: "mellum2_1",
-                adapter: "mellum2_1.metal",
-                kv_cache: kv_cache.as_ref(),
-                text_identity: &text_identity,
-                numeric_path: format!("metal;kv=f16;prefill={max_chunk}"),
-                default_on: false,
-            },
-        )?;
-        let load_s = t0.elapsed().as_secs_f64();
-        eprintln!(
-            "mellum2_1 metal: loaded {} in {load_s:.2}s (selection={selection_label}, context_limit={context_limit}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
-            gguf_for_worker.display(),
-            live_bytes as f64 / (1024.0 * 1024.0),
-        );
-        Ok((exec, DecodeSession::default()))
-    })?;
+    let (engine, context_limit) = spawn_planned_engine(
+        max_chunk,
+        ready_note,
+        "mellum2_1 metal",
+        move |stages, announce| {
+            stages.begin("opening Mellum 2.1 Metal GGUF");
+            let t0 = Instant::now();
+            let runner =
+                MetalStepRunner::open_gguf_mellum(&gguf_for_worker, cache_rows, max_chunk)?;
+            stages.begin("warming Metal pipelines");
+            let (exec, live_bytes, prefix_note) = warm_and_build_metal_step_executor(
+                runner,
+                eos,
+                sampler_vocab,
+                context_limit,
+                max_chunk,
+                reuse_limits,
+                MetalDiskTierSpec {
+                    label: "mellum2_1 metal",
+                    family_dir: "mellum2_1",
+                    adapter: "mellum2_1.metal",
+                    kv_cache: kv_cache.as_ref(),
+                    text_identity: &text_identity,
+                    numeric_path: format!("metal;kv=f16;prefill={max_chunk}"),
+                    default_on: false,
+                },
+            )?;
+            let load_s = t0.elapsed().as_secs_f64();
+            eprintln!(
+                "mellum2_1 metal: loaded {} in {load_s:.2}s (selection={selection_label}, context_limit={context_limit}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
+                gguf_for_worker.display(),
+                live_bytes as f64 / (1024.0 * 1024.0),
+            );
+            announce(context_limit);
+            Ok((exec, DecodeSession::default()))
+        },
+    )?;
 
     Ok((engine, bundle, context_limit))
 }
@@ -1431,9 +1438,9 @@ pub(crate) fn start_muse_entry(
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     use super::metal_runner::MetalStepRunner;
+    use crate::family::engine_announce::spawn_planned_engine;
     use crate::family::executor::KEPT_LIMITS;
     use crate::family::session::DecodeSession;
-    use crate::sched::worker::spawn_engine_noted;
 
     check_muse_metal_backend(context_limit)?;
     let gguf_path = select_gguf_for_arch(
@@ -1454,36 +1461,42 @@ pub(crate) fn start_muse_entry(
     let reuse_limits = prefix_reuse.then_some(KEPT_LIMITS);
     let cache_rows = (context_limit as usize).saturating_add(1);
     let gguf_for_worker = gguf_path.clone();
-    let engine = spawn_engine_noted(max_chunk, ready_note, move |stages| {
-        stages.begin("opening Muse Glimmer Metal GGUF");
-        let t0 = Instant::now();
-        let runner = MetalStepRunner::open_gguf_muse(&gguf_for_worker, cache_rows, max_chunk)?;
-        stages.begin("warming Metal pipelines");
-        let (exec, live_bytes, prefix_note) = warm_and_build_metal_step_executor(
-            runner,
-            eos,
-            sampler_vocab,
-            context_limit,
-            max_chunk,
-            reuse_limits,
-            MetalDiskTierSpec {
-                label: "muse_glimmer metal",
-                family_dir: "muse_glimmer",
-                adapter: "muse_glimmer.metal",
-                kv_cache: kv_cache.as_ref(),
-                text_identity: &text_identity,
-                numeric_path: format!("metal;kv=f16;prefill={max_chunk}"),
-                default_on: false,
-            },
-        )?;
-        let load_s = t0.elapsed().as_secs_f64();
-        eprintln!(
-            "muse_glimmer metal: loaded {} in {load_s:.2}s (selection=FIFI_MUSE_METAL=1, context_limit={context_limit}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
-            gguf_for_worker.display(),
-            live_bytes as f64 / (1024.0 * 1024.0),
-        );
-        Ok((exec, DecodeSession::default()))
-    })?;
+    let (engine, context_limit) = spawn_planned_engine(
+        max_chunk,
+        ready_note,
+        "muse_glimmer metal",
+        move |stages, announce| {
+            stages.begin("opening Muse Glimmer Metal GGUF");
+            let t0 = Instant::now();
+            let runner = MetalStepRunner::open_gguf_muse(&gguf_for_worker, cache_rows, max_chunk)?;
+            stages.begin("warming Metal pipelines");
+            let (exec, live_bytes, prefix_note) = warm_and_build_metal_step_executor(
+                runner,
+                eos,
+                sampler_vocab,
+                context_limit,
+                max_chunk,
+                reuse_limits,
+                MetalDiskTierSpec {
+                    label: "muse_glimmer metal",
+                    family_dir: "muse_glimmer",
+                    adapter: "muse_glimmer.metal",
+                    kv_cache: kv_cache.as_ref(),
+                    text_identity: &text_identity,
+                    numeric_path: format!("metal;kv=f16;prefill={max_chunk}"),
+                    default_on: false,
+                },
+            )?;
+            let load_s = t0.elapsed().as_secs_f64();
+            eprintln!(
+                "muse_glimmer metal: loaded {} in {load_s:.2}s (selection=FIFI_MUSE_METAL=1, context_limit={context_limit}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
+                gguf_for_worker.display(),
+                live_bytes as f64 / (1024.0 * 1024.0),
+            );
+            announce(context_limit);
+            Ok((exec, DecodeSession::default()))
+        },
+    )?;
     Ok((engine, bundle, context_limit))
 }
 
