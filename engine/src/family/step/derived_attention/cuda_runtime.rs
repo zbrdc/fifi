@@ -6,9 +6,9 @@
 //!   causal `QueryCov` metric) charged through the shared `Quota` and keyed by the caller's real
 //!   tenant scope digest (`optional_tenant_scope_digest`).
 //! - Accumulates causal `Q^T Q` on device with zero prefill D2H syncs; at each `chunk_rows` seal
-//!   boundary computes `f64` moments on device (`15.81x` less D2H than FP16 KV), fits the table
-//!   via `kvq_codec::fit_cov`/`fit_bits`, and encodes/packs directly into VRAM with `O(1)` D2D
-//!   page growth (zero host KV mirror, zero packed-code H2D upload, zero `O(P^2)` re-upload).
+//!   boundary computes moments, Cholesky/Jacobi `fit_cov`, `V` shape reduction, `fit_bits`, table
+//!   packing, and KV encode/pack entirely on device (`0 B` moment/table PCIe round-trip, `1` `4 B`
+//!   status readback per seal call, `O(1)` D2D page growth, zero host KV mirror or `Vec` allocs).
 //! - Steady-state decode (`n == 1`) performs zero D2H syncs and zero heap allocations, launching
 //!   `derived_exact_tail` (all KV heads in one device-`kv_len` launch),
 //!   `derived_k2v1_attn_gqa_pages_with_mode`, and `derived_k2v1_merge_combine` directly into
@@ -19,7 +19,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::EngError;
-use crate::family::kvq_codec::{self, Table};
 use crate::family::mem::quota::{Charge, Quota};
 use crate::family::step::chunk_identity::optional_tenant_scope_digest;
 use crate::family::step::derived_state::CodecConfig;
@@ -31,7 +30,15 @@ use crate::kernels::cuda::resident::derived_k2v1_attn::{
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
 
 /// Regularization factor scaled by mean diagonal of causal `Q^T Q` so Cholesky stays SPD.
-const QCOV_REG_EPS: f64 = 1e-4;
+const QCOV_REG_EPS: f32 = 1e-4;
+
+/// Deterministic packed code words per row from target average bits (matches `kvq_codec::alloc_bits`).
+fn expected_code_words(avg_bits: u8, hd: usize) -> usize {
+    ((f64::from(avg_bits) * hd as f64).round_ties_even() as usize)
+        .clamp(0, hd * 8)
+        .div_ceil(32)
+        .max(1)
+}
 /// Default derived-page codec selected from cross-family `w5`/`w11` Pareto receipts (`K4V4`).
 pub(crate) const DEFAULT_CODEC: CodecConfig = CodecConfig {
     chunk_rows: 8192,
@@ -305,69 +312,34 @@ impl GpuHeadBatch {
 }
 
 struct HeadState {
-    q_gram: Vec<f64>,
-    q_rows_seen: u64,
     gpu: Option<GpuHeadBatch>,
-    #[cfg(test)]
-    test_tables: Vec<(Table, Table, Vec<i8>, Vec<f32>, Vec<i8>, Vec<f32>)>,
 }
 
 impl HeadState {
-    fn new(hd: usize) -> Self {
-        Self {
-            q_gram: vec![0.0; hd * hd],
-            q_rows_seen: 0,
-            gpu: None,
-            #[cfg(test)]
-            test_tables: Vec::new(),
-        }
+    fn new() -> Self {
+        Self { gpu: None }
     }
 
     fn reset(&mut self) {
-        self.q_gram.fill(0.0);
-        self.q_rows_seen = 0;
         self.gpu = None;
-        #[cfg(test)]
-        self.test_tables.clear();
-    }
-
-    fn metric_matrix(&self, hd: usize) -> Vec<f64> {
-        let mut mat = vec![0.0; hd * hd];
-        if self.q_rows_seen > 0 {
-            let mut trace = 0.0;
-            for i in 0..hd {
-                trace += self.q_gram[i * hd + i];
-            }
-            if trace.is_finite() && trace > 0.0 {
-                let scale = hd as f64 / trace;
-                for i in 0..hd {
-                    for j in i..hd {
-                        let v = self.q_gram[i * hd + j] * scale;
-                        mat[i * hd + j] = v;
-                        mat[j * hd + i] = v;
-                    }
-                    mat[i * hd + i] += QCOV_REG_EPS;
-                }
-                return mat;
-            }
-        }
-        for i in 0..hd {
-            mat[i * hd + i] = 1.0;
-        }
-        mat
     }
 }
 
 struct SealScratch {
-    status: DeviceBuffer,
     mu_f64: DeviceBuffer,
     cov_f64: DeviceBuffer,
+    ws_f64: DeviceBuffer,
+    ws_f32: DeviceBuffer,
     mu_f32: DeviceBuffer,
     fwd_f32: DeviceBuffer,
+    inv_f32: DeviceBuffer,
+    sigma_f32: DeviceBuffer,
     step_f32: DeviceBuffer,
     bits_u8: DeviceBuffer,
     perm_u16: DeviceBuffer,
     gden_f32: DeviceBuffer,
+    inv8_tmp: DeviceBuffer,
+    aux_tmp: DeviceBuffer,
     v_splits: usize,
     v_sq_f64: DeviceBuffer,
     k_page_tmp: Option<(usize, DeviceBuffer)>,
@@ -386,16 +358,22 @@ impl SealScratch {
         let v_splits = auto_exact_splits(sm_count, hkv)
             .min(chunk_rows.max(1))
             .clamp(1, 16);
+        let mat_elems = hkv * hd * hd;
         Ok(Self {
-            status: ctx.allocate(4)?,
             mu_f64: ctx.allocate(hkv * hd * 8)?,
             cov_f64: ctx.allocate(hkv * tri_len * 8)?,
+            ws_f64: ctx.allocate(2 * mat_elems * 8)?,
+            ws_f32: ctx.allocate(2 * mat_elems * 4)?,
             mu_f32: ctx.allocate(hkv * hd * 4)?,
-            fwd_f32: ctx.allocate(hkv * hd * hd * 4)?,
+            fwd_f32: ctx.allocate(mat_elems * 4)?,
+            inv_f32: ctx.allocate(mat_elems * 4)?,
+            sigma_f32: ctx.allocate(hkv * hd * 4)?,
             step_f32: ctx.allocate(hkv * hd * 4)?,
             bits_u8: ctx.allocate(hkv * hd)?,
             perm_u16: ctx.allocate(hkv * hd * 2)?,
             gden_f32: ctx.allocate(hkv * 4)?,
+            inv8_tmp: ctx.allocate(mat_elems)?,
+            aux_tmp: ctx.allocate(hkv * 3 * hd * 4)?,
             v_splits,
             v_sq_f64: ctx.allocate(hkv * v_splits * hd * 8)?,
             k_page_tmp: None,
@@ -462,7 +440,6 @@ impl ExactScratch {
 
 struct QGramScratch {
     buf: DeviceBuffer,
-    status: DeviceBuffer,
 }
 
 impl QGramScratch {
@@ -474,7 +451,6 @@ impl QGramScratch {
             .ok_or_else(|| bad("q_gram scratch overflow"))?;
         Ok(Self {
             buf: ctx.allocate(bytes)?,
-            status: ctx.allocate(4)?,
         })
     }
 }
@@ -486,13 +462,14 @@ struct SlotState {
     exact: Option<ExactScratch>,
     q_gram_dev: Option<QGramScratch>,
     seal: Option<SealScratch>,
+    status_dev: Option<DeviceBuffer>,
+    status_needs_zero: bool,
     q_rows_seen: u64,
-    q_gram_dirty: bool,
 }
 
 impl SlotState {
     fn new(hkv: usize, hd: usize) -> Self {
-        let heads = (0..hkv).map(|_| HeadState::new(hd)).collect();
+        let heads = (0..hkv).map(|_| HeadState::new()).collect();
         Self {
             hkv,
             hd,
@@ -500,8 +477,9 @@ impl SlotState {
             exact: None,
             q_gram_dev: None,
             seal: None,
+            status_dev: None,
+            status_needs_zero: true,
             q_rows_seen: 0,
-            q_gram_dirty: false,
         }
     }
 
@@ -509,8 +487,8 @@ impl SlotState {
         for h in &mut self.heads {
             h.reset();
         }
+        self.status_needs_zero = true;
         self.q_rows_seen = 0;
-        self.q_gram_dirty = false;
     }
 
     fn sealed_pages(&self) -> usize {
@@ -520,18 +498,21 @@ impl SlotState {
             .map_or(0, |g| g.uploaded_pages)
     }
 
-    fn ensure_seal(
+    fn ensure_status(
         &mut self,
         ctx: &CudaContext,
-        chunk_rows: usize,
-        sm_count: usize,
-    ) -> Result<&mut SealScratch, EngError> {
-        if self.seal.is_none() {
-            self.seal = Some(SealScratch::new(
-                ctx, self.hkv, self.hd, chunk_rows, sm_count,
-            )?);
+        stream: &DeviceStream,
+    ) -> Result<&DeviceBuffer, EngError> {
+        if self.status_dev.is_none() {
+            self.status_dev = Some(ctx.allocate(4)?);
+            self.status_needs_zero = true;
         }
-        Ok(self.seal.as_mut().expect("seal scratch initialized"))
+        let st = self.status_dev.as_ref().expect("status initialized");
+        if self.status_needs_zero {
+            st.write_at_enqueue(stream, 0, &[0u8; 4])?;
+            self.status_needs_zero = false;
+        }
+        Ok(st)
     }
 
     fn ensure_q_gram(&mut self, ctx: &CudaContext) -> Result<&QGramScratch, EngError> {
@@ -542,43 +523,6 @@ impl SlotState {
             .q_gram_dev
             .as_ref()
             .expect("q_gram scratch initialized"))
-    }
-
-    /// Reads accumulated symmetric `f64` `Q^T Q` triangles once at a seal boundary (zero D2H
-    /// syncs during prefill chunks).
-    fn sync_q_gram(&mut self, stream: &DeviceStream) -> Result<(), EngError> {
-        if !self.q_gram_dirty {
-            return Ok(());
-        }
-        let Some(dev) = self.q_gram_dev.as_ref() else {
-            return Ok(());
-        };
-        let mut st_bytes = [0u8; 4];
-        dev.status.read_at(stream, 0, &mut st_bytes)?;
-        let st = i32::from_le_bytes(st_bytes);
-        if st != 0 {
-            return Err(bad(&format!(
-                "derived_q_gram raised non-finite status {st:#x}"
-            )));
-        }
-        let tri_len = self.hd * (self.hd + 1) / 2;
-        let mut raw = vec![0u8; self.hkv * tri_len * 8];
-        dev.buf.read_at(stream, 0, &mut raw)?;
-        let chunks = raw.as_chunks::<8>().0;
-        for kvh in 0..self.hkv {
-            let src = &chunks[kvh * tri_len..(kvh + 1) * tri_len];
-            let head = &mut self.heads[kvh];
-            let mut off = 0usize;
-            for i in 0..self.hd {
-                for j in i..self.hd {
-                    head.q_gram[i * self.hd + j] = f64::from_le_bytes(src[off]);
-                    off += 1;
-                }
-            }
-            head.q_rows_seen = self.q_rows_seen;
-        }
-        self.q_gram_dirty = false;
-        Ok(())
     }
 
     fn ensure_exact(
@@ -628,15 +572,25 @@ impl SlotState {
         }
         let cache_rows = k_cache.bytes() / row_bytes;
         let max_pages = cache_rows.saturating_sub(cfg.sink_exact) / cfg.chunk_rows;
-        self.sync_q_gram(stream)?;
         let (hkv, hd) = (self.hkv, self.hd);
-        let tri_len = hd * (hd + 1) / 2;
-        let metrics: Vec<Vec<f64>> = self.heads.iter().map(|h| h.metric_matrix(hd)).collect();
-        let seal = self.ensure_seal(ctx, cfg.chunk_rows, sm_count)?;
-        let mut mu_raw = vec![0u8; hkv * hd * 8];
-        let mut cov_raw = vec![0u8; hkv * tri_len * 8];
-        let mut sq_raw = vec![0u8; hkv * seal.v_splits * hd * 8];
-        let mut st_bytes = [0u8; 4];
+        let k_rw = expected_code_words(cfg.key_bits, hd);
+        let v_rw = expected_code_words(cfg.value_bits, hd) + 1;
+        let has_q = self.q_rows_seen > 0;
+        let _ = self.ensure_status(ctx, stream)?;
+        if self.seal.is_none() {
+            self.seal = Some(SealScratch::new(ctx, hkv, hd, cfg.chunk_rows, sm_count)?);
+        }
+        let status_buf = self.status_dev.as_ref().expect("status ready");
+        let q_gram_buf = if has_q {
+            self.q_gram_dev.as_ref().map(|q| &q.buf)
+        } else {
+            None
+        };
+        let seal = self.seal.as_mut().expect("seal ready");
+        let inv_bytes = hd * hd;
+        let aux_bytes = 3 * hd * 4;
+        let k_page_bytes = cfg.chunk_rows * k_rw * 4;
+        let v_page_bytes = cfg.chunk_rows * v_rw * 4;
 
         for p in have_pages..want_pages {
             let first = cfg.sink_exact + p * cfg.chunk_rows;
@@ -655,185 +609,14 @@ impl SlotState {
                 n_kv_head: hkv,
                 head_dim: hd,
             };
-            let mut k_tables = Vec::with_capacity(hkv);
-            let mut v_tables = Vec::with_capacity(hkv);
-            for (is_v, src_cache, avg_bits) in [
-                (false, k_cache, f32::from(cfg.key_bits)),
-                (true, v_cache, f32::from(cfg.value_bits)),
-            ] {
-                seal.status.write_at_enqueue(stream, 0, &[0u8; 4])?;
-                seal.mu_f64.zero_at(stream, 0, seal.mu_f64.bytes())?;
-                ctx.derived_kv_mu(
-                    stream,
-                    win,
-                    src_cache,
-                    seal.mu_f64.range(0, seal.mu_f64.bytes())?,
-                    seal.status.range(0, 4)?,
-                )?;
-                ctx.derived_kv_cov(
-                    stream,
-                    win,
-                    src_cache,
-                    seal.mu_f64.range(0, seal.mu_f64.bytes())?,
-                    seal.cov_f64.range(0, seal.cov_f64.bytes())?,
-                    seal.status.range(0, 4)?,
-                )?;
-                seal.status.read_at(stream, 0, &mut st_bytes)?;
-                let st = i32::from_le_bytes(st_bytes);
-                if st != 0 {
-                    return Err(bad(&format!(
-                        "derived_kv moments raised status {st:#x} on page {p}"
-                    )));
-                }
-                seal.mu_f64.read_at(stream, 0, &mut mu_raw)?;
-                seal.cov_f64.read_at(stream, 0, &mut cov_raw)?;
-                let mu_vals = mu_raw.as_chunks::<8>().0;
-                let cov_vals = cov_raw.as_chunks::<8>().0;
-
-                let mut tables = Vec::with_capacity(hkv);
-                let mut all_mu = Vec::with_capacity(hkv * hd);
-                let mut all_fwd = Vec::with_capacity(hkv * hd * hd);
-                let mut all_gden = Vec::with_capacity(hkv);
-                for (kvh, metric) in metrics.iter().enumerate() {
-                    let mu_f32: Vec<f32> = mu_vals[kvh * hd..(kvh + 1) * hd]
-                        .iter()
-                        .map(|b| f64::from_le_bytes(*b) as f32)
-                        .collect();
-                    let tri = &cov_vals[kvh * tri_len..(kvh + 1) * tri_len];
-                    let mut cov_mat = vec![0.0f64; hd * hd];
-                    let mut off = 0usize;
-                    for i in 0..hd {
-                        for j in i..hd {
-                            let val = f64::from_le_bytes(tri[off]);
-                            cov_mat[i * hd + j] = val;
-                            cov_mat[j * hd + i] = val;
-                            off += 1;
-                        }
-                    }
-                    let mut t = Table::new(hd, is_v);
-                    kvq_codec::fit_cov(&mut t, &mu_f32, &cov_mat, cfg.chunk_rows, metric, is_v)
-                        .map_err(|e| bad(&format!("fit_cov page {p} head {kvh}: {e}")))?;
-                    all_mu.extend_from_slice(&t.mu);
-                    all_fwd.extend_from_slice(&t.fwd);
-                    all_gden.push(t.gain_den);
-                    tables.push(t);
-                }
-                seal.mu_f32.write_at(stream, 0, &f32_bytes(&all_mu))?;
-                seal.fwd_f32.write_at(stream, 0, &f32_bytes(&all_fwd))?;
-                if is_v {
-                    seal.gden_f32.write_at(stream, 0, &f32_bytes(&all_gden))?;
-                    seal.status.write_at_enqueue(stream, 0, &[0u8; 4])?;
-                    ctx.derived_v_shape_sigma(
-                        stream,
-                        win,
-                        seal.v_splits,
-                        src_cache,
-                        seal.mu_f32.range(0, seal.mu_f32.bytes())?,
-                        seal.fwd_f32.range(0, seal.fwd_f32.bytes())?,
-                        seal.gden_f32.range(0, seal.gden_f32.bytes())?,
-                        seal.v_sq_f64.range(0, seal.v_sq_f64.bytes())?,
-                        seal.status.range(0, 4)?,
-                    )?;
-                    seal.status.read_at(stream, 0, &mut st_bytes)?;
-                    let st = i32::from_le_bytes(st_bytes);
-                    if st != 0 {
-                        return Err(bad(&format!(
-                            "derived_v_shape_sigma raised status {st:#x} on page {p}"
-                        )));
-                    }
-                    seal.v_sq_f64.read_at(stream, 0, &mut sq_raw)?;
-                    let sq_vals = sq_raw.as_chunks::<8>().0;
-                    for (kvh, t) in tables.iter_mut().enumerate() {
-                        for d in 0..hd {
-                            let mut sum = 0.0f64;
-                            for s in 0..seal.v_splits {
-                                sum +=
-                                    f64::from_le_bytes(sq_vals[(kvh * seal.v_splits + s) * hd + d]);
-                            }
-                            t.sigma[d] = (sum / cfg.chunk_rows as f64).sqrt() as f32;
-                        }
-                    }
-                }
-                let mut all_step = Vec::with_capacity(hkv * hd);
-                let mut all_bits = Vec::with_capacity(hkv * hd);
-                let mut all_perm = Vec::with_capacity(hkv * hd);
-                let mut row_words = 0usize;
-                for t in &mut tables {
-                    kvq_codec::fit_bits(t, avg_bits);
-                    let rw = kvq_codec::pack_words(t) + usize::from(is_v);
-                    if row_words == 0 {
-                        row_words = rw;
-                    } else if row_words != rw {
-                        return Err(bad("per-head packed row_words mismatch"));
-                    }
-                    all_step.extend_from_slice(&t.step);
-                    all_bits.extend_from_slice(&t.bits);
-                    all_perm.extend(kvq_codec::pack_perm(t).into_iter().map(|v| v as u16));
-                }
-                seal.step_f32.write_at(stream, 0, &f32_bytes(&all_step))?;
-                seal.bits_u8.write_at(stream, 0, &all_bits)?;
-                let perm_bytes: Vec<u8> = all_perm.iter().flat_map(|v| v.to_le_bytes()).collect();
-                seal.perm_u16.write_at(stream, 0, &perm_bytes)?;
-                let tmp_slot = if is_v {
-                    &mut seal.v_page_tmp
-                } else {
-                    &mut seal.k_page_tmp
-                };
-                let tmp = SealScratch::page_tmp(tmp_slot, ctx, hkv, cfg.chunk_rows, row_words)?;
-                seal.status.write_at_enqueue(stream, 0, &[0u8; 4])?;
-                ctx.derived_kv_encode_pack(
-                    stream,
-                    win,
-                    row_words,
-                    is_v,
-                    src_cache,
-                    seal.mu_f32.range(0, seal.mu_f32.bytes())?,
-                    seal.fwd_f32.range(0, seal.fwd_f32.bytes())?,
-                    seal.step_f32.range(0, seal.step_f32.bytes())?,
-                    seal.bits_u8.range(0, seal.bits_u8.bytes())?,
-                    seal.perm_u16.range(0, seal.perm_u16.bytes())?,
-                    is_v.then(|| seal.gden_f32.range(0, seal.gden_f32.bytes()))
-                        .transpose()?,
-                    tmp.range(0, tmp.bytes())?,
-                    seal.status.range(0, 4)?,
-                )?;
-                seal.status.read_at(stream, 0, &mut st_bytes)?;
-                let st = i32::from_le_bytes(st_bytes);
-                if st != 0 {
-                    return Err(bad(&format!(
-                        "derived_kv_encode_pack raised status {st:#x} on page {p}"
-                    )));
-                }
-                if is_v {
-                    v_tables = tables;
-                } else {
-                    k_tables = tables;
-                }
-            }
-
-            let k_rw = kvq_codec::pack_words(&k_tables[0]);
-            let v_rw = kvq_codec::pack_words(&v_tables[0]) + 1;
-            let exact_k2v1 = cfg.key_bits == 2
-                && cfg.value_bits == 1
-                && k_tables.iter().all(|t| t.bits.iter().all(|&b| b == 2))
-                && v_tables.iter().all(|t| t.bits.iter().all(|&b| b == 1));
-            let k_tmp = &seal.k_page_tmp.as_ref().expect("k tmp").1;
-            let v_tmp = &seal.v_page_tmp.as_ref().expect("v tmp").1;
-            let k_page_bytes = cfg.chunk_rows * k_rw * 4;
-            let v_page_bytes = cfg.chunk_rows * v_rw * 4;
-            let inv_bytes = hd * hd;
-            let aux_bytes = 3 * hd * 4;
             let need_pages = p + 1;
-
-            #[cfg(test)]
-            let mut staged_tables = Vec::with_capacity(hkv);
             for kvh in 0..hkv {
                 let head = &mut self.heads[kvh];
                 if let Some(gpu) = head.gpu.as_mut() {
                     if gpu.k_row_words != k_rw || gpu.v_row_words != v_rw {
                         return Err(bad("derived page layout changed across seal boundaries"));
                     }
-                    gpu.exact_k2v1 &= exact_k2v1;
+                    gpu.exact_k2v1 = false;
                     gpu.ensure_capacity(
                         ctx, stream, quota, need_pages, max_pages, gqa, hd, sm_count, cfg,
                     )?;
@@ -853,52 +636,143 @@ impl SlotState {
                         hd,
                         n_splits,
                         part_cap,
-                        exact_k2v1,
+                        false,
                     )?);
                 }
-                let gpu = head.gpu.as_ref().expect("gpu batch ready");
-                ctx.copy_device(
-                    stream,
-                    k_tmp.range(kvh * k_page_bytes, k_page_bytes)?,
-                    gpu.k_packed.range(p * k_page_bytes, k_page_bytes)?,
-                )?;
-                ctx.copy_device(
-                    stream,
-                    v_tmp.range(kvh * v_page_bytes, v_page_bytes)?,
-                    gpu.v_packed.range(p * v_page_bytes, v_page_bytes)?,
-                )?;
-                let mut k_inv8 = vec![0i8; inv_bytes];
-                let mut k_aux = vec![0.0f32; 3 * hd];
-                kvq_codec::pack_table(&k_tables[kvh], &mut k_inv8, &mut k_aux);
-                let mut v_inv8 = vec![0i8; inv_bytes];
-                let mut v_aux = vec![0.0f32; 3 * hd];
-                kvq_codec::pack_table(&v_tables[kvh], &mut v_inv8, &mut v_aux);
-                gpu.k_inv8
-                    .write_at(stream, p * inv_bytes, &i8_bytes(&k_inv8))?;
-                gpu.k_aux
-                    .write_at(stream, p * aux_bytes, &f32_bytes(&k_aux))?;
-                gpu.v_inv8
-                    .write_at(stream, p * inv_bytes, &i8_bytes(&v_inv8))?;
-                gpu.v_aux
-                    .write_at(stream, p * aux_bytes, &f32_bytes(&v_aux))?;
-                #[cfg(test)]
-                staged_tables.push((
-                    k_tables[kvh].clone(),
-                    v_tables[kvh].clone(),
-                    k_inv8,
-                    k_aux,
-                    v_inv8,
-                    v_aux,
-                ));
             }
-            // Commit page count and test table records atomically after every head copies cleanly.
-            #[cfg(test)]
-            for (head, tbl) in self.heads.iter_mut().zip(staged_tables) {
-                head.test_tables.push(tbl);
+            for (is_v, src_cache, avg_bits, row_words) in [
+                (false, k_cache, f32::from(cfg.key_bits), k_rw),
+                (true, v_cache, f32::from(cfg.value_bits), v_rw),
+            ] {
+                seal.mu_f64.zero_at(stream, 0, seal.mu_f64.bytes())?;
+                ctx.derived_kv_mu(
+                    stream,
+                    win,
+                    src_cache,
+                    seal.mu_f64.range(0, seal.mu_f64.bytes())?,
+                    status_buf.range(0, 4)?,
+                )?;
+                ctx.derived_kv_cov(
+                    stream,
+                    win,
+                    src_cache,
+                    seal.mu_f64.range(0, seal.mu_f64.bytes())?,
+                    seal.cov_f64.range(0, seal.cov_f64.bytes())?,
+                    status_buf.range(0, 4)?,
+                )?;
+                let q_range = q_gram_buf.map(|qb| qb.range(0, qb.bytes())).transpose()?;
+                ctx.derived_kv_fit_cov(
+                    stream,
+                    cfg.chunk_rows,
+                    hkv,
+                    hd,
+                    is_v,
+                    QCOV_REG_EPS,
+                    q_range,
+                    seal.mu_f64.range(0, seal.mu_f64.bytes())?,
+                    seal.cov_f64.range(0, seal.cov_f64.bytes())?,
+                    seal.ws_f64.range(0, seal.ws_f64.bytes())?,
+                    seal.ws_f32.range(0, seal.ws_f32.bytes())?,
+                    seal.mu_f32.range(0, seal.mu_f32.bytes())?,
+                    seal.fwd_f32.range(0, seal.fwd_f32.bytes())?,
+                    seal.inv_f32.range(0, seal.inv_f32.bytes())?,
+                    seal.sigma_f32.range(0, seal.sigma_f32.bytes())?,
+                    is_v.then(|| seal.gden_f32.range(0, seal.gden_f32.bytes()))
+                        .transpose()?,
+                    status_buf.range(0, 4)?,
+                )?;
+                if is_v {
+                    ctx.derived_v_shape_sigma(
+                        stream,
+                        win,
+                        seal.v_splits,
+                        src_cache,
+                        seal.mu_f32.range(0, seal.mu_f32.bytes())?,
+                        seal.fwd_f32.range(0, seal.fwd_f32.bytes())?,
+                        seal.gden_f32.range(0, seal.gden_f32.bytes())?,
+                        seal.v_sq_f64.range(0, seal.v_sq_f64.bytes())?,
+                        status_buf.range(0, 4)?,
+                    )?;
+                }
+                ctx.derived_kv_finish_table(
+                    stream,
+                    cfg.chunk_rows,
+                    hkv,
+                    hd,
+                    if is_v { seal.v_splits } else { 0 },
+                    is_v,
+                    avg_bits,
+                    seal.mu_f32.range(0, seal.mu_f32.bytes())?,
+                    seal.inv_f32.range(0, seal.inv_f32.bytes())?,
+                    seal.sigma_f32.range(0, seal.sigma_f32.bytes())?,
+                    is_v.then(|| seal.v_sq_f64.range(0, seal.v_sq_f64.bytes()))
+                        .transpose()?,
+                    seal.step_f32.range(0, seal.step_f32.bytes())?,
+                    seal.bits_u8.range(0, seal.bits_u8.bytes())?,
+                    seal.perm_u16.range(0, seal.perm_u16.bytes())?,
+                    seal.inv8_tmp.range(0, seal.inv8_tmp.bytes())?,
+                    seal.aux_tmp.range(0, seal.aux_tmp.bytes())?,
+                    status_buf.range(0, 4)?,
+                )?;
+                let tmp_slot = if is_v {
+                    &mut seal.v_page_tmp
+                } else {
+                    &mut seal.k_page_tmp
+                };
+                let tmp = SealScratch::page_tmp(tmp_slot, ctx, hkv, cfg.chunk_rows, row_words)?;
+                ctx.derived_kv_encode_pack(
+                    stream,
+                    win,
+                    row_words,
+                    is_v,
+                    src_cache,
+                    seal.mu_f32.range(0, seal.mu_f32.bytes())?,
+                    seal.fwd_f32.range(0, seal.fwd_f32.bytes())?,
+                    seal.step_f32.range(0, seal.step_f32.bytes())?,
+                    seal.bits_u8.range(0, seal.bits_u8.bytes())?,
+                    seal.perm_u16.range(0, seal.perm_u16.bytes())?,
+                    is_v.then(|| seal.gden_f32.range(0, seal.gden_f32.bytes()))
+                        .transpose()?,
+                    tmp.range(0, tmp.bytes())?,
+                    status_buf.range(0, 4)?,
+                )?;
+                let page_bytes = if is_v { v_page_bytes } else { k_page_bytes };
+                for kvh in 0..hkv {
+                    let gpu = self.heads[kvh].gpu.as_ref().expect("gpu batch ready");
+                    let (dst_packed, dst_inv8, dst_aux) = if is_v {
+                        (&gpu.v_packed, &gpu.v_inv8, &gpu.v_aux)
+                    } else {
+                        (&gpu.k_packed, &gpu.k_inv8, &gpu.k_aux)
+                    };
+                    ctx.copy_device(
+                        stream,
+                        tmp.range(kvh * page_bytes, page_bytes)?,
+                        dst_packed.range(p * page_bytes, page_bytes)?,
+                    )?;
+                    ctx.copy_device(
+                        stream,
+                        seal.inv8_tmp.range(kvh * inv_bytes, inv_bytes)?,
+                        dst_inv8.range(p * inv_bytes, inv_bytes)?,
+                    )?;
+                    ctx.copy_device(
+                        stream,
+                        seal.aux_tmp.range(kvh * aux_bytes, aux_bytes)?,
+                        dst_aux.range(p * aux_bytes, aux_bytes)?,
+                    )?;
+                }
             }
             for head in &mut self.heads {
                 head.gpu.as_mut().expect("gpu batch").uploaded_pages = need_pages;
             }
+        }
+        // Single 4-byte fail-closed status check after all K/V pages are enqueued (0 B moment D2H).
+        let mut st_bytes = [0u8; 4];
+        status_buf.read_at(stream, 0, &mut st_bytes)?;
+        let st = i32::from_le_bytes(st_bytes);
+        if st != 0 {
+            return Err(bad(&format!(
+                "derived GPU seal raised non-finite/invalid status {st:#x}"
+            )));
         }
         Ok(true)
     }
@@ -1035,15 +909,21 @@ impl DerivedRuntime {
         // Accumulate causal Q^T Q entirely on device (zero D2H syncs per prefill chunk).
         let samples = n.min(MAX_Q_SAMPLES_PER_CHUNK);
         let zero_first = slot.q_rows_seen == 0;
-        let qg = slot.ensure_q_gram(ctx)?;
-        if zero_first {
-            qg.status.write_at_enqueue(stream, 0, &[0u8; 4])?;
-        }
         let q_bytes = n
             .checked_mul(hq)
             .and_then(|v| v.checked_mul(hd))
             .and_then(|v| v.checked_mul(4))
             .ok_or_else(|| bad("query byte size overflow"))?;
+        if zero_first {
+            slot.status_needs_zero = true;
+        }
+        let _ = slot.ensure_status(ctx, stream)?;
+        let qg_buf_bytes = {
+            let qg = slot.ensure_q_gram(ctx)?;
+            qg.buf.bytes()
+        };
+        let st_buf = slot.status_dev.as_ref().expect("status initialized");
+        let qg = slot.q_gram_dev.as_ref().expect("q_gram initialized");
         ctx.derived_q_gram(
             stream,
             DerivedQGramShape {
@@ -1056,12 +936,11 @@ impl DerivedRuntime {
             },
             DerivedQGramData {
                 q: query.slice(0, q_bytes)?,
-                q_gram: qg.buf.range(0, qg.buf.bytes())?,
-                status: qg.status.range(0, 4)?,
+                q_gram: qg.buf.range(0, qg_buf_bytes)?,
+                status: st_buf.range(0, 4)?,
             },
         )?;
         slot.q_rows_seen = slot.q_rows_seen.saturating_add((samples * gqa) as u64);
-        slot.q_gram_dirty = true;
         let sealed = slot.seal_missing_pages(
             ctx,
             stream,
@@ -1253,10 +1132,7 @@ fn bad(what: &str) -> EngError {
     EngError::BadRequest(format!("derived cuda_runtime: {what}"))
 }
 
-fn i8_bytes(v: &[i8]) -> Vec<u8> {
-    v.iter().map(|&x| x as u8).collect()
-}
-
+#[cfg(test)]
 fn f32_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
@@ -1739,16 +1615,64 @@ mod tests {
             .expect("read out");
         let got = bytes_to_f32(&out_bytes);
 
-        // Compare against independent CPU unpack + decode reference over the GPU-packed pages.
+        // Compare against independent CPU unpack + decode reference over the GPU-fitted/packed pages.
         let inner = rt.inner.borrow();
         let slot = inner.slots.get(&0).expect("slot");
+        let unpack_bits = |packed: &[u32], row_words: usize, bits: &[u8], is_v: bool| {
+            let mut codes = vec![0i8; cfg.chunk_rows * hd];
+            let mut gain = vec![0.0f32; if is_v { cfg.chunk_rows } else { 0 }];
+            for r in 0..cfg.chunk_rows {
+                let row = &packed[r * row_words..(r + 1) * row_words];
+                let mut o = 0usize;
+                for (c, &b) in bits.iter().enumerate() {
+                    let b = usize::from(b);
+                    if b == 0 {
+                        codes[r * hd + c] = 0;
+                        continue;
+                    }
+                    let shift = o % 32;
+                    let mut u = row[o / 32] >> shift;
+                    if shift + b > 32 {
+                        u |= row[o / 32 + 1] << (32 - shift);
+                    }
+                    u &= (1u32 << b) - 1;
+                    codes[r * hd + c] = (u as i32 - (1 << (b - 1))) as i8;
+                    o += b;
+                }
+                if is_v {
+                    gain[r] = f16::from_bits(row[row_words - 1] as u16).to_f32();
+                }
+            }
+            (codes, gain)
+        };
         for kvh in 0..hkv {
             let gpu = slot.heads[kvh].gpu.as_ref().expect("gpu batch");
-            let (kt, vt, k_inv8, k_aux, v_inv8, v_aux) = &slot.heads[kvh].test_tables[0];
             let mut k_raw = vec![0u8; cfg.chunk_rows * gpu.k_row_words * 4];
             let mut v_raw = vec![0u8; cfg.chunk_rows * gpu.v_row_words * 4];
+            let mut k_inv_raw = vec![0u8; hd * hd];
+            let mut v_inv_raw = vec![0u8; hd * hd];
+            let mut k_aux_raw = vec![0u8; 3 * hd * 4];
+            let mut v_aux_raw = vec![0u8; 3 * hd * 4];
             gpu.k_packed.read_at(&stream, 0, &mut k_raw).expect("kp");
             gpu.v_packed.read_at(&stream, 0, &mut v_raw).expect("vp");
+            gpu.k_inv8.read_at(&stream, 0, &mut k_inv_raw).expect("ki");
+            gpu.v_inv8.read_at(&stream, 0, &mut v_inv_raw).expect("vi");
+            gpu.k_aux.read_at(&stream, 0, &mut k_aux_raw).expect("ka");
+            gpu.v_aux.read_at(&stream, 0, &mut v_aux_raw).expect("va");
+            let k_inv8: Vec<i8> = k_inv_raw.into_iter().map(|b| b as i8).collect();
+            let v_inv8: Vec<i8> = v_inv_raw.into_iter().map(|b| b as i8).collect();
+            let k_aux = bytes_to_f32(&k_aux_raw);
+            let v_aux = bytes_to_f32(&v_aux_raw);
+            let k_bits: Vec<u8> = k_aux[2 * hd..].iter().map(|&b| b as u8).collect();
+            let v_bits: Vec<u8> = v_aux[2 * hd..].iter().map(|&b| b as u8).collect();
+            assert_eq!(
+                k_bits.iter().map(|&b| usize::from(b)).sum::<usize>(),
+                usize::from(cfg.key_bits) * hd
+            );
+            assert_eq!(
+                v_bits.iter().map(|&b| usize::from(b)).sum::<usize>(),
+                usize::from(cfg.value_bits) * hd
+            );
             let k_packed: Vec<u32> = k_raw
                 .as_chunks::<4>()
                 .0
@@ -1761,13 +1685,8 @@ mod tests {
                 .iter()
                 .map(|w| u32::from_le_bytes(*w))
                 .collect();
-            let mut k_codes = vec![0i8; cfg.chunk_rows * hd];
-            let mut v_codes = vec![0i8; cfg.chunk_rows * hd];
-            let mut v_gain = vec![0.0f32; cfg.chunk_rows];
-            kvq_codec::unpack_rows(kt, &k_packed, &mut k_codes, &mut []);
-            kvq_codec::unpack_rows(vt, &v_packed, &mut v_codes, &mut v_gain);
-            let k_perm = kvq_codec::pack_perm(kt);
-            let v_perm = kvq_codec::pack_perm(vt);
+            let (k_codes, _) = unpack_bits(&k_packed, gpu.k_row_words, &k_bits, false);
+            let (v_codes, v_gain) = unpack_bits(&v_packed, gpu.v_row_words, &v_bits, true);
             let mut k_dec = vec![0.0f64; cfg.chunk_rows * hd];
             let mut v_dec = vec![0.0f64; cfg.chunk_rows * hd];
             for r in 0..cfg.chunk_rows {
@@ -1775,11 +1694,11 @@ mod tests {
                 for i in 0..hd {
                     let mut ks = f64::from(k_aux[hd + i]);
                     let mut vs = f64::from(v_aux[hd + i]);
-                    for (c, (&pk, &pv)) in k_perm.iter().zip(&v_perm).enumerate() {
-                        ks += (f64::from(k_codes[r * hd + pk]) + 0.5)
+                    for c in 0..hd {
+                        ks += (f64::from(k_codes[r * hd + c]) + 0.5)
                             * f64::from(k_aux[c])
                             * f64::from(k_inv8[i * hd + c]);
-                        vs += (f64::from(v_codes[r * hd + pv]) + 0.5)
+                        vs += (f64::from(v_codes[r * hd + c]) + 0.5)
                             * f64::from(v_aux[c])
                             * g_v
                             * f64::from(v_inv8[c * hd + i]);

@@ -191,6 +191,45 @@ typedef struct inference_cuda_derived_kv_pack_args {
     int pad;               /* must be 0 */
 } inference_cuda_derived_kv_pack_args;
 
+typedef struct inference_cuda_derived_kv_fit_cov_args {
+    const void *q_gram;    /* NULL if has_q_gram == 0, else f64 [n_kv_head][D*(D+1)/2] */
+    const void *mu_f64;    /* f64 [n_kv_head][head_dim] */
+    const void *cov_f64;   /* f64 [n_kv_head][D*(D+1)/2] */
+    void *ws_f64;          /* f64 [n_kv_head][2 * head_dim * head_dim] (L, Linv) */
+    void *ws_f32;          /* f32 [n_kv_head][2 * head_dim * head_dim] (S, U_T) */
+    void *mu_out;          /* f32 [n_kv_head][head_dim] */
+    void *fwd_out;         /* f32 [n_kv_head][head_dim][head_dim] */
+    void *inv_out;         /* f32 [n_kv_head][head_dim][head_dim] */
+    void *sigma_out;       /* f32 [n_kv_head][head_dim] */
+    void *gain_den_out;    /* NULL if is_v == 0, else f32 [n_kv_head] */
+    void *status;          /* one device i32: ORs mask 4 on non-finite/indefinite input */
+    int n_tok;             /* >= 1 */
+    int n_kv_head;         /* 1..65535 */
+    int head_dim;          /* multiple of 32 in 32..256 */
+    int has_q_gram;        /* 0 or 1 */
+    int is_v;              /* 0 or 1 */
+    float qcov_reg_eps;    /* finite, > 0 */
+} inference_cuda_derived_kv_fit_cov_args;
+
+typedef struct inference_cuda_derived_kv_finish_table_args {
+    const void *mu;        /* f32 [n_kv_head][head_dim] */
+    const void *inv;       /* f32 [n_kv_head][head_dim][head_dim] */
+    void *sigma;           /* f32 [n_kv_head][head_dim] (overwritten when is_v == 1) */
+    const void *v_shape_sq;/* NULL if is_v == 0, else f64 [n_kv_head][v_splits][head_dim] */
+    void *step_out;        /* f32 [n_kv_head][head_dim] */
+    void *bits_out;        /* u8 [n_kv_head][head_dim] */
+    void *perm_out;        /* u16 [n_kv_head][head_dim] */
+    void *inv8_out;        /* i8 [n_kv_head][head_dim][head_dim] */
+    void *aux_out;         /* f32 [n_kv_head][3 * head_dim] */
+    void *status;          /* one device i32: ORs mask 4 on non-finite/invalid input */
+    int n_tok;             /* >= 1 */
+    int n_kv_head;         /* 1..65535 */
+    int head_dim;          /* multiple of 32 in 32..256 */
+    int v_splits;          /* 0 if is_v == 0, else 1..64 */
+    int is_v;              /* 0 or 1 */
+    float avg_bits;        /* finite in 0.0..=8.0 */
+} inference_cuda_derived_kv_finish_table_args;
+
 #ifdef __cplusplus
 static_assert(alignof(inference_cuda_derived_k2v1_attn_args) == 8 && sizeof(inference_cuda_derived_k2v1_attn_args) == 112 && offsetof(inference_cuda_derived_k2v1_attn_args, status) == 80 && offsetof(inference_cuda_derived_k2v1_attn_args, head_dim) == 88 && offsetof(inference_cuda_derived_k2v1_attn_args, scale) == 108,
               "inference_cuda_derived_k2v1_attn_args layout");
@@ -212,6 +251,10 @@ static_assert(alignof(inference_cuda_derived_v_shape_args) == 8 && sizeof(infere
               "inference_cuda_derived_v_shape_args layout");
 static_assert(alignof(inference_cuda_derived_kv_pack_args) == 8 && sizeof(inference_cuda_derived_kv_pack_args) == 104 && offsetof(inference_cuda_derived_kv_pack_args, status) == 64 && offsetof(inference_cuda_derived_kv_pack_args, first_row) == 72 && offsetof(inference_cuda_derived_kv_pack_args, pad) == 100,
               "inference_cuda_derived_kv_pack_args layout");
+static_assert(alignof(inference_cuda_derived_kv_fit_cov_args) == 8 && sizeof(inference_cuda_derived_kv_fit_cov_args) == 112 && offsetof(inference_cuda_derived_kv_fit_cov_args, status) == 80 && offsetof(inference_cuda_derived_kv_fit_cov_args, n_tok) == 88 && offsetof(inference_cuda_derived_kv_fit_cov_args, qcov_reg_eps) == 108,
+              "inference_cuda_derived_kv_fit_cov_args layout");
+static_assert(alignof(inference_cuda_derived_kv_finish_table_args) == 8 && sizeof(inference_cuda_derived_kv_finish_table_args) == 104 && offsetof(inference_cuda_derived_kv_finish_table_args, status) == 72 && offsetof(inference_cuda_derived_kv_finish_table_args, n_tok) == 80 && offsetof(inference_cuda_derived_kv_finish_table_args, avg_bits) == 100,
+              "inference_cuda_derived_kv_finish_table_args layout");
 #else
 _Static_assert(_Alignof(inference_cuda_derived_k2v1_attn_args) == 8 && sizeof(inference_cuda_derived_k2v1_attn_args) == 112 && offsetof(inference_cuda_derived_k2v1_attn_args, status) == 80 && offsetof(inference_cuda_derived_k2v1_attn_args, head_dim) == 88 && offsetof(inference_cuda_derived_k2v1_attn_args, scale) == 108,
                "inference_cuda_derived_k2v1_attn_args layout");
@@ -233,6 +276,10 @@ _Static_assert(_Alignof(inference_cuda_derived_v_shape_args) == 8 && sizeof(infe
                "inference_cuda_derived_v_shape_args layout");
 _Static_assert(_Alignof(inference_cuda_derived_kv_pack_args) == 8 && sizeof(inference_cuda_derived_kv_pack_args) == 104 && offsetof(inference_cuda_derived_kv_pack_args, status) == 64 && offsetof(inference_cuda_derived_kv_pack_args, first_row) == 72 && offsetof(inference_cuda_derived_kv_pack_args, pad) == 100,
                "inference_cuda_derived_kv_pack_args layout");
+_Static_assert(_Alignof(inference_cuda_derived_kv_fit_cov_args) == 8 && sizeof(inference_cuda_derived_kv_fit_cov_args) == 112 && offsetof(inference_cuda_derived_kv_fit_cov_args, status) == 80 && offsetof(inference_cuda_derived_kv_fit_cov_args, n_tok) == 88 && offsetof(inference_cuda_derived_kv_fit_cov_args, qcov_reg_eps) == 108,
+               "inference_cuda_derived_kv_fit_cov_args layout");
+_Static_assert(_Alignof(inference_cuda_derived_kv_finish_table_args) == 8 && sizeof(inference_cuda_derived_kv_finish_table_args) == 104 && offsetof(inference_cuda_derived_kv_finish_table_args, status) == 72 && offsetof(inference_cuda_derived_kv_finish_table_args, n_tok) == 80 && offsetof(inference_cuda_derived_kv_finish_table_args, avg_bits) == 100,
+               "inference_cuda_derived_kv_finish_table_args layout");
 #endif
 
 int inference_cuda_derived_k2v1_attn_launch(
@@ -257,6 +304,10 @@ int inference_cuda_derived_v_shape_launch(
     const inference_cuda_derived_v_shape_args *args, void *stream, int *out_stage);
 int inference_cuda_derived_kv_pack_launch(
     const inference_cuda_derived_kv_pack_args *args, void *stream, int *out_stage);
+int inference_cuda_derived_kv_fit_cov_launch(
+    const inference_cuda_derived_kv_fit_cov_args *args, void *stream, int *out_stage);
+int inference_cuda_derived_kv_finish_table_launch(
+    const inference_cuda_derived_kv_finish_table_args *args, void *stream, int *out_stage);
 
 #ifdef __cplusplus
 }

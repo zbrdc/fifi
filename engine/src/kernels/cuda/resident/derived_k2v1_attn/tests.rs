@@ -3407,3 +3407,365 @@ fn derived_kv_seal_kernels_match_kvq_codec_and_refuse_bad_inputs() {
         .is_err()
     );
 }
+
+#[test]
+fn derived_kv_fit_cov_and_finish_table_parity_and_refusals() {
+    use crate::family::kvq_codec::{self, Table};
+    if !crate::kernels::cuda::device_present(
+        "derived_kv_fit_cov_and_finish_table_parity_and_refusals",
+    ) {
+        return;
+    }
+    let ctx = CudaContext::new().expect("cuda ctx");
+    let stream = ctx.stream().expect("stream");
+    let (hkv, hd, first_row, n_rows, cache_rows, v_splits) =
+        (2usize, 64usize, 4usize, 80usize, 92usize, 4usize);
+    let tri_len = hd * (hd + 1) / 2;
+    let f16_bytes =
+        |v: &[half::f16]| -> Vec<u8> { v.iter().flat_map(|x| x.to_bits().to_le_bytes()).collect() };
+    let read_f32 = |buf: &DeviceBuffer, n: usize| -> Vec<f32> {
+        let mut raw = vec![0u8; n * 4];
+        buf.read_at(&stream, 0, &mut raw).expect("read f32");
+        raw.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect()
+    };
+    let read_u32 = |buf: &DeviceBuffer, s: &DeviceStream| -> u32 {
+        let mut b = [0u8; 4];
+        buf.read_at(s, 0, &mut b).expect("read u32");
+        u32::from_le_bytes(b)
+    };
+
+    let k_f16: Vec<half::f16> = (0..cache_rows * hkv * hd)
+        .map(|i| {
+            half::f16::from_f32(((i as f32 * 0.17).cos()) * 0.6 + ((i as f32 * 0.03).sin()) * 0.2)
+        })
+        .collect();
+    let v_f16: Vec<half::f16> = (0..cache_rows * hkv * hd)
+        .map(|i| {
+            half::f16::from_f32(((i as f32 * 0.23).sin()) * 0.5 + ((i as f32 * 0.05).cos()) * 0.3)
+        })
+        .collect();
+    let gqa = 2usize;
+    let q_f32: Vec<f32> = (0..n_rows * hkv * gqa * hd)
+        .map(|i| ((i as f32 * 0.31).sin()) * 0.4)
+        .collect();
+    let q_bytes: Vec<u8> = q_f32.iter().flat_map(|x| x.to_le_bytes()).collect();
+
+    let k_dev = ctx.upload(&f16_bytes(&k_f16)).expect("k");
+    let v_dev = ctx.upload(&f16_bytes(&v_f16)).expect("v");
+    let q_dev = ctx.upload(&q_bytes).expect("q");
+    let qg_dev = ctx.allocate(hkv * tri_len * 8).expect("qg");
+    let mu_f64 = ctx.allocate(hkv * hd * 8).expect("mu64");
+    let cov_f64 = ctx.allocate(hkv * tri_len * 8).expect("cov64");
+    let ws_f64 = ctx.allocate(hkv * 2 * hd * hd * 8).expect("ws64");
+    let ws_f32 = ctx.allocate(hkv * 2 * hd * hd * 4).expect("ws32");
+    let mu_f32 = ctx.allocate(hkv * hd * 4).expect("mu32");
+    let fwd_f32 = ctx.allocate(hkv * hd * hd * 4).expect("fwd");
+    let inv_f32 = ctx.allocate(hkv * hd * hd * 4).expect("inv");
+    let sig_f32 = ctx.allocate(hkv * hd * 4).expect("sig");
+    let gden_f32 = ctx.allocate(hkv * 4).expect("gden");
+    let vsq_f64 = ctx.allocate(hkv * v_splits * hd * 8).expect("vsq");
+    let step_f32 = ctx.allocate(hkv * hd * 4).expect("step");
+    let bits_u8 = ctx.allocate(hkv * hd).expect("bits");
+    let perm_u16 = ctx.allocate(hkv * hd * 2).expect("perm");
+    let inv8_dev = ctx.allocate(hkv * hd * hd).expect("inv8");
+    let aux_dev = ctx.allocate(hkv * 3 * hd * 4).expect("aux");
+    let st_dev = ctx.upload(&0u32.to_le_bytes()).expect("st");
+
+    ctx.derived_q_gram(
+        &stream,
+        DerivedQGramShape {
+            n_rows,
+            sample_cap: 256,
+            n_kv_head: hkv,
+            gqa_group: gqa,
+            head_dim: hd,
+            zero_first: true,
+        },
+        DerivedQGramData {
+            q: q_dev.range(0, q_dev.bytes()).expect("qr"),
+            q_gram: qg_dev.range(0, qg_dev.bytes()).expect("qgr"),
+            status: st_dev.range(0, 4).expect("str"),
+        },
+    )
+    .expect("q_gram");
+    assert_eq!(read_u32(&st_dev, &stream), 0);
+
+    let win = DerivedKvWindowShape {
+        first_row,
+        n_rows,
+        cache_rows,
+        n_kv_head: hkv,
+        head_dim: hd,
+    };
+
+    for (use_q, is_v, avg_bits, label) in [
+        (false, false, 4.0f32, "k4_id"),
+        (true, false, 2.0f32, "k2_qcov"),
+        (true, true, 4.0f32, "v4_qcov"),
+        (false, true, 1.0f32, "v1_id"),
+    ] {
+        let src = if is_v { &v_dev } else { &k_dev };
+        let host_kv = if is_v { &v_f16 } else { &k_f16 };
+        st_dev
+            .write_at(&stream, 0, &0u32.to_le_bytes())
+            .expect("clr");
+        mu_f64.zero_at(&stream, 0, mu_f64.bytes()).expect("zm");
+        ctx.derived_kv_mu(
+            &stream,
+            win,
+            src.range(0, src.bytes()).expect("s"),
+            mu_f64.range(0, mu_f64.bytes()).expect("m"),
+            st_dev.range(0, 4).expect("st"),
+        )
+        .expect("mu");
+        ctx.derived_kv_cov(
+            &stream,
+            win,
+            src.range(0, src.bytes()).expect("s"),
+            mu_f64.range(0, mu_f64.bytes()).expect("m"),
+            cov_f64.range(0, cov_f64.bytes()).expect("c"),
+            st_dev.range(0, 4).expect("st"),
+        )
+        .expect("cov");
+        ctx.derived_kv_fit_cov(
+            &stream,
+            n_rows,
+            hkv,
+            hd,
+            is_v,
+            1e-4,
+            use_q.then(|| qg_dev.range(0, qg_dev.bytes()).expect("qg")),
+            mu_f64.range(0, mu_f64.bytes()).expect("m"),
+            cov_f64.range(0, cov_f64.bytes()).expect("c"),
+            ws_f64.range(0, ws_f64.bytes()).expect("w64"),
+            ws_f32.range(0, ws_f32.bytes()).expect("w32"),
+            mu_f32.range(0, mu_f32.bytes()).expect("m32"),
+            fwd_f32.range(0, fwd_f32.bytes()).expect("f"),
+            inv_f32.range(0, inv_f32.bytes()).expect("i"),
+            sig_f32.range(0, sig_f32.bytes()).expect("sg"),
+            is_v.then(|| gden_f32.range(0, gden_f32.bytes()).expect("gd")),
+            st_dev.range(0, 4).expect("st"),
+        )
+        .expect("fit_cov");
+        let sig_before = read_f32(&sig_f32, hkv * hd);
+        let fwd = read_f32(&fwd_f32, hkv * hd * hd);
+        let inv = read_f32(&inv_f32, hkv * hd * hd);
+        // Verify fwd * inv == I.
+        for kvh in 0..hkv {
+            let fh = &fwd[kvh * hd * hd..(kvh + 1) * hd * hd];
+            let ih = &inv[kvh * hd * hd..(kvh + 1) * hd * hd];
+            let mut max_id = 0.0f32;
+            for i in 0..hd {
+                for j in 0..hd {
+                    let mut s = 0.0f64;
+                    for c in 0..hd {
+                        s += f64::from(fh[i * hd + c]) * f64::from(ih[c * hd + j]);
+                    }
+                    let want = if i == j { 1.0 } else { 0.0 };
+                    max_id = max_id.max((s - want).abs() as f32);
+                }
+            }
+            assert!(max_id < 1e-3, "{label} h{kvh} max |fwd*inv-I|={max_id}");
+        }
+        if is_v {
+            ctx.derived_v_shape_sigma(
+                &stream,
+                win,
+                v_splits,
+                src.range(0, src.bytes()).expect("s"),
+                mu_f32.range(0, mu_f32.bytes()).expect("m"),
+                fwd_f32.range(0, fwd_f32.bytes()).expect("f"),
+                gden_f32.range(0, gden_f32.bytes()).expect("gd"),
+                vsq_f64.range(0, vsq_f64.bytes()).expect("vs"),
+                st_dev.range(0, 4).expect("st"),
+            )
+            .expect("v_shape");
+        }
+        ctx.derived_kv_finish_table(
+            &stream,
+            n_rows,
+            hkv,
+            hd,
+            if is_v { v_splits } else { 0 },
+            is_v,
+            avg_bits,
+            mu_f32.range(0, mu_f32.bytes()).expect("m"),
+            inv_f32.range(0, inv_f32.bytes()).expect("i"),
+            sig_f32.range(0, sig_f32.bytes()).expect("sg"),
+            is_v.then(|| vsq_f64.range(0, vsq_f64.bytes()).expect("vs")),
+            step_f32.range(0, step_f32.bytes()).expect("stp"),
+            bits_u8.range(0, bits_u8.bytes()).expect("b"),
+            perm_u16.range(0, perm_u16.bytes()).expect("p"),
+            inv8_dev.range(0, inv8_dev.bytes()).expect("i8"),
+            aux_dev.range(0, aux_dev.bytes()).expect("ax"),
+            st_dev.range(0, 4).expect("st"),
+        )
+        .expect("finish_table");
+        assert_eq!(read_u32(&st_dev, &stream), 0, "{label} status");
+
+        let mut bits_host = vec![0u8; hkv * hd];
+        let mut perm_raw = vec![0u8; hkv * hd * 2];
+        bits_u8.read_at(&stream, 0, &mut bits_host).expect("rb");
+        perm_u16.read_at(&stream, 0, &mut perm_raw).expect("rp");
+        let perm_host: Vec<u16> = perm_raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes(*b))
+            .collect();
+        let rw = ((f64::from(avg_bits) * hd as f64).round_ties_even() as usize)
+            .div_ceil(32)
+            .max(1)
+            + usize::from(is_v);
+        let packed_dev = ctx.allocate(hkv * n_rows * rw * 4).expect("pd");
+        ctx.derived_kv_encode_pack(
+            &stream,
+            win,
+            rw,
+            is_v,
+            src.range(0, src.bytes()).expect("s"),
+            mu_f32.range(0, mu_f32.bytes()).expect("m"),
+            fwd_f32.range(0, fwd_f32.bytes()).expect("f"),
+            step_f32.range(0, step_f32.bytes()).expect("stp"),
+            bits_u8.range(0, bits_u8.bytes()).expect("b"),
+            perm_u16.range(0, perm_u16.bytes()).expect("p"),
+            is_v.then(|| gden_f32.range(0, gden_f32.bytes()).expect("gd")),
+            packed_dev.range(0, packed_dev.bytes()).expect("pd"),
+            st_dev.range(0, 4).expect("st"),
+        )
+        .expect("pack");
+        assert_eq!(read_u32(&st_dev, &stream), 0, "{label} pack status");
+
+        // Compare eigenvalues (sigma^2) against CPU kvq_codec::fit_cov when using identity metric.
+        if !use_q {
+            let mut id_metric = vec![0.0f64; hd * hd];
+            for i in 0..hd {
+                id_metric[i * hd + i] = 1.0;
+            }
+            for kvh in 0..hkv {
+                let mut rows = vec![0.0f32; n_rows * hd];
+                for r in 0..n_rows {
+                    for d in 0..hd {
+                        rows[r * hd + d] = host_kv[((first_row + r) * hkv + kvh) * hd + d].to_f32();
+                    }
+                }
+                let mut t = Table::new(hd, is_v);
+                kvq_codec::fit(&mut t, &rows, &id_metric, avg_bits, is_v).expect("cpu fit");
+                let mut ref_cov = vec![0.0f64; hd * hd];
+                let mut mu_c = vec![0.0f32; hd];
+                for r in 0..n_rows {
+                    for d in 0..hd {
+                        mu_c[d] += rows[r * hd + d] / n_rows as f32;
+                    }
+                }
+                for r in 0..n_rows {
+                    for i in 0..hd {
+                        let xi = f64::from(rows[r * hd + i] - mu_c[i]);
+                        for j in 0..hd {
+                            ref_cov[i * hd + j] += xi * f64::from(rows[r * hd + j] - mu_c[j]);
+                        }
+                    }
+                }
+                let mut t_eig = Table::new(hd, false);
+                kvq_codec::fit_cov(&mut t_eig, &mu_c, &ref_cov, n_rows, &id_metric, false)
+                    .expect("cpu eig");
+                let max_sig_diff = (0..hd)
+                    .map(|c| (sig_before[kvh * hd + c] - t_eig.sigma[c]).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_sig_diff < 5e-3,
+                    "{label} h{kvh} max_sig_diff={max_sig_diff}"
+                );
+            }
+        }
+        // Check bit budget and sorted perm.
+        let want_sum = (f64::from(avg_bits) * hd as f64).round_ties_even() as usize;
+        for kvh in 0..hkv {
+            let bh = &bits_host[kvh * hd..(kvh + 1) * hd];
+            let ph = &perm_host[kvh * hd..(kvh + 1) * hd];
+            assert_eq!(bh.iter().map(|&b| usize::from(b)).sum::<usize>(), want_sum);
+            for w in ph.windows(2) {
+                assert!(bh[usize::from(w[0])] >= bh[usize::from(w[1])]);
+            }
+        }
+    }
+
+    // Host refusals (must not latch TERMINAL).
+    assert!(
+        ctx.derived_kv_fit_cov(
+            &stream,
+            0,
+            hkv,
+            hd,
+            false,
+            1e-4,
+            None,
+            mu_f64.range(0, mu_f64.bytes()).expect("m"),
+            cov_f64.range(0, cov_f64.bytes()).expect("c"),
+            ws_f64.range(0, ws_f64.bytes()).expect("w64"),
+            ws_f32.range(0, ws_f32.bytes()).expect("w32"),
+            mu_f32.range(0, mu_f32.bytes()).expect("m32"),
+            fwd_f32.range(0, fwd_f32.bytes()).expect("f"),
+            inv_f32.range(0, inv_f32.bytes()).expect("i"),
+            sig_f32.range(0, sig_f32.bytes()).expect("sg"),
+            None,
+            st_dev.range(0, 4).expect("st"),
+        )
+        .is_err()
+    );
+    assert!(
+        ctx.derived_kv_finish_table(
+            &stream,
+            n_rows,
+            hkv,
+            hd,
+            0,
+            true,
+            4.0,
+            mu_f32.range(0, mu_f32.bytes()).expect("m"),
+            inv_f32.range(0, inv_f32.bytes()).expect("i"),
+            sig_f32.range(0, sig_f32.bytes()).expect("sg"),
+            Some(vsq_f64.range(0, vsq_f64.bytes()).expect("vs")),
+            step_f32.range(0, step_f32.bytes()).expect("stp"),
+            bits_u8.range(0, bits_u8.bytes()).expect("b"),
+            perm_u16.range(0, perm_u16.bytes()).expect("p"),
+            inv8_dev.range(0, inv8_dev.bytes()).expect("i8"),
+            aux_dev.range(0, aux_dev.bytes()).expect("ax"),
+            st_dev.range(0, 4).expect("st"),
+        )
+        .is_err()
+    );
+
+    // Non-finite cov_f64 sets device status bit 4 cleanly.
+    st_dev
+        .write_at(&stream, 0, &0u32.to_le_bytes())
+        .expect("clr");
+    cov_f64
+        .write_at(&stream, 0, &f64::NAN.to_le_bytes())
+        .expect("nan cov");
+    ctx.derived_kv_fit_cov(
+        &stream,
+        n_rows,
+        hkv,
+        hd,
+        false,
+        1e-4,
+        None,
+        mu_f64.range(0, mu_f64.bytes()).expect("m"),
+        cov_f64.range(0, cov_f64.bytes()).expect("c"),
+        ws_f64.range(0, ws_f64.bytes()).expect("w64"),
+        ws_f32.range(0, ws_f32.bytes()).expect("w32"),
+        mu_f32.range(0, mu_f32.bytes()).expect("m32"),
+        fwd_f32.range(0, fwd_f32.bytes()).expect("f"),
+        inv_f32.range(0, inv_f32.bytes()).expect("i"),
+        sig_f32.range(0, sig_f32.bytes()).expect("sg"),
+        None,
+        st_dev.range(0, 4).expect("st"),
+    )
+    .expect("nan fit_cov");
+    assert_eq!(read_u32(&st_dev, &stream) & 4, 4);
+}

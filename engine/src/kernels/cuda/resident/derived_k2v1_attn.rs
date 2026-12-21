@@ -10,11 +10,12 @@ use crate::kernels::cuda::native::resident::derived_k2v1_attn::{
     DerivedExactTailDataRaw, DerivedExactTailInts, DerivedK2v1DataRaw, DerivedK2v1GqaDataRaw,
     DerivedK2v1GqaInts, DerivedK2v1Ints, DerivedK2v1MergeCombineDataRaw,
     DerivedK2v1MergeCombineInts, DerivedK2v1MergeDataRaw, DerivedK2v1MergeInts,
-    DerivedKvCovDataRaw, DerivedKvMuDataRaw, DerivedKvPackDataRaw, DerivedKvWindowInts,
-    DerivedQGramDataRaw, DerivedQGramInts, DerivedVShapeDataRaw, derived_exact_tail_launch,
-    derived_k2v1_attn_gqa_launch, derived_k2v1_attn_launch, derived_k2v1_merge_combine_launch,
-    derived_k2v1_merge_launch, derived_kv_cov_launch, derived_kv_mu_launch, derived_kv_pack_launch,
-    derived_q_gram_launch, derived_v_shape_launch,
+    DerivedKvCovDataRaw, DerivedKvFinishTableDataRaw, DerivedKvFitCovDataRaw, DerivedKvMuDataRaw,
+    DerivedKvPackDataRaw, DerivedKvWindowInts, DerivedQGramDataRaw, DerivedQGramInts,
+    DerivedVShapeDataRaw, derived_exact_tail_launch, derived_k2v1_attn_gqa_launch,
+    derived_k2v1_attn_launch, derived_k2v1_merge_combine_launch, derived_k2v1_merge_launch,
+    derived_kv_cov_launch, derived_kv_finish_table_launch, derived_kv_fit_cov_launch,
+    derived_kv_mu_launch, derived_kv_pack_launch, derived_q_gram_launch, derived_v_shape_launch,
 };
 
 pub(crate) const MIN_HEAD_DIM: usize = 32;
@@ -1118,6 +1119,221 @@ impl CudaContext {
         };
         self.launch_on(stream, move |raw_stream| {
             derived_kv_pack_launch(raw_stream, raw)
+        })
+    }
+
+    /// Fits per-KV-head `mu`, `fwd`, `inv`, `sigma`, and optional `V` `gain_den` entirely on
+    /// device from accumulated `f64` moments (`q_gram`, `mu_f64`, `cov_f64`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn derived_kv_fit_cov(
+        &self,
+        stream: &DeviceStream,
+        n_tok: usize,
+        n_kv_head: usize,
+        head_dim: usize,
+        is_v: bool,
+        qcov_reg_eps: f32,
+        q_gram: Option<DeviceRange<'_>>,
+        mu_f64: DeviceRange<'_>,
+        cov_f64: DeviceRange<'_>,
+        ws_f64: DeviceRange<'_>,
+        ws_f32: DeviceRange<'_>,
+        mu_out: DeviceRange<'_>,
+        fwd_out: DeviceRange<'_>,
+        inv_out: DeviceRange<'_>,
+        sigma_out: DeviceRange<'_>,
+        gain_den_out: Option<DeviceRange<'_>>,
+        status: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        if n_tok < 1
+            || !(1..=MAX_GQA_PAGES).contains(&n_kv_head)
+            || !head_dim.is_multiple_of(MIN_HEAD_DIM)
+            || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&head_dim)
+            || (is_v != gain_den_out.is_some())
+            || !qcov_reg_eps.is_finite()
+            || qcov_reg_eps <= 0.0
+        {
+            return Err(rule("invalid derived_kv_fit_cov shape"));
+        }
+        let tri_len = head_dim * (head_dim + 1) / 2;
+        let mu64_bytes = n_kv_head * head_dim * 8;
+        let tri_bytes = n_kv_head * tri_len * 8;
+        let ws64_bytes = n_kv_head * 2 * head_dim * head_dim * 8;
+        let ws32_bytes = n_kv_head * 2 * head_dim * head_dim * 4;
+        let mu32_bytes = n_kv_head * head_dim * 4;
+        let mat32_bytes = n_kv_head * head_dim * head_dim * 4;
+        require_fit("mu_f64", &mu_f64, mu64_bytes, 8)?;
+        require_fit("cov_f64", &cov_f64, tri_bytes, 8)?;
+        require_fit("ws_f64", &ws_f64, ws64_bytes, 8)?;
+        require_fit("ws_f32", &ws_f32, ws32_bytes, 4)?;
+        require_fit("mu_out", &mu_out, mu32_bytes, 4)?;
+        require_fit("fwd_out", &fwd_out, mat32_bytes, 4)?;
+        require_fit("inv_out", &inv_out, mat32_bytes, 4)?;
+        require_fit("sigma_out", &sigma_out, mu32_bytes, 4)?;
+        require_fit("status", &status, 4, 4)?;
+        let mut reads = vec![
+            Claim::of("mu_f64", &mu_f64, mu64_bytes),
+            Claim::of("cov_f64", &cov_f64, tri_bytes),
+        ];
+        let mut writes = vec![
+            Claim::of("ws_f64", &ws_f64, ws64_bytes),
+            Claim::of("ws_f32", &ws_f32, ws32_bytes),
+            Claim::of("mu_out", &mu_out, mu32_bytes),
+            Claim::of("fwd_out", &fwd_out, mat32_bytes),
+            Claim::of("inv_out", &inv_out, mat32_bytes),
+            Claim::of("sigma_out", &sigma_out, mu32_bytes),
+            Claim::of("status", &status, 4),
+        ];
+        let q_gram_raw = match q_gram {
+            Some(qg) => {
+                require_fit("q_gram", &qg, tri_bytes, 8)?;
+                reads.push(Claim::of("q_gram", &qg, tri_bytes));
+                Some(self.raw_range(&qg)?)
+            }
+            None => None,
+        };
+        let gd_raw = match gain_den_out {
+            Some(gd) => {
+                let gd_bytes = n_kv_head * 4;
+                require_fit("gain_den_out", &gd, gd_bytes, 4)?;
+                writes.push(Claim::of("gain_den_out", &gd, gd_bytes));
+                Some(self.raw_range(&gd)?)
+            }
+            None => None,
+        };
+        for (wi, w) in writes.iter().enumerate() {
+            for r in &reads {
+                require_apart(w, r)?;
+            }
+            for w2 in &writes[wi + 1..] {
+                require_apart(w, w2)?;
+            }
+        }
+        let raw = DerivedKvFitCovDataRaw {
+            q_gram: q_gram_raw,
+            mu_f64: self.raw_range(&mu_f64)?,
+            cov_f64: self.raw_range(&cov_f64)?,
+            ws_f64: self.raw_range(&ws_f64)?,
+            ws_f32: self.raw_range(&ws_f32)?,
+            mu_out: self.raw_range(&mu_out)?,
+            fwd_out: self.raw_range(&fwd_out)?,
+            inv_out: self.raw_range(&inv_out)?,
+            sigma_out: self.raw_range(&sigma_out)?,
+            gain_den_out: gd_raw,
+            status: self.raw_range(&status)?,
+            n_tok: to_int(n_tok)?,
+            n_kv_head: to_int(n_kv_head)?,
+            head_dim: to_int(head_dim)?,
+            is_v: c_int::from(is_v),
+            qcov_reg_eps,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            derived_kv_fit_cov_launch(raw_stream, raw)
+        })
+    }
+
+    /// Reduces `V` shape variance (when `is_v`), runs reverse water-filling bit allocation, builds
+    /// `perm`, and packs `inv8`/`aux` tables directly on device.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn derived_kv_finish_table(
+        &self,
+        stream: &DeviceStream,
+        n_tok: usize,
+        n_kv_head: usize,
+        head_dim: usize,
+        v_splits: usize,
+        is_v: bool,
+        avg_bits: f32,
+        mu: DeviceRange<'_>,
+        inv: DeviceRange<'_>,
+        sigma: DeviceRange<'_>,
+        v_shape_sq: Option<DeviceRange<'_>>,
+        step_out: DeviceRange<'_>,
+        bits_out: DeviceRange<'_>,
+        perm_out: DeviceRange<'_>,
+        inv8_out: DeviceRange<'_>,
+        aux_out: DeviceRange<'_>,
+        status: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        if n_tok < 1
+            || !(1..=MAX_GQA_PAGES).contains(&n_kv_head)
+            || !head_dim.is_multiple_of(MIN_HEAD_DIM)
+            || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&head_dim)
+            || (is_v != v_shape_sq.is_some())
+            || (is_v && !(1..=MAX_EXACT_SPLITS).contains(&v_splits))
+            || (!is_v && v_splits != 0)
+            || !avg_bits.is_finite()
+            || !(0.0..=8.0).contains(&avg_bits)
+        {
+            return Err(rule("invalid derived_kv_finish_table shape"));
+        }
+        let mu_bytes = n_kv_head * head_dim * 4;
+        let inv_bytes = n_kv_head * head_dim * head_dim * 4;
+        let bits_bytes = n_kv_head * head_dim;
+        let perm_bytes = bits_bytes * 2;
+        let inv8_bytes = n_kv_head * head_dim * head_dim;
+        let aux_bytes = n_kv_head * 3 * head_dim * 4;
+        require_fit("mu", &mu, mu_bytes, 4)?;
+        require_fit("inv", &inv, inv_bytes, 4)?;
+        require_fit("sigma", &sigma, mu_bytes, 4)?;
+        require_fit("step_out", &step_out, mu_bytes, 4)?;
+        require_fit("bits_out", &bits_out, bits_bytes, 1)?;
+        require_fit("perm_out", &perm_out, perm_bytes, 2)?;
+        require_fit("inv8_out", &inv8_out, inv8_bytes, 1)?;
+        require_fit("aux_out", &aux_out, aux_bytes, 4)?;
+        require_fit("status", &status, 4, 4)?;
+        let mut reads = vec![
+            Claim::of("mu", &mu, mu_bytes),
+            Claim::of("inv", &inv, inv_bytes),
+        ];
+        let vs_raw = match v_shape_sq {
+            Some(vs) => {
+                let vs_bytes = n_kv_head * v_splits * head_dim * 8;
+                require_fit("v_shape_sq", &vs, vs_bytes, 8)?;
+                reads.push(Claim::of("v_shape_sq", &vs, vs_bytes));
+                Some(self.raw_range(&vs)?)
+            }
+            None => None,
+        };
+        let writes = [
+            Claim::of("sigma", &sigma, mu_bytes),
+            Claim::of("step_out", &step_out, mu_bytes),
+            Claim::of("bits_out", &bits_out, bits_bytes),
+            Claim::of("perm_out", &perm_out, perm_bytes),
+            Claim::of("inv8_out", &inv8_out, inv8_bytes),
+            Claim::of("aux_out", &aux_out, aux_bytes),
+            Claim::of("status", &status, 4),
+        ];
+        for (wi, w) in writes.iter().enumerate() {
+            for r in &reads {
+                require_apart(w, r)?;
+            }
+            for w2 in &writes[wi + 1..] {
+                require_apart(w, w2)?;
+            }
+        }
+        let raw = DerivedKvFinishTableDataRaw {
+            mu: self.raw_range(&mu)?,
+            inv: self.raw_range(&inv)?,
+            sigma: self.raw_range(&sigma)?,
+            v_shape_sq: vs_raw,
+            step_out: self.raw_range(&step_out)?,
+            bits_out: self.raw_range(&bits_out)?,
+            perm_out: self.raw_range(&perm_out)?,
+            inv8_out: self.raw_range(&inv8_out)?,
+            aux_out: self.raw_range(&aux_out)?,
+            status: self.raw_range(&status)?,
+            n_tok: to_int(n_tok)?,
+            n_kv_head: to_int(n_kv_head)?,
+            head_dim: to_int(head_dim)?,
+            v_splits: to_int(v_splits)?,
+            is_v: c_int::from(is_v),
+            avg_bits,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            derived_kv_finish_table_launch(raw_stream, raw)
         })
     }
 }
