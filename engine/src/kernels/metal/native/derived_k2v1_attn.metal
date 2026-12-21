@@ -632,40 +632,51 @@ static inline void derived_k2v1_attn_gqa_impl(
     const uint col_lo = pass * 128u;
     const uint col_hi = min(col_lo + 128u, D);
     float4 acc[kTileG];
+#pragma unroll
     for (uint g = 0u; g < kTileG; ++g) {
       acc[g] = float4(0.0f);
     }
     if (c4 < D4 && c0 < k_active) {
       for (uint i = i_lo; i < i_hi; ++i) {
         const float4 v = float4(k_inv4[size_t(i) * size_t(D4) + size_t(c4)]);
-        for (uint g = 0u; g < g_cnt; ++g) {
-          acc[g] = fma(v, float4(q[size_t(g_base + g) * size_t(D) + size_t(i)]), acc[g]);
+#pragma unroll
+        for (uint g = 0u; g < kTileG; ++g) {
+          const uint g_idx = min(g_base + g, p.gqa_group - 1u);
+          acc[g] = fma(v, float4(q[size_t(g_idx) * size_t(D) + size_t(i)]), acc[g]);
         }
       }
     }
-    for (uint g = 0u; g < g_cnt; ++g) {
-      if (c4 < D4) {
-        u_warp[warp][c0 + 0u] = acc[g].x;
-        u_warp[warp][c0 + 1u] = acc[g].y;
-        u_warp[warp][c0 + 2u] = acc[g].z;
-        u_warp[warp][c0 + 3u] = acc[g].w;
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      const uint col = col_lo + tid;
-      if (col < col_hi) {
-        if (col < k_active) {
-          float sum = 0.0f;
-          for (uint w = 0u; w < kWarps; ++w) {
-            sum += u_warp[w][col];
+#pragma unroll
+    for (uint g = 0u; g < kTileG; ++g) {
+      if (g < g_cnt) {
+        if (c4 < D4) {
+          u_warp[warp][c0 + 0u] = acc[g].x;
+          u_warp[warp][c0 + 1u] = acc[g].y;
+          u_warp[warp][c0 + 2u] = acc[g].z;
+          u_warp[warp][c0 + 3u] = acc[g].w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint col = col_lo + tid;
+        if (col < col_hi) {
+          if (col < k_active) {
+            float sum = 0.0f;
+            for (uint w = 0u; w < kWarps; ++w) {
+              sum += u_warp[w][col];
+            }
+            const float wc = sum * k_aux[col];
+            if (!isfinite(wc)) bad = 1;
+            w_k[g][col] = wc;
+          } else {
+            w_k[g][col] = 0.0f;
           }
-          const float wc = sum * k_aux[col];
-          if (!isfinite(wc)) bad = 1;
-          w_k[g][col] = wc;
-        } else {
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      } else {
+        const uint col = col_lo + tid;
+        if (col < col_hi) {
           w_k[g][col] = 0.0f;
         }
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
   }
   for (uint g = 0u; g < g_cnt; ++g) {
@@ -709,19 +720,24 @@ static inline void derived_k2v1_attn_gqa_impl(
   float l_cur[kTileG];
   float pg_sum[kTileG];
   float u_acc[kTileG][kMaxSteps];
+#pragma unroll
   for (uint g = 0u; g < kTileG; ++g) {
     m_cur[g] = -INFINITY;
     l_cur[g] = 0.0f;
     pg_sum[g] = 0.0f;
+#pragma unroll
     for (uint s = 0u; s < kMaxSteps; ++s) {
       u_acc[g][s] = 0.0f;
     }
   }
 
   // Phase 1: stream k_packed, v_packed, and gain ONCE across all g_cnt query heads.
+  // Unroll all inner loops over compile-time kTileG so acc/dot_lane/m_cur/l_cur/pg_sum/u_acc
+  // stay strictly in hardware registers (zero dynamic-index stack spills).
   for (uint r = row_lo + warp; r < row_hi; r += kWarps) {
     device const uint *kr = k_packed + size_t(r) * size_t(p.k_row_words);
     float dot_lane[kTileG];
+#pragma unroll
     for (uint g = 0u; g < kTileG; ++g) {
       dot_lane[g] = 0.0f;
     }
@@ -729,8 +745,11 @@ static inline void derived_k2v1_attn_gqa_impl(
       for (uint s = 0u; s < steps; ++s) {
         const uint c = s * kWarp + lane;
         const float uf = float((kr[c >> 4u] >> ((c & 15u) * 2u)) & 3u);
-        for (uint g = 0u; g < g_cnt; ++g) {
-          dot_lane[g] = fma(uf, w_k[g][c], dot_lane[g]);
+#pragma unroll
+        for (uint g = 0u; g < kTileG; ++g) {
+          if (g < g_cnt) {
+            dot_lane[g] = fma(uf, w_k[g][c], dot_lane[g]);
+          }
         }
       }
     } else {
@@ -738,8 +757,11 @@ static inline void derived_k2v1_attn_gqa_impl(
         const uint c = s * kWarp + lane;
         if (c < k_active) {
           const float uf = float(read_code(kr, uint(bit_off_k[c]), uint(bits_k[c])));
-          for (uint g = 0u; g < g_cnt; ++g) {
-            dot_lane[g] = fma(uf, w_k[g][c], dot_lane[g]);
+#pragma unroll
+          for (uint g = 0u; g < kTileG; ++g) {
+            if (g < g_cnt) {
+              dot_lane[g] = fma(uf, w_k[g][c], dot_lane[g]);
+            }
           }
         }
       }
@@ -753,50 +775,64 @@ static inline void derived_k2v1_attn_gqa_impl(
     }
 
     float pg[kTileG];
-    for (uint g = 0u; g < g_cnt; ++g) {
-      const float dot_all = warp_sum(dot_lane[g]);
-      const float logit = (q_bias_s[g] + dot_all) * p.scale;
-      if (!isfinite(logit)) {
-        bad = 1;
-        pg[g] = 0.0f;
-        continue;
-      }
-      float weight;
-      if (logit > m_cur[g]) {
-        const float alpha = (m_cur[g] == -INFINITY) ? 0.0f : precise::exp(m_cur[g] - logit);
-        l_cur[g] *= alpha;
-        pg_sum[g] *= alpha;
-        for (uint s = 0u; s < kMaxSteps; ++s) {
-          u_acc[g][s] *= alpha;
+#pragma unroll
+    for (uint g = 0u; g < kTileG; ++g) {
+      if (g < g_cnt) {
+        const float dot_all = warp_sum(dot_lane[g]);
+        const float logit = (q_bias_s[g] + dot_all) * p.scale;
+        if (!isfinite(logit)) {
+          bad = 1;
+          pg[g] = 0.0f;
+        } else {
+          float weight;
+          if (logit > m_cur[g]) {
+            const float alpha = (m_cur[g] == -INFINITY) ? 0.0f : precise::exp(m_cur[g] - logit);
+            l_cur[g] *= alpha;
+            pg_sum[g] *= alpha;
+#pragma unroll
+            for (uint s = 0u; s < kMaxSteps; ++s) {
+              u_acc[g][s] *= alpha;
+            }
+            m_cur[g] = logit;
+            weight = 1.0f;
+          } else {
+            weight = precise::exp(logit - m_cur[g]);
+          }
+          l_cur[g] += weight;
+          const float pg_g = weight * gain;
+          pg_sum[g] += pg_g;
+          pg[g] = pg_g;
         }
-        m_cur[g] = logit;
-        weight = 1.0f;
       } else {
-        weight = precise::exp(logit - m_cur[g]);
+        pg[g] = 0.0f;
       }
-      l_cur[g] += weight;
-      const float pg_g = weight * gain;
-      pg_sum[g] += pg_g;
-      pg[g] = pg_g;
     }
     if (bad != 0) break;
 
     if (v_all_b1 != 0u && v_active == D) {
-      for (uint s = 0u; s < steps; ++s) {
-        const uint c = s * kWarp + lane;
-        if (((vr[c >> 5u] >> (c & 31u)) & 1u) != 0u) {
-          for (uint g = 0u; g < g_cnt; ++g) {
-            u_acc[g][s] += pg[g];
+#pragma unroll
+      for (uint s = 0u; s < kMaxSteps; ++s) {
+        if (s < steps) {
+          const uint c = s * kWarp + lane;
+          if (((vr[c >> 5u] >> (c & 31u)) & 1u) != 0u) {
+#pragma unroll
+            for (uint g = 0u; g < kTileG; ++g) {
+              u_acc[g][s] += pg[g];
+            }
           }
         }
       }
     } else {
-      for (uint s = 0u; s < steps; ++s) {
-        const uint c = s * kWarp + lane;
-        if (c < v_active) {
-          const float uf = float(read_code(vr, uint(bit_off_v[c]), uint(bits_v[c])));
-          for (uint g = 0u; g < g_cnt; ++g) {
-            u_acc[g][s] = fma(pg[g], uf, u_acc[g][s]);
+#pragma unroll
+      for (uint s = 0u; s < kMaxSteps; ++s) {
+        if (s < steps) {
+          const uint c = s * kWarp + lane;
+          if (c < v_active) {
+            const float uf = float(read_code(vr, uint(bit_off_v[c]), uint(bits_v[c])));
+#pragma unroll
+            for (uint g = 0u; g < kTileG; ++g) {
+              u_acc[g][s] = fma(pg[g], uf, u_acc[g][s]);
+            }
           }
         }
       }
@@ -810,62 +846,68 @@ static inline void derived_k2v1_attn_gqa_impl(
   }
 
   // Phase 2a: merge the 8 warps per head into shifted_v (reusing w_k storage).
-  for (uint g = 0u; g < g_cnt; ++g) {
-    if (lane == 0u) {
-      wm[warp] = m_cur[g];
-      wl[warp] = l_cur[g];
-      wpg[warp] = pg_sum[g];
-    }
-    for (uint s = 0u; s < steps; ++s) {
-      u_warp[warp][s * kWarp + lane] = u_acc[g][s];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-      float mb = -INFINITY;
-      for (uint w = 0u; w < kWarps; ++w) {
-        mb = fmax(mb, wm[w]);
+#pragma unroll
+  for (uint g = 0u; g < kTileG; ++g) {
+    if (g < g_cnt) {
+      if (lane == 0u) {
+        wm[warp] = m_cur[g];
+        wl[warp] = l_cur[g];
+        wpg[warp] = pg_sum[g];
       }
-      float lb = 0.0f;
-      for (uint w = 0u; w < kWarps; ++w) {
-        if (wm[w] != -INFINITY) {
-          lb += wl[w] * precise::exp(wm[w] - mb);
+#pragma unroll
+      for (uint s = 0u; s < kMaxSteps; ++s) {
+        if (s < steps) {
+          u_warp[warp][s * kWarp + lane] = u_acc[g][s];
         }
       }
-      m_blk_s[g] = mb;
-      l_blk_s[g] = lb;
-      const size_t ml_off = size_t(g_base + g) * size_t(p.n_splits) + size_t(split);
-      out_m[ml_off] = mb;
-      out_l[ml_off] = lb;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float mb = m_blk_s[g];
-    const float lb = l_blk_s[g];
-    if (lb <= 0.0f || !isfinite(lb)) {
-      const size_t v_off =
-          (size_t(g_base + g) * size_t(p.n_splits) + size_t(split)) * size_t(D);
-      for (uint i = tid; i < D; i += kThreads) {
-        out_v[v_off + size_t(i)] = 0.0f;
-        w_k[g][i] = 0.0f;
-      }
-    } else {
-      for (uint c = tid; c < D; c += kThreads) {
-        if (c < v_active) {
-          float ut = 0.0f;
-          float pgt = 0.0f;
-          for (uint w = 0u; w < kWarps; ++w) {
-            if (wm[w] != -INFINITY) {
-              const float sc = precise::exp(wm[w] - mb);
-              ut = fma(u_warp[w][c], sc, ut);
-              pgt = fma(wpg[w], sc, pgt);
-            }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (tid == 0u) {
+        float mb = -INFINITY;
+        for (uint w = 0u; w < kWarps; ++w) {
+          mb = fmax(mb, wm[w]);
+        }
+        float lb = 0.0f;
+        for (uint w = 0u; w < kWarps; ++w) {
+          if (wm[w] != -INFINITY) {
+            lb += wl[w] * precise::exp(wm[w] - mb);
           }
-          w_k[g][c] = (ut + off_v[c] * pgt) * v_aux[c];
-        } else {
-          w_k[g][c] = 0.0f;
+        }
+        m_blk_s[g] = mb;
+        l_blk_s[g] = lb;
+        const size_t ml_off = size_t(g_base + g) * size_t(p.n_splits) + size_t(split);
+        out_m[ml_off] = mb;
+        out_l[ml_off] = lb;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const float mb = m_blk_s[g];
+      const float lb = l_blk_s[g];
+      if (lb <= 0.0f || !isfinite(lb)) {
+        const size_t v_off =
+            (size_t(g_base + g) * size_t(p.n_splits) + size_t(split)) * size_t(D);
+        for (uint i = tid; i < D; i += kThreads) {
+          out_v[v_off + size_t(i)] = 0.0f;
+          w_k[g][i] = 0.0f;
+        }
+      } else {
+        for (uint c = tid; c < D; c += kThreads) {
+          if (c < v_active) {
+            float ut = 0.0f;
+            float pgt = 0.0f;
+            for (uint w = 0u; w < kWarps; ++w) {
+              if (wm[w] != -INFINITY) {
+                const float sc = precise::exp(wm[w] - mb);
+                ut = fma(u_warp[w][c], sc, ut);
+                pgt = fma(wpg[w], sc, pgt);
+              }
+            }
+            w_k[g][c] = (ut + off_v[c] * pgt) * v_aux[c];
+          } else {
+            w_k[g][c] = 0.0f;
+          }
         }
       }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   // Phase 2b: read v_inv8 once across all g_cnt heads in this tile, one 128-col pass at a time.
@@ -878,38 +920,44 @@ static inline void derived_k2v1_attn_gqa_impl(
     const uint col_lo = pass * 128u;
     const uint col_hi = min(col_lo + 128u, D);
     float4 acc[kTileG];
+#pragma unroll
     for (uint g = 0u; g < kTileG; ++g) {
       acc[g] = float4(0.0f);
     }
     if (i4 < D4) {
       for (uint c = c_lo; c < c_hi; ++c) {
         const float4 v = float4(v_inv4[size_t(c) * size_t(D4) + size_t(i4)]);
-        for (uint g = 0u; g < g_cnt; ++g) {
-          acc[g] = fma(float4(w_k[g][c]), v, acc[g]);
+#pragma unroll
+        for (uint g = 0u; g < kTileG; ++g) {
+          const float sc = (g < g_cnt) ? w_k[g][c] : 0.0f;
+          acc[g] = fma(float4(sc), v, acc[g]);
         }
       }
     }
-    for (uint g = 0u; g < g_cnt; ++g) {
-      if (i4 < D4) {
-        u_warp[warp][i0 + 0u] = acc[g].x;
-        u_warp[warp][i0 + 1u] = acc[g].y;
-        u_warp[warp][i0 + 2u] = acc[g].z;
-        u_warp[warp][i0 + 3u] = acc[g].w;
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      const float lb = l_blk_s[g];
-      const uint col = col_lo + tid;
-      if (lb > 0.0f && isfinite(lb) && col < col_hi) {
-        const size_t v_off =
-            (size_t(g_base + g) * size_t(p.n_splits) + size_t(split)) * size_t(D);
-        float res = lb * v_aux[D + col];
-        for (uint w = 0u; w < kWarps; ++w) {
-          res += u_warp[w][col];
+#pragma unroll
+    for (uint g = 0u; g < kTileG; ++g) {
+      if (g < g_cnt) {
+        if (i4 < D4) {
+          u_warp[warp][i0 + 0u] = acc[g].x;
+          u_warp[warp][i0 + 1u] = acc[g].y;
+          u_warp[warp][i0 + 2u] = acc[g].z;
+          u_warp[warp][i0 + 3u] = acc[g].w;
         }
-        if (!isfinite(res)) bad = 1;
-        out_v[v_off + size_t(col)] = res;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float lb = l_blk_s[g];
+        const uint col = col_lo + tid;
+        if (lb > 0.0f && isfinite(lb) && col < col_hi) {
+          const size_t v_off =
+              (size_t(g_base + g) * size_t(p.n_splits) + size_t(split)) * size_t(D);
+          float res = lb * v_aux[D + col];
+          for (uint w = 0u; w < kWarps; ++w) {
+            res += u_warp[w][col];
+          }
+          if (!isfinite(res)) bad = 1;
+          out_v[v_off + size_t(col)] = res;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
   }
   if (tg_any_bad(bad, warp, lane, bad_lanes)) {

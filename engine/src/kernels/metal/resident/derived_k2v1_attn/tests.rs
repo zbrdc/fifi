@@ -1002,7 +1002,7 @@ fn bench_metal_derived_k2v1_gqa_8192() {
         + va_buf.bytes();
     let f16_eq_bytes = gqa * rows * hd * 2 * 2;
     let scale = 1.0 / (hd as f32).sqrt();
-    for splits in [32usize, 64, 128, 256] {
+    for splits in [8usize, 16, 24, 32, 48, 64, 128] {
         let one = DerivedK2v1Call {
             q: q_buf.range(0, hd * 4).expect("qr"),
             k_packed: kp_buf.range(0, kp_buf.bytes()).expect("kp"),
@@ -1075,6 +1075,53 @@ fn bench_metal_derived_k2v1_gqa_8192() {
             "METAL_GQA_SWEEP gqa={gqa} splits={splits:3} page_bytes={page_bytes} 1head={one_us:6.2}us 8x1={s8_us:6.2}us gqa4={g4_us:6.2}us({g4_f16:7.2}GB/s_F16eq,{:.2}x) gqa8={g8_us:6.2}us({g8_f16:7.2}GB/s_F16eq,{:.2}x)",
             s8_us / g4_us,
             s8_us / g8_us
+        );
+    }
+    for splits in [16usize, 32, 64] {
+        let gqa_p02 = DerivedK2v1GqaCall {
+            q: q_buf.range(0, gqa * hd * 4).expect("qg"),
+            k_packed: kp_buf.range(0, splits * kp.row_words() * 4).expect("kp"),
+            k_inv8: ki_buf.range(0, ki_buf.bytes()).expect("ki"),
+            k_aux: ka_buf.range(0, ka_buf.bytes()).expect("ka"),
+            v_packed: vp_buf.range(0, splits * vp.row_words() * 4).expect("vp"),
+            v_inv8: vi_buf.range(0, vi_buf.bytes()).expect("vi"),
+            v_aux: va_buf.range(0, va_buf.bytes()).expect("va"),
+            out_m: om_buf.range(0, gqa * splits * 4).expect("om"),
+            out_l: ol_buf.range(0, gqa * splits * 4).expect("ol"),
+            out_v: ov_buf.range(0, gqa * splits * hd * 4).expect("ov"),
+            status: st_buf.range(0, 4).expect("st"),
+            shape: DerivedK2v1GqaShape {
+                head_dim: hd,
+                rows: splits,
+                k_row_words: kp.row_words(),
+                v_row_words: vp.row_words(),
+                n_splits: splits,
+                gqa_group: gqa,
+                scale,
+            },
+        };
+        let _ = rig
+            .ctx
+            .derived_k2v1_attn_gqa_timed(gqa_p02, 4, 4)
+            .expect("wp4");
+        let g4_p02 = (rig
+            .ctx
+            .derived_k2v1_attn_gqa_timed(gqa_p02, 4, 32)
+            .expect("tp4") as f64
+            / 1e3)
+            / 32.0;
+        let _ = rig
+            .ctx
+            .derived_k2v1_attn_gqa_timed(gqa_p02, 8, 4)
+            .expect("wp8");
+        let g8_p02 = (rig
+            .ctx
+            .derived_k2v1_attn_gqa_timed(gqa_p02, 8, 32)
+            .expect("tp8") as f64
+            / 1e3)
+            / 32.0;
+        eprintln!(
+            "METAL_GQA_P02 splits={splits:3} rows={splits:3} gqa4={g4_p02:6.2}us gqa8={g8_p02:6.2}us"
         );
     }
 }
