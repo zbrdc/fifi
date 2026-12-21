@@ -2,7 +2,8 @@
 //! global attention, captured from a CPU forward of the release weights on recorded prompt
 //! ids. Fitted pages are scored twice, through the codec's table and through the device
 //! kernel's int8 table. Ignored unless `FIFI_INKLING2_GGUF` (the weights) and
-//! `FIFI_KVQ_HOLDOUT_IDS` (a comma-separated token id file) are set.
+//! `FIFI_KVQ_HOLDOUT_IDS` (a comma-separated token id file) are set; optional
+//! `FIFI_KVQ_HOLDOUT_CHUNK` overrides the default `32`-row page size.
 
 use std::{fs, path::Path, sync::Arc};
 
@@ -12,10 +13,17 @@ use crate::family::mem::quota::Quota;
 use crate::family::step::derived_attention::{Bias, Partitions, Query, attend, attend_kernel};
 use crate::family::step::derived_state::{CodecConfig, DerivedStore, PageKey, Plane, PlaneView};
 
-const CHUNK: usize = 32;
+const DEFAULT_CHUNK: usize = 32;
 /// Rows kept exact behind the last fitted page.
 const TAIL: usize = 16;
 const ROOM: usize = 1 << 30;
+
+fn bit_stats(bits: &[u8]) -> (usize, usize, usize) {
+    let nz = bits.iter().filter(|&&b| b > 0).count();
+    let sat = bits.iter().filter(|&&b| b == 8).count();
+    let sum: usize = bits.iter().map(|&b| usize::from(b)).sum();
+    (nz, sat, sum)
+}
 
 fn identity(n: usize) -> Vec<f64> {
     let mut metric = vec![0.0; n * n];
@@ -45,11 +53,20 @@ fn real_attention_is_reproduced_and_the_fitted_pages_score() {
         .split(',')
         .map(|id| id.trim().parse().expect("a token id"))
         .collect();
+    let chunk: usize = std::env::var("FIFI_KVQ_HOLDOUT_CHUNK")
+        .ok()
+        .map(|v| v.trim().parse().expect("positive chunk rows"))
+        .unwrap_or(DEFAULT_CHUNK);
     assert!(
-        ids.len() > 4 * CHUNK + TAIL,
-        "{} ids: the prompt must hold more than {} rows, four chunks above the {}-row tail",
+        chunk >= 16 && chunk.is_multiple_of(16),
+        "chunk must be a multiple of 16 >= 16"
+    );
+    let min_pages = if chunk > DEFAULT_CHUNK { 1 } else { 4 };
+    assert!(
+        ids.len() > min_pages * chunk + TAIL,
+        "{} ids: the prompt must hold more than {} rows, {min_pages} chunk(s) above the {}-row tail",
         ids.len(),
-        4 * CHUNK + TAIL,
+        min_pages * chunk + TAIL,
         TAIL
     );
 
@@ -89,7 +106,7 @@ fn real_attention_is_reproduced_and_the_fitted_pages_score() {
 
     // the current row is `position - 1`; the deques hold it first
     let position = (rows - 1) as u64;
-    let sealed = (rows - TAIL) / CHUNK * CHUNK;
+    let sealed = (rows - TAIL) / chunk * chunk;
     let scale = (width as f64).sqrt().recip();
     let metric = identity(width);
     // the step state's plane layout: row `at` at `at * stride`, kv head `h` at `h * width`
@@ -107,12 +124,12 @@ fn real_attention_is_reproduced_and_the_fitted_pages_score() {
             Arc::new(Quota::new(0, ROOM)),
             [7; 32],
             CodecConfig {
-                chunk_rows: CHUNK,
+                chunk_rows: chunk,
                 ..CodecConfig::k2v1()
             },
         );
         let mut identities = Vec::new();
-        for first in (0..sealed).step_by(CHUNK) {
+        for first in (0..sealed).step_by(chunk) {
             for (plane, plane_rows) in [(Plane::Key, &keys), (Plane::Value, &values)] {
                 identities.push(
                     store
@@ -124,7 +141,7 @@ fn real_attention_is_reproduced_and_the_fitted_pages_score() {
                                 kv_head,
                                 plane,
                                 first_row: first as u64,
-                                rows: CHUNK,
+                                rows: chunk,
                             },
                             PlaneView {
                                 floats: plane_rows.as_slice(),
@@ -147,7 +164,7 @@ fn real_attention_is_reproduced_and_the_fitted_pages_score() {
                 )
             })
             .collect();
-        assert_eq!(pages.len(), sealed / CHUNK);
+        assert_eq!(pages.len(), sealed / chunk);
         let exact = |at: u64| {
             let start = at as usize * stride + kv_head * width;
             Ok::<_, EngError>((
@@ -198,12 +215,13 @@ fn real_attention_is_reproduced_and_the_fitted_pages_score() {
     }
     assert_eq!(scored, heads.query);
     eprintln!(
-        "kvq holdout: visit {:?} rows {rows} pages {} x {} rows per KV head, {} heads; \
+        "kvq holdout: visit {:?} rows {rows} pages {} x {} rows per KV head (kv={} width={width}), {} heads; \
          worst relative error exact rows {worst_plain:.3e}, fitted pages {worst_pages:.3e}, \
          fitted pages through the kernel table {worst_kernel:.3e}",
         captured.visit,
-        sealed / CHUNK,
-        CHUNK,
+        sealed / chunk,
+        chunk,
+        heads.kv,
         scored
     );
     // exact rows: the f64 reference against the f32 path
@@ -214,21 +232,24 @@ fn real_attention_is_reproduced_and_the_fitted_pages_score() {
 
     // Precision Pareto sweep on the exact same captured real layer (K/V average bits per element).
     // Note: at CHUNK = 32 (rank <= 31) with BIT_CAP = 8, avg_bits >= 2.0 (256 > 248) saturates
-    // every nonzero mode at 8 bits; separating >= 2-bit allocations requires CHUNK >= 256.
-    for (kb, vb) in [(2u8, 2u8), (3, 2), (4, 2), (4, 4)] {
+    // every nonzero mode at 8 bits; pass FIFI_KVQ_HOLDOUT_CHUNK=256+ for full-rank separation.
+    for (kb, vb) in [(2u8, 1u8), (2, 2), (3, 2), (4, 2), (4, 4)] {
         let (mut wp, mut wk, mut total_bytes) = (0.0f64, 0.0f64, 0usize);
+        let (mut k_nz, mut k_sat, mut k_sum) = (0usize, 0usize, 0usize);
+        let (mut v_nz, mut v_sat, mut v_sum) = (0usize, 0usize, 0usize);
+        let mut pages_total = 0usize;
         for kv_head in 0..heads.kv {
             let mut store = DerivedStore::new(
                 Arc::new(Quota::new(0, ROOM)),
                 [7; 32],
                 CodecConfig {
-                    chunk_rows: CHUNK,
+                    chunk_rows: chunk,
                     key_bits: kb,
                     value_bits: vb,
                 },
             );
             let mut ids_p = Vec::new();
-            for first in (0..sealed).step_by(CHUNK) {
+            for first in (0..sealed).step_by(chunk) {
                 for (plane, plane_rows) in [(Plane::Key, &keys), (Plane::Value, &values)] {
                     ids_p.push(
                         store
@@ -240,7 +261,7 @@ fn real_attention_is_reproduced_and_the_fitted_pages_score() {
                                     kv_head,
                                     plane,
                                     first_row: first as u64,
-                                    rows: CHUNK,
+                                    rows: chunk,
                                 },
                                 PlaneView {
                                     floats: plane_rows.as_slice(),
@@ -258,10 +279,18 @@ fn real_attention_is_reproduced_and_the_fitted_pages_score() {
             let pages_p: Vec<_> = ids_p
                 .chunks(2)
                 .map(|pair| {
-                    (
-                        store.get(&pair[0]).expect("key page"),
-                        store.get(&pair[1]).expect("value page"),
-                    )
+                    let kp = store.get(&pair[0]).expect("key page");
+                    let vp = store.get(&pair[1]).expect("value page");
+                    let (kn, ks, ksm) = bit_stats(&kp.table().bits);
+                    let (vn, vs, vsm) = bit_stats(&vp.table().bits);
+                    k_nz += kn;
+                    k_sat += ks;
+                    k_sum += ksm;
+                    v_nz += vn;
+                    v_sat += vs;
+                    v_sum += vsm;
+                    pages_total += 1;
+                    (kp, vp)
                 })
                 .collect();
             let exact = |at: u64| {
@@ -302,8 +331,17 @@ fn real_attention_is_reproduced_and_the_fitted_pages_score() {
             }
         }
         let fp16_bytes = heads.kv * sealed * width * 4;
+        let denom = pages_total.max(1) as f64;
         eprintln!(
-            "KVQ_PARETO kb={kb} vb={vb} worst_pages={wp:.3e} worst_kernel={wk:.3e} bytes={total_bytes} ratio_vs_fp16={:.4}x",
+            "KVQ_PARETO chunk={chunk} kb={kb} vb={vb} worst_pages={wp:.3e} worst_kernel={wk:.3e} \
+             k_nz={:.1} k_sat8={:.1} k_bits={:.1} v_nz={:.1} v_sat8={:.1} v_bits={:.1} \
+             bytes={total_bytes} ratio_vs_fp16={:.4}x",
+            k_nz as f64 / denom,
+            k_sat as f64 / denom,
+            k_sum as f64 / denom,
+            v_nz as f64 / denom,
+            v_sat as f64 / denom,
+            v_sum as f64 / denom,
             fp16_bytes as f64 / total_bytes as f64,
         );
     }
