@@ -2057,6 +2057,17 @@ fn gpu_kv_pool_in_place_attach_cow_overwrite_and_snapshot_roundtrip() {
             .unwrap();
         assert_eq!(written, fed * per_pos);
     }
+    let mut short = vec![0u8; fed * per_pos - 1];
+    assert!(matches!(
+        pool.read_layer_snapshot(&rig.stream, 0, &seq_a, fed, &mut short),
+        Err(crate::EngError::BadRequest(_))
+    ));
+    assert!(matches!(
+        pool.read_layer_snapshot_tiered(&rig.stream, 0, &seq_a, fed, &mut short, |_| {
+            unreachable!("all-hot sequence must not read cold blocks")
+        }),
+        Err(crate::EngError::BadRequest(_))
+    ));
 
     // Attach seq_b in place: pins 2 full blocks (256 tokens) on GPU, only uploads 44 tail tokens!
     let matched = pool

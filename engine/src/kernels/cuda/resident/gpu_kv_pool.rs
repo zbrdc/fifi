@@ -4287,6 +4287,9 @@ impl ActiveHostKvStagePool {
 
 /// Where a snapshot read puts one contiguous run at host offset `dst`: `bytes` device bytes at
 /// `src_off` of `buf`, or bytes that are already in host memory (an evicted block).
+///
+/// `dst` is relative to the first byte of this read call; a sink writing into a larger buffer
+/// adds its own base offset.
 pub(crate) trait SnapshotSink<'a> {
     fn device_run(
         &mut self,
@@ -4330,7 +4333,7 @@ pub(crate) fn run_slice(out: &mut [u8], dst: usize, len: usize) -> Result<&mut [
     let out_len = out.len();
     out.get_mut(dst..end).ok_or_else(|| {
         EngError::BadRequest(format!(
-            "gpu_kv_pool: snapshot output len {out_len} < expected {end}"
+            "gpu_kv_pool: snapshot output len {out_len} < run end {end}"
         ))
     })
 }

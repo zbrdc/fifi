@@ -4627,8 +4627,8 @@ mod tests {
             .expect("tiered export a");
         assert_eq!(rt_a.buffer(), payload.as_slice());
         // The staged export takes the evicted blocks from host memory and the rest through the
-        // page-locked slots; the bytes are those of the direct tiered export.
-        let mut stage = SnapshotStage::new(&ctx).expect("snapshot stage");
+        // page-locked slots; a 4 KiB stage interleaves evicted blocks with chunk-split runs.
+        let mut stage = SnapshotStage::with_chunk_bytes(&ctx, 4096).expect("snapshot stage");
         let staged_a = cow_a
             .export_snapshot_staged(&ctx, &stream, &mut stage, &state_a, Some(&dormant), fed)
             .expect("staged tiered export a");

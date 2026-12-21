@@ -24,6 +24,8 @@ pub(crate) use super::snapshot::{
 };
 use crate::EngError;
 use crate::family::kv_format::{KvFormat, KvRowShape, KvTransformMeta};
+#[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::gpu_kv_pool::{SnapshotSink, run_slice};
 
 /// Per-visit KV geometry and sub-region offsets carried by [`State`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2206,12 +2208,18 @@ impl State<DefaultBuffer> {
         out: &mut [u8],
     ) -> Result<usize, EngError> {
         let mut at = 0usize;
-        for buf in self.running() {
-            let len = buf.bytes();
-            if len > 0 {
-                buf.read_at(stream, 0, &mut out[at..at + len])?;
-                at += len;
-            }
+        for span in self.fixed_snapshot_spans() {
+            let end = span.host_off.checked_add(span.len).ok_or_else(|| {
+                EngError::BadRequest("step: fixed snapshot offset overflow".into())
+            })?;
+            let dst = out.get_mut(span.host_off..end).ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "step: fixed snapshot output len {} < run end {end}",
+                    out.len()
+                ))
+            })?;
+            span.buf.read_at(stream, span.dev_off, dst)?;
+            at = end;
         }
         Ok(at)
     }
@@ -2386,6 +2394,17 @@ impl SnapshotStage {
         spans: &[SnapshotSpan<'_>],
         mut data: &mut [u8],
     ) -> Result<(), EngError> {
+        for span in spans.iter() {
+            let end = span.host_off.checked_add(span.len).ok_or_else(|| {
+                EngError::BadRequest("step: snapshot span host offset overflow".into())
+            })?;
+            if end > data.len() {
+                return Err(EngError::BadRequest(format!(
+                    "step: snapshot output len {} < span end {end}",
+                    data.len()
+                )));
+            }
+        }
         let chunk_cap = self.chunk_bytes;
         let mut pending: [Vec<(usize, usize, usize)>; 2] = [Vec::new(), Vec::new()];
         let mut cur = 0usize;
@@ -2492,16 +2511,13 @@ impl<'a> SnapshotSpan<'a> {
     }
 }
 
-#[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::resident::gpu_kv_pool::{SnapshotSink, run_slice};
-
 /// [`SnapshotSink`] for a staged export: each device run becomes one [`SnapshotSpan`] for
 /// [`SnapshotStage::export_spans`], and bytes already in host memory go straight into `data`.
 #[cfg(feature = "native-cuda")]
 pub(crate) struct SnapshotSpanSink<'a, 'b> {
     pub(crate) spans: &'a mut Vec<SnapshotSpan<'b>>,
     pub(crate) data: &'a mut [u8],
-    /// Host offset of the first byte of the run: the reads count their destination from zero.
+    /// Host offset of the first byte of the read: the reads count their destination from zero.
     pub(crate) base: usize,
 }
 
@@ -2514,13 +2530,20 @@ impl<'b> SnapshotSink<'b> for SnapshotSpanSink<'_, 'b> {
         dst: usize,
         bytes: usize,
     ) -> Result<(), EngError> {
+        let host_off = self.base.checked_add(dst).ok_or_else(|| {
+            EngError::BadRequest("gpu_kv_pool: snapshot host offset overflow".into())
+        })?;
+        let _ = run_slice(self.data, host_off, bytes)?;
         self.spans
-            .push(SnapshotSpan::new(buf, src_off, self.base + dst, bytes));
+            .push(SnapshotSpan::new(buf, src_off, host_off, bytes));
         Ok(())
     }
 
     fn host_run(&mut self, bytes: &[u8], dst: usize) -> Result<(), EngError> {
-        run_slice(self.data, self.base + dst, bytes.len())?.copy_from_slice(bytes);
+        let host_off = self.base.checked_add(dst).ok_or_else(|| {
+            EngError::BadRequest("gpu_kv_pool: snapshot host offset overflow".into())
+        })?;
+        run_slice(self.data, host_off, bytes.len())?.copy_from_slice(bytes);
         Ok(())
     }
 }
