@@ -37,10 +37,16 @@ constexpr unsigned int kOrdNegInf = 0x007fffffu;
 constexpr unsigned int kOrdNaNLo = 0x00000000u;
 constexpr unsigned int kOrdNaNHi = 0xffffffffu;
 
-__device__ inline unsigned int ord_f32(float x, bool is_max) {
-    if (isnan(x)) return is_max ? kOrdNaNHi : kOrdNaNLo;
+__device__ inline void update_ord_bounds(unsigned int *w_lo, unsigned int *w_hi, int r, float x) {
+    if (isnan(x)) {
+        w_lo[r] = kOrdNaNLo;
+        w_hi[r] = kOrdNaNHi;
+        return;
+    }
     const unsigned int u = __float_as_uint(x);
-    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+    const unsigned int k = (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+    if (k < w_lo[r]) w_lo[r] = k;
+    if (k > w_hi[r]) w_hi[r] = k;
 }
 
 __device__ inline unsigned short ord_f32_to_h(unsigned int k, bool is_max) {
@@ -389,12 +395,8 @@ __global__ void sparse_block_sketch_append_chunk_coop_fixed_k(AppendFusedArgs a)
             if (d == 0) {
                 if constexpr (kWriteSketch) store_sketch_pair(cell_out, p, acc0, acc1);
                 const int r0 = 2 * p, r1 = r0 + 1;
-                const unsigned int kl0 = ord_f32(acc0, false), kl1 = ord_f32(acc1, false);
-                const unsigned int kh0 = ord_f32(acc0, true), kh1 = ord_f32(acc1, true);
-                if (kl0 < w_lo[r0]) w_lo[r0] = kl0;
-                if (kl1 < w_lo[r1]) w_lo[r1] = kl1;
-                if (kh0 > w_hi[r0]) w_hi[r0] = kh0;
-                if (kh1 > w_hi[r1]) w_hi[r1] = kh1;
+                update_ord_bounds(w_lo, w_hi, r0, acc0);
+                update_ord_bounds(w_lo, w_hi, r1, acc1);
             }
         }
     }
@@ -460,12 +462,8 @@ __global__ void sparse_block_sketch_append_chunk_coop_k(AppendFusedArgs a) {
             if (d == 0) {
                 if constexpr (kWriteSketch) store_sketch_pair(cell_out, p, acc0, acc1);
                 const int r0 = 2 * p, r1 = r0 + 1;
-                const unsigned int kl0 = ord_f32(acc0, false), kl1 = ord_f32(acc1, false);
-                const unsigned int kh0 = ord_f32(acc0, true), kh1 = ord_f32(acc1, true);
-                if (kl0 < w_lo[r0]) w_lo[r0] = kl0;
-                if (kl1 < w_lo[r1]) w_lo[r1] = kl1;
-                if (kh0 > w_hi[r0]) w_hi[r0] = kh0;
-                if (kh1 > w_hi[r1]) w_hi[r1] = kh1;
+                update_ord_bounds(w_lo, w_hi, r0, acc0);
+                update_ord_bounds(w_lo, w_hi, r1, acc1);
             }
         }
     }
