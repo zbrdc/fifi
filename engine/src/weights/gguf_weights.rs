@@ -796,10 +796,11 @@ impl GgufWeights {
     /// Fills each buffer from its shard file at the given absolute offset, as `reads` lists
     /// `(shard, file offset, buffer)`. Every range must lie inside its shard's length when
     /// opened (`EngError::BadRequest` before any read otherwise). Each distinct shard's length
-    /// is checked once, after the reads, so a file changed since open fails the whole call.
+    /// is checked once before and once after the reads, so a file changed since open fails the
+    /// whole call.
     #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "shared by tests and host GGUF expert slicing")
+        not(any(test, feature = "native-cuda")),
+        allow(dead_code, reason = "shared by tests and CUDA expert staging")
     )]
     pub(crate) fn read_file_ranges(
         &self,
@@ -844,6 +845,72 @@ impl GgufWeights {
             }
         }
         Ok(())
+    }
+
+    /// Reads fixed-width slices indexed by `ids` from tensor `name` directly into `dst`,
+    /// coalescing contiguous increasing runs (`id[i + 1] == id[i] + 1`) into a single positioned
+    /// read per run and delegating to [`Self::read_file_ranges`] so shard length is checked once
+    /// before and once after the batch rather than twice per slice.
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        allow(dead_code, reason = "called by CUDA expert_store::stage_into")
+    )]
+    pub(crate) fn read_tensor_runs(
+        &self,
+        name: &str,
+        slice_bytes: usize,
+        ids: &[u16],
+        dst: &mut [u8],
+    ) -> Result<(), EngError> {
+        let expected = ids
+            .len()
+            .checked_mul(slice_bytes)
+            .ok_or_else(|| EngError::BadRequest("gguf: run read size overflows".into()))?;
+        if dst.len() != expected {
+            return Err(EngError::BadRequest(format!(
+                "gguf: run read buffer is {} bytes, expected {expected}",
+                dst.len()
+            )));
+        }
+        if ids.is_empty() || slice_bytes == 0 {
+            return Ok(());
+        }
+        let tensor = self.tensor(name)?;
+        let shard = tensor.shard();
+        let tensor_base = tensor.abs_offset();
+        let tensor_len = tensor.byte_len();
+        let mut reads: Vec<(usize, u64, &mut [u8])> = Vec::with_capacity(ids.len());
+        let mut rest = dst;
+        let mut idx = 0usize;
+        while idx < ids.len() {
+            let start_id = usize::from(ids[idx]);
+            let mut run = 1usize;
+            while idx + run < ids.len() && usize::from(ids[idx + run]) == start_id + run {
+                run += 1;
+            }
+            let rel_off = (start_id as u64)
+                .checked_mul(slice_bytes as u64)
+                .ok_or_else(|| EngError::BadRequest("gguf: slice offset overflows".into()))?;
+            let run_bytes = run
+                .checked_mul(slice_bytes)
+                .ok_or_else(|| EngError::BadRequest("gguf: run byte length overflows".into()))?;
+            if rel_off
+                .checked_add(run_bytes as u64)
+                .is_none_or(|end| end > tensor_len)
+            {
+                return Err(EngError::BadRequest(format!(
+                    "gguf: run of {run_bytes} bytes at offset {rel_off} lies outside tensor {name} of {tensor_len} bytes"
+                )));
+            }
+            let abs_off = tensor_base.checked_add(rel_off).ok_or_else(|| {
+                checkpoint(format!("tensor {name} offset {rel_off} overflows the file"))
+            })?;
+            let (chunk, tail) = rest.split_at_mut(run_bytes);
+            reads.push((shard, abs_off, chunk));
+            rest = tail;
+            idx += run;
+        }
+        self.read_file_ranges(&mut reads)
     }
 
     /// Fills buf with header bytes at file offset offset of shard 1 (the file itself
@@ -2040,5 +2107,61 @@ mod tests {
             assert!(weights.reclaim_host_backing() > 0);
             assert!(weights.host_backing_logical_id().is_none());
         }
+    }
+
+    #[test]
+    fn read_tensor_runs_matches_read_range_and_refuses_bad_inputs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("runs.gguf");
+        let slice_bytes = 64usize;
+        let slices = 8usize;
+        let mut payload = vec![0u8; slice_bytes * slices];
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte = ((i * 37 + 13) & 0xff) as u8;
+        }
+        let raw = gguf(
+            &[],
+            &[Entry {
+                name: "t",
+                elements: (payload.len() / 4) as u64,
+                ty: GgufType::F32,
+                payload: &payload,
+            }],
+        );
+        std::fs::write(&path, &raw).expect("write gguf");
+        let weights = GgufWeights::open(&path, LIMITS, None).expect("open gguf");
+
+        // Mixes contiguous runs ([1,2,3]), duplicate ([3]), descending ([5,4]), and tail ([7]).
+        let ids = [1u16, 2, 3, 3, 5, 4, 7];
+        let mut got = vec![0u8; ids.len() * slice_bytes];
+        weights
+            .read_tensor_runs("t", slice_bytes, &ids, &mut got)
+            .expect("read_tensor_runs");
+        let mut expected = vec![0u8; slice_bytes];
+        for (pos, &id) in ids.iter().enumerate() {
+            weights
+                .read_range("t", (id as u64) * (slice_bytes as u64), &mut expected)
+                .expect("read_range");
+            assert_eq!(
+                &got[pos * slice_bytes..(pos + 1) * slice_bytes],
+                &expected[..],
+                "pos={pos} id={id}"
+            );
+        }
+
+        // Empty slice list is a no-op; mismatched dst length or out-of-bounds id fails cleanly.
+        weights
+            .read_tensor_runs("t", slice_bytes, &[], &mut [])
+            .expect("empty");
+        assert!(matches!(
+            weights.read_tensor_runs("t", slice_bytes, &[0, 1], &mut vec![0u8; slice_bytes]),
+            Err(EngError::BadRequest(_))
+        ));
+        let mut sentinel = vec![0xa5u8; 2 * slice_bytes];
+        assert!(matches!(
+            weights.read_tensor_runs("t", slice_bytes, &[0, 8], &mut sentinel),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(sentinel.iter().all(|&b| b == 0xa5));
     }
 }

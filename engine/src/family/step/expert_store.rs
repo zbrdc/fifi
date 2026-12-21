@@ -554,7 +554,6 @@ impl ColdStageBank {
             let mut total_bytes = 0u64;
             let mut host_read_dur = Duration::ZERO;
             let mut started_timing = false;
-            let mut scratch_read: Vec<u8> = Vec::new();
             for &which in stacks {
                 let slice_bytes = layer.slice_bytes[which];
                 let dst_buf = match which {
@@ -577,22 +576,41 @@ impl ColdStageBank {
                         slot.pending = false;
                     }
                     let host_read_started = Instant::now();
-                    for (step, &expert) in batch.iter().enumerate() {
-                        let e = usize::from(expert);
-                        let offset =
-                            (e as u64).checked_mul(slice_bytes as u64).ok_or_else(|| {
-                                EngError::BadRequest("expert_store: slice offset overflows".into())
+                    let batch_bytes = batch.len() * slice_bytes;
+                    if let Some(mapped) = region
+                        && let Some(abs_base) = layer.file_abs_offsets[which]
+                    {
+                        let mut step = 0usize;
+                        while step < batch.len() {
+                            let start_id = usize::from(batch[step]);
+                            let mut run = 1usize;
+                            while step + run < batch.len()
+                                && usize::from(batch[step + run]) == start_id + run
+                            {
+                                run += 1;
+                            }
+                            let offset = (start_id as u64)
+                                .checked_mul(slice_bytes as u64)
+                                .ok_or_else(|| {
+                                    EngError::BadRequest(
+                                        "expert_store: slice offset overflows".into(),
+                                    )
+                                })?;
+                            let run_bytes = run.checked_mul(slice_bytes).ok_or_else(|| {
+                                EngError::BadRequest("expert_store: run bytes overflow".into())
                             })?;
-                        if let Some(mapped) = region
-                            && let Some(abs_base) = layer.file_abs_offsets[which]
-                        {
                             let start =
-                                usize::try_from(abs_base.saturating_add(offset)).map_err(|_| {
+                                usize::try_from(abs_base.checked_add(offset).ok_or_else(|| {
+                                    EngError::Checkpoint(
+                                        "expert_store: offset overflows u64".into(),
+                                    )
+                                })?)
+                                .map_err(|_| {
                                     EngError::Checkpoint(
                                         "expert_store: offset overflows usize".into(),
                                     )
                                 })?;
-                            let end = start.checked_add(slice_bytes).ok_or_else(|| {
+                            let end = start.checked_add(run_bytes).ok_or_else(|| {
                                 EngError::Checkpoint("expert_store: range overflows usize".into())
                             })?;
                             let slice = mapped.bytes().get(start..end).ok_or_else(|| {
@@ -601,16 +619,14 @@ impl ColdStageBank {
                                 ))
                             })?;
                             slot.buf.write(step * slice_bytes, slice)?;
-                        } else {
-                            if scratch_read.len() != slice_bytes {
-                                scratch_read.resize(slice_bytes, 0);
-                            }
-                            gguf.read_range(&layer.names[which], offset, &mut scratch_read)?;
-                            slot.buf.write(step * slice_bytes, &scratch_read)?;
+                            step += run;
                         }
+                    } else {
+                        slot.buf.fill_range(0, batch_bytes, |dst| {
+                            gguf.read_tensor_runs(&layer.names[which], slice_bytes, batch, dst)
+                        })?;
                     }
                     host_read_dur = host_read_dur.saturating_add(host_read_started.elapsed());
-                    let batch_bytes = batch.len() * slice_bytes;
                     let dst = dst_buf.range(first_channel * slice_bytes, batch_bytes)?;
                     if record_calib && !started_timing {
                         copy_stream.record_timing(&self.calib[bank_idx].t_start)?;
