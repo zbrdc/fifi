@@ -281,6 +281,28 @@ struct Mxfp4 {
         }
         return r;
     }
+    /* Coalesced 4-byte aligned load for interior blocks (caller guarantees >= 3 readable bytes
+     * past blk + 16, e.g. win + 1 < nwin): 5 aligned LDG.E.U32 + funnel shift vs 17 LDG.E.U8. */
+    static __device__ __forceinline__ Raw load_interior(const unsigned char *blk) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(blk);
+        const unsigned off = static_cast<unsigned>(addr & 3u);
+        const unsigned *w = reinterpret_cast<const unsigned *>(addr - off);
+        const unsigned w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3], w4 = w[4];
+        const unsigned s = off * 8u;
+        const unsigned p0 = __funnelshift_r(w0, w1, s);
+        const unsigned p1 = __funnelshift_r(w1, w2, s);
+        const unsigned p2 = __funnelshift_r(w2, w3, s);
+        const unsigned p3 = __funnelshift_r(w3, w4, s);
+        const unsigned p4 = w4 >> s;
+        Raw r;
+        const unsigned e = p0 & 0xffu;
+        r.d = __uint_as_float(e < 2u ? (0x00200000u << e) : ((e - 1u) << 23));
+        r.q[0] = __funnelshift_r(p0, p1, 8u);
+        r.q[1] = __funnelshift_r(p1, p2, 8u);
+        r.q[2] = __funnelshift_r(p2, p3, 8u);
+        r.q[3] = __funnelshift_r(p3, p4, 8u);
+        return r;
+    }
     static __device__ __forceinline__ void decode(const Raw &r, const uint32_t *, Win &o) {
         constexpr unsigned kT0 = 0x03020100u;
         constexpr unsigned kT1 = 0x0c080604u;

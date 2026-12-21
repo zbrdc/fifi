@@ -36,6 +36,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <type_traits>
 
 #include "abi.h"
 #include "device.h"
@@ -467,6 +468,17 @@ __device__ __forceinline__ void accumulate_pair(const typename T::Raw &raw_up,
     acc_gate = tg;
 }
 
+template <class T>
+__device__ __forceinline__ typename T::Raw load_win(const unsigned char *blk, int wi,
+                                                    bool safe_tail) {
+    if constexpr (std::is_same_v<T, gguf::Mxfp4>) {
+        if (safe_tail) {
+            return gguf::Mxfp4::load_interior(blk);
+        }
+    }
+    return T::load(blk, wi);
+}
+
 /* One lane's partial dot products of a row over its windows; the activation reference picks
  * the q8_1 or the exact f32 accumulate. Heavy super-block types (Q3K, Q5K, Q6K: kBlockBytes >= 110
  * with two 32-byte payload arrays) single-buffer to keep register pressure low and raise SM
@@ -480,9 +492,9 @@ __device__ __forceinline__ void row_dot(const unsigned char *wrow, const XR &xr,
         for (int base = 0; base < nwin; base += 32) {
             const int wa = base + lane;
             if (wa < nwin) {
-                const typename T::Raw ra =
-                    T::load(wrow + (size_t)(wa / T::kWinPerBlock) * T::kBlockBytes,
-                            wa % T::kWinPerBlock);
+                const typename T::Raw ra = load_win<T>(
+                    wrow + (size_t)(wa / T::kWinPerBlock) * T::kBlockBytes,
+                    wa % T::kWinPerBlock, wa + 1 < nwin);
                 accumulate<T>(ra, wa, xr, ncols, tab, acc);
             }
         }
@@ -495,12 +507,12 @@ __device__ __forceinline__ void row_dot(const unsigned char *wrow, const XR &xr,
             typename T::Raw ra{};
             typename T::Raw rb{};
             if (va) {
-                ra = T::load(wrow + (size_t)(wa / T::kWinPerBlock) * T::kBlockBytes,
-                             wa % T::kWinPerBlock);
+                ra = load_win<T>(wrow + (size_t)(wa / T::kWinPerBlock) * T::kBlockBytes,
+                                 wa % T::kWinPerBlock, wa + 1 < nwin);
             }
             if (vb) {
-                rb = T::load(wrow + (size_t)(wb / T::kWinPerBlock) * T::kBlockBytes,
-                             wb % T::kWinPerBlock);
+                rb = load_win<T>(wrow + (size_t)(wb / T::kWinPerBlock) * T::kBlockBytes,
+                                 wb % T::kWinPerBlock, wb + 1 < nwin);
             }
             if (va) {
                 accumulate<T>(ra, wa, xr, ncols, tab, acc);
@@ -549,8 +561,8 @@ __device__ __forceinline__ void row_dot_glu(const unsigned char *wrow_up,
             if (wa < nwin) {
                 const size_t blk_off = (size_t)(wa / T::kWinPerBlock) * T::kBlockBytes;
                 const int wi = wa % T::kWinPerBlock;
-                const typename T::Raw ru = T::load(wrow_up + blk_off, wi);
-                const typename T::Raw rg = T::load(wrow_gate + blk_off, wi);
+                const typename T::Raw ru = load_win<T>(wrow_up + blk_off, wi, wa + 1 < nwin);
+                const typename T::Raw rg = load_win<T>(wrow_gate + blk_off, wi, wa + 1 < nwin);
                 accumulate_pair<T>(ru, rg, wa, xr, tab, acc_up, acc_gate);
             }
         }
@@ -698,9 +710,9 @@ __global__ void __launch_bounds__(kThreads)
             float acc[1] = {0.0f};
             if (hlane < act.nwin) {
                 const unsigned char *wrow = w_stack + expert_off + (size_t)row * row_bytes;
-                const typename T::Raw ra =
-                    T::load(wrow + (size_t)(hlane / T::kWinPerBlock) * T::kBlockBytes,
-                            hlane % T::kWinPerBlock);
+                const typename T::Raw ra = load_win<T>(
+                    wrow + (size_t)(hlane / T::kWinPerBlock) * T::kBlockBytes,
+                    hlane % T::kWinPerBlock, hlane + 1 < act.nwin);
                 accumulate<T>(ra, hlane, xr, 1, stab, acc);
             }
             const float out = half_warp_sum(acc[0]);
@@ -748,8 +760,9 @@ __global__ void __launch_bounds__(kThreads)
     __syncthreads();
     for (size_t win = (size_t)blockIdx.x * kThreads + threadIdx.x; win < n_windows;
          win += (size_t)gridDim.x * kThreads) {
-        const typename T::Raw raw =
-            T::load(w + (win / T::kWinPerBlock) * T::kBlockBytes, (int)(win % T::kWinPerBlock));
+        const typename T::Raw raw = load_win<T>(
+            w + (win / T::kWinPerBlock) * T::kBlockBytes, (int)(win % T::kWinPerBlock),
+            win + 1 < n_windows);
         Win wn;
         T::decode(raw, stab, wn);
 #pragma unroll
@@ -786,8 +799,9 @@ __global__ void __launch_bounds__(kEmbedThreads)
     const size_t row_bytes = (size_t)(k / (32 * T::kWinPerBlock)) * T::kBlockBytes;
     const unsigned char *row = w + (size_t)id * row_bytes;
     for (int win = (int)threadIdx.x; win < k / 32; win += kEmbedThreads) {
-        const typename T::Raw raw =
-            T::load(row + (size_t)(win / T::kWinPerBlock) * T::kBlockBytes, win % T::kWinPerBlock);
+        const typename T::Raw raw = load_win<T>(
+            row + (size_t)(win / T::kWinPerBlock) * T::kBlockBytes, win % T::kWinPerBlock,
+            win + 1 < k / 32);
         Win wn;
         T::decode(raw, stab, wn);
         float4 *out4 = reinterpret_cast<float4 *>(row_out + (size_t)win * 32);

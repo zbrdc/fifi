@@ -420,6 +420,7 @@ fn table_for(ty: GemmQType) -> (*const c_void, usize) {
         GemmQType::Iq2S => matvec_gguf::table_of(QuantType::Iq2S),
         GemmQType::Iq4Xs => matvec_gguf::table_of(QuantType::Iq4Xs),
         GemmQType::Iq1M => matvec_gguf::table_of(QuantType::Iq1M),
+        GemmQType::Mxfp4 => matvec_gguf::table_of(QuantType::Mxfp4),
         GemmQType::Q50
         | GemmQType::Q80
         | GemmQType::Q4K

@@ -3,14 +3,14 @@
  * GGUF codebook and 2-bit weight formats:
  *   - K=256 super-blocks: IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ1_S (19),
  *     IQ3_S (21), IQ2_S (22), IQ4_XS (23), IQ1_M (29)
- *   - K=128 grid blocks:  IQ4_NL (20, 4x32B=72B), Q2_0 (42, 2x64B=36B)
+ *   - K=128 grid blocks:  IQ4_NL (20, 4x32B=72B), Q2_0 (42, 2x64B=36B), MXFP4 (39, 4x32B=68B)
  *
  * Reuses the universal Q8_1 activation layout and shared sm_80+ primitives from
  * gemm_q_common.cuh and the exact window decoders from resident/gguf_decode.cuh:
  *   - Two-stage cp.async.cg.16 raw-to-SMEM loader (boundary-safe for any even block size)
  *   - All-256-thread CTA unpack directly to swizzled int8 + float scales
  *   - Exact x8 packed int8 transform for IQ1_S/IQ1_M (+/-0.125 shift -> int8 in [-9, 9])
- *   - Fast mma.m16n8k32.s8 for 32-element-scaled types (IQ4_NL, Q2_0, IQ4_XS, IQ3_XXS,
+ *   - Fast mma.m16n8k32.s8 for 32-element-scaled types (IQ4_NL, Q2_0, MXFP4, IQ4_XS, IQ3_XXS,
  *     IQ3_S, IQ2_XXS, IQ1_S) and mma.m16n8k16.s8 for 16-element-scaled types (IQ2_XS,
  *     IQ2_S, IQ1_M)
  *   - Lookup tables ride by-value kernel arguments (never __constant__; see
@@ -39,20 +39,21 @@ __host__ __device__ constexpr bool cb_k32_scale() {
     return std::is_same_v<T, gguf::Iq4Nl> || std::is_same_v<T, gguf::Q2_0> ||
            std::is_same_v<T, gguf::Iq4Xs> || std::is_same_v<T, gguf::Iq3Xxs> ||
            std::is_same_v<T, gguf::Iq3S> || std::is_same_v<T, gguf::Iq2Xxs> ||
-           std::is_same_v<T, gguf::Iq1S>;
+           std::is_same_v<T, gguf::Iq1S> || std::is_same_v<T, gguf::Mxfp4>;
 }
 
 /* Native bytes loaded per row per step: 128 values for K=128 types, 256 values for K=256 types. */
 template <class T>
 __host__ __device__ constexpr int cb_step_bytes() {
     static_assert(!T::kHasMin, "gemm_q_codebook does not support kHasMin types");
-    static_assert((T::kBlockBytes & 1) == 0, "GGUF block bytes must be even");
     if constexpr (cb_is_k128<T>()) {
         static_assert(4 % T::kWinPerBlock == 0, "K=128 types must divide 4 windows evenly");
         constexpr int bytes = (4 / T::kWinPerBlock) * T::kBlockBytes;
+        static_assert((bytes & 1) == 0, "GGUF K=128 step bytes must be even");
         static_assert(bytes >= 32, "bulk cp.async tail safety requires >= 32-byte steps");
         return bytes;
     } else {
+        static_assert((T::kBlockBytes & 1) == 0, "GGUF block bytes must be even");
         static_assert(T::kWinPerBlock == 8, "K=256 types must hold 8 windows per block");
         static_assert(T::kBlockBytes >= 32, "bulk cp.async tail safety requires >= 32-byte blocks");
         return T::kBlockBytes;
@@ -61,7 +62,10 @@ __host__ __device__ constexpr int cb_step_bytes() {
 
 template <class T>
 __host__ __device__ constexpr int cb_raw_chunks() {
-    return (cb_step_bytes<T>() + 14 + 15) / 16;
+    constexpr int step = cb_step_bytes<T>();
+    // Callers guarantee 16-byte aligned w and expert_stride; 4-byte steps align mod 16 <= 12.
+    constexpr int max_align = ((step & 3) == 0) ? 12 : 14;
+    return (step + max_align + 15) / 16;
 }
 
 template <class T>
@@ -125,7 +129,7 @@ __host__ __device__ constexpr bool cb_compact_wins_large_tc() {
 static_assert(cb_compact_fits_2cta<gguf::Iq4Nl>() && cb_compact_fits_2cta<gguf::Q2_0>() &&
               cb_compact_fits_2cta<gguf::Iq4Xs>() && cb_compact_fits_2cta<gguf::Iq3Xxs>() &&
               cb_compact_fits_2cta<gguf::Iq3S>() && cb_compact_fits_2cta<gguf::Iq2Xxs>() &&
-              cb_compact_fits_2cta<gguf::Iq2Xs>(),
+              cb_compact_fits_2cta<gguf::Iq2Xs>() && cb_compact_fits_2cta<gguf::Mxfp4>(),
               "compact 128x64/128x32 tiles must fit 2 CTAs/SM for <= 4 KiB LUT codebook types");
 static_assert(!cb_compact_fits_2cta<gguf::Iq2S>() && !cb_compact_fits_2cta<gguf::Iq1S>() &&
               !cb_compact_fits_2cta<gguf::Iq1M>(),

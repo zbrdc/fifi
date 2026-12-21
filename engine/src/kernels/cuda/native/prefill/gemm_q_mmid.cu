@@ -50,6 +50,7 @@ WeightSpec weight_spec(int type) {
     case gguf::kIq4Xs:              return {256, gguf::Iq4Xs::kBlockBytes, kKGrid, 4u * gguf::Iq4Xs::kHostTabWords};
     case gguf::kIq1M:               return {256, gguf::Iq1M::kBlockBytes, kKGrid, 4u * gguf::Iq1M::kHostTabWords};
     case gguf::kQ2_0:               return {64, gguf::Q2_0::kBlockBytes, kKGrid128, 4u * gguf::Q2_0::kHostTabWords};
+    case gguf::kMxfp4:              return {32, gguf::Mxfp4::kBlockBytes, kKGrid128, 4u * gguf::Mxfp4::kHostTabWords};
     default:                        return {0, 0, 0, 0u};
     }
 }
@@ -644,6 +645,12 @@ extern "C" int inference_cuda_gemm_q_mmid(const inference_cuda_gemm_q_mmid_args 
                     args->table, args->table_bytes, args->expert_stride, args->n, args->k,
                     args->n_experts, args->total_cols, args->m, args->ld, dev.device, s);
                 break;
+            case gguf::kMxfp4:
+                err = gemm_q_ampere::launch_codebook_mmid<gguf::Mxfp4>(
+                    args->w, x_qs, x_ds, args->ids_dst, args->expert_bounds, dst_base,
+                    args->table, args->table_bytes, args->expert_stride, args->n, args->k,
+                    args->n_experts, args->total_cols, args->m, args->ld, dev.device, s);
+                break;
             case gguf::kIq1S:
                 err = gemm_q_ampere::launch_codebook_mmid<gguf::Iq1S>(
                     args->w, x_qs, x_ds, args->ids_dst, args->expert_bounds, dst_base,
@@ -702,6 +709,9 @@ extern "C" int inference_cuda_gemm_q_codebook_mmid_tile(
                 rows, n_experts, total_cols, m, compact));
         case gguf::kQ2_0:
             return static_cast<int>(gemm_q_ampere::cb_select_mmid_tile<gguf::Q2_0>(
+                rows, n_experts, total_cols, m, compact));
+        case gguf::kMxfp4:
+            return static_cast<int>(gemm_q_ampere::cb_select_mmid_tile<gguf::Mxfp4>(
                 rows, n_experts, total_cols, m, compact));
         case gguf::kIq1S:
             return static_cast<int>(gemm_q_ampere::cb_select_mmid_tile<gguf::Iq1S>(

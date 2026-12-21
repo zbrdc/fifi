@@ -79,10 +79,11 @@ pub(crate) enum GemmQType {
     Iq4Xs,
     Iq1M,
     Q20,
+    Mxfp4,
 }
 
 impl GemmQType {
-    pub(crate) const ALL: [Self; 16] = [
+    pub(crate) const ALL: [Self; 17] = [
         Self::Q50,
         Self::Q80,
         Self::Q4K,
@@ -99,6 +100,7 @@ impl GemmQType {
         Self::Iq4Xs,
         Self::Iq1M,
         Self::Q20,
+        Self::Mxfp4,
     ];
 
     /// Maps a default-enabled [`QuantType`] onto its `gemm_q` variant.
@@ -131,6 +133,7 @@ impl GemmQType {
             QuantType::Iq4Xs => Some(Self::Iq4Xs),
             QuantType::Iq1M => Some(Self::Iq1M),
             QuantType::Q20 => Some(Self::Q20),
+            QuantType::Mxfp4 => Some(Self::Mxfp4),
             _ => None,
         }
     }
@@ -154,7 +157,7 @@ impl GemmQType {
     pub(crate) fn k_grid(self) -> usize {
         match self {
             Self::Q50 | Self::Q80 => K_ACT_GRID,
-            Self::Nvfp4 | Self::Iq4Nl | Self::Q20 => K_GRID_128,
+            Self::Nvfp4 | Self::Iq4Nl | Self::Q20 | Self::Mxfp4 => K_GRID_128,
             _ => K_GRID,
         }
     }
@@ -190,13 +193,14 @@ impl GemmQType {
             Self::Iq4Xs => 23,
             Self::Iq1M => 29,
             Self::Q20 => 42,
+            Self::Mxfp4 => 39,
         }
     }
 
     /// Values per native weight block.
     pub(crate) fn block_values(self) -> usize {
         match self {
-            Self::Q50 | Self::Q80 | Self::Iq4Nl => 32,
+            Self::Q50 | Self::Q80 | Self::Iq4Nl | Self::Mxfp4 => 32,
             Self::Q4K
             | Self::Q5K
             | Self::Q6K
@@ -230,6 +234,7 @@ impl GemmQType {
             Self::Iq2S => 82,
             Self::Iq4Xs => 136,
             Self::Iq1M => 56,
+            Self::Mxfp4 => 17,
         }
     }
 

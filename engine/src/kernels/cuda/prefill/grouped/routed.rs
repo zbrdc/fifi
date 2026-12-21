@@ -345,7 +345,7 @@ mod tests {
                 quant.is_codebook(),
                 has_gemm_q,
             ) {
-                (GgufType::Mxfp4, true, true, false) => MoeQuantClass::Mxfp4,
+                (GgufType::Mxfp4, true, true, true) => MoeQuantClass::Mxfp4,
                 (_, false, false, true) => MoeQuantClass::StandardInHouse,
                 (_, true, false, true) => MoeQuantClass::StandardWindow,
                 (_, false, true, true) => MoeQuantClass::CodebookInHouse,

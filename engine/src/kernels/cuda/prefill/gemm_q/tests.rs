@@ -176,6 +176,7 @@ fn gemm_q_dense_rules_and_needs_pin_every_guard() {
         (GemmQType::Iq4Xs, 23),
         (GemmQType::Iq1M, 29),
         (GemmQType::Q20, 42),
+        (GemmQType::Mxfp4, 39),
     ] {
         let ints = check_dense_rules(ty, 4096, 131, 67, 200, 13, ty == GemmQType::Nvfp4)
             .expect("valid dense");
@@ -184,7 +185,12 @@ fn gemm_q_dense_rules_and_needs_pin_every_guard() {
             (ggml, 4096, 131, 67, 200, 13)
         );
     }
-    for ty in [GemmQType::Iq4Nl, GemmQType::Q20, GemmQType::Nvfp4] {
+    for ty in [
+        GemmQType::Iq4Nl,
+        GemmQType::Q20,
+        GemmQType::Nvfp4,
+        GemmQType::Mxfp4,
+    ] {
         assert!(check_dense_rules(ty, 1152, 64, 16, 64, 0, ty == GemmQType::Nvfp4).is_ok());
         assert!(
             d_refusal(check_dense_rules(
@@ -311,6 +317,7 @@ fn gguf_of(ty: GemmQType) -> GgufType {
         GemmQType::Iq4Xs => GgufType::Iq4Xs,
         GemmQType::Iq1M => GgufType::Iq1M,
         GemmQType::Q20 => GgufType::Q20,
+        GemmQType::Mxfp4 => GgufType::Mxfp4,
     }
 }
 
@@ -322,7 +329,14 @@ fn make_codebook_weights(ty: GemmQType, n: usize, k: usize, seed: u64) -> Vec<u8
     for _ in 0..blocks {
         // Positive normal FP16 super-block scale in ~[0.0156, 0.125] (0x2400..=0x3000).
         let d_bits: u16 = 0x2400 + (rng.below(0x0c01) as u16);
-        if ty == GemmQType::Iq1M {
+        if ty == GemmQType::Mxfp4 {
+            // UE8M0 power-of-two scale byte at offset 0 (bias 127 vs f16 bias 15).
+            let exp = ((d_bits >> 10) & 0x1f) as i32;
+            out.push((exp + 112).clamp(1, 254) as u8);
+            for _ in 1..bbytes {
+                out.push((rng.next_u64() & 0xff) as u8);
+            }
+        } else if ty == GemmQType::Iq1M {
             // IQ1_M packs f16 d across the top nibbles of the 4 u16 scale words at bytes 48..56.
             for _ in 0..48 {
                 out.push((rng.next_u64() & 0xff) as u8);
@@ -404,7 +418,8 @@ fn make_weights(ty: GemmQType, n: usize, k: usize, seed: u64) -> Vec<u8> {
         | GemmQType::Iq2S
         | GemmQType::Iq4Xs
         | GemmQType::Iq1M
-        | GemmQType::Q20 => make_codebook_weights(ty, n, k, seed),
+        | GemmQType::Q20
+        | GemmQType::Mxfp4 => make_codebook_weights(ty, n, k, seed),
         other => testkit::weight_source(gguf_of(other), n, k),
     }
 }
@@ -3061,11 +3076,12 @@ fn compute_codebook_compact_digests(verify_fp64: bool) -> Option<Vec<CompactDige
         GemmQType::Iq2S,
         GemmQType::Iq1S,
         GemmQType::Iq1M,
+        GemmQType::Mxfp4,
     ];
 
     let mut digests = Vec::new();
     for &ty in &all_types {
-        let is_k128 = matches!(ty, GemmQType::Iq4Nl | GemmQType::Q20);
+        let is_k128 = matches!(ty, GemmQType::Iq4Nl | GemmQType::Q20 | GemmQType::Mxfp4);
         let cases: Vec<_> = if is_k128 {
             k256_cases
                 .iter()
@@ -3353,6 +3369,7 @@ fn verify_effective_cb_dispatch_in_current_env(expect_compact: bool) {
         GemmQType::Iq3S,
         GemmQType::Iq2Xxs,
         GemmQType::Iq2Xs,
+        GemmQType::Mxfp4,
     ];
     let promoted_large_tc = [
         GemmQType::Iq4Nl,

@@ -48,6 +48,7 @@ WeightSpec weight_spec(int type) {
     case gguf::kIq4Xs:              return {256, gguf::Iq4Xs::kBlockBytes, kKGrid, 4u * gguf::Iq4Xs::kHostTabWords};
     case gguf::kIq1M:               return {256, gguf::Iq1M::kBlockBytes, kKGrid, 4u * gguf::Iq1M::kHostTabWords};
     case gguf::kQ2_0:               return {64, gguf::Q2_0::kBlockBytes, kKGrid128, 4u * gguf::Q2_0::kHostTabWords};
+    case gguf::kMxfp4:              return {32, gguf::Mxfp4::kBlockBytes, kKGrid128, 4u * gguf::Mxfp4::kHostTabWords};
     default:                        return {0, 0, 0, 0u};
     }
 }
@@ -278,6 +279,7 @@ extern "C" int inference_cuda_gemm_q_dense(const inference_cuda_gemm_q_dense_arg
                 break;
             case gguf::kIq4Nl:
             case gguf::kQ2_0:
+            case gguf::kMxfp4:
                 required = gemm_q_ampere::cb_required_fixup_bytes(args->n, args->k, args->m, dev.nsm, true);
                 break;
             default:
@@ -373,6 +375,12 @@ extern "C" int inference_cuda_gemm_q_dense(const inference_cuda_gemm_q_dense_arg
                 break;
             case gguf::kQ2_0:
                 err = gemm_q_ampere::launch_codebook_dense<gguf::Q2_0>(
+                    args->w, x_qs, x_ds, dst_base, args->fixup, args->fixup_bytes,
+                    args->table, args->table_bytes, args->n, args->k, args->m, args->ld,
+                    dev.nsm, dev.device, s);
+                break;
+            case gguf::kMxfp4:
+                err = gemm_q_ampere::launch_codebook_dense<gguf::Mxfp4>(
                     args->w, x_qs, x_ds, dst_base, args->fixup, args->fixup_bytes,
                     args->table, args->table_bytes, args->n, args->k, args->m, args->ld,
                     dev.nsm, dev.device, s);
