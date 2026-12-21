@@ -748,6 +748,100 @@ struct Shared {
     /// Optional compatible legacy schema load identity admitted for lossless read-time migration.
     legacy_base_load: Option<LoadIdentity>,
     state: Mutex<State>,
+    /// Lazy bounded extra read rings for solo full-pool Apple Silicon restores (`<= 64.03 MiB`).
+    #[cfg(target_vendor = "apple")]
+    extra_read_rings: Mutex<ExtraReadRingPool>,
+}
+
+#[cfg(target_vendor = "apple")]
+#[derive(Default)]
+struct ExtraReadRingPool {
+    free: Vec<ODirectRing>,
+    created: usize,
+}
+
+#[cfg(target_vendor = "apple")]
+impl Drop for ExtraReadRingPool {
+    fn drop(&mut self) {
+        if self.free.is_empty() {
+            return;
+        }
+        let mut spares = SPARE_BUFFERS
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for ring in std::mem::take(&mut self.free) {
+            spares.extend(ring.into_memory());
+        }
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+struct ExtraReadRingsGuard<'a> {
+    pool: &'a Mutex<ExtraReadRingPool>,
+    rings: Vec<ODirectRing>,
+    pending_create: usize,
+}
+
+#[cfg(target_vendor = "apple")]
+impl<'a> ExtraReadRingsGuard<'a> {
+    fn acquire(pool: &'a Mutex<ExtraReadRingPool>, want: usize) -> Self {
+        if want == 0 {
+            return Self {
+                pool,
+                rings: Vec::new(),
+                pending_create: 0,
+            };
+        }
+        let max_extra = APPLE_MAX_READ_WORKERS.saturating_sub(READ_WORKERS);
+        let (taken, create) = {
+            let mut guard = pool.lock().unwrap_or_else(|poison| poison.into_inner());
+            let mut taken = Vec::with_capacity(want);
+            while taken.len() < want {
+                let Some(ring) = guard.free.pop() else {
+                    break;
+                };
+                taken.push(ring);
+            }
+            let room = max_extra.saturating_sub(guard.created);
+            let create = want.saturating_sub(taken.len()).min(room);
+            guard.created += create;
+            (taken, create)
+        };
+        let mut out = Self {
+            pool,
+            rings: taken,
+            pending_create: create,
+        };
+        for _ in 0..create {
+            match ODirectRing::new(
+                NonZeroUsize::MIN,
+                NonZeroU64::new((CHUNK_BYTES as u64) + SECTOR).expect("a nonzero span"),
+                aligned_buffer(CHUNK_BYTES + SECTOR as usize),
+            ) {
+                Ok(ring) => {
+                    out.rings.push(ring);
+                    out.pending_create -= 1;
+                }
+                Err(_) => break,
+            }
+        }
+        out
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+impl Drop for ExtraReadRingsGuard<'_> {
+    fn drop(&mut self) {
+        if self.rings.is_empty() && self.pending_create == 0 {
+            return;
+        }
+        let mut guard = self
+            .pool
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        guard.created = guard.created.saturating_sub(self.pending_create);
+        guard.free.append(&mut self.rings);
+    }
 }
 
 impl Shared {
@@ -2381,6 +2475,8 @@ impl KvDisk {
             base_load: load.clone(),
             legacy_base_load: legacy.cloned(),
             state: Mutex::new(state),
+            #[cfg(target_vendor = "apple")]
+            extra_read_rings: Mutex::new(ExtraReadRingPool::default()),
         });
         // A quota below what the directory already holds (the disk filled up since, or the
         // operator lowered it) removes the least recently used entries now, so the bytes never
@@ -3576,22 +3672,49 @@ fn read_inner_on(
     for (obj_idx, &(dep_idx, byte_offset, byte_length)) in logical.iter().enumerate() {
         targets_by_dep[dep_idx].push((obj_idx, byte_offset, byte_length));
     }
-    let worker_cap = std::env::var("FIFI_KV_DISK_READ_WORKERS")
+    let total_bytes: u64 = deps.iter().map(|dep| dep.file_bytes).sum();
+    let env_override = std::env::var("FIFI_KV_DISK_READ_WORKERS")
         .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map_or(rings.len(), |n| n.clamp(1, rings.len()));
-    let workers = worker_cap.min(deps.len());
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    let cores = std::thread::available_parallelism().map_or(READ_WORKERS, NonZeroUsize::get);
+    let target = read_worker_target(
+        rings.len(),
+        deps.len(),
+        total_bytes,
+        env_override,
+        cores,
+        cfg!(target_vendor = "apple"),
+    );
+    #[cfg(target_vendor = "apple")]
+    let mut extra_guard =
+        ExtraReadRingsGuard::acquire(&shared.extra_read_rings, target.saturating_sub(rings.len()));
+    #[cfg(not(target_vendor = "apple"))]
+    let mut extra_rings: Vec<ODirectRing> = Vec::new();
+    let extra_slice: &mut [ODirectRing] = {
+        #[cfg(target_vendor = "apple")]
+        {
+            &mut extra_guard.rings
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            &mut extra_rings
+        }
+    };
+    let workers = target.min(rings.len() + extra_slice.len());
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
-    let (tx, rx) = mpsc::sync_channel::<Piece>(2 * READ_WORKERS + 4);
+    let (tx, rx) = mpsc::sync_channel::<Piece>((2 * workers.max(1) + 4).min(16));
     // Scoped to this single read_entry call so recycled buffers never cross tenants or linger.
     let recycle: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
     let root = &shared.root;
     let mut failure: Option<DiskMiss> = None;
-    let (primary, spare) = rings.split_at_mut(workers);
-    let mut spare_iter = spare.iter_mut();
+    let base_workers = workers.min(rings.len());
+    let extra_workers = workers.saturating_sub(base_workers);
+    let (primary_base, spare_base) = rings.split_at_mut(base_workers);
+    let (primary_extra, spare_extra) = extra_slice.split_at_mut(extra_workers);
+    let mut spare_iter = spare_base.iter_mut().chain(spare_extra.iter_mut());
     std::thread::scope(|scope| {
-        for ring in primary {
+        for ring in primary_base.iter_mut().chain(primary_extra.iter_mut()) {
             let prefetch = spare_iter.next();
             let tx = tx.clone();
             let (next, stop, recycle) = (&next, &stop, &recycle);
@@ -3649,7 +3772,7 @@ fn read_inner_on(
     });
     match failure {
         Some(miss) => Err(miss),
-        None => Ok((deps.iter().map(|dep| dep.file_bytes).sum(), workers)),
+        None => Ok((total_bytes, workers)),
     }
 }
 
@@ -4065,6 +4188,36 @@ impl Drop for KvDisk {
 const DEFAULT_CONCURRENT_ASYNC_READS: usize = 2;
 
 const READ_WORKERS: usize = 4;
+/// Upper bound on parallel read workers on Apple Silicon solo full-pool restores (measured peak
+/// at `w=12` across `120x560 KiB`, `49x4 MiB`, and `32x8 MiB` shapes on M4 Max).
+const APPLE_MAX_READ_WORKERS: usize = 12;
+/// Minimum restore payload before expanding beyond `READ_WORKERS` on Apple Silicon.
+const EXTRA_READ_MIN_BYTES: u64 = 8 << 20;
+
+fn read_worker_target(
+    base_rings: usize,
+    dep_count: usize,
+    total_bytes: u64,
+    env_override: Option<usize>,
+    cores: usize,
+    apple: bool,
+) -> usize {
+    if dep_count == 0 {
+        return 0;
+    }
+    let solo_apple = apple && base_rings == READ_WORKERS;
+    let cap = if solo_apple {
+        cores.clamp(READ_WORKERS, APPLE_MAX_READ_WORKERS)
+    } else {
+        base_rings.max(1)
+    };
+    let wanted = match env_override {
+        Some(n) => n.clamp(1, cap),
+        None if solo_apple && total_bytes >= EXTRA_READ_MIN_BYTES && dep_count > base_rings => cap,
+        None => base_rings.max(1),
+    };
+    wanted.min(dep_count)
+}
 
 /// What a reader thread sends to the thread that owns the sink.
 enum Piece {

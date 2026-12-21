@@ -4042,3 +4042,29 @@ fn finish_worker_count_respects_platform_reuse_and_staging_cap() {
         2
     );
 }
+
+#[test]
+fn read_worker_target_respects_platform_override_size_and_contention() {
+    assert_eq!(read_worker_target(4, 0, 200 << 20, None, 14, true), 0);
+    // Non-Apple stays bounded to base_rings (measured O_DIRECT saturation at w=2-4).
+    assert_eq!(read_worker_target(4, 49, 200 << 20, None, 24, false), 4);
+    assert_eq!(read_worker_target(4, 49, 200 << 20, Some(12), 24, false), 4);
+    assert_eq!(read_worker_target(4, 49, 200 << 20, Some(2), 24, false), 2);
+    // Contended Apple reads (< READ_WORKERS rings) never allocate extra rings.
+    assert_eq!(read_worker_target(2, 49, 200 << 20, None, 14, true), 2);
+    assert_eq!(read_worker_target(2, 49, 200 << 20, Some(12), 14, true), 2);
+    // Solo Apple full-pool restores expand up to min(cores, 12) when payload >= 8 MiB and deps > 4.
+    assert_eq!(
+        read_worker_target(4, 49, 200 << 20, None, 14, true),
+        APPLE_MAX_READ_WORKERS
+    );
+    assert_eq!(read_worker_target(4, 49, 200 << 20, None, 8, true), 8);
+    assert_eq!(read_worker_target(4, 3, 200 << 20, None, 14, true), 3);
+    assert_eq!(
+        read_worker_target(4, 49, (8 << 20) - 1, None, 14, true),
+        READ_WORKERS
+    );
+    assert_eq!(read_worker_target(4, 49, 200 << 20, Some(2), 14, true), 2);
+    assert_eq!(read_worker_target(4, 49, 200 << 20, Some(8), 14, true), 8);
+    assert_eq!(read_worker_target(4, 49, 200 << 20, Some(0), 14, true), 1);
+}
