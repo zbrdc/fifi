@@ -232,7 +232,7 @@ impl Tail {
             .collect();
         check_host_ids(&ids, *vocab)?;
         let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
-        ids_buf.write_at(stream, 0, &bytes)?;
+        ids_buf.write_at_enqueue(stream, 0, &bytes)?;
         self.table.gather(
             ctx,
             stream,
@@ -268,13 +268,19 @@ impl Tail {
             ));
         };
         let n = tokens.len();
+        if n == 0 || n * 4 > ids_buf.bytes() {
+            return Err(EngError::BadRequest(format!(
+                "tail gather_chunk: {n} tokens exceed chunk capacity {}",
+                ids_buf.bytes() / 4
+            )));
+        }
         let ids: Vec<i32> = tokens
             .iter()
             .map(|&t| i32::try_from(t).unwrap_or(-1))
             .collect();
         check_host_ids(&ids, *vocab)?;
         let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
-        ids_buf.write_at(stream, 0, &bytes)?;
+        ids_buf.write_at_enqueue(stream, 0, &bytes)?;
         let dst = if streams == 1 { resid } else { scratch_rows };
         self.table.gather(
             ctx,

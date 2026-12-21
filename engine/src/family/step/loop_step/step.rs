@@ -2120,11 +2120,21 @@ impl<'a> LoopStep<'a> {
     }
 
     /// Gives the step the embedding table of the file, on the device: a decode step can then
-    /// take a token id and leave the id of the largest logit.
+    /// take a token id and leave the id of the largest logit, and prefill chunks can gather
+    /// rows on the device via [`Self::prefill_tokens`].
     pub(crate) fn set_embedding(&mut self, table: EmbedTable) -> Result<(), EngError> {
-        self.tail = Some(Tail::new(&self.ctx, table)?);
+        let cap = self.rows.piece_rows.max(1);
+        let tail = Tail::from_shared_chunks(&self.ctx, Rc::new(table), self.shape.vocab, cap)?;
+        self.tail = Some(tail);
         self.replays.invalidate_tail();
         Ok(())
+    }
+
+    /// Whether [`Self::prefill_tokens`] can gather chunk embeddings directly on the device.
+    pub(crate) fn takes_token_chunks(&self) -> bool {
+        self.dormant.is_none()
+            && self.embed_norm_eps.is_none()
+            && self.tail.as_ref().is_some_and(|t| t.chunk_capacity() > 0)
     }
 
     /// The context the step runs on.

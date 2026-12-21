@@ -530,10 +530,15 @@ impl DeviceStep for CardDevice {
 
     fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
         let mut cursor = pos;
+        let use_device_embed = self.step.takes_token_chunks();
         for chunk in tokens.chunks(self.step.prefill_rows().max(1)) {
-            let rows = self.embed_rows(chunk)?;
-            self.step.note_dormant_tokens(cursor, chunk)?;
-            self.step.prefill(&rows, cursor)?;
+            if use_device_embed {
+                self.step.prefill_tokens(chunk, cursor)?;
+            } else {
+                let rows = self.embed_rows(chunk)?;
+                self.step.note_dormant_tokens(cursor, chunk)?;
+                self.step.prefill(&rows, cursor)?;
+            }
             cursor = cursor.saturating_add(chunk.len());
         }
         Ok(())

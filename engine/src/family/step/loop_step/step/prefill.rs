@@ -167,29 +167,77 @@ impl LoopStep<'_> {
     /// chunk walks the 56 visits; the head runs on the last row, so `logits_row` is the next
     /// token's row, as after a decode step.
     pub(crate) fn prefill(&mut self, embed_rows: &[f32], p0: usize) -> Result<(), EngError> {
+        self.prefill_with(embed_rows, &[], p0)
+    }
+
+    /// Token-id prompt prefill: gathers chunk embeddings directly on the device via
+    /// [`Tail::gather_chunk_rows`], avoiding host dequantization and `[m][hidden]` H2D uploads.
+    pub(crate) fn prefill_tokens(&mut self, tokens: &[u32], p0: usize) -> Result<(), EngError> {
+        if tokens.is_empty() {
+            return Err(EngError::BadRequest("the token chunk is empty".to_owned()));
+        }
+        self.prefill_with(&[], tokens, p0)
+    }
+
+    fn prefill_with(
+        &mut self,
+        embed_rows: &[f32],
+        tokens: &[u32],
+        p0: usize,
+    ) -> Result<(), EngError> {
         self.finish_moe_evict_mailbox_if_armed()?;
         let h = self.shape.hidden;
-        if embed_rows.is_empty() || !embed_rows.len().is_multiple_of(h) {
-            return Err(EngError::BadRequest(
-                "the embed rows are empty or not whole hidden-wide rows".to_owned(),
-            ));
-        }
+        let by_tok = !tokens.is_empty();
+        let rows = if by_tok {
+            let cap = self.tail.as_ref().map_or(0, super::Tail::chunk_capacity);
+            if cap == 0 || self.dormant.is_some() || self.embed_norm_eps.is_some() {
+                return Err(EngError::BadRequest(format!(
+                    "{}: prefill_tokens unavailable on this step",
+                    self.family
+                )));
+            }
+            tokens.len()
+        } else {
+            if embed_rows.is_empty() || !embed_rows.len().is_multiple_of(h) {
+                return Err(EngError::BadRequest(
+                    "the embed rows are empty or not whole hidden-wide rows".to_owned(),
+                ));
+            }
+            embed_rows.len() / h
+        };
         // A chunk may regrow the workspace the recorded step holds: the next steps record again.
         self.forget_records();
-        let rows = embed_rows.len() / h;
-        if let Some(d) = &self.dormant {
+        if !by_tok && let Some(d) = &self.dormant {
             d.expand_for_prefill(&self.ctx, &self.stream, &mut self.state, p0, embed_rows, h)?;
         }
-        let piece = self.prefill_piece_rows()?;
-        let mut m = 0;
-        for (chunk, rows) in embed_rows.chunks(piece * h).enumerate() {
-            m = rows.len() / h;
-            let chunk_p0 = p0 + chunk * piece;
+        let mut piece = self.prefill_piece_rows()?;
+        if by_tok {
+            piece = piece.min(self.tail.as_ref().expect("checked tail").chunk_capacity());
+        }
+        let (mut cur, mut m) = (0, 0);
+        while cur < rows {
+            m = (rows - cur).min(piece);
+            let chunk_p0 = p0 + cur;
             ensure_rows(chunk_p0, m, self.cache_rows)?;
-            self.walk(&le_f32(rows), m, chunk_p0, None)?;
-            if let Some(d) = &self.dormant {
-                d.note_prefill_chunk(chunk_p0, m);
+            if by_tok {
+                self.ensure_cow_writable(chunk_p0, chunk_p0 + m)?;
+                let dst = self.rows.core.resid[0].range(0, m * h * F32)?;
+                let tail = self.tail.as_ref().expect("checked tail");
+                tail.gather_chunk_rows(&self.ctx, &self.stream, &tokens[cur..cur + m], h, dst)?;
+                if self.at_step_position(m) {
+                    let params = StepParams::new(0, chunk_p0 as i32)?;
+                    self.params
+                        .write_at_enqueue(&self.stream, 0, &params.to_bytes())?;
+                }
+                self.visits(m, chunk_p0, None)?;
+            } else {
+                let slice = &embed_rows[cur * h..(cur + m) * h];
+                self.walk(&le_f32(slice), m, chunk_p0, None)?;
+                if let Some(d) = &self.dormant {
+                    d.note_prefill_chunk(chunk_p0, m);
+                }
             }
+            cur += m;
         }
         let (c, d) = (self.active_cow.as_mut(), self.dormant.as_deref());
         if super::seal_prefill_cow_dormant_opt(
