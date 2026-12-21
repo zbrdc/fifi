@@ -3589,11 +3589,16 @@ fn read_inner_on(
     let recycle: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
     let root = &shared.root;
     let mut failure: Option<DiskMiss> = None;
+    let (primary, spare) = rings.split_at_mut(workers);
+    let mut spare_iter = spare.iter_mut();
     std::thread::scope(|scope| {
-        for ring in rings.iter_mut().take(workers) {
+        for ring in primary {
+            let prefetch = spare_iter.next();
             let tx = tx.clone();
             let (next, stop, recycle) = (&next, &stop, &recycle);
-            scope.spawn(move || read_objects(root, deps, ring, next, stop, cancel, &tx, recycle));
+            scope.spawn(move || {
+                read_objects(root, deps, ring, prefetch, next, stop, cancel, &tx, recycle)
+            });
         }
         drop(tx);
         for piece in rx {
@@ -4089,6 +4094,7 @@ fn read_objects(
     root: &DiskRoot,
     deps: &[disk_store::Dependency],
     ring: &mut ODirectRing,
+    mut prefetch_ring: Option<&mut ODirectRing>,
     next: &AtomicUsize,
     stop: &AtomicBool,
     cancel: Option<&AtomicBool>,
@@ -4106,11 +4112,19 @@ fn read_objects(
         let outcome = match ring.acquire() {
             None => Err(DiskMiss::Refused("the read ring is busy".into())),
             Some(slot) => {
-                let outcome = disk_store::read_object_verified(
+                let mut prefetch_slot = if deps[index].file_bytes >= 1 << 20 {
+                    prefetch_ring
+                        .as_deref_mut()
+                        .and_then(|pr| pr.acquire().map(|ps| (pr, ps)))
+                } else {
+                    None
+                };
+                let outcome = disk_store::read_object_verified_pipelined(
                     root,
                     &deps[index],
                     ring,
                     slot,
+                    prefetch_slot.as_mut().map(|(pr, ps)| (&mut **pr, *ps)),
                     &mut |offset, bytes| {
                         if stop.load(Ordering::Relaxed)
                             || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
@@ -4136,6 +4150,9 @@ fn read_objects(
                             .map_err(|_| DiskMiss::Refused("the reader's consumer is gone".into()))
                     },
                 );
+                if let Some((pr, ps)) = prefetch_slot {
+                    let _ = pr.abandon(ps);
+                }
                 let _ = ring.abandon(slot);
                 outcome
             }

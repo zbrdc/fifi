@@ -1527,6 +1527,19 @@ pub(crate) fn read_object_verified(
     slot: Slot,
     sink: &mut ChunkSink<'_>,
 ) -> Result<(), DiskMiss> {
+    read_object_verified_pipelined(root, dep, ring, slot, None, sink)
+}
+
+/// Like [`read_object_verified`], optionally double-buffering `stage_span` across a second
+/// ring slot so the next chunk's `O_DIRECT` read overlaps with SHA-256, CRC32C, and `sink`.
+pub(crate) fn read_object_verified_pipelined(
+    root: &DiskRoot,
+    dep: &Dependency,
+    ring: &mut ODirectRing,
+    slot: Slot,
+    prefetch: Option<(&mut ODirectRing, Slot)>,
+    sink: &mut ChunkSink<'_>,
+) -> Result<(), DiskMiss> {
     // Same re-assertion as read_unverified_span: the parser's cap does
     // not bind a hand-built Dependency.
     if dep.file_bytes == 0 || dep.file_bytes > OBJECT_BYTE_MAX {
@@ -1549,7 +1562,6 @@ pub(crate) fn read_object_verified(
     }
     let mut hasher = crate::digest::FastSha256::new();
     let mut crc_state = 0xffff_ffff;
-    let mut done: u64 = 0;
     // Overlap SHA-256 against CRC32C and the caller sink on chunks >= 1 MiB
     // so the object's read verification tracks the single-core SHA-256 ceiling
     // instead of the serial sum of SHA-256 + CRC32C + sink copy.
@@ -1557,42 +1569,107 @@ pub(crate) fn read_object_verified(
     // An aligned span can be up to SECTOR bytes longer than the wanted
     // bytes (round-down at the front, round-up at the back), so every
     // chunk must leave one sector of headroom inside the slot.
-    let chunk = ring.slot_span().saturating_sub(SECTOR);
+    let min_span = match prefetch.as_ref() {
+        Some((p_ring, _)) => ring.slot_span().min(p_ring.slot_span()),
+        None => ring.slot_span(),
+    };
+    let chunk = min_span.saturating_sub(SECTOR);
     if chunk == 0 {
         return Err(DiskMiss::Refused(format!(
-            "the {}-byte slot span cannot stage a sector-aligned read",
-            ring.slot_span()
+            "the {min_span}-byte slot span cannot stage a sector-aligned read"
         )));
     }
-    while done < dep.file_bytes {
-        let want = (dep.file_bytes - done).min(chunk);
-        let in_slot = ring
-            .stage_span(&file, done, want, slot, 0)
+    if let Some((p_ring, p_slot)) = prefetch
+        && dep.file_bytes >= PARALLEL_VERIFY_MIN_BYTES
+        && dep.file_bytes > chunk
+    {
+        let mut cur = (ring, slot);
+        let mut next = (p_ring, p_slot);
+        let mut done: u64 = 0;
+        let mut cur_want = (dep.file_bytes - done).min(chunk);
+        let mut cur_in_slot = cur
+            .0
+            .stage_span(&file, done, cur_want, cur.1, 0)
             .map_err(|e| DiskMiss::Refused(format!("ring stage: {e}")))?;
-        let window: &[u8] = ring
-            .slot_range(slot, in_slot, want)
-            .map_err(|e| corrupt(format!("ring window: {e}")))?;
-        if dep.file_bytes >= PARALLEL_VERIFY_MIN_BYTES && want >= PARALLEL_VERIFY_MIN_BYTES {
+        loop {
+            let window: &[u8] = cur
+                .0
+                .slot_range(cur.1, cur_in_slot, cur_want)
+                .map_err(|e| corrupt(format!("ring window: {e}")))?;
+            let next_done = done + cur_want;
+            let next_want = (dep.file_bytes - next_done).min(chunk);
             let mut sink_err = None;
-            std::thread::scope(|s| {
-                let sha_task = s.spawn(|| hasher.update(window));
+            let pref_res = if cur_want >= PARALLEL_VERIFY_MIN_BYTES || next_want > 0 {
+                let (nr, ns) = (&mut *next.0, next.1);
+                let pref = std::thread::scope(|s| {
+                    let sha_task = s.spawn(|| hasher.update(window));
+                    let pref_task = (next_want > 0)
+                        .then(|| s.spawn(|| nr.stage_span(&file, next_done, next_want, ns, 0)));
+                    crc_state = crc32c_resume(crc_state, window);
+                    if let Err(err) = sink(done, window) {
+                        sink_err = Some(err);
+                    }
+                    let pref_res = pref_task.map(std::thread::ScopedJoinHandle::join);
+                    let sha_res = sha_task.join();
+                    if let Err(payload) = sha_res {
+                        std::panic::resume_unwind(payload);
+                    }
+                    match pref_res {
+                        Some(Ok(res)) => Some(res),
+                        Some(Err(payload)) => std::panic::resume_unwind(payload),
+                        None => None,
+                    }
+                });
+                if let Some(err) = sink_err {
+                    return Err(err);
+                }
+                pref
+            } else {
+                hasher.update(window);
                 crc_state = crc32c_resume(crc_state, window);
-                if let Err(err) = sink(done, window) {
-                    sink_err = Some(err);
-                }
-                if let Err(payload) = sha_task.join() {
-                    std::panic::resume_unwind(payload);
-                }
-            });
-            if let Some(err) = sink_err {
-                return Err(err);
-            }
-        } else {
-            hasher.update(window);
-            crc_state = crc32c_resume(crc_state, window);
-            sink(done, window)?;
+                sink(done, window)?;
+                None
+            };
+            let Some(in_slot_res) = pref_res else {
+                break;
+            };
+            cur_in_slot = in_slot_res.map_err(|e| DiskMiss::Refused(format!("ring stage: {e}")))?;
+            done = next_done;
+            cur_want = next_want;
+            std::mem::swap(&mut cur, &mut next);
         }
-        done += want;
+    } else {
+        let mut done: u64 = 0;
+        while done < dep.file_bytes {
+            let want = (dep.file_bytes - done).min(chunk);
+            let in_slot = ring
+                .stage_span(&file, done, want, slot, 0)
+                .map_err(|e| DiskMiss::Refused(format!("ring stage: {e}")))?;
+            let window: &[u8] = ring
+                .slot_range(slot, in_slot, want)
+                .map_err(|e| corrupt(format!("ring window: {e}")))?;
+            if dep.file_bytes >= PARALLEL_VERIFY_MIN_BYTES && want >= PARALLEL_VERIFY_MIN_BYTES {
+                let mut sink_err = None;
+                std::thread::scope(|s| {
+                    let sha_task = s.spawn(|| hasher.update(window));
+                    crc_state = crc32c_resume(crc_state, window);
+                    if let Err(err) = sink(done, window) {
+                        sink_err = Some(err);
+                    }
+                    if let Err(payload) = sha_task.join() {
+                        std::panic::resume_unwind(payload);
+                    }
+                });
+                if let Some(err) = sink_err {
+                    return Err(err);
+                }
+            } else {
+                hasher.update(window);
+                crc_state = crc32c_resume(crc_state, window);
+                sink(done, window)?;
+            }
+            done += want;
+        }
     }
     let crc_ok = (crc32c_resume(crc_state, &[]) ^ 0xffff_ffff) == u32::from_be_bytes(dep.crc32c.0);
     if hasher.finalize()[..] != dep.id.0 || !crc_ok {
@@ -1659,6 +1736,7 @@ impl ObjectWriter {
         if bytes.len() >= PARALLEL_WRITE_MIN_BYTES {
             let hasher = &mut self.hasher;
             let crc_in = self.crc;
+            self.failed = true;
             let (write_res, next_crc) = std::thread::scope(|s| {
                 let sha_task = s.spawn(|| hasher.update(bytes));
                 let crc_task = s.spawn(|| crc32c_resume(crc_in, bytes));
@@ -1675,9 +1753,9 @@ impl ObjectWriter {
                 (write_res, next_crc)
             });
             if let Err(e) = write_res {
-                self.failed = true;
                 return Err(DiskMiss::Refused(format!("staging write: {e}")));
             }
+            self.failed = false;
             self.crc = next_crc;
             self.len += bytes.len() as u64;
             return Ok(());
@@ -2971,6 +3049,74 @@ mod tests {
                 .next()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn read_object_verified_pipelined_matches_single_ring_and_detects_corrupt_or_sink_err() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = DiskRoot::open_or_create(&dir.path().join("kv"), scope(), engine()).unwrap();
+        let len = 3 * 1024 * 1024 + 777;
+        let mut data: Vec<u8> = (0..len).map(|i| ((i * 41 + 19) & 0xff) as u8).collect();
+        let mut writer = root.begin_object().unwrap();
+        writer.write(&data).unwrap();
+        let dep = writer.finish(&root).unwrap();
+
+        let span = (1024 * 1024) + SECTOR as usize;
+        let make_ring = || {
+            ODirectRing::new(
+                NonZeroUsize::new(1).unwrap(),
+                NonZeroU64::new(span as u64).unwrap(),
+                pinned(span),
+            )
+            .unwrap()
+        };
+        let mut r1 = make_ring();
+        let mut r2 = make_ring();
+        let s1 = r1.acquire().unwrap();
+        let s2 = r2.acquire().unwrap();
+
+        let mut out = vec![0u8; len];
+        read_object_verified_pipelined(
+            &root,
+            &dep,
+            &mut r1,
+            s1,
+            Some((&mut r2, s2)),
+            &mut |off, bytes| {
+                let start = off as usize;
+                out[start..start + bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(out, data);
+
+        // Sink error aborts cleanly mid-stream without panic or stuck ring.
+        let err = read_object_verified_pipelined(
+            &root,
+            &dep,
+            &mut r1,
+            s1,
+            Some((&mut r2, s2)),
+            &mut |_, _| Err(DiskMiss::Refused("stop".into())),
+        );
+        assert!(matches!(err, Err(DiskMiss::Refused(_))));
+
+        // Corrupt byte is caught on the pipelined path.
+        data[2 * 1024 * 1024 + 33] ^= 0x80;
+        std::fs::write(root.object_path(&dep.id), &data).unwrap();
+        let err = read_object_verified_pipelined(
+            &root,
+            &dep,
+            &mut r1,
+            s1,
+            Some((&mut r2, s2)),
+            &mut |_, _| Ok(()),
+        );
+        assert!(matches!(err, Err(DiskMiss::Corrupt(_))));
+
+        let _ = r1.abandon(s1);
+        let _ = r2.abandon(s2);
     }
 
     #[test]
