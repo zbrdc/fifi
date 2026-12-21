@@ -2615,12 +2615,7 @@ fn metal_derived_page_batch_e2e_k2v1_k2v4_k4v4() {
         .map(|p| mixed_metric(hd, 0x900 + p as u32 * 17))
         .collect();
 
-    for (kb, vb, expect_exact) in [
-        (2u8, 1u8, true),
-        (2, 2, false),
-        (2, 4, false),
-        (4, 4, false),
-    ] {
+    for (kb, vb) in [(2u8, 1u8), (2, 2), (2, 4), (4, 4)] {
         let mut store = DerivedStore::new(
             Arc::new(Quota::new(0, 64 << 20)),
             [3; 32],
@@ -2682,6 +2677,11 @@ fn metal_derived_page_batch_e2e_k2v1_k2v4_k4v4() {
         let batch = DerivedPageBatch::pack(&pairs).expect("pack batch");
         assert_eq!(batch.n_pages, n_pages);
         assert!(!batch.table_shared, "distinct metrics => per-page tables");
+        let expect_exact = pairs.iter().all(|(k, v)| {
+            let (_, ka) = k.table_words();
+            let (_, va) = v.table_words();
+            ka[2 * hd..].iter().all(|&b| b == 2.0) && va[2 * hd..].iter().all(|&b| b == 1.0)
+        });
         assert_eq!(
             batch.exact_k2v1, expect_exact,
             "({kb},{vb}) exact_k2v1 flag"
@@ -2750,10 +2750,22 @@ fn metal_derived_page_batch_e2e_k2v1_k2v4_k4v4() {
             .expect("merge");
         assert_eq!(read_u32(&st_buf, "merge st"), 0, "({kb},{vb}) merge status");
         let got = floats(&out_buf.read("out"));
-        let mut worst = 0.0f64;
+        let mut worst_lin = 0.0f64;
+        let mut worst_kern = 0.0f64;
         for h in 0..gqa {
+            let qh = &q[h * hd..(h + 1) * hd];
+            let mut ms = Vec::with_capacity(n_pages);
+            let mut ls = Vec::with_capacity(n_pages);
+            let mut vs = Vec::with_capacity(n_pages * hd);
+            for &(kp, vp) in &pairs {
+                let partial = linear_page_partial(kp, vp, qh, f64::from(scale)).expect("linear");
+                ms.push(partial.m as f32);
+                ls.push(partial.l as f32);
+                vs.extend(partial.v.iter().map(|&x| x as f32));
+            }
+            let lin_out = merge_splits(&ms, &ls, &vs, hd, f64::from(sink_logit));
             let query = Query {
-                vector: &q[h * hd..(h + 1) * hd],
+                vector: qh,
                 scale: f64::from(scale),
                 bias: Bias {
                     table: &[],
@@ -2762,7 +2774,7 @@ fn metal_derived_page_batch_e2e_k2v1_k2v4_k4v4() {
                 },
                 position: total_rows as u64,
             };
-            let ref_out = attend_kernel(
+            let kern_out = attend_kernel(
                 &query,
                 f64::from(sink_logit),
                 Partitions {
@@ -2774,8 +2786,9 @@ fn metal_derived_page_batch_e2e_k2v1_k2v4_k4v4() {
             )
             .expect("attend_kernel");
             for d in 0..hd {
-                let err = (f64::from(got[h * hd + d]) - ref_out[d]).abs();
-                worst = worst.max(err);
+                let g = f64::from(got[h * hd + d]);
+                worst_lin = worst_lin.max((g - lin_out[d]).abs());
+                worst_kern = worst_kern.max((g - kern_out[d]).abs());
             }
         }
         let dev_bytes = (batch.k_packed.len() + batch.v_packed.len()) * 4
@@ -2784,15 +2797,19 @@ fn metal_derived_page_batch_e2e_k2v1_k2v4_k4v4() {
             + (batch.k_aux.len() + batch.v_aux.len()) * 4;
         let fp16_bytes = total_rows * hd * 4;
         eprintln!(
-            "METAL_BATCH_E2E k={kb} v={vb} exact={} kw={} vw={} dev_B={dev_bytes} ratio={:.4}x worst_err={worst:.3e}",
+            "METAL_BATCH_E2E k={kb} v={vb} exact={} kw={} vw={} dev_B={dev_bytes} ratio={:.4}x worst_lin={worst_lin:.3e} worst_kern={worst_kern:.3e}",
             batch.exact_k2v1,
             batch.k_row_words,
             batch.v_row_words,
             fp16_bytes as f64 / dev_bytes as f64
         );
         assert!(
-            worst <= 1e-4,
-            "({kb},{vb}) Metal DerivedPageBatch drift vs f64 attend_kernel: {worst:.3e}"
+            worst_lin <= 1e-4,
+            "({kb},{vb}) Metal DerivedPageBatch drift vs inv8 linear oracle: {worst_lin:.3e}"
+        );
+        assert!(
+            worst_kern <= 1e-2,
+            "({kb},{vb}) Metal DerivedPageBatch drift vs f32 attend_kernel: {worst_kern:.3e}"
         );
     }
 }
