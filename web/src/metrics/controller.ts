@@ -22,7 +22,7 @@ import { Diagnostics, type MetricsDiagnostics, type MetricsState } from "./diagn
 import { parseExposition } from "./parse.js";
 import type { MetricsEvent } from "./observer.js";
 import { MetricsPoller, type FailureKind, type ScrapeText } from "./poller.js";
-import { buildStatusModel, rangeOf, type RangeId } from "./status-model.js";
+import { buildStatusModel, rangeOf, type RangeId, type StatusInput } from "./status-model.js";
 import { StatusBar } from "./statusbar.js";
 import { SeriesStore } from "./store.js";
 
@@ -46,7 +46,8 @@ export interface MetricsControllerOptions {
  *  route, and a new server build cannot fix a refused key. */
 export type RetryReason = "credentials" | "server" | "explicit";
 
-/** Families the status bar reads. History is retained for these only. */
+/** Families the status bar and the Monitor's metrics tab read. History is
+ *  retained for these only. */
 const WATCHED = [
   "fifi_serving_decode_tokens_total",
   "fifi_serving_prefill_tokens_total",
@@ -56,11 +57,42 @@ const WATCHED = [
   "fifi_sched_rejected_total",
   "fifi_sched_deferred_total",
   "fifi_gpu_power_watts",
+  // The engine groups of the metrics tab.
+  "fifi_sched_max_window",
+  "fifi_sched_preempted_recompute_total",
+  "fifi_sched_preempted_swap_total",
+  "fifi_honeycomb_shared_disk_kv_used_bytes",
+  "fifi_honeycomb_live_allocated_cells",
+  "fifi_honeycomb_block_writes_total",
+  "fifi_honeycomb_block_dedup_reused_total",
+  "fifi_dormant_hot_kv_bytes",
+  "fifi_dormant_dense_kv_bytes",
+  "fifi_dormant_recall_us_p50",
+  "fifi_dormant_recall_us_p95",
+  "fifi_dormant_recall_us_p99",
+  "fifi_dormant_blocks_promoted_total",
+  "fifi_dormant_blocks_demoted_total",
+  "fifi_dormant_nvme_read_bytes_total",
+  "fifi_moe_heat_unique_decode_experts_pct",
+  "fifi_moe_heat_unique_prefill_experts_pct",
+  "fifi_moe_heat_expert_bytes",
+  "fifi_moe_heat_gpu_graph_captures_total",
+  "fifi_moe_heat_gpu_graph_replays_total",
+  "fifi_moe_evict_total_experts",
+  "fifi_moe_evict_graph_invalidations_total",
+  "fifi_gpu_utilization_ratio",
+  "fifi_gpu_memory_used_bytes",
+  "fifi_gpu_temperature_celsius",
+  "fifi_gpu_clock_graphics_mhz",
+  "fifi_gpu_power_limit_watts",
+  "fifi_gpu_energy_joules_total",
 ];
 
 /** One hour of samples at the shortest interval, plus a small margin. */
 const CAPACITY = 732;
-const MAX_SERIES = 256;
+/** Room for the watched families over a few engines and GPUs; the store
+ *  drops series beyond this and says so rather than showing a partial total. */
+const MAX_SERIES = 512;
 const TTL_MS = 3_660_000;
 /** A scrape larger than this is refused while it is being read. */
 const MAX_SCRAPE_BYTES = 4 * 1024 * 1024;
@@ -104,6 +136,7 @@ export class MetricsController {
   /** Set when the tab is hidden; cleared by the next successful scrape. */
   private paused = false;
   private announced: string | null = null;
+  private readonly listeners = new Set<() => void>();
   private freshTimer: number | null = null;
 
   constructor(options: MetricsControllerOptions) {
@@ -364,15 +397,42 @@ export class MetricsController {
     return at - success > this.staleAfterMs() ? "stale" : "live";
   }
 
+  /** The readings a second view draws from: the same store, range and
+   *  state the status bar is showing. */
+  readInput(): StatusInput {
+    const at = this.now();
+    const state = this.currentState(at);
+    return {
+      store: this.store,
+      nowMs: at,
+      range: rangeOf(this.range).id,
+      staleAfterMs: this.staleAfterMs(),
+      state,
+      stateDetail: this.detailFor(state),
+      lastSuccessAt: this.diag.lastSuccessAt,
+    };
+  }
+
+  /** Called after every repaint, so a second view follows the same readings. */
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private detailFor(state: MetricsState): string | null {
+    return state === "interrupted" && this.lastFailure === null
+      ? "tab was hidden"
+      : state === "unavailable" || state === "live" || state === "stale" || state === "interrupted"
+        ? this.lastFailure
+        : null;
+  }
+
   private render(at: number, kind: RenderKind): void {
     const t0 = performance.now();
     const state = this.currentState(at);
-    const detail =
-      state === "interrupted" && this.lastFailure === null
-        ? "tab was hidden"
-        : state === "unavailable" || state === "live" || state === "stale" || state === "interrupted"
-          ? this.lastFailure
-          : null;
+    const detail = this.detailFor(state);
     const model = buildStatusModel({
       store: this.store,
       nowMs: at,
@@ -399,5 +459,6 @@ export class MetricsController {
       this.announced = state;
       if (state !== "live" && state !== "starting" && state !== "off") this.announce("Metrics: " + model.stateText);
     }
+    for (const listener of this.listeners) listener();
   }
 }

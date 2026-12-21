@@ -3,7 +3,7 @@
  * live telemetry, inline authentication, the model picker, and the chat list.
  */
 
-import { ApiError, createWebSession, deleteWebSession, listRecentRequests, type Model, type RecentRequest } from "./api";
+import { ApiError, createWebSession, deleteWebSession, listRecentRequests, type Model } from "./api";
 import { AboutView, applyTheme } from "./about";
 import { keyOutcomeFor } from "./keynote";
 import { ChatView } from "./chat";
@@ -11,7 +11,7 @@ import { Inspector } from "./inspector";
 import type { MonitorInspectTarget } from "./monitor";
 import { MetricsController } from "./metrics/controller";
 import { MetricsPoller } from "./metrics/poller";
-import { RequestBoard, parseBoardText, type BoardSnapshot } from "./requests/board";
+import { RequestBoard, parseBoardText } from "./requests/board";
 import { SelectionStore } from "./selection";
 import {
   EMPTY_SNAPSHOT,
@@ -452,6 +452,15 @@ function main(): void {
   // the reader pressing Retry.
   let lastAuthOk: boolean | null = null;
   let lastServerVersion: string | null = null;
+  // Monitor's Metrics tab collects on its own account, so it works with
+  // the status bar switched off; the bar stays hidden unless it is wanted.
+  let metricsTabOpen = false;
+
+  function applyMetrics(): void {
+    const wantBar = loadSettings().statusBar && !statusBarOff;
+    metrics.setEnabled(wantBar || metricsTabOpen);
+    statusBarHost.hidden = !wantBar;
+  }
 
   function syncStatusBarToggle(): void {
     statusBarToggle.setAttribute("aria-pressed", String(loadSettings().statusBar && !statusBarOff));
@@ -1067,6 +1076,14 @@ function main(): void {
   const monitor = new MonitorView(el<HTMLElement>("view-monitor"), {
     selection,
     onInspectRequest: inspectFromMonitor,
+    metrics: {
+      read: () => metrics.readInput(),
+      subscribe: (listener) => metrics.subscribe(listener),
+      setTabOpen: (open) => {
+        metricsTabOpen = open;
+        applyMetrics();
+      },
+    },
   });
   const modelsView = new ModelsView(views.models, {
     onInspectEngine: (id) => {
@@ -1114,6 +1131,10 @@ function main(): void {
     }
     if (hash === "monitor/events") {
       showView("monitor", "events");
+      return;
+    }
+    if (hash === "monitor/metrics") {
+      showView("monitor", "metrics");
       return;
     }
     if (hash === "monitor") {
@@ -1168,7 +1189,7 @@ function main(): void {
   onSettingsChange((settings) => {
     applyTheme(settings.theme);
     syncThemeButtons(settings.theme);
-    metrics.setEnabled(settings.statusBar && !statusBarOff);
+    applyMetrics();
     metrics.setRange(settings.statusRange);
     metrics.setIntervalSec(settings.metricsIntervalSec);
     syncStatusBarToggle();

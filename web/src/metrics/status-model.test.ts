@@ -2,7 +2,7 @@ import { test } from "node:test";
 import { deepStrictEqual, ok, strictEqual } from "node:assert";
 import { parseExposition } from "./parse.js";
 import { gapSparkArea, gapSparkPath, valueRange } from "./sparkline.js";
-import { buildStatusModel, DEFAULT_RANGE, formatAge, RANGES, rangeOf, type StatusInput } from "./status-model.js";
+import { buildEngineGroups, buildStatusModel, DEFAULT_RANGE, formatAge, RANGES, rangeOf, type StatusInput } from "./status-model.js";
 import { SeriesStore } from "./store.js";
 import { family, sampleLine, scrape } from "./test-support.js";
 
@@ -717,4 +717,43 @@ test("ranges and ages are formatted", () => {
   strictEqual(formatAge(3000), "3 s");
   strictEqual(formatAge(120_000), "2 min");
   strictEqual(formatAge(5_400_000), "1.5 h");
+});
+
+test("engine groups: a family the server does not publish leaves no row", () => {
+  const s = new SeriesStore({ capacity: 732, ttlMs: 3_600_000, maxSeries: 256 });
+  s.watch("fifi_gpu_temperature_celsius");
+  feed(
+    s,
+    scrape(
+      family("fifi_gpu_temperature_celsius", "gauge", [
+        sampleLine("fifi_gpu_temperature_celsius", 61, { gpu_uuid: "GPU-1234-abcd" }),
+        sampleLine("fifi_gpu_temperature_celsius", 71, { gpu_uuid: "GPU-5678-efgh" }),
+      ])
+    ),
+    1000
+  );
+  const groups = buildEngineGroups(input(s, 1000));
+  const gpu = groups.find((group) => group.id === "gpu");
+  // The hottest GPU, not the sum of both.
+  strictEqual(gpu?.facts.find((fact) => fact.id === "gpu-temp")?.value, "71 °C");
+  strictEqual(gpu?.facts.some((fact) => fact.id === "gpu-clock"), false);
+  strictEqual(groups.find((group) => group.id === "moe")?.facts.length, 0);
+});
+
+test("engine groups: a stopped poll shows no figure", () => {
+  const s = new SeriesStore({ capacity: 732, ttlMs: 3_600_000, maxSeries: 256 });
+  s.watch("fifi_moe_heat_expert_bytes");
+  feed(
+    s,
+    scrape(
+      family("fifi_moe_heat_expert_bytes", "gauge", [
+        sampleLine("fifi_moe_heat_expert_bytes", 8 * 2 ** 30, { engine: "e1" }),
+      ])
+    ),
+    1000
+  );
+  const fact = buildEngineGroups(input(s, 1000, { state: "unauthorized" }))
+    .find((group) => group.id === "moe")
+    ?.facts.find((entry) => entry.id === "expert-bytes");
+  strictEqual(fact?.value, "—");
 });

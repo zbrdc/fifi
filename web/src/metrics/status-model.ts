@@ -21,7 +21,7 @@
  * Pure and DOM-free.
  */
 
-import { formatTokens } from "../format.js";
+import { formatBytes, formatTokens } from "../format.js";
 import type { MetricsState } from "./diagnostics.js";
 import { labelValue } from "./parse.js";
 import {
@@ -29,10 +29,12 @@ import {
   DROPPED_WINDOW_MS,
   gaugePoints,
   isCurrent,
+  latestEach,
   latestSum,
   ratePoints,
   type RateReason,
   type ReadContext,
+  type Reduce,
 } from "./query.js";
 import { valueRange } from "./sparkline.js";
 import type { SeriesStore } from "./store.js";
@@ -538,6 +540,285 @@ function powerFact(input: StatusInput, range: RangeOption): StatusFact | null {
     trendTo: to,
     trendLabel: trendLabel("GPU power", "W", range, points.values, power.overflow ? OVER_CAPACITY : null, scope),
   };
+}
+
+/** How a gauge fact writes its latest reading. */
+type GaugeUnit = "count" | "bytes" | "ratio" | "percent" | "us" | "mhz" | "celsius" | "watts";
+
+function formatGauge(value: number, unit: GaugeUnit): string {
+  switch (unit) {
+    case "bytes":
+      return formatBytes(value);
+    case "ratio":
+      return Math.round(value * 100) + "%";
+    case "percent":
+      return Math.round(value) + "%";
+    case "us":
+      return value >= 1000 ? (value / 1000).toFixed(1) + " ms" : Math.round(value) + " µs";
+    case "mhz":
+      return Math.round(value) + " MHz";
+    case "celsius":
+      return Math.round(value) + " °C";
+    case "watts":
+      return Math.round(value) + " W";
+    case "count":
+      return String(Math.round(value));
+  }
+}
+
+/** The latest reading of a family reduced over its series. The sum
+ *  reading carries the bookkeeping (absent series, overflow, dropped);
+ *  a max or mean is taken over the series that reading covers. */
+function latestReduced(
+  store: SeriesStore,
+  family: string,
+  ctx: ReadContext,
+  reduce: Reduce
+): { value: number | null; series: number; absent: number; dropped: number; overflow: boolean } {
+  const sum = latestSum(store, family, {}, ctx);
+  if (sum.overflow || sum.value === null) {
+    return { value: null, series: sum.series, absent: sum.absent, dropped: sum.dropped, overflow: sum.overflow };
+  }
+  if (reduce === "sum") {
+    return { value: sum.value, series: sum.series, absent: sum.absent, dropped: sum.dropped, overflow: false };
+  }
+  const values = latestEach(store, family, {}, ctx).map((reading) => reading.value);
+  if (values.length === 0) {
+    return { value: null, series: sum.series, absent: sum.absent, dropped: sum.dropped, overflow: false };
+  }
+  const total = values.reduce((acc, value) => acc + value, 0);
+  const value = reduce === "max" ? Math.max(...values) : reduce === "min" ? Math.min(...values) : total / values.length;
+  return { value, series: sum.series, absent: sum.absent, dropped: sum.dropped, overflow: false };
+}
+
+/** A gauge family: its latest reading over its series, and its trend. */
+function gaugeFact(
+  input: StatusInput,
+  range: RangeOption,
+  spec: {
+    id: string;
+    label: string;
+    family: string;
+    unit: GaugeUnit;
+    reduce?: Reduce;
+    scopeLabel?: string;
+    note?: string;
+  }
+): StatusFact | null {
+  const { store } = input;
+  if (!published(store, spec.family)) return null;
+  const ctx: ReadContext = { nowMs: input.nowMs, staleAfterMs: input.staleAfterMs };
+  const scopeLabel = spec.scopeLabel ?? "engine";
+  const reduce = spec.reduce ?? "sum";
+  const to = input.nowMs;
+  const from = to - range.ms;
+  const reading = latestReduced(store, spec.family, ctx, reduce);
+  const points = gaugePoints(store, spec.family, {}, from, to, MAX_POINTS, reduce, { label: scopeLabel, alsoKnown: [] });
+  const scope = scopeOf(store, spec.family, [], scopeLabel, ctx);
+  const available = reading.value !== null;
+  return {
+    id: spec.id,
+    label: spec.label,
+    value: available ? formatGauge(reading.value!, spec.unit) + scopeSuffix(scope) : "—",
+    detail: reading.overflow
+      ? OVER_CAPACITY
+      : joinDetail([
+          spec.note ?? null,
+          scopeDetail(scope, seriesText(reading.series)),
+          reading.absent > 0 ? reading.absent + " series without a current sample" : null,
+          droppedText(reading.dropped),
+        ]),
+    tone: available && reading.absent === 0 && !isPartial(scope) ? "normal" : "warn",
+    trend: points.values,
+    trendTimes: points.times,
+    trendFrom: from,
+    trendTo: to,
+    trendLabel: trendLabel(spec.label, spec.unit, range, points.values, reading.overflow ? OVER_CAPACITY : null, scope),
+  };
+}
+
+/** One titled block of facts on the Monitor's metrics tab. */
+export interface EngineGroup {
+  id: string;
+  title: string;
+  facts: StatusFact[];
+}
+
+/**
+ * The engine's own machinery as facts: scheduler pressure, KV residency,
+ * MoE expert residency, the GPU beyond power, and dormant KV recall.
+ * A family the server does not publish omits its fact, so a build
+ * without a feature shows no row for it rather than a zero.
+ */
+export function buildEngineGroups(input: StatusInput): EngineGroup[] {
+  const range = rangeOf(input.range);
+  const terminal = TERMINAL_STATES.includes(input.state);
+  const group = (id: string, title: string, facts: Array<StatusFact | null>): EngineGroup => {
+    const present = facts.filter((fact): fact is StatusFact => fact !== null);
+    return { id, title, facts: terminal ? present.map(stopped) : present };
+  };
+  const rate = (id: string, label: string, family: string, unit: string, note: string): StatusFact | null =>
+    rateFact(input, range, { id, label, family, unit, note });
+  return [
+    group("scheduler", "Scheduler", [
+      gaugeFact(input, range, {
+        id: "max-window",
+        label: "Max window",
+        family: "fifi_sched_max_window",
+        unit: "count",
+        reduce: "max",
+        note: "largest window over the engines",
+      }),
+      rate("deferred", "Deferred", "fifi_sched_deferred_total", "/s", "requests deferred by admission"),
+      rate("rejected", "Rejected", "fifi_sched_rejected_total", "/s", "requests refused by admission"),
+      rate(
+        "preempted-recompute",
+        "Preempted (recompute)",
+        "fifi_sched_preempted_recompute_total",
+        "/s",
+        "sessions preempted and recomputed"
+      ),
+      rate("preempted-swap", "Preempted (swap)", "fifi_sched_preempted_swap_total", "/s", "sessions swapped out"),
+    ]),
+    group("kv", "Prefix & KV residency", [
+      gaugeFact(input, range, {
+        id: "shared-disk-kv",
+        label: "Shared-disk KV",
+        family: "fifi_honeycomb_shared_disk_kv_used_bytes",
+        unit: "bytes",
+      }),
+      gaugeFact(input, range, {
+        id: "dormant-hot-kv",
+        label: "Hot KV",
+        family: "fifi_dormant_hot_kv_bytes",
+        unit: "bytes",
+      }),
+      gaugeFact(input, range, {
+        id: "dormant-dense-kv",
+        label: "Dense KV",
+        family: "fifi_dormant_dense_kv_bytes",
+        unit: "bytes",
+      }),
+      gaugeFact(input, range, {
+        id: "honeycomb-cells",
+        label: "Live cells",
+        family: "fifi_honeycomb_live_allocated_cells",
+        unit: "count",
+      }),
+      rate("block-writes", "Block writes", "fifi_honeycomb_block_writes_total", "/s", "blocks written to backing"),
+      rate(
+        "block-dedup",
+        "Blocks reused",
+        "fifi_honeycomb_block_dedup_reused_total",
+        "/s",
+        "blocks served by deduplication instead of a write"
+      ),
+    ]),
+    group("moe", "MoE experts", [
+      gaugeFact(input, range, {
+        id: "decode-experts",
+        label: "Unique decode experts",
+        family: "fifi_moe_heat_unique_decode_experts_pct",
+        unit: "percent",
+        reduce: "mean",
+      }),
+      gaugeFact(input, range, {
+        id: "prefill-experts",
+        label: "Unique prefill experts",
+        family: "fifi_moe_heat_unique_prefill_experts_pct",
+        unit: "percent",
+        reduce: "mean",
+      }),
+      gaugeFact(input, range, {
+        id: "expert-bytes",
+        label: "Expert bytes",
+        family: "fifi_moe_heat_expert_bytes",
+        unit: "bytes",
+      }),
+      gaugeFact(input, range, {
+        id: "evicted-experts",
+        label: "Evicted experts",
+        family: "fifi_moe_evict_total_experts",
+        unit: "count",
+      }),
+      rate("graph-captures", "Graph captures", "fifi_moe_heat_gpu_graph_captures_total", "/s", "graphs captured"),
+      rate("graph-replays", "Graph replays", "fifi_moe_heat_gpu_graph_replays_total", "/s", "graphs replayed"),
+      rate(
+        "graph-invalidations",
+        "Graph invalidations",
+        "fifi_moe_evict_graph_invalidations_total",
+        "/s",
+        "graphs invalidated by eviction"
+      ),
+    ]),
+    group("gpu", "GPU", [
+      gaugeFact(input, range, {
+        id: "gpu-util",
+        label: "Utilisation",
+        family: "fifi_gpu_utilization_ratio",
+        unit: "ratio",
+        reduce: "mean",
+        scopeLabel: "gpu_uuid",
+      }),
+      gaugeFact(input, range, {
+        id: "gpu-memory",
+        label: "Memory used",
+        family: "fifi_gpu_memory_used_bytes",
+        unit: "bytes",
+        scopeLabel: "gpu_uuid",
+      }),
+      gaugeFact(input, range, {
+        id: "gpu-temp",
+        label: "Temperature",
+        family: "fifi_gpu_temperature_celsius",
+        unit: "celsius",
+        reduce: "max",
+        scopeLabel: "gpu_uuid",
+      }),
+      gaugeFact(input, range, {
+        id: "gpu-clock",
+        label: "Graphics clock",
+        family: "fifi_gpu_clock_graphics_mhz",
+        unit: "mhz",
+        reduce: "mean",
+        scopeLabel: "gpu_uuid",
+      }),
+      gaugeFact(input, range, {
+        id: "gpu-power-limit",
+        label: "Power limit",
+        family: "fifi_gpu_power_limit_watts",
+        unit: "watts",
+        scopeLabel: "gpu_uuid",
+      }),
+      rate("gpu-energy", "Energy", "fifi_gpu_energy_joules_total", "W", "board energy drawn per second"),
+    ]),
+    group("dormant", "Dormant KV recall", [
+      gaugeFact(input, range, {
+        id: "recall-p50",
+        label: "Recall p50",
+        family: "fifi_dormant_recall_us_p50",
+        unit: "us",
+        reduce: "max",
+      }),
+      gaugeFact(input, range, {
+        id: "recall-p95",
+        label: "Recall p95",
+        family: "fifi_dormant_recall_us_p95",
+        unit: "us",
+        reduce: "max",
+      }),
+      gaugeFact(input, range, {
+        id: "recall-p99",
+        label: "Recall p99",
+        family: "fifi_dormant_recall_us_p99",
+        unit: "us",
+        reduce: "max",
+      }),
+      rate("promoted", "Blocks promoted", "fifi_dormant_blocks_promoted_total", "/s", "blocks recalled to hot"),
+      rate("demoted", "Blocks demoted", "fifi_dormant_blocks_demoted_total", "/s", "blocks parked"),
+      rate("nvme-read", "NVMe read", "fifi_dormant_nvme_read_bytes_total", "B/s", "bytes read from backing"),
+    ]),
+  ];
 }
 
 function stateText(input: StatusInput): string {

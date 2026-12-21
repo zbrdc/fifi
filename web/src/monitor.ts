@@ -32,6 +32,8 @@ import {
   type PanelData,
 } from "./panel";
 import { InternalsView } from "./internals";
+import { renderMetricsPanels } from "./metrics/panels";
+import type { StatusInput } from "./metrics/status-model";
 import type { SelectionStore } from "./selection";
 import { fixture as routingFixture } from "./internals.fixture";
 import { byteRate, cpuUtilization, groupSpeed, speedSummary } from "./speed";
@@ -49,8 +51,14 @@ export interface MonitorHooks {
   selection?: SelectionStore;
   /** The reader asked to inspect a request; the shell opens its inspector on it. */
   onInspectRequest?: (target: MonitorInspectTarget) => void;
+  /** The metrics readings the Metrics tab draws, and the shell's notice that the tab is open. */
+  metrics?: {
+    read: () => StatusInput;
+    subscribe: (listener: () => void) => () => void;
+    setTabOpen?: (open: boolean) => void;
+  };
 }
-export type MonitorTab = "overview" | "requests" | "events" | "routing";
+export type MonitorTab = "overview" | "requests" | "events" | "routing" | "metrics";
 type RateGroup = "model" | "engine" | "session";
 type OutcomeFilter = "all" | "ok" | "error" | "cancelled";
 type LogFilter = "all" | "errors" | "engine" | "downloads";
@@ -154,6 +162,9 @@ export class MonitorView {
     // The engine a row marks follows the shell's selection, wherever it was made.
     this.hooks.selection?.subscribe(() => {
       if (this.activeTab === "overview") this.render();
+    });
+    this.hooks.metrics?.subscribe(() => {
+      if (this.activeTab === "metrics") this.render();
     });
     this.routingHost.className = "monitor-routing-pane";
     this.routingView = new InternalsView(this.routingHost, routingFixture);
@@ -311,6 +322,7 @@ export class MonitorView {
     this.activeTab = tab;
     if (tab === "routing") this.routingView.activate();
     else this.routingView.deactivate();
+    this.hooks.metrics?.setTabOpen?.(tab === "metrics");
     this.render();
   }
 
@@ -649,6 +661,7 @@ export class MonitorView {
         danger: logErrors > 0,
       },
       { id: "routing", label: "MoE routing" },
+      { id: "metrics", label: "Metrics" },
     ];
     for (const def of tabDefs) {
       const btn = document.createElement("button");
@@ -687,6 +700,17 @@ export class MonitorView {
       column.append(this.renderTrendsCard(), this.renderRatesCard(), this.renderRequestsCard());
     } else if (this.activeTab === "events") {
       column.append(this.renderLogCard());
+    } else if (this.activeTab === "metrics") {
+      const host = document.createElement("div");
+      host.className = "monitor-metrics-pane";
+      column.append(host);
+      if (this.hooks.metrics) renderMetricsPanels(host, this.hooks.metrics.read());
+      else {
+        const hint = document.createElement("p");
+        hint.className = "panel-hint";
+        hint.textContent = "Metrics are not wired into this page.";
+        host.append(hint);
+      }
     }
 
     const focused = document.activeElement;
