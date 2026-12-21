@@ -316,7 +316,7 @@ pub(crate) fn entry_layout(
             | PartKind::WindowValues => ObjectRole::Pages,
         });
     }
-    layout.stripe_large_fixed_state();
+    layout.stripe_large_objects();
     Ok(layout)
 }
 
@@ -598,7 +598,7 @@ pub(crate) fn entry_layout_framed(
             "framed layout bytes ({at}) differ from canonical snapshot bytes ({expected})"
         )));
     }
-    layout.stripe_large_fixed_state();
+    layout.stripe_large_objects();
     Ok(layout)
 }
 
@@ -731,7 +731,7 @@ pub(crate) fn entry_layout_framed_row_major(
             "framed row-major layout bytes ({at}) differ from canonical snapshot bytes ({expected})"
         )));
     }
-    layout.stripe_large_fixed_state();
+    layout.stripe_large_objects();
     Ok(layout)
 }
 

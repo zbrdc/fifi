@@ -91,9 +91,10 @@ const MANIFEST_DEPENDENCY_MAX: usize = 256;
 /// Default target frame height (in committed token rows) for chunked attention-layer objects.
 pub(crate) const DEFAULT_FRAME_ROWS: usize = 4_096;
 
-/// Target maximum byte size per `ObjectRole::FixedState` stripe so large monolithic recurrent
-/// state slabs split across parallel `FinishPool` writers and `extra_read_rings` readers instead
-/// of saturating one core's SHA-256 pipeline. Objects at or below this bound stay single objects.
+/// Target maximum byte size per striped `ObjectRole::FixedState` (balanced) or
+/// `ObjectRole::Pages` (prefix-stable head chunks) object so large monolithic slabs split across
+/// parallel `FinishPool` writers and `extra_read_rings` readers instead of saturating one core's
+/// SHA-256 pipeline. Objects at or below this bound stay single objects.
 pub(crate) const FIXED_STATE_STRIPE_BYTES: usize = 8 << 20;
 
 /// What one object of an entry holds, which is what the manifest names it by. The envelope fixes
@@ -238,21 +239,42 @@ impl SlabLayout {
         Ok(())
     }
 
-    /// Splits any `ObjectRole::FixedState` object larger than `FIXED_STATE_STRIPE_BYTES` into
-    /// balanced contiguous stripes while staying within `MANIFEST_DEPENDENCY_MAX` (`256`).
-    /// Existing `ObjectRole::FixedState` objects at or below `FIXED_STATE_STRIPE_BYTES` keep a
-    /// single object unchanged, and `Pages`/`PageChunk` entries stay in place after fixed state.
-    pub(crate) fn stripe_large_fixed_state(&mut self) {
-        self.stripe_large_fixed_state_with(FIXED_STATE_STRIPE_BYTES);
+    /// Splits oversized `ObjectRole::FixedState` (balanced) and `ObjectRole::Pages`
+    /// (prefix-stable fixed `FIXED_STATE_STRIPE_BYTES` chunks) objects while staying within
+    /// `MANIFEST_DEPENDENCY_MAX` (`256`).
+    ///
+    /// Pass 1 stripes `FixedState` first so fixed state is never starved of spare dependency
+    /// slots by later `Pages` layers; Pass 2 stripes `Pages` into fixed-size head chunks so
+    /// row-major / contiguous-prefix growth preserves bit-identical leading objects for
+    /// content-addressed deduplication while all layouts gain multi-worker verified NVMe reads.
+    /// `PageChunk` entries remain untouched.
+    pub(crate) fn stripe_large_objects(&mut self) {
+        self.stripe_large_objects_with(FIXED_STATE_STRIPE_BYTES);
     }
 
-    fn stripe_large_fixed_state_with(&mut self, max_stripe_bytes: usize) {
+    fn stripe_large_objects_with(&mut self, max_stripe_bytes: usize) {
         if max_stripe_bytes == 0 || self.objects.len() >= MANIFEST_DEPENDENCY_MAX {
             return;
         }
         let mut spare = MANIFEST_DEPENDENCY_MAX - self.objects.len();
-        let any_split = self.objects.iter().zip(&self.roles).any(|(runs, role)| {
-            matches!(role, ObjectRole::FixedState { .. })
+        // Pass 1: balanced striping for `FixedState` (fixed size across turns).
+        self.stripe_pass(max_stripe_bytes, &mut spare, false);
+        // Pass 2: prefix-stable fixed-size striping for `Pages` (growing across turns).
+        if spare > 0 {
+            self.stripe_pass(max_stripe_bytes, &mut spare, true);
+        }
+    }
+
+    fn stripe_pass(&mut self, max_stripe_bytes: usize, spare: &mut usize, pages_pass: bool) {
+        let matches_pass = |role: ObjectRole| {
+            if pages_pass {
+                matches!(role, ObjectRole::Pages)
+            } else {
+                matches!(role, ObjectRole::FixedState { .. })
+            }
+        };
+        let any_split = self.objects.iter().zip(&self.roles).any(|(runs, &role)| {
+            matches_pass(role)
                 && runs
                     .iter()
                     .try_fold(0usize, |acc, r| acc.checked_add(r.bytes))
@@ -267,26 +289,39 @@ impl SlabLayout {
             let total = runs
                 .iter()
                 .try_fold(0usize, |acc, r| acc.checked_add(r.bytes));
-            let Some(total) = total.filter(|&n| {
-                spare > 0 && matches!(role, ObjectRole::FixedState { .. }) && n > max_stripe_bytes
-            }) else {
+            let Some(total) =
+                total.filter(|&n| *spare > 0 && matches_pass(role) && n > max_stripe_bytes)
+            else {
                 self.objects.push(runs);
                 self.roles.push(role);
                 continue;
             };
-            let parts = total.div_ceil(max_stripe_bytes).min(spare + 1);
+            let parts = total.div_ceil(max_stripe_bytes).min(*spare + 1);
             if parts <= 1 {
                 self.objects.push(runs);
                 self.roles.push(role);
                 continue;
             }
-            spare -= parts - 1;
-            let base = total / parts;
-            let rem = total % parts;
+            *spare -= parts - 1;
+            let (base, rem) = (total / parts, total % parts);
             let mut run_idx = 0usize;
             let mut run_off = 0usize;
+            let mut remaining = total;
             for part in 0..parts {
-                let mut need = base + usize::from(part < rem);
+                let mut need = if pages_pass {
+                    // Fixed `max_stripe_bytes` head chunks keep byte boundaries stable on
+                    // contiguous-prefix growth; the final part absorbs any tail (including when
+                    // capped by `spare`).
+                    let chunk = if part + 1 == parts {
+                        remaining
+                    } else {
+                        max_stripe_bytes
+                    };
+                    remaining -= chunk;
+                    chunk
+                } else {
+                    base + usize::from(part < rem)
+                };
                 let mut stripe = Vec::new();
                 while need > 0 {
                     let run = runs[run_idx];
@@ -492,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn stripe_large_fixed_state_balances_stripes_and_respects_dep_cap() {
+    fn stripe_large_objects_balances_fixed_state_and_prefix_stripes_pages() {
         // Exactly at the threshold stays a single object.
         let mut exact = SlabLayout {
             objects: vec![vec![Run {
@@ -501,10 +536,11 @@ mod tests {
             }]],
             roles: vec![ObjectRole::FixedState { kind: "deltanet" }],
         };
-        exact.stripe_large_fixed_state();
+        exact.stripe_large_objects();
         assert_eq!(exact.object_bytes(), vec![FIXED_STATE_STRIPE_BYTES as u64]);
 
-        // 68,484,046 B (~65.31 MiB) splits into 9 balanced <= 8 MiB stripes.
+        // 68,484,046 B (~65.31 MiB) fixed state splits into 9 balanced <= 8 MiB stripes;
+        // 20 MiB Pages splits into prefix-stable [8 MiB, 8 MiB, 4 MiB].
         let mut q36 = SlabLayout {
             objects: vec![
                 vec![Run {
@@ -521,10 +557,10 @@ mod tests {
                 ObjectRole::Pages,
             ],
         };
-        q36.stripe_large_fixed_state();
+        q36.stripe_large_objects();
         let bytes = q36.object_bytes();
-        assert_eq!(bytes.len(), 10);
-        assert_eq!(bytes[9], 20 << 20);
+        assert_eq!(bytes.len(), 12);
+        assert_eq!(bytes[9..12], [8 << 20, 8 << 20, 4 << 20]);
         assert!(
             bytes[..9]
                 .iter()
@@ -535,7 +571,18 @@ mod tests {
             q36.roles[..9],
             [ObjectRole::FixedState { kind: "deltanet" }; 9]
         );
-        assert_eq!(q36.roles[9], ObjectRole::Pages);
+        assert_eq!(q36.roles[9..12], [ObjectRole::Pages; 3]);
+
+        // Growing Pages from 20 MiB -> 22 MiB preserves identical leading 8 MiB chunks.
+        let mut grown = SlabLayout {
+            objects: vec![vec![Run {
+                slab: 0,
+                bytes: 22 << 20,
+            }]],
+            roles: vec![ObjectRole::Pages],
+        };
+        grown.stripe_large_objects();
+        assert_eq!(grown.object_bytes(), vec![8 << 20, 8 << 20, 6 << 20]);
 
         // Multi-run fixed state splits cleanly across run boundaries and obeys cap = 256.
         let mut multi = SlabLayout {
@@ -554,7 +601,7 @@ mod tests {
             ],
             roles: vec![ObjectRole::FixedState { kind: "mamba" }, ObjectRole::Pages],
         };
-        multi.stripe_large_fixed_state_with(10);
+        multi.stripe_large_objects_with(10);
         assert_eq!(
             multi.objects,
             vec![
@@ -572,6 +619,59 @@ mod tests {
                     bytes: 5
                 }],
             ]
+        );
+
+        // When `spare` is smaller than full 8 MiB striping, trailing Pages chunk absorbs tail.
+        let mut capped_pages = SlabLayout {
+            objects: (0..MANIFEST_DEPENDENCY_MAX - 2)
+                .map(|i| {
+                    vec![Run {
+                        slab: i * 16,
+                        bytes: if i == 0 { 30 << 20 } else { 16 },
+                    }]
+                })
+                .collect(),
+            roles: vec![ObjectRole::Pages; MANIFEST_DEPENDENCY_MAX - 2],
+        };
+        capped_pages.stripe_large_objects();
+        assert_eq!(capped_pages.objects.len(), MANIFEST_DEPENDENCY_MAX);
+        assert_eq!(
+            capped_pages.object_bytes()[..3],
+            [8 << 20, 8 << 20, 14 << 20]
+        );
+
+        // Pass 1 reserves spare slots for FixedState before Pages striping runs.
+        let mut fixed_first = SlabLayout {
+            objects: (0..MANIFEST_DEPENDENCY_MAX - 2)
+                .map(|i| {
+                    vec![Run {
+                        slab: i * 16,
+                        bytes: if i == 0 {
+                            20 << 20
+                        } else if i == 1 {
+                            24 << 20
+                        } else {
+                            16
+                        },
+                    }]
+                })
+                .collect(),
+            roles: (0..MANIFEST_DEPENDENCY_MAX - 2)
+                .map(|i| {
+                    if i == 1 {
+                        ObjectRole::FixedState { kind: "deltanet" }
+                    } else {
+                        ObjectRole::Pages
+                    }
+                })
+                .collect(),
+        };
+        fixed_first.stripe_large_objects();
+        assert_eq!(fixed_first.objects.len(), MANIFEST_DEPENDENCY_MAX);
+        assert_eq!(fixed_first.object_bytes()[0], 20 << 20);
+        assert_eq!(
+            fixed_first.object_bytes()[1..4],
+            [8 << 20, 8 << 20, 8 << 20]
         );
 
         let mut full = SlabLayout {
@@ -593,7 +693,7 @@ mod tests {
                 })
                 .collect(),
         };
-        full.stripe_large_fixed_state();
+        full.stripe_large_objects();
         assert_eq!(full.objects.len(), MANIFEST_DEPENDENCY_MAX);
         assert_eq!(full.object_bytes()[0], 68_484_046);
 
@@ -617,7 +717,7 @@ mod tests {
                 })
                 .collect(),
         };
-        two_large.stripe_large_fixed_state();
+        two_large.stripe_large_objects();
         assert_eq!(two_large.objects.len(), MANIFEST_DEPENDENCY_MAX);
         let two_bytes = two_large.object_bytes();
         assert_eq!(two_bytes[..4].iter().sum::<u64>(), 32 << 20);

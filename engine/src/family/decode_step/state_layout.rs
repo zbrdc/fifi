@@ -488,10 +488,10 @@ impl StateLayout {
     /// Persistence [`SlabLayout`] of `positions` committed rows in a pinned specialist slab
     /// (`[slot 0 of DeltaPool | KvPool]`).
     ///
-    /// Leading object(s) are [`ObjectRole::FixedState`] (`"deltanet"`), striped when larger than
-    /// `FIXED_STATE_STRIPE_BYTES` (8 MiB), followed by one [`ObjectRole::Pages`]
-    /// object per attention layer derived directly from canonical [`StepStateLayout::slab_layout`]
-    /// so object byte lengths are independent of the process KV capacity.
+    /// Leading object(s) are [`ObjectRole::FixedState`] (`"deltanet"`), balanced-striped when
+    /// larger than `FIXED_STATE_STRIPE_BYTES` (8 MiB), followed by [`ObjectRole::Pages`] objects
+    /// derived from [`StepStateLayout::slab_layout_unstriped`] (prefix-striped at 8 MiB when spare
+    /// dependency slots allow) so object byte lengths are independent of the process KV capacity.
     pub(crate) fn entry_slab(&self, positions: usize) -> Result<SlabLayout, EngError> {
         let delta_bytes = self
             .delta
@@ -504,7 +504,10 @@ impl StateLayout {
                 self.kv.capacity
             )));
         }
-        let kv_slab = self.kv.canonical_kv_layout()?.slab_layout(positions)?;
+        let kv_slab = self
+            .kv
+            .canonical_kv_layout()?
+            .slab_layout_unstriped(positions)?;
         let mut objects = Vec::with_capacity(1 + kv_slab.objects.len());
         let mut roles = Vec::with_capacity(1 + kv_slab.roles.len());
         objects.push(vec![Run {
@@ -524,7 +527,7 @@ impl StateLayout {
             roles.push(role);
         }
         let mut layout = SlabLayout { objects, roles };
-        layout.stripe_large_fixed_state();
+        layout.stripe_large_objects();
         Ok(layout)
     }
 
@@ -697,6 +700,37 @@ mod tests {
                 "{mode:?}: objects depend on the capacity"
             );
             assert!(sizes[0].iter().all(|&bytes| bytes > 0));
+            // Long context (262,144 rows): single-pass striping keeps total objects <= 256
+            // and gives FixedState priority before Pages striping consumes spare slots.
+            let long_layout = StateLayout::new(&dims, &opts(mode, 262_144, 1)).unwrap();
+            let long_shape = entry_slab(&long_layout, 262_144).unwrap();
+            assert!(
+                long_shape.objects.len() <= 256,
+                "{mode:?}: {} objects exceed manifest cap 256",
+                long_shape.objects.len()
+            );
+            let long_fixed = long_shape
+                .roles
+                .iter()
+                .take_while(|r| {
+                    **r == ObjectRole::FixedState {
+                        kind: FIXED_STATE_KIND,
+                    }
+                })
+                .count();
+            assert!(
+                long_fixed > 1,
+                "{mode:?}: expected FixedState to be striped before Pages at 262k"
+            );
+            assert!(
+                long_shape.roles[long_fixed..]
+                    .iter()
+                    .all(|&r| r == ObjectRole::Pages)
+            );
+            assert_eq!(
+                long_shape.object_bytes().iter().sum::<u64>(),
+                (long_layout.delta.slot_bytes().unwrap() + long_layout.kv.total) as u64
+            );
         }
     }
 }

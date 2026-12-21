@@ -2217,10 +2217,22 @@ impl StepStateLayout {
 
     /// Converts `committed_rows` of this layout into a [`SlabLayout`] for `kv_disk::DiskTier`:
     /// Leading object(s) are `ObjectRole::FixedState` for recurrent and auxiliary fixed buffers
-    /// (when present, striped when larger than `FIXED_STATE_STRIPE_BYTES`), followed by one
-    /// `ObjectRole::Pages` object per attention visit covering its K, V, and optional QSA indexer
-    /// key byte spans.
+    /// (when present, balanced-striped when larger than `FIXED_STATE_STRIPE_BYTES`), followed by
+    /// `ObjectRole::Pages` objects per attention visit covering K, V, and optional QSA indexer
+    /// key byte spans (prefix-striped at `FIXED_STATE_STRIPE_BYTES` when spare slots allow).
     pub(crate) fn slab_layout(&self, committed_rows: usize) -> Result<SlabLayout, EngError> {
+        let mut layout = self.slab_layout_unstriped(committed_rows)?;
+        layout.stripe_large_objects();
+        Ok(layout)
+    }
+
+    /// Like [`Self::slab_layout`], but leaves objects unstriped so callers that prepend fixed
+    /// state (such as `StateLayout::entry_slab`) run [`SlabLayout::stripe_large_objects`] once
+    /// against the final combined object list and dependency cap.
+    pub(crate) fn slab_layout_unstriped(
+        &self,
+        committed_rows: usize,
+    ) -> Result<SlabLayout, EngError> {
         if committed_rows > self.rows {
             return Err(EngError::ContextLimit(format!(
                 "step state layout: {committed_rows} committed rows exceed capacity {}",
@@ -2263,9 +2275,7 @@ impl StepStateLayout {
             roles.push(ObjectRole::Pages);
         }
 
-        let mut layout = SlabLayout { objects, roles };
-        layout.stripe_large_fixed_state();
-        Ok(layout)
+        Ok(SlabLayout { objects, roles })
     }
 }
 
