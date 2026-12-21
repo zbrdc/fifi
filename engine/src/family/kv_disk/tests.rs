@@ -1684,7 +1684,7 @@ fn read_stage_costs_probe() {
         size as f64 / 1e6 / t.elapsed().as_secs_f64()
     );
     let t = Instant::now();
-    let digest = Sha256::digest(&parts[1]);
+    let digest = crate::digest::sha256_bytes(&parts[1]);
     eprintln!(
         "sha256   {:.0} MB/s ({:02x})",
         size as f64 / 1e6 / t.elapsed().as_secs_f64(),

@@ -18,7 +18,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::EngError;
 use crate::family::mem::host_ledger::{
@@ -44,7 +43,7 @@ fn tier_code(tier: SharedDiskTier) -> u8 {
 /// legacy/test record that counts toward every scope's quota).
 pub(crate) fn scope_key_for_path(path: &Path) -> u64 {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let digest = Sha256::digest(resolved.to_string_lossy().as_bytes());
+    let digest = crate::digest::sha256_bytes(resolved.to_string_lossy().as_bytes());
     let mut head = [0u8; 8];
     head.copy_from_slice(&digest[..8]);
     u64::from_le_bytes(head).max(1)

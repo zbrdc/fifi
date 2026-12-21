@@ -71,7 +71,6 @@ use crate::family::expert_bank::{
     },
     host_tier::{ODirectRing, SECTOR},
 };
-use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     num::{NonZeroU64, NonZeroUsize},
@@ -166,12 +165,12 @@ const PROFILE_PERSIST_MIN_INTERVAL_SECS: u64 = 10;
 pub(super) const HEALTHY_DEFAULT_PROBE_FLOOR_BPS: f64 = 100.0 * 1024.0 * 1024.0;
 
 fn sha256(parts: &[&[u8]]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
+    let mut hasher = crate::digest::FastSha256::new();
     for part in parts {
-        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(&(part.len() as u64).to_le_bytes());
         hasher.update(part);
     }
-    hasher.finalize().into()
+    hasher.finalize()
 }
 
 /// Which save point wrote an entry; the manifest stores it as `capture_kind`.
