@@ -52,7 +52,9 @@ use crate::kernels::cuda::context::{Claim, require_apart, require_fit};
 use crate::kernels::cuda::native::resident::attn_prep::{
     AttnInts, AttnPrepRaw, SLOT_RING, attn_prep_launch,
 };
-use crate::kernels::cuda::native::resident::{AttnPrepRowsRaw, attn_prep_rows_launch};
+use crate::kernels::cuda::native::resident::{
+    AttnPrepRowsRaw, attn_prep_f32_cache_launch, attn_prep_rows_launch,
+};
 use crate::kernels::cuda::resident::step_params::ensure_rows;
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
 
@@ -460,7 +462,7 @@ fn check_rows_shape(shape: &AttnPrepShape) -> Result<AttnInts, EngError> {
     })
 }
 
-fn check_rows_fit(call: &AttnPrepRowsCall<'_>) -> Result<(), EngError> {
+fn check_rows_fit_for(call: &AttnPrepRowsCall<'_>, cache_rows: usize) -> Result<(), EngError> {
     let shape = &call.shape;
     let row_w = row_width_for(
         shape.n_head,
@@ -482,13 +484,13 @@ fn check_rows_fit(call: &AttnPrepRowsCall<'_>) -> Result<(), EngError> {
     require_fit(
         "k_rows",
         &call.k_rows,
-        rows_bytes(shape.m, shape.n_kv_head, shape.head_dim),
+        rows_bytes(cache_rows, shape.n_kv_head, shape.head_dim),
         16,
     )?;
     require_fit(
         "v_rows",
         &call.v_rows,
-        rows_bytes(shape.m, shape.n_kv_head, shape.head_dim),
+        rows_bytes(cache_rows, shape.n_kv_head, shape.head_dim),
         16,
     )?;
     require_fit("pos", &call.pos, 4, 4)?;
@@ -499,7 +501,7 @@ fn check_rows_fit(call: &AttnPrepRowsCall<'_>) -> Result<(), EngError> {
     Ok(())
 }
 
-fn check_rows_apart(call: &AttnPrepRowsCall<'_>) -> Result<(), EngError> {
+fn check_rows_apart_for(call: &AttnPrepRowsCall<'_>, cache_rows: usize) -> Result<(), EngError> {
     let shape = &call.shape;
     let row_w = row_width_for(
         shape.n_head,
@@ -507,7 +509,7 @@ fn check_rows_apart(call: &AttnPrepRowsCall<'_>) -> Result<(), EngError> {
         shape.head_dim,
         shape.has_gate,
     );
-    let rows = rows_bytes(shape.m, shape.n_kv_head, shape.head_dim);
+    let rows = rows_bytes(cache_rows, shape.n_kv_head, shape.head_dim);
     let written = [
         Claim::of("q", &call.q, q_bytes(shape.m, shape.n_head, shape.head_dim)),
         Claim::of("k_rows", &call.k_rows, rows),
@@ -631,8 +633,8 @@ impl CudaContext {
         let ints = check_rows_shape(&call.shape)?;
         check_rope(&call.rope)?;
         ensure_rows(call.admit_pos, call.shape.m, call.shape.rows)?;
-        check_rows_fit(&call)?;
-        check_rows_apart(&call)?;
+        check_rows_fit_for(&call, call.shape.m)?;
+        check_rows_apart_for(&call, call.shape.m)?;
         let inv_freq = call
             .inv_freq
             .as_ref()
@@ -641,6 +643,63 @@ impl CudaContext {
         let RopeParams { eps, rope_base } = call.rope;
         self.launch_on(stream, move |raw| {
             attn_prep_rows_launch(
+                raw,
+                AttnPrepRowsRaw {
+                    proj,
+                    norms,
+                    k_rows,
+                    v_rows,
+                    q,
+                    pos,
+                    status,
+                    ints,
+                    eps,
+                    rope_base,
+                    inv_freq,
+                },
+            )
+        })
+    }
+
+    /// Queues the device-indexed f32 cache twin of [`Self::attn_prep_rows`]: `k_rows`/`v_rows`
+    /// hold the full `shape.rows` f32 cache and are written at `[*pos + t]`, keeping CUDA graph
+    /// capture position-independent. Reuses `check_rows_shape`, so shape errors carry the
+    /// `attn_prep_rows:` prefix.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "shared device-indexed f32 cache entry adopted by Flash-Next graph capture"
+        )
+    )]
+    pub(crate) fn attn_prep_f32_cache(
+        &self,
+        stream: &DeviceStream,
+        call: AttnPrepRowsCall<'_>,
+    ) -> Result<(), EngError> {
+        let proj = self.raw_range(&call.proj)?;
+        let norms = match &call.norms {
+            Some((q_norm, k_norm)) => Some((self.raw_range(q_norm)?, self.raw_range(k_norm)?)),
+            None => None,
+        };
+        let k_rows = self.raw_range(&call.k_rows)?;
+        let v_rows = self.raw_range(&call.v_rows)?;
+        let q = self.raw_range(&call.q)?;
+        let pos = self.raw_range(&call.pos)?;
+        let status = self.raw_range(&call.status)?;
+        let ints = check_rows_shape(&call.shape)?;
+        check_rope(&call.rope)?;
+        ensure_rows(call.admit_pos, call.shape.m, call.shape.rows)?;
+        check_rows_fit_for(&call, call.shape.rows)?;
+        check_rows_apart_for(&call, call.shape.rows)?;
+        let inv_freq = call
+            .inv_freq
+            .as_ref()
+            .map(|range| self.raw_range(range))
+            .transpose()?;
+        let RopeParams { eps, rope_base } = call.rope;
+        self.launch_on(stream, move |raw| {
+            attn_prep_f32_cache_launch(
                 raw,
                 AttnPrepRowsRaw {
                     proj,

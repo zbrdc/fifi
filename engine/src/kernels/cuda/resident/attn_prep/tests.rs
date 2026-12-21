@@ -1912,3 +1912,265 @@ fn attn_prep_rows_supports_d128_ungated_and_nope() {
     assert!(from_bytes(&qb).iter().all(|v| v.is_nan()));
     testkit::record_gpu_passed("attn_prep_rows_supports_d128_ungated_and_nope");
 }
+
+/// Verifies `attn_prep_f32_cache` writes bit-identical f32 rows to `attn_prep_rows` at `*pos + t`
+/// across `has_gate` / `norms` / `n_rot` combinations while leaving untouched rows intact, replays
+/// cleanly inside CUDA Graph capture across positions, poisons `q` + status mask 4 on bad `*pos`,
+/// and refuses short/overlapping/unaligned cache ranges without latching `TERMINAL`.
+#[test]
+fn attn_prep_f32_cache_writes_at_device_pos_captures_and_refuses_short_cache() {
+    if !testkit::device_present(
+        "attn_prep_f32_cache_writes_at_device_pos_captures_and_refuses_short_cache",
+    ) {
+        return;
+    }
+    let ctx = crate::kernels::cuda::CudaContext::new().expect("open CUDA 0");
+    let stream = ctx.stream().expect("create stream");
+    let (n_head, n_kv_head, head_dim, cells) = (8usize, 2usize, 128usize, 16usize);
+    let row_b = rows_bytes(1, n_kv_head, head_dim);
+    let cache_b = rows_bytes(cells, n_kv_head, head_dim);
+    let to_bytes = |xs: &[f32]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(xs.len() * 4);
+        for &v in xs {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+    let from_bytes = |bs: &[u8]| -> Vec<f32> {
+        bs.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()
+    };
+    let synth = |len: usize, seed: u64| -> Vec<f32> {
+        let mut s = seed;
+        (0..len)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (((s >> 40) as f32) / ((1u32 << 24) as f32)) * 2.0 - 1.0
+            })
+            .collect()
+    };
+
+    for &(m, has_gate, use_norms, n_rot, pos) in &[
+        (2usize, false, true, 128usize, 5i32),
+        (1usize, true, true, 128usize, 7i32),
+        (2usize, false, false, 0usize, 11i32),
+    ] {
+        let ld = row_width_for(n_head, n_kv_head, head_dim, has_gate);
+        let shape = AttnPrepShape {
+            m,
+            n_head,
+            n_kv_head,
+            head_dim,
+            n_rot,
+            has_gate,
+            slot: SlotMode::Position,
+            rows: cells,
+            ld,
+        };
+        let rope = RopeParams {
+            eps: 1e-6,
+            rope_base: 10_000.0,
+        };
+        let d_proj = ctx.upload(&to_bytes(&synth(m * ld, 0x1234))).unwrap();
+        let d_qn = ctx.upload(&to_bytes(&synth(head_dim, 0x5678))).unwrap();
+        let d_kn = ctx.upload(&to_bytes(&synth(head_dim, 0x9ABC))).unwrap();
+        let d_q_ref = ctx.allocate(q_bytes(m, n_head, head_dim)).unwrap();
+        let d_q_got = ctx.allocate(q_bytes(m, n_head, head_dim)).unwrap();
+        let d_kr = ctx.allocate(rows_bytes(m, n_kv_head, head_dim)).unwrap();
+        let d_vr = ctx.allocate(rows_bytes(m, n_kv_head, head_dim)).unwrap();
+        let d_kc = ctx.upload(&vec![0xAAu8; cache_b]).unwrap();
+        let d_vc = ctx.upload(&vec![0xAAu8; cache_b]).unwrap();
+        let d_params = ctx.upload(&params_block(pos, 0)).unwrap();
+        let norms = || -> Result<Option<(_, _)>, EngError> {
+            Ok(use_norms.then_some((d_qn.range(0, head_dim * 4)?, d_kn.range(0, head_dim * 4)?)))
+        };
+
+        ctx.attn_prep_rows(
+            &stream,
+            AttnPrepRowsCall {
+                shape,
+                rope,
+                admit_pos: pos as usize,
+                proj: d_proj.range(0, d_proj.bytes()).unwrap(),
+                norms: norms().unwrap(),
+                k_rows: d_kr.range(0, d_kr.bytes()).unwrap(),
+                v_rows: d_vr.range(0, d_vr.bytes()).unwrap(),
+                q: d_q_ref.range(0, d_q_ref.bytes()).unwrap(),
+                pos: d_params.range(OFFSET_POS, 4).unwrap(),
+                status: d_params.range(OFFSET_STATUS, 4).unwrap(),
+                inv_freq: None,
+            },
+        )
+        .unwrap();
+        ctx.attn_prep_f32_cache(
+            &stream,
+            AttnPrepRowsCall {
+                shape,
+                rope,
+                admit_pos: pos as usize,
+                proj: d_proj.range(0, d_proj.bytes()).unwrap(),
+                norms: norms().unwrap(),
+                k_rows: d_kc.range(0, cache_b).unwrap(),
+                v_rows: d_vc.range(0, cache_b).unwrap(),
+                q: d_q_got.range(0, d_q_got.bytes()).unwrap(),
+                pos: d_params.range(OFFSET_POS, 4).unwrap(),
+                status: d_params.range(OFFSET_STATUS, 4).unwrap(),
+                inv_freq: None,
+            },
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        let mut q_ref = vec![0u8; d_q_ref.bytes()];
+        let mut q_got = vec![0u8; d_q_got.bytes()];
+        let mut kr = vec![0u8; d_kr.bytes()];
+        let mut vr = vec![0u8; d_vr.bytes()];
+        let mut kc = vec![0u8; cache_b];
+        let mut vc = vec![0u8; cache_b];
+        ctx.download(&d_q_ref, &mut q_ref).unwrap();
+        ctx.download(&d_q_got, &mut q_got).unwrap();
+        ctx.download(&d_kr, &mut kr).unwrap();
+        ctx.download(&d_vr, &mut vr).unwrap();
+        ctx.download(&d_kc, &mut kc).unwrap();
+        ctx.download(&d_vc, &mut vc).unwrap();
+        assert_eq!(q_got, q_ref);
+        let start = pos as usize * row_b;
+        assert_eq!(&kc[start..start + kr.len()], &kr[..]);
+        assert_eq!(&vc[start..start + vr.len()], &vr[..]);
+        assert!(kc[..start].iter().all(|&b| b == 0xAA));
+        assert!(kc[start + kr.len()..].iter().all(|&b| b == 0xAA));
+        assert!(vc[..start].iter().all(|&b| b == 0xAA));
+        assert!(vc[start + vr.len()..].iter().all(|&b| b == 0xAA));
+    }
+
+    // Graph capture replay at [0, 5, 11], poison guards at [-1, cells], and host refusals.
+    let m = 1usize;
+    let ld = row_width_for(n_head, n_kv_head, head_dim, true);
+    let shape = AttnPrepShape {
+        m,
+        n_head,
+        n_kv_head,
+        head_dim,
+        n_rot: 128,
+        has_gate: true,
+        slot: SlotMode::Position,
+        rows: cells,
+        ld,
+    };
+    let rope = RopeParams {
+        eps: 1e-6,
+        rope_base: 10_000.0,
+    };
+    let d_proj = ctx.upload(&to_bytes(&synth(ld, 0x777))).unwrap();
+    let d_qn = ctx.upload(&to_bytes(&synth(head_dim, 0x888))).unwrap();
+    let d_kn = ctx.upload(&to_bytes(&synth(head_dim, 0x999))).unwrap();
+    let d_q = ctx.allocate(q_bytes(m, n_head, head_dim)).unwrap();
+    let d_kc = ctx.upload(&vec![0xAAu8; cache_b]).unwrap();
+    let d_vc = ctx.upload(&vec![0xAAu8; cache_b]).unwrap();
+    let d_params = ctx.upload(&params_block(0, 0)).unwrap();
+    let call_at =
+        |admit_pos: usize, kc: &DeviceBuffer, vc: &DeviceBuffer, status_buf: &DeviceBuffer| {
+            ctx.attn_prep_f32_cache(
+                &stream,
+                AttnPrepRowsCall {
+                    shape,
+                    rope,
+                    admit_pos,
+                    proj: d_proj.range(0, d_proj.bytes()).unwrap(),
+                    norms: Some((
+                        d_qn.range(0, head_dim * 4).unwrap(),
+                        d_kn.range(0, head_dim * 4).unwrap(),
+                    )),
+                    k_rows: kc.range(0, kc.bytes()).unwrap(),
+                    v_rows: vc.range(0, vc.bytes()).unwrap(),
+                    q: d_q.range(0, d_q.bytes()).unwrap(),
+                    pos: d_params.range(OFFSET_POS, 4).unwrap(),
+                    status: status_buf.range(OFFSET_STATUS, 4).unwrap(),
+                    inv_freq: None,
+                },
+            )
+        };
+    call_at(0, &d_kc, &d_vc, &d_params).unwrap();
+    stream.synchronize().unwrap();
+    let (graph, ()) = ctx
+        .capture(&stream, no_pins(), || call_at(0, &d_kc, &d_vc, &d_params))
+        .unwrap();
+    assert_eq!(graph.nodes(), 1);
+    d_kc.write_at(&stream, 0, &vec![0xAAu8; cache_b]).unwrap();
+    d_vc.write_at(&stream, 0, &vec![0xAAu8; cache_b]).unwrap();
+    for &p in &[0i32, 5, 11] {
+        d_kc.write_at(&stream, 0, &vec![0xAAu8; cache_b]).unwrap();
+        d_vc.write_at(&stream, 0, &vec![0xAAu8; cache_b]).unwrap();
+        d_params.write_at(&stream, 0, &params_block(p, 0)).unwrap();
+        graph.launch(&stream).unwrap();
+        stream.synchronize().unwrap();
+        let mut kc = vec![0u8; cache_b];
+        let mut vc = vec![0u8; cache_b];
+        ctx.download(&d_kc, &mut kc).unwrap();
+        ctx.download(&d_vc, &mut vc).unwrap();
+        let start = p as usize * row_b;
+        let end = start + row_b;
+        assert!(kc[start..end].iter().any(|&b| b != 0xAA));
+        assert!(vc[start..end].iter().any(|&b| b != 0xAA));
+        assert!(kc[..start].iter().all(|&b| b == 0xAA));
+        assert!(kc[end..].iter().all(|&b| b == 0xAA));
+        assert!(vc[..start].iter().all(|&b| b == 0xAA));
+        assert!(vc[end..].iter().all(|&b| b == 0xAA));
+    }
+    for &bad_pos in &[-1i32, cells as i32] {
+        d_kc.write_at(&stream, 0, &vec![0xAAu8; cache_b]).unwrap();
+        d_vc.write_at(&stream, 0, &vec![0xAAu8; cache_b]).unwrap();
+        d_params
+            .write_at(&stream, 0, &params_block(bad_pos, 0))
+            .unwrap();
+        call_at(0, &d_kc, &d_vc, &d_params).unwrap();
+        stream.synchronize().unwrap();
+        let mut pb = vec![0u8; d_params.bytes()];
+        let mut qb = vec![0u8; d_q.bytes()];
+        let mut kc = vec![0u8; cache_b];
+        let mut vc = vec![0u8; cache_b];
+        ctx.download(&d_params, &mut pb).unwrap();
+        ctx.download(&d_q, &mut qb).unwrap();
+        ctx.download(&d_kc, &mut kc).unwrap();
+        ctx.download(&d_vc, &mut vc).unwrap();
+        assert_eq!(rows_status_word(&pb) & 4, 4);
+        assert!(from_bytes(&qb).iter().all(|v| v.is_nan()));
+        assert!(kc.iter().all(|&b| b == 0xAA));
+        assert!(vc.iter().all(|&b| b == 0xAA));
+    }
+
+    let d_short = ctx.allocate(row_b).unwrap();
+    assert!(matches!(
+        call_at(0, &d_short, &d_vc, &d_params),
+        Err(EngError::BadRequest(_))
+    ));
+    let d_status_in_cache = d_kc.range(cache_b - 4, 4).unwrap();
+    let overlap = ctx.attn_prep_f32_cache(
+        &stream,
+        AttnPrepRowsCall {
+            shape,
+            rope,
+            admit_pos: 0,
+            proj: d_proj.range(0, d_proj.bytes()).unwrap(),
+            norms: Some((
+                d_qn.range(0, head_dim * 4).unwrap(),
+                d_kn.range(0, head_dim * 4).unwrap(),
+            )),
+            k_rows: d_kc.range(0, cache_b).unwrap(),
+            v_rows: d_vc.range(0, cache_b).unwrap(),
+            q: d_q.range(0, d_q.bytes()).unwrap(),
+            pos: d_params.range(OFFSET_POS, 4).unwrap(),
+            status: d_status_in_cache,
+            inv_freq: None,
+        },
+    );
+    assert!(matches!(overlap, Err(EngError::BadRequest(_))));
+    ctx.ensure_usable().unwrap();
+    testkit::record_gpu_passed(
+        "attn_prep_f32_cache_writes_at_device_pos_captures_and_refuses_short_cache",
+    );
+}

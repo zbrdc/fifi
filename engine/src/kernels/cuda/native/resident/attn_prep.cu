@@ -334,3 +334,19 @@ extern "C" int inference_cuda_attn_prep_rows_launch(const inference_cuda_attn_pr
         return INFERENCE_CUDA_NATIVE_EXCEPTION;
     }
 }
+
+extern "C" int inference_cuda_attn_prep_f32_cache_launch(
+    const inference_cuda_attn_prep_rows_args *a, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (!valid_attn_prep_rows(a)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        const Failure failure = launch_flex_typed<float, false>(
+            a, (float *)a->k_rows, (float *)a->v_rows, a->cells, stream);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}

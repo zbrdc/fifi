@@ -44,7 +44,7 @@ use crate::kernels::cuda::gdn_mutants::{
 use crate::kernels::cuda::native::prefill::gdn_scan_seq::{
     DecayRows, FORM_ADD_EPS_L2, FORM_CHANNEL_DECAY, FORM_GROUPED_HEADS, FORM_SIGMOID_GATE,
     GDN_SCAN_BLOCK_COLS, GdnScanSeqInts, GdnScanSeqRaw, gdn_scan_chunk_launch,
-    gdn_scan_seq_cols_launch, gdn_scan_seq_launch,
+    gdn_scan_seq_cols_launch, gdn_scan_seq_dev_pos_launch, gdn_scan_seq_launch,
 };
 
 /// The kernel-side geometry of one chunk: the conv channel count
@@ -607,6 +607,62 @@ impl CudaContext {
             scan_chunk_setting(),
             scan_cols_setting(),
         )
+    }
+
+    /// Device-position twin of [`Self::gdn_scan_seq_form`]: validates `call.shape.p0` on the host
+    /// at admission time, and reads `*pos_dev` inside the kernels for the bounds guard so CUDA
+    /// graph capture stays position-independent. Caller must keep `*pos_dev` unmodified on all
+    /// streams while both queued kernels execute.
+    pub(crate) fn gdn_scan_seq_form_dev_pos(
+        &self,
+        stream: &DeviceStream,
+        call: GdnScanSeqCall<'_>,
+        pos_dev: DeviceRange<'_>,
+        form: GdnForm,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        check_shape(&call.shape, call.eps)?;
+        let ints = scan_ints(&call.shape)?;
+        let need = scan_bytes(call.shape)?;
+        check_fit(&call, &need)?;
+        check_apart(&call, &need)?;
+        require_fit("pos_dev", &pos_dev, 4, 4)?;
+        let pos_claim = Claim::of("pos_dev", &pos_dev, 4);
+        require_apart(&pos_claim, &Claim::of("state", &call.state, need.state))?;
+        require_apart(&pos_claim, &Claim::of("o_out", &call.o_out, need.o_out))?;
+        if let Some(status) = &call.status {
+            require_apart(&pos_claim, &Claim::of("status", status, 4))?;
+        }
+        let conv = self.raw_range(&call.conv)?;
+        let proj = self.raw_range(&call.proj)?;
+        let a = self.raw_range(&call.weights.a)?;
+        let dt_bias = self.raw_range(&call.weights.dt_bias)?;
+        let norm_w = self.raw_range(&call.weights.norm_w)?;
+        let state = self.raw_range(&call.state)?;
+        let o_out = self.raw_range(&call.o_out)?;
+        let status = call
+            .status
+            .as_ref()
+            .map(|r| self.raw_range(r))
+            .transpose()?;
+        let pos_dev = self.raw_range(&pos_dev)?;
+        let io = GdnScanSeqRaw {
+            conv,
+            proj,
+            a: Some(a),
+            dt_bias: Some(dt_bias),
+            decay: None,
+            norm_w,
+            state,
+            o_out,
+            status,
+            ints,
+            eps: call.eps,
+            form: form.bits(),
+        };
+        self.launch_on(stream, move |raw| {
+            gdn_scan_seq_dev_pos_launch(raw, io, pos_dev)
+        })
     }
 
     /// [`Self::gdn_scan_seq_form`] under explicit switch values (the parsed

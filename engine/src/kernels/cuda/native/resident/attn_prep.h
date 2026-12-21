@@ -116,6 +116,13 @@ static_assert(sizeof(inference_cuda_attn_prep_rows_args) == 120 && offsetof(infe
 int inference_cuda_attn_prep_rows_launch(const inference_cuda_attn_prep_rows_args *args,
                                          void *stream, int *out_stage);
 
+/* Device-indexed f32 cache twin of inference_cuda_attn_prep_rows_launch: k_rows and v_rows are
+ * full f32 [cells][n_kv_head][head_dim] caches written at row (*pos + t), reusing the existing
+ * attn_prep_flex_k<float, D, kNorm, false> kernel so callers can capture CUDA graphs without
+ * host-slicing K/V destinations by position. */
+int inference_cuda_attn_prep_f32_cache_launch(const inference_cuda_attn_prep_rows_args *args,
+                                              void *stream, int *out_stage);
+
 #ifdef __cplusplus
 }
 #endif

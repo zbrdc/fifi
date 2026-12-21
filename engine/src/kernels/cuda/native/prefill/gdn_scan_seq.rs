@@ -90,6 +90,16 @@ unsafe extern "C" {
 }
 
 unsafe extern "C" {
+    #[link_name = "inference_cuda_gdn_scan_seq_dev_pos_launch"]
+    fn gdn_scan_seq_dev_pos_launch_raw(
+        args: *const GdnScanSeqArgsRaw,
+        pos_dev: *const c_void,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+}
+
+unsafe extern "C" {
     #[link_name = "inference_cuda_gdn_scan_seq_cols_launch"]
     fn gdn_scan_seq_cols_launch_raw(
         args: *const GdnScanSeqArgsRaw,
@@ -353,6 +363,51 @@ pub(in crate::kernels::cuda) fn gdn_scan_seq_launch(
     // the entry copies it before returning. `stage` is a live writable `c_int`. `stream` is
     // live for the call.
     let status = unsafe { gdn_scan_seq_launch_raw(&args, stream.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
+fn check_scan_dev_pos(io: &GdnScanSeqRaw<'_>, pos_dev: &RawRange<'_>) -> Result<(), DeviceFailure> {
+    check_scan(io)?;
+    let need = needs(&io.ints)?;
+    if pos_dev.bytes() < 4 || !pos_dev.offset().is_multiple_of(4) {
+        return Err(invalid_argument());
+    }
+    let pos = Span::of(pos_dev, 4);
+    let state = Span::of(&io.state, need.state);
+    let out = Span::of(&io.o_out, need.o_out);
+    let apart = pos.apart(&state)
+        && pos.apart(&out)
+        && io
+            .status
+            .as_ref()
+            .is_none_or(|s| pos.apart(&Span::of(s, 4)));
+    if !apart {
+        return Err(invalid_argument());
+    }
+    Ok(())
+}
+
+/// Device-position twin of [`gdn_scan_seq_launch`]: checks `pos_dev` alignment and disjointness
+/// from written ranges so the kernels read `*pos_dev` in place of `io.ints.p0`.
+pub(in crate::kernels::cuda) fn gdn_scan_seq_dev_pos_launch(
+    stream: &RawStream,
+    io: GdnScanSeqRaw<'_>,
+    pos_dev: RawRange<'_>,
+) -> Result<(), DeviceFailure> {
+    check_scan_dev_pos(&io, &pos_dev)?;
+    let args = c_args(&io);
+    let mut stage = STAGE_NONE;
+    // SAFETY: as `gdn_scan_seq_launch`; `check_scan_dev_pos` additionally proved `pos_dev` covers
+    // at least 4 live bytes, is 4-byte aligned, and stays disjoint from `state`, `o_out`, and
+    // `status`; the C entry repeats these checks on the device addresses.
+    let status = unsafe {
+        gdn_scan_seq_dev_pos_launch_raw(
+            &args,
+            pos_dev.address().cast_const(),
+            stream.as_ptr(),
+            &mut stage,
+        )
+    };
     checked(status, stage)
 }
 

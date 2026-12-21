@@ -2791,6 +2791,146 @@ fn gdn_scan_seq_speed_rows() -> Result<(), EngError> {
     Ok(())
 }
 
+/// Verifies `gdn_scan_seq_form_dev_pos` matches host-`p0` output (form 0 and `FLASH_NEXT`) with
+/// `shape.p0 = 0` at admission and non-zero `*pos_dev`, poisons `o_out` + status mask 8 without
+/// mutating state on bad `*pos_dev` (`-1` and `ctx_tokens`), and refuses malformed/overlapping
+/// `pos_dev` ranges on the host without latching `TERMINAL`.
+#[test]
+fn gdn_scan_seq_dev_pos_matches_host_p0_guards_and_refuses_bad_pos() -> Result<(), EngError> {
+    if !testkit::device_present("gdn_scan_seq_dev_pos_matches_host_p0_guards_and_refuses_bad_pos") {
+        return Ok(());
+    }
+    let (nk, nv, m, ctx_tokens) = (4, 8, 2, 16);
+    let inp = generate_scan(nk, nv, m, ScanLayout::of(nk, nv), seed_of(nk, nv, m, 0xD0));
+    let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|f| f.to_bits()).collect() };
+
+    for form in [super::GdnForm::QWEN36_GGUF, super::GdnForm::FLASH_NEXT] {
+        let rig = Rig::new()?;
+        let scan = ScanRig::new(rig, &inp)?;
+        let ref_shape = inp.shape(m, 7, ctx_tokens);
+        let need = scan_bytes(ref_shape)?;
+        scan.rig
+            .ctx
+            .gdn_scan_seq_form(&scan.rig.stream, scan.call(ref_shape, &need, 0)?, form)?;
+        let want = scan.finish()?;
+
+        scan.reset_state(&inp)?;
+        scan.poison_out()?;
+        let admit_shape = inp.shape(m, 0, ctx_tokens);
+        let pos_buf = testkit::upload_bytes(&scan.rig.ctx, &7i32.to_le_bytes());
+        let status_buf = testkit::upload_bytes(&scan.rig.ctx, &0u32.to_le_bytes());
+        let mut call = scan.call(admit_shape, &need, 0)?;
+        call.status = Some(status_buf.range(0, 4)?);
+        scan.rig.ctx.gdn_scan_seq_form_dev_pos(
+            &scan.rig.stream,
+            call,
+            pos_buf.range(0, 4)?,
+            form,
+        )?;
+        let got = scan.finish()?;
+        let mut status = [0u8; 4];
+        scan.rig.ctx.download(&status_buf, &mut status)?;
+        assert_eq!(u32::from_le_bytes(status), 0);
+        assert_eq!(bits(&got.out), bits(&want.out));
+        assert_eq!(bits(&got.state), bits(&want.state));
+    }
+
+    // Device bounds guard: -1 and ctx_tokens must leave state unchanged, NaN o_out, and OR mask 8.
+    let rig = Rig::new()?;
+    let scan = ScanRig::new(rig, &inp)?;
+    let admit_shape = inp.shape(m, 0, ctx_tokens);
+    let need = scan_bytes(admit_shape)?;
+    let pos_buf = scan.rig.ctx.allocate(8)?;
+    let status_buf = scan.rig.ctx.allocate(4)?;
+    for &bad_pos in &[-1i32, ctx_tokens as i32] {
+        scan.reset_state(&inp)?;
+        let before = scan.finish()?;
+        scan.o_out
+            .write_at(&scan.rig.stream, 0, &vec![0u8; need.o_out])?;
+        pos_buf.write_at(&scan.rig.stream, 0, &bad_pos.to_le_bytes())?;
+        status_buf.write_at(&scan.rig.stream, 0, &0u32.to_le_bytes())?;
+        let mut call = scan.call(admit_shape, &need, 0)?;
+        call.status = Some(status_buf.range(0, 4)?);
+        scan.rig.ctx.gdn_scan_seq_form_dev_pos(
+            &scan.rig.stream,
+            call,
+            pos_buf.range(0, 4)?,
+            super::GdnForm::FLASH_NEXT,
+        )?;
+        let after = scan.finish()?;
+        let mut status = [0u8; 4];
+        scan.rig.ctx.download(&status_buf, &mut status)?;
+        assert_eq!(u32::from_le_bytes(status) & 8, 8, "bad_pos={bad_pos}");
+        assert_eq!(bits(&after.state), bits(&before.state), "bad_pos={bad_pos}");
+        assert!(
+            after.out.iter().all(|x| x.is_nan()),
+            "bad_pos={bad_pos} must NaN all o_out"
+        );
+    }
+
+    // Host refusals must fail without latching TERMINAL.
+    let short = scan
+        .rig
+        .ctx
+        .gdn_scan_seq_form_dev_pos(
+            &scan.rig.stream,
+            scan.call(admit_shape, &need, 0)?,
+            pos_buf.range(0, 3)?,
+            super::GdnForm::FLASH_NEXT,
+        )
+        .unwrap_err();
+    assert!(matches!(short, EngError::BadRequest(_)));
+    let unaligned = scan
+        .rig
+        .ctx
+        .gdn_scan_seq_form_dev_pos(
+            &scan.rig.stream,
+            scan.call(admit_shape, &need, 0)?,
+            pos_buf.range(1, 4)?,
+            super::GdnForm::FLASH_NEXT,
+        )
+        .unwrap_err();
+    assert!(matches!(unaligned, EngError::BadRequest(_)));
+    let state_ov = scan
+        .rig
+        .ctx
+        .gdn_scan_seq_form_dev_pos(
+            &scan.rig.stream,
+            scan.call(admit_shape, &need, 0)?,
+            scan.state.range(0, 4)?,
+            super::GdnForm::FLASH_NEXT,
+        )
+        .unwrap_err();
+    assert!(matches!(state_ov, EngError::BadRequest(_)));
+    let out_ov = scan
+        .rig
+        .ctx
+        .gdn_scan_seq_form_dev_pos(
+            &scan.rig.stream,
+            scan.call(admit_shape, &need, 0)?,
+            scan.o_out.range(0, 4)?,
+            super::GdnForm::FLASH_NEXT,
+        )
+        .unwrap_err();
+    assert!(matches!(out_ov, EngError::BadRequest(_)));
+    let mut call_status = scan.call(admit_shape, &need, 0)?;
+    call_status.status = Some(status_buf.range(0, 4)?);
+    let status_ov = scan
+        .rig
+        .ctx
+        .gdn_scan_seq_form_dev_pos(
+            &scan.rig.stream,
+            call_status,
+            status_buf.range(0, 4)?,
+            super::GdnForm::FLASH_NEXT,
+        )
+        .unwrap_err();
+    assert!(matches!(status_ov, EngError::BadRequest(_)));
+    scan.rig.ctx.ensure_usable()?;
+    testkit::record_gpu_passed("gdn_scan_seq_dev_pos_matches_host_p0_guards_and_refuses_bad_pos");
+    Ok(())
+}
+
 // ---- the form bits (Qwen3.8 Flash-Next) --------------------------------------------------
 
 mod channel_decay;

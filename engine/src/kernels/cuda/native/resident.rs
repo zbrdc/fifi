@@ -1397,9 +1397,16 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[link_name = "inference_cuda_attn_prep_f32_cache_launch"]
+    fn attn_prep_f32_cache_launch_raw(
+        args: *const AttnPrepRowsArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
 }
 
-/// `ints.rows` is the plane cell count, not the rows-buffer row count.
+/// `ints.rows` is the plane cell count for `attn_prep_rows` (where `k_rows`/`v_rows` hold `m`
+/// rows) and both the plane cell count and buffer row count for `attn_prep_f32_cache`.
 pub(in crate::kernels::cuda) struct AttnPrepRowsRaw<'a> {
     pub(in crate::kernels::cuda) proj: RawRange<'a>,
     /// The per-head RMSNorm weights of the query and key heads, or `None` for a layer whose
@@ -1418,8 +1425,12 @@ pub(in crate::kernels::cuda) struct AttnPrepRowsRaw<'a> {
     pub(in crate::kernels::cuda) inv_freq: Option<RawRange<'a>>,
 }
 
-/// `ints.rows` sizes nothing here: the rows buffers hold `m` rows, not plane cells.
-fn check_attn_prep_rows(io: &AttnPrepRowsRaw<'_>) -> Result<(), DeviceFailure> {
+/// Checks rows-entry arguments with explicit `cache_rows` sizing for `k_rows` and `v_rows`:
+/// `m` for `attn_prep_rows` (`[t]`), or `cells` for `attn_prep_f32_cache` (`[*pos + t]`).
+fn check_attn_prep_rows_for(
+    io: &AttnPrepRowsRaw<'_>,
+    cache_rows: usize,
+) -> Result<(), DeviceFailure> {
     let cvt = |n: c_int| usize::try_from(n).map_err(|_| invalid_argument());
     let (m, ld) = (cvt(io.ints.m)?, cvt(io.ints.ld)?);
     let (heads, kv) = (cvt(io.ints.n_head)?, cvt(io.ints.n_kv_head)?);
@@ -1436,7 +1447,7 @@ fn check_attn_prep_rows(io: &AttnPrepRowsRaw<'_>) -> Result<(), DeviceFailure> {
     )?;
     let norm = head_dim * 4;
     let q = mul(mul(mul(m, heads)?, head_dim)?, 4)?;
-    let rows = mul(mul(mul(m, kv)?, head_dim)?, 4)?;
+    let rows = mul(mul(mul(cache_rows, kv)?, head_dim)?, 4)?;
     let inv_freq = mul(cvt(io.ints.n_rot)? / 2, 4)?;
     let fits = |range: &RawRange<'_>, bytes: usize, align: usize| {
         range.bytes >= bytes && range.offset.is_multiple_of(align)
@@ -1484,16 +1495,10 @@ fn check_attn_prep_rows(io: &AttnPrepRowsRaw<'_>) -> Result<(), DeviceFailure> {
     Ok(())
 }
 
-/// Queues the f32 rows attention preparation kernel on `stream`: per-head RMSNorm of q and k,
-/// rope at the device position, the `q` output and the k/v f32 rows at `[t]`.
-pub(in crate::kernels::cuda) fn attn_prep_rows_launch(
-    stream: &RawStream,
-    call: AttnPrepRowsRaw<'_>,
-) -> Result<(), DeviceFailure> {
-    check_attn_prep_rows(&call)?;
+fn attn_prep_rows_args(call: &AttnPrepRowsRaw<'_>) -> AttnPrepRowsArgsRaw {
     let ints = call.ints;
     let norms = call.norms.as_ref();
-    let args = AttnPrepRowsArgsRaw {
+    AttnPrepRowsArgsRaw {
         proj: call.proj.address().cast_const(),
         q_norm: norms.map_or(std::ptr::null(), |(q, _)| q.address().cast_const()),
         k_norm: norms.map_or(std::ptr::null(), |(_, k)| k.address().cast_const()),
@@ -1519,14 +1524,42 @@ pub(in crate::kernels::cuda) fn attn_prep_rows_launch(
             .as_ref()
             .map(|range| range.address().cast_const())
             .unwrap_or(std::ptr::null()),
-    };
+    }
+}
+
+/// Queues the f32 rows attention preparation kernel on `stream`: per-head RMSNorm of q and k,
+/// rope at the device position, the `q` output and the k/v f32 rows at `[t]`.
+pub(in crate::kernels::cuda) fn attn_prep_rows_launch(
+    stream: &RawStream,
+    call: AttnPrepRowsRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let m = usize::try_from(call.ints.m).map_err(|_| invalid_argument())?;
+    check_attn_prep_rows_for(&call, m)?;
+    let args = attn_prep_rows_args(&call);
     let mut stage = STAGE_NONE;
-    // SAFETY: as the child `attn_prep`: `check_attn_prep_rows` proved every range inside its live
-    // allocation, large enough, aligned and disjoint on the touched extents, and the allocations
-    // outlive the queued work; `stream` is live for the call, `args` is a local the entry keeps no
-    // pointer to, and the dispatch guard is held by `launch_on`, the only caller.
+    // SAFETY: as the child `attn_prep`: `check_attn_prep_rows_for` proved every range inside its
+    // live allocation, large enough, aligned and disjoint on the touched extents, and the
+    // allocations outlive the queued work; `stream` is live for the call, `args` is a local the
+    // entry keeps no pointer to, and the dispatch guard is held by `launch_on`, the only caller.
     let status =
         unsafe { attn_prep_rows_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
+/// Queues the device-indexed f32 cache twin of [`attn_prep_rows_launch`]: `k_rows`/`v_rows` hold
+/// `ints.rows` (`cells`) rows written at `[*pos + t]`.
+pub(in crate::kernels::cuda) fn attn_prep_f32_cache_launch(
+    stream: &RawStream,
+    call: AttnPrepRowsRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let cells = usize::try_from(call.ints.rows).map_err(|_| invalid_argument())?;
+    check_attn_prep_rows_for(&call, cells)?;
+    let args = attn_prep_rows_args(&call);
+    let mut stage = STAGE_NONE;
+    // SAFETY: as `attn_prep_rows_launch`, except `check_attn_prep_rows_for` proved `k_rows` and
+    // `v_rows` cover all `cells` rows written at `*pos + t`.
+    let status =
+        unsafe { attn_prep_f32_cache_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
     checked(status, stage)
 }
 

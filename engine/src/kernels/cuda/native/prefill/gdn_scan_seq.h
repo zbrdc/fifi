@@ -113,6 +113,15 @@ typedef struct inference_cuda_gdn_scan_seq_args {
 int inference_cuda_gdn_scan_seq_launch(const inference_cuda_gdn_scan_seq_args *args,
                                        void *stream, int *out_stage);
 
+/* Device-position variant of inference_cuda_gdn_scan_seq_launch: leaves
+ * inference_cuda_gdn_scan_seq_args unchanged and ignores args->p0 inside the kernels, reading
+ * *pos_dev (4-byte aligned, disjoint from state, o_out, and status) for the bounds guard so
+ * single-token or multi-token decode steps can be captured in CUDA graphs across positions.
+ * Caller must keep *pos_dev unmodified on all streams while both queued kernels
+ * (gdn_scan_seq_k and gdn_out_gate_k) execute. */
+int inference_cuda_gdn_scan_seq_dev_pos_launch(const inference_cuda_gdn_scan_seq_args *args,
+                                               const void *pos_dev, void *stream, int *out_stage);
+
 /* The same launch with the scan kernel gdn_scan_seq_cols_k, which owns block_cols (8, 16 or 32;
  * any other value is INVALID_ARGUMENT) value columns per block instead of 32 with the value-column
  * arithmetic unchanged: state and o_out bytes equal those of the entry above for every valid

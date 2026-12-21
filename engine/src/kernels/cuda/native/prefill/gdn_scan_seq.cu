@@ -61,6 +61,7 @@ static_assert(D / kGroupLanes == 4 * 4, "16 state entries per lane: s[4][4]");
 struct ScanArgs {
     const float *conv, *proj, *a, *dt_bias, *norm_w;
     const float *decay;  // the CHANNEL_DECAY rows, [m][n_v_heads][D]; NULL for every other form
+    const int *pos_dev;  // optional device p0 word; when non-null overrides p0 in bounds guards
     float out_eps;       // the eps of the gated output RMSNorm: eps, or norm_eps with CHANNEL_DECAY
     float *state, *o_out;
     int *status;
@@ -94,9 +95,8 @@ bool bounds_ok(const inference_cuda_gdn_scan_seq_args &a) {
     return a.p0 >= 0 && (long long)a.p0 + a.m <= a.ctx_tokens;
 }
 
-/* Mirrors the Rust wrapper term by term; a term added here needs a row there. The Rust side
- * refuses everything this refuses, so a C refusal means a wrapper defect. */
-bool valid(const inference_cuda_gdn_scan_seq_args &a, void *stream) {
+/* Checks every rule except the host p0 bound, shared by valid() and valid_dev_pos(). */
+bool valid_common(const inference_cuda_gdn_scan_seq_args &a, void *stream) {
     const bool channel = (a.form & INFERENCE_CUDA_GDN_FORM_CHANNEL_DECAY) != 0;
     // The per-head gates are read exactly when the form has no decay rows, and the decay rows
     // exactly when it has (a and dt_bias are ignored by the decay-row form).
@@ -158,7 +158,27 @@ bool valid(const inference_cuda_gdn_scan_seq_args &a, void *stream) {
             }
         }
     }
-    return bounds_ok(a);
+    return true;
+}
+
+/* Mirrors the Rust wrapper term by term; a term added here needs a row there. The Rust side
+ * refuses everything this refuses, so a C refusal means a wrapper defect. */
+bool valid(const inference_cuda_gdn_scan_seq_args &a, void *stream) {
+    return valid_common(a, stream) && bounds_ok(a);
+}
+
+/* Checks valid_common() plus pos_dev alignment and disjointness from written buffers. */
+bool valid_dev_pos(const inference_cuda_gdn_scan_seq_args &a, const void *pos_dev, void *stream) {
+    if (!valid_common(a, stream) || pos_dev == NULL || !aligned(pos_dev, 4)) {
+        return false;
+    }
+    const size_t m = (size_t)a.m, nv = (size_t)a.n_v_heads, f = sizeof(float);
+    const Span pos = {pos_dev, sizeof(int)};
+    const Span state = {a.state, nv * D * D * f}, out = {a.o_out, m * nv * D * f};
+    if (!apart(pos, state) || !apart(pos, out)) {
+        return false;
+    }
+    return a.status == NULL || apart(pos, {a.status, f});
 }
 
 #if defined(INFERENCE_CUDA_FAULT_QUALIFICATION) || defined(INFERENCE_CUDA_GDN_MUTANTS)
@@ -261,6 +281,11 @@ __device__ __forceinline__ float l2_den(float sum, float eps) {
     }
 }
 
+__device__ __forceinline__ bool bad_pos_bounds(const ScanArgs &a) {
+    const long long p0 = a.pos_dev ? (long long)*a.pos_dev : (long long)a.p0;
+    return p0 < 0 || p0 + a.m > a.ctx_tokens;
+}
+
 template <bool kSigmoid>
 __device__ __forceinline__ float out_gate(float z) {
     if constexpr (kSigmoid) {
@@ -305,7 +330,7 @@ __global__ void __launch_bounds__(kLanes * kWarps, 2) gdn_scan_seq_k(ScanArgs a)
     // columns for every t and ORs mask 8 into the optional status word; the g == 0 lanes
     // hold the block's 32 columns (one per warp), so every NaN write hits one column exactly
     // once.
-    if ((long long)a.p0 < 0 || (long long)a.p0 + a.m > a.ctx_tokens) {
+    if (bad_pos_bounds(a)) {
         if (a.status && blockIdx.x == 0 && blockIdx.z == 0 && threadIdx.x == 0 &&
             threadIdx.y == 0) {
             atomicOr(a.status, INFERENCE_CUDA_PREFILL_STATUS_BOUND_VIOLATION);
@@ -517,7 +542,7 @@ __global__ void __launch_bounds__(kLanes * kW, kTile / kW) gdn_scan_seq_cols_k(S
     const int g = lane & 7, cg = lane >> 3;
     const int col = blockIdx.z * (mutant == 6 ? 32 : kCols) + w * 4 + cg;
     float *st = a.state + (size_t)h * D * D;
-    if (mutant != 23 && ((long long)a.p0 < 0 || (long long)a.p0 + a.m > a.ctx_tokens)) {
+    if (mutant != 23 && bad_pos_bounds(a)) {
         if (a.status && blockIdx.x == 0 && blockIdx.z == 0 && threadIdx.x == 0 &&
             threadIdx.y == 0) {
             atomicOr(a.status, INFERENCE_CUDA_PREFILL_STATUS_BOUND_VIOLATION);
@@ -656,7 +681,7 @@ __global__ void __launch_bounds__(kLanes * kW, kTile / kW) gdn_scan_seq_cols_k(S
 template <bool kSigmoid>
 __global__ void gdn_out_gate_k(ScanArgs a) {
     const int h = blockIdx.x, t = blockIdx.y, j = threadIdx.x;
-    if ((long long)a.p0 < 0 || (long long)a.p0 + a.m > a.ctx_tokens) {
+    if (bad_pos_bounds(a)) {
         if (a.status && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
             atomicOr(a.status, INFERENCE_CUDA_PREFILL_STATUS_BOUND_VIOLATION);
         }
@@ -839,7 +864,7 @@ __global__ void __launch_bounds__(kLanes * kChunkWarps, 1) gdn_scan_chunk_k(Scan
 #else
     constexpr int mutant = 0;  // a mutant branch is the constant false and compiles away
 #endif
-    if ((long long)a.p0 < 0 || (long long)a.p0 + a.m > a.ctx_tokens) {
+    if (bad_pos_bounds(a)) {
         if (a.status && blockIdx.x == 0 && blockIdx.z == 0 && tid == 0) {
             atomicOr(a.status, INFERENCE_CUDA_PREFILL_STATUS_BOUND_VIOLATION);
         }
@@ -1349,6 +1374,24 @@ extern "C" int inference_cuda_gdn_scan_seq_launch(
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const Failure failure = launch_scan(to_args(args), args->form, 0, stream);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_gdn_scan_seq_dev_pos_launch(
+    const inference_cuda_gdn_scan_seq_args *args, const void *pos_dev, void *stream,
+    int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (args == NULL || !valid_dev_pos(*args, pos_dev, stream)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        ScanArgs k = to_args(args);
+        k.pos_dev = (const int *)pos_dev;
+        const Failure failure = launch_scan(k, args->form, 0, stream);
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
     } catch (...) {
