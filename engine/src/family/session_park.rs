@@ -2125,6 +2125,12 @@ pub(crate) struct RestoreStageBreakdown {
 
 /// Atomic counters and gauges for idle-session parking and semantic GDN anchors.
 #[derive(Default)]
+struct AnchorMetaTable {
+    items: Vec<AnchorSlotMeta>,
+    by_ns: HashMap<CausalChunkNamespace, crate::family::prefix_index::TokenPrefixIndex<usize>>,
+}
+
+#[derive(Default)]
 pub(crate) struct SessionParkTelemetry {
     armed: AtomicBool,
     park_idle_turn_end: AtomicU64,
@@ -2177,7 +2183,7 @@ pub(crate) struct SessionParkTelemetry {
     policy: Mutex<SessionParkPolicy>,
     save_hint: Mutex<SaveHint>,
     restore_skip_blocks: Mutex<Option<usize>>,
-    anchor_meta: Mutex<Vec<AnchorSlotMeta>>,
+    anchor_meta: Mutex<AnchorMetaTable>,
     last_restore_stages: Mutex<RestoreStageBreakdown>,
     active_namespace: Mutex<Option<CausalChunkNamespace>>,
 }
@@ -2228,7 +2234,18 @@ impl SessionParkTelemetry {
     }
 
     pub(crate) fn set_anchor_meta(&self, meta: Vec<AnchorSlotMeta>) {
-        *self.anchor_meta.lock().unwrap_or_else(|e| e.into_inner()) = meta;
+        let mut by_ns: HashMap<
+            CausalChunkNamespace,
+            crate::family::prefix_index::TokenPrefixIndex<usize>,
+        > = HashMap::new();
+        for (idx, item) in meta.iter().enumerate() {
+            by_ns
+                .entry(item.namespace)
+                .or_default()
+                .insert(Arc::clone(&item.key), idx);
+        }
+        *self.anchor_meta.lock().unwrap_or_else(|e| e.into_inner()) =
+            AnchorMetaTable { items: meta, by_ns };
     }
 
     pub(crate) fn set_last_restore_stages(&self, stages: RestoreStageBreakdown) {
@@ -2256,20 +2273,26 @@ impl SessionParkTelemetry {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let guard = self.anchor_meta.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .iter()
-            .filter(|a| {
-                active_ns.is_none_or(|ns| a.namespace == ns)
-                    && a.key.len() <= max_len
-                    && prompt.starts_with(&a.key)
-            })
-            .max_by_key(|a| a.key.len())
-            .cloned()
+        let best_idx = match active_ns {
+            Some(ns) => guard
+                .by_ns
+                .get(&ns)
+                .and_then(|trie| trie.longest_prefix(prompt, max_len))
+                .map(|(_, &idx)| idx),
+            None => guard
+                .by_ns
+                .values()
+                .filter_map(|trie| trie.longest_prefix(prompt, max_len))
+                .max_by_key(|&(len, _)| len)
+                .map(|(_, &idx)| idx),
+        };
+        best_idx.map(|idx| guard.items[idx].clone())
     }
 
     pub(crate) fn max_vram_owned_blocks(&self, slot_id: u64) -> Option<usize> {
         let guard = self.anchor_meta.lock().unwrap_or_else(|e| e.into_inner());
         guard
+            .items
             .iter()
             .filter(|a| a.vram_owner_slot == Some(slot_id))
             .map(|a| a.full_blocks)
@@ -7126,6 +7149,10 @@ pub(crate) struct SessionParkStore {
     d2h_pool_namespace: Option<CausalChunkNamespace>,
     d2h_pool_cross_tenant: bool,
     anchors: Vec<SemanticGdnAnchor>,
+    anchor_ids: Vec<u64>,
+    next_anchor_id: u64,
+    anchor_index_by_ns:
+        HashMap<CausalChunkNamespace, crate::family::prefix_index::TokenPrefixIndex<u64>>,
     anchor_meta_dirty: AtomicBool,
     anchor_seq: u64,
     throughput: TierThroughputEstimator,
@@ -7315,6 +7342,9 @@ impl SessionParkStore {
             d2h_pool_namespace: None,
             d2h_pool_cross_tenant: false,
             anchors: Vec::new(),
+            anchor_ids: Vec::new(),
+            next_anchor_id: 1,
+            anchor_index_by_ns: HashMap::new(),
             anchor_meta_dirty: AtomicBool::new(true),
             anchor_seq: 0,
             throughput: TierThroughputEstimator::default(),
@@ -7577,18 +7607,10 @@ impl SessionParkStore {
             return 0;
         }
         let max_len = limit.min(prompt.len() - 1);
-        let mut best_len = 0usize;
-        for a in &self.anchors {
-            let len = a.key.len();
-            if a.namespace == self.namespace
-                && len <= max_len
-                && len > best_len
-                && prompt.starts_with(&a.key)
-            {
-                best_len = len;
-            }
-        }
-        best_len
+        self.anchor_index_by_ns
+            .get(&self.namespace)
+            .and_then(|trie| trie.longest_prefix(prompt, max_len))
+            .map_or(0, |(len, _)| len)
     }
 
     #[cfg(test)]
@@ -8144,8 +8166,37 @@ impl SessionParkStore {
         self.evict_anchor_at_logged(index, None);
     }
 
+    fn index_anchor(&mut self, ns: CausalChunkNamespace, key: Arc<[u32]>, id: u64) {
+        self.anchor_index_by_ns
+            .entry(ns)
+            .or_default()
+            .insert(key, id);
+    }
+
+    fn push_anchor(&mut self, anchor: SemanticGdnAnchor) {
+        let id = self.next_anchor_id;
+        self.next_anchor_id = self.next_anchor_id.wrapping_add(1);
+        let ns = anchor.namespace;
+        let key = Arc::clone(&anchor.key);
+        self.anchors.push(anchor);
+        self.anchor_ids.push(id);
+        self.index_anchor(ns, key, id);
+    }
+
+    fn unindex_anchor(&mut self, ns: CausalChunkNamespace, key: &[u32], id: u64) {
+        if let Some(trie) = self.anchor_index_by_ns.get_mut(&ns) {
+            let removed = trie.remove_matching(key, |&v| v == id);
+            debug_assert_eq!(removed, Some(id));
+            if trie.is_empty() {
+                self.anchor_index_by_ns.remove(&ns);
+            }
+        }
+    }
+
     fn evict_anchor_at_logged(&mut self, index: usize, tx: Option<&mut SaveTransaction>) {
         let evicted = self.anchors.remove(index);
+        let evicted_id = self.anchor_ids.remove(index);
+        self.unindex_anchor(evicted.namespace, &evicted.key, evicted_id);
         self.anchor_meta_dirty.store(true, Ordering::Relaxed);
         self.telemetry.inc_anchors_evicted(1);
         self.release_anchor_chunks_logged(&evicted.block_chunks, tx);
@@ -8183,12 +8234,18 @@ impl SessionParkStore {
         // so each diverging anchor resolves its deepest shared ancestor in O(log A) instead
         // of rescanning all anchors and prefixes in O(A^2 * L).
         let mut prefixes: Vec<(usize, usize)> = self
-            .anchors
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.namespace == self.namespace && incoming_key.starts_with(&a.key))
-            .map(|(idx, a)| (a.key.len(), idx))
-            .collect();
+            .anchor_index_by_ns
+            .get(&self.namespace)
+            .map(|trie| {
+                trie.collect_prefixes_descending(incoming_key, incoming_key.len())
+                    .into_iter()
+                    .filter_map(|(len, &id)| {
+                        let idx = self.anchor_ids.iter().position(|&aid| aid == id)?;
+                        Some((len, idx))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         if prefixes.is_empty() {
             return false;
         }
@@ -8291,9 +8348,10 @@ impl SessionParkStore {
         anchor.last_used_seq = self.anchor_seq;
 
         if let Some(pos) = self
-            .anchors
-            .iter()
-            .position(|a| a.namespace == anchor.namespace && a.key.as_ref() == anchor.key.as_ref())
+            .anchor_index_by_ns
+            .get(&anchor.namespace)
+            .and_then(|trie| trie.get(anchor.key.as_ref()))
+            .and_then(|&id| self.anchor_ids.iter().position(|&aid| aid == id))
         {
             if self.anchors[pos].kind == AnchorKind::Root {
                 anchor.kind = AnchorKind::Root;
@@ -8303,6 +8361,8 @@ impl SessionParkStore {
                 anchor.kind = AnchorKind::Fork;
             }
             let old = self.anchors.remove(pos);
+            let old_id = self.anchor_ids.remove(pos);
+            self.unindex_anchor(old.namespace, &old.key, old_id);
             self.anchor_meta_dirty.store(true, Ordering::Relaxed);
             self.release_anchor_chunks_logged(&old.block_chunks, tx.as_deref_mut());
             recycle_gdn_snapshot_arc(&mut self.gdn_buf_pool, old.gdn);
@@ -8313,15 +8373,27 @@ impl SessionParkStore {
         }
 
         if anchor.kind == AnchorKind::PostDecode {
-            let mut idx = 0;
-            while idx < self.anchors.len() {
-                if self.anchors[idx].namespace == anchor.namespace
-                    && self.anchors[idx].kind == AnchorKind::PostDecode
-                    && anchor.key.starts_with(&self.anchors[idx].key)
-                {
-                    self.evict_anchor_at_logged(idx, tx.as_deref_mut());
-                } else {
-                    idx += 1;
+            let victim_ids: Vec<u64> = self
+                .anchor_index_by_ns
+                .get(&anchor.namespace)
+                .map(|trie| {
+                    trie.collect_prefixes_descending(&anchor.key, anchor.key.len())
+                        .into_iter()
+                        .map(|(_, &id)| id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !victim_ids.is_empty() {
+                let mut idx = 0;
+                while idx < self.anchors.len() {
+                    if self.anchors[idx].namespace == anchor.namespace
+                        && self.anchors[idx].kind == AnchorKind::PostDecode
+                        && victim_ids.contains(&self.anchor_ids[idx])
+                    {
+                        self.evict_anchor_at_logged(idx, tx.as_deref_mut());
+                    } else {
+                        idx += 1;
+                    }
                 }
             }
         }
@@ -8338,7 +8410,7 @@ impl SessionParkStore {
         }
 
         self.pin_anchor_chunks_logged(&anchor.block_chunks, tx);
-        self.anchors.push(anchor);
+        self.push_anchor(anchor);
         self.anchor_meta_dirty.store(true, Ordering::Relaxed);
         self.clear_satisfied_vram_owners();
         Ok(true)
@@ -8849,18 +8921,12 @@ impl SessionParkStore {
     }
 
     fn find_best_matching_anchor_idx(&self, prompt: &[u32], max_len: usize) -> Option<usize> {
-        let mut best: Option<(usize, usize)> = None;
-        for (idx, anchor) in self.anchors.iter().enumerate() {
-            let len = anchor.key.len();
-            if anchor.namespace == self.namespace
-                && len <= max_len
-                && best.is_none_or(|(_, best_len)| len > best_len)
-                && prompt.starts_with(&anchor.key)
-            {
-                best = Some((idx, len));
-            }
-        }
-        best.map(|(idx, _)| idx)
+        let &id = self
+            .anchor_index_by_ns
+            .get(&self.namespace)?
+            .longest_prefix(prompt, max_len)?
+            .1;
+        self.anchor_ids.iter().position(|&aid| aid == id)
     }
 
     pub(crate) fn find_and_load_longest(
@@ -8945,15 +9011,10 @@ impl SessionParkStore {
             return None;
         }
         let max_len = limit.min(prompt.len() - 1);
-        self.anchors
-            .iter()
-            .filter(|a| {
-                a.namespace == self.namespace
-                    && a.key.len() <= max_len
-                    && prompt.starts_with(&a.key)
-            })
-            .map(|a| a.key.len())
-            .max()
+        self.anchor_index_by_ns
+            .get(&self.namespace)
+            .and_then(|trie| trie.longest_prefix(prompt, max_len))
+            .map(|(len, _)| len)
     }
 
     pub(crate) fn commit_loaded_restore(
@@ -23150,25 +23211,23 @@ mod tests {
             vram_owner_slot: None,
         };
         // Two prefix ancestors at lengths 4 and 8, plus diverging siblings matching lengths 5 and 9.
-        store
-            .anchors
-            .push(mk_anchor(ns, vec![1, 2, 3, 4], AnchorKind::TurnPreThink));
-        store.anchors.push(mk_anchor(
+        store.push_anchor(mk_anchor(ns, vec![1, 2, 3, 4], AnchorKind::TurnPreThink));
+        store.push_anchor(mk_anchor(
             ns,
             vec![1, 2, 3, 4, 5, 6, 7, 8],
             AnchorKind::TurnPreThink,
         ));
-        store.anchors.push(mk_anchor(
+        store.push_anchor(mk_anchor(
             ns,
             vec![1, 2, 3, 4, 5, 99],
             AnchorKind::TurnPreThink,
         ));
-        store.anchors.push(mk_anchor(
+        store.push_anchor(mk_anchor(
             ns,
             vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 88],
             AnchorKind::TurnPreThink,
         ));
-        store.anchors.push(mk_anchor(
+        store.push_anchor(mk_anchor(
             other_ns,
             vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 77],
             AnchorKind::TurnPreThink,
