@@ -2754,16 +2754,6 @@ fn metal_derived_page_batch_e2e_k2v1_k2v4_k4v4() {
         let mut worst_kern = 0.0f64;
         for h in 0..gqa {
             let qh = &q[h * hd..(h + 1) * hd];
-            let mut ms = Vec::with_capacity(n_pages);
-            let mut ls = Vec::with_capacity(n_pages);
-            let mut vs = Vec::with_capacity(n_pages * hd);
-            for &(kp, vp) in &pairs {
-                let partial = linear_page_partial(kp, vp, qh, f64::from(scale)).expect("linear");
-                ms.push(partial.m as f32);
-                ls.push(partial.l as f32);
-                vs.extend(partial.v.iter().map(|&x| x as f32));
-            }
-            let lin_out = merge_splits(&ms, &ls, &vs, hd, f64::from(sink_logit));
             let query = Query {
                 vector: qh,
                 scale: f64::from(scale),
@@ -2774,6 +2764,17 @@ fn metal_derived_page_batch_e2e_k2v1_k2v4_k4v4() {
                 },
                 position: total_rows as u64,
             };
+            let lin_out = crate::family::step::derived_attention::fast_linear::attend_linear(
+                &query,
+                f64::from(sink_logit),
+                Partitions {
+                    pages: &pairs,
+                    resident: &[],
+                    tail: total_rows as u64..total_rows as u64,
+                    exact: |_| Ok((vec![0.0; hd], vec![0.0; hd])),
+                },
+            )
+            .expect("attend_linear");
             let kern_out = attend_kernel(
                 &query,
                 f64::from(sink_logit),
