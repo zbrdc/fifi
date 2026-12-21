@@ -3218,24 +3218,36 @@ impl KvDisk {
         &self,
         max_positions: usize,
     ) -> Vec<(std::sync::Arc<[u32]>, u64)> {
-        let state = self.shared.lock();
-        let namespace = state.namespace;
+        let candidates = {
+            let state = self.shared.lock();
+            let namespace = state.namespace;
+            state
+                .records
+                .iter()
+                .filter(|record| {
+                    record.namespace == namespace
+                        && record.tokens.len() > 1
+                        && record.tokens.len() - 1 <= max_positions
+                })
+                .map(|record| {
+                    (
+                        record.sha,
+                        Arc::clone(&record.tokens),
+                        record.objects.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
         let mut entries = Vec::new();
         let mut checked_objects: std::collections::HashMap<[u8; 32], Option<u64>> =
             std::collections::HashMap::new();
-        for record in &state.records {
-            if record.namespace != namespace {
-                continue;
-            }
-            if record.tokens.len() <= 1 || record.tokens.len() - 1 > max_positions {
-                continue;
-            }
-            if !self.shared.root.entry_path(&record.sha).is_file() {
+        for (sha, tokens, objects) in candidates {
+            if !self.shared.root.entry_path(&sha).is_file() {
                 continue;
             }
             let mut total_bytes = 0u64;
             let mut valid = true;
-            for (obj_id, expected_bytes) in &record.objects {
+            for (obj_id, expected_bytes) in &objects {
                 let actual_size = *checked_objects.entry(obj_id.0).or_insert_with(|| {
                     std::fs::metadata(self.shared.root.object_path(obj_id))
                         .ok()
@@ -3249,7 +3261,7 @@ impl KvDisk {
                 total_bytes = total_bytes.saturating_add(*expected_bytes);
             }
             if valid && total_bytes > 0 {
-                entries.push((Arc::clone(&record.tokens), total_bytes));
+                entries.push((tokens, total_bytes));
             }
         }
         entries
