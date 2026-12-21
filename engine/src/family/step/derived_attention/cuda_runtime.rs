@@ -6,7 +6,7 @@
 //!   causal `QueryCov` metric) charged through the shared `Quota` and keyed by the caller's real
 //!   tenant scope digest (`optional_tenant_scope_digest`).
 //! - Accumulates causal `Q^T Q` on device with zero prefill D2H syncs; at each `chunk_rows` seal
-//!   boundary computes `f64` moments on device (`31.63x` less D2H than FP16 KV), fits the table
+//!   boundary computes `f64` moments on device (`15.81x` less D2H than FP16 KV), fits the table
 //!   via `kvq_codec::fit_cov`/`fit_bits`, and encodes/packs directly into VRAM with `O(1)` D2D
 //!   page growth (zero host KV mirror, zero packed-code H2D upload, zero `O(P^2)` re-upload).
 //! - Steady-state decode (`n == 1`) performs zero D2H syncs and zero heap allocations, launching
@@ -579,10 +579,6 @@ impl SlotState {
         }
         self.q_gram_dirty = false;
         Ok(())
-    }
-
-    fn sealed_pages(&self) -> usize {
-        self.heads.first().map_or(0, |h| h.page_ids.len())
     }
 
     fn ensure_exact(
