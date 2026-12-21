@@ -36,7 +36,8 @@ use crate::kernels::cuda::context::{
     Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
 };
 use crate::kernels::cuda::native::prefill::attn_prefill::{
-    AttnBlockTableRaw, AttnKvRaw, AttnPrefillLaunch, AttnPrefillRaw, attn_prefill_d512_supported,
+    AttnBlockTableRaw, AttnKvRaw, AttnPrefillLaunch, AttnPrefillRaw,
+    attn_prefill_d128_paged_supported, attn_prefill_d512_supported,
     attn_prefill_f16_group4_supported, attn_prefill_launch, attn_prefill_paged_launch,
     attn_prefill_q8_d256_supported,
 };
@@ -1128,6 +1129,53 @@ fn check_kv_views(
     Ok(())
 }
 
+/// The rules of the paged head_dim 128 Q8 FA2 kernels on top of the shared view checks: both
+/// planes Q8 affine with 32-value groups and no bias, GQA group 8 or 16, and 8-byte aligned
+/// payload/strides matching `q8_d128_fa2_views`.
+fn check_d128_paged(
+    call: &AttnPrefillCall<'_>,
+    views: &[AttnKvView<'_>; 2],
+) -> Result<(i32, bool), EngError> {
+    let shape = &call.shape;
+    let group = if shape.n_head == 16 * shape.n_kv_head {
+        16
+    } else if shape.n_head == 8 * shape.n_kv_head {
+        8
+    } else {
+        return Err(rule(
+            "paged",
+            "paged head_dim 128 prefill requires GQA group 8 or 16",
+        ));
+    };
+    let mut fast_signed_f16 = true;
+    for view in views {
+        let strides = view.layout.payload_strides;
+        let AttnKvStorage::Q8Affine {
+            group_size: 32,
+            signed,
+        } = view.layout.storage
+        else {
+            return Err(rule(
+                "storage",
+                "paged head_dim 128 prefill requires Q8 affine K and V planes with group_size 32",
+            ));
+        };
+        let scale_dtype = view.layout.scales.as_ref().map(|s| s.dtype);
+        fast_signed_f16 &= signed && scale_dtype == Some(Dtype::F16);
+        let align_ok = view.layout.bias.is_none()
+            && view.payload.offset().is_multiple_of(8)
+            && (shape.cache_rows <= 1 || strides.time_stride_bytes.is_multiple_of(8))
+            && (shape.n_kv_head <= 1 || strides.head_stride_bytes.is_multiple_of(8));
+        if !align_ok {
+            return Err(rule(
+                "storage",
+                "paged head_dim 128 prefill requires no bias and 8-byte aligned payload/strides",
+            ));
+        }
+    }
+    Ok((group, fast_signed_f16))
+}
+
 /// The rules of the head_dim 512 kernel on top of the shared view checks: both planes Q8
 /// affine with 32-value groups and no bias, four query heads per kv head, and payload rows
 /// and heads the kernel's 16-byte loads can address.
@@ -1281,7 +1329,7 @@ impl CudaContext {
             })
     }
 
-    /// Queues paged `head_dim` in `{256, 512}` chunked-prefill attention over 128-token KV8 slab blocks
+    /// Queues paged `head_dim` in `{128, 256, 512}` chunked-prefill attention over 128-token KV8 slab blocks
     /// indexed by `paged.block_table`, sharing the `sm_80+` MMA part and combine kernels with
     /// [`Self::attn_prefill`].
     pub(crate) fn attn_prefill_paged(
@@ -1291,10 +1339,22 @@ impl CudaContext {
         paged: AttnBlockTable<'_>,
     ) -> Result<(), EngError> {
         const BLOCK_TOKENS: usize = 128;
-        if call.shape.head_dim != CPF_ATTN_WIDE_HEAD_DIM && call.shape.head_dim != 256 {
+        if call.shape.head_dim != CPF_ATTN_WIDE_HEAD_DIM
+            && call.shape.head_dim != 256
+            && call.shape.head_dim != 128
+        {
             return Err(rule(
                 "paged",
-                &format!("paged prefill requires head_dim 256 or {CPF_ATTN_WIDE_HEAD_DIM}"),
+                &format!("paged prefill requires head_dim 128, 256, or {CPF_ATTN_WIDE_HEAD_DIM}"),
+            ));
+        }
+        if call.shape.head_dim == 128
+            && call.shape.n_head != 8 * call.shape.n_kv_head
+            && call.shape.n_head != 16 * call.shape.n_kv_head
+        {
+            return Err(rule(
+                "paged",
+                "paged head_dim 128 prefill requires GQA group 8 or 16",
             ));
         }
         if call.span.window != 0 || call.span.ring != 0 {
@@ -1368,6 +1428,14 @@ impl CudaContext {
             require_apart(&bt_claim, &Claim::of("status", status, 4))?;
         }
         check_kv_views(self, &call, &need)?;
+        if call.shape.head_dim == 128 {
+            let views = call
+                .kv_views
+                .as_ref()
+                .ok_or_else(|| rule("kv_views", "paged prefill requires Q8 affine KV views"))?;
+            let (group, fast_signed_f16) = check_d128_paged(&call, views)?;
+            self.check_d128_paged_device(group, fast_signed_f16)?;
+        }
         if call.shape.head_dim == CPF_ATTN_WIDE_HEAD_DIM {
             self.check_wide_device()?;
         }
@@ -1567,6 +1635,30 @@ impl CudaContext {
     /// as on a Xavier build, or an opt-in below 80 KB of shared memory per block), before any
     /// device write: the kernel would otherwise trap and latch the context. A failed query
     /// is not latched either.
+    fn check_d128_paged_device(&self, group: i32, fast_signed_f16: bool) -> Result<(), EngError> {
+        let supported = {
+            let _dispatch = self.enter()?;
+            attn_prefill_d128_paged_supported(group, fast_signed_f16).map_err(|status| {
+                crate::kernels::cuda::diagnostic_backend_error(
+                    "attn_prefill paged head_dim 128 device query",
+                    status,
+                )
+            })?
+        };
+        if supported {
+            Ok(())
+        } else {
+            Err(rule(
+                "device",
+                &format!(
+                    "paged head_dim 128 GQA {group} (fast_signed_f16={fast_signed_f16}) needs \
+                     sm_80+ PTX, opt-in shared memory, and zero local stack bytes, which this \
+                     device or build does not provide"
+                ),
+            ))
+        }
+    }
+
     fn check_wide_device(&self) -> Result<(), EngError> {
         if self.attn_prefill_wide_supported()? {
             Ok(())

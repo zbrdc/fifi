@@ -175,6 +175,12 @@ unsafe extern "C" {
     fn attn_prefill_q8_d256_supported_raw(out_supported: *mut c_int) -> c_int;
     #[link_name = "inference_cuda_attn_prefill_f16_group4_supported"]
     fn attn_prefill_f16_group4_supported_raw(out_supported: *mut c_int) -> c_int;
+    #[link_name = "inference_cuda_attn_prefill_d128_paged_supported"]
+    fn attn_prefill_d128_paged_supported_raw(
+        group: c_int,
+        fast_signed_f16: c_int,
+        out_supported: *mut c_int,
+    ) -> c_int;
     #[link_name = "inference_cuda_attn_prefill_launch"]
     fn attn_prefill_launch_raw(
         args: *const AttnPrefillArgsRaw,
@@ -757,6 +763,29 @@ pub(in crate::kernels::cuda) fn attn_prefill_f16_group4_supported() -> Result<bo
     // and keeps no pointer. It reads device and function attributes, launches, allocates and
     // copies nothing, and runs under the dispatch guard on the thread that owns the context.
     let status = unsafe { attn_prefill_f16_group4_supported_raw(&mut supported) };
+    if status == 0 {
+        Ok(supported != 0)
+    } else {
+        Err(status)
+    }
+}
+
+/// Whether the calling thread's current device can run the paged Q8 head_dim 128 FA2 kernel for
+/// GQA `group` (8 or 16) and `fast_signed_f16`.
+pub(in crate::kernels::cuda) fn attn_prefill_d128_paged_supported(
+    group: i32,
+    fast_signed_f16: bool,
+) -> Result<bool, c_int> {
+    let mut supported: c_int = 0;
+    // SAFETY: `supported` is a live writable `c_int`; the entry queries device/kernel attributes
+    // only and launches nothing.
+    let status = unsafe {
+        attn_prefill_d128_paged_supported_raw(
+            group as c_int,
+            i32::from(fast_signed_f16) as c_int,
+            &mut supported,
+        )
+    };
     if status == 0 {
         Ok(supported != 0)
     } else {
