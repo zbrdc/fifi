@@ -105,11 +105,14 @@ impl WindowScratch {
             .ok_or_else(|| {
                 EngError::MemoryPlan("window scratch: state table size overflows".into())
             })?;
+        let status_bytes = cap
+            .checked_mul(size_of::<i32>())
+            .ok_or_else(|| EngError::MemoryPlan("window scratch: status size overflows".into()))?;
         let draw = DrawBuffers::new_strided(ctx, cap, sampler_vocab, head_rows, shortlist::WIDE_K)?;
         let logits = ctx.allocate(logits_bytes)?;
         let kv_tables = ctx.allocate(kv_bytes)?;
         let state_tables = ctx.allocate(state_bytes)?;
-        let status = ctx.allocate(size_of::<i32>())?;
+        let status = ctx.allocate(status_bytes)?;
         Ok(Self {
             cap,
             head_rows,
