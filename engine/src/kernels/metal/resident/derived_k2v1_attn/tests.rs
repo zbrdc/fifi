@@ -1698,3 +1698,590 @@ fn bench_metal_derived_k2v1_xfamily_32k_256k() {
         }
     }
 }
+
+#[test]
+fn metal_derived_k2v1_attn_gqa_multipage_3d_matches_per_page_and_refuses_bad_shapes() {
+    let rig = Rig::new();
+    let (hd, rows, gqa, splits, tile_g) = (128usize, 64usize, 5usize, 8usize, 4usize);
+    let scale = (hd as f32).sqrt().recip();
+    let tenant = [0x61u8; 32];
+    let mk_page = |seed: u32| {
+        let k_data = synth(rows * hd, seed);
+        let v_data = synth(rows * hd, seed ^ 0x2a);
+        let mk = mixed_metric(hd, seed ^ 0x55);
+        let mv = mixed_metric(hd, seed ^ 0xaa);
+        let mut store = DerivedStore::new(
+            Arc::new(Quota::new(0, 64 << 20)),
+            tenant,
+            CodecConfig {
+                chunk_rows: rows,
+                ..CodecConfig::k2v1()
+            },
+        );
+        let k_id = store
+            .fit(
+                PageKey {
+                    tenant,
+                    slot: 0,
+                    visit: 0,
+                    kv_head: 0,
+                    plane: Plane::Key,
+                    first_row: 0,
+                    rows,
+                },
+                PlaneView {
+                    floats: &k_data,
+                    stride: hd,
+                    row_width: hd,
+                },
+                rows,
+                &mk,
+            )
+            .expect("fit k");
+        let v_id = store
+            .fit(
+                PageKey {
+                    tenant,
+                    slot: 0,
+                    visit: 0,
+                    kv_head: 0,
+                    plane: Plane::Value,
+                    first_row: 0,
+                    rows,
+                },
+                PlaneView {
+                    floats: &v_data,
+                    stride: hd,
+                    row_width: hd,
+                },
+                rows,
+                &mv,
+            )
+            .expect("fit v");
+        let kp = store.get(&k_id).expect("k");
+        let vp = store.get(&v_id).expect("v");
+        let (ki, ka) = kp.table_words();
+        let (vi, va) = vp.table_words();
+        (
+            kp.row_words(),
+            vp.row_words(),
+            u32_bytes(kp.packed_rows()),
+            u32_bytes(vp.packed_rows()),
+            i8_bytes(ki),
+            f32_bytes(ka),
+            i8_bytes(vi),
+            f32_bytes(va),
+        )
+    };
+
+    let p0 = mk_page(0x111);
+    let p1 = mk_page(0x222);
+    let (kw, vw) = (p0.0, p0.1);
+    assert_eq!((p1.0, p1.1), (kw, vw));
+    let q_buf = Padded::new(&rig.ctx, &f32_bytes(&synth(gqa * hd, 0x77)), 0);
+
+    // Case 1: table_shared = true across 3 pages (reusing p0 tables, distinct packed rows).
+    let n_shared = 3usize;
+    let mut kp_s = Vec::new();
+    let mut vp_s = Vec::new();
+    for pg in [&p0, &p1, &p0] {
+        kp_s.extend_from_slice(&pg.2);
+        vp_s.extend_from_slice(&pg.3);
+    }
+    let kp_s_buf = Padded::new(&rig.ctx, &kp_s, 0);
+    let vp_s_buf = Padded::new(&rig.ctx, &vp_s, 0);
+    let ki0 = Padded::new(&rig.ctx, &p0.4, 0);
+    let ka0 = Padded::new(&rig.ctx, &p0.5, 0);
+    let vi0 = Padded::new(&rig.ctx, &p0.6, 0);
+    let va0 = Padded::new(&rig.ctx, &p0.7, 0);
+    let ml_bytes = n_shared * gqa * splits * 4;
+    let v_bytes = ml_bytes * hd;
+    let om_ref = Padded::new(&rig.ctx, &vec![0u8; ml_bytes], 0);
+    let ol_ref = Padded::new(&rig.ctx, &vec![0u8; ml_bytes], 0);
+    let ov_ref = Padded::new(&rig.ctx, &vec![0u8; v_bytes], 0);
+    let om_3d = Padded::new(&rig.ctx, &vec![0u8; ml_bytes], 0);
+    let ol_3d = Padded::new(&rig.ctx, &vec![0u8; ml_bytes], 0);
+    let ov_3d = Padded::new(&rig.ctx, &vec![0u8; v_bytes], 0);
+    let st_buf = Padded::new(&rig.ctx, &u32_bytes(&[0]), 0);
+    let shape = DerivedK2v1GqaShape {
+        head_dim: hd,
+        rows,
+        k_row_words: kw,
+        v_row_words: vw,
+        n_splits: splits,
+        gqa_group: gqa,
+        scale,
+    };
+    for p in 0..n_shared {
+        let off = p * gqa * splits * 4;
+        rig.ctx
+            .derived_k2v1_attn_gqa(
+                DerivedK2v1GqaCall {
+                    q: q_buf.all(),
+                    k_packed: kp_s_buf.range(p * p0.2.len(), p0.2.len()),
+                    k_inv8: ki0.all(),
+                    k_aux: ka0.all(),
+                    v_packed: vp_s_buf.range(p * p0.3.len(), p0.3.len()),
+                    v_inv8: vi0.all(),
+                    v_aux: va0.all(),
+                    out_m: om_ref.range(off, gqa * splits * 4),
+                    out_l: ol_ref.range(off, gqa * splits * 4),
+                    out_v: ov_ref.range(off * hd, gqa * splits * hd * 4),
+                    status: st_buf.all(),
+                    shape,
+                },
+                tile_g,
+            )
+            .expect("ref page");
+    }
+    rig.ctx
+        .derived_k2v1_attn_gqa_pages(
+            DerivedK2v1GqaCall {
+                q: q_buf.all(),
+                k_packed: kp_s_buf.all(),
+                k_inv8: ki0.all(),
+                k_aux: ka0.all(),
+                v_packed: vp_s_buf.all(),
+                v_inv8: vi0.all(),
+                v_aux: va0.all(),
+                out_m: om_3d.all(),
+                out_l: ol_3d.all(),
+                out_v: ov_3d.all(),
+                status: st_buf.all(),
+                shape,
+            },
+            tile_g,
+            n_shared,
+            true,
+        )
+        .expect("3d shared");
+    assert_eq!(read_u32(&st_buf, "shared st"), 0);
+    assert_eq!(om_3d.read("om"), om_ref.read("om"));
+    assert_eq!(ol_3d.read("ol"), ol_ref.read("ol"));
+    assert_eq!(ov_3d.read("ov"), ov_ref.read("ov"));
+
+    // Case 2: table_shared = false with distinct per-page transform tables.
+    let n_ind = 2usize;
+    let kp_i = Padded::new(&rig.ctx, &[p0.2.clone(), p1.2.clone()].concat(), 0);
+    let vp_i = Padded::new(&rig.ctx, &[p0.3.clone(), p1.3.clone()].concat(), 0);
+    let ki_i = Padded::new(&rig.ctx, &[p0.4.clone(), p1.4.clone()].concat(), 0);
+    let ka_i = Padded::new(&rig.ctx, &[p0.5.clone(), p1.5.clone()].concat(), 0);
+    let vi_i = Padded::new(&rig.ctx, &[p0.6.clone(), p1.6.clone()].concat(), 0);
+    let va_i = Padded::new(&rig.ctx, &[p0.7.clone(), p1.7.clone()].concat(), 0);
+    let ml_i = n_ind * gqa * splits * 4;
+    let v_i = ml_i * hd;
+    let om_ir = Padded::new(&rig.ctx, &vec![0u8; ml_i], 0);
+    let ol_ir = Padded::new(&rig.ctx, &vec![0u8; ml_i], 0);
+    let ov_ir = Padded::new(&rig.ctx, &vec![0u8; v_i], 0);
+    let om_i3 = Padded::new(&rig.ctx, &vec![0u8; ml_i], 0);
+    let ol_i3 = Padded::new(&rig.ctx, &vec![0u8; ml_i], 0);
+    let ov_i3 = Padded::new(&rig.ctx, &vec![0u8; v_i], 0);
+    for p in 0..n_ind {
+        let off = p * gqa * splits * 4;
+        rig.ctx
+            .derived_k2v1_attn_gqa(
+                DerivedK2v1GqaCall {
+                    q: q_buf.all(),
+                    k_packed: kp_i.range(p * p0.2.len(), p0.2.len()),
+                    k_inv8: ki_i.range(p * p0.4.len(), p0.4.len()),
+                    k_aux: ka_i.range(p * p0.5.len(), p0.5.len()),
+                    v_packed: vp_i.range(p * p0.3.len(), p0.3.len()),
+                    v_inv8: vi_i.range(p * p0.6.len(), p0.6.len()),
+                    v_aux: va_i.range(p * p0.7.len(), p0.7.len()),
+                    out_m: om_ir.range(off, gqa * splits * 4),
+                    out_l: ol_ir.range(off, gqa * splits * 4),
+                    out_v: ov_ir.range(off * hd, gqa * splits * hd * 4),
+                    status: st_buf.all(),
+                    shape,
+                },
+                tile_g,
+            )
+            .expect("ref ind page");
+    }
+    rig.ctx
+        .derived_k2v1_attn_gqa_pages(
+            DerivedK2v1GqaCall {
+                q: q_buf.all(),
+                k_packed: kp_i.all(),
+                k_inv8: ki_i.all(),
+                k_aux: ka_i.all(),
+                v_packed: vp_i.all(),
+                v_inv8: vi_i.all(),
+                v_aux: va_i.all(),
+                out_m: om_i3.all(),
+                out_l: ol_i3.all(),
+                out_v: ov_i3.all(),
+                status: st_buf.all(),
+                shape,
+            },
+            tile_g,
+            n_ind,
+            false,
+        )
+        .expect("3d ind");
+    assert_eq!(read_u32(&st_buf, "ind st"), 0);
+    assert_eq!(om_i3.read("om"), om_ir.read("om"));
+    assert_eq!(ol_i3.read("ol"), ol_ir.read("ol"));
+    assert_eq!(ov_i3.read("ov"), ov_ir.read("ov"));
+
+    // End-to-end merge check over 3-D outputs.
+    let out_buf = Padded::new(&rig.ctx, &vec![0u8; gqa * hd * 4], 0);
+    let out_ref = Padded::new(&rig.ctx, &vec![0u8; gqa * hd * 4], 0);
+    let mshape = DerivedK2v1MergeShape {
+        head_dim: hd,
+        gqa_group: gqa,
+        n_pages: n_ind,
+        n_splits: splits,
+        sink_logit: 0.0,
+    };
+    rig.ctx
+        .derived_k2v1_merge(DerivedK2v1MergeCall {
+            in_m: om_ir.all(),
+            in_l: ol_ir.all(),
+            in_v: ov_ir.all(),
+            out: out_ref.all(),
+            status: st_buf.all(),
+            shape: mshape,
+        })
+        .expect("merge ref");
+    rig.ctx
+        .derived_k2v1_merge(DerivedK2v1MergeCall {
+            in_m: om_i3.all(),
+            in_l: ol_i3.all(),
+            in_v: ov_i3.all(),
+            out: out_buf.all(),
+            status: st_buf.all(),
+            shape: mshape,
+        })
+        .expect("merge 3d");
+    assert_eq!(out_buf.read("out"), out_ref.read("out"));
+
+    // Refusals: n_pages == 0, short k_packed, short k_inv8 when table_shared=false, short out_m.
+    let base_call = DerivedK2v1GqaCall {
+        q: q_buf.all(),
+        k_packed: kp_i.all(),
+        k_inv8: ki_i.all(),
+        k_aux: ka_i.all(),
+        v_packed: vp_i.all(),
+        v_inv8: vi_i.all(),
+        v_aux: va_i.all(),
+        out_m: om_i3.all(),
+        out_l: ol_i3.all(),
+        out_v: ov_i3.all(),
+        status: st_buf.all(),
+        shape,
+    };
+    assert!(
+        rig.ctx
+            .derived_k2v1_attn_gqa_pages(base_call, tile_g, 0, true)
+            .is_err()
+    );
+    assert!(
+        rig.ctx
+            .derived_k2v1_attn_gqa_pages(
+                DerivedK2v1GqaCall {
+                    k_packed: kp_i.range(0, p0.2.len()),
+                    ..base_call
+                },
+                tile_g,
+                2,
+                true,
+            )
+            .is_err()
+    );
+    assert!(
+        rig.ctx
+            .derived_k2v1_attn_gqa_pages(
+                DerivedK2v1GqaCall {
+                    k_inv8: ki0.all(),
+                    ..base_call
+                },
+                tile_g,
+                2,
+                false,
+            )
+            .is_err()
+    );
+    assert!(
+        rig.ctx
+            .derived_k2v1_attn_gqa_pages(
+                DerivedK2v1GqaCall {
+                    out_m: om_i3.range(0, gqa * splits * 4),
+                    ..base_call
+                },
+                tile_g,
+                2,
+                false,
+            )
+            .is_err()
+    );
+
+    // Poison page=1's k_aux with NaN (table_shared=false) to prove non-zero page table indexing
+    // raises status |= 4 and that the context stays usable afterward.
+    let mut ka_bad = p0.5.clone();
+    ka_bad.extend_from_slice(&p1.5);
+    let p1_aux_off = p0.5.len();
+    ka_bad[p1_aux_off..p1_aux_off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+    let ka_bad_buf = Padded::new(&rig.ctx, &ka_bad, 0);
+    let st_bad = Padded::new(&rig.ctx, &u32_bytes(&[0]), 0);
+    rig.ctx
+        .derived_k2v1_attn_gqa_pages(
+            DerivedK2v1GqaCall {
+                k_aux: ka_bad_buf.all(),
+                status: st_bad.all(),
+                ..base_call
+            },
+            tile_g,
+            2,
+            false,
+        )
+        .expect("poisoned page=1 launch");
+    assert_eq!(read_u32(&st_bad, "poisoned page=1 st"), 4);
+    rig.ctx
+        .derived_k2v1_attn_gqa_pages(base_call, tile_g, 2, false)
+        .expect("post-refusal launch");
+    assert_eq!(read_u32(&st_buf, "post-refusal st"), 0);
+}
+
+#[test]
+#[ignore = "Metal GPU sweep comparing serial per-page launches vs 3-D multipage grid up to 256K"]
+fn bench_metal_derived_k2v1_xfamily_3d_32k_256k() {
+    let rig = Rig::new();
+    let rows = 8192usize;
+    let max_pages = 32usize;
+    let max_sp = 48usize;
+    for (hd, gqa) in [(256usize, 4usize), (256, 8), (128, 8), (128, 16)] {
+        let tenant = [0x42u8; 32];
+        let k_data = synth(rows * hd, 0x31 + hd as u32 + gqa as u32);
+        let v_data = synth(rows * hd, 0x51 + hd as u32 + gqa as u32);
+        let mk = mixed_metric(hd, 0x71 + hd as u32);
+        let mv = mixed_metric(hd, 0x91 + hd as u32);
+        let mut store = DerivedStore::new(
+            Arc::new(Quota::new(0, 256 << 20)),
+            tenant,
+            CodecConfig {
+                chunk_rows: rows,
+                ..CodecConfig::k2v1()
+            },
+        );
+        let k_id = store
+            .fit(
+                PageKey {
+                    tenant,
+                    slot: 0,
+                    visit: 0,
+                    kv_head: 0,
+                    plane: Plane::Key,
+                    first_row: 0,
+                    rows,
+                },
+                PlaneView {
+                    floats: &k_data,
+                    stride: hd,
+                    row_width: hd,
+                },
+                rows,
+                &mk,
+            )
+            .expect("fit k");
+        let v_id = store
+            .fit(
+                PageKey {
+                    tenant,
+                    slot: 0,
+                    visit: 0,
+                    kv_head: 0,
+                    plane: Plane::Value,
+                    first_row: 0,
+                    rows,
+                },
+                PlaneView {
+                    floats: &v_data,
+                    stride: hd,
+                    row_width: hd,
+                },
+                rows,
+                &mv,
+            )
+            .expect("fit v");
+        let kp = store.get(&k_id).expect("get k");
+        let vp = store.get(&v_id).expect("get v");
+        let (k_inv8, k_aux) = kp.table_words();
+        let (v_inv8, v_aux) = vp.table_words();
+        let kp_one = u32_bytes(kp.packed_rows());
+        let vp_one = u32_bytes(vp.packed_rows());
+        let mut kp_all = Vec::with_capacity(max_pages * kp_one.len());
+        let mut vp_all = Vec::with_capacity(max_pages * vp_one.len());
+        for _ in 0..max_pages {
+            kp_all.extend_from_slice(&kp_one);
+            vp_all.extend_from_slice(&vp_one);
+        }
+        let q_buf = Padded::new(&rig.ctx, &f32_bytes(&synth(gqa * hd, 0x19)), 0);
+        let kp_pool = Padded::new(&rig.ctx, &kp_all, 0);
+        let vp_pool = Padded::new(&rig.ctx, &vp_all, 0);
+        let ki_buf = Padded::new(&rig.ctx, &i8_bytes(k_inv8), 0);
+        let ka_buf = Padded::new(&rig.ctx, &f32_bytes(k_aux), 0);
+        let vi_buf = Padded::new(&rig.ctx, &i8_bytes(v_inv8), 0);
+        let va_buf = Padded::new(&rig.ctx, &f32_bytes(v_aux), 0);
+        let om_buf = Padded::new(&rig.ctx, &vec![0u8; max_pages * gqa * max_sp * 4], 0);
+        let ol_buf = Padded::new(&rig.ctx, &vec![0u8; max_pages * gqa * max_sp * 4], 0);
+        let ov_buf = Padded::new(&rig.ctx, &vec![0u8; max_pages * gqa * max_sp * hd * 4], 0);
+        let out_buf = Padded::new(&rig.ctx, &vec![0u8; gqa * hd * 4], 0);
+        let st_buf = Padded::new(&rig.ctx, &u32_bytes(&[0]), 0);
+        let scale = (hd as f32).sqrt().recip();
+        let packed_page_bytes = kp_one.len() + vp_one.len();
+        let table_bytes = k_inv8.len() + k_aux.len() * 4 + v_inv8.len() + v_aux.len() * 4;
+        let f16_page = gqa * rows * hd * 4;
+
+        // Tune (tile_g, splits) directly on the 32-page (256K) 3-D grid so large-context picks
+        // minimize DRAM reads and Phase 0/2 matvec repeats instead of optimizing one L2 page.
+        let mut best_3d = (f64::INFINITY, 4usize, 16usize);
+        for tile_g in [2usize, 4, 8] {
+            if tile_g > gqa {
+                continue;
+            }
+            for splits in [2usize, 4, 8, 12, 16, 24, 32] {
+                let c = DerivedK2v1GqaCall {
+                    q: q_buf.all(),
+                    k_packed: kp_pool.all(),
+                    k_inv8: ki_buf.all(),
+                    k_aux: ka_buf.all(),
+                    v_packed: vp_pool.all(),
+                    v_inv8: vi_buf.all(),
+                    v_aux: va_buf.all(),
+                    out_m: om_buf.range(0, max_pages * gqa * splits * 4),
+                    out_l: ol_buf.range(0, max_pages * gqa * splits * 4),
+                    out_v: ov_buf.range(0, max_pages * gqa * splits * hd * 4),
+                    status: st_buf.all(),
+                    shape: DerivedK2v1GqaShape {
+                        head_dim: hd,
+                        rows,
+                        k_row_words: kp.row_words(),
+                        v_row_words: vp.row_words(),
+                        n_splits: splits,
+                        gqa_group: gqa,
+                        scale,
+                    },
+                };
+                let _ = rig
+                    .ctx
+                    .derived_k2v1_attn_gqa_pages_merged_timed(c, tile_g, max_pages, true, None, 1)
+                    .expect("wt3d");
+                let us = (rig
+                    .ctx
+                    .derived_k2v1_attn_gqa_pages_merged_timed(c, tile_g, max_pages, true, None, 4)
+                    .expect("t3d") as f64
+                    / 1e3)
+                    / 4.0;
+                if us < best_3d.0 {
+                    best_3d = (us, tile_g, splits);
+                }
+            }
+        }
+        let (_, best_tg, best_sp) = best_3d;
+        eprintln!("METAL_3D_BEST hd={hd:3} gqa={gqa:2} tile_g={best_tg} splits={best_sp:2}");
+        for n_pages in [4usize, 8, 16, 32] {
+            let c = DerivedK2v1GqaCall {
+                q: q_buf.all(),
+                k_packed: kp_pool.range(0, n_pages * kp_one.len()),
+                k_inv8: ki_buf.all(),
+                k_aux: ka_buf.all(),
+                v_packed: vp_pool.range(0, n_pages * vp_one.len()),
+                v_inv8: vi_buf.all(),
+                v_aux: va_buf.all(),
+                out_m: om_buf.range(0, n_pages * gqa * best_sp * 4),
+                out_l: ol_buf.range(0, n_pages * gqa * best_sp * 4),
+                out_v: ov_buf.range(0, n_pages * gqa * best_sp * hd * 4),
+                status: st_buf.all(),
+                shape: DerivedK2v1GqaShape {
+                    head_dim: hd,
+                    rows,
+                    k_row_words: kp.row_words(),
+                    v_row_words: vp.row_words(),
+                    n_splits: best_sp,
+                    gqa_group: gqa,
+                    scale,
+                },
+            };
+            let merge = DerivedK2v1MergeCall {
+                in_m: om_buf.range(0, n_pages * gqa * best_sp * 4),
+                in_l: ol_buf.range(0, n_pages * gqa * best_sp * 4),
+                in_v: ov_buf.range(0, n_pages * gqa * best_sp * hd * 4),
+                out: out_buf.all(),
+                status: st_buf.all(),
+                shape: DerivedK2v1MergeShape {
+                    head_dim: hd,
+                    gqa_group: gqa,
+                    n_pages,
+                    n_splits: best_sp,
+                    sink_logit: 0.0,
+                },
+            };
+            let reps = if n_pages >= 16 { 4usize } else { 8 };
+            let _ = rig
+                .ctx
+                .derived_k2v1_attn_gqa_pages_merged_timed(c, best_tg, n_pages, true, None, 2)
+                .expect("w3a");
+            let _ = rig
+                .ctx
+                .derived_k2v1_attn_gqa_pages_merged_timed(c, best_tg, n_pages, true, Some(merge), 2)
+                .expect("w3m");
+            let _ = rig
+                .ctx
+                .derived_k2v1_attn_gqa_multipage_merged_timed(&[], best_tg, Some(merge), 2)
+                .expect("wmo");
+            let mut a3 = [0.0f64; 3];
+            let mut t3 = [0.0f64; 3];
+            let mut m3 = [0.0f64; 3];
+            for t in 0..3 {
+                a3[t] = (rig
+                    .ctx
+                    .derived_k2v1_attn_gqa_pages_merged_timed(c, best_tg, n_pages, true, None, reps)
+                    .expect("t3a") as f64
+                    / 1e3)
+                    / reps as f64;
+                t3[t] = (rig
+                    .ctx
+                    .derived_k2v1_attn_gqa_pages_merged_timed(
+                        c,
+                        best_tg,
+                        n_pages,
+                        true,
+                        Some(merge),
+                        reps,
+                    )
+                    .expect("t3m") as f64
+                    / 1e3)
+                    / reps as f64;
+                m3[t] = (rig
+                    .ctx
+                    .derived_k2v1_attn_gqa_multipage_merged_timed(&[], best_tg, Some(merge), 16)
+                    .expect("tmo") as f64
+                    / 1e3)
+                    / 16.0;
+            }
+            a3.sort_by(f64::total_cmp);
+            t3.sort_by(f64::total_cmp);
+            m3.sort_by(f64::total_cmp);
+            assert_eq!(read_u32(&st_buf, "3d st"), 0);
+            assert!(
+                floats(&out_buf.read("3d out"))
+                    .iter()
+                    .all(|v| v.is_finite())
+            );
+            let total_phys = n_pages * packed_page_bytes + table_bytes;
+            let total_f16 = n_pages * f16_page;
+            eprintln!(
+                "METAL_3D_CTX hd={hd:3} gqa={gqa:2} ctx={:6} p={n_pages:2} t={best_tg} s={best_sp:2} attn={:7.2}us total={:7.2}us(min={:.2},max={:.2}) merge_only={:6.2}us phys={:6.2}GB/s f16eq={:7.2}GB/s",
+                n_pages * rows,
+                a3[1],
+                t3[1],
+                t3[0],
+                t3[2],
+                m3[1],
+                (total_phys as f64 / 1e9) / (t3[1] / 1e6),
+                (total_f16 as f64 / 1e9) / (t3[1] / 1e6),
+            );
+        }
+    }
+}

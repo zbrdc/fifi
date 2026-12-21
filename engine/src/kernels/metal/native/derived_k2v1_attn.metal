@@ -450,6 +450,8 @@ struct DerivedK2v1GqaParams {
   uint v_row_words;
   uint n_splits;
   uint gqa_group;
+  uint n_pages;
+  uint table_shared;
   float scale;
 };
 
@@ -496,16 +498,37 @@ static inline void derived_k2v1_attn_gqa_impl(
     device atomic_uint *status,
     constant DerivedK2v1GqaParams &p,
     threadgroup GqaSmem<kTileG> &sm,
-    uint2 tg_id,
+    uint3 tg_id,
     uint tid) {
   const uint split = tg_id.x;
   const uint g_base = tg_id.y * kTileG;
+  const uint page = tg_id.z;
+  if (page >= p.n_pages) {
+    return;
+  }
   const uint g_cnt = min(p.gqa_group - g_base, kTileG);
   const uint warp = tid >> 5u;
   const uint lane = tid & 31u;
   const uint D = p.head_dim;
   const uint D4 = D >> 2u;
   const uint steps = D >> 5u;
+
+  const size_t k_page_words = size_t(p.rows) * size_t(p.k_row_words);
+  const size_t v_page_words = size_t(p.rows) * size_t(p.v_row_words);
+  k_packed += size_t(page) * k_page_words;
+  v_packed += size_t(page) * v_page_words;
+  if (p.table_shared == 0u) {
+    const size_t inv_stride = size_t(D) * size_t(D);
+    const size_t aux_stride = 3u * size_t(D);
+    k_inv8 += size_t(page) * inv_stride;
+    v_inv8 += size_t(page) * inv_stride;
+    k_aux += size_t(page) * aux_stride;
+    v_aux += size_t(page) * aux_stride;
+  }
+  const size_t page_ml_base = size_t(page) * size_t(p.gqa_group) * size_t(p.n_splits);
+  out_m += page_ml_base;
+  out_l += page_ml_base;
+  out_v += page_ml_base * size_t(D);
 
   // w_k is dead once Phase 1 completes and is reused as shifted_v in Phase 2 (zero extra bytes).
   threadgroup float (&w_k)[kTileG][kMaxDim] = sm.w_k;
@@ -975,7 +998,7 @@ kernel void derived_k2v1_attn_gqa2(device const float *q [[buffer(0)]],
                                    device float *out_v [[buffer(9)]],
                                    device atomic_uint *status [[buffer(10)]],
                                    constant DerivedK2v1GqaParams &p [[buffer(11)]],
-                                   uint2 tg_id [[threadgroup_position_in_grid]],
+                                   uint3 tg_id [[threadgroup_position_in_grid]],
                                    uint tid [[thread_index_in_threadgroup]]) {
   threadgroup GqaSmem<2u> sm;
   derived_k2v1_attn_gqa_impl<2u>(q, k_packed, k_inv8, k_aux, v_packed, v_inv8, v_aux, out_m, out_l,
@@ -994,7 +1017,7 @@ kernel void derived_k2v1_attn_gqa4(device const float *q [[buffer(0)]],
                                    device float *out_v [[buffer(9)]],
                                    device atomic_uint *status [[buffer(10)]],
                                    constant DerivedK2v1GqaParams &p [[buffer(11)]],
-                                   uint2 tg_id [[threadgroup_position_in_grid]],
+                                   uint3 tg_id [[threadgroup_position_in_grid]],
                                    uint tid [[thread_index_in_threadgroup]]) {
   threadgroup GqaSmem<4u> sm;
   derived_k2v1_attn_gqa_impl<4u>(q, k_packed, k_inv8, k_aux, v_packed, v_inv8, v_aux, out_m, out_l,
@@ -1013,7 +1036,7 @@ kernel void derived_k2v1_attn_gqa8(device const float *q [[buffer(0)]],
                                    device float *out_v [[buffer(9)]],
                                    device atomic_uint *status [[buffer(10)]],
                                    constant DerivedK2v1GqaParams &p [[buffer(11)]],
-                                   uint2 tg_id [[threadgroup_position_in_grid]],
+                                   uint3 tg_id [[threadgroup_position_in_grid]],
                                    uint tid [[thread_index_in_threadgroup]]) {
   threadgroup GqaSmem<8u> sm;
   derived_k2v1_attn_gqa_impl<8u>(q, k_packed, k_inv8, k_aux, v_packed, v_inv8, v_aux, out_m, out_l,

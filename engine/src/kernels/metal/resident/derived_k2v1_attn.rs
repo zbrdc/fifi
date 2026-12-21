@@ -106,9 +106,11 @@ struct DerivedK2v1GqaParams {
     v_row_words: u32,
     n_splits: u32,
     gqa_group: u32,
+    n_pages: u32,
+    table_shared: u32,
     scale: f32,
 }
-const _: () = assert!(std::mem::size_of::<DerivedK2v1GqaParams>() == 28);
+const _: () = assert!(std::mem::size_of::<DerivedK2v1GqaParams>() == 36);
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DerivedK2v1Shape {
@@ -237,6 +239,43 @@ impl MetalContext {
         frame.drain()
     }
 
+    /// Dispatches `n_pages` contiguous `DerivedPage`s in a single 3-D grid (`grid.z = n_pages`),
+    /// optionally sharing one `(k_inv8, k_aux, v_inv8, v_aux)` transform table (`table_shared`).
+    pub(crate) fn derived_k2v1_attn_gqa_pages(
+        &self,
+        call: DerivedK2v1GqaCall<'_>,
+        tile_g: usize,
+        n_pages: usize,
+        table_shared: bool,
+    ) -> Result<(), EngError> {
+        let mut frame = self.frame_of(1);
+        frame.derived_k2v1_attn_gqa_pages(call, tile_g, n_pages, table_shared)?;
+        frame.drain().map(|_| ())
+    }
+
+    /// Runs `repeats` back-to-back single-grid `gqa_pages` (+ optional `merge`) pairs in one
+    /// command buffer and returns total GPU ns.
+    #[cfg(test)]
+    pub(crate) fn derived_k2v1_attn_gqa_pages_merged_timed(
+        &self,
+        attn: DerivedK2v1GqaCall<'_>,
+        tile_g: usize,
+        n_pages: usize,
+        table_shared: bool,
+        merge: Option<DerivedK2v1MergeCall<'_>>,
+        repeats: usize,
+    ) -> Result<u64, EngError> {
+        let ops_per = 1 + usize::from(merge.is_some());
+        let mut frame = self.frame_of(repeats * ops_per);
+        for _ in 0..repeats {
+            frame.derived_k2v1_attn_gqa_pages(attn, tile_g, n_pages, table_shared)?;
+            if let Some(m) = merge {
+                frame.derived_k2v1_merge(m)?;
+            }
+        }
+        frame.drain()
+    }
+
     /// Runs `repeats` sequences of `attns.len()` GQA page dispatches followed by one `merge`.
     #[cfg(test)]
     pub(crate) fn derived_k2v1_attn_gqa_multipage_merged_timed(
@@ -284,6 +323,17 @@ impl Frame {
         call: DerivedK2v1GqaCall<'_>,
         tile_g: usize,
     ) -> Result<(), EngError> {
+        self.derived_k2v1_attn_gqa_pages(call, tile_g, 1, true)
+    }
+
+    /// Encodes `n_pages` contiguous `DerivedPage`s in one 3-D grouped-query dispatch (`grid.z = n_pages`).
+    pub(crate) fn derived_k2v1_attn_gqa_pages(
+        &mut self,
+        call: DerivedK2v1GqaCall<'_>,
+        tile_g: usize,
+        n_pages: usize,
+        table_shared: bool,
+    ) -> Result<(), EngError> {
         let kname = match tile_g {
             2 => KERNEL_GQA2,
             4 => KERNEL_GQA4,
@@ -291,18 +341,27 @@ impl Frame {
             _ => return Err(rule("tile_g must be 2, 4, or 8")),
         };
         let shared = self.shared();
-        let (bindings, p) = plan_gqa_call(shared, &call)?;
+        let (bindings, p) = plan_gqa_call(shared, &call, n_pages, table_shared)?;
         let kernel = shared.kernel(kname, SOURCE)?;
-        let mut bytes = [0u8; 28];
+        let mut bytes = [0u8; 36];
         bytes[0..4].copy_from_slice(&p.head_dim.to_le_bytes());
         bytes[4..8].copy_from_slice(&p.rows.to_le_bytes());
         bytes[8..12].copy_from_slice(&p.k_row_words.to_le_bytes());
         bytes[12..16].copy_from_slice(&p.v_row_words.to_le_bytes());
         bytes[16..20].copy_from_slice(&p.n_splits.to_le_bytes());
         bytes[20..24].copy_from_slice(&p.gqa_group.to_le_bytes());
-        bytes[24..28].copy_from_slice(&p.scale.to_le_bytes());
+        bytes[24..28].copy_from_slice(&p.n_pages.to_le_bytes());
+        bytes[28..32].copy_from_slice(&p.table_shared.to_le_bytes());
+        bytes[32..36].copy_from_slice(&p.scale.to_le_bytes());
         let g_tiles = (p.gqa_group as usize).div_ceil(tile_g);
-        let grid: Grid = [p.n_splits as usize * THREADS, g_tiles, 1];
+        let grid: Grid = [p.n_splits as usize * THREADS, g_tiles, n_pages];
+        if grid
+            .iter()
+            .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+            .is_none_or(|total| total > u32::MAX as usize)
+        {
+            return Err(rule("3-D launch grid exceeds u32::MAX threads"));
+        }
         self.encode(&kernel, &bindings, &bytes, grid, [THREADS, 1, 1], 1)
     }
 
@@ -404,6 +463,8 @@ fn plan_merge_call(
 fn plan_gqa_call(
     shared: &Shared,
     call: &DerivedK2v1GqaCall<'_>,
+    n_pages: usize,
+    table_shared: bool,
 ) -> Result<([Binding; 11], DerivedK2v1GqaParams), EngError> {
     let s = call.shape;
     if !s.head_dim.is_multiple_of(MIN_HEAD_DIM)
@@ -413,11 +474,22 @@ fn plan_gqa_call(
         || s.v_row_words < 2
         || !(1..=MAX_SPLITS.min(s.rows)).contains(&s.n_splits)
         || !(1..=MAX_GQA_GROUP).contains(&s.gqa_group)
+        || !(1..=65_535).contains(&n_pages)
         || !s.scale.is_finite()
         || s.scale <= 0.0
     {
         return Err(rule("invalid derived_k2v1_attn_gqa shape"));
     }
+    let total_parts = n_pages
+        .checked_mul(s.n_splits)
+        .ok_or_else(|| rule("part count overflow"))?;
+    let _ = to_u32(total_parts)?;
+    let _ = to_u32(
+        total_parts
+            .checked_mul(s.gqa_group)
+            .ok_or_else(|| rule("split index overflow"))?,
+    )?;
+    let tbl_pages = if table_shared { 1 } else { n_pages };
     let q_bytes = s
         .gqa_group
         .checked_mul(s.head_dim)
@@ -427,17 +499,22 @@ fn plan_gqa_call(
         .rows
         .checked_mul(s.k_row_words)
         .and_then(|v| v.checked_mul(4))
+        .and_then(|v| v.checked_mul(n_pages))
         .ok_or_else(|| rule("k_packed span overflow"))?;
     let vp_bytes = s
         .rows
         .checked_mul(s.v_row_words)
         .and_then(|v| v.checked_mul(4))
+        .and_then(|v| v.checked_mul(n_pages))
         .ok_or_else(|| rule("v_packed span overflow"))?;
-    let inv_bytes = s.head_dim * s.head_dim;
-    let aux_bytes = 3 * s.head_dim * 4;
-    let sp_bytes = s
-        .gqa_group
-        .checked_mul(s.n_splits)
+    let inv_bytes = (s.head_dim * s.head_dim)
+        .checked_mul(tbl_pages)
+        .ok_or_else(|| rule("inv8 span overflow"))?;
+    let aux_bytes = (3 * s.head_dim * 4)
+        .checked_mul(tbl_pages)
+        .ok_or_else(|| rule("aux span overflow"))?;
+    let sp_bytes = total_parts
+        .checked_mul(s.gqa_group)
         .and_then(|v| v.checked_mul(4))
         .ok_or_else(|| rule("split span overflow"))?;
     let out_v_bytes = sp_bytes
@@ -500,6 +577,8 @@ fn plan_gqa_call(
             v_row_words: to_u32(s.v_row_words)?,
             n_splits: to_u32(s.n_splits)?,
             gqa_group: to_u32(s.gqa_group)?,
+            n_pages: to_u32(n_pages)?,
+            table_shared: u32::from(table_shared),
             scale: s.scale,
         },
     ))
