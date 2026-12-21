@@ -1419,6 +1419,7 @@ mod cuda {
         pub(crate) fn restore_park_anchor(
             &mut self,
             park: &mut crate::family::session_park::SessionParkStore,
+            ctx: &CudaContext,
             stream: &DeviceStream,
             state: &State,
             dormant: Option<&StepDormantExecutor>,
@@ -1429,6 +1430,7 @@ mod cuda {
             let mut pool = self.pool.borrow_mut();
             let cow_dormant = dormant.filter(|d| d.is_cow_backed());
             park.restore_loop_step_cow_anchor_with_cold(
+                ctx,
                 stream,
                 state,
                 &mut pool,
@@ -2814,6 +2816,7 @@ mod cuda {
         cow_pool: Option<&StepCowPool>,
         active_cow: Option<&mut StepCowPart>,
         park: &mut SessionParkStore,
+        ctx: &CudaContext,
         stream: &DeviceStream,
         state: &State,
         dormant: Option<&StepDormantExecutor>,
@@ -2826,6 +2829,7 @@ mod cuda {
         let pinned_before = pool.pool_rc().borrow().stats().shared_blocks_pinned_total;
         let restored = cow.restore_park_anchor(
             park,
+            ctx,
             stream,
             state,
             dormant,
@@ -6091,6 +6095,7 @@ mod tests {
                     Some(&pool2),
                     Some(&mut cow2),
                     &mut park,
+                    &ctx,
                     &stream,
                     &state2,
                     None,
@@ -6138,6 +6143,7 @@ mod tests {
                     Some(&pool2),
                     Some(&mut cow3),
                     &mut park,
+                    &ctx,
                     &stream,
                     &state3,
                     None,

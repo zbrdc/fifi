@@ -1055,8 +1055,17 @@ impl LoopStep<'_> {
             self.active_cow.as_mut(),
             self.dormant.as_deref(),
         );
-        let n =
-            restore_cow_park_anchor_opt(p, a, park, &self.stream, &self.state, d, prompt, limit)?;
+        let n = restore_cow_park_anchor_opt(
+            p,
+            a,
+            park,
+            &self.ctx,
+            &self.stream,
+            &self.state,
+            d,
+            prompt,
+            limit,
+        )?;
         if n > 0 {
             self.forget_records();
         }

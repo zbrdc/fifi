@@ -6900,6 +6900,123 @@ impl PingPongStaging {
         Ok(())
     }
 
+    /// Packs multiple small host-to-device slices into each `<= 2 MiB` ping-pong pinned slot with
+    /// a single event record/wait per slot. Slices larger than `slot_bytes` fall back cleanly to
+    /// [`Self::write_device_chunked_async`]. Callers must invoke [`Self::drain_all`] before
+    /// relying on completion or reusing staging across streams.
+    pub(crate) fn write_slices_batched_async(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        slices: &[(&DeviceBuffer, usize, &[u8])],
+    ) -> Result<(), EngError> {
+        let mut idx = 0usize;
+        while idx < slices.len() {
+            let (buf, off, src) = slices[idx];
+            let len = src.len();
+            if len == 0 {
+                idx += 1;
+                continue;
+            }
+            if len > self.slot_bytes {
+                self.write_device_chunked_async(ctx, stream, buf, off, src)?;
+                idx += 1;
+                continue;
+            }
+            let slot_idx = self.next;
+            self.next = 1 - self.next;
+            if self.slots[slot_idx].pending_stream().is_some()
+                && let Err(e) = self.slots[slot_idx].wait(&self.events[slot_idx])
+            {
+                let _ = self.drain_all(stream);
+                return Err(e);
+            }
+            let mut pin_off = 0usize;
+            let mut entries: Vec<(
+                &DeviceBuffer,
+                usize,
+                usize,
+                usize,
+                Option<crate::kernels::vmm_core::VmmBackingLease>,
+            )> = Vec::new();
+            while idx < slices.len() {
+                let (sbuf, soff, ssrc) = slices[idx];
+                let slen = ssrc.len();
+                if slen == 0 {
+                    idx += 1;
+                    continue;
+                }
+                if pin_off
+                    .checked_add(slen)
+                    .is_none_or(|end| end > self.slot_bytes)
+                {
+                    break;
+                }
+                let lease = if let Some(vmm) = sbuf.vmm() {
+                    let end = match soff.checked_add(slen) {
+                        Some(e) => e,
+                        None => {
+                            let _ = self.drain_all(stream);
+                            return Err(bad_request(
+                                "batched ping-pong VMM write offset + length overflows usize",
+                            ));
+                        }
+                    };
+                    match vmm.acquire_lease(soff..end, vmm.backing_generation()) {
+                        Ok(l) => Some(l),
+                        Err(e) => {
+                            let _ = self.drain_all(stream);
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Err(e) = self.slots[slot_idx].write(pin_off, ssrc) {
+                    let _ = self.drain_all(stream);
+                    return Err(e);
+                }
+                entries.push((sbuf, soff, slen, pin_off, lease));
+                pin_off += slen;
+                idx += 1;
+            }
+            if !entries.is_empty() {
+                for &(sbuf, soff, slen, entry_pin_off, ref lease) in &entries {
+                    let range = match sbuf.range_or_leased(lease.as_ref(), soff, slen) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let _ = self.drain_all(stream);
+                            return Err(e);
+                        }
+                    };
+                    if let Err(e) = ctx.copy_from_pinned(
+                        stream,
+                        &mut self.slots[slot_idx],
+                        entry_pin_off,
+                        range,
+                    ) {
+                        let _ = self.drain_all(stream);
+                        return Err(e);
+                    }
+                }
+                if let Err(e) = stream.record(&self.events[slot_idx]) {
+                    let _ = self.drain_all(stream);
+                    return Err(e);
+                }
+                for (sbuf, _, _, _, lease) in &entries {
+                    if let (Some(vmm), Some(l)) = (sbuf.vmm(), lease.as_ref())
+                        && let Err(e) = vmm.record_lease_fence(ctx, l, stream)
+                    {
+                        let _ = self.drain_all(stream);
+                        return Err(e);
+                    }
+                }
+            }
+            drop(entries);
+        }
+        Ok(())
+    }
+
     /// Packs consecutive equal-sized slices into up to `slot_bytes` of a ping-pong pinned slot
     /// and issues one large async H2D copy per slot instead of one copy per block.
     pub(crate) fn write_contiguous_blocks_async(
@@ -9592,6 +9709,31 @@ fn read_q8_cow_block_run_coalesced(
 
 #[cfg(feature = "native-cuda")]
 #[allow(clippy::too_many_arguments)]
+fn write_q8_cow_slices_batched_async(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    staging: &mut PingPongStaging,
+    layout: &BlockPlaneLayout,
+    shape: crate::kernels::cuda::resident::kv8_block_table::Kv8BtSlabShape,
+    planes: [&DeviceBuffer; 4],
+    phys_block: usize,
+    valid_tokens: usize,
+    payload: &[u8],
+) -> Result<(), EngError> {
+    let slices = layout.slice_ranges(phys_block, valid_tokens)?;
+    let unpacked = layout.unpack_block_slices(valid_tokens, payload)?;
+    let mut batch: Vec<(&DeviceBuffer, usize, &[u8])> = Vec::with_capacity(slices.len());
+    for (slice, (_, _, src)) in slices.into_iter().zip(unpacked) {
+        let buf = planes[slice.plane_idx];
+        let is_scale = slice.plane_idx == 1 || slice.plane_idx == 3;
+        let off = shape.plane_block_byte_offset(is_scale, slice.head_idx, phys_block);
+        batch.push((buf, off, src));
+    }
+    staging.write_slices_batched_async(ctx, stream, &batch)
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
 fn write_q8_cow_slices_sync(
     stream: &DeviceStream,
     layout: &BlockPlaneLayout,
@@ -12067,6 +12209,7 @@ impl SessionParkStore {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn restore_loop_step_cow_anchor_with_cold(
         &mut self,
+        ctx: &CudaContext,
         stream: &DeviceStream,
         state: &State,
         cow_pool: &mut crate::kernels::cuda::resident::gpu_kv_pool::GpuKvBlockPool,
@@ -12158,78 +12301,137 @@ impl SessionParkStore {
 
         state.reset(stream)?;
         on_restored(&anchor.key[..fed], fed)?;
-        let gdn_t0 = Instant::now();
-        if let Some((ring, record)) = state.delta_buffers_opt() {
-            ring.write_at(stream, 0, &anchor.gdn.buffers[0])?;
-            record.write_at(stream, 0, &anchor.gdn.buffers[1])?;
-        }
-        let gdn_h2d_ns = u64::try_from(gdn_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-
-        let kv_t0 = Instant::now();
-        let slab_shape = cow_pool.shape();
-        let slab_layout = q8_block_layout_with_planes(
-            self.heads_kv,
-            self.head_dim,
-            slab_shape.cells(),
-            block_tokens,
-            false,
-        )?;
+        let mut staging = self.staging.take();
+        let mut gdn_h2d_ns = 0u64;
+        let mut kv_h2d_ns = 0u64;
+        let mut drain_ns = 0u64;
         let mut timings: Vec<(BlockTier, u64, u64)> = Vec::with_capacity(loaded.len());
         let mut blocks_restored = 0u64;
-        for (chunk_idx, (tier, bytes, ns)) in loaded.iter().enumerate() {
-            let b = chunk_idx / attend_slots;
-            let slot = chunk_idx % attend_slots;
-            if b < gpu_matched_blocks {
-                continue;
-            }
-            if !bytes.is_empty() {
-                let phys_u32 = *cow_handle
-                    .host_blocks()
-                    .get(b)
-                    .ok_or_else(|| bad_request("loop step cow restore block out of range"))?;
-                if phys_u32 == crate::sched::paged_pool::NULL_BLOCK {
-                    park_cold_block(slot, b, block_tokens, bytes.as_slice())?;
+        let mut drained = false;
+        let upload_res: Result<(), EngError> = (|| {
+            let gdn_t0 = Instant::now();
+            if let Some((ring, record)) = state.delta_buffers_opt() {
+                if let Some(s) = staging.as_mut() {
+                    s.write_device_chunked_async(ctx, stream, ring, 0, &anchor.gdn.buffers[0])?;
+                    s.write_device_chunked_async(ctx, stream, record, 0, &anchor.gdn.buffers[1])?;
                 } else {
-                    let planes = cow_pool.layer_plane_buffers(slot)?;
-                    write_q8_cow_slices_sync(
-                        stream,
-                        &slab_layout,
-                        slab_shape,
-                        planes,
-                        phys_u32 as usize,
-                        block_tokens,
-                        bytes,
-                    )?;
+                    ring.write_at(stream, 0, &anchor.gdn.buffers[0])?;
+                    record.write_at(stream, 0, &anchor.gdn.buffers[1])?;
                 }
-                blocks_restored = blocks_restored.saturating_add(1);
-                timings.push((*tier, bytes.len() as u64, *ns));
             }
-        }
-        if anchor.tail_rows > 0 {
-            let phys = *cow_handle
-                .host_blocks()
-                .get(anchor.full_blocks)
-                .ok_or_else(|| bad_request("loop step cow restore tail block out of range"))?
-                as usize;
-            for (slot, tail_bytes) in anchor.tail_kv.iter().enumerate() {
-                let planes = cow_pool.layer_plane_buffers(slot)?;
-                write_q8_cow_slices_sync(
-                    stream,
-                    &slab_layout,
-                    slab_shape,
-                    planes,
-                    phys,
-                    anchor.tail_rows,
-                    tail_bytes,
-                )?;
+            gdn_h2d_ns = u64::try_from(gdn_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+            let kv_t0 = Instant::now();
+            let slab_shape = cow_pool.shape();
+            let slab_layout = q8_block_layout_with_planes(
+                self.heads_kv,
+                self.head_dim,
+                slab_shape.cells(),
+                block_tokens,
+                false,
+            )?;
+            for (chunk_idx, (tier, bytes, ns)) in loaded.iter().enumerate() {
+                let b = chunk_idx / attend_slots;
+                let slot = chunk_idx % attend_slots;
+                if b < gpu_matched_blocks {
+                    continue;
+                }
+                if !bytes.is_empty() {
+                    let phys_u32 = *cow_handle
+                        .host_blocks()
+                        .get(b)
+                        .ok_or_else(|| bad_request("loop step cow restore block out of range"))?;
+                    if phys_u32 == crate::sched::paged_pool::NULL_BLOCK {
+                        park_cold_block(slot, b, block_tokens, bytes.as_slice())?;
+                    } else {
+                        let planes = cow_pool.layer_plane_buffers(slot)?;
+                        if let Some(s) = staging.as_mut() {
+                            write_q8_cow_slices_batched_async(
+                                ctx,
+                                stream,
+                                s,
+                                &slab_layout,
+                                slab_shape,
+                                planes,
+                                phys_u32 as usize,
+                                block_tokens,
+                                bytes,
+                            )?;
+                        } else {
+                            write_q8_cow_slices_sync(
+                                stream,
+                                &slab_layout,
+                                slab_shape,
+                                planes,
+                                phys_u32 as usize,
+                                block_tokens,
+                                bytes,
+                            )?;
+                        }
+                    }
+                    blocks_restored = blocks_restored.saturating_add(1);
+                    timings.push((*tier, bytes.len() as u64, *ns));
+                }
             }
+            if anchor.tail_rows > 0 {
+                let phys = *cow_handle
+                    .host_blocks()
+                    .get(anchor.full_blocks)
+                    .ok_or_else(|| bad_request("loop step cow restore tail block out of range"))?
+                    as usize;
+                for (slot, tail_bytes) in anchor.tail_kv.iter().enumerate() {
+                    let planes = cow_pool.layer_plane_buffers(slot)?;
+                    if let Some(s) = staging.as_mut() {
+                        write_q8_cow_slices_batched_async(
+                            ctx,
+                            stream,
+                            s,
+                            &slab_layout,
+                            slab_shape,
+                            planes,
+                            phys,
+                            anchor.tail_rows,
+                            tail_bytes,
+                        )?;
+                    } else {
+                        write_q8_cow_slices_sync(
+                            stream,
+                            &slab_layout,
+                            slab_shape,
+                            planes,
+                            phys,
+                            anchor.tail_rows,
+                            tail_bytes,
+                        )?;
+                    }
+                }
+            }
+            kv_h2d_ns = u64::try_from(kv_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let drain_t0 = Instant::now();
+            let mut needs_sync = true;
+            if let Some(s) = staging.as_mut() {
+                needs_sync = !s.slots.iter().any(|slot| slot.pending_stream().is_some());
+                drained = true;
+                s.drain_all(stream)?;
+            }
+            if needs_sync {
+                stream.synchronize()?;
+            }
+            drain_ns = u64::try_from(drain_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            Ok(())
+        })();
+        if upload_res.is_err()
+            && !drained
+            && let Some(s) = staging.as_mut()
+        {
+            let _ = s.drain_all(stream);
         }
-        stream.synchronize()?;
+        self.staging = staging;
+        upload_res?;
         if gpu_matched_blocks < anchor.full_blocks && anchor.full_blocks > 0 {
             let _ = cow_pool
                 .publish_full_blocks(cow_handle, &anchor.key[..anchor.full_blocks * block_tokens]);
         }
-        let kv_h2d_ns = u64::try_from(kv_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let total_ns = u64::try_from(total_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let ram_bytes_restored: u64 = loaded
             .iter()
@@ -12245,7 +12447,7 @@ impl SessionParkStore {
                 sha256_verify_ns: nv_m.verify_ns,
                 gdn_h2d_ns,
                 kv_h2d_ns,
-                drain_ns: 0,
+                drain_ns,
                 total_ns,
                 waves: 0,
                 coalesced_reads: nv_m.coalesced_requests as u64,
