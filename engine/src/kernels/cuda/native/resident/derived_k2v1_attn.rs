@@ -12,13 +12,6 @@ use std::mem::{align_of, offset_of, size_of};
 
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "single-page reader retained for parity and benchmark tests"
-    )
-)]
 #[repr(C)]
 struct DerivedK2v1ArgsRaw {
     q: *const c_void,
@@ -92,13 +85,6 @@ struct DerivedK2v1GqaHeadsArgsRaw {
     pad: c_int,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "standalone merge retained for parity and benchmark tests"
-    )
-)]
 #[repr(C)]
 struct DerivedK2v1MergeArgsRaw {
     in_m: *const c_void,

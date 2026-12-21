@@ -18,6 +18,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::EngError;
@@ -984,10 +985,10 @@ pub(crate) struct DerivedRuntime {
     /// Latest tenant scope digest announced by the executor (`set_tenant_scope`).
     /// Shared across forked `LoopPart` runtimes so pooled jobs can announce another tenant
     /// without mutating an unrelated live session's bound tenant.
-    desired_tenant: Arc<Cell<[u8; 32]>>,
+    desired_tenant: Rc<Cell<[u8; 32]>>,
     /// Once `fork_empty` is called (`PooledSessions`), `set_tenant_scope` updates only
     /// `desired_tenant`; each part re-binds its own `inner.tenant` at `fork_empty`/`reset`.
-    pooled: Arc<Cell<bool>>,
+    pooled: Rc<Cell<bool>>,
 }
 
 impl DerivedRuntime {
@@ -1007,8 +1008,8 @@ impl DerivedRuntime {
                 generation: 0,
                 max_sealed_pages: 0,
             }),
-            desired_tenant: Arc::new(Cell::new(tenant)),
-            pooled: Arc::new(Cell::new(false)),
+            desired_tenant: Rc::new(Cell::new(tenant)),
+            pooled: Rc::new(Cell::new(false)),
         }
     }
 
@@ -1551,7 +1552,7 @@ fn bytes_to_f32(b: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-type ActiveDerived = (Arc<DerivedRuntime>, bool, Option<usize>);
+type ActiveDerived = (Rc<DerivedRuntime>, bool, Option<usize>);
 
 thread_local! {
     static ACTIVE_DERIVED: RefCell<Option<ActiveDerived>> = const { RefCell::new(None) };
@@ -1565,7 +1566,7 @@ pub(crate) struct DerivedScopeGuard {
 
 impl DerivedScopeGuard {
     pub(crate) fn enter(
-        runtime: Arc<DerivedRuntime>,
+        runtime: Rc<DerivedRuntime>,
         allow_seal: bool,
         commit_kv_len: Option<usize>,
     ) -> Self {
@@ -1578,7 +1579,7 @@ impl DerivedScopeGuard {
 /// Lightweight per-`LoopStep` slot owning an optional `DerivedRuntime` and its last synced
 /// graph generation (`None` when `FIFI_KVQ_DERIVED_STATE=0` or ineligible).
 pub(crate) struct StepDerived {
-    rt: Option<Arc<DerivedRuntime>>,
+    rt: Option<Rc<DerivedRuntime>>,
     generation: u64,
     ring_rows: Option<usize>,
 }
@@ -1652,7 +1653,7 @@ impl StepDerived {
         };
         d.pooled.set(true);
         let inner = d.inner.borrow();
-        let rt = Arc::new(DerivedRuntime {
+        let rt = Rc::new(DerivedRuntime {
             inner: RefCell::new(RuntimeInner {
                 cfg: inner.cfg.with_ring_mode(ring_mode),
                 tenant: d.desired_tenant.get(),
@@ -1662,8 +1663,8 @@ impl StepDerived {
                 generation: 0,
                 max_sealed_pages: 0,
             }),
-            desired_tenant: Arc::clone(&d.desired_tenant),
-            pooled: Arc::clone(&d.pooled),
+            desired_tenant: Rc::clone(&d.desired_tenant),
+            pooled: Rc::clone(&d.pooled),
         });
         Self {
             rt: Some(rt),
@@ -1702,7 +1703,7 @@ fn open_for_step(
     cache_rows: usize,
     eligible: bool,
     ring_mode: bool,
-) -> Result<(Option<Arc<DerivedRuntime>>, u64), EngError> {
+) -> Result<(Option<Rc<DerivedRuntime>>, u64), EngError> {
     if !eligible || !crate::family::step::derived_state::enabled() {
         return Ok((None, 0));
     }
@@ -1725,7 +1726,7 @@ fn open_for_step(
         .saturating_mul(4)
         .saturating_mul(full_slots);
     let cfg = DerivedRuntimeConfig::default_k4v4_qcov(quota_bytes).with_ring_mode(ring_mode);
-    let rt = Arc::new(DerivedRuntime::new(
+    let rt = Rc::new(DerivedRuntime::new(
         cfg,
         None,
         ctx.device_multiprocessors()?,
@@ -1735,16 +1736,16 @@ fn open_for_step(
 }
 
 pub(crate) fn scope_opt(
-    rt: &Option<Arc<DerivedRuntime>>,
+    rt: &Option<Rc<DerivedRuntime>>,
     allow_seal: bool,
     commit_kv_len: Option<usize>,
 ) -> Option<DerivedScopeGuard> {
     rt.as_ref()
-        .map(|d| DerivedScopeGuard::enter(Arc::clone(d), allow_seal, commit_kv_len))
+        .map(|d| DerivedScopeGuard::enter(Rc::clone(d), allow_seal, commit_kv_len))
 }
 
 pub(crate) fn decode_prepare(
-    rt: &Option<Arc<DerivedRuntime>>,
+    rt: &Option<Rc<DerivedRuntime>>,
     eval_active: bool,
     pos: usize,
     generation: u64,
@@ -1758,20 +1759,20 @@ pub(crate) fn decode_prepare(
     let need_seal = d.needs_seal(pos + 1);
     let need_forget = need_seal || d.generation() != generation;
     let scope = Some(DerivedScopeGuard::enter(
-        Arc::clone(d),
+        Rc::clone(d),
         need_seal,
         Some(pos + 1),
     ));
     (need_seal, need_forget, scope)
 }
 
-pub(crate) fn sync_gen(rt: &Option<Arc<DerivedRuntime>>, generation: &mut u64) {
+pub(crate) fn sync_gen(rt: &Option<Rc<DerivedRuntime>>, generation: &mut u64) {
     if let Some(d) = rt.as_ref() {
         *generation = d.generation();
     }
 }
 
-pub(crate) fn reset_opt(rt: &Option<Arc<DerivedRuntime>>, generation: &mut u64) -> bool {
+pub(crate) fn reset_opt(rt: &Option<Rc<DerivedRuntime>>, generation: &mut u64) -> bool {
     let Some(d) = rt.as_ref() else {
         return false;
     };
@@ -1808,7 +1809,7 @@ pub(crate) fn prefill_attend_if_active(
     sinks: Option<DeviceRange<'_>>,
     attended: DeviceRange<'_>,
 ) -> Result<bool, EngError> {
-    let active = ACTIVE_DERIVED.with_borrow(|slot| slot.as_ref().map(|(r, _, _)| Arc::clone(r)));
+    let active = ACTIVE_DERIVED.with_borrow(|slot| slot.as_ref().map(|(r, _, _)| Rc::clone(r)));
     match active {
         Some(rt) => rt.prefill_attend(
             ctx, stream, slot_id, hq, hkv, hd, cache_rows, p0, n, ld, scale, has_gate, k_cache,
@@ -1832,7 +1833,7 @@ pub(crate) fn after_prefill_chunk_if_active(
     v_cache: DeviceRange<'_>,
     query: DeviceRange<'_>,
 ) -> Result<(), EngError> {
-    let active = ACTIVE_DERIVED.with_borrow(|slot| slot.as_ref().map(|(r, _, _)| Arc::clone(r)));
+    let active = ACTIVE_DERIVED.with_borrow(|slot| slot.as_ref().map(|(r, _, _)| Rc::clone(r)));
     match active {
         Some(rt) => rt.after_prefill_chunk(
             ctx, stream, slot_id, hq, hkv, hd, p0, n, k_cache, v_cache, query,
@@ -1864,7 +1865,7 @@ pub(crate) fn decode_attend_one_if_active(
 ) -> Result<bool, EngError> {
     let active = ACTIVE_DERIVED.with_borrow(|slot| {
         slot.as_ref()
-            .map(|(r, seal, len)| (Arc::clone(r), *seal, *len))
+            .map(|(r, seal, len)| (Rc::clone(r), *seal, *len))
     });
     match active {
         Some((rt, allow_seal, commit_kv_len)) => rt.decode_attend_one(
@@ -2257,7 +2258,7 @@ mod tests {
     fn pooled_tenant_scope_does_not_clobber_active_part() {
         let cfg = DerivedRuntimeConfig::default_k4v4_qcov(1024);
         let mut part_a = StepDerived {
-            rt: Some(Arc::new(DerivedRuntime::new(cfg, Some("tenant-a"), 82))),
+            rt: Some(Rc::new(DerivedRuntime::new(cfg, Some("tenant-a"), 82))),
             generation: 0,
         };
         let digest_a = optional_tenant_scope_digest(Some("tenant-a"));
