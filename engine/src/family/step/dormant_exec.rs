@@ -1170,6 +1170,47 @@ impl WaveStagingSource<'_> {
     }
 }
 
+/// Selects the lowest-utility eviction victim across three precedence tiers in a single pass with
+/// zero heap allocation: (0) non-protected blocks, (1) protected non-sink blocks, (2) any
+/// non-`in_protected` block.
+fn select_eviction_victim(
+    phys_to_logical: &[Option<usize>],
+    sink_blocks: usize,
+    in_protected: impl Fn(usize) -> bool,
+    is_block_protected: impl Fn(usize) -> bool,
+    utility: impl Fn(usize) -> f32,
+) -> Option<usize> {
+    let mut best: Option<(u8, f32, usize)> = None;
+    for b in phys_to_logical.iter().flatten().copied() {
+        if in_protected(b) {
+            continue;
+        }
+        let tier = if !is_block_protected(b) {
+            0u8
+        } else if b >= sink_blocks {
+            1u8
+        } else {
+            2u8
+        };
+        if let Some((bt, _, _)) = best
+            && tier > bt
+        {
+            continue;
+        }
+        let u = utility(b);
+        let replace = match best {
+            None => true,
+            Some((bt, bu, bb)) => {
+                tier < bt || (tier == bt && u.total_cmp(&bu).then_with(|| b.cmp(&bb)).is_lt())
+            }
+        };
+        if replace {
+            best = Some((tier, u, b));
+        }
+    }
+    best.map(|(_, _, b)| b)
+}
+
 impl StepDormantExecutor {
     /// Device bytes per cached position added by [`SparseExec`] (`sketch` + `scores`).
     pub(crate) fn per_position_bytes(layers: usize, n_kv_head: usize, rank: usize) -> u64 {
@@ -5334,42 +5375,14 @@ impl StepDormantExecutor {
             let mut stages = self.stages.borrow_mut();
             let stage = &mut stages[slot];
             let visible_keys = committed_end.max(p0 + 1);
-            let pick_min = |candidates: Vec<usize>| -> Option<usize> {
-                candidates.into_iter().min_by(|&a, &b| {
-                    let ua = stage.tracker().utility(a).unwrap_or(0.0);
-                    let ub = stage.tracker().utility(b).unwrap_or(0.0);
-                    ua.total_cmp(&ub).then_with(|| a.cmp(&b))
-                })
-            };
-            let primary: Vec<usize> = cs
-                .phys_to_logical
-                .iter()
-                .flatten()
-                .copied()
-                .filter(|&b| !in_protected(b) && !is_block_protected(b, visible_keys, &self.config))
-                .collect();
-            let victim = pick_min(primary)
-                .or_else(|| {
-                    let non_sink: Vec<usize> = cs
-                        .phys_to_logical
-                        .iter()
-                        .flatten()
-                        .copied()
-                        .filter(|&b| !in_protected(b) && b >= self.config.sink_blocks)
-                        .collect();
-                    pick_min(non_sink)
-                })
-                .or_else(|| {
-                    let any_freeable: Vec<usize> = cs
-                        .phys_to_logical
-                        .iter()
-                        .flatten()
-                        .copied()
-                        .filter(|&b| !in_protected(b))
-                        .collect();
-                    pick_min(any_freeable)
-                })
-                .ok_or_else(|| bad_request("compact pool exhausted with no evictable victim"))?;
+            let victim = select_eviction_victim(
+                &cs.phys_to_logical,
+                self.config.sink_blocks,
+                in_protected,
+                |b| is_block_protected(b, visible_keys, &self.config),
+                |b| stage.tracker().utility(b).unwrap_or(0.0),
+            )
+            .ok_or_else(|| bad_request("compact pool exhausted with no evictable victim"))?;
             let victim_phys = cs.phys_of(victim).expect("victim was mapped");
             let chain = self.prefix_chain.borrow();
             let (chunk_id, version) = chain.id_and_version(victim, slot).ok_or_else(|| {
@@ -15438,6 +15451,34 @@ mod tests {
         assert_eq!(
             runs,
             vec![(0, 256, 256), (256, 64, 512), (320, 128, 0), (449, 16, 128)]
+        );
+    }
+
+    #[test]
+    fn select_eviction_victim_preserves_tier_precedence_and_tie_breaking() {
+        let slots = [None, Some(0), Some(1), Some(5), Some(3), Some(7)];
+        let util = |b: usize| match b {
+            0 => -5.0,
+            1 => 0.1,
+            3 => 0.5,
+            5 => 0.5,
+            7 => 0.2,
+            _ => 9.0,
+        };
+        // Tier 0 beats lower-utility sink/protected blocks; ties break on smallest logical block id.
+        let v0 = select_eviction_victim(&slots, 2, |b| b == 7, |b| b < 2, util);
+        assert_eq!(v0, Some(3));
+        // When all tier-0 blocks are excluded, tier 1 (protected non-sink) beats tier 2 (sink).
+        let v1 =
+            select_eviction_victim(&slots, 2, |b| matches!(b, 3 | 5), |b| b < 2 || b == 7, util);
+        assert_eq!(v1, Some(7));
+        // When only sink blocks remain, pick lowest utility (total_cmp handles negative values).
+        let v2 = select_eviction_victim(&slots, 2, |b| matches!(b, 3 | 5 | 7), |b| b < 2, util);
+        assert_eq!(v2, Some(0));
+        // Returns None when every resident block is in_protected.
+        assert_eq!(
+            select_eviction_victim(&slots, 2, |_| true, |_| false, util),
+            None
         );
     }
 }
