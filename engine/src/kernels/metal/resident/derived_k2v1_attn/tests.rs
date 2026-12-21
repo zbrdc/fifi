@@ -5,9 +5,11 @@
 use std::sync::Arc;
 
 use super::{
-    DerivedK2v1Call, DerivedK2v1GqaCall, DerivedK2v1GqaShape, DerivedK2v1MergeCall,
-    DerivedK2v1MergeShape, DerivedK2v1Shape, KERNEL_GQA4, KERNEL_GQA4_D128, KERNEL_GQA4_EXACT,
-    KERNEL_GQA4_EXACT_D128, recommended_multipage_tile_g, recommended_tile_g,
+    DerivedExactTailCall, DerivedExactTailShape, DerivedK2v1Call, DerivedK2v1GqaCall,
+    DerivedK2v1GqaShape, DerivedK2v1MergeCall, DerivedK2v1MergeCombineCall,
+    DerivedK2v1MergeCombineShape, DerivedK2v1MergeShape, DerivedK2v1Shape, KERNEL_GQA4,
+    KERNEL_GQA4_D128, KERNEL_GQA4_EXACT, KERNEL_GQA4_EXACT_D128, recommended_multipage_tile_g,
+    recommended_tile_g,
 };
 use crate::family::mem::quota::Quota;
 use crate::family::step::derived_attention::fast_linear::{
@@ -2958,4 +2960,423 @@ fn metal_derived_k2v1_d128_matches_d256_bitwise_and_refuses_d256() {
         )
         .expect("d128 refuse launch");
     assert_eq!(read_u32(&st2, "d128 refuse st"), 4);
+}
+
+fn f32_to_f16_bits(x: f32) -> u16 {
+    let b = x.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32;
+    let mant = b & 0x7f_ffff;
+    if exp == 255 {
+        return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = mant | 0x80_0000;
+        let shift = 14 - e;
+        let half = (m >> shift) as u16;
+        let round_bit = 1u32 << (shift - 1);
+        let rem = m & ((1u32 << shift) - 1);
+        let inc = rem > round_bit || (rem == round_bit && (half & 1) != 0);
+        return sign | (half + u16::from(inc));
+    }
+    let half_m = (mant >> 13) as u16;
+    let rem = mant & 0x1fff;
+    let inc = rem > 0x1000 || (rem == 0x1000 && (half_m & 1) != 0);
+    sign | (((e as u16) << 10) + half_m + u16::from(inc))
+}
+
+fn f16_bits_to_f64(h: u16) -> f64 {
+    let sign = if (h & 0x8000) != 0 { -1.0 } else { 1.0 };
+    let exp = ((h >> 10) & 0x1f) as i32;
+    let mant = (h & 0x03ff) as f64;
+    if exp == 0 {
+        sign * mant * 2.0f64.powi(-24)
+    } else if exp == 31 {
+        if mant == 0.0 {
+            sign * f64::INFINITY
+        } else {
+            f64::NAN
+        }
+    } else {
+        sign * (1.0 + mant / 1024.0) * 2.0f64.powi(exp - 15)
+    }
+}
+
+fn f16_bytes(v: &[u16]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+#[test]
+fn metal_derived_exact_tail_and_merge_combine_parity_and_refusals() {
+    let Some(rig) = Rig::open("metal_derived_exact_tail_and_merge_combine_parity_and_refusals")
+    else {
+        return;
+    };
+    let ctx = &rig.ctx;
+    for &hd in &[128usize, 256usize] {
+        let (hkv, gqa, cache_rows, sink_exact, sealed_rows) =
+            (2usize, 5usize, 18usize, 3usize, 5usize);
+        let (n_pages, drv_sp, ex_sp, kv_len_val) = (2usize, 4usize, 3usize, 20usize);
+        let (head_base, ld) = (2usize, (2 + hkv * gqa) * 2 * hd + 16);
+        let scale = (hd as f32).sqrt().recip();
+        let q_f32 = synth(hkv * gqa * hd, 0x1042 + hd as u32);
+        let k_f16: Vec<u16> = synth(cache_rows * hkv * hd, 0x2042 + hd as u32)
+            .into_iter()
+            .map(f32_to_f16_bits)
+            .collect();
+        let v_f16: Vec<u16> = synth(cache_rows * hkv * hd, 0x3042 + hd as u32)
+            .into_iter()
+            .map(f32_to_f16_bits)
+            .collect();
+        let sink_k_f16: Vec<u16> = synth(sink_exact * hkv * hd, 0x4042 + hd as u32)
+            .into_iter()
+            .map(f32_to_f16_bits)
+            .collect();
+        let sink_v_f16: Vec<u16> = synth(sink_exact * hkv * hd, 0x5042 + hd as u32)
+            .into_iter()
+            .map(f32_to_f16_bits)
+            .collect();
+        let sinks_f32: Vec<f32> = (0..hkv * gqa).map(|i| -0.4 + 0.15 * i as f32).collect();
+        let proj_f32 = synth(ld, 0x6042 + hd as u32);
+        let dm_f32: Vec<f32> = synth(n_pages * hkv * gqa * drv_sp, 0x7042)
+            .into_iter()
+            .map(|x| x * 0.5)
+            .collect();
+        let dl_f32: Vec<f32> = (0..n_pages * hkv * gqa * drv_sp)
+            .map(|i| 0.25 + (i % 7) as f32 * 0.3)
+            .collect();
+        let dv_f32 = synth(n_pages * hkv * gqa * drv_sp * hd, 0x8042);
+
+        let q_buf = rig.upload(&f32_bytes(&q_f32), "q");
+        let k_buf = rig.upload(&f16_bytes(&k_f16), "k");
+        let v_buf = rig.upload(&f16_bytes(&v_f16), "v");
+        let sk_buf = rig.upload(&f16_bytes(&sink_k_f16), "sink_k");
+        let sv_buf = rig.upload(&f16_bytes(&sink_v_f16), "sink_v");
+        let kv_len_buf = rig.upload(&(kv_len_val as i32).to_le_bytes(), "kv_len");
+        let sinks_buf = rig.upload(&f32_bytes(&sinks_f32), "sinks");
+        let proj_buf = rig.upload(&f32_bytes(&proj_f32), "proj");
+        let dm_buf = rig.upload(&f32_bytes(&dm_f32), "dm");
+        let dl_buf = rig.upload(&f32_bytes(&dl_f32), "dl");
+        let dv_buf = rig.upload(&f32_bytes(&dv_f32), "dv");
+
+        // 1) Ring-mode decode (p0 == -1, device kv_len=20, tail_start=8, tail_len=12 wraps across 18).
+        let ex_m = rig.zeros(hkv * gqa * ex_sp * 4, "ex_m");
+        let ex_l = rig.zeros(hkv * gqa * ex_sp * 4, "ex_l");
+        let ex_v = rig.zeros(hkv * gqa * ex_sp * hd * 4, "ex_v");
+        let out_buf = rig.zeros(hkv * gqa * hd * 4, "out");
+        let st_buf = rig.zeros(4, "st");
+        ctx.derived_exact_tail(DerivedExactTailCall {
+            q: q_buf.all(),
+            k_cache: k_buf.all(),
+            v_cache: v_buf.all(),
+            sink_k: Some(sk_buf.all()),
+            sink_v: Some(sv_buf.all()),
+            kv_len: Some(kv_len_buf.all()),
+            out_m: ex_m.all(),
+            out_l: ex_l.all(),
+            out_v: ex_v.all(),
+            status: st_buf.all(),
+            shape: DerivedExactTailShape {
+                head_dim: hd,
+                gqa_group: gqa,
+                n_kv_head: hkv,
+                cache_rows,
+                sink_exact,
+                sealed_rows,
+                n_splits: ex_sp,
+                ring_mode: true,
+                p0: -1,
+                m_rows: 1,
+                scale,
+            },
+        })
+        .expect("ring exact_tail");
+        assert_eq!(read_u32(&st_buf, "ring tail st"), 0);
+        ctx.derived_k2v1_merge_combine(DerivedK2v1MergeCombineCall {
+            drv_m: Some(dm_buf.all()),
+            drv_l: Some(dl_buf.all()),
+            drv_v: Some(dv_buf.all()),
+            ex_m: ex_m.all(),
+            ex_l: ex_l.all(),
+            ex_v: ex_v.all(),
+            sinks: Some(sinks_buf.all()),
+            proj: Some(proj_buf.all()),
+            out: out_buf.all(),
+            status: st_buf.all(),
+            shape: DerivedK2v1MergeCombineShape {
+                head_dim: hd,
+                gqa_group: gqa,
+                n_pages,
+                n_splits: drv_sp,
+                exact_splits: ex_sp,
+                head_base,
+                ld,
+                n_kv_head: hkv,
+                m_rows: 1,
+            },
+        })
+        .expect("ring merge_combine");
+        assert_eq!(read_u32(&st_buf, "ring combine st"), 0);
+
+        let got = floats(&out_buf.read("out"));
+        let mut worst = 0.0f64;
+        let tail_start = sink_exact + sealed_rows;
+        for kvh in 0..hkv {
+            for g in 0..gqa {
+                let hg = kvh * gqa + g;
+                let mut m_max = f64::from(sinks_f32[hg]);
+                let mut parts: Vec<(f64, f64, Vec<f64>)> = Vec::new();
+                for p in 0..n_pages {
+                    for sp in 0..drv_sp {
+                        let idx = ((p * hkv + kvh) * gqa + g) * drv_sp + sp;
+                        let m = f64::from(dm_f32[idx]);
+                        let l = f64::from(dl_f32[idx]);
+                        let v: Vec<f64> =
+                            (0..hd).map(|d| f64::from(dv_f32[idx * hd + d])).collect();
+                        m_max = m_max.max(m);
+                        parts.push((m, l, v));
+                    }
+                }
+                let qg = &q_f32[hg * hd..(hg + 1) * hd];
+                for e in 0..(sink_exact + (kv_len_val - tail_start)) {
+                    let (k_src, v_src, off) = if e < sink_exact {
+                        (&sink_k_f16, &sink_v_f16, (e * hkv + kvh) * hd)
+                    } else {
+                        let r = (tail_start + (e - sink_exact)) % cache_rows;
+                        (&k_f16, &v_f16, (r * hkv + kvh) * hd)
+                    };
+                    let dot: f64 = (0..hd)
+                        .map(|d| f64::from(qg[d]) * f16_bits_to_f64(k_src[off + d]))
+                        .sum::<f64>()
+                        * f64::from(scale);
+                    let vv: Vec<f64> = (0..hd).map(|d| f16_bits_to_f64(v_src[off + d])).collect();
+                    m_max = m_max.max(dot);
+                    parts.push((dot, 1.0, vv));
+                }
+                let mut l_tot = (f64::from(sinks_f32[hg]) - m_max).exp();
+                let mut acc = vec![0.0f64; hd];
+                for (m, l, v) in &parts {
+                    let w = (m - m_max).exp();
+                    l_tot += l * w;
+                    for d in 0..hd {
+                        acc[d] += v[d] * w;
+                    }
+                }
+                for d in 0..hd {
+                    let gate = f64::from(proj_f32[(head_base + hg) * 2 * hd + hd + d]);
+                    let want = (acc[d] / l_tot) * (1.0 / (1.0 + (-gate).exp()));
+                    worst = worst.max((f64::from(got[hg * hd + d]) - want).abs());
+                }
+            }
+        }
+        eprintln!("hd={hd} ring exact_tail+combine worst={worst:.3e}");
+        assert!(
+            worst < 5e-5,
+            "hd={hd} ring exact_tail+combine worst={worst}"
+        );
+    }
+
+    // 2) Linear multi-row prefill (p0=2, m_rows=3) with n_pages=0 exact-only combine.
+    let (hd, hkv, gqa, cache_rows, ex_sp, p0, m_rows) =
+        (128usize, 2usize, 3usize, 12usize, 2usize, 2i32, 3usize);
+    let scale = (hd as f32).sqrt().recip();
+    let q_f32 = synth(m_rows * hkv * gqa * hd, 0x9042);
+    let k_f16: Vec<u16> = synth(cache_rows * hkv * hd, 0x9142)
+        .into_iter()
+        .map(f32_to_f16_bits)
+        .collect();
+    let v_f16: Vec<u16> = synth(cache_rows * hkv * hd, 0x9242)
+        .into_iter()
+        .map(f32_to_f16_bits)
+        .collect();
+    let q_b = rig.upload(&f32_bytes(&q_f32), "pq");
+    let k_b = rig.upload(&f16_bytes(&k_f16), "pk");
+    let v_b = rig.upload(&f16_bytes(&v_f16), "pv");
+    let em = rig.zeros(m_rows * hkv * gqa * ex_sp * 4, "pem");
+    let el = rig.zeros(m_rows * hkv * gqa * ex_sp * 4, "pel");
+    let ev = rig.zeros(m_rows * hkv * gqa * ex_sp * hd * 4, "pev");
+    let pout = rig.zeros(m_rows * hkv * gqa * hd * 4, "pout");
+    let pst = rig.zeros(4, "pst");
+    ctx.derived_exact_tail(DerivedExactTailCall {
+        q: q_b.all(),
+        k_cache: k_b.all(),
+        v_cache: v_b.all(),
+        sink_k: None,
+        sink_v: None,
+        kv_len: None,
+        out_m: em.all(),
+        out_l: el.all(),
+        out_v: ev.all(),
+        status: pst.all(),
+        shape: DerivedExactTailShape {
+            head_dim: hd,
+            gqa_group: gqa,
+            n_kv_head: hkv,
+            cache_rows,
+            sink_exact: 0,
+            sealed_rows: 0,
+            n_splits: ex_sp,
+            ring_mode: false,
+            p0,
+            m_rows,
+            scale,
+        },
+    })
+    .expect("prefill exact_tail");
+    assert_eq!(read_u32(&pst, "prefill tail st"), 0);
+    ctx.derived_k2v1_merge_combine(DerivedK2v1MergeCombineCall {
+        drv_m: None,
+        drv_l: None,
+        drv_v: None,
+        ex_m: em.all(),
+        ex_l: el.all(),
+        ex_v: ev.all(),
+        sinks: None,
+        proj: None,
+        out: pout.all(),
+        status: pst.all(),
+        shape: DerivedK2v1MergeCombineShape {
+            head_dim: hd,
+            gqa_group: gqa,
+            n_pages: 0,
+            n_splits: 0,
+            exact_splits: ex_sp,
+            head_base: 0,
+            ld: 0,
+            n_kv_head: hkv,
+            m_rows,
+        },
+    })
+    .expect("exact-only combine");
+    assert_eq!(read_u32(&pst, "prefill combine st"), 0);
+    let pgot = floats(&pout.read("pout"));
+    let mut pworst = 0.0f64;
+    for r in 0..m_rows {
+        let len = p0 as usize + r + 1;
+        for kvh in 0..hkv {
+            for g in 0..gqa {
+                let hg = kvh * gqa + g;
+                let qg = &q_f32[(r * hkv * gqa + hg) * hd..(r * hkv * gqa + hg + 1) * hd];
+                let mut scores = Vec::with_capacity(len);
+                let mut mx = f64::NEG_INFINITY;
+                for t in 0..len {
+                    let off = (t * hkv + kvh) * hd;
+                    let s: f64 = (0..hd)
+                        .map(|d| f64::from(qg[d]) * f16_bits_to_f64(k_f16[off + d]))
+                        .sum::<f64>()
+                        * f64::from(scale);
+                    mx = mx.max(s);
+                    scores.push(s);
+                }
+                let l_tot: f64 = scores.iter().map(|s| (s - mx).exp()).sum();
+                for d in 0..hd {
+                    let num: f64 = (0..len)
+                        .map(|t| {
+                            (scores[t] - mx).exp()
+                                * f16_bits_to_f64(v_f16[(t * hkv + kvh) * hd + d])
+                        })
+                        .sum();
+                    let want = num / l_tot;
+                    pworst =
+                        pworst.max((f64::from(pgot[(r * hkv * gqa + hg) * hd + d]) - want).abs());
+                }
+            }
+        }
+    }
+    assert!(pworst < 5e-5, "prefill exact_tail+combine pworst={pworst}");
+
+    // 3) Refusal checks: host validation errors before encoding + device status |= 4 on cap_bad.
+    assert!(
+        ctx.derived_exact_tail(DerivedExactTailCall {
+            q: q_b.all(),
+            k_cache: k_b.all(),
+            v_cache: v_b.all(),
+            sink_k: Some(k_b.all()),
+            sink_v: None,
+            kv_len: None,
+            out_m: em.all(),
+            out_l: el.all(),
+            out_v: ev.all(),
+            status: pst.all(),
+            shape: DerivedExactTailShape {
+                head_dim: hd,
+                gqa_group: gqa,
+                n_kv_head: hkv,
+                cache_rows,
+                sink_exact: 1,
+                sealed_rows: 1,
+                n_splits: ex_sp,
+                ring_mode: true,
+                p0: 0,
+                m_rows,
+                scale,
+            },
+        })
+        .is_err()
+    );
+    assert!(
+        ctx.derived_k2v1_merge_combine(DerivedK2v1MergeCombineCall {
+            drv_m: Some(em.all()),
+            drv_l: None,
+            drv_v: None,
+            ex_m: em.all(),
+            ex_l: el.all(),
+            ex_v: ev.all(),
+            sinks: None,
+            proj: None,
+            out: pout.all(),
+            status: pst.all(),
+            shape: DerivedK2v1MergeCombineShape {
+                head_dim: hd,
+                gqa_group: gqa,
+                n_pages: 0,
+                n_splits: 0,
+                exact_splits: ex_sp,
+                head_base: 0,
+                ld: 0,
+                n_kv_head: hkv,
+                m_rows,
+            },
+        })
+        .is_err()
+    );
+    let bad_st = rig.zeros(4, "bad_st");
+    let bad_em = rig.zeros(hkv * gqa * ex_sp * 4, "bad_em");
+    let bad_el = rig.zeros(hkv * gqa * ex_sp * 4, "bad_el");
+    let bad_ev = rig.zeros(hkv * gqa * ex_sp * hd * 4, "bad_ev");
+    let bad_len = rig.upload(&(cache_rows as i32 + 1).to_le_bytes(), "bad_len");
+    ctx.derived_exact_tail(DerivedExactTailCall {
+        q: q_b.all(),
+        k_cache: k_b.all(),
+        v_cache: v_b.all(),
+        sink_k: None,
+        sink_v: None,
+        kv_len: Some(bad_len.all()),
+        out_m: bad_em.all(),
+        out_l: bad_el.all(),
+        out_v: bad_ev.all(),
+        status: bad_st.all(),
+        shape: DerivedExactTailShape {
+            head_dim: hd,
+            gqa_group: gqa,
+            n_kv_head: hkv,
+            cache_rows,
+            sink_exact: 0,
+            sealed_rows: 0,
+            n_splits: ex_sp,
+            ring_mode: false,
+            p0: -1,
+            m_rows: 1,
+            scale,
+        },
+    })
+    .expect("cap_bad launch");
+    assert_eq!(read_u32(&bad_st, "cap_bad st"), 4);
 }

@@ -36,11 +36,16 @@ const KERNEL_GQA2_EXACT_D128: &str = "derived_k2v1_attn_gqa2_exact_d128";
 const KERNEL_GQA4_EXACT_D128: &str = "derived_k2v1_attn_gqa4_exact_d128";
 const KERNEL_GQA8_EXACT_D128: &str = "derived_k2v1_attn_gqa8_exact_d128";
 const KERNEL_MERGE: &str = "derived_k2v1_merge";
+const KERNEL_EXACT_TAIL: &str = "derived_exact_tail";
+const KERNEL_EXACT_TAIL_D128: &str = "derived_exact_tail_d128";
+const KERNEL_MERGE_COMBINE: &str = "derived_k2v1_merge_combine";
 
 pub(crate) const MIN_HEAD_DIM: usize = 32;
 pub(crate) const MAX_HEAD_DIM: usize = 256;
 pub(crate) const MAX_SPLITS: usize = 256;
+pub(crate) const MAX_EXACT_SPLITS: usize = 64;
 pub(crate) const MAX_GQA_GROUP: usize = 16;
+const MAX_GRID_DIM: usize = 65_535;
 const THREADS: usize = 256;
 
 /// Measured M4 Max threadgroup occupancy target for 3-D multi-page `derived_k2v1_attn_gqa_pages`
@@ -91,6 +96,103 @@ pub(crate) fn recommended_splits_for_pages(
 ) -> usize {
     splits_for_tg_budget(n_pages, gqa_group, tile_g, rows, TARGET_MULTIPAGE_TGS)
 }
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DerivedExactTailShape {
+    pub(crate) head_dim: usize,
+    pub(crate) gqa_group: usize,
+    pub(crate) n_kv_head: usize,
+    pub(crate) cache_rows: usize,
+    pub(crate) sink_exact: usize,
+    pub(crate) sealed_rows: usize,
+    pub(crate) n_splits: usize,
+    pub(crate) ring_mode: bool,
+    /// `-1` reads device `kv_len` (decode, `m_rows == 1`); `>= 0` computes causal `p0 + q_row + 1`.
+    pub(crate) p0: i32,
+    pub(crate) m_rows: usize,
+    pub(crate) scale: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DerivedExactTailCall<'b> {
+    pub(crate) q: DeviceRange<'b>,
+    pub(crate) k_cache: DeviceRange<'b>,
+    pub(crate) v_cache: DeviceRange<'b>,
+    pub(crate) sink_k: Option<DeviceRange<'b>>,
+    pub(crate) sink_v: Option<DeviceRange<'b>>,
+    pub(crate) kv_len: Option<DeviceRange<'b>>,
+    pub(crate) out_m: DeviceRange<'b>,
+    pub(crate) out_l: DeviceRange<'b>,
+    pub(crate) out_v: DeviceRange<'b>,
+    pub(crate) status: DeviceRange<'b>,
+    pub(crate) shape: DerivedExactTailShape,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DerivedExactTailParams {
+    head_dim: u32,
+    gqa_group: u32,
+    n_kv_head: u32,
+    cache_rows: u32,
+    sink_exact: u32,
+    sealed_rows: u32,
+    n_splits: u32,
+    ring_mode: u32,
+    p0: i32,
+    m_rows: u32,
+    has_sinks: u32,
+    has_kv_len: u32,
+    scale: f32,
+    pad: u32,
+}
+const _: () = assert!(std::mem::size_of::<DerivedExactTailParams>() == 56);
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DerivedK2v1MergeCombineShape {
+    pub(crate) head_dim: usize,
+    pub(crate) gqa_group: usize,
+    pub(crate) n_pages: usize,
+    pub(crate) n_splits: usize,
+    pub(crate) exact_splits: usize,
+    pub(crate) head_base: usize,
+    pub(crate) ld: usize,
+    pub(crate) n_kv_head: usize,
+    pub(crate) m_rows: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DerivedK2v1MergeCombineCall<'b> {
+    pub(crate) drv_m: Option<DeviceRange<'b>>,
+    pub(crate) drv_l: Option<DeviceRange<'b>>,
+    pub(crate) drv_v: Option<DeviceRange<'b>>,
+    pub(crate) ex_m: DeviceRange<'b>,
+    pub(crate) ex_l: DeviceRange<'b>,
+    pub(crate) ex_v: DeviceRange<'b>,
+    pub(crate) sinks: Option<DeviceRange<'b>>,
+    pub(crate) proj: Option<DeviceRange<'b>>,
+    pub(crate) out: DeviceRange<'b>,
+    pub(crate) status: DeviceRange<'b>,
+    pub(crate) shape: DerivedK2v1MergeCombineShape,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DerivedK2v1MergeCombineParams {
+    head_dim: u32,
+    gqa_group: u32,
+    n_pages: u32,
+    n_splits: u32,
+    exact_splits: u32,
+    head_base: u32,
+    ld: u32,
+    n_kv_head: u32,
+    m_rows: u32,
+    has_drv: u32,
+    has_sinks: u32,
+    has_proj: u32,
+}
+const _: () = assert!(std::mem::size_of::<DerivedK2v1MergeCombineParams>() == 48);
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DerivedK2v1MergeShape {
@@ -271,6 +373,28 @@ impl MetalContext {
     ) -> Result<(), EngError> {
         let mut frame = self.frame();
         frame.derived_k2v1_merge(call)?;
+        frame.drain().map(|_| ())
+    }
+
+    /// Runs split-KV exact FP16 sink+tail attention on Metal (supports linear and `ring_mode`
+    /// caches, device `kv_len` decode with `p0 == -1`, and causal `m_rows` prefill with `p0 >= 0`).
+    pub(crate) fn derived_exact_tail(
+        &self,
+        call: DerivedExactTailCall<'_>,
+    ) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.derived_exact_tail(call)?;
+        frame.drain().map(|_| ())
+    }
+
+    /// Combines optional derived-page partials and exact sink+tail partials with optional logit
+    /// sinks and sigmoid output projection gating across `m_rows * n_kv_head` heads on Metal.
+    pub(crate) fn derived_k2v1_merge_combine(
+        &self,
+        call: DerivedK2v1MergeCombineCall<'_>,
+    ) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.derived_k2v1_merge_combine(call)?;
         frame.drain().map(|_| ())
     }
 
@@ -537,6 +661,385 @@ impl Frame {
         let grid: Grid = [p.gqa_group as usize * THREADS, p.head_dim as usize / 32, 1];
         self.encode(&kernel, &bindings, &bytes, grid, [THREADS, 1, 1], 1)
     }
+
+    /// Encodes split-KV exact FP16 sink+tail attention into the frame (dispatches `_d128` for
+    /// `head_dim <= 128`).
+    pub(crate) fn derived_exact_tail(
+        &mut self,
+        call: DerivedExactTailCall<'_>,
+    ) -> Result<(), EngError> {
+        let shared = self.shared();
+        let (bindings, p) = plan_exact_tail_call(shared, &call)?;
+        let kname = if p.head_dim <= 128 {
+            KERNEL_EXACT_TAIL_D128
+        } else {
+            KERNEL_EXACT_TAIL
+        };
+        let kernel = shared.kernel(kname, SOURCE)?;
+        let mut bytes = [0u8; 56];
+        bytes[0..4].copy_from_slice(&p.head_dim.to_le_bytes());
+        bytes[4..8].copy_from_slice(&p.gqa_group.to_le_bytes());
+        bytes[8..12].copy_from_slice(&p.n_kv_head.to_le_bytes());
+        bytes[12..16].copy_from_slice(&p.cache_rows.to_le_bytes());
+        bytes[16..20].copy_from_slice(&p.sink_exact.to_le_bytes());
+        bytes[20..24].copy_from_slice(&p.sealed_rows.to_le_bytes());
+        bytes[24..28].copy_from_slice(&p.n_splits.to_le_bytes());
+        bytes[28..32].copy_from_slice(&p.ring_mode.to_le_bytes());
+        bytes[32..36].copy_from_slice(&p.p0.to_le_bytes());
+        bytes[36..40].copy_from_slice(&p.m_rows.to_le_bytes());
+        bytes[40..44].copy_from_slice(&p.has_sinks.to_le_bytes());
+        bytes[44..48].copy_from_slice(&p.has_kv_len.to_le_bytes());
+        bytes[48..52].copy_from_slice(&p.scale.to_le_bytes());
+        bytes[52..56].copy_from_slice(&p.pad.to_le_bytes());
+        let grid: Grid = [
+            p.n_splits as usize * THREADS,
+            p.n_kv_head as usize,
+            p.m_rows as usize,
+        ];
+        if grid
+            .iter()
+            .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+            .is_none_or(|total| total > u32::MAX as usize)
+        {
+            return Err(rule("exact_tail 3-D launch grid exceeds u32::MAX threads"));
+        }
+        self.encode(&kernel, &bindings, &bytes, grid, [THREADS, 1, 1], 1)
+    }
+
+    /// Encodes combined derived-page + exact sink+tail merge (with optional sinks and proj gate).
+    pub(crate) fn derived_k2v1_merge_combine(
+        &mut self,
+        call: DerivedK2v1MergeCombineCall<'_>,
+    ) -> Result<(), EngError> {
+        let shared = self.shared();
+        let (bindings, p) = plan_merge_combine_call(shared, &call)?;
+        let kernel = shared.kernel(KERNEL_MERGE_COMBINE, SOURCE)?;
+        let mut bytes = [0u8; 48];
+        bytes[0..4].copy_from_slice(&p.head_dim.to_le_bytes());
+        bytes[4..8].copy_from_slice(&p.gqa_group.to_le_bytes());
+        bytes[8..12].copy_from_slice(&p.n_pages.to_le_bytes());
+        bytes[12..16].copy_from_slice(&p.n_splits.to_le_bytes());
+        bytes[16..20].copy_from_slice(&p.exact_splits.to_le_bytes());
+        bytes[20..24].copy_from_slice(&p.head_base.to_le_bytes());
+        bytes[24..28].copy_from_slice(&p.ld.to_le_bytes());
+        bytes[28..32].copy_from_slice(&p.n_kv_head.to_le_bytes());
+        bytes[32..36].copy_from_slice(&p.m_rows.to_le_bytes());
+        bytes[36..40].copy_from_slice(&p.has_drv.to_le_bytes());
+        bytes[40..44].copy_from_slice(&p.has_sinks.to_le_bytes());
+        bytes[44..48].copy_from_slice(&p.has_proj.to_le_bytes());
+        let z = (p.m_rows as usize)
+            .checked_mul(p.n_kv_head as usize)
+            .ok_or_else(|| rule("merge_combine grid z overflow"))?;
+        let grid: Grid = [p.gqa_group as usize * THREADS, p.head_dim as usize / 32, z];
+        if grid
+            .iter()
+            .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+            .is_none_or(|total| total > u32::MAX as usize)
+        {
+            return Err(rule(
+                "merge_combine 3-D launch grid exceeds u32::MAX threads",
+            ));
+        }
+        self.encode(&kernel, &bindings, &bytes, grid, [THREADS, 1, 1], 1)
+    }
+}
+
+fn check_rw_overlap(writes: &[DeviceRange<'_>], reads: &[DeviceRange<'_>]) -> Result<(), EngError> {
+    for (wi, w) in writes.iter().enumerate() {
+        for r in reads {
+            if overlaps(w, r) {
+                return Err(rule("written range overlaps an input range"));
+            }
+        }
+        for w2 in &writes[wi + 1..] {
+            if overlaps(w, w2) {
+                return Err(rule("written ranges overlap"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn plan_exact_tail_call(
+    shared: &Shared,
+    call: &DerivedExactTailCall<'_>,
+) -> Result<([Binding; 10], DerivedExactTailParams), EngError> {
+    let s = call.shape;
+    if !s.head_dim.is_multiple_of(MIN_HEAD_DIM)
+        || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&s.head_dim)
+        || !(1..=MAX_GQA_GROUP).contains(&s.gqa_group)
+        || !(1..=MAX_GRID_DIM).contains(&s.n_kv_head)
+        || s.cache_rows == 0
+        || !(1..=MAX_EXACT_SPLITS).contains(&s.n_splits)
+        || s.p0 < -1
+        || !(1..=MAX_GRID_DIM).contains(&s.m_rows)
+        || !s.scale.is_finite()
+        || s.scale <= 0.0
+    {
+        return Err(rule("invalid derived_exact_tail shape"));
+    }
+    if s.p0 == -1 {
+        if s.m_rows != 1 || call.kv_len.is_none() {
+            return Err(rule("decode exact_tail requires m_rows == 1 and kv_len"));
+        }
+    } else if call.kv_len.is_some() {
+        return Err(rule("prefill exact_tail rejects kv_len when p0 >= 0"));
+    }
+    if !s.ring_mode {
+        if call.sink_k.is_some() || call.sink_v.is_some() {
+            return Err(rule("non-ring exact_tail rejects sink_k/sink_v"));
+        }
+    } else if s.sink_exact > 0 && s.sealed_rows > 0 {
+        if call.sink_k.is_none() || call.sink_v.is_none() {
+            return Err(rule(
+                "ring exact_tail with sealed sinks requires sink_k/sink_v",
+            ));
+        }
+    } else if call.sink_k.is_some() != call.sink_v.is_some() {
+        return Err(rule("sink_k and sink_v must both be present or absent"));
+    }
+
+    let _ = i32::try_from(s.cache_rows).map_err(|_| rule("cache_rows exceeds i32::MAX"))?;
+    let _ = i32::try_from(s.sink_exact).map_err(|_| rule("sink_exact exceeds i32::MAX"))?;
+    let _ = i32::try_from(s.sealed_rows).map_err(|_| rule("sealed_rows exceeds i32::MAX"))?;
+    let q_elems = s
+        .m_rows
+        .checked_mul(s.n_kv_head)
+        .and_then(|v| v.checked_mul(s.gqa_group))
+        .and_then(|v| v.checked_mul(s.head_dim))
+        .ok_or_else(|| rule("exact_tail q span overflow"))?;
+    let q_bytes = q_elems
+        .checked_mul(4)
+        .ok_or_else(|| rule("exact_tail q byte overflow"))?;
+    let kv_bytes = s
+        .cache_rows
+        .checked_mul(s.n_kv_head)
+        .and_then(|v| v.checked_mul(s.head_dim))
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| rule("exact_tail kv byte overflow"))?;
+    let ml_bytes = s
+        .m_rows
+        .checked_mul(s.n_kv_head)
+        .and_then(|v| v.checked_mul(s.gqa_group))
+        .and_then(|v| v.checked_mul(s.n_splits))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| rule("exact_tail ml byte overflow"))?;
+    let out_v_bytes = ml_bytes
+        .checked_mul(s.head_dim)
+        .ok_or_else(|| rule("exact_tail out_v byte overflow"))?;
+
+    require_range(shared, "q", &call.q, q_bytes, RANGE_ALIGN)?;
+    require_range(shared, "k_cache", &call.k_cache, kv_bytes, RANGE_ALIGN)?;
+    require_range(shared, "v_cache", &call.v_cache, kv_bytes, RANGE_ALIGN)?;
+    require_range(shared, "out_m", &call.out_m, ml_bytes, RANGE_ALIGN)?;
+    require_range(shared, "out_l", &call.out_l, ml_bytes, RANGE_ALIGN)?;
+    require_range(shared, "out_v", &call.out_v, out_v_bytes, RANGE_ALIGN)?;
+    require_range(shared, "status", &call.status, 4, RANGE_ALIGN)?;
+
+    let mut reads = vec![call.q, call.k_cache, call.v_cache];
+    let has_sinks = if let (Some(sk), Some(sv)) = (call.sink_k, call.sink_v) {
+        let sink_bytes = s
+            .sink_exact
+            .checked_mul(s.n_kv_head)
+            .and_then(|v| v.checked_mul(s.head_dim))
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| rule("exact_tail sink byte overflow"))?;
+        require_range(shared, "sink_k", &sk, sink_bytes, RANGE_ALIGN)?;
+        require_range(shared, "sink_v", &sv, sink_bytes, RANGE_ALIGN)?;
+        reads.push(sk);
+        reads.push(sv);
+        1u32
+    } else {
+        0u32
+    };
+    let has_kv_len = if let Some(kl) = call.kv_len {
+        require_range(shared, "kv_len", &kl, 4, RANGE_ALIGN)?;
+        reads.push(kl);
+        1u32
+    } else {
+        0u32
+    };
+    let writes = [call.out_m, call.out_l, call.out_v, call.status];
+    check_rw_overlap(&writes, &reads)?;
+
+    let sink_k_b = call.sink_k.unwrap_or(call.k_cache).binding();
+    let sink_v_b = call.sink_v.unwrap_or(call.v_cache).binding();
+    let kv_len_b = call.kv_len.unwrap_or(call.q).binding();
+    Ok((
+        [
+            call.q.binding(),
+            call.k_cache.binding(),
+            call.v_cache.binding(),
+            sink_k_b,
+            sink_v_b,
+            kv_len_b,
+            call.out_m.binding(),
+            call.out_l.binding(),
+            call.out_v.binding(),
+            call.status.binding(),
+        ],
+        DerivedExactTailParams {
+            head_dim: to_u32(s.head_dim)?,
+            gqa_group: to_u32(s.gqa_group)?,
+            n_kv_head: to_u32(s.n_kv_head)?,
+            cache_rows: to_u32(s.cache_rows)?,
+            sink_exact: to_u32(s.sink_exact)?,
+            sealed_rows: to_u32(s.sealed_rows)?,
+            n_splits: to_u32(s.n_splits)?,
+            ring_mode: u32::from(s.ring_mode),
+            p0: s.p0,
+            m_rows: to_u32(s.m_rows)?,
+            has_sinks,
+            has_kv_len,
+            scale: s.scale,
+            pad: 0,
+        },
+    ))
+}
+
+fn plan_merge_combine_call(
+    shared: &Shared,
+    call: &DerivedK2v1MergeCombineCall<'_>,
+) -> Result<([Binding; 10], DerivedK2v1MergeCombineParams), EngError> {
+    let s = call.shape;
+    if !s.head_dim.is_multiple_of(MIN_HEAD_DIM)
+        || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&s.head_dim)
+        || !(1..=MAX_GQA_GROUP).contains(&s.gqa_group)
+        || !(1..=MAX_GRID_DIM).contains(&s.n_kv_head)
+        || !(1..=MAX_GRID_DIM).contains(&s.m_rows)
+        || s.m_rows.saturating_mul(s.n_kv_head) > MAX_GRID_DIM
+        || !(1..=MAX_EXACT_SPLITS).contains(&s.exact_splits)
+    {
+        return Err(rule("invalid derived_k2v1_merge_combine shape"));
+    }
+    let has_drv = if s.n_pages == 0 {
+        if s.n_splits != 0 || call.drv_m.is_some() || call.drv_l.is_some() || call.drv_v.is_some() {
+            return Err(rule(
+                "n_pages == 0 requires n_splits == 0 and no drv buffers",
+            ));
+        }
+        0u32
+    } else {
+        if !(1..=MAX_SPLITS).contains(&s.n_splits)
+            || call.drv_m.is_none()
+            || call.drv_l.is_none()
+            || call.drv_v.is_none()
+        {
+            return Err(rule("n_pages > 0 requires valid n_splits and drv buffers"));
+        }
+        1u32
+    };
+    let ex_ml_bytes = s
+        .m_rows
+        .checked_mul(s.n_kv_head)
+        .and_then(|v| v.checked_mul(s.gqa_group))
+        .and_then(|v| v.checked_mul(s.exact_splits))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| rule("merge_combine ex_ml byte overflow"))?;
+    let ex_v_bytes = ex_ml_bytes
+        .checked_mul(s.head_dim)
+        .ok_or_else(|| rule("merge_combine ex_v byte overflow"))?;
+    let out_bytes = s
+        .m_rows
+        .checked_mul(s.n_kv_head)
+        .and_then(|v| v.checked_mul(s.gqa_group))
+        .and_then(|v| v.checked_mul(s.head_dim))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| rule("merge_combine out byte overflow"))?;
+
+    require_range(shared, "ex_m", &call.ex_m, ex_ml_bytes, RANGE_ALIGN)?;
+    require_range(shared, "ex_l", &call.ex_l, ex_ml_bytes, RANGE_ALIGN)?;
+    require_range(shared, "ex_v", &call.ex_v, ex_v_bytes, RANGE_ALIGN)?;
+    require_range(shared, "out", &call.out, out_bytes, RANGE_ALIGN)?;
+    require_range(shared, "status", &call.status, 4, RANGE_ALIGN)?;
+
+    let mut reads = vec![call.ex_m, call.ex_l, call.ex_v];
+    if let (Some(dm), Some(dl), Some(dv)) = (call.drv_m, call.drv_l, call.drv_v) {
+        let drv_ml_bytes = s
+            .m_rows
+            .checked_mul(s.n_pages)
+            .and_then(|v| v.checked_mul(s.n_kv_head))
+            .and_then(|v| v.checked_mul(s.gqa_group))
+            .and_then(|v| v.checked_mul(s.n_splits))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| rule("merge_combine drv_ml byte overflow"))?;
+        let drv_v_bytes = drv_ml_bytes
+            .checked_mul(s.head_dim)
+            .ok_or_else(|| rule("merge_combine drv_v byte overflow"))?;
+        require_range(shared, "drv_m", &dm, drv_ml_bytes, RANGE_ALIGN)?;
+        require_range(shared, "drv_l", &dl, drv_ml_bytes, RANGE_ALIGN)?;
+        require_range(shared, "drv_v", &dv, drv_v_bytes, RANGE_ALIGN)?;
+        reads.push(dm);
+        reads.push(dl);
+        reads.push(dv);
+    }
+    let has_sinks = if let Some(sk) = call.sinks {
+        let sk_bytes = s
+            .n_kv_head
+            .checked_mul(s.gqa_group)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| rule("merge_combine sinks byte overflow"))?;
+        require_range(shared, "sinks", &sk, sk_bytes, RANGE_ALIGN)?;
+        reads.push(sk);
+        1u32
+    } else {
+        0u32
+    };
+    let has_proj = if let Some(pj) = call.proj {
+        let need_ld = s
+            .head_base
+            .checked_add(
+                s.n_kv_head
+                    .checked_mul(s.gqa_group)
+                    .ok_or_else(|| rule("proj heads overflow"))?,
+            )
+            .and_then(|v| v.checked_mul(2 * s.head_dim))
+            .ok_or_else(|| rule("merge_combine proj ld overflow"))?;
+        if s.ld < need_ld {
+            return Err(rule("merge_combine proj ld below required head span"));
+        }
+        let pj_bytes = s
+            .m_rows
+            .checked_mul(s.ld)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| rule("merge_combine proj byte overflow"))?;
+        require_range(shared, "proj", &pj, pj_bytes, RANGE_ALIGN)?;
+        reads.push(pj);
+        1u32
+    } else {
+        0u32
+    };
+    let writes = [call.out, call.status];
+    check_rw_overlap(&writes, &reads)?;
+
+    Ok((
+        [
+            call.drv_m.unwrap_or(call.ex_m).binding(),
+            call.drv_l.unwrap_or(call.ex_l).binding(),
+            call.drv_v.unwrap_or(call.ex_v).binding(),
+            call.ex_m.binding(),
+            call.ex_l.binding(),
+            call.ex_v.binding(),
+            call.sinks.unwrap_or(call.ex_m).binding(),
+            call.proj.unwrap_or(call.ex_m).binding(),
+            call.out.binding(),
+            call.status.binding(),
+        ],
+        DerivedK2v1MergeCombineParams {
+            head_dim: to_u32(s.head_dim)?,
+            gqa_group: to_u32(s.gqa_group)?,
+            n_pages: to_u32(s.n_pages)?,
+            n_splits: to_u32(s.n_splits)?,
+            exact_splits: to_u32(s.exact_splits)?,
+            head_base: to_u32(s.head_base)?,
+            ld: to_u32(s.ld)?,
+            n_kv_head: to_u32(s.n_kv_head)?,
+            m_rows: to_u32(s.m_rows)?,
+            has_drv,
+            has_sinks,
+            has_proj,
+        },
+    ))
 }
 
 fn plan_merge_call(
