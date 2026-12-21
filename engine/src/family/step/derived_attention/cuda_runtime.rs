@@ -388,13 +388,13 @@ impl SealScratch {
         })
     }
 
-    fn page_tmp(
-        slot: &mut Option<(usize, DeviceBuffer)>,
+    fn page_tmp<'a>(
+        slot: &'a mut Option<(usize, DeviceBuffer)>,
         ctx: &CudaContext,
         hkv: usize,
         chunk_rows: usize,
         row_words: usize,
-    ) -> Result<&DeviceBuffer, EngError> {
+    ) -> Result<&'a DeviceBuffer, EngError> {
         let need = hkv
             .checked_mul(chunk_rows)
             .and_then(|v| v.checked_mul(row_words))
@@ -961,8 +961,9 @@ impl DerivedRuntime {
             sm_count,
             cfg,
         )?;
+        let sealed_pages = slot.sealed_pages();
         if sealed {
-            inner.max_sealed_pages = inner.max_sealed_pages.max(slot.sealed_pages());
+            inner.max_sealed_pages = inner.max_sealed_pages.max(sealed_pages);
             inner.generation = inner.generation.wrapping_add(1);
         }
         Ok(())
@@ -1009,18 +1010,22 @@ impl DerivedRuntime {
         if slot.hkv != hkv || slot.hd != hd {
             return Err(bad("slot geometry changed mid-session"));
         }
-        if allow_seal
-            && let Some(len) = commit_kv_len
-            && slot.seal_missing_pages(
+        let sealed = if allow_seal && let Some(len) = commit_kv_len {
+            slot.seal_missing_pages(
                 ctx, stream, &quota, gqa, k_cache, v_cache, len, sm_count, cfg,
             )?
-        {
-            inner.max_sealed_pages = inner.max_sealed_pages.max(slot.sealed_pages());
+        } else {
+            false
+        };
+        let n_pages = slot.sealed_pages();
+        if sealed {
+            inner.max_sealed_pages = inner.max_sealed_pages.max(n_pages);
             inner.generation = inner.generation.wrapping_add(1);
         }
-        let n_pages = slot.sealed_pages();
+        let slot = inner.slots.get_mut(&slot_id).expect("slot present");
         let sealed_rows = n_pages * cfg.chunk_rows;
-        let exact = slot.ensure_exact(ctx, gqa, sm_count)?;
+        let _ = slot.ensure_exact(ctx, gqa, sm_count)?;
+        let exact = slot.exact.as_ref().expect("exact scratch initialized");
         let ex_splits = exact.splits;
 
         // 1. Evaluate exact sink + tail rows across all KV heads in one device-kv_len launch.

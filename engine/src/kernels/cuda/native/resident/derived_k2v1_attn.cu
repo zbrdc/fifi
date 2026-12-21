@@ -2897,10 +2897,10 @@ __global__ void derived_kv_fit_cov_k(KvFitCovArgs a) {
     const double q_eps = (double)a.qcov_reg_eps;
 
     /* Cholesky of metric + ridge * (tr / hd) * I in f64 for ridge in [1e-6, 1e-4, 1e-2]. */
-    const double ridges[3] = {1e-6, 1e-4, 1e-2};
     int chol_ok = 0;
     for (int ri = 0; ri < 3 && !chol_ok; ++ri) {
-        const double ridge_add = ridges[ri] * (use_q ? (1.0 + q_eps) : 1.0);
+        const double ridge = (ri == 0) ? 1e-6 : ((ri == 1) ? 1e-4 : 1e-2);
+        const double ridge_add = ridge * (use_q ? (1.0 + q_eps) : 1.0);
         for (int idx = tid; idx < nn; idx += 256) {
             const int i = idx / hd;
             const int j = idx - i * hd;
@@ -3259,9 +3259,6 @@ __global__ void derived_kv_finish_table_k(KvFinishTableArgs a) {
 
     /* Sequential alloc_bits + pack_perm in tid == 0 matching kvq_codec::{alloc_bits,pack_perm}. */
     if (tid == 0) {
-        const double gauss_step[9] = {
-            0.0, 1.596, 0.9957, 0.5860, 0.3352, 0.1881, 0.1041, 0.0569, 0.0308
-        };
         const long long max_bits = 8;
         long long target = llrint((double)a.avg_bits * (double)hd);
         if (target < 0) target = 0;
@@ -3325,7 +3322,19 @@ __global__ void derived_kv_finish_table_k(KvFinishTableArgs a) {
             }
         }
         for (int c = 0; c < hd; ++c) {
-            sm_step[c] = (float)(gauss_step[sm_bits[c]] * (double)sm_sig[c]);
+            double gs = 0.0;
+            switch (sm_bits[c]) {
+                case 1: gs = 1.596; break;
+                case 2: gs = 0.9957; break;
+                case 3: gs = 0.5860; break;
+                case 4: gs = 0.3352; break;
+                case 5: gs = 0.1881; break;
+                case 6: gs = 0.1041; break;
+                case 7: gs = 0.0569; break;
+                case 8: gs = 0.0308; break;
+                default: gs = 0.0; break;
+            }
+            sm_step[c] = (float)(gs * (double)sm_sig[c]);
             bits_h[c] = sm_bits[c];
             step_h[c] = sm_step[c];
         }
