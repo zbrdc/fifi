@@ -60,7 +60,9 @@ use crate::kernels::cuda::resident::attn_prep::{
     AttnPrepRowsCall, AttnPrepShape, RopeParams, SlotMode,
 };
 use crate::kernels::cuda::resident::gpu_kv_pool::{GpuKvBlockPool, GpuKvSequenceHandle};
-use crate::kernels::cuda::resident::kv8_append::{Kv8CodeScale, Kv8Data, Kv8Shape};
+use crate::kernels::cuda::resident::kv8_append::{
+    Kv8CodeScale, Kv8Data, Kv8Shape, MAX_CHUNK_ROWS as KV8_MAX_CHUNK_ROWS,
+};
 use crate::kernels::cuda::resident::kv8_block_table::KV8_BT_BLOCK_TOKENS;
 use crate::kernels::cuda::resident::sparse_block_sketch::{
     BlockSketchAppendData, BlockSketchAppendFusedData, BlockSketchAppendShape,
@@ -3739,6 +3741,32 @@ impl StepDormantExecutor {
         Ok(())
     }
 
+    /// Merges adjacent source/destination hot-pool segments up to `max_rows` so prefill issues
+    /// one `kv8_chunk` launch per contiguous run rather than one per block.
+    fn push_kv8_run(
+        runs: &mut Vec<(usize, usize, usize)>,
+        row_off: usize,
+        run_len: usize,
+        phys_pos: usize,
+        max_rows: usize,
+    ) {
+        if run_len == 0 {
+            return;
+        }
+        if let Some(last) = runs.last_mut()
+            && last.0.checked_add(last.1) == Some(row_off)
+            && last.2.checked_add(last.1) == Some(phys_pos)
+            && last
+                .1
+                .checked_add(run_len)
+                .is_some_and(|sum| sum <= max_rows)
+        {
+            last.1 += run_len;
+            return;
+        }
+        runs.push((row_off, run_len, phys_pos));
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn append_chunk_into_bounded_hot_pool(
         &self,
@@ -3752,6 +3780,9 @@ impl StepDormantExecutor {
         k_rows: DeviceRange<'_>,
         v_rows: DeviceRange<'_>,
     ) -> Result<(), EngError> {
+        if n == 0 {
+            return Ok(());
+        }
         let bt = self.config.block_tokens;
         let hkv = self.heads_kv;
         let hd = self.head_dim;
@@ -3764,6 +3795,7 @@ impl StepDormantExecutor {
         let v_scales = cache.v.range(hot_scales_offset, scale_bytes)?;
         let first_blk = p0 / bt;
         let last_blk = (p0 + n - 1) / bt;
+        let mut runs: Vec<(usize, usize, usize)> = Vec::with_capacity(4);
         let mut cur = p0;
         while cur < p0 + n {
             let blk = cur / bt;
@@ -3779,7 +3811,10 @@ impl StepDormantExecutor {
                 run_end,
                 Some((first_blk, last_blk)),
             )?;
-            let row_off = cur - p0;
+            Self::push_kv8_run(&mut runs, cur - p0, run_len, phys_pos, KV8_MAX_CHUNK_ROWS);
+            cur = run_end;
+        }
+        for (row_off, run_len, phys_pos) in runs {
             let k_slice = k_rows.slice(row_off * row_bytes, run_len * row_bytes)?;
             let v_slice = v_rows.slice(row_off * row_bytes, run_len * row_bytes)?;
             ctx.kv8_chunk(
@@ -3796,7 +3831,6 @@ impl StepDormantExecutor {
                 phys_pos,
             )?;
             self.note_prefill_kv8_launch();
-            cur = run_end;
         }
         Ok(())
     }
@@ -14793,5 +14827,23 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
         assert!(max_diff < 0.25, "block_only decode drifted: {max_diff}");
+    }
+
+    #[test]
+    fn kv8_run_coalescing_merges_contiguous_respects_gaps_and_row_cap() {
+        let mut runs = Vec::new();
+        StepDormantExecutor::push_kv8_run(&mut runs, 0, 0, 0, 300);
+        StepDormantExecutor::push_kv8_run(&mut runs, 0, 128, 256, 300);
+        StepDormantExecutor::push_kv8_run(&mut runs, 128, 128, 384, 300);
+        // Exceeds max_rows (256 + 64 > 300): starts new run.
+        StepDormantExecutor::push_kv8_run(&mut runs, 256, 64, 512, 300);
+        // Physical gap (512 + 64 != 0): starts new run.
+        StepDormantExecutor::push_kv8_run(&mut runs, 320, 128, 0, 300);
+        // Source offset gap (320 + 128 != 449): starts new run.
+        StepDormantExecutor::push_kv8_run(&mut runs, 449, 16, 128, 300);
+        assert_eq!(
+            runs,
+            vec![(0, 256, 256), (256, 64, 512), (320, 128, 0), (449, 16, 128)]
+        );
     }
 }
