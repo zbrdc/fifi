@@ -873,9 +873,9 @@ fn plan_kv_pack_call(
             "linear derived_kv_encode_pack requires first_row + n_rows <= cache_rows",
         ));
     }
-    let _ = to_u32(s.first_row)?;
-    let _ = to_u32(s.cache_rows)?;
-    let _ = to_u32(s.row_words)?;
+    let first_row = to_u32(s.first_row)?;
+    let cache_rows = to_u32(s.cache_rows)?;
+    let row_words = to_u32(s.row_words)?;
 
     let kv_bytes = s
         .cache_rows
@@ -952,12 +952,12 @@ fn plan_kv_pack_call(
             call.status.binding(),
         ],
         DerivedKvPackParams {
-            first_row: to_u32(s.first_row)?,
+            first_row,
             n_rows: to_u32(s.n_rows)?,
-            cache_rows: to_u32(s.cache_rows)?,
+            cache_rows,
             n_kv_head: to_u32(s.n_kv_head)?,
             head_dim: to_u32(s.head_dim)?,
-            row_words: to_u32(s.row_words)?,
+            row_words,
             ring_mode: u32::from(s.ring_mode),
             is_v: u32::from(s.is_v),
             pad: 0,

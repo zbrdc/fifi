@@ -1815,7 +1815,7 @@ kernel void derived_k2v1_merge(device const float *in_m [[buffer(0)]],
       }
     }
   }
-  if (merge_tg_any_bad(bad, bad_lanes, tid) != 0u) {
+  if (tg_any_bad(bad, tid >> 5u, tid & 31u, bad_lanes)) {
     if (tid == 0u) {
       atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
     }
@@ -1950,7 +1950,7 @@ kernel void derived_k2v1_merge(device const float *in_m [[buffer(0)]],
       bad = 1;
     }
   }
-  if (merge_tg_any_bad(bad, bad_lanes, tid) != 0u) {
+  if (tg_any_bad(bad, tid >> 5u, tid & 31u, bad_lanes)) {
     if (tid == 0u) {
       atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
     }
@@ -2325,7 +2325,7 @@ kernel void derived_k2v1_merge_combine(device const float *drv_m [[buffer(0)]],
       m_loc = fmax(m_loc, m);
     }
   }
-  if (merge_tg_any_bad(bad, bad_lanes, tid) != 0u) {
+  if (tg_any_bad(bad, tid >> 5u, tid & 31u, bad_lanes)) {
     if (tid == 0u) {
       atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
     }
@@ -2493,7 +2493,7 @@ kernel void derived_k2v1_merge_combine(device const float *drv_m [[buffer(0)]],
       bad = 1;
     }
   }
-  if (merge_tg_any_bad(bad, bad_lanes, tid) != 0u) {
+  if (tg_any_bad(bad, tid >> 5u, tid & 31u, bad_lanes)) {
     if (tid == 0u) {
       atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
     }
@@ -2529,6 +2529,8 @@ static inline float2 df_add(float2 a, float2 b) {
   return df_two_sum(s.x, t);
 }
 
+// Uses float exponent range: |yc| > sqrt(FLT_MAX) (~1.8447e19) overflows p to +inf,
+// making e NaN and tripping fail-closed status |= 4 (CUDA double stays finite past that).
 static inline float2 df_sq(float x) {
   const float p = x * x;
   const float e = fma(x, x, -p);
@@ -2581,7 +2583,7 @@ static inline void derived_kv_encode_pack_impl(
     }
     sm_xc[tid] = xv - mu_d;
   }
-  if (merge_tg_any_bad(bad, bad_lanes, tid) != 0u) {
+  if (tg_any_bad(bad, tid >> 5u, tid & 31u, bad_lanes)) {
     if (tid == 0u) {
       atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
     }
@@ -2678,7 +2680,7 @@ static inline void derived_kv_encode_pack_impl(
       bad = 1;
     }
   }
-  if (merge_tg_any_bad(bad, bad_lanes, tid) != 0u) {
+  if (tg_any_bad(bad, tid >> 5u, tid & 31u, bad_lanes)) {
     if (tid == 0u) {
       atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
     }
@@ -2689,7 +2691,7 @@ static inline void derived_kv_encode_pack_impl(
   for (uint w = tid; w < p.row_words; w += kThreads) {
     out_row[w] = 0u;
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
   if (tid == 0u) {
     uint o = 0u;
     for (uint idx = 0u; idx < hd; ++idx) {
