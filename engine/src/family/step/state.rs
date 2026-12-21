@@ -2212,10 +2212,10 @@ impl State<DefaultBuffer> {
             let end = span.host_off.checked_add(span.len).ok_or_else(|| {
                 EngError::BadRequest("step: fixed snapshot offset overflow".into())
             })?;
+            let out_len = out.len();
             let dst = out.get_mut(span.host_off..end).ok_or_else(|| {
                 EngError::BadRequest(format!(
-                    "step: fixed snapshot output len {} < run end {end}",
-                    out.len()
+                    "step: fixed snapshot output len {out_len} < run end {end}"
                 ))
             })?;
             span.buf.read_at(stream, span.dev_off, dst)?;
