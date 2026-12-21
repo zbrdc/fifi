@@ -1097,6 +1097,7 @@ mod tests {
         let (status, first_headers, first_bytes) =
             testkit::send(&app, testkit::post_json("/v1/chat/completions", &body)).await;
         assert_eq!(status, StatusCode::OK);
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
         let (status, second_headers, second_bytes) =
             testkit::send(&app, testkit::post_json("/v1/chat/completions", &body)).await;
         assert_eq!(status, StatusCode::OK);
@@ -1162,6 +1163,7 @@ mod tests {
                 .header(axum::http::header::CONTENT_TYPE, "application/json")
                 .body(axum::body::Body::from(body.to_string()))
                 .expect("request");
+            testkit::wait_for_state(&engine.handle(), EngineState::Ready);
             let (status, headers, bytes) = testkit::send(&app, req).await;
             assert_eq!(status, StatusCode::OK);
             let reply = testkit::json_of(&bytes);
@@ -1207,6 +1209,7 @@ mod tests {
         )
         .await;
         assert!(headers.get("x-fifi-chat-cache").is_none());
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
         let (_, headers, _) = testkit::send(
             &first_app,
             testkit::post_json("/v1/chat/completions", &body),
@@ -1245,6 +1248,7 @@ mod tests {
             probes.decodes.load(std::sync::atomic::Ordering::SeqCst) >= 2,
             "both concurrent misses run on the engine"
         );
+        testkit::wait_for_state(&probes.engine.handle(), EngineState::Ready);
         let (status, headers, _) =
             testkit::send(&app, testkit::post_json("/v1/chat/completions", &body)).await;
         assert_eq!(status, StatusCode::OK);
