@@ -39,10 +39,12 @@ const DEFAULT_RAND_READ_RATIO: f64 = 0.65;
 const DEFAULT_PIPELINE_OVERLAP_RATIO: f64 = 0.70;
 /// Default CPU SHA-256 + CRC32C verification ceiling (2.5 GB/s).
 pub(crate) const DEFAULT_VERIFY_BYTES_PER_SEC: f64 = 2.5e9;
-/// Default host-to-device transfer bandwidth (12 GB/s, PCIe 4.0 x16 practical sustained rate).
-pub(crate) const DEFAULT_H2D_BYTES_PER_SEC: f64 = 12.0e9;
-/// Default device-to-host transfer bandwidth (10 GB/s).
-pub(crate) const DEFAULT_D2H_BYTES_PER_SEC: f64 = 10.0e9;
+/// Default host-to-device transfer bandwidth (12 GB/s, owned by [`crate::capability::probe::MeasuredTransportDesc`]).
+pub(crate) const DEFAULT_H2D_BYTES_PER_SEC: f64 =
+    crate::capability::probe::MeasuredTransportDesc::DEFAULT_H2D_BYTES_PER_SEC;
+/// Default device-to-host transfer bandwidth (10 GB/s, owned by [`crate::capability::probe::MeasuredTransportDesc`]).
+pub(crate) const DEFAULT_D2H_BYTES_PER_SEC: f64 =
+    crate::capability::probe::MeasuredTransportDesc::DEFAULT_D2H_BYTES_PER_SEC;
 /// Default fixed manifest/open/setup overhead (ms) per disk restoration (`>= 16 MiB`).
 const BASE_DISK_OPEN_OVERHEAD_MS: f64 = 10.0;
 /// Lower fixed manifest/open overhead (ms) for small single-object restores (`< 16 MiB`).
@@ -452,6 +454,18 @@ impl StorageDeviceProfile {
             d2h_bps: DEFAULT_D2H_BYTES_PER_SEC,
             verify_bps: DEFAULT_VERIFY_BYTES_PER_SEC,
             runtime_degraded,
+        }
+    }
+
+    /// Applies an empirically measured [`crate::capability::probe::MeasuredTransportDesc`] to
+    /// this cost model; leaves existing values unchanged for `ConservativeDefault`.
+    pub(crate) fn apply_transport_desc(
+        &mut self,
+        desc: crate::capability::probe::MeasuredTransportDesc,
+    ) {
+        if desc.is_measured() {
+            self.h2d_bps = desc.h2d_bytes_per_sec;
+            self.d2h_bps = desc.d2h_bytes_per_sec;
         }
     }
 

@@ -354,6 +354,93 @@ pub(crate) fn active_nvidia_pcie_link(_bus_id: Option<&str>) -> Option<(u32, u32
     None
 }
 
+/// Source provenance for a [`MeasuredTransportDesc`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportSource {
+    /// Legacy conservative pageable-class defaults (active until a host probe is replay-qualified).
+    ConservativeDefault,
+    /// Empirically measured pinned H2D/D2H bandwidth and copy-latency floor.
+    Measured,
+}
+
+/// Shared host-to-device, device-to-host, and peer-link transport descriptor consumed by both
+/// `family::mem::kv_expert_arbitrage` and `family::kv_disk::cost_model`.
+///
+/// Unqualified callers stay on [`MeasuredTransportDesc::conservative_default`] so existing
+/// arbitration and restore-cost defaults remain unchanged until replay qualification completes.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct MeasuredTransportDesc {
+    pub h2d_bytes_per_sec: f64,
+    pub d2h_bytes_per_sec: f64,
+    pub peer_link_bytes_per_sec: f64,
+    pub copy_latency_floor_us: f64,
+    pub source: TransportSource,
+}
+
+impl MeasuredTransportDesc {
+    /// Legacy default host-to-device transfer bandwidth (12.0 GB/s).
+    pub const DEFAULT_H2D_BYTES_PER_SEC: f64 = 12.0e9;
+    /// Legacy default device-to-host transfer bandwidth (10.0 GB/s).
+    pub const DEFAULT_D2H_BYTES_PER_SEC: f64 = 10.0e9;
+    /// Legacy default heterogeneous peer-link bandwidth (12.5 GB/s).
+    pub const DEFAULT_PEER_LINK_BYTES_PER_SEC: f64 = 12.5e9;
+
+    /// Returns the legacy conservative defaults with [`TransportSource::ConservativeDefault`].
+    pub const fn conservative_default() -> Self {
+        Self {
+            h2d_bytes_per_sec: Self::DEFAULT_H2D_BYTES_PER_SEC,
+            d2h_bytes_per_sec: Self::DEFAULT_D2H_BYTES_PER_SEC,
+            peer_link_bytes_per_sec: Self::DEFAULT_PEER_LINK_BYTES_PER_SEC,
+            copy_latency_floor_us: 0.0,
+            source: TransportSource::ConservativeDefault,
+        }
+    }
+
+    /// Constructs a measured descriptor, rejecting non-finite or out-of-range values.
+    pub fn measured(
+        h2d_bytes_per_sec: f64,
+        d2h_bytes_per_sec: f64,
+        peer_link_bytes_per_sec: f64,
+        copy_latency_floor_us: f64,
+    ) -> Option<Self> {
+        if !h2d_bytes_per_sec.is_finite()
+            || h2d_bytes_per_sec <= 0.0
+            || !d2h_bytes_per_sec.is_finite()
+            || d2h_bytes_per_sec <= 0.0
+            || !peer_link_bytes_per_sec.is_finite()
+            || peer_link_bytes_per_sec <= 0.0
+            || !copy_latency_floor_us.is_finite()
+            || copy_latency_floor_us < 0.0
+        {
+            return None;
+        }
+        Some(Self {
+            h2d_bytes_per_sec,
+            d2h_bytes_per_sec,
+            peer_link_bytes_per_sec,
+            copy_latency_floor_us,
+            source: TransportSource::Measured,
+        })
+    }
+
+    /// Returns `true` only when populated from an empirical host measurement.
+    pub const fn is_measured(self) -> bool {
+        matches!(self.source, TransportSource::Measured)
+    }
+
+    /// Transfer time in milliseconds per MiB for the peer link.
+    pub fn ms_per_mib_peer_link(self) -> f64 {
+        (1_048_576.0 / self.peer_link_bytes_per_sec.max(1.0)) * 1_000.0
+    }
+}
+
+impl Default for MeasuredTransportDesc {
+    fn default() -> Self {
+        Self::conservative_default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::CompiledBackends;
@@ -449,5 +536,38 @@ mod tests {
 
         std::fs::write(second.join("vendor"), "0x1002\n").unwrap();
         assert_eq!(super::active_nvidia_pcie_link_in(None, base), Some((3, 4)));
+    }
+
+    #[test]
+    fn measured_transport_desc_defaults_and_validation() {
+        let def = super::MeasuredTransportDesc::conservative_default();
+        assert!(!def.is_measured());
+        assert_eq!(def.h2d_bytes_per_sec, 12.0e9);
+        assert_eq!(def.d2h_bytes_per_sec, 10.0e9);
+        assert_eq!(def.peer_link_bytes_per_sec, 12.5e9);
+        assert_eq!(def.copy_latency_floor_us, 0.0);
+        // 1 MiB / 12.5 GB/s = 0.08388608 ms (matches legacy 0.084 ms/MiB constant).
+        assert!((def.ms_per_mib_peer_link() - 0.083_886_08).abs() < 1e-9);
+
+        assert!(super::MeasuredTransportDesc::measured(0.0, 10e9, 10e9, 0.0).is_none());
+        assert!(super::MeasuredTransportDesc::measured(10e9, f64::NAN, 10e9, 0.0).is_none());
+        assert!(super::MeasuredTransportDesc::measured(10e9, 10e9, -1.0, 0.0).is_none());
+        assert!(super::MeasuredTransportDesc::measured(10e9, 10e9, 10e9, -0.1).is_none());
+
+        let meas = super::MeasuredTransportDesc::measured(24.0e9, 20.0e9, 25.0e9, 14.0).unwrap();
+        assert!(meas.is_measured());
+        assert!((meas.ms_per_mib_peer_link() - 0.041_943_04).abs() < 1e-9);
+
+        let untouched = crate::family::mem::kv_expert_arbitrage::ArbitratorConfig::default()
+            .with_transport_desc(def);
+        assert_eq!(untouched.park_transfer_ms_per_mib, 0.084);
+        assert_eq!(untouched.active_reload_ms_per_mib, 0.168);
+
+        let updated = crate::family::mem::kv_expert_arbitrage::ArbitratorConfig::default()
+            .with_transport_desc(meas);
+        assert!((updated.park_transfer_ms_per_mib - meas.ms_per_mib_peer_link()).abs() < 1e-12);
+        assert!(
+            (updated.active_reload_ms_per_mib - meas.ms_per_mib_peer_link() * 2.0).abs() < 1e-12
+        );
     }
 }

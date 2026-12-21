@@ -29,8 +29,9 @@ const MIB: u64 = 1 << 20;
 /// Default peer link chunk quantum (2 MiB).
 pub(crate) const PEER_LINK_CHUNK_BYTES: u64 = 2 * MIB;
 
-/// Default heterogeneous peer link bandwidth (12.5 GB/s).
-pub(crate) const DEFAULT_PEER_LINK_BYTES_PER_SEC: f64 = 12.5e9;
+/// Default heterogeneous peer link bandwidth (12.5 GB/s, owned by [`crate::capability::probe::MeasuredTransportDesc`]).
+pub(crate) const DEFAULT_PEER_LINK_BYTES_PER_SEC: f64 =
+    crate::capability::probe::MeasuredTransportDesc::DEFAULT_PEER_LINK_BYTES_PER_SEC;
 
 /// Compact 16-byte expert routing bitmask attached directly to cached/parked KV block metadata.
 ///
@@ -354,6 +355,22 @@ pub(crate) struct ArbitratorConfig {
     pub(crate) max_cobatch_delay_ms: f64,
     pub(crate) min_prefetch_confidence: f64,
     pub(crate) energy_model: EnergyModel,
+}
+
+impl ArbitratorConfig {
+    /// Applies a [`crate::capability::probe::MeasuredTransportDesc`] when empirically measured;
+    /// leaves legacy conservative defaults untouched for `ConservativeDefault`.
+    pub(crate) fn with_transport_desc(
+        mut self,
+        desc: crate::capability::probe::MeasuredTransportDesc,
+    ) -> Self {
+        if desc.is_measured() {
+            let ms_per_mib = desc.ms_per_mib_peer_link();
+            self.park_transfer_ms_per_mib = ms_per_mib;
+            self.active_reload_ms_per_mib = ms_per_mib * 2.0;
+        }
+        self
+    }
 }
 
 impl Default for ArbitratorConfig {
