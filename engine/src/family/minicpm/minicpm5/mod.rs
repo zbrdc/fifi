@@ -25,10 +25,7 @@ use crate::{
     weights::{GgufHeader, GgufLimits, GgufType, GgufWeights, MetaValue, dequantize},
 };
 #[cfg(all(test, feature = "native-cuda"))]
-use crate::{
-    family::step::card_device::{CardStep, open_minicpm5_device_step},
-    kernels::cuda::CudaContext,
-};
+use crate::{family::step::card_device::CardStep, kernels::cuda::CudaContext};
 
 /// The `general.architecture` of the GGUF file and the `model_type` of the checkpoint.
 pub const ARCHITECTURE: &str = "minicpm5_moe";
@@ -245,7 +242,7 @@ impl MiniCPM5Model {
         ctx: std::rc::Rc<CudaContext>,
         cells: usize,
     ) -> Result<CardStep, EngError> {
-        open_minicpm5_device_step(ctx, &self.path, &self.weights, self.spec, cells)
+        cuda::open_minicpm5_device_step(ctx, &self.path, &self.weights, self.spec, cells)
     }
 }
 
@@ -384,6 +381,10 @@ fn check_metadata(header: &GgufHeader, spec: MiniCPM5Spec) -> Result<(), EngErro
 fn check_tensors(header: &GgufHeader, spec: MiniCPM5Spec) -> Result<(), EngError> {
     crate::family::gguf_inventory::check_tensors(header, "minicpm5", &spec.inventory(), reject)
 }
+
+/// CUDA serving and `LoopStep` precision policy over shared `CardDevice`.
+#[cfg(feature = "native-cuda")]
+pub(crate) mod cuda;
 
 /// The shared step is compiled for the CUDA and Metal backends only.
 #[cfg(any(

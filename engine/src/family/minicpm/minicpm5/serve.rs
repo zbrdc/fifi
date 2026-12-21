@@ -2,10 +2,10 @@
 //! `minicpm5` entry. The weights are one GGUF file; the tokenizer bundle comes from the same
 //! file.
 //!
-//! Serving delegates directly to the shared `LoopStep`, `CardDevice`, and `PooledSessions` /
-//! `SerialDecode` host in `family::step::card_device::start_minicpm5` so tensor-core multi-row
-//! prefill, `Int8G32` KV, CUDA graph replay, progressive KV, Honeycomb prefix reuse, session
-//! parking, and `TierPlan`/`ResourceLedger` accounting are inherited uniformly.
+//! Serving delegates directly to `super::cuda::start_minicpm5` over the shared `LoopStep`,
+//! `CardDevice`, and `PooledSessions` / `SerialDecode` host so tensor-core multi-row prefill,
+//! `Int8G32` KV, CUDA graph replay, progressive KV, Honeycomb prefix reuse, session parking, and
+//! `TierPlan`/`ResourceLedger` accounting are inherited uniformly.
 
 use std::path::Path;
 
@@ -68,7 +68,7 @@ mod device {
     }
 
     /// Starts the engine thread for the GGUF at `model_path` (the file, or a directory with one
-    /// MiniCPM5 GGUF) through the shared `LoopStep` starter in `family::step::card_device`.
+    /// MiniCPM5 GGUF) through `super::super::cuda::start_minicpm5` over shared `CardDevice` / `LoopStep`.
     pub(crate) fn start_minicpm5_engine(
         model_path: &Path,
         context_limit: Option<u32>,
@@ -101,7 +101,7 @@ mod device {
             EngError::Checkpoint("minicpm5 serve: the vocabulary exceeds usize".into())
         })?;
         validate_vocab(&eos, vocab, spec)?;
-        let (engine, context) = crate::family::step::card_device::start_minicpm5(
+        let (engine, context) = super::super::cuda::start_minicpm5(
             path,
             ready_note,
             eos,
