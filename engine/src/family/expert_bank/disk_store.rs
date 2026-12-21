@@ -1709,14 +1709,104 @@ impl Drop for ObjectWriter {
     }
 }
 
+pub(crate) const PARALLEL_WRITE_MIN_BYTES: usize = 1 << 20;
+
+type ShaReq = (
+    crate::digest::FastSha256,
+    std::sync::Arc<Vec<u8>>,
+    std::ops::Range<usize>,
+);
+type CrcReq = (u32, std::sync::Arc<Vec<u8>>, std::ops::Range<usize>);
+
+/// Persistent two-thread SHA-256 + CRC32C helper reused across [`ObjectWriter::write_arc`]
+/// calls so multi-object saves spawn verification threads once per writer loop instead of twice
+/// per chunk (`>= 1 MiB`). Drops senders and joins both workers cleanly on drop.
+pub(crate) struct WriteVerifyPool {
+    sha_tx: Option<std::sync::mpsc::SyncSender<ShaReq>>,
+    sha_rx: std::sync::mpsc::Receiver<crate::digest::FastSha256>,
+    crc_tx: Option<std::sync::mpsc::SyncSender<CrcReq>>,
+    crc_rx: std::sync::mpsc::Receiver<u32>,
+    sha_thread: Option<std::thread::JoinHandle<()>>,
+    crc_thread: Option<std::thread::JoinHandle<()>>,
+    failed: bool,
+}
+
+impl WriteVerifyPool {
+    pub(crate) fn new() -> Result<Self, DiskMiss> {
+        let (sha_tx, sha_in) = std::sync::mpsc::sync_channel::<ShaReq>(1);
+        let (sha_out, sha_rx) = std::sync::mpsc::sync_channel::<crate::digest::FastSha256>(1);
+        let sha_thread = std::thread::Builder::new()
+            .name("kv-disk-sha256".into())
+            .spawn(move || {
+                while let Ok((mut hasher, buf, range)) = sha_in.recv() {
+                    hasher.update(&buf[range]);
+                    if sha_out.send(hasher).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| DiskMiss::Refused(format!("starting sha256 verify worker: {e}")))?;
+
+        let (crc_tx, crc_in) = std::sync::mpsc::sync_channel::<CrcReq>(1);
+        let (crc_out, crc_rx) = std::sync::mpsc::sync_channel::<u32>(1);
+        let crc_thread = match std::thread::Builder::new()
+            .name("kv-disk-crc32c".into())
+            .spawn(move || {
+                while let Ok((crc, buf, range)) = crc_in.recv() {
+                    let next = crc32c_resume(crc, &buf[range]);
+                    if crc_out.send(next).is_err() {
+                        break;
+                    }
+                }
+            }) {
+            Ok(handle) => handle,
+            Err(e) => {
+                drop(sha_tx);
+                let _ = sha_thread.join();
+                return Err(DiskMiss::Refused(format!(
+                    "starting crc32c verify worker: {e}"
+                )));
+            }
+        };
+
+        Ok(Self {
+            sha_tx: Some(sha_tx),
+            sha_rx,
+            crc_tx: Some(crc_tx),
+            crc_rx,
+            sha_thread: Some(sha_thread),
+            crc_thread: Some(crc_thread),
+            failed: false,
+        })
+    }
+
+    pub(crate) fn is_failed(&self) -> bool {
+        self.failed
+    }
+}
+
+impl Drop for WriteVerifyPool {
+    fn drop(&mut self) {
+        drop(self.sha_tx.take());
+        drop(self.crc_tx.take());
+        if let Some(handle) = self.sha_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.crc_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 impl ObjectWriter {
-    pub(crate) fn write(&mut self, bytes: &[u8]) -> Result<(), DiskMiss> {
+    fn prepare_write(&mut self, bytes: &[u8]) -> Result<(), DiskMiss> {
         if self.failed {
             return Err(DiskMiss::Refused(
                 "the object writer previously failed".into(),
             ));
         }
         self.attempted_len = self.attempted_len.saturating_add(bytes.len() as u64);
+        #[cfg_attr(not(test), allow(unused_variables))]
         let file = self
             .file
             .as_mut()
@@ -1734,9 +1824,64 @@ impl ObjectWriter {
                 "injected partial staging write failure".into(),
             ));
         }
+        Ok(())
+    }
+
+    /// Writes `buf[range]` while reusing a persistent [`WriteVerifyPool`] for chunks `>= 1 MiB`
+    /// to avoid spawning two OS threads per chunk. Falls back cleanly to serial [`Self::write`]
+    /// for smaller chunks or if no healthy pool is supplied.
+    pub(crate) fn write_arc(
+        &mut self,
+        buf: &std::sync::Arc<Vec<u8>>,
+        range: std::ops::Range<usize>,
+        pool: Option<&mut WriteVerifyPool>,
+    ) -> Result<(), DiskMiss> {
+        let Some(pool) = pool.filter(|p| !p.failed) else {
+            return self.write(&buf[range]);
+        };
+        if range.len() < PARALLEL_WRITE_MIN_BYTES {
+            return self.write(&buf[range]);
+        }
+        let Some(sha_tx) = pool.sha_tx.as_ref() else {
+            return self.write(&buf[range]);
+        };
+        let Some(crc_tx) = pool.crc_tx.as_ref() else {
+            return self.write(&buf[range]);
+        };
+        let chunk_len = range.len() as u64;
+        self.prepare_write(&buf[range.clone()])?;
+        let hasher = std::mem::replace(&mut self.hasher, crate::digest::FastSha256::new());
+        let crc_in = self.crc;
+        self.failed = true;
+        let sha_sent = sha_tx
+            .send((hasher, std::sync::Arc::clone(buf), range.clone()))
+            .is_ok();
+        let crc_sent = crc_tx
+            .send((crc_in, std::sync::Arc::clone(buf), range.clone()))
+            .is_ok();
+        let file = self.file.as_mut().expect("checked in prepare_write");
+        let write_res = file.write_all(&buf[range]);
+        let sha_res = sha_sent.then(|| pool.sha_rx.recv());
+        let crc_res = crc_sent.then(|| pool.crc_rx.recv());
+        let (Some(Ok(next_hasher)), Some(Ok(next_crc))) = (sha_res, crc_res) else {
+            pool.failed = true;
+            return Err(DiskMiss::Refused("verification worker exited".into()));
+        };
+        if let Err(e) = write_res {
+            return Err(DiskMiss::Refused(format!("staging write: {e}")));
+        }
+        self.hasher = next_hasher;
+        self.crc = next_crc;
+        self.len += chunk_len;
+        self.failed = false;
+        Ok(())
+    }
+
+    pub(crate) fn write(&mut self, bytes: &[u8]) -> Result<(), DiskMiss> {
+        self.prepare_write(bytes)?;
+        let file = self.file.as_mut().expect("checked in prepare_write");
         // Overlap staging write, SHA-256, and CRC32C on chunks >= 1 MiB so write throughput
         // tracks the slowest stage instead of their serial sum.
-        const PARALLEL_WRITE_MIN_BYTES: usize = 1 << 20;
         if bytes.len() >= PARALLEL_WRITE_MIN_BYTES {
             let hasher = &mut self.hasher;
             let crc_in = self.crc;
@@ -3239,6 +3384,52 @@ mod tests {
                 .next()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn write_verify_pool_matches_digest_across_objects_and_recovers_after_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = DiskRoot::open_or_create(&dir.path().join("kv"), scope(), engine()).unwrap();
+        let mut pool = WriteVerifyPool::new().unwrap();
+        let first_len = 2 * 1024 * 1024 + 13_579;
+        let tail_len = 4096;
+        let all = std::sync::Arc::new(
+            (0..first_len + tail_len)
+                .map(|i| ((i * 53 + 7) & 0xff) as u8)
+                .collect::<Vec<u8>>(),
+        );
+
+        for _ in 0..3 {
+            let mut writer = root.begin_object().unwrap();
+            writer
+                .write_arc(&all, 0..first_len, Some(&mut pool))
+                .unwrap();
+            writer
+                .write_arc(&all, first_len..first_len + tail_len, Some(&mut pool))
+                .unwrap();
+            let (dep, _) = writer.finish_inner(&root, false).unwrap();
+            assert_eq!(dep.file_bytes, all.len() as u64);
+            assert_eq!(dep.id, H64::from_digest(sha256(&all)));
+            assert_eq!(dep.crc32c, H8::from_digest(crc32c(&all).to_be_bytes()));
+        }
+
+        // Injected partial write failure leaves the reusable pool healthy for subsequent saves.
+        root.inject_partial_write_failure
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut failed_writer = root.begin_object().unwrap();
+        assert!(matches!(
+            failed_writer.write_arc(&all, 0..first_len, Some(&mut pool)),
+            Err(DiskMiss::Refused(_))
+        ));
+        root.inject_partial_write_failure
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut recovered = root.begin_object().unwrap();
+        recovered
+            .write_arc(&all, 0..first_len + tail_len, Some(&mut pool))
+            .unwrap();
+        let (dep, _) = recovered.finish_inner(&root, false).unwrap();
+        assert_eq!(dep.id, H64::from_digest(sha256(&all)));
+        assert_eq!(dep.crc32c, H8::from_digest(crc32c(&all).to_be_bytes()));
     }
 
     #[test]

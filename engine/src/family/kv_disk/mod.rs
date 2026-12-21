@@ -4618,6 +4618,8 @@ struct Current {
 
 fn writer_loop(shared: &Arc<Shared>, commands: &Receiver<Command>, events: &Sender<WriteEvent>) {
     let mut current: Option<Current> = None;
+    let mut verify_pool: Option<disk_store::WriteVerifyPool> = None;
+    let mut verify_pool_failed = false;
     while let Ok(command) = commands.recv() {
         // A cancel recorded in the shared state takes effect before the next command, even when
         // its own command found the queue full.
@@ -4660,7 +4662,13 @@ fn writer_loop(shared: &Arc<Shared>, commands: &Receiver<Command>, events: &Send
                     began: Instant::now(),
                     reservation,
                 };
-                match feed(shared, &mut job, &[]) {
+                match feed(
+                    shared,
+                    &mut job,
+                    None,
+                    &mut verify_pool,
+                    &mut verify_pool_failed,
+                ) {
                     Ok(None) => current = Some(job),
                     Ok(Some(done)) => {
                         let _ = events.send(done);
@@ -4683,7 +4691,14 @@ fn writer_loop(shared: &Arc<Shared>, commands: &Receiver<Command>, events: &Send
                 let Some(mut job) = current.take_if(|job| job.id == id) else {
                     continue;
                 };
-                match feed(shared, &mut job, &bytes) {
+                let bytes = Arc::new(bytes);
+                match feed(
+                    shared,
+                    &mut job,
+                    Some(&bytes),
+                    &mut verify_pool,
+                    &mut verify_pool_failed,
+                ) {
                     Ok(None) => current = Some(job),
                     Ok(Some(done)) => {
                         let _ = events.send(done);
@@ -4745,7 +4760,9 @@ fn release(shared: &Shared, mut job: Current) {
 fn feed(
     shared: &Arc<Shared>,
     job: &mut Current,
-    mut bytes: &[u8],
+    bytes: Option<&Arc<Vec<u8>>>,
+    verify_pool: &mut Option<disk_store::WriteVerifyPool>,
+    verify_pool_failed: &mut bool,
 ) -> Result<Option<WriteEvent>, String> {
     let advance_reused = |job: &mut Current| {
         while let Some(Some(dep)) = job.spec.reused_objects.get(job.next_obj) {
@@ -4759,7 +4776,10 @@ fn feed(
         &job.spec.reused_objects,
         shared.finish_max_workers,
     );
-    while !bytes.is_empty() {
+    let total_len = bytes.map_or(0, |b| b.len());
+    let mut offset = 0usize;
+    while offset < total_len {
+        let buf = bytes.expect("non-empty bytes buffer exists");
         let index = job.next_obj;
         let Some(&size) = job.spec.object_bytes.get(index) else {
             return Err("more bytes than the entry holds".into());
@@ -4770,11 +4790,28 @@ fn feed(
         }
         let take = usize::try_from(size - job.written_in_object)
             .unwrap_or(usize::MAX)
-            .min(bytes.len());
+            .min(total_len - offset);
+        if take >= disk_store::PARALLEL_WRITE_MIN_BYTES
+            && verify_pool.is_none()
+            && !*verify_pool_failed
+        {
+            match disk_store::WriteVerifyPool::new() {
+                Ok(pool) => *verify_pool = Some(pool),
+                Err(_) => *verify_pool_failed = true,
+            }
+        }
         let writer = job.writer.as_mut().expect("the object writer exists");
-        writer.write(&bytes[..take]).map_err(|e| e.to_string())?;
+        let write_res = writer.write_arc(buf, offset..offset + take, verify_pool.as_mut());
+        if verify_pool
+            .as_ref()
+            .is_some_and(disk_store::WriteVerifyPool::is_failed)
+        {
+            *verify_pool = None;
+            *verify_pool_failed = true;
+        }
+        write_res.map_err(|e| e.to_string())?;
         job.written_in_object += take as u64;
-        bytes = &bytes[take..];
+        offset += take;
         if job.written_in_object == size {
             let writer = job.writer.take().expect("the object writer exists");
             job.next_obj += 1;
