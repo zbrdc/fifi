@@ -24,6 +24,7 @@
 //! prefill (`decode_rows == 0`), and relaxes the chunk size whenever tightening would
 //! violate an admitted cold slot's TTFT deadline.
 
+use crate::family::prefix_index::TokenPrefixIndex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -724,6 +725,10 @@ struct SloState {
     ewma_h2d_bytes_per_ms: Option<f64>,
     /// Live snapshot of cached prefix entries synced from the worker's executor.
     prefix_catalog: Vec<PrefixCatalogEntry>,
+    /// Compressed radix indices over `prefix_catalog` indices (all, pinned-only, and RAM-only).
+    prefix_index_all: TokenPrefixIndex<usize>,
+    prefix_index_pinned: TokenPrefixIndex<usize>,
+    prefix_index_ram: TokenPrefixIndex<usize>,
     /// LRU slot capacity of the executor's prefix store (used for eviction-risk gating).
     prefix_lru_cap: usize,
     /// Count of requests predicted as a prefix hit at ingress that missed at restore time.
@@ -755,6 +760,9 @@ impl SloState {
             ewma_restore_ms: None,
             ewma_h2d_bytes_per_ms: None,
             prefix_catalog: Vec::new(),
+            prefix_index_all: TokenPrefixIndex::new(),
+            prefix_index_pinned: TokenPrefixIndex::new(),
+            prefix_index_ram: TokenPrefixIndex::new(),
             prefix_lru_cap: 0,
             prefix_predicted_hit_actual_miss: 0,
             prefix_calibration: [PrefixCalibrationBucket::default(); 3],
@@ -854,25 +862,16 @@ impl SloState {
             return PrefixAdmissionHint::default();
         }
         let allow_lru = allow_lru && self.prefix_lru_cap > 0;
-        let mut best: Option<&PrefixCatalogEntry> = None;
-        for entry in &self.prefix_catalog {
-            if !entry.pinned && !allow_lru {
-                continue;
-            }
-            let len = entry.key.len();
-            if len == 0 || len >= prompt.len() {
-                continue;
-            }
-            if best.is_some_and(|b| b.key.len() >= len) {
-                continue;
-            }
-            if prompt.starts_with(&entry.key) {
-                best = Some(entry);
-            }
-        }
-        let Some(entry) = best else {
+        let max_len = prompt.len() - 1;
+        let idx = if allow_lru {
+            &self.prefix_index_all
+        } else {
+            &self.prefix_index_pinned
+        };
+        let Some((_, &entry_idx)) = idx.longest_prefix(prompt, max_len) else {
             return PrefixAdmissionHint::default();
         };
+        let entry = &self.prefix_catalog[entry_idx];
         let hint_ms = entry
             .restore_ms_hint
             .filter(|ms| ms.is_finite() && *ms >= 0.0);
@@ -1596,8 +1595,26 @@ impl SloTracker {
         if !self.tracking_enabled.load(Ordering::Acquire) {
             return;
         }
+        let mut prefix_index_all = TokenPrefixIndex::new();
+        let mut prefix_index_pinned = TokenPrefixIndex::new();
+        let mut prefix_index_ram = TokenPrefixIndex::new();
+        for (idx, entry) in catalog.iter().enumerate() {
+            if entry.key.is_empty() {
+                continue;
+            }
+            prefix_index_all.insert(Arc::clone(&entry.key), idx);
+            if entry.pinned {
+                prefix_index_pinned.insert(Arc::clone(&entry.key), idx);
+            }
+            if entry.restore_ms_hint.is_none() {
+                prefix_index_ram.insert(Arc::clone(&entry.key), idx);
+            }
+        }
         let mut state = self.lock();
         state.prefix_catalog = catalog;
+        state.prefix_index_all = prefix_index_all;
+        state.prefix_index_pinned = prefix_index_pinned;
+        state.prefix_index_ram = prefix_index_ram;
         state.prefix_lru_cap = lru_cap;
     }
 
@@ -1614,14 +1631,14 @@ impl SloTracker {
         if is_disk || restored == 0 || !self.tracking_enabled.load(Ordering::Acquire) {
             return false;
         }
+        let Some(prefix) = prompt.get(..restored) else {
+            return false;
+        };
         let state = self.lock();
         let bytes = state
-            .prefix_catalog
-            .iter()
-            .find(|e| {
-                e.restore_ms_hint.is_none() && e.key.len() == restored && prompt.starts_with(&e.key)
-            })
-            .map_or(0, |e| e.restore_bytes);
+            .prefix_index_ram
+            .get(prefix)
+            .map_or(0, |&idx| state.prefix_catalog[idx].restore_bytes);
         let active_decoding = state.entries.iter().filter(|e| e.decoding).count();
         state.allows_fast_ram_burst_bytes(bytes, false, active_decoding)
     }
