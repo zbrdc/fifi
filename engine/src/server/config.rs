@@ -842,19 +842,7 @@ impl Config {
                 ));
             }
             if engine.context_limit.is_some()
-                && !matches!(
-                    engine.family.as_str(),
-                    FAKE_FAMILY
-                        | INKLING_FAMILY
-                        | INKLING2_FAMILY
-                        | RAON1_FAMILY
-                        | MINICPM5_FAMILY
-                        | SENSENOVA_FAMILY
-                        | NEMOCHONK_FAMILY
-                        | MELLUM_FAMILY
-                        | FLINT_FAMILY
-                        | crate::family::muse_glimmer::FAMILY
-                )
+                && !super::family_registry::accepts_context_limit(engine.family.as_str())
             {
                 errors.push(format!(
                     "engines[{index}] sets context_limit, which only the {FAKE_FAMILY} family and the {INKLING_FAMILY}, {INKLING2_FAMILY}, {RAON1_FAMILY}, {MINICPM5_FAMILY}, {SENSENOVA_FAMILY}, {NEMOCHONK_FAMILY}, {MELLUM_FAMILY}, {FLINT_FAMILY}, and {} families take",

@@ -534,11 +534,7 @@ fn start_engines(file: &Config) -> Result<(Vec<Engine>, Vec<EngineEntry>), Start
     })) && file
         .engines
         .iter()
-        .filter(|entry| {
-            FAMILY_STARTERS
-                .iter()
-                .any(|&(family, _, metal)| metal && family == entry.family)
-        })
+        .filter(|entry| super::family_registry::metal_resident_on_mlx(&entry.family))
         .count()
         > 1
     {
@@ -1958,29 +1954,26 @@ fn start_mellum(
 
 /// Starter dispatch for recognized families, not a list of usable backends.
 /// The config gate owns the unknown-family rejection text.
-// The third column: the starter builds a Metal-resident executor on a
-// `native-mlx` build. The auto-budget one-model rule reads it, so the family
-// set it counts can never drift from this dispatch table.
-const FAMILY_STARTERS: &[(&str, Starter, bool)] = &[
-    (flint::FAMILY, start_flint, true),
-    (muse_glimmer::FAMILY, start_muse_glimmer, false),
-    (inkling2_mini::FAMILY, start_inkling, true),
-    (factory::FAMILY, start_flash, true),
-    (q36_factory::FAMILY, start_q36, true),
-    (q36_factory::DENSE_FAMILY, start_q36, true),
-    (nemotron_factory::FAMILY, start_nemotron, false),
-    (gemma4::FAMILY, start_gemma4, false),
-    (sensenova::FAMILY, start_sensenova, false),
-    (nemochonk::FAMILY, start_nemochonk, false),
-    (raon1::serve::FAMILY, start_raon1, false),
-    (minicpm5::serve::FAMILY, start_minicpm5, false),
-    (crate::family::inkling2::FAMILY, start_inkling2, false),
+/// Per-family policy flags live in `super::family_registry::FAMILY_METADATA`.
+const FAMILY_STARTERS: &[(&str, Starter)] = &[
+    (flint::FAMILY, start_flint),
+    (muse_glimmer::FAMILY, start_muse_glimmer),
+    (inkling2_mini::FAMILY, start_inkling),
+    (factory::FAMILY, start_flash),
+    (q36_factory::FAMILY, start_q36),
+    (q36_factory::DENSE_FAMILY, start_q36),
+    (nemotron_factory::FAMILY, start_nemotron),
+    (gemma4::FAMILY, start_gemma4),
+    (sensenova::FAMILY, start_sensenova),
+    (nemochonk::FAMILY, start_nemochonk),
+    (raon1::serve::FAMILY, start_raon1),
+    (minicpm5::serve::FAMILY, start_minicpm5),
+    (crate::family::inkling2::FAMILY, start_inkling2),
     (
         crate::family::step::metal_serve::MELLUM_FAMILY,
         start_mellum,
-        false,
     ),
-    (fake::FAMILY, start_fake, false),
+    (fake::FAMILY, start_fake),
 ];
 
 /// The families whose weights live for the whole process: the Qwen3.6 and
@@ -1989,12 +1982,7 @@ const FAMILY_STARTERS: &[(&str, Starter, bool)] = &[
 /// reason). Stopping such an engine ends its jobs but returns no memory
 /// until the server process restarts.
 pub(crate) fn holds_memory_until_restart(family: &str) -> bool {
-    [
-        q36_factory::FAMILY,
-        q36_factory::DENSE_FAMILY,
-        factory::FAMILY,
-    ]
-    .contains(&family)
+    super::family_registry::holds_memory_until_restart(family)
 }
 
 /// The per-entry prefix-reuse decision, pure in its inputs so the family
@@ -2148,14 +2136,14 @@ pub(crate) fn auto_mlx_prefix_reuse(engine: &EngineConfig) -> (bool, String) {
 /// The registry's family names, for the uniqueness pin in tests.
 #[cfg(test)]
 pub(crate) fn family_names() -> Vec<&'static str> {
-    FAMILY_STARTERS.iter().map(|(name, _, _)| *name).collect()
+    FAMILY_STARTERS.iter().map(|(name, _)| *name).collect()
 }
 
 pub(crate) fn family_starter(family: &str) -> Option<Starter> {
     FAMILY_STARTERS
         .iter()
-        .find(|(name, _, _)| *name == family)
-        .map(|&(_, starter, _)| starter)
+        .find(|(name, _)| *name == family)
+        .map(|&(_, starter)| starter)
 }
 
 /// The startup line for the block prefix-match. The helper only formats:
@@ -3519,19 +3507,19 @@ mod tests {
         // The one-model rule reads this column, so the pinned set is the
         // contract: exactly the MLX families carry the flag. A new family
         // must choose its column deliberately - this test names the choice.
-        let metal: Vec<&str> = super::FAMILY_STARTERS
+        let metal: Vec<&str> = crate::server::family_registry::FAMILY_METADATA
             .iter()
-            .filter(|&&(_, _, metal)| metal)
-            .map(|&(name, _, _)| name)
+            .filter(|entry| entry.metal_resident_on_mlx)
+            .map(|entry| entry.name)
             .collect();
         assert_eq!(
             metal,
             vec![
-                crate::family::flint::FAMILY,
-                crate::family::inkling2_mini::FAMILY,
                 crate::family::qwen::flash_next::factory::FAMILY,
                 crate::family::qwen::qwen36::factory::FAMILY,
                 crate::family::qwen::qwen36::factory::DENSE_FAMILY,
+                crate::family::flint::FAMILY,
+                crate::family::inkling2_mini::FAMILY,
             ]
         );
     }

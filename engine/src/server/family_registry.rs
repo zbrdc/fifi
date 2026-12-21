@@ -1,0 +1,275 @@
+//! Single declarative metadata table for all model families recognized by `fifisrv`.
+//!
+//! `server/config.rs`, `server/model_serve.rs`, and `server/run.rs` read family flags and
+//! capability bits from [`FAMILY_METADATA`] so adding or changing a family cannot silently
+//! drift across separate lists and matches.
+
+use crate::family::{
+    QWEN_FAMILY, QWEN3_6_35B_A3B, QWEN3_8_27B_DENSE, flint, gemma::gemma4, inkling2, inkling2_mini,
+    mellum, minicpm::minicpm5, muse_glimmer, nemochonk, nemotron::nemotron35, qwen::flash_next,
+    qwen::qwen36, qwen::sensenova, raon::raon1,
+};
+
+const Q36_KV_DTYPES: &[&str] = &["f32", "bf16", "q8"];
+const EMPTY_SLICE: &[&str] = &[];
+const INKLING_MINI_MODEL_TYPES: &[&str] = &[inkling2_mini::MODEL_TYPE];
+
+/// Declarative per-family registration metadata shared by config validation, runtime
+/// launch detection, and engine-starter policy.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FamilyMeta {
+    pub(crate) name: &'static str,
+    /// Builds a Metal-resident executor on a `native-mlx` build (auto-budget one-model rule).
+    #[cfg_attr(
+        not(any(
+            test,
+            all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) metal_resident_on_mlx: bool,
+    /// Weights live for the process lifetime (one-engine-per-process guard).
+    pub(crate) holds_memory_until_restart: bool,
+    /// GGUF `general.architecture` that identifies this family with no `config.json`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) gguf_architecture: Option<&'static str>,
+    /// `config.json` `model_type` values for auto-detection (`Some(&[])` for the `qwen` alias).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) model_types: Option<&'static [&'static str]>,
+    /// Whether `config.rs` accepts `context_limit` in a config file entry.
+    pub(crate) accepts_context_limit: bool,
+    /// Whether `serve --model` / `POST /v1/engines` accepts an explicit `context_limit`.
+    /// Note: intentionally preserves the existing divergence from `accepts_context_limit`
+    /// (`qwen3_6_35b_a3b` / `qwen3_8_27b_dense` runtime-only; `fake` / `inkling2_mini` /
+    /// `mellum2_1` config-only).
+    pub(crate) runtime_context_limit: bool,
+    /// `kv_dtype` values accepted by `serve --model` / `POST /v1/engines`.
+    pub(crate) runtime_kv_dtypes: &'static [&'static str],
+    /// Whether `serve --model` / `POST /v1/engines` exposes this family in `GET /v1/system`.
+    pub(crate) runtime_launchable: bool,
+}
+
+/// Authoritative registration metadata for all 16 families recognized by this build.
+pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
+    FamilyMeta {
+        name: super::fake::FAMILY,
+        metal_resident_on_mlx: false,
+        holds_memory_until_restart: false,
+        gguf_architecture: None,
+        model_types: None,
+        accepts_context_limit: true,
+        runtime_context_limit: false,
+        runtime_kv_dtypes: EMPTY_SLICE,
+        runtime_launchable: false,
+    },
+    FamilyMeta {
+        name: flash_next::factory::FAMILY,
+        metal_resident_on_mlx: true,
+        holds_memory_until_restart: true,
+        gguf_architecture: None,
+        model_types: None,
+        accepts_context_limit: false,
+        runtime_context_limit: false,
+        runtime_kv_dtypes: EMPTY_SLICE,
+        runtime_launchable: false,
+    },
+    FamilyMeta {
+        name: qwen36::factory::FAMILY,
+        metal_resident_on_mlx: true,
+        holds_memory_until_restart: true,
+        gguf_architecture: Some("qwen35moe"),
+        model_types: Some(QWEN3_6_35B_A3B.model_types),
+        accepts_context_limit: false,
+        runtime_context_limit: true,
+        runtime_kv_dtypes: Q36_KV_DTYPES,
+        runtime_launchable: true,
+    },
+    FamilyMeta {
+        name: qwen36::factory::DENSE_FAMILY,
+        metal_resident_on_mlx: true,
+        holds_memory_until_restart: true,
+        gguf_architecture: None,
+        model_types: Some(QWEN3_8_27B_DENSE.model_types),
+        accepts_context_limit: false,
+        runtime_context_limit: true,
+        runtime_kv_dtypes: Q36_KV_DTYPES,
+        runtime_launchable: true,
+    },
+    FamilyMeta {
+        name: QWEN_FAMILY,
+        metal_resident_on_mlx: false,
+        holds_memory_until_restart: false,
+        gguf_architecture: None,
+        model_types: Some(EMPTY_SLICE),
+        accepts_context_limit: false,
+        runtime_context_limit: false,
+        runtime_kv_dtypes: EMPTY_SLICE,
+        runtime_launchable: true,
+    },
+    FamilyMeta {
+        name: flint::FAMILY,
+        metal_resident_on_mlx: true,
+        holds_memory_until_restart: false,
+        gguf_architecture: Some("flint"),
+        model_types: None,
+        accepts_context_limit: true,
+        runtime_context_limit: true,
+        runtime_kv_dtypes: EMPTY_SLICE,
+        runtime_launchable: true,
+    },
+    FamilyMeta {
+        name: nemotron35::factory::FAMILY,
+        metal_resident_on_mlx: false,
+        holds_memory_until_restart: false,
+        gguf_architecture: None,
+        model_types: None,
+        accepts_context_limit: false,
+        runtime_context_limit: false,
+        runtime_kv_dtypes: EMPTY_SLICE,
+        runtime_launchable: false,
+    },
+    FamilyMeta {
+        name: gemma4::FAMILY,
+        metal_resident_on_mlx: false,
+        holds_memory_until_restart: false,
+        gguf_architecture: Some("gemma4"),
+        model_types: None,
+        accepts_context_limit: false,
+        runtime_context_limit: false,
+        runtime_kv_dtypes: EMPTY_SLICE,
+        runtime_launchable: true,
+    },
+    FamilyMeta {
+        name: inkling2_mini::FAMILY,
+        metal_resident_on_mlx: true,
+        holds_memory_until_restart: false,
+        gguf_architecture: None,
+        model_types: Some(INKLING_MINI_MODEL_TYPES),
+        accepts_context_limit: true,
+        runtime_context_limit: false,
+        runtime_kv_dtypes: EMPTY_SLICE,
+        runtime_launchable: true,
+    },
+    FamilyMeta {
+        name: sensenova::FAMILY,
+        metal_resident_on_mlx: false,
+        holds_memory_until_restart: false,
+        gguf_architecture: None,
+        model_types: None,
+        accepts_context_limit: true,
+        runtime_context_limit: true,
+        runtime_kv_dtypes: EMPTY_SLICE,
+        runtime_launchable: true,
+    },
+    FamilyMeta {
+        name: raon1::serve::FAMILY,
+        metal_resident_on_mlx: false,
+        holds_memory_until_restart: false,
+        gguf_architecture: Some("raon1"),
+        model_types: None,
+        accepts_context_limit: true,
+        runtime_context_limit: true,
+        runtime_kv_dtypes: EMPTY_SLICE,
+        runtime_launchable: true,
+    },
+    FamilyMeta {
+        name: inkling2::FAMILY,
+        metal_resident_on_mlx: false,
+        holds_memory_until_restart: false,
+        gguf_architecture: None,
+        model_types: None,
+        accepts_context_limit: true,
+        runtime_context_limit: true,
+        runtime_kv_dtypes: EMPTY_SLICE,
+        runtime_launchable: false,
+    },
+    FamilyMeta {
+        name: mellum::FAMILY,
+        metal_resident_on_mlx: false,
+        holds_memory_until_restart: false,
+        gguf_architecture: None,
+        model_types: None,
+        accepts_context_limit: true,
+        runtime_context_limit: false,
+        runtime_kv_dtypes: EMPTY_SLICE,
+        runtime_launchable: false,
+    },
+    FamilyMeta {
+        name: minicpm5::serve::FAMILY,
+        metal_resident_on_mlx: false,
+        holds_memory_until_restart: false,
+        gguf_architecture: Some(minicpm5::ARCHITECTURE),
+        model_types: None,
+        accepts_context_limit: true,
+        runtime_context_limit: true,
+        runtime_kv_dtypes: EMPTY_SLICE,
+        runtime_launchable: true,
+    },
+    FamilyMeta {
+        name: muse_glimmer::FAMILY,
+        metal_resident_on_mlx: false,
+        holds_memory_until_restart: false,
+        gguf_architecture: Some(muse_glimmer::ARCH),
+        model_types: None,
+        accepts_context_limit: true,
+        runtime_context_limit: true,
+        runtime_kv_dtypes: EMPTY_SLICE,
+        runtime_launchable: true,
+    },
+    FamilyMeta {
+        name: nemochonk::FAMILY,
+        metal_resident_on_mlx: false,
+        holds_memory_until_restart: false,
+        gguf_architecture: Some(nemochonk::ARCHITECTURE),
+        model_types: None,
+        accepts_context_limit: true,
+        runtime_context_limit: true,
+        runtime_kv_dtypes: EMPTY_SLICE,
+        runtime_launchable: true,
+    },
+];
+
+pub(crate) fn find(family: &str) -> Option<&'static FamilyMeta> {
+    FAMILY_METADATA.iter().find(|entry| entry.name == family)
+}
+
+#[cfg_attr(
+    not(any(
+        test,
+        all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn metal_resident_on_mlx(family: &str) -> bool {
+    find(family).is_some_and(|entry| entry.metal_resident_on_mlx)
+}
+
+pub(crate) fn holds_memory_until_restart(family: &str) -> bool {
+    find(family).is_some_and(|entry| entry.holds_memory_until_restart)
+}
+
+pub(crate) fn accepts_context_limit(family: &str) -> bool {
+    find(family).is_some_and(|entry| entry.accepts_context_limit)
+}
+
+pub(crate) fn supports_runtime_context_limit(family: &str) -> bool {
+    find(family).is_some_and(|entry| entry.runtime_context_limit)
+}
+
+pub(crate) fn supported_runtime_kv_dtypes(family: &str) -> &'static [&'static str] {
+    find(family).map_or(EMPTY_SLICE, |entry| entry.runtime_kv_dtypes)
+}
+
+pub(crate) fn runtime_launch_families() -> Vec<(&'static str, bool, &'static [&'static str])> {
+    FAMILY_METADATA
+        .iter()
+        .filter(|entry| entry.runtime_launchable)
+        .map(|entry| {
+            (
+                entry.name,
+                entry.runtime_context_limit,
+                entry.runtime_kv_dtypes,
+            )
+        })
+        .collect()
+}

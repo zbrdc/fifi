@@ -29,9 +29,11 @@ use crate::family::qwen::qwen36::{
 };
 use crate::family::qwen::sensenova;
 use crate::server::config::{
-    Config, EngineConfig, MINICPM5_FAMILY, RAON1_FAMILY, StartupError,
-    check_nemochonk_tokenizer_path, check_sensenova_tokenizer_path, default_tokenizer_dir,
+    Config, EngineConfig, StartupError, check_nemochonk_tokenizer_path,
+    check_sensenova_tokenizer_path, default_tokenizer_dir,
 };
+#[cfg(test)]
+use crate::server::config::{MINICPM5_FAMILY, RAON1_FAMILY};
 
 /// Families detected from `config.json` model types. GGUF-only families are
 /// detected separately from their GGUF architecture metadata.
@@ -53,58 +55,18 @@ pub(crate) fn uses_qwen36_options(family: &str) -> bool {
 
 /// Whether `serve --model` and `POST /v1/engines` accept an explicit `context_limit` for `family`.
 pub(crate) fn supports_runtime_context_limit(family: &str) -> bool {
-    uses_qwen36_options(family)
-        || matches!(
-            family,
-            RAON1_FAMILY
-                | MINICPM5_FAMILY
-                | sensenova::FAMILY
-                | nemochonk::FAMILY
-                | crate::family::inkling2::FAMILY
-                | crate::family::flint::FAMILY
-                | crate::family::muse_glimmer::FAMILY
-        )
+    super::family_registry::supports_runtime_context_limit(family)
 }
 
 /// The `kv_dtype` values accepted by `serve --model` and `POST /v1/engines` for `family`.
 pub(crate) fn supported_runtime_kv_dtypes(family: &str) -> &'static [&'static str] {
-    if uses_qwen36_options(family) {
-        &["f32", "bf16", "q8"]
-    } else {
-        &[]
-    }
+    super::family_registry::supported_runtime_kv_dtypes(family)
 }
 
 /// Authoritative runtime launch capabilities for every family `serve --model` / `POST /v1/engines`
 /// can derive, keyed by family name for `GET /v1/system`.
 pub(crate) fn runtime_launch_families() -> Vec<(&'static str, bool, &'static [&'static str])> {
-    let mut names: Vec<&'static str> = Vec::new();
-    for (name, _) in DETECTABLE_FAMILIES {
-        if !names.contains(name) {
-            names.push(*name);
-        }
-    }
-    if !names.contains(&sensenova::FAMILY) {
-        names.push(sensenova::FAMILY);
-    }
-    if !names.contains(&nemochonk::FAMILY) {
-        names.push(nemochonk::FAMILY);
-    }
-    for (_, name) in ARCHITECTURE_FAMILIES {
-        if !names.contains(name) {
-            names.push(*name);
-        }
-    }
-    names
-        .into_iter()
-        .map(|name| {
-            (
-                name,
-                supports_runtime_context_limit(name),
-                supported_runtime_kv_dtypes(name),
-            )
-        })
-        .collect()
+    super::family_registry::runtime_launch_families()
 }
 
 /// The families that a GGUF `general.architecture` identifies when the directory has no

@@ -251,3 +251,64 @@ fn mellum2_1_row_accepts_context_limit_and_enforces_metal_gate() {
         }
     }
 }
+
+/// Pins `server::family_registry::FAMILY_METADATA` against `config::FAMILIES`,
+/// `config::GGUF_ARCHITECTURE_FAMILIES`, `model_serve::DETECTABLE_FAMILIES`,
+/// `run::FAMILY_STARTERS`, and `family::chat_protocols::protocols_for_family` so a new
+/// family cannot drift across tables silently.
+#[test]
+fn family_metadata_matches_all_server_and_protocol_tables() {
+    use super::{config, family_registry, model_serve};
+    use std::collections::BTreeSet;
+
+    let meta_names: Vec<&str> = family_registry::FAMILY_METADATA
+        .iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(meta_names, config::FAMILIES);
+
+    let meta_unique: BTreeSet<&str> = meta_names.iter().copied().collect();
+    assert_eq!(meta_unique.len(), meta_names.len());
+
+    let meta_gguf: BTreeSet<(&str, &str)> = family_registry::FAMILY_METADATA
+        .iter()
+        .filter_map(|e| e.gguf_architecture.map(|arch| (arch, e.name)))
+        .collect();
+    let config_gguf: BTreeSet<(&str, &str)> =
+        config::GGUF_ARCHITECTURE_FAMILIES.iter().copied().collect();
+    assert_eq!(meta_gguf, config_gguf);
+
+    let meta_detect: BTreeSet<(&str, &[&str])> = family_registry::FAMILY_METADATA
+        .iter()
+        .filter_map(|e| e.model_types.map(|types| (e.name, types)))
+        .collect();
+    let model_serve_detect: BTreeSet<(&str, &[&str])> =
+        model_serve::DETECTABLE_FAMILIES.iter().copied().collect();
+    assert_eq!(meta_detect, model_serve_detect);
+
+    let meta_starters: BTreeSet<&str> = meta_names
+        .iter()
+        .copied()
+        .filter(|name| *name != crate::family::QWEN_FAMILY)
+        .collect();
+    let run_starters: BTreeSet<&str> = super::run::family_names().into_iter().collect();
+    assert_eq!(meta_starters, run_starters);
+
+    for name in meta_starters {
+        assert!(
+            !crate::family::chat_protocols::protocols_for_family(name).is_empty(),
+            "missing chat protocol entry for {name}"
+        );
+    }
+
+    let mut expected_launchable: BTreeSet<&str> = meta_detect.iter().map(|(n, _)| *n).collect();
+    expected_launchable.extend(meta_gguf.iter().map(|(_, n)| *n));
+    expected_launchable.insert(crate::family::qwen::sensenova::FAMILY);
+    expected_launchable.insert(crate::family::nemochonk::FAMILY);
+    let actual_launchable: BTreeSet<&str> = family_registry::FAMILY_METADATA
+        .iter()
+        .filter(|e| e.runtime_launchable)
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(actual_launchable, expected_launchable);
+}
