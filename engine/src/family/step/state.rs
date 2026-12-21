@@ -2434,7 +2434,7 @@ impl SnapshotStage {
                         stream.record(&self.done[cur])?;
                         cur ^= 1;
                         chunk_off = 0;
-                        drain_slot(cur, self, &mut pending, &mut data)?;
+                        drain_slot(cur, self, &mut pending, data)?;
                     }
                     let take = (span.len - pos).min(chunk_cap - chunk_off);
                     let dev_off = span.dev_off + pos;
@@ -2465,8 +2465,8 @@ impl SnapshotStage {
             if !pending[cur].is_empty() {
                 stream.record(&self.done[cur])?;
             }
-            drain_slot(cur ^ 1, self, &mut pending, &mut data)?;
-            drain_slot(cur, self, &mut pending, &mut data)?;
+            drain_slot(cur ^ 1, self, &mut pending, data)?;
+            drain_slot(cur, self, &mut pending, data)?;
             Ok(())
         })();
 
