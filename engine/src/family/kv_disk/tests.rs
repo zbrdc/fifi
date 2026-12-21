@@ -4263,3 +4263,250 @@ fn read_into_slice_matches_read_into_across_deduped_and_striped_objects() {
         assert!(cache.lookup(&prompt).is_none());
     });
 }
+
+#[test]
+fn group_commit_batches_four_entries_into_one_sync_pair_handles_tip_abort_and_rollback() {
+    with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("kv");
+        let (mut cache, _) = KvDisk::open(&root_dir, 64 << 20, &load("77")).unwrap();
+        let budget = SharedDiskBudget::shared_for_test(64 << 20);
+        cache.attach_shared_budget(Arc::clone(&budget));
+        let sum_dir_files = |p: &Path| -> u64 {
+            std::fs::read_dir(p)
+                .map(|rd| {
+                    rd.flatten()
+                        .filter_map(|e| e.metadata().ok())
+                        .filter(|m| m.is_file())
+                        .map(|m| m.len())
+                        .sum()
+                })
+                .unwrap_or(0)
+        };
+
+        let mk_parts =
+            |tag: u8| -> Vec<Vec<u8>> { vec![vec![tag; 4_096], vec![tag.wrapping_add(17); 6_144]] };
+        let enqueue_job = |cache: &mut KvDisk,
+                           tx: &mpsc::SyncSender<Command>,
+                           id: u64,
+                           toks: Vec<u32>,
+                           capture: Capture,
+                           parts: &[Vec<u8>]| {
+            let spec = WriteSpec {
+                tokens: toks,
+                capture,
+                object_bytes: parts.iter().map(|p| p.len() as u64).collect(),
+                object_roles: roles_of(parts.len()),
+                reused_objects: Vec::new(),
+            };
+            let need = spec.new_payload_bytes() + 4_096 + 12 * spec.tokens.len() as u64;
+            let (namespace, identity, reservation) = {
+                let mut state = cache.shared.lock();
+                let (ns, ident) = cache.shared.scope_pair(&state, None);
+                let res = state
+                    .shared_budget
+                    .as_ref()
+                    .map(|b| b.try_reserve_kv_write(state.root_key, need).unwrap());
+                state.reserved += need;
+                (ns, ident, res)
+            };
+            tx.send(Command::Begin {
+                id,
+                spec: Box::new(spec),
+                need,
+                namespace,
+                identity: Box::new(identity),
+                reused_pinned: Vec::new(),
+                reservation,
+            })
+            .unwrap();
+            tx.send(Command::Data {
+                id,
+                bytes: parts.concat(),
+            })
+            .unwrap();
+        };
+
+        // 1. Four back-to-back saves commit with exactly 1 objects/ sync + 1 entries/ sync.
+        let (tx, rx) = mpsc::sync_channel::<Command>(16);
+        let (ev_tx, ev_rx) = mpsc::channel::<WriteEvent>();
+        let entries: Vec<(u64, Vec<u32>, Vec<Vec<u8>>)> = (0..4u64)
+            .map(|i| {
+                (
+                    i + 1,
+                    tokens(5_000 + i as usize * 10, 1),
+                    mk_parts(i as u8 + 1),
+                )
+            })
+            .collect();
+        for (id, toks, parts) in &entries {
+            enqueue_job(&mut cache, &tx, *id, toks.clone(), Capture::Periodic, parts);
+        }
+        tx.send(Command::Stop).unwrap();
+        let obj_before = cache.shared.root.objects_sync_count();
+        let ent_before = cache.shared.root.entries_sync_count();
+        writer_loop(&cache.shared, &rx, &ev_tx);
+        assert_eq!(cache.shared.root.objects_sync_count() - obj_before, 1);
+        assert_eq!(cache.shared.root.entries_sync_count() - ent_before, 1);
+        let events: Vec<WriteEvent> = ev_rx.try_iter().collect();
+        assert_eq!(events.len(), 4);
+        assert!(events.iter().all(|e| matches!(e, WriteEvent::Done { .. })));
+        assert!(cache.is_idle());
+        for (_, toks, parts) in &entries {
+            let mut prompt = toks.clone();
+            prompt.push(999_999);
+            let cand = cache.lookup(&prompt).expect("batched entry must exist");
+            let mut got = vec![vec![0u8; parts[0].len()], vec![0u8; parts[1].len()]];
+            let lens: Vec<u64> = parts.iter().map(|p| p.len() as u64).collect();
+            cache
+                .read(&cand, &prompt, &lens, &mut |obj, off, bytes| {
+                    let s = off as usize;
+                    got[obj][s..s + bytes.len()].copy_from_slice(bytes);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(&got, parts);
+        }
+
+        // 2. Tip superseding + mid-batch abort in one group-commit batch.
+        let (tx, rx) = mpsc::sync_channel::<Command>(16);
+        let (ev_tx, ev_rx) = mpsc::channel::<WriteEvent>();
+        let t_short = tokens(6_000, 1);
+        let mut t_long = t_short.clone();
+        t_long.push(777);
+        let t_abort = tokens(6_500, 1);
+        enqueue_job(
+            &mut cache,
+            &tx,
+            10,
+            t_short.clone(),
+            Capture::Tip,
+            &mk_parts(21),
+        );
+        enqueue_job(
+            &mut cache,
+            &tx,
+            11,
+            t_long.clone(),
+            Capture::Tip,
+            &mk_parts(22),
+        );
+        enqueue_job(
+            &mut cache,
+            &tx,
+            12,
+            t_abort.clone(),
+            Capture::Periodic,
+            &mk_parts(23),
+        );
+        tx.send(Command::Abort { id: 12 }).unwrap();
+        tx.send(Command::Stop).unwrap();
+        let ent_before = cache.shared.root.entries_sync_count();
+        writer_loop(&cache.shared, &rx, &ev_tx);
+        assert_eq!(cache.shared.root.entries_sync_count() - ent_before, 1);
+        let events: Vec<WriteEvent> = ev_rx.try_iter().collect();
+        assert_eq!(events.len(), 2);
+        assert!(cache.has_exact_in_scope(&t_long, None));
+        assert!(!cache.has_exact_in_scope(&t_short, None));
+        assert!(!cache.has_exact_in_scope(&t_abort, None));
+        assert!(cache.is_idle());
+
+        // 3. Batch dir-sync failure rolls back every entry in the batch cleanly.
+        let used_before_fail = budget.snapshot().kv_disk_used_bytes;
+        let obj_bytes_before = sum_dir_files(&root_dir.join("objects"));
+        let ent_bytes_before = sum_dir_files(&root_dir.join("entries"));
+        for target in [1u8, 2u8] {
+            let (tx, rx) = mpsc::sync_channel::<Command>(16);
+            let (ev_tx, ev_rx) = mpsc::channel::<WriteEvent>();
+            cache.shared.root.set_inject_fsync_dir_target(target);
+            enqueue_job(
+                &mut cache,
+                &tx,
+                20 + u64::from(target) * 2,
+                tokens(7_000 + usize::from(target) * 10, 1),
+                Capture::Periodic,
+                &mk_parts(40 + target),
+            );
+            enqueue_job(
+                &mut cache,
+                &tx,
+                21 + u64::from(target) * 2,
+                tokens(7_000 + usize::from(target) * 10 + 1, 1),
+                Capture::Periodic,
+                &mk_parts(50 + target),
+            );
+            tx.send(Command::Stop).unwrap();
+            writer_loop(&cache.shared, &rx, &ev_tx);
+            let events: Vec<WriteEvent> = ev_rx.try_iter().collect();
+            assert_eq!(events.len(), 2);
+            assert!(
+                events
+                    .iter()
+                    .all(|e| matches!(e, WriteEvent::Failed { .. }))
+            );
+            assert_eq!(sum_dir_files(&root_dir.join("objects")), obj_bytes_before);
+            assert_eq!(sum_dir_files(&root_dir.join("entries")), ent_bytes_before);
+            assert_eq!(budget.snapshot().kv_disk_used_bytes, used_before_fail);
+        }
+        cache.shared.root.set_inject_fsync_dir_target(0);
+
+        // 4. Batch sync + unlink failure keeps every renamed manifest and object charged.
+        let (tx, rx) = mpsc::sync_channel::<Command>(16);
+        let (ev_tx, ev_rx) = mpsc::channel::<WriteEvent>();
+        cache.shared.root.set_inject_fsync_dir_target(3);
+        enqueue_job(
+            &mut cache,
+            &tx,
+            30,
+            tokens(7_100, 1),
+            Capture::Periodic,
+            &mk_parts(61),
+        );
+        enqueue_job(
+            &mut cache,
+            &tx,
+            31,
+            tokens(7_110, 1),
+            Capture::Periodic,
+            &mk_parts(62),
+        );
+        tx.send(Command::Stop).unwrap();
+        writer_loop(&cache.shared, &rx, &ev_tx);
+        let events: Vec<WriteEvent> = ev_rx.try_iter().collect();
+        assert_eq!(events.len(), 2);
+        assert!(
+            events
+                .iter()
+                .all(|e| matches!(e, WriteEvent::Failed { .. }))
+        );
+        let total_disk = sum_dir_files(&root_dir.join("entries"))
+            + sum_dir_files(&root_dir.join("objects"))
+            + sum_dir_files(&root_dir.join("staging"));
+        assert!(sum_dir_files(&root_dir.join("entries")) > ent_bytes_before);
+        assert_eq!(budget.snapshot().kv_disk_used_bytes, total_disk);
+        cache.shared.root.set_inject_fsync_dir_target(0);
+        cache.shared.root.set_inject_unlink_failure(false);
+        cache.sync_shared_budget();
+        assert_eq!(budget.snapshot().kv_disk_used_bytes, used_before_fail);
+    });
+}
+
+#[test]
+fn persistent_finish_pool_reuses_workers_across_mixed_object_counts() {
+    with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut cache, _) = KvDisk::open(&dir.path().join("kv"), 128 << 20, &load("78")).unwrap();
+        let small: Vec<Vec<u8>> = (0..4u8).map(|i| vec![i + 1; 4_096]).collect();
+        let medium: Vec<Vec<u8>> = (0..2u8).map(|i| vec![i + 9; 8_192]).collect();
+        let k1 = tokens(8_000, 1);
+        let k2 = tokens(8_100, 1);
+        store(&mut cache, &k1, Capture::Periodic, &small).unwrap();
+        store(&mut cache, &k2, Capture::Periodic, &medium).unwrap();
+        assert!(cache.is_idle());
+        assert!(cache.has_exact_in_scope(&k1, None));
+        assert!(cache.has_exact_in_scope(&k2, None));
+        let state = cache.shared.lock();
+        assert!(state.pinned.is_empty());
+        assert_eq!(state.reserved, 0);
+    });
+}

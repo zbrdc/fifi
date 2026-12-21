@@ -4738,12 +4738,26 @@ fn finish_worker_count_for(
 
 type FinishMsg = (usize, Result<disk_store::Dependency, String>);
 
+const GROUP_COMMIT_MAX_ENTRIES: usize = WRITER_QUEUE;
+
 struct FinishPool {
     tx: Option<mpsc::SyncSender<(usize, disk_store::ObjectWriter)>>,
     rx: Receiver<FinishMsg>,
     workers: Vec<std::thread::JoinHandle<()>>,
+    capacity: usize,
     in_flight: usize,
     first_err: Option<String>,
+    broken: bool,
+    worker_panicked: Arc<AtomicBool>,
+}
+
+impl Drop for FinishPool {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl FinishPool {
@@ -4751,11 +4765,13 @@ impl FinishPool {
         let (tx, work_rx) = mpsc::sync_channel::<(usize, disk_store::ObjectWriter)>(worker_count);
         let work_rx = Arc::new(std::sync::Mutex::new(work_rx));
         let (done_tx, rx) = mpsc::channel();
+        let worker_panicked = Arc::new(AtomicBool::new(false));
         let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::with_capacity(worker_count);
         for i in 0..worker_count {
             let shared = Arc::clone(shared);
             let work_rx = Arc::clone(&work_rx);
             let done_tx = done_tx.clone();
+            let panicked = Arc::clone(&worker_panicked);
             let handle = match std::thread::Builder::new()
                 .name(format!("kv-disk-finisher-{i}"))
                 .spawn(move || {
@@ -4764,16 +4780,26 @@ impl FinishPool {
                         let Ok((index, writer)) = next else {
                             break;
                         };
-                        let res = writer
-                            .finish_batched(&shared.root)
-                            .map_err(|e| e.to_string());
-                        if let Ok(ref dep) = res {
-                            // Pin immediately under `shared.lock()` so observers polling
-                            // `state.pinned` see completed installs before the next Data chunk.
-                            let mut state = shared.lock();
-                            *state.pinned.entry(dep.id.0).or_insert(0) += 1;
-                            state.pinned_bytes.entry(dep.id.0).or_insert(dep.file_bytes);
-                        }
+                        let res =
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let res = writer
+                                    .finish_batched(&shared.root)
+                                    .map_err(|e| e.to_string());
+                                if let Ok(ref dep) = res {
+                                    // Pin immediately under `shared.lock()` so observers polling
+                                    // `state.pinned` see completed installs before the next Data chunk.
+                                    let mut state = shared.lock();
+                                    *state.pinned.entry(dep.id.0).or_insert(0) += 1;
+                                    state.pinned_bytes.entry(dep.id.0).or_insert(dep.file_bytes);
+                                }
+                                res
+                            })) {
+                                Ok(res) => res,
+                                Err(_) => {
+                                    panicked.store(true, Ordering::Release);
+                                    Err("a finish worker panicked".into())
+                                }
+                            };
                         let _ = done_tx.send((index, res));
                     }
                 }) {
@@ -4792,9 +4818,16 @@ impl FinishPool {
             tx: Some(tx),
             rx,
             workers,
+            capacity: worker_count,
             in_flight: 0,
             first_err: None,
+            broken: false,
+            worker_panicked,
         })
+    }
+
+    fn is_broken(&self) -> bool {
+        self.broken || self.worker_panicked.load(Ordering::Acquire)
     }
 
     fn apply_one(
@@ -4834,12 +4867,14 @@ impl FinishPool {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn submit(
         &mut self,
         shared: &Shared,
         installed: &mut [Option<disk_store::Dependency>],
         newly_pinned: &mut Vec<H64>,
         written_bytes: &mut u64,
+        max_in_flight: usize,
         index: usize,
         writer: disk_store::ObjectWriter,
     ) -> Result<(), String> {
@@ -4847,9 +4882,28 @@ impl FinishPool {
             shared.root.discard_object(writer);
             return Err(err);
         }
+        let wave_cap = max_in_flight.max(1);
+        while self.in_flight >= wave_cap {
+            match self.rx.recv() {
+                Ok((idx, res)) => {
+                    self.apply_one(installed, newly_pinned, written_bytes, idx, res);
+                    if let Some(err) = self.first_err.clone() {
+                        shared.root.discard_object(writer);
+                        return Err(err);
+                    }
+                }
+                Err(_) => {
+                    self.broken = true;
+                    self.in_flight = 0;
+                    shared.root.discard_object(writer);
+                    return Err("the finish worker pool stopped unexpectedly".into());
+                }
+            }
+        }
         let mut pending = (index, writer);
         loop {
             let Some(tx) = self.tx.as_ref() else {
+                self.broken = true;
                 shared.root.discard_object(pending.1);
                 return Err("the finish pool is closed".into());
             };
@@ -4869,12 +4923,16 @@ impl FinishPool {
                             }
                         }
                         Err(_) => {
+                            self.broken = true;
+                            self.in_flight = 0;
                             shared.root.discard_object(pending.1);
                             return Err("the finish worker pool stopped unexpectedly".into());
                         }
                     }
                 }
                 Err(mpsc::TrySendError::Disconnected(returned)) => {
+                    self.broken = true;
+                    self.in_flight = 0;
                     shared.root.discard_object(returned.1);
                     return Err("the finish worker pool stopped unexpectedly".into());
                 }
@@ -4882,27 +4940,26 @@ impl FinishPool {
         }
     }
 
-    fn finish_all(
-        mut self,
+    fn drain_wave(
+        &mut self,
         installed: &mut [Option<disk_store::Dependency>],
         newly_pinned: &mut Vec<H64>,
         written_bytes: &mut u64,
     ) -> Result<(), String> {
-        drop(self.tx.take());
-        while let Ok((index, res)) = self.rx.recv() {
-            self.apply_one(installed, newly_pinned, written_bytes, index, res);
-        }
-        for handle in self.workers.drain(..) {
-            if handle.join().is_err() {
-                self.first_err
-                    .get_or_insert_with(|| "a finish worker panicked".into());
+        while self.in_flight > 0 {
+            match self.rx.recv() {
+                Ok((index, res)) => {
+                    self.apply_one(installed, newly_pinned, written_bytes, index, res);
+                }
+                Err(_) => {
+                    self.broken = true;
+                    self.in_flight = 0;
+                    return Err("the finish worker pool stopped unexpectedly".into());
+                }
             }
         }
-        if let Some(err) = self.first_err {
+        if let Some(err) = self.first_err.take() {
             return Err(err);
-        }
-        if self.in_flight != 0 {
-            return Err("a finish worker dropped an object without reporting completion".into());
         }
         Ok(())
     }
@@ -4940,27 +4997,98 @@ struct Current {
     written_bytes: u64,
     writer: Option<disk_store::ObjectWriter>,
     written_in_object: u64,
-    finisher: Option<FinishPool>,
+    submitted_to_finisher: bool,
     began: Instant,
     reservation: Option<DiskWriteReservation>,
 }
 
+fn sweep_aborted(
+    shared: &Arc<Shared>,
+    current: &mut Option<Current>,
+    pending_commits: &mut Vec<Current>,
+    finisher: &mut Option<FinishPool>,
+) {
+    let mut aborted_jobs = Vec::new();
+    {
+        let mut state = shared.lock();
+        if state.aborted.is_empty() {
+            return;
+        }
+        if current
+            .as_ref()
+            .is_some_and(|job| state.aborted.remove(&job.id))
+            && let Some(old) = current.take()
+        {
+            aborted_jobs.push(old);
+        }
+        let mut i = 0;
+        while i < pending_commits.len() {
+            if state.aborted.remove(&pending_commits[i].id) {
+                aborted_jobs.push(pending_commits.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+    }
+    for old in aborted_jobs {
+        release(shared, old, finisher);
+    }
+}
+
+fn abort_job_by_id(
+    shared: &Arc<Shared>,
+    id: u64,
+    current: &mut Option<Current>,
+    pending_commits: &mut Vec<Current>,
+    finisher: &mut Option<FinishPool>,
+) {
+    if current.as_ref().is_some_and(|c| c.id == id)
+        && let Some(old) = current.take()
+    {
+        release(shared, old, finisher);
+    }
+    if let Some(pos) = pending_commits.iter().position(|c| c.id == id) {
+        let old = pending_commits.remove(pos);
+        release(shared, old, finisher);
+    }
+}
+
 fn writer_loop(shared: &Arc<Shared>, commands: &Receiver<Command>, events: &Sender<WriteEvent>) {
     let mut current: Option<Current> = None;
+    let mut pending_commits: Vec<Current> = Vec::new();
+    let mut finisher: Option<FinishPool> = None;
     let mut verify_pool: Option<disk_store::WriteVerifyPool> = None;
     let mut verify_pool_failed = false;
-    while let Ok(command) = commands.recv() {
+    loop {
+        if pending_commits.len() >= GROUP_COMMIT_MAX_ENTRIES {
+            flush_pending_commits(shared, events, &mut pending_commits, &mut finisher);
+        }
+        let command = if pending_commits.is_empty() {
+            match commands.recv() {
+                Ok(cmd) => cmd,
+                Err(_) => break,
+            }
+        } else {
+            match commands.try_recv() {
+                Ok(cmd) => cmd,
+                Err(mpsc::TryRecvError::Empty) => {
+                    flush_pending_commits(shared, events, &mut pending_commits, &mut finisher);
+                    continue;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    flush_pending_commits(shared, events, &mut pending_commits, &mut finisher);
+                    break;
+                }
+            }
+        };
         // A cancel recorded in the shared state takes effect before the next command, even when
         // its own command found the queue full.
-        if current.as_ref().is_some_and(|job| {
-            let mut state = shared.lock();
-            state.aborted.remove(&job.id)
-        }) && let Some(old) = current.take()
-        {
-            release(shared, old);
-        }
+        sweep_aborted(shared, &mut current, &mut pending_commits, &mut finisher);
         match command {
-            Command::Stop => break,
+            Command::Stop => {
+                flush_pending_commits(shared, events, &mut pending_commits, &mut finisher);
+                break;
+            }
             Command::Begin {
                 id,
                 spec,
@@ -4971,7 +5099,7 @@ fn writer_loop(shared: &Arc<Shared>, commands: &Receiver<Command>, events: &Send
                 reservation,
             } => {
                 if let Some(old) = current.take() {
-                    release(shared, old);
+                    release(shared, old, &mut finisher);
                 }
                 let object_count = spec.object_bytes.len();
                 let mut job = Current {
@@ -4987,7 +5115,7 @@ fn writer_loop(shared: &Arc<Shared>, commands: &Receiver<Command>, events: &Send
                     written_bytes: 0,
                     writer: None,
                     written_in_object: 0,
-                    finisher: None,
+                    submitted_to_finisher: false,
                     began: Instant::now(),
                     reservation,
                 };
@@ -4995,26 +5123,26 @@ fn writer_loop(shared: &Arc<Shared>, commands: &Receiver<Command>, events: &Send
                     shared,
                     &mut job,
                     None,
+                    &mut finisher,
                     &mut verify_pool,
                     &mut verify_pool_failed,
                 ) {
-                    Ok(None) => current = Some(job),
-                    Ok(Some(done)) => {
-                        let _ = events.send(done);
-                        release(shared, job);
-                    }
+                    Ok(false) => current = Some(job),
+                    Ok(true) => pending_commits.push(job),
                     Err(reason) => {
                         let _ = events.send(WriteEvent::Failed { id, reason });
-                        release(shared, job);
+                        release(shared, job, &mut finisher);
                     }
                 }
             }
             Command::Abort { id } => {
-                if current.as_ref().is_some_and(|c| c.id == id)
-                    && let Some(old) = current.take()
-                {
-                    release(shared, old);
-                }
+                abort_job_by_id(
+                    shared,
+                    id,
+                    &mut current,
+                    &mut pending_commits,
+                    &mut finisher,
+                );
             }
             Command::Data { id, bytes } => {
                 let Some(mut job) = current.take_if(|job| job.id == id) else {
@@ -5025,39 +5153,49 @@ fn writer_loop(shared: &Arc<Shared>, commands: &Receiver<Command>, events: &Send
                     shared,
                     &mut job,
                     Some(&bytes),
+                    &mut finisher,
                     &mut verify_pool,
                     &mut verify_pool_failed,
                 ) {
-                    Ok(None) => current = Some(job),
-                    Ok(Some(done)) => {
-                        let _ = events.send(done);
-                        release(shared, job);
-                    }
+                    Ok(false) => current = Some(job),
+                    Ok(true) => pending_commits.push(job),
                     Err(reason) => {
                         let _ = events.send(WriteEvent::Failed { id, reason });
-                        release(shared, job);
+                        release(shared, job, &mut finisher);
                     }
                 }
             }
         }
     }
+    if !pending_commits.is_empty() {
+        flush_pending_commits(shared, events, &mut pending_commits, &mut finisher);
+    }
     if let Some(old) = current.take() {
-        release(shared, old);
+        release(shared, old, &mut finisher);
     }
 }
 
 /// Drops any open staging file, drains in-flight object finishes so every completed install is
 /// accounted and unpinned, reconciles durable + unreclaimed bytes, and releases reservation credit.
-fn release(shared: &Shared, mut job: Current) {
+fn release(shared: &Shared, mut job: Current, finisher: &mut Option<FinishPool>) {
     if let Some(writer) = job.writer.take() {
         shared.root.discard_object(writer);
     }
-    if let Some(pool) = job.finisher.take() {
-        let _ = pool.finish_all(
-            &mut job.installed,
-            &mut job.newly_pinned,
-            &mut job.written_bytes,
-        );
+    if job.submitted_to_finisher {
+        job.submitted_to_finisher = false;
+        let drop_pool = if let Some(pool) = finisher.as_mut() {
+            let _ = pool.drain_wave(
+                &mut job.installed,
+                &mut job.newly_pinned,
+                &mut job.written_bytes,
+            );
+            pool.is_broken()
+        } else {
+            false
+        };
+        if drop_pool {
+            *finisher = None;
+        }
     }
     let mut state = shared.lock();
     state.aborted.remove(&job.id);
@@ -5085,14 +5223,15 @@ fn release(shared: &Shared, mut job: Current) {
 }
 
 /// Appends `bytes` across object boundaries, skipping pre-verified reused `PageChunk` dependencies.
-/// Returns the completion event when the last object has been installed and the manifest published.
+/// Returns `Ok(true)` once all objects have been finished and linked under `objects/`.
 fn feed(
     shared: &Arc<Shared>,
     job: &mut Current,
     bytes: Option<&Arc<Vec<u8>>>,
+    finisher: &mut Option<FinishPool>,
     verify_pool: &mut Option<disk_store::WriteVerifyPool>,
     verify_pool_failed: &mut bool,
-) -> Result<Option<WriteEvent>, String> {
+) -> Result<bool, String> {
     let advance_reused = |job: &mut Current| {
         while let Some(Some(dep)) = job.spec.reused_objects.get(job.next_obj) {
             job.installed[job.next_obj] = Some(dep.clone());
@@ -5145,21 +5284,29 @@ fn feed(
             let writer = job.writer.take().expect("the object writer exists");
             job.next_obj += 1;
             if pool_workers > 1 {
-                if job.finisher.is_none() {
+                if finisher
+                    .as_ref()
+                    .is_some_and(|pool| pool.is_broken() || pool.capacity < pool_workers)
+                {
+                    *finisher = None;
+                }
+                if finisher.is_none() {
                     match FinishPool::new(shared, pool_workers) {
-                        Ok(pool) => job.finisher = Some(pool),
+                        Ok(pool) => *finisher = Some(pool),
                         Err(err) => {
                             shared.root.discard_object(writer);
                             return Err(err);
                         }
                     }
                 }
-                let pool = job.finisher.as_mut().expect("the finish pool exists");
+                job.submitted_to_finisher = true;
+                let pool = finisher.as_mut().expect("the finish pool exists");
                 pool.submit(
                     shared,
                     &mut job.installed,
                     &mut job.newly_pinned,
                     &mut job.written_bytes,
+                    pool_workers,
                     index,
                     writer,
                 )?;
@@ -5180,22 +5327,120 @@ fn feed(
         }
     }
     if job.next_obj < job.spec.object_bytes.len() {
-        return Ok(None);
+        return Ok(false);
     }
-    if let Some(pool) = job.finisher.take() {
-        pool.finish_all(
-            &mut job.installed,
-            &mut job.newly_pinned,
-            &mut job.written_bytes,
-        )?;
+    if job.submitted_to_finisher {
+        job.submitted_to_finisher = false;
+        let res = if let Some(pool) = finisher.as_mut() {
+            let res = pool.drain_wave(
+                &mut job.installed,
+                &mut job.newly_pinned,
+                &mut job.written_bytes,
+            );
+            if pool.is_broken() {
+                *finisher = None;
+            }
+            res
+        } else {
+            Err("the finish pool is closed".into())
+        };
+        res?;
     }
-    shared.root.sync_objects().map_err(|e| e.to_string())?;
-    let manifest = build_manifest(shared, job)?;
-    let manifest_bytes = manifest.canonical_bytes().len() as u64;
-    let sha = shared
-        .root
-        .publish_manifest(&manifest)
-        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// Group-commits every completed save in `pending_commits` with one `objects/` barrier and one
+/// `entries/` + `staging/` directory sync pair.
+fn flush_pending_commits(
+    shared: &Arc<Shared>,
+    events: &Sender<WriteEvent>,
+    pending_commits: &mut Vec<Current>,
+    finisher: &mut Option<FinishPool>,
+) {
+    let mut batch: Vec<Current> = {
+        let mut state = shared.lock();
+        let mut keep = Vec::with_capacity(pending_commits.len());
+        let mut dropped = Vec::new();
+        for job in pending_commits.drain(..) {
+            if state.aborted.remove(&job.id) {
+                dropped.push(job);
+            } else {
+                keep.push(job);
+            }
+        }
+        drop(state);
+        for old in dropped {
+            release(shared, old, finisher);
+        }
+        keep
+    };
+    if batch.is_empty() {
+        return;
+    }
+    if let Err(err) = shared.root.sync_objects() {
+        let reason = err.to_string();
+        for job in batch {
+            let _ = events.send(WriteEvent::Failed {
+                id: job.id,
+                reason: reason.clone(),
+            });
+            release(shared, job, finisher);
+        }
+        return;
+    }
+    let mut staged: Vec<(Current, Manifest, H64, u64)> = Vec::with_capacity(batch.len());
+    let mut published: Vec<(H64, u64)> = Vec::with_capacity(batch.len());
+    for job in batch.drain(..) {
+        let manifest = match build_manifest(shared, &job) {
+            Ok(manifest) => manifest,
+            Err(reason) => {
+                let _ = events.send(WriteEvent::Failed { id: job.id, reason });
+                release(shared, job, finisher);
+                continue;
+            }
+        };
+        match shared.root.stage_and_rename_deferred(&manifest) {
+            Ok((sha, manifest_bytes)) => {
+                published.push((sha, manifest_bytes));
+                staged.push((job, manifest, sha, manifest_bytes));
+            }
+            Err(err) => {
+                let _ = events.send(WriteEvent::Failed {
+                    id: job.id,
+                    reason: err.to_string(),
+                });
+                release(shared, job, finisher);
+            }
+        }
+    }
+    if staged.is_empty() {
+        return;
+    }
+    if let Err(err) = shared.root.sync_published_manifests(&published) {
+        let reason = err.to_string();
+        for (job, _, _, _) in staged {
+            let _ = events.send(WriteEvent::Failed {
+                id: job.id,
+                reason: reason.clone(),
+            });
+            release(shared, job, finisher);
+        }
+        return;
+    }
+    for (job, manifest, sha, manifest_bytes) in staged {
+        commit_published_job(shared, events, job, manifest, sha, manifest_bytes, finisher);
+    }
+}
+
+fn commit_published_job(
+    shared: &Arc<Shared>,
+    events: &Sender<WriteEvent>,
+    mut job: Current,
+    manifest: Manifest,
+    sha: H64,
+    manifest_bytes: u64,
+    finisher: &mut Option<FinishPool>,
+) {
     let objects: Vec<(H64, u64)> = manifest
         .dependencies
         .iter()
@@ -5286,13 +5531,15 @@ fn feed(
     } else {
         shared.sync_budget_usage(&mut state);
     }
-    Ok(Some(WriteEvent::Done {
+    drop(state);
+    let _ = events.send(WriteEvent::Done {
         id: job.id,
         positions: job.spec.positions(),
         bytes: bytes_total,
         written_bytes: job.written_bytes + manifest_bytes,
         ms: job.began.elapsed().as_secs_f64() * 1000.0,
-    }))
+    });
+    release(shared, job, finisher);
 }
 
 fn build_manifest(shared: &Shared, job: &Current) -> Result<Manifest, String> {

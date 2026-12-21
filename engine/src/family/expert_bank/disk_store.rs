@@ -702,6 +702,10 @@ pub(crate) struct DiskRoot {
     inject_fsync_dir_target: std::sync::atomic::AtomicU8,
     #[cfg(test)]
     inject_partial_write_failure: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    objects_sync_count: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    entries_sync_count: std::sync::atomic::AtomicU64,
     /// Serializes the short `hard_link` + staging-unlink window so concurrent installers on the
     /// same `DiskRoot` never observe a transient `nlink == 2` object during `regular_file`.
     install_lock: std::sync::Mutex<()>,
@@ -969,6 +973,10 @@ impl DiskRoot {
                 inject_partial_write_failure: std::sync::Arc::new(
                     std::sync::atomic::AtomicBool::new(false),
                 ),
+                #[cfg(test)]
+                objects_sync_count: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(test)]
+                entries_sync_count: std::sync::atomic::AtomicU64::new(0),
                 install_lock: std::sync::Mutex::new(()),
                 unreclaimed_staging: std::sync::Mutex::new(unreclaimed_staging),
             })
@@ -2109,14 +2117,21 @@ impl DiskRoot {
         })
     }
 
-    /// Syncs `objects/` after a save installed its objects.
+    /// Syncs `objects/` after one or more saves installed their objects.
     pub(crate) fn sync_objects(&self) -> Result<(), DiskMiss> {
+        #[cfg(test)]
+        self.objects_sync_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         fsync_dir(&self.path.join("objects"))
     }
 
-    /// Publishes a manifest whose objects are all installed: the manifest must pass the same
-    /// checks its reader applies, and is renamed into `entries/` under the SHA256 of its bytes.
-    pub(crate) fn publish_manifest(&self, manifest: &Manifest) -> Result<H64, DiskMiss> {
+    /// Validates, stages, fsyncs, and renames `manifest` into `entries/` without syncing the
+    /// parent directories. Callers MUST invoke [`Self::sync_published_manifests`] before exposing
+    /// the returned entry digest as durable.
+    pub(crate) fn stage_and_rename_deferred(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<(H64, u64), DiskMiss> {
         for dep in &manifest.dependencies {
             if dep.billing_engine != self.marker.billing_engine {
                 return Err(DiskMiss::Refused(
@@ -2144,10 +2159,52 @@ impl DiskRoot {
                 )));
             }
         }
-        self.stage_and_rename(&bytes)
+        self.stage_and_rename_bytes_deferred(&bytes)
+    }
+
+    /// Issues the shared `entries/` (full flush) and `staging/` directory syncs for one or more
+    /// manifests renamed by [`Self::stage_and_rename_deferred`]. On failure, rolls back every
+    /// renamed entry in `published` so no unindexed manifest remains uncharged.
+    pub(crate) fn sync_published_manifests(
+        &self,
+        published: &[(H64, u64)],
+    ) -> Result<(), DiskMiss> {
+        if published.is_empty() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        self.entries_sync_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // `entries/` stays full `F_FULLFSYNC`; `staging/` only removes temp links afterwards,
+        // and any stale temp left by immediate power loss is swept on next open.
+        if let Err(err) = self
+            .fsync_root_dir("entries", false)
+            .and_then(|()| self.fsync_root_dir("staging", true))
+        {
+            for &(entry_sha, bytes_len) in published {
+                let _ = self.record_or_unlink_staging(&self.entry_path(&entry_sha), bytes_len);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Publishes a manifest whose objects are all installed: the manifest must pass the same
+    /// checks its reader applies, and is renamed into `entries/` under the SHA256 of its bytes.
+    #[cfg(test)]
+    pub(crate) fn publish_manifest(&self, manifest: &Manifest) -> Result<H64, DiskMiss> {
+        let (entry_sha, bytes_len) = self.stage_and_rename_deferred(manifest)?;
+        self.sync_published_manifests(&[(entry_sha, bytes_len)])?;
+        Ok(entry_sha)
     }
 
     fn stage_and_rename(&self, bytes: &[u8]) -> Result<H64, DiskMiss> {
+        let (entry_sha, bytes_len) = self.stage_and_rename_bytes_deferred(bytes)?;
+        self.sync_published_manifests(&[(entry_sha, bytes_len)])?;
+        Ok(entry_sha)
+    }
+
+    fn stage_and_rename_bytes_deferred(&self, bytes: &[u8]) -> Result<(H64, u64), DiskMiss> {
         use std::os::unix::fs::OpenOptionsExt;
         let entry_sha = H64::from_digest(sha256(bytes));
         let staged = self
@@ -2182,18 +2239,7 @@ impl DiskRoot {
             let _ = self.record_or_unlink_staging(&staged, bytes.len() as u64);
             DiskMiss::Refused(format!("entry rename: {e}"))
         })?;
-        // `entries/` stays full `F_FULLFSYNC`; `staging/` only removes the temp link afterwards,
-        // and any stale temp left by immediate power loss is swept on next open.
-        if let Err(err) = self
-            .fsync_root_dir("entries", false)
-            .and_then(|()| self.fsync_root_dir("staging", true))
-        {
-            // Roll back the newly renamed entry file so post-rename dir-sync failure never leaves
-            // an unindexed manifest consuming disk space uncharged.
-            let _ = self.record_or_unlink_staging(&entry_path, bytes.len() as u64);
-            return Err(err);
-        }
-        Ok(entry_sha)
+        Ok((entry_sha, bytes.len() as u64))
     }
 
     fn fsync_root_dir(&self, sub: &str, defer_full_flush: bool) -> Result<(), DiskMiss> {
@@ -2316,6 +2362,18 @@ impl DiskRoot {
     pub(crate) fn set_inject_partial_write_failure(&self, fail: bool) {
         self.inject_partial_write_failure
             .store(fail, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn objects_sync_count(&self) -> u64 {
+        self.objects_sync_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entries_sync_count(&self) -> u64 {
+        self.entries_sync_count
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn root_key(&self) -> [u8; 32] {
