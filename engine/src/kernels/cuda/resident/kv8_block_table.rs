@@ -623,14 +623,16 @@ impl CudaContext {
         split_detail: &str,
     ) -> Result<(), EngError> {
         let shape = call.slab.shape;
+        let g16 = call.n_head == 16 * shape.n_kv_head;
         let g8 = call.n_head == 8 * shape.n_kv_head;
         let g4 = call.n_head == 4 * shape.n_kv_head;
-        let dim_ok = (g8 && matches!(shape.head_dim, 128 | 256))
+        let dim_ok = (g16 && shape.head_dim == 128)
+            || (g8 && matches!(shape.head_dim, 128 | 256))
             || (g4 && matches!(shape.head_dim, 128 | 256 | 512));
         if !dim_ok {
             return Err(rule(
                 operation,
-                "requires (G=8, D in {128, 256}) or (G=4, D in {128, 256, 512})",
+                "requires (G=16, D=128), (G=8, D in {128, 256}), or (G=4, D in {128, 256, 512})",
             ));
         }
         if !(min_splits..=128).contains(&call.split.max_splits)
@@ -834,14 +836,16 @@ impl CudaContext {
         if call.max_blocks == 0 || call.max_blocks > KV8_BT_MAX_BLOCKS {
             return Err(rule("prefill", "max_blocks out of range"));
         }
+        let g16 = call.n_head == 16 * shape.n_kv_head;
         let g8 = call.n_head == 8 * shape.n_kv_head;
         let g4 = call.n_head == 4 * shape.n_kv_head;
-        let dim_ok = (g8 && matches!(shape.head_dim, 128 | 256))
+        let dim_ok = (g16 && shape.head_dim == 128)
+            || (g8 && matches!(shape.head_dim, 128 | 256))
             || (g4 && matches!(shape.head_dim, 128 | 256 | 512));
         if !dim_ok {
             return Err(rule(
                 "prefill",
-                "requires (G=8, D in {128, 256}) or (G=4, D in {128, 256, 512})",
+                "requires (G=16, D=128), (G=8, D in {128, 256}), or (G=4, D in {128, 256, 512})",
             ));
         }
         if !(call.scale.is_finite() && call.scale > 0.0 && call.scale < 1e30) {

@@ -1,6 +1,6 @@
 /*
  * Honeycomb block-table KV8 kernels: prefill chunk append, batched multi-row decode append,
- * batched multi-row split-KV decode attention (G=4/8, D=128/256, plus G=4 D=512 for Bolt),
+ * batched multi-row split-KV decode attention (G=4/8 D=128/256, G=16 D=128, G=4 D=512 for Bolt),
  * and single-launch D2D CoW tail-block copy across all KV heads and planes.
  *
  * Uses the exact frozen KV8 quantization and split-KV reduction order of kv8_append.cu and
@@ -22,8 +22,7 @@
 namespace {
 
 using kv_decode::h2f;
-using kv_decode::reduce4;
-using kv_decode::reduce8;
+using kv_decode::reduce_gqa;
 using kv_decode::warp_max_a;
 using kv_decode::warp_sum_a;
 
@@ -229,6 +228,34 @@ struct DecodeMultiArgs {
     float scale;
 };
 
+template <int G>
+__device__ __forceinline__ void kv8_bt_accum_pv_row(const float *p_row, float v, float (&acc)[G]) {
+    const float4 pa = *reinterpret_cast<const float4 *>(p_row + 0);
+    acc[0] = fmaf(pa.x, v, acc[0]);
+    acc[1] = fmaf(pa.y, v, acc[1]);
+    acc[2] = fmaf(pa.z, v, acc[2]);
+    acc[3] = fmaf(pa.w, v, acc[3]);
+    if constexpr (G >= 8) {
+        const float4 pb = *reinterpret_cast<const float4 *>(p_row + 4);
+        acc[4] = fmaf(pb.x, v, acc[4]);
+        acc[5] = fmaf(pb.y, v, acc[5]);
+        acc[6] = fmaf(pb.z, v, acc[6]);
+        acc[7] = fmaf(pb.w, v, acc[7]);
+    }
+    if constexpr (G >= 16) {
+        const float4 pc = *reinterpret_cast<const float4 *>(p_row + 8);
+        const float4 pd = *reinterpret_cast<const float4 *>(p_row + 12);
+        acc[8] = fmaf(pc.x, v, acc[8]);
+        acc[9] = fmaf(pc.y, v, acc[9]);
+        acc[10] = fmaf(pc.z, v, acc[10]);
+        acc[11] = fmaf(pc.w, v, acc[11]);
+        acc[12] = fmaf(pd.x, v, acc[12]);
+        acc[13] = fmaf(pd.y, v, acc[13]);
+        acc[14] = fmaf(pd.z, v, acc[14]);
+        acc[15] = fmaf(pd.w, v, acc[15]);
+    }
+}
+
 template <int D, int G>
 __device__ __forceinline__ void kv8_bt_accum_v_span(const signed char *vc,
                                                     const unsigned short *vs,
@@ -254,41 +281,16 @@ __device__ __forceinline__ void kv8_bt_accum_v_span(const signed char *vc,
         const float v1 = h2f(s1) * (float)c1;
         const float v2 = h2f(s2) * (float)c2;
         const float v3 = h2f(s3) * (float)c3;
-        auto accum_one = [&](float v, int jj) {
-            const float4 pa = *reinterpret_cast<const float4 *>(&s_p[jj][0]);
-            acc_vd[0] = fmaf(pa.x, v, acc_vd[0]);
-            acc_vd[1] = fmaf(pa.y, v, acc_vd[1]);
-            acc_vd[2] = fmaf(pa.z, v, acc_vd[2]);
-            acc_vd[3] = fmaf(pa.w, v, acc_vd[3]);
-            if constexpr (G == 8) {
-                const float4 pb = *reinterpret_cast<const float4 *>(&s_p[jj][4]);
-                acc_vd[4] = fmaf(pb.x, v, acc_vd[4]);
-                acc_vd[5] = fmaf(pb.y, v, acc_vd[5]);
-                acc_vd[6] = fmaf(pb.z, v, acc_vd[6]);
-                acc_vd[7] = fmaf(pb.w, v, acc_vd[7]);
-            }
-        };
-        accum_one(v0, j0 + k);
-        accum_one(v1, j0 + k + 1);
-        accum_one(v2, j0 + k + 2);
-        accum_one(v3, j0 + k + 3);
+        kv8_bt_accum_pv_row<G>(s_p[j0 + k], v0, acc_vd);
+        kv8_bt_accum_pv_row<G>(s_p[j0 + k + 1], v1, acc_vd);
+        kv8_bt_accum_pv_row<G>(s_p[j0 + k + 2], v2, acc_vd);
+        kv8_bt_accum_pv_row<G>(s_p[j0 + k + 3], v3, acc_vd);
     }
     for (; k < count; ++k) {
         const float v = h2f(vs[0]) * (float)vc[0];
         vs += kGroups;
         vc += D;
-        const float4 pa = *reinterpret_cast<const float4 *>(&s_p[j0 + k][0]);
-        acc_vd[0] = fmaf(pa.x, v, acc_vd[0]);
-        acc_vd[1] = fmaf(pa.y, v, acc_vd[1]);
-        acc_vd[2] = fmaf(pa.z, v, acc_vd[2]);
-        acc_vd[3] = fmaf(pa.w, v, acc_vd[3]);
-        if constexpr (G == 8) {
-            const float4 pb = *reinterpret_cast<const float4 *>(&s_p[j0 + k][4]);
-            acc_vd[4] = fmaf(pb.x, v, acc_vd[4]);
-            acc_vd[5] = fmaf(pb.y, v, acc_vd[5]);
-            acc_vd[6] = fmaf(pb.z, v, acc_vd[6]);
-            acc_vd[7] = fmaf(pb.w, v, acc_vd[7]);
-        }
+        kv8_bt_accum_pv_row<G>(s_p[j0 + k], v, acc_vd);
     }
 }
 
@@ -296,7 +298,7 @@ template <int D, int G>
 __global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
     constexpr int NCH = D / 128;              // 1 (D=128), 2 (D=256), 4 (D=512)
     constexpr int VDIMS = (D + 255) / 256;    // 1 (D=128,256), 2 (D=512)
-    static_assert((G == 8 && (D == 128 || D == 256)) ||
+    static_assert((G == 16 && D == 128) || (G == 8 && (D == 128 || D == 256)) ||
                       (G == 4 && (D == 128 || D == 256 || D == 512)),
                   "unsupported (D, G) specialization");
     __shared__ float s_sc[G][kTile + 1];
@@ -352,7 +354,13 @@ __global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
             acc[vd][g] = 0.f;
         }
     }
-    float m_run = -INFINITY, l_run = 0.f;
+    constexpr int kHW = (G + 7) / 8;
+    float m_run[kHW], l_run[kHW];
+#pragma unroll
+    for (int hi = 0; hi < kHW; ++hi) {
+        m_run[hi] = -INFINITY;
+        l_run[hi] = 0.f;
+    }
     bool poisoned = false;
 
     for (int base = k_begin; base < k_end; base += kTile) {
@@ -402,42 +410,39 @@ __global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
                     }
                 }
                 int head;
-                if constexpr (G == 8) {
-                    const float sum = reduce8(dots, lane, head);
-                    if ((lane & 3) == 0) {
-                        s_sc[head][j] = sum;
-                    }
-                } else {
-                    const float sum = reduce4(dots, lane, head);
-                    if ((lane & 7) == 0) {
-                        s_sc[head][j] = sum;
-                    }
+                const float sum = reduce_gqa<G>(dots, lane, head);
+                if ((lane & ((32 / G) - 1)) == 0) {
+                    s_sc[head][j] = sum;
                 }
             }
         }
         __syncthreads();
 
         // Phase 2: online softmax over the 64-key tile (warps 0..G-1 own heads 0..G-1).
-        if (warp < G) {
-            float m_new = m_run;
-            for (int half = 0; half < kTile / 32; ++half) {
-                const int j = half * 32 + lane;
-                const float sc = j < nvalid ? s_sc[warp][j] : -INFINITY;
-                m_new = fmaxf(m_new, warp_max_a(sc));
-            }
-            const float corr = expf(m_run - m_new);
-            float psum = 0.f;
-            for (int half = 0; half < kTile / 32; ++half) {
-                const int j = half * 32 + lane;
-                const float sc = j < nvalid ? s_sc[warp][j] : -INFINITY;
-                const float p = j < nvalid ? expf(sc - m_new) : 0.f;
-                psum += p;
-                s_p[j][warp] = p;
-            }
-            l_run = l_run * corr + warp_sum_a(psum);
-            m_run = m_new;
-            if (lane == 0) {
-                s_corr[warp] = corr;
+#pragma unroll
+        for (int hi = 0; hi < kHW; ++hi) {
+            const int g = warp + 8 * hi;
+            if (g < G) {
+                float m_new = m_run[hi];
+                for (int half = 0; half < kTile / 32; ++half) {
+                    const int j = half * 32 + lane;
+                    const float sc = j < nvalid ? s_sc[g][j] : -INFINITY;
+                    m_new = fmaxf(m_new, warp_max_a(sc));
+                }
+                const float corr = expf(m_run[hi] - m_new);
+                float psum = 0.f;
+                for (int half = 0; half < kTile / 32; ++half) {
+                    const int j = half * 32 + lane;
+                    const float sc = j < nvalid ? s_sc[g][j] : -INFINITY;
+                    const float p = j < nvalid ? expf(sc - m_new) : 0.f;
+                    psum += p;
+                    s_p[j][g] = p;
+                }
+                l_run[hi] = l_run[hi] * corr + warp_sum_a(psum);
+                m_run[hi] = m_new;
+                if (lane == 0) {
+                    s_corr[g] = corr;
+                }
             }
         }
         __syncthreads();
@@ -469,9 +474,15 @@ __global__ void __launch_bounds__(256) kv8_bt_decode_part_k(DecodeMultiArgs a) {
     const size_t n_cells = (size_t)a.n * a.n_kv_head * a.max_splits;
     float *ml = a.part + cell * G * 2;
     float *ac = a.part + n_cells * G * 2 + cell * G * D;
-    if (warp < G && lane == 0) {
-        ml[warp * 2] = poisoned ? nan_f32() : m_run;
-        ml[warp * 2 + 1] = poisoned ? nan_f32() : l_run;
+    if (lane == 0) {
+#pragma unroll
+        for (int hi = 0; hi < kHW; ++hi) {
+            const int g = warp + 8 * hi;
+            if (g < G) {
+                ml[g * 2] = poisoned ? nan_f32() : m_run[hi];
+                ml[g * 2 + 1] = poisoned ? nan_f32() : l_run[hi];
+            }
+        }
     }
 #pragma unroll
     for (int vd = 0; vd < VDIMS; ++vd) {
@@ -591,7 +602,7 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
     constexpr int kGroups = D / kQuant;
     constexpr int kVecPerKey = D / 16;
     constexpr int kScaleVecsPerKey = kGroups / 4;
-    static_assert((G == 8 && (D == 128 || D == 256)) ||
+    static_assert((G == 16 && D == 128) || (G == 8 && (D == 128 || D == 256)) ||
                       (G == 4 && (D == 128 || D == 256 || D == 512)),
                   "unsupported (D, G) specialization");
     static_assert(kTile == 64 && (D % 16) == 0 && (kGroups % 4) == 0,
@@ -622,9 +633,11 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
     float acc[kCascadeM][VDIMS][G];
 #pragma unroll
     for (int mi = 0; mi < kCascadeM; ++mi) {
-        if (warp < G && lane == 0) {
-            s_m_run[mi][warp] = -INFINITY;
-            s_l_run[mi][warp] = 0.f;
+        if (lane == 0) {
+            for (int g = warp; g < G; g += 8) {
+                s_m_run[mi][g] = -INFINITY;
+                s_l_run[mi][g] = 0.f;
+            }
         }
 #pragma unroll
         for (int vd = 0; vd < VDIMS; ++vd) {
@@ -711,16 +724,9 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
                         }
                     }
                     int head;
-                    if constexpr (G == 8) {
-                        const float sum = reduce8(dots, lane, head);
-                        if ((lane & 3) == 0) {
-                            s_sc[mi][head][j] = sum;
-                        }
-                    } else {
-                        const float sum = reduce4(dots, lane, head);
-                        if ((lane & 7) == 0) {
-                            s_sc[mi][head][j] = sum;
-                        }
+                    const float sum = reduce_gqa<G>(dots, lane, head);
+                    if ((lane & ((32 / G) - 1)) == 0) {
+                        s_sc[mi][head][j] = sum;
                     }
                 }
             }
@@ -794,19 +800,7 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
 #pragma unroll
                     for (int mi = 0; mi < kCascadeM; ++mi) {
                         if (mi < m_seq) {
-                            const float4 pa = *reinterpret_cast<const float4 *>(&s_p[mi][j][0]);
-                            acc[mi][vd][0] = fmaf(pa.x, v, acc[mi][vd][0]);
-                            acc[mi][vd][1] = fmaf(pa.y, v, acc[mi][vd][1]);
-                            acc[mi][vd][2] = fmaf(pa.z, v, acc[mi][vd][2]);
-                            acc[mi][vd][3] = fmaf(pa.w, v, acc[mi][vd][3]);
-                            if constexpr (G == 8) {
-                                const float4 pb =
-                                    *reinterpret_cast<const float4 *>(&s_p[mi][j][4]);
-                                acc[mi][vd][4] = fmaf(pb.x, v, acc[mi][vd][4]);
-                                acc[mi][vd][5] = fmaf(pb.y, v, acc[mi][vd][5]);
-                                acc[mi][vd][6] = fmaf(pb.z, v, acc[mi][vd][6]);
-                                acc[mi][vd][7] = fmaf(pb.w, v, acc[mi][vd][7]);
-                            }
+                            kv8_bt_accum_pv_row<G>(s_p[mi][j], v, acc[mi][vd]);
                         }
                     }
                 }
@@ -823,9 +817,11 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_prefix_k(CascadeDecodeArgs
             const size_t cell = ((size_t)t * a.base.n_kv_head + kvh) * a.base.max_splits + s;
             float *ml = a.base.part + cell * G * 2;
             float *ac = a.base.part + n_cells * G * 2 + cell * G * D;
-            if (warp < G && lane == 0) {
-                ml[warp * 2] = poisoned ? nan_f32() : s_m_run[mi][warp];
-                ml[warp * 2 + 1] = poisoned ? nan_f32() : s_l_run[mi][warp];
+            if (lane == 0) {
+                for (int g = warp; g < G; g += 8) {
+                    ml[g * 2] = poisoned ? nan_f32() : s_m_run[mi][g];
+                    ml[g * 2 + 1] = poisoned ? nan_f32() : s_l_run[mi][g];
+                }
             }
 #pragma unroll
             for (int vd = 0; vd < VDIMS; ++vd) {
@@ -845,7 +841,7 @@ template <int D, int G>
 __global__ void __launch_bounds__(256) kv8_bt_cascade_suffix_k(CascadeDecodeArgs a) {
     constexpr int NCH = D / 128;
     constexpr int VDIMS = (D + 255) / 256;
-    static_assert((G == 8 && (D == 128 || D == 256)) ||
+    static_assert((G == 16 && D == 128) || (G == 8 && (D == 128 || D == 256)) ||
                       (G == 4 && (D == 128 || D == 256 || D == 512)),
                   "unsupported (D, G) specialization");
     __shared__ float s_sc[G][kTile + 1];
@@ -903,7 +899,13 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_suffix_k(CascadeDecodeArgs
             acc[vd][g] = 0.f;
         }
     }
-    float m_run = -INFINITY, l_run = 0.f;
+    constexpr int kHW = (G + 7) / 8;
+    float m_run[kHW], l_run[kHW];
+#pragma unroll
+    for (int hi = 0; hi < kHW; ++hi) {
+        m_run[hi] = -INFINITY;
+        l_run[hi] = 0.f;
+    }
     bool poisoned = false;
 
     for (int base = k_begin; base < k_end; base += kTile) {
@@ -951,41 +953,38 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_suffix_k(CascadeDecodeArgs
                     }
                 }
                 int head;
-                if constexpr (G == 8) {
-                    const float sum = reduce8(dots, lane, head);
-                    if ((lane & 3) == 0) {
-                        s_sc[head][j] = sum;
-                    }
-                } else {
-                    const float sum = reduce4(dots, lane, head);
-                    if ((lane & 7) == 0) {
-                        s_sc[head][j] = sum;
-                    }
+                const float sum = reduce_gqa<G>(dots, lane, head);
+                if ((lane & ((32 / G) - 1)) == 0) {
+                    s_sc[head][j] = sum;
                 }
             }
         }
         __syncthreads();
 
-        if (warp < G) {
-            float m_new = m_run;
-            for (int half = 0; half < kTile / 32; ++half) {
-                const int j = half * 32 + lane;
-                const float sc = j < nvalid ? s_sc[warp][j] : -INFINITY;
-                m_new = fmaxf(m_new, warp_max_a(sc));
-            }
-            const float corr = expf(m_run - m_new);
-            float psum = 0.f;
-            for (int half = 0; half < kTile / 32; ++half) {
-                const int j = half * 32 + lane;
-                const float sc = j < nvalid ? s_sc[warp][j] : -INFINITY;
-                const float p = j < nvalid ? expf(sc - m_new) : 0.f;
-                psum += p;
-                s_p[j][warp] = p;
-            }
-            l_run = l_run * corr + warp_sum_a(psum);
-            m_run = m_new;
-            if (lane == 0) {
-                s_corr[warp] = corr;
+#pragma unroll
+        for (int hi = 0; hi < kHW; ++hi) {
+            const int g = warp + 8 * hi;
+            if (g < G) {
+                float m_new = m_run[hi];
+                for (int half = 0; half < kTile / 32; ++half) {
+                    const int j = half * 32 + lane;
+                    const float sc = j < nvalid ? s_sc[g][j] : -INFINITY;
+                    m_new = fmaxf(m_new, warp_max_a(sc));
+                }
+                const float corr = expf(m_run[hi] - m_new);
+                float psum = 0.f;
+                for (int half = 0; half < kTile / 32; ++half) {
+                    const int j = half * 32 + lane;
+                    const float sc = j < nvalid ? s_sc[g][j] : -INFINITY;
+                    const float p = j < nvalid ? expf(sc - m_new) : 0.f;
+                    psum += p;
+                    s_p[j][g] = p;
+                }
+                l_run[hi] = l_run[hi] * corr + warp_sum_a(psum);
+                m_run[hi] = m_new;
+                if (lane == 0) {
+                    s_corr[g] = corr;
+                }
             }
         }
         __syncthreads();
@@ -1017,9 +1016,15 @@ __global__ void __launch_bounds__(256) kv8_bt_cascade_suffix_k(CascadeDecodeArgs
     const size_t n_cells = (size_t)a.base.n * a.base.n_kv_head * a.base.max_splits;
     float *ml = a.base.part + cell * G * 2;
     float *ac = a.base.part + n_cells * G * 2 + cell * G * D;
-    if (warp < G && lane == 0) {
-        ml[warp * 2] = poisoned ? nan_f32() : m_run;
-        ml[warp * 2 + 1] = poisoned ? nan_f32() : l_run;
+    if (lane == 0) {
+#pragma unroll
+        for (int hi = 0; hi < kHW; ++hi) {
+            const int g = warp + 8 * hi;
+            if (g < G) {
+                ml[g * 2] = poisoned ? nan_f32() : m_run[hi];
+                ml[g * 2 + 1] = poisoned ? nan_f32() : l_run[hi];
+            }
+        }
     }
 #pragma unroll
     for (int vd = 0; vd < VDIMS; ++vd) {
@@ -1113,7 +1118,7 @@ template <int D, int G>
 __global__ void __launch_bounds__(256) kv8_bt_prefill_k(PrefillArgs a) {
     constexpr int NCH = D / 128;
     constexpr int VDIMS = (D + 255) / 256;
-    static_assert((G == 8 && (D == 128 || D == 256)) ||
+    static_assert((G == 16 && D == 128) || (G == 8 && (D == 128 || D == 256)) ||
                       (G == 4 && (D == 128 || D == 256 || D == 512)),
                   "unsupported (D, G) specialization");
     __shared__ float s_sc[G][kTile + 1];
@@ -1173,7 +1178,13 @@ __global__ void __launch_bounds__(256) kv8_bt_prefill_k(PrefillArgs a) {
             acc[vd][g] = 0.f;
         }
     }
-    float m_run = -INFINITY, l_run = 0.f;
+    constexpr int kHW = (G + 7) / 8;
+    float m_run[kHW], l_run[kHW];
+#pragma unroll
+    for (int hi = 0; hi < kHW; ++hi) {
+        m_run[hi] = -INFINITY;
+        l_run[hi] = 0.f;
+    }
     bool poisoned = false;
 
     for (int base = 0; base < count; base += kTile) {
@@ -1221,41 +1232,38 @@ __global__ void __launch_bounds__(256) kv8_bt_prefill_k(PrefillArgs a) {
                     }
                 }
                 int head;
-                if constexpr (G == 8) {
-                    const float sum = reduce8(dots, lane, head);
-                    if ((lane & 3) == 0) {
-                        s_sc[head][j] = sum;
-                    }
-                } else {
-                    const float sum = reduce4(dots, lane, head);
-                    if ((lane & 7) == 0) {
-                        s_sc[head][j] = sum;
-                    }
+                const float sum = reduce_gqa<G>(dots, lane, head);
+                if ((lane & ((32 / G) - 1)) == 0) {
+                    s_sc[head][j] = sum;
                 }
             }
         }
         __syncthreads();
 
-        if (warp < G) {
-            float m_new = m_run;
-            for (int half = 0; half < kTile / 32; ++half) {
-                const int j = half * 32 + lane;
-                const float sc = j < nvalid ? s_sc[warp][j] : -INFINITY;
-                m_new = fmaxf(m_new, warp_max_a(sc));
-            }
-            const float corr = expf(m_run - m_new);
-            float psum = 0.f;
-            for (int half = 0; half < kTile / 32; ++half) {
-                const int j = half * 32 + lane;
-                const float sc = j < nvalid ? s_sc[warp][j] : -INFINITY;
-                const float p = j < nvalid ? expf(sc - m_new) : 0.f;
-                psum += p;
-                s_p[j][warp] = p;
-            }
-            l_run = l_run * corr + warp_sum_a(psum);
-            m_run = m_new;
-            if (lane == 0) {
-                s_corr[warp] = corr;
+#pragma unroll
+        for (int hi = 0; hi < kHW; ++hi) {
+            const int g = warp + 8 * hi;
+            if (g < G) {
+                float m_new = m_run[hi];
+                for (int half = 0; half < kTile / 32; ++half) {
+                    const int j = half * 32 + lane;
+                    const float sc = j < nvalid ? s_sc[g][j] : -INFINITY;
+                    m_new = fmaxf(m_new, warp_max_a(sc));
+                }
+                const float corr = expf(m_run[hi] - m_new);
+                float psum = 0.f;
+                for (int half = 0; half < kTile / 32; ++half) {
+                    const int j = half * 32 + lane;
+                    const float sc = j < nvalid ? s_sc[g][j] : -INFINITY;
+                    const float p = j < nvalid ? expf(sc - m_new) : 0.f;
+                    psum += p;
+                    s_p[j][g] = p;
+                }
+                l_run[hi] = l_run[hi] * corr + warp_sum_a(psum);
+                m_run[hi] = m_new;
+                if (lane == 0) {
+                    s_corr[g] = corr;
+                }
             }
         }
         __syncthreads();
@@ -1275,26 +1283,21 @@ __global__ void __launch_bounds__(256) kv8_bt_prefill_k(PrefillArgs a) {
                     const size_t phys_cell =
                         (single_block || j < split_j) ? (phys0 + j) : (phys1 + (j - split_j));
                     const float v = h2f(vrow[phys_cell * groups]) * (float)vcol[phys_cell * D];
-                    const float4 pa = *reinterpret_cast<const float4 *>(&s_p[j][0]);
-                    acc[vd][0] = fmaf(pa.x, v, acc[vd][0]);
-                    acc[vd][1] = fmaf(pa.y, v, acc[vd][1]);
-                    acc[vd][2] = fmaf(pa.z, v, acc[vd][2]);
-                    acc[vd][3] = fmaf(pa.w, v, acc[vd][3]);
-                    if constexpr (G == 8) {
-                        const float4 pb = *reinterpret_cast<const float4 *>(&s_p[j][4]);
-                        acc[vd][4] = fmaf(pb.x, v, acc[vd][4]);
-                        acc[vd][5] = fmaf(pb.y, v, acc[vd][5]);
-                        acc[vd][6] = fmaf(pb.z, v, acc[vd][6]);
-                        acc[vd][7] = fmaf(pb.w, v, acc[vd][7]);
-                    }
+                    kv8_bt_accum_pv_row<G>(s_p[j], v, acc[vd]);
                 }
             }
         }
         __syncthreads();
     }
 
-    if (warp < G && lane == 0) {
-        s_l[warp] = poisoned ? nan_f32() : l_run;
+    if (lane == 0) {
+#pragma unroll
+        for (int hi = 0; hi < kHW; ++hi) {
+            const int g = warp + 8 * hi;
+            if (g < G) {
+                s_l[g] = poisoned ? nan_f32() : l_run[hi];
+            }
+        }
     }
     __syncthreads();
 
@@ -1421,9 +1424,11 @@ extern "C" int inference_cuda_kv8_bt_decode_multi_launch(
             !valid_planes(in->k_codes, in->k_scales, in->v_codes, in->v_scales)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
+        const bool g16 = in->n_head == 16 * in->n_kv_head;
         const bool g8 = in->n_head == 8 * in->n_kv_head;
         const bool g4 = in->n_head == 4 * in->n_kv_head;
         const bool dim_ok =
+            (g16 && in->head_dim == 128) ||
             (g8 && (in->head_dim == 128 || in->head_dim == 256)) ||
             (g4 && (in->head_dim == 128 || in->head_dim == 256 || in->head_dim == 512));
         const bool gate_ok = in->proj == nullptr || in->ld >= in->n_head * 2 * in->head_dim;
@@ -1463,7 +1468,9 @@ extern "C" int inference_cuda_kv8_bt_decode_multi_launch(
 
         const cudaStream_t s = (cudaStream_t)stream;
         Failure failure;
-        if (g8) {
+        if (g16) {
+            failure = launch_decode_spec<128, 16>(a, s);
+        } else if (g8) {
             failure = in->head_dim == 128 ? launch_decode_spec<128, 8>(a, s)
                                           : launch_decode_spec<256, 8>(a, s);
         } else if (in->head_dim == 128) {
@@ -1496,9 +1503,11 @@ extern "C" int inference_cuda_kv8_bt_cascade_decode_multi_launch(
             !aligned_to(in->k_scales, 8) || !aligned_to(in->v_scales, 8)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
+        const bool g16 = in->n_head == 16 * in->n_kv_head;
         const bool g8 = in->n_head == 8 * in->n_kv_head;
         const bool g4 = in->n_head == 4 * in->n_kv_head;
         const bool dim_ok =
+            (g16 && in->head_dim == 128) ||
             (g8 && (in->head_dim == 128 || in->head_dim == 256)) ||
             (g4 && (in->head_dim == 128 || in->head_dim == 256 || in->head_dim == 512));
         const bool gate_ok = in->proj == nullptr || in->ld >= in->n_head * 2 * in->head_dim;
@@ -1544,7 +1553,9 @@ extern "C" int inference_cuda_kv8_bt_cascade_decode_multi_launch(
 
         const cudaStream_t s = (cudaStream_t)stream;
         Failure failure;
-        if (g8) {
+        if (g16) {
+            failure = launch_cascade_decode_spec<128, 16>(ca, s);
+        } else if (g8) {
             failure = in->head_dim == 128 ? launch_cascade_decode_spec<128, 8>(ca, s)
                                           : launch_cascade_decode_spec<256, 8>(ca, s);
         } else if (in->head_dim == 128) {
@@ -1614,9 +1625,11 @@ extern "C" int inference_cuda_kv8_bt_prefill_launch(
             !aligned_to(in->k_scales, 8) || !aligned_to(in->v_scales, 8)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
+        const bool g16 = in->n_head == 16 * in->n_kv_head;
         const bool g8 = in->n_head == 8 * in->n_kv_head;
         const bool g4 = in->n_head == 4 * in->n_kv_head;
         const bool dim_ok =
+            (g16 && in->head_dim == 128) ||
             (g8 && (in->head_dim == 128 || in->head_dim == 256)) ||
             (g4 && (in->head_dim == 128 || in->head_dim == 256 || in->head_dim == 512));
         const bool scale_ok = in->scale > 0.f && in->scale < 1e30f;
@@ -1653,7 +1666,9 @@ extern "C" int inference_cuda_kv8_bt_prefill_launch(
 
         const cudaStream_t s = (cudaStream_t)stream;
         Failure failure;
-        if (g8) {
+        if (g16) {
+            failure = launch_prefill_spec<128, 16>(a, s);
+        } else if (g8) {
             failure = in->head_dim == 128 ? launch_prefill_spec<128, 8>(a, s)
                                           : launch_prefill_spec<256, 8>(a, s);
         } else if (in->head_dim == 128) {

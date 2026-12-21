@@ -1513,6 +1513,7 @@ fn kv8_bt_prefill_matches_decode_and_scrambled_blocks() {
     for &(n_kv_head, n_head, head_dim, scale) in &[
         (2usize, 8usize, 512usize, 1.0f32),
         (2, 16, 256, (256.0f32).sqrt().recip()),
+        (2, 32, 128, (128.0f32).sqrt().recip()),
     ] {
         let total_blocks = 8;
         let max_blocks = 4;
@@ -1722,6 +1723,7 @@ fn kv8_bt_cascade_matches_decode_multi_and_measures_hbm_bandwidth() {
         (16usize, 2usize, 256usize, false),
         (16usize, 2usize, 256usize, true),
         (8usize, 2usize, 256usize, false),
+        (32usize, 2usize, 128usize, true),
     ] {
         let n_seq = 4usize;
         let shared_blocks = 16usize;
