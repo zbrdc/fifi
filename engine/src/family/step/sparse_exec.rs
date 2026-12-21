@@ -340,7 +340,7 @@ impl SparseExec {
         cfg: SparseConfig,
         headroom: u64,
     ) -> Result<Self, EngError> {
-        Self::new_inner(context, geom, cfg, headroom, None, false, false)
+        Self::new_inner(context, geom, cfg, headroom, None, None, false, false)
     }
 
     /// Allocates sparse planes plus per-block score-mass reduction buffer for `block_tokens`
