@@ -6151,8 +6151,10 @@ mod swiglu_fusion_tests {
                 let mut raw = vec![0u8; rows * 4];
                 y_buf.read_at(&stream, 0, &mut raw).expect("read single");
                 ref_cols.push(
-                    raw.chunks_exact(4)
-                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    raw.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c))
                         .collect::<Vec<_>>(),
                 );
             }
@@ -6176,8 +6178,10 @@ mod swiglu_fusion_tests {
                 let mut raw = vec![0u8; dst_elems * 4];
                 dst_buf.read_at(&stream, 0, &mut raw).expect("read multi");
                 let multi: Vec<f32> = raw
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
                     .collect();
                 for col in 0..n {
                     for r in 0..rows {
