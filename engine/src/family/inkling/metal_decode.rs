@@ -19,10 +19,8 @@ use crate::kernels::metal::{
 };
 use crate::weights::nemotron_shards::NemotronShardReader;
 
-use super::inkling_metal::{MetalSafetensorsProjection, MoeStackMeta};
-use super::inkling_metal_bounds::{
-    checked_aligned_span, checked_bf16_byte_len, checked_file_slice,
-};
+use super::metal::{MetalSafetensorsProjection, MoeStackMeta};
+use super::metal_bounds::{checked_aligned_span, checked_bf16_byte_len, checked_file_slice};
 
 const MAX_STREAM_BLOCKS: usize = 32;
 pub(super) const MIX_EPS: f32 = 1e-6;

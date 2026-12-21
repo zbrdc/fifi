@@ -15,7 +15,7 @@ use super::{LoopConfig, TextSpec, bad};
 use crate::{
     EngError,
     expert_tier::ExpertId,
-    family::{inkling_gguf_layout::Layout, mapped_file::MappedFile},
+    family::{inkling::gguf_layout::Layout, mapped_file::MappedFile},
     weights::{GgufHeader, GgufType, MetaValue, dequantize_into, project_f32_rows},
 };
 

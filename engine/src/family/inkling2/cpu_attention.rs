@@ -342,7 +342,7 @@ impl CpuForward {
                 &table,
                 &output_name,
                 self.hidden(),
-                crate::family::step::inkling_metal::RelativeAttnInput {
+                crate::family::inkling::metal::RelativeAttnInput {
                     q: &prepared.q,
                     k: &prepared.k,
                     v: &prepared.v,
@@ -810,9 +810,9 @@ impl CpuForward {
                 self.prepare_attention(&prefix, heads, state, p, scale)
             })
             .collect::<Result<_, _>>()?;
-        let rows: Vec<crate::family::step::inkling_metal::RelativeAttnInput<'_>> = prepared
+        let rows: Vec<crate::family::inkling::metal::RelativeAttnInput<'_>> = prepared
             .iter()
-            .map(|p| crate::family::step::inkling_metal::RelativeAttnInput {
+            .map(|p| crate::family::inkling::metal::RelativeAttnInput {
                 q: &p.q,
                 k: &p.k,
                 v: &p.v,

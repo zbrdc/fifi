@@ -29,8 +29,8 @@ use crate::kernels::metal::{
 };
 use crate::weights::nemotron_shards::NemotronShardReader;
 
-use super::inkling_metal::{MetalSafetensorsProjection, encode_bf16_tiled, grouped_moe_stats};
-use super::inkling_metal_decode::{
+use super::metal::{MetalSafetensorsProjection, encode_bf16_tiled, grouped_moe_stats};
+use super::metal_decode::{
     InklingDecodeConfig, MIX_EPS, ROUTE_NORMALIZATION_FLOOR, SCONV_PAST, SCONV_TAPS, VisitConvTails,
 };
 
@@ -1315,7 +1315,7 @@ mod tests {
 
     #[test]
     fn resident_prefill_env_switch_follows_fail_safe_default_on_policy() {
-        const CHILD: &str = "family::step::inkling_metal_prefill::tests::resident_prefill_env_switch_follows_fail_safe_default_on_policy";
+        const CHILD: &str = "family::inkling::metal_prefill::tests::resident_prefill_env_switch_follows_fail_safe_default_on_policy";
         if std::env::var_os("INKLING_SLICE4_SWITCH_CHILD").is_some() {
             println!("resident_prefill={}", resident_prefill_enabled());
             return;

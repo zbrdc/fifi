@@ -1103,7 +1103,7 @@ impl CpuForward {
 
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
     fn try_metal_resident_token(&mut self, id: u32) -> Result<Option<Vec<f32>>, EngError> {
-        use crate::family::step::inkling_metal_decode::{
+        use crate::family::inkling::metal_decode::{
             InklingDecodeConfig, VisitConvTails, resident_decode_enabled,
         };
         if !resident_decode_enabled() || !self.taps.is_empty() {
@@ -1180,8 +1180,8 @@ impl CpuForward {
 
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
     fn try_metal_resident_prefill(&mut self, tokens: &[u32]) -> Result<bool, EngError> {
-        use crate::family::step::inkling_metal_decode::{InklingDecodeConfig, VisitConvTails};
-        use crate::family::step::inkling_metal_prefill::{
+        use crate::family::inkling::metal_decode::{InklingDecodeConfig, VisitConvTails};
+        use crate::family::inkling::metal_prefill::{
             MAX_RESIDENT_PREFILL_M, resident_prefill_enabled,
         };
         if !resident_prefill_enabled() || !self.taps.is_empty() {
@@ -1299,7 +1299,7 @@ impl CpuForward {
         let Some((metal, meta, bytes)) = self
             .weights
             .metal_ref()
-            .filter(|_| crate::family::step::inkling_metal::batch_enabled())
+            .filter(|_| crate::family::inkling::metal::batch_enabled())
         else {
             for (t, stream) in streams.iter_mut().enumerate() {
                 self.layer(visit, state, stream, banks.map(|b| &b[t]), false)?;
@@ -1672,7 +1672,7 @@ impl CpuForward {
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
     fn metal_relative_ref(
         &self,
-    ) -> Result<&crate::family::step::inkling_metal::MetalSafetensorsProjection, EngError> {
+    ) -> Result<&crate::family::inkling::metal::MetalSafetensorsProjection, EngError> {
         self.weights
             .metal_ref()
             .filter(|(metal, _, _)| metal.has_relative_rings())
@@ -2090,7 +2090,7 @@ impl CpuForward {
                     .and_then(|i| metal.relative_ring_format(i))
                     .map_or(
                         KvFormat::F16,
-                        crate::family::step::inkling_metal::map_relative_kv_format,
+                        crate::family::inkling::metal::map_relative_kv_format,
                     )
             };
             return (
@@ -2158,7 +2158,7 @@ impl CpuForward {
         kv_cache_opts: Option<&crate::family::kv_disk::KvCacheSettings>,
         override_cfg: Option<crate::family::session_park::SessionParkConfig>,
     ) -> Result<bool, EngError> {
-        crate::family::step::inkling_pooled::arm_honeycomb_park(
+        crate::family::inkling::pooled::arm_honeycomb_park(
             self,
             weights_hex,
             text_identity,
@@ -2183,7 +2183,7 @@ impl CpuForward {
             park.semantic_anchors_armed(),
         );
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let res = crate::family::step::inkling_pooled::save_mixed_anchor(
+        let res = crate::family::inkling::pooled::save_mixed_anchor(
             self,
             &mut park,
             key,
@@ -2204,7 +2204,7 @@ impl CpuForward {
             return Ok(None);
         };
         let res =
-            crate::family::step::inkling_pooled::restore_mixed_anchor(self, &mut park, prompt, tip);
+            crate::family::inkling::pooled::restore_mixed_anchor(self, &mut park, prompt, tip);
         self.park = Some(park);
         res
     }

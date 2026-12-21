@@ -13,11 +13,11 @@ use crate::{
     family::{
         engine_announce as planned,
         executor::{EitherExecutor, SerialDecode, SpeculativeDecode},
+        inkling::pooled::emit_prefix_io_log,
         sampler::Sampler,
         session::{DecodeSession, Kept, StoreLimits, TokenStepper, sample_logits},
         speculate::{driver::Speculator, dspark::DsparkDrafter},
         step::{
-            inkling_pooled::emit_prefix_io_log,
             layout::PositionEncoding,
             snapshot::StateSnapshot,
             state_disk::{admit_host_entry_for, open_serial_disk_tier},
@@ -54,14 +54,14 @@ pub(crate) fn start_engine(
         1
     });
     let pooled_pref = if backend == TextBackend::Cuda {
-        crate::family::step::inkling_pooled::inkling_pooled_preference()?
+        crate::family::inkling::pooled::inkling_pooled_preference()?
     } else {
         None
     };
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     type PooledExec = crate::family::pooled_sessions::PooledSessions<
         crate::family::step::pooled_host::PooledStepHost<
-            crate::family::step::inkling_pooled::InklingPooledStep,
+            crate::family::inkling::pooled::InklingPooledStep,
         >,
     >;
     #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
@@ -304,16 +304,15 @@ pub(crate) fn start_engine(
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         if speculator.is_none() && forward.is_pooled_kv() {
             let prefix_path = forward.disk_numeric_path(backend, prefill_rows, None);
-            let (pooled, session) =
-                crate::family::step::inkling_pooled::open_inkling_pooled_executor(
-                    forward,
-                    eos,
-                    vocab_size as usize,
-                    prefill_rows,
-                    settings.prefix_reuse && !device_only_kv,
-                    prefix_path,
-                    disk_tier.map(crate::family::step::state_disk::StepDiskTier::into_disk),
-                )?;
+            let (pooled, session) = crate::family::inkling::pooled::open_inkling_pooled_executor(
+                forward,
+                eos,
+                vocab_size as usize,
+                prefill_rows,
+                settings.prefix_reuse && !device_only_kv,
+                prefix_path,
+                disk_tier.map(crate::family::step::state_disk::StepDiskTier::into_disk),
+            )?;
             return Ok(crate::sched::worker::BuiltExecutor::Second(pooled, session));
         }
         let reuse_on = settings.prefix_reuse && !device_only_kv && !direct_park_on;

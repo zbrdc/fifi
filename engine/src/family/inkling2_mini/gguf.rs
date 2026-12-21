@@ -11,7 +11,7 @@ use super::{
 use crate::kernels::expert_cpu_q8g::{Q8DotProduct, Q8gRow, quantize_q8g};
 use crate::{
     EngError,
-    family::{inkling_gguf_layout::Layout, mapped_file::MappedFile},
+    family::{inkling::gguf_layout::Layout, mapped_file::MappedFile},
     weights::{GgufHeader, GgufTensor, GgufType, MetaValue},
 };
 

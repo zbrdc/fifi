@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     EngError,
-    family::inkling_gguf_layout::Layout,
+    family::inkling::gguf_layout::Layout,
     weights::{GgufHeader, MetaValue},
 };
 

@@ -3,7 +3,7 @@
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 use super::cuda_projection::{CudaProjection, DenseUpload};
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-use crate::family::step::inkling_metal::MetalSafetensorsProjection as MetalProj;
+use crate::family::inkling::metal::MetalSafetensorsProjection as MetalProj;
 
 use std::{borrow::Cow, ops::Range, path::Path};
 

@@ -24,7 +24,7 @@ use crate::kernels::metal::{
 };
 use crate::weights::nemotron_shards::NemotronShardReader;
 
-use super::inkling_metal_bounds::{
+use super::metal_bounds::{
     MoeExtentCheck, checked_aligned_span, checked_bf16_byte_len, checked_file_slice,
     checked_moe_stack_extents, checked_strided_aligned_span, checked_tensor_subrange,
 };
@@ -85,11 +85,7 @@ pub(crate) mod grouped_moe_stats {
         CALLS.store(0, Ordering::Relaxed);
     }
 
-    pub(in crate::family::step) fn record(
-        assignments: usize,
-        unique_experts: usize,
-        tiled_groups: usize,
-    ) {
+    pub(in crate::family::inkling) fn record(assignments: usize, unique_experts: usize, tiled_groups: usize) {
         ASSIGNMENTS.fetch_add(assignments as u64, Ordering::Relaxed);
         UNIQUE_EXPERTS.fetch_add(unique_experts as u64, Ordering::Relaxed);
         TILED_GROUPS.fetch_add(tiled_groups as u64, Ordering::Relaxed);
@@ -194,9 +190,8 @@ pub(crate) struct MetalSafetensorsProjection {
     moe_slot_buf: RefCell<DeviceBuffer>,
     pub(super) attn_pos_buf: RefCell<DeviceBuffer>,
     pub(super) attn_status_buf: RefCell<DeviceBuffer>,
-    pub(super) resident_decode: RefCell<Option<super::inkling_metal_decode::InklingResidentDecode>>,
-    pub(super) resident_prefill:
-        RefCell<Option<super::inkling_metal_prefill::InklingResidentPrefill>>,
+    pub(super) resident_decode: RefCell<Option<super::metal_decode::InklingResidentDecode>>,
+    pub(super) resident_prefill: RefCell<Option<super::metal_prefill::InklingResidentPrefill>>,
     file_len: usize,
 }
 
@@ -3293,7 +3288,7 @@ mod tests {
 
     #[test]
     fn slice12_env_switches_follow_fail_safe_default_on_policy() {
-        const CHILD: &str = "family::step::inkling_metal::tests::slice12_env_switches_follow_fail_safe_default_on_policy";
+        const CHILD: &str = "family::inkling::metal::tests::slice12_env_switches_follow_fail_safe_default_on_policy";
         if std::env::var_os("INKLING_SLICE12_SWITCH_CHILD").is_some() {
             println!(
                 "slice12_switches: grouped_moe={} tiled_rel_attn={}",

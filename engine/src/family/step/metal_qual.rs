@@ -1840,8 +1840,8 @@ fn inkling_short_suffix_profile() {
     }
 
     // Sweep 1: true uninstrumented wall time + 7-stage wall breakdown across all 9 suffix lengths x 4 contexts.
-    use crate::family::step::inkling_metal::grouped_moe_stats;
-    use crate::family::step::inkling_metal_prefill::{
+    use crate::family::inkling::metal::grouped_moe_stats;
+    use crate::family::inkling::metal_prefill::{
         resident_prefill_enabled, resident_prefill_profile as rpp,
     };
     let retained_ctxs = [0usize, 4_096, 16_384, 30_720];
@@ -1851,7 +1851,7 @@ fn inkling_short_suffix_profile() {
     let (live_b, live_n) = forward.metal_stats();
     println!(
         "=== SWEEP 1A: prefill_metal_grouped (grouped_moe={}, resident_prefill={}, metal_live_mib={:.2}, buffers={live_n}) ===",
-        crate::family::step::inkling_metal::grouped_moe_enabled(),
+        crate::family::inkling::metal::grouped_moe_enabled(),
         resident_prefill_enabled(),
         live_b as f64 / (1024.0 * 1024.0),
     );
@@ -1987,8 +1987,8 @@ fn inkling_grouped_moe_checkpoint_digest() {
         }
         println!(
             "MOE_DIGEST grouped_moe={} tiled_rel_attn={} m={m} vocab={} top_id={top_id} top_v={top_v:.6} fnv1a={h:#018x} greedy16={greedy:?}",
-            crate::family::step::inkling_metal::grouped_moe_enabled(),
-            crate::family::step::inkling_metal::tiled_rel_attn_enabled(),
+            crate::family::inkling::metal::grouped_moe_enabled(),
+            crate::family::inkling::metal::tiled_rel_attn_enabled(),
             logits.len()
         );
     }
@@ -2009,8 +2009,8 @@ fn inkling_grouped_prefill_full_kld_parity() {
     let ref_dir = std::env::var("FIFI_KLD_REF_DIR")
         .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into_owned());
     let mode = std::env::var("FIFI_KLD_MODE").unwrap_or_else(|_| "check".to_owned());
-    let grouped_moe = crate::family::step::inkling_metal::grouped_moe_enabled();
-    let tiled_attn = crate::family::step::inkling_metal::tiled_rel_attn_enabled();
+    let grouped_moe = crate::family::inkling::metal::grouped_moe_enabled();
+    let tiled_attn = crate::family::inkling::metal::tiled_rel_attn_enabled();
     let dense_mma = crate::kernels::metal::dense_gemm_mma_enabled();
 
     let model_dir = default_inkling_dir();
@@ -2161,9 +2161,9 @@ fn build_populated_needle_corpus(
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let seed_files = [
         "src/family/step/metal_serve.rs",
-        "src/family/step/inkling_metal_prefill.rs",
-        "src/family/step/inkling_metal_decode.rs",
-        "src/family/step/inkling_metal.rs",
+        "src/family/inkling/metal_prefill.rs",
+        "src/family/inkling/metal_decode.rs",
+        "src/family/inkling/metal.rs",
         "src/family/inkling2/cpu_forward.rs",
         "src/family/executor.rs",
         "src/family/session.rs",

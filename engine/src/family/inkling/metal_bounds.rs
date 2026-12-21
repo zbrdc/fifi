@@ -1,6 +1,6 @@
 //! Checked byte-extent and file-slice arithmetic for Metal safetensors projection and decode.
 //!
-//! Shared between [`super::inkling_metal`] and [`super::inkling_metal_decode`] on Apple Silicon
+//! Shared between [`super::metal`] and [`super::metal_decode`] on Apple Silicon
 //! Metal builds and compiled/tested across all host targets so truncated shards or overflowing
 //! dimensions return structured [`EngError::BadRequest`] errors instead of slicing or arithmetic
 //! panics.
