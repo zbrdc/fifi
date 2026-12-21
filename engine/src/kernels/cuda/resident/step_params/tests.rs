@@ -16,8 +16,8 @@ use std::mem::{offset_of, size_of};
 
 use super::{
     ARGMAX_PART_BYTES, ArgmaxCall, MAX_ADVANCE, MAX_LOGITS, OFFSET_KV_LEN, OFFSET_KV_SLOT,
-    OFFSET_POS, OFFSET_STATUS, OFFSET_TOKEN_ID, POS_MAX, RESULT_PAIR_BYTES, ResultPair,
-    STATUS_EXL3_ARITHMETIC, STATUS_INVALID_STEP_STATE, STATUS_NON_FINITE_LOGITS,
+    OFFSET_POS, OFFSET_STATUS, OFFSET_TOKEN_ID, OFFSET_WINNING_LOGIT, POS_MAX, RESULT_PAIR_BYTES,
+    ResultPair, STATUS_EXL3_ARITHMETIC, STATUS_INVALID_STEP_STATE, STATUS_NON_FINITE_LOGITS,
     STATUS_ROUTER_FAULT, STEP_PARAMS_BYTES, StepParams, StepStatus, WORD_MAX, check_n, ensure_rows,
 };
 use crate::EngError;
@@ -244,8 +244,8 @@ impl Fx {
         assert_eq!(after.token_id, want_token, "{case}: token_id ref");
         assert_eq!(after.status, pair.status.0, "{case}: params status");
         assert_eq!(
-            after.pad[0],
-            want_value.to_bits() as i32,
+            after.winning_logit().to_bits(),
+            want_value.to_bits(),
             "{case}: winning logit bits"
         );
         let untouched = |p: &StepParams| (p.pos, p.kv_len, p.kv_slot, p.pad[1], p.pad[2]);
@@ -1067,6 +1067,8 @@ fn step_params_layout_is_pinned() {
             OFFSET_STATUS
         ]
     );
+    assert_eq!(offset_of!(StepParams, pad), OFFSET_WINNING_LOGIT);
+    assert_eq!(OFFSET_WINNING_LOGIT, 20);
     let distinct = StepParams {
         token_id: 0x0403_0201,
         pos: 0x0807_0605,

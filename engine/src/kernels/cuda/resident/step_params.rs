@@ -96,7 +96,8 @@ impl StepParams {
         })
     }
 
-    /// The block as the device holds it: five little-endian words, then 12 zero bytes of padding.
+    /// The block as the device holds it: eight little-endian words (`pad[0]` holds winning logit
+    /// bits after `argmax`).
     pub(crate) fn to_bytes(self) -> [u8; STEP_PARAMS_BYTES] {
         let words = [
             self.token_id,
