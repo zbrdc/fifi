@@ -7933,14 +7933,26 @@ mod tests {
                 );
                 let after = store.report();
                 match expected_path {
-                    moe::ExpertExecPath::MailboxCpuCold => assert!(
-                        after.mailbox_decode_misses_total > before.mailbox_decode_misses_total,
-                        "mailbox tag without a CPU-pool cold answer"
-                    ),
-                    moe::ExpertExecPath::StagedGpu => assert!(
-                        after.physical_reload_bytes_total > before.physical_reload_bytes_total,
-                        "staged tag without a PCIe cold reload"
-                    ),
+                    moe::ExpertExecPath::MailboxCpuCold => {
+                        assert!(
+                            after.mailbox_decode_misses_total > before.mailbox_decode_misses_total,
+                            "mailbox tag without a CPU-pool cold answer"
+                        );
+                        assert_eq!(
+                            after.physical_reload_bytes_total, before.physical_reload_bytes_total,
+                            "mailbox tag with unexpected PCIe cold reload"
+                        );
+                    }
+                    moe::ExpertExecPath::StagedGpu => {
+                        assert!(
+                            after.physical_reload_bytes_total > before.physical_reload_bytes_total,
+                            "staged tag without a PCIe cold reload"
+                        );
+                        assert_eq!(
+                            after.mailbox_decode_misses_total, before.mailbox_decode_misses_total,
+                            "staged tag with unexpected CPU-pool cold answer"
+                        );
+                    }
                     moe::ExpertExecPath::FullGpu => {}
                 }
                 let mut raw = vec![0u8; n * hidden * 4];
