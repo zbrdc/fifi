@@ -1,7 +1,5 @@
 //! Single-token grouped-query attention for Inkling 2 Mini.
 
-use std::collections::VecDeque;
-
 use half::bf16;
 
 use super::{
@@ -22,30 +20,75 @@ const REL_EXTENT: usize = WINDOW as usize;
 const TAPS: usize = CONV_TAPS as usize;
 const EPS: f32 = 1e-6;
 
+const ROW_BYTES: usize = KV_WIDTH * std::mem::size_of::<bf16>();
+
 struct KvRow {
     key: [bf16; KV_WIDTH],
     value: [bf16; KV_WIDTH],
 }
 
+fn write_row(dst: &mut [u8], src: &[bf16; KV_WIDTH]) {
+    let (chunks, _) = dst.as_chunks_mut::<2>();
+    for (out, &val) in chunks.iter_mut().zip(src) {
+        *out = val.to_bits().to_le_bytes();
+    }
+}
+
+fn read_bf16(row: &[u8], idx: usize) -> bf16 {
+    bf16::from_bits(u16::from_le_bytes([row[idx * 2], row[idx * 2 + 1]]))
+}
+
 #[derive(Default)]
 struct VisitCache {
     position: usize,
-    // Contiguous row storage avoids one heap allocation per token row (49,152 -> 48 at 1,025 tok).
-    rows: VecDeque<KvRow>,
+    head: usize,
+    // Row-major LE BF16 [key, value] planes make snapshot export/import pure memcpy.
+    planes: [Vec<u8>; 2],
 }
 
 impl VisitCache {
-    fn previous(&self, local: bool) -> impl Iterator<Item = &KvRow> {
-        self.rows
-            .iter()
-            .skip(usize::from(local && self.rows.len() == REL_EXTENT))
+    fn len(&self) -> usize {
+        self.planes[0].len() / ROW_BYTES
     }
 
-    fn append(&mut self, local: bool, row: KvRow) {
-        if local && self.rows.len() == REL_EXTENT {
-            self.rows.pop_front();
+    fn plane_slices(&self, plane: usize) -> (&[u8], &[u8]) {
+        let split = self.head * ROW_BYTES;
+        (&self.planes[plane][split..], &self.planes[plane][..split])
+    }
+
+    fn previous(&self, local: bool) -> impl Iterator<Item = (&[u8; ROW_BYTES], &[u8; ROW_BYTES])> {
+        let (k0, k1) = self.plane_slices(0);
+        let (v0, v1) = self.plane_slices(1);
+        let skip = usize::from(local && self.len() == REL_EXTENT);
+        k0.as_chunks::<ROW_BYTES>()
+            .0
+            .iter()
+            .chain(k1.as_chunks::<ROW_BYTES>().0)
+            .zip(
+                v0.as_chunks::<ROW_BYTES>()
+                    .0
+                    .iter()
+                    .chain(v1.as_chunks::<ROW_BYTES>().0),
+            )
+            .skip(skip)
+    }
+
+    fn append(&mut self, local: bool, row: &KvRow) {
+        let replace = local && self.len() == REL_EXTENT;
+        let start = if replace {
+            self.head * ROW_BYTES
+        } else {
+            self.planes[0].len()
+        };
+        for (plane, src) in self.planes.iter_mut().zip([&row.key, &row.value]) {
+            if !replace {
+                plane.resize(start + ROW_BYTES, 0);
+            }
+            write_row(&mut plane[start..start + ROW_BYTES], src);
         }
-        self.rows.push_back(row);
+        if replace {
+            self.head = (self.head + 1) % REL_EXTENT;
+        }
         self.position += 1;
     }
 }
@@ -77,22 +120,17 @@ impl InklingAttentionState {
         for (slot, cache) in self.cache.iter().enumerate() {
             let local = is_local(schedule[slot].weight_layer);
             let expected_rows = if local { fed.min(REL_EXTENT) } else { fed };
-            if cache.position != fed || cache.rows.len() != expected_rows {
+            if cache.position != fed || cache.len() != expected_rows {
                 return Err(EngError::BadRequest(format!(
                     "Inkling attention visit {slot} state mismatch (pos={}, rows={}, expected fed={fed}, rows={expected_rows})",
                     cache.position,
-                    cache.rows.len()
+                    cache.len()
                 )));
             }
-            for row in &cache.rows {
-                for &val in &row.key {
-                    out.extend_from_slice(&val.to_bits().to_le_bytes());
-                }
-            }
-            for row in &cache.rows {
-                for &val in &row.value {
-                    out.extend_from_slice(&val.to_bits().to_le_bytes());
-                }
+            for p in 0..2 {
+                let (s0, s1) = cache.plane_slices(p);
+                out.extend_from_slice(s0);
+                out.extend_from_slice(s1);
             }
         }
         Ok(())
@@ -113,13 +151,12 @@ impl InklingAttentionState {
             )));
         }
         let schedule = visits();
-        let row_bytes = KV_WIDTH * std::mem::size_of::<bf16>();
         let mut cursor = 0usize;
         let mut next = Self::default();
         for (slot, cache) in next.cache.iter_mut().enumerate() {
             let local = is_local(schedule[slot].weight_layer);
             let rows = if local { fed.min(REL_EXTENT) } else { fed };
-            let plane_bytes = rows.checked_mul(row_bytes).ok_or_else(|| {
+            let plane_bytes = rows.checked_mul(ROW_BYTES).ok_or_else(|| {
                 EngError::BadRequest("Inkling attention snapshot overflows".into())
             })?;
             let need = plane_bytes.checked_mul(2).ok_or_else(|| {
@@ -134,23 +171,13 @@ impl InklingAttentionState {
                         src.len()
                     ))
                 })?;
-            let (k_chunks, _) = src[cursor..end - plane_bytes].as_chunks::<2>();
-            let (v_chunks, _) = src[end - plane_bytes..end].as_chunks::<2>();
-            cursor = end;
             cache.position = fed;
-            cache.rows = VecDeque::with_capacity(rows);
-            for r in 0..rows {
-                let range = r * KV_WIDTH..(r + 1) * KV_WIDTH;
-                let mut key = [bf16::ZERO; KV_WIDTH];
-                let mut value = [bf16::ZERO; KV_WIDTH];
-                for (dst, &b) in key.iter_mut().zip(&k_chunks[range.clone()]) {
-                    *dst = bf16::from_bits(u16::from_le_bytes(b));
-                }
-                for (dst, &b) in value.iter_mut().zip(&v_chunks[range]) {
-                    *dst = bf16::from_bits(u16::from_le_bytes(b));
-                }
-                cache.rows.push_back(KvRow { key, value });
-            }
+            cache.head = 0;
+            cache.planes = [
+                src[cursor..end - plane_bytes].to_vec(),
+                src[end - plane_bytes..end].to_vec(),
+            ];
+            cursor = end;
         }
         if cursor != src.len() {
             return Err(EngError::BadRequest(format!(
@@ -292,8 +319,13 @@ impl InklingAttentionState {
             }
         }
 
+        let mut cur = [[0u8; ROW_BYTES]; 2];
+        write_row(&mut cur[0], &row.key);
+        write_row(&mut cur[1], &row.value);
         let attended = attend(
-            cache.previous(local).chain(std::iter::once(&row)),
+            cache
+                .previous(local)
+                .chain(std::iter::once((&cur[0], &cur[1]))),
             &q,
             &rel,
             &rel_projection,
@@ -301,7 +333,7 @@ impl InklingAttentionState {
             &sink,
         );
         let output = project("wo_ud.weight", &attended, HIDDEN)?;
-        cache.append(local, row);
+        cache.append(local, &row);
         Ok(output)
     }
 }
@@ -348,7 +380,7 @@ fn clip_heads(rows: &mut [bf16], gamma: Option<&[bf16]>, width: usize, threshold
 // probabilities, followed by the elementwise gate and the per-head sink correction.
 // https://docs.vllm.ai/en/latest/api/vllm/models/inkling2/nvidia/ops/attention/
 fn attend<'a>(
-    rows: impl Iterator<Item = &'a KvRow>,
+    rows: impl Iterator<Item = (&'a [u8; ROW_BYTES], &'a [u8; ROW_BYTES])>,
     query: &[bf16],
     relative: &[bf16],
     rel_projection: &[bf16],
@@ -367,11 +399,11 @@ fn attend<'a>(
         .enumerate()
     {
         let kv_head = head / (QUERY_HEADS / KV_HEADS as usize);
-        let kv_channels = kv_head * HEAD..(kv_head + 1) * HEAD;
+        let kv_base = kv_head * HEAD;
         let rel = &relative[head * REL_DIM..(head + 1) * REL_DIM];
         let sink = sink[head].to_f32();
         let mut max = f32::NEG_INFINITY;
-        for (position, (logit, row)) in logits.iter_mut().zip(&rows).enumerate() {
+        for (position, (logit, (row_key, _))) in logits.iter_mut().zip(&rows).enumerate() {
             let distance = rows.len() - 1 - position;
             let bias = if distance < REL_EXTENT {
                 let raw = rel
@@ -385,19 +417,19 @@ fn attend<'a>(
             };
             let dot: f32 = q
                 .iter()
-                .zip(&row.key[kv_channels.clone()])
-                .map(|(a, b)| a.to_f32() * b.to_f32())
+                .enumerate()
+                .map(|(i, a)| a.to_f32() * read_bf16(*row_key, kv_base + i).to_f32())
                 .sum();
             *logit = dot * scale + bias;
             max = max.max(*logit);
         }
         let mut denominator = 0.0;
-        for (logit, row) in logits.iter().zip(&rows) {
+        for (logit, (_, row_value)) in logits.iter().zip(&rows) {
             let p = (logit - max).exp();
             denominator += p;
             let p = bf16::from_f32(p).to_f32();
-            for (dst, src) in out.iter_mut().zip(&row.value[kv_channels.clone()]) {
-                *dst += p * src.to_f32();
+            for (i, dst) in out.iter_mut().enumerate() {
+                *dst += p * read_bf16(*row_value, kv_base + i).to_f32();
             }
         }
         let lse = max + denominator.ln();
@@ -418,12 +450,11 @@ mod tests {
     #[test]
     fn attention_combines_relative_bias_grouped_heads_and_sink() {
         let make_row = |initial: f32, group: f32| {
-            let mut row = KvRow {
-                key: [bf16::ZERO; KV_WIDTH],
-                value: [bf16::from_f32(initial); KV_WIDTH],
-            };
-            row.value[HEAD..2 * HEAD].fill(bf16::from_f32(group));
-            row
+            let mut value = [bf16::from_f32(initial); KV_WIDTH];
+            value[HEAD..2 * HEAD].fill(bf16::from_f32(group));
+            let mut v = [0u8; ROW_BYTES];
+            write_row(&mut v, &value);
+            ([0u8; ROW_BYTES], v)
         };
         let old = make_row(1.0, 4.0);
         let current = make_row(6.0, 8.0);
@@ -435,7 +466,7 @@ mod tests {
         let gate = [bf16::ZERO; Q_WIDTH];
         let sink = [bf16::ZERO; QUERY_HEADS];
         let output = attend(
-            [&old, &current].into_iter(),
+            [(&old.0, &old.1), (&current.0, &current.1)].into_iter(),
             &q,
             &relative,
             &projection,
@@ -452,15 +483,9 @@ mod tests {
 
     #[test]
     fn full_attention_keeps_old_rows_with_zero_bias_outside_the_relative_extent() {
-        let mut old = KvRow {
-            key: [bf16::ZERO; KV_WIDTH],
-            value: [bf16::ZERO; KV_WIDTH],
-        };
-        old.value[0] = bf16::from_f32(1024.0);
-        let recent = KvRow {
-            key: [bf16::ZERO; KV_WIDTH],
-            value: [bf16::ZERO; KV_WIDTH],
-        };
+        let zero = [0u8; ROW_BYTES];
+        let mut old_vb = zero;
+        old_vb[..2].copy_from_slice(&bf16::from_f32(1024.0).to_bits().to_le_bytes());
         let q = [bf16::ZERO; Q_WIDTH];
         let relative = [bf16::ONE; QUERY_HEADS * REL_DIM];
         let mut projection = [bf16::ZERO; REL_DIM * REL_EXTENT];
@@ -468,7 +493,8 @@ mod tests {
         let gate = [bf16::ZERO; Q_WIDTH];
         let sink = [bf16::ZERO; QUERY_HEADS];
         let output = attend(
-            std::iter::once(&old).chain(std::iter::repeat_n(&recent, REL_EXTENT)),
+            std::iter::once((&zero, &old_vb))
+                .chain(std::iter::repeat_n((&zero, &zero), REL_EXTENT)),
             &q,
             &relative,
             &projection,
@@ -495,7 +521,7 @@ mod tests {
         for position in 0..=REL_EXTENT {
             cache.append(
                 true,
-                KvRow {
+                &KvRow {
                     key: [bf16::ZERO; KV_WIDTH],
                     value: [bf16::from_f32(position as f32); KV_WIDTH],
                 },
@@ -504,9 +530,12 @@ mod tests {
         assert_eq!(cache.position, REL_EXTENT + 1);
         assert_eq!(cache.previous(true).count(), REL_EXTENT - 1);
         assert_eq!(cache.previous(false).count(), REL_EXTENT);
-        assert_eq!(cache.previous(false).next().unwrap().value[0], bf16::ONE);
         assert_eq!(
-            cache.previous(true).next().unwrap().value[0],
+            read_bf16(cache.previous(false).next().unwrap().1, 0),
+            bf16::ONE
+        );
+        assert_eq!(
+            read_bf16(cache.previous(true).next().unwrap().1, 0),
             bf16::from_f32(2.0)
         );
     }
@@ -523,7 +552,7 @@ mod tests {
                 let mut value = [bf16::ZERO; KV_WIDTH];
                 key[0] = bf16::from_bits(((slot as u16) << 8) ^ (pos as u16));
                 value[KV_WIDTH - 1] = bf16::from_f32(pos as f32);
-                cache.append(local, KvRow { key, value });
+                cache.append(local, &KvRow { key, value });
             }
         }
         let mut bytes = Vec::new();
@@ -543,18 +572,11 @@ mod tests {
         restored.import_from(fed, &bytes).unwrap();
         for (slot, (orig, copy)) in state.cache.iter().zip(&restored.cache).enumerate() {
             assert_eq!(copy.position, fed);
-            assert_eq!(copy.rows.len(), orig.rows.len(), "visit {slot}");
-            for (r, (o, c)) in orig.rows.iter().zip(&copy.rows).enumerate() {
-                assert_eq!(
-                    o.key.map(bf16::to_bits),
-                    c.key.map(bf16::to_bits),
-                    "visit {slot} row {r} key"
-                );
-                assert_eq!(
-                    o.value.map(bf16::to_bits),
-                    c.value.map(bf16::to_bits),
-                    "visit {slot} row {r} value"
-                );
+            assert_eq!(copy.len(), orig.len(), "visit {slot}");
+            assert_eq!(copy.head, 0, "visit {slot}");
+            for p in 0..2 {
+                let (o0, o1) = orig.plane_slices(p);
+                assert_eq!(copy.planes[p], [o0, o1].concat(), "visit {slot} plane {p}");
             }
         }
         assert!(
