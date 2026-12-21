@@ -1159,7 +1159,7 @@ fn start_muse_glimmer(
             max_tensor_bytes: 8 << 30,
         };
         let checkpoint_path = file.clone();
-        let (engine, context_limit) = crate::family::qwen::cuda::serve::start_muse_glimmer(
+        let (engine, context_limit) = crate::family::step::loop_step::serve::start_muse_glimmer(
             file,
             limits,
             ready_note,
@@ -1270,7 +1270,7 @@ fn start_flint(
                 max_tensor_bytes: 8 << 30,
             };
             let checkpoint_path = file.clone();
-            let (engine, context_limit) = crate::family::qwen::cuda::serve::start_flint(
+            let (engine, context_limit) = crate::family::step::loop_step::serve::start_flint(
                 file,
                 limits,
                 ready_note,

@@ -1021,7 +1021,7 @@ mod tests {
     ///
     /// Run with the receipted Qwen3.6 Q4_K_M checkpoint and the explicit form:
     /// `LINEAGE_STEP_GGUF=<...> FIFI_STEP_KV_FORMAT=q8 <test binary> --exact
-    /// family::qwen::cuda::serve::tests::the_served_startup_gets_the_explicit_compact_form`.
+    /// family::step::loop_step::serve::tests::the_served_startup_gets_the_explicit_compact_form`.
     /// Before the correction `load_card_step` asked the shared policy with no device record, so
     /// this load refused for want of device facts. The same request without a device record still
     /// refuses.

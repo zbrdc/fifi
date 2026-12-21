@@ -2,7 +2,7 @@
 //! and recipe-driven GGUF `LoopStep` serving helpers (`PooledSessions` + `SerialDecode` +
 //! `SessionPark` + `HostStoreDisk`).
 //!
-//! Previously lived inside `family::qwen::cuda::serve` and `family::qwen::cuda::step`; placing the
+//! Previously lived inside `family::step::loop_step::serve` and `family::step::loop_step::step`; placing the
 //! shared `CardDevice` and `LoopStep` helpers under `family::step` provides one authoritative
 //! card-serving seam for any model whose layer recipe targets `LoopStep`, while model-specific
 //! startup and precision policy stay in each family module.
@@ -13,7 +13,7 @@ use crate::EngError;
 use crate::family::{
     mem::resource_ledger::{PooledKvBackingSummary, ResourceLedger},
     project::Projector,
-    qwen::cuda::step::{LoopPart, LoopPrefixPath, LoopStep},
+    step::loop_step::step::{LoopPart, LoopPrefixPath, LoopStep},
     sampler::Sampler,
     session::{Kept, StoreLimits},
     session_park::SingleEngineGuard,
@@ -362,7 +362,7 @@ impl PooledDeviceStep for CardDevice {
     }
 
     fn for_each_part_cow_block(&self, part: &LoopPart, f: &mut dyn FnMut(u32)) {
-        crate::family::qwen::cuda::step::LoopStep::for_each_part_cow_block(part, f);
+        crate::family::step::loop_step::step::LoopStep::for_each_part_cow_block(part, f);
     }
 
     fn owned_kv_backing_summary(

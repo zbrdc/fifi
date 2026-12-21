@@ -877,7 +877,7 @@ fn disk_plan(settings: &Q36Settings) -> Result<crate::family::kv_disk::Plan, Eng
 /// Whether a shared start of `settings` hosts its sessions in the pooled card step, the shared
 /// path whose prefix store has a disk tier behind it.
 fn shared_step_pools(settings: &Q36Settings, device_first: bool) -> bool {
-    crate::family::qwen::cuda::serve::pools_sessions(
+    crate::family::step::loop_step::serve::pools_sessions(
         session_plan(settings, device_first),
         crate::family::step::spec_host::dflash2_requested(),
     )
@@ -919,7 +919,7 @@ pub(crate) fn shared_step_unsupported_reasons(
     }
     if settings.max_seqs_set
         && settings.max_seqs > 1
-        && !crate::family::qwen::cuda::step::step_pooled_sessions_from_env()
+        && !crate::family::step::loop_step::step::step_pooled_sessions_from_env()
     {
         reasons.push("multi-sequence batching (max_seqs > 1)");
     }
@@ -1089,7 +1089,7 @@ pub(crate) fn start_shared_step(
         settings.prefix_reuse,
         settings.prefix_store_entries,
     );
-    let (engine, admitted) = crate::family::qwen::cuda::serve::start_with_sessions(
+    let (engine, admitted) = crate::family::step::loop_step::serve::start_with_sessions(
         gguf,
         limits,
         ready_note,
@@ -3662,7 +3662,7 @@ mod disk_routing_tests {
 
     #[test]
     fn dflash2_and_a_single_session_never_pool() {
-        use crate::family::qwen::cuda::serve::pools_sessions;
+        use crate::family::step::loop_step::serve::pools_sessions;
         assert!(
             !pools_sessions(Some(8), true),
             "DFlash2 runs the single-session executor"

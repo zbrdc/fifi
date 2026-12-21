@@ -787,7 +787,7 @@ mod tests {
 mod cuda_tests {
     use super::*;
     use crate::family::project::cuda::{CudaWeights, served_admission};
-    use crate::family::qwen::cuda::step::LoopStep;
+    use crate::family::step::loop_step::step::LoopStep;
     use crate::family::qwen::recipe::tensors;
     use crate::family::step::card_device::{CardDevice, embed_table_keep_free};
     use crate::family::step::expert_store::{

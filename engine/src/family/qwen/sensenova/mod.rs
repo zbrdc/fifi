@@ -210,8 +210,8 @@ impl LoopPlan {
 
     /// The routing of the two-stream range, as the step's site takes it.
     #[cfg(feature = "native-cuda")]
-    pub(crate) fn routing(&self) -> crate::family::qwen::cuda::step::Routing {
-        crate::family::qwen::cuda::step::Routing {
+    pub(crate) fn routing(&self) -> crate::family::step::loop_step::step::Routing {
+        crate::family::step::loop_step::step::Routing {
             pre_scale: self.mhc_pre_scale,
             iterations: self.mhc_iterations,
             fixed_identity: self.mhc_fixed_identity,

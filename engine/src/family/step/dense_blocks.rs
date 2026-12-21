@@ -1264,7 +1264,7 @@ mod tests {
 mod native_cuda_tests {
     use super::*;
     use crate::family::project::Projector;
-    use crate::family::qwen::cuda::step::{LoopStep, looped};
+    use crate::family::step::loop_step::step::{LoopStep, looped};
     use crate::family::qwen::sensenova::weights::LoopWeights;
     use crate::kernels::cuda::{CudaContext, device_present};
     use crate::weights::{GgufLimits, GgufWeights};

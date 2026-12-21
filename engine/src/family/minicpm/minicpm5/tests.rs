@@ -1568,7 +1568,7 @@ mod device {
     use super::*;
     use crate::family::executor::GenerationState;
     use crate::family::project::cuda::CudaWeights;
-    use crate::family::qwen::cuda::step::LoopStep;
+    use crate::family::step::loop_step::step::LoopStep;
     use crate::family::session::{DecodeSession, Limits, TokenStepper};
     use crate::family::step::moe::scratch_word_error;
     use crate::family::step::recipe::Layer;
@@ -2129,7 +2129,7 @@ mod device {
             full_prompt.len()
         );
 
-        let read_logits = |step: &crate::family::qwen::cuda::step::LoopStep<'_>| -> Vec<f32> {
+        let read_logits = |step: &crate::family::step::loop_step::step::LoopStep<'_>| -> Vec<f32> {
             let buf = step.logits_row();
             let mut bytes = vec![0u8; buf.bytes()];
             buf.read_at(step.stream(), 0, &mut bytes).unwrap();

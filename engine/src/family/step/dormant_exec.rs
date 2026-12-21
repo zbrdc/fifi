@@ -858,7 +858,7 @@ struct ExecSessionState {
     pending_running_reset: bool,
 }
 
-/// RAII ownership handle tying one [`crate::family::qwen::cuda::step::sessions::LoopPart`]
+/// RAII ownership handle tying one [`crate::family::step::loop_step::step::sessions::LoopPart`]
 /// sequence to its per-session dormant tracker and prefix chain so dropping a part (cancel,
 /// trim, eviction, or shutdown) always releases unshared cold-tier blocks.
 pub(crate) struct DormantSessionGuard {

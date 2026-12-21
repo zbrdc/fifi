@@ -491,7 +491,7 @@ mod cuda {
         }
     }
 
-    /// Shared GPU CoW KV8 block pool state owned by a [`crate::family::qwen::cuda::step::LoopStep`].
+    /// Shared GPU CoW KV8 block pool state owned by a [`crate::family::step::loop_step::step::LoopStep`].
     pub(crate) struct StepCowPool {
         pool: Rc<RefCell<GpuKvBlockPool>>,
         ns: RefCell<ScopedCausalNamespace>,
