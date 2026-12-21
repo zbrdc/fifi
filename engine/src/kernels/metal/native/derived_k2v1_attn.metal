@@ -487,16 +487,16 @@ struct DerivedK2v1GqaParams {
   float scale;
 };
 
-template <uint kTileG>
+template <uint kTileG, uint kDimMax = kMaxDim>
 struct GqaSmem {
-  float w_k[kTileG][kMaxDim];
-  float u_warp[kWarps][kMaxDim];
-  float off_k[kMaxDim];
-  float off_v[kMaxDim];
-  uint meta_k[kMaxDim];
-  uint meta_v[kMaxDim];
-  uchar bits_k[kMaxDim];
-  uchar bits_v[kMaxDim];
+  float w_k[kTileG][kDimMax];
+  float u_warp[kWarps][kDimMax];
+  float off_k[kDimMax];
+  float off_v[kDimMax];
+  uint meta_k[kDimMax];
+  uint meta_v[kDimMax];
+  uchar bits_k[kDimMax];
+  uchar bits_v[kDimMax];
   uint k_warp_sum[kWarps];
   uint v_warp_sum[kWarps];
   uint k_warp_base[kWarps];
@@ -517,7 +517,7 @@ struct GqaSmem {
   uint bad_lanes[kWarps];
 };
 
-template <uint kTileG, bool kExactK2V1 = false>
+template <uint kTileG, bool kExactK2V1 = false, uint kDimMax = kMaxDim>
 static inline void derived_k2v1_attn_gqa_impl(
     device const float *q,
     device const uint *k_packed,
@@ -531,13 +531,20 @@ static inline void derived_k2v1_attn_gqa_impl(
     device float *out_v,
     device atomic_uint *status,
     constant DerivedK2v1GqaParams &p,
-    threadgroup GqaSmem<kTileG> &sm,
+    threadgroup GqaSmem<kTileG, kDimMax> &sm,
     uint3 tg_id,
     uint tid) {
   const uint split = tg_id.x;
   const uint g_base = tg_id.y * kTileG;
   const uint page = tg_id.z;
+  constexpr uint kStepsMax = kDimMax / kWarp;
   if (page >= p.n_pages) {
+    return;
+  }
+  if (p.head_dim > kDimMax) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+    }
     return;
   }
   const uint g_cnt = min(p.gqa_group - g_base, kTileG);
@@ -565,14 +572,14 @@ static inline void derived_k2v1_attn_gqa_impl(
   out_v += page_ml_base * size_t(D);
 
   // w_k is dead once Phase 1 completes and is reused as shifted_v in Phase 2 (zero extra bytes).
-  threadgroup float (&w_k)[kTileG][kMaxDim] = sm.w_k;
-  threadgroup float (&u_warp)[kWarps][kMaxDim] = sm.u_warp;
-  threadgroup float (&off_k)[kMaxDim] = sm.off_k;
-  threadgroup float (&off_v)[kMaxDim] = sm.off_v;
-  threadgroup uint (&meta_k)[kMaxDim] = sm.meta_k;
-  threadgroup uint (&meta_v)[kMaxDim] = sm.meta_v;
-  threadgroup uchar (&bits_k)[kMaxDim] = sm.bits_k;
-  threadgroup uchar (&bits_v)[kMaxDim] = sm.bits_v;
+  threadgroup float (&w_k)[kTileG][kDimMax] = sm.w_k;
+  threadgroup float (&u_warp)[kWarps][kDimMax] = sm.u_warp;
+  threadgroup float (&off_k)[kDimMax] = sm.off_k;
+  threadgroup float (&off_v)[kDimMax] = sm.off_v;
+  threadgroup uint (&meta_k)[kDimMax] = sm.meta_k;
+  threadgroup uint (&meta_v)[kDimMax] = sm.meta_v;
+  threadgroup uchar (&bits_k)[kDimMax] = sm.bits_k;
+  threadgroup uchar (&bits_v)[kDimMax] = sm.bits_v;
   threadgroup uint (&k_warp_sum)[kWarps] = sm.k_warp_sum;
   threadgroup uint (&v_warp_sum)[kWarps] = sm.v_warp_sum;
   threadgroup uint (&k_warp_base)[kWarps] = sm.k_warp_base;
@@ -791,14 +798,14 @@ static inline void derived_k2v1_attn_gqa_impl(
   float m_cur[kTileG];
   float l_cur[kTileG];
   float pg_sum[kTileG];
-  float u_acc[kTileG][kMaxSteps];
+  float u_acc[kTileG][kStepsMax];
 #pragma unroll
   for (uint g = 0u; g < kTileG; ++g) {
     m_cur[g] = -INFINITY;
     l_cur[g] = 0.0f;
     pg_sum[g] = 0.0f;
 #pragma unroll
-    for (uint s = 0u; s < kMaxSteps; ++s) {
+    for (uint s = 0u; s < kStepsMax; ++s) {
       u_acc[g][s] = 0.0f;
     }
   }
@@ -918,7 +925,7 @@ static inline void derived_k2v1_attn_gqa_impl(
                 l_cur[g] *= alpha;
                 pg_sum[g] *= alpha;
 #pragma unroll
-                for (uint s = 0u; s < kMaxSteps; ++s) {
+                for (uint s = 0u; s < kStepsMax; ++s) {
                   u_acc[g][s] *= alpha;
                 }
                 m_cur[g] = m_quad;
@@ -947,7 +954,7 @@ static inline void derived_k2v1_attn_gqa_impl(
         }
         if (bad != 0) break;
 
-        for (uint s = 0u; s < kMaxSteps; ++s) {
+        for (uint s = 0u; s < kStepsMax; ++s) {
           if (s < steps) {
             const bool on0 = (vrq[s] & v_bit) != 0u;
             const bool on1 = (vr1[s] & v_bit) != 0u;
@@ -1067,7 +1074,7 @@ static inline void derived_k2v1_attn_gqa_impl(
               l_cur[g] *= alpha;
               pg_sum[g] *= alpha;
 #pragma unroll
-              for (uint s = 0u; s < kMaxSteps; ++s) {
+              for (uint s = 0u; s < kStepsMax; ++s) {
                 u_acc[g][s] *= alpha;
               }
               m_cur[g] = m_pair;
@@ -1089,7 +1096,7 @@ static inline void derived_k2v1_attn_gqa_impl(
       if (bad != 0) break;
 
       if (v_fast1) {
-        for (uint s = 0u; s < kMaxSteps; ++s) {
+        for (uint s = 0u; s < kStepsMax; ++s) {
           if (s < steps) {
             const bool on0 = (vr[s] & v_bit) != 0u;
             const bool on1 = (vr1[s] & v_bit) != 0u;
@@ -1100,7 +1107,7 @@ static inline void derived_k2v1_attn_gqa_impl(
           }
         }
       } else if (v_fast4) {
-        for (uint s = 0u; s < kMaxSteps; ++s) {
+        for (uint s = 0u; s < kStepsMax; ++s) {
           if (s < steps) {
             const uint vidx4 = (s << 2u) + lane_div8;
             const float uf0 = float((vr[vidx4] >> shift4) & 0xfu);
@@ -1114,7 +1121,7 @@ static inline void derived_k2v1_attn_gqa_impl(
       } else if (v_warp) {
         const uint vw0 = (lane < v_gain_word) ? vr[lane] : 0u;
         const uint vw1 = (lane < v_gain_word) ? vr1[lane] : 0u;
-        for (uint s = 0u; s < kMaxSteps; ++s) {
+        for (uint s = 0u; s < kStepsMax; ++s) {
           if (s < v_steps) {
             const uint c = s * kWarp + lane;
             const uint vm = meta_v[c];
@@ -1127,7 +1134,7 @@ static inline void derived_k2v1_attn_gqa_impl(
           }
         }
       } else {
-        for (uint s = 0u; s < kMaxSteps; ++s) {
+        for (uint s = 0u; s < kStepsMax; ++s) {
           if (s < v_steps) {
             const uint c = s * kWarp + lane;
             const uint vm = meta_v[c];
@@ -1195,7 +1202,7 @@ static inline void derived_k2v1_attn_gqa_impl(
                 l_cur[g] *= alpha;
                 pg_sum[g] *= alpha;
 #pragma unroll
-                for (uint s = 0u; s < kMaxSteps; ++s) {
+                for (uint s = 0u; s < kStepsMax; ++s) {
                   u_acc[g][s] *= alpha;
                 }
                 m_cur[g] = logit_l2;
@@ -1214,7 +1221,7 @@ static inline void derived_k2v1_attn_gqa_impl(
         }
         if (bad == 0) {
           if (v_fast1) {
-            for (uint s = 0u; s < kMaxSteps; ++s) {
+            for (uint s = 0u; s < kStepsMax; ++s) {
               if (s < steps) {
                 const bool on = (vr[s] & v_bit) != 0u;
 #pragma unroll
@@ -1224,7 +1231,7 @@ static inline void derived_k2v1_attn_gqa_impl(
               }
             }
           } else if (v_fast4) {
-            for (uint s = 0u; s < kMaxSteps; ++s) {
+            for (uint s = 0u; s < kStepsMax; ++s) {
               if (s < steps) {
                 const float uf = float((vr[(s << 2u) + lane_div8] >> shift4) & 0xfu);
 #pragma unroll
@@ -1234,7 +1241,7 @@ static inline void derived_k2v1_attn_gqa_impl(
               }
             }
           } else {
-            for (uint s = 0u; s < kMaxSteps; ++s) {
+            for (uint s = 0u; s < kStepsMax; ++s) {
               if (s < v_steps) {
                 const uint c = s * kWarp + lane;
                 const float uf = float(read_code_meta(vr, meta_v[c]));
@@ -1307,7 +1314,7 @@ static inline void derived_k2v1_attn_gqa_impl(
               l_cur[g] *= alpha;
               pg_sum[g] *= alpha;
 #pragma unroll
-              for (uint s = 0u; s < kMaxSteps; ++s) {
+              for (uint s = 0u; s < kStepsMax; ++s) {
                 u_acc[g][s] *= alpha;
               }
               m_cur[g] = logit;
@@ -1329,7 +1336,7 @@ static inline void derived_k2v1_attn_gqa_impl(
       // Keep outer s loop rolled to match the empirically faster v1 instruction footprint
       // (135.48 us / 495.35 GB/s F16-eq vs 155.43 us / 431.75 GB/s with s unrolled).
       if (v_all_b1 != 0u && v_active == D) {
-        for (uint s = 0u; s < kMaxSteps; ++s) {
+        for (uint s = 0u; s < kStepsMax; ++s) {
           if (s < steps) {
             const uint c = s * kWarp + lane;
             if (((vr[c >> 5u] >> (c & 31u)) & 1u) != 0u) {
@@ -1341,7 +1348,7 @@ static inline void derived_k2v1_attn_gqa_impl(
           }
         }
       } else {
-        for (uint s = 0u; s < kMaxSteps; ++s) {
+        for (uint s = 0u; s < kStepsMax; ++s) {
           if (s < v_steps) {
             const uint c = s * kWarp + lane;
             const float uf = float(read_code_meta(vr, meta_v[c]));
@@ -1371,7 +1378,7 @@ static inline void derived_k2v1_attn_gqa_impl(
         wpg[warp] = pg_sum[g];
       }
 #pragma unroll
-      for (uint s = 0u; s < kMaxSteps; ++s) {
+      for (uint s = 0u; s < kStepsMax; ++s) {
         if (s < steps) {
           u_warp[warp][s * kWarp + lane] = u_acc[g][s];
         }
@@ -1595,6 +1602,126 @@ kernel void derived_k2v1_attn_gqa8_exact(device const float *q [[buffer(0)]],
   threadgroup GqaSmem<8u> sm;
   derived_k2v1_attn_gqa_impl<8u, true>(q, k_packed, k_inv8, k_aux, v_packed, v_inv8, v_aux, out_m,
                                        out_l, out_v, status, p, sm, tg_id, tid);
+}
+
+kernel void derived_k2v1_attn_gqa2_d128(device const float *q [[buffer(0)]],
+                                             device const uint *k_packed [[buffer(1)]],
+                                             device const int8_t *k_inv8 [[buffer(2)]],
+                                             device const float *k_aux [[buffer(3)]],
+                                             device const uint *v_packed [[buffer(4)]],
+                                             device const int8_t *v_inv8 [[buffer(5)]],
+                                             device const float *v_aux [[buffer(6)]],
+                                             device float *out_m [[buffer(7)]],
+                                             device float *out_l [[buffer(8)]],
+                                             device float *out_v [[buffer(9)]],
+                                             device atomic_uint *status [[buffer(10)]],
+                                             constant DerivedK2v1GqaParams &p [[buffer(11)]],
+                                             uint3 tg_id [[threadgroup_position_in_grid]],
+                                             uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup GqaSmem<2u, 128u> sm;
+  derived_k2v1_attn_gqa_impl<2u, false, 128u>(q, k_packed, k_inv8, k_aux, v_packed, v_inv8,
+                                                  v_aux, out_m, out_l, out_v, status, p, sm, tg_id,
+                                                  tid);
+}
+
+kernel void derived_k2v1_attn_gqa2_exact_d128(device const float *q [[buffer(0)]],
+                                             device const uint *k_packed [[buffer(1)]],
+                                             device const int8_t *k_inv8 [[buffer(2)]],
+                                             device const float *k_aux [[buffer(3)]],
+                                             device const uint *v_packed [[buffer(4)]],
+                                             device const int8_t *v_inv8 [[buffer(5)]],
+                                             device const float *v_aux [[buffer(6)]],
+                                             device float *out_m [[buffer(7)]],
+                                             device float *out_l [[buffer(8)]],
+                                             device float *out_v [[buffer(9)]],
+                                             device atomic_uint *status [[buffer(10)]],
+                                             constant DerivedK2v1GqaParams &p [[buffer(11)]],
+                                             uint3 tg_id [[threadgroup_position_in_grid]],
+                                             uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup GqaSmem<2u, 128u> sm;
+  derived_k2v1_attn_gqa_impl<2u, true, 128u>(q, k_packed, k_inv8, k_aux, v_packed, v_inv8,
+                                                  v_aux, out_m, out_l, out_v, status, p, sm, tg_id,
+                                                  tid);
+}
+
+kernel void derived_k2v1_attn_gqa4_d128(device const float *q [[buffer(0)]],
+                                             device const uint *k_packed [[buffer(1)]],
+                                             device const int8_t *k_inv8 [[buffer(2)]],
+                                             device const float *k_aux [[buffer(3)]],
+                                             device const uint *v_packed [[buffer(4)]],
+                                             device const int8_t *v_inv8 [[buffer(5)]],
+                                             device const float *v_aux [[buffer(6)]],
+                                             device float *out_m [[buffer(7)]],
+                                             device float *out_l [[buffer(8)]],
+                                             device float *out_v [[buffer(9)]],
+                                             device atomic_uint *status [[buffer(10)]],
+                                             constant DerivedK2v1GqaParams &p [[buffer(11)]],
+                                             uint3 tg_id [[threadgroup_position_in_grid]],
+                                             uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup GqaSmem<4u, 128u> sm;
+  derived_k2v1_attn_gqa_impl<4u, false, 128u>(q, k_packed, k_inv8, k_aux, v_packed, v_inv8,
+                                                  v_aux, out_m, out_l, out_v, status, p, sm, tg_id,
+                                                  tid);
+}
+
+kernel void derived_k2v1_attn_gqa4_exact_d128(device const float *q [[buffer(0)]],
+                                             device const uint *k_packed [[buffer(1)]],
+                                             device const int8_t *k_inv8 [[buffer(2)]],
+                                             device const float *k_aux [[buffer(3)]],
+                                             device const uint *v_packed [[buffer(4)]],
+                                             device const int8_t *v_inv8 [[buffer(5)]],
+                                             device const float *v_aux [[buffer(6)]],
+                                             device float *out_m [[buffer(7)]],
+                                             device float *out_l [[buffer(8)]],
+                                             device float *out_v [[buffer(9)]],
+                                             device atomic_uint *status [[buffer(10)]],
+                                             constant DerivedK2v1GqaParams &p [[buffer(11)]],
+                                             uint3 tg_id [[threadgroup_position_in_grid]],
+                                             uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup GqaSmem<4u, 128u> sm;
+  derived_k2v1_attn_gqa_impl<4u, true, 128u>(q, k_packed, k_inv8, k_aux, v_packed, v_inv8,
+                                                  v_aux, out_m, out_l, out_v, status, p, sm, tg_id,
+                                                  tid);
+}
+
+kernel void derived_k2v1_attn_gqa8_d128(device const float *q [[buffer(0)]],
+                                             device const uint *k_packed [[buffer(1)]],
+                                             device const int8_t *k_inv8 [[buffer(2)]],
+                                             device const float *k_aux [[buffer(3)]],
+                                             device const uint *v_packed [[buffer(4)]],
+                                             device const int8_t *v_inv8 [[buffer(5)]],
+                                             device const float *v_aux [[buffer(6)]],
+                                             device float *out_m [[buffer(7)]],
+                                             device float *out_l [[buffer(8)]],
+                                             device float *out_v [[buffer(9)]],
+                                             device atomic_uint *status [[buffer(10)]],
+                                             constant DerivedK2v1GqaParams &p [[buffer(11)]],
+                                             uint3 tg_id [[threadgroup_position_in_grid]],
+                                             uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup GqaSmem<8u, 128u> sm;
+  derived_k2v1_attn_gqa_impl<8u, false, 128u>(q, k_packed, k_inv8, k_aux, v_packed, v_inv8,
+                                                  v_aux, out_m, out_l, out_v, status, p, sm, tg_id,
+                                                  tid);
+}
+
+kernel void derived_k2v1_attn_gqa8_exact_d128(device const float *q [[buffer(0)]],
+                                             device const uint *k_packed [[buffer(1)]],
+                                             device const int8_t *k_inv8 [[buffer(2)]],
+                                             device const float *k_aux [[buffer(3)]],
+                                             device const uint *v_packed [[buffer(4)]],
+                                             device const int8_t *v_inv8 [[buffer(5)]],
+                                             device const float *v_aux [[buffer(6)]],
+                                             device float *out_m [[buffer(7)]],
+                                             device float *out_l [[buffer(8)]],
+                                             device float *out_v [[buffer(9)]],
+                                             device atomic_uint *status [[buffer(10)]],
+                                             constant DerivedK2v1GqaParams &p [[buffer(11)]],
+                                             uint3 tg_id [[threadgroup_position_in_grid]],
+                                             uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup GqaSmem<8u, 128u> sm;
+  derived_k2v1_attn_gqa_impl<8u, true, 128u>(q, k_packed, k_inv8, k_aux, v_packed, v_inv8,
+                                                  v_aux, out_m, out_l, out_v, status, p, sm, tg_id,
+                                                  tid);
 }
 
 struct DerivedK2v1MergeParams {

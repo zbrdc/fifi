@@ -29,6 +29,12 @@ const KERNEL_GQA8: &str = "derived_k2v1_attn_gqa8";
 const KERNEL_GQA2_EXACT: &str = "derived_k2v1_attn_gqa2_exact";
 const KERNEL_GQA4_EXACT: &str = "derived_k2v1_attn_gqa4_exact";
 const KERNEL_GQA8_EXACT: &str = "derived_k2v1_attn_gqa8_exact";
+const KERNEL_GQA2_D128: &str = "derived_k2v1_attn_gqa2_d128";
+const KERNEL_GQA4_D128: &str = "derived_k2v1_attn_gqa4_d128";
+const KERNEL_GQA8_D128: &str = "derived_k2v1_attn_gqa8_d128";
+const KERNEL_GQA2_EXACT_D128: &str = "derived_k2v1_attn_gqa2_exact_d128";
+const KERNEL_GQA4_EXACT_D128: &str = "derived_k2v1_attn_gqa4_exact_d128";
+const KERNEL_GQA8_EXACT_D128: &str = "derived_k2v1_attn_gqa8_exact_d128";
 const KERNEL_MERGE: &str = "derived_k2v1_merge";
 
 pub(crate) const MIN_HEAD_DIM: usize = 32;
@@ -47,6 +53,13 @@ pub(crate) const TARGET_MULTIPAGE_TGS: usize = 256;
 /// [`recommended_splits_for_pages`].
 pub(crate) fn recommended_tile_g(n_splits: usize) -> usize {
     if n_splits <= 24 { 2 } else { 4 }
+}
+
+/// Selects the measured optimal `tile_g` for full-layer (`256`-page) multi-page 3-D dispatch on
+/// Apple Silicon: `2` for `head_dim > 128` (cuts live registers from `u_acc`, measured `1.08x`
+/// faster bit-exact) and `4` for `head_dim <= 128` (uses the `kDimMax=128` specialization).
+pub(crate) fn recommended_multipage_tile_g(head_dim: usize) -> usize {
+    if head_dim > 128 { 2 } else { 4 }
 }
 
 /// Computes the split count keeping `n_pages * ceil(gqa_group / tile_g) * n_splits` near
@@ -364,6 +377,38 @@ impl MetalContext {
         frame.drain()
     }
 
+    /// Encodes and drains one dispatch of a named kernel from `SOURCE` (used by parity tests
+    /// comparing `d128` specialization against `d256` and verifying `d128` rejects `head_dim=256`).
+    #[cfg(test)]
+    pub(crate) fn derived_k2v1_attn_gqa_named_kernel(
+        &self,
+        kname: &'static str,
+        attn: DerivedK2v1GqaCall<'_>,
+        tile_g: usize,
+        n_pages: usize,
+        table_shared: bool,
+    ) -> Result<(), EngError> {
+        let mut frame = self.frame_of(1);
+        let shared = frame.shared();
+        let (bindings, p) = plan_gqa_call(shared, &attn, n_pages, table_shared)?;
+        let kernel = shared.kernel(kname, SOURCE)?;
+        let mut bytes = [0u8; 36];
+        bytes[0..4].copy_from_slice(&p.head_dim.to_le_bytes());
+        bytes[4..8].copy_from_slice(&p.rows.to_le_bytes());
+        bytes[8..12].copy_from_slice(&p.k_row_words.to_le_bytes());
+        bytes[12..16].copy_from_slice(&p.v_row_words.to_le_bytes());
+        bytes[16..20].copy_from_slice(&p.n_splits.to_le_bytes());
+        bytes[20..24].copy_from_slice(&p.gqa_group.to_le_bytes());
+        bytes[24..28].copy_from_slice(&p.n_pages.to_le_bytes());
+        bytes[28..32].copy_from_slice(&p.table_shared.to_le_bytes());
+        bytes[32..36].copy_from_slice(&p.scale.to_le_bytes());
+        let g_tiles = (p.gqa_group as usize).div_ceil(tile_g);
+        let grid: Grid = [p.n_splits as usize * THREADS, g_tiles, n_pages];
+        frame.encode(&kernel, &bindings, &bytes, grid, [THREADS, 1, 1], 1)?;
+        let _ = frame.drain()?;
+        Ok(())
+    }
+
     /// Runs `repeats` sequences of `attns.len()` GQA page dispatches followed by one `merge`.
     #[cfg(test)]
     pub(crate) fn derived_k2v1_attn_gqa_multipage_merged_timed(
@@ -435,17 +480,23 @@ impl Frame {
         table_shared: bool,
         exact_k2v1: bool,
     ) -> Result<(), EngError> {
-        let kname = match (tile_g, exact_k2v1) {
-            (2, false) => KERNEL_GQA2,
-            (4, false) => KERNEL_GQA4,
-            (8, false) => KERNEL_GQA8,
-            (2, true) => KERNEL_GQA2_EXACT,
-            (4, true) => KERNEL_GQA4_EXACT,
-            (8, true) => KERNEL_GQA8_EXACT,
-            _ => return Err(rule("tile_g must be 2, 4, or 8")),
-        };
         let shared = self.shared();
         let (bindings, p) = plan_gqa_call(shared, &call, n_pages, table_shared)?;
+        let kname = match (tile_g, exact_k2v1, p.head_dim <= 128) {
+            (2, false, false) => KERNEL_GQA2,
+            (4, false, false) => KERNEL_GQA4,
+            (8, false, false) => KERNEL_GQA8,
+            (2, true, false) => KERNEL_GQA2_EXACT,
+            (4, true, false) => KERNEL_GQA4_EXACT,
+            (8, true, false) => KERNEL_GQA8_EXACT,
+            (2, false, true) => KERNEL_GQA2_D128,
+            (4, false, true) => KERNEL_GQA4_D128,
+            (8, false, true) => KERNEL_GQA8_D128,
+            (2, true, true) => KERNEL_GQA2_EXACT_D128,
+            (4, true, true) => KERNEL_GQA4_EXACT_D128,
+            (8, true, true) => KERNEL_GQA8_EXACT_D128,
+            _ => return Err(rule("tile_g must be 2, 4, or 8")),
+        };
         let kernel = shared.kernel(kname, SOURCE)?;
         let mut bytes = [0u8; 36];
         bytes[0..4].copy_from_slice(&p.head_dim.to_le_bytes());

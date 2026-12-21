@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use super::{
     DerivedK2v1Call, DerivedK2v1GqaCall, DerivedK2v1GqaShape, DerivedK2v1MergeCall,
-    DerivedK2v1MergeShape, DerivedK2v1Shape, recommended_tile_g,
+    DerivedK2v1MergeShape, DerivedK2v1Shape, KERNEL_GQA4, KERNEL_GQA4_D128, KERNEL_GQA4_EXACT,
+    KERNEL_GQA4_EXACT_D128, recommended_multipage_tile_g, recommended_tile_g,
 };
 use crate::family::mem::quota::Quota;
 use crate::family::step::derived_attention::fast_linear::{
@@ -2813,4 +2814,148 @@ fn metal_derived_page_batch_e2e_k2v1_k2v4_k4v4() {
             "({kb},{vb}) Metal DerivedPageBatch drift vs f32 attend_kernel: {worst_kern:.3e}"
         );
     }
+}
+
+#[test]
+fn metal_derived_k2v1_d128_matches_d256_bitwise_and_refuses_d256() {
+    assert_eq!(recommended_multipage_tile_g(256), 2);
+    assert_eq!(recommended_multipage_tile_g(128), 4);
+    assert_eq!(recommended_multipage_tile_g(64), 4);
+
+    let rig = Rig::new();
+    let (hd, gqa, rows, splits) = (128usize, 8usize, 64usize, 2usize);
+    let k_rw = (hd * 2) / 32;
+    let v_rw = hd / 32 + 1;
+    let kp: Vec<u32> = (0..rows * k_rw)
+        .map(|i| 0x1b4e_2d93u32.wrapping_mul(i as u32 + 1))
+        .collect();
+    let mut vp = vec![0u32; rows * v_rw];
+    for r in 0..rows {
+        for w in 0..(v_rw - 1) {
+            vp[r * v_rw + w] = 0xa53c_91f7u32.wrapping_mul((r * 7 + w + 1) as u32);
+        }
+        vp[r * v_rw + (v_rw - 1)] = 0x3c00;
+    }
+    let k_inv8: Vec<i8> = (0..hd * hd)
+        .map(|i| ((i * 13 + 7) % 15) as i8 - 7)
+        .collect();
+    let v_inv8: Vec<i8> = (0..hd * hd)
+        .map(|i| ((i * 11 + 3) % 15) as i8 - 7)
+        .collect();
+    let mut k_aux = vec![0.0f32; 3 * hd];
+    let mut v_aux = vec![0.0f32; 3 * hd];
+    for c in 0..hd {
+        k_aux[c] = 0.0625;
+        k_aux[hd + c] = 0.01 * ((c % 7) as f32 - 3.0);
+        k_aux[2 * hd + c] = 2.0;
+        v_aux[c] = 0.125;
+        v_aux[hd + c] = 0.02 * ((c % 5) as f32 - 2.0);
+        v_aux[2 * hd + c] = 1.0;
+    }
+    let q_b = Padded::new(&rig.ctx, &f32_bytes(&synth(gqa * hd, 0x33)), 0);
+    let kp_b = Padded::new(&rig.ctx, &u32_bytes(&kp), 0);
+    let vp_b = Padded::new(&rig.ctx, &u32_bytes(&vp), 0);
+    let ki_b = Padded::new(&rig.ctx, &i8_bytes(&k_inv8), 0);
+    let ka_b = Padded::new(&rig.ctx, &f32_bytes(&k_aux), 0);
+    let vi_b = Padded::new(&rig.ctx, &i8_bytes(&v_inv8), 0);
+    let va_b = Padded::new(&rig.ctx, &f32_bytes(&v_aux), 0);
+    let m0 = Padded::new(&rig.ctx, &vec![0u8; gqa * splits * 4], 0);
+    let l0 = Padded::new(&rig.ctx, &vec![0u8; gqa * splits * 4], 0);
+    let v0 = Padded::new(&rig.ctx, &vec![0u8; gqa * splits * hd * 4], 0);
+    let m1 = Padded::new(&rig.ctx, &vec![0u8; gqa * splits * 4], 0);
+    let l1 = Padded::new(&rig.ctx, &vec![0u8; gqa * splits * 4], 0);
+    let v1 = Padded::new(&rig.ctx, &vec![0u8; gqa * splits * hd * 4], 0);
+    let st0 = Padded::new(&rig.ctx, &u32_bytes(&[0]), 0);
+    let st1 = Padded::new(&rig.ctx, &u32_bytes(&[0]), 0);
+    let shape = DerivedK2v1GqaShape {
+        head_dim: hd,
+        rows,
+        k_row_words: k_rw,
+        v_row_words: v_rw,
+        n_splits: splits,
+        gqa_group: gqa,
+        scale: (hd as f32).sqrt().recip(),
+    };
+    let c0 = DerivedK2v1GqaCall {
+        q: q_b.all(),
+        k_packed: kp_b.all(),
+        k_inv8: ki_b.all(),
+        k_aux: ka_b.all(),
+        v_packed: vp_b.all(),
+        v_inv8: vi_b.all(),
+        v_aux: va_b.all(),
+        out_m: m0.all(),
+        out_l: l0.all(),
+        out_v: v0.all(),
+        status: st0.all(),
+        shape,
+    };
+    let c1 = DerivedK2v1GqaCall {
+        out_m: m1.all(),
+        out_l: l1.all(),
+        out_v: v1.all(),
+        status: st1.all(),
+        ..c0
+    };
+    for (k256, k128) in [
+        (KERNEL_GQA4, KERNEL_GQA4_D128),
+        (KERNEL_GQA4_EXACT, KERNEL_GQA4_EXACT_D128),
+    ] {
+        rig.ctx
+            .derived_k2v1_attn_gqa_named_kernel(k256, c0, 4, 1, true)
+            .expect("d256");
+        rig.ctx
+            .derived_k2v1_attn_gqa_named_kernel(k128, c1, 4, 1, true)
+            .expect("d128");
+        assert_eq!(read_u32(&st0, "d256 st"), 0);
+        assert_eq!(read_u32(&st1, "d128 st"), 0);
+        assert_eq!(m0.read("m0"), m1.read("m1"), "{k128} m mismatch");
+        assert_eq!(l0.read("l0"), l1.read("l1"), "{k128} l mismatch");
+        assert_eq!(v0.read("v0"), v1.read("v1"), "{k128} v mismatch");
+    }
+
+    // Direct d128 launch with head_dim=256 must fail closed with status |= 4.
+    let hd2 = 256usize;
+    let q2 = Padded::new(&rig.ctx, &vec![0u8; gqa * hd2 * 4], 0);
+    let kp2 = Padded::new(&rig.ctx, &vec![0u8; rows * 16 * 4], 0);
+    let vp2 = Padded::new(&rig.ctx, &vec![0u8; rows * 9 * 4], 0);
+    let ki2 = Padded::new(&rig.ctx, &vec![0u8; hd2 * hd2], 0);
+    let ka2 = Padded::new(&rig.ctx, &vec![0u8; 3 * hd2 * 4], 0);
+    let vi2 = Padded::new(&rig.ctx, &vec![0u8; hd2 * hd2], 0);
+    let va2 = Padded::new(&rig.ctx, &vec![0u8; 3 * hd2 * 4], 0);
+    let m2 = Padded::new(&rig.ctx, &vec![0u8; gqa * splits * 4], 0);
+    let l2 = Padded::new(&rig.ctx, &vec![0u8; gqa * splits * 4], 0);
+    let v2 = Padded::new(&rig.ctx, &vec![0u8; gqa * splits * hd2 * 4], 0);
+    let st2 = Padded::new(&rig.ctx, &u32_bytes(&[0]), 0);
+    rig.ctx
+        .derived_k2v1_attn_gqa_named_kernel(
+            KERNEL_GQA4_D128,
+            DerivedK2v1GqaCall {
+                q: q2.all(),
+                k_packed: kp2.all(),
+                k_inv8: ki2.all(),
+                k_aux: ka2.all(),
+                v_packed: vp2.all(),
+                v_inv8: vi2.all(),
+                v_aux: va2.all(),
+                out_m: m2.all(),
+                out_l: l2.all(),
+                out_v: v2.all(),
+                status: st2.all(),
+                shape: DerivedK2v1GqaShape {
+                    head_dim: hd2,
+                    rows,
+                    k_row_words: 16,
+                    v_row_words: 9,
+                    n_splits: splits,
+                    gqa_group: gqa,
+                    scale: (hd2 as f32).sqrt().recip(),
+                },
+            },
+            4,
+            1,
+            true,
+        )
+        .expect("d128 refuse launch");
+    assert_eq!(read_u32(&st2, "d128 refuse st"), 4);
 }
