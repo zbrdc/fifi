@@ -3058,7 +3058,7 @@ mod tests {
         let kv_cfg = KvCacheSettings {
             enabled: Some(true),
             dir: Some(kv_dir.clone()),
-            quota_bytes: Some(256 << 20),
+            quota_bytes: Some(1 << 30),
         };
         let text_id = crate::tokenizer::TokenizerIdentity {
             tokenizer_json: [0x21; 32],
@@ -3195,9 +3195,11 @@ mod tests {
 
         let mut tip_prompt = prefix_long.clone();
         tip_prompt.extend_from_slice(&suffix_tip);
+        let t_restore_tip = Instant::now();
         let restored_tip = exec2
             .restore_prefix_under(&mut session2, &tip_prompt, tip_prompt.len())
             .expect("disk restore tip");
+        let tip_restore_ms = t_restore_tip.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(restored_tip, 1664, "{label}: expected 1664 restored tokens");
         assert_eq!(
             exec2
@@ -3233,9 +3235,11 @@ mod tests {
         exec2.reset(&mut session2).expect("reset before fork");
         let mut fork_prompt = prefix_short.to_vec();
         fork_prompt.extend_from_slice(&suffix_fork);
+        let t_restore_fork = Instant::now();
         let restored_fork = exec2
             .restore_prefix_under(&mut session2, &fork_prompt, fork_prompt.len())
             .expect("disk restore fork");
+        let fork_restore_ms = t_restore_fork.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(
             restored_fork, 1152,
             "{label}: expected 1152 restored fork tokens"
@@ -3270,6 +3274,40 @@ mod tests {
             warm_fork_gen, cold_fork_gen,
             "{label}: continued generation after fork restore must match cold"
         );
+        eprintln!(
+            "METAL_DISK_PARITY label={label} restored_tip={restored_tip} tip_restore_ms={tip_restore_ms:.2} tip_max_diff={tip_max_diff} restored_fork={restored_fork} fork_restore_ms={fork_restore_ms:.2} fork_max_diff={fork_max_diff}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires local Qwen3.6-35B-A3B-Q4_K_M.gguf on Apple Silicon"]
+    fn metal_qwen36_35b_live_streaming_disk_restart_and_fork_parity() {
+        let default_path = std::env::var("HOME")
+            .map(|h| format!("{h}/fifi/models/qwen3.6-35b-a3b/Qwen3.6-35B-A3B-Q4_K_M.gguf"))
+            .unwrap_or_default();
+        let path_str = std::env::var("METAL_Q36_GGUF").unwrap_or(default_path);
+        let path = Path::new(&path_str);
+        verify_metal_streaming_disk_restart_and_fork("qwen36_metal_live", || {
+            MetalStepRunner::open_gguf_qwen(path, 2048, 128).expect("open Qwen3.6-35B-A3B on Metal")
+        });
+    }
+
+    #[test]
+    #[ignore = "requires local Mellum2.1-12B-A2.5B-Thinking-Q8_0.gguf on Apple Silicon"]
+    fn metal_mellum21_12b_live_streaming_disk_restart_and_fork_parity() {
+        let default_path = std::env::var("HOME")
+            .map(|h| {
+                format!(
+                    "{h}/fifi/models/mellum2.1-12b-a2.5b-thinking/Mellum2.1-12B-A2.5B-Thinking-Q8_0.gguf"
+                )
+            })
+            .unwrap_or_default();
+        let path_str = std::env::var("METAL_MELLUM_GGUF").unwrap_or(default_path);
+        let path = Path::new(&path_str);
+        verify_metal_streaming_disk_restart_and_fork("mellum21_metal_live", || {
+            MetalStepRunner::open_gguf_mellum(path, 2048, 128)
+                .expect("open Mellum2.1-12B-A2.5B on Metal")
+        });
     }
 
     #[test]
@@ -3473,7 +3511,7 @@ mod tests {
         let kv_cfg = KvCacheSettings {
             enabled: Some(true),
             dir: Some(kv_dir.clone()),
-            quota_bytes: Some(256 << 20),
+            quota_bytes: Some(1 << 30),
         };
         let text_id = crate::tokenizer::TokenizerIdentity {
             tokenizer_json: [0x31; 32],
