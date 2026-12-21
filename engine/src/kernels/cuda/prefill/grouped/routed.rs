@@ -339,12 +339,18 @@ mod tests {
             let class = gguf.moe_quant_class();
             let has_gemm_q =
                 GemmQType::of(quant).is_some() || GemmQType::of_codebook(quant).is_some();
-            let expect = match (quant.expert_uses_window(), quant.is_codebook(), has_gemm_q) {
-                (false, false, true) => MoeQuantClass::StandardInHouse,
-                (true, false, true) => MoeQuantClass::StandardWindow,
-                (false, true, true) => MoeQuantClass::CodebookInHouse,
-                (true, true, true) => MoeQuantClass::CodebookWindow,
-                (true, _, false) => MoeQuantClass::DequantOnly,
+            let expect = match (
+                gguf,
+                quant.expert_uses_window(),
+                quant.is_codebook(),
+                has_gemm_q,
+            ) {
+                (GgufType::Mxfp4, true, true, false) => MoeQuantClass::Mxfp4,
+                (_, false, false, true) => MoeQuantClass::StandardInHouse,
+                (_, true, false, true) => MoeQuantClass::StandardWindow,
+                (_, false, true, true) => MoeQuantClass::CodebookInHouse,
+                (_, true, true, true) => MoeQuantClass::CodebookWindow,
+                (_, true, _, false) => MoeQuantClass::DequantOnly,
                 other => panic!("unexpected kernel matrix for {gguf:?}: {other:?}"),
             };
             assert_eq!(class, expect, "{gguf:?} moe_quant_class drifted");

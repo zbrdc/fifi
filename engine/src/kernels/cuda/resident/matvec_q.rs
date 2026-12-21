@@ -38,8 +38,8 @@ use crate::kernels::cuda::{ADAPTER_OPERATION, TERMINAL, native_error};
 /// The weight formats the matvec serves; [`QuantType::ggml`] is each one's GGUF tensor type id.
 /// The dense matvec runs Q4_K, Q5_0, Q6_K, Q8_0, Q5_K, Q4_0 and Q3_K on their in-house kernels
 /// (`native/resident/matvec_q{4k,50,6k,80,5k,40,3k}.cu`), and `Iq4Xs`, `Iq4Nl`, `Iq2S`, `Iq3Xxs`,
-/// `Iq2Xxs`, `Q20`, `Iq2Xs`, `Iq3S`, `Q2K`, `Iq1S` and `Iq1M` on the in-house codebook matvec
-/// (`native/resident/matvec_gguf.cu`), which also has the codebook arms of the dequantizing
+/// `Iq2Xxs`, `Q20`, `Iq2Xs`, `Iq3S`, `Q2K`, `Iq1S`, `Iq1M` and `Mxfp4` on the in-house codebook
+/// matvec (`native/resident/matvec_gguf.cu`), which also has the codebook arms of the dequantizing
 /// GEMM. The routed-expert matvec routes each format to either the in-house sub-warp kernel
 /// (`matvec_expert_q.cu`) or the in-house window kernel (`matvec_gguf.cu`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +62,7 @@ pub(crate) enum QuantType {
     Q2K,
     Iq1S,
     Iq1M,
+    Mxfp4,
 }
 
 impl QuantType {
@@ -86,6 +87,7 @@ impl QuantType {
             Self::Q2K => GgufType::Q2K,
             Self::Iq1S => GgufType::Iq1S,
             Self::Iq1M => GgufType::Iq1M,
+            Self::Mxfp4 => GgufType::Mxfp4,
         }
     }
 
@@ -96,7 +98,7 @@ impl QuantType {
     }
 
     /// True for the types the in-house codebook kernels (`matvec_gguf.cu` and the codebook arms
-    /// of `gemm_dq.cu`) serve: every IQ type, Q2_0 and Q2_K.
+    /// of `gemm_dq.cu`) serve: every IQ type, Q2_0, Q2_K and MXFP4.
     pub(crate) fn is_codebook(self) -> bool {
         matches!(
             self,
@@ -111,6 +113,7 @@ impl QuantType {
                 | Self::Q2K
                 | Self::Iq1S
                 | Self::Iq1M
+                | Self::Mxfp4
         )
     }
 
@@ -159,7 +162,7 @@ impl QuantType {
             | Self::Iq1S
             | Self::Iq1M => 256,
             Self::Q20 => 64,
-            Self::Q50 | Self::Q80 | Self::Q40 | Self::Iq4Nl => 32,
+            Self::Q50 | Self::Q80 | Self::Q40 | Self::Iq4Nl | Self::Mxfp4 => 32,
         }
     }
 
@@ -188,6 +191,7 @@ impl QuantType {
             Self::Q2K => 84,
             Self::Iq1S => 50,
             Self::Iq1M => 56,
+            Self::Mxfp4 => 17,
         }
     }
 
@@ -212,6 +216,7 @@ impl QuantType {
             GgufType::Q2K => Self::Q2K,
             GgufType::Iq1S => Self::Iq1S,
             GgufType::Iq1M => Self::Iq1M,
+            GgufType::Mxfp4 => Self::Mxfp4,
             _ => return None,
         })
     }
@@ -419,7 +424,8 @@ impl CudaContext {
             | QuantType::Iq3S
             | QuantType::Q2K
             | QuantType::Iq1S
-            | QuantType::Iq1M => unreachable!("codebook formats returned via matvec_q_window"),
+            | QuantType::Iq1M
+            | QuantType::Mxfp4 => unreachable!("codebook formats returned via matvec_q_window"),
         })
     }
 

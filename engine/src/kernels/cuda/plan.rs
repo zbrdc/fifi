@@ -108,6 +108,7 @@ const fn native_block(ty: GgufType) -> Option<(u64, u64)> {
         GgufType::Q2K => Some((256, 84)),
         GgufType::Iq1S => Some((256, 50)),
         GgufType::Iq1M => Some((256, 56)),
+        GgufType::Mxfp4 => Some((32, 17)),
         _ => None,
     }
 }

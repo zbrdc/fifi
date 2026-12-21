@@ -140,6 +140,12 @@ impl GgufType {
         matches!(self, Self::Q4K | Self::Q50 | Self::Q6K | Self::Q80)
     }
 
+    /// Whether 3D routed-expert stacks of `self` may spill into zero-copy host-mapped pinned RAM
+    /// under native CUDA (`Q4_K`, `Q5_0`, `Q6_K`, `Q8_0`, and `MXFP4`).
+    pub const fn is_host_mapped_expert_quant(self) -> bool {
+        self.is_tiled_block_quant() || matches!(self, Self::Mxfp4)
+    }
+
     /// Returns the ggml CPU `mul_mat` activation block-quantization family for `self`, if any.
     pub const fn vec_dot_quant(self) -> Option<VecDotQuant> {
         match self {
@@ -279,6 +285,7 @@ impl GgufType {
                 | Self::Q2K
                 | Self::Iq1S
                 | Self::Iq1M
+                | Self::Mxfp4
         )
     }
 

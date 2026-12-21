@@ -615,7 +615,7 @@ fn inhouse_q8_1_shift(ty: QuantType, row_blocks: &[u8], b: usize) -> Option<f64>
     }
 }
 
-/// The routed-expert matvec takes every type: for each of the 18 kernel formats, the default
+/// The routed-expert matvec takes every type: for each of the 19 kernel formats, the default
 /// route (`ExpertKernel::of`) matches the f64 product of the host-dequantized weights with the
 /// q8_1 activations, and the window kernel matches it too for every format it serves.
 #[test]

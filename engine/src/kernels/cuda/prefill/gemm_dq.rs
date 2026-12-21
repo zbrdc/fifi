@@ -239,7 +239,8 @@ impl CudaContext {
             | QuantType::Iq3S
             | QuantType::Q2K
             | QuantType::Iq1S
-            | QuantType::Iq1M => unreachable!("covered by is_codebook"),
+            | QuantType::Iq1M
+            | QuantType::Mxfp4 => unreachable!("covered by is_codebook"),
             QuantType::Q4K | QuantType::Q6K => unreachable!("returns at the geometry dispatch"),
         }
     }

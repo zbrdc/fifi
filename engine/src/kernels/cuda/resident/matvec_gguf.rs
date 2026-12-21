@@ -28,7 +28,7 @@ use crate::kernels::cuda::{CapturePlan, CudaContext, DeviceBuffer, DeviceStream}
 use crate::weights::{GgufType, dequantize};
 
 /// The types of the dense and expert matvec, with the oracle's type of each.
-const DENSE_TYPES: [(QuantType, GgufType); 11] = [
+const DENSE_TYPES: [(QuantType, GgufType); 12] = [
     (QuantType::Iq4Nl, GgufType::Iq4Nl),
     (QuantType::Iq2S, GgufType::Iq2S),
     (QuantType::Iq3Xxs, GgufType::Iq3Xxs),
@@ -40,12 +40,13 @@ const DENSE_TYPES: [(QuantType, GgufType); 11] = [
     (QuantType::Q2K, GgufType::Q2K),
     (QuantType::Iq1S, GgufType::Iq1S),
     (QuantType::Iq1M, GgufType::Iq1M),
+    (QuantType::Mxfp4, GgufType::Mxfp4),
 ];
 
 /// Every type the window decoders serve: the codebook types, then the K-quants, Q4_0, Q5_0 and
 /// Q8_0, whose dense decode and prefill ride their own kernels but whose expert matvec and
 /// embedding gather are the window kernel.
-const WINDOW_TYPES: [(QuantType, GgufType); 18] = [
+const WINDOW_TYPES: [(QuantType, GgufType); 19] = [
     (QuantType::Iq4Nl, GgufType::Iq4Nl),
     (QuantType::Iq2S, GgufType::Iq2S),
     (QuantType::Iq3Xxs, GgufType::Iq3Xxs),
@@ -57,6 +58,7 @@ const WINDOW_TYPES: [(QuantType, GgufType); 18] = [
     (QuantType::Q2K, GgufType::Q2K),
     (QuantType::Iq1S, GgufType::Iq1S),
     (QuantType::Iq1M, GgufType::Iq1M),
+    (QuantType::Mxfp4, GgufType::Mxfp4),
     (QuantType::Q40, GgufType::Q40),
     (QuantType::Q50, GgufType::Q50),
     (QuantType::Q80, GgufType::Q80),
@@ -68,7 +70,7 @@ const WINDOW_TYPES: [(QuantType, GgufType); 18] = [
 
 /// The types whose routed-expert matvec is the window kernel: the dense list and the three
 /// types without a vendored expert arm that have a dense kernel of their own.
-const EXPERT_TYPES: [(QuantType, GgufType); 14] = [
+const EXPERT_TYPES: [(QuantType, GgufType); 15] = [
     (QuantType::Iq4Nl, GgufType::Iq4Nl),
     (QuantType::Iq2S, GgufType::Iq2S),
     (QuantType::Iq3Xxs, GgufType::Iq3Xxs),
@@ -80,6 +82,7 @@ const EXPERT_TYPES: [(QuantType, GgufType); 14] = [
     (QuantType::Q2K, GgufType::Q2K),
     (QuantType::Iq1S, GgufType::Iq1S),
     (QuantType::Iq1M, GgufType::Iq1M),
+    (QuantType::Mxfp4, GgufType::Mxfp4),
     (QuantType::Q40, GgufType::Q40),
     (QuantType::Q3K, GgufType::Q3K),
     (QuantType::Q5K, GgufType::Q5K),
@@ -191,6 +194,11 @@ fn set_scales(ty: QuantType, block: &mut [u8], d_bits: u16) {
         }
         QuantType::Q6K => block[208..210].copy_from_slice(&d_bits.to_le_bytes()),
         QuantType::Q3K => block[108..110].copy_from_slice(&d_bits.to_le_bytes()),
+        QuantType::Mxfp4 => {
+            // Map the finite f16 exponent bias (15) to UE8M0 bias (127), keeping subnormals valid.
+            let exp = ((d_bits >> 10) & 0x1f) as i32;
+            block[0] = (exp + 112).clamp(1, 254) as u8;
+        }
         _ => block[0..2].copy_from_slice(&d_bits.to_le_bytes()),
     }
 }
@@ -367,6 +375,20 @@ fn edge_blocks(ty: QuantType, rng: &mut testkit::Rng) -> Vec<u8> {
         for _ in 0..8 {
             let mut block: Vec<u8> = (0..bb).map(|_| (rng.next_u64() >> 24) as u8).collect();
             set_scales(ty, &mut block, d_bits);
+            out.extend_from_slice(&block);
+        }
+    }
+    if ty == QuantType::Mxfp4 {
+        // Explicit UE8M0 boundary exponents covering subnormals (0, 1), normal boundary (2),
+        // half2 fast-path bounds (113, 114, 136, 137), 1.0 (127), and upper tail (254, 255).
+        for e in [0u8, 1, 2, 113, 114, 127, 136, 137, 254, 255] {
+            for body in [0x00u8, 0xff] {
+                let mut block = vec![body; bb];
+                block[0] = e;
+                out.extend_from_slice(&block);
+            }
+            let mut block: Vec<u8> = (0..bb).map(|i| (i * 37) as u8).collect();
+            block[0] = e;
             out.extend_from_slice(&block);
         }
     }

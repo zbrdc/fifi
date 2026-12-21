@@ -455,6 +455,7 @@ int with_decoder(int type, F &&f) {
     case kIq3Xxs: return f(DecoderTag<WindowDecoder<Iq3Xxs>>());
     case kIq3S: return f(DecoderTag<WindowDecoder<Iq3S>>());
     case kIq4Nl: return f(DecoderTag<WindowDecoder<Iq4Nl>>());
+    case kMxfp4: return f(DecoderTag<WindowDecoder<Mxfp4>>());
     case kIq4Xs: return f(DecoderTag<WindowDecoder<Iq4Xs>>());
     case kQ2K: return f(DecoderTag<WindowDecoder<Q2K>>());
     case kIq1S: return f(DecoderTag<WindowDecoder<Iq1S>>());
@@ -632,8 +633,9 @@ extern "C" int inference_cuda_gemm_dq_codebook_launch(const inference_cuda_gemm_
                                                       int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        const size_t w_align = 2;
         if (args == NULL || stream == NULL || args->w == NULL || args->x == NULL ||
-            args->y == NULL || !aligned(args->w, 2) || !aligned(args->x, 2) ||
+            args->y == NULL || !aligned(args->w, w_align) || !aligned(args->x, 2) ||
             !aligned(args->y, 4) || type == gguf::kQ4_0 || type == gguf::kQ3K ||
             type == gguf::kQ4K || type == gguf::kQ5K) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
@@ -659,7 +661,7 @@ extern "C" int inference_cuda_gemm_dq_mmid_launch(const inference_cuda_gemm_dq_m
                                                   int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
-        /* Q4_K and Q5_K stage 16-byte words of their blocks; every other type reads 2-byte fields. */
+        /* Q4_K and Q5_K stage 16-byte words of their blocks; every other type stages 2-byte words. */
         const size_t w_align = (type == gguf::kQ5K || type == gguf::kQ4K) ? 16 : 2;
         if (args == NULL || stream == NULL || args->w == NULL || args->x == NULL ||
             args->y == NULL || args->ids_dst == NULL || args->expert_bounds == NULL ||

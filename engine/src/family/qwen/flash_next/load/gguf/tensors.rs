@@ -1058,7 +1058,7 @@ mod cuda_tests {
     use crate::kernels::cuda::resident::matvec_q::QuantType;
 
     /// Every matvec kernel format.
-    const ALL_KERNELS: [QuantType; 18] = [
+    const ALL_KERNELS: [QuantType; 19] = [
         QuantType::Q4K,
         QuantType::Q50,
         QuantType::Q6K,
@@ -1077,6 +1077,7 @@ mod cuda_tests {
         QuantType::Q2K,
         QuantType::Iq1S,
         QuantType::Iq1M,
+        QuantType::Mxfp4,
     ];
 
     /// The format layer's list of natively served types, the plan's block table and the kernel

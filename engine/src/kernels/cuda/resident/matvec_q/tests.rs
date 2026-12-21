@@ -151,7 +151,8 @@ pub(in crate::kernels::cuda) mod reference {
             | QuantType::Iq3S
             | QuantType::Q2K
             | QuantType::Iq1S
-            | QuantType::Iq1M => unreachable!("the codebook types have their own tests"),
+            | QuantType::Iq1M
+            | QuantType::Mxfp4 => unreachable!("the codebook types have their own tests"),
         }
     }
 

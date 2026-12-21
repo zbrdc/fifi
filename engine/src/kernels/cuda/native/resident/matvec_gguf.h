@@ -24,7 +24,7 @@ extern "C" {
 #endif
 
 typedef struct inference_cuda_matvec_gguf_args {
-    int type;             /* GGUF tensor type id: 16, 17, 18, 20, 21, 22, 23 or 42 */
+    int type;             /* GGUF tensor type id: 16, 17, 18, 20, 21, 22, 23, 39 or 42 */
     int k;                /* a positive multiple of the type's block size */
     int rows;             /* any positive count (the kernel owns whole rows) */
     int ncols;            /* 1..8 (1 when glu_gate != NULL) */

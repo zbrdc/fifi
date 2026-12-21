@@ -2225,7 +2225,7 @@ fn a_native_matrix_is_not_a_gap_anywhere_and_q4_1_is_one() {
     assert!(has_decode_kernel(Place::Experts, GgufType::Q4K));
     assert!(has_decode_kernel(Place::Experts, GgufType::Iq3Xxs));
     assert!(!has_decode_kernel(Place::Experts, GgufType::Q41));
-    assert_eq!(GgufType::native_types().len(), 18);
+    assert_eq!(GgufType::native_types().len(), 19);
 }
 
 #[test]
@@ -2233,7 +2233,7 @@ fn a_file_of_supported_types_has_no_gaps() {
     let all = |_: Place, _: GgufType| true;
     let (_written, model) = open(&Spec::default());
     assert!(model.map().kernel_gaps(all).is_empty());
-    assert_eq!(GgufType::native_types().len(), 18);
+    assert_eq!(GgufType::native_types().len(), 19);
 }
 
 #[test]

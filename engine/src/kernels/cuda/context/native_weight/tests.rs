@@ -85,6 +85,7 @@ fn checked_native_takes_the_matvec_types_and_refuses_the_rest() {
         (GgufType::Q2K, QuantType::Q2K),
         (GgufType::Iq1S, QuantType::Iq1S),
         (GgufType::Iq1M, QuantType::Iq1M),
+        (GgufType::Mxfp4, QuantType::Mxfp4),
     ] {
         let tensor = QuantTensor {
             name: "w",

@@ -874,6 +874,7 @@ int with_type(int type, F &&f) {
     case kIq2Xs: return f(TypeTag<Iq2Xs>());
     case kIq3Xxs: return f(TypeTag<Iq3Xxs>());
     case kIq4Nl: return f(TypeTag<Iq4Nl>());
+    case kMxfp4: return f(TypeTag<Mxfp4>());
     case kIq3S: return f(TypeTag<Iq3S>());
     case kIq2S: return f(TypeTag<Iq2S>());
     case kIq4Xs: return f(TypeTag<Iq4Xs>());

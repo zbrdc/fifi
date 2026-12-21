@@ -134,7 +134,14 @@ enum {
     kQ2K = 10,
     kIq1S = 19,
     kIq1M = 29,
+    kMxfp4 = 39,
 };
+
+/* Byte-safe little-endian u32 loader for odd-strided blocks (MXFP4: 17 bytes). */
+__device__ __forceinline__ unsigned rd32_u8(const unsigned char *p) {
+    return (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) |
+           ((unsigned)p[3] << 24);
+}
 
 /* 2-byte-aligned read helpers (enforced by matvec_gguf, embed_gguf, and gemm_dq entry points;
  * every GGUF block size and field offset in this header is even). Using typed aligned dereferences
@@ -249,6 +256,45 @@ __device__ __forceinline__ void decode_nibbles(const unsigned (&q)[4], const uin
         out.w[4 + r] = lookup16(low_nibbles(q[r] >> 4), t0, t1, t2, t3);
     }
 }
+
+/* MXFP4: 17-byte block, UE8M0 scale byte then 16 packed E2M1 nibble bytes (byte-safe load
+ * because the odd block stride leaves interior blocks unaligned). Uses doubled E2M1 values
+ * matching weights/gguf_dequant.rs::mxfp4 and halved UE8M0 scale; no host table needed. */
+struct Mxfp4 {
+    static constexpr int kBlockBytes = 17;
+    static constexpr int kWinPerBlock = 1;
+    static constexpr int kTabWords = 4;
+    static constexpr int kHostTabWords = 0;
+    static constexpr bool kHasAdd = false;
+    static constexpr bool kHasMin = false;
+    struct Raw {
+        unsigned q[4];
+        float d;
+    };
+    static __device__ __forceinline__ Raw load(const unsigned char *blk, int) {
+        Raw r;
+        const unsigned e = blk[0];
+        r.d = __uint_as_float(e < 2u ? (0x00200000u << e) : ((e - 1u) << 23));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            r.q[i] = rd32_u8(blk + 1 + 4 * i);
+        }
+        return r;
+    }
+    static __device__ __forceinline__ void decode(const Raw &r, const uint32_t *, Win &o) {
+        constexpr unsigned kT0 = 0x03020100u;
+        constexpr unsigned kT1 = 0x0c080604u;
+        constexpr unsigned kT2 = 0xfdfeff00u;
+        constexpr unsigned kT3 = 0xf4f8fafcu;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            o.w[i] = lookup16(low_nibbles(r.q[i]), kT0, kT1, kT2, kT3);
+            o.w[4 + i] = lookup16(low_nibbles(r.q[i] >> 4), kT0, kT1, kT2, kT3);
+        }
+        o.s0 = r.d;
+        o.s1 = r.d;
+    }
+};
 
 /* IQ4_NL: 18-byte block, f16 d then 16 code bytes. */
 struct Iq4Nl {

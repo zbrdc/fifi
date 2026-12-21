@@ -2047,7 +2047,7 @@ fn plan_load<'w>(
             let eligible = layout == WeightLayout::Native
                 && t.tensor.dims().len() == 3
                 && crate::family::step::expert_placement::is_routed_expert_stack_name(name)
-                && t.tensor.ggml_type().is_tiled_block_quant();
+                && t.tensor.ggml_type().is_host_mapped_expert_quant();
             (eligible, t.bytes)
         })
         .collect();

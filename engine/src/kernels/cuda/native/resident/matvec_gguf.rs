@@ -213,6 +213,7 @@ pub(in crate::kernels::cuda) fn gguf_type_id(ty: QuantType) -> Option<c_int> {
         QuantType::Iq2Xs => 17,
         QuantType::Iq3Xxs => 18,
         QuantType::Iq4Nl => 20,
+        QuantType::Mxfp4 => 39,
         QuantType::Iq3S => 21,
         QuantType::Iq2S => 22,
         QuantType::Iq4Xs => 23,

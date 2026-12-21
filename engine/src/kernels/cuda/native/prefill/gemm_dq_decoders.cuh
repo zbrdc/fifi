@@ -301,7 +301,8 @@ struct WindowDecoder {
         if constexpr (!T::kHasAdd && !T::kHasMin) {
             if constexpr (T::kWinPerBlock <= 2) {
                 /* 32- and 64-value blocks (IQ4_NL, Q5_0, Q8_0, Q2_0) carry a raw fp16 scale
-                 * directly in s0/s1, so half2 multiply is bit-exact to f32 multiply + f16 round. */
+                 * directly in s0/s1 (and MXFP4 carries a UE8M0 power-of-two scale); when `ok0 && ok1`
+                 * holds, half2 multiply is bit-exact to f32 multiply + f16 round. */
                 const __half hs0 = __float2half_rn(wn.s0);
                 const __half hs1 = __float2half_rn(wn.s1);
                 const float a0 = fabsf(wn.s0);

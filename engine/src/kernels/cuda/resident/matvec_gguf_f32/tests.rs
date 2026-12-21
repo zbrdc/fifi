@@ -5,7 +5,7 @@ use crate::weights::{GgufType, dequantize};
 /// The kernel type and the host type of each block layout the native dispatcher serves: the
 /// seven layouts of the pinned Flash-Next checkpoint's matrices (Q6_K, Q8_0, IQ2_S, IQ3_XXS,
 /// IQ4_NL, IQ4_XS and Q2_0) and every other type a checkpoint may carry into these kernels.
-pub(in crate::kernels::cuda) const CASES: [(QuantType, GgufType); 18] = [
+pub(in crate::kernels::cuda) const CASES: [(QuantType, GgufType); 19] = [
     (QuantType::Q6K, GgufType::Q6K),
     (QuantType::Q80, GgufType::Q80),
     (QuantType::Iq2S, GgufType::Iq2S),
@@ -24,6 +24,7 @@ pub(in crate::kernels::cuda) const CASES: [(QuantType, GgufType); 18] = [
     (QuantType::Q3K, GgufType::Q3K),
     (QuantType::Q4K, GgufType::Q4K),
     (QuantType::Q5K, GgufType::Q5K),
+    (QuantType::Mxfp4, GgufType::Mxfp4),
 ];
 
 /// Every refusal of this module is a `BadRequest`.
@@ -144,6 +145,12 @@ pub(in crate::kernels::cuda) fn fixture(
                 let high = 48 + 2 * word + 1;
                 b[high] = (b[high] & 0x0f) | ((((scale >> (4 * word)) & 0xf) as u8) << 4);
             }
+            continue;
+        }
+        if ty == QuantType::Mxfp4 {
+            // Single UE8M0 scale byte at offset 0 (bias 127 vs f16 bias 15).
+            let exp = ((SCALES[i % SCALES.len()] >> 10) & 0x1f) as i32;
+            b[0] = (exp + 112).clamp(1, 254) as u8;
             continue;
         }
         // Every other layout keeps f16 super-block scales at fixed offsets: Q6_K and Q3_K

@@ -578,7 +578,7 @@ fn plan_raon1_demand(
             native
         };
         let role = if is_routed_expert_stack_name(name) {
-            if dims.len() == 3 && ty.is_tiled_block_quant() {
+            if dims.len() == 3 && ty.is_host_mapped_expert_quant() {
                 RoutedWeightRole::RoutedSpillable
             } else {
                 RoutedWeightRole::RoutedNonSpillable
@@ -1079,7 +1079,10 @@ fn account_gguf_split_tensors(
             RoutedWeightRole::NonRouted
         } else {
             expert_bytes = expert_bytes.saturating_add(dev);
-            if dims.len() == 3 && is_routed_expert_stack_name(name) && ty.is_tiled_block_quant() {
+            if dims.len() == 3
+                && is_routed_expert_stack_name(name)
+                && ty.is_host_mapped_expert_quant()
+            {
                 RoutedWeightRole::RoutedSpillable
             } else {
                 RoutedWeightRole::RoutedNonSpillable

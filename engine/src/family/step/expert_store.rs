@@ -1283,7 +1283,7 @@ pub(crate) fn summarize_routed_weights(
             RoutedWeightRole::NonRouted
         } else if tensor.dims().len() == 3
             && is_routed_expert_stack_name(name)
-            && tensor.ggml_type().is_tiled_block_quant()
+            && tensor.ggml_type().is_host_mapped_expert_quant()
         {
             RoutedWeightRole::RoutedSpillable
         } else {
