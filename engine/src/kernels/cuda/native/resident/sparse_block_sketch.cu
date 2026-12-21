@@ -32,6 +32,24 @@ constexpr int kStatusInvalidStepState = 4;
 constexpr unsigned short kF16QNaN = 0x7e00u;
 constexpr unsigned int kPairPosInf = 0x7c007c00u;
 constexpr unsigned int kPairNegInf = 0xfc00fc00u;
+constexpr unsigned int kOrdPosInf = 0xff800000u;
+constexpr unsigned int kOrdNegInf = 0x007fffffu;
+constexpr unsigned int kOrdNaNLo = 0x00000000u;
+constexpr unsigned int kOrdNaNHi = 0xffffffffu;
+
+__device__ inline unsigned int ord_f32(float x, bool is_max) {
+    if (isnan(x)) return is_max ? kOrdNaNHi : kOrdNaNLo;
+    const unsigned int u = __float_as_uint(x);
+    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
+__device__ inline unsigned short ord_f32_to_h(unsigned int k, bool is_max) {
+    if (k == (is_max ? kOrdNaNHi : kOrdNaNLo)) return kF16QNaN;
+    const unsigned int u = (k & 0x80000000u) ? (k ^ 0x80000000u) : ~k;
+    const float x = __uint_as_float(u);
+    return is_max ? __half_as_ushort(__float2half_ru(x))
+                  : __half_as_ushort(__float2half_rd(x));
+}
 
 __device__ inline float h2f(unsigned short bits) { return __half2float(__ushort_as_half(bits)); }
 
@@ -286,31 +304,34 @@ __global__ void sparse_block_sketch_append_fused_k(AppendFusedArgs a) {
     }
 }
 
-__device__ inline void reduce_block_bounds_shared(unsigned short *s_lo, unsigned short *s_hi,
+__device__ inline void reduce_block_bounds_shared(unsigned int *s_lo, unsigned int *s_hi,
                                                   unsigned int *lo_ptr, unsigned int *hi_ptr,
                                                   int n_warps, int rank) {
     const int pairs = rank / 2;
     for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
         const int r0 = 2 * p, r1 = r0 + 1;
-        unsigned short l0 = 0x7c00u, l1 = 0x7c00u, h0 = 0xfc00u, h1 = 0xfc00u;
+        unsigned int l0 = kOrdPosInf, l1 = kOrdPosInf, h0 = kOrdNegInf, h1 = kOrdNegInf;
         for (int w = 0; w < n_warps; ++w) {
             const int off = w * rank;
-            l0 = min_h(l0, s_lo[off + r0]);
-            l1 = min_h(l1, s_lo[off + r1]);
-            h0 = max_h(h0, s_hi[off + r0]);
-            h1 = max_h(h1, s_hi[off + r1]);
+            const unsigned int wl0 = s_lo[off + r0], wl1 = s_lo[off + r1];
+            const unsigned int wh0 = s_hi[off + r0], wh1 = s_hi[off + r1];
+            l0 = (wl0 < l0) ? wl0 : l0;
+            l1 = (wl1 < l1) ? wl1 : l1;
+            h0 = (wh0 > h0) ? wh0 : h0;
+            h1 = (wh1 > h1) ? wh1 : h1;
         }
-        if (l0 != 0x7c00u || l1 != 0x7c00u) atomic_update_pair(lo_ptr + p, l0, l1, false);
-        if (h0 != 0xfc00u || h1 != 0xfc00u) atomic_update_pair(hi_ptr + p, h0, h1, true);
+        if (l0 != kOrdPosInf || l1 != kOrdPosInf)
+            atomic_update_pair(lo_ptr + p, ord_f32_to_h(l0, false), ord_f32_to_h(l1, false), false);
+        if (h0 != kOrdNegInf || h1 != kOrdNegInf)
+            atomic_update_pair(hi_ptr + p, ord_f32_to_h(h0, true), ord_f32_to_h(h1, true), true);
     }
 }
 
 /* Cooperative CTA(s) per `(kvh, blk)`: optional `grid.z` splits `[t_lo, t_hi)` across sub-CTAs
- * when `n_kv_head * n_blks` would under-fill SMs, warps stripe over tokens belonging to `blk`,
- * optionally write exact fp16 `sketch` cells once (`kWriteSketch`), reduce per-block bounds in
- * shared memory, and emit at most one monotonic 32-bit `atomicCAS` pair per `(kvh, blk, split_z,
- * pair)`. Min/max with canonical `0x7e00` NaN is commutative and associative, so bounds are
- * bit-identical regardless of `n_warps` or `split_z`.
+ * to keep SMs saturated, warps stripe over tokens belonging to `blk`, optionally write exact fp16
+ * `sketch` cells once (`kWriteSketch`), accumulate order-preserving uint32 IEEE f32 keys in
+ * shared memory (deferring directed fp16 conversion until block reduction), and emit at most one
+ * monotonic 32-bit `atomicCAS` pair per `(kvh, blk, split_z, pair)`.
  */
 template <int kSteps, bool kWriteSketch>
 __global__ void sparse_block_sketch_append_chunk_coop_fixed_k(AppendFusedArgs a) {
@@ -328,14 +349,14 @@ __global__ void sparse_block_sketch_append_chunk_coop_fixed_k(AppendFusedArgs a)
                            (long long)a.pos0);
     const int t_hi = (int)(((blk_end < pos_end) ? blk_end : pos_end) - (long long)a.pos0);
 
-    extern __shared__ unsigned short smem_h[];
-    unsigned short *s_lo = smem_h;
-    unsigned short *s_hi = smem_h + n_warps * a.rank;
-    unsigned short *w_lo = s_lo + warp_id * a.rank;
-    unsigned short *w_hi = s_hi + warp_id * a.rank;
+    extern __shared__ unsigned int smem_u[];
+    unsigned int *s_lo = smem_u;
+    unsigned int *s_hi = smem_u + n_warps * a.rank;
+    unsigned int *w_lo = s_lo + warp_id * a.rank;
+    unsigned int *w_hi = s_hi + warp_id * a.rank;
     for (int r = d; r < a.rank; r += kWarp) {
-        w_lo[r] = 0x7c00u;
-        w_hi[r] = 0xfc00u;
+        w_lo[r] = kOrdPosInf;
+        w_hi[r] = kOrdNegInf;
     }
     __syncwarp();
 
@@ -368,10 +389,12 @@ __global__ void sparse_block_sketch_append_chunk_coop_fixed_k(AppendFusedArgs a)
             if (d == 0) {
                 if constexpr (kWriteSketch) store_sketch_pair(cell_out, p, acc0, acc1);
                 const int r0 = 2 * p, r1 = r0 + 1;
-                w_lo[r0] = min_h(w_lo[r0], f2h_down(acc0));
-                w_lo[r1] = min_h(w_lo[r1], f2h_down(acc1));
-                w_hi[r0] = max_h(w_hi[r0], f2h_up(acc0));
-                w_hi[r1] = max_h(w_hi[r1], f2h_up(acc1));
+                const unsigned int kl0 = ord_f32(acc0, false), kl1 = ord_f32(acc1, false);
+                const unsigned int kh0 = ord_f32(acc0, true), kh1 = ord_f32(acc1, true);
+                if (kl0 < w_lo[r0]) w_lo[r0] = kl0;
+                if (kl1 < w_lo[r1]) w_lo[r1] = kl1;
+                if (kh0 > w_hi[r0]) w_hi[r0] = kh0;
+                if (kh1 > w_hi[r1]) w_hi[r1] = kh1;
             }
         }
     }
@@ -396,14 +419,14 @@ __global__ void sparse_block_sketch_append_chunk_coop_k(AppendFusedArgs a) {
                            (long long)a.pos0);
     const int t_hi = (int)(((blk_end < pos_end) ? blk_end : pos_end) - (long long)a.pos0);
 
-    extern __shared__ unsigned short smem_h[];
-    unsigned short *s_lo = smem_h;
-    unsigned short *s_hi = smem_h + n_warps * a.rank;
-    unsigned short *w_lo = s_lo + warp_id * a.rank;
-    unsigned short *w_hi = s_hi + warp_id * a.rank;
+    extern __shared__ unsigned int smem_u[];
+    unsigned int *s_lo = smem_u;
+    unsigned int *s_hi = smem_u + n_warps * a.rank;
+    unsigned int *w_lo = s_lo + warp_id * a.rank;
+    unsigned int *w_hi = s_hi + warp_id * a.rank;
     for (int r = d; r < a.rank; r += kWarp) {
-        w_lo[r] = 0x7c00u;
-        w_hi[r] = 0xfc00u;
+        w_lo[r] = kOrdPosInf;
+        w_hi[r] = kOrdNegInf;
     }
     __syncwarp();
 
@@ -437,10 +460,12 @@ __global__ void sparse_block_sketch_append_chunk_coop_k(AppendFusedArgs a) {
             if (d == 0) {
                 if constexpr (kWriteSketch) store_sketch_pair(cell_out, p, acc0, acc1);
                 const int r0 = 2 * p, r1 = r0 + 1;
-                w_lo[r0] = min_h(w_lo[r0], f2h_down(acc0));
-                w_lo[r1] = min_h(w_lo[r1], f2h_down(acc1));
-                w_hi[r0] = max_h(w_hi[r0], f2h_up(acc0));
-                w_hi[r1] = max_h(w_hi[r1], f2h_up(acc1));
+                const unsigned int kl0 = ord_f32(acc0, false), kl1 = ord_f32(acc1, false);
+                const unsigned int kh0 = ord_f32(acc0, true), kh1 = ord_f32(acc1, true);
+                if (kl0 < w_lo[r0]) w_lo[r0] = kl0;
+                if (kl1 < w_lo[r1]) w_lo[r1] = kl1;
+                if (kh0 > w_hi[r0]) w_hi[r0] = kh0;
+                if (kh1 > w_hi[r1]) w_hi[r1] = kh1;
             }
         }
     }
@@ -709,12 +734,12 @@ Failure launch_append_chunk_coop(const AppendFusedArgs &a, cudaStream_t s) {
     const int n_warps = (span >= 16) ? 4 : 1;
     const long long base_ctas = (long long)a.n_kv_head * n_blks;
     const int max_split = (span >= n_warps * 2) ? (span / (n_warps * 2)) : 1;
-    const int capped_max = (max_split > 16) ? 16 : max_split;
-    const long long want_split = (256 + base_ctas - 1) / base_ctas;
+    const int capped_max = (max_split > 32) ? 32 : max_split;
+    const long long want_split = (1024 + base_ctas - 1) / base_ctas;
     const int split_z = (int)((want_split < capped_max) ? ((want_split < 1) ? 1 : want_split)
                                                         : capped_max);
     const int threads = n_warps * kWarp;
-    const int shared = n_warps * 2 * a.rank * (int)sizeof(unsigned short);
+    const int shared = n_warps * 2 * a.rank * (int)sizeof(unsigned int);
     const dim3 grid(a.n_kv_head, n_blks, split_z);
     if (a.head_dim == 64) {
         sparse_block_sketch_append_chunk_coop_fixed_k<2, kWriteSketch>
