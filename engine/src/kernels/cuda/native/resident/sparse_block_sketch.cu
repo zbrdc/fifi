@@ -735,6 +735,82 @@ __global__ void sparse_block_sketch_score_k(ScoreArgs a) {
     write_scores_range(a, plane, qz, m_sh, inv_s, kvh, group, use_vec8, 0, a.past_blocks, tid);
 }
 
+__device__ inline void compute_qz_global(const ScoreArgs &a, int kvh, int s, int group,
+                                         float *qz_out, int warp_id, int lane_d) {
+    const int row_s = (a.n_samples > 1 && a.q_total_rows > 0)
+                          ? (int)(((long long)s * (long long)(a.q_total_rows - 1)) /
+                                  (long long)(a.n_samples - 1))
+                          : s;
+    const float *q_base =
+        a.q + (a.n_samples > 1 ? (size_t)row_s * (size_t)a.q_stride_floats : (size_t)0);
+    const float scale_l2 = a.scale * kLog2e;
+    const int pairs = group * a.rank;
+    const bool qz_vec4 = (a.head_dim & 3) == 0 &&
+                         (a.n_samples == 1 || (a.q_stride_floats & 3) == 0) &&
+                         (((uintptr_t)q_base & 15u) == 0u) && (((uintptr_t)a.basis & 15u) == 0u);
+    for (int p = warp_id; p < pairs; p += kScoreWarps) {
+        const int lane = p / a.rank, r = p % a.rank;
+        const float *qrow = q_base + (size_t)(kvh * group + lane) * a.head_dim;
+        const float *brow = a.basis + ((size_t)kvh * a.rank + r) * a.head_dim;
+        float acc = 0.f;
+        if (qz_vec4) {
+            const float4 *q4 = reinterpret_cast<const float4 *>(qrow);
+            const float4 *b4 = reinterpret_cast<const float4 *>(brow);
+            const int hd4 = a.head_dim >> 2;
+            for (int d = lane_d; d < hd4; d += kWarp) {
+                const float4 qv = q4[d];
+                const float4 bv = b4[d];
+                acc = __fmaf_rn(bv.x, qv.x, acc);
+                acc = __fmaf_rn(bv.y, qv.y, acc);
+                acc = __fmaf_rn(bv.z, qv.z, acc);
+                acc = __fmaf_rn(bv.w, qv.w, acc);
+            }
+        } else {
+            for (int d = lane_d; d < a.head_dim; d += kWarp) {
+                acc = __fmaf_rn(brow[d], qrow[d], acc);
+            }
+        }
+        acc = warp_sum(acc);
+        if (lane_d == 0) {
+            const float qv = acc * scale_l2;
+            if (!isfinite(acc) || !isfinite(qv)) {
+                atomicOr(a.status, kStatusInvalidStepState);
+                qz_out[p] = NAN;
+            } else {
+                qz_out[p] = qv;
+            }
+        }
+    }
+}
+
+__device__ inline bool load_qz_smem(const ScoreArgs &a, int kvh, int s, int group, float *qz,
+                                    int tid) {
+    const size_t ml_floats =
+        (size_t)a.n_kv_head * (size_t)a.n_samples * (size_t)a.n_splits * (size_t)group * 2u;
+    const int pairs = group * a.rank;
+    const float *qz_in =
+        a.partials + ml_floats + ((size_t)kvh * (size_t)a.n_samples + (size_t)s) * (size_t)pairs;
+    int bad = 0;
+    for (int p = tid; p < pairs; p += kScoreThreads) {
+        const float v = qz_in[p];
+        if (!isfinite(v)) bad = 1;
+        qz[p] = v;
+    }
+    return !__syncthreads_or(bad);
+}
+
+__global__ void sparse_block_sketch_score_qz_k(ScoreArgs a) {
+    const int kvh = blockIdx.x, s = blockIdx.y, tid = threadIdx.x;
+    const int warp_id = tid >> 5, lane_d = tid & 31;
+    const int group = a.n_q_head / a.n_kv_head;
+    const size_t ml_floats =
+        (size_t)a.n_kv_head * (size_t)a.n_samples * (size_t)a.n_splits * (size_t)group * 2u;
+    const int pairs = group * a.rank;
+    float *qz_out =
+        a.partials + ml_floats + ((size_t)kvh * (size_t)a.n_samples + (size_t)s) * (size_t)pairs;
+    compute_qz_global(a, kvh, s, group, qz_out, warp_id, lane_d);
+}
+
 __global__ void sparse_block_sketch_score_pass1_k(ScoreArgs a) {
     const int kvh = blockIdx.x, s = blockIdx.y, split = blockIdx.z, tid = threadIdx.x;
     const int warp_id = tid >> 5, lane_d = tid & 31;
@@ -762,7 +838,7 @@ __global__ void sparse_block_sketch_score_pass1_k(ScoreArgs a) {
         return;
     }
 
-    if (!compute_qz_smem(a, kvh, s, group, qz, warp_id, lane_d)) {
+    if (!load_qz_smem(a, kvh, s, group, qz, tid)) {
         if (tid == 0) {
             atomicOr(a.status, kStatusInvalidStepState);
             for (int lane = 0; lane < group; ++lane) {
@@ -831,7 +907,7 @@ __global__ void sparse_block_sketch_score_pass2_k(ScoreArgs a) {
 
     extern __shared__ float smem[];
     float *qz = smem;
-    float *m_sh = qz + group * a.rank + 2 * group * kScoreWarps;
+    float *m_sh = qz + group * a.rank;
     float *inv_s = m_sh + group;
 
     const size_t head_sample_base =
@@ -839,34 +915,42 @@ __global__ void sparse_block_sketch_score_pass2_k(ScoreArgs a) {
     const float *p_in = a.partials + head_sample_base;
 
     int bad = 0;
-    if (tid == 0) {
-        for (int lane = 0; lane < group; ++lane) {
-            float ml = -INFINITY;
-            for (int sp = 0; sp < a.n_splits; ++sp) {
-                const float mp = p_in[((size_t)sp * group + lane) * 2u];
-                const float lp = p_in[((size_t)sp * group + lane) * 2u + 1u];
-                if (!isfinite(lp) || lp < 0.f || (mp == -INFINITY ? lp != 0.f : !isfinite(mp))) {
+    for (int lane = warp_id; lane < group; lane += kScoreWarps) {
+        float m0 = -INFINITY, l0 = 0.f, m1 = -INFINITY, l1 = 0.f;
+        int lbad = 0;
+        if (lane_d < a.n_splits) {
+            m0 = p_in[((size_t)lane_d * group + lane) * 2u];
+            l0 = p_in[((size_t)lane_d * group + lane) * 2u + 1u];
+            if (!isfinite(l0) || l0 < 0.f || (m0 == -INFINITY ? l0 != 0.f : !isfinite(m0))) {
+                lbad = 1;
+            }
+        }
+        const int sp1 = lane_d + kWarp;
+        if (sp1 < a.n_splits) {
+            m1 = p_in[((size_t)sp1 * group + lane) * 2u];
+            l1 = p_in[((size_t)sp1 * group + lane) * 2u + 1u];
+            if (!isfinite(l1) || l1 < 0.f || (m1 == -INFINITY ? l1 != 0.f : !isfinite(m1))) {
+                lbad = 1;
+            }
+        }
+        if (__any_sync(0xffffffffu, lbad)) {
+            bad = 1;
+        } else {
+            const float ml = warp_max(fmaxf(m0, m1));
+            if (!isfinite(ml)) {
+                bad = 1;
+            } else {
+                float c = 0.f;
+                if (m0 != -INFINITY) c += l0 * exp2f(m0 - ml);
+                if (m1 != -INFINITY) c += l1 * exp2f(m1 - ml);
+                const float total = warp_sum(c);
+                if (!isfinite(total) || total <= 0.f) {
                     bad = 1;
-                    break;
+                } else if (lane_d == 0) {
+                    m_sh[lane] = ml;
+                    inv_s[lane] = 1.f / total;
                 }
-                if (mp > ml) ml = mp;
             }
-            if (bad || !isfinite(ml)) {
-                bad = 1;
-                break;
-            }
-            float total = 0.f;
-            for (int sp = 0; sp < a.n_splits; ++sp) {
-                const float mp = p_in[((size_t)sp * group + lane) * 2u];
-                const float lp = p_in[((size_t)sp * group + lane) * 2u + 1u];
-                if (mp != -INFINITY) total += lp * exp2f(mp - ml);
-            }
-            if (!isfinite(total) || total <= 0.f) {
-                bad = 1;
-                break;
-            }
-            m_sh[lane] = ml;
-            inv_s[lane] = 1.f / total;
         }
     }
     if (__syncthreads_or(bad)) {
@@ -874,7 +958,7 @@ __global__ void sparse_block_sketch_score_pass2_k(ScoreArgs a) {
         return;
     }
 
-    if (!compute_qz_smem(a, kvh, s, group, qz, warp_id, lane_d)) {
+    if (!load_qz_smem(a, kvh, s, group, qz, tid)) {
         if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
         return;
     }
@@ -1238,12 +1322,19 @@ extern "C" int inference_cuda_sparse_block_sketch_score_split_launch(
         a.scale = in->scale;
         a.q_total_rows = in->q_total_rows;
         a.n_splits = in->n_splits;
-        const int shared = (group * (a.rank + 2 * kScoreWarps + 2)) * (int)sizeof(float);
+        const int shared1 = (group * (a.rank + 2 * kScoreWarps)) * (int)sizeof(float);
+        const int shared2 = (group * (a.rank + 2)) * (int)sizeof(float);
+        const dim3 qz_grid(a.n_kv_head, a.n_samples);
         const dim3 grid(a.n_kv_head, a.n_samples, a.n_splits);
-        sparse_block_sketch_score_pass1_k<<<grid, kScoreThreads, shared, (cudaStream_t)stream>>>(a);
+        sparse_block_sketch_score_qz_k<<<qz_grid, kScoreThreads, 0, (cudaStream_t)stream>>>(a);
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         if (failure.err == INFERENCE_CUDA_OK) {
-            sparse_block_sketch_score_pass2_k<<<grid, kScoreThreads, shared,
+            sparse_block_sketch_score_pass1_k<<<grid, kScoreThreads, shared1,
+                                                (cudaStream_t)stream>>>(a);
+            failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        }
+        if (failure.err == INFERENCE_CUDA_OK) {
+            sparse_block_sketch_score_pass2_k<<<grid, kScoreThreads, shared2,
                                                 (cudaStream_t)stream>>>(a);
             failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         }

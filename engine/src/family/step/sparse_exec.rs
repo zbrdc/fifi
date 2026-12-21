@@ -151,8 +151,11 @@ pub(crate) const MAX_SCORE_PARTIALS_SAMPLES: usize = 8;
 pub(crate) const AUTO_SCORE_PARTIALS_SPLITS: usize = 32;
 
 /// Device bytes allocated for `SparseExec::score_partials` when `block_sketch` is enabled.
-pub(crate) fn score_partials_bytes(n_q_head: usize) -> u64 {
-    n_q_head as u64 * MAX_SCORE_PARTIALS_SAMPLES as u64 * AUTO_SCORE_PARTIALS_SPLITS as u64 * 8
+pub(crate) fn score_partials_bytes(n_q_head: usize, rank: usize) -> u64 {
+    n_q_head as u64
+        * MAX_SCORE_PARTIALS_SAMPLES as u64
+        * (2 * AUTO_SCORE_PARTIALS_SPLITS as u64 + rank as u64)
+        * 4
 }
 
 /// Exact device bytes of persistent sparse planes, optionally enabling block-summary-only mode
@@ -205,7 +208,7 @@ pub(crate) fn plane_bytes_with_sketch_options(
         (
             layers as u64 * n_kv_head as u64 * sketch_blocks * 2 * cfg.rank as u64 * 2,
             n_kv_head as u64 * sketch_blocks * 4,
-            score_partials_bytes(geom.n_q_head),
+            score_partials_bytes(geom.n_q_head, cfg.rank),
         )
     } else {
         (0, 0, 0)
@@ -572,12 +575,8 @@ impl SparseExec {
                     .map_err(|_| rule("block_bounds blocks above usize".into()))?;
                 let bounds_buf = context.allocate(bounds_bytes)?;
                 let scores_buf = context.allocate(score_bytes)?;
-                let part_bytes = geom
-                    .n_q_head
-                    .checked_mul(MAX_SCORE_PARTIALS_SAMPLES)
-                    .and_then(|v| v.checked_mul(AUTO_SCORE_PARTIALS_SPLITS))
-                    .and_then(|v| v.checked_mul(8))
-                    .ok_or_else(|| rule("score_partials above usize".into()))?;
+                let part_bytes = usize::try_from(score_partials_bytes(geom.n_q_head, cfg.rank))
+                    .map_err(|_| rule("score_partials above usize".into()))?;
                 let partials_buf = context.allocate(part_bytes)?;
                 let pinned_bytes = score_bytes
                     .checked_add(4)
@@ -823,8 +822,14 @@ impl SparseExec {
             && n_splits <= AUTO_SCORE_PARTIALS_SPLITS
             && let Some(part_buf) = self.score_partials.as_ref()
         {
-            let group = shape.n_q_head / shape.n_kv_head;
-            let part_bytes = shape.n_kv_head * shape.n_samples * n_splits * group * 8;
+            let part_bytes =
+                crate::kernels::cuda::resident::sparse_block_sketch::score_split_partials_bytes(
+                    shape.n_q_head,
+                    shape.n_samples,
+                    n_splits,
+                    shape.rank,
+                )
+                .ok_or_else(|| rule("split score partials byte size overflow".into()))?;
             ctx.sparse_block_sketch_score_split(
                 stream,
                 shape,
@@ -1175,10 +1180,7 @@ mod tests {
         let block_only = plane_bytes_with_full_options(&geom(), &cfg, Some(128), true, true);
         let bounds = 28u64 * 8 * ((1 << 17) / 128) * 2 * 16 * 2;
         let block_scores = 8u64 * ((1 << 17) / 128) * 4;
-        let partials = geom().n_q_head as u64
-            * MAX_SCORE_PARTIALS_SAMPLES as u64
-            * AUTO_SCORE_PARTIALS_SPLITS as u64
-            * 8;
+        let partials = score_partials_bytes(geom().n_q_head, cfg.rank);
         assert_eq!(
             block_only,
             with_blocks - (939_524_096 + 8 * (1 << 17) * 4) + bounds + block_scores + partials
@@ -1312,7 +1314,7 @@ mod tests {
             .expect("alloc splitk sparse exec");
         assert_eq!(exec.sketch_blocks(), cap);
         assert_eq!(sketch_score_split_count(hkv, 1, cap), 4);
-        assert!(exec.admitted_bytes >= score_partials_bytes(hq));
+        assert!(exec.admitted_bytes >= score_partials_bytes(hq, rank));
 
         let mut k = vec![0.0f32; 16 * hkv * hd];
         for (i, v) in k.iter_mut().enumerate() {

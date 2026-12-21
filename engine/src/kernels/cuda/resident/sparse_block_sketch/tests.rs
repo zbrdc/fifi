@@ -3,7 +3,7 @@
 use super::{
     BlockSketchAppendData, BlockSketchAppendFusedData, BlockSketchAppendShape,
     BlockSketchResetShape, BlockSketchScoreData, BlockSketchScoreShape, MAX_SCORE_SPLITS,
-    sketch_score_split_count,
+    score_split_partials_bytes, sketch_score_split_count,
 };
 use crate::family::step::block_sketch::{
     F16_QNAN, append_block_minmax_cpu, f16_to_f32, init_bounds_plane, score_blocks_minmax_cpu,
@@ -1290,7 +1290,6 @@ fn sparse_block_sketch_score_split_parity_and_refusals() {
         (4, 2, 64, 6, 8, 9, 9, 1, 3), // scalar fallback + skip-memset direct store
         (16, 2, 256, 16, 16, 65, 65, 1, 64), // MAX_SCORE_SPLITS boundary
     ] {
-        let group = hq / hkv;
         let rows = bt * blocks;
         let mut rng = Rng::new(0x51a7_c0de ^ ((hd as u64) << 8) ^ (n_splits as u64));
         let mut k = vec![0.0f32; rows * hkv * hd];
@@ -1365,7 +1364,7 @@ fn sparse_block_sketch_score_split_parity_and_refusals() {
         // Pre-fill scores with sentinel to verify skip-memset overwrites every slot when full.
         let sentinel = vec![99.0f32; hkv * blocks];
         let scores_dev = ctx.upload(&f32s_to_bytes(&sentinel)).expect("scores");
-        let partials_bytes = hkv * n_samples * n_splits * group * 8;
+        let partials_bytes = score_split_partials_bytes(hq, n_samples, n_splits, rank).expect("pb");
         let partials_dev = ctx.allocate(partials_bytes).expect("partials");
         let status_dev = ctx.upload(&0u32.to_le_bytes()).expect("status");
         ctx.sparse_block_sketch_score_split(
@@ -1417,7 +1416,6 @@ fn sparse_block_sketch_score_split_parity_and_refusals() {
     // corrupting block_scores.
     let (hq, hkv, hd, rank, blocks, n_splits) =
         (16usize, 2usize, 256usize, 16usize, 16usize, 4usize);
-    let group = hq / hkv;
     let q_dev = ctx
         .upload(&f32s_to_bytes(&vec![0.1f32; hq * hd]))
         .expect("q");
@@ -1435,7 +1433,7 @@ fn sparse_block_sketch_score_split_parity_and_refusals() {
     let scores_dev = ctx
         .upload(&f32s_to_bytes(&vec![-7.0f32; hkv * blocks]))
         .expect("scores");
-    let part_bytes = hkv * n_splits * group * 8;
+    let part_bytes = score_split_partials_bytes(hq, 1, n_splits, rank).expect("pb");
     let part_dev = ctx.allocate(part_bytes).expect("part");
     let status_dev = ctx.upload(&0u32.to_le_bytes()).expect("status");
     let sh = BlockSketchScoreShape {
@@ -1537,6 +1535,38 @@ fn sparse_block_sketch_score_split_parity_and_refusals() {
         poisoned_head0.iter().all(|&v| v == -7.0),
         "head 0 must remain untouched on pass1 failure: {poisoned_head0:?}"
     );
+
+    // Non-finite query must propagate NAN from qz_k -> pass1_k -> pass2_k without touching scores.
+    status_dev
+        .write_at(&stream, 0, &0u32.to_le_bytes())
+        .expect("clear status qnan");
+    let mut bad_q = vec![0.1f32; hq * hd];
+    bad_q[3] = f32::NAN;
+    let bad_q_dev = ctx.upload(&f32s_to_bytes(&bad_q)).expect("bad_q");
+    let zero_bounds_dev = ctx.upload(&vec![0u8; bounds_elems * 2]).expect("zb");
+    scores_dev
+        .write_at(&stream, 0, &f32s_to_bytes(&vec![-9.0f32; hkv * blocks]))
+        .expect("sentinel scores");
+    ctx.sparse_block_sketch_score_split(
+        &stream,
+        sh,
+        n_splits,
+        BlockSketchScoreData {
+            q: bad_q_dev.range(0, hq * hd * 4).expect("bqr"),
+            basis: basis_dev.range(0, hkv * rank * hd * 4).expect("bas"),
+            bounds: zero_bounds_dev.range(0, bounds_elems * 2).expect("zb"),
+            block_scores: scores_dev.range(0, hkv * blocks * 4).expect("sc"),
+            status: status_dev.range(0, 4).expect("st"),
+        },
+        part_dev.range(0, part_bytes).expect("pt"),
+    )
+    .expect("qnan split launch");
+    assert_eq!(read_u32(&status_dev, &stream), 4);
+    let qnan_head0 = read_f32s(&scores_dev, &stream, blocks);
+    assert!(
+        qnan_head0.iter().all(|&v| v == -9.0),
+        "head 0 must remain untouched on qz_k failure: {qnan_head0:?}"
+    );
 }
 
 #[test]
@@ -1595,7 +1625,7 @@ fn bench_sparse_block_sketch_score_split() {
     let scores_dev = ctx.allocate(hkv * max_blocks * 4).expect("scores");
     let status_dev = ctx.upload(&0u32.to_le_bytes()).expect("status");
     let part_dev = ctx
-        .allocate(hkv * 8 * MAX_SCORE_SPLITS * gqa * 8)
+        .allocate(score_split_partials_bytes(hq, 8, MAX_SCORE_SPLITS, rank).expect("pb"))
         .expect("partials");
     let scale = 1.0 / (rank as f32).sqrt();
     for n_samples in [1usize, 8usize] {
@@ -1641,7 +1671,8 @@ fn bench_sparse_block_sketch_score_split() {
             let base_us = t0.elapsed().as_secs_f64() * 1e6 / base_iters as f64;
             let auto_sp = sketch_score_split_count(hkv, n_samples, past_blocks);
             for splits in [8usize, 16, 32, 64] {
-                let part_bytes = hkv * n_samples * splits * gqa * 8;
+                let part_bytes =
+                    score_split_partials_bytes(hq, n_samples, splits, rank).expect("pb");
                 let run_sp = || {
                     ctx.sparse_block_sketch_score_split(
                         &stream,

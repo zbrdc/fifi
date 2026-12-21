@@ -128,7 +128,7 @@ typedef struct inference_cuda_sparse_block_sketch_score_split_args {
     const void *bounds;   /* fp16 [n_kv_head][blocks][2][rank] */
     void *block_scores;   /* f32 [n_kv_head][blocks] */
     void *status;         /* one device i32: receives mask 4 on non-finite value */
-    void *partials;       /* f32 [n_kv_head][n_samples][n_splits][group][2] (m, l) */
+    void *partials;       /* f32 [n_kv_head][n_samples][n_splits][group][2] (m, l) then [n_kv_head][n_samples][group][rank] qz */
     int n_samples;        /* 1..65535 */
     int q_stride_floats;  /* >= n_q_head * head_dim when n_samples > 1 (ignored if n_samples == 1) */
     int n_q_head;         /* n_kv_head * group, group 1..16 */

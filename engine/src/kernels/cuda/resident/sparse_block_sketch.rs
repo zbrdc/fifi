@@ -36,6 +36,21 @@ pub(crate) const MAX_CELLS: usize = (1 << 30) - 1;
 pub(crate) const MAX_BLOCKS: usize = 1 << 24;
 pub(crate) const MAX_SCORE_SPLITS: usize = 64;
 
+/// Bytes required for `sparse_block_sketch_score_split`'s combined `(m, l)` partials and
+/// precomputed `qz` buffer: `n_q_head * n_samples * (2 * n_splits + rank) * 4`.
+pub(crate) fn score_split_partials_bytes(
+    n_q_head: usize,
+    n_samples: usize,
+    n_splits: usize,
+    rank: usize,
+) -> Option<usize> {
+    let per_head_sample = n_splits.checked_mul(2)?.checked_add(rank)?;
+    n_q_head
+        .checked_mul(n_samples)?
+        .checked_mul(per_head_sample)?
+        .checked_mul(4)
+}
+
 /// Picks a split factor targeting up to 128 total CTAs while keeping at least 512 sub-blocks per
 /// split (and capping at 32 splits so per-CTA `Q*basis` recomputation never dominates).
 pub(crate) fn sketch_score_split_count(
@@ -566,7 +581,8 @@ impl CudaContext {
     /// Multi-CTA split-reduce variant of [`Self::sparse_block_sketch_score`], splitting
     /// `past_blocks` across `n_splits` (`1..=MAX_SCORE_SPLITS`) threadblocks in `grid.z` to
     /// saturate GPU SMs on long contexts. `partials` holds
-    /// `n_kv_head * n_samples * n_splits * (n_q_head / n_kv_head) * 2` `f32` `(m, l)` entries.
+    /// `n_q_head * n_samples * (2 * n_splits + rank)` `f32` entries (`(m, l)` partials followed by
+    /// precomputed `qz`).
     pub(crate) fn sparse_block_sketch_score_split(
         &self,
         stream: &DeviceStream,
@@ -636,13 +652,9 @@ impl CudaContext {
         let b_bytes = shape.n_kv_head * shape.rank * shape.head_dim * 4;
         let bounds_bytes = shape.n_kv_head * shape.blocks * 2 * shape.rank * 2;
         let out_bytes = shape.n_kv_head * shape.blocks * 4;
-        let part_bytes = shape
-            .n_kv_head
-            .checked_mul(shape.n_samples)
-            .and_then(|v| v.checked_mul(n_splits))
-            .and_then(|v| v.checked_mul(group))
-            .and_then(|v| v.checked_mul(8))
-            .ok_or_else(|| rule(TAG, "partials byte size overflow"))?;
+        let part_bytes =
+            score_split_partials_bytes(shape.n_q_head, shape.n_samples, n_splits, shape.rank)
+                .ok_or_else(|| rule(TAG, "partials byte size overflow"))?;
         require_fit("q", &data.q, q_bytes, 4)?;
         require_fit("basis", &data.basis, b_bytes, 4)?;
         require_fit("bounds", &data.bounds, bounds_bytes, 4)?;

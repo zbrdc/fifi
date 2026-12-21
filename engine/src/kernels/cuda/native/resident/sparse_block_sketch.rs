@@ -670,7 +670,12 @@ pub(in crate::kernels::cuda) fn sparse_block_sketch_score_split_launch(
     let b_need = product(&[hkv, rank, hd, 4])?;
     let bounds_need = product(&[hkv, blocks, 2, rank, 2])?;
     let out_need = product(&[hkv, blocks, 4])?;
-    let part_need = product(&[hkv, ns, splits, group, 2, 4])?;
+    let ml_floats = product(&[hkv, ns, splits, group, 2])?;
+    let qz_floats = product(&[hkv, ns, group, rank])?;
+    let part_floats = ml_floats
+        .checked_add(qz_floats)
+        .ok_or_else(invalid_argument)?;
+    let part_need = product(&[part_floats, 4])?;
     if !(fits(&io.q, q_need)
         && fits(&io.basis, b_need)
         && fits(&io.bounds, bounds_need)

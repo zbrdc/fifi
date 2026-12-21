@@ -8916,7 +8916,10 @@ pub(crate) fn plan_dormant_physical_backing(
                 bounds
                     .checked_add(scores)
                     .and_then(|v| {
-                        v.checked_add(super::sparse_exec::score_partials_bytes(spec.heads_q))
+                        v.checked_add(super::sparse_exec::score_partials_bytes(
+                            spec.heads_q,
+                            cfg.rank,
+                        ))
                     })
                     .ok_or_else(|| {
                         EngError::MemoryPlan("dormant block_sketch bytes overflow".into())
@@ -8979,7 +8982,10 @@ pub(crate) fn plan_dormant_physical_backing(
                 bounds
                     .checked_add(scores)
                     .and_then(|v| {
-                        v.checked_add(super::sparse_exec::score_partials_bytes(spec.heads_q))
+                        v.checked_add(super::sparse_exec::score_partials_bytes(
+                            spec.heads_q,
+                            cfg.rank,
+                        ))
                     })
                     .ok_or_else(|| {
                         EngError::MemoryPlan("dormant block_sketch bytes overflow".into())
@@ -10152,7 +10158,7 @@ pub(crate) fn plan_step_rows_for_free_with_tiers(
                             0
                         };
                         let block_sketch_fixed = if cfg.block_sketch {
-                            super::sparse_exec::score_partials_bytes(spec.heads_q)
+                            super::sparse_exec::score_partials_bytes(spec.heads_q, cfg.rank)
                         } else {
                             0
                         };
