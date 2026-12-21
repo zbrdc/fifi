@@ -11,6 +11,7 @@
 pub(crate) mod cuda_eval;
 pub(crate) mod fast_linear;
 pub(crate) mod page_batch;
+pub(crate) mod runtime_policy;
 #[cfg(test)]
 mod tests;
 
