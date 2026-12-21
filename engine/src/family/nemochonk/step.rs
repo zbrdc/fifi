@@ -1263,8 +1263,8 @@ fn push_f32s(out: &mut Vec<u8>, values: &[f32]) {
     out.reserve(values.len().saturating_mul(4));
     for chunk in values.chunks(256) {
         let mut buf = [0u8; 1024];
-        for (dst, &value) in buf.chunks_exact_mut(4).zip(chunk) {
-            dst.copy_from_slice(&value.to_le_bytes());
+        for (dst, &value) in buf.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+            *dst = value.to_le_bytes();
         }
         out.extend_from_slice(&buf[..chunk.len() * 4]);
     }
