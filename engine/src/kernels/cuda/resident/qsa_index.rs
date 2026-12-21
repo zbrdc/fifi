@@ -40,7 +40,7 @@ use crate::kernels::cuda::native::resident::qsa_index::{
     qsa_score_launch_for,
 };
 use crate::kernels::cuda::native::resident::qsa_select::{
-    QsaSelectDims, QsaSelectRaw, qsa_select_launch,
+    QsaSelectDims, QsaSelectRaw, qsa_select_launch, qsa_select_signed_launch,
 };
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
 
@@ -274,6 +274,27 @@ impl CudaContext {
         self.ensure_usable()?;
         let raw = self.plan_qsa_select(&call)?;
         self.launch_on(stream, move |stream_raw| qsa_select_launch(stream_raw, raw))
+    }
+
+    /// Like [`Self::qsa_select`], ordering all `2^32` `f32` patterns as [`f32::total_cmp`] for
+    /// sparse attention indexers that produce signed scores (e.g. weighted DSA heads).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "production caller lands with DSA sparse attention migration onto qsa_select"
+        )
+    )]
+    pub(crate) fn qsa_select_signed(
+        &self,
+        stream: &DeviceStream,
+        call: QsaSelectCall<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let raw = self.plan_qsa_select(&call)?;
+        self.launch_on(stream, move |stream_raw| {
+            qsa_select_signed_launch(stream_raw, raw)
+        })
     }
 
     fn plan_qsa_index<'b>(

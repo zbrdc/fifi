@@ -1798,3 +1798,95 @@ fn qsa_index_ncu_profile_256k() -> Result<(), EngError> {
     stream.synchronize()?;
     Ok(())
 }
+
+#[test]
+fn qsa_select_signed_matches_total_cmp_order() -> Result<(), EngError> {
+    if !device_present("qsa_select_signed_matches_total_cmp_order") {
+        return Ok(());
+    }
+    let ctx = CudaContext::new()?;
+    let stream = ctx.stream()?;
+    let run = |vals: &[f32], take: usize| -> Result<Vec<i32>, EngError> {
+        let raw_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let d_scores = ctx.upload(&raw_bytes)?;
+        let d_blocks = ctx.upload(&vec![0u8; take * 4])?;
+        ctx.qsa_select_signed(
+            &stream,
+            QsaSelectCall {
+                indexer: QsaIndexer {
+                    ratio: 1,
+                    cap_blocks: vals.len(),
+                    ..indexer()
+                },
+                budget_blocks: take,
+                m: 1,
+                position: QsaPosition::Host(vals.len() - 1),
+                scores: whole(&d_scores)?,
+                blocks: whole(&d_blocks)?,
+                status: None,
+            },
+        )?;
+        stream.synchronize()?;
+        let mut out_bytes = vec![0u8; take * 4];
+        d_blocks.read_at(&stream, 0, &mut out_bytes)?;
+        Ok(out_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| i32::from_le_bytes(b))
+            .collect())
+    };
+    let expected = |vals: &[f32], take: usize| -> Vec<i32> {
+        let mut idx: Vec<usize> = (0..vals.len()).collect();
+        idx.sort_by(|&a, &b| vals[b].total_cmp(&vals[a]).then_with(|| a.cmp(&b)));
+        idx.truncate(take);
+        idx.sort_unstable();
+        idx.into_iter().map(|i| i as i32).collect()
+    };
+
+    // Mixed full-range ordering across -qNaN, -sNaN, -inf, subnormals, -0.0/+0.0, +inf, +sNaN, +qNaN.
+    let ladder: [f32; 16] = [
+        f32::from_bits(0xffff_ffff),
+        f32::from_bits(0xff80_0001),
+        f32::NEG_INFINITY,
+        -f32::MAX,
+        -f32::MIN_POSITIVE,
+        f32::from_bits(0x807f_ffff),
+        f32::from_bits(0x8000_0001),
+        -0.0,
+        0.0,
+        f32::from_bits(0x0000_0001),
+        f32::from_bits(0x007f_ffff),
+        f32::MIN_POSITIVE,
+        f32::MAX,
+        f32::INFINITY,
+        f32::from_bits(0x7f80_0001),
+        f32::from_bits(0x7fc0_0000),
+    ];
+    for take in 1..ladder.len() {
+        assert_eq!(
+            run(&ladder, take)?,
+            expected(&ladder, take),
+            "ladder take={take}"
+        );
+    }
+    // Isolated cutoff-straddling checks: +0.0 beats -0.0, and negative ties go to lower index.
+    assert_eq!(run(&[-0.0, 0.0], 1)?, vec![1]);
+    assert_eq!(run(&[-1.0, -2.0, -2.0], 2)?, vec![0, 1]);
+    assert_eq!(run(&[-5.0, -0.0, -2.0, -0.0], 2)?, vec![1, 3]);
+    assert_eq!(
+        run(
+            &[f32::from_bits(0x8000_0001), f32::from_bits(0x807f_ffff)],
+            1
+        )?,
+        vec![0]
+    );
+    assert_eq!(
+        run(
+            &[f32::from_bits(0x7f80_0001), f32::from_bits(0x7fff_ffff)],
+            1
+        )?,
+        vec![1]
+    );
+    Ok(())
+}

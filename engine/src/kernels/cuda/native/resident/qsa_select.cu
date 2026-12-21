@@ -49,8 +49,13 @@ bool valid(const inference_cuda_qsa_select_args &a, void *stream) {
            apart(a.status, 4, a.pos, 4);
 }
 
+template <bool Signed>
 __device__ __forceinline__ unsigned key_of(float score) {
     const unsigned bits = __float_as_uint(score);
+    if constexpr (Signed) {
+        // Exact bijective order-preserving map matching Rust f32::total_cmp across all 2^32 bits.
+        return (bits & 0x80000000u) != 0u ? ~bits : (bits ^ 0x80000000u);
+    }
     // Negative values and NaN (sign bit or exponent all ones with a payload) count as +0.
     return (bits >> 31) != 0 || bits > 0x7f800000u ? 0u : bits;
 }
@@ -83,6 +88,7 @@ struct SelectArgs {
 };
 
 // Grid block x selects for token x.
+template <bool Signed>
 __global__ void __launch_bounds__(kThreads) qsa_select_k(SelectArgs a) {
     __shared__ unsigned hist[kDigits];
     __shared__ unsigned s_prefix;
@@ -106,7 +112,7 @@ __global__ void __launch_bounds__(kThreads) qsa_select_k(SelectArgs a) {
         for (int d = tid; d < kDigits; d += kThreads) hist[d] = 0;
         __syncthreads();
         for (int i = tid; i < blocks; i += kThreads) {
-            const unsigned k = key_of(scores[i]);
+            const unsigned k = key_of<Signed>(scores[i]);
             if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & (kDigits - 1)], 1u);
         }
         __syncthreads();
@@ -131,7 +137,7 @@ __global__ void __launch_bounds__(kThreads) qsa_select_k(SelectArgs a) {
     int written = 0, equal_seen = 0;
     for (int chunk = 0; chunk < blocks; chunk += kThreads) {
         const int i = chunk + tid;
-        const unsigned k = i < blocks ? key_of(scores[i]) : 0u;
+        const unsigned k = i < blocks ? key_of<Signed>(scores[i]) : 0u;
         const bool above = i < blocks && k > prefix;
         const bool equal = i < blocks && k == prefix;
         int equal_total = 0, chosen_total = 0;
@@ -144,10 +150,8 @@ __global__ void __launch_bounds__(kThreads) qsa_select_k(SelectArgs a) {
     }
 }
 
-}  // namespace
-
-extern "C" int inference_cuda_qsa_select_launch(const inference_cuda_qsa_select_args *args,
-                                                void *stream, int *out_stage) {
+template <bool Signed>
+int launch_select(const inference_cuda_qsa_select_args *args, void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         if (args == NULL || !valid(*args, stream)) {
@@ -158,11 +162,23 @@ extern "C" int inference_cuda_qsa_select_launch(const inference_cuda_qsa_select_
         const SelectArgs k{(const float *)a.scores, (int *)a.blocks, (const int *)a.pos,
                            (int *)a.status,         a.ratio,         a.cap_blocks,
                            a.budget_blocks,         a.pos0,          a.m};
-        qsa_select_k<<<a.m, kThreads, 0, (cudaStream_t)stream>>>(k);
+        qsa_select_k<Signed><<<a.m, kThreads, 0, (cudaStream_t)stream>>>(k);
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
     } catch (...) {
         return INFERENCE_CUDA_NATIVE_EXCEPTION;
     }
+}
+
+}  // namespace
+
+extern "C" int inference_cuda_qsa_select_launch(const inference_cuda_qsa_select_args *args,
+                                                void *stream, int *out_stage) {
+    return launch_select<false>(args, stream, out_stage);
+}
+
+extern "C" int inference_cuda_qsa_select_signed_launch(const inference_cuda_qsa_select_args *args,
+                                                       void *stream, int *out_stage) {
+    return launch_select<true>(args, stream, out_stage);
 }

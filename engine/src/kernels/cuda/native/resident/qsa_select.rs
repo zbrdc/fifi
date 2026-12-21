@@ -53,6 +53,13 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+
+    #[link_name = "inference_cuda_qsa_select_signed_launch"]
+    fn qsa_select_signed_raw(
+        args: *const QsaSelectArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
 }
 
 /// `m` tokens, blocks of `ratio` positions, a score row of `cap_blocks` per token, and at most
@@ -106,11 +113,10 @@ fn check_select(call: &QsaSelectRaw<'_>) -> bool {
     sized && all_apart(&written, &read)
 }
 
-/// Queues the selection kernel on `stream`: per token, the indices of the best blocks at its
-/// position, in ascending order.
-pub(in crate::kernels::cuda) fn qsa_select_launch(
+fn qsa_select_impl(
     stream: &RawStream,
     call: QsaSelectRaw<'_>,
+    signed: bool,
 ) -> Result<(), DeviceFailure> {
     if !check_select(&call) {
         return Err(invalid_argument());
@@ -134,6 +140,30 @@ pub(in crate::kernels::cuda) fn qsa_select_launch(
     // from each other and from `scores` and `pos`; the entry checks the addresses again. The
     // allocations outlive the queued work (`inference_cuda_free` synchronizes first). `args` is
     // a live local read only during the call, `stream` is live and `stage` is writable.
-    let status = unsafe { qsa_select_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
+    let status = unsafe {
+        if signed {
+            qsa_select_signed_raw(&raw const args, stream.0.as_ptr(), &mut stage)
+        } else {
+            qsa_select_raw(&raw const args, stream.0.as_ptr(), &mut stage)
+        }
+    };
     checked(status, stage)
+}
+
+/// Queues the selection kernel on `stream`: per token, the indices of the best blocks at its
+/// position, in ascending order (negative and NaN scores clamp to `+0`).
+pub(in crate::kernels::cuda) fn qsa_select_launch(
+    stream: &RawStream,
+    call: QsaSelectRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    qsa_select_impl(stream, call, false)
+}
+
+/// Like [`qsa_select_launch`], ranking all `2^32` `f32` bit patterns in exact `f32::total_cmp`
+/// order (supporting signed scores, `-0.0 < +0.0`, `-inf/+inf`, and `-NaN/+NaN`).
+pub(in crate::kernels::cuda) fn qsa_select_signed_launch(
+    stream: &RawStream,
+    call: QsaSelectRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    qsa_select_impl(stream, call, true)
 }

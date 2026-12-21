@@ -45,6 +45,11 @@ typedef struct inference_cuda_qsa_select_args {
 int inference_cuda_qsa_select_launch(const inference_cuda_qsa_select_args *args, void *stream,
                                      int *out_stage);
 
+/* Exact signed IEEE-754 variant (orders all 2^32 f32 patterns as Rust f32::total_cmp, including
+ * negative scores, -0.0 < +0.0, -inf/+inf, and -NaN/+NaN). Same argument contract and limits. */
+int inference_cuda_qsa_select_signed_launch(const inference_cuda_qsa_select_args *args,
+                                            void *stream, int *out_stage);
+
 #ifdef __cplusplus
 }
 #endif
