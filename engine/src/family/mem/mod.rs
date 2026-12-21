@@ -93,6 +93,10 @@ pub(crate) use resource_ledger::{
 /// enough that the store spills to disk, and whether a disk read may land. A read is therefore
 /// admitted exactly where a save of the same entry is.
 pub(crate) fn entry_room_bytes(label: &'static str) -> Option<u64> {
+    #[cfg(test)]
+    if let Some(host) = FAKE_HOST.with(|fake| fake.borrow().clone()) {
+        return Some(host.payload_spare());
+    }
     #[cfg(target_os = "macos")]
     {
         let _ = label;
@@ -100,11 +104,8 @@ pub(crate) fn entry_room_bytes(label: &'static str) -> Option<u64> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        #[cfg(test)]
-        let fake = FAKE_HOST.with(|fake| fake.borrow().clone());
-        #[cfg(not(test))]
-        let fake: Option<HostFacts> = None;
-        fake.or_else(|| HostFacts::read(label, label).ok())
+        HostFacts::read(label, label)
+            .ok()
             .map(|host| host.payload_spare())
     }
 }
