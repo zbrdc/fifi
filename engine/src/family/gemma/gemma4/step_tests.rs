@@ -37,6 +37,7 @@ fn local(heads: usize, kv_heads: usize, head_dim: usize, window: usize) -> Atten
         head_dim,
         window: Some(window),
         kv_source: None,
+        k_eq_v: false,
     }
 }
 
@@ -47,6 +48,7 @@ fn global(heads: usize, kv_heads: usize, head_dim: usize) -> Attention {
         head_dim,
         window: None,
         kv_source: None,
+        k_eq_v: true,
     }
 }
 
@@ -227,7 +229,7 @@ impl Fixture {
                     attn.head_dim,
                     0.125,
                 );
-                if attn.window.is_some() {
+                if !attn.k_eq_v {
                     push_dense(
                         &mut fixture.dense,
                         &mut rng,
@@ -1310,7 +1312,10 @@ fn shared_kv_layers_reuse_physical_planes_and_match_reference() {
 fn ple_geometry_validates_dim_and_omits_postnorm_scale() {
     use crate::family::step::recipe::Site;
     let l0 = local(32, 16, 256, WINDOW);
-    let g1 = global(32, 4, 512);
+    let g1 = Attention {
+        k_eq_v: false,
+        ..global(32, 4, 512)
+    };
     let geom = Geometry {
         hidden: HIDDEN,
         ffn: FFN,
@@ -1339,6 +1344,14 @@ fn ple_geometry_validates_dim_and_omits_postnorm_scale() {
         };
         assert!(bad.check(CELLS).is_err(), "expected refusal for {bad_dim}");
     }
+    let bad_local = Geometry {
+        layers: vec![Attention { k_eq_v: true, ..l0 }],
+        ..geom
+    };
+    assert!(
+        bad_local.check(CELLS).is_err(),
+        "local sliding attention must reject k_eq_v"
+    );
 }
 
 fn ple_reference_feed(
@@ -1388,9 +1401,10 @@ fn ple_reference_feed(
                 src
             } else {
                 let k = matvec(f.dense(&name("attn_k.weight")), &xn);
-                let v = match attn.window {
-                    Some(_) => matvec(f.dense(&name("attn_v.weight")), &xn),
-                    None => k.clone(),
+                let v = if attn.k_eq_v {
+                    k.clone()
+                } else {
+                    matvec(f.dense(&name("attn_v.weight")), &xn)
                 };
                 let mut kh = heads_norm(&k, Some(f.raw(&name("attn_k_norm.weight"))), d);
                 let vh = heads_norm(&v, None, d);
@@ -1459,7 +1473,10 @@ fn ple_and_shared_kv_match_reference() {
         return;
     };
     let l0 = local(32, 16, 256, WINDOW);
-    let g1 = global(32, 4, 512);
+    let g1 = Attention {
+        k_eq_v: false,
+        ..global(32, 4, 512)
+    };
     let geom = Geometry {
         hidden: HIDDEN,
         ffn: FFN,

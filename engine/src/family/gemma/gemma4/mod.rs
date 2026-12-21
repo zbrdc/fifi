@@ -1,3 +1,12 @@
+#[cfg(feature = "native-cuda")]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Bolt E4B GemmaStep opener staged prior to serve cutover"
+    )
+)]
+pub(crate) mod bolt_step;
 mod config;
 mod gguf;
 #[cfg(feature = "native-cuda")]

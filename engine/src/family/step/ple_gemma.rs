@@ -251,6 +251,12 @@ impl GemmaPle {
         self.ids.write_at(stream, 0, &bytes)
     }
 
+    /// Validated device range of the `n` uploaded `i32` token ids for `embed_native`.
+    pub(crate) fn ids_range(&self, n: usize) -> Result<DeviceRange<'_>, EngError> {
+        self.check_rows(n)?;
+        self.ids.range(0, n * size_of::<i32>())
+    }
+
     fn check_rows(&self, n: usize) -> Result<(), EngError> {
         if !(1..=self.cfg.max_rows).contains(&n) {
             return Err(EngError::BadRequest(format!(

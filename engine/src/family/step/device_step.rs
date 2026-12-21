@@ -47,6 +47,21 @@ pub(crate) trait RowsStep {
     fn run_tokens(&mut self, _tokens: &[u32], rows: &[f32], pos0: usize) -> Result<(), EngError> {
         self.run(rows, pos0)
     }
+    /// Runs 1..=`chunk_rows` token ids directly via on-device embedding lookup starting at `pos0`.
+    /// Defaults to refusing; steps with device-resident embedding tables override this.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "called by IdsDeviceStep when Bolt E4B serves via GemmaStep"
+        )
+    )]
+    fn run_ids(&mut self, _tokens: &[u32], _pos0: usize) -> Result<(), EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: on-device token embedding is not supported",
+            self.family()
+        )))
+    }
     /// Launches the output head of the chunk just run; the logits of its row `row` land in
     /// `core().logits`.
     fn head_row(&self, row: usize) -> Result<(), EngError>;
@@ -214,6 +229,142 @@ impl<S: RowsStep, E: Embedding> DeviceStep for RowsDeviceStep<S, E> {
     }
 
     /// An imported state starts a new chunk: the plane and the row count begin at zero.
+    fn after_state_import(&mut self) {
+        self.step.core().cur.set(0);
+        self.rows.set(0);
+    }
+}
+
+/// [`DeviceStep`] over a [`RowsStep`] that embeds token ids directly on device via
+/// [`RowsStep::run_ids`], avoiding host embedding reads and double residency.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "consumed by staged Bolt E4B GemmaStep opener prior to serve cutover"
+    )
+)]
+pub(crate) struct IdsDeviceStep<S> {
+    pub(crate) step: S,
+    rows: Cell<usize>,
+}
+
+impl<S: RowsStep> IdsDeviceStep<S> {
+    pub(crate) fn new(step: S) -> Self {
+        Self {
+            step,
+            rows: Cell::new(0),
+        }
+    }
+}
+
+impl<S: RowsStep> ChunkStep for IdsDeviceStep<S> {
+    fn family(&self) -> &'static str {
+        self.step.family()
+    }
+
+    fn chunk_rows(&self) -> usize {
+        self.step.chunk_rows()
+    }
+
+    fn cells(&self) -> usize {
+        self.step.state().rows()
+    }
+
+    fn vocab(&self) -> usize {
+        self.step.vocab()
+    }
+
+    fn run_chunk(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError> {
+        self.rows.set(tokens.len());
+        self.step.run_ids(tokens, pos0)
+    }
+
+    fn check_status(&self) -> Result<(), EngError> {
+        self.step.check_status()
+    }
+
+    fn head_row(&self, row: usize) -> Result<Vec<f32>, EngError> {
+        walk::check_head_row(self.step.family(), row, self.rows.get())?;
+        self.step.head_row(row)?;
+        self.step.stream().synchronize()?;
+        read_logits_row(self.step.stream(), &self.step.core().logits, self.vocab())
+    }
+
+    fn drain(&self) -> Result<(), EngError> {
+        self.step.stream().synchronize()
+    }
+}
+
+impl<S: RowsStep> DeviceStep for IdsDeviceStep<S> {
+    const OPERATION: &'static str = S::OPERATION;
+
+    fn prefill_rows(&self) -> Option<usize> {
+        Some(self.step.chunk_rows().max(1))
+    }
+
+    fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
+        walk::feed(self, tokens, pos, HeadRows::None)?;
+        Ok(())
+    }
+
+    fn decode_to_logits(&mut self, token: u32, pos: usize) -> Result<(), EngError> {
+        self.run_chunk(&[token], pos)?;
+        self.check_status()?;
+        self.step.head_row(0)
+    }
+
+    fn shortlist_io(&self) -> Option<ShortlistIo<'_>> {
+        Some(
+            self.step
+                .core()
+                .shortlist_io(self.step.ctx(), self.step.stream(), self.vocab()),
+        )
+    }
+
+    fn takes_tokens(&self) -> bool {
+        false
+    }
+
+    fn decode_token(&mut self, _token: u32, _pos: usize, _vocab: usize) -> Result<u32, EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: this step samples from its logits row",
+            self.step.family()
+        )))
+    }
+
+    fn reset(&mut self) -> Result<(), EngError> {
+        self.step.state().reset(self.step.stream())?;
+        self.step.core().cur.set(0);
+        self.rows.set(0);
+        self.step.stream().synchronize()
+    }
+
+    fn reset_running(&mut self) -> Result<(), EngError> {
+        keep::reset_running(self.step.state(), self.step.stream())?;
+        self.step.core().cur.set(0);
+        self.rows.set(0);
+        Ok(())
+    }
+
+    fn kept_bytes(&self) -> u64 {
+        keep::bytes(self.step.state())
+    }
+
+    fn keep(&self, rows: usize) -> Result<Kept, EngError> {
+        keep::keep(self.step.state(), self.step.stream(), rows)
+    }
+
+    fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+        keep::put_back(self.step.state(), self.step.stream(), kept)?;
+        self.step.core().cur.set(0);
+        Ok(())
+    }
+
+    fn step_state(&self) -> Option<(&State, &DeviceStream)> {
+        Some((self.step.state(), self.step.stream()))
+    }
+
     fn after_state_import(&mut self) {
         self.step.core().cur.set(0);
         self.rows.set(0);

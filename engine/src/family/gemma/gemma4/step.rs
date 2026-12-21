@@ -6,8 +6,9 @@
 //! every head of q and k, turns q and k under the split-half Gemma RoPE, appends k and v to the
 //! layer's int8 KV plane and attends ([`Model::qknorm`]). A local layer keeps a ring of its
 //! window and one chunk, and attends to its window. A global layer keeps every position, takes
-//! the model's `rope_freqs.weight` divisor table, and reads its values off the raw key
-//! projection. The feed-forward joins gate and up under `gelu_tanh`, and the embedding rows take
+//! the model's `rope_freqs.weight` divisor table, and reads its values off the raw key projection
+//! when `k_eq_v` is true (Gemma 4 31B-it) or its own `attn_v` tensor when `k_eq_v` is false (Bolt
+//! E4B). The feed-forward joins gate and up under `gelu_tanh`, and the embedding rows take
 //! `sqrt(hidden)` ([`Model::embed_scale`]).
 //!
 //! One row and a chunk run the same launches: the kernels read the position of row 0 from the
@@ -44,12 +45,14 @@ use crate::family::step::state::State;
 use crate::family::step::tail::{f32_bytes, f32_values};
 use crate::family::step::walk::{self, Half};
 use crate::kernels::cuda::resident::attn_decode_gemma::{AttnDecodeGemmaCall, admit_gemma_heads};
+use crate::kernels::cuda::resident::embed::EmbedNativeCall;
 use crate::kernels::cuda::resident::kv8_append::{
     GROUP, Kv8CodeScale, Kv8Data, Kv8Shape, MAX_DECODE_ROWS,
 };
 use crate::kernels::cuda::resident::rope_gemma::{RopeGemmaCall, admit_rope_head_dim};
+use crate::kernels::cuda::resident::row_scale::RowScaleCall;
 use crate::kernels::cuda::resident::step_params::{
-    OFFSET_KV_LEN, OFFSET_POS, OFFSET_STATUS, STEP_PARAMS_BYTES, StepParams,
+    OFFSET_KV_LEN, OFFSET_POS, OFFSET_STATUS, STEP_PARAMS_BYTES, StepParams, StepStatus,
 };
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
 
@@ -63,11 +66,14 @@ pub(crate) struct Attention {
     pub(crate) kv_heads: usize,
     pub(crate) head_dim: usize,
     /// The positions a query reaches. `None`: a global layer, which keeps every position and
-    /// reads its values off the raw key projection (it has no `attn_v` tensor).
+    /// uses `rope_freqs.weight`.
     pub(crate) window: Option<usize>,
     /// Earlier physical layer whose KV cache this layer attends into (e.g. Bolt E4B's
     /// `kv_shared_layers`), or `None` when this layer owns its own KV plane.
     pub(crate) kv_source: Option<usize>,
+    /// True when global attention reads its values off the raw key projection (no `attn_v.weight`,
+    /// e.g. Gemma 4 31B-it); false when physical layers carry distinct `attn_v.weight` (Bolt E4B).
+    pub(crate) k_eq_v: bool,
 }
 
 impl Attention {
@@ -169,7 +175,7 @@ impl Geometry {
                         scoring: Scoring::QkNorm {
                             stem: format!("blk.{layer}"),
                             rope_table: global.then(|| "rope_freqs.weight".to_owned()),
-                            shared_values: global,
+                            shared_values: global && attn.k_eq_v,
                             shared_kv: attn.kv_source.is_some(),
                         },
                         slot: slots[layer],
@@ -211,12 +217,12 @@ impl Geometry {
                 ))
             })?;
             let sliding = match attn.window {
-                Some(window) => {
+                Some(window) if attn.ring().is_ring(cells) => {
                     let ring = ring_cells(window, CHUNK)
                         .ok_or_else(|| Self::refuse("the sliding window plus a chunk overflows"))?;
                     Some(SlidingWindow::new(window, CHUNK - 1, ring)?)
                 }
-                None => None,
+                _ => None,
             };
             Ok(AttentionSpec::uniform(
                 kv_format,
@@ -267,6 +273,9 @@ impl Geometry {
         for attn in &self.layers {
             admit_gemma_heads(attn.heads, attn.kv_heads)?;
             admit_rope_head_dim(attn.head_dim, attn.window.is_none())?;
+            if attn.k_eq_v && attn.window.is_some() {
+                return Err(Self::refuse("local sliding attention cannot set k_eq_v"));
+            }
             if !attn.head_dim.is_multiple_of(GROUP) {
                 return Err(Self::refuse(&format!(
                     "head_dim {} is not a multiple of {GROUP}",
@@ -431,6 +440,16 @@ impl GemmaStep {
         let ones = floats(head_dim)?;
         ones.write_at(&stream, 0, &f32_bytes(&vec![1.0; head_dim]))?;
         let io = io_of(family, &ctx, &stream, &weights, &core, false);
+        let embed = io.native("token_embd.weight")?;
+        if embed.experts().is_some() || embed.k() != hidden || embed.n_rows() != geometry.vocab {
+            return Err(Geometry::refuse(&format!(
+                "token_embd.weight has shape ({} x {}, experts={:?}), expected ({hidden} x {})",
+                embed.k(),
+                embed.n_rows(),
+                embed.experts(),
+                geometry.vocab
+            )));
+        }
         let scale_names: Vec<String> = if geometry.ple_dim.is_some() {
             (0..geometry.layers.len())
                 .map(|layer| format!("blk.{layer}.layer_output_scale.weight"))
@@ -576,6 +595,95 @@ impl GemmaStep {
         walk::visits(&mut Walk(&*self), n, pos0, |_, _| Ok(()))
     }
 
+    /// Runs `tokens` directly via on-device `embed_native` into `core.resid[0]` and walks every
+    /// layer starting at `pos0`. Requires a PLE step so the shared `ids` buffer is present.
+    pub(crate) fn run_token_ids(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError> {
+        let n = tokens.len();
+        if n == 0 || n > CHUNK {
+            return Err(EngError::BadRequest(format!(
+                "{}: a chunk takes 1..={CHUNK} tokens",
+                self.family
+            )));
+        }
+        if pos0.checked_add(n).is_none_or(|end| end > self.cells) {
+            return Err(EngError::ContextLimit(format!(
+                "{}: {n} rows at position {pos0} exceed the {} cached positions",
+                self.family, self.cells
+            )));
+        }
+        let pos_i32 = i32::try_from(pos0).map_err(|_| {
+            EngError::ContextLimit(format!("{}: position {pos0} overflows i32", self.family))
+        })?;
+        let Some(ple) = &self.ple else {
+            return Err(EngError::BadRequest(format!(
+                "{}: on-device token embedding requires PLE id buffer",
+                self.family
+            )));
+        };
+        ple.upload_tokens(&self.stream, tokens)?;
+        let params = StepParams::new(0, pos_i32)?;
+        self.params.write_at(&self.stream, 0, &params.to_bytes())?;
+        // Run `step_begin` before `embed_native` so `step_begin_k` initializes `OFFSET_STATUS`
+        // once and cannot wipe any bit flagged by the embedding gather.
+        self.ctx
+            .step_begin(&self.stream, self.params.range(0, STEP_PARAMS_BYTES)?)?;
+        let hidden = self.geometry.hidden;
+        let io = self.step_io(self.exact.get());
+        io.ctx.embed_native(
+            io.stream,
+            EmbedNativeCall {
+                weight: io.native("token_embd.weight")?,
+                ids: ple.ids_range(n)?,
+                x: self.core.resid[0].range(0, n * hidden * 4)?,
+                status: self.params.range(OFFSET_STATUS, 4)?,
+                m: n,
+            },
+        )?;
+        let scale = self.embed_scale();
+        if scale == 1.0 {
+            self.core.cur.set(0);
+        } else {
+            io.ctx.row_scale(
+                io.stream,
+                RowScaleCall {
+                    out: self.core.resid[1].range(0, n * hidden * 4)?,
+                    x: self.core.resid[0].range(0, n * hidden * 4)?,
+                    scale,
+                    m: n,
+                    n: hidden,
+                },
+            )?;
+            self.core.cur.set(1);
+        }
+        self.core.pending_forward_delta.set(false);
+        walk::visits_in(&mut Walk(&*self), 0..self.recipe.len(), n, pos0, |_, _| {
+            Ok(())
+        })
+    }
+
+    /// Reads the device status word of the last chunk and returns any latched error.
+    pub(crate) fn check_status(&self) -> Result<(), EngError> {
+        let mut bytes = [0_u8; 4];
+        self.params
+            .read_at(&self.stream, OFFSET_STATUS, &mut bytes)?;
+        if let Some(err) = StepStatus(i32::from_le_bytes(bytes)).error() {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn vocab(&self) -> usize {
+        self.geometry.vocab
+    }
+
+    pub(crate) fn stream(&self) -> &DeviceStream {
+        &self.stream
+    }
+
+    pub(crate) fn core(&self) -> &Core {
+        &self.core
+    }
+
     /// The logits of residual row `row` of the last chunk (row 0: the decoded token).
     pub(crate) fn head_row(&self, row: usize) -> Result<(), EngError> {
         let io = self.step_io(self.exact.get());
@@ -611,7 +719,7 @@ impl GemmaStep {
         let attn = &self.geometry.layers[visit];
         let (heads, hkv, d) = (attn.heads, attn.kv_heads, attn.head_dim);
         let (q_width, kv_width) = (heads * d, hkv * d);
-        let (global, local) = (attn.window.is_none(), attn.window.is_some());
+        let (global, k_eq_v) = (attn.window.is_none(), attn.k_eq_v);
         let shared = attn.kv_source.is_some();
         let blk = format!("blk.{visit}.");
 
@@ -619,7 +727,7 @@ impl GemmaStep {
         io.mv_role("attn_q", &format!("{blk}attn_q.weight"), x, &self.q, n)?;
         if !shared {
             io.mv_role("attn_k", &format!("{blk}attn_k.weight"), x, &self.k, n)?;
-            if local {
+            if !k_eq_v {
                 io.mv_role("attn_v", &format!("{blk}attn_v.weight"), x, &self.v, n)?;
             }
         }
@@ -648,13 +756,13 @@ impl GemmaStep {
                 f32s(&self.kn, n * kv_width)?,
                 q8s(&self.norm_q8, d, n * hkv)?,
             )?;
-            // The value norm has no weight. A global layer reads the raw key projection.
+            // The value norm has no weight. Global `k_eq_v` layers read the raw key projection.
             io.norm_f32(
                 n * hkv,
                 Norm {
                     d,
                     eps: self.geometry.eps,
-                    x: f32s(if global { &self.k } else { &self.v }, n * kv_width)?,
+                    x: f32s(if k_eq_v { &self.k } else { &self.v }, n * kv_width)?,
                     delta: None,
                     weight: self.ones.range(0, d * 4)?,
                 },
@@ -956,8 +1064,16 @@ impl crate::family::step::device_step::RowsStep for GemmaStep {
         GemmaStep::run_tokens(self, tokens, rows, pos0)
     }
 
+    fn run_ids(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError> {
+        GemmaStep::run_token_ids(self, tokens, pos0)
+    }
+
     fn head_row(&self, row: usize) -> Result<(), EngError> {
         GemmaStep::head_row(self, row)
+    }
+
+    fn check_status(&self) -> Result<(), EngError> {
+        GemmaStep::check_status(self)
     }
 
     fn ctx(&self) -> &Rc<CudaContext> {
