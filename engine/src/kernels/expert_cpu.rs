@@ -299,6 +299,9 @@ pub enum ExpertActivation {
     Swiglu,
     /// SiTU: `tanh(gate / beta) * beta * sigmoid(gate) * (lb > 0 ? tanh(up / lb) * lb : up)`.
     Situ { beta: f32, linear_beta: f32 },
+    /// Clamped squared-ReLU on the `up` branch (`gate` ignored):
+    /// `let r = up.max(0); let c = clamp > 0 ? clamp * tanh(r / clamp) : r; c * c`, preserving NaN.
+    ClampedRelu2 { clamp: f32 },
 }
 
 impl ExpertActivation {
@@ -314,6 +317,18 @@ impl ExpertActivation {
                     up
                 };
                 act * upq
+            }
+            Self::ClampedRelu2 { clamp } => {
+                if up.is_nan() {
+                    return up;
+                }
+                let r = up.max(0.0);
+                let c = if clamp > 0.0 {
+                    clamp * (r / clamp).tanh()
+                } else {
+                    r
+                };
+                c * c
             }
         }
     }
@@ -771,5 +786,32 @@ mod tests {
              Q4_K weight bytes",
             bytes / elapsed.as_secs_f64() / 1e9
         );
+    }
+
+    #[test]
+    fn clamped_relu2_matches_formula_and_propagates_nan() {
+        use super::ExpertActivation;
+
+        let clamped = ExpertActivation::ClampedRelu2 { clamp: 16.0 };
+        assert!(clamped.apply(99.0, f32::NAN).is_nan());
+        assert_eq!(
+            clamped.apply(f32::NAN, 1.0),
+            (16.0f32 * (1.0f32 / 16.0).tanh()).powi(2)
+        );
+        assert_eq!(clamped.apply(99.0, -3.5), 0.0);
+        assert_eq!(clamped.apply(99.0, f32::NEG_INFINITY), 0.0);
+        assert_eq!(clamped.apply(99.0, 0.0), 0.0);
+        assert_eq!(clamped.apply(99.0, f32::INFINITY), 256.0);
+        let c1 = 16.0f32 * (1.0f32 / 16.0).tanh();
+        let c40 = 16.0f32 * (40.0f32 / 16.0).tanh();
+        assert_eq!(clamped.apply(-5.0, 1.0), c1 * c1);
+        assert_eq!(clamped.apply(-5.0, 40.0), c40 * c40);
+
+        let unclamped = ExpertActivation::ClampedRelu2 { clamp: 0.0 };
+        assert!(unclamped.apply(0.0, f32::NAN).is_nan());
+        assert_eq!(unclamped.apply(0.0, -2.0), 0.0);
+        assert_eq!(unclamped.apply(0.0, 40.0), 1600.0);
+        let neg_clamp = ExpertActivation::ClampedRelu2 { clamp: -1.0 };
+        assert_eq!(neg_clamp.apply(0.0, 40.0), 1600.0);
     }
 }
