@@ -138,10 +138,6 @@ const ROW2 = {
 // sweep can be answered while the reply is still streaming.
 const CHAT2_ID = "r-chat2";
 const STREAM_START = createdSecond - 2000;
-const CHAT2_ACTIVE = {
-  request_id: CHAT2_ID, model: "fake", engine: "e1", session: "web-chat2", phase: "decode",
-  prompt_tokens: 10, completion_tokens: 1, started_at_ms: STREAM_START,
-};
 const CHAT2_ROW = {
   request_id: CHAT2_ID, model: "fake", engine: "e1", session: "web-chat2", started_at_ms: STREAM_START, stream: true,
   status: 200, outcome: "ok", error_code: null, finish_reason: "stop",
@@ -603,6 +599,10 @@ vite = spawn(process.execPath, [join(process.cwd(), "node_modules", "vite", "bin
   "preview", "--port", String(PORT), "--strictPort", "--host", "127.0.0.1"], { stdio: "ignore" });
 chrome = spawn("chromium", ["--headless=new", "--disable-gpu", "--no-sandbox", "--remote-debugging-port=9339", `--user-data-dir=${profile}`, "about:blank"],
   { stdio: "ignore", detached: process.platform !== "win32" });
+// A browser that dies at startup leaves no port to wait for: the run says how it died
+// instead of timing out on a port that will never open.
+let chromeExit = null;
+chrome.on("exit", (code, signal) => { chromeExit = { code, signal }; });
 
 let nextId = 0; const pending = new Map(); let sessionId = null; let mainTargetId = null;
 const send = (method, params = {}) => new Promise((resolve, reject) => {
@@ -643,6 +643,12 @@ try {
     try { return (await fetch(BASE + "/")).ok; } catch { return false; }
   }, "vite preview");
   const version = await waitFor(async () => {
+    if (chromeExit) {
+      const how = chromeExit.signal ? "signal " + chromeExit.signal : "code " + chromeExit.code;
+      throw new Error("chromium exited (" + how + ") before its debugging port opened" +
+        (process.env.TMPDIR ? " with TMPDIR=" + process.env.TMPDIR : "") +
+        "; a browser that dies this early is usually the temp directory it was given, not the page");
+    }
     try { return await (await fetch("http://127.0.0.1:9339/json/version")).json(); } catch { return null; }
   }, "chromium CDP");
   ws = new WebSocket(version.webSocketDebuggerUrl);
