@@ -445,10 +445,9 @@ extern "C" int inference_cuda_window_status_fold_launch(const inference_cuda_win
 
 /* ---- Device-side OneHot speculative verification ------------------------------------ */
 
-constexpr int kVerifyThreads = 256;
+constexpr int kVerifyThreads = 1024;
 
-__device__ double block_max_d(double v) {
-    __shared__ double s[kVerifyThreads];
+__device__ __forceinline__ double block_max_d(double v, double *s) {
     s[threadIdx.x] = v;
     __syncthreads();
     for (int stride = kVerifyThreads / 2; stride > 0; stride >>= 1) {
@@ -463,8 +462,7 @@ __device__ double block_max_d(double v) {
     return result;
 }
 
-__device__ double block_sum_d(double v) {
-    __shared__ double s[kVerifyThreads];
+__device__ __forceinline__ double block_sum_d(double v, double *s) {
     s[threadIdx.x] = v;
     __syncthreads();
     for (int stride = kVerifyThreads / 2; stride > 0; stride >>= 1) {
@@ -475,6 +473,23 @@ __device__ double block_sum_d(double v) {
     }
     const double result = s[0];
     // Keep every thread's result load ordered before any later call reuses this shared array.
+    __syncthreads();
+    return result;
+}
+
+__device__ __forceinline__ int block_max_i(int v, int *s) {
+    s[threadIdx.x] = v;
+    __syncthreads();
+    for (int stride = kVerifyThreads / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            const int other = s[threadIdx.x + stride];
+            if (other > s[threadIdx.x]) {
+                s[threadIdx.x] = other;
+            }
+        }
+        __syncthreads();
+    }
+    const int result = s[0];
     __syncthreads();
     return result;
 }
@@ -492,48 +507,32 @@ __device__ double counter_uniform(unsigned long long seed, unsigned long long ab
     return (double)(mixed >> 11) / 9007199254740992.0;
 }
 
-__device__ __forceinline__ double q_weight(float logit, double max_logit, double inv_temp, double sum_exp) {
-    return exp(((double)logit - max_logit) * inv_temp) / sum_exp;
+__device__ __forceinline__ double exp_weight(float logit, double max_logit, double inv_temp) {
+    return exp(((double)logit - max_logit) * inv_temp);
 }
 
-__global__ void verify_onehot_k(const float *logits, const int *drafts, int *result, long long ld,
-                                int n, int m, double inv_temp, unsigned long long seed,
-                                unsigned long long base_pos) {
+__global__ void __launch_bounds__(kVerifyThreads)
+    verify_onehot_k(const float *logits, const int *drafts, int *result, long long ld, int n,
+                    int m, double inv_temp, unsigned long long seed, unsigned long long base_pos) {
     const int row = blockIdx.x;
     if (row >= m) {
         return;
     }
+    __shared__ double s_d[kVerifyThreads];
+    __shared__ int s_i[kVerifyThreads];
     const float *x = logits + (long long)row * ld;
+    const int chunk = (n + kVerifyThreads - 1) / kVerifyThreads;
+    const int lo = (int)threadIdx.x * chunk;
+    const int hi = lo + chunk < n ? lo + chunk : n;
 
     double max_logit = -INFINITY;
     int bad = 0;
-    for (int i = threadIdx.x; i < n; i += kVerifyThreads) {
+    for (int i = lo; i < hi; ++i) {
         const double v = (double)x[i];
         bad |= !isfinite(v);
         max_logit = fmax(max_logit, v);
     }
-    const int any_bad = __syncthreads_or(bad);
-    if (any_bad) {
-        if (threadIdx.x == 0) {
-            result[2 * row] = -1;
-            result[2 * row + 1] = -1;
-        }
-        return;
-    }
-    max_logit = block_max_d(max_logit);
-
-    double sum_exp = 0.0;
-    for (int i = threadIdx.x; i < n; i += kVerifyThreads) {
-        sum_exp += exp(((double)x[i] - max_logit) * inv_temp);
-    }
-    sum_exp = block_sum_d(sum_exp);
-
-    double q_sum = 0.0;
-    for (int i = threadIdx.x; i < n; i += kVerifyThreads) {
-        q_sum += q_weight(x[i], max_logit, inv_temp, sum_exp);
-    }
-    q_sum = block_sum_d(q_sum);
-    if (!isfinite(sum_exp) || !isfinite(q_sum) || sum_exp <= 0.0 || q_sum <= 0.0) {
+    if (__syncthreads_or(bad)) {
         if (threadIdx.x == 0) {
             result[2 * row] = -1;
             result[2 * row + 1] = -1;
@@ -541,87 +540,119 @@ __global__ void verify_onehot_k(const float *logits, const int *drafts, int *res
         return;
     }
 
-    if (threadIdx.x != 0) {
+    const int draft = row < m - 1 ? drafts[row] : -1;
+    if (row < m - 1 && (draft < 0 || draft >= n)) {
+        if (threadIdx.x == 0) {
+            result[2 * row] = -1;
+            result[2 * row + 1] = -1;
+        }
+        return;
+    }
+    max_logit = block_max_d(max_logit, s_d);
+
+    // Single parallel exp() pass over contiguous chunks computes both sum_exp and
+    // draft-excluded residual sums, eliminating the redundant full-row q_sum pass.
+    double local_w = 0.0;
+    double local_w_res = 0.0;
+    int local_last_nz = -1;
+    int local_last_nz_res = -1;
+    for (int i = lo; i < hi; ++i) {
+        const double w = exp_weight(x[i], max_logit, inv_temp);
+        local_w += w;
+        if (w > 0.0) {
+            local_last_nz = i;
+        }
+        if (row < m - 1 && i != draft) {
+            local_w_res += w;
+            if (w > 0.0) {
+                local_last_nz_res = i;
+            }
+        }
+    }
+    const double sum_exp = block_sum_d(local_w, s_d);
+    if (!isfinite(sum_exp) || sum_exp <= 0.0) {
+        if (threadIdx.x == 0) {
+            result[2 * row] = -1;
+            result[2 * row + 1] = -1;
+        }
         return;
     }
 
-    int token = 0;
-    int accepted = 0;
+    bool skip_draft = false;
+    double u_draw = 0.0;
     if (row < m - 1) {
-        const int draft = drafts[row];
-        if (draft < 0 || draft >= n) {
-            result[2 * row] = -1;
-            result[2 * row + 1] = -1;
-            return;
-        }
-        const double q_d = q_weight(x[draft], max_logit, inv_temp, sum_exp) / q_sum;
+        const double q_d = exp_weight(x[draft], max_logit, inv_temp) / sum_exp;
         const double accept_prob = q_d > 0.0 ? exp(fmin(log(q_d), 0.0)) : 0.0;
         const double u_accept = counter_uniform(seed, base_pos + (unsigned long long)row, 2);
         if (accept_prob > u_accept) {
-            token = draft;
-            accepted = 1;
-        } else {
-            const double u_res = counter_uniform(seed, base_pos + (unsigned long long)row, 1);
-            // q_i = q_weight(i) / q_sum is the normalized target probability, so the
-            // residual mass excluding the draft is exactly 1 - q_d.
-            const double res_sum = fmax(1.0 - q_d, 0.0);
-            int picked = -1;
-            int last_nonzero = 0;
-            double acc = 0.0;
-            if (res_sum > 1e-12) {
-                const double target = u_res * res_sum;
-                for (int i = 0; i < n; ++i) {
-                    if (i == draft) {
-                        continue;
-                    }
-                    const double qi = q_weight(x[i], max_logit, inv_temp, sum_exp) / q_sum;
-                    if (qi > 0.0) {
-                        last_nonzero = i;
-                        acc += qi;
-                        if (acc > target) {
-                            picked = i;
-                            break;
-                        }
-                    }
-                }
-            } else {
-                const double target = u_res;
-                for (int i = 0; i < n; ++i) {
-                    const double qi = q_weight(x[i], max_logit, inv_temp, sum_exp) / q_sum;
-                    if (qi > 0.0) {
-                        last_nonzero = i;
-                        acc += qi;
-                        if (acc > target) {
-                            picked = i;
-                            break;
-                        }
-                    }
-                }
+            if (threadIdx.x == 0) {
+                result[2 * row] = draft;
+                result[2 * row + 1] = 1;
             }
-            token = picked >= 0 ? picked : last_nonzero;
+            return;
         }
+        u_draw = counter_uniform(seed, base_pos + (unsigned long long)row, 1);
+        skip_draft = true;
     } else {
-        const double u = counter_uniform(seed, base_pos + (unsigned long long)row, 0);
-        const double target = u;
+        u_draw = counter_uniform(seed, base_pos + (unsigned long long)row, 0);
+    }
+
+    // Decide residual masking from the reduced draft-excluded mass to avoid 1.0 - q_d cancellation
+    // near q_d == 1.0.
+    if (skip_draft) {
+        const double total_res = block_sum_d(local_w_res, s_d);
+        if (!(total_res > 1e-12 * sum_exp)) {
+            skip_draft = false;
+        }
+    }
+
+    // Thread-0 sequential prefix sum over non-negative chunk weights guarantees monotonicity
+    // (s_d[t] == fl(s_d[t-1] + my_w[t]) >= s_d[t-1]), so [excl, incl) partitions [0, total_w)
+    // with strictly at most one winning thread (zero data race on result[]).
+    const double my_w = skip_draft ? local_w_res : local_w;
+    const int my_last_nz = skip_draft ? local_last_nz_res : local_last_nz;
+    s_d[threadIdx.x] = my_w;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        double run = 0.0;
+        for (int t = 0; t < kVerifyThreads; ++t) {
+            run += s_d[t];
+            s_d[t] = run;
+        }
+    }
+    __syncthreads();
+    const double total_w = s_d[kVerifyThreads - 1];
+    const double excl = threadIdx.x == 0 ? 0.0 : s_d[threadIdx.x - 1];
+    const double incl = s_d[threadIdx.x];
+    const double target_w = u_draw * total_w;
+    const int global_last_nz = block_max_i(my_last_nz, s_i);
+
+    if (target_w >= total_w) {
+        if (threadIdx.x == 0) {
+            result[2 * row] = global_last_nz >= 0 ? global_last_nz : 0;
+            result[2 * row + 1] = 0;
+        }
+        return;
+    }
+    if (lo < hi && excl <= target_w && target_w < incl) {
+        double acc = excl;
         int picked = -1;
-        int last_nonzero = 0;
-        double acc = 0.0;
-        for (int i = 0; i < n; ++i) {
-            const double qi = q_weight(x[i], max_logit, inv_temp, sum_exp) / q_sum;
-            if (qi > 0.0) {
-                last_nonzero = i;
-                acc += qi;
-                if (acc > target) {
+        for (int i = lo; i < hi; ++i) {
+            if (skip_draft && i == draft) {
+                continue;
+            }
+            const double w = exp_weight(x[i], max_logit, inv_temp);
+            if (w > 0.0) {
+                acc += w;
+                if (acc > target_w) {
                     picked = i;
                     break;
                 }
             }
         }
-        token = picked >= 0 ? picked : last_nonzero;
+        result[2 * row] = picked >= 0 ? picked : (my_last_nz >= 0 ? my_last_nz : 0);
+        result[2 * row + 1] = 0;
     }
-
-    result[2 * row] = token;
-    result[2 * row + 1] = accepted;
 }
 
 extern "C" int inference_cuda_verify_greedy_launch(const inference_cuda_verify_greedy_args *a,

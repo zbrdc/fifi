@@ -388,6 +388,17 @@ impl CudaContext {
                 call.ld, call.n
             )));
         }
+        if call.ld > (1usize << 40) {
+            return Err(EngError::BadRequest(format!(
+                "the CUDA verify_onehot row stride {} exceeds the native limit",
+                call.ld
+            )));
+        }
+        if call.m > 1 && call.drafts.is_none() {
+            return Err(EngError::BadRequest(
+                "the CUDA verify_onehot requires drafts when m > 1".to_owned(),
+            ));
+        }
         if !call.inv_temp.is_finite() || call.inv_temp <= 0.0 {
             return Err(EngError::BadRequest(
                 "the CUDA verify_onehot needs a finite positive inverse temperature".to_owned(),

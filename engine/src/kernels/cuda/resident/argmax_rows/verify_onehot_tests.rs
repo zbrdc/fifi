@@ -330,6 +330,98 @@ fn device_onehot_marks_later_malformed_draft_after_accepting_row_invalid() {
     record_device_test_passed(NAME);
 }
 
+#[test]
+fn device_onehot_handles_boundaries_cancellation_and_host_validation() {
+    const NAME: &str = "device_onehot_handles_boundaries_cancellation_and_host_validation";
+    if !device_present(NAME) {
+        return;
+    }
+    let rig = Rig::new();
+    // n = 1 bonus row
+    assert_eq!(rig.run(&[vec![3.5f32]], &[], 1, 1.0, 7, 11), vec![(0, 0)]);
+
+    // Exact kVerifyThreads (1024) and 1024 + 1 chunk boundaries
+    let mut rng = Rng::new(0x51a7_c0de);
+    for n in [1024usize, 1025usize] {
+        let rows = (0..3)
+            .map(|_| {
+                (0..n)
+                    .map(|_| (rng.normal() * 3.0) as f32)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let drafts = vec![0u32, (n - 1) as u32];
+        let got = rig.run(&rows, &drafts, n, 1.0 / 0.9, 0x2222, 128);
+        let want = reference_rows(&rows, &drafts, 1.0 / 0.9, 0x2222, 128);
+        assert_eq!(got, want, "chunk boundary n={n}");
+    }
+
+    // Adversarial non-monotonic Hillis-Steele weights (finite f32 logits achieving 1, 2^-53, 2^-100, 2^-52)
+    let mut adv = vec![-200.0f32; 1024];
+    adv[0] = 0.0;
+    adv[1] = (-53.0f64 * std::f64::consts::LN_2) as f32;
+    adv[2] = (-53.0f64 * std::f64::consts::LN_2) as f32;
+    adv[4] = (-100.0f64 * std::f64::consts::LN_2) as f32;
+    adv[5] = (-52.0f64 * std::f64::consts::LN_2) as f32;
+    for seed in 0..8u64 {
+        let got = rig.run(std::slice::from_ref(&adv), &[], 1024, 1.0, seed, 0);
+        let want = reference_rows(std::slice::from_ref(&adv), &[], 1.0, seed, 0);
+        assert_eq!(got, want, "adversarial scan weights seed={seed}");
+    }
+
+    // Near q_d = 1.0 - 1e-12 cancellation probe
+    let mut peaked = vec![-200.0f32; 1024];
+    peaked[0] = 0.0;
+    peaked[1023] = -27.5f32; // exp(-27.5) ~ 1.14e-12
+    let peaked_rows = [peaked.clone(), peaked];
+    let got = rig.run(&peaked_rows, &[0], 1024, 1.0, 99, 77);
+    let want = reference_rows(&peaked_rows, &[0], 1.0, 99, 77);
+    assert_eq!(got, want, "near-unit q_d cancellation");
+
+    // Host wrapper rejects m > 1 without drafts and ld > 2^40 without latching TERMINAL
+    let logits = testkit::upload_f32(&rig.ctx, &[1.0, 2.0]);
+    let result = testkit::upload_filled(&rig.ctx, 0, 16);
+    assert!(
+        rig.ctx
+            .verify_onehot_rows(
+                &rig.stream,
+                VerifyOneHotCall {
+                    m: 2,
+                    n: 1,
+                    ld: 1,
+                    logits: logits.range(0, 8).expect("logits"),
+                    drafts: None,
+                    result: result.range(0, 16).expect("result"),
+                    inv_temp: 1.0,
+                    seed: 0,
+                    base_pos: 0,
+                },
+            )
+            .is_err()
+    );
+    assert!(
+        rig.ctx
+            .verify_onehot_rows(
+                &rig.stream,
+                VerifyOneHotCall {
+                    m: 1,
+                    n: 1,
+                    ld: (1usize << 40) + 1,
+                    logits: logits.range(0, 4).expect("logits"),
+                    drafts: None,
+                    result: result.range(0, 8).expect("result"),
+                    inv_temp: 1.0,
+                    seed: 0,
+                    base_pos: 0,
+                },
+            )
+            .is_err()
+    );
+    // Context remains usable (no TERMINAL latch)
+    assert_eq!(rig.run(&[vec![1.0f32]], &[], 1, 1.0, 1, 1), vec![(0, 0)]);
+    record_device_test_passed(NAME);
+}
+
 fn host_bench(
     rows: &[Vec<f32>],
     drafts: &[u32],
