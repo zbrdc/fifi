@@ -467,7 +467,7 @@ constexpr float kLn2 = 0.6931471805599453f;
 // 2 CTAs/SM (<=128 regs) on SM86/SM89 without local spills.
 // When kAccumPages is true (prefill), the CTA loops over all n_pages pages and merges each
 // page's partial directly into [m_rows][n_kv_head][gqa_group][n_splits] (O(1) VRAM in n_pages).
-template <int kTileG, bool kExactK2V1, bool kAccumPages = false>
+template <int kTileG, bool kExactK2V1, bool kAccumPages = false, int kDimMax = kMaxDim>
 __global__ void __launch_bounds__(kThreads, (kTileG == 2 ? 3 : (kTileG == 4 ? 2 : 1)))
 derived_k2v1_attn_gqa_k(GqaArgs a) {
     const int split = blockIdx.x;
@@ -485,6 +485,11 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
     }
     const int g_cnt = min(a.gqa_group - g_base, kTileG);
     const int tid = threadIdx.x;
+    constexpr int kStepsMax = kDimMax / kWarp;
+    if (a.head_dim > kDimMax) {
+        if (tid == 0 && a.status != nullptr) atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int D = a.head_dim;
@@ -518,14 +523,14 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
 
     // Static shared memory: 15,152 B (kTileG=2) / 17,224 B (kTileG=4) / 21,368 B (kTileG=8).
     // w_k is reused as shifted_v after the double-barrier __syncthreads_or(bad) ending Phase 1.
-    __shared__ float w_k[kTileG][kMaxDim];
-    __shared__ float u_warp[kWarps][kMaxDim];
-    __shared__ float off_k[kMaxDim];
-    __shared__ float off_v[kMaxDim];
-    __shared__ uint32_t meta_k[kMaxDim];
-    __shared__ uint32_t meta_v[kMaxDim];
-    __shared__ uint8_t bits_k[kMaxDim];
-    __shared__ uint8_t bits_v[kMaxDim];
+    __shared__ float w_k[kTileG][kDimMax];
+    __shared__ float u_warp[kWarps][kDimMax];
+    __shared__ float off_k[kDimMax];
+    __shared__ float off_v[kDimMax];
+    __shared__ uint32_t meta_k[kDimMax];
+    __shared__ uint32_t meta_v[kDimMax];
+    __shared__ uint8_t bits_k[kDimMax];
+    __shared__ uint8_t bits_v[kDimMax];
     __shared__ unsigned int k_warp_sum[kWarps];
     __shared__ unsigned int v_warp_sum[kWarps];
     __shared__ unsigned int k_warp_base[kWarps];
@@ -743,14 +748,14 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
     const int row_cnt = row_hi - row_lo;
     const int v_gain_word = a.v_row_words - 1;
 
-    float m_cur[kTileG], l_cur[kTileG], pg_sum[kTileG], u_acc[kTileG][kMaxSteps];
+    float m_cur[kTileG], l_cur[kTileG], pg_sum[kTileG], u_acc[kTileG][kStepsMax];
 #pragma unroll
     for (int g = 0; g < kTileG; ++g) {
         m_cur[g] = -INFINITY;
         l_cur[g] = 0.f;
         pg_sum[g] = 0.f;
 #pragma unroll
-        for (int s = 0; s < kMaxSteps; ++s) u_acc[g][s] = 0.f;
+        for (int s = 0; s < kStepsMax; ++s) u_acc[g][s] = 0.f;
     }
 
     // Phase 1: stream k_packed, v_packed, and gain once across all g_cnt heads in base-2 log.
@@ -840,7 +845,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                             l_cur[g] *= alpha;
                             pg_sum[g] *= alpha;
 #pragma unroll
-                            for (int s = 0; s < kMaxSteps; ++s) u_acc[g][s] *= alpha;
+                            for (int s = 0; s < kStepsMax; ++s) u_acc[g][s] *= alpha;
                             m_new = m_q;
                             m_cur[g] = m_q;
                         }
@@ -865,7 +870,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
             }
             if (bad) break;
 #pragma unroll
-            for (int s = 0; s < kMaxSteps; ++s) {
+            for (int s = 0; s < kStepsMax; ++s) {
                 if (s < steps) {
                     const uint32_t b0 = (__shfl_sync(0xffffffffu, vw0, s) >> lane) & 1u;
                     const uint32_t b1 = (__shfl_sync(0xffffffffu, vw1, s) >> lane) & 1u;
@@ -917,7 +922,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                         pg_sum[g] = pg_sum[g] * alpha + pg_g;
                         m_cur[g] = m_new;
 #pragma unroll
-                        for (int s = 0; s < kMaxSteps; ++s) u_acc[g][s] *= alpha;
+                        for (int s = 0; s < kStepsMax; ++s) u_acc[g][s] *= alpha;
                         pg[g] = pg_g;
                     }
                 } else {
@@ -926,7 +931,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
             }
             if (bad) break;
 #pragma unroll
-            for (int s = 0; s < kMaxSteps; ++s) {
+            for (int s = 0; s < kStepsMax; ++s) {
                 if (s < steps) {
                     if ((vr[s] >> lane) & 1u) {
 #pragma unroll
@@ -1075,7 +1080,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                             l_cur[g] *= alpha;
                             pg_sum[g] *= alpha;
 #pragma unroll
-                            for (int s = 0; s < kMaxSteps; ++s) u_acc[g][s] *= alpha;
+                            for (int s = 0; s < kStepsMax; ++s) u_acc[g][s] *= alpha;
                             m_new = m_p;
                             m_cur[g] = m_p;
                         }
@@ -1097,7 +1102,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                 const uint32_t vw0 = (lane < v_gain_word) ? vr0[lane] : 0u;
                 const uint32_t vw1 = (lane < v_gain_word) ? vr1[lane] : 0u;
 #pragma unroll
-                for (int s = 0; s < kMaxSteps; ++s) {
+                for (int s = 0; s < kStepsMax; ++s) {
                     if (s < steps) {
                         const float u0 = (__shfl_sync(0xffffffffu, vw0, s) & v_bit1) ? 1.f : 0.f;
                         const float u1 = (__shfl_sync(0xffffffffu, vw1, s) & v_bit1) ? 1.f : 0.f;
@@ -1110,7 +1115,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                 }
             } else if (v_fast1) {
 #pragma unroll
-                for (int s = 0; s < kMaxSteps; ++s) {
+                for (int s = 0; s < kStepsMax; ++s) {
                     if (s < steps) {
                         const float u0 = (vr0[s] & v_bit1) ? 1.f : 0.f;
                         const float u1 = (vr1[s] & v_bit1) ? 1.f : 0.f;
@@ -1126,7 +1131,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                 const uint32_t vw0 = (lane < v_gain_word) ? vr0[lane] : 0u;
                 const uint32_t vw1 = (lane < v_gain_word) ? vr1[lane] : 0u;
 #pragma unroll
-                for (int s = 0; s < kMaxSteps; ++s) {
+                for (int s = 0; s < kStepsMax; ++s) {
                     if (s < steps) {
                         const int vw = (s << 2) + lane_div8;
                         const float u0 =
@@ -1142,7 +1147,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                 }
             } else if (v_fast4) {
 #pragma unroll
-                for (int s = 0; s < kMaxSteps; ++s) {
+                for (int s = 0; s < kStepsMax; ++s) {
                     if (s < steps) {
                         const int vw = (s << 2) + lane_div8;
                         const float u0 = (float)((vr0[vw] >> sh4) & 0xfu);
@@ -1158,7 +1163,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                 const uint32_t vw0 = (lane < v_gain_word) ? vr0[lane] : 0u;
                 const uint32_t vw1 = (lane < v_gain_word) ? vr1[lane] : 0u;
 #pragma unroll
-                for (int s = 0; s < kMaxSteps; ++s) {
+                for (int s = 0; s < kStepsMax; ++s) {
                     if (s < v_steps) {
                         const int c = s * kWarp + lane;
                         const uint32_t vm = meta_v[c];
@@ -1173,7 +1178,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                 }
             } else {
 #pragma unroll
-                for (int s = 0; s < kMaxSteps; ++s) {
+                for (int s = 0; s < kStepsMax; ++s) {
                     if (s < v_steps) {
                         const int c = s * kWarp + lane;
                         const uint32_t vm = meta_v[c];
@@ -1246,7 +1251,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                         pg_sum[g] = pg_sum[g] * alpha + pg_g;
                         m_cur[g] = m_new;
 #pragma unroll
-                        for (int s = 0; s < kMaxSteps; ++s) u_acc[g][s] *= alpha;
+                        for (int s = 0; s < kStepsMax; ++s) u_acc[g][s] *= alpha;
                         pg[g] = pg_g;
                     }
                 } else {
@@ -1256,7 +1261,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
             if (bad) break;
             if (v_fast1) {
 #pragma unroll
-                for (int s = 0; s < kMaxSteps; ++s) {
+                for (int s = 0; s < kStepsMax; ++s) {
                     if (s < steps && (vr[s] & v_bit1)) {
 #pragma unroll
                         for (int g = 0; g < kTileG; ++g) u_acc[g][s] += pg[g];
@@ -1264,7 +1269,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                 }
             } else if (v_fast4) {
 #pragma unroll
-                for (int s = 0; s < kMaxSteps; ++s) {
+                for (int s = 0; s < kStepsMax; ++s) {
                     if (s < steps) {
                         const float uf = (float)((vr[(s << 2) + lane_div8] >> sh4) & 0xfu);
 #pragma unroll
@@ -1275,7 +1280,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                 }
             } else {
 #pragma unroll
-                for (int s = 0; s < kMaxSteps; ++s) {
+                for (int s = 0; s < kStepsMax; ++s) {
                     if (s < v_steps) {
                         const int c = s * kWarp + lane;
                         const float uf = (float)read_code_meta(vr, meta_v[c]);
@@ -1303,7 +1308,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                 wpg[warp] = pg_sum[g];
             }
 #pragma unroll
-            for (int s = 0; s < kMaxSteps; ++s) {
+            for (int s = 0; s < kStepsMax; ++s) {
                 if (s < steps) u_warp[warp][s * kWarp + lane] = u_acc[g][s];
             }
             __syncthreads();
@@ -2172,14 +2177,25 @@ static int launch_gqa_common(const inference_cuda_derived_k2v1_attn_gqa_args *in
         const dim3 grid(in->n_splits, kAccumPages ? (m_rows * g_tiles) : g_tiles,
                         kAccumPages ? n_kv_head : (in->n_pages * n_kv_head));
         Failure failure;
-        if (in->tile_g == 2) {
-            derived_k2v1_attn_gqa_k<2, kExactK2V1, kAccumPages>
+        if (in->head_dim <= 128) {
+            if (in->tile_g == 2) {
+                derived_k2v1_attn_gqa_k<2, kExactK2V1, kAccumPages, 128>
+                    <<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
+            } else if (in->tile_g == 4) {
+                derived_k2v1_attn_gqa_k<4, kExactK2V1, kAccumPages, 128>
+                    <<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
+            } else {
+                derived_k2v1_attn_gqa_k<8, kExactK2V1, kAccumPages, 128>
+                    <<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
+            }
+        } else if (in->tile_g == 2) {
+            derived_k2v1_attn_gqa_k<2, kExactK2V1, kAccumPages, kMaxDim>
                 <<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
         } else if (in->tile_g == 4) {
-            derived_k2v1_attn_gqa_k<4, kExactK2V1, kAccumPages>
+            derived_k2v1_attn_gqa_k<4, kExactK2V1, kAccumPages, kMaxDim>
                 <<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
         } else {
-            derived_k2v1_attn_gqa_k<8, kExactK2V1, kAccumPages>
+            derived_k2v1_attn_gqa_k<8, kExactK2V1, kAccumPages, kMaxDim>
                 <<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
         }
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
