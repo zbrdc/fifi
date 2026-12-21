@@ -2260,6 +2260,7 @@ mod tests {
         let mut part_a = StepDerived {
             rt: Some(Rc::new(DerivedRuntime::new(cfg, Some("tenant-a"), 82))),
             generation: 0,
+            ring_rows: None,
         };
         let digest_a = optional_tenant_scope_digest(Some("tenant-a"));
         let digest_b = optional_tenant_scope_digest(Some("tenant-b"));
