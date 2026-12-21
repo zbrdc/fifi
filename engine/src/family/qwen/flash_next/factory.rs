@@ -159,14 +159,16 @@ fn launch(
 fn launch(
     settings: &FlashSettings,
     _prefix_reuse: bool,
-    _kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
+    kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
     _ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     if settings.cuda.is_none() {
-        return Err(EngError::BadRequest(
+        let msg = if kv_cache.is_some() {
+            "engine config: kv_cache needs flash_next.cuda_decode enabled on CUDA"
+        } else {
             "engine config: the Flash-Next CUDA decoder is off; set flash_next.cuda_decode to true to serve on a card (the MLX backend needs --features native-mlx on Apple Silicon)"
-                .to_string(),
-        ));
+        };
+        return Err(EngError::BadRequest(msg.to_string()));
     }
     Err(EngError::BadRequest(
         "engine config: Flash-Next EXL3 packs are retired and no longer supported on CUDA (pass --features native-mlx on Apple Silicon for MLX checkpoints)".to_string(),

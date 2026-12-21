@@ -76,8 +76,12 @@ pub(crate) enum WindowConformance {
 /// `doc/reference/window-parity-sweep.md` pooled section and the `EXACT_BATCH_ROWS` doc in
 /// `step/mod.rs`) found 5 to 8 of 8 rows differing per session, max absolute logit difference
 /// 0.164 to 1.025, and 4 of 160 greedy flips, while the dense synthetic per-operation proof
-/// stays exact for 1..=8. The resident `run_window_body`, Flash-Next, Nemotron35, Gemma4 Bolt
-/// and Qwen3.6 MLX pooled routes have no landed receipt at all.
+/// stays exact for 1..=8. Muse Glimmer CUDA also runs on `LoopStep` (`family/qwen/cuda/serve.rs`:
+/// `open_muse_glimmer_planned`, `set_batched_window`); its RTX 3090 four-session pooled
+/// measurement (2026-12-20, `doc/reference/window-parity-sweep.md`, `e2e-pooled-bench-evidence/`)
+/// changed greedy output in 2 of 4 sessions, so `LoopStepCard` remains `Unverified` above width 1.
+/// The resident `run_window_body`, Flash-Next, Nemotron35, Gemma4 Bolt and Qwen3.6 MLX pooled
+/// routes have no landed receipt at all.
 const TABLE: [(WindowPath, [WindowConformance; EXACT_BATCH_ROWS]); 6] = [
     (
         WindowPath::LoopStepCard,
