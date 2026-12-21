@@ -57,6 +57,9 @@ mod tests {
         assert!(CATS.iter().all(|cat| !cat.is_empty() && cat.is_ascii()));
         let reached: BTreeSet<&str> = (0..CATS.len() as u32).map(pick).collect();
         assert_eq!(reached.len(), CATS.len());
-        assert_eq!((0..16u32).filter_map(|nanos| rare_at(true, nanos)).count(), 2);
+        assert_eq!(
+            (0..16u32).filter_map(|nanos| rare_at(true, nanos)).count(),
+            2
+        );
     }
 }
