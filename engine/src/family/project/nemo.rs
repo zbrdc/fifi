@@ -725,16 +725,31 @@ mod cuda_state {
             layer_bytes: u64,
             host_spare: u64,
         ) -> Result<(usize, u64), EngError> {
-            let pinned = choose_host_pinned_layers(cold_layers, layer_bytes, host_spare)?;
+            let planned = choose_host_pinned_layers(cold_layers, layer_bytes, host_spare)?;
+            let mut pinned_count = 0usize;
             let mut pinned_bytes = 0u64;
-            for &layer in &pinned {
-                let host = self.pin_layer(ctx, layer)?;
-                pinned_bytes = pinned_bytes.checked_add(layer_bytes).ok_or_else(|| {
-                    EngError::MemoryPlan("nemochonk cuda: pinned bytes overflow".into())
-                })?;
-                self.pinned_layers.insert(layer, host);
+            for &layer in &planned {
+                match self.pin_layer(ctx, layer) {
+                    Ok(host) => {
+                        pinned_bytes = pinned_bytes.checked_add(layer_bytes).ok_or_else(|| {
+                            EngError::MemoryPlan("nemochonk cuda: pinned bytes overflow".into())
+                        })?;
+                        self.pinned_layers.insert(layer, host);
+                        pinned_count += 1;
+                    }
+                    Err(error @ EngError::MemoryPlan(_)) => {
+                        tracing::warn!(
+                            layer,
+                            pinned_count,
+                            error = %error.describe(),
+                            "nemochonk cuda: stopping host-RAM pinning after budget change; remaining layers stream from disk"
+                        );
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
-            Ok((pinned.len(), pinned_bytes))
+            Ok((pinned_count, pinned_bytes))
         }
 
         fn slice(&self, id: ExpertId, part: usize) -> Result<ExpertSlice<'_>, EngError> {
