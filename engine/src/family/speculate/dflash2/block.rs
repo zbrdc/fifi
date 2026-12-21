@@ -13,7 +13,7 @@ use crate::{
     EngError,
     family::speculate::{
         accept::Accepted,
-        driver::{Drafter, Proposal, TargetConditioning},
+        driver::{DraftOutput, Drafter, Proposal, TargetConditioning},
         window::Window,
     },
     weights::GgufWeights,
@@ -201,15 +201,16 @@ impl Drafter for Dflash2Drafter {
                 linear_ms: 0.0,
                 linear_calls: 0,
             };
-            let selected =
-                block.select_with_proj(&draft_rows, &selector_proj, anchor as usize, |rows| {
-                    let t_h = profile.then(std::time::Instant::now);
-                    let out = ctx.output.project_batch(rows)?;
-                    if let Some(t) = t_h {
-                        head_ms.set(head_ms.get() + t.elapsed().as_secs_f64() * 1000.0);
-                    }
-                    Ok(out)
-                })?;
+            let selected = block.select_with_output(
+                &draft_rows,
+                &selector_proj,
+                anchor as usize,
+                ctx.output,
+                |ms| {
+                    head_ms.set(head_ms.get() + ms);
+                },
+                profile,
+            )?;
             if let (Some(ta), Some(th)) = (t_all, t_after_hidden) {
                 let hidden_ms = th.duration_since(ta).as_secs_f64() * 1000.0;
                 let total_ms = ta.elapsed().as_secs_f64() * 1000.0;
@@ -243,14 +244,20 @@ impl Drafter for Dflash2Drafter {
         let hidden = block.hidden_cached(&ctx, &noise, start, &mut self.kv_cache)?;
         let t_after_hidden = profile.then(std::time::Instant::now);
         let head_ms = std::cell::Cell::new(0.0f64);
-        let selected = block.select_batch(&hidden[..=count], anchor as usize, |rows| {
-            let t_h = profile.then(std::time::Instant::now);
-            let out = ctx.output.project_batch(rows)?;
-            if let Some(t) = t_h {
-                head_ms.set(head_ms.get() + t.elapsed().as_secs_f64() * 1000.0);
-            }
-            Ok(out)
-        })?;
+        let selected = if hidden[..=count].len() <= 1 {
+            Vec::new()
+        } else {
+            let draft_rows = &hidden[1..=count];
+            let proj = block.linear(&draft_rows.to_vec(), "selector_hidden.weight")?;
+            block.select_with_output(
+                draft_rows,
+                &proj,
+                anchor as usize,
+                ctx.output,
+                |ms| head_ms.set(head_ms.get() + ms),
+                profile,
+            )?
+        };
         if let (Some(ta), Some(th)) = (t_all, t_after_hidden) {
             let hidden_ms = th.duration_since(ta).as_secs_f64() * 1000.0;
             let total_ms = ta.elapsed().as_secs_f64() * 1000.0;
@@ -615,6 +622,7 @@ impl<'a> Block<'a> {
         self.select_batch(x, anchor, |rows| rows.iter().map(|r| project(r)).collect())
     }
 
+    #[cfg(test)]
     pub(super) fn select_batch(
         &mut self,
         x: &[Vec<f32>],
@@ -629,28 +637,75 @@ impl<'a> Block<'a> {
         self.select_with_proj(draft_rows, &proj, anchor, project_batch)
     }
 
+    fn select_with_output(
+        &self,
+        draft_rows: &[Vec<f32>],
+        proj: &[Vec<f32>],
+        anchor: usize,
+        output: &dyn DraftOutput,
+        record_head_ms: impl Fn(f64),
+        profile: bool,
+    ) -> Result<Vec<Selection>, EngError> {
+        if draft_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let t_h = profile.then(std::time::Instant::now);
+        let candidates = match output.project_batch_top_k(draft_rows, self.config.selector_top_k)? {
+            Some(top_k) => top_k,
+            None => output
+                .project_batch(draft_rows)?
+                .iter()
+                .map(|logits| top_k_logits(logits, self.config.selector_top_k))
+                .collect(),
+        };
+        if let Some(t) = t_h {
+            record_head_ms(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        self.select_from_candidates(candidates, proj, anchor)
+    }
+
+    #[cfg(test)]
     pub(super) fn select_with_proj(
         &self,
         draft_rows: &[Vec<f32>],
         proj: &[Vec<f32>],
-        mut anchor: usize,
+        anchor: usize,
         project_batch: impl Fn(&[Vec<f32>]) -> Result<Vec<Vec<f32>>, EngError>,
     ) -> Result<Vec<Selection>, EngError> {
         if draft_rows.is_empty() {
             return Ok(Vec::new());
         }
-        let c = self.config;
         let batch_logits = project_batch(draft_rows)?;
-        if batch_logits.len() != draft_rows.len() || proj.len() != draft_rows.len() {
+        if batch_logits.len() != draft_rows.len() {
             return Err(bad(format!(
                 "project_batch returned {} rows for {} draft positions",
                 batch_logits.len(),
                 draft_rows.len()
             )));
         }
-        let mut output = Vec::with_capacity(draft_rows.len());
-        for (i, logits) in batch_logits.iter().enumerate() {
-            let mut scores = top_k_logits(logits, c.selector_top_k);
+        let candidates = batch_logits
+            .iter()
+            .map(|logits| top_k_logits(logits, self.config.selector_top_k))
+            .collect();
+        self.select_from_candidates(candidates, proj, anchor)
+    }
+
+    fn select_from_candidates(
+        &self,
+        candidates: Vec<Vec<(usize, f32)>>,
+        proj: &[Vec<f32>],
+        mut anchor: usize,
+    ) -> Result<Vec<Selection>, EngError> {
+        let c = self.config;
+        if candidates.len() != proj.len() {
+            return Err(bad(format!(
+                "project_batch returned {} rows for {} draft positions",
+                candidates.len(),
+                proj.len()
+            )));
+        }
+        let mut output = Vec::with_capacity(candidates.len());
+        for (i, mut scores) in candidates.into_iter().enumerate() {
             let mut best = (0, f32::NEG_INFINITY);
             let prev = self.code("selector_predecessor.weight", anchor)?;
             for (id, s) in &mut scores {

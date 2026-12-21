@@ -466,6 +466,10 @@ impl<O: DraftOutput> MtpHead for GgufMtpHead<O> {
             &self.block.shared_head_norm,
             self.config.rms_eps,
         )?;
+        if let Some((token, probability)) = self.output.project_top1_prob(&head_in)? {
+            self.chain_hidden = next_hidden;
+            return Ok(HeadStep { token, probability });
+        }
         let logits = self.output.project(&head_in)?;
         if logits.is_empty() {
             return Err(bad("target output head returned empty logits"));
@@ -742,6 +746,66 @@ mod tests {
             stopped: false,
         };
         drafter.observe(&window, &accepted).expect("observe");
+    }
+
+    #[test]
+    fn gguf_mtp_head_uses_project_top1_prob_fast_path() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct FastTop1Output {
+            project_calls: Arc<AtomicUsize>,
+            top1_calls: Arc<AtomicUsize>,
+        }
+        impl DraftOutput for FastTop1Output {
+            fn embedding(&self, token: u32) -> Result<Vec<f32>, EngError> {
+                Ok(vec![(token as f32 + 1.0) * 0.1; 4])
+            }
+            fn project(&self, _hidden: &[f32]) -> Result<Vec<f32>, EngError> {
+                self.project_calls.fetch_add(1, Ordering::Relaxed);
+                panic!("full logits project must not run when project_top1_prob returns Some");
+            }
+            fn project_top1_prob(&self, _hidden: &[f32]) -> Result<Option<(u32, f32)>, EngError> {
+                self.top1_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(Some((5, 0.75)))
+            }
+        }
+        let file = write_synthetic_mtp_gguf();
+        let weights = Arc::new(
+            GgufWeights::open_any_type(
+                file.path(),
+                GgufLimits {
+                    max_header_bytes: 1 << 20,
+                    max_tensor_bytes: 1 << 20,
+                },
+                None,
+            )
+            .expect("open"),
+        );
+        let project_calls = Arc::new(AtomicUsize::new(0));
+        let top1_calls = Arc::new(AtomicUsize::new(0));
+        let mut head = GgufMtpHead::open(
+            weights,
+            FastTop1Output {
+                project_calls: Arc::clone(&project_calls),
+                top1_calls: Arc::clone(&top1_calls),
+            },
+        )
+        .expect("open mtp head");
+        head.set_committed_hidden(&[0.2, 0.3, 0.4, 0.5])
+            .expect("hidden");
+        let mut drafter = MtpDrafter::new(
+            head,
+            ChainSettings {
+                ceiling: 2,
+                dynamic: false,
+                confidence: 0.4,
+            },
+        );
+        let proposal = drafter.propose(&[1, 2], 2).expect("propose");
+        let want_score = crate::family::speculate::calibrator::confidence_score(0.75);
+        assert_eq!(proposal.tokens, vec![5, 5]);
+        assert_eq!(proposal.scores, vec![want_score, want_score]);
+        assert_eq!(top1_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(project_calls.load(Ordering::Relaxed), 0);
     }
 
     #[test]

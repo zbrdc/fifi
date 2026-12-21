@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     EngError,
-    family::speculate::driver::{DraftOutput, Drafter, TargetConditioning},
+    family::speculate::driver::{DraftOutput, Drafter, TargetConditioning, TopKRow},
 };
 
 struct GgufBuilder {
@@ -862,4 +862,108 @@ fn cuda_dflash2_matches_cpu_parity() {
             "{label} produced out-of-vocab draft token"
         );
     }
+}
+
+#[test]
+fn dflash2_prefers_project_batch_top_k_and_falls_back_on_none() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct TopKOutput {
+        inner: MockOutput,
+        use_top_k: bool,
+        top_k_calls: AtomicUsize,
+        batch_calls: AtomicUsize,
+    }
+    impl DraftOutput for TopKOutput {
+        fn embedding(&self, id: u32) -> Result<Vec<f32>, EngError> {
+            self.inner.embedding(id)
+        }
+        fn project(&self, hidden: &[f32]) -> Result<Vec<f32>, EngError> {
+            self.inner.project(hidden)
+        }
+        fn project_batch(&self, hidden: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, EngError> {
+            self.batch_calls.fetch_add(1, Ordering::Relaxed);
+            hidden.iter().map(|r| self.inner.project(r)).collect()
+        }
+        fn project_batch_top_k(
+            &self,
+            hidden: &[Vec<f32>],
+            k: usize,
+        ) -> Result<Option<Vec<TopKRow>>, EngError> {
+            self.top_k_calls.fetch_add(1, Ordering::Relaxed);
+            if !self.use_top_k {
+                return Ok(None);
+            }
+            let rows = hidden
+                .iter()
+                .map(|r| Ok(super::block::top_k_logits(&self.inner.project(r)?, k)))
+                .collect::<Result<Vec<_>, EngError>>()?;
+            Ok(Some(rows))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("topk_fast.gguf");
+    std::fs::write(&path, synthetic_dflash2_gguf("dflash.target_layers")).unwrap();
+    let features: Vec<Arc<[f32]>> = (0..2)
+        .map(|t| {
+            Arc::<[f32]>::from(
+                (0..32)
+                    .map(|i| ((t * 32 + i) as f32 * 0.05).sin())
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    let lineage = Arc::new(());
+
+    let fast = TopKOutput {
+        inner: MockOutput {
+            hidden: 16,
+            vocab: 32,
+        },
+        use_top_k: true,
+        top_k_calls: AtomicUsize::new(0),
+        batch_calls: AtomicUsize::new(0),
+    };
+    let mut d_fast = Dflash2Drafter::open(&path).unwrap();
+    let p_fast = d_fast
+        .propose_conditioned(
+            &[1, 2, 3],
+            2,
+            Some(TargetConditioning {
+                features: &features,
+                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                lineage: &lineage,
+                output: &fast,
+            }),
+        )
+        .unwrap();
+    assert_eq!(fast.top_k_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(fast.batch_calls.load(Ordering::Relaxed), 0);
+
+    let fallback = TopKOutput {
+        inner: MockOutput {
+            hidden: 16,
+            vocab: 32,
+        },
+        use_top_k: false,
+        top_k_calls: AtomicUsize::new(0),
+        batch_calls: AtomicUsize::new(0),
+    };
+    let mut d_fb = Dflash2Drafter::open(&path).unwrap();
+    let p_fb = d_fb
+        .propose_conditioned(
+            &[1, 2, 3],
+            2,
+            Some(TargetConditioning {
+                features: &features,
+                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                lineage: &lineage,
+                output: &fallback,
+            }),
+        )
+        .unwrap();
+    assert_eq!(fallback.top_k_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(fallback.batch_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(p_fast.tokens, p_fb.tokens);
 }

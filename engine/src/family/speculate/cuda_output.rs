@@ -8,11 +8,14 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::driver::DraftOutput;
+use super::driver::{DraftOutput, TopKRow};
 use crate::EngError;
 use crate::family::project::Projector;
 use crate::family::project::gguf::{GgufMatrix, GgufProjector};
 use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
+use crate::kernels::cuda::resident::shortlist::{
+    self, ShortlistCall, ShortlistMassCall, ShortlistRowsCall,
+};
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream, NativeWeight};
 use crate::weights::GgufWeights;
 
@@ -22,6 +25,12 @@ const F32: usize = size_of::<f32>();
 const MAX_BATCH_ROWS: usize = 16;
 /// Bounded host-RAM embedding row cache capacity (`4,096 * 4096 * 4 B = 64 MiB` max, `0 B` VRAM).
 const HOST_EMBED_CACHE_ROWS: usize = 4096;
+
+/// Lazily allocated scratch/output pair for compact draft-head shortlist readbacks (`0 B` when unused).
+struct ShortlistScratch {
+    scratch: DeviceBuffer,
+    out: DeviceBuffer,
+}
 
 /// What a verify window needs from the target model's embedding: host rows of its own
 /// `token_embd.weight` for the rows it feeds or verifies, and — when the provider is also a
@@ -86,6 +95,7 @@ pub(crate) struct CudaHeadOutput {
     x_f32: DeviceBuffer,
     x_q8: DeviceBuffer,
     y_logits: DeviceBuffer,
+    shortlist_scratch: RefCell<Option<ShortlistScratch>>,
 }
 
 impl CudaHeadOutput {
@@ -127,6 +137,7 @@ impl CudaHeadOutput {
             x_f32,
             x_q8,
             y_logits,
+            shortlist_scratch: RefCell::new(None),
         })
     }
 
@@ -159,11 +170,26 @@ impl CudaHeadOutput {
         self.cache_stats()
     }
 
-    fn project_chunk(&self, rows: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, EngError> {
+    fn ensure_shortlist_scratch(&self) -> Result<(), EngError> {
+        let mut slot = self.shortlist_scratch.borrow_mut();
+        if slot.is_some() {
+            return Ok(());
+        }
+        let narrow = shortlist::shape(shortlist::K)?;
+        let wide = shortlist::shape(shortlist::WIDE_K)?;
+        let scratch_bytes = (self.max_m * wide.result_offset).max(narrow.mass_scratch_bytes);
+        let out_bytes = self.max_m * wide.part_bytes;
+        let scratch = self.ctx.allocate(scratch_bytes)?;
+        let out = self.ctx.allocate(out_bytes)?;
+        *slot = Some(ShortlistScratch { scratch, out });
+        Ok(())
+    }
+
+    fn enqueue_head_logits(&self, rows: &[&[f32]]) -> Result<usize, EngError> {
         let m = rows.len();
         debug_assert!(m >= 1 && m <= self.max_m);
         let mut x_bytes = Vec::with_capacity(m * self.hidden * F32);
-        for row in rows {
+        for &row in rows {
             if row.len() != self.hidden {
                 return Err(EngError::BadRequest(format!(
                     "cuda draft head input width {}, expected {}",
@@ -194,10 +220,16 @@ impl CudaHeadOutput {
         )?;
         self.ctx
             .matvec_native_invariant(&self.stream, self.head, q8_range, y_range, m)?;
+        Ok(y_bytes_len)
+    }
+
+    fn project_chunk(&self, rows: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, EngError> {
+        let refs: Vec<&[f32]> = rows.iter().map(Vec::as_slice).collect();
+        let y_bytes_len = self.enqueue_head_logits(&refs)?;
         let mut raw = vec![0u8; y_bytes_len];
         self.y_logits.read_at(&self.stream, 0, &mut raw)?;
 
-        let mut out = Vec::with_capacity(m);
+        let mut out = Vec::with_capacity(rows.len());
         for chunk in raw.chunks_exact(self.vocab * F32) {
             out.push(
                 chunk
@@ -211,6 +243,152 @@ impl CudaHeadOutput {
         }
         Ok(out)
     }
+
+    fn project_chunk_top_k(
+        &self,
+        rows: &[Vec<f32>],
+        k: usize,
+        layout: shortlist::Shape,
+    ) -> Result<Option<Vec<TopKRow>>, EngError> {
+        let m = rows.len();
+        let refs: Vec<&[f32]> = rows.iter().map(Vec::as_slice).collect();
+        self.ensure_shortlist_scratch()?;
+        let y_bytes_len = self.enqueue_head_logits(&refs)?;
+        let guard = self.shortlist_scratch.borrow();
+        let buf = guard.as_ref().expect("shortlist scratch initialized");
+        read_batch_top_k(
+            &self.ctx,
+            &self.stream,
+            self.y_logits.range(0, y_bytes_len)?,
+            buf,
+            self.vocab,
+            m,
+            k,
+            layout,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_batch_top_k(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    logits: crate::kernels::cuda::DeviceRange<'_>,
+    buf: &ShortlistScratch,
+    vocab: usize,
+    m: usize,
+    k: usize,
+    layout: shortlist::Shape,
+) -> Result<Option<Vec<TopKRow>>, EngError> {
+    let scratch_stride = layout.result_offset;
+    ctx.shortlist_rows(
+        stream,
+        ShortlistRowsCall {
+            m,
+            n: vocab,
+            ld: vocab,
+            logits,
+            scratch: buf.scratch.range(0, m * scratch_stride)?,
+            scratch_stride,
+            out: buf.out.range(0, m * layout.part_bytes)?,
+            k: layout.k,
+        },
+    )?;
+    let mut raw = vec![0u8; m * layout.part_bytes];
+    buf.out.read_at(stream, 0, &mut raw)?;
+    let mut out = Vec::with_capacity(m);
+    let take = k.min(vocab);
+    for rec in raw.chunks_exact(layout.part_bytes) {
+        let Some(mut row) = decode_shortlist_record(rec, layout, vocab) else {
+            return Ok(None);
+        };
+        row.truncate(take);
+        // shortlist.cu treats -0.0 == +0.0, whereas DFlash2's top_k_logits uses total_cmp.
+        if row.iter().any(|&(_, v)| v == 0.0) {
+            return Ok(None);
+        }
+        out.push(row);
+    }
+    Ok(Some(out))
+}
+
+fn read_top1_prob(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    logits: crate::kernels::cuda::DeviceRange<'_>,
+    buf: &ShortlistScratch,
+    vocab: usize,
+) -> Result<Option<(u32, f32)>, EngError> {
+    let layout = shortlist::shape(shortlist::K)?;
+    ctx.shortlist(
+        stream,
+        ShortlistCall {
+            logits,
+            scratch: buf.scratch.range(0, layout.scratch_bytes)?,
+            n: vocab,
+            k: layout.k,
+        },
+    )?;
+    ctx.shortlist_mass(
+        stream,
+        ShortlistMassCall {
+            logits,
+            scratch: buf.scratch.range(0, layout.mass_scratch_bytes)?,
+            n: vocab,
+            inv_temperature: 1.0,
+            k: layout.k,
+        },
+    )?;
+    // Final shortlist record and f64 mass partials sit contiguously at RESULT_OFFSET.
+    const COMBINED: usize = shortlist::RESULT_BYTES + shortlist::MASS_PARTS * 8;
+    let mut raw = [0u8; COMBINED];
+    buf.scratch
+        .read_at(stream, shortlist::RESULT_OFFSET, &mut raw)?;
+    let Some(cands) = decode_shortlist_record(&raw[..shortlist::RESULT_BYTES], layout, vocab)
+    else {
+        return Ok(None);
+    };
+    let Some(&(top_id, _)) = cands.first() else {
+        return Ok(None);
+    };
+    let denom: f64 = raw[shortlist::RESULT_BYTES..]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|p| f64::from_le_bytes(*p))
+        .sum();
+    if !denom.is_finite() || denom <= 0.0 {
+        return Ok(None);
+    }
+    let prob = (1.0 / denom).clamp(0.0, 1.0) as f32;
+    Ok(Some((top_id as u32, prob)))
+}
+
+/// Decodes one native shortlist record (`k` `(logit, id)` pairs followed by the non-finite flag).
+/// Returns `None` on truncation, non-finite flag, non-finite logit, or out-of-range id.
+fn decode_shortlist_record(
+    bytes: &[u8],
+    layout: shortlist::Shape,
+    vocab: usize,
+) -> Option<TopKRow> {
+    if bytes.len() < layout.part_bytes {
+        return None;
+    }
+    let flag_at = layout.k * 8;
+    if bytes[flag_at..flag_at + 4] != [0; 4] {
+        return None;
+    }
+    let count = vocab.min(layout.k);
+    let mut out = Vec::with_capacity(count);
+    for entry in bytes[..count * 8].as_chunks::<8>().0 {
+        let logit = f32::from_le_bytes(entry[..4].try_into().ok()?);
+        let id = u32::from_le_bytes(entry[4..8].try_into().ok()?) as usize;
+        if !logit.is_finite() || id >= vocab {
+            return None;
+        }
+        out.push((id, logit));
+    }
+    Some(out)
 }
 
 impl TargetEmbedding for CudaHeadOutput {
@@ -243,7 +421,246 @@ impl DraftOutput for CudaHeadOutput {
         Ok(out)
     }
 
+    fn project_batch_top_k(
+        &self,
+        hidden: &[Vec<f32>],
+        k: usize,
+    ) -> Result<Option<Vec<TopKRow>>, EngError> {
+        if hidden.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        if k == 0 {
+            for row in hidden {
+                if row.len() != self.hidden {
+                    return Err(EngError::BadRequest(format!(
+                        "cuda draft head input width {}, expected {}",
+                        row.len(),
+                        self.hidden
+                    )));
+                }
+            }
+            return Ok(Some(vec![Vec::new(); hidden.len()]));
+        }
+        if self.vocab == 0 || self.vocab > shortlist::MAX_LOGITS || k > shortlist::WIDE_K {
+            return Ok(None);
+        }
+        let layout = shortlist::shape(if k <= shortlist::K {
+            shortlist::K
+        } else {
+            shortlist::WIDE_K
+        })?;
+        let mut out = Vec::with_capacity(hidden.len());
+        for chunk in hidden.chunks(self.max_m) {
+            let Some(rows) = self.project_chunk_top_k(chunk, k, layout)? else {
+                return Ok(None);
+            };
+            out.extend(rows);
+        }
+        Ok(Some(out))
+    }
+
+    fn project_top1_prob(&self, hidden: &[f32]) -> Result<Option<(u32, f32)>, EngError> {
+        if self.vocab == 0 || self.vocab > shortlist::MAX_LOGITS {
+            return Ok(None);
+        }
+        self.ensure_shortlist_scratch()?;
+        let y_bytes_len = self.enqueue_head_logits(&[hidden])?;
+        let guard = self.shortlist_scratch.borrow();
+        let buf = guard.as_ref().expect("shortlist scratch initialized");
+        let y_range = self.y_logits.range(0, y_bytes_len)?;
+        read_top1_prob(&self.ctx, &self.stream, y_range, buf, self.vocab)
+    }
+
     fn cuda_context(&self) -> Option<&CudaContext> {
         Some(&self.ctx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_record(
+        layout: shortlist::Shape,
+        entries: &[(usize, f32)],
+        nonfinite: u32,
+    ) -> Vec<u8> {
+        let mut buf = vec![0u8; layout.part_bytes];
+        for (i, &(id, logit)) in entries.iter().enumerate() {
+            buf[i * 8..i * 8 + 4].copy_from_slice(&logit.to_le_bytes());
+            buf[i * 8 + 4..i * 8 + 8].copy_from_slice(&(id as u32).to_le_bytes());
+        }
+        let flag_at = layout.k * 8;
+        buf[flag_at..flag_at + 4].copy_from_slice(&nonfinite.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn decode_shortlist_record_handles_k20_k64_short_vocab_and_failures() {
+        for k in [shortlist::K, shortlist::WIDE_K] {
+            let layout = shortlist::shape(k).unwrap();
+            let short_vocab = 3;
+            let entries = [(7 % short_vocab, 4.5), (2, 1.25), (0, -0.5)];
+            let ok = encode_record(layout, &entries, 0);
+            assert_eq!(
+                decode_shortlist_record(&ok, layout, short_vocab),
+                Some(entries.to_vec())
+            );
+            assert_eq!(
+                decode_shortlist_record(&ok[..ok.len() - 1], layout, short_vocab),
+                None
+            );
+            let flagged = encode_record(layout, &entries, 1);
+            assert_eq!(decode_shortlist_record(&flagged, layout, short_vocab), None);
+            let oob = encode_record(layout, &[(3, 4.5), (2, 1.0), (0, -1.0)], 0);
+            assert_eq!(decode_shortlist_record(&oob, layout, short_vocab), None);
+            let nan = encode_record(layout, &[(1, f32::NAN), (2, 1.0), (0, -1.0)], 0);
+            assert_eq!(decode_shortlist_record(&nan, layout, short_vocab), None);
+        }
+    }
+
+    fn upload_f32(ctx: &CudaContext, stream: &DeviceStream, vals: &[f32]) -> DeviceBuffer {
+        let mut bytes = Vec::with_capacity(vals.len() * F32);
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let buf = ctx.allocate(bytes.len()).expect("alloc f32 buffer");
+        buf.write_at_enqueue(stream, 0, &bytes)
+            .expect("upload f32 buffer");
+        buf
+    }
+
+    #[test]
+    fn cuda_head_shortlist_rows_and_top1_match_host_reference() {
+        const NAME: &str = "family::speculate::cuda_output::tests::cuda_head_shortlist_rows_and_top1_match_host_reference";
+        if !crate::kernels::cuda::device_present(NAME) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("stream");
+        let (m, vocab) = (4usize, 513usize);
+        let narrow = shortlist::shape(shortlist::K).unwrap();
+        let wide = shortlist::shape(shortlist::WIDE_K).unwrap();
+        let buf = ShortlistScratch {
+            scratch: ctx
+                .allocate((m * wide.result_offset).max(narrow.mass_scratch_bytes))
+                .unwrap(),
+            out: ctx.allocate(m * wide.part_bytes).unwrap(),
+        };
+
+        let mut rows = vec![vec![0.0f32; vocab]; m];
+        for (r, row) in rows.iter_mut().enumerate() {
+            for (i, v) in row.iter_mut().enumerate() {
+                *v = ((r * 131 + i * 17) as f32 * 0.031).sin() * 4.0 + 0.25;
+            }
+            // Inject an exact finite tie on row 1 to verify lowest-id ordering.
+            if r == 1 {
+                row[19] = 9.5;
+                row[7] = 9.5;
+            }
+        }
+        let flat: Vec<f32> = rows.iter().flatten().copied().collect();
+        let dev = upload_f32(&ctx, &stream, &flat);
+        for (req_k, layout) in [(8usize, narrow), (32usize, wide)] {
+            let got = read_batch_top_k(
+                &ctx,
+                &stream,
+                dev.range(0, flat.len() * F32).unwrap(),
+                &buf,
+                vocab,
+                m,
+                req_k,
+                layout,
+            )
+            .unwrap()
+            .expect("finite non-zero top-k");
+            assert_eq!(got.len(), m);
+            for (r, row) in rows.iter().enumerate() {
+                let mut want: Vec<(usize, f32)> = row.iter().copied().enumerate().collect();
+                want.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                want.truncate(req_k);
+                assert_eq!(got[r], want, "row {r} k={req_k}");
+            }
+        }
+
+        // Signed-zero candidate forces safe fallback to full logits (total_cmp parity).
+        let mut sz_row = vec![-1.0f32; vocab];
+        sz_row[2] = -0.0;
+        sz_row[5] = 0.0;
+        let sz_dev = upload_f32(&ctx, &stream, &sz_row);
+        assert_eq!(
+            read_batch_top_k(
+                &ctx,
+                &stream,
+                sz_dev.range(0, vocab * F32).unwrap(),
+                &buf,
+                vocab,
+                1,
+                4,
+                narrow,
+            )
+            .unwrap(),
+            None
+        );
+
+        // Non-finite row forces safe fallback on both batch top-k and top1+mass.
+        let mut nan_row = rows[0].clone();
+        nan_row[42] = f32::NAN;
+        let nan_dev = upload_f32(&ctx, &stream, &nan_row);
+        assert_eq!(
+            read_batch_top_k(
+                &ctx,
+                &stream,
+                nan_dev.range(0, vocab * F32).unwrap(),
+                &buf,
+                vocab,
+                1,
+                8,
+                narrow,
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            read_top1_prob(
+                &ctx,
+                &stream,
+                nan_dev.range(0, vocab * F32).unwrap(),
+                &buf,
+                vocab,
+            )
+            .unwrap(),
+            None
+        );
+
+        // Finite top1 + softmax mass matches f64 host reference tightly.
+        let row0_dev = upload_f32(&ctx, &stream, &rows[0]);
+        let (top_id, prob) = read_top1_prob(
+            &ctx,
+            &stream,
+            row0_dev.range(0, vocab * F32).unwrap(),
+            &buf,
+            vocab,
+        )
+        .unwrap()
+        .expect("finite top1");
+        let (want_id, want_max) =
+            rows[0]
+                .iter()
+                .enumerate()
+                .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
+                    if v > bv { (i, v) } else { (bi, bv) }
+                });
+        let want_denom: f64 = rows[0]
+            .iter()
+            .map(|&v| (f64::from(v) - f64::from(want_max)).exp())
+            .sum();
+        let want_prob = (1.0 / want_denom).clamp(0.0, 1.0) as f32;
+        assert_eq!(top_id, want_id as u32);
+        assert!(
+            (prob - want_prob).abs() <= 1e-6,
+            "prob={prob} want={want_prob}"
+        );
+        crate::kernels::cuda::record_device_test_passed(NAME);
     }
 }

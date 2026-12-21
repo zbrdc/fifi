@@ -37,6 +37,9 @@ pub(crate) struct Proposal {
     pub(crate) scores: Vec<f32>,
 }
 
+/// Ranked top-`k` candidates `(token_id, logit)` for one draft position.
+pub(crate) type TopKRow = Vec<(usize, f32)>;
+
 /// The target operations shared by a model-conditioned draft.
 pub(crate) trait DraftOutput {
     fn embedding(&self, token: u32) -> Result<Vec<f32>>;
@@ -46,6 +49,19 @@ pub(crate) trait DraftOutput {
     /// override this to project all draft positions in one kernel launch.
     fn project_batch(&self, hidden: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
         hidden.iter().map(|row| self.project(row)).collect()
+    }
+
+    /// Optional compact batched top-`k` projection (descending `(id, logit)` per row, matching
+    /// `f32::total_cmp` with lower index winning ties). Returns `Ok(None)` when unsupported or
+    /// when a row requires the full-logits fallback (e.g., non-finite logits or signed-zero ties).
+    fn project_batch_top_k(&self, _hidden: &[Vec<f32>], _k: usize) -> Result<Option<Vec<TopKRow>>> {
+        Ok(None)
+    }
+
+    /// Optional compact top-1 token and softmax probability projection for a single hidden row
+    /// (`inv_temperature = 1.0`). Returns `Ok(None)` when unsupported or when a fallback is needed.
+    fn project_top1_prob(&self, _hidden: &[f32]) -> Result<Option<(u32, f32)>> {
+        Ok(None)
     }
 
     /// An optional target implementation of DSpark's corrected greedy head.

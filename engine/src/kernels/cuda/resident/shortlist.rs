@@ -7,6 +7,7 @@ use crate::kernels::cuda::native::resident::shortlist::{
 };
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
 pub(crate) const K: usize = raw::K;
+pub(crate) const MAX_LOGITS: usize = raw::MAX_LOGITS;
 pub(crate) const RESULT_BYTES: usize = raw::RESULT_BYTES;
 pub(crate) const RESULT_OFFSET: usize = raw::RESULT_OFFSET;
 #[cfg_attr(
