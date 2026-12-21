@@ -36,6 +36,27 @@ static inline uint read_code(device const uint *row, uint bit_off, uint bits) {
   return u & ((1u << bits) - 1u);
 }
 
+static inline uint pack_code_meta(uint bit_off, uint bits) {
+  if (bits == 0u) {
+    return 0u;
+  }
+  const uint w = bit_off >> 5u;
+  const uint sh = bit_off & 31u;
+  const uint mask = (1u << bits) - 1u;
+  const uint cross = (sh + bits > 32u) ? (1u << 24u) : 0u;
+  return w | (sh << 8u) | (mask << 16u) | cross;
+}
+
+static inline uint read_code_meta(device const uint *row, uint meta) {
+  const uint w = meta & 0xffu;
+  const uint sh = (meta >> 8u) & 0x1fu;
+  uint u = row[w] >> sh;
+  if ((meta & (1u << 24u)) != 0u) {
+    u |= row[w + 1u] << (32u - sh);
+  }
+  return u & ((meta >> 16u) & 0xffu);
+}
+
 static inline float warp_sum(float v) {
   for (ushort o = ushort(16); o != 0; o >>= 1u) {
     v += simd_shuffle_xor(v, o);
@@ -461,8 +482,8 @@ struct GqaSmem {
   float u_warp[kWarps][kMaxDim];
   float off_k[kMaxDim];
   float off_v[kMaxDim];
-  ushort bit_off_k[kMaxDim];
-  ushort bit_off_v[kMaxDim];
+  uint meta_k[kMaxDim];
+  uint meta_v[kMaxDim];
   uchar bits_k[kMaxDim];
   uchar bits_v[kMaxDim];
   uint k_warp_sum[kWarps];
@@ -535,8 +556,8 @@ static inline void derived_k2v1_attn_gqa_impl(
   threadgroup float (&u_warp)[kWarps][kMaxDim] = sm.u_warp;
   threadgroup float (&off_k)[kMaxDim] = sm.off_k;
   threadgroup float (&off_v)[kMaxDim] = sm.off_v;
-  threadgroup ushort (&bit_off_k)[kMaxDim] = sm.bit_off_k;
-  threadgroup ushort (&bit_off_v)[kMaxDim] = sm.bit_off_v;
+  threadgroup uint (&meta_k)[kMaxDim] = sm.meta_k;
+  threadgroup uint (&meta_v)[kMaxDim] = sm.meta_v;
   threadgroup uchar (&bits_k)[kMaxDim] = sm.bits_k;
   threadgroup uchar (&bits_v)[kMaxDim] = sm.bits_v;
   threadgroup uint (&k_warp_sum)[kWarps] = sm.k_warp_sum;
@@ -616,8 +637,8 @@ static inline void derived_k2v1_attn_gqa_impl(
   }
 
   if (tid < D) {
-    bit_off_k[tid] = ushort(k_warp_base[warp] + bk_ex);
-    bit_off_v[tid] = ushort(v_warp_base[warp] + bv_ex);
+    meta_k[tid] = pack_code_meta(k_warp_base[warp] + bk_ex, bk_my);
+    meta_v[tid] = pack_code_meta(v_warp_base[warp] + bv_ex, bv_my);
     if (tid > 0u) {
       if (bk_my > 0u && bits_k[tid - 1u] == 0u) bad = 1;
       if (bv_my > 0u && bits_v[tid - 1u] == 0u) bad = 1;
@@ -922,8 +943,10 @@ static inline void derived_k2v1_attn_gqa_impl(
       }
     }
     // Unified 2-row ILP loop (exact K2V1 and non-uniform fit_bits allocations): loads w_k and
-    // bit_off/bits once across two rows, uses hardware simd_sum + precise::exp2, and merges
-    // online-softmax rescales without duplicating the loop body (keeping register pressure low).
+    // packed threadgroup meta once across two rows, skips zero-bit trailing steps, uses hardware
+    // simd_sum + precise::exp2, and merges online-softmax rescales at low register pressure.
+    const uint k_steps = (k_active + 31u) >> 5u;
+    const uint v_steps = (v_active + 31u) >> 5u;
     for (; bad == 0 && r + kWarps < row_hi;
          r += 2u * kWarps, kr += 2u * k_stride, vr += 2u * v_stride) {
       device const uint *kr1 = kr + k_stride;
@@ -949,19 +972,16 @@ static inline void derived_k2v1_attn_gqa_impl(
           }
         }
       } else {
-        for (uint s = 0u; s < steps; ++s) {
+        for (uint s = 0u; s < k_steps; ++s) {
           const uint c = s * kWarp + lane;
-          if (c < k_active) {
-            const uint off_k_c = uint(bit_off_k[c]);
-            const uint b_k_c = uint(bits_k[c]);
-            const float uf0 = float(read_code(kr, off_k_c, b_k_c));
-            const float uf1 = float(read_code(kr1, off_k_c, b_k_c));
+          const uint km = meta_k[c];
+          const float uf0 = float(read_code_meta(kr, km));
+          const float uf1 = float(read_code_meta(kr1, km));
 #pragma unroll
-            for (uint g = 0u; g < kTileG; ++g) {
-              const float wk = w_k[g][c];
-              dot0[g] = fma(uf0, wk, dot0[g]);
-              dot1[g] = fma(uf1, wk, dot1[g]);
-            }
+          for (uint g = 0u; g < kTileG; ++g) {
+            const float wk = w_k[g][c];
+            dot0[g] = fma(uf0, wk, dot0[g]);
+            dot1[g] = fma(uf1, wk, dot1[g]);
           }
         }
       }
@@ -1026,17 +1046,14 @@ static inline void derived_k2v1_attn_gqa_impl(
         }
       } else {
         for (uint s = 0u; s < kMaxSteps; ++s) {
-          if (s < steps) {
+          if (s < v_steps) {
             const uint c = s * kWarp + lane;
-            if (c < v_active) {
-              const uint off_v_c = uint(bit_off_v[c]);
-              const uint b_v_c = uint(bits_v[c]);
-              const float uf0 = float(read_code(vr, off_v_c, b_v_c));
-              const float uf1 = float(read_code(vr1, off_v_c, b_v_c));
+            const uint vm = meta_v[c];
+            const float uf0 = float(read_code_meta(vr, vm));
+            const float uf1 = float(read_code_meta(vr1, vm));
 #pragma unroll
-              for (uint g = 0u; g < kTileG; ++g) {
-                u_acc[g][s] = fma(pg0[g], uf0, fma(pg1[g], uf1, u_acc[g][s]));
-              }
+            for (uint g = 0u; g < kTileG; ++g) {
+              u_acc[g][s] = fma(pg0[g], uf0, fma(pg1[g], uf1, u_acc[g][s]));
             }
           }
         }
@@ -1058,14 +1075,12 @@ static inline void derived_k2v1_attn_gqa_impl(
           }
         }
       } else {
-        for (uint s = 0u; s < steps; ++s) {
+        for (uint s = 0u; s < k_steps; ++s) {
           const uint c = s * kWarp + lane;
-          if (c < k_active) {
-            const float uf = float(read_code(kr, uint(bit_off_k[c]), uint(bits_k[c])));
+          const float uf = float(read_code_meta(kr, meta_k[c]));
 #pragma unroll
-            for (uint g = 0u; g < kTileG; ++g) {
-              dot_lane[g] = fma(uf, w_k[g][c], dot_lane[g]);
-            }
+          for (uint g = 0u; g < kTileG; ++g) {
+            dot_lane[g] = fma(uf, w_k[g][c], dot_lane[g]);
           }
         }
       }
@@ -1119,14 +1134,12 @@ static inline void derived_k2v1_attn_gqa_impl(
             }
           } else {
             for (uint s = 0u; s < kMaxSteps; ++s) {
-              if (s < steps) {
+              if (s < v_steps) {
                 const uint c = s * kWarp + lane;
-                if (c < v_active) {
-                  const float uf = float(read_code(vr, uint(bit_off_v[c]), uint(bits_v[c])));
+                const float uf = float(read_code_meta(vr, meta_v[c]));
 #pragma unroll
-                  for (uint g = 0u; g < kTileG; ++g) {
-                    u_acc[g][s] = fma(pg[g], uf, u_acc[g][s]);
-                  }
+                for (uint g = 0u; g < kTileG; ++g) {
+                  u_acc[g][s] = fma(pg[g], uf, u_acc[g][s]);
                 }
               }
             }
@@ -1141,6 +1154,8 @@ static inline void derived_k2v1_attn_gqa_impl(
       }
     }
   } else {
+    const uint k_steps = (k_active + 31u) >> 5u;
+    const uint v_steps = (v_active + 31u) >> 5u;
     for (uint r = row_lo + warp; r < row_hi; r += kWarps) {
       device const uint *kr = k_packed + size_t(r) * size_t(p.k_row_words);
       float dot_lane[kTileG];
@@ -1158,14 +1173,12 @@ static inline void derived_k2v1_attn_gqa_impl(
           }
         }
       } else {
-        for (uint s = 0u; s < steps; ++s) {
+        for (uint s = 0u; s < k_steps; ++s) {
           const uint c = s * kWarp + lane;
-          if (c < k_active) {
-            const float uf = float(read_code(kr, uint(bit_off_k[c]), uint(bits_k[c])));
+          const float uf = float(read_code_meta(kr, meta_k[c]));
 #pragma unroll
-            for (uint g = 0u; g < kTileG; ++g) {
-              dot_lane[g] = fma(uf, w_k[g][c], dot_lane[g]);
-            }
+          for (uint g = 0u; g < kTileG; ++g) {
+            dot_lane[g] = fma(uf, w_k[g][c], dot_lane[g]);
           }
         }
       }
@@ -1228,14 +1241,12 @@ static inline void derived_k2v1_attn_gqa_impl(
         }
       } else {
         for (uint s = 0u; s < kMaxSteps; ++s) {
-          if (s < steps) {
+          if (s < v_steps) {
             const uint c = s * kWarp + lane;
-            if (c < v_active) {
-              const float uf = float(read_code(vr, uint(bit_off_v[c]), uint(bits_v[c])));
+            const float uf = float(read_code_meta(vr, meta_v[c]));
 #pragma unroll
-              for (uint g = 0u; g < kTileG; ++g) {
-                u_acc[g][s] = fma(pg[g], uf, u_acc[g][s]);
-              }
+            for (uint g = 0u; g < kTileG; ++g) {
+              u_acc[g][s] = fma(pg[g], uf, u_acc[g][s]);
             }
           }
         }
