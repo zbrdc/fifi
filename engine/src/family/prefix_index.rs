@@ -219,12 +219,6 @@ impl<V> TokenPrefixIndex<V> {
         self.nodes[idx].max_leaf_node = best.1;
     }
 
-    fn propagate_max(&mut self, path: &[usize]) {
-        for &idx in path.iter().rev() {
-            self.recompute_max(idx);
-        }
-    }
-
     /// Inserts `value` under `key`, sharing `key`'s backing allocation with zero token copying.
     pub(crate) fn insert(&mut self, key: Arc<[u32]>, value: V) {
         let key_len = key.len();
@@ -290,7 +284,16 @@ impl<V> TokenPrefixIndex<V> {
         };
         self.nodes[leaf].values.push(value);
         self.len += 1;
-        self.propagate_max(&path);
+        // Only this key can raise a maximum. The split already inherited its old
+        // child's maximum, so a tie or a longer key also settles every ancestor.
+        for idx in path.into_iter().rev() {
+            let node = &mut self.nodes[idx];
+            if node.max_key_len >= key_len {
+                break;
+            }
+            node.max_key_len = key_len;
+            node.max_leaf_node = leaf;
+        }
     }
 
     /// Removes one value matching `key` and `pred`, collapsing redundant internal edges and
@@ -318,8 +321,11 @@ impl<V> TokenPrefixIndex<V> {
         let removed = self.nodes[cur].values.swap_remove(val_pos);
         self.len -= 1;
 
-        // Recompute subtree maxima and collapse empty non-root nodes bottom-up.
-        self.recompute_max(cur);
+        if !self.nodes[cur].values.is_empty() {
+            return Some(removed);
+        }
+        // A terminal with descendants was not their longest key. Collapsing
+        // edges preserves leaf indices, so only ancestors naming cur need a scan.
         let mut child = cur;
         while let Some((parent, tok)) = path.pop() {
             if self.nodes[child].values.is_empty() && self.nodes[child].children.is_empty() {
@@ -336,7 +342,9 @@ impl<V> TokenPrefixIndex<V> {
                 self.nodes[parent].children.insert(tok, sole);
                 self.release_node(child);
             }
-            self.recompute_max(parent);
+            if self.nodes[parent].max_leaf_node == cur {
+                self.recompute_max(parent);
+            }
             child = parent;
         }
         Some(removed)
@@ -428,6 +436,7 @@ impl<V> TokenPrefixIndex<V> {
     /// the stored entry maximizing `(shared_positions, key.len())` with
     /// `shared_positions >= min_shared`.
     ///
+    /// Equal-scoring keys are interchangeable; the cached winner can survive a tie.
     /// Caller requires `tokens.len() >= 2` and `min_key_len >= 2`.
     pub(crate) fn best_lcp(
         &self,
@@ -843,6 +852,25 @@ mod tests {
         assert_eq!(trie.remove_matching(&[5, 1], |&v| v == 101), Some(101));
         assert_eq!(trie.get(&[5, 1, 2, 3, 4]), Some(&100));
         assert_eq!(trie.longest_prefix(&[5, 1, 2, 3, 4, 5], 5), Some((5, &100)));
+
+        // Query a missing branch so only the root's cached longest leaf can answer.
+        let longest =
+            |t: &TokenPrefixIndex<usize>| t.best_lcp(&[99, 0], 2, 0).map(|(_, len, &id)| (len, id));
+        let key = [5, 1, 2, 3, 4];
+        assert_eq!(longest(&trie), Some((5, 100)));
+        trie.insert(Arc::from(key), 102);
+        trie.insert(Arc::from([5, 1, 9, 9]), 103);
+        assert_eq!(trie.remove_matching(&key, |&v| v == 100), Some(100));
+        assert_eq!(longest(&trie), Some((5, 102)));
+        // Removing the last value collapses its parent; recycling either slot must
+        // not leave the root pointing at the shorter replacement.
+        assert_eq!(trie.remove_matching(&key, |_| true), Some(102));
+        trie.insert(Arc::from([42, 0]), 104);
+        assert_eq!(longest(&trie), Some((4, 103)));
+        assert_eq!(trie.remove_matching(&[5, 1, 9, 9], |_| true), Some(103));
+        let (len, id) = longest(&trie).unwrap();
+        assert_eq!(len, 3);
+        assert_eq!(trie.get(&[id as u32, 1, 2]), Some(&id));
     }
 
     #[test]
