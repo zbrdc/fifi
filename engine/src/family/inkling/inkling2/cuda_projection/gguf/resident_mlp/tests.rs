@@ -15,7 +15,7 @@ use super::ResidentMlpRequest;
 use crate::{
     EngError,
     family::{
-        inkling2::{
+        inkling::inkling2::{
             TextSpec,
             cpu_forward::MIX_EPS,
             cuda_projection::{

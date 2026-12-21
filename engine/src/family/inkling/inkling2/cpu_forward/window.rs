@@ -79,7 +79,9 @@ impl CpuForward {
     }
 
     /// Reserve a cloned cache's row handles plus the per-row undo and head input.
-    pub(in crate::family::inkling::inkling2) fn window_workspace_bytes(&self) -> Result<u64, EngError> {
+    pub(in crate::family::inkling::inkling2) fn window_workspace_bytes(
+        &self,
+    ) -> Result<u64, EngError> {
         if !self.draft_window_enabled() {
             return Ok(0);
         }

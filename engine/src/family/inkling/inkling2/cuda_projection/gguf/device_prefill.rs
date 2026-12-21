@@ -12,7 +12,9 @@ use super::{
 use crate::{
     EngError,
     expert_tier::{ExpertId, ExpertPayloadSource},
-    family::{inkling2::cpu_forward::ROUTE_NORMALIZATION_FLOOR, step::moe_heat_gpu::StepMoeHeat},
+    family::{
+        inkling::inkling2::cpu_forward::ROUTE_NORMALIZATION_FLOOR, step::moe_heat_gpu::StepMoeHeat,
+    },
     kernels::cuda::{
         CudaContext, DeviceBuffer, DeviceRange, DeviceStream, PinnedBuf,
         prefill::{
@@ -477,7 +479,10 @@ impl<'a> ExpertPrefillRows<'a> {
 }
 
 impl GgufCuda {
-    pub(in crate::family::inkling::inkling2) fn supports_grouped_verify(&self, layers: usize) -> bool {
+    pub(in crate::family::inkling::inkling2) fn supports_grouped_verify(
+        &self,
+        layers: usize,
+    ) -> bool {
         self.device_prefill.is_some()
             && self.moe_scratch.is_some()
             && !self

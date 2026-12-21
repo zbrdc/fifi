@@ -6,7 +6,7 @@
 
 use super::CpuForward;
 use crate::family::{
-    inkling2::{TextBackend, serve::prefill_rows},
+    inkling::inkling2::{TextBackend, serve::prefill_rows},
     session::TokenStepper,
     teacher_forced::{Run, score_windows},
 };

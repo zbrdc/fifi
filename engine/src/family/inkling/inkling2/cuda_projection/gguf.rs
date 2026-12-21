@@ -889,7 +889,9 @@ impl AttentionControllers<'_> {
     /// outputs and sidecar rows on the device and copies each tile's `3 * count` controller-norm
     /// health words D2D into `health_dst`, with zero per-tile D2H copy or host synchronization.
     #[allow(clippy::type_complexity)]
-    pub(in crate::family::inkling::inkling2) fn grouped_chained_device_tiles_deferred_on<const N: usize>(
+    pub(in crate::family::inkling::inkling2) fn grouped_chained_device_tiles_deferred_on<
+        const N: usize,
+    >(
         &self,
         stream: &DeviceStream,
         rows: &ControlledRows<'_>,
@@ -1550,7 +1552,10 @@ impl GgufCuda {
     }
 
     #[cfg(test)]
-    pub(in crate::family::inkling::inkling2) fn evict_whole_layer_for_test(&self, layer: u32) -> u64 {
+    pub(in crate::family::inkling::inkling2) fn evict_whole_layer_for_test(
+        &self,
+        layer: u32,
+    ) -> u64 {
         self.resident.borrow_mut().evict_whole_layer(layer)
     }
 
@@ -2266,7 +2271,9 @@ impl GgufCuda {
 
     /// Returns Arm J cleanly to `DecodeAdaptiveCache` on session reset/cancellation before
     /// progressive KV contraction so promoted layers never leak across requests.
-    pub(in crate::family::inkling::inkling2) fn reset_phase_residency(&self) -> Result<bool, EngError> {
+    pub(in crate::family::inkling::inkling2) fn reset_phase_residency(
+        &self,
+    ) -> Result<bool, EngError> {
         use crate::family::mem::residency_transition::execute_reset_phase;
         let Some(ref rt_cell) = self.phase_residency else {
             return Ok(false);
@@ -3232,7 +3239,10 @@ impl GgufCuda {
         )
     }
 
-    pub(in crate::family::inkling::inkling2) fn resident_head_supported(&self, shape: [usize; 2]) -> bool {
+    pub(in crate::family::inkling::inkling2) fn resident_head_supported(
+        &self,
+        shape: [usize; 2],
+    ) -> bool {
         self.dense
             .get(crate::family::inkling::inkling2::OUTPUT_HEAD)
             .is_some_and(|(w, d)| {
@@ -3280,7 +3290,10 @@ impl GgufCuda {
         rows: usize,
         cap: f32,
     ) -> Result<Option<Vec<f32>>, EngError> {
-        let Some((weight, dtype)) = self.dense.get(crate::family::inkling::inkling2::OUTPUT_HEAD) else {
+        let Some((weight, dtype)) = self
+            .dense
+            .get(crate::family::inkling::inkling2::OUTPUT_HEAD)
+        else {
             return Ok(None);
         };
         if weight.shape != [rows, x.len()]
@@ -3298,7 +3311,11 @@ impl GgufCuda {
         Ok(Some(output))
     }
 
-    pub(in crate::family::inkling::inkling2) fn batch_prefill_router(&self, layer: u32, name: &str) -> bool {
+    pub(in crate::family::inkling::inkling2) fn batch_prefill_router(
+        &self,
+        layer: u32,
+        name: &str,
+    ) -> bool {
         // The cold path interleaves route observation with prediction for the
         // next token. Keep its existing ordering.
         self.batch_router
@@ -3661,7 +3678,10 @@ impl GgufCuda {
         }))
     }
 
-    pub(in crate::family::inkling::inkling2) fn expert_dtype(&self, kind: GgufType) -> Option<DenseDtype> {
+    pub(in crate::family::inkling::inkling2) fn expert_dtype(
+        &self,
+        kind: GgufType,
+    ) -> Option<DenseDtype> {
         if self.packed_gguf || matches!(kind, GgufType::Bf16 | GgufType::Nvfp4) {
             DenseDtype::from_gguf(kind)
         } else {

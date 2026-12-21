@@ -974,7 +974,9 @@ fn float_bytes(len: usize) -> Result<usize, EngError> {
 #[cfg(test)]
 mod controller_tests {
     use super::*;
-    use crate::{family::inkling::inkling2::cuda_projection::upload_tensor, kernels::cuda::device_present};
+    use crate::{
+        family::inkling::inkling2::cuda_projection::upload_tensor, kernels::cuda::device_present,
+    };
 
     #[test]
     fn multirow_controller_tiles_match_scalar_bits_and_validate_inputs() {

@@ -850,8 +850,9 @@ impl Config {
                 ));
             }
             if engine.family == INKLING_FAMILY
-                && let Err(error) =
-                    crate::family::inkling::inkling2_mini::factory::context_limit(engine.context_limit)
+                && let Err(error) = crate::family::inkling::inkling2_mini::factory::context_limit(
+                    engine.context_limit,
+                )
             {
                 errors.push(format!(
                     "engines[{index}].context_limit: {}",

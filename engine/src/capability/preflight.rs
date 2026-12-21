@@ -1109,7 +1109,9 @@ fn inkling2_preflight(
     candidate: &Candidate,
     mut checks: Vec<Check>,
 ) -> PreflightReport {
-    use crate::family::inkling::inkling2::{self, DEFAULT_TEXT_CONTEXT, FAMILY, TextBackend, TextSpec};
+    use crate::family::inkling::inkling2::{
+        self, DEFAULT_TEXT_CONTEXT, FAMILY, TextBackend, TextSpec,
+    };
 
     let selection = TextBackend::from_env().map(|opt| opt.map(|(backend, _)| backend));
     let backend = selection.as_ref().ok().copied().flatten();
@@ -1241,16 +1243,17 @@ fn report_inkling2_checkpoint(
     model_dir: &Path,
     spec: &crate::family::inkling::inkling2::TextSpec,
 ) {
-    let (status, detail) = match crate::family::inkling::inkling2::inspect_checkpoint(model_dir, spec) {
-        Ok(facts) => (
-            CheckStatus::Pass,
-            format!(
-                "{} tensors, {} payload bytes, {} NVFP4 and {} MXFP8 expert layers",
-                facts.tensors, facts.payload_bytes, facts.nvfp4_layers, facts.mxfp8_layers
+    let (status, detail) =
+        match crate::family::inkling::inkling2::inspect_checkpoint(model_dir, spec) {
+            Ok(facts) => (
+                CheckStatus::Pass,
+                format!(
+                    "{} tensors, {} payload bytes, {} NVFP4 and {} MXFP8 expert layers",
+                    facts.tensors, facts.payload_bytes, facts.nvfp4_layers, facts.mxfp8_layers
+                ),
             ),
-        ),
-        Err(error) => (CheckStatus::Fail, super::describe_error(&error)),
-    };
+            Err(error) => (CheckStatus::Fail, super::describe_error(&error)),
+        };
     checks.push(Check::new("Inkling checkpoint", status, detail));
 }
 

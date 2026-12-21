@@ -67,7 +67,8 @@ impl PromptRow<'_> {
 #[derive(Default)]
 pub(super) struct PrefillPool {
     unified: Option<walk::UnifiedPrefill>,
-    resident_mlp: Option<crate::family::inkling::inkling2::cuda_projection::gguf::ResidentController>,
+    resident_mlp:
+        Option<crate::family::inkling::inkling2::cuda_projection::gguf::ResidentController>,
     idle_checked: bool,
 }
 

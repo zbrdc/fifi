@@ -515,7 +515,9 @@ impl DenseStep {
         })
     }
 
-    pub(in crate::family::inkling::inkling2::cuda_projection) fn controlled_attention<const N: usize>(
+    pub(in crate::family::inkling::inkling2::cuda_projection) fn controlled_attention<
+        const N: usize,
+    >(
         &self,
         context: &CudaContext,
         inputs: [ControlledAttentionInput<'_>; 3],

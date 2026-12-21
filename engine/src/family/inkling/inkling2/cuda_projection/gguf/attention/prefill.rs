@@ -201,7 +201,9 @@ impl PrefillConv {
     /// Borrows only complete, status-validated convolved rows. The caller must
     /// finish consuming the plane before publishing the raw history tail.
     #[cfg(test)]
-    pub(in crate::family::inkling::inkling2) fn convolved_plane(&self) -> Result<DeviceRange<'_>, EngError> {
+    pub(in crate::family::inkling::inkling2) fn convolved_plane(
+        &self,
+    ) -> Result<DeviceRange<'_>, EngError> {
         if self.written != self.rows {
             return Err(bad("incomplete CUDA prefill convolution visit"));
         }
@@ -422,7 +424,10 @@ fn finite_rows(bytes: &[u8], stride: usize, error: &str) -> Result<Vec<Vec<f32>>
 
 /// The projection outputs that stay on the device: sinks and gates always, Q and relative
 /// coefficients when the query is clipped there, raw K and V when the device prepares them.
-pub(in crate::family::inkling::inkling2) fn projection_side(query: bool, kv: bool) -> &'static [usize] {
+pub(in crate::family::inkling::inkling2) fn projection_side(
+    query: bool,
+    kv: bool,
+) -> &'static [usize] {
     match (query, kv) {
         (true, true) => &[0, 1, 2, 3, 4, 5],
         (true, false) => &[0, 3, 4, 5],

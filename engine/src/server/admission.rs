@@ -55,8 +55,16 @@ use crate::family::step::layout::{QsaIndexFormat, QsaIndexerSpec};
 use crate::family::step::prefill_geometry::DEFAULT_CHUNK_ROWS;
 use crate::family::step::step_q8_kv_enabled_with_default;
 use crate::family::{
-    flint, gemma::gemma4, gguf_model, gguf_select, inkling::{inkling2, inkling2_mini}, nemochonk,
-    nemotron::nemotron35, qwen::flash_next, qwen::qwen36, qwen::sensenova, raon::raon1,
+    flint,
+    gemma::gemma4,
+    gguf_model, gguf_select,
+    inkling::{inkling2, inkling2_mini},
+    nemochonk,
+    nemotron::nemotron35,
+    qwen::flash_next,
+    qwen::qwen36,
+    qwen::sensenova,
+    raon::raon1,
 };
 use crate::weights::{
     GgufHeader, GgufLimits, IndexedSafetensorsPlan, ResolvedFileSet, gguf_q8_0_encoded_bytes,

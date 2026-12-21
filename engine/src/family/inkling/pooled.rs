@@ -141,7 +141,9 @@ mod cuda {
     };
     use crate::EngError;
     use crate::family::cell_pool::INITIAL_CELLS;
-    use crate::family::inkling::inkling2::{AttentionKvPart, CpuForward, TokenGraphState, VisitState};
+    use crate::family::inkling::inkling2::{
+        AttentionKvPart, CpuForward, TokenGraphState, VisitState,
+    };
     use crate::family::kv_disk::HostStoreDisk;
     use crate::family::mem::DEVICE;
     use crate::family::session::{Kept, TokenStepper};

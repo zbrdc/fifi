@@ -5,7 +5,9 @@ use std::cell::RefCell;
 use super::{DenseStep, Resident, bad, float_bytes};
 use crate::{
     EngError,
-    family::{inkling2::cuda_projection::DEVICE_HEADROOM, speculate::dspark::softcap_logit_bf16},
+    family::{
+        inkling::inkling2::cuda_projection::DEVICE_HEADROOM, speculate::dspark::softcap_logit_bf16,
+    },
     kernels::cuda::{
         ArenaTensor, CudaContext, DeviceArena, DeviceRange, PinnedBuf, plan_arena,
         resident::{
@@ -270,7 +272,7 @@ mod tests {
     use super::*;
     use crate::{
         family::{
-            inkling2::cuda_projection::{DensePlan, upload_tensor},
+            inkling::inkling2::cuda_projection::{DensePlan, upload_tensor},
             speculate::dspark::choose_token,
         },
         weights::{GgufLimits, GgufWeights, dspark_gguf::DsparkGguf},

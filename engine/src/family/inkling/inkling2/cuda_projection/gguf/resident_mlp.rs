@@ -14,7 +14,7 @@ use super::{
 use crate::{
     EngError,
     family::{
-        inkling2::{cuda_projection::dense::RoutedRows, switches::Switch},
+        inkling::inkling2::{cuda_projection::dense::RoutedRows, switches::Switch},
         step::moe::{self as step_moe, StackedRow},
     },
     kernels::cuda::{

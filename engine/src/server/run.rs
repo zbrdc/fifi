@@ -1362,7 +1362,8 @@ fn start_inkling(
         ready_note,
     )?;
     #[cfg(target_pointer_width = "64")]
-    let weight_format = if crate::family::inkling::inkling2::gguf_path(&config.model_dir)?.is_some() {
+    let weight_format = if crate::family::inkling::inkling2::gguf_path(&config.model_dir)?.is_some()
+    {
         "gguf"
     } else {
         "safetensors"

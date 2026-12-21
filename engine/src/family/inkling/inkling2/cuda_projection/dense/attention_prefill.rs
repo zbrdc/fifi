@@ -63,7 +63,8 @@ fn project_and_read(
 pub(in crate::family::inkling::inkling2) struct PrefillProjection<'a> {
     pub(in crate::family::inkling::inkling2::cuda_projection) context: &'a CudaContext,
     pub(in crate::family::inkling::inkling2::cuda_projection) step: &'a DenseStep,
-    pub(in crate::family::inkling::inkling2::cuda_projection) weights: [Option<ResidentProjection<'a>>; 8],
+    pub(in crate::family::inkling::inkling2::cuda_projection) weights:
+        [Option<ResidentProjection<'a>>; 8],
     pub(in crate::family::inkling::inkling2::cuda_projection) scratch: Option<&'a DeviceBuffer>,
 }
 
@@ -234,7 +235,9 @@ impl<const N: usize> Layout<N> {
 }
 
 impl DenseStep {
-    pub(in crate::family::inkling::inkling2::cuda_projection) fn project_group_rows<const N: usize>(
+    pub(in crate::family::inkling::inkling2::cuda_projection) fn project_group_rows<
+        const N: usize,
+    >(
         &self,
         context: &CudaContext,
         inputs: &[[&[f32]; 3]],

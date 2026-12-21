@@ -2033,7 +2033,11 @@ mod tests {
                 *q *= s;
             }
             rel[0] *= rel_scale[0];
-            crate::family::inkling::inkling2::cpu_attention::clip_rows(q, HEAD_DIM, query.limits[0]);
+            crate::family::inkling::inkling2::cpu_attention::clip_rows(
+                q,
+                HEAD_DIM,
+                query.limits[0],
+            );
             crate::family::inkling::inkling2::cpu_attention::clip_rows(rel, 1, query.limits[1]);
         }
         let mut packed = Vec::new();

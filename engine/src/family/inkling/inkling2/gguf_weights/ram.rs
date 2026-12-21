@@ -7,7 +7,7 @@ use crate::{
     EngError,
     expert_tier::guess::{LayerRouter, RecallMeter, RouterGuess},
     family::{
-        inkling2::cpu_forward::{route, sigmoid},
+        inkling::inkling2::cpu_forward::{route, sigmoid},
         mem::{
             HostFacts,
             resource_cost::{RamTierBudget, plan_host_ram_tier, should_issue_predictive_prefetch},

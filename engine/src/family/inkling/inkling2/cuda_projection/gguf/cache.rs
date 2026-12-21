@@ -167,10 +167,14 @@ impl LayerCache {
             let e_idx = expert as usize;
             let g_slice = &gate.bytes[e_idx * b0..(e_idx + 1) * b0];
             let d_slice = &down.bytes[e_idx * b1..(e_idx + 1) * b1];
-            let g_scale =
-                crate::family::inkling::inkling2::gguf_weights::expert_scale(gate.tensor_scales, e_idx)?;
-            let d_scale =
-                crate::family::inkling::inkling2::gguf_weights::expert_scale(down.tensor_scales, e_idx)?;
+            let g_scale = crate::family::inkling::inkling2::gguf_weights::expert_scale(
+                gate.tensor_scales,
+                e_idx,
+            )?;
+            let d_scale = crate::family::inkling::inkling2::gguf_weights::expert_scale(
+                down.tensor_scales,
+                e_idx,
+            )?;
             let off0 = slot_idx * slot_stride;
             let off1 = off0 + b0;
             uploader.upload(ctx, &self.arena, off0, g_slice)?;
@@ -352,7 +356,9 @@ impl GgufCuda {
     }
 
     /// Rebuilds adaptive expert cache banks across cold layers down to the shared device headroom.
-    pub(in crate::family::inkling::inkling2) fn refill_cache(&self) -> Result<(u64, usize), EngError> {
+    pub(in crate::family::inkling::inkling2) fn refill_cache(
+        &self,
+    ) -> Result<(u64, usize), EngError> {
         let plan_guard = self.cache_plan.borrow();
         let Some(ref plan) = *plan_guard else {
             return Ok((0, 0));

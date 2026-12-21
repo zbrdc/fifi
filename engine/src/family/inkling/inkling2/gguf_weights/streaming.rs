@@ -97,13 +97,14 @@ impl GgufTextWeights {
         let Some(cuda) = &self.cuda else {
             return Ok(rows);
         };
-        let embed_bytes =
-            if auto.is_some() && crate::family::inkling::inkling2::switches::Switch::ResidentToken.on() {
-                self.resident_embedding_bytes(spec.hidden_size as usize, spec.vocab_size as usize)?
-                    .unwrap_or(0) as u64
-            } else {
-                0
-            };
+        let embed_bytes = if auto.is_some()
+            && crate::family::inkling::inkling2::switches::Switch::ResidentToken.on()
+        {
+            self.resident_embedding_bytes(spec.hidden_size as usize, spec.vocab_size as usize)?
+                .unwrap_or(0) as u64
+        } else {
+            0
+        };
         cuda.plan_prompt_chunk(spec, context, rows, embed_bytes, auto)
     }
 
@@ -113,13 +114,20 @@ impl GgufTextWeights {
             .is_some_and(|cuda| cuda.supports_grouped_prefill())
     }
 
-    pub(in crate::family::inkling::inkling2) fn supports_grouped_verify(&self, layers: usize) -> bool {
+    pub(in crate::family::inkling::inkling2) fn supports_grouped_verify(
+        &self,
+        layers: usize,
+    ) -> bool {
         self.cuda
             .as_ref()
             .is_some_and(|cuda| cuda.supports_grouped_verify(layers))
     }
 
-    pub(in crate::family::inkling::inkling2) fn batch_prefill_router(&self, layer: u32, name: &str) -> bool {
+    pub(in crate::family::inkling::inkling2) fn batch_prefill_router(
+        &self,
+        layer: u32,
+        name: &str,
+    ) -> bool {
         self.cuda
             .as_ref()
             .is_some_and(|cuda| cuda.batch_prefill_router(layer, name))
@@ -187,7 +195,11 @@ impl GgufTextWeights {
         self.ram.is_some()
     }
 
-    pub(in crate::family::inkling::inkling2) fn observe_experts(&self, layer: usize, selected: &[usize]) {
+    pub(in crate::family::inkling::inkling2) fn observe_experts(
+        &self,
+        layer: usize,
+        selected: &[usize],
+    ) {
         if let Some(ram) = &self.ram {
             ram.observe(layer, selected);
         }
@@ -319,7 +331,10 @@ impl GgufTextWeights {
     }
 
     #[cfg(test)]
-    pub(in crate::family::inkling::inkling2) fn evict_whole_layer_for_test(&self, layer: u32) -> u64 {
+    pub(in crate::family::inkling::inkling2) fn evict_whole_layer_for_test(
+        &self,
+        layer: u32,
+    ) -> u64 {
         self.cuda
             .as_ref()
             .map_or(0, |cuda| cuda.evict_whole_layer_for_test(layer))
@@ -445,7 +460,9 @@ impl GgufTextWeights {
         cuda.prepare_decode_residency(&layers, expected_decode_tokens)
     }
 
-    pub(in crate::family::inkling::inkling2) fn reset_phase_residency(&self) -> Result<bool, EngError> {
+    pub(in crate::family::inkling::inkling2) fn reset_phase_residency(
+        &self,
+    ) -> Result<bool, EngError> {
         let Some(cuda) = self.cuda.as_ref() else {
             return Ok(false);
         };

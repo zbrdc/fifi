@@ -65,14 +65,18 @@ impl PackedLayerMeta {
         let mut s0 = Vec::with_capacity(n);
         let mut s1 = Vec::with_capacity(n);
         for e in 0..n {
-            s0.push(crate::family::inkling::inkling2::gguf_weights::expert_scale(
-                gate.tensor_scales,
-                e,
-            )?);
-            s1.push(crate::family::inkling::inkling2::gguf_weights::expert_scale(
-                down.tensor_scales,
-                e,
-            )?);
+            s0.push(
+                crate::family::inkling::inkling2::gguf_weights::expert_scale(
+                    gate.tensor_scales,
+                    e,
+                )?,
+            );
+            s1.push(
+                crate::family::inkling::inkling2::gguf_weights::expert_scale(
+                    down.tensor_scales,
+                    e,
+                )?,
+            );
         }
         Ok(Self {
             strides,

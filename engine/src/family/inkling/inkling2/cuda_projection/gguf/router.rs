@@ -9,7 +9,9 @@ use super::{ControlledAttentionInput, ExpertLayer, GgufCuda, bad};
 use crate::{
     EngError,
     family::{
-        inkling2::{TextSpec, cpu_forward::ROUTE_NORMALIZATION_FLOOR, gguf_weights::expert_scale},
+        inkling::inkling2::{
+            TextSpec, cpu_forward::ROUTE_NORMALIZATION_FLOOR, gguf_weights::expert_scale,
+        },
         step::moe::{self as step_moe, HostRoundedRoute, StackedRow},
     },
     kernels::cuda::{

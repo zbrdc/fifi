@@ -144,15 +144,20 @@ pub(in crate::family::inkling::inkling2::cuda_projection) enum ResidentLocalInpu
 
 /// One resident visit: its rows, the three controllers (a bank only), the norm eps and
 /// the six attention projections.
-pub(in crate::family::inkling::inkling2::cuda_projection) struct ResidentLocal<'a, const N: usize = 6> {
+pub(in crate::family::inkling::inkling2::cuda_projection) struct ResidentLocal<
+    'a,
+    const N: usize = 6,
+> {
     pub inputs: ResidentLocalInputs<'a>,
     pub controllers: Option<[ControllerWeights<'a>; 3]>,
     pub eps: f32,
     pub weights: [ResidentProjection<'a>; N],
 }
 
-pub(in crate::family::inkling::inkling2::cuda_projection) struct ResidentLocalTargets<'a, const N: usize = 6>
-{
+pub(in crate::family::inkling::inkling2::cuda_projection) struct ResidentLocalTargets<
+    'a,
+    const N: usize = 6,
+> {
     /// Q, raw K/V, relative, sinks, gates; global also projects dynamic K/V taps.
     pub projections: [DeviceRange<'a>; N],
     /// `roles` health words of the controller norm.

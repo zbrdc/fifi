@@ -2142,35 +2142,36 @@ mod tests {
 
     #[test]
     fn unified_walk_recipe_blocks_and_planes() {
-        let spec: crate::family::inkling::inkling2::TextSpec = serde_json::from_value(serde_json::json!({
-            "model_type": "inkling2",
-            "model_max_length": 4096,
-            "vocab_size": 128,
-            "unpadded_vocab_size": 128,
-            "hidden_size": 64,
-            "intermediate_size": 128,
-            "num_hidden_layers": 24,
-            "num_attention_heads": 4,
-            "num_key_value_heads": 2,
-            "head_dim": 16,
-            "swa_num_attention_heads": 4,
-            "swa_num_key_value_heads": 2,
-            "swa_head_dim": 16,
-            "sliding_window_size": 128,
-            "local_layer_ids": [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20, 21, 22],
-            "n_layers_per_attn_res_block": 4,
-            "n_routed_experts": 8,
-            "num_experts_per_tok": 2,
-            "n_shared_experts": 0,
-            "loop_config": {
-                "core_start": 8,
-                "core_end": 20,
-                "num_passes": 3,
-                "gate_rank": 16,
-                "is_varloop": false
-            }
-        }))
-        .unwrap();
+        let spec: crate::family::inkling::inkling2::TextSpec =
+            serde_json::from_value(serde_json::json!({
+                "model_type": "inkling2",
+                "model_max_length": 4096,
+                "vocab_size": 128,
+                "unpadded_vocab_size": 128,
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "num_hidden_layers": 24,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+                "swa_num_attention_heads": 4,
+                "swa_num_key_value_heads": 2,
+                "swa_head_dim": 16,
+                "sliding_window_size": 128,
+                "local_layer_ids": [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18, 20, 21, 22],
+                "n_layers_per_attn_res_block": 4,
+                "n_routed_experts": 8,
+                "num_experts_per_tok": 2,
+                "n_shared_experts": 0,
+                "loop_config": {
+                    "core_start": 8,
+                    "core_end": 20,
+                    "num_passes": 3,
+                    "gate_rank": 16,
+                    "is_varloop": false
+                }
+            }))
+            .unwrap();
         let layers = recipe::layers(&spec);
         assert_eq!(layers.len(), 48);
         let blocks = step_depth::blocks(&layers);

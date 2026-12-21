@@ -120,7 +120,10 @@ impl ResidentController {
         }
     }
 
-    pub(in crate::family::inkling::inkling2) fn fits(&self, [rows, width, rank]: [usize; 3]) -> bool {
+    pub(in crate::family::inkling::inkling2) fn fits(
+        &self,
+        [rows, width, rank]: [usize; 3],
+    ) -> bool {
         (2..=self.plan.rows).contains(&rows) && [width, rank] == [self.plan.width, self.plan.rank]
     }
 

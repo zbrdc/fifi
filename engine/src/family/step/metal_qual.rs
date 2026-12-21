@@ -2244,8 +2244,8 @@ fn inkling_kv_format_f16_vs_int8_kld_parity() {
     use crate::kernels::metal::RelativeKvFormat;
 
     let model_dir = default_inkling_dir();
-    let bundle =
-        crate::family::inkling::inkling2_mini::factory::load_tokenizer(&model_dir).expect("load tokenizer");
+    let bundle = crate::family::inkling::inkling2_mini::factory::load_tokenizer(&model_dir)
+        .expect("load tokenizer");
     let ctxs: Vec<usize> = std::env::var("FIFI_KV_KLD_CTXS")
         .unwrap_or_else(|_| "4096,16384,32768,65536".to_owned())
         .split(',')
@@ -2409,8 +2409,8 @@ fn inkling_populated_long_context_qual() {
     use crate::kernels::metal::RelativeKvFormat;
 
     let model_dir = default_inkling_dir();
-    let bundle =
-        crate::family::inkling::inkling2_mini::factory::load_tokenizer(&model_dir).expect("load tokenizer");
+    let bundle = crate::family::inkling::inkling2_mini::factory::load_tokenizer(&model_dir)
+        .expect("load tokenizer");
     let target_ctx = env_usize("FIFI_LC_CONTEXT", 65_536);
     let fmt_str = std::env::var("FIFI_LC_KV_FORMAT").unwrap_or_else(|_| "f16".to_owned());
     let global_fmt = match fmt_str.trim().to_ascii_lowercase().as_str() {

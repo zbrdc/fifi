@@ -526,7 +526,7 @@ impl CpuForward {
     fn feed_rows_inner(&mut self, tokens: &[u32]) -> Result<(), EngError> {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         if tokens.len() > 1 && self.supports_grouped_prefill() {
-            return super::super::prefill_rows::feed_grouped_chunks(
+            return crate::family::prefill_rows::feed_grouped_chunks(
                 self,
                 tokens,
                 self.stepper_prefill_piece()
