@@ -501,8 +501,6 @@ __device__ inline void unpack_u4_h8(uint4 v, float out[8]) {
     out[7] = h2f((unsigned short)(v.w >> 16));
 }
 
-bool aligned_to(const void *p, uintptr_t n);
-
 struct ScoreArgs {
     const float *q;
     const float *basis;
@@ -549,7 +547,7 @@ __device__ inline bool score_block_scalar(const __half *lo, const __half *hi, co
     for (int r = 0; r < rank; ++r) {
         const float lv = h2f(__half_as_ushort(lo[r]));
         const float hv = h2f(__half_as_ushort(hi[r]));
-        if (check_bounds && (!isfinite(lv) || !isfinite(hv))) return false;
+        if (check_bounds && (!isfinite(lv) || !isfinite(hv) || lv > hv)) return false;
         for (int lane = 0; lane < group; ++lane) {
             const float qv = qz[lane * rank + r];
             dot[lane] += fmaxf(qv * lv, qv * hv);
@@ -578,7 +576,8 @@ __global__ void sparse_block_sketch_score_k(ScoreArgs a) {
     int bad = 0;
     const float scale_l2 = a.scale * kLog2e;
     const int pairs = group * a.rank;
-    const bool qz_vec4 = (a.head_dim & 3) == 0 && (a.q_stride_floats & 3) == 0 &&
+    const bool qz_vec4 = (a.head_dim & 3) == 0 &&
+                         (a.n_samples == 1 || (a.q_stride_floats & 3) == 0) &&
                          (((uintptr_t)q_base & 15u) == 0u) && (((uintptr_t)a.basis & 15u) == 0u);
     for (int p = warp_id; p < pairs; p += kScoreWarps) {
         const int lane = p / a.rank, r = p % a.rank;

@@ -247,6 +247,69 @@ fn sparse_block_sketch_parity_and_multi_query_score() {
             best_blk, 3,
             "planted needle block 3 must dominate: {got_scores:?}"
         );
+
+        // Verify n_samples == 1 direct-store path parity and zeroed tail [past_blocks..blocks).
+        let past_blocks = blocks - 2;
+        ctx.sparse_block_sketch_score(
+            &stream,
+            BlockSketchScoreShape {
+                n_samples: 1,
+                q_stride_floats: 1,
+                n_q_head: hq,
+                n_kv_head: hkv,
+                head_dim: hd,
+                rank,
+                blocks,
+                past_blocks,
+                scale,
+                q_total_rows: 0,
+            },
+            BlockSketchScoreData {
+                q: q_dev.range(0, hq * hd * 4).expect("qr1"),
+                basis: basis_dev.range(0, basis.len() * 4).expect("bas1"),
+                bounds: bounds_dev.range(0, bounds_elems * 2).expect("b1"),
+                block_scores: scores_dev.range(0, hkv * blocks * 4).expect("sc1"),
+                status: status_dev.range(0, 4).expect("st1"),
+            },
+        )
+        .expect("single-sample score");
+        assert_eq!(read_u32(&status_dev, &stream), 0);
+        let got_single = read_f32s(&scores_dev, &stream, hkv * blocks);
+        let ref_single = score_blocks_minmax_cpu(
+            &q[..hq * hd],
+            hq * hd,
+            &basis,
+            &got_bounds,
+            1,
+            hq,
+            hkv,
+            hd,
+            rank,
+            blocks,
+            past_blocks,
+            scale,
+        )
+        .expect("host single score");
+        for h in 0..hkv {
+            for b in 0..blocks {
+                let idx = h * blocks + b;
+                if b >= past_blocks {
+                    assert_eq!(
+                        got_single[idx], 0.0,
+                        "hd={hd} rank={rank} tail[{idx}]={}",
+                        got_single[idx]
+                    );
+                } else {
+                    let diff = (got_single[idx] - ref_single[idx]).abs();
+                    assert!(
+                        diff <= 1e-4,
+                        "hd={hd} rank={rank} single[{idx}] gpu={} ref={} diff={diff}",
+                        got_single[idx],
+                        ref_single[idx]
+                    );
+                }
+            }
+        }
     }
 
     // Regression test for remainder chunk lengths: batch_len=14, n_samples=8 must sample row 13
