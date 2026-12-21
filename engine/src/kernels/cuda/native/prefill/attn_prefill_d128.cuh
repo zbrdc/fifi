@@ -239,8 +239,8 @@ __global__ void __launch_bounds__(kWarps * 32, kWarps == 8 ? 2 : 1)
     const int t0_rel = r0_in_blk / kGroup;
     const int cell_idx = (kCellsPerBlk == 1) ? 0 : (t0_rel / kQTile);
     const bool my_act = (cell_idx == 0) ? act0 : act1;
-    const int my_pos_begin = (cell_idx == 0) ? p0_lo : p1_lo;
-    const int my_pos_end = (cell_idx == 0) ? p0_hi : p1_hi;
+    const int my_pos_begin = (kCellsPerBlk > 1 && !my_act) ? -1 : ((cell_idx == 0) ? p0_lo : p1_lo);
+    const int my_pos_end = (kCellsPerBlk > 1 && !my_act) ? -1 : ((cell_idx == 0) ? p0_hi : p1_hi);
     const int p_row0 = a.p0 + tile0 * kQTile + t0_rel;
     const int p_row1 = p_row0 + (8 / kGroup);
     const float score_scale = a.scale;
@@ -304,7 +304,8 @@ __global__ void __launch_bounds__(kWarps * 32, kWarps == 8 ? 2 : 1)
             }
         }
 
-        const bool full = my_act && pos_base >= my_pos_begin && pos_base + kTile <= my_pos_end &&
+        const bool full = ((kCellsPerBlk == 1) ? my_act : (my_pos_begin >= 0)) &&
+                          pos_base >= my_pos_begin && pos_base + kTile <= my_pos_end &&
                           pos_base + kTile - 1 <= p_row0 &&
                           (a.window == 0 || pos_base > p_row1 - a.window);
         unsigned vis_mask = 0u;
@@ -325,8 +326,10 @@ __global__ void __launch_bounds__(kWarps * 32, kWarps == 8 ? 2 : 1)
             for (int nb = 0; nb < 4; ++nb) {
                 const int key0 = pos_base + 8 * nb + c;
                 const int key1 = key0 + 1;
-                const bool in0 = my_act && key0 >= my_pos_begin && key0 < my_pos_end;
-                const bool in1 = my_act && key1 >= my_pos_begin && key1 < my_pos_end;
+                const bool in0 = ((kCellsPerBlk == 1) ? my_act : true) &&
+                                 key0 >= my_pos_begin && key0 < my_pos_end;
+                const bool in1 = ((kCellsPerBlk == 1) ? my_act : true) &&
+                                 key1 >= my_pos_begin && key1 < my_pos_end;
                 const bool v0 = in0 && sees(a, key0, p_row0);
                 const bool v1 = in1 && sees(a, key1, p_row0);
                 const bool v2 = in0 && sees(a, key0, p_row1);
@@ -455,7 +458,9 @@ __global__ void __launch_bounds__(kWarps * 32, kWarps == 8 ? 2 : 1)
         }
     }
 
-    if (!my_act) return;
+    if constexpr (kCellsPerBlk > 1) {
+        if (my_pos_begin < 0) return;
+    }
     const int e_qtiles = (a.m + kQTile - 1) / kQTile;
     const int e_blks = kCellsPerBlk == 1 ? e_qtiles : (e_qtiles + 1) / 2;
     const int e_tile0 = kCellsPerBlk * (e_blks - 1 - (int)blockIdx.x);

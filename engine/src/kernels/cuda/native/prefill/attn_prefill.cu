@@ -1967,8 +1967,10 @@ Failure enqueue(const Args &k, void *stream, const inference_cuda_attn_kv_pair *
         if (k.head_dim == kD512) return enqueue_q8_d512(k, *views, stream);
         if (k.head_dim == 64) return enqueue_q8<64>(k, *views, stream);
         if (k.head_dim == 128) {
-            if (k.n_head == 16 * k.n_kv_head && q8_d128_fa2_views(*views, k))
-                return enqueue_q8_d128_fa2<16>(k, *views, stream);
+            if (q8_d128_fa2_views(*views, k)) {
+                return k.n_head == 16 * k.n_kv_head ? enqueue_q8_d128_fa2<16>(k, *views, stream)
+                                                    : enqueue_q8_d128_fa2<8>(k, *views, stream);
+            }
             return enqueue_q8<128>(k, *views, stream);
         }
         if (q8_d256_dsplit_views(*views, k)) {
