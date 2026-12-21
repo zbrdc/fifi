@@ -860,7 +860,7 @@ impl Config {
                 )
             {
                 errors.push(format!(
-                    "engines[{index}] sets context_limit, which only the {FAKE_FAMILY} family and the {INKLING_FAMILY}, {INKLING2_FAMILY}, {RAON1_FAMILY}, {MINICPM5_FAMILY}, {SENSENOVA_FAMILY}, {MELLUM_FAMILY}, {FLINT_FAMILY}, and {} families take",
+                    "engines[{index}] sets context_limit, which only the {FAKE_FAMILY} family and the {INKLING_FAMILY}, {INKLING2_FAMILY}, {RAON1_FAMILY}, {MINICPM5_FAMILY}, {SENSENOVA_FAMILY}, {NEMOCHONK_FAMILY}, {MELLUM_FAMILY}, {FLINT_FAMILY}, and {} families take",
                     crate::family::muse_glimmer::FAMILY
                 ));
             }

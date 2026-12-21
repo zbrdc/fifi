@@ -2,11 +2,12 @@
 
 use std::path::Path;
 
-use crate::{
-    EngError,
-    sched::worker::{Engine, ReadyNote},
-    tokenizer::TokenizerBundle,
-};
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+use crate::tokenizer::TokenizerBundle;
+use crate::{EngError, sched::worker::ReadyNote};
 
 #[cfg(any(
     test,
@@ -165,11 +166,7 @@ pub(crate) fn prefill_chunk_rows(setting: Option<&str>) -> usize {
     }
 }
 
-pub(crate) struct StartedEngine {
-    pub(crate) engine: Engine,
-    pub(crate) bundle: TokenizerBundle,
-    pub(crate) context_limit: u32,
-}
+pub(crate) use crate::family::executor::StartedEngine;
 
 /// Unsupported builds refuse before sampling defaults, tokenizer, or weight reads.
 pub(crate) fn check_backend() -> Result<(), EngError> {

@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub(crate) use crate::family::qwen::flash_next::factory::StartedEngine;
+pub(crate) use crate::family::executor::StartedEngine;
 use crate::{
     EngError,
     family::{

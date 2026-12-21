@@ -12,9 +12,7 @@ use super::settings::{Backend, Q36Env, Q36Options, Q36Settings};
 use crate::family::mem::EntryFit;
 use crate::{
     EngError,
-    family::{
-        FamilySpec, QWEN3_6_35B_A3B, QWEN3_8_27B_DENSE, qwen::flash_next::factory::StartedEngine,
-    },
+    family::{FamilySpec, QWEN3_6_35B_A3B, QWEN3_8_27B_DENSE, executor::StartedEngine},
     sched::worker::{Engine, ReadyNote},
     tokenizer::TokenizerBundle,
 };

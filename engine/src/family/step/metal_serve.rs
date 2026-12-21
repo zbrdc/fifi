@@ -668,13 +668,13 @@ pub(crate) fn start_qwen36_entry(
     ready_note: crate::sched::worker::ReadyNote,
 ) -> Result<
     (
-        crate::family::qwen::flash_next::factory::StartedEngine,
+        crate::family::executor::StartedEngine,
         crate::family::qwen::qwen36::settings::Q36Settings,
     ),
     EngError,
 > {
     use super::metal_runner::MetalStepRunner;
-    use crate::family::qwen::flash_next::factory::StartedEngine;
+    use crate::family::executor::StartedEngine;
     use crate::family::qwen::qwen36::settings::{
         Backend, Q36Env, Q36Options, Q36Settings, plain_prefix_limits_of, tokenizer_pin,
     };

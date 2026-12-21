@@ -14,8 +14,9 @@ use crate::family::speculate::budget::DraftBudget;
 use crate::family::speculate::driver::{Drafter, Speculator, WindowModel};
 use crate::family::step::state_disk::{StepDiskStats, StepDiskTier};
 use crate::sched::job::{PrefillBankReport, PrefixHit, PrefixReport};
+use crate::sched::worker::Engine;
 use crate::tokenizer::toolcall::{Start, ToolCallParser, ToolSchemas};
-use crate::tokenizer::{ChatProtocol, DecodeBatch, IncrementalDecoder};
+use crate::tokenizer::{ChatProtocol, DecodeBatch, IncrementalDecoder, TokenizerBundle};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -43,6 +44,14 @@ impl Default for BatchPolicy {
 
 /// The most cold prompts that take a whole piece in one idle tick when an executor opts in.
 pub(crate) const IDLE_PIECES_PER_TICK: usize = 8;
+
+/// Engine handle, tokenizer bundle, and admitted context limit returned by a family factory.
+pub(crate) struct StartedEngine {
+    /// The engine thread. The caller stops it with `Engine::shutdown`.
+    pub(crate) engine: Engine,
+    pub(crate) bundle: TokenizerBundle,
+    pub(crate) context_limit: u32,
+}
 
 /// How long a batch engine sits with no request before it keeps one session. A chat user pauses
 /// for seconds between turns, so a pool that outlives that spares the next burst its allocations;

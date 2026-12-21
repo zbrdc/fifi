@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     EngError,
-    family::qwen::flash_next::factory::StartedEngine,
+    family::executor::StartedEngine,
     memory::MemoryPolicy,
     sched::worker::{ReadyNote, spawn_engine_noted},
 };

@@ -27,7 +27,7 @@ use crate::family::{
 fn start_small(
     dir: &std::path::Path,
     ready: crate::sched::worker::ReadyNote,
-) -> crate::family::qwen::flash_next::factory::StartedEngine {
+) -> crate::family::executor::StartedEngine {
     let options = crate::family::qwen::flash_next::settings::FlashOptions {
         cuda_decode: Some(true),
         ..Default::default()

@@ -120,13 +120,12 @@ mod device {
                 session_cells_or_queue,
             },
             engine_announce::{Announcement, announce_failure, await_announced},
-            executor::{ExecutorOps, GenerationState, SessionCapacityBounds},
+            executor::{ExecutorOps, GenerationState, SessionCapacityBounds, StartedEngine},
             host_store::{HostStorePlan, largest_entry_bytes},
             kv_disk::{
                 self as kv_cache, AsyncDiskOwner, DiskOwner, DiskParts, HostStoreDisk,
                 KvCacheSettings, PumpPhase, SharedDiskBudget,
             },
-            qwen::flash_next::factory::StartedEngine,
             seq_plan::{SeqInputs, plan_seqs},
             session::{
                 DecodeSession, Limits, PrefixIdentity, PrefixStore, SaveKind, ShadowLcp,
