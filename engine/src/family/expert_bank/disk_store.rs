@@ -1028,15 +1028,26 @@ impl DiskRoot {
 }
 
 fn fsync_dir(dir: &Path) -> Result<(), DiskMiss> {
+    fsync_dir_mode(dir, false)
+}
+
+fn fsync_dir_mode(dir: &Path, defer_full_flush: bool) -> Result<(), DiskMiss> {
     #[cfg(unix)]
     {
         std::fs::File::open(dir)
-            .and_then(|f| f.sync_all())
+            .and_then(|f| {
+                #[cfg(target_vendor = "apple")]
+                if defer_full_flush {
+                    return rustix::fs::fsync(&f).map_err(std::io::Error::from);
+                }
+                let _ = defer_full_flush;
+                f.sync_all()
+            })
             .map_err(|e| DiskMiss::Refused(format!("directory sync failed: {e}")))
     }
     #[cfg(not(unix))]
     {
-        let _ = dir;
+        let _ = (dir, defer_full_flush);
         Ok(())
     }
 }
@@ -1234,7 +1245,7 @@ pub(crate) fn write_entry_unaccounted(
     }
     fsync_dir(&root.path.join("objects"))?;
     // The manifest in staging, fsynced, then renamed into place; both directories are synced.
-    root.stage_and_rename(manifest)
+    root.stage_and_rename(&manifest.canonical_bytes())
 }
 
 /// Completes or discards interrupted installs. A crash between an
@@ -2114,7 +2125,8 @@ impl DiskRoot {
             }
         }
         manifest.check()?;
-        if Manifest::parse(&manifest.canonical_bytes())? != *manifest {
+        let bytes = manifest.canonical_bytes();
+        if Manifest::parse(&bytes)? != *manifest {
             return Err(corrupt(
                 "the manifest does not survive its canonical round trip",
             ));
@@ -2132,13 +2144,12 @@ impl DiskRoot {
                 )));
             }
         }
-        self.stage_and_rename(manifest)
+        self.stage_and_rename(&bytes)
     }
 
-    fn stage_and_rename(&self, manifest: &Manifest) -> Result<H64, DiskMiss> {
+    fn stage_and_rename(&self, bytes: &[u8]) -> Result<H64, DiskMiss> {
         use std::os::unix::fs::OpenOptionsExt;
-        let bytes = manifest.canonical_bytes();
-        let entry_sha = H64::from_digest(sha256(&bytes));
+        let entry_sha = H64::from_digest(sha256(bytes));
         let staged = self
             .path
             .join("staging")
@@ -2149,8 +2160,18 @@ impl DiskRoot {
             .mode(0o600)
             .open(&staged)
             .and_then(|mut f| {
-                f.write_all(&bytes)?;
-                f.sync_all()
+                f.write_all(bytes)?;
+                // On Apple APFS, `entries/` below issues `F_FULLFSYNC`, flushing the entire
+                // volume write cache; `fsync` here matches `ObjectWriter::finish_batched` without
+                // paying a redundant full drive flush before the rename.
+                #[cfg(target_vendor = "apple")]
+                {
+                    rustix::fs::fsync(&f).map_err(std::io::Error::from)
+                }
+                #[cfg(not(target_vendor = "apple"))]
+                {
+                    f.sync_all()
+                }
             })
             .map_err(|e| {
                 let _ = self.record_or_unlink_staging(&staged, bytes.len() as u64);
@@ -2161,9 +2182,11 @@ impl DiskRoot {
             let _ = self.record_or_unlink_staging(&staged, bytes.len() as u64);
             DiskMiss::Refused(format!("entry rename: {e}"))
         })?;
+        // `entries/` stays full `F_FULLFSYNC`; `staging/` only removes the temp link afterwards,
+        // and any stale temp left by immediate power loss is swept on next open.
         if let Err(err) = self
-            .fsync_root_dir("entries")
-            .and_then(|()| self.fsync_root_dir("staging"))
+            .fsync_root_dir("entries", false)
+            .and_then(|()| self.fsync_root_dir("staging", true))
         {
             // Roll back the newly renamed entry file so post-rename dir-sync failure never leaves
             // an unindexed manifest consuming disk space uncharged.
@@ -2173,7 +2196,7 @@ impl DiskRoot {
         Ok(entry_sha)
     }
 
-    fn fsync_root_dir(&self, sub: &str) -> Result<(), DiskMiss> {
+    fn fsync_root_dir(&self, sub: &str, defer_full_flush: bool) -> Result<(), DiskMiss> {
         #[cfg(test)]
         {
             let target = self
@@ -2191,7 +2214,7 @@ impl DiskRoot {
                 )));
             }
         }
-        fsync_dir(&self.path.join(sub))
+        fsync_dir_mode(&self.path.join(sub), defer_full_flush)
     }
 
     /// Every entry file under `entries/` as `(manifest digest, modified time, file bytes)`, and
