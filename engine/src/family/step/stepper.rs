@@ -17,7 +17,7 @@ use crate::family::sampler::Sampler;
 use crate::family::scoring::{CompactRow, TopLogprob};
 use crate::family::session::{DecodeSession, Kept, StoreLimits, TokenStepper, sample_logits};
 use crate::family::step::tail::{
-    can_shortlist_sample, read_logits_row, sample_shortlist, sample_shortlist_masked,
+    can_shortlist_sample, read_logits_range, sample_shortlist_masked_range, sample_shortlist_range,
 };
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
 use std::sync::Arc;
@@ -159,15 +159,18 @@ pub(crate) fn serial_reuse_limits<D: DeviceStep>(
     (executor, DecodeSession::default())
 }
 
-/// Device buffers of a single-token step for logits readback and host-equal shortlist sampling.
+/// Device ranges of a single-token step for logits readback and host-equal shortlist sampling.
+///
+/// Using [`DeviceRange`] lets both dedicated buffers and sub-ranges of shared arenas inherit
+/// [`DeviceStepper::next_token`] greedy, shortlist, and GPU-bitmask decoding.
 pub(crate) struct ShortlistIo<'a> {
     pub(crate) ctx: &'a CudaContext,
     pub(crate) stream: &'a DeviceStream,
-    pub(crate) logits: &'a DeviceBuffer,
-    pub(crate) scratch: &'a DeviceBuffer,
-    /// Optional packed `u32` grammar bitmask staging buffer (`ceil(vocab/32) * 4` bytes) for
+    pub(crate) logits: DeviceRange<'a>,
+    pub(crate) scratch: DeviceRange<'a>,
+    /// Optional packed `u32` grammar bitmask staging range (`ceil(vocab/32) * 4` bytes) for
     /// bitmask-fused on-device constrained decoding.
-    pub(crate) logit_mask: Option<&'a DeviceBuffer>,
+    pub(crate) logit_mask: Option<DeviceRange<'a>>,
     pub(crate) vocab: usize,
 }
 
@@ -1784,7 +1787,7 @@ pub(crate) trait DeviceStep {
                 "this device step has no logits buffer".into(),
             ));
         };
-        let res = read_logits_row(io.stream, io.logits, io.vocab);
+        let res = read_logits_range(io.stream, io.logits, io.vocab);
         let post = self.after_decode_sync();
         let row = res?;
         post?;
@@ -1837,7 +1840,7 @@ pub(crate) trait DeviceStep {
                 ),
             });
         }
-        let res = sample_shortlist(
+        let res = sample_shortlist_range(
             io.ctx,
             io.stream,
             io.logits,
@@ -1888,7 +1891,7 @@ pub(crate) trait DeviceStep {
                 ),
             });
         }
-        let res = sample_shortlist_masked(
+        let res = sample_shortlist_masked_range(
             io.ctx,
             io.stream,
             io.logits,
@@ -2380,7 +2383,7 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
                 .device
                 .shortlist_io()
                 .expect("shortlist io was checked before the step");
-            compact_row_from_device(
+            compact_row_from_device_range(
                 io.ctx,
                 io.stream,
                 io.logits,
@@ -4162,8 +4165,14 @@ mod compact_device_tests {
             Some(ShortlistIo {
                 ctx: &self.ctx,
                 stream: &self.stream,
-                logits: &self.logits,
-                scratch: &self.scratch,
+                logits: self
+                    .logits
+                    .range(0, self.logits.bytes())
+                    .expect("test logits range is valid"),
+                scratch: self
+                    .scratch
+                    .range(0, self.scratch.bytes())
+                    .expect("test scratch range is valid"),
                 logit_mask: None,
                 vocab: self.vocab,
             })

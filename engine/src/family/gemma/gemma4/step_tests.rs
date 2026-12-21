@@ -13,7 +13,7 @@ use crate::EngError;
 use crate::family::project::cuda::{CudaWeight, CudaWeights};
 use crate::family::step::recipe::Layer;
 use crate::family::step::stepper::DeviceStep;
-use crate::family::step::tail::{f32_bytes, read_logits_row};
+use crate::family::step::tail::{f32_bytes, read_logits_range};
 use crate::kernels::cuda::{CudaContext, QuantTensor, device_present};
 use crate::weights::GgufType;
 
@@ -729,7 +729,7 @@ fn feed(
 
 fn logits(device: &GemmaDeviceStep<Table>) -> Vec<f32> {
     let io = device.shortlist_io().expect("logits buffer");
-    read_logits_row(io.stream, io.logits, VOCAB).expect("logits")
+    read_logits_range(io.stream, io.logits, VOCAB).expect("logits")
 }
 
 /// The residual of the last row, the tail of the top layer's trace.
@@ -1086,7 +1086,7 @@ fn gemma_window_rows(
     (0..tokens.len())
         .map(|row| {
             step.step.head_row(row)?;
-            read_logits_row(io.stream, io.logits, VOCAB)
+            read_logits_range(io.stream, io.logits, VOCAB)
         })
         .collect()
 }

@@ -496,6 +496,9 @@ fn logit_mask_bytes(vocab: usize) -> usize {
 
 impl<B> Core<B> {
     pub(crate) fn new<A: Alloc<Buf = B>>(a: &A, w: Widths) -> Result<Self, EngError> {
+        if w.vocab == 0 {
+            return Err(EngError::BadRequest("core requires vocab >= 1".to_owned()));
+        }
         let n = w.rows;
         let stream_rows = n * w.streams * w.hidden;
         // The rows a mixer reads back serve the quantized matvec and the batched product.
@@ -529,6 +532,9 @@ impl<B> Core<B> {
         w: Widths,
         [persistent, mixer, read_q8_phase]: [(usize, usize); 3],
     ) -> Result<Self, EngError> {
+        if w.vocab == 0 {
+            return Err(EngError::BadRequest("core requires vocab >= 1".to_owned()));
+        }
         let n = w.rows;
         let stream_rows = n * w.streams * w.hidden;
         let read_q8_bytes = q8(w.read, n).max(product_q8_bytes(w.read, n)?);
@@ -641,7 +647,7 @@ impl Core<DefaultBuffer> {
 
 #[cfg(feature = "native-cuda")]
 impl Core<DeviceBuffer> {
-    /// Device buffers for logits readback and host-equal shortlist sampling.
+    /// Device ranges for logits readback and host-equal shortlist sampling.
     pub(crate) fn shortlist_io<'a>(
         &'a self,
         ctx: &'a CudaContext,
@@ -651,9 +657,19 @@ impl Core<DeviceBuffer> {
         ShortlistIo {
             ctx,
             stream,
-            logits: &self.logits,
-            scratch: &self.shortlist,
-            logit_mask: Some(&self.logit_mask),
+            logits: self
+                .logits
+                .range(0, self.logits.bytes())
+                .expect("core logits buffer range is valid"),
+            scratch: self
+                .shortlist
+                .range(0, self.shortlist.bytes())
+                .expect("core shortlist buffer range is valid"),
+            logit_mask: Some(
+                self.logit_mask
+                    .range(0, self.logit_mask.bytes())
+                    .expect("core logit_mask buffer range is valid"),
+            ),
             vocab,
         }
     }

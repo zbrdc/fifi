@@ -493,28 +493,6 @@ pub(crate) fn sample_shortlist_range(
     sampler.sample_shortlist(&candidates, sampler_vocab)
 }
 
-/// Draws one token from the logits row already on the device using the host-equal shortlist
-/// (`top_k` 1..=20, 176-byte readback) or the shortlist plus softmax-mass certificate
-/// (`top_k == 0`, 240-byte readback, reading the full logits row only when the certificate
-/// declines). The token stream equals the host sampler's for every seed.
-pub(crate) fn sample_shortlist(
-    ctx: &CudaContext,
-    stream: &DeviceStream,
-    logits: &DeviceBuffer,
-    scratch: &DeviceBuffer,
-    sampler: &mut Sampler,
-    sampler_vocab: usize,
-) -> Result<u32, EngError> {
-    sample_shortlist_range(
-        ctx,
-        stream,
-        logits.range(0, logits.bytes())?,
-        scratch.range(0, scratch.bytes())?,
-        sampler,
-        sampler_vocab,
-    )
-}
-
 fn decode_shortlist_masked(bytes: &[u8], vocab: usize) -> Result<Vec<(u32, f32)>, EngError> {
     if bytes.len() < shortlist::RESULT_BYTES {
         return Err(EngError::Backend {
@@ -642,6 +620,7 @@ pub(crate) fn sample_shortlist_masked_range(
 /// Uploads only `ceil(vocab/32) * 4` bytes of bitmask (H2D) and reads back 176 bytes (constrained
 /// greedy or `top_k` 1..=20) or 240 bytes (open-vocabulary `top_k == 0`, reading the full logits
 /// row only when >= 20 tokens are allowed and the certificate declines).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sample_shortlist_masked(
     ctx: &CudaContext,

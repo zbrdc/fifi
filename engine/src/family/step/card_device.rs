@@ -173,7 +173,7 @@ impl CardDevice {
         let mut out = Vec::with_capacity(tokens.len());
         for row in 0..tokens.len() {
             self.step.head_of_row(row)?;
-            out.push(crate::family::step::tail::read_logits_row(
+            out.push(crate::family::step::tail::read_logits_range(
                 io.stream, io.logits, io.vocab,
             )?);
         }
@@ -566,7 +566,7 @@ impl DeviceStep for CardDevice {
             if in_chunk.len() == 1 {
                 self.decode_to_logits(in_chunk[0], cursor)?;
                 let io = self.step.shortlist_io();
-                out.push(crate::family::step::stepper::compact_row_from_device(
+                out.push(crate::family::step::stepper::compact_row_from_device_range(
                     io.ctx,
                     io.stream,
                     io.logits,
