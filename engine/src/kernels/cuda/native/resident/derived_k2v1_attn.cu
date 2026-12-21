@@ -729,6 +729,11 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
             const uint32_t *kr1 = kr0 + a.k_row_words;
             const uint32_t *kr2 = kr1 + a.k_row_words;
             const uint32_t *kr3 = kr2 + a.k_row_words;
+            // Coalesced single LDG per row (16x fewer K LDG instructions via warp shuffle).
+            const uint32_t kw0 = (lane < a.k_row_words) ? kr0[lane] : 0u;
+            const uint32_t kw1 = (lane < a.k_row_words) ? kr1[lane] : 0u;
+            const uint32_t kw2 = (lane < a.k_row_words) ? kr2[lane] : 0u;
+            const uint32_t kw3 = (lane < a.k_row_words) ? kr3[lane] : 0u;
             float d0[kTileG], d1[kTileG], d2[kTileG], d3[kTileG];
 #pragma unroll
             for (int g = 0; g < kTileG; ++g) {
@@ -740,10 +745,10 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
             for (int s = 0; s < steps; ++s) {
                 const int c = s * kWarp + lane;
                 const int kw = (s << 1) + kw_off;
-                const float u0 = (float)((kr0[kw] >> sh2) & 3u);
-                const float u1 = (float)((kr1[kw] >> sh2) & 3u);
-                const float u2 = (float)((kr2[kw] >> sh2) & 3u);
-                const float u3 = (float)((kr3[kw] >> sh2) & 3u);
+                const float u0 = (float)((__shfl_sync(0xffffffffu, kw0, kw) >> sh2) & 3u);
+                const float u1 = (float)((__shfl_sync(0xffffffffu, kw1, kw) >> sh2) & 3u);
+                const float u2 = (float)((__shfl_sync(0xffffffffu, kw2, kw) >> sh2) & 3u);
+                const float u3 = (float)((__shfl_sync(0xffffffffu, kw3, kw) >> sh2) & 3u);
 #pragma unroll
                 for (int g = 0; g < kTileG; ++g) {
                     const float w = w_k[g][c];
@@ -757,14 +762,19 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
             const uint32_t *vr1 = vr0 + a.v_row_words;
             const uint32_t *vr2 = vr1 + a.v_row_words;
             const uint32_t *vr3 = vr2 + a.v_row_words;
-            const float gn0 =
-                __half2float(__ushort_as_half((unsigned short)(vr0[v_gain_word] & 0xffffu)));
-            const float gn1 =
-                __half2float(__ushort_as_half((unsigned short)(vr1[v_gain_word] & 0xffffu)));
-            const float gn2 =
-                __half2float(__ushort_as_half((unsigned short)(vr2[v_gain_word] & 0xffffu)));
-            const float gn3 =
-                __half2float(__ushort_as_half((unsigned short)(vr3[v_gain_word] & 0xffffu)));
+            // Coalesced load includes the trailing gain word at lane == v_gain_word (<= 8).
+            const uint32_t vw0 = (lane <= v_gain_word) ? vr0[lane] : 0u;
+            const uint32_t vw1 = (lane <= v_gain_word) ? vr1[lane] : 0u;
+            const uint32_t vw2 = (lane <= v_gain_word) ? vr2[lane] : 0u;
+            const uint32_t vw3 = (lane <= v_gain_word) ? vr3[lane] : 0u;
+            const float gn0 = __half2float(__ushort_as_half(
+                (unsigned short)(__shfl_sync(0xffffffffu, vw0, v_gain_word) & 0xffffu)));
+            const float gn1 = __half2float(__ushort_as_half(
+                (unsigned short)(__shfl_sync(0xffffffffu, vw1, v_gain_word) & 0xffffu)));
+            const float gn2 = __half2float(__ushort_as_half(
+                (unsigned short)(__shfl_sync(0xffffffffu, vw2, v_gain_word) & 0xffffu)));
+            const float gn3 = __half2float(__ushort_as_half(
+                (unsigned short)(__shfl_sync(0xffffffffu, vw3, v_gain_word) & 0xffffu)));
             if (!isfinite(gn0) || !isfinite(gn1) || !isfinite(gn2) || !isfinite(gn3)) {
                 bad = 1;
                 break;
@@ -786,19 +796,23 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                         pg3[g] = 0.f;
                     } else {
                         const float m_q = fmaxf(fmaxf(l0, l1), fmaxf(l2, l3));
-                        const float m_new = fmaxf(m_cur[g], m_q);
-                        const float alpha =
-                            (m_cur[g] == -INFINITY) ? 0.f : exp2f(m_cur[g] - m_new);
+                        float m_new = m_cur[g];
+                        if (m_q > m_new) {
+                            const float alpha = (m_new == -INFINITY) ? 0.f : exp2f(m_new - m_q);
+                            l_cur[g] *= alpha;
+                            pg_sum[g] *= alpha;
+#pragma unroll
+                            for (int s = 0; s < kMaxSteps; ++s) u_acc[g][s] *= alpha;
+                            m_new = m_q;
+                            m_cur[g] = m_q;
+                        }
                         const float p0 = exp2f(l0 - m_new);
                         const float p1 = exp2f(l1 - m_new);
                         const float p2 = exp2f(l2 - m_new);
                         const float p3 = exp2f(l3 - m_new);
-                        l_cur[g] = l_cur[g] * alpha + ((p0 + p1) + (p2 + p3));
+                        l_cur[g] += (p0 + p1) + (p2 + p3);
                         const float g0 = p0 * gn0, g1 = p1 * gn1, g2 = p2 * gn2, g3 = p3 * gn3;
-                        pg_sum[g] = pg_sum[g] * alpha + ((g0 + g1) + (g2 + g3));
-                        m_cur[g] = m_new;
-#pragma unroll
-                        for (int s = 0; s < kMaxSteps; ++s) u_acc[g][s] *= alpha;
+                        pg_sum[g] += (g0 + g1) + (g2 + g3);
                         pg0[g] = g0;
                         pg1[g] = g1;
                         pg2[g] = g2;
@@ -815,10 +829,10 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
 #pragma unroll
             for (int s = 0; s < kMaxSteps; ++s) {
                 if (s < steps) {
-                    const uint32_t b0 = (vr0[s] >> lane) & 1u;
-                    const uint32_t b1 = (vr1[s] >> lane) & 1u;
-                    const uint32_t b2 = (vr2[s] >> lane) & 1u;
-                    const uint32_t b3 = (vr3[s] >> lane) & 1u;
+                    const uint32_t b0 = (__shfl_sync(0xffffffffu, vw0, s) >> lane) & 1u;
+                    const uint32_t b1 = (__shfl_sync(0xffffffffu, vw1, s) >> lane) & 1u;
+                    const uint32_t b2 = (__shfl_sync(0xffffffffu, vw2, s) >> lane) & 1u;
+                    const uint32_t b3 = (__shfl_sync(0xffffffffu, vw3, s) >> lane) & 1u;
 #pragma unroll
                     for (int g = 0; g < kTileG; ++g) {
                         u_acc[g][s] += ((b0 ? pg0[g] : 0.f) + (b1 ? pg1[g] : 0.f)) +
@@ -908,12 +922,43 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                 d0[g] = 0.f;
                 d1[g] = 0.f;
             }
-            if (k_fast2) {
+            if (k_fast2 && k_warp) {
+                const uint32_t kw0 = (lane < a.k_row_words) ? kr0[lane] : 0u;
+                const uint32_t kw1 = (lane < a.k_row_words) ? kr1[lane] : 0u;
+                for (int s = 0; s < steps; ++s) {
+                    const int c = s * kWarp + lane;
+                    const int kw = (s << 1) + kw_off2;
+                    const float u0 = (float)((__shfl_sync(0xffffffffu, kw0, kw) >> sh2) & 3u);
+                    const float u1 = (float)((__shfl_sync(0xffffffffu, kw1, kw) >> sh2) & 3u);
+#pragma unroll
+                    for (int g = 0; g < kTileG; ++g) {
+                        const float w = w_k[g][c];
+                        d0[g] = __fmaf_rn(u0, w, d0[g]);
+                        d1[g] = __fmaf_rn(u1, w, d1[g]);
+                    }
+                }
+            } else if (k_fast2) {
                 for (int s = 0; s < steps; ++s) {
                     const int c = s * kWarp + lane;
                     const int kw = (s << 1) + kw_off2;
                     const float u0 = (float)((kr0[kw] >> sh2) & 3u);
                     const float u1 = (float)((kr1[kw] >> sh2) & 3u);
+#pragma unroll
+                    for (int g = 0; g < kTileG; ++g) {
+                        const float w = w_k[g][c];
+                        d0[g] = __fmaf_rn(u0, w, d0[g]);
+                        d1[g] = __fmaf_rn(u1, w, d1[g]);
+                    }
+                }
+            } else if (k_fast4 && k_warp) {
+                // Production K4V4 D=256: 1 coalesced 128 B LDG per row + warp shuffle (8x fewer LDGs).
+                const uint32_t kw0 = (lane < a.k_row_words) ? kr0[lane] : 0u;
+                const uint32_t kw1 = (lane < a.k_row_words) ? kr1[lane] : 0u;
+                for (int s = 0; s < steps; ++s) {
+                    const int c = s * kWarp + lane;
+                    const int kw = (s << 2) + lane_div8;
+                    const float u0 = (float)((__shfl_sync(0xffffffffu, kw0, kw) >> sh4) & 0xfu);
+                    const float u1 = (float)((__shfl_sync(0xffffffffu, kw1, kw) >> sh4) & 0xfu);
 #pragma unroll
                     for (int g = 0; g < kTileG; ++g) {
                         const float w = w_k[g][c];
@@ -986,17 +1031,21 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                         pg1[g] = 0.f;
                     } else {
                         const float m_p = fmaxf(l0, l1);
-                        const float m_new = fmaxf(m_cur[g], m_p);
-                        const float alpha =
-                            (m_cur[g] == -INFINITY) ? 0.f : exp2f(m_cur[g] - m_new);
+                        float m_new = m_cur[g];
+                        if (m_p > m_new) {
+                            const float alpha = (m_new == -INFINITY) ? 0.f : exp2f(m_new - m_p);
+                            l_cur[g] *= alpha;
+                            pg_sum[g] *= alpha;
+#pragma unroll
+                            for (int s = 0; s < kMaxSteps; ++s) u_acc[g][s] *= alpha;
+                            m_new = m_p;
+                            m_cur[g] = m_p;
+                        }
                         const float p0 = exp2f(l0 - m_new);
                         const float p1 = exp2f(l1 - m_new);
-                        l_cur[g] = l_cur[g] * alpha + (p0 + p1);
+                        l_cur[g] += p0 + p1;
                         const float g0 = p0 * gn0, g1 = p1 * gn1;
-                        pg_sum[g] = pg_sum[g] * alpha + (g0 + g1);
-                        m_cur[g] = m_new;
-#pragma unroll
-                        for (int s = 0; s < kMaxSteps; ++s) u_acc[g][s] *= alpha;
+                        pg_sum[g] += g0 + g1;
                         pg0[g] = g0;
                         pg1[g] = g1;
                     }
@@ -1006,12 +1055,46 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                 }
             }
             if (bad) break;
-            if (v_fast1) {
+            if (v_fast1 && v_warp) {
+                const uint32_t vw0 = (lane < v_gain_word) ? vr0[lane] : 0u;
+                const uint32_t vw1 = (lane < v_gain_word) ? vr1[lane] : 0u;
+#pragma unroll
+                for (int s = 0; s < kMaxSteps; ++s) {
+                    if (s < steps) {
+                        const float u0 = (__shfl_sync(0xffffffffu, vw0, s) & v_bit1) ? 1.f : 0.f;
+                        const float u1 = (__shfl_sync(0xffffffffu, vw1, s) & v_bit1) ? 1.f : 0.f;
+#pragma unroll
+                        for (int g = 0; g < kTileG; ++g) {
+                            u_acc[g][s] = __fmaf_rn(pg0[g], u0, u_acc[g][s]);
+                            u_acc[g][s] = __fmaf_rn(pg1[g], u1, u_acc[g][s]);
+                        }
+                    }
+                }
+            } else if (v_fast1) {
 #pragma unroll
                 for (int s = 0; s < kMaxSteps; ++s) {
                     if (s < steps) {
                         const float u0 = (vr0[s] & v_bit1) ? 1.f : 0.f;
                         const float u1 = (vr1[s] & v_bit1) ? 1.f : 0.f;
+#pragma unroll
+                        for (int g = 0; g < kTileG; ++g) {
+                            u_acc[g][s] = __fmaf_rn(pg0[g], u0, u_acc[g][s]);
+                            u_acc[g][s] = __fmaf_rn(pg1[g], u1, u_acc[g][s]);
+                        }
+                    }
+                }
+            } else if (v_fast4 && v_warp) {
+                // Production K4V4 D=256: 1 coalesced 128 B LDG per row + warp shuffle (8x fewer LDGs).
+                const uint32_t vw0 = (lane < v_gain_word) ? vr0[lane] : 0u;
+                const uint32_t vw1 = (lane < v_gain_word) ? vr1[lane] : 0u;
+#pragma unroll
+                for (int s = 0; s < kMaxSteps; ++s) {
+                    if (s < steps) {
+                        const int vw = (s << 2) + lane_div8;
+                        const float u0 =
+                            (float)((__shfl_sync(0xffffffffu, vw0, vw) >> sh4) & 0xfu);
+                        const float u1 =
+                            (float)((__shfl_sync(0xffffffffu, vw1, vw) >> sh4) & 0xfu);
 #pragma unroll
                         for (int g = 0; g < kTileG; ++g) {
                             u_acc[g][s] = __fmaf_rn(pg0[g], u0, u_acc[g][s]);
