@@ -2,7 +2,8 @@
 
 use super::{
     BlockSketchAppendData, BlockSketchAppendFusedData, BlockSketchAppendShape,
-    BlockSketchResetShape, BlockSketchScoreData, BlockSketchScoreShape,
+    BlockSketchResetShape, BlockSketchScoreData, BlockSketchScoreShape, MAX_SCORE_SPLITS,
+    sketch_score_split_count,
 };
 use crate::family::step::block_sketch::{
     F16_QNAN, append_block_minmax_cpu, f16_to_f32, init_bounds_plane, score_blocks_minmax_cpu,
@@ -1292,7 +1293,7 @@ fn sparse_block_sketch_score_split_parity_and_refusals() {
         let mut rng = Rng::new(0x51a7_c0de ^ ((hd as u64) << 8) ^ (n_splits as u64));
         let mut k = vec![0.0f32; rows * hkv * hd];
         for v in &mut k {
-            *v = rng.range(-0.6, 0.6);
+            *v = ((rng.next_u64() % 2001) as f32 - 1000.0) * 0.0006;
         }
         let basis = projection_basis(hkv, hd, rank);
         let q_stride = if n_samples > 1 { hq * hd + 4 } else { 0 };
@@ -1303,7 +1304,7 @@ fn sparse_block_sketch_score_split_parity_and_refusals() {
         };
         let mut q = vec![0.0f32; q_len];
         for v in &mut q {
-            *v = rng.range(-0.5, 0.5);
+            *v = ((rng.next_u64() % 2001) as f32 - 1000.0) * 0.0005;
         }
         let k_dev = ctx.upload(&f32s_to_bytes(&k)).expect("k");
         let basis_dev = ctx.upload(&f32s_to_bytes(&basis)).expect("basis");
