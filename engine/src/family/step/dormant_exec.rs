@@ -6862,7 +6862,7 @@ impl StepDormantExecutor {
 
                 let stage = &mut stages[slot];
                 tracker_snaps.push(stage.tracker_snapshot());
-                park_snaps.push(stage.park_store_snapshot());
+                park_snaps.push(None);
                 let keep_blocks = restore_rows.div_ceil(bt).min(stage.tracker().num_blocks());
                 let mut capped_to_restore = Vec::new();
                 for b in 0..keep_blocks {
@@ -6889,6 +6889,9 @@ impl StepDormantExecutor {
                     }
                 }
                 if !capped_to_restore.is_empty() {
+                    if let Some(entry) = park_snaps.last_mut() {
+                        *entry = Some(stage.park_store_snapshot());
+                    }
                     let plan = crate::sched::dormant_recall::RecallPlan {
                         promotions: capped_to_restore.clone(),
                         demotions: Vec::new(),
@@ -6920,7 +6923,9 @@ impl StepDormantExecutor {
         if let Err(err) = stage_res {
             for (slot, (tsnap, psnap)) in tracker_snaps.into_iter().zip(park_snaps).enumerate() {
                 stages[slot].restore_tracker_snapshot(tsnap);
-                stages[slot].restore_park_store_snapshot(psnap);
+                if let Some(psnap) = psnap {
+                    stages[slot].restore_park_store_snapshot(psnap);
+                }
             }
             return Err(err);
         }
