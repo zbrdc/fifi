@@ -1814,7 +1814,12 @@ D512Arm d128_fa2_arm(int device) {
     if (arm.err == cudaSuccess)
         arm.err = cudaDeviceGetAttribute(&device_threads, cudaDevAttrMaxThreadsPerBlock, device);
     cudaFuncAttributes attr = {};
-    const auto fn = attn_prefill_part_fa2_d128_k<kWarps, kG, IsQ8, FastSignedF16>;
+    void (*fn)(Args, inference_cuda_attn_kv_pair) = nullptr;
+    if constexpr (kG == 8) {
+        fn = attn_prefill_part_fa2_d128_g8_k<kWarps, kG, IsQ8, FastSignedF16>;
+    } else {
+        fn = attn_prefill_part_fa2_d128_k<kWarps, kG, IsQ8, FastSignedF16>;
+    }
     if (arm.err == cudaSuccess) arm.err = cudaFuncGetAttributes(&attr, fn);
     if (arm.err != cudaSuccess) return arm;
     constexpr int kSmem = kWarps * 16 * kD128 * 2 + 2 * kD128PlaneBytes;
@@ -1846,9 +1851,15 @@ static Failure launch_d128_fa2_part(const Args &k, const inference_cuda_attn_kv_
     constexpr int kCells = ((kWarps * 16) / kG) / kQTile;
     const int blk_x = kCells == 1 ? q_tiles : (q_tiles + 1) / 2;
     constexpr int kSmem = kWarps * 16 * kD128 * 2 + 2 * kD128PlaneBytes;
-    attn_prefill_part_fa2_d128_k<kWarps, kG, IsQ8, FastSignedF16>
-        <<<dim3(blk_x, k.n_kv_head, k.mode == 1 ? 1 : k.max_splits), kWarps * 32, kSmem,
-           (cudaStream_t)stream>>>(k, views);
+    if constexpr (kG == 8) {
+        attn_prefill_part_fa2_d128_g8_k<kWarps, kG, IsQ8, FastSignedF16>
+            <<<dim3(blk_x, k.n_kv_head, k.mode == 1 ? 1 : k.max_splits), kWarps * 32, kSmem,
+               (cudaStream_t)stream>>>(k, views);
+    } else {
+        attn_prefill_part_fa2_d128_k<kWarps, kG, IsQ8, FastSignedF16>
+            <<<dim3(blk_x, k.n_kv_head, k.mode == 1 ? 1 : k.max_splits), kWarps * 32, kSmem,
+               (cudaStream_t)stream>>>(k, views);
+    }
     failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     launched = failure.ok();
     return failure;
