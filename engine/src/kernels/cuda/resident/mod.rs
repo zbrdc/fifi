@@ -107,6 +107,7 @@ pub(crate) mod kv8_block_table;
 pub(crate) mod kv_f16_append;
 pub(crate) mod kv_packed_attn;
 pub(crate) mod logit_mask;
+pub(crate) mod mamba_step;
 pub(crate) mod matmul_expert;
 pub(crate) mod matvec_dq;
 pub(crate) mod matvec_expert;

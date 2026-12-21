@@ -99,6 +99,7 @@ pub(in crate::kernels::cuda) mod kv_f16_append;
 pub(in crate::kernels::cuda) mod kv_packed_attn;
 pub(in crate::kernels::cuda) mod logit_mask;
 pub(in crate::kernels::cuda) mod mailbox;
+pub(in crate::kernels::cuda) mod mamba_step;
 pub(in crate::kernels::cuda) mod matmul_expert;
 pub(in crate::kernels::cuda) mod matmul_q5_0;
 pub(in crate::kernels::cuda) mod matvec_dq;

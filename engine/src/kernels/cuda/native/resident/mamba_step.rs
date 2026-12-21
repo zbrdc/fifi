@@ -1,0 +1,383 @@
+//! Raw FFI to the Mamba-2 decode-step kernels in `native/mamba_step.cu` (declared in
+//! `native/mamba_step.h`). Child of `native::resident`, so it inherits the `allow(unsafe_code)` of
+//! `native.rs`.
+//!
+//! Safety invariants:
+//! - Every entry is called only through `CudaContext::launch_on`, on the owning thread and under
+//!   the dispatch guard. Each entry only enqueues work on `stream` and returns the launch status.
+//! - Every buffer is a `RawRange`, verified inside a live device allocation by `RawRange::new`.
+//!   Byte lengths, 4-byte alignment, and non-overlap of mutated ranges against inputs are verified
+//!   here before entering C, and repeated on device addresses inside `native/mamba_step.cu`.
+//! - No raw pointer and no unsafe function leaves this module.
+
+use std::ffi::{c_float, c_int, c_uint, c_void};
+use std::mem::size_of;
+
+use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
+
+const WORD_ALIGN: usize = size_of::<f32>();
+
+unsafe extern "C" {
+    #[link_name = "inference_cuda_mamba_conv1d_step_launch"]
+    fn mamba_conv1d_step_raw(
+        conv_state: *mut c_float,
+        conv_state_bytes: usize,
+        xbc: *const c_float,
+        xbc_bytes: usize,
+        weight: *const c_float,
+        weight_bytes: usize,
+        bias: *const c_float,
+        bias_bytes: usize,
+        out: *mut c_float,
+        out_bytes: usize,
+        nonfinite: *mut c_uint,
+        conv_dim: usize,
+        conv_kernel: usize,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+
+    #[link_name = "inference_cuda_mamba_ssm_step_launch"]
+    fn mamba_ssm_step_raw(
+        ssm_state: *mut c_float,
+        ssm_state_bytes: usize,
+        x: *const c_float,
+        x_bytes: usize,
+        b: *const c_float,
+        b_bytes: usize,
+        c: *const c_float,
+        c_bytes: usize,
+        dt: *const c_float,
+        dt_bytes: usize,
+        dt_bias: *const c_float,
+        dt_bias_bytes: usize,
+        a_log: *const c_float,
+        a_log_bytes: usize,
+        d: *const c_float,
+        d_bytes: usize,
+        out: *mut c_float,
+        out_bytes: usize,
+        nonfinite: *mut c_uint,
+        num_heads: usize,
+        head_dim: usize,
+        state_size: usize,
+        n_groups: usize,
+        time_step_min: c_float,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+
+    #[link_name = "inference_cuda_mamba_gated_norm_launch"]
+    fn mamba_gated_norm_raw(
+        scan: *const c_float,
+        scan_bytes: usize,
+        gate: *const c_float,
+        gate_bytes: usize,
+        weight: *const c_float,
+        weight_bytes: usize,
+        out: *mut c_float,
+        out_bytes: usize,
+        nonfinite: *mut c_uint,
+        total: usize,
+        group_size: usize,
+        eps: c_float,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+
+    #[link_name = "inference_cuda_mamba_residual_launch"]
+    fn mamba_residual_raw(
+        y: *const c_float,
+        y_bytes: usize,
+        residual: *const c_float,
+        residual_bytes: usize,
+        out: *mut c_float,
+        out_bytes: usize,
+        nonfinite: *mut c_uint,
+        total: usize,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+}
+
+pub(in crate::kernels::cuda) struct MambaConv1dRaw<'a> {
+    pub(in crate::kernels::cuda) conv_state: RawRange<'a>,
+    pub(in crate::kernels::cuda) xbc: RawRange<'a>,
+    pub(in crate::kernels::cuda) weight: RawRange<'a>,
+    pub(in crate::kernels::cuda) bias: RawRange<'a>,
+    pub(in crate::kernels::cuda) out: RawRange<'a>,
+    pub(in crate::kernels::cuda) nonfinite: RawRange<'a>,
+    pub(in crate::kernels::cuda) conv_dim: usize,
+    pub(in crate::kernels::cuda) conv_kernel: usize,
+}
+
+pub(in crate::kernels::cuda) struct MambaSsmRaw<'a> {
+    pub(in crate::kernels::cuda) ssm_state: RawRange<'a>,
+    pub(in crate::kernels::cuda) x: RawRange<'a>,
+    pub(in crate::kernels::cuda) b: RawRange<'a>,
+    pub(in crate::kernels::cuda) c: RawRange<'a>,
+    pub(in crate::kernels::cuda) dt: RawRange<'a>,
+    pub(in crate::kernels::cuda) dt_bias: RawRange<'a>,
+    pub(in crate::kernels::cuda) a_log: RawRange<'a>,
+    pub(in crate::kernels::cuda) d: RawRange<'a>,
+    pub(in crate::kernels::cuda) out: RawRange<'a>,
+    pub(in crate::kernels::cuda) nonfinite: RawRange<'a>,
+    pub(in crate::kernels::cuda) num_heads: usize,
+    pub(in crate::kernels::cuda) head_dim: usize,
+    pub(in crate::kernels::cuda) state_size: usize,
+    pub(in crate::kernels::cuda) n_groups: usize,
+    pub(in crate::kernels::cuda) time_step_min: f32,
+}
+
+pub(in crate::kernels::cuda) struct MambaGatedNormRaw<'a> {
+    pub(in crate::kernels::cuda) scan: RawRange<'a>,
+    pub(in crate::kernels::cuda) gate: RawRange<'a>,
+    pub(in crate::kernels::cuda) weight: RawRange<'a>,
+    pub(in crate::kernels::cuda) out: RawRange<'a>,
+    pub(in crate::kernels::cuda) nonfinite: RawRange<'a>,
+    pub(in crate::kernels::cuda) total: usize,
+    pub(in crate::kernels::cuda) group_size: usize,
+    pub(in crate::kernels::cuda) eps: f32,
+}
+
+pub(in crate::kernels::cuda) struct MambaResidualRaw<'a> {
+    pub(in crate::kernels::cuda) y: RawRange<'a>,
+    pub(in crate::kernels::cuda) residual: RawRange<'a>,
+    pub(in crate::kernels::cuda) out: RawRange<'a>,
+    pub(in crate::kernels::cuda) nonfinite: RawRange<'a>,
+    pub(in crate::kernels::cuda) total: usize,
+}
+
+fn check_range<'a>(range: &RawRange<'a>, need: usize) -> Option<Span<'a>> {
+    if range.bytes() < need || !range.offset().is_multiple_of(WORD_ALIGN) {
+        return None;
+    }
+    Some(Span::of(range, need))
+}
+
+pub(in crate::kernels::cuda) fn mamba_conv1d_step_launch(
+    stream: &RawStream,
+    call: &MambaConv1dRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let state_bytes = call
+        .conv_dim
+        .checked_mul(call.conv_kernel)
+        .and_then(|n| n.checked_mul(WORD_ALIGN))
+        .ok_or_else(invalid_argument)?;
+    let vec_bytes = call
+        .conv_dim
+        .checked_mul(WORD_ALIGN)
+        .ok_or_else(invalid_argument)?;
+    if call.conv_dim == 0 || call.conv_kernel == 0 {
+        return Err(invalid_argument());
+    }
+    let st = check_range(&call.conv_state, state_bytes).ok_or_else(invalid_argument)?;
+    let xbc = check_range(&call.xbc, vec_bytes).ok_or_else(invalid_argument)?;
+    let w = check_range(&call.weight, state_bytes).ok_or_else(invalid_argument)?;
+    let b = check_range(&call.bias, vec_bytes).ok_or_else(invalid_argument)?;
+    let out = check_range(&call.out, vec_bytes).ok_or_else(invalid_argument)?;
+    let nf = check_range(&call.nonfinite, WORD_ALIGN).ok_or_else(invalid_argument)?;
+    let apart = st.apart(&xbc)
+        && st.apart(&w)
+        && st.apart(&b)
+        && st.apart(&out)
+        && out.apart(&xbc)
+        && out.apart(&w)
+        && out.apart(&b)
+        && nf.apart(&st)
+        && nf.apart(&out);
+    if !apart {
+        return Err(invalid_argument());
+    }
+    let mut stage = STAGE_NONE;
+    let code = unsafe {
+        mamba_conv1d_step_raw(
+            call.conv_state.address().cast(),
+            state_bytes,
+            call.xbc.address().cast(),
+            vec_bytes,
+            call.weight.address().cast(),
+            state_bytes,
+            call.bias.address().cast(),
+            vec_bytes,
+            call.out.address().cast(),
+            vec_bytes,
+            call.nonfinite.address().cast(),
+            call.conv_dim,
+            call.conv_kernel,
+            stream.as_ptr(),
+            &mut stage,
+        )
+    };
+    checked(code, stage)
+}
+
+pub(in crate::kernels::cuda) fn mamba_ssm_step_launch(
+    stream: &RawStream,
+    call: &MambaSsmRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    if call.num_heads == 0
+        || call.head_dim == 0
+        || call.state_size == 0
+        || call.n_groups == 0
+        || !call.num_heads.is_multiple_of(call.n_groups)
+        || !call.time_step_min.is_finite()
+    {
+        return Err(invalid_argument());
+    }
+    let total = call
+        .num_heads
+        .checked_mul(call.head_dim)
+        .ok_or_else(invalid_argument)?;
+    let state_bytes = total
+        .checked_mul(call.state_size)
+        .and_then(|n| n.checked_mul(WORD_ALIGN))
+        .ok_or_else(invalid_argument)?;
+    let total_bytes = total.checked_mul(WORD_ALIGN).ok_or_else(invalid_argument)?;
+    let group_bytes = call
+        .n_groups
+        .checked_mul(call.state_size)
+        .and_then(|n| n.checked_mul(WORD_ALIGN))
+        .ok_or_else(invalid_argument)?;
+    let head_bytes = call
+        .num_heads
+        .checked_mul(WORD_ALIGN)
+        .ok_or_else(invalid_argument)?;
+
+    let st = check_range(&call.ssm_state, state_bytes).ok_or_else(invalid_argument)?;
+    let x = check_range(&call.x, total_bytes).ok_or_else(invalid_argument)?;
+    let b = check_range(&call.b, group_bytes).ok_or_else(invalid_argument)?;
+    let c = check_range(&call.c, group_bytes).ok_or_else(invalid_argument)?;
+    let dt = check_range(&call.dt, head_bytes).ok_or_else(invalid_argument)?;
+    let dt_b = check_range(&call.dt_bias, head_bytes).ok_or_else(invalid_argument)?;
+    let a = check_range(&call.a_log, head_bytes).ok_or_else(invalid_argument)?;
+    let d = check_range(&call.d, head_bytes).ok_or_else(invalid_argument)?;
+    let out = check_range(&call.out, total_bytes).ok_or_else(invalid_argument)?;
+    let nf = check_range(&call.nonfinite, WORD_ALIGN).ok_or_else(invalid_argument)?;
+    let apart = st.apart(&out)
+        && st.apart(&x)
+        && st.apart(&b)
+        && st.apart(&c)
+        && st.apart(&dt)
+        && st.apart(&dt_b)
+        && st.apart(&a)
+        && st.apart(&d)
+        && nf.apart(&st)
+        && nf.apart(&out);
+    if !apart {
+        return Err(invalid_argument());
+    }
+    let mut stage = STAGE_NONE;
+    let code = unsafe {
+        mamba_ssm_step_raw(
+            call.ssm_state.address().cast(),
+            state_bytes,
+            call.x.address().cast(),
+            total_bytes,
+            call.b.address().cast(),
+            group_bytes,
+            call.c.address().cast(),
+            group_bytes,
+            call.dt.address().cast(),
+            head_bytes,
+            call.dt_bias.address().cast(),
+            head_bytes,
+            call.a_log.address().cast(),
+            head_bytes,
+            call.d.address().cast(),
+            head_bytes,
+            call.out.address().cast(),
+            total_bytes,
+            call.nonfinite.address().cast(),
+            call.num_heads,
+            call.head_dim,
+            call.state_size,
+            call.n_groups,
+            call.time_step_min,
+            stream.as_ptr(),
+            &mut stage,
+        )
+    };
+    checked(code, stage)
+}
+
+pub(in crate::kernels::cuda) fn mamba_gated_norm_launch(
+    stream: &RawStream,
+    call: &MambaGatedNormRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    if call.total == 0
+        || call.group_size == 0
+        || !call.total.is_multiple_of(call.group_size)
+        || !call.eps.is_finite()
+    {
+        return Err(invalid_argument());
+    }
+    let bytes = call
+        .total
+        .checked_mul(WORD_ALIGN)
+        .ok_or_else(invalid_argument)?;
+    let _ = check_range(&call.scan, bytes).ok_or_else(invalid_argument)?;
+    let _ = check_range(&call.gate, bytes).ok_or_else(invalid_argument)?;
+    let _ = check_range(&call.weight, bytes).ok_or_else(invalid_argument)?;
+    let out = check_range(&call.out, bytes).ok_or_else(invalid_argument)?;
+    let nf = check_range(&call.nonfinite, WORD_ALIGN).ok_or_else(invalid_argument)?;
+    if !nf.apart(&out) {
+        return Err(invalid_argument());
+    }
+    let mut stage = STAGE_NONE;
+    let code = unsafe {
+        mamba_gated_norm_raw(
+            call.scan.address().cast(),
+            bytes,
+            call.gate.address().cast(),
+            bytes,
+            call.weight.address().cast(),
+            bytes,
+            call.out.address().cast(),
+            bytes,
+            call.nonfinite.address().cast(),
+            call.total,
+            call.group_size,
+            call.eps,
+            stream.as_ptr(),
+            &mut stage,
+        )
+    };
+    checked(code, stage)
+}
+
+pub(in crate::kernels::cuda) fn mamba_residual_launch(
+    stream: &RawStream,
+    call: &MambaResidualRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    if call.total == 0 {
+        return Err(invalid_argument());
+    }
+    let bytes = call
+        .total
+        .checked_mul(WORD_ALIGN)
+        .ok_or_else(invalid_argument)?;
+    let _ = check_range(&call.y, bytes).ok_or_else(invalid_argument)?;
+    let _ = check_range(&call.residual, bytes).ok_or_else(invalid_argument)?;
+    let out = check_range(&call.out, bytes).ok_or_else(invalid_argument)?;
+    let nf = check_range(&call.nonfinite, WORD_ALIGN).ok_or_else(invalid_argument)?;
+    if !nf.apart(&out) {
+        return Err(invalid_argument());
+    }
+    let mut stage = STAGE_NONE;
+    let code = unsafe {
+        mamba_residual_raw(
+            call.y.address().cast(),
+            bytes,
+            call.residual.address().cast(),
+            bytes,
+            call.out.address().cast(),
+            bytes,
+            call.nonfinite.address().cast(),
+            call.total,
+            stream.as_ptr(),
+            &mut stage,
+        )
+    };
+    checked(code, stage)
+}
