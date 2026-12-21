@@ -9,7 +9,7 @@ use super::{CpuForward, ForwardRow, VisitState, bad};
 use crate::{
     EngError,
     family::{
-        inkling2::cpu_attention::VisitUndo,
+        inkling::inkling2::cpu_attention::VisitUndo,
         sampler::Sampler,
         speculate::{
             config::MAX_DRAFT_ROWS,

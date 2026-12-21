@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, ffi::OsStr, fs::File, ops::Range, path::Path};
 use safetensors::{Dtype, tensor::TensorInfo};
 use serde::Deserialize;
 
-use super::{
+use super::super::{
     kv_format::{KvFormat, KvRowShape},
     plan_decision::{PlanDecision, PlanFixity},
 };
