@@ -12,7 +12,7 @@
 //!   `derived_k2v1_attn_gqa_pages_with_mode`, and `derived_k2v1_merge_combine` directly into
 //!   `attended` (CUDA Graph capturable for `chunk_rows - 1` consecutive tokens between seals).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -464,6 +464,13 @@ struct RuntimeInner {
 /// Shared, zero-D2H steady-state decode runtime for `FIFI_KVQ_DERIVED_STATE=1`.
 pub(crate) struct DerivedRuntime {
     inner: RefCell<RuntimeInner>,
+    /// Latest tenant scope digest announced by the executor (`set_tenant_scope`).
+    /// Shared across forked `LoopPart` runtimes so pooled jobs can announce another tenant
+    /// without mutating an unrelated live session's bound tenant.
+    desired_tenant: Arc<Cell<[u8; 32]>>,
+    /// Once `fork_empty` is called (`PooledSessions`), `set_tenant_scope` updates only
+    /// `desired_tenant`; each part re-binds its own `inner.tenant` at `fork_empty`/`reset`.
+    pooled: Arc<Cell<bool>>,
 }
 
 impl DerivedRuntime {
@@ -472,16 +479,19 @@ impl DerivedRuntime {
         tenant_scope: Option<&str>,
         sm_count: usize,
     ) -> Self {
+        let tenant = optional_tenant_scope_digest(tenant_scope);
         Self {
             inner: RefCell::new(RuntimeInner {
                 cfg,
-                tenant: optional_tenant_scope_digest(tenant_scope),
+                tenant,
                 quota: Arc::new(Quota::new(0, cfg.quota_bytes)),
                 sm_count: sm_count.max(1),
                 slots: BTreeMap::new(),
                 generation: 0,
                 max_sealed_pages: 0,
             }),
+            desired_tenant: Arc::new(Cell::new(tenant)),
+            pooled: Arc::new(Cell::new(false)),
         }
     }
 
@@ -502,6 +512,10 @@ impl DerivedRuntime {
 
     pub(crate) fn set_tenant_scope(&self, scope: Option<&str>) {
         let digest = optional_tenant_scope_digest(scope);
+        self.desired_tenant.set(digest);
+        if self.pooled.get() {
+            return;
+        }
         let mut inner = self.inner.borrow_mut();
         if inner.tenant == digest {
             return;
@@ -516,6 +530,7 @@ impl DerivedRuntime {
 
     pub(crate) fn reset(&self) {
         let mut inner = self.inner.borrow_mut();
+        inner.tenant = self.desired_tenant.get();
         for s in inner.slots.values_mut() {
             s.reset();
         }
@@ -873,17 +888,20 @@ impl StepDerived {
                 generation: 0,
             };
         };
+        d.pooled.set(true);
         let inner = d.inner.borrow();
         let rt = Arc::new(DerivedRuntime {
             inner: RefCell::new(RuntimeInner {
                 cfg: inner.cfg,
-                tenant: inner.tenant,
+                tenant: d.desired_tenant.get(),
                 quota: Arc::clone(&inner.quota),
                 sm_count: inner.sm_count,
                 slots: BTreeMap::new(),
                 generation: 0,
                 max_sealed_pages: 0,
             }),
+            desired_tenant: Arc::clone(&d.desired_tenant),
+            pooled: Arc::clone(&d.pooled),
         });
         Self {
             rt: Some(rt),
@@ -1102,6 +1120,38 @@ mod tests {
         assert_eq!(auto_exact_splits(82, 2), 64);
         assert_eq!(auto_exact_splits(20, 4), 10);
         assert_eq!(auto_exact_splits(20, 64), 1);
+    }
+
+    #[test]
+    fn pooled_tenant_scope_does_not_clobber_active_part() {
+        let cfg = DerivedRuntimeConfig::default_k4v4_qcov(1024);
+        let mut part_a = StepDerived {
+            rt: Some(Arc::new(DerivedRuntime::new(cfg, Some("tenant-a"), 82))),
+            generation: 0,
+        };
+        let digest_a = optional_tenant_scope_digest(Some("tenant-a"));
+        let digest_b = optional_tenant_scope_digest(Some("tenant-b"));
+        let digest_c = optional_tenant_scope_digest(Some("tenant-c"));
+
+        // Standalone mode updates bound tenant and bumps generation immediately.
+        part_a.set_tenant_scope(Some("tenant-c"));
+        let rt_a = part_a.rt.as_ref().unwrap();
+        assert_eq!(rt_a.inner.borrow().tenant, digest_c);
+        assert_eq!(rt_a.generation(), 1);
+        part_a.set_tenant_scope(Some("tenant-a"));
+        assert_eq!(rt_a.inner.borrow().tenant, digest_a);
+        assert_eq!(rt_a.generation(), 2);
+
+        // Once pooled (`fork_empty`), announcing another tenant for an unrelated job does NOT
+        // mutate or wipe part_a, while new forks and explicit resets bind the desired tenant.
+        let mut part_b = part_a.fork_empty();
+        part_a.set_tenant_scope(Some("tenant-b"));
+        assert_eq!(part_a.rt.as_ref().unwrap().inner.borrow().tenant, digest_a);
+        assert_eq!(part_a.rt.as_ref().unwrap().generation(), 2);
+        assert_eq!(part_b.rt.as_ref().unwrap().inner.borrow().tenant, digest_a);
+        assert!(part_b.reset());
+        assert_eq!(part_b.rt.as_ref().unwrap().inner.borrow().tenant, digest_b);
+        assert_eq!(part_a.rt.as_ref().unwrap().inner.borrow().tenant, digest_a);
     }
 
     #[test]

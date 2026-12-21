@@ -950,14 +950,18 @@ impl LoopStep<'_> {
         max_chunks: usize,
         blocking: bool,
     ) -> Result<bool, EngError> {
-        self.stage_owner.step_part_h2d_restore(
+        let done = self.stage_owner.step_part_h2d_restore(
             (&part.state, &mut part.fed, &mut part.failed),
             &self.ctx,
             &self.stream,
             imp,
             max_chunks,
             blocking,
-        )
+        )?;
+        if done && part.derived.reset() {
+            part.invalidate_graphs();
+        }
+        Ok(done)
     }
 
     /// Cancels an active copy-stream H2D restore on an inactive [`LoopPart`], draining pending
@@ -972,6 +976,9 @@ impl LoopStep<'_> {
             &self.stream,
             imp,
         );
+        if part.derived.reset() {
+            part.invalidate_graphs();
+        }
     }
 
     /// Exports the active sequence's delta-rule buffers and first `fed` KV positions into a
@@ -1081,8 +1088,12 @@ impl LoopStep<'_> {
         Ok(n)
     }
 
-    /// Resets the step residual cursor after a snapshot or anchor state restore.
-    pub(crate) fn clear_cursor(&self) {
+    /// Resets derived pages, invalidates recorded graphs, and clears the step residual cursor
+    /// after a snapshot or anchor state restore into the active device planes.
+    pub(crate) fn after_state_import(&mut self) {
+        if self.derived.reset() {
+            self.forget_records();
+        }
         self.rows.core.cur.set(0);
     }
 

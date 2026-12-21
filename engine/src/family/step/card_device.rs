@@ -606,7 +606,7 @@ impl DeviceStep for CardDevice {
         self.step.step_state_if_hot()
     }
     fn after_state_import(&mut self) {
-        self.step.clear_cursor();
+        self.step.after_state_import();
     }
     fn export_snapshot(&self, rows: usize) -> Result<Option<StateSnapshot>, EngError> {
         self.step.export_snapshot(rows).map(Some)
