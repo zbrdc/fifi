@@ -1019,3 +1019,188 @@ kernel void derived_k2v1_attn_gqa8(device const float *q [[buffer(0)]],
   derived_k2v1_attn_gqa_impl<8u>(q, k_packed, k_inv8, k_aux, v_packed, v_inv8, v_aux, out_m, out_l,
                                  out_v, status, p, sm, tg_id, tid);
 }
+
+struct DerivedK2v1MergeParams {
+  uint head_dim;
+  uint gqa_group;
+  uint n_pages;
+  uint n_splits;
+  float sink_logit;
+};
+
+static inline uint merge_tg_any_bad(int bad, threadgroup uint *bad_lanes, uint tid) {
+  const uint lane = tid & 31u;
+  const uint warp = tid >> 5u;
+  const bool wbad = simd_any(bad != 0);
+  if (lane == 0u) {
+    bad_lanes[warp] = wbad ? 1u : 0u;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint any = 0u;
+  if (warp == 0u) {
+    const uint v = (lane < kWarps) ? bad_lanes[lane] : 0u;
+    any = simd_any(v != 0u) ? 1u : 0u;
+    if (lane == 0u) {
+      bad_lanes[0] = any;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return bad_lanes[0];
+}
+
+// Reduces `[n_pages][gqa_group][n_splits]` `(out_m, out_l, out_v)` partials into normalized
+// `[gqa_group][head_dim]` outputs on device (matching `AttentionPartial::finish(sink_logit)`),
+// avoiding transferring split partials back to host (`48.375x` smaller output at G=8, s=48, D=256).
+kernel void derived_k2v1_merge(device const float *in_m [[buffer(0)]],
+                               device const float *in_l [[buffer(1)]],
+                               device const float *in_v [[buffer(2)]],
+                               device float *out [[buffer(3)]],
+                               device atomic_uint *status [[buffer(4)]],
+                               constant DerivedK2v1MergeParams &p [[buffer(5)]],
+                               uint tg_id [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+  const uint g = tg_id;
+  if (g >= p.gqa_group) {
+    return;
+  }
+  const size_t D = (size_t)p.head_dim;
+  const size_t G = (size_t)p.gqa_group;
+  const size_t S = (size_t)p.n_splits;
+  const size_t total_parts = (size_t)p.n_pages * S;
+  const uint lane = tid & 31u;
+  const uint warp = tid >> 5u;
+
+  threadgroup float warp_m[kWarps];
+  threadgroup float warp_l[kWarps];
+  threadgroup float s_w[kThreads];
+  threadgroup float m_max_s;
+  threadgroup float inv_l_s;
+  threadgroup uint bad_lanes[kWarps];
+
+  const bool has_sink = isfinite(p.sink_logit);
+  int bad = (isnan(p.sink_logit) || p.sink_logit == INFINITY) ? 1 : 0;
+  float m_loc = -INFINITY;
+  for (size_t idx = (size_t)tid; idx < total_parts; idx += (size_t)kThreads) {
+    const size_t page = idx / S;
+    const size_t s = idx - page * S;
+    const size_t off = (page * G + (size_t)g) * S + s;
+    const float m = in_m[off];
+    const float l = in_l[off];
+    if (isnan(m) || isnan(l) || m == INFINITY || !isfinite(l) || l < 0.0f ||
+        (m == -INFINITY && l > 0.0f)) {
+      bad = 1;
+    } else if (l > 0.0f) {
+      m_loc = fmax(m_loc, m);
+    }
+  }
+  if (merge_tg_any_bad(bad, bad_lanes, tid) != 0u) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+    }
+    return;
+  }
+
+  float wm = simd_max(m_loc);
+  if (lane == 0u) {
+    warp_m[warp] = wm;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (warp == 0u) {
+    float v = (lane < kWarps) ? warp_m[lane] : -INFINITY;
+    v = simd_max(v);
+    if (lane == 0u) {
+      m_max_s = has_sink ? fmax(v, p.sink_logit) : v;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float m_max = m_max_s;
+
+  if (m_max == -INFINITY) {
+    if ((size_t)tid < D) {
+      out[(size_t)g * D + (size_t)tid] = 0.0f;
+    }
+    return;
+  }
+
+  float l_loc = 0.0f;
+  for (size_t idx = (size_t)tid; idx < total_parts; idx += (size_t)kThreads) {
+    const size_t page = idx / S;
+    const size_t s = idx - page * S;
+    const size_t off = (page * G + (size_t)g) * S + s;
+    const float l = in_l[off];
+    if (l > 0.0f) {
+      l_loc += l * precise::exp(in_m[off] - m_max);
+    }
+  }
+  float wl = simd_sum(l_loc);
+  if (lane == 0u) {
+    warp_l[warp] = wl;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (warp == 0u) {
+    float v = (lane < kWarps) ? warp_l[lane] : 0.0f;
+    v = simd_sum(v);
+    if (lane == 0u) {
+      const float tot = has_sink ? (v + precise::exp(p.sink_logit - m_max)) : v;
+      inv_l_s = (isfinite(tot) && tot > 0.0f) ? (1.0f / tot) : 0.0f;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv_l = inv_l_s;
+  if (!(inv_l > 0.0f) || !isfinite(inv_l)) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+    }
+    return;
+  }
+
+  float acc = 0.0f;
+  for (size_t base = 0u; base < total_parts; base += (size_t)kThreads) {
+    const size_t idx = base + (size_t)tid;
+    float w = 0.0f;
+    if (idx < total_parts) {
+      const size_t page = idx / S;
+      const size_t s = idx - page * S;
+      const size_t off = (page * G + (size_t)g) * S + s;
+      const float l = in_l[off];
+      if (l > 0.0f) {
+        w = precise::exp(in_m[off] - m_max);
+      }
+    }
+    s_w[tid] = w;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const size_t rem = total_parts - base;
+    const uint chunk = (rem < (size_t)kThreads) ? (uint)rem : kThreads;
+    if ((size_t)tid < D) {
+      for (uint k = 0u; k < chunk; ++k) {
+        const float w_k = s_w[k];
+        if (w_k > 0.0f) {
+          const size_t p_idx = base + (size_t)k;
+          const size_t page = p_idx / S;
+          const size_t s = p_idx - page * S;
+          const size_t v_off = ((page * G + (size_t)g) * S + s) * D + (size_t)tid;
+          const float v = in_v[v_off];
+          if (!isfinite(v)) {
+            bad = 1;
+          } else {
+            acc = fma(v, w_k, acc);
+          }
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const float res = ((size_t)tid < D) ? (acc * inv_l) : 0.0f;
+  if ((size_t)tid < D && !isfinite(res)) {
+    bad = 1;
+  }
+  if (merge_tg_any_bad(bad, bad_lanes, tid) != 0u) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+    }
+    return;
+  }
+  if ((size_t)tid < D) {
+    out[(size_t)g * D + (size_t)tid] = res;
+  }
+}

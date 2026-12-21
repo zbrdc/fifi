@@ -4,7 +4,10 @@
 
 use std::sync::Arc;
 
-use super::{DerivedK2v1Call, DerivedK2v1GqaCall, DerivedK2v1GqaShape, DerivedK2v1Shape};
+use super::{
+    DerivedK2v1Call, DerivedK2v1GqaCall, DerivedK2v1GqaShape, DerivedK2v1MergeCall,
+    DerivedK2v1MergeShape, DerivedK2v1Shape, recommended_tile_g,
+};
 use crate::family::mem::quota::Quota;
 use crate::family::step::derived_attention::fast_linear::{
     linear_page_partial, linear_page_partial_raw,
@@ -850,7 +853,7 @@ fn metal_derived_k2v1_attn_gqa_matches_fast_linear_and_refuses_bad_shapes() {
             scale,
         },
     };
-    for tile_g in [4usize, 8] {
+    for tile_g in [2usize, 4, 8] {
         rig.ctx
             .derived_k2v1_attn_gqa(gqa5_call, tile_g)
             .expect("gqa5 empty-split launch");
@@ -1134,6 +1137,315 @@ fn bench_metal_derived_k2v1_gqa_8192() {
             / 32.0;
         eprintln!(
             "METAL_GQA_P02 splits={splits:3} rows={splits:3} gqa4={g4_p02:6.2}us gqa8={g8_p02:6.2}us"
+        );
+    }
+}
+
+#[test]
+fn metal_derived_k2v1_merge_matches_host_and_refuses_bad_inputs() {
+    assert_eq!(recommended_tile_g(8), 2);
+    assert_eq!(recommended_tile_g(24), 2);
+    assert_eq!(recommended_tile_g(32), 4);
+    assert_eq!(recommended_tile_g(64), 4);
+
+    let rig = Rig::new();
+    let (hd, gqa, n_pages, n_splits) = (256usize, 8usize, 2usize, 140usize);
+    let total_parts = n_pages * n_splits;
+    let mut in_m = vec![f32::NEG_INFINITY; total_parts * gqa];
+    let mut in_l = vec![0.0f32; total_parts * gqa];
+    let mut in_v = vec![0.0f32; total_parts * gqa * hd];
+    let m_src = synth(total_parts * gqa, 0x71);
+    let l_src = synth(total_parts * gqa, 0x72);
+    let v_src = synth(total_parts * gqa * hd, 0x73);
+    for page in 0..n_pages {
+        for g in 0..gqa {
+            for s in 0..n_splits {
+                let off = (page * gqa + g) * n_splits + s;
+                // Leave a few empty splits (including one poisoned in_v entry) to prove skip safety.
+                if (page + g + s).is_multiple_of(19) {
+                    in_m[off] = f32::NEG_INFINITY;
+                    in_l[off] = 0.0;
+                    for d in 0..hd {
+                        in_v[off * hd + d] = f32::NAN;
+                    }
+                } else {
+                    in_m[off] = m_src[off] * 2.5;
+                    in_l[off] = l_src[off].abs() + 0.05;
+                    for d in 0..hd {
+                        in_v[off * hd + d] = v_src[off * hd + d];
+                    }
+                }
+            }
+        }
+    }
+    let m_buf = Padded::new(&rig.ctx, &f32_bytes(&in_m), 0);
+    let l_buf = Padded::new(&rig.ctx, &f32_bytes(&in_l), 0);
+    let v_buf = Padded::new(&rig.ctx, &f32_bytes(&in_v), 0);
+    let out_buf = Padded::new(&rig.ctx, &vec![0u8; gqa * hd * 4], 0);
+    let st_buf = Padded::new(&rig.ctx, &u32_bytes(&[0]), 0);
+    let sink = 0.35f32;
+    let call = DerivedK2v1MergeCall {
+        in_m: m_buf.all(),
+        in_l: l_buf.all(),
+        in_v: v_buf.all(),
+        out: out_buf.all(),
+        status: st_buf.all(),
+        shape: DerivedK2v1MergeShape {
+            head_dim: hd,
+            gqa_group: gqa,
+            n_pages,
+            n_splits,
+            sink_logit: sink,
+        },
+    };
+    rig.ctx.derived_k2v1_merge(call).expect("merge");
+    assert_eq!(read_u32(&st_buf, "merge status"), 0);
+    let got = floats(&out_buf.read("out"));
+    let mut max_diff = 0.0f64;
+    for g in 0..gqa {
+        let mut ms = Vec::with_capacity(total_parts);
+        let mut ls = Vec::with_capacity(total_parts);
+        let mut vs = Vec::with_capacity(total_parts * hd);
+        for page in 0..n_pages {
+            for s in 0..n_splits {
+                let off = (page * gqa + g) * n_splits + s;
+                ms.push(in_m[off]);
+                ls.push(in_l[off]);
+                vs.extend_from_slice(&in_v[off * hd..(off + 1) * hd]);
+            }
+        }
+        let want = merge_splits(&ms, &ls, &vs, hd, f64::from(sink));
+        for d in 0..hd {
+            max_diff = max_diff.max((f64::from(got[g * hd + d]) - want[d]).abs());
+        }
+    }
+    assert!(max_diff < 1e-5, "merge max_diff={max_diff}");
+
+    // All-empty with -INFINITY sink writes finite zeros with status == 0.
+    let empty_m = Padded::new(&rig.ctx, &f32_bytes(&vec![f32::NEG_INFINITY; gqa * 4]), 0);
+    let empty_l = Padded::new(&rig.ctx, &f32_bytes(&vec![0.0f32; gqa * 4]), 0);
+    let empty_v = Padded::new(&rig.ctx, &f32_bytes(&vec![f32::NAN; gqa * 4 * hd]), 0);
+    let empty_out = Padded::new(&rig.ctx, &f32_bytes(&vec![1.0f32; gqa * hd]), 0);
+    let empty_st = Padded::new(&rig.ctx, &u32_bytes(&[0]), 0);
+    rig.ctx
+        .derived_k2v1_merge(DerivedK2v1MergeCall {
+            in_m: empty_m.all(),
+            in_l: empty_l.all(),
+            in_v: empty_v.all(),
+            out: empty_out.all(),
+            status: empty_st.all(),
+            shape: DerivedK2v1MergeShape {
+                head_dim: hd,
+                gqa_group: gqa,
+                n_pages: 1,
+                n_splits: 4,
+                sink_logit: f32::NEG_INFINITY,
+            },
+        })
+        .expect("all-empty merge");
+    assert_eq!(read_u32(&empty_st, "empty status"), 0);
+    assert!(
+        floats(&empty_out.read("empty out"))
+            .iter()
+            .all(|&v| v == 0.0)
+    );
+
+    // Poisoned active split (s=1, head 0) sets status |= 4 and leaves head 0's output untouched.
+    let mut bad_l = in_l.clone();
+    assert!(bad_l[1] > 0.0, "s=1 must be an active split");
+    bad_l[1] = f32::NAN;
+    let bad_l_buf = Padded::new(&rig.ctx, &f32_bytes(&bad_l), 0);
+    let keep_out = Padded::new(&rig.ctx, &f32_bytes(&vec![7.0f32; gqa * hd]), 0);
+    let bad_st = Padded::new(&rig.ctx, &u32_bytes(&[0]), 0);
+    rig.ctx
+        .derived_k2v1_merge(DerivedK2v1MergeCall {
+            in_m: m_buf.all(),
+            in_l: bad_l_buf.all(),
+            in_v: v_buf.all(),
+            out: keep_out.all(),
+            status: bad_st.all(),
+            shape: call.shape,
+        })
+        .expect("bad_l merge");
+    assert_eq!(read_u32(&bad_st, "bad_l status"), 4);
+    assert!(
+        floats(&keep_out.read("keep out"))[..hd]
+            .iter()
+            .all(|&v| v == 7.0)
+    );
+
+    // Poisoned active in_v (s=1, head 0) sets status |= 4 and leaves head 0's output untouched.
+    let mut bad_v = in_v.clone();
+    bad_v[hd + 3] = f32::NAN;
+    let bad_v_buf = Padded::new(&rig.ctx, &f32_bytes(&bad_v), 0);
+    let keep_v_out = Padded::new(&rig.ctx, &f32_bytes(&vec![9.0f32; gqa * hd]), 0);
+    let bad_v_st = Padded::new(&rig.ctx, &u32_bytes(&[0]), 0);
+    rig.ctx
+        .derived_k2v1_merge(DerivedK2v1MergeCall {
+            in_m: m_buf.all(),
+            in_l: l_buf.all(),
+            in_v: bad_v_buf.all(),
+            out: keep_v_out.all(),
+            status: bad_v_st.all(),
+            shape: call.shape,
+        })
+        .expect("bad_v merge");
+    assert_eq!(read_u32(&bad_v_st, "bad_v status"), 4);
+    assert!(
+        floats(&keep_v_out.read("keep_v out"))[..hd]
+            .iter()
+            .all(|&v| v == 9.0)
+    );
+
+    // Host wrapper refusals: NaN sink, +inf sink, overlapping output.
+    let mut bad_sink = call;
+    bad_sink.shape.sink_logit = f32::NAN;
+    assert!(rig.ctx.derived_k2v1_merge(bad_sink).is_err());
+    bad_sink.shape.sink_logit = f32::INFINITY;
+    assert!(rig.ctx.derived_k2v1_merge(bad_sink).is_err());
+    let mut overlap = call;
+    overlap.out = v_buf.range(0, gqa * hd * 4);
+    assert!(rig.ctx.derived_k2v1_merge(overlap).is_err());
+}
+
+#[test]
+#[ignore = "Metal GPU microbenchmark: gqa + merge end-to-end latency on 8192-row K2V1 page"]
+fn bench_metal_derived_k2v1_gqa_merged_8192() {
+    let rig = Rig::new();
+    let (hd, rows, gqa) = (256usize, 8192usize, 8usize);
+    let tenant = [0x61u8; 32];
+    let k_data = synth(rows * hd, 0x91);
+    let v_data = synth(rows * hd, 0x92);
+    let mk = mixed_metric(hd, 0x93);
+    let mv = mixed_metric(hd, 0x94);
+    let mut store = DerivedStore::new(
+        Arc::new(Quota::new(0, 256 << 20)),
+        tenant,
+        CodecConfig {
+            chunk_rows: rows,
+            ..CodecConfig::k2v1()
+        },
+    );
+    let k_id = store
+        .fit(
+            PageKey {
+                tenant,
+                slot: 0,
+                visit: 0,
+                kv_head: 0,
+                plane: Plane::Key,
+                first_row: 0,
+                rows,
+            },
+            PlaneView {
+                floats: &k_data,
+                stride: hd,
+                row_width: hd,
+            },
+            rows,
+            &mk,
+        )
+        .expect("fit k");
+    let v_id = store
+        .fit(
+            PageKey {
+                tenant,
+                slot: 0,
+                visit: 0,
+                kv_head: 0,
+                plane: Plane::Value,
+                first_row: 0,
+                rows,
+            },
+            PlaneView {
+                floats: &v_data,
+                stride: hd,
+                row_width: hd,
+            },
+            rows,
+            &mv,
+        )
+        .expect("fit v");
+    let kp = store.get(&k_id).expect("get k");
+    let vp = store.get(&v_id).expect("get v");
+    let (k_inv8, k_aux) = kp.table_words();
+    let (v_inv8, v_aux) = vp.table_words();
+    let q_data = synth(gqa * hd, 0x95);
+    let q_buf = Padded::new(&rig.ctx, &f32_bytes(&q_data), 0);
+    let kp_buf = Padded::new(&rig.ctx, &u32_bytes(kp.packed_rows()), 0);
+    let ki_buf = Padded::new(&rig.ctx, &i8_bytes(k_inv8), 0);
+    let ka_buf = Padded::new(&rig.ctx, &f32_bytes(k_aux), 0);
+    let vp_buf = Padded::new(&rig.ctx, &u32_bytes(vp.packed_rows()), 0);
+    let vi_buf = Padded::new(&rig.ctx, &i8_bytes(v_inv8), 0);
+    let va_buf = Padded::new(&rig.ctx, &f32_bytes(v_aux), 0);
+    let max_sp = 64usize;
+    let om_buf = Padded::new(&rig.ctx, &vec![0u8; gqa * max_sp * 4], 0);
+    let ol_buf = Padded::new(&rig.ctx, &vec![0u8; gqa * max_sp * 4], 0);
+    let ov_buf = Padded::new(&rig.ctx, &vec![0u8; gqa * max_sp * hd * 4], 0);
+    let out_buf = Padded::new(&rig.ctx, &vec![0u8; gqa * hd * 4], 0);
+    let st_buf = Padded::new(&rig.ctx, &u32_bytes(&[0]), 0);
+    let scale = (hd as f32).sqrt().recip();
+    for splits in [16usize, 24, 32, 48, 64] {
+        let tile_g = recommended_tile_g(splits);
+        let gqa_call = DerivedK2v1GqaCall {
+            q: q_buf.all(),
+            k_packed: kp_buf.all(),
+            k_inv8: ki_buf.all(),
+            k_aux: ka_buf.all(),
+            v_packed: vp_buf.all(),
+            v_inv8: vi_buf.all(),
+            v_aux: va_buf.all(),
+            out_m: om_buf.range(0, gqa * splits * 4),
+            out_l: ol_buf.range(0, gqa * splits * 4),
+            out_v: ov_buf.range(0, gqa * splits * hd * 4),
+            status: st_buf.all(),
+            shape: DerivedK2v1GqaShape {
+                head_dim: hd,
+                rows,
+                k_row_words: kp.row_words(),
+                v_row_words: vp.row_words(),
+                n_splits: splits,
+                gqa_group: gqa,
+                scale,
+            },
+        };
+        let merge_call = DerivedK2v1MergeCall {
+            in_m: om_buf.range(0, gqa * splits * 4),
+            in_l: ol_buf.range(0, gqa * splits * 4),
+            in_v: ov_buf.range(0, gqa * splits * hd * 4),
+            out: out_buf.all(),
+            status: st_buf.all(),
+            shape: DerivedK2v1MergeShape {
+                head_dim: hd,
+                gqa_group: gqa,
+                n_pages: 1,
+                n_splits: splits,
+                sink_logit: 0.0,
+            },
+        };
+        let _ = rig
+            .ctx
+            .derived_k2v1_attn_gqa_timed(gqa_call, tile_g, 4)
+            .expect("wa");
+        let attn_us = (rig
+            .ctx
+            .derived_k2v1_attn_gqa_timed(gqa_call, tile_g, 32)
+            .expect("ta") as f64
+            / 1e3)
+            / 32.0;
+        let _ = rig
+            .ctx
+            .derived_k2v1_attn_gqa_merged_timed(gqa_call, tile_g, merge_call, 4)
+            .expect("wm");
+        let merged_us = (rig
+            .ctx
+            .derived_k2v1_attn_gqa_merged_timed(gqa_call, tile_g, merge_call, 32)
+            .expect("tm") as f64
+            / 1e3)
+            / 32.0;
+        eprintln!(
+            "METAL_GQA_MERGED splits={splits:3} tile_g={tile_g} attn={attn_us:6.2}us attn+merge={merged_us:6.2}us merge_oh={:5.2}us",
+            merged_us - attn_us
         );
     }
 }

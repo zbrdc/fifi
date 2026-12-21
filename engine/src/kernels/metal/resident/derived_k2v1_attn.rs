@@ -26,12 +26,49 @@ const KERNEL: &str = "derived_k2v1_attn";
 const KERNEL_GQA2: &str = "derived_k2v1_attn_gqa2";
 const KERNEL_GQA4: &str = "derived_k2v1_attn_gqa4";
 const KERNEL_GQA8: &str = "derived_k2v1_attn_gqa8";
+const KERNEL_MERGE: &str = "derived_k2v1_merge";
 
 pub(crate) const MIN_HEAD_DIM: usize = 32;
 pub(crate) const MAX_HEAD_DIM: usize = 256;
 pub(crate) const MAX_SPLITS: usize = 256;
 pub(crate) const MAX_GQA_GROUP: usize = 16;
 const THREADS: usize = 256;
+
+/// Selects the measured optimal `tile_g` for grouped-query `derived_k2v1_attn_gqa` on Apple
+/// Silicon (`2` for `n_splits <= 24`, `4` for `n_splits >= 32`).
+pub(crate) fn recommended_tile_g(n_splits: usize) -> usize {
+    if n_splits <= 24 { 2 } else { 4 }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DerivedK2v1MergeShape {
+    pub(crate) head_dim: usize,
+    pub(crate) gqa_group: usize,
+    pub(crate) n_pages: usize,
+    pub(crate) n_splits: usize,
+    pub(crate) sink_logit: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DerivedK2v1MergeCall<'b> {
+    pub(crate) in_m: DeviceRange<'b>,
+    pub(crate) in_l: DeviceRange<'b>,
+    pub(crate) in_v: DeviceRange<'b>,
+    pub(crate) out: DeviceRange<'b>,
+    pub(crate) status: DeviceRange<'b>,
+    pub(crate) shape: DerivedK2v1MergeShape,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DerivedK2v1MergeParams {
+    head_dim: u32,
+    gqa_group: u32,
+    n_pages: u32,
+    n_splits: u32,
+    sink_logit: f32,
+}
+const _: () = assert!(std::mem::size_of::<DerivedK2v1MergeParams>() == 20);
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DerivedK2v1GqaShape {
@@ -171,6 +208,34 @@ impl MetalContext {
         }
         frame.drain()
     }
+
+    /// Reduces `[n_pages][gqa_group][n_splits]` `(out_m, out_l, out_v)` partials into normalized
+    /// `[gqa_group][head_dim]` outputs on Metal.
+    pub(crate) fn derived_k2v1_merge(
+        &self,
+        call: DerivedK2v1MergeCall<'_>,
+    ) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.derived_k2v1_merge(call)?;
+        frame.drain().map(|_| ())
+    }
+
+    /// Runs `repeats` back-to-back `gqa + merge` pairs in one command buffer and returns GPU ns.
+    #[cfg(test)]
+    pub(crate) fn derived_k2v1_attn_gqa_merged_timed(
+        &self,
+        attn: DerivedK2v1GqaCall<'_>,
+        tile_g: usize,
+        merge: DerivedK2v1MergeCall<'_>,
+        repeats: usize,
+    ) -> Result<u64, EngError> {
+        let mut frame = self.frame_of(repeats * 2);
+        for _ in 0..repeats {
+            frame.derived_k2v1_attn_gqa(attn, tile_g)?;
+            frame.derived_k2v1_merge(merge)?;
+        }
+        frame.drain()
+    }
 }
 
 impl Frame {
@@ -218,6 +283,100 @@ impl Frame {
         let grid: Grid = [p.n_splits as usize * THREADS, g_tiles, 1];
         self.encode(&kernel, &bindings, &bytes, grid, [THREADS, 1, 1], 1)
     }
+
+    /// Encodes one multi-page/multi-split online-softmax merge dispatch into the frame.
+    pub(crate) fn derived_k2v1_merge(
+        &mut self,
+        call: DerivedK2v1MergeCall<'_>,
+    ) -> Result<(), EngError> {
+        let shared = self.shared();
+        let (bindings, p) = plan_merge_call(shared, &call)?;
+        let kernel = shared.kernel(KERNEL_MERGE, SOURCE)?;
+        let mut bytes = [0u8; 20];
+        bytes[0..4].copy_from_slice(&p.head_dim.to_le_bytes());
+        bytes[4..8].copy_from_slice(&p.gqa_group.to_le_bytes());
+        bytes[8..12].copy_from_slice(&p.n_pages.to_le_bytes());
+        bytes[12..16].copy_from_slice(&p.n_splits.to_le_bytes());
+        bytes[16..20].copy_from_slice(&p.sink_logit.to_le_bytes());
+        let grid: Grid = [p.gqa_group as usize * THREADS, 1, 1];
+        self.encode(&kernel, &bindings, &bytes, grid, [THREADS, 1, 1], 1)
+    }
+}
+
+fn plan_merge_call(
+    shared: &Shared,
+    call: &DerivedK2v1MergeCall<'_>,
+) -> Result<([Binding; 5], DerivedK2v1MergeParams), EngError> {
+    let s = call.shape;
+    if !s.head_dim.is_multiple_of(MIN_HEAD_DIM)
+        || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&s.head_dim)
+        || !(1..=MAX_GQA_GROUP).contains(&s.gqa_group)
+        || s.n_pages == 0
+        || s.n_splits == 0
+        || s.sink_logit.is_nan()
+        || s.sink_logit == f32::INFINITY
+    {
+        return Err(rule("invalid derived_k2v1_merge shape"));
+    }
+    let total_parts = s
+        .n_pages
+        .checked_mul(s.n_splits)
+        .ok_or_else(|| rule("merge part count overflow"))?;
+    let _ = to_u32(total_parts)?;
+    let _ = to_u32(
+        total_parts
+            .checked_mul(s.gqa_group)
+            .ok_or_else(|| rule("merge index overflow"))?,
+    )?;
+    let m_bytes = total_parts
+        .checked_mul(s.gqa_group)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| rule("merge in_m span overflow"))?;
+    let v_bytes = m_bytes
+        .checked_mul(s.head_dim)
+        .ok_or_else(|| rule("merge in_v span overflow"))?;
+    let out_bytes = s
+        .gqa_group
+        .checked_mul(s.head_dim)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| rule("merge out span overflow"))?;
+
+    require_range(shared, "in_m", &call.in_m, m_bytes, RANGE_ALIGN)?;
+    require_range(shared, "in_l", &call.in_l, m_bytes, RANGE_ALIGN)?;
+    require_range(shared, "in_v", &call.in_v, v_bytes, RANGE_ALIGN)?;
+    require_range(shared, "out", &call.out, out_bytes, RANGE_ALIGN)?;
+    require_range(shared, "status", &call.status, 4, RANGE_ALIGN)?;
+
+    let writes = [call.out, call.status];
+    let reads = [call.in_m, call.in_l, call.in_v];
+    for (wi, w) in writes.iter().enumerate() {
+        for r in &reads {
+            if overlaps(w, r) {
+                return Err(rule("written range overlaps an input range"));
+            }
+        }
+        for w2 in &writes[wi + 1..] {
+            if overlaps(w, w2) {
+                return Err(rule("written ranges overlap"));
+            }
+        }
+    }
+    Ok((
+        [
+            call.in_m.binding(),
+            call.in_l.binding(),
+            call.in_v.binding(),
+            call.out.binding(),
+            call.status.binding(),
+        ],
+        DerivedK2v1MergeParams {
+            head_dim: to_u32(s.head_dim)?,
+            gqa_group: to_u32(s.gqa_group)?,
+            n_pages: to_u32(s.n_pages)?,
+            n_splits: to_u32(s.n_splits)?,
+            sink_logit: s.sink_logit,
+        },
+    ))
 }
 
 fn plan_gqa_call(
