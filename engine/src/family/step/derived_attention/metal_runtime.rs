@@ -1,0 +1,978 @@
+//! Metal runtime for `FIFI_KVQ_DERIVED_STATE` built over shared [`runtime_policy`],
+//! [`kvq_codec`], [`Quota`]/[`Charge`], [`optional_tenant_scope_digest`], and the landed Metal
+//! derived-KV kernels (`derived_kv_encode_pack`, `derived_exact_tail`,
+//! `derived_k2v1_attn_gqa_heads_with_mode`, `derived_k2v1_merge_combine`).
+//!
+//! Apple Silicon uses unified memory (`MTLResourceStorageModeShared`), so exact IEEE `f64`
+//! `kvq_codec::fit` runs over shared K/V cache bytes with `0 B` PCIe transfer, `derived_kv_encode_pack`
+//! encodes and packs directly into `[page_cap][hkv]` GPU buffers with zero host code mirror, and
+//! steady-state decode issues at most `3` Metal dispatches per layer across all KV heads (`2` when
+//! `sealed_pages == 0`).
+
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "staged Metal derived runtime pending MetalStepRunner + rows.rs wiring slice"
+    )
+)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use half::f16;
+
+use super::runtime_policy::{
+    DerivedRuntimeConfig, QCOV_REG_EPS, auto_exact_splits, auto_splits_batched, eligible_geometry,
+    expected_code_words, tight_part_cap_batched,
+};
+use crate::EngError;
+use crate::family::kvq_codec::{self, Table};
+use crate::family::mem::quota::{Charge, Quota};
+use crate::family::step::chunk_identity::optional_tenant_scope_digest;
+use crate::kernels::metal::resident::derived_k2v1_attn::{
+    DerivedExactTailCall, DerivedExactTailShape, DerivedK2v1GqaCall, DerivedK2v1GqaShape,
+    DerivedK2v1MergeCombineCall, DerivedK2v1MergeCombineShape, DerivedKvPackCall,
+    DerivedKvPackShape, MAX_EXACT_SPLITS, MAX_SPLITS, recommended_multipage_tile_g,
+};
+use crate::kernels::metal::{DeviceBuffer, DeviceRange, MetalContext};
+
+fn bad(what: &str) -> EngError {
+    EngError::BadRequest(format!("metal derived runtime: {what}"))
+}
+
+fn identity_metric(hd: usize) -> Vec<f64> {
+    let mut m = vec![0.0f64; hd * hd];
+    for i in 0..hd {
+        m[i * hd + i] = 1.0;
+    }
+    m
+}
+
+/// Adds `QCOV_REG_EPS * (trace / D) * I` to a square `f64` query Gram matrix so Cholesky stays SPD.
+pub(crate) fn regularized_qcov(q_gram: &[f64], hd: usize) -> Result<Vec<f64>, EngError> {
+    let need = hd
+        .checked_mul(hd)
+        .ok_or_else(|| bad("metric size overflow"))?;
+    if hd == 0 || q_gram.len() != need || q_gram.iter().any(|v| !v.is_finite()) {
+        return Err(bad("invalid query Gram matrix"));
+    }
+    let trace: f64 = (0..hd).map(|i| q_gram[i * hd + i]).sum();
+    let reg = f64::from(QCOV_REG_EPS) * (trace / hd as f64).max(1e-12);
+    let mut out = q_gram.to_vec();
+    for i in 0..hd {
+        out[i * hd + i] += reg;
+    }
+    Ok(out)
+}
+
+fn f32_to_le_bytes(v: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 4);
+    for &x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+fn i8_to_u8(v: &[i8]) -> Vec<u8> {
+    v.iter().map(|&x| x as u8).collect()
+}
+
+fn u16_to_le_bytes(v: &[u16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 2);
+    for &x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+fn f16_bytes_to_f32_head(raw: &[u8], rows: usize, hkv: usize, hd: usize, kvh: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(rows * hd);
+    let row_bytes = hkv * hd * 2;
+    let head_off = kvh * hd * 2;
+    for r in 0..rows {
+        let base = r * row_bytes + head_off;
+        for d in 0..hd {
+            let lo = raw[base + d * 2];
+            let hi = raw[base + d * 2 + 1];
+            out.push(f16::from_le_bytes([lo, hi]).to_f32());
+        }
+    }
+    out
+}
+
+fn grow_and_copy(
+    ctx: &MetalContext,
+    old: &DeviceBuffer,
+    new_bytes: usize,
+) -> Result<DeviceBuffer, EngError> {
+    let next = ctx.allocate(new_bytes)?;
+    let used = old.bytes().min(new_bytes);
+    if used > 0 {
+        let existing = old.read(0, used)?;
+        next.write(0, &existing)?;
+    }
+    Ok(next)
+}
+
+fn check_table_exact_bits(table: &Table, expected: u8) -> bool {
+    table.bits.iter().all(|&b| b == expected)
+}
+
+/// `[page_cap][hkv]` Metal backing for one attention slot, charged through shared [`Quota`].
+pub(crate) struct MetalDerivedSlot {
+    quota: Arc<Quota>,
+    cfg: DerivedRuntimeConfig,
+    gpu_units: usize,
+    hkv: usize,
+    gqa: usize,
+    hd: usize,
+    k_row_words: usize,
+    v_row_words: usize,
+    page_cap: usize,
+    sealed_pages: usize,
+    all_exact_k2v1: bool,
+    k_packed: DeviceBuffer,
+    k_inv8: DeviceBuffer,
+    k_aux: DeviceBuffer,
+    v_packed: DeviceBuffer,
+    v_inv8: DeviceBuffer,
+    v_aux: DeviceBuffer,
+    drv_m: DeviceBuffer,
+    drv_l: DeviceBuffer,
+    drv_v: DeviceBuffer,
+    ex_m: DeviceBuffer,
+    ex_l: DeviceBuffer,
+    ex_v: DeviceBuffer,
+    exact_splits: usize,
+    // Reusable per-seal parameter upload buffers (zero allocation churn across seals).
+    seal_mu: DeviceBuffer,
+    seal_fwd: DeviceBuffer,
+    seal_step: DeviceBuffer,
+    seal_bits: DeviceBuffer,
+    seal_perm: DeviceBuffer,
+    seal_gain_den: DeviceBuffer,
+    status: DeviceBuffer,
+    _charge: Charge,
+}
+
+impl MetalDerivedSlot {
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_backing(
+        page_cap: usize,
+        gpu_units: usize,
+        hkv: usize,
+        gqa: usize,
+        hd: usize,
+        chunk_rows: usize,
+        k_row_words: usize,
+        v_row_words: usize,
+        tile_g: usize,
+    ) -> Result<
+        (
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+        ),
+        EngError,
+    > {
+        let ph = page_cap
+            .checked_mul(hkv)
+            .ok_or_else(|| bad("page_cap * hkv overflow"))?;
+        let kp = ph
+            .checked_mul(chunk_rows)
+            .and_then(|v| v.checked_mul(k_row_words))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| bad("k_packed bytes overflow"))?;
+        let vp = ph
+            .checked_mul(chunk_rows)
+            .and_then(|v| v.checked_mul(v_row_words))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| bad("v_packed bytes overflow"))?;
+        let inv = ph
+            .checked_mul(hd)
+            .and_then(|v| v.checked_mul(hd))
+            .ok_or_else(|| bad("inv8 bytes overflow"))?;
+        let aux = ph
+            .checked_mul(3 * hd)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| bad("aux bytes overflow"))?;
+        let part_slots = tight_part_cap_batched(gpu_units, page_cap, hkv, gqa, tile_g);
+        let ml = part_slots
+            .checked_mul(4)
+            .ok_or_else(|| bad("drv ml bytes overflow"))?;
+        let dv = ml
+            .checked_mul(hd)
+            .ok_or_else(|| bad("drv out_v bytes overflow"))?;
+        let exact_splits = auto_exact_splits(gpu_units, hkv, MAX_EXACT_SPLITS);
+        let ex_ml = hkv
+            .checked_mul(gqa)
+            .and_then(|v| v.checked_mul(exact_splits))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| bad("ex ml bytes overflow"))?;
+        let ex_v = ex_ml
+            .checked_mul(hd)
+            .ok_or_else(|| bad("ex out_v bytes overflow"))?;
+        let total = kp
+            .checked_add(vp)
+            .and_then(|v| v.checked_add(inv))
+            .and_then(|v| v.checked_add(inv))
+            .and_then(|v| v.checked_add(aux))
+            .and_then(|v| v.checked_add(aux))
+            .and_then(|v| v.checked_add(ml))
+            .and_then(|v| v.checked_add(ml))
+            .and_then(|v| v.checked_add(dv))
+            .and_then(|v| v.checked_add(ex_ml))
+            .and_then(|v| v.checked_add(ex_ml))
+            .and_then(|v| v.checked_add(ex_v))
+            .ok_or_else(|| bad("slot byte total overflow"))?;
+        Ok((kp, vp, inv, aux, ml, dv, ex_ml, ex_v, total))
+    }
+
+    pub(crate) fn new(
+        ctx: &MetalContext,
+        quota: Arc<Quota>,
+        cfg: DerivedRuntimeConfig,
+        gpu_units: usize,
+        hkv: usize,
+        gqa: usize,
+        hd: usize,
+        initial_page_cap: usize,
+    ) -> Result<Self, EngError> {
+        let hq = hkv
+            .checked_mul(gqa)
+            .ok_or_else(|| bad("hkv * gqa overflow"))?;
+        if !eligible_geometry(hq, hkv, hd) {
+            return Err(bad("ineligible attention geometry for Metal derived KV"));
+        }
+        if cfg.chunk_rows == 0
+            || !(1..=8).contains(&cfg.key_bits)
+            || !(1..=8).contains(&cfg.value_bits)
+        {
+            return Err(bad("invalid DerivedRuntimeConfig codec settings"));
+        }
+        let tile_g = recommended_multipage_tile_g(hd);
+        let page_cap = initial_page_cap.max(1);
+        let k_row_words = expected_code_words(cfg.key_bits, hd);
+        let v_row_words = expected_code_words(cfg.value_bits, hd)
+            .checked_add(1)
+            .ok_or_else(|| bad("v_row_words overflow"))?;
+        let (kp, vp, inv, aux, ml, dv, ex_ml, ex_v, total) = Self::alloc_backing(
+            page_cap,
+            gpu_units.max(1),
+            hkv,
+            gqa,
+            hd,
+            cfg.chunk_rows,
+            k_row_words,
+            v_row_words,
+            tile_g,
+        )?;
+        let seal_vec = hkv * hd * 4;
+        let seal_fwd_bytes = seal_vec * hd;
+        let seal_bits_bytes = hkv * hd;
+        let seal_perm_bytes = hkv * hd * 2;
+        let seal_gd_bytes = hkv * 4;
+        let seal_total =
+            seal_vec * 2 + seal_fwd_bytes + seal_bits_bytes + seal_perm_bytes + seal_gd_bytes + 4;
+        let charge_bytes = total
+            .checked_add(seal_total)
+            .ok_or_else(|| bad("slot charge overflow"))?;
+        let charge = Charge::new(&quota, charge_bytes)?;
+        let exact_splits = auto_exact_splits(gpu_units.max(1), hkv, MAX_EXACT_SPLITS);
+        let mut cfg_eff = cfg;
+        cfg_eff.tile_g = tile_g;
+        Ok(Self {
+            quota,
+            cfg: cfg_eff,
+            gpu_units: gpu_units.max(1),
+            hkv,
+            gqa,
+            hd,
+            k_row_words,
+            v_row_words,
+            page_cap,
+            sealed_pages: 0,
+            all_exact_k2v1: cfg.key_bits == 2 && cfg.value_bits == 1,
+            k_packed: ctx.allocate(kp)?,
+            k_inv8: ctx.allocate(inv)?,
+            k_aux: ctx.allocate(aux)?,
+            v_packed: ctx.allocate(vp)?,
+            v_inv8: ctx.allocate(inv)?,
+            v_aux: ctx.allocate(aux)?,
+            drv_m: ctx.allocate(ml)?,
+            drv_l: ctx.allocate(ml)?,
+            drv_v: ctx.allocate(dv)?,
+            ex_m: ctx.allocate(ex_ml)?,
+            ex_l: ctx.allocate(ex_ml)?,
+            ex_v: ctx.allocate(ex_v)?,
+            exact_splits,
+            seal_mu: ctx.allocate(seal_vec)?,
+            seal_fwd: ctx.allocate(seal_fwd_bytes)?,
+            seal_step: ctx.allocate(seal_vec)?,
+            seal_bits: ctx.allocate(seal_bits_bytes)?,
+            seal_perm: ctx.allocate(seal_perm_bytes)?,
+            seal_gain_den: ctx.allocate(seal_gd_bytes)?,
+            status: ctx.upload(&0u32.to_le_bytes())?,
+            _charge: charge,
+        })
+    }
+
+    pub(crate) fn sealed_pages(&self) -> usize {
+        self.sealed_pages
+    }
+
+    pub(crate) fn sealed_rows(&self) -> usize {
+        self.sealed_pages.saturating_mul(self.cfg.chunk_rows)
+    }
+
+    pub(crate) fn charged_bytes(&self) -> usize {
+        self._charge.bytes()
+    }
+
+    pub(crate) fn is_exact_k2v1(&self) -> bool {
+        self.all_exact_k2v1
+    }
+
+    pub(crate) fn truncate_to_sealed_pages(&mut self, pages: usize) {
+        if pages < self.sealed_pages {
+            self.sealed_pages = pages;
+            if pages == 0 {
+                self.all_exact_k2v1 = self.cfg.key_bits == 2 && self.cfg.value_bits == 1;
+            }
+        }
+    }
+
+    fn ensure_page_cap(&mut self, ctx: &MetalContext, need_pages: usize) -> Result<(), EngError> {
+        if need_pages <= self.page_cap {
+            return Ok(());
+        }
+        let next_cap = self.page_cap.saturating_mul(2).max(need_pages);
+        let (kp, vp, inv, aux, ml, dv, ex_ml, ex_v, total) = Self::alloc_backing(
+            next_cap,
+            self.gpu_units,
+            self.hkv,
+            self.gqa,
+            self.hd,
+            self.cfg.chunk_rows,
+            self.k_row_words,
+            self.v_row_words,
+            self.cfg.tile_g,
+        )?;
+        let seal_extra = self.seal_mu.bytes()
+            + self.seal_fwd.bytes()
+            + self.seal_step.bytes()
+            + self.seal_bits.bytes()
+            + self.seal_perm.bytes()
+            + self.seal_gain_den.bytes()
+            + 4;
+        let next_charge = Charge::new(&self.quota, total.saturating_add(seal_extra))?;
+        let k_packed = grow_and_copy(ctx, &self.k_packed, kp)?;
+        let k_inv8 = grow_and_copy(ctx, &self.k_inv8, inv)?;
+        let k_aux = grow_and_copy(ctx, &self.k_aux, aux)?;
+        let v_packed = grow_and_copy(ctx, &self.v_packed, vp)?;
+        let v_inv8 = grow_and_copy(ctx, &self.v_inv8, inv)?;
+        let v_aux = grow_and_copy(ctx, &self.v_aux, aux)?;
+        let drv_m = ctx.allocate(ml)?;
+        let drv_l = ctx.allocate(ml)?;
+        let drv_v = ctx.allocate(dv)?;
+        let _ = (ex_ml, ex_v);
+        self.k_packed = k_packed;
+        self.k_inv8 = k_inv8;
+        self.k_aux = k_aux;
+        self.v_packed = v_packed;
+        self.v_inv8 = v_inv8;
+        self.v_aux = v_aux;
+        self.drv_m = drv_m;
+        self.drv_l = drv_l;
+        self.drv_v = drv_v;
+        self.page_cap = next_cap;
+        self._charge = next_charge;
+        Ok(())
+    }
+
+    fn pack_plane_gpu(
+        &self,
+        ctx: &MetalContext,
+        kv_cache: DeviceRange<'_>,
+        cache_rows: usize,
+        first_row: usize,
+        page_idx: usize,
+        is_v: bool,
+        metric_per_head: Option<&[Vec<f64>]>,
+    ) -> Result<bool, EngError> {
+        let rows = self.cfg.chunk_rows;
+        let hkv = self.hkv;
+        let hd = self.hd;
+        let row_words = if is_v {
+            self.v_row_words
+        } else {
+            self.k_row_words
+        };
+        let avg_bits = f32::from(if is_v {
+            self.cfg.value_bits
+        } else {
+            self.cfg.key_bits
+        });
+        let kv_slice_off = if self.cfg.ring_mode {
+            0
+        } else {
+            first_row
+                .checked_mul(hkv)
+                .and_then(|v| v.checked_mul(hd))
+                .and_then(|v| v.checked_mul(2))
+                .ok_or_else(|| bad("kv_cache offset overflow"))?
+        };
+        let raw_kv = if self.cfg.ring_mode {
+            let full = kv_cache
+                .buffer()
+                .read(kv_cache.offset(), cache_rows * hkv * hd * 2)?;
+            let row_bytes = hkv * hd * 2;
+            let mut linear = Vec::with_capacity(rows * row_bytes);
+            for r in 0..rows {
+                let slot_r = (first_row + r) % cache_rows;
+                let off = slot_r * row_bytes;
+                linear.extend_from_slice(&full[off..off + row_bytes]);
+            }
+            linear
+        } else {
+            kv_cache
+                .buffer()
+                .read(kv_cache.offset() + kv_slice_off, rows * hkv * hd * 2)?
+        };
+
+        let mut mu_all = Vec::with_capacity(hkv * hd);
+        let mut fwd_all = Vec::with_capacity(hkv * hd * hd);
+        let mut step_all = Vec::with_capacity(hkv * hd);
+        let mut bits_all = Vec::with_capacity(hkv * hd);
+        let mut perm_all = Vec::with_capacity(hkv * hd);
+        let mut gd_all = Vec::with_capacity(hkv);
+        let mut inv_all = Vec::with_capacity(hkv * hd * hd);
+        let mut aux_all = Vec::with_capacity(hkv * 3 * hd);
+        let id_metric = if metric_per_head.is_none() {
+            Some(identity_metric(hd))
+        } else {
+            None
+        };
+        let mut exact_plane = true;
+        let expect_bits = if is_v { 1u8 } else { 2u8 };
+
+        for kvh in 0..hkv {
+            let head_f32 = f16_bytes_to_f32_head(&raw_kv, rows, hkv, hd, kvh);
+            let metric = match metric_per_head {
+                Some(ms) => {
+                    let m = ms.get(kvh).ok_or_else(|| bad("missing per-head metric"))?;
+                    if m.len() != hd * hd {
+                        return Err(bad("per-head metric dimension mismatch"));
+                    }
+                    m.as_slice()
+                }
+                None => id_metric.as_deref().unwrap(),
+            };
+            let mut table = Table::new(hd, is_v);
+            kvq_codec::fit(&mut table, &head_f32, metric, avg_bits, is_v)
+                .map_err(|e| bad(&format!("kvq_codec::fit failed: {e}")))?;
+            if kvq_codec::pack_words(&table) > row_words {
+                return Err(bad(
+                    "fitted table requires more packed words than slot stride",
+                ));
+            }
+            exact_plane &= check_table_exact_bits(&table, expect_bits);
+            let perm = kvq_codec::pack_perm(&table);
+            let mut inv = vec![0i8; hd * hd];
+            let mut aux = vec![0.0f32; 3 * hd];
+            kvq_codec::pack_table(&table, &mut inv, &mut aux);
+            mu_all.extend_from_slice(&table.mu);
+            fwd_all.extend_from_slice(&table.fwd);
+            step_all.extend_from_slice(&table.step);
+            bits_all.extend_from_slice(&table.bits);
+            for p in perm {
+                perm_all.push(u16::try_from(p).map_err(|_| bad("perm index exceeds u16"))?);
+            }
+            gd_all.push(table.gain_den);
+            inv_all.extend_from_slice(&inv);
+            aux_all.extend_from_slice(&aux);
+        }
+
+        let tbl_off_inv = page_idx * hkv * hd * hd;
+        let tbl_off_aux = page_idx * hkv * 3 * hd * 4;
+        if is_v {
+            self.v_inv8.write(tbl_off_inv, &i8_to_u8(&inv_all))?;
+            self.v_aux.write(tbl_off_aux, &f32_to_le_bytes(&aux_all))?;
+        } else {
+            self.k_inv8.write(tbl_off_inv, &i8_to_u8(&inv_all))?;
+            self.k_aux.write(tbl_off_aux, &f32_to_le_bytes(&aux_all))?;
+        }
+        self.seal_mu.write(0, &f32_to_le_bytes(&mu_all))?;
+        self.seal_fwd.write(0, &f32_to_le_bytes(&fwd_all))?;
+        self.seal_step.write(0, &f32_to_le_bytes(&step_all))?;
+        self.seal_bits.write(0, &bits_all)?;
+        self.seal_perm.write(0, &u16_to_le_bytes(&perm_all))?;
+        if is_v {
+            self.seal_gain_den.write(0, &f32_to_le_bytes(&gd_all))?;
+        }
+        self.status.write(0, &0u32.to_le_bytes())?;
+
+        let out_bytes = hkv * rows * row_words * 4;
+        let out_off = page_idx * out_bytes;
+        let out_buf = if is_v { &self.v_packed } else { &self.k_packed };
+        ctx.derived_kv_encode_pack(DerivedKvPackCall {
+            kv_cache,
+            mu: self.seal_mu.range(0, hkv * hd * 4)?,
+            fwd: self.seal_fwd.range(0, hkv * hd * hd * 4)?,
+            step: self.seal_step.range(0, hkv * hd * 4)?,
+            bits: self.seal_bits.range(0, hkv * hd)?,
+            perm: self.seal_perm.range(0, hkv * hd * 2)?,
+            gain_den: if is_v {
+                Some(self.seal_gain_den.range(0, hkv * 4)?)
+            } else {
+                None
+            },
+            out_packed: out_buf.range(out_off, out_bytes)?,
+            status: self.status.range(0, 4)?,
+            shape: DerivedKvPackShape {
+                first_row,
+                n_rows: rows,
+                cache_rows,
+                n_kv_head: hkv,
+                head_dim: hd,
+                row_words,
+                ring_mode: self.cfg.ring_mode,
+                is_v,
+            },
+        })?;
+        let st = u32::from_le_bytes(self.status.read(0, 4)?.try_into().unwrap());
+        if st != 0 {
+            return Err(bad(&format!(
+                "derived_kv_encode_pack raised status={st} (is_v={is_v})"
+            )));
+        }
+        Ok(exact_plane)
+    }
+
+    /// Seals one `chunk_rows` page starting at `first_row = sink_exact + sealed_pages * chunk_rows`
+    /// directly from `k_cache`/`v_cache` into `[page_idx][hkv]` device buffers.
+    pub(crate) fn seal_next_page(
+        &mut self,
+        ctx: &MetalContext,
+        k_cache: DeviceRange<'_>,
+        v_cache: DeviceRange<'_>,
+        cache_rows: usize,
+        metric_per_head: Option<&[Vec<f64>]>,
+    ) -> Result<(), EngError> {
+        let first_row = self
+            .cfg
+            .sink_exact
+            .checked_add(
+                self.sealed_pages
+                    .checked_mul(self.cfg.chunk_rows)
+                    .ok_or_else(|| bad("sealed row overflow"))?,
+            )
+            .ok_or_else(|| bad("first_row overflow"))?;
+        if !self.cfg.ring_mode
+            && first_row
+                .checked_add(self.cfg.chunk_rows)
+                .is_none_or(|end| end > cache_rows)
+        {
+            return Err(bad("linear seal exceeds cache_rows"));
+        }
+        if self.cfg.ring_mode && cache_rows == 0 {
+            return Err(bad("ring seal requires cache_rows > 0"));
+        }
+        let page_idx = self.sealed_pages;
+        self.ensure_page_cap(ctx, page_idx + 1)?;
+        let exact_k = self.pack_plane_gpu(
+            ctx,
+            k_cache,
+            cache_rows,
+            first_row,
+            page_idx,
+            false,
+            metric_per_head,
+        )?;
+        let exact_v =
+            self.pack_plane_gpu(ctx, v_cache, cache_rows, first_row, page_idx, true, None)?;
+        self.sealed_pages += 1;
+        self.all_exact_k2v1 &= exact_k && exact_v;
+        Ok(())
+    }
+
+    /// Decodes one step (`m_rows == 1` with device `kv_len`, or causal prefill with `p0 >= 0`)
+    /// using at most `3` Metal dispatches (`exact_tail` + optional `gqa_heads` + `merge_combine`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode_attend(
+        &self,
+        ctx: &MetalContext,
+        q: DeviceRange<'_>,
+        k_cache: DeviceRange<'_>,
+        v_cache: DeviceRange<'_>,
+        sink_k: Option<DeviceRange<'_>>,
+        sink_v: Option<DeviceRange<'_>>,
+        kv_len: Option<DeviceRange<'_>>,
+        sinks: Option<DeviceRange<'_>>,
+        proj: Option<DeviceRange<'_>>,
+        out: DeviceRange<'_>,
+        cache_rows: usize,
+        p0: i32,
+        scale: f32,
+        head_base: usize,
+        ld: usize,
+    ) -> Result<(), EngError> {
+        let mut frame = ctx.frame();
+        let ex_ml_bytes = self.hkv * self.gqa * self.exact_splits * 4;
+        let ex_v_bytes = ex_ml_bytes * self.hd;
+        let st_range = self.status.range(0, 4)?;
+        frame.zero(&st_range)?;
+        frame.derived_exact_tail(DerivedExactTailCall {
+            q,
+            k_cache,
+            v_cache,
+            sink_k,
+            sink_v,
+            kv_len,
+            out_m: self.ex_m.range(0, ex_ml_bytes)?,
+            out_l: self.ex_l.range(0, ex_ml_bytes)?,
+            out_v: self.ex_v.range(0, ex_v_bytes)?,
+            status: st_range,
+            shape: DerivedExactTailShape {
+                head_dim: self.hd,
+                gqa_group: self.gqa,
+                n_kv_head: self.hkv,
+                cache_rows,
+                sink_exact: self.cfg.sink_exact,
+                sealed_rows: self.sealed_rows(),
+                n_splits: self.exact_splits,
+                ring_mode: self.cfg.ring_mode,
+                p0,
+                m_rows: 1,
+                scale,
+            },
+        })?;
+        let (drv_m, drv_l, drv_v, drv_splits) = if self.sealed_pages > 0 {
+            let page_heads = self.sealed_pages * self.hkv;
+            let n_splits = auto_splits_batched(
+                self.gpu_units,
+                self.sealed_pages,
+                self.hkv,
+                self.gqa,
+                self.cfg.chunk_rows,
+                self.cfg.tile_g,
+                MAX_SPLITS,
+            );
+            let ml_bytes = page_heads * self.gqa * n_splits * 4;
+            let dv_bytes = ml_bytes * self.hd;
+            let kp_bytes = page_heads * self.cfg.chunk_rows * self.k_row_words * 4;
+            let vp_bytes = page_heads * self.cfg.chunk_rows * self.v_row_words * 4;
+            let inv_bytes = page_heads * self.hd * self.hd;
+            let aux_bytes = page_heads * 3 * self.hd * 4;
+            let dm = self.drv_m.range(0, ml_bytes)?;
+            let dl = self.drv_l.range(0, ml_bytes)?;
+            let dv = self.drv_v.range(0, dv_bytes)?;
+            frame.derived_k2v1_attn_gqa_heads_with_mode(
+                DerivedK2v1GqaCall {
+                    q,
+                    k_packed: self.k_packed.range(0, kp_bytes)?,
+                    k_inv8: self.k_inv8.range(0, inv_bytes)?,
+                    k_aux: self.k_aux.range(0, aux_bytes)?,
+                    v_packed: self.v_packed.range(0, vp_bytes)?,
+                    v_inv8: self.v_inv8.range(0, inv_bytes)?,
+                    v_aux: self.v_aux.range(0, aux_bytes)?,
+                    out_m: dm,
+                    out_l: dl,
+                    out_v: dv,
+                    status: st_range,
+                    shape: DerivedK2v1GqaShape {
+                        head_dim: self.hd,
+                        rows: self.cfg.chunk_rows,
+                        k_row_words: self.k_row_words,
+                        v_row_words: self.v_row_words,
+                        n_splits,
+                        gqa_group: self.gqa,
+                        scale,
+                    },
+                },
+                self.cfg.tile_g,
+                self.sealed_pages,
+                self.hkv,
+                false,
+                self.all_exact_k2v1,
+            )?;
+            (Some(dm), Some(dl), Some(dv), n_splits)
+        } else {
+            (None, None, None, 0)
+        };
+        frame.derived_k2v1_merge_combine(DerivedK2v1MergeCombineCall {
+            drv_m,
+            drv_l,
+            drv_v,
+            ex_m: self.ex_m.range(0, ex_ml_bytes)?,
+            ex_l: self.ex_l.range(0, ex_ml_bytes)?,
+            ex_v: self.ex_v.range(0, ex_v_bytes)?,
+            sinks,
+            proj,
+            out,
+            status: st_range,
+            shape: DerivedK2v1MergeCombineShape {
+                head_dim: self.hd,
+                gqa_group: self.gqa,
+                n_pages: self.sealed_pages,
+                n_splits: drv_splits,
+                exact_splits: self.exact_splits,
+                head_base,
+                ld,
+                n_kv_head: self.hkv,
+                m_rows: 1,
+            },
+        })?;
+        frame.drain()?;
+        Ok(())
+    }
+
+    pub(crate) fn read_status(&self) -> Result<u32, EngError> {
+        Ok(u32::from_le_bytes(
+            self.status.read(0, 4)?.try_into().unwrap(),
+        ))
+    }
+}
+
+/// Multi-tenant, multi-slot registry over [`MetalDerivedSlot`] keyed by
+/// `(optional_tenant_scope_digest, slot)`.
+pub(crate) struct MetalDerivedRuntime {
+    quota: Arc<Quota>,
+    cfg: DerivedRuntimeConfig,
+    gpu_units: usize,
+    slots: BTreeMap<([u8; 32], usize), MetalDerivedSlot>,
+}
+
+impl MetalDerivedRuntime {
+    pub(crate) fn new(quota: Arc<Quota>, cfg: DerivedRuntimeConfig, gpu_units: usize) -> Self {
+        Self {
+            quota,
+            cfg,
+            gpu_units: gpu_units.max(1),
+            slots: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn get_or_create_slot(
+        &mut self,
+        ctx: &MetalContext,
+        tenant_scope: Option<&str>,
+        slot: usize,
+        hkv: usize,
+        gqa: usize,
+        hd: usize,
+        initial_page_cap: usize,
+    ) -> Result<&mut MetalDerivedSlot, EngError> {
+        let key = (optional_tenant_scope_digest(tenant_scope), slot);
+        if !self.slots.contains_key(&key) {
+            let s = MetalDerivedSlot::new(
+                ctx,
+                Arc::clone(&self.quota),
+                self.cfg,
+                self.gpu_units,
+                hkv,
+                gqa,
+                hd,
+                initial_page_cap,
+            )?;
+            self.slots.insert(key, s);
+        }
+        Ok(self.slots.get_mut(&key).unwrap())
+    }
+
+    pub(crate) fn clear_tenant(&mut self, tenant_scope: Option<&str>) {
+        let digest = optional_tenant_scope_digest(tenant_scope);
+        self.slots.retain(|(t, _), _| *t != digest);
+    }
+
+    pub(crate) fn active_slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub(crate) fn quota_used(&self) -> usize {
+        self.quota.used()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::family::step::derived_attention::runtime_policy::ring_rows_for_prefill;
+    use crate::kernels::metal::testkit::{f32_bytes, floats};
+
+    fn synth_f32(n: usize, seed: u32) -> Vec<f32> {
+        let mut s = seed.max(1);
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                ((s as f32) / (u32::MAX as f32)) * 2.0 - 1.0
+            })
+            .collect()
+    }
+
+    fn f32_to_f16_bytes(xs: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(xs.len() * 2);
+        for &x in xs {
+            out.extend_from_slice(&f16::from_f32(x).to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn metal_derived_runtime_seals_decodes_isolates_tenants_and_releases_quota() {
+        let ctx = MetalContext::new().expect("metal context");
+        let quota = Arc::new(Quota::new(0, 64 << 20));
+        let cfg = DerivedRuntimeConfig {
+            chunk_rows: 16,
+            key_bits: 4,
+            value_bits: 4,
+            sink_exact: 4,
+            tile_g: 4,
+            quota_bytes: 64 << 20,
+            ring_mode: false,
+        };
+        let mut rt = MetalDerivedRuntime::new(Arc::clone(&quota), cfg, 32);
+        assert_eq!(ring_rows_for_prefill(1), 8212);
+
+        for &hd in &[128usize, 256usize] {
+            let (hkv, gqa, total_rows) = (2usize, 4usize, 40usize);
+            let scale = (hd as f32).sqrt().recip();
+            let k_data = synth_f32(total_rows * hkv * hd, 0x101 + hd as u32);
+            let v_data = synth_f32(total_rows * hkv * hd, 0x202 + hd as u32);
+            let q_data = synth_f32(hkv * gqa * hd, 0x303 + hd as u32);
+            let k_buf = ctx.upload(&f32_to_f16_bytes(&k_data)).expect("k");
+            let v_buf = ctx.upload(&f32_to_f16_bytes(&v_data)).expect("v");
+            let q_buf = ctx.upload(&f32_bytes(&q_data)).expect("q");
+            let kv_len_buf = ctx
+                .upload(&(total_rows as i32).to_le_bytes())
+                .expect("kv_len");
+            let out_buf = ctx.allocate(hkv * gqa * hd * 4).expect("out");
+
+            // Tenant A: 0-page exact path first, then seal 2 pages (forces page_cap 1 -> 2 growth).
+            let slot_a = rt
+                .get_or_create_slot(&ctx, Some("tenant-a"), 0, hkv, gqa, hd, 1)
+                .expect("slot_a");
+            slot_a
+                .decode_attend(
+                    &ctx,
+                    q_buf.range(0, q_buf.bytes()).unwrap(),
+                    k_buf.range(0, k_buf.bytes()).unwrap(),
+                    v_buf.range(0, v_buf.bytes()).unwrap(),
+                    None,
+                    None,
+                    Some(kv_len_buf.range(0, 4).unwrap()),
+                    None,
+                    None,
+                    out_buf.range(0, out_buf.bytes()).unwrap(),
+                    total_rows,
+                    -1,
+                    scale,
+                    0,
+                    hkv * gqa * hd,
+                )
+                .expect("0-page decode");
+            assert_eq!(slot_a.read_status().unwrap(), 0);
+            let exact_out = floats(&out_buf.read(0, out_buf.bytes()).unwrap());
+            assert!(exact_out.iter().all(|v| v.is_finite()));
+
+            slot_a
+                .seal_next_page(
+                    &ctx,
+                    k_buf.range(0, k_buf.bytes()).unwrap(),
+                    v_buf.range(0, v_buf.bytes()).unwrap(),
+                    total_rows,
+                    None,
+                )
+                .expect("seal page 0");
+            slot_a
+                .seal_next_page(
+                    &ctx,
+                    k_buf.range(0, k_buf.bytes()).unwrap(),
+                    v_buf.range(0, v_buf.bytes()).unwrap(),
+                    total_rows,
+                    None,
+                )
+                .expect("seal page 1 (grows cap)");
+            assert_eq!(slot_a.sealed_pages(), 2);
+            assert_eq!(slot_a.sealed_rows(), 32);
+
+            slot_a
+                .decode_attend(
+                    &ctx,
+                    q_buf.range(0, q_buf.bytes()).unwrap(),
+                    k_buf.range(0, k_buf.bytes()).unwrap(),
+                    v_buf.range(0, v_buf.bytes()).unwrap(),
+                    None,
+                    None,
+                    Some(kv_len_buf.range(0, 4).unwrap()),
+                    None,
+                    None,
+                    out_buf.range(0, out_buf.bytes()).unwrap(),
+                    total_rows,
+                    -1,
+                    scale,
+                    0,
+                    hkv * gqa * hd,
+                )
+                .expect("2-page decode");
+            assert_eq!(slot_a.read_status().unwrap(), 0);
+            let drv_out = floats(&out_buf.read(0, out_buf.bytes()).unwrap());
+            assert!(drv_out.iter().all(|v| v.is_finite()));
+            // Check K4V4 derived output stays closely correlated with exact FP16 attention.
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for (&a, &b) in exact_out.iter().zip(&drv_out) {
+                dot += f64::from(a) * f64::from(b);
+                na += f64::from(a) * f64::from(a);
+                nb += f64::from(b) * f64::from(b);
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt());
+            assert!(cos > 0.99, "hd={hd}: K4V4 cosine {cos:.6} below 0.99");
+
+            // Tenant B stays isolated with 0 sealed pages while Tenant A holds 2.
+            let slot_b = rt
+                .get_or_create_slot(&ctx, Some("tenant-b"), 0, hkv, gqa, hd, 1)
+                .expect("slot_b");
+            assert_eq!(slot_b.sealed_pages(), 0);
+            assert_eq!(rt.active_slots(), 2);
+            let used_both = rt.quota_used();
+            assert!(used_both > 0);
+            rt.clear_tenant(Some("tenant-a"));
+            assert_eq!(rt.active_slots(), 1);
+            assert!(rt.quota_used() < used_both);
+            rt.clear_tenant(Some("tenant-b"));
+            assert_eq!(rt.quota_used(), 0);
+        }
+    }
+
+    #[test]
+    fn metal_derived_runtime_refuses_bad_geometry_and_quota() {
+        let ctx = MetalContext::new().expect("metal context");
+        let tiny_quota = Arc::new(Quota::new(0, 1024));
+        let cfg = DerivedRuntimeConfig {
+            chunk_rows: 16,
+            key_bits: 4,
+            value_bits: 4,
+            sink_exact: 4,
+            tile_g: 4,
+            quota_bytes: 1024,
+            ring_mode: false,
+        };
+        assert!(
+            MetalDerivedSlot::new(&ctx, Arc::clone(&tiny_quota), cfg, 32, 2, 4, 128, 1).is_err()
+        );
+        assert_eq!(tiny_quota.used(), 0);
+        let ok_quota = Arc::new(Quota::new(0, 64 << 20));
+        assert!(MetalDerivedSlot::new(&ctx, ok_quota, cfg, 32, 1, 17, 128, 1).is_err());
+    }
+}
