@@ -320,7 +320,7 @@ impl Frame {
         bytes[8..12].copy_from_slice(&p.n_pages.to_le_bytes());
         bytes[12..16].copy_from_slice(&p.n_splits.to_le_bytes());
         bytes[16..20].copy_from_slice(&p.sink_logit.to_le_bytes());
-        let grid: Grid = [p.gqa_group as usize * THREADS, 1, 1];
+        let grid: Grid = [p.gqa_group as usize * THREADS, p.head_dim as usize / 32, 1];
         self.encode(&kernel, &bindings, &bytes, grid, [THREADS, 1, 1], 1)
     }
 }

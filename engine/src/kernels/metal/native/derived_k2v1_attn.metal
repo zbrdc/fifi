@@ -1051,27 +1051,32 @@ static inline uint merge_tg_any_bad(int bad, threadgroup uint *bad_lanes, uint t
 // Reduces `[n_pages][gqa_group][n_splits]` `(out_m, out_l, out_v)` partials into normalized
 // `[gqa_group][head_dim]` outputs on device (matching `AttentionPartial::finish(sink_logit)`),
 // avoiding transferring split partials back to host (`48.375x` smaller output at G=8, s=48, D=256).
+// 2-D grid `(gqa_group, head_dim / 32)` keeps all GPU cores busy at small GQA groups while 8 warps
+// per threadgroup stride `total_parts` in parallel with coalesced 128-byte lane loads over `d`.
 kernel void derived_k2v1_merge(device const float *in_m [[buffer(0)]],
                                device const float *in_l [[buffer(1)]],
                                device const float *in_v [[buffer(2)]],
                                device float *out [[buffer(3)]],
                                device atomic_uint *status [[buffer(4)]],
                                constant DerivedK2v1MergeParams &p [[buffer(5)]],
-                               uint tg_id [[threadgroup_position_in_grid]],
+                               uint2 tg_id [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]]) {
-  const uint g = tg_id;
-  if (g >= p.gqa_group) {
-    return;
-  }
+  const size_t g = (size_t)tg_id.x;
+  const size_t d_tile = (size_t)tg_id.y;
   const size_t D = (size_t)p.head_dim;
   const size_t G = (size_t)p.gqa_group;
   const size_t S = (size_t)p.n_splits;
+  if (g >= G || d_tile * 32u >= D) {
+    return;
+  }
   const size_t total_parts = (size_t)p.n_pages * S;
   const uint lane = tid & 31u;
   const uint warp = tid >> 5u;
+  const size_t d = d_tile * 32u + (size_t)lane;
 
   threadgroup float warp_m[kWarps];
   threadgroup float warp_l[kWarps];
+  threadgroup float warp_v[kWarps][32];
   threadgroup float s_w[kThreads];
   threadgroup float m_max_s;
   threadgroup float inv_l_s;
@@ -1083,7 +1088,7 @@ kernel void derived_k2v1_merge(device const float *in_m [[buffer(0)]],
   for (size_t idx = (size_t)tid; idx < total_parts; idx += (size_t)kThreads) {
     const size_t page = idx / S;
     const size_t s = idx - page * S;
-    const size_t off = (page * G + (size_t)g) * S + s;
+    const size_t off = (page * G + g) * S + s;
     const float m = in_m[off];
     const float l = in_l[off];
     if (isnan(m) || isnan(l) || m == INFINITY || !isfinite(l) || l < 0.0f ||
@@ -1116,8 +1121,8 @@ kernel void derived_k2v1_merge(device const float *in_m [[buffer(0)]],
   const float m_max = m_max_s;
 
   if (m_max == -INFINITY) {
-    if ((size_t)tid < D) {
-      out[(size_t)g * D + (size_t)tid] = 0.0f;
+    if (warp == 0u && d < D) {
+      out[g * D + d] = 0.0f;
     }
     return;
   }
@@ -1126,7 +1131,7 @@ kernel void derived_k2v1_merge(device const float *in_m [[buffer(0)]],
   for (size_t idx = (size_t)tid; idx < total_parts; idx += (size_t)kThreads) {
     const size_t page = idx / S;
     const size_t s = idx - page * S;
-    const size_t off = (page * G + (size_t)g) * S + s;
+    const size_t off = (page * G + g) * S + s;
     const float l = in_l[off];
     if (l > 0.0f) {
       l_loc += l * precise::exp(in_m[off] - m_max);
@@ -1161,7 +1166,7 @@ kernel void derived_k2v1_merge(device const float *in_m [[buffer(0)]],
     if (idx < total_parts) {
       const size_t page = idx / S;
       const size_t s = idx - page * S;
-      const size_t off = (page * G + (size_t)g) * S + s;
+      const size_t off = (page * G + g) * S + s;
       const float l = in_l[off];
       if (l > 0.0f) {
         w = precise::exp(in_m[off] - m_max);
@@ -1171,14 +1176,14 @@ kernel void derived_k2v1_merge(device const float *in_m [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const size_t rem = total_parts - base;
     const uint chunk = (rem < (size_t)kThreads) ? (uint)rem : kThreads;
-    if ((size_t)tid < D) {
-      for (uint k = 0u; k < chunk; ++k) {
+    if (d < D) {
+      for (uint k = warp; k < chunk; k += kWarps) {
         const float w_k = s_w[k];
         if (w_k > 0.0f) {
           const size_t p_idx = base + (size_t)k;
           const size_t page = p_idx / S;
           const size_t s = p_idx - page * S;
-          const size_t v_off = ((page * G + (size_t)g) * S + s) * D + (size_t)tid;
+          const size_t v_off = ((page * G + g) * S + s) * D + d;
           const float v = in_v[v_off];
           if (!isfinite(v)) {
             bad = 1;
@@ -1190,9 +1195,18 @@ kernel void derived_k2v1_merge(device const float *in_m [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  const float res = ((size_t)tid < D) ? (acc * inv_l) : 0.0f;
-  if ((size_t)tid < D && !isfinite(res)) {
-    bad = 1;
+  warp_v[warp][lane] = acc;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float res = 0.0f;
+  if (warp == 0u && d < D) {
+    float sum = 0.0f;
+    for (uint w = 0u; w < kWarps; ++w) {
+      sum += warp_v[w][lane];
+    }
+    res = sum * inv_l;
+    if (!isfinite(res)) {
+      bad = 1;
+    }
   }
   if (merge_tg_any_bad(bad, bad_lanes, tid) != 0u) {
     if (tid == 0u) {
@@ -1200,7 +1214,7 @@ kernel void derived_k2v1_merge(device const float *in_m [[buffer(0)]],
     }
     return;
   }
-  if ((size_t)tid < D) {
-    out[(size_t)g * D + (size_t)tid] = res;
+  if (warp == 0u && d < D) {
+    out[g * D + d] = res;
   }
 }

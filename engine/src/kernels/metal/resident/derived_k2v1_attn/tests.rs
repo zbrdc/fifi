@@ -1274,7 +1274,7 @@ fn metal_derived_k2v1_merge_matches_host_and_refuses_bad_inputs() {
             .all(|&v| v == 7.0)
     );
 
-    // Poisoned active in_v (s=1, head 0) sets status |= 4 and leaves head 0's output untouched.
+    // Poisoned active in_v (s=1, head 0, d=3 -> d_tile=0) sets status |= 4 and leaves tile 0 untouched.
     let mut bad_v = in_v.clone();
     bad_v[hd + 3] = f32::NAN;
     let bad_v_buf = Padded::new(&rig.ctx, &f32_bytes(&bad_v), 0);
@@ -1292,7 +1292,7 @@ fn metal_derived_k2v1_merge_matches_host_and_refuses_bad_inputs() {
         .expect("bad_v merge");
     assert_eq!(read_u32(&bad_v_st, "bad_v status"), 4);
     assert!(
-        floats(&keep_v_out.read("keep_v out"))[..hd]
+        floats(&keep_v_out.read("keep_v out"))[..32]
             .iter()
             .all(|&v| v == 9.0)
     );
@@ -1634,22 +1634,48 @@ fn bench_metal_derived_k2v1_xfamily_32k_256k() {
                 .ctx
                 .derived_k2v1_attn_gqa_multipage_merged_timed(&attns, best_tg, None, 2)
                 .expect("wa");
-            let attn_us = (rig
-                .ctx
-                .derived_k2v1_attn_gqa_multipage_merged_timed(&attns, best_tg, None, reps)
-                .expect("ta") as f64
-                / 1e3)
-                / reps as f64;
             let _ = rig
                 .ctx
                 .derived_k2v1_attn_gqa_multipage_merged_timed(&attns, best_tg, Some(merge), 2)
                 .expect("wm");
-            let total_us = (rig
+            let _ = rig
                 .ctx
-                .derived_k2v1_attn_gqa_multipage_merged_timed(&attns, best_tg, Some(merge), reps)
-                .expect("tm") as f64
-                / 1e3)
-                / reps as f64;
+                .derived_k2v1_attn_gqa_multipage_merged_timed(&[], best_tg, Some(merge), 2)
+                .expect("wmo");
+            let mut attn_trials = [0.0f64; 3];
+            let mut total_trials = [0.0f64; 3];
+            let mut merge_trials = [0.0f64; 3];
+            for t in 0..3 {
+                attn_trials[t] = (rig
+                    .ctx
+                    .derived_k2v1_attn_gqa_multipage_merged_timed(&attns, best_tg, None, reps)
+                    .expect("ta") as f64
+                    / 1e3)
+                    / reps as f64;
+                total_trials[t] = (rig
+                    .ctx
+                    .derived_k2v1_attn_gqa_multipage_merged_timed(
+                        &attns,
+                        best_tg,
+                        Some(merge),
+                        reps,
+                    )
+                    .expect("tm") as f64
+                    / 1e3)
+                    / reps as f64;
+                merge_trials[t] = (rig
+                    .ctx
+                    .derived_k2v1_attn_gqa_multipage_merged_timed(&[], best_tg, Some(merge), 16)
+                    .expect("tmo") as f64
+                    / 1e3)
+                    / 16.0;
+            }
+            attn_trials.sort_by(f64::total_cmp);
+            total_trials.sort_by(f64::total_cmp);
+            merge_trials.sort_by(f64::total_cmp);
+            let attn_us = attn_trials[1];
+            let total_us = total_trials[1];
+            let merge_us = merge_trials[1];
             assert_eq!(read_u32(&st_buf, "xf status"), 0);
             assert!(
                 floats(&out_buf.read("xf out"))
@@ -1659,8 +1685,12 @@ fn bench_metal_derived_k2v1_xfamily_32k_256k() {
             let total_phys = n_pages * page_bytes;
             let total_f16 = n_pages * f16_page;
             eprintln!(
-                "METAL_XF_CTX hd={hd:3} gqa={gqa:2} ctx={:6} p={n_pages:2} attn={attn_us:7.2}us total={total_us:7.2}us merge_oh={:6.2}us phys={:6.2}GB/s f16eq={:7.2}GB/s",
+                "METAL_XF_CTX hd={hd:3} gqa={gqa:2} ctx={:6} p={n_pages:2} attn={attn_us:7.2}us total={total_us:7.2}us(min={:.2},max={:.2}) merge_only={merge_us:6.2}us(min={:.2},max={:.2}) delta_oh={:6.2}us phys={:6.2}GB/s f16eq={:7.2}GB/s",
                 n_pages * rows,
+                total_trials[0],
+                total_trials[2],
+                merge_trials[0],
+                merge_trials[2],
                 total_us - attn_us,
                 (total_phys as f64 / 1e9) / (total_us / 1e6),
                 (total_f16 as f64 / 1e9) / (total_us / 1e6),
