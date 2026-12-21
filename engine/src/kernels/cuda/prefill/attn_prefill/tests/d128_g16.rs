@@ -727,9 +727,13 @@ fn d128_paged_q8_g8_and_g16_match_f64_and_reject_bad_blocks() {
 
     let ctx = CudaContext::new().expect("ctx");
     let stream = ctx.stream().expect("stream");
-    for (g, probe_idx) in [(2usize, 3), (4usize, 3), (8usize, 3), (16usize, 4)] {
-        let p = ctx.attn_prefill_d128_g16_probe(probe_idx).expect("probe");
-        if !p.supported {
+    for g in [2usize, 4, 8, 16] {
+        let supported =
+            crate::kernels::cuda::native::prefill::attn_prefill::attn_prefill_d128_paged_supported(
+                g as i32, true,
+            )
+            .expect("d128 paged supported query");
+        if !supported {
             continue;
         }
         let n_kv_head = D128_KV_HEADS;
@@ -820,6 +824,16 @@ fn d128_paged_q8_g8_and_g16_match_f64_and_reject_bad_blocks() {
                 max_splits: 4,
                 gate: true,
                 sinks: true,
+            },
+            CaseSpec {
+                name: "paged_multi_cta_g2",
+                m: 65,
+                p0: 260,
+                capacity: LOGICAL_BLOCKS * BLOCK_TOKENS,
+                span: CpfAttnSpan::FULL,
+                max_splits: 2,
+                gate: false,
+                sinks: false,
             },
         ];
 

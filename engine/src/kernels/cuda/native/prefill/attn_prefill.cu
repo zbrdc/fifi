@@ -929,7 +929,7 @@ bool d512_views(const inference_cuda_attn_kv_pair &views, const inference_cuda_a
 }
 
 /* What the head_dim 128 FA2 Q8 kernels read: both planes q8 with 32-value groups and no bias,
- * GQA group 8 or 16, and payload rows the 8-byte uint2 loads can address. */
+ * GQA group 2, 4, 8, or 16, and payload rows the 8-byte uint2 loads can address. */
 template <class Params>
 static bool q8_d128_fa2_views(const inference_cuda_attn_kv_pair &views, const Params &k) {
     if (k.head_dim != 128 ||

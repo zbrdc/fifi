@@ -771,7 +771,7 @@ pub(in crate::kernels::cuda) fn attn_prefill_f16_group4_supported() -> Result<bo
 }
 
 /// Whether the calling thread's current device can run the paged Q8 head_dim 128 FA2 kernel for
-/// GQA `group` (8 or 16) and `fast_signed_f16`.
+/// GQA `group` (2, 4, 8, or 16) and `fast_signed_f16`.
 pub(in crate::kernels::cuda) fn attn_prefill_d128_paged_supported(
     group: i32,
     fast_signed_f16: bool,
