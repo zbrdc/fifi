@@ -1627,3 +1627,570 @@ fn the_unabsorbed_latent_fast_kernels_match_legacy() {
         );
     }
 }
+
+fn host_rms_plain(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
+    let mean = x.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>() / x.len().max(1) as f64;
+    let scale = 1.0 / (mean + f64::from(eps)).sqrt();
+    x.iter()
+        .zip(weight)
+        .map(|(v, w)| ((f64::from(*v) * scale) as f32) * w)
+        .collect()
+}
+
+fn host_delta_rule(
+    rec: &mut [f32],
+    (q, k, v): (&[f32], &[f32], &[f32]),
+    (decay, beta): (f32, f32),
+) -> Vec<f32> {
+    let dot64 = |a: &[f32], b: &[f32]| -> f64 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| f64::from(*x) * f64::from(*y))
+            .sum()
+    };
+    let mut out = Vec::with_capacity(v.len());
+    for (row, value) in rec.chunks_mut(k.len()).zip(v) {
+        for s in row.iter_mut() {
+            *s *= decay;
+        }
+        let delta = (value - dot64(row, k) as f32) * beta;
+        for (s, key) in row.iter_mut().zip(k) {
+            *s += key * delta;
+        }
+        out.push(dot64(row, q) as f32);
+    }
+    out
+}
+
+#[test]
+fn wide_step_ops_match_host_formulas_on_device() {
+    let Some(r) = rig("block_ops wide step") else {
+        return;
+    };
+    let (hyper, dim, eps) = (3usize, 16usize, 1e-5f32);
+    let streams: Vec<f32> = (0..hyper * dim).map(|i| (i as f32) * 0.13 - 2.0).collect();
+    let read_w = [0.2f32, 0.5, 0.3];
+    let norm_w: Vec<f32> = (0..dim).map(|i| 0.5 + (i as f32) * 0.05).collect();
+    let d_streams = r.up(&streams);
+    let d_read_w = r.up(&read_w);
+    let d_norm_w = r.up(&norm_w);
+    let d_out = r.zeros(dim);
+    // hc_static_read with and without norm_w
+    r.run(
+        BlockOp::hc_static_read(
+            hyper,
+            dim,
+            eps,
+            whole(&d_streams),
+            whole(&d_read_w),
+            None,
+            whole(&d_out),
+        )
+        .unwrap(),
+    );
+    let mut mixed = vec![0.0f32; dim];
+    for (s, &w) in read_w.iter().enumerate() {
+        for d in 0..dim {
+            mixed[d] += w * streams[s * dim + d];
+        }
+    }
+    assert_close("hc_static_read unnorm", &r.read(&d_out, dim), &mixed, 1e-6);
+
+    r.run(
+        BlockOp::hc_static_read(
+            hyper,
+            dim,
+            eps,
+            whole(&d_streams),
+            whole(&d_read_w),
+            Some(whole(&d_norm_w)),
+            whole(&d_out),
+        )
+        .unwrap(),
+    );
+    let got_hc = r.read(&d_out, dim);
+    let exp_hc = host_rms_plain(&mixed, &norm_w, eps);
+    assert_close("hc_static_read normed", &got_hc, &exp_hc, 1e-6);
+
+    // clamped_relu2 (clamped + NaN propagation, plus unclamped clamp <= 0)
+    let act_in = [f32::NAN, -2.0, 0.0, 1.0, 40.0];
+    let d_act_in = r.up(&act_in);
+    let d_act_out = r.zeros(act_in.len());
+    r.run(BlockOp::clamped_relu2(act_in.len(), 16.0, whole(&d_act_in), whole(&d_act_out)).unwrap());
+    let got_act = r.read(&d_act_out, act_in.len());
+    assert!(got_act[0].is_nan());
+    let c1 = 16.0f32 * (1.0f32 / 16.0).tanh();
+    let c40 = 16.0f32 * (40.0f32 / 16.0).tanh();
+    assert_close(
+        "clamped_relu2 clamped",
+        &got_act[1..],
+        &[0.0, 0.0, c1 * c1, c40 * c40],
+        1e-6,
+    );
+    r.run(BlockOp::clamped_relu2(act_in.len(), 0.0, whole(&d_act_in), whole(&d_act_out)).unwrap());
+    let got_unclamped = r.read(&d_act_out, act_in.len());
+    assert!(got_unclamped[0].is_nan());
+    assert_close(
+        "clamped_relu2 unclamped",
+        &got_unclamped[1..],
+        &[0.0, 0.0, 1.0, 1600.0],
+        1e-6,
+    );
+
+    // layer_norm
+    let ln_b: Vec<f32> = (0..dim).map(|i| (i as f32) * -0.02).collect();
+    let d_ln_b = r.up(&ln_b);
+    let d_ln_out = r.zeros(dim);
+    r.run(
+        BlockOp::layer_norm(
+            dim,
+            1e-6,
+            whole(&d_out),
+            whole(&d_norm_w),
+            whole(&d_ln_b),
+            whole(&d_ln_out),
+        )
+        .unwrap(),
+    );
+    let got_ln = r.read(&d_ln_out, dim);
+    let mean: f64 = got_hc.iter().map(|&v| f64::from(v)).sum::<f64>() / dim as f64;
+    let var: f64 = got_hc
+        .iter()
+        .map(|&v| (f64::from(v) - mean).powi(2))
+        .sum::<f64>()
+        / dim as f64;
+    let ln_inv = 1.0 / (var + 1e-6).sqrt();
+    let exp_ln: Vec<f32> = got_hc
+        .iter()
+        .zip(norm_w.iter().zip(&ln_b))
+        .map(|(&v, (&w, &b))| (((f64::from(v) - mean) * ln_inv) as f32) * w + b)
+        .collect();
+    assert_close("layer_norm", &got_ln, &exp_ln, 1e-6);
+
+    // rms_plain, vec_add, weighted_sum_rows
+    let d_rms = r.zeros(dim);
+    r.run(BlockOp::rms_plain(dim, eps, whole(&d_ln_out), whole(&d_norm_w), whole(&d_rms)).unwrap());
+    let got_rms = r.read(&d_rms, dim);
+    let exp_rms = host_rms_plain(&got_ln, &norm_w, eps);
+    assert_close("rms_plain", &got_rms, &exp_rms, 1e-6);
+
+    let d_add = r.zeros(dim);
+    r.run(BlockOp::vec_add(dim, whole(&d_out), whole(&d_rms), whole(&d_add)).unwrap());
+    let got_add = r.read(&d_add, dim);
+    let exp_add: Vec<f32> = got_hc.iter().zip(&got_rms).map(|(a, b)| a + b).collect();
+    assert_close("vec_add", &got_add, &exp_add, 1e-6);
+
+    let rows2: Vec<f32> = got_hc.iter().chain(&got_rms).copied().collect();
+    let d_rows2 = r.up(&rows2);
+    let d_wr = r.up(&[0.25f32, 0.75]);
+    let d_ws = r.zeros(dim);
+    r.run(BlockOp::weighted_sum_rows(2, dim, whole(&d_rows2), whole(&d_wr), whole(&d_ws)).unwrap());
+    let exp_ws: Vec<f32> = got_hc
+        .iter()
+        .zip(&got_rms)
+        .map(|(a, b)| 0.25 * a + 0.75 * b)
+        .collect();
+    assert_close("weighted_sum_rows", &r.read(&d_ws, dim), &exp_ws, 1e-6);
+
+    // sigmoid_bias_route: NaN propagation + finite score-space & logit-space + bias + -0.0/+0.0 + tiebreak
+    let d_ids = r.zeros(2);
+    let d_ws2 = r.zeros(2);
+    let r_logits_nan = [0.1f32, 0.9, 0.1, f32::NAN, -0.5];
+    let r_bias_zero = [0.0f32; 5];
+    let d_rl = r.up(&r_logits_nan);
+    let d_rb = r.up(&r_bias_zero);
+    r.run(
+        BlockOp::sigmoid_bias_route(
+            5,
+            2,
+            false,
+            2.0,
+            whole(&d_rl),
+            whole(&d_rb),
+            whole(&d_ids),
+            whole(&d_ws2),
+        )
+        .unwrap(),
+    );
+    let ids: Vec<i32> = r
+        .read(&d_ids, 2)
+        .iter()
+        .map(|v| v.to_bits() as i32)
+        .collect();
+    let w_nan = r.read(&d_ws2, 2);
+    assert_eq!(ids, vec![3, 1], "NaN key must become +inf and win slot 0");
+    assert!(
+        w_nan[0].is_nan() && w_nan[1].is_nan(),
+        "NaN mass must propagate"
+    );
+
+    let r_logits = [0.0f32, -0.0, 0.5, 0.5, -1.0];
+    let r_bias = [0.0f32, 0.0, -0.2, 0.1, 2.0];
+    let d_rl2 = r.up(&r_logits);
+    let d_rb2 = r.up(&r_bias);
+    for bias_on_logits in [false, true] {
+        r.run(
+            BlockOp::sigmoid_bias_route(
+                5,
+                2,
+                bias_on_logits,
+                3.16,
+                whole(&d_rl2),
+                whole(&d_rb2),
+                whole(&d_ids),
+                whole(&d_ws2),
+            )
+            .unwrap(),
+        );
+        let got_ids: Vec<i32> = r
+            .read(&d_ids, 2)
+            .iter()
+            .map(|v| v.to_bits() as i32)
+            .collect();
+        let got_w = r.read(&d_ws2, 2);
+        let scores: Vec<f32> = r_logits.iter().map(|&v| sigmoid(v)).collect();
+        let mut rank: Vec<(i32, usize)> = (0..5)
+            .map(|e| {
+                let key = if bias_on_logits {
+                    r_logits[e] + r_bias[e]
+                } else {
+                    scores[e] + r_bias[e]
+                };
+                let bits = key.to_bits();
+                let rk = if (bits & 0x8000_0000) != 0 {
+                    (bits ^ 0x7fff_ffff) as i32
+                } else {
+                    bits as i32
+                };
+                (rk, e)
+            })
+            .collect();
+        rank.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        rank.truncate(2);
+        let mass: f32 = rank.iter().map(|&(_, e)| scores[e]).sum();
+        let exp_ids: Vec<i32> = rank.iter().map(|&(_, e)| e as i32).collect();
+        let exp_w: Vec<f32> = rank.iter().map(|&(_, e)| scores[e] / mass * 3.16).collect();
+        assert_eq!(
+            got_ids, exp_ids,
+            "route ids bias_on_logits={bias_on_logits}"
+        );
+        assert_close("route weights", &got_w, &exp_w, 1e-6);
+    }
+
+    // +0.0 ranks above -0.0; equal keys tiebreak to lower expert id.
+    // IEEE-754: (-0.0) + (+0.0) = +0.0, so pass -0.0 bias on expert 0 to keep key_f = -0.0.
+    let d_rl_zero = r.up(&[-0.0f32, 0.0, 0.0]);
+    let d_rb_zero = r.up(&[-0.0f32, 0.0, 0.0]);
+    r.run(
+        BlockOp::sigmoid_bias_route(
+            3,
+            2,
+            true,
+            1.0,
+            whole(&d_rl_zero),
+            whole(&d_rb_zero),
+            whole(&d_ids),
+            whole(&d_ws2),
+        )
+        .unwrap(),
+    );
+    let zero_ids: Vec<i32> = r
+        .read(&d_ids, 2)
+        .iter()
+        .map(|v| v.to_bits() as i32)
+        .collect();
+    assert_eq!(zero_ids, vec![1, 2], "+0.0 beats -0.0, tiebreak lower id");
+
+    // gdp_step: exact 2-step host parity for out, conv_state, rec_state, mixed (with & without decay_min)
+    for decay_min in [Some(-0.25f32), None] {
+        let (qkh, d, vh, dv, hh) = (2usize, 4usize, 2usize, 4usize, 3usize);
+        let q_dim = qkh * d;
+        let inner = vh * dv;
+        let conv_dim = q_dim + q_dim * hh + inner * hh;
+        let alpha = [0.4f32, -0.2];
+        let beta: Vec<f32> = (0..qkh * hh).map(|i| 0.2 * i as f32 - 0.4).collect();
+        let gate: Vec<f32> = (0..inner).map(|i| 0.1 * i as f32 - 0.2).collect();
+        let conv_w: Vec<f32> = (0..conv_dim * 4)
+            .map(|i| ((i % 7) as f32 - 3.0) * 0.07)
+            .collect();
+        let a_w = [-0.5f32, -0.3];
+        let dt_bias = [0.1f32, 0.2];
+        let g_norm: Vec<f32> = (0..inner).map(|i| 0.8 + 0.05 * i as f32).collect();
+        let d_g_alpha = r.up(&alpha);
+        let d_g_beta = r.up(&beta);
+        let d_g_gate = r.up(&gate);
+        let d_g_cw = r.up(&conv_w);
+        let d_g_a = r.up(&a_w);
+        let d_g_dt = r.up(&dt_bias);
+        let d_g_nw = r.up(&g_norm);
+        let d_g_cs = r.zeros(conv_dim * 3);
+        let d_g_rs = r.zeros(inner * d);
+        let d_g_out = r.zeros(inner);
+        let d_g_mix = r.zeros(conv_dim);
+
+        let mut h_cs = vec![0.0f32; conv_dim * 3];
+        let mut h_rs = vec![0.0f32; inner * d];
+        for step in 0..2usize {
+            let raw: Vec<f32> = (0..conv_dim)
+                .map(|i| (i as f32 + step as f32 * 5.0) * 0.05 - 0.3)
+                .collect();
+            let d_g_raw = r.up(&raw);
+            r.run(
+                BlockOp::gdp_step(
+                    (qkh, d, vh, dv),
+                    (4, hh),
+                    (eps, decay_min),
+                    (
+                        whole(&d_g_raw),
+                        whole(&d_g_alpha),
+                        whole(&d_g_beta),
+                        whole(&d_g_gate),
+                    ),
+                    (
+                        whole(&d_g_cw),
+                        whole(&d_g_a),
+                        whole(&d_g_dt),
+                        whole(&d_g_nw),
+                    ),
+                    (
+                        whole(&d_g_cs),
+                        whole(&d_g_rs),
+                        whole(&d_g_out),
+                        whole(&d_g_mix),
+                    ),
+                )
+                .unwrap(),
+            );
+            let mut h_mix = vec![0.0f32; conv_dim];
+            for ch in 0..conv_dim {
+                let hist = ch * 3;
+                let taps = &conv_w[ch * 4..ch * 4 + 4];
+                let v = taps[0] * h_cs[hist]
+                    + taps[1] * h_cs[hist + 1]
+                    + taps[2] * h_cs[hist + 2]
+                    + taps[3] * raw[ch];
+                h_cs[hist] = h_cs[hist + 1];
+                h_cs[hist + 1] = h_cs[hist + 2];
+                h_cs[hist + 2] = raw[ch];
+                h_mix[ch] = v * sigmoid(v);
+            }
+            let l2 = |s: &[f32]| -> Vec<f32> {
+                let sum: f32 = s.iter().map(|v| v * v).sum();
+                let inv = 1.0f32 / (sum + 1e-6).sqrt();
+                s.iter().map(|v| v * inv).collect()
+            };
+            let q_scale = 1.0f32 / (d as f32).sqrt();
+            let v_base = q_dim + q_dim * hh;
+            let zero_q = vec![0.0f32; d];
+            let mut h_out = vec![0.0f32; inner];
+            for h in 0..vh {
+                let qn: Vec<f32> = l2(&h_mix[h * d..(h + 1) * d])
+                    .into_iter()
+                    .map(|v| v * q_scale)
+                    .collect();
+                let sp = if alpha[h] + dt_bias[h] > 20.0 {
+                    alpha[h] + dt_bias[h]
+                } else {
+                    (alpha[h] + dt_bias[h]).exp().ln_1p()
+                };
+                let mut ld = a_w[h] * sp;
+                if let Some(m) = decay_min {
+                    ld = ld.max(m);
+                }
+                let decay = ld.exp();
+                let slice = &mut h_rs[h * dv * d..(h + 1) * dv * d];
+                for st in 0..hh {
+                    let qv = if st == hh - 1 { &qn[..] } else { &zero_q[..] };
+                    let kn = l2(&h_mix[q_dim + (st * qkh + h) * d..q_dim + (st * qkh + h + 1) * d]);
+                    let vv = &h_mix[v_base + (st * qkh + h) * dv..v_base + (st * qkh + h + 1) * dv];
+                    let b = sigmoid(beta[st * qkh + h]);
+                    let o = host_delta_rule(
+                        slice,
+                        (qv, &kn, vv),
+                        (if st == 0 { decay } else { 1.0 }, b),
+                    );
+                    if st == hh - 1 {
+                        for j in 0..dv {
+                            let g = gate[h * dv + j];
+                            h_out[h * dv + j] = o[j] * (g * sigmoid(g));
+                        }
+                    }
+                }
+                let norm = host_rms_plain(
+                    &h_out[h * dv..(h + 1) * dv],
+                    &g_norm[h * dv..(h + 1) * dv],
+                    eps,
+                );
+                h_out[h * dv..(h + 1) * dv].copy_from_slice(&norm);
+            }
+            assert_close("gdp mixed", &r.read(&d_g_mix, conv_dim), &h_mix, 1e-5);
+            assert_close(
+                "gdp conv_state",
+                &r.read(&d_g_cs, conv_dim * 3),
+                &h_cs,
+                1e-5,
+            );
+            assert_close("gdp rec_state", &r.read(&d_g_rs, inner * d), &h_rs, 1e-5);
+            assert_close("gdp out", &r.read(&d_g_out, inner), &h_out, 1e-5);
+        }
+    }
+
+    // dsa_attn: non-constant K/V/indexer keys verifying exact dense (<= topk) and sparse (> topk)
+    let (heads, kv_h, hd, dsa_h, dsa_hd, topk, max_ctx) =
+        (2usize, 1usize, 4usize, 2usize, 4usize, 2usize, 5usize);
+    let (attn_scale, weight_scale) = (0.5f32, 0.25f32);
+    let d_kc = r.zeros(max_ctx * kv_h * hd);
+    let d_vc = r.zeros(max_ctx * kv_h * hd);
+    let d_ic = r.zeros(max_ctx * dsa_hd);
+    let d_sc = r.zeros(max_ctx);
+    let d_sel = r.zeros(topk);
+    let d_ao = r.zeros(heads * hd);
+    let mut h_kc = Vec::<f32>::new();
+    let mut h_vc = Vec::<f32>::new();
+    let mut h_ic = Vec::<f32>::new();
+    for pos in 0..max_ctx {
+        let q: Vec<f32> = (0..heads * hd)
+            .map(|i| ((i + pos * 3) as f32 * 0.21).sin())
+            .collect();
+        let k: Vec<f32> = (0..kv_h * hd)
+            .map(|i| ((i + pos * 5) as f32 * 0.37).cos())
+            .collect();
+        let v: Vec<f32> = (0..kv_h * hd)
+            .map(|i| (pos as f32) * 0.5 + (i as f32) * 0.11 - 0.8)
+            .collect();
+        let qi: Vec<f32> = (0..dsa_h * dsa_hd)
+            .map(|i| ((i + pos) as f32 * 0.43).sin())
+            .collect();
+        let wi: Vec<f32> = (0..dsa_h).map(|i| 0.4 + 0.3 * i as f32).collect();
+        let ki: Vec<f32> = (0..dsa_hd)
+            .map(|i| ((pos * 7 + i * 2) as f32 * 0.29).cos())
+            .collect();
+        h_kc.extend_from_slice(&k);
+        h_vc.extend_from_slice(&v);
+        h_ic.extend_from_slice(&ki);
+        let d_dq = r.up(&q);
+        let d_dk = r.up(&k);
+        let d_dv = r.up(&v);
+        let d_qi = r.up(&qi);
+        let d_wi = r.up(&wi);
+        let d_ki = r.up(&ki);
+        r.run(
+            BlockOp::dsa_attn(
+                (pos, max_ctx),
+                (heads, kv_h, hd),
+                (dsa_h, dsa_hd, topk),
+                (attn_scale, weight_scale),
+                (
+                    whole(&d_dq),
+                    whole(&d_dk),
+                    whole(&d_dv),
+                    whole(&d_qi),
+                    whole(&d_wi),
+                    whole(&d_ki),
+                ),
+                (
+                    whole(&d_kc),
+                    whole(&d_vc),
+                    whole(&d_ic),
+                    whole(&d_sc),
+                    whole(&d_sel),
+                    whole(&d_ao),
+                ),
+            )
+            .unwrap(),
+        );
+        let rows = pos + 1;
+        let selected: Vec<usize> = if rows <= topk {
+            (0..rows).collect()
+        } else {
+            let mut sc: Vec<(i32, usize)> = (0..rows)
+                .map(|row| {
+                    let mut s = 0.0f32;
+                    for h in 0..dsa_h {
+                        let d: f64 = (0..dsa_hd)
+                            .map(|j| {
+                                f64::from(qi[h * dsa_hd + j]) * f64::from(h_ic[row * dsa_hd + j])
+                            })
+                            .sum();
+                        let df = d as f32;
+                        if df > 0.0 {
+                            s += (wi[h] * weight_scale) * df;
+                        }
+                    }
+                    let bits = s.to_bits();
+                    let rk = if (bits & 0x8000_0000) != 0 {
+                        (bits ^ 0x7fff_ffff) as i32
+                    } else {
+                        bits as i32
+                    };
+                    (rk, row)
+                })
+                .collect();
+            sc.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            sc.truncate(topk);
+            let mut out: Vec<usize> = sc.into_iter().map(|(_, r)| r).collect();
+            out.sort_unstable();
+            out
+        };
+        let mut exp = vec![0.0f32; heads * hd];
+        for h in 0..heads {
+            let qh = &q[h * hd..(h + 1) * hd];
+            let mut logits: Vec<f32> = selected
+                .iter()
+                .map(|&row| (0..hd).map(|j| qh[j] * h_kc[row * hd + j]).sum::<f32>() * attn_scale)
+                .collect();
+            let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0f32;
+            for l in &mut logits {
+                *l = (*l - mx).exp();
+                sum += *l;
+            }
+            for (slot, &row) in selected.iter().enumerate() {
+                let w = logits[slot] / sum;
+                for j in 0..hd {
+                    exp[h * hd + j] += w * h_vc[row * hd + j];
+                }
+            }
+        }
+        assert_close(
+            &format!("dsa_attn pos={pos}"),
+            &r.read(&d_ao, heads * hd),
+            &exp,
+            1e-5,
+        );
+    }
+
+    // Refusal tests must reject in Rust constructors with BadRequest without latching TERMINAL.
+    let err_eps = BlockOp::rms_plain(dim, 0.0, whole(&d_ln_out), whole(&d_norm_w), whole(&d_rms));
+    assert!(matches!(err_eps, Err(EngError::BadRequest(_))));
+    let err_nan =
+        BlockOp::clamped_relu2(act_in.len(), f32::NAN, whole(&d_act_in), whole(&d_act_out));
+    assert!(matches!(err_nan, Err(EngError::BadRequest(_))));
+    let err_dsa = BlockOp::dsa_attn(
+        (max_ctx, max_ctx),
+        (heads, kv_h, hd),
+        (dsa_h, dsa_hd, topk),
+        (attn_scale, weight_scale),
+        (
+            whole(&d_ao),
+            whole(&d_ao),
+            whole(&d_ao),
+            whole(&d_ic),
+            whole(&d_sc),
+            whole(&d_ic),
+        ),
+        (
+            whole(&d_kc),
+            whole(&d_vc),
+            whole(&d_ic),
+            whole(&d_sc),
+            whole(&d_sel),
+            whole(&d_ao),
+        ),
+    );
+    assert!(matches!(err_dsa, Err(EngError::BadRequest(_))));
+    assert!(
+        r.ctx.ensure_usable().is_ok(),
+        "host-side BlockOp refusals must not latch TERMINAL"
+    );
+}

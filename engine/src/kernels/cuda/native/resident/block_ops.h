@@ -101,6 +101,37 @@ extern "C" {
  *             i6 pos0; i7 k_base; i8 k_len; i9 fast_mode (0 = legacy, 1 = 2-stage ex2.approx;
  *             must remain constant across all tiles of a pass because ml stores log2-scaled
  *             maxes when fast_mode=1); f0 scale.
+ * 25 HC_STATIC_READ static wide-residual stream collapse with optional RMSNorm. p0 streams
+ *             f32 [hyper][dim]; p1 read_w f32 [hyper]; p2 norm_w f32 [dim] (optional); p3 out
+ *             f32 [dim] (W). i0 hyper (1..=16); i1 dim (1..=65536). f0 eps.
+ * 26 CLAMPED_RELU2 tanh-clamped squared ReLU (clamp <= 0 runs unclamped relu2). p0 x f32
+ *             [count]; p1 out f32 [count] (W). i0 count (1..=2^30). f0 clamp.
+ * 27 LAYER_NORM f64 mean/variance LayerNorm. p0 x f32 [dim]; p1 w f32 [dim]; p2 b f32 [dim];
+ *             p3 out f32 [dim] (W). i0 dim (1..=65536). f0 eps.
+ * 28 GDP_STEP fused single-token Gated DeltaProduct step. p0 raw f32 [conv_dim] (q|k|v);
+ *             p1 alpha f32 [qk_heads]; p2 beta_logits f32 [qk_heads * householders]; p3 gate f32
+ *             [inner]; p4 conv_w f32 [conv_dim * 4]; p5 a f32 [v_heads]; p6 dt_bias f32 [v_heads];
+ *             p7 norm_w f32 [inner]; p8 conv_state f32 [conv_dim * 3] (W); p9 rec_state f32
+ *             [v_heads * dv * d] (W); p10 out f32 [inner] (W); p11 mixed f32 [conv_dim] (W).
+ *             i0 qk_heads; i1 d; i2 v_heads; i3 dv; i4 conv_kernel (4); i5 householders (1..=8);
+ *             i6 has_decay_min (0 or 1). f0 eps; f1 decay_min.
+ * 29 DSA_ATTN fused single-token sparse GQA attention with optional DSA indexer top-k. p0 q f32
+ *             [heads * hd]; p1 k f32 [kv_heads * hd]; p2 v f32 [kv_heads * hd]; p3 q_idx f32
+ *             [dsa_heads * dsa_hd]; p4 w_idx f32 [dsa_heads]; p5 k_idx f32 [dsa_hd]; p6 k_cache
+ *             f32 [max_ctx * kv_heads * hd] (W); p7 v_cache f32 [max_ctx * kv_heads * hd] (W);
+ *             p8 idx_cache f32 [max_ctx * dsa_hd] (W); p9 scores f32 [max_ctx] (W); p10 selected
+ *             i32 [dsa_topk] (W); p11 out f32 [heads * hd] (W). i0 pos; i1 max_ctx; i2 heads;
+ *             i3 kv_heads; i4 hd; i5 dsa_heads; i6 dsa_hd; i7 dsa_topk. f0 attn_scale;
+ *             f1 weight_scale.
+ * 30 SIGMOID_BIAS_ROUTE single-token sigmoid-bias radix top-k router. p0 logits f32 [experts];
+ *             p1 bias f32 [experts]; p2 out_ids i32 [top_k] (W); p3 out_weights f32 [top_k] (W).
+ *             i0 experts (1..=2048); i1 top_k (1..=64); i2 bias_on_logits (0 or 1). f0 scale.
+ * 31 WEIGHTED_SUM_ROWS out[d] = sum_r weights[r] * rows[r * dim + d]. p0 rows f32 [count * dim];
+ *             p1 weights f32 [count]; p2 out f32 [dim] (W). i0 count (1..=64); i1 dim (1..=65536).
+ * 32 VEC_ADD  out[i] = a[i] + b[i]. p0 a f32 [count]; p1 b f32 [count]; p2 out f32 [count] (W).
+ *             i0 count (1..=2^30).
+ * 33 RMS_PLAIN out[d] = x[d] * w[d] / sqrt(mean(x^2) + eps). p0 x f32 [dim]; p1 w f32 [dim];
+ *             p2 out f32 [dim] (W). i0 dim (1..=65536). f0 eps.
  */
 enum {
     INFERENCE_CUDA_BLOCK_OP_HC_READ = 1,
@@ -122,7 +153,16 @@ enum {
     INFERENCE_CUDA_BLOCK_OP_MLA_Q_ABSORB_CHUNK = 21,
     INFERENCE_CUDA_BLOCK_OP_MLA_PROJECT_CHUNK = 22,
     INFERENCE_CUDA_BLOCK_OP_MLA_KV_EXPAND = 23,
-    INFERENCE_CUDA_BLOCK_OP_MLA_ATTN_UNABSORBED = 24
+    INFERENCE_CUDA_BLOCK_OP_MLA_ATTN_UNABSORBED = 24,
+    INFERENCE_CUDA_BLOCK_OP_HC_STATIC_READ = 25,
+    INFERENCE_CUDA_BLOCK_OP_CLAMPED_RELU2 = 26,
+    INFERENCE_CUDA_BLOCK_OP_LAYER_NORM = 27,
+    INFERENCE_CUDA_BLOCK_OP_GDP_STEP = 28,
+    INFERENCE_CUDA_BLOCK_OP_DSA_ATTN = 29,
+    INFERENCE_CUDA_BLOCK_OP_SIGMOID_BIAS_ROUTE = 30,
+    INFERENCE_CUDA_BLOCK_OP_WEIGHTED_SUM_ROWS = 31,
+    INFERENCE_CUDA_BLOCK_OP_VEC_ADD = 32,
+    INFERENCE_CUDA_BLOCK_OP_RMS_PLAIN = 33
 };
 
 typedef struct inference_cuda_block_ops_args {

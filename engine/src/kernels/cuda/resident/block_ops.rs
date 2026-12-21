@@ -634,6 +634,306 @@ impl<'b> BlockOp<'b> {
     pub(crate) fn fill(count: usize, value: f32, out: DeviceRange<'b>) -> Result<Self, EngError> {
         Ok(Self::new(15, &[count], &[value])?.write(0, out, bytes(&[count, 4])?))
     }
+
+    /// Static wide-residual stream collapse (`out[d] = sum_s read_w[s] * streams[s * dim + d]`),
+    /// optionally followed by exact `f64` RMSNorm when `norm_w` is `Some`.
+    pub(crate) fn hc_static_read(
+        hyper: usize,
+        dim: usize,
+        eps: f32,
+        streams: DeviceRange<'b>,
+        read_w: DeviceRange<'b>,
+        norm_w: Option<DeviceRange<'b>>,
+        out: DeviceRange<'b>,
+    ) -> Result<Self, EngError> {
+        if !(1..=16).contains(&hyper)
+            || !(1..=65536).contains(&dim)
+            || !eps.is_finite()
+            || eps <= 0.0
+        {
+            return Err(EngError::BadRequest(
+                "hc_static_read parameter out of bounds".into(),
+            ));
+        }
+        let mut op = Self::new(25, &[hyper, dim], &[eps])?
+            .read(0, streams, bytes(&[hyper, dim, 4])?)
+            .read(1, read_w, bytes(&[hyper, 4])?)
+            .write(3, out, bytes(&[dim, 4])?);
+        if let Some(norm_w) = norm_w {
+            op = op.read(2, norm_w, bytes(&[dim, 4])?);
+        }
+        Ok(op)
+    }
+
+    /// Tanh-clamped squared ReLU (`clamp <= 0.0` runs unclamped `relu2`). Propagates NaN
+    /// (`v > 0.0 || isnan(v)`), unlike `expert_activation::relu_squared_kernel` which suppresses NaN.
+    pub(crate) fn clamped_relu2(
+        count: usize,
+        clamp: f32,
+        x: DeviceRange<'b>,
+        out: DeviceRange<'b>,
+    ) -> Result<Self, EngError> {
+        if !(1..=(1 << 30)).contains(&count) || !clamp.is_finite() {
+            return Err(EngError::BadRequest(
+                "clamped_relu2 parameter out of bounds".into(),
+            ));
+        }
+        Ok(Self::new(26, &[count], &[clamp])?
+            .read(0, x, bytes(&[count, 4])?)
+            .write(1, out, bytes(&[count, 4])?))
+    }
+
+    /// Exact `f64` mean/variance LayerNorm.
+    pub(crate) fn layer_norm(
+        dim: usize,
+        eps: f32,
+        x: DeviceRange<'b>,
+        w: DeviceRange<'b>,
+        b: DeviceRange<'b>,
+        out: DeviceRange<'b>,
+    ) -> Result<Self, EngError> {
+        if !(1..=65536).contains(&dim) || !eps.is_finite() || eps <= 0.0 {
+            return Err(EngError::BadRequest(
+                "layer_norm parameter out of bounds".into(),
+            ));
+        }
+        Ok(Self::new(27, &[dim], &[eps])?
+            .read(0, x, bytes(&[dim, 4])?)
+            .read(1, w, bytes(&[dim, 4])?)
+            .read(2, b, bytes(&[dim, 4])?)
+            .write(3, out, bytes(&[dim, 4])?))
+    }
+
+    /// Fused single-token Gated DeltaProduct step (conv1d ring + SiLU + Householder delta rule +
+    /// output gate + per-head RMSNorm).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gdp_step(
+        (qk_heads, d, v_heads, dv): (usize, usize, usize, usize),
+        (conv_kernel, householders): (usize, usize),
+        (eps, decay_min): (f32, Option<f32>),
+        (raw, alpha, beta_logits, gate): (
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+        ),
+        (conv_w, a_w, dt_bias, norm_w): (
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+        ),
+        (conv_state, rec_state, out, mixed): (
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+        ),
+    ) -> Result<Self, EngError> {
+        let q_dim = bytes(&[qk_heads, d])?;
+        let inner = bytes(&[v_heads, dv])?;
+        let k_dim = bytes(&[q_dim, householders])?;
+        let v_dim = bytes(&[inner, householders])?;
+        let conv_dim = q_dim
+            .checked_add(k_dim)
+            .and_then(|v| v.checked_add(v_dim))
+            .ok_or_else(|| EngError::BadRequest("GDP conv_dim overflow".into()))?;
+        let (has_min, min_val) = match decay_min {
+            Some(v) => (1usize, v),
+            None => (0usize, 0.0),
+        };
+        if !(1..=128).contains(&qk_heads)
+            || v_heads != qk_heads
+            || !(1..=256).contains(&d)
+            || !(1..=256).contains(&dv)
+            || conv_kernel != 4
+            || !(1..=8).contains(&householders)
+            || !eps.is_finite()
+            || eps <= 0.0
+            || (has_min == 1 && !min_val.is_finite())
+        {
+            return Err(EngError::BadRequest(
+                "GDP parameter out of bounds or non-finite".into(),
+            ));
+        }
+        Ok(Self::new(
+            28,
+            &[qk_heads, d, v_heads, dv, conv_kernel, householders, has_min],
+            &[eps, min_val],
+        )?
+        .read(0, raw, bytes(&[conv_dim, 4])?)
+        .read(1, alpha, bytes(&[qk_heads, 4])?)
+        .read(2, beta_logits, bytes(&[qk_heads, householders, 4])?)
+        .read(3, gate, bytes(&[inner, 4])?)
+        .read(4, conv_w, bytes(&[conv_dim, conv_kernel, 4])?)
+        .read(5, a_w, bytes(&[v_heads, 4])?)
+        .read(6, dt_bias, bytes(&[v_heads, 4])?)
+        .read(7, norm_w, bytes(&[inner, 4])?)
+        .write(8, conv_state, bytes(&[conv_dim, 3, 4])?)
+        .write(9, rec_state, bytes(&[inner, d, 4])?)
+        .write(10, out, bytes(&[inner, 4])?)
+        .write(11, mixed, bytes(&[conv_dim, 4])?))
+    }
+
+    /// Fused single-token DSA sparse GQA attention (appends KV/indexer key, selects top-k when
+    /// `pos + 1 > dsa_topk`, and computes GQA softmax attention).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dsa_attn(
+        (pos, max_ctx): (usize, usize),
+        (heads, kv_heads, hd): (usize, usize, usize),
+        (dsa_heads, dsa_hd, dsa_topk): (usize, usize, usize),
+        (attn_scale, weight_scale): (f32, f32),
+        (q, k, v, q_idx, w_idx, k_idx): (
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+        ),
+        (k_cache, v_cache, idx_cache, scores, selected, out): (
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+        ),
+    ) -> Result<Self, EngError> {
+        if max_ctx == 0
+            || max_ctx > 1_048_576
+            || pos >= max_ctx
+            || heads == 0
+            || heads > 256
+            || kv_heads == 0
+            || kv_heads > 256
+            || !heads.is_multiple_of(kv_heads)
+            || hd == 0
+            || hd > 512
+            || dsa_heads == 0
+            || dsa_heads > 64
+            || dsa_hd == 0
+            || dsa_hd > 512
+            || dsa_topk == 0
+            || dsa_topk > 4096
+            || !attn_scale.is_finite()
+            || !weight_scale.is_finite()
+        {
+            return Err(EngError::BadRequest(
+                "DSA attention parameter out of bounds".into(),
+            ));
+        }
+        let q_w = bytes(&[heads, hd])?;
+        let kv_w = bytes(&[kv_heads, hd])?;
+        Ok(Self::new(
+            29,
+            &[
+                pos, max_ctx, heads, kv_heads, hd, dsa_heads, dsa_hd, dsa_topk,
+            ],
+            &[attn_scale, weight_scale],
+        )?
+        .read(0, q, bytes(&[q_w, 4])?)
+        .read(1, k, bytes(&[kv_w, 4])?)
+        .read(2, v, bytes(&[kv_w, 4])?)
+        .read(3, q_idx, bytes(&[dsa_heads, dsa_hd, 4])?)
+        .read(4, w_idx, bytes(&[dsa_heads, 4])?)
+        .read(5, k_idx, bytes(&[dsa_hd, 4])?)
+        .write(6, k_cache, bytes(&[max_ctx, kv_w, 4])?)
+        .write(7, v_cache, bytes(&[max_ctx, kv_w, 4])?)
+        .write(8, idx_cache, bytes(&[max_ctx, dsa_hd, 4])?)
+        .write(9, scores, bytes(&[max_ctx, 4])?)
+        .write(10, selected, bytes(&[dsa_topk, 4])?)
+        .write(11, out, bytes(&[q_w, 4])?))
+    }
+
+    /// Single-token flat sigmoid-bias radix top-k router (matches `f32` radix key with
+    /// `NaN -> +inf`, lower-id tiebreak, and raw unbiased mass division; distinct from Nemotron
+    /// 3.5's grouped routing and Flash-Next's multi-warp `router.cu` path).
+    pub(crate) fn sigmoid_bias_route(
+        experts: usize,
+        top_k: usize,
+        bias_on_logits: bool,
+        routed_scale: f32,
+        logits: DeviceRange<'b>,
+        bias: DeviceRange<'b>,
+        out_ids: DeviceRange<'b>,
+        out_weights: DeviceRange<'b>,
+    ) -> Result<Self, EngError> {
+        if !(1..=2048).contains(&experts)
+            || !(1..=64).contains(&top_k)
+            || top_k > experts
+            || !routed_scale.is_finite()
+        {
+            return Err(EngError::BadRequest(
+                "sigmoid_bias_route parameter out of bounds".into(),
+            ));
+        }
+        Ok(Self::new(
+            30,
+            &[experts, top_k, usize::from(bias_on_logits)],
+            &[routed_scale],
+        )?
+        .read(0, logits, bytes(&[experts, 4])?)
+        .read(1, bias, bytes(&[experts, 4])?)
+        .write(2, out_ids, bytes(&[top_k, 4])?)
+        .write(3, out_weights, bytes(&[top_k, 4])?))
+    }
+
+    /// Weighted reduction `out[d] = sum_r weights[r] * rows[r * dim + d]`.
+    pub(crate) fn weighted_sum_rows(
+        count: usize,
+        dim: usize,
+        rows: DeviceRange<'b>,
+        weights: DeviceRange<'b>,
+        out: DeviceRange<'b>,
+    ) -> Result<Self, EngError> {
+        if !(1..=64).contains(&count) || !(1..=65536).contains(&dim) {
+            return Err(EngError::BadRequest(
+                "weighted_sum_rows parameter out of bounds".into(),
+            ));
+        }
+        Ok(Self::new(31, &[count, dim], &[])?
+            .read(0, rows, bytes(&[count, dim, 4])?)
+            .read(1, weights, bytes(&[count, 4])?)
+            .write(2, out, bytes(&[dim, 4])?))
+    }
+
+    /// Elementwise vector addition `out[i] = a[i] + b[i]`.
+    pub(crate) fn vec_add(
+        count: usize,
+        a: DeviceRange<'b>,
+        b: DeviceRange<'b>,
+        out: DeviceRange<'b>,
+    ) -> Result<Self, EngError> {
+        if !(1..=(1 << 30)).contains(&count) {
+            return Err(EngError::BadRequest(
+                "vec_add parameter out of bounds".into(),
+            ));
+        }
+        Ok(Self::new(32, &[count], &[])?
+            .read(0, a, bytes(&[count, 4])?)
+            .read(1, b, bytes(&[count, 4])?)
+            .write(2, out, bytes(&[count, 4])?))
+    }
+
+    /// Exact `f64` RMSNorm (`out[d] = x[d] * w[d] / sqrt(mean(x^2) + eps)`).
+    pub(crate) fn rms_plain(
+        dim: usize,
+        eps: f32,
+        x: DeviceRange<'b>,
+        w: DeviceRange<'b>,
+        out: DeviceRange<'b>,
+    ) -> Result<Self, EngError> {
+        if !(1..=65536).contains(&dim) || !eps.is_finite() || eps <= 0.0 {
+            return Err(EngError::BadRequest(
+                "rms_plain parameter out of bounds".into(),
+            ));
+        }
+        Ok(Self::new(33, &[dim], &[eps])?
+            .read(0, x, bytes(&[dim, 4])?)
+            .read(1, w, bytes(&[dim, 4])?)
+            .write(2, out, bytes(&[dim, 4])?))
+    }
 }
 
 /// The outputs of the activation rows: q8_1 rows for the quantized matvec, f32 rows for the

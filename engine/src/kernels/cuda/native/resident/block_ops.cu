@@ -591,6 +591,389 @@ __global__ void __launch_bounds__(128) mla_project_kernel(const float *mix, cons
     }
 }
 
+/* ---- wide-residual, GDP, DSA, and sigmoid-bias routing ops (shared) ---------------- */
+
+constexpr int kWideThreads = 256;
+constexpr int kWideWarps = kWideThreads / 32;
+constexpr int kGdpThreads = 64;
+constexpr int kGdpWarps = kGdpThreads / 32;
+constexpr int kDsaThreads = 128;
+constexpr int kDsaWarps = kDsaThreads / 32;
+
+constexpr long long kDsaMaxCtx = 1048576;
+constexpr long long kDsaMaxHeads = 256;
+constexpr long long kDsaMaxHd = 512;
+constexpr long long kDsaMaxIdxHeads = 64;
+constexpr long long kDsaMaxIdxHd = 512;
+constexpr long long kDsaMaxTopK = 4096;
+
+__device__ __forceinline__ int radix_key_f32(float value) {
+    const unsigned int bits = __float_as_uint(value);
+    if ((bits & 0x80000000u) != 0u) return (int)(bits ^ 0x7fffffffu);
+    return (int)bits;
+}
+
+__global__ void hc_static_read_kernel(const float *streams, const float *read_w,
+                                      const float *norm_w, float *out, int hyper, int dim,
+                                      float eps) {
+    __shared__ double warp_sq[kWideWarps];
+    if (!norm_w) {
+        for (int d = (int)threadIdx.x; d < dim; d += (int)blockDim.x) {
+            float acc = 0.0f;
+            for (int s = 0; s < hyper; ++s) acc += read_w[s] * streams[(size_t)s * dim + d];
+            out[d] = acc;
+        }
+        return;
+    }
+    double sum = 0.0;
+    for (int d = (int)threadIdx.x; d < dim; d += (int)blockDim.x) {
+        float acc = 0.0f;
+        for (int s = 0; s < hyper; ++s) acc += read_w[s] * streams[(size_t)s * dim + d];
+        out[d] = acc;
+        sum += (double)acc * (double)acc;
+    }
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) warp_sq[warp] = sum;
+    __syncthreads();
+    double total = 0.0;
+    for (int w = 0; w < kWideWarps; ++w) total += warp_sq[w];
+    const double inv = 1.0 / sqrt(total / (double)dim + (double)eps);
+    for (int d = (int)threadIdx.x; d < dim; d += (int)blockDim.x)
+        out[d] = (float)((double)out[d] * inv) * norm_w[d];
+}
+
+__global__ void clamped_relu2_kernel(const float *x, float *out, int count, float clamp) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    float v = x[i];
+    if (clamp > 0.0f) v = clamp * tanhf(v / clamp);
+    out[i] = (v > 0.0f || isnan(v)) ? (v * v) : 0.0f;
+}
+
+__global__ void layer_norm_f64_kernel(const float *x, const float *w, const float *b, float *out,
+                                      int dim, float eps) {
+    __shared__ double warp_buf[kWideWarps];
+    double s = 0.0;
+    for (int d = (int)threadIdx.x; d < dim; d += (int)blockDim.x) s += (double)x[d];
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) warp_buf[warp] = s;
+    __syncthreads();
+    double mean = 0.0;
+    for (int i = 0; i < kWideWarps; ++i) mean += warp_buf[i];
+    mean /= (double)dim;
+    double var = 0.0;
+    for (int d = (int)threadIdx.x; d < dim; d += (int)blockDim.x) {
+        const double delta = (double)x[d] - mean;
+        var += delta * delta;
+    }
+    for (int o = 16; o > 0; o >>= 1) var += __shfl_xor_sync(0xffffffffu, var, o);
+    if (lane == 0) warp_buf[warp] = var;
+    __syncthreads();
+    double total_var = 0.0;
+    for (int i = 0; i < kWideWarps; ++i) total_var += warp_buf[i];
+    const double inv = 1.0 / sqrt(total_var / (double)dim + (double)eps);
+    for (int d = (int)threadIdx.x; d < dim; d += (int)blockDim.x)
+        out[d] = (float)(((double)x[d] - mean) * inv) * w[d] + b[d];
+}
+
+__global__ void rms_plain_kernel(const float *x, const float *w, float *out, int dim, float eps) {
+    __shared__ double warp_sq[kWideWarps];
+    double sum = 0.0;
+    for (int d = (int)threadIdx.x; d < dim; d += (int)blockDim.x) {
+        const double v = (double)x[d];
+        sum += v * v;
+    }
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) warp_sq[warp] = sum;
+    __syncthreads();
+    double total = 0.0;
+    for (int i = 0; i < kWideWarps; ++i) total += warp_sq[i];
+    const double inv = 1.0 / sqrt(total / (double)dim + (double)eps);
+    for (int d = (int)threadIdx.x; d < dim; d += (int)blockDim.x)
+        out[d] = (float)((double)x[d] * inv) * w[d];
+}
+
+__global__ void gdp_conv_kernel(const float *raw, const float *conv_w, float *conv_state,
+                                float *mixed, int conv_dim) {
+    const long long ch = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= conv_dim) return;
+    float *hist = conv_state + (size_t)ch * 3;
+    const float *taps = conv_w + (size_t)ch * 4;
+    const float x = raw[ch];
+    const float val = taps[0] * hist[0] + taps[1] * hist[1] + taps[2] * hist[2] + taps[3] * x;
+    hist[0] = hist[1];
+    hist[1] = hist[2];
+    hist[2] = x;
+    mixed[ch] = val * sigmoid_f(val);
+}
+
+/* One block per value head; thread j owns row j of rec_state[head][dv][d]. */
+__global__ void gdp_delta_kernel(const float *mixed, const float *alpha, const float *beta_logits,
+                                 const float *gate, const float *a_w, const float *dt_bias,
+                                 const float *norm_w, float *rec_state, float *out, int qk_heads,
+                                 int d, int v_heads, int dv, int householders, int has_decay_min,
+                                 float eps, float decay_min) {
+    extern __shared__ double gdp_smem_d[];
+    const int head = (int)blockIdx.x;
+    if (head >= v_heads) return;
+    const int q_dim = qk_heads * d;
+    const int v_base = q_dim + q_dim * householders;
+    /* Aligned double warp buffer at offset 0 avoids FLT_MAX overflow on cross-warp f64 sum. */
+    double *warp_buf = gdp_smem_d; /* [kGdpWarps] */
+    float *gdp_smem = (float *)(gdp_smem_d + kGdpWarps);
+    float *q_norm = gdp_smem;                    /* [d] */
+    float *k_norm = gdp_smem + d;                /* [householders * d] */
+    float *head_out = k_norm + householders * d; /* [dv] */
+    const int tid = (int)threadIdx.x;
+    if (tid == 0) {
+        const float q_scale = 1.0f / sqrtf((float)d);
+        float sq = 0.0f;
+        const float *qs = mixed + (size_t)head * d;
+        for (int i = 0; i < d; ++i) sq += qs[i] * qs[i];
+        const float qs_inv = q_scale / sqrtf(sq + 1e-6f);
+        for (int i = 0; i < d; ++i) q_norm[i] = qs[i] * qs_inv;
+        for (int st = 0; st < householders; ++st) {
+            const float *ks = mixed + q_dim + (size_t)(st * qk_heads + head) * d;
+            float ksq = 0.0f;
+            for (int i = 0; i < d; ++i) ksq += ks[i] * ks[i];
+            const float ks_inv = 1.0f / sqrtf(ksq + 1e-6f);
+            float *kd = k_norm + st * d;
+            for (int i = 0; i < d; ++i) kd[i] = ks[i] * ks_inv;
+        }
+    }
+    __syncthreads();
+    float log_decay = a_w[head] * softplus_f(alpha[head] + dt_bias[head]);
+    if (has_decay_min) log_decay = fmaxf(log_decay, decay_min);
+    const float decay = expf(log_decay);
+    for (int j = tid; j < dv; j += (int)blockDim.x) {
+        float *row = rec_state + ((size_t)head * dv + j) * d;
+        float out_j = 0.0f;
+        for (int st = 0; st < householders; ++st) {
+            const float st_decay = (st == 0) ? decay : 1.0f;
+            const float *k = k_norm + st * d;
+            const float v = mixed[v_base + (size_t)(st * qk_heads + head) * dv + j];
+            const float beta = sigmoid_f(beta_logits[st * qk_heads + head]);
+            double dot_k = 0.0;
+            for (int i = 0; i < d; ++i) {
+                const float s_val = row[i] * st_decay;
+                row[i] = s_val;
+                dot_k += (double)s_val * (double)k[i];
+            }
+            const float delta = (v - (float)dot_k) * beta;
+            for (int i = 0; i < d; ++i) row[i] += k[i] * delta;
+            if (st == householders - 1) {
+                double dot_q = 0.0;
+                for (int i = 0; i < d; ++i) dot_q += (double)row[i] * (double)q_norm[i];
+                out_j = (float)dot_q;
+            }
+        }
+        const float g = gate[head * dv + j];
+        head_out[j] = out_j * (g * sigmoid_f(g));
+    }
+    __syncthreads();
+    double sq_out = 0.0;
+    for (int j = tid; j < dv; j += (int)blockDim.x) {
+        const double v = (double)head_out[j];
+        sq_out += v * v;
+    }
+    for (int o = 16; o > 0; o >>= 1) sq_out += __shfl_xor_sync(0xffffffffu, sq_out, o);
+    const int lane = tid & 31, warp = tid >> 5;
+    if (lane == 0) warp_buf[warp] = sq_out;
+    __syncthreads();
+    double total = 0.0;
+    for (int w = 0; w < kGdpWarps; ++w) total += warp_buf[w];
+    const double inv = 1.0 / sqrt(total / (double)dv + (double)eps);
+    for (int j = tid; j < dv; j += (int)blockDim.x)
+        out[head * dv + j] = (float)((double)head_out[j] * inv) * norm_w[head * dv + j];
+}
+
+__global__ void dsa_append_kernel(const float *k, const float *v, const float *k_idx,
+                                  float *k_cache, float *v_cache, float *idx_cache, int pos,
+                                  long long kv_width, long long dsa_hd) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < kv_width) {
+        k_cache[(size_t)pos * (size_t)kv_width + (size_t)i] = k[i];
+        v_cache[(size_t)pos * (size_t)kv_width + (size_t)i] = v[i];
+    }
+    if (i < dsa_hd) idx_cache[(size_t)pos * (size_t)dsa_hd + (size_t)i] = k_idx[i];
+}
+
+__global__ void dsa_score_kernel(const float *q_idx, const float *w_idx, const float *idx_cache,
+                                 float *scores, long long rows, int dsa_heads, int dsa_hd,
+                                 float weight_scale) {
+    const long long row = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) return;
+    const float *key = idx_cache + (size_t)row * (size_t)dsa_hd;
+    float score = 0.0f;
+    for (int h = 0; h < dsa_heads; ++h) {
+        const float *qh = q_idx + (size_t)h * (size_t)dsa_hd;
+        double d = 0.0;
+        for (int i = 0; i < dsa_hd; ++i) d += (double)qh[i] * (double)key[i];
+        const float df = (float)d;
+        if (df > 0.0f) score += (w_idx[h] * weight_scale) * df;
+    }
+    scores[row] = score;
+}
+
+/* Parallel 256-thread top-k selection using exact radix_key_f32 (matches f32::total_cmp on
+ * -0.0/+0.0 and -NaN/+NaN). Marks chosen scores with -NaN (INT_MIN) to drop the inner O(k) scan. */
+__global__ void dsa_select_kernel(float *scores, int *selected, int rows, int topk) {
+    __shared__ int s_key[kWideWarps];
+    __shared__ int s_row[kWideWarps];
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    for (int k = 0; k < topk; ++k) {
+        int my_key = (int)0x80000000u; /* INT_MIN */
+        int my_row = -1;
+        for (int r = tid; r < rows; r += kWideThreads) {
+            const int key = radix_key_f32(scores[r]);
+            if (my_row < 0 || key > my_key || (key == my_key && r < my_row)) {
+                my_key = key;
+                my_row = r;
+            }
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            const int ok = __shfl_xor_sync(0xffffffffu, my_key, o);
+            const int orow = __shfl_xor_sync(0xffffffffu, my_row, o);
+            if (orow >= 0 && (my_row < 0 || ok > my_key || (ok == my_key && orow < my_row))) {
+                my_key = ok;
+                my_row = orow;
+            }
+        }
+        if (lane == 0) {
+            s_key[warp] = my_key;
+            s_row[warp] = my_row;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int best_k = s_key[0];
+            int best_r = s_row[0];
+            for (int w = 1; w < kWideWarps; ++w) {
+                const int wk = s_key[w];
+                const int wr = s_row[w];
+                if (wr >= 0 && (best_r < 0 || wk > best_k || (wk == best_k && wr < best_r))) {
+                    best_k = wk;
+                    best_r = wr;
+                }
+            }
+            selected[k] = best_r;
+            scores[best_r] = __uint_as_float(0xffffffffu); /* -NaN -> INT_MIN sentinel */
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        /* Insertion sort ascending row order for deterministic accumulation. */
+        for (int i = 1; i < topk; ++i) {
+            const int key = selected[i];
+            int j = i - 1;
+            while (j >= 0 && selected[j] > key) {
+                selected[j + 1] = selected[j];
+                --j;
+            }
+            selected[j + 1] = key;
+        }
+    }
+}
+
+__global__ void dsa_gqa_kernel(const float *q, const float *k_cache, const float *v_cache,
+                               const int *selected, float *out, int count, int use_selected,
+                               int heads, int kv_heads, int hd, float attn_scale) {
+    const int head = (int)blockIdx.x;
+    if (head >= heads) return;
+    const int tid = (int)threadIdx.x;
+    const int group = heads / kv_heads;
+    const int kv_head = head / group;
+    const size_t kv_width = (size_t)kv_heads * (size_t)hd;
+    const float *qh = q + (size_t)head * (size_t)hd;
+    __shared__ float warp_buf[kDsaWarps];
+    float m_run = -INFINITY;
+    float l_run = 0.0f;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int chunks = (hd + kDsaThreads - 1) / kDsaThreads;
+    for (int slot = 0; slot < count; ++slot) {
+        const int row = use_selected ? selected[slot] : slot;
+        const float *kh = k_cache + (size_t)row * kv_width + (size_t)kv_head * (size_t)hd;
+        float dot = 0.0f;
+        for (int i = tid; i < hd; i += kDsaThreads) dot += qh[i] * kh[i];
+        dot = warp_sum(dot);
+        const int lane = tid & 31, warp = tid >> 5;
+        if (lane == 0) warp_buf[warp] = dot;
+        __syncthreads();
+        float logit = 0.0f;
+        for (int w = 0; w < kDsaWarps; ++w) logit += warp_buf[w];
+        logit *= attn_scale;
+        const float m_new = fmaxf(m_run, logit);
+        const float alpha = (slot == 0) ? 0.0f : expf(m_run - m_new);
+        const float p = expf(logit - m_new);
+        l_run = l_run * alpha + p;
+        const float *vh = v_cache + (size_t)row * kv_width + (size_t)kv_head * (size_t)hd;
+        for (int c = 0; c < chunks && c < 4; ++c) {
+            const int d = tid + c * kDsaThreads;
+            if (d < hd) acc[c] = acc[c] * alpha + p * vh[d];
+        }
+        m_run = m_new;
+        __syncthreads();
+    }
+    const float inv_l = 1.0f / l_run;
+    for (int c = 0; c < chunks && c < 4; ++c) {
+        const int d = tid + c * kDsaThreads;
+        if (d < hd) out[(size_t)head * (size_t)hd + d] = acc[c] * inv_l;
+    }
+}
+
+__global__ void sigmoid_bias_route_kernel(const float *logits, const float *bias, int *out_ids,
+                                          float *out_weights, int experts, int top_k,
+                                          int bias_on_logits, float routed_scale) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    float mass = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        int best_key = 0;
+        int best_e = -1;
+        for (int e = 0; e < experts; ++e) {
+            bool used = false;
+            for (int p = 0; p < k; ++p) {
+                if (out_ids[p] == e) {
+                    used = true;
+                    break;
+                }
+            }
+            if (used) continue;
+            const float l = logits[e];
+            const float sc = sigmoid_f(l);
+            float key_f = bias_on_logits ? (l + bias[e]) : (sc + bias[e]);
+            if (isnan(key_f)) key_f = INFINITY;
+            const int key = radix_key_f32(key_f);
+            if (best_e < 0 || key > best_key || (key == best_key && e < best_e)) {
+                best_key = key;
+                best_e = e;
+            }
+        }
+        out_ids[k] = best_e;
+        const float sc = sigmoid_f(logits[best_e]);
+        out_weights[k] = sc;
+        mass += sc;
+    }
+    for (int k = 0; k < top_k; ++k) out_weights[k] = out_weights[k] / mass * routed_scale;
+}
+
+__global__ void weighted_sum_rows_kernel(const float *rows, const float *weights, float *out,
+                                         int count, int dim) {
+    const int d = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (d >= dim) return;
+    float acc = 0.0f;
+    for (int r = 0; r < count; ++r) acc += weights[r] * rows[(size_t)r * dim + d];
+    out[d] = acc;
+}
+
+__global__ void vec_add_kernel(const float *a, const float *b, float *out, long long count) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    out[i] = a[i] + b[i];
+}
+
 /* ---- entry ------------------------------------------------------------------------- */
 
 bool aligned(const void *p, size_t a) { return (uintptr_t)p % a == 0; }
@@ -1203,6 +1586,176 @@ extern "C" int inference_cuda_block_ops_launch_mode(const inference_cuda_block_o
             if (!slots.valid()) return INFERENCE_CUDA_INVALID_ARGUMENT;
             fill_kernel<<<(unsigned)((count + 255) / 256), 256, 0, s>>>((float *)p[0], (int)count,
                                                                        f[0]);
+            return launch_status(out_stage);
+        }
+        case INFERENCE_CUDA_BLOCK_OP_HC_STATIC_READ: {
+            const long long hyper = i[0], dim = i[1];
+            if (hyper < 1 || hyper > 16 || dim < 1 || dim > 65536 || !isfinite(f[0]) ||
+                f[0] <= 0.0f)
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
+            slots.use(0, hyper * dim * 4, false);
+            slots.use(1, hyper * 4, false);
+            slots.maybe(2, dim * 4, false);
+            slots.use(3, dim * 4, true);
+            if (!slots.valid()) return INFERENCE_CUDA_INVALID_ARGUMENT;
+            hc_static_read_kernel<<<1, kWideThreads, 0, s>>>(
+                (const float *)p[0], (const float *)p[1], (const float *)p[2], (float *)p[3],
+                (int)hyper, (int)dim, f[0]);
+            return launch_status(out_stage);
+        }
+        case INFERENCE_CUDA_BLOCK_OP_CLAMPED_RELU2: {
+            const long long count = i[0];
+            if (count < 1 || count > (1LL << 30) || !isfinite(f[0]))
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
+            slots.use(0, count * 4, false);
+            slots.use(1, count * 4, true);
+            if (!slots.valid()) return INFERENCE_CUDA_INVALID_ARGUMENT;
+            clamped_relu2_kernel<<<(unsigned)((count + 255) / 256), 256, 0, s>>>(
+                (const float *)p[0], (float *)p[1], (int)count, f[0]);
+            return launch_status(out_stage);
+        }
+        case INFERENCE_CUDA_BLOCK_OP_LAYER_NORM: {
+            const long long dim = i[0];
+            if (dim < 1 || dim > 65536 || !isfinite(f[0]) || f[0] <= 0.0f)
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
+            slots.use(0, dim * 4, false);
+            slots.use(1, dim * 4, false);
+            slots.use(2, dim * 4, false);
+            slots.use(3, dim * 4, true);
+            if (!slots.valid()) return INFERENCE_CUDA_INVALID_ARGUMENT;
+            layer_norm_f64_kernel<<<1, kWideThreads, 0, s>>>(
+                (const float *)p[0], (const float *)p[1], (const float *)p[2], (float *)p[3],
+                (int)dim, f[0]);
+            return launch_status(out_stage);
+        }
+        case INFERENCE_CUDA_BLOCK_OP_GDP_STEP: {
+            const long long qk_h = i[0], d = i[1], v_h = i[2], dv = i[3], conv_k = i[4],
+                            hh = i[5], has_min = i[6];
+            if (qk_h < 1 || qk_h > 128 || v_h != qk_h || d < 1 || d > 256 || dv < 1 || dv > 256 ||
+                conv_k != 4 || hh < 1 || hh > 8 || (has_min != 0 && has_min != 1) ||
+                !isfinite(f[0]) || f[0] <= 0.0f || (has_min && !isfinite(f[1])))
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
+            const long long q_dim = qk_h * d;
+            const long long k_dim = q_dim * hh;
+            const long long inner = v_h * dv;
+            const long long v_dim = inner * hh;
+            const long long conv_dim = q_dim + k_dim + v_dim;
+            slots.use(0, conv_dim * 4, false);
+            slots.use(1, qk_h * 4, false);
+            slots.use(2, qk_h * hh * 4, false);
+            slots.use(3, inner * 4, false);
+            slots.use(4, conv_dim * conv_k * 4, false);
+            slots.use(5, v_h * 4, false);
+            slots.use(6, v_h * 4, false);
+            slots.use(7, inner * 4, false);
+            slots.use(8, conv_dim * 3 * 4, true);
+            slots.use(9, inner * d * 4, true);
+            slots.use(10, inner * 4, true);
+            slots.use(11, conv_dim * 4, true);
+            if (!slots.valid()) return INFERENCE_CUDA_INVALID_ARGUMENT;
+            gdp_conv_kernel<<<(unsigned)((conv_dim + 255) / 256), 256, 0, s>>>(
+                (const float *)p[0], (const float *)p[4], (float *)p[8], (float *)p[11],
+                (int)conv_dim);
+            const size_t smem = (size_t)kGdpWarps * sizeof(double) +
+                                (size_t)(d + hh * d + dv) * sizeof(float);
+            gdp_delta_kernel<<<(unsigned)v_h, kGdpThreads, smem, s>>>(
+                (const float *)p[11], (const float *)p[1], (const float *)p[2],
+                (const float *)p[3], (const float *)p[5], (const float *)p[6], (const float *)p[7],
+                (float *)p[9], (float *)p[10], (int)qk_h, (int)d, (int)v_h, (int)dv, (int)hh,
+                (int)has_min, f[0], f[1]);
+            return launch_status(out_stage);
+        }
+        case INFERENCE_CUDA_BLOCK_OP_DSA_ATTN: {
+            const long long pos = i[0], max_ctx = i[1], heads = i[2], kv_h = i[3], hd = i[4],
+                            dsa_h = i[5], dsa_hd = i[6], dsa_k = i[7];
+            if (max_ctx < 1 || max_ctx > kDsaMaxCtx || pos < 0 || pos >= max_ctx || heads < 1 ||
+                heads > kDsaMaxHeads || kv_h < 1 || kv_h > kDsaMaxHeads || heads % kv_h != 0 ||
+                hd < 1 || hd > kDsaMaxHd || dsa_h < 1 || dsa_h > kDsaMaxIdxHeads || dsa_hd < 1 ||
+                dsa_hd > kDsaMaxIdxHd || dsa_k < 1 || dsa_k > kDsaMaxTopK || !isfinite(f[0]) ||
+                !isfinite(f[1]))
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
+            const long long q_w = heads * hd;
+            const long long kv_w = kv_h * hd;
+            slots.use(0, q_w * 4, false);
+            slots.use(1, kv_w * 4, false);
+            slots.use(2, kv_w * 4, false);
+            slots.use(3, dsa_h * dsa_hd * 4, false);
+            slots.use(4, dsa_h * 4, false);
+            slots.use(5, dsa_hd * 4, false);
+            slots.use(6, max_ctx * kv_w * 4, true);
+            slots.use(7, max_ctx * kv_w * 4, true);
+            slots.use(8, max_ctx * dsa_hd * 4, true);
+            slots.use(9, max_ctx * 4, true);
+            slots.use(10, dsa_k * 4, true);
+            slots.use(11, q_w * 4, true);
+            if (!slots.valid()) return INFERENCE_CUDA_INVALID_ARGUMENT;
+            const long long copy_n = kv_w > dsa_hd ? kv_w : dsa_hd;
+            dsa_append_kernel<<<(unsigned)((copy_n + 255) / 256), 256, 0, s>>>(
+                (const float *)p[1], (const float *)p[2], (const float *)p[5], (float *)p[6],
+                (float *)p[7], (float *)p[8], (int)pos, kv_w, dsa_hd);
+            const long long rows = pos + 1;
+            const int use_sel = rows > dsa_k ? 1 : 0;
+            if (use_sel) {
+                dsa_score_kernel<<<(unsigned)((rows + 255) / 256), 256, 0, s>>>(
+                    (const float *)p[3], (const float *)p[4], (const float *)p[8], (float *)p[9],
+                    rows, (int)dsa_h, (int)dsa_hd, f[1]);
+                dsa_select_kernel<<<1, kWideThreads, 0, s>>>((float *)p[9], (int *)p[10],
+                                                             (int)rows, (int)dsa_k);
+            }
+            const int count = (int)(use_sel ? dsa_k : rows);
+            dsa_gqa_kernel<<<(unsigned)heads, kDsaThreads, 0, s>>>(
+                (const float *)p[0], (const float *)p[6], (const float *)p[7], (const int *)p[10],
+                (float *)p[11], count, use_sel, (int)heads, (int)kv_h, (int)hd, f[0]);
+            return launch_status(out_stage);
+        }
+        case INFERENCE_CUDA_BLOCK_OP_SIGMOID_BIAS_ROUTE: {
+            const long long experts = i[0], top_k = i[1], bias_on_logits = i[2];
+            if (experts < 1 || experts > 2048 || top_k < 1 || top_k > 64 || top_k > experts ||
+                (bias_on_logits != 0 && bias_on_logits != 1) || !isfinite(f[0]))
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
+            slots.use(0, experts * 4, false);
+            slots.use(1, experts * 4, false);
+            slots.use(2, top_k * 4, true);
+            slots.use(3, top_k * 4, true);
+            if (!slots.valid()) return INFERENCE_CUDA_INVALID_ARGUMENT;
+            sigmoid_bias_route_kernel<<<1, 1, 0, s>>>((const float *)p[0], (const float *)p[1],
+                                                      (int *)p[2], (float *)p[3], (int)experts,
+                                                      (int)top_k, (int)bias_on_logits, f[0]);
+            return launch_status(out_stage);
+        }
+        case INFERENCE_CUDA_BLOCK_OP_WEIGHTED_SUM_ROWS: {
+            const long long count = i[0], dim = i[1];
+            if (count < 1 || count > 64 || dim < 1 || dim > 65536)
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
+            slots.use(0, count * dim * 4, false);
+            slots.use(1, count * 4, false);
+            slots.use(2, dim * 4, true);
+            if (!slots.valid()) return INFERENCE_CUDA_INVALID_ARGUMENT;
+            weighted_sum_rows_kernel<<<(unsigned)((dim + 255) / 256), 256, 0, s>>>(
+                (const float *)p[0], (const float *)p[1], (float *)p[2], (int)count, (int)dim);
+            return launch_status(out_stage);
+        }
+        case INFERENCE_CUDA_BLOCK_OP_VEC_ADD: {
+            const long long count = i[0];
+            if (count < 1 || count > (1LL << 30)) return INFERENCE_CUDA_INVALID_ARGUMENT;
+            slots.use(0, count * 4, false);
+            slots.use(1, count * 4, false);
+            slots.use(2, count * 4, true);
+            if (!slots.valid()) return INFERENCE_CUDA_INVALID_ARGUMENT;
+            vec_add_kernel<<<(unsigned)((count + 255) / 256), 256, 0, s>>>(
+                (const float *)p[0], (const float *)p[1], (float *)p[2], count);
+            return launch_status(out_stage);
+        }
+        case INFERENCE_CUDA_BLOCK_OP_RMS_PLAIN: {
+            const long long dim = i[0];
+            if (dim < 1 || dim > 65536 || !isfinite(f[0]) || f[0] <= 0.0f)
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
+            slots.use(0, dim * 4, false);
+            slots.use(1, dim * 4, false);
+            slots.use(2, dim * 4, true);
+            if (!slots.valid()) return INFERENCE_CUDA_INVALID_ARGUMENT;
+            rms_plain_kernel<<<1, kWideThreads, 0, s>>>((const float *)p[0], (const float *)p[1],
+                                                        (float *)p[2], (int)dim, f[0]);
             return launch_status(out_stage);
         }
         default:
