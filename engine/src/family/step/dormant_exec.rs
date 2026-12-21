@@ -14205,7 +14205,7 @@ mod tests {
     #[test]
     fn pool_block_sketch_max_preserves_needle_and_rejects_invalid() {
         // 2 heads, 16 sub-blocks stride (2 logical blocks * 8 sub-blocks), partial last block (10 total).
-        let mut vals = vec![0.01_f32; 2 * 16];
+        let mut vals = [0.01_f32; 2 * 16];
         vals[3] = 0.75; // head 0 block 0 sub-block 3 holds needle
         vals[16 + 9] = 0.40; // head 1 partial block 1 sub-block 9
         let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
