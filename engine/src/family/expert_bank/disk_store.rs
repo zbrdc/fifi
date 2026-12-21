@@ -1778,10 +1778,24 @@ impl ObjectWriter {
     /// links it into `objects/` without replacing anything. When an identical verified object
     /// already exists on disk, skips `sync_all()` and discards the staging file.
     pub(crate) fn finish(self, root: &DiskRoot) -> Result<Dependency, DiskMiss> {
-        self.finish_inner(root).map(|(dep, _)| dep)
+        self.finish_inner(root, false).map(|(dep, _)| dep)
     }
 
-    fn finish_inner(mut self, root: &DiskRoot) -> Result<(Dependency, bool), DiskMiss> {
+    /// Like [`Self::finish`], but on Apple platforms uses `fsync` instead of per-file
+    /// `F_FULLFSYNC` on new installs so multi-object saves coalesce hardware cache flushes.
+    ///
+    /// Callers MUST invoke [`DiskRoot::sync_objects`] (`F_FULLFSYNC` on Apple platforms) strictly
+    /// before publishing any manifest referencing the returned dependency. Corrupt repairs and
+    /// non-Apple targets retain `file.sync_all()`.
+    pub(crate) fn finish_batched(self, root: &DiskRoot) -> Result<Dependency, DiskMiss> {
+        self.finish_inner(root, true).map(|(dep, _)| dep)
+    }
+
+    fn finish_inner(
+        mut self,
+        root: &DiskRoot,
+        defer_full_flush: bool,
+    ) -> Result<(Dependency, bool), DiskMiss> {
         let staged = self.path.clone();
         let byte_hint = self.attempted_len.max(self.len);
         let valid_len = self.len;
@@ -1843,8 +1857,20 @@ impl ObjectWriter {
                     }
                 }
             }
-            file.sync_all()
-                .map_err(|e| DiskMiss::Refused(format!("staging sync: {e}")))?;
+            #[cfg(target_vendor = "apple")]
+            if defer_full_flush {
+                rustix::fs::fsync(&file)
+                    .map_err(|e| DiskMiss::Refused(format!("staging fsync: {e}")))?;
+            } else {
+                file.sync_all()
+                    .map_err(|e| DiskMiss::Refused(format!("staging sync: {e}")))?;
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                let _ = defer_full_flush;
+                file.sync_all()
+                    .map_err(|e| DiskMiss::Refused(format!("staging sync: {e}")))?;
+            }
             drop(file);
             let link_res = {
                 let _guard = root.install_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3034,12 +3060,12 @@ mod tests {
 
         let mut w1 = root.begin_object().unwrap();
         w1.write(&data).unwrap();
-        let (dep1, installed1) = w1.finish_inner(&root).unwrap();
+        let (dep1, installed1) = w1.finish_inner(&root, false).unwrap();
         assert!(installed1);
 
         let mut w2 = root.begin_object().unwrap();
         w2.write(&data).unwrap();
-        let (dep2, installed2) = w2.finish_inner(&root).unwrap();
+        let (dep2, installed2) = w2.finish_inner(&root, false).unwrap();
         assert_eq!(dep2, dep1);
         assert!(!installed2);
         assert!(
@@ -3057,10 +3083,39 @@ mod tests {
 
         let mut w3 = root.begin_object().unwrap();
         w3.write(&data).unwrap();
-        let (dep3, installed3) = w3.finish_inner(&root).unwrap();
+        let (dep3, installed3) = w3.finish_inner(&root, false).unwrap();
         assert_eq!(dep3, dep1);
         assert!(installed3);
         assert_eq!(std::fs::read(root.object_path(&dep1.id)).unwrap(), data);
+        assert!(
+            root.path
+                .join("staging")
+                .read_dir()
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn object_writer_finish_batched_installs_and_dedups_before_sync_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = DiskRoot::open_or_create(&dir.path().join("kv"), scope(), engine()).unwrap();
+        let data: Vec<u8> = (0..64 * 1024)
+            .map(|i| ((i * 31 + 11) & 0xff) as u8)
+            .collect();
+
+        let mut w1 = root.begin_object().unwrap();
+        w1.write(&data).unwrap();
+        let dep1 = w1.finish_batched(&root).unwrap();
+        root.sync_objects().unwrap();
+        assert_eq!(std::fs::read(root.object_path(&dep1.id)).unwrap(), data);
+
+        let mut w2 = root.begin_object().unwrap();
+        w2.write(&data).unwrap();
+        let (dep2, installed2) = w2.finish_inner(&root, true).unwrap();
+        assert_eq!(dep2, dep1);
+        assert!(!installed2);
         assert!(
             root.path
                 .join("staging")
@@ -3152,7 +3207,7 @@ mod tests {
         let mut writer = root.begin_object().unwrap();
         writer.write(&all[..first_len]).unwrap();
         writer.write(&all[first_len..]).unwrap();
-        let (dep, installed) = writer.finish_inner(&root).unwrap();
+        let (dep, installed) = writer.finish_inner(&root, false).unwrap();
         assert!(installed);
         assert_eq!(dep.file_bytes, all.len() as u64);
         assert_eq!(dep.id, H64::from_digest(sha256(&all)));
@@ -3173,7 +3228,7 @@ mod tests {
             Err(DiskMiss::Refused(_))
         ));
         assert!(matches!(
-            failed_writer.finish_inner(&root),
+            failed_writer.finish_inner(&root, false),
             Err(DiskMiss::Refused(_))
         ));
         assert!(

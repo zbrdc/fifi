@@ -4211,7 +4211,9 @@ impl FinishPool {
                         let Ok((index, writer)) = next else {
                             break;
                         };
-                        let res = writer.finish(&shared.root).map_err(|e| e.to_string());
+                        let res = writer
+                            .finish_batched(&shared.root)
+                            .map_err(|e| e.to_string());
                         if let Ok(ref dep) = res {
                             // Pin immediately under `shared.lock()` so observers polling
                             // `state.pinned` see completed installs before the next Data chunk.
@@ -4571,7 +4573,9 @@ fn feed(
                     writer,
                 )?;
             } else {
-                let installed = writer.finish(&shared.root).map_err(|e| e.to_string())?;
+                let installed = writer
+                    .finish_batched(&shared.root)
+                    .map_err(|e| e.to_string())?;
                 record_installed(
                     shared,
                     &mut job.installed,
