@@ -493,7 +493,7 @@ __global__ void derived_k2v1_attn_gqa_k(GqaArgs a) {
     a.out_l += page_ml_base;
     a.out_v += page_ml_base * (size_t)D;
 
-    // Static shared memory: 15,144 B (kTileG=2) / 17,216 B (kTileG=4) / 21,360 B (kTileG=8).
+    // Static shared memory: 15,152 B (kTileG=2) / 17,224 B (kTileG=4) / 21,368 B (kTileG=8).
     // w_k is reused as shifted_v after the double-barrier __syncthreads_or(bad) ending Phase 1.
     __shared__ float w_k[kTileG][kMaxDim];
     __shared__ float u_warp[kWarps][kMaxDim];
@@ -510,6 +510,7 @@ __global__ void derived_k2v1_attn_gqa_k(GqaArgs a) {
     __shared__ float q_bias_warp[kWarps];
     __shared__ float q_bias_s[kTileG];
     __shared__ unsigned int k_active_s, v_active_s, k_all_b2_s, v_all_b1_s;
+    __shared__ unsigned int k_all_b4_s, v_all_b4_s;
     __shared__ float wm[kWarps], wl[kWarps], wpg[kWarps];
     __shared__ float m_blk_s[kTileG], l_blk_s[kTileG];
 
@@ -561,6 +562,8 @@ __global__ void derived_k2v1_attn_gqa_k(GqaArgs a) {
         v_active_s = 0u;
         k_all_b2_s = 1u;
         v_all_b1_s = 1u;
+        k_all_b4_s = 1u;
+        v_all_b4_s = 1u;
     }
     if (__syncthreads_or(bad)) {
         if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
@@ -577,10 +580,12 @@ __global__ void derived_k2v1_attn_gqa_k(GqaArgs a) {
         if (bk_my > 0u) {
             atomicMax(&k_active_s, (unsigned int)(tid + 1));
             if (bk_my != 2u) atomicExch(&k_all_b2_s, 0u);
+            if (bk_my != 4u) atomicExch(&k_all_b4_s, 0u);
         }
         if (bv_my > 0u) {
             atomicMax(&v_active_s, (unsigned int)(tid + 1));
             if (bv_my != 1u) atomicExch(&v_all_b1_s, 0u);
+            if (bv_my != 4u) atomicExch(&v_all_b4_s, 0u);
         }
     }
     if (__syncthreads_or(bad)) {
@@ -592,6 +597,8 @@ __global__ void derived_k2v1_attn_gqa_k(GqaArgs a) {
     const int v_active = (int)v_active_s;
     const int k_all_b2 = (int)k_all_b2_s;
     const int v_all_b1 = (int)v_all_b1_s;
+    const int k_all_b4 = (int)k_all_b4_s;
+    const int v_all_b4 = (int)v_all_b4_s;
     const float scale_log2 = a.scale * kLog2E;
     if (tid == 0 && !isfinite(scale_log2)) bad = 1;
     if constexpr (kExactK2V1) {
@@ -876,6 +883,15 @@ __global__ void derived_k2v1_attn_gqa_k(GqaArgs a) {
     } else {
         const int k_steps = (k_active + 31) >> 5;
         const int v_steps = (v_active + 31) >> 5;
+        const bool k_fast2 = k_all_b2 && k_active == D;
+        const bool v_fast1 = v_all_b1 && v_active == D;
+        const bool k_fast4 = !k_fast2 && k_all_b4 && k_active == D;
+        const bool v_fast4 = !v_fast1 && v_all_b4 && v_active == D;
+        const int kw_off2 = lane >> 4;
+        const int sh2 = (lane & 15) << 1;
+        const int lane_div8 = lane >> 3;
+        const int sh4 = (lane & 7) << 2;
+        const uint32_t v_bit1 = 1u << lane;
         const bool k_warp = a.k_row_words <= kWarp;
         const bool v_warp = v_gain_word <= kWarp;
         const int n_pairs = row_cnt >> 1;
@@ -889,7 +905,33 @@ __global__ void derived_k2v1_attn_gqa_k(GqaArgs a) {
                 d0[g] = 0.f;
                 d1[g] = 0.f;
             }
-            if (k_warp) {
+            if (k_fast2) {
+                for (int s = 0; s < steps; ++s) {
+                    const int c = s * kWarp + lane;
+                    const int kw = (s << 1) + kw_off2;
+                    const float u0 = (float)((kr0[kw] >> sh2) & 3u);
+                    const float u1 = (float)((kr1[kw] >> sh2) & 3u);
+#pragma unroll
+                    for (int g = 0; g < kTileG; ++g) {
+                        const float w = w_k[g][c];
+                        d0[g] = __fmaf_rn(u0, w, d0[g]);
+                        d1[g] = __fmaf_rn(u1, w, d1[g]);
+                    }
+                }
+            } else if (k_fast4) {
+                for (int s = 0; s < steps; ++s) {
+                    const int c = s * kWarp + lane;
+                    const int kw = (s << 2) + lane_div8;
+                    const float u0 = (float)((kr0[kw] >> sh4) & 0xfu);
+                    const float u1 = (float)((kr1[kw] >> sh4) & 0xfu);
+#pragma unroll
+                    for (int g = 0; g < kTileG; ++g) {
+                        const float w = w_k[g][c];
+                        d0[g] = __fmaf_rn(u0, w, d0[g]);
+                        d1[g] = __fmaf_rn(u1, w, d1[g]);
+                    }
+                }
+            } else if (k_warp) {
                 const uint32_t kw0 = (lane < a.k_row_words) ? kr0[lane] : 0u;
                 const uint32_t kw1 = (lane < a.k_row_words) ? kr1[lane] : 0u;
                 for (int s = 0; s < k_steps; ++s) {
@@ -961,7 +1003,34 @@ __global__ void derived_k2v1_attn_gqa_k(GqaArgs a) {
                 }
             }
             if (bad) break;
-            if (v_warp) {
+            if (v_fast1) {
+#pragma unroll
+                for (int s = 0; s < kMaxSteps; ++s) {
+                    if (s < steps) {
+                        const float u0 = (vr0[s] & v_bit1) ? 1.f : 0.f;
+                        const float u1 = (vr1[s] & v_bit1) ? 1.f : 0.f;
+#pragma unroll
+                        for (int g = 0; g < kTileG; ++g) {
+                            u_acc[g][s] = __fmaf_rn(pg0[g], u0, u_acc[g][s]);
+                            u_acc[g][s] = __fmaf_rn(pg1[g], u1, u_acc[g][s]);
+                        }
+                    }
+                }
+            } else if (v_fast4) {
+#pragma unroll
+                for (int s = 0; s < kMaxSteps; ++s) {
+                    if (s < steps) {
+                        const int vw = (s << 2) + lane_div8;
+                        const float u0 = (float)((vr0[vw] >> sh4) & 0xfu);
+                        const float u1 = (float)((vr1[vw] >> sh4) & 0xfu);
+#pragma unroll
+                        for (int g = 0; g < kTileG; ++g) {
+                            u_acc[g][s] = __fmaf_rn(pg0[g], u0, u_acc[g][s]);
+                            u_acc[g][s] = __fmaf_rn(pg1[g], u1, u_acc[g][s]);
+                        }
+                    }
+                }
+            } else if (v_warp) {
                 const uint32_t vw0 = (lane < v_gain_word) ? vr0[lane] : 0u;
                 const uint32_t vw1 = (lane < v_gain_word) ? vr1[lane] : 0u;
 #pragma unroll
@@ -1000,12 +1069,32 @@ __global__ void derived_k2v1_attn_gqa_k(GqaArgs a) {
             float dot_lane[kTileG];
 #pragma unroll
             for (int g = 0; g < kTileG; ++g) dot_lane[g] = 0.f;
-            for (int s = 0; s < k_steps; ++s) {
-                const int c = s * kWarp + lane;
-                const float uf = (float)read_code_meta(kr, meta_k[c]);
+            if (k_fast2) {
+                for (int s = 0; s < steps; ++s) {
+                    const int c = s * kWarp + lane;
+                    const float uf = (float)((kr[(s << 1) + kw_off2] >> sh2) & 3u);
 #pragma unroll
-                for (int g = 0; g < kTileG; ++g) {
-                    dot_lane[g] = __fmaf_rn(uf, w_k[g][c], dot_lane[g]);
+                    for (int g = 0; g < kTileG; ++g) {
+                        dot_lane[g] = __fmaf_rn(uf, w_k[g][c], dot_lane[g]);
+                    }
+                }
+            } else if (k_fast4) {
+                for (int s = 0; s < steps; ++s) {
+                    const int c = s * kWarp + lane;
+                    const float uf = (float)((kr[(s << 2) + lane_div8] >> sh4) & 0xfu);
+#pragma unroll
+                    for (int g = 0; g < kTileG; ++g) {
+                        dot_lane[g] = __fmaf_rn(uf, w_k[g][c], dot_lane[g]);
+                    }
+                }
+            } else {
+                for (int s = 0; s < k_steps; ++s) {
+                    const int c = s * kWarp + lane;
+                    const float uf = (float)read_code_meta(kr, meta_k[c]);
+#pragma unroll
+                    for (int g = 0; g < kTileG; ++g) {
+                        dot_lane[g] = __fmaf_rn(uf, w_k[g][c], dot_lane[g]);
+                    }
                 }
             }
             const uint32_t *vr = a.v_packed + (size_t)r * a.v_row_words;
@@ -1041,14 +1130,35 @@ __global__ void derived_k2v1_attn_gqa_k(GqaArgs a) {
                 }
             }
             if (bad) break;
+            if (v_fast1) {
 #pragma unroll
-            for (int s = 0; s < kMaxSteps; ++s) {
-                if (s < v_steps) {
-                    const int c = s * kWarp + lane;
-                    const float uf = (float)read_code_meta(vr, meta_v[c]);
+                for (int s = 0; s < kMaxSteps; ++s) {
+                    if (s < steps && (vr[s] & v_bit1)) {
 #pragma unroll
-                    for (int g = 0; g < kTileG; ++g) {
-                        u_acc[g][s] = __fmaf_rn(pg[g], uf, u_acc[g][s]);
+                        for (int g = 0; g < kTileG; ++g) u_acc[g][s] += pg[g];
+                    }
+                }
+            } else if (v_fast4) {
+#pragma unroll
+                for (int s = 0; s < kMaxSteps; ++s) {
+                    if (s < steps) {
+                        const float uf = (float)((vr[(s << 2) + lane_div8] >> sh4) & 0xfu);
+#pragma unroll
+                        for (int g = 0; g < kTileG; ++g) {
+                            u_acc[g][s] = __fmaf_rn(pg[g], uf, u_acc[g][s]);
+                        }
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int s = 0; s < kMaxSteps; ++s) {
+                    if (s < v_steps) {
+                        const int c = s * kWarp + lane;
+                        const float uf = (float)read_code_meta(vr, meta_v[c]);
+#pragma unroll
+                        for (int g = 0; g < kTileG; ++g) {
+                            u_acc[g][s] = __fmaf_rn(pg[g], uf, u_acc[g][s]);
+                        }
                     }
                 }
             }
