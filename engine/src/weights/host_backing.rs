@@ -21,9 +21,9 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 use std::time::SystemTime;
 
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use crate::EngError;
+use crate::digest::FastSha256;
 use crate::family::mapped_file::{MapError, MappedFile};
 use crate::family::mem::{HOST_MARGIN_BYTES, HostFacts, Provenance};
 
@@ -150,7 +150,7 @@ impl LogicalBackingId {
                 "host weight backing: refusing empty shard list".into(),
             ));
         }
-        let mut hasher = Sha256::new();
+        let mut hasher = FastSha256::new();
         hasher.update(b"fifi-host-weight-backing-v1\0");
         for (idx, path) in shards.iter().enumerate() {
             let meta = std::fs::metadata(path).map_err(|e| {
@@ -166,13 +166,13 @@ impl LogicalBackingId {
                 )));
             }
             let len = meta.len();
-            hasher.update((idx as u32).to_le_bytes());
-            hasher.update(len.to_le_bytes());
+            hasher.update(&(idx as u32).to_le_bytes());
+            hasher.update(&len.to_le_bytes());
             if let Ok(mtime) = meta.modified()
                 && let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
             {
-                hasher.update(dur.as_secs().to_le_bytes());
-                hasher.update(dur.subsec_nanos().to_le_bytes());
+                hasher.update(&dur.as_secs().to_le_bytes());
+                hasher.update(&dur.subsec_nanos().to_le_bytes());
             }
             crate::weights::hash_sampled_edges(&mut hasher, path, 0, len).map_err(|e| {
                 EngError::Checkpoint(format!(
@@ -182,7 +182,7 @@ impl LogicalBackingId {
             })?;
         }
         Ok(Self {
-            checkpoint_digest: hasher.finalize().into(),
+            checkpoint_digest: hasher.finalize(),
             shard_index: 0,
             region_kind,
         })
@@ -200,7 +200,7 @@ impl LogicalBackingId {
                 "host weight backing: refusing empty shard list".into(),
             ));
         }
-        let mut hasher = Sha256::new();
+        let mut hasher = FastSha256::new();
         hasher.update(b"fifi-host-weight-backing-v1\0");
         for (idx, shard) in shards.iter().enumerate() {
             shard.check_unchanged().map_err(|e| {
@@ -210,14 +210,14 @@ impl LogicalBackingId {
             })?;
             let bytes: &[u8] = shard.as_ref();
             let len = shard.len();
-            hasher.update((idx as u32).to_le_bytes());
-            hasher.update(len.to_le_bytes());
+            hasher.update(&(idx as u32).to_le_bytes());
+            hasher.update(&len.to_le_bytes());
             if let Ok(dur) = shard.mtime().duration_since(std::time::UNIX_EPOCH) {
-                hasher.update(dur.as_secs().to_le_bytes());
-                hasher.update(dur.subsec_nanos().to_le_bytes());
+                hasher.update(&dur.as_secs().to_le_bytes());
+                hasher.update(&dur.subsec_nanos().to_le_bytes());
             }
             // Match `crate::weights::hash_sampled_edges(..., data_start=0, len)`.
-            hasher.update(len.to_le_bytes());
+            hasher.update(&len.to_le_bytes());
             let head = bytes.len().min(EDGE);
             hasher.update(&bytes[..head]);
             let tail = bytes.len().saturating_sub(head).min(EDGE);
@@ -226,7 +226,7 @@ impl LogicalBackingId {
             }
         }
         Ok(Self {
-            checkpoint_digest: hasher.finalize().into(),
+            checkpoint_digest: hasher.finalize(),
             shard_index: 0,
             region_kind,
         })

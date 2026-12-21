@@ -78,12 +78,11 @@ pub use acquire::{
 pub(crate) mod acquire_read {
     pub(crate) use super::acquire::{reset, set, snapshot};
 }
-pub(crate) use gguf::shared_header;
 pub use gguf::{
     ArrayMeta, GgufHeader, GgufTensor, GgufType, MetaValue, MoeQuantClass, SMALL_VECTOR_BYTES,
-    SplitInfo, VecDotQuant, check_split_set, hash_sampled_edges, sha256_hex, sha256_stream,
-    verify_sha256,
+    SplitInfo, VecDotQuant, check_split_set, sha256_hex, sha256_stream, verify_sha256,
 };
+pub(crate) use gguf::{hash_sampled_edges, shared_header};
 pub(crate) use gguf_dequant::project_f32_rows;
 pub use gguf_dequant::{
     dequantize, dequantize_into, dequantize_nvfp4_expert_into, repack_nvfp4_into,

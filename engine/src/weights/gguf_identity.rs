@@ -9,7 +9,7 @@
 //! it from its base; a change confined to bytes the samples skip is not seen.
 
 use super::GgufHeader;
-use sha2::{Digest, Sha256};
+use crate::digest::FastSha256;
 use std::{io, os::unix::fs::FileExt, path::Path, time::UNIX_EPOCH};
 
 /// Bytes read from the start, the middle and the end of every tensor. A tensor of at most three
@@ -24,19 +24,19 @@ pub fn gguf_identity_digest(
     file: &Path,
     pinned_sha256: Option<&str>,
 ) -> Result<[u8; 32], io::Error> {
-    let mut hasher = Sha256::new();
+    let mut hasher = FastSha256::new();
     hasher.update(b"fifi-gguf-identity-v2\0");
-    hasher.update(header.header_sha256());
+    hasher.update(&header.header_sha256());
     match pinned_sha256 {
         Some(pinned) => {
-            hasher.update([1u8]);
+            hasher.update(&[1u8]);
             hasher.update(pinned.to_ascii_lowercase().as_bytes());
         }
-        None => hasher.update([0u8]),
+        None => hasher.update(&[0u8]),
     }
     let handle = std::fs::File::open(file)?;
     let meta = handle.metadata()?;
-    hasher.update(meta.len().to_le_bytes());
+    hasher.update(&meta.len().to_le_bytes());
     // The modification time breaks a tie between files of one length and sampled content; a
     // copy made without preserving it starts a new namespace, which costs only a cold prefill.
     let modified = meta
@@ -44,8 +44,8 @@ pub fn gguf_identity_digest(
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .unwrap_or_default();
-    hasher.update(modified.as_secs().to_le_bytes());
-    hasher.update(modified.subsec_nanos().to_le_bytes());
+    hasher.update(&modified.as_secs().to_le_bytes());
+    hasher.update(&modified.subsec_nanos().to_le_bytes());
     // A tensor of up to three samples is read whole, so the buffer holds three.
     let mut buf = vec![0u8; 3 * TENSOR_SAMPLE as usize];
     for tensor in header.tensors() {
@@ -56,10 +56,10 @@ pub fn gguf_identity_digest(
                 format!("tensor {} lies beyond the end of the file", tensor.name()),
             ));
         }
-        hasher.update((tensor.name().len() as u64).to_le_bytes());
+        hasher.update(&(tensor.name().len() as u64).to_le_bytes());
         hasher.update(tensor.name().as_bytes());
-        hasher.update(start.to_le_bytes());
-        hasher.update(len.to_le_bytes());
+        hasher.update(&start.to_le_bytes());
+        hasher.update(&len.to_le_bytes());
         let mut hash_at = |at: u64, take: u64| -> Result<(), io::Error> {
             let part = &mut buf[..take as usize];
             handle.read_exact_at(part, at)?;
@@ -74,7 +74,7 @@ pub fn gguf_identity_digest(
             hash_at(start + len - TENSOR_SAMPLE, TENSOR_SAMPLE)?;
         }
     }
-    Ok(hasher.finalize().into())
+    Ok(hasher.finalize())
 }
 
 #[cfg(test)]

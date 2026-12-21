@@ -39,14 +39,13 @@ pub(crate) fn pack_digest_with_manifests(
     hidden: Hidden,
     manifests: &[&str],
 ) -> Result<[u8; 32], EngError> {
-    use sha2::{Digest, Sha256};
     let pack_error = |message: String| EngError::Checkpoint(format!("pack identity: {message}"));
-    let mut hasher = Sha256::new();
+    let mut hasher = crate::digest::FastSha256::new();
     hasher.update(b"fifi-flash-pack-v1\0");
     for name in manifests {
         let bytes = std::fs::read(pack.join(name))
             .map_err(|error| pack_error(format!("{name}: {error}")))?;
-        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
         hasher.update(&bytes);
     }
     let mut rest: Vec<(String, u64)> = Vec::new();
@@ -75,13 +74,13 @@ pub(crate) fn pack_digest_with_manifests(
         ));
     }
     for (name, len) in &rest {
-        hasher.update((name.len() as u64).to_le_bytes());
+        hasher.update(&(name.len() as u64).to_le_bytes());
         hasher.update(name.as_bytes());
-        hasher.update(len.to_le_bytes());
+        hasher.update(&len.to_le_bytes());
         super::hash_sampled_edges(&mut hasher, &pack.join(name), 0, *len)
             .map_err(|error| pack_error(format!("{name}: {error}")))?;
     }
-    Ok(hasher.finalize().into())
+    Ok(hasher.finalize())
 }
 
 #[cfg(test)]

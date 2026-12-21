@@ -24,9 +24,8 @@ use std::{
     ops::Range,
 };
 
-use sha2::{Digest, Sha256};
-
 use crate::EngError;
+use crate::digest::FastSha256;
 
 const MAGIC: [u8; 4] = *b"GGUF";
 const SUPPORTED_VERSION: u32 = 3;
@@ -495,7 +494,7 @@ struct Src<'a, R: ?Sized> {
     pos: u64,
     max_header: u64,
     file_len: u64,
-    hasher: Sha256,
+    hasher: FastSha256,
 }
 
 impl<R: Read + ?Sized> Src<'_, R> {
@@ -774,7 +773,7 @@ impl GgufHeader {
             pos: 0,
             max_header: max_header_bytes,
             file_len,
-            hasher: Sha256::new(),
+            hasher: FastSha256::new(),
         };
         let magic: [u8; 4] = src.array()?;
         if magic != MAGIC {
@@ -821,7 +820,7 @@ impl GgufHeader {
         }
 
         let header_len = src.pos;
-        let header_sha256: [u8; 32] = src.hasher.finalize().into();
+        let header_sha256: [u8; 32] = src.hasher.finalize();
 
         let alignment = match find(&metadata, "general.alignment") {
             None => DEFAULT_ALIGNMENT,
@@ -1098,18 +1097,17 @@ pub fn sha256_hex(digest: &[u8; 32]) -> String {
 /// under 128 KiB is covered end to end; a longer one leaves the middle
 /// unsampled. Load cost stays bounded at 128 KiB per weight file (a
 /// 200-shard pack reads about 25 MiB).
-pub fn hash_sampled_edges(
-    hasher: &mut sha2::Sha256,
+pub(crate) fn hash_sampled_edges(
+    hasher: &mut FastSha256,
     file: &std::path::Path,
     data_start: u64,
     len: u64,
 ) -> Result<(), std::io::Error> {
-    use sha2::Digest;
     use std::os::unix::fs::FileExt;
 
     const EDGE: u64 = 64 * 1024;
     let region = len.saturating_sub(data_start);
-    hasher.update(region.to_le_bytes());
+    hasher.update(&region.to_le_bytes());
     let head = region.min(EDGE);
     let mut buf = vec![0u8; head as usize];
     let file = std::fs::File::open(file)?;
@@ -1140,7 +1138,7 @@ fn parse_hex_digest(hex: &str) -> Result<[u8; 32], EngError> {
 
 /// Streams `reader` through SHA-256. Returns the digest and the byte count.
 pub fn sha256_stream<R: Read + ?Sized>(reader: &mut R) -> Result<([u8; 32], u64), EngError> {
-    let mut hasher = Sha256::new();
+    let mut hasher = FastSha256::new();
     let mut buf = vec![0u8; HASH_CHUNK];
     let mut total = 0u64;
     loop {
@@ -1154,7 +1152,7 @@ pub fn sha256_stream<R: Read + ?Sized>(reader: &mut R) -> Result<([u8; 32], u64)
             Err(error) => return bad(format!("hash read: {error}")),
         }
     }
-    Ok((hasher.finalize().into(), total))
+    Ok((hasher.finalize(), total))
 }
 
 /// Streams `reader` and checks its length and SHA-256 against recorded values.
