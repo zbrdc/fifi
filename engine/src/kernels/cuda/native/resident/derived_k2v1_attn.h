@@ -79,6 +79,46 @@ typedef struct inference_cuda_derived_k2v1_merge_args {
     float sink_logit;      /* finite or -INFINITY (NaN / +INFINITY rejected) */
 } inference_cuda_derived_k2v1_merge_args;
 
+typedef struct inference_cuda_derived_exact_tail_args {
+    const void *q;         /* f32 [n_kv_head * gqa_group][head_dim] */
+    const void *k_cache;   /* fp16 [cache_rows][n_kv_head][head_dim] */
+    const void *v_cache;   /* fp16 [cache_rows][n_kv_head][head_dim] */
+    const void *kv_len;    /* device i32 visible key count */
+    void *out_m;           /* f32 [n_kv_head][gqa_group][n_splits] */
+    void *out_l;           /* f32 [n_kv_head][gqa_group][n_splits] */
+    void *out_v;           /* f32 [n_kv_head][gqa_group][n_splits][head_dim] */
+    void *status;          /* one device i32: ORs mask 4 on invalid/non-finite */
+    int head_dim;          /* multiple of 32 in 32..256 */
+    int gqa_group;         /* 1..16 */
+    int n_kv_head;         /* 1..65535 */
+    int cache_rows;        /* >= 1 */
+    int sink_exact;        /* >= 0 */
+    int sealed_rows;       /* >= 0 (n_pages * chunk_rows; 0 selects exact-only [0..kv_len)) */
+    int n_splits;          /* 1..64 */
+    float scale;           /* finite, > 0 */
+} inference_cuda_derived_exact_tail_args;
+
+typedef struct inference_cuda_derived_k2v1_merge_combine_args {
+    const void *drv_m;     /* NULL if n_pages == 0, else f32 [n_pages][gqa_group][n_splits] */
+    const void *drv_l;     /* NULL if n_pages == 0, else f32 [n_pages][gqa_group][n_splits] */
+    const void *drv_v;     /* NULL if n_pages == 0, else f32 [n_pages][gqa_group][n_splits][head_dim] */
+    const void *ex_m;      /* f32 [gqa_group][exact_splits] (one KV head slice) */
+    const void *ex_l;      /* f32 [gqa_group][exact_splits] */
+    const void *ex_v;      /* f32 [gqa_group][exact_splits][head_dim] */
+    const void *sinks;     /* NULL or f32 [gqa_group] (one KV head slice) */
+    const void *proj;      /* NULL or f32 [ld] (full row; gate at (head_base + g)*2*D + D + d) */
+    void *out;             /* f32 [gqa_group][head_dim] (one KV head slice) */
+    void *status;          /* one device i32: ORs mask 4 on invalid/non-finite */
+    int head_dim;          /* multiple of 32 in 32..256 */
+    int gqa_group;         /* 1..16 */
+    int n_pages;           /* >= 0 */
+    int n_splits;          /* 0 if n_pages == 0, else 1..256 */
+    int exact_splits;      /* 1..64 */
+    int head_base;         /* >= 0 (kv_head * gqa_group when proj != NULL) */
+    int ld;                /* >= (head_base + gqa_group) * 2 * head_dim when proj != NULL */
+    int pad;               /* must be 0 */
+} inference_cuda_derived_k2v1_merge_combine_args;
+
 #ifdef __cplusplus
 static_assert(alignof(inference_cuda_derived_k2v1_attn_args) == 8 && sizeof(inference_cuda_derived_k2v1_attn_args) == 112 && offsetof(inference_cuda_derived_k2v1_attn_args, status) == 80 && offsetof(inference_cuda_derived_k2v1_attn_args, head_dim) == 88 && offsetof(inference_cuda_derived_k2v1_attn_args, scale) == 108,
               "inference_cuda_derived_k2v1_attn_args layout");
@@ -86,6 +126,10 @@ static_assert(alignof(inference_cuda_derived_k2v1_attn_gqa_args) == 8 && sizeof(
               "inference_cuda_derived_k2v1_attn_gqa_args layout");
 static_assert(alignof(inference_cuda_derived_k2v1_merge_args) == 8 && sizeof(inference_cuda_derived_k2v1_merge_args) == 64 && offsetof(inference_cuda_derived_k2v1_merge_args, status) == 32 && offsetof(inference_cuda_derived_k2v1_merge_args, head_dim) == 40 && offsetof(inference_cuda_derived_k2v1_merge_args, sink_logit) == 56,
               "inference_cuda_derived_k2v1_merge_args layout");
+static_assert(alignof(inference_cuda_derived_exact_tail_args) == 8 && sizeof(inference_cuda_derived_exact_tail_args) == 96 && offsetof(inference_cuda_derived_exact_tail_args, status) == 56 && offsetof(inference_cuda_derived_exact_tail_args, head_dim) == 64 && offsetof(inference_cuda_derived_exact_tail_args, n_splits) == 88 && offsetof(inference_cuda_derived_exact_tail_args, scale) == 92,
+              "inference_cuda_derived_exact_tail_args layout");
+static_assert(alignof(inference_cuda_derived_k2v1_merge_combine_args) == 8 && sizeof(inference_cuda_derived_k2v1_merge_combine_args) == 112 && offsetof(inference_cuda_derived_k2v1_merge_combine_args, status) == 72 && offsetof(inference_cuda_derived_k2v1_merge_combine_args, head_dim) == 80 && offsetof(inference_cuda_derived_k2v1_merge_combine_args, exact_splits) == 96 && offsetof(inference_cuda_derived_k2v1_merge_combine_args, pad) == 108,
+              "inference_cuda_derived_k2v1_merge_combine_args layout");
 #else
 _Static_assert(_Alignof(inference_cuda_derived_k2v1_attn_args) == 8 && sizeof(inference_cuda_derived_k2v1_attn_args) == 112 && offsetof(inference_cuda_derived_k2v1_attn_args, status) == 80 && offsetof(inference_cuda_derived_k2v1_attn_args, head_dim) == 88 && offsetof(inference_cuda_derived_k2v1_attn_args, scale) == 108,
                "inference_cuda_derived_k2v1_attn_args layout");
@@ -93,6 +137,10 @@ _Static_assert(_Alignof(inference_cuda_derived_k2v1_attn_gqa_args) == 8 && sizeo
                "inference_cuda_derived_k2v1_attn_gqa_args layout");
 _Static_assert(_Alignof(inference_cuda_derived_k2v1_merge_args) == 8 && sizeof(inference_cuda_derived_k2v1_merge_args) == 64 && offsetof(inference_cuda_derived_k2v1_merge_args, status) == 32 && offsetof(inference_cuda_derived_k2v1_merge_args, head_dim) == 40 && offsetof(inference_cuda_derived_k2v1_merge_args, sink_logit) == 56,
                "inference_cuda_derived_k2v1_merge_args layout");
+_Static_assert(_Alignof(inference_cuda_derived_exact_tail_args) == 8 && sizeof(inference_cuda_derived_exact_tail_args) == 96 && offsetof(inference_cuda_derived_exact_tail_args, status) == 56 && offsetof(inference_cuda_derived_exact_tail_args, head_dim) == 64 && offsetof(inference_cuda_derived_exact_tail_args, n_splits) == 88 && offsetof(inference_cuda_derived_exact_tail_args, scale) == 92,
+               "inference_cuda_derived_exact_tail_args layout");
+_Static_assert(_Alignof(inference_cuda_derived_k2v1_merge_combine_args) == 8 && sizeof(inference_cuda_derived_k2v1_merge_combine_args) == 112 && offsetof(inference_cuda_derived_k2v1_merge_combine_args, status) == 72 && offsetof(inference_cuda_derived_k2v1_merge_combine_args, head_dim) == 80 && offsetof(inference_cuda_derived_k2v1_merge_combine_args, exact_splits) == 96 && offsetof(inference_cuda_derived_k2v1_merge_combine_args, pad) == 108,
+               "inference_cuda_derived_k2v1_merge_combine_args layout");
 #endif
 
 int inference_cuda_derived_k2v1_attn_launch(
@@ -103,6 +151,10 @@ int inference_cuda_derived_k2v1_attn_gqa_exact_launch(
     const inference_cuda_derived_k2v1_attn_gqa_args *args, void *stream, int *out_stage);
 int inference_cuda_derived_k2v1_merge_launch(
     const inference_cuda_derived_k2v1_merge_args *args, void *stream, int *out_stage);
+int inference_cuda_derived_exact_tail_launch(
+    const inference_cuda_derived_exact_tail_args *args, void *stream, int *out_stage);
+int inference_cuda_derived_k2v1_merge_combine_launch(
+    const inference_cuda_derived_k2v1_merge_combine_args *args, void *stream, int *out_stage);
 
 #ifdef __cplusplus
 }

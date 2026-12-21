@@ -4,8 +4,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::{
-    DerivedK2v1Data, DerivedK2v1GqaShape, DerivedK2v1MergeData, DerivedK2v1MergeShape,
-    DerivedK2v1Shape,
+    DerivedExactTailData, DerivedExactTailShape, DerivedK2v1Data, DerivedK2v1GqaShape,
+    DerivedK2v1MergeCombineData, DerivedK2v1MergeCombineShape, DerivedK2v1MergeData,
+    DerivedK2v1MergeShape, DerivedK2v1Shape,
 };
 use crate::family::mem::quota::Quota;
 use crate::family::step::derived_attention::Bias;
@@ -2090,4 +2091,570 @@ fn bench_cuda_derived_k2v1_xfamily_3d_32k_256k() {
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exact_sink_tail_combine_cpu(
+    q: &[f32],
+    k_f16: &[half::f16],
+    v_f16: &[half::f16],
+    pages: &[(
+        &crate::family::step::derived_state::DerivedPage,
+        &crate::family::step::derived_state::DerivedPage,
+    )],
+    kvh: usize,
+    hkv: usize,
+    gqa: usize,
+    hd: usize,
+    kv_len: usize,
+    sink_exact: usize,
+    sealed_rows: usize,
+    scale: f32,
+    sinks: Option<&[f32]>,
+    proj: Option<&[f32]>,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; gqa * hd];
+    let sink_end = if sealed_rows == 0 {
+        0
+    } else {
+        sink_exact.min(kv_len)
+    };
+    let tail_start = if sealed_rows == 0 {
+        0
+    } else {
+        sink_exact + sealed_rows
+    };
+    let ld = hkv * gqa * 2 * hd;
+    for g in 0..gqa {
+        let h = kvh * gqa + g;
+        let qh = &q[h * hd..(h + 1) * hd];
+        let mut part = crate::family::flint::reference::AttentionPartial::new(hd).expect("partial");
+        for r in (0..sink_end).chain(tail_start..kv_len) {
+            let off = (r * hkv + kvh) * hd;
+            let mut dot = 0.0f64;
+            let mut v_row = Vec::with_capacity(hd);
+            for d in 0..hd {
+                dot += f64::from(qh[d]) * f64::from(k_f16[off + d].to_f32());
+                v_row.push(f64::from(v_f16[off + d].to_f32()));
+            }
+            part.push(f64::from(scale) * dot, &v_row).expect("push");
+        }
+        for (kp, vp) in pages {
+            let pp = linear_page_partial(
+                kp,
+                vp,
+                &Query {
+                    vector: qh,
+                    scale: f64::from(scale),
+                    bias: Bias {
+                        table: &[],
+                        extent: 0,
+                        relative: &[],
+                    },
+                    position: kv_len as u64,
+                },
+                &[],
+            )
+            .expect("linear_page_partial");
+            part.merge(&pp).expect("merge");
+        }
+        let finished = match sinks {
+            Some(sk) if sk[h].is_finite() => part.finish(f64::from(sk[h])).expect("finish sink"),
+            _ => part.finish(-1e30).expect("finish nosink"),
+        };
+        for d in 0..hd {
+            let mut v = finished[d];
+            if let Some(p) = proj {
+                let gate = f64::from(p[h * 2 * hd + hd + d]);
+                v *= 1.0 / (1.0 + (-gate).exp());
+            }
+            assert!(ld >= (h + 1) * 2 * hd);
+            out[g * hd + d] = v as f32;
+        }
+    }
+    out
+}
+
+#[test]
+fn derived_exact_tail_and_merge_combine_parity_and_refusals() {
+    if !crate::kernels::cuda::device_present("derived_exact_tail_and_merge_combine") {
+        return;
+    }
+    let ctx = CudaContext::new(0).expect("cuda");
+    let stream = ctx.stream().expect("stream");
+    let f16_bytes =
+        |v: &[half::f16]| -> Vec<u8> { v.iter().flat_map(|x| x.to_bits().to_le_bytes()).collect() };
+
+    // Case 1: exact-only (n_pages=0) across hd=128/256, gqa=4/8, n_kv_head=2, exact_splits=1/8/64.
+    for (hd, gqa, hkv, cache_rows, kv_len, ex_splits, use_sinks, use_gate) in [
+        (
+            128usize, 4usize, 2usize, 64usize, 45usize, 1usize, false, false,
+        ),
+        (128, 4, 2, 64, 45, 8, true, true),
+        (256, 8, 2, 96, 80, 64, true, true),
+    ] {
+        let hq = hkv * gqa;
+        let ld = hq * 2 * hd;
+        let q: Vec<f32> = (0..hq * hd)
+            .map(|i| ((i as f32 * 0.37).sin()) * 0.25)
+            .collect();
+        let k_f16: Vec<half::f16> = (0..cache_rows * hkv * hd)
+            .map(|i| half::f16::from_f32(((i as f32 * 0.13).cos()) * 0.5))
+            .collect();
+        let v_f16: Vec<half::f16> = (0..cache_rows * hkv * hd)
+            .map(|i| half::f16::from_f32(((i as f32 * 0.19).sin()) * 0.5))
+            .collect();
+        let sinks: Vec<f32> = (0..hq).map(|h| -0.5 + 0.1 * h as f32).collect();
+        let proj: Vec<f32> = (0..ld).map(|i| ((i as f32 * 0.07).sin()) * 2.0).collect();
+        let scale = 1.0 / (hd as f32).sqrt();
+
+        let q_dev = ctx.upload(&f32s(&q)).expect("q");
+        let k_dev = ctx.upload(&f16_bytes(&k_f16)).expect("k");
+        let v_dev = ctx.upload(&f16_bytes(&v_f16)).expect("v");
+        let kv_len_dev = ctx.upload(&(kv_len as i32).to_le_bytes()).expect("kv_len");
+        let ex_m = ctx.allocate(hkv * gqa * ex_splits * 4).expect("ex_m");
+        let ex_l = ctx.allocate(hkv * gqa * ex_splits * 4).expect("ex_l");
+        let ex_v = ctx.allocate(hkv * gqa * ex_splits * hd * 4).expect("ex_v");
+        let sk_dev = ctx.upload(&f32s(&sinks)).expect("sinks");
+        let pj_dev = ctx.upload(&f32s(&proj)).expect("proj");
+        let out_dev = ctx.allocate(hq * hd * 4).expect("out");
+        let st_dev = ctx.upload(&0u32.to_le_bytes()).expect("st");
+
+        ctx.derived_exact_tail(
+            &stream,
+            DerivedExactTailShape {
+                head_dim: hd,
+                gqa_group: gqa,
+                n_kv_head: hkv,
+                cache_rows,
+                sink_exact: 4,
+                sealed_rows: 0,
+                n_splits: ex_splits,
+                scale,
+            },
+            DerivedExactTailData {
+                q: q_dev.range(0, q_dev.bytes()).expect("qr"),
+                k_cache: k_dev.range(0, k_dev.bytes()).expect("kr"),
+                v_cache: v_dev.range(0, v_dev.bytes()).expect("vr"),
+                kv_len: kv_len_dev.range(0, 4).expect("lr"),
+                out_m: ex_m.range(0, ex_m.bytes()).expect("mr"),
+                out_l: ex_l.range(0, ex_l.bytes()).expect("lr2"),
+                out_v: ex_v.range(0, ex_v.bytes()).expect("vr2"),
+                status: st_dev.range(0, 4).expect("sr"),
+            },
+        )
+        .expect("exact tail");
+        for kvh in 0..hkv {
+            let ex_ml_bytes = gqa * ex_splits * 4;
+            let ex_v_bytes = ex_ml_bytes * hd;
+            ctx.derived_k2v1_merge_combine(
+                &stream,
+                DerivedK2v1MergeCombineShape {
+                    head_dim: hd,
+                    gqa_group: gqa,
+                    n_pages: 0,
+                    n_splits: 0,
+                    exact_splits: ex_splits,
+                    head_base: kvh * gqa,
+                    ld,
+                },
+                DerivedK2v1MergeCombineData {
+                    drv_m: None,
+                    drv_l: None,
+                    drv_v: None,
+                    ex_m: ex_m.range(kvh * ex_ml_bytes, ex_ml_bytes).expect("em"),
+                    ex_l: ex_l.range(kvh * ex_ml_bytes, ex_ml_bytes).expect("el"),
+                    ex_v: ex_v.range(kvh * ex_v_bytes, ex_v_bytes).expect("ev"),
+                    sinks: use_sinks.then(|| sk_dev.range(kvh * gqa * 4, gqa * 4).expect("sk")),
+                    proj: use_gate.then(|| pj_dev.range(0, ld * 4).expect("pj")),
+                    out: out_dev.range(kvh * gqa * hd * 4, gqa * hd * 4).expect("o"),
+                    status: st_dev.range(0, 4).expect("st"),
+                },
+            )
+            .expect("merge combine");
+        }
+        assert_eq!(read_u32(&st_dev, &stream), 0);
+        let got = read_f32s(&out_dev, &stream, hq * hd);
+        for kvh in 0..hkv {
+            let want = exact_sink_tail_combine_cpu(
+                &q,
+                &k_f16,
+                &v_f16,
+                &[],
+                kvh,
+                hkv,
+                gqa,
+                hd,
+                kv_len,
+                4,
+                0,
+                scale,
+                use_sinks.then_some(&sinks),
+                use_gate.then_some(&proj),
+            );
+            let max_err = got[kvh * gqa * hd..(kvh + 1) * gqa * hd]
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 1e-5,
+                "exact-only hd={hd} kvh={kvh} max_err={max_err}"
+            );
+        }
+    }
+
+    // Case 2: combined DerivedStore K4V4 pages + exact sink (0..4) + exact tail + sinks + gate on kvh=1.
+    let (hd, gqa, hkv, chunk, sink_exact, n_pages, tail_len, drv_splits, ex_splits) = (
+        128usize, 4usize, 2usize, 64usize, 4usize, 2usize, 13usize, 4usize, 8usize,
+    );
+    let sealed_rows = n_pages * chunk;
+    let kv_len = sink_exact + sealed_rows + tail_len;
+    let cache_rows = kv_len + 8;
+    let hq = hkv * gqa;
+    let ld = hq * 2 * hd;
+    let scale = 1.0 / (hd as f32).sqrt();
+    let kvh = 1usize;
+    let q: Vec<f32> = (0..hq * hd)
+        .map(|i| ((i as f32 * 0.29).sin()) * 0.3)
+        .collect();
+    let k_f16: Vec<half::f16> = (0..cache_rows * hkv * hd)
+        .map(|i| half::f16::from_f32(((i as f32 * 0.17).cos()) * 0.6))
+        .collect();
+    let v_f16: Vec<half::f16> = (0..cache_rows * hkv * hd)
+        .map(|i| half::f16::from_f32(((i as f32 * 0.23).sin()) * 0.6))
+        .collect();
+    let sinks: Vec<f32> = (0..hq).map(|h| 0.25 - 0.15 * h as f32).collect();
+    let proj: Vec<f32> = (0..ld).map(|i| ((i as f32 * 0.11).cos()) * 1.5).collect();
+
+    let mut k_f32 = vec![0.0f32; cache_rows * hkv * hd];
+    let mut v_f32 = vec![0.0f32; cache_rows * hkv * hd];
+    for i in 0..k_f16.len() {
+        k_f32[i] = k_f16[i].to_f32();
+        v_f32[i] = v_f16[i].to_f32();
+    }
+    let store = DerivedStore::new(
+        Arc::new(Quota::new(0, 64 << 20)),
+        [0x5A; 32],
+        CodecConfig {
+            chunk_rows: chunk,
+            key_bits: 4,
+            value_bits: 4,
+        },
+    );
+    let metric: Vec<f64> = (0..hd * hd)
+        .map(|i| if i / hd == i % hd { 1.0 } else { 0.0 })
+        .collect();
+    let mut ids = Vec::new();
+    for p in 0..n_pages {
+        let first = sink_exact + p * chunk;
+        let k_view = PlaneView {
+            rows: &k_f32,
+            stride: hkv * hd,
+            offset: kvh * hd,
+            width: hd,
+            row_count: cache_rows,
+        };
+        let v_view = PlaneView {
+            rows: &v_f32,
+            stride: hkv * hd,
+            offset: kvh * hd,
+            width: hd,
+            row_count: cache_rows,
+        };
+        let kid = store
+            .fit(
+                PageKey {
+                    tenant: [0x5A; 32],
+                    slot: 0,
+                    visit: 0,
+                    kv_head: kvh,
+                    plane: Plane::Key,
+                    first_row: first as u64,
+                    rows: chunk,
+                },
+                k_view,
+                kv_len as u64,
+                &metric,
+            )
+            .expect("fit k");
+        let vid = store
+            .fit(
+                PageKey {
+                    tenant: [0x5A; 32],
+                    slot: 0,
+                    visit: 0,
+                    kv_head: kvh,
+                    plane: Plane::Value,
+                    first_row: first as u64,
+                    rows: chunk,
+                },
+                v_view,
+                kv_len as u64,
+                &metric,
+            )
+            .expect("fit v");
+        ids.push((kid, vid));
+    }
+    let page_refs: Vec<_> = ids
+        .iter()
+        .map(|(ki, vi)| (store.get(ki).expect("kp"), store.get(vi).expect("vp")))
+        .collect();
+    let batch =
+        crate::family::step::derived_attention::page_batch::DerivedPageBatch::pack(&page_refs)
+            .expect("pack");
+
+    let q_dev = ctx.upload(&f32s(&q)).expect("q");
+    let k_dev = ctx.upload(&f16_bytes(&k_f16)).expect("k");
+    let v_dev = ctx.upload(&f16_bytes(&v_f16)).expect("v");
+    let kv_len_dev = ctx.upload(&(kv_len as i32).to_le_bytes()).expect("kv_len");
+    let kp_dev = ctx.upload(&u32s(&batch.k_packed)).expect("kp");
+    let ki_dev = ctx.upload(&i8s(&batch.k_inv8)).expect("ki");
+    let ka_dev = ctx.upload(&f32s(&batch.k_aux)).expect("ka");
+    let vp_dev = ctx.upload(&u32s(&batch.v_packed)).expect("vp");
+    let vi_dev = ctx.upload(&i8s(&batch.v_inv8)).expect("vi");
+    let va_dev = ctx.upload(&f32s(&batch.v_aux)).expect("va");
+    let total_drv = n_pages * gqa * drv_splits;
+    let dm_dev = ctx.allocate(total_drv * 4).expect("dm");
+    let dl_dev = ctx.allocate(total_drv * 4).expect("dl");
+    let dv_dev = ctx.allocate(total_drv * hd * 4).expect("dv");
+    let ex_m = ctx.allocate(hkv * gqa * ex_splits * 4).expect("ex_m");
+    let ex_l = ctx.allocate(hkv * gqa * ex_splits * 4).expect("ex_l");
+    let ex_v = ctx.allocate(hkv * gqa * ex_splits * hd * 4).expect("ex_v");
+    let sk_dev = ctx.upload(&f32s(&sinks)).expect("sinks");
+    let pj_dev = ctx.upload(&f32s(&proj)).expect("proj");
+    let out_dev = ctx.upload(&f32s(&vec![-7.0f32; gqa * hd])).expect("out");
+    let st_dev = ctx.upload(&0u32.to_le_bytes()).expect("st");
+
+    ctx.derived_k2v1_attn_gqa_pages_with_mode(
+        &stream,
+        DerivedK2v1GqaShape {
+            head_dim: hd,
+            rows: chunk,
+            k_row_words: batch.k_row_words,
+            v_row_words: batch.v_row_words,
+            n_splits: drv_splits,
+            gqa_group: gqa,
+            tile_g: 4,
+            scale,
+        },
+        n_pages,
+        batch.table_shared,
+        batch.exact_k2v1,
+        DerivedK2v1Data {
+            q: q_dev.range(kvh * gqa * hd * 4, gqa * hd * 4).expect("qh"),
+            k_packed: kp_dev.range(0, kp_dev.bytes()).expect("kp"),
+            k_inv8: ki_dev.range(0, ki_dev.bytes()).expect("ki"),
+            k_aux: ka_dev.range(0, ka_dev.bytes()).expect("ka"),
+            v_packed: vp_dev.range(0, vp_dev.bytes()).expect("vp"),
+            v_inv8: vi_dev.range(0, vi_dev.bytes()).expect("vi"),
+            v_aux: va_dev.range(0, va_dev.bytes()).expect("va"),
+            out_m: dm_dev.range(0, dm_dev.bytes()).expect("dm"),
+            out_l: dl_dev.range(0, dl_dev.bytes()).expect("dl"),
+            out_v: dv_dev.range(0, dv_dev.bytes()).expect("dv"),
+            status: st_dev.range(0, 4).expect("st"),
+        },
+    )
+    .expect("drv launch");
+    ctx.derived_exact_tail(
+        &stream,
+        DerivedExactTailShape {
+            head_dim: hd,
+            gqa_group: gqa,
+            n_kv_head: hkv,
+            cache_rows,
+            sink_exact,
+            sealed_rows,
+            n_splits: ex_splits,
+            scale,
+        },
+        DerivedExactTailData {
+            q: q_dev.range(0, q_dev.bytes()).expect("q"),
+            k_cache: k_dev.range(0, k_dev.bytes()).expect("k"),
+            v_cache: v_dev.range(0, v_dev.bytes()).expect("v"),
+            kv_len: kv_len_dev.range(0, 4).expect("kl"),
+            out_m: ex_m.range(0, ex_m.bytes()).expect("em"),
+            out_l: ex_l.range(0, ex_l.bytes()).expect("el"),
+            out_v: ex_v.range(0, ex_v.bytes()).expect("ev"),
+            status: st_dev.range(0, 4).expect("st"),
+        },
+    )
+    .expect("tail launch");
+    let ex_ml_bytes = gqa * ex_splits * 4;
+    let ex_v_bytes = ex_ml_bytes * hd;
+    let combine_shape = DerivedK2v1MergeCombineShape {
+        head_dim: hd,
+        gqa_group: gqa,
+        n_pages,
+        n_splits: drv_splits,
+        exact_splits: ex_splits,
+        head_base: kvh * gqa,
+        ld,
+    };
+    ctx.derived_k2v1_merge_combine(
+        &stream,
+        combine_shape,
+        DerivedK2v1MergeCombineData {
+            drv_m: Some(dm_dev.range(0, dm_dev.bytes()).expect("dm")),
+            drv_l: Some(dl_dev.range(0, dl_dev.bytes()).expect("dl")),
+            drv_v: Some(dv_dev.range(0, dv_dev.bytes()).expect("dv")),
+            ex_m: ex_m.range(kvh * ex_ml_bytes, ex_ml_bytes).expect("em"),
+            ex_l: ex_l.range(kvh * ex_ml_bytes, ex_ml_bytes).expect("el"),
+            ex_v: ex_v.range(kvh * ex_v_bytes, ex_v_bytes).expect("ev"),
+            sinks: Some(sk_dev.range(kvh * gqa * 4, gqa * 4).expect("sk")),
+            proj: Some(pj_dev.range(0, ld * 4).expect("pj")),
+            out: out_dev.range(0, gqa * hd * 4).expect("out"),
+            status: st_dev.range(0, 4).expect("st"),
+        },
+    )
+    .expect("combine");
+    assert_eq!(read_u32(&st_dev, &stream), 0);
+    let got = read_f32s(&out_dev, &stream, gqa * hd);
+    let want = exact_sink_tail_combine_cpu(
+        &q,
+        &k_f16,
+        &v_f16,
+        &page_refs,
+        kvh,
+        hkv,
+        gqa,
+        hd,
+        kv_len,
+        sink_exact,
+        sealed_rows,
+        scale,
+        Some(&sinks),
+        Some(&proj),
+    );
+    let max_err = got
+        .iter()
+        .zip(&want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_err < 1e-4, "combined k4v4 max_err={max_err}");
+
+    // Negative controls: invalid kv_len (sealed > kv_len), NaN sink, NaN gate leave out untouched.
+    for (case_name, bad_kl, bad_sk, bad_gate) in [
+        (
+            "sealed_gt_kvlen",
+            (sink_exact + sealed_rows - 1) as i32,
+            false,
+            false,
+        ),
+        ("kvlen_zero", 0, false, false),
+        ("nan_sink", kv_len as i32, true, false),
+        ("nan_gate", kv_len as i32, false, true),
+    ] {
+        st_dev
+            .write_at(&stream, 0, &0u32.to_le_bytes())
+            .expect("clr st");
+        out_dev
+            .write_at(&stream, 0, &f32s(&vec![-9.0f32; gqa * hd]))
+            .expect("sentinel");
+        let kl_buf = ctx.upload(&bad_kl.to_le_bytes()).expect("bkl");
+        let mut sk_v = sinks.clone();
+        if bad_sk {
+            sk_v[kvh * gqa] = f32::NAN;
+        }
+        let sk_b = ctx.upload(&f32s(&sk_v)).expect("bsk");
+        let mut pj_v = proj.clone();
+        if bad_gate {
+            pj_v[kvh * gqa * 2 * hd + hd] = f32::NAN;
+        }
+        let pj_b = ctx.upload(&f32s(&pj_v)).expect("bpj");
+        ctx.derived_exact_tail(
+            &stream,
+            DerivedExactTailShape {
+                head_dim: hd,
+                gqa_group: gqa,
+                n_kv_head: hkv,
+                cache_rows,
+                sink_exact,
+                sealed_rows,
+                n_splits: ex_splits,
+                scale,
+            },
+            DerivedExactTailData {
+                q: q_dev.range(0, q_dev.bytes()).expect("q"),
+                k_cache: k_dev.range(0, k_dev.bytes()).expect("k"),
+                v_cache: v_dev.range(0, v_dev.bytes()).expect("v"),
+                kv_len: kl_buf.range(0, 4).expect("kl"),
+                out_m: ex_m.range(0, ex_m.bytes()).expect("em"),
+                out_l: ex_l.range(0, ex_l.bytes()).expect("el"),
+                out_v: ex_v.range(0, ex_v.bytes()).expect("ev"),
+                status: st_dev.range(0, 4).expect("st"),
+            },
+        )
+        .expect("neg tail");
+        ctx.derived_k2v1_merge_combine(
+            &stream,
+            combine_shape,
+            DerivedK2v1MergeCombineData {
+                drv_m: Some(dm_dev.range(0, dm_dev.bytes()).expect("dm")),
+                drv_l: Some(dl_dev.range(0, dl_dev.bytes()).expect("dl")),
+                drv_v: Some(dv_dev.range(0, dv_dev.bytes()).expect("dv")),
+                ex_m: ex_m.range(kvh * ex_ml_bytes, ex_ml_bytes).expect("em"),
+                ex_l: ex_l.range(kvh * ex_ml_bytes, ex_ml_bytes).expect("el"),
+                ex_v: ex_v.range(kvh * ex_v_bytes, ex_v_bytes).expect("ev"),
+                sinks: Some(sk_b.range(kvh * gqa * 4, gqa * 4).expect("sk")),
+                proj: Some(pj_b.range(0, ld * 4).expect("pj")),
+                out: out_dev.range(0, gqa * hd * 4).expect("out"),
+                status: st_dev.range(0, 4).expect("st"),
+            },
+        )
+        .expect("neg combine");
+        assert_eq!(read_u32(&st_dev, &stream), 4, "case={case_name}");
+        let post = read_f32s(&out_dev, &stream, gqa * hd);
+        assert!(
+            post.iter().all(|&v| v == -9.0),
+            "case={case_name} corrupted out"
+        );
+    }
+
+    // Rust-side refusal checks.
+    assert!(
+        ctx.derived_k2v1_merge_combine(
+            &stream,
+            DerivedK2v1MergeCombineShape {
+                n_pages: 0,
+                n_splits: 1,
+                ..combine_shape
+            },
+            DerivedK2v1MergeCombineData {
+                drv_m: None,
+                drv_l: None,
+                drv_v: None,
+                ex_m: ex_m.range(0, ex_ml_bytes).expect("em"),
+                ex_l: ex_l.range(0, ex_ml_bytes).expect("el"),
+                ex_v: ex_v.range(0, ex_v_bytes).expect("ev"),
+                sinks: None,
+                proj: None,
+                out: out_dev.range(0, gqa * hd * 4).expect("out"),
+                status: st_dev.range(0, 4).expect("st"),
+            },
+        )
+        .is_err()
+    );
+    assert!(
+        ctx.derived_k2v1_merge_combine(
+            &stream,
+            DerivedK2v1MergeCombineShape {
+                ld: 4,
+                ..combine_shape
+            },
+            DerivedK2v1MergeCombineData {
+                drv_m: Some(dm_dev.range(0, dm_dev.bytes()).expect("dm")),
+                drv_l: Some(dl_dev.range(0, dl_dev.bytes()).expect("dl")),
+                drv_v: Some(dv_dev.range(0, dv_dev.bytes()).expect("dv")),
+                ex_m: ex_m.range(kvh * ex_ml_bytes, ex_ml_bytes).expect("em"),
+                ex_l: ex_l.range(kvh * ex_ml_bytes, ex_ml_bytes).expect("el"),
+                ex_v: ex_v.range(kvh * ex_v_bytes, ex_v_bytes).expect("ev"),
+                sinks: None,
+                proj: Some(pj_dev.range(0, ld * 4).expect("pj")),
+                out: out_dev.range(0, gqa * hd * 4).expect("out"),
+                status: st_dev.range(0, 4).expect("st"),
+            },
+        )
+        .is_err()
+    );
 }
