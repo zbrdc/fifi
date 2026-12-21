@@ -92,14 +92,16 @@ button, select, input, textarea {
 
 .nav a:hover { background: var(--fifi-fill); }
 
+/* The current view is marked by an ink bar, not a filled pill. */
 .nav a[aria-current="page"] {
-  background: var(--fifi-accent-subtle);
-  color: var(--fifi-accent);
+  color: var(--fifi-text);
   font-weight: 650;
+  box-shadow: inset 2px 0 0 var(--fifi-ink);
 }
 
 .list-head {
   padding: var(--fifi-space-4) var(--fifi-space-4) var(--fifi-space-1);
+  font-family: var(--fifi-mono);
   font-size: var(--fifi-size-1);
   font-weight: 600;
   color: var(--fifi-text-tertiary);
@@ -125,7 +127,7 @@ button, select, input, textarea {
 
 .chat-item:hover { background: var(--fifi-fill); }
 
-.chat-item[aria-current="true"] { background: var(--fifi-fill-strong); }
+.chat-item[aria-current="true"] { box-shadow: inset 2px 0 0 var(--fifi-ink); }
 
 .chat-item .chat-open {
   flex: 1;
@@ -149,7 +151,7 @@ button, select, input, textarea {
   border: 0;
   background: none;
   width: 28px; height: 28px;
-  border-radius: 6px;
+  border-radius: var(--fifi-radius-s);
   cursor: pointer;
   color: var(--fifi-text-tertiary);
   display: inline-flex;
@@ -201,13 +203,13 @@ button, select, input, textarea {
 .toolbar {
   display: flex;
   align-items: center;
-  gap: var(--fifi-space-2);
+  gap: 0;
   padding: var(--fifi-space-2) clamp(12px, 3vw, 40px);
   border-bottom: 1px solid var(--fifi-hairline);
   min-height: 65px;
 }
 
-.view-title { margin: 0; color: var(--fifi-text); font: 650 var(--fifi-size-3) var(--fifi-font); }
+.view-title { margin: 0 0 0 var(--fifi-space-2); color: var(--fifi-text); font: 650 var(--fifi-size-3) var(--fifi-font); }
 #drawer-button[hidden] { display: none; }
 
 .demo-notice {
@@ -222,6 +224,17 @@ button, select, input, textarea {
 .demo-notice strong { color: var(--fifi-accent); }
 
 .toolbar-spacer { flex: 1; }
+
+/* The toolbar's controls are one row of cells that share their rules. */
+.toolbar > .telemetry-strip,
+.toolbar > .btn-icon,
+.toolbar > .model-picker,
+.toolbar > .pill {
+  margin-left: -1px;
+  border: 1px solid var(--fifi-hairline);
+  border-radius: 0;
+  background: none;
+}
 
 .btn-icon {
   display: inline-flex;
@@ -330,7 +343,8 @@ button, select, input, textarea {
 }
 .pill:hover { background: var(--fifi-fill-strong); }
 
-.pill .dot { width: 8px; height: 8px; border-radius: 50%; }
+/* State marks are diamonds, not dots. */
+.pill .dot { width: 7px; height: 7px; border-radius: 1px; transform: rotate(45deg); }
 
 .pill-ready .dot { background: var(--fifi-ready); }
 .pill-busy .dot,
@@ -358,17 +372,16 @@ button, select, input, textarea {
 .inspector-host { display: contents; }
 
 .param-bar {
-  max-width: 720px;
-  margin: 0 auto var(--fifi-space-2);
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  padding: var(--fifi-space-2) var(--fifi-space-2) 0;
 }
 .param-chip {
   min-height: 26px;
   padding: 0 9px;
   border: 1px solid var(--fifi-hairline);
-  border-radius: 999px;
+  border-radius: var(--fifi-radius-s);
   background: var(--fifi-sidebar-bg);
   color: var(--fifi-text-secondary);
   font-size: var(--fifi-size-1);
@@ -404,24 +417,31 @@ button, select, input, textarea {
 }
 
 .chat-empty-hero h2 {
-  font-size: var(--fifi-size-5);
+  font-size: clamp(26px, 2.4vw, 32px);
   font-weight: 600;
+  letter-spacing: -.03em;
   color: var(--fifi-text);
   margin: 0 0 var(--fifi-space-2);
 }
 
-.msg { margin: var(--fifi-space-4) 0; }
-
-.msg-user {
-  display: flex;
-  justify-content: flex-end;
+/* Messages are rows: a mono role label above the content, the content across the full
+ * column so it stays centred on the composer cell. */
+.msg {
+  padding: var(--fifi-space-4) 0;
+  border-top: 1px solid var(--fifi-hairline);
+}
+.msg > * { min-width: 0; }
+.msg-role {
+  margin-bottom: var(--fifi-space-1);
+  font-family: var(--fifi-mono);
+  font-size: var(--fifi-size-1);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--fifi-text-tertiary);
 }
 
 .msg-user .bubble {
-  max-width: 85%;
-  padding: var(--fifi-space-2) var(--fifi-space-4);
-  border-radius: var(--fifi-radius-l);
-  background: var(--fifi-fill);
   white-space: pre-wrap;
   overflow-wrap: break-word;
 }
@@ -503,6 +523,17 @@ button, select, input, textarea {
   font-variant-numeric: tabular-nums;
 }
 
+.waiting::before {
+  content: "";
+  display: inline-block;
+  width: 7px; height: 7px;
+  margin-right: var(--fifi-space-2);
+  border-radius: 1px;
+  background: currentColor;
+  transform: rotate(45deg);
+  animation: fifi-generating 1.2s ease-in-out infinite;
+}
+
 .caret::after {
   content: "";
   display: inline-block;
@@ -513,25 +544,29 @@ button, select, input, textarea {
   background: var(--fifi-text-tertiary);
 }
 
+/* One cell holds the settings chips, the input, the send button and the key hint. */
 .composer-wrap {
-  padding: var(--fifi-space-2) var(--fifi-space-4) var(--fifi-space-4);
-  background: var(--fifi-content-bg);
-}
-
-.composer {
-  max-width: 720px;
-  margin: 0 auto;
-  display: flex;
-  align-items: flex-end;
-  gap: var(--fifi-space-2);
+  width: min(100%, 720px);
+  margin: 0 auto var(--fifi-space-4);
   border: 1px solid var(--fifi-separator);
-  border-radius: var(--fifi-radius-l);
+  border-radius: var(--fifi-radius-s);
   background: var(--fifi-content-bg);
-  padding: var(--fifi-space-2);
   transition: border-color var(--fifi-motion) var(--fifi-motion-curve);
 }
 
-.composer:focus-within { border-color: var(--fifi-accent); }
+.composer-wrap:focus-within { border-color: var(--fifi-accent); }
+
+/* Below the column's own width the cell needs the page's side inset back. */
+@media (max-width: 760px) {
+  .composer-wrap { margin-inline: var(--fifi-space-3); }
+}
+
+.composer {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--fifi-space-2);
+  padding: var(--fifi-space-2);
+}
 
 .composer textarea {
   flex: 1;
@@ -553,8 +588,8 @@ button, select, input, textarea {
   width: 36px; height: 36px;
   border: 0;
   border-radius: 50%;
-  background: var(--fifi-accent);
-  color: var(--fifi-on-accent);
+  background: var(--fifi-ink);
+  color: var(--fifi-on-ink);
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -562,13 +597,13 @@ button, select, input, textarea {
   transition: background var(--fifi-motion) var(--fifi-motion-curve);
 }
 
-.send:hover:not(:disabled) { background: var(--fifi-accent-pressed); }
+.send:hover:not(:disabled) { background: var(--fifi-ink-hover); }
 
 .send:disabled { opacity: 0.4; cursor: default; }
 
 .composer-hint {
-  max-width: 720px;
-  margin: var(--fifi-space-1) auto 0;
+  padding: var(--fifi-space-2) var(--fifi-space-3);
+  border-top: 1px solid var(--fifi-hairline);
   font-size: var(--fifi-size-1);
   color: var(--fifi-text-tertiary);
 }
@@ -595,9 +630,9 @@ button, select, input, textarea {
 
 .panel-head h2 {
   margin: 0;
-  font-size: var(--fifi-size-6);
-  font-weight: 650;
-  letter-spacing: -.03em;
+  font-size: clamp(28px, 2.4vw, 36px);
+  font-weight: 600;
+  letter-spacing: -.035em;
   flex: 1;
 }
 
@@ -612,8 +647,9 @@ button, select, input, textarea {
 
 .card h3 {
   margin: 0 0 var(--fifi-space-2);
-  font-size: var(--fifi-size-4);
-  font-weight: 650;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -.02em;
 }
 
 .card .sub { color: var(--fifi-text-tertiary); font-size: var(--fifi-size-2); margin: 0 0 var(--fifi-space-2); }
@@ -641,7 +677,8 @@ button, select, input, textarea {
 .state-chip::before {
   content: "";
   width: 7px; height: 7px;
-  border-radius: 50%;
+  border-radius: 1px;
+  transform: rotate(45deg);
   background: var(--fifi-offline);
 }
 
@@ -696,12 +733,12 @@ button, select, input, textarea {
 .btn:disabled { opacity: 0.5; cursor: default; }
 
 .btn-primary {
-  background: var(--fifi-accent);
-  border-color: var(--fifi-accent);
-  color: var(--fifi-on-accent);
+  background: var(--fifi-ink);
+  border-color: var(--fifi-ink);
+  color: var(--fifi-on-ink);
 }
 
-.btn-primary:hover:not(:disabled) { background: var(--fifi-accent-pressed); }
+.btn-primary:hover:not(:disabled) { background: var(--fifi-ink-hover); }
 
 .text-field {
   width: 100%;
@@ -745,8 +782,8 @@ button, select, input, textarea {
 .segmented button + button { border-left: 1px solid var(--fifi-separator); }
 
 .segmented button[aria-pressed="true"] {
-  background: var(--fifi-accent);
-  color: var(--fifi-on-accent);
+  background: var(--fifi-ink);
+  color: var(--fifi-on-ink);
 }
 
 .notice {
@@ -1309,7 +1346,6 @@ details.engine-settings[open] summary { margin-bottom: var(--fifi-space-1); }
 .paste-remove:hover { background: var(--fifi-fill); }
 
 /* Message actions: copy (and trace) under every message. */
-.msg-user { flex-direction: column; align-items: flex-end; }
 .msg-actions {
   display: flex;
   align-items: center;
@@ -1321,12 +1357,14 @@ details.engine-settings[open] summary { margin-bottom: var(--fifi-space-1); }
   min-height: 28px;
   padding: 0 var(--fifi-space-2);
   border: 1px solid var(--fifi-separator);
-  border-radius: 6px;
+  border-radius: var(--fifi-radius-s);
   background: none;
   color: var(--fifi-text-secondary);
   font-size: var(--fifi-size-1);
   cursor: pointer;
 }
+/* Message actions are text links; only the copy button inside a code block keeps its border. */
+.msg-copy { border-color: transparent; }
 .msg-copy:hover, .code-copy:hover { background: var(--fifi-fill); color: var(--fifi-text); }
 .msg-trace-btn { margin-top: 0; }
 
@@ -1505,14 +1543,16 @@ details.engine-settings[open] summary { margin-bottom: var(--fifi-space-1); }
   margin-bottom: var(--fifi-space-3);
   padding: var(--fifi-space-3) var(--fifi-space-4);
   border: 1px solid var(--fifi-error);
-  border-radius: var(--fifi-radius-m);
   font-size: var(--fifi-size-2);
 }
+/* Cells in a block share their rules: the block draws the lines, the cells draw none. */
 .monitor-kpi-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: var(--fifi-space-3);
+  gap: 1px;
   margin-bottom: var(--fifi-space-4);
+  border: 1px solid var(--fifi-hairline);
+  background: var(--fifi-hairline);
 }
 .kpi-cell {
   display: flex;
@@ -1520,11 +1560,10 @@ details.engine-settings[open] summary { margin-bottom: var(--fifi-space-1); }
   gap: 6px;
   min-width: 0;
   padding: var(--fifi-space-4);
-  border: 1px solid var(--fifi-hairline);
-  border-radius: var(--fifi-radius-m);
   background: var(--fifi-surface-bg);
 }
 .kpi-label {
+  font-family: var(--fifi-mono);
   font-size: var(--fifi-size-1);
   font-weight: 600;
   color: var(--fifi-text-secondary);
@@ -1538,7 +1577,6 @@ details.engine-settings[open] summary { margin-bottom: var(--fifi-space-1); }
   padding: var(--fifi-space-3) var(--fifi-space-4);
   margin-bottom: var(--fifi-space-4);
   border: 1px solid var(--fifi-hairline);
-  border-radius: var(--fifi-radius-m);
   background: var(--fifi-surface-bg);
   font-size: var(--fifi-size-2);
   color: var(--fifi-text-secondary);
@@ -1554,10 +1592,9 @@ details.engine-settings[open] summary { margin-bottom: var(--fifi-space-1); }
 .engine-card {
   padding: var(--fifi-space-4);
   border: 1px solid var(--fifi-hairline);
-  border-radius: var(--fifi-radius-m);
   background: var(--fifi-surface-bg);
 }
-.engine-card + .engine-card { margin-top: var(--fifi-space-3); }
+.engine-card + .engine-card { margin-top: -1px; }
 .engine-card-head {
   display: flex;
   flex-wrap: wrap;
@@ -1598,13 +1635,26 @@ details.engine-settings[open] summary { margin-bottom: var(--fifi-space-1); }
 .spark-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--fifi-space-3);
+  gap: 1px;
+  border: 1px solid var(--fifi-hairline);
+  background: var(--fifi-hairline);
 }
 .spark-card {
   padding: var(--fifi-space-4);
-  border: 1px solid var(--fifi-hairline);
-  border-radius: var(--fifi-radius-m);
   background: var(--fifi-surface-bg);
+}
+/* A fact whose figure cannot be trusted as a total of everything it
+   has seen is marked, not hidden. */
+.spark-card-warn { box-shadow: inset 2px 0 0 var(--fifi-busy); }
+.metrics-group { margin-bottom: var(--fifi-space-5); }
+.metrics-group-title {
+  margin: 0 0 var(--fifi-space-2);
+  font-family: var(--fifi-mono);
+  font-size: var(--fifi-size-1);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--fifi-text-tertiary);
 }
 .spark-head {
   display: flex;
@@ -1680,10 +1730,11 @@ details.engine-settings[open] summary { margin-bottom: var(--fifi-space-1); }
   font-variant-numeric: tabular-nums;
 }
 .bar-value { color: var(--fifi-text); font-weight: 500; }
+/* Meters are thin rules with square ends. */
 .bar-track {
-  height: 8px;
+  height: 2px;
   margin-top: var(--fifi-space-1);
-  border-radius: 999px;
+  border-radius: 0;
   background: var(--fifi-fill-strong);
   overflow: hidden;
 }
@@ -1697,12 +1748,12 @@ details.engine-settings[open] summary { margin-bottom: var(--fifi-space-1); }
 .req-table-wrap {
   overflow-x: auto;
   border: 1px solid var(--fifi-hairline);
-  border-radius: var(--fifi-radius-m);
   background: var(--fifi-surface-bg);
 }
 .req-table { width: 100%; border-collapse: collapse; font-size: var(--fifi-size-2); font-variant-numeric: tabular-nums; }
 .req-table th {
   text-align: left;
+  font-family: var(--fifi-mono);
   font-size: var(--fifi-size-1);
   color: var(--fifi-text-secondary);
   font-weight: 600;
@@ -1750,7 +1801,7 @@ details.engine-settings[open] summary { margin-bottom: var(--fifi-space-1); }
   min-height: 36px;
   padding: 0 var(--fifi-space-3);
   border: 1px solid var(--fifi-separator);
-  border-radius: 999px;
+  border-radius: var(--fifi-radius-s);
   background: none;
   cursor: pointer;
   font-size: var(--fifi-size-1);
@@ -1893,7 +1944,8 @@ details.engine-settings[open] summary { margin-bottom: var(--fifi-space-1); }
   width: 7px;
   height: 7px;
   margin-right: var(--fifi-space-2);
-  border-radius: 50%;
+  border-radius: 1px;
+  transform: rotate(45deg);
   background: currentColor;
   opacity: 0.55;
   animation: fifi-generating 1.2s ease-in-out infinite;
@@ -1905,5 +1957,6 @@ details.engine-settings[open] summary { margin-bottom: var(--fifi-space-1); }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .chat-item .chat-generating { animation: none; opacity: 0.7; }
+  .chat-item .chat-generating,
+  .waiting::before { animation: none; opacity: 0.7; }
 }

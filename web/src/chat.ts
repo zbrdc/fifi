@@ -576,6 +576,7 @@ export class ChatView {
     const root = document.createElement("div");
     if (m.role === "user") {
       root.className = "msg msg-user";
+      root.append(this.buildRole("You"));
       const bubble = document.createElement("div");
       bubble.className = "bubble";
       if (isLongMessage(m.content)) {
@@ -602,6 +603,7 @@ export class ChatView {
       return root;
     }
     root.className = "msg msg-assistant";
+    root.append(this.buildRole("fifi"));
     if (m.reasoning !== undefined && m.reasoning !== "") {
       root.append(this.buildThinking(m.reasoning, true));
     }
@@ -621,6 +623,14 @@ export class ChatView {
     root.append(this.buildActions(m));
     root.append(this.buildMeta(m));
     return root;
+  }
+
+  /** The label in a message row's left column. */
+  private buildRole(label: string): HTMLElement {
+    const role = document.createElement("div");
+    role.className = "msg-role";
+    role.textContent = label;
+    return role;
   }
 
   private async copyCode(code: string, button: HTMLButtonElement): Promise<void> {
@@ -1154,6 +1164,7 @@ export class ChatView {
   private createStreamDom(): StreamDom {
     const root = document.createElement("div");
     root.className = "msg msg-assistant";
+    root.append(this.buildRole("fifi"));
     const waiting = document.createElement("div");
     waiting.className = "waiting";
     waiting.textContent = "Waiting for admission\u2026";
