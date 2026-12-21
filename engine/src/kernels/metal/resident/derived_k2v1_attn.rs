@@ -23,6 +23,7 @@ mod tests;
 
 const SOURCE: &str = include_str!("../native/derived_k2v1_attn.metal");
 const KERNEL: &str = "derived_k2v1_attn";
+const KERNEL_GQA2: &str = "derived_k2v1_attn_gqa2";
 const KERNEL_GQA4: &str = "derived_k2v1_attn_gqa4";
 const KERNEL_GQA8: &str = "derived_k2v1_attn_gqa8";
 
@@ -190,16 +191,17 @@ impl Frame {
         self.encode(&kernel, &plan.bindings, &bytes, grid, [THREADS, 1, 1], 1)
     }
 
-    /// Encodes one GQA-batched code-domain `DerivedPage` dispatch (`tile_g` must be `4` or `8`).
+    /// Encodes one grouped-query code-domain `DerivedPage` dispatch (`tile_g` must be `2`, `4`, or `8`).
     pub(crate) fn derived_k2v1_attn_gqa(
         &mut self,
         call: DerivedK2v1GqaCall<'_>,
         tile_g: usize,
     ) -> Result<(), EngError> {
         let kname = match tile_g {
+            2 => KERNEL_GQA2,
             4 => KERNEL_GQA4,
             8 => KERNEL_GQA8,
-            _ => return Err(rule("tile_g must be 4 or 8")),
+            _ => return Err(rule("tile_g must be 2, 4, or 8")),
         };
         let shared = self.shared();
         let (bindings, p) = plan_gqa_call(shared, &call)?;

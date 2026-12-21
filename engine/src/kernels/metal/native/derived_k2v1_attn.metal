@@ -963,6 +963,25 @@ static inline void derived_k2v1_attn_gqa_impl(
   }
 }
 
+kernel void derived_k2v1_attn_gqa2(device const float *q [[buffer(0)]],
+                                   device const uint *k_packed [[buffer(1)]],
+                                   device const int8_t *k_inv8 [[buffer(2)]],
+                                   device const float *k_aux [[buffer(3)]],
+                                   device const uint *v_packed [[buffer(4)]],
+                                   device const int8_t *v_inv8 [[buffer(5)]],
+                                   device const float *v_aux [[buffer(6)]],
+                                   device float *out_m [[buffer(7)]],
+                                   device float *out_l [[buffer(8)]],
+                                   device float *out_v [[buffer(9)]],
+                                   device atomic_uint *status [[buffer(10)]],
+                                   constant DerivedK2v1GqaParams &p [[buffer(11)]],
+                                   uint2 tg_id [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup GqaSmem<2u> sm;
+  derived_k2v1_attn_gqa_impl<2u>(q, k_packed, k_inv8, k_aux, v_packed, v_inv8, v_aux, out_m, out_l,
+                                 out_v, status, p, sm, tg_id, tid);
+}
+
 kernel void derived_k2v1_attn_gqa4(device const float *q [[buffer(0)]],
                                    device const uint *k_packed [[buffer(1)]],
                                    device const int8_t *k_inv8 [[buffer(2)]],

@@ -759,7 +759,7 @@ fn metal_derived_k2v1_attn_gqa_matches_fast_linear_and_refuses_bad_shapes() {
         status: st_buf.all(),
         shape,
     };
-    for tile_g in [4usize, 8] {
+    for tile_g in [2usize, 4, 8] {
         rig.ctx
             .derived_k2v1_attn_gqa(call, tile_g)
             .expect("gqa launch");
@@ -1050,6 +1050,16 @@ fn bench_metal_derived_k2v1_gqa_8192() {
         };
         let _ = rig
             .ctx
+            .derived_k2v1_attn_gqa_timed(gqa_call, 2, 4)
+            .expect("w2");
+        let g2_us = (rig
+            .ctx
+            .derived_k2v1_attn_gqa_timed(gqa_call, 2, 32)
+            .expect("t2") as f64
+            / 1e3)
+            / 32.0;
+        let _ = rig
+            .ctx
             .derived_k2v1_attn_gqa_timed(gqa_call, 4, 4)
             .expect("w4");
         let g4_us = (rig
@@ -1069,10 +1079,12 @@ fn bench_metal_derived_k2v1_gqa_8192() {
             / 1e3)
             / 32.0;
         let s8_us = one_us * gqa as f64;
+        let g2_f16 = (f16_eq_bytes as f64 / 1e9) / (g2_us / 1e6);
         let g8_f16 = (f16_eq_bytes as f64 / 1e9) / (g8_us / 1e6);
         let g4_f16 = (f16_eq_bytes as f64 / 1e9) / (g4_us / 1e6);
         eprintln!(
-            "METAL_GQA_SWEEP gqa={gqa} splits={splits:3} page_bytes={page_bytes} 1head={one_us:6.2}us 8x1={s8_us:6.2}us gqa4={g4_us:6.2}us({g4_f16:7.2}GB/s_F16eq,{:.2}x) gqa8={g8_us:6.2}us({g8_f16:7.2}GB/s_F16eq,{:.2}x)",
+            "METAL_GQA_SWEEP gqa={gqa} splits={splits:3} page_bytes={page_bytes} 1head={one_us:6.2}us 8x1={s8_us:6.2}us gqa2={g2_us:6.2}us({g2_f16:7.2}GB/s_F16eq,{:.2}x) gqa4={g4_us:6.2}us({g4_f16:7.2}GB/s_F16eq,{:.2}x) gqa8={g8_us:6.2}us({g8_f16:7.2}GB/s_F16eq,{:.2}x)",
+            s8_us / g2_us,
             s8_us / g4_us,
             s8_us / g8_us
         );
