@@ -187,16 +187,16 @@ int inference_cuda_attn_prefill_q8_d256_supported(int *out_supported);
  * Launches nothing. */
 int inference_cuda_attn_prefill_f16_group4_supported(int *out_supported);
 /* Writes 1 to *out_supported when the calling thread's current device can run the paged Q8
- * head_dim 128 FA2 kernel for GQA `group` (8 or 16) and scale path `fast_signed_f16` (0 or 1),
- * else 0. Launches nothing; requires sm_80+ PTX, opt-in smem (48 KB for G=8, 80 KB for G=16),
- * and zero local stack bytes. */
+ * head_dim 128 FA2 kernel for GQA `group` (2, 4, 8, or 16) and scale path `fast_signed_f16` (0 or
+ * 1), else 0. Launches nothing; requires sm_80+ PTX, opt-in smem (48 KB for G=2/4/8, 80 KB for
+ * G=16), and zero local stack bytes. */
 int inference_cuda_attn_prefill_d128_paged_supported(int group, int fast_signed_f16,
                                                      int *out_supported);
 int inference_cuda_attn_prefill_launch(const inference_cuda_attn_prefill_args *args,
                                        void *stream, int *out_stage);
 
 /* Block-table descriptor for paged Q8 prefill (`inference_cuda_attn_prefill_paged_launch`),
- * supporting `head_dim` in `{128 (G=8/16), 256, 512}`.
+ * supporting `head_dim` in `{128 (G=2/4/8/16), 256, 512}`.
  * Logical key position `pos` maps to physical slab row
  * `(block_table[pos / block_tokens] * block_tokens) + (pos % block_tokens)` inside the
  * Q8 affine KV planes (`cache_rows` physical slab rows = `total_blocks * block_tokens`).

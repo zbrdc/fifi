@@ -932,7 +932,9 @@ bool d512_views(const inference_cuda_attn_kv_pair &views, const inference_cuda_a
  * GQA group 8 or 16, and payload rows the 8-byte uint2 loads can address. */
 template <class Params>
 static bool q8_d128_fa2_views(const inference_cuda_attn_kv_pair &views, const Params &k) {
-    if (k.head_dim != 128 || !(k.n_head == 16 * k.n_kv_head || k.n_head == 8 * k.n_kv_head))
+    if (k.head_dim != 128 ||
+        !(k.n_head == 16 * k.n_kv_head || k.n_head == 8 * k.n_kv_head ||
+          k.n_head == 4 * k.n_kv_head || k.n_head == 2 * k.n_kv_head))
         return false;
     for (const inference_cuda_attn_kv_view *v : {&views.k, &views.v}) {
         if (v->storage != INFERENCE_CUDA_ATTN_STORAGE_Q8_AFFINE || v->group_size != 32 ||
@@ -956,7 +958,8 @@ bool valid(const inference_cuda_attn_prefill_args *a, bool segmented = false,
             paged->max_blocks < 1 || paged->block_tokens != 128 ||
             (a->head_dim != kD512 && a->head_dim != kHeadDim && a->head_dim != kD128) ||
             (a->head_dim == kD128 &&
-             !(a->n_head == 8 * a->n_kv_head || a->n_head == 16 * a->n_kv_head)) ||
+             !(a->n_head == 2 * a->n_kv_head || a->n_head == 4 * a->n_kv_head ||
+               a->n_head == 8 * a->n_kv_head || a->n_head == 16 * a->n_kv_head)) ||
             a->window != 0 || a->ring != 0 || a->kv_mode != INFERENCE_CUDA_PREFILL_KV_VIEW ||
             a->cache_rows < paged->block_tokens || a->cache_rows % paged->block_tokens != 0)
             return false;
@@ -1836,6 +1839,8 @@ D512Arm d128_fa2_arm(int device) {
     void (*fn)(Args, inference_cuda_attn_kv_pair) = nullptr;
     if constexpr (kG == 8) {
         fn = attn_prefill_part_fa2_d128_g8_k<kWarps, kG, IsQ8, FastSignedF16, Paged>;
+    } else if constexpr (kG == 4 || kG == 2) {
+        fn = attn_prefill_part_fa2_d128_gn_k<kWarps, kG, IsQ8, FastSignedF16, Paged>;
     } else {
         fn = attn_prefill_part_fa2_d128_k<kWarps, kG, IsQ8, FastSignedF16, Paged>;
     }
@@ -1868,10 +1873,14 @@ static Failure launch_d128_fa2_part(const Args &k, const inference_cuda_attn_kv_
     if (!arm.ok) return failure;
     const int q_tiles = (k.m + kQTile - 1) / kQTile;
     constexpr int kCells = ((kWarps * 16) / kG) / kQTile;
-    const int blk_x = kCells == 1 ? q_tiles : (q_tiles + 1) / 2;
+    const int blk_x = (q_tiles + kCells - 1) / kCells;
     constexpr int kSmem = kWarps * 16 * kD128 * 2 + 2 * kD128PlaneBytes;
     if constexpr (kG == 8) {
         attn_prefill_part_fa2_d128_g8_k<kWarps, kG, IsQ8, FastSignedF16, Paged>
+            <<<dim3(blk_x, k.n_kv_head, k.mode == 1 ? 1 : k.max_splits), kWarps * 32, kSmem,
+               (cudaStream_t)stream>>>(k, views);
+    } else if constexpr (kG == 4 || kG == 2) {
+        attn_prefill_part_fa2_d128_gn_k<kWarps, kG, IsQ8, FastSignedF16, Paged>
             <<<dim3(blk_x, k.n_kv_head, k.mode == 1 ? 1 : k.max_splits), kWarps * 32, kSmem,
                (cudaStream_t)stream>>>(k, views);
     } else {
@@ -1977,8 +1986,8 @@ static Failure enqueue_q8_d128_fa2_impl(const Args &k, inference_cuda_attn_kv_pa
         } else {
             failure =
                 fast_f16
-                    ? launch_d128_fa2_part<8, 8, true, true, Paged>(k, views, stream, launched)
-                    : launch_d128_fa2_part<8, 8, true, false, Paged>(k, views, stream, launched);
+                    ? launch_d128_fa2_part<8, kG, true, true, Paged>(k, views, stream, launched)
+                    : launch_d128_fa2_part<8, kG, true, false, Paged>(k, views, stream, launched);
             if (!failure.ok()) return failure;
         }
         if (!launched) {
@@ -2011,8 +2020,10 @@ Failure enqueue(const Args &k, void *stream, const inference_cuda_attn_kv_pair *
         if (k.head_dim == 64) return enqueue_q8<64>(k, *views, stream);
         if (k.head_dim == 128) {
             if (q8_d128_fa2_views(*views, k)) {
-                return k.n_head == 16 * k.n_kv_head ? enqueue_q8_d128_fa2<16>(k, *views, stream)
-                                                    : enqueue_q8_d128_fa2<8>(k, *views, stream);
+                if (k.n_head == 16 * k.n_kv_head) return enqueue_q8_d128_fa2<16>(k, *views, stream);
+                if (k.n_head == 8 * k.n_kv_head) return enqueue_q8_d128_fa2<8>(k, *views, stream);
+                if (k.n_head == 4 * k.n_kv_head) return enqueue_q8_d128_fa2<4>(k, *views, stream);
+                return enqueue_q8_d128_fa2<2>(k, *views, stream);
             }
             if (k.block_table != NULL) {
                 Failure f;
@@ -2277,7 +2288,8 @@ extern "C" int inference_cuda_attn_prefill_d512_supported(int *out_supported) {
 extern "C" int inference_cuda_attn_prefill_d128_paged_supported(int group, int fast_signed_f16,
                                                                 int *out_supported) {
     try {
-        if (out_supported == NULL || (group != 8 && group != 16) ||
+        if (out_supported == NULL ||
+            (group != 2 && group != 4 && group != 8 && group != 16) ||
             (fast_signed_f16 != 0 && fast_signed_f16 != 1))
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         *out_supported = 0;
@@ -2288,9 +2300,15 @@ extern "C" int inference_cuda_attn_prefill_d128_paged_supported(int group, int f
             if (group == 16) {
                 arm = fast_signed_f16 ? d128_fa2_arm<16, 16, true, true, true>(device)
                                       : d128_fa2_arm<16, 16, true, false, true>(device);
-            } else {
+            } else if (group == 8) {
                 arm = fast_signed_f16 ? d128_fa2_arm<8, 8, true, true, true>(device)
                                       : d128_fa2_arm<8, 8, true, false, true>(device);
+            } else if (group == 4) {
+                arm = fast_signed_f16 ? d128_fa2_arm<8, 4, true, true, true>(device)
+                                      : d128_fa2_arm<8, 4, true, false, true>(device);
+            } else {
+                arm = fast_signed_f16 ? d128_fa2_arm<8, 2, true, true, true>(device)
+                                      : d128_fa2_arm<8, 2, true, false, true>(device);
             }
             err = arm.err;
             if (err == cudaSuccess) *out_supported = arm.ok ? 1 : 0;

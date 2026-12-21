@@ -727,7 +727,7 @@ fn d128_paged_q8_g8_and_g16_match_f64_and_reject_bad_blocks() {
 
     let ctx = CudaContext::new().expect("ctx");
     let stream = ctx.stream().expect("stream");
-    for (g, probe_idx) in [(8usize, 3), (16usize, 4)] {
+    for (g, probe_idx) in [(2usize, 3), (4usize, 3), (8usize, 3), (16usize, 4)] {
         let p = ctx.attn_prefill_d128_g16_probe(probe_idx).expect("probe");
         if !p.supported {
             continue;
@@ -1134,7 +1134,7 @@ fn d128_paged_q8_g8_and_g16_match_f64_and_reject_bad_blocks() {
             .is_err(),
             "g={g}: window > 0 must be refused"
         );
-        // Host admission guards: unsupported G=4 and mixed K=Q8/V=F16 must be refused without latching TERMINAL.
+        // Host admission guards: unsupported G=3 and mixed K=Q8/V=F16 must be refused without latching TERMINAL.
         let mut mixed_views = views;
         mixed_views[1].layout.storage = AttnKvStorage::F16;
         mixed_views[1].layout.scales = None;
@@ -1178,6 +1178,9 @@ fn d128_paged_q8_g8_and_g16_match_f64_and_reject_bad_blocks() {
             .is_err(),
             "g={g}: mixed K=Q8/V=F16 must be refused"
         );
+        let g3_bytes = m_bad * 3 * n_kv_head * D128_DIM * 4;
+        let q_g3 = ctx.upload(&vec![0u8; g3_bytes]).expect("q_g3");
+        let out_g3 = ctx.upload(&vec![0u8; g3_bytes]).expect("out_g3");
         assert!(
             ctx.attn_prefill_paged(
                 &stream,
@@ -1186,7 +1189,7 @@ fn d128_paged_q8_g8_and_g16_match_f64_and_reject_bad_blocks() {
                     kv_views: Some(views),
                     shape: AttnPrefillShape {
                         m: m_bad,
-                        n_head: 4 * n_kv_head,
+                        n_head: 3 * n_kv_head,
                         n_kv_head,
                         head_dim: D128_DIM,
                         cache_rows: CACHE_ROWS,
@@ -1200,17 +1203,13 @@ fn d128_paged_q8_g8_and_g16_match_f64_and_reject_bad_blocks() {
                     },
                     q_tile: CPF_ATTN_Q_TILE,
                     scale: D128_SCALE,
-                    q: q_bad
-                        .range(0, m_bad * 4 * n_kv_head * D128_DIM * 4)
-                        .unwrap(),
+                    q: q_g3.range(0, g3_bytes).unwrap(),
                     proj: None,
                     sinks: None,
                     k_cache: views[0].payload,
                     v_cache: views[1].payload,
                     part: part_bad.range(0, part_bad_bytes).unwrap(),
-                    out: out_g
-                        .range(0, m_bad * 4 * n_kv_head * D128_DIM * 4)
-                        .unwrap(),
+                    out: out_g3.range(0, g3_bytes).unwrap(),
                     status: None,
                 },
                 AttnBlockTable {
@@ -1219,7 +1218,7 @@ fn d128_paged_q8_g8_and_g16_match_f64_and_reject_bad_blocks() {
                 },
             )
             .is_err(),
-            "g={g}: G=4 must be refused on paged D=128"
+            "g={g}: G=3 must be refused on paged D=128"
         );
     }
 }

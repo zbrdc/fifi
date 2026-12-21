@@ -1130,8 +1130,8 @@ fn check_kv_views(
 }
 
 /// The rules of the paged head_dim 128 Q8 FA2 kernels on top of the shared view checks: both
-/// planes Q8 affine with 32-value groups and no bias, GQA group 8 or 16, and 8-byte aligned
-/// payload/strides matching `q8_d128_fa2_views`.
+/// planes Q8 affine with 32-value groups and no bias, GQA group in {2, 4, 8, 16}, and 8-byte
+/// aligned payload/strides matching `q8_d128_fa2_views`.
 fn check_d128_paged(
     call: &AttnPrefillCall<'_>,
     views: &[AttnKvView<'_>; 2],
@@ -1141,10 +1141,14 @@ fn check_d128_paged(
         16
     } else if shape.n_head == 8 * shape.n_kv_head {
         8
+    } else if shape.n_head == 4 * shape.n_kv_head {
+        4
+    } else if shape.n_head == 2 * shape.n_kv_head {
+        2
     } else {
         return Err(rule(
             "paged",
-            "paged head_dim 128 prefill requires GQA group 8 or 16",
+            "paged head_dim 128 prefill requires GQA group 2, 4, 8, or 16",
         ));
     };
     let mut fast_signed_f16 = true;
@@ -1349,12 +1353,14 @@ impl CudaContext {
             ));
         }
         if call.shape.head_dim == 128
+            && call.shape.n_head != 2 * call.shape.n_kv_head
+            && call.shape.n_head != 4 * call.shape.n_kv_head
             && call.shape.n_head != 8 * call.shape.n_kv_head
             && call.shape.n_head != 16 * call.shape.n_kv_head
         {
             return Err(rule(
                 "paged",
-                "paged head_dim 128 prefill requires GQA group 8 or 16",
+                "paged head_dim 128 prefill requires GQA group 2, 4, 8, or 16",
             ));
         }
         if call.span.window != 0 || call.span.ring != 0 {
