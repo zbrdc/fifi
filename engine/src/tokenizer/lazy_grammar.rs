@@ -17,8 +17,9 @@ use super::encode::VocabPieces;
 use super::protocol::{CallGrammar, ChatProtocol, ReasoningFraming};
 use super::toolcall::{Start, ToolSchemas};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 mod harmony;
@@ -859,7 +860,7 @@ pub enum OutputConstraintKind {
 }
 
 /// Optional leading reasoning configuration permitted before the constrained output body.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ReasoningPreamble {
     pub start_in_reasoning: bool,
     pub allow_optional_open: bool,
@@ -1596,7 +1597,7 @@ fn parse_nonneg_usize(val: Option<&Value>, field: &str) -> Result<Option<usize>,
     Ok(Some(u))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Utf8Step {
     Ready,
     Cont1,
@@ -1637,14 +1638,14 @@ impl Utf8Step {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum StrEscape {
     None,
     Backslash,
     Hex(u8, u16),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum NumStage {
     Start,
     Minus,
@@ -1666,14 +1667,14 @@ impl NumStage {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ArrayStage {
     AfterOpen,
     AfterValue,
     Comma,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ObjStage {
     AfterOpen,
     InKey {
@@ -1696,7 +1697,7 @@ enum ObjStage {
     AfterComma,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum JsonFrame {
     Null {
         pos: u8,
@@ -1734,14 +1735,14 @@ enum JsonFrame {
 
 const MAX_JSON_NESTING: usize = 64;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct OneOfMarker {
     group_id: u64,
     branch_idx: usize,
     return_depth: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum PreambleStage {
     Body,
     WaitClose { matched: usize },
@@ -1749,7 +1750,7 @@ enum PreambleStage {
     AfterCloseWs,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct SchemaThread {
     preamble: PreambleStage,
     stack: Vec<JsonFrame>,
@@ -1764,6 +1765,16 @@ struct JsonEngineState {
     preamble_cfg: ReasoningPreamble,
     threads: Vec<SchemaThread>,
     next_group_id: u64,
+}
+
+impl Hash for JsonEngineState {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.preamble_cfg.hash(state);
+        self.threads.hash(state);
+        if self.threads.iter().any(|t| !t.oneof_stack.is_empty()) {
+            self.next_group_id.hash(state);
+        }
+    }
 }
 
 impl JsonEngineState {
@@ -2975,6 +2986,89 @@ fn fill_trie_bitmask<S: Clone>(
     }
 }
 
+/// Maximum cached state bitmasks per matcher (`64 * ceil(262144 / 32) * 4 = 2,097,152 B`
+/// at `vocab = 262,144`, verified with `math-ledger`).
+const BITMASK_CACHE_CAP: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct JsonMaskKey {
+    threads: Vec<SchemaThread>,
+    oneof_group_id: Option<u64>,
+}
+
+impl JsonMaskKey {
+    fn from_state(state: &JsonEngineState) -> Self {
+        let oneof_group_id = state
+            .threads
+            .iter()
+            .any(|t| !t.oneof_stack.is_empty())
+            .then_some(state.next_group_id);
+        Self {
+            threads: state.threads.clone(),
+            oneof_group_id,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BitmaskCache<K> {
+    entries: HashMap<K, (usize, Arc<[u32]>)>,
+    order: VecDeque<K>,
+    #[cfg(test)]
+    hits: usize,
+    #[cfg(test)]
+    misses: usize,
+}
+
+impl<K> Default for BitmaskCache<K> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+        }
+    }
+}
+
+impl<K: Clone + Eq + Hash> BitmaskCache<K> {
+    fn copy_hit(&mut self, key: &K, mask: &mut LogitBitmask) -> bool {
+        if let Some((vocab, words)) = self.entries.get(key)
+            && *vocab == mask.vocab
+            && words.len() == mask.words.len()
+        {
+            mask.words.copy_from_slice(words);
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            return true;
+        }
+        #[cfg(test)]
+        {
+            self.misses += 1;
+        }
+        false
+    }
+
+    fn insert(&mut self, key: K, mask: &LogitBitmask) {
+        let value = (mask.vocab, Arc::<[u32]>::from(mask.words.as_slice()));
+        if self.entries.contains_key(&key) {
+            self.entries.insert(key, value);
+            return;
+        }
+        if self.entries.len() >= BITMASK_CACHE_CAP
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+}
+
 /// [`ConstraintMatcher`] enforcing a compiled JSON Schema (plus optional leading reasoning block).
 #[derive(Clone, Debug)]
 pub struct JsonSchemaMatcher {
@@ -2984,6 +3078,7 @@ pub struct JsonSchemaMatcher {
     state: JsonEngineState,
     initial: JsonEngineState,
     checkpoints: Vec<JsonEngineState>,
+    mask_cache: BitmaskCache<JsonMaskKey>,
 }
 
 impl JsonSchemaMatcher {
@@ -3019,6 +3114,7 @@ impl JsonSchemaMatcher {
             state: initial.clone(),
             initial,
             checkpoints: Vec::new(),
+            mask_cache: BitmaskCache::default(),
         })
     }
 
@@ -3029,6 +3125,10 @@ impl JsonSchemaMatcher {
 
 impl ConstraintMatcher for JsonSchemaMatcher {
     fn fill_bitmask(&mut self, mask: &mut LogitBitmask) -> Result<(), ConstraintError> {
+        let key = JsonMaskKey::from_state(&self.state);
+        if self.mask_cache.copy_hit(&key, mask) {
+            return Ok(());
+        }
         mask.clear();
         let can_eos = self.state.can_finish_eos();
         if can_eos {
@@ -3052,6 +3152,7 @@ impl ConstraintMatcher for JsonSchemaMatcher {
         fill_trie_bitmask(&self.pieces, mask, self.state.clone(), &mut |st, byte| {
             st.step_bytes(&[byte])
         });
+        self.mask_cache.insert(key, mask);
         Ok(())
     }
 
@@ -3137,7 +3238,7 @@ struct CompiledTool {
     additional: AdditionalProps,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum TagValueMode {
     RawString {
         exact: Option<Vec<u8>>,
@@ -3160,7 +3261,7 @@ enum TagValueMode {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ColonFrame {
     Null {
         pos: u8,
@@ -3198,7 +3299,7 @@ enum ColonFrame {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ColonObjStage {
     AfterOpen,
     BareKey {
@@ -3222,7 +3323,7 @@ enum ColonObjStage {
     AfterComma,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ToolCallThread {
     Preamble(PreambleStage),
     /// Reasoning wait for a Mistral call envelope. `[TOOL_CALLS]` ends reasoning
@@ -3320,7 +3421,7 @@ enum ToolCallThread {
     Complete,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum XmlPairsStage {
     AfterToolName {
         buf: Vec<u8>,
@@ -5825,6 +5926,7 @@ pub struct ToolCallConstraintMatcher {
     engine: ToolCallEngine,
     initial: ToolCallEngine,
     checkpoints: Vec<ToolCallEngine>,
+    mask_cache: BitmaskCache<Vec<ToolCallThread>>,
 }
 
 impl ToolCallConstraintMatcher {
@@ -5845,6 +5947,7 @@ impl ToolCallConstraintMatcher {
             engine: initial.clone(),
             initial,
             checkpoints: Vec::new(),
+            mask_cache: BitmaskCache::default(),
         })
     }
 
@@ -5855,6 +5958,9 @@ impl ToolCallConstraintMatcher {
 
 impl ConstraintMatcher for ToolCallConstraintMatcher {
     fn fill_bitmask(&mut self, mask: &mut LogitBitmask) -> Result<(), ConstraintError> {
+        if self.mask_cache.copy_hit(&self.engine.threads, mask) {
+            return Ok(());
+        }
         mask.clear();
         if self.engine.is_complete() {
             mask.set(self.eos_token_id, true);
@@ -5875,6 +5981,7 @@ impl ConstraintMatcher for ToolCallConstraintMatcher {
         fill_trie_bitmask(&self.pieces, mask, self.engine.clone(), &mut |eng, byte| {
             eng.step_bytes(&[byte])
         });
+        self.mask_cache.insert(self.engine.threads.clone(), mask);
         Ok(())
     }
 
@@ -6930,5 +7037,171 @@ mod tests {
         let mask = ctrl.next_bitmask().unwrap().unwrap();
         assert!(!mask.is_allowed(u32::from(b'x')));
         assert!(mask.is_allowed(u32::from(b'{')));
+    }
+
+    #[test]
+    fn json_schema_bitmask_cache_hits_repeating_states_and_matches_fresh_matcher() {
+        let vocab = ascii_vocab();
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "msg": { "type": "string" } },
+            "required": ["msg"],
+            "additionalProperties": false
+        });
+        let mut cached = JsonSchemaMatcher::new(&schema, Arc::clone(&vocab), 128).unwrap();
+        let mut mask = LogitBitmask::empty(vocab.bytes.len());
+        let mut fresh_mask = LogitBitmask::empty(vocab.bytes.len());
+        let payload = br#"{"msg":"aaaaaaaaaaaaaaaaaaaa"}"#;
+        for (idx, &b) in payload.iter().enumerate() {
+            cached.fill_bitmask(&mut mask).unwrap();
+            let mut fresh = JsonSchemaMatcher::new(&schema, Arc::clone(&vocab), 128).unwrap();
+            for &prev in &payload[..idx] {
+                fresh.accept_token(u32::from(prev)).unwrap();
+            }
+            fresh.fill_bitmask(&mut fresh_mask).unwrap();
+            assert_eq!(mask.words, fresh_mask.words, "mismatch at byte {idx}");
+            if idx == payload.len() - 1 {
+                // Checkpoint before closing `}`, consume `}`, verify EOS allowed,
+                // then roll back and verify EOS is disallowed again.
+                cached.checkpoint().unwrap();
+                let done = cached.accept_token(u32::from(b)).unwrap();
+                assert!(done);
+                cached.fill_bitmask(&mut mask).unwrap();
+                assert!(mask.is_allowed(128));
+                cached.rollback(1).unwrap();
+                cached.fill_bitmask(&mut mask).unwrap();
+                assert!(!mask.is_allowed(128));
+            } else {
+                let done = cached.accept_token(u32::from(b)).unwrap();
+                assert!(!done, "unexpected completion at byte {idx}");
+            }
+        }
+        assert!(
+            cached.mask_cache.hits >= 19 && cached.mask_cache.misses > 0,
+            "expected repeating string body hits and misses, got hits={} misses={}",
+            cached.mask_cache.hits,
+            cached.mask_cache.misses
+        );
+        // A mask with a different vocab size must bypass any cached entry.
+        let mut small_mask = LogitBitmask::empty(16);
+        let prev_misses = cached.mask_cache.misses;
+        cached.fill_bitmask(&mut small_mask).unwrap();
+        assert_eq!(cached.mask_cache.misses, prev_misses + 1);
+    }
+
+    #[test]
+    fn json_schema_bitmask_cache_preserves_oneof_branch_parity() {
+        let vocab = ascii_vocab();
+        let schema = serde_json::json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": { "a": { "type": "string" } },
+                    "required": ["a"],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "properties": { "b": { "type": "integer" } },
+                    "required": ["b"],
+                    "additionalProperties": false
+                }
+            ]
+        });
+        let mut cached = JsonSchemaMatcher::new(&schema, Arc::clone(&vocab), 128).unwrap();
+        let mut mask = LogitBitmask::empty(vocab.bytes.len());
+        let mut fresh_mask = LogitBitmask::empty(vocab.bytes.len());
+        let payload = br#"{"a":"zzzzzz"}"#;
+        for (idx, &b) in payload.iter().enumerate() {
+            cached.fill_bitmask(&mut mask).unwrap();
+            let mut fresh = JsonSchemaMatcher::new(&schema, Arc::clone(&vocab), 128).unwrap();
+            for &prev in &payload[..idx] {
+                fresh.accept_token(u32::from(prev)).unwrap();
+            }
+            fresh.fill_bitmask(&mut fresh_mask).unwrap();
+            assert_eq!(mask.words, fresh_mask.words, "oneOf mismatch at byte {idx}");
+            cached.accept_token(u32::from(b)).unwrap();
+        }
+        assert!(cached.is_complete());
+        assert!(cached.mask_cache.hits >= 5);
+    }
+
+    #[test]
+    fn tool_call_bitmask_cache_hits_repeating_string_args_and_matches_fresh() {
+        let vocab = ascii_vocab();
+        let tools = vec![ToolSpec(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "echo",
+                "description": "Echo text",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "text": { "type": "string" } },
+                    "required": ["text"],
+                    "additionalProperties": false
+                }
+            }
+        }))];
+        let mut cached = ToolCallConstraintMatcher::new(
+            &tools,
+            None,
+            CallGrammar::JsonEnvelope {
+                open: "<tool_call>",
+                close: "</tool_call>",
+            },
+            Arc::clone(&vocab),
+            128,
+            HashSet::from([128]),
+            ReasoningPreamble::default(),
+        )
+        .unwrap();
+        let mut mask = LogitBitmask::empty(vocab.bytes.len());
+        let mut fresh_mask = LogitBitmask::empty(vocab.bytes.len());
+        let payload =
+            br#"<tool_call>{"name":"echo","arguments":{"text":"bbbbbbbbbbbb"}}</tool_call>"#;
+        for (idx, &b) in payload.iter().enumerate() {
+            cached.fill_bitmask(&mut mask).unwrap();
+            let mut fresh = ToolCallConstraintMatcher::new(
+                &tools,
+                None,
+                CallGrammar::JsonEnvelope {
+                    open: "<tool_call>",
+                    close: "</tool_call>",
+                },
+                Arc::clone(&vocab),
+                128,
+                HashSet::from([128]),
+                ReasoningPreamble::default(),
+            )
+            .unwrap();
+            for &prev in &payload[..idx] {
+                fresh.accept_token(u32::from(prev)).unwrap();
+            }
+            fresh.fill_bitmask(&mut fresh_mask).unwrap();
+            assert_eq!(mask.words, fresh_mask.words, "mismatch at byte {idx}");
+            cached.accept_token(u32::from(b)).unwrap();
+        }
+        assert!(cached.is_complete());
+        assert!(
+            cached.mask_cache.hits >= 11 && cached.mask_cache.misses > 0,
+            "expected repeating tool-arg string hits and misses, got hits={} misses={}",
+            cached.mask_cache.hits,
+            cached.mask_cache.misses
+        );
+    }
+
+    #[test]
+    fn bitmask_cache_enforces_fifo_capacity_bound() {
+        let mut cache: BitmaskCache<u32> = BitmaskCache::default();
+        let mut mask = LogitBitmask::empty(32);
+        for key in 0..(BITMASK_CACHE_CAP as u32 + 10) {
+            mask.words[0] = key;
+            cache.insert(key, &mask);
+        }
+        assert_eq!(cache.entries.len(), BITMASK_CACHE_CAP);
+        assert_eq!(cache.order.len(), BITMASK_CACHE_CAP);
+        assert!(!cache.copy_hit(&0, &mut mask));
+        assert!(cache.copy_hit(&(BITMASK_CACHE_CAP as u32 + 9), &mut mask));
+        assert_eq!(mask.words[0], BITMASK_CACHE_CAP as u32 + 9);
     }
 }
