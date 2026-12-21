@@ -28,6 +28,7 @@ pub(crate) enum ParkProfile {
 }
 
 /// Region of a parked payload being staged through the ping-pong buffer.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StagingRegion {
     State,
@@ -35,6 +36,7 @@ pub(crate) enum StagingRegion {
 }
 
 /// A single bounded staging chunk for asynchronous H2D/D2H transfer.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StagingChunk {
     /// Alternating staging buffer slot (`0` or `1`).
@@ -163,6 +165,7 @@ impl ParkedPayload {
 
     /// Generates a bounded double-buffer staging plan splitting payload sections
     /// into chunks of at most `stage_bytes` with alternating ping-pong `buffer_slot` (`0` or `1`).
+    #[cfg(test)]
     pub(crate) fn staging_chunks(&self, stage_bytes: usize) -> Result<Vec<StagingChunk>, EngError> {
         if stage_bytes == 0 {
             return Err(EngError::BadRequest(
@@ -204,6 +207,7 @@ impl ParkedPayload {
 
     /// Reassembles `ParkedPayload` from transferred chunks after D2H capture verification,
     /// verifying exact coverage without gaps, overlaps, invalid buffer slots, or out-of-bounds writes.
+    #[cfg(test)]
     pub(crate) fn reassemble_from_chunks(
         state_len: usize,
         kv_len: usize,

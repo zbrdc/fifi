@@ -42,7 +42,6 @@ use crate::family::parking::ParkedPayload;
 #[cfg(feature = "native-cuda")]
 use crate::family::parking::{
     PARK_FORMAT_VERSION, ParkIdentity, ParkKey, ParkProfile, ParkStore, ParkStoreSnapshot,
-    StagingChunk,
 };
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::PinnedPingPong;
@@ -85,9 +84,6 @@ use crate::sched::dormant_recall::{
 pub(crate) type ChunkId = [u8; 32];
 
 pub(crate) const DEFAULT_PARK_MIB: u64 = 256;
-
-#[cfg(feature = "native-cuda")]
-const STAGE_CHUNK_BYTES: usize = 65_536;
 
 /// Session-pool-independent storage tier configuration for dormant KV tiers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4051,9 +4047,10 @@ impl DormantRecallStage {
         self.copy_stream.record(&self.sync_event)?;
         self.pinned.wait(&self.sync_event)?;
 
-        let mut raw_bytes = vec![0u8; total_bytes];
+        let mut raw_bytes =
+            crate::family::kv_disk::alloc_zeroed_bytes("dormant park", total_bytes)?;
         self.pinned.read(0, &mut raw_bytes)?;
-        let payload = build_verified_payload(raw_bytes)?;
+        let payload = build_verified_payload(raw_bytes);
         self.park_host_payload(
             logical_block_idx,
             chunk_id,
@@ -4138,7 +4135,7 @@ impl DormantRecallStage {
             return Ok(());
         }
         let total_bytes = spilled.payload.len();
-        let payload = build_verified_payload(spilled.payload)?;
+        let payload = build_verified_payload(spilled.payload);
         self.park_host_payload(
             victim_block,
             spilled.chunk_id,
@@ -4833,7 +4830,7 @@ impl DormantRecallStage {
         }
         let old_meta = self.parked.get(&logical_block_idx).cloned();
         let park_key = self.make_park_key(logical_block_idx, chunk_id, valid_tokens)?;
-        let payload = build_verified_payload(raw_bytes)?;
+        let payload = build_verified_payload(raw_bytes);
         self.park_host_payload(
             logical_block_idx,
             chunk_id,
@@ -5530,25 +5527,12 @@ fn zero_block_slices_at(
 }
 
 #[cfg(feature = "native-cuda")]
-fn build_verified_payload(kv_rows: Vec<u8>) -> Result<ParkedPayload, EngError> {
+fn build_verified_payload(kv_rows: Vec<u8>) -> ParkedPayload {
     let digest = crate::digest::sha256_bytes(&kv_rows);
-    let candidate = ParkedPayload {
+    ParkedPayload {
         state: digest.to_vec(),
         kv_rows,
-    };
-    let stage_bytes = candidate.kv_rows.len().clamp(1, STAGE_CHUNK_BYTES);
-    let chunks: Vec<StagingChunk> = candidate.staging_chunks(stage_bytes)?;
-    let refs: Vec<(StagingChunk, &[u8])> = chunks
-        .iter()
-        .map(|&chunk| {
-            let src = match chunk.region {
-                crate::family::parking::StagingRegion::State => &candidate.state,
-                crate::family::parking::StagingRegion::KvRows => &candidate.kv_rows,
-            };
-            (chunk, &src[chunk.src_offset..chunk.src_offset + chunk.len])
-        })
-        .collect();
-    ParkedPayload::reassemble_from_chunks(candidate.state.len(), candidate.kv_rows.len(), &refs)
+    }
 }
 
 #[cfg(feature = "native-cuda")]
