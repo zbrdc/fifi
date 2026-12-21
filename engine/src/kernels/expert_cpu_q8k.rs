@@ -1035,8 +1035,8 @@ mod tests {
                 0,
             ),
             (
-                "tiered/policy.rs",
-                include_str!("../family/qwen/qwen36/tiered/policy.rs"),
+                "expert_tier/policy.rs",
+                include_str!("../expert_tier/policy.rs"),
                 0,
             ),
             (

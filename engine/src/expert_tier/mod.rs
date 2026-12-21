@@ -21,8 +21,9 @@
 //! 3. a GPU expert kernel: [`GpuExpertStore`] uploads an expert part and reports free VRAM; the
 //!    family's decode step calls its own device kernel on resident keys.
 //!
-//! The CPU pool (`cpu_pool`), expert locator (`locator`), layer server (`server`), and router
-//! guess (`guess`) now live directly in this shared module alongside [`MappedFile`](crate::family::mapped_file).
+//! The CPU pool (`cpu_pool`), expert locator (`locator`), layer server (`server`), router
+//! guess (`guess`), and tier policy (`policy`, [`PolicyMode`], [`TieredConfig`]) now live
+//! directly in this shared module alongside [`MappedFile`](crate::family::mapped_file).
 
 mod cpu;
 pub mod cpu_pool;
@@ -31,6 +32,8 @@ pub mod guess;
 pub mod locator;
 mod overlap;
 mod plan;
+pub mod policy;
+pub use policy::{PolicyMode, TieredConfig};
 mod report;
 mod residency;
 pub mod server;

@@ -3,11 +3,8 @@ use super::{ExpertLayer, GgufCuda, bad, streaming::Matrix};
 use crate::family::inkling2::switches::Switch;
 use crate::{
     EngError,
-    expert_tier::{CudaBankLease, ExpertId},
-    family::{
-        inkling2::TextSpec,
-        qwen::qwen36::tiered::{PolicyMode, TieredConfig, policy::ExpertPolicy},
-    },
+    expert_tier::{CudaBankLease, ExpertId, PolicyMode, TieredConfig, policy::ExpertPolicy},
+    family::inkling2::TextSpec,
     kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, PinnedUploader},
 };
 
