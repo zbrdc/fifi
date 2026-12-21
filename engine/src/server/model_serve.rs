@@ -796,9 +796,7 @@ pub(crate) fn build_config(args: &ModelServeArgs) -> Result<Config, StartupError
     }
 
     let backend = if discovered.family == nemochonk::FAMILY {
-        if discovered.weight_format == "gguf"
-            && cfg!(all(feature = "native-cuda", target_os = "linux"))
-        {
+        if discovered.weight_format == "gguf" && nemochonk::serve::cuda_enabled_for_gguf() {
             "cuda"
         } else {
             "cpu"

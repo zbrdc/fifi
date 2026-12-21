@@ -41,6 +41,28 @@ fn trained_context(file: &Path) -> Result<u32, EngError> {
     }
 }
 
+/// Resolve whether NemoChonk GGUF serving selects the CUDA path.
+///
+/// `FIFI_NEMOCHONK_CUDA=0` (or `false`/`off`/`no`) forces the host CPU fallback
+/// for explicit rollback; unset keeps the build default (`native-cuda` on Linux).
+pub(crate) fn resolve_cuda_enabled(env_override: Option<&str>, native_cuda: bool) -> bool {
+    if !native_cuda {
+        return false;
+    }
+    !matches!(
+        env_override.map(str::trim),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+pub(crate) fn cuda_enabled_for_gguf() -> bool {
+    let raw = std::env::var("FIFI_NEMOCHONK_CUDA").ok();
+    resolve_cuda_enabled(
+        raw.as_deref(),
+        cfg!(all(feature = "native-cuda", target_os = "linux")),
+    )
+}
+
 pub(crate) fn start_engine(
     model: &Path,
     tokenizer_dir: &Path,
@@ -72,8 +94,7 @@ pub(crate) fn start_engine(
         bundle.eos_token_ids().to_vec(),
     );
     let limit = bounded_context(FAMILY, requested_context, trained)?;
-    let cuda = cfg!(all(feature = "native-cuda", target_os = "linux"))
-        && matches!(&backend, Backend::Gguf(_));
+    let cuda = cuda_enabled_for_gguf() && matches!(&backend, Backend::Gguf(_));
     if cuda {
         crate::family::project::nemo::require_discrete_cuda_host(
             crate::family::mem::is_integrated_uma_host(),
@@ -99,4 +120,23 @@ pub(crate) fn start_engine(
         context_limit: limit,
     };
     Ok((started, cuda))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_cuda_enabled;
+
+    #[test]
+    fn cuda_rollback_override_disables_gguf_cuda_only_on_explicit_false() {
+        assert!(resolve_cuda_enabled(None, true));
+        assert!(resolve_cuda_enabled(Some("1"), true));
+        assert!(resolve_cuda_enabled(Some(" true "), true));
+        assert!(!resolve_cuda_enabled(Some("0"), true));
+        assert!(!resolve_cuda_enabled(Some(" 0 "), true));
+        assert!(!resolve_cuda_enabled(Some("false"), true));
+        assert!(!resolve_cuda_enabled(Some("off"), true));
+        assert!(!resolve_cuda_enabled(Some("no"), true));
+        assert!(!resolve_cuda_enabled(None, false));
+        assert!(!resolve_cuda_enabled(Some("1"), false));
+    }
 }

@@ -1859,7 +1859,7 @@ fn plan_minicpm5_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, St
 }
 
 fn nemochonk_cuda_enabled() -> bool {
-    cfg!(all(feature = "native-cuda", target_os = "linux"))
+    nemochonk::serve::cuda_enabled_for_gguf()
 }
 
 fn plan_nemochonk_demand(

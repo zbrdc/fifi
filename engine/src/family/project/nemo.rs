@@ -1063,17 +1063,18 @@ mod cuda_state {
             let plan = cuda.bank_plan;
             let layer_bytes = cuda.layer_bytes;
             let dense = CudaProjector::new()?;
+            let context = dense.context();
+            let headroom = vram_headroom_for_total(context.memory_info()?.total as u64);
             let names: Vec<&str> = dense_names.iter().map(String::as_str).collect();
             let options = LoadOptions {
                 reserve: Reserve {
                     kv_cache: 0,
                     work: 0,
-                    headroom: 1 << 30,
+                    headroom,
                 },
                 ..LoadOptions::default()
             };
             let weights = dense.load(&gguf, &names, options)?;
-            let context = dense.context();
             let stream = context.stream()?;
             let x_buf = context.allocate(scratch_bytes)?;
             let y_buf = context.allocate(scratch_bytes)?;
@@ -1112,8 +1113,9 @@ mod cuda_state {
                     .saturating_sub(plan.host_bytes())
                     .saturating_sub(CUDA_HOST_STAGING_RESERVE),
                 Err(error) => {
-                    eprintln!(
-                        "nemochonk cuda: host memory is unreadable ({error:?}); non-resident layers are read from disk"
+                    tracing::warn!(
+                        error = ?error,
+                        "nemochonk cuda: host memory is unreadable; non-resident layers are read from disk"
                     );
                     0
                 }
@@ -1256,6 +1258,7 @@ mod cuda_state {
                     latent_bytes.extend_from_slice(&value.to_le_bytes());
                 }
                 context.upload_at(x_buf, 0, &latent_bytes)?;
+                let mut up_calls = Vec::with_capacity(count);
                 for (row, &(expert, _)) in selected.iter().enumerate() {
                     let id = ExpertId {
                         layer: slot as u32,
@@ -1279,17 +1282,15 @@ mod cuda_state {
                         })?;
                         lease.part(id, 0)?.data
                     };
-                    context.dense_gemv(
-                        compute,
-                        DenseGemvCall {
-                            shape: DenseGemvShape::packed(1, *expert_ff, *latent_dim),
-                            dtype: DenseDtype::PackedGguf(GgufType::Mxfp4),
-                            w: weight,
-                            x: x_buf.range(0, *latent_dim * 4)?,
-                            y: y_buf.range(row * *expert_ff * 4, *expert_ff * 4)?,
-                        },
-                    )?;
+                    up_calls.push(DenseGemvCall {
+                        shape: DenseGemvShape::packed(1, *expert_ff, *latent_dim),
+                        dtype: DenseDtype::PackedGguf(GgufType::Mxfp4),
+                        w: weight,
+                        x: x_buf.range(0, *latent_dim * 4)?,
+                        y: y_buf.range(row * *expert_ff * 4, *expert_ff * 4)?,
+                    });
                 }
+                context.dense_gemv_group(compute, &up_calls)?;
                 compute.synchronize()?;
                 context.download_range(y_buf.range(0, up_host.len())?, &mut up_host)?;
                 let mut activated = Vec::with_capacity(count * *expert_ff * 4);
@@ -1308,6 +1309,7 @@ mod cuda_state {
                     }
                 }
                 context.upload_at(x_buf, 0, &activated)?;
+                let mut down_calls = Vec::with_capacity(count);
                 for (row, &(expert, _)) in selected.iter().enumerate() {
                     let id = ExpertId {
                         layer: slot as u32,
@@ -1331,17 +1333,15 @@ mod cuda_state {
                         })?;
                         lease.part(id, 1)?.data
                     };
-                    context.dense_gemv(
-                        compute,
-                        DenseGemvCall {
-                            shape: DenseGemvShape::packed(1, *latent_dim, *expert_ff),
-                            dtype: DenseDtype::PackedGguf(GgufType::Mxfp4),
-                            w: weight,
-                            x: x_buf.range(row * *expert_ff * 4, *expert_ff * 4)?,
-                            y: y_buf.range(row * *latent_dim * 4, *latent_dim * 4)?,
-                        },
-                    )?;
+                    down_calls.push(DenseGemvCall {
+                        shape: DenseGemvShape::packed(1, *latent_dim, *expert_ff),
+                        dtype: DenseDtype::PackedGguf(GgufType::Mxfp4),
+                        w: weight,
+                        x: x_buf.range(row * *expert_ff * 4, *expert_ff * 4)?,
+                        y: y_buf.range(row * *latent_dim * 4, *latent_dim * 4)?,
+                    });
                 }
+                context.dense_gemv_group(compute, &down_calls)?;
                 compute.synchronize()?;
                 context.download_range(y_buf.range(0, down_host.len())?, &mut down_host)?;
             }
