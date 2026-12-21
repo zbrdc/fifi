@@ -10,7 +10,6 @@ use crate::EngError;
 use crate::kernels::cuda::context::{
     Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
 };
-#[cfg(test)]
 use crate::kernels::cuda::native::resident::sparse_block_sketch::{
     BlockSketchAppendDataRaw, sparse_block_sketch_append_chunk_launch,
     sparse_block_sketch_append_launch,
@@ -86,7 +85,6 @@ impl BlockSketchAppendShape {
     }
 }
 
-#[cfg(test)]
 pub(crate) struct BlockSketchAppendData<'a> {
     pub(crate) k: DeviceRange<'a>,
     pub(crate) basis: DeviceRange<'a>,
@@ -197,7 +195,6 @@ fn check_append_shape(
     })
 }
 
-#[cfg(test)]
 fn check_append_ranges(
     data: &BlockSketchAppendData<'_>,
     shape: &BlockSketchAppendShape,
@@ -287,7 +284,6 @@ impl CudaContext {
     }
 
     /// Folds `shape.rows` decode tokens at device word `*pos` into one layer's block bounds.
-    #[cfg(test)]
     pub(crate) fn sparse_block_sketch_append(
         &self,
         stream: &DeviceStream,
@@ -326,7 +322,6 @@ impl CudaContext {
     }
 
     /// Folds `shape.rows` prefill tokens at host base position `pos0` into one layer's block bounds.
-    #[cfg(test)]
     pub(crate) fn sparse_block_sketch_append_chunk(
         &self,
         stream: &DeviceStream,

@@ -142,16 +142,37 @@ pub(crate) fn plane_bytes_with_options(
     block_tokens: Option<usize>,
     block_sketch: bool,
 ) -> u64 {
+    plane_bytes_with_full_options(geom, cfg, block_tokens, block_sketch, false)
+}
+
+/// Exact device bytes of persistent sparse planes, optionally enabling block-summary-only mode
+/// (omitting per-token `sketch` and `scores` planes when `block_sketch && block_only`).
+pub(crate) fn plane_bytes_with_full_options(
+    geom: &SparseGeometry,
+    cfg: &SparseConfig,
+    block_tokens: Option<usize>,
+    block_sketch: bool,
+    block_only: bool,
+) -> u64 {
     let (n_kv_head, layers, capacity) = (geom.n_kv_head, geom.layers, geom.capacity);
-    let sketch = layers as u64 * n_kv_head as u64 * capacity as u64 * cfg.rank as u64 * 2;
-    let basis = n_kv_head as u64 * cfg.rank as u64 * geom.head_dim as u64 * 4;
-    let scores = n_kv_head as u64 * capacity as u64 * 4;
-    let row = cfg.row();
-    let indices = n_kv_head as u64 * row as u64 * 4;
-    let counts = n_kv_head as u64 * 4;
     let blocks = block_tokens
         .filter(|&bt| bt > 0)
         .map_or(0, |bt| capacity.div_ceil(bt) as u64);
+    let omit_token_planes = block_only && block_sketch && blocks > 0;
+    let sketch = if omit_token_planes {
+        0
+    } else {
+        layers as u64 * n_kv_head as u64 * capacity as u64 * cfg.rank as u64 * 2
+    };
+    let basis = n_kv_head as u64 * cfg.rank as u64 * geom.head_dim as u64 * 4;
+    let scores = if omit_token_planes {
+        0
+    } else {
+        n_kv_head as u64 * capacity as u64 * 4
+    };
+    let row = cfg.row();
+    let indices = n_kv_head as u64 * row as u64 * 4;
+    let counts = n_kv_head as u64 * 4;
     let block_sums = n_kv_head as u64 * blocks * 4;
     let (bounds, block_scores) = if block_sketch && blocks > 0 {
         (
@@ -271,13 +292,14 @@ mod sketch_binding {
 #[cfg(feature = "native-cuda")]
 pub(crate) struct SparseExec {
     basis: DeviceBuffer,
-    sketch: DeviceBuffer,
-    scores: DeviceBuffer,
+    sketch: Option<DeviceBuffer>,
+    scores: Option<DeviceBuffer>,
     block_sums: Option<DeviceBuffer>,
     block_bounds: Option<DeviceBuffer>,
     block_scores: Option<DeviceBuffer>,
     bounds_reset_from: Vec<std::cell::Cell<usize>>,
     block_tokens: Option<usize>,
+    block_only: bool,
     indices: DeviceBuffer,
     counts: DeviceBuffer,
     status: DeviceBuffer,
@@ -300,7 +322,7 @@ impl SparseExec {
         cfg: SparseConfig,
         headroom: u64,
     ) -> Result<Self, EngError> {
-        Self::new_inner(context, geom, cfg, headroom, None, false)
+        Self::new_inner(context, geom, cfg, headroom, None, false, false)
     }
 
     /// Allocates sparse planes plus per-block score-mass reduction buffer for `block_tokens`
@@ -324,6 +346,13 @@ impl SparseExec {
 
     /// Allocates sparse planes with per-block score-mass reductions and optional Level-2
     /// Quest-style `[layers][n_kv_head][blocks][2][rank]` fp16 min/max block-summary bounds.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "retained for callers without block-only sparse options"
+        )
+    )]
     pub(crate) fn new_with_options(
         context: &CudaContext,
         geom: SparseGeometry,
@@ -332,11 +361,36 @@ impl SparseExec {
         block_tokens: usize,
         block_sketch: bool,
     ) -> Result<Self, EngError> {
+        Self::new_with_full_options(
+            context,
+            geom,
+            cfg,
+            headroom,
+            block_tokens,
+            block_sketch,
+            false,
+        )
+    }
+
+    /// Allocates sparse planes with optional Level-2 block-summary bounds and optional
+    /// `block_only` mode (omitting per-token `sketch` and `scores` device planes).
+    pub(crate) fn new_with_full_options(
+        context: &CudaContext,
+        geom: SparseGeometry,
+        cfg: SparseConfig,
+        headroom: u64,
+        block_tokens: usize,
+        block_sketch: bool,
+        block_only: bool,
+    ) -> Result<Self, EngError> {
         if block_tokens == 0 || block_tokens > geom.capacity {
             return Err(rule(format!(
                 "block_tokens {block_tokens} must lie in 1..={}",
                 geom.capacity
             )));
+        }
+        if block_only && !block_sketch {
+            return Err(rule("block_only requires block_sketch".into()));
         }
         if block_sketch {
             super::block_sketch::BlockSketchGeometry {
@@ -357,6 +411,7 @@ impl SparseExec {
             headroom,
             Some(block_tokens),
             block_sketch,
+            block_only,
         )
     }
 
@@ -367,9 +422,11 @@ impl SparseExec {
         headroom: u64,
         block_tokens: Option<usize>,
         block_sketch: bool,
+        block_only: bool,
     ) -> Result<Self, EngError> {
         geom.check(&cfg)?;
-        let bytes = plane_bytes_with_options(&geom, &cfg, block_tokens, block_sketch);
+        let bytes =
+            plane_bytes_with_full_options(&geom, &cfg, block_tokens, block_sketch, block_only);
         let info = context.memory_info()?;
         if (info.free as u64) < bytes.saturating_add(headroom) {
             return Err(rule(format!(
@@ -384,12 +441,19 @@ impl SparseExec {
         }
         let basis = context.upload(&basis_bytes)?;
         let plane = geom.n_kv_head as u64 * geom.capacity as u64;
-        let sketch = context.allocate(
-            usize::try_from(plane * geom.layers as u64 * cfg.rank as u64 * 2)
-                .map_err(|_| rule("sketch plane above usize".into()))?,
-        )?;
-        let scores = context
-            .allocate(usize::try_from(plane * 4).map_err(|_| rule("scores above usize".into()))?)?;
+        let omit_token_planes = block_only && block_sketch && block_tokens.is_some();
+        let (sketch, scores) = if omit_token_planes {
+            (None, None)
+        } else {
+            let sketch = context.allocate(
+                usize::try_from(plane * geom.layers as u64 * cfg.rank as u64 * 2)
+                    .map_err(|_| rule("sketch plane above usize".into()))?,
+            )?;
+            let scores = context.allocate(
+                usize::try_from(plane * 4).map_err(|_| rule("scores above usize".into()))?,
+            )?;
+            (Some(sketch), Some(scores))
+        };
         let block_sums = if let Some(bt) = block_tokens {
             let block_bytes = (geom.n_kv_head as u64)
                 .checked_mul(geom.capacity.div_ceil(bt) as u64)
@@ -468,6 +532,7 @@ impl SparseExec {
             block_scores,
             bounds_reset_from,
             block_tokens,
+            block_only: omit_token_planes,
             indices,
             counts,
             status,
@@ -488,6 +553,10 @@ impl SparseExec {
 
     /// Sketch plane of `layer`, disjoint per layer so planes never alias.
     pub(crate) fn sketch_plane(&self, layer: usize) -> Result<DeviceRange<'_>, EngError> {
+        let buf = self
+            .sketch
+            .as_ref()
+            .ok_or_else(|| rule("per-token sketch plane omitted in block_only mode".into()))?;
         if layer >= self.geom.layers {
             return Err(rule(format!(
                 "layer {layer} is not one of 0..{}",
@@ -495,13 +564,17 @@ impl SparseExec {
             )));
         }
         let stride = self.geom.n_kv_head * self.geom.capacity * self.cfg.rank * 2;
-        self.sketch.range(layer * stride, stride)
+        buf.range(layer * stride, stride)
     }
 
     /// Score plane for a scoring launch: `f32 [n_kv_head][capacity]`.
     pub(crate) fn scores_range(&self) -> Result<DeviceRange<'_>, EngError> {
+        let buf = self
+            .scores
+            .as_ref()
+            .ok_or_else(|| rule("per-token scores plane omitted in block_only mode".into()))?;
         let bytes = self.geom.n_kv_head * self.geom.capacity * 4;
-        self.scores.range(0, bytes)
+        buf.range(0, bytes)
     }
 
     /// Logical block count (`capacity.div_ceil(block_tokens)`) for per-block score-mass readbacks.
@@ -529,6 +602,18 @@ impl SparseExec {
 
     pub(crate) fn block_sketch_enabled(&self) -> bool {
         self.block_bounds.is_some()
+    }
+
+    pub(crate) fn block_only_enabled(&self) -> bool {
+        self.block_only
+    }
+
+    pub(crate) fn sketch_bytes(&self) -> u64 {
+        self.sketch.as_ref().map_or(0, |b| b.bytes() as u64)
+    }
+
+    pub(crate) fn scores_bytes(&self) -> u64 {
+        self.scores.as_ref().map_or(0, |b| b.bytes() as u64)
     }
 
     pub(crate) fn block_bounds_bytes(&self) -> u64 {
@@ -640,8 +725,10 @@ impl SparseExec {
         self.counts.range(0, self.geom.n_kv_head * 4)
     }
 
-    pub(crate) fn scores_buffer(&self) -> &DeviceBuffer {
-        &self.scores
+    pub(crate) fn scores_buffer(&self) -> Result<&DeviceBuffer, EngError> {
+        self.scores
+            .as_ref()
+            .ok_or_else(|| rule("per-token scores plane omitted in block_only mode".into()))
     }
 
     pub(crate) fn indices_buffer(&self) -> &DeviceBuffer {
@@ -884,6 +971,18 @@ mod tests {
         );
         let with_blocks = plane_bytes_with_block_tokens(&geom(), &cfg, Some(128));
         assert_eq!(with_blocks, bytes + 8 * ((1 << 17) / 128) * 4);
+        let block_only = plane_bytes_with_full_options(&geom(), &cfg, Some(128), true, true);
+        let bounds = 28u64 * 8 * ((1 << 17) / 128) * 2 * 16 * 2;
+        let block_scores = 8u64 * ((1 << 17) / 128) * 4;
+        assert_eq!(
+            block_only,
+            with_blocks - (939_524_096 + 8 * (1 << 17) * 4) + bounds + block_scores
+        );
+        assert_eq!(
+            939_524_096u64 / bounds,
+            64,
+            "block bounds must be 64x smaller than per-token sketch at bt=128"
+        );
     }
 
     #[test]

@@ -4454,6 +4454,7 @@ mod tests {
             host_attn: false,
             sparse_prefill: false,
             block_sketch: false,
+            block_only: false,
             prefill_cold_blocks: 64,
             // Small RAM budget forces spill into local NVMe as well.
             park_budget_bytes: 512 * 1024,
@@ -4678,6 +4679,7 @@ mod tests {
             host_attn: false,
             sparse_prefill: false,
             block_sketch: false,
+            block_only: false,
             prefill_cold_blocks: 64,
             park_budget_bytes: 256 * 1024,
             nvme_dir: Some(nvme_tmp.path().to_path_buf()),
@@ -5416,6 +5418,7 @@ mod tests {
                     host_attn: false,
                     sparse_prefill: false,
                     block_sketch: false,
+                    block_only: false,
                     prefill_cold_blocks: 64,
                     park_budget_bytes: 300 * 1024,
                     nvme_dir: Some(dormant_dir.clone()),
