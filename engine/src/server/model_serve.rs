@@ -1876,9 +1876,9 @@ mod tests {
 
     #[test]
     fn an_architecture_outside_the_table_is_refused_naming_it_and_the_known_ones() {
-        // flint and raon1 are in the shared table now; qwen4exp and nemotron_h_moe refuse
-        // with their note, which still names them and the known architectures.
-        for architecture in ["mamba9", "qwen4exp", "nemotron_h_moe"] {
+        // flint, raon1, and nemotron_h_moe are in the shared table now; qwen4exp refuses
+        // with its note, which still names it and the known architectures.
+        for architecture in ["mamba9", "qwen4exp"] {
             let dir = directory_of_architecture(architecture);
             let error = discover(&args_for(dir.path())).unwrap_err().0;
             assert!(error.contains(architecture), "{error}");

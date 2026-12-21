@@ -60,7 +60,7 @@ use crate::family::{
     gguf_model, gguf_select,
     inkling::{inkling2, inkling2_mini},
     nemochonk,
-    nemotron::nemotron35,
+    nemotron::{nemotron35, nemotron_h_moe},
     qwen::flash_next,
     qwen::qwen36,
     qwen::sensenova,
@@ -404,6 +404,7 @@ pub(crate) fn plan_runtime_memory_demand_for_budget(
         f if f == qwen36::factory::DENSE_FAMILY => plan_q36_demand(engine, true, budget),
         f if f == flash_next::factory::FAMILY => plan_flash_next_demand(engine, budget),
         f if f == nemotron35::factory::FAMILY => plan_nemotron35_demand(engine),
+        f if f == nemotron_h_moe::FAMILY => plan_nemotron_h_moe_demand(engine),
         f if f == inkling2::FAMILY => plan_inkling2_demand(engine),
         f if f == flint::FAMILY => plan_flint_demand(engine, budget),
         f if f == inkling2_mini::FAMILY => plan_inkling2_mini_demand(engine),
@@ -1463,6 +1464,41 @@ fn plan_nemotron35_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, 
         persistent_and_staging_bytes: DEVICE.load_unplanned,
         host_pinned_and_staging_bytes: pack.largest_tensor_bytes.min(DEVICE.part_charge),
         host_persistent_bytes: 0,
+        headroom_bytes: DEVICE.load_headroom,
+    })
+}
+
+fn plan_nemotron_h_moe_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, String> {
+    let gguf_path =
+        nemotron_h_moe::weights::select_gguf(&engine.model_dir).map_err(|e| map_eng_err(engine, e))?;
+    let header = crate::weights::shared_header(
+        &gguf_path,
+        nemotron_h_moe::weights::LIMITS.max_header_bytes,
+    )
+    .map_err(|e| map_eng_err(engine, e))?;
+    let spec = nemotron_h_moe::NemotronHMoeSpec::from_header_file(&header, &gguf_path)
+        .map_err(|e| map_eng_err(engine, e))?;
+    let file_bytes = std::fs::metadata(&gguf_path)
+        .map(|m| m.len())
+        .map_err(|e| refuse_plan(engine, format!("stat {}: {e}", gguf_path.display())))?;
+    let ctx = engine.context_limit.unwrap_or(INITIAL_CELLS as u32);
+    let state_bytes = spec
+        .canonical_state_layout(ctx)
+        .and_then(|l| l.standalone_bytes())
+        .map_err(|e| map_eng_err(engine, e))?;
+
+    Ok(RuntimeMemoryDemand {
+        family: engine.family.clone(),
+        referenced_files: vec![gguf_path],
+        unique_file_bytes: file_bytes,
+        deduplicated_links: 0,
+        weights_device_bytes: 0,
+        expansion_and_repack_bytes: 0,
+        inference_state_bytes: 0,
+        workspace_and_peak_bytes: 0,
+        persistent_and_staging_bytes: 0,
+        host_pinned_and_staging_bytes: state_bytes,
+        host_persistent_bytes: file_bytes.saturating_add(state_bytes),
         headroom_bytes: DEVICE.load_headroom,
     })
 }

@@ -263,6 +263,8 @@ struct PreTokenizer {
 /// - `flint`: digits isolated in groups of up to three counted from the left, CJK/kana runs
 ///   isolated, letter/contraction runs, punctuation/symbol runs, and whitespace runs; no
 ///   normalization.
+/// - `pixtral` / `tekken`: Tekken byte-level pattern without normalization and with
+///   `ignore_merges = true`.
 /// - `tekken-num3`: the Tekken v15 pattern: script/case-aware letter pieces, digit groups of
 ///   up to three counted from the right (with a two-digit alternative), punctuation runs with
 ///   trailing newlines or slashes, and whitespace runs; no normalization; a pre-token that is a
@@ -293,7 +295,7 @@ fn pre_tokenizer(pre: &str) -> Option<PreTokenizer> {
             true,
             pre == "qwen4",
         ),
-        "pixtral" => (
+        "pixtral" | "tekken" => (
             vec![
                 "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+".to_owned(),
             ],
@@ -628,7 +630,7 @@ impl GgufTokenizer {
     fn byte_level_json(&self) -> Result<serde_json::Value, EngError> {
         let pre = pre_tokenizer(&self.pre).ok_or_else(|| {
             reject(format!(
-                "tokenizer.ggml.pre {} has no known split pattern (known: raon, qwen2, qwen35, qwen4, pixtral, mellum2, minicpm5, flint, tekken-num3)",
+                "tokenizer.ggml.pre {} has no known split pattern (known: raon, qwen2, qwen35, qwen4, pixtral, tekken, mellum2, minicpm5, flint, tekken-num3)",
                 self.pre
             ))
         })?;

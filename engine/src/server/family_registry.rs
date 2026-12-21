@@ -11,7 +11,7 @@ use crate::family::{
     mellum,
     minicpm::minicpm5,
     muse_glimmer, nemochonk,
-    nemotron::nemotron35,
+    nemotron::{nemotron35, nemotron_h_moe},
     qwen::flash_next,
     qwen::qwen36,
     qwen::sensenova,
@@ -71,7 +71,7 @@ pub(crate) struct FamilyMeta {
     pub(crate) kv_cache_slot: KvCacheSlot,
 }
 
-/// Authoritative registration metadata for all 16 families recognized by this build.
+/// Authoritative registration metadata for all 17 families recognized by this build.
 pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
     FamilyMeta {
         name: super::fake::FAMILY,
@@ -252,6 +252,17 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
         runtime_kv_dtypes: EMPTY_SLICE,
         runtime_launchable: true,
         kv_cache_slot: KvCacheSlot::TopLevel("muse_glimmer"),
+    },
+    FamilyMeta {
+        name: nemotron_h_moe::FAMILY,
+        metal_resident_on_mlx: false,
+        holds_memory_until_restart: false,
+        gguf_architecture: Some(nemotron_h_moe::ARCH),
+        model_types: None,
+        accepts_context_limit: true,
+        runtime_context_limit: true,
+        runtime_kv_dtypes: EMPTY_SLICE,
+        runtime_launchable: true,
     },
     FamilyMeta {
         name: nemochonk::FAMILY,
