@@ -8,6 +8,7 @@
 //! placement or logical visits.
 
 pub(crate) mod fast_linear;
+pub(crate) mod page_batch;
 #[cfg(test)]
 mod tests;
 
