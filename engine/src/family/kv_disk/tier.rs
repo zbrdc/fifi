@@ -953,7 +953,6 @@ impl DiskTier {
         shape: &SlabLayout,
         place: &mut Put<'_>,
     ) -> Result<ReadStats, bool> {
-        let label = self.label;
         let read = self.cache.read(
             candidate,
             prompt,
@@ -964,6 +963,27 @@ impl DiskTier {
                     .map_err(|error| DiskMiss::Refused(format!("{error:?}")))
             },
         );
+        self.finish_read_miss(candidate, read)
+    }
+
+    /// Reads `candidate` directly into `target` in parallel, bypassing intermediate chunk copies.
+    pub(crate) fn read_into_slice(
+        &mut self,
+        candidate: &Candidate,
+        prompt: &[u32],
+        shape: &SlabLayout,
+        target: &mut [u8],
+    ) -> Result<ReadStats, bool> {
+        let read = self.cache.read_into_slice(candidate, prompt, shape, target);
+        self.finish_read_miss(candidate, read)
+    }
+
+    fn finish_read_miss(
+        &mut self,
+        candidate: &Candidate,
+        read: Result<ReadStats, DiskMiss>,
+    ) -> Result<ReadStats, bool> {
+        let label = self.label;
         read.map_err(|miss| {
             self.counters.missed += 1;
             let removed = matches!(miss, DiskMiss::Corrupt(_) | DiskMiss::Absent);

@@ -4155,3 +4155,84 @@ fn read_worker_target_respects_platform_override_size_and_contention() {
         1
     );
 }
+
+#[test]
+fn read_into_slice_matches_read_into_across_deduped_and_striped_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let root_dir = dir.path().join("kv-direct");
+    with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+        let (mut cache, _) = KvDisk::open(&root_dir, 128 << 20, &load("direct-scatter")).unwrap();
+        let a: Vec<u8> = (0..1_200_000usize).map(|i| (i * 17 + 3) as u8).collect();
+        let b: Vec<u8> = (0..250_000usize).map(|i| (i * 29 + 11) as u8).collect();
+        // Map duplicate dependency `a` to two disjoint slab regions separated by gaps and `b`.
+        let gap = 4096usize;
+        let parts = vec![a.clone(), b.clone(), a.clone()];
+        let layout = SlabLayout {
+            objects: vec![
+                vec![
+                    slab::Run {
+                        slab: 0,
+                        bytes: 700_000,
+                    },
+                    slab::Run {
+                        slab: 700_000 + gap,
+                        bytes: 500_000,
+                    },
+                ],
+                vec![slab::Run {
+                    slab: 1_200_000 + 2 * gap,
+                    bytes: b.len(),
+                }],
+                vec![slab::Run {
+                    slab: 1_450_000 + 3 * gap,
+                    bytes: a.len(),
+                }],
+            ],
+            roles: roles_of(3),
+        };
+        let total = 1_450_000 + 3 * gap + a.len();
+        let key = tokens(4_100, 1);
+        store(&mut cache, &key, Capture::Tip, &parts).unwrap();
+        let prompt = tokens(4_200, 1);
+        let cand = cache.lookup(&prompt).expect("entry should be found");
+
+        let mut via_sink = vec![0u8; total];
+        cache
+            .read(
+                &cand,
+                &prompt,
+                &layout.object_bytes(),
+                &mut |obj, off, bytes| {
+                    layout
+                        .scatter(obj, off, bytes, &mut |slab_off, part| {
+                            host_store::place_in_vec(&mut via_sink, slab_off, part)
+                        })
+                        .map_err(|e| DiskMiss::Refused(format!("{e:?}")))
+                },
+            )
+            .unwrap();
+        let mut via_direct = vec![0u8; total];
+        cache
+            .read_into_slice(&cand, &prompt, &layout, &mut via_direct)
+            .unwrap();
+        assert_eq!(via_direct, via_sink);
+
+        // Corrupt the deduplicated object and confirm direct read fails closed and removes entry.
+        let obj_dir = root_dir.join("objects");
+        let target_file = std::fs::read_dir(&obj_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.metadata().map(|m| m.len()).unwrap_or(0) == a.len() as u64)
+            .unwrap();
+        let mut raw = std::fs::read(&target_file).unwrap();
+        raw[1024] ^= 0x55;
+        std::fs::write(&target_file, &raw).unwrap();
+        let mut bad_dst = vec![0u8; total];
+        assert!(matches!(
+            cache.read_into_slice(&cand, &prompt, &layout, &mut bad_dst),
+            Err(DiskMiss::Corrupt(_))
+        ));
+        assert!(cache.lookup(&prompt).is_none());
+    });
+}

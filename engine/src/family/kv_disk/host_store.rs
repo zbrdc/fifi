@@ -120,6 +120,11 @@ pub(crate) trait HostFamily {
     ) -> Result<Self::Landing, EngError>;
     /// Puts `part`, which belongs at `slab` of the entry's slab, into the landing.
     fn place(&self, landing: &mut Self::Landing, slab: usize, part: &[u8]) -> Result<(), EngError>;
+    /// Exposes the contiguous host backing slice of `landing` when available so `KvDisk` can
+    /// scatter verified objects directly in parallel without intermediate chunk copies.
+    fn landing_bytes_mut(_landing: &mut Self::Landing) -> Option<&mut [u8]> {
+        None
+    }
     /// The snapshot a filled landing becomes.
     fn finish_landing(
         &mut self,
@@ -1587,11 +1592,18 @@ impl HostStoreDisk {
                 return false;
             }
         };
-        let stats = match tier.read_into(&candidate, prompt, &shape, &mut |slab, part| {
-            family.place(&mut landing, slab, part)
-        }) {
-            Ok(stats) => stats,
-            Err(removed) => return removed,
+        let stats = if let Some(target) = F::landing_bytes_mut(&mut landing) {
+            match tier.read_into_slice(&candidate, prompt, &shape, target) {
+                Ok(stats) => stats,
+                Err(removed) => return removed,
+            }
+        } else {
+            match tier.read_into(&candidate, prompt, &shape, &mut |slab, part| {
+                family.place(&mut landing, slab, part)
+            }) {
+                Ok(stats) => stats,
+                Err(removed) => return removed,
+            }
         };
         let snapshot = match if candidate.legacy {
             family.finish_legacy_landing(landing, positions)
@@ -2194,6 +2206,10 @@ impl<T: VecFamily> HostFamily for T {
 
     fn place(&self, landing: &mut Vec<u8>, slab: usize, part: &[u8]) -> Result<(), EngError> {
         place_in_vec(landing, slab, part)
+    }
+
+    fn landing_bytes_mut(landing: &mut Vec<u8>) -> Option<&mut [u8]> {
+        Some(landing.as_mut_slice())
     }
 
     fn finish_landing(

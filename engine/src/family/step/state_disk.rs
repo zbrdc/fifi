@@ -213,6 +213,10 @@ impl<P: PartialEq + Clone> HostFamily for StateFamily<'_, P> {
         place_in_vec(landing, slab, part)
     }
 
+    fn landing_bytes_mut(landing: &mut Vec<u8>) -> Option<&mut [u8]> {
+        Some(landing.as_mut_slice())
+    }
+
     /// The landing becomes the snapshot's buffer: no copy.
     fn finish_landing(
         &mut self,
@@ -1513,9 +1517,7 @@ impl StepDiskTier {
             let read_res =
                 self.disk
                     .tier
-                    .read_into(&candidate, below, &slab_layout, &mut |slab, part| {
-                        place_in_vec(&mut landing, slab, part)
-                    });
+                    .read_into_slice(&candidate, below, &slab_layout, &mut landing);
             let stats = match read_res {
                 Ok(stats) => stats,
                 Err(removed) => {

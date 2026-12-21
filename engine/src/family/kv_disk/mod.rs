@@ -3293,6 +3293,31 @@ impl KvDisk {
         )
     }
 
+    /// Reads the entry directly into `target` in parallel according to `shape`, eliminating the
+    /// intermediate per-chunk copy, recycle mutex, and single-threaded scatter bottleneck while
+    /// preserving full SHA-256 and CRC32C verification before returning `Ok`. Falls back cleanly
+    /// to [`Self::read`] if `shape` contains overlapping slab runs. Callers discard `target` on
+    /// any `Err`.
+    pub(crate) fn read_into_slice(
+        &mut self,
+        candidate: &Candidate,
+        prompt: &[u32],
+        shape: &SlabLayout,
+        target: &mut [u8],
+    ) -> Result<ReadStats, DiskMiss> {
+        self.cancel_async_read();
+        read_entry_into_slice(
+            &self.shared,
+            &mut self.rings,
+            candidate,
+            prompt,
+            shape,
+            target,
+            None,
+            None,
+        )
+    }
+
     /// Starts an asynchronous background NVMe read + SHA-256 verification into a freshly allocated
     /// host `Vec<u8>` laid out by `shape`, keeping both page-faulting and disk I/O off the caller
     /// thread. Checks out `1..=READ_WORKERS` `ODirectRing`s adaptively based on F3d / estimator
@@ -3345,25 +3370,15 @@ impl KvDisk {
                     let mut landing =
                         host_store::alloc_zeroed_bytes("kv disk async read", landing_len)
                             .map_err(|e| DiskMiss::Refused(e.describe()))?;
-                    let object_bytes = shape.object_bytes();
-                    let stats = read_entry_into(
+                    let stats = read_entry_into_slice(
                         &shared,
                         &mut rings,
                         &candidate,
                         &prompt,
-                        &object_bytes,
+                        &shape,
+                        &mut landing,
                         Some(&cancel_bg),
                         fence_slot.take(),
-                        &mut |object, offset, bytes| {
-                            if cancel_bg.load(Ordering::Relaxed) {
-                                return Err(DiskMiss::Refused("the read was cancelled".into()));
-                            }
-                            shape
-                                .scatter(object, offset, bytes, &mut |slab, part| {
-                                    host_store::place_in_vec(&mut landing, slab, part)
-                                })
-                                .map_err(|error| DiskMiss::Refused(format!("{error:?}")))
-                        },
                     )?;
                     Ok((landing, stats))
                 })();
@@ -3538,30 +3553,14 @@ impl Drop for ActiveKvReadFence {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn read_entry_into(
+fn finish_read_fence(
     shared: &Arc<Shared>,
-    rings: &mut [ODirectRing],
     candidate: &Candidate,
-    prompt: &[u32],
-    object_bytes: &[u64],
-    cancel: Option<&AtomicBool>,
-    preacquired_fence: Option<ActiveKvReadFence>,
-    sink: &mut ObjectSink<'_>,
+    began: Instant,
+    mut fence: ActiveKvReadFence,
+    outcome: Result<(u64, usize), DiskMiss>,
+    corrupt_objects: &[H64],
 ) -> Result<ReadStats, DiskMiss> {
-    let began = Instant::now();
-    let mut fence =
-        preacquired_fence.unwrap_or_else(|| ActiveKvReadFence::acquire(shared, candidate.sha.0));
-    let mut corrupt_objects: Vec<H64> = Vec::new();
-    let outcome = read_inner_on(
-        shared,
-        rings,
-        candidate,
-        prompt,
-        object_bytes,
-        cancel,
-        sink,
-        &mut corrupt_objects,
-    );
     let mut state = shared.lock();
     fence.release_under_lock(&mut state);
     match &outcome {
@@ -3591,7 +3590,7 @@ fn read_entry_into(
             {
                 shared.remove_record(&mut state, at);
             }
-            for corrupt_id in &corrupt_objects {
+            for corrupt_id in corrupt_objects {
                 shared.purge_corrupt_object(&mut state, corrupt_id);
             }
             shared.drain_deferred_corrupt_purges(&mut state);
@@ -3610,16 +3609,77 @@ fn read_entry_into(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn read_inner_on(
-    shared: &Shared,
+fn read_entry_into(
+    shared: &Arc<Shared>,
     rings: &mut [ODirectRing],
     candidate: &Candidate,
     prompt: &[u32],
     object_bytes: &[u64],
     cancel: Option<&AtomicBool>,
+    preacquired_fence: Option<ActiveKvReadFence>,
     sink: &mut ObjectSink<'_>,
-    corrupt_objects: &mut Vec<H64>,
-) -> Result<(u64, usize), DiskMiss> {
+) -> Result<ReadStats, DiskMiss> {
+    let began = Instant::now();
+    let fence =
+        preacquired_fence.unwrap_or_else(|| ActiveKvReadFence::acquire(shared, candidate.sha.0));
+    let mut corrupt_objects: Vec<H64> = Vec::new();
+    let outcome = read_inner_on(
+        shared,
+        rings,
+        candidate,
+        prompt,
+        object_bytes,
+        cancel,
+        sink,
+        &mut corrupt_objects,
+    );
+    finish_read_fence(shared, candidate, began, fence, outcome, &corrupt_objects)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_entry_into_slice(
+    shared: &Arc<Shared>,
+    rings: &mut [ODirectRing],
+    candidate: &Candidate,
+    prompt: &[u32],
+    shape: &SlabLayout,
+    target: &mut [u8],
+    cancel: Option<&AtomicBool>,
+    preacquired_fence: Option<ActiveKvReadFence>,
+) -> Result<ReadStats, DiskMiss> {
+    let began = Instant::now();
+    let fence =
+        preacquired_fence.unwrap_or_else(|| ActiveKvReadFence::acquire(shared, candidate.sha.0));
+    let mut corrupt_objects: Vec<H64> = Vec::new();
+    let outcome = read_inner_on_slice(
+        shared,
+        rings,
+        candidate,
+        prompt,
+        shape,
+        target,
+        cancel,
+        &mut corrupt_objects,
+    );
+    finish_read_fence(shared, candidate, began, fence, outcome, &corrupt_objects)
+}
+
+type PreparedRead = (
+    disk_store::Manifest,
+    Vec<(usize, u64, u64)>,
+    Vec<Vec<(usize, u64, u64)>>,
+    u64,
+    usize,
+);
+
+fn prepare_read_plan(
+    shared: &Shared,
+    rings_len: usize,
+    candidate: &Candidate,
+    prompt: &[u32],
+    object_bytes: &[u64],
+    cancel: Option<&AtomicBool>,
+) -> Result<PreparedRead, DiskMiss> {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(DiskMiss::Refused("the read was cancelled".into()));
     }
@@ -3684,13 +3744,30 @@ fn read_inner_on(
         .and_then(|v| v.trim().parse::<usize>().ok());
     let cores = std::thread::available_parallelism().map_or(READ_WORKERS, NonZeroUsize::get);
     let target = read_worker_target(
-        rings.len(),
+        rings_len,
         deps.len(),
         total_bytes,
         env_override,
         cores,
         shared.read_max_workers,
     );
+    Ok((manifest, logical, targets_by_dep, total_bytes, target))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_inner_on(
+    shared: &Shared,
+    rings: &mut [ODirectRing],
+    candidate: &Candidate,
+    prompt: &[u32],
+    object_bytes: &[u64],
+    cancel: Option<&AtomicBool>,
+    sink: &mut ObjectSink<'_>,
+    corrupt_objects: &mut Vec<H64>,
+) -> Result<(u64, usize), DiskMiss> {
+    let (manifest, _logical, targets_by_dep, total_bytes, target) =
+        prepare_read_plan(shared, rings.len(), candidate, prompt, object_bytes, cancel)?;
+    let deps = &manifest.dependencies;
     let mut extra_guard = ExtraReadRingsGuard::acquire(
         &shared.extra_read_rings,
         target.saturating_sub(rings.len()),
@@ -3770,6 +3847,221 @@ fn read_inner_on(
     match failure {
         Some(miss) => Err(miss),
         None => Ok((total_bytes, workers)),
+    }
+}
+
+/// Reads and verifies every dependency directly into disjoint `&mut [u8]` sub-slices of `target`
+/// across all active reader workers, eliminating the intermediate chunk buffer copy, recycle
+/// mutex, channel hop, and single-threaded scatter/page-fault bottleneck. Falls back cleanly to
+/// [`read_inner_on`] when `shape` contains overlapping slab spans.
+#[allow(clippy::too_many_arguments)]
+fn read_inner_on_slice(
+    shared: &Shared,
+    rings: &mut [ODirectRing],
+    candidate: &Candidate,
+    prompt: &[u32],
+    shape: &SlabLayout,
+    target: &mut [u8],
+    cancel: Option<&AtomicBool>,
+    corrupt_objects: &mut Vec<H64>,
+) -> Result<(u64, usize), DiskMiss> {
+    let object_bytes = shape.object_bytes();
+    let (manifest, logical, _targets_by_dep, total_bytes, worker_target) = prepare_read_plan(
+        shared,
+        rings.len(),
+        candidate,
+        prompt,
+        &object_bytes,
+        cancel,
+    )?;
+    let deps = &manifest.dependencies;
+    let mut run_spans: Vec<(usize, usize, usize, u64)> = Vec::new();
+    for (obj_idx, &(dep_idx, obj_dep_offset, _)) in logical.iter().enumerate() {
+        let mut within = 0u64;
+        for run in &shape.objects[obj_idx] {
+            if run.bytes > 0 {
+                let end = run
+                    .slab
+                    .checked_add(run.bytes)
+                    .filter(|&end| end <= target.len())
+                    .ok_or_else(|| DiskMiss::Refused("kv disk: a part past the snapshot".into()))?;
+                run_spans.push((run.slab, end, dep_idx, obj_dep_offset + within));
+                within += run.bytes as u64;
+            }
+        }
+    }
+    run_spans.sort_unstable_by_key(|&(start, end, _, _)| (start, end));
+    let has_overlap = run_spans.windows(2).any(|pair| pair[0].1 > pair[1].0);
+    if has_overlap {
+        return read_inner_on(
+            shared,
+            rings,
+            candidate,
+            prompt,
+            &object_bytes,
+            cancel,
+            &mut |object, offset, bytes| {
+                shape
+                    .scatter(object, offset, bytes, &mut |slab, part| {
+                        host_store::place_in_vec(target, slab, part)
+                    })
+                    .map_err(|error| DiskMiss::Refused(format!("{error:?}")))
+            },
+            corrupt_objects,
+        );
+    }
+    let mut slices_by_dep: Vec<DepSlices<'_>> = (0..deps.len()).map(|_| Vec::new()).collect();
+    let mut rest: &mut [u8] = target;
+    let mut cursor = 0usize;
+    for (slab_start, slab_end, dep_idx, dep_offset) in run_spans {
+        let (_, after_gap) = rest.split_at_mut(slab_start - cursor);
+        let (chunk, tail) = after_gap.split_at_mut(slab_end - slab_start);
+        rest = tail;
+        cursor = slab_end;
+        let len = (slab_end - slab_start) as u64;
+        slices_by_dep[dep_idx].push((dep_offset, dep_offset + len, chunk));
+    }
+    let dep_jobs: Vec<Mutex<Option<DepSlices<'_>>>> = slices_by_dep
+        .into_iter()
+        .map(|v| Mutex::new(Some(v)))
+        .collect();
+    let mut extra_guard = ExtraReadRingsGuard::acquire(
+        &shared.extra_read_rings,
+        worker_target.saturating_sub(rings.len()),
+        shared.read_max_workers.saturating_sub(READ_WORKERS),
+    );
+    let extra_slice: &mut [ODirectRing] = &mut extra_guard.rings;
+    let workers = worker_target.min(rings.len() + extra_slice.len());
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let failure: Mutex<Option<DiskMiss>> = Mutex::new(None);
+    let corrupt_found: Mutex<Vec<H64>> = Mutex::new(Vec::new());
+    let root = &shared.root;
+    let base_workers = workers.min(rings.len());
+    let extra_workers = workers.saturating_sub(base_workers);
+    let (primary_base, spare_base) = rings.split_at_mut(base_workers);
+    let (primary_extra, spare_extra) = extra_slice.split_at_mut(extra_workers);
+    let mut spare_iter = spare_base.iter_mut().chain(spare_extra.iter_mut());
+    std::thread::scope(|scope| {
+        for ring in primary_base.iter_mut().chain(primary_extra.iter_mut()) {
+            let prefetch = spare_iter.next();
+            let (next, stop, dep_jobs, failure, corrupt_found) =
+                (&next, &stop, &dep_jobs, &failure, &corrupt_found);
+            scope.spawn(move || {
+                read_objects_direct(
+                    root,
+                    deps,
+                    ring,
+                    prefetch,
+                    next,
+                    stop,
+                    cancel,
+                    dep_jobs,
+                    failure,
+                    corrupt_found,
+                );
+            });
+        }
+    });
+    corrupt_objects.extend(
+        corrupt_found
+            .into_inner()
+            .unwrap_or_else(|p| p.into_inner()),
+    );
+    match failure.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        Some(miss) => Err(miss),
+        None => Ok((total_bytes, workers)),
+    }
+}
+
+type DepSlices<'a> = Vec<(u64, u64, &'a mut [u8])>;
+
+/// Reads dependencies directly into disjoint caller slice targets owned by each worker job.
+#[allow(clippy::too_many_arguments)]
+fn read_objects_direct(
+    root: &DiskRoot,
+    deps: &[disk_store::Dependency],
+    ring: &mut ODirectRing,
+    mut prefetch_ring: Option<&mut ODirectRing>,
+    next: &AtomicUsize,
+    stop: &AtomicBool,
+    cancel: Option<&AtomicBool>,
+    dep_jobs: &[Mutex<Option<DepSlices<'_>>>],
+    failure: &Mutex<Option<DiskMiss>>,
+    corrupt_found: &Mutex<Vec<H64>>,
+) {
+    loop {
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        if index >= deps.len()
+            || stop.load(Ordering::Relaxed)
+            || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            return;
+        }
+        let mut targets = dep_jobs[index]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .unwrap_or_default();
+        let outcome = match ring.acquire() {
+            None => Err(DiskMiss::Refused("the read ring is busy".into())),
+            Some(slot) => {
+                let mut prefetch_slot = if deps[index].file_bytes >= 1 << 20 {
+                    prefetch_ring
+                        .as_deref_mut()
+                        .and_then(|pr| pr.acquire().map(|ps| (pr, ps)))
+                } else {
+                    None
+                };
+                let outcome = disk_store::read_object_verified_pipelined(
+                    root,
+                    &deps[index],
+                    ring,
+                    slot,
+                    prefetch_slot.as_mut().map(|(pr, ps)| (&mut **pr, *ps)),
+                    &mut |offset, bytes| {
+                        if stop.load(Ordering::Relaxed)
+                            || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                        {
+                            return Err(DiskMiss::Refused("the read was stopped".into()));
+                        }
+                        let chunk_end = offset + bytes.len() as u64;
+                        for (dep_start, dep_end, dst) in &mut targets {
+                            let start = offset.max(*dep_start);
+                            let end = chunk_end.min(*dep_end);
+                            if start < end {
+                                let src_start = (start - offset) as usize;
+                                let src_end = (end - offset) as usize;
+                                let dst_start = (start - *dep_start) as usize;
+                                let dst_end = (end - *dep_start) as usize;
+                                dst[dst_start..dst_end].copy_from_slice(&bytes[src_start..src_end]);
+                            }
+                        }
+                        Ok(())
+                    },
+                );
+                if let Some((pr, ps)) = prefetch_slot {
+                    let _ = pr.abandon(ps);
+                }
+                let _ = ring.abandon(slot);
+                outcome
+            }
+        };
+        if let Err(miss) = outcome {
+            if matches!(miss, DiskMiss::Corrupt(_) | DiskMiss::Absent) {
+                let bad_id = deps[index].id;
+                let mut list = corrupt_found.lock().unwrap_or_else(|p| p.into_inner());
+                if !list.contains(&bad_id) {
+                    list.push(bad_id);
+                }
+            }
+            failure
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_or_insert(miss);
+            stop.store(true, Ordering::Relaxed);
+            return;
+        }
     }
 }
 
