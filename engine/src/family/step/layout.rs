@@ -1775,16 +1775,24 @@ impl StepStateLayout {
     ) -> Result<Self, EngError> {
         let mut builder = Self::builder(rows);
         let mut delta_slots = 0usize;
+        let mut saw_delta = false;
+        let mut saw_mamba = false;
         let mut attend_slots = 0usize;
         let mut attend_kinds: Vec<std::mem::Discriminant<super::recipe::Scoring>> = Vec::new();
         for (visit, layer) in layers.iter().enumerate() {
             match &layer.mixer {
                 super::recipe::Mixer::Delta { slot, .. } => {
+                    if saw_mamba {
+                        return Err(EngError::BadRequest(format!(
+                            "step state layout: visit {visit} mixes delta and mamba slots"
+                        )));
+                    }
                     if declared_slots && *slot != delta_slots {
                         return Err(EngError::BadRequest(format!(
                             "step state layout: visit {visit} declares delta slot {slot}, expected {delta_slots}"
                         )));
                     }
+                    saw_delta = true;
                     delta_slots += 1;
                 }
                 super::recipe::Mixer::Attend { scoring, slot } => {
@@ -1818,14 +1826,39 @@ impl StepStateLayout {
                     attend_kinds.push(std::mem::discriminant(scoring));
                     attend_slots += 1;
                 }
+                super::recipe::Mixer::Mamba { slot, .. } => {
+                    if saw_delta {
+                        return Err(EngError::BadRequest(format!(
+                            "step state layout: visit {visit} mixes mamba and delta slots"
+                        )));
+                    }
+                    if declared_slots && *slot != delta_slots {
+                        return Err(EngError::BadRequest(format!(
+                            "step state layout: visit {visit} declares mamba slot {slot}, expected {delta_slots}"
+                        )));
+                    }
+                    saw_mamba = true;
+                    delta_slots += 1;
+                }
+                super::recipe::Mixer::None => {}
             }
         }
         if delta_slots > 0 {
             let (kind, ring_floats, record_floats) = recurrent.ok_or_else(|| {
                 EngError::BadRequest(format!(
-                    "step state layout: recipe has {delta_slots} delta visits but no recurrent geometry"
+                    "step state layout: recipe has {delta_slots} recurrent visits but no recurrent geometry"
                 ))
             })?;
+            if saw_mamba && kind != RecurrentKind::Mamba {
+                return Err(EngError::BadRequest(format!(
+                    "step state layout: mamba recipe requires RecurrentKind::Mamba, got {kind:?}"
+                )));
+            }
+            if saw_delta && kind == RecurrentKind::Mamba {
+                return Err(EngError::BadRequest(
+                    "step state layout: delta recipe cannot use RecurrentKind::Mamba".into(),
+                ));
+            }
             builder = builder.recurrent_with_kind(kind, delta_slots, ring_floats, record_floats);
         }
         builder.finalize()

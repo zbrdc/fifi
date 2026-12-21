@@ -118,6 +118,7 @@ mod step {
                     Scoring::Rotary { .. } => shape.rotary_visits += 1,
                     _ => {}
                 },
+                Mixer::Mamba { .. } | Mixer::None => {}
             }
             if matches!(layer.forward, Forward::Routed(_)) {
                 shape.routed_forwards += 1;

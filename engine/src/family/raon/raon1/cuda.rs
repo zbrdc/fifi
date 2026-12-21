@@ -2230,7 +2230,7 @@ impl Raon1Device {
             .iter()
             .filter_map(|layer| match &layer.mixer {
                 Mixer::Delta { names, slot } => Some((block_of(&names.conv), *slot)),
-                Mixer::Attend { .. } => None,
+                Mixer::Attend { .. } | Mixer::Mamba { .. } | Mixer::None => None,
             })
             .collect()
     }
@@ -2530,9 +2530,11 @@ mod tests {
         // Every visit owns its slot: a second pass never aliases the first pass's state.
         let slots: Vec<_> = visit_layers(2)
             .iter()
-            .map(|layer| match &layer.mixer {
-                Mixer::Delta { slot, .. } => (false, *slot),
-                Mixer::Attend { slot, .. } => (true, *slot),
+            .filter_map(|layer| match &layer.mixer {
+                Mixer::Delta { slot, .. } => Some((0u8, *slot)),
+                Mixer::Attend { slot, .. } => Some((1u8, *slot)),
+                Mixer::Mamba { slot, .. } => Some((2u8, *slot)),
+                Mixer::None => None,
             })
             .collect();
         let mut unique = slots.clone();

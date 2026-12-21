@@ -319,6 +319,73 @@ impl NemotronHMoeSpec {
         )
     }
 
+    /// Shared `family::step::recipe::Layer` representation for this checkpoint.
+    ///
+    /// Maps every block onto Fifi's unified recipe contract (`Mixer::Mamba`,
+    /// `Mixer::Attend(Scoring::rotary)` for NoPE GQA, `Forward::RoutedUngated` for 2-matrix
+    /// ReLU² MoE, and single-half `Mixer::None` / `Forward::None`).
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
+    pub(crate) fn recipe_layers(&self) -> Vec<crate::family::step::recipe::Layer> {
+        use crate::family::step::{
+            attend::Scoring,
+            recipe::{Forward, Layer, MambaNames, Mixer, Site, number_slots},
+        };
+        let mut layers: Vec<Layer> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, kind)| {
+                let stem = format!("blk.{i}");
+                let n = |tail: &str| format!("{stem}.{tail}");
+                match kind {
+                    BlockKind::Mamba => Layer {
+                        norms: [Some(n("attn_norm.weight")), None],
+                        site: Site::Plain,
+                        mixer: Mixer::Mamba {
+                            names: Box::new(MambaNames {
+                                in_proj: n("ssm_in.weight"),
+                                out_proj: n("ssm_out.weight"),
+                                conv_weight: n("ssm_conv1d.weight"),
+                                conv_bias: n("ssm_conv1d.bias"),
+                                dt_bias: n("ssm_dt.bias"),
+                                a: n("ssm_a"),
+                                d: n("ssm_d"),
+                                norm: n("ssm_norm.weight"),
+                            }),
+                            slot: 0,
+                        },
+                        forward: Forward::None,
+                    },
+                    BlockKind::Moe => Layer {
+                        norms: [None, Some(n("attn_norm.weight"))],
+                        site: Site::Plain,
+                        mixer: Mixer::None,
+                        forward: Forward::RoutedUngated {
+                            router: n("ffn_gate_inp.weight"),
+                            bias: Some(n("exp_probs_b.bias")),
+                            stacks: [n("ffn_up_exps.weight"), n("ffn_down_exps.weight")],
+                            shared: Some([n("ffn_up_shexp.weight"), n("ffn_down_shexp.weight")]),
+                        },
+                    },
+                    BlockKind::Attention => Layer {
+                        norms: [Some(n("attn_norm.weight")), None],
+                        site: Site::Plain,
+                        mixer: Mixer::Attend {
+                            scoring: Scoring::rotary(stem, None, false),
+                            slot: 0,
+                        },
+                        forward: Forward::None,
+                    },
+                }
+            })
+            .collect();
+        number_slots(&mut layers);
+        layers
+    }
+
     /// Exact tensor name inventory expected in the GGUF file.
     pub(crate) fn expected_tensors(&self) -> Vec<String> {
         let mut names = vec![
@@ -562,5 +629,25 @@ mod tests {
 
         let layout = spec.canonical_state_layout(64).unwrap();
         assert!(layout.standalone_bytes().unwrap() > 0);
+
+        #[cfg(any(
+            feature = "native-cuda",
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        ))]
+        {
+            // Shared recipe::Layer inventory matches expected_tensors() 1-for-1.
+            let mut recipe_tensors: Vec<String> = vec![
+                "token_embd.weight".to_owned(),
+                "output_norm.weight".to_owned(),
+                "output.weight".to_owned(),
+            ];
+            for layer in spec.recipe_layers() {
+                recipe_tensors.extend(layer.tensors());
+            }
+            let mut expected = spec.expected_tensors();
+            recipe_tensors.sort();
+            expected.sort();
+            assert_eq!(recipe_tensors, expected);
+        }
     }
 }

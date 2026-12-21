@@ -397,6 +397,11 @@ impl Visits for WindowWalk<'_, '_, '_> {
             Half::Forward => Walk(self.0).branch(visit, half, n, p0),
             Half::Mixer => match &self.layer(visit)?.mixer {
                 Mixer::Delta { names, slot } => self.mix_delta_multi(names, *slot, n),
+                Mixer::Mamba { .. } => Err(EngError::BadRequest(format!(
+                    "{}: batched window decode does not yet support Mamba-2 mixers",
+                    self.0.family
+                ))),
+                Mixer::None => Ok(()),
                 Mixer::Attend {
                     scoring:
                         attend::Scoring::Rotary {

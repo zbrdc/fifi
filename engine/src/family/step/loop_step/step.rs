@@ -2671,7 +2671,7 @@ impl<'a> LoopStep<'a> {
                     .expect("a layer");
                     weights.extend(resolved.projections());
                 }
-                Mixer::Attend { .. } => {}
+                Mixer::Attend { .. } | Mixer::Mamba { .. } | Mixer::None => {}
             }
             match &layer.forward {
                 Forward::Dense(names) => {
@@ -2754,6 +2754,7 @@ impl<'a> LoopStep<'a> {
                     out.push((Carried::Rec(il), records, *slot * rec * 4, rec * 4));
                     out.push((Carried::Ring(il), rings, *slot * ring * 4, ring * 4));
                 }
+                Mixer::Mamba { .. } | Mixer::None => {}
             }
         }
         out.push((

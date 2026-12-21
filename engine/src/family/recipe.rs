@@ -1116,6 +1116,8 @@ mod tests {
             match &layer.mixer {
                 Mixer::Delta { slot, .. } => ("delta", *slot),
                 Mixer::Attend { slot, .. } => ("attend", *slot),
+                Mixer::Mamba { slot, .. } => ("mamba", *slot),
+                Mixer::None => ("none", 0),
             }
         }
 
@@ -1579,6 +1581,13 @@ mod tests {
                         );
                         assert_eq!(indexer.geometry, QWEN4_35B_A3B.indexer.unwrap());
                     }
+                    other @ (Mixer::Mamba { .. } | Mixer::None) => {
+                        panic!(
+                            "unexpected mixer at stored layer {}: {:?}",
+                            visit.stored,
+                            matches!(other, Mixer::Mamba { .. })
+                        );
+                    }
                 }
             }
             assert_eq!((delta, attend), (30, 10));
@@ -1637,6 +1646,7 @@ mod tests {
                 .fold((0, 0), |(d, a), layer| match layer.mixer {
                     Mixer::Delta { .. } => (d + 1, a),
                     Mixer::Attend { .. } => (d, a + 1),
+                    Mixer::Mamba { .. } | Mixer::None => (d, a),
                 });
             assert_eq!((delta, attend), (30, 10));
 

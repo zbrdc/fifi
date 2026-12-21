@@ -874,7 +874,11 @@ fn partition_layer_tensors(layer: &Layer) -> (Vec<String>, Vec<String>) {
         Mixer::Delta { names, .. } => {
             attn.extend(names.tensors().into_iter().map(str::to_owned));
         }
+        Mixer::Mamba { names, .. } => {
+            attn.extend(names.tensors().into_iter().map(str::to_owned));
+        }
         Mixer::Attend { scoring, .. } => attn.extend(scoring.tensors()),
+        Mixer::None => {}
     }
 
     let mut dense = Vec::new();

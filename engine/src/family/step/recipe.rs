@@ -196,17 +196,22 @@ pub(crate) fn layer_visit_report(
 /// `StepStateLayout::from_step_layers` validates and `State::from_layout` allocates: one slot per
 /// visit, so every pass over the core carries its own state while the weights stay one load.
 pub(crate) fn number_slots(layers: &mut [Layer]) {
-    let (mut delta, mut attend) = (0, 0);
+    let (mut delta, mut mamba, mut attend) = (0, 0, 0);
     for layer in layers {
         match &mut layer.mixer {
             Mixer::Delta { slot, .. } => {
                 *slot = delta;
                 delta += 1;
             }
+            Mixer::Mamba { slot, .. } => {
+                *slot = mamba;
+                mamba += 1;
+            }
             Mixer::Attend { slot, .. } => {
                 *slot = attend;
                 attend += 1;
             }
+            Mixer::None => {}
         }
     }
 }
@@ -375,11 +380,51 @@ pub(crate) fn gate_fuses(layers: &[Layer], head_dim: usize) -> Vec<GateFuse> {
         .collect()
 }
 
+/// Tensor names of one Mamba-2 state-space mixer block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MambaNames {
+    pub(crate) in_proj: String,
+    pub(crate) out_proj: String,
+    pub(crate) conv_weight: String,
+    pub(crate) conv_bias: String,
+    pub(crate) dt_bias: String,
+    pub(crate) a: String,
+    pub(crate) d: String,
+    pub(crate) norm: String,
+}
+
+impl MambaNames {
+    /// Every tensor name owned by this Mamba-2 mixer in canonical load order.
+    pub(crate) fn tensors(&self) -> [&str; 8] {
+        [
+            &self.in_proj,
+            &self.out_proj,
+            &self.conv_weight,
+            &self.conv_bias,
+            &self.dt_bias,
+            &self.a,
+            &self.d,
+            &self.norm,
+        ]
+    }
+
+    /// Dense 2D projection tensors promoted to `Q8_0` during CUDA native loads when stored as
+    /// plain floats (`in_proj`, `out_proj`).
+    #[cfg(any(test, feature = "native-cuda"))]
+    pub(crate) fn dense_tensors(&self) -> [&str; 2] {
+        [&self.in_proj, &self.out_proj]
+    }
+}
+
 pub(crate) enum Mixer {
     /// The delta rule, carrying its state in slot `slot`.
     Delta { names: Box<DeltaNames>, slot: usize },
+    /// Mamba-2 state-space mixer, carrying its state in slot `slot`.
+    Mamba { names: Box<MambaNames>, slot: usize },
     /// Attention caching in slot `slot`, under [`Scoring`].
     Attend { scoring: Scoring, slot: usize },
+    /// No mixer half on this visit (single-half feed-forward blocks such as Nemotron-H MoE layers).
+    None,
 }
 
 impl Mixer {
@@ -395,7 +440,7 @@ impl Mixer {
     pub(crate) fn scoring(&self) -> Option<&Scoring> {
         match self {
             Self::Attend { scoring, .. } => Some(scoring),
-            Self::Delta { .. } => None,
+            Self::Delta { .. } | Self::Mamba { .. } | Self::None => None,
         }
     }
 }
@@ -411,9 +456,19 @@ pub(crate) enum Forward {
         clamp: f32,
     },
     Routed(moe::Names),
+    /// Non-gated 2-matrix routed experts (`up -> activation -> down`, e.g. ReLU² MoE) with an
+    /// optional router correction bias and optional 2-matrix shared expert.
+    RoutedUngated {
+        router: String,
+        bias: Option<String>,
+        stacks: [String; 2],
+        shared: Option<[String; 2]>,
+    },
     /// Routed experts over fused gate-up and down GGUF stacks with per-expert scales and a
     /// host-rounded sigmoid router bias.
     StackedRouted,
+    /// No feed-forward half on this visit (single-half mixer blocks such as Nemotron-H Mamba/Attn).
+    None,
 }
 
 /// Where a half stands when a model may look at its rows.
@@ -483,7 +538,11 @@ impl Layer {
             Mixer::Delta { names: delta, .. } => {
                 names.extend(delta.tensors().into_iter().map(str::to_owned));
             }
+            Mixer::Mamba { names: mamba, .. } => {
+                names.extend(mamba.tensors().into_iter().map(str::to_owned));
+            }
             Mixer::Attend { scoring, .. } => names.extend(scoring.tensors()),
+            Mixer::None => {}
         }
         match &self.forward {
             Forward::Dense(dense) => names.extend(dense.iter().cloned()),
@@ -502,7 +561,22 @@ impl Layer {
                     names.extend(routed.stacks.iter().cloned());
                 }
             }
-            Forward::StackedRouted => {}
+            Forward::RoutedUngated {
+                router,
+                bias,
+                stacks,
+                shared,
+            } => {
+                names.push(router.clone());
+                if let Some(bias) = bias {
+                    names.push(bias.clone());
+                }
+                names.extend(stacks.iter().cloned());
+                if let Some(shared) = shared {
+                    names.extend(shared.iter().cloned());
+                }
+            }
+            Forward::StackedRouted | Forward::None => {}
         }
         names
     }
@@ -518,7 +592,13 @@ impl Layer {
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
+            Mixer::Mamba { names: mamba, .. } => mamba
+                .dense_tensors()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             Mixer::Attend { scoring, .. } => scoring.dense_tensors(),
+            Mixer::None => Vec::new(),
         };
         match &self.forward {
             Forward::Dense(dense) => names.extend(dense.iter().cloned()),
@@ -527,7 +607,12 @@ impl Layer {
                 names.push(down.clone());
             }
             Forward::Routed(routed) => names.extend(routed.shared.iter().cloned()),
-            Forward::StackedRouted => {}
+            Forward::RoutedUngated { shared, .. } => {
+                if let Some(shared) = shared {
+                    names.extend(shared.iter().cloned());
+                }
+            }
+            Forward::StackedRouted | Forward::None => {}
         }
         names
     }
@@ -555,7 +640,10 @@ impl Layer {
         external_routed: bool,
     ) -> Result<(), EngError> {
         let site_norms = !matches!(self.site, Site::Plain | Site::Routed { .. });
-        if !site_norms && self.norms.iter().any(Option::is_none) {
+        let single_half_ok = matches!(self.site, Site::Plain)
+            && ((matches!(self.mixer, Mixer::None) && self.norms[1].is_some())
+                || (matches!(self.forward, Forward::None) && self.norms[0].is_some()));
+        if !site_norms && !single_half_ok && self.norms.iter().any(Option::is_none) {
             return Err(EngError::BadRequest(format!(
                 "{}: a plain or routed site needs the norm of both halves",
                 map.family
@@ -605,7 +693,11 @@ impl Layer {
             Mixer::Delta { names, .. } => {
                 let _ = names.resolve(map, delta)?;
             }
+            Mixer::Mamba { names, .. } => {
+                names.tensors().iter().try_for_each(|n| map.raw(n).map(drop))?;
+            }
             Mixer::Attend { scoring, .. } => scoring.check(map, attend)?,
+            Mixer::None => {}
         }
         match &self.forward {
             Forward::Dense(names) => names.iter().try_for_each(|n| map.native(n).map(drop)),
@@ -638,7 +730,25 @@ impl Layer {
                 }
                 Ok(())
             }
-            Forward::StackedRouted => Ok(()),
+            Forward::RoutedUngated {
+                router,
+                bias,
+                stacks,
+                shared,
+            } => {
+                map.raw(router)?;
+                if let Some(bias) = bias {
+                    map.raw(bias)?;
+                }
+                if let Some(shared) = shared {
+                    shared.iter().try_for_each(|n| map.native(n).map(drop))?;
+                }
+                if !external_routed {
+                    stacks.iter().try_for_each(|n| map.native(n).map(drop))?;
+                }
+                Ok(())
+            }
+            Forward::StackedRouted | Forward::None => Ok(()),
         }
     }
 
@@ -658,7 +768,10 @@ impl Layer {
         attend: Option<attend::Dims>,
     ) -> Result<(), EngError> {
         let site_norms = !matches!(self.site, Site::Plain);
-        if !site_norms && self.norms.iter().any(Option::is_none) {
+        let single_half_ok = matches!(self.site, Site::Plain)
+            && ((matches!(self.mixer, Mixer::None) && self.norms[1].is_some())
+                || (matches!(self.forward, Forward::None) && self.norms[0].is_some()));
+        if !site_norms && !single_half_ok && self.norms.iter().any(Option::is_none) {
             return Err(EngError::BadRequest(format!(
                 "{}: a plain site needs the norm of both halves",
                 map.family
@@ -703,7 +816,11 @@ impl Layer {
                 };
                 let _ = names.resolve_on(map, dims)?;
             }
+            Mixer::Mamba { names, .. } => {
+                names.tensors().iter().try_for_each(|n| map.raw(n).map(drop))?;
+            }
             Mixer::Attend { scoring, .. } => scoring.check_on(map, attend)?,
+            Mixer::None => {}
         }
         match &self.forward {
             Forward::Dense(names) => names.iter().try_for_each(|n| map.native(n).map(drop)),
@@ -735,7 +852,22 @@ impl Layer {
                         .try_for_each(|n| map.native(n).map(drop))
                 }
             }
-            Forward::StackedRouted => Ok(()),
+            Forward::RoutedUngated {
+                router,
+                bias,
+                stacks,
+                shared,
+            } => {
+                map.raw(router)?;
+                if let Some(bias) = bias {
+                    map.raw(bias)?;
+                }
+                if let Some(shared) = shared {
+                    shared.iter().try_for_each(|n| map.native(n).map(drop))?;
+                }
+                stacks.iter().try_for_each(|n| map.native(n).map(drop))
+            }
+            Forward::StackedRouted | Forward::None => Ok(()),
         }
     }
 }
@@ -1291,6 +1423,10 @@ impl<M: Model> Visits for Walk<'_, M> {
                         delta::mix(&io, &resolved, &rows, state, n, p0)?;
                     }
                 }
+                Mixer::Mamba { .. } => {
+                    return unsupported(m.family(), "a Mamba-2 mixer on this device walk");
+                }
+                Mixer::None => {}
                 Mixer::Attend { scoring, slot } => match scoring {
                     attend::Scoring::Rotary {
                         stem,
@@ -1395,7 +1531,14 @@ impl<M: Model> Visits for Walk<'_, M> {
                     }
                     m.observe_routed(visit, n)?;
                 }
+                Forward::RoutedUngated { .. } => {
+                    return unsupported(
+                        m.family(),
+                        "non-gated 2-matrix routed experts on this device walk",
+                    );
+                }
                 Forward::StackedRouted => m.stacked_routed(visit, n, p0)?,
+                Forward::None => {}
             },
         }
         m.tap(visit, half, Stage::Branch)
@@ -1608,6 +1751,10 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                     let state = m.state().delta_for::<D>(*slot, &resolved)?;
                     delta::mix(&io, &resolved, &rows, state, n, p0)?;
                 }
+                Mixer::Mamba { .. } => {
+                    return unsupported(m.family(), "a Mamba-2 mixer on this device walk");
+                }
+                Mixer::None => {}
                 Mixer::Attend { scoring, slot } => match scoring {
                     attend::Scoring::Rotary {
                         stem,
@@ -1664,7 +1811,14 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                     }
                     m.observe_routed(visit, n)?;
                 }
+                Forward::RoutedUngated { .. } => {
+                    return unsupported(
+                        m.family(),
+                        "non-gated 2-matrix routed experts on this device walk",
+                    );
+                }
                 Forward::StackedRouted => m.stacked_routed(visit, n, p0)?,
+                Forward::None => {}
             },
         }
         m.tap(visit, half, Stage::Branch)
