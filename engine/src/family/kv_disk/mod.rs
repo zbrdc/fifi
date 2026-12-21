@@ -3241,13 +3241,9 @@ impl KvDisk {
                         drop(fence_slot.take());
                         return Err(DiskMiss::Refused("the read was cancelled".into()));
                     }
-                    let mut landing = Vec::new();
-                    landing.try_reserve_exact(landing_len).map_err(|_| {
-                        DiskMiss::Refused(format!(
-                            "kv disk async read: {landing_len} B do not fit in host memory"
-                        ))
-                    })?;
-                    landing.resize(landing_len, 0u8);
+                    let mut landing =
+                        host_store::alloc_zeroed_bytes("kv disk async read", landing_len)
+                            .map_err(|e| DiskMiss::Refused(e.to_string()))?;
                     let object_bytes = shape.object_bytes();
                     let stats = read_entry_into(
                         &shared,

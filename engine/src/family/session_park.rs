@@ -3863,8 +3863,15 @@ pub(crate) fn execute_coalesced_slab_reads(
             })
             .unwrap_or_default();
         if buf.len() < need_buf_len {
-            buf.reserve_exact(need_buf_len - buf.len());
-            buf.resize(need_buf_len, 0);
+            if buf.is_empty() {
+                buf = host_zeroed(need_buf_len).map_err(|err| {
+                    let bad: Vec<ChunkId> = slice.iter().map(|it| it.chunk_id).collect();
+                    (bad, err)
+                })?;
+            } else {
+                buf.reserve_exact(need_buf_len - buf.len());
+                buf.resize(need_buf_len, 0);
+            }
         }
         let head = if use_direct && mem_align > 1 {
             let addr = buf.as_ptr() as usize;
@@ -6135,12 +6142,7 @@ impl SemanticGdnAnchor {
 
 /// Fallible zeroed host allocation helper shared by state export and session parking.
 pub(crate) fn host_zeroed(len: usize) -> Result<Vec<u8>, EngError> {
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(len).map_err(|error| {
-        EngError::MemoryPlan(format!("session_park: {len} host bytes: {error}"))
-    })?;
-    bytes.resize(len, 0);
-    Ok(bytes)
+    crate::family::kv_disk::host_store::alloc_zeroed_bytes("session_park", len)
 }
 
 pub(crate) fn f32_from_le(bytes: &[u8]) -> Vec<f32> {
