@@ -749,20 +749,21 @@ struct Shared {
     legacy_base_load: Option<LoadIdentity>,
     /// Filesystem- and core-bounded concurrent `ObjectWriter::finish_batched` limit for saves.
     finish_max_workers: usize,
+    /// Platform- and filesystem-bounded parallel read worker cap (`12` Apple, `8` Linux `btrfs`,
+    /// `4` elsewhere).
+    read_max_workers: usize,
     state: Mutex<State>,
-    /// Lazy bounded extra read rings for solo full-pool Apple Silicon restores (`<= 64.03 MiB`).
-    #[cfg(target_vendor = "apple")]
+    /// Lazy bounded extra read rings for solo full-pool restores (`<= 64.03 MiB` Apple,
+    /// `<= 32.02 MiB` Linux `btrfs`, `0` elsewhere).
     extra_read_rings: Mutex<ExtraReadRingPool>,
 }
 
-#[cfg(target_vendor = "apple")]
 #[derive(Default)]
 struct ExtraReadRingPool {
     free: Vec<ODirectRing>,
     created: usize,
 }
 
-#[cfg(target_vendor = "apple")]
 impl Drop for ExtraReadRingPool {
     fn drop(&mut self) {
         if self.free.is_empty() {
@@ -777,24 +778,21 @@ impl Drop for ExtraReadRingPool {
     }
 }
 
-#[cfg(target_vendor = "apple")]
 struct ExtraReadRingsGuard<'a> {
     pool: &'a Mutex<ExtraReadRingPool>,
     rings: Vec<ODirectRing>,
     pending_create: usize,
 }
 
-#[cfg(target_vendor = "apple")]
 impl<'a> ExtraReadRingsGuard<'a> {
-    fn acquire(pool: &'a Mutex<ExtraReadRingPool>, want: usize) -> Self {
-        if want == 0 {
+    fn acquire(pool: &'a Mutex<ExtraReadRingPool>, want: usize, max_extra: usize) -> Self {
+        if want == 0 || max_extra == 0 {
             return Self {
                 pool,
                 rings: Vec::new(),
                 pending_create: 0,
             };
         }
-        let max_extra = APPLE_MAX_READ_WORKERS.saturating_sub(READ_WORKERS);
         let (taken, create) = {
             let mut guard = pool.lock().unwrap_or_else(|poison| poison.into_inner());
             let mut taken = Vec::with_capacity(want);
@@ -831,7 +829,6 @@ impl<'a> ExtraReadRingsGuard<'a> {
     }
 }
 
-#[cfg(target_vendor = "apple")]
 impl Drop for ExtraReadRingsGuard<'_> {
     fn drop(&mut self) {
         if self.rings.is_empty() && self.pending_create == 0 {
@@ -2472,17 +2469,19 @@ impl KvDisk {
             tracked_committed_bytes: 0,
             tracked_evictions: 0,
         };
+        let is_btrfs = path_is_btrfs(&dir);
         let finish_max_workers = finish_worker_limit(
-            path_is_btrfs(&dir),
+            is_btrfs,
             std::thread::available_parallelism().map_or(FINISH_WORKERS, NonZeroUsize::get),
         );
+        let read_max_workers = read_worker_limit(cfg!(target_vendor = "apple"), is_btrfs);
         let shared = Arc::new(Shared {
             root,
             base_load: load.clone(),
             legacy_base_load: legacy.cloned(),
             finish_max_workers,
+            read_max_workers,
             state: Mutex::new(state),
-            #[cfg(target_vendor = "apple")]
             extra_read_rings: Mutex::new(ExtraReadRingPool::default()),
         });
         // A quota below what the directory already holds (the disk filled up since, or the
@@ -3690,23 +3689,14 @@ fn read_inner_on(
         total_bytes,
         env_override,
         cores,
-        cfg!(target_vendor = "apple"),
+        shared.read_max_workers,
     );
-    #[cfg(target_vendor = "apple")]
-    let mut extra_guard =
-        ExtraReadRingsGuard::acquire(&shared.extra_read_rings, target.saturating_sub(rings.len()));
-    #[cfg(not(target_vendor = "apple"))]
-    let mut extra_rings: Vec<ODirectRing> = Vec::new();
-    let extra_slice: &mut [ODirectRing] = {
-        #[cfg(target_vendor = "apple")]
-        {
-            &mut extra_guard.rings
-        }
-        #[cfg(not(target_vendor = "apple"))]
-        {
-            &mut extra_rings
-        }
-    };
+    let mut extra_guard = ExtraReadRingsGuard::acquire(
+        &shared.extra_read_rings,
+        target.saturating_sub(rings.len()),
+        shared.read_max_workers.saturating_sub(READ_WORKERS),
+    );
+    let extra_slice: &mut [ODirectRing] = &mut extra_guard.rings;
     let workers = target.min(rings.len() + extra_slice.len());
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
@@ -4198,8 +4188,22 @@ const READ_WORKERS: usize = 4;
 /// Upper bound on parallel read workers on Apple Silicon solo full-pool restores (measured peak
 /// at `w=12` across `120x560 KiB`, `49x4 MiB`, and `32x8 MiB` shapes on M4 Max).
 const APPLE_MAX_READ_WORKERS: usize = 12;
-/// Minimum restore payload before expanding beyond `READ_WORKERS` on Apple Silicon.
+/// Upper bound on parallel verified read workers on Linux `btrfs` solo full-pool restores
+/// (measured `O_DIRECT` + hardware SHA-256 + CRC32C scaling on NVMe: `1.24x-1.48x` vs `w=4`;
+/// `ext4` saturates at `w=4`).
+const BTRFS_MAX_READ_WORKERS: usize = 8;
+/// Minimum restore payload before expanding beyond `READ_WORKERS`.
 const EXTRA_READ_MIN_BYTES: u64 = 8 << 20;
+
+fn read_worker_limit(apple: bool, is_btrfs: bool) -> usize {
+    if apple {
+        APPLE_MAX_READ_WORKERS
+    } else if is_btrfs {
+        BTRFS_MAX_READ_WORKERS
+    } else {
+        READ_WORKERS
+    }
+}
 
 fn read_worker_target(
     base_rings: usize,
@@ -4207,20 +4211,20 @@ fn read_worker_target(
     total_bytes: u64,
     env_override: Option<usize>,
     cores: usize,
-    apple: bool,
+    max_workers: usize,
 ) -> usize {
     if dep_count == 0 {
         return 0;
     }
-    let solo_apple = apple && base_rings == READ_WORKERS;
-    let cap = if solo_apple {
-        cores.clamp(READ_WORKERS, APPLE_MAX_READ_WORKERS)
+    let solo_expand = max_workers > READ_WORKERS && base_rings == READ_WORKERS;
+    let cap = if solo_expand {
+        cores.clamp(READ_WORKERS, max_workers)
     } else {
         base_rings.max(1)
     };
     let wanted = match env_override {
         Some(n) => n.clamp(1, cap),
-        None if solo_apple && total_bytes >= EXTRA_READ_MIN_BYTES && dep_count > base_rings => cap,
+        None if solo_expand && total_bytes >= EXTRA_READ_MIN_BYTES && dep_count > base_rings => cap,
         None => base_rings.max(1),
     };
     wanted.min(dep_count)

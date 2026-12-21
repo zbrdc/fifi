@@ -4078,26 +4078,80 @@ fn finish_worker_limit_scales_btrfs_within_staging_cap() {
 
 #[test]
 fn read_worker_target_respects_platform_override_size_and_contention() {
-    assert_eq!(read_worker_target(4, 0, 200 << 20, None, 14, true), 0);
-    // Non-Apple stays bounded to base_rings (measured O_DIRECT saturation at w=2-4).
-    assert_eq!(read_worker_target(4, 49, 200 << 20, None, 24, false), 4);
-    assert_eq!(read_worker_target(4, 49, 200 << 20, Some(12), 24, false), 4);
-    assert_eq!(read_worker_target(4, 49, 200 << 20, Some(2), 24, false), 2);
-    // Contended Apple reads (< READ_WORKERS rings) never allocate extra rings.
-    assert_eq!(read_worker_target(2, 49, 200 << 20, None, 14, true), 2);
-    assert_eq!(read_worker_target(2, 49, 200 << 20, Some(12), 14, true), 2);
-    // Solo Apple full-pool restores expand up to min(cores, 12) when payload >= 8 MiB and deps > 4.
+    assert_eq!(read_worker_limit(true, false), APPLE_MAX_READ_WORKERS);
+    assert_eq!(read_worker_limit(false, true), BTRFS_MAX_READ_WORKERS);
+    assert_eq!(read_worker_limit(false, false), READ_WORKERS);
+
     assert_eq!(
-        read_worker_target(4, 49, 200 << 20, None, 14, true),
-        APPLE_MAX_READ_WORKERS
+        read_worker_target(4, 0, 200 << 20, None, 14, APPLE_MAX_READ_WORKERS),
+        0
     );
-    assert_eq!(read_worker_target(4, 49, 200 << 20, None, 8, true), 8);
-    assert_eq!(read_worker_target(4, 3, 200 << 20, None, 14, true), 3);
+    // Default non-Apple non-btrfs (`max_workers == READ_WORKERS`) stays bounded to base_rings.
     assert_eq!(
-        read_worker_target(4, 49, (8 << 20) - 1, None, 14, true),
+        read_worker_target(4, 49, 200 << 20, None, 24, READ_WORKERS),
+        4
+    );
+    assert_eq!(
+        read_worker_target(4, 49, 200 << 20, Some(12), 24, READ_WORKERS),
+        4
+    );
+    assert_eq!(
+        read_worker_target(4, 49, 200 << 20, Some(2), 24, READ_WORKERS),
+        2
+    );
+    // Linux btrfs expands solo full-pool restores up to min(cores, 8); =4 rolls back.
+    assert_eq!(
+        read_worker_target(4, 49, 200 << 20, None, 24, BTRFS_MAX_READ_WORKERS),
+        BTRFS_MAX_READ_WORKERS
+    );
+    assert_eq!(
+        read_worker_target(4, 49, 200 << 20, None, 6, BTRFS_MAX_READ_WORKERS),
+        6
+    );
+    assert_eq!(
+        read_worker_target(4, 49, 200 << 20, Some(4), 24, BTRFS_MAX_READ_WORKERS),
         READ_WORKERS
     );
-    assert_eq!(read_worker_target(4, 49, 200 << 20, Some(2), 14, true), 2);
-    assert_eq!(read_worker_target(4, 49, 200 << 20, Some(8), 14, true), 8);
-    assert_eq!(read_worker_target(4, 49, 200 << 20, Some(0), 14, true), 1);
+    assert_eq!(
+        read_worker_target(2, 49, 200 << 20, None, 24, BTRFS_MAX_READ_WORKERS),
+        2
+    );
+    // Contended Apple reads (< READ_WORKERS rings) never allocate extra rings.
+    assert_eq!(
+        read_worker_target(2, 49, 200 << 20, None, 14, APPLE_MAX_READ_WORKERS),
+        2
+    );
+    assert_eq!(
+        read_worker_target(2, 49, 200 << 20, Some(12), 14, APPLE_MAX_READ_WORKERS),
+        2
+    );
+    // Solo Apple full-pool restores expand up to min(cores, 12) when payload >= 8 MiB and deps > 4.
+    assert_eq!(
+        read_worker_target(4, 49, 200 << 20, None, 14, APPLE_MAX_READ_WORKERS),
+        APPLE_MAX_READ_WORKERS
+    );
+    assert_eq!(
+        read_worker_target(4, 49, 200 << 20, None, 8, APPLE_MAX_READ_WORKERS),
+        8
+    );
+    assert_eq!(
+        read_worker_target(4, 3, 200 << 20, None, 14, APPLE_MAX_READ_WORKERS),
+        3
+    );
+    assert_eq!(
+        read_worker_target(4, 49, (8 << 20) - 1, None, 14, APPLE_MAX_READ_WORKERS),
+        READ_WORKERS
+    );
+    assert_eq!(
+        read_worker_target(4, 49, 200 << 20, Some(2), 14, APPLE_MAX_READ_WORKERS),
+        2
+    );
+    assert_eq!(
+        read_worker_target(4, 49, 200 << 20, Some(8), 14, APPLE_MAX_READ_WORKERS),
+        8
+    );
+    assert_eq!(
+        read_worker_target(4, 49, 200 << 20, Some(0), 14, APPLE_MAX_READ_WORKERS),
+        1
+    );
 }
