@@ -377,6 +377,16 @@ impl GgufWeights {
         }
     }
 
+    /// Returns the lock-free attachment bit for a [`SharedHostWeightBacking`] (not a live
+    /// reclamation check; `copy_range` handles concurrent reclaim/detach by falling back to `pread`).
+    #[cfg_attr(
+        not(feature = "native-cuda"),
+        allow(dead_code, reason = "used by CompactedExpertStore")
+    )]
+    pub(crate) fn has_host_backing(&self) -> bool {
+        self.has_backing.load(Ordering::Acquire)
+    }
+
     fn current_host_backing(&self) -> Option<Arc<SharedHostWeightBacking>> {
         if !self.has_backing.load(Ordering::Acquire) {
             return None;

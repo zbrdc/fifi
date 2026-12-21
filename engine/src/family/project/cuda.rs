@@ -520,7 +520,7 @@ pub(crate) struct CudaProjector {
 
 /// Parallel `pread` worker count for large weight chunks (`FIFI_LOAD_READ_THREADS`, clamped
 /// `1..=8`, default `4`). `1` forces single-threaded `read_range`.
-fn load_read_threads() -> usize {
+pub(crate) fn load_read_threads() -> usize {
     std::env::var("FIFI_LOAD_READ_THREADS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())

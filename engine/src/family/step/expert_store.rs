@@ -577,8 +577,9 @@ impl ColdStageBank {
                     }
                     let host_read_started = Instant::now();
                     let batch_bytes = batch.len() * slice_bytes;
-                    if let Some(mapped) = region
-                        && let Some(abs_base) = layer.file_abs_offsets[which]
+                    if !gguf.has_host_backing()
+                        && region.is_some()
+                        && layer.file_abs_offsets[which].is_some()
                     {
                         let mut step = 0usize;
                         while step < batch.len() {
@@ -599,25 +600,13 @@ impl ColdStageBank {
                             let run_bytes = run.checked_mul(slice_bytes).ok_or_else(|| {
                                 EngError::BadRequest("expert_store: run bytes overflow".into())
                             })?;
-                            let start =
-                                usize::try_from(abs_base.checked_add(offset).ok_or_else(|| {
+                            let slice = layer
+                                .mapped_slice(gguf, region, which, offset, run_bytes)?
+                                .ok_or_else(|| {
                                     EngError::Checkpoint(
-                                        "expert_store: offset overflows u64".into(),
-                                    )
-                                })?)
-                                .map_err(|_| {
-                                    EngError::Checkpoint(
-                                        "expert_store: offset overflows usize".into(),
+                                        "expert_store: mapped region vanished mid-batch".into(),
                                     )
                                 })?;
-                            let end = start.checked_add(run_bytes).ok_or_else(|| {
-                                EngError::Checkpoint("expert_store: range overflows usize".into())
-                            })?;
-                            let slice = mapped.bytes().get(start..end).ok_or_else(|| {
-                                EngError::Checkpoint(format!(
-                                    "expert_store: mapped range {start}..{end} out of bounds"
-                                ))
-                            })?;
                             slot.buf.write(step * slice_bytes, slice)?;
                             step += run;
                         }
@@ -710,6 +699,42 @@ struct LayerEntry {
 }
 
 impl LayerEntry {
+    /// Returns the single-file `mmap` slice for `offset..offset + len` of stack `which` when no
+    /// [`SharedHostWeightBacking`] is attached (so a single-file `self.region` mmap cannot bypass
+    /// an attached backing's telemetry, PTE reaper, pressure reclaim, or shard-length checks).
+    pub(super) fn mapped_slice<'a>(
+        &self,
+        gguf: &GgufWeights,
+        region: Option<&'a Arc<dyn MappedRegion>>,
+        which: usize,
+        offset: u64,
+        len: usize,
+    ) -> Result<Option<&'a [u8]>, EngError> {
+        if gguf.has_host_backing() {
+            return Ok(None);
+        }
+        let Some(mapped) = region else {
+            return Ok(None);
+        };
+        let Some(abs_base) = self.file_abs_offsets[which] else {
+            return Ok(None);
+        };
+        let start =
+            usize::try_from(abs_base.checked_add(offset).ok_or_else(|| {
+                EngError::Checkpoint("expert_store: offset overflows u64".into())
+            })?)
+            .map_err(|_| EngError::Checkpoint("expert_store: offset overflows usize".into()))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| EngError::Checkpoint("expert_store: range overflows usize".into()))?;
+        let slice = mapped.bytes().get(start..end).ok_or_else(|| {
+            EngError::Checkpoint(format!(
+                "expert_store: mapped range {start}..{end} out of bounds"
+            ))
+        })?;
+        Ok(Some(slice))
+    }
+
     fn expert_bytes(&self) -> u64 {
         (self.slice_bytes[0] + self.slice_bytes[1] + self.slice_bytes[2]) as u64
     }
@@ -1114,7 +1139,10 @@ fn upload_full_stack(
     n_experts: usize,
 ) -> Result<NativeWeight, EngError> {
     let qt = full_stack_quant_tensor(gguf, name, n_rows_per_expert, k, n_experts)?;
-    let mut read = |offset: usize, out: &mut [u8]| gguf.read_range(name, offset as u64, out);
+    let read_threads = crate::family::project::cuda::load_read_threads();
+    let mut read = |offset: usize, out: &mut [u8]| {
+        gguf.read_range_parallel(name, offset as u64, out, read_threads)
+    };
     Ok(ctx
         .upload_native(qt, CHUNK_LIMIT, &mut read)?
         .with_experts(Some(n_experts)))
@@ -1130,7 +1158,10 @@ fn upload_full_stack_vmm(
     hooks: ResourceLedgerVmmHooks,
 ) -> Result<NativeWeight, EngError> {
     let qt = full_stack_quant_tensor(gguf, name, n_rows_per_expert, k, n_experts)?;
-    let mut read = |offset: usize, out: &mut [u8]| gguf.read_range(name, offset as u64, out);
+    let read_threads = crate::family::project::cuda::load_read_threads();
+    let mut read = |offset: usize, out: &mut [u8]| {
+        gguf.read_range_parallel(name, offset as u64, out, read_threads)
+    };
     Ok(ctx
         .upload_native_vmm(qt, CHUNK_LIMIT, hooks, &mut read)?
         .with_experts(Some(n_experts)))
@@ -4158,23 +4189,18 @@ impl CompactedExpertStore {
                 EngError::BadRequest("expert_store: coalesced range exceeds stack bytes".into())
             })?;
         let _ = end_off;
-        if let Some(mapped) = self.region.as_ref()
-            && let Some(abs_base) = layer.file_abs_offsets[which]
+        if let Some(src) =
+            layer.mapped_slice(&self.gguf, self.region.as_ref(), which, offset, out.len())?
         {
-            let start = usize::try_from(abs_base.saturating_add(offset))
-                .map_err(|_| EngError::Checkpoint("expert_store: offset overflows usize".into()))?;
-            let end = start.checked_add(out.len()).ok_or_else(|| {
-                EngError::Checkpoint("expert_store: range overflows usize".into())
-            })?;
-            let src = mapped.bytes().get(start..end).ok_or_else(|| {
-                EngError::Checkpoint(format!(
-                    "expert_store: mapped range {start}..{end} out of bounds"
-                ))
-            })?;
             out.copy_from_slice(src);
             Ok(())
         } else {
-            self.gguf.read_range(&layer.names[which], offset, out)
+            self.gguf.read_range_parallel(
+                &layer.names[which],
+                offset,
+                out,
+                crate::family::project::cuda::load_read_threads(),
+            )
         }
     }
 
@@ -6369,8 +6395,8 @@ impl CompactedExpertStore {
         // Classify picks directly against `LayerBlockTable` into bank slots vs deduplicated
         // absent experts via `RouteCoalescer` (zero per-layer `BTreeMap` heap churn).
         let mut coalescer = self.coalescer.borrow_mut();
-        let stats =
-            coalescer.coalesce_from_table(n, d.used, table, &host_ids, self.region.is_some())?;
+        let host_backed = self.region.is_some() || self.gguf.has_host_backing();
+        let stats = coalescer.coalesce_from_table(n, d.used, table, &host_ids, host_backed)?;
         if stats.unique_absent_experts > 0 {
             let mut tel = self.stage_telemetry.get();
             tel.record_coalesced_window(

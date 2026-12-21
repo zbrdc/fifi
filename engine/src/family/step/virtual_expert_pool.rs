@@ -488,29 +488,18 @@ fn fill_ring_slot_batch(
     region: Option<&Arc<dyn MappedRegion>>,
     scratch_read: &mut Vec<u8>,
 ) -> Result<(), EngError> {
+    let read_threads = crate::family::project::cuda::load_read_threads();
     for (step, &expert) in batch.iter().enumerate() {
         let offset = (u64::from(expert))
             .checked_mul(slice_bytes as u64)
             .ok_or_else(|| EngError::BadRequest("expert_store: slice offset overflows".into()))?;
-        if let Some(mapped) = region
-            && let Some(abs_base) = layer.file_abs_offsets[which]
-        {
-            let start = usize::try_from(abs_base.saturating_add(offset))
-                .map_err(|_| EngError::Checkpoint("expert_store: offset overflows usize".into()))?;
-            let end = start.checked_add(slice_bytes).ok_or_else(|| {
-                EngError::Checkpoint("expert_store: range overflows usize".into())
-            })?;
-            let slice = mapped.bytes().get(start..end).ok_or_else(|| {
-                EngError::Checkpoint(format!(
-                    "expert_store: mapped range {start}..{end} out of bounds"
-                ))
-            })?;
+        if let Some(slice) = layer.mapped_slice(gguf, region, which, offset, slice_bytes)? {
             pinned.write(step * slice_bytes, slice)?;
         } else {
             if scratch_read.len() != slice_bytes {
                 scratch_read.resize(slice_bytes, 0);
             }
-            gguf.read_range(&layer.names[which], offset, scratch_read)?;
+            gguf.read_range_parallel(&layer.names[which], offset, scratch_read, read_threads)?;
             pinned.write(step * slice_bytes, scratch_read)?;
         }
     }
