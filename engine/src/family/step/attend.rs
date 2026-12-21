@@ -479,6 +479,47 @@ pub(crate) const ROW_ATTENTION_ROWS: usize = {
 #[cfg(not(feature = "native-cuda"))]
 pub(crate) const ROW_ATTENTION_ROWS: usize = crate::kernels::metal::ATTN_PREP_MAX_TOKENS;
 
+/// Byte size of a split-KV decode partial buffer storing `(2 + head_dim)` f32 values per
+/// `(row, head, split)`.
+#[cfg_attr(
+    not(any(test, feature = "native-cuda")),
+    allow(
+        dead_code,
+        reason = "shared split-KV partial sizing used by CUDA attention"
+    )
+)]
+pub(crate) fn split_partial_bytes(
+    rows: usize,
+    max_heads: usize,
+    max_splits: usize,
+    head_dim: usize,
+) -> Result<usize, EngError> {
+    rows.checked_mul(max_heads)
+        .and_then(|v| v.checked_mul(max_splits))
+        .and_then(|v| v.checked_mul(2usize.checked_add(head_dim)?))
+        .and_then(|v| v.checked_mul(size_of::<f32>()))
+        .ok_or_else(|| EngError::BadRequest("attention split partial buffer overflows".to_owned()))
+}
+
+/// Returns whether split-KV decode attention should run for `n` rows starting at `pos0`.
+#[cfg_attr(
+    not(any(test, feature = "native-cuda")),
+    allow(
+        dead_code,
+        reason = "shared split-KV activation guard used by CUDA attention"
+    )
+)]
+pub(crate) fn split_active(
+    exact: bool,
+    split_on: bool,
+    has_part: bool,
+    pos0: usize,
+    n: usize,
+    min_keys: usize,
+) -> bool {
+    !exact && split_on && has_part && pos0.saturating_add(n) > min_keys
+}
+
 impl Dims {
     /// The bytes of partial rows `n` rows take on the attention that reads its position from
     /// the step's device words.
@@ -2852,5 +2893,19 @@ mod tests {
                 "blk.7.attn_q_norm.weight",
             ]
         );
+    }
+
+    #[test]
+    fn split_partial_bytes_and_active_gate_match_boundaries() {
+        assert_eq!(split_partial_bytes(64, 8, 32, 512).unwrap(), 33_685_504);
+        assert_eq!(split_partial_bytes(64, 32, 8, 512).unwrap(), 33_685_504);
+        assert!(split_partial_bytes(usize::MAX, 8, 32, 512).is_err());
+
+        assert!(!split_active(false, true, true, 64, 64, 128));
+        assert!(split_active(false, true, true, 64, 65, 128));
+        assert!(split_active(false, true, true, usize::MAX, 1, 128));
+        assert!(!split_active(true, true, true, 256, 1, 128));
+        assert!(!split_active(false, false, true, 256, 1, 128));
+        assert!(!split_active(false, true, false, 256, 1, 128));
     }
 }

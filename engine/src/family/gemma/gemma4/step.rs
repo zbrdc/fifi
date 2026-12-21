@@ -31,12 +31,12 @@ use super::resident::bolt::{
 };
 use super::resident::bolt_graph::{DECODE_GRAPH_VAR, decode_graph_gate};
 use crate::EngError;
-use crate::capability::tuning::attention_splits_or_env;
+use crate::capability::tuning::attention_splits_for_heads_or_env;
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::kv_ring::{KvRing, ring_cells};
 use crate::family::project::cuda::CudaWeights;
 use crate::family::speculate::planner::VerifyStepKind;
-use crate::family::step::attend::Scoring;
+use crate::family::step::attend::{Scoring, split_active, split_partial_bytes};
 #[cfg(test)]
 pub(crate) use crate::family::step::device_step::Embedding;
 use crate::family::step::device_step::RowsDeviceStep;
@@ -379,15 +379,6 @@ pub(crate) struct GemmaStep {
     trace: RefCell<Option<(usize, Vec<Vec<f32>>)>>,
 }
 
-/// Target split-KV blocks across query heads (matching Bolt's 8 heads x 32 splits = 256 on 82 SMs),
-/// capped at [`ATTN_SPLIT_MAX`] per head so wide-head models (e.g. 32 heads) keep 32.1 MiB scratch
-/// on 82 SMs (`head_dim = 512`, `CHUNK = 64`).
-pub(super) const ATTN_SPLIT_TARGET_BLOCKS: usize = 256;
-
-pub(super) fn attn_split_tuned_for_heads(max_heads: usize) -> usize {
-    (ATTN_SPLIT_TARGET_BLOCKS / max_heads.max(1)).clamp(1, ATTN_SPLIT_MAX)
-}
-
 /// Returns the shared [`WideGeometry`] when all global `head_dim == 512` layers share one
 /// `(heads, kv_heads)` pair, leaving [`WideLoad`] to apply device, override, and group checks
 /// (for example Gemma 4 31B-it `32q/4kv` falls back cleanly to split-KV decode attention).
@@ -408,20 +399,6 @@ pub(super) fn wide_geometry_for(
         return None;
     }
     Some(WideGeometry::unscaled(first.heads, first.kv_heads, cells))
-}
-
-/// Byte size of the `attn_decode_gemma` split partial buffer for `(rows, max_heads, max_splits, head_dim)`.
-pub(super) fn attn_part_bytes_for(
-    rows: usize,
-    max_heads: usize,
-    max_splits: usize,
-    head_dim: usize,
-) -> Result<usize, EngError> {
-    rows.checked_mul(max_heads)
-        .and_then(|v| v.checked_mul(max_splits))
-        .and_then(|v| v.checked_mul(2usize.checked_add(head_dim)?))
-        .and_then(|v| v.checked_mul(size_of::<f32>()))
-        .ok_or_else(|| Geometry::refuse("attention split partial buffer overflows"))
 }
 
 /// The step IO of `weights` over the scratch of `core`.
@@ -574,11 +551,15 @@ impl GemmaStep {
         let max_heads = geometry.layers.iter().map(|a| a.heads).max().unwrap_or(0);
         let want_split = attn_split_wanted()?;
         let (attn_part, attn_splits) = if want_split && cells > ATTN_SPLIT_MIN_KEYS {
-            let tuned = attn_split_tuned_for_heads(max_heads);
             let sms = ctx.device_multiprocessors()?;
-            let splits = attention_splits_or_env(ATTN_SPLITS_VAR, tuned, sms as u32)?;
+            let splits = attention_splits_for_heads_or_env(
+                ATTN_SPLITS_VAR,
+                max_heads,
+                ATTN_SPLIT_MAX,
+                sms as u32,
+            )?;
             if splits > 1 {
-                let bytes = attn_part_bytes_for(CHUNK, max_heads, splits, head_dim)?;
+                let bytes = split_partial_bytes(CHUNK, max_heads, splits, head_dim)?;
                 (Some(a.zeroed(bytes)?), splits)
             } else {
                 (None, 1)
@@ -736,10 +717,14 @@ impl GemmaStep {
     }
 
     fn attn_split_active(&self, pos0: usize, n: usize) -> bool {
-        !self.exact.get()
-            && self.attn_split_on.get()
-            && self.attn_part.is_some()
-            && pos0.saturating_add(n) > ATTN_SPLIT_MIN_KEYS
+        split_active(
+            self.exact.get(),
+            self.attn_split_on.get(),
+            self.attn_part.is_some(),
+            pos0,
+            n,
+            ATTN_SPLIT_MIN_KEYS,
+        )
     }
 
     fn visit_end(&self, logits: bool) -> usize {
@@ -1120,7 +1105,7 @@ impl GemmaStep {
             let split = if self.attn_split_active(p0, n)
                 && let Some(part) = &self.attn_part
             {
-                let bytes = attn_part_bytes_for(n, heads, self.attn_splits, d)?;
+                let bytes = split_partial_bytes(n, heads, self.attn_splits, d)?;
                 Some(AttnDecodeGemmaSplit {
                     part: part.range(0, bytes)?,
                     max_splits: self.attn_splits,

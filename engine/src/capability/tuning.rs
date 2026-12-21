@@ -169,6 +169,61 @@ pub(crate) fn attention_splits(tuned: usize, sm_count: u32) -> usize {
         .clamp(1, SPLIT_CEILING)
 }
 
+/// The default target blocks across query heads when scaling decode attention splits by head
+/// count (e.g. 8 heads x 32 splits = 256, 32 heads x 8 splits = 256 on 82 SMs).
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "only the CUDA starts size their attention splits")
+)]
+pub(crate) const SPLIT_TARGET_BLOCKS: usize = 256;
+
+/// The tuned split count on the 82-SM card for `max_heads` query heads, targeting
+/// [`SPLIT_TARGET_BLOCKS`] blocks and capped at `ceiling.clamp(1, SPLIT_CEILING)`.
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "only the CUDA starts size their attention splits")
+)]
+pub(crate) fn attention_splits_tuned_for_heads(max_heads: usize, ceiling: usize) -> usize {
+    let cap = ceiling.clamp(1, SPLIT_CEILING);
+    (SPLIT_TARGET_BLOCKS / max_heads.max(1)).clamp(1, cap)
+}
+
+/// The decode attention split count scaled by both `max_heads` and `sm_count` multiprocessors.
+/// `ceiling` caps the tuned 82-SM count before SM scaling; on devices with more than 82 SMs the
+/// scaled count may exceed `ceiling` up to [`SPLIT_CEILING`].
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "shared head-scaled split sizing wired into LoopStep/MiniCPM5 in S1b"
+    )
+)]
+pub(crate) fn attention_splits_for_heads(max_heads: usize, ceiling: usize, sm_count: u32) -> usize {
+    attention_splits(
+        attention_splits_tuned_for_heads(max_heads, ceiling),
+        sm_count,
+    )
+}
+
+/// The decode attention split count for `max_heads` query heads: `env`'s value (1 to
+/// [`SPLIT_CEILING`]) when set, else [`attention_splits_for_heads`]. A bad value is refused.
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "only the CUDA starts size their attention splits")
+)]
+pub(crate) fn attention_splits_for_heads_or_env(
+    env: &str,
+    max_heads: usize,
+    ceiling: usize,
+    sm_count: u32,
+) -> Result<usize, crate::EngError> {
+    attention_splits_or_env(
+        env,
+        attention_splits_tuned_for_heads(max_heads, ceiling),
+        sm_count,
+    )
+}
+
 /// The split count of a family's decode attention: `env`'s value (1 to [`SPLIT_CEILING`]) when the
 /// operator sets it, else `tuned` scaled to the device. A bad value is refused.
 #[cfg_attr(
@@ -797,6 +852,28 @@ mod tests {
         assert_eq!(
             split_path_name("q", Some(32), 16),
             "q attention-split true splits 32"
+        );
+    }
+
+    #[test]
+    fn head_scaled_splits_keep_target_blocks_and_clamp_bounds() {
+        assert_eq!(attention_splits_tuned_for_heads(8, 32), 32);
+        assert_eq!(attention_splits_tuned_for_heads(32, 32), 8);
+        assert_eq!(attention_splits_tuned_for_heads(0, 32), 32);
+        assert_eq!(attention_splits_tuned_for_heads(1, 0), 1);
+        assert_eq!(attention_splits_tuned_for_heads(1, 512), SPLIT_CEILING);
+        assert_eq!(attention_splits_for_heads(8, 32, 82), 32);
+        assert_eq!(attention_splits_for_heads(32, 32, 82), 8);
+        assert_eq!(attention_splits_for_heads(8, 32, 32), 13);
+        assert_eq!(
+            attention_splits_from(
+                "X_SPLITS",
+                None,
+                attention_splits_tuned_for_heads(32, 32),
+                82
+            )
+            .expect("unset"),
+            8
         );
     }
 }
