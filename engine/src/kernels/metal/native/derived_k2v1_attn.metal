@@ -783,7 +783,91 @@ static inline void derived_k2v1_attn_gqa_impl(
     const size_t v_stride = size_t(kWarps) * size_t(p.v_row_words);
     device const uint *kr = k_packed + size_t(row_lo + warp) * size_t(p.k_row_words);
     device const uint *vr = v_packed + size_t(row_lo + warp) * size_t(p.v_row_words);
-    for (uint r = row_lo + warp; r < row_hi; r += kWarps, kr += k_stride, vr += v_stride) {
+    uint r = row_lo + warp;
+    // 2-row ILP: halves TG w_k[g][c] loads (reusing each load across two rows), doubles kr/vr
+    // memory-level parallelism, uses hardware simd_sum, and merges two online-softmax rescales.
+    for (; r + kWarps < row_hi; r += 2u * kWarps, kr += 2u * k_stride, vr += 2u * v_stride) {
+      device const uint *kr1 = kr + k_stride;
+      device const uint *vr1 = vr + v_stride;
+      float dot0[kTileG];
+      float dot1[kTileG];
+#pragma unroll
+      for (uint g = 0u; g < kTileG; ++g) {
+        dot0[g] = 0.0f;
+        dot1[g] = 0.0f;
+      }
+      for (uint s = 0u; s < steps; ++s) {
+        const uint c = s * kWarp + lane;
+        const uint kidx = (s << 1u) + lane_hi;
+        const float uf0 = float((kr[kidx] >> k_shift) & 3u);
+        const float uf1 = float((kr1[kidx] >> k_shift) & 3u);
+#pragma unroll
+        for (uint g = 0u; g < kTileG; ++g) {
+          const float wk = w_k[g][c];
+          dot0[g] = fma(uf0, wk, dot0[g]);
+          dot1[g] = fma(uf1, wk, dot1[g]);
+        }
+      }
+
+      const float gain0 = float(as_type<half>(ushort(vr[v_gain_word] & 0xffffu)));
+      const float gain1 = float(as_type<half>(ushort(vr1[v_gain_word] & 0xffffu)));
+      if (!isfinite(gain0) || !isfinite(gain1)) {
+        bad = 1;
+        break;
+      }
+
+      float pg0[kTileG];
+      float pg1[kTileG];
+#pragma unroll
+      for (uint g = 0u; g < kTileG; ++g) {
+        if (g < g_cnt) {
+          const float l0 = q_bias_r[g] + simd_sum(dot0[g]);
+          const float l1 = q_bias_r[g] + simd_sum(dot1[g]);
+          if (!isfinite(l0) || !isfinite(l1)) {
+            bad = 1;
+            pg0[g] = 0.0f;
+            pg1[g] = 0.0f;
+          } else {
+            const float m_pair = fmax(l0, l1);
+            if (m_pair > m_cur[g]) {
+              const float alpha =
+                  (m_cur[g] == -INFINITY) ? 0.0f : precise::exp2(m_cur[g] - m_pair);
+              l_cur[g] *= alpha;
+              pg_sum[g] *= alpha;
+#pragma unroll
+              for (uint s = 0u; s < kMaxSteps; ++s) {
+                u_acc[g][s] *= alpha;
+              }
+              m_cur[g] = m_pair;
+            }
+            const float w0 = precise::exp2(l0 - m_cur[g]);
+            const float w1 = precise::exp2(l1 - m_cur[g]);
+            l_cur[g] += w0 + w1;
+            const float p0 = w0 * gain0;
+            const float p1 = w1 * gain1;
+            pg_sum[g] += p0 + p1;
+            pg0[g] = p0;
+            pg1[g] = p1;
+          }
+        } else {
+          pg0[g] = 0.0f;
+          pg1[g] = 0.0f;
+        }
+      }
+      if (bad != 0) break;
+
+      for (uint s = 0u; s < kMaxSteps; ++s) {
+        if (s < steps) {
+          const bool on0 = (vr[s] & v_bit) != 0u;
+          const bool on1 = (vr1[s] & v_bit) != 0u;
+#pragma unroll
+          for (uint g = 0u; g < kTileG; ++g) {
+            u_acc[g][s] += select(0.0f, pg0[g], on0) + select(0.0f, pg1[g], on1);
+          }
+        }
+      }
+    }
+    if (bad == 0 && r < row_hi) {
       float dot_lane[kTileG];
 #pragma unroll
       for (uint g = 0u; g < kTileG; ++g) {
@@ -797,54 +881,52 @@ static inline void derived_k2v1_attn_gqa_impl(
           dot_lane[g] = fma(uf, w_k[g][c], dot_lane[g]);
         }
       }
-
       const float gain = float(as_type<half>(ushort(vr[v_gain_word] & 0xffffu)));
       if (!isfinite(gain)) {
         bad = 1;
-        break;
-      }
-
-      float pg[kTileG];
+      } else {
+        float pg[kTileG];
 #pragma unroll
-      for (uint g = 0u; g < kTileG; ++g) {
-        if (g < g_cnt) {
-          const float logit_l2 = q_bias_r[g] + warp_sum(dot_lane[g]);
-          if (!isfinite(logit_l2)) {
-            bad = 1;
-            pg[g] = 0.0f;
-          } else {
-            float weight;
-            if (logit_l2 > m_cur[g]) {
-              const float alpha =
-                  (m_cur[g] == -INFINITY) ? 0.0f : precise::exp2(m_cur[g] - logit_l2);
-              l_cur[g] *= alpha;
-              pg_sum[g] *= alpha;
-#pragma unroll
-              for (uint s = 0u; s < kMaxSteps; ++s) {
-                u_acc[g][s] *= alpha;
-              }
-              m_cur[g] = logit_l2;
-              weight = 1.0f;
+        for (uint g = 0u; g < kTileG; ++g) {
+          if (g < g_cnt) {
+            const float logit_l2 = q_bias_r[g] + simd_sum(dot_lane[g]);
+            if (!isfinite(logit_l2)) {
+              bad = 1;
+              pg[g] = 0.0f;
             } else {
-              weight = precise::exp2(logit_l2 - m_cur[g]);
-            }
-            l_cur[g] += weight;
-            const float pg_g = weight * gain;
-            pg_sum[g] += pg_g;
-            pg[g] = pg_g;
-          }
-        } else {
-          pg[g] = 0.0f;
-        }
-      }
-      if (bad != 0) break;
-
-      for (uint s = 0u; s < kMaxSteps; ++s) {
-        if (s < steps) {
-          const bool on = (vr[s] & v_bit) != 0u;
+              float weight;
+              if (logit_l2 > m_cur[g]) {
+                const float alpha =
+                    (m_cur[g] == -INFINITY) ? 0.0f : precise::exp2(m_cur[g] - logit_l2);
+                l_cur[g] *= alpha;
+                pg_sum[g] *= alpha;
 #pragma unroll
-          for (uint g = 0u; g < kTileG; ++g) {
-            u_acc[g][s] += select(0.0f, pg[g], on);
+                for (uint s = 0u; s < kMaxSteps; ++s) {
+                  u_acc[g][s] *= alpha;
+                }
+                m_cur[g] = logit_l2;
+                weight = 1.0f;
+              } else {
+                weight = precise::exp2(logit_l2 - m_cur[g]);
+              }
+              l_cur[g] += weight;
+              const float pg_g = weight * gain;
+              pg_sum[g] += pg_g;
+              pg[g] = pg_g;
+            }
+          } else {
+            pg[g] = 0.0f;
+          }
+        }
+        if (bad == 0) {
+          for (uint s = 0u; s < kMaxSteps; ++s) {
+            if (s < steps) {
+              const bool on = (vr[s] & v_bit) != 0u;
+#pragma unroll
+              for (uint g = 0u; g < kTileG; ++g) {
+                u_acc[g][s] += select(0.0f, pg[g], on);
+              }
+            }
           }
         }
       }
