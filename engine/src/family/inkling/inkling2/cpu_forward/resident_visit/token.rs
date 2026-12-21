@@ -275,24 +275,18 @@ impl Model for ChainStep<'_> {
 /// Per-session captured CUDA graph state swapped atomically with [`AttentionKvPart`].
 #[derive(Default)]
 pub(crate) struct TokenGraphState {
-    replay: Replay<()>,
-    tail_replay: Replay<()>,
-    tail_vocab: usize,
+    replays: crate::family::step::replay::PairedReplay<Replay<()>>,
 }
 
 impl TokenGraphState {
     pub(crate) fn invalidate(&mut self) {
-        self.replay = Replay::default();
-        self.tail_replay = Replay::default();
-        self.tail_vocab = 0;
+        self.replays.invalidate();
     }
 }
 
 pub(crate) struct TokenWorkspace {
     // Captured CUDA graphs drop first, before any device buffers they reference.
-    replay: Replay<()>,
-    tail_replay: Replay<()>,
-    tail_vocab: usize,
+    replays: crate::family::step::replay::PairedReplay<Replay<()>>,
     slots: Vec<Slot>,
     chain: Chain,
     stream: DeviceStream,
@@ -442,9 +436,7 @@ impl TokenWorkspace {
             }
         };
         Ok(Some(Self {
-            replay: Replay::default(),
-            tail_replay: Replay::default(),
-            tail_vocab: 0,
+            replays: crate::family::step::replay::PairedReplay::default(),
             warm: vec![false; slots.len()],
             slots,
             chain,
@@ -529,15 +521,13 @@ impl TokenWorkspace {
             boot.push((w, at, input.len() - at));
         }
         self.pinned.write(0, &input)?;
-        if let Some(vocab) = greedy
-            && self.tail_vocab != vocab
-        {
-            (self.tail_replay, self.tail_vocab) = (Replay::default(), vocab);
+        if let Some(vocab) = greedy {
+            self.replays.ensure_tail_vocab(vocab);
         }
         let mut replay = if greedy.is_some() {
-            std::mem::take(&mut self.tail_replay)
+            std::mem::take(&mut self.replays.tail)
         } else {
-            std::mem::take(&mut self.replay)
+            std::mem::take(&mut self.replays.trunk)
         };
         let stream = &self.stream;
         let params = &self.params;
@@ -698,9 +688,9 @@ impl TokenWorkspace {
             )
         })();
         if greedy.is_some() {
-            self.tail_replay = replay;
+            self.replays.tail = replay;
         } else {
-            self.replay = replay;
+            self.replays.trunk = replay;
         }
         self.pinned.synchronize_after_enqueue(stream, queued)?;
         let check = |span: Region| -> Result<(), EngError> {
@@ -844,15 +834,12 @@ impl TokenWorkspace {
     /// Drops any captured CUDA graphs and clears warm flags when device buffers relocate
     /// (e.g. progressive global KV growth or contraction).
     pub(crate) fn invalidate_graphs(&mut self) {
-        self.replay = Replay::default();
-        self.tail_replay = Replay::default();
+        self.replays.invalidate();
         self.warm.fill(false);
     }
 
     pub(crate) fn swap_graph_state(&mut self, other: &mut TokenGraphState) {
-        std::mem::swap(&mut self.replay, &mut other.replay);
-        std::mem::swap(&mut self.tail_replay, &mut other.tail_replay);
-        std::mem::swap(&mut self.tail_vocab, &mut other.tail_vocab);
+        self.replays.swap_with(&mut other.replays);
         self.warm.fill(false);
     }
 }

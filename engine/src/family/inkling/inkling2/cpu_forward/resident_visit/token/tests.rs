@@ -134,7 +134,12 @@ fn greedy_device_pick_and_graph_replay_match_host_argmax() {
             picks.push(tok);
         }
         assert!(
-            host.resident_token.as_ref().unwrap().replay.recorded(),
+            host.resident_token
+                .as_ref()
+                .unwrap()
+                .replays
+                .trunk
+                .recorded(),
             "logits path should replay captured CUDA graph"
         );
         let logits = host.token(tok, true).unwrap().expect("logits");
@@ -153,10 +158,10 @@ fn greedy_device_pick_and_graph_replay_match_host_argmax() {
         tok_d = next_d;
     }
     assert!(
-        dev.resident_token.as_ref().unwrap().tail_replay.recorded(),
+        dev.resident_token.as_ref().unwrap().replays.tail.recorded(),
         "greedy path should replay captured CUDA graph"
     );
-    // Changing pick vocabulary resets tail_replay cleanly and matches host argmax.
+    // Changing pick vocabulary resets the recorded tail graph cleanly and matches host argmax.
     let next_d = dev.next_token(tok_d, &mut sampler, sub_vocab).unwrap();
     assert_eq!(next_d, host_tokens[6], "sub-vocab greedy pick mismatch");
 }
@@ -218,7 +223,12 @@ fn compact_row_resident_matches_host_logits_and_replays_graph() {
         );
     }
     assert!(
-        dev.resident_token.as_ref().unwrap().replay.recorded(),
+        dev.resident_token
+            .as_ref()
+            .unwrap()
+            .replays
+            .trunk
+            .recorded(),
         "compact_row should replay the captured CUDA graph"
     );
 }

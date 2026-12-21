@@ -3,7 +3,7 @@
 //! Mirrors the specialist [`QwenResidentStep`] pooled-sessions design directly on the shared
 //! `family::step` trunk:
 //! - [`LoopPart`] owns one sequence's per-visit KV/DeltaNet [`State`], 32-byte `StepParams`
-//!   buffer, recorded single-token CUDA graphs (`replay` and `tail_replay`), and logical fed
+//!   buffer, recorded single-token CUDA graphs (`replays`), and logical fed
 //!   token count. Swapping a part in/out is a pure handle exchange with zero device work.
 //! - [`LoopStep::grow_part`] reallocates a part's KV planes on demand while preserving every
 //!   already-written position (head-major codes+scales for `Int8G32`, cell-major for `F16`) and
@@ -86,8 +86,7 @@ pub(crate) struct LoopPrefixPath {
 pub(crate) struct LoopPart {
     // Declaration order is drop order: recorded graphs drop before the state and params buffers
     // whose device addresses they bake in.
-    replay: super::DecodeReplayBuckets,
-    tail_replay: super::DecodeReplayBuckets,
+    replays: crate::family::step::replay::PairedReplay<super::DecodeReplayBuckets>,
     state: State,
     params: DeviceBuffer,
     dormant_session: Option<DormantSessionGuard>,
@@ -141,8 +140,7 @@ impl LoopPart {
 
     /// Drops any recorded single-token CUDA graphs held by this sequence part.
     pub(crate) fn invalidate_graphs(&mut self) {
-        self.replay = super::DecodeReplayBuckets::default();
-        self.tail_replay = super::DecodeReplayBuckets::default();
+        self.replays.invalidate();
     }
 
     #[cfg(test)]
@@ -526,8 +524,7 @@ impl LoopStep<'_> {
             .map_or(0, StepCowPool::backing_generation);
         let state_backing_generation = state.backing_generation();
         Ok(LoopPart {
-            replay: super::DecodeReplayBuckets::default(),
-            tail_replay: super::DecodeReplayBuckets::default(),
+            replays: crate::family::step::replay::PairedReplay::default(),
             state,
             params,
             dormant_session,
@@ -556,8 +553,7 @@ impl LoopStep<'_> {
             part.cow_backing_generation = cur_cow_gen;
             part.state_backing_generation = part.state.backing_generation();
         }
-        std::mem::swap(&mut self.replay, &mut part.replay);
-        std::mem::swap(&mut self.tail_replay, &mut part.tail_replay);
+        self.replays.swap_with(&mut part.replays);
         std::mem::swap(&mut self.state, &mut part.state);
         std::mem::swap(&mut self.params, &mut part.params);
         std::mem::swap(&mut self.active_dormant_session, &mut part.dormant_session);
@@ -629,8 +625,7 @@ impl LoopStep<'_> {
         let grown = part
             .state
             .grow_cuda(&self.ctx, &self.stream, &layout, part.fed)?;
-        part.replay = super::DecodeReplayBuckets::default();
-        part.tail_replay = super::DecodeReplayBuckets::default();
+        part.replays.invalidate();
         part.state = grown;
         part.state_backing_generation = part.state.backing_generation();
         part.cache_rows = cells;
@@ -678,8 +673,7 @@ impl LoopStep<'_> {
         let shrunk = part
             .state
             .grow_cuda(&self.ctx, &self.stream, &layout, part.fed)?;
-        part.replay = super::DecodeReplayBuckets::default();
-        part.tail_replay = super::DecodeReplayBuckets::default();
+        part.replays.invalidate();
         part.state = shrunk;
         part.state_backing_generation = part.state.backing_generation();
         part.cache_rows = target;
@@ -724,8 +718,7 @@ impl LoopStep<'_> {
         let shrunk = self
             .state
             .grow_cuda(&self.ctx, &self.stream, &layout, populated)?;
-        self.replay = super::DecodeReplayBuckets::default();
-        self.tail_replay = super::DecodeReplayBuckets::default();
+        self.replays.invalidate();
         self.state = shrunk;
         self.state_backing_generation = self.state.backing_generation();
         self.cache_rows = target;

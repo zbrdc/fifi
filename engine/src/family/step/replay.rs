@@ -223,6 +223,60 @@ impl<K: Eq + Copy> GraphBudgetPolicy<K> {
     }
 }
 
+/// Paired trunk and token-tail replay caches coupled to the recorded tail vocabulary size.
+///
+/// Grouping `trunk`, `tail`, and `tail_vocab` ensures pooled session swaps and graph invalidations
+/// always move or clear `tail_vocab` together with `tail`.
+#[derive(Default)]
+pub(crate) struct PairedReplay<R> {
+    pub(crate) trunk: R,
+    pub(crate) tail: R,
+    tail_vocab: usize,
+}
+
+impl<R> PairedReplay<R> {
+    /// Drops both captured graphs and clears `tail_vocab`.
+    pub(crate) fn invalidate(&mut self)
+    where
+        R: Default,
+    {
+        self.trunk = R::default();
+        self.tail = R::default();
+        self.tail_vocab = 0;
+    }
+
+    /// Drops the captured token-tail graph and clears `tail_vocab`.
+    pub(crate) fn invalidate_tail(&mut self)
+    where
+        R: Default,
+    {
+        self.tail = R::default();
+        self.tail_vocab = 0;
+    }
+
+    /// Drops the captured token-tail graph when `vocab` differs from the recorded vocabulary.
+    pub(crate) fn ensure_tail_vocab(&mut self, vocab: usize)
+    where
+        R: Default,
+    {
+        if self.tail_vocab != vocab {
+            self.tail = R::default();
+            self.tail_vocab = vocab;
+        }
+    }
+
+    /// Exchanges trunk graph, tail graph, and `tail_vocab` atomically with `other`.
+    pub(crate) fn swap_with(&mut self, other: &mut Self) {
+        std::mem::swap(self, other);
+    }
+
+    /// Recorded vocabulary size for `tail` (`0` when unset or invalidated).
+    #[cfg(test)]
+    pub(crate) fn tail_vocab(&self) -> usize {
+        self.tail_vocab
+    }
+}
+
 /// Where a step stands: not run yet, run once and ready to record, recorded, or refused.
 #[cfg(feature = "native-cuda")]
 #[derive(Default)]
@@ -791,5 +845,57 @@ mod tests {
         assert_eq!(slot.invalidate_if_key_changed(1).unwrap(), 0);
         slot.clear().unwrap();
         assert_eq!(slot.recorded_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn paired_replay_swaps_and_invalidates_tail_vocab_atomically() {
+        #[derive(Debug, Default, PartialEq, Eq)]
+        struct FakeReplay(Option<usize>);
+
+        let mut active = PairedReplay {
+            trunk: FakeReplay(Some(1)),
+            tail: FakeReplay(Some(100)),
+            tail_vocab: 100,
+        };
+        let mut session_b = PairedReplay::<FakeReplay>::default();
+
+        // Session A recorded vocab 100; swapping to Session B must carry vocab 100 onto B's slot
+        // and leave active with vocab 0 so B records its own vocab 200 without corrupting A.
+        active.swap_with(&mut session_b);
+        assert_eq!(active.trunk, FakeReplay(None));
+        assert_eq!(active.tail, FakeReplay(None));
+        assert_eq!(active.tail_vocab(), 0);
+        assert_eq!(session_b.tail, FakeReplay(Some(100)));
+        assert_eq!(session_b.tail_vocab(), 100);
+
+        active.ensure_tail_vocab(200);
+        active.tail = FakeReplay(Some(200));
+        active.swap_with(&mut session_b);
+
+        // Restoring Session A restores trunk, tail=100, and tail_vocab=100 together.
+        assert_eq!(active.trunk, FakeReplay(Some(1)));
+        assert_eq!(active.tail, FakeReplay(Some(100)));
+        assert_eq!(active.tail_vocab(), 100);
+        // Matching vocab preserves the recorded tail graph; mismatching vocab resets it.
+        active.ensure_tail_vocab(100);
+        assert_eq!(active.tail, FakeReplay(Some(100)));
+        assert_eq!(active.tail_vocab(), 100);
+        active.ensure_tail_vocab(200);
+        assert_eq!(active.tail, FakeReplay(None));
+        assert_eq!(active.tail_vocab(), 200);
+
+        // Invalidating tail clears tail_vocab; invalidating all clears trunk, tail, and tail_vocab.
+        active.tail = FakeReplay(Some(200));
+        active.invalidate_tail();
+        assert_eq!(active.trunk, FakeReplay(Some(1)));
+        assert_eq!(active.tail, FakeReplay(None));
+        assert_eq!(active.tail_vocab(), 0);
+
+        active.ensure_tail_vocab(64);
+        active.tail = FakeReplay(Some(64));
+        active.invalidate();
+        assert_eq!(active.trunk, FakeReplay(None));
+        assert_eq!(active.tail, FakeReplay(None));
+        assert_eq!(active.tail_vocab(), 0);
     }
 }

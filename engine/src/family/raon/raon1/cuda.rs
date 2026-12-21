@@ -45,7 +45,7 @@ use crate::family::step::recipe::{
     Forward, Layer, Mixer, Model, Site, Stage as WalkStage, Walk, attention_slots,
     layer_visit_report, looped_visits, number_slots,
 };
-use crate::family::step::replay::Replay;
+use crate::family::step::replay::{PairedReplay, Replay};
 use crate::family::step::rows::{Map, Rows, StepIo};
 use crate::family::step::scratch::{self, Core, Count, OnDevice, PhasedAlloc, Widths, Zeroed};
 use crate::family::step::snapshot::{SnapshotShape, StateSnapshot};
@@ -316,9 +316,7 @@ impl Scratch {
 pub(crate) struct Raon1Part {
     // Declaration order is drop order: recorded graphs drop before the state and params buffers
     // whose device addresses they bake in.
-    decode_replay: Replay<usize>,
-    tail_replay: Replay<usize>,
-    tail_vocab: usize,
+    replays: PairedReplay<Replay<usize>>,
     /// Expert-store generation when this part's graphs were recorded.
     graph_generation: u64,
     state: State,
@@ -354,8 +352,7 @@ impl Raon1Part {
 
     /// Drops recorded single-token CUDA graphs owned by this inactive sequence part.
     pub(crate) fn invalidate_graphs(&mut self) {
-        self.decode_replay = Replay::default();
-        self.tail_replay = Replay::default();
+        self.replays.invalidate();
     }
 }
 
@@ -363,9 +360,7 @@ pub(crate) struct Raon1Device {
     /// This device's accounting publication point; see `AccountingSlot`.
     accounting: crate::family::mem::accounting_report::AccountingSlot,
     // Recorded graphs drop before any buffer or context they reference.
-    decode_replay: Replay<usize>,
-    tail_replay: Replay<usize>,
-    tail_vocab: usize,
+    replays: PairedReplay<Replay<usize>>,
     /// Expert-store generation when the active part's graphs were recorded.
     active_graph_generation: u64,
     /// Monotonic generation bumped whenever `expert_store` compacts or restores any bank.
@@ -956,9 +951,7 @@ impl Raon1Device {
         std::mem::forget(binding);
         Ok(Self {
             accounting: crate::family::mem::accounting_report::AccountingSlot::new(),
-            decode_replay: Replay::default(),
-            tail_replay: Replay::default(),
-            tail_vocab: 0,
+            replays: PairedReplay::default(),
             active_graph_generation: 0,
             expert_generation: 0,
             ctx,
@@ -1143,9 +1136,8 @@ impl Raon1Device {
         &mut self,
         op: prog_kv::ExpertResidencyOp<'_>,
     ) -> Result<prog_kv::ExpertResidencyOpResult, (Vec<u32>, EngError)> {
-        let (dec, tail, egen, agen) = (
-            &mut self.decode_replay,
-            &mut self.tail_replay,
+        let (replays, egen, agen) = (
+            &mut self.replays,
             &mut self.expert_generation,
             &mut self.active_graph_generation,
         );
@@ -1160,8 +1152,7 @@ impl Raon1Device {
             true,
             op,
             || {
-                *dec = Replay::default();
-                *tail = Replay::default();
+                replays.invalidate();
                 *egen = egen.wrapping_add(1);
                 *agen = *egen;
             },
@@ -1315,9 +1306,7 @@ impl Raon1Device {
         let params = self.ctx.allocate(STEP_PARAMS_BYTES)?;
         params.write_at(&self.stream, 0, &[0u8; STEP_PARAMS_BYTES])?;
         Ok(Raon1Part {
-            decode_replay: Replay::default(),
-            tail_replay: Replay::default(),
-            tail_vocab: 0,
+            replays: PairedReplay::default(),
             graph_generation: self.expert_generation,
             state,
             params,
@@ -1330,9 +1319,7 @@ impl Raon1Device {
     /// Exchanges the active sequence's carried device state and graphs with `part` (pure host
     /// handle swap; zero device work).
     pub(crate) fn swap_part(&mut self, part: &mut Raon1Part) {
-        std::mem::swap(&mut self.decode_replay, &mut part.decode_replay);
-        std::mem::swap(&mut self.tail_replay, &mut part.tail_replay);
-        std::mem::swap(&mut self.tail_vocab, &mut part.tail_vocab);
+        self.replays.swap_with(&mut part.replays);
         std::mem::swap(
             &mut self.active_graph_generation,
             &mut part.graph_generation,
@@ -1341,8 +1328,7 @@ impl Raon1Device {
         std::mem::swap(&mut self.params, &mut part.params);
         std::mem::swap(&mut self.cells, &mut part.cells);
         if self.active_graph_generation != self.expert_generation {
-            self.decode_replay = Replay::default();
-            self.tail_replay = Replay::default();
+            self.replays.invalidate();
             self.active_graph_generation = self.expert_generation;
         }
         self.sc.core.cur.set(0);
@@ -1370,8 +1356,7 @@ impl Raon1Device {
             .grow_cuda(&self.ctx, &self.stream, &layout, part.fed)?;
         self.stream.synchronize()?;
         // Destroy recorded graphs before releasing old device buffers.
-        part.decode_replay = Replay::default();
-        part.tail_replay = Replay::default();
+        part.replays.invalidate();
         part.graph_generation = self.expert_generation;
         part.state = grown;
         part.cells = new_cells;
@@ -1422,8 +1407,7 @@ impl Raon1Device {
             .state
             .grow_cuda(&self.ctx, &self.stream, &layout, populated)?;
         self.stream.synchronize()?;
-        self.decode_replay = Replay::default();
-        self.tail_replay = Replay::default();
+        self.replays.invalidate();
         self.active_graph_generation = self.expert_generation;
         self.state = shrunk;
         self.cells = target;
@@ -1500,7 +1484,7 @@ impl Raon1Device {
 
     /// Restores a complete host [`StateSnapshot`] (both DeltaNet recurrent state and all 7 MLA
     /// latent planes) in place into `self.state`'s existing device buffers. Because device buffer
-    /// addresses do not change, recorded `decode_replay` and `tail_replay` CUDA graphs remain
+    /// addresses do not change, recorded trunk and tail CUDA graphs remain
     /// valid and replay without re-capture.
     pub(crate) fn import_snapshot(&mut self, snap: &StateSnapshot) -> Result<(), EngError> {
         if let Some(res) = self.with_snapshot_stage(|stage| {
@@ -1533,8 +1517,7 @@ impl Raon1Device {
         self.stream.synchronize()?;
         // Invalidate recorded CUDA graphs before replacing `self.state` so old buffers are never
         // freed while referenced by an executable graph.
-        self.decode_replay = Replay::default();
-        self.tail_replay = Replay::default();
+        self.replays.invalidate();
         self.state = grown;
         self.cells = new_cells;
         self.sc.core.cur.set(0);
@@ -1697,16 +1680,13 @@ impl Raon1Device {
         pick_vocab: Option<usize>,
     ) -> Result<(), EngError> {
         if self.active_graph_generation != self.expert_generation {
-            self.decode_replay = Replay::default();
-            self.tail_replay = Replay::default();
+            self.replays.invalidate();
             self.active_graph_generation = self.expert_generation;
         }
         let bytes = StepParams::new(token as i32, pos as i32)?.to_bytes();
         self.params.write_at_enqueue(&self.stream, 0, &bytes)?;
-        if let Some(vocab) = pick_vocab
-            && self.tail_vocab != vocab
-        {
-            (self.tail_replay, self.tail_vocab) = (Replay::default(), vocab);
+        if let Some(vocab) = pick_vocab {
+            self.replays.ensure_tail_vocab(vocab);
         }
         if let Some(store) = &self.expert_store {
             store.prepare_decode_step();
@@ -1720,16 +1700,15 @@ impl Raon1Device {
                 .as_ref()
                 .is_some_and(CompactedExpertStore::disables_graph);
         let run_res: Result<(), EngError> = if disables_graph {
-            self.decode_replay = Replay::default();
-            self.tail_replay = Replay::default();
+            self.replays.invalidate();
             let prev = self.moe_heat_is_decode.replace(true);
             let left = self.run_step_graph(self.tail.as_ref().expect("checked"), pick_vocab);
             self.moe_heat_is_decode.set(prev);
             left.map(|c| self.sc.core.cur.set(c))
         } else {
             let mut replay = match pick_vocab {
-                Some(_) => std::mem::take(&mut self.tail_replay),
-                None => std::mem::take(&mut self.decode_replay),
+                Some(_) => std::mem::take(&mut self.replays.tail),
+                None => std::mem::take(&mut self.replays.trunk),
             };
             let was_recorded = replay.recorded();
             crate::family::mem::alloc_sampler::sample_once("raon1_graph_before");
@@ -1741,8 +1720,8 @@ impl Raon1Device {
             crate::family::mem::alloc_sampler::sample_once("raon1_graph_after");
             let now_recorded = replay.recorded();
             match pick_vocab {
-                Some(_) => self.tail_replay = replay,
-                None => self.decode_replay = replay,
+                Some(_) => self.replays.tail = replay,
+                None => self.replays.trunk = replay,
             }
             left.and_then(|c| {
                 self.sc.core.cur.set(c);
@@ -1814,12 +1793,12 @@ impl Raon1Device {
 
     #[cfg(test)]
     pub(crate) fn decode_replayed(&self) -> bool {
-        self.decode_replay.recorded()
+        self.replays.trunk.recorded()
     }
 
     #[cfg(test)]
     pub(crate) fn token_step_replayed(&self) -> bool {
-        self.tail_replay.recorded()
+        self.replays.tail.recorded()
     }
 
     fn io(&self) -> StepIo<'_> {
