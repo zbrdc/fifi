@@ -1614,6 +1614,7 @@ pub(crate) struct ObjectWriter {
     crc: u32,
     len: u64,
     attempted_len: u64,
+    failed: bool,
     #[cfg(test)]
     inject_partial_write_failure: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -1629,6 +1630,11 @@ impl Drop for ObjectWriter {
 
 impl ObjectWriter {
     pub(crate) fn write(&mut self, bytes: &[u8]) -> Result<(), DiskMiss> {
+        if self.failed {
+            return Err(DiskMiss::Refused(
+                "the object writer previously failed".into(),
+            ));
+        }
         self.attempted_len = self.attempted_len.saturating_add(bytes.len() as u64);
         let file = self
             .file
@@ -1642,12 +1648,44 @@ impl ObjectWriter {
         {
             let partial = (bytes.len() / 2).max(1);
             let _ = file.write_all(&bytes[..partial]);
+            self.failed = true;
             return Err(DiskMiss::Refused(
                 "injected partial staging write failure".into(),
             ));
         }
-        file.write_all(bytes)
-            .map_err(|e| DiskMiss::Refused(format!("staging write: {e}")))?;
+        // Overlap staging write, SHA-256, and CRC32C on chunks >= 1 MiB so write throughput
+        // tracks the slowest stage instead of their serial sum.
+        const PARALLEL_WRITE_MIN_BYTES: usize = 1 << 20;
+        if bytes.len() >= PARALLEL_WRITE_MIN_BYTES {
+            let hasher = &mut self.hasher;
+            let crc_in = self.crc;
+            let (write_res, next_crc) = std::thread::scope(|s| {
+                let sha_task = s.spawn(|| hasher.update(bytes));
+                let crc_task = s.spawn(|| crc32c_resume(crc_in, bytes));
+                let write_res = file.write_all(bytes);
+                let crc_res = crc_task.join();
+                let sha_res = sha_task.join();
+                if let Err(payload) = sha_res {
+                    std::panic::resume_unwind(payload);
+                }
+                let next_crc = match crc_res {
+                    Ok(v) => v,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                };
+                (write_res, next_crc)
+            });
+            if let Err(e) = write_res {
+                self.failed = true;
+                return Err(DiskMiss::Refused(format!("staging write: {e}")));
+            }
+            self.crc = next_crc;
+            self.len += bytes.len() as u64;
+            return Ok(());
+        }
+        if let Err(e) = file.write_all(bytes) {
+            self.failed = true;
+            return Err(DiskMiss::Refused(format!("staging write: {e}")));
+        }
         self.hasher.update(bytes);
         self.crc = crc32c_resume(self.crc, bytes);
         self.len += bytes.len() as u64;
@@ -1666,7 +1704,13 @@ impl ObjectWriter {
         let byte_hint = self.attempted_len.max(self.len);
         let valid_len = self.len;
         let file = self.file.take();
+        let failed = self.failed;
         let outcome = (|| {
+            if failed {
+                return Err(DiskMiss::Refused(
+                    "the object writer previously failed".into(),
+                ));
+            }
             if valid_len == 0 || valid_len > OBJECT_BYTE_MAX {
                 return Err(corrupt(format!(
                     "an object of {valid_len} bytes is outside 1..={OBJECT_BYTE_MAX}"
@@ -1779,6 +1823,7 @@ impl DiskRoot {
             crc: 0xffff_ffff,
             len: 0,
             attempted_len: 0,
+            failed: false,
             #[cfg(test)]
             inject_partial_write_failure: std::sync::Arc::clone(&self.inject_partial_write_failure),
         })
@@ -2918,6 +2963,53 @@ mod tests {
         assert_eq!(dep3, dep1);
         assert!(installed3);
         assert_eq!(std::fs::read(root.object_path(&dep1.id)).unwrap(), data);
+        assert!(
+            root.path
+                .join("staging")
+                .read_dir()
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn object_writer_parallel_write_matches_digest_and_rejects_after_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = DiskRoot::open_or_create(&dir.path().join("kv"), scope(), engine()).unwrap();
+        let first_len = 2 * 1024 * 1024 + 13_579;
+        let tail_len = 4096;
+        let all: Vec<u8> = (0..first_len + tail_len)
+            .map(|i| ((i * 37 + 13) & 0xff) as u8)
+            .collect();
+
+        let mut writer = root.begin_object().unwrap();
+        writer.write(&all[..first_len]).unwrap();
+        writer.write(&all[first_len..]).unwrap();
+        let (dep, installed) = writer.finish_inner(&root).unwrap();
+        assert!(installed);
+        assert_eq!(dep.file_bytes, all.len() as u64);
+        assert_eq!(dep.id, H64::from_digest(sha256(&all)));
+        assert_eq!(dep.crc32c, H8::from_digest(crc32c(&all).to_be_bytes()));
+        assert_eq!(std::fs::read(root.object_path(&dep.id)).unwrap(), all);
+
+        root.inject_partial_write_failure
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut failed_writer = root.begin_object().unwrap();
+        assert!(matches!(
+            failed_writer.write(&all[..first_len]),
+            Err(DiskMiss::Refused(_))
+        ));
+        root.inject_partial_write_failure
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(
+            failed_writer.write(b"after-error"),
+            Err(DiskMiss::Refused(_))
+        ));
+        assert!(matches!(
+            failed_writer.finish_inner(&root),
+            Err(DiskMiss::Refused(_))
+        ));
         assert!(
             root.path
                 .join("staging")
