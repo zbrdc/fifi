@@ -57,6 +57,17 @@ static inline uint read_code_meta(device const uint *row, uint meta) {
   return u & ((meta >> 16u) & 0xffu);
 }
 
+// Extract a variable-width (0..=8 bit) code from a warp-preloaded row (<= 32 u32 words)
+// without per-step device loads or cross-word branches.
+static inline uint extract_warp_code(uint row_word, uint meta) {
+  const uint w = meta & 0xffu;
+  const uint sh = (meta >> 8u) & 0x1fu;
+  const uint lo_w = simd_shuffle(row_word, ushort(w));
+  const uint hi_w = simd_shuffle(row_word, ushort(min(w + 1u, 31u)));
+  const uint hi_part = (sh == 0u) ? 0u : (hi_w << (32u - sh));
+  return ((lo_w >> sh) | hi_part) & ((meta >> 16u) & 0xffu);
+}
+
 static inline float warp_sum(float v) {
   for (ushort o = ushort(16); o != 0; o >>= 1u) {
     v += simd_shuffle_xor(v, o);
@@ -947,6 +958,8 @@ static inline void derived_k2v1_attn_gqa_impl(
     // simd_sum + precise::exp2, and merges online-softmax rescales at low register pressure.
     const uint k_steps = (k_active + 31u) >> 5u;
     const uint v_steps = (v_active + 31u) >> 5u;
+    const bool k_warp = p.k_row_words <= kWarp;
+    const bool v_warp = v_gain_word <= kWarp;
     for (; bad == 0 && r + kWarps < row_hi;
          r += 2u * kWarps, kr += 2u * k_stride, vr += 2u * v_stride) {
       device const uint *kr1 = kr + k_stride;
@@ -964,6 +977,21 @@ static inline void derived_k2v1_attn_gqa_impl(
           const uint kidx = (s << 1u) + lane_hi;
           const float uf0 = float((kr[kidx] >> k_shift) & 3u);
           const float uf1 = float((kr1[kidx] >> k_shift) & 3u);
+#pragma unroll
+          for (uint g = 0u; g < kTileG; ++g) {
+            const float wk = w_k[g][c];
+            dot0[g] = fma(uf0, wk, dot0[g]);
+            dot1[g] = fma(uf1, wk, dot1[g]);
+          }
+        }
+      } else if (k_warp) {
+        const uint kw0 = (lane < p.k_row_words) ? kr[lane] : 0u;
+        const uint kw1 = (lane < p.k_row_words) ? kr1[lane] : 0u;
+        for (uint s = 0u; s < k_steps; ++s) {
+          const uint c = s * kWarp + lane;
+          const uint km = meta_k[c];
+          const float uf0 = float(extract_warp_code(kw0, km));
+          const float uf1 = float(extract_warp_code(kw1, km));
 #pragma unroll
           for (uint g = 0u; g < kTileG; ++g) {
             const float wk = w_k[g][c];
@@ -1041,6 +1069,21 @@ static inline void derived_k2v1_attn_gqa_impl(
 #pragma unroll
             for (uint g = 0u; g < kTileG; ++g) {
               u_acc[g][s] += select(0.0f, pg0[g], on0) + select(0.0f, pg1[g], on1);
+            }
+          }
+        }
+      } else if (v_warp) {
+        const uint vw0 = (lane < v_gain_word) ? vr[lane] : 0u;
+        const uint vw1 = (lane < v_gain_word) ? vr1[lane] : 0u;
+        for (uint s = 0u; s < kMaxSteps; ++s) {
+          if (s < v_steps) {
+            const uint c = s * kWarp + lane;
+            const uint vm = meta_v[c];
+            const float uf0 = float(extract_warp_code(vw0, vm));
+            const float uf1 = float(extract_warp_code(vw1, vm));
+#pragma unroll
+            for (uint g = 0u; g < kTileG; ++g) {
+              u_acc[g][s] = fma(pg0[g], uf0, fma(pg1[g], uf1, u_acc[g][s]));
             }
           }
         }
