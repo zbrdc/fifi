@@ -45,8 +45,8 @@ pub(crate) use host_store::default_host_budget;
 pub(crate) use host_store::object_per_part;
 pub(crate) use host_store::{
     AsyncDiskOwner, DiskOwner, DiskParts, HostFamily, HostStoreDisk, SnapshotView, VecFamily,
-    held_of, place_in_vec, plan_explicit_origin, plan_tier, plan_tier_explicit, restore_tier,
-    vec_landing,
+    alloc_zeroed_bytes, held_of, place_in_vec, plan_explicit_origin, plan_tier, plan_tier_explicit,
+    restore_tier, vec_landing,
 };
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use rows::{cut_rows, pad_rows};
@@ -3243,7 +3243,7 @@ impl KvDisk {
                     }
                     let mut landing =
                         host_store::alloc_zeroed_bytes("kv disk async read", landing_len)
-                            .map_err(|e| DiskMiss::Refused(e.to_string()))?;
+                            .map_err(|e| DiskMiss::Refused(e.describe()))?;
                     let object_bytes = shape.object_bytes();
                     let stats = read_entry_into(
                         &shared,
