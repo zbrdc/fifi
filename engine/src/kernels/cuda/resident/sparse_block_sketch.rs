@@ -19,6 +19,7 @@ use crate::kernels::cuda::native::resident::sparse_block_sketch::{
     BlockSketchScoreDataRaw, BlockSketchScoreInts, BlockSketchWordsRaw,
     sparse_block_sketch_append_chunk_fused_launch, sparse_block_sketch_append_fused_launch,
     sparse_block_sketch_reset_launch, sparse_block_sketch_score_launch,
+    sparse_block_sketch_score_split_launch,
 };
 
 pub(crate) const MIN_HEAD_DIM: usize = 32;
@@ -33,6 +34,24 @@ pub(crate) const MAX_CHUNK_ROWS: usize = 65_535;
 pub(crate) const MAX_SAMPLES: usize = 65_535;
 pub(crate) const MAX_CELLS: usize = (1 << 30) - 1;
 pub(crate) const MAX_BLOCKS: usize = 1 << 24;
+pub(crate) const MAX_SCORE_SPLITS: usize = 64;
+
+/// Picks a split factor targeting at least 128 CTAs and at most 512 sub-blocks per split,
+/// clamped to `1..=MAX_SCORE_SPLITS` and at least 64 sub-blocks per split when possible.
+pub(crate) fn sketch_score_split_count(
+    n_kv_head: usize,
+    n_samples: usize,
+    past_blocks: usize,
+) -> usize {
+    if past_blocks <= 128 || n_kv_head == 0 || n_samples == 0 {
+        return 1;
+    }
+    let base = n_kv_head.saturating_mul(n_samples).max(1);
+    let by_ctas = 128usize.div_ceil(base);
+    let by_work = past_blocks.div_ceil(512);
+    let cap = past_blocks.div_ceil(64).min(MAX_SCORE_SPLITS).max(1);
+    by_ctas.max(by_work).clamp(1, cap)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BlockSketchResetShape {
@@ -542,6 +561,133 @@ impl CudaContext {
         };
         self.launch_on(stream, move |raw_stream| {
             sparse_block_sketch_score_launch(raw_stream, raw)
+        })
+    }
+
+    /// Multi-CTA split-reduce variant of [`Self::sparse_block_sketch_score`], splitting
+    /// `past_blocks` across `n_splits` (`1..=MAX_SCORE_SPLITS`) threadblocks in `grid.z` to
+    /// saturate GPU SMs on long contexts. `partials` holds
+    /// `n_kv_head * n_samples * n_splits * (n_q_head / n_kv_head) * 2` `f32` `(m, l)` entries.
+    pub(crate) fn sparse_block_sketch_score_split(
+        &self,
+        stream: &DeviceStream,
+        shape: BlockSketchScoreShape,
+        n_splits: usize,
+        data: BlockSketchScoreData<'_>,
+        partials: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        const TAG: &str = "sparse_block_sketch_score_split";
+        self.ensure_usable()?;
+        let group = shape.n_q_head.checked_div(shape.n_kv_head).unwrap_or(0);
+        if !(1..=MAX_SCORE_SPLITS).contains(&n_splits)
+            || !(1..=MAX_SAMPLES).contains(&shape.n_samples)
+            || !(1..=MAX_N_KV_HEAD).contains(&shape.n_kv_head)
+            || !(1..=MAX_GROUP).contains(&group)
+            || group * shape.n_kv_head != shape.n_q_head
+            || !shape.head_dim.is_multiple_of(MIN_HEAD_DIM)
+            || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&shape.head_dim)
+            || !(MIN_RANK..=MAX_RANK.min(shape.head_dim)).contains(&shape.rank)
+            || !shape.rank.is_multiple_of(2)
+            || group * shape.rank > MAX_PROJECTION
+            || !(1..=MAX_BLOCKS).contains(&shape.blocks)
+            || !(1..=shape.blocks).contains(&shape.past_blocks)
+            || !shape.scale.is_finite()
+            || shape.scale <= 0.0
+        {
+            return Err(rule(TAG, "invalid block-sketch split score shape"));
+        }
+        let q_row = shape
+            .n_q_head
+            .checked_mul(shape.head_dim)
+            .ok_or_else(|| rule(TAG, "q_row overflow"))?;
+        let q_floats = if shape.n_samples == 1 {
+            if shape.q_total_rows != 0 {
+                return Err(rule(TAG, "q_total_rows must be 0 when n_samples == 1"));
+            }
+            q_row
+        } else {
+            if shape.q_stride_floats < q_row {
+                return Err(rule(
+                    TAG,
+                    &format!("q_stride_floats {} < q_row {q_row}", shape.q_stride_floats),
+                ));
+            }
+            let span_rows = if shape.q_total_rows == 0 {
+                shape.n_samples
+            } else {
+                if shape.q_total_rows < shape.n_samples {
+                    return Err(rule(
+                        TAG,
+                        &format!(
+                            "q_total_rows {} < n_samples {}",
+                            shape.q_total_rows, shape.n_samples
+                        ),
+                    ));
+                }
+                shape.q_total_rows
+            };
+            (span_rows - 1)
+                .checked_mul(shape.q_stride_floats)
+                .and_then(|v| v.checked_add(q_row))
+                .ok_or_else(|| rule(TAG, "q span overflow"))?
+        };
+        let q_bytes = q_floats
+            .checked_mul(4)
+            .ok_or_else(|| rule(TAG, "q bytes overflow"))?;
+        let b_bytes = shape.n_kv_head * shape.rank * shape.head_dim * 4;
+        let bounds_bytes = shape.n_kv_head * shape.blocks * 2 * shape.rank * 2;
+        let out_bytes = shape.n_kv_head * shape.blocks * 4;
+        let part_bytes = shape
+            .n_kv_head
+            .checked_mul(shape.n_samples)
+            .and_then(|v| v.checked_mul(n_splits))
+            .and_then(|v| v.checked_mul(group))
+            .and_then(|v| v.checked_mul(8))
+            .ok_or_else(|| rule(TAG, "partials byte size overflow"))?;
+        require_fit("q", &data.q, q_bytes, 4)?;
+        require_fit("basis", &data.basis, b_bytes, 4)?;
+        require_fit("bounds", &data.bounds, bounds_bytes, 4)?;
+        require_fit("block_scores", &data.block_scores, out_bytes, 4)?;
+        require_fit("partials", &partials, part_bytes, 4)?;
+        require_fit("status", &data.status, 4, 4)?;
+        let out_claim = Claim::of("block_scores", &data.block_scores, out_bytes);
+        let part_claim = Claim::of("partials", &partials, part_bytes);
+        let status_claim = Claim::of("status", &data.status, 4);
+        for read in [
+            Claim::of("q", &data.q, q_bytes),
+            Claim::of("basis", &data.basis, b_bytes),
+            Claim::of("bounds", &data.bounds, bounds_bytes),
+        ] {
+            require_apart(&out_claim, &read)?;
+            require_apart(&part_claim, &read)?;
+            require_apart(&status_claim, &read)?;
+        }
+        require_apart(&out_claim, &status_claim)?;
+        require_apart(&out_claim, &part_claim)?;
+        require_apart(&part_claim, &status_claim)?;
+        let n_splits_i = to_int(TAG, n_splits)?;
+        let raw = BlockSketchScoreDataRaw {
+            q: self.raw_range(&data.q)?,
+            basis: self.raw_range(&data.basis)?,
+            bounds: self.raw_range(&data.bounds)?,
+            block_scores: self.raw_range(&data.block_scores)?,
+            status: self.raw_range(&data.status)?,
+            ints: BlockSketchScoreInts {
+                n_samples: to_int(TAG, shape.n_samples)?,
+                q_stride_floats: to_int(TAG, shape.q_stride_floats)?,
+                n_q_head: to_int(TAG, shape.n_q_head)?,
+                n_kv_head: to_int(TAG, shape.n_kv_head)?,
+                head_dim: to_int(TAG, shape.head_dim)?,
+                rank: to_int(TAG, shape.rank)?,
+                blocks: to_int(TAG, shape.blocks)?,
+                past_blocks: to_int(TAG, shape.past_blocks)?,
+                scale: shape.scale,
+                q_total_rows: to_int(TAG, shape.q_total_rows)?,
+            },
+        };
+        let raw_partials = self.raw_range(&partials)?;
+        self.launch_on(stream, move |raw_stream| {
+            sparse_block_sketch_score_split_launch(raw_stream, raw, raw_partials, n_splits_i)
         })
     }
 }

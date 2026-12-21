@@ -29,6 +29,7 @@ constexpr int kMaxHead = 1024;
 constexpr int kMaxRank = 1024;
 constexpr int kMaxCells = (1 << 30) - 1;
 constexpr int kMaxBlocks = 1 << 24;
+constexpr int kMaxScoreSplits = 64;
 constexpr int kStatusInvalidStepState = 4;
 
 constexpr unsigned short kF16QNaN = 0x7e00u;
@@ -507,9 +508,10 @@ struct ScoreArgs {
     const __half *bounds;
     float *block_scores;
     int *status;
+    float *partials;
     int n_samples, q_stride_floats, n_q_head, n_kv_head, head_dim, rank, blocks, past_blocks;
     float scale;
-    int q_total_rows;
+    int q_total_rows, n_splits;
 };
 
 __device__ inline bool score_block_vec8(const __half *lo, const __half *hi, const float *qz,
@@ -556,24 +558,15 @@ __device__ inline bool score_block_scalar(const __half *lo, const __half *hi, co
     return true;
 }
 
-__global__ void sparse_block_sketch_score_k(ScoreArgs a) {
-    const int kvh = blockIdx.x, s = blockIdx.y, tid = threadIdx.x;
-    const int warp_id = tid >> 5, lane_d = tid & 31;
-    const int group = a.n_q_head / a.n_kv_head;
+__device__ inline bool compute_qz_smem(const ScoreArgs &a, int kvh, int s, int group, float *qz,
+                                       int warp_id, int lane_d) {
+    int bad = 0;
     const int row_s = (a.n_samples > 1 && a.q_total_rows > 0)
                           ? (int)(((long long)s * (long long)(a.q_total_rows - 1)) /
                                   (long long)(a.n_samples - 1))
                           : s;
     const float *q_base =
         a.q + (a.n_samples > 1 ? (size_t)row_s * (size_t)a.q_stride_floats : (size_t)0);
-    extern __shared__ float smem[];
-    float *qz = smem;
-    float *warp_m = qz + group * a.rank;
-    float *warp_s = warp_m + group * kScoreWarps;
-    float *m_sh = warp_s + group * kScoreWarps;
-    float *inv_s = m_sh + group;
-
-    int bad = 0;
     const float scale_l2 = a.scale * kLog2e;
     const int pairs = group * a.rank;
     const bool qz_vec4 = (a.head_dim & 3) == 0 &&
@@ -608,24 +601,23 @@ __global__ void sparse_block_sketch_score_k(ScoreArgs a) {
             qz[p] = qv;
         }
     }
-    if (__syncthreads_or(bad)) {
-        if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
-        return;
-    }
+    return !__syncthreads_or(bad);
+}
 
-    const __half *plane = a.bounds + (size_t)kvh * a.blocks * 2 * a.rank;
-    const bool use_vec8 = (a.rank & 7) == 0 && (((uintptr_t)a.bounds & 15u) == 0u);
-    float lm[kMaxGroup], ls[kMaxGroup], dot[kMaxGroup];
+__device__ inline bool scan_bounds_stats(const __half *plane, const float *qz, int group, int rank,
+                                         bool use_vec8, int b_begin, int b_end, int tid,
+                                         float lm[kMaxGroup], float ls[kMaxGroup]) {
+    int bad = 0;
+    float dot[kMaxGroup];
     for (int lane = 0; lane < group; ++lane) {
         lm[lane] = -INFINITY;
         ls[lane] = 0.f;
     }
-
-    for (int b = tid; b < a.past_blocks; b += kScoreThreads) {
-        const __half *lo = plane + ((size_t)b * 2) * a.rank;
-        const __half *hi = lo + a.rank;
-        const bool ok = use_vec8 ? score_block_vec8(lo, hi, qz, group, a.rank, true, dot)
-                                 : score_block_scalar(lo, hi, qz, group, a.rank, true, dot);
+    for (int b = b_begin + tid; b < b_end; b += kScoreThreads) {
+        const __half *lo = plane + ((size_t)b * 2) * rank;
+        const __half *hi = lo + rank;
+        const bool ok = use_vec8 ? score_block_vec8(lo, hi, qz, group, rank, true, dot)
+                                 : score_block_scalar(lo, hi, qz, group, rank, true, dot);
         if (!ok) {
             bad = 1;
             break;
@@ -648,11 +640,65 @@ __global__ void sparse_block_sketch_score_k(ScoreArgs a) {
         }
         if (bad) break;
     }
-    if (__syncthreads_or(bad)) {
+    return !__syncthreads_or(bad);
+}
+
+__device__ inline void write_scores_range(const ScoreArgs &a, const __half *plane, const float *qz,
+                                          const float *m_sh, const float *inv_s, int kvh, int group,
+                                          bool use_vec8, int b_begin, int b_end, int tid) {
+    float dot[kMaxGroup];
+    float *out_f32 = a.block_scores + (size_t)kvh * a.blocks;
+    unsigned int *out_u32 = reinterpret_cast<unsigned int *>(out_f32);
+    for (int b = b_begin + tid; b < b_end; b += kScoreThreads) {
+        const __half *lo = plane + ((size_t)b * 2) * a.rank;
+        const __half *hi = lo + a.rank;
+        if (use_vec8) {
+            score_block_vec8(lo, hi, qz, group, a.rank, false, dot);
+        } else {
+            score_block_scalar(lo, hi, qz, group, a.rank, false, dot);
+        }
+        float score = 0.f;
+        for (int lane = 0; lane < group; ++lane) {
+            score = __fmaf_rn(exp2f(dot[lane] - m_sh[lane]), inv_s[lane], score);
+        }
+        if (!isfinite(score)) {
+            atomicOr(a.status, kStatusInvalidStepState);
+        } else {
+            const float clamped = score <= 0.f ? 0.f : score;
+            if (a.n_samples == 1) {
+                out_f32[b] = clamped;
+            } else {
+                atomicMax(out_u32 + b, __float_as_uint(clamped));
+            }
+        }
+    }
+}
+
+__global__ void sparse_block_sketch_score_k(ScoreArgs a) {
+    const int kvh = blockIdx.x, s = blockIdx.y, tid = threadIdx.x;
+    const int warp_id = tid >> 5, lane_d = tid & 31;
+    const int group = a.n_q_head / a.n_kv_head;
+    extern __shared__ float smem[];
+    float *qz = smem;
+    float *warp_m = qz + group * a.rank;
+    float *warp_s = warp_m + group * kScoreWarps;
+    float *m_sh = warp_s + group * kScoreWarps;
+    float *inv_s = m_sh + group;
+
+    if (!compute_qz_smem(a, kvh, s, group, qz, warp_id, lane_d)) {
         if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
         return;
     }
 
+    const __half *plane = a.bounds + (size_t)kvh * a.blocks * 2 * a.rank;
+    const bool use_vec8 = (a.rank & 7) == 0 && (((uintptr_t)a.bounds & 15u) == 0u);
+    float lm[kMaxGroup], ls[kMaxGroup];
+    if (!scan_bounds_stats(plane, qz, group, a.rank, use_vec8, 0, a.past_blocks, tid, lm, ls)) {
+        if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+
+    int bad = 0;
     for (int lane = 0; lane < group; ++lane) {
         const float wm = warp_max(lm[lane]);
         if (lane_d == 0) warp_m[lane * kScoreWarps + warp_id] = wm;
@@ -686,31 +732,155 @@ __global__ void sparse_block_sketch_score_k(ScoreArgs a) {
     }
     __syncthreads();
 
-    float *out_f32 = a.block_scores + (size_t)kvh * a.blocks;
-    unsigned int *out_u32 = reinterpret_cast<unsigned int *>(out_f32);
-    for (int b = tid; b < a.past_blocks; b += kScoreThreads) {
-        const __half *lo = plane + ((size_t)b * 2) * a.rank;
-        const __half *hi = lo + a.rank;
-        if (use_vec8) {
-            score_block_vec8(lo, hi, qz, group, a.rank, false, dot);
-        } else {
-            score_block_scalar(lo, hi, qz, group, a.rank, false, dot);
+    write_scores_range(a, plane, qz, m_sh, inv_s, kvh, group, use_vec8, 0, a.past_blocks, tid);
+}
+
+__global__ void sparse_block_sketch_score_pass1_k(ScoreArgs a) {
+    const int kvh = blockIdx.x, s = blockIdx.y, split = blockIdx.z, tid = threadIdx.x;
+    const int warp_id = tid >> 5, lane_d = tid & 31;
+    const int group = a.n_q_head / a.n_kv_head;
+    const size_t part_base =
+        (((size_t)kvh * (size_t)a.n_samples + (size_t)s) * (size_t)a.n_splits + (size_t)split) *
+        (size_t)group * 2u;
+    float *p_out = a.partials + part_base;
+
+    extern __shared__ float smem[];
+    float *qz = smem;
+    float *warp_m = qz + group * a.rank;
+    float *warp_s = warp_m + group * kScoreWarps;
+
+    const int chunk = (a.past_blocks + a.n_splits - 1) / a.n_splits;
+    const int b_begin = split * chunk;
+    const int b_end = min(b_begin + chunk, a.past_blocks);
+    if (b_begin >= b_end) {
+        if (tid == 0) {
+            for (int lane = 0; lane < group; ++lane) {
+                p_out[lane * 2] = -INFINITY;
+                p_out[lane * 2 + 1] = 0.f;
+            }
         }
-        float score = 0.f;
-        for (int lane = 0; lane < group; ++lane) {
-            score = __fmaf_rn(exp2f(dot[lane] - m_sh[lane]), inv_s[lane], score);
-        }
-        if (!isfinite(score)) {
+        return;
+    }
+
+    if (!compute_qz_smem(a, kvh, s, group, qz, warp_id, lane_d)) {
+        if (tid == 0) {
             atomicOr(a.status, kStatusInvalidStepState);
-        } else {
-            const float clamped = score <= 0.f ? 0.f : score;
-            if (a.n_samples == 1) {
-                out_f32[b] = clamped;
+            for (int lane = 0; lane < group; ++lane) {
+                p_out[lane * 2] = NAN;
+                p_out[lane * 2 + 1] = 0.f;
+            }
+        }
+        return;
+    }
+
+    const __half *plane = a.bounds + (size_t)kvh * a.blocks * 2 * a.rank;
+    const bool use_vec8 = (a.rank & 7) == 0 && (((uintptr_t)a.bounds & 15u) == 0u);
+    float lm[kMaxGroup], ls[kMaxGroup];
+    if (!scan_bounds_stats(plane, qz, group, a.rank, use_vec8, b_begin, b_end, tid, lm, ls)) {
+        if (tid == 0) {
+            atomicOr(a.status, kStatusInvalidStepState);
+            for (int lane = 0; lane < group; ++lane) {
+                p_out[lane * 2] = NAN;
+                p_out[lane * 2 + 1] = 0.f;
+            }
+        }
+        return;
+    }
+
+    for (int lane = 0; lane < group; ++lane) {
+        const float wm = warp_max(lm[lane]);
+        if (lane_d == 0) warp_m[lane * kScoreWarps + warp_id] = wm;
+    }
+    __syncthreads();
+    for (int lane = 0; lane < group; ++lane) {
+        float ml = -INFINITY;
+#pragma unroll
+        for (int w = 0; w < kScoreWarps; ++w) {
+            ml = fmaxf(ml, warp_m[lane * kScoreWarps + w]);
+        }
+        const float contrib = (lm[lane] == -INFINITY) ? 0.f : ls[lane] * exp2f(lm[lane] - ml);
+        const float ws = warp_sum(contrib);
+        if (lane_d == 0) warp_s[lane * kScoreWarps + warp_id] = ws;
+        if (tid == 0) p_out[lane * 2] = ml;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        for (int lane = 0; lane < group; ++lane) {
+            float total = 0.f;
+#pragma unroll
+            for (int w = 0; w < kScoreWarps; ++w) total += warp_s[lane * kScoreWarps + w];
+            if (!isfinite(total) || total <= 0.f) {
+                atomicOr(a.status, kStatusInvalidStepState);
+                p_out[lane * 2] = NAN;
+                p_out[lane * 2 + 1] = 0.f;
             } else {
-                atomicMax(out_u32 + b, __float_as_uint(clamped));
+                p_out[lane * 2 + 1] = total;
             }
         }
     }
+}
+
+__global__ void sparse_block_sketch_score_pass2_k(ScoreArgs a) {
+    const int kvh = blockIdx.x, s = blockIdx.y, split = blockIdx.z, tid = threadIdx.x;
+    const int warp_id = tid >> 5, lane_d = tid & 31;
+    const int group = a.n_q_head / a.n_kv_head;
+    const int chunk = (a.past_blocks + a.n_splits - 1) / a.n_splits;
+    const int b_begin = split * chunk;
+    const int b_end = min(b_begin + chunk, a.past_blocks);
+    if (b_begin >= b_end) return;
+
+    extern __shared__ float smem[];
+    float *qz = smem;
+    float *m_sh = qz + group * a.rank + 2 * group * kScoreWarps;
+    float *inv_s = m_sh + group;
+
+    const size_t head_sample_base =
+        ((size_t)kvh * (size_t)a.n_samples + (size_t)s) * (size_t)a.n_splits * (size_t)group * 2u;
+    const float *p_in = a.partials + head_sample_base;
+
+    int bad = 0;
+    if (tid == 0) {
+        for (int lane = 0; lane < group; ++lane) {
+            float ml = -INFINITY;
+            for (int sp = 0; sp < a.n_splits; ++sp) {
+                const float mp = p_in[((size_t)sp * group + lane) * 2u];
+                const float lp = p_in[((size_t)sp * group + lane) * 2u + 1u];
+                if (!isfinite(lp) || lp < 0.f || (mp == -INFINITY ? lp != 0.f : !isfinite(mp))) {
+                    bad = 1;
+                    break;
+                }
+                if (mp > ml) ml = mp;
+            }
+            if (bad || !isfinite(ml)) {
+                bad = 1;
+                break;
+            }
+            float total = 0.f;
+            for (int sp = 0; sp < a.n_splits; ++sp) {
+                const float mp = p_in[((size_t)sp * group + lane) * 2u];
+                const float lp = p_in[((size_t)sp * group + lane) * 2u + 1u];
+                if (mp != -INFINITY) total += lp * exp2f(mp - ml);
+            }
+            if (!isfinite(total) || total <= 0.f) {
+                bad = 1;
+                break;
+            }
+            m_sh[lane] = ml;
+            inv_s[lane] = 1.f / total;
+        }
+    }
+    if (__syncthreads_or(bad)) {
+        if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+
+    if (!compute_qz_smem(a, kvh, s, group, qz, warp_id, lane_d)) {
+        if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+    const __half *plane = a.bounds + (size_t)kvh * a.blocks * 2 * a.rank;
+    const bool use_vec8 = (a.rank & 7) == 0 && (((uintptr_t)a.bounds & 15u) == 0u);
+    write_scores_range(a, plane, qz, m_sh, inv_s, kvh, group, use_vec8, b_begin, b_end, tid);
 }
 
 bool aligned_to(const void *p, uintptr_t n) { return ((uintptr_t)p & (n - 1)) == 0; }
@@ -991,6 +1161,7 @@ extern "C" int inference_cuda_sparse_block_sketch_score_launch(
         a.bounds = (const __half *)in->bounds;
         a.block_scores = (float *)in->block_scores;
         a.status = (int *)in->status;
+        a.partials = nullptr;
         a.n_samples = in->n_samples;
         a.q_stride_floats = in->q_stride_floats;
         a.n_q_head = in->n_q_head;
@@ -1001,10 +1172,79 @@ extern "C" int inference_cuda_sparse_block_sketch_score_launch(
         a.past_blocks = in->past_blocks;
         a.scale = in->scale;
         a.q_total_rows = in->q_total_rows;
+        a.n_splits = 1;
         const int shared = (group * (a.rank + 2 * kScoreWarps + 2)) * (int)sizeof(float);
         const dim3 grid(a.n_kv_head, a.n_samples);
         sparse_block_sketch_score_k<<<grid, kScoreThreads, shared, (cudaStream_t)stream>>>(a);
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_sparse_block_sketch_score_split_launch(
+    const inference_cuda_sparse_block_sketch_score_split_args *in, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (!in || !stream || !in->q || !in->basis || !in->bounds || !in->block_scores ||
+            !in->status || !in->partials) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        const int group = in->n_kv_head >= 1 ? in->n_q_head / in->n_kv_head : 0;
+        const long long q_row = (long long)in->n_q_head * in->head_dim;
+        if (in->n_samples < 1 || in->n_samples > kMaxSamples || in->n_kv_head < 1 ||
+            in->n_kv_head > kMaxKvHeads || group < 1 || group > kMaxGroup ||
+            group * in->n_kv_head != in->n_q_head || in->head_dim < kMinHead ||
+            in->head_dim > kMaxHead || in->head_dim % kWarp != 0 || in->rank < 2 ||
+            in->rank > kMaxRank || in->rank > in->head_dim || (in->rank & 1) != 0 ||
+            group * in->rank > kMaxProjection || in->blocks < 1 || in->blocks > kMaxBlocks ||
+            in->past_blocks < 1 || in->past_blocks > in->blocks || in->n_splits < 1 ||
+            in->n_splits > kMaxScoreSplits ||
+            (in->n_samples > 1 && in->q_stride_floats < q_row) ||
+            (in->q_total_rows != 0 &&
+             (in->n_samples <= 1 || in->q_total_rows < in->n_samples)) ||
+            !isfinite(in->scale) || !(in->scale > 0.f)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        Failure failure;
+        if (in->n_samples > 1 || in->past_blocks < in->blocks) {
+            const size_t score_bytes = (size_t)in->n_kv_head * (size_t)in->blocks * sizeof(float);
+            failure.record(cudaMemsetAsync(in->block_scores, 0, score_bytes, (cudaStream_t)stream),
+                           INFERENCE_CUDA_STAGE_LAUNCH);
+            if (failure.err != INFERENCE_CUDA_OK) {
+                report_stage(out_stage, failure.stage);
+                return (int)failure.err;
+            }
+        }
+        ScoreArgs a = {};
+        a.q = (const float *)in->q;
+        a.basis = (const float *)in->basis;
+        a.bounds = (const __half *)in->bounds;
+        a.block_scores = (float *)in->block_scores;
+        a.status = (int *)in->status;
+        a.partials = (float *)in->partials;
+        a.n_samples = in->n_samples;
+        a.q_stride_floats = in->q_stride_floats;
+        a.n_q_head = in->n_q_head;
+        a.n_kv_head = in->n_kv_head;
+        a.head_dim = in->head_dim;
+        a.rank = in->rank;
+        a.blocks = in->blocks;
+        a.past_blocks = in->past_blocks;
+        a.scale = in->scale;
+        a.q_total_rows = in->q_total_rows;
+        a.n_splits = in->n_splits;
+        const int shared = (group * (a.rank + 2 * kScoreWarps + 2)) * (int)sizeof(float);
+        const dim3 grid(a.n_kv_head, a.n_samples, a.n_splits);
+        sparse_block_sketch_score_pass1_k<<<grid, kScoreThreads, shared, (cudaStream_t)stream>>>(a);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        if (failure.err == INFERENCE_CUDA_OK) {
+            sparse_block_sketch_score_pass2_k<<<grid, kScoreThreads, shared,
+                                                (cudaStream_t)stream>>>(a);
+            failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        }
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
     } catch (...) {

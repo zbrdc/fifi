@@ -106,6 +106,35 @@ struct ScoreArgsRaw {
     q_total_rows: c_int,
 }
 
+#[repr(C)]
+struct ScoreSplitArgsRaw {
+    q: *const c_void,
+    basis: *const c_void,
+    bounds: *const c_void,
+    block_scores: *mut c_void,
+    status: *mut c_void,
+    partials: *mut c_void,
+    n_samples: c_int,
+    q_stride_floats: c_int,
+    n_q_head: c_int,
+    n_kv_head: c_int,
+    head_dim: c_int,
+    rank: c_int,
+    blocks: c_int,
+    past_blocks: c_int,
+    scale: c_float,
+    q_total_rows: c_int,
+    n_splits: c_int,
+}
+
+const _: () = assert!(
+    size_of::<ScoreSplitArgsRaw>() == 96
+        && align_of::<ScoreSplitArgsRaw>() == 8
+        && offset_of!(ScoreSplitArgsRaw, partials) == 40
+        && offset_of!(ScoreSplitArgsRaw, n_samples) == 48
+        && offset_of!(ScoreSplitArgsRaw, n_splits) == 88
+);
+
 const _: () = assert!(
     size_of::<ResetArgsRaw>() == 32
         && align_of::<ResetArgsRaw>() == 8
@@ -185,6 +214,12 @@ unsafe extern "C" {
     #[link_name = "inference_cuda_sparse_block_sketch_score_launch"]
     fn score_launch_raw(
         args: *const ScoreArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    #[link_name = "inference_cuda_sparse_block_sketch_score_split_launch"]
+    fn score_split_launch_raw(
+        args: *const ScoreSplitArgsRaw,
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
@@ -583,5 +618,107 @@ pub(in crate::kernels::cuda) fn sparse_block_sketch_score_launch(
     // SAFETY: sizes, 4-alignment, and pairwise disjointness of `block_scores`/`status` from all
     // other ranges were proved above and are rechecked by the C entry.
     let status = unsafe { score_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
+pub(in crate::kernels::cuda) fn sparse_block_sketch_score_split_launch(
+    stream: &RawStream,
+    io: BlockSketchScoreDataRaw<'_>,
+    partials: RawRange<'_>,
+    n_splits: c_int,
+) -> Result<(), DeviceFailure> {
+    let i = io.ints;
+    let (ns, hq, hkv, hd, rank, blocks, splits) = (
+        size(i.n_samples)?,
+        size(i.n_q_head)?,
+        size(i.n_kv_head)?,
+        size(i.head_dim)?,
+        size(i.rank)?,
+        size(i.blocks)?,
+        size(n_splits)?,
+    );
+    if !(1..=64).contains(&splits) || hkv == 0 || !hq.is_multiple_of(hkv) {
+        return Err(invalid_argument());
+    }
+    let group = hq / hkv;
+    let q_row = product(&[hq, hd])?;
+    let q_floats = if ns == 1 {
+        if i.q_total_rows != 0 {
+            return Err(invalid_argument());
+        }
+        q_row
+    } else {
+        let stride = size(i.q_stride_floats)?;
+        let span_rows = if i.q_total_rows == 0 {
+            ns
+        } else {
+            let tr = size(i.q_total_rows)?;
+            if tr < ns {
+                return Err(invalid_argument());
+            }
+            tr
+        };
+        if stride < q_row {
+            return Err(invalid_argument());
+        }
+        (span_rows - 1)
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(q_row))
+            .ok_or_else(invalid_argument)?
+    };
+    let q_need = product(&[q_floats, 4])?;
+    let b_need = product(&[hkv, rank, hd, 4])?;
+    let bounds_need = product(&[hkv, blocks, 2, rank, 2])?;
+    let out_need = product(&[hkv, blocks, 4])?;
+    let part_need = product(&[hkv, ns, splits, group, 2, 4])?;
+    if !(fits(&io.q, q_need)
+        && fits(&io.basis, b_need)
+        && fits(&io.bounds, bounds_need)
+        && fits(&io.block_scores, out_need)
+        && fits(&partials, part_need)
+        && fits(&io.status, 4))
+    {
+        return Err(invalid_argument());
+    }
+    let out_span = Span::of(&io.block_scores, out_need);
+    let status_span = Span::of(&io.status, 4);
+    let part_span = Span::of(&partials, part_need);
+    let reads = [
+        Span::of(&io.q, q_need),
+        Span::of(&io.basis, b_need),
+        Span::of(&io.bounds, bounds_need),
+    ];
+    if !reads
+        .iter()
+        .all(|r| out_span.apart(r) && status_span.apart(r) && part_span.apart(r))
+        || !out_span.apart(&status_span)
+        || !out_span.apart(&part_span)
+        || !status_span.apart(&part_span)
+    {
+        return Err(invalid_argument());
+    }
+    let args = ScoreSplitArgsRaw {
+        q: io.q.address().cast_const(),
+        basis: io.basis.address().cast_const(),
+        bounds: io.bounds.address().cast_const(),
+        block_scores: io.block_scores.address(),
+        status: io.status.address(),
+        partials: partials.address(),
+        n_samples: i.n_samples,
+        q_stride_floats: i.q_stride_floats,
+        n_q_head: i.n_q_head,
+        n_kv_head: i.n_kv_head,
+        head_dim: i.head_dim,
+        rank: i.rank,
+        blocks: i.blocks,
+        past_blocks: i.past_blocks,
+        scale: i.scale,
+        q_total_rows: i.q_total_rows,
+        n_splits,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: sizes, 4-alignment, and pairwise disjointness of `block_scores`/`status`/`partials`
+    // from all other ranges were proved above and are rechecked by the C entry.
+    let status = unsafe { score_split_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
     checked(status, stage)
 }
