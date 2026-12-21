@@ -150,6 +150,11 @@ pub(crate) const MAX_SCORE_PARTIALS_SAMPLES: usize = 8;
 /// Maximum split factor backed by `SparseExec::score_partials` (matches `sketch_score_split_count`).
 pub(crate) const AUTO_SCORE_PARTIALS_SPLITS: usize = 32;
 
+/// Device bytes allocated for `SparseExec::score_partials` when `block_sketch` is enabled.
+pub(crate) fn score_partials_bytes(n_q_head: usize) -> u64 {
+    n_q_head as u64 * MAX_SCORE_PARTIALS_SAMPLES as u64 * AUTO_SCORE_PARTIALS_SPLITS as u64 * 8
+}
+
 /// Exact device bytes of persistent sparse planes, optionally enabling block-summary-only mode
 /// (omitting per-token `sketch` and `scores` planes when `block_sketch && block_only`).
 pub(crate) fn plane_bytes_with_full_options(
@@ -200,10 +205,7 @@ pub(crate) fn plane_bytes_with_sketch_options(
         (
             layers as u64 * n_kv_head as u64 * sketch_blocks * 2 * cfg.rank as u64 * 2,
             n_kv_head as u64 * sketch_blocks * 4,
-            geom.n_q_head as u64
-                * MAX_SCORE_PARTIALS_SAMPLES as u64
-                * AUTO_SCORE_PARTIALS_SPLITS as u64
-                * 8,
+            score_partials_bytes(geom.n_q_head),
         )
     } else {
         (0, 0, 0)
@@ -838,14 +840,11 @@ impl SparseExec {
             .as_ref()
             .ok_or_else(|| rule("scores_pinned buffer not allocated".into()))?;
         let mut pinned = pinned_cell.borrow_mut();
-        ctx.copy_to_pinned(
-            stream,
-            scores_buf.range(0, need_span_bytes)?,
-            &mut pinned,
-            0,
-        )?;
-        ctx.copy_to_pinned(stream, status_word, &mut pinned, score_bytes)?;
-        pinned.complete(stream)?;
+        let scores_range = scores_buf.range(0, need_span_bytes)?;
+        let queued = ctx
+            .copy_to_pinned(stream, scores_range, &mut pinned, 0)
+            .and_then(|()| ctx.copy_to_pinned(stream, status_word, &mut pinned, score_bytes));
+        pinned.synchronize_after_enqueue(stream, queued)?;
         pinned.read(0, &mut raw_out[..need_span_bytes])?;
         let mut status_bytes = [0u8; 4];
         pinned.read(score_bytes, &mut status_bytes)?;
@@ -1280,5 +1279,224 @@ mod tests {
         assert!(sub.bounds_covers(0, 1));
         assert!(!sub.bounds_covers(0, 2));
         assert!(!sub.bounds_all_ready());
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn score_blocks_and_read_exercises_split_fallback_status_and_refusals() {
+        use crate::family::step::block_sketch::score_blocks_minmax_cpu;
+        use crate::kernels::cuda::resident::sparse_block_sketch::{
+            BlockSketchAppendData, BlockSketchAppendShape, BlockSketchScoreShape,
+            sketch_score_split_count,
+        };
+        if !crate::kernels::cuda::device_present(
+            "sparse_exec::score_blocks_and_read_exercises_split_fallback_status_and_refusals",
+        ) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("stream");
+        let (hq, hkv, hd, rank, cap) = (16usize, 2usize, 256usize, 16usize, 2048usize);
+        let g = SparseGeometry {
+            n_q_head: hq,
+            n_kv_head: hkv,
+            head_dim: hd,
+            layers: 1,
+            capacity: cap,
+        };
+        let cfg = SparseConfig {
+            rank,
+            ..SparseConfig::default()
+        };
+        let exec = SparseExec::new_with_sketch_options(&ctx, g, cfg, 0, 128, true, true, 1)
+            .expect("alloc splitk sparse exec");
+        assert_eq!(exec.sketch_blocks(), cap);
+        assert_eq!(sketch_score_split_count(hkv, 1, cap), 4);
+        assert!(exec.admitted_bytes >= score_partials_bytes(hq));
+
+        let mut k = vec![0.0f32; 16 * hkv * hd];
+        for (i, v) in k.iter_mut().enumerate() {
+            *v = (((i * 29 + 7) % 83) as f32 - 41.0) * 0.02;
+        }
+        let k_bytes: Vec<u8> = k.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let k_dev = ctx.upload(&k_bytes).expect("k");
+        let basis = projection_basis(hkv, hd, rank);
+        for p0 in (0..cap).step_by(16) {
+            ctx.sparse_block_sketch_append_chunk(
+                &stream,
+                BlockSketchAppendShape {
+                    rows: 16,
+                    n_kv_head: hkv,
+                    head_dim: hd,
+                    rank,
+                    cells: cap,
+                    block_tokens: 1,
+                    blocks: cap,
+                },
+                BlockSketchAppendData {
+                    k: k_dev.range(0, k_bytes.len()).expect("kr"),
+                    basis: exec.basis_range().expect("bas"),
+                    bounds: exec.block_bounds_plane(0).expect("bd"),
+                },
+                p0,
+            )
+            .expect("append bounds");
+        }
+        let mut bounds_raw = vec![0u8; hkv * cap * 2 * rank * 2];
+        exec.block_bounds
+            .as_ref()
+            .expect("bounds buf")
+            .read_at(&stream, 0, &mut bounds_raw)
+            .expect("read bounds");
+        let bounds_u16: Vec<u16> = bounds_raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+
+        let score_bytes = hkv * cap * 4;
+        let q_single: Vec<f32> = (0..hq * hd)
+            .map(|i| (((i * 17 + 3) % 71) as f32 - 35.0) * 0.01)
+            .collect();
+        let q1_dev = ctx
+            .upload(
+                &q_single
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .expect("q1");
+        let scale = 1.0 / (rank as f32).sqrt();
+        let sh1 = BlockSketchScoreShape {
+            n_samples: 1,
+            q_stride_floats: 0,
+            n_q_head: hq,
+            n_kv_head: hkv,
+            head_dim: hd,
+            rank,
+            blocks: cap,
+            past_blocks: cap,
+            scale,
+            q_total_rows: 0,
+        };
+        let mut raw = vec![0u8; score_bytes];
+        // Invalid read spans must be refused before launching.
+        assert!(
+            exec.score_blocks_and_read(
+                &ctx,
+                &stream,
+                sh1,
+                q1_dev.range(0, q_single.len() * 4).expect("q1r"),
+                exec.block_bounds_plane(0).expect("bd"),
+                0,
+                &mut raw,
+            )
+            .is_err()
+        );
+        assert!(
+            exec.score_blocks_and_read(
+                &ctx,
+                &stream,
+                sh1,
+                q1_dev.range(0, q_single.len() * 4).expect("q1r"),
+                exec.block_bounds_plane(0).expect("bd"),
+                score_bytes + 4,
+                &mut raw,
+            )
+            .is_err()
+        );
+
+        // Active split-reduce path (n_splits == 4) parity against host reference.
+        exec.clear_status(&stream).expect("clear status");
+        let st1 = exec
+            .score_blocks_and_read(
+                &ctx,
+                &stream,
+                sh1,
+                q1_dev.range(0, q_single.len() * 4).expect("q1r"),
+                exec.block_bounds_plane(0).expect("bd"),
+                score_bytes,
+                &mut raw,
+            )
+            .expect("split score");
+        assert_eq!(st1, 0);
+        let ref1 = score_blocks_minmax_cpu(
+            &q_single,
+            hq * hd,
+            &basis,
+            &bounds_u16,
+            1,
+            hq,
+            hkv,
+            hd,
+            rank,
+            cap,
+            cap,
+            scale,
+        )
+        .expect("ref1");
+        for (i, chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
+            let got = f32::from_le_bytes(*chunk);
+            assert!(
+                (got - ref1[i]).abs() <= 1e-4,
+                "split[{i}] got={got} ref={}",
+                ref1[i]
+            );
+        }
+
+        // n_samples == 9 (> MAX_SCORE_PARTIALS_SAMPLES) must fall back cleanly to unsplit score.
+        let q9 = vec![0.02f32; 9 * hq * hd];
+        let q9_dev = ctx
+            .upload(&q9.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+            .expect("q9");
+        let sh9 = BlockSketchScoreShape {
+            n_samples: 9,
+            q_stride_floats: hq * hd,
+            n_q_head: hq,
+            n_kv_head: hkv,
+            head_dim: hd,
+            rank,
+            blocks: cap,
+            past_blocks: cap,
+            scale,
+            q_total_rows: 0,
+        };
+        exec.clear_status(&stream).expect("clear status 9");
+        let st9 = exec
+            .score_blocks_and_read(
+                &ctx,
+                &stream,
+                sh9,
+                q9_dev.range(0, q9.len() * 4).expect("q9r"),
+                exec.block_bounds_plane(0).expect("bd"),
+                score_bytes,
+                &mut raw,
+            )
+            .expect("fallback score");
+        assert_eq!(st9, 0);
+
+        // Inverted bounds (lo > hi) must surface status mask 4 through scores_pinned.
+        let mut inv = vec![0u8; 2 * rank * 2];
+        inv[0..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // +1.0
+        inv[rank * 2..rank * 2 + 2].copy_from_slice(&0xbc00u16.to_le_bytes()); // -1.0
+        exec.block_bounds
+            .as_ref()
+            .expect("bounds buf")
+            .write_at(&stream, 0, &inv)
+            .expect("poison bounds");
+        exec.clear_status(&stream).expect("clear status inv");
+        let st_inv = exec
+            .score_blocks_and_read(
+                &ctx,
+                &stream,
+                sh1,
+                q1_dev.range(0, q_single.len() * 4).expect("q1r"),
+                exec.block_bounds_plane(0).expect("bd"),
+                score_bytes,
+                &mut raw,
+            )
+            .expect("poisoned split score");
+        assert_eq!(st_inv, 4);
     }
 }

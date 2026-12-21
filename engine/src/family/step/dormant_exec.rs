@@ -4077,6 +4077,11 @@ impl StepDormantExecutor {
                     need_span_bytes,
                     &mut raw,
                 )?;
+                if status != 0 {
+                    return Err(bad_request(format!(
+                        "sparse prefill scoring raised status mask {status:#x}"
+                    )));
+                }
                 pre_checked_status = Some(status);
                 for &b in &cold_candidates {
                     max_mass[b] = pool_block_sketch_max(
@@ -8908,9 +8913,14 @@ pub(crate) fn plan_dormant_physical_backing(
                     .ok_or_else(|| {
                         EngError::MemoryPlan("dormant block_scores bytes overflow".into())
                     })?;
-                bounds.checked_add(scores).ok_or_else(|| {
-                    EngError::MemoryPlan("dormant block_sketch bytes overflow".into())
-                })?
+                bounds
+                    .checked_add(scores)
+                    .and_then(|v| {
+                        v.checked_add(super::sparse_exec::score_partials_bytes(spec.heads_q))
+                    })
+                    .ok_or_else(|| {
+                        EngError::MemoryPlan("dormant block_sketch bytes overflow".into())
+                    })?
             } else {
                 0
             };
@@ -8966,9 +8976,14 @@ pub(crate) fn plan_dormant_physical_backing(
                     .ok_or_else(|| {
                         EngError::MemoryPlan("dormant block_scores bytes overflow".into())
                     })?;
-                bounds.checked_add(scores).ok_or_else(|| {
-                    EngError::MemoryPlan("dormant block_sketch bytes overflow".into())
-                })?
+                bounds
+                    .checked_add(scores)
+                    .and_then(|v| {
+                        v.checked_add(super::sparse_exec::score_partials_bytes(spec.heads_q))
+                    })
+                    .ok_or_else(|| {
+                        EngError::MemoryPlan("dormant block_sketch bytes overflow".into())
+                    })?
             } else {
                 0
             };
@@ -9019,9 +9034,20 @@ pub(crate) fn plan_dormant_physical_backing(
     } else {
         layers
     };
+    let scores_pinned_bytes = if cfg.mode == DormantMode::Sparse && cfg.block_sketch {
+        let sub_blocks = logical_rows.div_ceil(cfg.effective_block_sketch_sub_tokens()) as u64;
+        sub_blocks
+            .checked_mul(hkv as u64)
+            .and_then(|v| v.checked_mul(4))
+            .and_then(|v| v.checked_add(4))
+            .ok_or_else(|| EngError::MemoryPlan("dormant scores_pinned bytes overflow".into()))?
+    } else {
+        0
+    };
     let host_pinned_staging_bytes = pinned_staging_slots
         .checked_mul(pinned_blocks_per_layer)
         .and_then(|v| v.checked_mul(block_payload_per_layer))
+        .and_then(|v| v.checked_add(scores_pinned_bytes))
         .ok_or_else(|| EngError::MemoryPlan("dormant pinned staging bytes overflow".into()))?;
 
     let kept_hot_blocks = if use_bounded {
@@ -10125,11 +10151,17 @@ pub(crate) fn plan_step_rows_for_free_with_tiers(
                         } else {
                             0
                         };
+                        let block_sketch_fixed = if cfg.block_sketch {
+                            super::sparse_exec::score_partials_bytes(spec.heads_q)
+                        } else {
+                            0
+                        };
                         let fixed = base_fixed
                             .saturating_add(dormant_fixed)
                             .saturating_add(hot_kv)
                             .saturating_add(working)
-                            .saturating_add(block_sketch_per_block);
+                            .saturating_add(block_sketch_per_block)
+                            .saturating_add(block_sketch_fixed);
                         let sparse_per_pos = if cfg.block_only {
                             block_sketch_per_block.div_ceil(bt as u64).max(1)
                         } else {
