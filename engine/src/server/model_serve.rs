@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use crate::capability::probe::{CompiledBackends, HardwareFacts};
 use crate::capability::{Probe, describe_error, inspect, preflight};
-use crate::family::inkling2_mini;
+use crate::family::inkling::inkling2_mini;
 use crate::family::nemochonk;
 use crate::family::qwen::qwen36::{
     factory::{DENSE_FAMILY, FAMILY as Q36_FAMILY},
@@ -1950,7 +1950,7 @@ mod tests {
                     | super::MINICPM5_FAMILY
                     | crate::family::qwen::sensenova::FAMILY
                     | crate::family::nemochonk::FAMILY
-                    | crate::family::inkling2::FAMILY
+                    | crate::family::inkling::inkling2::FAMILY
                     | crate::family::flint::FAMILY
                     | crate::family::muse_glimmer::FAMILY
             );

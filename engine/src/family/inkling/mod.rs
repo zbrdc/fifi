@@ -1,6 +1,8 @@
 //! Shared Inkling family layout, Metal projection helpers, and pooled runtime.
 
 pub(crate) mod gguf_layout;
+pub(crate) mod inkling2;
+pub mod inkling2_mini;
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 #[allow(
     dead_code,

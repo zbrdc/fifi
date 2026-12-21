@@ -888,7 +888,7 @@ fn default_inkling_dir() -> PathBuf {
 #[test]
 #[ignore = "requires local ~/fifi/models/inkling2-mini safetensors checkpoint on Apple Silicon"]
 fn metal_inkling2_mini_live_baseline_and_parity() {
-    use crate::family::inkling2::CpuForward;
+    use crate::family::inkling::inkling2::CpuForward;
     use crate::family::session::TokenStepper;
 
     let model_dir = default_inkling_dir();
@@ -1068,7 +1068,7 @@ fn metal_inkling2_mini_live_baseline_and_parity() {
 #[test]
 #[ignore = "requires local ~/fifi/models/inkling2-mini and KVQ_* env vars on Apple Silicon"]
 fn metal_inkling2_mini_kld_leg() {
-    use crate::family::inkling2::CpuForward;
+    use crate::family::inkling::inkling2::CpuForward;
 
     let run = Run::from_env().expect("KVQ run env");
     let model_dir = default_inkling_dir();
@@ -1426,7 +1426,7 @@ fn inkling_prompts_path() -> PathBuf {
 #[test]
 #[ignore = "requires local ~/fifi/models/inkling2-mini and inkling-prompts.json on Apple Silicon"]
 fn metal_inkling2_mini_multi_prompt_parity() {
-    use crate::family::inkling2::CpuForward;
+    use crate::family::inkling::inkling2::CpuForward;
     use crate::family::session::TokenStepper;
 
     let model_dir = default_inkling_dir();
@@ -1663,7 +1663,7 @@ fn metal_inkling2_mini_multi_prompt_parity() {
 #[test]
 #[ignore = "requires local checkpoints on Apple Silicon and FIFI_METAL_PROFILE=1"]
 fn metal_profile_hotspots() {
-    use crate::family::inkling2::CpuForward;
+    use crate::family::inkling::inkling2::CpuForward;
     use crate::family::session::TokenStepper;
     use crate::kernels::metal::{metal_profile_dump, metal_profile_reset};
 
@@ -1786,8 +1786,8 @@ fn metal_profile_hotspots() {
 #[test]
 #[ignore = "requires local Inkling 2 Mini checkpoint on Apple Silicon"]
 fn inkling_short_suffix_profile() {
-    use crate::family::inkling2::CpuForward;
-    use crate::family::inkling2::metal_prefill_stage_profile as stp;
+    use crate::family::inkling::inkling2::CpuForward;
+    use crate::family::inkling::inkling2::metal_prefill_stage_profile as stp;
     use crate::kernels::metal::{metal_profile_dump, metal_profile_enabled, metal_profile_reset};
 
     let model_dir = default_inkling_dir();
@@ -1951,7 +1951,7 @@ fn inkling_short_suffix_profile() {
 #[test]
 #[ignore = "requires local Inkling 2 Mini checkpoint on Apple Silicon"]
 fn inkling_grouped_moe_checkpoint_digest() {
-    use crate::family::inkling2::CpuForward;
+    use crate::family::inkling::inkling2::CpuForward;
     use crate::family::session::TokenStepper;
 
     let model_dir = default_inkling_dir();
@@ -2003,7 +2003,7 @@ fn inkling_grouped_moe_checkpoint_digest() {
 #[test]
 #[ignore = "requires local Inkling 2 Mini checkpoint on Apple Silicon"]
 fn inkling_grouped_prefill_full_kld_parity() {
-    use crate::family::inkling2::CpuForward;
+    use crate::family::inkling::inkling2::CpuForward;
     use crate::family::session::TokenStepper;
 
     let ref_dir = std::env::var("FIFI_KLD_REF_DIR")
@@ -2164,7 +2164,7 @@ fn build_populated_needle_corpus(
         "src/family/inkling/metal_prefill.rs",
         "src/family/inkling/metal_decode.rs",
         "src/family/inkling/metal.rs",
-        "src/family/inkling2/cpu_forward.rs",
+        "src/family/inkling/inkling2/cpu_forward.rs",
         "src/family/executor.rs",
         "src/family/session.rs",
         "src/kernels/metal/resident/relative_attention.rs",
@@ -2239,13 +2239,13 @@ fn build_populated_needle_corpus(
 #[test]
 #[ignore = "requires local Inkling 2 Mini checkpoint on Apple Silicon"]
 fn inkling_kv_format_f16_vs_int8_kld_parity() {
-    use crate::family::inkling2::CpuForward;
+    use crate::family::inkling::inkling2::CpuForward;
     use crate::family::session::TokenStepper;
     use crate::kernels::metal::RelativeKvFormat;
 
     let model_dir = default_inkling_dir();
     let bundle =
-        crate::family::inkling2_mini::factory::load_tokenizer(&model_dir).expect("load tokenizer");
+        crate::family::inkling::inkling2_mini::factory::load_tokenizer(&model_dir).expect("load tokenizer");
     let ctxs: Vec<usize> = std::env::var("FIFI_KV_KLD_CTXS")
         .unwrap_or_else(|_| "4096,16384,32768,65536".to_owned())
         .split(',')
@@ -2404,13 +2404,13 @@ fn inkling_kv_format_f16_vs_int8_kld_parity() {
 #[test]
 #[ignore = "requires local Inkling 2 Mini checkpoint on Apple Silicon"]
 fn inkling_populated_long_context_qual() {
-    use crate::family::inkling2::CpuForward;
+    use crate::family::inkling::inkling2::CpuForward;
     use crate::family::session::TokenStepper;
     use crate::kernels::metal::RelativeKvFormat;
 
     let model_dir = default_inkling_dir();
     let bundle =
-        crate::family::inkling2_mini::factory::load_tokenizer(&model_dir).expect("load tokenizer");
+        crate::family::inkling::inkling2_mini::factory::load_tokenizer(&model_dir).expect("load tokenizer");
     let target_ctx = env_usize("FIFI_LC_CONTEXT", 65_536);
     let fmt_str = std::env::var("FIFI_LC_KV_FORMAT").unwrap_or_else(|_| "f16".to_owned());
     let global_fmt = match fmt_str.trim().to_ascii_lowercase().as_str() {
@@ -2659,7 +2659,7 @@ fn inkling_populated_long_context_qual() {
 #[ignore = "requires local Inkling 2 Mini checkpoint on Apple Silicon"]
 fn inkling_metal_native_persistence_restart_and_fork_parity() {
     use crate::family::executor::{ExecutorOps, SerialDecode};
-    use crate::family::inkling2::CpuForward;
+    use crate::family::inkling::inkling2::CpuForward;
     use crate::family::kv_disk::KvCacheSettings;
     use crate::family::session::{DecodeSession, SaveKind, StoreLimits, TokenStepper};
     use crate::family::step::layout::PositionEncoding;
@@ -2692,7 +2692,7 @@ fn inkling_metal_native_persistence_restart_and_fork_parity() {
     );
 
     let model_dir = default_inkling_dir();
-    let bundle = crate::family::inkling2_mini::factory::load_tokenizer(&model_dir)
+    let bundle = crate::family::inkling::inkling2_mini::factory::load_tokenizer(&model_dir)
         .expect("load inkling tokenizer");
     let text_identity = *bundle.identity();
     let eos = bundle.eos_token_ids().to_vec();

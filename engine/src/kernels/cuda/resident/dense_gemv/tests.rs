@@ -1421,7 +1421,7 @@ fn down_coop_environment_child() {
         return;
     }
     let rig = Rig::new();
-    let coop = crate::family::inkling2::production_dense_group_policy().nvfp4_down_coop;
+    let coop = crate::family::inkling::inkling2::production_dense_group_policy().nvfp4_down_coop;
     let result = nvfp4_down_coop_call(&rig, coop);
     let digest = result.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)

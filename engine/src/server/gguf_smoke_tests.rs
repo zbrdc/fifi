@@ -706,7 +706,7 @@ async fn serve_inkling2(
 ) {
     let entry: EngineConfig = serde_json::from_value(json!({
         "id": "inkling-parity",
-        "family": crate::family::inkling2::FAMILY,
+        "family": crate::family::inkling::inkling2::FAMILY,
         "model": INKLING_MODEL,
         "model_dir": model_dir,
         "tokenizer_dir": tokenizer_dir,

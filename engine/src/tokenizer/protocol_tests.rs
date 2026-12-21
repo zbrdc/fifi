@@ -778,7 +778,7 @@ fn protocol_real_checkpoints_load_and_preserve_token_id_parity() {
     }
 
     if let Some(dir) = std::env::var_os("INKLING_TOKENIZER_FIXTURE") {
-        let bundle = crate::family::inkling2_mini::factory::load_tokenizer(Path::new(&dir))
+        let bundle = crate::family::inkling::inkling2_mini::factory::load_tokenizer(Path::new(&dir))
             .expect("inkling2_mini loads");
         assert_eq!(bundle.protocol(), INKLING_MINI_PROTOCOL);
         let (_, start) = bundle

@@ -4,8 +4,8 @@
 
 use crate::family::flint::FAMILY as FLINT_FAMILY;
 use crate::family::gemma::gemma4::{FAMILY as GEMMA4_FAMILY, Gemma4Options};
-use crate::family::inkling2::FAMILY as INKLING2_FAMILY;
-use crate::family::inkling2_mini::FAMILY as INKLING_FAMILY;
+use crate::family::inkling::inkling2::FAMILY as INKLING2_FAMILY;
+use crate::family::inkling::inkling2_mini::FAMILY as INKLING_FAMILY;
 use crate::family::mellum::FAMILY as MELLUM_FAMILY;
 use crate::family::muse_glimmer::FAMILY as MUSE_GLIMMER_FAMILY;
 use crate::family::nemochonk::{ARCHITECTURE as NEMOCHONK_ARCH, FAMILY as NEMOCHONK_FAMILY};
@@ -851,7 +851,7 @@ impl Config {
             }
             if engine.family == INKLING_FAMILY
                 && let Err(error) =
-                    crate::family::inkling2_mini::factory::context_limit(engine.context_limit)
+                    crate::family::inkling::inkling2_mini::factory::context_limit(engine.context_limit)
             {
                 errors.push(format!(
                     "engines[{index}].context_limit: {}",

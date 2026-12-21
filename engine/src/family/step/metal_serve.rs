@@ -1,5 +1,5 @@
 //! Native Metal serving launchers over [`super::metal_runner::MetalStepRunner`],
-//! [`crate::family::inkling2::CpuForward`], and the shared [`crate::family::executor::SerialDecode`]
+//! [`crate::family::inkling::inkling2::CpuForward`], and the shared [`crate::family::executor::SerialDecode`]
 //! executor.
 //!
 //! Qwen3.6-35B-A3B (`qwen3_6_35b_a3b`) GGUF workloads through 256K (`<= 262_144`), Mellum 2.1
@@ -926,7 +926,7 @@ pub(crate) fn inkling2_mini_metal_selection(
     ));
     let raw = std::env::var("FIFI_INKLING2_MINI_METAL").ok();
     let trimmed = raw.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let effective_context = context_limit.unwrap_or(crate::family::inkling2_mini::DEFAULT_CONTEXT);
+    let effective_context = context_limit.unwrap_or(crate::family::inkling::inkling2_mini::DEFAULT_CONTEXT);
     // Fast-path explicit env overrides, non-Metal builds, and contexts above 32K without probing disk or Metal.
     if trimmed.is_some()
         || !native_metal
@@ -1011,7 +1011,7 @@ pub(crate) fn inkling2_mini_metal_prefix_reuse_allowed(
     }
     let raw = std::env::var("FIFI_INKLING2_MINI_METAL_PREFIX_REUSE").ok();
     let trimmed = raw.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let effective_context = context_limit.unwrap_or(crate::family::inkling2_mini::DEFAULT_CONTEXT);
+    let effective_context = context_limit.unwrap_or(crate::family::inkling::inkling2_mini::DEFAULT_CONTEXT);
     if trimmed.is_some() || effective_context > METAL_INKLING_QUALIFIED_DEFAULT_CONTEXT_LIMIT {
         return resolve_inkling2_mini_metal_prefix_reuse(true, trimmed, effective_context, None);
     }
@@ -1499,7 +1499,7 @@ pub(crate) fn start_inkling2_mini_entry(
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     use crate::family::executor::{KEPT_LIMITS, SerialDecode};
-    use crate::family::inkling2::CpuForward;
+    use crate::family::inkling::inkling2::CpuForward;
     use crate::family::session::{DecodeSession, StoreLimits, TokenStepper};
     use crate::family::step::layout::PositionEncoding;
     use crate::family::step::state_disk::{
@@ -1539,7 +1539,7 @@ pub(crate) fn start_inkling2_mini_entry(
         context as usize,
         working_set_bytes,
     )?;
-    let bundle = crate::family::inkling2_mini::factory::load_tokenizer(tokenizer_dir)?;
+    let bundle = crate::family::inkling::inkling2_mini::factory::load_tokenizer(tokenizer_dir)?;
     let text_identity = *bundle.identity();
     let eos = bundle.eos_token_ids().to_vec();
     let vocab_size = bundle.vocab_size();

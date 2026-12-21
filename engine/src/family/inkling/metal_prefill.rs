@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use crate::EngError;
 use crate::family::expert_group_plan::{GroupPlanConfig, INACTIVE_COL, ResidencyTier, TileOrder};
-use crate::family::inkling2::{Attention, LayerVisit};
+use crate::family::inkling::inkling2::{Attention, LayerVisit};
 use crate::kernels::metal::{
     DepthControlNormCall, DepthMixStatesCall, DepthMixStatesShape, DepthNormCatCall, DepthSealCall,
     DepthStates, DepthStreamShape, DeviceBuffer, DeviceRange, FP_QUANT_MAX_MOE_EXPERTS,

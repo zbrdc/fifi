@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::EngError;
-use crate::family::inkling2::{Attention, LayerVisit};
+use crate::family::inkling::inkling2::{Attention, LayerVisit};
 use crate::kernels::metal::{
     DenseDtype, DenseGemvCall, DenseGemvShape, DepthControlNormCall, DepthMixCall, DepthMixShape,
     DepthMixStatesCall, DepthMixStatesShape, DepthNormCall, DepthSealCall, DepthStates,

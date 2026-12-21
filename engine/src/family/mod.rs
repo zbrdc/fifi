@@ -74,9 +74,7 @@ pub(crate) mod host_shape;
     )
 )]
 pub(crate) mod host_store;
-pub(crate) mod inkling;
-pub(crate) mod inkling2;
-pub mod inkling2_mini;
+pub mod inkling;
 pub mod keys;
 #[allow(
     dead_code,

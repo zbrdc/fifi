@@ -251,7 +251,7 @@ fn evaluate(
         checks.push(Check::new("host memory", CheckStatus::Info, note.clone()));
     }
 
-    use crate::family::inkling2_mini;
+    use crate::family::inkling::inkling2_mini;
     if candidate
         .family
         .as_deref()
@@ -386,7 +386,7 @@ fn evaluate(
         checks.push(Check::new("backend", CheckStatus::Fail, error.describe()));
         return shallow_preflight(model_dir, tokenizer_dir, inspection, family, checks);
     }
-    if family_name == Some(crate::family::inkling2::FAMILY) {
+    if family_name == Some(crate::family::inkling::inkling2::FAMILY) {
         return inkling2_preflight(model_dir, tokenizer_dir, candidate, checks);
     }
     // A GGUF directory with no tokenizer files starts from the vocabulary in the weights.
@@ -956,7 +956,7 @@ fn inkling2_mini_preflight(
     facts: &HardwareFacts,
     mut checks: Vec<Check>,
 ) -> PreflightReport {
-    use crate::family::inkling2_mini;
+    use crate::family::inkling::inkling2_mini;
     let plan = if candidate.kv_dtype.as_deref().is_some_and(|kv| kv != "bf16") {
         Err(crate::EngError::BadRequest(
             "Inkling 2 Mini text requires BF16 KV".into(),
@@ -994,12 +994,12 @@ fn inkling2_text_report(
     model_dir: &Path,
     tokenizer_dir: &Path,
     mut checks: Vec<Check>,
-    plan: Result<crate::family::inkling2_mini::HeaderPlan, crate::EngError>,
+    plan: Result<crate::family::inkling::inkling2_mini::HeaderPlan, crate::EngError>,
     backend: Result<(), crate::EngError>,
     plan_check: &str,
     execution: &str,
 ) -> PreflightReport {
-    use crate::family::inkling2_mini;
+    use crate::family::inkling::inkling2_mini;
     let (decisions, fit) = match plan {
         Ok(plan) => (plan.decisions, plan.budget_fit),
         Err(error) => {
@@ -1089,7 +1089,7 @@ fn inkling2_mini_report(
     PreflightReport {
         model_dir: model_dir.to_path_buf(),
         tokenizer_dir: tokenizer_dir.to_path_buf(),
-        family: Some(crate::family::inkling2_mini::FAMILY.into()),
+        family: Some(crate::family::inkling::inkling2_mini::FAMILY.into()),
         verdict: Verdict::Unsupported,
         dimensions: Dimensions {
             compatibility: Compatibility::Unsupported,
@@ -1109,7 +1109,7 @@ fn inkling2_preflight(
     candidate: &Candidate,
     mut checks: Vec<Check>,
 ) -> PreflightReport {
-    use crate::family::inkling2::{self, DEFAULT_TEXT_CONTEXT, FAMILY, TextBackend, TextSpec};
+    use crate::family::inkling::inkling2::{self, DEFAULT_TEXT_CONTEXT, FAMILY, TextBackend, TextSpec};
 
     let selection = TextBackend::from_env().map(|opt| opt.map(|(backend, _)| backend));
     let backend = selection.as_ref().ok().copied().flatten();
@@ -1239,9 +1239,9 @@ fn inkling2_preflight(
 fn report_inkling2_checkpoint(
     checks: &mut Vec<Check>,
     model_dir: &Path,
-    spec: &crate::family::inkling2::TextSpec,
+    spec: &crate::family::inkling::inkling2::TextSpec,
 ) {
-    let (status, detail) = match crate::family::inkling2::inspect_checkpoint(model_dir, spec) {
+    let (status, detail) = match crate::family::inkling::inkling2::inspect_checkpoint(model_dir, spec) {
         Ok(facts) => (
             CheckStatus::Pass,
             format!(
@@ -1256,7 +1256,7 @@ fn report_inkling2_checkpoint(
 
 #[cfg(target_pointer_width = "64")]
 fn inkling2_backend_check(
-    backend: crate::family::inkling2::TextBackend,
+    backend: crate::family::inkling::inkling2::TextBackend,
     kv_dtype: Option<&str>,
     context: u32,
     validate: impl FnOnce() -> Result<(), crate::EngError>,
@@ -1284,7 +1284,7 @@ fn inkling2_backend_check(
 
 fn report_inkling2_plan(
     checks: &mut Vec<Check>,
-    spec: &crate::family::inkling2::TextSpec,
+    spec: &crate::family::inkling::inkling2::TextSpec,
     context: u32,
 ) {
     match spec.kv_plan(context) {

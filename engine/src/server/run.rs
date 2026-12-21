@@ -20,7 +20,7 @@ use super::wire::state_name;
 use crate::EngError;
 use crate::family::flint;
 use crate::family::gemma::gemma4;
-use crate::family::inkling2_mini;
+use crate::family::inkling::inkling2_mini;
 use crate::family::minicpm::minicpm5;
 use crate::family::muse_glimmer;
 use crate::family::nemochonk;
@@ -1362,7 +1362,7 @@ fn start_inkling(
         ready_note,
     )?;
     #[cfg(target_pointer_width = "64")]
-    let weight_format = if crate::family::inkling2::gguf_path(&config.model_dir)?.is_some() {
+    let weight_format = if crate::family::inkling::inkling2::gguf_path(&config.model_dir)?.is_some() {
         "gguf"
     } else {
         "safetensors"
@@ -1839,7 +1839,7 @@ fn start_inkling2(
     prefix_reuse: bool,
     ready_note: ReadyNote,
 ) -> Result<StartedEngine, EngError> {
-    use crate::family::inkling2;
+    use crate::family::inkling::inkling2;
     let (backend, backend_from_env) = inkling2::TextBackend::from_env()?
         .ok_or_else(|| EngError::BadRequest(inkling2::enable_text_backend()))?;
     #[cfg(target_pointer_width = "64")]
@@ -1968,7 +1968,7 @@ const FAMILY_STARTERS: &[(&str, Starter)] = &[
     (nemochonk::FAMILY, start_nemochonk),
     (raon1::serve::FAMILY, start_raon1),
     (minicpm5::serve::FAMILY, start_minicpm5),
-    (crate::family::inkling2::FAMILY, start_inkling2),
+    (crate::family::inkling::inkling2::FAMILY, start_inkling2),
     (crate::family::mellum::FAMILY, start_mellum),
     (fake::FAMILY, start_fake),
 ];
@@ -2079,7 +2079,7 @@ pub(crate) fn default_prefix_reuse_reason(
         ),
         // Inkling 2 Loop CUDA pairs prefix reuse with shared Honeycomb direct-park admission on
         // qualified discrete Ampere+ GPUs (>= 20 GiB VRAM) and host-admitted fallback elsewhere.
-        crate::family::inkling2::FAMILY => (
+        crate::family::inkling::inkling2::FAMILY => (
             true,
             "the Inkling 2 Loop CUDA serve is qualified".to_string(),
         ),
@@ -2375,7 +2375,7 @@ mod tests {
 
     #[test]
     fn inkling_mlx_prefix_reuse_remains_default_off_and_accepts_explicit_opt_in() {
-        let mut mini = engine_of(crate::family::inkling2_mini::FAMILY, None);
+        let mut mini = engine_of(crate::family::inkling::inkling2_mini::FAMILY, None);
         assert!(!super::default_prefix_reuse_with(&mini, None));
         assert!(!super::entry_prefix_reuse_with(&mini, None, false, true));
         mini.prefix_reuse = Some(true);
@@ -2545,7 +2545,7 @@ mod tests {
         let mut config = engine_config("inkling", None);
         config.model_dir = model.path().to_owned();
         config.tokenizer_dir = tokenizer.path().to_owned();
-        config.family = crate::family::inkling2_mini::FAMILY.into();
+        config.family = crate::family::inkling::inkling2_mini::FAMILY.into();
         let load = |config: &EngineConfig| {
             super::load_sampling_defaults(config)
                 .unwrap()
@@ -2692,7 +2692,7 @@ mod tests {
             match family {
                 factory::FAMILY
                 | crate::family::gemma::gemma4::FAMILY
-                | crate::family::inkling2::FAMILY
+                | crate::family::inkling::inkling2::FAMILY
                 | crate::family::muse_glimmer::FAMILY
                 | crate::family::raon::raon1::serve::FAMILY => true,
                 q36_factory::FAMILY => {
@@ -2728,7 +2728,7 @@ mod tests {
             !entry_prefix_reuse(&off, Some(true), false),
             "the engine's false beats the file's true"
         );
-        let mut mini = engine_of(crate::family::inkling2_mini::FAMILY, None);
+        let mut mini = engine_of(crate::family::inkling::inkling2_mini::FAMILY, None);
         mini.prefix_reuse = Some(true);
         assert!(
             !entry_prefix_reuse(&mini, None, false),
@@ -2848,10 +2848,10 @@ mod tests {
 
     #[test]
     fn inkling_metal_prefix_reuse_precedence_and_rollback() {
-        let mini_default = &engine_of(crate::family::inkling2_mini::FAMILY, None);
-        let mut mini_on = engine_of(crate::family::inkling2_mini::FAMILY, None);
+        let mini_default = &engine_of(crate::family::inkling::inkling2_mini::FAMILY, None);
+        let mut mini_on = engine_of(crate::family::inkling::inkling2_mini::FAMILY, None);
         mini_on.prefix_reuse = Some(true);
-        let mut mini_off = engine_of(crate::family::inkling2_mini::FAMILY, None);
+        let mut mini_off = engine_of(crate::family::inkling::inkling2_mini::FAMILY, None);
         mini_off.prefix_reuse = Some(false);
 
         // Unqualified hardware/context or FIFI_INKLING2_MINI_METAL_PREFIX_REUSE=0 disables even with prefix_reuse: true.
@@ -3516,7 +3516,7 @@ mod tests {
                 crate::family::qwen::qwen36::factory::FAMILY,
                 crate::family::qwen::qwen36::factory::DENSE_FAMILY,
                 crate::family::flint::FAMILY,
-                crate::family::inkling2_mini::FAMILY,
+                crate::family::inkling::inkling2_mini::FAMILY,
             ]
         );
     }

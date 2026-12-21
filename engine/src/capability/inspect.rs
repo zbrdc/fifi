@@ -43,7 +43,7 @@ pub struct GgufFact {
     pub tensor_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inkling2_loop:
-        Option<Result<crate::family::inkling2_mini::gguf_metadata::Geometry, String>>,
+        Option<Result<crate::family::inkling::inkling2_mini::gguf_metadata::Geometry, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inkling2_tensors: Option<Result<(), String>>,
 }
@@ -91,8 +91,8 @@ impl ModelInspection {
                 &["gemma4_unified", "gemma4_unified_text"],
             ),
             (
-                crate::family::inkling2::FAMILY,
-                &[crate::family::inkling2::FAMILY],
+                crate::family::inkling::inkling2::FAMILY,
+                &[crate::family::inkling::inkling2::FAMILY],
             ),
         ];
         let mut matches = families.iter().filter(|(_, types)| {
@@ -120,7 +120,7 @@ impl ModelInspection {
             && self
                 .config_model_types
                 .iter()
-                .any(|kind| kind == crate::family::inkling2_mini::MODEL_TYPE)
+                .any(|kind| kind == crate::family::inkling::inkling2_mini::MODEL_TYPE)
     }
 
     pub(crate) fn inkling_ggufs(&self) -> impl Iterator<Item = &GgufFact> {
@@ -349,7 +349,7 @@ fn gguf_fact(path: &Path, file_bytes: u64) -> Result<GgufFact, EngError> {
                     ))));
                 }
             };
-            crate::family::inkling2_mini::gguf_metadata::inspect(&header, &mut reader)
+            crate::family::inkling::inkling2_mini::gguf_metadata::inspect(&header, &mut reader)
                 .map_err(|error| super::describe_error(&error))
         });
     if path
@@ -363,7 +363,7 @@ fn gguf_fact(path: &Path, file_bytes: u64) -> Result<GgufFact, EngError> {
     }
     let inkling2_tensors = inkling2_loop.as_ref().and_then(|geometry| {
         geometry.as_ref().ok().map(|_| {
-            crate::family::inkling2_mini::gguf::validate_tensors(&header)
+            crate::family::inkling::inkling2_mini::gguf::validate_tensors(&header)
                 .map_err(|error| super::describe_error(&error))
         })
     });
