@@ -8,7 +8,7 @@ use fifi::{
         runner::LoaderWeightSource,
     },
     tensor::{Dtype, Tensor},
-    weights::nemotron_shards::NemotronShardReader,
+    weights::safetensors_shards::SafetensorsShardReader,
 };
 use serde_json::{Value, json};
 
@@ -427,7 +427,7 @@ fn loads_pinned_real_model_when_configured() {
         ] {
             let key = format!("{base}.{name}.weight");
             let shard_name = loader.index().shard_for_tensor(&key).unwrap();
-            let shard = NemotronShardReader::open(Path::new(&dir).join(shard_name)).unwrap();
+            let shard = SafetensorsShardReader::open(Path::new(&dir).join(shard_name)).unwrap();
             let metadata = shard.tensor(&key).unwrap();
             assert_eq!(metadata.dtype(), "U8");
             assert_eq!(

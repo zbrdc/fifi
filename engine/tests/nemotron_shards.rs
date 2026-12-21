@@ -1,6 +1,6 @@
 use std::{fs, path::Path};
 
-use fifi::{EngError, weights::nemotron_shards::NemotronShardReader};
+use fifi::{EngError, weights::safetensors_shards::SafetensorsShardReader};
 
 const HEADER: &[u8] = include_bytes!("fixtures/nemotron35/shard-header.json");
 
@@ -21,7 +21,7 @@ fn reads_exact_tensor_bytes_from_a_tiny_safetensors_file() {
         0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x00, 0x00, 0x80, 0x3f,
     ];
     let path = write_shard(directory.path(), "tiny.safetensors", HEADER, &payload);
-    let mut shard = NemotronShardReader::open(&path).expect("open tiny shard");
+    let mut shard = SafetensorsShardReader::open(&path).expect("open tiny shard");
 
     let tensor = shard.tensor("sample.weight").expect("tensor metadata");
     assert_eq!(tensor.dtype(), "BF16");
@@ -45,7 +45,7 @@ fn maps_absolute_ranges_and_reads_a_sub_range_of_a_tensor() {
         0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x00, 0x00, 0x80, 0x3f,
     ];
     let path = write_shard(directory.path(), "ranges.safetensors", HEADER, &payload);
-    let mut shard = NemotronShardReader::open(&path).expect("open tiny shard");
+    let mut shard = SafetensorsShardReader::open(&path).expect("open tiny shard");
     let file = fs::read(&path).expect("whole shard");
 
     assert_eq!(shard.file_len(), file.len() as u64);
@@ -96,7 +96,7 @@ fn rejects_duplicate_tensor_names_in_the_header() {
     let path = write_shard(directory.path(), "duplicate.safetensors", header, &[0]);
 
     assert!(
-        matches!(NemotronShardReader::open(path), Err(EngError::Checkpoint(message)) if message.contains("duplicate JSON member"))
+        matches!(SafetensorsShardReader::open(path), Err(EngError::Checkpoint(message)) if message.contains("duplicate JSON member"))
     );
 }
 
@@ -110,7 +110,7 @@ fn rejects_a_file_truncated_inside_its_header() {
     fs::write(&path, bytes).expect("write truncated shard");
 
     assert!(matches!(
-        NemotronShardReader::open(path),
+        SafetensorsShardReader::open(path),
         Err(EngError::Checkpoint(_))
     ));
 }
@@ -122,7 +122,7 @@ fn rejects_tensor_offsets_outside_the_real_file() {
     let path = write_shard(directory.path(), "out-of-bounds.safetensors", header, &[0]);
 
     assert!(matches!(
-        NemotronShardReader::open(path),
+        SafetensorsShardReader::open(path),
         Err(EngError::Checkpoint(_))
     ));
 }
@@ -134,7 +134,7 @@ fn rejects_shape_and_dtype_byte_size_mismatches() {
     let path = write_shard(directory.path(), "mismatch.safetensors", header, &[0; 4]);
 
     assert!(matches!(
-        NemotronShardReader::open(path),
+        SafetensorsShardReader::open(path),
         Err(EngError::Checkpoint(_))
     ));
 }
@@ -146,7 +146,7 @@ fn rejects_unrecognized_dtype_strings() {
     let path = write_shard(directory.path(), "unknown-dtype.safetensors", header, &[0]);
 
     assert!(matches!(
-        NemotronShardReader::open(path),
+        SafetensorsShardReader::open(path),
         Err(EngError::Checkpoint(_))
     ));
 }
@@ -156,7 +156,7 @@ fn reads_pinned_nemotron_shard_entries_when_configured() {
     let Some(path) = std::env::var_os("NEM35_SHARD") else {
         return;
     };
-    let mut shard = NemotronShardReader::open(path).expect("pinned Nemotron shard parses");
+    let mut shard = SafetensorsShardReader::open(path).expect("pinned Nemotron shard parses");
 
     let embedding = shard
         .tensor("language_model.backbone.embeddings.weight")

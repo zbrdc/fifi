@@ -17,7 +17,7 @@ use crate::kernels::metal::{
     RelativePrepCall, RelativePrepMath, RelativePrepShape, RouterShape, RouterSigmoidBias,
     RouterSigmoidCall, ShortConvCall, SoftcapCall,
 };
-use crate::weights::nemotron_shards::NemotronShardReader;
+use crate::weights::safetensors_shards::SafetensorsShardReader;
 
 use super::metal::{MetalSafetensorsProjection, MoeStackMeta};
 use super::metal_bounds::{checked_aligned_span, checked_bf16_byte_len, checked_file_slice};
@@ -389,7 +389,7 @@ impl MetalSafetensorsProjection {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn ensure_resident_ready(
         &self,
-        metadata: &NemotronShardReader,
+        metadata: &SafetensorsShardReader,
         file_bytes: &[u8],
         cfg: &InklingDecodeConfig<'_>,
         conv_tails: &[VisitConvTails<'_>],
@@ -601,7 +601,7 @@ impl MetalSafetensorsProjection {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn decode_token_resident(
         &self,
-        metadata: &NemotronShardReader,
+        metadata: &SafetensorsShardReader,
         file_bytes: &[u8],
         cfg: &InklingDecodeConfig<'_>,
         pos: usize,

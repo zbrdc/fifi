@@ -14,7 +14,7 @@ use crate::{
         serving_components_from_payloads,
     },
     memory::MemoryPolicy,
-    weights::nemotron_shards::NemotronShardReader,
+    weights::safetensors_shards::SafetensorsShardReader,
 };
 
 use super::{
@@ -95,7 +95,7 @@ fn checkpoint_payloads(
         cuda: crate::family::mem::streamed_admission::CudaPayloads::default(),
     };
     for (shard_name, names) in names_by_shard {
-        let shard = NemotronShardReader::open(directory.join(shard_name))?;
+        let shard = SafetensorsShardReader::open(directory.join(shard_name))?;
         for name in names {
             let plan = descriptor.key_plan(name)?;
             let metadata = shard

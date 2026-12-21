@@ -16,7 +16,7 @@ use crate::{
         nvfp4::E4M3_VALUES,
         nvfp4_cpu::{Activation, Isa, Nvfp4Matrix},
     },
-    weights::nemotron_shards::NemotronShardReader as ShardReader,
+    weights::safetensors_shards::SafetensorsShardReader as ShardReader,
 };
 
 pub(super) struct NativeWeights {

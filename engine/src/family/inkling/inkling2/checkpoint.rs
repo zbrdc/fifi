@@ -8,7 +8,7 @@ use std::{
 use super::{TextSpec, bad, checked_product};
 use crate::{
     EngError, checkpoint_json::UniqueValue,
-    weights::nemotron_shards::NemotronShardReader as ShardReader,
+    weights::safetensors_shards::SafetensorsShardReader as ShardReader,
 };
 
 pub(crate) struct CheckpointFacts {

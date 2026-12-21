@@ -27,7 +27,7 @@ use crate::kernels::metal::{
     RelativePrepShape, RouterShape, RouterSigmoidBias, RouterSigmoidCall, ShortConvBatchCall,
     relative_position_scale,
 };
-use crate::weights::nemotron_shards::NemotronShardReader;
+use crate::weights::safetensors_shards::SafetensorsShardReader;
 
 use super::metal::{MetalSafetensorsProjection, encode_bf16_tiled, grouped_moe_stats};
 use super::metal_decode::{
@@ -313,7 +313,7 @@ impl MetalSafetensorsProjection {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prefill_chunk_resident(
         &self,
-        metadata: &NemotronShardReader,
+        metadata: &SafetensorsShardReader,
         file_bytes: &[u8],
         cfg: &InklingDecodeConfig<'_>,
         first_pos: usize,

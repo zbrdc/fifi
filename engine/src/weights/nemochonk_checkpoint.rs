@@ -13,7 +13,7 @@ use crate::family::nemochonk::{
     FfnKind, MixerKind, ModelConfig, MtpConfig, PARAMS_JSON_MAX_BYTES, VisionConfig,
 };
 use crate::{
-    EngError, checkpoint_json::UniqueValue, weights::nemotron_shards::NemotronShardReader,
+    EngError, checkpoint_json::UniqueValue, weights::safetensors_shards::SafetensorsShardReader,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,7 +61,7 @@ pub struct CheckpointManifest {
     pub config: ModelConfig,
     pub tensors: BTreeMap<String, TensorFact>,
     pub payload_bytes: u64,
-    shards: BTreeMap<String, NemotronShardReader>,
+    shards: BTreeMap<String, SafetensorsShardReader>,
     directory: PathBuf,
 }
 
@@ -91,7 +91,7 @@ impl CheckpointManifest {
         let mut tensors = BTreeMap::new();
         let mut payload_bytes = 0u64;
         for shard_name in shard_names {
-            let shard = NemotronShardReader::open(directory.join(shard_name))?;
+            let shard = SafetensorsShardReader::open(directory.join(shard_name))?;
             payload_bytes = payload_bytes
                 .checked_add(shard.payload_len())
                 .ok_or_else(|| bad("checkpoint payload byte count overflows u64"))?;

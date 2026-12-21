@@ -19,14 +19,14 @@ const PREFIX_BYTES: u64 = 8;
 const MAX_HEADER_BYTES: u64 = 100_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NemotronShardTensor {
+pub struct SafetensorsShardTensor {
     dtype: &'static str,
     shape: Vec<u64>,
     offsets: Range<u64>,
     byte_len: u64,
 }
 
-impl NemotronShardTensor {
+impl SafetensorsShardTensor {
     pub fn dtype(&self) -> &'static str {
         self.dtype
     }
@@ -45,14 +45,14 @@ impl NemotronShardTensor {
 }
 
 #[derive(Debug)]
-pub struct NemotronShardReader {
+pub struct SafetensorsShardReader {
     file: File,
     data_start: u64,
     file_len: u64,
-    tensors: BTreeMap<String, NemotronShardTensor>,
+    tensors: BTreeMap<String, SafetensorsShardTensor>,
 }
 
-impl NemotronShardReader {
+impl SafetensorsShardReader {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, EngError> {
         crate::storage_guard::require_local(path.as_ref(), "model weights")?;
         let mut file = File::open(path.as_ref())
@@ -94,7 +94,7 @@ impl NemotronShardReader {
         file.read_exact(&mut header)
             .map_err(|error| EngError::Checkpoint(format!("read shard header: {error}")))?;
 
-        let value = parse_header_json(&header, "Nemotron shard header")?;
+        let value = parse_header_json(&header, "safetensors shard header")?;
         let tensors = parse_tensors(&value, data_start, file_len)?;
         Ok(Self {
             file,
@@ -104,12 +104,12 @@ impl NemotronShardReader {
         })
     }
 
-    pub fn tensor(&self, name: &str) -> Option<&NemotronShardTensor> {
+    pub fn tensor(&self, name: &str) -> Option<&SafetensorsShardTensor> {
         self.tensors.get(name)
     }
 
     /// Iterates over header metadata without reading tensor payloads.
-    pub(crate) fn tensors(&self) -> impl Iterator<Item = (&str, &NemotronShardTensor)> {
+    pub(crate) fn tensors(&self) -> impl Iterator<Item = (&str, &SafetensorsShardTensor)> {
         self.tensors
             .iter()
             .map(|(name, tensor)| (name.as_str(), tensor))
@@ -144,7 +144,7 @@ impl NemotronShardReader {
             let length = range.end.saturating_sub(range.start);
             super::page_cache::drop_file_range(&self.file, range.start as u64, length as u64)
                 .map_err(|error| EngError::Backend {
-                    operation: "nemotron_shard_drop_cache",
+                    operation: "safetensors_shard_drop_cache",
                     message: format!("posix_fadvise: {error}"),
                 })?;
         }
@@ -159,7 +159,7 @@ impl NemotronShardReader {
         bytes: &mut [u8],
     ) -> Result<(), EngError> {
         let tensor = self.tensors.get(name).ok_or_else(|| {
-            EngError::Checkpoint(format!("Nemotron shard has no tensor {name:?}"))
+            EngError::Checkpoint(format!("safetensors shard has no tensor {name:?}"))
         })?;
         let length = u64::try_from(bytes.len())
             .map_err(|_| EngError::MemoryPlan("tensor range length exceeds u64".into()))?;
@@ -195,7 +195,7 @@ impl NemotronShardReader {
         length: usize,
     ) -> Result<Vec<u8>, EngError> {
         let tensor = self.tensors.get(name).ok_or_else(|| {
-            EngError::Checkpoint(format!("Nemotron shard has no tensor {name:?}"))
+            EngError::Checkpoint(format!("safetensors shard has no tensor {name:?}"))
         })?;
         offset
             .checked_add(length as u64)
@@ -223,7 +223,7 @@ impl NemotronShardReader {
 
     pub fn read_tensor(&mut self, name: &str) -> Result<Vec<u8>, EngError> {
         let tensor = self.tensors.get(name).ok_or_else(|| {
-            EngError::Checkpoint(format!("Nemotron shard has no tensor {name:?}"))
+            EngError::Checkpoint(format!("safetensors shard has no tensor {name:?}"))
         })?;
         let start = self
             .data_start
@@ -265,10 +265,10 @@ fn parse_tensors(
     value: &Value,
     data_start: u64,
     file_len: u64,
-) -> Result<BTreeMap<String, NemotronShardTensor>, EngError> {
+) -> Result<BTreeMap<String, SafetensorsShardTensor>, EngError> {
     let object = value
         .as_object()
-        .ok_or_else(|| EngError::Checkpoint("Nemotron shard header is not an object".into()))?;
+        .ok_or_else(|| EngError::Checkpoint("safetensors shard header is not an object".into()))?;
     let mut entries = Vec::new();
     for (name, value) in object {
         if name == "__metadata__" {
@@ -329,7 +329,7 @@ fn parse_tensors(
         entries.push((
             name.clone(),
             info,
-            NemotronShardTensor {
+            SafetensorsShardTensor {
                 dtype,
                 shape,
                 offsets: start..end,
@@ -374,9 +374,9 @@ fn dtype_info(dtype: StoredDtype) -> Option<(&'static str, u64)> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::NemotronShardReader;
+    use super::SafetensorsShardReader;
 
-    // Fails if `NemotronShardReader::open` stops guarding the shard: the shard
+    // Fails if `SafetensorsShardReader::open` stops guarding the shard: the shard
     // is a local link to a file on the fixture network mount, and without the
     // guard the open would get as far as reading the file.
     #[test]
@@ -387,14 +387,15 @@ mod tests {
         let link = local.path().join("s.safetensors");
         std::os::unix::fs::symlink(share.path().join("s.safetensors"), &link).unwrap();
         let error = crate::storage_guard::seam::with_nfs_at(share.path(), || {
-            NemotronShardReader::open(&link).expect_err("refused")
+            SafetensorsShardReader::open(&link).expect_err("refused")
         });
         assert!(
             error.describe().contains("must be on local storage"),
             "{}",
             error.describe()
         );
-        let local_error = NemotronShardReader::open(&link).expect_err("a 4-byte file is no shard");
+        let local_error =
+            SafetensorsShardReader::open(&link).expect_err("a 4-byte file is no shard");
         assert!(!local_error.describe().contains("local storage"));
     }
 }

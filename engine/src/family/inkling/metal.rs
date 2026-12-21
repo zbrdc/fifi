@@ -22,7 +22,7 @@ use crate::kernels::metal::{
     GEMM_MAX_M, MetalContext, RelativeAttentionBatchCall, RelativeAttentionCall,
     RelativeAttentionShape, dense_gemm_mma_enabled,
 };
-use crate::weights::nemotron_shards::NemotronShardReader;
+use crate::weights::safetensors_shards::SafetensorsShardReader;
 
 use super::metal_bounds::{
     MoeExtentCheck, checked_aligned_span, checked_bf16_byte_len, checked_file_slice,
@@ -633,7 +633,7 @@ impl MetalSafetensorsProjection {
     /// `MetalFrame` (9 BF16 projections, 1 GPU sync instead of 3).
     pub(crate) fn controllers_batch(
         &self,
-        metadata: &NemotronShardReader,
+        metadata: &SafetensorsShardReader,
         file_bytes: &[u8],
         names: [[&str; 3]; 3],
         inputs: [&[f32]; 3],
@@ -853,7 +853,7 @@ impl MetalSafetensorsProjection {
 
     /// Resolves `name` as a BF16 2D projection and returns its file byte start, or `Ok(None)` if not BF16.
     fn bf16_start(
-        metadata: &NemotronShardReader,
+        metadata: &SafetensorsShardReader,
         name: &str,
         rows: usize,
         cols: usize,
@@ -877,7 +877,7 @@ impl MetalSafetensorsProjection {
 
     /// Reads one f32/bf16 scalar from `name` at index `idx`.
     fn read_scalar(
-        metadata: &NemotronShardReader,
+        metadata: &SafetensorsShardReader,
         file_bytes: &[u8],
         name: &str,
         idx: usize,
@@ -903,7 +903,7 @@ impl MetalSafetensorsProjection {
     }
 
     fn expert_descriptor(
-        metadata: &NemotronShardReader,
+        metadata: &SafetensorsShardReader,
         file_bytes: &[u8],
         name: &str,
         expert: usize,
@@ -982,7 +982,7 @@ impl MetalSafetensorsProjection {
     /// Cached version of [`Self::bf16_start`].
     pub(super) fn cached_bf16_start(
         &self,
-        metadata: &NemotronShardReader,
+        metadata: &SafetensorsShardReader,
         name: &str,
         rows: usize,
         cols: usize,
@@ -998,7 +998,7 @@ impl MetalSafetensorsProjection {
 
     pub(super) fn cached_moe_stack(
         &self,
-        metadata: &NemotronShardReader,
+        metadata: &SafetensorsShardReader,
         file_bytes: &[u8],
         name: &str,
     ) -> Result<MoeStackMeta, EngError> {
@@ -1101,7 +1101,7 @@ impl MetalSafetensorsProjection {
     /// Batched BF16 attention projections driven directly from shard metadata (1 MetalFrame sync).
     pub(crate) fn attention_projections<const N: usize>(
         &self,
-        metadata: &NemotronShardReader,
+        metadata: &SafetensorsShardReader,
         file_bytes: &[u8],
         inputs: [&[f32]; 3],
         requests: [Option<(usize, &str, usize)>; N],
@@ -1131,7 +1131,7 @@ impl MetalSafetensorsProjection {
     /// Batched 3-projection cross-pass controller driven from shard metadata (1 MetalFrame sync).
     pub(crate) fn controller(
         &self,
-        metadata: &NemotronShardReader,
+        metadata: &SafetensorsShardReader,
         file_bytes: &[u8],
         [down, gain, forget]: [&str; 3],
         x: &[f32],
@@ -1154,7 +1154,7 @@ impl MetalSafetensorsProjection {
     /// Single-expert fallback projection driven from shard metadata.
     pub(crate) fn single_expert(
         &self,
-        metadata: &NemotronShardReader,
+        metadata: &SafetensorsShardReader,
         file_bytes: &[u8],
         name: &str,
         expert: usize,
@@ -1179,7 +1179,7 @@ impl MetalSafetensorsProjection {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn batched_experts(
         &self,
-        metadata: &NemotronShardReader,
+        metadata: &SafetensorsShardReader,
         file_bytes: &[u8],
         [gate_up, down]: [&str; 2],
         selected: &[usize],
@@ -1607,7 +1607,7 @@ impl MetalSafetensorsProjection {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn relative_attention_prefill_batch(
         &self,
-        metadata: &NemotronShardReader,
+        metadata: &SafetensorsShardReader,
         file_bytes: &[u8],
         visit_slot: usize,
         first_pos: usize,
@@ -1820,7 +1820,7 @@ impl MetalSafetensorsProjection {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn relative_attention_step(
         &self,
-        metadata: &NemotronShardReader,
+        metadata: &SafetensorsShardReader,
         file_bytes: &[u8],
         visit_slot: usize,
         pos: usize,
@@ -1850,7 +1850,7 @@ impl MetalSafetensorsProjection {
     /// Runs one BF16 projection across `inputs.len()` rows using tiled `dense_gemm` in 1 frame.
     pub(crate) fn project_bf16_multi(
         &self,
-        metadata: &NemotronShardReader,
+        metadata: &SafetensorsShardReader,
         file_bytes: &[u8],
         name: &str,
         rows: usize,
@@ -1902,7 +1902,7 @@ impl MetalSafetensorsProjection {
     /// Runs 3 cross-pass controllers (`Query`, `Key`, `Value`) across `m` tokens in 1 `MetalFrame`.
     pub(crate) fn controllers_batch_multi(
         &self,
-        metadata: &NemotronShardReader,
+        metadata: &SafetensorsShardReader,
         file_bytes: &[u8],
         names: [[&str; 3]; 3],
         inputs: &[[&[f32]; 3]],
@@ -2030,7 +2030,7 @@ impl MetalSafetensorsProjection {
     /// Runs 1 cross-pass controller (`down` -> `gain`, `forget`) across `m` tokens in 1 frame.
     pub(crate) fn controller_multi(
         &self,
-        metadata: &NemotronShardReader,
+        metadata: &SafetensorsShardReader,
         file_bytes: &[u8],
         [down, gain, forget]: [&str; 3],
         inputs: &[&[f32]],
@@ -2136,7 +2136,7 @@ impl MetalSafetensorsProjection {
     /// Runs up to `N` BF16 attention projections across `m` tokens in 1 `MetalFrame`.
     pub(crate) fn attention_projections_multi<const N: usize>(
         &self,
-        metadata: &NemotronShardReader,
+        metadata: &SafetensorsShardReader,
         file_bytes: &[u8],
         inputs: &[[&[f32]; 3]],
         requests: [Option<(usize, &str, usize)>; N],
@@ -2246,7 +2246,7 @@ impl MetalSafetensorsProjection {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn batched_experts_multi(
         &self,
-        metadata: &NemotronShardReader,
+        metadata: &SafetensorsShardReader,
         file_bytes: &[u8],
         [gate_up, down]: [&str; 2],
         inputs: &[&[f32]],

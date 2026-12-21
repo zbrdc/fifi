@@ -12,7 +12,7 @@ use crate::{
     EngError,
     kernels::{f8, nvfp4},
     tensor::{Dtype, Tensor},
-    weights::nemotron_shards::{NemotronShardReader, NemotronShardTensor},
+    weights::safetensors_shards::{SafetensorsShardReader, SafetensorsShardTensor},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,7 +82,7 @@ pub struct NemotronLoader {
     directory: PathBuf,
     index: NemotronIndex,
     spec: NemotronTextSpec,
-    shards: BTreeMap<String, NemotronShardReader>,
+    shards: BTreeMap<String, SafetensorsShardReader>,
     cache: VecDeque<(ExpertKey, Tensor)>,
     cache_entries: usize,
     evictions: u64,
@@ -518,14 +518,14 @@ impl NemotronLoader {
         Ok(value)
     }
 
-    fn metadata(&mut self, name: &str) -> Result<NemotronShardTensor, EngError> {
+    fn metadata(&mut self, name: &str) -> Result<SafetensorsShardTensor, EngError> {
         self.shard(name)?
             .tensor(name)
             .cloned()
             .ok_or_else(|| bad(format!("shard does not contain indexed tensor {name:?}")))
     }
 
-    fn shard(&mut self, name: &str) -> Result<&mut NemotronShardReader, EngError> {
+    fn shard(&mut self, name: &str) -> Result<&mut SafetensorsShardReader, EngError> {
         let shard_name = self
             .index
             .shard_for_tensor(name)
@@ -533,7 +533,7 @@ impl NemotronLoader {
         match self.shards.entry(shard_name.to_owned()) {
             Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => {
-                let shard = NemotronShardReader::open(self.directory.join(shard_name))?;
+                let shard = SafetensorsShardReader::open(self.directory.join(shard_name))?;
                 Ok(entry.insert(shard))
             }
         }
@@ -557,7 +557,7 @@ fn to_usize(value: u32) -> Result<usize, EngError> {
 }
 
 fn projection_ranges(
-    reader: &NemotronShardReader,
+    reader: &SafetensorsShardReader,
     base: &str,
     rows: usize,
     columns: usize,
@@ -588,7 +588,7 @@ fn projection_ranges(
     })
 }
 
-fn tensor_shape(metadata: &NemotronShardTensor) -> Result<Vec<u32>, EngError> {
+fn tensor_shape(metadata: &SafetensorsShardTensor) -> Result<Vec<u32>, EngError> {
     metadata
         .shape()
         .iter()
