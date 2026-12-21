@@ -327,3 +327,263 @@ fn a_compact_device_that_returns_none_is_refused_and_poisons() {
     driver.device.compact_none = false;
     driver.compact_row(3, 1, SAMPLER_VOCAB).unwrap().unwrap();
 }
+
+#[cfg(feature = "native-cuda")]
+#[test]
+fn flash_device_step_defers_health_drain_and_wires_shortlist_and_masked_hooks() {
+    use std::cell::{Cell, RefCell};
+
+    use crate::family::kv_disk::RecurrenceDescriptor;
+    use crate::family::qwen::flash_next::cuda::driver::{
+        FlashDeviceStep, FlashStateDevice, StartSink, StateIo, StateSlot, TokenDevice, TokenDriver,
+        TokenFeeds, TokenFeedsFork,
+    };
+    use crate::family::sampler::SamplingParams;
+    use crate::family::scoring::CompactRow;
+    use crate::family::step::snapshot::SnapshotShape;
+    use crate::family::step::stepper::DeviceStep;
+    use crate::tokenizer::LogitBitmask;
+
+    #[derive(Default)]
+    struct ForkFeeds(FakeFeeds);
+    impl TokenFeeds for ForkFeeds {
+        fn begin(&mut self, token: u32) -> Result<super::StartVectors, EngError> {
+            self.0.begin(token)
+        }
+        fn ple_update(&mut self, token: u32, stream: &[f32]) -> Result<Vec<f32>, EngError> {
+            self.0.ple_update(token, stream)
+        }
+        fn reset(&mut self) {
+            self.0.reset();
+        }
+    }
+    impl TokenFeedsFork for ForkFeeds {
+        fn fork_fresh(&self) -> Self {
+            Self::default()
+        }
+    }
+
+    struct StateFake {
+        inner: FakeDevice,
+        shortlist_res: RefCell<Option<Result<Option<u32>, EngError>>>,
+        health_calls: Cell<usize>,
+        health_err: Cell<bool>,
+        poisoned: Cell<bool>,
+    }
+
+    impl crate::family::mem::accounting_report::AccountingOwner for StateFake {}
+    impl StartSink for StateFake {
+        fn write_step_params(&mut self, token: i32, pos: i32) -> Result<(), EngError> {
+            self.inner.write_step_params(token, pos)
+        }
+        fn write_stream(&mut self, stream: &[f32]) -> Result<(), EngError> {
+            self.inner.write_stream(stream)
+        }
+        fn write_ple_embedding(&mut self, emb: &[f32]) -> Result<(), EngError> {
+            self.inner.write_ple_embedding(emb)
+        }
+    }
+    impl TokenDevice for StateFake {
+        fn begin_token(&mut self) -> Result<(), EngError> {
+            self.inner.begin_token()
+        }
+        fn layers(&mut self, r: std::ops::Range<usize>, p: usize) -> Result<(), EngError> {
+            self.inner.layers(r, p)
+        }
+        fn read_stream(&mut self) -> Result<Vec<f32>, EngError> {
+            self.inner.read_stream()
+        }
+        fn write_stream_back(&mut self, s: &[f32]) -> Result<(), EngError> {
+            self.inner.write_stream_back(s)
+        }
+        fn head(&mut self) -> Result<(), EngError> {
+            self.inner.head()
+        }
+        fn read_logits(&mut self) -> Result<Vec<f32>, EngError> {
+            self.inner.read_logits()
+        }
+        fn compact_vocab(&self) -> Option<usize> {
+            self.inner.compact_vocab()
+        }
+        fn compact_row(&mut self, s: u32, v: usize) -> Result<Option<CompactRow>, EngError> {
+            self.inner.compact_row(s, v)
+        }
+        fn takes_shortlist(&self) -> bool {
+            true
+        }
+        fn shortlist_token(&self, _: &mut Sampler, _: usize) -> Result<Option<u32>, EngError> {
+            self.shortlist_res
+                .borrow_mut()
+                .take()
+                .unwrap_or(Ok(Some(2)))
+        }
+        fn shortlist_token_masked(
+            &self,
+            _: &mut Sampler,
+            _: &LogitBitmask,
+            _: usize,
+        ) -> Result<Option<u32>, EngError> {
+            self.shortlist_res
+                .borrow_mut()
+                .take()
+                .unwrap_or(Ok(Some(4)))
+        }
+        fn finish_resident_head(&self) -> Result<(), EngError> {
+            self.health_calls.set(self.health_calls.get() + 1);
+            if self.health_err.replace(false) {
+                self.poisoned.set(true);
+                return Err(EngError::ModelOutput("status fault".to_owned()));
+            }
+            Ok(())
+        }
+        fn check_health(&mut self) -> Result<(), EngError> {
+            self.inner.check_health()
+        }
+        fn reset(&mut self) -> Result<(), EngError> {
+            self.poisoned.set(false);
+            self.inner.reset()
+        }
+    }
+    impl StateIo for StateFake {
+        fn read_fixed_state(&self) -> Result<Vec<(StateSlot, Vec<u8>)>, EngError> {
+            Ok(vec![])
+        }
+        fn fixed_state_bytes(&self) -> u64 {
+            0
+        }
+        fn write_fixed_state(&mut self, _: &[(StateSlot, Vec<u8>)]) -> Result<(), EngError> {
+            Ok(())
+        }
+        fn device_snapshot_shape(&self, _: usize) -> Option<Result<SnapshotShape, EngError>> {
+            Some(Ok(SnapshotShape {
+                recurrent_kind: None,
+                ring: None,
+                record: None,
+                extra_fixed: None,
+                visits: vec![],
+                visit_transforms: vec![],
+                position_encoding: None,
+                recurrence: RecurrenceDescriptor::stock(),
+            }))
+        }
+    }
+    impl FlashStateDevice for StateFake {
+        type StatePart = ();
+        fn new_state_part(&mut self) -> Result<(), EngError> {
+            Ok(())
+        }
+        fn swap_state_part(&mut self, _: &mut ()) {}
+        fn state_bytes(&self) -> u64 {
+            0
+        }
+        fn embedding_rows(&self) -> usize {
+            SAMPLER_VOCAB
+        }
+        fn state_is_poisoned(&self) -> bool {
+            self.poisoned.get()
+        }
+        fn sync_stream(&self) -> Result<(), EngError> {
+            Ok(())
+        }
+    }
+
+    let inner = FakeDevice {
+        compact: true,
+        ..FakeDevice::default()
+    };
+    let dev = StateFake {
+        inner,
+        shortlist_res: RefCell::new(None),
+        health_calls: Cell::new(0),
+        health_err: Cell::new(false),
+        poisoned: Cell::new(false),
+    };
+    let driver = TokenDriver::new(dev, ForkFeeds::default(), shape()).unwrap();
+    let mut step = FlashDeviceStep::new(driver).unwrap();
+    assert!(step.takes_shortlist());
+    assert!(step.takes_masked_shortlist());
+
+    // compact_row already drained inline health, so after_decode_sync is a no-op.
+    step.compact_row(1, 2, 0, SAMPLER_VOCAB).unwrap().unwrap();
+    step.after_decode_sync().unwrap();
+    assert_eq!(step.driver.device().health_calls.get(), 0);
+
+    // Full-row logits fallback still executes read_logits + inline health.
+    let _ = step.logits(1, 1).unwrap();
+    assert!(
+        step.driver
+            .device()
+            .inner
+            .log
+            .iter()
+            .any(|line| line == "read_logits")
+    );
+    assert_eq!(step.driver.device().health_calls.get(), 0);
+
+    // decode_to_logits defers health drain until sample_from_logits runs.
+    let mut s = Sampler::new(SamplingParams::new(0.8, 0.9, 4).unwrap(), 1);
+    step.decode_to_logits(1, 2).unwrap();
+    assert_eq!(step.driver.device().health_calls.get(), 0);
+    assert_eq!(step.sample_from_logits(&mut s, SAMPLER_VOCAB).unwrap(), 2);
+    assert_eq!(step.driver.device().health_calls.get(), 1);
+
+    // Masked shortlist rejects vocab > SAMPLER_VOCAB and drains pending health; happy path returns 4.
+    let mask = LogitBitmask::all_allowed(SAMPLER_VOCAB);
+    step.decode_to_logits(2, 3).unwrap();
+    assert!(matches!(
+        step.sample_from_logits_masked(&mut s, &mask, SAMPLER_VOCAB + 1),
+        Err(EngError::BadRequest(_))
+    ));
+    assert_eq!(step.driver.device().health_calls.get(), 2);
+    step.decode_to_logits(2, 3).unwrap();
+    assert_eq!(
+        step.sample_from_logits_masked(&mut s, &mask, SAMPLER_VOCAB)
+            .unwrap(),
+        4
+    );
+    assert_eq!(step.driver.device().health_calls.get(), 3);
+
+    // Unmasked shortlist rejects sampler_vocab == 0 and drains pending health.
+    step.decode_to_logits(2, 3).unwrap();
+    assert!(matches!(
+        step.sample_from_logits(&mut s, 0),
+        Err(EngError::BadRequest(_))
+    ));
+    assert_eq!(step.driver.device().health_calls.get(), 4);
+
+    // Shortlist Ok(None) and Err still run finish_resident_head once.
+    step.decode_to_logits(2, 4).unwrap();
+    *step.driver.device().shortlist_res.borrow_mut() = Some(Ok(None));
+    assert!(matches!(
+        step.sample_from_logits(&mut s, SAMPLER_VOCAB),
+        Err(EngError::BadRequest(_))
+    ));
+    assert_eq!(step.driver.device().health_calls.get(), 5);
+
+    step.decode_to_logits(2, 5).unwrap();
+    *step.driver.device().shortlist_res.borrow_mut() = Some(Err(EngError::Backend {
+        operation: "fake",
+        message: "boom".to_owned(),
+    }));
+    assert!(
+        step.sample_from_logits_masked(&mut s, &mask, SAMPLER_VOCAB)
+            .is_err()
+    );
+    assert_eq!(step.driver.device().health_calls.get(), 6);
+
+    // Health error poisons device; next call mirrors poisoned flag without draining health.
+    step.decode_to_logits(2, 5).unwrap();
+    step.driver.device().health_err.set(true);
+    assert!(matches!(
+        step.sample_from_logits(&mut s, SAMPLER_VOCAB),
+        Err(EngError::ModelOutput(_))
+    ));
+    assert_eq!(step.driver.device().health_calls.get(), 7);
+    assert!(step.driver.device().state_is_poisoned());
+    assert!(matches!(
+        step.decode_to_logits(2, 5),
+        Err(EngError::BadRequest(_))
+    ));
+    step.after_decode_sync().unwrap();
+    assert_eq!(step.driver.device().health_calls.get(), 7);
+}

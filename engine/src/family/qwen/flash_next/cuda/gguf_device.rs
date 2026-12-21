@@ -349,7 +349,7 @@ impl TokenDevice for GgufDevice {
     }
 
     fn shortlist_token(
-        &mut self,
+        &self,
         sampler: &mut crate::family::sampler::Sampler,
         sampler_vocab: usize,
     ) -> Result<Option<u32>, EngError> {
@@ -361,7 +361,7 @@ impl TokenDevice for GgufDevice {
     }
 
     fn shortlist_token_masked(
-        &mut self,
+        &self,
         sampler: &mut crate::family::sampler::Sampler,
         bitmask: &crate::tokenizer::lazy_grammar::LogitBitmask,
         sampler_vocab: usize,
@@ -373,6 +373,14 @@ impl TokenDevice for GgufDevice {
             .map(Some)
     }
 
+    fn finish_resident_head(&self) -> Result<(), EngError> {
+        let done = self.owner.step().step.finish_token();
+        let _ = self
+            .clock
+            .close(&self.owner.step().step.stream, Phases::End.index(), 0);
+        done
+    }
+
     fn check_health(&mut self) -> Result<(), EngError> {
         let ctx = &self.ctx;
         if let Some(line) = self.marks.sample("decode", std::time::Instant::now(), || {
@@ -380,11 +388,7 @@ impl TokenDevice for GgufDevice {
         }) {
             eprintln!("flash-next gguf: {line}");
         }
-        let done = self.owner.step().step.finish_token();
-        let _ = self
-            .clock
-            .close(&self.owner.step().step.stream, Phases::End.index(), 0);
-        done
+        self.finish_resident_head()
     }
 
     fn reset(&mut self) -> Result<(), EngError> {

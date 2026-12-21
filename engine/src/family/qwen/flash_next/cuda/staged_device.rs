@@ -372,7 +372,7 @@ impl TokenDevice for GgufCardDevice<'_> {
     }
 
     fn shortlist_token(
-        &mut self,
+        &self,
         sampler: &mut crate::family::sampler::Sampler,
         sampler_vocab: usize,
     ) -> Result<Option<u32>, EngError> {
@@ -383,7 +383,7 @@ impl TokenDevice for GgufCardDevice<'_> {
     }
 
     fn shortlist_token_masked(
-        &mut self,
+        &self,
         sampler: &mut crate::family::sampler::Sampler,
         bitmask: &crate::tokenizer::lazy_grammar::LogitBitmask,
         sampler_vocab: usize,
@@ -394,13 +394,17 @@ impl TokenDevice for GgufCardDevice<'_> {
             .map(Some)
     }
 
-    /// Drains the token's work and refuses a nonzero status word or arithmetic flag (the step
-    /// poisons itself, and the driver poisons with it).
-    fn check_health(&mut self) -> Result<(), EngError> {
+    fn finish_resident_head(&self) -> Result<(), EngError> {
         let done = self.step.step().finish_token();
         let step = self.step.step();
         let _ = step.clock.close(&step.stream, Phases::End.index(), 0);
         done
+    }
+
+    /// Drains the token's work and refuses a nonzero status word or arithmetic flag (the step
+    /// poisons itself, and the driver poisons with it).
+    fn check_health(&mut self) -> Result<(), EngError> {
+        self.finish_resident_head()
     }
 
     fn reset(&mut self) -> Result<(), EngError> {

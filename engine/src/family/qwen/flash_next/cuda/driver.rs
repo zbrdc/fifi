@@ -390,6 +390,9 @@ enum HeadRequest<'a> {
         sampler_vocab: usize,
     },
     Greedy(usize),
+    /// Leaves the logits row resident in `Slot::Logits` without downloading or checking health
+    /// until the caller runs shortlist sampling or `after_decode_sync`.
+    Resident,
     Shortlist {
         sampler: &'a mut crate::family::sampler::Sampler,
         sampler_vocab: usize,
@@ -463,7 +466,7 @@ pub(in super::super) trait TokenDevice: StartSink + Owner {
     }
     /// Draws from the device logits row via shared `sample_shortlist_range` (176–240 B readback).
     fn shortlist_token(
-        &mut self,
+        &self,
         _sampler: &mut crate::family::sampler::Sampler,
         _sampler_vocab: usize,
     ) -> Result<Option<u32>> {
@@ -471,12 +474,16 @@ pub(in super::super) trait TokenDevice: StartSink + Owner {
     }
     /// Draws from the device logits row under `bitmask` via shared `sample_shortlist_masked_range`.
     fn shortlist_token_masked(
-        &mut self,
+        &self,
         _sampler: &mut crate::family::sampler::Sampler,
         _bitmask: &crate::tokenizer::lazy_grammar::LogitBitmask,
         _sampler_vocab: usize,
     ) -> Result<Option<u32>> {
         Ok(None)
+    }
+    /// Drains and validates token health after a [`HeadRequest::Resident`] step without `&mut self`.
+    fn finish_resident_head(&self) -> Result<()> {
+        Ok(())
     }
     /// Reads the status word and the arithmetic flag; refuses a token that set either.
     fn check_health(&mut self) -> Result<()>;
@@ -770,9 +777,16 @@ impl<D: TokenDevice, F: TokenFeeds> TokenDriver<D, F> {
         self.times.ple_write = lap();
         self.device.layers(shape.ple_layer..shape.layers, pos)?;
         self.times.layers_after = lap();
-        let is_greedy = matches!(head, HeadRequest::Greedy(_));
+        let skip_health = matches!(head, HeadRequest::Greedy(_) | HeadRequest::Resident);
         let output = match head {
             HeadRequest::None => HeadResult::None,
+            HeadRequest::Resident => {
+                self.device.mark(Phases::Head.index())?;
+                self.device.head()?;
+                self.device.mark(Phases::Logits.index())?;
+                self.times.head = lap();
+                HeadResult::None
+            }
             HeadRequest::Logits => {
                 self.device.mark(Phases::Head.index())?;
                 self.device.head()?;
@@ -850,9 +864,9 @@ impl<D: TokenDevice, F: TokenFeeds> TokenDriver<D, F> {
                 HeadResult::Token(id)
             }
         };
-        // `argmax` is the last kernel writing `params.status`, and its 8-byte `ResultPair`
-        // already carried and validated that status on the same stream wait.
-        if !is_greedy {
+        // `argmax` validates `params.status` via its 8-byte `ResultPair`; `Resident` defers
+        // health drain to `after_decode_sync` / `sample_from_logits[_masked]`.
+        if !skip_health {
             self.device.mark(Phases::Health.index())?;
             self.device.check_health()?;
             self.times.health = lap();
@@ -1075,6 +1089,8 @@ where
     driver: TokenDriver<D, F>,
     shape: SnapshotShape,
     slot_tags: std::cell::RefCell<Vec<StateSlot>>,
+    /// True after `decode_to_logits` queues `HeadRequest::Resident` until drained.
+    pending_health: std::cell::Cell<bool>,
 }
 
 #[cfg(feature = "native-cuda")]
@@ -1097,6 +1113,7 @@ where
             driver,
             shape,
             slot_tags: std::cell::RefCell::new(Vec::new()),
+            pending_health: std::cell::Cell::new(false),
         })
     }
 
@@ -1104,6 +1121,34 @@ where
     fn at_position(&mut self, pos: usize) {
         self.driver.pos = pos;
         self.driver.poisoned = self.driver.device.state_is_poisoned();
+    }
+
+    fn drain_health(&self) -> Result<()> {
+        if self.pending_health.replace(false) {
+            self.driver.device.finish_resident_head()
+        } else {
+            Ok(())
+        }
+    }
+
+    fn draw_resident(
+        &self,
+        sampler_vocab: usize,
+        missing_msg: &str,
+        draw: impl FnOnce(&D) -> Result<Option<u32>>,
+    ) -> Result<u32> {
+        let max_vocab = self.driver.shape.start.sampler_vocab;
+        if sampler_vocab == 0 || sampler_vocab > max_vocab {
+            let _ = self.drain_health();
+            return Err(EngError::BadRequest(format!(
+                "shortlist: sampler_vocab {sampler_vocab} is outside 1..={max_vocab}"
+            )));
+        }
+        let res = draw(&self.driver.device);
+        let post = self.drain_health();
+        let id = res?.ok_or_else(|| EngError::BadRequest(missing_msg.to_string()))?;
+        post?;
+        Ok(id)
     }
 }
 
@@ -1164,11 +1209,57 @@ where
         self.driver.greedy_token(token, sampler_vocab)
     }
 
+    fn decode_to_logits(&mut self, token: u32, pos: usize) -> Result<()> {
+        self.at_position(pos);
+        let res = self.driver.run_token(token, HeadRequest::Resident);
+        self.pending_health.set(res.is_ok());
+        res.map(|_| ())
+    }
+
+    fn after_decode_sync(&self) -> Result<()> {
+        self.drain_health()
+    }
+
+    fn takes_shortlist(&self) -> bool {
+        self.driver.device.takes_shortlist()
+    }
+
+    fn sample_from_logits(
+        &self,
+        sampler: &mut crate::family::sampler::Sampler,
+        sampler_vocab: usize,
+    ) -> Result<u32> {
+        self.draw_resident(
+            sampler_vocab,
+            "sample: the Flash-Next device returned no shortlist token",
+            |dev| dev.shortlist_token(sampler, sampler_vocab),
+        )
+    }
+
+    fn takes_masked_shortlist(&self) -> bool {
+        self.driver.device.takes_shortlist()
+    }
+
+    fn sample_from_logits_masked(
+        &self,
+        sampler: &mut crate::family::sampler::Sampler,
+        bitmask: &crate::tokenizer::lazy_grammar::LogitBitmask,
+        sampler_vocab: usize,
+    ) -> Result<u32> {
+        self.draw_resident(
+            sampler_vocab,
+            "sample: the Flash-Next device returned no masked shortlist token",
+            |dev| dev.shortlist_token_masked(sampler, bitmask, sampler_vocab),
+        )
+    }
+
     fn reset(&mut self) -> Result<()> {
+        self.pending_health.set(false);
         TokenStepper::reset(&mut self.driver)
     }
 
     fn reset_running(&mut self) -> Result<()> {
+        self.pending_health.set(false);
         TokenStepper::reset(&mut self.driver)
     }
 
@@ -1299,6 +1390,7 @@ where
     }
 
     fn swap_part(&mut self, part: &mut Self::Part) {
+        self.pending_health.set(false);
         self.driver.device.swap_state_part(&mut part.state);
         std::mem::swap(&mut self.driver.feeds, &mut part.feeds);
         std::mem::swap(self.slot_tags.get_mut(), &mut part.slot_tags);
