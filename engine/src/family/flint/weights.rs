@@ -436,11 +436,7 @@ impl FlintCheckpoint {
             .len()
             .checked_mul(row_bytes)
             .ok_or_else(|| invalid("Flint packed staging byte count overflows"))?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(len)
-            .map_err(|_| EngError::MemoryPlan("Flint packed staging allocation failed".into()))?;
-        bytes.resize(len, 0);
+        let mut bytes = crate::family::kv_disk::alloc_zeroed_bytes("Flint packed staging", len)?;
         for (&id, row) in ids.iter().zip(bytes.chunks_exact_mut(row_bytes)) {
             self.weights.read_slice_into(name, id, row)?;
         }

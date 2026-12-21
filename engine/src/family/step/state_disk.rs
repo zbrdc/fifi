@@ -2544,11 +2544,13 @@ impl RowStreamingReassembler {
         positions: usize,
     ) -> Result<Self, EngError> {
         let (total_bytes, fixed_bytes, planes) = plan_snapshot_slab(shape, positions)?;
+        let fixed_buf =
+            crate::family::kv_disk::alloc_zeroed_bytes("streaming fixed state", fixed_bytes)?;
         Ok(Self {
             positions,
             total_bytes,
             fixed_bytes,
-            fixed_buf: vec![0u8; fixed_bytes],
+            fixed_buf,
             planes,
             covered: std::collections::BTreeMap::new(),
             pending_rows: std::collections::BTreeMap::new(),
