@@ -2863,6 +2863,18 @@ impl GpuKvBlockPool {
         fed: usize,
         out: &mut [u8],
     ) -> Result<usize, EngError> {
+        self.read_layer_snapshot_with(&mut DirectSink { stream, out }, layer, seq, fed)
+    }
+
+    /// [`Self::read_layer_snapshot`] with each contiguous run handed to `sink`, which copies it
+    /// into host memory either at once or through a staged copy.
+    pub(crate) fn read_layer_snapshot_with<'a>(
+        &'a self,
+        sink: &mut impl SnapshotSink<'a>,
+        layer: usize,
+        seq: &GpuKvSequenceHandle,
+        fed: usize,
+    ) -> Result<usize, EngError> {
         let slab = self.layers.get(layer).ok_or_else(|| {
             EngError::BadRequest(format!("gpu_kv_pool: layer {layer} out of range"))
         })?;
@@ -2902,12 +2914,6 @@ impl GpuKvBlockPool {
             .ok_or_else(|| {
                 EngError::BadRequest("gpu_kv_pool: snapshot byte length overflows".into())
             })?;
-        if out.len() < expected_bytes {
-            return Err(EngError::BadRequest(format!(
-                "gpu_kv_pool: snapshot output len {} < expected {expected_bytes}",
-                out.len()
-            )));
-        }
         let mut at = 0usize;
         for (buf, is_scale, unit) in planes {
             for kv_head in 0..self.shape.n_kv_head {
@@ -2931,11 +2937,16 @@ impl GpuKvBlockPool {
                         run_bytes += blk_len * unit;
                         run_end += 1;
                     }
-                    buf.read_at(stream, src_off, &mut out[at..at + run_bytes])?;
+                    sink.device_run(buf, src_off, at, run_bytes)?;
                     at += run_bytes;
                     b = run_end;
                 }
             }
+        }
+        if at != expected_bytes {
+            return Err(EngError::Checkpoint(format!(
+                "gpu_kv_pool: snapshot read {at} B, expected {expected_bytes} B"
+            )));
         }
         Ok(at)
     }
@@ -2950,6 +2961,24 @@ impl GpuKvBlockPool {
         seq: &GpuKvSequenceHandle,
         fed: usize,
         out: &mut [u8],
+        read_cold: impl FnMut(usize) -> Result<Vec<u8>, EngError>,
+    ) -> Result<usize, EngError> {
+        self.read_layer_snapshot_tiered_with(
+            &mut DirectSink { stream, out },
+            layer,
+            seq,
+            fed,
+            read_cold,
+        )
+    }
+
+    /// [`Self::read_layer_snapshot_tiered`] with each contiguous run handed to `sink`.
+    pub(crate) fn read_layer_snapshot_tiered_with<'a>(
+        &'a self,
+        sink: &mut impl SnapshotSink<'a>,
+        layer: usize,
+        seq: &GpuKvSequenceHandle,
+        fed: usize,
         mut read_cold: impl FnMut(usize) -> Result<Vec<u8>, EngError>,
     ) -> Result<usize, EngError> {
         if fed == 0 {
@@ -2968,7 +2997,7 @@ impl GpuKvBlockPool {
             .take(need_blocks)
             .all(|&p| p != NULL_BLOCK)
         {
-            return self.read_layer_snapshot(stream, layer, seq, fed, out);
+            return self.read_layer_snapshot_with(sink, layer, seq, fed);
         }
         let slab = self.layers.get(layer).ok_or_else(|| {
             EngError::BadRequest(format!("gpu_kv_pool: layer {layer} out of range"))
@@ -3000,10 +3029,10 @@ impl GpuKvBlockPool {
                         let src_off =
                             self.shape
                                 .plane_block_byte_offset(is_scale, kv_head, phys as usize);
-                        buf.read_at(stream, src_off, &mut out[at..at + bytes])?;
+                        sink.device_run(buf, src_off, at, bytes)?;
                     } else {
                         let cold = &cold_map[&b];
-                        out[at..at + bytes].copy_from_slice(&cold[head_off..head_off + bytes]);
+                        sink.host_run(&cold[head_off..head_off + bytes], at)?;
                     }
                     at += bytes;
                 }
@@ -4254,4 +4283,54 @@ impl ActiveHostKvStagePool {
         }
         pool.pool.release_all(&all_blocks)
     }
+}
+
+/// Where a snapshot read puts one contiguous run at host offset `dst`: `bytes` device bytes at
+/// `src_off` of `buf`, or bytes that are already in host memory (an evicted block).
+pub(crate) trait SnapshotSink<'a> {
+    fn device_run(
+        &mut self,
+        buf: &'a DeviceBuffer,
+        src_off: usize,
+        dst: usize,
+        bytes: usize,
+    ) -> Result<(), EngError>;
+    fn host_run(&mut self, bytes: &[u8], dst: usize) -> Result<(), EngError>;
+}
+
+/// [`SnapshotSink`] of the plain reads: every run is read into `out` at once, so each call
+/// returns only when its bytes are in host memory.
+struct DirectSink<'a> {
+    stream: &'a DeviceStream,
+    out: &'a mut [u8],
+}
+
+impl<'a> SnapshotSink<'a> for DirectSink<'_> {
+    fn device_run(
+        &mut self,
+        buf: &'a DeviceBuffer,
+        src_off: usize,
+        dst: usize,
+        bytes: usize,
+    ) -> Result<(), EngError> {
+        buf.read_at(self.stream, src_off, run_slice(self.out, dst, bytes)?)
+    }
+
+    fn host_run(&mut self, bytes: &[u8], dst: usize) -> Result<(), EngError> {
+        run_slice(self.out, dst, bytes.len())?.copy_from_slice(bytes);
+        Ok(())
+    }
+}
+
+/// The part of a snapshot `out` that receives a run of `len` bytes at `dst`.
+pub(crate) fn run_slice(out: &mut [u8], dst: usize, len: usize) -> Result<&mut [u8], EngError> {
+    let end = dst.checked_add(len).ok_or_else(|| {
+        EngError::BadRequest("gpu_kv_pool: snapshot byte length overflows".into())
+    })?;
+    let out_len = out.len();
+    out.get_mut(dst..end).ok_or_else(|| {
+        EngError::BadRequest(format!(
+            "gpu_kv_pool: snapshot output len {out_len} < expected {end}"
+        ))
+    })
 }
