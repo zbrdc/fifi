@@ -11,9 +11,11 @@ use crate::EngError;
 use crate::family::decode_step::draw::DrawBuffers;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 use crate::kernels::cuda::{
-    CudaContext, DeviceBuffer,
+    CudaContext, DeviceBuffer, DeviceRange, DeviceStream,
     resident::{
-        multi_row::{ROW_RECORD_BYTES, STATE_TABLE_ENTRY_BYTES},
+        multi_row::{
+            KvRow, KvRows, LayerTableCache, ROW_RECORD_BYTES, STATE_TABLE_ENTRY_BYTES, StateRows,
+        },
         shortlist,
     },
 };
@@ -66,11 +68,13 @@ pub(crate) struct WindowScratch {
     pub(crate) head_rows: usize,
     pub(crate) logits: DeviceBuffer,
     pub(crate) draw: DrawBuffers,
-    pub(crate) kv_tables: DeviceBuffer,
+    kv_tables: DeviceBuffer,
+    kv_table_cache: std::cell::RefCell<LayerTableCache>,
     /// Lazily allocated persistent packed KV slot-table buffer (`attn_layers * cap * 80 B`),
     /// sharing `WindowScratch` lifetime to eliminate per-step allocations and error-path UAF.
     pub(crate) packed_kv_tables: std::cell::RefCell<Option<DeviceBuffer>>,
-    pub(crate) state_tables: DeviceBuffer,
+    state_tables: DeviceBuffer,
+    state_table_cache: std::cell::RefCell<LayerTableCache>,
     pub(crate) status: DeviceBuffer,
 }
 
@@ -119,10 +123,36 @@ impl WindowScratch {
             logits,
             draw,
             kv_tables,
+            kv_table_cache: std::cell::RefCell::new(LayerTableCache::default()),
             packed_kv_tables: std::cell::RefCell::new(None),
             state_tables,
+            state_table_cache: std::cell::RefCell::new(LayerTableCache::default()),
             status,
         })
+    }
+
+    /// Builds or reuses cached device state pointer tables in `self.state_tables`, skipping
+    /// `O(m^2)` disjointness re-checks and H2D upload when steady-state addresses match.
+    pub(crate) fn state_rows_layers<'b>(
+        &'b self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        layers: &[Vec<DeviceRange<'b>>],
+    ) -> Result<Vec<StateRows<'b>>, EngError> {
+        let mut cache = self.state_table_cache.borrow_mut();
+        ctx.state_rows_layers_cached(stream, &self.state_tables, &mut cache, layers)
+    }
+
+    /// Builds or reuses cached device KV pointer tables in `self.kv_tables`, skipping
+    /// `O(m^2)` disjointness re-checks and H2D upload when steady-state addresses match.
+    pub(crate) fn kv_rows_layers<'b>(
+        &'b self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        layers: &[Vec<KvRow<'b>>],
+    ) -> Result<Vec<KvRows<'b>>, EngError> {
+        let mut cache = self.kv_table_cache.borrow_mut();
+        ctx.kv_rows_layers_cached(stream, &self.kv_tables, &mut cache, layers)
     }
 
     /// Lazily allocates (or grows if reused across a larger `attn_layers` count) persistent packed

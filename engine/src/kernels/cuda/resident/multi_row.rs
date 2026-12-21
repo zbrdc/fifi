@@ -146,6 +146,63 @@ impl KvRows<'_> {
     }
 }
 
+/// Reusable host shadow for [`CudaContext::state_rows_layers_cached`] and
+/// [`CudaContext::kv_rows_layers_cached`]. Skips per-step `O(m^2)` disjointness re-checks and
+/// H2D uploads whenever the target table buffer, stream, serialized addresses, and range lengths
+/// match the previous upload.
+///
+/// The caller keeps exclusive ownership of the paired `table: &DeviceBuffer` (nothing else may
+/// write into it between calls). Any validation or enqueue error clears the shadow.
+#[derive(Default)]
+pub(crate) struct LayerTableCache {
+    stream_id: u64,
+    table_addr: u64,
+    table_bytes: usize,
+    prev_bytes: Vec<u8>,
+    cur_bytes: Vec<u8>,
+    prev_lens: Vec<usize>,
+    cur_lens: Vec<usize>,
+    prev_spans: Vec<(usize, usize)>,
+    spans: Vec<(usize, usize)>,
+}
+
+impl LayerTableCache {
+    fn clear(&mut self) {
+        self.stream_id = 0;
+        self.table_addr = 0;
+        self.table_bytes = 0;
+        self.prev_bytes.clear();
+        self.prev_lens.clear();
+        self.prev_spans.clear();
+        self.spans.clear();
+    }
+
+    fn begin(&mut self) {
+        self.cur_bytes.clear();
+        self.cur_lens.clear();
+        self.spans.clear();
+    }
+
+    fn is_hit(&self, stream_id: u64, table_addr: u64, table_bytes: usize) -> bool {
+        !self.prev_bytes.is_empty()
+            && self.stream_id == stream_id
+            && self.table_addr == table_addr
+            && self.table_bytes == table_bytes
+            && self.cur_bytes == self.prev_bytes
+            && self.cur_lens == self.prev_lens
+            && self.spans == self.prev_spans
+    }
+
+    fn commit(&mut self, stream_id: u64, table_addr: u64, table_bytes: usize) {
+        self.stream_id = stream_id;
+        self.table_addr = table_addr;
+        self.table_bytes = table_bytes;
+        std::mem::swap(&mut self.prev_bytes, &mut self.cur_bytes);
+        std::mem::swap(&mut self.prev_lens, &mut self.cur_lens);
+        self.prev_spans.clone_from(&self.spans);
+    }
+}
+
 impl CudaContext {
     /// Writes the table of `ranges`, one state range per row. Refused as `BadRequest` for no
     /// rows, more than 256, a range that is not 4-byte aligned or that belongs to another context,
@@ -169,27 +226,62 @@ impl CudaContext {
         table: &'b DeviceBuffer,
         layers: &[Vec<DeviceRange<'b>>],
     ) -> Result<Vec<StateRows<'b>>, EngError> {
-        let mut bytes = Vec::new();
-        let mut spans = Vec::with_capacity(layers.len());
-        for ranges in layers {
-            let at = bytes.len();
-            bytes.extend_from_slice(&self.state_table_bytes(ranges)?);
-            spans.push((at, ranges.len() * STATE_ENTRY_BYTES));
-        }
-        if bytes.is_empty() {
-            return Ok(Vec::new());
-        }
-        table.write_at_enqueue(stream, 0, &bytes)?;
-        layers
-            .iter()
-            .zip(spans)
-            .map(|(ranges, (at, len))| {
-                Ok(StateRows {
-                    table: StateTable::Placed(table.range(at, len)?),
-                    ranges: ranges.clone(),
+        let mut scratch = LayerTableCache::default();
+        self.state_rows_layers_cached(stream, table, &mut scratch, layers)
+    }
+
+    /// Like [`Self::state_rows_layers`], reusing `cache` to skip per-layer `Vec` allocations,
+    /// `O(m^2)` disjointness re-checks, and the H2D DMA upload when the table contents, range
+    /// lengths, buffer address, and stream match the prior upload.
+    pub(crate) fn state_rows_layers_cached<'b>(
+        &self,
+        stream: &DeviceStream,
+        table: &'b DeviceBuffer,
+        cache: &mut LayerTableCache,
+        layers: &[Vec<DeviceRange<'b>>],
+    ) -> Result<Vec<StateRows<'b>>, EngError> {
+        let res = (|| -> Result<Vec<StateRows<'b>>, EngError> {
+            cache.begin();
+            for ranges in layers {
+                let at = cache.cur_bytes.len();
+                check_rows_count(ranges.len())?;
+                for range in ranges {
+                    require_fit("state", range, 4, 4)?;
+                    let addr = self.raw_range(range)?.address().addr() as u64;
+                    cache.cur_bytes.extend_from_slice(&addr.to_le_bytes());
+                    cache.cur_lens.push(range.bytes());
+                }
+                cache.spans.push((at, ranges.len() * STATE_ENTRY_BYTES));
+            }
+            if cache.cur_bytes.is_empty() {
+                return Ok(Vec::new());
+            }
+            let stream_id = stream.id();
+            let table_full = table.range(0, table.bytes())?;
+            let table_addr = self.raw_range(&table_full)?.address().addr() as u64;
+            let table_bytes = table.bytes();
+            if !cache.is_hit(stream_id, table_addr, table_bytes) {
+                for ranges in layers {
+                    check_state_ranges_apart(ranges)?;
+                }
+                table.write_at_enqueue(stream, 0, &cache.cur_bytes)?;
+                cache.commit(stream_id, table_addr, table_bytes);
+            }
+            layers
+                .iter()
+                .zip(cache.spans.iter().copied())
+                .map(|(ranges, (at, len))| {
+                    Ok(StateRows {
+                        table: StateTable::Placed(table.range(at, len)?),
+                        ranges: ranges.clone(),
+                    })
                 })
-            })
-            .collect()
+                .collect()
+        })();
+        if res.is_err() {
+            cache.clear();
+        }
+        res
     }
 
     fn state_table_bytes(&self, ranges: &[DeviceRange<'_>]) -> Result<Vec<u8>, EngError> {
@@ -200,15 +292,7 @@ impl CudaContext {
             bytes
                 .extend_from_slice(&(self.raw_range(range)?.address().addr() as u64).to_le_bytes());
         }
-        let claims: Vec<Claim<'_>> = ranges
-            .iter()
-            .map(|range| Claim::of("state", range, range.bytes()))
-            .collect();
-        for (i, claim) in claims.iter().enumerate() {
-            for other in &claims[i + 1..] {
-                require_apart(claim, other)?;
-            }
-        }
+        check_state_ranges_apart(ranges)?;
         Ok(bytes)
     }
 
@@ -234,33 +318,73 @@ impl CudaContext {
         table: &'b DeviceBuffer,
         layers: &[Vec<KvRow<'b>>],
     ) -> Result<Vec<KvRows<'b>>, EngError> {
-        let mut bytes = Vec::new();
-        let mut spans = Vec::with_capacity(layers.len());
-        for rows in layers {
-            let at = bytes.len();
-            bytes.extend_from_slice(&self.kv_table_bytes(rows)?);
-            spans.push((at, rows.len() * KV_ROW_BYTES));
-        }
-        if bytes.is_empty() {
-            return Err(rule("rows", "no layer has a row"));
-        }
-        table.write_at_enqueue(stream, 0, &bytes)?;
-        layers
-            .iter()
-            .zip(spans)
-            .map(|(rows, (at, len))| {
-                Ok(KvRows {
-                    table: KvTable::Placed(table.range(at, len)?),
-                    rows: rows.clone(),
+        let mut scratch = LayerTableCache::default();
+        self.kv_rows_layers_cached(stream, table, &mut scratch, layers)
+    }
+
+    /// Like [`Self::kv_rows_layers`], reusing `cache` to skip per-layer `Vec` allocations,
+    /// `O(m^2)` disjointness re-checks, and the H2D DMA upload when the table contents, range
+    /// lengths, buffer address, and stream match the prior upload.
+    pub(crate) fn kv_rows_layers_cached<'b>(
+        &self,
+        stream: &DeviceStream,
+        table: &'b DeviceBuffer,
+        cache: &mut LayerTableCache,
+        layers: &[Vec<KvRow<'b>>],
+    ) -> Result<Vec<KvRows<'b>>, EngError> {
+        let res = (|| -> Result<Vec<KvRows<'b>>, EngError> {
+            cache.begin();
+            for rows in layers {
+                let at = cache.cur_bytes.len();
+                self.append_kv_table_bytes(rows, &mut cache.cur_bytes, Some(&mut cache.cur_lens))?;
+                cache.spans.push((at, rows.len() * KV_ROW_BYTES));
+            }
+            if cache.cur_bytes.is_empty() {
+                return Err(rule("rows", "no layer has a row"));
+            }
+            let stream_id = stream.id();
+            let table_full = table.range(0, table.bytes())?;
+            let table_addr = self.raw_range(&table_full)?.address().addr() as u64;
+            let table_bytes = table.bytes();
+            if !cache.is_hit(stream_id, table_addr, table_bytes) {
+                for rows in layers {
+                    check_kv_rows_apart(rows)?;
+                }
+                table.write_at_enqueue(stream, 0, &cache.cur_bytes)?;
+                cache.commit(stream_id, table_addr, table_bytes);
+            }
+            layers
+                .iter()
+                .zip(cache.spans.iter().copied())
+                .map(|(rows, (at, len))| {
+                    Ok(KvRows {
+                        table: KvTable::Placed(table.range(at, len)?),
+                        rows: rows.clone(),
+                    })
                 })
-            })
-            .collect()
+                .collect()
+        })();
+        if res.is_err() {
+            cache.clear();
+        }
+        res
     }
 
     /// The device image of the records of `rows`, after every check of [`Self::kv_rows`].
     fn kv_table_bytes(&self, rows: &[KvRow<'_>]) -> Result<Vec<u8>, EngError> {
-        check_rows_count(rows.len())?;
         let mut bytes = Vec::with_capacity(rows.len() * KV_ROW_BYTES);
+        self.append_kv_table_bytes(rows, &mut bytes, None)?;
+        check_kv_rows_apart(rows)?;
+        Ok(bytes)
+    }
+
+    fn append_kv_table_bytes(
+        &self,
+        rows: &[KvRow<'_>],
+        bytes: &mut Vec<u8>,
+        mut lens: Option<&mut Vec<usize>>,
+    ) -> Result<(), EngError> {
+        check_rows_count(rows.len())?;
         for row in rows {
             let addr = |range: &DeviceRange<'_>, align: usize, name: &str| {
                 if !range.offset().is_multiple_of(align) {
@@ -295,30 +419,56 @@ impl CudaContext {
             {
                 bytes.extend_from_slice(&word.to_le_bytes());
             }
-        }
-        // Two rows never share a step block (its status word is written by each), and no step
-        // block shares a byte with any plane named by the table.
-        let steps: Vec<Claim<'_>> = rows
-            .iter()
-            .map(|row| Claim::of("step", &row.step, STEP_BYTES))
-            .collect();
-        for (i, step) in steps.iter().enumerate() {
-            for other in &steps[i + 1..] {
-                require_apart(step, other)?;
-            }
-            for row in rows {
-                for (name, plane) in [
-                    ("k_codes", &row.k_codes),
-                    ("k_scales", &row.k_scales),
-                    ("v_codes", &row.v_codes),
-                    ("v_scales", &row.v_scales),
-                ] {
-                    require_apart(step, &Claim::of(name, plane, plane.bytes()))?;
-                }
+            if let Some(lens) = lens.as_deref_mut() {
+                lens.extend_from_slice(&[
+                    row.k_codes.bytes(),
+                    row.k_scales.bytes(),
+                    row.v_codes.bytes(),
+                    row.v_scales.bytes(),
+                    row.step.bytes(),
+                ]);
             }
         }
-        Ok(bytes)
+        Ok(())
     }
+}
+
+fn check_state_ranges_apart(ranges: &[DeviceRange<'_>]) -> Result<(), EngError> {
+    let claims: Vec<Claim<'_>> = ranges
+        .iter()
+        .map(|range| Claim::of("state", range, range.bytes()))
+        .collect();
+    for (i, claim) in claims.iter().enumerate() {
+        for other in &claims[i + 1..] {
+            require_apart(claim, other)?;
+        }
+    }
+    Ok(())
+}
+
+// Two rows never share a step block (its status word is written by each), and no step block
+// shares a byte with any plane named by the table.
+fn check_kv_rows_apart(rows: &[KvRow<'_>]) -> Result<(), EngError> {
+    let steps: Vec<Claim<'_>> = rows
+        .iter()
+        .map(|row| Claim::of("step", &row.step, STEP_BYTES))
+        .collect();
+    for (i, step) in steps.iter().enumerate() {
+        for other in &steps[i + 1..] {
+            require_apart(step, other)?;
+        }
+        for row in rows {
+            for (name, plane) in [
+                ("k_codes", &row.k_codes),
+                ("k_scales", &row.k_scales),
+                ("v_codes", &row.v_codes),
+                ("v_scales", &row.v_scales),
+            ] {
+                require_apart(step, &Claim::of(name, plane, plane.bytes()))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The geometry the planes of every row of a call must hold, and the check that they do.
@@ -1139,5 +1289,57 @@ impl CudaContext {
         self.launch_on(stream, move |raw_stream| {
             attn_decode_multi_launch(raw_stream, raw)
         })
+    }
+}
+
+#[cfg(test)]
+mod layer_table_cache_tests {
+    use super::LayerTableCache;
+
+    fn fill(cache: &mut LayerTableCache, bytes: &[u8], lens: &[usize], spans: &[(usize, usize)]) {
+        cache.begin();
+        cache.cur_bytes.extend_from_slice(bytes);
+        cache.cur_lens.extend_from_slice(lens);
+        cache.spans.extend_from_slice(spans);
+    }
+
+    #[test]
+    fn layer_table_cache_misses_on_every_key_field_including_regrouped_spans() {
+        let mut cache = LayerTableCache::default();
+        let bytes = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let lens = [16, 16, 16, 16];
+        let spans_2x2 = [(0, 16), (16, 16)];
+        let spans_1x3 = [(0, 8), (8, 24)];
+
+        fill(&mut cache, &bytes, &lens, &spans_2x2);
+        assert!(!cache.is_hit(7, 0x1000, 64));
+        cache.commit(7, 0x1000, 64);
+        assert_eq!(cache.spans, spans_2x2);
+
+        // Identical key hits.
+        fill(&mut cache, &bytes, &lens, &spans_2x2);
+        assert!(cache.is_hit(7, 0x1000, 64));
+
+        // Different stream, table address, or table byte length misses.
+        assert!(!cache.is_hit(8, 0x1000, 64));
+        assert!(!cache.is_hit(7, 0x2000, 64));
+        assert!(!cache.is_hit(7, 0x1000, 128));
+
+        // Same flat bytes and lens but regrouped layer spans must miss so disjointness re-runs.
+        fill(&mut cache, &bytes, &lens, &spans_1x3);
+        assert!(!cache.is_hit(7, 0x1000, 64));
+
+        // Different range lengths with identical bytes must miss.
+        fill(&mut cache, &bytes, &[16, 32, 16, 16], &spans_2x2);
+        assert!(!cache.is_hit(7, 0x1000, 64));
+
+        // Different serialized bytes with identical lens and spans must miss.
+        fill(&mut cache, &[9, 2, 3, 4, 5, 6, 7, 8], &lens, &spans_2x2);
+        assert!(!cache.is_hit(7, 0x1000, 64));
+
+        // Clearing invalidates prior state.
+        cache.clear();
+        fill(&mut cache, &bytes, &lens, &spans_2x2);
+        assert!(!cache.is_hit(7, 0x1000, 64));
     }
 }

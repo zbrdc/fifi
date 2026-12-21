@@ -3150,7 +3150,7 @@ mod cuda {
             }
             state_layers.push(row_ranges);
         }
-        let mut state_built = ctx.state_rows_layers(stream, &window.state_tables, &state_layers)?;
+        let mut state_built = window.state_rows_layers(ctx, stream, &state_layers)?;
         let rec = state_built.split_off(delta_slots);
         let conv = state_built;
 
@@ -3190,7 +3190,7 @@ mod cuda {
             }
             kv_layers.push(rows);
         }
-        let kv = ctx.kv_rows_layers(stream, &window.kv_tables, &kv_layers)?;
+        let kv = window.kv_rows_layers(ctx, stream, &kv_layers)?;
 
         let packed_slots = if let Some(kv_pair) = spec
             .kv_pair

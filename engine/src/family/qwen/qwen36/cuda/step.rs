@@ -2937,11 +2937,8 @@ impl<'a> QwenResidentStep<'a> {
                 }
                 state_layers.push(row_ranges);
             }
-            let mut state_built = self.context.state_rows_layers(
-                &self.stream,
-                &window.state_tables,
-                &state_layers,
-            )?;
+            let mut state_built =
+                window.state_rows_layers(self.context, &self.stream, &state_layers)?;
             let rec = state_built.split_off(delta_layers);
             let conv = state_built;
 
@@ -2969,9 +2966,7 @@ impl<'a> QwenResidentStep<'a> {
                 }
                 kv_layers.push(rows);
             }
-            let kv = self
-                .context
-                .kv_rows_layers(&self.stream, &window.kv_tables, &kv_layers)?;
+            let kv = window.kv_rows_layers(self.context, &self.stream, &kv_layers)?;
 
             let tables = WindowTables {
                 conv,
