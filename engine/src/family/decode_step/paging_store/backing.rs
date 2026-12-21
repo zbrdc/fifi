@@ -30,10 +30,8 @@ impl Page {
 
     fn new(quota: &Arc<Quota>, bytes: usize) -> Result<Self, EngError> {
         let mut charge = Charge::new(quota, Self::minimum_bytes(bytes)?)?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(bytes).map_err(memory)?;
+        let data = crate::family::kv_disk::alloc_zeroed_bytes("paging store page", bytes)?;
         charge.grow(data.capacity() - bytes)?;
-        data.resize(bytes, 0);
         Ok(Self {
             bytes: data,
             _charge: charge,

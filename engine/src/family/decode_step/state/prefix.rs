@@ -75,10 +75,8 @@ struct Reader<'a> {
 
 impl Reader<'_> {
     fn read(&mut self, offset: usize, len: usize) -> Result<Vec<u8>, EngError> {
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(len).map_err(memory)?;
+        let mut bytes = crate::family::kv_disk::alloc_zeroed_bytes("state prefix", len)?;
         self.charge.grow(bytes.capacity() - len)?;
-        bytes.resize(len, 0);
         if len != 0 {
             self.store.read_state(
                 self.context,

@@ -1352,19 +1352,36 @@ impl Counters {
 /// Reads the next chunk of at most `max` bytes from the held slot. The second value is true once
 /// the last byte of the entry has been read.
 fn copy_chunk(copying: &mut Copying, max: usize) -> Result<(Vec<u8>, bool), EngError> {
-    let mut out = Vec::new();
+    let mut chunk_len = 0usize;
+    let mut at = copying.at;
+    let mut within = copying.within;
+    while chunk_len < max && at < copying.runs.len() {
+        let run = copying.runs[at];
+        let take = (run.bytes - within).min(max - chunk_len);
+        chunk_len += take;
+        within += take;
+        if within == run.bytes {
+            at += 1;
+            within = 0;
+        }
+    }
+    let mut out = super::alloc_zeroed_bytes("kv disk chunk", chunk_len)?;
+    let mut from = 0usize;
     let slot = &copying.held.slot;
-    while out.len() < max && copying.at < copying.runs.len() {
+    while from < chunk_len {
         let run = copying.runs[copying.at];
-        let take = (run.bytes - copying.within).min(max - out.len());
-        let from = out.len();
-        out.resize(from + take, 0);
-        slot.read(run.slab + copying.within, &mut out[from..])?;
+        let take = (run.bytes - copying.within).min(chunk_len - from);
+        slot.read(run.slab + copying.within, &mut out[from..from + take])?;
+        from += take;
         copying.within += take;
         if copying.within == run.bytes {
             copying.at += 1;
             copying.within = 0;
         }
+    }
+    while copying.at < copying.runs.len() && copying.within == copying.runs[copying.at].bytes {
+        copying.at += 1;
+        copying.within = 0;
     }
     Ok((out, copying.at == copying.runs.len()))
 }
