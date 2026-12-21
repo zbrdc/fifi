@@ -757,100 +757,200 @@ static inline void derived_k2v1_attn_gqa_impl(
   // Phase 1: stream k_packed, v_packed, and gain ONCE across all g_cnt query heads.
   // Unroll all inner loops over compile-time kTileG so acc/dot_lane/m_cur/l_cur/pg_sum/u_acc
   // stay strictly in hardware registers (zero dynamic-index stack spills).
-  for (uint r = row_lo + warp; r < row_hi; r += kWarps) {
-    device const uint *kr = k_packed + size_t(r) * size_t(p.k_row_words);
-    float dot_lane[kTileG];
+  // Specialize the exact K2V1 (all-2-bit K, all-1-bit V) outer loop to pre-scale w_k and q_bias
+  // in threadgroup memory (zero extra w_reg register pressure, keeping occupancy high), replace
+  // per-row index multiplies and branches with pointer increments, broadcast vr[s], and use
+  // branchless select + precise::exp2 (converting m_cur back by ln(2) before Phase 2a).
+  const float scale_l2 = p.scale * 1.4426950408889634f;
+  const float ln2 = 0.6931471805599453f;
+  if (kTileG <= 4u && isfinite(scale_l2) && k_all_b2 != 0u && k_active == D &&
+      v_all_b1 != 0u && v_active == D) {
+    float q_bias_r[kTileG];
 #pragma unroll
     for (uint g = 0u; g < kTileG; ++g) {
-      dot_lane[g] = 0.0f;
+      q_bias_r[g] = (g < g_cnt) ? (q_bias_s[g] * scale_l2) : 0.0f;
+      if (g < g_cnt) {
+        for (uint col = tid; col < D; col += kThreads) {
+          w_k[g][col] *= scale_l2;
+        }
+      }
     }
-    if (k_all_b2 != 0u && k_active == D) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint lane_hi = lane >> 4u;
+    const uint k_shift = (lane & 15u) << 1u;
+    const uint v_bit = 1u << lane;
+    const size_t k_stride = size_t(kWarps) * size_t(p.k_row_words);
+    const size_t v_stride = size_t(kWarps) * size_t(p.v_row_words);
+    device const uint *kr = k_packed + size_t(row_lo + warp) * size_t(p.k_row_words);
+    device const uint *vr = v_packed + size_t(row_lo + warp) * size_t(p.v_row_words);
+    for (uint r = row_lo + warp; r < row_hi; r += kWarps, kr += k_stride, vr += v_stride) {
+      float dot_lane[kTileG];
+#pragma unroll
+      for (uint g = 0u; g < kTileG; ++g) {
+        dot_lane[g] = 0.0f;
+      }
       for (uint s = 0u; s < steps; ++s) {
         const uint c = s * kWarp + lane;
-        const float uf = float((kr[c >> 4u] >> ((c & 15u) * 2u)) & 3u);
+        const float uf = float((kr[(s << 1u) + lane_hi] >> k_shift) & 3u);
 #pragma unroll
         for (uint g = 0u; g < kTileG; ++g) {
           dot_lane[g] = fma(uf, w_k[g][c], dot_lane[g]);
         }
       }
-    } else {
-      for (uint s = 0u; s < steps; ++s) {
-        const uint c = s * kWarp + lane;
-        if (c < k_active) {
-          const float uf = float(read_code(kr, uint(bit_off_k[c]), uint(bits_k[c])));
+
+      const float gain = float(as_type<half>(ushort(vr[v_gain_word] & 0xffffu)));
+      if (!isfinite(gain)) {
+        bad = 1;
+        break;
+      }
+
+      float pg[kTileG];
+#pragma unroll
+      for (uint g = 0u; g < kTileG; ++g) {
+        if (g < g_cnt) {
+          const float logit_l2 = q_bias_r[g] + warp_sum(dot_lane[g]);
+          if (!isfinite(logit_l2)) {
+            bad = 1;
+            pg[g] = 0.0f;
+          } else {
+            float weight;
+            if (logit_l2 > m_cur[g]) {
+              const float alpha =
+                  (m_cur[g] == -INFINITY) ? 0.0f : precise::exp2(m_cur[g] - logit_l2);
+              l_cur[g] *= alpha;
+              pg_sum[g] *= alpha;
+#pragma unroll
+              for (uint s = 0u; s < kMaxSteps; ++s) {
+                u_acc[g][s] *= alpha;
+              }
+              m_cur[g] = logit_l2;
+              weight = 1.0f;
+            } else {
+              weight = precise::exp2(logit_l2 - m_cur[g]);
+            }
+            l_cur[g] += weight;
+            const float pg_g = weight * gain;
+            pg_sum[g] += pg_g;
+            pg[g] = pg_g;
+          }
+        } else {
+          pg[g] = 0.0f;
+        }
+      }
+      if (bad != 0) break;
+
+      for (uint s = 0u; s < kMaxSteps; ++s) {
+        if (s < steps) {
+          const bool on = (vr[s] & v_bit) != 0u;
+#pragma unroll
+          for (uint g = 0u; g < kTileG; ++g) {
+            u_acc[g][s] += select(0.0f, pg[g], on);
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (uint g = 0u; g < kTileG; ++g) {
+      if (m_cur[g] != -INFINITY) {
+        m_cur[g] *= ln2;
+      }
+    }
+  } else {
+    for (uint r = row_lo + warp; r < row_hi; r += kWarps) {
+      device const uint *kr = k_packed + size_t(r) * size_t(p.k_row_words);
+      float dot_lane[kTileG];
+#pragma unroll
+      for (uint g = 0u; g < kTileG; ++g) {
+        dot_lane[g] = 0.0f;
+      }
+      if (k_all_b2 != 0u && k_active == D) {
+        for (uint s = 0u; s < steps; ++s) {
+          const uint c = s * kWarp + lane;
+          const float uf = float((kr[c >> 4u] >> ((c & 15u) * 2u)) & 3u);
 #pragma unroll
           for (uint g = 0u; g < kTileG; ++g) {
             dot_lane[g] = fma(uf, w_k[g][c], dot_lane[g]);
           }
         }
-      }
-    }
-
-    device const uint *vr = v_packed + size_t(r) * size_t(p.v_row_words);
-    const float gain = float(as_type<half>(ushort(vr[v_gain_word] & 0xffffu)));
-    if (!isfinite(gain)) {
-      bad = 1;
-      break;
-    }
-
-    float pg[kTileG];
+      } else {
+        for (uint s = 0u; s < steps; ++s) {
+          const uint c = s * kWarp + lane;
+          if (c < k_active) {
+            const float uf = float(read_code(kr, uint(bit_off_k[c]), uint(bits_k[c])));
 #pragma unroll
-    for (uint g = 0u; g < kTileG; ++g) {
-      if (g < g_cnt) {
-        const float dot_all = warp_sum(dot_lane[g]);
-        const float logit = (q_bias_s[g] + dot_all) * p.scale;
-        if (!isfinite(logit)) {
-          bad = 1;
-          pg[g] = 0.0f;
-        } else {
-          float weight;
-          if (logit > m_cur[g]) {
-            const float alpha = (m_cur[g] == -INFINITY) ? 0.0f : precise::exp(m_cur[g] - logit);
-            l_cur[g] *= alpha;
-            pg_sum[g] *= alpha;
-#pragma unroll
-            for (uint s = 0u; s < kMaxSteps; ++s) {
-              u_acc[g][s] *= alpha;
+            for (uint g = 0u; g < kTileG; ++g) {
+              dot_lane[g] = fma(uf, w_k[g][c], dot_lane[g]);
             }
-            m_cur[g] = logit;
-            weight = 1.0f;
-          } else {
-            weight = precise::exp(logit - m_cur[g]);
           }
-          l_cur[g] += weight;
-          const float pg_g = weight * gain;
-          pg_sum[g] += pg_g;
-          pg[g] = pg_g;
+        }
+      }
+
+      device const uint *vr = v_packed + size_t(r) * size_t(p.v_row_words);
+      const float gain = float(as_type<half>(ushort(vr[v_gain_word] & 0xffffu)));
+      if (!isfinite(gain)) {
+        bad = 1;
+        break;
+      }
+
+      float pg[kTileG];
+#pragma unroll
+      for (uint g = 0u; g < kTileG; ++g) {
+        if (g < g_cnt) {
+          const float dot_all = warp_sum(dot_lane[g]);
+          const float logit = (q_bias_s[g] + dot_all) * p.scale;
+          if (!isfinite(logit)) {
+            bad = 1;
+            pg[g] = 0.0f;
+          } else {
+            float weight;
+            if (logit > m_cur[g]) {
+              const float alpha = (m_cur[g] == -INFINITY) ? 0.0f : precise::exp(m_cur[g] - logit);
+              l_cur[g] *= alpha;
+              pg_sum[g] *= alpha;
+#pragma unroll
+              for (uint s = 0u; s < kMaxSteps; ++s) {
+                u_acc[g][s] *= alpha;
+              }
+              m_cur[g] = logit;
+              weight = 1.0f;
+            } else {
+              weight = precise::exp(logit - m_cur[g]);
+            }
+            l_cur[g] += weight;
+            const float pg_g = weight * gain;
+            pg_sum[g] += pg_g;
+            pg[g] = pg_g;
+          }
+        } else {
+          pg[g] = 0.0f;
+        }
+      }
+      if (bad != 0) break;
+
+      // Keep outer s loop rolled to match the empirically faster v1 instruction footprint
+      // (135.48 us / 495.35 GB/s F16-eq vs 155.43 us / 431.75 GB/s with s unrolled).
+      if (v_all_b1 != 0u && v_active == D) {
+        for (uint s = 0u; s < kMaxSteps; ++s) {
+          if (s < steps) {
+            const uint c = s * kWarp + lane;
+            if (((vr[c >> 5u] >> (c & 31u)) & 1u) != 0u) {
+#pragma unroll
+              for (uint g = 0u; g < kTileG; ++g) {
+                u_acc[g][s] += pg[g];
+              }
+            }
+          }
         }
       } else {
-        pg[g] = 0.0f;
-      }
-    }
-    if (bad != 0) break;
-
-    // Keep outer s loop rolled to match the empirically faster v1 instruction footprint
-    // (135.48 us / 495.35 GB/s F16-eq vs 155.43 us / 431.75 GB/s with s unrolled).
-    if (v_all_b1 != 0u && v_active == D) {
-      for (uint s = 0u; s < kMaxSteps; ++s) {
-        if (s < steps) {
-          const uint c = s * kWarp + lane;
-          if (((vr[c >> 5u] >> (c & 31u)) & 1u) != 0u) {
+        for (uint s = 0u; s < kMaxSteps; ++s) {
+          if (s < steps) {
+            const uint c = s * kWarp + lane;
+            if (c < v_active) {
+              const float uf = float(read_code(vr, uint(bit_off_v[c]), uint(bits_v[c])));
 #pragma unroll
-            for (uint g = 0u; g < kTileG; ++g) {
-              u_acc[g][s] += pg[g];
-            }
-          }
-        }
-      }
-    } else {
-      for (uint s = 0u; s < kMaxSteps; ++s) {
-        if (s < steps) {
-          const uint c = s * kWarp + lane;
-          if (c < v_active) {
-            const float uf = float(read_code(vr, uint(bit_off_v[c]), uint(bits_v[c])));
-#pragma unroll
-            for (uint g = 0u; g < kTileG; ++g) {
-              u_acc[g][s] = fma(pg[g], uf, u_acc[g][s]);
+              for (uint g = 0u; g < kTileG; ++g) {
+                u_acc[g][s] = fma(pg[g], uf, u_acc[g][s]);
+              }
             }
           }
         }
