@@ -2,7 +2,7 @@
 //!
 //! Extends [`crate::kernels::cuda::resident::gpu_kv_pool::GpuKvBlockPool`] beyond Gemma-4 Bolt
 //! onto `LoopStep` global attention layers (starting with Qwen3.6 `10` global layers:
-//! `n_head=16, n_kv_head=2, G=8, D=256, Int8G32`, plus SenseNova `G=4, D=256, Int8G32`),
+//! `n_head=16, n_kv_head=2, G=8, D=256, Int8G32`, SenseNova `G=4, D=256`, plus `G in {4,8}, D=128`),
 //! preserving:
 //! - Independent opt-in selection (`FIFI_HONEYCOMB_GPU_COW=1`) separated from P1 compute
 //!   coalescing (`FIFI_HONEYCOMB_COALESCE`) and session parking (`FIFI_HONEYCOMB_SESSION_PARK`).
@@ -1995,6 +1995,7 @@ mod cuda {
                 && slab.shape.code_stride_blocks == slab.shape.total_blocks
                 && slab.shape.scale_stride_blocks == slab.shape.total_blocks
                 && (hd == 128 || hd == 256)
+                && hkv > 0
                 && (hq == 4 * hkv || hq == 8 * hkv)
                 && n >= 1
                 && (hd != 128
@@ -5700,6 +5701,25 @@ mod tests {
                 sm_count,
             )
             .expect("d128 prefix rotary_chunk");
+            let d_geom = CpfAttnGeometry {
+                m: n,
+                n_head: g_hq,
+                n_kv_head: d_hkv,
+                head_dim: d_hd,
+            };
+            let d_plan =
+                cpf_attn_launch_plan(d_geom, p0 + n, 0, sm_count).expect("d128 launch plan");
+            let d_part_bytes = cpf_attn_part_bytes(d_geom, d_plan).expect("d128 part bytes");
+            assert!(
+                d_part_bytes <= part_full.bytes(),
+                "{label}: d128 part_bytes={d_part_bytes} exceeds part_full={}",
+                part_full.bytes()
+            );
+            assert!(
+                ctx.attn_prefill_d128_paged_supported(g_hq / d_hkv, true)
+                    .expect("d128 paged supported query"),
+                "{label}: expected D=128 paged FA2 support on CUDA test device"
+            );
             view.rotary_chunk(
                 &io,
                 d_dims,

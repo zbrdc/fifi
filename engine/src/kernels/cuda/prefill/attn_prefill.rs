@@ -1637,10 +1637,6 @@ impl CudaContext {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Refuses a head_dim 512 call on a device that cannot run its kernel (PTX below sm_80,
-    /// as on a Xavier build, or an opt-in below 80 KB of shared memory per block), before any
-    /// device write: the kernel would otherwise trap and latch the context. A failed query
-    /// is not latched either.
     /// Queries whether the calling context's device can run the paged Q8 `head_dim = 128` FA2
     /// prefill kernel for GQA `group` (`2`, `4`, `8`, or `16`) and `fast_signed_f16` without
     /// launching or latching `TERMINAL`.
@@ -1661,16 +1657,10 @@ impl CudaContext {
         })
     }
 
+    /// Refuses a paged `head_dim = 128` call on a device that cannot run its kernel (PTX below
+    /// sm_80, insufficient shared memory, or non-zero local stack bytes) before any device write.
     fn check_d128_paged_device(&self, group: i32, fast_signed_f16: bool) -> Result<(), EngError> {
-        let supported = {
-            let _dispatch = self.enter()?;
-            attn_prefill_d128_paged_supported(group, fast_signed_f16).map_err(|status| {
-                crate::kernels::cuda::diagnostic_backend_error(
-                    "attn_prefill paged head_dim 128 device query",
-                    status,
-                )
-            })?
-        };
+        let supported = self.attn_prefill_d128_paged_supported(group as usize, fast_signed_f16)?;
         if supported {
             Ok(())
         } else {
