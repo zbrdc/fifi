@@ -45,6 +45,17 @@ const DEFAULT_TILE_G: usize = 4;
 /// Upper bound on query rows sampled per prefill chunk for causal `Q^T Q` accumulation.
 const MAX_Q_SAMPLES_PER_CHUNK: usize = 256;
 
+/// Tight upper bound on partial slots across every `1..=cap` page count for `auto_splits`,
+/// preventing spurious `out_m/l/v` reallocations from split-count ceiling rounding.
+fn tight_part_cap(sm_count: usize, cap: usize, gqa: usize, tile_g: usize) -> usize {
+    let target_ctas = sm_count.max(1).saturating_mul(2);
+    let g_tiles = gqa.div_ceil(tile_g.max(1)).max(1);
+    target_ctas
+        .div_ceil(g_tiles)
+        .saturating_add(cap)
+        .saturating_mul(gqa)
+}
+
 /// Hardware-aware split selector targeting `2` CTAs per SM for `tile_g = 4`.
 pub(crate) fn auto_splits(
     sm_count: usize,
@@ -195,6 +206,7 @@ impl GpuHeadBatch {
         stream: &DeviceStream,
         quota: &Quota,
         need_pages: usize,
+        max_pages: usize,
         gqa: usize,
         hd: usize,
         sm_count: usize,
@@ -206,12 +218,37 @@ impl GpuHeadBatch {
             .and_then(|v| v.checked_mul(gqa))
             .ok_or_else(|| bad("derived partial count overflow"))?;
         let have_parts = self.out_m.bytes() / 4;
-        if need_pages <= self.page_cap && need_parts <= have_parts {
+        if need_pages <= self.page_cap {
+            if need_parts > have_parts {
+                let new_part_cap =
+                    need_parts.max(tight_part_cap(sm_count, self.page_cap, gqa, cfg.tile_g));
+                let bytes = Self::total_bytes(
+                    self.page_cap,
+                    self.rows_per_page,
+                    self.k_row_words,
+                    self.v_row_words,
+                    hd,
+                    new_part_cap,
+                )?;
+                let charge = Charge::new(quota, bytes).map_err(|_| {
+                    bad(&format!(
+                        "derived GPU partials need {bytes} bytes, quota limit is {}",
+                        quota.limit()
+                    ))
+                })?;
+                self.out_m = ctx.allocate(new_part_cap * 4)?;
+                self.out_l = ctx.allocate(new_part_cap * 4)?;
+                self.out_v = ctx.allocate(new_part_cap * hd * 4)?;
+                self._charge = charge;
+            }
             self.n_splits = n_splits;
             return Ok(());
         }
-        let new_cap = need_pages.max(self.page_cap.saturating_mul(2));
-        let new_part_cap = need_parts.max(have_parts);
+        let upper = max_pages.max(need_pages);
+        let new_cap = need_pages.max(self.page_cap.saturating_mul(2)).min(upper);
+        let new_part_cap = need_parts
+            .max(have_parts)
+            .max(tight_part_cap(sm_count, new_cap, gqa, cfg.tile_g));
         let mut next = Self::alloc(
             ctx,
             quota,
@@ -594,6 +631,7 @@ impl SlotState {
             return Err(bad("kv_cache bytes incompatible with slot geometry"));
         }
         let cache_rows = k_cache.bytes() / row_bytes;
+        let max_pages = cache_rows.saturating_sub(cfg.sink_exact) / cfg.chunk_rows;
         self.sync_q_gram(stream)?;
         let (hkv, hd) = (self.hkv, self.hd);
         let tri_len = hd * (hd + 1) / 2;
@@ -628,6 +666,7 @@ impl SlotState {
                 (true, v_cache, f32::from(cfg.value_bits)),
             ] {
                 seal.status.write_at_enqueue(stream, 0, &[0u8; 4])?;
+                seal.mu_f64.zero_at(stream, 0, seal.mu_f64.bytes())?;
                 ctx.derived_kv_mu(
                     stream,
                     win,
@@ -790,24 +829,24 @@ impl SlotState {
             let aux_bytes = 3 * hd * 4;
             let need_pages = p + 1;
 
+            #[cfg(test)]
+            let mut staged_tables = Vec::with_capacity(hkv);
             for kvh in 0..hkv {
                 let head = &mut self.heads[kvh];
                 if let Some(gpu) = head.gpu.as_mut() {
-                    if gpu.k_row_words != k_rw
-                        || gpu.v_row_words != v_rw
-                        || gpu.exact_k2v1 != exact_k2v1
-                    {
+                    if gpu.k_row_words != k_rw || gpu.v_row_words != v_rw {
                         return Err(bad("derived page layout changed across seal boundaries"));
                     }
-                    gpu.ensure_capacity(ctx, stream, quota, need_pages, gqa, hd, sm_count, cfg)?;
+                    gpu.exact_k2v1 &= exact_k2v1;
+                    gpu.ensure_capacity(
+                        ctx, stream, quota, need_pages, max_pages, gqa, hd, sm_count, cfg,
+                    )?;
                 } else {
                     let n_splits =
                         auto_splits(sm_count, need_pages, gqa, cfg.chunk_rows, cfg.tile_g);
-                    let init_cap = need_pages.max(4);
-                    let part_cap = need_pages
-                        .checked_mul(n_splits)
-                        .and_then(|v| v.checked_mul(gqa))
-                        .ok_or_else(|| bad("derived partial count overflow"))?;
+                    let upper = max_pages.max(need_pages);
+                    let init_cap = need_pages.max(4).min(upper);
+                    let part_cap = tight_part_cap(sm_count, init_cap, gqa, cfg.tile_g);
                     head.gpu = Some(GpuHeadBatch::alloc(
                         ctx,
                         quota,
@@ -847,7 +886,7 @@ impl SlotState {
                 gpu.v_aux
                     .write_at(stream, p * aux_bytes, &f32_bytes(&v_aux))?;
                 #[cfg(test)]
-                head.test_tables.push((
+                staged_tables.push((
                     k_tables[kvh].clone(),
                     v_tables[kvh].clone(),
                     k_inv8,
@@ -856,7 +895,11 @@ impl SlotState {
                     v_aux,
                 ));
             }
-            // Commit page count across all KV heads atomically after every head copies cleanly.
+            // Commit page count and test table records atomically after every head copies cleanly.
+            #[cfg(test)]
+            for (head, tbl) in self.heads.iter_mut().zip(staged_tables) {
+                head.test_tables.push(tbl);
+            }
             for head in &mut self.heads {
                 head.gpu.as_mut().expect("gpu batch").uploaded_pages = need_pages;
             }
@@ -1383,7 +1426,7 @@ fn open_for_step(
     let quota_bytes = cache_rows
         .saturating_mul(heads_kv)
         .saturating_mul(head_dim)
-        .saturating_mul(2)
+        .saturating_mul(4)
         .saturating_mul(full_slots);
     let cfg = DerivedRuntimeConfig::default_k4v4_qcov(quota_bytes);
     let rt = Arc::new(DerivedRuntime::new(
@@ -1544,6 +1587,17 @@ mod tests {
         assert_eq!(auto_exact_splits(82, 2), 64);
         assert_eq!(auto_exact_splits(20, 4), 10);
         assert_eq!(auto_exact_splits(20, 64), 1);
+        for sm in [20usize, 82, 128] {
+            for gqa in [1usize, 2, 4, 6, 8, 12, 16] {
+                for cap in [1usize, 2, 4, 8, 32] {
+                    let bound = tight_part_cap(sm, cap, gqa, 4);
+                    for n_pages in 1..=cap {
+                        let s = auto_splits(sm, n_pages, gqa, 8192, 4);
+                        assert!(n_pages * s * gqa <= bound);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1780,5 +1834,69 @@ mod tests {
         rt.reset();
         assert_ne!(rt.generation(), g2);
         assert_eq!(rt.sealed_pages(0), 0);
+
+        // Multi-page ensure_capacity 4 -> 5 D2D growth check (and cap at max_pages = 5).
+        let grow_rows = cfg.sink_exact + 5 * cfg.chunk_rows;
+        let grow_cache = grow_rows + 8;
+        let rt_grow = DerivedRuntime::new(cfg, Some("tenant-g"), 82);
+        let kg: Vec<f16> = (0..grow_cache * hkv * hd)
+            .map(|i| f16::from_f32(((i as f32 * 0.11).cos()) * 0.4))
+            .collect();
+        let vg: Vec<f16> = (0..grow_cache * hkv * hd)
+            .map(|i| f16::from_f32(((i as f32 * 0.19).sin()) * 0.4))
+            .collect();
+        let qg: Vec<f32> = (0..grow_rows * hq * hd)
+            .map(|i| ((i as f32 * 0.27).sin()) * 0.2)
+            .collect();
+        let kg_dev = ctx.upload(&f16_bytes(&kg)).expect("kg");
+        let vg_dev = ctx.upload(&f16_bytes(&vg)).expect("vg");
+        let qg_dev = ctx.upload(&f32_bytes(&qg)).expect("qg");
+        rt_grow
+            .after_prefill_chunk(
+                &ctx,
+                &stream,
+                0,
+                hq,
+                hkv,
+                hd,
+                0,
+                cfg.sink_exact + 4 * cfg.chunk_rows,
+                kg_dev.range(0, kg_dev.bytes()).expect("kgr"),
+                vg_dev.range(0, vg_dev.bytes()).expect("vgr"),
+                qg_dev
+                    .range(0, (cfg.sink_exact + 4 * cfg.chunk_rows) * hq * hd * 4)
+                    .expect("qgr1"),
+            )
+            .expect("seal 4 pages");
+        assert_eq!(rt_grow.sealed_pages(0), 4);
+        rt_grow
+            .after_prefill_chunk(
+                &ctx,
+                &stream,
+                0,
+                hq,
+                hkv,
+                hd,
+                cfg.sink_exact + 4 * cfg.chunk_rows,
+                cfg.chunk_rows,
+                kg_dev.range(0, kg_dev.bytes()).expect("kgr"),
+                vg_dev.range(0, vg_dev.bytes()).expect("vgr"),
+                qg_dev
+                    .range(
+                        (cfg.sink_exact + 4 * cfg.chunk_rows) * hq * hd * 4,
+                        cfg.chunk_rows * hq * hd * 4,
+                    )
+                    .expect("qgr2"),
+            )
+            .expect("grow 4 -> 5 pages");
+        assert_eq!(rt_grow.sealed_pages(0), 5);
+        assert_eq!(
+            rt_grow.inner.borrow().slots[&0].heads[0]
+                .gpu
+                .as_ref()
+                .expect("gpu")
+                .page_cap,
+            5
+        );
     }
 }
