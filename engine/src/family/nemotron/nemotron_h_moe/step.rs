@@ -680,7 +680,7 @@ fn err(msg: impl Into<String>) -> EngError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::family::step::snapshot::StateSnapshot;
 
@@ -734,7 +734,11 @@ mod tests {
         b
     }
 
-    fn write_tiny_gguf(path: &std::path::Path, ssm_a_val: f32) {
+    pub(in super::super) fn write_tiny_gguf_with_ctx(
+        path: &std::path::Path,
+        ssm_a_val: f32,
+        context_length: u32,
+    ) {
         let width = 32usize;
         let vocab = 16usize;
         let attn_heads = 4usize;
@@ -757,7 +761,7 @@ mod tests {
         let kvs = [
             kv_str("general.architecture", "nemotron_h_moe"),
             kv_u32("nemotron_h_moe.block_count", 3),
-            kv_u32("nemotron_h_moe.context_length", 32),
+            kv_u32("nemotron_h_moe.context_length", context_length),
             kv_u32("nemotron_h_moe.embedding_length", width as u32),
             kv_u32("nemotron_h_moe.vocab_size", vocab as u32),
             kv_f32("nemotron_h_moe.attention.layer_norm_rms_epsilon", 1e-5),
@@ -859,6 +863,10 @@ mod tests {
             out.resize(out.len() + pad, 0);
         }
         std::fs::write(path, out).unwrap();
+    }
+
+    fn write_tiny_gguf(path: &std::path::Path, ssm_a_val: f32) {
+        write_tiny_gguf_with_ctx(path, ssm_a_val, 32);
     }
 
     #[test]

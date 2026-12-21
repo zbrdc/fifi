@@ -218,3 +218,145 @@ pub(crate) fn start_engine(
         kv_disk_armed,
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::family::session::StoreLimits;
+    use crate::tokenizer::TokenizerIdentity;
+
+    #[test]
+    fn disk_prefix_reuse_cold_reopen_and_tenant_isolation() {
+        let model_dir = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(cache_dir.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        let gguf_path = model_dir.path().join("tiny.gguf");
+        let min_pos = crate::family::kv_disk::MIN_POSITIONS;
+        let ctx = (min_pos + 16) as u32;
+        super::super::step::tests::write_tiny_gguf_with_ctx(&gguf_path, -0.5, ctx);
+
+        let text_id = TokenizerIdentity {
+            tokenizer_json: [1u8; 32],
+            tokenizer_config_json: [2u8; 32],
+            chat_template_jinja: [3u8; 32],
+            generation_config_json: [4u8; 32],
+        };
+        let open_exec = |with_disk: bool| {
+            let weights = Weights::open(&gguf_path).unwrap();
+            let step = Step::open(weights, ctx as usize).unwrap();
+            let reuse = with_disk.then(|| {
+                let kv = KvCacheSettings {
+                    enabled: Some(true),
+                    dir: Some(cache_dir.path().to_path_buf()),
+                    quota_bytes: Some(128 * 1024 * 1024),
+                };
+                HostSnapshotReuse::open_explicit(
+                    FAMILY,
+                    FAMILY,
+                    "step.nemotron_h_moe",
+                    "cpu.reference",
+                    Some(&kv),
+                    true,
+                    "nemotron-h-moe-test-weights".to_string(),
+                    &text_id,
+                    step.state_layout(),
+                    "f32.host".to_string(),
+                    POOLED_PREFIX_LIMITS,
+                )
+                .unwrap()
+            });
+            let exec = NemotronHMoeExec::new(step, vec![1], 16, ctx as usize, reuse);
+            (exec, DecodeSession::default())
+        };
+
+        // 1. Without reuse, disk tier is off while ResourceLedger remains bound.
+        let (mut plain, _plain_st) = open_exec(false);
+        assert_eq!(plain.prefix_limits(), StoreLimits::NONE);
+        assert!(!plain.has_disk_tier());
+        assert!(plain.shared_disk_budget().is_none());
+        assert!(plain.resource_ledger_arc().is_some());
+
+        // 2. Save a Tip prefix (>= MIN_POSITIONS) under tenant-a and spill to HostStoreDisk.
+        let prefix: Vec<u32> = (0..(min_pos + 1)).map(|i| (i % 15) as u32).collect();
+        let mut full_prompt = prefix.clone();
+        full_prompt.push(7);
+        full_prompt.push(9);
+        {
+            let (mut exec, mut st) = open_exec(true);
+            assert!(exec.has_disk_tier());
+            assert!(exec.shared_disk_budget().is_some());
+            assert!(exec.resource_ledger_arc().is_some());
+
+            exec.set_tenant_scope(Some("tenant-a"));
+            exec.prefill(&mut st, &prefix).unwrap();
+            assert!(exec.save_prefix(&st, &prefix, SaveKind::Tip).unwrap());
+            assert_eq!(exec.prefix_report().unwrap().entries, 1);
+
+            // Tenant isolation: tenant-b must not see tenant-a's cached hybrid state.
+            exec.reset(&mut st).unwrap();
+            exec.set_tenant_scope(Some("tenant-b"));
+            assert_eq!(exec.restore_prefix(&mut st, &full_prompt).unwrap(), 0);
+            assert_eq!(exec.inner.step().fed(), 0);
+
+            // Same tenant restores the exact saved position (final token stays in st.pending()).
+            exec.set_tenant_scope(Some("tenant-a"));
+            assert_eq!(
+                exec.restore_prefix(&mut st, &full_prompt).unwrap(),
+                prefix.len()
+            );
+            assert_eq!(exec.inner.step().fed(), prefix.len() - 1);
+            assert_eq!(st.pending(), Some(*prefix.last().unwrap()));
+
+            exec.reuse
+                .as_mut()
+                .unwrap()
+                .spill_entry_now(&prefix, SaveKind::Tip);
+            exec.background_drain();
+        }
+        assert!(std::fs::read_dir(cache_dir.path()).unwrap().next().is_some());
+
+        // 3. Oracle logits without prefix reuse (feed every token before the last).
+        let oracle_logits = {
+            let (mut oracle, mut ost) = open_exec(false);
+            for &tok in &full_prompt[..full_prompt.len() - 1] {
+                oracle.inner.step_mut().feed(tok).unwrap();
+            }
+            let _ = &mut ost;
+            oracle
+                .inner
+                .step_mut()
+                .logits(*full_prompt.last().unwrap())
+                .unwrap()
+        };
+
+        // 4. Cold reopen restores hybrid Mamba+KV state from disk with bit-exact logits.
+        let (mut reopened, mut rst) = open_exec(true);
+        reopened.set_tenant_scope(Some("tenant-a"));
+        assert_eq!(
+            reopened.restore_prefix(&mut rst, &full_prompt).unwrap(),
+            prefix.len()
+        );
+        assert_eq!(reopened.inner.step().fed(), prefix.len() - 1);
+        assert_eq!(rst.pending(), Some(*prefix.last().unwrap()));
+        // Feed pending token + remaining prompt tokens before the last.
+        reopened
+            .inner
+            .step_mut()
+            .feed(rst.pending().unwrap())
+            .unwrap();
+        for &tok in &full_prompt[prefix.len()..full_prompt.len() - 1] {
+            reopened.inner.step_mut().feed(tok).unwrap();
+        }
+        let restored_logits = reopened
+            .inner
+            .step_mut()
+            .logits(*full_prompt.last().unwrap())
+            .unwrap();
+        assert_eq!(restored_logits, oracle_logits);
+    }
+}
