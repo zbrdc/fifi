@@ -792,18 +792,24 @@ static inline void derived_k2v1_attn_gqa_impl(
     const uint lane_hi = lane >> 4u;
     const uint k_shift = (lane & 15u) << 1u;
     const uint v_bit = 1u << lane;
-    // Optional 4-row ILP loop for compile-time exact K2V1: quarters TG w_k[g][c] loads,
-    // quadruples kr/vr memory-level parallelism, and amortizes online-softmax rescales across 4
-    // rows before falling through to the 2-row loop and 1-row tail.
+    // Optional 4-row ILP loop for compile-time exact K2V1 with 4 contiguous rows per warp
+    // (row_lo + warp*4 + 32*j): keeps all 4 K/V rows in adjacent DRAM cache lines while
+    // quartering TG w_k[g][c] loads and amortizing online-softmax rescales across 4 rows.
+    // Remaining [quad_end, row_hi) (0..31 rows) drain through the 2-row loop and 1-row tail.
     if (kExactK2V1) {
-      for (; row_hi > r && row_hi - r > 3u * kWarps;
-           r += 4u * kWarps, kr += 4u * k_stride, vr += 4u * v_stride) {
-        device const uint *kr1 = kr + k_stride;
-        device const uint *kr2 = kr1 + k_stride;
-        device const uint *kr3 = kr2 + k_stride;
-        device const uint *vr1 = vr + v_stride;
-        device const uint *vr2 = vr1 + v_stride;
-        device const uint *vr3 = vr2 + v_stride;
+      const uint quad_rows = 4u * kWarps;
+      const uint n_quads = (row_hi - row_lo) / quad_rows;
+      const uint quad_end = row_lo + n_quads * quad_rows;
+      uint rq = row_lo + warp * 4u;
+      device const uint *krq = k_packed + size_t(rq) * size_t(p.k_row_words);
+      device const uint *vrq = v_packed + size_t(rq) * size_t(p.v_row_words);
+      for (; rq < quad_end; rq += quad_rows, krq += 4u * k_stride, vrq += 4u * v_stride) {
+        device const uint *kr1 = krq + size_t(p.k_row_words);
+        device const uint *kr2 = kr1 + size_t(p.k_row_words);
+        device const uint *kr3 = kr2 + size_t(p.k_row_words);
+        device const uint *vr1 = vrq + size_t(p.v_row_words);
+        device const uint *vr2 = vr1 + size_t(p.v_row_words);
+        device const uint *vr3 = vr2 + size_t(p.v_row_words);
         float dot0[kTileG];
         float dot1[kTileG];
         float dot2[kTileG];
@@ -818,7 +824,7 @@ static inline void derived_k2v1_attn_gqa_impl(
         for (uint s = 0u; s < steps; ++s) {
           const uint c = s * kWarp + lane;
           const uint kidx = (s << 1u) + lane_hi;
-          const float uf0 = float((kr[kidx] >> k_shift) & 3u);
+          const float uf0 = float((krq[kidx] >> k_shift) & 3u);
           const float uf1 = float((kr1[kidx] >> k_shift) & 3u);
           const float uf2 = float((kr2[kidx] >> k_shift) & 3u);
           const float uf3 = float((kr3[kidx] >> k_shift) & 3u);
@@ -832,7 +838,7 @@ static inline void derived_k2v1_attn_gqa_impl(
           }
         }
 
-        const float gain0 = float(as_type<half>(ushort(vr[v_gain_word] & 0xffffu)));
+        const float gain0 = float(as_type<half>(ushort(vrq[v_gain_word] & 0xffffu)));
         const float gain1 = float(as_type<half>(ushort(vr1[v_gain_word] & 0xffffu)));
         const float gain2 = float(as_type<half>(ushort(vr2[v_gain_word] & 0xffffu)));
         const float gain3 = float(as_type<half>(ushort(vr3[v_gain_word] & 0xffffu)));
@@ -897,7 +903,7 @@ static inline void derived_k2v1_attn_gqa_impl(
 
         for (uint s = 0u; s < kMaxSteps; ++s) {
           if (s < steps) {
-            const bool on0 = (vr[s] & v_bit) != 0u;
+            const bool on0 = (vrq[s] & v_bit) != 0u;
             const bool on1 = (vr1[s] & v_bit) != 0u;
             const bool on2 = (vr2[s] & v_bit) != 0u;
             const bool on3 = (vr3[s] & v_bit) != 0u;
@@ -908,6 +914,11 @@ static inline void derived_k2v1_attn_gqa_impl(
             }
           }
         }
+      }
+      if (bad == 0) {
+        r = quad_end + warp;
+        kr = k_packed + size_t(r) * size_t(p.k_row_words);
+        vr = v_packed + size_t(r) * size_t(p.v_row_words);
       }
     }
     // Unified 2-row ILP loop (exact K2V1 and non-uniform fit_bits allocations): loads w_k and
