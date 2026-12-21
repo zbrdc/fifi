@@ -2093,9 +2093,12 @@ extern "C" int inference_cuda_derived_k2v1_merge_combine_launch(
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         if (in->proj != NULL) {
-            const long long need_ld =
-                (long long)(in->head_base + in->gqa_group) * 2LL * (long long)in->head_dim;
-            if (!aligned_to(in->proj, 4) || in->head_base < 0 || (long long)in->ld < need_ld) {
+            if (!aligned_to(in->proj, 4) || in->head_base < 0) {
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
+            }
+            const long long need_ld = ((long long)in->head_base + (long long)in->gqa_group) * 2LL *
+                                      (long long)in->head_dim;
+            if ((long long)in->ld < need_ld) {
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
             }
         }
