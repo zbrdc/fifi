@@ -148,8 +148,8 @@ impl KvRows<'_> {
 
 /// Reusable host shadow for [`CudaContext::state_rows_layers_cached`] and
 /// [`CudaContext::kv_rows_layers_cached`]. Skips per-step `O(m^2)` disjointness re-checks and
-/// H2D uploads whenever the target table buffer, stream, serialized addresses, and range lengths
-/// match the previous upload.
+/// H2D uploads whenever the target table buffer, stream, serialized addresses, range lengths, and
+/// per-layer spans match the previous upload.
 ///
 /// The caller keeps exclusive ownership of the paired `table: &DeviceBuffer` (nothing else may
 /// write into it between calls). Any validation or enqueue error clears the shadow.
@@ -219,20 +219,9 @@ impl CudaContext {
     }
 
     /// Writes the state pointer tables of several layers into `table`, one after the other from
-    /// byte 0, in one stream-ordered copy, and returns one [`StateRows`] per layer.
-    pub(crate) fn state_rows_layers<'b>(
-        &self,
-        stream: &DeviceStream,
-        table: &'b DeviceBuffer,
-        layers: &[Vec<DeviceRange<'b>>],
-    ) -> Result<Vec<StateRows<'b>>, EngError> {
-        let mut scratch = LayerTableCache::default();
-        self.state_rows_layers_cached(stream, table, &mut scratch, layers)
-    }
-
-    /// Like [`Self::state_rows_layers`], reusing `cache` to skip per-layer `Vec` allocations,
-    /// `O(m^2)` disjointness re-checks, and the H2D DMA upload when the table contents, range
-    /// lengths, buffer address, and stream match the prior upload.
+    /// byte 0, reusing `cache` to skip per-layer `Vec` allocations, `O(m^2)` disjointness
+    /// re-checks, and the H2D DMA upload when the table contents, range lengths, per-layer spans,
+    /// buffer address, and stream match the prior upload.
     pub(crate) fn state_rows_layers_cached<'b>(
         &self,
         stream: &DeviceStream,
