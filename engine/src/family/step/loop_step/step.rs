@@ -130,6 +130,12 @@ pub(crate) struct LoopStep<'a> {
     /// Recorded decode trunk/tail graphs and their `tail_vocab`; first so graphs drop before the
     /// buffers and stream they use.
     replays: crate::family::step::replay::PairedReplay<DecodeReplayBuckets>,
+    /// Opt-in multi-sequence decode window CUDA graph cache (`FIFI_STEP_WINDOW_GRAPH`), keyed by
+    /// row count, table capacities, cascade prefix, and KV format; dropped before buffers/stream.
+    window_replays: crate::family::step::replay::ReplaySlot<
+        crate::family::decode_step::window::WindowGraphKey,
+        usize,
+    >,
     /// The token tail, when the embedding table is on the device.
     tail: Option<Tail>,
     /// Active single-token decode position during capture/execution for bucketed split-KV sizing.
@@ -203,6 +209,12 @@ pub(crate) struct LoopStep<'a> {
     kv_transform: crate::family::kv_format::KvTransformMeta,
     /// Whether batched multi-sequence decode windows are enabled (`FIFI_STEP_BATCHED_WINDOW`).
     batched_window: bool,
+    /// Whether multi-sequence decode window CUDA Graph capture/replay is enabled
+    /// (`FIFI_STEP_WINDOW_GRAPH`, default off pending qualification).
+    window_graph_enabled: bool,
+    /// High-water byte size of `cow_pool.window_rows_buf` seen by `window_replays` so orphaned
+    /// graphs are reclaimed immediately on table-buffer growth.
+    window_cow_buf_bytes: Cell<usize>,
     /// Reusable device scratch for batched multi-sequence decode windows (allocated lazily).
     window: Option<crate::family::decode_step::window::WindowScratch>,
     /// Scratch f32 k/v row buffers for F16 batched windows when `rows.kv_q8` is absent.
@@ -1810,6 +1822,9 @@ impl<'a> LoopStep<'a> {
             ones_router,
             inv_freq,
             replays: crate::family::step::replay::PairedReplay::default(),
+            window_replays: crate::family::step::replay::ReplaySlot::new(
+                crate::family::decode_step::window::WINDOW_GRAPH_BUDGET_BYTES,
+            ),
             tail: None,
             decode_pos_override: Cell::new(None),
             verify_spec: None,
@@ -1835,6 +1850,8 @@ impl<'a> LoopStep<'a> {
             q8_kv,
             kv_transform,
             batched_window: sessions::step_batched_window_from_env(),
+            window_graph_enabled: crate::family::decode_step::window::step_window_graph_from_env()?,
+            window_cow_buf_bytes: Cell::new(0),
             window: None,
             window_kv_scratch: None,
             stage_owner: AsyncStageOwner::new(sessions::step_pinned_stage_from_env()),
@@ -2114,6 +2131,7 @@ impl<'a> LoopStep<'a> {
     /// Drops the recorded steps: the next steps record again.
     pub(super) fn forget_records(&mut self) {
         self.replays.invalidate();
+        self.window_replays.clear_mut();
         if let Some(spec) = self.verify_spec.as_mut() {
             spec.clear_graphs();
         }
@@ -2560,8 +2578,9 @@ impl<'a> LoopStep<'a> {
         op: prog_kv::ExpertResidencyOp<'_>,
     ) -> Result<prog_kv::ExpertResidencyOpResult, (Vec<u32>, EngError)> {
         let piece_rows = self.rows.piece_rows;
-        let (replays, vs, eg) = (
+        let (replays, window_replays, vs, eg) = (
             &mut self.replays,
+            &mut self.window_replays,
             &mut self.verify_spec,
             &mut self.expert_generation,
         );
@@ -2577,6 +2596,7 @@ impl<'a> LoopStep<'a> {
             op,
             || {
                 replays.invalidate();
+                window_replays.clear_mut();
                 if let Some(spec) = vs.as_mut() {
                     spec.clear_graphs();
                 }
@@ -2872,6 +2892,7 @@ impl<'a> LoopStep<'a> {
             .state
             .grow_cuda(&self.ctx, &self.stream, &layout, fed)?;
         self.replays.invalidate();
+        self.window_replays.clear_mut();
         self.state = grown;
         self.cache_rows = cells;
         Ok(())

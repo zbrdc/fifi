@@ -26,10 +26,97 @@ pub(crate) use crate::family::window::window_chunk_ranges;
 /// set `Q36_BATCHED_WINDOW=0` / `false` / `off` / `no` to fall back to time-sliced decode).
 pub(crate) const BATCHED_WINDOW_VAR: &str = "Q36_BATCHED_WINDOW";
 
-/// Parses [`BATCHED_WINDOW_VAR`]: enabled by default unless explicitly set to `0`, `false`,
-/// `off`, or `no` (case-insensitive).
+/// Batched window flag: enabled by default unless explicitly set to `0`, `false`, `off`, or `no`.
 pub(crate) fn batched_window_enabled(value: Option<&str>) -> bool {
     value.is_none_or(|raw| crate::env_switch::parse_bool_word(raw, true) != Some(false))
+}
+
+/// Opt-in tri-state switch for CUDA Graph capture/replay of batched decode window trunks
+/// (default off until qualified and measured; `=1`/`true`/`on`/`yes` opts in, `=0` rolls back).
+pub(crate) const STEP_WINDOW_GRAPH_VAR: &str = "FIFI_STEP_WINDOW_GRAPH";
+
+/// Default VRAM node budget for multi-sequence decode window CUDA graphs (10 KiB/node).
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) const WINDOW_GRAPH_BUDGET_BYTES: usize = 256 << 20;
+
+/// Key identifying a captured batched decode window trunk graph over fixed-address indirection
+/// tables (`state_tables`, `kv_tables`, `window_rows_buf`), reusable across session swaps, CoW
+/// block allocations, and decode positions (`cascade_shared_prefix` normalized to `0` below crossover).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct WindowGraphKey {
+    rows: usize,
+    window_cap: usize,
+    cow_buf_bytes: usize,
+    cascade_shared_prefix: usize,
+    q8_kv: bool,
+}
+
+impl WindowGraphKey {
+    pub(crate) const fn new(
+        rows: usize,
+        window_cap: usize,
+        cow_buf_bytes: usize,
+        cascade_shared_prefix: usize,
+        q8_kv: bool,
+    ) -> Self {
+        Self {
+            rows,
+            window_cap,
+            cow_buf_bytes,
+            cascade_shared_prefix,
+            q8_kv,
+        }
+    }
+}
+
+/// Parses [`STEP_WINDOW_GRAPH_VAR`] via the shared tri-state parser (default off, invalid refused).
+pub(crate) fn step_window_graph_from_raw(raw: Option<&str>) -> Result<bool, EngError> {
+    Ok(
+        crate::env_switch::parse_auto_or_bool(STEP_WINDOW_GRAPH_VAR, raw)
+            .map_err(EngError::BadRequest)?
+            .unwrap_or(false),
+    )
+}
+
+/// Reads and validates [`STEP_WINDOW_GRAPH_VAR`] from the process environment.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) fn step_window_graph_from_env() -> Result<bool, EngError> {
+    let raw = crate::env_switch::read_env_opt(
+        STEP_WINDOW_GRAPH_VAR,
+        std::env::var(STEP_WINDOW_GRAPH_VAR),
+    )
+    .map_err(EngError::BadRequest)?;
+    step_window_graph_from_raw(raw.as_deref())
+}
+
+/// Executes a batched decode window trunk walk through `replays`, reclaiming orphaned graphs when
+/// `cow_buf_bytes` grows monotonically, invoking `record_fences` on `Capture | Replay`, and
+/// invoking `record_replay_telemetry` on `Replay`.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_window_graph<T: Copy>(
+    replays: &crate::family::step::replay::ReplaySlot<WindowGraphKey, T>,
+    high_water_cow_bytes: &std::cell::Cell<usize>,
+    ctx: &CudaContext,
+    stream: &crate::kernels::cuda::DeviceStream,
+    key: WindowGraphKey,
+    walk: impl FnMut() -> Result<T, EngError>,
+    record_fences: impl FnOnce() -> Result<(), EngError>,
+    record_replay_telemetry: impl FnOnce(),
+) -> Result<T, EngError> {
+    use crate::family::speculate::planner::VerifyStepKind;
+    if key.cow_buf_bytes > high_water_cow_bytes.get() {
+        replays.clear()?;
+        high_water_cow_bytes.set(key.cow_buf_bytes);
+    }
+    let (outcome, kind) = replays.run_with_kind(key, ctx, stream, walk)?;
+    if matches!(kind, VerifyStepKind::Capture | VerifyStepKind::Replay) {
+        record_fences()?;
+    }
+    if matches!(kind, VerifyStepKind::Replay) {
+        record_replay_telemetry();
+    }
+    Ok(outcome)
 }
 
 /// Capacity rung for [`WindowScratch`]: the smallest power of two that covers the runtime
@@ -227,6 +314,30 @@ mod tests {
         assert!(!batched_window_enabled(Some("off")));
         assert!(!batched_window_enabled(Some("Off")));
         assert!(!batched_window_enabled(Some("NO")));
+    }
+
+    #[test]
+    fn step_window_graph_switch_defaults_off_and_rejects_invalid() {
+        assert!(!step_window_graph_from_raw(None).unwrap());
+        assert!(!step_window_graph_from_raw(Some("")).unwrap());
+        assert!(!step_window_graph_from_raw(Some("auto")).unwrap());
+        assert!(!step_window_graph_from_raw(Some("0")).unwrap());
+        assert!(!step_window_graph_from_raw(Some("false")).unwrap());
+        assert!(step_window_graph_from_raw(Some("1")).unwrap());
+        assert!(step_window_graph_from_raw(Some("true")).unwrap());
+        assert!(step_window_graph_from_raw(Some("on")).unwrap());
+        assert!(step_window_graph_from_raw(Some("maybe")).is_err());
+    }
+
+    #[test]
+    fn window_graph_key_distinguishes_geometry_and_cascade() {
+        let base = WindowGraphKey::new(4, 8, 512, 0, true);
+        assert_ne!(base, WindowGraphKey::new(3, 8, 512, 0, true));
+        assert_ne!(base, WindowGraphKey::new(4, 16, 512, 0, true));
+        assert_ne!(base, WindowGraphKey::new(4, 8, 1024, 0, true));
+        assert_ne!(base, WindowGraphKey::new(4, 8, 512, 256, true));
+        assert_ne!(base, WindowGraphKey::new(4, 8, 512, 0, false));
+        assert_eq!(base, WindowGraphKey::new(4, 8, 512, 0, true));
     }
 
     #[test]

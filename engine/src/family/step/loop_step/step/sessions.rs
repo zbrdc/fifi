@@ -591,6 +591,7 @@ impl LoopStep<'_> {
                 let target_blocks = cells.div_ceil(KV8_BT_BLOCK_TOKENS).saturating_add(1);
                 if pool.ensure_mapped_for_blocks(target_blocks)? {
                     part.invalidate_graphs();
+                    self.window_replays.clear_mut();
                     part.cow_backing_generation = pool.backing_generation();
                 }
             }
@@ -1173,7 +1174,8 @@ impl LoopStep<'_> {
                 "a batched window needs a direct width of at least two rows".into(),
             ));
         }
-        WindowScratch::ensure(
+        let prev_window_cap = self.window.as_ref().map(|w| w.cap);
+        let window_cap = match WindowScratch::ensure(
             &mut self.window,
             &self.ctx,
             total.min(direct),
@@ -1181,7 +1183,16 @@ impl LoopStep<'_> {
             self.head.n_rows(),
             self.spec.delta_slots,
             self.spec.attend_slots,
-        )?;
+        ) {
+            Ok(w) => w.cap,
+            Err(err) => {
+                self.window_replays.clear_mut();
+                return Err(err);
+            }
+        };
+        if prev_window_cap != Some(window_cap) {
+            self.window_replays.clear_mut();
+        }
         if !self.q8_kv && self.window_kv_scratch.is_none() {
             let kv_bytes = direct * self.spec.heads_kv * self.spec.head_dim * F32;
             let a = OnDevice(&self.ctx);
@@ -1240,6 +1251,9 @@ impl LoopStep<'_> {
                 .map(|(p, &pos)| (p.cow.as_mut(), pos)),
             m,
         )?;
+        // `prepare_window_cow` can grow a VMM CoW pool automatically (`total_blocks` + backing
+        // generation advance); sync graph generations before reading `window_replays`.
+        self.sync_vmm_graph_generations();
         dormant_window_before_step(
             self.dormant.as_deref(),
             &self.ctx,
@@ -1292,7 +1306,66 @@ impl LoopStep<'_> {
             self.rows.core.pending_forward_delta.set(false);
             self.rows.core.resid[0].write_at_enqueue(&self.stream, 0, &le_f32(embeds))?;
             let _guard = self.decode_heat_guard();
-            walk::visits(&mut WindowWalk(self, &tables), m, 0, |_, _| Ok(()))
+            let graph_eligible = self.window_graph_enabled
+                && !self.trace_active.get()
+                && !self.verify_window_active.get()
+                && self.expert_store.is_none()
+                && self.moe_heat.is_none()
+                && tables.packed_slots.is_none()
+                && parts.iter().all(|p| !p.state.is_vmm_f16());
+            if graph_eligible {
+                use crate::family::decode_step::window::{WindowGraphKey, run_window_graph};
+                let cow_bytes = cow_buf_guard
+                    .as_ref()
+                    .and_then(|g| g.as_ref())
+                    .map_or(0, DeviceBuffer::bytes);
+                let c_pfx = tables.cascade_shared_prefix;
+                let cascade_on = c_pfx > 0
+                    && self
+                        .cow_pool
+                        .as_ref()
+                        .is_some_and(|p| p.cascade_policy().should_dispatch(m, c_pfx));
+                let key = WindowGraphKey::new(
+                    m,
+                    window.cap,
+                    cow_bytes,
+                    if cascade_on { c_pfx } else { 0 },
+                    self.q8_kv,
+                );
+                let end_cur = run_window_graph(
+                    &self.window_replays,
+                    &self.window_cow_buf_bytes,
+                    &self.ctx,
+                    &self.stream,
+                    key,
+                    || {
+                        walk::visits(&mut WindowWalk(self, &tables), m, 0, |_, _| Ok(()))?;
+                        Ok(self.rows.core.cur.get())
+                    },
+                    || self.record_vmm_graph_fences(),
+                    || {
+                        if cascade_on && let Some(pool) = self.cow_pool.as_ref() {
+                            for l in &self.layers {
+                                if let Mixer::Attend { slot, .. } = &l.mixer
+                                    && self
+                                        .attn_slot_dims
+                                        .get(*slot)
+                                        .copied()
+                                        .unwrap_or(self.attn_dims)
+                                        .row_splits
+                                        >= 2
+                                {
+                                    pool.record_cascade_dispatch(m, c_pfx);
+                                }
+                            }
+                        }
+                    },
+                )?;
+                self.rows.core.cur.set(end_cur);
+                Ok(())
+            } else {
+                walk::visits(&mut WindowWalk(self, &tables), m, 0, |_, _| Ok(()))
+            }
         })();
         let fence_res = window_leases.finish_on(&self.ctx, &self.stream);
         walk_res?;
