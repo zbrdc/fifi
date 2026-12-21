@@ -2036,25 +2036,35 @@ static inline void derived_exact_tail_impl(
   const uint S = p.n_splits;
   const uint d_iters = D >> 5u;
 
-  const int len = (p.p0 >= 0) ? (p.p0 + (int)q_row + 1) : kv_len[0];
+  const bool p0_ok = p.p0 >= 0;
+  const bool p0_overflow = p0_ok && ((size_t)p.p0 + (size_t)q_row + 1u > 2147483647u);
+  const int len = p0_overflow ? 0 : (p0_ok ? (int)((size_t)p.p0 + (size_t)q_row + 1u) : kv_len[0]);
+  const size_t sealed_end = (size_t)p.sink_exact + (size_t)p.sealed_rows;
   const bool sealed_bad =
-      p.sealed_rows > 0u && ((size_t)p.sink_exact + (size_t)p.sealed_rows) > (size_t)max(len, 0);
-  const int sink_end = (p.sealed_rows == 0u) ? 0 : min((int)p.sink_exact, len);
-  const int tail_start = (p.sealed_rows == 0u) ? 0 : ((int)p.sink_exact + (int)p.sealed_rows);
-  const int tail_len = len - tail_start;
-  const bool cap_bad = (p.ring_mode != 0u) ? (tail_len > (int)p.cache_rows) : (len > (int)p.cache_rows);
-  const bool sink_bad = (p.ring_mode != 0u) && sink_end > 0 && p.has_sinks == 0u;
-  if (len < 1 || sealed_bad || cap_bad || sink_bad) {
+      p.sealed_rows > 0u && (len < 1 || sealed_end > (size_t)len);
+  if (p0_overflow || len < 1 || sealed_bad) {
     if (tid == 0u) {
       atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
       write_exact_head_status(out_m, out_l, p, q_row, kvh, split, NAN);
     }
     return;
   }
-  const int n_exact = sink_end + tail_len;
-  const int chunk = (n_exact + (int)S - 1) / (int)S;
-  const int e_begin = (int)split * chunk;
-  const int e_end = min(e_begin + chunk, n_exact);
+  const int sink_end = (p.sealed_rows == 0u) ? 0 : (int)min((size_t)p.sink_exact, (size_t)len);
+  const size_t tail_start = (p.sealed_rows == 0u) ? 0u : sealed_end;
+  const size_t tail_len = (size_t)len - tail_start;
+  const bool cap_bad = (p.ring_mode != 0u) ? (tail_len > (size_t)p.cache_rows) : ((size_t)len > (size_t)p.cache_rows);
+  const bool sink_bad = (p.ring_mode != 0u) && sink_end > 0 && p.has_sinks == 0u;
+  if (cap_bad || sink_bad) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+      write_exact_head_status(out_m, out_l, p, q_row, kvh, split, NAN);
+    }
+    return;
+  }
+  const size_t n_exact = (size_t)sink_end + tail_len;
+  const size_t chunk = (n_exact + (size_t)S - 1u) / (size_t)S;
+  const size_t e_begin = (size_t)split * chunk;
+  const size_t e_end = min(e_begin + chunk, n_exact);
   if (e_begin >= e_end) {
     if (tid == 0u) {
       write_exact_head_status(out_m, out_l, p, q_row, kvh, split, -INFINITY);
@@ -2093,17 +2103,17 @@ static inline void derived_exact_tail_impl(
     float l_w = 0.0f;
     int lbad = 0;
 
-    for (int e = e_begin; e < e_end; ++e) {
+    for (size_t e = e_begin; e < e_end; ++e) {
       device const half *kr;
       device const half *vr;
-      if (e < sink_end && p.ring_mode != 0u) {
-        const size_t soff = (size_t)e * kv_stride + head_off;
+      if (e < (size_t)sink_end && p.ring_mode != 0u) {
+        const size_t soff = e * kv_stride + head_off;
         kr = sink_k + soff;
         vr = sink_v + soff;
       } else {
-        const int r_abs = (e < sink_end) ? e : (tail_start + (e - sink_end));
-        const int r = (p.ring_mode != 0u) ? (r_abs % (int)p.cache_rows) : r_abs;
-        const size_t roff = (size_t)r * kv_stride + head_off;
+        const size_t r_abs = (e < (size_t)sink_end) ? e : (tail_start + (e - (size_t)sink_end));
+        const size_t r = (p.ring_mode != 0u) ? (r_abs % (size_t)p.cache_rows) : r_abs;
+        const size_t roff = r * kv_stride + head_off;
         kr = k_cache + roff;
         vr = v_cache + roff;
       }
@@ -2229,7 +2239,13 @@ kernel void derived_k2v1_merge_combine(device const float *drv_m [[buffer(0)]],
   const size_t kvh = (p.m_rows > 1u) ? ((size_t)tg_id.z % H) : (size_t)tg_id.z;
   const size_t S = (size_t)p.n_splits;
   const size_t E = (size_t)p.exact_splits;
-  if (kvh >= H || g >= G || d_tile * 32u >= D || E > kMaxExactSplits) {
+  if (kvh >= H || g >= G || d_tile * 32u >= D) {
+    return;
+  }
+  if (E > kMaxExactSplits) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+    }
     return;
   }
   if (p.m_rows > 1u) {

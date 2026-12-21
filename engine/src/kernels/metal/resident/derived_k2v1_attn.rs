@@ -800,8 +800,15 @@ fn plan_exact_tail_call(
     }
 
     let _ = i32::try_from(s.cache_rows).map_err(|_| rule("cache_rows exceeds i32::MAX"))?;
-    let _ = i32::try_from(s.sink_exact).map_err(|_| rule("sink_exact exceeds i32::MAX"))?;
-    let _ = i32::try_from(s.sealed_rows).map_err(|_| rule("sealed_rows exceeds i32::MAX"))?;
+    let _ = s
+        .sink_exact
+        .checked_add(s.sealed_rows)
+        .and_then(|sum| i32::try_from(sum).ok())
+        .ok_or_else(|| rule("sink_exact + sealed_rows exceeds i32::MAX"))?;
+    if s.p0 >= 0 {
+        let _ = i32::try_from(i64::from(s.p0) + s.m_rows as i64)
+            .map_err(|_| rule("p0 + m_rows exceeds i32::MAX"))?;
+    }
     let q_elems = s
         .m_rows
         .checked_mul(s.n_kv_head)

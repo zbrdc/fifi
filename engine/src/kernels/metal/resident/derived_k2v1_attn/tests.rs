@@ -2963,50 +2963,11 @@ fn metal_derived_k2v1_d128_matches_d256_bitwise_and_refuses_d256() {
 }
 
 fn f32_to_f16_bits(x: f32) -> u16 {
-    let b = x.to_bits();
-    let sign = ((b >> 16) & 0x8000) as u16;
-    let exp = ((b >> 23) & 0xff) as i32;
-    let mant = b & 0x7f_ffff;
-    if exp == 255 {
-        return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
-    }
-    let e = exp - 127 + 15;
-    if e >= 31 {
-        return sign | 0x7c00;
-    }
-    if e <= 0 {
-        if e < -10 {
-            return sign;
-        }
-        let m = mant | 0x80_0000;
-        let shift = 14 - e;
-        let half = (m >> shift) as u16;
-        let round_bit = 1u32 << (shift - 1);
-        let rem = m & ((1u32 << shift) - 1);
-        let inc = rem > round_bit || (rem == round_bit && (half & 1) != 0);
-        return sign | (half + u16::from(inc));
-    }
-    let half_m = (mant >> 13) as u16;
-    let rem = mant & 0x1fff;
-    let inc = rem > 0x1000 || (rem == 0x1000 && (half_m & 1) != 0);
-    sign | (((e as u16) << 10) + half_m + u16::from(inc))
+    half::f16::from_f32(x).to_bits()
 }
 
 fn f16_bits_to_f64(h: u16) -> f64 {
-    let sign = if (h & 0x8000) != 0 { -1.0 } else { 1.0 };
-    let exp = ((h >> 10) & 0x1f) as i32;
-    let mant = (h & 0x03ff) as f64;
-    if exp == 0 {
-        sign * mant * 2.0f64.powi(-24)
-    } else if exp == 31 {
-        if mant == 0.0 {
-            sign * f64::INFINITY
-        } else {
-            f64::NAN
-        }
-    } else {
-        sign * (1.0 + mant / 1024.0) * 2.0f64.powi(exp - 15)
-    }
+    half::f16::from_bits(h).to_f64()
 }
 
 fn f16_bytes(v: &[u16]) -> Vec<u8> {
@@ -3015,10 +2976,7 @@ fn f16_bytes(v: &[u16]) -> Vec<u8> {
 
 #[test]
 fn metal_derived_exact_tail_and_merge_combine_parity_and_refusals() {
-    let Some(rig) = Rig::open("metal_derived_exact_tail_and_merge_combine_parity_and_refusals")
-    else {
-        return;
-    };
+    let rig = Rig::new();
     let ctx = &rig.ctx;
     for &hd in &[128usize, 256usize] {
         let (hkv, gqa, cache_rows, sink_exact, sealed_rows) =
@@ -3054,24 +3012,24 @@ fn metal_derived_exact_tail_and_merge_combine_parity_and_refusals() {
             .collect();
         let dv_f32 = synth(n_pages * hkv * gqa * drv_sp * hd, 0x8042);
 
-        let q_buf = rig.upload(&f32_bytes(&q_f32), "q");
-        let k_buf = rig.upload(&f16_bytes(&k_f16), "k");
-        let v_buf = rig.upload(&f16_bytes(&v_f16), "v");
-        let sk_buf = rig.upload(&f16_bytes(&sink_k_f16), "sink_k");
-        let sv_buf = rig.upload(&f16_bytes(&sink_v_f16), "sink_v");
-        let kv_len_buf = rig.upload(&(kv_len_val as i32).to_le_bytes(), "kv_len");
-        let sinks_buf = rig.upload(&f32_bytes(&sinks_f32), "sinks");
-        let proj_buf = rig.upload(&f32_bytes(&proj_f32), "proj");
-        let dm_buf = rig.upload(&f32_bytes(&dm_f32), "dm");
-        let dl_buf = rig.upload(&f32_bytes(&dl_f32), "dl");
-        let dv_buf = rig.upload(&f32_bytes(&dv_f32), "dv");
+        let q_buf = Padded::new(ctx, &f32_bytes(&q_f32), 0);
+        let k_buf = Padded::new(ctx, &f16_bytes(&k_f16), 0);
+        let v_buf = Padded::new(ctx, &f16_bytes(&v_f16), 0);
+        let sk_buf = Padded::new(ctx, &f16_bytes(&sink_k_f16), 0);
+        let sv_buf = Padded::new(ctx, &f16_bytes(&sink_v_f16), 0);
+        let kv_len_buf = Padded::new(ctx, &(kv_len_val as i32).to_le_bytes(), 0);
+        let sinks_buf = Padded::new(ctx, &f32_bytes(&sinks_f32), 0);
+        let proj_buf = Padded::new(ctx, &f32_bytes(&proj_f32), 0);
+        let dm_buf = Padded::new(ctx, &f32_bytes(&dm_f32), 0);
+        let dl_buf = Padded::new(ctx, &f32_bytes(&dl_f32), 0);
+        let dv_buf = Padded::new(ctx, &f32_bytes(&dv_f32), 0);
 
         // 1) Ring-mode decode (p0 == -1, device kv_len=20, tail_start=8, tail_len=12 wraps across 18).
-        let ex_m = rig.zeros(hkv * gqa * ex_sp * 4, "ex_m");
-        let ex_l = rig.zeros(hkv * gqa * ex_sp * 4, "ex_l");
-        let ex_v = rig.zeros(hkv * gqa * ex_sp * hd * 4, "ex_v");
-        let out_buf = rig.zeros(hkv * gqa * hd * 4, "out");
-        let st_buf = rig.zeros(4, "st");
+        let ex_m = Padded::new(ctx, &vec![0u8; hkv * gqa * ex_sp * 4], 0);
+        let ex_l = Padded::new(ctx, &vec![0u8; hkv * gqa * ex_sp * 4], 0);
+        let ex_v = Padded::new(ctx, &vec![0u8; hkv * gqa * ex_sp * hd * 4], 0);
+        let out_buf = Padded::new(ctx, &vec![0u8; hkv * gqa * hd * 4], 0);
+        let st_buf = Padded::new(ctx, &u32_bytes(&[0]), 0);
         ctx.derived_exact_tail(DerivedExactTailCall {
             q: q_buf.all(),
             k_cache: k_buf.all(),
@@ -3196,14 +3154,14 @@ fn metal_derived_exact_tail_and_merge_combine_parity_and_refusals() {
         .into_iter()
         .map(f32_to_f16_bits)
         .collect();
-    let q_b = rig.upload(&f32_bytes(&q_f32), "pq");
-    let k_b = rig.upload(&f16_bytes(&k_f16), "pk");
-    let v_b = rig.upload(&f16_bytes(&v_f16), "pv");
-    let em = rig.zeros(m_rows * hkv * gqa * ex_sp * 4, "pem");
-    let el = rig.zeros(m_rows * hkv * gqa * ex_sp * 4, "pel");
-    let ev = rig.zeros(m_rows * hkv * gqa * ex_sp * hd * 4, "pev");
-    let pout = rig.zeros(m_rows * hkv * gqa * hd * 4, "pout");
-    let pst = rig.zeros(4, "pst");
+    let q_b = Padded::new(ctx, &f32_bytes(&q_f32), 0);
+    let k_b = Padded::new(ctx, &f16_bytes(&k_f16), 0);
+    let v_b = Padded::new(ctx, &f16_bytes(&v_f16), 0);
+    let em = Padded::new(ctx, &vec![0u8; m_rows * hkv * gqa * ex_sp * 4], 0);
+    let el = Padded::new(ctx, &vec![0u8; m_rows * hkv * gqa * ex_sp * 4], 0);
+    let ev = Padded::new(ctx, &vec![0u8; m_rows * hkv * gqa * ex_sp * hd * 4], 0);
+    let pout = Padded::new(ctx, &vec![0u8; m_rows * hkv * gqa * hd * 4], 0);
+    let pst = Padded::new(ctx, &u32_bytes(&[0]), 0);
     ctx.derived_exact_tail(DerivedExactTailCall {
         q: q_b.all(),
         k_cache: k_b.all(),
@@ -3290,6 +3248,7 @@ fn metal_derived_exact_tail_and_merge_combine_parity_and_refusals() {
             }
         }
     }
+    eprintln!("prefill exact_tail+combine pworst={pworst:.3e}");
     assert!(pworst < 5e-5, "prefill exact_tail+combine pworst={pworst}");
 
     // 3) Refusal checks: host validation errors before encoding + device status |= 4 on cap_bad.
@@ -3347,11 +3306,11 @@ fn metal_derived_exact_tail_and_merge_combine_parity_and_refusals() {
         })
         .is_err()
     );
-    let bad_st = rig.zeros(4, "bad_st");
-    let bad_em = rig.zeros(hkv * gqa * ex_sp * 4, "bad_em");
-    let bad_el = rig.zeros(hkv * gqa * ex_sp * 4, "bad_el");
-    let bad_ev = rig.zeros(hkv * gqa * ex_sp * hd * 4, "bad_ev");
-    let bad_len = rig.upload(&(cache_rows as i32 + 1).to_le_bytes(), "bad_len");
+    let bad_st = Padded::new(ctx, &u32_bytes(&[0]), 0);
+    let bad_em = Padded::new(ctx, &vec![0u8; hkv * gqa * ex_sp * 4], 0);
+    let bad_el = Padded::new(ctx, &vec![0u8; hkv * gqa * ex_sp * 4], 0);
+    let bad_ev = Padded::new(ctx, &vec![0u8; hkv * gqa * ex_sp * hd * 4], 0);
+    let bad_len = Padded::new(ctx, &(cache_rows as i32 + 1).to_le_bytes(), 0);
     ctx.derived_exact_tail(DerivedExactTailCall {
         q: q_b.all(),
         k_cache: k_b.all(),
@@ -3379,4 +3338,473 @@ fn metal_derived_exact_tail_and_merge_combine_parity_and_refusals() {
     })
     .expect("cap_bad launch");
     assert_eq!(read_u32(&bad_st, "cap_bad st"), 4);
+    assert!(floats(&bad_em.read("bad_em")).iter().all(|v| v.is_nan()));
+    assert!(floats(&bad_el.read("bad_el")).iter().all(|&v| v == 0.0));
+
+    // 4) Extended coverage: multi-row with n_pages>0 + proj, drv_parts>256, asymmetric optionals,
+    //    non-ring sealed+sink, empty tail (n_exact==0), empty splits (ex_sp > n_exact),
+    //    fail-closed status|=4 (NaN, sealed_bad, kv_len<=0, ring cap_bad, empty merge sentinel),
+    //    and host refusal checks (p0/kv_len, ring/sinks, ld, overlap, paired-sum overflow).
+    let (mr_hd, mr_hkv, mr_gqa, mr_rows, mr_pg, mr_sp, mr_ex) =
+        (128usize, 2usize, 2usize, 3usize, 5usize, 64usize, 4usize);
+    let mr_head_base = 1usize;
+    let mr_ld = (mr_head_base + mr_hkv * mr_gqa) * 2 * mr_hd + 8;
+    let mr_dm: Vec<f32> = synth(mr_rows * mr_pg * mr_hkv * mr_gqa * mr_sp, 0x3311)
+        .into_iter()
+        .map(|x| x * 0.25)
+        .collect();
+    let mr_dl: Vec<f32> = (0..mr_rows * mr_pg * mr_hkv * mr_gqa * mr_sp)
+        .map(|i| 0.1 + (i % 5) as f32 * 0.2)
+        .collect();
+    let mr_dv = synth(mr_rows * mr_pg * mr_hkv * mr_gqa * mr_sp * mr_hd, 0x4411);
+    let mr_em: Vec<f32> = synth(mr_rows * mr_hkv * mr_gqa * mr_ex, 0x5511)
+        .into_iter()
+        .map(|x| x * 0.25)
+        .collect();
+    let mr_el: Vec<f32> = (0..mr_rows * mr_hkv * mr_gqa * mr_ex)
+        .map(|i| 0.2 + (i % 3) as f32 * 0.1)
+        .collect();
+    let mr_ev = synth(mr_rows * mr_hkv * mr_gqa * mr_ex * mr_hd, 0x6611);
+    let mr_sinks = vec![-0.25f32, 0.1, 0.3, -0.5];
+    let mr_proj = synth(mr_rows * mr_ld, 0x7711);
+    let mr_dm_b = Padded::new(ctx, &f32_bytes(&mr_dm), 0);
+    let mr_dl_b = Padded::new(ctx, &f32_bytes(&mr_dl), 0);
+    let mr_dv_b = Padded::new(ctx, &f32_bytes(&mr_dv), 0);
+    let mr_em_b = Padded::new(ctx, &f32_bytes(&mr_em), 0);
+    let mr_el_b = Padded::new(ctx, &f32_bytes(&mr_el), 0);
+    let mr_ev_b = Padded::new(ctx, &f32_bytes(&mr_ev), 0);
+    let mr_sk_b = Padded::new(ctx, &f32_bytes(&mr_sinks), 0);
+    let mr_pj_b = Padded::new(ctx, &f32_bytes(&mr_proj), 0);
+    let mr_out = Padded::new(ctx, &vec![0u8; mr_rows * mr_hkv * mr_gqa * mr_hd * 4], 0);
+    let mr_st = Padded::new(ctx, &u32_bytes(&[0]), 0);
+    // (a) m_rows=3, drv_parts=320 (>256), sinks=None, proj=Some
+    ctx.derived_k2v1_merge_combine(DerivedK2v1MergeCombineCall {
+        drv_m: Some(mr_dm_b.all()),
+        drv_l: Some(mr_dl_b.all()),
+        drv_v: Some(mr_dv_b.all()),
+        ex_m: mr_em_b.all(),
+        ex_l: mr_el_b.all(),
+        ex_v: mr_ev_b.all(),
+        sinks: None,
+        proj: Some(mr_pj_b.all()),
+        out: mr_out.all(),
+        status: mr_st.all(),
+        shape: DerivedK2v1MergeCombineShape {
+            head_dim: mr_hd,
+            gqa_group: mr_gqa,
+            n_pages: mr_pg,
+            n_splits: mr_sp,
+            exact_splits: mr_ex,
+            head_base: mr_head_base,
+            ld: mr_ld,
+            n_kv_head: mr_hkv,
+            m_rows: mr_rows,
+        },
+    })
+    .expect("mr 320-part combine");
+    assert_eq!(read_u32(&mr_st, "mr 320-part st"), 0);
+    let mr_got = floats(&mr_out.read("mr_out"));
+    let mut mr_worst = 0.0f64;
+    for r in 0..mr_rows {
+        let drow = r * mr_pg * mr_hkv * mr_gqa * mr_sp;
+        let erow = r * mr_hkv * mr_gqa * mr_ex;
+        for kvh in 0..mr_hkv {
+            for g in 0..mr_gqa {
+                let hg = kvh * mr_gqa + g;
+                let mut mx = f64::NEG_INFINITY;
+                for p in 0..mr_pg {
+                    for sp in 0..mr_sp {
+                        let i = drow + ((p * mr_hkv + kvh) * mr_gqa + g) * mr_sp + sp;
+                        mx = mx.max(f64::from(mr_dm[i]));
+                    }
+                }
+                for sp in 0..mr_ex {
+                    let i = erow + hg * mr_ex + sp;
+                    mx = mx.max(f64::from(mr_em[i]));
+                }
+                let mut lt = 0.0f64;
+                let mut acc = vec![0.0f64; mr_hd];
+                for p in 0..mr_pg {
+                    for sp in 0..mr_sp {
+                        let i = drow + ((p * mr_hkv + kvh) * mr_gqa + g) * mr_sp + sp;
+                        let w = (f64::from(mr_dm[i]) - mx).exp();
+                        lt += f64::from(mr_dl[i]) * w;
+                        for d in 0..mr_hd {
+                            acc[d] += f64::from(mr_dv[i * mr_hd + d]) * w;
+                        }
+                    }
+                }
+                for sp in 0..mr_ex {
+                    let i = erow + hg * mr_ex + sp;
+                    let w = (f64::from(mr_em[i]) - mx).exp();
+                    lt += f64::from(mr_el[i]) * w;
+                    for d in 0..mr_hd {
+                        acc[d] += f64::from(mr_ev[i * mr_hd + d]) * w;
+                    }
+                }
+                for d in 0..mr_hd {
+                    let gate =
+                        f64::from(mr_proj[r * mr_ld + (mr_head_base + hg) * 2 * mr_hd + mr_hd + d]);
+                    let want = (acc[d] / lt) * (1.0 / (1.0 + (-gate).exp()));
+                    mr_worst = mr_worst.max(
+                        (f64::from(mr_got[(r * mr_hkv * mr_gqa + hg) * mr_hd + d]) - want).abs(),
+                    );
+                }
+            }
+        }
+    }
+    eprintln!("mr 320-part proj-only worst={mr_worst:.3e}");
+    assert!(mr_worst < 5e-5, "mr 320-part worst={mr_worst}");
+
+    // (b) Asymmetric sinks=Some, proj=None
+    ctx.derived_k2v1_merge_combine(DerivedK2v1MergeCombineCall {
+        drv_m: None,
+        drv_l: None,
+        drv_v: None,
+        ex_m: mr_em_b.all(),
+        ex_l: mr_el_b.all(),
+        ex_v: mr_ev_b.all(),
+        sinks: Some(mr_sk_b.all()),
+        proj: None,
+        out: mr_out.all(),
+        status: mr_st.all(),
+        shape: DerivedK2v1MergeCombineShape {
+            head_dim: mr_hd,
+            gqa_group: mr_gqa,
+            n_pages: 0,
+            n_splits: 0,
+            exact_splits: mr_ex,
+            head_base: 0,
+            ld: 0,
+            n_kv_head: mr_hkv,
+            m_rows: mr_rows,
+        },
+    })
+    .expect("sinks-only combine");
+    assert_eq!(read_u32(&mr_st, "sinks-only st"), 0);
+
+    // (c) Non-ring sealed+sink (ring=false, sink_exact=2, sealed=4, len=9 -> n_exact=5) with empty split (ex_sp=8)
+    let nr_st = Padded::new(ctx, &u32_bytes(&[0]), 0);
+    let nr_em = Padded::new(ctx, &vec![0u8; hkv * gqa * 8 * 4], 0);
+    let nr_el = Padded::new(ctx, &vec![0u8; hkv * gqa * 8 * 4], 0);
+    let nr_ev = Padded::new(ctx, &vec![0u8; hkv * gqa * 8 * hd * 4], 0);
+    let nr_len = Padded::new(ctx, &9i32.to_le_bytes(), 0);
+    ctx.derived_exact_tail(DerivedExactTailCall {
+        q: q_b.all(),
+        k_cache: k_b.all(),
+        v_cache: v_b.all(),
+        sink_k: None,
+        sink_v: None,
+        kv_len: Some(nr_len.all()),
+        out_m: nr_em.all(),
+        out_l: nr_el.all(),
+        out_v: nr_ev.all(),
+        status: nr_st.all(),
+        shape: DerivedExactTailShape {
+            head_dim: hd,
+            gqa_group: gqa,
+            n_kv_head: hkv,
+            cache_rows,
+            sink_exact: 2,
+            sealed_rows: 4,
+            n_splits: 8,
+            ring_mode: false,
+            p0: -1,
+            m_rows: 1,
+            scale,
+        },
+    })
+    .expect("non-ring sealed+sink");
+    assert_eq!(read_u32(&nr_st, "non-ring sealed+sink st"), 0);
+    let nr_em_v = floats(&nr_em.read("nr_em"));
+    assert!(nr_em_v.iter().any(|&v| v == f32::NEG_INFINITY));
+
+    // (d) Empty exact tail (sink_exact=0, len==sealed_rows=4 -> n_exact=0)
+    let ez_st = Padded::new(ctx, &u32_bytes(&[0]), 0);
+    let ez_len = Padded::new(ctx, &4i32.to_le_bytes(), 0);
+    ctx.derived_exact_tail(DerivedExactTailCall {
+        q: q_b.all(),
+        k_cache: k_b.all(),
+        v_cache: v_b.all(),
+        sink_k: None,
+        sink_v: None,
+        kv_len: Some(ez_len.all()),
+        out_m: bad_em.all(),
+        out_l: bad_el.all(),
+        out_v: bad_ev.all(),
+        status: ez_st.all(),
+        shape: DerivedExactTailShape {
+            head_dim: hd,
+            gqa_group: gqa,
+            n_kv_head: hkv,
+            cache_rows,
+            sink_exact: 0,
+            sealed_rows: 4,
+            n_splits: ex_sp,
+            ring_mode: false,
+            p0: -1,
+            m_rows: 1,
+            scale,
+        },
+    })
+    .expect("empty exact tail");
+    assert_eq!(read_u32(&ez_st, "empty tail st"), 0);
+    assert!(floats(&bad_el.read("ez_el")).iter().all(|&v| v == 0.0));
+
+    // (e) Fail-closed status|=4: NaN q, sealed_bad, kv_len<=0, ring cap_bad, empty merge sentinel
+    let mut nan_q = q_f32[..hkv * gqa * hd].to_vec();
+    nan_q[0] = f32::NAN;
+    let nan_qb = Padded::new(ctx, &f32_bytes(&nan_q), 0);
+    let zero_l = Padded::new(ctx, &vec![0u8; mr_rows * mr_hkv * mr_gqa * mr_ex * 4], 0);
+    let neg_m = Padded::new(
+        ctx,
+        &f32_bytes(&vec![f32::NEG_INFINITY; mr_rows * mr_hkv * mr_gqa * mr_ex]),
+        0,
+    );
+    let sent_out = Padded::new(
+        ctx,
+        &f32_bytes(&vec![1234.0f32; mr_rows * mr_hkv * mr_gqa * mr_hd]),
+        0,
+    );
+    let sentinel_st = Padded::new(ctx, &u32_bytes(&[0]), 0);
+    ctx.derived_k2v1_merge_combine(DerivedK2v1MergeCombineCall {
+        drv_m: None,
+        drv_l: None,
+        drv_v: None,
+        ex_m: neg_m.all(),
+        ex_l: zero_l.all(),
+        ex_v: mr_ev_b.all(),
+        sinks: None,
+        proj: None,
+        out: sent_out.all(),
+        status: sentinel_st.all(),
+        shape: DerivedK2v1MergeCombineShape {
+            head_dim: mr_hd,
+            gqa_group: mr_gqa,
+            n_pages: 0,
+            n_splits: 0,
+            exact_splits: mr_ex,
+            head_base: 0,
+            ld: 0,
+            n_kv_head: mr_hkv,
+            m_rows: mr_rows,
+        },
+    })
+    .expect("all-empty merge");
+    assert_eq!(read_u32(&sentinel_st, "all-empty merge st"), 4);
+    assert!(
+        floats(&sent_out.read("sent_out"))
+            .iter()
+            .all(|&v| v == 1234.0)
+    );
+
+    let nan_st = Padded::new(ctx, &u32_bytes(&[0]), 0);
+    let ok_len = Padded::new(ctx, &3i32.to_le_bytes(), 0);
+    ctx.derived_exact_tail(DerivedExactTailCall {
+        q: nan_qb.all(),
+        k_cache: k_b.all(),
+        v_cache: v_b.all(),
+        sink_k: None,
+        sink_v: None,
+        kv_len: Some(ok_len.all()),
+        out_m: bad_em.all(),
+        out_l: bad_el.all(),
+        out_v: bad_ev.all(),
+        status: nan_st.all(),
+        shape: DerivedExactTailShape {
+            head_dim: hd,
+            gqa_group: gqa,
+            n_kv_head: hkv,
+            cache_rows,
+            sink_exact: 0,
+            sealed_rows: 0,
+            n_splits: ex_sp,
+            ring_mode: false,
+            p0: -1,
+            m_rows: 1,
+            scale,
+        },
+    })
+    .expect("nan q tail");
+    assert_eq!(read_u32(&nan_st, "nan q st"), 4);
+
+    for (label, len_val, sink_e, sealed_r, ring) in [
+        ("sealed_bad", 3i32, 2usize, 3usize, false),
+        ("kv_len_zero", 0i32, 0usize, 0usize, false),
+        (
+            "ring_cap_bad",
+            (cache_rows + 5) as i32,
+            0usize,
+            4usize,
+            true,
+        ),
+    ] {
+        let st = Padded::new(ctx, &u32_bytes(&[0]), 0);
+        let lv = Padded::new(ctx, &len_val.to_le_bytes(), 0);
+        ctx.derived_exact_tail(DerivedExactTailCall {
+            q: q_b.all(),
+            k_cache: k_b.all(),
+            v_cache: v_b.all(),
+            sink_k: None,
+            sink_v: None,
+            kv_len: Some(lv.all()),
+            out_m: bad_em.all(),
+            out_l: bad_el.all(),
+            out_v: bad_ev.all(),
+            status: st.all(),
+            shape: DerivedExactTailShape {
+                head_dim: hd,
+                gqa_group: gqa,
+                n_kv_head: hkv,
+                cache_rows,
+                sink_exact: sink_e,
+                sealed_rows: sealed_r,
+                n_splits: ex_sp,
+                ring_mode: ring,
+                p0: -1,
+                m_rows: 1,
+                scale,
+            },
+        })
+        .expect(label);
+        assert_eq!(read_u32(&st, label), 4, "{label}");
+    }
+
+    // (f) Additional host refusals (overflow paired sums, p0/kv_len, ring/sinks, ld, overlap)
+    assert!(
+        ctx.derived_exact_tail(DerivedExactTailCall {
+            q: q_b.all(),
+            k_cache: k_b.all(),
+            v_cache: v_b.all(),
+            sink_k: None,
+            sink_v: None,
+            kv_len: None,
+            out_m: em.all(),
+            out_l: el.all(),
+            out_v: ev.all(),
+            status: pst.all(),
+            shape: DerivedExactTailShape {
+                head_dim: hd,
+                gqa_group: gqa,
+                n_kv_head: hkv,
+                cache_rows,
+                sink_exact: 0,
+                sealed_rows: 0,
+                n_splits: ex_sp,
+                ring_mode: false,
+                p0: i32::MAX,
+                m_rows: 2,
+                scale,
+            },
+        })
+        .is_err()
+    );
+    assert!(
+        ctx.derived_exact_tail(DerivedExactTailCall {
+            q: q_b.all(),
+            k_cache: k_b.all(),
+            v_cache: v_b.all(),
+            sink_k: None,
+            sink_v: None,
+            kv_len: None,
+            out_m: em.all(),
+            out_l: el.all(),
+            out_v: ev.all(),
+            status: pst.all(),
+            shape: DerivedExactTailShape {
+                head_dim: hd,
+                gqa_group: gqa,
+                n_kv_head: hkv,
+                cache_rows,
+                sink_exact: i32::MAX as usize,
+                sealed_rows: 1,
+                n_splits: ex_sp,
+                ring_mode: false,
+                p0: 0,
+                m_rows: 1,
+                scale,
+            },
+        })
+        .is_err()
+    );
+    assert!(
+        ctx.derived_exact_tail(DerivedExactTailCall {
+            q: q_b.all(),
+            k_cache: k_b.all(),
+            v_cache: v_b.all(),
+            sink_k: None,
+            sink_v: None,
+            kv_len: Some(ok_len.all()),
+            out_m: em.all(),
+            out_l: el.all(),
+            out_v: ev.all(),
+            status: pst.all(),
+            shape: DerivedExactTailShape {
+                head_dim: hd,
+                gqa_group: gqa,
+                n_kv_head: hkv,
+                cache_rows,
+                sink_exact: 0,
+                sealed_rows: 0,
+                n_splits: ex_sp,
+                ring_mode: false,
+                p0: 0,
+                m_rows: 1,
+                scale,
+            },
+        })
+        .is_err()
+    );
+    assert!(
+        ctx.derived_k2v1_merge_combine(DerivedK2v1MergeCombineCall {
+            drv_m: None,
+            drv_l: None,
+            drv_v: None,
+            ex_m: mr_em_b.all(),
+            ex_l: mr_el_b.all(),
+            ex_v: mr_ev_b.all(),
+            sinks: None,
+            proj: Some(mr_pj_b.all()),
+            out: mr_out.all(),
+            status: mr_st.all(),
+            shape: DerivedK2v1MergeCombineShape {
+                head_dim: mr_hd,
+                gqa_group: mr_gqa,
+                n_pages: 0,
+                n_splits: 0,
+                exact_splits: mr_ex,
+                head_base: mr_head_base,
+                ld: 4,
+                n_kv_head: mr_hkv,
+                m_rows: mr_rows,
+            },
+        })
+        .is_err()
+    );
+    assert!(
+        ctx.derived_k2v1_merge_combine(DerivedK2v1MergeCombineCall {
+            drv_m: None,
+            drv_l: None,
+            drv_v: None,
+            ex_m: mr_em_b.all(),
+            ex_l: mr_el_b.all(),
+            ex_v: mr_ev_b.all(),
+            sinks: None,
+            proj: None,
+            out: mr_ev_b.all(),
+            status: mr_st.all(),
+            shape: DerivedK2v1MergeCombineShape {
+                head_dim: mr_hd,
+                gqa_group: mr_gqa,
+                n_pages: 0,
+                n_splits: 0,
+                exact_splits: mr_ex,
+                head_base: 0,
+                ld: 0,
+                n_kv_head: mr_hkv,
+                m_rows: mr_rows,
+            },
+        })
+        .is_err()
+    );
 }
