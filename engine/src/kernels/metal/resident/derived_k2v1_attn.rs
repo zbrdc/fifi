@@ -300,7 +300,7 @@ impl MetalContext {
         table_shared: bool,
         exact_k2v1: bool,
     ) -> Result<(), EngError> {
-        let mut frame = self.frame_of(1);
+        let mut frame = self.frame();
         frame.derived_k2v1_attn_gqa_pages_with_mode(
             call,
             tile_g,
