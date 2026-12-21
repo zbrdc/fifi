@@ -11,6 +11,8 @@
  *   kv_slot   offset 12  reserved; equals pos
  *   status    offset 16  flags by mask: 1 router fault; 2 non-finite logits row (argmax);
  *                        4 invalid step state (step_begin; a defect when it appears)
+ *   pad[0]    offset 20  winning logit bits (IEEE 754 f32) written by argmax_final_k;
+ *                        pad[1..3] are unused padding
  * A valid state is 0 <= pos <= 2^30 - 2, kv_len == pos + 1, kv_slot == pos.
  * token_id and status stay the device source of truth; the result pair of argmax is a copy.
  *

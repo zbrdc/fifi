@@ -66,14 +66,22 @@ fn cpu_rejects(logits: &[f32]) -> bool {
 
 /// The device rule: a NaN never wins, the largest value wins, the lowest index on a tie, and a
 /// row with no comparable value gives -1.
-fn ref_row(logits: &[f32]) -> i32 {
+/// The device rule for the winning value: -INFINITY when no comparable value exists (matches
+/// `argmax_final_k`'s `pad[0]` write).
+fn ref_row_best(logits: &[f32]) -> (i32, f32) {
     let mut best: Option<(f32, usize)> = None;
     for (index, &value) in logits.iter().enumerate() {
         if !value.is_nan() && best.is_none_or(|(top, _)| value > top) {
             best = Some((value, index));
         }
     }
-    best.map_or(-1, |(_, index)| i32::try_from(index).expect("row index"))
+    best.map_or((-1, f32::NEG_INFINITY), |(value, index)| {
+        (i32::try_from(index).expect("row index"), value)
+    })
+}
+
+fn ref_row(logits: &[f32]) -> i32 {
+    ref_row_best(logits).0
 }
 
 fn valid_state(p: &StepParams) -> bool {
@@ -231,9 +239,16 @@ impl Fx {
             let sampler = i32::try_from(cpu_argmax(row)).expect("row index");
             assert_eq!(pair.token, sampler, "{case}: the sampler rule");
         }
+        let (want_token, want_value) = ref_row_best(row);
         assert_eq!(after.token_id, pair.token, "{case}: token_id");
+        assert_eq!(after.token_id, want_token, "{case}: token_id ref");
         assert_eq!(after.status, pair.status.0, "{case}: params status");
-        let untouched = |p: &StepParams| (p.pos, p.kv_len, p.kv_slot, p.pad);
+        assert_eq!(
+            after.pad[0],
+            want_value.to_bits() as i32,
+            "{case}: winning logit bits"
+        );
+        let untouched = |p: &StepParams| (p.pos, p.kv_len, p.kv_slot, p.pad[1], p.pad[2]);
         assert_eq!(untouched(&after), untouched(&start), "{case}: other words");
         assert!(pair.matches_params(&after), "{case}: the pair is a copy");
         pair

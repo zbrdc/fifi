@@ -137,6 +137,7 @@ __global__ void __launch_bounds__(kBlocks) argmax_final_k(const float *pv, const
         // atomicOr with 0 still returns the current word, so the result pair sees the final status.
         const int before = atomicOr(&p->status, bits);
         p->token_id = token;  // token chaining: the next replay embeds this token
+        p->pad[0] = __float_as_int(bv);  // winning logit bits for multi-card merge without D2H logit read
         if (result != NULL) {
             result[0] = token;
             result[1] = before | bits;

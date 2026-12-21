@@ -578,7 +578,7 @@ impl CardSession {
     /// The one launch path of a token: run the whole distributed step, fold
     /// the status words, and optionally retain the already-computed shard winners.
     /// The caller advances `fed` after the requested readback succeeds.
-    fn run_token(&mut self, token: u32, output: TokenOutput) -> Result<Vec<i32>, EngError> {
+    fn run_token(&mut self, token: u32, output: TokenOutput) -> Result<Vec<(i32, f32)>, EngError> {
         self.require_healthy()?;
         check_token_id(token, self.sampler_vocab)?;
         if self.sequence.fed >= self.context_limit {
@@ -670,7 +670,7 @@ impl CardSession {
     /// Reads and folds every card's step-status and ring-status words. Any
     /// nonzero word poisons the session and returns a `Backend` error
     /// naming the card and the words.
-    fn fold_statuses(&mut self, output: TokenOutput) -> Result<Vec<i32>, EngError> {
+    fn fold_statuses(&mut self, output: TokenOutput) -> Result<Vec<(i32, f32)>, EngError> {
         let mut winners = Vec::new();
         let cards = self.stack.shards().len();
         let mut step_words = Vec::with_capacity(cards);
@@ -679,13 +679,14 @@ impl CardSession {
             let stream = &self.stack.streams()[card];
             let mut bytes = [0u8; 4];
             let status = if output == TokenOutput::ShardWinners {
-                // Argmax writes the local id and status into StepParams. Advance updates
-                // the position fields only. Read both in the existing status transfer.
+                // Argmax writes the local id, winning logit bits (pad[0]), and status into
+                // StepParams. Advance updates the position fields only. Read all three in the
+                // existing status transfer to eliminate the per-card logit D2H read.
                 let word = self.sequence.states[card].word(Word::StepParams)?;
                 let mut data = [0u8; STEP_PARAMS_BYTES];
                 word.buffer().read_at(stream, word.offset(), &mut data)?;
                 let params = StepParams::from_bytes(data);
-                winners.push(params.token_id);
+                winners.push((params.token_id, params.winning_logit()));
                 params.status as u32
             } else {
                 let step = self.sequence.states[card].step_status()?;
@@ -724,27 +725,15 @@ impl CardSession {
         self.stack.shards()[card].tensor(index)
     }
 
-    fn winning_token(&self, winners: &[i32], vocab: usize) -> Result<Option<u32>, EngError> {
+    fn winning_token(&self, winners: &[(i32, f32)], vocab: usize) -> Result<Option<u32>, EngError> {
         let shards = self
             .logits_starts
             .iter()
             .copied()
             .zip(&self.heads)
             .zip(winners)
-            .map(|((start, head), &local)| (start, head.n_rows(), local));
-        merge_visible_winners(shards, vocab, |card, local| {
-            let view = self.logits_view(card)?;
-            if local >= view.bytes() / size_of::<f32>() {
-                return Err(EngError::MemoryPlan(
-                    "card argmax index exceeds logits storage".into(),
-                ));
-            }
-            let offset = view.offset() + local * size_of::<f32>();
-            let mut bytes = [0u8; 4];
-            view.buffer()
-                .read_at(&self.stack.streams()[card], offset, &mut bytes)?;
-            Ok(f32::from_le_bytes(bytes))
-        })
+            .map(|((start, head), &(local, _))| (start, head.n_rows(), local));
+        merge_visible_winners(shards, vocab, |card, _local| Ok(winners[card].1))
     }
 
     /// Reads the cards' logits shards and rebuilds the full head row by

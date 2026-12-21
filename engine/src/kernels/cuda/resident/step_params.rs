@@ -42,6 +42,7 @@ pub(crate) const OFFSET_POS: usize = 4;
 pub(crate) const OFFSET_KV_LEN: usize = 8;
 pub(crate) const OFFSET_KV_SLOT: usize = 12;
 pub(crate) const OFFSET_STATUS: usize = 16;
+pub(crate) const OFFSET_WINNING_LOGIT: usize = 20;
 pub(crate) const ARGMAX_PART_BYTES: usize = raw::ARGMAX_PART_BYTES;
 pub(crate) const RESULT_PAIR_BYTES: usize = raw::RESULT_PAIR_BYTES;
 pub(crate) const WORD_MAX: i32 = (1 << 30) - 1;
@@ -67,7 +68,9 @@ pub(crate) struct StepParams {
     /// Reserved; equals `pos`.
     pub(crate) kv_slot: i32,
     pub(crate) status: i32,
-    /// Padding to 32 bytes; nobody writes it.
+    /// `pad[0]` holds winning logit bits (IEEE 754 `f32`) written by `argmax` so sharded
+    /// multi-card greedy merges avoid a second D2H read into the logits buffer; `pad[1..]` remain
+    /// unused.
     pub(crate) pad: [i32; 3],
 }
 
@@ -127,6 +130,11 @@ impl StepParams {
             status: words[4],
             pad: [words[5], words[6], words[7]],
         }
+    }
+
+    /// The winning logit recorded in `pad[0]` by the single-row `argmax` kernel.
+    pub(crate) fn winning_logit(self) -> f32 {
+        f32::from_bits(self.pad[0] as u32)
     }
 
     /// The state a refused `step_advance` leaves: `pos`, `kv_len` and `kv_slot` are -1 and
