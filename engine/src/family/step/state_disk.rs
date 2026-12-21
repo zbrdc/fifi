@@ -1447,7 +1447,12 @@ impl StepDiskTier {
         if self.disk.is_cassette_active() {
             return None;
         }
-        let candidates = self.disk.tier.cache.lookup_all(below);
+        self.disk.tier.hit = None;
+        let candidates = self
+            .disk
+            .tier
+            .cache
+            .lookup_all_in_scope(below, self.active_tenant.as_deref());
         if candidates.is_empty() {
             return None;
         }
@@ -1473,33 +1478,31 @@ impl StepDiskTier {
             if orig_idx > 0 {
                 skipped_longer = true;
             }
-            let missed_before = self.disk.tier.counters.missed;
-            let mut temp: PrefixStore<StateSnapshot, ()> = PrefixStore::with_limits(StoreLimits {
-                roots: 0,
-                entries: 1,
-            });
-            temp.set_tenant_scope(self.active_tenant.as_deref());
-            let shape = self.shape.clone();
-            let mut family = StateFamily::<()>::new(&shape, self.longest)
+            let mut family = StateFamily::<()>::new(&self.shape, self.longest)
                 .with_row_major_frames(self.row_major_frame_rows)
                 .with_available(self.available);
-            self.disk.tier.hit = None;
+            let Ok(layout) = family.candidate_layout(&candidate) else {
+                skipped_longer = true;
+                continue;
+            };
+            let missed_before = self.disk.tier.counters.missed;
+            let mut restored = None;
             self.disk
-                .promote(&mut family, &mut temp, &(), &below[..candidate.key_len + 1]);
+                .promote_candidate(&mut family, below, &candidate, layout, |snap| {
+                    restored = Some(snap);
+                    Ok(true)
+                });
             let corrupt_delta = self.disk.tier.counters.missed.saturating_sub(missed_before);
             if corrupt_delta > 0 {
                 self.stats.corrupt_rejects += corrupt_delta;
             }
-            if let Some(hit) = self.disk.tier.hit
-                && hit.key_len == candidate.key_len
-                && let Some(snap) = temp.take_snapshot(&below[..hit.key_len], &())
-            {
-                self.last_tier = restore_tier(Some(&mut self.disk), hit.key_len, None);
+            if let Some(snap) = restored {
+                self.last_tier = restore_tier(Some(&mut self.disk), candidate.key_len, None);
                 self.stats.promotions += 1;
                 if skipped_longer {
                     self.stats.shortened_promotions += 1;
                 }
-                return Some((hit.key_len, snap));
+                return Some((candidate.key_len, snap));
             }
             skipped_longer = true;
         }
@@ -4754,6 +4757,42 @@ mod tests {
             .expect("exact tip promoted under piece=1");
         assert_eq!(exact_len, 2_560);
         assert_eq!(exact_snap.buffer(), snap_2560.buffer());
+
+        // Lose only the tip after indexing. A retry must respect the original RAM floor.
+        let entries = dir.path().join("cache/entries");
+        let remove_tip = || {
+            for entry in std::fs::read_dir(&entries).unwrap() {
+                let path = entry.unwrap().path();
+                let manifest: crate::family::expert_bank::disk_store::Manifest =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                if manifest.tokens_equal(&prompt[..2_560]) {
+                    std::fs::remove_file(path).unwrap();
+                    return;
+                }
+            }
+            panic!("tip manifest not found");
+        };
+        remove_tip();
+        let before = tier2.disk.tier.counters.restored;
+        assert!(
+            tier2
+                .promote_snapshot_aligned(&prompt[..3_000], 2_048, 1)
+                .is_none()
+        );
+        assert_eq!(tier2.disk.tier.counters.restored, before);
+        assert!(tier2.has_exact(&prompt[..2_048]));
+        assert!(!tier2.has_exact(&prompt[..2_560]));
+
+        // Without RAM coverage, the outer loop can land the shorter snapshot exactly once.
+        assert!(tier2.spill_snapshot(&prompt[..2_560], SaveKind::Tip, snap_2560));
+        assert!(tier2.drain_pending_with_bound(&PATIENT).persisted);
+        remove_tip();
+        let (len, snap) = tier2
+            .promote_snapshot_aligned(&prompt[..3_000], 0, 1)
+            .unwrap();
+        assert_eq!(len, 2_048);
+        assert_eq!(snap.buffer(), snap_2048.buffer());
+        assert_eq!(tier2.disk.tier.counters.restored, before + 1);
     }
 
     #[test]

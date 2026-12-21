@@ -105,6 +105,14 @@ pub(crate) trait HostFamily {
     }
     /// The layout of an entry of `positions`, or why this load cannot hold one that long.
     fn layout(&self, positions: usize) -> Result<SlabLayout, EngError>;
+    fn candidate_layout(&self, candidate: &super::Candidate) -> Result<SlabLayout, EngError> {
+        let positions = candidate.key_len - 1;
+        if candidate.legacy {
+            self.legacy_layout(positions)
+        } else {
+            self.layout(positions)
+        }
+    }
     /// The layout of a compatible legacy entry of `positions` admitted for lossless migration.
     fn legacy_layout(&self, _positions: usize) -> Result<SlabLayout, EngError> {
         Err(EngError::BadRequest(
@@ -1520,12 +1528,7 @@ impl HostStoreDisk {
             if candidate.key_len <= ram_best || candidate.key_len < 2 {
                 break;
             }
-            let positions = candidate.key_len - 1;
-            let shape = match if candidate.legacy {
-                family.legacy_layout(positions)
-            } else {
-                family.layout(positions)
-            } {
+            let shape = match family.candidate_layout(&candidate) {
                 Ok(shape) => shape,
                 Err(error) => {
                     eprintln!("{label}: kv disk restore skipped: {error:?}");
@@ -1591,7 +1594,6 @@ impl HostStoreDisk {
         path: &F::Path,
         prompt: &[u32],
     ) -> bool {
-        let label = self.label;
         let tenant_scope = store.tenant_scope().map(str::to_owned);
         let Ok(Some((candidate, shape, _total))) = self.select_promote_candidate(
             family,
@@ -1603,6 +1605,32 @@ impl HostStoreDisk {
         ) else {
             return false;
         };
+        let key = &prompt[..candidate.key_len];
+        let Some(&pending) = key.last() else {
+            return false;
+        };
+        self.promote_candidate(family, prompt, &candidate, shape, |snapshot| {
+            store.save_loaded(
+                key,
+                pending,
+                path.clone(),
+                kind_of(candidate.capture),
+                snapshot,
+            )
+        })
+    }
+
+    /// Land exactly the caller's scoped candidate. Only the selector may choose a fallback.
+    /// Returns true if the read removed a damaged entry.
+    pub(crate) fn promote_candidate<F: HostFamily>(
+        &mut self,
+        family: &mut F,
+        prompt: &[u32],
+        candidate: &super::Candidate,
+        shape: SlabLayout,
+        accept: impl FnOnce(F::Snapshot) -> Result<bool, EngError>,
+    ) -> bool {
+        let label = self.label;
         let tier = &mut self.tier;
         let began = Instant::now();
         let positions = candidate.key_len - 1;
@@ -1615,13 +1643,13 @@ impl HostStoreDisk {
             }
         };
         let read_outcome = if let Some(target) = F::landing_bytes_mut(&mut landing) {
-            tier.read_into_slice(&candidate, prompt, &shape, target)
+            tier.read_into_slice(candidate, prompt, &shape, target)
         } else if let Some(res) = F::with_landing_bytes_mut(&mut landing, |target| {
-            tier.read_into_slice(&candidate, prompt, &shape, target)
+            tier.read_into_slice(candidate, prompt, &shape, target)
         }) {
             res
         } else {
-            tier.read_into(&candidate, prompt, &shape, &mut |slab, part| {
+            tier.read_into(candidate, prompt, &shape, &mut |slab, part| {
                 family.place(&mut landing, slab, part)
             })
         };
@@ -1641,17 +1669,7 @@ impl HostStoreDisk {
                 return false;
             }
         };
-        let Some(&pending) = prompt[..candidate.key_len].last() else {
-            return false;
-        };
-        let stored = store.save_loaded(
-            &prompt[..candidate.key_len],
-            pending,
-            path.clone(),
-            kind_of(candidate.capture),
-            snapshot,
-        );
-        match stored {
+        match accept(snapshot) {
             Ok(true) => {
                 tier.counters.restored += 1;
                 tier.record_hit(Hit {

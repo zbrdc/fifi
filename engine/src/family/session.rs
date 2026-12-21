@@ -1993,14 +1993,6 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
             .collect()
     }
 
-    /// Removes and returns any present stored LRU snapshot matching `(key, path)`.
-    pub(crate) fn take_snapshot(&mut self, key: &[u32], path: &P) -> Option<S> {
-        let path_id = self.find_path_id(path)?;
-        let id = self.index.get_id(false, self.active_tenant, path_id, key)?;
-        let index = self.lru.iter().position(|stored| stored.id == id)?;
-        Some(self.remove_lru_at(index).saved.state)
-    }
-
     /// Returns the sole non-root LRU entry `(key, kind, state, tenant_label)` for a store holding
     /// zero pinned roots and a single LRU tip (`roots == 0, lru.len() == 1`).
     #[cfg_attr(

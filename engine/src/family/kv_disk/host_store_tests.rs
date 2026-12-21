@@ -220,17 +220,7 @@ fn scoped_landing_bytes_mut_bypasses_place_and_falls_back_when_none() {
     let mut disk = open(dir.path(), 1);
     let mut ram = store(1);
     let saved_key = put(&mut ram, 1_500, 42, SaveKind::Tip);
-    let expected = ram.take_snapshot(&saved_key, &0u8).unwrap();
-    assert!(
-        ram.save_loaded(
-            &saved_key,
-            *saved_key.last().unwrap(),
-            0u8,
-            SaveKind::Tip,
-            expected.clone()
-        )
-        .unwrap()
-    );
+    let expected = ram.snapshot_for(&saved_key, &0u8).unwrap();
     disk.drain_within(&Fake, &ram, &PATIENT);
     assert_eq!(disk.tier.cache.entry_count(), 1);
     let mut prompt = saved_key.clone();
@@ -247,7 +237,7 @@ fn scoped_landing_bytes_mut_bypasses_place_and_falls_back_when_none() {
     assert_eq!(SCOPED_CALLS.with(std::cell::Cell::get), 1);
     assert_eq!(fam_direct.places.get(), 0);
     let got_direct = dst_direct
-        .take_snapshot(&saved_key, &0u8)
+        .snapshot_for(&saved_key, &0u8)
         .expect("direct hit");
     assert_eq!(got_direct.data.as_ref(), expected.data.as_ref());
 
@@ -259,9 +249,7 @@ fn scoped_landing_bytes_mut_bypasses_place_and_falls_back_when_none() {
     let mut dst_fb = store(1);
     disk.promote(&mut fam_fb, &mut dst_fb, &0u8, &prompt);
     assert!(fam_fb.places.get() > 0);
-    let got_fb = dst_fb
-        .take_snapshot(&saved_key, &0u8)
-        .expect("fallback hit");
+    let got_fb = dst_fb.snapshot_for(&saved_key, &0u8).expect("fallback hit");
     assert_eq!(got_fb.data.as_ref(), expected.data.as_ref());
 }
 
