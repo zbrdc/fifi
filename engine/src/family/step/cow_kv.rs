@@ -454,7 +454,7 @@ mod cuda {
     use crate::kernels::cuda::resident::kv8_append::Kv8CodeScale;
     use crate::kernels::cuda::resident::kv8_block_table::{
         KV8_BT_BLOCK_TOKENS, KV8_BT_ROW_BYTES, Kv8BtAppendMultiCall, Kv8BtChunkCall,
-        Kv8BtCopyBlockCall, Kv8BtDecodeMultiCall, Kv8BtPrefillCall, Kv8BtRow, Kv8BtRows,
+        Kv8BtCopyBlockCall, Kv8BtDecodeMultiCall, Kv8BtPrefillCall, Kv8BtRow, Kv8BtRows, Kv8BtSlab,
         Kv8BtSlabLayout,
     };
     use crate::kernels::cuda::resident::multi_row::{KvRow, KvRows, StateRows};
@@ -1862,6 +1862,11 @@ mod cuda {
             let pool = self.pool.borrow();
             let gated_proj = (!tx.uses_hadamard()).then_some(proj);
             let has_cold = self.handle.has_cold_blocks();
+            let sm_count = if n != 1 && !has_cold {
+                io.ctx.device_multiprocessors()?
+            } else {
+                0
+            };
             pool.with_leased_layer_slab(io.ctx, io.stream, cache_slot, |slab| {
                 if n == 1 {
                     let bt_rows = io.ctx.kv8_bt_rows_prepopulated(
@@ -1925,22 +1930,9 @@ mod cuda {
                         },
                     )?;
                     if !has_cold {
-                        io.ctx.kv8_bt_prefill(
-                            io.stream,
-                            Kv8BtPrefillCall {
-                                slab,
-                                n_head: hq,
-                                ld: if gated_proj.is_some() { ld } else { 0 },
-                                pos0: self.p0,
-                                rows: n,
-                                max_blocks: self.handle.max_blocks(),
-                                window: 0,
-                                scale: dims.scale,
-                                q: query,
-                                proj: gated_proj,
-                                block_table: bt,
-                                out: attended,
-                            },
+                        self.attend_hot_paged_or_fallback(
+                            io, dims, slab, bt, status, gated_proj, ld, self.p0, n, query, part,
+                            attended, sm_count,
                         )?;
                     }
                     Ok(())
@@ -1971,6 +1963,113 @@ mod cuda {
             }
             hadamard::finish_attn_out(
                 io.ctx, io.stream, tx, cache_slot, n, hq, hd, ld, attended, proj,
+            )
+        }
+
+        /// Shared hot-slab causal attention helper for `rotary_row` (`n >= 2`) and `rotary_chunk`
+        /// (`n >= 1`): dispatches `attn_prefill_paged` (tensor-core MMA, rounding partial tiles up
+        /// to `CPF_ATTN_Q_TILE = 8`) whenever geometry, slab layout, launch plan, and partial
+        /// workspace admit it, falling back to `kv8_bt_prefill` otherwise.
+        #[allow(clippy::too_many_arguments)]
+        fn attend_hot_paged_or_fallback(
+            &self,
+            io: &StepIo<'_, Cuda>,
+            dims: attend::Dims,
+            slab: Kv8BtSlab<'_>,
+            bt: DeviceRange<'_>,
+            status: DeviceRange<'_>,
+            gated_proj: Option<DeviceRange<'_>>,
+            ld: usize,
+            p0: usize,
+            n: usize,
+            query: DeviceRange<'_>,
+            part: &DeviceBuffer,
+            attended: DeviceRange<'_>,
+            sm_count: usize,
+        ) -> Result<(), EngError> {
+            let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
+            let paged_tc_eligible = !io.exact
+                && slab.shape.layout == Kv8BtSlabLayout::HeadMajor
+                && slab.shape.code_stride_blocks == slab.shape.total_blocks
+                && slab.shape.scale_stride_blocks == slab.shape.total_blocks
+                && hd == 256
+                && (hq == 4 * hkv || hq == 8 * hkv)
+                && n >= 1;
+            if paged_tc_eligible {
+                let geom = CpfAttnGeometry {
+                    m: n,
+                    n_head: hq,
+                    n_kv_head: hkv,
+                    head_dim: hd,
+                };
+                if let Some(kv_end) = p0.checked_add(n)
+                    && let Ok(plan) = cpf_attn_launch_plan(geom, kv_end, 0, sm_count)
+                    && let Ok(part_bytes) = cpf_attn_part_bytes(geom, plan)
+                    && part_bytes <= part.bytes()
+                {
+                    let cells = slab.shape.total_blocks * KV8_BT_BLOCK_TOKENS;
+                    let views = [
+                        kv8_plane_view(slab.k_codes, slab.k_scales, cells, hd),
+                        kv8_plane_view(slab.v_codes, slab.v_scales, cells, hd),
+                    ];
+                    io.ctx.attn_prefill_paged(
+                        io.stream,
+                        AttnPrefillCall {
+                            storage: views[0].layout.storage,
+                            kv_views: Some(views),
+                            shape: AttnPrefillShape {
+                                m: n,
+                                n_head: hq,
+                                n_kv_head: hkv,
+                                head_dim: hd,
+                                cache_rows: cells,
+                                ld: if gated_proj.is_some() { ld } else { 0 },
+                                p0: i64::try_from(p0).map_err(|_| {
+                                    EngError::BadRequest(
+                                        "step cow paged prefill p0 overflows".to_owned(),
+                                    )
+                                })?,
+                            },
+                            span: CpfAttnSpan::FULL,
+                            split: CpfAttnSplit {
+                                max_splits: plan.max_splits,
+                                min_keys: plan.min_keys,
+                            },
+                            q_tile: CPF_ATTN_Q_TILE,
+                            scale: dims.scale,
+                            q: query,
+                            proj: gated_proj,
+                            sinks: None,
+                            k_cache: views[0].payload,
+                            v_cache: views[1].payload,
+                            part: part.range(0, part_bytes)?,
+                            out: attended,
+                            status: Some(status),
+                        },
+                        AttnBlockTable {
+                            block_table: bt,
+                            max_blocks: self.handle.max_blocks(),
+                        },
+                    )?;
+                    return Ok(());
+                }
+            }
+            io.ctx.kv8_bt_prefill(
+                io.stream,
+                Kv8BtPrefillCall {
+                    slab,
+                    n_head: hq,
+                    ld: if gated_proj.is_some() { ld } else { 0 },
+                    pos0: p0,
+                    rows: n,
+                    max_blocks: self.handle.max_blocks(),
+                    window: 0,
+                    scale: dims.scale,
+                    q: query,
+                    proj: gated_proj,
+                    block_table: bt,
+                    out: attended,
+                },
             )
         }
 
@@ -2049,90 +2148,10 @@ mod cuda {
                     },
                 )?;
                 if !has_cold {
-                    let paged_tc_eligible = slab.shape.layout == Kv8BtSlabLayout::HeadMajor
-                        && slab.shape.code_stride_blocks == slab.shape.total_blocks
-                        && slab.shape.scale_stride_blocks == slab.shape.total_blocks
-                        && hd == 256
-                        && (hq == 4 * hkv || hq == 8 * hkv)
-                        && n >= CPF_ATTN_Q_TILE;
-                    let mut ran_paged_tc = false;
-                    if paged_tc_eligible {
-                        let geom = CpfAttnGeometry {
-                            m: n,
-                            n_head: hq,
-                            n_kv_head: hkv,
-                            head_dim: hd,
-                        };
-                        if let Ok(plan) = cpf_attn_launch_plan(geom, p0 + n, 0, sm_count)
-                            && let Ok(part_bytes) = cpf_attn_part_bytes(geom, plan)
-                            && part_bytes <= part.bytes()
-                        {
-                            let cells = slab.shape.total_blocks * KV8_BT_BLOCK_TOKENS;
-                            let views = [
-                                kv8_plane_view(slab.k_codes, slab.k_scales, cells, hd),
-                                kv8_plane_view(slab.v_codes, slab.v_scales, cells, hd),
-                            ];
-                            io.ctx.attn_prefill_paged(
-                                io.stream,
-                                AttnPrefillCall {
-                                    storage: views[0].layout.storage,
-                                    kv_views: Some(views),
-                                    shape: AttnPrefillShape {
-                                        m: n,
-                                        n_head: hq,
-                                        n_kv_head: hkv,
-                                        head_dim: hd,
-                                        cache_rows: cells,
-                                        ld: if gated_proj.is_some() { ld } else { 0 },
-                                        p0: i64::try_from(p0).map_err(|_| {
-                                            EngError::BadRequest(
-                                                "step cow paged prefill p0 overflows".to_owned(),
-                                            )
-                                        })?,
-                                    },
-                                    span: CpfAttnSpan::FULL,
-                                    split: CpfAttnSplit {
-                                        max_splits: plan.max_splits,
-                                        min_keys: plan.min_keys,
-                                    },
-                                    q_tile: CPF_ATTN_Q_TILE,
-                                    scale: dims.scale,
-                                    q: query,
-                                    proj: gated_proj,
-                                    sinks: None,
-                                    k_cache: views[0].payload,
-                                    v_cache: views[1].payload,
-                                    part: part.range(0, part_bytes)?,
-                                    out: attended,
-                                    status: Some(status),
-                                },
-                                AttnBlockTable {
-                                    block_table: bt,
-                                    max_blocks: self.handle.max_blocks(),
-                                },
-                            )?;
-                            ran_paged_tc = true;
-                        }
-                    }
-                    if !ran_paged_tc {
-                        io.ctx.kv8_bt_prefill(
-                            io.stream,
-                            Kv8BtPrefillCall {
-                                slab,
-                                n_head: hq,
-                                ld: if gated_proj.is_some() { ld } else { 0 },
-                                pos0: p0,
-                                rows: n,
-                                max_blocks: self.handle.max_blocks(),
-                                window: 0,
-                                scale: dims.scale,
-                                q: query,
-                                proj: gated_proj,
-                                block_table: bt,
-                                out: attended,
-                            },
-                        )?;
-                    }
+                    self.attend_hot_paged_or_fallback(
+                        io, dims, slab, bt, status, gated_proj, ld, p0, n, query, part, attended,
+                        sm_count,
+                    )?;
                 }
                 Ok(())
             })?;
@@ -5138,7 +5157,9 @@ mod tests {
         use crate::family::project::cuda::CudaWeights;
         use crate::family::step::attend::{Dims, Q8Attend};
         use crate::family::step::rows::{Cuda, StepIo};
-        use crate::kernels::cuda::prefill::attn_prefill::CPF_ATTN_PART_CAP;
+        use crate::kernels::cuda::prefill::attn_prefill::{
+            CPF_ATTN_PART_CAP, CpfAttnGeometry, cpf_attn_launch_plan, cpf_attn_part_bytes,
+        };
         use crate::kernels::cuda::resident::step_params::STEP_PARAMS_BYTES;
         use crate::kernels::cuda::{CudaContext, device_present};
 
@@ -5154,7 +5175,7 @@ mod tests {
         let hd = 256usize;
         let rot_dims = 64usize;
         let p0 = 260usize;
-        let n = 32usize; // >= CPF_ATTN_Q_TILE (8) -> exercises attn_prefill_paged
+        let n = 32usize; // exercises attn_prefill_paged (eligible for all n >= 1)
         let total = p0 + n;
         let max_blocks = 4usize;
         let total_blocks = 8usize;
@@ -5242,7 +5263,7 @@ mod tests {
                 StepCowPool::open_for_test(&ctx, geom, total_blocks, max_blocks).expect("pool");
             let params = ctx.upload(&[0u8; STEP_PARAMS_BYTES]).expect("params");
             let mut cow = pool.new_part(&ctx, &stream, &params).expect("cow part");
-            cow.ensure_writable(&ctx, &stream, 0, total, pool.active_namespace())
+            cow.ensure_writable(&ctx, &stream, 0, total + 2 * 3, pool.active_namespace())
                 .expect("ensure writable");
 
             let attend_view = StepCowAttend {
@@ -5375,6 +5396,178 @@ mod tests {
             assert!(
                 max_diff < 5e-3,
                 "{label}: paged TC vs kv8_bt_prefill fallback max_diff={max_diff} exceeds 5e-3"
+            );
+
+            // 5. Sub-tile chunk (small_n = 3 < CPF_ATTN_Q_TILE = 8) must also take attn_prefill_paged
+            // and match the kv8_bt_prefill fallback.
+            let small_n = 3usize;
+            let small_p0 = p0 + n;
+            let small_geom = CpfAttnGeometry {
+                m: small_n,
+                n_head: hq,
+                n_kv_head: hkv,
+                head_dim: hd,
+            };
+            let small_plan =
+                cpf_attn_launch_plan(small_geom, small_p0 + small_n, 0, sm_count).expect("plan");
+            let small_part_bytes = cpf_attn_part_bytes(small_geom, small_plan).expect("part bytes");
+            assert!(
+                small_part_bytes <= part_full.bytes(),
+                "{label}: sub-tile fast path must fit part_full ({small_part_bytes} > {})",
+                part_full.bytes()
+            );
+            let small_fast = ctx.allocate(small_n * hq * hd * 4).expect("small_fast");
+            let small_fb = ctx.allocate(small_n * hq * hd * 4).expect("small_fb");
+            attend_view
+                .rotary_chunk(
+                    &io,
+                    dims,
+                    0,
+                    cache_rows,
+                    make_q8_cfg(),
+                    ld,
+                    small_n,
+                    small_p0,
+                    proj_chunk.range(0, small_n * ld * 4).unwrap(),
+                    norms,
+                    None,
+                    query_chunk.range(0, small_n * hq * hd * 4).unwrap(),
+                    &part_full,
+                    small_fast.range(0, small_n * hq * hd * 4).unwrap(),
+                    sm_count,
+                )
+                .expect("sub-tile paged tc rotary_chunk");
+            attend_view
+                .rotary_chunk(
+                    &io,
+                    dims,
+                    0,
+                    cache_rows,
+                    make_q8_cfg(),
+                    ld,
+                    small_n,
+                    small_p0,
+                    proj_chunk.range(0, small_n * ld * 4).unwrap(),
+                    norms,
+                    None,
+                    query_chunk.range(0, small_n * hq * hd * 4).unwrap(),
+                    &part_small,
+                    small_fb.range(0, small_n * hq * hd * 4).unwrap(),
+                    sm_count,
+                )
+                .expect("sub-tile fallback rotary_chunk");
+            let sf = read_f32(&small_fast, small_n * hq * hd);
+            let sb = read_f32(&small_fb, small_n * hq * hd);
+            let mut small_diff = 0.0f32;
+            for (&a, &b) in sf.iter().zip(sb.iter()) {
+                assert!(
+                    a.is_finite() && b.is_finite(),
+                    "{label}: non-finite sub-tile output fast={a} fallback={b}"
+                );
+                small_diff = small_diff.max((a - b).abs());
+            }
+            assert!(
+                small_diff < 5e-3,
+                "{label}: sub-tile paged TC vs fallback max_diff={small_diff} exceeds 5e-3"
+            );
+
+            // 6. rotary_row (small_n = 3): non-exact takes paged TC; io.exact = true stays on
+            // FP32 kv8_bt_prefill (bit-identical to part_small fallback) and forwards caller status.
+            let row_p0 = small_p0 + small_n;
+            let row_attend = StepCowAttend {
+                p0: row_p0,
+                ..attend_view
+            };
+            let pos_bytes: Vec<u8> = (0..small_n)
+                .flat_map(|i| ((row_p0 + i) as i32).to_le_bytes())
+                .collect();
+            let pos_buf = ctx.upload(&pos_bytes).expect("pos_buf");
+            let caller_status = ctx.upload(&0u32.to_le_bytes()).expect("caller_status");
+            let row_fast = ctx.allocate(small_n * hq * hd * 4).expect("row_fast");
+            let row_exact = ctx.allocate(small_n * hq * hd * 4).expect("row_exact");
+            let row_fb = ctx.allocate(small_n * hq * hd * 4).expect("row_fb");
+            let io_exact = StepIo { exact: true, ..io };
+            row_attend
+                .rotary_row(
+                    &io,
+                    dims,
+                    0,
+                    cache_rows,
+                    make_q8_cfg(),
+                    ld,
+                    small_n,
+                    proj_chunk.range(0, small_n * ld * 4).unwrap(),
+                    norms,
+                    None,
+                    query_chunk.range(0, small_n * hq * hd * 4).unwrap(),
+                    &part_full,
+                    row_fast.range(0, small_n * hq * hd * 4).unwrap(),
+                    pos_buf.range(0, pos_bytes.len()).unwrap(),
+                    caller_status.range(0, 4).unwrap(),
+                )
+                .expect("rotary_row paged tc");
+            row_attend
+                .rotary_row(
+                    &io_exact,
+                    dims,
+                    0,
+                    cache_rows,
+                    make_q8_cfg(),
+                    ld,
+                    small_n,
+                    proj_chunk.range(0, small_n * ld * 4).unwrap(),
+                    norms,
+                    None,
+                    query_chunk.range(0, small_n * hq * hd * 4).unwrap(),
+                    &part_full,
+                    row_exact.range(0, small_n * hq * hd * 4).unwrap(),
+                    pos_buf.range(0, pos_bytes.len()).unwrap(),
+                    caller_status.range(0, 4).unwrap(),
+                )
+                .expect("rotary_row exact fallback");
+            row_attend
+                .rotary_row(
+                    &io,
+                    dims,
+                    0,
+                    cache_rows,
+                    make_q8_cfg(),
+                    ld,
+                    small_n,
+                    proj_chunk.range(0, small_n * ld * 4).unwrap(),
+                    norms,
+                    None,
+                    query_chunk.range(0, small_n * hq * hd * 4).unwrap(),
+                    &part_small,
+                    row_fb.range(0, small_n * hq * hd * 4).unwrap(),
+                    pos_buf.range(0, pos_bytes.len()).unwrap(),
+                    caller_status.range(0, 4).unwrap(),
+                )
+                .expect("rotary_row part_small fallback");
+            assert_eq!(
+                read_f32(&caller_status, 1)[0].to_bits(),
+                0,
+                "{label}: caller_status must remain 0 across rotary_row calls"
+            );
+            let rf = read_f32(&row_fast, small_n * hq * hd);
+            let re = read_f32(&row_exact, small_n * hq * hd);
+            let rb = read_f32(&row_fb, small_n * hq * hd);
+            assert_eq!(
+                re.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                rb.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{label}: io.exact=true rotary_row must stay on FP32 kv8_bt_prefill"
+            );
+            let mut row_diff = 0.0f32;
+            for (&a, &b) in rf.iter().zip(re.iter()) {
+                assert!(
+                    a.is_finite() && b.is_finite(),
+                    "{label}: non-finite rotary_row"
+                );
+                row_diff = row_diff.max((a - b).abs());
+            }
+            assert!(
+                row_diff < 5e-3,
+                "{label}: rotary_row paged TC vs exact fallback max_diff={row_diff} exceeds 5e-3"
             );
         }
     }
