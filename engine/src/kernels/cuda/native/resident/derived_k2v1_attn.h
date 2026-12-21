@@ -131,6 +131,66 @@ typedef struct inference_cuda_derived_q_gram_args {
     int zero_first;        /* 1 = overwrite q_gram instead of accumulate */
 } inference_cuda_derived_q_gram_args;
 
+typedef struct inference_cuda_derived_kv_mu_args {
+    const void *kv_cache;  /* fp16 [cache_rows][n_kv_head][head_dim] */
+    void *mu_out;          /* f64 [n_kv_head][head_dim] */
+    void *status;          /* one device i32: ORs mask 4 on non-finite input */
+    int first_row;         /* >= 0 */
+    int n_rows;            /* >= 1, first_row + n_rows <= cache_rows */
+    int cache_rows;        /* >= 1 */
+    int n_kv_head;         /* 1..65535 */
+    int head_dim;          /* multiple of 32 in 32..256 */
+    int pad;               /* must be 0 */
+} inference_cuda_derived_kv_mu_args;
+
+typedef struct inference_cuda_derived_kv_cov_args {
+    const void *kv_cache;  /* fp16 [cache_rows][n_kv_head][head_dim] */
+    const void *mu;        /* f64 [n_kv_head][head_dim] */
+    void *cov_out;         /* f64 [n_kv_head][head_dim * (head_dim + 1) / 2] */
+    void *status;          /* one device i32: ORs mask 4 on non-finite input */
+    int first_row;         /* >= 0 */
+    int n_rows;            /* >= 1, first_row + n_rows <= cache_rows */
+    int cache_rows;        /* >= 1 */
+    int n_kv_head;         /* 1..65535 */
+    int head_dim;          /* multiple of 32 in 32..256 */
+    int pad;               /* must be 0 */
+} inference_cuda_derived_kv_cov_args;
+
+typedef struct inference_cuda_derived_v_shape_args {
+    const void *v_cache;   /* fp16 [cache_rows][n_kv_head][head_dim] */
+    const void *mu;        /* f32 [n_kv_head][head_dim] */
+    const void *fwd;       /* f32 [n_kv_head][head_dim][head_dim] */
+    const void *gain_den;  /* f32 [n_kv_head] (> 0 finite) */
+    void *shape_sq_out;    /* f64 [n_kv_head][n_splits][head_dim] */
+    void *status;          /* one device i32: ORs mask 4 on non-finite/invalid input */
+    int first_row;         /* >= 0 */
+    int n_rows;            /* >= 1, first_row + n_rows <= cache_rows */
+    int cache_rows;        /* >= 1 */
+    int n_kv_head;         /* 1..65535 */
+    int head_dim;          /* multiple of 32 in 32..256 */
+    int n_splits;          /* 1..64, <= n_rows */
+} inference_cuda_derived_v_shape_args;
+
+typedef struct inference_cuda_derived_kv_pack_args {
+    const void *kv_cache;  /* fp16 [cache_rows][n_kv_head][head_dim] */
+    const void *mu;        /* f32 [n_kv_head][head_dim] */
+    const void *fwd;       /* f32 [n_kv_head][head_dim][head_dim] */
+    const void *step;      /* f32 [n_kv_head][head_dim] */
+    const void *bits;      /* u8 [n_kv_head][head_dim] */
+    const void *perm;      /* u16 [n_kv_head][head_dim] */
+    const void *gain_den;  /* NULL if is_v == 0, else f32 [n_kv_head] */
+    void *out_packed;      /* u32 [n_kv_head][n_rows][row_words] */
+    void *status;          /* one device i32: ORs mask 4 on non-finite/invalid input */
+    int first_row;         /* >= 0 */
+    int n_rows;            /* 1..65535, first_row + n_rows <= cache_rows */
+    int cache_rows;        /* >= 1 */
+    int n_kv_head;         /* 1..65535 */
+    int head_dim;          /* multiple of 32 in 32..256 */
+    int row_words;         /* >= 1 (K) or >= 2 (V) */
+    int is_v;              /* 0 or 1 */
+    int pad;               /* must be 0 */
+} inference_cuda_derived_kv_pack_args;
+
 #ifdef __cplusplus
 static_assert(alignof(inference_cuda_derived_k2v1_attn_args) == 8 && sizeof(inference_cuda_derived_k2v1_attn_args) == 112 && offsetof(inference_cuda_derived_k2v1_attn_args, status) == 80 && offsetof(inference_cuda_derived_k2v1_attn_args, head_dim) == 88 && offsetof(inference_cuda_derived_k2v1_attn_args, scale) == 108,
               "inference_cuda_derived_k2v1_attn_args layout");
@@ -144,6 +204,14 @@ static_assert(alignof(inference_cuda_derived_k2v1_merge_combine_args) == 8 && si
               "inference_cuda_derived_k2v1_merge_combine_args layout");
 static_assert(alignof(inference_cuda_derived_q_gram_args) == 8 && sizeof(inference_cuda_derived_q_gram_args) == 48 && offsetof(inference_cuda_derived_q_gram_args, q_gram) == 8 && offsetof(inference_cuda_derived_q_gram_args, status) == 16 && offsetof(inference_cuda_derived_q_gram_args, n_rows) == 24 && offsetof(inference_cuda_derived_q_gram_args, zero_first) == 44,
               "inference_cuda_derived_q_gram_args layout");
+static_assert(alignof(inference_cuda_derived_kv_mu_args) == 8 && sizeof(inference_cuda_derived_kv_mu_args) == 48 && offsetof(inference_cuda_derived_kv_mu_args, status) == 16 && offsetof(inference_cuda_derived_kv_mu_args, first_row) == 24 && offsetof(inference_cuda_derived_kv_mu_args, pad) == 44,
+              "inference_cuda_derived_kv_mu_args layout");
+static_assert(alignof(inference_cuda_derived_kv_cov_args) == 8 && sizeof(inference_cuda_derived_kv_cov_args) == 56 && offsetof(inference_cuda_derived_kv_cov_args, status) == 24 && offsetof(inference_cuda_derived_kv_cov_args, first_row) == 32 && offsetof(inference_cuda_derived_kv_cov_args, pad) == 52,
+              "inference_cuda_derived_kv_cov_args layout");
+static_assert(alignof(inference_cuda_derived_v_shape_args) == 8 && sizeof(inference_cuda_derived_v_shape_args) == 72 && offsetof(inference_cuda_derived_v_shape_args, status) == 40 && offsetof(inference_cuda_derived_v_shape_args, first_row) == 48 && offsetof(inference_cuda_derived_v_shape_args, n_splits) == 68,
+              "inference_cuda_derived_v_shape_args layout");
+static_assert(alignof(inference_cuda_derived_kv_pack_args) == 8 && sizeof(inference_cuda_derived_kv_pack_args) == 104 && offsetof(inference_cuda_derived_kv_pack_args, status) == 64 && offsetof(inference_cuda_derived_kv_pack_args, first_row) == 72 && offsetof(inference_cuda_derived_kv_pack_args, pad) == 100,
+              "inference_cuda_derived_kv_pack_args layout");
 #else
 _Static_assert(_Alignof(inference_cuda_derived_k2v1_attn_args) == 8 && sizeof(inference_cuda_derived_k2v1_attn_args) == 112 && offsetof(inference_cuda_derived_k2v1_attn_args, status) == 80 && offsetof(inference_cuda_derived_k2v1_attn_args, head_dim) == 88 && offsetof(inference_cuda_derived_k2v1_attn_args, scale) == 108,
                "inference_cuda_derived_k2v1_attn_args layout");
@@ -157,6 +225,14 @@ _Static_assert(_Alignof(inference_cuda_derived_k2v1_merge_combine_args) == 8 && 
                "inference_cuda_derived_k2v1_merge_combine_args layout");
 _Static_assert(_Alignof(inference_cuda_derived_q_gram_args) == 8 && sizeof(inference_cuda_derived_q_gram_args) == 48 && offsetof(inference_cuda_derived_q_gram_args, q_gram) == 8 && offsetof(inference_cuda_derived_q_gram_args, status) == 16 && offsetof(inference_cuda_derived_q_gram_args, n_rows) == 24 && offsetof(inference_cuda_derived_q_gram_args, zero_first) == 44,
                "inference_cuda_derived_q_gram_args layout");
+_Static_assert(_Alignof(inference_cuda_derived_kv_mu_args) == 8 && sizeof(inference_cuda_derived_kv_mu_args) == 48 && offsetof(inference_cuda_derived_kv_mu_args, status) == 16 && offsetof(inference_cuda_derived_kv_mu_args, first_row) == 24 && offsetof(inference_cuda_derived_kv_mu_args, pad) == 44,
+               "inference_cuda_derived_kv_mu_args layout");
+_Static_assert(_Alignof(inference_cuda_derived_kv_cov_args) == 8 && sizeof(inference_cuda_derived_kv_cov_args) == 56 && offsetof(inference_cuda_derived_kv_cov_args, status) == 24 && offsetof(inference_cuda_derived_kv_cov_args, first_row) == 32 && offsetof(inference_cuda_derived_kv_cov_args, pad) == 52,
+               "inference_cuda_derived_kv_cov_args layout");
+_Static_assert(_Alignof(inference_cuda_derived_v_shape_args) == 8 && sizeof(inference_cuda_derived_v_shape_args) == 72 && offsetof(inference_cuda_derived_v_shape_args, status) == 40 && offsetof(inference_cuda_derived_v_shape_args, first_row) == 48 && offsetof(inference_cuda_derived_v_shape_args, n_splits) == 68,
+               "inference_cuda_derived_v_shape_args layout");
+_Static_assert(_Alignof(inference_cuda_derived_kv_pack_args) == 8 && sizeof(inference_cuda_derived_kv_pack_args) == 104 && offsetof(inference_cuda_derived_kv_pack_args, status) == 64 && offsetof(inference_cuda_derived_kv_pack_args, first_row) == 72 && offsetof(inference_cuda_derived_kv_pack_args, pad) == 100,
+               "inference_cuda_derived_kv_pack_args layout");
 #endif
 
 int inference_cuda_derived_k2v1_attn_launch(
@@ -173,6 +249,14 @@ int inference_cuda_derived_k2v1_merge_combine_launch(
     const inference_cuda_derived_k2v1_merge_combine_args *args, void *stream, int *out_stage);
 int inference_cuda_derived_q_gram_launch(
     const inference_cuda_derived_q_gram_args *args, void *stream, int *out_stage);
+int inference_cuda_derived_kv_mu_launch(
+    const inference_cuda_derived_kv_mu_args *args, void *stream, int *out_stage);
+int inference_cuda_derived_kv_cov_launch(
+    const inference_cuda_derived_kv_cov_args *args, void *stream, int *out_stage);
+int inference_cuda_derived_v_shape_launch(
+    const inference_cuda_derived_v_shape_args *args, void *stream, int *out_stage);
+int inference_cuda_derived_kv_pack_launch(
+    const inference_cuda_derived_kv_pack_args *args, void *stream, int *out_stage);
 
 #ifdef __cplusplus
 }

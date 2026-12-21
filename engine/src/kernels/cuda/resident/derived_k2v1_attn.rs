@@ -10,9 +10,11 @@ use crate::kernels::cuda::native::resident::derived_k2v1_attn::{
     DerivedExactTailDataRaw, DerivedExactTailInts, DerivedK2v1DataRaw, DerivedK2v1GqaDataRaw,
     DerivedK2v1GqaInts, DerivedK2v1Ints, DerivedK2v1MergeCombineDataRaw,
     DerivedK2v1MergeCombineInts, DerivedK2v1MergeDataRaw, DerivedK2v1MergeInts,
-    DerivedQGramDataRaw, DerivedQGramInts, derived_exact_tail_launch, derived_k2v1_attn_gqa_launch,
-    derived_k2v1_attn_launch, derived_k2v1_merge_combine_launch, derived_k2v1_merge_launch,
-    derived_q_gram_launch,
+    DerivedKvCovDataRaw, DerivedKvMuDataRaw, DerivedKvPackDataRaw, DerivedKvWindowInts,
+    DerivedQGramDataRaw, DerivedQGramInts, DerivedVShapeDataRaw, derived_exact_tail_launch,
+    derived_k2v1_attn_gqa_launch, derived_k2v1_attn_launch, derived_k2v1_merge_combine_launch,
+    derived_k2v1_merge_launch, derived_kv_cov_launch, derived_kv_mu_launch, derived_kv_pack_launch,
+    derived_q_gram_launch, derived_v_shape_launch,
 };
 
 pub(crate) const MIN_HEAD_DIM: usize = 32;
@@ -21,6 +23,15 @@ pub(crate) const MAX_SPLITS: usize = 256;
 pub(crate) const MAX_EXACT_SPLITS: usize = 64;
 pub(crate) const MAX_GQA_GROUP: usize = 16;
 pub(crate) const MAX_GQA_PAGES: usize = 65_535;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DerivedKvWindowShape {
+    pub(crate) first_row: usize,
+    pub(crate) n_rows: usize,
+    pub(crate) cache_rows: usize,
+    pub(crate) n_kv_head: usize,
+    pub(crate) head_dim: usize,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DerivedQGramShape {
@@ -829,6 +840,284 @@ impl CudaContext {
         };
         self.launch_on(stream, move |raw_stream| {
             derived_q_gram_launch(raw_stream, raw)
+        })
+    }
+
+    fn check_kv_window(
+        shape: DerivedKvWindowShape,
+    ) -> Result<(DerivedKvWindowInts, usize, usize, usize), EngError> {
+        if shape.n_rows == 0
+            || shape.cache_rows == 0
+            || shape
+                .first_row
+                .checked_add(shape.n_rows)
+                .is_none_or(|end| end > shape.cache_rows)
+            || shape.n_kv_head == 0
+            || shape.n_kv_head > MAX_GQA_PAGES
+            || !shape.head_dim.is_multiple_of(MIN_HEAD_DIM)
+            || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&shape.head_dim)
+        {
+            return Err(rule("invalid derived kv window shape"));
+        }
+        let kv_bytes = shape
+            .cache_rows
+            .checked_mul(shape.n_kv_head)
+            .and_then(|v| v.checked_mul(shape.head_dim))
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| rule("kv_cache span overflow"))?;
+        let mu_f64_bytes = shape
+            .n_kv_head
+            .checked_mul(shape.head_dim)
+            .and_then(|v| v.checked_mul(8))
+            .ok_or_else(|| rule("mu span overflow"))?;
+        let tri_len = shape.head_dim * (shape.head_dim + 1) / 2;
+        let cov_bytes = shape
+            .n_kv_head
+            .checked_mul(tri_len)
+            .and_then(|v| v.checked_mul(8))
+            .ok_or_else(|| rule("cov span overflow"))?;
+        let ints = DerivedKvWindowInts {
+            first_row: to_int(shape.first_row)?,
+            n_rows: to_int(shape.n_rows)?,
+            cache_rows: to_int(shape.cache_rows)?,
+            n_kv_head: to_int(shape.n_kv_head)?,
+            head_dim: to_int(shape.head_dim)?,
+        };
+        Ok((ints, kv_bytes, mu_f64_bytes, cov_bytes))
+    }
+
+    /// Computes per-KV-head `f64` means across `[first_row..first_row+n_rows)` on device.
+    pub(crate) fn derived_kv_mu(
+        &self,
+        stream: &DeviceStream,
+        shape: DerivedKvWindowShape,
+        kv_cache: DeviceRange<'_>,
+        mu_out: DeviceRange<'_>,
+        status: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let (ints, kv_bytes, mu_bytes, _) = Self::check_kv_window(shape)?;
+        require_fit("kv_cache", &kv_cache, kv_bytes, 2)?;
+        require_fit("mu_out", &mu_out, mu_bytes, 8)?;
+        require_fit("status", &status, 4, 4)?;
+        let ck = Claim::of("kv_cache", &kv_cache, kv_bytes);
+        let cm = Claim::of("mu_out", &mu_out, mu_bytes);
+        let cs = Claim::of("status", &status, 4);
+        require_apart(&cm, &ck)?;
+        require_apart(&cs, &ck)?;
+        require_apart(&cm, &cs)?;
+        let raw = DerivedKvMuDataRaw {
+            kv_cache: self.raw_range(&kv_cache)?,
+            mu_out: self.raw_range(&mu_out)?,
+            status: self.raw_range(&status)?,
+            ints,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            derived_kv_mu_launch(raw_stream, raw)
+        })
+    }
+
+    /// Computes centered per-KV-head `f64` upper-triangle covariance sums on device.
+    pub(crate) fn derived_kv_cov(
+        &self,
+        stream: &DeviceStream,
+        shape: DerivedKvWindowShape,
+        kv_cache: DeviceRange<'_>,
+        mu: DeviceRange<'_>,
+        cov_out: DeviceRange<'_>,
+        status: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let (ints, kv_bytes, mu_bytes, cov_bytes) = Self::check_kv_window(shape)?;
+        require_fit("kv_cache", &kv_cache, kv_bytes, 2)?;
+        require_fit("mu", &mu, mu_bytes, 8)?;
+        require_fit("cov_out", &cov_out, cov_bytes, 8)?;
+        require_fit("status", &status, 4, 4)?;
+        let reads = [
+            Claim::of("kv_cache", &kv_cache, kv_bytes),
+            Claim::of("mu", &mu, mu_bytes),
+        ];
+        let writes = [
+            Claim::of("cov_out", &cov_out, cov_bytes),
+            Claim::of("status", &status, 4),
+        ];
+        for (wi, w) in writes.iter().enumerate() {
+            for r in &reads {
+                require_apart(w, r)?;
+            }
+            for w2 in &writes[wi + 1..] {
+                require_apart(w, w2)?;
+            }
+        }
+        let raw = DerivedKvCovDataRaw {
+            kv_cache: self.raw_range(&kv_cache)?,
+            mu: self.raw_range(&mu)?,
+            cov_out: self.raw_range(&cov_out)?,
+            status: self.raw_range(&status)?,
+            ints,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            derived_kv_cov_launch(raw_stream, raw)
+        })
+    }
+
+    /// Accumulates split-row gain-normalized `V` shape squares (`sum (y_c / g)^2`) on device.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn derived_v_shape_sigma(
+        &self,
+        stream: &DeviceStream,
+        shape: DerivedKvWindowShape,
+        n_splits: usize,
+        v_cache: DeviceRange<'_>,
+        mu: DeviceRange<'_>,
+        fwd: DeviceRange<'_>,
+        gain_den: DeviceRange<'_>,
+        shape_sq_out: DeviceRange<'_>,
+        status: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let (ints, kv_bytes, _, _) = Self::check_kv_window(shape)?;
+        if !(1..=MAX_EXACT_SPLITS).contains(&n_splits) || n_splits > shape.n_rows {
+            return Err(rule("invalid derived_v_shape_sigma n_splits"));
+        }
+        let mu_bytes = shape.n_kv_head * shape.head_dim * 4;
+        let fwd_bytes = mu_bytes * shape.head_dim;
+        let gden_bytes = shape.n_kv_head * 4;
+        let out_bytes = shape
+            .n_kv_head
+            .checked_mul(n_splits)
+            .and_then(|v| v.checked_mul(shape.head_dim))
+            .and_then(|v| v.checked_mul(8))
+            .ok_or_else(|| rule("shape_sq_out span overflow"))?;
+        require_fit("v_cache", &v_cache, kv_bytes, 2)?;
+        require_fit("mu", &mu, mu_bytes, 4)?;
+        require_fit("fwd", &fwd, fwd_bytes, 4)?;
+        require_fit("gain_den", &gain_den, gden_bytes, 4)?;
+        require_fit("shape_sq_out", &shape_sq_out, out_bytes, 8)?;
+        require_fit("status", &status, 4, 4)?;
+        let reads = [
+            Claim::of("v_cache", &v_cache, kv_bytes),
+            Claim::of("mu", &mu, mu_bytes),
+            Claim::of("fwd", &fwd, fwd_bytes),
+            Claim::of("gain_den", &gain_den, gden_bytes),
+        ];
+        let writes = [
+            Claim::of("shape_sq_out", &shape_sq_out, out_bytes),
+            Claim::of("status", &status, 4),
+        ];
+        for (wi, w) in writes.iter().enumerate() {
+            for r in &reads {
+                require_apart(w, r)?;
+            }
+            for w2 in &writes[wi + 1..] {
+                require_apart(w, w2)?;
+            }
+        }
+        let raw = DerivedVShapeDataRaw {
+            v_cache: self.raw_range(&v_cache)?,
+            mu: self.raw_range(&mu)?,
+            fwd: self.raw_range(&fwd)?,
+            gain_den: self.raw_range(&gain_den)?,
+            shape_sq_out: self.raw_range(&shape_sq_out)?,
+            status: self.raw_range(&status)?,
+            ints,
+            n_splits: to_int(n_splits)?,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            derived_v_shape_launch(raw_stream, raw)
+        })
+    }
+
+    /// Transforms, quantizes, and bit-packs FP16 K/V rows directly into device `u32` code words.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn derived_kv_encode_pack(
+        &self,
+        stream: &DeviceStream,
+        shape: DerivedKvWindowShape,
+        row_words: usize,
+        is_v: bool,
+        kv_cache: DeviceRange<'_>,
+        mu: DeviceRange<'_>,
+        fwd: DeviceRange<'_>,
+        step: DeviceRange<'_>,
+        bits: DeviceRange<'_>,
+        perm: DeviceRange<'_>,
+        gain_den: Option<DeviceRange<'_>>,
+        out_packed: DeviceRange<'_>,
+        status: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let (ints, kv_bytes, _, _) = Self::check_kv_window(shape)?;
+        if shape.n_rows > MAX_GQA_PAGES
+            || (is_v && row_words < 2)
+            || (!is_v && row_words == 0)
+            || (is_v != gain_den.is_some())
+        {
+            return Err(rule("invalid derived_kv_encode_pack shape"));
+        }
+        let mu_bytes = shape.n_kv_head * shape.head_dim * 4;
+        let fwd_bytes = mu_bytes * shape.head_dim;
+        let bits_bytes = shape.n_kv_head * shape.head_dim;
+        let perm_bytes = bits_bytes * 2;
+        let out_bytes = shape
+            .n_kv_head
+            .checked_mul(shape.n_rows)
+            .and_then(|v| v.checked_mul(row_words))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| rule("out_packed span overflow"))?;
+        require_fit("kv_cache", &kv_cache, kv_bytes, 2)?;
+        require_fit("mu", &mu, mu_bytes, 4)?;
+        require_fit("fwd", &fwd, fwd_bytes, 4)?;
+        require_fit("step", &step, mu_bytes, 4)?;
+        require_fit("bits", &bits, bits_bytes, 1)?;
+        require_fit("perm", &perm, perm_bytes, 2)?;
+        require_fit("out_packed", &out_packed, out_bytes, 4)?;
+        require_fit("status", &status, 4, 4)?;
+        let mut reads = vec![
+            Claim::of("kv_cache", &kv_cache, kv_bytes),
+            Claim::of("mu", &mu, mu_bytes),
+            Claim::of("fwd", &fwd, fwd_bytes),
+            Claim::of("step", &step, mu_bytes),
+            Claim::of("bits", &bits, bits_bytes),
+            Claim::of("perm", &perm, perm_bytes),
+        ];
+        let gd_raw = match gain_den {
+            Some(gd) => {
+                let gd_bytes = shape.n_kv_head * 4;
+                require_fit("gain_den", &gd, gd_bytes, 4)?;
+                reads.push(Claim::of("gain_den", &gd, gd_bytes));
+                Some(self.raw_range(&gd)?)
+            }
+            None => None,
+        };
+        let writes = [
+            Claim::of("out_packed", &out_packed, out_bytes),
+            Claim::of("status", &status, 4),
+        ];
+        for (wi, w) in writes.iter().enumerate() {
+            for r in &reads {
+                require_apart(w, r)?;
+            }
+            for w2 in &writes[wi + 1..] {
+                require_apart(w, w2)?;
+            }
+        }
+        let raw = DerivedKvPackDataRaw {
+            kv_cache: self.raw_range(&kv_cache)?,
+            mu: self.raw_range(&mu)?,
+            fwd: self.raw_range(&fwd)?,
+            step: self.raw_range(&step)?,
+            bits: self.raw_range(&bits)?,
+            perm: self.raw_range(&perm)?,
+            gain_den: gd_raw,
+            out_packed: self.raw_range(&out_packed)?,
+            status: self.raw_range(&status)?,
+            ints,
+            row_words: to_int(row_words)?,
+            is_v: c_int::from(is_v),
+        };
+        self.launch_on(stream, move |raw_stream| {
+            derived_kv_pack_launch(raw_stream, raw)
         })
     }
 }

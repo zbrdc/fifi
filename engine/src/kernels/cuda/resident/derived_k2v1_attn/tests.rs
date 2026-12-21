@@ -2180,7 +2180,7 @@ fn derived_exact_tail_and_merge_combine_parity_and_refusals() {
     if !crate::kernels::cuda::device_present("derived_exact_tail_and_merge_combine") {
         return;
     }
-    let ctx = CudaContext::new(0).expect("cuda");
+    let ctx = CudaContext::new().expect("cuda");
     let stream = ctx.stream().expect("stream");
     let f16_bytes =
         |v: &[half::f16]| -> Vec<u8> { v.iter().flat_map(|x| x.to_bits().to_le_bytes()).collect() };
@@ -2883,11 +2883,11 @@ fn derived_exact_tail_and_merge_combine_parity_and_refusals() {
 
 #[test]
 fn derived_q_gram_parity_accumulate_and_refusals() {
-    if !device_present() {
+    if !crate::kernels::cuda::device_present("derived_q_gram_parity_accumulate_and_refusals") {
         return;
     }
-    let ctx = CudaContext::open_default().expect("open cuda");
-    let stream = ctx.create_stream().expect("create stream");
+    let ctx = CudaContext::new().expect("cuda ctx");
+    let stream = ctx.stream().expect("stream");
     let (hkv, gqa, hd) = (2usize, 4usize, 64usize);
     let hq = hkv * gqa;
     let tri_len = hd * (hd + 1) / 2;
@@ -3102,6 +3102,307 @@ fn derived_q_gram_parity_accumulate_and_refusals() {
                 q_gram: unaligned_g.range(4, hkv * tri_len * 8).expect("ug4"),
                 status: st_dev.range(0, 4).expect("st"),
             },
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn derived_kv_seal_kernels_match_kvq_codec_and_refuse_bad_inputs() {
+    if !crate::kernels::cuda::device_present(
+        "derived_kv_seal_kernels_match_kvq_codec_and_refuse_bad_inputs",
+    ) {
+        return;
+    }
+    use crate::family::kvq_codec::{
+        self, Table, encode, fit, pack_perm, pack_rows, pack_words, unpack_rows,
+    };
+
+    let ctx = CudaContext::new().expect("cuda ctx");
+    let stream = ctx.stream().expect("stream");
+    let (hkv, hd, first_row, n_rows, cache_rows) = (2usize, 64usize, 5usize, 128usize, 140usize);
+    let tri_len = hd * (hd + 1) / 2;
+
+    let mut seed = 0x51C0_FFEE_2026_1221u64;
+    let mut next_f16 = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let v = (((seed >> 33) as i32) as f32) / 1_073_741_824.0;
+        half::f16::from_f32(v)
+    };
+    let k_f16: Vec<half::f16> = (0..cache_rows * hkv * hd).map(|_| next_f16()).collect();
+    let v_f16: Vec<half::f16> = (0..cache_rows * hkv * hd).map(|_| next_f16()).collect();
+    let k_dev = ctx.upload(&f16_bytes(&k_f16)).expect("k_dev");
+    let v_dev = ctx.upload(&f16_bytes(&v_f16)).expect("v_dev");
+    let st_dev = ctx.upload(&0u32.to_le_bytes()).expect("st");
+    let win = DerivedKvWindowShape {
+        first_row,
+        n_rows,
+        cache_rows,
+        n_kv_head: hkv,
+        head_dim: hd,
+    };
+
+    let read_f64s = |buf: &crate::kernels::cuda::DeviceBuffer, n: usize| -> Vec<f64> {
+        let mut raw = vec![0u8; n * 8];
+        buf.read_at(&stream, 0, &mut raw).expect("read f64");
+        raw.as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_le_bytes(*c))
+            .collect()
+    };
+    let read_u32s = |buf: &crate::kernels::cuda::DeviceBuffer, n: usize| -> Vec<u32> {
+        let mut raw = vec![0u8; n * 4];
+        buf.read_at(&stream, 0, &mut raw).expect("read u32");
+        raw.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect()
+    };
+    let u16_bytes = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+
+    let mut metric = vec![0.0f64; hd * hd];
+    for i in 0..hd {
+        metric[i * hd + i] = 1.0;
+    }
+
+    for (label, is_v, avg_bits, dev_buf, host_f16) in [
+        ("k2", false, 2.0f32, &k_dev, &k_f16),
+        ("v1", true, 1.0f32, &v_dev, &v_f16),
+        ("k4", false, 4.0f32, &k_dev, &k_f16),
+        ("v4", true, 4.0f32, &v_dev, &v_f16),
+    ] {
+        st_dev
+            .write_at(&stream, 0, &0u32.to_le_bytes())
+            .expect("clr st");
+        let mu_dev = ctx.allocate(hkv * hd * 8).expect("mu");
+        let cov_dev = ctx.allocate(hkv * tri_len * 8).expect("cov");
+        ctx.derived_kv_mu(
+            &stream,
+            win,
+            dev_buf.range(0, dev_buf.bytes()).expect("kv"),
+            mu_dev.range(0, mu_dev.bytes()).expect("mu"),
+            st_dev.range(0, 4).expect("st"),
+        )
+        .expect("mu launch");
+        ctx.derived_kv_cov(
+            &stream,
+            win,
+            dev_buf.range(0, dev_buf.bytes()).expect("kv"),
+            mu_dev.range(0, mu_dev.bytes()).expect("mu"),
+            cov_dev.range(0, cov_dev.bytes()).expect("cov"),
+            st_dev.range(0, 4).expect("st"),
+        )
+        .expect("cov launch");
+        assert_eq!(read_u32(&st_dev, &stream), 0, "{label} moments status");
+        let gpu_mu = read_f64s(&mu_dev, hkv * hd);
+        let gpu_cov = read_f64s(&cov_dev, hkv * tri_len);
+
+        let mut all_mu_f32 = Vec::with_capacity(hkv * hd);
+        let mut all_fwd = Vec::with_capacity(hkv * hd * hd);
+        let mut all_step = Vec::with_capacity(hkv * hd);
+        let mut all_bits = Vec::with_capacity(hkv * hd);
+        let mut all_perm = Vec::with_capacity(hkv * hd);
+        let mut all_gden = Vec::with_capacity(hkv);
+        let mut tables = Vec::with_capacity(hkv);
+        let mut host_rows_all = Vec::with_capacity(hkv);
+
+        for kvh in 0..hkv {
+            let mut rows = Vec::with_capacity(n_rows * hd);
+            for r in 0..n_rows {
+                let base = ((first_row + r) * hkv + kvh) * hd;
+                for d in 0..hd {
+                    rows.push(host_f16[base + d].to_f32());
+                }
+            }
+            let mut cpu_mu = vec![0.0f64; hd];
+            for r in 0..n_rows {
+                for d in 0..hd {
+                    cpu_mu[d] += f64::from(rows[r * hd + d]);
+                }
+            }
+            for d in &mut cpu_mu {
+                *d /= n_rows as f64;
+            }
+            let max_mu_err = (0..hd)
+                .map(|d| (gpu_mu[kvh * hd + d] - cpu_mu[d]).abs())
+                .fold(0.0f64, f64::max);
+            assert!(max_mu_err < 1e-10, "{label} h{kvh} mu err={max_mu_err}");
+
+            let mut off = 0usize;
+            let mut max_cov_err = 0.0f64;
+            let mut cov_mat = vec![0.0f64; hd * hd];
+            for i in 0..hd {
+                for j in i..hd {
+                    let mut acc = 0.0f64;
+                    for r in 0..n_rows {
+                        acc += (f64::from(rows[r * hd + i]) - cpu_mu[i])
+                            * (f64::from(rows[r * hd + j]) - cpu_mu[j]);
+                    }
+                    let got = gpu_cov[kvh * tri_len + off];
+                    max_cov_err = max_cov_err.max((got - acc).abs());
+                    cov_mat[i * hd + j] = got;
+                    cov_mat[j * hd + i] = got;
+                    off += 1;
+                }
+            }
+            assert!(max_cov_err < 1e-8, "{label} h{kvh} cov err={max_cov_err}");
+
+            let mu_f32: Vec<f32> = gpu_mu[kvh * hd..(kvh + 1) * hd]
+                .iter()
+                .map(|&v| v as f32)
+                .collect();
+            let mut t_gpu = Table::new(hd, is_v);
+            kvq_codec::fit_cov(&mut t_gpu, &mu_f32, &cov_mat, n_rows, &metric, is_v)
+                .expect("fit_cov");
+            all_mu_f32.extend_from_slice(&t_gpu.mu);
+            all_fwd.extend_from_slice(&t_gpu.fwd);
+            all_gden.push(t_gpu.gain_den);
+            tables.push(t_gpu);
+            host_rows_all.push(rows);
+        }
+
+        let mu_f32_dev = ctx.upload(&f32s(&all_mu_f32)).expect("mu32");
+        let fwd_dev = ctx.upload(&f32s(&all_fwd)).expect("fwd");
+        let gden_dev = ctx.upload(&f32s(&all_gden)).expect("gden");
+
+        if is_v {
+            let n_splits = 4usize;
+            let sq_dev = ctx.allocate(hkv * n_splits * hd * 8).expect("sq");
+            ctx.derived_v_shape_sigma(
+                &stream,
+                win,
+                n_splits,
+                dev_buf.range(0, dev_buf.bytes()).expect("v"),
+                mu_f32_dev.range(0, mu_f32_dev.bytes()).expect("mu32"),
+                fwd_dev.range(0, fwd_dev.bytes()).expect("fwd"),
+                gden_dev.range(0, gden_dev.bytes()).expect("gden"),
+                sq_dev.range(0, sq_dev.bytes()).expect("sq"),
+                st_dev.range(0, 4).expect("st"),
+            )
+            .expect("v_shape");
+            assert_eq!(read_u32(&st_dev, &stream), 0, "{label} v_shape status");
+            let sq = read_f64s(&sq_dev, hkv * n_splits * hd);
+            for kvh in 0..hkv {
+                let t = &mut tables[kvh];
+                let mut ref_t = Table::new(hd, true);
+                fit(&mut ref_t, &host_rows_all[kvh], &metric, avg_bits, true).expect("cpu fit");
+                for d in 0..hd {
+                    let sum: f64 = (0..n_splits)
+                        .map(|s| sq[(kvh * n_splits + s) * hd + d])
+                        .sum();
+                    t.sigma[d] = (sum / n_rows as f64).sqrt() as f32;
+                    assert!(
+                        (t.sigma[d] - ref_t.sigma[d]).abs() < 1e-4,
+                        "{label} h{kvh} d{d} sigma {} vs {}",
+                        t.sigma[d],
+                        ref_t.sigma[d]
+                    );
+                }
+            }
+        }
+
+        let mut row_words = 0usize;
+        for t in &mut tables {
+            kvq_codec::fit_bits(t, avg_bits);
+            let rw = pack_words(t) + usize::from(is_v);
+            if row_words == 0 {
+                row_words = rw;
+            }
+            assert_eq!(row_words, rw);
+            let perm: Vec<u16> = pack_perm(t).into_iter().map(|v| v as u16).collect();
+            all_step.extend_from_slice(&t.step);
+            all_bits.extend_from_slice(&t.bits);
+            all_perm.extend_from_slice(&perm);
+        }
+
+        let step_dev = ctx.upload(&f32s(&all_step)).expect("step");
+        let bits_dev = ctx.upload(&all_bits).expect("bits");
+        let perm_dev = ctx.upload(&u16_bytes(&all_perm)).expect("perm");
+        let out_dev = ctx.allocate(hkv * n_rows * row_words * 4).expect("packed");
+        ctx.derived_kv_encode_pack(
+            &stream,
+            win,
+            row_words,
+            is_v,
+            dev_buf.range(0, dev_buf.bytes()).expect("kv"),
+            mu_f32_dev.range(0, mu_f32_dev.bytes()).expect("mu32"),
+            fwd_dev.range(0, fwd_dev.bytes()).expect("fwd"),
+            step_dev.range(0, step_dev.bytes()).expect("step"),
+            bits_dev.range(0, bits_dev.bytes()).expect("bits"),
+            perm_dev.range(0, perm_dev.bytes()).expect("perm"),
+            is_v.then(|| gden_dev.range(0, gden_dev.bytes()).expect("gd")),
+            out_dev.range(0, out_dev.bytes()).expect("out"),
+            st_dev.range(0, 4).expect("st"),
+        )
+        .expect("pack launch");
+        assert_eq!(read_u32(&st_dev, &stream), 0, "{label} pack status");
+        let gpu_packed = read_u32s(&out_dev, hkv * n_rows * row_words);
+
+        for kvh in 0..hkv {
+            let t = &tables[kvh];
+            let mut ref_codes = vec![0i8; n_rows * hd];
+            let mut ref_gain = vec![0.0f32; if is_v { n_rows } else { 0 }];
+            encode(t, &host_rows_all[kvh], &mut ref_codes, &mut ref_gain);
+            let mut ref_packed = vec![0u32; n_rows * row_words];
+            pack_rows(t, &ref_codes, &ref_gain, &mut ref_packed);
+            let mut gpu_codes = vec![0i8; n_rows * hd];
+            let mut gpu_gain = vec![0.0f32; if is_v { n_rows } else { 0 }];
+            unpack_rows(
+                t,
+                &gpu_packed[kvh * n_rows * row_words..(kvh + 1) * n_rows * row_words],
+                &mut gpu_codes,
+                &mut gpu_gain,
+            );
+            let max_code_diff = gpu_codes
+                .iter()
+                .zip(&ref_codes)
+                .map(|(a, b)| (i32::from(*a) - i32::from(*b)).abs())
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_code_diff <= 1,
+                "{label} h{kvh} max_code_diff={max_code_diff}"
+            );
+            if is_v {
+                let max_g_diff = gpu_gain
+                    .iter()
+                    .zip(&ref_gain)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(max_g_diff < 2e-3, "{label} h{kvh} max_g_diff={max_g_diff}");
+            }
+        }
+    }
+
+    // Non-finite K poisons status (bit 4) in mu kernel and invalid window is refused.
+    let mut k_nan = k_f16;
+    k_nan[(first_row + 3) * hkv * hd + 7] = half::f16::NAN;
+    let k_nan_dev = ctx.upload(&f16_bytes(&k_nan)).expect("k_nan");
+    let mu_dev = ctx.allocate(hkv * hd * 8).expect("mu");
+    st_dev
+        .write_at(&stream, 0, &0u32.to_le_bytes())
+        .expect("clr");
+    ctx.derived_kv_mu(
+        &stream,
+        win,
+        k_nan_dev.range(0, k_nan_dev.bytes()).expect("kn"),
+        mu_dev.range(0, mu_dev.bytes()).expect("mu"),
+        st_dev.range(0, 4).expect("st"),
+    )
+    .expect("nan mu");
+    assert_eq!(read_u32(&st_dev, &stream) & 4, 4);
+    assert!(
+        ctx.derived_kv_mu(
+            &stream,
+            DerivedKvWindowShape {
+                first_row: cache_rows,
+                ..win
+            },
+            k_dev.range(0, k_dev.bytes()).expect("k"),
+            mu_dev.range(0, mu_dev.bytes()).expect("mu"),
+            st_dev.range(0, 4).expect("st"),
         )
         .is_err()
     );

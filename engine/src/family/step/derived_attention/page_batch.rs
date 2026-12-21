@@ -3,10 +3,10 @@
 //! device kernel contracts.
 
 #![cfg_attr(
-    all(not(test), not(feature = "native-cuda")),
+    not(test),
     expect(
         dead_code,
-        reason = "production caller is the CUDA LoopStep derived runtime"
+        reason = "host multi-page packer retained for parity and cross-backend dispatch tests"
     )
 )]
 

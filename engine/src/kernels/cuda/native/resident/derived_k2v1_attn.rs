@@ -129,6 +129,99 @@ const _: () = assert!(
 );
 
 #[repr(C)]
+struct DerivedKvMuArgsRaw {
+    kv_cache: *const c_void,
+    mu_out: *mut c_void,
+    status: *mut c_void,
+    first_row: c_int,
+    n_rows: c_int,
+    cache_rows: c_int,
+    n_kv_head: c_int,
+    head_dim: c_int,
+    pad: c_int,
+}
+
+#[repr(C)]
+struct DerivedKvCovArgsRaw {
+    kv_cache: *const c_void,
+    mu: *const c_void,
+    cov_out: *mut c_void,
+    status: *mut c_void,
+    first_row: c_int,
+    n_rows: c_int,
+    cache_rows: c_int,
+    n_kv_head: c_int,
+    head_dim: c_int,
+    pad: c_int,
+}
+
+#[repr(C)]
+struct DerivedVShapeArgsRaw {
+    v_cache: *const c_void,
+    mu: *const c_void,
+    fwd: *const c_void,
+    gain_den: *const c_void,
+    shape_sq_out: *mut c_void,
+    status: *mut c_void,
+    first_row: c_int,
+    n_rows: c_int,
+    cache_rows: c_int,
+    n_kv_head: c_int,
+    head_dim: c_int,
+    n_splits: c_int,
+}
+
+#[repr(C)]
+struct DerivedKvPackArgsRaw {
+    kv_cache: *const c_void,
+    mu: *const c_void,
+    fwd: *const c_void,
+    step: *const c_void,
+    bits: *const c_void,
+    perm: *const c_void,
+    gain_den: *const c_void,
+    out_packed: *mut c_void,
+    status: *mut c_void,
+    first_row: c_int,
+    n_rows: c_int,
+    cache_rows: c_int,
+    n_kv_head: c_int,
+    head_dim: c_int,
+    row_words: c_int,
+    is_v: c_int,
+    pad: c_int,
+}
+
+const _: () = assert!(
+    size_of::<DerivedKvMuArgsRaw>() == 48
+        && align_of::<DerivedKvMuArgsRaw>() == 8
+        && offset_of!(DerivedKvMuArgsRaw, status) == 16
+        && offset_of!(DerivedKvMuArgsRaw, first_row) == 24
+        && offset_of!(DerivedKvMuArgsRaw, pad) == 44
+);
+const _: () = assert!(
+    size_of::<DerivedKvCovArgsRaw>() == 56
+        && align_of::<DerivedKvCovArgsRaw>() == 8
+        && offset_of!(DerivedKvCovArgsRaw, status) == 24
+        && offset_of!(DerivedKvCovArgsRaw, first_row) == 32
+        && offset_of!(DerivedKvCovArgsRaw, pad) == 52
+);
+const _: () = assert!(
+    size_of::<DerivedVShapeArgsRaw>() == 72
+        && align_of::<DerivedVShapeArgsRaw>() == 8
+        && offset_of!(DerivedVShapeArgsRaw, status) == 40
+        && offset_of!(DerivedVShapeArgsRaw, first_row) == 48
+        && offset_of!(DerivedVShapeArgsRaw, n_splits) == 68
+);
+const _: () = assert!(
+    size_of::<DerivedKvPackArgsRaw>() == 104
+        && align_of::<DerivedKvPackArgsRaw>() == 8
+        && offset_of!(DerivedKvPackArgsRaw, status) == 64
+        && offset_of!(DerivedKvPackArgsRaw, first_row) == 72
+        && offset_of!(DerivedKvPackArgsRaw, pad) == 100
+);
+
+#[repr(C)]
 struct DerivedK2v1MergeCombineArgsRaw {
     drv_m: *const c_void,
     drv_l: *const c_void,
@@ -249,6 +342,80 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[link_name = "inference_cuda_derived_kv_mu_launch"]
+    fn derived_kv_mu_launch_raw(
+        args: *const DerivedKvMuArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    #[link_name = "inference_cuda_derived_kv_cov_launch"]
+    fn derived_kv_cov_launch_raw(
+        args: *const DerivedKvCovArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    #[link_name = "inference_cuda_derived_v_shape_launch"]
+    fn derived_v_shape_launch_raw(
+        args: *const DerivedVShapeArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    #[link_name = "inference_cuda_derived_kv_pack_launch"]
+    fn derived_kv_pack_launch_raw(
+        args: *const DerivedKvPackArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(in crate::kernels::cuda) struct DerivedKvWindowInts {
+    pub(in crate::kernels::cuda) first_row: c_int,
+    pub(in crate::kernels::cuda) n_rows: c_int,
+    pub(in crate::kernels::cuda) cache_rows: c_int,
+    pub(in crate::kernels::cuda) n_kv_head: c_int,
+    pub(in crate::kernels::cuda) head_dim: c_int,
+}
+
+pub(in crate::kernels::cuda) struct DerivedKvMuDataRaw<'a> {
+    pub(in crate::kernels::cuda) kv_cache: RawRange<'a>,
+    pub(in crate::kernels::cuda) mu_out: RawRange<'a>,
+    pub(in crate::kernels::cuda) status: RawRange<'a>,
+    pub(in crate::kernels::cuda) ints: DerivedKvWindowInts,
+}
+
+pub(in crate::kernels::cuda) struct DerivedKvCovDataRaw<'a> {
+    pub(in crate::kernels::cuda) kv_cache: RawRange<'a>,
+    pub(in crate::kernels::cuda) mu: RawRange<'a>,
+    pub(in crate::kernels::cuda) cov_out: RawRange<'a>,
+    pub(in crate::kernels::cuda) status: RawRange<'a>,
+    pub(in crate::kernels::cuda) ints: DerivedKvWindowInts,
+}
+
+pub(in crate::kernels::cuda) struct DerivedVShapeDataRaw<'a> {
+    pub(in crate::kernels::cuda) v_cache: RawRange<'a>,
+    pub(in crate::kernels::cuda) mu: RawRange<'a>,
+    pub(in crate::kernels::cuda) fwd: RawRange<'a>,
+    pub(in crate::kernels::cuda) gain_den: RawRange<'a>,
+    pub(in crate::kernels::cuda) shape_sq_out: RawRange<'a>,
+    pub(in crate::kernels::cuda) status: RawRange<'a>,
+    pub(in crate::kernels::cuda) ints: DerivedKvWindowInts,
+    pub(in crate::kernels::cuda) n_splits: c_int,
+}
+
+pub(in crate::kernels::cuda) struct DerivedKvPackDataRaw<'a> {
+    pub(in crate::kernels::cuda) kv_cache: RawRange<'a>,
+    pub(in crate::kernels::cuda) mu: RawRange<'a>,
+    pub(in crate::kernels::cuda) fwd: RawRange<'a>,
+    pub(in crate::kernels::cuda) step: RawRange<'a>,
+    pub(in crate::kernels::cuda) bits: RawRange<'a>,
+    pub(in crate::kernels::cuda) perm: RawRange<'a>,
+    pub(in crate::kernels::cuda) gain_den: Option<RawRange<'a>>,
+    pub(in crate::kernels::cuda) out_packed: RawRange<'a>,
+    pub(in crate::kernels::cuda) status: RawRange<'a>,
+    pub(in crate::kernels::cuda) ints: DerivedKvWindowInts,
+    pub(in crate::kernels::cuda) row_words: c_int,
+    pub(in crate::kernels::cuda) is_v: c_int,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -952,5 +1119,244 @@ pub(in crate::kernels::cuda) fn derived_q_gram_launch(
     // above and are rechecked by the C entry.
     let status =
         unsafe { derived_q_gram_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
+fn check_window(i: DerivedKvWindowInts) -> Result<(usize, usize, usize), DeviceFailure> {
+    if i.first_row < 0 || i.n_rows < 1 || i.cache_rows < 1 {
+        return Err(invalid_argument());
+    }
+    let (first, n_rows, cache_rows) = (size(i.first_row)?, size(i.n_rows)?, size(i.cache_rows)?);
+    if first.checked_add(n_rows).is_none_or(|end| end > cache_rows) {
+        return Err(invalid_argument());
+    }
+    let (hkv, hd) = (size(i.n_kv_head)?, size(i.head_dim)?);
+    if hkv > 65_535 || !(32..=256).contains(&hd) || !hd.is_multiple_of(32) {
+        return Err(invalid_argument());
+    }
+    Ok((cache_rows, hkv, hd))
+}
+
+fn check_disjoint(reads: &[Span], writes: &[Span]) -> Result<(), DeviceFailure> {
+    for (wi, w) in writes.iter().enumerate() {
+        if !reads.iter().all(|r| w.apart(r)) {
+            return Err(invalid_argument());
+        }
+        for w2 in &writes[wi + 1..] {
+            if !w.apart(w2) {
+                return Err(invalid_argument());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::kernels::cuda) fn derived_kv_mu_launch(
+    stream: &RawStream,
+    io: DerivedKvMuDataRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let (cache_rows, hkv, hd) = check_window(io.ints)?;
+    let kv_need = product(&[cache_rows, hkv, hd, 2])?;
+    let mu_need = product(&[hkv, hd, 8])?;
+    if !(fits_aligned(&io.kv_cache, kv_need, 2)
+        && fits_aligned(&io.mu_out, mu_need, 8)
+        && fits_aligned(&io.status, 4, 4))
+    {
+        return Err(invalid_argument());
+    }
+    check_disjoint(
+        &[Span::of(&io.kv_cache, kv_need)],
+        &[Span::of(&io.mu_out, mu_need), Span::of(&io.status, 4)],
+    )?;
+    let args = DerivedKvMuArgsRaw {
+        kv_cache: io.kv_cache.address().cast_const(),
+        mu_out: io.mu_out.address(),
+        status: io.status.address(),
+        first_row: io.ints.first_row,
+        n_rows: io.ints.n_rows,
+        cache_rows: io.ints.cache_rows,
+        n_kv_head: io.ints.n_kv_head,
+        head_dim: io.ints.head_dim,
+        pad: 0,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: sizes, alignments, and pairwise disjointness verified above and rechecked in C.
+    let status =
+        unsafe { derived_kv_mu_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
+pub(in crate::kernels::cuda) fn derived_kv_cov_launch(
+    stream: &RawStream,
+    io: DerivedKvCovDataRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let (cache_rows, hkv, hd) = check_window(io.ints)?;
+    let kv_need = product(&[cache_rows, hkv, hd, 2])?;
+    let mu_need = product(&[hkv, hd, 8])?;
+    let cov_need = product(&[hkv, hd * (hd + 1) / 2, 8])?;
+    if !(fits_aligned(&io.kv_cache, kv_need, 2)
+        && fits_aligned(&io.mu, mu_need, 8)
+        && fits_aligned(&io.cov_out, cov_need, 8)
+        && fits_aligned(&io.status, 4, 4))
+    {
+        return Err(invalid_argument());
+    }
+    check_disjoint(
+        &[Span::of(&io.kv_cache, kv_need), Span::of(&io.mu, mu_need)],
+        &[Span::of(&io.cov_out, cov_need), Span::of(&io.status, 4)],
+    )?;
+    let args = DerivedKvCovArgsRaw {
+        kv_cache: io.kv_cache.address().cast_const(),
+        mu: io.mu.address().cast_const(),
+        cov_out: io.cov_out.address(),
+        status: io.status.address(),
+        first_row: io.ints.first_row,
+        n_rows: io.ints.n_rows,
+        cache_rows: io.ints.cache_rows,
+        n_kv_head: io.ints.n_kv_head,
+        head_dim: io.ints.head_dim,
+        pad: 0,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: sizes, alignments, and pairwise disjointness verified above and rechecked in C.
+    let status =
+        unsafe { derived_kv_cov_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
+pub(in crate::kernels::cuda) fn derived_v_shape_launch(
+    stream: &RawStream,
+    io: DerivedVShapeDataRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let (cache_rows, hkv, hd) = check_window(io.ints)?;
+    let n_splits = size(io.n_splits)?;
+    if !(1..=64).contains(&n_splits) || io.n_splits > io.ints.n_rows {
+        return Err(invalid_argument());
+    }
+    let kv_need = product(&[cache_rows, hkv, hd, 2])?;
+    let mu_need = product(&[hkv, hd, 4])?;
+    let fwd_need = product(&[hkv, hd, hd, 4])?;
+    let gden_need = product(&[hkv, 4])?;
+    let out_need = product(&[hkv, n_splits, hd, 8])?;
+    if !(fits_aligned(&io.v_cache, kv_need, 2)
+        && fits_aligned(&io.mu, mu_need, 4)
+        && fits_aligned(&io.fwd, fwd_need, 4)
+        && fits_aligned(&io.gain_den, gden_need, 4)
+        && fits_aligned(&io.shape_sq_out, out_need, 8)
+        && fits_aligned(&io.status, 4, 4))
+    {
+        return Err(invalid_argument());
+    }
+    check_disjoint(
+        &[
+            Span::of(&io.v_cache, kv_need),
+            Span::of(&io.mu, mu_need),
+            Span::of(&io.fwd, fwd_need),
+            Span::of(&io.gain_den, gden_need),
+        ],
+        &[
+            Span::of(&io.shape_sq_out, out_need),
+            Span::of(&io.status, 4),
+        ],
+    )?;
+    let args = DerivedVShapeArgsRaw {
+        v_cache: io.v_cache.address().cast_const(),
+        mu: io.mu.address().cast_const(),
+        fwd: io.fwd.address().cast_const(),
+        gain_den: io.gain_den.address().cast_const(),
+        shape_sq_out: io.shape_sq_out.address(),
+        status: io.status.address(),
+        first_row: io.ints.first_row,
+        n_rows: io.ints.n_rows,
+        cache_rows: io.ints.cache_rows,
+        n_kv_head: io.ints.n_kv_head,
+        head_dim: io.ints.head_dim,
+        n_splits: io.n_splits,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: sizes, alignments, and pairwise disjointness verified above and rechecked in C.
+    let status =
+        unsafe { derived_v_shape_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
+pub(in crate::kernels::cuda) fn derived_kv_pack_launch(
+    stream: &RawStream,
+    io: DerivedKvPackDataRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let (cache_rows, hkv, hd) = check_window(io.ints)?;
+    let n_rows = size(io.ints.n_rows)?;
+    let row_words = size(io.row_words)?;
+    if n_rows > 65_535 || !(0..=1).contains(&io.is_v) {
+        return Err(invalid_argument());
+    }
+    let kv_need = product(&[cache_rows, hkv, hd, 2])?;
+    let mu_need = product(&[hkv, hd, 4])?;
+    let fwd_need = product(&[hkv, hd, hd, 4])?;
+    let bits_need = product(&[hkv, hd])?;
+    let perm_need = product(&[hkv, hd, 2])?;
+    let out_need = product(&[hkv, n_rows, row_words, 4])?;
+    if !(fits_aligned(&io.kv_cache, kv_need, 2)
+        && fits_aligned(&io.mu, mu_need, 4)
+        && fits_aligned(&io.fwd, fwd_need, 4)
+        && fits_aligned(&io.step, mu_need, 4)
+        && fits_aligned(&io.bits, bits_need, 1)
+        && fits_aligned(&io.perm, perm_need, 2)
+        && fits_aligned(&io.out_packed, out_need, 4)
+        && fits_aligned(&io.status, 4, 4))
+    {
+        return Err(invalid_argument());
+    }
+    let mut reads = vec![
+        Span::of(&io.kv_cache, kv_need),
+        Span::of(&io.mu, mu_need),
+        Span::of(&io.fwd, fwd_need),
+        Span::of(&io.step, mu_need),
+        Span::of(&io.bits, bits_need),
+        Span::of(&io.perm, perm_need),
+    ];
+    let gain_den_ptr = if io.is_v == 1 {
+        let Some(gd) = &io.gain_den else {
+            return Err(invalid_argument());
+        };
+        let gd_need = product(&[hkv, 4])?;
+        if row_words < 2 || !fits_aligned(gd, gd_need, 4) {
+            return Err(invalid_argument());
+        }
+        reads.push(Span::of(gd, gd_need));
+        gd.address().cast_const()
+    } else {
+        if io.gain_den.is_some() || row_words < 1 {
+            return Err(invalid_argument());
+        }
+        std::ptr::null()
+    };
+    check_disjoint(
+        &reads,
+        &[Span::of(&io.out_packed, out_need), Span::of(&io.status, 4)],
+    )?;
+    let args = DerivedKvPackArgsRaw {
+        kv_cache: io.kv_cache.address().cast_const(),
+        mu: io.mu.address().cast_const(),
+        fwd: io.fwd.address().cast_const(),
+        step: io.step.address().cast_const(),
+        bits: io.bits.address().cast_const(),
+        perm: io.perm.address().cast_const(),
+        gain_den: gain_den_ptr,
+        out_packed: io.out_packed.address(),
+        status: io.status.address(),
+        first_row: io.ints.first_row,
+        n_rows: io.ints.n_rows,
+        cache_rows: io.ints.cache_rows,
+        n_kv_head: io.ints.n_kv_head,
+        head_dim: io.ints.head_dim,
+        row_words: io.row_words,
+        is_v: io.is_v,
+        pad: 0,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: sizes, alignments, and pairwise disjointness verified above and rechecked in C.
+    let status =
+        unsafe { derived_kv_pack_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
     checked(status, stage)
 }

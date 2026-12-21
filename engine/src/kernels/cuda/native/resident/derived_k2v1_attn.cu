@@ -2253,3 +2253,525 @@ extern "C" int inference_cuda_derived_q_gram_launch(
         return INFERENCE_CUDA_NATIVE_EXCEPTION;
     }
 }
+
+namespace {
+
+struct KvMuArgs {
+    const __half *kv_cache;
+    double *mu_out;
+    int *status;
+    int first_row, n_rows, cache_rows, n_kv_head, head_dim;
+};
+
+struct KvCovArgs {
+    const __half *kv_cache;
+    const double *mu;
+    double *cov_out;
+    int *status;
+    int first_row, n_rows, cache_rows, n_kv_head, head_dim;
+};
+
+struct VShapeArgs {
+    const __half *v_cache;
+    const float *mu;
+    const float *fwd;
+    const float *gain_den;
+    double *shape_sq_out;
+    int *status;
+    int first_row, n_rows, cache_rows, n_kv_head, head_dim, n_splits;
+};
+
+struct KvPackArgs {
+    const __half *kv_cache;
+    const float *mu;
+    const float *fwd;
+    const float *step;
+    const uint8_t *bits;
+    const uint16_t *perm;
+    const float *gain_den;
+    uint32_t *out_packed;
+    int *status;
+    int first_row, n_rows, cache_rows, n_kv_head, head_dim, row_words, is_v;
+};
+
+/* Deterministic f64 mean reduction across [first_row..first_row+n_rows) for each (kv_head, d). */
+__global__ void derived_kv_mu_k(KvMuArgs a) {
+    const int kvh = (int)blockIdx.y;
+    const int d = (int)blockIdx.x * 32 + ((int)threadIdx.x & 31);
+    const int warp = (int)threadIdx.x >> 5;
+    const int lane = (int)threadIdx.x & 31;
+    const size_t stride = (size_t)a.n_kv_head * (size_t)a.head_dim;
+    const size_t base = (size_t)a.first_row * stride + (size_t)kvh * (size_t)a.head_dim + (size_t)d;
+    double sum = 0.0;
+    int bad = 0;
+    for (int r = warp; r < a.n_rows; r += 8) {
+        const float v = __half2float(a.kv_cache[base + (size_t)r * stride]);
+        if (!isfinite(v)) bad = 1;
+        sum += (double)v;
+    }
+    __shared__ double sm[8][32];
+    sm[warp][lane] = sum;
+    if (__syncthreads_or(bad)) {
+        if (threadIdx.x == 0) atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+    if (warp == 0) {
+        double total = 0.0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) total += sm[w][lane];
+        a.mu_out[(size_t)kvh * (size_t)a.head_dim + (size_t)d] = total / (double)a.n_rows;
+    }
+}
+
+/* Deterministic 16x16 tiled f64 centered upper-triangle covariance sum((x - mu)(x - mu)^T).
+ * Zero atomics; matches kvq_codec::fit covariance definition without E[xx^T] - mu*mu^T cancellation. */
+__global__ void derived_kv_cov_k(KvCovArgs a) {
+    const int kvh = (int)blockIdx.y;
+    const int hd = a.head_dim;
+    const int n_tiles = hd / 16;
+    int rem = (int)blockIdx.x;
+    int ti = 0;
+    while (ti < n_tiles && rem >= n_tiles - ti) {
+        rem -= (n_tiles - ti);
+        ++ti;
+    }
+    const int tj = ti + rem;
+    const int tid = (int)threadIdx.x;
+    const int ty = tid >> 4;
+    const int tx = tid & 15;
+    const int i = ti * 16 + ty;
+    const int j = tj * 16 + tx;
+    const size_t stride = (size_t)a.n_kv_head * (size_t)hd;
+    const size_t mu_base = (size_t)kvh * (size_t)hd;
+
+    __shared__ double sm_mui[16];
+    __shared__ double sm_muj[16];
+    __shared__ double si[8][16];
+    __shared__ double sj[8][16];
+    int bad = 0;
+    if (tid < 16) {
+        const double mi = a.mu[mu_base + (size_t)(ti * 16 + tid)];
+        if (!isfinite(mi)) bad = 1;
+        sm_mui[tid] = mi;
+    } else if (tid < 32) {
+        const int c = tid - 16;
+        const double mj = a.mu[mu_base + (size_t)(tj * 16 + c)];
+        if (!isfinite(mj)) bad = 1;
+        sm_muj[c] = mj;
+    }
+    if (__syncthreads_or(bad)) {
+        if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+
+    const int is_j = tid >> 7;
+    const int p = (tid >> 4) & 7;
+    const int col = tid & 15;
+    const int load_dim = (is_j ? tj : ti) * 16 + col;
+    const double m_val = is_j ? sm_muj[col] : sm_mui[col];
+    double acc = 0.0;
+
+    for (int base = 0; base < a.n_rows; base += 8) {
+        const int cnt = (a.n_rows - base) < 8 ? (a.n_rows - base) : 8;
+        if (p < cnt) {
+            const size_t off = (size_t)(a.first_row + base + p) * stride + mu_base + (size_t)load_dim;
+            const float fv = __half2float(a.kv_cache[off]);
+            if (!isfinite(fv)) bad = 1;
+            const double centered = (double)fv - m_val;
+            if (is_j)
+                sj[p][col] = centered;
+            else
+                si[p][col] = centered;
+        }
+        __syncthreads();
+        for (int k = 0; k < cnt; ++k) {
+            acc += si[k][ty] * sj[k][tx];
+        }
+        __syncthreads();
+    }
+    if (__syncthreads_or(bad)) {
+        if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+    if (i <= j) {
+        const size_t tri_len = (size_t)hd * (size_t)(hd + 1) / 2;
+        const size_t tri_idx = (size_t)i * (size_t)(2 * hd - i + 1) / 2 + (size_t)(j - i);
+        a.cov_out[(size_t)kvh * tri_len + tri_idx] = acc;
+    }
+}
+
+/* Deterministic split-row accumulator for V gain-normalized shape variance sum_r (y_r[c]/g_r)^2. */
+__global__ void derived_v_shape_sigma_k(VShapeArgs a) {
+    const int kvh = (int)blockIdx.y;
+    const int split = (int)blockIdx.x;
+    const int hd = a.head_dim;
+    const int tid = (int)threadIdx.x;
+    const float gden = a.gain_den[kvh];
+    if (!(gden > 0.f) || !isfinite(gden)) {
+        if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+    const int chunk = (a.n_rows + a.n_splits - 1) / a.n_splits;
+    const int r_lo = split * chunk;
+    const int r_hi = min(a.n_rows, r_lo + chunk);
+    const size_t stride = (size_t)a.n_kv_head * (size_t)hd;
+    const size_t h_off = (size_t)kvh * (size_t)hd;
+    const float *mu_h = a.mu + h_off;
+    const float *fwd_h = a.fwd + h_off * (size_t)hd;
+    const float mu_d = (tid < hd) ? mu_h[tid] : 0.f;
+
+    __shared__ float sm_xc[kMaxDim];
+    __shared__ double sm_ss[8];
+    __shared__ double sm_g;
+    double acc = 0.0;
+    int bad = (tid < hd && !isfinite(mu_d)) ? 1 : 0;
+
+    for (int r = r_lo; r < r_hi; ++r) {
+        if (tid < hd) {
+            const float xv = __half2float(a.v_cache[(size_t)(a.first_row + r) * stride + h_off + (size_t)tid]);
+            if (!isfinite(xv)) bad = 1;
+            sm_xc[tid] = xv - mu_d;
+        }
+        __syncthreads();
+        float yc = 0.f;
+        if (tid < hd) {
+            for (int i = 0; i < hd; ++i) {
+                yc += sm_xc[i] * fwd_h[(size_t)i * (size_t)hd + (size_t)tid];
+            }
+            if (!isfinite(yc)) bad = 1;
+        }
+        double part = (tid < hd) ? ((double)yc * (double)yc) : 0.0;
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) part += __shfl_down_sync(0xffffffffu, part, off);
+        if (lane == 0) sm_ss[warp] = part;
+        __syncthreads();
+        if (tid == 0) {
+            double ss = 0.0;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) ss += sm_ss[w];
+            const float g = (float)sqrt(ss / (double)gden) + 1e-8f;
+            if (!(g > 0.f) || !isfinite(g)) bad = 1;
+            sm_g = (double)g;
+        }
+        __syncthreads();
+        if (tid < hd && sm_g > 0.0) {
+            const float ys = yc / (float)sm_g;
+            if (!isfinite(ys)) bad = 1;
+            acc += (double)ys * (double)ys;
+        }
+        __syncthreads();
+    }
+    if (__syncthreads_or(bad)) {
+        if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+    if (tid < hd) {
+        a.shape_sq_out[((size_t)kvh * (size_t)a.n_splits + (size_t)split) * (size_t)hd + (size_t)tid] = acc;
+    }
+}
+
+/* Transforms, quantizes, and bit-packs FP16 K/V rows directly into device u32 code words,
+ * eliminating the packed-code H2D upload and host KV mirror. Matches kvq_codec::{encode,pack_rows}. */
+__global__ void derived_kv_encode_pack_k(KvPackArgs a) {
+    const int r = (int)blockIdx.x;
+    const int kvh = (int)blockIdx.y;
+    const int hd = a.head_dim;
+    const int tid = (int)threadIdx.x;
+    const size_t stride = (size_t)a.n_kv_head * (size_t)hd;
+    const size_t h_off = (size_t)kvh * (size_t)hd;
+    const float *mu_h = a.mu + h_off;
+    const float *fwd_h = a.fwd + h_off * (size_t)hd;
+    const float *step_h = a.step + h_off;
+    const uint8_t *bits_h = a.bits + h_off;
+    const uint16_t *perm_h = a.perm + h_off;
+
+    __shared__ float sm_xc[kMaxDim];
+    __shared__ double sm_ss[8];
+    __shared__ float sm_g;
+    __shared__ signed char sm_code[kMaxDim];
+    int bad = 0;
+
+    if (tid < hd) {
+        const float mu_d = mu_h[tid];
+        const float xv = __half2float(a.kv_cache[(size_t)(a.first_row + r) * stride + h_off + (size_t)tid]);
+        if (!isfinite(mu_d) || !isfinite(xv)) bad = 1;
+        sm_xc[tid] = xv - mu_d;
+    }
+    __syncthreads();
+    if (__syncthreads_or(bad)) {
+        if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+
+    float yc = 0.f;
+    if (tid < hd) {
+        for (int i = 0; i < hd; ++i) {
+            yc += sm_xc[i] * fwd_h[(size_t)i * (size_t)hd + (size_t)tid];
+        }
+        if (!isfinite(yc)) bad = 1;
+    }
+    if (a.is_v) {
+        const float gden = a.gain_den[kvh];
+        if (!(gden > 0.f) || !isfinite(gden)) bad = 1;
+        double part = (tid < hd) ? ((double)yc * (double)yc) : 0.0;
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) part += __shfl_down_sync(0xffffffffu, part, off);
+        if (lane == 0) sm_ss[warp] = part;
+        __syncthreads();
+        if (tid == 0) {
+            double ss = 0.0;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) ss += sm_ss[w];
+            const float g = (gden > 0.f && isfinite(gden)) ? ((float)sqrt(ss / (double)gden) + 1e-8f) : 0.f;
+            if (!(g > 0.f) || !isfinite(g)) bad = 1;
+            sm_g = g;
+        }
+        __syncthreads();
+        if (tid < hd && sm_g > 0.f) yc /= sm_g;
+    }
+    if (tid < hd) {
+        const uint8_t b = bits_h[tid];
+        if (b > 8u) {
+            bad = 1;
+            sm_code[tid] = 0;
+        } else if (b == 0u) {
+            sm_code[tid] = 0;
+        } else {
+            const float st = step_h[tid];
+            if (!(st > 0.f) || !isfinite(st) || !isfinite(yc)) {
+                bad = 1;
+                sm_code[tid] = 0;
+            } else {
+                const float half = (float)(1u << (b - 1u));
+                float q = floorf(yc / st);
+                if (q < -half) q = -half;
+                if (q > half - 1.f) q = half - 1.f;
+                sm_code[tid] = (signed char)(int)q;
+            }
+        }
+    }
+    if (tid == 0) {
+        int o = 0;
+        for (int idx = 0; idx < hd; ++idx) {
+            const int pc = (int)perm_h[idx];
+            if (pc < 0 || pc >= hd) {
+                bad = 1;
+                break;
+            }
+            const int b = (int)bits_h[pc];
+            if (b < 0 || b > 8) {
+                bad = 1;
+                break;
+            }
+            o += b;
+        }
+        const int need_words = (o + 31) / 32 + a.is_v;
+        if (need_words > a.row_words) bad = 1;
+    }
+    if (__syncthreads_or(bad)) {
+        if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+    uint32_t *out_row =
+        a.out_packed + ((size_t)kvh * (size_t)a.n_rows + (size_t)r) * (size_t)a.row_words;
+    for (int w = tid; w < a.row_words; w += 256) out_row[w] = 0u;
+    __syncthreads();
+    if (tid == 0) {
+        int o = 0;
+        for (int idx = 0; idx < hd; ++idx) {
+            const int pc = (int)perm_h[idx];
+            const int b = (int)bits_h[pc];
+            if (b == 0) continue;
+            const uint32_t u =
+                ((uint32_t)((int)sm_code[pc] + (1 << (b - 1)))) & ((1u << b) - 1u);
+            const int word = o >> 5;
+            const int shift = o & 31;
+            out_row[word] |= u << shift;
+            if (shift + b > 32) {
+                out_row[word + 1] |= u >> (32 - shift);
+            }
+            o += b;
+        }
+        if (a.is_v) {
+            out_row[a.row_words - 1] = (uint32_t)__half_as_ushort(__float2half_rn(sm_g));
+        }
+    }
+}
+
+}  // namespace
+
+extern "C" int inference_cuda_derived_kv_mu_launch(
+    const inference_cuda_derived_kv_mu_args *in, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (in == NULL || in->kv_cache == NULL || in->mu_out == NULL || in->status == NULL ||
+            !aligned_to(in->kv_cache, 2) || !aligned_to(in->mu_out, 8) ||
+            !aligned_to(in->status, 4)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        if (in->first_row < 0 || in->n_rows < 1 || in->cache_rows < 1 ||
+            (long long)in->first_row + (long long)in->n_rows > (long long)in->cache_rows ||
+            in->n_kv_head < 1 || in->n_kv_head > 65535 || in->head_dim < kWarp ||
+            in->head_dim > kMaxDim || (in->head_dim % kWarp) != 0 || in->pad != 0) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        KvMuArgs a = {};
+        a.kv_cache = (const __half *)in->kv_cache;
+        a.mu_out = (double *)in->mu_out;
+        a.status = (int *)in->status;
+        a.first_row = in->first_row;
+        a.n_rows = in->n_rows;
+        a.cache_rows = in->cache_rows;
+        a.n_kv_head = in->n_kv_head;
+        a.head_dim = in->head_dim;
+        const dim3 grid(in->head_dim / 32, in->n_kv_head);
+        Failure failure;
+        derived_kv_mu_k<<<grid, 256, 0, (cudaStream_t)stream>>>(a);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_derived_kv_cov_launch(
+    const inference_cuda_derived_kv_cov_args *in, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (in == NULL || in->kv_cache == NULL || in->mu == NULL || in->cov_out == NULL ||
+            in->status == NULL || !aligned_to(in->kv_cache, 2) || !aligned_to(in->mu, 8) ||
+            !aligned_to(in->cov_out, 8) || !aligned_to(in->status, 4)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        if (in->first_row < 0 || in->n_rows < 1 || in->cache_rows < 1 ||
+            (long long)in->first_row + (long long)in->n_rows > (long long)in->cache_rows ||
+            in->n_kv_head < 1 || in->n_kv_head > 65535 || in->head_dim < kWarp ||
+            in->head_dim > kMaxDim || (in->head_dim % kWarp) != 0 || in->pad != 0) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        const int n_tiles = in->head_dim / 16;
+        const int total_tiles = n_tiles * (n_tiles + 1) / 2;
+        KvCovArgs a = {};
+        a.kv_cache = (const __half *)in->kv_cache;
+        a.mu = (const double *)in->mu;
+        a.cov_out = (double *)in->cov_out;
+        a.status = (int *)in->status;
+        a.first_row = in->first_row;
+        a.n_rows = in->n_rows;
+        a.cache_rows = in->cache_rows;
+        a.n_kv_head = in->n_kv_head;
+        a.head_dim = in->head_dim;
+        const dim3 grid(total_tiles, in->n_kv_head);
+        Failure failure;
+        derived_kv_cov_k<<<grid, 256, 0, (cudaStream_t)stream>>>(a);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_derived_v_shape_launch(
+    const inference_cuda_derived_v_shape_args *in, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (in == NULL || in->v_cache == NULL || in->mu == NULL || in->fwd == NULL ||
+            in->gain_den == NULL || in->shape_sq_out == NULL || in->status == NULL ||
+            !aligned_to(in->v_cache, 2) || !aligned_to(in->mu, 4) || !aligned_to(in->fwd, 4) ||
+            !aligned_to(in->gain_den, 4) || !aligned_to(in->shape_sq_out, 8) ||
+            !aligned_to(in->status, 4)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        if (in->first_row < 0 || in->n_rows < 1 || in->cache_rows < 1 ||
+            (long long)in->first_row + (long long)in->n_rows > (long long)in->cache_rows ||
+            in->n_kv_head < 1 || in->n_kv_head > 65535 || in->head_dim < kWarp ||
+            in->head_dim > kMaxDim || (in->head_dim % kWarp) != 0 || in->n_splits < 1 ||
+            in->n_splits > kMaxExactSplits || in->n_splits > in->n_rows) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        VShapeArgs a = {};
+        a.v_cache = (const __half *)in->v_cache;
+        a.mu = (const float *)in->mu;
+        a.fwd = (const float *)in->fwd;
+        a.gain_den = (const float *)in->gain_den;
+        a.shape_sq_out = (double *)in->shape_sq_out;
+        a.status = (int *)in->status;
+        a.first_row = in->first_row;
+        a.n_rows = in->n_rows;
+        a.cache_rows = in->cache_rows;
+        a.n_kv_head = in->n_kv_head;
+        a.head_dim = in->head_dim;
+        a.n_splits = in->n_splits;
+        const dim3 grid(in->n_splits, in->n_kv_head);
+        Failure failure;
+        derived_v_shape_sigma_k<<<grid, 256, 0, (cudaStream_t)stream>>>(a);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_derived_kv_pack_launch(
+    const inference_cuda_derived_kv_pack_args *in, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (in == NULL || in->kv_cache == NULL || in->mu == NULL || in->fwd == NULL ||
+            in->step == NULL || in->bits == NULL || in->perm == NULL || in->out_packed == NULL ||
+            in->status == NULL || !aligned_to(in->kv_cache, 2) || !aligned_to(in->mu, 4) ||
+            !aligned_to(in->fwd, 4) || !aligned_to(in->step, 4) || !aligned_to(in->perm, 2) ||
+            !aligned_to(in->out_packed, 4) || !aligned_to(in->status, 4)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        if (in->is_v != 0 && in->is_v != 1) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        if (in->is_v) {
+            if (in->gain_den == NULL || !aligned_to(in->gain_den, 4) || in->row_words < 2) {
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
+            }
+        } else {
+            if (in->gain_den != NULL || in->row_words < 1) {
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
+            }
+        }
+        if (in->first_row < 0 || in->n_rows < 1 || in->n_rows > 65535 || in->cache_rows < 1 ||
+            (long long)in->first_row + (long long)in->n_rows > (long long)in->cache_rows ||
+            in->n_kv_head < 1 || in->n_kv_head > 65535 || in->head_dim < kWarp ||
+            in->head_dim > kMaxDim || (in->head_dim % kWarp) != 0 || in->pad != 0) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        KvPackArgs a = {};
+        a.kv_cache = (const __half *)in->kv_cache;
+        a.mu = (const float *)in->mu;
+        a.fwd = (const float *)in->fwd;
+        a.step = (const float *)in->step;
+        a.bits = (const uint8_t *)in->bits;
+        a.perm = (const uint16_t *)in->perm;
+        a.gain_den = (const float *)in->gain_den;
+        a.out_packed = (uint32_t *)in->out_packed;
+        a.status = (int *)in->status;
+        a.first_row = in->first_row;
+        a.n_rows = in->n_rows;
+        a.cache_rows = in->cache_rows;
+        a.n_kv_head = in->n_kv_head;
+        a.head_dim = in->head_dim;
+        a.row_words = in->row_words;
+        a.is_v = in->is_v;
+        const dim3 grid(in->n_rows, in->n_kv_head);
+        Failure failure;
+        derived_kv_encode_pack_k<<<grid, 256, 0, (cudaStream_t)stream>>>(a);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
