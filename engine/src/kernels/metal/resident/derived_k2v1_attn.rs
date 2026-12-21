@@ -34,10 +34,46 @@ pub(crate) const MAX_SPLITS: usize = 256;
 pub(crate) const MAX_GQA_GROUP: usize = 16;
 const THREADS: usize = 256;
 
-/// Selects the measured optimal `tile_g` for grouped-query `derived_k2v1_attn_gqa` on Apple
-/// Silicon (`2` for `n_splits <= 24`, `4` for `n_splits >= 32`).
+/// Measured M4 Max threadgroup occupancy target for 3-D multi-page `derived_k2v1_attn_gqa_pages`
+/// (`n_pages * g_tiles * n_splits >= 256` kept all four `(head_dim, gqa_group)` shapes optimal at `256K`).
+pub(crate) const TARGET_MULTIPAGE_TGS: usize = 256;
+
+/// Selects the measured optimal `tile_g` for single-page (`n_pages == 1`) grouped-query
+/// `derived_k2v1_attn_gqa` on Apple Silicon (`2` for `n_splits <= 24`, `4` for `n_splits >= 32`).
+/// For multi-page 3-D dispatch (`n_pages > 1`), use `tile_g = 4` with
+/// [`recommended_splits_for_pages`].
 pub(crate) fn recommended_tile_g(n_splits: usize) -> usize {
     if n_splits <= 24 { 2 } else { 4 }
+}
+
+/// Computes the split count keeping `n_pages * ceil(gqa_group / tile_g) * n_splits` near
+/// `tg_budget` (rounded up to a power of two and clamped to `1..=MAX_SPLITS.min(rows)`).
+pub(crate) fn splits_for_tg_budget(
+    n_pages: usize,
+    gqa_group: usize,
+    tile_g: usize,
+    rows: usize,
+    tg_budget: usize,
+) -> usize {
+    if n_pages == 0 || gqa_group == 0 || tile_g == 0 || rows == 0 {
+        return 1;
+    }
+    let g_tiles = gqa_group.div_ceil(tile_g);
+    let base = n_pages.saturating_mul(g_tiles).max(1);
+    let raw = tg_budget.max(1).div_ceil(base).max(1);
+    let pow2 = raw.checked_next_power_of_two().unwrap_or(MAX_SPLITS);
+    pow2.clamp(1, MAX_SPLITS.min(rows))
+}
+
+/// Selects the default split count for 3-D multi-page `derived_k2v1_attn_gqa_pages` targeting
+/// [`TARGET_MULTIPAGE_TGS`] total threadgroups across `(n_splits, g_tiles, n_pages)`.
+pub(crate) fn recommended_splits_for_pages(
+    n_pages: usize,
+    gqa_group: usize,
+    tile_g: usize,
+    rows: usize,
+) -> usize {
+    splits_for_tg_budget(n_pages, gqa_group, tile_g, rows, TARGET_MULTIPAGE_TGS)
 }
 
 #[derive(Debug, Clone, Copy)]

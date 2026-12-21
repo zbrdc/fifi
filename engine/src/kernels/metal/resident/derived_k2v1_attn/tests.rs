@@ -2285,3 +2285,195 @@ fn bench_metal_derived_k2v1_xfamily_3d_32k_256k() {
         }
     }
 }
+
+#[test]
+fn recommended_splits_for_pages_targets_256_threadgroups_and_clamps() {
+    use super::{MAX_SPLITS, recommended_splits_for_pages, splits_for_tg_budget};
+    // Exact 256K winners across all 4 (hd, gqa) shapes with tile_g=4.
+    assert_eq!(recommended_splits_for_pages(32, 4, 4, 8192), 8);
+    assert_eq!(recommended_splits_for_pages(32, 8, 4, 8192), 4);
+    assert_eq!(recommended_splits_for_pages(32, 16, 4, 8192), 2);
+    // Smaller page counts scale splits upward to keep the GPU full.
+    assert_eq!(recommended_splits_for_pages(4, 4, 4, 8192), 64);
+    assert_eq!(recommended_splits_for_pages(4, 8, 4, 8192), 32);
+    assert_eq!(recommended_splits_for_pages(4, 16, 4, 8192), 16);
+    assert_eq!(recommended_splits_for_pages(16, 8, 4, 8192), 8);
+    // Clamp to [1, min(MAX_SPLITS, rows)] and guard zero inputs.
+    assert_eq!(recommended_splits_for_pages(1, 1, 4, 8192), MAX_SPLITS);
+    assert_eq!(recommended_splits_for_pages(1, 1, 4, 32), 32);
+    assert_eq!(recommended_splits_for_pages(128, 16, 4, 8192), 1);
+    assert_eq!(recommended_splits_for_pages(0, 8, 4, 8192), 1);
+    assert_eq!(splits_for_tg_budget(4, 8, 4, 8192, 128), 16);
+}
+
+#[test]
+#[ignore = "Metal GPU sweep comparing threadgroup occupancy targets (64/128/256/512) at 32K..256K"]
+fn bench_metal_derived_k2v1_tg_budgets_32k_256k() {
+    use super::splits_for_tg_budget;
+    let rig = Rig::new();
+    let rows = 8192usize;
+    let max_pages = 32usize;
+    let max_sp = 256usize;
+    for (hd, gqa) in [(256usize, 4usize), (256, 8), (128, 8), (128, 16)] {
+        let tenant = [0x43u8; 32];
+        let k_data = synth(rows * hd, 0x31 + hd as u32 + gqa as u32);
+        let v_data = synth(rows * hd, 0x51 + hd as u32 + gqa as u32);
+        let mk = mixed_metric(hd, 0x71 + hd as u32);
+        let mv = mixed_metric(hd, 0x91 + hd as u32);
+        let mut store = DerivedStore::new(
+            Arc::new(Quota::new(0, 256 << 20)),
+            tenant,
+            CodecConfig {
+                chunk_rows: rows,
+                ..CodecConfig::k2v1()
+            },
+        );
+        let k_id = store
+            .fit(
+                PageKey {
+                    tenant,
+                    slot: 0,
+                    visit: 0,
+                    kv_head: 0,
+                    plane: Plane::Key,
+                    first_row: 0,
+                    rows,
+                },
+                PlaneView {
+                    floats: &k_data,
+                    stride: hd,
+                    row_width: hd,
+                },
+                rows,
+                &mk,
+            )
+            .expect("fit k");
+        let v_id = store
+            .fit(
+                PageKey {
+                    tenant,
+                    slot: 0,
+                    visit: 0,
+                    kv_head: 0,
+                    plane: Plane::Value,
+                    first_row: 0,
+                    rows,
+                },
+                PlaneView {
+                    floats: &v_data,
+                    stride: hd,
+                    row_width: hd,
+                },
+                rows,
+                &mv,
+            )
+            .expect("fit v");
+        let kp = store.get(&k_id).expect("get k");
+        let vp = store.get(&v_id).expect("get v");
+        let (k_inv8, k_aux) = kp.table_words();
+        let (v_inv8, v_aux) = vp.table_words();
+        let kp_one = u32_bytes(kp.packed_rows());
+        let vp_one = u32_bytes(vp.packed_rows());
+        let mut kp_all = Vec::with_capacity(max_pages * kp_one.len());
+        let mut vp_all = Vec::with_capacity(max_pages * vp_one.len());
+        for _ in 0..max_pages {
+            kp_all.extend_from_slice(&kp_one);
+            vp_all.extend_from_slice(&vp_one);
+        }
+        let q_buf = Padded::new(&rig.ctx, &f32_bytes(&synth(gqa * hd, 0x19)), 0);
+        let kp_pool = Padded::new(&rig.ctx, &kp_all, 0);
+        let vp_pool = Padded::new(&rig.ctx, &vp_all, 0);
+        let ki_buf = Padded::new(&rig.ctx, &i8_bytes(k_inv8), 0);
+        let ka_buf = Padded::new(&rig.ctx, &f32_bytes(k_aux), 0);
+        let vi_buf = Padded::new(&rig.ctx, &i8_bytes(v_inv8), 0);
+        let va_buf = Padded::new(&rig.ctx, &f32_bytes(v_aux), 0);
+        let om_buf = Padded::new(&rig.ctx, &vec![0u8; max_pages * gqa * max_sp * 4], 0);
+        let ol_buf = Padded::new(&rig.ctx, &vec![0u8; max_pages * gqa * max_sp * 4], 0);
+        let ov_buf = Padded::new(&rig.ctx, &vec![0u8; max_pages * gqa * max_sp * hd * 4], 0);
+        let out_buf = Padded::new(&rig.ctx, &vec![0u8; gqa * hd * 4], 0);
+        let st_buf = Padded::new(&rig.ctx, &u32_bytes(&[0]), 0);
+        let scale = (hd as f32).sqrt().recip();
+        let f16_page = gqa * rows * hd * 4;
+        for n_pages in [4usize, 8, 16, 32] {
+            let mut best = (f64::INFINITY, 0usize, 0usize);
+            for budget in [64usize, 128, 256, 512] {
+                let sp = splits_for_tg_budget(n_pages, gqa, 4, rows, budget);
+                let c = DerivedK2v1GqaCall {
+                    q: q_buf.all(),
+                    k_packed: kp_pool.range(0, n_pages * kp_one.len()),
+                    k_inv8: ki_buf.all(),
+                    k_aux: ka_buf.all(),
+                    v_packed: vp_pool.range(0, n_pages * vp_one.len()),
+                    v_inv8: vi_buf.all(),
+                    v_aux: va_buf.all(),
+                    out_m: om_buf.range(0, n_pages * gqa * sp * 4),
+                    out_l: ol_buf.range(0, n_pages * gqa * sp * 4),
+                    out_v: ov_buf.range(0, n_pages * gqa * sp * hd * 4),
+                    status: st_buf.all(),
+                    shape: DerivedK2v1GqaShape {
+                        head_dim: hd,
+                        rows,
+                        k_row_words: kp.row_words(),
+                        v_row_words: vp.row_words(),
+                        n_splits: sp,
+                        gqa_group: gqa,
+                        scale,
+                    },
+                };
+                let merge = DerivedK2v1MergeCall {
+                    in_m: om_buf.range(0, n_pages * gqa * sp * 4),
+                    in_l: ol_buf.range(0, n_pages * gqa * sp * 4),
+                    in_v: ov_buf.range(0, n_pages * gqa * sp * hd * 4),
+                    out: out_buf.all(),
+                    status: st_buf.all(),
+                    shape: DerivedK2v1MergeShape {
+                        head_dim: hd,
+                        gqa_group: gqa,
+                        n_pages,
+                        n_splits: sp,
+                        sink_logit: 0.0,
+                    },
+                };
+                let reps = if n_pages >= 16 { 4usize } else { 8 };
+                let _ = rig
+                    .ctx
+                    .derived_k2v1_attn_gqa_pages_merged_timed(c, 4, n_pages, true, Some(merge), 2)
+                    .expect("wb");
+                let mut tr = [0.0f64; 3];
+                for slot in &mut tr {
+                    *slot = (rig
+                        .ctx
+                        .derived_k2v1_attn_gqa_pages_merged_timed(
+                            c,
+                            4,
+                            n_pages,
+                            true,
+                            Some(merge),
+                            reps,
+                        )
+                        .expect("tb") as f64
+                        / 1e3)
+                        / reps as f64;
+                }
+                tr.sort_by(f64::total_cmp);
+                let us = tr[1];
+                assert_eq!(read_u32(&st_buf, "budget st"), 0);
+                eprintln!(
+                    "METAL_BUDGET hd={hd:3} gqa={gqa:2} ctx={:6} budget={budget:3} s={sp:2} total={us:7.2}us f16eq={:7.2}GB/s",
+                    n_pages * rows,
+                    (n_pages * f16_page) as f64 / 1e9 / (us / 1e6),
+                );
+                if us < best.0 {
+                    best = (us, budget, sp);
+                }
+            }
+            eprintln!(
+                "METAL_BUDGET_WIN hd={hd:3} gqa={gqa:2} ctx={:6} budget={:3} s={:2} total={:7.2}us",
+                n_pages * rows,
+                best.1,
+                best.2,
+                best.0,
+            );
+        }
+    }
+}
