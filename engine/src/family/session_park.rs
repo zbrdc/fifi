@@ -3704,10 +3704,9 @@ fn verify_run_digests(
     first_slot: usize,
     stride: usize,
     slice: &[DiskReadItem],
-    parallel_intra_run: bool,
+    max_verify_workers: usize,
 ) -> (Vec<(usize, usize, usize)>, Vec<ChunkId>) {
-    let avail = std::thread::available_parallelism().map_or(8, |n| n.get());
-    if !parallel_intra_run || slice.len() < 4 || avail < 2 {
+    if max_verify_workers < 2 || slice.len() < 4 {
         let mut bad_cids = Vec::new();
         let mut locs = Vec::with_capacity(slice.len());
         let mut prev: Option<(usize, usize, [u8; 32])> = None;
@@ -3729,7 +3728,7 @@ fn verify_run_digests(
         }
         return (locs, bad_cids);
     }
-    let workers = (slice.len() / 2).min(avail).clamp(2, 8);
+    let workers = (slice.len() / 2).min(max_verify_workers).clamp(2, 8);
     let chunk_size = slice.len().div_ceil(workers);
     let mut all_locs = Vec::with_capacity(slice.len());
     let mut all_bad = Vec::new();
@@ -3809,7 +3808,11 @@ pub(crate) fn execute_coalesced_slab_reads(
     }
     runs.push((run_start, sorted.len()));
     let coalesced_requests = runs.len();
-    let parallel_intra_run = runs.len() <= 1;
+    let avail = std::thread::available_parallelism().map_or(8, |n| n.get());
+    // Share the 12-thread verification budget across runs instead of disabling intra-run
+    // parallelism as soon as `runs.len() == 2` (which serialized skewed multi-run waves onto
+    // one core).
+    let max_verify_workers = (avail.min(12) / runs.len().max(1)).clamp(1, 8);
 
     // (run, logical, amp, direct_bytes, page_cache_bytes, io_ns, verify_ns)
     type DetailedRunResult = Result<(VerifiedDiskRun, u64, u64, u64, u64, u64, u64), DiskReadErr>;
@@ -3953,7 +3956,7 @@ pub(crate) fn execute_coalesced_slab_reads(
         };
         let verify_t0 = Instant::now();
         let (locs, bad_cids) =
-            verify_run_digests(&buf, head, first_slot, stride, slice, parallel_intra_run);
+            verify_run_digests(&buf, head, first_slot, stride, slice, max_verify_workers);
         let run_verify_ns = u64::try_from(verify_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         if !bad_cids.is_empty() {
             return Err((
@@ -3977,10 +3980,7 @@ pub(crate) fn execute_coalesced_slab_reads(
     let results: Vec<DetailedRunResult> = if runs.len() <= 1 {
         runs.iter().map(|&(s, e)| run_one(s, e)).collect()
     } else {
-        let workers = runs
-            .len()
-            .min(std::thread::available_parallelism().map_or(8, |n| n.get()))
-            .min(12);
+        let workers = runs.len().min(avail).min(12);
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
         let collected: Mutex<Vec<DetailedRunResult>> = Mutex::new(Vec::with_capacity(runs.len()));
         std::thread::scope(|scope| {
