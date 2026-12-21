@@ -206,6 +206,28 @@ impl CudaContext {
         table_shared: bool,
         data: DerivedK2v1Data<'_>,
     ) -> Result<(), EngError> {
+        self.derived_k2v1_attn_gqa_pages_with_mode(
+            stream,
+            shape,
+            n_pages,
+            table_shared,
+            false,
+            data,
+        )
+    }
+
+    /// Like [`Self::derived_k2v1_attn_gqa_pages`], dispatching the compile-time specialized
+    /// exact `K=2b, V=1b` 4-row contiguous ILP4 kernel when `exact_k2v1` is `true` (which
+    /// raises `status |= 4` fail-closed on any non-uniform page).
+    pub(crate) fn derived_k2v1_attn_gqa_pages_with_mode(
+        &self,
+        stream: &DeviceStream,
+        shape: DerivedK2v1GqaShape,
+        n_pages: usize,
+        table_shared: bool,
+        exact_k2v1: bool,
+        data: DerivedK2v1Data<'_>,
+    ) -> Result<(), EngError> {
         self.ensure_usable()?;
         if !shape.head_dim.is_multiple_of(MIN_HEAD_DIM)
             || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&shape.head_dim)
@@ -321,7 +343,7 @@ impl CudaContext {
             },
         };
         self.launch_on(stream, move |raw_stream| {
-            derived_k2v1_attn_gqa_launch(raw_stream, raw)
+            derived_k2v1_attn_gqa_launch(raw_stream, raw, exact_k2v1)
         })
     }
 

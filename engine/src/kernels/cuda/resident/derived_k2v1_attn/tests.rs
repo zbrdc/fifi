@@ -1576,6 +1576,260 @@ fn cuda_derived_k2v1_attn_gqa_multipage_3d_and_merge_match_host_and_refuse_bad_i
         )
         .is_err()
     );
+
+    // Exact K=2b, V=1b specialization matches generic ILP2 across 4-row quads + 3-row tail
+    // (rows=39, splits=1, n_pages=2, gqa=5, tile_g=2) and refuses non-uniform K/V with status |= 4.
+    let (ex_hd, ex_rows, ex_gqa, ex_pages, ex_sp) = (64usize, 39usize, 5usize, 2usize, 1usize);
+    let (ex_kw, ex_vw) = (ex_hd / 16, ex_hd / 32 + 1);
+    let ex_kp_data: Vec<u32> = (0..ex_pages * ex_rows * ex_kw)
+        .map(|i| (i as u32).wrapping_mul(0x9e37_79b9) ^ 0x55aa_33cc)
+        .collect();
+    let ex_vp_data: Vec<u32> = (0..ex_pages * ex_rows * ex_vw)
+        .map(|i| {
+            if i % ex_vw == ex_vw - 1 {
+                u32::from(half::f16::from_f32(0.75 + 0.1 * ((i / ex_vw) % 5) as f32).to_bits())
+            } else {
+                (i as u32).wrapping_mul(0x85eb_ca6b) ^ 0xa5a5_5a5a
+            }
+        })
+        .collect();
+    let mut ex_k_inv8 = vec![0i8; ex_hd * ex_hd];
+    let mut ex_v_inv8 = vec![0i8; ex_hd * ex_hd];
+    for i in 0..ex_hd * ex_hd {
+        ex_k_inv8[i] = ((i % 7) as i8) - 3;
+        ex_v_inv8[i] = ((i % 5) as i8) - 2;
+    }
+    let mut ex_k_aux = vec![0.0f32; 3 * ex_hd];
+    let mut ex_v_aux = vec![0.0f32; 3 * ex_hd];
+    for c in 0..ex_hd {
+        ex_k_aux[c] = 0.03 + 0.001 * (c % 5) as f32;
+        ex_k_aux[ex_hd + c] = 0.01 * ((c % 3) as f32 - 1.0);
+        ex_k_aux[2 * ex_hd + c] = 2.0;
+        ex_v_aux[c] = 0.04 + 0.002 * (c % 4) as f32;
+        ex_v_aux[ex_hd + c] = -0.02 + 0.005 * (c % 5) as f32;
+        ex_v_aux[2 * ex_hd + c] = 1.0;
+    }
+    let ex_q_dev = ctx.upload(&f32s(&synth(ex_gqa * ex_hd, 0x77))).expect("eq");
+    let ex_kp_dev = ctx.upload(&u32s(&ex_kp_data)).expect("ekp");
+    let ex_vp_dev = ctx.upload(&u32s(&ex_vp_data)).expect("evp");
+    let ex_ki_dev = ctx.upload(&i8s(&ex_k_inv8)).expect("eki");
+    let ex_vi_dev = ctx.upload(&i8s(&ex_v_inv8)).expect("evi");
+    let ex_ka_dev = ctx.upload(&f32s(&ex_k_aux)).expect("eka");
+    let ex_va_dev = ctx.upload(&f32s(&ex_v_aux)).expect("eva");
+    let ex_ml_b = ex_pages * ex_gqa * ex_sp * 4;
+    let ex_v_b = ex_ml_b * ex_hd;
+    let ex_shape = DerivedK2v1GqaShape {
+        head_dim: ex_hd,
+        rows: ex_rows,
+        k_row_words: ex_kw,
+        v_row_words: ex_vw,
+        n_splits: ex_sp,
+        gqa_group: ex_gqa,
+        tile_g: 2,
+        scale: (ex_hd as f32).sqrt().recip(),
+    };
+    let ex_m0 = ctx.allocate(ex_ml_b).expect("em0");
+    let ex_l0 = ctx.allocate(ex_ml_b).expect("el0");
+    let ex_v0 = ctx.allocate(ex_v_b).expect("ev0");
+    let ex_s0 = ctx.upload(&0u32.to_le_bytes()).expect("es0");
+    let ex_m1 = ctx.allocate(ex_ml_b).expect("em1");
+    let ex_l1 = ctx.allocate(ex_ml_b).expect("el1");
+    let ex_v1 = ctx.allocate(ex_v_b).expect("ev1");
+    let ex_s1 = ctx.upload(&0u32.to_le_bytes()).expect("es1");
+    ctx.derived_k2v1_attn_gqa_pages_with_mode(
+        &stream,
+        ex_shape,
+        ex_pages,
+        true,
+        false,
+        DerivedK2v1Data {
+            q: ex_q_dev.range(0, ex_q_dev.bytes()).expect("q"),
+            k_packed: ex_kp_dev.range(0, ex_kp_dev.bytes()).expect("kp"),
+            k_inv8: ex_ki_dev.range(0, ex_ki_dev.bytes()).expect("ki"),
+            k_aux: ex_ka_dev.range(0, ex_ka_dev.bytes()).expect("ka"),
+            v_packed: ex_vp_dev.range(0, ex_vp_dev.bytes()).expect("vp"),
+            v_inv8: ex_vi_dev.range(0, ex_vi_dev.bytes()).expect("vi"),
+            v_aux: ex_va_dev.range(0, ex_va_dev.bytes()).expect("va"),
+            out_m: ex_m0.range(0, ex_ml_b).expect("om"),
+            out_l: ex_l0.range(0, ex_ml_b).expect("ol"),
+            out_v: ex_v0.range(0, ex_v_b).expect("ov"),
+            status: ex_s0.range(0, 4).expect("st"),
+        },
+    )
+    .expect("generic exact fixture");
+    ctx.derived_k2v1_attn_gqa_pages_with_mode(
+        &stream,
+        ex_shape,
+        ex_pages,
+        true,
+        true,
+        DerivedK2v1Data {
+            q: ex_q_dev.range(0, ex_q_dev.bytes()).expect("q"),
+            k_packed: ex_kp_dev.range(0, ex_kp_dev.bytes()).expect("kp"),
+            k_inv8: ex_ki_dev.range(0, ex_ki_dev.bytes()).expect("ki"),
+            k_aux: ex_ka_dev.range(0, ex_ka_dev.bytes()).expect("ka"),
+            v_packed: ex_vp_dev.range(0, ex_vp_dev.bytes()).expect("vp"),
+            v_inv8: ex_vi_dev.range(0, ex_vi_dev.bytes()).expect("vi"),
+            v_aux: ex_va_dev.range(0, ex_va_dev.bytes()).expect("va"),
+            out_m: ex_m1.range(0, ex_ml_b).expect("om"),
+            out_l: ex_l1.range(0, ex_ml_b).expect("ol"),
+            out_v: ex_v1.range(0, ex_v_b).expect("ov"),
+            status: ex_s1.range(0, 4).expect("st"),
+        },
+    )
+    .expect("exact ilp4 fixture");
+    assert_eq!(read_u32(&ex_s0, &stream), 0);
+    assert_eq!(read_u32(&ex_s1, &stream), 0);
+    for (a, b) in read_f32s(&ex_m0, &stream, ex_ml_b / 4)
+        .iter()
+        .zip(read_f32s(&ex_m1, &stream, ex_ml_b / 4))
+    {
+        assert!((a - b).abs() <= 1e-4 * (1.0 + a.abs()), "m {a} vs {b}");
+    }
+    for (a, b) in read_f32s(&ex_l0, &stream, ex_ml_b / 4)
+        .iter()
+        .zip(read_f32s(&ex_l1, &stream, ex_ml_b / 4))
+    {
+        assert!((a - b).abs() <= 1e-4 * (1.0 + a.abs()), "l {a} vs {b}");
+    }
+    for (a, b) in
+        read_f32s(&ex_v0, &stream, ex_v_b / 4)
+            .iter()
+            .zip(read_f32s(&ex_v1, &stream, ex_v_b / 4))
+    {
+        assert!((a - b).abs() <= 1e-4 * (1.0 + a.abs()), "v {a} vs {b}");
+    }
+    let mut non_unif_ka = ex_k_aux.clone();
+    non_unif_ka[2 * ex_hd + ex_hd - 1] = 0.0;
+    let non_unif_dev = ctx.upload(&f32s(&non_unif_ka)).expect("nuka");
+    let ex_sn = ctx.upload(&0u32.to_le_bytes()).expect("esn");
+    ctx.derived_k2v1_attn_gqa_pages_with_mode(
+        &stream,
+        ex_shape,
+        ex_pages,
+        true,
+        true,
+        DerivedK2v1Data {
+            q: ex_q_dev.range(0, ex_q_dev.bytes()).expect("q"),
+            k_packed: ex_kp_dev.range(0, ex_kp_dev.bytes()).expect("kp"),
+            k_inv8: ex_ki_dev.range(0, ex_ki_dev.bytes()).expect("ki"),
+            k_aux: non_unif_dev.range(0, non_unif_dev.bytes()).expect("ka"),
+            v_packed: ex_vp_dev.range(0, ex_vp_dev.bytes()).expect("vp"),
+            v_inv8: ex_vi_dev.range(0, ex_vi_dev.bytes()).expect("vi"),
+            v_aux: ex_va_dev.range(0, ex_va_dev.bytes()).expect("va"),
+            out_m: ex_m1.range(0, ex_ml_b).expect("om"),
+            out_l: ex_l1.range(0, ex_ml_b).expect("ol"),
+            out_v: ex_v1.range(0, ex_v_b).expect("ov"),
+            status: ex_sn.range(0, 4).expect("st"),
+        },
+    )
+    .expect("exact rejects non-uniform");
+    assert_eq!(read_u32(&ex_sn, &stream), 4);
+
+    // Multi-split check with an empty trailing split (rows=39, splits=12 -> rps=4, split 10..11 empty)
+    // plus V-side non-uniform refusal leaving output sentinel untouched.
+    let ex_sp2 = 12usize;
+    let ex_ml2 = ex_pages * ex_gqa * ex_sp2 * 4;
+    let ex_v2 = ex_ml2 * ex_hd;
+    let ex_sh2 = DerivedK2v1GqaShape {
+        n_splits: ex_sp2,
+        ..ex_shape
+    };
+    let ex_m2 = ctx.allocate(ex_ml2).expect("em2");
+    let ex_l2 = ctx.allocate(ex_ml2).expect("el2");
+    let ex_ov2 = ctx.allocate(ex_v2).expect("ev2");
+    let ex_s2 = ctx.upload(&0u32.to_le_bytes()).expect("es2");
+    let ex_m3 = ctx.allocate(ex_ml2).expect("em3");
+    let ex_l3 = ctx.allocate(ex_ml2).expect("el3");
+    let ex_ov3 = ctx.allocate(ex_v2).expect("ev3");
+    let ex_s3 = ctx.upload(&0u32.to_le_bytes()).expect("es3");
+    for (exact_m, om, ol, ov, st) in [
+        (false, &ex_m2, &ex_l2, &ex_ov2, &ex_s2),
+        (true, &ex_m3, &ex_l3, &ex_ov3, &ex_s3),
+    ] {
+        ctx.derived_k2v1_attn_gqa_pages_with_mode(
+            &stream,
+            ex_sh2,
+            ex_pages,
+            true,
+            exact_m,
+            DerivedK2v1Data {
+                q: ex_q_dev.range(0, ex_q_dev.bytes()).expect("q"),
+                k_packed: ex_kp_dev.range(0, ex_kp_dev.bytes()).expect("kp"),
+                k_inv8: ex_ki_dev.range(0, ex_ki_dev.bytes()).expect("ki"),
+                k_aux: ex_ka_dev.range(0, ex_ka_dev.bytes()).expect("ka"),
+                v_packed: ex_vp_dev.range(0, ex_vp_dev.bytes()).expect("vp"),
+                v_inv8: ex_vi_dev.range(0, ex_vi_dev.bytes()).expect("vi"),
+                v_aux: ex_va_dev.range(0, ex_va_dev.bytes()).expect("va"),
+                out_m: om.range(0, ex_ml2).expect("om"),
+                out_l: ol.range(0, ex_ml2).expect("ol"),
+                out_v: ov.range(0, ex_v2).expect("ov"),
+                status: st.range(0, 4).expect("st"),
+            },
+        )
+        .expect("exact multisplit");
+    }
+    assert_eq!(read_u32(&ex_s2, &stream), 0);
+    assert_eq!(read_u32(&ex_s3, &stream), 0);
+    for (a, b) in
+        read_f32s(&ex_m2, &stream, ex_ml2 / 4)
+            .iter()
+            .zip(read_f32s(&ex_m3, &stream, ex_ml2 / 4))
+    {
+        if a.is_infinite() && b.is_infinite() {
+            assert_eq!(a.signum(), b.signum());
+        } else {
+            assert!((a - b).abs() <= 1e-4 * (1.0 + a.abs()), "ms m {a} vs {b}");
+        }
+    }
+    for (a, b) in
+        read_f32s(&ex_l2, &stream, ex_ml2 / 4)
+            .iter()
+            .zip(read_f32s(&ex_l3, &stream, ex_ml2 / 4))
+    {
+        assert!((a - b).abs() <= 1e-4 * (1.0 + a.abs()), "ms l {a} vs {b}");
+    }
+    for (a, b) in
+        read_f32s(&ex_ov2, &stream, ex_v2 / 4)
+            .iter()
+            .zip(read_f32s(&ex_ov3, &stream, ex_v2 / 4))
+    {
+        assert!((a - b).abs() <= 1e-4 * (1.0 + a.abs()), "ms v {a} vs {b}");
+    }
+    let mut non_unif_va = ex_v_aux.clone();
+    non_unif_va[2 * ex_hd + ex_hd - 1] = 0.0;
+    let non_unif_va_dev = ctx.upload(&f32s(&non_unif_va)).expect("nuva");
+    let keep_ov = ctx.upload(&f32s(&vec![5.0f32; ex_v_b / 4])).expect("kov");
+    let ex_sv = ctx.upload(&0u32.to_le_bytes()).expect("esv");
+    ctx.derived_k2v1_attn_gqa_pages_with_mode(
+        &stream,
+        ex_shape,
+        ex_pages,
+        true,
+        true,
+        DerivedK2v1Data {
+            q: ex_q_dev.range(0, ex_q_dev.bytes()).expect("q"),
+            k_packed: ex_kp_dev.range(0, ex_kp_dev.bytes()).expect("kp"),
+            k_inv8: ex_ki_dev.range(0, ex_ki_dev.bytes()).expect("ki"),
+            k_aux: ex_ka_dev.range(0, ex_ka_dev.bytes()).expect("ka"),
+            v_packed: ex_vp_dev.range(0, ex_vp_dev.bytes()).expect("vp"),
+            v_inv8: ex_vi_dev.range(0, ex_vi_dev.bytes()).expect("vi"),
+            v_aux: non_unif_va_dev
+                .range(0, non_unif_va_dev.bytes())
+                .expect("va"),
+            out_m: ex_m1.range(0, ex_ml_b).expect("om"),
+            out_l: ex_l1.range(0, ex_ml_b).expect("ol"),
+            out_v: keep_ov.range(0, ex_v_b).expect("ov"),
+            status: ex_sv.range(0, 4).expect("st"),
+        },
+    )
+    .expect("exact rejects non-uniform V");
+    assert_eq!(read_u32(&ex_sv, &stream), 4);
+    assert!(
+        read_f32s(&keep_ov, &stream, ex_v_b / 4)
+            .iter()
+            .all(|&v| v == 5.0)
+    );
 }
 
 #[test]
@@ -1684,35 +1938,94 @@ fn bench_cuda_derived_k2v1_xfamily_3d_32k_256k() {
             ev0.elapsed_ms_since(&ev1).expect("elapsed") as f64 * 1e3 / reps as f64
         };
 
-        let mut best = (f64::INFINITY, 4usize, 8usize);
-        for tile_g in [2usize, 4, 8] {
-            if tile_g > gqa {
-                continue;
+        let is_exact =
+            k_aux[2 * hd..].iter().all(|&b| b == 2.0) && v_aux[2 * hd..].iter().all(|&b| b == 1.0);
+        let modes: &[bool] = if is_exact { &[false, true] } else { &[false] };
+        for &exact_mode in modes {
+            let mut best = (f64::INFINITY, 4usize, 8usize);
+            for tile_g in [2usize, 4, 8] {
+                if tile_g > gqa {
+                    continue;
+                }
+                for splits in [1usize, 2, 4, 8, 12, 16, 24, 32, 64] {
+                    let s = DerivedK2v1GqaShape {
+                        head_dim: hd,
+                        rows,
+                        k_row_words: kp.row_words(),
+                        v_row_words: vp.row_words(),
+                        n_splits: splits,
+                        gqa_group: gqa,
+                        tile_g,
+                        scale,
+                    };
+                    let ml_b = max_pages * gqa * splits * 4;
+                    let run = || {
+                        ctx.derived_k2v1_attn_gqa_pages_with_mode(
+                            &stream,
+                            s,
+                            max_pages,
+                            true,
+                            exact_mode,
+                            DerivedK2v1Data {
+                                q: q_dev.range(0, q_dev.bytes()).expect("q"),
+                                k_packed: kp_pool.range(0, kp_pool.bytes()).expect("kp"),
+                                k_inv8: ki_dev.range(0, ki_dev.bytes()).expect("ki"),
+                                k_aux: ka_dev.range(0, ka_dev.bytes()).expect("ka"),
+                                v_packed: vp_pool.range(0, vp_pool.bytes()).expect("vp"),
+                                v_inv8: vi_dev.range(0, vi_dev.bytes()).expect("vi"),
+                                v_aux: va_dev.range(0, va_dev.bytes()).expect("va"),
+                                out_m: om_dev.range(0, ml_b).expect("om"),
+                                out_l: ol_dev.range(0, ml_b).expect("ol"),
+                                out_v: ov_dev.range(0, ml_b * hd).expect("ov"),
+                                status: st_dev.range(0, 4).expect("st"),
+                            },
+                        )
+                        .expect("launch");
+                    };
+                    run();
+                    stream.synchronize().expect("w");
+                    let us = time_gpu(6, &run);
+                    if us < best.0 {
+                        best = (us, tile_g, splits);
+                    }
+                }
             }
-            for splits in [2usize, 4, 8, 12, 16, 24, 32, 64] {
+            let (_, best_tg, best_sp) = best;
+            eprintln!(
+                "CUDA_3D_BEST hd={hd:3} gqa={gqa:2} exact={exact_mode} tile_g={best_tg} splits={best_sp:2}"
+            );
+            for n_pages in [4usize, 8, 16, 32] {
                 let s = DerivedK2v1GqaShape {
                     head_dim: hd,
                     rows,
                     k_row_words: kp.row_words(),
                     v_row_words: vp.row_words(),
-                    n_splits: splits,
+                    n_splits: best_sp,
                     gqa_group: gqa,
-                    tile_g,
+                    tile_g: best_tg,
                     scale,
                 };
-                let ml_b = max_pages * gqa * splits * 4;
-                let run = || {
-                    ctx.derived_k2v1_attn_gqa_pages(
+                let ms = DerivedK2v1MergeShape {
+                    head_dim: hd,
+                    gqa_group: gqa,
+                    n_pages,
+                    n_splits: best_sp,
+                    sink_logit: 0.0,
+                };
+                let ml_b = n_pages * gqa * best_sp * 4;
+                let run_attn = || {
+                    ctx.derived_k2v1_attn_gqa_pages_with_mode(
                         &stream,
                         s,
-                        max_pages,
+                        n_pages,
                         true,
+                        exact_mode,
                         DerivedK2v1Data {
                             q: q_dev.range(0, q_dev.bytes()).expect("q"),
-                            k_packed: kp_pool.range(0, kp_pool.bytes()).expect("kp"),
+                            k_packed: kp_pool.range(0, n_pages * kp_one.len()).expect("kp"),
                             k_inv8: ki_dev.range(0, ki_dev.bytes()).expect("ki"),
                             k_aux: ka_dev.range(0, ka_dev.bytes()).expect("ka"),
-                            v_packed: vp_pool.range(0, vp_pool.bytes()).expect("vp"),
+                            v_packed: vp_pool.range(0, n_pages * vp_one.len()).expect("vp"),
                             v_inv8: vi_dev.range(0, vi_dev.bytes()).expect("vi"),
                             v_aux: va_dev.range(0, va_dev.bytes()).expect("va"),
                             out_m: om_dev.range(0, ml_b).expect("om"),
@@ -1721,110 +2034,60 @@ fn bench_cuda_derived_k2v1_xfamily_3d_32k_256k() {
                             status: st_dev.range(0, 4).expect("st"),
                         },
                     )
-                    .expect("launch");
+                    .expect("attn");
                 };
-                run();
-                stream.synchronize().expect("w");
-                let us = time_gpu(6, &run);
-                if us < best.0 {
-                    best = (us, tile_g, splits);
+                let run_merge = || {
+                    ctx.derived_k2v1_merge(
+                        &stream,
+                        ms,
+                        DerivedK2v1MergeData {
+                            in_m: om_dev.range(0, ml_b).expect("im"),
+                            in_l: ol_dev.range(0, ml_b).expect("il"),
+                            in_v: ov_dev.range(0, ml_b * hd).expect("iv"),
+                            out: out_dev.range(0, gqa * hd * 4).expect("out"),
+                            status: st_dev.range(0, 4).expect("st"),
+                        },
+                    )
+                    .expect("merge");
+                };
+                let run_both = || {
+                    run_attn();
+                    run_merge();
+                };
+                run_both();
+                stream.synchronize().expect("wb");
+                let reps = if n_pages >= 16 { 8usize } else { 16 };
+                let mut a3 = [0.0f64; 3];
+                let mut t3 = [0.0f64; 3];
+                let mut m3 = [0.0f64; 3];
+                for t in 0..3 {
+                    a3[t] = time_gpu(reps, &run_attn);
+                    t3[t] = time_gpu(reps, &run_both);
+                    m3[t] = time_gpu(32, &run_merge);
                 }
+                a3.sort_by(f64::total_cmp);
+                t3.sort_by(f64::total_cmp);
+                m3.sort_by(f64::total_cmp);
+                assert_eq!(read_u32(&st_dev, &stream), 0);
+                assert!(
+                    read_f32s(&out_dev, &stream, gqa * hd)
+                        .iter()
+                        .all(|v| v.is_finite())
+                );
+                let total_phys = n_pages * packed_page_bytes + table_bytes;
+                let total_f16 = n_pages * f16_page;
+                eprintln!(
+                    "CUDA_3D_CTX hd={hd:3} gqa={gqa:2} exact={exact_mode} ctx={:6} p={n_pages:2} t={best_tg} s={best_sp:2} attn={:7.2}us total={:7.2}us(min={:.2},max={:.2}) merge_only={:6.2}us phys={:6.2}GB/s f16eq={:7.2}GB/s",
+                    n_pages * rows,
+                    a3[1],
+                    t3[1],
+                    t3[0],
+                    t3[2],
+                    m3[1],
+                    (total_phys as f64 / 1e9) / (t3[1] / 1e6),
+                    (total_f16 as f64 / 1e9) / (t3[1] / 1e6),
+                );
             }
-        }
-        let (_, best_tg, best_sp) = best;
-        eprintln!("CUDA_3D_BEST hd={hd:3} gqa={gqa:2} tile_g={best_tg} splits={best_sp:2}");
-        for n_pages in [4usize, 8, 16, 32] {
-            let s = DerivedK2v1GqaShape {
-                head_dim: hd,
-                rows,
-                k_row_words: kp.row_words(),
-                v_row_words: vp.row_words(),
-                n_splits: best_sp,
-                gqa_group: gqa,
-                tile_g: best_tg,
-                scale,
-            };
-            let ms = DerivedK2v1MergeShape {
-                head_dim: hd,
-                gqa_group: gqa,
-                n_pages,
-                n_splits: best_sp,
-                sink_logit: 0.0,
-            };
-            let ml_b = n_pages * gqa * best_sp * 4;
-            let run_attn = || {
-                ctx.derived_k2v1_attn_gqa_pages(
-                    &stream,
-                    s,
-                    n_pages,
-                    true,
-                    DerivedK2v1Data {
-                        q: q_dev.range(0, q_dev.bytes()).expect("q"),
-                        k_packed: kp_pool.range(0, n_pages * kp_one.len()).expect("kp"),
-                        k_inv8: ki_dev.range(0, ki_dev.bytes()).expect("ki"),
-                        k_aux: ka_dev.range(0, ka_dev.bytes()).expect("ka"),
-                        v_packed: vp_pool.range(0, n_pages * vp_one.len()).expect("vp"),
-                        v_inv8: vi_dev.range(0, vi_dev.bytes()).expect("vi"),
-                        v_aux: va_dev.range(0, va_dev.bytes()).expect("va"),
-                        out_m: om_dev.range(0, ml_b).expect("om"),
-                        out_l: ol_dev.range(0, ml_b).expect("ol"),
-                        out_v: ov_dev.range(0, ml_b * hd).expect("ov"),
-                        status: st_dev.range(0, 4).expect("st"),
-                    },
-                )
-                .expect("attn");
-            };
-            let run_merge = || {
-                ctx.derived_k2v1_merge(
-                    &stream,
-                    ms,
-                    DerivedK2v1MergeData {
-                        in_m: om_dev.range(0, ml_b).expect("im"),
-                        in_l: ol_dev.range(0, ml_b).expect("il"),
-                        in_v: ov_dev.range(0, ml_b * hd).expect("iv"),
-                        out: out_dev.range(0, gqa * hd * 4).expect("out"),
-                        status: st_dev.range(0, 4).expect("st"),
-                    },
-                )
-                .expect("merge");
-            };
-            let run_both = || {
-                run_attn();
-                run_merge();
-            };
-            run_both();
-            stream.synchronize().expect("wb");
-            let reps = if n_pages >= 16 { 8usize } else { 16 };
-            let mut a3 = [0.0f64; 3];
-            let mut t3 = [0.0f64; 3];
-            let mut m3 = [0.0f64; 3];
-            for t in 0..3 {
-                a3[t] = time_gpu(reps, &run_attn);
-                t3[t] = time_gpu(reps, &run_both);
-                m3[t] = time_gpu(32, &run_merge);
-            }
-            a3.sort_by(f64::total_cmp);
-            t3.sort_by(f64::total_cmp);
-            m3.sort_by(f64::total_cmp);
-            assert_eq!(read_u32(&st_dev, &stream), 0);
-            assert!(
-                read_f32s(&out_dev, &stream, gqa * hd)
-                    .iter()
-                    .all(|v| v.is_finite())
-            );
-            let total_phys = n_pages * packed_page_bytes + table_bytes;
-            let total_f16 = n_pages * f16_page;
-            eprintln!(
-                "CUDA_3D_CTX hd={hd:3} gqa={gqa:2} ctx={:6} p={n_pages:2} t={best_tg} s={best_sp:2} attn={:7.2}us total={:7.2}us(min={:.2},max={:.2}) merge_only={:6.2}us phys={:6.2}GB/s f16eq={:7.2}GB/s",
-                n_pages * rows,
-                a3[1],
-                t3[1],
-                t3[0],
-                t3[2],
-                m3[1],
-                (total_phys as f64 / 1e9) / (t3[1] / 1e6),
-                (total_f16 as f64 / 1e9) / (t3[1] / 1e6),
-            );
         }
     }
 }

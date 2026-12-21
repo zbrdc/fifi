@@ -119,6 +119,12 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[link_name = "inference_cuda_derived_k2v1_attn_gqa_exact_launch"]
+    fn derived_k2v1_attn_gqa_exact_launch_raw(
+        args: *const DerivedK2v1GqaArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
     #[link_name = "inference_cuda_derived_k2v1_merge_launch"]
     fn derived_k2v1_merge_launch_raw(
         args: *const DerivedK2v1MergeArgsRaw,
@@ -303,6 +309,7 @@ pub(in crate::kernels::cuda) fn derived_k2v1_attn_launch(
 pub(in crate::kernels::cuda) fn derived_k2v1_attn_gqa_launch(
     stream: &RawStream,
     io: DerivedK2v1GqaDataRaw<'_>,
+    exact_k2v1: bool,
 ) -> Result<(), DeviceFailure> {
     let i = io.ints;
     let (hd, rows, kw, vw, splits, gqa, n_pages) = (
@@ -393,8 +400,13 @@ pub(in crate::kernels::cuda) fn derived_k2v1_attn_gqa_launch(
     let mut stage = STAGE_NONE;
     // SAFETY: sizes, 4-byte alignment, and pairwise disjointness of all written ranges were
     // proved above and are rechecked by the C entry.
-    let status =
-        unsafe { derived_k2v1_attn_gqa_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
+    let status = unsafe {
+        if exact_k2v1 {
+            derived_k2v1_attn_gqa_exact_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage)
+        } else {
+            derived_k2v1_attn_gqa_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage)
+        }
+    };
     checked(status, stage)
 }
 

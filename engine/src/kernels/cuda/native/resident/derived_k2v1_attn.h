@@ -99,6 +99,8 @@ int inference_cuda_derived_k2v1_attn_launch(
     const inference_cuda_derived_k2v1_attn_args *args, void *stream, int *out_stage);
 int inference_cuda_derived_k2v1_attn_gqa_launch(
     const inference_cuda_derived_k2v1_attn_gqa_args *args, void *stream, int *out_stage);
+int inference_cuda_derived_k2v1_attn_gqa_exact_launch(
+    const inference_cuda_derived_k2v1_attn_gqa_args *args, void *stream, int *out_stage);
 int inference_cuda_derived_k2v1_merge_launch(
     const inference_cuda_derived_k2v1_merge_args *args, void *stream, int *out_stage);
 
