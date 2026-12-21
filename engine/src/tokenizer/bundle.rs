@@ -5,8 +5,7 @@ use super::{
     template::{DATA_CLOSE, DATA_OPEN},
     toolcall::Start,
 };
-use crate::{EngError, checkpoint_json::UniqueValue};
-use sha2::{Digest, Sha256};
+use crate::{EngError, checkpoint_json::UniqueValue, digest::FastSha256};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -1597,13 +1596,19 @@ pub(crate) fn resend_verify_enabled(self_check: bool, test_build: bool) -> bool 
 /// requests with the same digest render to byte-identical prompt text, so the
 /// stored ids are the answer. Streams into the hasher: no intermediate buffer.
 fn resend_digest(msgs: &[PromptMessage], tools_json: &str, thinking: ThinkingControl) -> [u8; 32] {
-    let mut hasher = Sha256::new();
+    use std::io::Write;
+    let mut hasher = FastSha256::new();
+    // Buffer serde_json's small token/punctuation writes so CommonCrypto sees 4 KiB chunks.
     // Writing to a hash sink is infallible; failure would be a bug in
     // the Serialize impls of these plain data types.
-    serde_json::to_writer(&mut hasher, msgs).expect("messages serialize");
+    {
+        let mut writer = std::io::BufWriter::with_capacity(4096, &mut hasher);
+        serde_json::to_writer(&mut writer, msgs).expect("messages serialize");
+        writer.flush().expect("hash sink flush");
+    }
     hasher.update(tools_json.as_bytes());
-    hasher.update(thinking.encode_pair());
-    hasher.finalize().into()
+    hasher.update(&thinking.encode_pair());
+    hasher.finalize()
 }
 
 /// Reads one tokenizer file. `None` when it does not exist. A digest that differs from the pin
@@ -1645,9 +1650,7 @@ fn hex32(bytes: &[u8; 32]) -> String {
 }
 
 fn digest(bytes: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hasher.finalize().into()
+    crate::digest::sha256_bytes(bytes)
 }
 
 fn parse_json(bytes: &[u8], name: &str) -> Result<serde_json::Value, EngError> {

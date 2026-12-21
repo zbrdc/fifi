@@ -102,6 +102,17 @@ impl FastSha256 {
     }
 }
 
+impl std::io::Write for FastSha256 {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod macos_cc {
     /// ABI-compatible storage for macOS `CC_SHA256_CTX` (`sizeof=104`, `align=4`).
