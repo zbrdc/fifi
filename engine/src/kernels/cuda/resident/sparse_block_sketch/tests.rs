@@ -1285,6 +1285,7 @@ fn sparse_block_sketch_score_split_parity_and_refusals() {
         (16, 2, 256, 16, 16, 13, 11, 8, 4),
         (8, 2, 128, 72, 8, 17, 15, 3, 5),
         (4, 2, 64, 6, 8, 9, 9, 1, 3), // scalar fallback + skip-memset direct store
+        (16, 2, 256, 16, 16, 65, 65, 1, 64), // MAX_SCORE_SPLITS boundary
     ] {
         let group = hq / hkv;
         let rows = bt * blocks;
@@ -1459,6 +1460,41 @@ fn sparse_block_sketch_score_split_parity_and_refusals() {
                 status: status_dev.range(0, 4).expect("st"),
             },
             part_dev.range(0, part_bytes).expect("pt"),
+        )
+        .is_err()
+    );
+    assert!(
+        ctx.sparse_block_sketch_score_split(
+            &stream,
+            sh,
+            MAX_SCORE_SPLITS + 1,
+            BlockSketchScoreData {
+                q: q_dev.range(0, hq * hd * 4).expect("qr"),
+                basis: basis_dev.range(0, hkv * rank * hd * 4).expect("bas"),
+                bounds: inv_dev.range(0, bounds_elems * 2).expect("ib"),
+                block_scores: scores_dev.range(0, hkv * blocks * 4).expect("sc"),
+                status: status_dev.range(0, 4).expect("st"),
+            },
+            part_dev.range(0, part_bytes).expect("pt"),
+        )
+        .is_err()
+    );
+    let alias_dev = ctx
+        .allocate(part_bytes.max(hkv * blocks * 4))
+        .expect("alias");
+    assert!(
+        ctx.sparse_block_sketch_score_split(
+            &stream,
+            sh,
+            n_splits,
+            BlockSketchScoreData {
+                q: q_dev.range(0, hq * hd * 4).expect("qr"),
+                basis: basis_dev.range(0, hkv * rank * hd * 4).expect("bas"),
+                bounds: inv_dev.range(0, bounds_elems * 2).expect("ib"),
+                block_scores: alias_dev.range(0, hkv * blocks * 4).expect("sc"),
+                status: status_dev.range(0, 4).expect("st"),
+            },
+            alias_dev.range(0, part_bytes).expect("pt"),
         )
         .is_err()
     );

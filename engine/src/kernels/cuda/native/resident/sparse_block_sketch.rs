@@ -637,7 +637,7 @@ pub(in crate::kernels::cuda) fn sparse_block_sketch_score_split_launch(
         size(i.blocks)?,
         size(n_splits)?,
     );
-    if !(1..=64).contains(&splits) || hkv == 0 || !hq.is_multiple_of(hkv) {
+    if ns == 0 || !(1..=64).contains(&splits) || hkv == 0 || !hq.is_multiple_of(hkv) {
         return Err(invalid_argument());
     }
     let group = hq / hkv;

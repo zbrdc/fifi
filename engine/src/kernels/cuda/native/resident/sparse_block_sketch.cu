@@ -1189,7 +1189,9 @@ extern "C" int inference_cuda_sparse_block_sketch_score_split_launch(
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         if (!in || !stream || !in->q || !in->basis || !in->bounds || !in->block_scores ||
-            !in->status || !in->partials) {
+            !in->status || !in->partials || !aligned_to(in->q, 4) || !aligned_to(in->basis, 4) ||
+            !aligned_to(in->bounds, 4) || !aligned_to(in->block_scores, 4) ||
+            !aligned_to(in->status, 4) || !aligned_to(in->partials, 4)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const int group = in->n_kv_head >= 1 ? in->n_q_head / in->n_kv_head : 0;
