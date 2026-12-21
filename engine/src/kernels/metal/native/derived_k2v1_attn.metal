@@ -485,6 +485,7 @@ struct DerivedK2v1GqaParams {
   uint n_pages;
   uint table_shared;
   float scale;
+  uint n_kv_head;
 };
 
 template <uint kTileG, uint kDimMax = kMaxDim>
@@ -536,7 +537,14 @@ static inline void derived_k2v1_attn_gqa_impl(
     uint tid) {
   const uint split = tg_id.x;
   const uint g_base = tg_id.y * kTileG;
-  const uint page = tg_id.z;
+  if (p.n_kv_head == 0u) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+    }
+    return;
+  }
+  const uint page = tg_id.z / p.n_kv_head;
+  const uint kvh = tg_id.z % p.n_kv_head;
   constexpr uint kStepsMax = kDimMax / kWarp;
   if (page >= p.n_pages) {
     return;
@@ -554,19 +562,22 @@ static inline void derived_k2v1_attn_gqa_impl(
   const uint D4 = D >> 2u;
   const uint steps = D >> 5u;
 
+  const size_t page_kvh = size_t(page) * size_t(p.n_kv_head) + size_t(kvh);
   const size_t k_page_words = size_t(p.rows) * size_t(p.k_row_words);
   const size_t v_page_words = size_t(p.rows) * size_t(p.v_row_words);
-  k_packed += size_t(page) * k_page_words;
-  v_packed += size_t(page) * v_page_words;
-  if (p.table_shared == 0u) {
+  q += size_t(kvh) * size_t(p.gqa_group) * size_t(D);
+  k_packed += page_kvh * k_page_words;
+  v_packed += page_kvh * v_page_words;
+  const size_t tbl_idx = (p.table_shared == 0u) ? page_kvh : size_t(kvh);
+  if (tbl_idx != 0u) {
     const size_t inv_stride = size_t(D) * size_t(D);
     const size_t aux_stride = 3u * size_t(D);
-    k_inv8 += size_t(page) * inv_stride;
-    v_inv8 += size_t(page) * inv_stride;
-    k_aux += size_t(page) * aux_stride;
-    v_aux += size_t(page) * aux_stride;
+    k_inv8 += tbl_idx * inv_stride;
+    v_inv8 += tbl_idx * inv_stride;
+    k_aux += tbl_idx * aux_stride;
+    v_aux += tbl_idx * aux_stride;
   }
-  const size_t page_ml_base = size_t(page) * size_t(p.gqa_group) * size_t(p.n_splits);
+  const size_t page_ml_base = page_kvh * size_t(p.gqa_group) * size_t(p.n_splits);
   out_m += page_ml_base;
   out_l += page_ml_base;
   out_v += page_ml_base * size_t(D);

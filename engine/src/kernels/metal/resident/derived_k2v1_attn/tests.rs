@@ -4379,3 +4379,248 @@ fn metal_derived_kv_encode_pack_matches_kvq_codec_and_refuses_bad_inputs() {
         );
     }
 }
+
+#[test]
+fn metal_derived_k2v1_gqa_heads_matches_single_head_and_merge_combine() {
+    let rig = Rig::new();
+    let ctx = &rig.ctx;
+    for &hd in &[128usize, 256usize] {
+        let (hkv, gqa, rows, n_pages, drv_sp, ex_sp) =
+            (3usize, 4usize, 16usize, 2usize, 4usize, 2usize);
+        let k_rw = hd * 2 / 32;
+        let v_rw = hd / 32 + 1;
+        let scale = (hd as f32).sqrt().recip();
+        let page_heads = n_pages * hkv;
+        let q_f32 = synth(hkv * gqa * hd, 0x3301 + hd as u32);
+        let k_packed: Vec<u32> = (0..page_heads * rows * k_rw)
+            .map(|i| (i as u32).wrapping_mul(0x9E37_79B9) ^ 0x55AA_33CC)
+            .collect();
+        let v_packed: Vec<u32> = (0..page_heads * rows * v_rw)
+            .map(|i| {
+                let in_row = i % v_rw;
+                if in_row + 1 == v_rw {
+                    (0.5f32 + ((i / v_rw) % 5) as f32 * 0.1).to_bits()
+                } else {
+                    (i as u32).wrapping_mul(0x85EB_CA6B) ^ 0x1357_9BDF
+                }
+            })
+            .collect();
+        let make_aux = |bits: f32, seed: u32| -> Vec<f32> {
+            let mut aux = vec![0.0f32; 3 * hd];
+            for d in 0..hd {
+                aux[d] = 0.015 + ((d as u32 + seed) % 7) as f32 * 0.002;
+                aux[hd + d] = ((d as f32) * 0.03 + seed as f32).sin() * 0.05;
+                aux[2 * hd + d] = bits;
+            }
+            aux
+        };
+        let mut k_inv_all = Vec::with_capacity(page_heads * hd * hd);
+        let mut v_inv_all = Vec::with_capacity(page_heads * hd * hd);
+        let mut k_aux_all = Vec::with_capacity(page_heads * 3 * hd);
+        let mut v_aux_all = Vec::with_capacity(page_heads * 3 * hd);
+        for ph in 0..page_heads {
+            for d in 0..(hd * hd) {
+                k_inv_all.push((((d + ph * 17) % 127) as i8) - 63);
+                v_inv_all.push((((d + ph * 29) % 127) as i8) - 63);
+            }
+            k_aux_all.extend_from_slice(&make_aux(2.0, ph as u32 + 1));
+            v_aux_all.extend_from_slice(&make_aux(1.0, ph as u32 + 11));
+        }
+
+        let q_buf = Padded::new(ctx, &f32_bytes(&q_f32), 0);
+        let kp_buf = Padded::new(ctx, &u32_bytes(&k_packed), 0);
+        let vp_buf = Padded::new(ctx, &u32_bytes(&v_packed), 0);
+        let total_ml = page_heads * gqa * drv_sp;
+        let shape = DerivedK2v1GqaShape {
+            head_dim: hd,
+            rows,
+            k_row_words: k_rw,
+            v_row_words: v_rw,
+            n_splits: drv_sp,
+            gqa_group: gqa,
+            scale,
+        };
+
+        for &table_shared in &[false, true] {
+            let tbl_cnt = if table_shared { hkv } else { page_heads };
+            let ki_buf = Padded::new(ctx, &i8_bytes(&k_inv_all[..tbl_cnt * hd * hd]), 0);
+            let vi_buf = Padded::new(ctx, &i8_bytes(&v_inv_all[..tbl_cnt * hd * hd]), 0);
+            let ka_buf = Padded::new(ctx, &f32_bytes(&k_aux_all[..tbl_cnt * 3 * hd]), 0);
+            let va_buf = Padded::new(ctx, &f32_bytes(&v_aux_all[..tbl_cnt * 3 * hd]), 0);
+            let m_bat = Padded::new(ctx, &vec![0u8; total_ml * 4], 0);
+            let l_bat = Padded::new(ctx, &vec![0u8; total_ml * 4], 0);
+            let v_bat = Padded::new(ctx, &vec![0u8; total_ml * hd * 4], 0);
+            let st_bat = Padded::new(ctx, &u32_bytes(&[0]), 0);
+            let tile_g = recommended_multipage_tile_g(hd);
+            ctx.derived_k2v1_attn_gqa_heads_with_mode(
+                DerivedK2v1GqaCall {
+                    q: q_buf.all(),
+                    k_packed: kp_buf.all(),
+                    k_inv8: ki_buf.all(),
+                    k_aux: ka_buf.all(),
+                    v_packed: vp_buf.all(),
+                    v_inv8: vi_buf.all(),
+                    v_aux: va_buf.all(),
+                    out_m: m_bat.all(),
+                    out_l: l_bat.all(),
+                    out_v: v_bat.all(),
+                    status: st_bat.all(),
+                    shape,
+                },
+                tile_g,
+                n_pages,
+                hkv,
+                table_shared,
+                true,
+            )
+            .expect("gqa_heads");
+            assert_eq!(read_u32(&st_bat, "gqa_heads st"), 0);
+            let got_m = floats(&m_bat.read("m_bat"));
+            let got_l = floats(&l_bat.read("l_bat"));
+            let got_v = floats(&v_bat.read("v_bat"));
+
+            // Compare bitwise against individual single-head, single-page dispatches.
+            for p in 0..n_pages {
+                for kvh in 0..hkv {
+                    let ph = p * hkv + kvh;
+                    let tbl_idx = if table_shared { kvh } else { ph };
+                    let q_sl = Padded::new(
+                        ctx,
+                        &f32_bytes(&q_f32[kvh * gqa * hd..(kvh + 1) * gqa * hd]),
+                        0,
+                    );
+                    let kp_sl = Padded::new(
+                        ctx,
+                        &u32_bytes(&k_packed[ph * rows * k_rw..(ph + 1) * rows * k_rw]),
+                        0,
+                    );
+                    let vp_sl = Padded::new(
+                        ctx,
+                        &u32_bytes(&v_packed[ph * rows * v_rw..(ph + 1) * rows * v_rw]),
+                        0,
+                    );
+                    let ki_sl = Padded::new(
+                        ctx,
+                        &i8_bytes(&k_inv_all[tbl_idx * hd * hd..(tbl_idx + 1) * hd * hd]),
+                        0,
+                    );
+                    let vi_sl = Padded::new(
+                        ctx,
+                        &i8_bytes(&v_inv_all[tbl_idx * hd * hd..(tbl_idx + 1) * hd * hd]),
+                        0,
+                    );
+                    let ka_sl = Padded::new(
+                        ctx,
+                        &f32_bytes(&k_aux_all[tbl_idx * 3 * hd..(tbl_idx + 1) * 3 * hd]),
+                        0,
+                    );
+                    let va_sl = Padded::new(
+                        ctx,
+                        &f32_bytes(&v_aux_all[tbl_idx * 3 * hd..(tbl_idx + 1) * 3 * hd]),
+                        0,
+                    );
+                    let sp_len = gqa * drv_sp;
+                    let m_ref = Padded::new(ctx, &vec![0u8; sp_len * 4], 0);
+                    let l_ref = Padded::new(ctx, &vec![0u8; sp_len * 4], 0);
+                    let v_ref = Padded::new(ctx, &vec![0u8; sp_len * hd * 4], 0);
+                    let st_ref = Padded::new(ctx, &u32_bytes(&[0]), 0);
+                    ctx.derived_k2v1_attn_gqa_pages_with_mode(
+                        DerivedK2v1GqaCall {
+                            q: q_sl.all(),
+                            k_packed: kp_sl.all(),
+                            k_inv8: ki_sl.all(),
+                            k_aux: ka_sl.all(),
+                            v_packed: vp_sl.all(),
+                            v_inv8: vi_sl.all(),
+                            v_aux: va_sl.all(),
+                            out_m: m_ref.all(),
+                            out_l: l_ref.all(),
+                            out_v: v_ref.all(),
+                            status: st_ref.all(),
+                            shape,
+                        },
+                        tile_g,
+                        1,
+                        true,
+                        true,
+                    )
+                    .expect("single head ref");
+                    assert_eq!(read_u32(&st_ref, "st_ref"), 0);
+                    let base = ph * sp_len;
+                    for i in 0..sp_len {
+                        assert_eq!(
+                            got_m[base + i].to_bits(),
+                            floats(&m_ref.read("m"))[i].to_bits()
+                        );
+                        assert_eq!(
+                            got_l[base + i].to_bits(),
+                            floats(&l_ref.read("l"))[i].to_bits()
+                        );
+                    }
+                    let rv = floats(&v_ref.read("v"));
+                    for i in 0..(sp_len * hd) {
+                        assert_eq!(got_v[base * hd + i].to_bits(), rv[i].to_bits());
+                    }
+                }
+            }
+
+            // Confirm direct compatibility with derived_k2v1_merge_combine layout.
+            let ex_m = Padded::new(ctx, &f32_bytes(&vec![0.0f32; hkv * gqa * ex_sp]), 0);
+            let ex_l = Padded::new(ctx, &f32_bytes(&vec![1.0f32; hkv * gqa * ex_sp]), 0);
+            let ex_v = Padded::new(ctx, &f32_bytes(&vec![0.0f32; hkv * gqa * ex_sp * hd]), 0);
+            let out_b = Padded::new(ctx, &vec![0u8; hkv * gqa * hd * 4], 0);
+            let st_m = Padded::new(ctx, &u32_bytes(&[0]), 0);
+            ctx.derived_k2v1_merge_combine(DerivedK2v1MergeCombineCall {
+                drv_m: Some(m_bat.all()),
+                drv_l: Some(l_bat.all()),
+                drv_v: Some(v_bat.all()),
+                ex_m: ex_m.all(),
+                ex_l: ex_l.all(),
+                ex_v: ex_v.all(),
+                sinks: None,
+                proj: None,
+                out: out_b.all(),
+                status: st_m.all(),
+                shape: DerivedK2v1MergeCombineShape {
+                    head_dim: hd,
+                    gqa_group: gqa,
+                    n_pages,
+                    n_splits: drv_sp,
+                    exact_splits: ex_sp,
+                    head_base: 0,
+                    ld: hkv * gqa * hd,
+                    n_kv_head: hkv,
+                    m_rows: 1,
+                },
+            })
+            .expect("merge_combine after gqa_heads");
+            assert_eq!(read_u32(&st_m, "st_m"), 0);
+            assert!(floats(&out_b.read("out")).iter().all(|v| v.is_finite()));
+        }
+
+        // Host refusals for n_kv_head == 0 and n_pages * n_kv_head > 65_535.
+        let dummy = Padded::new(ctx, &vec![0u8; 4], 0);
+        let dummy_call = DerivedK2v1GqaCall {
+            q: q_buf.all(),
+            k_packed: kp_buf.all(),
+            k_inv8: dummy.all(),
+            k_aux: dummy.all(),
+            v_packed: vp_buf.all(),
+            v_inv8: dummy.all(),
+            v_aux: dummy.all(),
+            out_m: dummy.all(),
+            out_l: dummy.all(),
+            out_v: dummy.all(),
+            status: dummy.all(),
+            shape,
+        };
+        assert!(
+            ctx.derived_k2v1_attn_gqa_heads_with_mode(dummy_call, 4, 1, 0, true, false)
+                .is_err()
+        );
+        assert!(
+            ctx.derived_k2v1_attn_gqa_heads_with_mode(dummy_call, 4, 256, 257, true, false)
+                .is_err()
+        );
+    }
+}
