@@ -234,10 +234,7 @@ pub(crate) fn find(family: &str) -> Option<&'static FamilyMeta> {
 }
 
 #[cfg_attr(
-    not(any(
-        test,
-        all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
-    )),
+    not(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")),
     allow(dead_code)
 )]
 pub(crate) fn metal_resident_on_mlx(family: &str) -> bool {
