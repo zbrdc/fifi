@@ -636,7 +636,7 @@ impl Manifest {
             }
             if !matches!(
                 fs.kind.as_str(),
-                "deltanet" | "mamba" | "convolution" | "adapter"
+                "deltanet" | "deltaproduct" | "mamba" | "convolution" | "adapter"
             ) {
                 return Err(corrupt("fixed-state kind is unknown".to_string()));
             }

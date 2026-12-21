@@ -715,8 +715,10 @@ fn snapshot_shape_matches_state_bytes_and_multipart_put_back_preserves_logits() 
     assert_eq!(step.logits(5).unwrap(), expected);
 
     // A truncated buffer must fail cleanly without mutating step state.
+    let fed_before = step.fed();
     multipart.parts.last_mut().unwrap().pop();
     assert!(step.put_back(&multipart).is_err());
+    assert_eq!(step.fed(), fed_before);
 }
 
 #[test]

@@ -134,7 +134,7 @@ pub(crate) fn start_engine(
                     Backend::Checkpoint(directory) => sha256_hex(&pack_digest_with_manifests(
                         directory,
                         Hidden::Skipped,
-                        &["params.json"],
+                        &["params.json", "consolidated.safetensors.index.json"],
                     )?),
                 }
             } else {
