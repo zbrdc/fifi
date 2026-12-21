@@ -7,7 +7,6 @@ use crate::family::gemma::gemma4::{FAMILY as GEMMA4_FAMILY, Gemma4Options};
 use crate::family::inkling::inkling2::FAMILY as INKLING2_FAMILY;
 use crate::family::inkling::inkling2_mini::FAMILY as INKLING_FAMILY;
 use crate::family::mellum::FAMILY as MELLUM_FAMILY;
-use crate::family::muse_glimmer::FAMILY as MUSE_GLIMMER_FAMILY;
 use crate::family::nemochonk::{ARCHITECTURE as NEMOCHONK_ARCH, FAMILY as NEMOCHONK_FAMILY};
 use crate::family::qwen::flash_next::{factory::FAMILY as FLASH_FAMILY, settings::FlashOptions};
 use crate::family::qwen::sensenova::{ARCHITECTURE as SENSENOVA_ARCH, FAMILY as SENSENOVA_FAMILY};
@@ -454,42 +453,22 @@ impl EngineConfig {
         Option<&crate::family::kv_disk::KvCacheOptions>,
         &'static str,
     )> {
-        if self.family == Q36_FAMILY || self.family == DENSE_FAMILY {
-            Some((
+        use super::family_registry::KvCacheSlot;
+        match super::family_registry::kv_cache_slot(&self.family) {
+            KvCacheSlot::None => None,
+            KvCacheSlot::TopLevel(dir) => Some((self.kv_cache.as_ref(), dir)),
+            KvCacheSlot::Qwen36 => Some((
                 self.qwen36
                     .as_ref()
                     .and_then(|options| options.kv_cache.as_ref()),
                 "qwen36",
-            ))
-        } else if self.family == GEMMA4_FAMILY {
-            Some((
+            )),
+            KvCacheSlot::Gemma4 => Some((
                 self.gemma4
                     .as_ref()
                     .and_then(|options| options.kv_cache.as_ref()),
                 "gemma4",
-            ))
-        } else if self.family == RAON1_FAMILY {
-            Some((self.kv_cache.as_ref(), "raon1"))
-        } else if self.family == MINICPM5_FAMILY {
-            Some((self.kv_cache.as_ref(), "minicpm5"))
-        } else if self.family == INKLING2_FAMILY {
-            Some((self.kv_cache.as_ref(), "inkling2"))
-        } else if self.family == INKLING_FAMILY {
-            Some((self.kv_cache.as_ref(), "inkling2_mini"))
-        } else if self.family == MELLUM_FAMILY {
-            Some((self.kv_cache.as_ref(), "mellum2_1"))
-        } else if self.family == FLINT_FAMILY {
-            Some((self.kv_cache.as_ref(), "flint"))
-        } else if self.family == MUSE_GLIMMER_FAMILY {
-            Some((self.kv_cache.as_ref(), "muse_glimmer"))
-        } else if self.family == FLASH_FAMILY {
-            Some((self.kv_cache.as_ref(), "flash_next"))
-        } else if self.family == SENSENOVA_FAMILY {
-            Some((self.kv_cache.as_ref(), "sensenova"))
-        } else if self.family == NEMOTRON_FAMILY {
-            Some((self.kv_cache.as_ref(), "nemotron35"))
-        } else {
-            None
+            )),
         }
     }
 
@@ -638,46 +617,42 @@ impl Config {
     }
 
     fn fold_kv_cache_collect(&mut self, errors: &mut Vec<String>) {
+        use super::family_registry::KvCacheSlot;
         for (index, engine) in self.engines.iter_mut().enumerate() {
             let Some(cache) = engine.kv_cache.take() else {
                 continue;
             };
             let refuse = |why: &str| format!("engines[{index}] sets kv_cache, which {why}");
-            if engine.family == Q36_FAMILY || engine.family == DENSE_FAMILY {
-                let options = engine.qwen36.get_or_insert_with(Default::default);
-                if options.kv_cache.is_some() {
-                    errors.push(refuse("qwen36.kv_cache also names: set it once"));
-                    continue;
+            match super::family_registry::kv_cache_slot(&engine.family) {
+                KvCacheSlot::Qwen36 => {
+                    let options = engine.qwen36.get_or_insert_with(Default::default);
+                    if options.kv_cache.is_some() {
+                        errors.push(refuse("qwen36.kv_cache also names: set it once"));
+                        continue;
+                    }
+                    options.kv_cache = Some(cache);
                 }
-                options.kv_cache = Some(cache);
-            } else if engine.family == GEMMA4_FAMILY {
-                let options = engine.gemma4.get_or_insert_with(Default::default);
-                if options.kv_cache.is_some() {
-                    errors.push(refuse("gemma4.kv_cache also names: set it once"));
-                    continue;
+                KvCacheSlot::Gemma4 => {
+                    let options = engine.gemma4.get_or_insert_with(Default::default);
+                    if options.kv_cache.is_some() {
+                        errors.push(refuse("gemma4.kv_cache also names: set it once"));
+                        continue;
+                    }
+                    options.kv_cache = Some(cache);
                 }
-                options.kv_cache = Some(cache);
-            } else if engine.family == RAON1_FAMILY
-                || engine.family == MINICPM5_FAMILY
-                || engine.family == INKLING2_FAMILY
-                || engine.family == INKLING_FAMILY
-                || engine.family == MELLUM_FAMILY
-                || engine.family == FLINT_FAMILY
-                || engine.family == MUSE_GLIMMER_FAMILY
-                || engine.family == FLASH_FAMILY
-                || engine.family == SENSENOVA_FAMILY
-                || engine.family == NEMOTRON_FAMILY
-            {
-                if let Err(err) = cache.checked() {
-                    errors.push(format!("engines[{index}].{err}"));
-                    continue;
+                KvCacheSlot::TopLevel(_) => {
+                    if let Err(err) = cache.checked() {
+                        errors.push(format!("engines[{index}].{err}"));
+                        continue;
+                    }
+                    engine.kv_cache = Some(cache);
                 }
-                engine.kv_cache = Some(cache);
-            } else {
-                errors.push(refuse(&format!(
-                    "the {} family does not keep an on-disk prefix cache",
-                    engine.family
-                )));
+                KvCacheSlot::None => {
+                    errors.push(refuse(&format!(
+                        "the {} family does not keep an on-disk prefix cache",
+                        engine.family
+                    )));
+                }
             }
         }
     }

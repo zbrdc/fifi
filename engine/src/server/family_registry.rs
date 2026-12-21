@@ -22,6 +22,20 @@ const Q36_KV_DTYPES: &[&str] = &["f32", "bf16", "q8"];
 const EMPTY_SLICE: &[&str] = &[];
 const INKLING_MINI_MODEL_TYPES: &[&str] = &[inkling2_mini::MODEL_TYPE];
 
+/// Where a family stores its on-disk prefix cache options in `EngineConfig` and which
+/// subdirectory name it uses under the default cache root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KvCacheSlot {
+    /// Family does not accept on-disk prefix cache options.
+    None,
+    /// Uses `EngineConfig::kv_cache` with the named default cache subdirectory.
+    TopLevel(&'static str),
+    /// Uses legacy `EngineConfig::qwen36.kv_cache` under `"qwen36"`.
+    Qwen36,
+    /// Uses legacy `EngineConfig::gemma4.kv_cache` under `"gemma4"`.
+    Gemma4,
+}
+
 /// Declarative per-family registration metadata shared by config validation, runtime
 /// launch detection, and engine-starter policy.
 #[derive(Clone, Copy, Debug)]
@@ -55,6 +69,8 @@ pub(crate) struct FamilyMeta {
     pub(crate) runtime_kv_dtypes: &'static [&'static str],
     /// Whether `serve --model` / `POST /v1/engines` exposes this family in `GET /v1/system`.
     pub(crate) runtime_launchable: bool,
+    /// On-disk prefix cache configuration slot and default cache subdirectory.
+    pub(crate) kv_cache_slot: KvCacheSlot,
 }
 
 /// Authoritative registration metadata for all 16 families recognized by this build.
@@ -69,6 +85,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
         runtime_context_limit: false,
         runtime_kv_dtypes: EMPTY_SLICE,
         runtime_launchable: false,
+        kv_cache_slot: KvCacheSlot::None,
     },
     FamilyMeta {
         name: flash_next::factory::FAMILY,
@@ -80,6 +97,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
         runtime_context_limit: false,
         runtime_kv_dtypes: EMPTY_SLICE,
         runtime_launchable: false,
+        kv_cache_slot: KvCacheSlot::TopLevel("flash_next"),
     },
     FamilyMeta {
         name: qwen36::factory::FAMILY,
@@ -91,6 +109,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
         runtime_context_limit: true,
         runtime_kv_dtypes: Q36_KV_DTYPES,
         runtime_launchable: true,
+        kv_cache_slot: KvCacheSlot::Qwen36,
     },
     FamilyMeta {
         name: qwen36::factory::DENSE_FAMILY,
@@ -102,6 +121,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
         runtime_context_limit: true,
         runtime_kv_dtypes: Q36_KV_DTYPES,
         runtime_launchable: true,
+        kv_cache_slot: KvCacheSlot::Qwen36,
     },
     FamilyMeta {
         name: QWEN_FAMILY,
@@ -113,6 +133,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
         runtime_context_limit: false,
         runtime_kv_dtypes: EMPTY_SLICE,
         runtime_launchable: true,
+        kv_cache_slot: KvCacheSlot::None,
     },
     FamilyMeta {
         name: flint::FAMILY,
@@ -124,6 +145,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
         runtime_context_limit: true,
         runtime_kv_dtypes: EMPTY_SLICE,
         runtime_launchable: true,
+        kv_cache_slot: KvCacheSlot::TopLevel("flint"),
     },
     FamilyMeta {
         name: nemotron35::factory::FAMILY,
@@ -135,6 +157,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
         runtime_context_limit: false,
         runtime_kv_dtypes: EMPTY_SLICE,
         runtime_launchable: false,
+        kv_cache_slot: KvCacheSlot::TopLevel("nemotron35"),
     },
     FamilyMeta {
         name: gemma4::FAMILY,
@@ -146,6 +169,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
         runtime_context_limit: false,
         runtime_kv_dtypes: EMPTY_SLICE,
         runtime_launchable: true,
+        kv_cache_slot: KvCacheSlot::Gemma4,
     },
     FamilyMeta {
         name: inkling2_mini::FAMILY,
@@ -157,6 +181,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
         runtime_context_limit: false,
         runtime_kv_dtypes: EMPTY_SLICE,
         runtime_launchable: true,
+        kv_cache_slot: KvCacheSlot::TopLevel("inkling2_mini"),
     },
     FamilyMeta {
         name: sensenova::FAMILY,
@@ -168,6 +193,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
         runtime_context_limit: true,
         runtime_kv_dtypes: EMPTY_SLICE,
         runtime_launchable: true,
+        kv_cache_slot: KvCacheSlot::TopLevel("sensenova"),
     },
     FamilyMeta {
         name: raon1::serve::FAMILY,
@@ -179,6 +205,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
         runtime_context_limit: true,
         runtime_kv_dtypes: EMPTY_SLICE,
         runtime_launchable: true,
+        kv_cache_slot: KvCacheSlot::TopLevel("raon1"),
     },
     FamilyMeta {
         name: inkling2::FAMILY,
@@ -190,6 +217,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
         runtime_context_limit: true,
         runtime_kv_dtypes: EMPTY_SLICE,
         runtime_launchable: false,
+        kv_cache_slot: KvCacheSlot::TopLevel("inkling2"),
     },
     FamilyMeta {
         name: mellum::FAMILY,
@@ -201,6 +229,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
         runtime_context_limit: false,
         runtime_kv_dtypes: EMPTY_SLICE,
         runtime_launchable: false,
+        kv_cache_slot: KvCacheSlot::TopLevel("mellum2_1"),
     },
     FamilyMeta {
         name: minicpm5::serve::FAMILY,
@@ -212,6 +241,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
         runtime_context_limit: true,
         runtime_kv_dtypes: EMPTY_SLICE,
         runtime_launchable: true,
+        kv_cache_slot: KvCacheSlot::TopLevel("minicpm5"),
     },
     FamilyMeta {
         name: muse_glimmer::FAMILY,
@@ -223,6 +253,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
         runtime_context_limit: true,
         runtime_kv_dtypes: EMPTY_SLICE,
         runtime_launchable: true,
+        kv_cache_slot: KvCacheSlot::TopLevel("muse_glimmer"),
     },
     FamilyMeta {
         name: nemochonk::FAMILY,
@@ -234,6 +265,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
         runtime_context_limit: true,
         runtime_kv_dtypes: EMPTY_SLICE,
         runtime_launchable: true,
+        kv_cache_slot: KvCacheSlot::None,
     },
 ];
 
@@ -263,6 +295,10 @@ pub(crate) fn supports_runtime_context_limit(family: &str) -> bool {
 
 pub(crate) fn supported_runtime_kv_dtypes(family: &str) -> &'static [&'static str] {
     find(family).map_or(EMPTY_SLICE, |entry| entry.runtime_kv_dtypes)
+}
+
+pub(crate) fn kv_cache_slot(family: &str) -> KvCacheSlot {
+    find(family).map_or(KvCacheSlot::None, |entry| entry.kv_cache_slot)
 }
 
 pub(crate) fn runtime_launch_families() -> Vec<(&'static str, bool, &'static [&'static str])> {

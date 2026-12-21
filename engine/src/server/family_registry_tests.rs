@@ -311,4 +311,58 @@ fn family_metadata_matches_all_server_and_protocol_tables() {
         .map(|e| e.name)
         .collect();
     assert_eq!(actual_launchable, expected_launchable);
+
+    let kv_slots: Vec<(&str, family_registry::KvCacheSlot)> = family_registry::FAMILY_METADATA
+        .iter()
+        .map(|e| (e.name, e.kv_cache_slot))
+        .collect();
+    assert_eq!(
+        kv_slots,
+        vec![
+            ("fake", family_registry::KvCacheSlot::None),
+            (
+                "qwen3_8_flash_next",
+                family_registry::KvCacheSlot::TopLevel("flash_next")
+            ),
+            ("qwen3_6_35b_a3b", family_registry::KvCacheSlot::Qwen36),
+            ("qwen3_8_27b_dense", family_registry::KvCacheSlot::Qwen36),
+            ("qwen", family_registry::KvCacheSlot::None),
+            ("flint", family_registry::KvCacheSlot::TopLevel("flint")),
+            (
+                "nemotron35",
+                family_registry::KvCacheSlot::TopLevel("nemotron35")
+            ),
+            ("gemma4", family_registry::KvCacheSlot::Gemma4),
+            (
+                "inkling2_mini",
+                family_registry::KvCacheSlot::TopLevel("inkling2_mini")
+            ),
+            (
+                "sensenova",
+                family_registry::KvCacheSlot::TopLevel("sensenova")
+            ),
+            ("raon1", family_registry::KvCacheSlot::TopLevel("raon1")),
+            (
+                "inkling2_loop",
+                family_registry::KvCacheSlot::TopLevel("inkling2")
+            ),
+            (
+                "mellum2_1",
+                family_registry::KvCacheSlot::TopLevel("mellum2_1")
+            ),
+            (
+                "minicpm5",
+                family_registry::KvCacheSlot::TopLevel("minicpm5")
+            ),
+            (
+                "muse_glimmer",
+                family_registry::KvCacheSlot::TopLevel("muse_glimmer")
+            ),
+            ("nemochonk", family_registry::KvCacheSlot::None),
+        ]
+    );
+    assert_eq!(
+        family_registry::kv_cache_slot("unknown"),
+        family_registry::KvCacheSlot::None
+    );
 }
